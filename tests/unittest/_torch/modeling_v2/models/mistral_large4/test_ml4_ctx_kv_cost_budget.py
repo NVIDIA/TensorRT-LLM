@@ -14,6 +14,7 @@
 # limitations under the License.
 """CPU-only unit tests for Mistral Large 4 KV-weighted context chunk budget."""
 
+from dataclasses import fields
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -25,6 +26,7 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.runtime_hooks import 
     build_tep_runtime_hooks,
     build_tp_runtime_hooks,
 )
+from tensorrt_llm._torch.pyexecutor import runtime_hooks as _pyexecutor_runtime_hooks
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import BlockReusePolicy
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
@@ -41,15 +43,26 @@ from tensorrt_llm.llmapi.llm_args import (
 
 pytestmark = pytest.mark.cpu_only
 
-_REQUIRES_KV_COST_BUDGET = pytest.mark.skipif(
-    not hasattr(RuntimeHooks, "context_kv_cost_budget"),
-    reason="requires RuntimeHooks.context_kv_cost_budget and KVCacheV2Scheduler KV-cost budget support",
+_QUADRATIC_KV_COST_BUDGET_CLS = getattr(_pyexecutor_runtime_hooks, "QuadraticKvCostBudget", None)
+_HAS_CTX_CHUNK_COST_POLICY = (
+    any(f.name == "context_chunk_cost_policy" for f in fields(RuntimeHooks))
+    and _QUADRATIC_KV_COST_BUDGET_CLS is not None
 )
+_REQUIRES_CTX_CHUNK_COST_POLICY = pytest.mark.skipif(
+    not _HAS_CTX_CHUNK_COST_POLICY,
+    reason="requires RuntimeHooks.context_chunk_cost_policy and QuadraticKvCostBudget support",
+)
+_UNSET = object()
 
 KVB850_CAP = 37000.0
 KVB850_CREF = 82100.0
 CONTEXT_INIT = LlmRequestState.CONTEXT_INIT.value
 GEN_IN_PROGRESS = LlmRequestState.GENERATION_IN_PROGRESS.value
+
+
+def _default_policy():
+    assert _QUADRATIC_KV_COST_BUDGET_CLS is not None
+    return _QUADRATIC_KV_COST_BUDGET_CLS(KVB850_CAP, KVB850_CREF)
 
 
 class _ActiveKVCacheMap(dict):
@@ -176,11 +189,12 @@ def _make_scheduler(
     max_num_tokens: int = 16384,
     chunk_policy: ContextChunkingPolicy = ContextChunkingPolicy.EQUAL_PROGRESS,
     chunk_unit_size: int = 32,
-    context_kv_cost_budget: tuple[float, float] | None = (KVB850_CAP, KVB850_CREF),
+    context_chunk_cost_policy: object = _UNSET,
     context_scheduling_policy: ContextSchedulingPolicy = ContextSchedulingPolicy.FCFS,
     context_starvation_iterations: int | None = None,
     **kwargs,
 ) -> KVCacheV2Scheduler:
+    policy = _default_policy() if context_chunk_cost_policy is _UNSET else context_chunk_cost_policy
     with patch(
         "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2.KVCacheManagerV2",
         new=type(mgr),
@@ -193,43 +207,43 @@ def _make_scheduler(
             ctx_chunk_config=(chunk_policy, chunk_unit_size) if chunk_unit_size > 0 else None,
             context_scheduling_policy=context_scheduling_policy,
             context_starvation_iterations=context_starvation_iterations,
-            context_kv_cost_budget=context_kv_cost_budget,
+            context_chunk_cost_policy=policy,
             **kwargs,
         )
 
 
 def test_runtime_hooks_arming_matrix():
-    has_kv_cost_budget = hasattr(RuntimeHooks, "context_kv_cost_budget")
-    if has_kv_cost_budget:
-        assert RuntimeHooks().context_kv_cost_budget is None
+    expected_policy = _default_policy() if _HAS_CTX_CHUNK_COST_POLICY else None
+    if _HAS_CTX_CHUNK_COST_POLICY:
+        assert RuntimeHooks().context_chunk_cost_policy is None
     assert RuntimeHooks().prompts_to_owners is False
 
     def _m(tp_size, adp=True):
         return SimpleNamespace(local_rank=0, enable_attention_dp=adp, tp_size=tp_size)
 
     dep8_eager = build_dep_runtime_hooks(mapping=_m(8), use_cuda_graph=False, perf_hooks=True)
-    if has_kv_cost_budget:
-        assert dep8_eager.context_kv_cost_budget == (KVB850_CAP, KVB850_CREF)
+    if _HAS_CTX_CHUNK_COST_POLICY:
+        assert dep8_eager.context_chunk_cost_policy == expected_policy
     assert dep8_eager.prompts_to_owners is True
 
     dep16_eager = build_dep_runtime_hooks(mapping=_m(16), use_cuda_graph=False, perf_hooks=True)
-    if has_kv_cost_budget:
-        assert dep16_eager.context_kv_cost_budget == (KVB850_CAP, KVB850_CREF)
+    if _HAS_CTX_CHUNK_COST_POLICY:
+        assert dep16_eager.context_chunk_cost_policy == expected_policy
     assert dep16_eager.prompts_to_owners is True
 
     dep8_graph = build_dep_runtime_hooks(mapping=_m(8), use_cuda_graph=True, perf_hooks=True)
-    if has_kv_cost_budget:
-        assert dep8_graph.context_kv_cost_budget is None
+    if _HAS_CTX_CHUNK_COST_POLICY:
+        assert dep8_graph.context_chunk_cost_policy is None
     assert dep8_graph.prompts_to_owners is False
 
     dep16_graph = build_dep_runtime_hooks(mapping=_m(16), use_cuda_graph=True, perf_hooks=True)
-    if has_kv_cost_budget:
-        assert dep16_graph.context_kv_cost_budget is None
+    if _HAS_CTX_CHUNK_COST_POLICY:
+        assert dep16_graph.context_chunk_cost_policy is None
     assert dep16_graph.prompts_to_owners is False
 
     dep4_eager = build_dep_runtime_hooks(mapping=_m(4), use_cuda_graph=False, perf_hooks=True)
-    if has_kv_cost_budget:
-        assert dep4_eager.context_kv_cost_budget is None
+    if _HAS_CTX_CHUNK_COST_POLICY:
+        assert dep4_eager.context_chunk_cost_policy is None
     assert dep4_eager.prompts_to_owners is True
     dep8_no_adp = build_dep_runtime_hooks(
         mapping=_m(8, adp=False),
@@ -237,33 +251,33 @@ def test_runtime_hooks_arming_matrix():
         enable_attention_dp=False,
         perf_hooks=True,
     )
-    if has_kv_cost_budget:
-        assert dep8_no_adp.context_kv_cost_budget is None
+    if _HAS_CTX_CHUNK_COST_POLICY:
+        assert dep8_no_adp.context_chunk_cost_policy is None
     assert dep8_no_adp.prompts_to_owners is False
 
-    if has_kv_cost_budget:
+    if _HAS_CTX_CHUNK_COST_POLICY:
         assert (
             build_dep_runtime_hooks(
                 mapping=_m(None), use_cuda_graph=False, perf_hooks=True
-            ).context_kv_cost_budget
+            ).context_chunk_cost_policy
             is None
         )
     tp_hooks = build_tp_runtime_hooks(
         mapping=_m(8, adp=False), use_cuda_graph=False, perf_hooks=True
     )
-    if has_kv_cost_budget:
-        assert tp_hooks.context_kv_cost_budget is None
+    if _HAS_CTX_CHUNK_COST_POLICY:
+        assert tp_hooks.context_chunk_cost_policy is None
     assert tp_hooks.prompts_to_owners is False
 
     tep_hooks = build_tep_runtime_hooks(
         mapping=_m(8, adp=False), use_cuda_graph=False, perf_hooks=True
     )
-    if has_kv_cost_budget:
-        assert tep_hooks.context_kv_cost_budget is None
+    if _HAS_CTX_CHUNK_COST_POLICY:
+        assert tep_hooks.context_chunk_cost_policy is None
     assert tep_hooks.prompts_to_owners is False
 
 
-@_REQUIRES_KV_COST_BUDGET
+@_REQUIRES_CTX_CHUNK_COST_POLICY
 @pytest.mark.parametrize(
     ("c_cur", "expected_min_u", "expected_max_u"),
     [
@@ -277,25 +291,30 @@ def test_runtime_hooks_arming_matrix():
 def test_budget_tracker_quadratic_root_and_hold_release(
     c_cur: int, expected_min_u: int, expected_max_u: int
 ):
-    budget = BudgetTracker(16384, 64, kv_cost_cap=KVB850_CAP)
-    u = budget.max_kv_cost_tokens(c_cur, KVB850_CREF)
+    policy = _default_policy()
+    cost_pass = policy.begin_pass(16384)
+    budget = BudgetTracker(16384, 64, ctx_cost=cost_pass)
+    probe_req = SimpleNamespace(context_current_position=c_cur)
+
+    u = cost_pass.max_chunk_tokens(probe_req)
     assert expected_min_u <= u <= expected_max_u
     assert u * (1.0 + (c_cur + 0.5 * u) / KVB850_CREF) <= KVB850_CAP + 1e-6
     assert (u + 1) * (1.0 + (c_cur + 0.5 * (u + 1)) / KVB850_CREF) > KVB850_CAP
 
     budget.hold(4096, 1)
-    assert budget.kv_cost_held == pytest.approx(KVB850_CAP * 0.25)
-    assert budget.remaining_kv_cost == pytest.approx(KVB850_CAP * 0.75)
+    assert cost_pass.kv_cost_held == pytest.approx(KVB850_CAP * 0.25)
+    assert cost_pass.remaining_kv_cost == pytest.approx(KVB850_CAP * 0.75)
     budget.release(4096, 1)
-    assert budget.kv_cost_held == pytest.approx(0.0)
-    assert budget.remaining_kv_cost == pytest.approx(KVB850_CAP)
+    assert cost_pass.kv_cost_held == pytest.approx(0.0)
+    assert cost_pass.remaining_kv_cost == pytest.approx(KVB850_CAP)
 
-    disabled = BudgetTracker(16384, 64, kv_cost_cap=None)
-    assert disabled.remaining_kv_cost is None
-    assert disabled.max_kv_cost_tokens(450_000, KVB850_CREF, min_floor=1024) == 1024
+    unbounded_pass = policy.begin_pass(None)
+    unbounded_pass.hold(4096)
+    assert unbounded_pass.kv_cost_held == 0.0
+    assert unbounded_pass.max_chunk_tokens(probe_req) == u
 
 
-@_REQUIRES_KV_COST_BUDGET
+@_REQUIRES_CTX_CHUNK_COST_POLICY
 def test_scheduler_cold_t0_unclamped_high_c_clamped_and_multi_req_packing():
     mgr = _make_kv_mgr(tokens_per_block=32)
     sched = _make_scheduler(mgr)
@@ -335,7 +354,7 @@ def test_scheduler_cold_t0_unclamped_high_c_clamped_and_multi_req_packing():
     assert total_eff <= KVB850_CAP + 1e-6
 
 
-@_REQUIRES_KV_COST_BUDGET
+@_REQUIRES_CTX_CHUNK_COST_POLICY
 def test_starved_pass2_protected_by_proportional_kv_cost_hold():
     mgr = _make_kv_mgr(tokens_per_block=32)
     sched = _make_scheduler(
@@ -388,7 +407,7 @@ def test_starved_pass2_protected_by_proportional_kv_cost_hold():
     assert all(r.context_chunk_size >= 288 and r.context_chunk_size % 32 == 0 for r in starved_1m)
 
 
-@_REQUIRES_KV_COST_BUDGET
+@_REQUIRES_CTX_CHUNK_COST_POLICY
 def test_min_floor_uses_ctx_requests_committed_not_num_requests():
     mgr = _make_kv_mgr(tokens_per_block=32)
     sched = _make_scheduler(mgr)
@@ -404,7 +423,7 @@ def test_min_floor_uses_ctx_requests_committed_not_num_requests():
     assert extreme_first.context_chunk_size == 1024
 
 
-@_REQUIRES_KV_COST_BUDGET
+@_REQUIRES_CTX_CHUNK_COST_POLICY
 def test_deferred_and_disk_onboard_requests_do_not_leak_kv_cost_and_stop_probe_when_exhausted():
     # (a) exact_context_demotion DEFER must leak zero KV-cost.
     def _prepare_demote(req, reuse_limit=None):
@@ -450,7 +469,7 @@ def test_deferred_and_disk_onboard_requests_do_not_leak_kv_cost_and_stop_probe_w
     assert 12 not in probed_ids
 
 
-@_REQUIRES_KV_COST_BUDGET
+@_REQUIRES_CTX_CHUNK_COST_POLICY
 def test_pregrown_force_chunk_and_disabled_budget_bypass():
     # (a) Pregrown SWA chunk replays exact pregrown length without KV-cost clamp.
     mgr = _make_kv_mgr(tokens_per_block=32)
@@ -460,7 +479,7 @@ def test_pregrown_force_chunk_and_disabled_budget_bypass():
     mgr.kv_cache_map[1].capacity = 500_000 + 8192
     action, cost, _ = sched._try_schedule_context_chunked(
         pregrown_req,
-        BudgetTracker(16384, 64, kv_cost_cap=KVB850_CAP),
+        BudgetTracker(16384, 64, ctx_cost=_default_policy().begin_pass(16384)),
         preempt_for_pages=lambda _r: False,
     )
     assert action is ScheduleAction.SCHEDULED
@@ -474,17 +493,26 @@ def test_pregrown_force_chunk_and_disabled_budget_bypass():
     fc_req.expect_snapshot_points = [450_000 + 12000]
     action_fc, cost_fc, _ = sched_fc._try_schedule_context_chunked(
         fc_req,
-        BudgetTracker(16384, 64, kv_cost_cap=KVB850_CAP),
+        BudgetTracker(16384, 64, ctx_cost=_default_policy().begin_pass(16384)),
         preempt_for_pages=lambda _r: False,
     )
     assert action_fc is ScheduleAction.SCHEDULED
     assert cost_fc == 12000
     assert fc_req.context_chunk_size == 12000
 
-    # (c) None or invalid budget leaves high-C chunking identical to baseline.
-    for budget_arg in (None, (0.0, KVB850_CREF), (KVB850_CAP, 0.0)):
+    # (c) None or no-op policy leaves high-C chunking identical to baseline; invalid params fail fast.
+    assert _QUADRATIC_KV_COST_BUDGET_CLS is not None
+    for bad_cap, bad_ref in ((0.0, KVB850_CREF), (KVB850_CAP, 0.0)):
+        with pytest.raises(ValueError):
+            _QUADRATIC_KV_COST_BUDGET_CLS(bad_cap, bad_ref)
+
+    class _NoOpPolicy:
+        def begin_pass(self, max_num_tokens: int | None):
+            return None
+
+    for policy_arg in (None, _NoOpPolicy()):
         mgr_off = _make_kv_mgr(tokens_per_block=32)
-        sched_off = _make_scheduler(mgr_off, context_kv_cost_budget=budget_arg)
+        sched_off = _make_scheduler(mgr_off, context_chunk_cost_policy=policy_arg)
         req_off = _make_ctx_req(3, c_cur=450_000, remaining=16384)
         out_off = sched_off.schedule_request([req_off], set())
         assert [r.py_request_id for r in out_off.context_requests] == [3]

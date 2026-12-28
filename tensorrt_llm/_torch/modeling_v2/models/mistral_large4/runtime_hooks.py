@@ -41,7 +41,7 @@ import math
 import sys
 import weakref
 from collections import OrderedDict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from typing import Callable, List, Optional, Sequence
 
 import numpy as np
@@ -64,6 +64,7 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.dspark.ctx_ops im
     fused_spec_offsets_op,
 )
 from tensorrt_llm._torch.pyexecutor import h2d_cache, step_inputs
+from tensorrt_llm._torch.pyexecutor import runtime_hooks as _pyexecutor_runtime_hooks
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import (
     KV_BALANCE_WINDOW,
@@ -1765,14 +1766,20 @@ def _build_runtime_hooks(
         admission_planner = Ml4HbmAwareAdmissionPlanner()
         _DEP_HBM_PLANNERS.add(admission_planner)
     tp_size = getattr(mapping, "tp_size", 0)
-    kv_cost_budget: Optional[tuple[float, float]] = (
-        (37000.0, 82100.0)
-        if enable_attention_dp and not graph_worker and isinstance(tp_size, int) and tp_size >= 8
-        else None
-    )
+    quadratic_kv_cost_budget_cls = getattr(_pyexecutor_runtime_hooks, "QuadraticKvCostBudget", None)
     extra_kwargs: dict[str, object] = {}
-    if hasattr(RuntimeHooks, "context_kv_cost_budget"):
-        extra_kwargs["context_kv_cost_budget"] = kv_cost_budget
+    if (
+        any(f.name == "context_chunk_cost_policy" for f in fields(RuntimeHooks))
+        and quadratic_kv_cost_budget_cls is not None
+    ):
+        extra_kwargs["context_chunk_cost_policy"] = (
+            quadratic_kv_cost_budget_cls(37000.0, 82100.0)
+            if enable_attention_dp
+            and not graph_worker
+            and isinstance(tp_size, int)
+            and tp_size >= 8
+            else None
+        )
     return RuntimeHooks(
         kv_cache_manager_cls=kv_cache_manager_cls or MistralLarge4PerfCacheManager,
         attention_backend_cls=MistralLarge4SteadyDSABackend if steady_decode else None,
