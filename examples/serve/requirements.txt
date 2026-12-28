@@ -1,1 +1,2 @@
-aiperf
+# AIPerf 0.14.0+ defaults GpuSummary.hostname to None for exporters without Hostname.
+aiperf>=0.14.0

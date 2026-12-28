@@ -267,9 +267,12 @@ def _check_aiperf_request_counts(artifacts: Path, workload: _Workload) -> int:
                 continue
             if not isinstance(record, dict) or ("metrics" not in record and "error" not in record):
                 continue
-            total += 1
             error = record.get("error") or {}
             metadata = record.get("metadata") or {}
+            phase = metadata.get("benchmark_phase")
+            if phase is not None and phase != "profiling":
+                continue
+            total += 1
             if (
                 error.get("code") == 499
                 or error.get("type") == "RequestCancellationError"

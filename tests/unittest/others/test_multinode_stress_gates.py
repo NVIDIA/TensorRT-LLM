@@ -8,19 +8,27 @@ import json
 import logging
 import math
 import os
+import re
+import shutil
 import sys
 import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from glob import glob
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from typing import Optional
 from unittest.mock import Mock
 
+import pandas as pd
 import pytest
 import yaml
 from jsonschema import Draft202012Validator
+from packaging.requirements import Requirement
+from packaging.specifiers import SpecifierSet
+from packaging.version import Version
 from test_common.error_utils import is_benign_line
 
 pytestmark = pytest.mark.cpu_only
@@ -35,6 +43,9 @@ def gates() -> SimpleNamespace:
     definitions = Path(__file__).resolve().parents[2] / "integration" / "defs"
     namespace = {
         "os": os,
+        "shutil": shutil,
+        "glob": glob,
+        "pd": pd,
         "Path": Path,
         "json": json,
         "deque": deque,
@@ -48,12 +59,19 @@ def gates() -> SimpleNamespace:
         "math": math,
         "yaml": yaml,
         "dataclass": dataclass,
+        "Optional": Optional,
+        "ARTIFACTS_DIR": "/tmp/artifacts",
+        "PerformanceParams": SimpleNamespace(
+            input_len_mean=128, input_len_std=0, output_len_mean=128, output_len_std=0
+        ),
+        "PRODUCTION_CLUSTER_TIMINGS": {},
     }
     sources = {
         "disaggregated/test_disaggregated.py": {
             "_FATAL_LOG_PATTERNS",
             "scan_logs_for_fatal_errors",
             "print_first_fatal_log_context",
+            "run_disaggregated_aiperf",
         },
         "stress_test/disaggregated/test_multinode.py": {
             "_generation_counters",
@@ -63,6 +81,12 @@ def gates() -> SimpleNamespace:
             "_Workload",
             "_AccuracyConfig",
             "_StressConfig",
+        },
+        "stress_test/stress_test.py": {
+            "aiperf_export_concurrency",
+            "aiperf_export_model_name",
+            "create_aiperf_command",
+            "extract_stress_test_metrics",
         },
     }
     for relative_path, names in sources.items():
@@ -485,3 +509,194 @@ def test_acceptance_requires_generation_evidence(
         ValueError, match="Acceptance checking requires speculation and per-request counters"
     ):
         gates._StressConfig.from_yaml(path)
+
+
+def _assert_requires_hostname_fix(spec: SpecifierSet) -> None:
+    assert spec, "aiperf requirement must constrain the version"
+    min_fixed = Version("0.14.0")
+    for broken in ("0.8.0", "0.9.0", "0.13.0", "0.13.99"):
+        assert Version(broken) not in spec, f"spec {spec} allows broken aiperf {broken}"
+    lower_bounds = [s for s in spec if s.operator in (">=", ">", "==", "===", "~=")]
+    assert lower_bounds and all(
+        Version(s.version.rstrip(".*")) >= min_fixed for s in lower_bounds
+    ), f"spec {spec} must require aiperf >= {min_fixed}"
+
+
+def test_aiperf_pins_include_hostname_default_fix() -> None:
+    repo_root = Path(__file__).resolve().parents[3]
+    req_line = next(
+        line.split("#", 1)[0].strip()
+        for line in (repo_root / "requirements-dev.txt").read_text().splitlines()
+        if line.split("#", 1)[0].strip().startswith("aiperf")
+    )
+    req = Requirement(req_line)
+    assert req.name == "aiperf"
+    _assert_requires_hostname_fix(req.specifier)
+    assert req.marker is not None
+    assert req.marker.evaluate({"python_version": "3.10"}) is False
+    assert req.marker.evaluate({"python_version": "3.11"}) is True
+    assert req.marker.evaluate({"python_version": "3.13"}) is True
+    assert req.marker.evaluate({"python_version": "3.14"}) is False
+
+    serve_req_line = next(
+        line.split("#", 1)[0].strip()
+        for line in (repo_root / "examples/serve/requirements.txt").read_text().splitlines()
+        if line.split("#", 1)[0].strip().startswith("aiperf")
+    )
+    serve_req = Requirement(serve_req_line)
+    assert serve_req.name == "aiperf"
+    _assert_requires_hostname_fix(serve_req.specifier)
+
+    bench_script = (
+        repo_root / "examples/disaggregated/slurm/benchmark/run_benchmark_aiperf.sh"
+    ).read_text()
+    assert "ac3d91652e5e024bfb4ac38d48603423aad666bc" not in bench_script
+    match = re.search(r"pip\s+install[^\n]*['\"]?(aiperf[^'\"\s]+)['\"]?", bench_script)
+    assert match is not None
+    bench_req = Requirement(match.group(1))
+    assert bench_req.name == "aiperf"
+    _assert_requires_hostname_fix(bench_req.specifier)
+
+
+def test_extract_stress_test_metrics_handles_014_and_legacy_exports(
+    gates: SimpleNamespace, tmp_path: Path
+) -> None:
+    for label, make_config in (
+        (
+            "aiperf_014",
+            lambda c: {
+                "models": {"items": [{"name": "Qwen3-0.6B"}]},
+                "phases": [
+                    {"name": "warmup", "exclude_from_results": True, "concurrency": 2},
+                    {"name": "profiling", "kind": "profiling", "concurrency": c},
+                ],
+            },
+        ),
+        (
+            "legacy",
+            lambda c: {
+                "endpoint": {"model_names": ["Qwen3-0.6B"]},
+                "loadgen": {"concurrency": c},
+            },
+        ),
+    ):
+        root = tmp_path / label
+        # One conventionally named dir and one custom dir for the same model:
+        # fallback model attribution must group both under Qwen3-0.6B.
+        dirs = [
+            (root / "Qwen3-0.6B-openai-completions-concurrency64", 64, 10.0, 1000.0),
+            (root / "custom_dir_concurrency128", 128, 20.0, 2000.0),
+        ]
+        for run_dir, conc, req_tp, tok_tp in dirs:
+            run_dir.mkdir(parents=True)
+            payload = {
+                "input_config": make_config(conc),
+                "request_throughput": {"avg": req_tp},
+                "output_token_throughput": {"avg": tok_tp},
+            }
+            (run_dir / "profile_export_aiperf.json").write_text(json.dumps(payload))
+
+        results = gates.extract_stress_test_metrics(artifacts_dir=str(root))
+        assert list(results.keys()) == ["Qwen3-0.6B"]
+        assert results["Qwen3-0.6B"]["concurrency"] == 128
+        assert results["Qwen3-0.6B"]["throughput"] == 2000.0
+
+
+def test_aiperf_export_concurrency_reads_phases_and_legacy_layouts(
+    gates: SimpleNamespace,
+) -> None:
+    assert (
+        gates.aiperf_export_concurrency(
+            {
+                "phases": [
+                    {"name": "warmup", "exclude_from_results": True, "concurrency": 4},
+                    {"name": "profiling", "kind": "profiling", "concurrency": 128},
+                ]
+            }
+        )
+        == 128
+    )
+    assert gates.aiperf_export_concurrency({"loadgen": {"concurrency": 64}}) == 64
+    assert (
+        gates.aiperf_export_concurrency({"perf_analyzer": {"stimulus": {"concurrency": 32}}}) == 32
+    )
+    assert gates.aiperf_export_concurrency({}) == 0
+
+
+def test_multinode_request_counts_exclude_warmup_phase(
+    gates: SimpleNamespace, minimax_workload, tmp_path: Path
+) -> None:
+    workload = replace(
+        minimax_workload, request_count=2, min_cancelled_requests=0, min_successful_requests=2
+    )
+    lines = [
+        json.dumps({"metadata": {"benchmark_phase": "warmup"}, "metrics": {}}),
+        json.dumps({"metadata": {"benchmark_phase": "profiling"}, "metrics": {}}),
+        json.dumps({"metadata": {"benchmark_phase": "profiling"}, "metrics": {}}),
+    ]
+    (tmp_path / "profile_export.jsonl").write_text("\n".join(lines) + "\n")
+    assert gates._check_aiperf_request_counts(tmp_path, workload) == 2
+
+
+def test_stress_and_disagg_aiperf_commands_bound_dataset_and_preserve_telemetry(
+    gates: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stress_cmd = gates.create_aiperf_command(
+        "test-model",
+        "/models/test-model",
+        50000,
+        512,
+        "http://127.0.0.1:8000",
+        artifact_dir=str(tmp_path / "aiperf"),
+    )
+    assert stress_cmd[stress_cmd.index("--request-count") + 1] == "50000"
+    assert stress_cmd[stress_cmd.index("--num-dataset-entries") + 1] == "100"
+    assert "--no-gpu-telemetry" not in stress_cmd
+
+    recorded_cmds: list[list[str]] = []
+    recorded_expected: list[int | None] = []
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    proc = SimpleNamespace(process=Mock(), log_path=str(work_dir / "worker.log"))
+
+    globals_dict = gates.run_disaggregated_aiperf.__globals__
+    monkeypatch.setitem(
+        globals_dict,
+        "setup_disagg_cluster",
+        lambda *a, **k: ({"hostname": "127.0.0.1"}, [proc], [proc], proc, 8000, str(work_dir)),
+    )
+    monkeypatch.setitem(globals_dict, "wait_for_server", lambda *a, **k: True)
+    monkeypatch.setitem(
+        globals_dict, "check_call", lambda cmd, **k: recorded_cmds.append(list(cmd))
+    )
+    monkeypatch.setitem(globals_dict, "scan_logs_for_fatal_errors", lambda *a, **k: {})
+    monkeypatch.setitem(
+        globals_dict,
+        "enforce_aiperf_error_rate",
+        lambda *a, **k: recorded_expected.append(k.get("expected_records")),
+    )
+    monkeypatch.setitem(globals_dict, "terminate", lambda *a, **k: None)
+    monkeypatch.setitem(globals_dict, "archive_process_logs", lambda *a, **k: None)
+
+    cases = [
+        (4, 8, "8", "100", 8),
+        (4, None, "10", "64", 10),
+        (8, None, "16", "64", 16),
+    ]
+    for concurrency, request_count, exp_req, exp_entries, exp_gate in cases:
+        recorded_cmds.clear()
+        recorded_expected.clear()
+        gates.run_disaggregated_aiperf(
+            config_file=str(tmp_path / "config.yaml"),
+            model_path="/models/test-model",
+            concurrency=concurrency,
+            request_count=request_count,
+            env={},
+            cwd=str(tmp_path),
+        )
+        assert len(recorded_cmds) == 1
+        cmd = recorded_cmds[0]
+        assert cmd[cmd.index("--request-count") + 1] == exp_req
+        assert cmd[cmd.index("--num-dataset-entries") + 1] == exp_entries
+        assert "--no-gpu-telemetry" not in cmd
+        assert recorded_expected == [exp_gate]

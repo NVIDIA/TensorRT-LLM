@@ -939,6 +939,37 @@ def stress_test(config,
             os.unlink(extra_llm_options_path)
 
 
+def aiperf_export_concurrency(input_config):
+    """Return the profiling concurrency from an aiperf export input_config.
+
+    Reads phases[] for AIPerf 0.13+ exports, skipping excluded warmup phases,
+    and falls back to legacy loadgen and perf_analyzer layouts.
+    """
+    for phase in input_config.get("phases") or []:
+        if not phase.get("exclude_from_results") and phase.get("concurrency"):
+            return phase["concurrency"]
+    return ((input_config.get("loadgen") or {}).get("concurrency")
+            or ((input_config.get("perf_analyzer") or {}).get("stimulus")
+                or {}).get("concurrency") or 0)
+
+
+def aiperf_export_model_name(input_config):
+    """Return the model name from an aiperf export input_config.
+
+    Reads models.items[].name for AIPerf 0.13+ exports and falls back to
+    legacy endpoint.model_names and top-level model_names layouts.
+    """
+    for item in (input_config.get("models") or {}).get("items") or []:
+        if isinstance(item, dict) and item.get("name"):
+            return item["name"]
+    names = (input_config.get("endpoint") or {}).get("model_names")
+    if not names:
+        names = input_config.get("model_names")
+    if isinstance(names, list):
+        return names[0] if names else "unknown"
+    return names or "unknown"
+
+
 def create_aiperf_command(model_name,
                           model_path,
                           request_count,
@@ -1002,6 +1033,9 @@ def create_aiperf_command(model_name,
         str(output_len_std),
         "--request-count",
         str(request_count),
+        # Keep synthetic dataset generation bounded for large request counts.
+        "--num-dataset-entries",
+        "100",
         "--concurrency",
         str(concurrency),
         "--output-artifact-dir",
@@ -1497,27 +1531,16 @@ def extract_stress_test_metrics(artifacts_dir=None, current_model=None):
                                             {}).get("avg", 0)
                 tokThroughput = results.get("output_token_throughput",
                                             {}).get("avg", 0)
-                conCurrency = results.get("input_config",
-                                          {}).get("loadgen",
-                                                  {}).get("concurrency", 0)
-                if conCurrency == 0:
-                    conCurrency = results.get("input_config", {}).get(
-                        "perf_analyzer", {}).get("stimulus",
-                                                 {}).get("concurrency", 0)
+                conCurrency = aiperf_export_concurrency(
+                    results.get("input_config") or {})
 
                 # Try to determine model name from directory structure first
                 if first_dir in model_name_map:
                     modelName = model_name_map[first_dir]
                 else:
                     # Fall back to model name from JSON if we can't extract from directory
-                    modelName = results.get("input_config", {}).get(
-                        "endpoint", {}).get("model_names", None)
-                    if modelName is None:
-                        modelName = results.get("input_config",
-                                                {}).get("model_names",
-                                                        ["unknown"])
-                    modelName = modelName[0] if isinstance(modelName,
-                                                           list) else modelName
+                    modelName = aiperf_export_model_name(
+                        results.get("input_config") or {})
 
             # Check that values are valid before appending
             if reqThroughput and tokThroughput and conCurrency and modelName:
