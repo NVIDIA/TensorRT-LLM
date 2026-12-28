@@ -47,7 +47,7 @@ index 1a7628d3..7f4cc6d0 100644
      std::thread promotion_thread_;
  
 diff --git a/mooncake-store/src/file_storage.cpp b/mooncake-store/src/file_storage.cpp
-index 14813d55..8436e4e4 100644
+index 43d91700..c07ed26d 100644
 --- a/mooncake-store/src/file_storage.cpp
 +++ b/mooncake-store/src/file_storage.cpp
 @@ -24,6 +24,29 @@ namespace mooncake {
@@ -120,7 +120,7 @@ index 14813d55..8436e4e4 100644
      if (ssd_egm_registration_attempted_) {
          const auto result = client_->unregisterLocalMemory(ssd_egm_owner_->base(), true);
          if (!result) {
-@@ -1162,8 +1204,11 @@ tl::expected<void, ErrorCode> FileStorage::PromoteOneKeyFromLocalDisk(
+@@ -1167,8 +1209,11 @@ tl::expected<void, ErrorCode> FileStorage::PromoteOneKeyFromLocalDisk(
      }
  
      // No segment preference from the client: let master pick from any
@@ -134,7 +134,7 @@ index 14813d55..8436e4e4 100644
  
      auto alloc_result = client_->PromotionAllocStart(
          key, tenant_id, static_cast<uint64_t>(size), preferred_segments);
-@@ -1199,6 +1244,9 @@ tl::expected<void, ErrorCode> FileStorage::PromoteOneKeyFromLocalDisk(
+@@ -1204,6 +1249,9 @@ tl::expected<void, ErrorCode> FileStorage::PromoteOneKeyFromLocalDisk(
      // throttling or RDMA flakes saturate promotion_queue_limit_
      // for the full reaper TTL.
      PromotionStateGuard guard(client_.get(), key, tenant_id);
@@ -144,7 +144,7 @@ index 14813d55..8436e4e4 100644
  
      // (a) Allocate an O_DIRECT-aligned staging buffer and read the bytes
      // from the local SSD backend into it. AllocateBatch returns a
-@@ -1391,8 +1439,13 @@ void FileStorage::RunPromotionBatch(const std::vector<PromotionTaskItem>& tasks,
+@@ -1396,8 +1444,13 @@ void FileStorage::RunPromotionBatch(const std::vector<PromotionTaskItem>& tasks,
                  continue;
              }
              ++attempted;
@@ -159,7 +159,7 @@ index 14813d55..8436e4e4 100644
              if (!alloc_result) {
                  VLOG(1) << "PromotionAllocStart failed for key=" << task.key
                          << ", error=" << alloc_result.error()
-@@ -1409,11 +1462,17 @@ void FileStorage::RunPromotionBatch(const std::vector<PromotionTaskItem>& tasks,
+@@ -1414,11 +1467,17 @@ void FileStorage::RunPromotionBatch(const std::vector<PromotionTaskItem>& tasks,
                  }
                  continue;
              }
@@ -180,7 +180,7 @@ index 14813d55..8436e4e4 100644
          }
          if (staged.empty()) {
              continue;
-@@ -1622,9 +1681,75 @@ tl::expected<void, ErrorCode> FileStorage::RegisterLocalMemory() {
+@@ -1627,9 +1686,75 @@ tl::expected<void, ErrorCode> FileStorage::RegisterLocalMemory() {
          LOG(ERROR) << "Failed to register local memory: " << error_code.error();
          return error_code;
      }

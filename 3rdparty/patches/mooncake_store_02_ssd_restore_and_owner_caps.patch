@@ -454,7 +454,7 @@ index 3af1ab91..d2e895aa 100644
  
  tl::expected<EgmStorePoolConfig, ErrorCode> ParseEgmStorePoolConfig(
 diff --git a/mooncake-store/src/file_storage.cpp b/mooncake-store/src/file_storage.cpp
-index efb4ef0c..14813d55 100644
+index efb4ef0c..43d91700 100644
 --- a/mooncake-store/src/file_storage.cpp
 +++ b/mooncake-store/src/file_storage.cpp
 @@ -1,12 +1,16 @@
@@ -628,7 +628,7 @@ index efb4ef0c..14813d55 100644
      }
  
      auto bucket_backend =
-@@ -685,14 +773,69 @@ tl::expected<void, ErrorCode> FileStorage::NotifyEvictedDiskReplicas(
+@@ -685,14 +773,74 @@ tl::expected<void, ErrorCode> FileStorage::NotifyEvictedDiskReplicas(
      std::optional<ErrorCode> first_error;
      std::unordered_map<TenantId, std::vector<std::string>, TenantIdHash>
          keys_by_tenant;
@@ -664,7 +664,12 @@ index efb4ef0c..14813d55 100644
 +            if (results.size() == keys.size() && AllRpcFail(results)) {
 +                auto plain = client_->BatchEvictDiskReplica(
 +                    keys, tenant_id.value(), ReplicaType::LOCAL_DISK);
-+                if (plain.size() != keys.size() || AllRpcFail(plain)) {
++                const bool plain_worked =
++                    plain.size() == keys.size() &&
++                    std::none_of(plain.begin(), plain.end(), [](const auto& r) {
++                        return !r && r.error() == ErrorCode::RPC_FAIL;
++                    });
++                if (!plain_worked) {
 +                    LOG(WARNING) << "[SecondChance] second-chance and plain "
 +                                    "eviction RPCs both failed for "
 +                                 << keys.size()
@@ -700,7 +705,7 @@ index efb4ef0c..14813d55 100644
          if (results.size() != keys.size()) {
              LOG(ERROR) << "BatchEvictDiskReplica returned " << results.size()
                         << " result(s) for " << keys.size()
-@@ -711,6 +854,13 @@ tl::expected<void, ErrorCode> FileStorage::NotifyEvictedDiskReplicas(
+@@ -711,6 +859,13 @@ tl::expected<void, ErrorCode> FileStorage::NotifyEvictedDiskReplicas(
                          << keys[i] << ", tenant_id=" << tenant_id;
                      continue;
                  }
@@ -714,7 +719,7 @@ index efb4ef0c..14813d55 100644
                  if (!first_error.has_value()) {
                      first_error = results[i].error();
                  }
-@@ -896,7 +1046,9 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
+@@ -896,7 +1051,9 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
      // Drive any pending L2->L1 promotion work for this client. Failures
      // inside ProcessPromotionTasks are logged per-key and do not propagate;
      // promotion is best-effort and must never break offload.
@@ -725,7 +730,7 @@ index efb4ef0c..14813d55 100644
  
      // Proactive disk watermarks keep LOCAL_DISK usage below the configured
      // low watermark even when no new write arrives to trigger reactive
-@@ -1052,32 +1204,17 @@ tl::expected<void, ErrorCode> FileStorage::PromoteOneKeyFromLocalDisk(
+@@ -1052,32 +1209,17 @@ tl::expected<void, ErrorCode> FileStorage::PromoteOneKeyFromLocalDisk(
      // from the local SSD backend into it. AllocateBatch returns a
      // shared_ptr<AllocatedBatch> whose BufferHandles RAII-release the
      // staging space when the local goes out of scope.
@@ -766,7 +771,7 @@ index efb4ef0c..14813d55 100644
      ErrorCode write_err = client_->PromotionWrite(
          alloc_result.value().memory_descriptor, tx_slices);
      if (write_err != ErrorCode::OK) {
-@@ -1181,6 +1318,11 @@ std::optional<int64_t> FileStorage::LookupLocalObjectSize(
+@@ -1181,6 +1323,11 @@ std::optional<int64_t> FileStorage::LookupLocalObjectSize(
  }
  
  tl::expected<void, ErrorCode> FileStorage::ProcessPromotionTasks() {
@@ -778,7 +783,7 @@ index efb4ef0c..14813d55 100644
      if (client_ == nullptr) {
          return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
      }
-@@ -1199,25 +1341,213 @@ tl::expected<void, ErrorCode> FileStorage::ProcessPromotionTasks() {
+@@ -1199,25 +1346,213 @@ tl::expected<void, ErrorCode> FileStorage::ProcessPromotionTasks() {
                       << heartbeat_result.error();
          return tl::make_unexpected(heartbeat_result.error());
      }
@@ -1002,7 +1007,7 @@ index efb4ef0c..14813d55 100644
  }
  
  tl::expected<void, ErrorCode> FileStorage::BatchLoad(
-@@ -1284,9 +1614,10 @@ tl::expected<void, ErrorCode> FileStorage::RegisterLocalMemory() {
+@@ -1284,9 +1619,10 @@ tl::expected<void, ErrorCode> FileStorage::RegisterLocalMemory() {
      // every remote read of an offloaded object fails with "No rkey for MR
      // access" (the pool is only reachable through the address-range lookup,
      // and with remote_accessible=false the rkey array is left empty).
@@ -1015,7 +1020,7 @@ index efb4ef0c..14813d55 100644
      if (!error_code) {
          LOG(ERROR) << "Failed to register local memory: " << error_code.error();
          return error_code;
-@@ -1347,6 +1678,12 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
+@@ -1347,6 +1683,12 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
              }
              alloc_result = allocator.allocate(alloc_size);
          }
@@ -1028,7 +1033,7 @@ index efb4ef0c..14813d55 100644
          if (!alloc_result) {
              return tl::make_unexpected(ErrorCode::BUFFER_OVERFLOW);
          }
-@@ -1405,17 +1742,31 @@ tl::expected<bool, ErrorCode> FileStorage::Exists(const std::string& key) {
+@@ -1405,17 +1747,35 @@ tl::expected<bool, ErrorCode> FileStorage::Exists(const std::string& key) {
  }
  
  bool FileStorage::ReleaseBuffer(uint64_t batch_id) {
@@ -1058,9 +1063,13 @@ index efb4ef0c..14813d55 100644
 +    // Promote-on-restore: the transfer is done and the staging bytes are the
 +    // SSD bytes; keep them briefly for a promotion of the same page.
 +    if (restore_cache_) {
++        // The batch keeps every staging allocation alive, direct-I/O padding
++        // included.
++        size_t held = 0;
++        for (const auto& handle : batch->handles) held += handle.size();
 +        for (const auto& [storage_key, slice] : batch->slices) {
 +            restore_cache_->Insert(storage_key, batch, slice.ptr, slice.size,
-+                                   static_cast<size_t>(batch->total_size));
++                                   held);
 +        }
      }
 -    VLOG(1) << "batch_id " << batch_id
