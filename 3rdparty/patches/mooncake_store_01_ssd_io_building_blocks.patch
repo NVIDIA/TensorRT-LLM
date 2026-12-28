@@ -878,11 +878,24 @@ index 00000000..8e3e249f
 +}
 +
 +}  // namespace mooncake::detail
+diff --git a/mooncake-transfer-engine/include/transport/nvlink_transport/nvlink_transport.h b/mooncake-transfer-engine/include/transport/nvlink_transport/nvlink_transport.h
+index 859734e2..91407441 100644
+--- a/mooncake-transfer-engine/include/transport/nvlink_transport/nvlink_transport.h
++++ b/mooncake-transfer-engine/include/transport/nvlink_transport/nvlink_transport.h
+@@ -148,6 +148,8 @@ class NvlinkTransport : public Transport {
+         void* shm_addr;
+         uint64_t length;
+         int device_id{-1};
++        // The exported handle the mapping was opened from.
++        std::string shm_name;
+     };
+ 
+     std::unordered_map<std::pair<uint64_t, uint64_t>, OpenedShmEntry, PairHash>
 diff --git a/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp b/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp
-index 1804f9a4..d3df9bb6 100644
+index 1804f9a4..8eb65954 100644
 --- a/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp
 +++ b/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp
-@@ -1319,116 +1319,149 @@ int NvlinkTransport::unregisterLocalMemory(void *addr, bool update_metadata) {
+@@ -1319,116 +1319,153 @@ int NvlinkTransport::unregisterLocalMemory(void *addr, bool update_metadata) {
  int NvlinkTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
                                                   uint64_t length,
                                                   uint64_t target_id) {
@@ -927,15 +940,17 @@ index 1804f9a4..d3df9bb6 100644
 +        return ERR_INVALID_ARGUMENT;
 +    }
 +    const auto &entry = *region;
-+    // A mapping opened for an earlier registration at the same address
-+    // covers that registration's length only. Refuse a request it does not
-+    // cover rather than map past it.
++    // A mapping opened for an earlier registration at the same address maps
++    // that registration's memory. Refuse a request against another one
++    // (another handle or length) rather than read or write the old memory.
 +    auto stale_mapping = [&](const OpenedShmEntry &opened) {
-+        if (opened.length == entry.length) return false;
++        if (opened.length == entry.length && opened.shm_name == entry.shm_name)
++            return false;
 +        LOG(ERROR) << "NVLink mapping of segment " << target_id << " at "
-+                   << (void *)entry.addr << " covers " << opened.length
-+                   << " bytes, but the segment now registers "
-+                   << entry.length << " bytes there";
++                   << (void *)entry.addr << " was opened for another "
++                   << "registration (" << opened.length << " bytes); the "
++                   << "segment now registers " << entry.length
++                   << " bytes there";
 +        return true;
 +    };
 +    remap_lock_.lockShared();
@@ -995,6 +1010,7 @@ index 1804f9a4..d3df9bb6 100644
 +            OpenedShmEntry shm_entry;
 +            shm_entry.shm_addr = shm_addr;
 +            shm_entry.length = entry.length;
++            shm_entry.shm_name = entry.shm_name;
  #ifdef USE_MUSA
 -                    shm_entry.device_id = ipc_device;
 +            shm_entry.device_id = ipc_device;
@@ -1116,6 +1132,7 @@ index 1804f9a4..d3df9bb6 100644
 +            OpenedShmEntry shm_entry;
 +            shm_entry.shm_addr = shm_addr;
 +            shm_entry.length = entry.length;
++            shm_entry.shm_name = entry.shm_name;
 +            remap_entries_[std::make_pair(target_id, entry.addr)] =
 +                shm_entry;
 +        } else {
