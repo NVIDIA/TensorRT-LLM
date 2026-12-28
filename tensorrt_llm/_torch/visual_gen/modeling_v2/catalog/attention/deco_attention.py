@@ -114,10 +114,8 @@ def _launch(
         qk=recipe.qk_dtype,
         rank=(recipe.q_channels, recipe.k_channels),
         bases=recipe.basis,
-        qk_smoothing=True,
         q_sample_rate=recipe.q_sample_rate,
         k_sample_rate=recipe.k_sample_rate,
-        min_sample_rows=_kernels().constants.MIN_SAMPLE_ROWS,
         key_padding_mask=key_padding_mask,
         token_tags=token_tags,
     )
