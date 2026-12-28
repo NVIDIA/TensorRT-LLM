@@ -51,6 +51,7 @@ Enable/disable with ``TRTLLM_TEST_REUSE_SESSION`` (default on; ``0`` disables).
 Disabled under pytest-xdist workers (parallel tests would multiply live pools).
 """
 
+import inspect
 import os
 import sys
 import threading
@@ -95,6 +96,13 @@ def _escalation_windows(timeout: float) -> tuple[float, float]:
     return min(max(timeout, 1.0), 5.0), min(max(timeout, 1.0), 30.0)
 
 
+def _safe_log(msg: str) -> None:
+    try:
+        print(msg, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
 def _reap_retires(timeout: float | None = None) -> None:
     """Join in-flight retire threads (bounded); no-op when none are running.
 
@@ -114,14 +122,17 @@ def _reap_retires(timeout: float | None = None) -> None:
     if timeout is None:
         timeout = _RETIRE_TIMEOUT_S + sum(_escalation_windows(_RETIRE_TIMEOUT_S)) + 5.0
     with _RETIRE_LOCK:
-        in_flight, _RETIRE_THREADS[:] = list(_RETIRE_THREADS), []
+        in_flight = list(_RETIRE_THREADS)
     for t in in_flight:
         t.join(timeout=timeout)
         if t.is_alive():
-            print(
-                f"[session-reuse] WARNING: pool retirement did not finish within {timeout:g}s",
-                flush=True,
+            _safe_log(
+                f"[session-reuse] WARNING: pool retirement did not finish within {timeout:g}s"
             )
+    with _RETIRE_LOCK:
+        for t in in_flight:
+            if not t.is_alive() and t in _RETIRE_THREADS:
+                _RETIRE_THREADS.remove(t)
 
 
 def _worker_start_time(pid: int) -> bytes | None:
@@ -217,17 +228,15 @@ def _escalate_pool_shutdowns(
             lingering.append(pool)
     for pool, _ in wedged:
         killed = _kill_recorded_workers(pool)
-        print(
+        _safe_log(
             "[session-reuse] WARNING: pool shutdown did not finish within "
-            f"{timeout:g}s; sent SIGKILL to {killed} recorded worker(s)",
-            flush=True,
+            f"{timeout:g}s; sent SIGKILL to {killed} recorded worker(s)"
         )
     for pool in lingering:
         killed = _kill_recorded_workers(pool)
-        print(
+        _safe_log(
             "[session-reuse] WARNING: pool shut down but its workers were still "
-            f"alive after {timeout:g}s; sent SIGKILL to {killed} recorded worker(s)",
-            flush=True,
+            f"alive after {timeout:g}s; sent SIGKILL to {killed} recorded worker(s)"
         )
 
     # Killing a wedged worker releases its GPU allocation, and lets the
@@ -294,6 +303,26 @@ def _describe_mismatch(spawn_snap, now_snap, uses, max_uses):
     return "snapshot mismatch"
 
 
+def _shutdown_nonblocking(real: _PoolSession) -> None:
+    """Invoke ``real.shutdown(wait=False)`` synchronously.
+
+    Falls back to ``real.shutdown()`` only for minimal test fakes whose
+    ``shutdown`` signature accepts no ``wait`` parameter.
+    """
+    fn = real.shutdown
+    try:
+        sig = inspect.signature(fn)
+        accepts_wait = "wait" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        accepts_wait = True
+    if accepts_wait:
+        fn(wait=False)
+    else:
+        fn()
+
+
 class _ReusableSession:
     """A pool wrapper whose ``shutdown()`` returns it to the cache.
 
@@ -309,73 +338,196 @@ class _ReusableSession:
     def __init__(self, real, cache):
         self._real = real
         self._cache = cache
+        self._lock = threading.Lock()
         self._dead = False
         self._exit_joins_released = False
         self._released = False
+        self._returned_to_cache = False
+        self._inflight_submits = 0
+        self._submit_failed = False
+        self._submitted_futures = []
         self._failed_items_at_acquire = cache.failed_items
 
     def __getattr__(self, name):
         # Only fires for names NOT set on the wrapper (plain attribute reads
         # of _real/_cache/... resolve normally, no recursion hazard). Reads
         # after release stay delegated (harmless); destructive calls are
-        # gated in shutdown()/release_exit_joins()/abandon()/shutdown_abort()
-        # below.
+        # gated in submit()/submit_sync()/shutdown()/release_exit_joins()/
+        # abandon()/shutdown_abort() below.
         return getattr(self.__dict__["_real"], name)
 
+    def submit(self, *args, **kwargs):
+        with self._lock:
+            if self._released or self._dead:
+                raise RuntimeError("MpiPoolSession is already shut down")
+            self._inflight_submits += 1
+        try:
+            futures = self._real.submit(*args, **kwargs)
+        except BaseException:
+            with self._lock:
+                self._inflight_submits -= 1
+                self._submit_failed = True
+            raise
+        with self._lock:
+            self._inflight_submits -= 1
+            if isinstance(futures, (list, tuple)) and not self._released and not self._dead:
+                self._submitted_futures.extend(futures)
+        return futures
+
+    def submit_sync(self, *args, **kwargs):
+        submit_fn = getattr(self._real, "submit", None)
+        if callable(submit_fn):
+            futures = self.submit(*args, **kwargs)
+            return [future.result() for future in futures]
+        with self._lock:
+            if self._released or self._dead:
+                raise RuntimeError("MpiPoolSession is already shut down")
+            self._inflight_submits += 1
+        try:
+            return self._real.submit_sync(*args, **kwargs)
+        except BaseException:
+            with self._lock:
+                self._submit_failed = True
+            raise
+        finally:
+            with self._lock:
+                self._inflight_submits -= 1
+
     def _is_real_dead(self) -> bool:
-        return bool(
+        if (
             self._exit_joins_released
             or getattr(self._real, "_pool_dead", False)
             or getattr(self._real, "_abandoned", False)
-        )
+        ):
+            return True
+        check_error = getattr(self._real, "check_worker_error", None)
+        if callable(check_error):
+            try:
+                if check_error() is not None:
+                    return True
+            except Exception:
+                return True
+        return False
+
+    def _future_state(self) -> tuple[bool, bool]:
+        has_failed = False
+        has_pending = False
+        for fut in self._submitted_futures:
+            done_fn = getattr(fut, "done", None)
+            if not callable(done_fn):
+                continue
+            if not done_fn():
+                has_pending = True
+                continue
+            cancelled_fn = getattr(fut, "cancelled", None)
+            if callable(cancelled_fn) and cancelled_fn():
+                has_failed = True
+                break
+            exc_fn = getattr(fut, "exception", None)
+            if callable(exc_fn):
+                try:
+                    if exc_fn() is not None:
+                        has_failed = True
+                        break
+                except BaseException:
+                    has_failed = True
+                    break
+        return has_failed, has_pending
+
+    def _retire_dead(self) -> None:
+        try:
+            self._real.release_exit_joins()
+        finally:
+            try:
+                _shutdown_nonblocking(self._real)
+            finally:
+                self._cache._reap_dead_workers(self._real)
 
     def shutdown(self, *args, **kwargs):
-        if self._dead or self._released:
+        with self._lock:
+            if self._dead or self._released:
+                return
+            real_dead = self._is_real_dead()
+            has_failed, has_pending = self._future_state()
+            dead = real_dead or has_failed
+            has_inflight = self._inflight_submits > 0
+            submit_failed = self._submit_failed
+            test_failed = self._cache.failed_items > self._failed_items_at_acquire
+            self._released = True
+            self._submitted_futures.clear()
+            if dead:
+                self._dead = True
+                self._exit_joins_released = True
+                self._cache._forget(self._real)
+                action = "retire_dead"
+                reason = (
+                    "submitted future failed before shutdown"
+                    if has_failed and not real_dead
+                    else "marked dead before shutdown"
+                )
+            elif has_pending or has_inflight or submit_failed:
+                self._dead = True
+                self._cache._forget(self._real)
+                action = "retire_graceful"
+                reason = (
+                    "submit failed while pool was checked out"
+                    if submit_failed
+                    else "submitted futures still pending at shutdown"
+                )
+            elif test_failed:
+                self._dead = True
+                self._cache._forget(self._real)
+                action = "retire_graceful"
+                reason = "a test failed while it was checked out"
+            elif self._cache._try_cache(self._real):
+                self._returned_to_cache = True
+                action = "cached"
+                reason = ""
+            else:
+                self._dead = True
+                action = "retire_duplicate"
+                reason = ""
+
+        if action == "retire_dead":
+            _safe_log(f"[session-reuse] retiring pool: {reason}")
+            self._retire_dead()
             return
-        self._released = True
-        if self._is_real_dead():
-            print(
-                "[session-reuse] retiring pool: marked dead before shutdown",
-                flush=True,
-            )
+        if action == "retire_graceful":
+            _safe_log(f"[session-reuse] retiring pool: {reason}")
             self._cache._retire(self._real)
             return
-        if self._cache.failed_items > self._failed_items_at_acquire:
-            # The pool may carry worker-side state the health probe cannot
-            # see (the failure fence's reason): never hand it out again.
-            print(
-                "[session-reuse] retiring pool: a test failed while it was checked out",
-                flush=True,
-            )
+        if action == "retire_duplicate":
             self._cache._retire(self._real)
-            return
-        self._cache._release(self._real)
 
     def release_exit_joins(self):
-        if self._released:
-            return None
-        self._exit_joins_released = True
-        self._cache._forget(self._real)
+        with self._lock:
+            if self._returned_to_cache:
+                return None
+            self._exit_joins_released = True
+            self._cache._forget(self._real)
         return self._real.release_exit_joins()
 
     def abandon(self):
-        if self._dead or self._released:
-            return None
-        self._dead = True
-        self._exit_joins_released = True
-        self._released = True
-        self._cache._forget(self._real)
-        self._real.release_exit_joins()
-        self._cache._retire(self._real)
+        with self._lock:
+            if self._dead or self._released:
+                return None
+            self._dead = True
+            self._exit_joins_released = True
+            self._released = True
+            self._submitted_futures.clear()
+            self._cache._forget(self._real)
+        self._retire_dead()
         return None
 
     def shutdown_abort(self, *args, **kwargs):
-        if self._released:
-            # The pool went back to the cache at shutdown() and may already
-            # belong to the NEXT test: never kill it from a late error path.
-            return None
-        self._dead = True
-        self._cache._forget(self._real)
+        with self._lock:
+            if self._released:
+                # The pool was already returned to the cache or claimed for
+                # teardown: never kill a recycled pool or start a duplicate abort.
+                return None
+            self._dead = True
+            self._submitted_futures.clear()
+            self._cache._forget(self._real)
         return self._real.shutdown_abort(*args, **kwargs)
 
 
@@ -457,21 +609,71 @@ class SessionReuseCache:
             shutdown = threading.Thread(
                 target=_shutdown, name="session-reuse-shutdown", daemon=True
             )
-            shutdown.start()
+            try:
+                shutdown.start()
+            except RuntimeError:
+                try:
+                    real.release_exit_joins()
+                finally:
+                    _shutdown_nonblocking(real)
+                return
             if _escalate_pool_shutdowns([real], [shutdown], timeout):
-                print(
+                _safe_log(
                     "[session-reuse] WARNING: a retired pool's shutdown thread "
-                    "remains after worker termination",
-                    flush=True,
+                    "remains after worker termination"
                 )
 
         t = threading.Thread(target=_dispose, daemon=True, name="session-reuse-retire")
-        t.start()
-        # Track in-flight disposals so drain() can reap them at natural
-        # rendezvous points (failure fence / session finish) with a bounded
-        # join; the hot path stays non-blocking and daemon=True still
-        # guarantees a wedged disposal cannot hang interpreter exit.
+        # Track in-flight disposals atomically with thread start so concurrent
+        # _reap_retires() / drain() callers cannot miss a running disposal.
         with _RETIRE_LOCK:
+            try:
+                t.start()
+            except RuntimeError:
+                started = False
+            else:
+                _RETIRE_THREADS.append(t)
+                started = True
+        if not started:
+            if broken:
+                _kill_recorded_workers(real)
+            try:
+                real.release_exit_joins()
+            finally:
+                _shutdown_nonblocking(real)
+
+    @staticmethod
+    def _reap_dead_workers(real: _PoolSession) -> None:
+        """Defer worker reaping for a dead pool already stopped with ``shutdown(wait=False)``.
+
+        Past ``_RETIRE_TIMEOUT_S``, any recorded worker still alive is SIGKILLed
+        and waited on for the bounded reap window. If interpreter finalization
+        rejects starting the reaper thread, skip deferred reaping rather than
+        failing teardown after nonblocking shutdown has already run.
+        """
+        pids = getattr(real, "_reuse_worker_pids", ())
+        if not any(start_time is not None for _, start_time in pids):
+            return
+        timeout = _RETIRE_TIMEOUT_S
+
+        def _reap() -> None:
+            deadline = time.monotonic() + timeout
+            if _recorded_workers_exited(real, deadline):
+                return
+            killed = _kill_recorded_workers(real)
+            _safe_log(
+                "[session-reuse] WARNING: dead pool workers were still alive "
+                f"after {timeout:g}s; sent SIGKILL to {killed} recorded worker(s)"
+            )
+            reap_window, _ = _escalation_windows(timeout)
+            _recorded_workers_exited(real, time.monotonic() + reap_window)
+
+        t = threading.Thread(target=_reap, daemon=True, name="session-reuse-reap")
+        with _RETIRE_LOCK:
+            try:
+                t.start()
+            except RuntimeError:
+                return
             _RETIRE_THREADS.append(t)
 
     # ---- factory installed at the pool-creation seam ----
@@ -627,14 +829,18 @@ class SessionReuseCache:
         real._reuse_worker_pids = getattr(real, "_worker_identities", ())
         return real
 
-    def _release(self, real):
+    def _try_cache(self, real) -> bool:
         real._reuse_uses += 1
         with self._lock:
             prior = self._pools.get(real.n_workers)
             if prior is not None and prior is not real:
-                self._retire(real)  # a pool of this size is already cached
-                return
+                return False
             self._pools[real.n_workers] = real
+            return True
+
+    def _release(self, real):
+        if not self._try_cache(real):
+            self._retire(real)  # a pool of this size is already cached
 
     def _forget(self, real):
         with self._lock:
