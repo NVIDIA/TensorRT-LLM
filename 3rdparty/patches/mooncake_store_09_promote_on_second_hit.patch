@@ -29,7 +29,7 @@ index d2f05016..bc9439f9 100644
      void ParEnqueue(const std::shared_ptr<AllocatedBatch>& batch);
      void ParWorker();
 diff --git a/mooncake-store/src/file_storage.cpp b/mooncake-store/src/file_storage.cpp
-index 8185922d..00f8f179 100644
+index fb80a022..bcf28d67 100644
 --- a/mooncake-store/src/file_storage.cpp
 +++ b/mooncake-store/src/file_storage.cpp
 @@ -188,11 +188,20 @@ FileStorage::FileStorage(const FileStorageConfig& config,
@@ -54,7 +54,7 @@ index 8185922d..00f8f179 100644
      }
      if (promotion_local_only_) {
          LOG(WARNING) << "[SsdRdma] promotions local-only (CPU memcpy into "
-@@ -2255,6 +2264,10 @@ void FileStorage::ParEnqueue(const std::shared_ptr<AllocatedBatch>& batch) {
+@@ -2264,6 +2273,10 @@ void FileStorage::ParEnqueue(const std::shared_ptr<AllocatedBatch>& batch) {
      {
          std::lock_guard<std::mutex> lk(par_mu_);
          for (const auto& [storage_key, slice] : batch->slices) {
@@ -65,7 +65,7 @@ index 8185922d..00f8f179 100644
              if (now_ns < par_pressure_until_ns_.load(std::memory_order_relaxed)) {
                  par_drop_pressure_.fetch_add(1, std::memory_order_relaxed);
                  continue;
-@@ -2269,6 +2282,27 @@ void FileStorage::ParEnqueue(const std::shared_ptr<AllocatedBatch>& batch) {
+@@ -2278,6 +2291,27 @@ void FileStorage::ParEnqueue(const std::shared_ptr<AllocatedBatch>& batch) {
      par_cv_.notify_all();
  }
  
@@ -93,7 +93,7 @@ index 8185922d..00f8f179 100644
  size_t FileStorage::ParDropAll() {
      std::deque<ParItem> dropped;
      {
-@@ -2312,6 +2346,7 @@ void FileStorage::ParMaybeLog(bool force) {
+@@ -2321,6 +2355,7 @@ void FileStorage::ParMaybeLog(bool force) {
      if (!force && now - last < 10'000'000'000LL) return;
      if (!force && !par_last_log_ns_.compare_exchange_strong(last, now)) return;
      LOG(WARNING) << "[PAR] promoted=" << par_promoted_.load()
