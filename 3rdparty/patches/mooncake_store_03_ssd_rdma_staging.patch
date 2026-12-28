@@ -47,7 +47,7 @@ index 1a7628d3..7f4cc6d0 100644
      std::thread promotion_thread_;
  
 diff --git a/mooncake-store/src/file_storage.cpp b/mooncake-store/src/file_storage.cpp
-index 58078fe4..7c125de1 100644
+index 14813d55..8436e4e4 100644
 --- a/mooncake-store/src/file_storage.cpp
 +++ b/mooncake-store/src/file_storage.cpp
 @@ -24,6 +24,29 @@ namespace mooncake {
@@ -77,10 +77,10 @@ index 58078fe4..7c125de1 100644
 +    return out;
 +}
 +
- // R1 hardening: set once a whole second-chance eviction batch failed with
- // RPC_FAIL while the plain eviction RPC worked (a master without
- // BatchEvictDiskReplicaSecondChance). Process-wide; FIFO from then on.
-@@ -69,6 +92,16 @@ FileStorage::FileStorage(const FileStorageConfig& config,
+ // Set once kSecondChanceRpcRejections whole second-chance eviction batches in
+ // a row failed with RPC_FAIL while the plain eviction RPC worked (a master
+ // without BatchEvictDiskReplicaSecondChance). One such batch can also be a
+@@ -73,6 +96,16 @@ FileStorage::FileStorage(const FileStorageConfig& config,
          throw std::invalid_argument("Invalid FileStorage configuration");
      }
      const std::string protocol = client ? client->GetProtocol() : "";
@@ -97,7 +97,7 @@ index 58078fe4..7c125de1 100644
      if (ssd_numa_node) {
          const auto status = NvlinkHostNumaAllocation::Create(
              *ssd_numa_node, config_.local_buffer_size, 0, ssd_egm_owner_);
-@@ -137,6 +170,10 @@ FileStorage::FileStorage(const FileStorageConfig& config,
+@@ -141,6 +174,10 @@ FileStorage::FileStorage(const FileStorageConfig& config,
          const char* inline_env = std::getenv("MOONCAKE_PROMOTION_INLINE");
          promotion_inline_ = !(inline_env && std::strcmp(inline_env, "0") == 0);
      }
@@ -108,7 +108,7 @@ index 58078fe4..7c125de1 100644
      LOG(INFO) << "[SsdEff] promotion "
                << (promotion_inline_ ? "inline in offload heartbeat"
                                      : "on its own thread "
-@@ -194,6 +231,11 @@ FileStorage::~FileStorage() {
+@@ -198,6 +235,11 @@ FileStorage::~FileStorage() {
      if (client_buffer_gc_thread_.joinable()) {
          client_buffer_gc_thread_.join();
      }
@@ -120,7 +120,7 @@ index 58078fe4..7c125de1 100644
      if (ssd_egm_registration_attempted_) {
          const auto result = client_->unregisterLocalMemory(ssd_egm_owner_->base(), true);
          if (!result) {
-@@ -1148,8 +1190,11 @@ tl::expected<void, ErrorCode> FileStorage::PromoteOneKeyFromLocalDisk(
+@@ -1162,8 +1204,11 @@ tl::expected<void, ErrorCode> FileStorage::PromoteOneKeyFromLocalDisk(
      }
  
      // No segment preference from the client: let master pick from any
@@ -134,7 +134,7 @@ index 58078fe4..7c125de1 100644
  
      auto alloc_result = client_->PromotionAllocStart(
          key, tenant_id, static_cast<uint64_t>(size), preferred_segments);
-@@ -1185,6 +1230,9 @@ tl::expected<void, ErrorCode> FileStorage::PromoteOneKeyFromLocalDisk(
+@@ -1199,6 +1244,9 @@ tl::expected<void, ErrorCode> FileStorage::PromoteOneKeyFromLocalDisk(
      // throttling or RDMA flakes saturate promotion_queue_limit_
      // for the full reaper TTL.
      PromotionStateGuard guard(client_.get(), key, tenant_id);
@@ -144,42 +144,43 @@ index 58078fe4..7c125de1 100644
  
      // (a) Allocate an O_DIRECT-aligned staging buffer and read the bytes
      // from the local SSD backend into it. AllocateBatch returns a
-@@ -1370,8 +1418,13 @@ void FileStorage::RunPromotionBatch(const std::vector<PromotionTaskItem>& tasks,
-             continue;
-         }
-         ++attempted;
-+        std::vector<std::string> preferred;
-+        if (promotion_local_only_ && !promotion_preferred_segment_.empty()) {
-+            preferred.push_back(promotion_preferred_segment_);
-+        }
-         auto alloc_result = client_->PromotionAllocStart(
--            task.key, task.tenant_id, static_cast<uint64_t>(task.size), {});
-+            task.key, task.tenant_id, static_cast<uint64_t>(task.size),
-+            preferred);
-         if (!alloc_result) {
-             VLOG(1) << "PromotionAllocStart failed for key=" << task.key
-                     << ", error=" << alloc_result.error()
-@@ -1387,11 +1440,16 @@ void FileStorage::RunPromotionBatch(const std::vector<PromotionTaskItem>& tasks,
+@@ -1391,8 +1439,13 @@ void FileStorage::RunPromotionBatch(const std::vector<PromotionTaskItem>& tasks,
+                 continue;
              }
-             continue;
+             ++attempted;
++            std::vector<std::string> preferred;
++            if (promotion_local_only_ && !promotion_preferred_segment_.empty()) {
++                preferred.push_back(promotion_preferred_segment_);
++            }
+             auto alloc_result = client_->PromotionAllocStart(
+-                task.key, task.tenant_id, static_cast<uint64_t>(task.size), {});
++                task.key, task.tenant_id, static_cast<uint64_t>(task.size),
++                preferred);
+             if (!alloc_result) {
+                 VLOG(1) << "PromotionAllocStart failed for key=" << task.key
+                         << ", error=" << alloc_result.error()
+@@ -1409,11 +1462,17 @@ void FileStorage::RunPromotionBatch(const std::vector<PromotionTaskItem>& tasks,
+                 }
+                 continue;
+             }
++            // [SsdRdma] Off-client placement: the guard releases the master
++            // slot here, before any SSD read is spent on it.
++            auto guard = std::make_unique<PromotionStateGuard>(
++                client_.get(), task.key, task.tenant_id);
++            if (!PromotionTargetAllowed(
++                    alloc_result.value().memory_descriptor)) {
++                continue;
++            }
+             staged.push_back(Staged{
+                 &task, TenantId(task.tenant_id).MakeScopedKey(task.key),
+-                alloc_result.value().memory_descriptor,
+-                std::make_unique<PromotionStateGuard>(client_.get(), task.key,
+-                                                      task.tenant_id)});
++                alloc_result.value().memory_descriptor, std::move(guard)});
          }
-+        // [SsdRdma] Off-client placement: the guard releases the master slot
-+        // here, before any SSD read is spent on it.
-+        auto guard = std::make_unique<PromotionStateGuard>(
-+            client_.get(), task.key, task.tenant_id);
-+        if (!PromotionTargetAllowed(alloc_result.value().memory_descriptor)) {
-+            continue;
-+        }
-         staged.push_back(Staged{
-             &task, TenantId(task.tenant_id).MakeScopedKey(task.key),
--            alloc_result.value().memory_descriptor,
--            std::make_unique<PromotionStateGuard>(client_.get(), task.key,
--                                                  task.tenant_id)});
-+            alloc_result.value().memory_descriptor, std::move(guard)});
-     }
- 
-     for (size_t begin = 0; begin < staged.size();
-@@ -1602,9 +1660,71 @@ tl::expected<void, ErrorCode> FileStorage::RegisterLocalMemory() {
+         if (staged.empty()) {
+             continue;
+@@ -1622,9 +1681,75 @@ tl::expected<void, ErrorCode> FileStorage::RegisterLocalMemory() {
          LOG(ERROR) << "Failed to register local memory: " << error_code.error();
          return error_code;
      }
@@ -227,7 +228,11 @@ index 58078fe4..7c125de1 100644
 +        ssd_rdma_engine_.reset();
 +        return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
 +    }
-+    ssd_rdma_endpoint_ = ssd_rdma_engine_->getLocalIpAndPort();
++    // Readers look the segment up by the name the engine registered it
++    // under: ip:port with P2PHANDSHAKE metadata, the host name otherwise.
++    ssd_rdma_endpoint_ = metadata == "P2PHANDSHAKE"
++                             ? ssd_rdma_engine_->getLocalIpAndPort()
++                             : host;
 +    LOG(WARNING) << "[SsdRdma] SSD staging served over rdma endpoint="
 +                 << ssd_rdma_endpoint_ << " bytes=" << length
 +                 << " hcas=" << hcas << " (DRAM segment stays "
