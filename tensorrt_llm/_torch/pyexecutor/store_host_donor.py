@@ -1099,7 +1099,9 @@ SSD_STAGING_DEFAULT_BYTES = 1280 << 20
 def ssd_staging_bytes(environ: Optional[Mapping[str, str]] = None) -> int:
     """The staging bytes an SSD-tier owner allocates outside its segment."""
     text = ((os.environ if environ is None else environ).get(SSD_STAGING_ENV) or "").strip()
-    return int(text) if text.isdigit() else SSD_STAGING_DEFAULT_BYTES
+    # Mooncake's parser takes surrounding whitespace and a leading plus sign.
+    digits = text[1:] if text.startswith("+") else text
+    return int(digits) if digits.isdigit() else SSD_STAGING_DEFAULT_BYTES
 
 
 def reserve_ssd_capacity(
@@ -2851,10 +2853,14 @@ class StoreHostDonor:
         size, stays with the process and is not lent, so the job still grows
         by at most ``planned``.
 
-        ``on_lent`` gets the bytes of each segment once it is registered.
+        ``on_lent`` gets the bytes of each segment once it is registered. For
+        such a measured lend of an SSD-tier owner, whose caller took one
+        staging buffer out of ``planned``, every further segment's own staging
+        buffer comes out of the rest of the plan too.
         Returns the summary that is also logged.
         """
         align = EGM_ALIGN
+        staging = ssd_staging_bytes() if on_lent is not None and self.ssd_tier is not None else 0
         requested = max(0, planned)
         planned = requested // align * align
         if requested and not planned:
@@ -2873,7 +2879,9 @@ class StoreHostDonor:
                     self._egm_stop = "egm_client_cap"
                 if self._egm_stop is not None:
                     break
-                size = planned - lent
+                size = planned - lent - staging * len(segments)
+                if size < align:
+                    break
                 room = self._egm_room(node, auto)
                 if room is not None:
                     size = min(size, room)

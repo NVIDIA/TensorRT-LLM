@@ -315,10 +315,30 @@ def test_ssd_tier_sizes_a_late_segment_around_its_staging(ssd_root):
     assert donor._egm_room(0, auto=False) == 100 * GIB
 
 
+def test_measured_ssd_lend_across_sockets_pays_staging_per_segment(ssd_root, tmp_path):
+    # Socket 0 takes 10 GiB, the rest spills to socket 1: the second owner's own
+    # 4 GiB staging comes out of the plan, so the job grows by the plan only.
+    node = Node(numa_free=10**15)
+    driver = Driver(node, {0: 10 * GIB, 1: 10**15})
+    probes = shd.MeasuredProbes(registry_path=str(tmp_path / "registry.json"), environ={})
+    donor = make_donor(
+        shd.plan_shares(0, 0, [0, 1], 0, 4),
+        node,
+        driver,
+        ssd_tier=ssd_root,
+        measured=shd.MeasuredAuto(),
+        probes=probes,
+    )
+    donor._egm_room = lambda numa, auto: 10 * GIB if numa == 0 else 10**15
+    summary = donor._lend_egm_locked("late_auto0", 0, 20 * GIB, on_lent=lambda nbytes: None)
+    assert [seg["bytes"] for seg in summary["segments"]] == [10 * GIB, 6 * GIB]
+
+
 def test_ssd_staging_defaults_to_mooncake_s_buffer(monkeypatch):
     monkeypatch.delenv(shd.SSD_STAGING_ENV, raising=False)
     assert shd.ssd_staging_bytes() == 1280 * 1024**2
     assert shd.ssd_staging_bytes({shd.SSD_STAGING_ENV: str(GIB)}) == GIB
+    assert shd.ssd_staging_bytes({shd.SSD_STAGING_ENV: f" +{GIB} "}) == GIB
 
 
 def test_ssd_tier_needs_a_wheel_that_takes_the_reservation():
