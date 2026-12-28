@@ -640,9 +640,10 @@ public:
     // so they reuse the tuned tile with their own default config.
     [[nodiscard]] std::vector<std::vector<int64_t>> getValidConfigs(int64_t topK, int64_t hiddenSize,
         int64_t intermediateSize, int64_t numLocalExperts, int64_t numTokens, int64_t validHiddenSize,
-        int64_t validIntermediateSize)
+        int64_t validIntermediateSize, int64_t tileSelectNumExperts = -1)
     {
-        auto chosen = computeSelectedTileN(mSupportedTileN, numTokens, topK, numLocalExperts);
+        int64_t const numExpertsForTile = tileSelectNumExperts > 0 ? tileSelectNumExperts : numLocalExperts;
+        auto chosen = computeSelectedTileN(mSupportedTileN, numTokens, topK, numExpertsForTile);
 
         std::vector<std::vector<int64_t>> result;
         for (int32_t tileN : mSupportedTileN)
@@ -787,9 +788,10 @@ public:
     // so they reuse the tuned tile with their own default config.
     [[nodiscard]] std::vector<std::vector<int64_t>> getValidConfigs(int64_t topK, int64_t hiddenSize,
         int64_t intermediateSize, int64_t numLocalExperts, int64_t numTokens, int64_t validHiddenSize,
-        int64_t validIntermediateSize)
+        int64_t validIntermediateSize, int64_t tileSelectNumExperts = -1)
     {
-        auto chosen = computeSelectedTileN(mSupportedTileN, numTokens, topK, numLocalExperts);
+        int64_t const numExpertsForTile = tileSelectNumExperts > 0 ? tileSelectNumExperts : numLocalExperts;
+        auto chosen = computeSelectedTileN(mSupportedTileN, numTokens, topK, numExpertsForTile);
 
         std::vector<std::vector<int64_t>> result;
         for (int32_t tileN : mSupportedTileN)
@@ -1006,12 +1008,18 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
 {
     m.class_<tensorrt_llm::torch_ext::Bf16MxE2m1BlockScaleMoeRunner>("Bf16MxE2m1BlockScaleMoERunner")
         .def(torch::init<int64_t>())
-        .def("get_valid_configs", &tensorrt_llm::torch_ext::Bf16MxE2m1BlockScaleMoeRunner::getValidConfigs)
+        .def("get_valid_configs", &tensorrt_llm::torch_ext::Bf16MxE2m1BlockScaleMoeRunner::getValidConfigs, "",
+            {torch::arg("top_k"), torch::arg("hidden_size"), torch::arg("intermediate_size"),
+                torch::arg("num_local_experts"), torch::arg("num_tokens"), torch::arg("valid_hidden_size"),
+                torch::arg("valid_intermediate_size"), torch::arg("tile_select_num_experts") = int64_t{-1}})
         .def("run_moe", &tensorrt_llm::torch_ext::Bf16MxE2m1BlockScaleMoeRunner::run);
 
     m.class_<tensorrt_llm::torch_ext::MxE4m3MxE2m1BlockScaleMoeRunner>("MxE4m3MxE2m1BlockScaleMoERunner")
         .def(torch::init<int64_t, bool>())
-        .def("get_valid_configs", &tensorrt_llm::torch_ext::MxE4m3MxE2m1BlockScaleMoeRunner::getValidConfigs)
+        .def("get_valid_configs", &tensorrt_llm::torch_ext::MxE4m3MxE2m1BlockScaleMoeRunner::getValidConfigs, "",
+            {torch::arg("top_k"), torch::arg("hidden_size"), torch::arg("intermediate_size"),
+                torch::arg("num_local_experts"), torch::arg("num_tokens"), torch::arg("valid_hidden_size"),
+                torch::arg("valid_intermediate_size"), torch::arg("tile_select_num_experts") = int64_t{-1}})
         .def("run_moe", &tensorrt_llm::torch_ext::MxE4m3MxE2m1BlockScaleMoeRunner::run)
         .def("run_moe_ext", &tensorrt_llm::torch_ext::MxE4m3MxE2m1BlockScaleMoeRunner::runExt)
         .def("get_gemm2_kernel_options",

@@ -934,18 +934,14 @@ def test_cutedsl_direct_metadata_tuning_buckets_capacity_and_legacy_uses_tokens(
 def test_fp4_block_scale_moe_decode_tuning(
     monkeypatch: pytest.MonkeyPatch, decode_tuning: bool
 ) -> None:
-    """Only a model that declares decode tuning gets the decode-step buckets and rank 0's tactic on every
-    rank; otherwise every rank tunes on its own over the half-octave ladder above 128."""
+    """Only a model that declares decode tuning gets the decode-step buckets below 128; all modes
+    broadcast rank 0's tactic across ranks over the half-octave ladder above 128."""
     from tensorrt_llm._torch.autotuner import DistributedTuningStrategy
     from tensorrt_llm._torch.custom_ops import trtllm_gen_custom_ops
     from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import FP4BlockScaleMoERunner
 
     config = FP4BlockScaleMoERunner.get_tuning_config(4, decode_tuning=decode_tuning)
-    assert config.distributed_tuning_strategy == (
-        DistributedTuningStrategy.BROADCAST
-        if decode_tuning
-        else DistributedTuningStrategy.INDEPENDENT
-    )
+    assert config.distributed_tuning_strategy == DistributedTuningStrategy.BROADCAST
     (spec,) = config.dynamic_tensor_specs
     pow2 = (1, 2, 4, 8, 16, 32, 64, 128)
     if decode_tuning:
@@ -965,7 +961,7 @@ def test_fp4_block_scale_moe_decode_tuning(
         assert runner.unique_id() == (
             (10, 512, 64, 0)
             + ((True, do_finalize) if decode_tuning else ())
-            + (512, False, 1, None, None, "random_v2")
+            + (512, False, 1, None, None, "random_v3")
         )
 
 

@@ -48,6 +48,7 @@ if TYPE_CHECKING:
             intermediate_size: int,
             num_local_experts: int,
             num_tokens: int,
+            tile_select_num_experts: int = -1,
             /,
         ) -> List[List[int]]:
             ...
@@ -124,13 +125,12 @@ _MOE_AUTOTUNE_DUMMY_DISTRIBUTION_ENV = (
 #      counts up to 128 down to a multiple of 8.
 #   4. Otherwise map into the half-octave ladder above 128 (powers of 2 plus
 #      1.5 * 2^k midpoints: 192, 384, 768, 1536, 3072, 6144).
-#      Floor counts <= 128 and pure-EP counts (use_dp=False, ep_size > 1).
-#      Above 128, pick the nearest ladder bucket by geometric midpoint when no
-#      `split_rows` cutoff lies inside [a, c).
+#      Floor counts <= 128; above 128, pick the nearest ladder bucket by
+#      geometric midpoint when no `split_rows` cutoff lies inside [a, c).
 #      Apply ascending `split_rows` cutoffs (`b <= r < deflated -> r + 1`) so
 #      rows past a native cutoff tune separately.
 _AUTO = "auto"
-_ROUTING_KEY_VERSION = "v2"
+_ROUTING_KEY_VERSION = "v3"
 _BALANCED = "balanced"
 _RANDOM = "random"
 _AUTO_BALANCED_MIN_TOKENS_PER_EXPERT = 16
@@ -186,8 +186,7 @@ def _map_moe_num_tokens_to_bucket(
                 a, c = (lo, mid) if deflated < mid else (mid, hi)
             else:
                 a, c = (lo, hi)
-            if (c <= max_profile_bucket and (use_dp or ep_size <= 1)
-                    and deflated * deflated >= a * c
+            if (c <= max_profile_bucket and deflated * deflated >= a * c
                     and not any(a <= r < c for r in split_rows)):
                 b = c
             else:
@@ -218,6 +217,17 @@ class _TrtllmGenMoERunner(TunableRunner):
     """A TRTLLM-Gen MoE runner, keyed by its kernel and by the routing its tactics are timed on."""
 
     routing_key: Tuple
+    num_experts: int
+    local_num_experts: int
+    use_dp: bool
+
+    def _tile_select_num_experts(self) -> int:
+        """Expert count that `num_tokens * top_k` is distributed across for tile selection.
+
+        Under DEP (`use_dp=True`), per-rank tokens target the local shard; under
+        pure EP (`use_dp=False`), tokens span all `num_experts`.
+        """
+        return self.local_num_experts if self.use_dp else self.num_experts
 
     @abstractmethod
     def _kernel_key(self) -> Tuple:
@@ -336,8 +346,12 @@ def prepare_dummy_topk_and_hook(
                                    device: torch.device) -> torch.Tensor:
         stride = max(1, n_target // k_fill)
         base = torch.arange(k_fill, device=device, dtype=torch.int32) * stride
-        token_idx = torch.arange(num_tokens, device=device,
-                                 dtype=torch.int32).unsqueeze(1)
+        gen = torch.Generator(device=device)
+        gen.manual_seed(num_tokens)
+        token_idx = torch.randperm(num_tokens,
+                                   device=device,
+                                   dtype=torch.int32,
+                                   generator=gen).unsqueeze(1)
         return (base + token_idx) % n_target
 
     def _auto_uses_balanced(num_tokens: int, n_target: int,
@@ -617,6 +631,10 @@ def prepare_dummy_topk_and_hook(
                 inputs[0] = make_dummy_routing_logits(
                     current_num_tokens, inputs[hidden_states_index].device,
                     routing_logits_dtype)
+            # Zero e_score_correction_bias during profiling so trained biases
+            # wider than the sigmoid range (0, 1) cannot collapse dummy routing.
+            if len(inputs) > 1 and inputs[1] is not None:
+                inputs[1] = torch.zeros_like(inputs[1])
 
         return inputs
 
@@ -940,7 +958,7 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
         for tactic in self.get_runner().get_valid_configs(
                 self.top_k, args.hidden_states.shape[1] * 2,
                 self.intermediate_size, local_num_experts,
-                args.hidden_states.shape[0]):
+                args.hidden_states.shape[0], self._tile_select_num_experts()):
             if tactic[0] in routing_tiles:
                 return list(tactic)
         raise RuntimeError(
@@ -1051,6 +1069,7 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
             self.intermediate_size,
             self.local_num_experts,
             num_tokens,
+            self._tile_select_num_experts(),
         )
 
         return tactics
@@ -1172,11 +1191,11 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
         split_rows: Tuple[int, ...] = ()
     ) -> TuningConfig:
         """``decode_tuning`` (declared by the model): exact buckets for the decode
-        steps' token counts, and every rank runs rank 0's tactic, as ranks that
-        time a decode shape differently would run different tactics and the
-        slowest rank sets every layer's pace. ``split_rows``: ascending row cutoffs
-        where the runner switches kernels; each cutoff ``r`` adds bucket ``r + 1``
-        so rows just above ``r`` are tuned separately from bucket ``<= r``."""
+        steps' token counts. Every rank runs rank 0's tactic (BROADCAST) so
+        ranks cannot diverge onto different tactics and leave the slowest rank
+        setting the layer's pace. ``split_rows``: ascending row cutoffs where
+        the runner switches kernels; each cutoff ``r`` adds bucket ``r + 1`` so
+        rows just above ``r`` are tuned separately from bucket ``<= r``."""
 
         dynamic_tensor_specs = cls.get_dynamic_tensor_specs(
             ep_size, tune_max_num_tokens, use_dp, decode_tuning, split_rows)
@@ -1186,8 +1205,7 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
             dynamic_tensor_specs=dynamic_tensor_specs,
             constraint_specs=constraint_specs,
             tune_max_num_tokens=max(8192, tune_max_num_tokens),
-            distributed_tuning_strategy=DistributedTuningStrategy.BROADCAST
-            if decode_tuning else DistributedTuningStrategy.INDEPENDENT)
+            distributed_tuning_strategy=DistributedTuningStrategy.BROADCAST)
 
         return tuning_config
 
@@ -1788,6 +1806,7 @@ class FP8BlockScaleMoERunner(_TrtllmGenMoERunner):
         # binding (not part of the autotuner's tensor input list, since it
         # doesn't influence tactic validity).
         self.gemm1_clamp_limit_value = gemm1_clamp_limit_value
+        self.use_dp = use_dp
         self.tuning_config = FP8BlockScaleMoERunner.get_tuning_config(
             self.num_experts // self.local_num_experts,
             tune_max_num_tokens=tune_max_num_tokens,
@@ -1817,7 +1836,8 @@ class FP8BlockScaleMoERunner(_TrtllmGenMoERunner):
         memoize it the same way ``runner_dict`` memoizes the runner.
         """
         key = (self.top_k, self.num_fused_shared_experts, hidden_size,
-               self.intermediate_size, self.local_num_experts, num_tokens)
+               self.intermediate_size, self.local_num_experts, num_tokens,
+               self._tile_select_num_experts())
         tactic = FP8BlockScaleMoERunner.fallback_tactic_dict.get(key)
         if tactic is None:
             tactic = tuple(
@@ -1866,6 +1886,7 @@ class FP8BlockScaleMoERunner(_TrtllmGenMoERunner):
             self.intermediate_size,
             self.local_num_experts,
             num_tokens,
+            self._tile_select_num_experts(),
         )
 
         return tactics
@@ -1948,10 +1969,11 @@ class FP8BlockScaleMoERunner(_TrtllmGenMoERunner):
             ep_size, tune_max_num_tokens, use_dp)
         constraint_specs = cls.get_constraint_specs()
 
-        tuning_config = TuningConfig(dynamic_tensor_specs=dynamic_tensor_specs,
-                                     constraint_specs=constraint_specs,
-                                     tune_max_num_tokens=max(
-                                         8192, tune_max_num_tokens))
+        tuning_config = TuningConfig(
+            dynamic_tensor_specs=dynamic_tensor_specs,
+            constraint_specs=constraint_specs,
+            tune_max_num_tokens=max(8192, tune_max_num_tokens),
+            distributed_tuning_strategy=DistributedTuningStrategy.BROADCAST)
 
         return tuning_config
 
@@ -2366,6 +2388,7 @@ class MxE4m3MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
             num_tokens,
             self.valid_hidden_size or hidden_size,
             self.valid_intermediate_size or self.intermediate_size,
+            self._tile_select_num_experts(),
         )
 
         if (not self.do_finalize and self._supports_draft(args)
@@ -2464,10 +2487,11 @@ class MxE4m3MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
             ep_size, tune_max_num_tokens, use_dp)
         constraint_specs = cls.get_constraint_specs()
 
-        tuning_config = TuningConfig(dynamic_tensor_specs=dynamic_tensor_specs,
-                                     constraint_specs=constraint_specs,
-                                     tune_max_num_tokens=max(
-                                         8192, tune_max_num_tokens))
+        tuning_config = TuningConfig(
+            dynamic_tensor_specs=dynamic_tensor_specs,
+            constraint_specs=constraint_specs,
+            tune_max_num_tokens=max(8192, tune_max_num_tokens),
+            distributed_tuning_strategy=DistributedTuningStrategy.BROADCAST)
 
         return tuning_config
 
@@ -2859,6 +2883,7 @@ class E4m3MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
         self.routed_scaling_factor = routed_scaling_factor
         self.routing_method_type = routing_method_type
         self.act_type = act_type
+        self.use_dp = use_dp
 
         self.tuning_config = E4m3MxE2m1BlockScaleMoERunner.get_tuning_config(
             self.num_experts // self.local_num_experts,
@@ -2929,6 +2954,7 @@ class E4m3MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
             num_tokens,
             self.valid_hidden_size or hidden_size,
             self.valid_intermediate_size or self.intermediate_size,
+            self._tile_select_num_experts(),
         )
 
         return tactics
@@ -3002,10 +3028,11 @@ class E4m3MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
             ep_size, tune_max_num_tokens, use_dp)
         constraint_specs = cls.get_constraint_specs()
 
-        tuning_config = TuningConfig(dynamic_tensor_specs=dynamic_tensor_specs,
-                                     constraint_specs=constraint_specs,
-                                     tune_max_num_tokens=max(
-                                         8192, tune_max_num_tokens))
+        tuning_config = TuningConfig(
+            dynamic_tensor_specs=dynamic_tensor_specs,
+            constraint_specs=constraint_specs,
+            tune_max_num_tokens=max(8192, tune_max_num_tokens),
+            distributed_tuning_strategy=DistributedTuningStrategy.BROADCAST)
 
         return tuning_config
 
@@ -3181,6 +3208,7 @@ class Bf16MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
         self.routed_scaling_factor = routed_scaling_factor
         self.routing_method_type = routing_method_type
         self.act_type = act_type
+        self.use_dp = use_dp
 
         self.tuning_config = Bf16MxE2m1BlockScaleMoERunner.get_tuning_config(
             self.num_experts // self.local_num_experts,
@@ -3251,6 +3279,7 @@ class Bf16MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
             num_tokens,
             self.valid_hidden_size or hidden_size,
             self.valid_intermediate_size or self.intermediate_size,
+            self._tile_select_num_experts(),
         )
 
         return tactics
@@ -3324,10 +3353,11 @@ class Bf16MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
             ep_size, tune_max_num_tokens, use_dp)
         constraint_specs = cls.get_constraint_specs()
 
-        tuning_config = TuningConfig(dynamic_tensor_specs=dynamic_tensor_specs,
-                                     constraint_specs=constraint_specs,
-                                     tune_max_num_tokens=max(
-                                         8192, tune_max_num_tokens))
+        tuning_config = TuningConfig(
+            dynamic_tensor_specs=dynamic_tensor_specs,
+            constraint_specs=constraint_specs,
+            tune_max_num_tokens=max(8192, tune_max_num_tokens),
+            distributed_tuning_strategy=DistributedTuningStrategy.BROADCAST)
 
         return tuning_config
 
@@ -3492,6 +3522,7 @@ class Bf16MoERunner(_TrtllmGenMoERunner):
         self.routing_method_type = routing_method_type
         self.do_finalize = do_finalize
         self.act_type = act_type
+        self.use_dp = use_dp
 
         self.tuning_config = Bf16MoERunner.get_tuning_config(
             self.num_experts // self.local_num_experts,
@@ -3534,10 +3565,9 @@ class Bf16MoERunner(_TrtllmGenMoERunner):
                           **kwargs) -> List[List[int]]:
         args = Bf16MoEInputs(*inputs)
         num_tokens, hidden_size = args.hidden_states.shape
-        return self.get_runner().get_valid_configs(self.top_k, hidden_size,
-                                                   self.intermediate_size,
-                                                   self.local_num_experts,
-                                                   num_tokens)
+        return self.get_runner().get_valid_configs(
+            self.top_k, hidden_size, self.intermediate_size,
+            self.local_num_experts, num_tokens, self._tile_select_num_experts())
 
     @classmethod
     def get_dynamic_tensor_specs(
@@ -3587,10 +3617,12 @@ class Bf16MoERunner(_TrtllmGenMoERunner):
                           ep_size: int,
                           tune_max_num_tokens: int = 8192,
                           use_dp: bool = False) -> TuningConfig:
-        return TuningConfig(dynamic_tensor_specs=cls.get_dynamic_tensor_specs(
-            ep_size, tune_max_num_tokens, use_dp),
-                            constraint_specs=cls.get_constraint_specs(),
-                            tune_max_num_tokens=max(8192, tune_max_num_tokens))
+        return TuningConfig(
+            dynamic_tensor_specs=cls.get_dynamic_tensor_specs(
+                ep_size, tune_max_num_tokens, use_dp),
+            constraint_specs=cls.get_constraint_specs(),
+            tune_max_num_tokens=max(8192, tune_max_num_tokens),
+            distributed_tuning_strategy=DistributedTuningStrategy.BROADCAST)
 
 
 @torch.library.custom_op("trtllm::bf16_moe_runner", mutates_args=())
@@ -3776,6 +3808,7 @@ class FP8FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
         self.routing_method_type = routing_method_type
         self.do_finalize = do_finalize
         self.act_type = act_type
+        self.use_dp = use_dp
 
         self.tuning_config = FP8FP4BlockScaleMoERunner.get_tuning_config(
             self.num_experts // self.local_num_experts,
@@ -3841,6 +3874,7 @@ class FP8FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
             self.intermediate_size,
             self.local_num_experts,
             num_tokens,
+            self._tile_select_num_experts(),
         )
 
         return tactics
@@ -3916,10 +3950,11 @@ class FP8FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
             ep_size, tune_max_num_tokens, use_dp)
         constraint_specs = cls.get_constraint_specs()
 
-        tuning_config = TuningConfig(dynamic_tensor_specs=dynamic_tensor_specs,
-                                     constraint_specs=constraint_specs,
-                                     tune_max_num_tokens=max(
-                                         8192, tune_max_num_tokens))
+        tuning_config = TuningConfig(
+            dynamic_tensor_specs=dynamic_tensor_specs,
+            constraint_specs=constraint_specs,
+            tune_max_num_tokens=max(8192, tune_max_num_tokens),
+            distributed_tuning_strategy=DistributedTuningStrategy.BROADCAST)
 
         return tuning_config
 

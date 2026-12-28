@@ -2628,13 +2628,14 @@ def test_trtllm_gen_moe_nearest_pow2_bucket_mapping_and_guards() -> None:
         assert [ep1_rule(x) for x in (130, 156, 157, 384, 768, 3072, 6144)
                 ] == [128, 128, 192, 384, 768, 3072, 6144], cls.__name__
 
-        # Pure-EP (use_dp=False, ep_size>1) floors onto the half-octave ladder
-        # without rounding upward past deflated.
+        # Pure-EP (use_dp=False, ep_size>1) also maps onto the nearest
+        # half-octave bucket now that C++ computeSelectedTileN uses global
+        # num_experts instead of local_num_experts.
         pure_ep_rule = cls.get_dynamic_tensor_specs(
             ep_size=4, use_dp=False)[0].map_to_tuning_buckets
         assert [
-            pure_ep_rule(x) for x in (300, 384, 700, 768, 2500, 3072, 6144)
-        ] == [256, 384, 512, 768, 2048, 3072, 6144], cls.__name__
+            pure_ep_rule(x) for x in (300, 320, 384, 700, 768, 2500, 3072, 6144)
+        ] == [256, 384, 384, 768, 768, 2048, 3072, 6144], cls.__name__
 
     # split_rows guard: upward rounding must never cross a cutoff r inside [a, c).
     split_rule = FP4BlockScaleMoERunner.get_dynamic_tensor_specs(
@@ -2890,8 +2891,8 @@ def test_trtllm_gen_moe_auto_dummy_routing_logits_balances_ep_shards(
                                    rtol=0,
                                    atol=0)
 
-    for dist, expected_tag in (("auto", "auto_v2"), ("balanced", "balanced_v2"),
-                               ("random", "random_v2")):
+    for dist, expected_tag in (("auto", "auto_v3"), ("balanced", "balanced_v3"),
+                               ("random", "random_v3")):
         monkeypatch.setattr(trtllm_gen_custom_ops,
                             "_dummy_distribution",
                             lambda d=dist: d)
@@ -2899,6 +2900,108 @@ def test_trtllm_gen_moe_auto_dummy_routing_logits_balances_ep_shards(
                                                   1)[-1] == expected_tag
         assert trtllm_gen_custom_ops._routing_key(256, False, 2, 8,
                                                   4)[-1] == expected_tag
+
+
+def test_trtllm_gen_moe_all_runners_use_broadcast_strategy() -> None:
+    """Every TRTLLM-Gen MoE runner broadcasts rank 0's tactic so EP/TP ranks
+    cannot diverge onto different tactics and create collective stragglers."""
+    from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import (
+        Bf16MoERunner, Bf16MxE2m1BlockScaleMoERunner,
+        E4m3MxE2m1BlockScaleMoERunner, FP4BlockScaleMoERunner,
+        FP8BlockScaleMoERunner, FP8FP4BlockScaleMoERunner,
+        MxE4m3MxE2m1BlockScaleMoERunner)
+
+    for cls in (
+            FP4BlockScaleMoERunner,
+            FP8BlockScaleMoERunner,
+            MxE4m3MxE2m1BlockScaleMoERunner,
+            E4m3MxE2m1BlockScaleMoERunner,
+            Bf16MxE2m1BlockScaleMoERunner,
+            Bf16MoERunner,
+            FP8FP4BlockScaleMoERunner,
+    ):
+        for use_dp in (False, True):
+            cfg = cls.get_tuning_config(ep_size=4, use_dp=use_dp)
+            assert cfg.distributed_tuning_strategy == (
+                DistributedTuningStrategy.BROADCAST), (cls.__name__, use_dp)
+
+
+def test_trtllm_gen_moe_dummy_routing_logits_zeros_bias_and_permutes_tokens(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The pre-hook zeroes caller routing_bias during profiling (without
+    mutating the caller's tensor) so trained biases cannot collapse dummy
+    routing, and balanced round-robin scatters token order while preserving
+    exact per-expert balance."""
+    from tensorrt_llm._torch.custom_ops import trtllm_gen_custom_ops
+    from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import (
+        FP8BlockScaleMoERunner, prepare_dummy_topk_and_hook)
+    from tensorrt_llm._torch.moe.fused_moe.routing import RoutingMethodType
+
+    monkeypatch.setattr(trtllm_gen_custom_ops, "_dummy_distribution",
+                        lambda: "auto")
+    device = torch.device("cuda")
+    num_tokens, num_experts, top_k = 2048, 288, 8
+    hidden_states = torch.zeros(num_tokens, 128, device=device)
+    scale = torch.ones(1, num_tokens, device=device)
+    caller_logits = torch.zeros(num_tokens,
+                                num_experts,
+                                dtype=torch.float32,
+                                device=device)
+    # Trained bias wider than sigmoid's (0, 1) range would collapse routing if
+    # left unzeroed.
+    caller_bias = torch.linspace(-5.0,
+                                 5.0,
+                                 num_experts,
+                                 dtype=torch.float32,
+                                 device=device)
+    caller_bias_copy = caller_bias.clone()
+    weights_stack = [torch.zeros(1, device=device)] * 4
+
+    with autotune():
+        logits, _, _, config = prepare_dummy_topk_and_hook(
+            None, None, hidden_states, caller_logits,
+            RoutingMethodType.DeepSeekV3,
+            FP8BlockScaleMoERunner.get_tuning_config(2, use_dp=False), top_k,
+            num_experts, num_experts // 2, 1, 1, 2.5)
+
+    tuner = AutoTuner.get()
+    inputs = [
+        logits, caller_bias, hidden_states, scale, *weights_stack, None, None
+    ]
+    checked = 0
+    for profile in tuner._optimization_profiles(config, inputs):
+        tensors = tuner._prepare_input_tensors(profile, inputs)
+        tensors = config.inputs_pre_hook(tensors)
+        assert tensors[1] is not caller_bias
+        assert torch.count_nonzero(tensors[1]).item() == 0
+        checked += 1
+    assert checked > 0
+    torch.testing.assert_close(caller_bias, caller_bias_copy, rtol=0, atol=0)
+
+    # Balanced dummy top-k scatters token indices rather than assigning
+    # monotonic consecutive runs (t=0,1,2,...) to each expert.
+    topk_ids = torch.zeros(num_tokens, top_k, dtype=torch.int32, device=device)
+    topk_weights = torch.ones(num_tokens, top_k, device=device)
+    with autotune():
+        _, _, ids, _ = prepare_dummy_topk_and_hook(
+            topk_weights,
+            topk_ids,
+            hidden_states,
+            None,
+            RoutingMethodType.DeepSeekV3,
+            FP8BlockScaleMoERunner.get_tuning_config(8, use_dp=True),
+            top_k,
+            64,
+            8,
+            1,
+            1,
+            2.5,
+            use_dp=True)
+    counts = torch.bincount(ids.reshape(-1), minlength=64)[:8]
+    assert int(counts.max().item()) - int(counts.min().item()) <= 1
+    # First column should not be a plain 0,1,2,... cycle mod 8.
+    sequential = torch.arange(num_tokens, dtype=torch.int32, device=device) % 8
+    assert not torch.equal(ids[:, 0], sequential)
 
 
 def test_fp4_moe_tunes_on_dummy_topk_and_runs_on_runtime_topk(monkeypatch):
@@ -2964,6 +3067,86 @@ _FP8_MOE_OP = "trtllm::fp8_block_scale_moe_runner"
 _needs_trtllm_gen_moe = pytest.mark.skipif(
     not is_blackwell_datacenter(),
     reason="TRTLLM-Gen MoE kernels need SM100 or SM103")
+
+
+@_needs_trtllm_gen_moe
+def test_trtllm_gen_moe_pure_ep_tile_selection_uses_global_num_experts(
+) -> None:
+    """In pure EP (use_dp=False, ep_size > 1), C++ computeSelectedTileN must
+    use global num_experts rather than local_num_experts so narrow tiles are
+    not pruned by an ep_size overestimate; omitting the optional trailing arg
+    remains backward-compatible."""
+    from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import (
+        FP4BlockScaleMoERunner, MxE4m3MxE2m1BlockScaleMoERunner)
+
+    # DSv4.1-Flash TEP8 shape: E=384, local_E=48, top_k=6, M=256.
+    # True avg_tokens_per_expert = 256 * 6 / 384 = 4.0 -> includes tile 8.
+    # Old local-only avg = 256 * 6 / 48 = 32.0 -> prunes tile 8!
+    fp4_pure_ep = FP4BlockScaleMoERunner(384,
+                                         6,
+                                         1,
+                                         1,
+                                         2304,
+                                         0,
+                                         48,
+                                         1.5,
+                                         7,
+                                         True,
+                                         0,
+                                         use_dp=False)
+    fp4_dep = FP4BlockScaleMoERunner(384,
+                                     6,
+                                     1,
+                                     1,
+                                     2304,
+                                     0,
+                                     48,
+                                     1.5,
+                                     7,
+                                     True,
+                                     0,
+                                     use_dp=True)
+    assert fp4_pure_ep._tile_select_num_experts() == 384
+    assert fp4_dep._tile_select_num_experts() == 48
+
+    native_fp4 = fp4_pure_ep.get_runner()
+    # Backward-compatible 5-arg call (defaults to local_num_experts=48).
+    tiles_legacy = {
+        int(t[0])
+        for t in native_fp4.get_valid_configs(6, 5120, 2304, 48, 256)
+    }
+    tiles_pure_ep = {
+        int(t[0])
+        for t in native_fp4.get_valid_configs(6, 5120, 2304, 48, 256, 384)
+    }
+    assert 8 not in tiles_legacy
+    assert 8 in tiles_pure_ep
+
+    mx_pure_ep = MxE4m3MxE2m1BlockScaleMoERunner(384,
+                                                 6,
+                                                 1,
+                                                 1,
+                                                 2304,
+                                                 None,
+                                                 None,
+                                                 0,
+                                                 48,
+                                                 1.5,
+                                                 7,
+                                                 0,
+                                                 use_dp=False)
+    native_mx = mx_pure_ep.get_runner()
+    mx_legacy = {
+        int(t[0])
+        for t in native_mx.get_valid_configs(6, 5120, 2304, 48, 256, 5120, 2304)
+    }
+    mx_global = {
+        int(t[0])
+        for t in native_mx.get_valid_configs(6, 5120, 2304, 48, 256, 5120, 2304,
+                                             384)
+    }
+    assert 8 not in mx_legacy
+    assert 8 in mx_global
 
 
 def _fp8_block_scale_moe(num_experts: int, use_dp: bool = False) -> None:

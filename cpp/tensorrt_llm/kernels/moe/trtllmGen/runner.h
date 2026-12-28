@@ -35,10 +35,15 @@ namespace kernels
 namespace trtllmGenFp8BlockScaleMoe
 {
 
+// Select candidate CTA tile widths around the expected per-expert token load.
+// Callers must pass the expert count that `num_tokens * top_k` is distributed across:
+// `num_local_experts` under attention DP (DEP, where per-rank dummy/runtime tokens target
+// the local shard) and global `num_experts` under pure EP (use_dp=False, where tokens span
+// all experts so passing `num_local_experts` would overestimate load by ep_size).
 inline std::set<int32_t> computeSelectedTileN(std::vector<int32_t> const& supported_tile_nums, int64_t const num_tokens,
-    int64_t const top_k, int64_t const num_local_experts)
+    int64_t const top_k, int64_t const num_experts_for_avg)
 {
-    float const avg_tokens_per_expert = static_cast<float>(num_tokens * top_k) / num_local_experts;
+    float const avg_tokens_per_expert = static_cast<float>(num_tokens * top_k) / num_experts_for_avg;
     // assume supported_tile_nums is sorted
     int32_t tile_tokens_dim = std::clamp(
         torch_ext::nextPowerOfTwo(avg_tokens_per_expert), supported_tile_nums.front(), supported_tile_nums.back());
