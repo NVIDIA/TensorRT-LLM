@@ -929,7 +929,7 @@ index 859734e2..962ac7f6 100644
      bool use_fabric_mem_;
      std::shared_ptr<GpuIpcTransportPolicy> policy_;
 diff --git a/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp b/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp
-index 1804f9a4..ed62e7d3 100644
+index 1804f9a4..739d5ce4 100644
 --- a/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp
 +++ b/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp
 @@ -681,22 +681,12 @@ NvlinkTransport::NvlinkTransport(std::shared_ptr<GpuIpcTransportPolicy> policy,
@@ -1004,11 +1004,55 @@ index 1804f9a4..ed62e7d3 100644
          task.total_bytes = request.length;
          Slice *slice = getSliceCache().allocate();
          slice->source_addr = (char *)request.source;
-@@ -926,22 +919,26 @@ Status NvlinkTransport::submitTransferTask(
-                                std::string(cudaGetErrorString(sync_err)));
-     }
+@@ -909,39 +902,67 @@ Status NvlinkTransport::getTransferStatus(BatchID batch_id, size_t task_id,
  
--    // Phase 1: Prepare slices and collect memcpy parameters
+ Status NvlinkTransport::submitTransferTask(
+     const std::vector<TransferTask *> &task_list) {
++    // The caller has already published these tasks (MultiTransport polls them
++    // and reports scatter fragments from them). A submission that fails
++    // before any slice exists gives each task one failed slice, so it reads
++    // FAILED instead of a zero-slice COMPLETED.
++    auto fail_tasks = [&](Status status) {
++        for (auto *task : task_list) {
++            if (!task || !task->request) continue;
++            Slice *slice = getSliceCache().allocate();
++            slice->source_addr = (char *)task->request->source;
++            slice->length = task->request->length;
++            slice->opcode = task->request->opcode;
++            slice->task = task;
++            slice->target_id = task->request->target_id;
++            slice->status = Slice::PENDING;
++            slice->ts = getCurrentTimeInNano();
++            task->total_bytes = task->request->length;
++            task->slice_list.push_back(slice);
++            __sync_fetch_and_add(&task->slice_count, 1);
++            slice->markFailed();
++        }
++        return status;
++    };
+     // Synchronize with caller's GPU work via cudaEventSynchronize.
+     cudaEvent_t sync_event = getCallerSyncEvent();
+     cudaError_t sync_err = cudaEventRecord(sync_event, cudaStreamPerThread);
+     if (sync_err != cudaSuccess) {
+         LOG(ERROR) << "NvlinkTransport: cudaEventRecord failed: "
+                    << cudaGetErrorString(sync_err);
+-        return Status::Context("cudaEventRecord failed: " +
+-                               std::string(cudaGetErrorString(sync_err)));
++        return fail_tasks(
++            Status::Context("cudaEventRecord failed: " +
++                            std::string(cudaGetErrorString(sync_err))));
+     }
+     sync_err = cudaEventSynchronize(sync_event);
+     if (sync_err != cudaSuccess) {
+         LOG(ERROR) << "NvlinkTransport: cudaEventSynchronize failed: "
+                    << cudaGetErrorString(sync_err);
+-        return Status::Context("cudaEventSynchronize failed: " +
+-                               std::string(cudaGetErrorString(sync_err)));
++        return fail_tasks(
++            Status::Context("cudaEventSynchronize failed: " +
++                            std::string(cudaGetErrorString(sync_err))));
++    }
++
 +    // Phase 1: Resolve every destination (see submitTransfer()), then prepare
 +    // slices and collect memcpy parameters.
 +    std::vector<const TransferRequest *> requests;
@@ -1016,11 +1060,12 @@ index 1804f9a4..ed62e7d3 100644
 +    for (auto *task : task_list) {
 +        assert(task && task->request);
 +        requests.push_back(task->request);
-+    }
+     }
 +    std::vector<uint64_t> dest_addrs;
 +    Status relocated = relocateRequests(requests, dest_addrs);
-+    if (!relocated.ok()) return relocated;
-+
++    if (!relocated.ok()) return fail_tasks(relocated);
+ 
+-    // Phase 1: Prepare slices and collect memcpy parameters
      std::vector<void *> dsts, srcs;
      std::vector<size_t> sizes;
      std::vector<Slice *> slices;
@@ -1040,7 +1085,7 @@ index 1804f9a4..ed62e7d3 100644
          task.total_bytes = request.length;
          Slice *slice = getSliceCache().allocate();
          slice->source_addr = (char *)request.source;
-@@ -1316,119 +1313,244 @@ int NvlinkTransport::unregisterLocalMemory(void *addr, bool update_metadata) {
+@@ -1316,119 +1337,244 @@ int NvlinkTransport::unregisterLocalMemory(void *addr, bool update_metadata) {
  #endif
  }
  
@@ -1401,7 +1446,7 @@ index 2a3292e4..c47bc6a3 100644
      set_tests_properties(nvlink_host_numa_registration_test
                           PROPERTIES LABELS "nvlink_vmm_unit")
 diff --git a/mooncake-transfer-engine/tests/nvlink_transport_test.cpp b/mooncake-transfer-engine/tests/nvlink_transport_test.cpp
-index 8ff0c4e5..f313d5dc 100644
+index 8ff0c4e5..759a17b5 100644
 --- a/mooncake-transfer-engine/tests/nvlink_transport_test.cpp
 +++ b/mooncake-transfer-engine/tests/nvlink_transport_test.cpp
 @@ -39,6 +39,7 @@ class NvlinkTransportTestPeer {
@@ -1412,7 +1457,7 @@ index 8ff0c4e5..f313d5dc 100644
  
      static std::unique_ptr<NvlinkHostNumaAllocation> MakeOwnedRange(
          void* base, size_t length, const DriverApi& api, bool mapped = false) {
-@@ -959,6 +960,47 @@ TEST(NvlinkHostNumaRegistrationTest,
+@@ -959,6 +960,63 @@ TEST(NvlinkHostNumaRegistrationTest,
      EXPECT_TRUE(ob->Release().ok());
  }
  
@@ -1455,6 +1500,22 @@ index 8ff0c4e5..f313d5dc 100644
 +    // may be left pending once the second one fails.
 +    EXPECT_TRUE(batch_desc.task_list.empty());
 +    EXPECT_TRUE(transport.freeBatchID(batch).ok());
++
++    // Task path (MultiTransport, scatter): the tasks exist before the
++    // submission, so each one must read FAILED, not a zero-slice COMPLETED.
++    std::vector<Transport::TransferTask> tasks(entries.size());
++    std::vector<Transport::TransferTask*> task_ptrs;
++    for (size_t i = 0; i < entries.size(); ++i) {
++        tasks[i].request = &entries[i];
++        task_ptrs.push_back(&tasks[i]);
++    }
++    status = transport.submitTransferTask(task_ptrs);
++    EXPECT_TRUE(status.IsMemory()) << status.ToString();
++    for (const auto& task : tasks) {
++        EXPECT_EQ(static_cast<uint64_t>(task.slice_count), 1U);
++        EXPECT_EQ(static_cast<uint64_t>(task.failed_slice_count), 1U);
++        EXPECT_EQ(static_cast<uint64_t>(task.success_slice_count), 0U);
++    }
 +}
 +
  }  // namespace
