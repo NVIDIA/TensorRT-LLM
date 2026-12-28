@@ -73,26 +73,27 @@ fi
 echo "Install OK."
 
 # Resolve the context node's local unicast IPv4 inside the container (falling
-# back to CTX_HOST if none passes verification) so gen avoids stale
-# compute-node /etc/hosts entries. Keep CTX_HOST/GEN_HOST as scheduler node
-# names for --nodelist placement, and export CTX_NODE before srun so Slurm's
-# --export=ALL inherits the resolved destination.
-CTX_ADDR_FILE="${WORK}/logs/ctx_addr_${SLURM_JOB_ID}.txt"
-rm -f "${CTX_ADDR_FILE}"
-if ! srun --container-image="${IMAGE}" --container-name="${CONTAINER_NAME}" \
+# back to CTX_HOST if none passes verification) over srun stdout so gen avoids
+# stale compute-node /etc/hosts entries without writing an address file under
+# ${WORK}/logs. Clear inherited Slurm output/label env vars for this step and
+# forward untagged stdout lines to stderr (the batch log) on success or failure.
+# Keep CTX_HOST/GEN_HOST as scheduler node names for --nodelist placement, and
+# export CTX_NODE before srun so Slurm's --export=ALL inherits the destination.
+CTX_ADDR_RC=0
+CTX_ADDR_OUT="$(env -u SLURM_LABELIO -u SRUN_OUTPUT -u SRUN_ERROR \
+    srun --container-image="${IMAGE}" --container-name="${CONTAINER_NAME}" \
         --container-mounts="${MOUNTS}" --mpi=pmix --nodelist="${CTX_HOST}" -N1 --ntasks=1 \
-        python3 "${HERE}/report.py" "${CONFIG}" --resolve-ctx-addr "${CTX_HOST}" \
-        --out "${CTX_ADDR_FILE}" &> "${WORK}/logs/ctx_addr_${SLURM_JOB_ID}.log"; then
-    echo "ERROR: failed to resolve ctx address on ${CTX_HOST}; see ${WORK}/logs/ctx_addr_${SLURM_JOB_ID}.log" >&2
+        python3 "${HERE}/report.py" "${CONFIG}" --resolve-ctx-addr "${CTX_HOST}")" || CTX_ADDR_RC=$?
+if [ -n "${CTX_ADDR_OUT}" ]; then
+    printf '%s\n' "${CTX_ADDR_OUT}" | awk -F= '$1 != "CTT_CTX_ADDR"' >&2
+fi
+if [ "${CTX_ADDR_RC}" -ne 0 ]; then
+    echo "ERROR: failed to resolve ctx address on ${CTX_HOST}" >&2
     exit 1
 fi
-if [ ! -s "${CTX_ADDR_FILE}" ]; then
-    echo "ERROR: resolved ctx address file missing or empty; see ${WORK}/logs/ctx_addr_${SLURM_JOB_ID}.log" >&2
-    exit 1
-fi
-CTX_ADDR="$(tr -d '[:space:]' < "${CTX_ADDR_FILE}")"
+CTX_ADDR="$(printf '%s\n' "${CTX_ADDR_OUT}" | awk -F= '$1 == "CTT_CTX_ADDR" {val = substr($0, index($0, "=") + 1)} END {print val}' | tr -d '[:space:]')"
 if [ -z "${CTX_ADDR}" ]; then
-    echo "ERROR: resolved ctx address is empty; see ${WORK}/logs/ctx_addr_${SLURM_JOB_ID}.log" >&2
+    echo "ERROR: resolved ctx address is empty" >&2
     exit 1
 fi
 export CTX_NODE="${CTX_ADDR}"

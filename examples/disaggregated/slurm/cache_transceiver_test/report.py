@@ -17,7 +17,7 @@
 Four modes, all driven by `launch.slurm`:
   --emit-launch-vars CONFIG          print shell KEY=VAL used by launch.slurm
   --emit-ucx-env CONFIG --sweep K    print `export UCX_*=...` for sweep K
-  --resolve-ctx-addr HOST CONFIG --out FILE  write local unicast IPv4 for ctx, else HOST, to FILE
+  --resolve-ctx-addr HOST CONFIG     print CTT_CTX_ADDR=<local unicast IPv4 or HOST>
   --aggregate CONFIG --out FILE       parse per-rank CSVs + logs into results.json
 
 RequestID encoding (shared with run_cache_transceiver_test.py) lets us attribute
@@ -27,6 +27,7 @@ every CSV row to a (combination, request_length) without a side map:
 """
 
 import argparse
+import contextlib
 import csv
 import datetime
 import glob
@@ -851,11 +852,11 @@ def main():
     args = ap.parse_args()
 
     if args.resolve_ctx_addr is not None:
-        if not args.out:
-            ap.error("--resolve-ctx-addr requires --out FILE")
-        addr = resolve_ctx_addr(args.resolve_ctx_addr)
-        with open(args.out, "w") as f:
-            f.write(f"{addr}\n")
+        # Keep TensorRT-LLM import banners and logger output off stdout (send to
+        # stderr / batch log) so launch.slurm captures a clean tagged result line.
+        with contextlib.redirect_stdout(sys.stderr):
+            addr = resolve_ctx_addr(args.resolve_ctx_addr)
+        print(f"CTT_CTX_ADDR={addr}")
         return
 
     cfg = load_config(args.config)
