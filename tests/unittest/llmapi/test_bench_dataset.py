@@ -37,3 +37,21 @@ def test_dataset_request_limit_leaves_the_next_record_unread():
     assert metadata.num_requests == 1
     assert [request.task_id for request in requests] == [0]
     assert stream.readline() == row(1)
+
+
+@pytest.mark.parametrize("cap, expected_long", [(64, 64), (0, 128)])
+def test_dataset_output_length_cap(cap, expected_long):
+    input_ids = [1, 2]
+    rows = [
+        {"task_id": 0, "input_ids": input_ids, "output_tokens": 8},
+        {"task_id": 1, "input_ids": input_ids, "output_tokens": 128},
+        {"task_id": 2, "input_ids": input_ids, "output_tokens": 128, "turns": ["one", "two"]},
+    ]
+    stream = io.StringIO("\n".join(json.dumps(row) for row in rows))
+    metadata, requests = create_dataset_from_stream(None, stream, max_output_length=cap)
+
+    assert [request.output_tokens for request in requests] == [8, expected_long, expected_long]
+    assert metadata.osl_stats.minimum == 8
+    assert metadata.osl_stats.maximum == expected_long
+    assert metadata.osl_stats.average == pytest.approx((8 + 2 * expected_long) / 3)
+    assert metadata.seq_len_stats.maximum == len(input_ids) + 2 * expected_long
