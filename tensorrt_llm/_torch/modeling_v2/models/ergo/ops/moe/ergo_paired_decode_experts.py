@@ -16,6 +16,20 @@ from .ergo_shared_decode_experts import ergo_shared_decode_experts
 if TYPE_CHECKING:
     from .context_experts import DecodeExperts
 
+# The routes of the 32-rank cells, as `_ergo_dep32_decode_experts_rank_job.py` draws them.
+_DEP32_ROUTES = {
+    "skewed": "every route to the experts of ranks 8 to 12",
+    "padded": "uniform routes and one padding request",
+    "concentrated": "most routes to the eight experts of rank 3, many M blocks each",
+}
+# The pair's rows over the shared expert's 128-row M blocks, by requests per rank.
+_DEP32_PAIR_ROWS = {
+    6: "the pair's 108 rows take one shared M block",
+    8: "the pair's 144 rows put 16 rows in a second shared M block",
+    12: "the pair's 216 rows fill more than half of a second shared M block",
+    16: "the pair's 288 rows take three shared M blocks",
+}
+
 
 class ErgoPairedDecodeExperts(OpWrapper):
     """`ergo_shared_decode_experts` that also stores its shared rows in the pair partials of both
@@ -47,6 +61,15 @@ class ErgoPairedDecodeExperts(OpWrapper):
             "request: the rank boundary splits the second of three M blocks",
             spec=dict(requests=16, routes="no_partner"),
         ),
+        # The DEP32 worker's launch: 32 ranks over eight trays, eight experts per rank.
+        *(
+            Cell(
+                why=f"32 ranks, {requests} requests per rank, {routes}: {pair_rows}",
+                spec=dict(ranks=32, requests=requests, routes=name),
+            )
+            for name, routes in _DEP32_ROUTES.items()
+            for requests, pair_rows in _DEP32_PAIR_ROWS.items()
+        ),
     )
 
     note = """
@@ -60,10 +83,13 @@ class ErgoPairedDecodeExperts(OpWrapper):
     depends on the call of the partner in the same step.
 
     No CI stage launches one process per rank across trays, so
-    `ops/moe/_ergo_paired_decode_experts_rank_job.py` runs the cells by hand under srun. It
-    compares the op with its reference. It also compares the op bit for bit with
+    `ops/moe/_ergo_paired_decode_experts_rank_job.py` runs the 16-rank cells by hand under srun.
+    It compares the op with its reference. It also compares the op bit for bit with
     `ergo_shared_decode_experts` and `ergo_pair_exchange` on the same inputs, eagerly and in CUDA
     graph replays.
+
+    `_ergo_dep32_decode_experts_rank_job.py` runs the 32-rank cells on eight trays. It compares
+    the op with its reference, and bit for bit with the 16-rank launch on the same tokens.
     """
 
     def __call__(

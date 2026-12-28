@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Certify the cells of `ergo_paired_decode_experts` on four GB300 trays.
+"""Certify the 16-rank cells of `ergo_paired_decode_experts` on four GB300 trays.
 
 Run one MPI rank per GPU over four nodes, as the DEP16 generation worker runs. MASTER_ADDR and
 MASTER_PORT name the first node for the process group of the op's reference:
@@ -255,7 +255,8 @@ def main() -> None:
     up = (torch.randn(4096, 8192, device="cuda", generator=gen) * 8192**-0.5).to(torch.bfloat16)
     down = (torch.randn(8192, 4096, device="cuda", generator=gen) * 4096**-0.5).to(torch.bfloat16)
     step = Pair(exchanged, paired, (*kernel, norm), up, down)
-    cells = ergo_paired_decode_experts.CELLS
+    # The 32-rank cells run on eight trays, in the DEP32 rank jobs.
+    cells = [c for c in ergo_paired_decode_experts.CELLS if c.spec.get("ranks", 16) == 16]
     checks: list[list[tuple[bool, bool]]] = [[] for _ in cells]
     bands = []
     for i, cell in enumerate(cells):
