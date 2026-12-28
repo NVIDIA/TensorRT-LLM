@@ -2260,9 +2260,8 @@ def test_kv_transfer_after_sleep_with_resident_peer(
                 _init_pool_data_v2([ctx_manager], 1, False, seed_base=unique_id)
                 _init_pool_data_v2([gen_manager], 1, False, fill_random=False)
                 torch.cuda.synchronize()
-                if bounce_mb:
-                    ctx_agent = ctx._transfer_worker._agent
-                    before = ctx_agent.bounce_submit_count
+                ctx_agent = ctx._transfer_worker._agent
+                before = ctx_agent.bounce_submit_count if bounce_mb else 0
                 gen.request_and_receive_async(gen_req)
                 ctx.respond_and_send_async(ctx_req)
                 sent = ctx.check_context_transfer_status(None, mark_complete=True)
