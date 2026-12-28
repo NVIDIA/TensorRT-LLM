@@ -2508,6 +2508,8 @@ class KvCacheCreator:
                 AttentionLayerConfig, BufferConfig, DataRole,
                 GpuCacheTierConfig, KVCacheManagerConfig, LayerId)
 
+            from .kv_cache.kv_cache_manager_v2 import \
+                _get_generation_kv_capacity
             from .kv_cache.sparse_offload_memory import (sparse_arena_bytes,
                                                          sparse_batch_shape,
                                                          sparse_cache_config)
@@ -2515,8 +2517,13 @@ class KvCacheCreator:
             algorithm = getattr(sparse_cfg, "algorithm", None)
             layers: list[AttentionLayerConfig] = []
             scratch_bytes = 0
+            _, gen_headroom = _get_generation_kv_capacity(
+                getattr(self, "_speculative_config", None),
+                is_draft=False,
+            )
             max_blocks_per_seq = (
-                (ceil_div(max_seq_len, tokens_per_block) + 3) // 4 * 4)
+                (ceil_div(max_seq_len + gen_headroom, tokens_per_block) + 3) //
+                4 * 4)
 
             if algorithm == "minimax_m3":
                 from ..attention.backends.sparse.minimax_m3.cache_manager import \
@@ -2681,9 +2688,6 @@ class KvCacheCreator:
                                          size=(storage_head_dim // 16) *
                                          tokens_per_block,
                                          is_sparse=True),
-                            BufferConfig(role=DataRole("index_key"),
-                                         size=index_page,
-                                         is_sparse=False),
                         ]
                     else:
                         bufs = [
@@ -2691,10 +2695,12 @@ class KvCacheCreator:
                                          size=head_dim * elem *
                                          tokens_per_block,
                                          is_sparse=True),
+                        ]
+                    if index_mask[layer]:
+                        bufs.append(
                             BufferConfig(role=DataRole("index_key"),
                                          size=index_page,
-                                         is_sparse=False),
-                        ]
+                                         is_sparse=False))
                     layers.append(
                         AttentionLayerConfig(
                             layer_id=LayerId(local_idx),
@@ -2837,9 +2843,11 @@ class KvCacheCreator:
         """Minimum rank-local byte budget that still satisfies downstream KV managers.
 
         Accounts for:
-        1. One usable physical KV page (``intercept + slope * tokens_per_block``,
+        1. Minimum usable physical KV pages (``intercept + min_blocks * page_bytes``,
            scaled by ``1 / max_util_for_resume``) so V2's cross-rank token-sync
-           never rounds down to a zero-byte quota.
+           never rounds down to a zero-byte quota and the disaggregated completion
+           reservation startup clamp (when enabled) keeps room for at least one
+           admissible request (including block reuse and generation headroom).
         2. Mandatory sparse KV cache offload arenas and batch buffers deducted
            before pool sizing in ``KVCacheManagerV2``.
         3. Mandatory separate-draft GPU split floors (combined fixed intercepts
@@ -2860,8 +2868,45 @@ class KvCacheCreator:
             return 1
         tokens_per_block = max(int(getattr(self, "_tokens_per_block", 1) or 1),
                                1)
+        min_blocks = 1
+        # When disaggregated completion reservation clamps max_seq_len at
+        # startup, _clamp_max_seq_len_to_completion_pool requires
+        # (cap_blocks - int(enable_block_reuse)) * tokens_per_block - headroom > 0.
+        try:
+            if (getattr(self, "_is_disagg", False)
+                    and getattr(self, "_max_beam_width", 1) == 1 and getattr(
+                        getattr(self, "_mapping", None), "pp_size", 1) == 1
+                    and getattr(cfg, "host_cache_size", None) in (None, 0)
+                    and not (getattr(cfg, "disk_cache_size", None) or 0)):
+                from .kv_cache.kv_cache_manager_v2 import (
+                    _get_generation_kv_capacity,
+                    gen_completion_reservation_default)
+
+                model = getattr(self._model_engine, "model", None)
+                try:
+                    model_opt_in = bool(
+                        runtime_hooks_of(model).
+                        disagg_gen_completion_reservation
+                        if model is not None else False)
+                except TypeError:
+                    model_opt_in = False
+                if gen_completion_reservation_default(model_opt_in):
+                    _, gen_headroom = _get_generation_kv_capacity(
+                        getattr(self, "_speculative_config", None),
+                        is_draft=False,
+                    )
+                    reuse_extra = int(
+                        bool(getattr(cfg, "enable_block_reuse", True)))
+                    min_blocks = max(
+                        min_blocks,
+                        reuse_extra +
+                        ceil_div(gen_headroom + 1, tokens_per_block),
+                    )
+        except Exception:
+            pass
+
         page_bytes = kv_cost.slope * tokens_per_block
-        target_usable = (kv_cost.intercept + page_bytes
+        target_usable = (kv_cost.intercept + min_blocks * page_bytes
                          if page_bytes > 0 else max(1, kv_cost.intercept + 1))
         resume_util = getattr(cfg, "max_util_for_resume", None)
         if isinstance(resume_util, (int, float)) and 0 < resume_util <= 1:
