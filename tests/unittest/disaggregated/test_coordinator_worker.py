@@ -382,6 +382,10 @@ async def test_coordinator_renew_replaces_reservation_timer():
     await coordinator.renew("generation", 123)
 
     assert coordinator._reservation_deadlines[reservation_key][0] > original_reservation[0]
+    # An expiry task can wait for the same stripe while renew replaces its lease.
+    await coordinator._release_expired_reservation(reservation_key, *original_reservation[1:])
+    assert _active_gen_load(coordinator) == 1
+    assert reservation_key in coordinator._reservation_deadlines
     await coordinator.finish("generation", 123)
     assert coordinator._reservation_tasks == {}
 
@@ -819,6 +823,127 @@ def test_token_weighted_router_releases_global_load(request_auth_key):
 
             large_server, released_server = asyncio.run(drive())
             assert released_server == large_server
+
+
+@pytest.mark.asyncio
+async def test_single_static_generation_route_survives_refresh() -> None:
+    config = _make_config([], ["gen:8000"], "round_robin", "load_balancing")
+    owner = DisaggCoordinatorService(config, _client_factory)
+    client = CoordinatorClient("http://coordinator", config)
+    router = client.gen_router
+    assert isinstance(router, CoordinatorDelegatingRouter)
+    params = {"ctx_info_endpoint": "tcp://gen"}
+    owner.gen_router.server_infos()["gen:8000"] = {"disaggregated_params": params, "unused": 1}
+    request = CompletionRequest(model="m", prompt="hello")
+    try:
+        info = await owner.cluster_info()
+        await client._apply_cluster_info(info)
+        assert await router.get_next_server(request, req_id=7) == (
+            "gen:8000",
+            {"server_info": {"disaggregated_params": params}},
+        )
+        assert router.is_local_placement(request, 7)
+        assert router._single_static_lb_server("gen:8000") is None
+        await router.sync_servers(["gen:8000", "other:8001"])
+        assert router._single_static_lb_server(None) is None
+        await router.renew_request(request, req_id=7)
+        await router.finish_request(request, success=False, req_id=7)
+        assert not router._local_placements
+        assert not router._finish_workers
+        assert client._session is None
+        await client._apply_cluster_info(info)
+        assert router.enable_output_length_prediction()
+        assert router._single_static_lb_server(None) is None
+    finally:
+        await client.stop()
+        await owner.stop()
+
+
+@pytest.mark.asyncio
+async def test_single_generation_route_keeps_token_weight_validation() -> None:
+    config = _make_config(
+        [], ["gen:8000"], "round_robin", "load_balancing", gen_router_args={"use_tokens": True}
+    )
+    owner = DisaggCoordinatorService(config, _client_factory)
+    client = CoordinatorClient("http://coordinator", config)
+    try:
+        info = await owner.cluster_info()
+        assert "static_generation_route" not in info
+        # Even a worker with a mismatched configuration must validate its routing key.
+        await client._apply_cluster_info({**info, "static_generation_route": {}})
+        request = CompletionRequest(
+            model="m",
+            prompt="hello",
+            disaggregated_params=DisaggregatedParams(
+                request_type="generation_only", ctx_request_id=7
+            ),
+        )
+        with pytest.raises(ValueError, match="generation_only"):
+            await client.gen_router.get_next_server(request)
+    finally:
+        await client.stop()
+        await owner.stop()
+
+
+@pytest.mark.asyncio
+async def test_static_route_requires_coordinator_client_opt_in() -> None:
+    import msgpack
+
+    config = _make_config([], ["gen:8000"], "round_robin", "load_balancing")
+    owner = DisaggCoordinatorService(config, _client_factory)
+    try:
+        server = CoordinatorServer(owner)
+        legacy = await server.cluster_info()
+        worker = await server.cluster_info(static_generation_route=True)
+        assert "static_generation_route" not in msgpack.unpackb(bytes(legacy.body), raw=False)
+        assert "static_generation_route" in msgpack.unpackb(bytes(worker.body), raw=False)
+    finally:
+        await owner.stop()
+
+
+@pytest.mark.asyncio
+async def test_static_refresh_keeps_remote_stream_renewal() -> None:
+    config = _make_config([], ["gen:8000"], "round_robin", "load_balancing")
+    client = CoordinatorClient("http://coordinator", config)
+    router = client.gen_router
+    assert isinstance(router, CoordinatorDelegatingRouter)
+    http = _client_factory(router, ServerRole.GENERATION)
+    request = CompletionRequest(model="m", prompt="hello", stream=True)
+
+    async def select(_payload):
+        router.set_static_generation_route({})
+        return {"server": "gen:8000", "info": {}, "reservation_timeout_s": 3.0}
+
+    try:
+        with patch.object(router, "_post_select", side_effect=select):
+            await router.get_next_server(request, req_id=1)
+        await router.get_next_server(request, req_id=2)
+        task = http.start_reservation_renewal(request, 1)
+        assert task is not None
+        await http.stop_reservation_renewal(1, task)
+        assert http.start_reservation_renewal(request, 2) is None
+        await router.finish_request(request, req_id=2)
+    finally:
+        await http.shutdown()
+        await client.stop()
+
+
+@pytest.mark.asyncio
+async def test_single_generation_server_requires_owner_confirmation() -> None:
+    config = _make_config([], ["gen:8000"], "round_robin", "load_balancing")
+    client = CoordinatorClient("http://coordinator", config)
+    router = client.gen_router
+    assert isinstance(router, CoordinatorDelegatingRouter)
+    try:
+        await client._apply_cluster_info({"server_lists": {"generation": ["gen:8000"]}})
+        assert router._single_static_lb_server(None) is None
+        assert router.reservation_renewal_interval_s is not None
+        with patch.object(router, "_post_select", new_callable=AsyncMock) as select:
+            select.return_value = {"server": "gen:8000", "info": {}}
+            await router.get_next_server(CompletionRequest(model="m", prompt="hi"), req_id=3)
+            select.assert_awaited_once()
+    finally:
+        await client.stop()
 
 
 @pytest.mark.asyncio
