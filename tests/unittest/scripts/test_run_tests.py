@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import importlib
 import io
 import json
@@ -25,6 +26,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -49,13 +51,14 @@ def _import_runner_modules():
             importlib.import_module("ci_test_runner.execution"),
             importlib.import_module("ci_test_runner.render"),
             importlib.import_module("ci_test_runner.results"),
+            importlib.import_module("ci_test_runner.durations"),
         )
     finally:
         sys.path[:] = orig_sys_path
 
 
 _orig_sys_path = list(sys.path)
-run_tests, commands, execution, render, results = _import_runner_modules()
+run_tests, commands, execution, render, results, durations = _import_runner_modules()
 _sys_path_after_import = list(sys.path)
 RunOutcome = execution.RunOutcome
 
@@ -123,6 +126,8 @@ class RenderTestListTest(unittest.TestCase):
         stale_cbts_result=None,
         splits=1,
         group=1,
+        split_by_model=True,
+        follower_factor=None,
     ):
         tmp_dir = _tmp_dir(self)
         test_db = tmp_dir / "l0_test.txt"
@@ -157,7 +162,12 @@ class RenderTestListTest(unittest.TestCase):
 
         with mock.patch.object(render.subprocess, "run", side_effect=fake_collect):
             regular_file, isolate_file, _, _, self.cbts_empty = render.render_test_list(
-                str(test_db), str(tmp_dir), splits=splits, group=group
+                str(test_db),
+                str(tmp_dir),
+                splits=splits,
+                group=group,
+                split_by_model=split_by_model,
+                follower_factor=follower_factor,
             )
         return (
             Path(regular_file).read_text().splitlines(),
@@ -202,10 +212,39 @@ class RenderTestListTest(unittest.TestCase):
         )
         self.assertEqual(self.collection_lines, [ATTENTION_DIR, GVR_FILE])
         self.assertEqual((regular, isolated), ([], [GVR_FILE]))
-        self.assertIn("--splits=3", self.collect_command)
-        self.assertIn("--group=2", self.collect_command)
+        self.assertIn("--split-by-model-splits=3", self.collect_command)
+        self.assertIn("--split-by-model-group=2", self.collect_command)
+        self.assertNotIn("--splits=3", self.collect_command)
+        self.assertNotIn("--group=2", self.collect_command)
         for option in ("--cbts-test-list=", "--cbts-shard-result="):
             self.assertTrue(any(arg.startswith(option) for arg in self.collect_command))
+
+    def test_model_grouping_can_be_turned_off_for_a_list(self) -> None:
+        collected = [f"test_unittests.py::test_unittests_v2[{GVR_FILE}]"]
+        self._render([GVR_FILE], collected, splits=2, group=1)
+        self.assertIn("--split-by-model-splits=2", self.collect_command)
+        self.assertIn("--split-by-model-group=1", self.collect_command)
+        self.assertNotIn("--splits=2", self.collect_command)
+        self._render([GVR_FILE], collected, splits=2, group=1, split_by_model=False)
+        self.assertNotIn("--split-by-model-splits=2", self.collect_command)
+        self.assertNotIn("--split-by-model-group=1", self.collect_command)
+        self.assertIn("--splits=2", self.collect_command)
+        self.assertIn("--group=1", self.collect_command)
+        self.assertIn("--splitting-algorithm=least_duration", self.collect_command)
+
+    def test_follower_factor_reaches_the_grouped_collection_only(self) -> None:
+        collected = [f"test_unittests.py::test_unittests_v2[{GVR_FILE}]"]
+        factor_args = lambda: [  # noqa: E731
+            arg
+            for arg in self.collect_command
+            if arg.startswith("--split-by-model-follower-factor")
+        ]
+        self._render([GVR_FILE], collected, splits=2)
+        self.assertEqual(factor_args(), [])
+        self._render([GVR_FILE], collected, splits=2, follower_factor=1.0)
+        self.assertEqual(factor_args(), ["--split-by-model-follower-factor=1"])
+        self._render([GVR_FILE], collected, splits=2, split_by_model=False, follower_factor=1.0)
+        self.assertEqual(factor_args(), [])
 
     def test_only_verified_empty_cbts_intersection_is_a_noop(self) -> None:
         counts = dict(original_count=2, selected_count=0, removed_count=2, intentional_empty=True)
@@ -317,7 +356,9 @@ class CollectionProcessTest(unittest.TestCase):
                         "TLLM_DISABLE_MPI": "1",
                     },
                 )
-                self.assertIn("--durations-path=" + str(root / "durations.json"), child["args"])
+                self.assertIn(
+                    "--split-by-model-durations=" + str(root / "durations.json"), child["args"]
+                )
                 self.assertEqual(child["args"][-1], "test_example.py::test_case")
                 self.assertFalse(Path("/proc", str(child["pid"])).exists())
                 logs = stage / "collection"
@@ -768,7 +809,8 @@ class RunPytestTest(unittest.TestCase):
 
                 def _track_popen(*args, **kwargs):
                     proc = real_popen(*args, **kwargs)
-                    spawned.append(proc)
+                    if kwargs.get("shell"):
+                        spawned.append(proc)
                     return proc
 
                 class _TimerStartSigterm(threading.Timer):
@@ -814,6 +856,446 @@ class RunPytestTest(unittest.TestCase):
                 self.assertEqual(len(spawned), 1)
                 self._assert_pid_not_live(spawned[0].pid)
                 self.assertEqual(signal.getsignal(signal.SIGTERM), prev_handler)
+
+    def _require_tagged_process_scan(self) -> None:
+        if Path("/proc").is_dir():
+            return
+        try:
+            import psutil  # noqa: F401
+        except ImportError:
+            self.skipTest("requires /proc or psutil to locate tagged descendants")
+
+    def test_post_exit_sweep_kills_detached_session_orphan(self) -> None:
+        self._require_tagged_process_scan()
+        for hold_stdout, set_title in ((False, False), (True, False), (False, True)):
+            with self.subTest(hold_stdout=hold_stdout, set_title=set_title):
+                if set_title:
+                    try:
+                        import setproctitle  # noqa: F401
+                    except ImportError:
+                        self.skipTest("requires setproctitle")
+                output_dir = _tmp_dir(self)
+                orphan_pid_file = output_dir / "orphan.pid"
+                orphan_ready_file = output_dir / "orphan.ready"
+                stdio_args = (
+                    ""
+                    if hold_stdout
+                    else "    stdout=subprocess.DEVNULL,\n    stderr=subprocess.DEVNULL,\n"
+                )
+                set_title_stmt = (
+                    "import setproctitle\n"
+                    "setproctitle.setproctitle('[pytest-xdist running] test_orphan')\n"
+                    if set_title
+                    else ""
+                )
+                child_script = (
+                    "import pathlib, signal, sys, time\n"
+                    "def _on_term(_sig, _frame):\n"
+                    "    sys.stdout.write('ORPHAN_CLEANUP_BYE\\n')\n"
+                    "    sys.stdout.flush()\n"
+                    "    sys.exit(0)\n"
+                    "signal.signal(signal.SIGTERM, _on_term)\n"
+                    f"{set_title_stmt}"
+                    f"pathlib.Path({str(orphan_ready_file)!r}).write_text('ready')\n"
+                    "time.sleep(60)\n"
+                )
+                script = (
+                    "import os, pathlib, subprocess, sys, time\n"
+                    "child = subprocess.Popen(\n"
+                    f"    [sys.executable, '-c', {child_script!r}],\n"
+                    "    start_new_session=True,\n"
+                    "    stdin=subprocess.DEVNULL,\n"
+                    f"{stdio_args}"
+                    ")\n"
+                    f"pathlib.Path({str(orphan_pid_file)!r}).write_text(str(child.pid))\n"
+                    "deadline = time.monotonic() + 15.0\n"
+                    f"while not pathlib.Path({str(orphan_ready_file)!r}).exists() and time.monotonic() < deadline:\n"
+                    "    time.sleep(0.01)\n"
+                    f"assert pathlib.Path({str(orphan_ready_file)!r}).exists(), 'orphan did not signal ready'\n"
+                    "print('ORPHAN_READY', flush=True)\n"
+                    "os._exit(1)\n"
+                )
+                cmd = f"{sys.executable} -c {shlex.quote(script)}"
+                captured = io.StringIO()
+                orphan_pid = None
+                env_ctx = (
+                    mock.patch.dict(os.environ, {"SPT_NOENV": ""})
+                    if set_title
+                    else contextlib.nullcontext()
+                )
+                try:
+                    with (
+                        env_ctx,
+                        mock.patch.object(execution, "_ORPHAN_PIPE_EOF_GRACE_SECS", 0.3),
+                        mock.patch.object(execution.sys, "stdout", captured),
+                    ):
+                        rc, _, _ = execution.run_pytest(
+                            cmd, str(output_dir), collection_timeout=30.0
+                        )
+                    self.assertEqual(rc, 1)
+                    self.assertTrue(orphan_pid_file.is_file())
+                    orphan_pid = int(orphan_pid_file.read_text().strip())
+                    self._assert_pid_not_live(orphan_pid)
+                    out = captured.getvalue()
+                    self.assertIn("ORPHAN_READY", out)
+                    self.assertIn("[ORPHAN-CLEANUP]", out)
+                    self.assertIn(str(orphan_pid), out)
+                    self.assertIn("sending SIGTERM", out)
+                    if hold_stdout:
+                        self.assertIn("ORPHAN_CLEANUP_BYE", out)
+                finally:
+                    if orphan_pid is None and orphan_pid_file.is_file():
+                        try:
+                            orphan_pid = int(orphan_pid_file.read_text().strip())
+                        except ValueError:
+                            orphan_pid = None
+                    if orphan_pid is not None:
+                        try:
+                            os.kill(orphan_pid, signal.SIGKILL)
+                        except OSError:
+                            pass
+
+    def test_interrupt_cleans_up_detached_session_descendant(self) -> None:
+        self._require_tagged_process_scan()
+        output_dir = _tmp_dir(self)
+        orphan_pid_file = output_dir / "orphan.pid"
+        orphan_ready_file = output_dir / "orphan.ready"
+        orphan_sigterm_file = output_dir / "orphan.sigterm"
+        leader_sigterm_file = output_dir / "leader.sigterm"
+        interrupted = False
+
+        class _InterruptOnReady(io.StringIO):
+            def write(self, s):
+                nonlocal interrupted
+                n = super().write(s)
+                if not interrupted and s.strip() == "ORPHAN_READY":
+                    interrupted = True
+                    raise KeyboardInterrupt()
+                return n
+
+        child_script = (
+            "import pathlib, signal, sys, time\n"
+            "def _on_term(_sig, _frame):\n"
+            f"    pathlib.Path({str(orphan_sigterm_file)!r}).write_text('SIGTERM')\n"
+            "    sys.exit(0)\n"
+            "signal.signal(signal.SIGTERM, _on_term)\n"
+            f"pathlib.Path({str(orphan_ready_file)!r}).write_text('ready')\n"
+            "time.sleep(60)\n"
+        )
+        script = (
+            "import os, pathlib, signal, subprocess, sys, time\n"
+            "def _on_leader_term(_sig, _frame):\n"
+            f"    with open({str(leader_sigterm_file)!r}, 'a', encoding='utf-8') as fh:\n"
+            "        fh.write('SIGTERM\\n')\n"
+            "        fh.flush()\n"
+            "signal.signal(signal.SIGTERM, _on_leader_term)\n"
+            "child = subprocess.Popen(\n"
+            f"    [sys.executable, '-c', {child_script!r}],\n"
+            "    start_new_session=True,\n"
+            "    stdin=subprocess.DEVNULL,\n"
+            "    stdout=subprocess.DEVNULL,\n"
+            "    stderr=subprocess.DEVNULL,\n"
+            ")\n"
+            f"pathlib.Path({str(orphan_pid_file)!r}).write_text(str(child.pid))\n"
+            "deadline = time.monotonic() + 15.0\n"
+            f"while not pathlib.Path({str(orphan_ready_file)!r}).exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.01)\n"
+            f"assert pathlib.Path({str(orphan_ready_file)!r}).exists(), 'orphan did not signal ready'\n"
+            "print('ORPHAN_READY', flush=True)\n"
+            "end = time.monotonic() + 60.0\n"
+            "while time.monotonic() < end:\n"
+            f"    if pathlib.Path({str(leader_sigterm_file)!r}).exists():\n"
+            "        time.sleep(0.3)\n"
+            "        os._exit(0)\n"
+            "    time.sleep(0.02)\n"
+        )
+        cmd = f"{sys.executable} -c {shlex.quote(script)}"
+        orphan_pid = None
+        try:
+            with mock.patch.object(execution.sys, "stdout", _InterruptOnReady()):
+                with self.assertRaises(KeyboardInterrupt):
+                    execution.run_pytest(cmd, str(output_dir), collection_timeout=30.0)
+            self.assertTrue(interrupted)
+            self.assertTrue(orphan_pid_file.is_file())
+            orphan_pid = int(orphan_pid_file.read_text().strip())
+            self._assert_pid_not_live(orphan_pid)
+            self.assertTrue(orphan_sigterm_file.is_file())
+            self.assertEqual(orphan_sigterm_file.read_text(), "SIGTERM")
+            self.assertTrue(leader_sigterm_file.is_file())
+            self.assertEqual(leader_sigterm_file.read_text().splitlines(), ["SIGTERM"])
+        finally:
+            if orphan_pid is None and orphan_pid_file.is_file():
+                try:
+                    orphan_pid = int(orphan_pid_file.read_text().strip())
+                except ValueError:
+                    orphan_pid = None
+            if orphan_pid is not None:
+                try:
+                    os.kill(orphan_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+    def test_collect_proc_candidates_filters_by_min_starttime_and_uid(self) -> None:
+        uid = os.getuid()
+        self_pid = os.getpid()
+        base_pid = max(self_pid + 1000, 1000)
+
+        class _FakeEntry:
+            def __init__(self, st_uid: int) -> None:
+                self._st_uid = st_uid
+
+            def stat(self):
+                return SimpleNamespace(st_uid=self._st_uid)
+
+        entries = [
+            (self_pid, _FakeEntry(uid), self_pid, 500),
+            (base_pid + 1, _FakeEntry(uid), base_pid + 1, 499),
+            (base_pid + 2, _FakeEntry(uid + 1), base_pid + 2, 500),
+            (base_pid + 3, _FakeEntry(uid), base_pid + 3, 500),
+            (base_pid + 4, _FakeEntry(uid), base_pid + 4, 650),
+        ]
+        with mock.patch.object(execution, "_iter_live_proc_entries", return_value=iter(entries)):
+            self.assertEqual(
+                execution._collect_proc_candidates(min_starttime=500),
+                [base_pid + 3, base_pid + 4],
+            )
+
+    def test_scan_proc_candidates_with_helper_isolates_stalled_candidate_and_reports_errors(
+        self,
+    ) -> None:
+        import selectors
+
+        proc_root = _tmp_dir(self) / "proc"
+        (proc_root / "101").mkdir(parents=True)
+        (proc_root / "102").mkdir(parents=True)
+        os.mkfifo(proc_root / "101" / "environ")
+        (proc_root / "102" / "environ").write_bytes(b"OTHER=1\x00K=V\x00")
+
+        real_popen = subprocess.Popen
+        spawned: list[subprocess.Popen] = []
+        scan_started: list[float] = []
+
+        def _popen_after_match_ready(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            spawned.append(proc)
+            assert proc.stdout is not None
+            with selectors.DefaultSelector() as sel:
+                sel.register(proc.stdout.fileno(), selectors.EVENT_READ)
+                ready = sel.select(timeout=10.0)
+            self.assertTrue(ready, "helper did not emit match past blocked candidate in time")
+            scan_started.append(time.monotonic())
+            return proc
+
+        captured = io.StringIO()
+        try:
+            with (
+                mock.patch.object(execution, "_TAGGED_SCAN_TIMEOUT_SECS", 0.25),
+                mock.patch.object(
+                    execution.subprocess, "Popen", side_effect=_popen_after_match_ready
+                ),
+                mock.patch.object(execution.sys, "stdout", captured),
+            ):
+                result = execution._scan_proc_candidates_with_helper(
+                    [101, 102], b"K=V", proc_root=str(proc_root)
+                )
+            self.assertEqual(len(scan_started), 1)
+            elapsed = time.monotonic() - scan_started[0]
+            self.assertEqual(result, execution._TaggedScanResult([102], False))
+            self.assertLess(elapsed, 3.0)
+            self.assertIn("Tagged process scan timed out", captured.getvalue())
+            self.assertEqual(len(spawned), 1)
+            self.assertIsNotNone(spawned[0].poll())
+
+            # Helper spawn failures and non-zero exits must report an incomplete scan
+            # immediately without falling back to an unbounded in-process /proc read.
+            def _failing_helper_popen(*args, **kwargs):
+                proc = real_popen(
+                    [
+                        sys.executable,
+                        "-S",
+                        "-c",
+                        "import sys; sys.stdout.write('102\\n'); sys.stdout.flush(); sys.exit(1)",
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                )
+                spawned.append(proc)
+                return proc
+
+            for label, popen_side_effect, expected_pids, expected_log in (
+                (
+                    "oserror",
+                    OSError("spawn failed"),
+                    [],
+                    "Tagged process scan helper failed to start",
+                ),
+                (
+                    "nonzero_exit",
+                    _failing_helper_popen,
+                    [102],
+                    "Tagged process scan helper exited with status 1",
+                ),
+            ):
+                with self.subTest(error=label):
+                    err_captured = io.StringIO()
+                    with (
+                        mock.patch.object(execution, "_TAGGED_SCAN_TIMEOUT_SECS", 10.0),
+                        mock.patch.object(
+                            execution.subprocess, "Popen", side_effect=popen_side_effect
+                        ),
+                        mock.patch.object(execution.sys, "stdout", err_captured),
+                    ):
+                        err_result = execution._scan_proc_candidates_with_helper(
+                            [101, 102], b"K=V", proc_root=str(proc_root)
+                        )
+                    self.assertEqual(err_result, execution._TaggedScanResult(expected_pids, False))
+                    self.assertIn(expected_log, err_captured.getvalue())
+        finally:
+            for proc in spawned:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+
+    def test_cleanup_leftover_tagged_processes_warns_on_incomplete_scan(self) -> None:
+        captured = io.StringIO()
+        with (
+            mock.patch.object(
+                execution,
+                "_scan_tagged_pids",
+                return_value=execution._TaggedScanResult([], False),
+            ),
+            mock.patch.object(execution.sys, "stdout", captured),
+        ):
+            execution._cleanup_leftover_tagged_processes("tag-1", min_starttime=12345)
+        self.assertIn("Tagged process scan was incomplete", captured.getvalue())
+
+    def test_kill_process_tree_signals_group_first_and_skips_in_group_duplicate_sigterm(
+        self,
+    ) -> None:
+        events: list[tuple[str, object]] = []
+        fake_proc = mock.Mock()
+        fake_proc.pid = 5000
+        fake_proc.wait.return_value = 0
+        fake_psutil = SimpleNamespace(
+            Process=mock.Mock(return_value=SimpleNamespace(children=lambda recursive=True: [])),
+            Error=Exception,
+            wait_procs=mock.Mock(return_value=([], [])),
+        )
+
+        def _fake_killpg(pgid: int, sig: int) -> None:
+            events.append(("killpg", (pgid, sig)))
+
+        def _fake_scan_tagged(run_tag, min_starttime=None):
+            events.append(("scan_tagged", (run_tag, min_starttime)))
+            return execution._TaggedScanResult([5000, 5001, 6000] if len(events) == 2 else [], True)
+
+        def _fake_getpgid(pid: int) -> int:
+            return 5000 if pid in (5000, 5001) else 6000
+
+        def _fake_signal_pids(pids, sig: int) -> None:
+            events.append(("signal_pids", (list(pids), sig)))
+
+        with (
+            mock.patch.dict(sys.modules, {"psutil": fake_psutil}),
+            mock.patch.object(execution.os, "killpg", side_effect=_fake_killpg),
+            mock.patch.object(execution.os, "getpgid", side_effect=_fake_getpgid),
+            mock.patch.object(execution, "_scan_tagged_pids", side_effect=_fake_scan_tagged),
+            mock.patch.object(execution, "_record_proc_starttimes", return_value={}),
+            mock.patch.object(execution, "_signal_pids", side_effect=_fake_signal_pids),
+            mock.patch.object(execution, "_process_group_has_live_members", return_value=False),
+        ):
+            execution._kill_process_tree(fake_proc, run_tag="tag-1", min_starttime=12345)
+
+        fake_psutil.Process.assert_called_once_with(5000)
+        self.assertEqual(events[0], ("killpg", (5000, signal.SIGTERM)))
+        self.assertEqual(events[1], ("scan_tagged", ("tag-1", 12345)))
+        self.assertEqual(events[2], ("signal_pids", ([6000], signal.SIGTERM)))
+        sigterm_targets = [
+            pids for name, (pids, sig) in events if name == "signal_pids" and sig == signal.SIGTERM
+        ]
+        self.assertEqual(sigterm_targets, [[6000]])
+
+    def test_kill_process_tree_sigkills_worker_discovered_during_verification(self) -> None:
+        for slow_tracked_pid in (False, True):
+            with self.subTest(slow_tracked_pid=slow_tracked_pid):
+                signaled: list[tuple[list[int], int]] = []
+                fake_proc = mock.Mock()
+                fake_proc.pid = 5000
+                fake_proc.wait.return_value = 0
+                fake_psutil = SimpleNamespace(
+                    Process=mock.Mock(
+                        return_value=SimpleNamespace(children=lambda recursive=True: [])
+                    ),
+                    Error=Exception,
+                    wait_procs=mock.Mock(return_value=([], [])),
+                )
+                scan_calls = 0
+
+                def _fake_scan(_run_tag, min_starttime=None):
+                    nonlocal scan_calls
+                    scan_calls += 1
+                    if not slow_tracked_pid:
+                        if scan_calls == 3:
+                            return execution._TaggedScanResult([7000], True)
+                        return execution._TaggedScanResult([], True)
+                    if scan_calls == 1:
+                        return execution._TaggedScanResult([], True)
+                    if scan_calls == 2:
+                        return execution._TaggedScanResult([6000], True)
+                    if scan_calls == 3:
+                        return execution._TaggedScanResult([6000, 7000], True)
+                    return execution._TaggedScanResult([6000], True)
+
+                killed_pids: set[int] = set()
+
+                def _fake_signal_pids(pids, sig: int) -> None:
+                    pid_list = list(pids)
+                    signaled.append((pid_list, sig))
+                    if sig == signal.SIGKILL:
+                        killed_pids.update(pid_list)
+
+                def _fake_record_starttimes(pids):
+                    return {pid: 999 for pid in pids if pid not in killed_pids or pid == 6000}
+
+                def _fake_live_known(known):
+                    return [
+                        pid
+                        for pid in known
+                        if (slow_tracked_pid and pid == 6000) or pid not in killed_pids
+                    ]
+
+                captured = io.StringIO()
+                wait_ctx = (
+                    mock.patch.object(execution, "_POST_SIGKILL_WAIT_SECS", 0.25)
+                    if slow_tracked_pid
+                    else contextlib.nullcontext()
+                )
+                with (
+                    mock.patch.dict(sys.modules, {"psutil": fake_psutil}),
+                    wait_ctx,
+                    mock.patch.object(execution.os, "killpg"),
+                    mock.patch.object(execution, "_scan_tagged_pids", side_effect=_fake_scan),
+                    mock.patch.object(
+                        execution, "_record_proc_starttimes", side_effect=_fake_record_starttimes
+                    ),
+                    mock.patch.object(execution, "_live_known_pids", side_effect=_fake_live_known),
+                    mock.patch.object(execution, "_signal_pids", side_effect=_fake_signal_pids),
+                    mock.patch.object(
+                        execution, "_process_group_has_live_members", return_value=False
+                    ),
+                    mock.patch.object(execution.sys, "stdout", captured),
+                ):
+                    execution._kill_process_tree(fake_proc, run_tag="tag-1", min_starttime=12345)
+
+                if not slow_tracked_pid:
+                    self.assertEqual(signaled, [([7000], signal.SIGKILL)])
+                    self.assertNotIn("did not confirm full exit", captured.getvalue())
+                else:
+                    self.assertEqual(signaled, [([6000], signal.SIGKILL), ([7000], signal.SIGKILL)])
+                    self.assertGreaterEqual(scan_calls, 3)
+                    self.assertLessEqual(scan_calls, 8)
+                    self.assertIn("did not confirm full exit", captured.getvalue())
 
 
 class AppendTargetFilesTest(unittest.TestCase):
@@ -1183,6 +1665,37 @@ class RunExitCodeTest(unittest.TestCase):
     def test_passing_run_exits_zero(self) -> None:
         self.assertEqual(self._run(RunOutcome("results.xml")), 0)
 
+    def test_failing_final_stage_xml_exits_tests_failed(self) -> None:
+        failing_xml = (
+            "<testsuites><testsuite>"
+            '<testcase classname="c" name="t"><failure message="boom"/></testcase>'
+            "</testsuite></testsuites>"
+        )
+        for name in (
+            "results.xml",
+            "results-sub-unittests-a.xml",
+            "moe-results-sub-unittests-b.xml",
+        ):
+            with self.subTest(xml=name):
+                output_dir = _tmp_dir(self)
+                (output_dir / name).write_text(failing_xml)
+                self.assertEqual(
+                    self._run(RunOutcome("results.xml"), output_dir=output_dir),
+                    run_tests.EXIT_TESTS_FAILED,
+                )
+
+    def test_failing_rerun_results_xml_does_not_fail_passing_stage(self) -> None:
+        output_dir = _tmp_dir(self)
+        (output_dir / "results.xml").write_text(
+            '<testsuites><testsuite><testcase classname="c" name="t"/></testsuite></testsuites>'
+        )
+        (output_dir / "rerun_results.xml").write_text(
+            "<testsuites><testsuite>"
+            '<testcase classname="c" name="t"><failure message="first try"/></testcase>'
+            "</testsuite></testsuites>"
+        )
+        self.assertEqual(self._run(RunOutcome("results.xml"), output_dir=output_dir), 0)
+
     def test_stage_rerun_policy_reaches_the_runs(self) -> None:
         output_dir = _tmp_dir(self)
         argv = [
@@ -1213,6 +1726,86 @@ class RunExitCodeTest(unittest.TestCase):
         load.assert_called_once_with("DGX_B200-PyTorch-1")
         self.assertIs(regular.call_args.kwargs["rerun_policy"], policy)
         self.assertIs(isolated.call_args.kwargs["rerun_policy"], policy)
+
+    def test_pre_and_post_merge_stages_group_tests_by_model(self) -> None:
+        output_dir = _tmp_dir(self)
+        rendered = ("regular.txt", "isolate.txt", 1, 0, False)
+        for stage, grouped in (
+            ("DGX_B200-PyTorch-1", True),
+            ("DGX_B200-4_GPUs-PyTorch-1-cbts", True),
+            ("DGX_B200-PyTorch-Post-Merge-1", True),
+            ("GB300-4_GPUs-PyTorch-Post-Merge-2", True),
+        ):
+            with self.subTest(stage=stage):
+                argv = [
+                    "--test-db-list",
+                    str(output_dir / "l0.txt"),
+                    "--pytest-base-cmd",
+                    "pytest",
+                    "--stage-name",
+                    stage,
+                    "--output-dir",
+                    str(output_dir),
+                ]
+                with (
+                    mock.patch.object(
+                        run_tests, "render_test_list", return_value=rendered
+                    ) as collect,
+                    mock.patch.object(
+                        run_tests, "run_regular_tests", return_value=RunOutcome("results.xml")
+                    ),
+                    mock.patch.object(run_tests, "merge_results"),
+                ):
+                    self.assertEqual(run_tests.main(argv), 0)
+                self.assertIs(collect.call_args.kwargs["split_by_model"], grouped)
+
+    def test_stage_family_durations_reach_the_collection(self) -> None:
+        output_dir = _tmp_dir(self)
+        working_dir = _tmp_dir(self)
+        (working_dir / ".test_durations").write_text(json.dumps({"b.py::test_b": 5.0}))
+        (working_dir / ".test_durations_by_stage").write_text(
+            json.dumps({"DGX_B200-PyTorch": {"a.py::test_a": 3.0}})
+        )
+        (output_dir / "l0.txt").write_text("a.py::test_a\nb.py::test_b TIMEOUT (60)\n")
+        rendered = ("regular.txt", "isolate.txt", 1, 0, False)
+        for stage, family_recorded in (
+            ("DGX_B200-PyTorch-2", True),
+            ("DGX_B200-PyTorch-2-cbts", True),
+            ("DGX_H100-PyTorch-2", False),
+        ):
+            with self.subTest(stage=stage):
+                argv = [
+                    "--test-db-list",
+                    str(output_dir / "l0.txt"),
+                    "--pytest-base-cmd",
+                    "pytest",
+                    "--stage-name",
+                    stage,
+                    "--output-dir",
+                    str(output_dir),
+                    "--working-dir",
+                    str(working_dir),
+                ]
+                with (
+                    mock.patch.object(
+                        run_tests, "render_test_list", return_value=rendered
+                    ) as collect,
+                    mock.patch.object(
+                        run_tests, "run_regular_tests", return_value=RunOutcome("results.xml")
+                    ),
+                    mock.patch.object(run_tests, "merge_results"),
+                ):
+                    self.assertEqual(run_tests.main(argv), 0)
+                durations_path = collect.call_args.args[4]
+                if family_recorded:
+                    self.assertEqual(
+                        json.loads(Path(durations_path).read_text()),
+                        {"a.py::test_a": 3.0, "b.py::test_b": 5.0},
+                    )
+                    self.assertEqual(collect.call_args.kwargs["follower_factor"], 1.0)
+                else:
+                    self.assertIsNone(durations_path)
+                    self.assertIsNone(collect.call_args.kwargs["follower_factor"])
 
     def test_cpp_collection_is_narrowed_without_duplicating_execution_targets(self) -> None:
         output_dir = _tmp_dir(self)
@@ -1299,6 +1892,93 @@ class RunExitCodeTest(unittest.TestCase):
         self.assertEqual(suite.get("failures"), "0")
         self.assertEqual(suite.find("testcase").get("name"), "original-shard-empty-intersection")
         self.assertIsNotNone(suite.find("testcase/skipped"))
+
+
+class StageDurationsTest(unittest.TestCase):
+    MAMBA = "unittest/_torch/modules/mamba"
+    MAMBA_NODE = f"test_unittests.py::test_unittests_v2[{MAMBA}]"
+
+    def _write(self, shared, by_stage, listed):
+        working_dir = _tmp_dir(self)
+        if shared is not None:
+            (working_dir / ".test_durations").write_text(json.dumps(shared))
+        if by_stage is not None:
+            (working_dir / ".test_durations_by_stage").write_text(json.dumps(by_stage))
+        test_list = working_dir / "l0.txt"
+        test_list.write_text("\n".join(listed) + "\n")
+        return working_dir, str(test_list)
+
+    def test_every_shard_of_a_stage_maps_to_one_family(self) -> None:
+        for stage, family in (
+            ("DGX_B200-PyTorch-3", "DGX_B200-PyTorch"),
+            ("DGX_B200-PyTorch-12", "DGX_B200-PyTorch"),
+            ("DGX_B200-4_GPUs-PyTorch-Post-Merge-2-cbts", "DGX_B200-4_GPUs-PyTorch-Post-Merge"),
+            ("GB300-4_GPUs-PyTorch-1", "GB300-4_GPUs-PyTorch"),
+        ):
+            with self.subTest(stage=stage):
+                self.assertEqual(durations.stage_family(stage), family)
+
+    def test_family_durations_take_precedence_over_the_shared_file(self) -> None:
+        working_dir, test_list = self._write(
+            {"a.py::test_a": 10.0, self.MAMBA_NODE: 20.0, "b.py::test_b": 5.0, "c.py::test_c": 9.0},
+            {
+                "DGX_B200-PyTorch": {"a.py::test_a": 3.0, self.MAMBA: 7.0},
+                "DGX_H100-PyTorch": {"b.py::test_b": 1.0},
+            },
+            [
+                "a.py::test_a TIMEOUT (90)",
+                f"{self.MAMBA} ISOLATION",
+                "b.py::test_b",
+                "d.py::test_d",
+            ],
+        )
+        path, recorded, listed = durations.write_stage_durations(
+            str(working_dir), "DGX_B200-PyTorch-2", None, str(_tmp_dir(self)), test_list
+        )
+        self.assertEqual((recorded, listed), (2, 4))
+        # The stage's tests only: the family's durations, else the shared ones; d has neither.
+        self.assertEqual(
+            json.loads(Path(path).read_text()),
+            {"a.py::test_a": 3.0, self.MAMBA: 7.0, self.MAMBA_NODE: 7.0, "b.py::test_b": 5.0},
+        )
+
+    def test_an_explicit_durations_file_replaces_the_shared_one(self) -> None:
+        working_dir, test_list = self._write(
+            {"c.py::test_c": 5.0},
+            {"GB200-4_GPUs-PyTorch": {"a.py::test_a": 3.0}},
+            ["a.py::test_a", "c.py::test_c"],
+        )
+        cluster = working_dir / ".test_durations_cluster"
+        cluster.write_text(json.dumps({"c.py::test_c": 2.0}))
+        for base, expected in (
+            (cluster, {"a.py::test_a": 3.0, "c.py::test_c": 2.0}),
+            # A cluster file that was never recorded leaves the family's durations alone.
+            (working_dir / ".test_durations_absent", {"a.py::test_a": 3.0}),
+        ):
+            with self.subTest(base=base.name):
+                path, _, _ = durations.write_stage_durations(
+                    str(working_dir),
+                    "GB200-4_GPUs-PyTorch-1",
+                    str(base),
+                    str(_tmp_dir(self)),
+                    test_list,
+                )
+                self.assertEqual(json.loads(Path(path).read_text()), expected)
+
+    def test_a_stage_without_family_durations_keeps_its_file(self) -> None:
+        for by_stage in (
+            None,
+            {"DGX_H100-PyTorch": {"b.py::test_b": 1.0}},
+            {"DGX_B200-PyTorch": {"z.py::test_not_listed": 1.0}},
+        ):
+            with self.subTest(by_stage=by_stage):
+                working_dir, test_list = self._write(
+                    {"b.py::test_b": 5.0}, by_stage, ["b.py::test_b"]
+                )
+                path, recorded, _ = durations.write_stage_durations(
+                    str(working_dir), "DGX_B200-PyTorch-1", None, str(_tmp_dir(self)), test_list
+                )
+                self.assertEqual((path, recorded), (None, 0))
 
 
 class CountXmlResultsTest(unittest.TestCase):

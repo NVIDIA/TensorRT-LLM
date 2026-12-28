@@ -1292,6 +1292,7 @@ def test_scheduler_retirement_probe_is_local_and_fresh_under_adp() -> None:
     for h in ranks:
         manager = Mock(
             spec=KVCacheManagerV2,
+            dkv=None,
             enable_joint_kv_cache_reuse=False,
             enable_block_reuse=False,
             can_share_inflight_prefix=False,

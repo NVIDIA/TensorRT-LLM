@@ -81,6 +81,8 @@ class HfCheckpointLoader(BaseCheckpointLoader):
             # The model remapper drops unowned keys before touching their
             # slices. Eager loading or read-ahead would read those bytes anyway.
             loader = self.weight_loader
+            # `uses_context_only_lazy_loading` accepts only the built-in loader.
+            assert isinstance(loader, HfWeightLoader)
             loader._reset_checkpoint_io_status()
             status = loader._last_checkpoint_io_status
             status.selected = CheckpointIOPolicy.NATIVE
@@ -88,8 +90,12 @@ class HfCheckpointLoader(BaseCheckpointLoader):
                 status.fallback_reason = (
                     "context-only model loading requires lazy safetensors "
                     "without full-checkpoint read-ahead")
-            weights = loader._load_lazy_safetensors(
-                checkpoint_dir, kwargs.get("use_consolidated", False))
+            # The remapper keeps each owned tensor whole on the host. A private
+            # copy for each rank can exhaust host memory, so map the files.
+            use_consolidated = kwargs.get("use_consolidated", False)
+            weights = loader._load_lazy_safetensors(checkpoint_dir,
+                                                    use_consolidated,
+                                                    file_backed=True)
             status.effective = CheckpointIOPolicy.NATIVE
             loader._log_checkpoint_io_status()
             return weights

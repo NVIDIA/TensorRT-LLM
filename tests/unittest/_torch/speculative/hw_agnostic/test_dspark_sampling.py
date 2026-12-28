@@ -415,6 +415,35 @@ def test_only_sampled_drafts_with_a_markov_head_take_the_ancestral_path() -> Non
     assert len(calls) == K and tokens.shape == (B, K)
 
 
+@pytest.mark.cpu_only
+def test_an_ancestral_override_applies_only_to_an_opted_in_worker(monkeypatch) -> None:
+    from tensorrt_llm._torch.speculative import dspark
+
+    generator = torch.Generator().manual_seed(9)
+    drafter = _drafter(generator)
+    base = torch.randn(B, K, V, generator=generator)
+    anchors = torch.randint(V, (B,), generator=generator)
+    worker = _worker(ancestral=False)
+    drawn = (torch.zeros(B, K, dtype=torch.int32), V)
+    seen = []
+    monkeypatch.setattr(dspark, "_ANCESTRAL_GLUE_OVERRIDE", None)
+    monkeypatch.setattr(dspark, "_ANCESTRAL_BLOCK_OVERRIDE", None)
+    dspark.set_ancestral_block_override(lambda *args: seen.append(args) or drawn)
+    with patch.object(
+        DFlashWorker, "_sample_block_draft_tokens", return_value=("dflash", V)
+    ) as hook:
+        assert _sample_with(
+            _cpu_sampler(generator), worker, drafter, base, anchors, _metadata(B)
+        ) == ("dflash", V)
+        hook.assert_called_once()
+    assert seen == []
+    assert worker.enable_ancestral_override()
+    assert (
+        _sample_with(_cpu_sampler(generator), worker, drafter, base, anchors, _metadata(B)) is drawn
+    )
+    assert len(seen) == 1 and seen[0][0] is worker
+
+
 @pytest.mark.parametrize("num_contexts", [0, 2])
 @pytest.mark.cpu_only
 def test_sampled_block_stores_the_distribution_each_draft_was_drawn_from(num_contexts: int) -> None:

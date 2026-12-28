@@ -22,15 +22,15 @@ __extra_import_path__ = [
 from _megamoe_reference import megamoe_slots, megamoe_slots_by_placement  # noqa: E402
 from _validating import certifying  # noqa: E402,F401
 
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep.ops.moe.megamoe_expert_slots import (  # noqa: E402
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.megamoe_expert_slots import (  # noqa: E402
     megamoe_check_placement,
     megamoe_default_placement,
     megamoe_slot_table,
 )
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep.ops.moe.megamoe_stage_inputs import (  # noqa: E402
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.megamoe_stage_inputs import (  # noqa: E402
     megamoe_stage_inputs,
 )
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep.ops.moe.megamoe_workspace import (  # noqa: E402
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.megamoe_workspace import (  # noqa: E402
     megamoe_pick_bucket,
     megamoe_shared_workspace_bytes,
     megamoe_token_buckets,
@@ -179,7 +179,9 @@ def test_the_ladder_matches_the_engines():
     from tensorrt_llm._torch.moe.fused_moe.mega_moe.mega_moe_cute_dsl import MegaMoECuteDsl
 
     for n in (1, 150, 1280, 5000):
-        assert megamoe_token_buckets(n, 103) == MegaMoECuteDsl._resolve_maxt_buckets(n)
+        assert megamoe_token_buckets(n, 103) == MegaMoECuteDsl._resolve_maxt_buckets(
+            n, flash_decode=False
+        )
 
 
 def test_pick_bucket_is_the_smallest_fit_and_raises_past_the_top():

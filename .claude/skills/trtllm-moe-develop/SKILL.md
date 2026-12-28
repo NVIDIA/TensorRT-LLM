@@ -1,102 +1,97 @@
 ---
 name: trtllm-moe-develop
 description: >-
-  Checklist for designing, implementing, reviewing, or debugging TensorRT-LLM
-  PyTorch MoE code. Use for any change, review, or design plan that touches
-  tensorrt_llm/_torch/moe/fused_moe (ConfigurableMoE, MoEScheduler, MoEImplBase
-  implementations and families, can_implement and moe_resolution, quantization
-  methods, EPLB, communication), MoE selection (moe_config.backend,
-  moe_config.tactic, speculative_config.moe_tactic, MoESelection), model code
-  that builds MoE layers or depends on the MoE backend, the MoE developer
-  guide, or MoE tests, including ModelingV2 MoE paths and tests.
+  Design, refactor, implement, review or debug TensorRT-LLM PyTorch MoE.
+  Use for tensorrt_llm/_torch/moe (fused_moe, core, kernels and communication),
+  ConfigurableMoE, MoEImplBase, MoEScheduler, Modeling V2 MoE ops and ModelCores,
+  MoE selection (moe_config.backend, moe_config.tactic, speculative_config.moe_tactic,
+  MoESelection, can_implement), model code that builds MoE layers, MoE routing,
+  quantization, EPLB, MoE tests or MOE_DEVELOPER_GUIDE.md.
 license: Apache-2.0
 metadata:
   author: NVIDIA Corporation
 ---
 
-# TensorRT-LLM MoE Checklist
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
 
-`tensorrt_llm/_torch/moe/fused_moe/MOE_DEVELOPER_GUIDE.md` and the code hold the
-answers; this skill holds only the questions, because reading the guide does
-not by itself bring all of them up. Read the guide first. For a design or a
-review, answer each question that applies with file:line evidence from the
-code; a question the code cannot answer is a finding. The section named after a
-question is where the guide answers it. Where the guide and the code disagree
-on facts, the code wins: fix the guide in the same change or report it. Follow
-the guide's test placement rules, and update documented test paths when tests
-move. In a review, weigh owner boundaries and testability above local style.
+# TensorRT-LLM MoE design checks
 
-## Implementations and selection
+Read the target checkout's [MoE Developer Guide](../../../tensorrt_llm/_torch/moe/fused_moe/MOE_DEVELOPER_GUIDE.md)
+for ownership and lifecycle. For Modeling V2 use its [README](../../../tensorrt_llm/_torch/modeling_v2/README.md)
+and apply [CODE_RULES.md](../../../tensorrt_llm/_torch/modeling_v2/CODE_RULES.md) at
+merge cleanup or review. Verify current behavior in callers, implementations
+and tests. Flag material differences from the guide and distinguish existing
+exceptions from the rules for new code.
 
-1. Is each new leaf in its family, ranked in `IMPL_PRIORITY`, and built by
-   `create_moe_backend`? (Backend Selection)
-2. Do its identity and its implementation sit on one concrete class, and is it
-   in the lists the tests iterate (`_SINGLE_FORMAT_IMPLS`,
-   `_CUTLASS_DECLARATIONS`, `_CUTEDSL_DECLARATIONS`, `_TRTLLM_GEN_IDS` in
-   `test_moe_impl_identity.py`)? (Canonical Examples)
-3. Is `can_implement` pure, and are routing, EPLB, and LoRA limits declined
-   there with a `MoERejectReason` (activation through `activation_support`),
-   rather than only in a factory, scheduler, wrapper, or test-local skip? A
-   factory check is a backstop for callers that bypass resolution.
-   (`can_implement` must be pure, Anti-Patterns)
-4. Is a family name matched with `issubclass` / `isinstance`, never `==`, `is`,
-   or `in (...)`? (Canonical Examples, note on family names)
-5. Is `resolve_moe_impl` still the only selection entry point, with capability
-   knowledge only in the gates? (Anti-Patterns)
+## Show what decides the design
 
-## Model code
+Start with what a real caller must observe, independent of the proposed
+change. Trace one input through the actual branch. Which layer first has
+enough information to decide? Which operation first depends on that decision?
+Include side effects and other consumers, not just the return value.
 
-6. Does new model code branch on the `moe_backend` literal instead of asking
-   `resolve_moe_cls`? (Anti-Patterns)
-7. Does a layer whose experts have their own format pass it to `create_moe` as
-   `override_quant_config`, and does a layer that must select differently
-   re-point with `ModelConfig.copy_with` and a warning? (A layer's format is
-   fixed when it is built, Backend Selection)
-8. Do draft layers select for their own weights, and does a modeling_v2 target
-   declare the ids it honors in `moe_impls_honored`? (Backend Selection)
+Compare the proposal with the smallest correct alternative on the **same
+input**. Explain the tradeoff and what change in requirements or inputs
+would reverse the choice. If the current code already meets the need, say
+so. A straightforward lookup needs no design comparison.
 
-## Weights, quantization, and EPLB
+When an optimization fails in a new mode, explicitly consider declining it
+at its source only in that mode. Can the owner decide before the first
+dependent operation? Which other optimizations must agree? Preserve required
+behavior, including performance guarantees. If no path can honor the request,
+explain where to reject it.
 
-9. Is every new per-expert tensor registered for online EPLB migration, from a
-   host copy indexed by `get_load_expert_ids()` and not by local slot, and is it
-   one of the quant method's live planes under per-layer dynamic EPLB?
-   (Scheduler / EPLB Constraints)
-10. Is `eplb_support_status` explicit, and does a leaf that cannot run EPLB
-    decline `d.eplb_enabled` even when a parent's `_supports_load_balancer()`
-    says yes?
-11. For an imported kernel, are the weight layout and the scale semantics taken
-    from where the kernel consumes them, not from comments or parameter names,
-    and checked against an upstream invocation dump?
+Check the same case **without** the optimization. If it still fails, identify
+the affected callers and who can guarantee correctness for all of them.
+Do not move two decisions together just because one input exposed both.
 
-## Forward execution and communication
+## Check the proposed boundaries
 
-12. Does `ConfigurableMoE.forward_impl` stay free of backend, routing,
-    communication, and EPLB branches, with per-forward policy in
-    `MoEScheduler`, and is `run_moe` the only compute call the scheduler
-    makes? (Architecture, Anti-Patterns)
-13. Does host-side communication stay out of a backend unless its kernel owns
-    the exchange (`FUSED_COMM`), and does a strategy that can block
-    checkpointing override `checkpoint_blocked_reason()`? (Communication
-    checkpointing, Scheduler / EPLB Constraints)
+- Who creates, updates, reuses and releases each piece of state, including
+  on failure? Which other caller depends on the same guarantee?
+- If you remove a proposed helper, parameter, cache or base class, what
+  capability disappears? Is another layer already deciding the same thing?
+  Where does the closest sibling differ? Do names divide siblings along one
+  axis that still works for the next format or kernel?
 
-## Generated files, docs, and tests
+## Follow only the paths the change affects
 
-14. Are the generated files current: the implementation catalog
-    (`python3 scripts/generate_moe_impl_catalog.py`), the serve schemas for a
-    new id segment, and the LLM-args golden manifest for a `MoeConfig` change
-    (AGENTS.md)? Is each guide section the change makes stale updated (File
-    Map, Implementation Families, Backend Capability Matrix, Backend Selection,
-    Activation Support, Anti-Patterns, Tests)?
-15. Which tests does the change need? (Tests) When a test needs a GPU, use the
-    GPU allocation and test-runner skills, and record each skipped test with
-    its reason.
+- **Selection:** Show one accepted and one rejected public configuration,
+  including what happens when the default is supplied explicitly. Trace
+  the choice through loading, draft overrides, layer eligibility and fallback.
+- **Shared code:** For each backend, state what computation moves, who owns
+  the state and whether the host or the kernel exchanges tokens. Decide
+  separately whether to reuse, change or add a V2 `OpWrapper`. Name the op
+  the model calls in forward, or explain why it needs none. A registered
+  layout or custom op does not establish a forward caller.
+- **Operands:** Where does the kernel consume each weight and scale? What
+  would catch the right shape with the wrong bytes? For an imported kernel,
+  compare a real upstream invocation, not just the names of its arguments.
+- **Loading and EPLB:** What changes after partial refit, read-only mapping
+  or a placement change? Can references go stale? Distinguish expert IDs,
+  load order, replica slots and the live tensors a launch actually reads.
+- **Scheduling and communication:** What changes after dispatch, uneven
+  splits or an empty rank? Who knows the row range? Can the next launch
+  reuse storage before the last reader finishes? Check collective order,
+  graph capture and checkpoint/resume where applicable.
 
-## ModelingV2 MoE tests and review
+## Show what would distinguish the designs
 
-Before developing or reviewing ModelingV2 MoE changes, read and apply the
-[ModelingV2 MoE test rules](../../../tensorrt_llm/_torch/moe/fused_moe/MOE_DEVELOPER_GUIDE.md#modelingv2-moe-test-rules),
-including changes to model execution steps involving MoE, helpers and CI
-selection. Keep the rules in that guide. When using a review agent, provide it
-with this skill and the guide from the intended checkout, and require it to
-apply those rules to the full PR diff. Report violations with file/case evidence
-and identify unverified scope.
+Name the smallest wrong implementation a test would catch and a neighboring
+case that must still work. Check that the intended path runs and that the
+reference cannot repeat the same mistake.
+
+When reducing tests, compare the production entry point with the proposed
+substitute. What mistake could pass one but fail the other? Look for a
+non-default branch or extra tensor only the caller handles. Identify the
+retained test that catches each distinct failure, or explain why the tests
+are equivalent.
+
+For edits, follow the guide's [extension and test rules](../../../tensorrt_llm/_torch/moe/fused_moe/MOE_DEVELOPER_GUIDE.md#extension--testing)
+for generated artifacts and CI registration. Use the applicable GPU allocation
+and test-runner workflows for execution.
+
+Return the decision, decisive `file:line` evidence and remaining uncertainty,
+not this checklist. Missing evidence calls for a discriminating check; it
+does not by itself establish a bug. Distinguish proposed from executed tests.

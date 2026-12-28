@@ -209,10 +209,15 @@ def test_install_wraps_flashinfer_loader_once(
     monkeypatch.setenv("TRTLLM_FLASHINFER_WORKSPACE_MANAGED", "1")
     monkeypatch.setenv("FLASHINFER_WORKSPACE_BASE", str(workspace))
     monkeypatch.delenv("FLASHINFER_CUBIN_DIR", raising=False)
-    monkeypatch.delenv("TRTLLM_FLASHINFER_SHARED_CUBINS", raising=False)
+    monkeypatch.setenv("TRTLLM_FLASHINFER_SHARED_CUBINS", "1")
+    monkeypatch.setenv("FLASHINFER_NO_DOWNLOAD", "1")
+    data = b"offline FMHA cubin"
+    shared = workspace.parent / "cubins" / _CUBIN
+    shared.parent.mkdir(parents=True)
+    shared.write_bytes(data)
 
     def get_artifact(file_name: str, sha256: str, session=None) -> bytes:
-        return b""
+        pytest.fail(f"Offline lookup reached the downloader for {file_name}")
 
     cubin_loader = types.SimpleNamespace(
         get_artifact=get_artifact,
@@ -237,3 +242,5 @@ def test_install_wraps_flashinfer_loader_once(
 
     assert pool.install_shared_cubin_pool()
     assert cubin_loader.get_artifact is wrapped
+    assert cubin_loader.get_artifact(_CUBIN, _sha(data)) == data
+    assert not (cubin_loader.FLASHINFER_CUBIN_DIR / _CUBIN).exists()

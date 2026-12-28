@@ -17,10 +17,11 @@ server's rows serve any generation layout.
 
 Sharding. Under attention TP the query heads (``q_proj`` rows, ``o_proj`` columns) and the MLP are split over the
 TP group and their outputs all-reduced; ``k_proj`` / ``v_proj`` stay whole on every rank, which reads its own KV
-heads out of the row. Attention DP keeps every projection whole. Under Helix the context rows are sharded by page
-over the CP ranks: every rank projects every head's query, attends over the pages it owns
-(``ops/attention/dspark_window.helix_gqa_window_attention``) and keeps its ``1 / cp`` of the heads before the
-row-parallel ``o_proj``.
+heads out of the row. Attention DP keeps every projection whole. Under Helix (TP x CP) the context rows are sharded
+by page over the ranks of each CP group, as the target's pages are, and every CP group holds all of them: a rank
+projects the queries of its TP rank's heads (every head's at TP 1), attends over the pages it owns
+(``ops/attention/dspark_window.helix_gqa_window_attention``, merged over its CP group) and keeps its ``1 / cp`` of
+those heads before ``o_proj``, which is row-parallel over the TP x CP group.
 """
 
 from __future__ import annotations
@@ -129,9 +130,10 @@ class DSparkAttention(nn.Module):
     One drafter layer's grouped-query attention projections and per-head norms. ``q_proj`` is column-sharded by
     head and ``o_proj`` row-sharded over the attention TP group, which attention DP collapses to one rank;
     ``k_proj`` / ``v_proj`` are whole on every rank. ``context_kv_only`` keeps only ``k_proj``, ``v_proj`` and
-    ``k_norm`` (the other names stay, as None). Under Helix (``mapping_with_cp``) every rank projects every head's
-    query and ``o_proj`` stays row-parallel over the flattened TP x CP group (``model_config.mapping``, already
-    repurposed).
+    ``k_norm`` (the other names stay, as None). Under Helix (``mapping_with_cp``) ``q_proj`` is column-sharded over
+    the TP ranks alone, so every rank of a CP group projects the same heads' queries (every head's at TP 1), and
+    ``o_proj`` stays row-parallel over the flattened TP x CP group (``model_config.mapping``, already repurposed):
+    the rank with TP rank ``t`` and CP rank ``c`` projects the ``c``-th ``1 / cp`` of TP rank ``t``'s heads.
     """
 
     def __init__(
@@ -150,15 +152,17 @@ class DSparkAttention(nn.Module):
         o_mapping = model_config.mapping
         mapping = o_mapping if mapping_with_cp is None else mapping_with_cp
         tp_size, replicas = mapping.tp_size, 1
+        cp_size = 1 if mapping_with_cp is None else mapping_with_cp.cp_size
         if mapping.enable_attention_dp:
             tp_size, replicas = 1, mapping.tp_size
-        elif mapping_with_cp is not None:
-            # CP ranks hold identical head projections: fold them like DP.
-            replicas = mapping.cp_size
+        # The ranks of a CP group hold identical head projections: the group keeps its place in the mapping, so
+        # a rank's TP rank is its CP group's.
         self.mapping = Mapping(
-            world_size=mapping.pp_size * replicas * tp_size,
+            world_size=mapping.pp_size * replicas * tp_size * cp_size,
             tp_size=tp_size,
             pp_size=mapping.pp_size * replicas,
+            cp_size=cp_size,
+            cp_config=mapping.cp_config if cp_size > 1 else None,
             rank=mapping.rank,
             gpus_per_node=mapping.gpus_per_node,
             enable_attention_dp=mapping.enable_attention_dp,
@@ -172,7 +176,11 @@ class DSparkAttention(nn.Module):
         self.num_kv_heads_tp = self.num_kv_heads // tp_size
         # This rank's KV heads within a context row, which holds every KV head.
         self.kv_head_start = self.mapping.tp_rank * self.num_kv_heads_tp
-        cp_size = 1 if mapping_with_cp is None else mapping_with_cp.cp_size
+        if self.num_heads_tp % cp_size:
+            raise ValueError(
+                f"The DSpark drafter's {self.num_heads_tp} query heads of a TP rank do not split over {cp_size} "
+                "Helix CP ranks."
+            )
         self.num_heads_tp_cp = self.num_heads_tp // cp_size
         eps = config.rms_norm_eps
         kv_size = self.num_kv_heads * self.head_dim
@@ -785,9 +793,17 @@ class K31DSparkDraftModel(nn.Module):
             else:
                 # Only the proposed block is replicated; committed history remains in CP-owned pages.
                 attn_out = helix_gqa_window_attention(
-                    query, pool, helix_plan, block_rows, num_kv_heads, head_dim, helix
+                    query,
+                    pool,
+                    helix_plan,
+                    block_rows,
+                    num_kv_heads,
+                    head_dim,
+                    helix,
+                    attn.kv_head_start,
+                    attn.num_kv_heads_tp,
                 )
-                # o_proj is row-parallel over the CP group: this rank's heads.
+                # o_proj is row-parallel over the TP x CP group: this rank's heads of its TP rank's.
                 heads = attn.num_heads_tp_cp
                 attn_out = attn_out[:, helix.cp_rank * heads : (helix.cp_rank + 1) * heads]
                 a = attn.o_proj(attn_out.reshape(num_tokens, -1))

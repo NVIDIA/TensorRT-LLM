@@ -66,7 +66,7 @@ class Csa2OwnerSlots(OpWrapper):
     first position (`group * ratio`, 0 past them) and, at ratio 2, the batch starts / ends / cumulative counts.
     `descriptors` is `owner_slot_descriptors(lengths, base, owners)`. One launch."""
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_120})
     CELLS = (
         Cell(
             why="dep8: 40 requests of four rows, the four owners (three ratio 2, one ratio 1)",
@@ -165,7 +165,7 @@ class Csa2CompressorProject(OpWrapper):
     request completes (a host bound, `ceil(rows per request / ratio)`). The state pools / tables are the
     compressor-state pools of the owner (`128` rows per page)."""
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_120})
     CELLS = (
         Cell(
             why="dep8 c7000 ratio 2: 40 requests of four rows (the reduction path)",

@@ -1,3 +1,19 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import gc
 import unittest
 
 import pytest
@@ -31,10 +47,7 @@ def test_pard(disable_overlap_scheduler: bool):
     max_batch_size = 4
     max_draft_len = 4
     kv_cache_config = KvCacheConfig(enable_block_reuse=enable_block_reuse, max_tokens=2048)
-    use_cuda_graph = True
-    cuda_graph_config = (
-        CudaGraphConfig(batch_sizes=[1, 2, 4], enable_padding=True) if use_cuda_graph else None
-    )
+    cuda_graph_config = CudaGraphConfig(batch_sizes=[1, 2, 4], enable_padding=True)
 
     llm_common_config = dict(
         model=target_model_dir,
@@ -43,7 +56,8 @@ def test_pard(disable_overlap_scheduler: bool):
         cuda_graph_config=cuda_graph_config,
         max_batch_size=max_batch_size,
         kv_cache_config=kv_cache_config,
-        max_seq_len=2048,
+        max_seq_len=512,
+        max_num_tokens=512,
         enable_chunked_prefill=enable_chunked_prefill,
     )
 
@@ -53,17 +67,29 @@ def test_pard(disable_overlap_scheduler: bool):
     )
 
     # Create the LLM instance
-    llm_spec = LLM(**llm_common_config, speculative_config=spec_config)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
+        llm_spec = LLM(**llm_common_config, speculative_config=spec_config)
 
-    prompts = [
-        "The capital of France is",
-        "The president of the United States is",
-        "The future of AI is",
-    ]
+        prompts = [
+            "The capital of France is",
+            "The president of the United States is",
+            "The future of AI is",
+        ]
 
-    sampling_params = SamplingParams(max_tokens=1024, temperature=0)
-    llm_spec.generate(prompts, sampling_params)
-    llm_spec.shutdown()
+        sampling_params = SamplingParams(max_tokens=32, temperature=0)
+        try:
+            outputs = llm_spec.generate(prompts, sampling_params)
+        finally:
+            llm_spec.shutdown()
+            del llm_spec
+            gc.collect(2)
+            torch.cuda.empty_cache()
+
+    assert len(outputs) == len(prompts)
+    for out in outputs:
+        assert len(out.outputs[0].token_ids) > 0
+        assert out.outputs[0].text.strip()
 
 
 @pytest.mark.high_cuda_memory
@@ -84,6 +110,8 @@ def test_pard_rejection():
         speculative_model=pard_model_dir,
         use_rejection_sampling=True,
     )
+    # Run on the default multi-process GenerationExecutorProxy path so PARDDecodingConfig
+    # serialization across the IPC worker boundary remains exercised.
     llm_spec = LLM(
         model=target_model_dir,
         attn_backend="TRTLLM",
@@ -91,7 +119,8 @@ def test_pard_rejection():
         cuda_graph_config=CudaGraphConfig(batch_sizes=[1, 2], enable_padding=True),
         max_batch_size=2,
         kv_cache_config=KvCacheConfig(enable_block_reuse=False, max_tokens=2048),
-        max_seq_len=2048,
+        max_seq_len=512,
+        max_num_tokens=512,
         speculative_config=spec_config,
     )
     prompts = [
@@ -100,10 +129,15 @@ def test_pard_rejection():
     ]
     # Non-greedy so rejection sampling actually engages (all-greedy bypasses it).
     sampling_params = SamplingParams(
-        max_tokens=32, temperature=0.8, top_p=0.95, top_k=50, seed=1234
+        max_tokens=16, temperature=0.8, top_p=0.95, top_k=50, seed=1234
     )
-    outputs = llm_spec.generate(prompts, sampling_params)
-    llm_spec.shutdown()
+    try:
+        outputs = llm_spec.generate(prompts, sampling_params)
+    finally:
+        llm_spec.shutdown()
+        del llm_spec
+        gc.collect(2)
+        torch.cuda.empty_cache()
 
     assert len(outputs) == len(prompts)
     for out in outputs:

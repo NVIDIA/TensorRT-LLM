@@ -109,6 +109,17 @@ def test_unmapped_pages_are_never_picked():
     assert overlap(got, ref) > 0.97
 
 
+def test_packed_plan_bounds_padded_storage():
+    budget, width = 1 << 28, 128040
+    groups, _ = csa2_indexer_plan([(0, 2097, 0, width * 4)], 4, width, budget, DEV)
+    assert groups[0][0] == 0 and groups[-1][1] == 2097
+    assert all(left[1] == right[0] for left, right in zip(groups, groups[1:]))
+    assert all(
+        -(-(stop - start) // 16) * 16 * (-(-cols // 256) * 256) <= budget
+        for start, stop, cols, *_ in groups
+    )
+
+
 def test_rejections():
     pool, table, pos, rid, segs, q, w, vis = _step(1, [(200, 50)])
     plan = csa2_indexer_plan(segs, 1, MAX_SEQ, BUDGET, DEV)

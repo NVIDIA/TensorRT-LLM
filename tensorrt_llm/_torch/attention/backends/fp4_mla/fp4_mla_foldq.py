@@ -228,6 +228,7 @@ def run_fp4_mla_foldq(
         folded_query_heads=heads,
     )
     columns = getattr(metadata, "_fp4_mla_splitkv_reduce_tile", 256) or 256
+    query_stride, head_stride, column_stride = output.stride()
     _fold_reduce_kernel[(queries * heads, triton.cdiv(512, columns))](
         partial,
         maxima,
@@ -239,7 +240,9 @@ def run_fp4_mla_foldq(
         heads,
         width,
         splits,
-        *output.stride(),
+        query_stride,
+        head_stride,
+        column_stride,
         sm_scale * math.log2(math.e),
         1.0 / module.FP4_MLA_P_GLOBAL_SCALE,
         triton.next_power_of_2(splits),

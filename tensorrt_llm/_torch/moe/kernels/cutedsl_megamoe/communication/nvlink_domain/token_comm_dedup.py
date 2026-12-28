@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """Combine-deduplicating token communication: dispatch as in token_comm, combine reduces a token's expert copies
 on the destination rank and pushes one row per (src_rank, src_token)."""
 
@@ -1391,6 +1393,7 @@ class TokenCommDedup(KernelComponent):
     fc1_activation_region = "nvlink.token_comm_dedup.fc1_activation"
     fc1_activation_sf_region = "nvlink.token_comm_dedup.fc1_activation_sf"
     fc2_done_region = "nvlink.token_comm_dedup.fc2_done"
+    return_slot_region = "nvlink.token_comm_dedup.return_slot"
     # Order buffer the FC2 epilogue scatters into at [src_token, src_rank, dst_order_id].
     fc2_order_output_region = "nvlink.token_comm_dedup.fc2_order_output"
     pre_reduced_activation_region = "nvlink.token_comm_dedup.pre_reduced_activation"
@@ -1441,6 +1444,7 @@ class TokenCommDedup(KernelComponent):
             "ring_retire_region": OptionalRequirement(Optional[str]),
             "ring_retire_threshold": OptionalRequirement(Optional[int]),
             # Set by the kernel: False on sm_100/sm_103, which lack fma.f32x2.bf16x2 (widen + fma.f32x2 instead).
+            "preserve_topk": OptionalRequirement(bool),
             "dedup_mixed_precision_fma": OptionalRequirement(bool),
             # The epilogue warps join the combine after their last tile (atomic-counter schedule only).
             "dedup_epilogue_tail_combine": OptionalRequirement(bool),
@@ -1484,6 +1488,7 @@ class TokenCommDedup(KernelComponent):
         self.token_back_schedule_mode: TokenBackScheduleMode = impl_desc["token_back_schedule_mode"]
         self.reduce_topk_in_kernel = impl_desc["reduce_topk_in_kernel"]
         self.router_smem_limit_bytes = impl_desc.get("router_smem_limit_bytes", 227 * 1024)
+        self.preserve_topk = impl_desc.get("preserve_topk", False)
         self.mixed_precision_fma = bool(impl_desc.get("dedup_mixed_precision_fma", True))
         self.epilogue_tail_combine = bool(impl_desc.get("dedup_epilogue_tail_combine", False))
         copies_per_fill = impl_desc.get("dedup_copies_per_fill")
@@ -1922,11 +1927,17 @@ class TokenCommDedup(KernelComponent):
             )
 
         if not self.reduce_topk_in_kernel:
-            # One slot per pushing rank (not per topk): the receiver sums the slots named by valid_rank_mask.
+            # The SM103 worker groups transfers by destination but keeps every original BF16
+            # term. Combining rounded rank subtotals would change the result of TopkReduce.
+            if self.preserve_topk:
+                workspace.register(
+                    self.return_slot_region, cutlass.Int32,
+                    (self.max_tokens_per_rank * self.world_size * self.topk,), buffer_space="local",
+                )
             workspace.register(
                 self.pre_reduced_activation_region,
                 self.combine_format.act_dtype,
-                (self.max_tokens_per_rank, self.world_size, self.hidden_size),
+                (self.max_tokens_per_rank, self.topk if self.preserve_topk else self.world_size, self.hidden_size),
                 buffer_space="shared",
                 mem_order=(2, 1, 0),
                 byte_alignment=128,
@@ -2044,7 +2055,7 @@ class TokenCommDedup(KernelComponent):
         return None
     @cute.jit
     def pre_reduced_activation_tensor(self, device_workspace: DeviceWorkspace) -> Optional[cute.Tensor]:
-        """The (tokens, world_size, hidden) rank-slot staging plane, or None under in-kernel top-k reduction."""
+        """BF16 rows indexed by original pick on SM103 or by rank on the rank-reduction path."""
         if cutlass.const_expr(self.reduce_topk_in_kernel):
             return None
         return device_workspace.tensor(self.pre_reduced_activation_region)
@@ -2276,6 +2287,13 @@ class TokenCommDedup(KernelComponent):
                 metadata = TokenSrcMetadata.load(
                     token_metadata_pointer.toint() + Int64(pool_token_idx) * Int64(TokenSrcMetadata.nbytes)
                 )
+                if cutlass.const_expr(self.preserve_topk):
+                    # The FC1 ready flag publishes this mapping along with the input. The
+                    # final worker acquires every contributor's FC2 completion before use.
+                    if lane_idx == Int32(0) and metadata.dst_token_cnt > Int32(1):
+                        block = metadata.src_token * Int32(self.world_size) + metadata.src_rank
+                        slots = self._device_workspace.tensor(self.return_slot_region)
+                        slots[block * Int32(self.topk) + metadata.dst_order_id] = metadata.src_topk
                 peer_offset = self._token_comm_args.peer_rank_ptr_mapper.map(Int64(0), metadata.src_rank, Int64(0))
                 remote_activation_address = (
                     self._token_comm_args.activation.iterator.toint()
@@ -2607,6 +2625,39 @@ class TokenCommDedup(KernelComponent):
             ),
             self._token_comm_args.pre_reduced_activation.layout,
         )
+        if cutlass.const_expr(self.preserve_topk):
+            slots = self._device_workspace.tensor(self.return_slot_region)
+            block = src_token * Int32(self.world_size) + src_rank
+            # One worker and one peer lookup per run. Keep the original top-k slot
+            # even if the router sorted the run into a different expert order.
+            for copy_idx in cutlass.range(copy_count, unroll=1):
+                slot = slots[block * Int32(self.topk) + copy_idx]
+                row = remote_activation[Int64(src_token), slot, None]
+                for chunk in cutlass.range(chunk_count, unroll=1):
+                    index = fill_sequence % Int32(fill_buffers)
+                    stage = cute.make_ptr(
+                        cutlass.Uint8, stage_base + index * Int32(copies_per_fill * chunk_bytes),
+                        AddressSpace.smem, assumed_align=16,
+                    )
+                    offset = chunk * Int32(chunk_bytes)
+                    nbytes = cutlass.min(Int32(chunk_bytes), Int32(output_token_bytes) - offset)
+                    source = block_address + Int64(chunk * Int32(self.topk) + copy_idx) * Int64(chunk_bytes)
+                    target = cute.make_ptr(
+                        cutlass.Uint8, row.iterator.toint() + Int64(offset), AddressSpace.gmem, assumed_align=16
+                    )
+                    with cute.arch.elect_one():
+                        cute.arch.mbarrier_arrive_and_expect_tx(worker_mbarriers + index, nbytes)
+                        tma_load_1d(stage, source, worker_mbarriers + index, nbytes)
+                    cute.arch.mbarrier_wait(worker_mbarriers + index, (fill_sequence // Int32(fill_buffers)) & Int32(1))
+                    with cute.arch.elect_one():
+                        cp_async_bulk_s2g(target, stage, nbytes)
+                    cute.arch.cp_async_bulk_commit_group()
+                    cute.arch.cp_async_bulk_wait_group(fill_buffers - 1, read=True)
+                    cute.arch.sync_warp()
+                    fill_sequence = fill_sequence + Int32(1)
+            cute.arch.cp_async_bulk_wait_group(0)
+            cute.arch.sync_warp()
+            return fill_sequence
         destination_row = remote_activation[Int64(src_token), destination_slot, None]
         word_atom = _copy_atom(cutlass.Int32, 128)
         vector_layout = cute.make_layout((4,))
@@ -2721,7 +2772,7 @@ class TokenCommDedup(KernelComponent):
         return current_token + global_worker_count
 
     @cute.jit
-    def reset_tail(self) -> None:
+    def reset_tail(self, pdl_after_drain: bool = False) -> None:
         """Reset communication state with the four token-in transfer warps."""
         transfer_warp_idx = self._transfer_warp_idx
         lane_idx = self._lane_idx
@@ -2755,6 +2806,8 @@ class TokenCommDedup(KernelComponent):
             epilogue_grid_sync=False,
         )
         iket.range_pop()
+        if cutlass.const_expr(pdl_after_drain):
+            cute.arch.griddepcontrol_launch_dependents()
         if cutlass.const_expr(os.environ.get("MEGA_USE_NCU", "0") == "1"):
             iket.range_push("tail.ncu_finalize")
             self._nvlink_barrier.finalize(
@@ -2766,5 +2819,9 @@ class TokenCommDedup(KernelComponent):
             )
             iket.range_pop()
 
+
+_DedupMetadataPushRouter._router_kernel.set_name_prefix(
+    _DedupMetadataPushRouter.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
 
 __all__ = ["TokenCommDedup"]

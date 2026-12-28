@@ -32,6 +32,7 @@ from utils.sleep import V2SleepWorker
 
 from tensorrt_llm import LLM
 from tensorrt_llm.llmapi import KvCacheConfig, SamplingParams
+from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
 from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType, SleepConfig
 
 _LLAMA_MODEL_PATH = str(llm_models_root() / "Qwen3/Qwen3-0.6B")
@@ -52,7 +53,6 @@ def _assert_v2_on_every_rank(monkeypatch, request):
         "use_v2", True
     ):
         return
-    from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
 
     original_init = GenerationExecutorProxy.__init__
 
@@ -92,6 +92,7 @@ def _per_device_gpu_memory() -> dict:
         try:
             procs = pynvml.nvmlDeviceGetComputeRunningProcesses(handle)
             result[idx] = sum(p.usedGpuMemory for p in procs if p.pid in targets)
+        # pyrefly: ignore [missing-attribute]
         except (pynvml.NVMLError_NotSupported, pynvml.NVMLError_NoPermission):
             # Device not queryable (e.g. MIG slice or insufficient permissions);
             # treat as zero rather than failing the whole probe.
@@ -135,6 +136,7 @@ def test_mpi_sleep_wakeup_tp2(process_gpu_memory_info_available):
     ]
 
     with llm:
+        assert isinstance(llm._executor, GenerationExecutorProxy)
         assert llm._executor.worker_cls is V2SleepWorker
         outputs_before = llm.generate(_PROMPTS, _SAMPLING_PARAMS)
         generated_before = [o.outputs[0].text for o in outputs_before]
@@ -225,6 +227,7 @@ def test_mpi_sleep_wakeup_kv_cache_only_tp2(process_gpu_memory_info_available, u
     sampling_params = SamplingParams(temperature=0, max_tokens=16, return_perf_metrics=True)
 
     with llm:
+        assert isinstance(llm._executor, GenerationExecutorProxy)
         assert (llm._executor.worker_cls is V2SleepWorker) == use_v2
         outputs_before = llm.generate(prompts, sampling_params)
         generated_before = [o.outputs[0].text for o in outputs_before]

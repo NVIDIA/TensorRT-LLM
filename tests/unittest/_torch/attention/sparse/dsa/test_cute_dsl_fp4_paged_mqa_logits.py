@@ -1061,6 +1061,7 @@ def test_cute_dsl_fp4_paged_mqa_logits_pdl_and_evict_ptx(tmp_path, phys_block_kv
     import cutlass.cute as cute
 
     from tensorrt_llm._torch.attention.kernels.blackwell.paged_mqa_logits.fp4_paged_mqa_logits import (
+        FP4_MQA_TACTICS,
         FP4MQALogitsKernel,
     )
 
@@ -1071,9 +1072,10 @@ def test_cute_dsl_fp4_paged_mqa_logits_pdl_and_evict_ptx(tmp_path, phys_block_kv
     remove_online_sf_transpose = phys_block_kv == 128
     kv_row_bytes = phys_block_kv * (half_d + 4)
 
-    def _compile_and_read_ptx(use_pdl: bool, subdir: str) -> str:
+    def _compile_and_read_ptx(use_pdl: bool, subdir: str, scheduled: bool = False) -> str:
         dump_dir = tmp_path / subdir
         dump_dir.mkdir(parents=True, exist_ok=True)
+        dtype = cutlass.Float32 if scheduled else cutlass.BFloat16
         kernel = FP4MQALogitsKernel(
             block_kv=block_kv,
             phys_block_kv=phys_block_kv,
@@ -1083,7 +1085,9 @@ def test_cute_dsl_fp4_paged_mqa_logits_pdl_and_evict_ptx(tmp_path, phys_block_kv
             num_sms=num_sms,
             num_epi_subtiles=1,
             epi_dtype=cutlass.Float32,
-            output_dtype=cutlass.BFloat16,
+            output_dtype=dtype,
+            row_heads=32 if scheduled else 0,
+            tactic=FP4_MQA_TACTICS[(64, 2)][1] if scheduled else None,
             remove_online_sf_transpose=remove_online_sf_transpose,
             use_pdl=use_pdl,
         )
@@ -1106,7 +1110,7 @@ def test_cute_dsl_fp4_paged_mqa_logits_pdl_and_evict_ptx(tmp_path, phys_block_kv
             cutlass.Float32, (n_tile, cute.sym_int()), stride_order=(0, 1), assumed_align=16
         )
         logits_fake = cute.runtime.make_fake_tensor(
-            cutlass.BFloat16,
+            dtype,
             (cute.sym_int(), cute.sym_int()),
             stride=(cute.sym_int64(), 1),
             assumed_align=16,
@@ -1152,6 +1156,13 @@ def test_cute_dsl_fp4_paged_mqa_logits_pdl_and_evict_ptx(tmp_path, phys_block_kv
     evict_pat = r"mov\.b64\s+%rd\d+,\s*1364590687093260288;"
     assert len(re.findall(evict_pat, ptx_pdl)) == expected_evict_hints
     assert len(re.findall(evict_pat, ptx_no_pdl)) == expected_evict_hints
+
+    if phys_block_kv == 64 and get_sm_version() == 103:
+        enabled = _compile_and_read_ptx(True, "scheduled", scheduled=True)
+        disabled = _compile_and_read_ptx(False, "scheduled_no_pdl", scheduled=True)
+        # No schedule or context load can precede the producer dependency.
+        assert enabled.index("griddepcontrol.wait") < enabled.index("ld.global")
+        assert "griddepcontrol.wait" not in disabled
 
 
 # ---------------------------------------------------------------------------
@@ -1496,7 +1507,7 @@ def benchmark_fp4_paged_mqa_logits(
                 base_us = (
                     _bench_kineto(
                         _make_dsl_fn(base_t, dsl_schedule_meta_base),
-                        "kernel_cutlass_kernel",
+                        "FP4MQALogitsKernel",
                         num_iterations,
                     )
                     * 1e6
@@ -1505,7 +1516,7 @@ def benchmark_fp4_paged_mqa_logits(
                     exp_us = (
                         _bench_kineto(
                             _make_dsl_fn(exp_t, dsl_schedule_meta_exp),
-                            "kernel_cutlass_kernel",
+                            "FP4MQALogitsKernel",
                             num_iterations,
                         )
                         * 1e6

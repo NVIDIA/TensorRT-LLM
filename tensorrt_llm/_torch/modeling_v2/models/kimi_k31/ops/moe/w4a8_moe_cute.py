@@ -27,6 +27,8 @@ from ...kernels.moe.w4a8_moe_gemm import (
     MMA_M,
     SUPPORTED_N_TILES,
     run_w4a8_moe,
+    w4a8_dual_tma_enabled,
+    w4a8_packed_tma_enabled,
     workspace_bytes,
 )
 from ...kernels.moe.w4a8_moe_gemm2 import PAIR_M, SUPPORTED_PAIR_N_TILES, run_w4a8_moe_2cta
@@ -45,19 +47,23 @@ _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -
 _BLK32_SRC = tuple(4 * (r % 8) + r // 8 for r in range(32))
 
 
-def moe_workspace_bytes(max_tiles: int, inter: int, n_tile: int) -> int:
+def moe_workspace_bytes(
+    max_tiles: int, inter: int, n_tile: int, valid_inter: Optional[int] = None
+) -> int:
     """Bytes of the zeroed workspace the op needs for up to ``max_tiles`` tiles (kept zero by every
     call, so one workspace serves every call of a stream)."""
-    return workspace_bytes(max_tiles, inter, HIDDEN, n_tile)
+    return workspace_bytes(max_tiles, inter, HIDDEN, n_tile, valid_inter=valid_inter)
 
 
-def pick_tiling(rows: int, inter: int) -> tuple[int, bool]:
+def pick_tiling(rows: int, inter: int, valid_inter: Optional[int] = None) -> tuple[int, bool]:
     """``(n_tile, pair)`` for ``rows`` routed rows of one rank and experts of ``inter`` intermediate
-    columns: full-width experts (``inter`` >= 2048) take the CTA-pair kernel with 128-row tiles at every row
-    count (an expert's weights stream once per tile with the shared-memory footprint of a 64-row tile);
-    TP-split experts take the 1-CTA kernel with :func:`pick_n_tile`'s tiles up to 511 rows, the CTA-pair
-    kernel from 512 rows."""
-    if inter >= 2048 or rows >= 512:
+    columns (with ``valid_inter`` unpadded columns): full-width experts (``inter`` >= 2048) take the
+    CTA-pair kernel with 128-row tiles at every row count (an expert's weights stream once per tile
+    with the shared-memory footprint of a 64-row tile); TP-split experts take the 1-CTA kernel with
+    :func:`pick_n_tile`'s tiles up to 511 rows, the CTA-pair kernel from 512 rows when unpadded and
+    ``2 * valid_inter`` is a multiple of ``PAIR_M``."""
+    v_inter = inter if valid_inter is None else int(valid_inter)
+    if (inter >= 2048 or rows >= 512) and v_inter == inter and (2 * v_inter) % PAIR_M == 0:
         return 128, True
     return pick_n_tile(rows), False
 
@@ -156,6 +162,10 @@ class K31W4A8MoeCute(OpWrapper):
             for r, t in ((32, 8), (48, 16))
         ),
         Cell(
+            why="TP16xEP1 C1 lean inter=192 inside inter_pad=256",
+            spec=dict(rows=8, local=896, inter=256, valid_inter=192, n_tile=8, finalize=False),
+        ),
+        Cell(
             why="128-row token tiles (4 gather warps, 32-column epilogue chunks) over 56 x 3072 experts",
             spec=dict(rows=1024, local=56, inter=3072, n_tile=128),
         ),
@@ -196,9 +206,13 @@ class K31W4A8MoeCute(OpWrapper):
         output: Optional[torch.Tensor] = None,
         pair: bool = False,
         early_release_max_rows: Optional[int] = None,
+        valid_inter: Optional[int] = None,
+        prefetch_ptr: int = 0,
+        prefetch_bytes: int = 0,
     ):
         rows = hidden_states.shape[0]
         inter = gemm1_weights.shape[1] // 2
+        v_inter = inter if valid_inter is None else int(valid_inter)
         if rows == 0:  # a rank without rows this step: nothing to launch
             dev = hidden_states.device
             if not finalize:
@@ -219,8 +233,10 @@ class K31W4A8MoeCute(OpWrapper):
             e2p, p2t, _total, t2e, t2l, nne = prerouted
         max_tiles = t2e.shape[0]
         dev = hidden_states.device
-        h = torch.empty(max_tiles * n_tile, inter, dtype=torch.float8_e4m3fn, device=dev)
-        h_sf = torch.empty(max_tiles * n_tile, inter // _SF_VEC, dtype=torch.uint8, device=dev)
+        h = torch.empty(max_tiles * n_tile, v_inter, dtype=torch.float8_e4m3fn, device=dev)
+        h_sf = torch.empty(
+            max_tiles * n_tile, ((v_inter // _SF_VEC) + 3) // 4 * 4, dtype=torch.uint8, device=dev
+        )
         y = torch.empty(max_tiles * n_tile, HIDDEN, dtype=torch.bfloat16, device=dev)
         x_sf = hidden_states_scale.view(rows, HIDDEN // _SF_VEC)
         if pair:
@@ -231,16 +247,32 @@ class K31W4A8MoeCute(OpWrapper):
                                   p2t, nne, early_weights=True, **kw)  # fmt: skip
         else:
             common = dict(
-                n_tile=n_tile, max_tiles=max_tiles, gate_cap=gate_cap, linear_cap=linear_cap
+                n_tile=n_tile,
+                max_tiles=max_tiles,
+                gate_cap=gate_cap,
+                linear_cap=linear_cap,
+                valid_inter=v_inter,
             )
             # Decode rows: FC1 releases FC2 right after its own grid dependency, so FC2 streams its first weights
-            # (early_weights) while FC1 runs.
+            # (early_weights) while FC1 runs. With legacy packed-UINT8 staging lean FC2 (74 KiB CTA), cap FC1 to
+            # 8 stages (150 KiB) so 1 FC1 + 1 FC2 = 226 <= 228 KiB co-reside 1:1 on SM103; zero-staging dual-TMA
+            # FC2 (53-55 KiB) co-resides directly with 9-stage FC1 (168 KiB) within 228 KiB.
+            dense_lean_staging_fc2 = (
+                w4a8_packed_tma_enabled()
+                and not w4a8_dual_tma_enabled()
+                and v_inter == 192
+                and gemm2_weights.shape[2] == v_inter // 2
+                and n_tile <= 8
+                and max_tiles <= 256
+            )
+            fc1_stages = 8 if dense_lean_staging_fc2 else 16
             run_w4a8_moe(gemm1_weights, gemm1_weights_scale, None, None, hidden_states, x_sf, h, h_sf, None,
-                             t2e, t2l, p2t, nne, workspace, early_release=rows <= (
+                             t2e, t2l, p2t, nne, workspace, max_stages=fc1_stages, early_release=rows <= (
                                  EARLY_RELEASE_MAX_ROWS if early_release_max_rows is None
                                  else early_release_max_rows), **common)  # fmt: skip
             run_w4a8_moe(None, None, gemm2_weights, gemm2_weights_scale, None, None, h, h_sf, y, t2e, t2l,
-                             p2t, nne, workspace, early_weights=True, **common)  # fmt: skip
+                             p2t, nne, workspace, early_weights=True, prefetch_ptr=prefetch_ptr,
+                             prefetch_bytes=prefetch_bytes, **common)  # fmt: skip
         if not finalize:
             return y, topk_weights, e2p
         out = (
@@ -272,6 +304,9 @@ class K31W4A8MoeCute(OpWrapper):
         output: Optional[torch.Tensor] = None,
         pair: bool = False,
         early_release_max_rows: Optional[int] = None,
+        valid_inter: Optional[int] = None,
+        prefetch_ptr: int = 0,
+        prefetch_bytes: int = 0,
     ):
         """The runner class in plain torch from the stored weights: dequantized MXFP8 input and MXFP4
         experts (the stored row maps undone), FP32 FC1, SiTU, the ``mxfp8_quantize`` requant, FP32 FC2,
@@ -280,11 +315,12 @@ class K31W4A8MoeCute(OpWrapper):
         in the order of the sort (``prerouted`` or the runner sort with ``n_tile``) like the op."""
         rows = hidden_states.shape[0]
         inter = gemm1_weights.shape[1] // 2
+        v_inter = inter if valid_inter is None else int(valid_inter)
         dev = hidden_states.device
         x = _deq_e4m3(hidden_states, hidden_states_scale.view(rows, HIDDEN // _SF_VEC))
         ids = topk_ids.long() - local_expert_offset
         local = (ids >= 0) & (ids < local_num_experts)
-        lin_rows, gate_rows = _fc1_rows(inter, dev)
+        lin_rows, gate_rows = _fc1_rows(v_inter, dev)
         hid_of_stored = _fc2_hidden(HIDDEN, dev)
         out = torch.zeros(rows, HIDDEN, dtype=torch.float32, device=dev)
         y_slot = torch.zeros(rows, TOP_K, HIDDEN, dtype=torch.bfloat16, device=dev)
@@ -301,7 +337,7 @@ class K31W4A8MoeCute(OpWrapper):
                 w2 = _deq_e2m1(
                     gemm2_weights[e],
                     _deinterleave(gemm2_weights_scale[e], HIDDEN, inter // _SF_VEC),
-                )
+                )[:, :v_inter]
                 o2 = _deq_e4m3(hq, hs) @ w2.t()
                 ye = torch.empty_like(o2)
                 ye[:, hid_of_stored] = o2
@@ -342,14 +378,23 @@ class K31W4A8MoeCute(OpWrapper):
         output: Optional[torch.Tensor] = None,
         pair: bool = False,
         early_release_max_rows: Optional[int] = None,
+        valid_inter: Optional[int] = None,
+        prefetch_ptr: int = 0,
+        prefetch_bytes: int = 0,
     ) -> None:
         tiles = SUPPORTED_PAIR_N_TILES if pair else SUPPORTED_N_TILES
         if n_tile not in tiles:
             raise ValueError(f"n_tile {n_tile} not in {tiles}")
         inter = gemm1_weights.shape[1] // 2
+        v_inter = inter if valid_inter is None else int(valid_inter)
         if (2 * inter) % MMA_M or inter % MMA_M or gemm1_weights.shape[2] * 2 != HIDDEN:
             raise ValueError(
                 f"weights {tuple(gemm1_weights.shape)}: need 2I % 128 == 0, I % 128 == 0, K = {HIDDEN}"
+            )
+        if not (0 < v_inter <= inter) or (2 * v_inter) % MMA_M or v_inter % 64:
+            raise ValueError(
+                f"valid_inter {v_inter} (padded {inter}): need 0 < valid_inter <= inter, "
+                f"2 * valid_inter % {MMA_M} == 0, valid_inter % 64 == 0"
             )
         if gemm1_weights.shape[0] != local_num_experts:
             raise ValueError("gemm1_weights must hold exactly the rank's local experts")
@@ -360,7 +405,16 @@ class K31W4A8MoeCute(OpWrapper):
                 f"n_tile {n_tile}, {hidden_states.shape[0]} rows: the op's own sort takes power-of-two tiles "
                 f"and up to {CLUSTER_MAX_ROWS} rows; pass prerouted"
             )
+        if prefetch_bytes < 0:
+            raise ValueError(f"prefetch_bytes {prefetch_bytes} must be non-negative")
+        if prefetch_bytes > 0 and (prefetch_ptr == 0 or (prefetch_ptr & 15) != 0):
+            raise ValueError(
+                f"prefetch_ptr {prefetch_ptr:#x} must be non-null and 16-byte aligned "
+                f"when prefetch_bytes={prefetch_bytes}"
+            )
         if pair:
+            if v_inter != inter:
+                raise ValueError(f"pair: requires valid_inter ({v_inter}) == inter ({inter})")
             if (2 * inter) % PAIR_M or HIDDEN % PAIR_M:
                 raise ValueError(f"pair: 2I = {2 * inter} must be a multiple of {PAIR_M}")
             return
@@ -370,7 +424,7 @@ class K31W4A8MoeCute(OpWrapper):
             if prerouted is not None
             else max_tiles_for(rows, local_num_experts, n_tile)
         )
-        need = moe_workspace_bytes(max_tiles, inter, n_tile)
+        need = moe_workspace_bytes(max_tiles, inter, n_tile, valid_inter=v_inter)
         if workspace.numel() * workspace.element_size() < need:
             raise ValueError(
                 f"workspace {workspace.numel() * workspace.element_size()} B < {need} B"

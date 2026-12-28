@@ -32,6 +32,7 @@ worker_config:
     backend: NIXL
     transceiver_runtime: PYTHON
   kv_cache_config:
+    enable_block_reuse: false
     dtype: fp8
   cuda_graph_config:
     enable_padding: true
@@ -41,7 +42,8 @@ context_config:
   cuda_graph_config: null
   disable_overlap_scheduler: true
 
-generation_config: {}
+generation_config:
+  return_perf_metrics: true
 
 env:
   OMPI_ALLOW_RUN_AS_ROOT: "1"
@@ -69,4 +71,4 @@ stress:
 
 accuracy:
   model_name: zai-org/GLM-5.3-Flash
-  quant_algo: FP8_BLOCK_SCALES
+  ref_accuracy: 92.57

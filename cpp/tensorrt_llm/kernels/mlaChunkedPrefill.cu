@@ -231,12 +231,10 @@ __global__ void mergeAttnWithSoftmaxKernel(T* merged_attn, float* merged_softmax
         {
             if constexpr (IsLse)
             {
+                // A fully masked row (LSE -inf) contributes zeros.
                 if (curr_stats.y == 0.F)
                 {
-                    for (int i = 0; i < KT::kElemPerThread; ++i)
-                    {
-                        curr_attn_reader.data[i] = static_cast<T>(0.F);
-                    }
+                    curr_attn_reader.reader = {};
                 }
             }
             *reinterpret_cast<decltype(merged_attn_reader.reader)*>(merged_attn + global_attn_offset + head_dim_idx)
@@ -248,6 +246,7 @@ __global__ void mergeAttnWithSoftmaxKernel(T* merged_attn, float* merged_softmax
         }
         else
         {
+            // COPY never reads the previous partition. Read it before the in-place store below.
             float2 const pre_stats = loadMergeNormalizer<IsLse>(pre_softmax_stats, global_softmax_stats_offset);
             pre_attn_reader.reader = *reinterpret_cast<decltype(pre_attn_reader.reader) const*>(
                 pre_attn + global_attn_offset + head_dim_idx);
@@ -268,20 +267,26 @@ __global__ void mergeAttnWithSoftmaxKernel(T* merged_attn, float* merged_softmax
                 curr_shift = std::exp(curr_stats.x - merged_stats.x);
             }
             merged_stats.y = (pre_stats.y * pre_shift + curr_stats.y * curr_shift);
-            for (int i = 0; i < KT::kElemPerThread; ++i)
+            if constexpr (IsLse)
             {
-                if constexpr (IsLse)
+                // Per-row weights: each LSE normalizer is 1 (live) or 0 (fully masked), so the
+                // weights are the rescale factors over their sum, and an all-masked row is zero.
+                float const inv_sum = merged_stats.y > 0.F ? 1.F / merged_stats.y : 0.F;
+                float const pre_weight = pre_stats.y * pre_shift * inv_sum;
+                float const curr_weight = curr_stats.y * curr_shift * inv_sum;
+                for (int i = 0; i < KT::kElemPerThread; ++i)
                 {
-                    float const previous = pre_stats.y > 0.F
-                        ? static_cast<float>(pre_attn_reader.data[i]) * pre_stats.y * pre_shift
-                        : 0.F;
-                    float const current = curr_stats.y > 0.F
-                        ? static_cast<float>(curr_attn_reader.data[i]) * curr_stats.y * curr_shift
-                        : 0.F;
-                    merged_attn_reader.data[i]
-                        = static_cast<T>(merged_stats.y > 0.F ? (previous + current) / merged_stats.y : 0.F);
+                    // A masked partition does not contribute, so its values cannot leak NaN.
+                    float const previous
+                        = pre_weight != 0.F ? static_cast<float>(pre_attn_reader.data[i]) * pre_weight : 0.F;
+                    float const current
+                        = curr_weight != 0.F ? static_cast<float>(curr_attn_reader.data[i]) * curr_weight : 0.F;
+                    merged_attn_reader.data[i] = static_cast<T>(previous + current);
                 }
-                else
+            }
+            else
+            {
+                for (int i = 0; i < KT::kElemPerThread; ++i)
                 {
                     merged_attn_reader.data[i]
                         = (static_cast<float>(pre_attn_reader.data[i]) * pre_stats.y * pre_shift

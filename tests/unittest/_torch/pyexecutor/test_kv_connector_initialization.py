@@ -18,8 +18,10 @@ from unittest.mock import Mock
 
 import pytest
 
+from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_module
 from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
     KvCacheConnectorSchedulerOutputRequest,
+    KvCacheConnectorShutdownIncomplete,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
@@ -113,6 +115,48 @@ def test_v2_connector_registers_layer_groups(
     connector.wait_for_initialization.assert_called_once()
 
 
+def test_admission_query_is_checked_during_connector_init(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
+
+    executor = object.__new__(PyExecutor)
+    connector = Mock(capacity_only=False, enable_attention_dp=False)
+    # Real values: a Mock auto-attribute would answer truthily.
+    connector.admission_query_capable = True
+    connector.prefix_reservations_enabled = False
+    connector.speculative_prefill_only = False
+    executor.kv_connector_manager = connector
+    executor.kv_cache_transceiver = None
+    executor.dist = SimpleNamespace(pp_size=1, cp_size=1)
+    executor.max_beam_width = 1
+    executor.max_draft_len = 0
+    executor.enable_attention_dp = False
+    executor.llm_args = SimpleNamespace(kv_cache_config=None, scheduler_config=None)
+    executor._kv_connector_config = SimpleNamespace(
+        admission_query=SimpleNamespace(max_uncharged_parks=0)
+    )
+    executor.disable_overlap_scheduler = True
+    scheduler = object.__new__(KVCacheV2Scheduler)
+    scheduler.chunking_enabled = True
+    executor.scheduler = scheduler
+    executor.kv_cache_manager = _v2_cache(AttentionLayerConfig)
+    executor.model_engine = Mock()
+    executor.model_engine.model.named_modules.return_value = []
+    layout = SimpleNamespace(groups=[SimpleNamespace(window_size=None)])
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor.py_executor.build_kv_cache_layout_v2",
+        lambda manager: layout,
+    )
+    info = Mock()
+    monkeypatch.setattr(py_executor_module.logger, "info", info)
+
+    executor._maybe_init_kv_connector_manager()
+
+    assert any("admission_query is on" in call.args[0] for call in info.call_args_list)
+    connector.wait_for_initialization.assert_called_once()
+
+
 @pytest.mark.parametrize("tier", [CacheTier.GPU_MEM, CacheTier.HOST_MEM])
 @pytest.mark.parametrize("capacity_only", [False, True])
 def test_v2_connector_rejects_a_cache_with_state_layers(
@@ -127,6 +171,47 @@ def test_v2_connector_rejects_a_cache_with_state_layers(
         executor._maybe_init_kv_connector_manager()
 
     executor.kv_connector_manager.wait_for_initialization.assert_not_called()
+
+
+@pytest.mark.parametrize("accepts", [False, True])
+def test_v2_connector_keeps_a_host_tier_only_when_it_accepts_one(
+    monkeypatch: pytest.MonkeyPatch, accepts: bool
+) -> None:
+    connector = _connector()
+    connector.accepts_cache_tiers_below_gpu = accepts
+    cache = _v2_cache(AttentionLayerConfig)
+    cache.impl.init_config.cache_tiers.append(SimpleNamespace(tier=CacheTier.HOST_MEM))
+    executor = _connector_executor(cache, connector=connector)
+    layout = SimpleNamespace(groups=[SimpleNamespace(window_size=None)])
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor.py_executor.build_kv_cache_layout_v2",
+        lambda manager: layout,
+    )
+    calls = []
+    connector.worker.bind_kv_cache_manager.side_effect = lambda m: calls.append(("bind", m))
+    connector.worker.register_kv_cache_layout.side_effect = lambda layout: calls.append(
+        ("layout", layout)
+    )
+
+    if accepts:
+        executor._maybe_init_kv_connector_manager()
+        # The worker has the manager before its layout is registered.
+        assert calls == [("bind", cache), ("layout", layout)]
+    else:
+        with pytest.raises(NotImplementedError, match="cache tiers below GPU"):
+            executor._maybe_init_kv_connector_manager()
+        assert calls == []
+
+
+def test_a_connector_that_accepts_a_host_tier_still_needs_block_reuse() -> None:
+    connector = _connector()
+    connector.accepts_cache_tiers_below_gpu = True
+    cache = _v2_cache(AttentionLayerConfig, tier=CacheTier.HOST_MEM)
+    cache.enable_block_reuse = False
+    executor = _connector_executor(cache, connector=connector)
+
+    with pytest.raises(NotImplementedError, match="block reuse"):
+        executor._maybe_init_kv_connector_manager()
 
 
 @pytest.mark.parametrize(
@@ -227,7 +312,9 @@ def test_connector_retention_request_validation(
     executor.kv_connector_manager = (
         None if connector_mode is None else _connector(capacity_only=connector_mode == "capacity")
     )
-    executor.kv_cache_manager = SimpleNamespace(num_pools=num_groups)
+    executor.kv_cache_manager = SimpleNamespace(
+        num_pools=num_groups, validate_completion_capacity=Mock()
+    )
     executor.kv_cache_transceiver = None
     executor._configure_csa2_remote_tail = Mock()
     executor._validate_token_id_range = Mock()
@@ -252,6 +339,7 @@ def test_connector_retention_request_validation(
 
 def test_single_group_priorities_follow_new_page_ordinals() -> None:
     manager = Mock(spec=KVCacheManagerV2)
+    manager.tokens_per_block = 16
     cache = Mock()
     manager.kv_cache_map = {7: cache}
     manager.get_page_indices_by_layer_group.return_value = [[12, 4]]
@@ -284,3 +372,80 @@ def test_single_group_priorities_follow_new_page_ordinals() -> None:
     assert unchanged.new_block_ids == []
     assert unchanged.priorities == []
     cache.get_page_priorities.assert_not_called()
+
+
+def test_a_page_is_reported_once_every_row_of_its_block_is_computed() -> None:
+    """Pages past a chunk (a drafter's lookahead) or half computed by it wait for a later chunk."""
+    manager = Mock(spec=KVCacheManagerV2)
+    manager.tokens_per_block = 64
+    req = Mock(
+        request_id=7,
+        py_request_id=7,
+        state=LlmRequestState.CONTEXT_INIT,
+        context_current_position=0,
+        context_remaining_length=129,
+        context_chunk_size=64,
+        kv_cache_retention_config=None,
+        cache_salt=None,
+    )
+    req.get_tokens.return_value = list(range(129))
+    tracker = KvCacheConnectorSchedulerOutputRequest()
+
+    # The first chunk computes block 0; the lookahead already gave block 1 a page.
+    manager.get_page_indices_by_layer_group.return_value = [[4, 5]]
+    assert tracker.update_and_build_data(req, manager).new_block_ids == [4]
+
+    req.context_current_position, req.context_remaining_length = 64, 65
+    manager.get_page_indices_by_layer_group.return_value = [[4, 5, 6]]
+    assert tracker.update_and_build_data(req, manager).new_block_ids == [5]
+
+    # The last chunk completes the prompt, including its partial final block.
+    req.context_current_position, req.context_remaining_length = 128, 1
+    assert tracker.update_and_build_data(req, manager).new_block_ids == [6]
+
+
+def test_a_chunk_that_ends_inside_a_block_reports_only_the_blocks_it_completed() -> None:
+    """A local match backed off by one token makes a chunk end one row short of block 1."""
+    manager = Mock(spec=KVCacheManagerV2)
+    manager.tokens_per_block = 64
+    req = Mock(
+        request_id=7,
+        py_request_id=7,
+        state=LlmRequestState.CONTEXT_INIT,
+        context_current_position=63,
+        context_remaining_length=4 * 64 - 63,
+        context_chunk_size=64,
+        kv_cache_retention_config=None,
+        cache_salt=None,
+    )
+    req.get_tokens.return_value = list(range(4 * 64))
+    tracker = KvCacheConnectorSchedulerOutputRequest()
+
+    # The chunk computes rows 63..126; row 127 of block 1 has yet to run.
+    manager.get_page_indices_by_layer_group.return_value = [[4, 5, 6]]
+    assert tracker.update_and_build_data(req, manager).new_block_ids == [4]
+
+    req.context_current_position, req.context_remaining_length = 127, 4 * 64 - 127
+    manager.get_page_indices_by_layer_group.return_value = [[4, 5, 6, 7]]
+    assert tracker.update_and_build_data(req, manager).new_block_ids == [5]
+
+
+def test_a_connector_start_up_that_leaves_memory_registered_retains_the_executor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executor = _connector_executor(_v2_cache(AttentionLayerConfig))
+    executor._kv_connector_failed = False
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor.py_executor.build_kv_cache_layout_v2",
+        lambda manager: SimpleNamespace(groups=[SimpleNamespace(window_size=None)]),
+    )
+    monkeypatch.setattr(py_executor_module, "_failed_kv_connector_executors", {})
+    executor.kv_connector_manager.worker.register_kv_cache_layout.side_effect = (
+        KvCacheConnectorShutdownIncomplete("ring still registered")
+    )
+
+    with pytest.raises(KvCacheConnectorShutdownIncomplete):
+        executor._maybe_init_kv_connector_manager()
+
+    assert executor._kv_connector_failed
+    assert py_executor_module._failed_kv_connector_executors == {id(executor): executor}

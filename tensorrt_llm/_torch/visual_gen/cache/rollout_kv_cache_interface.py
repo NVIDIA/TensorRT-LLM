@@ -32,8 +32,9 @@ from typing import Optional, Tuple
 @dataclass(frozen=True)
 class RolloutSpec:
     """The geometry of a rollout: what ``open`` lays out in the pool and what every
-    forward of the rollout may ask for. The cache keeps device state per spec, so CUDA
-    graphs captured over a spec replay whenever it is opened again.
+    forward of the rollout may ask for. The cache keeps device state per spec until
+    ``drop_spec_metadata`` or ``shutdown``, so CUDA graphs captured over a spec replay
+    whenever it is opened again.
 
     Every causal block sees the fixed region, the ``window_tokens`` tokens before its own
     start, and itself. The window is the same for every causal block and every forward
@@ -124,8 +125,10 @@ class RolloutKVCacheInterface(abc.ABC):
 
     A pipeline drives it: ``open`` a rollout for a ``RolloutSpec``; for every forward,
     ``plan`` it and hand the plan to attention as ``kv=``; ``commit`` once the chunk's
-    K/V are final; ``close`` the rollout and finally ``shutdown`` the cache. How
-    attention backends write and read the K/V is up to each implementation.
+    K/V are final; ``close`` the rollout and finally ``shutdown`` the cache.
+    ``drop_spec_metadata`` frees what the cache keeps for a closed spec that will not
+    be replayed. How attention backends write and read the K/V is up to each
+    implementation.
     """
 
     _instance_ids = itertools.count()
@@ -165,6 +168,13 @@ class RolloutKVCacheInterface(abc.ABC):
     @abc.abstractmethod
     def close(self) -> None:
         """End the open rollout."""
+
+    @abc.abstractmethod
+    def drop_spec_metadata(self, spec: RolloutSpec) -> None:
+        """Free what the cache keeps for ``spec`` besides K/V; opening the spec again
+        allocates it anew. The cache must be closed. A CUDA graph captured over ``spec``
+        must not be replayed afterwards, so drop only a spec no graph was captured
+        over. A spec the cache keeps nothing for is left alone."""
 
     @abc.abstractmethod
     def shutdown(self) -> None:

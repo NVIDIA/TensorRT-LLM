@@ -36,7 +36,6 @@ def _check_client_sys_path(
                            "empty"] = "absolute") -> None:
     from _mpi_session_test_tasks import receive_logits_processor
 
-    client.SYNC_IDLE_INTERVAL = 0.1
     worker_pids = client.submit_sync(os.getpid)
     assert len(set(worker_pids)) == 2, worker_pids
     with tempfile.TemporaryDirectory(

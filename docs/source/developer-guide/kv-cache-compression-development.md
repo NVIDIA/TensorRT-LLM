@@ -126,6 +126,7 @@ request initialization
   -> prepare method state
 
 prefill / chunked prefill
+  -> observe each completed local chunk before positions advance
   -> final context chunk completes
   -> optional context-final compression
 
@@ -138,7 +139,7 @@ request completes or aborts
   -> release method state
 ```
 
-`KVCacheCompressionManager` exposes five semantic hooks at these lifecycle
+`KVCacheCompressionManager` exposes six semantic hooks at these lifecycle
 points. Algorithms override only the hooks they need.
 
 ### Lifecycle hooks
@@ -146,19 +147,54 @@ points. Algorithms override only the hooks they need.
 | Hook | Exact trigger | Appropriate work |
 |---|---|---|
 | `on_request_init(request)` | Before a request's first prefill chunk | Initialize request-local compression state |
-| `on_context_step_end(requests)` | After a request's final prefill chunk | Compress the completed context before generation, when needed |
+| `on_context_chunk_end(requests)` | After each local prefill forward, including the last chunk | Accumulate per-request statistics from the current chunk |
+| `on_context_step_end(requests)` | After the final prefill chunk, for requests that still own resources | Compress the live context before generation |
 | `on_generation_step_begin(scheduled_batch)` | Before each scheduled forward iteration | Prepare an iteration-level compression action, when needed |
 | `on_generation_step_end(scheduled_batch)` | After each scheduled forward iteration and KV-cache update | Compress the updated KV state before the next iteration, when needed |
 | `on_request_finish(request)` | When a request completes or aborts | Release request-local compression state |
 
-All five hooks default to no-op. For example, an algorithm that can derive all
-round inputs at generation end does not need a generation-begin snapshot.
+The chunk hook is optional. PyExecutor calls it after the caller stream joins a successful
+forward and before the next scheduling pass. An intermediate pipeline stage can complete
+without local logits. Warmup, dummy rows and cancelled forwards do not produce observations.
+
+Use this hook only to read inputs. Handle missing observations in the method.
+Track coverage by request and position if the algorithm requires a complete prompt.
+A replay can repeat a position. Release cancels the pending final-prefill callback
+for that execution, even if the same request has already restarted. Unexpected hook
+exceptions propagate to the execution loop like other resource callback failures.
+
+Register the same manager on every participating rank. All ranks confirm binding once per
+resource setup, even if only some stages exchange data during inference. Profiling borrows
+an injected manager. Release its temporary cache views in `unbind_kv_cache_managers()`
+and call the base implementation. On a partial bind, wait for the plugin's own work
+before releasing its buffers. The executor decides when teardown is safe.
+Reserve `shutdown()` for final cleanup, including a failed startup.
 
 These lifecycle points reuse PyExecutor's existing request cycle. When
 iteration-driven compression is enabled, the framework registers the
 compression manager and invokes the corresponding hooks. Developers only need
 to subclass `KVCacheCompressionManager` and implement the hooks their method
 uses; the framework handles registration and callback wiring.
+
+### Token eviction
+
+Declare verified layouts and deployments in `EvictionCapabilities` and list supported speculative modes.
+Declare shared inputs and scores in `cross_rank_stages`. Each method owns its communication.
+Participants must process the same requests and enter collectives in the same order.
+A method that shortens KV based on local observations must agree on those decisions
+across ranks that share the request. Independent attention-DP workers can handle different requests.
+
+After KV writes, call `collect_eviction_requests` with next-step reservations.
+The policy decides when to evict in `should_evict`. On the ordered stream, call
+`prepare_inputs`, select increasing absolute positions and compact. Preserve committed
+history. Call `self.commit_eviction` after each successful move to update lengths and release unused pages.
+
+TriAttention requires head-major dense KV and rejects the Vanilla backend on both target and draft models.
+It preserves sliding windows. PP needs per-layer decisions.
+Replicated KV heads require union scoring. MLA compaction is unimplemented.
+KVCC checks the worker’s actual role before callback registration. Connectors that track
+only appended pages cannot safely follow shrinking and regrowth. This release excludes
+Mooncake Store with methods that shorten KV, including capacity-only roles.
 
 ## Storage-bound methods
 

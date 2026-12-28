@@ -37,6 +37,7 @@ from ..impl_contract import (
     MoERejectReason,
     check_quant_matches_identity,
 )
+from ..impl_contract import check_intermediate_shard_alignment as check_intermediate_shard_alignment
 from ..interface import _reject
 
 
@@ -92,38 +93,6 @@ def check_trtllm_gen_capabilities(
             f"{cls.__name__} reaches no fused SiTu cubin (quant={p.quant}, "
             f"provider={cls.provider})",
         )
-
-    return None
-
-
-def check_intermediate_shard_alignment(
-    cls: type,
-    p: MoEProblem,
-    d: MoEDeployment,
-    *,
-    weight_alignment: int,
-) -> MoEEligibility | None:
-    """Per-rank intermediate-shard alignment, for the leaves whose weights need it.
-
-    ``None`` admits. An absent ``intermediate_size`` on ``p`` means the caller
-    did not say, so the gate abstains rather than rejects.
-    """
-    if p.intermediate_size is not None:
-        inter = p.intermediate_size
-        if d.tp_size > 1:
-            if inter % d.tp_size != 0:
-                return _reject(
-                    MoERejectReason.SHAPE_UNALIGNED,
-                    f"{cls.__name__} requires intermediate_size ({inter}) "
-                    f"divisible by moe_tp_size ({d.tp_size})",
-                )
-            inter = inter // d.tp_size
-        if inter % weight_alignment != 0:
-            return _reject(
-                MoERejectReason.SHAPE_UNALIGNED,
-                f"{cls.__name__} requires intermediate_size_per_partition "
-                f"({inter}) to be a multiple of {weight_alignment}",
-            )
 
     return None
 

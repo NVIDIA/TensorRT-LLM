@@ -23,6 +23,7 @@ __all__ = [
     "CudaGraphPlan",
     "cuda_graph_capture",
     "cuda_graph_disabled",
+    "decode_tokens_per_forward",
     "filter_cuda_graph_batch_sizes",
     "filter_cuda_graph_num_tokens",
     "filter_cuda_graph_seq_lens",
@@ -62,6 +63,35 @@ def filter_cuda_graph_batch_sizes(
             result.append(max_cuda_graph_batch_size)
         break
     return result
+
+
+def decode_tokens_per_forward(
+    graph_rows: set[int],
+    max_batch_size: int,
+    max_num_tokens: int,
+    tokens_per_request: int,
+    draft_len_schedule: dict[int, int] | None = None,
+    beam_width: int = 1,
+    max_concurrency: int | None = None,
+) -> list[int]:
+    """Tokens per forward of every decode shape an engine runs: the token rows of its decoder's
+    pure-generation graph keys (``DecoderCudaGraphs.generation_graph_rows``), and the most token rows
+    of a batch the request and token budgets admit, which runs eagerly past the graphs. A batch's
+    request takes ``tokens_per_request`` rows per beam, or under a ``draft_len_schedule`` one plus
+    the draft length of the smallest key of at least the batch size (none past the largest key). A
+    two-engine drafter drafts nothing past ``max_concurrency`` requests, so the most rows can come
+    from a smaller batch than the largest one admitted."""
+
+    def rows(batch: int) -> int:
+        if max_concurrency is not None and batch > max_concurrency:
+            return beam_width
+        if draft_len_schedule is None:
+            return tokens_per_request * beam_width
+        keys = [key for key in sorted(draft_len_schedule) if key >= batch]
+        return (1 + (draft_len_schedule[keys[0]] if keys else 0)) * beam_width
+
+    fits = (b * rows(b) for b in range(1, max_batch_size + 1) if b * rows(b) <= max_num_tokens)
+    return sorted({*graph_rows, max(fits, default=0)} - {0})
 
 
 def filter_cuda_graph_num_tokens(

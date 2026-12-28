@@ -41,12 +41,7 @@ from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.attention.attention import Attention
 from tensorrt_llm._torch.attention.backends import AttentionMetadata
-from tensorrt_llm._torch.attention.backends.fmha.fallback import NATIVE_FMHA_LIBS
-from tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen import (
-    FlashInferTrtllmGenFmha,
-)
 from tensorrt_llm._torch.attention.backends.fmha.msa_prefill import _aligned_nvfp4_dequant_scales
-from tensorrt_llm._torch.attention.backends.fmha.registry import get_enabled_fmha_lib_classes
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     PositionalEmbeddingParams,
@@ -60,7 +55,6 @@ from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import (
 )
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.common import index_head_range
 from tensorrt_llm._torch.attention.backends.sparse.params import SparseBackendForwardArgs
-from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 from tensorrt_llm._torch.distributed import (
     AllReduce,
     AllReduceFusionOp,
@@ -116,6 +110,7 @@ from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import (
     eager_on_graph,
     is_in_breakable_cuda_graph,
 )
+from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._torch.speculative import SpecMetadata
 from tensorrt_llm._torch.utils import (
     AuxStreamType,
@@ -125,16 +120,17 @@ from tensorrt_llm._torch.utils import (
     is_torch_compiling,
 )
 from tensorrt_llm._utils import get_sm_version
-from tensorrt_llm.bindings import DataType
 from tensorrt_llm.functional import AllReduceStrategy, PositionEmbeddingType
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
-from .. import cute_aot, runtime_hooks_compat
+from .. import cute_aot
 from ..kernels import m31_moe_finalize_out as _m31_finalize_out
+from ..m31_engine_features import M31_CTX_WORKER, M31_ENGINE_FEATURES, arm_at_load
 from ..msa import engine as _msa_engine
+from ..msa.msa_indexer import PrefillProxyRule
 from ..ops import swiglu_rows_plan
 from ..tile_select import TileSelect, TileSelectSettings
 from . import idx_scorer as _idx_scorer
@@ -847,26 +843,6 @@ def _bcg_note(item: str, x: Any) -> None:
         f"[M3.1 tp2ctx] TP2CTX_ITEMS_IN_BCG captured {item} (rows {rows}) "
         f"input {getattr(x, 'dtype', type(x).__name__)} {shape}"
     )
-
-
-def _nccl_window_probe(mapping) -> None:
-    """The NCCL_SYMMETRIC window route probe (AR1 fallback without torch.distributed), once per rank after weight
-    load: kind 2 = an NCCL window buffer. Collective over the TP group (every CTX rank runs setup_aliases);
-    never raises."""
-    try:
-        from tensorrt_llm.bindings.internal.thop import BufferKind
-
-        _, kind = torch.ops.trtllm.allocate_output(
-            torch.empty(8, 6144, dtype=torch.bfloat16, device="cuda"),
-            int(BufferKind.NCCL_WINDOW),
-            list(mapping.tp_group),
-        )
-        logger.info(
-            f"[M3.1 tp2ctx] NCCL_WINDOW_PROBE kind={kind} (2 = window) "
-            f"tlnccl_sym_zero_copy={os.environ.get('TLLM_NCCL_SYMMETRIC_ZERO_COPY', '1')}"
-        )
-    except Exception as e:  # a probe: never fail serving
-        logger.info(f"[M3.1 tp2ctx] NCCL_WINDOW_PROBE failed: {type(e).__name__}: {str(e)[:160]}")
 
 
 # TP2CTX_A1_IN_BCG (rides TP2CTX_ITEMS_IN_BCG): inside a breakable prefill capture the QKV-index
@@ -3122,10 +3098,6 @@ class MiniMaxM3Attention(Attention):
         self.ln_events = [torch.cuda.Event(), torch.cuda.Event()]
 
         self.is_sparse_attention_layer = bool(is_sparse_attention_layer)
-        if not self.is_sparse_attention_layer and isinstance(
-            self.attn, MiniMaxM3SparseRuntimeBackend
-        ):
-            self._init_native_dense_attention(model_config)
         self.disable_index_value = bool(disable_index_value)
         sparse_runtime_cfg = getattr(model_config, "sparse_attention_config", None)
         self.enable_fused_qkv_index_projection = bool(
@@ -3210,39 +3182,6 @@ class MiniMaxM3Attention(Attention):
                 dtype=config.torch_dtype,
                 use_gemma=self.use_gemma_norm,
             )
-
-    def _init_native_dense_attention(self, model_config: ModelConfig) -> None:
-        """Use native attention for unquantized KV when TRTLLM-Gen is preferred."""
-        # FP8 native FMHA also quantizes Q; SDPA preserves the activation dtype.
-        # NVFP4 requires independent block-scale strides in its virtual pools.
-        if self.main_kv_is_fp8 or self.main_kv_is_nvfp4:
-            return
-        enabled_libs = get_enabled_fmha_lib_classes()
-        if FlashInferTrtllmGenFmha not in enabled_libs:
-            return
-        first_native = next(
-            (index for index, lib in enumerate(enabled_libs) if lib in NATIVE_FMHA_LIBS), None
-        )
-        if first_native is not None and first_native < enabled_libs.index(FlashInferTrtllmGenFmha):
-            # A fallback-first policy cannot serve P128 cached prefill safely.
-            return
-        if not FlashInferTrtllmGenFmha.is_environment_available():
-            return
-        # Q/K norm and partial RoPE run in the model before backend dispatch.
-        native_attn = TrtllmAttention(
-            self.layer_idx,
-            self.num_heads,
-            self.head_dim,
-            num_kv_heads=self.num_key_value_heads,
-            quant_config=self.quant_config,
-            q_scaling=self.q_scaling,
-            pos_embd_params=None,
-            skip_create_weights_in_init=model_config.skip_create_weights_in_init,
-        )
-        if not FlashInferTrtllmGenFmha.is_available(native_attn):
-            return
-        self.attn = native_attn
-        self.support_fused_qkv = self.attn.support_fused_qkv()
 
     def apply_qk_norm(self, q: torch.Tensor, k: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """Per-head Gemma RMSNorm on the main attention Q/K.
@@ -4132,13 +4071,7 @@ class MiniMaxM3Attention(Attention):
         """Route the attention core to the configured backend.
 
         MSA handles both dense and sparse layers. The Triton configuration
-        uses MiniMaxM3SparseRuntimeBackend for sparse layers and
-        TrtllmAttention for unquantized dense layers when TRTLLM-Gen is available.
-        FP8 and NVFP4 KV caches retain the SDPA dense path.
-
-        * MSA → :meth:`_msa_attention_core`
-        * Triton sparse → :meth:`_triton_sparse_attention_core`
-        * Dense → generic TRTLLM paged attention
+        uses MiniMaxM3SparseRuntimeBackend for sparse layers and SDPA for dense layers.
         """
         if isinstance(self.attn, MiniMaxM3MsaSparseAttention):
             return self._msa_attention_core(q, k, v, idx_q, idx_k, attn_metadata, output)
@@ -4147,24 +4080,8 @@ class MiniMaxM3Attention(Attention):
             assert idx_q is not None and idx_k is not None
             return self._triton_sparse_attention_core(q, k, v, idx_q, idx_k, attn_metadata, output)
         assert idx_q is None and idx_k is None
-        if isinstance(self.attn, MiniMaxM3SparseRuntimeBackend):
-            return self._sdpa_dense_attention_core(q, k, v, attn_metadata, output)
-        if attn_metadata.kv_cache_manager is not None and attn_metadata.kv_cache_manager.dtype in (
-            DataType.FP8,
-            DataType.NVFP4,
-        ):
-            raise ValueError(
-                "MiniMax-M3 native dense attention requires an unquantized KV cache; "
-                "the model quantization config and KV cache manager disagree."
-            )
-        # TRTLLM-Gen self-attention requires packed QKV when updating the cache.
-        # Pack only current tokens; separate K/V inputs are not supported.
-        # Historical K/V stays in the paged cache and is never gathered here.
-        qkv = torch.cat((q, k, v), dim=-1)
-        self.attn.forward(
-            qkv, None, None, attn_metadata, forward_args=AttentionForwardArgs(output=output)
-        )
-        return output
+        assert isinstance(self.attn, MiniMaxM3SparseRuntimeBackend)
+        return self._sdpa_dense_attention_core(q, k, v, attn_metadata, output)
 
     def _msa_attention_core(
         self,
@@ -5062,6 +4979,8 @@ class MiniMaxM3ForCausalLM(SpecDecOneEngineForCausalLM[MiniMaxM3Model, Pretraine
     # Preserve M3's hand-fused eager decode and above-ceiling prefill paths,
     # including MXFP8 decode-graph backend tuning, instead of the FX fallback.
     use_fx_for_pcg_fallback = False
+    # Set by subclasses that run _sp_init after weight load.
+    _sp_init_mapping = None
 
     @classmethod
     def get_preferred_kv_cache_manager_version(cls, pretrained_config: Any = None) -> Literal["V2"]:
@@ -5154,10 +5073,9 @@ class MiniMaxM3ForCausalLM(SpecDecOneEngineForCausalLM[MiniMaxM3Model, Pretraine
             else:
                 layer.next_layer_layernorm = layers[idx + 1].input_layernorm
             layer._normq_feeds_mxfp8 = idx != num_layers - 1
-        if getattr(self, "_m31_probe_mapping", None) is not None:
-            _nccl_window_probe(self._m31_probe_mapping)
-            _sp_init(self._m31_probe_mapping)
-            self._m31_probe_mapping = None
+        if self._sp_init_mapping is not None:
+            _sp_init(self._sp_init_mapping)
+            self._sp_init_mapping = None
         # TP2CTX_NORMQ consumers: every MXFP8 linear takes a published activation for its own input.
         for module in self.modules():
             if type(getattr(module, "quant_method", None)) is MXFP8LinearMethod:
@@ -5288,6 +5206,14 @@ def _pin_allreduce_heuristic(rank: int) -> bool:
     return off
 
 
+# TP2CTX_PROXY_Q128: the prefill proxy (indexer max-score) plan uses 128-row query tiles with 4 KV splits on steps whose
+# longest query span exceeds 128 rows (MSA maxscore_qo_tile: the same score table bits; the OnlyScore proxy modes are
+# native on SM107), through the family MSA backend's step metadata. Kill switch TRTLLM_M31_DISABLE_TP2CTX_PROXY_Q128=1.
+_MSA_BACKEND_CLS, _MSA_KV_CACHE_MANAGER_CLS = _msa_engine.backend_classes(
+    None if m31_disabled("TP2CTX_PROXY_Q128") else PrefillProxyRule(qo_tile=128, kv_splits=4)
+)
+
+
 @PrefillCudaGraph.supported()
 class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp2ctx(MiniMaxM3ForCausalLM):
     """MiniMax-M3.1 context (prefill) worker, sm_107, TP2 attention + EP2 experts, text only.
@@ -5301,25 +5227,15 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp2ctx(MiniMaxM3ForCausalLM):
     video data is refused.
     """
 
-    # The DSpark draft window ships with the context KV in disaggregated serving; the step loop is otherwise the
-    # built-in model's. TP2CTX_PROXY_Q128: the prefill proxy (indexer max-score) plan uses 128-row query tiles with 4 KV
-    # splits on steps whose longest query span exceeds 128 rows (MSA maxscore_qo_tile: the same score table bits; the
-    # OnlyScore proxy modes are native on SM107). Kill switch TRTLLM_M31_DISABLE_TP2CTX_PROXY_Q128=1. The late-compile
-    # detector arms after warmup, as on the generation targets: the server marks ready and logs any compile after it.
-    # Built for this engine: a requested hook it does not have is classified and dropped (runtime_hooks_compat).
-    runtime_hooks = runtime_hooks_compat.build(
-        dict(
-            sparse_attention=_msa_engine.sparse_attention_classes(),
-            disagg_draft_kv=True,
-            late_compile_detect=True,
-            ctx_batch_wait_skip=True,
-            gpu_timestamps=True,
-        ),
-        msa=dict(
-            prefill_proxy_qo_tile=None if m31_disabled("TP2CTX_PROXY_Q128") else 128,
-            prefill_proxy_kv_splits=None if m31_disabled("TP2CTX_PROXY_Q128") else 4,
-        ),
-        target=__name__,
+    # The step loop is the built-in model's. The late-compile detector arms after warmup, as on the generation
+    # targets: the server marks ready and logs any compile after it.
+    runtime_hooks = RuntimeHooks(
+        sparse_attention=_msa_engine.sparse_attention_classes(),
+        attention_backend_cls=_MSA_BACKEND_CLS,
+        kv_cache_manager_cls=_MSA_KV_CACHE_MANAGER_CLS,
+        late_compile_detect=True,
+        **M31_ENGINE_FEATURES,
+        **M31_CTX_WORKER,
     )
 
     def __init__(self, model_config: "ModelConfig[PretrainedConfig]"):
@@ -5337,15 +5253,15 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp2ctx(MiniMaxM3ForCausalLM):
         _idx_scorer.register(self)
         # TP2CTX_DRAFT_FC_SPLIT (opt-in): the 16384-row drafter fc split over the TP pair (bitwise).
         _enable_draft_fc_split(self, model_config.mapping)
-        # One line for the AR1 route's prerequisite: whether this worker has a torch.distributed group.
-        _dist = torch.distributed
-        _dist_on = _dist.is_available() and _dist.is_initialized()
-        logger.info(
-            f"[M3.1 tp2ctx] DIST_PROBE torch.distributed initialized={_dist_on} "
-            f"backend={_dist.get_backend() if _dist_on else None} world={_dist.get_world_size() if _dist_on else None}"
-        )
-        # The NCCL window probe runs after weight load (setup_aliases): __init__ runs on the meta device.
-        self._m31_probe_mapping = model_config.mapping
+        # _sp_init runs after weight load (setup_aliases): __init__ runs on the meta device.
+        self._sp_init_mapping = model_config.mapping
+        # Text only, on the config the engine reads. Set last, so a refusal above falls back with the user's setting.
+        self.model_config.disable_mm_encoder = True
+
+    def cache_derived_state(self) -> None:
+        """The built-in model's derived state, then the features every M3.1 target turns on at load."""
+        super().cache_derived_state()
+        arm_at_load(self)
 
     def load_weights(
         self,

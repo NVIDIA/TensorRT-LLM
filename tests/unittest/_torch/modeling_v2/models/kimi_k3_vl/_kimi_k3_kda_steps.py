@@ -133,8 +133,10 @@ def build_manager(mode: str, max_batch_size: int = 8, num_layers: int = 1):
         kda_replay_num_spec=num_spec if mode in ("records", "replay") else None,
         kda_draft_records=mode == "records",
     )
+    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
+
     cache = mgr.mamba_layer_cache(0)
-    has_replay = bool(getattr(cache, "has_kda_replay_caches", False))
+    has_replay = cache.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY
     expected = {
         "plain": (False, False),
         "records": (True, True),
@@ -368,8 +370,10 @@ def committed_window_follows(mgr, slots: list, what: str) -> None:
     """With replay caches, the committed conv window (columns 0..2 of ``kda_conv_q/k/v``) at each request's replay
     slot equals the live conv pool's q / k / v sections at its state slot, bit for bit: what ``commit_conv_window``
     keeps after a prefill or plain decode. Without the caches there is nothing to check."""
+    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
+
     cache = mgr.mamba_layer_cache(0)
-    if not bool(getattr(cache, "has_kda_replay_caches", False)):
+    if cache.kda_verify_mode is not KDAVerifyMode.FUSED_REPLAY:
         return
     rows = torch.tensor(slots, dtype=torch.long, device="cuda")
     replay_rows = torch.tensor(replay_slots_of(mgr, slots), dtype=torch.long, device="cuda")

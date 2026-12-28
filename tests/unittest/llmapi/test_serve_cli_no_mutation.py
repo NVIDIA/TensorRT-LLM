@@ -363,11 +363,10 @@ def test_disaggregated_mpi_worker_does_not_mutate_built_llm_args(monkeypatch):
 def test_create_router_does_not_mutate_router_config_args(monkeypatch):
     calls = []
 
-    def recorder(*args, **kwargs):
+    def recording_init(self, *args, **kwargs):
         calls.append((args, kwargs))
-        return SimpleNamespace()
 
-    monkeypatch.setattr(router_module, "RoundRobinRouter", recorder)
+    monkeypatch.setattr(router_module.RoundRobinRouter, "__init__", recording_init)
     router_config = RouterConfig(type="round_robin", args={"foo": 1})
     snapshot = dict(router_config.args)
 

@@ -219,6 +219,7 @@ These options provide control over TensorRT LLM's behavior and are set within th
   * `enable_block_reuse`: Enables prefix reuse. Requires `mamba_state_config.periodic_snapshot_interval` (for example `256`); without this policy, reuse is disabled.
   * `free_gpu_memory_fraction`: Fraction of free GPU memory reserved for caches after loading the model. **Recommendation**: `0.5`; reduce it if you encounter OOM errors.
   * `dtype`: Attention KV-cache data type. **Default**: `auto`, which follows the checkpoint's KV-cache quantization metadata. Set to `fp8` to reduce latent KV storage; this also works with MTP and attention data parallelism.
+  * `mamba_ssm_cache_dtype`: GLM-5.3-Flash uses FP32 for KDA recurrent state and logs a warning when `float16` or `bfloat16` falls back to FP32. Set `auto` or `float32` to use FP32 directly.
 
 #### `cuda_graph_config`
 

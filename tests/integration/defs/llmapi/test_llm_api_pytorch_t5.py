@@ -26,6 +26,7 @@ from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.scheduler import SchedulerOutput
 from tensorrt_llm.bindings import DataType
+from tensorrt_llm.executor.base_worker import BaseWorker
 from tensorrt_llm.llmapi import (
     LLM,
     CudaGraphConfig,
@@ -557,6 +558,8 @@ def _assert_decoder_cuda_graphs_captured(llm: LLM) -> None:
     workspace-sizing regression that disables capture would still pass the
     output checks. The enc-dec encoder step stays eager.
     """
+    assert isinstance(llm._executor, BaseWorker)
+    assert llm._executor.engine is not None
     model_engine = llm._executor.engine.model_engine
     assert isinstance(model_engine._runner, EncoderDecoderRunner)
     assert not model_engine._runner._encoder_stage._encoder_cuda_graph_runner.enabled

@@ -12,6 +12,7 @@ hook owns its per-request state, keyed by ``chunk.request_id``.
 Stdlib-only so it can be loaded in the post-processing worker process.
 """
 
+import asyncio
 import dataclasses
 import enum
 import importlib
@@ -181,7 +182,7 @@ def end_post_processor_hook(
         on_request_end = getattr(hook, "on_request_end", None)
         if callable(on_request_end):
             on_request_end(request_id, reason)
-    except Exception:
+    except (Exception, asyncio.CancelledError):
         logger.exception("Post-processor hook on_request_end failed for request %s.", request_id)
 
 
@@ -202,6 +203,8 @@ def _withhold_token_channel(output, streaming: bool) -> None:
         output.token_ids = output.token_ids[: output._last_token_ids_len]
         if getattr(output, "logprobs", None) is not None:
             output.logprobs = output.logprobs[: output._last_logprobs_len]
+        if getattr(output, "_wire_prompt_len", 0) > len(output.token_ids):
+            output._wire_prompt_len = len(output.token_ids)
 
 
 def apply_post_processor_hook(hook: PostProcessorHook, result, streaming: bool) -> None:

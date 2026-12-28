@@ -37,9 +37,8 @@ A model's checkpoint comes from the HF model of the same architecture (``hf_chec
 names and shapes follow the HF implementation, then goes through the quantizer its precision
 needs. Every model starts as an engine started with ``load_format="dummy"`` is before its first
 refit (dummy weights, post-load hooks run), and every refit runs ``WorkerExtension.update_weights``
-over a mocked engine and a real ``ModelLoader``. Agreement with the HF reference is not checked
-here; the end-to-end tests check it for Qwen3-8B in BF16 and for the routed experts of Qwen3.5 in
-MXFP8.
+over a mocked engine and a real ``ModelLoader``. The end-to-end tests check agreement with the HF
+reference for Qwen3 in BF16 and for the routed experts of Qwen3.5 in MXFP8.
 """
 
 import re

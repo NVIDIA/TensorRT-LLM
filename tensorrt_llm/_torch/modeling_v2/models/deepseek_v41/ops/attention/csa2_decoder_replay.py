@@ -120,10 +120,11 @@ def csa2_replay_policy(cfg, model_config, captures: bool) -> Tuple[Optional[int]
     mapping = model_config.mapping
     if mapping.pp_size != 1 or mapping.cp_size != 1:
         return refuse("the replay boundary supports only PP=1 and CP=1")
-    if (getattr(model_config, "extra_attrs", None) or {}).get(
-        "bounded_replay_on_generation", False
-    ):
-        return refuse("these targets have no disaggregated remote-tail replay")
+    from .csa2_remote_tail import csa2_remote_tail_refusal
+
+    why = csa2_remote_tail_refusal(model_config)
+    if why is not None:
+        return refuse(why)
     srcs = [int(i) for i in cfg.kv_source_layer_ids]
     if not srcs:
         return refuse("no kv_source_layer_ids establish a cache-independent decoder suffix")
@@ -164,11 +165,21 @@ def csa2_replay_policy(cfg, model_config, captures: bool) -> Tuple[Optional[int]
 
 def csa2_replay_plan(model, attn_metadata, all_token_states_required: bool, requests=None):
     """The step's bounded-replay plan, stock's `_make_bounded_replay_plan`: which rows of each context chunk run the
-    decoder half (`csa2_decoder_replay_plan`), None when `model` does not replay; a setup helper. A caller that needs
+    decoder half (`csa2_decoder_replay_plan`), None when `model` does not replay (nor in a remote-tail step, nor at all
+    for a remote-tail model under attention DP); a setup helper. A caller that needs
     every row's hidden state (context logits) gets no compaction. The cache manager keeps the decoder SWA pages private
     whenever the replay is on (its replay window), so replayed rows are never published for prefix reuse. `model`
     carries `decoder_replay_split` / `decoder_replay_window` (`csa2_replay_policy`)."""
-    if model.decoder_replay_split is None:
+    from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
+
+    remote_tail = getattr(model, "disagg_remote_tail_replay", False)
+    mapping = attn_metadata.mapping
+    if (
+        model.decoder_replay_split is None
+        or getattr(attn_metadata, "csa2_remote_tail_mode", None) is not None
+        or (remote_tail and mapping is not None and mapping.enable_attention_dp)
+        or (remote_tail and is_in_breakable_cuda_graph())
+    ):
         return None
     allow = not all_token_states_required or bool(
         requests and any(csa2_requires_full_decoder_prefill(r) for r in requests)

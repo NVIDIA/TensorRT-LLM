@@ -56,6 +56,7 @@ def _sending(rid: int = 42) -> TxSession:
         params=DisaggregatedParams(disagg_request_id=rid),
         sender=_stub_sender(),
         prompt_len=TOKENS,
+        prompt_embeds_digest=None,
     )
 
 
@@ -75,8 +76,9 @@ def test_each_piece_gets_its_own_handle():
     assert len(session.kv_tasks) == 2
     assert first is not second
     session.kv_tasks[0].complete()
-    assert isinstance(first.poll(), Delivered)
-    assert first.poll().token_end == 4
+    outcome = first.poll()
+    assert isinstance(outcome, Delivered)
+    assert outcome.token_end == 4
     assert second.poll() is None
 
 

@@ -1,0 +1,77 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# From tests/integration/defs with LLM_MODELS_ROOT set on two GB300 nodes:
+# srun --kill-on-bad-exit=1 --nodes=2 --ntasks-per-node=1 --gpus-per-node=4 \
+#   python -m pytest stress_test/disaggregated/test_multinode.py::test_mistral_large4_1p1d_tep4 \
+#   --output-dir=/path/to/results -sv
+model: Mistral-Large-4-1T-A52B-NVFP4
+
+# Seconds. Startup, load and five-shot GSM8K share the case budget.
+timeouts:
+  case: 13200
+  cleanup: 600
+  coordination: 300
+  worker_startup: 3600
+  frontend_startup: 300
+  stress: 12600
+  accuracy: 2400
+  warmup: 600
+  post_stress_warmup: 60
+  peer_completion: 300
+
+# Node 0 runs the frontend, client and context worker. Node 1 runs generation.
+worker_config:
+  checkpoint_format: mistral
+  modeling_v2: require
+  tensor_parallel_size: 4
+  moe_expert_parallel_size: 4
+  enable_attention_dp: false
+  max_batch_size: 128
+  max_num_tokens: 32768
+  max_seq_len: 32768
+  enable_chunked_prefill: false
+  cuda_graph_config:
+    enable_padding: true
+    max_batch_size: 128
+  kv_cache_config:
+    # Repeated prompts must exercise both full prefill and cross-node KV transfer.
+    enable_block_reuse: false
+    free_gpu_memory_fraction: 0.85
+  cache_transceiver_config:
+    backend: NIXL
+    transceiver_runtime: PYTHON
+
+context_config: {}
+generation_config:
+  return_perf_metrics: true
+
+env:
+  OMPI_ALLOW_RUN_AS_ROOT: "1"
+  OMPI_ALLOW_RUN_AS_ROOT_CONFIRM: "1"
+  TRTLLM_NIXL_KVCACHE_BACKEND: UCX
+
+# Exercise sparse prefill beyond the 2048-token indexer and allow only intentional cancellations.
+stress:
+  request_count: 30000
+  concurrency: 512
+  input_len_mean: 8192
+  input_len_std: 0
+  output_len_mean: 1024
+  output_len_std: 102
+  max_error_rate: 0
+  min_cancelled_requests: 1500
+  min_successful_requests: 24000
+  extra_args:
+    - --extra-inputs
+    - ignore_eos:true
+    - --request-cancellation-rate
+    - "10"
+    - --request-cancellation-delay
+    - "0.5"
+
+# MIXED_PRECISION / FP8 KV reference from accuracy/references/gsm8k.yaml.
+accuracy:
+  model_name: mistralai/Mistral-Large-4-1T-A52B
+  ref_accuracy: 91.926
+  threshold: 90.43

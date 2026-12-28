@@ -11,6 +11,7 @@ from collections import deque
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 import torch
 
@@ -23,6 +24,9 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.unified_draft_cache
     StandaloneDraftHistory,
     UnifiedDraftCacheMixin,
     _draft_cache_kwargs,
+    _draft_window_match_tokens,
+    _DraftWindowConversationManager,
+    _TextPrefixDigests,
     draft_layer_sizes,
     estimate_draft_cache_size_components,
 )
@@ -37,12 +41,107 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.mamba_cache_man
     MambaHybridCacheManagerV2,
 )
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState, get_draft_token_length
+from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.internal.batch_manager import CacheType
 from tensorrt_llm.mapping import Mapping
-from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX
+from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX, PageIndexMode
 
 pytestmark = pytest.mark.cpu_only
+
+
+def test_text_hash_checkpoints_preserve_every_reference_digest():
+    cache = _TextPrefixDigests(max_bytes=48 << 10)
+    original = np.arange(8200, dtype=np.int32)
+    fork = original.copy()
+    fork[4113] = -1
+    key = ("conversation", 3, "salt")
+    for words, ends in (
+        (original[:6179], {0, 4096, 6179}),
+        (original, {31, 4096, 6179, 6181, 8200}),
+        (original, {4095, 8200}),
+        (fork, {4096, 4114, 8200}),
+        (original[:5171], {15, 5171}),
+    ):
+        expected = engine_manager._prefix_digests(engine_manager._token_words(words), ends)
+        assert cache.digests(key, words, ends) == expected
+    # Mutating a request buffer after retirement cannot alter its saved prefix.
+    original[0] = np.iinfo(np.int32).max
+    expected = engine_manager._prefix_digests(engine_manager._token_words(original), [8200])
+    assert cache.digests(key, original, {8200}) == expected
+    cache.digests(("other", None, None), original, {8200})
+    assert cache._bytes <= 48 << 10
+    # Entries whose key + prefix charge exceeds max_bytes must be skipped cleanly.
+    oversized_key = ("conv", None, "s" * (64 << 10))
+    assert cache.digests(oversized_key, original, {8200}) == expected
+    assert oversized_key not in cache._recent
+    assert cache._bytes <= 48 << 10
+    cache.clear()
+    assert cache._bytes == 0 and not cache._recent
+
+
+def test_text_retirement_matches_generic_drops_and_multimodal_fallback():
+    reference = engine_manager.ConversationManager(2, drop_extended_turns=True)
+    candidate = _DraftWindowConversationManager(2, window=2048, end_offset=1024)
+    managers = (reference, candidate)
+    drops = [[], []]
+    lifetime = []
+
+    def open_candidate(**kwargs):
+        lifetime.append("open")
+        return SimpleNamespace(
+            discard_pending_stats=lambda: None, close=lambda: lifetime.append("close")
+        )
+
+    def record_drop(index, request_id):
+        drops[index].append(request_id)
+        if index == 1:
+            lifetime.append(("drop", request_id))
+
+    words = np.arange(5200, dtype=np.int32)
+    fork = words.copy()
+    fork[4103] += 17
+    multimodal = [bytes(range(32)), *words[1:4200].tolist()]
+    for rid, values in enumerate(
+        (words[:4103], words[:4173], fork[:4252], words[:4234], words[:4234], multimodal, words)
+    ):
+        text = isinstance(values, np.ndarray)
+        req = SimpleNamespace(
+            py_request_id=rid,
+            is_dummy_request=False,
+            lora_task_id=None,
+            cache_salt=None,
+            py_conversation_params=SimpleNamespace(conversation_id="long"),
+            multimodal_hashes=None if text else [values[0]],
+            prompt_len=len(values),
+            get_tokens_view=lambda beam: words[: len(values)] if not text else values,
+        )
+        for i, manager in enumerate(managers):
+            handle = SimpleNamespace(drop=lambda i=i, rid=rid: record_drop(i, rid))
+            cache = SimpleNamespace(
+                num_committed_tokens=len(values),
+                committed_tokens=list(values) if not text else values.tolist(),
+                reuse_scope="s",
+                tokens_per_block=64,
+                locality_domain_id=None,
+                plan_committed_block_drop=lambda: handle,
+                _get_committed_prefix_key=lambda n: None,
+                manager=SimpleNamespace(create_kv_cache=open_candidate),
+            )
+            manager.prepare_request(req)
+            manager.save_drop_plan(req, cache)
+        if rid == 1:
+            assert lifetime == ["open", ("drop", 0), "close"]
+        key = ("long", None, None)
+        snapshots = [
+            [
+                (r.num_committed_tokens, r.reuse_scope, r.committed_digest)
+                for r in m._conversation_states[key].retained_turns
+            ]
+            for m in managers
+        ]
+        assert snapshots[0] == snapshots[1] and drops[0] == drops[1]
+
 
 # The K3.1 DFlash2 MLA drafter: five layers of one 576-wide latent per token.
 MLA_LAYERS = 5
@@ -54,6 +153,30 @@ class _Manager(UnifiedDraftCacheMixin, KVCacheManagerV2):
 
 
 # --- History contract -------------------------------------------------------
+
+
+def test_draft_window_match_uses_the_committed_text_prefix():
+    ids = np.array([17, 23, 41, 55], dtype=np.int32)
+    request = SimpleNamespace(
+        multimodal_hashes=None, prompt_len=4, get_tokens_view=lambda beam: ids
+    )
+    cache = SimpleNamespace(committed_tokens=[b"image-digest", 23, 41])
+    prefix = _draft_window_match_tokens(request, cache, 3)
+    np.testing.assert_array_equal(prefix, ids[:3])
+    assert np.shares_memory(prefix, ids)
+
+    request.py_prompt_embeds = object()
+    assert _draft_window_match_tokens(request, cache, 3) is cache.committed_tokens
+    request.py_prompt_embeds = None
+    request.prompt_len = 2
+    assert _draft_window_match_tokens(request, cache, 3) is cache.committed_tokens
+    request.prompt_len = 4
+    request.multimodal_hashes = [b"image-digest"]
+    assert _draft_window_match_tokens(request, cache, 3) is cache.committed_tokens
+    request.multimodal_hashes = None
+    assert _draft_window_match_tokens(request, cache, 5) is cache.committed_tokens
+    request.get_tokens_view = lambda beam: ids[:2]
+    assert _draft_window_match_tokens(request, cache, 3) is cache.committed_tokens
 
 
 def test_draft_history_accepts_valid_ranges():
@@ -149,6 +272,19 @@ def _manager(*, window=None, capacity=100, draft_layers=(61,)):
     return manager
 
 
+def _bind_draft_pages(manager, pages: list[int], *, scale: int = 2) -> None:
+    """Give the manager a native-style read-only page map for its draft pool."""
+    manager._helix_cp_size = 1
+    manager.layer_offsets = {61: 0}
+    manager.layer_to_pool_mapping_dict = {0: 3}
+    manager._unified_draft_layer_specs = {0: SimpleNamespace(kv_factor=2)}
+    manager.impl = SimpleNamespace(get_page_index_scale=lambda layer, role: scale)
+    indices = np.array(pages, dtype=np.int32)
+    indices.setflags(write=False)
+    manager.kv_cache_map[7].get_base_page_indices = {3: indices}.__getitem__
+    manager.kv_cache_map[7].num_blocks = len(pages)
+
+
 def test_set_draft_history_checks_the_allocation():
     manager = _manager(window=16)
     manager.set_draft_history(7, 10, 40)
@@ -166,7 +302,7 @@ def test_set_draft_history_checks_the_allocation():
 
 @pytest.mark.parametrize("overflow", [False, True])
 def test_overlapping_context_history_survives_page_release_and_late_readback(
-    monkeypatch: pytest.MonkeyPatch, overflow: bool
+    overflow: bool,
 ) -> None:
     page_size = 64
     position = 3 * page_size
@@ -202,7 +338,7 @@ def test_overlapping_context_history_survives_page_release_and_late_readback(
 
     # Context resource update retires prefix pages before either readback publishes.
     pages = [BAD_PAGE_INDEX, BAD_PAGE_INDEX, 5, 6]
-    monkeypatch.setattr(manager, "get_batch_cache_indices", lambda *args, **kwargs: [pages])
+    _bind_draft_pages(manager, pages)
     expected = StandaloneDraftHistory(0 if overflow else page_size, position)
     assert manager.get_draft_block_indices([7]) == [pages]
     assert manager.get_draft_history(7) == expected
@@ -214,27 +350,120 @@ def test_overlapping_context_history_survives_page_release_and_late_readback(
     assert manager.get_draft_history(7) == expected
 
 
-def test_a_history_behind_the_committed_cache_needs_only_the_kept_window(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_a_history_behind_the_committed_cache_needs_only_the_kept_window() -> None:
     page_size, window = 64, 128
     manager = _manager(window=window, capacity=6 * page_size)
-    cache = manager.kv_cache_map[7]
-    cache.num_blocks = 6
-    manager.max_blocks_per_seq = 6
-    manager._helix_cp_size = 1
+    pages = [BAD_PAGE_INDEX, BAD_PAGE_INDEX, 5, 6, 7, 8]
+    _bind_draft_pages(manager, pages)
+    manager.max_blocks_per_seq = len(pages)
     manager._ledger_tokens_per_block = page_size
     # A decode readback still pending: the published history trails the committed tokens by
     # four, so its window starts in block 1 while the pool keeps blocks 2 onward.
     manager.set_draft_history(7, window, 4 * page_size - 2)
-    cache.history_length = 4 * page_size + 2
-    pages = [BAD_PAGE_INDEX, BAD_PAGE_INDEX, 5, 6, 7, 8]
-    monkeypatch.setattr(manager, "get_batch_cache_indices", lambda *args, **kwargs: [pages])
+    manager.kv_cache_map[7].history_length = 4 * page_size + 2
     assert manager.get_draft_block_indices([7]) == [pages]
 
     pages[2] = BAD_PAGE_INDEX
+    _bind_draft_pages(manager, pages)
     with pytest.raises(ValueError, match="missing pages"):
         manager.get_draft_block_indices([7])
+
+
+def test_gqa_chunk_history_is_visible_before_the_next_overlap_forward():
+    manager = _manager(window=16)
+    worker = object.__new__(UnifiedDraftCacheWorkerMixin)
+    worker._ctx_kv_manager = manager
+    worker._managed_context_ids = (7,)
+    worker._managed_request_ids = ()
+    worker._req_to_slot = {7: 1}
+    worker._ctx_len_host = [0, 40]
+    worker._context_position_offsets = {1: 0}
+    worker.snapshot_managed_draft_history()
+    assert manager.get_draft_history(7) == StandaloneDraftHistory(16, 40)
+    assert not manager._pending_draft_history
+
+    # The runner uploads the next row before entering the graph. DSpark calls the same method
+    # inside the forward without request IDs; a capture must keep reading the staged table.
+    staged = torch.tensor([[4, 8]], dtype=torch.int32)
+    worker._ctx_block_tables = staged
+    worker._ctx_block_counts_host = [2]
+    assert worker._refresh_ctx_block_tables(None, 1)
+    assert worker._ctx_block_counts_host == [2]
+    assert worker._ctx_block_tables is staged
+    assert staged.tolist() == [[4, 8]]
+
+
+@pytest.mark.parametrize(
+    "prefix,prompt,complete,limit,selected",
+    [
+        (64, 80, False, None, False),
+        (64, 81, True, None, False),
+        (64, 79, True, None, True),
+        (64, 65, False, 49, False),
+        (65, 100, False, None, False),
+        (65, 83, False, 64, False),
+    ],
+)
+def test_first_resume_selects_only_needed_draft_pages(prefix, prompt, complete, limit, selected):
+    manager = _manager(window=16)
+    manager.tokens_per_block = 8
+    manager.kv_cache_config = SimpleNamespace(
+        block_reuse_config=SimpleNamespace(enable_branch_snapshot=False)
+    )
+    manager._optional_draft_group = 2
+    cache = manager.kv_cache_map[7]
+    cache.num_committed_tokens = prefix
+    cache.reuse_status = {2: SimpleNamespace(complete=complete)}
+    cache.manager = SimpleNamespace(
+        create_kv_cache=lambda **kwargs: SimpleNamespace(
+            reuse_status={2: SimpleNamespace(endpoint=0)},
+            discard_pending_stats=lambda: None,
+            close=lambda: None,
+        )
+    )
+    cache.reuse_scope = cache.locality_domain_id = None
+    req = SimpleNamespace(
+        py_request_id=7,
+        prompt_len=prompt,
+        is_first_context_chunk=True,
+        is_disagg_generation_init_state=False,
+        expect_snapshot_points=[prompt],
+    )
+    with patch.object(manager, "_context_reuse_tokens", return_value=[]):
+        assert manager._mixed_precision_reuse_limit(req, cache) == limit
+    if limit is not None:
+        return
+    with patch.object(manager, "_resume_and_restore", side_effect=[False, True, True]) as resume:
+        assert not manager._resume_context_cache(req, cache)
+        assert manager.get_draft_history(7) is None
+        assert manager._resume_context_cache(req, cache)
+        resume.assert_called_with(7, cache, (2,) if selected else ())
+        assert manager.get_draft_history(7) == StandaloneDraftHistory(16 if selected else 0, prefix)
+        if prefix % manager.tokens_per_block:
+            assert not manager.request_prefix_snapshot(req, 80)
+        manager.set_draft_history(7, 16, 80)
+        assert manager._resume_context_cache(req, cache)
+        resume.assert_called_with(7, cache)
+        assert manager.get_draft_history(7) == StandaloneDraftHistory(16, 80)
+
+
+class _StoringWorker(UnifiedDraftCacheWorkerMixin, DFlashWorker):
+    """The mixin over the engine worker, built without its constructor."""
+
+
+@pytest.mark.parametrize("cp_size", [1, 8])
+def test_a_helix_ctx_alloc_counts_a_ledger_block_in_global_positions(cp_size: int) -> None:
+    """A table entry is one ledger block (``cp_size`` pages of 64), so the allocation the context store checks covers
+    a prompt past the drafter's window."""
+    page_size, prompt = 64, 1500
+    blocks = -(-prompt // (page_size * cp_size))
+    worker = object.__new__(_StoringWorker)
+    worker._ctx_kv_manager = SimpleNamespace(has_standalone_draft_cache=True)
+    worker._helix_mapping = SimpleNamespace(cp_size=cp_size, cp_rank=3) if cp_size > 1 else None
+    worker._ctx_page_size = page_size
+    worker._ctx_block_counts = torch.tensor([blocks])
+    assert worker._ctx_alloc_tokens(None, 1) == [blocks * page_size * cp_size]
+    assert worker._ctx_alloc_tokens(None, 1)[0] >= prompt
 
 
 def test_a_dummy_requests_draft_table_lists_the_pages_it_holds():
@@ -243,10 +472,56 @@ def test_a_dummy_requests_draft_table_lists_the_pages_it_holds():
     manager = _manager(window=128)
     manager.max_blocks_per_seq = 6
     manager._draft_dummy_request_ids = {9}
-    held = [BAD_PAGE_INDEX, BAD_PAGE_INDEX, 5, 6]
-    with patch.object(_Manager, "get_draft_block_indices", return_value=[held, held]):
-        table = manager.get_draft_block_table([9, 7])
+    manager._ledger_tokens_per_block = 64
+    _bind_draft_pages(manager, [BAD_PAGE_INDEX, BAD_PAGE_INDEX, 5, 6])
+    manager.kv_cache_map[7].history_length = 256
+    manager.kv_cache_map[9] = manager.kv_cache_map[7]
+    table = manager.get_draft_block_table([9, 7])
     assert table.tolist() == [[5, 6, 0, 0, 0, 0], [BAD_PAGE_INDEX, BAD_PAGE_INDEX, 5, 6, 0, 0]]
+
+
+def test_draft_table_scales_pages_without_overflow_and_checks_required_history():
+    manager = _manager(window=64)
+    manager.max_blocks_per_seq = 4
+    manager._ledger_tokens_per_block = 64
+    page = (1 << 29) + 1
+    _bind_draft_pages(manager, [BAD_PAGE_INDEX, page, 4], scale=4)
+    history = StandaloneDraftHistory(64, 128)
+    expected = [BAD_PAGE_INDEX, 2 * page, 8]
+    assert manager.get_draft_block_indices([7], [history]) == [expected]
+    assert manager.get_draft_block_table([7], [history]).tolist() == [expected + [0]]
+    with pytest.raises(ValueError, match="missing pages"):
+        manager.get_draft_block_table([7], [StandaloneDraftHistory(64, 64)])
+    _bind_draft_pages(manager, [1 << 30], scale=4)
+    with pytest.raises(ValueError, match="int32"):
+        manager.get_draft_block_table([7], [history])
+    manager.kv_cache_map[7].num_blocks = 2
+    with pytest.raises(ValueError, match="incomplete or oversized"):
+        manager.get_draft_block_table([7], [history])
+
+
+def test_helix_draft_table_uses_the_shared_rank_local_page_converter(monkeypatch):
+    manager = _manager(window=None)
+    manager.max_blocks_per_seq = 5
+    _bind_draft_pages(manager, [3, 8])
+    manager._helix_cp_size = 2
+
+    def raw_indices(ids, layer, *, raw_indices):
+        assert ids == [7] and layer == 61 and raw_indices
+        return [[3, 8]]
+
+    def converter(layer, role):
+        assert layer == 0 and role == Role.KEY
+
+        def convert(indices, mode):
+            assert indices == [3, 8] and mode == PageIndexMode.SHARED
+            return [17, 45]
+
+        return convert
+
+    monkeypatch.setattr(manager, "get_batch_cache_indices", raw_indices)
+    manager.impl.get_page_index_converter = converter
+    assert manager.get_draft_block_table([7]).tolist() == [[17, 45, 0, 0, 0]]
 
 
 @pytest.mark.parametrize(
@@ -407,7 +682,7 @@ def test_free_blocks_count_the_model_layers(layout_policy):
     manager._ssm_page_index_scale = 1
     pages = [30] * 40 + [90, 90]  # 40 model layers, then the two draft layers
     manager.impl = _PageBounds(pages)
-    manager._is_local_mamba_layer = lambda layer: layer < 30
+    manager.is_local_recurrent_layer = lambda layer: layer < 30
     assert manager.get_num_free_blocks() == (30 if layout_policy is None else 7)
     assert manager.impl.queried_layers == (list(range(40)) if layout_policy is None else [])
 

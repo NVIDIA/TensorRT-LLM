@@ -617,47 +617,43 @@ class Gemma4AudioModel(nn.Module):
             mapping=mapping,
         )
 
-    def _convert_4d_mask_to_blocked_5d(self, mask_4d: torch.Tensor) -> torch.Tensor:
-        """Reshape ``[B, 1, T, T]`` causal/window mask → ``[B, 1, num_blocks, chunk_size, context_size]``."""
-        batch_size, _, seq_len, _ = mask_4d.shape
-        device = mask_4d.device
+    def _build_blocked_local_mask(
+        self, output_mask: torch.Tensor, seq_len: int, device: torch.device
+    ) -> torch.Tensor:
+        """Build the blocked 5D attention mask directly without an ``O(B * T^2)`` 4D matrix.
+
+        HF builds a dense 4D mask via ``create_bidirectional_mask`` +
+        ``sliding_window_mask_function((ctx_left - 1, ctx_right))`` and then
+        blocks it into ``[B, 1, num_blocks, chunk_size, context_size]``. Each
+        block ``b`` holds query frames ``i = b * chunk_size + q`` and key frames
+        ``j = b * chunk_size + c - max_past_horizon``; cell ``(b, q, c)`` is
+        True iff both ``i`` and ``j`` are in-range valid frames and
+        ``-max_past_horizon <= j - i <= max_future_horizon``.
+        """
         chunk_size = self.config.attention_chunk_size
-        max_past_horizon = self.config.attention_context_left - 1
-        max_future_horizon = self.config.attention_context_right
+        max_past_horizon = self.max_past_horizon
+        max_future_horizon = self.max_future_horizon
+        context_size = chunk_size + max_past_horizon + max_future_horizon
 
         num_blocks = (seq_len + chunk_size - 1) // chunk_size
         padded_seq_len = num_blocks * chunk_size
         pad_amount = padded_seq_len - seq_len
 
-        mask_4d = F.pad(mask_4d, (0, pad_amount, 0, pad_amount), value=False)
-        mask_5d = mask_4d.reshape(batch_size, 1, num_blocks, chunk_size, padded_seq_len)
-        mask_5d = F.pad(mask_5d, (max_past_horizon, max_future_horizon), value=False)
-
-        block_starts = torch.arange(num_blocks, device=device) * chunk_size
-        offsets = torch.arange(chunk_size + max_past_horizon + max_future_horizon, device=device)
-        kv_indices = block_starts[:, None] + offsets[None, :]
-        kv_indices = kv_indices[None, None, :, None, :].expand(batch_size, 1, -1, chunk_size, -1)
-        return mask_5d.gather(-1, kv_indices)
-
-    def _build_chunked_local_mask(
-        self, output_mask: torch.Tensor, seq_len: int, device: torch.device
-    ) -> torch.Tensor:
-        """Build the blocked 5D attention mask from the post-subsample frame mask.
-
-        HF builds the dense 4D mask via ``create_bidirectional_mask`` +
-        ``sliding_window_mask_function((ctx_left-1, ctx_right))``. We replicate
-        that semantics directly: True where both row and column frames are
-        valid AND ``j`` is within ``[i - max_past, i + max_future]``.
-        """
-        # Valid (i, j) cells: both frames valid.
         valid = output_mask.bool()  # (B, T)
-        valid_4d = valid.unsqueeze(1).unsqueeze(2) & valid.unsqueeze(1).unsqueeze(-1)
+        valid_padded = F.pad(valid, (0, pad_amount), value=False)
+        q_valid = valid_padded.view(-1, 1, num_blocks, chunk_size, 1)
 
-        # Sliding-window: |i - j| within (-max_past, +max_future).
-        idx = torch.arange(seq_len, device=device)
-        rel = idx.unsqueeze(0) - idx.unsqueeze(1)  # (T, T): j - i
-        window = (rel >= -self.max_past_horizon) & (rel <= self.max_future_horizon)
-        return valid_4d & window.unsqueeze(0).unsqueeze(0)
+        # Pad the key validity vector by the left/right context horizons and
+        # unfold to match ``_extract_block_context``'s block key spans.
+        k_padded = F.pad(valid_padded, (max_past_horizon, max_future_horizon), value=False)
+        k_valid = k_padded.unfold(1, context_size, chunk_size)[:, None, :, None, :]
+
+        # Relative offset j - i = c - max_past_horizon - q depends only on (q, c).
+        q_offsets = torch.arange(chunk_size, device=device)[:, None]
+        c_offsets = torch.arange(context_size, device=device)[None, :]
+        rel = c_offsets - max_past_horizon - q_offsets
+        window = (rel >= -max_past_horizon) & (rel <= max_future_horizon)
+        return q_valid & k_valid & window[None, None, None, :, :]
 
     @property
     def max_past_horizon(self) -> int:
@@ -682,10 +678,9 @@ class Gemma4AudioModel(nn.Module):
             output_mask = torch.ones(
                 hidden_states.shape[:2], dtype=torch.bool, device=hidden_states.device
             )
-        attn_mask_4d = self._build_chunked_local_mask(
+        attn_mask_5d = self._build_blocked_local_mask(
             output_mask, seq_len=hidden_states.shape[1], device=hidden_states.device
         )
-        attn_mask_5d = self._convert_4d_mask_to_blocked_5d(attn_mask_4d)
 
         for layer in self.layers:
             hidden_states = layer(

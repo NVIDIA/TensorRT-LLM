@@ -198,6 +198,101 @@ def test_flashinfer_attention_matches_sdpa(
 
 
 @pytest.mark.cpu_only
+def test_flashinfer_mask_identity_uses_weakref_and_bounds_immutable_plans(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gc
+    import weakref
+
+    import tensorrt_llm._torch.visual_gen.attention.backends.flashinfer as fi_mod
+    from tensorrt_llm._torch.visual_gen.config import clear_attention_metadata_state
+
+    cpu_dev = torch.device("cpu")
+    state: dict = {
+        "_ltx23_static_global_scale": 1.0,
+        "flashinfer_immutable_workspaces": {cpu_dev: torch.zeros(1, dtype=torch.uint8)},
+    }
+    attn = FlashInferAttention(num_heads=2, head_dim=64, attention_metadata_state=state)
+
+    mask = torch.tensor([[True, False, True, True]], dtype=torch.bool)
+    mask_ref = weakref.ref(mask)
+    digest = attn._prefill_mask_digest(mask, capturing=False)
+    assert isinstance(digest, str)
+    # While mask is alive, capture-mode lookup succeeds.
+    assert attn._prefill_mask_digest(mask, capturing=True) == digest
+    # Dropping the caller's reference lets the mask be garbage-collected and auto-evicted.
+    del mask
+    gc.collect()
+    assert mask_ref() is None
+    assert len(state["flashinfer_mask_identities"]) == 0
+
+    # Verify bounded LRU eviction on unpinned entries while keeping pinned plans resident.
+    monkeypatch.setattr(fi_mod, "_MAX_IMMUTABLE_PREFILL_PLANS", 2)
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", lambda _dev=None: Mock(synchronize=Mock(), cuda_stream=0)
+    )
+    capturing_flag = [False]
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing_flag[0])
+
+    class _FakeWrapper:
+        def __init__(self, workspace: torch.Tensor, layout: str) -> None:
+            self.workspace = workspace
+
+        def plan(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def run(
+            self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, return_lse: bool = True
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            return q, torch.zeros((q.shape[0], q.shape[1]), dtype=torch.float32)
+
+    attn._batch_prefill_cls = _FakeWrapper
+
+    # Warm & capture plan A (seq=4), then run eager plans 8, 12, hit 8, then 16 -> 12 evicted.
+    q_a = torch.zeros((1, 4, 2, 64), dtype=torch.bfloat16)
+    attn._run_capture_safe_batch_prefill(q_a, q_a, q_a, is_causal=False, key_padding_mask=None)
+    capturing_flag[0] = True
+    attn._run_capture_safe_batch_prefill(q_a, q_a, q_a, is_causal=False, key_padding_mask=None)
+    capturing_flag[0] = False
+
+    for seq in (8, 12, 8, 16):
+        q = torch.zeros((1, seq, 2, 64), dtype=torch.bfloat16)
+        attn._run_capture_safe_batch_prefill(q, q, q, is_causal=False, key_padding_mask=None)
+
+    plans = state["flashinfer_immutable_prefill_plans"]
+    # 1 pinned (seq=4) + 2 unpinned (seq=8 refreshed via LRU hit, seq=16 newest).
+    assert len(plans) == 3
+    assert {key[2] for key in plans} == {4, 8, 16}
+
+    # Regression for LTX-2.3 multi-module working set: pinning 62 plans must not starve
+    # a 5-key working set warmed across layers before its capture pass.
+    monkeypatch.setattr(fi_mod, "_MAX_IMMUTABLE_PREFILL_PLANS", 64)
+    clear_attention_metadata_state(state)
+    state["flashinfer_immutable_workspaces"][cpu_dev] = torch.zeros(1, dtype=torch.uint8)
+    for seq in range(1, 63):
+        q = torch.zeros((1, seq, 2, 64), dtype=torch.bfloat16)
+        attn._run_capture_safe_batch_prefill(q, q, q, is_causal=False, key_padding_mask=None)
+        capturing_flag[0] = True
+        attn._run_capture_safe_batch_prefill(q, q, q, is_causal=False, key_padding_mask=None)
+        capturing_flag[0] = False
+    working_set = [100 + i for i in range(5)]
+    for _ in range(2):
+        for seq in working_set:
+            q = torch.zeros((1, seq, 2, 64), dtype=torch.bfloat16)
+            attn._run_capture_safe_batch_prefill(q, q, q, is_causal=False, key_padding_mask=None)
+    capturing_flag[0] = True
+    for seq in working_set:
+        q = torch.zeros((1, seq, 2, 64), dtype=torch.bfloat16)
+        attn._run_capture_safe_batch_prefill(q, q, q, is_causal=False, key_padding_mask=None)
+    capturing_flag[0] = False
+    assert len(plans) == 67
+
+    clear_attention_metadata_state(state)
+    assert len(plans) == 0
+    assert len(state["flashinfer_captured_immutable_plan_keys"]) == 0
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("capability", "expected_runner"),
     (

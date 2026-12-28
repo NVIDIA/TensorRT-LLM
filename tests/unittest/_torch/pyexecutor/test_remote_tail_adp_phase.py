@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Host contracts for uniform conditional-disaggregation execution across ADP ranks."""
 
+from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, call
@@ -23,8 +24,20 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import Decoder
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState, SamplingConfig
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
-from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import RankState
-from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import RemoteTailPhase, ScheduledRequests
+from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import (
+    ADPRouter,
+    DefaultADPRouter,
+    RankState,
+    WorkAwareADPRouter,
+)
+from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import (
+    MultimodalScheduler,
+    RemoteTailPhase,
+    RequestScheduler,
+    ScheduledRequests,
+)
+from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
+from tensorrt_llm.llmapi.llm_args import AttentionDpConfig
 
 pytestmark = pytest.mark.cpu_only
 
@@ -53,7 +66,9 @@ def _make_executor() -> PyExecutor:
 def _phase_request(
     request_id: int, state: LlmRequestState, *, dummy: bool = False
 ) -> SimpleNamespace:
-    return SimpleNamespace(request_id=request_id, state=state, is_dummy=dummy)
+    return SimpleNamespace(
+        request_id=request_id, py_request_id=request_id, state=state, is_dummy=dummy
+    )
 
 
 def _make_generation_request(request_id: int) -> LlmRequest:
@@ -247,12 +262,14 @@ def test_category_changes_and_late_transfer_activation_wait_for_next_vote() -> N
         make_ctx_request(2, context_remaining_length=128),
         make_ctx_request(3, context_remaining_length=128),
     ]
-    for phase in (RemoteTailPhase.CONTEXT, RemoteTailPhase.DECODE, RemoteTailPhase.MIXED):
+    phases = (RemoteTailPhase.CONTEXT, RemoteTailPhase.DECODE, RemoteTailPhase.MIXED)
+    for phase in phases:
         scheduler.set_remote_tail_phase(phase, context_ids, generation_ids)
         result = scheduler.schedule_request(active, set())
         assert not result.context_requests
         assert not result.generation_requests
-    assert not manager.mock_calls
+    # Each scheduling pass releases the completion gate once and touches no cache.
+    assert manager.mock_calls == [call.begin_completion_admission(active)] * len(phases)
 
 
 def test_disabled_phase_preserves_existing_request_selection() -> None:
@@ -296,6 +313,7 @@ def test_phase_consensus_admits_busy_categories_including_idle_ranks() -> None:
         for executor, (context_ids, generation_ids) in zip(executors, local_ids):
             executor._select_remote_tail_phase(states, context_ids, generation_ids)
             assert executor._remote_tail_phase is RemoteTailPhase.MIXED
+            assert isinstance(executor.scheduler, Mock)
             executor.scheduler.set_remote_tail_phase.assert_called_with(
                 RemoteTailPhase.MIXED, context_ids, generation_ids
             )
@@ -536,12 +554,42 @@ def _make_startup_executor() -> PyExecutor:
     return executor
 
 
+@pytest.mark.parametrize("with_connector", [False, True])
 @pytest.mark.parametrize("has_transceiver", [False, True])
 @pytest.mark.parametrize("context_only", [False, True])
 def test_constructor_initializes_remote_tail_adp_before_starting_worker(
-    monkeypatch: pytest.MonkeyPatch, has_transceiver: bool, context_only: bool
+    monkeypatch: pytest.MonkeyPatch, has_transceiver: bool, context_only: bool, with_connector: bool
 ) -> None:
-    """Exercise constructor ordering without pre-populating executor attributes."""
+    """Exercise constructor ordering without pre-populating executor attributes.
+
+    With a connector whose ranks share prefixes and work-aware routing on, the
+    executor must hand that connector to the router factory, which then builds
+    WorkAwareADPRouter.
+    """
+    scheduler = make_scheduler(make_kv_cache_manager())
+    assert isinstance(scheduler, KVCacheV2Scheduler)
+    _start_adp_executor(monkeypatch, scheduler, has_transceiver, context_only, with_connector)
+
+
+def _start_adp_executor(
+    monkeypatch: pytest.MonkeyPatch,
+    scheduler: RequestScheduler,
+    has_transceiver: bool,
+    context_only: bool,
+    with_connector: bool = False,
+    transfer_probe: Callable[[LlmRequest], bool] | None = None,
+) -> PyExecutor:
+    connector = (
+        SimpleNamespace(shares_prefixes_across_ranks=True, capacity_only=False)
+        if with_connector
+        else None
+    )
+    attention_dp_config = (
+        AttentionDpConfig(enable_work_aware_routing=True) if with_connector else None
+    )
+    if with_connector:
+        # Its checks need a KVCacheManagerV2; the router is built before it runs.
+        monkeypatch.setattr(PyExecutor, "_maybe_init_kv_connector_manager", lambda _self: None)
     events = []
     in_execution_stream = False
     stream = SimpleNamespace(wait_stream=Mock())
@@ -578,9 +626,13 @@ def test_constructor_initializes_remote_tail_adp_before_starting_worker(
     resource_manager = SimpleNamespace(
         resource_managers={ResourceManagerType.KV_CACHE_MANAGER: manager}
     )
-    scheduler = make_scheduler(make_kv_cache_manager())
     transceiver = (
-        SimpleNamespace(get_status_dump=Mock(), reads_unique_tokens=False)
+        SimpleNamespace(
+            get_status_dump=Mock(),
+            reads_unique_tokens=False,
+            set_execution_stream=lambda stream: False,
+            has_inflight_transfer=transfer_probe,
+        )
         if has_transceiver
         else None
     )
@@ -593,6 +645,7 @@ def test_constructor_initializes_remote_tail_adp_before_starting_worker(
         cp_size=1,
         mapping=object(),
         barrier=Mock(),
+        allgather=Mock(return_value=[None] * 4),
     )
     dummy = object()
     runner = SimpleNamespace(enabled=False, padding_enabled=True, padding_dummy_requests={})
@@ -616,9 +669,12 @@ def test_constructor_initializes_remote_tail_adp_before_starting_worker(
         is_spec_decode=False,
         enable_in_graph_sampling=False,
         enable_overlap_headroom=False,
-        mm_encoder_item_scheduling_enabled=False,
+        mm_encoder_item_scheduling_enabled=isinstance(scheduler, MultimodalScheduler),
+        mm_encoder_collective_required=False,
         spec_decode_fast_paths=False,
         uses_torch_compile=False,
+        cuda_graph_config=None,
+        moe_load_balancer=None,
         cuda_graph_runner=runner,
         model=SimpleNamespace(
             model=SimpleNamespace(
@@ -635,11 +691,12 @@ def test_constructor_initializes_remote_tail_adp_before_starting_worker(
             iter_perf_stats_interval=1,
             stream_interval=1,
             return_perf_metrics=False,
-            attention_dp_config=None,
+            attention_dp_config=attention_dp_config,
             kv_connector_config=None,
             batch_wait_timeout_ms=0,
             batch_wait_timeout_iters=0,
             batch_wait_max_tokens_ratio=0,
+            executor_runtime_config=None,
             enable_client_io_during_gpu_wait=False,
         ),
         get_max_num_sequences=lambda: 8,
@@ -659,6 +716,16 @@ def test_constructor_initializes_remote_tail_adp_before_starting_worker(
         events.append("start_worker")
 
     monkeypatch.setattr(PyExecutor, "start_worker", start_worker)
+    # The router factory must receive the executor's connector manager; a
+    # missing keyword is invisible to every router test.
+    real_create = ADPRouter.create
+    seen_create_kwargs = {}
+
+    def recording_create(**kwargs):
+        seen_create_kwargs.update(kwargs)
+        return real_create(**kwargs)
+
+    monkeypatch.setattr(ADPRouter, "create", recording_create)
     executor = PyExecutor(
         resource_manager,
         scheduler,
@@ -667,12 +734,58 @@ def test_constructor_initializes_remote_tail_adp_before_starting_worker(
         dist,
         max_num_sequences=8,
         kv_cache_transceiver=transceiver,
+        kv_connector_manager=connector,
     )
+    assert "kv_connector_manager" in seen_create_kwargs
+    assert seen_create_kwargs["kv_connector_manager"] is connector
+    assert type(executor.adp_router) is (WorkAwareADPRouter if with_connector else DefaultADPRouter)
     assert executor.kv_cache_transceiver is transceiver
     assert events == (
         ["warmup", "reserve", "start_worker"] if should_enable else ["warmup", "start_worker"]
     )
     assert runner._get_or_create_padding_dummy.call_count == int(should_enable)
+    return executor
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["plain", "multimodal"])
+def test_context_only_preemption_protects_busy_requests(
+    monkeypatch: pytest.MonkeyPatch, wrapped: bool
+) -> None:
+    monkeypatch.setenv("TLLM_V2_CTX_ONLY_PREEMPTION", "1")
+    inner = make_scheduler(make_kv_cache_manager(), enable_recompute_pause=False)
+    assert isinstance(inner, KVCacheV2Scheduler) and inner._ctx_only_preempt
+    scheduler = inner
+    if wrapped:
+        scheduler = MultimodalScheduler(
+            inner,
+            max_batch_size=1,
+            max_num_tokens=4,
+            encoder_cache=Mock(),
+            get_item_cache_keys=Mock(),
+            bytes_per_encoder_embedding=4,
+            retain_cache_entries=False,
+        )
+    sending, held = [make_ctx_request(i, 100, is_first_context_chunk=False) for i in (1, 2)]
+    sending.is_context_only_request = held.is_context_only_request = True
+    inflight = {sending.py_request_id}
+    executor = _start_adp_executor(
+        monkeypatch,
+        scheduler,
+        has_transceiver=True,
+        context_only=True,
+        transfer_probe=lambda request: request.py_request_id in inflight,
+    )
+    batch = ScheduledRequests()
+    batch.append_context_request(held)
+    executor._report_unprocessed_context(executor_module.BatchState(batch, Mock()))
+    assert not inner._is_ctx_only_victim(sending)
+    assert not inner._is_ctx_only_victim(held)
+
+    executor._report_unprocessed_context(None)
+    assert inner._is_ctx_only_victim(held)
+    assert not inner._is_ctx_only_victim(sending)
+    inflight.clear()
+    assert inner._is_ctx_only_victim(sending)
 
 
 @pytest.mark.parametrize("draft_len", [0, 5])

@@ -20,10 +20,11 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from typing import Optional
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 from test_common.host_cache_manager import make_host_cache_manager
 from test_common.llm_request_stubs import make_llm_request_stub
@@ -48,6 +49,13 @@ from tensorrt_llm._torch.disaggregation.native.transfer import (
     TxSession,
     _LogicalOutcomes,
 )
+from tensorrt_llm._torch.disaggregation.resource.cache_reuse import create_cache_reuse_adapter
+from tensorrt_llm._torch.disaggregation.resource.page import (
+    BUFFER_ENTRY_DTYPE,
+    AttentionLayerGroup,
+    LocalLayer,
+    PoolView,
+)
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
@@ -71,6 +79,9 @@ class _FakeTransferWorker:
 
     def sweep_stale_req_infos(self) -> None:
         self.sweep_count += 1
+
+    def drain_rank_info_replies(self) -> None:
+        pass
 
 
 class _FakeSession:
@@ -258,6 +269,7 @@ def test_context_transfer_status_bounded_poll_keeps_not_ready_session_queued(
     assert not session.closed
     assert 11 in transceiver._send_sessions
     assert 11 in transceiver._send_reqs
+    assert isinstance(transceiver._transfer_worker, _FakeTransferWorker)
     assert transceiver._transfer_worker.sweep_count == 1
 
 
@@ -349,6 +361,7 @@ def test_timeout_description_selects_local_session_without_polling(context: bool
                 setup_session=Mock(),
                 clear_session=Mock(),
             ),
+            prompt_embeds_digest=None,
         )
     )
     progress = f"progress_at_observation={'tx' if context else 'rx'}"
@@ -486,6 +499,7 @@ def test_context_transfer_status_skips_consensus_when_never_sent() -> None:
     assert completed == []
     assert failed == []
     transceiver._ctx_consensus.assert_not_called()
+    assert isinstance(transceiver._transfer_worker, _FakeTransferWorker)
     assert transceiver._transfer_worker.sweep_count == 1
 
 
@@ -503,6 +517,7 @@ def test_context_transfer_status_never_sent_no_sync_is_a_noop() -> None:
 
     assert transceiver.check_context_transfer_status(at_least_request_num=0) == ([], [])
     transceiver._ctx_consensus.assert_not_called()
+    assert isinstance(transceiver._transfer_worker, _FakeTransferWorker)
     assert transceiver._transfer_worker.sweep_count == 0  # matches the original early-out exactly
 
 
@@ -554,20 +569,27 @@ def test_consensus_outcome_uses_single_batched_allgather() -> None:
     assert new_quiesced == [7]
 
 
-@pytest.mark.parametrize("peer_failed", [False, True])
-def test_ctx_tp_consensus_does_not_complete_when_peer_times_out(peer_failed) -> None:
+@pytest.mark.parametrize("peer_failed,ulysses", [(False, False), (True, False), (True, True)])
+def test_ctx_tp_consensus_does_not_complete_when_peer_times_out(peer_failed, ulysses) -> None:
     transceiver = object.__new__(KvCacheTransceiverV2)
     req = SimpleNamespace(py_kv_transfer_timed_out=False, py_kv_transfer_committed_cause=None)
     transceiver._send_sessions = {}
     transceiver._send_reqs = {21: req}
-    transceiver._ctx_need_tp_sync = True
-    transceiver._ctx_need_pp_sync = False
-    transceiver._dist = SimpleNamespace(
-        tp_allgather=lambda payload: [
-            payload,
-            [[], [21], [], [21], [21]] if peer_failed else [[], [], [], [], [21]],
-        ],
+    transceiver._mapping = (
+        Mapping(world_size=2, cp_size=2, cp_config={"cp_type": "ULYSSES"})
+        if ulysses
+        else Mapping(world_size=2, tp_size=2)
     )
+
+    def gather(payload: list) -> list:
+        return [payload, [[], [21], [], [21], [21]] if peer_failed else [[], [], [], [], [21]]]
+
+    transceiver._dist = SimpleNamespace(allgather=Mock())
+    if ulysses:
+        transceiver._dist.tp_cp_allgather = gather
+    else:
+        transceiver._dist.tp_allgather = gather
+    transceiver._init_sync_policy()
 
     cancelled, failed, completed, quiesced, _ = transceiver._ctx_consensus_outcome(
         [21], [], [], [21], [21]
@@ -926,6 +948,7 @@ def test_tx_session_first_send_anchors_deadline_once(monkeypatch) -> None:
         prompt_len=8,
         timeout_s=0.25,
         overall_timeout_s=2.0,
+        prompt_embeds_digest=None,
     )
 
     assert session._deadline_monotonic_s is None
@@ -1066,6 +1089,7 @@ def test_recovery_falls_back_when_rank_lacks_executor_mpi(monkeypatch, unqualifi
         monkeypatch, _make_cache_config(), world_size=2, allgather=allgather
     )
     if unqualified_rank is None:
+        assert isinstance(config.recovery_fatal_callback, MethodType)
         assert config.recovery_fatal_callback.__self__._retirement_mpi_comm is communicator
     else:
         assert config.recovery_fatal_callback is None
@@ -1103,6 +1127,7 @@ def test_transceiver_activates_fail_stop_only_for_ownership_bridge(
     assert config.enforce_physical_ownership is ownership_enabled
     callback = config.quiescence_fatal_callback
     if ownership_enabled:
+        assert isinstance(callback, MethodType)
         assert callback.__func__ is KvCacheTransceiverV2._fail_unproven_transfer
         assert isinstance(callback.__self__, KvCacheTransceiverV2)
         assert callback.__self__._kv_cache_manager is config.kv_cache_manager
@@ -1263,6 +1288,7 @@ def test_transfer_worker_passes_overall_timeout_to_tx_session(monkeypatch) -> No
         prompt_len=128,
         overall_timeout_s=60.0,
         retirement_watchdog=None,
+        prompt_embeds_digest=None,
     )
 
 
@@ -1649,7 +1675,7 @@ def _gen_request(rid: int) -> SimpleNamespace:
     )
 
 
-def _make_gen_ranks(world_size: int, fail_fetch: bool = False):
+def _make_gen_ranks(world_size: int, fail_fetch: bool = False, *, manager=None):
     collective = _GenCollective(world_size)
     ranks = []
     for rank in range(world_size):
@@ -1667,7 +1693,11 @@ def _make_gen_ranks(world_size: int, fail_fetch: bool = False):
         transceiver._init_gen_idle_poll(True)
         transceiver._assert_disagg_history_declared = lambda _req: None
         transceiver._open_peer_source = lambda _req: _RecvFetch(fail_fetch)
-        transceiver._create_cache_extent = lambda _req: SimpleNamespace(local=None)
+        if manager is None:
+            transceiver._create_cache_extent = lambda _req: SimpleNamespace(local=None)
+        else:
+            transceiver._kv_cache_manager = manager
+            transceiver._reuse_adapter = create_cache_reuse_adapter(manager)
         transceiver._page_table = None
         transceiver._kv_size_rank_factor = 1
         ranks.append(transceiver)
@@ -1697,6 +1727,109 @@ def _lockstep(ranks, fn: Callable) -> list:
 
 def _poll_gen(ranks) -> list:
     return _lockstep(ranks, lambda _i, t: t.check_gen_transfer_status(0))
+
+
+@pytest.mark.parametrize(
+    "slots, cached, expected",
+    [
+        pytest.param([4, 5, 6, 7, 8, 9], 0, [8, 10, 12, 14, 16], id="extra-slot"),
+        pytest.param([4, 5, 6, 7, 8], 2, [-1, -1, 12, 14, 16], id="cached-prefix"),
+        pytest.param([6, 7], 0, [12, 14, -1, -1, -1], id="partial-allocation"),
+        pytest.param([-1, -1, -1, 7, 8], 0, [-1, -1, -1, 14, 16], id="evicted-prefix"),
+    ],
+)
+def test_helix_receive_verifies_local_pages_and_reports_global_bytes(slots, cached, expected):
+    # Two buffers share each slot. The first physical page has twice the slot index.
+    def page_indices(layer, ordinals):
+        assert layer == 0
+        return [2 * slot if slot >= 0 else -1 for slot in ordinals]
+
+    cache = SimpleNamespace(
+        is_active=True,
+        num_blocks=len(slots),
+        num_committed_tokens=64 * cached,
+        reuse_status=[SimpleNamespace(complete=True, endpoint=n) for n in (0, 64 * cached)],
+        get_base_page_indices=lambda group: slots if group == 1 else range(len(slots)),
+    )
+    manager = Mock(spec=KVCacheManagerV2, tokens_per_block=64, enable_block_reuse=True, dkv=None)
+    manager.kv_cache_map = {7: cache}
+    manager.get_draft_page_indices = page_indices
+    _, (receiver,) = _make_gen_ranks(1, manager=manager)
+    receiver._mapping = SimpleNamespace(cp_size=4, has_cp_helix=lambda: True)
+
+    def view(size):
+        return PoolView(
+            pool_idx=0, buffer_entries=np.array([(0, 0, size)], dtype=BUFFER_ENTRY_DTYPE)
+        )
+
+    receiver._page_table = SimpleNamespace(
+        layer_groups=[
+            AttentionLayerGroup(pool_group_idx=0, pool_views=[view(100)]),
+            AttentionLayerGroup(
+                pool_group_idx=1,
+                local_layers=[LocalLayer(local_layer_id=0, global_layer_id=1)],
+                pool_views=[view(10)],
+                kv_head_num_per_rank=4,
+                total_kv_head_num=16,
+                cp_as_tp=True,
+                draft_window_size=2048,
+            ),
+        ]
+    )
+    fetches = SimpleNamespace(fetch=Mock(), session=_RecvSession())
+    receiver._open_peer_source = lambda req: fetches
+    req = _gen_request(7)
+    req.is_generation_only_request = True
+    req.prompt_len = 65
+    req.total_input_len_cp = 257
+    receiver.request_and_receive_async(req)
+
+    # Rank 0 holds two of five target pages and all retained positions for its draft heads.
+    draft_bytes = 10 * sum(page >= 0 for page in expected)
+    fetches.fetch.assert_called_once()
+    (extent,) = fetches.fetch.call_args.args
+    target, draft = extent.local.block_ids_per_layer_groups
+    np.testing.assert_array_equal(target, [0, 1])
+    np.testing.assert_array_equal(draft, expected)
+    assert fetches.fetch.call_args.kwargs["expected_write_bytes"] == 2 * 100 + draft_bytes
+    assert req.py_kv_cache_xfer_bytes == 5 * 100 + 4 * draft_bytes
+
+
+@pytest.mark.parametrize("dkv", [False, True], ids=["ulysses", "dkv-cached-prefix"])
+def test_receive_verifies_uncached_pages_and_reports_transfer_bytes(dkv: bool) -> None:
+    manager = Mock(spec=KVCacheManagerV2, tokens_per_block=64, enable_block_reuse=True, dkv=None)
+    if dkv:
+        manager.dkv = SimpleNamespace(size=2, rank=1, tokens_per_block=64, life_cycles=(0,))
+    manager.kv_cache_map = {
+        7: SimpleNamespace(
+            is_active=True,
+            num_blocks=4,
+            num_committed_tokens=128,
+            reuse_status=[SimpleNamespace(complete=True, endpoint=128)],
+            get_base_page_indices=lambda group: [4, 5, 6, 7],
+        )
+    }
+    _, (receiver,) = _make_gen_ranks(1, manager=manager)
+    if not dkv:
+        receiver._mapping = Mapping(world_size=2, cp_size=2, cp_config={"cp_type": "ULYSSES"})
+        receiver._dist.allgather = Mock()
+        receiver._init_sync_policy()
+    view = PoolView(pool_idx=0, buffer_entries=np.array([(0, 0, 100)], dtype=BUFFER_ENTRY_DTYPE))
+    receiver._page_table = SimpleNamespace(
+        layer_groups=[AttentionLayerGroup(pool_group_idx=0, pool_views=[view])]
+    )
+    fetches = SimpleNamespace(fetch=Mock(), session=_RecvSession())
+    receiver._open_peer_source = lambda req: fetches
+    req = _gen_request(7)
+    req.is_generation_only_request = True
+    req.prompt_len = 256
+    receiver.request_and_receive_async(req)
+
+    (extent,) = fetches.fetch.call_args.args
+    (pages,) = extent.local.block_ids_per_layer_groups
+    np.testing.assert_array_equal(pages, [-1, -1, -1, 5] if dkv else [-1, -1, 6, 7])
+    assert fetches.fetch.call_args.kwargs["expected_write_bytes"] == (100 if dkv else 200)
+    assert req.py_kv_cache_xfer_bytes == (100 if dkv else 400)
 
 
 def test_gen_idle_skip_session_on_one_rank_keeps_every_rank_polling() -> None:
@@ -1836,6 +1969,7 @@ def test_sync_receive_timeout_keeps_destination_until_silent_writer_reports(
         params=DisaggregatedParams(disagg_request_id=rid),
         receiver=receiver,
         timeout_s=0.01,
+        prompt_embeds_digest=None,
     )
 
     def publish(task: KVRecvTask) -> None:

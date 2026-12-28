@@ -11,6 +11,7 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_gated_residual import (  # noqa: E501
     gate_ratio,
 )
@@ -19,6 +20,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_first_
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import certifying, validating  # noqa: E402,F401 — path above; fixture by name
 
 assert torch.cuda.is_available(), "qwen4_exp_hc_first_rescale_tc requires a CUDA device"
@@ -33,6 +35,30 @@ FIRST_ROWS = 384
 # This checkpoint's grouped-norm weight statistics (layer-0 hyper-connection norm).
 GAMMA_RMS = 0.477
 GAMMA_ABSMAX = 6.625
+
+#: The Qwen4 ModelCores' trunk and stack-final mixers from 3072 rows up: 4 streams of 2048,
+#: rank 256 over the same 384-row padded first weight, at every layout (the residual is whole
+#: on every rank).
+_QWEN4_CELLS = tuple(
+    Cell(
+        why=f"Qwen4 {rows} rows, {why}: 4 x 2048, rank 256, every layout",
+        spec=dict(rows=rows, hidden=2048, rank=256, inject=inject),
+    )
+    for rows, inject, why in (
+        (3072, True, "the smallest step"),
+        (32768, True, "a 32768-row prefill step"),
+        (4096, False, "stack-final mixer, the smallest step"),
+        (32768, False, "stack-final mixer, a 32768-row prefill step"),
+    )
+)
+
+#: The shapes each ModelCore calls this entry with beyond its own cells, by ModelCore directory.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": _QWEN4_CELLS,
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default": _QWEN4_CELLS,
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
 
 
 def _compare(out, ref) -> None:
@@ -52,23 +78,24 @@ def _compare(out, ref) -> None:
 def _build(
     spec, seed
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int, bool]:
-    rows, width, dtype = spec["rows"], HC_COUNT * HIDDEN, torch.bfloat16
+    rows, width, dtype = spec["rows"], HC_COUNT * spec.get("hidden", HIDDEN), torch.bfloat16
+    rank = spec.get("rank", RANK)
     g = torch.Generator(device=DEV).manual_seed(seed)
     hc_out = (torch.randn(rows, width, generator=g, device=DEV) * 3.0).to(dtype)
-    x = hc_out.double().unflatten(-1, (HC_COUNT, HIDDEN))
+    x = hc_out.double().unflatten(-1, (HC_COUNT, width // HC_COUNT))
     rstd = torch.rsqrt(x.pow(2).mean(-1) + EPS).float().contiguous()
     gamma = torch.randn(width, generator=g, device=DEV) * GAMMA_RMS
     gamma[0], gamma[width // 2] = GAMMA_ABSMAX, -GAMMA_ABSMAX
     # `[down; block_inject; 0]`, logits up to about +-60 (this checkpoint's reach |67|).
     first = torch.zeros(FIRST_ROWS, width, device=DEV)
-    first[: RANK + HC_COUNT] = torch.randn(RANK + HC_COUNT, width, generator=g, device=DEV) * 0.15
+    first[: rank + HC_COUNT] = torch.randn(rank + HC_COUNT, width, generator=g, device=DEV) * 0.15
     return (
         hc_out,
         rstd,
         gamma.to(dtype),
         first.to(dtype).t(),
         HC_COUNT,
-        RANK,
+        rank,
         bool(spec.get("inject", True)),
     )
 
@@ -77,12 +104,12 @@ def _seed(cell) -> int:
     return zlib.crc32(cell.why.encode()) % (2**31)
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:44] for c in CELLS])
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by name
     certifying(op)
     args = _build(cell.spec, seed=_seed(cell))
     low, inject = op(*args)
-    assert low.shape == (cell.spec["rows"], RANK)
+    assert low.shape == (cell.spec["rows"], cell.spec.get("rank", RANK))
     assert (inject is None) == (not args[6])
     _compare((low, inject), op.reference(*args))
 
