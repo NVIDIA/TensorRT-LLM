@@ -247,6 +247,10 @@ _COMPONENT_ONLY_FAMILIES: set[str] = set()
 # Routed targets waived from having accuracy tests, as ``<family>/<target>``, with why no accuracy
 # test can run them. An entry is invalid once its target gains accuracy tests or is no longer routed.
 _WAIVED_ACCURACY_TARGETS: dict[str, str] = {
+    "ergo/ergo_mxfp4__sm_103__dep32": (
+        "a disaggregated DEP32 generation server on eight GB300 trays behind a context server, "
+        "which no CI stage or QA launcher starts"
+    ),
     "minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep4ctx": (
         "the disaggregated context server of an attention-DP deployment on four GB300 GPUs with EP4 MegaMoE "
         "experts and an NVFP4 index-K cache, which no CI stage or QA launcher starts"

@@ -6,12 +6,13 @@
 //
 // Generated from DeepGEMM's installed sm100_fp8_fp4_mega_moe.cuh (sha256 203549d3d152, the pinned DeepGEMM commit with
 // 3rdparty/patches applied); regenerate it when that header changes.
-// DEP16 decode variant of DeepGEMM's sm100_fp8_fp4_mega_moe_impl: with kNumSharedExperts == 1 the launch also runs this
-// rank's 4096-wide half of the paired BF16 shared expert over both ranks' gathered rows (2 x num_tokens) as tasks of
-// its scheduler: up projection tiles (BF16 rounding, then relu(x)^2 in FP32, rounded once) first, down projection tiles
-// interleaved with the routed tasks. Both write BF16 rows to the caller's buffers through TMA; the routed tasks, the
-// combine and the routed output are unchanged. With kPairReturn the down projection instead stores this rank's rows
-// into its pair partials and the partner's rows into the partner's, before the readiness signal the combine acquires.
+// DEP16 and DEP32 decode variant of DeepGEMM's sm100_fp8_fp4_mega_moe_impl: with kNumSharedExperts == 1 the launch
+// also runs this rank's 4096-wide half of the paired BF16 shared expert over both ranks' gathered rows (2 x num_tokens)
+// as tasks of its scheduler: up projection tiles (BF16 rounding, then relu(x)^2 in FP32, rounded once) first, down
+// projection tiles interleaved with the routed tasks. Both write BF16 rows to the caller's buffers through TMA; the
+// routed tasks, the combine and the routed output are unchanged. With kPairReturn the down projection instead stores
+// this rank's rows into its pair partials and the partner's rows into the partner's, before the readiness signal the
+// combine acquires.
 #pragma once
 
 #include <deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh>
@@ -166,7 +167,8 @@ CUTLASS_GLOBAL __launch_bounds__(kNumThreads, 1) void sm100_fp8_fp4_decode_mega_
     DG_STATIC_ASSERT(not kHasShared or (kBf16Shared and kNumSharedExperts == 1),
         "The decode kernel's shared expert is one BF16 half of the pair");
 
-    constexpr bool kCountReady = kRelu2 and kTrtllmWeights and kNumRanks == 16;
+    // The readiness counter takes one signal per peer; the cooperative decode workers run 16 or 32 ranks.
+    constexpr bool kCountReady = kRelu2 and kTrtllmWeights and (kNumRanks == 16 or kNumRanks == 32);
     // `pair_partials` [2 x num_tokens, kHidden] BF16 sits at the same offset of every rank's symmetric buffer.
     DG_STATIC_ASSERT(not kPairReturn or (kBf16Shared and kCountReady), "The pair return needs the paired shared half");
 

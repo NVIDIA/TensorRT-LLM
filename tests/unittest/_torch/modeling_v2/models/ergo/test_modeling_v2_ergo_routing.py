@@ -207,6 +207,8 @@ def test_a_refusal_states_only_the_requirements_not_met(monkeypatch):
         (dict(world_size=4, tp_size=4, moe_ep_size=2, moe_tp_size=2), "moe_tp=2 moe_ep=2"),
         (dict(world_size=4, tp_size=4, moe_ep_size=1, moe_tp_size=4), "moe_tp=4 moe_ep=1"),
         (dict(world_size=4, tp_size=2, pp_size=2, moe_ep_size=2, moe_tp_size=1), "pp=2"),
+        # Thirty-two ranks serve only as a paged attention-DP generation worker.
+        (dict(_DEP16, world_size=32, tp_size=32, moe_ep_size=32), r"\b32 ranks on 8 node"),
     ],
     ids=[
         "world2",
@@ -215,6 +217,7 @@ def test_a_refusal_states_only_the_requirements_not_met(monkeypatch):
         "moe-tp2",
         "moe-tp4",
         "pipeline-parallel",
+        "aggregate-dep32",
     ],
 )
 def test_another_layout_does_not_match(monkeypatch, mapping_kwargs, missed):

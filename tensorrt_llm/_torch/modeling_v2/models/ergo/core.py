@@ -378,12 +378,13 @@ def prepare_expert_exchange(
     config = core.model_config
     mapping = config.mapping
     comm = MnnvlMemory.get_comm(mapping)
-    verify = mapping.moe_ep_size == 16
+    # The DEP16 and DEP32 generation workers verify through the sentinel protocol; DEP8 prefills.
+    verify = mapping.moe_ep_size in (16, 32)
     supported = (
         enabled
         and config.use_cuda_graph == verify
         and platform.machine().lower() == "aarch64"
-        and comm.Get_size() == mapping.moe_ep_size in (8, 16)
+        and comm.Get_size() == mapping.moe_ep_size in (8, 16, 32)
         and comm.Get_rank() == mapping.moe_ep_rank == mapping.tp_rank == mapping.rank
         and config.moe_tactic is None
         and not config.use_low_precision_moe_combine
@@ -2186,7 +2187,7 @@ class PagedModel(ErgoModel):
             self.spec_worker.enable_paged_verification()
             mapping = model_config.mapping
             if (mapping.tp_size == 8 and not mapping.enable_attention_dp) or (
-                mapping.tp_size == 16 and mapping.enable_attention_dp
+                mapping.tp_size in (16, 32) and mapping.enable_attention_dp
             ):
                 self.spec_worker.enable_ergo_kv(self.draft_model)
 

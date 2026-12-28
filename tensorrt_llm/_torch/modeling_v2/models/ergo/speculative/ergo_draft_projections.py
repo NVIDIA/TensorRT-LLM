@@ -204,6 +204,7 @@ def prepare_draft_mlp(draft: GQADSparkForCausalLM, mapping: Mapping) -> DraftMLP
     from ..ops.comm.ergo_shard_exchange import (
         MLP_CHANNELS,
         MLP_REQUESTS,
+        WORLDS,
         create_exchange,
         ergo_shard_exchange,
     )
@@ -231,7 +232,8 @@ def prepare_draft_mlp(draft: GQADSparkForCausalLM, mapping: Mapping) -> DraftMLP
         not mpi_disabled()
         and not os.environ.get("TRTLLM_FORCE_COMM_METHOD")
         and mapping.gpus_per_node == 4
-        and mapping.world_size == mapping.tp_size == 16
+        # The split is tray-local: DEP16 and DEP32 workers run the same four-rank groups.
+        and mapping.world_size == mapping.tp_size in WORLDS
         and mapping.enable_attention_dp
         and draft.shift_label
         and draft.block_size == _BLOCK

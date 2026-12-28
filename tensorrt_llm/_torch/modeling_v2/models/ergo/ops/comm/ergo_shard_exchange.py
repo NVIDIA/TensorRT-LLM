@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Move DEP16 rows and vocabulary shards between the ranks of a group through peer memory.
+"""Move DEP16 or DEP32 rows and vocabulary shards between the ranks of a group through peer memory.
 
 Each member writes its blocks straight into their place in every member's buffer, then waits for
 one flag per writing program of every member. The flags carry a call epoch per channel, so no
@@ -24,15 +24,14 @@ from ...comm_timeout import CommTimeout
 if TYPE_CHECKING:
     from tensorrt_llm.mapping import Mapping
 
-RANKS = 16
+# The attention-DP worlds of the DEP16 and DEP32 generation workers.
+WORLDS = (16, 32)
 HIDDEN = 8192
 VOCAB = 262144
-# Requests per rank of the logits head on all 16 ranks and on one tray, and of the draft MLP.
+# Requests per rank of the logits head on all ranks and on one tray, and of the draft MLP.
 WORLD_REQUESTS = 4
 HEAD_REQUESTS = 12
 MLP_REQUESTS = 16
-# The largest gathered head input: 16 ranks of four requests or one tray of twelve.
-_GATHERED = max(RANKS * WORLD_REQUESTS, 4 * HEAD_REQUESTS)
 MAX_PROGRAMS = 32
 TILE = 2048
 _TIMEOUT = CommTimeout("ErgoShardExchange", 20)
@@ -53,28 +52,36 @@ class _Channel:
     layout: Literal["gather", "columns", "blocks"]
 
 
-# Each channel has a call epoch and flags of its own.
-CHANNELS = {
-    "head9_rows": _Channel(_GATHERED * 9 * HIDDEN * 2, torch.bfloat16, HIDDEN, "gather"),
-    "head9_cols": _Channel(HEAD_REQUESTS * 9 * VOCAB * 4, torch.float32, VOCAB, "columns"),
-    "head8_rows": _Channel(_GATHERED * 8 * HIDDEN * 2, torch.bfloat16, HIDDEN, "gather"),
-    "head8_cols": _Channel(HEAD_REQUESTS * 8 * VOCAB * 4, torch.float32, VOCAB, "columns"),
-    "mlp_rows": _Channel(4 * MLP_REQUESTS * 8 * HIDDEN * 2, torch.bfloat16, HIDDEN, "gather"),
-    "mlp_parts": _Channel(4 * MLP_REQUESTS * 8 * HIDDEN * 2, torch.bfloat16, HIDDEN, "blocks"),
-}
-_NAMES = tuple(CHANNELS)
+def channels(world: int) -> dict[str, _Channel]:
+    """The channels of a ``world``-rank worker. Each has a call epoch and flags of its own."""
+    # The largest gathered head input: every rank's four requests or one tray's twelve.
+    gathered = max(world * WORLD_REQUESTS, 4 * HEAD_REQUESTS)
+    return {
+        "head9_rows": _Channel(gathered * 9 * HIDDEN * 2, torch.bfloat16, HIDDEN, "gather"),
+        "head9_cols": _Channel(HEAD_REQUESTS * 9 * VOCAB * 4, torch.float32, VOCAB, "columns"),
+        "head8_rows": _Channel(gathered * 8 * HIDDEN * 2, torch.bfloat16, HIDDEN, "gather"),
+        "head8_cols": _Channel(HEAD_REQUESTS * 8 * VOCAB * 4, torch.float32, VOCAB, "columns"),
+        "mlp_rows": _Channel(4 * MLP_REQUESTS * 8 * HIDDEN * 2, torch.bfloat16, HIDDEN, "gather"),
+        "mlp_parts": _Channel(4 * MLP_REQUESTS * 8 * HIDDEN * 2, torch.bfloat16, HIDDEN, "blocks"),
+    }
+
+
+_NAMES = tuple(channels(WORLDS[0]))
 # The channels of the logits head: target (9 rows per request) and draft (8) projections.
 HEAD_CHANNELS = ("head9_rows", "head9_cols", "head8_rows", "head8_cols")
 # The channels of the tray-split draft MLP: its input rows and partial sums.
 MLP_CHANNELS = ("mlp_rows", "mlp_parts")
-# Flags of every channel, so that a channel's flags do not depend on the channels a buffer holds.
-_FLAG_BYTES = len(CHANNELS) * RANKS * MAX_PROGRAMS * 4
 
 
-def _layout(channels: Sequence[str]) -> tuple[dict[str, int], int]:
-    """Byte offset of the flags and of each region of ``channels`` in a rank's buffer, and the total."""
-    sizes = {"flags": _FLAG_BYTES}
-    sizes.update({name: spec.nbytes for name, spec in CHANNELS.items() if name in channels})
+def _flag_bytes(world: int) -> int:
+    """Flags of every channel, so that a channel's flags do not depend on the channels a buffer holds."""
+    return len(_NAMES) * world * MAX_PROGRAMS * 4
+
+
+def _layout(world: int, names: Sequence[str]) -> tuple[dict[str, int], int]:
+    """Byte offset of the flags and of each region of ``names`` in a rank's buffer, and the total."""
+    sizes = {"flags": _flag_bytes(world)}
+    sizes.update({name: spec.nbytes for name, spec in channels(world).items() if name in names})
     offsets, total = {}, 0
     for name, size in sizes.items():
         offsets[name] = total
@@ -82,9 +89,9 @@ def _layout(channels: Sequence[str]) -> tuple[dict[str, int], int]:
     return offsets, total
 
 
-def buffer_bytes(channels: Sequence[str] = _NAMES) -> int:
-    """Bytes of each rank's zero-filled peer buffer for ``channels``."""
-    return _layout(channels)[1]
+def buffer_bytes(world: int, names: Sequence[str] = _NAMES) -> int:
+    """Bytes of each rank's zero-filled peer buffer for the channels ``names`` of a ``world``-rank worker."""
+    return _layout(world, names)[1]
 
 
 def _programs(group: int, layout: str) -> int:
@@ -185,9 +192,10 @@ def _wait_kernel(
 
 
 class ShardExchange:
-    """One rank's peer buffer, call epochs and views of ``channels`` for :data:`ergo_shard_exchange`.
+    """One rank's peer buffer, call epochs and views of the channels ``names`` for
+    :data:`ergo_shard_exchange`.
 
-    ``peers`` holds every rank's zero-filled buffer address (``buffer_bytes(channels)`` each).
+    ``peers`` holds every rank's zero-filled buffer address (``buffer_bytes(len(peers), names)`` each).
     """
 
     def __init__(
@@ -196,33 +204,35 @@ class ShardExchange:
         peers: list[int],
         device: torch.device,
         keepalive: object,
-        channels: Sequence[str] = _NAMES,
+        names: Sequence[str] = _NAMES,
     ) -> None:
         from tensorrt_llm._dlpack_utils import pack_strided_memory
 
         self.rank = rank
+        self.world = len(peers)
         self.device = device
         self.timeout = _TIMEOUT
         self._keepalive = keepalive
-        self.offsets, nbytes = _layout(channels)
+        self.channels = channels(self.world)
+        self.offsets, nbytes = _layout(self.world, names)
         self.peers = torch.tensor(peers, dtype=torch.int64, device=device)
         # One call epoch per channel, each in its own 16-byte row.
-        self.ctl = torch.zeros((len(CHANNELS), 4), dtype=torch.int32, device=device)
+        self.ctl = torch.zeros((len(_NAMES), 4), dtype=torch.int32, device=device)
         local = pack_strided_memory(peers[rank], nbytes, nbytes, 1, torch.uint8, device.index)[0]
-        self.flags = local[:_FLAG_BYTES].view(torch.int32)
+        self.flags = local[: _flag_bytes(self.world)].view(torch.int32)
         self.views = {
-            name: local[self.offsets[name] : self.offsets[name] + CHANNELS[name].nbytes]
-            .view(CHANNELS[name].dtype)
-            .view(-1, CHANNELS[name].width)
-            for name in self.offsets
-            if name in CHANNELS
+            name: local[self.offsets[name] : self.offsets[name] + spec.nbytes]
+            .view(spec.dtype)
+            .view(-1, spec.width)
+            for name, spec in self.channels.items()
+            if name in self.offsets
         }
 
     def compile(self) -> None:
         """Load the launches of both group sizes before any rank can wait on a peer."""
         src = torch.zeros(TILE, dtype=torch.int64, device=self.device)
         epoch = self.ctl[0, 0]
-        for group in (4, RANKS):
+        for group in (4, self.world):
             for layout in ("gather", "columns"):
                 p = _programs(group, layout)
                 args = (src, self.peers, epoch, 1024, 2, 2048, 0, 1024, 1024, 0, 0, 0)
@@ -243,9 +253,9 @@ class ShardExchange:
                 )._init_handles()
 
 
-def create_exchange(mapping: Mapping, channels: Sequence[str]) -> ShardExchange | None:
-    """The exchange of ``channels`` for a 16-rank DEP16 worker on one NVLink fabric, or None on
-    every rank. Collective: every rank allocates, compiles and votes."""
+def create_exchange(mapping: Mapping, names: Sequence[str]) -> ShardExchange | None:
+    """The exchange of the channels ``names`` for a DEP16 or DEP32 worker on one NVLink fabric, or
+    None on every rank. Collective: every rank allocates, compiles and votes."""
     from tensorrt_llm._torch.distributed.ll_exchange import _PeerBuffers
     from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory, TpMnnvlMemory
     from tensorrt_llm.logger import logger
@@ -253,24 +263,26 @@ def create_exchange(mapping: Mapping, channels: Sequence[str]) -> ShardExchange 
     from ...speculative.filtered_markov import _COMPILE_ERRORS
 
     supported = (
-        mapping.world_size == mapping.tp_size == RANKS
+        mapping.world_size == mapping.tp_size in WORLDS
         and mapping.gpus_per_node == 4
         and MnnvlMemory.supports_mnnvl()
     )
     if not all(MnnvlMemory.get_comm(mapping).allgather(supported)):
         return None
     comm = TpMnnvlMemory.get_comm(mapping)
-    buffers = _PeerBuffers.create_mnnvl(mapping, buffer_bytes(channels), 0, comm)
+    buffers = _PeerBuffers.create_mnnvl(mapping, buffer_bytes(mapping.world_size, names), 0, comm)
     if buffers is None:
         return None
     exchange = None
     try:
         _TIMEOUT.register()
         device = torch.device("cuda", torch.cuda.current_device())
-        exchange = ShardExchange(mapping.tp_rank, buffers.peer_ptrs, device, buffers, channels)
+        exchange = ShardExchange(mapping.tp_rank, buffers.peer_ptrs, device, buffers, names)
         exchange.compile()
     except _COMPILE_ERRORS as exc:
-        logger.warning(f"Cannot prepare the DEP16 shard exchange on rank {mapping.tp_rank}: {exc}")
+        logger.warning(
+            f"Cannot prepare the attention-DP shard exchange on rank {mapping.tp_rank}: {exc}"
+        )
         exchange = None
     if not all(comm.allgather(exchange is not None)):
         return None
@@ -294,7 +306,7 @@ def _send(
     """Push this rank's blocks to every member, then wait for every member's blocks."""
     index = _NAMES.index(channel)
     epoch = exchange.ctl[index, 0]
-    flag = index * RANKS * MAX_PROGRAMS
+    flag = index * exchange.world * MAX_PROGRAMS
     _push_kernel[(programs, group)](
         src,
         exchange.peers,
@@ -331,26 +343,63 @@ class ErgoShardExchange(OpWrapper):
     this rank's view of every member's blocks once all of them arrived."""
 
     ARCHS = frozenset({Arch.SM_103})
+    # `world` is the worker's rank count: the flags of every rank's buffer follow it.
     CELLS: tuple[Cell, ...] = (
         Cell(
             why="target logits head of 1 to 4 requests per rank on all 16 ranks",
-            spec=dict(channels=("head9_rows", "head9_cols"), width=9, group=RANKS, requests=(1, 4)),
+            spec=dict(
+                channels=("head9_rows", "head9_cols"), width=9, group=16, requests=(1, 4), world=16
+            ),
         ),
         Cell(
             why="target logits head of 5 to 12 requests per rank on one tray",
-            spec=dict(channels=("head9_rows", "head9_cols"), width=9, group=4, requests=(5, 12)),
+            spec=dict(
+                channels=("head9_rows", "head9_cols"), width=9, group=4, requests=(5, 12), world=16
+            ),
         ),
         Cell(
             why="draft logits head of 1 to 4 requests per rank on all 16 ranks",
-            spec=dict(channels=("head8_rows", "head8_cols"), width=8, group=RANKS, requests=(1, 4)),
+            spec=dict(
+                channels=("head8_rows", "head8_cols"), width=8, group=16, requests=(1, 4), world=16
+            ),
         ),
         Cell(
             why="draft logits head of 5 to 12 requests per rank on one tray",
-            spec=dict(channels=("head8_rows", "head8_cols"), width=8, group=4, requests=(5, 12)),
+            spec=dict(
+                channels=("head8_rows", "head8_cols"), width=8, group=4, requests=(5, 12), world=16
+            ),
         ),
         Cell(
             why="tray-split draft MLP of 1 to 16 requests per rank",
-            spec=dict(channels=("mlp_rows", "mlp_parts"), width=8, group=4, requests=(1, 11, 16)),
+            spec=dict(
+                channels=("mlp_rows", "mlp_parts"), width=8, group=4, requests=(1, 11, 16), world=16
+            ),
+        ),
+        Cell(
+            why="target logits head of 1 to 4 requests per rank on all 32 ranks of a DEP32 worker",
+            spec=dict(
+                channels=("head9_rows", "head9_cols"), width=9, group=32, requests=(1, 4), world=32
+            ),
+        ),
+        Cell(
+            why="draft logits head of 1 to 4 requests per rank on all 32 ranks of a DEP32 worker",
+            spec=dict(
+                channels=("head8_rows", "head8_cols"), width=8, group=32, requests=(1, 4), world=32
+            ),
+        ),
+        Cell(
+            why="target logits head of 5 to 12 requests per rank on the eight trays of a DEP32 "
+            "worker, whose ranks 16 to 31 write flags past a DEP16 buffer's",
+            spec=dict(
+                channels=("head9_rows", "head9_cols"), width=9, group=4, requests=(5, 12), world=32
+            ),
+        ),
+        Cell(
+            why="tray-split draft MLP of 1 to 16 requests per rank on the eight trays of a DEP32 "
+            "worker",
+            spec=dict(
+                channels=("mlp_rows", "mlp_parts"), width=8, group=4, requests=(1, 16), world=32
+            ),
         ),
     )
 
@@ -359,13 +408,13 @@ class ErgoShardExchange(OpWrapper):
     view lives in this rank's buffer until the channel's next call. A member can write a peer's
     region for a call only after it received that peer's data of the call before: each rows call
     is followed by its columns or blocks call, or on a tray-verified step by the tray chain's
-    exchanges, and a collective of all 16 ranks separates head calls of different groups.
+    exchanges, and a collective of all ranks separates head calls of different groups.
     """
 
     def __call__(
         self, exchange: ShardExchange, channel: str, src: torch.Tensor, first: int, group: int
     ) -> torch.Tensor:
-        layout = CHANNELS[channel].layout
+        layout = exchange.channels[channel].layout
         if layout == "columns":
             n = src.shape[0] // group
             shard = src.shape[1] // 2
@@ -412,7 +461,7 @@ class ErgoShardExchange(OpWrapper):
     ) -> torch.Tensor:
         """`src` holds the inputs of the group in member order. The result is what NCCL gives this
         rank: the all-gather, the all-to-all with the column transpose, or the all-to-all."""
-        layout = CHANNELS[channel].layout
+        layout = exchange.channels[channel].layout
         if layout == "gather":
             return torch.cat(tuple(src))
         member = exchange.rank - first
@@ -423,9 +472,9 @@ class ErgoShardExchange(OpWrapper):
     def is_valid(
         self, exchange: ShardExchange, channel: str, src: torch.Tensor, first: int, group: int
     ) -> None:
-        spec = CHANNELS[channel]
+        spec = exchange.channels[channel]
         # A smaller group needs more programs per destination than a writer has flags.
-        assert group in (4, 8, RANKS)
+        assert group in (4, 8, exchange.world)
         assert first % group == 0 and first <= exchange.rank < first + group
         assert src.ndim == 2 and src.dtype == spec.dtype
         if spec.layout == "gather":

@@ -167,7 +167,9 @@ class FilteredMarkovSampler:
             and not mapping.enable_attention_dp
             and mapping.tp_group_shares_requests
         )
-        if mapping.world_size != mapping.tp_size or not (tp8 or mapping.tp_size == _TP):
+        # DEP32 ranks sample their own requests with the replicated projection, as DEP16's do.
+        dep32 = mapping.tp_size == 32 and mapping.enable_attention_dp
+        if mapping.world_size != mapping.tp_size or not (tp8 or dep32 or mapping.tp_size == _TP):
             return None
         replicated = tp8 or mapping.enable_attention_dp
         comm = TpMnnvlMemory.get_comm(mapping)

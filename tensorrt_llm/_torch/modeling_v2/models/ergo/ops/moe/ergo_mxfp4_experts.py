@@ -1098,7 +1098,8 @@ class ErgoMxfp4Experts(OpWrapper):
             if exchange_rows is None:
                 assert (
                     dep16_verify
-                    and exchange.ep_size == 16
+                    and exchange.ep_size in (16, 32)
+                    and exchange.ep_size * local_num_experts == num_experts
                     and exchange.max_num_tokens_per_rank >= tokens
                     and exchange.sentinel_max_tokens >= tokens
                 )
@@ -1115,11 +1116,11 @@ class ErgoMxfp4Experts(OpWrapper):
             assert exchange.ep_rank * local_num_experts == local_expert_offset
         if dep16_verify and not isinstance(exchange, DecodeExperts):
             assert decode_plan is not None and not decode_plan.prefill
-            assert local_num_experts == 16 and num_experts == 256 and append is None
+            assert local_num_experts in (16, 8) and num_experts == 256 and append is None
+            # A verification block holds nine rows of every DP rank: DEP16's or DEP32's.
+            block = 9 * (num_experts // local_num_experts)
             rows = tokens if exchange is None else tokens * exchange.ep_size
-            assert rows in range(
-                _DEP16_BLOCK_ROWS, DEP16_MAX_VERIFY_BATCH * _DEP16_BLOCK_ROWS + 1, _DEP16_BLOCK_ROWS
-            )
+            assert rows in range(block, DEP16_MAX_VERIFY_BATCH * block + 1, block)
         if append_stream is not None:
             assert append is not None and append.device == append_stream.device == x.device
         if decode_plan is not None:

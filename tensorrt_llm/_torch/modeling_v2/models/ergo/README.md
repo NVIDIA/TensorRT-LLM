@@ -41,7 +41,7 @@ ergo/
 ├── paged_attention.py         # E4M3 global pages and BF16 attention
 ├── prefill_attention.py       # attention bindings for breakable prefill
 ├── placement.py               # expert replica assignments
-├── dp_generation.py           # the attention-DP generation worker of DEP16
+├── dp_generation.py           # the attention-DP generation worker of DEP16 and DEP32
 ├── comm_timeout.py            # communication timeouts for warmup and serving
 ├── speculative/               # ErgoDSparkWorker, draft projections, sampling and verification
 ├── kernels/                   # kernels and launch plans
@@ -51,7 +51,8 @@ ergo/
 ├── ergo_mxfp4__sm_103__tep8/  # two-tray attention TP8 with EP8
 ├── ergo_mxfp4__sm_103__tep16/ # four-tray attention TP16 with EP16
 ├── ergo_mxfp4__sm_103__dep8/  # two-tray attention DP8 with EP8
-└── ergo_mxfp4__sm_103__dep16/ # four-tray attention DP16 with EP16
+├── ergo_mxfp4__sm_103__dep16/ # four-tray attention DP16 with EP16
+└── ergo_mxfp4__sm_103__dep32/ # eight-tray attention DP32 generation worker with EP32
 ```
 
 `ErgoConfig` (`tensorrt_llm/_torch/configs/ergo.py`) derives `layer_types` and
@@ -61,7 +62,7 @@ keep 512 tokens on the local layers.
 ## ModelCores and deployments
 
 The router selects a ModelCore from the GPU layout and KV policy.
-Each directory contains its own `modeling.py`. All five ModelCores use
+Each directory contains its own `modeling.py`. All six ModelCores use
 the MXFP4 checkpoint and expert parallelism across every rank.
 Each GB300 tray contains four GPUs. Attention TP across trays requires one NVLink domain.
 
@@ -73,11 +74,14 @@ Each GB300 tray contains four GPUs. Attention TP across trays requires one NVLin
 | `tep16` | Four GB300 trays, aggregate DSpark or a single-request generation worker with mixed KV | TP16 | 4 / 1 replicated per rank pair | 16 |
 | `dep8` | Two GB300 trays | DP8 | 64 / 8 | 32 |
 | `dep16` | Four GB300 trays | DP16 | 64 / 8 | 16 |
+| `dep32` | Eight GB300 trays, a mixed-KV generation worker | DP32 | 64 / 8 | 8 |
 
 The `tep8` ModelCore serves aggregate deployments and the mixed-KV TP8 generation worker.
 The `tep16` ModelCore serves aggregate DSpark and the single-request mixed-KV TP16 generation worker.
 The `dep8` and `dep16` ModelCores serve aggregate deployments and the mixed-KV
 context and generation workers, respectively. The TP4 context worker uses `default`.
+The `dep32` ModelCore serves only the mixed-KV generation worker. It runs the DP16 generation
+worker's paths over eight trays (`dp_generation.py`), with eight routed experts per rank.
 
 Set the expert parallelism to the rank count: `trtllm-serve --tp_size N --ep_size N`, or
 `tensor_parallel_size` and `moe_expert_parallel_size` in the LLM API. Add
@@ -165,6 +169,7 @@ and fixed native V2 pools with 32-token pages. Use standalone DSpark with
 | Generation | TP16 | 16 | 4 | Disabled | 1 |
 | Context | DP8 | 8 | 2 | Disabled | 32 |
 | Generation | DP16 | 16 | 4 | Disabled | 16 |
+| Generation | DP32 | 32 | 8 | Disabled | 16 |
 
 The TP16 generation worker runs the [single-request TP16](#single-request-tp16) decode paths.
 Ranks `2r` and `2r + 1` each receive KV head `r` of the target and drafter layers.
@@ -204,7 +209,7 @@ For separate Dynamo workers, set `TRTLLM_DISAGG_ROLE` to `context` or
 `generation` and apply the same KV settings to all ranks of each worker.
 
 **Attention DP.** Set `enable_attention_dp: true` and
-`prefill_cuda_graph_backend: disabled` on both DP8 context and DP16 generation
+`prefill_cuda_graph_backend: disabled` on DP8 context and DP16 or DP32 generation
 workers. Each rank holds all eight KV heads for its requests.
 Size the host cache per rank.
 
@@ -450,6 +455,11 @@ steps and use no additional memory. Cooperative steps compute the same
 results bit for bit. Steps of up to five requests can round differently,
 because each owner rank sums the BF16 partial results of other routes.
 Routing declines DP16 deployments that set `moe_config.load_balancer`.
+
+DP32 generation workers run these DP16 paths over 32 ranks on eight trays: the
+cooperative expert kernel with eight routed experts per rank, the paired shared
+expert, the online placement, the vocabulary shards (all 32 ranks for 1–4 requests
+per rank, one tray for 5–12), the tray-split draft MLP and tray sampling.
 
 The two layouts share a kernel for 512-token sliding attention. TP8 uses
 it for 1–16 requests per rank and DP16 for 2–9. For 1–10 requests, TP8 passes

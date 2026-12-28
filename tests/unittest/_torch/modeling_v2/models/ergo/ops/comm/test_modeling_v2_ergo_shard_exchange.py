@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The DEP16 shard exchange against the layouts of the NCCL path it replaces, bit for bit.
+"""The DEP16 and DEP32 shard exchange against the layouts of the NCCL path it replaces, bit for bit.
 
-Sixteen ranks run on one GPU, each on its own stream with its own buffer; the peer table points
+The world's ranks run on one GPU, each on its own stream with its own buffer; the peer table points
 at the others' buffers.
 """
 
@@ -13,12 +13,12 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.comm.ergo_shard_exchange import (
-    CHANNELS,
     HIDDEN,
-    RANKS,
     VOCAB,
+    WORLDS,
     ShardExchange,
     buffer_bytes,
+    channels,
     ergo_shard_exchange,
 )
 
@@ -32,19 +32,27 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.fixture(scope="module")
-def ranks() -> tuple[list[ShardExchange], list[torch.cuda.Stream]]:
-    device = torch.device("cuda", torch.cuda.current_device())
-    buffers = [torch.zeros(buffer_bytes(), dtype=torch.uint8, device=device) for _ in range(RANKS)]
-    peers = [b.data_ptr() for b in buffers]
-    exchanges = [ShardExchange(r, peers, device, buffers) for r in range(RANKS)]
-    streams = [torch.cuda.Stream(device) for _ in range(RANKS)]
-    torch.cuda.synchronize()
-    return exchanges, streams
+def worlds() -> dict[int, tuple[list[ShardExchange], list[torch.cuda.Stream]]]:
+    """Every world's exchanges and streams, built on first use."""
+    return {}
+
+
+def _ranks(worlds: dict, world: int) -> tuple[list[ShardExchange], list[torch.cuda.Stream]]:
+    if world not in worlds:
+        device = torch.device("cuda", torch.cuda.current_device())
+        size = buffer_bytes(world)
+        buffers = [torch.zeros(size, dtype=torch.uint8, device=device) for _ in range(world)]
+        peers = [b.data_ptr() for b in buffers]
+        exchanges = [ShardExchange(r, peers, device, buffers) for r in range(world)]
+        streams = [torch.cuda.Stream(device) for _ in range(world)]
+        torch.cuda.synchronize()
+        worlds[world] = exchanges, streams
+    return worlds[world]
 
 
 def _input(channel: str, rows: int, group: int, gen: torch.Generator) -> torch.Tensor:
     """One rank's input to a call that carries `rows` rows per rank."""
-    layout = CHANNELS[channel].layout
+    layout = channels(WORLDS[0])[channel].layout
     if layout == "columns":
         # The rank's FP32 projection of the group's rows on its vocabulary shard.
         return torch.randn((group * rows, VOCAB // group), generator=gen, device="cuda")
@@ -76,19 +84,20 @@ def _bits(t: torch.Tensor) -> torch.Tensor:
 @pytest.mark.parametrize("cell", ergo_shard_exchange.CELLS, ids=lambda cell: cell.why)
 def test_shard_exchange(
     cell: Cell,
-    ranks: tuple[list[ShardExchange], list[torch.cuda.Stream]],
+    worlds: dict[int, tuple[list[ShardExchange], list[torch.cuda.Stream]]],
     certifying: Callable[[OpWrapper], None],  # noqa: F811
 ) -> None:
     certifying(ergo_shard_exchange)
-    exchanges = ranks[0]
     spec = cell.spec
-    group = spec["group"]
+    world, group = spec["world"], spec["group"]
+    ranks = _ranks(worlds, world)
+    exchanges = ranks[0]
     gen = torch.Generator(device="cuda").manual_seed(cell.seed_base())
     for requests in spec["requests"]:
         rows = requests * spec["width"]
         for channel in spec["channels"]:
-            src = [_input(channel, rows, group, gen) for _ in range(RANKS)]
-            for first in range(0, RANKS, group):
+            src = [_input(channel, rows, group, gen) for _ in range(world)]
+            for first in range(0, world, group):
                 got = _exchange(ranks, channel, src, first, group)
                 members = src[first : first + group]
                 for r, received in got.items():

@@ -6,7 +6,7 @@ if(NOT BUILD_DEEP_GEMM OR WIN32)
   return()
 endif()
 
-foreach(layout dep8 dep16)
+foreach(layout dep8 dep16 dep32)
   add_modeling_v2_target(
     ergo ergo_mxfp4__sm_103__${layout}
     ARCHS 103a

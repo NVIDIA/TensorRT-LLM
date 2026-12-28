@@ -256,7 +256,7 @@ class PairBuffers(NamedTuple):
 
 
 class DecodeExperts(ContextExperts):
-    """Share the DEP16 expert workspace and the paired shared expert's rows."""
+    """Share the DEP16 expert workspace and the paired shared expert's rows. DEP32 subclasses it."""
 
     ep_size = 16
     max_num_tokens_per_rank = 256

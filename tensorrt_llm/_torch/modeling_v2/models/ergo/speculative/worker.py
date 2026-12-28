@@ -411,7 +411,8 @@ class ErgoDSparkWorker(DSparkWorker):
             if (
                 batch in split.batches
                 and rows is not None
-                and len(rows) == 16
+                and self.mapping is not None
+                and len(rows) == self.mapping.tp_size
                 and all(n == batch * 9 for n in rows)
                 and block_inputs["noise_embedding"].shape == (batch, 8, 8192)
             ):
@@ -427,7 +428,14 @@ class ErgoDSparkWorker(DSparkWorker):
         return (
             self.mapping is not None
             and (
-                (self.mapping.tp_size == 16 and self._tp_sample_mapping is None)
+                (
+                    # The ranks of 16-rank workers and of DEP32 sample their own draft blocks.
+                    (
+                        self.mapping.tp_size == 16
+                        or (self.mapping.tp_size == 32 and self.mapping.enable_attention_dp)
+                    )
+                    and self._tp_sample_mapping is None
+                )
                 or (self.mapping.tp_size == 8 and self._tp_sample_mapping is self.mapping)
             )
             and spec_config is not None
@@ -886,7 +894,7 @@ class ErgoDSparkWorker(DSparkWorker):
             self.mapping is None
             or not (
                 (self.mapping.tp_size == 8 and self._tp_sample_mapping is not None)
-                or (self.mapping.tp_size == 16 and self.mapping.enable_attention_dp)
+                or (self.mapping.tp_size in (16, 32) and self.mapping.enable_attention_dp)
             )
             or spec.max_draft_len != 8
             or not spec.enable_penalty

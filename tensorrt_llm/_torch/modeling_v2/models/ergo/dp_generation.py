@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The attention-DP generation worker of the DEP16 ModelCore: its decode target, decoder and admission."""
+"""The attention-DP generation worker of the DEP16 and DEP32 ModelCores: its decode target, decoder and
+admission."""
 
 from __future__ import annotations
 
@@ -59,6 +60,9 @@ _BAND_PROJECTION_MIN_REQUESTS = 9
 class GenerationDecodeTarget(StagedDecodeTarget):
     """Run the shared expert with the expert launch of a uniform captured generation batch."""
 
+    # The attention-DP ranks of the worker and the plan of their fused expert workspace.
+    ranks = 16
+    expert_plan: type[DecodeExperts] = DecodeExperts
     overlap = True
     _verify_sms = 0
     _verify_expert_plan: DecodeExpertPlan | None = None
@@ -85,7 +89,7 @@ class GenerationDecodeTarget(StagedDecodeTarget):
             self._enable_pdl
             and d.dtype == torch.bfloat16
             and (d.hidden, d.inter, d.top_k, d.local_experts, d.num_experts)
-            == (8192, 4096, 8, 16, 256)
+            == (8192, 4096, 8, 256 // self.ranks, 256)
         )
         if enabled:
             from .kernels.routed_experts import DecodeExpertPlan
@@ -154,10 +158,10 @@ class GenerationDecodeTarget(StagedDecodeTarget):
             self._verify_rows = rows
             # All ranks capture the same batches. Only eligible graphs need the extra workspace.
             if any(
-                batch_size * QUERY_ROWS in DecodeExperts.verify_rows
+                batch_size * QUERY_ROWS in self.expert_plan.verify_rows
                 for batch_size in core.model_config.cuda_graph_batch_sizes
             ):
-                core._decode_experts = DecodeExperts.prepare(
+                core._decode_experts = self.expert_plan.prepare(
                     core.model_config.mapping, self._decode_expert_layout
                 )
         if plan is not None:
@@ -206,7 +210,7 @@ class GenerationDecodeTarget(StagedDecodeTarget):
             # Validated on the native allocator only: a side stream reads the step's rows.
             or torch.cuda.memory.get_allocator_backend() != "native"
             or core._shared_group != [first, first + 1]
-            or d.expert_offset != core.rank * 16
+            or d.expert_offset != core.rank * (256 // self.ranks)
             or d.replica_offset is not None
         ):
             return None
@@ -224,7 +228,7 @@ class GenerationDecodeTarget(StagedDecodeTarget):
         ):
             return None
         layout = native_ops.paired_decode_expert_layout()
-        if not DecodeExperts.eligible(
+        if not self.expert_plan.eligible(
             core.model_config.mapping, device, self._layers, core.checkpoint.rms_norm_eps, layout
         ):
             return None
@@ -367,13 +371,13 @@ class GenerationDecodeTarget(StagedDecodeTarget):
         return captured and dp_sizes is None and num_tokens in self._verify_rows
 
 
-def _shared_expert_group(config: ModelConfig) -> list[int] | None:
-    """Use a fixed shared-expert partition for the lifetime of the generation worker."""
+def _shared_expert_group(config: ModelConfig, ranks: int) -> list[int] | None:
+    """Use a fixed shared-expert partition for the lifetime of the `ranks`-rank generation worker."""
     mapping = config.mapping
     if (
         not mapping.enable_attention_dp
-        or mapping.world_size != 16
-        or mapping.tp_size != 16
+        or mapping.world_size != ranks
+        or mapping.tp_size != ranks
         or mapping.gpus_per_node != 4
         or mpi_disabled()
     ):
@@ -383,7 +387,7 @@ def _shared_expert_group(config: ModelConfig) -> list[int] | None:
 
     comm = MnnvlMemory.get_comm(mapping)
     enabled = (
-        comm.Get_size() == 16
+        comm.Get_size() == ranks
         and comm.Get_rank() == mapping.rank == mapping.tp_rank
         and get_env_enable_pdl()
         and config.use_cuda_graph
@@ -645,11 +649,11 @@ class GenerationWorker(PagedModel):
         if self.model.comm is not None:
             from .ops.spec.ergo_draft_decode_table import ergo_draft_decode_table
             from .speculative.ergo_draft_projections import prepare_draft_mlp
-            from .speculative.ll_logits_ag import bind_dep16_logits
+            from .speculative.ll_logits_ag import bind_attention_dp_logits
 
             self.spec_worker.enable_decode_table(self.draft_model, ergo_draft_decode_table)
             self.spec_worker.block_mlp = prepare_draft_mlp(self.draft_model, mapping)
-            processor = bind_dep16_logits(self)
+            processor = bind_attention_dp_logits(self)
             if processor is not None:
                 self.spec_worker.enable_early_context(processor)
         markov = all(eligible for _, eligible in votes) and (
@@ -676,10 +680,12 @@ class GenerationWorker(PagedModel):
 
     @classmethod
     def _build_decoder(cls, model_config: ModelConfig) -> GenerationDecoder:
+        decode = cls.step_targets[1]
+        assert issubclass(decode, GenerationDecodeTarget)
         return GenerationDecoder(
             model_config,
             step_targets=cls.step_targets,
             mixed_global=True,
             generation_only=True,
-            shared_group=_shared_expert_group(model_config),
+            shared_group=_shared_expert_group(model_config, decode.ranks),
         )

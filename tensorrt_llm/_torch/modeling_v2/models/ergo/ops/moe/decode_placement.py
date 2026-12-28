@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Load-following placement of routed experts over the sixteen ranks of the DEP16 generation
-worker. Rank `r` holds the experts of slots `[16 r, 16 r + 16)`; routed sums stay bit-exact on
-the fused expert path."""
+"""Load-following placement of routed experts over the ranks of the DEP16 or DEP32 generation
+worker. Rank `r` holds the experts of slots `[n r, n r + n)`, `n = 256 / ranks`; routed sums stay
+bit-exact on the fused expert path."""
 
 from __future__ import annotations
 
@@ -23,8 +23,6 @@ if TYPE_CHECKING:
     from .context_experts import DecodeExperts
 
 _EXPERTS = 256
-_RANKS = 16
-_PER_RANK = _EXPERTS // _RANKS
 # Executor iterations between two folds of the route counts into the history.
 _INTERVAL = 64
 # Folds between two rebalances; a rebalance synchronizes all ranks and moves weights.
@@ -45,6 +43,8 @@ class DecodePlacement:
         """`experts` holds this rank's expert weights of each routed decoder layer."""
         self._plan = plan
         self._rank = plan.ep_rank
+        self._ranks = plan.ep_size
+        self._per_rank = _EXPERTS // self._ranks
         self._experts = list(experts.values())
         n = len(self._experts)
         device = self._experts[0].norm.device
@@ -71,7 +71,7 @@ class DecodePlacement:
         self._expert_bytes = sum(t[0].nbytes for t in self._experts[0])
         self._stage_slots = (stage_end - self._stage) // self._expert_bytes
         if self._stage_slots < 1:
-            raise RuntimeError("The DEP16 expert workspace cannot stage one expert")
+            raise RuntimeError("The decode expert workspace cannot stage one expert")
         # A swap brings each of its two ranks one expert, so one layer's swaps stage in one round.
         self._max_swaps = min(_MAX_SWAPS, self._stage_slots)
 
@@ -98,7 +98,7 @@ class DecodePlacement:
         owners, placed, votes = self._ratios
         if self._rank == 0 and votes:
             logger.info(
-                f"Ergo DEP16 placement, whole run: busiest rank routes {owners / votes:.3f}x "
+                f"Ergo DEP{self._ranks} placement, whole run: busiest rank routes {owners / votes:.3f}x "
                 f"the mean with static owners, {placed / votes:.3f}x placed; "
                 f"{self.moved} experts moved, {self._stalled_ms:.0f} ms of moves"
             )
@@ -141,10 +141,11 @@ class DecodePlacement:
         self._window[:] = 0
         after = self._expert_at.copy()
         for load, expert_at in zip(total, after):
-            plan_swaps(load, expert_at, _MIN_GAIN * load.sum() / _RANKS, _RANKS, self._max_swaps)
+            min_gain = _MIN_GAIN * load.sum() / self._ranks
+            plan_swaps(load, expert_at, min_gain, self._ranks, self._max_swaps)
         digest = hashlib.sha256(after.tobytes()).hexdigest()
         if any(vote != digest for vote in comm.allgather(digest)):
-            logger.warning("Ergo DEP16 placement: ranks disagree on the plan; skipping")
+            logger.warning(f"Ergo DEP{self._ranks} placement: ranks disagree on the plan; skipping")
             return
         if not np.array_equal(after, self._expert_at):
             self._move(after)
@@ -156,39 +157,41 @@ class DecodePlacement:
         live = routes > 0
         if not live.any():
             return
-        mean = routes[live, None] / _RANKS
-        # Slot s, on rank s // 16, holds expert `_expert_at[s]`.
+        mean = routes[live, None] / self._ranks
+        # Slot s, on rank s // n, holds expert `_expert_at[s]`.
         slot_routes = np.take_along_axis(window, self._expert_at, axis=1)
         owners, placed = (
-            (load[live].reshape(-1, _RANKS, _PER_RANK).sum(axis=2) / mean).max(axis=1).mean()
+            (load[live].reshape(-1, self._ranks, self._per_rank).sum(axis=2) / mean)
+            .max(axis=1)
+            .mean()
             for load in (window, slot_routes)
         )
         self._ratios += (owners, placed, 1)
         if self._rank == 0:
             logger.debug(
-                f"Ergo DEP16 placement: busiest rank routes {owners:.3f}x the mean with static "
+                f"Ergo DEP{self._ranks} placement: busiest rank routes {owners:.3f}x the mean with static "
                 f"owners, {placed:.3f}x placed; {self.moved} experts moved"
             )
 
     def _parts(self, j: int, slot: int) -> list[torch.Tensor]:
-        return [t[slot % _PER_RANK].reshape(-1).view(torch.uint8) for t in self._experts[j]]
+        return [t[slot % self._per_rank].reshape(-1).view(torch.uint8) for t in self._experts[j]]
 
     def _move(self, after: np.ndarray) -> None:
         """Move every slot whose expert differs between the current tables and `after`."""
         start = time.perf_counter()
         before = self._expert_at
-        rounds, current, load = [], [], np.zeros(_RANKS, dtype=np.int64)
+        rounds, current, load = [], [], np.zeros(self._ranks, dtype=np.int64)
         for j in range(len(self._experts)):
             changed = np.nonzero(after[j] != before[j])[0]
             if changed.size == 0:
                 continue
             old_slot = np.argsort(before[j], kind="stable")
             transfers = [(j, int(old_slot[after[j][s]]), int(s)) for s in changed]
-            need = np.bincount(changed // _PER_RANK, minlength=_RANKS)
+            need = np.bincount(changed // self._per_rank, minlength=self._ranks)
             # A layer's permutation moves in one round so no slot is overwritten before it is staged.
             if current and (load + need > self._stage_slots).any():
                 rounds.append(current)
-                current, load = [], np.zeros(_RANKS, dtype=np.int64)
+                current, load = [], np.zeros(self._ranks, dtype=np.int64)
             current += transfers
             load += need
         if current:
@@ -210,16 +213,16 @@ class DecodePlacement:
         """Owners write each `(j, src, dst)` expert into the staging of slot `dst`'s rank, which
         copies it into the slot. Peers write their expert outputs into the same region, so every
         rank finishes its copies before any rank runs a step."""
-        staged, count = {}, np.zeros(_RANKS, dtype=np.int64)
+        staged, count = {}, np.zeros(self._ranks, dtype=np.int64)
         for j, _, dst in transfers:
-            rank = dst // _PER_RANK
+            rank = dst // self._per_rank
             staged[(j, dst)] = int(count[rank])
             count[rank] += 1
         comm, stream = self._plan.group_comm, torch.cuda.current_stream()
         comm.Barrier()
         for j, src, dst in transfers:
-            if src // _PER_RANK == self._rank:
-                peer = self._plan.peer_buffers[dst // _PER_RANK]
+            if src // self._per_rank == self._rank:
+                peer = self._plan.peer_buffers[dst // self._per_rank]
                 offset = self._stage + staged[(j, dst)] * self._expert_bytes
                 for part in self._parts(j, src):
                     peer[offset : offset + part.numel()].copy_(part)
@@ -228,7 +231,7 @@ class DecodePlacement:
         comm.Barrier()
         local = self._plan.peer_buffers[self._rank]
         for j, _, dst in transfers:
-            if dst // _PER_RANK == self._rank:
+            if dst // self._per_rank == self._rank:
                 offset = self._stage + staged[(j, dst)] * self._expert_bytes
                 for part in self._parts(j, dst):
                     part.copy_(local[offset : offset + part.numel()])

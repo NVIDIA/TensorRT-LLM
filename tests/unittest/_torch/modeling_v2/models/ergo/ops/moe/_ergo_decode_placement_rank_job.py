@@ -90,6 +90,8 @@ def _decoder(model: Path, rank: int) -> tuple[dpg.GenerationDecoder, dep.DecodeT
         max_batch_size=16,
         max_seq_len=1048576,
         use_cuda_graph=True,
+        # The decode target reserves the cooperative workspace for these captured batches.
+        cuda_graph_batch_sizes=[4, 12],
         moe_tactic=None,
         use_low_precision_moe_combine=False,
         # Routing's metadata for a worker with the overlap scheduler and without chunked prefill.
@@ -120,7 +122,7 @@ def _decoder(model: Path, rank: int) -> tuple[dpg.GenerationDecoder, dep.DecodeT
         _share_heads=False,
         _targets=dep.ModelingV2ErgoPagedAttentionDP.step_targets,
     )
-    core._shared_group = dpg._shared_expert_group(meta)
+    core._shared_group = dpg._shared_expert_group(meta, 16)
     core.dp_reduce_scatter = partial(m.ergo_reduce_scatter, rank=rank)
     d = core.dims = MODEL_WEIGHTS.dims(core, core._shared_group)
     index = json.loads((model / "model.safetensors.index.json").read_bytes())["weight_map"]

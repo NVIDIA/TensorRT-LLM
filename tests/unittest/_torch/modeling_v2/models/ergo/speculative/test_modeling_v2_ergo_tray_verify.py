@@ -456,7 +456,7 @@ def _worker_step(batch, head_kernel=False):
     w1, w2 = _markov_tables(gen, device)
     # The tray's members are ranks 0-3 of the DEP16 exchange; no tray call reaches the others.
     _release_peer_memory()
-    buffers = _PeerBuffers.create(mapping, buffer_bytes(), fill=0)
+    buffers = _PeerBuffers.create(mapping, buffer_bytes(16), fill=0)
     assert buffers is not None, "no peer memory on this tray"
     exchange = ShardExchange(rank, buffers.peer_ptrs + [buffers.local_ptr] * 12, device, buffers)
     exchange.compile()
@@ -466,7 +466,7 @@ def _worker_step(batch, head_kernel=False):
             rows = MEMBERS * width * batch
             plans[(rows, NCOL)] = HeadProjection(device, rows, 8192, NCOL, get_env_enable_pdl())
     processor = AttentionDPLogitsProcessor(
-        head, rank, allow_context_logits_plan=False, exchange=exchange, head_plans=plans
+        head, rank, 16, allow_context_logits_plan=False, exchange=exchange, head_plans=plans
     )
     worker = ErgoDSparkWorker(
         SimpleNamespace(

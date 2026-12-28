@@ -30,6 +30,8 @@ _TEP8 = (8, 2, False, 1, 8)
 _TEP16 = (16, 4, False, 1, 16)
 _DEP8 = (8, 2, True, 1, 8)
 _DEP16 = (16, 4, True, 1, 16)
+# Only as a paged generation worker.
+_DEP32 = (32, 8, True, 1, 32)
 _LAYOUTS = frozenset(
     {
         _TEP4,
@@ -181,7 +183,7 @@ def _validate_paged_worker(
         # Each DP rank holds all heads. Only the prefill worker may admit mixed
         # context requests. Neither worker captures a breakable prefill graph.
         context_dp = role == "context" and layout == _DEP8
-        generation_dp = role == "generation" and layout == _DEP16
+        generation_dp = role == "generation" and layout in (_DEP16, _DEP32)
         if (
             graph != "disabled"
             or not (context_dp or generation_dp)
@@ -189,7 +191,7 @@ def _validate_paged_worker(
             or mapping.tp_size != mapping.world_size
         ):
             raise NoTarget(
-                "Paged attention DP requires a DEP8 context or DEP16 generation worker "
+                "Paged attention DP requires a DEP8 context or DEP16 or DEP32 generation worker "
                 "with prefill graphs disabled"
             )
     elif (
@@ -509,6 +511,7 @@ def route(
     if (mixed_global or paged) and llm_args.kv_cache_config.enable_kv_pool_rebalance:
         raise NoTarget("Ergo global FP8 KV requires fixed pool sizes")
     tep16 = replicate_kv and layout == _TEP16
+    dep32 = paged and layout == _DEP32
     breakable = (
         prefill_graph == "breakable"
         and dspark
@@ -732,8 +735,9 @@ def route(
                 f"moe_tp={mapping.moe_tp_size} moe_ep={mapping.moe_ep_size}",
                 "attention TP or DP at 4 ranks in one node, at 8 ranks in one eight-GPU node "
                 "or over two four-GPU nodes, or attention DP or mixed KV TP at 16 ranks over four four-GPU "
-                "nodes, the experts over an EP group of every rank",
-                layout in _LAYOUTS or tep16,
+                "nodes, or a paged attention-DP generation worker at 32 ranks over eight four-GPU nodes, "
+                "the experts over an EP group of every rank",
+                layout in _LAYOUTS or tep16 or dep32,
             ),
         )
         if not met
@@ -811,6 +815,16 @@ def route(
         from .ergo_mxfp4__sm_103__dep8.modeling import ModelingV2ErgoDep8
 
         return ModelingV2ErgoDep8
+
+    if dep32:
+        from .ergo_mxfp4__sm_103__dep32.modeling import (
+            ModelingV2ErgoPagedAttentionDP as Dep32Generation,
+        )
+
+        model_config.extra_attrs["ergo_chunked_prefill"] = llm_args.enable_chunked_prefill
+        # Only the overlap loop calls the executor events that move experts between steps.
+        model_config.extra_attrs["ergo_overlap_scheduler"] = not llm_args.disable_overlap_scheduler
+        return Dep32Generation
 
     if layout == _DEP16:
         if paged:

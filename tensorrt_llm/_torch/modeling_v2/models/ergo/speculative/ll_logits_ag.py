@@ -37,6 +37,7 @@ from ..ops.comm.ergo_shard_exchange import (
     HEAD_CHANNELS,
     HEAD_REQUESTS,
     WORLD_REQUESTS,
+    WORLDS,
     create_exchange,
     ergo_shard_exchange,
 )
@@ -51,6 +52,7 @@ if TYPE_CHECKING:
 
 _RANKS = 16
 _SHARD = 16384
+_VOCAB = _RANKS * _SHARD
 _DRAFT_ROWS = 8
 _TARGET_ROWS = _DRAFT_ROWS + 1
 
@@ -185,12 +187,14 @@ def bind_tp16_logits_gather(model: SpecDecOneEngineForCausalLM) -> bool:
 
 
 class AttentionDPLogitsProcessor(LogitsProcessor):
-    """Project uniform DEP16 decode rows on vocabulary shards. Return every rank its full FP32 rows."""
+    """Project uniform DEP16 or DEP32 decode rows on vocabulary shards. Return every rank its full
+    FP32 rows."""
 
     def __init__(
         self,
         head: LMHead,
         rank: int,
+        world: int,
         *,
         allow_context_logits_plan: bool,
         exchange: ShardExchange | None,
@@ -199,7 +203,7 @@ class AttentionDPLogitsProcessor(LogitsProcessor):
         super().__init__(allow_context_logits_plan=allow_context_logits_plan)
         self._head = weakref.ref(head)
         self._rank = rank
-        self._world = list(range(_RANKS))
+        self._world = list(range(world))
         first = rank // 4 * 4
         self._tray = list(range(first, first + 4))
         # Peer memory for the row gather and the shard exchange; None keeps NCCL.
@@ -282,7 +286,7 @@ class AttentionDPLogitsProcessor(LogitsProcessor):
             and 0 < attn_metadata.num_seqs <= HEAD_REQUESTS
             and n in (attn_metadata.num_seqs * _DRAFT_ROWS, attn_metadata.num_seqs * _TARGET_ROWS)
             and attn_metadata.all_rank_num_tokens is not None
-            and len(attn_metadata.all_rank_num_tokens) == _RANKS
+            and len(attn_metadata.all_rank_num_tokens) == len(self._world)
             and all(
                 rows == attn_metadata.num_seqs * _TARGET_ROWS
                 for rows in attn_metadata.all_rank_num_tokens
@@ -301,7 +305,7 @@ class AttentionDPLogitsProcessor(LogitsProcessor):
             )
         if tray_quarter:
             raise ValueError(
-                "A tray step projects uniform captured DEP16 rows on vocabulary quarters"
+                "A tray step projects uniform captured attention-DP rows on vocabulary quarters"
             )
         return super().forward(
             hidden_states,
@@ -334,24 +338,31 @@ def _tray_head_plans(
                         weight.device, rows, weight.shape[1], columns, get_env_enable_pdl()
                     )
     except (DSLBaseError, *_COMPILE_ERRORS) as exc:
-        logger.warning(f"DEP16 tray head projections keep cuBLAS on rank {mapping.rank}: {exc}")
+        logger.warning(
+            f"DEP{mapping.world_size} tray head projections keep cuBLAS on rank {mapping.rank}: {exc}"
+        )
         plans = {}
     if not all(MnnvlMemory.get_comm(mapping).allgather(bool(plans))):
         return {}
-    logger.info("DEP16 tray head projections of 5-12 requests per rank run the head kernel")
+    logger.info(
+        f"DEP{mapping.world_size} tray head projections of 5-12 requests per rank run the head kernel"
+    )
     return plans
 
 
-def bind_dep16_logits(model: SpecDecOneEngineForCausalLM) -> AttentionDPLogitsProcessor | None:
-    """Use the same processor for both DSpark projections on every rank and return it. Their rows
-    and shards move through peer memory where every rank can set it up, else through NCCL."""
+def bind_attention_dp_logits(
+    model: SpecDecOneEngineForCausalLM,
+) -> AttentionDPLogitsProcessor | None:
+    """Use the same processor for both DSpark projections on every rank of a DEP16 or DEP32 worker
+    and return it. Their rows and shards move through peer memory where every rank can set it up,
+    else through NCCL."""
     mapping = model.model_config.mapping
     head, draft, spec = model.lm_head, model.draft_model, model.spec_config
     processor = model.logits_processor
     enabled = (
         not mpi_disabled()
         and not os.environ.get("TRTLLM_FORCE_COMM_METHOD")
-        and mapping.world_size == mapping.tp_size == _RANKS
+        and mapping.world_size == mapping.tp_size in WORLDS
         and mapping.gpus_per_node == 4
         and mapping.enable_attention_dp
         and spec is not None
@@ -373,7 +384,7 @@ def bind_dep16_logits(model: SpecDecOneEngineForCausalLM) -> AttentionDPLogitsPr
         and head.bias is None
         and head.weight.is_cuda
         and head.weight.is_contiguous()
-        and head.weight.shape == (_RANKS * _SHARD, 8192)
+        and head.weight.shape == (_VOCAB, 8192)
         and head.weight.dtype == torch.bfloat16
         and head.output_dtype == torch.float32
     )
@@ -382,12 +393,13 @@ def bind_dep16_logits(model: SpecDecOneEngineForCausalLM) -> AttentionDPLogitsPr
     assert draft is not None
     exchange = create_exchange(mapping, HEAD_CHANNELS)
     logger.info(
-        "DEP16 logits shards move through "
+        f"DEP{mapping.world_size} logits shards move through "
         + ("peer memory" if exchange is not None else "NCCL all-to-all")
     )
     bound = AttentionDPLogitsProcessor(
         head,
         mapping.rank,
+        mapping.world_size,
         allow_context_logits_plan=processor.allow_context_logits_plan,
         exchange=exchange,
         head_plans=None if exchange is None else _tray_head_plans(head.weight, mapping),

@@ -56,7 +56,7 @@ struct Launch
     static constexpr int kScaleRows = (kBlockM + 127) / 128 * 128;
     static constexpr int kCluster = 2;
     static constexpr int kThreads = 512;
-    static_assert(Config::kCooperative == (kRanks == 16));
+    static_assert(Config::kCooperative == (kRanks >= 16));
     // Variants 2 (context), 3 and 4 (decode) also run a BF16 shared expert; 3 and 4 cover both ranks of a pair, and 4
     // also stores the partner's rows of its half into the partner's partials.
     static constexpr bool kShared = Variant >= 2;
