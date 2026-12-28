@@ -172,7 +172,7 @@ if(NIXL_ROOT)
         CUDA::cuda_driver
         LABELS
         "unit;executor;bounce;integration;gpu")
-      target_include_directories(${name} PRIVATE ${BOUNCE_TEST_INCS})
+      target_include_directories(${name} SYSTEM PRIVATE ${BOUNCE_TEST_INCS})
     endfunction()
 
     # End-to-end transport over real RDMA (gather -> RDMA write -> scatter +

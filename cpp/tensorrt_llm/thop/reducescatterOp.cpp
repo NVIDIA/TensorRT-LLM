@@ -28,7 +28,6 @@
 #if ENABLE_MULTI_DEVICE
 #include <nccl.h>
 #include <torch/csrc/distributed/c10d/GroupRegistry.hpp>
-#include <torch/csrc/distributed/c10d/ProcessGroupNCCL.hpp>
 #endif // ENABLE_MULTI_DEVICE
 
 #include <cassert>
