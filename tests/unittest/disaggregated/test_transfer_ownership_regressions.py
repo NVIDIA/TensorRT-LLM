@@ -1731,11 +1731,16 @@ def test_kv_payload_snapshot_is_shared_and_survives_same_peer_redispatch(
     )
     sender._registrar = SimpleNamespace(
         self_rank_info=SimpleNamespace(instance_name="ctx", instance_rank=0, cp_size=1, dkv_size=1),
-        get_peer_rank_info=Mock(return_value=peer_info),
+        get_registered_pools=Mock(
+            return_value=SimpleNamespace(
+                info=peer_info,
+                extractor=extractor,
+                pairs=(((0, 0), (0, 0)),),
+                has_host_pools=False,
+            )
+        ),
         get_peer_overlap=Mock(return_value=SimpleNamespace(ranks=[peer_rank])),
         self_extractor=extractor,
-        peer_extractor=Mock(return_value=extractor),
-        get_pool_mapping=Mock(return_value={(0, 0): (0, 0)}),
         should_send_pool=Mock(return_value=True),
         get_kv_map=Mock(return_value=SimpleNamespace(map=Mock(return_value=regions))),
     )

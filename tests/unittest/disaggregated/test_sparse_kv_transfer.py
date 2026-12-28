@@ -17,6 +17,7 @@
 
 import threading
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import numpy as np
@@ -36,9 +37,14 @@ from tensorrt_llm._torch.disaggregation.resource.kv_extractor import (
     build_page_table_from_manager,
 )
 from tensorrt_llm._torch.disaggregation.resource.page import (
+    BUFFER_ENTRY_DTYPE,
+    AttentionLayerGroup,
     KVCachePageTable,
+    LocalLayer,
     MapperKind,
     PhysicalPool,
+    PhysicalPoolGroup,
+    PoolView,
 )
 from tensorrt_llm._torch.disaggregation.resource.utils import get_unique_pool_memory_descs
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
@@ -211,6 +217,183 @@ def _sender_and_meta(
     sender._ownership_poisoned = None
     sender._ownership_poison_lock = threading.Lock()
     return sender, meta
+
+
+def _mla_table(host_layers: tuple[int, ...] = ()) -> KVCachePageTable:
+    """MLA owner layers, index keys, and a padded slot stride. View order differs from pool order."""
+    owners = [i for i in range(72) if i not in range(39, 72, 4) and i not in host_layers]
+    index = [i for i in range(72) if i < 17 or (i - 17) % 4 >= 2]
+    local_ids = list(reversed(range(72))) if host_layers else list(range(72))
+    group = AttentionLayerGroup(
+        pool_group_idx=0,
+        local_layers=[LocalLayer(lid, gid) for gid, lid in enumerate(local_ids)],
+        kv_head_num_per_rank=1,
+    )
+    pools = []
+    for pool_id, (layers, width, role) in enumerate(
+        ((owners, 656, Role.KEY), (index, 132, Role.INDEX_KEY), (host_layers, 656, Role.KEY))
+    ):
+        if not layers:
+            continue
+        size = width * 32
+        pools.append(
+            PhysicalPool(
+                base_address=(pool_id + 1) << 24,
+                slot_bytes=len(layers) * size,
+                slot_stride_bytes=len(layers) * size + 256,
+                num_slots=4,
+                memory_type="DRAM" if pool_id == 2 else "VRAM",
+            )
+        )
+        replicated = role == Role.INDEX_KEY
+        entries = [(local_ids[layer], i * size, size) for i, layer in enumerate(layers)]
+        # One peer partitions the same physical index pool into two logical views.
+        parts = (entries[::2], entries[1::2]) if replicated and host_layers else (entries,)
+        for part in parts:
+            group.pool_views.append(
+                PoolView(
+                    pool_idx=pool_id,
+                    pool_role=frozenset({str(role)}),
+                    mapper_kind=MapperKind.REPLICATED if replicated else MapperKind.INDEXED,
+                    num_kv_heads=None if replicated else 1,
+                    buffer_entries=np.array(part, dtype=BUFFER_ENTRY_DTYPE),
+                )
+            )
+    return KVCachePageTable(32, [group], [PhysicalPoolGroup(pools)])
+
+
+@pytest.mark.parametrize("direction", ["dense", "scatter", "gather"])
+def test_mla_handoff_covers_each_owner_once(direction: str) -> None:
+    # Reorder the host rows so position within a view cannot identify the layer.
+    src = _mla_table((70, 68, 69) if direction == "gather" else ())
+    dst = _mla_table((70, 68, 69) if direction == "scatter" else ())
+    sender, meta = _sender_and_meta(
+        src, dst, [np.array([1, -1, 3])], [np.array([2, 1, 0])], prompt_len=65
+    )
+    registrar = sender._registrar
+    peer = registrar.get_peer_rank_info("gen", 0)
+    if direction == "dense":
+        assert registrar.get_pool_mapping(peer) == {(0, 0): (0, 0), (0, 1): (0, 1)}
+    else:
+        with pytest.raises(ValueError, match="get_pool_pairs"):
+            registrar.get_pool_mapping(peer)
+    assert meta.expected_transfers == 1
+    assert int(meta.sizes.sum()) == 2 * 32 * (63 * 656 + 44 * 132)
+
+    # Independently address each native buffer. Consume the descriptors one
+    # layer at a time even when the mapper merged contiguous runs.
+    def addresses(table, block):
+        result = {}
+        group = table.layer_groups[0]
+        global_ids = {layer.local_layer_id: layer.global_layer_id for layer in group.local_layers}
+        for view in group.pool_views:
+            pool = table.pool_groups[0].pools[view.pool_idx]
+            base = pool.base_address + block * pool.slot_stride_bytes
+            for layer, offset, size in view.buffer_entries:
+                owner = (view.pool_role, global_ids[int(layer)])
+                result[owner] = (base + int(offset), int(size), pool.memory_type)
+        return result
+
+    expected = {}
+    for src_block, dst_block in ((1, 2), (3, 0)):
+        destination = addresses(dst, dst_block)
+        for owner, (ptr, size, medium) in addresses(src, src_block).items():
+            expected[ptr] = (size, medium, destination[owner])
+    assert len(expected) == 2 * (63 + 44)
+    for group in meta.transfer_groups:
+        for i in range(group.start, group.stop):
+            origin = int(meta.src_ptrs[i])
+            target = int(meta.dst_ptrs[i])
+            remaining = int(meta.sizes[i])
+            while remaining > 0:
+                size, medium, dest = expected.pop(origin)
+                assert group.src_memory_type == medium
+                assert dest == (target, size, group.dst_memory_type)
+                assert size <= remaining
+                origin += size
+                target += size
+                remaining -= size
+    assert not expected
+
+
+@pytest.mark.parametrize(
+    "defect", ["missing", "duplicate", "overlap", "overflow", "alias", "index", "size"]
+)
+def test_mla_rejects_unsafe_split_before_registration(defect: str) -> None:
+    dense = _mla_table()
+    split = _mla_table((68, 69, 70))
+    views = split.layer_groups[0].pool_views
+    host = views[-1]
+    if defect == "missing":
+        # Layer 68 remains in the index view, but its latent must also transfer.
+        host.buffer_entries = host.buffer_entries[1:]
+    elif defect == "duplicate":
+        host.buffer_entries["local_layer_id"][0] = views[0].buffer_entries["local_layer_id"][0]
+    elif defect == "overlap":
+        host.buffer_entries["offset"][1] = 1
+    elif defect == "overflow":
+        host.buffer_entries["offset"][-1] += 1
+    elif defect == "alias":
+        pools = split.pool_groups[0].pools
+        pools[2].base_address = pools[0].base_address
+    elif defect == "size":
+        host.buffer_entries["size"] = 655 * 32
+    else:
+        views[1].buffer_entries = views[1].buffer_entries[1:]
+    for local, peer in ((dense, split), (split, dense)):
+        reg = PeerRegistrar(_rank_info("self", local), KVRegionExtractorV1(local))
+        with pytest.raises(ValueError, match="host MLA|Host MLA|replicated roles"):
+            reg.register("peer", 0, _rank_info("peer", peer))
+        with pytest.raises(KeyError):
+            reg.get_peer_rank_info("peer", 0)
+
+
+@pytest.mark.parametrize("source,destination", [(4, 0), (0, 4)])
+def test_mla_handoff_rejects_invalid_slots(source: int, destination: int) -> None:
+    with pytest.raises(ValueError, match="registered pool bounds"):
+        _sender_and_meta(
+            _mla_table(), _mla_table((68, 69, 70)), [np.array([source])], [np.array([destination])]
+        )
+
+
+def test_mla_missing_remote_host_registration_prevents_both_writes() -> None:
+    sender, meta = _sender_and_meta(_mla_table(), _mla_table((68, 69, 70)))
+    sender._enforce_physical_ownership = False
+    sender._agent = Mock()
+    sender._agent.check_remote_descs.side_effect = lambda _, desc: desc.type == MemoryType.VRAM
+    request = sender._make_agent_request(meta, 3)
+    with pytest.raises(transfer_mod._TransferNotSubmittedError):
+        sender._submit_transfer(meta.task, 0, request)
+    assert sender._agent.check_remote_descs.call_count == 2
+    sender._agent.submit_transfer_requests.assert_not_called()
+    assert isinstance(meta.task, transfer_mod.KVSendTask)
+    assert meta.task.transferred_count == 0
+
+
+def test_mla_replacement_refreshes_pairs_offsets_and_overlap() -> None:
+    dense = _mla_table()
+    reg = PeerRegistrar(_rank_info("ctx", dense), KVRegionExtractorV1(dense))
+    first = _rank_info("gen", _mla_table((68, 69, 70)))
+    reg.register("gen", 0, first)
+    snapshot = reg.get_registered_pools("gen", 0)
+    invalid = _mla_table((68, 69, 70))
+    invalid.layer_groups[0].pool_views[-1].num_kv_heads = 2
+    with pytest.raises(ValueError, match="geometry"):
+        reg.register("gen", 0, _rank_info("gen", invalid))
+    assert reg.get_registered_pools("gen", 0) is snapshot
+    before = reg.get_kv_map(first, (0, 0), (0, 0))
+    overlap = reg.get_peer_overlap(first, 0)
+    replacement = _rank_info("gen", _mla_table())
+    reg.register("gen", 0, replacement)
+    assert snapshot.info is first and snapshot.extractor.page_table is first.page_table
+    assert len(snapshot.pairs) == 4
+    assert reg.get_pool_pairs(replacement) == (((0, 0), (0, 0)), ((0, 1), (0, 1)))
+    assert reg.get_kv_map(replacement, (0, 0), (0, 0)) is not before
+    assert reg.get_peer_overlap(replacement, 0) is not overlap
+    assert reg.peer_extractor("gen", 0).page_table is replacement.page_table
+    reg.unregister("gen", 0)
+    with pytest.raises(KeyError):
+        reg.peer_extractor("gen", 0)
 
 
 @pytest.mark.parametrize("memory_type", ["VRAM", "DRAM"])
@@ -482,26 +665,512 @@ def test_one_logical_completion_after_all_grouped_writes(enforce_ownership: bool
 
 
 @pytest.mark.parametrize("first_completes", [False, True])
-def test_legacy_grouped_submission_waits_before_submitting_next(first_completes: bool) -> None:
+def test_grouped_submission_submits_all_members_before_waiting(first_completes: bool) -> None:
     sender, meta = _sender_and_meta(
         build_page_table_from_manager(_manager(False)),
         build_page_table_from_manager(_manager(True)),
     )
     sender._enforce_physical_ownership = False
-    first = Mock(wait=Mock(return_value=first_completes))
-    first.last_status_str.return_value = "ERROR"
+    events: list[str] = []
+
+    def make_status(label: str, ok: bool) -> Mock:
+        def _wait() -> bool:
+            events.append(f"wait:{label}")
+            return ok
+
+        status = Mock(wait=Mock(side_effect=_wait))
+        status.last_status_str.return_value = "ERROR"
+        return status
+
+    first = make_status("vram", first_completes)
+    second = make_status("dram", True)
 
     def submit(request):
-        if sender._agent.submit_transfer_requests.call_count == 1:
+        idx = sender._agent.submit_transfer_requests.call_count
+        events.append(f"submit:{idx}")
+        if idx == 1:
             return first
-        first.wait.assert_called_once()
-        raise RuntimeError("second submission failed")
+        # Member 0 must not have been waited on yet so VRAM->VRAM and VRAM->DRAM overlap.
+        first.wait.assert_not_called()
+        if first_completes:
+            raise RuntimeError("second submission failed")
+        return second
 
-    sender._agent = Mock(submit_transfer_requests=Mock(side_effect=submit))
+    sender._agent = Mock(submit_transfer_requests=Mock(side_effect=submit), bounce_enabled=False)
     request = sender._make_agent_request(meta, 3)
     if first_completes:
-        with pytest.raises(RuntimeError, match="second submission failed"):
-            sender._submit_transfer(meta.task, 0, request)
+        assert sender._submit_transfer(meta.task, 0, request) == (
+            False,
+            "second submission failed",
+        )
+        # Member 0 was already submitted, so it must still be waited on before returning.
+        first.wait.assert_called_once()
+        assert events == ["submit:1", "submit:2", "wait:vram"]
     else:
         assert sender._submit_transfer(meta.task, 0, request) == (False, "ERROR")
-        assert sender._agent.submit_transfer_requests.call_count == 1
+        assert sender._agent.submit_transfer_requests.call_count == 2
+        first.wait.assert_called_once()
+        second.wait.assert_called_once()
+        assert events == ["submit:1", "submit:2", "wait:vram", "wait:dram"]
+
+
+def test_bounce_grouped_submission_overlaps_and_retains_all_undrained_statuses() -> None:
+    sender, meta = _sender_and_meta(
+        build_page_table_from_manager(_manager(False)),
+        build_page_table_from_manager(_manager(True)),
+    )
+    sender._enforce_physical_ownership = False
+    events: list[str] = []
+
+    def make_bounce_status(label: str, ok: bool, drained: bool) -> Mock:
+        def _wait() -> bool:
+            events.append(f"wait:{label}")
+            return ok
+
+        status = Mock(
+            wait=Mock(side_effect=_wait),
+            wait_for_bounce_scatter_drain=Mock(return_value=drained),
+        )
+        status.last_status_str.return_value = f"bounce-err-{label}"
+        return status
+
+    vram_status = make_bounce_status("vram", ok=True, drained=True)
+    dram_status = make_bounce_status("dram", ok=False, drained=False)
+
+    def submit(request):
+        idx = sender._agent.submit_transfer_requests.call_count
+        events.append(f"submit:{idx}")
+        if idx == 1:
+            return vram_status
+        vram_status.wait.assert_not_called()
+        return dram_status
+
+    sender._agent = Mock(submit_transfer_requests=Mock(side_effect=submit), bounce_enabled=True)
+    sender._agent.check_remote_descs.return_value = True
+    request = sender._make_agent_request(meta, 3)
+
+    with pytest.raises(transfer_mod._DestinationDrainUnproven, match="bounce-err-dram") as exc_info:
+        sender._submit_transfer(meta.task, 0, request)
+    assert exc_info.value.status is dram_status
+    assert events == ["submit:1", "submit:2", "wait:vram", "wait:dram"]
+    assert meta.task._native_inflight == 0
+
+    # When both members fail and remain undrained, _BounceDrainGroupStatus aggregates both.
+    events.clear()
+    vram_undrained = make_bounce_status("vram", ok=False, drained=False)
+    dram_undrained = make_bounce_status("dram", ok=False, drained=False)
+
+    def submit_both_fail(request):
+        idx = sender._agent.submit_transfer_requests.call_count
+        events.append(f"submit:{idx}")
+        if idx == 1:
+            return vram_undrained
+        vram_undrained.wait.assert_not_called()
+        return dram_undrained
+
+    sender._agent = Mock(
+        submit_transfer_requests=Mock(side_effect=submit_both_fail), bounce_enabled=True
+    )
+    sender._agent.check_remote_descs.return_value = True
+    with pytest.raises(
+        transfer_mod._DestinationDrainUnproven, match="bounce-err-vram"
+    ) as exc_info2:
+        sender._submit_transfer(meta.task, 0, request)
+    assert isinstance(exc_info2.value.status, transfer_mod._BounceDrainGroupStatus)
+    assert events == ["submit:1", "submit:2", "wait:vram", "wait:dram"]
+    assert meta.task._native_inflight == 0
+
+    # Still undrained until both members report drained.
+    vram_undrained.wait_for_bounce_scatter_drain.reset_mock()
+    dram_undrained.wait_for_bounce_scatter_drain.reset_mock()
+    vram_undrained.wait_for_bounce_scatter_drain.return_value = True
+    dram_undrained.wait_for_bounce_scatter_drain.return_value = False
+    assert exc_info2.value.status.wait_for_bounce_scatter_drain(0) is False
+    vram_undrained.wait_for_bounce_scatter_drain.assert_called_once_with(0)
+    dram_undrained.wait_for_bounce_scatter_drain.assert_called_once_with(0)
+
+    vram_undrained.wait_for_bounce_scatter_drain.reset_mock()
+    dram_undrained.wait_for_bounce_scatter_drain.reset_mock()
+    vram_undrained.wait_for_bounce_scatter_drain.return_value = True
+    dram_undrained.wait_for_bounce_scatter_drain.return_value = True
+    assert exc_info2.value.status.wait_for_bounce_scatter_drain(0) is True
+    vram_undrained.wait_for_bounce_scatter_drain.assert_called_once_with(0)
+    dram_undrained.wait_for_bounce_scatter_drain.assert_called_once_with(0)
+
+
+def _dep_rank_info(
+    name: str,
+    page_table: KVCachePageTable,
+    *,
+    tp_size: int,
+    dp_size: int,
+    rank: int,
+    element_bytes: int = 1,
+    dims_per_head: int = 512,
+    kv_heads_per_rank: int = 1,
+) -> RankInfo:
+    return RankInfo(
+        instance_name=name,
+        instance_rank=rank,
+        tp_size=tp_size,
+        tp_rank=rank,
+        dp_size=dp_size,
+        dp_rank=rank,
+        pp_size=1,
+        pp_rank=0,
+        layer_num_per_pp=[
+            len(
+                {
+                    layer.global_layer_id
+                    for group in page_table.layer_groups
+                    for layer in group.local_layers
+                }
+            )
+        ],
+        sender_endpoints=[f"tcp://{name}-sender-{i}" for i in range(tp_size)],
+        self_endpoint=f"tcp://{name}-self-{rank}",
+        transfer_engine_info=b"",
+        device_id=rank % 4,
+        attention=AttentionInfo(
+            kv_heads_per_rank,
+            page_table.tokens_per_block,
+            dims_per_head,
+            element_bytes,
+            True,
+            True,
+        ),
+        page_table=page_table,
+    )
+
+
+def _split_index_key_mla_table(*, host_layers: tuple[int, ...] = ()) -> KVCachePageTable:
+    """Build a split-INDEX_KEY MLA layout for dense-CTX to sparse-GEN tests.
+
+    Dense CTX splits INDEX_KEY across 35 owner layers and 9 sharer layers
+    (2 views over Pool 1), while sparse GEN keeps 1 INDEX_KEY view (44 layers)
+    and splits KEY across VRAM and DRAM pools.
+    """
+    sharers = set(range(39, 72, 4))
+    owners = [i for i in range(72) if i not in sharers and i not in host_layers]
+    index = [i for i in range(72) if i < 17 or (i - 17) % 4 >= 2]
+    local_ids = list(range(72))
+    group = AttentionLayerGroup(
+        pool_group_idx=0,
+        local_layers=[LocalLayer(lid, gid) for gid, lid in enumerate(local_ids)],
+        kv_head_num_per_rank=1,
+    )
+    pools = []
+    for pool_id, (layers, width, role) in enumerate(
+        ((owners, 656, Role.KEY), (index, 132, Role.INDEX_KEY), (host_layers, 656, Role.KEY))
+    ):
+        if not layers:
+            continue
+        size = width * 32
+        pools.append(
+            PhysicalPool(
+                base_address=(pool_id + 1) << 28,
+                slot_bytes=len(layers) * size,
+                slot_stride_bytes=len(layers) * size,
+                num_slots=8,
+                memory_type="DRAM" if pool_id == 2 else "VRAM",
+            )
+        )
+        replicated = role == Role.INDEX_KEY
+        entries = [(local_ids[layer], i * size, size) for i, layer in enumerate(layers)]
+        if replicated and not host_layers:
+            # Dense CTX partitions INDEX_KEY by head count: 35 owners (1 head) + 9 sharers (0 heads).
+            owner_entries = [e for e, layer in zip(entries, layers) if layer not in sharers]
+            sharer_entries = [e for e, layer in zip(entries, layers) if layer in sharers]
+            assert len(owner_entries) == 35 and len(sharer_entries) == 9
+            parts: tuple[Any, ...] = (owner_entries, sharer_entries)
+        else:
+            parts = (entries,)
+        for part in parts:
+            group.pool_views.append(
+                PoolView(
+                    pool_idx=pool_id,
+                    pool_role=frozenset({str(role)}),
+                    mapper_kind=MapperKind.REPLICATED if replicated else MapperKind.INDEXED,
+                    num_kv_heads=None if replicated else 1,
+                    buffer_entries=np.array(part, dtype=BUFFER_ENTRY_DTYPE),
+                )
+            )
+    return KVCachePageTable(32, [group], [PhysicalPoolGroup(pools)])
+
+
+def test_dep4_dense_ctx_to_dep8_sparse_gen_split_index_key_handoff() -> None:
+    ctx_table = _split_index_key_mla_table()
+    gen_table = _split_index_key_mla_table(host_layers=(68, 69, 70))
+    assert len(ctx_table.layer_groups[0].pool_views) == 3
+    assert len(gen_table.layer_groups[0].pool_views) == 3
+
+    ctx_ri = _dep_rank_info("ctx", ctx_table, tp_size=4, dp_size=4, rank=2)
+    gen_ri = RankInfo.from_bytes(
+        _dep_rank_info("gen", gen_table, tp_size=8, dp_size=8, rank=5).to_bytes()
+    )
+    sender = object.__new__(transfer_mod.Sender)
+    sender._registrar = PeerRegistrar(ctx_ri, KVRegionExtractorV1(ctx_table))
+    sender._registrar.register("gen", 5, gen_ri)
+
+    overlap = sender._registrar.get_peer_overlap(gen_ri, gen_ri.dp_rank)
+    assert overlap.overlap_tp_size == 1
+    assert overlap.ranks == [5]
+    pairs = sender._registrar.get_pool_pairs(gen_ri)
+    assert pairs == (
+        ((0, 0), (0, 0)),
+        ((0, 0), (0, 2)),
+        ((0, 1), (0, 1)),
+        ((0, 2), (0, 1)),
+    )
+
+    src_blocks = [np.array([1, 4], dtype=np.int64)]
+    dst_blocks = [np.array([6, 2], dtype=np.int64)]
+    chunk = Chunk(src_blocks, [ctx_table.layer_groups[0].kind], TokenRange(0, 64), True)
+    task = transfer_mod.KVSendTask(chunk, DisaggregatedParams(disagg_request_id=901), 0, 64)
+    task._unique_rid = 901
+    req_info = transfer_mod.RecvReqInfo(1, "gen", 5, dst_blocks, 901)
+    meta = sender._build_kv_write_meta(task, req_info)
+    assert meta.expected_transfers == 1
+    assert int(meta.sizes.sum()) == 2 * 32 * (63 * 656 + 44 * 132)
+    assert [(g.src_memory_type, g.dst_memory_type) for g in meta.transfer_groups] == [
+        ("VRAM", "VRAM"),
+        ("VRAM", "DRAM"),
+    ]
+
+
+def test_rejected_replacement_preserves_live_layout_and_aux_cache_uses_tuple_keys() -> None:
+    dense = _mla_table()
+    reg = PeerRegistrar(_rank_info("ctx", dense), KVRegionExtractorV1(dense))
+    first = _rank_info("gen", _mla_table((68, 69, 70)))
+    reg.register("gen", 0, first)
+    live_snapshot = reg.get_registered_pools("gen", 0)
+    live_layout = reg._layouts["gen", 0]
+    live_mapper = reg.get_kv_map(first, (0, 0), (0, 0), layout=live_snapshot.layout)
+    live_overlap = reg.get_peer_overlap(first, 0, layout=live_snapshot.layout)
+
+    # Reject a malformed replacement R2 after get_pool_pairs has been exercised; R1's
+    # RegisteredPools and _layouts entry must remain intact.
+    bad_table = _mla_table((68, 69, 70))
+    bad_table.layer_groups[0].pool_views[-1].num_kv_heads = 2
+    rejected = _rank_info("gen", bad_table)
+    with pytest.raises(ValueError, match="geometry"):
+        reg.register("gen", 0, rejected)
+
+    assert reg.get_registered_pools("gen", 0) is live_snapshot
+    assert reg._layouts["gen", 0] is live_layout
+    assert live_layout.info is first
+    assert reg.get_kv_map(first, (0, 0), (0, 0)) is live_mapper
+    assert reg.get_peer_overlap(first, 0) is live_overlap
+
+    # Replacing with a valid R3 does not break an in-flight worker still holding R1's snapshot.
+    replacement = _rank_info("gen", _mla_table())
+    reg.register("gen", 0, replacement)
+    assert reg._layouts["gen", 0].info is replacement
+    assert reg.get_kv_map(first, (0, 0), (0, 0), layout=live_snapshot.layout) is live_mapper
+    assert reg.get_peer_overlap(first, 0, layout=live_snapshot.layout) is live_overlap
+    assert reg._layouts["gen", 0].info is replacement
+
+    # Aux transfer layout cache must distinguish ('gen1', 0) from ('gen', 10).
+    aux_a: Any = Mock()
+    aux_b: Any = Mock()
+    reg.cache_aux_transfer_layout("gen1", 0, aux_a)
+    reg.cache_aux_transfer_layout("gen", 10, aux_b)
+    assert reg.get_aux_transfer_layout("gen1", 0) is aux_a
+    assert reg.get_aux_transfer_layout("gen", 10) is aux_b
+
+
+@pytest.mark.parametrize("defect", ["int64_boundary", "zero_slot_bytes", "unreferenced_dram"])
+def test_mla_owners_strict_extent_and_dram_pool_guards(defect: str) -> None:
+    dense = _mla_table()
+    split = _mla_table((68, 69, 70))
+    pools = split.pool_groups[0].pools
+    if defect == "int64_boundary":
+        # Exact 1 << 63 upper bound overflows signed int64 and must be rejected.
+        pools[2].base_address = (1 << 63) - pools[2].num_slots * pools[2].slot_stride_bytes
+    elif defect == "zero_slot_bytes":
+        pools[2].slot_bytes = 0
+    else:
+        # Unreferenced DRAM pool added to dense table flips has_host_pools without any view.
+        split = _mla_table()
+        split.pool_groups[0].pools.append(
+            PhysicalPool(base_address=0x50000000, slot_bytes=4096, num_slots=4, memory_type="DRAM")
+        )
+    reg = PeerRegistrar(_rank_info("ctx", dense), KVRegionExtractorV1(dense))
+    with pytest.raises(ValueError, match="host MLA|Host MLA"):
+        reg.register("gen", 0, _rank_info("gen", split))
+
+
+@pytest.mark.parametrize("mismatch", ["element_bytes", "dims_per_head"])
+def test_receiver_rejects_mismatched_mla_attention_before_registration(
+    monkeypatch: pytest.MonkeyPatch, mismatch: str
+) -> None:
+    ctx_table = _split_index_key_mla_table()
+    gen_table = _split_index_key_mla_table(host_layers=(68, 69, 70))
+    gen_ri = _dep_rank_info("gen", gen_table, tp_size=8, dp_size=8, rank=0)
+    bad_ctx_ri = _dep_rank_info(
+        "ctx",
+        ctx_table,
+        tp_size=4,
+        dp_size=4,
+        rank=0,
+        element_bytes=2 if mismatch == "element_bytes" else 1,
+        dims_per_head=256 if mismatch == "dims_per_head" else 512,
+    )
+
+    # _match_host_mla also directly rejects the mismatch independently of AttentionPolicy.
+    reg = PeerRegistrar(gen_ri, KVRegionExtractorV1(gen_table))
+    with pytest.raises(ValueError, match="element_bytes|dims_per_head"):
+        reg._match_host_mla(bad_ctx_ri, gen_table, ctx_table)
+
+    messenger = Mock()
+    messenger.receive.return_value = [bad_ctx_ri.to_bytes()]
+    monkeypatch.setattr(transfer_mod, "ZMQMessenger", Mock(return_value=messenger))
+    receiver = object.__new__(transfer_mod.Receiver)
+    receiver._registrar = reg
+    receiver._incompatible_peers = {}
+    receiver._sender_ep_instance_map = {}
+    receiver._registrations = {}
+    receiver._dealers = {}
+    receiver._rank_info_timeout_s = 60.0
+    receiver._rank_info_auth_key = None
+    receiver._sessions_lock = threading.Lock()
+    receiver._get_or_connect_dealer = Mock()
+
+    params = DisaggregatedParams(ctx_info_endpoint="tcp://bad-ctx", ctx_dp_rank=0)
+    with pytest.raises(transfer_mod.PeerIncompatibleError, match="incompatible"):
+        receiver._get_sender_info(params)
+    assert "tcp://bad-ctx" in receiver._incompatible_peers
+    receiver._get_or_connect_dealer.assert_not_called()
+
+
+def test_direct_transfer_partial_group_failure_preserves_disconnect_backoff() -> None:
+    sender = object.__new__(transfer_mod.Sender)
+    sender.__dict__.update(
+        _agent=Mock(),
+        _agent_failed=False,
+        _agent_generation=0,
+        _context_first_ownership=False,
+        _enforce_physical_ownership=False,
+        _admission_lock=threading.Lock(),
+        _agent_operation_gate=transfer_mod._AgentOperationGate(),
+        _recovery_fatal_callback=Mock(),
+        _retirement_timeout_s=1.0,
+        _recover_agent=Mock(),
+        _loaded_remote_agents_lock=threading.Lock(),
+        _loaded_remote_agents={"gen0"},
+        _remote_agent_descriptors={"gen0": b"peer"},
+        _deferred_remote_agents={},
+        _peer_transfer_counts={},
+        _peer_disconnect_failures={"gen0": 2},
+        _unreleased_statuses=[],
+        _shutdown_requested=False,
+    )
+    ok_status = Mock(
+        in_progress=False,
+        wait=Mock(return_value=True),
+        release=Mock(return_value=True),
+    )
+    backend_err = Mock(
+        in_progress=False,
+        wait=Mock(return_value=False),
+        release=Mock(return_value=True),
+        last_status_str=Mock(return_value="NIXL_ERR_BACKEND"),
+    )
+    sender._agent.check_remote_descs.return_value = True
+    events: list[str] = []
+
+    def submit(request):
+        idx = sender._agent.submit_transfer_requests.call_count
+        events.append(f"submit:{idx}")
+        if idx == 1:
+            return ok_status
+        ok_status.wait.assert_not_called()
+        return backend_err
+
+    sender._agent.submit_transfer_requests.side_effect = submit
+
+    group = transfer_mod._TransferRequestGroup(
+        (
+            SimpleNamespace(
+                op=transfer_mod.TransferOp.WRITE, remote_name="gen0", dst_descs=object()
+            ),
+            SimpleNamespace(
+                op=transfer_mod.TransferOp.WRITE, remote_name="gen0", dst_descs=object()
+            ),
+        )
+    )
+    task = transfer_mod.SendTaskBase(DisaggregatedParams(disagg_request_id=701))
+    assert sender._submit_transfer(task, 0, group, agent_generation=0) == (
+        False,
+        "NIXL_ERR_BACKEND",
+    )
+    assert events == ["submit:1", "submit:2"]
+    ok_status.wait.assert_called_once()
+    backend_err.wait.assert_called_once()
+    # Member 0 (VRAM->VRAM) succeeded, but member 1 (VRAM->DRAM) failed with a retired
+    # non-disconnect error: gen0's disconnect failure backoff count must not be cleared.
+    assert sender._peer_disconnect_failures == {"gen0": 2}
+
+
+def test_non_recovery_member1_runtime_error_sends_failed_and_finishes_kv_write() -> None:
+    sender, meta = _sender_and_meta(
+        build_page_table_from_manager(_manager(False)),
+        build_page_table_from_manager(_manager(True)),
+    )
+    sender._enforce_physical_ownership = False
+    sender._context_first_ownership = False
+    sender._recover_agent = None
+    sender._sessions_lock = threading.Lock()
+    sender._device_id = 3
+    sender._instance_rank = 0
+    sender._pending_settlements = [{}]
+
+    task = meta.task
+    assert isinstance(task, transfer_mod.KVSendTask)
+    session = object.__new__(transfer_mod.TxSession)
+    session._base_args = SimpleNamespace(params=DisaggregatedParams(disagg_request_id=401))
+    session.request_id = 401
+    session._sender = sender
+    session.kv_tasks = [task]
+    session.aux_task = None
+    session.lock = threading.Lock()
+    session._closed = False
+    session._routed_cancelled = False
+    session._terminal_status = None
+    session._exception = None
+    session._has_last_slice = True
+    session._need_aux = False
+    session._enforce_physical_ownership = False
+    session._retirement = None
+    session._logical_outcomes = transfer_mod._LogicalOutcomes(None)
+    session._kv_writing_peer_ranks = set()
+    session._kv_settled_peer_ranks = set()
+    session._aux_held_peer_ranks = set()
+    session._direct_aux_started_peer_ranks = set()
+    session._reported_aux_peer_ranks = set()
+    session.receiver_ready = True
+    sender._peer_requests_lock = threading.Lock()
+    sender._peer_requests = {}
+    sender._sessions = {401: session}
+
+    first = Mock(wait=Mock(return_value=True))
+    sender._agent = Mock(bounce_enabled=False)
+    sender._agent.check_remote_descs.return_value = True
+    sender._agent.submit_transfer_requests.side_effect = [
+        first,
+        RuntimeError("member 1 DRAM submit failed"),
+    ]
+    dealer = Mock()
+    sender._get_result_dealer = Mock(return_value=dealer)
+
+    sender._deliver_kv_to_agent(meta)
+
+    assert task.status == transfer_mod.TaskStatus.ERROR
+    assert task._native_inflight == 0
+    assert session._kv_writing_peer_ranks == set()
+    dealer.send.assert_called_once()
+    sent_msg = dealer.send.call_args.args[0]
+    assert sent_msg[0] == transfer_mod.MessageType.KV_AGENT_RESULT
+    _, _, _, _, result_code, transfer_size = transfer_mod._KV_RESULT_FRAME.unpack(sent_msg[1])
+    assert transfer_mod._AGENT_RESULT_BY_CODE[result_code] == transfer_mod.AgentResult.FAILED
+    assert transfer_size == 0

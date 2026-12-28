@@ -2316,10 +2316,13 @@ def _helix_kv_write_meta_block_pairs(src_table, dst_table, cp_rank, cp_size, pro
     registrar = SimpleNamespace(
         self_rank_info=self_ri,
         self_extractor=_BlockExtractor(CacheKind.PAGED),
-        get_peer_rank_info=lambda name, rank: peer_ri,
+        get_registered_pools=lambda name, rank: SimpleNamespace(
+            info=peer_ri,
+            extractor=_BlockExtractor(CacheKind.PAGED),
+            pairs=(((0, 0), (0, 0)),),
+            has_host_pools=False,
+        ),
         get_peer_overlap=lambda ri, dp_rank: SimpleNamespace(ranks=[0]),
-        peer_extractor=lambda name, rank: _BlockExtractor(CacheKind.PAGED),
-        get_pool_mapping=lambda ri: {(0, 0): (0, 0)},
         should_send_pool=lambda targets, ri, lg, pi: True,
         get_kv_map=lambda ri, src, dst: _IdentityMapper(),
     )
@@ -2412,10 +2415,13 @@ def _helix_ring_write_meta(
     registrar = SimpleNamespace(
         self_rank_info=SimpleNamespace(cp_size=1, cp_rank=0, dkv_size=1),
         self_extractor=_PtrExtractor(src_base),
-        get_peer_rank_info=lambda name, rank: peer_ri,
+        get_registered_pools=lambda name, rank: SimpleNamespace(
+            info=peer_ri,
+            extractor=_PtrExtractor(dst_base),
+            pairs=(((0, 0), (0, 0)),),
+            has_host_pools=False,
+        ),
         get_peer_overlap=lambda ri, dp_rank: SimpleNamespace(ranks=[0]),
-        peer_extractor=lambda name, rank: _PtrExtractor(dst_base),
-        get_pool_mapping=lambda ri: {(0, 0): (0, 0)},
         should_send_pool=lambda targets, ri, lg, pi: True,
         get_kv_map=lambda ri, src, dst: mapper,
     )

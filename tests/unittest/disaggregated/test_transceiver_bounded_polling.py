@@ -984,7 +984,7 @@ def _make_cache_config(**overrides) -> SimpleNamespace:
 
 
 def _construct_worker_config(
-    monkeypatch, cache_config, *, world_size=1, allgather=None
+    monkeypatch, cache_config, *, world_size=1, allgather=None, kv_cache_manager=None
 ) -> TransferWorkerConfig:
     """Build a KvCacheTransceiverV2 with all collectives/native setup mocked out.
 
@@ -1043,7 +1043,7 @@ def _construct_worker_config(
     KvCacheTransceiverV2(
         mapping=mapping,
         dist=Mock(allgather=Mock(side_effect=allgather or (lambda value: [value] * world_size))),
-        kv_cache_manager=make_host_cache_manager(max_batch_size=4),
+        kv_cache_manager=kv_cache_manager or make_host_cache_manager(max_batch_size=4),
         cache_transceiver_config=cache_config,
     )
 
@@ -1175,6 +1175,63 @@ def test_transceiver_routes_bounce_capacity_to_agent_buffer(
     )
     assert worker_config.agent_buffer_size_mb == bounce_size_mb
     assert worker_config.agent_bounce_params == params
+
+
+def test_transceiver_auto_enables_bounce_only_for_sparse_handoff(monkeypatch) -> None:
+    monkeypatch.setattr(transceiver_mod, "use_pure_python_transfer_agent", lambda: False)
+    monkeypatch.setattr(transfer_mod, "use_pure_python_transfer_agent", lambda: False)
+    monkeypatch.setattr(transfer_mod.NixlTransferAgent, "supports_handle_retirement", True)
+
+    class _SparseHandoffManager(KVCacheManagerV2):
+        _sparse_handoff_depth = 24
+
+    class _DenseManager(KVCacheManagerV2):
+        _sparse_handoff_depth = None
+
+    def _make_stub_manager(cls: type[KVCacheManagerV2]) -> KVCacheManagerV2:
+        mgr = object.__new__(cls)
+        mgr.max_batch_size = 4
+        mgr.is_disagg = True
+        mgr.dtype = transceiver_mod.DataType.FP8
+        mgr.kv_cache_type = transceiver_mod.CacheTypeCpp.SELFKONLY
+        return mgr
+
+    # Ordinary dense manager with kv_cache_bounce_size_mb=0 keeps bounce disabled.
+    dense_cfg = _make_cache_config(kv_cache_bounce_size_mb=0)
+    dense_worker_cfg = _construct_worker_config(
+        monkeypatch, dense_cfg, kv_cache_manager=_make_stub_manager(_DenseManager)
+    )
+    assert dense_worker_cfg.agent_buffer_size_mb == 0
+    assert dense_cfg.kv_cache_bounce_size_mb == 0
+
+    # A sparse handoff manager exposing _sparse_handoff_depth > 0 auto-enables
+    # the internal 256 MiB bounce arena without changing cache_transceiver_config
+    # and disables direct-only agent recovery.
+    sparse_cfg = _make_cache_config(kv_cache_bounce_size_mb=0)
+    sparse_worker_cfg = _construct_worker_config(
+        monkeypatch, sparse_cfg, kv_cache_manager=_make_stub_manager(_SparseHandoffManager)
+    )
+    assert sparse_worker_cfg.agent_buffer_size_mb == 256
+    assert sparse_worker_cfg.recovery_fatal_callback is None
+    assert sparse_cfg.kv_cache_bounce_size_mb == 0
+
+    # Pure-Python NIXL agent has no C++ bounce arena and stays 0.
+    monkeypatch.setattr(transceiver_mod, "use_pure_python_transfer_agent", lambda: True)
+    py_cfg = _make_cache_config(kv_cache_bounce_size_mb=0)
+    py_worker_cfg = _construct_worker_config(
+        monkeypatch, py_cfg, kv_cache_manager=_make_stub_manager(_SparseHandoffManager)
+    )
+    assert py_worker_cfg.agent_buffer_size_mb == 0
+    assert py_cfg.kv_cache_bounce_size_mb == 0
+
+    # Explicit kv_cache_bounce_size_mb > 0 is preserved unchanged.
+    monkeypatch.setattr(transceiver_mod, "use_pure_python_transfer_agent", lambda: False)
+    explicit_cfg = _make_cache_config(kv_cache_bounce_size_mb=512)
+    explicit_worker_cfg = _construct_worker_config(
+        monkeypatch, explicit_cfg, kv_cache_manager=_make_stub_manager(_SparseHandoffManager)
+    )
+    assert explicit_worker_cfg.agent_buffer_size_mb == 512
+    assert explicit_cfg.kv_cache_bounce_size_mb == 512
 
 
 @pytest.mark.parametrize(

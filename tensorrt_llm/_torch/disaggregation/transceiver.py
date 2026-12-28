@@ -229,6 +229,32 @@ def _find_consensus_request_ids(request_ids_all_ranks, sync_size):
     return consensus
 
 
+_SPARSE_HANDOFF_DEFAULT_BOUNCE_SIZE_MB = 256
+
+
+def _resolve_agent_bounce_size_mb(
+    kv_cache_manager: KVCacheManagerV2,
+    cache_transceiver_config: CacheTransceiverConfig,
+) -> tuple[int, bool]:
+    """Resolve the internal TransferWorker bounce arena size without changing config.
+
+    Dense managers keep ``kv_cache_bounce_size_mb`` unchanged (default 0).
+    When ``kv_cache_bounce_size_mb == 0`` and the manager class defines a positive
+    ``_sparse_handoff_depth`` with the C++ NIXL transfer agent, default the internal
+    arena to 256 MiB for VRAM-to-DRAM sparse transfers while keeping
+    ``cache_transceiver_config`` unchanged.
+    """
+    configured = int(getattr(cache_transceiver_config, "kv_cache_bounce_size_mb", 0) or 0)
+    if configured > 0:
+        return configured, False
+    if use_pure_python_transfer_agent():
+        return 0, False
+    depth = getattr(type(kv_cache_manager), "_sparse_handoff_depth", None)
+    if type(depth) is not int or depth <= 0:
+        return 0, False
+    return _SPARSE_HANDOFF_DEFAULT_BOUNCE_SIZE_MB, True
+
+
 def _validate_fp4_mla_bridge_profile(
     mapping: Mapping,
     kv_cache_manager: KVCacheManagerV2,
@@ -259,7 +285,7 @@ def _validate_fp4_mla_bridge_profile(
         # The C++ agent bounce scatters into the destination on the receiver agent's threads,
         # which can still be writing after a failure is reported; the bridge cannot prove that
         # those writes stopped.
-        and cache_transceiver_config.kv_cache_bounce_size_mb == 0
+        and _resolve_agent_bounce_size_mb(kv_cache_manager, cache_transceiver_config)[0] == 0
         and not cache_transceiver_config.enable_pipelined_transfer
         and os.getenv("TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP") != "1"
         and os.getenv("TRTLLM_DISAGG_LAYERWISE") != "1"
@@ -492,10 +518,21 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         self._fp4_mla_bridge_enabled = enforce_physical_ownership
         self._context_first_ownership_logged = False
         ownership_capable = enforce_physical_ownership or self._context_first_ownership
+        effective_bounce_size_mb, bounce_auto_enabled = _resolve_agent_bounce_size_mb(
+            kv_cache_manager, cache_transceiver_config
+        )
+        if bounce_auto_enabled and mapping.rank == 0:
+            handoff_depth = getattr(type(kv_cache_manager), "_sparse_handoff_depth", None)
+            logger.info(
+                f"KvCacheTransceiverV2: auto-enabling {effective_bounce_size_mb} MiB "
+                f"transfer-agent bounce arena for sparse KV handoff "
+                f"(depth={handoff_depth}) without mutating "
+                f"cache_transceiver_config.kv_cache_bounce_size_mb"
+            )
         recovery_enabled = agent_recovery_supported(
             enforce_physical_ownership,
             self._context_first_ownership,
-            cache_transceiver_config.kv_cache_bounce_size_mb,
+            effective_bounce_size_mb,
         ) and (mapping.world_size == 1 or (ENABLE_MULTI_DEVICE and not mpi_disabled()))
         if mapping.world_size > 1:
             validation_error = None
@@ -579,8 +616,9 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                     self._fail_unproven_transfer if ownership_capable else None
                 ),
                 # kv_cache_bounce_size_mb sizes the C++ transfer-agent bounce buffer (one
-                # arena shared by send and receive); 0 disables it.
-                agent_buffer_size_mb=cache_transceiver_config.kv_cache_bounce_size_mb,
+                # arena shared by send and receive); 0 disables it (except sparse KV handoff
+                # auto-default).
+                agent_buffer_size_mb=effective_bounce_size_mb,
                 agent_bounce_params=cache_transceiver_config.agent_bounce_params,
                 agent_progress_thread_delay_us=(
                     cache_transceiver_config.nixl_progress_thread_delay_us

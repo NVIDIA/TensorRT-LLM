@@ -93,7 +93,10 @@ from tensorrt_llm._torch.disaggregation.native.messenger import (
     decode_message,
     receive_ready_replies,
 )
-from tensorrt_llm._torch.disaggregation.native.mixers.attention.peer import RingMapper
+from tensorrt_llm._torch.disaggregation.native.mixers.attention.peer import (
+    AttentionPolicy,
+    RingMapper,
+)
 from tensorrt_llm._torch.disaggregation.native.ownership import (
     PhysicalOperationState as _PhysicalOperationState,  # noqa: F401 -- native diagnostic alias
 )
@@ -197,10 +200,22 @@ class OlderReleaseRequestError(ValueError):
         self.req_info = req_info
 
 
+class _BounceDrainGroupStatus:
+    """Aggregate bounce scatter drain across multiple failed group members."""
+
+    def __init__(self, statuses: list[BindingsNixlTransferStatus]) -> None:
+        self._statuses = statuses
+
+    def wait_for_bounce_scatter_drain(self, timeout_ms: int = 0) -> bool:
+        return all(status.wait_for_bounce_scatter_drain(timeout_ms) for status in self._statuses)
+
+
 class _DestinationDrainUnproven(RuntimeError):
     """A failed bounce write may still have a remote scatter."""
 
-    def __init__(self, detail: Optional[str], status: BindingsNixlTransferStatus) -> None:
+    def __init__(
+        self, detail: Optional[str], status: BindingsNixlTransferStatus | _BounceDrainGroupStatus
+    ) -> None:
         super().__init__(detail)
         self.status = status
 
@@ -805,7 +820,7 @@ class _PendingSettlement:
     initial_report: Optional[list[bytes]]
     backend_done: bool = False
     report_error_logged: bool = False
-    bounce_status: Optional[BindingsNixlTransferStatus] = None
+    bounce_status: Optional[BindingsNixlTransferStatus | _BounceDrainGroupStatus] = None
     session: Optional["TxSession"] = None
 
 
@@ -1775,21 +1790,23 @@ class Sender(SenderBase):
     ) -> tuple[bool, Optional[str]]:
         recover = self._recover_agent
         assert recover is not None
-        retirement_event = None
+        retirement_events: list[threading.Event] = []
         disconnected_peer: Optional[str] = None
         disconnected_wait_s = 0.0
         timed_out_probe_peer: Optional[str] = None
         timed_out_probe_wait_s = 0.0
         fenced_probe_outcome: Optional[list[bool]] = None
         succeeded_peers: set[str] = set()
+        failed_peers: set[str] = set()
         peer_state_generation: Optional[int] = None
         probed_peers: set[str] = set()
 
         def finalize_peer_state() -> None:
             if peer_state_generation is not None:
-                failed = {
-                    peer for peer in (disconnected_peer, timed_out_probe_peer) if peer is not None
-                }
+                failed = set(failed_peers)
+                for peer in (disconnected_peer, timed_out_probe_peer):
+                    if peer is not None:
+                        failed.add(peer)
                 cleared = succeeded_peers - failed if failed else succeeded_peers
                 if cleared:
                     self._clear_peer_disconnect_failures_locked(
@@ -1861,24 +1878,50 @@ class Sender(SenderBase):
                             task._native_inflight += 1
                 try:
                     completed, detail = True, None
+                    peer_member_counts: dict[str, int] = defaultdict(int)
+                    for member in requests:
+                        peer_member_counts[member.remote_name] += 1
+                    peer_completed_counts: dict[str, int] = defaultdict(int)
+                    # Direct recovery runs only with the native agent, whose wait is interruptible.
+                    agent = cast("BindingsNixlTransferAgent", self._agent)
+                    # Submit every member of the group before waiting so mixed VRAM/DRAM
+                    # writes overlap in flight instead of serializing behind the first wait.
+                    submitted_statuses: list[
+                        tuple[TransferRequest, BindingsNixlTransferStatus, float]
+                    ] = []
                     for index, member in enumerate(requests):
                         with self._admission_lock:
                             if self._agent_failed:
-                                completed, detail = False, "NIXL agent recovery is pending"
+                                failed_peers.add(member.remote_name)
+                                if completed:
+                                    completed, detail = False, "NIXL agent recovery is pending"
                                 break
-                        status = None
+                        submit_started_at = time.monotonic()
+                        try:
+                            status = agent.submit_transfer_requests(member)
+                        except RuntimeError as error:
+                            wait_s = max(0.0, time.monotonic() - submit_started_at)
+                            failed_peers.add(member.remote_name)
+                            if completed:
+                                completed, detail = False, str(error)
+                                if self._is_remote_disconnect_detail(detail):
+                                    disconnected_peer = member.remote_name
+                                    disconnected_wait_s = wait_s
+                                    peer_state_generation = generation
+                            break
+                        submitted_statuses.append((member, status, submit_started_at))
+                        if index == 0 and on_submitted is not None:
+                            with disagg_diagnostics.suppress_diagnostic_errors():
+                                on_submitted()
+
+                    for member, status, submit_started_at in submitted_statuses:
                         retired = True
                         fenced_during_wait = False
                         wait_s = 0.0
-                        submit_started_at = time.monotonic()
+                        member_ok = False
+                        member_detail: Optional[str] = None
                         try:
-                            # Direct recovery runs only with the native agent, whose wait is interruptible.
-                            agent = cast("BindingsNixlTransferAgent", self._agent)
-                            status = agent.submit_transfer_requests(member)
-                            if index == 0 and on_submitted is not None:
-                                with disagg_diagnostics.suppress_diagnostic_errors():
-                                    on_submitted()
-                            completed = status.wait(
+                            member_ok = status.wait(
                                 timeout_ms=max(1, int(self._retirement_timeout_s * 1000)),
                                 stop_requested=lambda: self._agent_failed,
                             )
@@ -1888,59 +1931,83 @@ class Sender(SenderBase):
                                 self._agent_failed
                                 and wait_s < self._retirement_timeout_s - poll_slice_s
                             )
-                            if not completed:
-                                detail = status.last_status_str()
+                            if not member_ok:
+                                member_detail = status.last_status_str()
                         except RuntimeError as error:
                             wait_s = max(0.0, time.monotonic() - submit_started_at)
-                            completed, detail = False, str(error)
+                            member_ok, member_detail = False, str(error)
                         finally:
-                            if status is not None:
-                                if getattr(status, "in_progress", False) is True:
+                            if getattr(status, "in_progress", False) is True:
+                                retired = False
+                            else:
+                                try:
+                                    retired = status.release()
+                                except RuntimeError:
                                     retired = False
-                                else:
-                                    try:
-                                        retired = status.release()
-                                    except RuntimeError:
-                                        retired = False
                             if not retired:
-                                if (
-                                    status is not None
-                                    and fenced_during_wait
-                                    and member.remote_name in probed_peers
-                                ):
+                                if fenced_during_wait and member.remote_name in probed_peers:
                                     fenced_probe_outcome = [False]
                                     self.__dict__.setdefault("_fenced_probe_statuses", {})[
                                         id(status)
                                     ] = (member.remote_name, fenced_probe_outcome)
-                                retirement_event = threading.Event()
-                                self._unreleased_statuses.append((status, task, retirement_event))
+                                event = threading.Event()
+                                # Initial reservation covers the first unreleased handle;
+                                # each additional unreleased handle takes its own count so
+                                # _retire_unreleased_statuses balances task._native_inflight.
+                                if retirement_events:
+                                    with task.lock:
+                                        task._native_inflight += 1
+                                retirement_events.append(event)
+                                self._unreleased_statuses.append((status, task, event))
                                 with self._admission_lock:
                                     self._agent_failed = True
-                                completed, detail = False, "NIXL request awaits agent teardown"
+                                member_ok, member_detail = (
+                                    False,
+                                    "NIXL request awaits agent teardown",
+                                )
                             del status
-                        if not completed:
-                            if retired and self._is_remote_disconnect_detail(detail):
+                        if not member_ok:
+                            failed_peers.add(member.remote_name)
+                            if completed:
+                                completed, detail = False, member_detail
+                            if (
+                                retired
+                                and disconnected_peer is None
+                                and self._is_remote_disconnect_detail(member_detail)
+                            ):
                                 disconnected_peer = member.remote_name
                                 disconnected_wait_s = wait_s
                                 peer_state_generation = generation
-                            elif not retired and member.remote_name in probed_peers:
+                            elif (
+                                not retired
+                                and timed_out_probe_peer is None
+                                and member.remote_name in probed_peers
+                            ):
                                 timed_out_probe_peer = member.remote_name
                                 timed_out_probe_wait_s = wait_s
-                            break
-                        succeeded_peers.add(member.remote_name)
-                        peer_state_generation = generation
+                            continue
+                        peer_completed_counts[member.remote_name] += 1
+                        if (
+                            peer_completed_counts[member.remote_name]
+                            == peer_member_counts[member.remote_name]
+                        ):
+                            succeeded_peers.add(member.remote_name)
+                            peer_state_generation = generation
+                    del submitted_statuses
                 finally:
-                    if retirement_event is None:
+                    if not retirement_events:
                         with task.lock:
                             task._native_inflight -= 1
         if self._agent_failed:
             recover(generation)
         started_at = time.monotonic()
-        if retirement_event is not None and not retirement_event.wait(self._retirement_timeout_s):
-            # Keep the handle and its memory rooted. Ordinary error cleanup
-            # cannot safely recycle these buffers after retirement times out.
-            self._fail_agent_recovery(generation, getattr(task, "_unique_rid", -1), started_at)
-            raise SystemExit("NIXL agent retirement timed out")
+        for event in retirement_events:
+            remaining_s = max(0.0, self._retirement_timeout_s - (time.monotonic() - started_at))
+            if not event.wait(remaining_s):
+                # Keep the handle and its memory rooted. Ordinary error cleanup
+                # cannot safely recycle these buffers after retirement times out.
+                self._fail_agent_recovery(generation, getattr(task, "_unique_rid", -1), started_at)
+                raise SystemExit("NIXL agent retirement timed out")
         return completed, detail
 
     def _fail_agent_recovery(self, generation: int, request_id: int, started_at: float) -> None:
@@ -2032,34 +2099,66 @@ class Sender(SenderBase):
                 with task.lock:
                     task._native_inflight += 1
             try:
+                # Submit every member of the group before waiting so mixed VRAM/DRAM
+                # writes overlap in flight instead of serializing behind the first wait.
+                submitted_statuses: list[tuple[TransferRequest, TransferStatus]] = []
+                submit_error: Optional[RuntimeError] = None
+                bounce_enabled = getattr(self._agent, "bounce_enabled", False) is True
                 for index, member in enumerate(requests):
                     try:
                         status = self._agent.submit_transfer_requests(member)
                     except RuntimeError as error:
                         # The native bounce-capable agent raises only before it
                         # posts a request. Earlier members of a group were posted.
-                        if index > 0 or getattr(self._agent, "bounce_enabled", False) is not True:
-                            raise
-                        with session.lock if session is not None else nullcontext():
-                            _withdraw_kv_write_locked(session, task, peer_rank)
-                        raise _TransferNotSubmittedError(
-                            "NIXL could not create the transfer request"
-                        ) from error
+                        if bounce_enabled and index == 0:
+                            with session.lock if session is not None else nullcontext():
+                                _withdraw_kv_write_locked(session, task, peer_rank)
+                            raise _TransferNotSubmittedError(
+                                "NIXL could not create the transfer request"
+                            ) from error
+                        submit_error = error
+                        break
+                    submitted_statuses.append((member, status))
                     if index == 0 and on_submitted is not None:
                         with disagg_diagnostics.suppress_diagnostic_errors():
                             on_submitted()
-                    if not status.wait():
-                        detail = getattr(status, "last_status_str", lambda: None)()
+
+                completed, detail = True, None
+                undrained_statuses: list[BindingsNixlTransferStatus] = []
+                undrained_detail: Optional[str] = None
+                for member, status in submitted_statuses:
+                    try:
+                        member_ok = status.wait()
+                    except RuntimeError as error:
+                        if completed:
+                            completed, detail = False, str(error)
+                        continue
+                    if not member_ok:
+                        member_detail = getattr(status, "last_status_str", lambda: None)()
+                        if completed:
+                            completed, detail = False, member_detail
                         # The drain ACK may take a transfer timeout; the caller retains
                         # the status for _poll_in_doubt_transfers instead of blocking here.
-                        if (
-                            member.op == TransferOp.WRITE
-                            and getattr(self._agent, "bounce_enabled", False) is True
-                        ):
+                        if member.op == TransferOp.WRITE and bounce_enabled:
                             bounce_status = cast("BindingsNixlTransferStatus", status)
                             if not bounce_status.wait_for_bounce_scatter_drain(0):
-                                raise _DestinationDrainUnproven(detail, bounce_status)
-                        return False, detail
+                                undrained_statuses.append(bounce_status)
+                                if undrained_detail is None:
+                                    undrained_detail = member_detail
+                del submitted_statuses
+                if undrained_statuses:
+                    drain_status: BindingsNixlTransferStatus | _BounceDrainGroupStatus = (
+                        undrained_statuses[0]
+                        if len(undrained_statuses) == 1
+                        else _BounceDrainGroupStatus(undrained_statuses)
+                    )
+                    raise _DestinationDrainUnproven(undrained_detail, drain_status)
+                if submit_error is not None:
+                    if bounce_enabled:
+                        raise submit_error
+                    return False, detail if not completed else str(submit_error)
+                if not completed:
+                    return False, detail
                 return True, None
             finally:
                 with task.lock:
@@ -2277,7 +2376,7 @@ class Sender(SenderBase):
         write_meta: WriteMeta,
         initial_report: Optional[list[bytes]],
         *,
-        bounce_status: Optional[BindingsNixlTransferStatus] = None,
+        bounce_status: Optional[BindingsNixlTransferStatus | _BounceDrainGroupStatus] = None,
         session: Optional["TxSession"] = None,
     ) -> None:
         thread_idx = hash((write_meta.unique_rid, write_meta.peer_rank)) % self._num_threads
@@ -2930,7 +3029,9 @@ class Sender(SenderBase):
 
     @nvtx_range("_build_kv_write_meta")
     def _build_kv_write_meta(self, task: KVSendTask, req_info: RecvReqInfo) -> WriteMeta:
-        peer_ri = self._registrar.get_peer_rank_info(req_info.instance_name, req_info.instance_rank)
+        pools = self._registrar.get_registered_pools(req_info.instance_name, req_info.instance_rank)
+        peer_ri = pools.info
+        pool_layout = getattr(pools, "layout", None)
         self_ri = self._registrar.self_rank_info
         token_range = task._chunk.token_range
         # Only a piece short of the whole prompt runs the chunk projection below, and that is the
@@ -2944,7 +3045,11 @@ class Sender(SenderBase):
         timer = task._perf_timer
         if timer:
             timer.record_prepare_args_start(peer_ri.instance_rank)
-        targets = self._registrar.get_peer_overlap(peer_ri, peer_ri.dp_rank)
+        targets = (
+            self._registrar.get_peer_overlap(peer_ri, peer_ri.dp_rank)
+            if pool_layout is None
+            else self._registrar.get_peer_overlap(peer_ri, peer_ri.dp_rank, layout=pool_layout)
+        )
         expected_transfers = len(targets.ranks)
         # Recorded on the task as well: the count on the write meta settles the task, while the
         # handle has to answer how many writes are still out after one of them has already failed.
@@ -2962,17 +3067,14 @@ class Sender(SenderBase):
         size_specs: dict[tuple[str, str], list[tuple[int, int]]] = defaultdict(list)
         dst_device_id = peer_ri.device_id
         extractor = self._registrar.self_extractor
-        peer_extractor = self._registrar.peer_extractor(
-            peer_ri.instance_name, peer_ri.instance_rank
-        )
-        pool_mapping = self._registrar.get_pool_mapping(peer_ri)
+        peer_extractor = pools.extractor
         dst_block_ids_per_groups = req_info.block_ids_per_layer_groups
         src_block_ids_per_groups = task._chunk.block_ids_per_layer_groups
 
         # Aggregate fragments from all matching pools using numpy concatenation.
         # Send ownership is per pool: replicated pools elect one fan-in
         # owner, sharded pools keep head-duplication routing.
-        for (self_lg, self_pi), (peer_lg, peer_pi) in pool_mapping.items():
+        for (self_lg, self_pi), (peer_lg, peer_pi) in pools.pairs:
             if (self_lg, self_pi) in task._chunk.excluded_pool_views:
                 continue
             if not self._registrar.should_send_pool(targets, peer_ri, self_lg, self_pi):
@@ -2981,6 +3083,10 @@ class Sender(SenderBase):
             lg_info = extractor.page_table.layer_groups[self_lg]
             src_block_ids = src_block_ids_per_groups[self_lg]
             dst_block_ids = dst_block_ids_per_groups[peer_lg]
+            src_view = lg_info.pool_views[self_pi]
+            dst_view = peer_extractor.page_table.layer_groups[peer_lg].pool_views[peer_pi]
+            src_pool = get_physical_pool(extractor.page_table, self_lg, src_view.pool_idx)
+            dst_pool = get_physical_pool(peer_extractor.page_table, peer_lg, dst_view.pool_idx)
 
             ring_blocks = None
             # Extract regions: STATE = per-layer ptrs, PAGED = per-block ptrs
@@ -3018,12 +3124,25 @@ class Sender(SenderBase):
                 src_block_ids, dst_block_ids = src_block_ids[paired], dst_block_ids[paired]
                 if src_block_ids.size == 0:
                     continue
+                # Paired ordinals exclude holes. Check both physical extents
+                # before multiplying a peer-supplied slot by the pool stride.
+                if pools.has_host_pools and (
+                    src_block_ids.max() >= src_pool.num_slots
+                    or dst_block_ids.max() >= dst_pool.num_slots
+                ):
+                    raise ValueError("KV block outside registered pool bounds")
                 src_region = extractor.extract(src_block_ids, self_lg, self_pi)
                 dst_region = peer_extractor.extract(dst_block_ids, peer_lg, peer_pi)
                 ring_blocks = (paired, helix_stride, tpb)
 
             # Map and collect fragments (same for all layer types)
-            mapper = self._registrar.get_kv_map(peer_ri, (self_lg, self_pi), (peer_lg, peer_pi))
+            mapper = (
+                self._registrar.get_kv_map(peer_ri, (self_lg, self_pi), (peer_lg, peer_pi))
+                if pool_layout is None
+                else self._registrar.get_kv_map(
+                    peer_ri, (self_lg, self_pi), (peer_lg, peer_pi), layout=pool_layout
+                )
+            )
             if isinstance(mapper, RingMapper):
                 if ring_blocks is None:
                     raise ValueError("Ring mapping requires a paged cache group")
@@ -3046,14 +3165,7 @@ class Sender(SenderBase):
             else:
                 region_pair = mapper.map(src_region, dst_region)
             region_pairs = region_pair if isinstance(region_pair, list) else [region_pair]
-            src_view = lg_info.pool_views[self_pi]
-            dst_view = peer_extractor.page_table.layer_groups[peer_lg].pool_views[peer_pi]
-            memory_types = (
-                get_physical_pool(extractor.page_table, self_lg, src_view.pool_idx).memory_type,
-                get_physical_pool(
-                    peer_extractor.page_table, peer_lg, dst_view.pool_idx
-                ).memory_type,
-            )
+            memory_types = (src_pool.memory_type, dst_pool.memory_type)
             for rp in region_pairs:
                 if rp.src.memory.ptrs.size == 0:
                     continue
@@ -5546,6 +5658,18 @@ class Receiver(ReceiverBase):
             self._registrar.validate_dkv_topology(sender_info)
             self._registrar.validate_bounded_replay_compatible(sender_info)
             self._registrar.validate_swa_scale_compatible(sender_info)
+            if (
+                isinstance(self._registrar.self_rank_info, RankInfo)
+                and isinstance(sender_info, RankInfo)
+                and self._registrar.self_rank_info.attention is not None
+                and sender_info.attention is not None
+                and not AttentionPolicy(self._registrar.self_rank_info).check_peer_compatible(
+                    sender_info
+                )
+            ):
+                raise ValueError(
+                    "PeerRegistrar: peer attention configuration is incompatible with local rank."
+                )
             self._registrar.validate_cache_layout(sender_info)
         except ValueError as e:
             raise _record_incompatible(e) from e
@@ -7411,6 +7535,7 @@ class TransferWorker:
                 "per-descriptor NIXL transfers are in use."
             )
         self._registered_mem: list = []
+        self._kv_dram_registered_mem_ids: set[int] = set()
         try:
             self._register_kv_cache()
             if self._aux_buffer is not None:
@@ -7618,11 +7743,26 @@ class TransferWorker:
                     getattr(sender, "_fenced_probe_statuses", {}).clear()
                     if sender._shutdown_requested:
                         self._registered_mem.clear()
+                        kv_dram_ids = getattr(self, "_kv_dram_registered_mem_ids", None)
+                        if kv_dram_ids is not None:
+                            kv_dram_ids.clear()
                         return True
                     agent = self._new_agent()
                     try:
                         check_deadline()
+                        kv_dram_ids = getattr(self, "_kv_dram_registered_mem_ids", ())
                         for desc in self._registered_mem:
+                            if id(desc) in kv_dram_ids:
+                                wait_helper = getattr(
+                                    self, "_wait_for_kv_dram_registration_readiness", None
+                                )
+                                if wait_helper is not None:
+                                    wait_helper(desc.descs)
+                                else:
+                                    TransferWorker._wait_for_kv_dram_registration_readiness(
+                                        self, desc.descs
+                                    )
+                                check_deadline()
                             agent.register_memory(desc)
                             check_deadline()
                         descriptors = sender._remote_agent_descriptors | {
@@ -7678,17 +7818,53 @@ class TransferWorker:
                 )
                 return True
 
+    def _wait_for_kv_dram_registration_readiness(
+        self, memory_descs: list[tuple[int, int, int, str]]
+    ) -> None:
+        """Wait for KV DRAM pools to be committed and pinned before agent registration."""
+        config = getattr(self, "_config", None)
+        kvm = getattr(config, "kv_cache_manager", None) if config is not None else None
+        if kvm is None:
+            return
+        impl = getattr(kvm, "impl", None)
+        if impl is None:
+            if isinstance(kvm, KVCacheManagerV2):
+                raise RuntimeError(
+                    "KV DRAM transfer registration requires KVCacheManagerV2.impl with "
+                    "wait_for_sparse_registration()"
+                )
+            return
+        wait_fn = getattr(impl, "wait_for_sparse_registration", None)
+        if not callable(wait_fn):
+            raise RuntimeError(
+                "KV DRAM transfer registration requires native KVCacheManager.wait_for_sparse_registration()"
+            )
+        ranges = [(base_addr, size_bytes) for base_addr, size_bytes, _, _ in memory_descs]
+        wait_fn(ranges)
+
     def _register_kv_cache(self):
         assert self._rank_info.page_table is not None
+        kv_dram_ids = getattr(self, "_kv_dram_registered_mem_ids", None)
+        if kv_dram_ids is None:
+            kv_dram_ids = set()
+            self._kv_dram_registered_mem_ids = kv_dram_ids
         for memory_type in ("VRAM", "DRAM"):
             memory_descs = get_unique_pool_memory_descs(
                 self._rank_info.page_table, self._rank_info.device_id, memory_type
             )
             if memory_descs:
+                if memory_type == "DRAM":
+                    wait_helper = getattr(self, "_wait_for_kv_dram_registration_readiness", None)
+                    if wait_helper is not None:
+                        wait_helper(memory_descs)
+                    else:
+                        TransferWorker._wait_for_kv_dram_registration_readiness(self, memory_descs)
                 reg_memory_desc = RegMemoryDescs(memory_type, memory_descs)
                 self._agent.register_memory(reg_memory_desc)
                 logger.debug(f"Registered {memory_type} KV cache memory: {memory_descs}")
                 self._registered_mem.append(reg_memory_desc)
+                if memory_type == "DRAM":
+                    kv_dram_ids.add(id(reg_memory_desc))
 
     def _register_aux_buffer(self):
         assert self._aux_buffer is not None
@@ -7760,6 +7936,9 @@ class TransferWorker:
                     self._agent = None
                 _retire_unreleased_statuses(sender._unreleased_statuses)
                 self._registered_mem.clear()
+                kv_dram_ids = getattr(self, "_kv_dram_registered_mem_ids", None)
+                if kv_dram_ids is not None:
+                    kv_dram_ids.clear()
         watchdog = getattr(self, "_retirement_watchdog", None)
         if watchdog is not None:
             watchdog.require_retired()
@@ -7789,6 +7968,8 @@ class TransferWorker:
         # UCX shared GDRCopy caching otherwise retains the pinned pages until
         # a later registration. prepare_shutdown() retains registrations.
         agent = getattr(self, "_agent", None)
+        registered = getattr(self, "_registered_mem", None)
+        kv_dram_ids = getattr(self, "_kv_dram_registered_mem_ids", None)
         if agent is not None:
             try:
                 if getattr(agent, "bounce_enabled", False):
@@ -7798,18 +7979,24 @@ class TransferWorker:
                     )
             except Exception as e:  # observability only; never skip deregister/shutdown below
                 logger.debug(f"TransferWorker.shutdown: bounce counters unavailable: {e}")
-            registered = getattr(self, "_registered_mem", [])
-            while registered:
-                desc = registered.pop(0)
-                try:
-                    agent.deregister_memory(desc)
-                except Exception as e:
-                    logger.warning(f"TransferWorker.shutdown: deregister_memory failed: {e}")
+            if registered is not None:
+                while registered:
+                    desc = registered.pop(0)
+                    if kv_dram_ids is not None:
+                        kv_dram_ids.discard(id(desc))
+                    try:
+                        agent.deregister_memory(desc)
+                    except Exception as e:
+                        logger.warning(f"TransferWorker.shutdown: deregister_memory failed: {e}")
             try:
                 agent.shutdown()
             except Exception as e:
                 logger.warning(f"TransferWorker.shutdown: agent.shutdown error: {e}")
             self._agent = None
+        if registered is not None:
+            registered.clear()
+        if kv_dram_ids is not None:
+            kv_dram_ids.clear()
 
     def __del__(self):
         try:
