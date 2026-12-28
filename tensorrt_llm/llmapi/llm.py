@@ -1355,17 +1355,24 @@ class BaseLLM:
         Returns:
             `(prompt_token_ids, prompt, multimodal_params, encoder_input_token_ids)`
         """
+        has_mm_handoff = disaggregated_params is not None and (
+            disaggregated_params.multimodal_embedding_handles is not None
+            or disaggregated_params.multimodal_input_layout is not None
+            or disaggregated_params.mrope_position_ids_handle is not None
+            or disaggregated_params.mrope_position_deltas_handle is not None)
         prepared = None
         if isinstance(inputs, PreprocessedInputs):
             prepared = inputs
             if prepared.multimodal_params is not None:
                 self._validate_prepared_media(prepared.multimodal_params)
             inputs = prepared.prompt_token_ids
-            if not isinstance(inputs, list):
+            if prepared.multimodal_params is None and not has_mm_handoff:
+                # Keep flat arrays intact for the executor's int32 buffer.
+                inputs = TokensPrompt(prompt_token_ids=inputs)
+            elif not isinstance(inputs, list):
                 inputs = self._normalize_token_ids(inputs,
                                                    "inputs.prompt_token_ids")
-
-        if isinstance(inputs, dict):
+        elif isinstance(inputs, dict):
             inputs = self._copy_prompt_inputs(inputs)
             if "encoder_inputs" in inputs:
                 raise ValueError(
@@ -1410,8 +1417,10 @@ class BaseLLM:
         is_gen_only = (disaggregated_params is not None and
                        disaggregated_params.request_type == "generation_only")
 
-        if not is_gen_only and isinstance(inputs.get("prompt_token_ids"),
-                                          tuple):
+        if (not is_gen_only
+                and isinstance(inputs.get("prompt_token_ids"), tuple) and
+            (has_mm_handoff or inputs.get("multi_modal_data") is not None
+             or inputs.get("multi_modal_embeddings") is not None)):
             inputs["prompt_token_ids"] = list(inputs["prompt_token_ids"])
         if is_gen_only and is_mm_disagg and prepared is None:
             raise ValueError(

@@ -14,6 +14,7 @@ from queue import Empty, Queue
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
+import numpy as np
 import pytest
 import zmq
 
@@ -334,6 +335,28 @@ def _decode_llm() -> BaseLLM:
     llm._prepare_sampling_params = Mock(return_value=SamplingParams(
         max_tokens=1))
     return llm
+
+
+def test_prepared_context_keeps_array_and_checks_layout() -> None:
+    from tensorrt_llm.inputs.multimodal import MultimodalInputLayout
+
+    llm = _decode_llm()
+    llm.args.backend = "pytorch"
+    llm._hf_model_config = None
+    ids = np.array([1, 7, 2], dtype=np.int32)
+    handoff = DisaggregatedParams(request_type="context_only")
+    prompt: dict = {"prompt_token_ids": ids}
+    prepared = llm.preprocess(prompt, disaggregated_params=handoff)
+    with patch.object(RequestOutput, "_from_generation_result"):
+        llm.generate_async(prepared, disaggregated_params=handoff)
+    submitted = llm._executor.generate_async.call_args.args[0]
+    assert submitted is ids
+    np.testing.assert_array_equal(submitted, [1, 7, 2])
+
+    handoff.multimodal_input_layout = MultimodalInputLayout([1, 7, 3], [1], [1],
+                                                            [1])
+    with pytest.raises(ValueError, match="item runs"):
+        llm.generate_async(llm.preprocess(prompt), disaggregated_params=handoff)
 
 
 def _decode_keys(llm: BaseLLM, inputs: dict | PreprocessedInputs,
