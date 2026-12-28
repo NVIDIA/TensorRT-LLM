@@ -1895,6 +1895,7 @@ COLD_START_CACHE_ENV = (
     "CUDA_CACHE_PATH",
     "TRTLLM_CACHE_DIR",
     "TRTLLM_KERNEL_CACHE_DIR",
+    "TRTLLM_LOCAL_CACHE_DIR",
     "TRTLLM_DG_CACHE_DIR",
     "TRTLLM_GEN_JIT_CACHE_DIR",
     "TRTLLM_CUTE_DSL_CACHE_DIR",
@@ -1902,6 +1903,9 @@ COLD_START_CACHE_ENV = (
     "MINFER_FMHA_CACHE_DIR",
     "MM_SPARSE_ATTN_AOT_CACHE",
 )
+#: The roots under which TensorRT-LLM sets the paths of caches. A cold start
+#: always moves each one that is set.
+COLD_START_ROOT_ENV = ("TRTLLM_CACHE_DIR", "TRTLLM_KERNEL_CACHE_DIR", "TRTLLM_LOCAL_CACHE_DIR")
 #: Lets a server reuse the JIT builds of other processes.
 COLD_START_UNSET_ENV = ("TLLM_JIT_SHARE_DIR",)
 #: Default homes of those caches under HOME. One that grows during a cold start
@@ -1927,11 +1931,11 @@ def _is_in_dir(path: str, directory: str) -> bool:
 def cold_start_env(env: Dict[str, str], cold_dir: str) -> Dict[str, str]:
     """Return env with every compile and tuning cache moved under the empty cold_dir.
 
-    A cache variable with a path in TRTLLM_KERNEL_CACHE_DIR, as
-    tensorrt_llm.kernel_cache.configure() sets it, is removed. The server then
-    sets it again in the moved directory, where TensorRT-LLM manages it as it
-    does in the job: for instance, each rank locks a FlashInfer workspace of
-    its own.
+    A cache variable other than a root (COLD_START_ROOT_ENV) with a path in
+    TRTLLM_KERNEL_CACHE_DIR, as tensorrt_llm.kernel_cache.configure() sets it,
+    is removed. The server then sets it again in the moved directory, where
+    TensorRT-LLM manages it as it does in the job: for instance, each rank
+    locks a FlashInfer workspace of its own.
     """
     env = dict(env)
     # One-letter names: MPI and ZeroMQ create Unix sockets under TMPDIR, and a
@@ -1945,7 +1949,7 @@ def cold_start_env(env: Dict[str, str], cold_dir: str) -> Dict[str, str]:
             continue
         if (
             kernel_cache_dir
-            and name != "TRTLLM_KERNEL_CACHE_DIR"
+            and name not in COLD_START_ROOT_ENV
             and _is_in_dir(env[name], kernel_cache_dir)
         ):
             del env[name]

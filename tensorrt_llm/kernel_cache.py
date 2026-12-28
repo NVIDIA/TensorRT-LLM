@@ -41,7 +41,8 @@ starts afresh only the units of its caches.
   unit that the load copied and that a prune or a quarantine removed since. Of the objects that
   the load found missing or damaged, it writes again those that the job built with the same
   contents, and removes the other damaged ones. It removes nothing else. A unit whose origin it
-  cannot tell, from the load or from the job, is not added.
+  cannot tell, from the load or from the job, is not added. A type is not stored when a directory
+  of it cannot be listed.
 * ``prune`` removes from every type of the store the units that no job added or read in the last
   ``--keep-days`` days, unless another prune did so in the last hour or so, and the units whose
   objects are missing, which a later store can add again, and the quarantined records older than
@@ -627,20 +628,43 @@ def _skipped(relative: PurePosixPath, cache: Cache) -> bool:
     )
 
 
-def _cache_files(path: Path, cache: Cache) -> list[tuple[PurePosixPath, Path]]:
-    """The files of ``cache`` in its directory ``path`` that a store keeps, by path in ``path``."""
+def _tree_files(top: Path) -> list[Path]:
+    """The regular files in the directory ``top`` and in its directories, not through symlinks.
+
+    Unlike :func:`os.walk`, the search does not skip a directory that it cannot list.
+
+    Raises:
+        OSError: A directory cannot be listed, or the type of an entry in it cannot be read.
+    """
     files = []
-    if not path.is_dir() or path.is_symlink():
-        return files
-    for parent, dirnames, filenames in os.walk(path):
-        dirnames[:] = [d for d in dirnames if not Path(parent, d).is_symlink()]
-        for filename in filenames:
-            file = Path(parent, filename)
-            if file.is_symlink() or not file.is_file():
-                continue
-            relative = PurePosixPath(file.relative_to(path).as_posix())
-            if not _skipped(relative, cache):
-                files.append((relative, file))
+    pending = [top]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                mode = entry.stat(follow_symlinks=False).st_mode
+                if stat.S_ISDIR(mode):
+                    pending.append(Path(entry.path))
+                elif stat.S_ISREG(mode):
+                    files.append(Path(entry.path))
+    return files
+
+
+def _cache_files(path: Path, cache: Cache) -> list[tuple[PurePosixPath, Path]]:
+    """The files of ``cache`` in its directory ``path`` that a store keeps, by path in ``path``.
+
+    Raises:
+        OSError: A directory in ``path`` cannot be listed, or the type of an entry cannot be read.
+    """
+    try:
+        if not stat.S_ISDIR(os.lstat(path).st_mode):
+            return []
+    except FileNotFoundError:
+        return []
+    files = []
+    for file in _tree_files(path):
+        relative = PurePosixPath(file.relative_to(path).as_posix())
+        if not _skipped(relative, cache):
+            files.append((relative, file))
     return files
 
 
@@ -666,20 +690,16 @@ def unit_key(cache: Cache, relative: PurePosixPath) -> str:
     return relative.as_posix()
 
 
-def collect_units(root: Path, digests: Mapping[str, str]) -> dict[str, dict[str, dict[str, Path]]]:
-    """The files of the kernel cache directory ``root`` that the store keeps.
+def _cache_units(path: Path, cache: Cache) -> dict[str, dict[str, Path]]:
+    """The files of ``cache`` in its directory ``path`` that the store keeps, by unit and path.
 
-    Returns:
-        By variable of the cache, unit and path in the cache's directory.
+    Raises:
+        OSError: A directory in ``path`` cannot be listed, or the type of an entry cannot be read.
     """
-    units: dict[str, dict[str, dict[str, Path]]] = {}
-    for name, path in cache_dirs(root, digests).items():
-        cache = _CACHE_BY_ENV[name]
-        for relative, file in _cache_files(path, cache):
-            if relative.name in cache.node_files:
-                continue
-            key = unit_key(cache, relative)
-            units.setdefault(name, {}).setdefault(key, {})[relative.as_posix()] = file
+    units: dict[str, dict[str, Path]] = {}
+    for relative, file in _cache_files(path, cache):
+        if relative.name not in cache.node_files:
+            units.setdefault(unit_key(cache, relative), {})[relative.as_posix()] = file
     return units
 
 
@@ -1366,7 +1386,7 @@ def _plan_type(
 
     A unit that the pool lacks is new, unless the load copied all of its files: a prune or a
     quarantine then removed it from the pool since, and the job did not build it again. A unit
-    with a file that went since :func:`collect_units` listed it is left out.
+    with a file that went since the store listed it is left out.
 
     Args:
         loaded_at: When the load made the kernel cache directory (:func:`_file_usage`).
@@ -1508,7 +1528,8 @@ def publish_units(
     A job that would add more than ``max_bytes`` bytes adds nothing. Nothing else of the pool is
     removed or replaced; :func:`prune_store` removes what no job added or read lately. When the
     marker of ``source``, or the status of a file, cannot be read, the store does not know which
-    files the load copied, and does not store the units concerned.
+    files the load copied, and does not store the units concerned. A type is not stored when a
+    directory of it cannot be listed, as its units could then miss files.
 
     Each type is stored on its own, and a type that fails is tried once more (:func:`_try_twice`).
 
@@ -1534,7 +1555,7 @@ def publish_units(
     publisher = safe_name(
         "-".join(part for part in (name, scope, f"node{node}") if part), shorten=True
     )
-    collected = collect_units(source, digests)
+    directories = cache_dirs(source, digests)
     if loaded_at is not None and _atime_moves(source) is False:
         log(
             f"reads do not move atime on in {source}, so the store lists no unit as read: a "
@@ -1544,7 +1565,13 @@ def publish_units(
     plans = []
     for variable, unit_type in types.items():
         label = _type_name(unit_type)
-        units = collected.get(variable, {})
+        # A unit with a directory that the search skipped would go into the pool without its files.
+        _, units = _try_twice(
+            f"not storing {label}", _cache_units, directories[variable], unit_type.cache
+        )
+        if units is None:
+            stored = False
+            continue
         if not units and label not in bad:
             continue
         _, plan = _try_twice(
@@ -2038,7 +2065,14 @@ def usage(source: Path) -> dict:
     """
     loaded_at = _loaded_at(source)
     caches = {}
-    for variable, units in collect_units(source, source_digests()).items():
+    for variable, path in cache_dirs(source, source_digests()).items():
+        try:
+            units = _cache_units(path, _CACHE_BY_ENV[variable])
+        except OSError as error:
+            log(f"cannot list {path}: {error}")
+            continue
+        if not units:
+            continue
         row = dict.fromkeys(
             (
                 f"{kind}_{what}"

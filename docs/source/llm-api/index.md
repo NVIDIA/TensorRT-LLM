@@ -425,7 +425,8 @@ build again either. `load` does not copy FlashInfer builds when
 lists which units of the pool the job read, apart from the records that `load`
 reads. It does not add again a unit that the job loaded and that a prune or a
 quarantine removed since, and it does not add a unit when it cannot tell whether
-`load` copied its files. Of the files that `load` found missing or damaged,
+`load` copied its files. It stores no units of a cache when it cannot list a
+directory of that cache. Of the files that `load` found missing or damaged,
 `store` writes again those that the job built with the same contents, and
 removes the other damaged ones; it removes nothing else. Run `store` once every
 process that uses the directory has exited, since a process that still runs can
