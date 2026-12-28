@@ -527,13 +527,26 @@ def _read_marker(directory: Path, strict: bool = False) -> dict | None:
     """
     path = directory / MARKER
     try:
-        if not stat.S_ISREG(os.lstat(path).st_mode):
-            return None
-        marker = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(marker, dict) or not isinstance(marker.get("loaded_at_ns"), int):
-            raise ValueError("it records no time of a load")
+        # One open checks and reads the same file: a link fails to open, and a FIFO opens at once.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return None
+    except OSError:
+        if strict:
+            raise
+        return None
+    try:
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("it is not a regular file")
+            chunks = []
+            while chunk := os.read(fd, _CHUNK):
+                chunks.append(chunk)
+        finally:
+            os.close(fd)
+        marker = json.loads(b"".join(chunks).decode("utf-8"))
+        if not isinstance(marker, dict) or not isinstance(marker.get("loaded_at_ns"), int):
+            raise ValueError("it records no time of a load")
     except OSError:
         if strict:
             raise
@@ -1988,8 +2001,9 @@ def store_unit_types(store: Path, failed: list[str] | None = None) -> list[UnitT
 
     Args:
         failed: Gets the path in ``store`` of each directory that cannot be listed and of each type
-            whose key cannot be read, which are left out. A type without a key, as a first store
-            makes it, has no records and is left out too.
+            whose key cannot be read, which are left out. A type without a key is left out too. A
+            store writes the key before the type's first record, so a type without a key goes
+            into ``failed`` when it has records.
     """
     caches = {cache.subdir: cache for cache in CACHES}
     types = []
@@ -2009,19 +2023,36 @@ def store_unit_types(store: Path, failed: list[str] | None = None) -> list[UnitT
     for root in entries(store / LAYOUT):
         for directory in entries(root):
             cache = caches.get(directory.name)
-            for path in entries(directory) if cache else ():
+            if cache is None:
+                continue
+            for path in entries(directory):
                 try:
                     _check_owned(path / TYPE_KEY)
                     key = json.loads((path / TYPE_KEY).read_text(encoding="utf-8"))
                     if not isinstance(key, dict) or key.pop("cache", None) != cache.subdir:
                         raise StoreError(f"{path / TYPE_KEY} is not the key of a type")
                 except (FileNotFoundError, NotADirectoryError):
+                    if _has_records(path):
+                        fail(path, StoreError(f"{path / TYPE_KEY} is missing, but records are not"))
                     continue
                 except (OSError, ValueError, StoreError) as error:
                     fail(path, error)
                     continue
                 types.append(UnitType(cache, path, key))
     return types
+
+
+def _has_records(path: Path) -> bool:
+    """Whether the directory ``path`` of a type has records, or cannot be listed to tell."""
+    try:
+        with os.scandir(path / UNITS) as entries:
+            return any(
+                entry.name.endswith(".json") and not entry.name.startswith(".") for entry in entries
+            )
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
 
 
 def _prune_turn(unit_type: UnitType, interval: float) -> bool:
