@@ -57,8 +57,9 @@ Arguments:
                    Required unless --exists is given; not allowed with --list.
   --properties     Write the artifact's properties (storage API JSON) instead of the file.
   --exists         Write no file; print "<url> <sha1>" for the artifact.
-  --dispatcher     Print the full package location as with --exists. Download its dispatcher
-                   archive, or the package itself if the build has no dispatcher archive.
+  --dispatcher     Print the full package location as with --exists. Try the dispatcher archive
+                   first. If it is absent or retries run out, download the full package instead.
+                   A rejected credential stops the read.
   --list           Print the name of each file directly in the folder <directory-path>, a
                    legacy or layout path that may end in "/", one name per line.
 
@@ -394,18 +395,22 @@ read_artifact() {
     if [[ "$MODE" == dispatcher ]]; then
         # Check the exact worker package even on a fat image cache hit. An older
         # slurm_install.sh also needs its URL. The two BOLT variants share one source tree.
-        PACKAGE_LOCATION="$(file_url) $SHA1"
+        PACKAGE_URL="$(file_url)"
         local package_path="$LAYOUT_PATH" package_sha1="$SHA1" name="${LAYOUT_PATH##*/}"
         LAYOUT_PATH="${package_path%/*}/dispatcher-${name#bolted-}"
-        with_retries lookup_step
+        # A retry can find that the archive disappeared after the first lookup.
+        with_retries lookup_step && with_retries fetch_step
         rc=$?
+        # Report the worker's checksum. A fallback download can refresh it.
+        SHA1="$package_sha1"
         if (( rc == FETCH_ABSENT )); then
             log "No dispatcher archive at $LAYOUT_PATH; downloading the full package."
-            LAYOUT_PATH="$package_path"
-            SHA1="$package_sha1"
-        elif (( rc != 0 )); then
+        elif (( rc == FETCH_TRANSFER_FAILED )); then
+            log "WARNING: Could not read $LAYOUT_PATH after retries; downloading the full package."
+        else
             return "$rc"
         fi
+        LAYOUT_PATH="$package_path"
     fi
     # The lookup found the file, so a failed download is a transfer failure, unless a new lookup
     # shows that the file is gone.
@@ -553,7 +558,7 @@ case $? in
         if [[ "$MODE" == exists ]]; then
             printf '%s %s\n' "$(file_url)" "$SHA1"
         elif [[ "$MODE" == dispatcher ]]; then
-            printf '%s\n' "$PACKAGE_LOCATION"
+            printf '%s %s\n' "$PACKAGE_URL" "$SHA1"
         fi
         log "served-by=aws path=$LAYOUT_PATH"
         exit 0

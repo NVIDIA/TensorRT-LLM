@@ -512,8 +512,32 @@ def cachedWheelHasRequiredBolt(String sourcePath, String netrcPath)
     }
 }
 
-// Copies an earlier build's packaged builds into this run's directory on artifactory.nvidia.com,
-// with the copy API of that instance. A missing required artifact triggers a rebuild.
+// Copy or upload the required files first. A failed cache reuse must not leave an
+// old dispatcher archive next to a newly built worker package.
+def transferBuildArtifacts(artifacts, String operation, Closure transfer)
+{
+    def optional = []
+    for (name in artifacts.keySet().toList()) {
+        if (name.startsWith("dispatcher-")) {
+            optional.add(name)
+        } else {
+            transfer(name)
+        }
+    }
+    for (name in optional) {
+        try {
+            transfer(name)
+        } catch (Exception e) {
+            if (FailureClassifier.hasInterruption(e)) {
+                throw e
+            }
+            echo "WARNING: Could not ${operation} ${name}. Dispatchers can use the full package."
+        }
+    }
+}
+
+// Copies an earlier build's packaged builds into this run's directory on artifactory.nvidia.com.
+// Only required artifacts need to pass the cache checks.
 def copyCachedArtifacts(stageName, reuseArtifactPath, artifacts)
 {
     def reused = false
@@ -531,18 +555,15 @@ def copyCachedArtifacts(stageName, reuseArtifactPath, artifacts)
                 netrcPath = "${pwd(tmp: true)}/artifactory-netrc-${UUID.randomUUID().toString()}"
                 trtllm_utils.writeArtifactoryNetrc(netrcPath)
                 def absent = []
-                def artifactKeys = artifacts.keySet().toList()
-                def toCopy = []
-                for (artifactKey in artifactKeys) {
-                    def legacyPath = "${reuseArtifactPath}/${artifactKey}"
-                    if (!cachedArtifactExists(legacyPath, netrcPath)) {
-                        // Older builds have no dispatcher archive. The dispatcher can use the full package.
-                        if (!artifactKey.startsWith("dispatcher-")) {
-                            absent.add(legacyPath)
-                        }
+                for (artifactKey in artifacts.keySet().toList()) {
+                    if (artifactKey.startsWith("dispatcher-")) {
                         continue
                     }
-                    toCopy.add(artifactKey)
+                    def legacyPath = "${reuseArtifactPath}/${artifactKey}"
+                    if (!cachedArtifactExists(legacyPath, netrcPath)) {
+                        absent.add(legacyPath)
+                        continue
+                    }
                     def spec = artifacts[artifactKey]
                     if (spec instanceof Map && spec.requireBolt) {
                         def sourcePath = "${sourceRoot}/${artifactKey}"
@@ -555,7 +576,7 @@ def copyCachedArtifacts(stageName, reuseArtifactPath, artifacts)
                     error("Cached artifacts are not reusable on aws: ${absent.join(', ')}")
                 }
                 def copyApi = "${LLM_ARTIFACTS_LOCATIONS.aws.root}/api/copy"
-                for (artifactKey in toCopy) {
+                transferBuildArtifacts(artifacts, "copy") { artifactKey ->
                     def sourcePath = "${sourceRoot}/${artifactKey}"
                     def targetPath = "${targetRoot}/${artifactKey}"
                     echo "Copying cached artifact ${sourcePath} to ${targetPath}"
@@ -564,7 +585,11 @@ def copyCachedArtifacts(stageName, reuseArtifactPath, artifacts)
                         "${copyApi}/${sourcePath.replace('+', '%2B')}?to=/${targetPath.replace('+', '%2B')}",
                         netrcPath)
                     if (!(status ==~ /2\d\d/)) {
-                        error(artifactoryFailureMessage("aws", targetPath, status, "deploy"))
+                        if (artifactKey.startsWith("dispatcher-")) {
+                            echo "WARNING: Could not copy ${sourcePath} (HTTP ${status}). Dispatchers can use the full package."
+                        } else {
+                            error(artifactoryFailureMessage("aws", targetPath, status, "deploy"))
+                        }
                     }
                 }
                 reused = true
@@ -587,12 +612,12 @@ def copyCachedArtifacts(stageName, reuseArtifactPath, artifacts)
 // upload, so metadata and bytes cannot disagree.
 def uploadArtifacts(artifacts, prefix, retryTimes, serverId)
 {
-    for (it in artifacts) {
-        def uploadpath = it.key
-        def filepath = it.value instanceof Map ? it.value.path : it.value
-        def props = it.value instanceof Map ? it.value.props : null
+    transferBuildArtifacts(artifacts, "upload") { uploadpath ->
+        def artifact = artifacts[uploadpath]
+        def filepath = artifact instanceof Map ? artifact.path : artifact
+        def props = artifact instanceof Map ? artifact.props : null
         def propsField = props ? ",\n                        \"props\": \"${props}\"" : ""
-        def flatField = it.value instanceof Map && it.value.flat ? ",\n                        \"flat\": \"true\"" : ""
+        def flatField = artifact instanceof Map && artifact.flat ? ",\n                        \"flat\": \"true\"" : ""
         def spec = """{
                     "files": [
                         {
@@ -851,7 +876,9 @@ def runLLMBuild(pipeline, buildFlags, cpuArch, versionOverride, artifacts)
         }
 
         // Use the packaged source, not the test job's checkout. BOLT only changes the binaries.
-        sh(label: "Package worker and dispatcher files", script: """
+        // A failed tar can leave a partial archive. Only return its name on success.
+        String dispatcherName = "dispatcher-${tarName}"
+        def packaged = sh(label: "Package worker and dispatcher files", returnStdout: true, script: """
             mkdir -p TensorRT-LLM/attribution
             for file in missing_files.json import_payload.json file_mappings.json; do
                 cp "${LLM_ROOT}/cpp/build/attribution/\$file" TensorRT-LLM/attribution/ || true
@@ -862,17 +889,25 @@ def runLLMBuild(pipeline, buildFlags, cpuArch, versionOverride, artifacts)
                 cp -r "${LLM_ROOT}/\$fmha/\$file" "TensorRT-LLM/\$fmha/"
             done
             rm -f '${tarName}'
-            pigz --version || true
+            pigz --version >&2 || true
             tar --use-compress-program='pigz -k' -cf '${tarName}' TensorRT-LLM/
             src=TensorRT-LLM/src
-            tar -czf 'dispatcher-${tarName}' \\
+            if tar -czf '${dispatcherName}' \\
                 "\$src"/jenkins/scripts "\$src"/jenkins/config "\$src"/jenkins/ci_versions.properties \\
                 "\$src"/tests/integration/test_lists "\$src"/tests/integration/defs/conftest.py \\
                 "\$src"/tests/integration/defs/.test_durations* "\$src"/tests/integration/defs/perf/_model_paths.py \\
-                "\$src"/tests/scripts/perf-sanity "\$src"/tests/test_common
-        """)
+                "\$src"/tests/scripts/perf-sanity "\$src"/tests/test_common; then
+                echo '${dispatcherName}'
+            else
+                rm -f '${dispatcherName}' || true
+            fi
+        """).trim()
         artifacts[tarName] = tarName
-        artifacts["dispatcher-${tarName}"] = "dispatcher-${tarName}"
+        if (packaged == dispatcherName) {
+            artifacts[dispatcherName] = dispatcherName
+        } else {
+            echo "WARNING: Could not create ${dispatcherName}. Dispatchers can use ${tarName}."
+        }
     }
 
     // BOLT consume (premerge): opt-in via BOLT_CONSUME_ENABLED. Pull the branch's
