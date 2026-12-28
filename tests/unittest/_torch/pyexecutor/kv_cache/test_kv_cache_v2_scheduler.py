@@ -1517,6 +1517,38 @@ class TestInflightPrefixWait:
         out = sched.schedule_request(reqs, set())
         assert ids(out.context_requests) == [0]
 
+    @pytest.mark.parametrize("source_fits", [True, False])
+    def test_source_decides_fallback_before_local_gen_admission(self, source_fits):
+        mgr = self.make_manager(
+            resize_context_fn=lambda req, n: source_fits or req.py_request_id != 1
+        )
+        mgr.has_remote_cache_level = False
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=100000,
+            ctx_chunk_config=(None, 64),
+            recover_lost_kv_per_rank=False,
+            enable_recompute_pause=False,
+        )
+        owner = self._owner_in_flight(sched)
+        source = self.make_request(1, shared=False)
+        source.py_csa2_remote_tail_mode = "source"
+        waiter, ordinary, init = (
+            self.make_request(2),
+            self.make_request(3, shared=False),
+            make_disagg_request(4),
+        )
+        # A local INIT success must not suppress fallback or consume two admissions.
+        out = sched.schedule_request([owner, init, source, waiter, ordinary], {0})
+        assert out.context_requests == [source if source_fits else ordinary]
+        assert out.fitting_disagg_gen_init_requests == [init]
+        mgr.prepare_disagg_gen_init.assert_called_once_with(init)
+        if not source_fits:
+            # A rolled-back INIT must not cost this peer a prefix wait.
+            for _ in range(MAX_WAIT_PASSES - 1):
+                assert not sched.schedule_request([owner, waiter], {0}).context_requests
+            assert sched.schedule_request([owner, waiter], {0}).context_requests == [waiter]
+
     def test_source_refusal_replans_only_ordinary_prefix_waiters(self):
         mgr = self.make_manager(resize_context_fn=lambda req, n: req.py_request_id != 0)
         sched = make_scheduler(
@@ -4351,12 +4383,8 @@ class TestDeadlockDetection:
 
 
 class TestPEFT:
-    @pytest.mark.parametrize("retained_adapter", [None, 0, 1])
-    @pytest.mark.parametrize("pending_termination", [False, True])
-    def test_executor_defers_lora_while_cancelled_request_retains_adapter(
-        self, retained_adapter, pending_termination
-    ):
-        """Do not reuse hidden adapter capacity before normal cancellation cleanup."""
+    @staticmethod
+    def _executor(max_batch_size=100):
         mgr = make_kv_cache_manager()
         peft = make_peft_cache_manager(max_device_pages=1, pages_per_task=1)
         engine = object.__new__(PyExecutor)
@@ -4367,7 +4395,9 @@ class TestPEFT:
             "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor",
             members=("model_engine", "dense_dwdp_manager"),
         )
-        engine.scheduler = make_scheduler(mgr, peft_cache_manager=peft)
+        engine.scheduler = make_scheduler(
+            mgr, max_batch_size=max_batch_size, peft_cache_manager=peft
+        )
         engine.kv_cache_manager = mgr
         engine._maybe_record_hang_diagnostic_phase = Mock()
         engine._get_ctx_mla_kv_len_cap = lambda: None
@@ -4375,6 +4405,67 @@ class TestPEFT:
         engine.enable_attention_dp = False
         engine.enable_batch_waiting = False
         engine.inflight_req_ids = set()
+        engine._is_kv_manager_v2 = True
+        engine.canceled_req_ids = set()
+        return engine
+
+    def test_cleanup_preserves_a_received_lora_kv_retry(self):
+        engine = self._executor()
+        mgr = engine.kv_cache_manager
+        mgr.has_cache_tier_below_gpu = False
+        pages = []
+
+        def claim_page(req):
+            return bool(pages and pages.pop())
+
+        mgr.try_allocate_generation.side_effect = claim_page
+        mgr.prepare_disagg_gen_init.side_effect = claim_page
+        sched = engine.scheduler
+        sched.enable_recompute_pause = False
+        received = make_gen_request(2, lora_task_id=7)
+        received.state_value = LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE.value
+        received.is_child = False
+        received.py_request_termination_requested = False
+        assert sched.schedule_request([received], set()).kv_blocked_ids == {2}
+
+        engine.active_requests = [received]
+        engine._pending_response_terminations = [make_gen_request(3, lora_task_id=7)]
+        engine._cancelled_disagg_model_request_ids = lambda: set()
+        assert not engine._schedule()[0].generation_requests
+
+        # The received request still owns the next retry ahead of a new transfer.
+        pages.append(1)
+        out = sched.schedule_request([make_disagg_request(1), received], set())
+        assert out.generation_requests == [received]
+
+    def test_cleanup_preserves_the_hidden_decode_turn(self):
+        engine = self._executor(max_batch_size=1)
+        sched = engine.scheduler
+        plain, waiting = make_gen_request(1), make_gen_request(2, lora_task_id=7)
+        waiting.py_request_termination_requested = False
+        engine.active_requests = [plain, waiting]
+        engine._pending_response_terminations = []
+        engine._cancelled_disagg_model_request_ids = lambda: set()
+        sched.set_gen_paused_ids(frozenset(), frozenset({1}))
+        first = engine._schedule()[0].generation_requests
+        assert first == [plain]
+        sched.note_decode_forward(first)
+        sched.set_gen_paused_ids(frozenset())
+        engine._pending_response_terminations = [make_gen_request(3, lora_task_id=7)]
+        during = engine._schedule()[0].generation_requests
+        assert during == [plain]
+        sched.note_decode_forward(during)
+        engine._pending_response_terminations.clear()
+        assert engine._schedule()[0].generation_requests == [waiting]
+
+    @pytest.mark.parametrize("retained_adapter", [None, 0, 1])
+    @pytest.mark.parametrize("pending_termination", [False, True])
+    def test_executor_defers_lora_while_cancelled_request_retains_adapter(
+        self, retained_adapter, pending_termination
+    ):
+        """Do not reuse hidden adapter capacity before normal cancellation cleanup."""
+        engine = self._executor()
+        mgr = engine.kv_cache_manager
         held = make_ctx_request(0, 100, is_first_context_chunk=False, lora_task_id=retained_adapter)
         other_adapter = make_ctx_request(1, 100, lora_task_id=1)
         no_adapter = make_ctx_request(2, 100)
@@ -5743,6 +5834,7 @@ class TestGenHandoffSeat:
         )
         sched = make_scheduler(mgr, enable_recompute_pause=False)
         init = make_disagg_request(1)
+        mgr.kv_cache_map[1].capacity = 0  # A failed lookup can leave an empty cache.
         init.is_generation_only_request = True
         init.py_decoding_iter = 0
         decode = make_gen_request(0)
@@ -5755,6 +5847,26 @@ class TestGenHandoffSeat:
         out = sched.schedule_request([init, decode], set())
         assert ids(out.generation_requests) == ([] if replace else [0])
         assert ids(out.fitting_disagg_gen_init_requests) == ([1] if replace else [])
+
+    @pytest.mark.parametrize("holder_first", [True, False])
+    def test_blocked_decode_cannot_strand_an_init_with_a_prefix(self, holder_first):
+        pages = []
+        mgr = make_kv_cache_manager(
+            tokens_per_block=32,
+            has_cache_tier_below_gpu=False,
+            prepare_disagg_gen_init_fn=lambda req: bool(pages and pages.pop()),
+            try_allocate_generation_fn=lambda req: bool(holder_first and pages and pages.pop()),
+        )
+        sched = make_scheduler(mgr, enable_recompute_pause=False)
+        holder, decode = make_disagg_request(1), make_gen_request(2)
+        holder.context_current_position = 32
+        mgr.kv_cache_map[1].capacity = 32
+        requests = [holder, decode] if holder_first else [decode, holder]
+        assert sched.schedule_request(requests, set()).kv_blocked_ids == {2}
+        # The older holder needs the only free page. In the reverse order the
+        # decode still cannot grow, but the holder can finish its allocation.
+        pages.append(1)
+        assert sched.schedule_request(requests, set()).fitting_disagg_gen_init_requests == [holder]
 
     def test_stall_victim_follows_arrival_order(self):
         mgr = make_kv_cache_manager(
@@ -9538,6 +9650,24 @@ class TestShortestFirstStarvation:
             assert [s.context_chunk_size for s in shorts[:3]] == [2100, 2100, 1920]
             assert long.context_chunk_size == 2048
 
+    @pytest.mark.parametrize("remaining", [64, 256])
+    def test_starved_last_chunk_reserves_its_draft(self, remaining):
+        sched = _make_srpt_scheduler(budget=1024, starvation_iterations=8)
+        old = make_ctx_request(
+            0,
+            remaining,
+            prompt_len=1024 + remaining,
+            is_first_context_chunk=False,
+            num_draft_tokens=1,
+        )
+        old.context_current_position = 1024
+        old.py_ctx_sched_since_iter = 0
+        other = make_ctx_request(1, 2048, is_last_context_chunk=False)
+        out = sched.schedule_request([old, other], set())
+        assert sorted(ids(out.context_requests)) == [0, 1]
+        assert old.context_chunk_size == remaining
+        assert other.context_chunk_size + remaining + 1 <= 1024
+
     def test_starved_requests_oldest_first_take_the_leftover(self):
         sched = _make_srpt_scheduler(starvation_iterations=8)
         (younger,) = _ctx_batch(0, [30000], seen_at=50)
@@ -9819,14 +9949,16 @@ class TestGenInitPauseAfterRelease:
         assert ids(sched.schedule_request([req], set()).fitting_disagg_gen_init_requests) == [1]
         assert not sched.gen_init_paused
 
-    def test_a_retry_within_the_pass_keeps_the_pause(self):
-        """The pause is consumed once per public pass and handed to the loop: the remote-tail
-        retry (a source request that gets no pages, so the pass is run again without it)
-        schedules the decode but admits no generation-init request either, and the next pass
-        does admit it."""
-        mgr = make_kv_cache_manager(resize_context_fn=_out_of_pages_for(0))
+    @pytest.mark.parametrize("decode_fits", [True, False])
+    def test_a_retry_within_the_pass_keeps_the_pause(self, decode_fits):
+        """Only the selected pass can consume a release pause."""
+        mgr = make_kv_cache_manager(
+            resize_context_fn=_out_of_pages_for(0),
+            try_allocate_generation_fn=lambda req: decode_fits,
+            has_cache_tier_below_gpu=False,
+        )
         mgr.flush_deferred_closes.return_value = False
-        sched = make_scheduler(mgr, gen_init_pause_after_release=True)
+        sched = make_scheduler(mgr, gen_init_pause_after_release=True, enable_recompute_pause=False)
         source = make_ctx_request(0, 100)
         source.py_csa2_remote_tail_mode = "source"
         source.py_csa2_remote_tail_start = 64
@@ -9840,12 +9972,19 @@ class TestGenInitPauseAfterRelease:
         assert first.kwargs.get("replay_refusals") is None
         assert retry.kwargs["replay_refusals"] is not None
         assert first.kwargs["pause_gen_init"] and retry.kwargs["pause_gen_init"]
-        assert ids(out.generation_requests) == [1]
+        assert ids(out.generation_requests) == ([1] if decode_fits else [])
         assert out.context_requests == []
         assert out.fitting_disagg_gen_init_requests == []
         mgr.prepare_disagg_gen_init.assert_not_called()
-        out = sched.schedule_request([decoding, receive], set())
-        assert ids(out.fitting_disagg_gen_init_requests) == [2]
+        # A KV refusal already blocks the receive. Only a real pause allows
+        # the next consecutive release to admit it.
+        assert sched.gen_init_paused == decode_fits
+        if decode_fits:
+            out = sched.schedule_request([decoding, receive], set())
+            assert ids(out.fitting_disagg_gen_init_requests) == [2]
+        else:
+            sched.note_generation_release()
+            assert not sched.schedule_request([receive], set()).fitting_disagg_gen_init_requests
 
 
 @pytest.mark.parametrize("closes_pending", [True, False])

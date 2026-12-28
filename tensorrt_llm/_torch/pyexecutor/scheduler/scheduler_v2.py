@@ -57,6 +57,7 @@ if TYPE_CHECKING:
 
     from ..kv_cache.kv_cache_manager_v2 import _ContextPreflightSpec
     from ..runtime_hooks import ContextChunkCostPass, ContextChunkCostPolicy
+    from ...disaggregation.orchestration.admission import DisaggTransferAdmissionGate
 
 # Prefetch candidate selection (scheduler_config.context_prefetch_hold): engaged passes between
 # two log lines.
@@ -110,6 +111,10 @@ class BudgetTracker:
 
     # Both passes of an exclusive replay share only actual KV refusals.
     kv_refusals: RequestList | None = None
+    peft_waiting: bool = False
+    # Immediate and deferred receives spend the same regular seats in a pass.
+    regular_attempts: int | None = None
+    prefetch_closed: bool = False
 
     def __init__(
         self,
@@ -1169,6 +1174,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._gen_resumed_ids: frozenset[int] = frozenset()
         self._gen_preemption_enabled = False
         self._decode_turns: list[object] = []
+        self._hidden_decodes: frozenset[object] = frozenset()
         self.retry_paused_decode = False
 
         # `is True`: a manager without the flag reads as off.
@@ -1595,6 +1601,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Try admission now, but require a read-free attempt before failure.
         if self._retry_after_prefetch or self._stalled_schedules == self._DEADLOCK_STALL_ITERS - 1:
             self._retry_after_prefetch = self.kv_cache_manager.hold_running_prefetch() is True
+        hidden_decodes = self._hidden_decodes
+        if hidden_decodes:
+            self._hidden_decodes = frozenset()
         held_requests, self._transfer_held_requests = self._transfer_held_requests, []
         self.kv_cache_manager.begin_completion_admission(active_requests)
         if not self._adp_prefill_hold:
@@ -1611,7 +1620,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         # gen_init_pause_after_release: consumed once per pass, so the loop's internal retry
         # (defer_remote_tail_context) keeps the pause the first attempt applied.
         pause_gen_init = self._gen_release_pending and not self._gen_init_paused
-        self._gen_release_pending = self._gen_init_paused = False
+        self._gen_release_pending = False
         # Pages given back by deferred closes in this pass (carried across internal retries):
         # progress for the deadlock detector, as a preemption is.
         self._reclaimed_pages = False
@@ -1654,6 +1663,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             active_requests,
             inflight_request_ids,
             transfer_held_requests=held_requests,
+            hidden_decodes=hidden_decodes,
             pause_gen_init=pause_gen_init,
             pending_multistep_request_id=pending_multistep_request_id,
         )
@@ -1758,6 +1768,10 @@ class KVCacheV2Scheduler(RequestScheduler):
     def set_transfer_held_requests(self, requests: RequestList) -> None:
         self._transfer_held_requests = requests
 
+    def set_hidden_decodes(self, lifetimes: frozenset[object]) -> None:
+        """Keep the turns of live decodes that LoRA cleanup excludes from the next pass."""
+        self._hidden_decodes = lifetimes
+
     def set_gen_paused_ids(
         self, request_ids: frozenset[int], resumed_ids: frozenset[int] = frozenset()
     ) -> None:
@@ -1803,9 +1817,15 @@ class KVCacheV2Scheduler(RequestScheduler):
 
     # ---- Main scheduling loop ----
 
+    def _new_gen_init(self, req: LlmRequest) -> bool:
+        """Check whether an INIT still needs its first cache page."""
+        if req.state_value != self._disagg_gen_init_state_value:
+            return False
+        cache = self.kv_cache_manager.kv_cache_map.get(req.py_request_id)
+        return cache is None or cache.capacity == 0
+
     def _retry_blocked_decode(self, req: LlmRequest, inflight_request_ids: set[int]) -> bool:
-        # Only the blocked cohort has a retry deadline. Avoid crossing into
-        # the bindings for every other request in the sort key.
+        # Check the lifetime before reading native state for a retry.
         pool = self._kv_retries.get(getattr(req, "py_scheduler_lifetime", None))
         if pool is None or (
             pool is not self.kv_cache_manager and pool is not self.draft_kv_cache_manager
@@ -1830,7 +1850,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             else:
                 self._decode_turns.sort(key=served.__contains__)
 
-    def _share_decode_seats(self, requests: RequestList) -> None:
+    def _share_decode_seats(self, requests: RequestList, hidden: frozenset[object]) -> None:
         # A forced resume can displace a decode that cannot voluntarily pause.
         # Keep its turn until dispatch, even if an overlap step is in flight
         # or the token budget binds before the request limit.
@@ -1841,7 +1861,10 @@ class KVCacheV2Scheduler(RequestScheduler):
         ]
         # Include in-flight work in both capacity checks. Alternating
         # overlap steps need no persistent ordering if everyone fits.
-        if len(seats) < 2 or (
+        num_seats = len(seats)
+        if hidden and num_seats < 2:
+            num_seats += sum(key in hidden for key in self._decode_turns)
+        if num_seats < 2 or (
             len(requests) == len(seats) <= self.max_num_requests
             and self._single_beam
             and self.peft_cache_manager is None
@@ -1852,11 +1875,15 @@ class KVCacheV2Scheduler(RequestScheduler):
         ):
             self._decode_turns.clear()
             return
-        remaining = {request_lifetime(requests[i]): requests[i] for i in seats}
-        ordered = [remaining.pop(key) for key in self._decode_turns if key in remaining]
-        ordered.extend(remaining.values())
-        self._decode_turns = [request_lifetime(req) for req in ordered]
-        for i, req in zip(seats, ordered):
+        visible = {request_lifetime(requests[i]): requests[i] for i in seats}
+        # Keep the original position of a hidden decode. Only visible requests take seats.
+        turns = {
+            key: visible.get(key) for key in self._decode_turns if key in visible or key in hidden
+        }
+        turns.update(visible)
+        self._decode_turns = list(turns)
+        ordered = (req for req in turns.values() if req is not None)
+        for i, req in zip(seats, ordered, strict=True):
             requests[i] = req
 
     def _lockstep_retry(
@@ -1898,6 +1925,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         replay_refusals: RequestList | None = None,
         lockstep_retry: LlmRequest | None = None,
         transfer_held_requests=(),
+        hidden_decodes: frozenset[object] = frozenset(),
         pause_gen_init=False,
         pending_multistep_request_id: int | None = None,
     ):
@@ -1909,7 +1937,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         recompute_paused: RequestList = []
         disagg_candidates: RequestList = []
         blocked: dict[int, tuple[object, object]] = {}
-        peft_waiting = False
+        gen_init_paused = False
         scheduled_beam_width = 0
         has_chunking = False
 
@@ -1953,7 +1981,11 @@ class KVCacheV2Scheduler(RequestScheduler):
             )
 
         retry_exclusive = exclusive_remote_mode is not None and self.remote_tail_phase is None
+        # Local INIT capacity can differ across peers. Decide whether to retry
+        # without the source before any INIT can claim pages or an adapter.
+        deferred_inits: RequestList | None = None
         if retry_exclusive:
+            deferred_inits = []
             budget.kv_refusals = []
 
         # Victims follow arrival order. Eviction uses the scan cursor and its own order.
@@ -1962,6 +1994,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         rotate_decodes = self._gen_handoff_seat or bool(self._decode_last_attempt)
         if (
             self._prioritize_first_token_gen
+            or self._prefetch_batch_size
             or rotate_decodes
             or self._decode_turns
             or self._gen_resumed_ids
@@ -1970,7 +2003,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             requests_list = requests_list.copy()
 
         if self._gen_resumed_ids or self._decode_turns:
-            self._share_decode_seats(requests_list)
+            self._share_decode_seats(requests_list, hidden_decodes)
 
         # Opt-in: prioritize disagg-gen first-token requests (see __init__).
         # py_decoding_iter == 0 covers DISAGG_GENERATION_INIT /
@@ -1983,8 +2016,6 @@ class KVCacheV2Scheduler(RequestScheduler):
                 )
             )
 
-        regular_attempts = None
-        prefetch_closed = False
         if self._prefetch_batch_size:
             # Keep running decodes first. Landed requests must grow before new receives allocate KV.
             priority = {
@@ -1992,7 +2023,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 self._disagg_gen_init_state_value: 2,
             }
             requests_list.sort(key=lambda req: priority.get(req.state_value, 0))
-            regular_attempts = self._free_prefetch_seats(active_requests)
+            budget.regular_attempts = self._free_prefetch_seats(active_requests)
 
         if rotate_decodes:
             decoding = LlmRequestState.GENERATION_IN_PROGRESS.value
@@ -2001,7 +2032,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 # candidate. Try untested requests first, then the least recently
                 # tried, even when every candidate is in the same state.
                 received = LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE.value
-                departed = set(self._decode_last_attempt)
+                departed = self._decode_last_attempt.keys() - hidden_decodes
 
                 def attempt_order(req: LlmRequest) -> tuple[bool, int, bool]:
                     key = request_lifetime(req)
@@ -2020,7 +2051,6 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         if track_decode_stalls and not self.recover_lost_kv_per_rank:
             # Choose once per outer pass, after the normal running-first order.
-            # Only some peers may need the fallback after a local INIT admission.
             if not defer_remote_tail_context:
                 lockstep_retry = self._lockstep_retry(requests_list, inflight_request_ids)
             if lockstep_retry is not None and exclusive_remote_mode is None:
@@ -2029,11 +2059,16 @@ class KVCacheV2Scheduler(RequestScheduler):
                     *(r for r in requests_list if r is not lockstep_retry),
                 ]
 
-        # Resume deadlines take precedence over the first-token preference.
+        # Keep the order of residents. A retry must not take the last page
+        # from an older INIT that already holds a matched prefix.
         if self._kv_retries:
-            requests_list.sort(
-                key=lambda req: not self._retry_blocked_decode(req, inflight_request_ids)
-            )
+            for idx in range(len(requests_list) - 1, 0, -1):
+                if self._retry_blocked_decode(requests_list[idx], inflight_request_ids):
+                    # Leave arrivals after the last live retry in place.
+                    requests_list[: idx + 1] = sorted(
+                        requests_list[: idx + 1], key=self._new_gen_init
+                    )
+                    break
 
         if self._gen_resumed_ids:
             requests_list.sort(key=lambda req: req.py_request_id not in self._gen_resumed_ids)
@@ -2158,81 +2193,21 @@ class KVCacheV2Scheduler(RequestScheduler):
 
             req_state_value = req.state_value
 
-            # Disagg gen init bypasses both state gating and budget.requests_full
-            # (same as C++ / V1 scheduler), but the V2 scheduler owns inline KV
-            # allocation so we must allocate here. V1 defers allocation to
-            # prepare_resources; V2 prepare_resources is a no-op for the primary
-            # manager, so allocation must happen in the scheduling loop.
-            #
-            # Disagg does NOT count toward budget.num_requests because it
-            # doesn't participate in the forward pass. Capacity is gated by
-            # IndexMapper slot availability: prepare_context returns False when
-            # no free slots remain, so the request is skipped and retried next
-            # iteration. PEFT budget is still checked and committed.
+            # Receives need KV and PEFT pages, but no forward slot or input tokens.
             if req_state_value == self._disagg_gen_init_state_value:
-                if pause_gen_init or blocked or (peft_waiting and req.lora_task_id is not None):
-                    if pause_gen_init and not blocked:
-                        self._gen_init_paused = True
-                    req_it += 1
-                    continue
-                if (
-                    self.max_gen_init_admissions_per_pass is not None
-                    and len(disagg_candidates) >= self.max_gen_init_admissions_per_pass
-                ):
-                    self._num_gen_init_cap_holds += 1
-                    req_it += 1
-                    continue
-                peft_pages = budget.peft_pages_needed(req)
-                if peft_pages is None:
-                    # A paused decode can own the last adapter slot.
-                    budget.gen_admission_blocked = True
-                    if self.enable_recompute_pause:
-                        break
-                    # Let existing owners finish, but do not admit more users of the slot.
-                    peft_waiting = True
-                    req_it += 1
-                    continue
-
-                if disagg_gate is not None and disagg_gate.closed:
-                    # The KV-transfer budget of this pass is exhausted: the executor's FCFS admission
-                    # defers every candidate after the one that closed the gate and reverts its KV,
-                    # so do not allocate it. PEFT is charged as for such a deferred candidate, so the
-                    # rest of the pass sees the same budget as without the gate.
-                    disagg_gate.num_skipped += 1
-                    self._num_gen_init_transfer_budget_holds += 1
-                    if peft_pages > 0:
-                        budget.commit_peft(req, peft_pages)
-                    req_it += 1
-                    continue
-
-                if regular_attempts == 0:
-                    if prefetch_closed:
-                        req_it += 1
-                        continue
-                    action = self._try_prefetch(req, budget, active_requests)
-                else:
-                    # A failed regular attempt must not give a surplus request an unchecked seat.
-                    if regular_attempts is not None:
-                        regular_attempts -= 1
-                    action, _ = self._try_schedule_disagg_gen_init(req, budget)
-                if action is ScheduleAction.STOP:
-                    break
-                if action is ScheduleAction.SKIP:
-                    # Finish the regular attempts but defer all extra receives until the next pass.
-                    prefetch_closed = True
-                    req_it += 1
-                    continue
-                disagg_candidates.append(req)
-                if disagg_gate is not None:
-                    disagg_gate.observe_candidate(req)
-                # Disagg requests only commit PEFT (not num_requests/num_tokens)
-                # because they don't participate in the forward pass. Counting
-                # them toward num_requests would steal batch slots from gen/ctx
-                # and delay KV transfer initiation. IndexMapper slot availability
-                # (via prepare_context) is the real capacity guard.
-                if peft_pages > 0:
-                    budget.commit_peft(req, peft_pages)
                 req_it += 1
+                if blocked and self._new_gen_init(req):
+                    continue
+                if pause_gen_init:
+                    gen_init_paused = True
+                elif deferred_inits is not None:
+                    deferred_inits.append(req)
+                else:
+                    action = self._admit_gen_init(
+                        req, budget, disagg_candidates, disagg_gate, active_requests
+                    )
+                    if action is ScheduleAction.STOP:
+                        break
                 continue
 
             # Budget check for non-disagg requests (disagg bypasses this
@@ -2277,7 +2252,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                     if self.enable_recompute_pause:
                         break
                     # Let existing owners finish, but do not admit more users of the slot.
-                    peft_waiting = True
+                    budget.peft_waiting = True
                     req_it += 1
                     continue
                 action, tokens, scheduled_beam_width, req_it_end = self._try_schedule_generation(
@@ -2795,20 +2770,18 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._ctx_cost_starved_share = False
         self._adp_cap_held_tokens = 0
 
-        made_progress = bool(
+        phase_progress = bool(
             scheduled_gen
             or scheduled_ctx
             or scheduled_encoder
-            or disagg_candidates
             # A full lower tier can let the same decode resume and suspend forever.
             or (evicted and not track_decode_stalls)
             or recompute_paused
             or deferred_behind_contributor
             # A decoder-batching hold defers a request by one pass on purpose.
             or self._ctx_decoder_held
-            or self._reclaimed_pages
         )
-        if retry_exclusive and not made_progress:
+        if retry_exclusive and not phase_progress:
             # A non-ADP replay that cannot acquire KV must let decode release
             # pages. Retry admission without replay; keep its forward isolated.
             # Pass every active request so the retry keeps the PEFT claims of
@@ -2819,9 +2792,22 @@ class KVCacheV2Scheduler(RequestScheduler):
                 replay_refusals=budget.kv_refusals,
                 lockstep_retry=lockstep_retry,
                 transfer_held_requests=transfer_held_requests,
+                hidden_decodes=hidden_decodes,
                 pause_gen_init=pause_gen_init,
                 pending_multistep_request_id=pending_multistep_request_id,
             )
+
+        # Only the selected pass can consume a release pause.
+        self._gen_init_paused = gen_init_paused
+        if deferred_inits:
+            for req in deferred_inits:
+                action = self._admit_gen_init(
+                    req, budget, disagg_candidates, disagg_gate, active_requests
+                )
+                if action is ScheduleAction.STOP:
+                    break
+        # Local admission and reclamation count for stall detection only.
+        made_progress = phase_progress or bool(disagg_candidates) or self._reclaimed_pages
 
         prefetch_candidates = None
         if self._prefetch_hold:
@@ -2882,10 +2868,12 @@ class KVCacheV2Scheduler(RequestScheduler):
             for group in (evicted, recompute_paused, self._failed_requests):
                 for req in group:
                     blocked.pop(req.py_request_id, None)
-            if self.recover_lost_kv_per_rank:
-                self._kv_retries = dict(blocked.values())
-        elif self._kv_retries:
-            self._kv_retries.clear()
+        if self.recover_lost_kv_per_rank and (blocked or self._kv_retries):
+            retries = dict(blocked.values())
+            for key in hidden_decodes:
+                if key in self._kv_retries:
+                    retries[key] = self._kv_retries[key]
+            self._kv_retries = retries
         return (
             scheduled_encoder,
             scheduled_ctx,
@@ -3955,6 +3943,11 @@ class KVCacheV2Scheduler(RequestScheduler):
                         - uncached,
                     ),
                 )
+            if share and share == uncached:
+                # The final chunk also pays for the draft. Leave the budget
+                # available to the next waiter if this chunk cannot fit.
+                charge = share + get_draft_token_length(req)
+                share = charge if charge <= left else 0
             shares.append(share)
             left -= share
         return shares
@@ -4127,6 +4120,57 @@ class KVCacheV2Scheduler(RequestScheduler):
             f"The number of encoder tokens ({req_tokens}) exceeds the limit value ({self.max_context_length})"
         )
         return ScheduleAction.SCHEDULED, req_tokens
+
+    def _admit_gen_init(
+        self,
+        req: LlmRequest,
+        budget: BudgetTracker,
+        candidates: RequestList,
+        gate: "DisaggTransferAdmissionGate | None",
+        active_requests: RequestList,
+    ) -> ScheduleAction:
+        """Apply the receive limits once, after the scheduler selects the phase."""
+        if budget.peft_waiting and req.lora_task_id is not None:
+            return ScheduleAction.SKIP
+        if (
+            self.max_gen_init_admissions_per_pass is not None
+            and len(candidates) >= self.max_gen_init_admissions_per_pass
+        ):
+            self._num_gen_init_cap_holds += 1
+            return ScheduleAction.SKIP
+        peft_pages = budget.peft_pages_needed(req)
+        if peft_pages is None:
+            budget.gen_admission_blocked = True
+            if self.enable_recompute_pause:
+                return ScheduleAction.STOP
+            # Let adapter owners finish before admitting more users of the slot.
+            budget.peft_waiting = True
+            return ScheduleAction.SKIP
+
+        if gate is not None and gate.closed:
+            # FCFS would revert this allocation. Keep its PEFT charge for the rest of the pass.
+            gate.num_skipped += 1
+            self._num_gen_init_transfer_budget_holds += 1
+            action = ScheduleAction.SKIP
+        else:
+            if budget.regular_attempts == 0:
+                if budget.prefetch_closed:
+                    return ScheduleAction.SKIP
+                action = self._try_prefetch(req, budget, active_requests)
+            else:
+                # A failed regular attempt must not lend its seat to a surplus receive.
+                if budget.regular_attempts is not None:
+                    budget.regular_attempts -= 1
+                action, _ = self._try_schedule_disagg_gen_init(req, budget)
+            if action is not ScheduleAction.SCHEDULED:
+                budget.prefetch_closed = True
+                return action
+            candidates.append(req)
+            if gate is not None:
+                gate.observe_candidate(req)
+        if peft_pages > 0:
+            budget.commit_peft(req, peft_pages)
+        return action
 
     def _try_schedule_disagg_gen_init(
         self, req: LlmRequest, budget: BudgetTracker | None

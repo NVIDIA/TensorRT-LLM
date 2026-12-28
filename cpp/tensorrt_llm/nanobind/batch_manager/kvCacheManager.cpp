@@ -749,7 +749,12 @@ void tb::BasePeftCacheManagerBindings::initBindings(nb::module_& m)
             nb::call_guard<nb::gil_scoped_release>())
         .def(
             "has_active_device_ref",
-            [](tb::PeftCacheManager const& self, uint64_t taskId) { return self.getActiveTasks().count(taskId) != 0; },
+            [](tb::PeftCacheManager const& self, uint64_t taskId)
+            {
+                // A generation-only request can pin an adapter without registering a context.
+                return self.getActiveTasks().count(taskId) != 0
+                    || (self.isTaskCachedDevice(taskId) && !self.isTaskDoneDevice(taskId));
+            },
             nb::arg("taskId"))
         .def("is_task_cached_device", &tb::PeftCacheManager::isTaskCachedDevice, nb::arg("taskId"),
             nb::call_guard<nb::gil_scoped_release>()) // ;

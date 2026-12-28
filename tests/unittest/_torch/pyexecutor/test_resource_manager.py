@@ -612,6 +612,15 @@ class TestResourceManager(unittest.TestCase):
 
         self.assertEqual(len(peft_table), self.num_lora_modules)
 
+        # A GEN-only request uses the adapter without registering a context.
+        peft_cache_manager.free_resources(lora_request)
+        self.assertFalse(peft_cache_manager.has_active_device_ref(task_id))
+        gen = self._create_request(request_id=4, task_id=task_id)
+        peft_cache_manager.ensure_batch([], [gen])
+        self.assertTrue(peft_cache_manager.has_active_device_ref(task_id))
+        peft_cache_manager.free_resources(gen)
+        self.assertFalse(peft_cache_manager.has_active_device_ref(task_id))
+
     def test_put_get(self):
         """Test adding a request with properly configured LoRA weights and config."""
         peft_cache_config = self.create_peft_cache_config()
