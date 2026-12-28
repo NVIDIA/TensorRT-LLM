@@ -24,7 +24,10 @@
 #       OUT/bin/mooncake_master, a Release build, with OUT/lib holding every
 #       library it needs beyond glibc and the C++ runtime (RPATH $ORIGIN/../lib).
 #
-# OUT/src/ keeps the patched source archive for /third-party-source.
+# OUT/src/ keeps the patched source archive and the yalantinglibs source the
+# build compiles in, for /third-party-source. A non-empty GITHUB_MIRROR (the
+# replacement for https://github.com) serves every GitHub download, and the
+# Artifactory PyPI mirror the Python packages.
 set -euo pipefail
 
 COMPONENT=${1:?usage: install_mooncake_patched.sh store|master PATCH_DIR OUT}
@@ -37,7 +40,11 @@ MOONCAKE_COMMIT=f3d81669b41b66028a6f2cab5d0abb1a0e5fa3d8
 # requirements.txt pins the 0.3.14 release that follows it; the local label
 # marks the patched build and still satisfies the ==0.3.14 pin (PEP 440).
 MOONCAKE_WHEEL_VERSION="0.3.14+trtllm.${MOONCAKE_COMMIT:0:7}"
-MOONCAKE_REPO=https://github.com/kvcache-ai/Mooncake.git
+GITHUB_URL="${GITHUB_MIRROR:-https://github.com}"
+MOONCAKE_REPO="${GITHUB_URL}/kvcache-ai/Mooncake.git"
+if [ -n "${GITHUB_MIRROR:-}" ]; then
+    export PIP_INDEX_URL="https://artifactory.nvidia.com/artifactory/api/pypi/pypi-remote/simple"
+fi
 
 # Authenticate the github.com fetches below; no-op when no token is available.
 source "$(dirname "${BASH_SOURCE[0]}")/github_auth.sh"
@@ -60,7 +67,8 @@ SRC="${WORK}/Mooncake"
 git init -q "${SRC}"
 git -C "${SRC}" fetch -q --depth 1 "${MOONCAKE_REPO}" "${MOONCAKE_COMMIT}"
 git -C "${SRC}" checkout -q --detach FETCH_HEAD
-git -C "${SRC}" submodule update -q --init --depth 1 extern/pybind11
+git -C "${SRC}" -c url."${GITHUB_URL}/".insteadOf=https://github.com/ \
+    submodule update -q --init --depth 1 extern/pybind11
 for patch_file in "${PATCHES[@]}"; do
     echo "applying $(basename "${patch_file}")"
     patch -d "${SRC}" -p1 --batch --forward --no-backup-if-mismatch -i "${patch_file}"
@@ -68,15 +76,30 @@ done
 mkdir -p "${OUT}/src"
 tar -czf "${OUT}/src/Mooncake-${MOONCAKE_COMMIT:0:7}-trtllm-${COMPONENT}.tar.gz" -C "${WORK}" --exclude=.git Mooncake
 
+# yalantinglibs at the commit and hash Mooncake pins, fetched here so the build
+# uses (and OUT/src keeps) exactly the verified source.
+YLT_COMMIT=$(sed -n 's/^set(YLT_COMMIT \([0-9a-f]\{40\}\))$/\1/p' "${SRC}/mooncake-common/FindYLT.cmake")
+YLT_SHA256=$(sed -n 's/^ *URL_HASH SHA256=\([0-9a-f]\{64\}\)$/\1/p' "${SRC}/mooncake-common/FindYLT.cmake")
+[ -n "${YLT_COMMIT}" ] && [ -n "${YLT_SHA256}" ] || { echo "no yalantinglibs pin in FindYLT.cmake" >&2; exit 1; }
+YLT_ARCHIVE="${OUT}/src/yalantinglibs-${YLT_COMMIT:0:7}.tar.gz"
+curl -sSfL -o "${YLT_ARCHIVE}" "${GITHUB_URL}/alibaba/yalantinglibs/archive/${YLT_COMMIT}.tar.gz"
+echo "${YLT_SHA256}  ${YLT_ARCHIVE}" | sha256sum -c -
+mkdir -p "${WORK}/yalantinglibs"
+tar -xzf "${YLT_ARCHIVE}" -C "${WORK}/yalantinglibs" --strip-components=1
+YLT_SOURCE="-DFETCHCONTENT_SOURCE_DIR_YALANTINGLIBS=${WORK}/yalantinglibs"
+
 cd "${SRC}"
 case "${COMPONENT}" in
 store)
     python3 -m pip install --no-cache-dir auditwheel build
     sed -i "s/^version = \".*\"$/version = \"${MOONCAKE_WHEEL_VERSION}\"/" mooncake-wheel/pyproject.toml
     grep -qx "version = \"${MOONCAKE_WHEEL_VERSION}\"" mooncake-wheel/pyproject.toml
-    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DUSE_CUDA=ON -DUSE_MNNVL=ON -DUSE_HTTP=ON \
-        -DWITH_EP=OFF -DWITH_STORE_RUST=OFF -DENABLE_SCCACHE=OFF -DBUILD_UNIT_TESTS=OFF \
-        -DSTORE_USE_ETCD=OFF
+    # The store client the KV connector uses, over NVLink (MNNVL) and RDMA.
+    # Unlike the PyPI wheel it has no expert-parallel (WITH_EP), intra-node
+    # NVLink or etcd support.
+    cmake -S . -B build "${YLT_SOURCE}" -DCMAKE_BUILD_TYPE=Release -DUSE_CUDA=ON -DUSE_MNNVL=ON \
+        -DUSE_HTTP=ON -DWITH_EP=OFF -DWITH_STORE_RUST=OFF -DENABLE_SCCACHE=OFF \
+        -DBUILD_UNIT_TESTS=OFF -DSTORE_USE_ETCD=OFF
     cmake --build build -j "$(nproc)"
     cmake --install build
     PYTHON_VERSION=$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
@@ -85,7 +108,7 @@ store)
     ;;
 master)
     # shellcheck disable=SC2016 # $ORIGIN is for the linker, not the shell.
-    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DENABLE_DEBUG_SYMBOLS=OFF \
+    cmake -S . -B build "${YLT_SOURCE}" -DCMAKE_BUILD_TYPE=Release -DENABLE_DEBUG_SYMBOLS=OFF \
         -DWITH_TE=OFF -DWITH_STORE=ON -DWITH_STORE_RUST=OFF -DWITH_RUST_EXAMPLE=OFF \
         -DWITH_CONDUCTOR=OFF -DWITH_P2P_STORE=OFF -DUSE_CUDA=OFF -DUSE_MNNVL=OFF -DUSE_TENT=OFF \
         -DUSE_NOF=OFF -DUSE_ETCD=OFF -DSTORE_USE_ETCD=OFF -DSTORE_USE_REDIS=OFF \
