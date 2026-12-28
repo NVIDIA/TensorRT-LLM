@@ -478,3 +478,135 @@ def test_radio_load_weights_requires_video_embedder_weights() -> None:
 
     with pytest.raises(ValueError, match="requires video_embedder weights"):
         model.load_weights(weights)
+
+
+def _make_stub_radio_loader(*, fused_qkv: bool = False):
+    from types import SimpleNamespace
+
+    class Attn(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            if fused_qkv:
+                self.qkv_proj = torch.nn.Linear(2, 6, bias=False)
+                with torch.no_grad():
+                    self.qkv_proj.weight.fill_(1.0)
+            else:
+                self.q_proj = torch.nn.Linear(2, 2, bias=False)
+                self.k_proj = torch.nn.Linear(2, 2, bias=False)
+                self.v_proj = torch.nn.Linear(2, 2, bias=False)
+                with torch.no_grad():
+                    self.q_proj.weight.fill_(1.0)
+                    self.k_proj.weight.fill_(2.0)
+                    self.v_proj.weight.fill_(3.0)
+            self.o_proj = torch.nn.Linear(2, 2, bias=False)
+            with torch.no_grad():
+                self.o_proj.weight.fill_(4.0)
+
+    class Block(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.norm1 = torch.nn.LayerNorm(2)
+            self.attn = Attn()
+
+    class DummyVision(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([Block()])
+            self.config = SimpleNamespace(num_attention_heads=1)
+            self.model_config = SimpleNamespace(
+                pretrained_config=self.config,
+                mapping=SimpleNamespace(enable_attention_dp=False, tp_size=1),
+            )
+
+    loader = RADIOVisionModel.__new__(RADIOVisionModel)
+    torch.nn.Module.__init__(loader)
+    loader.radio_model = torch.nn.Module()
+    loader.radio_model.model = DummyVision()
+    return loader
+
+
+def test_radio_load_weights_rejects_missing_block_qkv_and_loads_present():
+    loader = _make_stub_radio_loader(fused_qkv=False)
+    base_weights = {
+        "radio_model.model.blocks.0.norm1.weight": torch.ones(2),
+        "radio_model.model.blocks.0.norm1.bias": torch.zeros(2),
+        "radio_model.model.blocks.0.attn.proj.weight": torch.full((2, 2), 9.0),
+    }
+
+    with mock.patch.object(modeling_radio.modeling_utils, "_load_weights_impl") as impl:
+        with pytest.raises(
+            ValueError,
+            match=(
+                r"model\.blocks\.0\.attn\.k_proj\.weight.*"
+                r"model\.blocks\.0\.attn\.q_proj\.weight.*"
+                r"model\.blocks\.0\.attn\.v_proj\.weight"
+            ),
+        ):
+            loader.load_weights(base_weights)
+        impl.assert_not_called()
+
+    attn = loader.radio_model.model.blocks[0].attn
+    assert torch.equal(attn.q_proj.weight, torch.full((2, 2), 1.0))
+
+    qkv = torch.tensor(
+        [
+            [10.0, 11.0],
+            [12.0, 13.0],
+            [20.0, 21.0],
+            [22.0, 23.0],
+            [30.0, 31.0],
+            [32.0, 33.0],
+        ]
+    )
+    full_weights = {**base_weights, "radio_model.model.blocks.0.attn.qkv.weight": qkv}
+    with mock.patch.object(modeling_radio.modeling_utils, "_load_weights_impl") as impl:
+        loader.load_weights(full_weights)
+        impl.assert_called_once()
+        renamed = impl.call_args.args[1]
+        assert torch.equal(renamed["blocks.0.attn.q_proj.weight"], qkv[:2])
+        assert torch.equal(renamed["blocks.0.attn.k_proj.weight"], qkv[2:4])
+        assert torch.equal(renamed["blocks.0.attn.v_proj.weight"], qkv[4:6])
+        assert torch.equal(renamed["blocks.0.attn.o_proj.weight"], torch.full((2, 2), 9.0))
+
+
+def test_radio_load_weights_rejects_missing_fused_qkv_and_renamed_or_norm_keys():
+    fused_loader = _make_stub_radio_loader(fused_qkv=True)
+    base_weights = {
+        "radio_model.model.blocks.0.norm1.weight": torch.ones(2),
+        "radio_model.model.blocks.0.norm1.bias": torch.zeros(2),
+        "radio_model.model.blocks.0.attn.proj.weight": torch.full((2, 2), 9.0),
+    }
+
+    with mock.patch.object(modeling_radio.modeling_utils, "_load_weights_impl") as impl:
+        with pytest.raises(ValueError, match=r"model\.blocks\.0\.attn\.qkv_proj\.weight"):
+            fused_loader.load_weights(base_weights)
+        impl.assert_not_called()
+
+    qkv = torch.arange(12, dtype=torch.float32).reshape(6, 2)
+    with mock.patch.object(modeling_radio.modeling_utils, "_load_weights_impl") as impl:
+        fused_loader.load_weights(
+            {**base_weights, "radio_model.model.blocks.0.attn.qkv.weight": qkv}
+        )
+        impl.assert_called_once()
+
+    with mock.patch.object(modeling_radio.modeling_utils, "_load_weights_impl") as impl:
+        with pytest.raises(ValueError, match=r"model\.blocks\.0\.attn\.o_proj\.weight"):
+            fused_loader.load_weights(
+                {
+                    "radio_model.model.blocks.0.norm1.weight": torch.ones(2),
+                    "radio_model.model.blocks.0.norm1.bias": torch.zeros(2),
+                    "radio_model.model.blocks.0.attn.qkv.weight": qkv,
+                }
+            )
+        impl.assert_not_called()
+
+    with mock.patch.object(modeling_radio.modeling_utils, "_load_weights_impl") as impl:
+        with pytest.raises(ValueError, match=r"model\.blocks\.0\.norm1\.weight"):
+            fused_loader.load_weights(
+                {
+                    "radio_model.model.blocks.0.norm1.bias": torch.zeros(2),
+                    "radio_model.model.blocks.0.attn.proj.weight": torch.full((2, 2), 9.0),
+                    "radio_model.model.blocks.0.attn.qkv.weight": qkv,
+                }
+            )
+        impl.assert_not_called()

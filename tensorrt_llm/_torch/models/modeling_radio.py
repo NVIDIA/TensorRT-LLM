@@ -1328,6 +1328,7 @@ class RADIOVisionModel(PreTrainedModel):
         if "input_conditioner.norm_std" in unexpected_keys:
             unexpected_keys.remove("input_conditioner.norm_std")
         # Partial model.blocks weights will loaded in the following step.
+        deferred_block_keys = []
         for m in missing_keys:
             if m.startswith('model.patch_generator.video_embedder.'):
                 raise ValueError(
@@ -1335,7 +1336,9 @@ class RADIOVisionModel(PreTrainedModel):
                     "(video_temporal_patch_size > 1) requires video_embedder "
                     "weights. Ensure the checkpoint was trained with temporal "
                     "compression.")
-            if not m.startswith('model.blocks.'):
+            if m.startswith('model.blocks.'):
+                deferred_block_keys.append(m)
+            else:
                 raise ValueError(f"Missing key: {m}")
         for u in unexpected_keys:
             # model.blocks weights are loaded separately below via
@@ -1366,9 +1369,26 @@ class RADIOVisionModel(PreTrainedModel):
             r'(.*?)mlp.fc1.(.*)': r'\1mlp.up_proj.\2',
             r'(.*?)mlp.fc2.(.*)': r'\1mlp.down_proj.\2',
         }
+        renamed_weights = modeling_utils.rename_weights_with_regex(
+            pattern_mapping, converted_weights)
+        missing_block_keys = []
+        for m in deferred_block_keys:
+            rel_key = modeling_utils.strip_torch_compile_wrapper(
+                m[len('model.'):])
+            parts = rel_key.rsplit('.', 2)
+            if (len(parts) == 3
+                    and parts[1] in modeling_utils.FUSED_MODULE_COMPONENTS):
+                components = modeling_utils.FUSED_MODULE_COMPONENTS[parts[1]]
+                if not all(f"{parts[0]}.{comp}.{parts[2]}" in renamed_weights
+                           for comp in components):
+                    missing_block_keys.append(m)
+            elif rel_key not in renamed_weights:
+                missing_block_keys.append(m)
+        if missing_block_keys:
+            raise ValueError(
+                f"Missing key(s): {', '.join(sorted(missing_block_keys))}")
         modeling_utils._load_weights_impl(self.radio_model.model,
-                                          converted_weights,
-                                          params_map=pattern_mapping)
+                                          renamed_weights)
 
     def enable_blocks_cuda_graph(
         self,
