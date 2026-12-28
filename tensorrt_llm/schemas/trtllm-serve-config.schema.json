@@ -1916,6 +1916,88 @@
     },
     "DecodeCudaGraphConfig": {
       "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "expected_isl": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "expected_isl"
+            ]
+          },
+          "then": {
+            "properties": {
+              "expected_osl": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "expected_osl"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "expected_osl": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "expected_osl"
+            ]
+          },
+          "then": {
+            "properties": {
+              "expected_isl": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "expected_isl"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "expected_shared_prefix_tokens": {
+                "exclusiveMinimum": 0
+              }
+            },
+            "required": [
+              "expected_shared_prefix_tokens"
+            ]
+          },
+          "then": {
+            "allOf": [
+              {
+                "properties": {
+                  "expected_isl": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "expected_isl"
+                ]
+              },
+              {
+                "properties": {
+                  "expected_osl": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "expected_osl"
+                ]
+              }
+            ]
+          }
+        }
+      ],
       "description": "CUDA graph configuration for decode requests.",
       "properties": {
         "batch_sizes": {
@@ -1939,6 +2021,44 @@
           "description": "If true, batches are rounded up to the nearest cuda_graph_batch_size. This is usually a net win for performance.",
           "title": "Enable Padding",
           "type": "boolean"
+        },
+        "expected_isl": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Expected input sequence length (in tokens) of the served traffic. When set with expected_osl (and batch_sizes is not set explicitly), trims decode CUDA graph capture sizes above the KV cache admit limit for the declared lengths.",
+          "status": "prototype",
+          "title": "Expected Isl"
+        },
+        "expected_osl": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Expected output sequence length (in tokens) of the served traffic. See expected_isl.",
+          "status": "prototype",
+          "title": "Expected Osl"
+        },
+        "expected_shared_prefix_tokens": {
+          "default": 0,
+          "description": "Prompt prefix length (in tokens) shared by all requests. When KV block reuse is enabled, the shared prefix is stored once, raising the admit limit.",
+          "minimum": 0,
+          "status": "prototype",
+          "title": "Expected Shared Prefix Tokens",
+          "type": "integer"
         },
         "max_batch_size": {
           "default": 0,
