@@ -35,10 +35,9 @@ lookahead runs past the prompt is neither offered nor saved.
 
 With `async_load`, every hit is offered asynchronously: the runtime parks the
 request outside the batch, and the transfer is computed from the request's full
-page lists when its allocation is reported, then handed to the workers once,
-either directly when the runtime parks requests at admission or in the same
-iteration's metadata. Workers bind it after the KV cache manager's allocation
-fence.
+page lists when its allocation is reported, then handed to the workers in the
+same iteration's metadata, which they bind after the KV cache manager's
+allocation fence.
 """
 
 import time
@@ -50,12 +49,8 @@ from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.logger import logger
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX
 
-from ..kv_cache_connector import (
-    AllocationFence,
-    KvCacheConnectorScheduler,
-    RequestData,
-    SchedulerOutput,
-)
+from ...llm_request import LlmRequest as PythonLlmRequest
+from ..kv_cache_connector import KvCacheConnectorScheduler, RequestData, SchedulerOutput
 from .config import MooncakeStoreConnectorConfig
 from .keys import BlockHashChain, ReuseScope
 from .metadata import MooncakeStoreMetadata, PageTransfer, RequestTransfers
@@ -63,7 +58,6 @@ from .validation import validate_attention_dp_config, validate_llm_args
 from .worker import MooncakeStoreConnectorWorker, resolve_local_worker
 
 __all__ = ["MooncakeStoreConnectorScheduler"]
-
 
 #: Hash chains `probe_num_matched_tokens` keeps for requests not looked up yet,
 #: oldest dropped first; a dropped chain is only rebuilt.
@@ -198,6 +192,17 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
     #: last block whose lookahead the prompt holds, and saves publish only the
     #: blocks a pass computed.
     supports_speculative_prefill = True
+    #: A query only resets and refills this request's offer state
+    #: (`get_num_new_matched_tokens`), the pool lookup (`count_prefix_hit`) is
+    #: read-only on the pool, and transfers are built only once the allocation
+    #: is reported (`update_state_after_alloc_by_layer_group`) or the batch is
+    #: final (`build_connector_meta`), so an admission-time answer has no other
+    #: effect on the connector and a repeated query replaces it. The lookup
+    #: still feeds the optional prefix-hole stats (`stats_interval`), which
+    #: count a re-asked request again. `request_reset` drops the state of a
+    #: request whose allocation the KV cache manager freed (`free_resources`,
+    #: for example from `KVCacheV2Scheduler.release_context_admission`).
+    supports_admission_query = True
 
     def __init__(self, llm_args: TorchLlmArgs):
         super().__init__(llm_args)
@@ -237,6 +242,7 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         )
         self._attention_dp = bool(getattr(llm_args, "enable_attention_dp", False))
         self._requests: Dict[int, _RequestState] = {}
+        # Chains built by `probe_num_matched_tokens` before the request's lookup.
         self._probe_chains: "OrderedDict[int, BlockHashChain]" = OrderedDict()
         # Request id -> (first block, candidate count, hit blocks, monotonic
         # time) of its latest probe, which its next lookup may reuse.
@@ -250,14 +256,14 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         # Chunk-tail blocks those saves left out; see `_saves_for`. Committed
         # with them, so a pass that never ran excludes nothing.
         self._unconfirmed_unsafe: Dict[int, Set[int]] = {}
-        # Asynchronous offers park the request. Their transfers reach the
-        # workers once, through `dispatch_async_loads` at admission or in the
-        # next metadata, and every worker binds them after the KV cache manager
-        # has published the allocation fence for the batch. Under tensor parallelism
+        # Asynchronous offers park the request. Their transfers travel in the
+        # next metadata, which every worker binds after the KV cache manager has
+        # published the allocation fence for the batch. Under tensor parallelism
         # this adapter exists on rank 0 only and every rank loads its own shard;
         # under attention DP each owner loads its own pages.
         self._async_load = self._config.async_load and self._config.role.loads
         self._pending_async_loads: List[RequestTransfers] = []
+        self._warn_if_no_chunk_can_park(llm_args)
 
         logger.warning(
             f"mooncake-store scheduler adapter ready (role={self._config.role.value}, "
@@ -269,6 +275,33 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
     def loads_async(self) -> bool:
         """Whether hits load asynchronously: `async_load` is on and this role loads."""
         return self._async_load
+
+    def _warn_if_no_chunk_can_park(self, llm_args: TorchLlmArgs) -> None:
+        """Warn that `max_uncharged_parks` does nothing while every offer is synchronous.
+
+        Only a chunk whose prefix loads asynchronously parks. The executor
+        already warns that admission queries are off under attention DP and
+        for a capacity-only role, so those stay quiet here.
+
+        Args:
+            llm_args: The server's arguments, read for `admission_query`.
+        """
+        admission = llm_args.kv_connector_config.admission_query
+        if (
+            admission is None
+            or admission.max_uncharged_parks == 0
+            or self._async_load
+            or self._attention_dp
+            or self._config.capacity_only
+        ):
+            return
+        logger.warning(
+            f"kv_connector_config.admission_query.max_uncharged_parks="
+            f"{admission.max_uncharged_parks} has no effect. Only a chunk whose "
+            "prefix loads asynchronously parks, and mooncake-store loads "
+            "asynchronously only with mooncake_store.async_load=True on a role "
+            "that loads."
+        )
 
     def wait_for_initialization(self):
         """Bind to the process-local worker, which owns the store handle."""
@@ -342,7 +375,7 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         if hit_blocks == 0:
             return 0, False
 
-        state.load_first_block = first_block
+        state.load_first_block = num_computed_tokens // self._tokens_per_block
         state.load_blocks = hit_blocks
         state.load_async = self._async_load
         logger.debug(
@@ -378,11 +411,8 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         iteration. An asynchronous offer parks the request, which
         `build_scheduler_output` then skips until its load lands, so its
         transfer is computed here from the lists, which hold every page of the
-        request by block ordinal. Whichever runs first hands the queued transfer
-        to the workers, exactly once, and drains the queue. One is
-        `dispatch_async_loads`, which the runtime calls when it parks a request
-        at admission. The other is the next `build_connector_meta`. An
-        iteration that parks every request may build no metadata. An offer honoured
+        request by block ordinal. It is handed to the workers in the next
+        `build_connector_meta`, in the same iteration, and an offer honoured
         with no tokens still queues an empty transfer, because the runtime
         parks the request regardless and only the worker releases it.
 
@@ -410,7 +440,9 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         if not state.load_async:
             return
 
-        transfers = RequestTransfers(request.request_id)
+        # A request the chain cannot write back keeps its pool copies, as in
+        # the synchronous path.
+        transfers = RequestTransfers(request.request_id, keep_pool_copy=state.unmappable)
         limit = min(
             len(state.chain.hashes),
             min((len(indices) for indices in block_ids_by_layer_group), default=0),
@@ -441,13 +473,6 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         state.async_loaded_upto = load_end
         state.load_blocks = 0
         self._pending_async_loads.append(transfers)
-
-    def dispatch_async_loads(self, fence: AllocationFence) -> None:
-        """Queue the parked loads on this rank's worker, which owns their pages."""
-        if not self._pending_async_loads:
-            return
-        queued, self._pending_async_loads = self._pending_async_loads, []
-        self._require_worker().queue_async_loads(queued, fence)
 
     # ---- work lists ----
 
@@ -651,9 +676,9 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         asynchronous load not yet handed to the workers; the runtime refuses a
         reset while a load owns the allocation, so this is defensive.
         """
-        self._requests.pop(request.request_id, None)
         self._probe_chains.pop(request.request_id, None)
         self._probe_results.pop(request.request_id, None)
+        self._requests.pop(request.request_id, None)
         chain = self._worker._chain if self._worker is not None else None
         if chain is not None:
             # The next attempt re-maps from block 0 (idempotent pairs); drop this attempt's key iterator.
@@ -668,7 +693,7 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
 
     # ---- internals ----
 
-    def _settle_offer(self, request: LlmRequest) -> None:
+    def _settle_offer(self, request: PythonLlmRequest) -> None:
         """Trim the request's outstanding offer to the whole blocks the runtime honoured.
 
         Both the load and the computed-block bound of this pass's saves then

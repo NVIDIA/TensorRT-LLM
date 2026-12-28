@@ -465,7 +465,7 @@ class UnpatchifyClampKernel:
             words = self.values_per_pixel // 4  # 8-byte words per pixel
             src = flat_view(cute.recast_ptr(chunk_ptr, dtype=Int32), 2)
             for q in range(words):
-                pair = src[(None, cutlass.Int64(idx) * words + q)].load()
+                pair = cute.slice_(src, (None, cutlass.Int64(idx) * words + q)).load()
                 vals.extend(unpack_bf16([pair[0], pair[1]]))
         else:
             src = flat_1d(chunk_ptr)

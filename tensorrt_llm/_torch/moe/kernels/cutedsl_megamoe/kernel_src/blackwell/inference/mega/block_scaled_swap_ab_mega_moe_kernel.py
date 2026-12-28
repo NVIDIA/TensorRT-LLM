@@ -799,8 +799,12 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             raise ValueError("skip_topk_reduce does not expose internode partials.")
         if self.skip_topk_reduce and self.topk_reduce_persistent:
             raise ValueError("skip_topk_reduce and topk_reduce_persistent are mutually exclusive.")
-        if self.skip_topk_reduce and (self.reduce_topk_in_kernel or self.combine_format.is_quantized):
-            raise ValueError("skip_topk_reduce requires BF16 combine and reduce_topk_in_kernel=False.")
+        if self.skip_topk_reduce and (
+            self.reduce_topk_in_kernel
+            or (self.combine_format.is_quantized and not self.supports_engram_fp4_fold())
+        ):
+            raise ValueError("skip_topk_reduce requires no in-kernel reduction and either BF16 or "
+                "16e2m1xbf16 with hidden_size=5120, topk=6, apply_topk_at_fc1 and no fused shared expert.")
         static_expert_dimensions = (
             isinstance(self.expert_count, int),
             isinstance(self.intermediate_gateup_size, int),
@@ -1206,18 +1210,51 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
     def require_zero_workspace_leading_bytes(self) -> Tuple[int, int]:
         return self._device_workspace.require_zero_workspace_leading_bytes
 
+    def supports_engram_fp4_fold(self) -> bool:
+        return (
+            self.combine_format.name == "16e2m1xbf16"
+            and self.hidden_size == 5120
+            and self.topk == 6
+            and self.apply_topk_at_fc1
+            and not self.fuse_shared
+        )
+
     def topk_reduce_input_region(self) -> dict:
-        """Describe borrowed BF16 partials in the shared workspace.
+        """Describe borrowed BF16 or packed E2M1 partials in the shared workspace.
 
         If apply_routing_weights is true, multiply by top-k scores before
         summing. Otherwise the scores were already applied in FC1. For routes
-        outside [0, expert_count), mask both partials and scores to zero before
+        outside [0, expert_count), mask partials, E2M1 maxima and scores to zero before
         multiplying: zero times NaN or Inf is not zero. Caller scores are unchanged.
         Consume on the launch stream before reusing or releasing the workspace.
         """
         if not self.skip_topk_reduce:
             raise RuntimeError("skip_topk_reduce mode is not enabled")
         region = self.token_comm.pre_reduced_activation_region
+        if self.combine_format.name == "16e2m1xbf16":
+            sf = self.token_comm.pre_reduced_activation_sf_region
+            ws = self._device_workspace
+            values = ws.region(region)
+            scales = ws.region(sf)
+            # DeviceWorkspace counts logical E2M1 elements, two per byte.
+            if (
+                values.dtype is not cutlass.Float4E2M1FN
+                or scales.dtype is not cutlass.BFloat16
+                or values.shape != (self.max_tokens_per_rank, self.topk, self.hidden_size)
+                or scales.shape != (self.max_tokens_per_rank, self.topk, self.hidden_size // 16)
+                or ws.stride(region) != (self.topk * self.hidden_size, self.hidden_size, 1)
+                or ws.stride(sf) != (self.topk * scales.shape[-1], scales.shape[-1], 1)
+            ):
+                raise RuntimeError("Unexpected MegaMoE E2M1 top-k workspace layout")
+            return {
+                "shape": (self.max_tokens_per_rank, self.topk, self.hidden_size // 2),
+                "scale_shape": scales.shape,
+                "byte_offset": self._device_workspace.offset(region),
+                "nbytes": self._device_workspace.nbytes(region),
+                "scale_offset": self._device_workspace.offset(sf),
+                "scale_bytes": self._device_workspace.nbytes(sf),
+                "apply_routing_weights": not self.apply_topk_at_fc1,
+            }
         return {
             "name": region,
             "byte_offset": self._device_workspace.offset(region),

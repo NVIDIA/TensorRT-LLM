@@ -1010,6 +1010,14 @@ def _logic_ce_call_eligibility(rank: int, world_size: int) -> None:
         )
         assert attention._ce_exchange is not None
         assert attention._head_group_ineligibility_reason(q, k, v, {"attention_mask": None}) is None
+        from tensorrt_llm._torch.visual_gen.utils import Modality
+
+        assert (
+            attention._head_group_ineligibility_reason(
+                q, k, v, {"attention_mask": None, "token_tags": Modality.VISUAL}
+            )
+            is None
+        )
         with (
             patch.object(
                 attention._ce_exchange,

@@ -13,7 +13,7 @@ from pydantic import ValidationError
 
 from tensorrt_llm.serve.api.visual_gen.errors import render_visual_gen_validation_error
 from tensorrt_llm.serve.api.visual_gen.protocol import ImageGenerationRequest
-from tensorrt_llm.serve.openai_server import OpenAIServer
+from tensorrt_llm.serve.api.visual_gen.server import VisualGenServer
 
 pytestmark = pytest.mark.cpu_only
 
@@ -42,7 +42,7 @@ def test_renderer_accepts_both_exception_types() -> None:
     )
 
     responses = [
-        render_visual_gen_validation_error(exc, OpenAIServer.create_error_response)
+        render_visual_gen_validation_error(exc, VisualGenServer.create_error_response)
         for exc in (pydantic_exc, fastapi_exc)
     ]
     assert [response.status_code for response in responses] == [422, 422]
@@ -53,7 +53,7 @@ def test_renderer_accepts_both_exception_types() -> None:
 def test_renderer_falls_back_to_str_without_errors() -> None:
     """An empty error list falls back to the exception's string form."""
     exc = RequestValidationError([])
-    response = render_visual_gen_validation_error(exc, OpenAIServer.create_error_response)
+    response = render_visual_gen_validation_error(exc, VisualGenServer.create_error_response)
     assert response.status_code == 422
     assert json.loads(response.body)["message"] == str(exc)
 

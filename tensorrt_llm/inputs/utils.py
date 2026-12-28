@@ -11,7 +11,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import (Any, Callable, Collection, Coroutine, Dict, Iterable, List,
                     NamedTuple, NoReturn, Optional, Tuple, TypedDict, Union)
-from urllib.parse import urlparse
+from urllib.parse import ParseResult, urlparse
 
 import numpy as np
 import soundfile
@@ -64,7 +64,7 @@ from tensorrt_llm.tokenizer.deepseek_v41 import DeepseekV41Tokenizer
 logger = logging.get_logger(__name__)
 
 
-def load_base64_image(parsed_url: str) -> Image.Image:
+def load_base64_image(parsed_url: ParseResult) -> Image.Image:
     data_spec, data = parsed_url.path.split(",", 1)
     media_type, data_type = data_spec.split(";", 1)
 

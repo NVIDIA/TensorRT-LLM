@@ -54,7 +54,7 @@ Skip **all** dev disagg cases that match **DeepSeek R1** (any variant: `deepseek
 
 ### Exclusion rule: do NOT re-sync cases retired from QA
 
-QA deleted these cases from `tests/scripts/perf/disaggregated/` and `llm_perf_multinode.yml` on purpose, but their dev copies remain in `tests/scripts/perf-sanity/disaggregated/`. Without this rule they would look like new dev cases and be copied back. Match the dev YAML **basename** against these globs:
+QA deleted these cases from `tests/scripts/perf/disaggregated/` and `llm_perf_multinode.yml` on purpose, but their dev copies remain in, or can come back to, `tests/scripts/perf-sanity/disaggregated/`. Without this rule they would look like new dev cases and be copied back. Match the dev YAML **basename** against these globs:
 
 | Dev filename glob | Retired cases |
 |---|---|

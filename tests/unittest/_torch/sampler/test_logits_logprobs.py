@@ -18,7 +18,10 @@ from tensorrt_llm._torch.pyexecutor.llm_request import (
     get_draft_token_length,
 )
 from tensorrt_llm._torch.pyexecutor.sampler.ops.custom import fused_compute_probs_from_logits
-from tensorrt_llm._torch.pyexecutor.sampler.ops.triton import selected_raw_logprobs
+from tensorrt_llm._torch.pyexecutor.sampler.ops.triton import (
+    selected_processed_logprobs,
+    selected_raw_logprobs,
+)
 from tensorrt_llm._torch.pyexecutor.sampler.sampler import Logprob, ScheduledRequests, TorchSampler
 from tensorrt_llm._torch.pyexecutor.sampler.sampler_common import SampleType
 from tensorrt_llm.bindings import SamplingConfig
@@ -30,15 +33,6 @@ prompts = ["A B C"]
 global_kvcache_config = KvCacheConfig(
     max_tokens=10000,
     enable_block_reuse=True,
-)
-
-global_kvcache_config_prompt_logprobs = KvCacheConfig(
-    max_tokens=10000,
-    # FIXME: block reuse is disabled for prompt logprobs
-    # because prompt logprobs are computed from context logits
-    # and context logits may not be calculated when using block reuse
-    # See https://nvbugs/5577178
-    enable_block_reuse=False,
 )
 
 
@@ -117,7 +111,7 @@ def simple_llm() -> Generator[LLM, None, None]:
         max_seq_len=128,
         max_num_tokens=128,
         cuda_graph_config=CudaGraphConfig(batch_sizes=[1, 6], enable_padding=True),
-        kv_cache_config=global_kvcache_config_prompt_logprobs,
+        kv_cache_config=global_kvcache_config,
     ) as llm:
         yield llm
 
@@ -1602,9 +1596,19 @@ class TestLogsprobsInBatchedSampling:
                     and req.py_beam_width == 1
                     and req.py_logprobs_mode == LogprobMode.PROCESSED
                 )
-                assert result.logprobs_cuda.shape == (expected_rows, vocab_size)
+                assert result.processed_logprobs_end == expected_rows
+                if expected_rows > 0:
+                    assert result.processed_logprobs_selected is not None
+                    vals, ranks, top_vals, top_toks = result.processed_logprobs_selected
+                    top_k = sampler._log_probs.batch_max_topk_logprobs
+                    assert vals.shape == (expected_rows,)
+                    assert ranks.shape == (expected_rows,)
+                    assert top_vals.shape == (expected_rows, top_k)
+                    assert top_toks.shape == (expected_rows, top_k)
+                else:
+                    assert result.processed_logprobs_selected is None
             else:
-                assert result.logprobs_cuda is None
+                assert result.processed_logprobs_selected is None
             return result
 
         monkeypatch.setattr(sampler, "_sample_batched_by_strategy", _check_logprobs_capacity)
@@ -1859,3 +1863,219 @@ def test_selected_raw_logprobs():
         )
         torch.testing.assert_close(top_vals, ref_s.topk(64).values, atol=2e-6, rtol=1e-6)
         torch.testing.assert_close(top_vals, ref_s.gather(1, top_toks.long()), atol=2e-6, rtol=1e-6)
+
+
+def test_selected_processed_logprobs():
+    generator = torch.Generator(device="cuda").manual_seed(456)
+    for vocab_size in (123, 4099, 131072):
+        logits = torch.randn((4, vocab_size + 7), device="cuda", generator=generator)
+        logits = logits[:, :vocab_size]
+        # Row 0: top-k masked with non-unit temperature; Row 1: tied maxima where first tie is masked;
+        # Row 2: one-hot (greedy-like); Row 3: all unmasked.
+        logits[1, :4] = 5.0
+        temps = torch.tensor([0.7, 1.3, 1.0, 0.5], device="cuda", dtype=torch.float32)
+        scaled = logits / temps.unsqueeze(-1)
+        probs = torch.softmax(scaled, dim=-1)
+        top5 = scaled[0].topk(5).indices
+        mask0 = torch.ones(vocab_size, device="cuda", dtype=torch.bool)
+        mask0[top5] = False
+        probs[0, mask0] = 0.0
+        probs[0] /= probs[0].sum()
+        probs[1, 0] = 0.0
+        probs[1] /= probs[1].sum()
+        argmax2 = scaled[2].argmax()
+        probs[2].zero_()
+        probs[2, argmax2] = 1.0
+
+        rows = torch.tensor([2, 1, 0, 3], device="cuda", dtype=torch.int64)
+        tokens = torch.tensor([int(argmax2.item()), 1, int(top5[2].item()), 9], device="cuda")
+
+        ref_scaled = scaled[rows]
+        ref_probs = probs[rows]
+        active_scaled = ref_scaled.masked_fill(ref_probs == 0, float("-inf"))
+        max_vals, max_idx = active_scaled.max(dim=-1)
+        offsets = ref_probs.gather(1, max_idx.unsqueeze(-1)).log().squeeze(-1) - max_vals
+        reference = (ref_scaled + offsets.unsqueeze(-1)).masked_fill(ref_probs == 0, float("-inf"))
+        ref_sampled = reference.gather(1, tokens[:, None]).squeeze(1)
+        ref_ranks = (reference > ref_sampled[:, None]).sum(-1, dtype=torch.int32)
+
+        for top_k in (0, 3, 100):
+            values, actual_ranks, top_values, top_tokens = selected_processed_logprobs(
+                logits,
+                probs,
+                tokens,
+                top_k,
+                temperatures=temps[rows],
+                rows=rows,
+            )
+            torch.testing.assert_close(values, ref_sampled, atol=2e-6, rtol=1e-6)
+            torch.testing.assert_close(actual_ranks, ref_ranks, atol=0, rtol=0)
+            if top_k > 0:
+                torch.testing.assert_close(
+                    top_values, reference.topk(top_k).values, atol=2e-6, rtol=1e-6
+                )
+                torch.testing.assert_close(
+                    top_values, reference.gather(1, top_tokens.long()), atol=2e-6, rtol=1e-6
+                )
+                sorted_tokens = top_tokens.sort(-1).values
+                assert (sorted_tokens[:, 1:] != sorted_tokens[:, :-1]).all()
+
+        # Also test rows=None and temperatures=None with bf16 logits.
+        bf16_logits = logits.to(torch.bfloat16)
+        bf16_probs = torch.softmax(bf16_logits.float(), dim=-1)
+        bf16_probs[:, ::2] = 0.0
+        bf16_probs /= bf16_probs.sum(dim=-1, keepdim=True)
+        bf16_tokens = torch.tensor([1, 3, 5, 7], device="cuda", dtype=torch.int32)
+        bf16_active = bf16_logits.float().masked_fill(bf16_probs == 0, float("-inf"))
+        bf16_ref = (
+            bf16_logits.float()
+            + (
+                bf16_probs.gather(1, bf16_active.argmax(dim=-1, keepdim=True)).log()
+                - bf16_active.amax(dim=-1, keepdim=True)
+            )
+        ).masked_fill(bf16_probs == 0, float("-inf"))
+        vals, rks, tvals, ttoks = selected_processed_logprobs(
+            bf16_logits, bf16_probs, bf16_tokens, 8
+        )
+        torch.testing.assert_close(
+            vals, bf16_ref.gather(1, bf16_tokens.long()[:, None]).squeeze(1), atol=2e-6, rtol=1e-6
+        )
+        torch.testing.assert_close(
+            rks,
+            (bf16_ref > bf16_ref.gather(1, bf16_tokens.long()[:, None])).sum(-1, dtype=torch.int32),
+            atol=0,
+            rtol=0,
+        )
+        torch.testing.assert_close(tvals, bf16_ref.topk(8).values, atol=2e-6, rtol=1e-6)
+
+    # Peak memory check: selecting processed logprobs for 256 rows x 131072 vocab must NOT
+    # materialize a full [256, 131072] FP32 buffer (128 MiB).
+    big_rows, big_vocab = 256, 131072
+    big_logits = torch.randn((big_rows, big_vocab), device="cuda", dtype=torch.float32)
+    big_probs = torch.softmax(big_logits, dim=-1)
+    big_tokens = big_logits.argmax(dim=-1).to(torch.int32)
+    big_temps = torch.full((big_rows,), 0.8, device="cuda", dtype=torch.float32)
+    selected_processed_logprobs(
+        big_logits[:2], big_probs[:2], big_tokens[:2], 16, temperatures=big_temps[:2]
+    )
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    base_alloc = torch.cuda.memory_allocated()
+    vals, rks, tvals, ttoks = selected_processed_logprobs(
+        big_logits, big_probs, big_tokens, 16, temperatures=big_temps
+    )
+    torch.cuda.synchronize()
+    peak_extra = torch.cuda.max_memory_allocated() - base_alloc
+    full_vocab_bytes = big_rows * big_vocab * 4
+    assert peak_extra < full_vocab_bytes // 2, (
+        f"Expected tiled processed logprobs peak ({peak_extra / (1 << 20):.1f} MiB) "
+        f"to stay well below a full-vocab FP32 buffer ({full_vocab_bytes / (1 << 20):.1f} MiB)"
+    )
+    assert vals.shape == (big_rows,) and tvals.shape == (big_rows, 16)
+
+
+def test_greedy_processed_logprobs_skips_full_vocab_probs(monkeypatch):
+    """Greedy requests with LogprobMode.PROCESSED compute logprobs without allocating
+    a full-vocabulary one-hot probability matrix."""
+    from tensorrt_llm._torch.pyexecutor.sampler import sampler as sampler_mod
+
+    vocab_size = 256
+    orig_greedy = sampler_mod.greedy_search_sampling_batch
+    seen_return_probs: list[bool] = []
+
+    def _spy_greedy(logits, *, return_probs=True):
+        seen_return_probs.append(return_probs)
+        return orig_greedy(logits, return_probs=return_probs)
+
+    monkeypatch.setattr(sampler_mod, "greedy_search_sampling_batch", _spy_greedy)
+
+    sampler = TorchSampler(
+        TorchSampler.Args(
+            max_seq_len=32,
+            max_draft_len=0,
+            max_num_sequences=4,
+            max_beam_width=1,
+            max_total_draft_tokens=0,
+            disable_overlap_scheduler=True,
+        )
+    )
+    params_list = [
+        SamplingParams(temperature=0.0, logprobs=0, logprobs_mode=LogprobMode.PROCESSED),
+        SamplingParams(temperature=0.0, logprobs=4, logprobs_mode=LogprobMode.PROCESSED),
+    ]
+    reqs = ScheduledRequests()
+    reqs.context_requests_chunking = []
+    reqs.context_requests_last_chunk = []
+    reqs.generation_requests = [
+        LlmRequest(
+            request_id=slot,
+            max_new_tokens=4,
+            input_tokens=[],
+            sampling_config=SamplingConfig(p._get_sampling_config()),
+            seq_slot=slot,
+            is_streaming=False,
+            logprobs_mode=p.logprobs_mode,
+            num_logprobs=p.logprobs or 0,
+            return_log_probs=True,
+        )
+        for slot, p in zip((2, 0), params_list)
+    ]
+    for r in reqs.generation_requests:
+        r.state = LlmRequestState.GENERATION_IN_PROGRESS
+
+    logits = torch.randn((2, vocab_size), device="cuda", dtype=torch.float32)
+    logits[0, 17] = 100.0
+    logits[1, 0] = 100.0
+    monkeypatch.setattr(sampler, "_collect_new_requests_for_setup", lambda sr: sr.all_requests())
+    sampler.setup_sampler_step(reqs)
+    state = sampler.sample_async(reqs, {"logits": logits}, num_context_logits_prefix_sum=[0])
+    sampler.update_requests(state)
+
+    assert seen_return_probs == [False]
+    lp0 = reqs.generation_requests[0].py_result.log_probs[0][0]
+    assert lp0 == {17: Logprob(logprob=0.0, rank=1)}
+    lp1 = reqs.generation_requests[1].py_result.log_probs[0][0]
+    assert isinstance(lp1, dict)
+    assert len(lp1) == 4
+    assert lp1[0] == Logprob(logprob=0.0, rank=1)
+    assert all(
+        tok != 0 and val.logprob == float("-inf") for tok, val in lp1.items() if val.rank > 1
+    )
+    assert {val.rank for val in lp1.values()} == {1, 2, 3, 4}
+
+    # Boundary checks: k == vocab succeeds with all valid token IDs; k == vocab + 1 raises ValueError.
+    small_vocab = 3
+    for k, should_raise in ((small_vocab, False), (small_vocab + 1, True)):
+        p = SamplingParams(temperature=0.0, logprobs=k, logprobs_mode=LogprobMode.PROCESSED)
+        b_reqs = ScheduledRequests()
+        b_reqs.context_requests_chunking = []
+        b_reqs.context_requests_last_chunk = []
+        b_req = LlmRequest(
+            request_id=10 + k,
+            max_new_tokens=4,
+            input_tokens=[],
+            sampling_config=SamplingConfig(p._get_sampling_config()),
+            seq_slot=1,
+            is_streaming=False,
+            logprobs_mode=p.logprobs_mode,
+            num_logprobs=k,
+            return_log_probs=True,
+        )
+        b_req.state = LlmRequestState.GENERATION_IN_PROGRESS
+        b_reqs.generation_requests = [b_req]
+        b_logits = torch.tensor([[10.0, 1.0, 0.0]], device="cuda", dtype=torch.float32)
+        sampler.setup_sampler_step(b_reqs)
+        if should_raise:
+            with pytest.raises(ValueError, match="vocabulary size"):
+                sampler.sample_async(
+                    b_reqs, {"logits": b_logits}, num_context_logits_prefix_sum=[0]
+                )
+        else:
+            b_state = sampler.sample_async(
+                b_reqs, {"logits": b_logits}, num_context_logits_prefix_sum=[0]
+            )
+            sampler.update_requests(b_state)
+            b_lp = b_req.py_result.log_probs[0][0]
+            assert isinstance(b_lp, dict)
+            assert set(b_lp.keys()) == {0, 1, 2}
+            assert b_lp[0] == Logprob(logprob=0.0, rank=1)
