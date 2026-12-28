@@ -2208,40 +2208,43 @@ class StoreHostDonor:
             self._egm_stop = "egm_unmeasured"
         # Judged against the segment's own size, so a small change in usage
         # elsewhere cannot trip it.
-        threshold = EGM_CHARGED_FRACTION * reg.bytes
-        if (
-            cgroup_delta is not None
-            and node_taken is not None
-            and min(node_taken, reg.bytes) - max(0, cgroup_delta) >= threshold
-        ):
-            if self.late_auto is None and self.measured is None:
-                # A fixed late share is checked against its NUMA node's free
-                # memory, which does see this memory, and memory the job
-                # cgroup does not see cannot get the job OOM-killed: lend on.
-                log = logger.warning
-            else:
-                # An AUTO or measured late share is sized from the job cgroup,
-                # which would miss this memory: stop lending rather than lend
-                # into it twice.
-                self._egm_stop = "egm_uncharged"
-                self._mark_uncharged()
-                log = logger.error
-            log(
-                f"{EGM_TAG}_UNCHARGED "
-                + json.dumps({"rank": self.rank, "phase": reg.phase, **egm}, sort_keys=True)
-            )
-        # Logged after the stop is set, so a logging failure cannot skip it.
-        self._log_registered(reg, time.monotonic() - started, before, egm=egm)
-        # An unmeasured segment is published like an uncharged one: the job's
-        # other measured donors must not lend into it either.
-        if (
-            self.measured is not None
-            and stop_before is None
-            and self._egm_stop in ("egm_uncharged", "egm_unmeasured")
-        ):
-            # A startup segment the job's other servers cannot learn of fails
-            # startup; a late one has stopped this donor's lending already.
-            self._publish_uncharged(required=_egm_kind(reg.phase) != "late")
+        try:
+            threshold = EGM_CHARGED_FRACTION * reg.bytes
+            if (
+                cgroup_delta is not None
+                and node_taken is not None
+                and min(node_taken, reg.bytes) - max(0, cgroup_delta) >= threshold
+            ):
+                if self.late_auto is None and self.measured is None:
+                    # A fixed late share is checked against its NUMA node's free
+                    # memory, which does see this memory, and memory the job
+                    # cgroup does not see cannot get the job OOM-killed: lend on.
+                    log = logger.warning
+                else:
+                    # An AUTO or measured late share is sized from the job cgroup,
+                    # which would miss this memory: stop lending rather than lend
+                    # into it twice.
+                    self._egm_stop = "egm_uncharged"
+                    self._mark_uncharged()
+                    log = logger.error
+                log(
+                    f"{EGM_TAG}_UNCHARGED "
+                    + json.dumps({"rank": self.rank, "phase": reg.phase, **egm}, sort_keys=True)
+                )
+            # Logged after the stop is set, so a logging failure cannot skip it.
+            self._log_registered(reg, time.monotonic() - started, before, egm=egm)
+        finally:
+            # Published even if a log line fails. An unmeasured segment is
+            # published like an uncharged one: the job's other measured donors
+            # must not lend into it either.
+            if (
+                self.measured is not None
+                and stop_before is None
+                and self._egm_stop in ("egm_uncharged", "egm_unmeasured")
+            ):
+                # A startup segment the job's other servers cannot learn of fails
+                # startup; a late one has stopped this donor's lending already.
+                self._publish_uncharged(required=_egm_kind(reg.phase) != "late")
 
     def adopt_store_segment(
         self, size: int, master: str, metadata_server: str, hostname: Optional[str] = None
