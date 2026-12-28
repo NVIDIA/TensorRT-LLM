@@ -341,8 +341,6 @@ class ConsolidatedTextEncoderRunner:
         device = encoder.embedding.device
         if device.type != "cuda":
             raise RuntimeError("C++ text encoder runner requires CUDA tensors")
-        if encoder._p2p_ar is not None:
-            raise RuntimeError("C++ text encoder runner does not run with SymmMem P2P AllReduce")
 
         layer0 = encoder.layers[0]
         hidden_size = int(encoder.hidden_size)

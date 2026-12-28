@@ -107,3 +107,36 @@ def test_u8_target_policy_isolation_and_v9_lut() -> None:
     assert TARGET_POLICY.seg1_lut_v9_path is not None and TARGET_POLICY.seg1_lut_v9_path.is_file()
     lut = json.loads(TARGET_POLICY.seg1_lut_v9_path.read_text())
     assert lut
+
+
+def test_u8_te_cpp_runner_accepts_encoder_without_p2p_ar() -> None:
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u8._te_cpp_ext import (
+        ConsolidatedTextEncoderRunner,
+    )
+
+    fake_layer = SimpleNamespace(
+        n_q=32,
+        n_kv=8,
+        dim=128,
+        rotary_dim=128,
+        eps=1e-6,
+        theta=1e6,
+        rope_factor=1.0,
+        rope_low=1.0,
+        rope_high=4.0,
+        rope_attention_factor=1.0,
+        ff_slice=slice(0, 3072),
+        _fp32_tp_partials=True,
+        _attn_replicated=True,
+    )
+    fake_encoder = SimpleNamespace(
+        layers=[fake_layer],
+        embedding=SimpleNamespace(device=torch.device("cuda", 0)),
+        hidden_size=4096,
+        mapping=SimpleNamespace(tp_size=1),
+        reduce=None,
+    )
+    with pytest.raises(RuntimeError, match="fp32_partials requires tp_size > 1"):
+        ConsolidatedTextEncoderRunner(fake_encoder)
