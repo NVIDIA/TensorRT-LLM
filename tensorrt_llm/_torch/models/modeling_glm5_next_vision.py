@@ -57,6 +57,7 @@ from ...inputs.multimodal import (
     MultimodalParams,
 )
 from ...inputs.registry import BaseMultimodalDummyInputsBuilder, BaseMultimodalInputProcessor
+from ...inputs.tokenization import MediaTokenizer
 from ...inputs.video import VideoFrameSampler, VideoSamplingSpec, VideoSource, prepare_video_inputs
 from ...logger import logger
 from ...sampling_params import SamplingParams
@@ -102,6 +103,7 @@ from .multimodal_encoder_graph import (
 )
 
 if TYPE_CHECKING:
+    from transformers import BatchEncoding, ProcessorMixin
     from transformers.image_processing_utils import BatchFeature
     from transformers.image_utils import ImageInput
     from transformers.video_processing_utils import BaseVideoProcessor
@@ -879,6 +881,45 @@ class Glm5NextFrameSampler(VideoFrameSampler):
         return indices
 
 
+class _GlmMediaTokenizer(MediaTokenizer):
+    _markers = (
+        "<|system|>",
+        "<|user|>",
+        "<|assistant|>",
+        "<|observation|>",
+        "<|begin_of_image|>",
+        "<|end_of_image|>",
+        "<|begin_of_video|>",
+        "<|end_of_video|>",
+    )
+    _media_markers = _markers[4:]
+
+    @staticmethod
+    def _supports(processor: "ProcessorMixin") -> bool:
+        import transformers
+        from transformers import PreTrainedTokenizerFast, Qwen2Tokenizer
+
+        if type(processor) is not getattr(transformers, "Glm5NextProcessor", None):
+            return False
+        return type(processor.tokenizer) in (Qwen2Tokenizer, PreTrainedTokenizerFast)
+
+    def _try_encode(self, prompt: str, kwargs: dict[str, Any]) -> "BatchEncoding | None":
+        if (
+            len(prompt) >= self._min_chars
+            and kwargs.get("padding") is False
+            and kwargs.get("return_token_type_ids") is False
+            and isinstance(kwargs.get("padding_side"), str)
+            and kwargs["padding_side"] == "left"
+            and isinstance(kwargs.get("return_tensors"), str)
+            and kwargs["return_tensors"] == "pt"
+            and len(kwargs) == 4
+        ):
+            from transformers import BatchEncoding
+
+            return BatchEncoding(self._encode(prompt), tensor_type="pt")
+        return None
+
+
 class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInputsBuilder):
     """Adapt HF image/video preprocessing and placeholder expansion to engine inputs.
 
@@ -886,6 +927,7 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
     """
 
     supports_tokenization_cache = True
+    media_tokenizer = _GlmMediaTokenizer
     video_frame_sampler = Glm5NextFrameSampler()
 
     def __init__(
@@ -902,6 +944,7 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
             config=config,
             tokenizer=tokenizer,
             trust_remote_code=trust_remote_code,
+            enable_tokenization_cache=enable_tokenization_cache,
             **kwargs,
         )
         text_config = unwrap_glm5_next_text_config(config)
@@ -915,8 +958,7 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         # none: the chat template writes [gMASK]<sop>).
         if enable_tokenization_cache and self._tokenizer.num_special_tokens_to_add() != 0:
             logger.warning(
-                "enable_tokenization_cache is ignored: the tokenizer adds special tokens, so "
-                "cached ids would differ from the full tokenization's."
+                "Disabling the text-only cache because the tokenizer adds special tokens."
             )
             enable_tokenization_cache = False
         self._init_tokenization_cache(enable_tokenization_cache, self._tokenizer)
@@ -947,9 +989,11 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
                     "GLM-5.3-Flash image/video processing requires transformers==5.17.0. "
                     "For text-only inference on older Transformers, set disable_mm_encoder=True."
                 )
-            self._processor = AutoProcessor.from_pretrained(
+            processor = AutoProcessor.from_pretrained(
                 self.model_path, use_fast=self._use_fast, trust_remote_code=self._trust_remote_code
             )
+            self._init_media_tokenization_cache(processor)
+            self._processor = processor
         return self._processor
 
     @property
