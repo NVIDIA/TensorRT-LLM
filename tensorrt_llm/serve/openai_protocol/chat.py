@@ -551,6 +551,19 @@ class ChatCompletionRequest(OpenAIBaseModel):
         return data
 
     @model_validator(mode="after")
+    def check_named_tool_choice(self):
+        if isinstance(self.tool_choice, ChatCompletionNamedToolChoiceParam):
+            forced_name = self.tool_choice.function.name
+            declared = {t.function.name for t in (self.tools or [])}
+            if forced_name not in declared:
+                available = sorted(name for name in declared if name)
+                raise ValueError(
+                    f"tool_choice requested function '{forced_name}' which is "
+                    f"not present in `tools`. Available functions: {available}."
+                )
+        return self
+
+    @model_validator(mode="after")
     def check_continue_final_message(self):
         if "continue_final_message" in self.model_fields_set:
             if self.continue_final_message and self.add_generation_prompt:
