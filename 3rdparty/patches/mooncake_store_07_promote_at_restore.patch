@@ -1,5 +1,5 @@
 diff --git a/mooncake-store/include/file_storage.h b/mooncake-store/include/file_storage.h
-index 6f5e3f71..30fa102e 100644
+index 6f5e3f71..044d3b7a 100644
 --- a/mooncake-store/include/file_storage.h
 +++ b/mooncake-store/include/file_storage.h
 @@ -1,6 +1,9 @@
@@ -25,7 +25,7 @@ index 6f5e3f71..30fa102e 100644
      // Allocate request-scoped staging from the fixed-capacity accelerator-
      // pinned restore arena. The returned handle releases its sub-allocation
      // back to the arena; FileStorage retains ownership of the backing memory.
-@@ -336,6 +345,56 @@ class FileStorage {
+@@ -336,6 +345,57 @@ class FileStorage {
      std::atomic<bool> promotion_running_{false};
      std::thread promotion_thread_;
  
@@ -58,6 +58,7 @@ index 6f5e3f71..30fa102e 100644
 +    std::deque<std::pair<std::chrono::steady_clock::time_point,
 +                         std::shared_ptr<AllocatedBatch>>>
 +        par_unsettled_batches_;
++    static constexpr size_t kParMaxUnsettledBatches = 16;
 +    // This client's DRAM segment, the segment promotions at restore prefer.
 +    std::string par_preferred_segment_;
 +    size_t par_max_queue_ = 4096;
@@ -83,7 +84,7 @@ index 6f5e3f71..30fa102e 100644
       * @brief Partition drained-but-unbucketed offload tasks into NACKs vs
       * carries (pure function; extracted for direct unit testing).
 diff --git a/mooncake-store/src/file_storage.cpp b/mooncake-store/src/file_storage.cpp
-index 5a9b3df0..cc9ea617 100644
+index 07251749..64b058c5 100644
 --- a/mooncake-store/src/file_storage.cpp
 +++ b/mooncake-store/src/file_storage.cpp
 @@ -143,6 +143,24 @@ FileStorage::FileStorage(const FileStorageConfig& config,
@@ -228,7 +229,7 @@ index 5a9b3df0..cc9ea617 100644
          if (!alloc_result) {
              return tl::make_unexpected(ErrorCode::BUFFER_OVERFLOW);
          }
-@@ -2087,9 +2194,92 @@ bool FileStorage::ReleaseBuffer(uint64_t batch_id) {
+@@ -2087,9 +2194,99 @@ bool FileStorage::ReleaseBuffer(uint64_t batch_id) {
                                     held);
          }
      }
@@ -243,6 +244,13 @@ index 5a9b3df0..cc9ea617 100644
 +    const int64_t now_ns = now.time_since_epoch().count();
 +    {
 +        std::lock_guard<std::mutex> lk(par_mu_);
++        // Staging held for uncertain writes is bounded: past the limit no
++        // new page is promoted until held staging is released.
++        if (par_unsettled_batches_.size() >= kParMaxUnsettledBatches) {
++            par_drop_staging_.fetch_add(batch->slices.size(),
++                                        std::memory_order_relaxed);
++            return;
++        }
 +        for (const auto& [storage_key, slice] : batch->slices) {
 +            if (now_ns < par_pressure_until_ns_.load(std::memory_order_relaxed)) {
 +                par_drop_pressure_.fetch_add(1, std::memory_order_relaxed);

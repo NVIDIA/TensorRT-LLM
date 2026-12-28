@@ -35,7 +35,7 @@ index 2a7dc04a..6f5e3f71 100644
      mutable Mutex offloading_mutex_;
      bool GUARDED_BY(offloading_mutex_) enable_offloading_;
 diff --git a/mooncake-store/src/file_storage.cpp b/mooncake-store/src/file_storage.cpp
-index 7e2eeef2..5a9b3df0 100644
+index 7e2eeef2..07251749 100644
 --- a/mooncake-store/src/file_storage.cpp
 +++ b/mooncake-store/src/file_storage.cpp
 @@ -8,6 +8,8 @@
@@ -119,19 +119,19 @@ index 7e2eeef2..5a9b3df0 100644
 +                     : std::next(it);
 +        }
 +    }
-+    if (!remote_carry_.empty()) {
++    {
++        // A fresh task starts its own carry window; for a carried key it
++        // also supersedes the carried task.
 +        std::unordered_set<std::string> fresh_keys;
 +        for (const auto& task : offloading_objects_in) {
-+            fresh_keys.insert(TenantId(task.tenant_id).MakeScopedKey(task.key));
++            auto storage_key = TenantId(task.tenant_id).MakeScopedKey(task.key);
++            remote_carry_since_.erase(storage_key);
++            fresh_keys.insert(std::move(storage_key));
 +        }
 +        for (auto& [storage_key, entry] : remote_carry_) {
-+            if (fresh_keys.count(storage_key)) {
-+                // A fresh task for the key supersedes the carried one and
-+                // starts its own carry window.
-+                remote_carry_since_.erase(storage_key);
-+                continue;
++            if (!fresh_keys.count(storage_key)) {
++                offloading_objects.push_back(entry.first);
 +            }
-+            offloading_objects.push_back(entry.first);
 +        }
 +    }
 +    remote_carry_.clear();
