@@ -182,6 +182,7 @@ enable_iter_perf_stats: true
 | `trtllm_media_processing_seconds{stage="download", modality="image"}` | Per-item HTTP(S) download wall time, excluding shared HTTP session initialization. Also supports `audio` and `video`. Local and inline data inputs do not create download observations. |
 | `trtllm_media_processing_seconds{stage="decode", modality="image"}` | Per-item decode execution in the common media worker, separate from queue time. Local file decoding includes file IO; inline decoding includes base64 conversion. |
 | `trtllm_media_processing_seconds{stage="decode_queue", modality="image"}` | Per-item wait for a media decode worker. |
+| `trtllm_media_processing_seconds{stage="decode", modality="other"}` | Per-item decode of a base64 tensor payload, such as an `image_embeds` part, in the common media worker. Its `decode_queue` wait has the same label, and the JSONL key is `media_decode_other`. |
 | `trtllm_multimodal_encoder_gpu_time_seconds` | Rank-0 CUDA-event elapsed time per encoder call through `MultimodalModelMixin`, including item scheduling, inline encoding and side-stream prefetch. |
 | `trtllm_multimodal_encoder_cache_hits_total` | Counter. Lookups of one media item in the multimodal encoder cache that found a stored encoder output. |
 | `trtllm_multimodal_encoder_cache_misses_total` | Counter. Lookups of one media item that found no stored output. |
