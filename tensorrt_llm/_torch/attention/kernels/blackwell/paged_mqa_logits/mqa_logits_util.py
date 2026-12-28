@@ -20,13 +20,22 @@ from cutlass.pipeline import NamedBarrier, PipelineState
 
 @dsl_user_op
 def sync_tmem_users(barrier: NamedBarrier, *, loc=None, ip=None) -> None:
-    """Only the math and MMA warps participate in the TMEM handoff."""
+    """Wait for the TMEM users at their different call sites.
+
+    The barrier supplies the ID and the full participant count. Allocation includes
+    the math and MMA warps. Only math warps participate in deallocation.
+    The different call sites require a non-aligned wait.
+    """
     prims.barrier_cta_sync(barrier.barrier_id, thread_count=barrier.num_threads, loc=loc, ip=ip)
 
 
 @dsl_user_op
 def fence_tma_readers(*, loc=None, ip=None) -> None:
-    """Order every lane's shared loads before the signaling lane releases a TMA slot."""
+    """Order the warp's shared loads before the signaling lane releases a TMA slot.
+
+    All 32 lanes must call this after their last shared read and before consumer_release.
+    A divergent call can hang the full-mask warp synchronization.
+    """
     cute.arch.fence_view_async_shared(loc=loc, ip=ip)
     cute.arch.sync_warp(loc=loc, ip=ip)
 

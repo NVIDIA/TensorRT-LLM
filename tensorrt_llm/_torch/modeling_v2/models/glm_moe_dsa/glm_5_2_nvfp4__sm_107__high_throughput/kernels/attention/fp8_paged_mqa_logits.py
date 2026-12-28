@@ -837,6 +837,9 @@ class FP8MQALogitsKernel:
         # because math warps are the last TMEM consumers (epilogue reads).
         tmem_alloc_num_threads = 320  # 10 warps: warp 0-7 (math) + warp 10-11 (umma)
         tmem_alloc_barrier = pipeline.NamedBarrier(barrier_id=1, num_threads=tmem_alloc_num_threads)
+        tmem_dealloc_barrier = pipeline.NamedBarrier(
+            barrier_id=2, num_threads=self.num_math_threads
+        )
         tmem = utils.TmemAllocator(
             storage.tmem_holding_buf,
             barrier_for_retrieve=tmem_alloc_barrier,
@@ -2098,7 +2101,9 @@ class FP8MQALogitsKernel:
                         # Update while-loop condition
                         has_work = (next_q_idx != end_q_idx) | (next_kv_idx != end_kv_idx)
 
-            # TMEM dealloc: math warps are allocator + last consumer
+            # All math warps must finish their loads before warp 0 frees TMEM.
+            cute.arch.fence_view_async_tmem_load()
+            sync_tmem_users(tmem_dealloc_barrier)
             tmem.relinquish_alloc_permit()
             tmem.free(tmem_ptr)
 

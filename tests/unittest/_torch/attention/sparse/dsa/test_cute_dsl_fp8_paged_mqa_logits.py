@@ -451,6 +451,40 @@ def test_cute_dsl_fp8_paged_mqa_logits_multi_block(
     )
 
 
+@pytest.mark.parametrize(
+    "stages,tile_n,interval,slots",
+    [
+        (3, 63, 1, 3),
+        (3, 64, 16, 18),
+        (3, 256, 16, 18),
+        (3, 257, 1, 3),
+        (2, 128, 1, 2),
+        (4, 128, 1, 4),
+    ],
+)
+def test_kv_scale_ring_reuse(stages, tile_n, interval, slots):
+    """The KV barrier must protect a scale slot through the last read in its batch."""
+    from cutlass.pipeline import PipelineState
+
+    from tensorrt_llm._torch.attention.kernels.blackwell.paged_mqa_logits.mqa_logits_util import (
+        KVScaleRing,
+    )
+
+    ring = KVScaleRing(stages, block_kv=128, head_dim=128, tile_n=tile_n)
+    assert (ring.fence_interval, ring.num_stages) == (interval, slots)
+    last_read = {}
+    for tile in range(201):
+        state = PipelineState(stages, count=tile, index=tile % stages, phase=(tile // stages) % 2)
+        slot = ring.index(state)
+        assert 0 <= slot < slots
+        if slot in last_read:
+            previous = last_read[slot]
+            assert previous % stages == state.index
+            batch_end = previous + interval - 1 - previous % interval
+            assert batch_end <= tile - stages
+        last_read[slot] = tile
+
+
 def _profile_kernel_us(fn, num_warmup=10, num_iterations=30):
     """Profile CUDA kernel time in microseconds using torch.profiler."""
     from torch.profiler import ProfilerActivity, profile

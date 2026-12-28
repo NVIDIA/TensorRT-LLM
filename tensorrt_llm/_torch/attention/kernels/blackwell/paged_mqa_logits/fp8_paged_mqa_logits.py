@@ -33,24 +33,11 @@ defaults the traced kernel body, the launch and the ABI are unchanged.
                       after their last logits store and the TMEM release; a
                       dependent grid still has to wait before reading logits.
 
-  early_prologue      Opt-in (default off; refused together with ``pdl``): the
-                      five pipelines are created with ``defer_init``, each TMA
-                      warp initializes exactly the mbarriers it produces on and
-                      issues the first Q / weight (/ Q-scale) copies and the
-                      first KV tile of both groups BEFORE the CTA-wide init
-                      sync (the block-table entries of the CTA's first task are
-                      loaded meanwhile; the task loop skips that first KV issue
-                      once); ``context_lens`` is warp-resident for batch <= 32
-                      and later ``num_kv`` values are shuffles instead of
-                      dependent global loads.  Consumers touch a barrier only
-                      after the CTA-wide sync, so their ordering is unchanged
-                      and the logits are bit-identical.  Every statement of the
-                      variant is under ``if cutlass.const_expr(
-                      self.early_prologue)`` with the previous code as the
-                      ``else`` arm: the default build is the previous kernel.
-                      The early copies read predecessor data, so the flag
-                      cannot precede ``griddepcontrol.wait`` (hence not with
-                      ``pdl``).
+  early_prologue      Issue the first query and KV copies after the CTA waits
+                      for pipeline initialization and before the task loop.
+                      For batches of up to 32, the warps cache context lengths
+                      in registers. These copies precede the PDL dependency wait,
+                      so this option requires PDL to be disabled.
 
 Architecture:
   - 384 threads: 256 math (2 WGs) + 128 specialized (2 TMA + 2 UMMA)
@@ -428,16 +415,10 @@ class FP8MQALogitsKernel:
             )
         self.fused_weight_scale = bool(fused_weight_scale)
         self.pdl = bool(pdl)
-        # Opt-in early-TMA prologue (module docstring, "early_prologue"): the
-        # TMA warps init their own mbarriers and issue the first copies before
-        # the CTA-wide init sync.  Those copies read predecessor-produced data,
-        # so they must not precede griddepcontrol.wait: the flag is refused
-        # together with pdl.  Default off: the default build is the previous
-        # kernel unchanged.
         if early_prologue and self.pdl:
             raise ValueError(
                 "early_prologue issues predecessor-dependent TMA copies before "
-                "the CTA-wide init sync and cannot be combined with pdl=True"
+                "the dependency wait and cannot be combined with pdl=True"
             )
         # The early prologue keeps context_lens warp-resident (lane l holds
         # ctx[min(l, batch_size - 1)]) and reads it as shuffle_sync(lane_ctx,
@@ -1350,32 +1331,6 @@ class FP8MQALogitsKernel:
             is_two_cta=False,
         )
 
-        if cutlass.const_expr(self.early_prologue):
-            # Each TMA warp initializes exactly the barriers it produces on
-            # (defer_init above skipped the built-in warp-0 init), so it can
-            # issue on them before the CTA-wide sync below; the fence that
-            # follows publishes the inits.  Consumers only touch a barrier
-            # after pipeline_init_wait, so their ordering is unchanged.
-            init_lane0 = (tidx % 32) == 0
-            if is_tma_warp_0:
-                if init_lane0:
-                    for pipe in (
-                        q_pipeline,
-                        kv_pipeline_0,
-                        umma_pipeline_0,
-                        umma_pipeline_1,
-                    ):
-                        for so in (pipe.sync_object_full, pipe.sync_object_empty):
-                            for st in range(so.num_stages):
-                                cute.arch.mbarrier_init(so.get_barrier(st), so.arrive_count)
-            if is_tma_warp_1:
-                if init_lane0:
-                    for so in (
-                        kv_pipeline_1.sync_object_full,
-                        kv_pipeline_1.sync_object_empty,
-                    ):
-                        for st in range(so.num_stages):
-                            cute.arch.mbarrier_init(so.get_barrier(st), so.arrive_count)
         pipeline_init_arrive(cluster_shape_mn=self.cluster_shape_mn, is_relaxed=True)
 
         # SMEM allocation: per-group KV + shared Q
@@ -1606,13 +1561,9 @@ class FP8MQALogitsKernel:
         # the spill. The block is pure arithmetic on already-loaded values,
         # so per-branch duplication is semantics-preserving.
 
+        # Warp 0 initializes all pipeline barriers. Both TMA warps must wait before the first acquire.
+        pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
         if cutlass.const_expr(self.early_prologue):
-            # First copies BEFORE the CTA-wide init sync: the barriers were
-            # initialized above by the same warps, and nothing in this CTA
-            # consumes the stages before pipeline_init_wait.  This is what
-            # moves the first DRAM round trip off the prologue's critical
-            # path (first KV TMA at ~0.9 us after entry instead of ~1.3 us).
-            # Never valid with pdl: these copies read predecessor data.
             early_has_work = (start_q != end_q_idx) | (
                 (start_kv_half * NUM_MATH_WG) != (end_kv_half * NUM_MATH_WG)
             )
@@ -1695,7 +1646,6 @@ class FP8MQALogitsKernel:
                             tma_bar_ptr=early_bar_1,
                         )
                     kv_prod_state_1.advance()
-        pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
 
         if cutlass.const_expr(self.pdl):
             # PDL: the two TMA warps are the only roles that read predecessor
@@ -1733,7 +1683,7 @@ class FP8MQALogitsKernel:
             kv_blk_ptr = cutlass.Int32(32)  # force prefetch on first use
             if cutlass.const_expr(self.early_prologue):
                 # The first Q / W / Q-scale copies and this group's first KV
-                # tile were issued before the CTA-wide sync; the first loop
+                # tile were issued in the prologue. The first loop
                 # iteration reuses the preloaded block-table entries and skips
                 # its KV issue once (the shuffle bookkeeping still runs).
                 # Seed both values so conditional prefetch keeps the same types on both paths.
@@ -1868,7 +1818,7 @@ class FP8MQALogitsKernel:
                 # Load KV + Scale for group 0: num_blocks_per_mma TMAs per tile.
                 if cutlass.const_expr(self.early_prologue):
                     if kv_first_skip_0:
-                        # Issued before the CTA-wide sync (early prologue).
+                        # The prologue issued this tile.
                         kv_first_skip_0 = cutlass.Boolean(False)
                     else:
                         kv_pipeline_0.producer_acquire(kv_prod_state_0)
@@ -1998,7 +1948,7 @@ class FP8MQALogitsKernel:
                 # Load KV + Scale for group 1: num_blocks_per_mma TMAs per tile.
                 if cutlass.const_expr(self.early_prologue):
                     if kv_first_skip_1:
-                        # Issued before the CTA-wide sync (early prologue).
+                        # The prologue issued this tile.
                         kv_first_skip_1 = cutlass.Boolean(False)
                     else:
                         kv_pipeline_1.producer_acquire(kv_prod_state_1)
