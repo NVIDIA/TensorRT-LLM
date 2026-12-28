@@ -658,10 +658,9 @@ class TestEchoedAssistantReasoning:
 
     @pytest.fixture
     def adapter(self):
-        try:
-            return HarmonyAdapter(harmony_input=False, harmony_output=False)
-        except Exception as e:
-            pytest.skip(f"Cannot create HarmonyAdapter: {e}")
+        # Not guarded: the module-level pytestmark already skips when harmony
+        # is unavailable, so a construction failure here is a regression.
+        return HarmonyAdapter(harmony_input=False, harmony_output=False)
 
     def _render(self, adapter, assistant_msg):
         messages = [
