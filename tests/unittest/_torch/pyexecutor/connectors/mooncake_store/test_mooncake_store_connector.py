@@ -5494,6 +5494,9 @@ def test_codec_load_refills_a_half_after_a_host_wait_on_its_result_event(
         _load_half_ready=[None, None],
         _rank=0,
     )
+    worker._get_with_staging_retry = MooncakeStoreConnectorWorker._get_with_staging_retry.__get__(
+        worker
+    )
     forward = Mock(name="forward_stream")
     pages = [SimpleNamespace(layer_group_id=0, page_index=page) for page in (1, 2, 3)]
 
