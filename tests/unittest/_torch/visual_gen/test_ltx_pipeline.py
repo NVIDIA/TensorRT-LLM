@@ -2461,11 +2461,12 @@ class TestTwoStageCommonWarmupShapes:
 
 class TestLTX23TwoStagePipeline:
     @pytest.mark.cpu_only
-    @pytest.mark.parametrize("fail", [False, True])
-    @pytest.mark.parametrize("ignored_steps", [[], [0], [3], [8, 10]])
-    @pytest.mark.parametrize("warmup", [False, True])
+    @pytest.mark.parametrize(
+        "ignored_steps,skip_warmup",
+        [([], True), ([0], False), ([3], False), ([8, 10], True), ([9], False), ([9], True)],
+    )
     def test_ltx23_refinement_uses_model_local_lora_and_text_cache(
-        self, fail: bool, ignored_steps: list[int], warmup: bool, tmp_path: Path
+        self, ignored_steps: list[int], skip_warmup: bool, tmp_path: Path
     ) -> None:
         """Exercise dual-model ownership, actual refinement routing and failure cleanup."""
         from unittest.mock import Mock, patch
@@ -2495,6 +2496,10 @@ class TestLTX23TwoStagePipeline:
                 torch.nn.init.constant_(
                     self.proj.weight, 1.0 if model_config.quant_config.quant_algo else 2.0
                 )
+
+            def post_load_weights(self) -> None:
+                # The merged cache must reference the final parameter, not the checkpoint layout.
+                self.proj.weight = torch.nn.Parameter(self.proj.weight.detach().clone())
 
             def prepare_text_cache(self, **kwargs: object) -> torch.Tensor:
                 prepared.append(self)
@@ -2553,14 +2558,11 @@ class TestLTX23TwoStagePipeline:
             models.append(model)
         assert len(models) == (2 if ignored_steps else 1)
         originals = {id(model): model.proj.weight.detach().clone() for model in models}
-        original_ptrs = {id(model): model.proj.weight.data_ptr() for model in models}
         pipeline._distilled_lora_deltas = {"proj.weight": delta}
         pipeline.post_load_weights()
-        pipeline._is_warmup = warmup
-        forced = (True, False) if warmup else None
-        pipeline._forced_quant_ignore_key = forced
-        assert pipeline._lora_weights.applied_count == 0  # Lazy, after final layout conversion.
-        pipeline.scheduler = SimpleNamespace(timesteps=torch.arange(8))
+        original_ptrs = {id(model): model.proj.weight.data_ptr() for model in models}
+        assert pipeline._lora_weights.applied_count == len(models)
+        assert not pipeline._distilled_lora_deltas
         pipeline.video_patchifier = VideoLatentPatchifier(patch_size=1)
         pipeline.audio_patchifier = AudioPatchifier(patch_size=1)
         pipeline.video_decoder = SimpleNamespace(per_channel_statistics=None)
@@ -2583,17 +2585,32 @@ class TestLTX23TwoStagePipeline:
                 ),
             ),
             patch.object(LTX23Pipeline, "_decode_denoise_output", return_value=decoded) as decode,
+            patch.object(two_stage, "load_lora_deltas", side_effect=AssertionError("LoRA reload")),
+            patch.object(
+                two_stage.PersistentLoRAWeightCache,
+                "build",
+                side_effect=AssertionError("LoRA rebuild"),
+            ),
         ):
-            cached_models: set[int] = set()
-            for request_index in range(2):
-                offset = 1 if ignored_steps == [3] and request_index else 8
+            # Warmup forces each variant. A failed request must not affect the next request.
+            passes: list[tuple[tuple[bool, bool] | None, bool]] = []
+            if not skip_warmup:
+                passes.extend([((False, False), False), ((True, False), False)])
+            passes.extend([(None, False), (None, True), (None, False)])
+            for forced, fail in passes:
+                pipeline._is_warmup = forced is not None
+                pipeline._forced_quant_ignore_key = forced
+                pipeline._publish_denoise_step(None)
+                offset = pipeline.default_warmup_steps if pipeline._is_warmup else 8
                 pipeline.scheduler = SimpleNamespace(timesteps=torch.arange(offset))
-                expected_steps = tuple(range(offset, offset + 3))
-                cached_models.update(
-                    id(models[int(step in ignored_steps)]) for step in expected_steps
+                expected = (
+                    [models[int(forced[0])]] * 3
+                    if forced is not None
+                    else [models[int(step in ignored_steps)] for step in range(offset, offset + 3)]
                 )
                 calls.clear()
                 prepared.clear()
+                decode.reset_mock()
                 kwargs = dict(
                     latents=latents,
                     audio_latents=audio_latents,
@@ -2619,16 +2636,11 @@ class TestLTX23TwoStagePipeline:
                     assert decode.call_args.kwargs["video_shape"].frames == video_shape.frames
                     assert decode.call_args.kwargs["latents"].shape[1] == 16
                 assert prepared == models
-                assert calls == [
-                    models[int(step in ignored_steps)]
-                    for step in (expected_steps[:2] if fail else expected_steps)
-                ]
+                assert calls == (expected[:2] if fail else expected)
                 assert pipeline._quant_ignore_step_offset == 0
                 assert pipeline._lora_weights.bound_state == "original"
                 assert pipeline._forced_quant_ignore_key == forced
-                assert pipeline._lora_weights.applied_count == len(cached_models)
-                assert not pipeline._distilled_lora_deltas
-                assert pipeline.transformer is models[0]
+                assert pipeline.transformer is models[int(forced[0]) if forced else 0]
                 for model in models:
                     assert model.proj.weight.data_ptr() == original_ptrs[id(model)]
                     torch.testing.assert_close(model.proj.weight, originals[id(model)])
@@ -3034,7 +3046,6 @@ def test_ltx23_loads_only_spatial_x2_upscalers(
         extra_attrs={"spatial_upsampler_path": str(path), "distilled_lora_path": str(lora)}
     )
     pipeline.transformer = torch.nn.Linear(2, 2, bias=False)
-    pipeline._lora_source = {}
     if broken is not None:
         Path(pipeline.pipeline_config.extra_attrs[broken]).write_bytes(b"invalid safetensors")
     with patch.object(LTX23Pipeline, "load_standard_components", return_value=None):

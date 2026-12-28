@@ -80,8 +80,6 @@ class LTX23TwoStagesPipeline(LTXTwoStageMixin, LTX23Pipeline):
             if not _find_safetensors_files(str(path)):
                 raise ValueError(f"pipeline_config.{key}: no safetensors files at {path}")
         self._lora_weights = PersistentLoRAWeightCache([])
-        self._lora_models: set[int] = set()
-        self._lora_source: dict[str, tuple[int, int]] = {}
         self._distilled_lora_deltas: dict[str, torch.Tensor] = {}
         super().__init__(pipeline_config)
 
@@ -114,9 +112,6 @@ class LTX23TwoStagesPipeline(LTXTwoStageMixin, LTX23Pipeline):
         assert self.transformer is not None
         upsampler_path = extra.get("spatial_upsampler_path")
         lora_path = extra.get("distilled_lora_path")
-        for path in _find_safetensors_files(str(lora_path)):
-            source_stat = Path(path).stat()
-            self._lora_source[path] = (source_stat.st_size, source_stat.st_mtime_ns)
         # CPU matrix products overlap Gemma/VAE loads; no collectives in this worker.
         with ThreadPoolExecutor(max_workers=1) as executor:
             lora = executor.submit(
@@ -154,6 +149,19 @@ class LTX23TwoStagesPipeline(LTXTwoStageMixin, LTX23Pipeline):
                 ) from exc
             if not self._distilled_lora_deltas:
                 raise ValueError("Distilled LoRA did not match any LTX-2.3 transformer weights.")
+
+    def post_load_weights(self) -> None:
+        """Build merged LoRA weights in each transformer variant's final layout."""
+        super().post_load_weights()
+        deltas = self._distilled_lora_deltas
+        for name, model in self.transformer_quant_models("transformer"):
+            cache = PersistentLoRAWeightCache.build(model, deltas, requantize_fp4=True)
+            if cache.applied_count != len(deltas):
+                raise ValueError(
+                    f"Applied {cache.applied_count}/{len(deltas)} LTX-2.3 LoRA deltas to {name}."
+                )
+            self._lora_weights.extend(cache)
+        deltas.clear()
 
     _stage_2_sigmas = _STAGE_2_SIGMAS
 
@@ -254,48 +262,7 @@ class LTX23TwoStagesPipeline(LTXTwoStageMixin, LTX23Pipeline):
             )
         assert self.scheduler is not None
         offset = len(self.scheduler.timesteps)
-        dispatchers = self._transformer_quant_dispatchers
-        dispatcher = dispatchers["transformer"] if "transformer" in dispatchers else None
-        assert self.transformer is not None
-        models = (
-            {id(self.transformer): self.transformer}
-            if dispatcher is None
-            else {
-                id(model): model
-                for model in (
-                    dispatcher.select(offset + index)
-                    for index in range(len(self._stage_2_sigmas) - 1)
-                )
-            }
-        )
-        needed = [model for key, model in models.items() if key not in self._lora_models]
-        if needed:
-            if not self._distilled_lora_deltas:
-                for path, identity in self._lora_source.items():
-                    source_stat = Path(path).stat()
-                    if (source_stat.st_size, source_stat.st_mtime_ns) != identity:
-                        raise RuntimeError(f"Distilled LoRA source changed after loading: {path}")
-                self._distilled_lora_deltas = load_lora_deltas(
-                    self.pipeline_config.extra_attrs["distilled_lora_path"],
-                    needed[0],
-                    self._TRANSFORMER_PREFIX,
-                    strict=True,
-                )
-            for model in needed:
-                cache = PersistentLoRAWeightCache.build(
-                    model, self._distilled_lora_deltas, requantize_fp4=True
-                )
-                if cache.applied_count != len(self._distilled_lora_deltas):
-                    raise ValueError(
-                        f"Applied {cache.applied_count}/{len(self._distilled_lora_deltas)} LTX-2.3 LoRA deltas."
-                    )
-                self._lora_weights.extend(cache)
-                self._lora_models.add(id(model))
-            self._distilled_lora_deltas.clear()
-        previous_forced = self._forced_quant_ignore_key
         try:
-            if self._is_warmup:
-                self._forced_quant_ignore_key = None
             self._lora_weights.bind_merged()
             with self.transformer_quant_stage(ignore_steps_offset=offset):
                 latents, video_shape = self._refine_video(
@@ -310,7 +277,6 @@ class LTX23TwoStagesPipeline(LTXTwoStageMixin, LTX23Pipeline):
                 )
         finally:
             self._lora_weights.bind_original()
-            self._forced_quant_ignore_key = previous_forced
         # End denoising after both stages, before final video/audio decode.
         timer.mark_post_start()
         return super()._decode_denoise_output(
