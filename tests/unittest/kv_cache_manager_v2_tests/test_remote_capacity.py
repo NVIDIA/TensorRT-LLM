@@ -430,6 +430,11 @@ class TestBindingDefaults(unittest.TestCase):
         self.assertEqual(transfer.transport, RemoteTransport[defaults.transport.kind.upper()])
         tier = RemoteCacheTierConfig(quota=0, path="")
         self.assertEqual(tier.wait_timeout_ms, defaults.level.donor_wait_timeout_s * 1000)
+        self.assertEqual(tier.num_io_threads, defaults.level.io_threads)
+        self.assertEqual(tier.keep_copy_after_restore, defaults.level.keep_copy_after_restore)
+        self.assertEqual(tier.write_through, defaults.level.write_through)
+        self.assertAlmostEqual(tier.protected_copy_fraction, defaults.level.protected_copy_fraction)
+        self.assertEqual(tier.staging_buffer_bytes, defaults.level.staging_buffer_size)
 
 
 def _capture_mode():

@@ -29,7 +29,7 @@ pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]
 
 _FACADE_MODULE = "tensorrt_llm.serve.openai_protocol"
 _FACADE_PATH = "tensorrt_llm/serve/openai_protocol/__init__.py"
-_VISUAL_GEN_MODULE = "tensorrt_llm.serve.openai_protocol.visual_gen"
+_VISUAL_GEN_MODULE = "tensorrt_llm.serve.api.visual_gen.protocol"
 _VISUAL_GEN_NAMES = (
     "ImageGenerationRequest",
     "ImageEditRequest",

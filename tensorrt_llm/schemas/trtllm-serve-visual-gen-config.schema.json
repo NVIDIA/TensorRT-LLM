@@ -388,7 +388,7 @@
     },
     "DeCoQuantAttentionConfig": {
       "additionalProperties": false,
-      "description": "DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).\n\nnvfp4 or mxfp8 Q/K are Hadamard-rotated and carry compensation channels for the first-order\nquantization error of the scores. The two compensation terms use one shared basis or two\nseparate bases estimated from sampled Q/K rows. qk_smoothing centers K and equalizes the\nper-channel RMS of Q and K before the rotation. V is smoothed over blocks of keys and\nquantized to fp8, or to nvfp4 on SM120.",
+      "description": "DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).\n\nnvfp4 or mxfp8 Q/K are Hadamard-rotated and carry compensation channels for the first-order\nquantization error of the scores. The two compensation terms use one shared basis or two\nseparate bases estimated from sampled Q/K rows. qk_smoothing safely centers K and equalizes\nthe per-channel token-normalized peaks of Q and K before the rotation. V is smoothed over\nblocks of keys and quantized to fp8, or to nvfp4 on SM120.",
       "not": {
         "properties": {
           "qk_dtype": {
@@ -512,8 +512,8 @@
           "type": "string"
         },
         "qk_smoothing": {
-          "default": false,
-          "description": "Enable fused K-smoothing (subtracting the sampled K channel mean) followed by per-channel RMS Q/K equalization (clamped to [1/32, 32]) before Hadamard rotation and quantization.",
+          "default": true,
+          "description": "Enable fused safe K-centering (midrange-guarded mean) followed by per-channel token-normalized peak Q/K equalization (clamped to [1/32, 32]) over a deterministic stratified 512-row draw before Hadamard rotation and quantization.",
           "status": "prototype",
           "title": "Qk Smoothing",
           "type": "boolean"
@@ -673,11 +673,66 @@
     },
     "ParallelConfig": {
       "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "ulysses_head_plan": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "ulysses_head_plan"
+            ]
+          },
+          "then": {
+            "properties": {
+              "async_ulysses": {
+                "const": false
+              },
+              "ulysses_size": {
+                "minimum": 2
+              }
+            },
+            "required": [
+              "ulysses_size"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "async_ulysses": {
+                "const": true
+              }
+            },
+            "required": [
+              "async_ulysses"
+            ]
+          },
+          "then": {
+            "properties": {
+              "ring_size": {
+                "const": 1
+              },
+              "ulysses_head_plan": {
+                "type": "null"
+              },
+              "ulysses_size": {
+                "minimum": 2
+              }
+            },
+            "required": [
+              "ulysses_size"
+            ]
+          }
+        }
+      ],
       "description": "Configuration for distributed parallelism across DiT-shaped models.\n\nThe sequence axis can be sharded via Attention2D (a 2D mesh) or Ring\nAttention (a 1D mesh); these two are mutually exclusive. Either can be\ncombined with Ulysses head-sharding to form an outer \u00d7 inner sequence\nparallel mesh. See ``mapping.py`` for the underlying DeviceMesh layout.",
       "properties": {
         "async_ulysses": {
           "default": false,
-          "description": "Enable the async Ulysses A2A pipeline: overlap per-rank V/Q/K projection compute with cross-rank symm-mem all-to-all on a dedicated side stream. Requires ulysses_size > 1. Defaults to False.",
+          "description": "Enable the async Ulysses A2A pipeline: overlap per-rank V/Q/K projection compute with cross-rank symm-mem all-to-all on a dedicated side stream. Requires ulysses_size > 1 and ulysses_head_plan=None. Defaults to False.",
           "status": "prototype",
           "title": "Async Ulysses",
           "type": "boolean"
@@ -772,6 +827,21 @@
           "status": "prototype",
           "title": "Tp Size",
           "type": "integer"
+        },
+        "ulysses_head_plan": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Head plan for copy-engine Ulysses on supported attention paths. None (default) uses the existing NCCL all-to-all; 'auto' chooses groups from the shape and GPU, falling back to NCCL all-to-all when copy engines are ineligible. 'whole', 'per_head', or ordered widths such as '2,3,2' request copy engines and fail if an eligible call cannot run. Widths must cover the local heads and may include one 'rest', as in '1,rest'. Requires ulysses_size > 1 and async_ulysses=False.",
+          "pattern": "^\\s*(?:auto|whole|per_head|rest\\s*,\\s*0*[1-9][0-9]*(?:\\s*,\\s*0*[1-9][0-9]*)*|0*[1-9][0-9]*(?:\\s*,\\s*0*[1-9][0-9]*)*(?:\\s*,\\s*rest(?:\\s*,\\s*0*[1-9][0-9]*(?:\\s*,\\s*0*[1-9][0-9]*)*)?)?)\\s*$",
+          "status": "prototype",
+          "title": "Ulysses Head Plan"
         },
         "ulysses_size": {
           "default": 1,
@@ -1555,7 +1625,7 @@
       "type": "object"
     }
   },
-  "$id": "https://nvidia.github.io/TensorRT-LLM/1.4.0rc8/_static/schemas/trtllm-serve-visual-gen-config.schema.json",
+  "$id": "https://nvidia.github.io/TensorRT-LLM/1.4.0rc9/_static/schemas/trtllm-serve-visual-gen-config.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "allOf": [
@@ -1881,6 +1951,6 @@
       "status": "prototype"
     }
   },
-  "title": "TensorRT-LLM 1.4.0rc8 trtllm-serve --visual_gen_args",
+  "title": "TensorRT-LLM 1.4.0rc9 trtllm-serve --visual_gen_args",
   "type": "object"
 }

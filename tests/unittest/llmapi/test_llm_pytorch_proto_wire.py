@@ -44,7 +44,10 @@ from tensorrt_llm import LLM
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm.executor import RequestError
 from tensorrt_llm.executor.request import GenerationRequest
-from tensorrt_llm.executor.zmq_wire.worker_bridge import reset_global_wire_stats
+from tensorrt_llm.executor.zmq_wire.worker_bridge import (
+    reset_global_wire_stats,
+    worker_decode_raw_frame,
+)
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 from tensorrt_llm.llmapi.engine_client.proxy import (
     GenerationExecutorFrontendProxy,
@@ -501,8 +504,10 @@ def test_engine_proto_auto_fallbacks_real_gpu_shared_tensors_and_postproc(
         def send_raw(self, data: bytes) -> None:
             self.sent.append(data)
 
-    # 1. Real GPU CUDA (REBUILD_CUDA) + CPU (REBUILD_CPU) SharedTensorContainer handles must
-    #    fall back cleanly in auto mode without CUDA_ERROR_INVALID_CONTEXT or SHM ENOENT.
+    # 1. Real GPU CUDA (REBUILD_CUDA) + CPU (REBUILD_CPU) SharedTensorContainer handles:
+    #    - v1.2 peers (peer_protocol_minor=2) must fall back cleanly in auto mode without
+    #      CUDA_ERROR_INVALID_CONTEXT or SHM ENOENT.
+    #    - v1.3 peers carry both descriptors natively over the proto wire without consuming them.
     cuda_tensor = torch.arange(16, dtype=torch.float32, device="cuda")
     cuda_dict = SharedTensorContainer.from_tensor(cuda_tensor).dump_to_dict()
     cpu_tensor = torch.arange(16, dtype=torch.float32, device="cpu")
@@ -516,12 +521,23 @@ def test_engine_proto_auto_fallbacks_real_gpu_shared_tensors_and_postproc(
         ),
     )
     cap_q = _CaptureQueue()
-    assert proxy_send_request(cap_q, mixed_req, mode="auto") is False
+    assert proxy_send_request(cap_q, mixed_req, mode="auto", peer_protocol_minor=2) is False
     assert cap_q.sent == []
-    restored_cpu = SharedTensorContainer.from_dict(cpu_dict).get_local_view()
+
+    assert proxy_send_request(cap_q, mixed_req, mode="auto") is True
+    assert len(cap_q.sent) == 1
+    (rebuilt_mixed,) = worker_decode_raw_frame(cap_q.sent.pop(), cap_q.hmac_key)
+    assert isinstance(rebuilt_mixed, GenerationRequest)
+    assert rebuilt_mixed.multimodal_params is not None
+    assert rebuilt_mixed.multimodal_params.multimodal_data is not None
+    rebuilt_cpu = rebuilt_mixed.multimodal_params.multimodal_data["cpu_img"]
+    rebuilt_cuda = rebuilt_mixed.multimodal_params.multimodal_data["cuda_img"]
+    assert rebuilt_cuda["storage_handle"] == cuda_dict["storage_handle"]
+    restored_cpu = SharedTensorContainer.from_dict(rebuilt_cpu).get_local_view()
     assert torch.equal(restored_cpu, cpu_tensor)
 
-    # Pure CPU SharedTensorContainer with a later non-tensor field restores SHM in-place on rollback.
+    # Pure CPU SharedTensorContainer with a later non-tensor field restores SHM in-place on
+    # v1.2 rollback and remains untouched on v1.3 fallback.
     cpu_tensor_rb = torch.arange(32, dtype=torch.float32, device="cpu")
     cpu_dict_rb = SharedTensorContainer.from_tensor(cpu_tensor_rb).dump_to_dict()
     rollback_req = GenerationRequest(
@@ -531,12 +547,15 @@ def test_engine_proto_auto_fallbacks_real_gpu_shared_tensors_and_postproc(
             multimodal_data={"cpu_ok": cpu_dict_rb, "bad_obj": object()}
         ),
     )
+    assert proxy_send_request(cap_q, rollback_req, mode="auto", peer_protocol_minor=2) is False
+    assert cap_q.sent == []
     assert proxy_send_request(cap_q, rollback_req, mode="auto") is False
     assert cap_q.sent == []
     restored_cpu_rb = SharedTensorContainer.from_dict(cpu_dict_rb).get_local_view()
     assert torch.equal(restored_cpu_rb, cpu_tensor_rb)
 
     # Release exported CUDA IPC handle cleanly before spawning LLM workers.
+    SharedTensorContainer.release_dict(cuda_dict)
     del cuda_dict
     del cuda_tensor
 

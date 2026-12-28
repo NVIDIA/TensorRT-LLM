@@ -91,8 +91,9 @@ script name).
 ## 4. Persistence and merge
 
 Every process writes its own compact SQLite (`.cbtscov.<stage>.<host>.X<rand>.pid<N>.sqlite`), on a
-5s periodic snapshot plus `atexit`; the pytest process also flushes at `pytest_sessionfinish`. A
-channel subscriber additionally flushes synchronously on every context switch, before ACK-ing it
+5s periodic snapshot (skipped while the record is unchanged and the PID matches) plus `atexit`; the
+pytest process also flushes at `pytest_sessionfinish`. A channel subscriber additionally flushes
+synchronously on every context switch, before ACK-ing it
 (`ContextSubscriber._pump`) — the periodic snapshot is a backstop for a test still in progress, not
 what a confirmed-dead subscriber's already-superseded tests rely on. Leaf, platform-level and final
 databases share schema version 5, so one reducer merges every level:

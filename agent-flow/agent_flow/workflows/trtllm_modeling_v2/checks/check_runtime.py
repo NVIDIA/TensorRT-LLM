@@ -125,7 +125,7 @@ RUN_TRITON_CACHE_DIRNAME = "triton-cache"
 
 
 def default_triton_cache(task_data: dict[str, Any], workspace: str | Path) -> None:
-    """Point ``environment.env``'s ``TRITON_CACHE_DIR`` at the run's workspace, unless set.
+    """Point ``environment.env``'s ``TRITON_CACHE_DIR`` at node-local ``TMPDIR`` or workspace, unless set.
 
     Triton otherwise caches under the user's home, which every run on the
     host shares.
@@ -134,7 +134,13 @@ def default_triton_cache(task_data: dict[str, Any], workspace: str | Path) -> No
     env = block.get("env")
     if env is None:
         env = block["env"] = {}
-    env.setdefault(TRITON_CACHE_DIR_ENV, str(Path(workspace).resolve() / RUN_TRITON_CACHE_DIRNAME))
+    tmpdir = str(env.get("TMPDIR") or "").strip()
+    default_root = (
+        os.path.join(tmpdir, RUN_TRITON_CACHE_DIRNAME)
+        if tmpdir
+        else str(Path(workspace).resolve() / RUN_TRITON_CACHE_DIRNAME)
+    )
+    env.setdefault(TRITON_CACHE_DIR_ENV, default_root)
 
 
 def in_tree(runner: Callable[..., Any], tree: Path | None) -> Callable[..., Any]:

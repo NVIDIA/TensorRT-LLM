@@ -5,10 +5,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import os
 import socket
-from collections.abc import Callable
+import sys
+from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING
 
 import psutil
@@ -16,6 +18,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed.constants import default_pg_timeout
 
+from tensorrt_llm.bindings import set_nccl_env_defaults
 from tensorrt_llm.logger import logger
 
 if TYPE_CHECKING:
@@ -23,9 +26,11 @@ if TYPE_CHECKING:
 
 __all__ = [
     "init_torch_distributed",
+    "model_streamer_torch_distributed",
     "ensure_cutedsl_torch_distributed",
     "ensure_deepgemm_torch_distributed",
     "ensure_lamport_torch_distributed",
+    "moe_ep_process_group",
 ]
 
 
@@ -270,6 +275,39 @@ def init_torch_distributed(
     )
 
 
+def _ipv4_of_interface(ifname: str) -> str | None:
+    """Return the first IPv4 address bound to ``ifname``, or None."""
+    try:
+        import fcntl
+        import struct
+
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            packed = fcntl.ioctl(sock.fileno(), 0x8915, struct.pack("256s", ifname.encode()[:15]))
+        return socket.inet_ntoa(packed[20:24])
+    except OSError:
+        return None
+
+
+def _pick_rendezvous_host() -> str:
+    """Pick a routable IPv4 host for the rank-0 TCPStore without mutating env vars."""
+    for env_key in ("GLOO_SOCKET_IFNAME", "NCCL_SOCKET_IFNAME"):
+        raw = os.environ.get(env_key, "").strip()
+        # A leading '^' in NCCL/GLOO_SOCKET_IFNAME is an exclusion list (e.g. '^lo,docker0').
+        if not raw or raw.startswith("^"):
+            continue
+        for token in raw.split(","):
+            ifname = token.strip()
+            if not ifname or ifname.startswith("^"):
+                continue
+            ifname = ifname.lstrip("=")
+            if not ifname:
+                continue
+            addr = _ipv4_of_interface(ifname)
+            if addr is not None and _parse_routable_unicast_ip(addr) is not None:
+                return addr
+    return _resolve_hostname_address()
+
+
 def ensure_cutedsl_torch_distributed(ep_size: int) -> None:
     """Bootstrap a torch.distributed NCCL WORLD group under the MPI orchestrator.
 
@@ -317,7 +355,9 @@ def ensure_cutedsl_torch_distributed(ep_size: int) -> None:
     # is unconditional and also carries rank 0's failure, so every rank
     # raises together instead of waiting for a store that never came up.
     comm = mpi_comm()
-    store, host, port = _create_mpi_tcp_store(comm, rank, world, tag="MegaMoECuteDsl")
+    store, host, port = _create_mpi_tcp_store(
+        comm, rank, world, tag="MegaMoECuteDsl", resolve_host=_pick_rendezvous_host
+    )
     # The executor already bound this rank's device before the model was
     # built (base_worker: global_mpi_rank() % device_count). Re-deriving it
     # here could pick a different GPU (e.g. a disagg ctx/gen pair sharing a
@@ -481,4 +521,103 @@ def ensure_lamport_torch_distributed(
         rank=rank,
         world_size=world,
         device_id=device_id,
+    )
+
+
+@contextlib.contextmanager
+def model_streamer_torch_distributed(rank: int, world_size: int) -> Iterator[None]:
+    """Provide a NCCL group for Model Streamer to stream weights.
+
+    Does nothing if world size is 1.
+
+    If there is an existing torch.distributed group, the group must match the
+    requested mapping and send CUDA tensors through NCCL, and it stays after this
+    context exits.
+
+    If there is no existing group, this context will create a default group
+    and destroy it when the context exits. It uses MPI to coordinate group creation
+    and avoids using env var MASTER_ADDR/MASTER_PORT so it won't affect other
+    distributed functions.
+
+    Args:
+        rank: Rank in the TRT-LLM model's MPI world.
+        world_size: Number of ranks in that world.
+
+    Raises:
+        RuntimeError: If the group or the MPI world does not match ``rank`` and
+            ``world_size``, if an existing group does not send CUDA tensors
+            through NCCL, or if rank 0 cannot host a rendezvous store that all
+            ranks can reach.
+    """
+    if world_size == 1:
+        yield
+        return
+
+    created_group = False
+    saved_excepthook = sys.excepthook
+    if dist.is_initialized():
+        if dist.get_rank() != rank or dist.get_world_size() != world_size:
+            raise RuntimeError(
+                f"Torch distributed group (rank {dist.get_rank()} of {dist.get_world_size()}) "
+                f"does not match the TRT-LLM mapping (rank {rank} of {world_size})"
+            )
+        backends = dict(entry.split(":", 1) for entry in dist.get_backend_config().split(","))
+        if backends.get("cuda") != "nccl":
+            raise RuntimeError(
+                f"Model Streamer distributed streaming only works with nccl, but got {backends}"
+            )
+    else:
+        from tensorrt_llm._utils import mpi_comm, mpi_rank, mpi_world_size
+
+        if mpi_rank() != rank or mpi_world_size() != world_size:
+            raise RuntimeError(
+                f"MPI world (rank {mpi_rank()} of {mpi_world_size()}) "
+                f"does not match the TRT-LLM mapping (rank {rank} of {world_size})"
+            )
+        store, _, _ = _create_mpi_tcp_store(mpi_comm(), rank, world_size, tag="Model Streamer")
+        # Before initializing ``torch.distributed``, we need to set up required NCCL env var defaults:
+        set_nccl_env_defaults()
+        # Model Streamer sends only CUDA tensors between ranks.
+        init_torch_distributed(backend="nccl", rank=rank, world_size=world_size, store=store)
+        created_group = True
+    try:
+        yield
+    finally:
+        if created_group:
+            dist.destroy_process_group()
+            # init_process_group() replaces sys.excepthook to add the rank to
+            # tracebacks, and destroy_process_group() keeps that hook.
+            sys.excepthook = saved_excepthook
+
+
+def moe_ep_process_group(mapping) -> dist.ProcessGroup:
+    """Return ``mapping``'s MoE expert-parallel ProcessGroup.
+
+    Returns an already-configured subgroup directly when torch.distributed is
+    initialized; otherwise bootstraps pure-EP MPI WORLD via
+    :func:`ensure_cutedsl_torch_distributed` (which rejects non-EP subsets before
+    entering any collective).
+    """
+    if not dist.is_available():
+        raise RuntimeError(
+            f"the MoE expert-parallel group needs torch.distributed for {mapping.moe_ep_size} ranks"
+        )
+    if not dist.is_initialized():
+        ensure_cutedsl_torch_distributed(mapping.moe_ep_size)
+    if not dist.is_initialized():
+        raise RuntimeError(
+            "the MoE expert-parallel group needs torch.distributed (mpirun or Ray) for "
+            f"{mapping.moe_ep_size} ranks"
+        )
+    try:
+        pg = mapping.moe_ep_group_pg
+    except (NotImplementedError, AttributeError):
+        pg = None
+    if pg is not None:
+        return pg
+    if mapping.moe_ep_size == dist.get_world_size():
+        return dist.group.WORLD
+    raise RuntimeError(
+        f"no process group for the MoE expert-parallel group: the mapping has none and EP "
+        f"({mapping.moe_ep_size}) is a strict subset of the world ({dist.get_world_size()})"
     )

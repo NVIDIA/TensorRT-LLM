@@ -14,7 +14,7 @@
 """Resolve which post-merge CBTS touch DBs to use.
 
 Candidates are recent builds of `<ARTIFACT_BASE>` with a final coverage report.
-The newest complete build wins. A squashed PR commit must
+The newest complete build with `branch=main` wins. A squashed PR commit must
 cherry-pick cleanly for Tier 2's residual paths at that DB's revision;
 otherwise Tier 2 declines. Revision
 metadata comes from the forge compare API and needs `GITHUB_API_TOKEN`, the
@@ -56,7 +56,7 @@ FULL_TARBALL_NAME = "cbts_pystart_report.tar.gz"
 # sqlite at the tar root, and the selection JSON `prepare` drops beside it.
 DB_NAME = "cbts_touchmap.sqlite"
 META_NAME = "cbts_coverage_db.json"
-# Per-build metadata carrying `commit=<sha>`; absent on some builds.
+# Per-build metadata carrying `commit=<sha>` and `branch=<name>`; absent on some builds.
 BUILD_INFO_NAME = "build_info.txt"
 
 # Stable coverage selection per PR head. Jenkins uploads newly created pin files
@@ -181,7 +181,7 @@ def _fetch_build_artifact(artifact_path: str) -> Optional[bytes]:
 
 
 def build_commit(build: int, artifact_base: str = ARTIFACT_BASE) -> Optional[str]:
-    """Revision a build ran, from its `build_info.txt`, or None when unavailable.
+    """Return the build revision only when `build_info.txt` identifies the coverage branch.
 
     A read that fails in transfer counts as unavailable, so `select_tarball` skips that build as it
     skips one without the file. A rejection still raises: every other build's read would be
@@ -209,11 +209,18 @@ def build_commit(build: int, artifact_base: str = ARTIFACT_BASE) -> Optional[str
         return None
     if not data:
         return None
+    fields = {}
     for line in data.decode("utf-8", "replace").splitlines():
         key, _, value = line.partition("=")
-        if key.strip() == "commit" and value.strip():
-            return value.strip()
-    return None
+        fields[key.strip()] = value.strip()
+    if fields.get("branch") != COVERAGE_BRANCH:
+        print(
+            f"[artifact] build {build}: built from {fields.get('branch') or 'an unknown branch'}, "
+            f"not {COVERAGE_BRANCH}",
+            file=sys.stderr,
+        )
+        return None
+    return fields.get("commit") or None
 
 
 def _coverage_archive_path(build: int, name: str, artifact_base: str = ARTIFACT_BASE) -> str:
@@ -630,10 +637,11 @@ def select_tarball(
     jenkins_base: str = _JENKINS_BASE,
     max_probe: int = _MAX_PROBE,
 ) -> Optional[dict]:
-    """Newest final report with measurable PR-base topology.
+    """Newest main-branch final report with measurable PR-base topology.
 
     A build is skipped when one of its coverage archives is absent, or when reading one fails in
     transfer, as it is when reading its `build_info.txt` fails.
+    Missing branch metadata or a branch other than COVERAGE_BRANCH also excludes a build.
 
     Raises:
         ArtifactError: As `_coverage_archive_location` or `build_commit` raises it, except

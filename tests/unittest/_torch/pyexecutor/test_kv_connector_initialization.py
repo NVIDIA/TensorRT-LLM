@@ -115,6 +115,48 @@ def test_v2_connector_registers_layer_groups(
     connector.wait_for_initialization.assert_called_once()
 
 
+def test_admission_query_is_checked_during_connector_init(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
+
+    executor = object.__new__(PyExecutor)
+    connector = Mock(capacity_only=False, enable_attention_dp=False)
+    # Real values: a Mock auto-attribute would answer truthily.
+    connector.admission_query_capable = True
+    connector.prefix_reservations_enabled = False
+    connector.speculative_prefill_only = False
+    executor.kv_connector_manager = connector
+    executor.kv_cache_transceiver = None
+    executor.dist = SimpleNamespace(pp_size=1, cp_size=1)
+    executor.max_beam_width = 1
+    executor.max_draft_len = 0
+    executor.enable_attention_dp = False
+    executor.llm_args = SimpleNamespace(kv_cache_config=None, scheduler_config=None)
+    executor._kv_connector_config = SimpleNamespace(
+        admission_query=SimpleNamespace(max_uncharged_parks=0)
+    )
+    executor.disable_overlap_scheduler = True
+    scheduler = object.__new__(KVCacheV2Scheduler)
+    scheduler.chunking_enabled = True
+    executor.scheduler = scheduler
+    executor.kv_cache_manager = _v2_cache(AttentionLayerConfig)
+    executor.model_engine = Mock()
+    executor.model_engine.model.named_modules.return_value = []
+    layout = SimpleNamespace(groups=[SimpleNamespace(window_size=None)])
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor.py_executor.build_kv_cache_layout_v2",
+        lambda manager: layout,
+    )
+    info = Mock()
+    monkeypatch.setattr(py_executor_module.logger, "info", info)
+
+    executor._maybe_init_kv_connector_manager()
+
+    assert any("admission_query is on" in call.args[0] for call in info.call_args_list)
+    connector.wait_for_initialization.assert_called_once()
+
+
 @pytest.mark.parametrize("tier", [CacheTier.GPU_MEM, CacheTier.HOST_MEM])
 @pytest.mark.parametrize("capacity_only", [False, True])
 def test_v2_connector_rejects_a_cache_with_state_layers(
@@ -270,7 +312,9 @@ def test_connector_retention_request_validation(
     executor.kv_connector_manager = (
         None if connector_mode is None else _connector(capacity_only=connector_mode == "capacity")
     )
-    executor.kv_cache_manager = SimpleNamespace(num_pools=num_groups)
+    executor.kv_cache_manager = SimpleNamespace(
+        num_pools=num_groups, validate_completion_capacity=Mock()
+    )
     executor.kv_cache_transceiver = None
     executor._configure_csa2_remote_tail = Mock()
     executor._validate_token_id_range = Mock()

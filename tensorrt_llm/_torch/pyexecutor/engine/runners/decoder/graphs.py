@@ -29,6 +29,7 @@ from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph_runner import Breakable
 from tensorrt_llm._torch.pyexecutor.config_utils import is_decode_only
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
     CUDAGraphRunner,
+    DSparkCUDAGraphRunner,
     GraphVariant,
     KeyType,
     sampling_variant,
@@ -73,6 +74,8 @@ from .metadata import (
 from .warmup import WarmupAgreement
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNMambaMetadata
+    from tensorrt_llm._torch.modules.fla.inforward_snapshot import InforwardSnapshotHost
     from tensorrt_llm._torch.modules.linear import MXFP8LinearMethod
 
 # Context requests per warmup batch whose breakable prefill graph breaks get
@@ -302,10 +305,12 @@ class DecoderCudaGraphs:
         warmup_inputs: torch.Tensor | None = None,
         inputs: DecoderInputPreparer | None = None,
         moe_load_balancer: BaseMoeLoadBalancer | None = None,
+        on_discard_graphs: Callable[[], None] | None = None,
     ) -> None:
         self.cuda_graph_runner = cuda_graph_runner
         self._moe_load_balancer = moe_load_balancer
         self._inputs = inputs
+        self._on_discard_graphs = on_discard_graphs
         self.breakable_cuda_graph_runner = breakable_cuda_graph_runner
         self._config = config
         self.mapping = mapping
@@ -576,7 +581,7 @@ class DecoderCudaGraphs:
             or not self._plans_inforward_splits(resource_manager)
         ):
             return
-        kv_cache_manager = resource_manager.get_resource_manager(
+        kv_cache_manager: InforwardSnapshotHost = resource_manager.get_resource_manager(
             ResourceManagerType.KV_CACHE_MANAGER
         )
         # Room for the longest tail after the shortest main part (GDNMambaMetadata._warmup_inforward_split_plan).
@@ -587,10 +592,10 @@ class DecoderCudaGraphs:
         if num_tokens > self._config.max_num_tokens:
             return
         logger.info(f"Running in-forward Mamba snapshot split warmup ({num_tokens} tokens)")
-        with (
-            self.no_cuda_graph(),
-            resolve_mamba_metadata_cls(self.model, kv_cache_manager).inforward_split_for_warmup(),
-        ):
+        metadata_cls: type[GDNMambaMetadata] = resolve_mamba_metadata_cls(
+            self.model, kv_cache_manager
+        )
+        with self.no_cuda_graph(), metadata_cls.inforward_split_for_warmup():
             warmup_request = self._dummy_requests.create_warmup_request(
                 resource_manager, num_tokens, 0, num_context_requests=1
             )
@@ -652,7 +657,11 @@ class DecoderCudaGraphs:
             f"{', '.join(moved_tensors[:3]) or 'none'}{', ...' if len(moved_tensors) > 3 else ''}). "
             "Unset it for this model to avoid the extra pass."
         )
+        on_discard_graphs = getattr(self, "_on_discard_graphs", None)
+        if on_discard_graphs is not None:
+            on_discard_graphs()
         self.cuda_graph_runner.clear()
+        self._release_metadata_graph_arenas()
         return False
 
     def _single_pass_blocker(self) -> str | None:
@@ -809,6 +818,7 @@ class DecoderCudaGraphs:
             # A physically pruned context cache cannot become a decode
             # batch, including single-token synthetic prefill warmup rows.
             and getattr(kv_cache_manager, "context_swa_layer_limit", None) is None
+            and getattr(kv_cache_manager, "promotes_final_contexts", True)
             and self.cuda_graph_runner.enabled
             and can_promote_spec_decode
             and not ced_enabled
@@ -1382,7 +1392,8 @@ class DecoderCudaGraphs:
                 for variant in graph_variants:
                     self.cuda_graph_runner.set_capture_variant(variant.name, None)
                 if self._inputs is not None and self._inputs._dspark_confidence_enabled:
-                    self.cuda_graph_runner.agreed_ragged_bucket = None
+                    dspark_runner: DSparkCUDAGraphRunner = self.cuda_graph_runner
+                    dspark_runner.agreed_ragged_bucket = None
 
         if self._lora.cuda_graph_manager is None:
             lora_graph_cases = [False]
@@ -1532,9 +1543,10 @@ class DecoderCudaGraphs:
             kv_cache_manager = resource_manager.get_resource_manager(
                 ResourceManagerType.KV_CACHE_MANAGER
             )
-            split_variant = resolve_mamba_metadata_cls(
+            metadata_cls: type[GDNMambaMetadata] = resolve_mamba_metadata_cls(
                 self.model, kv_cache_manager
-            ).inforward_split_for_warmup
+            )
+            split_variant = metadata_cls.inforward_split_for_warmup
             variants.append(split_variant)
         for num_contexts in _BREAK_GRAPH_NUM_CONTEXTS:
             for variant in variants:
@@ -1724,6 +1736,13 @@ class DecoderCudaGraphs:
                         )
                     torch.cuda.synchronize()
 
+    def _release_metadata_graph_arenas(self) -> None:
+        metadata = getattr(self, "_metadata", None)
+        attn_metadata = getattr(metadata, "attn_metadata", None)
+        release_arenas = getattr(attn_metadata, "release_graph_arenas", None)
+        if callable(release_arenas):
+            release_arenas()
+
     def release(self, *, release_nccl_window_owners: bool = True) -> None:
         self.cuda_graph_runner.clear(release_nccl_window_owners=release_nccl_window_owners)
         if self.breakable_cuda_graph_runner is not None:
@@ -1735,6 +1754,7 @@ class DecoderCudaGraphs:
             released = None if model is None else runtime_hooks_of(model).prefill_graphs_released
             if released is not None:
                 released(model)
+        self._release_metadata_graph_arenas()
 
     def _set_warmup_ragged_windows(self, batch, verify_bucket: int, draft_len: int) -> None:
         """Give a capture batch per-request windows summing to ``verify_bucket``.
@@ -1758,4 +1778,5 @@ class DecoderCudaGraphs:
             request.py_verify_len = int(tokens) - 1
         # Publish to the runner too: the graph key carries this value, and the
         # runtime fit never runs during capture.
-        self.cuda_graph_runner.agreed_ragged_bucket = int(verify_bucket)
+        dspark_runner: DSparkCUDAGraphRunner = self.cuda_graph_runner
+        dspark_runner.agreed_ragged_bucket = int(verify_bucket)

@@ -15,9 +15,12 @@
 
 import math
 import os
-from typing import Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import torch
+
+if TYPE_CHECKING:
+    from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
 from torch import nn
 from transformers import ExaoneMoeConfig
 
@@ -716,7 +719,7 @@ class ExaoneMoeForCausalLM(SpecDecOneEngineForCausalLM[ExaoneMoeModel, ExaoneMoe
             # NOTE: K-EXAONE does not contain the 'num_nextn_predict_layers' field,
             # which should be equal to 1. Manually set the value here if not present.
             if not hasattr(model_config.pretrained_config, "num_nextn_predict_layers"):
-                model_config.pretrained_config.num_nextn_predict_layers = 1
+                setattr(model_config.pretrained_config, "num_nextn_predict_layers", 1)
 
         super().__init__(
             model=ExaoneMoeModel(model_config),
@@ -727,6 +730,7 @@ class ExaoneMoeForCausalLM(SpecDecOneEngineForCausalLM[ExaoneMoeModel, ExaoneMoe
             model_config.spec_config is not None
             and model_config.spec_config.spec_dec_mode.is_mtp_one_model()
         ):
+            mtp_config: "MTPDecodingConfig" = model_config.spec_config
             model_nextn = self.config.num_nextn_predict_layers
             ckpt_nextn = self.config.num_nextn_predict_layers
             self.num_hidden_layers = self.config.num_hidden_layers
@@ -735,7 +739,7 @@ class ExaoneMoeForCausalLM(SpecDecOneEngineForCausalLM[ExaoneMoeModel, ExaoneMoe
                     "No MTP module is in given checkpoint. Please check if the checkpoint supports the MTP layer "
                     "(`num_nextn_predict_layers`)."
                 )
-            if ckpt_nextn > 1 or model_config.spec_config.use_mtp_vanilla:
+            if ckpt_nextn > 1 or mtp_config.use_mtp_vanilla:
                 # modify the QuantConfig to support duplicated mtp layers
                 if model_config.quant_config.exclude_modules is not None:
                     extend_exclude_modules = []

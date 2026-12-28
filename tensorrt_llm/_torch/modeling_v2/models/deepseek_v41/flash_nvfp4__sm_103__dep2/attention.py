@@ -239,11 +239,11 @@ def _per_rows(ctx: StepCtx, key, make):
     return hit[1]
 
 
-def _prefill_tile(width: int) -> int:
+def _prefill_tile(width: int, budget: int) -> int:
     """Rows per indexer tile of a context chunk: as many as the engine's MQA-logits budget (fp32 elements of one
     `[rows, width]` logits tile, `TLLM_INDEXER_MQA_LOGITS_ELEM_BUDGET`, capped at 1 GiB of logits) allows, and never
     fewer than 1024."""
-    return max(1024, min(get_indexer_mqa_logits_elem_budget(), _TILE_ELEMS_CAP) // max(1, width))
+    return max(1024, min(budget, _TILE_ELEMS_CAP) // max(1, width))
 
 
 def _chunk_consts(ctx: StepCtx, window: int, n: int):
@@ -380,6 +380,7 @@ class _Attention(nn.Module):
         self.is_cand_source = layer_idx == cand
         self.uses_cands = 0 <= cand < layer_idx and self.is_index_source
         self.cand_block, self.cand_topk = cfg.candidate_block_size, cfg.candidate_topk_blocks
+        self.logits_budget = get_indexer_mqa_logits_elem_budget()
         self.index_topk, self.index_heads, self.index_hd = (
             cfg.index_topk,
             cfg.index_n_heads,
@@ -519,7 +520,7 @@ class _Attention(nn.Module):
                     ctx.segs,
                     self.ratio,
                     ctx.kvm.kvm.max_seq_len // self.ratio,
-                    get_indexer_mqa_logits_elem_budget(),
+                    self.logits_budget,
                     ctx.pos.device,
                 ),
                 {},
@@ -591,9 +592,10 @@ class _Attention(nn.Module):
                 width,
                 ctx.cands if self.uses_cands else None,
                 (self.cand_block, self.cand_topk) if self.is_cand_source else None,
-                tile=_prefill_tile(width),
+                tile=_prefill_tile(width, self.logits_budget),
                 desc=desc,
                 heuristic=self.prefill_self_sampling,
+                logits_budget=self.logits_budget,
             )
         if self.is_cand_source:
             ctx.cands = cands

@@ -8,7 +8,7 @@ import dataclasses
 import datetime
 import json
 from collections.abc import Sequence
-from typing import cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 import grpc
 from google.protobuf.message import Message as ProtoMessage
@@ -16,6 +16,15 @@ from grpc_health.v1 import health_pb2, health_pb2_grpc
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import grpc_stubs
+from tensorrt_llm.executor.zmq_wire.control_stats import kv_event_to_native
+
+if TYPE_CHECKING:
+
+    class _HealthStub(Protocol):
+        async def Check(
+            self, request: health_pb2.HealthCheckRequest, *, timeout: float
+        ) -> health_pb2.HealthCheckResponse: ...
+
 
 __all__ = [
     "ControlClient",
@@ -25,6 +34,7 @@ __all__ = [
     "HEALTH_SERVICE_LIVENESS",
     "HEALTH_SERVICE_READINESS",
     "iteration_stats_proto_to_native",
+    "kv_event_proto_to_native",
     "load_info_proto_to_iteration_stat",
     "parse_disagg_load_info",
 ]
@@ -79,7 +89,7 @@ _NATIVE_EXTRA_KEYS: tuple[str, ...] = (
 _MAX_STATS_JSON_DEPTH = 32
 
 
-def _kv_cache_stats_to_dict(kv: ProtoMessage) -> dict[str, int | float]:
+def _kv_cache_stats_to_dict(kv: pb.stats_pb2.KvCacheStats) -> dict[str, int | float]:
     return {
         "maxNumBlocks": int(kv.max_num_blocks),
         "freeNumBlocks": int(kv.free_num_blocks),
@@ -134,7 +144,7 @@ def _unix_seconds_to_iso(seconds: float) -> str:
         return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
 
-def iteration_stats_proto_to_native(stat: ProtoMessage) -> dict[str, object]:
+def iteration_stats_proto_to_native(stat: pb.stats_pb2.IterationStats) -> dict[str, object]:
     """Convert stats_pb2.IterationStats into native TRT-LLM /metrics JSON dict format."""
     if stat.wall_time_unix_ms:
         ts = _unix_seconds_to_iso(stat.wall_time_unix_ms / 1000.0)
@@ -257,7 +267,9 @@ def iteration_stats_proto_to_native(stat: ProtoMessage) -> dict[str, object]:
     return out
 
 
+_MAX_UINT32 = (1 << 32) - 1
 _MAX_UINT64 = (1 << 64) - 1
+_BYTES_LIKE_TYPES = (str, bytes, bytearray, memoryview)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -317,7 +329,54 @@ def _coerce_handoff_key(item: ProtoMessage | tuple[str, int]) -> pb.disagg_pb2.H
     return pb.disagg_pb2.HandoffKey(ctx_instance_id=ctx_id, disagg_request_id=req_id)
 
 
-def load_info_proto_to_iteration_stat(load: ProtoMessage) -> dict[str, object]:
+def _disagg_load_snapshot_to_camel_dict(disagg: DisaggLoadSnapshot) -> dict[str, int]:
+    return {
+        "acceptedAggregated": disagg.accepted_aggregated,
+        "acceptedContextOnly": disagg.accepted_context_only,
+        "acceptedGenerationOnly": disagg.accepted_generation_only,
+        "contextDoneEmitted": disagg.context_done_emitted,
+        "activeHandoffs": disagg.active_handoffs,
+        "expiredHandoffs": disagg.expired_handoffs,
+        "releasedHandoffs": disagg.released_handoffs,
+        "releasedUndeliveredHandoffs": disagg.released_undelivered_handoffs,
+        "pendingCancelledHandoffs": disagg.pending_cancelled_handoffs,
+        "consumedHandoffs": disagg.consumed_handoffs,
+        "failedHandoffs": disagg.failed_handoffs,
+        "genWatchdogFired": disagg.gen_watchdog_fired,
+    }
+
+
+def kv_event_proto_to_native(
+    event: ProtoMessage,
+    *,
+    default_hash_algo: str | None = None,
+) -> dict[str, object] | None:
+    """Convert ``stats_pb2.KvEvent`` to the native dict consumed by ``KvCacheAwareRouter``."""
+    ev = cast("pb.stats_pb2.KvEvent", event)
+    if ev.WhichOneof("data") is None:
+        if int(ev.kind) == int(pb.stats_pb2.KV_EVENT_KIND_ALL_CLEARED):
+            row: dict[str, object] = {
+                "event_id": int(ev.event_id),
+                "window_size": int(ev.window_size),
+                "data": {"type": "all_cleared"},
+            }
+            if ev.HasField("layer_group"):
+                row["layer_group_id"] = int(ev.layer_group)
+            if ev.HasField("dp_rank"):
+                row["attention_dp_rank"] = int(ev.dp_rank)
+            if ev.HasField("hash_algo"):
+                row["hash_algo"] = str(ev.hash_algo)
+            elif default_hash_algo:
+                row["hash_algo"] = default_hash_algo
+            return row
+        return None
+    converted = cast("dict[str, object]", kv_event_to_native(ev))
+    if default_hash_algo and not converted.get("hash_algo"):
+        converted["hash_algo"] = default_hash_algo
+    return converted
+
+
+def load_info_proto_to_iteration_stat(load: pb.control_pb2.LoadInfo) -> dict[str, object]:
     """Fallback /metrics entry derived from LoadInfo when iteration_stats are unavailable."""
     if load.HasField("sampled_at_unix_nanos") and load.sampled_at_unix_nanos:
         ts = _unix_seconds_to_iso(load.sampled_at_unix_nanos / 1e9)
@@ -337,7 +396,7 @@ def load_info_proto_to_iteration_stat(load: ProtoMessage) -> dict[str, object]:
         }
     disagg = parse_disagg_load_info(load)
     if disagg is not None:
-        out["disaggLoadStats"] = dataclasses.asdict(disagg)
+        out["disaggLoadStats"] = _disagg_load_snapshot_to_camel_dict(disagg)
     return out
 
 
@@ -347,7 +406,7 @@ class ControlClient:
     def __init__(self, channel: grpc.aio.Channel, *, timeout: float = 5.0) -> None:
         self._channel = channel
         self._stub = grpc_stubs.ControlServiceStub(channel)
-        self._health_stub = health_pb2_grpc.HealthStub(channel)
+        self._health_stub: _HealthStub = health_pb2_grpc.HealthStub(channel)
         self._timeout = float(timeout)
 
     def _eff_timeout(self, timeout: float | None) -> float:
@@ -412,19 +471,63 @@ class ControlClient:
         if (items is not None) == using_kw:
             raise ValueError("Pass either items or (ctx_instance_id, disagg_request_ids)")
         if items is not None:
-            if isinstance(items, (str, bytes, bytearray)):
+            if isinstance(items, _BYTES_LIKE_TYPES):
                 raise TypeError("items must be a sequence of HandoffKey or (ctx_id, req_id)")
             keys = [_coerce_handoff_key(item) for item in items]
         else:
             if ctx_instance_id is None or disagg_request_ids is None:
                 raise ValueError("Both ctx_instance_id and disagg_request_ids are required")
-            if isinstance(disagg_request_ids, (str, bytes, bytearray)):
+            if isinstance(disagg_request_ids, _BYTES_LIKE_TYPES):
                 raise TypeError("disagg_request_ids must be a sequence of uint64 integers")
             keys = [_coerce_handoff_key((ctx_instance_id, rid)) for rid in disagg_request_ids]
         if not keys:
             raise ValueError("release_handoffs requires at least one HandoffKey item")
         req = pb.control_pb2.ReleaseHandoffsRequest(items=keys)
         return await self._stub.ReleaseHandoffs(req, timeout=self._eff_timeout(timeout))
+
+    async def get_transceiver_state(self, *, timeout: float | None = None) -> bytes:
+        """Call ``ControlService.GetTransceiverState`` and return raw opaque state bytes."""
+        resp = cast(
+            "pb.control_pb2.GetTransceiverStateResponse",
+            await self._stub.GetTransceiverState(
+                pb.control_pb2.GetTransceiverStateRequest(),
+                timeout=self._eff_timeout(timeout),
+            ),
+        )
+        return bytes(resp.state)
+
+    async def get_kv_events(
+        self, *, max_count: int = 0, timeout: float | None = None
+    ) -> pb.stats_pb2.KvEventBatch:
+        """Pull available KV cache events via ``ControlService.GetKvEvents``."""
+        if (
+            isinstance(max_count, bool)
+            or not isinstance(max_count, int)
+            or not (0 <= max_count <= _MAX_UINT32)
+        ):
+            raise ValueError(f"max_count must be uint32, got {max_count!r}")
+        req = pb.control_pb2.GetKvEventsRequest(max_count=max_count)
+        return cast(
+            "pb.stats_pb2.KvEventBatch",
+            await self._stub.GetKvEvents(req, timeout=self._eff_timeout(timeout)),
+        )
+
+    def subscribe_kv_events(
+        self, *, from_event_id: int | None = None, timeout: float | None = None
+    ) -> grpc.aio.UnaryStreamCall[
+        pb.control_pb2.SubscribeKvEventsRequest, pb.stats_pb2.KvEventBatch
+    ]:
+        """Open a server-streaming ``ControlService.SubscribeKvEvents`` subscription."""
+        req = pb.control_pb2.SubscribeKvEventsRequest()
+        if from_event_id is not None:
+            if (
+                isinstance(from_event_id, bool)
+                or not isinstance(from_event_id, int)
+                or not (0 <= from_event_id <= _MAX_UINT64)
+            ):
+                raise ValueError(f"from_event_id must be uint64, got {from_event_id!r}")
+            req.from_event_id = from_event_id
+        return self._stub.SubscribeKvEvents(req, timeout=timeout)
 
     async def get_kv_capacity(self, *, timeout: float | None = None) -> ProtoMessage:
         return await self._stub.GetKvCapacity(

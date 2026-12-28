@@ -65,6 +65,214 @@ pytestmark = pytest.mark.cpu_only
 
 GIB = 1 << 30
 
+
+def _tiny_cosmos_pretrained(*, action_gen=False):
+    return SimpleNamespace(
+        action_dim=16,
+        action_gen=action_gen,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=0,
+        num_attention_heads=4,
+        num_embodiment_domains=32,
+        num_key_value_heads=2,
+        head_dim=8,
+        vocab_size=64,
+        latent_channel=48,
+        latent_patch_size=2,
+        timestep_scale=0.001,
+        base_fps=24,
+        unified_3d_mrope_temporal_modality_margin=15000,
+        enable_fps_modulation=True,
+        rms_norm_eps=1e-6,
+        rope_theta=5000000,
+        rope_scaling={"mrope_section": [2, 1, 1], "rope_type": "default"},
+    )
+
+
+@pytest.mark.parametrize(
+    "mode,width,source_width,accepted",
+    [
+        ("text", 64, None, False),
+        ("text", 96, None, True),
+        ("text", 97, None, True),
+        ("text", 1, None, False),
+        ("image", 97, 96, True),
+        ("image", 96, 96, True),
+        ("action", 96, 80, False),
+        ("action", 96, 96, True),
+        ("action", 112, 96, False),
+    ],
+)
+def test_request_resolution_checks_parallel_vae(
+    monkeypatch, tmp_path, mode, width, source_width, accepted
+):
+    from io import BytesIO
+    from unittest.mock import MagicMock
+
+    from cosmos3_fixtures import write_checkpoint_files
+    from diffusers import UniPCMultistepScheduler
+    from PIL import Image
+
+    from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig, DiffusionPipelineConfig
+    from tensorrt_llm._torch.visual_gen.models.cosmos3 import pipeline_cosmos3
+    from tensorrt_llm._torch.visual_gen.models.wan.wan_vae import WanVAE, WanVAEConfig
+    from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent
+
+    pretrained = _tiny_cosmos_pretrained(action_gen=True)
+    write_checkpoint_files(
+        tmp_path,
+        {
+            "transformer/config.json": vars(pretrained),
+            "config.json": {"model": {"config": {"vlm_config": {"use_system_prompt": False}}}},
+        },
+        vae=True,
+    )
+    UniPCMultistepScheduler().save_config(tmp_path / "scheduler")
+    vae = WanVAE(
+        WanVAEConfig(
+            base_dim=4,
+            z_dim=48,
+            dim_mult=[1] * 5,
+            num_res_blocks=1,
+            temperal_downsample=[False, True, True, False],
+            scale_factor_spatial=16,
+            latents_mean=[0.0] * 48,
+            latents_std=[1.0] * 48,
+        )
+    )
+    monkeypatch.setattr(pipeline_cosmos3, "load_wan_vae", lambda *args, **kwargs: vae)
+    monkeypatch.setenv("TRTLLM_DISABLE_COSMOS3_GUARDRAILS", "1")
+    monkeypatch.setattr(
+        pipeline_cosmos3,
+        "TRTLLM_DISABLE_COSMOS3_GUARDRAILS",
+        pipeline_cosmos3.TRTLLM_DISABLE_COSMOS3_GUARDRAILS,
+    )
+    group = object()
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group=None: 3)
+    monkeypatch.setattr(
+        torch.distributed, "get_world_size", lambda pg=None: 3 if pg is group else 4
+    )
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
+    monkeypatch.setattr(torch.distributed, "broadcast", lambda *args, **kwargs: None)
+    monkeypatch.setattr(torch.distributed, "broadcast_object_list", lambda *args, **kwargs: None)
+    monkeypatch.setattr(torch.cuda, "Event", MagicMock())
+    config = DiffusionPipelineConfig(
+        device="cpu",
+        model_configs={"transformer": DiffusionModelConfig(pretrained_config=pretrained)},
+        parallel=dict(parallel_vae_size=3),
+        visual_gen_mapping=SimpleNamespace(vae_ranks=[0, 1, 2], vae_group=group),
+    )
+    pipeline = Cosmos3OmniMoTPipeline(config)
+    pipeline._read_checkpoint_settings(str(tmp_path))
+    pipeline.load_standard_components(
+        str(tmp_path), torch.device("cpu"), skip_components=[PipelineComponent.TOKENIZER]
+    )
+    pipeline.setup_parallel_vae()
+    encoded_pixels = []
+
+    def encode_boundary(video):
+        encoded_pixels.append(tuple(video.shape[-2:]))
+        latent = torch.zeros(
+            1,
+            48,
+            (video.shape[2] - 1) // pipeline.vae_scale_factor_temporal + 1,
+            video.shape[-2] // pipeline.vae_scale_factor_spatial,
+            video.shape[-1] // pipeline.vae_scale_factor_spatial,
+            device=video.device,
+            dtype=video.dtype,
+        )
+        return SimpleNamespace(latent_dist=SimpleNamespace(mode=lambda: latent))
+
+    monkeypatch.setattr(pipeline.vae, "encode", encode_boundary)
+    if mode == "text":
+        monkeypatch.setattr(
+            pipeline, "_tokenize_prompt", MagicMock(side_effect=RuntimeError("tokenizer reached"))
+        )
+    else:
+        tokens = torch.zeros((1, 1), dtype=torch.long)
+        mask = torch.ones_like(tokens)
+        monkeypatch.setattr(pipeline, "_tokenize_prompt", MagicMock(return_value=(tokens, mask)))
+        monkeypatch.setattr(
+            pipeline, "_denoise_request", MagicMock(side_effect=RuntimeError("denoise reached"))
+        )
+    reference = None
+    if source_width is not None:
+        image = BytesIO()
+        Image.new("RGB", (source_width, 32)).save(image, format="PNG")
+        reference = MediaRef(content=image.getvalue(), format="bytes")
+    extra_params = None
+    if mode == "action":
+        extra_params = {
+            "action_mode": "forward_dynamics",
+            "domain_name": "bridge_orig_lerobot",
+            "raw_action_dim": 10,
+            "action_chunk_size": 16,
+            "action_resolution": 480,
+            "action": [[0.0] * 10 for _ in range(16)],
+            "use_guardrails": False,
+        }
+    params = VisualGenParams(
+        height=32,
+        width=width,
+        num_frames=33,
+        num_inference_steps=1,
+        seed=0,
+        image_reference=reference,
+        extra_params=extra_params,
+    )
+    req = SimpleNamespace(prompt=["a landscape"], params=params)
+    if accepted:
+        with pytest.raises(
+            RuntimeError, match="tokenizer reached" if mode == "text" else "denoise reached"
+        ):
+            pipeline.infer(req)
+        if mode != "text":
+            assert encoded_pixels == [(32, 96)]
+    else:
+        with pytest.raises(ValueError, match="Parallel VAE split extent"):
+            pipeline.infer(req)
+        assert encoded_pixels == []
+
+
+def test_sim_prompt_only_one_frame_keeps_request(monkeypatch):
+    from diffusers import UniPCMultistepScheduler
+
+    from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig, DiffusionPipelineConfig
+
+    config = DiffusionPipelineConfig(
+        device="cpu",
+        model_configs={
+            "transformer": DiffusionModelConfig(
+                pretrained_config=_tiny_cosmos_pretrained(action_gen=False)
+            )
+        },
+        parallel=dict(parallel_vae_size=1),
+    )
+    monkeypatch.setattr(Cosmos3SimPipeline, "_check_attention_backend", lambda self: None)
+    monkeypatch.setattr(torch.cuda, "Event", Mock())
+    pipeline = Cosmos3SimPipeline(config)
+    pipeline.resolver = bare_resolver("qwen3")
+    pipeline.sim = sim_settings(CHECKPOINT_BLOCK)
+    pipeline.vae_scale_factor_temporal = 4
+    pipeline.scheduler = UniPCMultistepScheduler()
+    pipeline._base_scheduler = pipeline.scheduler
+    monkeypatch.setattr(
+        pipeline, "_prompt_ids", Mock(side_effect=RuntimeError("tokenizer reached"))
+    )
+    with pytest.raises(RuntimeError, match="tokenizer reached"):
+        pipeline.forward(
+            prompt="a landscape",
+            height=32,
+            width=96,
+            num_frames=1,
+            num_inference_steps=1,
+            guidance_scale=1.0,
+            use_guardrails=False,
+        )
+
+
 EXAMPLE_CONFIG = (
     Path(__file__).resolve().parents[4]
     / "examples"
@@ -1830,3 +2038,55 @@ def test_decode_gpu_needs_the_chunks_decoded_during_the_rollout():
     for conflict in (dict(offloaded=["vae"]), dict(parallel_vae_size=2)):
         with pytest.raises(ValueError, match="needs the chunks decoded during the rollout"):
             pipe_with(gpu1, **conflict)._check_decode_device()
+
+
+def _chunk_pipe():
+    """A pipeline with what ``_rollout_chunk`` reads: a transformer that returns ones,
+    the profiler off, and a request's work log."""
+    pipe = Cosmos3SimPipeline.__new__(Cosmos3SimPipeline)
+    pipe._device = torch.device("cpu")
+    pipe.pipeline_config = SimpleNamespace(torch_dtype=torch.float32)
+    pipe._profiler = SimpleNamespace(enabled=False)
+    pipe._is_warmup = False
+    pipe.denoise_progress = []
+    # Read through the real ``_tf`` property.
+    pipe.transformer = Mock()
+    pipe.transformer.forward_causal.side_effect = lambda x, t, **kw: SimpleNamespace(
+        video=torch.ones_like(x)
+    )
+    return pipe
+
+
+@pytest.mark.parametrize("commit", [False, True], ids=["last", "committed"])
+def test_rollout_chunk_records_each_generated_chunk_once(commit):
+    """A generated chunk records one loop of the whole schedule; its clean pass is not a
+    step. A first frame the request gives records nothing."""
+    pipe = _chunk_pipe()
+    steps = SimpleNamespace(
+        timesteps=torch.tensor([900.0, 500.0, 100.0]), step=lambda i, v, x, g: x + v
+    )
+    ro = SimpleNamespace(
+        kv_cache=Mock(),
+        request=SimpleNamespace(frame_rate=24.0, action_fps=24.0),
+        steps=steps,
+        text_len=3,
+        null_actions=False,
+        offload=None,
+        first_frame=None,
+        latent_shape=(2, 2, 2),
+        seed=0,
+    )
+    action = torch.zeros(1, 4, 8)
+
+    x = pipe._rollout_chunk(ro, 1, 3, action, commit=commit)
+    assert x.shape == (1, 2, 2, 2, 2)
+    assert pipe.denoise_progress == [[3, 3]]
+    assert pipe._tf.forward_causal.call_count == 3 + commit
+    assert ro.kv_cache.commit.call_count == commit
+
+    pipe.denoise_progress.clear()
+    pipe._tf.forward_causal.reset_mock()
+    ro.first_frame = torch.zeros(1, 2, 1, 2, 2)
+    assert pipe._rollout_chunk(ro, 0, 1, action, commit=commit) is ro.first_frame
+    assert pipe.denoise_progress == []
+    assert pipe._tf.forward_causal.call_count == commit

@@ -95,7 +95,7 @@ def test_reset_prefill_states_runs_once_per_iteration_on_the_real_pool():
     slots = torch.tensor([1, 4], dtype=torch.int32, device=dev)
     fresh = torch.tensor([False, False], dtype=torch.bool, device=dev)
     attn = SimpleNamespace(
-        kv_cache_manager=SimpleNamespace(all_ssm_states=ssm, all_conv_states=conv)
+        kv_cache_manager=SimpleNamespace(all_layer_state_pools=lambda: (ssm, conv))
     )
 
     def run_layer(meta, layer):
@@ -140,7 +140,9 @@ def test_reset_prefill_states_falls_back_to_the_layer_without_an_all_layer_pool(
     original = pool.clone()
     slots = torch.tensor([2], dtype=torch.int32, device=dev)
     fresh = torch.tensor([False], dtype=torch.bool, device=dev)
-    attn = SimpleNamespace(kv_cache_manager=SimpleNamespace())  # exposes no all-layer pool
+    attn = SimpleNamespace(
+        kv_cache_manager=SimpleNamespace(all_layer_state_pools=lambda: None)
+    )  # exposes no all-layer pool
     meta = SimpleNamespace(prefill_needs_state_reset=True, state_reset_done=False)
 
     Qwen3NextGatedDeltaNet._reset_prefill_states(None, attn, meta, ssm[0], conv[0], slots, fresh)

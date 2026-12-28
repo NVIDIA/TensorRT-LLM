@@ -210,6 +210,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         use_expert_counts: bool = False,
         num_local_experts: int = 0,
         weight_evict_first: bool = False,
+        round_to_bf16_before_reduce: bool = False,
     ):
         """Initializes the configuration for a Blackwell blockscaled dense GEMM kernel.
 
@@ -241,6 +242,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         self.num_local_experts = num_local_experts
         # Expert weights (B, SFB) are loaded with the L2 evict-first hint.
         self.weight_evict_first = weight_evict_first
+        self.round_to_bf16_before_reduce = round_to_bf16_before_reduce
         self.num_tile_info_fields = 6 if self.use_expert_counts else 5
         if self.use_expert_counts:
             assert self.num_local_experts > 0
@@ -1949,8 +1951,11 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                     # Get vectorized accumulator and apply the combined finalize scale
                     acc_vec = tTR_rAcc.load()
                     acc_vec_final = meta_scale * acc_vec
-
-                    tRS_rC.store(acc_vec_final.to(self.out_dtype))
+                    if cutlass.const_expr(self.round_to_bf16_before_reduce):
+                        acc_vec_final = acc_vec_final.to(cutlass.BFloat16).to(self.out_dtype)
+                    else:
+                        acc_vec_final = acc_vec_final.to(self.out_dtype)
+                    tRS_rC.store(acc_vec_final)
                     if is_valid_row:
                         cute.copy(
                             tiled_copy_r2s,
@@ -2543,6 +2548,8 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         # Skip invalid mma tile shape and cluster shape
         if not cls.is_valid_mma_tiler_and_cluster_shape(mma_tiler_mn, cluster_shape_mn):
             can_implement = False
+        if n % (mma_tiler_mn[1] * cluster_shape_mn[1]) != 0:
+            can_implement = False
         # Skip illegal problem shape for load/store alignment
         if not cls.is_valid_tensor_alignment(
             m, n, k, l, ab_dtype, out_dtype, a_major, b_major, out_major
@@ -2649,6 +2656,13 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             token_final_scales=token_final_scales,
             epilogue_op=epilogue_op,
         )
+
+
+Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel.kernel.set_name_prefix(
+    Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 @cute.jit

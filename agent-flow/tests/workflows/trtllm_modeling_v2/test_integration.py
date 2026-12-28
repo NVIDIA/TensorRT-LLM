@@ -261,7 +261,7 @@ class _receipts_Stage(ExecutionStage):
                 workspace=workspace,
                 _tls=threading.local(),
                 journal=_journal(workspace),
-                _git=git_output,
+                git=git_output,
             )
         )
         self._integration = integration
@@ -343,8 +343,7 @@ def test_a_dependent_starts_with_the_receipt(tmp_path, task_file, monkeypatch):
     workflow = _workflow(tmp_path)
     script = Script(None, planner=planner, assembler=assembler)
     _install(monkeypatch, workflow, script)
-    with workflow:
-        workflow.run(task_file)
+    workflow.run(task_file)
 
     ws = tmp_path / "ws"
     receipt = r.read(ws / "tasks", "core")
@@ -395,26 +394,24 @@ def test_a_check_measures_one_commit_while_integrations_move_the_checkout(
             f"origin={root}/tensorrt_llm/__init__.py\n",
         )
 
-    def two_legs(environment, **kwargs):
+    def two_legs(runner):
         for leg in ("A", "B"):
-            kwargs["runner"](f"leg {leg}", None, 10)
+            runner(f"leg {leg}", None, 10)
         return check_result.GateResult(name="boot", member="tp1", passed=True, detail="legs agree")
 
-    monkeypatch.setattr(
-        CheckRunner, "_test_call", lambda self, check: lambda runner: two_legs(None, runner=runner)
-    )
+    monkeypatch.setattr(CheckRunner, "_gate_call", lambda self, check: two_legs)
     workflow = _workflow(tmp_path, shell_runner=shell, git_runner=None)
     workflow.task_data = {"trtllm_repo_path": str(repo)}
     workflow.environment = RunEnvironment(kind="local", python="/py", world_size=1)
-    workflow._snapshots = snapshots_mod.Snapshots(repo, workflow.workspace / "snapshots")
-    marker = workflow._target_marker()
+    workflow.snapshots = snapshots_mod.Snapshots(repo, workflow.workspace / "snapshots")
+    marker = workflow.target_marker()
     check = contract_mod.Check("core", "boot", "tp1", contract_mod.STAGE_LANDING)
 
     result = CheckRunner(workflow)._run_contract_check(check, None)
     status = contract_mod.ContractStatus.load(workflow.workspace)
     verdict = status.record("core", result, marker="the target when the check was queued")
 
-    snapshot = workflow._snapshots.tree(head)
+    snapshot = workflow.snapshots.tree(head)
     assert result.requested_commit == head
     assert seen and all(command.startswith(f"cd {snapshot} && ") for command in seen)
     assert verdict.marker == result.marker == marker and verdict.tree_state == head[:7]
@@ -478,13 +475,13 @@ def _workflow_marker_commit(repo: Path, name: str, text: str) -> None:
 )
 def test_only_a_commit_a_gate_can_see_changes_the_marker(checkout, name, seen):
     workflow = _workflow_marker_workflow(checkout)
-    before = workflow._target_marker()
+    before = workflow.target_marker()
     assert before.startswith("tree:")
     _workflow_marker_commit(checkout, name, "edited\n")
-    assert (workflow._target_marker() != before) is seen
+    assert (workflow.target_marker() != before) is seen
 
 
-def test_a_verdict_stops_holding_once_the_native_libraries_are_rebuilt(checkout):
+def test_a_verdict_stops_holding_once_the_native_libraries_are_rebuilt(checkout, monkeypatch):
     """A rebuild under the same commit changes what every check ran, though no commit moved."""
     with (checkout / ".git" / "info" / "exclude").open("a") as exclude:
         exclude.write("*.so\n")
@@ -499,18 +496,27 @@ def test_a_verdict_stops_holding_once_the_native_libraries_are_rebuilt(checkout)
         passed=True,
         detail="",
         tree_state=commit[:10],
-        marker=workflow._target_marker(),
+        marker=workflow.target_marker(),
         imported=(commit,),
         reads=("tensorrt_llm/models/target.py",),
     )
     status = contract_mod.ContractStatus.load(workflow.workspace)
-    verdict = status.record("core", boot, reads=workflow._narrowed(boot))
+    verdict = status.record("core", boot, reads=workflow.narrowed(boot))
     # A Python file the check never imported: the verdict holds on the new head.
     _workflow_marker_commit(checkout, "tensorrt_llm/models/other.py", "O = 1\n")
-    assert workflow._verdict_holds(verdict)
+    assert workflow.verdict_holds(verdict)
 
     library.write_bytes(b"\x7fELF, rebuilt")
-    assert not workflow._verdict_holds(verdict)
+    assert not workflow.verdict_holds(verdict)
+
+    # A generated binding a rebuild removes while it is read leaves the verdict unknown.
+    def removed(repo):
+        raise FileNotFoundError(repo)
+
+    monkeypatch.setattr(
+        sys.modules[TrtllmModelingV2Workflow.__module__], "native_libraries", removed
+    )
+    assert not workflow.verdict_holds(verdict)
 
 
 def _planned_writer(tmp_path, monkeypatch, decision="LANDED"):
@@ -725,7 +731,7 @@ def test_snapshot_failure_with_extra_checks_stays_failed_on_requested_commit(
     head = _snapshots_commit(repo, shared, "def judge(result): return 'ok'\n")
     workflow = _workflow(tmp_path, git_runner=None)
     workflow.task_data = {"trtllm_repo_path": str(repo)}
-    workflow._preflight = SimpleNamespace(family=family, target_rel=target)
+    workflow.preflight = SimpleNamespace(family=family, target_rel=target)
     workflow.environment = RunEnvironment(kind="local", python="/py", world_size=1)
     snapshots = snapshots_mod.Snapshots(repo, workflow.workspace / "snapshots")
 
@@ -742,7 +748,7 @@ def test_snapshot_failure_with_extra_checks_stays_failed_on_requested_commit(
     for invalid in ("unknown", str(repo)):
         assert e2e.extra_checks_digest(
             repo, family, target, check.extra_checks, commit=invalid
-        ) == workflow._judge_digest(check, head)
+        ) == workflow.judge_digest(check, head)
     status = contract_mod.ContractStatus.load(workflow.workspace)
     services = Services(
         plan=lambda _: None,
@@ -750,12 +756,12 @@ def test_snapshot_failure_with_extra_checks_stays_failed_on_requested_commit(
         check=lambda _: result,
         free_gpus=lambda: 1,
         marker=lambda: result.marker,
-        judge_digest=workflow._judge_digest,
+        judge_digest=workflow.judge_digest,
     )
     orchestrator = GraphOrchestrator(services, contract, status, workflow.workspace)
     assert not orchestrator._run_check_once(check)
     evaluation = contract_mod.evaluate(
-        contract, status, result.marker, judge_digest=workflow._judge_digest
+        contract, status, result.marker, judge_digest=workflow.judge_digest
     )
     assert not evaluation.missing and evaluation.failed[0][0] == check
 
@@ -820,7 +826,7 @@ def test_judge_audit_starts_at_run_base_and_journals_a_within_task_revert(tmp_pa
         return "UNIT_READY"
 
     stage = _integration_Stage(ws, integration, worker)
-    stage.workflow._preflight = SimpleNamespace(family="family", target_rel="target")
+    stage.workflow.preflight = SimpleNamespace(family="family", target_rel="target")
     task = Task(id="judge", kind="feature", ref="core", goal="inspect assertion", touches=[shared])
     assert stage._work_task_turn(task).decision == "UNIT_READY"
     entry = json.loads((ws / completion.JUDGE_EDITS_FILENAME).read_text())

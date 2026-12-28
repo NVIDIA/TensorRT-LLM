@@ -45,6 +45,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.ssm.kda_prefill_conv 
 from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.ssm.kda_reset_state_rows import (
     kda_reset_state_rows,
 )
+from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
 from tensorrt_llm._torch.utils import get_model_extra_attrs
 from tensorrt_llm.functional import AllReduceStrategy
@@ -626,5 +627,5 @@ class K3DecodeKDA(nn.Module):
     def _commit_conv_window(layer_cache, slots: torch.Tensor, conv_pool: torch.Tensor) -> None:
         """Keep the replay caches' committed conv window (speculative decoding) equal to the live pool's after a
         prefill or plain decode advanced it; without it the next verify convolves a stale history, silently."""
-        if bool(getattr(layer_cache, "has_kda_replay_caches", False)):
+        if layer_cache.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY:
             layer_cache.commit_conv_window(slots, conv_pool)

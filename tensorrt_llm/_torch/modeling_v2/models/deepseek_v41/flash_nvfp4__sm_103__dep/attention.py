@@ -21,6 +21,7 @@ from typing import Dict, List, Optional, Tuple
 import torch
 from torch import nn
 
+from tensorrt_llm._torch.attention.backends.sparse.params import get_indexer_mqa_logits_elem_budget
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention import (
     csa2_gen_fmha as _gen_fmha,
 )
@@ -661,6 +662,7 @@ class _Attention(nn.Module):
         self.is_cand_source = layer_idx == cand
         self.uses_cands = 0 <= cand < layer_idx and self.is_index_source
         self.cand_block, self.cand_topk = cfg.candidate_block_size, cfg.candidate_topk_blocks
+        self.logits_budget = get_indexer_mqa_logits_elem_budget()
         self.index_topk, self.index_heads, self.index_hd = (
             cfg.index_topk,
             cfg.index_n_heads,
@@ -907,6 +909,7 @@ class _Attention(nn.Module):
                 ctx.cands if self.uses_cands else None,
                 (self.cand_block, self.cand_topk) if self.is_cand_source else None,
                 heuristic=self.prefill_self_sampling,
+                logits_budget=self.logits_budget,
             )
         if self.is_cand_source:
             ctx.cands = cands

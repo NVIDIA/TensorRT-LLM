@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import torch
 from torch import nn
@@ -25,6 +25,7 @@ from tensorrt_llm._torch.modules.linear import (
     mxfp8_quantize_activation,
     uses_cute_dsl_mxfp8_quantization,
 )
+from tensorrt_llm._torch.modules.mhc.mhc_lowm import Csa2ObMhc, Csa2ObPartials
 from tensorrt_llm._torch.modules.multi_stream_utils import do_multi_stream
 from tensorrt_llm._torch.modules.rms_norm import RMSNorm
 from tensorrt_llm._torch.utils import MxFp8QuantizedTensor, is_torch_compiling
@@ -56,6 +57,9 @@ from .params import (
     q_fp8_scale_exponent,
 )
 from .sm103_support import is_sm103_device, sm103_aux_supported
+
+if TYPE_CHECKING:
+    from .backend import CSA2TrtllmAttention
 
 # GB300, cold L2: the dense CuTe DSL GEMM beats every native config of O-B (5120 x 8192) from
 # 384 rows; below, a native config is faster.
@@ -121,11 +125,37 @@ def _o_a_input_buffers(
     key = (device.index, torch.cuda.current_stream(device).cuda_stream)
     data, scale = _O_A_INPUT_WORKSPACES.get(key, (None, None))
     if data is None or data.numel() < data_size or scale.numel() < scale_size:
-        _O_A_INPUT_WORKSPACES.pop(key, None)
+        from tensorrt_llm._torch.memory_buffer_utils import release_guard
+
+        with release_guard():
+            _O_A_INPUT_WORKSPACES.pop(key, None)
+            del data, scale
         data = torch.empty(data_size, dtype=torch.float8_e4m3fn, device=device)
         scale = torch.empty(scale_size, dtype=torch.float32, device=device)
         _O_A_INPUT_WORKSPACES[key] = (data, scale)
     return data[:data_size].view(data_shape), scale[:scale_size].view(scale_shape)
+
+
+def release_o_a_input_workspaces(
+    device_index: int | None = None, *, stream_handle: int | None = None
+) -> None:
+    """Release cached CSA2 O-A input workspaces for a device/stream or all entries.
+
+    Args:
+        device_index: CUDA device index to filter by, or ``None`` for all devices.
+        stream_handle: Optional raw CUDA stream handle to filter by.
+    """
+    from tensorrt_llm._torch.memory_buffer_utils import release_guard
+
+    with release_guard():
+        if device_index is None and stream_handle is None:
+            _O_A_INPUT_WORKSPACES.clear()
+            return
+        for key in list(_O_A_INPUT_WORKSPACES):
+            if (device_index is None or key[0] == device_index) and (
+                stream_handle is None or key[1] == stream_handle
+            ):
+                _O_A_INPUT_WORKSPACES.pop(key, None)
 
 
 _NAN_ROWS: dict[tuple[int, int], torch.Tensor] = {}
@@ -179,6 +209,8 @@ class DeepseekV41Attention(nn.Module):
     Native MXFP8 projections preserve checkpoint FP8 values and block scales.
     BF16 projections remain the default; cache quantization is independent.
     """
+
+    backend: CSA2TrtllmAttention
 
     def __init__(
         self,
@@ -421,6 +453,18 @@ class DeepseekV41Attention(nn.Module):
         # UE8M0 scales equal to power-of-two 128-block O-A scales, for MXFP8 GEMMs.
         self.register_buffer("_o_a_mxfp8_scale", None, persistent=False)
         self.register_buffer("_fp8_alpha", torch.ones(1, dtype=torch.float32), persistent=False)
+        o_b_backends = splitk_backends
+        if (
+            projection_quantization == "mxfp8"
+            and mapping.tp_size == 1
+            and hidden_size == 5120
+            and num_groups * o_lora_rank == 8192
+        ):
+            sm = get_sm_version()
+            if sm == 103:
+                o_b_backends = [*(splitk_backends or MXFP8_DEFAULT_BACKENDS), "cutedsl_sm103_ob"]
+            elif sm == 107:
+                o_b_backends = [*MXFP8_DEFAULT_BACKENDS, "cutedsl_sm107"]
         self.o_b_proj = Linear(
             num_groups * o_lora_rank,
             hidden_size,
@@ -430,15 +474,7 @@ class DeepseekV41Attention(nn.Module):
             tensor_parallel_mode=TensorParallelMode.ROW,
             quant_config=quant_config,
             allreduce_strategy=allreduce_strategy,
-            mxfp8_allowed_backends=(
-                [*MXFP8_DEFAULT_BACKENDS, "cutedsl_sm107"]
-                if projection_quantization == "mxfp8"
-                and get_sm_version() == 107
-                and mapping.tp_size == 1
-                and hidden_size == 5120
-                and num_groups * o_lora_rank == 8192
-                else splitk_backends
-            ),
+            mxfp8_allowed_backends=o_b_backends,
         )
         self.rotary_emb = RotaryEmbedding(
             pos_embd_params.rope, head_dim=rope_head_dim, is_neox=pos_embd_params.is_neox
@@ -1616,7 +1652,7 @@ class DeepseekV41Attention(nn.Module):
             from tensorrt_llm._torch.modules.low_m_gemm import mxfp8_lowm_linear
 
             # The kernel rotates in FP32 in its epilogue, before the single BF16 rounding.
-            query = mxfp8_lowm_linear(
+            query: torch.Tensor = mxfp8_lowm_linear(
                 qr.contiguous(),
                 self.index_wq_b.weight,
                 self.index_wq_b.weight_scale,
@@ -1660,6 +1696,43 @@ class DeepseekV41Attention(nn.Module):
         if not linear.reduce_output:
             return projected
         return linear.all_reduce(projected, all_reduce_params=self.o_b_all_reduce_params)
+
+    def _quantized_o_b(
+        self,
+        activation: torch.Tensor,
+        scales: torch.Tensor,
+        *,
+        streamk_mhc: Csa2ObMhc | None = None,
+        out: torch.Tensor | None = None,
+        cute_min_rows: int | None = None,
+        allowed_backends: tuple[str, ...] | None = None,
+    ) -> torch.Tensor | Csa2ObPartials:
+        from .projection import mxfp8_linear_quantized
+
+        linear = self.o_b_proj
+        if (
+            streamk_mhc is not None
+            and out is None
+            and self.mapping.tp_size == 1
+            and not self.mapping.enable_attention_dp  # Keep O-B tuning collectives matched.
+            and not linear.reduce_output
+            and linear.quant_method.uses_mxfp8_backend_autotune
+            and "cutedsl_sm103_ob"
+            in (linear.mxfp8_allowed_backends if allowed_backends is None else allowed_backends)
+        ):
+            partials = streamk_mhc.project([activation, scales, linear.weight, linear.weight_scale])
+            if partials is not None:
+                return partials
+        return self._reduce_o_b(
+            mxfp8_linear_quantized(
+                linear,
+                activation,
+                scales,
+                out=out,
+                cute_min_rows=cute_min_rows,
+                allowed_backends=allowed_backends,
+            )
+        )
 
     def _small_m_o_a_fits(self, output, positions) -> bool:
         """Whether ``_project_output_small_m`` projects ``output``."""
@@ -1705,8 +1778,13 @@ class DeepseekV41Attention(nn.Module):
         )
 
     def _project_output_small_m(
-        self, output, positions, rotated_back: bool = False
-    ) -> torch.Tensor | None:
+        self,
+        output,
+        positions,
+        rotated_back: bool = False,
+        *,
+        streamk_mhc: Csa2ObMhc | None = None,
+    ) -> torch.Tensor | Csa2ObPartials | None:
         """O-A with inverse RoPE fused (unless the output is ``rotated_back`` already), then O-B,
         for a small step; None when not applicable."""
         rows = output.shape[0]
@@ -1716,11 +1794,7 @@ class DeepseekV41Attention(nn.Module):
             if rotated_back:
                 raise ValueError("CSA2 rotated-back attention output needs the small-M O-A")
             return None
-        from .projection import (
-            inverse_rope_block128_small_m,
-            mxfp8_linear_quantized,
-            projection_backends,
-        )
+        from .projection import inverse_rope_block128_small_m, projection_backends
 
         # O-B consumes the latent quantized in the O-A reduction, then reduces across TP
         # as its forward would.
@@ -1774,12 +1848,11 @@ class DeepseekV41Attention(nn.Module):
         )
         if not quantize:
             return self._o_b(o_lora)
-        projected = mxfp8_linear_quantized(
-            linear,
+        return self._quantized_o_b(
             *o_lora,
+            streamk_mhc=streamk_mhc,
             allowed_backends=projection_backends(rows, linear.mxfp8_allowed_backends),
         )
-        return self._reduce_o_b(projected)
 
     def _o_b_quantizes_mxfp8(self) -> bool:
         linear = self.o_b_proj
@@ -1792,7 +1865,15 @@ class DeepseekV41Attention(nn.Module):
             and not is_torch_compiling()
         )
 
-    def _project_output_mxfp8(self, output, positions, prequantized=None, out=None):
+    def _project_output_mxfp8(
+        self,
+        output,
+        positions,
+        prequantized=None,
+        out=None,
+        *,
+        streamk_mhc: Csa2ObMhc | None = None,
+    ):
         """O-A as MXFP8 GEMMs with inverse RoPE fused into quantization, then O-B; else None.
 
         ``prequantized`` is the MXFP8 O-A input already made of ``output`` (which is then not read).
@@ -1830,17 +1911,19 @@ class DeepseekV41Attention(nn.Module):
             return None
         if not quantize:
             return self._o_b(o_lora)
-        from .projection import mxfp8_linear_quantized, projection_backends
+        from .projection import projection_backends
 
-        return mxfp8_linear_quantized(
-            linear,
+        return self._quantized_o_b(
             *o_lora,
+            streamk_mhc=streamk_mhc,
             cute_min_rows=_DENSE_O_B_MIN_ROWS,
             allowed_backends=projection_backends(rows, linear.mxfp8_allowed_backends),
             out=out,
         )
 
-    def _project_prequantized_output(self, data, scale, out=None):
+    def _project_prequantized_output(
+        self, data, scale, out=None, *, streamk_mhc: Csa2ObMhc | None = None
+    ):
         """O-A of block-128 E4M3 attention output emitting O-B's MXFP8 input, then O-B; else None.
 
         ``data`` ([groups, M, D] E4M3) and ``scale`` ([groups, D / 128, pad4(M)] FP32) are the
@@ -1865,13 +1948,12 @@ class DeepseekV41Attention(nn.Module):
             and is_sm_100f()
         ):
             return None
-        from .projection import grouped_output_block128_mxfp8, mxfp8_linear_quantized
+        from .projection import grouped_output_block128_mxfp8
 
         o_lora = grouped_output_block128_mxfp8(
             data, scale, self.o_a_proj, self.o_a_proj_scale.contiguous()
         )
-        projected = mxfp8_linear_quantized(linear, *o_lora, cute_min_rows=1024, out=out)
-        return self._reduce_o_b(projected)
+        return self._quantized_o_b(*o_lora, cute_min_rows=1024, out=out, streamk_mhc=streamk_mhc)
 
     def _project_output(
         self,
@@ -1882,9 +1964,12 @@ class DeepseekV41Attention(nn.Module):
         prequantized=None,
         out=None,
         rotated_back: bool = False,
+        streamk_mhc: Csa2ObMhc | None = None,
     ):
         if prequantized is not None:
-            projected = self._project_prequantized_output(*prequantized, out=out)
+            projected = self._project_prequantized_output(
+                *prequantized, out=out, streamk_mhc=streamk_mhc
+            )
             if projected is not None:
                 return projected
             return project_sparse_attn_output(
@@ -1906,9 +1991,9 @@ class DeepseekV41Attention(nn.Module):
             )
             return self._o_b(latent.flatten(1))
         if self._o_a_fp8_block128:
-            projected = self._project_output_small_m(output, positions)
+            projected = self._project_output_small_m(output, positions, streamk_mhc=streamk_mhc)
             if projected is None:
-                projected = self._project_output_mxfp8(output, positions)
+                projected = self._project_output_mxfp8(output, positions, streamk_mhc=streamk_mhc)
             if projected is not None:
                 return projected
             # Preserve the existing inverse-RoPE/quantization/BMM path when
@@ -2127,9 +2212,9 @@ class DeepseekV41Attention(nn.Module):
         global_hidden_states: torch.Tensor | None = None,
         hidden_states_mxfp8: MxFp8QuantizedTensor | MhcPrefillInput | None = None,
         out: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Return [tokens, hidden_size] (in ``out`` when given, which the output projection writes
-        in place where it can); all packed rows must retain source order.
+        streamk_mhc: Csa2ObMhc | None = None,
+    ) -> torch.Tensor | Csa2ObPartials:
+        """Return [tokens, hidden_size] (or requested Stream-K FP32 partials for mHC).
 
         ``positions`` and ``compressed_positions`` are contiguous CUDA int32
         tensors. ``compressed_positions`` contains the first token position of each
@@ -2696,16 +2781,20 @@ class DeepseekV41Attention(nn.Module):
                 self.backend.forward(tile.flatten(1), None, None, metadata, forward_args=args)
         if prefetch_ctas:
             self._prefetch_output_weights(prefetch_ctas)
+        if out is not None:
+            streamk_mhc = None
         if state.output_fp8_written:
             projected = self._project_output(
-                output, positions, prequantized=output_fp8[:2], out=out
+                output, positions, prequantized=output_fp8[:2], out=out, streamk_mhc=streamk_mhc
             )
         # Every writer of the MXFP8 input says so; otherwise the attention wrote the BF16 output.
         elif (output_mxfp8 is not None and state.output_mxfp8_written) or (
             direct_h8_mxfp8 is not None
         ):
             preq = direct_h8_mxfp8 if direct_h8_mxfp8 is not None else output_mxfp8[:2]
-            projected = self._project_output_mxfp8(output, positions, prequantized=preq, out=out)
+            projected = self._project_output_mxfp8(
+                output, positions, prequantized=preq, out=out, streamk_mhc=streamk_mhc
+            )
             if projected is None:
                 raise RuntimeError(
                     "Warm up the CSA2 grouped o_a projection before CUDA Graph capture"
@@ -2718,6 +2807,7 @@ class DeepseekV41Attention(nn.Module):
                 positions,
                 inverse_rope_applied=inverse_rope_applied,
                 rotated_back=rotated_back,
+                streamk_mhc=streamk_mhc,
             )
             if touched:
                 torch.cuda.current_stream(hidden_states.device).wait_event(self._touch_done)
@@ -2725,4 +2815,5 @@ class DeepseekV41Attention(nn.Module):
             torch.cuda.current_stream(hidden_states.device).wait_event(self._prefetch_events[1])
         if out is None or projected is out:
             return projected
+        assert isinstance(projected, torch.Tensor)
         return out.copy_(projected)

@@ -57,6 +57,60 @@ def test_fused_matches_tensor_ops(max_tokens: int, max_beam_width: int) -> None:
     assert fused[0, 4, 0].item() == FinishReason.END_ID.value
     assert fused[0, 0, 0].item() == FinishReason.LENGTH.value
 
+    # When max_tokens == 1, also verify fused first_finish_reasons + pending_harvest
+    # parity against the fallback tensor path (beam-search case).
+    if max_tokens == 1:
+        del handler._can_fuse_finish_reasons
+        first_fused = torch.full(
+            (max_num_sequences, max_beam_width),
+            FinishReason.NOT_FINISHED.value,
+            dtype=torch.int32,
+            device="cuda",
+        )
+        # Pre-seed slot 3 (not finishing) and slot 0 (finishing on LENGTH this step)
+        # with STOP_WORDS to verify existing first_finish_reasons survive and do not re-latch harvest.
+        first_fused[3, 0] = FinishReason.STOP_WORDS.value
+        first_fused[0, 0] = FinishReason.STOP_WORDS.value
+        harvest_fused = torch.zeros(
+            (max_num_sequences, max_beam_width), dtype=torch.bool, device="cuda"
+        )
+        first_ref = first_fused.clone()
+        harvest_ref = harvest_fused.clone()
+        assert handler._can_fuse_finish_reasons(
+            seq_slots=seq_slots,
+            seq_lens=seq_lens,
+            new_tokens=new_tokens,
+            stop_word_indices=None,
+            first_finish_reasons=first_fused,
+            pending_harvest=harvest_fused,
+        )
+        store.finish_reasons_cuda.fill_(FinishReason.END_ID.value)
+        handler._write_finish_reasons(
+            seq_slots=seq_slots,
+            seq_lens=seq_lens,
+            new_tokens=new_tokens,
+            first_finish_reasons=first_fused,
+            pending_harvest=harvest_fused,
+        )
+        reasons_fused = store.finish_reasons_cuda.clone()
+
+        handler._can_fuse_finish_reasons = lambda **_: False
+        store.finish_reasons_cuda.fill_(FinishReason.END_ID.value)
+        handler._write_finish_reasons(
+            seq_slots=seq_slots,
+            seq_lens=seq_lens,
+            new_tokens=new_tokens,
+            first_finish_reasons=first_ref,
+            pending_harvest=harvest_ref,
+        )
+        torch.testing.assert_close(reasons_fused, store.finish_reasons_cuda, rtol=0, atol=0)
+        torch.testing.assert_close(first_fused, first_ref, rtol=0, atol=0)
+        torch.testing.assert_close(harvest_fused, harvest_ref, rtol=0, atol=0)
+        assert first_fused[3, 0].item() == FinishReason.STOP_WORDS.value
+        assert harvest_fused[4, 0].item() is True
+        assert first_fused[0, 0].item() == FinishReason.STOP_WORDS.value
+        assert harvest_fused[0, 0].item() is False
+
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_compact_stop_words_history_and_slot_reuse() -> None:

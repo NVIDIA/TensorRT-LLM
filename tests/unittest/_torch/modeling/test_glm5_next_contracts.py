@@ -551,6 +551,121 @@ def glm_processor():
 
 
 @pytest.mark.cpu_only
+def test_media_tokenization_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    from collections import UserString
+
+    import transformers
+    from tokenizers import Tokenizer, models, pre_tokenizers, processors
+    from transformers import PreTrainedTokenizerFast, ProcessorMixin
+    from transformers.models.auto.processing_auto import PROCESSOR_MAPPING_NAMES
+
+    from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
+
+    class _Glm5NextProcessor(ProcessorMixin):
+        def __init__(self, tokenizer: PreTrainedTokenizerFast) -> None:
+            self.tokenizer = tokenizer
+
+    monkeypatch.setattr(transformers, "Glm5NextProcessor", _Glm5NextProcessor, raising=False)
+    monkeypatch.setitem(PROCESSOR_MAPPING_NAMES, "glm5_next", "Glm5NextProcessor")
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "16")
+    alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
+    backend = Tokenizer(models.BPE(dict(zip(alphabet, range(len(alphabet)))), []))
+    backend.pre_tokenizer = pre_tokenizers.Sequence(
+        [pre_tokenizers.Split(" ", "isolated"), pre_tokenizers.ByteLevel(add_prefix_space=False)]
+    )
+    backend.post_processor = processors.ByteLevel(trim_offsets=False)
+    markers = [
+        "<|system|>",
+        "<|user|>",
+        "<|assistant|>",
+        "<|observation|>",
+        "<|begin_of_image|>",
+        "<|end_of_image|>",
+        "<|begin_of_video|>",
+        "<|end_of_video|>",
+    ]
+
+    class CustomTokenizer(PreTrainedTokenizerFast):
+        pass
+
+    tokens = dict(
+        tokenizer_object=backend,
+        pad_token="[MASK]",
+        additional_special_tokens=[*markers, "<|image|>"],
+    )
+    tokenizer = PreTrainedTokenizerFast(**tokens)
+    hf = _Glm5NextProcessor(tokenizer)
+    adapter = Glm5NextInputProcessor.media_tokenizer
+    assert adapter is not None
+    custom = Mock(spec=type(hf), tokenizer=tokenizer)
+    adapter.install(custom)
+    assert custom.tokenizer is tokenizer
+    hf.tokenizer = CustomTokenizer(**tokens)
+    adapter.install(hf)
+    assert type(hf.tokenizer) is CustomTokenizer
+    hf.tokenizer = tokenizer
+    slow = Mock(is_fast=False)
+    slow.num_special_tokens_to_add.return_value = 0
+    processor = Glm5NextInputProcessor(
+        "unused", _config(), tokenizer=slow, enable_tokenization_cache=True
+    )
+    assert processor.get_prefix_token_cache() is None
+    with patch("transformers.AutoProcessor.from_pretrained", return_value=hf):
+        plain = Glm5NextInputProcessor("unused", _config(), tokenizer=_MergeTokenizer())
+        assert plain.processor is hf and hf.tokenizer is tokenizer
+        assert processor.processor is hf
+    cached = hf.tokenizer
+    assert isinstance(cached, adapter)
+    options = dict(
+        padding=False, padding_side="left", return_token_type_ids=False, return_tensors="pt"
+    )
+    image = "<|begin_of_image|><|image|><|end_of_image|>"
+    for first in (image, "omitted"):
+        prompt = [f"[MASK]<|user|>{first}<|assistant|>reply<|user|>{image}"]
+        torch.testing.assert_close(
+            dict(cached(prompt, **options)), dict(tokenizer(prompt, **options))
+        )
+    with patch.object(cached, "_tokenizer") as original:
+        assert cached(["short"], **options) is original.return_value
+        for override in (
+            {"padding": True},
+            {"return_token_type_ids": True},
+            {"padding_side": "right"},
+            {"padding_side": UserString("left")},
+            {"return_tensors": "np"},
+            {"return_tensors": UserString("pt")},
+        ):
+            kwargs = {**options, **override}
+            assert cached(prompt, **kwargs) is original.return_value
+            original.assert_called_with(prompt, **kwargs)
+    assert (cached._cache.requests, cached._cache.hits) == (2, 1)
+    result = cached(["".join(markers) + "tail"], **options)
+    assert isinstance(result, BatchEncoding) and isinstance(result.input_ids, torch.Tensor)
+    assert set(markers) <= cached._cache._segments.keys()
+    truncated = dict(options, truncation=True, max_length=8)
+    torch.testing.assert_close(
+        dict(cached(prompt, **truncated)), dict(tokenizer(prompt, **truncated))
+    )
+    assert cached._cache.requests == 3
+
+    adds_bos = PreTrainedTokenizerFast(**tokens)
+    adds_bos.backend_tokenizer.post_processor = processors.TemplateProcessing(
+        single="[MASK] $A", special_tokens=[("[MASK]", adds_bos.pad_token_id)]
+    )
+    assert adds_bos.num_special_tokens_to_add() == 1
+    for inner in (tokenizer, adds_bos):
+        hf = _Glm5NextProcessor(inner)
+        with patch("transformers.AutoProcessor.from_pretrained", return_value=hf):
+            proc = Glm5NextInputProcessor(
+                "unused", _config(), tokenizer=adds_bos, enable_tokenization_cache=True
+            )
+            assert proc.get_prefix_token_cache() is None
+            actual = getattr(proc.processor, "tokenizer")
+        assert isinstance(actual, adapter) == (inner is tokenizer)
+        assert torch.equal(actual(prompt, **options).input_ids, inner(prompt, **options).input_ids)
+
+
+@pytest.mark.cpu_only
 def test_video_selection_uses_source_clock() -> None:
     from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
     from tensorrt_llm.inputs.video import VideoSamplingSpec, VideoSource
@@ -1444,6 +1559,8 @@ def test_kv_cache_dtype_reaches_manager_construction(fp8_kv_cache, verify_kernel
     manager._state_layout = SimpleNamespace(
         spec_config=spec_config,
         mamba_pp_layers=(),
+        ssm_state_shape=(16, 128, 128),
+        conv_state_shape=(16 * 128 * 3, 3),
         conv_state_layout="q_k_v",
         conv_section_dims=(),
     )
@@ -1452,10 +1569,19 @@ def test_kv_cache_dtype_reaches_manager_construction(fp8_kv_cache, verify_kernel
         return_value=verify_kernel is True,
     ):
         state = manager._initialize_spec_state()
-    assert manager.use_kda_replay_update is (verify_kernel is True)
+    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
+        KDAIntermediateState,
+        KDAVerifyMode,
+    )
+
+    assert manager.kda_verify_mode is (
+        KDAVerifyMode.FUSED_REPLAY if verify_kernel is True else KDAVerifyMode.INTERMEDIATE
+    )
     if verify_kernel is True:
         assert isinstance(state, KDAReplayState)
         assert state.num_speculative_tokens == 3
+    else:
+        assert isinstance(state, KDAIntermediateState)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

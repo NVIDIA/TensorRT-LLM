@@ -3,21 +3,23 @@
 """Python wrappers around ``tensorrt_llm.bindings.internal.csa2_host_prep``.
 
 Provides native host helpers for CSA2 page tables and attention metadata.
-Every wrapper declines cleanly (returning
-``None``, ``0``, or ``False``) when inputs do not match the expected contiguous
-CPU layout so the caller can fall back to its Python/NumPy path.
+Each wrapper documents its fallback status for unsupported inputs.
+For ``decode_page_changes``, ``None`` requests the NumPy check and ``False``
+indicates a discontinuity that requires full preparation.
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 from types import ModuleType
+from typing import Literal
 
 import numpy as np
 
 __all__ = [
     "available",
     "batch_last_pages",
+    "decode_page_changes",
     "host_lengths",
     "intervals_mapped",
     "page_check",
@@ -26,6 +28,7 @@ __all__ = [
 
 _module: ModuleType | None = None
 _available: bool | None = None
+_IDENTITY_ROWS = np.empty(0, dtype=np.int64)
 
 
 def _resolve_module() -> ModuleType | None:
@@ -100,6 +103,50 @@ def batch_last_pages(
         return native(host, host_pool_of, pools, rows, inverse, width, bad, scratch)
     except (TypeError, OverflowError):
         return None
+
+
+def decode_page_changes(
+    current: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    previous: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    rows: slice | np.ndarray,
+    block: int,
+    window: int,
+    max_seq_len: int,
+) -> np.ndarray | Literal[False] | None:
+    """Classify a steady decode step and return its per-row page-change mask.
+
+    Each snapshot contains int64 starts, capacities and lengths, and uint64
+    storage versions, all with shape ``[batch]``. Return False on a discontinuity
+    and None when the native path declines. An identity slice keeps the
+    existing order. An int64 row map uses -1 for a new request.
+    """
+    module = _resolve_module() if _available is None else _module
+    native = getattr(module, "decode_page_changes", None)
+    if native is None:
+        return None
+    starts, capacities, lengths, versions = current
+    old_starts, old_capacities, _, old_versions = previous
+    moved = np.empty(starts.size, dtype=np.bool_)
+    try:
+        status = native(
+            starts,
+            capacities,
+            lengths,
+            versions,
+            old_starts,
+            old_capacities,
+            old_versions,
+            _IDENTITY_ROWS if isinstance(rows, slice) else rows,
+            block,
+            window,
+            max_seq_len,
+            moved,
+        )
+    except (TypeError, OverflowError):
+        return None
+    if status == 1:
+        return moved
+    return False if status == 0 else None
 
 
 def intervals_mapped(
