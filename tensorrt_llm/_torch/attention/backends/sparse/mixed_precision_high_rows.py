@@ -236,10 +236,14 @@ def store_mixed_precision_high_rows(
     rows = latent_cache[:num_rows].flatten(1).contiguous()
     row_width = kv_cache.shape[-1]
     assert rows.shape[1] == row_width, (rows.shape, row_width)
-    scale = attention.kv_scale_orig_quant
+    attn_layer_config = attention.attn_layer_config
+    scale = attn_layer_config.kv_scale_orig_quant
     apply_scale = scale is not None and kv_cache.dtype == torch.float8_e4m3fn
-    rope_dim = attention.mla_params.qk_rope_head_dim if is_generation else 0
-    rotary_cos_sin = attention.rotary_cos_sin if is_generation else None
+    rope_dim = 0
+    if is_generation:
+        assert attn_layer_config.mla_params is not None
+        rope_dim = attn_layer_config.mla_params.qk_rope_head_dim
+    rotary_cos_sin = attn_layer_config.rotary_cos_sin if is_generation else None
     rotate = rotary_cos_sin is not None
     if rotate:
         # (cos, sin) per pair and position; the first rope_dim // 2 pairs are used.
@@ -462,7 +466,7 @@ def overlay_mixed_precision_high_rows(
         epoch,
         kv_cache.shape[1],
         topk,
-        attention.kv_scale_orig_quant if apply_scale else kv_cache,
+        attention.attn_layer_config.kv_scale_orig_quant if apply_scale else kv_cache,
         APPLY_SCALE=apply_scale,
         DEDUP=dedup,
         ROW_WIDTH=row_width,
@@ -477,7 +481,7 @@ def overlay_mixed_precision_high_rows(
             kv_cache,
             scratch,
             scratch_rows,
-            attention.kv_scale_orig_quant if apply_scale else kv_cache,
+            attention.attn_layer_config.kv_scale_orig_quant if apply_scale else kv_cache,
             APPLY_SCALE=apply_scale,
             ROW_WIDTH=row_width,
             BLOCK_R=block_rows,

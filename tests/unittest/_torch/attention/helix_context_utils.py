@@ -710,7 +710,7 @@ def _check_owner_only_kv(runtime, mixer, reference, model_config, mapping, scena
                     latent_cache=latent,
                 )
             torch.testing.assert_close(cache.float(), saved_cache.float(), atol=0, rtol=0)
-        table = mixer.mha.rotary_cos_sin
+        table = mixer.mha.attn_layer_config.rotary_cos_sin
         saved_table = table.clone()
         positions = torch.arange(table.numel() // (2 * mixer.qk_rope_head_dim), device=table.device)
         pair_indices = torch.arange(mixer.qk_rope_head_dim // 2, device=table.device)

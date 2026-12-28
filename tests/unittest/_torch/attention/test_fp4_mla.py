@@ -4049,7 +4049,7 @@ def _make_fp4_mla_context_attention(max_positions: int):
     )
     assert attention.uses_fp4_mla_attention
     # A distinct angle per position makes a wrong token offset visible.
-    attention.rotary_cos_sin = _fp4_mla_rope_table(max_positions)
+    attention.attn_layer_config.rotary_cos_sin = _fp4_mla_rope_table(max_positions)
     return attention
 
 
@@ -4284,7 +4284,7 @@ def test_fp4_mla_cached_context_matches_reference(
                 for cached, new in zip(cached_lens, new_lens)
             ]
         )
-        table = attention.rotary_cos_sin
+        table = attention.attn_layer_config.rotary_cos_sin
         q_view = q.view(num_tokens, num_heads, qk_head_dim)
         expected_q_pe = _apply_fp4_mla_rope_reference(
             original_q.view(num_tokens, num_heads, qk_head_dim)[

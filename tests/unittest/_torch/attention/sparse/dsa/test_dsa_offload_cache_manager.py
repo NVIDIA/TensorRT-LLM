@@ -7,11 +7,15 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tensorrt_llm._torch.attention.backends.layer_config import (
+    AttentionLayerConfig as BackendLayerConfig,
+)
 from tensorrt_llm._torch.attention.backends.sparse.dsa import DSACacheManagerV2
 from tensorrt_llm._torch.attention.backends.sparse.dsa import custom_ops as dsa_custom_ops
 from tensorrt_llm._torch.attention.backends.sparse.dsa.backend import DSATrtllmAttention
 from tensorrt_llm._torch.attention.backends.sparse.dsa.metadata import DSAtrtllmAttentionMetadata
 from tensorrt_llm._torch.attention.backends.sparse.dsa.module import forward_sparse_attn_custom_op
+from tensorrt_llm._torch.attention.backends.sparse.dsa.params import DSAParams
 from tensorrt_llm._torch.attention.backends.sparse.offload import (
     SPARSE_OFFLOAD_STATE_COPIES,
     SparseOffloadState,
@@ -887,8 +891,13 @@ def test_overlapped_write_mapping_tracks_reordered_requests(monkeypatch, dtype, 
     backends = []
     for layer in range(2):
         backend = object.__new__(DSATrtllmAttention)
-        backend.layer_idx = layer
-        backend.sparse_params = SimpleNamespace(enable_kv_cache_offload=True)
+        backend.attn_layer_config = BackendLayerConfig(
+            layer_idx=layer,
+            num_heads=1,
+            num_kv_heads=1,
+            head_dim=HEAD_DIM,
+            sparse_params=DSAParams(enable_kv_cache_offload=True),
+        )
         backends.append(backend)
 
     def consume_write_mapping(self, fused_q, q_pe, latent_cache, metadata, **kwargs):
@@ -1016,8 +1025,13 @@ def test_shared_layer_prefetch_preserves_history(monkeypatch, dtype, capture, ex
         else:
             arenas[layer] = [_arena_rows(descriptor, descriptor.data_buffer_index, HEAD_DIM)]
         backend = object.__new__(DSATrtllmAttention)
-        backend.layer_idx = layer
-        backend.sparse_params = SimpleNamespace(enable_kv_cache_offload=True)
+        backend.attn_layer_config = BackendLayerConfig(
+            layer_idx=layer,
+            num_heads=1,
+            num_kv_heads=1,
+            head_dim=HEAD_DIM,
+            sparse_params=DSAParams(enable_kv_cache_offload=True),
+        )
         backends.append(backend)
     observed = torch.empty(
         (NUM_LAYERS, len(arenas[0]), num_requests, TOPK, 3), dtype=torch.int32, device="cuda"

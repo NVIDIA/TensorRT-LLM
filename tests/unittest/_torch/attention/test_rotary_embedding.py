@@ -436,7 +436,7 @@ class TestUnfusedRopeOwnership:
         assert attn.rotary_emb is not None
         # 0 means the kernel side received no position embedding.
         assert isinstance(attn.attn, TrtllmAttention)
-        assert attn.attn.position_embedding_type == 0
+        assert attn.attn.attn_layer_config.position_embedding_type == 0
 
     def test_unfused_yarn_rotation_matches_fused_kernel_convention(self):
         """The unfused (Python) yarn rotation must match the NeoX rotate-half

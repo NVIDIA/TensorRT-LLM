@@ -16,7 +16,7 @@ pytestmark = pytest.mark.cpu_only
 
 class _Mqa:
     def __init__(self):
-        self.rotary_cos_sin = object()
+        self.attn_layer_config = SimpleNamespace(rotary_cos_sin=object())
 
     def _ensure_rope_table_size(self, size):
         pass
@@ -53,7 +53,7 @@ def test_heterogeneous_g128_generation_contract(verify_lens):
     metadata = _ragged_metadata(verify_lens)
     cos_sin, specs = _fused_q_rope_specs(mla, metadata, 0, len(verify_lens))
 
-    assert cos_sin is mla.mqa.rotary_cos_sin
+    assert cos_sin is mla.mqa.attn_layer_config.rotary_cos_sin
     assert len(specs) == 1
     rows, cache_lens, seq_len, cu_q_seqlens = specs[0]
     assert (rows.start, rows.stop) == (0, sum(verify_lens))

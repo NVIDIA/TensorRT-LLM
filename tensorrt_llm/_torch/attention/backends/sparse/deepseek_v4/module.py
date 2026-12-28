@@ -407,7 +407,8 @@ def supports_dsv4_epilogue_fusion(self: MLA) -> bool:
         return False
     if self.num_heads != 128 or self.num_heads_tp != 128:
         return False
-    if getattr(self.mqa, "sparse_params", None) is None:
+    attn_layer_config = getattr(self.mqa, "attn_layer_config", None)
+    if attn_layer_config is None or attn_layer_config.sparse_params is None:
         return False
     if not getattr(self.mqa, "has_fp8_kv_cache", False):
         return False
@@ -729,7 +730,7 @@ def _deepseek_v4_q_b_gemm_norm_rope_fused_fp8(
         self.q_b_proj.weight,
         q_scale,
         self.q_b_proj.weight_scale,
-        attention_backend.rotary_cos_sin,
+        attention_backend.attn_layer_config.rotary_cos_sin,
         _dsv4_q_b_gemm_cu_q_seqlens(self, attn_metadata),
         attn_metadata.kv_lens_cuda_runtime,
         position_ids_i32,
@@ -834,7 +835,8 @@ def _fused_q_rope_specs(
     ensure = getattr(self.mqa, "_ensure_rope_table_size", None)
     if ensure is not None:
         ensure(attn_metadata.max_seq_len)
-    cos_sin = getattr(self.mqa, "rotary_cos_sin", None)
+    attn_layer_config = getattr(self.mqa, "attn_layer_config", None)
+    cos_sin = getattr(attn_layer_config, "rotary_cos_sin", None)
     if cos_sin is None:
         return None, []
     return cos_sin, specs

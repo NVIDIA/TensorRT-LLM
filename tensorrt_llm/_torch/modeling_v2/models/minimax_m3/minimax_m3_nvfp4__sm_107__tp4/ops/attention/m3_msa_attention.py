@@ -96,7 +96,7 @@ class M3MsaAttention(MsaAttentionBase):
         heads, dim = backend.num_heads, backend.head_dim
         assert backend.num_kv_heads == 1, "mirrors the one-KV-head-per-rank layout only"
         page = int(manager.tokens_per_block)
-        sm_scale = dim**-0.5 / float(backend.q_scaling)
+        sm_scale = dim**-0.5 / float(backend.attn_layer_config.q_scaling)
         num_seqs = int(metadata.num_seqs)
         qlens = [int(n) for n in metadata.seq_lens[:num_seqs].tolist()]
         cached = [int(c) for c in metadata.kv_cache_params.num_cached_tokens_per_seq[:num_seqs]]

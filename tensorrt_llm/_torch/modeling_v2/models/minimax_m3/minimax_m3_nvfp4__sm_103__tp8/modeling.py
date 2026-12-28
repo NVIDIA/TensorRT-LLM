@@ -1527,7 +1527,7 @@ class MiniMaxM3Tp8ModelingV2(DecoderModel):
         self._decode: Optional[DecodeTarget] = None
 
     def sm_scale(self, i: int) -> float:
-        return (self.head_dim**-0.5) / float(self.attn[i].q_scaling)
+        return (self.head_dim**-0.5) / float(self.attn[i].attn_layer_config.q_scaling)
 
     # ---------------------------------------------------------------------------------------------- after the load
 

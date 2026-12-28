@@ -347,7 +347,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
             mla_params=mla_params,
             **kwargs,
         )
-        self.local_layer_idx = 0  # one physical compute-pool slot in this view
+        self.attn_layer_config.local_layer_idx = 0  # one physical compute-pool slot in this view
         # FP8 context tiles that stage the shared E4M3 bank run one fused kernel
         # (``forward_fused_context``) instead of the trtllm-gen context FMHA. PrimTS leaves
         # them to that kernel too on the unit-scale E4M3 SWA records of the ``fp8`` KV cache,
@@ -391,6 +391,10 @@ class CSA2TrtllmAttention(TrtllmAttention):
             and layer is not None
             and layer.compress_ratio == _GEN_FMHA_COMPRESS_RATIO
         )
+
+    @property
+    def sparse_params(self) -> CSA2Params:
+        return cast(CSA2Params, self.attn_layer_config.sparse_params)
 
     @property
     def kv_input_mode(self) -> Literal["staged", "packed"]:
@@ -707,7 +711,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
             inputs.main_pool,
             inputs.topk_indices,
             forward_args.attention_sinks,
-            1.0 / (self.q_scaling * math.sqrt(_HEAD_DIM)),
+            1.0 / (self.attn_layer_config.q_scaling * math.sqrt(_HEAD_DIM)),
             main_mapping=inputs.main_mapping,
             output=None if output is None or out_mxfp8 is not None else output.view_as(query),
             inputs_ready=ready,
@@ -1058,7 +1062,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
             page_size,
             max_positions,
             forward_args.attention_sinks,
-            1.0 / (self.q_scaling * math.sqrt(_HEAD_DIM)),
+            1.0 / (self.attn_layer_config.q_scaling * math.sqrt(_HEAD_DIM)),
             forward_args.output.view(count, self.num_heads, _HEAD_DIM)
             if mxfp8 is None
             else mxfp8[0],
@@ -1219,7 +1223,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
                 q_scale_quant_orig=(
                     metadata.native_unit_scale if unit_q else forward_args.kv_scale_quant_orig
                 ),
-                softmax_scale=1.0 / (self.q_scaling * math.sqrt(_HEAD_DIM)),
+                softmax_scale=1.0 / (self.attn_layer_config.q_scaling * math.sqrt(_HEAD_DIM)),
                 main_logical=inputs.main_logical_indices,
                 dedup=True,
                 bank=bank,
@@ -1308,7 +1312,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
             inputs.swa_indices,
             inputs.topk_indices,
             forward_args.attention_sinks,
-            1.0 / (self.q_scaling * math.sqrt(_HEAD_DIM)),
+            1.0 / (self.attn_layer_config.q_scaling * math.sqrt(_HEAD_DIM)),
             swa_cache_format=inputs.swa_cache_format,
             position_ids=inputs.output_position_ids,
             rotary_cos_sin=inputs.output_rotary_cos_sin,
@@ -1352,7 +1356,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
                 metadata.shared_pool,
                 metadata.prepared_indices,
                 forward_args.attention_sinks,
-                1.0 / (self.q_scaling * math.sqrt(_HEAD_DIM)),
+                1.0 / (self.attn_layer_config.q_scaling * math.sqrt(_HEAD_DIM)),
             )
         kv = metadata.swa_pool
         if metadata.num_sparse_topk > _SWA_TILE:
@@ -1366,7 +1370,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
             kv,
             valid,
             forward_args.attention_sinks,
-            1.0 / (self.q_scaling * math.sqrt(_HEAD_DIM)),
+            1.0 / (self.attn_layer_config.q_scaling * math.sqrt(_HEAD_DIM)),
         )
 
     def forward_packed(self, q, metadata, forward_args):
@@ -1389,7 +1393,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
             inputs.swa_indices,
             inputs.topk_indices,
             forward_args.attention_sinks,
-            1.0 / (self.q_scaling * math.sqrt(_HEAD_DIM)),
+            1.0 / (self.attn_layer_config.q_scaling * math.sqrt(_HEAD_DIM)),
             output=output,
             swa_cache_format=inputs.swa_cache_format,
             position_ids=inputs.output_position_ids,

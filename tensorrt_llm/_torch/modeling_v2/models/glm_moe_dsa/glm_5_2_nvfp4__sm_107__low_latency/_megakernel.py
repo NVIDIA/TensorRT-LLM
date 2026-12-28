@@ -433,7 +433,7 @@ class _Layer:
         self.w_o = pack_bf16(w_ov.to(torch.bfloat16))
         del w_ov
         self.gamma_kv = attn.kv_a_layernorm.weight.contiguous()
-        self.rope = attn.mqa.rotary_cos_sin.contiguous().view(-1)
+        self.rope = attn.mqa.attn_layer_config.rotary_cos_sin.contiguous().view(-1)
         self.w_r = pack_bf16(moe.gate.weight.to(torch.bfloat16))
         self.router_bias = moe.gate.e_score_correction_bias.to(torch.bfloat16).contiguous()
         gu = moe.shared_experts.gate_up_proj.weight
@@ -502,7 +502,7 @@ class _Layer:
         self.layer_rows = int(layer_offset) * 64
         self.kv_base = kv_pool.data_ptr()
         self.layer.self_attn.mqa._ensure_rope_table_size(manager.max_seq_len)
-        self.rope = self.layer.self_attn.mqa.rotary_cos_sin.contiguous().view(-1)
+        self.rope = self.layer.self_attn.mqa.attn_layer_config.rotary_cos_sin.contiguous().view(-1)
         roles, role_smem, role_issue = shared.tables[self.leader]
         tables = torch.cat([roles.reshape(-1), role_smem.reshape(-1), role_issue.reshape(-1)])
         wt_offset = len(_FIELDS) + tables.numel() // 2

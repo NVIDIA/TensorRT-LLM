@@ -549,7 +549,7 @@ class CSA2PrimsTS(CSA2ComputeCapabilities):
             raise ValueError("CSA2 PrimTS sinks must be contiguous CUDA FP32[H]")
         from ._prims_ts_packed import _validate_softmax_scale
 
-        scale = 1.0 / (self.attention.q_scaling * math.sqrt(_HEAD_DIM))
+        scale = 1.0 / (self.attention.attn_layer_config.q_scaling * math.sqrt(_HEAD_DIM))
         _validate_softmax_scale(scale)
         swa_cache_format = raw.swa_cache_format or self.attention.swa_cache_format
         # MAIN banks decode into the domain of the SWA rows attended with them.

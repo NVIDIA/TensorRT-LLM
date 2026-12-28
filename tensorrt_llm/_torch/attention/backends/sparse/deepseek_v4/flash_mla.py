@@ -32,16 +32,17 @@ class DeepSeekV4FlashMLA:
     """Run DeepSeek-V4 sparse attention with FlashMLA on Hopper."""
 
     def __init__(self, attention: TrtllmAttention, compress_ratio: int) -> None:
-        if attention.mla_params is None:
+        mla_params = attention.attn_layer_config.mla_params
+        if mla_params is None:
             raise ValueError("DeepSeek-V4 FlashMLA requires MLA parameters")
         self._attention = attention
         self._layer_idx = attention.layer_idx
         self._compress_ratio = compress_ratio
         self._num_heads = attention.num_heads
-        self._qk_nope_head_dim = attention.mla_params.qk_nope_head_dim
-        self._qk_rope_head_dim = attention.mla_params.qk_rope_head_dim
-        self._kv_lora_rank = attention.mla_params.kv_lora_rank
-        self._v_head_dim = attention.mla_params.v_head_dim
+        self._qk_nope_head_dim = mla_params.qk_nope_head_dim
+        self._qk_rope_head_dim = mla_params.qk_rope_head_dim
+        self._kv_lora_rank = mla_params.kv_lora_rank
+        self._v_head_dim = mla_params.v_head_dim
 
     def _prepare_q_and_cache(
         self,

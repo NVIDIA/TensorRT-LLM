@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, cast
 
 import torch
 from torch import nn
@@ -339,7 +339,7 @@ class DeepseekV41Attention(nn.Module):
         from tensorrt_llm._torch.attention.backends.utils import create_attention
 
         self.layout = layout
-        self.backend = create_attention(
+        backend = create_attention(
             "TRTLLM",
             layer_idx,
             self.num_heads_tp,
@@ -349,9 +349,10 @@ class DeepseekV41Attention(nn.Module):
             # The raw dtype selects persistent SWA separately from compute staging.
             kv_cache_dtype=kv_cache_dtype,
         )
-        from .backend import CSA2FlashInfer, CSA2FlashMLA
+        from .backend import CSA2FlashInfer, CSA2FlashMLA, CSA2TrtllmAttention
         from .prims_ts import CSA2PrimsTS
 
+        self.backend = cast(CSA2TrtllmAttention, backend)
         helpers = {
             "prims_ts": CSA2PrimsTS,
             "flash_mla": CSA2FlashMLA,

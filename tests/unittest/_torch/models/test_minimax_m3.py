@@ -44,6 +44,7 @@ import tensorrt_llm._torch.models.modeling_minimaxm3 as modeling_minimaxm3
 from tensorrt_llm._torch.attention.backends.fmha.interface import Fmha
 from tensorrt_llm._torch.attention.backends.fmha.msa_prefill import _aligned_nvfp4_dequant_scales
 from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs, AttentionMetadata
+from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import (
     MiniMaxM3MsaSparseAttention,
     MiniMaxM3SparseRuntimeBackend,
@@ -1235,7 +1236,9 @@ def test_piecewise_attention_boundary_preserves_indexer_cache_contract(
         return selected_blocks
 
     backend = object.__new__(MiniMaxM3MsaSparseAttention)
-    backend.layer_idx = 3
+    backend.attn_layer_config = AttentionLayerConfig(
+        layer_idx=3, num_heads=1, num_kv_heads=1, head_dim=128
+    )
     backend.indexer_kv_dtype = indexer_dtype
     backend.m3_config = SimpleNamespace(num_index_heads=1, sparse_index_dim=128)
     backend.write_layer_caches = Mock(side_effect=write_caches)
@@ -3703,11 +3706,13 @@ def test_minimax_m3_dense_backend_library_order(
     legacy = object()
     native = verify_instance(
         SimpleNamespace(
-            skip_correction_threshold=0.0,
+            attn_layer_config=AttentionLayerConfig(
+                layer_idx=0, num_heads=8, num_kv_heads=1, head_dim=128
+            ),
             support_fused_qkv=TrtllmAttention.support_fused_qkv,
         ),
         "tensorrt_llm._torch.attention.backends.trtllm:TrtllmAttention",
-        members=("skip_correction_threshold", "support_fused_qkv"),
+        members=("attn_layer_config", "support_fused_qkv"),
     )
     construct = create_autospec(TrtllmAttention, return_value=native)
     monkeypatch.setattr(modeling_minimaxm3, "TrtllmAttention", construct)
@@ -3765,15 +3770,13 @@ def test_minimax_m3_dense_backend_library_order(
 
     # Exercise native forward up to FMHA selection and execution.
     backend = TrtllmAttention.__new__(TrtllmAttention)
-    backend.sparse_params = None
-    backend.is_mla_enable = False
-    backend.num_heads = layer.num_heads
-    backend.num_kv_heads = layer.num_key_value_heads
-    backend.head_dim = layer.head_dim
-    backend.layer_idx = 0
-    backend.local_layer_idx = 0
-    backend.kv_scale_orig_quant = None
-    backend.kv_scale_quant_orig = None
+    backend.attn_layer_config = AttentionLayerConfig(
+        layer_idx=0,
+        local_layer_idx=0,
+        num_heads=layer.num_heads,
+        num_kv_heads=layer.num_key_value_heads,
+        head_dim=layer.head_dim,
+    )
     backend.print_skip_softmax_stat = False
     backend._ensure_rope_table_size = mock_target(
         "tensorrt_llm._torch.attention.backends.trtllm:TrtllmAttention._ensure_rope_table_size",
@@ -3878,15 +3881,11 @@ def test_minimax_m3_dense_backend_library_order(
         backend,
         "tensorrt_llm._torch.attention.backends.trtllm:TrtllmAttention",
         members=(
-            "sparse_params",
-            "is_mla_enable",
+            "attn_layer_config",
             "num_heads",
             "num_kv_heads",
             "head_dim",
             "layer_idx",
-            "local_layer_idx",
-            "kv_scale_orig_quant",
-            "kv_scale_quant_orig",
             "print_skip_softmax_stat",
             "_ensure_rope_table_size",
             "_fmha_manager",

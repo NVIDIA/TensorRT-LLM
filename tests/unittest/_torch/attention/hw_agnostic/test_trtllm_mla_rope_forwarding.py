@@ -24,8 +24,7 @@ def test_mla_rope_generation_forwards_kernel_controls(helix_spec_tokens_valid: b
     )
     dispatch = Mock()
     attention = SimpleNamespace(
-        is_mla_enable=True,
-        mla_params=object(),
+        attn_layer_config=SimpleNamespace(mla_params=object()),
         uses_fp4_mla_attention=False,
         _ensure_rope_table_size=Mock(),
         presented_token_major_for=Mock(return_value=nullcontext()),

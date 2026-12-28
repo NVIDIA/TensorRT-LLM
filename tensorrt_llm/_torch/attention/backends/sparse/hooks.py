@@ -250,7 +250,7 @@ def prepare_sparse_runtime_params(
     attn_indices, attn_offsets = backend.sparse_attn_predict(q, k, metadata, forward_args)
     block_sparse_inputs = backend.block_sparse_attn_predict(q, k, v, metadata, forward_args)
     has_attn_indices = attn_indices is not None or attn_offsets is not None
-    sparse_params = backend.sparse_params
+    sparse_params = backend.attn_layer_config.sparse_params
     indices_block_size = 0
     if has_attn_indices:
         if not isinstance(sparse_params, _IndexedSparseParams):

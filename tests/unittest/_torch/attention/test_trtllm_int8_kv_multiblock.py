@@ -160,8 +160,8 @@ def _generation_step(kv_dtype, num_heads, num_kv_heads, head_dim, cached, q_len,
     if int8:
         assert isinstance(attn, TrtllmAttention)
         attn.kv_cache_scaling_factor.fill_(KV_SCALE)
-        attn.kv_scale_quant_orig = attn.kv_cache_scaling_factor
-        attn.kv_scale_orig_quant = 1.0 / attn.kv_cache_scaling_factor
+        attn.attn_layer_config.kv_scale_quant_orig = attn.kv_cache_scaling_factor
+        attn.attn_layer_config.kv_scale_orig_quant = 1.0 / attn.kv_cache_scaling_factor
 
     manager = KVCacheManagerV2(
         KvCacheConfig(max_tokens=num_seqs * pages * PAGE),

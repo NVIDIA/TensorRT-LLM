@@ -24,7 +24,9 @@ import torch
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     AttentionInputType,
+    MLAParams,
 )
+from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
 from tensorrt_llm._torch.attention.backends.sparse.glm_kpool import (
     Glm5NextMamba2Metadata,
     GlmKpoolSparseAttention,
@@ -218,10 +220,14 @@ def test_nope_mla_geometry_uses_shared_factory(monkeypatch):
     from tensorrt_llm._torch.attention.backends.utils import create_attention
 
     def initialize_base(self, layer_idx, num_heads, head_dim, num_kv_heads, **kwargs):
-        self.mla_params = kwargs["mla_params"]
-        self.num_kv_heads = num_kv_heads
-        for name in ("q_lora_rank", "kv_lora_rank", "qk_nope_head_dim", "v_head_dim"):
-            setattr(self, name, getattr(self.mla_params, name))
+        self.attn_layer_config = AttentionLayerConfig(
+            layer_idx=layer_idx,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            mla_params=kwargs["mla_params"],
+            sparse_params=kwargs["sparse_params"],
+        )
 
     monkeypatch.setattr(TrtllmAttention, "__init__", initialize_base)
     kwargs = dict(
@@ -241,9 +247,11 @@ def test_nope_mla_geometry_uses_shared_factory(monkeypatch):
     )
     backend = create_attention(**kwargs)
     assert isinstance(backend, GlmKpoolSparseAttention)
-    assert backend.mla_params.qk_rope_head_dim == 0
-    assert backend.mla_params.rope_append is False
-    assert (backend.q_lora_rank, backend.kv_lora_rank, backend.v_head_dim) == (1536, 512, 256)
+    mla = backend.attn_layer_config.mla_params
+    assert mla is not None
+    assert mla.qk_rope_head_dim == 0
+    assert mla.rope_append is False
+    assert (mla.q_lora_rank, mla.kv_lora_rank, mla.v_head_dim) == (1536, 512, 256)
     assert backend.softmax_scale == 256**-0.5
     with pytest.raises(ValueError, match="must equal kv_lora_rank"):
         create_attention(**{**kwargs, "head_dim": 256})
@@ -256,8 +264,13 @@ def test_nope_mla_geometry_uses_shared_factory(monkeypatch):
 @pytest.fixture
 def forward_case():
     backend = object.__new__(GlmKpoolSparseAttention)
-    backend.num_heads = 2
-    backend.head_dim = backend.kv_lora_rank = 4
+    backend.attn_layer_config = AttentionLayerConfig(
+        layer_idx=0,
+        num_heads=2,
+        num_kv_heads=1,
+        head_dim=4,
+        mla_params=MLAParams(kv_lora_rank=4),
+    )
     state = SimpleNamespace(
         latent_pool=torch.arange(64, dtype=torch.bfloat16).view(4, 4, 4),
         block_tables=torch.tensor([[3, 0], [2, 1], [0, 2]]),
@@ -392,7 +405,9 @@ def test_forward_rejects_explicit_latent_source(forward_case, context):
 @pytest.mark.parametrize("is_cuda_graph", [False, True])
 def test_cache_state_uses_prepared_metadata_without_fallback(is_cuda_graph):
     backend = object.__new__(GlmKpoolSparseAttention)
-    backend.layer_idx = 0
+    backend.attn_layer_config = AttentionLayerConfig(
+        layer_idx=0, num_heads=1, num_kv_heads=1, head_dim=512
+    )
     latent = torch.zeros(4, 8, 1, 512, dtype=torch.bfloat16)
     index = torch.zeros(4, 8, 1, 384, dtype=torch.bfloat16)
     tables = torch.tensor([[2, 0], [3, 1]], dtype=torch.long)
@@ -626,7 +641,9 @@ def test_latent_pool_rows_rejects_layouts_without_a_uniform_row_view():
 
 def _planner(fp8: bool, pages: int = 4096, tokens_per_block: int = 32):
     backend = object.__new__(GlmKpoolSparseAttention)
-    backend.sparse_params = GlmKpoolSparseParams()
+    backend.attn_layer_config = AttentionLayerConfig(
+        layer_idx=0, num_heads=1, num_kv_heads=1, head_dim=512, sparse_params=GlmKpoolSparseParams()
+    )
     backend._indexer_fp8 = fp8
     state = SimpleNamespace(
         block_tables=torch.zeros(8, pages, dtype=torch.long), tokens_per_block=tokens_per_block

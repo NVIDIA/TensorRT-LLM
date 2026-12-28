@@ -3,6 +3,8 @@
 """The family MSA backend's NVFP4 index-K reader: pure-decode steps score the NVFP4 pages (eager and under CUDA-graph
 replay) and the native page layout selects as the HPR layout."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -52,7 +54,7 @@ def test_msa_indexer_nvfp4_pure_decode_reads_pages_under_capture() -> None:
         block_size=128,
         topk=16,
     )
-    attention.layer_idx = 3
+    attention.attn_layer_config = SimpleNamespace(layer_idx=3)
     attention.indexer_kv_dtype = "nvfp4"
     scores = torch.empty((heads, tiles, batch * qlen), dtype=torch.float32, device="cuda")
     table = torch.zeros((batch * qlen, 4, 16), dtype=torch.int32, device="cuda")

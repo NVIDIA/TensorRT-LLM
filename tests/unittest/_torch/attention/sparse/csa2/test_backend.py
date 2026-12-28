@@ -3854,7 +3854,7 @@ def test_kv_cache_dtype_selects_persistent_format_independently_of_staging():
             assert attn.native_fp8 is staging
             assert attn.staging_dtype == (torch.float8_e4m3fn if staging else torch.bfloat16)
             assert attn.has_fp8_kv_cache is staging
-            assert attn.kv_cache_dtype == ("fp8" if staging else "auto")
+            assert attn.attn_layer_config.kv_cache_dtype == ("fp8" if staging else "auto")
     # Weight quantization in the same config is preserved for the parent.
     attn = _backend(
         64,
@@ -3957,7 +3957,7 @@ def test_library_backends_keep_bf16_queries_for_fp8_requests(
     attn = _backend(64, compute_backend=implementation, kv_cache_dtype="fp8", fp8_staging=staging)
     assert not attn.native_fp8 and attn.staging_dtype == torch.bfloat16
     assert attn.kv_input_mode == ("packed" if implementation == "prims_ts" else "staged")
-    assert not attn.has_fp8_kv_cache and attn.kv_cache_dtype == "auto"
+    assert not attn.has_fp8_kv_cache and attn.attn_layer_config.kv_cache_dtype == "auto"
     assert attn.swa_cache_format == "swa_fp8"
     with pytest.raises(ValueError, match="FP8 staging requires"):
         _backend(64, compute_backend=implementation, kv_cache_dtype="fp8", fp8_staging=True)
@@ -3985,7 +3985,7 @@ def test_default_staging_follows_the_backend_that_can_serve_it(kv_dtype):
             pytest.importorskip("flashinfer")
         attn = _backend(64, kv_cache_dtype=kv_dtype, **kwargs)
         assert not attn.native_fp8 and attn.staging_dtype == torch.bfloat16
-        assert not attn.has_fp8_kv_cache and attn.kv_cache_dtype == "auto"
+        assert not attn.has_fp8_kv_cache and attn.attn_layer_config.kv_cache_dtype == "auto"
         assert attn.swa_cache_format == persistent
 
 

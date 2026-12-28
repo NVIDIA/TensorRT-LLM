@@ -2478,11 +2478,12 @@ def test_packed_output_inverse_rope_module_and_graph(
         metadata.reset_routing()
         return model(hidden, positions, metadata)
 
-    enabled = model.backend.sparse_params
-    model.backend.sparse_params = replace(enabled, fuse_packed_output_rope=False)
+    attn_layer_config = model.backend.attn_layer_config
+    enabled = attn_layer_config.sparse_params
+    attn_layer_config.sparse_params = replace(enabled, fuse_packed_output_rope=False)
     baseline = run()
     assert projected[-1] is False
-    model.backend.sparse_params = enabled
+    attn_layer_config.sparse_params = enabled
     inverse_calls.clear()
     for _ in range(3):
         actual = run()

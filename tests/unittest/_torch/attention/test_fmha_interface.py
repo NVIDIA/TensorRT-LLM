@@ -31,7 +31,9 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     AttentionInputType,
     CustomAttentionMask,
+    MLAParams,
 )
+from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
 from tensorrt_llm._torch.attention.backends.sparse.params import (
     BlockSparseForwardInputs,
     SparseRuntimeParams,
@@ -280,16 +282,11 @@ def test_mla_forward_clears_fused_qkv_before_fmha_selection(
         lambda *args: sparse_params,
     )
     attn = Mock(spec=TrtllmAttention)
-    attn.sparse_params = None
-    attn.is_mla_enable = True
-    attn.num_heads = 2
-    attn.kv_lora_rank = 8
-    attn.qk_nope_head_dim = 4
-    attn.qk_rope_head_dim = 2
+    mla = MLAParams(kv_lora_rank=8, qk_nope_head_dim=4, qk_rope_head_dim=2)
+    attn.attn_layer_config = AttentionLayerConfig(
+        layer_idx=0, num_heads=2, num_kv_heads=1, head_dim=10, mla_params=mla
+    )
     attn.print_skip_softmax_stat = False
-    attn.kv_scale_orig_quant = None
-    attn.kv_scale_quant_orig = None
-    attn.get_local_layer_idx.return_value = 0
     attn._ensure_rope_table_size = Mock()
     attn._attention_partitions = MethodType(TrtllmAttention._attention_partitions, attn)
     fmha = Mock()
@@ -315,8 +312,8 @@ def test_mla_forward_clears_fused_qkv_before_fmha_selection(
     metadata.max_seq_len = 8
 
     has_kv = input_type == AttentionInputType.context_only and not sparse
-    q_head_dim = (attn.qk_nope_head_dim if has_kv else attn.kv_lora_rank) + attn.qk_rope_head_dim
-    q = torch.empty((1, attn.num_heads * q_head_dim))
+    q_head_dim = (mla.qk_nope_head_dim if has_kv else mla.kv_lora_rank) + mla.qk_rope_head_dim
+    q = torch.empty((1, attn.attn_layer_config.num_heads * q_head_dim))
     k = torch.empty_like(q) if has_kv else None
     v = torch.empty_like(q) if has_kv else None
     forward_args = AttentionForwardArgs(

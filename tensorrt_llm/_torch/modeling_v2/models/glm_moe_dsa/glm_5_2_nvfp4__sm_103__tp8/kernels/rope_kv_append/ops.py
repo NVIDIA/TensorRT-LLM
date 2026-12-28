@@ -118,15 +118,17 @@ def _sm_ok() -> bool:
 def _static_rope_domain(mqa, metadata) -> bool:
     """Module/metadata conditions of the fused rope that do not depend on the call tensors."""
     kvm = metadata.kv_cache_manager
+    attn_layer_config = getattr(mqa, "attn_layer_config", None)
     return bool(
         kvm is not None
-        and getattr(mqa, "is_mla_enable", False)
+        and attn_layer_config is not None
+        and attn_layer_config.is_mla_enable
         and not mqa.uses_fp4_mla_attention
         and getattr(mqa, "has_fp8_kv_cache", False)
         and not getattr(mqa, "has_fp4_kv_cache", False)
-        and mqa.kv_lora_rank == _KV_LORA_RANK
-        and mqa.qk_rope_head_dim == _ROPE_DIM
-        and bool(mqa.rope_append)
+        and attn_layer_config.kv_lora_rank == _KV_LORA_RANK
+        and attn_layer_config.qk_rope_head_dim == _ROPE_DIM
+        and bool(attn_layer_config.rope_append)
         and mqa.num_kv_heads == 1
         and getattr(kvm, "mla_kv_cache_residual_dim", 0) == 0
         and metadata.beam_width == 1
@@ -137,9 +139,9 @@ def _static_rope_domain(mqa, metadata) -> bool:
         and not getattr(metadata, "_helix_spec_tokens_valid", False)
         and metadata.token_major_gen_view() is None
         and not getattr(metadata, "is_ragged_verify", False)
-        and mqa.rotary_cos_sin is not None
-        and mqa.rotary_cos_sin.dtype == torch.float32
-        and mqa.rotary_cos_sin.is_contiguous()
+        and attn_layer_config.rotary_cos_sin is not None
+        and attn_layer_config.rotary_cos_sin.dtype == torch.float32
+        and attn_layer_config.rotary_cos_sin.is_contiguous()
     )
 
 
@@ -264,6 +266,7 @@ def mla_rope_generation(
     """
     kvm = metadata.kv_cache_manager
     mqa._ensure_rope_table_size(metadata.max_seq_len)
+    attn_layer_config = mqa.attn_layer_config
     idx_args: List[Optional[torch.Tensor]] = [None, None, None, None, None]
     idx_tokens = 0
     if indexer_k is not None:
@@ -281,7 +284,7 @@ def mla_rope_generation(
         fused_q,
         q_pe,
         latent_cache,
-        mqa.rotary_cos_sin,
+        attn_layer_config.rotary_cos_sin,
         cu_q_seqlens,
         cu_kv_seqlens,
         fmha_scheduler_counter,
@@ -299,11 +302,11 @@ def mla_rope_generation(
         mqa.num_heads,
         kvm.tokens_per_block,
         metadata.max_seq_len,
-        mqa.quant_mode,
-        mqa.q_scaling,
-        mqa.qk_nope_head_dim,
-        mqa.qk_rope_head_dim,
-        mqa.kv_lora_rank,
+        attn_layer_config.quant_mode,
+        attn_layer_config.q_scaling,
+        attn_layer_config.qk_nope_head_dim,
+        attn_layer_config.qk_rope_head_dim,
+        attn_layer_config.kv_lora_rank,
         *idx_args,
         idx_tokens,
     )

@@ -58,6 +58,7 @@ def mla_rope_generation(
     """rope_kv_append's ``mla_rope_generation`` (same arguments and bytes) with the indexer_layer_front kernel."""
     kvm = metadata.kv_cache_manager
     mqa._ensure_rope_table_size(metadata.max_seq_len)
+    attn_layer_config = mqa.attn_layer_config
     idx_args: List[Optional[torch.Tensor]] = [None, None, None, None, None]
     idx_tokens = 0
     if indexer_k is not None:
@@ -75,7 +76,7 @@ def mla_rope_generation(
         fused_q,
         q_pe,
         latent_cache,
-        mqa.rotary_cos_sin,
+        attn_layer_config.rotary_cos_sin,
         cu_q_seqlens,
         cu_kv_seqlens,
         fmha_scheduler_counter,
@@ -93,11 +94,11 @@ def mla_rope_generation(
         mqa.num_heads,
         kvm.tokens_per_block,
         metadata.max_seq_len,
-        mqa.quant_mode,
-        mqa.q_scaling,
-        mqa.qk_nope_head_dim,
-        mqa.qk_rope_head_dim,
-        mqa.kv_lora_rank,
+        attn_layer_config.quant_mode,
+        attn_layer_config.q_scaling,
+        attn_layer_config.qk_nope_head_dim,
+        attn_layer_config.qk_rope_head_dim,
+        attn_layer_config.kv_lora_rank,
         *idx_args,
         idx_tokens,
         early_trigger,

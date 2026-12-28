@@ -45,12 +45,13 @@ class GroupedDraftAttentionBase(DraftAttentionBase):
         kv_heads = int(backend.num_kv_heads)
         assert heads % kv_heads == 0
         group = heads // kv_heads
-        rope = backend.rope_params
-        assert backend.position_embedding_type == int(PositionEmbeddingType.rope_gpt_neox)
+        attn_layer_config = backend.attn_layer_config
+        rope = attn_layer_config.rope_params
+        assert attn_layer_config.position_embedding_type == int(PositionEmbeddingType.rope_gpt_neox)
         assert rope.scale_type == RotaryScalingType.none and rope.alpha == 1.0
         page = int(manager.tokens_per_block)
-        sm_scale = dim ** (-0.5) / float(backend.q_scaling)
-        kv_scale = float(backend.kv_scale_quant_orig.reshape(-1)[0])
+        sm_scale = dim ** (-0.5) / float(attn_layer_config.q_scaling)
+        kv_scale = float(attn_layer_config.kv_scale_quant_orig.reshape(-1)[0])
         num_seqs = int(metadata.num_seqs)
         qlens = [int(n) for n in metadata.seq_lens[:num_seqs].tolist()]
         cached = [int(c) for c in metadata.kv_cache_params.num_cached_tokens_per_seq[:num_seqs]]

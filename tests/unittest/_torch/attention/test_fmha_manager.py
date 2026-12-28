@@ -36,6 +36,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionInputType,
     PredefinedAttentionMask,
 )
+from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
 from tensorrt_llm._torch.attention.backends.sparse.params import (
     BlockSparseForwardInputs,
     SparseRuntimeParams,
@@ -1389,8 +1390,9 @@ def test_update_quant_config_replaces_manager_with_fresh_cache(
     attn = TrtllmAttention.__new__(TrtllmAttention)
     attn._fmha_libs = None
     attn._use_fmha_libs_env = False
-    attn.is_mla_enable = False
-    attn.skip_correction_threshold = 0.0
+    attn.attn_layer_config = AttentionLayerConfig(
+        layer_idx=0, num_heads=1, num_kv_heads=1, head_dim=4
+    )
     metadata = _make_metadata(num_contexts=0, num_generations=1)
     forward_args = AttentionForwardArgs(attention_input_type=AttentionInputType.generation_only)
     q = torch.empty((1, 4))

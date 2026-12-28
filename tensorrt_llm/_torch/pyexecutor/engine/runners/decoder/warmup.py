@@ -2052,6 +2052,7 @@ class DecoderWarmup:
         from tensorrt_llm._torch.attention.backends.sparse.dsa.throwaway_topk import (
             THROWAWAY_TOPK_ENV,
         )
+        from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 
         config = self.model.model_config.pretrained_config
         layout = kv_cache_manager.layout
@@ -2070,12 +2071,10 @@ class DecoderWarmup:
             # configuration to compile every prefill engine a context pass can request.
             options = next(
                 (
-                    module.backend.sparse_params
+                    backend.attn_layer_config.sparse_params
                     for module in self.model.modules()
-                    if isinstance(
-                        getattr(getattr(module, "backend", None), "sparse_params", None),
-                        CSA2Params,
-                    )
+                    if isinstance(backend := getattr(module, "backend", None), TrtllmAttention)
+                    and isinstance(backend.attn_layer_config.sparse_params, CSA2Params)
                 ),
                 None,
             )

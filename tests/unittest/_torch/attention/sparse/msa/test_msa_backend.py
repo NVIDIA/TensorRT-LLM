@@ -18,6 +18,7 @@ from unittest.mock import Mock, create_autospec, patch
 import pytest
 import torch
 
+from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import (
     MiniMaxM3KVCacheManagerV2,
     MiniMaxM3MsaSparseAttention,
@@ -970,7 +971,12 @@ def test_msa_indexer_enforces_real_fp8_and_bf16_handoff_states() -> None:
     )
     attention = MiniMaxM3MsaSparseAttention.__new__(MiniMaxM3MsaSparseAttention)
     attention.m3_config = config
-    attention.layer_idx = 3
+    attention.attn_layer_config = AttentionLayerConfig(
+        layer_idx=3,
+        num_heads=config.num_q_heads,
+        num_kv_heads=config.num_kv_heads,
+        head_dim=config.head_dim,
+    )
     attention.indexer_kv_dtype = "fp8"
     captured = {}
 
@@ -1649,7 +1655,9 @@ def _phase_libraries():
     from tensorrt_llm._torch.attention.backends.fmha.msa_prefill import MsaPrefillFmha
 
     attention = MiniMaxM3MsaSparseAttention.__new__(MiniMaxM3MsaSparseAttention)
-    attention.layer_idx = 3
+    attention.attn_layer_config = AttentionLayerConfig(
+        layer_idx=3, num_heads=1, num_kv_heads=1, head_dim=128
+    )
     attn_ref = weakref.ref(attention)
     libraries = []
     for cls in (MsaDecodeFmha, MsaPrefillFmha):
@@ -1772,13 +1780,8 @@ def test_the_pair_takes_one_phase_each_and_a_mixed_step_together(
     )
 
     attention, libraries = _phase_libraries()
-    # CombinedFmha's PhasedFmha.__init__ reads the layer's head geometry.
-    attention.is_mla_enable = False
-    attention.kv_lora_rank = None
-    attention.v_head_dim = None
-    attention.head_dim = 128
     with patch.object(fmha_manager, "get_enabled_fmha_lib_classes", return_value=[]):
-        manager = FmhaManager(attention)
+        manager = FmhaManager(attention.attn_layer_config)
     manager.fmha_libs = libraries
 
     q = torch.empty((num_contexts + num_generations, 4))
@@ -1864,10 +1867,9 @@ def _mixed_batch_sparse_gqa_case(*, page_size, head_dim, num_kv_heads, group, to
     head_major = table.permute(1, 0, 2).contiguous().cuda()
 
     attention = MiniMaxM3MsaSparseAttention.__new__(MiniMaxM3MsaSparseAttention)
-    attention.layer_idx = 0
-    attention.head_dim = head_dim
-    attention.num_heads = num_heads
-    attention.q_scaling = 1.0
+    attention.attn_layer_config = AttentionLayerConfig(
+        layer_idx=0, num_heads=num_heads, num_kv_heads=num_kv_heads, head_dim=head_dim
+    )
 
     fields = dict(
         kv_cache_manager=SimpleNamespace(

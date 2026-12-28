@@ -82,7 +82,7 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
         )
         self._uses_nvfp4_compress = source_quant_mode.has_fp4_kv_cache()
         if self._uses_nvfp4_compress:
-            self.quant_mode = int(
+            self.attn_layer_config.quant_mode = int(
                 (source_quant_mode & ~QuantMode.NVFP4_KV_CACHE) | QuantMode.FP8_KV_CACHE
             )
             self.has_fp4_kv_cache = False
@@ -93,7 +93,7 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
             )
         else:
             self._nvfp4_global_scale = 1.0
-            self._nvfp4_compress_scale_quant_orig = self.kv_scale_quant_orig
+            self._nvfp4_compress_scale_quant_orig = self.attn_layer_config.kv_scale_quant_orig
 
     def update_quant_config(self, new_quant_config: Optional[QuantConfig]):
         super().update_quant_config(new_quant_config)
@@ -131,8 +131,6 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
         assert sparse_params is not None, (
             "sparse_params is required for DeepseekV4TrtllmAttention and cannot be None"
         )
-        kv_cache_dtype = kwargs.get("kv_cache_dtype", "auto")
-        self.use_fp8_ds_mla = kv_cache_dtype == "fp8_ds_mla"
         assert mla_params is not None, "DeepSeek-V4 attention requires MLA parameters"
         mla_params = replace(
             mla_params,
@@ -197,7 +195,7 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
                 rotate_activation=False,
                 nvfp4_global_scale=self._nvfp4_global_scale,
             )
-            if self.use_fp8_ds_mla:
+            if self.attn_layer_config.use_fp8_ds_mla:
                 self.compressor.enable_footer_scale_cache()
 
     def _prepare_sparse_forward_args(
@@ -287,7 +285,7 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
             self.compress_ratio,
             DeepseekV4AttentionType.SWA,
             has_fp8_kv_cache,
-            use_fp8_ds_mla=self.use_fp8_ds_mla,
+            use_fp8_ds_mla=self.attn_layer_config.use_fp8_ds_mla,
         )
 
         # Select token range based on phase
@@ -374,6 +372,7 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
         # the tile-counter reset and bmm scale derivation the MLA RoPE kernels used to
         # do two launches earlier. Generation only -- context uses the attention
         # workspace.
+        attn_layer_config = self.attn_layer_config
         sched_kwargs = {}
         if (
             attention_input_type == AttentionInputType.generation_only
@@ -395,13 +394,18 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
                 quant_scale_o=(
                     forward_args.out_scale
                     if forward_args.out_scale is not None
-                    else self._unit_scale(self.kv_scale_quant_orig)
+                    else self._unit_scale(attn_layer_config.kv_scale_quant_orig)
                 ),
-                dequant_scale_q=self.kv_scale_quant_orig,
-                dequant_scale_kv=self.kv_scale_quant_orig,
+                dequant_scale_q=attn_layer_config.kv_scale_quant_orig,
+                dequant_scale_kv=attn_layer_config.kv_scale_quant_orig,
                 host_bmm1_scale=1.0
                 / (
-                    self.q_scaling * math.sqrt(float(self.qk_nope_head_dim + self.qk_rope_head_dim))
+                    attn_layer_config.q_scaling
+                    * math.sqrt(
+                        float(
+                            attn_layer_config.qk_nope_head_dim + attn_layer_config.qk_rope_head_dim
+                        )
+                    )
                 ),
             )
 
@@ -425,12 +429,12 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
             compress_ratio=self.compress_ratio,
             num_compressed_indices=metadata.max_compressed_indices[self.compress_ratio],
             **sched_kwargs,
-            split_extra=self.use_fp8_ds_mla,
+            split_extra=self.attn_layer_config.use_fp8_ds_mla,
             mask_invalid_pages=sparse_state is not None,
             **sparse_index_kwargs,
         )
 
-        if self.use_fp8_ds_mla:
+        if self.attn_layer_config.use_fp8_ds_mla:
             return result
         global_indices: torch.Tensor = result
 

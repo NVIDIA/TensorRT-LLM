@@ -62,8 +62,6 @@ class Glm52DSAAttention(TrtllmAttention):
             sparse_params = sparse_attention_config.to_sparse_params(layer_idx=layer_idx)
         if sparse_params is None:
             raise ValueError("sparse_params is required for DSATrtllmAttention and cannot be None")
-        kv_cache_dtype = kwargs.get("kv_cache_dtype", "auto")
-        self.use_fp8_ds_mla = kv_cache_dtype == "fp8_ds_mla"
         TrtllmAttention.__init__(
             self,
             layer_idx,
@@ -249,7 +247,9 @@ class Glm52DSAAttention(TrtllmAttention):
             num_seqs = metadata.num_contexts
             max_seq_len = metadata.max_ctx_seq_len
             block_offsets = metadata.kv_cache_block_offsets
-        assert self.is_mla_enable and self.mla_params is not None
+        attn_layer_config = self.attn_layer_config
+        mla_params = attn_layer_config.mla_params
+        assert mla_params is not None
         assert metadata.kv_cache_manager is not None
 
         beam_width = 1
@@ -261,11 +261,11 @@ class Glm52DSAAttention(TrtllmAttention):
             cached_token_indptr,
             kv_indptr,
             max_seq_len,
-            self.rotary_cos_sin,
+            attn_layer_config.rotary_cos_sin,
             self.num_heads,
-            self.mla_params.qk_nope_head_dim,
-            self.mla_params.qk_rope_head_dim,
-            self.mla_params.kv_lora_rank,
+            mla_params.qk_nope_head_dim,
+            mla_params.qk_rope_head_dim,
+            mla_params.kv_lora_rank,
             block_offsets,
             metadata.kv_cache_manager.kv_cache_pool_pointers,
             metadata.kv_cache_manager.kv_cache_pool_mapping,
@@ -275,5 +275,5 @@ class Glm52DSAAttention(TrtllmAttention):
             metadata.kv_cache_manager.tokens_per_block,
             metadata.kv_cache_manager.max_seq_len,
             beam_width,
-            self.quant_mode,
+            attn_layer_config.quant_mode,
         )

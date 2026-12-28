@@ -1301,7 +1301,9 @@ class Glm52MLA(nn.Module):
             # The CuTe epilogue applies no scale, so both writers of the FP8 Q
             # buffer must agree on unit scale (the PyTorch backend never sets
             # another value; checked once here, at construction time).
-            scale = getattr(self.mqa, "kv_scale_orig_quant", None)
+            attn_layer_config = getattr(self.mqa, "attn_layer_config", None)
+            assert attn_layer_config is not None
+            scale = attn_layer_config.kv_scale_orig_quant
             ok = isinstance(scale, torch.Tensor) and bool(torch.all(scale == 1.0).item())
         if ok:
             # The attention op takes Q only for num_tokens / dtype on the fused
@@ -1445,7 +1447,9 @@ class Glm52MLA(nn.Module):
             # fused FP8-Q path only (both None otherwise): the C++ op skips
             # invokeMLAContextFp8Quantize when both are set.
             quant_q_buffer=fused_q_fp8,
-            quant_scale_qkv=self.mqa.kv_scale_orig_quant if fused_q_fp8 is not None else None,
+            quant_scale_qkv=self.mqa.attn_layer_config.kv_scale_orig_quant
+            if fused_q_fp8 is not None
+            else None,
             **kwargs,
         )
         fused_q = None

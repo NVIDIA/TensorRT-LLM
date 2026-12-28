@@ -1133,7 +1133,7 @@ class DecodeTarget:
         seq_len_q = num_tokens // attn_metadata.num_seqs
         head_dim = mla.kv_lora_rank + mla.qk_rope_head_dim
         mqa._ensure_rope_table_size(attn_metadata.max_seq_len)
-        cos_sin = mqa.rotary_cos_sin
+        cos_sin = mqa.attn_layer_config.rotary_cos_sin
         kv_lens = attn_metadata.kv_lens_cuda_runtime
         local_layer = mqa.get_local_layer_idx(attn_metadata)
         # Asked per step: the executor re-creates the cache manager after its memory profiling.

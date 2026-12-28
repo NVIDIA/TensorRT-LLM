@@ -318,8 +318,7 @@ def test_flash_mla_rejects_token_major_generation_before_dispatch(metadata_valid
     metadata._flash_mla_metadata_valid = metadata_valid
     metadata.token_major_gen_view = Mock(return_value=object())
     attention = SimpleNamespace(
-        sparse_params=None,
-        is_mla_enable=False,
+        attn_layer_config=SimpleNamespace(sparse_params=None, is_mla_enable=False),
         create_output=Mock(side_effect=_StopBeforeDispatch),
     )
     metadata.use_paged_context_fmha = False
@@ -345,8 +344,7 @@ def test_uniform_flash_mla_and_ragged_native_pass_the_guard(
     metadata.token_major_gen_view = Mock(return_value=object() if token_major else None)
     metadata.use_paged_context_fmha = False
     attention = SimpleNamespace(
-        sparse_params=None,
-        is_mla_enable=False,
+        attn_layer_config=SimpleNamespace(sparse_params=None, is_mla_enable=False),
         create_output=Mock(side_effect=_StopBeforeDispatch),
     )
     with pytest.raises(_StopBeforeDispatch):

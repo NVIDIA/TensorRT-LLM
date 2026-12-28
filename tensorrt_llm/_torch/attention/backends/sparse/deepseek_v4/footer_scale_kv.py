@@ -253,7 +253,8 @@ def apply_rope_and_append_swa(
     num_tokens = end_idx - start_idx
     if num_tokens == 0:
         return
-    if attn.mla_params is None:
+    mla_params = attn.attn_layer_config.mla_params
+    if mla_params is None:
         raise ValueError("Footer-scale MLA cache requires MLA parameters")
 
     positions = metadata.token_positions_cuda[start_idx:end_idx]
@@ -262,7 +263,7 @@ def apply_rope_and_append_swa(
             "Expected one cached token position per footer-scale append, got "
             f"{positions.numel()} positions for {num_tokens=}"
         )
-    head_dim = attn.mla_params.kv_lora_rank + attn.mla_params.qk_rope_head_dim
+    head_dim = mla_params.kv_lora_rank + mla_params.qk_rope_head_dim
     q_view = q.view(num_tokens, attn.num_heads, head_dim)
     if apply_rope:
         torch.ops.trtllm.mla_rope_inplace(
@@ -270,8 +271,8 @@ def apply_rope_and_append_swa(
             positions,
             rotary_cos_sin,
             attn.num_heads,
-            attn.mla_params.kv_lora_rank,
-            attn.mla_params.qk_rope_head_dim,
+            mla_params.kv_lora_rank,
+            mla_params.qk_rope_head_dim,
             False,
             is_neox,
         )
@@ -281,8 +282,8 @@ def apply_rope_and_append_swa(
                 positions,
                 rotary_cos_sin,
                 1,
-                attn.mla_params.kv_lora_rank,
-                attn.mla_params.qk_rope_head_dim,
+                mla_params.kv_lora_rank,
+                mla_params.qk_rope_head_dim,
                 False,
                 is_neox,
             )

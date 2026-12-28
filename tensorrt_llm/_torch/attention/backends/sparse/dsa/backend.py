@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import math
 import os
-from typing import TYPE_CHECKING, Any, Optional, Protocol, Tuple
+from typing import TYPE_CHECKING, Any, Optional, Protocol, Tuple, cast
 
 import torch
 
@@ -99,6 +99,10 @@ class DSATrtllmAttention(TrtllmAttention):
 
     Metadata = DSAtrtllmAttentionMetadata
 
+    @property
+    def sparse_params(self) -> DSAParams:
+        return cast(DSAParams, self.attn_layer_config.sparse_params)
+
     def __init__(
         self,
         layer_idx: int,
@@ -127,8 +131,6 @@ class DSATrtllmAttention(TrtllmAttention):
             sparse_params = sparse_attention_config.to_sparse_params(layer_idx=layer_idx)
         if sparse_params is None:
             raise ValueError("sparse_params is required for DSATrtllmAttention and cannot be None")
-        kv_cache_dtype = kwargs.get("kv_cache_dtype", "auto")
-        self.use_fp8_ds_mla = kv_cache_dtype == "fp8_ds_mla"
         TrtllmAttention.__init__(
             self,
             layer_idx,
@@ -151,8 +153,8 @@ class DSATrtllmAttention(TrtllmAttention):
         # scale contains an extra factor of six that would otherwise saturate Q.
         # The cache ops apply it to the residual layout only: the records of the
         # fp8rope layout keep real-valued block scales and E4M3 RoPE.
-        self._nvfp4_mla_kv_scale_quant_orig = self.kv_scale_quant_orig
-        self._nvfp4_mla_kv_scale_orig_quant = self.kv_scale_orig_quant
+        self._nvfp4_mla_kv_scale_quant_orig = self.attn_layer_config.kv_scale_quant_orig
+        self._nvfp4_mla_kv_scale_orig_quant = self.attn_layer_config.kv_scale_orig_quant
         if quant_config is not None and quant_config.layer_quant_mode.has_fp4_kv_cache():
             kv_cache_amax = _get_nvfp4_mla_kv_cache_amax()
             dequant_scale = kv_cache_amax / (_NVFP4_MAX_BLOCK_SCALE * _NVFP4_MAX_VALUE)
@@ -750,7 +752,9 @@ class DSATrtllmAttention(TrtllmAttention):
             num_seqs = metadata.num_contexts
             max_seq_len = metadata.max_ctx_seq_len
             block_offsets = metadata.kv_cache_block_offsets
-        assert self.is_mla_enable and self.mla_params is not None
+        attn_layer_config = self.attn_layer_config
+        mla_params = attn_layer_config.mla_params
+        assert mla_params is not None
         assert metadata.kv_cache_manager is not None
 
         beam_width = 1
@@ -762,11 +766,11 @@ class DSATrtllmAttention(TrtllmAttention):
             cached_token_indptr,
             kv_indptr,
             max_seq_len,
-            self.rotary_cos_sin,
+            attn_layer_config.rotary_cos_sin,
             self.num_heads,
-            self.mla_params.qk_nope_head_dim,
-            self.mla_params.qk_rope_head_dim,
-            self.mla_params.kv_lora_rank,
+            mla_params.qk_nope_head_dim,
+            mla_params.qk_rope_head_dim,
+            mla_params.kv_lora_rank,
             block_offsets,
             metadata.kv_cache_manager.kv_cache_pool_pointers,
             metadata.kv_cache_manager.kv_cache_pool_mapping,
@@ -778,5 +782,5 @@ class DSATrtllmAttention(TrtllmAttention):
             metadata.kv_cache_manager.tokens_per_block,
             metadata.kv_cache_manager.max_seq_len,
             beam_width,
-            self.quant_mode,
+            attn_layer_config.quant_mode,
         )

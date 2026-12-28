@@ -88,7 +88,7 @@ def test_trtllm_op_quant_mode_carries_fp8_kv_cache_bit():
     # cache element, so it must agree with the pool the model config produces.
     module = _cross_attention(_FP8_KV)
     assert isinstance(module.attn, TrtllmAttention)
-    assert QuantMode(module.attn.quant_mode).has_fp8_kv_cache()
+    assert QuantMode(module.attn.attn_layer_config.quant_mode).has_fp8_kv_cache()
 
 
 def test_deferred_weight_creation_updates_backend():
@@ -96,11 +96,11 @@ def test_deferred_weight_creation_updates_backend():
     module.create_weights()
     assert isinstance(module.attn, TrtllmAttention)
     assert module.attn.has_fp8_kv_cache
-    assert QuantMode(module.attn.quant_mode).has_fp8_kv_cache()
+    assert QuantMode(module.attn.attn_layer_config.quant_mode).has_fp8_kv_cache()
 
 
 def test_unquantized_cache_leaves_backend_unquantized():
     module = _cross_attention(QuantConfig())
     assert isinstance(module.attn, TrtllmAttention)
     assert not module.attn.has_fp8_kv_cache
-    assert not QuantMode(module.attn.quant_mode).has_fp8_kv_cache()
+    assert not QuantMode(module.attn.attn_layer_config.quant_mode).has_fp8_kv_cache()

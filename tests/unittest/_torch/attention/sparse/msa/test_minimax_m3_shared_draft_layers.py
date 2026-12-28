@@ -25,6 +25,7 @@ import torch
 
 from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen import TrtllmGenFmha
 from tensorrt_llm._torch.attention.backends.fmha.utils import get_kv_page_offset
+from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import (
     cache_manager as m3_cache_manager,
 )
@@ -156,7 +157,9 @@ def test_nvfp4_shared_draft_constructs_and_converts_heterogeneous_page_tables(
         # FMHA must use the view's extent and K/V displacement rather than
         # rejecting the view or delegating to its differently rooted owner.
         attn = TrtllmAttention.__new__(TrtllmAttention)
-        attn.local_layer_idx = 4
+        attn.attn_layer_config = AttentionLayerConfig(
+            layer_idx=4, local_layer_idx=4, num_heads=1, num_kv_heads=1, head_dim=128
+        )
         fmha = TrtllmGenFmha.__new__(TrtllmGenFmha)
         fmha._attn_ref = lambda: attn
         metadata = TrtllmAttentionMetadata(
