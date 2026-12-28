@@ -181,6 +181,7 @@ def test_release_accept_workspace_clears_fields_and_runs_barriers():
 def test_kimi_k3_identity_rope_clear_releases_superseded_and_active(monkeypatch):
     import ast
     from pathlib import Path
+    from typing import Any
 
     mla_path = (
         Path(modeling.__file__).resolve().parents[1]
@@ -190,7 +191,7 @@ def test_kimi_k3_identity_rope_clear_releases_superseded_and_active(monkeypatch)
         / "mla.py"
     )
     tree = ast.parse(mla_path.read_text())
-    ns = {
+    ns: dict[str, Any] = {
         "Dict": dict,
         "List": list,
         "torch": torch,
