@@ -95,6 +95,7 @@ def run_deepgemm_mega_moe(
     (weight, scale) pairs, and a BF16 output. All ranks participate even if
     their local output has zero rows. Warmup can omit inputs to launch on a
     workspace it has already filled with masked routes.
+    A dispatch_options value of None omits the keyword for older DeepGEMM builds.
     """
     rows = output.shape[0]
     if inputs is not None and rows:

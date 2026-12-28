@@ -1,8 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-from datetime import timedelta
+from contextlib import contextmanager
+from functools import partial
 from types import ModuleType
+from typing import Iterator
 
 import pytest
 import torch
@@ -10,54 +12,45 @@ import torch.distributed as dist
 from mpi4py import MPI
 from mpi4py.futures import MPIPoolExecutor
 
+from tensorrt_llm._torch.distributed.initialization import ensure_deepgemm_torch_distributed
 from tensorrt_llm._torch.moe.core.mega_moe.deepgemm import run_deepgemm_mega_moe
-from tensorrt_llm._torch.moe.fused_moe.mega_moe.mega_moe_deepgemm import _get_dispatch_options
 from tensorrt_llm._torch.moe.fused_moe.quantization import _import_deep_gemm
 from tensorrt_llm._utils import get_sm_version, local_mpi_rank, mpi_rank, mpi_world_size
 
 
-def _check_dispatch(benchmark: bool = False) -> None:
+@contextmanager
+def _check_all_ranks() -> Iterator[None]:
+    """Propagate a local failure before any peer enters the next collective."""
+    error = None
+    try:
+        yield
+    except Exception as exc:
+        error = repr(exc)
+    errors = MPI.COMM_WORLD.allgather(error)
+    assert not any(errors), errors
+
+
+def _check_dispatch() -> None:
     dg = _import_deep_gemm()
-    assert hasattr(dg, "MegaMoEDispatchOptions")
     rank, world_size = mpi_rank(), mpi_world_size()
     torch.cuda.set_device(local_mpi_rank())
-    assert world_size >= 2
     torch.manual_seed(rank)
 
-    timeout = timedelta(seconds=60)
-    store = dist.TCPStore("127.0.0.1", 0, world_size, True, timeout, False) if rank == 0 else None
-    port = MPI.COMM_WORLD.bcast(store.port if store is not None else None)
-    if store is None:
-        store = dist.TCPStore("127.0.0.1", port, world_size, False, timeout)
-    dist.init_process_group("nccl", store=store, rank=rank, world_size=world_size, timeout=timeout)
-    old_pdl = dg.get_pdl()
-    old_sms = dg.get_num_sms()
+    ensure_deepgemm_torch_distributed()
+    old_pdl, old_sms = dg.get_pdl(), dg.get_num_sms()
     old_timeout = dg.get_barrier_timeout_seconds()
     try:
         dg.set_barrier_timeout_seconds(120)
-        if not benchmark:
-            _check_rollout(dg)
         dg.set_pdl(True)
-        _compare_outputs(dg, rank, world_size, benchmark, ragged=True)
-        if not benchmark:
-            # Leave enough SMs for two grids to run concurrently.
-            dg.set_num_sms(32)
-            _compare_outputs(dg, rank, world_size, benchmark, ragged=False)
+        _compare_outputs(dg, rank, world_size, ragged=True)
+        dg.set_num_sms(32)
+        _compare_outputs(dg, rank, world_size, ragged=False)
         assert dg.get_barrier_timeout_seconds() == 120
     finally:
         dg.set_num_sms(old_sms)
         dg.set_pdl(old_pdl)
         dg.set_barrier_timeout_seconds(old_timeout)
         dist.destroy_process_group()
-
-
-def _check_rollout(dg) -> None:
-    with pytest.MonkeyPatch.context() as patch:
-        patch.delenv("TRTLLM_DEEPGEMM_MOE_DISPATCH_OPT", raising=False)
-        assert _get_dispatch_options(dg) is None
-        patch.setenv("TRTLLM_DEEPGEMM_MOE_DISPATCH_OPT", "1")
-        assert _get_dispatch_options(ModuleType("legacy_deep_gemm")) is None
-        assert _get_dispatch_options(dg) == dg.MegaMoEDispatchOptions(zero_skip=True)
 
 
 def _check_graph(graph: torch.cuda.CUDAGraph, pdl: bool, zero_skip: bool) -> None:
@@ -70,34 +63,29 @@ def _check_graph(graph: torch.cuda.CUDAGraph, pdl: bool, zero_skip: bool) -> Non
     for node in nodes:
         err, params = cu.cuGraphKernelNodeGetParams(node)
         assert err == cu.CUresult.CUDA_SUCCESS
-        if int(params.func):
-            err, name = cu.cuFuncGetName(params.func)
-        else:
-            err, name = cu.cuKernelGetName(params.kern)
+        err, name = (
+            cu.cuFuncGetName(params.func) if int(params.func) else cu.cuKernelGetName(params.kern)
+        )
         assert err == cu.CUresult.CUDA_SUCCESS
         # The Itanium ABI encodes kZeroSkip as Lb0E or Lb1E right after the weight type.
         assert "sm100_fp8_fp4_mega_moe_impl" in str(name)
         assert f"float_e2m1_unpacksmem_tELb{int(zero_skip)}E" in str(name), name
 
-    if not hasattr(cu, "CUgraphEdgeData"):
-        return
-    err, _, _, _, count = cu.cuGraphGetEdges(handle, 0)
+    err, _, _, edges, count = cu.cuGraphGetEdges(handle, 1)
     assert err == cu.CUresult.CUDA_SUCCESS and count == 1
-    err, _, _, edges, _ = cu.cuGraphGetEdges(handle, count)
-    assert err == cu.CUresult.CUDA_SUCCESS
     programmatic = cu.CUgraphDependencyType.CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC
     assert (edges[0].type == programmatic) == pdl
 
 
-def _compare_outputs(dg, rank: int, world_size: int, benchmark: bool, *, ragged: bool) -> None:
+def _compare_outputs(dg: ModuleType, rank: int, world_size: int, *, ragged: bool) -> None:
     assert dist.group.WORLD is not None
     hidden, intermediate, top_k, experts_per_rank = 512, 256, 2, 4
-    tokens = (17 if benchmark else 65) if not ragged or rank % 2 == 0 else 0
+    tokens = 65 if not ragged or rank % 2 == 0 else 0
     buffer = dg.get_symm_buffer_for_mega_moe(
         dist.group.WORLD, world_size * experts_per_rank, 128, top_k, hidden, intermediate
     )
 
-    def weights(n: int, k: int):
+    def weights(n: int, k: int) -> tuple[torch.Tensor, torch.Tensor]:
         packed = torch.randint(
             -128, 128, (experts_per_rank, n, k // 2), device="cuda", dtype=torch.int8
         )
@@ -116,27 +104,23 @@ def _compare_outputs(dg, rank: int, world_size: int, benchmark: bool, *, ragged:
     alternate = routes.flip(0).repeat(tokens, 1)
     alternate[::2, 1] = -1
     buffer.topk_weights[:tokens].fill_(0.5)
-    y = torch.empty_like(x)
-    bits = y.view(torch.int16)
-    first_output = torch.empty_like(y)
-    first_bits = first_output.view(torch.int16)
+    y, first_output = torch.empty_like(x), torch.empty_like(x)
+    bits, first_bits = y.view(torch.int16), first_output.view(torch.int16)
     enabled = dg.MegaMoEDispatchOptions(zero_skip=True)
 
-    def launch(output, dispatch_options) -> None:
-        run_deepgemm_mega_moe(
-            None,
-            output,
-            workspace=buffer,
-            fc1=l1,
-            fc2=l2,
-            activation="swiglu",
-            activation_clamp=None,
-            fast_math=True,
-            situ_beta=None,
-            situ_linear_beta=None,
-            deep_gemm=dg,
-            dispatch_options=dispatch_options,
-        )
+    launch = partial(
+        run_deepgemm_mega_moe,
+        None,
+        workspace=buffer,
+        fc1=l1,
+        fc2=l2,
+        activation="swiglu",
+        activation_clamp=None,
+        fast_math=True,
+        situ_beta=None,
+        situ_linear_beta=None,
+        deep_gemm=dg,
+    )
 
     def stage(index: int) -> None:
         if tokens:
@@ -150,9 +134,10 @@ def _compare_outputs(dg, rank: int, world_size: int, benchmark: bool, *, ragged:
         dg.fp8_fp4_mega_moe(y, l1, l2, buffer)
         references.append(bits.clone())
     torch.cuda.synchronize()
-    assert not tokens or not torch.equal(*references)
+    with _check_all_ranks():
+        assert not tokens or not torch.equal(*references)
 
-    # Zero-skip must inherit the global PDL policy and interoperate with an unpatched peer.
+    # Check global PDL settings and a peer using standard dispatch.
     cases = (
         [(True, None), (True, enabled)]
         if ragged
@@ -161,67 +146,51 @@ def _compare_outputs(dg, rank: int, world_size: int, benchmark: bool, *, ragged:
     for pdl, dispatch_options in cases:
         dg.set_pdl(pdl)
         stage(0)
-        launch(y, dispatch_options)
-        assert torch.equal(bits, references[0]), dispatch_options
+        launch(y, dispatch_options=dispatch_options)
+        with _check_all_ranks():
+            assert torch.equal(bits, references[0]), dispatch_options
         graph = torch.cuda.CUDAGraph(keep_graph=True)
         with torch.cuda.graph(graph):
-            launch(first_output, dispatch_options)
-            launch(y, dispatch_options)
-        _check_graph(graph, pdl, zero_skip=dispatch_options is not None)
+            launch(first_output, dispatch_options=dispatch_options)
+            launch(y, dispatch_options=dispatch_options)
+        with _check_all_ranks():
+            _check_graph(graph, pdl, zero_skip=dispatch_options is not None)
         for replay in range(16):
             index = replay % 2
             stage(index)
             graph.replay()
-            assert torch.equal(first_bits, references[index]), (dispatch_options, replay)
-            assert torch.equal(bits, references[index]), (dispatch_options, replay)
-        if benchmark:
-            dist.barrier()
-            start = torch.cuda.Event(enable_timing=True)
-            end = torch.cuda.Event(enable_timing=True)
-            start.record()
-            replay_count = 100
-            for _ in range(replay_count):
-                graph.replay()
-            end.record()
-            end.synchronize()
-            latency_us = start.elapsed_time(end) * 1000 / (2 * replay_count)
-            latency = torch.tensor(latency_us, device="cuda")
-            dist.all_reduce(latency, op=dist.ReduceOp.MAX)
-            if rank == 0:
-                print(
-                    f"EP{world_size} {dispatch_options}: {latency.item():.2f} us/launch", flush=True
-                )
+            with _check_all_ranks():
+                assert torch.equal(first_bits, references[index]), (dispatch_options, replay)
+                assert torch.equal(bits, references[index]), (dispatch_options, replay)
     if not ragged:
         stats = torch.zeros(experts_per_rank, dtype=torch.int32, device="cuda")
         middle = torch.empty_like(y)
-
-        def counted_launch(output):
-            dg.fp8_fp4_mega_moe(
-                output,
-                l1,
-                l2,
-                buffer,
-                cumulative_local_expert_recv_stats=stats,
-                dispatch_options=enabled,
-            )
 
         # Keep a direct PDL edge, then replace inputs and routes inside the same graph.
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             stage(0)
-            counted_launch(first_output)
-            counted_launch(middle)
-            stage(1)
-            counted_launch(y)
+            for output in (first_output, middle, y):
+                if output is y:
+                    stage(1)
+                dg.fp8_fp4_mega_moe(
+                    output,
+                    l1,
+                    l2,
+                    buffer,
+                    cumulative_local_expert_recv_stats=stats,
+                    dispatch_options=enabled,
+                )
         # Two full routes per row, except for the masked local routes on the last launch.
         expected = torch.zeros_like(stats)
         expected[0] = 5 * tokens + tokens // 2
         for replay in range(16):
             graph.replay()
-            assert torch.equal(first_bits, references[0])
-            assert torch.equal(middle.view(torch.int16), references[0])
-            assert torch.equal(bits, references[1])
-            assert torch.equal(stats, expected * (replay + 1))
+            with _check_all_ranks():
+                assert torch.equal(first_bits, references[0])
+                assert torch.equal(middle.view(torch.int16), references[0])
+                assert torch.equal(bits, references[1])
+                assert torch.equal(stats, expected * (replay + 1))
 
     torch.cuda.synchronize()
     buffer.destroy()

@@ -301,8 +301,8 @@ def _enable_dspark_draft_moe(experts: nn.Module) -> None:
         backend.unfinalized_output_opt_in = True
         backend.sm103_draft_moe = True
         backend.cute_fc2_rows = _MOE_CUTE_FC2_ROWS
-    elif isinstance(backend, MegaMoEDeepGemm) and backend.ep_size == 8:
-        backend.enable_gb300_dispatch_by_default()
+    elif isinstance(backend, MegaMoEDeepGemm):
+        backend.enable_dspark_draft_zero_skip()
 
 
 class DSv41DSparkBlock(DSv4DSparkBlock, DeepseekV41DecoderLayer):

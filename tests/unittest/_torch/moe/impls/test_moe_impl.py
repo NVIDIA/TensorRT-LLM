@@ -4332,6 +4332,7 @@ def test_megamoe_deepgemm_primes_reachable_tiles_before_staging(
     monkeypatch.setattr(mega_moe_deepgemm_module, "_MEGA_MOE_PRIMED_TILES", set())
     moe = MegaMoEDeepGemm.__new__(MegaMoEDeepGemm)
     torch.nn.Module.__init__(moe)
+    moe._dispatch_options = None
     moe.max_num_tokens = 8
     moe.hidden_size = 4
     moe.intermediate_size = 6
@@ -4419,9 +4420,33 @@ def test_megamoe_deepgemm_primes_reachable_tiles_before_staging(
 
 
 @pytest.mark.cpu_only
+def test_megamoe_zero_skip_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    backend = mega_moe_deepgemm_module
+    dg = SimpleNamespace(MegaMoEDispatchOptions=collections.namedtuple("Options", ["zero_skip"]))
+    monkeypatch.setattr(backend, "_import_deep_gemm", lambda: dg)
+    monkeypatch.setattr(backend, "_register_timeout_proxy", lambda _: None)
+    monkeypatch.setattr(MegaMoEDeepGemm, "_resolve_ep_pg", lambda self: None)
+    monkeypatch.setenv(backend._ZERO_SKIP_ENV, "true")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 0))
+    assert backend._get_dispatch_options(dg) is None
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 3))
+    layer = MegaMoEDeepGemm(
+        routing_method=RenormalizeMoeRoutingMethod(top_k=2),
+        num_experts=8,
+        hidden_size=512,
+        intermediate_size=512,
+        model_config=ModelConfig(skip_create_weights_in_init=True),
+    )
+    assert layer._dispatch_options.zero_skip
+    monkeypatch.setenv(backend._ZERO_SKIP_ENV, "invalid")
+    with pytest.raises(ValueError, match=backend._ZERO_SKIP_ENV):
+        backend._get_dispatch_options(dg)
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("override", [None, "0"])
 def test_megamoe_deepgemm_primes_each_geometry_once_per_process(monkeypatch, override):
-    """Layers that share a geometry reuse the tiles the first of them compiled."""
+    """Prime each geometry once per model policy, even when a rank disables zero-skip."""
     monkeypatch.setattr(mega_moe_deepgemm_module, "_MEGA_MOE_PRIMED_TILES", set())
     monkeypatch.setattr(
         AutoTuner,
@@ -4437,6 +4462,7 @@ def test_megamoe_deepgemm_primes_each_geometry_once_per_process(monkeypatch, ove
     def make_layer(hidden_size):
         moe = MegaMoEDeepGemm.__new__(MegaMoEDeepGemm)
         torch.nn.Module.__init__(moe)
+        moe._dispatch_options = None
         moe.max_num_tokens = 3
         moe.hidden_size = hidden_size
         moe.intermediate_size = 6
@@ -4464,12 +4490,10 @@ def test_megamoe_deepgemm_primes_each_geometry_once_per_process(monkeypatch, ove
         )
         return moe
 
-    # A legacy module must see the old signature even when the user opted in.
-    monkeypatch.setenv("TRTLLM_DEEPGEMM_MOE_DISPATCH_OPT", "1")
-    resolve = mega_moe_deepgemm_module._get_dispatch_options
+    backend = mega_moe_deepgemm_module
+    monkeypatch.setenv(backend._ZERO_SKIP_ENV, "1")
     first, same_geometry, other_geometry = make_layer(4), make_layer(4), make_layer(8)
-    first._dispatch_options = resolve(first._dg)
-    assert first._dispatch_options is None
+    first._dispatch_options = backend._get_dispatch_options(first._dg)
     for layer in (first, same_geometry, other_geometry):
         layer._prime_kernels()
 
@@ -4484,38 +4508,27 @@ def test_megamoe_deepgemm_primes_each_geometry_once_per_process(monkeypatch, ove
 
     # A same-geometry draft must warm up even on a rank that disables zero-skip.
     draft = make_layer(4)
-    draft._dg.MegaMoEDispatchOptions = collections.namedtuple(
-        "MegaMoEDispatchOptions", ["zero_skip"]
-    )
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 0))
-    assert resolve(draft._dg) is None
+    draft._dg.MegaMoEDispatchOptions = collections.namedtuple("Options", ["zero_skip"])
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 3))
     from tensorrt_llm._torch.models.modeling_dspark_v41 import _enable_dspark_draft_moe
 
-    monkeypatch.delenv("TRTLLM_DEEPGEMM_MOE_DISPATCH_OPT")
+    monkeypatch.delenv(backend._ZERO_SKIP_ENV)
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda: "NVIDIA B300")
     _enable_dspark_draft_moe(draft)
     assert draft._dispatch_options is None
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda: "NVIDIA GB300")
-    assert resolve(draft._dg) is None
+    assert backend._get_dispatch_options(draft._dg) is None
     draft.ep_size = 4
     _enable_dspark_draft_moe(draft)
     assert draft._dispatch_options is None
     draft.ep_size = 8
-    if override is not None:
-        monkeypatch.setenv("TRTLLM_DEEPGEMM_MOE_DISPATCH_OPT", override)
+    monkeypatch.setenv(backend._ZERO_SKIP_ENV, override or "")
     _enable_dspark_draft_moe(SimpleNamespace(backend=draft))
     draft._prime_kernels()
     draft._dg.fp8_fp4_mega_moe.assert_called_once()
     kwargs = draft._dg.fp8_fp4_mega_moe.call_args.kwargs
-    if override is None:
-        assert kwargs["dispatch_options"] == (True,)
-    else:
-        assert "dispatch_options" not in kwargs
-    next_draft = make_layer(4)
-    next_draft._dg = draft._dg
-    _enable_dspark_draft_moe(next_draft)
-    next_draft._prime_kernels()
+    assert kwargs.get("dispatch_options") == ((True,) if override is None else None)
+    draft._prime_kernels()
     draft._dg.fp8_fp4_mega_moe.assert_called_once()
 
 

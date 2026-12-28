@@ -22,14 +22,13 @@ weight transform. The backend owns SymmBuffer allocation and reuse.
 
 from __future__ import annotations
 
-import os
 from types import ModuleType
-from typing import Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import torch
 import torch.distributed as dist
 
-from tensorrt_llm._utils import is_sm_100f
+from tensorrt_llm._utils import env_switch, is_sm_100f
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantAlgo
 
@@ -59,6 +58,9 @@ from ..moe_comm_timeout_guard import register_moe_comm_timeout_proxy
 from ..quantization import W4A8MXFP4MXFP8MegaMoEDeepGemmMethod, _import_deep_gemm
 from ..routing import BaseMoeRoutingMethod
 
+if TYPE_CHECKING:
+    from tensorrt_llm.deep_gemm.mega import MegaMoEDispatchOptions
+
 __all__ = ["DeepgemmCudaW4a8Mxfp4Mxfp8Impl", "MegaMoEDeepGemm"]
 
 # Process-global DG SymmBuffer cache. The cached object is mutable
@@ -83,22 +85,28 @@ __all__ = ["DeepgemmCudaW4a8Mxfp4Mxfp8Impl", "MegaMoEDeepGemm"]
 # ``release_symm_buffer_cache`` bounds the lifetime.
 _MEGA_MOE_SYMM_BUFFER_CACHE: Dict[tuple, Tuple[object, object]] = {}
 
-# Geometries whose reachable token tiles ``_prime_kernels`` has already compiled
-# in this process. DeepGEMM specializes a MegaMoE kernel on this geometry, the
-# activation constants and the tile, never on a layer's weights, so later
-# layers with the same key would only repeat the same ladder.
+# Collective warmup must use the same model policy on every rank. Local options
+# select the JIT specialization but must never decide which ranks skip warmup.
 _MEGA_MOE_PRIMED_TILES: set = set()
+_ZERO_SKIP_ENV = "TRTLLM_DEEPGEMM_MOE_DISPATCH_OPT"
+_ZERO_SKIP_DEFAULT_EP = (8,)
 
 
-def _get_dispatch_options(dg: ModuleType, *, default_on_gb300: bool = False):
-    override = os.environ.get("TRTLLM_DEEPGEMM_MOE_DISPATCH_OPT")
-    if override is None:
-        if not default_on_gb300 or "GB300" not in torch.cuda.get_device_name():
-            return None
-    elif override != "1":
+def _get_dispatch_options(
+    dg: ModuleType, *, default_on: bool = False
+) -> MegaMoEDispatchOptions | None:
+    override = env_switch(_ZERO_SKIP_ENV)
+    if override is False or (override is None and not default_on):
         return None
     if hasattr(dg, "MegaMoEDispatchOptions") and torch.cuda.get_device_capability() == (10, 3):
-        return dg.MegaMoEDispatchOptions(zero_skip=True)
+        # B300 shares SM103, but only GB300 has default-on performance coverage.
+        if override or "GB300" in torch.cuda.get_device_name():
+            return dg.MegaMoEDispatchOptions(zero_skip=True)
+    if override:
+        logger.info_once(
+            "MegaMoE zero-skip requires SM103 and patched DeepGEMM. Using standard dispatch.",
+            key=_ZERO_SKIP_ENV,
+        )
     return None
 
 
@@ -344,8 +352,7 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
 
     input_requirement = descriptor.input_requirement
 
-    _dispatch_options = None
-    _default_on_gb300 = False
+    _zero_skip_default = False
     _SUPPORTED_ACTIVATION_DTYPES = frozenset({torch.bfloat16})
 
     # ActivationType -> the DeepGEMM library's own ``activation`` argument. The
@@ -839,10 +846,10 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
         """Whether ``run_moe`` can prepare DG SymmBuffer directly from BF16 input."""
         return hasattr(torch.ops, "trtllm") and hasattr(torch.ops.trtllm, "megamoe_prepare")
 
-    def enable_gb300_dispatch_by_default(self) -> None:
+    def enable_dspark_draft_zero_skip(self) -> None:
         """Apply the model's dispatch policy before warmup and graph capture."""
-        self._default_on_gb300 = True
-        self._dispatch_options = _get_dispatch_options(self._dg, default_on_gb300=True)
+        self._zero_skip_default = self.ep_size in _ZERO_SKIP_DEFAULT_EP
+        self._dispatch_options = _get_dispatch_options(self._dg, default_on=self._zero_skip_default)
 
     def _launch_kernel(
         self, output: torch.Tensor, inputs: DeepGemmMegaMoeInputs | None = None
@@ -887,8 +894,7 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
             self.act_alpha,
             self.act_beta,
             self.fast_math,
-            # All EP ranks must issue the same warmup launches, even if local overrides differ.
-            self._default_on_gb300,
+            self._zero_skip_default,
             str(buf.x.device),
         )
         if key in _MEGA_MOE_PRIMED_TILES:
