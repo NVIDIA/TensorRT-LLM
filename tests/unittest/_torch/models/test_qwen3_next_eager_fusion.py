@@ -40,6 +40,7 @@ from tensorrt_llm._torch.modules.linear import Linear
 from tensorrt_llm._torch.modules.rms_norm import Fp8NormOutput, RMSNorm
 from tensorrt_llm._torch.moe.fused_moe.impl_contract import MoEDecodeOptions
 from tensorrt_llm._torch.speculative.eagle3 import Eagle3OneModelWorker
+from tensorrt_llm._torch.speculative.interface import DISABLE_DRAFT_ROW_PICK_ENV_VAR
 from tensorrt_llm._torch.utils import AuxStreamType, EventType
 from tensorrt_llm.llmapi import MTPDecodingConfig
 from tensorrt_llm.mapping import Mapping
@@ -770,8 +771,15 @@ def _context_draft(
     ],
 )
 def test_mtp_context_kept_rows_capability(
-    tp: int, cp: int, pp: int, attention_dp: bool, layers: int, enabled: bool
+    monkeypatch: pytest.MonkeyPatch,
+    tp: int,
+    cp: int,
+    pp: int,
+    attention_dp: bool,
+    layers: int,
+    enabled: bool,
 ) -> None:
+    monkeypatch.delenv(DISABLE_DRAFT_ROW_PICK_ENV_VAR, raising=False)
     mapping = Mapping(
         world_size=tp * cp * pp,
         tp_size=tp,
@@ -785,12 +793,30 @@ def test_mtp_context_kept_rows_capability(
     assert worker._draft_takes_context_kept_rows is enabled
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("disable,enabled", [("0", True), ("1", False)])
+def test_mtp_context_kept_rows_opt_out(
+    monkeypatch: pytest.MonkeyPatch, disable: str, enabled: bool
+) -> None:
+    monkeypatch.setenv(DISABLE_DRAFT_ROW_PICK_ENV_VAR, disable)
+    draft, worker = _context_draft(Mapping())
+    assert draft.takes_context_kept_rows is enabled
+    assert worker._draft_takes_context_kept_rows is enabled
+
+    # The generation-only decode kernels have a separate capability.
+    config = draft.model_config
+    config.extra_attrs["qwen3_next_decode_kernels"] = True
+    config.cuda_graph_batch_sizes = (2,)
+    assert Qwen3NextMTP.takes_kept_rows(config)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the row gather is a Triton kernel")
 @torch.no_grad()
-def test_mtp_context_rows_preserve_next_draft_inputs() -> None:
+def test_mtp_context_rows_preserve_next_draft_inputs(monkeypatch: pytest.MonkeyPatch) -> None:
     """Compare the next draft inputs with and without row selection in a mixed batch."""
     from tensorrt_llm._torch.speculative.kept_rows import DraftKeptRows, kept_row_ids
 
+    monkeypatch.delenv(DISABLE_DRAFT_ROW_PICK_ENV_VAR, raising=False)
     draft, worker = _context_draft(Mapping())
     assert worker._draft_takes_context_kept_rows
     spec = SimpleNamespace(
