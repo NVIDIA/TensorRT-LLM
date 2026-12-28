@@ -14,13 +14,15 @@
 # limitations under the License.
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 from torch import nn
+from transformers import Qwen3NextConfig
 
 from tensorrt_llm._torch.distributed import AllReduceFusionOp, MoEAllReduceParams
+from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models import modeling_qwen3_next
 from tensorrt_llm._torch.models.modeling_qwen3_next import (
     Qwen3NextForCausalLM,
@@ -33,10 +35,14 @@ from tensorrt_llm._torch.models.modeling_qwen3_next import (
     _Fp8HiddenStates,
     _Qwen3NextDecoderLayerBase,
 )
+from tensorrt_llm._torch.models.modeling_speculative import MTPForCausalLM
 from tensorrt_llm._torch.modules.linear import Linear
 from tensorrt_llm._torch.modules.rms_norm import Fp8NormOutput, RMSNorm
 from tensorrt_llm._torch.moe.fused_moe.impl_contract import MoEDecodeOptions
+from tensorrt_llm._torch.speculative.eagle3 import Eagle3OneModelWorker
 from tensorrt_llm._torch.utils import AuxStreamType, EventType
+from tensorrt_llm.llmapi import MTPDecodingConfig
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
@@ -721,6 +727,129 @@ def test_mtp_forward_returns_the_kept_rows(monkeypatch, compact) -> None:
         assert out.shape == (rows, 4) and torch.equal(out[ids], expected)
         assert not out[[0, 2, 3]].any()
     assert attn_metadata.all_rank_num_tokens is target_rank_tokens
+
+
+def _context_draft(
+    mapping: Mapping, layers: int = 1
+) -> tuple[MTPForCausalLM, Eagle3OneModelWorker]:
+    """Exercise capability discovery without allocating model weights or CUDA sampler buffers."""
+    spec_config = MTPDecodingConfig(max_draft_len=3)
+    spec_config.num_nextn_predict_layers = layers
+    config = ModelConfig(
+        pretrained_config=Qwen3NextConfig(num_nextn_predict_layers=layers),
+        mapping=mapping,
+        spec_config=spec_config,
+    )
+    target = nn.Module()
+    target.aux_stream_dict = {}
+    target.embed_tokens = nn.Identity()
+    with patch.object(Qwen3NextMTP, "__init__", lambda layer, *_: nn.Module.__init__(layer)):
+        draft = MTPForCausalLM(config, model=target)
+
+    worker = object.__new__(Eagle3OneModelWorker)
+    nn.Module.__init__(worker)
+    worker.is_mtp_eagle = spec_config.spec_dec_mode.is_mtp_eagle_one_model()
+    worker._uses_external_shared_target_kv = False
+    worker.sa_enhancer = None
+    worker.guided_decoder = None
+    worker.spec_config = spec_config
+    worker.set_draft_model(draft)
+    return draft, worker
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "tp,cp,pp,attention_dp,layers,enabled",
+    [
+        (1, 1, 1, False, 1, True),
+        (2, 1, 1, False, 1, False),
+        (1, 2, 1, False, 1, False),
+        (1, 1, 2, False, 1, False),
+        (1, 1, 1, True, 1, False),
+        (1, 1, 1, False, 2, False),
+    ],
+)
+def test_mtp_context_kept_rows_capability(
+    tp: int, cp: int, pp: int, attention_dp: bool, layers: int, enabled: bool
+) -> None:
+    mapping = Mapping(
+        world_size=tp * cp * pp,
+        tp_size=tp,
+        cp_size=cp,
+        pp_size=pp,
+        enable_attention_dp=attention_dp,
+    )
+    draft, worker = _context_draft(mapping, layers)
+    assert len(draft.mtp_layers) == layers
+    assert draft.takes_context_kept_rows is enabled
+    assert worker._draft_takes_context_kept_rows is enabled
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the row gather is a Triton kernel")
+@torch.no_grad()
+def test_mtp_context_rows_preserve_next_draft_inputs() -> None:
+    """Compare the next draft inputs with and without row selection in a mixed batch."""
+    from tensorrt_llm._torch.speculative.kept_rows import DraftKeptRows, kept_row_ids
+
+    draft, worker = _context_draft(Mapping())
+    assert worker._draft_takes_context_kept_rows
+    spec = SimpleNamespace(
+        is_layer_capture=lambda _: False,
+        all_rank_num_tokens=None,
+        all_rank_num_seqs=None,
+        batch_indices_cuda=torch.tensor([1, 0], device="cuda", dtype=torch.int32),
+    )
+    # Two prompts, then two generation requests in reverse slot order.
+    md = SimpleNamespace(
+        num_contexts=2,
+        num_ctx_tokens=8,
+        seq_lens_cuda=torch.tensor([5, 3, 4, 4], device="cuda", dtype=torch.int32),
+        all_rank_num_tokens=None,
+    )
+    model = _new_mtp()
+    layer, seen = _kept_rows_layer(16, 4)
+    model.layer_idx = 0
+    model.model_config = draft.model_config
+    model.mapping = model.model_config.mapping
+    model.disable_attn_allreduce = True
+    model.fusion_config = layer.fusion_config
+    model.input_layernorm = nn.Identity()
+    model.mixer_forward = layer.mixer_forward
+    model.post_attention_layernorm = layer.post_attention_layernorm
+    model.next_layer_layernorm = layer.next_layer_layernorm
+    model.mlp = layer.mlp
+    model.fc = nn.Linear(8, 4, bias=False, device="cuda", dtype=torch.bfloat16)
+    draft.mtp_layers[0] = model
+    draft.embed_tokens = nn.Embedding(16, 4, device="cuda", dtype=torch.bfloat16)
+    inputs = dict(
+        input_ids=torch.arange(16, device="cuda"),
+        position_ids=torch.arange(16, device="cuda"),
+        hidden_states=torch.randn(16, 4, device="cuda", dtype=torch.bfloat16),
+        attn_metadata=md,
+    )
+    full, _ = worker._run_draft_forward(draft, inputs, spec, 0)
+    assert seen["rows"] == 16
+    kept = worker._context_draft_kept_rows(inputs, spec, md, draft)
+    assert kept is not None and not kept.compact and kept.all_rank_counts is None
+    assert kept.ids.tolist() == [4, 7, *range(8, 16)]
+    reduced, _ = worker._run_draft_forward(draft, dict(inputs, kept_rows=kept), spec, 0)
+    assert seen["rows"] == 10 and md.all_rank_num_tokens is None
+    assert torch.equal(reduced[kept.ids], full[kept.ids])
+    assert not reduced[[0, 1, 2, 3, 5, 6]].any()
+
+    # The first generation request accepts two tokens, the second accepts all four.
+    accepted = torch.tensor([1, 1, 2, 4], device="cuda", dtype=torch.int32)
+    gather = worker._step0_gather_ids(md.seq_lens_cuda, accepted, spec, 2, 2, 3, 8)
+    assert gather.tolist() == [4, 7, 13, 11]
+    ids = kept_row_ids(md.seq_lens_cuda, spec.batch_indices_cuda, accepted, 2, 2, 3, 8)
+    assert torch.equal(ids, gather)
+    assert torch.equal(reduced[gather], full[gather])
+
+    # Compact output requires one row per request in gather order.
+    compact = DraftKeptRows(ids, None, compact=True)
+    packed, _ = worker._run_draft_forward(draft, dict(inputs, kept_rows=compact), spec, 0)
+    assert seen["rows"] == 4
+    assert torch.equal(packed, full[gather])
 
 
 @pytest.mark.parametrize(

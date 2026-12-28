@@ -142,6 +142,16 @@ in MTP-Eagle. Dynamic-tree drafting (`use_dynamic_tree=True`) requires an explic
 `max_draft_len` and a positive `dynamic_tree_max_topK`; it has no omitted-length
 default.
 
+Qwen3Next-based MTP-Eagle can skip unused MLP rows on the first draft step.
+This optimization requires one MTP layer, eager BF16 execution and TP, CP and PP sizes of one.
+For example, `max_draft_len=3` can use the same layer for three draft steps.
+Attention still processes every input row. The MLP processes the last row of each context and all generation rows.
+The layer restores the full output shape for the next step.
+
+Guided decoding, multiple MTP layers, attention data parallelism and external shared target KV disable this optimization.
+CUDA Graph capture, hidden-state capture and the suffix automaton also disable it.
+Set `TLLM_LOG_LEVEL=INFO` and look for `MTP context pass 0 keeps` to verify the selected path.
+
 MTP can be combined with the [Suffix Automaton enhancement](#suffix-automaton-sa-enhancement) for improved acceptance rates on repetitive content. See the SA section below for details.
 
 ### PARD

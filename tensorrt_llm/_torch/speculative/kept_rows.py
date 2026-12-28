@@ -17,9 +17,10 @@ import triton.language as tl
 
 
 class DraftKeptRows(NamedTuple):
-    """``ids``: int64 [b], the row each request keeps (the loop's step-0 gather ids). ``all_rank_counts``: under
-    attention DP, every rank's kept-row count (the MoE's collectives take them); None with TP attention.
-    ``compact``: the layer returns only the kept rows, in ``ids`` order, instead of scattering them back."""
+    """``ids`` holds int64 row indices. Compact output keeps one row per request in gather order.
+    A mixed context pass can keep all generation rows and restore their original offsets.
+    With attention DP, ``all_rank_counts`` provides the kept-row counts for MoE collectives.
+    TP attention uses None. If ``compact`` is true, the layer returns the rows in ``ids`` order."""
 
     ids: torch.Tensor
     all_rank_counts: Optional[List[int]]
