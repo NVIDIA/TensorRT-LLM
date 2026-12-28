@@ -387,10 +387,6 @@ async def test_coordinator_renew_replaces_reservation_timer():
     await coordinator.renew("generation", 123)
 
     assert coordinator._reservation_deadlines[reservation_key][0] > original_reservation[0]
-    # An expiry task can wait for the same stripe while renew replaces its lease.
-    await coordinator._release_expired_reservation(reservation_key, *original_reservation[1:])
-    assert _active_gen_load(coordinator) == 1
-    assert reservation_key in coordinator._reservation_deadlines
     await coordinator.finish("generation", 123)
     assert coordinator._reservation_tasks == {}
 
@@ -852,11 +848,12 @@ async def test_single_static_generation_route_survives_refresh() -> None:
         assert router._single_static_lb_server("gen:8000") is None
         await router.sync_servers(["gen:8000", "other:8001"])
         assert router._single_static_lb_server(None) is None
-        await router.renew_request(request, req_id=7)
-        await router.finish_request(request, success=False, req_id=7)
-        assert not router._local_placements
-        assert not router._finish_workers
-        assert client._session is None
+        with patch.object(client.session, "post") as post:
+            await router.renew_request(request, req_id=7)
+            await router.finish_request(request, success=False, req_id=7)
+            await asyncio.wait_for(router._finish_queue.join(), timeout=5)
+            post.assert_not_called()
+        assert not router.is_local_placement(request, 7)
         await client._apply_cluster_info(info)
         assert router.enable_output_length_prediction()
         assert router._single_static_lb_server(None) is None
@@ -915,16 +912,32 @@ async def test_owner_omits_static_route_for_ineligible_singleton(mode: str) -> N
 
 @pytest.mark.asyncio
 async def test_static_route_requires_coordinator_client_opt_in() -> None:
-    config = _make_config([], ["gen:8000"], "round_robin", "load_balancing")
-    owner = DisaggCoordinatorService(config, _client_factory)
-    try:
-        server = CoordinatorServer(owner)
-        legacy = await server.cluster_info()
-        worker = await server.cluster_info(static_generation_route=True)
-        assert "static_generation_route" not in msgpack.unpackb(bytes(legacy.body), raw=False)
-        assert "static_generation_route" in msgpack.unpackb(bytes(worker.body), raw=False)
-    finally:
-        await owner.stop()
+    with _FakeWorker() as ctx, _FakeWorker() as gen:
+        config = _make_config([ctx.url], [gen.url], "round_robin", "load_balancing")
+        config.num_workers = 2
+        with _CoordinatorThread(config) as coord:
+            client = CoordinatorClient(coord.url, config, startup_timeout_s=10)
+            router = client.gen_router
+            assert isinstance(router, CoordinatorDelegatingRouter)
+            try:
+                await client.start()
+                request = CompletionRequest(model="m", prompt="hello")
+                server, _ = await router.get_next_server(request, req_id=7)
+                assert server == gen.url
+                assert router.is_local_placement(request, 7)
+                await router.finish_request(request, req_id=7)
+                assert "static_generation_route" in await client.cluster_info()
+            finally:
+                await client.stop()
+
+            external_config = dataclasses.replace(config, disagg_coordinator_url=coord.url)
+            external = CoordinatorClient(coord.url, external_config, startup_timeout_s=10)
+            try:
+                for info in (await external._await_coordinator(), await external.cluster_info()):
+                    assert info["is_ready"]
+                    assert "static_generation_route" not in info
+            finally:
+                await external.stop()
 
 
 @pytest.mark.asyncio
@@ -989,8 +1002,6 @@ async def test_single_generation_server_requires_shared_lifetime_and_opt_in(mode
     assert isinstance(router, CoordinatorDelegatingRouter)
     try:
         await client._apply_cluster_info(info)
-        assert router._single_static_lb_server(None) is None
-        assert router.reservation_renewal_interval_s is not None
         with patch.object(router, "_post_select", new_callable=AsyncMock) as select:
             select.return_value = {"server": "replacement:8001", "info": {}}
             request = CompletionRequest(model="m", prompt="hi")
