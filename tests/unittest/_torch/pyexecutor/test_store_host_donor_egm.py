@@ -455,6 +455,22 @@ def test_uncharged_segment_stops_an_auto_late_lend(logs):
     assert any("lending stopped (egm_uncharged)" in line for line in logs)
 
 
+def test_uncharged_startup_segment_of_a_measured_donor_reaches_the_registry(logs, tmp_path):
+    # Measured sizing reads the job cgroup too: an uncharged startup segment
+    # stops this donor and is published for the job's other servers on the node.
+    node = Node()
+    probes = shd.MeasuredProbes(registry_path=str(tmp_path / "registry.json"), environ={})
+    driver = Driver(node, {0: 10**15, 1: 10**15}, charge=0.25)
+    shares = [shd.DonorShare(0, 8 * GIB, 0), shd.DonorShare(1, 8 * GIB, 0)]
+    donor = make_donor(shares, node, driver, measured=shd.MeasuredAuto(), probes=probes)
+    donor.start_startup()
+    donor.wait_startup()
+    assert donor._egm_stop == "egm_uncharged"
+    units = shd.NodeRegistry(probes.registry_path, "nojob").units().values()
+    assert any(unit.get("egm_uncharged") is True for unit in units)
+    assert donor.close()
+
+
 def test_an_uncharged_segment_stops_the_late_shares_of_the_servers_other_ranks(logs, tmp_path):
     # The ranks of one server share the node lock and the scope they agreed
     # on; one finds its segment uncharged under an AUTO late size, so the

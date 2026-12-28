@@ -2203,6 +2203,7 @@ class StoreHostDonor:
                 # into it twice.
                 self._egm_stop = "egm_uncharged"
                 self._mark_uncharged()
+                self._publish_uncharged()
                 log = logger.error
             log(
                 f"{EGM_TAG}_UNCHARGED "
@@ -3031,6 +3032,17 @@ class StoreHostDonor:
             return float(self.measured.horizon_seconds), "horizon"
         return max(0.0, end - now), source
 
+    def _publish_uncharged(self) -> None:
+        """Tell the measured donors of other servers of the job on the node,
+        through the registry, about an uncharged segment. Call with the node
+        lock held."""
+        if self.measured is None or self._auto_registry() is None:
+            return
+        try:
+            self._auto_put()
+        except (OSError, RuntimeError, ValueError) as error:
+            logger.error(f"{LOG_TAG}_AUTO_FAILED registry rank={self.rank}: {error}")
+
     def _uncharged_seen(self) -> bool:
         """Whether a donor of this job on the node left an uncharged EGM
         segment: this server's marker, or any measured donor's registry entry.
@@ -3085,6 +3097,11 @@ class StoreHostDonor:
     def _auto_sample(self) -> None:
         with self._node_serialized():
             node = self._auto_node()
+            # Refresh this donor's entry, so other jobs sharing the registry
+            # never take it for one a finished job left.
+            if self._auto_registry() is not None:
+                with contextlib.suppress(OSError, RuntimeError, ValueError):
+                    self._auto_put()
         if node["usage"] is None:
             return
         now = self._probes.clock()
