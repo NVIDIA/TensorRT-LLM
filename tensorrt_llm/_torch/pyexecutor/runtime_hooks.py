@@ -299,6 +299,24 @@ class ExecutorEvents(Protocol):
 
 
 @dataclass(frozen=True)
+class OverlapPrefetch:
+    """GPU-only TEP configuration that enables prefetch in existing overlap slots by default."""
+
+    attention_tp: int
+    moe_ep: int
+    batch_size: int
+
+    def matches(self, mapping: Mapping, batch_size: int, has_lower_tier: bool) -> bool:
+        return (
+            not mapping.enable_attention_dp
+            and mapping.attn_tp_size == self.attention_tp
+            and mapping.moe_ep_size == self.moe_ep
+            and batch_size == self.batch_size
+            and not has_lower_tier
+        )
+
+
+@dataclass(frozen=True)
 class RuntimeHooks:
     """The step-loop hooks a model opts into. All off by default."""
 
@@ -575,9 +593,10 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine scheduler - disagg_gen_prefetch_requests: extra generation-only admissions beyond
     # max_batch_size so KV lands while decoding; read before any pool is sized.
     disagg_gen_prefetch_requests: int = 0
-    # Use the overlap slots for prefetch, including on attention-DP workers.
-    # MV2-EXCEPTION(modelcore): engine scheduler - the engine sizes the pools before admission.
-    disagg_gen_prefetch_in_headroom: bool = field(default=False, kw_only=True)
+    # Reuse overlap slots. Outside the declared shape, only an explicit count enables prefetch.
+    # MV2-EXCEPTION(modelcore): engine scheduler - disagg_gen_overlap_prefetch: the engine sizes
+    # the pools before the executor checks the model's default and transfer eligibility.
+    disagg_gen_overlap_prefetch: Optional[OverlapPrefetch] = field(default=None, kw_only=True)
     # A disaggregated generation worker's KV cache manager V2 with no tier below GPU reserves each admitted
     # generation-only request's completion headroom (and frees a failed admission's matched pages). The KV cache
     # creator passes it to the target manager; TRTLLM_DISAGG_GEN_COMPLETION_RESERVATION=1 / 0 overrides it either way.

@@ -554,6 +554,8 @@ def make_kv_cache_manager(
     mgr.enable_joint_kv_cache_reuse = enable_joint_kv_cache_reuse
     mgr.enable_block_reuse = enable_block_reuse
     mgr.num_extra_kv_tokens = 0
+    mgr.prefetch_growth_fits.return_value = True
+    mgr.num_free_gpu_blocks.return_value = 1024
     mgr._kv_alloc_extra_tokens = 0
     mgr._reserves_disagg_completion = False
     # Real scalars, not auto-created Mocks: tests bind the real

@@ -2600,7 +2600,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         return CtxTransferStatus(completed, failed, tuple(cancelled), tuple(sorted(backend_failed)))
 
     def gen_poll_idle(self) -> bool:
-        # A local session count cannot prove that peer handshakes or cancellation votes ended.
+        # Recovery-capable transports must drain rank-info replies even between sessions.
+        # Only group-wide idleness lets the other transports defer a local sweep.
         return self._gen_idle_agreed and not self._agent_recovery
 
     @kv_hooks.generation_poll

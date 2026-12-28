@@ -357,7 +357,7 @@ class ModelEngine:
         hooks = runtime_hooks_of(self.model)
         set_model_default(
             hooks.disagg_gen_prefetch_requests,
-            use_overlap_headroom=hooks.disagg_gen_prefetch_in_headroom,
+            use_overlap_headroom=hooks.disagg_gen_overlap_prefetch is not None,
         )
         self.disagg_gen_prefetch_requests = resolve_disagg_gen_prefetch_requests(
             is_disagg=is_disagg_enabled(getattr(self.llm_args, "cache_transceiver_config", None)),

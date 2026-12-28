@@ -190,7 +190,8 @@ from .resource_manager import (BaseResourceManager, KVCacheCompressionManager,
                                ResourceManager, ResourceManagerType,
                                is_context_only_kv_cache, request_context)
 from .response_utils import prepare_response, publish_execution_metadata
-from .runtime_hooks import ExecutorEvents, RuntimeHooks, runtime_hooks_of
+from .runtime_hooks import (ExecutorEvents, OverlapPrefetch, RuntimeHooks,
+                            runtime_hooks_of)
 from .sampler import (NONFINITE_LOGITS_ERROR, AsyncWorkerMixin, Sampler,
                       SamplerEvent, SampleState, SampleStateTensors)
 from .sampler.sampler_common import SampleType
@@ -202,7 +203,8 @@ from .scheduler.adp_prefill_sync import (AdpPrefillSyncController,
                                          install_adp_prefill_sync)
 from .scheduler.adp_router import (ADPRouter, KVCacheAwareADPRouter,
                                    RankIterStatsPayload, RankState,
-                                   count_retiring_requests, is_retiring_request)
+                                   count_retiring_requests, free_rank_slots,
+                                   is_retiring_request)
 from .scheduler.ctx_decoder_batch import (CtxDecoderBatcher,
                                           install_ctx_decoder_batch)
 from .scheduler.gen_admission_queue import (GenAdmissionConfig,
@@ -538,7 +540,7 @@ class _GenerationOnlyRun(WaitingQueue):
     """The lone generation-only requests at the head of a waiting queue.
 
     Offers the part of ``WaitingQueue`` that ``ADPRouter.pop_requests`` uses;
-    peeking or popping past those requests raises.
+    Bulk peeks stop at the first ineligible request.
     """
 
     def __init__(self, queue: WaitingQueue) -> None:
@@ -1875,7 +1877,7 @@ class PyExecutor:
             self.max_num_active_requests = derived_cap
         # Generation-only requests admitted beyond max_num_active_requests so
         # their KV transfer overlaps the running decode (disagg_gen_prefetch).
-        # The engine widened its sequence-slot pool by the same amount.
+        # The engine counts only dedicated slots here. Overlap prefetch uses existing slots.
         self.disagg_gen_prefetch_requests = (getattr(
             model_engine, "disagg_gen_prefetch_requests",
             0) if kv_cache_transceiver is not None else 0)
@@ -2330,8 +2332,9 @@ class PyExecutor:
                 self._disagg_transfer_admission_controller)
         self.is_benchmark_disagg = (self.benchmark_req_queues_size > 0
                                     and self.kv_cache_transceiver is not None)
-        if model_hooks.disagg_gen_prefetch_in_headroom:
-            self._configure_overlap_prefetch()
+        if model_hooks.disagg_gen_overlap_prefetch is not None:
+            self._configure_overlap_prefetch(
+                model_hooks.disagg_gen_overlap_prefetch)
         # True while the benchmark disagg fill phase is in progress (waiting
         # for all benchmark requests to complete KV transfer before the first
         # forward pass).  Cleared by _check_benchmark_disagg_gate when the
@@ -8140,8 +8143,8 @@ class PyExecutor:
         new_requests = self._progress_context_cancellations(new_requests)
         new_requests = self._cancel_waiting_disagg_requests(new_requests)
         self.disagg.prepare_context_schedulable(new_requests)
-        self.disagg.poll_gen_transfers(
-            batch_full=self._gen_transfer_batch_full())
+        self.disagg.poll_gen_transfers(batch_full=self._gen_transfer_batch_full
+                                       if self._prefetch_in_headroom else None)
         if self.disagg.needs_post_poll_gen_cancellation:
             # Apply same-iteration decisions without a second empty TP vote.
             new_requests = self._cancel_waiting_disagg_requests(new_requests)
@@ -12438,26 +12441,41 @@ class PyExecutor:
                         getattr(ifb, name)
                         for name in RankIterStatsPayload._QUEUED_FIELDS))
 
-    def _configure_overlap_prefetch(self) -> None:
+    def _configure_overlap_prefetch(self, policy: OverlapPrefetch) -> None:
         """Use existing overlap slots only when running decodes keep their seats."""
-        self.disagg_gen_prefetch_requests = 0
-        self._prefetch_in_headroom = False
-        # The growth bound covers one writable page per logical block.
-        if (isinstance(self.scheduler, KVCacheV2Scheduler)
-                and self.max_beam_width == 1
-                and not self.scheduler.prioritizes_first_token_gen
-                and not self.is_benchmark_disagg and self.dist.cp_size == 1
-                and self._gen_preemption is None
-                and self.model_engine.enable_overlap_headroom
-                and transfer_window_bypass_eligible(self.kv_cache_transceiver,
-                                                    self.dist,
-                                                    self._is_kv_manager_v2)):
-            self.disagg_gen_prefetch_requests = overlap_prefetch_slots(
-                self.max_num_active_requests, self.model_engine.mapping)
-            if self.disagg_gen_prefetch_requests:
-                self.scheduler.set_prefetch_batch_size(
-                    self.max_num_active_requests)
-                self._prefetch_in_headroom = True
+        scheduler = self.scheduler
+        reason = None
+        if not isinstance(scheduler, KVCacheV2Scheduler):
+            reason = "requires KVCacheV2Scheduler"
+        elif self.max_beam_width != 1:
+            reason = "beam search"
+        elif scheduler.prioritizes_first_token_gen:
+            reason = "first-token priority"
+        elif self.is_benchmark_disagg:
+            reason = "benchmark fill"
+        elif self.dist.cp_size != 1:
+            reason = "context parallelism"
+        elif self._gen_preemption is not None:
+            reason = "GEN preemption"
+        elif not self.model_engine.enable_overlap_headroom:
+            reason = "no overlap headroom"
+        elif not transfer_window_bypass_eligible(
+                self.kv_cache_transceiver, self.dist, self._is_kv_manager_v2):
+            reason = "requires async Python KV transfers, PP1 and KV cache V2"
+
+        self.disagg_gen_prefetch_requests = overlap_prefetch_slots(
+            self.max_num_active_requests,
+            self.enable_attention_dp,
+            default_enabled=reason is None and policy.matches(
+                self.model_engine.mapping, self.max_num_active_requests,
+                self.kv_cache_manager.has_cache_tier_below_gpu),
+            disabled_reason=reason,
+            warn=self.dist.rank == 0
+            and configured_disagg_role(self.llm_args) != "context")
+        self._prefetch_in_headroom = self.disagg_gen_prefetch_requests > 0
+        if self._prefetch_in_headroom:
+            assert isinstance(scheduler, KVCacheV2Scheduler)
+            scheduler.set_prefetch_batch_size(self.max_num_active_requests)
 
     def _get_request_admission_capacity(self) -> int:
         """Return the maximum number of distinct requests admitted at once."""
@@ -12744,19 +12762,13 @@ class PyExecutor:
             rank_states = all_rank_states
             rank_cap = self.max_num_active_requests
             if prefetch:
-                # Raise the cap only for a leading run that needs extra slots.
-                # Retiring requests still own overlap slots on their ranks.
-                # An extra receive on one rank cannot consume another rank's seat.
-                max_new_requests = sum(
-                    max(0, rank_cap - state.num_active_requests)
-                    for state in rank_states)
-                room = max_new_requests
-                run = _GenerationOnlyRun(waiting_queue)
-                if not waiting_queue:
+                # Fill regular seats before the router may place a prefetch on a full rank.
+                max_new_requests = free_rank_slots(rank_states, rank_cap)
+                if not max_new_requests and waiting_queue and _is_lone_generation_only(
+                        waiting_queue.peek_request()):
+                    queue = _GenerationOnlyRun(waiting_queue)
                     rank_cap += prefetch
-                elif len(run.peek_requests(room + 1)) > room:
-                    queue = run
-                    rank_cap += prefetch
+                    # Retiring requests still own overlap slots on their ranks.
                     rank_states = [
                         dataclasses.replace(
                             state,
@@ -12764,9 +12776,7 @@ class PyExecutor:
                             min(state.num_retiring_requests, prefetch))
                         for state in all_rank_states
                     ]
-                    max_new_requests = sum(
-                        max(0, rank_cap - state.num_active_requests)
-                        for state in rank_states)
+                    max_new_requests = free_rank_slots(rank_states, rank_cap)
             new_requests, placement = self.adp_router.pop_requests(
                 queue,
                 rank_states,
@@ -12839,8 +12849,6 @@ class PyExecutor:
 
     def _gen_transfer_batch_full(self) -> bool:
         """Only a full resident decode batch can defer an idle receive poll."""
-        if not self._prefetch_in_headroom or self.enable_attention_dp:
-            return False
         generating = LlmRequestState.GENERATION_IN_PROGRESS.value
         resident = self.kv_cache_manager.is_request_active
         # Connector loads share the transfer state and may have no context parameters.
@@ -14566,9 +14574,8 @@ class PyExecutor:
             # test below, and a rank holding surplus requests needs no dummy,
             # so tolerate the surplus. Asserting here took down the executor
             # event loop on every affected rank at once, leaving the survivors
-            # to HangDetector-abort. With receive-ahead, a surplus of up to its
-            # slots is expected: the router's cap includes them only while the
-            # queue head is generation-only.
+            # to HangDetector-abort. Prefetched requests can remain on
+            # a rank after the router returns to the regular cap.
             prefetch = getattr(self, "disagg_gen_prefetch_requests", 0)
             if not (prefetch and num_routable_active_requests
                     <= self.max_num_active_requests + prefetch):
@@ -14746,7 +14753,7 @@ class PyExecutor:
         # recovery while peers still need this owner to participate in forward.
         if self.expected_num_active_requests <= 0:
             return
-        # A rank can hold pending receives in addition to its regular batch.
+        # A rank can hold prefetched requests in addition to its regular batch.
         if (len(self.active_requests) >= self.max_num_active_requests +
                 getattr(self, "disagg_gen_prefetch_requests", 0)):
             return

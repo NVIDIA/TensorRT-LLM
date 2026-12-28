@@ -36,7 +36,10 @@ from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm.llmapi.llm_args import KvCacheConnectorConfig
 
 if TYPE_CHECKING:
-    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestQueueItem
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor, _AdpRouting
+    from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import RankState
+    from tensorrt_llm._torch.pyexecutor.scheduler.waiting_queue import WaitingQueue
 
 pytestmark = pytest.mark.cpu_only
 CONNECTOR_MODULE = "tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector"
@@ -86,7 +89,12 @@ def _failed_load_manager(
     return KvCacheConnectorManager(worker, scheduler)
 
 
-def _admit_nothing(executor: "PyExecutor", _waiting_queue, _total_num_active, all_rank_states):
+def _admit_nothing(
+    executor: "PyExecutor",
+    _waiting_queue: "WaitingQueue",
+    _total_num_active: int,
+    all_rank_states: list["RankState"],
+) -> tuple[list["RequestQueueItem"], "_AdpRouting"]:
     """``_pop_from_waiting_queue`` that admits nothing and routes under the executor's cap."""
     from tensorrt_llm._torch.pyexecutor.py_executor import _AdpRouting
 

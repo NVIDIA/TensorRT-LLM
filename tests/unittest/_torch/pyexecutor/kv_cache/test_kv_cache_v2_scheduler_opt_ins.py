@@ -5,6 +5,7 @@ the disaggregated generation prefetch forward batch."""
 
 import itertools
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from _torch.pyexecutor.kv_cache.test_kv_cache_v2_scheduler import (
@@ -267,10 +268,10 @@ def test_prefetch_reserves_pages_and_waits_for_more_free_blocks() -> None:
         assert ids(out.generation_requests) == [0, 1]
         assert not out.fitting_disagg_gen_init_requests
     manager.prepare_disagg_gen_init.assert_called_once_with(requests[3])
-    manager.revert_allocate_context.assert_called_once_with(requests[3])
+    requests[3].set_prepopulated_prompt_len.assert_called_once_with(0, manager.tokens_per_block)
     out = sched.schedule_request(requests, set())
     assert ids(out.fitting_disagg_gen_init_requests) == [3]
-    assert manager.revert_allocate_context.call_count == 2
+    requests[4].set_prepopulated_prompt_len.assert_called_once_with(0, manager.tokens_per_block)
 
 
 def test_prefetch_keeps_running_decodes_before_received_requests() -> None:
@@ -294,25 +295,56 @@ def test_prefetch_clears_allocation_floor_when_blocker_leaves() -> None:
     assert ids(second.fitting_disagg_gen_init_requests) == [2]
 
 
-def test_prefetch_reverts_when_one_free_page_cannot_finish_a_decode() -> None:
-    manager = make_kv_cache_manager(has_cache_tier_below_gpu=False)
-    sched = make_scheduler(manager, max_batch_size=1, enable_recompute_pause=False)
-    sched.set_prefetch_batch_size(1)
+@pytest.mark.parametrize(
+    "batch,prepared,remote_tail",
+    [(1, False, None), (2, False, None), (1, True, 256), (1, True, None)],
+)
+def test_prefetch_releases_matched_prefix_on_rejection(
+    batch: int, prepared: bool, remote_tail: int | None
+) -> None:
+    manager = make_kv_cache_manager(tokens_per_block=128, has_cache_tier_below_gpu=False)
+    sched = make_scheduler(manager, max_batch_size=batch, enable_recompute_pause=False)
+    sched.set_prefetch_batch_size(batch)
+    candidate = make_disagg_request(1, prompt_len=512 if prepared else 640)
+    candidate.py_csa2_remote_tail_start = remote_tail
+
+    def match(req: Mock) -> bool:
+        manager.kv_cache_map[req.py_request_id] = Mock(num_blocks=2)
+        req.context_current_position = 256
+        return prepared
+
+    manager.prepare_disagg_gen_init.side_effect = match
+    manager.free_resources.side_effect = lambda req: manager.kv_cache_map.pop(req.py_request_id)
     manager.num_free_gpu_blocks.side_effect = [4, 1]
     manager.prefetch_growth_fits.return_value = False
-    requests = [make_gen_request(0), make_disagg_request(1)]
+    requests = [make_gen_request(0), candidate]
     out = sched.schedule_request(requests, set())
     assert ids(out.generation_requests) == [0]
     assert not out.fitting_disagg_gen_init_requests
-    manager.prefetch_growth_fits.assert_called_once_with(requests, 1)
-    manager.revert_allocate_context.assert_called_once_with(requests[1])
+    manager.free_resources.assert_called_once_with(candidate)
+    assert candidate.py_request_id not in manager.kv_cache_map
+    assert candidate.context_current_position == 0
+    candidate.set_prepopulated_prompt_len.assert_called_once_with(0, 128)
+    if prepared:
+        manager.prefetch_growth_fits.assert_called_once_with(requests, 1)
+
+
+def test_one_regular_seat_only_exempts_the_first_receive() -> None:
+    manager = make_kv_cache_manager()
+    sched = make_scheduler(manager, max_batch_size=2)
+    sched.set_prefetch_batch_size(2)
+    manager.num_free_gpu_blocks.side_effect = [5, 1]
+    first, second = make_disagg_request(1), make_disagg_request(2)
+    out = sched.schedule_request([make_gen_request(0), first, second], set())
+    assert ids(out.fitting_disagg_gen_init_requests) == [1]
+    second.set_prepopulated_prompt_len.assert_called_once_with(0, manager.tokens_per_block)
 
 
 @pytest.mark.parametrize(
     "state",
     [None, DISAGG_GEN_TRANS_IN_PROGRESS, LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE.value],
 )
-def test_receives_hold_a_seat_before_the_first_decode(state) -> None:
+def test_receives_hold_a_seat_before_the_first_decode(state: int | None) -> None:
     manager = make_kv_cache_manager()
     sched = make_scheduler(manager, max_batch_size=2)
     sched.set_prefetch_batch_size(2)
@@ -324,7 +356,7 @@ def test_receives_hold_a_seat_before_the_first_decode(state) -> None:
     out = sched.schedule_request(requests, set())
     if state is None:
         assert ids(out.fitting_disagg_gen_init_requests) == [2]
-        manager.revert_allocate_context.assert_not_called()
+        candidate.set_prepopulated_prompt_len.assert_not_called()
     else:
         assert not out.fitting_disagg_gen_init_requests
-        manager.revert_allocate_context.assert_called_once_with(candidate)
+        candidate.set_prepopulated_prompt_len.assert_called_once_with(0, manager.tokens_per_block)

@@ -8401,11 +8401,16 @@ class KVCacheManagerV2(BaseResourceManager):
                 return False
         return True
 
+    @cached_property
+    def _gpu_pool_slot_counts(self) -> dict[int, int]:
+        """The manager fixes the GPU pool layout at construction."""
+        return self._gpu_slots_per_block()
+
     def num_free_gpu_blocks(self) -> int:
         """Return the number of one-block sequences that fit across all GPU pools."""
         # Each lifecycle needs one slot per block. Coalesced layers share a
         # lifecycle, while separate lifecycles can compete for the same pool.
-        slots_per_block = self._gpu_slots_per_block()
+        slots_per_block = self._gpu_pool_slot_counts
 
         # Available slots already exclude the guard's permanent reservation.
         stats = self._get_storage_statistics(GPU_LEVEL)

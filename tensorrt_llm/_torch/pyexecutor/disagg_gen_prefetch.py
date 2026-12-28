@@ -20,13 +20,9 @@ additional generation-only requests while the current batch decodes. Zero
 disables prefetch. If unset, the worker uses the model default from
 ``RuntimeHooks.disagg_gen_prefetch_requests``.
 
-The scheduler excludes requests that still receive KV from the forward
-budget. Running decodes take priority over completed receives. The forward
-batch stays within ``max_batch_size``.
-
-A model with ``disagg_gen_prefetch_in_headroom`` uses existing overlap slots.
-By default, only TEP workers with a maximum batch size of four or less use
-these slots. An explicit request count overrides this default.
+With ``disagg_gen_overlap_prefetch``, the worker uses existing overlap slots.
+The model declares the default TEP configuration. An explicit count can enable
+other configurations. Running decodes keep priority over completed receives.
 The executor limits prefetch to four requests and charges retiring requests
 against this limit. Attention DP also reserves one slot for a padding dummy.
 The engine and KV cache manager add no slots for this policy.
@@ -52,7 +48,8 @@ import os
 
 from tensorrt_llm._utils import env_switch
 from tensorrt_llm.logger import logger
-from tensorrt_llm.mapping import Mapping
+
+MAX_OVERLAP_PREFETCH_REQUESTS = 4
 
 DISAGG_GEN_PREFETCH_REQUESTS_ENV = "TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS"
 # Off unless requested. One request is the useful setting for a small decode
@@ -108,20 +105,33 @@ def get_disagg_gen_prefetch_requests() -> int:
     return value
 
 
-def overlap_prefetch_slots(max_batch_size: int, mapping: Mapping) -> int:
-    """Apply the small-batch TEP default before reserving the attention-DP padding slot."""
+def overlap_prefetch_slots(
+    max_batch_size: int,
+    enable_attention_dp: bool,
+    *,
+    default_enabled: bool,
+    disabled_reason: str | None,
+    warn: bool,
+) -> int:
+    """Resolve the admission limit after the executor knows the transfer and cache configuration."""
     requested = get_disagg_gen_prefetch_requests()
-    if not _explicitly_requested():
-        # Attention TP and expert parallelism can have different group sizes.
-        if (
-            mapping.enable_attention_dp
-            or mapping.attn_tp_size <= 1
-            or mapping.moe_ep_size <= 1
-            or max_batch_size > 4
-        ):
-            return 0
-    available = max_batch_size - int(mapping.enable_attention_dp)
-    return max(0, min(requested, 4, available))
+    explicit = _explicitly_requested()
+    if not requested or not (explicit or default_enabled):
+        return 0
+    available = max_batch_size - int(enable_attention_dp)
+    slots = (
+        0 if disabled_reason else max(0, min(requested, MAX_OVERLAP_PREFETCH_REQUESTS, available))
+    )
+    if warn and explicit and slots < requested:
+        reason = disabled_reason or (
+            f"at most {MAX_OVERLAP_PREFETCH_REQUESTS} overlap slots, "
+            f"{available} available after padding"
+        )
+        logger.warning_once(
+            f"{DISAGG_GEN_PREFETCH_REQUESTS_ENV}={requested} reduced to {slots} ({reason}).",
+            key="disagg_gen_overlap_prefetch_reduced",
+        )
+    return slots
 
 
 def resolve_disagg_gen_prefetch_requests(
@@ -136,7 +146,8 @@ def resolve_disagg_gen_prefetch_requests(
 ) -> int:
     """Return the additional pool capacity for prefetch.
 
-    Prefetch is applied only where widening the sequence-slot pool is known
+    Overlap prefetch never widens pools. The executor resolves its slots and warnings.
+    Dedicated prefetch applies only where widening the sequence-slot pool is known
     to be safe: a disaggregated executor with KV cache manager V2, no
     attention DP, no pipeline parallelism, no pool that is sized from
     ``max_batch_size`` instead of the sequence-slot pool (hybrid linear
