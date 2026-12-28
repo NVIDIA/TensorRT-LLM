@@ -15,6 +15,7 @@
 """The background build of flashinfer's sampling module, with flashinfer and CUDA replaced by fakes."""
 
 import threading
+from collections.abc import Iterator
 from types import SimpleNamespace
 
 import pytest
@@ -27,17 +28,17 @@ pytestmark = pytest.mark.cpu_only
 class _FakeSamplingModule:
     """Records the thread of each ``get_sampling_module`` call. The background build waits for ``release``."""
 
-    def __init__(self, fail_first: bool = False) -> None:
+    def __init__(self) -> None:
         self.calls: list[str] = []
         self.release = threading.Event()
-        self._fail_first = fail_first
+        self.fail_first = False
 
     def get_sampling_module(self) -> None:
         name = threading.current_thread().name
         self.calls.append(name)
         if name == "flashinfer-sampling-build":
             assert self.release.wait(timeout=30)
-        if self._fail_first and len(self.calls) == 1:
+        if self.fail_first and len(self.calls) == 1:
             raise RuntimeError("nvcc failed")
 
 
@@ -53,55 +54,91 @@ def fake_cuda_devices(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     return devices
 
 
-def _use(monkeypatch: pytest.MonkeyPatch, module: _FakeSamplingModule) -> None:
-    monkeypatch.setattr(
-        flashinfer_ops, "flashinfer", SimpleNamespace(sampling=module), raising=False
-    )
+@pytest.fixture
+def module(
+    monkeypatch: pytest.MonkeyPatch, fake_cuda_devices: list[int]
+) -> Iterator[_FakeSamplingModule]:
+    """The fake sampling module of flashinfer.
+
+    The teardown releases the background build and joins its thread before
+    ``monkeypatch`` restores the real bindings.
+    """
+    fake = _FakeSamplingModule()
+    monkeypatch.setattr(flashinfer_ops, "flashinfer", SimpleNamespace(sampling=fake), raising=False)
+    yield fake
+    fake.release.set()
+    build = flashinfer_ops._sampling_module_build
+    if build is not None:
+        build.join(timeout=30)
 
 
 def test_warmup_waits_for_the_background_build(
-    monkeypatch: pytest.MonkeyPatch, fake_cuda_devices: list[int]
+    monkeypatch: pytest.MonkeyPatch, module: _FakeSamplingModule, fake_cuda_devices: list[int]
 ) -> None:
-    module = _FakeSamplingModule()
-    _use(monkeypatch, module)
-
     flashinfer_ops.start_sampling_module_build()
     build = flashinfer_ops._sampling_module_build
     assert build is not None and build.daemon
     flashinfer_ops.start_sampling_module_build()
     assert flashinfer_ops._sampling_module_build is build
 
+    waiting = threading.Event()
+    join_build = build.join
+
+    def join(timeout: float | None = None) -> None:
+        waiting.set()
+        join_build(timeout)
+
+    monkeypatch.setattr(build, "join", join)
     warmup = threading.Thread(target=flashinfer_ops.warmup_sampling_module, name="warmup")
     warmup.start()
-    warmup.join(timeout=0.2)
-    assert warmup.is_alive()
-    module.release.set()
-    warmup.join(timeout=30)
+    try:
+        assert waiting.wait(timeout=30)
+        # The build waits for the release, so the warmup cannot build yet.
+        assert "warmup" not in module.calls
+        module.release.set()
+        warmup.join(timeout=30)
+        assert not warmup.is_alive() and not build.is_alive()
+    finally:
+        module.release.set()
+        warmup.join(timeout=30)
 
-    assert not warmup.is_alive() and not build.is_alive()
     assert fake_cuda_devices == [3]
     assert module.calls == ["flashinfer-sampling-build", "warmup"]
 
 
 def test_warmup_builds_again_after_a_failed_background_build(
-    monkeypatch: pytest.MonkeyPatch, fake_cuda_devices: list[int]
+    module: _FakeSamplingModule,
 ) -> None:
-    module = _FakeSamplingModule(fail_first=True)
+    module.fail_first = True
     module.release.set()
-    _use(monkeypatch, module)
 
     flashinfer_ops.start_sampling_module_build()
     flashinfer_ops.warmup_sampling_module()
 
-    assert not flashinfer_ops._sampling_module_build.is_alive()
+    build = flashinfer_ops._sampling_module_build
+    assert build is not None and not build.is_alive()
     assert module.calls == ["flashinfer-sampling-build", threading.current_thread().name]
 
 
-def test_no_background_build_without_cuda(
-    monkeypatch: pytest.MonkeyPatch, fake_cuda_devices: list[int]
+def test_warmup_builds_the_module_if_the_background_build_cannot_start(
+    monkeypatch: pytest.MonkeyPatch, module: _FakeSamplingModule
 ) -> None:
-    module = _FakeSamplingModule()
-    _use(monkeypatch, module)
+    class _UnstartableThread(threading.Thread):
+        def start(self) -> None:
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(flashinfer_ops, "threading", SimpleNamespace(Thread=_UnstartableThread))
+
+    flashinfer_ops.start_sampling_module_build()
+    assert flashinfer_ops._sampling_module_build is None
+    flashinfer_ops.warmup_sampling_module()
+
+    assert module.calls == [threading.current_thread().name]
+
+
+def test_no_background_build_without_cuda(
+    monkeypatch: pytest.MonkeyPatch, module: _FakeSamplingModule, fake_cuda_devices: list[int]
+) -> None:
     monkeypatch.setattr(flashinfer_ops.torch.cuda, "is_available", lambda: False)
 
     flashinfer_ops.start_sampling_module_build()

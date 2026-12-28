@@ -468,11 +468,23 @@ def _build_sampling_module() -> None:
         )
 
 
+def _build_sampling_module_in_background(device: int) -> None:
+    try:
+        torch.cuda.set_device(device)
+        flashinfer.sampling.get_sampling_module()
+    except Exception as e:  # noqa: BLE001
+        logger.warning(
+            "flashinfer sampling module background build failed; the warmup "
+            f"builds it again. {type(e).__name__}: {e}"
+        )
+
+
 def start_sampling_module_build() -> None:
     """Start the build of flashinfer's sampling kernels on a background thread.
 
     The build does not use the model, so it can run while the model loads.
-    ``warmup_sampling_module`` waits for it. Only the first call starts a build.
+    ``warmup_sampling_module`` waits for it. After a thread starts, later calls
+    do nothing. If the thread cannot start, the warmup builds the module.
     """
     global _sampling_module_build
     if (
@@ -481,16 +493,21 @@ def start_sampling_module_build() -> None:
         or not torch.cuda.is_available()
     ):
         return
-    device = torch.cuda.current_device()
-
-    def build() -> None:
-        torch.cuda.set_device(device)
-        _build_sampling_module()
-
-    _sampling_module_build = threading.Thread(
-        target=build, name="flashinfer-sampling-build", daemon=True
-    )
-    _sampling_module_build.start()
+    try:
+        build = threading.Thread(
+            target=_build_sampling_module_in_background,
+            args=(torch.cuda.current_device(),),
+            name="flashinfer-sampling-build",
+            daemon=True,
+        )
+        build.start()
+    except RuntimeError as e:
+        logger.warning(
+            "flashinfer sampling module background build did not start; the "
+            f"warmup builds it. {type(e).__name__}: {e}"
+        )
+        return
+    _sampling_module_build = build
 
 
 @_compiler_disable

@@ -15,7 +15,7 @@
 
 import sys
 import weakref
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -339,6 +339,8 @@ def _run_create_py_executor(
     ctx_chunk_configs: list | None = None,
     kv_cache_creator_cls: type[_DummyKvCacheCreator] = _DummyKvCacheCreator,
     is_mla_model: bool = True,
+    loaded_config: SimpleNamespace = _GENERATION_CONFIG,
+    call_log: list[str] | None = None,
 ) -> tuple[bool, bool, bool]:
     """Execute create_py_executor with mocked dependencies and return MLA runtime flags.
 
@@ -360,6 +362,9 @@ def _run_create_py_executor(
         ctx_chunk_configs: Optional list that receives the executor chunk config.
         kv_cache_creator_cls: Mock cache creator, including optional capacity estimation.
         is_mla_model: Whether the model uses MLA.
+        loaded_config: Model config that the mocked config loader returns.
+        call_log: Optional list that receives the calls of
+            ``start_sampling_module_build`` and ``ModelEngine``, in order.
 
     Returns:
         Tuple of (kv_cache_reuse_flag, runtime_cache_reuse_flag,
@@ -380,12 +385,20 @@ def _run_create_py_executor(
         is_last_pp_rank=lambda: True,
     )
 
+    def _record(call: str) -> None:
+        if call_log is not None:
+            call_log.append(call)
+
     monkeypatch.setattr(
         py_executor_creator,
         "_load_config_and_create_checkpoint_loader",
-        lambda llm_args, checkpoint_dir: (llm_args, None, _GENERATION_CONFIG),
+        lambda llm_args, checkpoint_dir: (llm_args, None, loaded_config),
     )
-    monkeypatch.setattr(py_executor_creator, "start_sampling_module_build", lambda: None)
+    monkeypatch.setattr(
+        py_executor_creator,
+        "start_sampling_module_build",
+        lambda: _record("start_sampling_module_build"),
+    )
     monkeypatch.setattr(py_executor_creator, "_get_mapping", lambda _: fake_mapping)
     monkeypatch.setattr(
         py_executor_creator.Distributed, "get", staticmethod(lambda mapping: SimpleNamespace())
@@ -418,6 +431,7 @@ def _run_create_py_executor(
     )
 
     def _create_model_engine(**kwargs):
+        _record("ModelEngine")
         return _DummyModelEngine(
             attn_runtime_features=kwargs["attn_runtime_features"],
             kv_cache_quant_algo=kv_cache_quant_algo,
@@ -515,6 +529,68 @@ def test_encoder_reuse_override_syncs_config_and_runtime(
     assert llm_args.kv_cache_config.enable_block_reuse is expected_reuse
     assert manager_reuse is expected_reuse
     assert runtime_reuse is expected_reuse
+
+
+@pytest.mark.parametrize("is_encoder_decoder", [False, True])
+def test_sampling_module_build_starts_before_the_model_engine(
+    monkeypatch: pytest.MonkeyPatch, is_encoder_decoder: bool
+) -> None:
+    """A decoder-only model starts the sampling module build before its model engine.
+
+    An encoder-decoder model does not start the build.
+    """
+    calls: list[str] = []
+    _run_create_py_executor(
+        monkeypatch,
+        sm_version=90,
+        kv_cache_quant_algo=QuantAlgo.NO_QUANT,
+        is_mla_model=False,
+        loaded_config=SimpleNamespace(is_generation=True, is_encoder_decoder=is_encoder_decoder),
+        call_log=calls,
+    )
+
+    if is_encoder_decoder:
+        assert calls == ["ModelEngine"]
+    else:
+        assert calls == ["start_sampling_module_build", "ModelEngine"]
+
+
+def test_non_generation_model_starts_no_sampling_module_build(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A model that does not generate gets its encoder executor without a sampling module build."""
+    calls: list[str] = []
+    encoder_executor = object()
+    monkeypatch.setattr(
+        py_executor_creator,
+        "_load_config_and_create_checkpoint_loader",
+        lambda llm_args, checkpoint_dir: (
+            llm_args,
+            None,
+            SimpleNamespace(is_generation=False, is_encoder_decoder=False),
+        ),
+    )
+    monkeypatch.setattr(
+        py_executor_creator,
+        "start_sampling_module_build",
+        lambda: calls.append("start_sampling_module_build"),
+    )
+    monkeypatch.setattr(
+        py_executor_creator,
+        "_create_scheduled_encoder_executor",
+        lambda *args, **kwargs: encoder_executor,
+    )
+
+    executor = py_executor_creator._create_py_executor(
+        llm_args=_make_llm_args(),
+        _startup_timer=py_executor_creator._StartupTimer("executor_creation"),
+        model_engine_slot=[None],
+        startup_cleanup=ExitStack(),
+        creation_metrics={},
+    )
+
+    assert executor is encoder_executor
+    assert calls == []
 
 
 def test_move_model_engine_metrics_moves_and_clears() -> None:
