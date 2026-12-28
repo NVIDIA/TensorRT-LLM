@@ -2527,3 +2527,70 @@ def test_nvfp4_scatter_writes_physical_p32_data_and_scale_layouts():
     for backing in (k_backing, v_backing, ksf_backing, vsf_backing):
         assert torch.count_nonzero(backing[0]).item() == 0
         assert torch.count_nonzero(backing[-1]).item() == 0
+
+
+@pytest.mark.cpu_only
+def test_metadata_v2_msa_two_phase_prepare_refreshes_shrinking_spec_batch() -> None:
+    """Two-phase MiniMaxM3MsaMetadata.prepare defers _update_msa_kv_lens to stage_host=False."""
+    from tensorrt_llm._torch.attention.metadata.base import Metadata, _Registry
+    from tensorrt_llm._torch.attention.metadata.minimax_m3 import MiniMaxM3MsaMetadata
+
+    meta = MiniMaxM3MsaMetadata.__new__(MiniMaxM3MsaMetadata)
+    Metadata.__init__(meta, _Registry(), SimpleNamespace())
+    meta._msa_fields_ready = True
+    meta._msa_kv_lens_dynamic = True
+    meta._msa_subpage_expanded = True
+    meta._msa_prefill_n_valid_blocks = None
+    meta.num_seqs = 2
+    meta.num_tokens = 4
+    meta.kv_cache_manager = SimpleNamespace(tokens_per_block=4)
+    meta.msa_policy = SimpleNamespace(kv_update=None)
+
+    # Staged full-acceptance lengths [10, 8], then shrunk on device to [7, 4].
+    meta.msa_kv_lens_staged = torch.tensor([10, 8], dtype=torch.int32)
+    meta.kv_lens_cuda = torch.tensor([7, 4], dtype=torch.int32)
+    meta.seq_lens_cuda = torch.tensor([2, 2], dtype=torch.int32)
+    meta.msa_q_batch_row = torch.tensor([0, 0, 1, 1], dtype=torch.int32)
+    meta.msa_q_intra = torch.tensor([0, 1, 0, 1], dtype=torch.int32)
+    meta.msa_block_table = torch.tensor([[5, 6, 7], [8, 9, 10]], dtype=torch.int32)
+
+    meta.msa_seq_lens_cuda = torch.tensor([10, 8], dtype=torch.int32)
+    meta.msa_cu_kv_lens = torch.tensor([0, 10, 18], dtype=torch.int32)
+    meta.msa_out_cache_loc = torch.full((4,), -1, dtype=torch.int32)
+    meta.msa_n_valid_blocks = torch.full((4,), 99, dtype=torch.int32)
+
+    stage_calls: list[str] = []
+    meta._check_beam_width = lambda: stage_calls.append("beam")
+    meta._stage_host_lengths = lambda: stage_calls.append("lengths")
+    meta._set_decode_span = lambda: stage_calls.append("span")
+    meta._build_msa_fields = lambda: stage_calls.append("fields")
+    meta._check_capture_is_pure_decode = lambda: stage_calls.append("capture")
+    meta._build_step_plans = lambda: stage_calls.append("plans")
+    meta._fill_tail_in_forward = lambda: stage_calls.append("tail")
+
+    update_calls = 0
+    real_update = MiniMaxM3MsaMetadata._update_msa_kv_lens
+
+    def _spy_update() -> None:
+        nonlocal update_calls
+        update_calls += 1
+        real_update(meta)
+
+    meta._update_msa_kv_lens = _spy_update  # type: ignore[method-assign]
+
+    # Phase 1: stage_host=True stages host fields and does not call _update_msa_kv_lens().
+    meta.prepare(SimpleNamespace(stage_host=True))
+    assert stage_calls == ["beam", "lengths", "span", "fields", "capture", "plans"]
+    assert update_calls == 0
+    assert meta.msa_seq_lens_cuda.tolist() == [10, 8]
+    assert meta.msa_out_cache_loc.tolist() == [-1, -1, -1, -1]
+    assert meta.msa_n_valid_blocks.tolist() == [99, 99, 99, 99]
+
+    # Phase 2: stage_host=False refreshes lengths, slots, and valid-block counts in place.
+    meta.prepare(SimpleNamespace(stage_host=False))
+    assert update_calls == 1
+    assert meta._msa_subpage_expanded is False
+    assert meta.msa_seq_lens_cuda.tolist() == [7, 4]
+    assert meta.msa_cu_kv_lens.tolist() == [0, 7, 11]
+    assert meta.msa_out_cache_loc.tolist() == [25, 26, 34, 35]
+    assert meta.msa_n_valid_blocks.tolist() == [2, 2, 1, 1]

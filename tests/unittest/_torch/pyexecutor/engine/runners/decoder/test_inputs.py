@@ -647,6 +647,99 @@ def test_recurrent_chunk_size_reaches_graph_metadata_on_attention_only_rank() ->
     assert decoder.setup_attention(manager) is metadata
 
 
+@pytest.mark.cpu_only
+def test_metadata_v2_prepare_and_preprocess_overlap_offsets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.attention.backends import interface as interface_module
+    from tensorrt_llm._torch.attention.backends.fmha import registry as fmha_registry
+    from tensorrt_llm._torch.attention.metadata import core as core_module
+    from tensorrt_llm._torch.attention.metadata.base import build_metadata
+    from tensorrt_llm._torch.attention.metadata.batch_inputs import MetadataConfig
+    from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import inputs as inputs_module
+
+    orig_empty = torch.empty
+
+    def cpu_empty(*args: object, **kwargs: object) -> torch.Tensor:
+        if kwargs.get("device") == "cuda":
+            kwargs = {**kwargs, "device": "cpu"}
+        return orig_empty(*args, **kwargs)
+
+    monkeypatch.setattr(
+        interface_module.AttentionMetadata,
+        "get_empty",
+        staticmethod(
+            lambda buffers, tensor_shape, dtype, cache_name, capture_graph=False: torch.zeros(
+                tensor_shape, dtype=dtype
+            )
+        ),
+    )
+    monkeypatch.setattr(torch, "empty", cpu_empty)
+    monkeypatch.setattr(core_module, "prefer_pinned", lambda: False)
+    monkeypatch.setattr(inputs_module, "prefer_pinned", lambda: False)
+    monkeypatch.setattr(fmha_registry, "step_planning_fmha_lib_classes", lambda: ())
+
+    kv_mgr = SimpleNamespace(
+        num_pools=1,
+        max_blocks_per_seq=4,
+        max_seq_len=64,
+        tokens_per_block=16,
+        host_kv_cache_block_offsets=torch.zeros((1, 4, 2, 4), dtype=torch.int32),
+        copy_batch_block_offsets=lambda *args, **kwargs: None,
+    )
+    cfg = MetadataConfig(
+        max_num_requests=4,
+        max_num_tokens=16,
+        max_num_sequences=4,
+        kv_cache_manager=kv_mgr,
+    )
+    attn_metadata = build_metadata([TrtllmCoreMetadata], cfg)
+    assert isinstance(attn_metadata, TrtllmCoreMetadata)
+
+    preparer = object.__new__(DecoderInputPreparer)
+    preparer._backend_step_inputs = lambda *args, **kwargs: None
+    preparer._buffers = SimpleNamespace(
+        previous_pos_id_offsets_cuda=torch.tensor([-2, -1], dtype=torch.int32),
+        previous_kv_lens_offsets_cuda=torch.tensor([-2, -1], dtype=torch.int32),
+    )
+
+    host = HostInputs(
+        use_mrope=False,
+        mrope_dummy_seq_slot=0,
+        extra_inputs=_NO_EXTRA_INPUTS,
+        context_prompt_lookahead=None,
+    )
+    host.lists.sequence_lengths.extend([1, 1])
+    host.lists.request_ids.extend([10, 20])
+    host.lists.prompt_lengths.extend([5, 8])
+    host.lists.num_cached_tokens_per_seq.extend([10, 20])
+    scheduled = ScheduledRequests()
+
+    for jit_warmup in (True, False):
+        preparer._prepare_metadata_v2(
+            host,
+            scheduled,
+            attn_metadata,
+            spec_config=None,
+            enable_spec_decode=False,
+            trtllm_gen_jit_warmup=jit_warmup,
+        )
+        assert attn_metadata.trtllm_gen_jit_warmup is jit_warmup
+        assert attn_metadata.kv_lens_cuda_runtime.tolist() == [11, 21]
+
+    for _ in range(2):
+        step_inputs_dict = {
+            "input_ids": torch.zeros(2, dtype=torch.int32),
+            "position_ids": torch.tensor([[10, 20]], dtype=torch.int32),
+        }
+        preparer._preprocess_metadata_v2(
+            step_inputs_dict, attn_metadata, has_kv_lens_correction=True
+        )
+        assert step_inputs_dict["position_ids"][0].tolist() == [8, 19]
+        assert attn_metadata.kv_lens_cuda_runtime.tolist() == [9, 20]
+
+
 class DecoderInputPreparerTestCase(unittest.TestCase):
     def test_prepare_inputs_returns_steady_gen_fast_inputs(self) -> None:
         for backend in PrefillCudaGraphBackend:
