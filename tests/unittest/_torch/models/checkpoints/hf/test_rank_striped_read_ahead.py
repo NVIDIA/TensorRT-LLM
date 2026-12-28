@@ -1162,7 +1162,9 @@ def test_mapping_and_materialization_failures_never_retry(tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize("checkpoint_io_policy", ["native", "rank_striped_read_ahead"])
-def test_packed_weights_support_wider_dtype_views(tmp_path, monkeypatch, checkpoint_io_policy):
+def test_packed_weights_support_wider_dtype_views(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, checkpoint_io_policy: str
+) -> None:
     monkeypatch.setattr(weight_loader_module, "local_mpi_rank", lambda: 0)
     monkeypatch.setattr(weight_loader_module, "local_mpi_size", lambda: 1)
     monkeypatch.setattr(weight_loader_module, "local_mpi_barrier", lambda: None)

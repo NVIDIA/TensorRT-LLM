@@ -1377,7 +1377,8 @@ class HfWeightLoader(BaseWeightLoader):
                 for name, info in header.items() if name != "__metadata__"
                 for begin, end in [info["data_offsets"]]
             }
-        # A dtype or tensor offset that a view cannot express.
+        # A dtype without a torch view, or a byte span that does not fit
+        # the dtype and shape.
         except (KeyError, TypeError, RuntimeError):
             return safetensors.torch.load_file(file)
 
