@@ -1794,6 +1794,10 @@ def test_slurm_run_canonicalizes_fat_sqsh_symlink_rootdir(tmp_path: Path) -> Non
     (real_src / "jenkins" / "scripts" / "slurm_env_setup.sh").write_text(
         "slurm_setup_runtime_env() { export LD_LIBRARY_PATH=/tmp/lib; }\n"
     )
+    shutil.copy(
+        REPO_ROOT / "jenkins" / "scripts" / "slurm_kernel_cache.sh",
+        real_src / "jenkins" / "scripts" / "slurm_kernel_cache.sh",
+    )
     (real_src / "jenkins" / "scripts" / "run_tests.py").write_text("import sys; sys.exit(0)\n")
     (real_src / "tests" / "test_common").mkdir(parents=True)
     (real_src / "tests" / "test_common" / "s3_output.py").write_text("import sys; sys.exit(0)\n")
@@ -1826,7 +1830,11 @@ def test_slurm_run_canonicalizes_fat_sqsh_symlink_rootdir(tmp_path: Path) -> Non
     )
 
     symlink_src = str(resource_dir / "TensorRT-LLM" / "src")
-    env = {k: v for k, v in os.environ.items() if k != "BASH_ENV" and not k.startswith("SLURM_")}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k != "BASH_ENV" and not k.startswith(("SLURM_", "TRTLLM_CI_KERNEL_CACHE_"))
+    }
     env.update(
         {
             "PATH": os.pathsep.join((str(bin_dir), env.get("PATH", os.defpath))),

@@ -84,12 +84,14 @@ kernel_cache_load() {
 }
 
 # In slurm_run.sh, on every rank, before a single-node run clears the Slurm variables and before
-# the rank barrier: note where the task runs. In a named run, the task also marks its start on its
-# node, so that every task of the node has marked its start before any of them runs a test.
+# the rank barrier: note where the task runs, and which tasks the step has.
 kernel_cache_init() {
     [ -n "${TRTLLM_CI_KERNEL_CACHE_STORE:-}" ] && [ -n "${jobWorkspace:-}" ] || return 0
     _kc_localid="${SLURM_LOCALID:-0}"
     _kc_nodeid="${SLURM_NODEID:-0}"
+    _kc_procid="${SLURM_PROCID:-0}"
+    _kc_ntasks="${SLURM_STEP_NUM_TASKS:-${SLURM_NTASKS:-1}}"
+    [[ "$_kc_ntasks" =~ ^[1-9][0-9]*$ ]] || _kc_ntasks=1
     _kc_nnodes="${SLURM_STEP_NUM_NODES:-${SLURM_JOB_NUM_NODES:-1}}"
     if [ -n "${DISAGG_SERVING_TYPE:-}" ]; then
         # The steps of a disaggregated run span some of the job's nodes; its install, which loads,
@@ -97,18 +99,27 @@ kernel_cache_init() {
         _kc_nnodes="${SLURM_JOB_NUM_NODES:-1}"
     fi
     _kc_state_dir="$jobWorkspace/kernel_cache_job_${SLURM_JOB_ID:-local}"
-    _kc_tasks_dir="$_kc_state_dir/tasks_step${SLURM_STEP_ID:-0}_node${_kc_nodeid}"
+    # The exit code of the tests of each task of the step, by SLURM_PROCID (kernel_cache_finish).
+    _kc_exits_dir="$_kc_state_dir/exits_step${SLURM_STEP_ID:-0}"
     if [ -n "${TRTLLM_CI_KERNEL_CACHE_NAME:-}" ] && [ -z "${DISAGG_SERVING_TYPE:-}" ]; then
-        { mkdir -p "$_kc_tasks_dir" && : > "$_kc_tasks_dir/${_kc_localid}.started"; } || true
+        mkdir -p "$_kc_exits_dir" || true
     fi
 }
 
-# Whether every task that marked its start on this node has marked the end of its tests.
-_kernel_cache_node_ended() {
-    local started ended
-    started=("$_kc_tasks_dir"/*.started)
-    ended=("$_kc_tasks_dir"/*.ended)
-    [ -e "${ended[0]}" ] && [ "${#ended[@]}" -ge "${#started[@]}" ]
+# Prints 0 when every task of the step recorded the exit code 0, the code of the first task that
+# recorded another one, and nothing while a task has not recorded its code.
+_kernel_cache_step_verdict() {
+    local task code missing=0
+    for ((task = 0; task < _kc_ntasks; task++)); do
+        code=$(cat "$_kc_exits_dir/$task" 2>/dev/null) || code=""
+        if [ -z "$code" ]; then
+            missing=1
+        elif [ "$code" != "0" ]; then
+            echo "$code"
+            return 0
+        fi
+    done
+    [ "$missing" = "1" ] || echo 0
 }
 
 # Adds the kernels of the kernel cache directory that the store lacks, as node $1 of the run, if
@@ -151,40 +162,35 @@ kernel_cache_export() {
     export TRTLLM_CI_KERNEL_CACHE_NODES="${_kc_nnodes:-1}"
 }
 
-# After the tests, on every rank, with the exit code of the rank's tests: rank 0 records the job's
-# result. In a named run, each task marks the end of its tests, and the first task of each node
-# then adds the node's new kernels to the store if the job passed, once every task of the node has
-# ended its tests: a task that still runs can leave a file of the kernel cache directory half
-# written. The first task waits 15 minutes at most for both, and without them adds nothing. A
+# After the tests, on every rank, with the exit code of the rank's tests. In a named run, each task
+# records its exit code. The first task of each node then adds the node's new kernels to the store
+# once every task of the step recorded the exit code 0: the step passed, and no task can still be
+# writing a file of the kernel cache directory. The first task waits 15 minutes at most for the
+# codes, and without them adds nothing. It adds nothing as soon as a task records another code. A
 # passed job of one node then prunes the store. A failed job adds nothing and quarantines nothing:
 # a failure does not tell which kernels of the store, if any, it came from.
 # The servers of a disaggregated run stop before its benchmark decides whether the run passed, so
 # its steps store nothing here: its last step does, with kernel_cache_store_node.
 kernel_cache_finish() {
     local exit_code="$1"
-    [ -n "${_kc_state_dir:-}" ] && [ -z "${DISAGG_SERVING_TYPE:-}" ] || return 0
-    if [ "${SLURM_PROCID:-0}" = "0" ]; then
-        { printf '%s\n' "$exit_code" > "$_kc_state_dir/verdict.tmp" &&
-            mv -f "$_kc_state_dir/verdict.tmp" "$_kc_state_dir/verdict"; } || true
-    fi
-    [ -n "${TRTLLM_CI_KERNEL_CACHE_NAME:-}" ] || return 0
-    : > "$_kc_tasks_dir/${_kc_localid}.ended" || true
+    [ -n "${_kc_state_dir:-}" ] && [ -z "${DISAGG_SERVING_TYPE:-}" ] &&
+        [ -n "${TRTLLM_CI_KERNEL_CACHE_NAME:-}" ] || return 0
+    { printf '%s\n' "$exit_code" > "$_kc_exits_dir/.${_kc_procid}.tmp" &&
+        mv -f "$_kc_exits_dir/.${_kc_procid}.tmp" "$_kc_exits_dir/${_kc_procid}"; } || true
     [ "${_kc_localid:-}" = "0" ] || return 0
 
     local deadline=$((SECONDS + 900)) verdict="" start_ms
-    while [ "$SECONDS" -lt "$deadline" ]; do
-        verdict=$(cat "$_kc_state_dir/verdict" 2>/dev/null) || verdict=""
-        if [ -n "$verdict" ] && { [ "$verdict" != "0" ] || _kernel_cache_node_ended; }; then
-            break
-        fi
+    while :; do
+        verdict=$(_kernel_cache_step_verdict)
+        [ -z "$verdict" ] && [ "$SECONDS" -lt "$deadline" ] || break
         sleep 5
     done
     start_ms=$(_kernel_cache_now_ms)
-    if [ "$verdict" = "0" ] && ! _kernel_cache_node_ended; then
-        echo "Not storing the kernels of node ${_kc_nodeid}: not every task of the node ended its tests"
-    elif [ "$verdict" = "0" ]; then
-        _kernel_cache_store "$_kc_nodeid"
-    fi
+    case "$verdict" in
+        0) _kernel_cache_store "$_kc_nodeid" ;;
+        "") echo "Not storing the kernels of node ${_kc_nodeid}: not every task of the step recorded its exit code" ;;
+        *) echo "Not storing the kernels of node ${_kc_nodeid}: a task of the step ended with exit code $verdict" ;;
+    esac
     _kernel_cache_phase "{\"v\":1,\"layer\":\"L3\",\"kind\":\"phase\",\"phase_id\":\"kernel_cache_store\",\"start_ms\":${start_ms},\"end_ms\":$(_kernel_cache_now_ms),\"meta\":{\"verdict\":\"${verdict}\"}}"
     if [ "$verdict" = "0" ]; then
         _kernel_cache_prune "${_kc_nnodes:-}"
@@ -194,8 +200,8 @@ kernel_cache_finish() {
 
 # The last step of a disaggregated run, which jenkins/scripts/perf/disaggregated/
 # slurm_launch_draft.sh starts on one task of each node once the benchmark passed and every server
-# has exited: in a named run, add the node's new kernels to the store. A job of one node then
-# prunes the store.
+# step ended with exit code 0: in a named run, add the node's new kernels to the store. A job of one
+# node then prunes the store.
 kernel_cache_store_node() {
     [ -n "${TRTLLM_CI_KERNEL_CACHE_STORE:-}" ] && [ -n "${TRTLLM_CI_KERNEL_CACHE_NAME:-}" ] &&
         [ -n "${jobWorkspace:-}" ] || return 0

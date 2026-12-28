@@ -36,13 +36,16 @@ starts afresh only the units of its caches.
   units, it leaves the directory empty and prints ``cold``. Either way, the directory is then one
   that ``load`` may replace again.
 * ``store`` adds the units of the directory that the pool lacks, in a record of the job's own, and
-  lists the units of the pool that the job read, which loads do not read. A unit that the load
-  copied and that a prune removed since is added again only if the job read it. It removes
-  nothing.
+  lists the units of the pool that the job read, which loads do not read. It does not add again a
+  unit that the load copied and that a prune or a quarantine removed since. Of the objects that
+  the load found missing or damaged, it writes again those that the job built with the same
+  contents, and removes the other damaged ones. It removes nothing else.
 * ``prune`` removes from every type of the store the units that no job added or read in the last
-  ``--keep-days`` days, unless another prune did so in the last hour or so. Nothing else removes
-  units, so a store that no job prunes only grows.
-* ``quarantine`` keeps later loads from using the units that the jobs of one run added.
+  ``--keep-days`` days, unless another prune did so in the last hour or so, and the units whose
+  objects are missing, which a later store can add again. Nothing else removes units, so a store
+  that no job prunes only grows.
+* ``quarantine`` keeps later loads from using the units that the jobs of one run added to any type
+  of the store.
 * ``usage`` reports which of the files that ``load`` copied the processes read since, and which
   they added.
 
@@ -50,13 +53,18 @@ Jobs on any number of hosts can load, store and prune one store at the same time
 
 * A job writes each file of the pool under a temporary name, then links or renames it into place.
   Other jobs thus see all of the file or none of it. No file changes in place.
-* An object keeps the contents of a file under their sha256 and is never replaced. Of the jobs
-  that store the same contents at the same time, the first keeps its object.
+* An object keeps the contents of a file under their sha256. Of the jobs that store the same
+  contents at the same time, the first keeps its object. Only an object whose contents do not
+  match their sha256 is replaced.
 * Each job writes records of its own, each after the objects that it names.
 * Of the jobs that prune at the same time, one prunes a type. Two prunes of a type start an hour
   apart at least.
 * A prune removes an object only when no record named it for a day (:data:`GRACE_SECONDS`). A load
   that read a record before a prune thus still finds the objects of the record.
+* A store can name an object again while a prune removes it. The prune therefore renames each
+  object first. It puts the object back if a record that it reads after the rename names it, or if
+  the object changed since. The store writes each object again that it finds missing after it
+  wrote its record.
 * A load leaves out a unit that it cannot copy whole, and the processes then build it again.
 
 Run the script as ``python3 -I <path of this file>``; ``python3 -m tensorrt_llm.kernel_cache`` also
@@ -82,9 +90,9 @@ import sysconfig
 import threading
 import time
 import traceback
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Callable, Mapping, MutableMapping
 from pathlib import Path, PurePosixPath
-from typing import BinaryIO
+from typing import BinaryIO, TypeVar
 
 #: Names the directory of the kernel cache.
 KERNEL_CACHE_DIR_ENV = "TRTLLM_KERNEL_CACHE_DIR"
@@ -110,6 +118,8 @@ PRUNE_INTERVAL = 3600.0
 #: Seconds that an object stays in the pool after no record names it, as does an unfinished file
 #: after its last change.
 GRACE_SECONDS = 24 * 3600
+#: Name prefix that a prune gives an object before it removes the object (:func:`prune_pool`).
+PRUNED = ".pruned-"
 #: Marks a kernel cache directory that ``load`` made, which a later ``load`` may replace.
 MARKER = ".trtllm_kernel_cache.json"
 #: Python distributions whose versions a type key can name (:attr:`Cache.pool_key`).
@@ -142,12 +152,14 @@ class Cache:
         exclude: Paths under ``subdir`` that the store does not keep.
         ninja_sources: Distributions whose installed files the cache's ninja builds compile. pip
             gives the files it installs the install time as mtime, which makes ninja rebuild every
-            loaded output, so a warm load gives their files :data:`SOURCE_MTIME`. Each one is in
-            :data:`VERSIONED_DISTRIBUTIONS`, so a loaded build was compiled from the same files.
+            loaded output, so a warm load gives their files :data:`SOURCE_MTIME`. The type key of
+            the cache names a digest of the files that the RECORD of each one lists
+            (:func:`_distribution_files`), so a loaded build was compiled from the same files, also
+            when two builds of a distribution have the same version.
         pool_key: What the type key of the cache's units names besides the GPU architecture, the
-            Python ABI and the digest of ``source_tree``: ``"cuda"`` (the CUDA version),
-            ``"driver"`` (the GPU driver version) or distributions of
-            :data:`VERSIONED_DISTRIBUTIONS`.
+            Python ABI, the digest of ``source_tree`` and the files of ``ninja_sources``:
+            ``"cuda"`` (the CUDA version), ``"driver"`` (the GPU driver version) or distributions
+            of :data:`VERSIONED_DISTRIBUTIONS`.
         node_files: Names of files, at any depth, that describe the cache of one node rather than
             a kernel, which the store leaves out.
     """
@@ -213,6 +225,10 @@ NOT_KEPT = {
 
 class StoreError(Exception):
     """A store, or a part of it, that cannot be used."""
+
+
+class BadObject(StoreError):
+    """An object of the pool that is missing or whose contents do not match its record."""
 
 
 def log(message: str) -> None:
@@ -384,6 +400,20 @@ def _distribution_versions() -> dict[str, str]:
     return versions
 
 
+def _distribution_files(name: str) -> str:
+    """A digest of the files that the RECORD of distribution ``name`` lists with a hash.
+
+    The digest is ``"none"`` when the distribution is not installed or has no RECORD.
+    """
+    rows = sorted((recorded_name, recorded) for _, recorded_name, recorded in _record_rows(name))
+    if not rows:
+        return "none"
+    digest = hashlib.sha256()
+    for recorded_name, recorded in rows:
+        digest.update(f"{recorded_name}\0{recorded}\n".encode())
+    return digest.hexdigest()[:16]
+
+
 def _check_owned(path: Path, info: os.stat_result | None = None) -> os.stat_result:
     """Raise unless ``path`` is a directory or file of this user that others cannot change."""
     info = info or os.lstat(path)
@@ -416,15 +446,21 @@ def _copy_file(src: Path, dst: Path, root: str, entry: list, deadline: float) ->
     """Copy an entry's file, checking its size, owner and sha256, with its mtime and mode.
 
     ``root`` is the real path of the directory of objects, which ``src`` must not leave.
+
+    Raises:
+        BadObject: ``src`` is missing, or its size or sha256 does not match the entry.
     """
     size, sha256, mtime_ns, mode = entry
     if time.monotonic() > deadline:
         raise TimeoutError("ran out of time")
     if not os.path.realpath(src).startswith(root + os.sep):
         raise StoreError(f"{src} leaves {root}")
-    info = _check_owned(src)
+    try:
+        info = _check_owned(src)
+    except FileNotFoundError as error:
+        raise BadObject(f"{src} is missing") from error
     if not stat.S_ISREG(info.st_mode) or info.st_size != size:
-        raise StoreError(f"{src} does not match its entry")
+        raise BadObject(f"{src} does not match its entry")
     digest = hashlib.sha256()
     with open(src, "rb") as fin, open(dst, "xb") as fout:
         while chunk := fin.read(_CHUNK):
@@ -433,7 +469,7 @@ def _copy_file(src: Path, dst: Path, root: str, entry: list, deadline: float) ->
             if time.monotonic() > deadline:
                 raise TimeoutError("ran out of time")
     if digest.hexdigest() != sha256:
-        raise StoreError(f"{src} does not match its sha256")
+        raise BadObject(f"{src} does not match its sha256")
     os.chmod(dst, (int(mode) & 0o755) | 0o600)
     os.utime(dst, ns=(int(mtime_ns), int(mtime_ns)))
 
@@ -457,12 +493,29 @@ def _run_all(pool: concurrent.futures.Executor, calls: list[tuple]) -> list:
     return [future.result() for future in futures]
 
 
+def _read_marker(directory: Path) -> dict | None:
+    """The marker of a kernel cache directory that ``load`` made, or None.
+
+    The marker must be a regular file, not a link, that records the time of the load.
+    """
+    path = directory / MARKER
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return None
+        marker = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(marker, dict) or not isinstance(marker.get("loaded_at_ns"), int):
+        return None
+    return marker
+
+
 def _remove_cache_dir(path: Path) -> None:
     """Remove a kernel cache directory that ``load`` made, or an empty one; raise for others."""
     if not os.path.lexists(path):
         return
     if not path.is_symlink() and path.is_dir():
-        if (path / MARKER).is_file():
+        if _read_marker(path) is not None:
             shutil.rmtree(path)
             return
         if not any(path.iterdir()):
@@ -471,15 +524,19 @@ def _remove_cache_dir(path: Path) -> None:
     raise StoreError(f"{path} exists and was not made by load")
 
 
-def _make_cache_dir(path: Path, info: dict) -> None:
+def _make_cache_dir(path: Path, info: dict) -> dict:
     """Make a kernel cache directory that a later ``load`` may replace.
 
     Its marker records ``info`` and when it was made, which :func:`usage` takes as the time of the
     load: the files that a load copies keep the older mtimes of their builds.
+
+    Returns:
+        The marker.
     """
     path.mkdir(mode=0o755)
     marker = {**info, "loaded_at_ns": time.time_ns()}
     (path / MARKER).write_text(json.dumps(marker), encoding="utf-8")
+    return marker
 
 
 def _file_hash(path: Path) -> str:
@@ -599,8 +656,9 @@ def collect_units(root: Path, digests: Mapping[str, str]) -> dict[str, dict[str,
 def node_versions() -> dict[str, str] | None:
     """What the type keys of this node name, or None when it cannot tell.
 
-    The GPU architecture and driver, the CUDA version, the Python ABI and the versions of
-    :data:`VERSIONED_DISTRIBUTIONS`.
+    The GPU architecture and driver, the CUDA version, the Python ABI, the versions of
+    :data:`VERSIONED_DISTRIBUTIONS`, and the files of each :attr:`Cache.ninja_sources` as
+    ``<distribution>-files``.
     """
     gpu = _query_gpu("compute_cap", "driver_version")
     architecture = _gpu_architecture(gpu[0]) if gpu else None
@@ -608,12 +666,14 @@ def node_versions() -> dict[str, str] | None:
     abi = sysconfig.get_config_var("SOABI")
     if architecture is None or cuda is None or not abi or not re.fullmatch(r"[0-9.]+", gpu[1]):
         return None
+    sources = sorted({name for cache in CACHES for name in cache.ninja_sources})
     return {
         "architecture": architecture,
         "driver": gpu[1],
         "cuda": cuda,
         "abi": abi,
         **_distribution_versions(),
+        **{f"{name}-files": _distribution_files(name) for name in sources},
     }
 
 
@@ -632,6 +692,11 @@ class UnitType:
     key: dict
 
 
+def _type_name(unit_type: UnitType) -> str:
+    """The path of ``unit_type`` in the pool, ``<architecture>-<ABI>/<subdir>/<digest>``."""
+    return "/".join(unit_type.path.parts[-3:])
+
+
 def unit_types(
     store: Path, versions: Mapping[str, str], digests: Mapping[str, str]
 ) -> dict[str, UnitType]:
@@ -643,6 +708,8 @@ def unit_types(
     types = {}
     for cache in CACHES:
         key = {name: versions[name] for name in cache.pool_key}
+        for name in cache.ninja_sources:
+            key[f"{name}-files"] = versions[f"{name}-files"]
         if cache.source_tree:
             if cache.source_tree not in digests:
                 continue
@@ -705,10 +772,24 @@ class Record:
         return self.data["used"]
 
 
-def read_record(path: Path, cache: Cache) -> Record | None:
-    """The record at ``path``, or None when it is foreign or invalid.
+def _exists(path: Path) -> bool:
+    """Whether ``path`` exists; raises the errors other than a missing file."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return True
 
-    Each file of a unit must belong to the unit by :func:`unit_key`.
+
+def read_record(path: Path, cache: Cache, strict: bool = False) -> Record | None:
+    """The record at ``path``, or None when it is gone, foreign or invalid.
+
+    Each file of a unit must belong to the unit by :func:`unit_key`. A record whose quarantine
+    cannot be checked is skipped too.
+
+    Args:
+        strict: Raise the errors other than a missing file, instead of skipping the record, so
+            that a prune never takes a record that it could not read for one that names nothing.
     """
     try:
         if not stat.S_ISREG(_check_owned(path).st_mode):
@@ -723,6 +804,7 @@ def read_record(path: Path, cache: Cache) -> Record | None:
             and isinstance(data.get("published_at"), (int, float))
             and isinstance(data.get("units"), dict)
             and isinstance(data.get("used"), list)
+            and all(isinstance(unit, str) for unit in data["used"])
         ):
             raise StoreError(f"{path} is not a record of units")
         for unit, files in data["units"].items():
@@ -731,15 +813,26 @@ def read_record(path: Path, cache: Cache) -> Record | None:
             for name, entry in files.items():
                 if unit_key(cache, _relative(name)) != unit or not _valid_entry(entry):
                     raise StoreError(f"{name!r} is not a file of unit {unit!r}")
-    except (OSError, ValueError, StoreError) as error:
+        quarantined = _exists(path.parent.parent / QUARANTINE_DIR / path.name)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        if strict:
+            raise
         log(f"skipping {path}: {error}")
         return None
-    quarantined = os.path.lexists(path.parent.parent / QUARANTINE_DIR / path.name)
+    except (ValueError, StoreError) as error:
+        log(f"skipping {path}: {error}")
+        return None
     return Record(path, data, quarantined)
 
 
-def list_records(unit_type: UnitType) -> list[Record]:
-    """The records of ``unit_type``, oldest first, quarantined ones included."""
+def list_records(unit_type: UnitType, strict: bool = False) -> list[Record]:
+    """The records of ``unit_type``, oldest first, quarantined ones included.
+
+    Args:
+        strict: Raise the errors that reading a record gives (:func:`read_record`).
+    """
     directory = unit_type.path / UNITS
     if not directory.is_dir():
         return []
@@ -747,7 +840,7 @@ def list_records(unit_type: UnitType) -> list[Record]:
     for path in directory.iterdir():
         if path.name.startswith(".") or path.suffix != ".json":
             continue
-        record = read_record(path, unit_type.cache)
+        record = read_record(path, unit_type.cache, strict)
         if record is not None:
             records.append(record)
     records.sort(key=lambda r: (r.data["published_at"], r.path.name))
@@ -764,22 +857,27 @@ def pool_units(records: list[Record]) -> dict[str, dict[str, list]]:
     return units
 
 
-def _load_unit(objects: str, base: Path, files: dict[str, list], deadline: float) -> str | None:
+def _load_unit(
+    objects: str, base: Path, files: dict[str, list], deadline: float
+) -> tuple[str, str | None] | None:
     """Copy one unit's files from the directory ``objects`` to ``base``.
 
     Returns:
-        None, or why the unit was not copied; its copied files are then removed.
+        None, or why the unit was not copied, with the sha256 of the object that was missing or
+        damaged, if one was. The unit's copied files are then removed.
     """
     copied = []
+    sha256 = None
     try:
         for name, entry in files.items():
+            sha256 = entry[1]
             dst = base / _relative(name)
             copied.append(dst)
-            _copy_file(Path(objects, entry[1][:2], entry[1]), dst, objects, entry, deadline)
+            _copy_file(Path(objects, sha256[:2], sha256), dst, objects, entry, deadline)
     except (OSError, StoreError, TimeoutError) as error:
         for path in copied:
             path.unlink(missing_ok=True)
-        return str(error) or type(error).__name__
+        return str(error) or type(error).__name__, sha256 if isinstance(error, BadObject) else None
     return None
 
 
@@ -805,6 +903,9 @@ def load_pool(store: Path, dest: Path, timeout: float, reserve_bytes: int) -> tu
     timeout passes; the load is cold when it copies none. After a warm load,
     :func:`settle_ninja_sources` lets ninja take the loaded builds as current.
 
+    The marker of ``dest`` lists, by type, the objects that were missing or damaged
+    (``bad_objects``), which :func:`publish_units` writes again or removes.
+
     Returns:
         ``"warm:<name>"``, where ``<name>`` is the newest run that added units of these types, or
         ``"cold"``, and a summary of the load. ``dest`` then holds the loaded units, or no caches
@@ -820,14 +921,17 @@ def load_pool(store: Path, dest: Path, timeout: float, reserve_bytes: int) -> tu
         log(f"using no caches: {error}")
         return "cold", summary
     partial = dest.with_name(f"{dest.name}.partial-{os.getpid()}")
+    # By type: the objects that were missing or damaged.
+    bad: dict[str, set[str]] = {}
     try:
         versions = node_versions()
         if versions is None:
             raise StoreError("cannot tell which units this node can use")
         digests = source_digests()
         dirs = cache_dirs(partial, digests)
-        # Per unit: the type's objects directory, the cache directory and the unit's files.
-        plan: list[tuple[str, Path, dict[str, list]]] = []
+        # Per unit: the type's objects directory, the cache directory, the unit's files and the
+        # type's name in the store.
+        plan: list[tuple[str, Path, dict[str, list], str]] = []
         records = 0
         adders = []
         for name, unit_type in unit_types(store, versions, digests).items():
@@ -836,29 +940,42 @@ def load_pool(store: Path, dest: Path, timeout: float, reserve_bytes: int) -> tu
             records += len(found)
             adders += [record for record in found if record.units and not record.quarantined]
             objects = os.path.realpath(unit_type.path / OBJECTS)
-            plan += [(objects, dirs[name], files) for files in pool_units(found).values()]
+            label = _type_name(unit_type)
+            plan += [(objects, dirs[name], files, label) for files in pool_units(found).values()]
         if not plan:
             raise StoreError("the pool has no units for this node")
         newest = max(adders, key=lambda record: (record.data["published_at"], record.path.name))
-        total = sum(entry[0] for _, _, files in plan for entry in files.values())
+        total = sum(entry[0] for _, _, files, _ in plan for entry in files.values())
         free = shutil.disk_usage(dest.parent).free
         if free < total + reserve_bytes:
             raise StoreError(f"{free} bytes free for units of {total} bytes")
-        _make_cache_dir(partial, {"store": str(store)})
-        for _, base, files in plan:
+        marker = _make_cache_dir(partial, {"store": str(store)})
+        for _, base, files, _ in plan:
             for name in files:
                 (base / _relative(name)).parent.mkdir(parents=True, exist_ok=True)
         with concurrent.futures.ThreadPoolExecutor(_COPY_WORKERS) as pool:
-            errors = list(pool.map(lambda item: _load_unit(*item, deadline), plan))
-        for (_, base, files), error in zip(plan, errors):
-            if error is not None:
-                _remove_empty_dirs(base, files)
-        loaded = [files for (_, _, files), error in zip(plan, errors) if error is None]
-        failed = [error for error in errors if error is not None]
+            futures = [
+                pool.submit(_load_unit, objects, base, files, deadline)
+                for objects, base, files, _ in plan
+            ]
+            results = [future.result() for future in futures]
+        loaded = []
+        failed = []
+        for (_, base, files, label), result in zip(plan, results):
+            if result is None:
+                loaded.append(files)
+                continue
+            _remove_empty_dirs(base, files)
+            failed.append(result[0])
+            if result[1] is not None:
+                bad.setdefault(label, set()).add(result[1])
         if not loaded:
             raise StoreError(
                 f"copied none of {len(plan)} units, the first failing because {failed[0]}"
             )
+        if bad:
+            marker["bad_objects"] = {label: sorted(shas) for label, shas in bad.items()}
+            (partial / MARKER).write_text(json.dumps(marker), encoding="utf-8")
         os.rename(partial, dest)
         if failed:
             log(f"left out {len(failed)} of {len(plan)} units, the first because {failed[0]}")
@@ -868,12 +985,16 @@ def load_pool(store: Path, dest: Path, timeout: float, reserve_bytes: int) -> tu
             bytes=sum(entry[0] for files in loaded for entry in files.values()),
             records=records,
             failed_units=len(failed),
+            bad_objects=sum(len(shas) for shas in bad.values()),
         )
         state = f"warm:{newest.name}"
     except (OSError, ValueError, StoreError, TimeoutError) as error:
         log(f"starting cold: {error}")
         shutil.rmtree(partial, ignore_errors=True)
-        _make_cache_dir(dest, {"store": str(store)})
+        info: dict = {"store": str(store)}
+        if bad:
+            info["bad_objects"] = {label: sorted(shas) for label, shas in bad.items()}
+        _make_cache_dir(dest, info)
         state = "cold"
     if state != "cold":
         summary["settled_sources"], summary["changed_sources"] = settle_ninja_sources()
@@ -883,12 +1004,8 @@ def load_pool(store: Path, dest: Path, timeout: float, reserve_bytes: int) -> tu
 
 def _loaded_at(source: Path) -> int | None:
     """When ``load`` made the kernel cache directory ``source``, from its marker."""
-    try:
-        marker = json.loads((source / MARKER).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    value = marker.get("loaded_at_ns") if isinstance(marker, dict) else None
-    return value if isinstance(value, int) else None
+    marker = _read_marker(source)
+    return marker["loaded_at_ns"] if marker is not None else None
 
 
 def _file_usage(path: Path, loaded_at: int | None) -> tuple[os.stat_result, bool, bool] | None:
@@ -924,19 +1041,52 @@ def _read_file(src: Path, deadline: float, out: BinaryIO | None = None) -> tuple
     return digest.hexdigest(), size
 
 
+def _write_object(
+    src: Path, final: Path, sha256: str, size: int, deadline: float, replace: bool = False
+) -> None:
+    """Copy ``src``, which has the contents ``sha256`` of ``size`` bytes, to the object ``final``.
+
+    The copy is written next to the object, which spreads the files that the jobs storing at the
+    same time create over the subdirectories of the objects. Then the copy is linked into place:
+    of the jobs that write the same object at the same time, the first one wins and the others
+    drop their copies. An object in place is thus not replaced, as on a shared file system,
+    replacing a file while another client touches it fails that client's call.
+
+    Args:
+        replace: Replace the object at ``final`` with the copy, for an object that is damaged.
+    """
+    final.parent.mkdir(mode=0o755, exist_ok=True)
+    incoming = final.with_name(
+        f".incoming-{socket.gethostname()}-{os.getpid()}-{threading.get_ident()}"
+    )
+    try:
+        with open(incoming, "wb") as fout:
+            copied = _read_file(src, deadline, fout)
+        if copied != (sha256, size):
+            raise StoreError(f"{src} changed while it was stored")
+        os.chmod(incoming, 0o444)
+        if replace:
+            os.replace(incoming, final)
+        else:
+            try:
+                os.link(incoming, final)
+            except FileExistsError:
+                # Another job wrote the same contents first.
+                pass
+    finally:
+        incoming.unlink(missing_ok=True)
+
+
 def _store_object(src: Path, objects: Path, deadline: float) -> tuple[list, bool]:
     """Copy ``src`` into ``objects`` under its sha256, unless an object has its contents.
 
-    ``src`` is hashed before anything is written, so a file that the pool has costs no write. The
-    copy is written next to the object, which spreads the files that the jobs storing at the same
-    time create over the subdirectories of ``objects``. An object, once in place, is never
-    replaced: of the jobs that store the same contents at the same time, the first to link its
-    copy wins and the others drop theirs. On a shared file system, replacing a file while another
-    client touches it fails that client's call.
+    ``src`` is hashed before anything is written, so a file that the pool has costs no write.
 
     Returns:
         The file's entry in a record, ``[size, sha256, mtime_ns, mode]``, and whether the object
-        was in place.
+        was in place. A prune can remove an object in place before a record names it, so the
+        caller makes sure that it is still there after it writes the record
+        (:func:`_restore_in_place`).
     """
     info = os.stat(src)
     sha256, size = _read_file(src, deadline)
@@ -948,24 +1098,77 @@ def _store_object(src: Path, objects: Path, deadline: float) -> tuple[list, bool
         return entry, True
     except FileNotFoundError:
         pass
-    final.parent.mkdir(mode=0o755, exist_ok=True)
-    incoming = final.with_name(
-        f".incoming-{socket.gethostname()}-{os.getpid()}-{threading.get_ident()}"
-    )
-    try:
-        with open(incoming, "wb") as fout:
-            copied = _read_file(src, deadline, fout)
-        if copied != (sha256, size):
-            raise StoreError(f"{src} changed while it was stored")
-        os.chmod(incoming, 0o444)
-        try:
-            os.link(incoming, final)
-        except FileExistsError:
-            # Another job stored the same contents first.
-            pass
-    finally:
-        incoming.unlink(missing_ok=True)
+    _write_object(src, final, sha256, size, deadline)
     return entry, False
+
+
+def _restore_in_place(objects: Path, found: list[tuple[Path, list]], deadline: float) -> int:
+    """Write again each object of ``found`` that is missing, from the job's file of it.
+
+    ``found`` holds the files whose objects were in place before the job wrote the record that
+    names them (:func:`_store_object`), each with its entry. A prune can have removed such an
+    object since (:func:`prune_pool`). Each directory is listed once: a listing comes from the
+    server of a shared file system, but the status of a file can come from what a client kept.
+
+    Returns:
+        How many objects were written again.
+    """
+    by_subdir: dict[str, list[tuple[Path, list]]] = {}
+    for file, entry in found:
+        by_subdir.setdefault(entry[1][:2], []).append((file, entry))
+    restored = 0
+    for subdir, items in sorted(by_subdir.items()):
+        try:
+            names = set(os.listdir(objects / subdir))
+        except FileNotFoundError:
+            names = set()
+        for file, entry in items:
+            if entry[1] not in names:
+                _write_object(file, objects / subdir / entry[1], entry[1], entry[0], deadline)
+                names.add(entry[1])
+                restored += 1
+    return restored
+
+
+def _repair_objects(
+    objects: Path, repairs: list[tuple[str, Path | None]], deadline: float
+) -> tuple[int, int]:
+    """Check again the objects that the load found missing or damaged, and mend them.
+
+    ``repairs`` holds the sha256 of each object, with the job's file that can have its contents,
+    or None. An object that has its contents now is kept. An object that the job's file has the
+    contents of is written again. Another damaged object is removed: the next prune then removes
+    the units that name it (:func:`prune_pool`), and a later store adds them again.
+
+    Returns:
+        How many objects were written again, and how many damaged ones were removed.
+    """
+    written = removed = 0
+    for sha256, file in repairs:
+        final = objects / sha256[:2] / sha256
+        try:
+            info: os.stat_result | None = os.lstat(final)
+        except FileNotFoundError:
+            info = None
+        if info is not None and stat.S_ISREG(info.st_mode):
+            try:
+                if _read_file(final, deadline)[0] == sha256:
+                    continue
+            except FileNotFoundError:
+                info = None
+        if file is not None:
+            try:
+                digest, size = _read_file(file, deadline)
+            except FileNotFoundError:
+                digest, size = None, 0
+            if digest == sha256:
+                _write_object(file, final, sha256, size, deadline, replace=info is not None)
+                written += 1
+                continue
+        if info is not None:
+            final.unlink(missing_ok=True)
+            removed += 1
+    return written, removed
 
 
 def _temporary(final: Path) -> Path:
@@ -978,6 +1181,9 @@ def _write_new(final: Path, data: dict) -> bool:
     """Write ``data`` as the read-only file ``final``, unless it exists.
 
     Of the jobs that write ``final`` at the same time, the first to link its file wins.
+
+    Returns:
+        Whether ``final`` holds ``data``, which an earlier try of the same write can have put there.
     """
     incoming = _temporary(final)
     try:
@@ -985,7 +1191,11 @@ def _write_new(final: Path, data: dict) -> bool:
         os.chmod(incoming, 0o444)
         os.link(incoming, final)
     except FileExistsError:
-        return False
+        try:
+            with open(final, encoding="utf-8") as f:
+                return json.load(f) == data
+        except (OSError, ValueError):
+            return False
     finally:
         incoming.unlink(missing_ok=True)
     return True
@@ -1002,54 +1212,171 @@ def _replace(final: Path, data: dict) -> None:
         incoming.unlink(missing_ok=True)
 
 
-def _add_units(
+_T = TypeVar("_T")
+
+
+def _try_twice(what: str, function: Callable[..., _T], *args) -> tuple[bool, _T | None]:
+    """Call ``function(*args)``, and once more if the file system gives an error.
+
+    On a shared file system, a call can fail while a prune removes files that it uses. A timeout
+    or a :class:`StoreError` is not tried again. Each error is logged after ``what``.
+
+    Returns:
+        Whether a call returned, and what it returned.
+    """
+    for last in (False, True):
+        try:
+            return True, function(*args)
+        except (OSError, StoreError) as error:
+            frame = traceback.extract_tb(error.__traceback__)[-1]
+            log(f"{what} ({frame.name}, line {frame.lineno}): {error}")
+            if last or isinstance(error, (StoreError, TimeoutError)):
+                break
+    return False, None
+
+
+@dataclasses.dataclass
+class _Plan:
+    """What a store adds to one type of units (:func:`_plan_type`).
+
+    Attributes:
+        unit_type: The type.
+        new: The files of the units that the pool lacks, by unit and path in the cache's directory.
+        used: The units of the pool that the job read.
+        repairs: The sha256 of each object of the pool that the load found missing or damaged,
+            with the job's file that can have its contents, or None (:func:`_repair_objects`).
+        new_bytes: The size of the files of ``new``.
+    """
+
+    unit_type: UnitType
+    new: dict[str, dict[str, Path]]
+    used: list[str]
+    repairs: list[tuple[str, Path | None]]
+    new_bytes: int
+
+
+def _plan_type(
+    store: Path,
     unit_type: UnitType,
-    publisher: str,
-    info: dict,
-    new: dict[str, dict[str, Path]],
-    used: list[str],
-    deadline: float,
+    units: dict[str, dict[str, Path]],
+    loaded_at: int | None,
+    bad: set[str],
+) -> _Plan:
+    """What a store adds to ``unit_type`` from the job's ``units`` of it.
+
+    A unit that the pool lacks is new, unless the load copied all of its files: a prune or a
+    quarantine then removed it from the pool since, and the job did not build it again.
+
+    Args:
+        loaded_at: When the load made the kernel cache directory (:func:`_file_usage`).
+        bad: The objects of the type that the load found missing or damaged, by sha256.
+    """
+    check_pool(store, unit_type)
+    present = pool_units(list_records(unit_type))
+    new = {}
+    used = set()
+    new_bytes = 0
+    gone = 0
+    for unit, files in units.items():
+        usage = [_file_usage(path, loaded_at) for path in files.values()]
+        if unit in present:
+            if any(u is not None and u[2] for u in usage):
+                used.add(unit)
+            continue
+        if all(u is not None and u[1] for u in usage):
+            gone += 1
+            continue
+        new[unit] = files
+        new_bytes += sum(u[0].st_size for u in usage if u is not None)
+    repairs: dict[str, Path | None] = {}
+    for unit, files in present.items():
+        for name, entry in files.items():
+            if entry[1] in bad and repairs.get(entry[1]) is None:
+                repairs[entry[1]] = units.get(unit, {}).get(name)
+    log(
+        f"{unit_type.cache.subdir}: {len(new)} new units of {len(units)}, "
+        f"{len(used)} of the pool's {len(present)} read, {gone} loaded ones left the pool"
+    )
+    return _Plan(unit_type, new, sorted(used), sorted(repairs.items()), new_bytes)
+
+
+def _add_units(
+    store: Path, plan: _Plan, publisher: str, info: dict, deadline: float, progress: dict
 ) -> bool:
-    """Store the files of the units ``new`` with a record of them, and a list of the units ``used``.
+    """Store the files of the units ``plan.new`` with a record of them, and a list of ``plan.used``.
 
     Loads read the records only, so a job that adds no units costs later loads nothing.
+
+    Args:
+        progress: What earlier calls for the same plan did, which this call updates. A call that
+            follows one that failed goes on from where that one stopped.
+
+    Returns:
+        Whether the record and the list hold what the job stores. They do not when another job
+        stored either of them first.
     """
+    unit_type = plan.unit_type
     path = unit_type.path
+    check_pool(store, unit_type)
     record = path / UNITS / f"{publisher}.json"
     uses = path / USES / f"{publisher}.json"
-    for written in (record, uses):
-        if os.path.lexists(written):
-            log(f"not storing: {written} exists")
-            return False
+    if "checked" not in progress:
+        for written in (record, uses):
+            if os.path.lexists(written):
+                log(f"not storing: {written} exists")
+                return False
+        progress["checked"] = True
     for directory in (path / OBJECTS, path / UNITS, path / USES):
         directory.mkdir(mode=0o755, parents=True, exist_ok=True)
     if not (path / TYPE_KEY).exists():
         # Every job of the type writes the same key.
         _write_new(path / TYPE_KEY, {"cache": unit_type.cache.subdir, **unit_type.key})
     header = {**info, "type": unit_type.key}
-    if new:
-        calls = [
-            (_store_object, file, path / OBJECTS, deadline)
-            for files in new.values()
-            for file in files.values()
-        ]
-        with concurrent.futures.ThreadPoolExecutor(_COPY_WORKERS) as pool:
-            stored = _run_all(pool, calls)
-        entries = iter(entry for entry, _ in stored)
-        units = {unit: {name: next(entries) for name in files} for unit, files in new.items()}
-        data = {**header, "published_at": time.time(), "units": units, "used": []}
-        if not _write_new(record, data):
+    if plan.new:
+        files = [file for unit_files in plan.new.values() for file in unit_files.values()]
+        if "stored" not in progress:
+            calls = [(_store_object, file, path / OBJECTS, deadline) for file in files]
+            with concurrent.futures.ThreadPoolExecutor(_COPY_WORKERS) as pool:
+                progress["stored"] = _run_all(pool, calls)
+        stored = progress["stored"]
+        if "record" not in progress:
+            entries = iter(entry for entry, _ in stored)
+            units = {
+                unit: {name: next(entries) for name in unit_files}
+                for unit, unit_files in plan.new.items()
+            }
+            progress["record"] = {
+                **header,
+                "published_at": time.time(),
+                "units": units,
+                "used": [],
+            }
+        if not _write_new(record, progress["record"]):
             log(f"not storing: another job stored {record} first")
             return False
-        # A prune may have removed an object that was in place between this job's finding it and
-        # naming it: the record now keeps the object from later prunes, so it is put back.
-        for (_, file, objects, _), (entry, in_place) in zip(calls, stored):
-            if in_place and not (objects / entry[1][:2] / entry[1]).exists():
-                _store_object(file, objects, deadline)
-    if used and not _write_new(uses, {**header, "published_at": time.time(), "used": used}):
-        log(f"not storing: another job stored {uses} first")
-        return False
+        in_place = [(file, entry) for file, (entry, found) in zip(files, stored) if found]
+        restored = _restore_in_place(path / OBJECTS, in_place, deadline)
+        if restored:
+            log(f"wrote again {restored} objects that a prune removed while they were stored")
+    if plan.used:
+        if "uses" not in progress:
+            progress["uses"] = {**header, "published_at": time.time(), "used": plan.used}
+        if not _write_new(uses, progress["uses"]):
+            log(f"not storing: another job stored {uses} first")
+            return False
     return True
+
+
+def _bad_objects(marker: dict | None) -> dict[str, set[str]]:
+    """The objects that a load found missing or damaged, by type name, from its marker."""
+    found = marker.get("bad_objects") if marker else None
+    if not isinstance(found, dict):
+        return {}
+    return {
+        label: {sha256 for sha256 in shas if isinstance(sha256, str) and _SHA256.fullmatch(sha256)}
+        for label, shas in found.items()
+        if isinstance(label, str) and isinstance(shas, list)
+    }
 
 
 def publish_units(
@@ -1066,13 +1393,17 @@ def publish_units(
 
     The units of each type go into a record of their own, named after the run ``name``, ``scope``
     and ``node``, and the units of the pool that the job read into a list of that name. A unit that
-    the load copied and that a prune removed from the pool since is added again only if the job
-    read it, and a unit that a quarantine removed since is not added again. A job that would add
-    more than ``max_bytes`` bytes adds nothing. Nothing of the pool is removed or replaced;
-    :func:`prune_store` removes what no job added or read lately.
+    the load copied and that a prune or a quarantine removed from the pool since is not added
+    again. Of the objects that the load found missing or damaged (:func:`load_pool`), the ones that
+    the job built with the same contents are written again, and the other damaged ones are removed.
+    A job that would add more than ``max_bytes`` bytes adds nothing. Nothing else of the pool is
+    removed or replaced; :func:`prune_store` removes what no job added or read lately.
+
+    Each type is stored on its own, and a type that fails is tried once more (:func:`_try_twice`).
 
     Returns:
-        Whether a record or list was written for each type that has new or read units.
+        Whether each type was stored whole: its new units, the units of the pool that the job
+        read, and the objects that the load found missing or damaged.
     """
     start = time.monotonic()
     deadline = start + timeout
@@ -1083,37 +1414,32 @@ def publish_units(
     name = safe_name(name)
     digests = source_digests()
     types = unit_types(store, versions, digests)
-    loaded_at = _loaded_at(source)
+    marker = _read_marker(source)
+    loaded_at = marker["loaded_at_ns"] if marker is not None else None
+    bad = _bad_objects(marker)
     publisher = safe_name("-".join(part for part in (name, scope, f"node{node}") if part))
+    collected = collect_units(source, digests)
+    stored = True
     plans = []
-    new_bytes = 0
-    for variable, units in collect_units(source, digests).items():
-        unit_type = types[variable]
-        check_pool(store, unit_type)
-        records = list_records(unit_type)
-        present = pool_units(records)
-        quarantined = {unit for record in records if record.quarantined for unit in record.units}
-        new = {}
-        used = set()
-        gone = 0
-        for unit, files in units.items():
-            usage = [_file_usage(path, loaded_at) for path in files.values()]
-            read = any(u is not None and u[2] for u in usage)
-            if unit in present:
-                if read:
-                    used.add(unit)
-                continue
-            if all(u is not None and u[1] for u in usage) and (not read or unit in quarantined):
-                # The load copied the unit, and a prune or a quarantine removed it since.
-                gone += 1
-                continue
-            new[unit] = files
-            new_bytes += sum(u[0].st_size for u in usage if u is not None)
-        plans.append((unit_type, new, sorted(used)))
-        log(
-            f"{unit_type.cache.subdir}: {len(new)} new units of {len(units)}, "
-            f"{len(used)} of the pool's {len(present)} read, {gone} loaded ones left the pool"
+    for variable, unit_type in types.items():
+        label = _type_name(unit_type)
+        units = collected.get(variable, {})
+        if not units and label not in bad:
+            continue
+        _, plan = _try_twice(
+            f"not storing {label}",
+            _plan_type,
+            store,
+            unit_type,
+            units,
+            loaded_at,
+            bad.get(label, set()),
         )
+        if plan is None:
+            stored = False
+            continue
+        plans.append(plan)
+    new_bytes = sum(plan.new_bytes for plan in plans)
     if new_bytes > max_bytes:
         log(f"not storing {new_bytes} new bytes, more than {max_bytes}")
         return False
@@ -1125,26 +1451,27 @@ def publish_units(
         "commit": commit,
         "host": socket.gethostname(),
     }
-    stored = True
-    for unit_type, new, used in plans:
-        if not new and not used:
-            continue
-        # On a shared file system, a store can fail while a prune removes files of the type. A type
-        # that fails is tried once more, and does not stop the other types.
-        for last in (False, True):
-            try:
-                check_pool(store, unit_type)
-                stored &= _add_units(unit_type, publisher, info, new, used, deadline)
-                break
-            except (OSError, StoreError) as error:
-                frame = traceback.extract_tb(error.__traceback__)[-1]
+    for plan in plans:
+        label = _type_name(plan.unit_type)
+        if plan.repairs:
+            ok, counts = _try_twice(
+                f"not mending the objects of {label}",
+                _repair_objects,
+                plan.unit_type.path / OBJECTS,
+                plan.repairs,
+                deadline,
+            )
+            stored &= ok
+            if counts is not None:
                 log(
-                    f"not storing {unit_type.cache.subdir} ({frame.name}, line {frame.lineno}): "
-                    f"{error}"
+                    f"{label}: of {len(plan.repairs)} objects that the load found missing or "
+                    f"damaged, wrote {counts[0]} again and removed {counts[1]} damaged ones"
                 )
-                if last or isinstance(error, (StoreError, TimeoutError)):
-                    stored = False
-                    break
+        if plan.new or plan.used:
+            ok, added = _try_twice(
+                f"not storing {label}", _add_units, store, plan, publisher, info, deadline, {}
+            )
+            stored &= ok and bool(added)
     elapsed = time.monotonic() - start
     if stored:
         log(f"stored {new_bytes} new bytes as {publisher}, {elapsed:.1f} s")
@@ -1153,8 +1480,15 @@ def publish_units(
     return stored
 
 
-def _read_uses(path: Path) -> tuple[float, list[str]] | None:
-    """When the job of the list of read units at ``path`` stored it, and the units; None if invalid."""
+def _read_uses(path: Path, strict: bool = False) -> tuple[float, list[str]] | None:
+    """When the job of the list of read units at ``path`` stored it, and the units.
+
+    Args:
+        strict: Raise the errors other than a missing file, instead of skipping the list.
+
+    Returns:
+        None when the list is gone, foreign or invalid.
+    """
     try:
         if not stat.S_ISREG(_check_owned(path).st_mode):
             raise StoreError(f"{path} is not a file")
@@ -1168,7 +1502,14 @@ def _read_uses(path: Path) -> tuple[float, list[str]] | None:
             and all(isinstance(unit, str) for unit in data["used"])
         ):
             raise StoreError(f"{path} is not a list of units")
-    except (OSError, ValueError, StoreError) as error:
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        if strict:
+            raise
+        log(f"skipping {path}: {error}")
+        return None
+    except (ValueError, StoreError) as error:
         log(f"skipping {path}: {error}")
         return None
     return data["published_at"], data["used"]
@@ -1197,25 +1538,62 @@ def _read_index(unit_type: UnitType) -> dict[str, float] | None:
     return last_used
 
 
+def _remove_if_old(path: Path, cutoff: float) -> int | None:
+    """Remove ``path`` if it did not change since ``cutoff``; returns its size if removed."""
+    try:
+        info = os.lstat(path)
+        if info.st_mtime < cutoff:
+            path.unlink()
+            return info.st_size
+    except OSError:
+        pass
+    return None
+
+
+def _unit_objects(units: dict[str, dict[str, list]]) -> set[str]:
+    """The sha256 of each file of ``units``."""
+    return {entry[1] for files in units.values() for entry in files.values()}
+
+
 def prune_pool(unit_type: UnitType, keep_days: float) -> None:
     """Remove the units that no job added or read in the last ``keep_days`` days, and leftovers.
 
     The lists of read units go into the type's index of when a job last added or read each unit
     (:data:`INDEX`), which loads do not read. Without a valid index, every unit of the pool counts
-    as read now. A record keeps the units that remain and goes with the last of them. An object
-    goes when no record named it for a day (:data:`GRACE_SECONDS`), and an unfinished file when it
-    is a day old.
+    as read now. A unit whose objects are missing goes too, once its record is an hour old, so
+    that a later store can add the unit again. A record keeps the units that remain and goes with
+    the last of them. An object goes when no record named it for a day (:data:`GRACE_SECONDS`), and
+    an unfinished file when it is a day old.
+
+    A store can name an object again while the prune removes it. The prune therefore first gives
+    each object that goes another name (:data:`PRUNED`). Then it reads the records that were added
+    since it started, and puts back each object that one of them names or that changed since. It
+    removes the other objects last.
+
+    Raises:
+        OSError: A record or a list of read units cannot be read. The prune then removes nothing,
+            so that it never takes a record that it could not read for one that names nothing.
     """
     now = time.time()
     horizon = now - keep_days * 24 * 3600
-    records = list_records(unit_type)
+    cutoff = now - GRACE_SECONDS
+    records = list_records(unit_type, strict=True)
     objects = unit_type.path / OBJECTS
     uses = []
     for path in _entries(unit_type.path / USES):
         if not path.name.startswith(".") and path.suffix == ".json":
-            found = _read_uses(path)
+            found = _read_uses(path, strict=True)
             if found is not None:
                 uses.append((path, found))
+    # The names in each subdirectory of the objects, listed after the records were read. A store
+    # writes the objects of a record before the record, except those that it writes again just
+    # after (_restore_in_place).
+    listing = {
+        path.name: os.listdir(path)
+        for path in _entries(objects)
+        if not path.name.startswith(".") and path.is_dir() and not path.is_symlink()
+    }
+    in_place = {name.removeprefix(PRUNED) for names in listing.values() for name in names}
     last_used = _read_index(unit_type)
     if last_used is None:
         last_used = {unit: now for record in records for unit in (*record.units, *record.used)}
@@ -1229,26 +1607,25 @@ def prune_pool(unit_type: UnitType, keep_days: float) -> None:
     for _, (at, used) in uses:
         mark(used, at)
     live = {unit for unit, at in last_used.items() if at >= horizon}
-    recent = {record.path for record in records if record.data["published_at"] >= horizon}
     # The records that lose units, each with the units that it keeps.
     changes = []
     dropped = set()
     referenced = set()
     remaining = set()
+    broken = set()
     for record in records:
         units = record.units
-        if record.path not in recent:
-            kept = {unit: files for unit, files in units.items() if unit in live}
-            if not kept or len(kept) < len(units):
-                changes.append((record, kept))
-                dropped.update(
-                    entry[1]
-                    for unit, files in units.items()
-                    if unit not in kept
-                    for entry in files.values()
-                )
-                units = kept
-        referenced.update(entry[1] for files in units.values() for entry in files.values())
+        kept = units
+        if record.data["published_at"] < now - PRUNE_INTERVAL:
+            kept = {u: files for u, files in kept.items() if _unit_objects({u: files}) <= in_place}
+            broken.update(units.keys() - kept.keys())
+        if record.data["published_at"] < horizon:
+            kept = {unit: files for unit, files in kept.items() if unit in live}
+        if len(kept) < len(units):
+            changes.append((record, kept))
+            dropped |= _unit_objects({u: f for u, f in units.items() if u not in kept})
+            units = kept
+        referenced |= _unit_objects(units)
         remaining.update(units)
     # A new mtime starts the grace of the objects that no record will name, before the records
     # change: a load that read a record before then can still copy the record's objects.
@@ -1258,18 +1635,18 @@ def prune_pool(unit_type: UnitType, keep_days: float) -> None:
         except OSError:
             pass
     removed_records = 0
+    deleted = set()
     for record, kept in changes:
         try:
             if kept:
                 _replace(record.path, {**record.data, "units": kept, "used": []})
             else:
                 record.path.unlink()
+                deleted.add(record.path.name)
                 removed_records += 1
         except OSError as error:
             log(f"cannot prune {record.path}: {error}")
-            referenced.update(
-                entry[1] for files in record.units.values() for entry in files.values()
-            )
+            referenced |= _unit_objects(record.units)
             remaining.update(record.units)
     index = {unit: at for unit, at in sorted(last_used.items()) if at >= horizon}
     try:
@@ -1279,42 +1656,86 @@ def prune_pool(unit_type: UnitType, keep_days: float) -> None:
     else:
         for path, _ in uses:
             path.unlink(missing_ok=True)
-    cutoff = now - GRACE_SECONDS
-
-    def remove_if_old(path: Path) -> int | None:
-        """Remove ``path`` if it did not change within the grace; returns its size if removed."""
+    for path in _entries(objects):
+        if path.name.startswith("."):
+            _remove_if_old(path, cutoff)
+    # The objects that go get another name first; renamed ones that an earlier prune left are
+    # finished too.
+    renamed = set()
+    try:
+        for subdir, names in sorted(listing.items()):
+            for name in names:
+                path = objects / subdir / name
+                if name.startswith(PRUNED):
+                    renamed.add(subdir)
+                elif name.startswith("."):
+                    _remove_if_old(path, cutoff)
+                elif name not in referenced:
+                    try:
+                        info = os.lstat(path)
+                        if info.st_mtime < cutoff and not stat.S_ISDIR(info.st_mode):
+                            os.rename(path, path.with_name(PRUNED + name))
+                            renamed.add(subdir)
+                    except FileNotFoundError:
+                        pass
+    except OSError as error:
+        log(f"not removing the other objects: {error}")
+    # The records that jobs added meanwhile, and those that took the name of a removed one.
+    keep_all = False
+    if renamed:
+        seen = {record.path.name for record in records} - deleted
         try:
-            info = os.lstat(path)
-            if info.st_mtime < cutoff:
-                path.unlink()
-                return info.st_size
-        except OSError:
-            pass
-        return None
-
+            for path in _entries(unit_type.path / UNITS):
+                if path.name in seen or path.name.startswith(".") or path.suffix != ".json":
+                    continue
+                record = read_record(path, unit_type.cache, strict=True)
+                if record is not None:
+                    referenced |= _unit_objects(record.units)
+        except OSError as error:
+            log(f"putting back the objects to remove: cannot read the new records: {error}")
+            keep_all = True
     removed = []
-    if objects.is_dir():
-        for path in objects.iterdir():
-            if path.name.startswith("."):
-                remove_if_old(path)
-            elif path.is_dir() and not path.is_symlink():
-                for obj in path.iterdir():
-                    if obj.name not in referenced and (size := remove_if_old(obj)) is not None:
-                        removed.append(size)
+    for subdir in sorted(renamed):
+        directory = objects / subdir
+        try:
+            names = os.listdir(directory)
+        except OSError as error:
+            log(f"cannot finish pruning {directory}: {error}")
+            continue
+        for name in names:
+            if not name.startswith(PRUNED):
+                continue
+            path = directory / name
+            sha256 = name[len(PRUNED) :]
+            try:
+                info = os.lstat(path)
+                if keep_all or sha256 in referenced or info.st_mtime >= cutoff:
+                    try:
+                        os.link(path, directory / sha256)
+                    except FileExistsError:
+                        # A store wrote the object again.
+                        pass
+                    path.unlink()
+                else:
+                    path.unlink()
+                    removed.append(info.st_size)
+            except OSError as error:
+                log(f"cannot finish pruning {path}: {error}")
     # Unfinished files, and the turns of earlier prunes (_prune_turn).
     for directory in (unit_type.path, unit_type.path / UNITS, unit_type.path / USES):
         for path in _entries(directory):
             if path.name.startswith("."):
-                remove_if_old(path)
+                _remove_if_old(path, cutoff)
     for path in _entries(unit_type.path / QUARANTINE_DIR):
         if path.name.startswith("."):
-            remove_if_old(path)
+            _remove_if_old(path, cutoff)
         elif not os.path.lexists(unit_type.path / UNITS / path.name):
             path.unlink(missing_ok=True)
     total = len({unit for record in records for unit in record.units})
     log(
-        f"pruned {'/'.join(unit_type.path.parts[-3:])}: {len(remaining)} of {total} units kept, "
-        f"{removed_records} records and {len(removed)} objects of {sum(removed)} bytes removed"
+        f"pruned {_type_name(unit_type)}: {len(remaining)} of {total} units kept, "
+        f"{removed_records} records and {len(removed)} objects of {sum(removed)} bytes removed, "
+        f"{len(broken)} units with missing objects"
     )
 
 
@@ -1396,28 +1817,35 @@ def prune_store(
     return pruned
 
 
-def quarantine_units(store: Path, name: str, reason: str) -> int:
-    """Keep later loads from using the units that the jobs of run ``name`` added to these types.
+def quarantine_units(store: Path, name: str, reason: str) -> tuple[int, list[str]]:
+    """Keep later loads from using the units that the jobs of run ``name`` added to the store.
+
+    Every type of units in ``store`` is searched, whichever nodes it is for (:func:`store_unit_types`).
+    A type that cannot be searched does not stop the others.
 
     Returns:
-        How many records were quarantined.
+        How many records were quarantined, and the names of the types that could not be searched.
     """
-    versions = node_versions()
-    if versions is None:
-        raise StoreError("cannot tell which units this node uses")
+    check_store(store)
+    name = safe_name(name)
     mark = json.dumps({"reason": reason, "at": time.time(), "host": socket.gethostname()})
     count = 0
-    for unit_type in unit_types(store, versions, source_digests()).values():
-        check_pool(store, unit_type)
-        for record in list_records(unit_type):
-            if record.name != name or record.quarantined:
-                continue
-            directory = unit_type.path / QUARANTINE_DIR
-            directory.mkdir(mode=0o755, exist_ok=True)
-            (directory / record.path.name).write_text(mark, encoding="utf-8")
-            log(f"quarantined {record.path}: {reason}")
-            count += 1
-    return count
+    failed = []
+    for unit_type in store_unit_types(store):
+        try:
+            check_pool(store, unit_type)
+            for record in list_records(unit_type, strict=True):
+                if record.name != name or record.quarantined:
+                    continue
+                directory = unit_type.path / QUARANTINE_DIR
+                directory.mkdir(mode=0o755, exist_ok=True)
+                (directory / record.path.name).write_text(mark, encoding="utf-8")
+                log(f"quarantined {record.path}: {reason}")
+                count += 1
+        except (OSError, StoreError) as error:
+            log(f"cannot search {unit_type.path}: {error}")
+            failed.append(_type_name(unit_type))
+    return count, failed
 
 
 def _atime_moves(directory: Path) -> bool | None:
@@ -1609,11 +2037,14 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         return 0
     try:
-        count = quarantine_units(args.store, args.name, args.reason)
+        count, failed = quarantine_units(args.store, args.name, args.reason)
     except (OSError, ValueError, StoreError) as error:
         log(f"not quarantining: {error}")
         return 1
     log(f"quarantined {count} records of {args.name}")
+    if failed:
+        log(f"could not search {len(failed)} types of units: {', '.join(failed)}")
+        return 1
     return 0
 
 

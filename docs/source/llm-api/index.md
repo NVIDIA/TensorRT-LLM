@@ -416,21 +416,29 @@ SHA-256 of each file, and prints `warm:<name>`, where `<name>` is the newest run
 that added units; with none, it leaves the directory empty and prints `cold`.
 `store` adds the units that the pool lacks, each file once by its SHA-256, and
 lists which units of the pool the job read, apart from the records that `load`
-reads; it removes nothing. Run `store` once every process that uses the directory
-has exited, since a process that still runs can leave a file half written.
+reads. It does not add again a unit that the job loaded and that a prune or a
+quarantine removed since. Of the files that `load` found missing or damaged,
+`store` writes again those that the job built with the same contents, and
+removes the other damaged ones; it removes nothing else. Run `store` once every
+process that uses the directory has exited, since a process that still runs can
+leave a file half written.
 `prune` removes the units that no job added or read
 in the last 10 days (`--keep-days`), for every GPU and library version, at most
-once an hour. Nothing else removes units, so run `prune` after `store`, for
-example at the end of each job that stores. Jobs can load, store and prune at
+once an hour. It also removes the units whose files are missing, which a later
+`store` can add again. Nothing else removes units, so run `prune` after `store`,
+for example at the end of each job that stores. Jobs can load, store and prune at
 the same time without locks: files appear whole by link or rename and never
-change, and `prune` removes a file only after no record named it for a day, so
-a load that started before the prune still finds it. Units are kept apart by GPU
+change. `prune` removes a file only after no record named it for a day, so a load
+that started before the prune still finds it. It also puts back a file that a
+`store` names while the prune removes it. Units are kept apart by GPU
 architecture and Python ABI, and each cache's units also by what its own keys
-leave out: the CUDA version, the GPU driver for the CUDA cache, and the versions
-of the JIT libraries that build them (PyTorch, Triton, FlashInfer, TVM FFI and
-the CuTe DSL). `quarantine --name <run>` keeps later loads from using the units
-that the jobs of a run added, for instance after a failure that they may have
-caused. Give every job the same `--dir`, since some caches record absolute
+leave out. These are the CUDA version, the GPU driver for the CUDA cache, and the
+versions of the JIT libraries that build them (PyTorch, Triton, FlashInfer, TVM
+FFI and the CuTe DSL). For FlashInfer and TVM FFI, they are also the files that
+the `RECORD` of each installed wheel lists, as two builds of one version can
+differ. `quarantine --name <run>` keeps later loads from using the units that the
+jobs of a run added, for any GPU and version, for instance after a failure that
+they may have caused. Give every job the same `--dir`, since some caches record absolute
 paths. The pool contains executable GPU code: `load` refuses files that another
 user owns or can write to, and only trusted users may write to the store.
 `python3 -I <path of tensorrt_llm/kernel_cache.py>` runs the same commands

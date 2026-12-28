@@ -1733,14 +1733,15 @@ def record_warmup_time(
 
 
 def warmup_time_fields(
-    test_output_dir: str, server_idx: int, server_names: List[str]
+    test_output_dir: str, server_idx: int, server_names: List[str], cold_start: bool = False
 ) -> Dict[str, float]:
     """Return the OpenSearch fields of the warmup times these servers saved.
 
     The aggregated server's field is d_warmup_time, and a disagg worker's field
     carries the worker's name, e.g. d_gen_0_warmup_time. A server that saved no
     warmup time gets no field. When one did, the fields of kernel_cache_fields
-    come with it.
+    come with it. Set cold_start when the servers started with empty caches
+    (cold_start_env).
     """
     fields = {}
     for server_name in server_names:
@@ -1756,7 +1757,7 @@ def warmup_time_fields(
         prefix = "" if server_name == AGGREGATE_SERVER_NAME else f"{server_name.lower()}_"
         fields[f"d_{prefix}warmup_time"] = warmup_time
     if fields:
-        fields.update(kernel_cache_fields())
+        fields.update(kernel_cache_fields(cold_start))
     return fields
 
 
@@ -1767,7 +1768,7 @@ KERNEL_CACHE_STATE_DIR_ENV = "TRTLLM_CI_KERNEL_CACHE_STATE_DIR"
 KERNEL_CACHE_NODES_ENV = "TRTLLM_CI_KERNEL_CACHE_NODES"
 
 
-def kernel_cache_fields() -> Dict[str, object]:
+def kernel_cache_fields(cold_start: bool = False) -> Dict[str, object]:
     """Return the OpenSearch fields that tell which kernel caches the job started with.
 
     s_kernel_cache is cold when no node loaded kernels from the store, warm when
@@ -1775,10 +1776,14 @@ def kernel_cache_fields() -> Dict[str, object]:
     build of the newest run that had added kernels to the store when the first
     node that loaded some did, or -1 when that run was not a post-merge build or
     no node loaded any. A job whose stage shares no kernels gets no fields.
+    With cold_start, the fields are those of a cold job: the server started with
+    empty caches (cold_start_env), whatever the nodes loaded.
     """
     state_dir = os.environ.get(KERNEL_CACHE_STATE_DIR_ENV)
     if not state_dir:
         return {}
+    if cold_start:
+        return {"s_kernel_cache": "cold", "l_kernel_cache_build": -1}
     try:
         nodes = max(1, int(os.environ.get(KERNEL_CACHE_NODES_ENV, "1")))
     except ValueError:
@@ -1889,6 +1894,7 @@ COLD_START_CACHE_ENV = (
     "FLASHINFER_WORKSPACE_BASE",
     "CUDA_CACHE_PATH",
     "TRTLLM_CACHE_DIR",
+    "TRTLLM_KERNEL_CACHE_DIR",
     "TRTLLM_DG_CACHE_DIR",
     "TRTLLM_GEN_JIT_CACHE_DIR",
     "TRTLLM_CUTE_DSL_CACHE_DIR",
@@ -6168,7 +6174,9 @@ class PerfSanityTestConfig:
         for server_idx, server_config in enumerate(self.server_configs):
             if self.runtime == GEN_ONLY_NO_CONTEXT_RUNTIME:
                 _, gen_config, disagg_config = server_config
-                warmup_times = warmup_time_fields(self.test_output_dir, server_idx, ["GEN_0"])
+                warmup_times = warmup_time_fields(
+                    self.test_output_dir, server_idx, ["GEN_0"], cold_start=True
+                )
                 new_data = {
                     "s_gpu_type": self.gpu_type,
                     "s_runtime": self.runtime,
@@ -6184,7 +6192,7 @@ class PerfSanityTestConfig:
                 }
             else:
                 warmup_times = warmup_time_fields(
-                    self.test_output_dir, server_idx, [AGGREGATE_SERVER_NAME]
+                    self.test_output_dir, server_idx, [AGGREGATE_SERVER_NAME], cold_start=True
                 )
                 new_data = {
                     "s_gpu_type": self.gpu_type,

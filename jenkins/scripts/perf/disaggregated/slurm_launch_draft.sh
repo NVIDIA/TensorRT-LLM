@@ -179,7 +179,7 @@ echo "Disagg server and benchmark completed successfully"
 # A post-merge run adds the kernels that its servers built to the kernel cache store
 # (jenkins/scripts/slurm_kernel_cache.sh), on one task of each node. A server can still be writing
 # a kernel until its step ends, so the store waits for every server step to end, 15 minutes at
-# most, and without that adds nothing.
+# most. It adds nothing unless every server step ended with exit code 0.
 if [ -n "${TRTLLM_CI_KERNEL_CACHE_NAME:-}" ]; then
     kernelCacheDeadline=$((SECONDS + 900))
     serversRunning=1
@@ -194,15 +194,23 @@ if [ -n "${TRTLLM_CI_KERNEL_CACHE_NAME:-}" ]; then
             sleep 5
         fi
     done
+    serversFailed=0
     if [ "$serversRunning" -eq 0 ]; then
+        for serverPid in "${serverPids[@]}"; do
+            wait "$serverPid" || serversFailed=1
+        done
+    fi
+    if [ "$serversRunning" -eq 1 ]; then
+        echo "Not storing the kernels: a server step still runs 15 minutes after the benchmark"
+    elif [ "$serversFailed" -eq 1 ]; then
+        echo "Not storing the kernels: a server step ended with an exit code other than 0"
+    else
         srun "${srunArgs[@]}" --overlap \
             -N "$SLURM_JOB_NUM_NODES" \
             --ntasks="$SLURM_JOB_NUM_NODES" \
             --ntasks-per-node=1 \
             bash -c 'source "$llmSrcNode/jenkins/scripts/slurm_kernel_cache.sh" && kernel_cache_store_node' ||
             echo "Storing the kernels failed"
-    else
-        echo "Not storing the kernels: a server step still runs 15 minutes after the benchmark"
     fi
 fi
 echo "Total runtime: $SECONDS seconds"
