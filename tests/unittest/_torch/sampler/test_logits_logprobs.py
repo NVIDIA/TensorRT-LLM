@@ -2035,9 +2035,47 @@ def test_greedy_processed_logprobs_skips_full_vocab_probs(monkeypatch):
     lp0 = reqs.generation_requests[0].py_result.log_probs[0][0]
     assert lp0 == {17: Logprob(logprob=0.0, rank=1)}
     lp1 = reqs.generation_requests[1].py_result.log_probs[0][0]
+    assert isinstance(lp1, dict)
     assert len(lp1) == 4
     assert lp1[0] == Logprob(logprob=0.0, rank=1)
     assert all(
         tok != 0 and val.logprob == float("-inf") for tok, val in lp1.items() if val.rank > 1
     )
     assert {val.rank for val in lp1.values()} == {1, 2, 3, 4}
+
+    # Boundary checks: k == vocab succeeds with all valid token IDs; k == vocab + 1 raises ValueError.
+    small_vocab = 3
+    for k, should_raise in ((small_vocab, False), (small_vocab + 1, True)):
+        p = SamplingParams(temperature=0.0, logprobs=k, logprobs_mode=LogprobMode.PROCESSED)
+        b_reqs = ScheduledRequests()
+        b_reqs.context_requests_chunking = []
+        b_reqs.context_requests_last_chunk = []
+        b_req = LlmRequest(
+            request_id=10 + k,
+            max_new_tokens=4,
+            input_tokens=[],
+            sampling_config=SamplingConfig(p._get_sampling_config()),
+            seq_slot=1,
+            is_streaming=False,
+            logprobs_mode=p.logprobs_mode,
+            num_logprobs=k,
+            return_log_probs=True,
+        )
+        b_req.state = LlmRequestState.GENERATION_IN_PROGRESS
+        b_reqs.generation_requests = [b_req]
+        b_logits = torch.tensor([[10.0, 1.0, 0.0]], device="cuda", dtype=torch.float32)
+        sampler.setup_sampler_step(b_reqs)
+        if should_raise:
+            with pytest.raises(ValueError, match="vocabulary size"):
+                sampler.sample_async(
+                    b_reqs, {"logits": b_logits}, num_context_logits_prefix_sum=[0]
+                )
+        else:
+            b_state = sampler.sample_async(
+                b_reqs, {"logits": b_logits}, num_context_logits_prefix_sum=[0]
+            )
+            sampler.update_requests(b_state)
+            b_lp = b_req.py_result.log_probs[0][0]
+            assert isinstance(b_lp, dict)
+            assert set(b_lp.keys()) == {0, 1, 2}
+            assert b_lp[0] == Logprob(logprob=0.0, rank=1)

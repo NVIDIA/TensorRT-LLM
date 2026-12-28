@@ -2373,6 +2373,11 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                     batch_processed_logprobs_offset = offset_end
                     out_vals, out_ranks, out_top_vals, out_top_toks = processed_selected
                     if group.mode is SamplingMode.GREEDY:
+                        vocab_size = group_logits_cuda.size(1)
+                        if proc_top_k > vocab_size:
+                            raise ValueError(
+                                f"top_k ({proc_top_k}) must not exceed vocabulary size ({vocab_size})"
+                            )
                         # Under greedy decoding only the argmax token has prob=1 (logprob=0),
                         # and every other token has prob=0 (logprob=-inf).
                         out_vals[offset_start:offset_end].zero_()
