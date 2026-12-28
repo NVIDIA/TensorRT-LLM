@@ -48,6 +48,8 @@ from cutlass.cutlass_dsl import Int32, T, dsl_user_op
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
 
+from tensorrt_llm._torch.cute_dsl_barrier import SubsetNamedBarrier, cluster_pipeline
+
 from ...blackwell.blockwise_gemm.blockwise_gemm import Sm100BlockwiseGemmKernel
 from ...blackwell.utils import wait_for_tmem_alloc
 
@@ -320,7 +322,7 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
         # Named barriers of the split update: 4 + h syncs the stores of MMA_M
         # half h, 6 joins both halves before the TMEM is freed.
         self.split_store_barrier_id = 4
-        self.split_acc_update_done_barrier = pipeline.NamedBarrier(
+        self.split_acc_update_done_barrier = SubsetNamedBarrier(
             barrier_id=6,
             num_threads=self.threads_per_warp
             * len((*self.acc_update_warp_id, *self.epilog_warp_id)),
@@ -889,6 +891,8 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
             cta_layout_vmnk=cluster_layout_vmnk,
             defer_sync=True,
         )
+        if cutlass.const_expr(use_2cta_instrs):
+            ab_pipeline = cluster_pipeline(ab_pipeline)
 
         # Initialize mainloop scale_pipeline (barrier) and states
         scale_pipeline_producer_group = pipeline.CooperativeGroup(
@@ -922,6 +926,8 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
             cta_layout_vmnk=cluster_layout_vmnk,
             defer_sync=True,
         )
+        if cutlass.const_expr(use_2cta_instrs):
+            acc_pipeline = cluster_pipeline(acc_pipeline)
 
         # Initialize epilogue pipeline (barrier) and states
         epi_pipeline_producer_group = pipeline.CooperativeGroup(
@@ -2258,7 +2264,7 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                 self.threads_per_warp * len(self.acc_update_warp_id),
             ),
         )
-        store_sync_barrier = pipeline.NamedBarrier(
+        store_sync_barrier = SubsetNamedBarrier(
             barrier_id=self.split_store_barrier_id + half_idx,
             num_threads=self.threads_per_warp * len(self.acc_update_warp_id),
         )
