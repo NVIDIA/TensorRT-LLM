@@ -122,11 +122,6 @@ def create_dataset_from_stream(
         truncation=True,
     ) if max_input_length > 0 else tokenizer)
 
-    # If we need to limit the output length, fill in a partial callable
-    # for max, otherwise a lambda that just returns x with no bounds.
-    output_limiter = (partial(max, max_output_length)
-                      if max_output_length > 0 else lambda x: x)
-
     # For each line in the standard input, parse out the JSON string we expect
     # to see.
     # Note the := walrus -- we're assigning and checking the condition.
@@ -196,6 +191,10 @@ def create_dataset_from_stream(
         else:
             lora_requests.append(None)
 
+    # Keep request lengths and dataset statistics consistent.
+    if max_output_length > 0:
+        all_osl = [min(length, max_output_length) for length in all_osl]
+
     # Early validation: check if any data was actually read from the stream
     if len(prompts) == 0:
         raise DatasetFormatError(
@@ -241,7 +240,7 @@ def create_dataset_from_stream(
         request = InferenceRequest(
             task_id=task_id,
             prompt=prompt,
-            output_tokens=output_limiter(osl),
+            output_tokens=osl,
             input_ids=logits,
             lora_request=lora_request,
             turns=turns,
