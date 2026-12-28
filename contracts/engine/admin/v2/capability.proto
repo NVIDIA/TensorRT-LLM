@@ -1,0 +1,40 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Admin Capabilities]
+//
+// Optional capability descriptor (`AdminCapabilities`) advertising which operational, profiling,
+// memory-parking, and RL RPCs on `AdminService` are enabled on this engine.
+
+syntax = "proto3";
+
+package trtllm.engine.admin.v2;
+
+// [#extension: trtllm.engine.capability]
+// Optional capability payload advertised in `EngineCapabilities.custom_capabilities` declaring
+// which `AdminService` operations are enabled on this engine.
+//
+// Calling an `AdminService` RPC whose capability flag is `false` (or when `AdminCapabilities` is
+// absent) returns gRPC `UNIMPLEMENTED`.
+message AdminCapabilities {
+  // Supports `AdminService.StartProfile` and `AdminService.StopProfile`.
+  bool profiling = 1;
+
+  // Supports `AdminService.Sleep` and `AdminService.Wakeup`.
+  bool sleep_wakeup = 2;
+
+  // Supports `AdminService.UpdateWeights`.
+  bool update_weights = 3;
+
+  // Supports `AdminService.ResetPrefixCache`.
+  bool reset_prefix_cache = 4;
+
+  // Supports `AdminService.TruncateKvCache`.
+  bool truncate_kv_cache = 5;
+
+  // Supports `AdminService.GetMemoryStatus`.
+  bool memory_status = 6;
+
+  // Supports `AdminService.GetMemoryReport`.
+  bool memory_report = 7;
+}

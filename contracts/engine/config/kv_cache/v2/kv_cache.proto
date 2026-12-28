@@ -1,0 +1,177 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: KV Cache]
+//
+// Per-request KV cache isolation salts, block retention/offload policies, structured KV hints, and
+// optional `KvCacheCapabilities` extension.
+
+syntax = "proto3";
+
+package trtllm.engine.config.kv_cache.v2;
+
+import "engine/core/v2/extension.proto";
+import "engine/type/v2/hash.proto";
+import "engine/type/v2/version.proto";
+import "google/protobuf/duration.proto";
+
+// [#extension: trtllm.engine.kv_cache.offload_target]
+// Optional `KvRetentionPolicy.offload_target` payload offloading retained blocks directly to NVMe
+// storage via GPUDirect Storage (GDS).
+message GdsOffloadTarget {
+  // Target filesystem directory path, treated as an atomic path.
+  string directory = 1;
+}
+
+// [#extension: trtllm.engine.kv_cache.offload_target]
+// Optional `KvRetentionPolicy.offload_target` payload offloading retained blocks to filesystem
+// storage via POSIX I/O (diagnostic/fallback mode).
+message PosixOffloadTarget {
+  // Target filesystem directory path, treated as an atomic path.
+  string directory = 1;
+}
+
+// Eviction priority and lifetime policy applied to a token sub-range of a sequence.
+message TokenRangeRetention {
+  // Inclusive start token offset (zero-based).
+  uint32 token_start = 1;
+
+  // Exclusive end token offset; unset extends to the end of the sequence.
+  optional uint32 token_end = 2;
+
+  // Eviction priority in `[0, 100]` where higher values resist eviction longer (`0` is a valid
+  // lowest priority, so clients must materialize desired defaults explicitly).
+  uint32 priority = 3;
+
+  // Optional retention duration after which blocks revert to baseline eviction eligibility; unset
+  // imposes no time-based expiration.
+  google.protobuf.Duration duration = 4;
+}
+
+// Per-request KV cache block retention and secondary-storage offload policy
+// (`KvCachePolicy.retention`).
+//
+// Gated by `KvCacheCapabilities.retention`. When `offload_target` is unset, retained blocks
+// offload to host DRAM by default.
+message KvRetentionPolicy {
+  // Token-range retention rules evaluated over the prompt and sequence.
+  repeated TokenRangeRetention ranges = 1;
+
+  // Eviction priority in `[0, 100]` assigned to blocks generated during the decode phase.
+  uint32 decode_priority = 2;
+
+  // Optional retention duration for decode-phase blocks; unset imposes no time-based expiration.
+  google.protobuf.Duration decode_duration = 3;
+
+  // [#extension-category: trtllm.engine.kv_cache.offload_target]
+  // Optional non-DRAM secondary storage target (such as `GdsOffloadTarget` or
+  // `PosixOffloadTarget`); unset offloads to host DRAM.
+  trtllm.engine.core.v2.TypedExtensionConfig offload_target = 4;
+}
+
+// [#extension: trtllm.engine.kv_cache.hint_action]
+// RFC 8259 UTF-8 JSON object payload for JSON-native KV hint actions (`KvHintAction.payload`).
+message JsonKvHintPayload {
+  // UTF-8 encoded JSON object bytes (RFC 8259, finite numbers only — no NaN or Infinity).
+  bytes json_bytes = 1;
+}
+
+// Single producer-defined KV cache hint action transported alongside a request.
+//
+// Note: Accepting a `KvHintAction` transports metadata only; action consumers negotiate and
+// validate executable actions independently.
+message KvHintAction {
+  // Producer-assigned identifier of this action instance, treated as an atomic key.
+  string action_id = 1;
+
+  // Action type identifier, treated as an opaque token by the action consumer.
+  string action_type = 2;
+
+  // Producer's schema version identifier for this action type, compared as a whole.
+  string action_version = 3;
+
+  // [#extension-category: trtllm.engine.kv_cache.hint_action]
+  // Action payload owned by the consumer (such as a compiled protobuf message or
+  // `JsonKvHintPayload`).
+  trtllm.engine.core.v2.TypedExtensionConfig payload = 4;
+
+  // Optional pass-through action-level attributes preserved from extensible upstream JSON hint
+  // envelopes: UTF-8 encoded RFC 8259 JSON object bytes (finite numbers only; empty when absent).
+  bytes extra_attributes_json = 5;
+}
+
+// Versioned envelope of KV cache hints (`KvCachePolicy.hints`).
+//
+// Gated by `KvCacheCapabilities.hints`; serialized byte size is bounded by
+// `KvHintsCapability.max_bytes` (exceeding it rejects the request with
+// `ERROR_CODE_INVALID_ARGUMENT`).
+message KvHints {
+  // Wire version of the KV hints envelope; must appear in `KvHintsCapability.supported_versions`.
+  trtllm.engine.type.v2.ProtocolVersion protocol_version = 1;
+
+  // Producer-assigned hint envelope identifier, treated as an atomic key.
+  string message_id = 2;
+
+  // Ordered sequence of hint actions.
+  repeated KvHintAction actions = 3;
+
+  // Optional pass-through envelope-level attributes preserved from extensible upstream JSON hint
+  // envelopes: UTF-8 encoded RFC 8259 JSON object bytes (finite numbers only; empty when absent).
+  bytes extra_attributes_json = 4;
+}
+
+// Per-request KV cache configuration (`InferenceRequest.kv_cache`).
+message KvCachePolicy {
+  // Optional tenant/namespace isolation salt (`<= 256` UTF-8 bytes, treated as an atomic key):
+  // prefix KV blocks are shared only among requests with an identical `cache_salt`. Gated by
+  // `KvCacheCapabilities.cache_salt`.
+  optional string cache_salt = 1;
+
+  // Optional block eviction priority and offload policy.
+  KvRetentionPolicy retention = 2;
+
+  // Optional KV hint metadata envelope.
+  KvHints hints = 3;
+
+  // [#extension-category: trtllm.engine.kv_cache.policy]
+  // Pluggable KV cache policy extensions.
+  repeated trtllm.engine.core.v2.TypedExtensionConfig extensions = 4;
+}
+
+// KV hints envelope capabilities (`KvCachePolicy.hints`).
+message KvHintsCapability {
+  // Accepted `KvHints.protocol_version` values; empty indicates KV hints are unsupported.
+  repeated trtllm.engine.type.v2.ProtocolVersion supported_versions = 1;
+
+  // Host backstop limit on serialized `KvHints` byte size per request.
+  uint32 max_bytes = 2;
+}
+
+// [#extension: trtllm.engine.capability]
+// Optional capability payload advertised in `EngineCapabilities.custom_capabilities` describing
+// paged KV cache geometry, prefix reuse, retention, and hints.
+message KvCacheCapabilities {
+  // Effective number of tokens per KV cache block at runtime.
+  uint32 tokens_per_block = 1;
+
+  // Total primary (GPU) KV cache blocks allocated.
+  uint32 total_blocks = 2;
+
+  // Secondary (host DRAM) KV cache blocks allocated.
+  uint32 host_blocks = 3;
+
+  // Whether prefix KV cache block reuse is active.
+  bool block_reuse = 4;
+
+  // Block hash algorithm in effect (`HASH_ALGORITHM_NONE` when block hashing is disabled).
+  trtllm.engine.type.v2.HashAlgorithm hash_algorithm = 5;
+
+  // Supports `KvCachePolicy.cache_salt`.
+  bool cache_salt = 6;
+
+  // Supports `KvCachePolicy.retention`.
+  bool retention = 7;
+
+  // `KvCachePolicy.hints` capabilities.
+  KvHintsCapability hints = 8;
+}

@@ -1,0 +1,204 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: KV Cache Events]
+//
+// Prefix KV cache block lifecycle events (`KvEvent`, `KvEventBatch`) and side-channel transport
+// descriptors (`KvEventSourceInfo`) consumed by prefix-aware routers and external cache indexers.
+
+syntax = "proto3";
+
+package trtllm.engine.telemetry.v2;
+
+import "engine/core/v2/address.proto";
+import "engine/core/v2/extension.proto";
+import "engine/type/v2/hash.proto";
+import "engine/type/v2/token.proto";
+
+// Multimodal asset key embedded inside a cached KV block (`KvStoredBlock.multimodal_keys`).
+//
+// Both `content_hash` and `content_id` may be populated simultaneously (matching native `MmKey`).
+message KvMultimodalKey {
+  // Deterministic content digest bytes (typically 32 bytes); empty when no content digest is
+  // attached.
+  bytes content_hash = 1;
+
+  // Optional caller-supplied content identifier, treated as an atomic key.
+  optional string content_id = 2;
+
+  // Token offset of this multimodal item relative to the start of the enclosing block.
+  uint32 block_token_offset = 3;
+}
+
+// Prefix KV block hash identifier supporting both 64-bit hashes and variable-width cryptographic
+// digests (for example 32-byte SHA-256 digests under KV cache manager V2).
+message KvBlockHash {
+  // Hash representation matching the active `HashAlgorithm` on the enclosing `KvEvent` or
+  // `KvCacheCapabilities.hash_algorithm`.
+  oneof value {
+    // 64-bit block hash (for example `HASH_ALGORITHM_XXH3_64` or a 64-bit truncated digest).
+    fixed64 hash64 = 1;
+
+    // Full variable-width binary digest bytes (for example 32-byte `HASH_ALGORITHM_SHA256` or
+    // `HASH_ALGORITHM_BLAKE3`).
+    bytes digest = 2;
+  }
+}
+
+// Metadata of a single prefix KV block newly committed to the cache.
+message KvStoredBlock {
+  // Deterministic block hash identifier.
+  KvBlockHash block_hash = 1;
+
+  // Disambiguated tokens covered by this block (`length <= tokens_per_block`).
+  repeated trtllm.engine.type.v2.UniqueToken tokens = 2;
+
+  // LoRA adapter `adapter_id` bound to this block; unset for base-model KV blocks.
+  optional uint64 lora_adapter_id = 3;
+
+  // Tenant isolation salt (`KvCachePolicy.cache_salt`); unset when unsalted.
+  optional string cache_salt = 4;
+
+  // Storage tier index (`0` = primary GPU pool, `1` = secondary host DRAM pool, and so on).
+  int32 cache_level = 5;
+
+  // Block eviction priority in `[0, 100]`.
+  int32 priority = 6;
+
+  // Multimodal keys overlapping this block.
+  repeated KvMultimodalKey multimodal_keys = 7;
+}
+
+// [#extension: trtllm.engine.kv_cache.event]
+// `KvEvent.payload` emitted when KV cache pools are allocated.
+message KvEventCreated {
+  // Block capacity allocated at each cache tier (`index 0` = primary GPU tier).
+  repeated uint32 num_blocks_per_cache_level = 1;
+}
+
+// [#extension: trtllm.engine.kv_cache.event]
+// `KvEvent.payload` emitted when a chain of prefix blocks is stored.
+message KvEventStored {
+  // Hash of the parent prefix block; unset when `blocks[0]` is a root block.
+  KvBlockHash parent_block_hash = 1;
+
+  // Newly stored blocks in contiguous prefix-chain order (`blocks[i]` is parented by
+  // `blocks[i - 1]`).
+  repeated KvStoredBlock blocks = 2;
+}
+
+// [#extension: trtllm.engine.kv_cache.event]
+// `KvEvent.payload` emitted when blocks are evicted or deleted.
+message KvEventRemoved {
+  // Hashes of removed KV blocks.
+  repeated KvBlockHash block_hashes = 1;
+}
+
+// Before/after transition of a 32-bit signed integer block attribute.
+message Int32Diff {
+  // Previous attribute value.
+  int32 old_value = 1;
+
+  // Updated attribute value.
+  int32 new_value = 2;
+}
+
+// [#extension: trtllm.engine.kv_cache.event]
+// `KvEvent.payload` emitted when an existing block changes storage tier or priority.
+message KvEventUpdated {
+  // Target block hash.
+  KvBlockHash block_hash = 1;
+
+  // Storage tier change; unset if `cache_level` did not change.
+  Int32Diff cache_level = 2;
+
+  // Eviction priority change; unset if `priority` did not change.
+  Int32Diff priority = 3;
+}
+
+// [#extension: trtllm.engine.kv_cache.event]
+// `KvEvent.payload` marker emitted when an entire KV cache pool is cleared.
+message KvEventAllCleared {}
+
+// Single ordered KV cache lifecycle event.
+message KvEvent {
+  // Monotonically increasing engine-scoped sequence number (used as the resume cursor in
+  // `SubscribeKvEventsRequest.from_event_id`).
+  uint64 event_id = 1;
+
+  // Attention sliding-window size associated with the pool (`0` or full context window for global
+  // attention layers).
+  int32 window_size = 2;
+
+  // Layer-group index in multi-group KV cache managers; unset for the single default group.
+  optional int32 layer_group = 3;
+
+  // Originating attention DP rank; unset when DP is disabled or events are rank-agnostic.
+  optional uint32 dp_rank = 4;
+
+  // Optional block hash algorithm override when different from
+  // `KvCacheCapabilities.hash_algorithm`.
+  optional trtllm.engine.type.v2.HashAlgorithm hash_algorithm = 5;
+
+  // [#extension-category: trtllm.engine.kv_cache.event]
+  // Concrete event payload (such as `KvEventCreated`, `KvEventStored`, `KvEventRemoved`,
+  // `KvEventUpdated`, or `KvEventAllCleared`).
+  trtllm.engine.core.v2.TypedExtensionConfig payload = 6;
+}
+
+// Ordered batch of KV cache events returned by `ControlService.GetKvEvents` or streamed by
+// `ControlService.SubscribeKvEvents`.
+message KvEventBatch {
+  // Events in ascending `event_id` order.
+  repeated KvEvent events = 1;
+
+  // `true` if the engine's event ring buffer overflowed prior to this batch and older unconsumed
+  // events were dropped (routers should invalidate and rebuild cached prefix state).
+  bool truncated = 2;
+}
+
+// [#extension: trtllm.engine.kv_cache.event_transport]
+// ZeroMQ `PUB` socket side-channel transport descriptor for `KvEventSourceInfo.transport`.
+message ZmqPubKvEventTransport {
+  // Wire serialization format used by `ZmqPubKvEventTransport`.
+  enum Encoding {
+    // Unspecified wire encoding.
+    UNSPECIFIED = 0;
+
+    // Protobuf binary serialization (`KvEventBatch`).
+    PROTOBUF = 1;
+
+    // MessagePack binary serialization.
+    MSGPACK = 2;
+  }
+
+  // Bound ZeroMQ endpoint address.
+  trtllm.engine.core.v2.EndpointAddress endpoint = 1;
+
+  // Payload wire encoding.
+  Encoding encoding = 2;
+
+  // Subscription topic prefix, treated as an atomic string (`""` means unfiltered).
+  string topic = 3;
+}
+
+// [#extension: trtllm.engine.kv_cache.event_transport]
+// Direct gRPC server-stream side-channel transport descriptor for `KvEventSourceInfo.transport`.
+message GrpcStreamKvEventTransport {
+  // Target gRPC endpoint address.
+  trtllm.engine.core.v2.EndpointAddress endpoint = 1;
+}
+
+// Direct engine-published side channel carrying KV cache events alongside `ControlService`.
+message KvEventSourceInfo {
+  // [#extension-category: trtllm.engine.kv_cache.event_transport]
+  // Side-channel transport descriptor (such as `ZmqPubKvEventTransport` or
+  // `GrpcStreamKvEventTransport`).
+  trtllm.engine.core.v2.TypedExtensionConfig transport = 1;
+
+  // Event schema version emitted on this channel.
+  uint32 schema_version = 2;
+
+  // Originating attention DP rank; unset when aggregated across ranks or DP is disabled.
+  optional uint32 dp_rank = 3;
+}

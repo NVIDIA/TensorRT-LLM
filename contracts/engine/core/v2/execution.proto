@@ -1,0 +1,52 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Execution]
+//
+// Request execution phases and cancellation-source enumerations shared across submission,
+// output framing, and disaggregated serving.
+
+syntax = "proto3";
+
+package trtllm.engine.core.v2;
+
+// Execution role requested for a single `InferenceRequest`.
+//
+// Hosts validate `ExecutionPhase` explicitly against `DisaggCapabilities.accepted_phases` (never
+// infer the phase from whether `DisaggRequestParams` is populated).
+enum ExecutionPhase {
+  // Standard single-instance aggregated prefill + decode execution (`0` default).
+  EXECUTION_PHASE_AGGREGATED = 0;
+
+  // Disaggregated context (prefill) leg only: emits a `FINISH_REASON_CONTEXT_DONE` handoff row.
+  EXECUTION_PHASE_CONTEXT_ONLY = 1;
+
+  // Disaggregated generation (decode) leg only: requires `DisaggRequestParams.generation`.
+  EXECUTION_PHASE_GENERATION_ONLY = 2;
+}
+
+// Source of a request cancellation.
+enum CancelReason {
+  // Unspecified cancellation source.
+  CANCEL_REASON_UNSPECIFIED = 0;
+
+  // Downstream client disconnected or exceeded response buffering limits.
+  CANCEL_REASON_CLIENT_DISCONNECTED = 1;
+
+  // Serving frontend matched a text-level stop string in detokenized output.
+  CANCEL_REASON_STOP_STRING = 2;
+
+  // Frontend post-processing hook requested early termination (for example thinking-budget cutoff).
+  CANCEL_REASON_POSTPROC_TERMINATE = 3;
+
+  // Frontend or request deadline expired.
+  CANCEL_REASON_DEADLINE_EXCEEDED = 4;
+
+  // Graceful frontend shutdown or host drain timeout expiration.
+  CANCEL_REASON_SHUTDOWN = 5;
+
+  // Set exclusively by the host/engine when `ControlService.ReleaseHandoffs` records a cancellation
+  // tombstone for an `EXECUTION_PHASE_CONTEXT_ONLY` request that had not yet completed prefill.
+  // Clients must not send this value in `CancelBatch`.
+  CANCEL_REASON_HANDOFF_RELEASED = 6;
+}

@@ -1,0 +1,31 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Numeric Lists]
+//
+// Reusable wrapper messages for repeated numeric lists where protobuf `oneof` membership or
+// explicit message presence is required.
+
+syntax = "proto3";
+
+package trtllm.engine.type.v2;
+
+// Wrapper for a repeated `int64` list when explicit message presence or `oneof` membership is
+// required.
+message Int64List {
+  // Ordered 64-bit signed integer elements.
+  repeated int64 values = 1;
+}
+
+// Wrapper for a repeated `double` list when explicit message presence or `oneof` membership is
+// required.
+message Float64List {
+  // Ordered 64-bit IEEE-754 floating-point elements.
+  repeated double values = 1;
+}
+
+// Wrapper for a repeated `uint32` list when explicit message presence is required.
+message Uint32List {
+  // Ordered 32-bit unsigned integer elements.
+  repeated uint32 values = 1;
+}

@@ -1,0 +1,259 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Multimodal Payloads]
+//
+// Multimodal request payloads covering raw media mode (`MediaModeInput`) and frontend-preprocessed
+// tensor mode (`PreprocessedModeInput`).
+
+syntax = "proto3";
+
+package trtllm.engine.config.multimodal.v2;
+
+import "engine/core/v2/extension.proto";
+import "engine/type/v2/list.proto";
+import "engine/type/v2/tensor.proto";
+import "engine/type/v2/token.proto";
+
+// Media modality of a multimodal asset or I/O parameter.
+enum Modality {
+  // Unspecified modality.
+  MODALITY_UNSPECIFIED = 0;
+
+  // Still image asset.
+  MODALITY_IMAGE = 1;
+
+  // Video clip asset.
+  MODALITY_VIDEO = 2;
+
+  // Audio waveform asset.
+  MODALITY_AUDIO = 3;
+}
+
+// Delivery kind of raw media bytes in `MediaItem`.
+enum MediaSourceKind {
+  // Unspecified media source.
+  MEDIA_SOURCE_KIND_UNSPECIFIED = 0;
+
+  // External or `data:` RFC 3986 URI fetched and decoded by the engine.
+  MEDIA_SOURCE_KIND_URI = 1;
+
+  // Raw media bytes embedded directly in `MediaItem.inline_data`.
+  MEDIA_SOURCE_KIND_INLINE_BYTES = 2;
+
+  // Pre-uploaded blob in `BlobService` referenced by `MediaItem.blob`.
+  MEDIA_SOURCE_KIND_BLOB = 3;
+}
+
+// Single raw media asset supplied in `MediaModeInput`.
+message MediaItem {
+  // Modality of this asset; must appear in `MultimodalCapabilities.supported_modalities`.
+  Modality modality = 1;
+
+  // Backing byte source of the asset; chosen branch must match
+  // `MediaModeCapabilities.supported_media_sources`.
+  oneof source {
+    // RFC 3986 URI (`http`, `https`, `file`, or `data` URI) resolved by the engine.
+    string uri = 2;
+
+    // Inline encoded media bytes (bounded by `SessionLimits.max_request_bytes`).
+    bytes inline_data = 3;
+
+    // Reference to a blob previously uploaded via `BlobService.UploadBlob`.
+    trtllm.engine.type.v2.BlobReference blob = 4;
+  }
+
+  // Optional IANA media type (RFC 6838, for example `"image/png"` or `"video/mp4"`); empty
+  // instructs the engine to detect the format from content headers.
+  string media_type = 5;
+
+  // Optional caller-assigned content identifier (for example a UUID), treated as an atomic key for
+  // KV cache block reuse hashing; when unset, the engine hashes the media bytes.
+  optional string content_id = 6;
+
+  // Zero-based index of the prompt placeholder token span that this media item populates.
+  uint32 placeholder_index = 7;
+}
+
+// [#extension: trtllm.engine.multimodal.processor]
+// Dynamic keyword-argument processor options payload for `MediaModeInput.processor_options`.
+message DynamicProcessorOptions {
+  // UTF-8 encoded RFC 8259 JSON object bytes (finite numbers only) carrying top-level keyword
+  // arguments whose keys are registered in
+  // `MediaModeCapabilities.registered_processor_parameters`.
+  bytes parameters_json = 1;
+}
+
+// Per-item KV cache identity and token placement in `PreprocessedModeInput`.
+message MultimodalItem {
+  // Deterministic content hash (typically 32 bytes) used for multimodal KV cache block matching.
+  bytes content_hash = 1;
+
+  // Optional caller-assigned content identifier, treated as an atomic key.
+  optional string content_id = 2;
+
+  // Overall token span `[start_position, start_position + token_length)` occupied by this item in
+  // the expanded prompt.
+  trtllm.engine.type.v2.TokenSpan span = 3;
+
+  // Fine-grained sub-runs for non-contiguous/segmented items; empty indicates a single contiguous
+  // run given by `span`.
+  repeated trtllm.engine.type.v2.TokenSpan segmented_runs = 4;
+}
+
+// Ordered sequence of nested `ModelInputValue` items (for example per-image tensor lists).
+message ModelInputList {
+  // Ordered elements of the input list.
+  repeated ModelInputValue items = 1;
+}
+
+// Single named entry in a `ModelInputMap`.
+message NamedModelInput {
+  // Atomic key name at this level of the model input hierarchy (for example `"image"` at top level
+  // and `"pixel_values"` inside its nested map; never a dot-concatenated path).
+  string name = 1;
+
+  // Typed tensor, scalar, list, or nested map value.
+  ModelInputValue value = 2;
+}
+
+// Hierarchical map of named preprocessed model inputs (`name` values must be unique per map).
+message ModelInputMap {
+  // Entries of the map.
+  repeated NamedModelInput entries = 1;
+}
+
+// Recursive strongly typed value produced by a multimodal input processor.
+message ModelInputValue {
+  // Concrete value representation; leaf paths must match
+  // `PreprocessedModeCapabilities.registered_model_inputs`.
+  oneof kind {
+    // Dense tensor reference (inline, shared memory, CUDA IPC, or blob).
+    trtllm.engine.type.v2.TensorReference tensor = 1;
+
+    // Homogeneous 64-bit integer list.
+    trtllm.engine.type.v2.Int64List int64_list = 2;
+
+    // Homogeneous 64-bit floating-point list.
+    trtllm.engine.type.v2.Float64List float64_list = 3;
+
+    // Boolean scalar.
+    bool bool_value = 4;
+
+    // 64-bit signed integer scalar.
+    int64 int64_value = 5;
+
+    // 64-bit floating-point scalar.
+    double float64_value = 6;
+
+    // Atomic UTF-8 string scalar.
+    string string_value = 7;
+
+    // Nested list of `ModelInputValue` elements.
+    ModelInputList list_value = 8;
+
+    // Nested map of `NamedModelInput` entries.
+    ModelInputMap map_value = 9;
+  }
+}
+
+// Precomputed multimodal encoder embedding bypassing the engine's vision/audio encoder for one
+// item. Gated by `PreprocessedModeCapabilities.precomputed_embeddings`.
+message PrecomputedEmbedding {
+  // Zero-based index into `PreprocessedModeInput.items`.
+  uint32 item_index = 1;
+
+  // Embedding tensor (supports inline, shared memory, CUDA IPC, and blob storage).
+  trtllm.engine.type.v2.TensorReference tensor = 2;
+}
+
+// Modality-scoped index identifying one multimodal item in prompt appearance order.
+message MultimodalItemRef {
+  // Modality of the referenced item.
+  Modality modality = 1;
+
+  // Zero-based item index within `modality`.
+  uint32 modality_item_index = 2;
+}
+
+// Partitioning metadata describing how a batched tensor/list in `PreprocessedModeInput.model_inputs`
+// slices across individual items of a `Modality`.
+message MultimodalPartition {
+  // Modality whose items partition the target input.
+  Modality modality = 1;
+
+  // Sequence of atomic map keys locating the target entry inside
+  // `PreprocessedModeInput.model_inputs` (for example `["image", "pixel_values"]`).
+  repeated string input_path = 2;
+
+  // Tensor dimension index partitioned across items; unset uses the model's default item axis.
+  optional uint32 item_axis = 3;
+
+  // Slice extent along `item_axis` for each item of `modality`.
+  repeated uint32 item_lengths = 4;
+}
+
+// Structural item metadata accompanying `PreprocessedModeInput`; required when
+// `PreprocessedModeCapabilities.requires_item_metadata` is `true`.
+message MultimodalItemMetadata {
+  // Multimodal items in prompt appearance order.
+  repeated MultimodalItemRef item_refs = 1;
+
+  // Optional encoder input token length per item.
+  trtllm.engine.type.v2.Uint32List encoder_token_lengths = 2;
+
+  // Optional output embedding token length per item.
+  trtllm.engine.type.v2.Uint32List output_embedding_lengths = 3;
+
+  // Tensor slicing descriptors across items.
+  repeated MultimodalPartition partitions = 4;
+}
+
+// [#extension: trtllm.engine.multimodal.input]
+// Raw media mode payload for `InferenceRequest.multimodal`: the client supplies media URIs, inline
+// bytes, or blob references; the engine fetches and decodes media, runs the multimodal processor,
+// and expands prompt placeholders.
+//
+// Requires `MultimodalCapabilities` with `MediaModeCapabilities` in
+// `EngineCapabilities.custom_capabilities`.
+message MediaModeInput {
+  // Raw media items in prompt appearance order (bounded by
+  // `MultimodalCapabilities.max_items_per_request`).
+  repeated MediaItem items = 1;
+
+  // [#extension-category: trtllm.engine.multimodal.media_io]
+  // Strongly typed media loading and decoding options (such as `ImageIoConfig`, `VideoIoConfig`,
+  // `AudioIoConfig`, or `DynamicParametersConfig`).
+  repeated trtllm.engine.core.v2.TypedExtensionConfig io_options = 2;
+
+  // [#extension-category: trtllm.engine.multimodal.processor]
+  // Strongly typed multimodal input processor options executed on the engine (such as
+  // `DynamicProcessorOptions`).
+  repeated trtllm.engine.core.v2.TypedExtensionConfig processor_options = 3;
+
+  // When `true`, returns placeholder-expanded prompt token IDs in
+  // `PromptInfo.expanded_prompt_tokens`.
+  bool return_expanded_prompt = 4;
+}
+
+// [#extension: trtllm.engine.multimodal.input]
+// Preprocessed multimodal mode payload for `InferenceRequest.multimodal`: the client runs the
+// input processor, expands prompt tokens, and sends structured model input tensors alongside
+// multimodal layout metadata.
+//
+// Requires `MultimodalCapabilities` with `PreprocessedModeCapabilities` in
+// `EngineCapabilities.custom_capabilities`.
+message PreprocessedModeInput {
+  // Per-item hashes and expanded-prompt token spans.
+  repeated MultimodalItem items = 1;
+
+  // Structured hierarchy of processor output tensors and values.
+  ModelInputMap model_inputs = 2;
+
+  // Optional precomputed encoder embeddings (mutually exclusive with encoder `model_inputs` for
+  // the same item).
+  repeated PrecomputedEmbedding precomputed_embeddings = 3;
+
+  // Item ordering, token counts, and tensor partitioning metadata.
+  MultimodalItemMetadata item_metadata = 4;
+}

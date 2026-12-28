@@ -1,0 +1,126 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Disaggregation Capabilities]
+//
+// Disaggregated prefill/decode capability declarations (`DisaggCapabilities`) advertised via
+// `EngineCapabilities.custom_capabilities`.
+
+syntax = "proto3";
+
+package trtllm.engine.disagg.v2;
+
+import "engine/core/v2/execution.proto";
+import "engine/core/v2/extension.proto";
+import "engine/disagg/v2/handoff.proto";
+import "google/protobuf/duration.proto";
+
+// Feature-combination matrix supported under disaggregated prefill/decode execution.
+//
+// Any request combining disaggregation with a feature whose flag is `false` is rejected before
+// admission with `ERROR_CODE_UNSUPPORTED_IN_DISAGG`.
+message DisaggFeatureSupport {
+  // Supports inline `KvHandoff.first_gen_logits` transfer.
+  bool first_gen_logits = 1;
+
+  // Supports partial suffix replay via `KvHandoff.remote_tail_start`.
+  bool remote_tail = 2;
+
+  // Supports multimodal prefill/decode disaggregation (`KvHandoff.multimodal`).
+  bool multimodal_prefill_decode = 3;
+
+  // Supports separate encoder disaggregation.
+  bool encoder_disagg = 4;
+
+  // Supports `SchedulingConfig.queue_age_us` under disaggregation.
+  bool queue_age = 5;
+
+  // Supports pipelined layer-wise KV transfer.
+  bool pipelined_transfer = 6;
+
+  // Whether `DISAGG_SCHEDULE_STYLE_GENERATION_FIRST` delivers exact first-token logprobs (when
+  // `false`, `beam_width > 1` under generation-first is rejected).
+  bool gen_first_first_token_logprobs = 7;
+
+  // Supports `OUTPUT_TENSOR_KIND_ROUTED_EXPERTS` under disaggregation.
+  bool routed_experts = 8;
+}
+
+// [#extension: trtllm.engine.capability]
+// Optional capability payload advertised in `EngineCapabilities.custom_capabilities` by instances
+// participating in disaggregated prefill/decode serving.
+//
+// Absence of `DisaggCapabilities` indicates the instance accepts `EXECUTION_PHASE_AGGREGATED`
+// traffic only.
+message DisaggCapabilities {
+  // --- Identity & routing ---
+
+  // Globally unique identifier of this host instance (`KvHandoff.ctx_instance_id`).
+  string instance_id = 1;
+
+  // Execution phases accepted by this instance (`EXECUTION_PHASE_AGGREGATED`,
+  // `EXECUTION_PHASE_CONTEXT_ONLY`, `EXECUTION_PHASE_GENERATION_ONLY`).
+  repeated trtllm.engine.core.v2.ExecutionPhase accepted_phases = 2;
+
+  // Disaggregated scheduling styles supported by this instance.
+  repeated DisaggScheduleStyle supported_schedule_styles = 3;
+
+  // [#extension-category: trtllm.engine.disagg.transfer_backend]
+  // Active KV cache transfer fabric descriptor (such as `NixlTransferBackend`,
+  // `UcxTransferBackend`, `MpiTransferBackend`, or `MooncakeTransferBackend`); unset when KV
+  // transfer is disabled.
+  trtllm.engine.core.v2.TypedExtensionConfig transfer_backend = 4;
+
+  // Pre-issued generation-first `SignedRendezvousTicket` envelopes minted by a context instance.
+  repeated SignedRendezvousTicket rendezvous_tickets = 5;
+
+  // Physical KV cache layout fingerprint for startup peer-compatibility verification.
+  KvLayoutFingerprint kv_layout = 6;
+
+  // --- Timeouts & reservation lifecycle ---
+
+  // Default TTL of context-side KV handoff reservations before automatic reclamation.
+  google.protobuf.Duration handoff_ttl = 7;
+
+  // Engine-enforced timeout once a request enters the active KV transfer state.
+  google.protobuf.Duration kv_transfer_timeout = 8;
+
+  // Host-level watchdog ceiling for generation legs (`queueing + kv_transfer_timeout + margin`).
+  google.protobuf.Duration gen_max_wait = 9;
+
+  // Whether `ControlService.ReleaseHandoffs` reclaims KV blocks immediately rather than waiting
+  // for `handoff_ttl` expiration.
+  bool supports_explicit_release = 10;
+
+  // --- Limits & feature support ---
+
+  // Maximum beam width supported under disaggregation (`1` indicates beam search is unsupported in
+  // disaggregated serving).
+  uint32 max_beam_width = 11;
+
+  // Maximum `SamplingConfig.num_sequences` supported under disaggregation (`1` in `v2`).
+  uint32 max_num_sequences = 12;
+
+  // Maximum serialized `SignedHandoff` byte size accepted or emitted.
+  uint32 max_handoff_bytes = 13;
+
+  // Supported disaggregated feature combinations.
+  DisaggFeatureSupport features = 14;
+
+  // Declarative confirmation that the context engine forces `EXECUTION_PHASE_CONTEXT_ONLY`
+  // requests to produce exactly one token without requiring the frontend to rewrite
+  // `StopConfig.max_tokens`.
+  bool ctx_forces_single_token = 15;
+
+  // Diagnostic/benchmark flag indicating synthetic `EXECUTION_PHASE_GENERATION_ONLY` requests
+  // without live context rendezvous are accepted.
+  bool benchmark_gen_only = 16;
+
+  // --- Integrity ---
+
+  // Supported `KvHandoff.digest_version` schema versions.
+  repeated uint32 supported_digest_versions = 17;
+
+  // Host-level cryptographic integrity configuration for handoffs and rendezvous tickets.
+  IntegrityConfig integrity = 18;
+}

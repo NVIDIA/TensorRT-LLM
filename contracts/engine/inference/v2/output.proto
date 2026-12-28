@@ -1,0 +1,621 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Output Frames]
+//
+// Columnar iteration output frames (`Frame`), packed little-endian hot columns, and sparse per-row
+// auxiliary payloads (`RowExtra`, `PromptInfo`, `FinalInfo`).
+//
+// Columnar wire design:
+//
+// * `Frame` packs all output rows emitted for a session in one engine iteration (or across several
+//   coalesced iterations under consumer backlog) into contiguous little-endian fixed-width `bytes`
+//   arrays so encoders and decoders operate via bulk array casts / `memcpy` rather than allocating
+//   per-token protobuf sub-messages.
+// * Every hot column specifies its element type and length. Byte-length mismatches are protocol
+//   violations.
+// * Columns marked **omittable** may be empty (`0` bytes) when every row in the frame takes the
+//   documented default value; when non-empty, they must hold the full element count.
+// * `Frame` reserves field ranges `23..29`, `35..39`, `41..49`, and `53..59` for future packed
+//   hot columns and trailers, whereas cold auxiliary messages (`PromptInfo`, `FinalInfo`,
+//   `RowExtra`) carry optional subsystem payloads via `TypedExtensionConfig`.
+
+syntax = "proto3";
+
+package trtllm.engine.inference.v2;
+
+import "engine/config/lora/v2/lora.proto";
+import "engine/core/v2/error.proto";
+import "engine/core/v2/execution.proto";
+import "engine/core/v2/extension.proto";
+import "engine/disagg/v2/handoff.proto";
+import "engine/inference/v2/request.proto";
+import "engine/telemetry/v2/iteration_stats.proto";
+import "engine/type/v2/tensor.proto";
+import "engine/type/v2/token.proto";
+import "engine/type/v2/usage.proto";
+
+// Sequence termination reason stored as 1 byte (`uint8`) per row in `Frame.finish`.
+//
+// When multiple stop criteria (`end_token_id`, `stop_sequences`, `max_tokens`) are satisfied on
+// the same token, the engine may report any satisfied `FinishReason`. Clients treat any
+// unrecognized byte value outside the negotiated minor version as `FINISH_REASON_ERROR`.
+enum FinishReason {
+  // Sequence is still in progress (non-terminal incremental streaming row).
+  FINISH_REASON_NOT_FINISHED = 0;
+
+  // `StopConfig.end_token_id` was sampled; `end_token_id` is included as the final token of the
+  // row and counted in `TokenUsage.completion_tokens`.
+  FINISH_REASON_END_ID = 1;
+
+  // A sequence in `StopConfig.stop_sequences` matched; matched tokens remain untrimmed in
+  // `Frame.tokens` and `Frame.stop_index` gives the smallest matching stop-sequence index.
+  FINISH_REASON_STOP_SEQUENCE = 2;
+
+  // Effective `max_tokens` limit reached.
+  FINISH_REASON_LENGTH = 3;
+
+  // Engine-level request timeout expired.
+  FINISH_REASON_TIMED_OUT = 4;
+
+  // Cancelled (`CancelBatch`, host drain shutdown, or `ControlService.ReleaseHandoffs` tombstone);
+  // `FinalInfo.cancel_reason` identifies the source.
+  FINISH_REASON_CANCELLED = 5;
+
+  // Execution failed; `RowExtra.error` is always populated.
+  FINISH_REASON_ERROR = 6;
+
+  // Disaggregated context leg completed prefill: row carries zero output tokens and populates
+  // `RowExtra.handoff` and `FinalInfo.prefill_usage`.
+  FINISH_REASON_CONTEXT_DONE = 7;
+}
+
+// Bitmask flags stored as 2 little-endian bytes (`uint16`) per row in `Frame.row_flags`.
+//
+// Clients ignore unknown higher-order flag bits.
+enum RowFlag {
+  // No flags set.
+  ROW_FLAG_NONE = 0;
+
+  // First row emitted for `(handle, seq)`. On `seq == 0`, `RowExtra.prompt_info` is populated.
+  ROW_FLAG_FIRST_ROW = 1;
+
+  // Terminal row for `(handle, seq)` (`finish != FINISH_REASON_NOT_FINISHED`); `RowExtra.final_info`
+  // is populated. Emitted at most once per `(handle, seq)`.
+  ROW_FLAG_SEQ_FINAL = 2;
+
+  // Final row across all sequences of `handle`: request execution is complete on the engine.
+  ROW_FLAG_REQUEST_DONE = 4;
+
+  // Row carries an entry in `Frame.extras` indexed by `Frame.extra_index[row]`.
+  ROW_FLAG_HAS_EXTRA = 8;
+
+  // Row carries valid entries in the `lp_*` logprob columns (`lp_sampled`, `lp_rank`, `lp_topk_*`),
+  // distinguishing an explicit `NaN` logprob from `NaN` padding on non-logprob rows in the same
+  // frame.
+  ROW_FLAG_HAS_LOGPROBS = 16;
+
+  // Set alongside `ROW_FLAG_HAS_LOGPROBS` on a disaggregated `EXECUTION_PHASE_GENERATION_ONLY` row
+  // when slot `0` (the context-transferred first token) has no logprob and is padded in `lp_*`
+  // (effective logprob count equals `len(row_tokens) - 1`).
+  ROW_FLAG_OMIT_FIRST_LOGPROB = 32;
+
+  // Row carries a valid cumulative logprob in `Frame.cum_logprob[row]`, distinguishing a genuine
+  // `NaN` score from `NaN` padding on other rows in the same frame.
+  ROW_FLAG_HAS_CUM_LOGPROB = 64;
+}
+
+// Semantic category and coordinate alignment of an `OutputTensor`.
+enum OutputTensorKind {
+  // Unspecified output tensor kind.
+  OUTPUT_TENSOR_KIND_UNSPECIFIED = 0;
+
+  // Prompt-aligned prefill logits (`PromptInfo.tensors`).
+  OUTPUT_TENSOR_KIND_CONTEXT_LOGITS = 1;
+
+  // Generation-aligned step logits (`FinalInfo.tensors` when non-streaming; append-only segment in
+  // `RowExtra.tensors` on every step including `ROW_FLAG_SEQ_FINAL` when streaming).
+  OUTPUT_TENSOR_KIND_GENERATION_LOGITS = 2;
+
+  // Encoder hidden states (`PromptInfo.tensors`).
+  OUTPUT_TENSOR_KIND_ENCODER_OUTPUT = 3;
+
+  // MoE expert routing decisions across `[0, prompt_len + output_len - 1)` (`DATA_TYPE_INT16`,
+  // `-1` indicates KV reuse without routing).
+  OUTPUT_TENSOR_KIND_ROUTED_EXPERTS = 4;
+
+  // Registered named prompt-aligned tensor (`OutputTensor.name` in
+  // `OutputTensorCapabilities.additional_outputs` with `AdditionalOutputSpec.CONTEXT`).
+  OUTPUT_TENSOR_KIND_ADDITIONAL_CONTEXT = 5;
+
+  // Registered named generation-aligned tensor (`OutputTensor.name` in
+  // `OutputTensorCapabilities.additional_outputs` with `AdditionalOutputSpec.GENERATION`).
+  OUTPUT_TENSOR_KIND_ADDITIONAL_GENERATION = 6;
+}
+
+// Large model output tensor or incremental streaming tensor slice.
+//
+// Streaming append-only segment protocol for generation-aligned tensors:
+//
+// * One independent segment is maintained per `(handle, seq, kind, name)`.
+// * All step slices of a streaming request (including the final slice on `ROW_FLAG_SEQ_FINAL`)
+//   attach to `RowExtra.tensors`, never `FinalInfo.tensors`.
+// * The initial slice for `(handle, seq, kind, name)` populates `tensor` (`SharedMemorySlice`,
+//   `CudaIpcSlice`, `BlobReference`, or `InlineTensor`) and `token_range`. For pure append steps
+//   (`replace_from == 0xFFFFFFFF`), continuation slices writing into unused tail capacity of a
+//   pre-sized `SharedMemorySlice` or `CudaIpcSlice` may omit `tensor` and report only the newly
+//   committed `token_range` (where `tensor.shape` on the initial slice declares the allocated
+//   segment capacity and `token_range` tracks committed positions).
+// * Whenever a beam search rewrite (`replace_from != 0xFFFFFFFF`) invalidates previously emitted
+//   positions, the host must populate `tensor` with a **new immutable `TensorReference`** (inline,
+//   new `BlobReference`, or non-overlapping slice) rather than overwriting unconsumed positions in
+//   place, preventing data races across coalesced or unacknowledged frames.
+message OutputTensor {
+  // Semantic tensor category.
+  OutputTensorKind kind = 1;
+
+  // Registered tensor name; required when `kind` is `OUTPUT_TENSOR_KIND_ADDITIONAL_CONTEXT` or
+  // `OUTPUT_TENSOR_KIND_ADDITIONAL_GENERATION`.
+  optional string name = 2;
+
+  // Half-open token interval `[begin, end)` committed along dimension `0` of this tensor or slice.
+  trtllm.engine.type.v2.TokenRange token_range = 3;
+
+  // Backing immutable tensor descriptor; may be omitted only on pure-append continuation slices
+  // extending unused tail capacity of a pre-sized streaming segment.
+  trtllm.engine.type.v2.TensorReference tensor = 4;
+}
+
+// Prompt log-probabilities packed in compressed sparse row (CSR) columnar form.
+//
+// Indexing and splitting rules:
+//
+// * Entry `i` (`0 <= i < count`) records the logprob of target token at prompt index
+//   `start + i + 1` conditioned on logits at `start + i`.
+// * **Full mode**: `start == 0` and total `count == prompt_len` (final entry evaluates the first
+//   generated token).
+// * **Partial prefix-cached mode** (`PromptLogprobsCapability.PARTIAL`): `start`
+//   equals the first uncached prompt offset and cached prefix positions are omitted.
+// * **Oversized payloads**: when serialized bytes would exceed `SessionLimits.max_frame_bytes`, the
+//   host splits across consecutive continuation rows (`has_more = true` on all pieces prior to the
+//   last) ordered by `start`.
+message PromptLogprobs {
+  // Starting prompt token offset of this piece (`0` for full or initial piece).
+  uint32 start = 1;
+
+  // Number of evaluated prompt token positions in this piece.
+  uint32 count = 2;
+
+  // Packed `int32[count]` (little-endian): evaluated target token IDs.
+  bytes ids = 3;
+
+  // Packed `float32[count]` (little-endian): logprob of each evaluated target token.
+  bytes sampled = 4;
+
+  // Packed `uint32[count]` (little-endian): 1-based vocabulary ranks. Omittable: when empty, all
+  // ranks default to `0` (not computed).
+  bytes rank = 5;
+
+  // Packed `uint32[count + 1]` (little-endian): CSR candidate offsets. Omittable: when empty, zero
+  // top-k candidates are present.
+  bytes topk_offsets = 6;
+
+  // Packed `int32[total_candidates]` (little-endian): top-k candidate token IDs.
+  bytes topk_ids = 7;
+
+  // Packed `float32[total_candidates]` (little-endian): top-k candidate logprobs.
+  bytes topk_logprobs = 8;
+
+  // `true` when an additional `PromptLogprobs` continuation piece follows on a subsequent row.
+  bool has_more = 9;
+}
+
+// Chunked-context prefill execution counters.
+message ContextChunkStats {
+  // Context tokens computed across prefill chunks.
+  uint32 computed_tokens = 1;
+
+  // Start token index of the first computed context chunk; unset if no chunks were computed.
+  optional int32 first_begin = 2;
+
+  // Number of context chunks executed.
+  uint32 num_chunks = 3;
+}
+
+// Request-wide prompt metadata attached once to the first row of a request (`ROW_FLAG_FIRST_ROW`
+// with `seq == 0`).
+message PromptInfo {
+  // Engine-internal request ID used for log and `IterationStats.request_stats` correlation.
+  uint64 engine_request_id = 1;
+
+  // Effective prompt token length prefilled by the engine (after placeholder expansion for
+  // `MediaModeInput`).
+  uint32 prompt_len = 2;
+
+  // Placeholder-expanded prompt tokens emitted when `MediaModeInput` rewrote the prompt and
+  // either `InferenceRequest.disagg.context` or `MediaModeInput.return_expanded_prompt` is
+  // `true`.
+  repeated sfixed32 expanded_prompt_tokens = 3;
+
+  // Effective `max_tokens` generation limit after applying model/sequence clamping.
+  uint32 max_tokens = 4;
+
+  // `true` if the caller's `StopConfig.max_tokens` was clamped down to `max_tokens`.
+  bool max_tokens_clamped = 5;
+
+  // Optional prompt logprobs when `OutputConfig.prompt_logprobs_top_k` was populated.
+  PromptLogprobs prompt_logprobs = 6;
+
+  // Context-leg usage learned upon KV transfer arrival in `DISAGG_SCHEDULE_STYLE_GENERATION_FIRST`.
+  trtllm.engine.type.v2.PrefillUsage prefill_usage = 7;
+
+  // Prompt-aligned output tensors (`OUTPUT_TENSOR_KIND_CONTEXT_LOGITS`,
+  // `OUTPUT_TENSOR_KIND_ENCODER_OUTPUT`, `OUTPUT_TENSOR_KIND_ADDITIONAL_CONTEXT`).
+  repeated OutputTensor tensors = 8;
+
+  // Optional chunked-prefill execution counters.
+  ContextChunkStats ctx_chunks = 9;
+}
+
+// Per-sequence decoding iteration summary.
+message DecodingStats {
+  // Total decoding iterations executed for this sequence.
+  uint32 decoding_iter = 1;
+
+  // Mean output tokens generated per decoding iteration.
+  float avg_decoded_tokens_per_iter = 2;
+}
+
+// Per-sequence speculative decoding acceptance counters.
+message SpeculativeDecodingStats {
+  // Draft tokens proposed at each draft position index.
+  repeated uint32 drafted_per_pos = 1;
+
+  // Draft tokens accepted at each draft position index (same length as `drafted_per_pos`).
+  repeated uint32 accepted_per_pos = 2;
+
+  // Cumulative draft tokens proposed for this sequence.
+  uint64 total_drafted = 3;
+
+  // Cumulative draft tokens accepted for this sequence.
+  uint64 total_accepted = 4;
+}
+
+// Per-request KV cache block allocation and reuse counts.
+message KvBlockStats {
+  // Total blocks allocated to the request.
+  uint32 allocated = 1;
+
+  // Newly populated blocks allocated during the request.
+  uint32 new_blocks = 2;
+
+  // Blocks reused from prefix cache.
+  uint32 reused = 3;
+
+  // Blocks that missed prefix cache.
+  uint32 missed = 4;
+}
+
+// Disaggregated KV cache transfer milestone timings and volume (`RequestTiming.disagg_transfer`).
+//
+// `start_us` and `end_us` are microsecond offsets relative to `RequestTiming.host_accept_monotonic_ns`.
+message DisaggTransferTiming {
+  // Microseconds from `t0` to disaggregated KV transfer start.
+  optional uint64 start_us = 1;
+
+  // Microseconds from `t0` to disaggregated KV transfer completion.
+  optional uint64 end_us = 2;
+
+  // Total bytes transferred across disaggregated peers.
+  optional uint64 bytes = 3;
+
+  // Local KV cache transceiver bytes moved.
+  optional uint64 local_bytes = 4;
+
+  // Local KV cache transceiver transfer duration in microseconds.
+  optional uint64 local_duration_us = 5;
+}
+
+// Request-level milestone timings and KV block metrics.
+//
+// All `*_us` milestone offsets are measured in microseconds relative to `t0` = host request
+// acceptance (`host_accept_monotonic_ns`), avoiding cross-process clock skew.
+message RequestTiming {
+  // Host monotonic steady-clock timestamp of `t0` (nanoseconds; same-machine correlation only).
+  uint64 host_accept_monotonic_ns = 1;
+
+  // Microseconds from `t0` to first scheduler activation; unset if never scheduled (`0` indicates
+  // immediate zero-wait scheduling).
+  optional uint64 first_scheduled_us = 2;
+
+  // Microseconds from `t0` to first output token emission; unset if no token was produced.
+  optional uint64 first_token_us = 3;
+
+  // Microseconds from `t0` to final output token emission; unset until final token is produced.
+  optional uint64 last_token_us = 4;
+
+  // Disaggregated KV transfer timings and volume; unset on aggregated requests.
+  DisaggTransferTiming disagg_transfer = 5;
+
+  // Per-request KV block counters.
+  KvBlockStats kv_blocks = 6;
+
+  // Request KV cache hit ratio `reused / (reused + missed)` (`0.0` when denominator is zero).
+  float kv_cache_hit_rate = 7;
+
+  // First engine iteration number in which this request participated.
+  uint64 first_iter = 8;
+
+  // Last engine iteration number in which this request participated.
+  uint64 last_iter = 9;
+}
+
+// Fine-grained CPU/GPU timing of a single decode step or prefill chunk.
+//
+// CPU timestamps are microsecond offsets relative to `RequestTiming.host_accept_monotonic_ns`; GPU
+// kernel durations are reported in milliseconds.
+message StepTiming {
+  // Engine iteration number (`unset` when not associated with a decode iteration).
+  optional uint64 iter = 1;
+
+  // Forward pass start offset in microseconds from `t0`.
+  uint64 forward_start_us = 2;
+
+  // Forward pass end offset in microseconds from `t0`.
+  uint64 forward_end_us = 3;
+
+  // Sampler start offset in microseconds from `t0`.
+  uint64 sample_start_us = 4;
+
+  // Sampler end offset in microseconds from `t0`.
+  uint64 sample_end_us = 5;
+
+  // Optional GPU event forward duration, in milliseconds.
+  optional double gpu_forward_ms = 6;
+
+  // Optional GPU event sample duration, in milliseconds.
+  optional double gpu_sample_ms = 7;
+
+  // Token emission offset in microseconds from `t0`.
+  uint64 token_us = 8;
+}
+
+// Per-step and per-prefill-chunk timing trace (`MetricsSelection.time_breakdown`).
+//
+// Oversized traces exceeding `SessionLimits.max_frame_bytes` split across consecutive pre-final
+// continuation rows (`has_more = true`) ordered by `steps_offset` and `ctx_chunks_offset`.
+message TimeBreakdown {
+  // Decode-step timing records in this piece.
+  repeated StepTiming steps = 1;
+
+  // Context-chunk timing records in this piece.
+  repeated StepTiming ctx_chunks = 2;
+
+  // Aggregate GPU forward duration across context chunks, in milliseconds.
+  optional double ctx_gpu_forward_ms = 3;
+
+  // Aggregate GPU sample duration across context chunks, in milliseconds.
+  optional double ctx_gpu_sample_ms = 4;
+
+  // Starting index of `steps` within the full trace when split across continuation rows.
+  uint32 steps_offset = 5;
+
+  // Starting index of `ctx_chunks` within the full trace when split across continuation rows.
+  uint32 ctx_chunks_offset = 6;
+
+  // `true` when an additional `TimeBreakdown` continuation piece follows on a subsequent row.
+  bool has_more = 7;
+}
+
+// Intermediate per-step metrics attached to non-terminal streaming rows when requested prior to
+// `ROW_FLAG_SEQ_FINAL`.
+message StepMetrics {
+  // Request milestone timings and KV block counters as of this step.
+  RequestTiming timing = 1;
+
+  // Cumulative speculative decoding counters as of this step.
+  SpeculativeDecodingStats speculative = 2;
+}
+
+// Terminal sequence summary attached to every `ROW_FLAG_SEQ_FINAL` row (including cancelled and
+// failed sequences).
+message FinalInfo {
+  // Final token accounting for this sequence.
+  trtllm.engine.type.v2.TokenUsage usage = 1;
+
+  // Context-leg token usage (required on `FINISH_REASON_CONTEXT_DONE` and echoed on
+  // `DISAGG_SCHEDULE_STYLE_GENERATION_FIRST` generation legs).
+  trtllm.engine.type.v2.PrefillUsage prefill_usage = 2;
+
+  // Decoding iteration summary.
+  DecodingStats decoding = 3;
+
+  // Speculative decoding acceptance summary when speculation produced drafts on this sequence.
+  SpeculativeDecodingStats speculative = 4;
+
+  // Request-level performance milestones (`MetricsSelection.perf_timing` or
+  // `MetricsCapabilities.forced_perf_timing`).
+  RequestTiming timing = 5;
+
+  // Per-step timing breakdown (`MetricsSelection.time_breakdown`).
+  TimeBreakdown time_breakdown = 6;
+
+  // Whole-sequence output tensors delivered in one shot (`OUTPUT_TENSOR_KIND_GENERATION_LOGITS` /
+  // `OUTPUT_TENSOR_KIND_ADDITIONAL_GENERATION` on non-streaming requests, and non-streaming
+  // `OUTPUT_TENSOR_KIND_ROUTED_EXPERTS`).
+  repeated OutputTensor tensors = 7;
+
+  // Cancellation source when `finish` is `FINISH_REASON_CANCELLED`; `CANCEL_REASON_UNSPECIFIED`
+  // otherwise.
+  trtllm.engine.core.v2.CancelReason cancel_reason = 8;
+
+  // Optional chunked-context prefill counters reported at sequence completion.
+  ContextChunkStats ctx_chunks = 9;
+
+  // [#extension-category: trtllm.engine.diagnostics]
+  // Optional operator-only diagnostic payloads; frontends must not depend on diagnostic payloads
+  // for functional behavior.
+  repeated trtllm.engine.core.v2.TypedExtensionConfig diagnostics = 10;
+}
+
+// Auxiliary structured payload referenced by `Frame.extra_index[row]` when `ROW_FLAG_HAS_EXTRA` is
+// set. Multiple fields may coexist on the same row (for example a single-row non-streaming response
+// carries both `prompt_info` and `final_info`).
+message RowExtra {
+  // First-row prompt metadata (`ROW_FLAG_FIRST_ROW` with `seq == 0`, or continuation pieces of
+  // split `PromptLogprobs`).
+  PromptInfo prompt_info = 1;
+
+  // Terminal sequence summary (`ROW_FLAG_SEQ_FINAL`, or continuation pieces of split
+  // `TimeBreakdown`).
+  FinalInfo final_info = 2;
+
+  // Required error details when `finish` is `FINISH_REASON_ERROR`.
+  trtllm.engine.core.v2.ErrorDetail error = 3;
+
+  // Required signed KV handoff when `finish` is `FINISH_REASON_CONTEXT_DONE`.
+  trtllm.engine.disagg.v2.SignedHandoff handoff = 4;
+
+  // Streaming append-only slices of generation-aligned `OutputTensor` items.
+  repeated OutputTensor tensors = 5;
+
+  // Optional intermediate metrics on non-final streaming rows.
+  StepMetrics step_metrics = 6;
+
+  // [#extension-category: trtllm.engine.output.extra]
+  // Pluggable per-row extra payloads.
+  repeated trtllm.engine.core.v2.TypedExtensionConfig extensions = 7;
+}
+
+// Columnar batch of session output rows emitted for one engine iteration (or merged iterations
+// under consumer backlog).
+//
+// Processing order within a `Frame`:
+//
+// 1. Apply `acks` in ascending `batch_seq` order (every `SubmitAck` precedes all rows of its
+//    accepted handles).
+// 2. Process rows `0 .. n_rows - 1` sequentially (a merged frame may contain multiple sequential
+//    rows for the same `(handle, seq)`).
+// 3. Apply non-barrier `lora_set_deltas` and `iteration_stats` in order.
+//
+// Packed column invariants (consumers must reject malformed frames):
+//
+// * Every populated column's byte length must equal `count * sizeof(element)` for its stated element
+//   type and row/token/candidate count (`n_rows`, `n_tokens`, or `total_candidates`).
+// * `token_offsets` is non-decreasing (`off[0] == 0`, `off[i] <= off[i + 1]`,
+//   `off[n_rows] == n_tokens`).
+// * When populated, `lp_topk_offsets` is non-decreasing (`off[0] == 0`, `off[t] <= off[t + 1]`,
+//   `off[n_tokens] == total_candidates`).
+// * For every row `i`, `ROW_FLAG_HAS_EXTRA` is set iff `extra_index` is populated and
+//   `extra_index[i] < len(extras)`; otherwise `extra_index[i]` must be `0xFFFFFFFF`. Each element
+//   of `extras` is referenced by exactly one row.
+// * Omitted optional columns must be consistent with row flags (for example, if `lp_sampled` is
+//   empty, no row may set `ROW_FLAG_HAS_LOGPROBS`; if `cum_logprob` is empty, no row may set
+//   `ROW_FLAG_HAS_CUM_LOGPROB`).
+message Frame {
+  // Monotonically increasing 1-based sequence number within the session, echoed by the client in
+  // `consumed_frame_seq` for flow control.
+  uint64 frame_seq = 1;
+
+  // Earliest engine iteration covered by this frame (`== iter_last` when unmerged).
+  uint64 iter_first = 2;
+
+  // Latest engine iteration covered by this frame.
+  uint64 iter_last = 3;
+
+  // Host monotonic steady-clock timestamp when this frame was serialized (nanoseconds;
+  // same-machine diagnostics only).
+  uint64 emit_monotonic_ns = 4;
+
+  // Number of rows packed in this frame (`0` is valid when carrying only `acks`,
+  // `iteration_stats`, or `lora_set_deltas`).
+  uint32 n_rows = 5;
+
+  // Packed `uint64[n_rows]` (little-endian): request `handle` per row. Required when `n_rows > 0`.
+  bytes handle = 10;
+
+  // Packed `uint32[n_rows]` (little-endian): candidate or beam index per row. Omittable: when
+  // empty, defaults to `0` for every row.
+  bytes seq = 11;
+
+  // Packed `uint32[n_rows + 1]` (little-endian): CSR token slice offsets where row `i` owns
+  // `tokens[off[i] : off[i + 1]]` (`off[0] == 0`, `off[n_rows] == n_tokens`). Required when
+  // `n_rows > 0`.
+  bytes token_offsets = 12;
+
+  // Packed `int32[n_tokens]` (little-endian): flattened token IDs across all rows.
+  bytes tokens = 13;
+
+  // Packed `uint8[n_rows]`: `FinishReason` enum value per row. Required when `n_rows > 0`.
+  bytes finish = 14;
+
+  // Packed `uint16[n_rows]` (little-endian): bitwise OR of `RowFlag` bits per row. Required when
+  // `n_rows > 0`.
+  bytes row_flags = 15;
+
+  // Packed `int32[n_rows]` (little-endian): smallest matching `StopConfig.stop_sequences` index
+  // when `finish` is `FINISH_REASON_STOP_SEQUENCE`, `-1` otherwise. Omittable: when empty, defaults
+  // to `-1` for every row.
+  bytes stop_index = 16;
+
+  // Packed `uint32[n_rows]` (little-endian): beam overwrite start position in output token
+  // coordinates (`0xFFFFFFFF` indicates pure append on non-beam rows). Omittable: when empty,
+  // defaults to `0xFFFFFFFF` for every row.
+  bytes replace_from = 17;
+
+  // Packed `float64[n_rows]` (little-endian): cumulative sequence log-probability (`NaN` padding on
+  // rows without `ROW_FLAG_HAS_CUM_LOGPROB`). Omittable: when empty, no row carries `cum_logprob`.
+  bytes cum_logprob = 18;
+
+  // Packed `uint32[n_rows]` (little-endian): decoding iterations elapsed so far (`0` when
+  // `decoding_stats` was not requested). Omittable: when empty, defaults to `0` for every row.
+  bytes decoding_iter = 19;
+
+  // Packed `uint32[n_rows]` (little-endian): prefix-cached prompt tokens hit for the sequence.
+  // Omittable: when empty, defaults to `0` for every row.
+  bytes cached_tokens = 20;
+
+  // Packed `uint32[n_rows]` (little-endian): index into `extras` (`0xFFFFFFFF` on rows without
+  // `ROW_FLAG_HAS_EXTRA`). Omittable: when empty, `extras` must be empty.
+  bytes extra_index = 21;
+
+  // Packed `float32[n_rows]` (little-endian): mean decoded tokens per iteration so far (`NaN` when
+  // unreported on a row). Omittable: when empty, unreported on all rows.
+  bytes avg_decoded_tokens_per_iter = 22;
+
+  // Packed `float32[n_tokens]` (little-endian): sampled token logprobs (`NaN` on rows without
+  // `ROW_FLAG_HAS_LOGPROBS`). Omittable: when empty, no logprobs are carried in this frame.
+  bytes lp_sampled = 30;
+
+  // Packed `uint32[n_tokens]` (little-endian): 1-based full-vocabulary ranks (`0` = not computed).
+  // Omittable: when empty, defaults to `0` for every token.
+  bytes lp_rank = 31;
+
+  // Packed `uint32[n_tokens + 1]` (little-endian): CSR top-k candidate offsets per token.
+  // Omittable: when empty, zero top-k candidates are carried in this frame.
+  bytes lp_topk_offsets = 32;
+
+  // Packed `int32[total_candidates]` (little-endian): flattened top-k candidate token IDs.
+  bytes lp_topk_ids = 33;
+
+  // Packed `float32[total_candidates]` (little-endian): flattened top-k candidate logprobs.
+  bytes lp_topk_logprobs = 34;
+
+  // Sparse structured row extras, each referenced by exactly one row via `extra_index`.
+  repeated RowExtra extras = 40;
+
+  // Piggybacked `SubmitAck` messages in ascending `batch_seq` order.
+  repeated SubmitAck acks = 50;
+
+  // Piggybacked `IterationStats` pushed to the subscribed session.
+  repeated trtllm.engine.telemetry.v2.IterationStats iteration_stats = 51;
+
+  // Piggybacked non-barrier LoRA residency deltas in chronological order.
+  repeated trtllm.engine.config.lora.v2.LoraSetDelta lora_set_deltas = 52;
+
+  // Reserved for future packed per-row columns, per-token columns, and frame trailers.
+  reserved 23 to 29;
+  reserved 35 to 39;
+  reserved 41 to 49;
+  reserved 53 to 59;
+}

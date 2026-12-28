@@ -1,0 +1,60 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Typed Extensions]
+//
+// Self-describing `google.protobuf.Any` extension envelopes (`TypedExtensionConfig`) and
+// capability registrations (`ExtensionDescriptor`) keyed by dotted extension category.
+
+syntax = "proto3";
+
+package trtllm.engine.core.v2;
+
+import "google/protobuf/any.proto";
+
+// Strongly typed extension configuration pairing an opaque instance identifier with a
+// `google.protobuf.Any` configuration payload.
+//
+// Dispatch and validation rules:
+//
+// * Extension selection is driven exclusively by `typed_config.type_url` (for example
+//   `type.googleapis.com/trtllm.engine.extensions.guided_decoding.xgrammar.v2.XGrammarConstraint`),
+//   never by parsing `name`.
+// * On request-direction extension categories, every `type_url` must be advertised by the host in
+//   `EngineCapabilities.supported_extensions` under the host field's extension category.
+//   Unregistered type URLs or malformed payloads are rejected per request with
+//   `ERROR_CODE_UNSUPPORTED` or `ERROR_CODE_INVALID_ARGUMENT`.
+// * Cardinality in `repeated TypedExtensionConfig` fields: singleton extension lists (capability
+//   lists such as `EngineCapabilities.custom_capabilities` and
+//   `MultimodalCapabilities.mode_capabilities`, and configuration extension lists such as
+//   `SamplingConfig.extensions`, `OutputConfig.extensions`, and `InferenceRequest.extensions`)
+//   allow at most one entry per `typed_config.type_url` unless an extension explicitly permits
+//   multiple instances; duplicate `type_url` entries fail with `ERROR_CODE_INVALID_ARGUMENT`.
+//   Ordered pipeline lists (such as `InferenceRequest.logits_processors`) execute in list order
+//   and permit repeated entries.
+message TypedExtensionConfig {
+  // Logical instance or registration name of the extension, used as an opaque identifier for
+  // diagnostics, capability correlation, and logging.
+  string name = 1;
+
+  // Strongly typed protobuf configuration message for the extension.
+  google.protobuf.Any typed_config = 2;
+}
+
+// Capability registration advertising host support for a typed extension in an extension category.
+message ExtensionDescriptor {
+  // Dotted extension category identifier matching the host field's `[#extension-category: ...]`
+  // annotation (for example `"trtllm.engine.guided_decoding.constraint"`). Treated as an atomic
+  // category key; every schema registered under `category` is valid in any host field bearing the
+  // same category.
+  string category = 1;
+
+  // Registered implementation identifier, treated as an opaque name.
+  string name = 2;
+
+  // Full protobuf `Any.type_url` schemas accepted or emitted by this extension.
+  repeated string supported_type_urls = 3;
+
+  // Optional extension-specific static capability constraints or limits.
+  google.protobuf.Any capability_details = 4;
+}

@@ -1,0 +1,326 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Parallelism]
+//
+// Per-submodule activation-axis sharding (`PartShardingConfig`) and inter-layer pipeline
+// parallelism (`PipelineParallelConfig`) topology descriptors.
+//
+// Model parallelism in modern LLMs decomposes into two orthogonal mechanisms:
+//
+// * **Intra-layer activation sharding** (`PartShardingConfig`): individual architectural submodules
+//   partition their activation tensors along distinct axes. Each
+//   `(PartShardingConfig.PartKind, AxisSharding.ActivationAxis)` pair carries default sharding
+//   semantics; attach a `TypedExtensionConfig` to `AxisSharding.variant` only when overriding or
+//   refining the default behavior (for example `ContextParallelSharding` to distinguish Ring vs.
+//   Helix attention, or `ExpertParallelSharding` to report `cluster_size` or EPLB settings).
+// * **Inter-layer pipeline distribution** (`PipelineParallelConfig`): consecutive layer groups are
+//   placed on sequential forward pipeline stages without sharding individual layer activations.
+//
+// Common layouts ordered by typical serving frequency (default semantics require no
+// `AxisSharding.variant`):
+//
+// * **Tensor Parallelism (TP)**: `ATTENTION` on `HEAD`, `DENSE_MLP` (or `MOE`) on `HIDDEN`, and
+//   `LM_HEAD` on `VOCAB` (each with `shard_count = T`).
+// * **Data + Expert Parallelism (DEP)**: `ATTENTION` (and dense parts such as `DENSE_MLP` or
+//   `SHARED_EXPERT`) on `BATCH`, and `MOE` (`[N, C]`) on `TOKEN` (each with `shard_count = W`).
+// * **Composed Attention DP + TP + MoE TP x EP**: multi-axis row-major composition within a stage
+//   where `ATTENTION` shards on `BATCH` (`D`) then `HEAD` (`T`) while `MOE` shards on `HIDDEN`
+//   (`M_T`) then `TOKEN` (`E`), with `D * T == M_T * E == stage_world_size`.
+// * **Pipeline + Tensor Parallelism (PP + TP)**: `PipelineParallelConfig` (`stage_count = P`,
+//   outermost) composed with intra-stage TP or DEP `sharding_configs` across `world_size / P`
+//   ranks per stage.
+// * **Tensor + Sequence Context Parallelism (TP + Helix / Ring CP)**: `ATTENTION` on `HEAD` (`T`)
+//   then `SEQUENCE` (`C`) (optionally attaching `ContextParallelSharding` to distinguish `HELIX`
+//   vs. `RING`), paired with `DENSE_MLP` on `HIDDEN` (`T`).
+// * **Ulysses Context Parallelism**: `ATTENTION_PROJECTION` and `DENSE_MLP` on `TOKEN` (`U`,
+//   replicated weights) paired with `SDPA` on `HEAD` (`U`), capturing the all-to-all transpose at
+//   the `TOKEN` to `HEAD` boundary.
+
+syntax = "proto3";
+
+package trtllm.engine.parallelism.v2;
+
+import "engine/core/v2/extension.proto";
+
+// [#extension: trtllm.engine.parallelism.axis_sharding]
+// Optional `AxisSharding.variant` payload for tensor-parallel axes (`AxisSharding.HEAD`,
+// `AxisSharding.HIDDEN`, `AxisSharding.VOCAB`) refining collective layout beyond the default
+// `AllReduce`-replicated inter-layer activations.
+message TensorParallelSharding {
+  // `true` when surrounding normalization and residual connections keep activations
+  // `ReduceScatter`-partitioned along the token/sequence dimension (Megatron Sequence Parallelism)
+  // rather than `AllReduce`-replicated.
+  bool sequence_parallel_norm = 1;
+}
+
+// [#extension: trtllm.engine.parallelism.axis_sharding]
+// Optional `AxisSharding.variant` payload dedicated to `AxisSharding.SEQUENCE` on
+// `PartShardingConfig.ATTENTION` or `PartShardingConfig.SDPA`, specifying the sequence
+// context-parallel algorithm.
+message ContextParallelSharding {
+  // Sequence context-parallel algorithm.
+  enum Technique {
+    // Unspecified context-parallel algorithm.
+    UNSPECIFIED = 0;
+
+    // Ring-Attention peer-to-peer KV/query rotation across sequence chunks `[B, S/P, H, D]`.
+    RING = 1;
+
+    // Helix context parallelism partitioning paged KV cache blocks across context-parallel ranks.
+    HELIX = 2;
+  }
+
+  // Active sequence context-parallel algorithm.
+  Technique technique = 1;
+}
+
+// Expert-parallel load balancing configuration within the `AxisSharding.TOKEN` EP subgroup.
+message EplbConfig {
+  // Expert-parallel load balancing (EPLB) weight-placement mode within an EP subgroup.
+  enum Mode {
+    // Unspecified EPLB mode.
+    UNSPECIFIED = 0;
+
+    // Static redundant expert placement fixed at engine startup.
+    STATIC = 1;
+
+    // Online dynamic expert migration and replication across slots during serving.
+    ONLINE_DYNAMIC = 2;
+  }
+
+  // Active EPLB placement mode.
+  Mode mode = 1;
+
+  // Total physical expert slots across the EP subgroup (`>= num_experts`; unset when equal to
+  // `num_experts` or engine-determined).
+  optional uint32 num_slots = 2;
+}
+
+// [#extension: trtllm.engine.parallelism.axis_sharding]
+// Optional `AxisSharding.variant` payload for `AxisSharding.TOKEN` on `PartShardingConfig.MOE`,
+// advertising non-default expert weight replication or load-balancing placement within the EP
+// subgroup.
+message ExpertParallelSharding {
+  // Expert replication cluster factor (must divide `AxisSharding.shard_count`): activations shard
+  // by `shard_count` while expert weights shard by `shard_count / cluster_size` (`cluster_size ==
+  // shard_count` represents smart-router mode with fully replicated expert weights; unset or `1`
+  // represents standard static expert sharding).
+  optional uint32 cluster_size = 1;
+
+  // Expert-parallel load balancing configuration when redundant slots or dynamic migration replace
+  // uniform static expert sharding.
+  EplbConfig eplb = 2;
+}
+
+// [#extension: trtllm.engine.parallelism.topology]
+// Optional `ParallelismCapabilities.extensions` payload describing Dynamic Weight Data Parallelism
+// (DWDP), where model weights are sharded across a multi-instance peer group and prefetched on
+// demand independently of intra-instance activation sharding.
+message DwdpConfig {
+  // Number of peer ranks forming each DWDP weight-sharding group (`>= 2`).
+  uint32 peer_group_size = 1;
+
+  // Number of independent DWDP groups across the deployment (`>= 1`).
+  uint32 num_groups = 2;
+
+  // `true` when MoE expert weights participate in DWDP prefetching.
+  bool enable_experts = 3;
+
+  // `true` when dense weights (attention, shared experts, routers, and dense MLPs) participate in
+  // DWDP prefetching.
+  bool enable_dense = 4;
+}
+
+// Sharding rule applied to a single `AxisSharding.ActivationAxis` of a model part.
+message AxisSharding {
+  // Logical activation tensor dimension partitioned across ranks within a
+  // `PartShardingConfig.PartKind`.
+  enum ActivationAxis {
+    // Unspecified activation axis.
+    UNSPECIFIED = 0;
+
+    // Request batch dimension (`B` in `[B, S, H, D]`).
+    //
+    // Default behavior: Data Parallelism assigning distinct requests to different ranks with
+    // replicated weights and zero cross-rank collectives (for example Attention Data Parallelism
+    // and its request-parallel dense layers).
+    BATCH = 1;
+
+    // Per-request temporal sequence dimension (`S` in `[B, S, H, D]`), dedicated to Context
+    // Parallelism on `PartShardingConfig.ATTENTION` or `PartShardingConfig.SDPA`.
+    //
+    // Default behavior: sequence-sharded Context Parallelism splitting a request's tokens and KV
+    // cache across ranks. Customize via `ContextParallelSharding` in `AxisSharding.variant` when
+    // advertising a specific collective/KV scheme (such as Ring or Helix).
+    SEQUENCE = 2;
+
+    // Flattened token dimension (`N` in `[N, C]`) of token-wise layers.
+    //
+    // Default behavior:
+    //
+    // * On `PartShardingConfig.MOE`: routed Expert Parallelism dispatching tokens via all-to-all /
+    //   multicast collectives to the ranks hosting their top-k selected experts. Customize via
+    //   `ExpertParallelSharding` in `AxisSharding.variant`.
+    // * On dense token-wise parts (`PartShardingConfig.ATTENTION_PROJECTION`,
+    //   `PartShardingConfig.DENSE_MLP`, `PartShardingConfig.SHARED_EXPERT`,
+    //   `PartShardingConfig.EMBEDDING`, `PartShardingConfig.LM_HEAD`): intra-request uniform
+    //   non-routed token slicing across ranks holding replicated weights (for example Ulysses
+    //   projections/MLP or sequence-parallel dense layers; request-level Attention DP dense layers
+    //   use `AxisSharding.BATCH`).
+    TOKEN = 3;
+
+    // Attention head, KV-head, or recurrent state-group dimension (`H` in `[B, S, H, D]`).
+    //
+    // Default behavior: Tensor Parallelism sharding heads across ranks (and core head-sharded SDPA
+    // under Ulysses when `PartShardingConfig.SDPA` is paired with `AxisSharding.TOKEN` on
+    // `PartShardingConfig.ATTENTION_PROJECTION`). Customize via `TensorParallelSharding` in
+    // `AxisSharding.variant`.
+    HEAD = 4;
+
+    // Hidden or intermediate FFN channel dimension (`C` in `[N, C]`).
+    //
+    // Default behavior: Tensor Parallelism along hidden/intermediate channels. Customize via
+    // `TensorParallelSharding` in `AxisSharding.variant`.
+    HIDDEN = 5;
+
+    // Vocabulary / logit channel dimension (`V` in `[N, V]`).
+    //
+    // Default behavior: Tensor Parallelism along the vocabulary dimension. Customize via
+    // `TensorParallelSharding` in `AxisSharding.variant`.
+    VOCAB = 6;
+  }
+
+  // Target activation axis partitioned by this rule. Must be unique within the enclosing
+  // `PartShardingConfig.axis_shardings`.
+  ActivationAxis target_axis = 1;
+
+  // Number of shards partitioning `target_axis` (`>= 2`; unsharded axes of count `1` are omitted).
+  uint32 shard_count = 2;
+
+  // [#extension-category: trtllm.engine.parallelism.axis_sharding]
+  // Optional sharding variant overriding or refining the default behavior for
+  // `(PartShardingConfig.part, target_axis)`. Leave unset when the default behavior applies.
+  trtllm.engine.core.v2.TypedExtensionConfig variant = 3;
+}
+
+// Complete activation sharding layout of one architectural model part within a pipeline stage.
+message PartShardingConfig {
+  // Architectural submodule category to which an activation sharding layout applies.
+  enum PartKind {
+    // Unspecified model part.
+    UNSPECIFIED = 0;
+
+    // Composite shorthand for complete attention blocks (`{PartShardingConfig.ATTENTION_PROJECTION,
+    // PartShardingConfig.SDPA}`) when QKV/O linear projections and core scaled dot-product
+    // attention share the same sharding layout (canonical shape `[B, S, H, D]`). Mutually
+    // exclusive with `PartShardingConfig.ATTENTION_PROJECTION` and `PartShardingConfig.SDPA` for
+    // the same layer group.
+    ATTENTION = 1;
+
+    // Attention QKV and output linear projections (`[N, C]` / `[N, H, D]`) when sharded differently
+    // from core SDPA (for example Ulysses or hybrid TP x Ulysses).
+    ATTENTION_PROJECTION = 2;
+
+    // Core scaled dot-product attention and KV cache (`[B, S, H, D]`) when sharded differently from
+    // `PartShardingConfig.ATTENTION_PROJECTION`.
+    SDPA = 3;
+
+    // Dense feed-forward / MLP blocks (canonical token-wise activation shape `[N, C]`).
+    DENSE_MLP = 4;
+
+    // Mixture-of-Experts (MoE) routed expert blocks (canonical token-wise activation shape
+    // `[N, C]`).
+    MOE = 5;
+
+    // Shared expert feed-forward blocks co-scheduled with routed MoE layers (`[N, C]`).
+    SHARED_EXPERT = 6;
+
+    // Recurrent, state-space, or linear-attention blocks (for example Mamba2, GDN, or KDA).
+    RECURRENT = 7;
+
+    // Input vocabulary token embedding layer.
+    EMBEDDING = 8;
+
+    // Output vocabulary projection (LM head) layer (`[N, V]`).
+    LM_HEAD = 9;
+
+    // Multimodal (vision, video, or audio) encoder tower.
+    MULTIMODAL_ENCODER = 10;
+
+    // Sequence encoder stack in encoder-decoder architectures.
+    ENCODER = 11;
+
+    // Low-rank adapter (LoRA) weights when sharded or replicated differently from the base linear
+    // layers (omitted when LoRA follows base layer sharding).
+    LORA = 12;
+
+    // Custom architectural submodule disambiguated by `PartShardingConfig.custom_part_name`.
+    CUSTOM = 13;
+  }
+
+  // Architectural submodule category.
+  PartKind part = 1;
+
+  // Atomic submodule identifier: required when `part` is `PartShardingConfig.CUSTOM`, and optional
+  // to distinguish heterogeneous layer groups of the same `PartShardingConfig.PartKind` (for
+  // example distinct sharding between full-attention and sliding-window attention blocks).
+  optional string custom_part_name = 2;
+
+  // Ordered activation-axis sharding rules for this model part: each `target_axis` appears at most
+  // once, and omitted axes are unsharded (`shard_count == 1`).
+  //
+  // Elements are ordered **row-major (outermost to innermost)** over the local ranks
+  // `0 .. (world_size / stage_count) - 1` of each pipeline stage (so the last element has rank
+  // stride `1`). When the product of `shard_count` values is strictly less than
+  // `world_size / stage_count`, the implicit replication factor is outermost by default (producing
+  // contiguous rank groups); non-standard strided rank meshes attach an extension in `extensions`.
+  repeated AxisSharding axis_shardings = 3;
+
+  // [#extension-category: trtllm.engine.parallelism.part]
+  // Optional part-level sharding metadata extensions.
+  repeated trtllm.engine.core.v2.TypedExtensionConfig extensions = 4;
+}
+
+// Inter-layer pipeline parallelism configuration distributing sequential layer groups across
+// forward pipeline stages.
+//
+// By default, pipeline stages are the outermost dimension of the global rank mesh: stage `s`
+// (`0 <= s < stage_count`) owns the contiguous global rank block
+// `[s * stage_size, (s + 1) * stage_size)` where `stage_size = world_size / stage_count`.
+message PipelineParallelConfig {
+  // Number of sequential pipeline stages (`1` disables pipeline parallelism; must divide
+  // `ParallelismCapabilities.world_size`).
+  uint32 stage_count = 1;
+
+  // Explicit layer count assigned to each stage `0 .. stage_count - 1` when uneven stage
+  // partitioning is configured; empty indicates uniform layer partitioning.
+  repeated uint32 layers_per_stage = 2;
+}
+
+// [#extension: trtllm.engine.capability]
+// Optional capability payload advertised in `EngineCapabilities.custom_capabilities` describing the
+// distributed parallelism topology of an engine instance.
+message ParallelismCapabilities {
+  // Total number of worker ranks participating in the engine instance (`>= 1`).
+  uint32 world_size = 1;
+
+  // Number of accelerator devices per physical node when homogeneous across the deployment.
+  optional uint32 devices_per_node = 2;
+
+  // Per-model-part activation sharding configurations shared across pipeline stages
+  // (`(part, custom_part_name)` pairs must be unique; heterogeneous stage layouts use
+  // `ParallelismCapabilities.extensions`). Within every `PartShardingConfig`, the product of
+  // `AxisSharding.shard_count` values must divide `world_size / stage_count` (where `stage_count`
+  // defaults to `1` when `pipeline` is unset). Empty when `world_size == 1` or no intra-layer
+  // sharding is active.
+  repeated PartShardingConfig sharding_configs = 3;
+
+  // Inter-layer pipeline parallelism configuration; unset implies a single pipeline stage
+  // (`stage_count == 1`).
+  PipelineParallelConfig pipeline = 4;
+
+  // [#extension-category: trtllm.engine.parallelism.topology]
+  // Pluggable global device-mesh or topology extensions (such as `DwdpConfig`).
+  repeated trtllm.engine.core.v2.TypedExtensionConfig extensions = 5;
+}

@@ -1,0 +1,38 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Token Usage]
+//
+// Per-sequence and disaggregated prompt-phase token accounting summaries.
+
+syntax = "proto3";
+
+package trtllm.engine.type.v2;
+
+// Per-sequence token usage summary reported upon sequence completion (`FinalInfo.usage`).
+//
+// Accounting rules:
+//
+// * `completion_tokens` includes `end_token_id` on `FINISH_REASON_END_ID` terminations and includes
+//   matched stop tokens on `FINISH_REASON_STOP_SEQUENCE` terminations.
+// * Under disaggregated serving, `completion_tokens` is `0` on `FINISH_REASON_CONTEXT_DONE` rows;
+//   the first generated token transferred from context prefill is counted on the generation leg.
+message TokenUsage {
+  // Total prompt tokens processed by the engine (after multimodal placeholder expansion).
+  uint32 prompt_tokens = 1;
+
+  // Generated output tokens produced for this sequence.
+  uint32 completion_tokens = 2;
+
+  // Number of `prompt_tokens` served from prefix cache rather than recomputed.
+  uint32 cached_tokens = 3;
+}
+
+// Prompt-phase token accounting captured by a disaggregated context leg.
+message PrefillUsage {
+  // Number of prompt tokens prefilled (after multimodal placeholder expansion).
+  uint32 prompt_tokens = 1;
+
+  // Number of prompt tokens served from prefix cache.
+  uint32 cached_tokens = 2;
+}

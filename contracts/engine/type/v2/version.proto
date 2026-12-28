@@ -1,0 +1,40 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Versions]
+//
+// Foundational wire-protocol and semantic version types shared across session negotiation and
+// version reporting.
+
+syntax = "proto3";
+
+package trtllm.engine.type.v2;
+
+// Wire protocol version (`major.minor`) negotiated during `SessionService.Stream` establishment.
+//
+// Compatibility rules:
+//
+// * Sessions require identical `major` versions. A major-version mismatch closes the session
+//   handshake with gRPC `FAILED_PRECONDITION`.
+// * Within a single `major` version, schema evolution is strictly additive. The active session
+//   version is `min(client.minor, host.minor)`, and both peers restrict emitted enum values,
+//   row-flag bits, and capability declarations to that negotiated minor version.
+message ProtocolVersion {
+  // Major wire protocol version. Must equal `2` for all `v2` service endpoints.
+  uint32 major = 1;
+
+  // Minor wire protocol version indicating additive feature support within `major`.
+  uint32 minor = 2;
+}
+
+// Three-component semantic version (`major.minor.patch`) following Semantic Versioning 2.0.0.
+message SemanticVersion {
+  // Incompatible API or schema version increment.
+  uint32 major = 1;
+
+  // Backward-compatible feature addition increment.
+  uint32 minor = 2;
+
+  // Backward-compatible bug-fix increment.
+  uint32 patch = 3;
+}
