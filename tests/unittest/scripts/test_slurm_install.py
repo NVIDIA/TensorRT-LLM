@@ -1054,7 +1054,7 @@ def test_l0_early_fat_builder_submit_falls_back_to_prepare_container() -> None:
     )
 
 
-def _enroot_cleanup_script(workspace: Path, config: Path) -> str:
+def _enroot_cleanup_script(workspace: Path, config: Path, *, agent_finished: bool = False) -> str:
     """Render the single-line cleanup command with all deletion targets under tmp_path."""
     source = L0_TEST.read_text(encoding="utf-8")
     match = re.search(
@@ -1066,6 +1066,7 @@ def _enroot_cleanup_script(workspace: Path, config: Path) -> str:
         "dir": config,
         "stageId": stage,
         "gpu": "987",
+        "agentFinished": str(agent_finished).lower(),
         "wrapper": workspace / f"{stage}-fat_build_sbatch.sh",
         "jobWorkspace": workspace,
     }
@@ -1126,34 +1127,50 @@ def test_l0_slurm_cleanup_cancels_only_the_stages_queued_builder(
 
 
 @pytest.mark.parametrize(
-    "row",
+    "row,agent_finished,deferred",
     [
-        "987 RUNNING gpu /launch",
-        "201 SUSPENDED fat_build_a {wrapper}",
-        "202 PENDING fat_build_b (null)",
-        None,
+        ("987 RUNNING gpu /launch", True, True),
+        ("987 COMPLETING gpu /launch", False, True),
+        ("987 COMPLETING gpu /launch", True, False),
+        ("988 COMPLETING {stage} /launch", True, True),
+        ("987 COMPLETING gpu /launch\n201 SUSPENDED fat_build_a {wrapper}", True, True),
+        ("202 PENDING fat_build_b (null)", False, True),
+        (None, False, True),
     ],
 )
-def test_enroot_cleanup_preserves_possible_readers(tmp_path: Path, row: str | None) -> None:
+def test_enroot_cleanup_checks_readers(
+    tmp_path: Path, row: str | None, agent_finished: bool, deferred: bool
+) -> None:
     config = tmp_path / "enroot-config"
     config.mkdir()
     creds = config / ".credentials"
     creds.touch()
     wrapper = tmp_path / f"{tmp_path.name}-fat_build_sbatch.sh"
-    listing = "exit 1" if row is None else "echo " + shlex.quote(row.format(wrapper=wrapper))
+    listing = (
+        "exit 1"
+        if row is None
+        else "echo " + shlex.quote(row.format(wrapper=wrapper, stage=tmp_path.name))
+    )
     stub = "squeue() { " + listing + "; }; scancel() { exit 9; }; "
     result = subprocess.run(
-        ["bash", "-c", stub + _enroot_cleanup_script(tmp_path, config)],
+        [
+            "bash",
+            "-c",
+            stub + _enroot_cleanup_script(tmp_path, config, agent_finished=agent_finished),
+        ],
         env={"PATH": os.defpath},
         capture_output=True,
         text=True,
         timeout=30,
     )
-    assert creds.exists()
+    assert creds.exists() == deferred
     if row is None:
         assert result.returncode == 1
     else:
-        assert result.returncode == 0 and "ENROOT_CLEANUP_DEFERRED" in result.stdout
+        assert result.returncode == 0
+        assert ("ENROOT_CLEANUP_DEFERRED" in result.stdout.splitlines()) == deferred
+        assert ("reason=" in result.stderr) == deferred
+        assert "/launch" not in result.stderr and str(wrapper) not in result.stderr
 
 
 def test_both_slurm_finalizers_keep_deferred_cleanup_registered() -> None:

@@ -1060,14 +1060,16 @@ def emitSlurmJobMeta(def pipeline, def remote, def slurmJobID) {
 
 // Both launch paths can stop waiting while their CPU builder is still queued.
 // Slurm checks PENDING again at cancellation. A builder that started can still serve another stage.
-def cleanUpEnrootConfig(String dir, String stageId, String gpuJobId) {
+def cleanUpEnrootConfig(String dir, String stageId, String gpuJobId, boolean agentFinished = false) {
     if (!dir.startsWith("/") || !(dir ==~ /[A-Za-z0-9._\/+-]+/) || !(stageId ==~ /[A-Za-z0-9._+-]+/)) {
         throw new IllegalArgumentException("Invalid Slurm configuration path")
     }
     def gpu = isValidSlurmJobId(gpuJobId) ? gpuJobId : "none"
     def jobWorkspace = "/home/svc_tensorrt/bloom/scripts/${stageId}"
     def wrapper = "${jobWorkspace}/${stageId}-fat_build_sbatch.sh"
-    // Recheck only after a cancellation request. The login shell can be tcsh, so pass one line to bash.
+    // A successful Agent run has finished its image import. Only its own GPU job can finish
+    // teardown without the file. Check every other reader, including the CPU builder.
+    // The login shell can be tcsh, so pass one line to bash.
     return """\
         listSlurmJobs() { squeue -h -u "\$(id -un)" -o '%i %T %j %o'; };
         jobs=\$(listSlurmJobs) || exit 1;
@@ -1080,10 +1082,16 @@ def cleanUpEnrootConfig(String dir, String stageId, String gpuJobId) {
         done <<< "\$jobs";
         if [ "\$recheck" = true ]; then jobs=\$(listSlurmJobs) || exit 1; fi;
         while read -r id state name command; do
-            if [[ "\$id" == '${gpu}' || "\$name" == '${stageId}' || "\$name" == '${stageId}-slurm_'* ||
-                  "\$command" == '${wrapper}' || ( "\$name" == fat_build_* && "\$command" != /* ) ]]; then
-                echo ENROOT_CLEANUP_DEFERRED; exit 0;
+            if [[ "\$command" == '${wrapper}' ]]; then reason=builder;
+            elif [[ "\$name" == fat_build_* && "\$command" != /* ]]; then reason=unknown_builder;
+            elif [[ "\$id" == '${gpu}' ]]; then
+                if [[ '${agentFinished}' == true && "\$state" == COMPLETING ]]; then continue; fi;
+                reason=gpu_id;
+            elif [[ "\$name" == '${stageId}' || "\$name" == '${stageId}-slurm_'* ]]; then reason=gpu_name;
+            else continue;
             fi;
+            echo "Enroot cleanup deferred: id=\$id state=\$state reason=\$reason" >&2;
+            echo ENROOT_CLEANUP_DEFERRED; exit 0;
         done <<< "\$jobs";
         rm -f '${jobWorkspace}/fat-artifactory-netrc' && rm -rf '${dir}'
     """.stripIndent().replace('\n', ' ')
@@ -1152,7 +1160,7 @@ def cleanUpSlurmResources(def pipeline, SlurmCluster cluster, String clusterName
 }
 
 // Methods to run Slurm job with Jenkins Agent
-def cleanUpNodeResources(def pipeline, SlurmCluster cluster, String clusterName, String nodeName, String slurmJobID) {
+def cleanUpNodeResources(def pipeline, SlurmCluster cluster, String clusterName, String nodeName, String slurmJobID, boolean agentFinished = false) {
     Utils.exec(pipeline, script: "echo Sleeping to allow docker stop; sleep 30")
 
     CloudManager.destroyNode(nodeName)
@@ -1185,7 +1193,7 @@ def cleanUpNodeResources(def pipeline, SlurmCluster cluster, String clusterName,
         def cleanupCommands = "rm -rf /home/svc_tensorrt/bloom/scripts/agent-${nodeName}.jar " +
             "/home/svc_tensorrt/bloom/scripts/${nodeName}-${entrypoint} || true"
         if (cluster.containerRuntime.toString() == "ENROOT") {
-            cleanupCommands += " ; " + cleanUpEnrootConfig("${cluster.scratchPath}/users/svc_tensorrt/enroot-config-${nodeName}", nodeName, slurmJobID)
+            cleanupCommands += " ; " + cleanUpEnrootConfig("${cluster.scratchPath}/users/svc_tensorrt/enroot-config-${nodeName}", nodeName, slurmJobID, agentFinished)
         }
         if (!cleanUpSlurmWorkspace(pipeline, remote, cleanupCommands)) {
             echo "Deferred Enroot credential cleanup to the Slurm sweep."
@@ -1400,6 +1408,7 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
 
     def slurmJobID = null
     def dockerArgs = null
+    boolean agentFinished = false
     Throwable primaryError = null
 
     try {
@@ -1894,6 +1903,7 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
             ]) {
                 executeLLMTestOnSlurm(pipeline, platform, testList, config, stageName, splitId, splits, skipInstallWheel, slurmRunner, postTag, retryContext, classifySlurmFailure)
             }
+            agentFinished = true
         } catch (InterruptedException e) {
             throw e
         } catch (Exception e) {
@@ -1929,7 +1939,7 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
                 int cleanupAttempts = primaryError == null ? 3 : 1
                 retry(cleanupAttempts) {
                     try {
-                        cleaned = cleanUpNodeResources(pipeline, cluster, partition.clusterName, nodeName, slurmJobID)
+                        cleaned = cleanUpNodeResources(pipeline, cluster, partition.clusterName, nodeName, slurmJobID, agentFinished)
                     } catch (InterruptedException e) {
                         throw e
                     } catch (Exception e) {
