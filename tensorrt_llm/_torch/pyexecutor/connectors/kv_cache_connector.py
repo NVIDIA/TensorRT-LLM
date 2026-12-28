@@ -189,9 +189,27 @@ def _tokens_key(tokens: List[int]) -> tuple:
 
 def _salt_key(cache_salt: Optional[str]) -> Optional[str]:
     """A digest of a cache salt, so a mismatch report never shows the salt itself."""
-    if cache_salt is None:
+    if not isinstance(cache_salt, str):
         return None
     return hashlib.sha256(cache_salt.encode()).hexdigest()[:16]
+
+
+def _request_content_key(req: LlmRequest) -> tuple:
+    """What names a request's prefix to a connector: its prompt, cache salt,
+    multimodal item hashes and LoRA task. Every tensor-parallel rank must agree
+    on it before it takes the leader's answer for the request."""
+    lora = getattr(req, "lora_task_id", None)
+    hashes = getattr(req, "multimodal_hashes", None)
+    prompt_len = getattr(req, "prompt_len", None)
+    tokens = list(req.get_tokens(0))
+    return (
+        _tokens_key(tokens[:prompt_len] if isinstance(prompt_len, int) else tokens),
+        _salt_key(getattr(req, "cache_salt", None)),
+        hash(tuple(tuple(int(chunk) for chunk in item) for item in hashes))
+        if isinstance(hashes, (list, tuple))
+        else None,
+        lora if isinstance(lora, int) else None,
+    )
 
 
 def _request_data_key(data: RequestData) -> tuple:
@@ -1267,6 +1285,8 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         self._last_finished_load_ids: Set[int] = set()
         # Leader broadcasts this rank has taken part in; see `_run_on_leader`.
         self._leader_bcast_seq = 0
+        # `_request_content_key` by request id, computed once per request.
+        self._content_keys: Dict[int, tuple] = {}
         # Page slots per layer group reported by `update_state_after_alloc` since
         # the last metadata, by request id. Without attention DP every rank records
         # its own, and `handle_metadata` checks them against the leader's, which
@@ -1372,6 +1392,12 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                 "on the leader's answer for another call."
             )
         return res
+
+    def _content_key(self, req: LlmRequest) -> tuple:
+        key = self._content_keys.get(req.request_id)
+        if key is None:
+            key = self._content_keys[req.request_id] = _request_content_key(req)
+        return key
 
     def configure_prefix_reservations(self, enabled: bool) -> None:
         """Enable reservations when both connector roles implement the protocol.
@@ -1487,7 +1513,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         count, is_async = self._run_on_leader(
             lambda: self.scheduler.reserve_prefix(request, local_end, reservation_id),
             site="reserve_prefix",
-            key=(request.request_id, local_end),
+            key=lambda: (request.request_id, local_end, self._content_key(request)),
         )
         if not isinstance(count, int) or isinstance(count, bool) or count < 0:
             raise ValueError("A prefix reservation must return a nonnegative token count")
@@ -1685,7 +1711,9 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                 return None
 
         return self._run_on_leader(
-            probe, site="probe", key=(request.request_id, num_computed_tokens)
+            probe,
+            site="probe",
+            key=lambda: (request.request_id, num_computed_tokens, self._content_key(request)),
         )
 
     def query_num_new_matched_tokens(
@@ -1722,7 +1750,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         num_tokens, load_kv_async = self._run_on_leader(
             lambda: self.scheduler.get_num_new_matched_tokens(request, num_computed_tokens),
             site="query",
-            key=(request.request_id, num_computed_tokens),
+            key=lambda: (request.request_id, num_computed_tokens, self._content_key(request)),
         )
 
         if num_tokens == 0 and load_kv_async:
@@ -2133,19 +2161,13 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
 
     def handle_metadata(self) -> object:
         output = self._scheduler_output
-        if output is None and (self.enable_attention_dp or mpi_world_size() <= 1):
+        if output is None:
             return
-        # Without attention DP every rank enters the leader broadcast, even
-        # with nothing scheduled, so a rank whose batch is empty while the
-        # leader's is not fails the check instead of leaving the leader alone
-        # in a collective.
         metadata = self._run_on_leader(
-            lambda: None if output is None else self.scheduler.build_connector_meta(output),
+            lambda: self.scheduler.build_connector_meta(output),
             site="handle_metadata",
             key=lambda: _scheduler_output_key(output, self._reported_allocations),
         )
-        if output is None:
-            return
         self._reported_allocations = {}
 
         self._bound_prefix_load_ids.update(
@@ -2181,6 +2203,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
 
         if _is_dummy_request(req):
             return False
+        self._content_keys.pop(req.request_id, None)
 
         if req.request_id in self.finished_async_loading_requests:
             del self.finished_async_loading_requests[req.request_id]
@@ -2397,8 +2420,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             # the leader's metadata is checked against them before any rank binds
             # it (see `handle_metadata`).
             self._reported_allocations[req.request_id] = (
-                _tokens_key(req.get_tokens(0)),
-                _salt_key(getattr(req, "cache_salt", None)),
+                self._content_key(req),
                 int(getattr(req, "py_num_connector_matched_tokens", 0) or 0),
                 _grouped_pages_key(block_ids_by_layer_group or [block_ids]),
             )
