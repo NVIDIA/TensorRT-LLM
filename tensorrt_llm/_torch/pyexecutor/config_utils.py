@@ -16,7 +16,7 @@ from tensorrt_llm._utils import normalize_disagg_role, str_dtype_to_torch
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.llmapi.llm_args import (CacheTransceiverConfig,
                                           DSparkDecodingConfig,
-                                          SparseAttentionConfig,
+                                          SparseAttentionConfig, _ModelWrapper,
                                           is_speculators_dspark_config,
                                           translate_speculators_dspark_config)
 from tensorrt_llm.logger import logger
@@ -42,6 +42,9 @@ def validate_moe_replica_layout(llm_args: "TorchLlmArgs") -> None:
     replicas = llm_args.moe_replica_size
     if replicas == 1:
         return
+    from ._util import is_disagg_enabled
+    if is_disagg_enabled(llm_args.cache_transceiver_config):
+        raise ValueError("Disaggregated serving requires moe_replica_size=1")
     if replicas != 3:
         raise ValueError(
             f"moe_replica_size={replicas} is unsupported by the PyTorch backend. "
@@ -70,12 +73,19 @@ def validate_moe_replica_layout(llm_args: "TorchLlmArgs") -> None:
     if not isinstance(spec, DSparkDecodingConfig) or spec.max_draft_len != 5:
         raise ValueError(
             "moe_replica_size=3 requires DSpark with five draft tokens")
-    if not spec.draft_is_embedded_in_target:
-        raise ValueError("moe_replica_size=3 requires an embedded DSpark draft")
     # Replica-local readiness can select different verification widths before RSAR.
     if spec.enable_confidence_scheduling:
         raise ValueError(
             "moe_replica_size=3 requires enable_confidence_scheduling=False")
+    # CachedModelLoader repeats this check when the Hub checkpoint is local.
+    if spec.speculative_model and _ModelWrapper(
+            spec.speculative_model).is_hub_model:
+        return
+    if not spec.draft_is_embedded_in_target:
+        raise ValueError("moe_replica_size=3 requires an embedded DSpark draft")
+    if spec.use_ancestral_draft_sampling:
+        raise ValueError(
+            "Embedded DSpark drafts do not support ancestral draft sampling")
 
 
 def configured_disagg_role(llm_args: "TorchLlmArgs | None") -> str | None:

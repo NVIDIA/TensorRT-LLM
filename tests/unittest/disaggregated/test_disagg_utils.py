@@ -302,6 +302,19 @@ def test_replicas_rejected_before_disagg_split(role):
                              moe_replica_size=3)
 
 
+@pytest.mark.parametrize("section",
+                         [None, "context_servers", "generation_servers"])
+def test_cluster_rejects_moe_replicas(section):
+    config = get_yaml_config_with_disagg_cluster()
+    settings = config if section is None else config[section]
+    settings["moe_replica_size"] = 3
+    with pytest.raises(ValueError, match="moe_replica_size=1"):
+        extract_disagg_cfg(**config)
+    config = get_yaml_config_with_disagg_cluster()
+    config["moe_replica_size"] = 1
+    assert extract_disagg_cfg(**config).disagg_cluster_config is not None
+
+
 def test_extract_ctx_gen_cfgs():
     configs = extract_ctx_gen_cfgs(
         type="ctx",

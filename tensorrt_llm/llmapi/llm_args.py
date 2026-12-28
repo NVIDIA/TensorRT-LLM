@@ -10717,6 +10717,7 @@ class TorchLlmArgs(BaseLlmArgs):
         ge=1,
         strict=True,
         status="prototype",
+        telemetry=False,
         description=
         "Number of tensor-parallel groups that share MoE work for the same requests. "
         "Supported counts depend on the model and backend.")

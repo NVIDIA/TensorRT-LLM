@@ -11511,6 +11511,9 @@
       "description": "Number of tensor-parallel groups that share MoE work for the same requests. Supported counts depend on the model and backend.",
       "minimum": 1,
       "status": "prototype",
+      "telemetry": {
+        "exclude": true
+      },
       "title": "Moe Replica Size",
       "type": "integer"
     },

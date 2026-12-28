@@ -80,6 +80,49 @@ def test_cached_model_loader_returns_model_dir(tmp_path):
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("embedded", [True, False])
+def test_moe_replica_hub_draft_checked_after_download(monkeypatch, tmp_path,
+                                                      embedded):
+    from tensorrt_llm._torch.pyexecutor.config_utils import \
+        validate_moe_replica_layout
+    from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig
+
+    repo = "example/replica-draft"
+    draft = tmp_path / "draft"
+    draft.mkdir()
+    key = "mtp.0.weight" if embedded else "model.layers.0.weight"
+    (draft / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {
+            key: "model.safetensors"
+        }}))
+    args = TorchLlmArgs(model=str(tmp_path),
+                        gpus_per_node=4,
+                        tensor_parallel_size=8,
+                        moe_expert_parallel_size=1,
+                        moe_replica_size=3,
+                        modeling_v2="off",
+                        disable_mm_encoder=True,
+                        skip_tokenizer_init=True,
+                        speculative_config=DSparkDecodingConfig(
+                            max_draft_len=5, speculative_model=repo))
+    spec = args.speculative_config
+    assert isinstance(spec, DSparkDecodingConfig)
+    assert not spec.draft_is_embedded_in_target
+    validate_moe_replica_layout(args)
+    download = MagicMock(return_value=draft)
+    monkeypatch.setattr("tensorrt_llm.llmapi.llm_utils.download_hf_model",
+                        download)
+    loader = CachedModelLoader(args, is_attached_frontend=True)
+    if embedded:
+        assert loader() == tmp_path
+    else:
+        with pytest.raises(ValueError, match="embedded DSpark"):
+            loader()
+    download.assert_called_once_with(repo, None)
+    assert spec.draft_is_embedded_in_target is embedded
+
+
+@pytest.mark.cpu_only
 def test_attached_model_loader_resolves_hub_on_nonzero_device(
         monkeypatch, tmp_path):
     args = TorchLlmArgs(model="example/model", gpus_per_node=1)

@@ -462,6 +462,11 @@ def _resolve_engram_sharing(context: dict, generation: dict) -> None:
         }).model_dump(exclude_none=True)
 
 
+def _check_disagg_replicas(settings: dict) -> None:
+    if settings.get("moe_replica_size", 1) != 1:
+        raise ValueError("Disaggregated serving requires moe_replica_size=1")
+
+
 def extract_disagg_cfg(
         hostname: str = 'localhost',
         port: int = 8000,
@@ -541,6 +546,8 @@ def extract_disagg_cfg(
         gen_router_config.args["kv_transfer_timeout_ms"] = (
             _ctx_kv_transfer_timeout_ms(context_servers))
     if disagg_cluster:
+        _check_disagg_replicas(context_servers)
+        _check_disagg_replicas(generation_servers)
         disagg_cluster_config = extract_disagg_cluster_config(disagg_cluster)
     else:
         server_configs = extract_ctx_gen_cfgs(
@@ -695,8 +702,7 @@ def extract_ctx_gen_cfgs(type: Literal['ctx', 'gen'],
         hostnames = [None] * num_instances
         ports = [None] * num_instances
 
-    if kwargs.get("moe_replica_size", 1) != 1:
-        raise ValueError("Disaggregated serving requires moe_replica_size=1")
+    _check_disagg_replicas(kwargs)
 
     # Compute the number of ranks per instance
     instance_num_ranks = kwargs.get('tensor_parallel_size', 1) * kwargs.get(

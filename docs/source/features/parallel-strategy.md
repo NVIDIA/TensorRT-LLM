@@ -207,6 +207,8 @@ Set `moe_replica_size` to a positive integer. The default of 1 keeps one group.
 The PyTorch backend rejects replica counts other than 1 and 3 before starting workers.
 Three groups require an embedded DSpark draft with five draft tokens and confidence scheduling disabled.
 Use one MoE cluster. Disaggregated serving supports only one group.
+Keep the cache transceiver backend disabled for three groups.
+For a Hub draft, the loader checks the embedded weights after download.
 The built-in V1 model requires multiple nodes for the MNNVL workspace.
 Launch 24 ranks and add these settings to your DSpark configuration.
 

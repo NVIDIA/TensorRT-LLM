@@ -1400,6 +1400,24 @@ def test_ulysses_cache_estimation_policy(monkeypatch, backend, skip_estimation,
 
 
 @pytest.mark.cpu_only
+def test_moe_replica_telemetry_exclusion():
+    from tensorrt_llm._torch.pyexecutor.config_utils import \
+        validate_moe_replica_layout
+    from tensorrt_llm.usage.llmapi_config import collect_llm_api_config_payloads
+
+    args = TorchLlmArgs(
+        model="/tmp/dummy_model",
+        gpus_per_node=4,
+        cache_transceiver_config=llm_args_mod.CacheTransceiverConfig(
+            backend="NIXL"))
+    validate_moe_replica_layout(args)
+    for config in (args, args.model_copy(update={"moe_replica_size": 3})):
+        payload, metadata = collect_llm_api_config_payloads(config)
+        assert json.loads(metadata)["capture_succeeded"]
+        assert "moe_replica_size" not in json.loads(payload)
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("mode", ["off", "require"])
 def test_moe_replica_mapping(mode):
     options = dict(model="/tmp/dummy_model",
@@ -1426,8 +1444,17 @@ def test_moe_replica_mapping(mode):
         validate_moe_replica_layout(args)
     spec.__dict__["draft_is_embedded_in_target"] = True
     validate_moe_replica_layout(args)
+    with patch.object(args, "cache_transceiver_config",
+                      llm_args_mod.CacheTransceiverConfig(backend=None)):
+        validate_moe_replica_layout(args)
+    with patch.object(
+            args, "cache_transceiver_config",
+            llm_args_mod.CacheTransceiverConfig(backend="NIXL")), pytest.raises(
+                ValueError, match="Disaggregated serving"):
+        validate_moe_replica_layout(args)
     for field, value, message in (
         ("max_draft_len", 4, "five draft"),
+        ("use_ancestral_draft_sampling", True, "ancestral"),
         ("enable_confidence_scheduling", True, "confidence"),
     ):
         with patch.object(spec, field, value), pytest.raises(ValueError,

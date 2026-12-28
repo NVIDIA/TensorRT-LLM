@@ -587,6 +587,12 @@ class CachedModelLoader:
             if was_hub_model:
                 self.llm_args.speculative_config.resolve_from_checkpoint(
                     trust_remote_code=self.llm_args.trust_remote_code)
+                if isinstance(
+                        self.llm_args,
+                        TorchLlmArgs) and self.llm_args.moe_replica_size > 1:
+                    from tensorrt_llm._torch.pyexecutor.config_utils import \
+                        validate_moe_replica_layout
+                    validate_moe_replica_layout(self.llm_args)
                 # The DFlash buffer-fit check reads the drafter geometry from
                 # the same config.json, so for a hub repo id the validation
                 # pass only covered the token budget. Re-run it now that the
