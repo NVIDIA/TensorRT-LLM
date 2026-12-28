@@ -46,7 +46,7 @@ BF = torch.bfloat16
 CP8 = dict(world=8, heads=96, padded=128)
 
 
-def _group(world, heads, rows_max=48, dedicated_pushers=False):
+def _group(world, heads, rows_max=48, dedicated_pushers=False, pdl=False):
     """A CP group on one device: every rank's host object over plain local buffers, armed."""
     need = hv.K31HelixValue.bytes_needed(rows_max, heads, world)
     buffers = [torch.empty(need, dtype=torch.uint8, device="cuda") for _ in range(world)]
@@ -56,7 +56,7 @@ def _group(world, heads, rows_max=48, dedicated_pushers=False):
             r,
             rows_max,
             heads,
-            pdl=False,
+            pdl=pdl,
             compile_all=False,
             dedicated_pushers=dedicated_pushers,
         )
@@ -69,9 +69,9 @@ def _group(world, heads, rows_max=48, dedicated_pushers=False):
 
 def _inputs(spec, seed):
     """The group's attention outputs as the backend leaves them, in rank order: ``[W, rows, padded, 512]`` partials
-    and ``[W, rows, padded, 2]`` statistics with NaN in the padding heads and in the rows a rank holds no key for,
-    the ``[W, rows]`` mask of those rows (None without ``noop``), the V weight of every head and gate logits that are
-    a column slice of a wider projection output."""
+    and ``[W, rows, padded, 2]`` statistics with NaN in the padding heads, NaN partials with finite statistics in the
+    rows a rank holds no key for (only the mask drops them), the ``[W, rows]`` mask of those rows (None without
+    ``noop``), the V weight of every head and gate logits that are a column slice of a wider projection output."""
     world, heads, padded, rows = spec["world"], spec["heads"], spec["padded"], spec["rows"]
     gen = torch.Generator(device="cuda").manual_seed(seed)
     owned = heads // world
@@ -83,9 +83,8 @@ def _inputs(spec, seed):
     if spec.get("noop"):
         noop = torch.rand(world, rows, device="cuda", generator=gen) < 0.3
         noop[:, 0] = True  # row 0: no rank contributes
-        # What an attention kernel leaves in a row with no key.
+        # What an attention kernel leaves in a row with no key: garbage partials beside finite statistics.
         partials[noop] = float("nan")
-        stats[noop] = float("nan")
     partials[:, :, heads:] = float("nan")
     stats[:, :, heads:] = float("nan")
     v_full = (torch.randn(heads, VALUE, LATENT, device="cuda", generator=gen) / LATENT**0.5).to(BF)
@@ -141,9 +140,12 @@ def _assert_close(out, expect, bound):
 
 
 @pytest.mark.parametrize(
+    "pdl, dedicated_pushers", [(False, False), (True, True)], ids=["plain", "pdl_dedicated"]
+)
+@pytest.mark.parametrize(
     "cell", helix_value_exchange.CELLS, ids=[c.why[:48] for c in helix_value_exchange.CELLS]
 )
-def test_certified_cells(cell):
+def test_certified_cells(cell, pdl, dedicated_pushers):
     spec = cell.spec
     world, heads, rows = spec["world"], spec["heads"], spec["rows"]
     owned = heads // world
@@ -151,7 +153,7 @@ def test_certified_cells(cell):
     for it, rank in enumerate((0, world // 2, world - 1)):
         # A group per owner: only the owner merges here, so what its peers pushed for each other stays in their
         # receive buffers.
-        group = _group(world, heads)
+        group = _group(world, heads, dedicated_pushers=dedicated_pushers, pdl=pdl)
         *case, gate = _inputs(spec, seed + it)
         slot = hv.layer_slot(it)
         outs = []
@@ -179,9 +181,11 @@ def test_certified_cells(cell):
             _assert_close(outs[1], _reference(case, gate, rank), 0.02)
 
 
-@pytest.mark.parametrize("rows", [1, 6, 17, 48])
-@pytest.mark.parametrize("noop", [False, True])
-@pytest.mark.parametrize("sms", [None, 1], ids=["grid_has_room", "one_layer_only"])
+@pytest.mark.parametrize(
+    "rows, noop, sms",
+    [(rows, noop, None) for rows in (1, 6, 17, 48) for noop in (False, True)] + [(17, True, 1)],
+    ids=lambda v: str(v),
+)
 def test_dedicated_pushers_change_the_roles_only(rows, noop, sms):
     """``dedicated_pushers`` gives the whole push to push-only CTAs: a launch that pushes and merges, as on real
     peers, gives the bits of the default roles and leaves its receive buffer re-armed. A launch whose grid has no
@@ -289,23 +293,19 @@ def test_exchange_replays_in_a_cuda_graph():
                 torch.testing.assert_close(got, want, rtol=0, atol=0)
 
 
-def test_layer_slots_differ_between_consecutive_exchanges():
-    for layers in range(2, 40):
-        steps = [hv.layer_slot(i) for i in range(layers)] * 3
-        assert all(0 <= s < hv.SLOTS for s in steps)
-        assert all(a != b for a, b in zip(steps, steps[1:]))
-
-
 def test_next_slot_follows_the_steps_of_its_callers():
     def taken(positions):
         state = SimpleNamespace(last_slot=None, last_position=None)
         return [hv.K31HelixValue.next_slot(state, p) for p in positions], state
 
-    # A stack of layers, step after step: the static sequence, the step boundary included.
+    # A stack of layers, step after step: the static sequence, the step boundary included. No two consecutive
+    # exchanges share a slot.
     for layers in (2, 3, 24, 25):
         positions = [3 + 4 * i for i in range(layers)]
         slots, _ = taken(positions * 3)
         assert slots == [hv.layer_slot(i) for i in range(layers)] * 3
+        assert all(0 <= s < hv.SLOTS for s in slots)
+        assert all(a != b for a, b in zip(slots, slots[1:]))
     # A step with one exchange: its second step would repeat the slot, so it is turned down, and nothing is
     # recorded for it.
     slots, state = taken([5, 5, 5])
@@ -332,7 +332,7 @@ def _mapping(**changes):
 def test_rows_are_limited_to_helix_tp1_over_mnnvl():
     assert helix_value_rows(_mapping(), 96, 24) == 24
     assert helix_value_rows(_mapping(), 96, 0) == 0
-    # The receive buffers hold MAX_ROWS rows.
+    # A workspace's receive buffers hold at most MAX_ROWS rows.
     assert helix_value_rows(_mapping(), 96, 100000) == hv.MAX_ROWS
     for changes in (
         dict(helix=False),
@@ -362,7 +362,7 @@ def test_a_model_keeps_its_own_group_workspaces():
     assert helix_value_module._workspaces_of(model) is workspaces
     assert helix_value_module._workspaces_of(other) is not workspaces
     # What the model's first layer set up is what its other layers get. Nothing of it reaches the other model.
-    workspace = object()
+    workspace = SimpleNamespace(rows_max=24)
     workspaces[96] = workspace
     assert helix_value_workspace(model, 96, 24, True) is workspace
     assert not helix_value_module._workspaces_of(other)

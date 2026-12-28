@@ -7,7 +7,7 @@ Under Helix (TP 1 x CP ``W``) every rank attends to its own shard of a request's
 owns ``heads / W`` heads for the output projection. :data:`helix_value_exchange` is one rank's launch of
 ``kernels/attention/helix_value``: it pushes the rank's partials and softmax statistics into the owners' receive
 buffers and merges, up-projects and gates what the group pushed for its own heads. The receive buffers are MNNVL
-memory every rank of the group maps (:func:`helix_value_workspace`); a target asks :func:`helix_value_rows` which
+memory every rank of the group maps (:func:`helix_value_workspace`); a ModelCore asks :func:`helix_value_rows` which
 steps of its deployment the exchange serves.
 """
 
@@ -21,6 +21,7 @@ import torch
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 from tensorrt_llm.logger import logger
+from tensorrt_llm.mapping import Mapping
 
 if IS_CUTLASS_DSL_AVAILABLE:
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention import helix_value as _hv
@@ -160,7 +161,7 @@ class HelixValueExchange(OpWrapper):
 helix_value_exchange = HelixValueExchange()
 
 
-def helix_value_rows(mapping, heads: int, max_rows: int) -> int:
+def helix_value_rows(mapping: Mapping, heads: int, max_rows: int) -> int:
     """Rows up to which a generation step of ``mapping`` takes :data:`helix_value_exchange`, at most ``max_rows``;
     0 where the deployment does not take it.
 
@@ -185,10 +186,10 @@ def _device() -> torch.device:
     return torch.device("cuda", torch.cuda.current_device())
 
 
-def _workspaces_of(mapping) -> dict:
+def _workspaces_of(mapping: Mapping) -> dict:
     """The workspaces of the model that holds ``mapping``, by head count. A model is the mapping object its layers
-    share, not the mapping's values: a second model with an equal mapping has its own workspaces, and a model's
-    workspaces go with it."""
+    share, not the mapping's values: a second model with an equal mapping has its own workspaces. The workspaces of
+    a model whose mapping is gone are released at the next lookup."""
     _WORKSPACES[:] = [entry for entry in _WORKSPACES if entry[0]() is not None]
     for held, workspaces in _WORKSPACES:
         if held() is mapping:
@@ -198,7 +199,9 @@ def _workspaces_of(mapping) -> dict:
     return workspaces
 
 
-def helix_value_workspace(mapping, heads: int, rows: int, dedicated_pushers: bool):
+def helix_value_workspace(
+    mapping: Mapping, heads: int, rows: int, dedicated_pushers: bool
+) -> Optional[_hv.K31HelixValue]:
     """The CP group's workspace (``K31HelixValue``) of a model, for steps of up to ``rows`` rows; None where the
     group's setup failed.
 
@@ -208,13 +211,18 @@ def helix_value_workspace(mapping, heads: int, rows: int, dedicated_pushers: boo
     whose setup fails says so before any peer pushes.
 
     ``mapping`` is the model's Helix mapping (TP 1), the object every layer of the model holds; the workspace spans
-    its CP group, and its layout depends on ``heads`` only, so the ranks cannot disagree on it. A workspace serves the
+    its CP group. Its layout depends on ``heads`` and ``rows`` only. Every rank passes the same values, so the ranks
+    cannot disagree on it. The receive buffers hold ``rows`` rows. A workspace serves the
     layers of one model: the layers of another model in the process come with another mapping object and get a
     workspace of their own, so the slots of two models' exchanges never mix (``K31HelixValue.next_slot``).
     """
     workspaces = _workspaces_of(mapping)
     if heads in workspaces:
-        return workspaces[heads]
+        workspace = workspaces[heads]
+        assert workspace is None or rows <= workspace.rows_max, (
+            f"the workspace holds {workspace.rows_max} rows, {rows} asked"
+        )
+        return workspace
     from tensorrt_llm._torch.distributed.ops import (
         _get_mnnvl_workspace_comm,
         _make_mnnvl_mcast_buffer,
@@ -240,7 +248,7 @@ def helix_value_workspace(mapping, heads: int, rows: int, dedicated_pushers: boo
     workspace = None
     # Every rank can serve the group, or no rank goes on to create the buffers.
     if _mnnvl_workspace_all_succeeded(comm, problem is None):
-        size = _hv.K31HelixValue.bytes_needed(_hv.MAX_ROWS, heads, world)
+        size = _hv.K31HelixValue.bytes_needed(rows, heads, world)
         size = -(-size // _MNNVL_GRANULARITY) * _MNNVL_GRANULARITY
         try:
             handle = _make_mnnvl_mcast_buffer(comm, size, group, group.is_multi_node())
@@ -250,7 +258,7 @@ def helix_value_workspace(mapping, heads: int, rows: int, dedicated_pushers: boo
             workspace = _hv.K31HelixValue(
                 buffers,
                 group.tp_rank,
-                _hv.MAX_ROWS,
+                rows,
                 heads,
                 dedicated_pushers=dedicated_pushers,
             )

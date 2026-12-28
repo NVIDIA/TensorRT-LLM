@@ -92,6 +92,11 @@ class LamportCopy:
             fragment = fragment + stride
 
 
+LamportCopy.kernel.set_name_prefix(
+    LamportCopy.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
 @functools.cache
 def compile_kernel(
     hidden_dim: int,

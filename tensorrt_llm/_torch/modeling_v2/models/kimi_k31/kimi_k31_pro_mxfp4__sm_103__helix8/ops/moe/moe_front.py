@@ -135,9 +135,9 @@ class MoeFront(OpWrapper):
     trigger the dependent grid (the routed experts' FC1) early.
 
     Rows: 1..32 (one launch per 32 rows, 8 or 16 MMA token slots, up to two token halves), shared
-    columns up to 16 rows, TP worlds 4 / 8 / 16 / 32 (``supported``). The helix8 target runs it at TP 8 with no
-    shared columns (the TEP target also runs it at TP 16 / 32, with the shared part at TP 32).
-    Shared columns must be a multiple of 64 (6144 / W: 1536 at W = 4, 384 at 16, 192 at 32).
+    columns up to 16 rows, TP worlds 4 / 8 / 16 / 32 (``supported``). The helix8 ModelCore runs it at TP 8,
+    with 768 shared columns at steps of up to 8 rows. The TEP ModelCore also runs it at TP 16 / 32.
+    Shared columns must be a multiple of 64 (6144 / W: 1536 at W = 4, 768 at 8, 384 at 16, 192 at 32).
     """
 
     def __call__(

@@ -424,6 +424,13 @@ class TwoShotAllReduceRMSNormReduceScatter:
                 store_u32_addr(ctrl_addr, epoch + Uint32(1))
 
 
+TwoShotAllReduceRMSNormReduceScatter.kernel.set_name_prefix(
+    TwoShotAllReduceRMSNormReduceScatter.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 _COMPILED: dict[tuple[object, ...], Any] = {}
 
 

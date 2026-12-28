@@ -128,6 +128,7 @@ from typing import (
     Optional,
     Sequence,
     Tuple,
+    Union,
 )
 
 import numpy as np
@@ -1835,12 +1836,13 @@ class K31MLA(nn.Module):
         False, with nothing launched, taken or recorded, for a step it does not serve: the generic combine and
         ``_value_projection`` follow.
 
-        A rank whose peers run the exchange must run it too (their kernels wait for its partials), so every rank of
-        the CP group decides alike: from the deployment, from the step's row count and the types and shapes of its
-        tensors, and from the group's workspace, which the ranks create together in their first such step outside
-        CUDA graph capture and which hands out the slots. What only this rank knows (where its tensors lie in
-        memory, its gate, its no-op rows) never changes the decision: a tensor the kernel cannot read where it lies
-        is copied, and a no-op mask that does not cover the step's rows is an error.
+        A rank whose peers run the exchange must run it too, because their kernels wait for its partials. So every
+        rank of the CP group takes the same decision. The decision reads the deployment, the step's row count, and
+        the types and shapes of its tensors. It also reads the group's workspace, which hands out the slots. The
+        ranks create that workspace together in their first such step outside CUDA graph capture. What only this
+        rank knows never changes the decision: where its tensors lie in memory, its gate, its no-op rows. A tensor
+        that the kernel cannot read where it lies is copied. A no-op mask that does not cover the step's rows is an
+        error.
 
         Not inside a breakable CUDA graph: there the attention op runs eagerly between captured ops, and a replay
         would not hand it the packed gate of the captured projection."""
@@ -3130,13 +3132,14 @@ class K31MoE(nn.Module):
         self._init_front_and_tail(model_config.mapping, situ_beta, situ_linear_beta)
 
     def _init_front_and_tail(self, mapping: Mapping, situ_beta, situ_linear_beta) -> None:
-        """Attention-TP generation (TP8 / TP16 / TP32): the sharded MoE front (router + latent_down + top-16 + MXFP8, at
-        TP32 also the shared gate_up + SiTU at <= 16 rows) and the fused latent-MoE tail (routed all-reduce +
-        RMSNorm + up projection + shared all-reduce + add). Their workspaces are collective on the TP group and real
-        device memory, so they are built in ``post_load_weights`` (every rank, outside capture and meta
+        """Attention-TP generation (TP8 / TP16 / TP32): the sharded MoE front (router + latent_down + top-16 + MXFP8, on
+        the TP sizes of ``_K31_FRONT_SHARED_TP`` also the shared gate_up + SiTU) and the fused latent-MoE tail (routed
+        all-reduce + RMSNorm + up projection + shared all-reduce + add). Their workspaces are collective on the TP group
+        and real device memory, so they are built in ``post_load_weights`` (every rank, outside capture and meta
         initialization), with the front's packed weight."""
         self._front_ws = self._front_w = self._tail = self._front_fold = None
-        # The one-kernel tail for the steps of up to ``WAVE_MOE_MAX_ROWS`` rows; ``_tail`` serves the larger ones.
+        # The one-kernel tail for the steps of up to ``WAVE_MOE_MAX_ROWS`` rows (None where it was not built); ``_tail``
+        # serves the larger ones.
         self._wave_tail = None
         # The two-shot-only tail above the default tail's rows (``fused_tail_twoshot_only_rows``: TP32).
         self._tail_wide = None
@@ -3159,7 +3162,7 @@ class K31MoE(nn.Module):
 
     def post_load_weights(self) -> None:
         """Build the MoE front's workspace and the fused tail, and pack the front's weight (latent_down + router,
-        at TP32 this rank's shared gate_up rows), after the load."""
+        on the TP sizes of ``_K31_FRONT_SHARED_TP`` this rank's shared gate_up rows), after the load."""
         self._front_ws = _k31_front.front_workspace(self._front_mapping)
         self._tail = KimiK3LatentMoETail.get(
             self._front_mapping,
@@ -3373,7 +3376,7 @@ class K31MoE(nn.Module):
             _K31_FRONT_FOLD_WORKSPACES[key] = ws
         return ws
 
-    def _tail_for(self, m: int) -> Optional[KimiK3LatentMoETail]:
+    def _tail_for(self, m: int) -> Optional[Union[KimiK3LatentMoETail, K31WaveMoETail]]:
         """The fused tail instance that serves a call of ``m`` rows (the one-kernel tail up to ``WAVE_MOE_MAX_ROWS``
         rows, else the default tail, else the two-shot-only one above its rows), or None."""
         if self._wave_tail is not None and self._wave_tail.can_run(m):

@@ -749,6 +749,13 @@ class AllReduceRMSNormWithReduceScatterEarlyExit:
             cute.arch.store(access_counter.llvm_ptr, Uint32(0))
 
 
+AllReduceRMSNormWithReduceScatterEarlyExit.kernel.set_name_prefix(
+    AllReduceRMSNormWithReduceScatterEarlyExit.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 _COMPILED: dict[tuple[object, ...], Any] = {}
 
 

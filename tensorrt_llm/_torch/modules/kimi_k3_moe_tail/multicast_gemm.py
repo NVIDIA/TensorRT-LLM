@@ -925,6 +925,11 @@ class FusedAddMulticastGemm:
         return num_tmem_alloc_cols
 
 
+FusedAddMulticastGemm.kernel.set_name_prefix(
+    FusedAddMulticastGemm.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
 @cute.jit
 def launch_kernel(
     gemm_op: cutlass.Constexpr,

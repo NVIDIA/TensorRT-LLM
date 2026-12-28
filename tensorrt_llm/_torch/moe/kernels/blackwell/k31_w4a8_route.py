@@ -238,6 +238,11 @@ class RouteTablesKernel:
             num_tiles[0] = total
 
 
+RouteTablesKernel.kernel.set_name_prefix(
+    RouteTablesKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
 def _i32_arg(t: torch.Tensor):
     return from_dlpack(t.detach(), assumed_align=4).mark_layout_dynamic()
 

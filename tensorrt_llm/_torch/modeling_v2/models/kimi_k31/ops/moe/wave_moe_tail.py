@@ -23,6 +23,7 @@ from tensorrt_llm._torch.modules.kimi_k3_moe_tail.routed_output import (
     UnfinalizedRoutedOutput as WaveRoutedOutput,
 )
 from tensorrt_llm.logger import logger
+from tensorrt_llm.mapping import Mapping
 
 #: The largest step, in rows, that the wave tail and the publishing routed experts serve.
 WAVE_MOE_MAX_ROWS = 8
@@ -34,7 +35,7 @@ _PUBLISHED_STAGES = 16
 _PUBLISHED: dict = {"ready": set(), "buffers": {}}
 
 
-def _to_wave_routed(routed_partial):
+def _to_wave_routed(routed_partial: object) -> object:
     """The model's unfinalized routed output as the wave tail's type; other inputs pass through."""
     if isinstance(routed_partial, WaveRoutedOutput):
         return routed_partial
@@ -48,14 +49,25 @@ class K31WaveMoETail:
     """The wave tail behind the interface the model's MoE tail calls (``KimiK3LatentMoETail`` of
     ``ops/moe/latent_moe_tail``), for the steps of up to ``WAVE_MOE_MAX_ROWS`` rows."""
 
-    def __init__(self, tail):
+    def __init__(self, tail: _wave_tail_mod.KimiK3LatentMoETail) -> None:
         self._tail = tail
         self.max_num_tokens = tail.max_num_tokens
         self.hidden_size = tail.hidden_size
 
     @classmethod
-    def get(cls, mapping, hidden_size: int, latent_size: int, rms_eps: float, max_num_tokens=None):
-        """Build (or reuse) the tail for ``mapping``, with the publishing form of its wave kernel."""
+    def get(
+        cls,
+        mapping: Mapping,
+        hidden_size: int,
+        latent_size: int,
+        rms_eps: float,
+        max_num_tokens: Optional[int] = None,
+    ) -> Optional[K31WaveMoETail]:
+        """Build (or reuse) the tail for ``mapping``, with the publishing form of its wave kernel.
+
+        Returns ``None`` when the one-kernel tail is not built. The ranks take this decision together.
+        The model's own tail then serves all steps.
+        """
         tail = _wave_tail_mod.KimiK3LatentMoETail.get(
             mapping,
             hidden_size=hidden_size,
@@ -64,12 +76,12 @@ class K31WaveMoETail:
             max_num_tokens=max_num_tokens,
             published=True,
         )
+        built = tail.publish_dest(1) is not None
         logger.info_once(
-            f"Kimi K3.1 helix8: one-kernel MoE tail up to {WAVE_MOE_MAX_ROWS} rows "
-            f"(built: {tail._wave is not None})",
+            f"Kimi K3.1 helix8: one-kernel MoE tail up to {WAVE_MOE_MAX_ROWS} rows (built: {built})",
             key="k31_helix8_wave_moe_tail",
         )
-        return cls(tail)
+        return cls(tail) if built else None
 
     def can_run(self, num_tokens: int) -> bool:
         return num_tokens <= WAVE_MOE_MAX_ROWS and self._tail.can_run(num_tokens)
@@ -87,18 +99,23 @@ class K31WaveMoETail:
         self._tail.push_shared(shared_partial)
 
     def __call__(
-        self, routed_partial, shared_partial, rms_weight, up_weight, shared_pushed=False
+        self,
+        routed_partial: object,
+        shared_partial: Optional[torch.Tensor],
+        rms_weight: torch.Tensor,
+        up_weight: torch.Tensor,
+        shared_pushed: bool = False,
     ) -> torch.Tensor:
         return self._tail(_to_wave_routed(routed_partial), shared_partial, rms_weight, up_weight)
 
     def forward_to_mailbox(
         self,
-        routed_partial,
-        shared_partial,
-        rms_weight,
-        up_weight,
-        shared_pushed=False,
-        next_weight=None,
+        routed_partial: object,
+        shared_partial: Optional[torch.Tensor],
+        rms_weight: torch.Tensor,
+        up_weight: torch.Tensor,
+        shared_pushed: bool = False,
+        next_weight: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         return self._tail.forward_to_mailbox(
             _to_wave_routed(routed_partial), shared_partial, rms_weight, up_weight
@@ -108,7 +125,7 @@ class K31WaveMoETail:
         return self._tail.copy_out(mailbox, m)
 
 
-def published_serves(tail, m: int) -> bool:
+def published_serves(tail: object, m: int) -> bool:
     """Whether an ``m``-row step runs the publishing routed experts (the shared partial is then pushed
     to the tail behind the shared expert)."""
     if not isinstance(tail, K31WaveMoETail):
@@ -150,7 +167,7 @@ def _published_buffers(device: torch.device, inter: int, hidden: int, tiles: int
 
 
 def published_routed_experts(
-    experts,
+    experts: torch.nn.Module,
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
     x_fp8: torch.Tensor,

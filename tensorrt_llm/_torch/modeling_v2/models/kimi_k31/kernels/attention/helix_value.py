@@ -115,12 +115,12 @@ LATENT = 512
 VALUE = 128
 #: 16-byte chunks of a latent row.
 CHUNKS = LATENT // 8
-#: BF16 values per staged row in shared memory (544: rows 8 apart land on other banks).
+#: BF16 values per staged row in shared memory (544: a row is 1088 bytes, so consecutive rows start 16 banks apart).
 PITCH = 544
 #: Slots of a receive buffer (see :class:`K31HelixValue`).
 SLOTS = 3
-#: Rows of a group workspace's receive buffers: a constant, so that the cell layout of the ranks
-#: of a group cannot differ.
+#: Largest ``rows_max`` of a group workspace's receive buffers. Every rank of a group passes the same
+#: ``rows_max``, so the cell layout of the ranks cannot differ.
 MAX_ROWS = 128
 #: Largest group.
 MAX_WORLD = 16
@@ -876,6 +876,11 @@ class K31HelixValueKernel:
                 pack_bf16x2(merged[4], merged[5]),
                 pack_bf16x2(merged[6], merged[7]),
             )
+
+
+K31HelixValueKernel.kernel.set_name_prefix(
+    K31HelixValueKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
 
 
 def _stream(device=None) -> cuda.CUstream:

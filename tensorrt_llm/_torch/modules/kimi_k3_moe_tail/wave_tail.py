@@ -6,7 +6,8 @@
 # and the inline-PTX helpers it uses from
 # https://github.com/vllm-project/vllm/blob/dc2137cd398462c0b1bc5367aeb8d0c56c7ef007/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/common/primitives.py
 """One-kernel Kimi K3 latent-MoE tail for up to 8 tokens at TP8 (the "wave" tail, after vLLM's
-``WaveMoeTail``), and for up to 32 tokens behind routed experts that publish.
+``WaveMoeTail``). Behind routed experts that publish, the kernel takes up to ``MAX_GROUPS`` 8-token
+groups; ``latent_moe_tail`` builds it for one group (8 tokens).
 
 One launch of 112 CTAs (seven 16-CTA clusters, one CTA per SM, 256 threads) replaces the
 collective and the up-projection of ``latent_moe_tail`` and their flags protocol:
@@ -51,8 +52,7 @@ and polls. The experts release it only after their own grid dependency, so every
 them is complete when it starts (the rotation ``state`` of the previous launch). The shared
 expert's partial of such a step goes out from :class:`SharedPushKernel`, a small grid behind
 the shared expert on its own stream, long before the experts end: the tail's clusters wait
-for those rows as well, so sent from the tail they would hold back fragments that arrive
-earlier than they used to.
+for those rows as well. If the tail sent them, they would delay the fragments of the routed experts.
 
 A ``published`` launch takes up to ``MAX_GROUPS`` 8-token MMA groups where the tail's regions are
 built with that ``capacity`` (tokens per slot): warp ``t`` then serves token ``t`` of every group and
@@ -736,6 +736,11 @@ class WaveTailKernel:
                 store_lamport_sentinel_128(dst + 8 * frag)
 
 
+WaveTailKernel.kernel.set_name_prefix(
+    WaveTailKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
 class SharedPushKernel:
     """The shared-expert half of a published step: this rank's shared-expert partial ``[m, 7168]``
     to its owner ranks (reduce-scatter), one thread per 16-byte chunk, into the buffer the tail
@@ -774,6 +779,11 @@ class SharedPushKernel:
             clean = tuple(sanitize_negative_zero_u32(w) for w in word)
             offset = (mine + token) * SHARD + column % SHARD
             store_relaxed(peers[column // SHARD] + Int64(offset) * 2, clean)
+
+
+SharedPushKernel.kernel.set_name_prefix(
+    SharedPushKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
 
 
 # --------------------------------------------------------------------------- host side

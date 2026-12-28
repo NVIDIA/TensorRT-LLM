@@ -828,6 +828,11 @@ class W4A8MoeFc12Kernel(W4A8MoeKernel):
             cute.arch.mbarrier_arrive(st.tmem_free)
 
 
+W4A8MoeFc12Kernel.kernel.set_name_prefix(
+    W4A8MoeFc12Kernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
 # ---------------------------------------------------------------------- launch
 @functools.cache
 def _compiled(n_tile: int, inter: int, hidden: int, gate_cap: float, linear_cap: float, max_stages: int,

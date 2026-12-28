@@ -41,8 +41,8 @@ pytestmark = on_ranks(WORLD, 103, cutedsl=True)
 
 def _inputs(rows: int, seed: int):
     """The group's attention outputs of one exchange in rank order, the same on every rank that derives them:
-    padded partials and statistics with NaN in the padding heads and in the rows a rank holds no key for, the mask
-    of those rows, the V weight of every head and the gate logits of every rank."""
+    padded partials and statistics with NaN in the padding heads, NaN partials with finite statistics in the rows a
+    rank holds no key for, the mask of those rows, the V weight of every head and the gate logits of every rank."""
     gen = torch.Generator(device="cuda").manual_seed(seed)
     owned = HEADS // WORLD
     partials = torch.randn(WORLD, rows, PADDED, LATENT, device="cuda", generator=gen).bfloat16()
@@ -53,7 +53,6 @@ def _inputs(rows: int, seed: int):
     if seed % 2:
         noop[:, 0] = True  # a row no rank holds a key for
     partials[noop] = float("nan")
-    stats[noop] = float("nan")
     partials[:, :, HEADS:] = float("nan")
     stats[:, :, HEADS:] = float("nan")
     v_full = torch.randn(HEADS, VALUE, LATENT, device="cuda", generator=gen) / LATENT**0.5

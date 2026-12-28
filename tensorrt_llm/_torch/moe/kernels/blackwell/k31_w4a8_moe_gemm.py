@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-License-Identifier: Apache-2.0
-# Copied from tensorrt_llm/_torch/modeling_v2/models/kimi_k31/kernels/moe/w4a8_moe_gemm.py (main),
-# with the ``publish`` option of FC2 added (the top-16 sum and its multicast in the epilogue). That
+# Derived from the Kimi K3.1 family's W4A8 MoE GEMM, kernels/moe/w4a8_moe_gemm.py at aae8e8c5a1.
+# This copy adds the ``publish`` option of FC2 (the top-16 sum and its multicast in the epilogue). That
 # option is adapted from vLLM (Apache-2.0), with TensorRT-LLM changes: the staged-row finalize of
 # the routed experts in
 # https://github.com/vllm-project/vllm/blob/dc2137cd398462c0b1bc5367aeb8d0c56c7ef007/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/experts.py
@@ -1230,6 +1230,11 @@ class W4A8MoeKernel:
         sig = _rcp_approx(Float32(1.0) + _ex2_approx(gate * Float32(-1.4426950408889634)))
         right = alpha * _tanh_approx(gate * Float32(1.0 / self.gate_cap)) * sig
         return left * right
+
+
+W4A8MoeKernel.kernel.set_name_prefix(
+    W4A8MoeKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
 
 
 def _s2t_copy_and_partition(sSF: cute.Tensor, tSF: cute.Tensor):

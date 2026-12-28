@@ -293,6 +293,11 @@ class FusedAddMulticastSkinnyGemm:
         cute.arch.griddepcontrol_launch_dependents()
 
 
+FusedAddMulticastSkinnyGemm.kernel.set_name_prefix(
+    FusedAddMulticastSkinnyGemm.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
 _COMPILED: dict[tuple[object, ...], object] = {}
 
 

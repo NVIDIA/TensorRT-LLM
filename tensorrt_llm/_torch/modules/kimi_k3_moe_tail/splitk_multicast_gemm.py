@@ -888,7 +888,12 @@ class SplitKDenseGemmKernel:
                         packed,
                     )
 
-        # The reduction mbarrier covers remote stores; no cluster barrier needed.
+
+SplitKDenseGemmKernel.kernel.set_name_prefix(
+    SplitKDenseGemmKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+# The reduction mbarrier covers remote stores; no cluster barrier needed.
 
 
 _SUPPORTED_TORCH_DTYPES = (_torch.bfloat16, _torch.float16)
