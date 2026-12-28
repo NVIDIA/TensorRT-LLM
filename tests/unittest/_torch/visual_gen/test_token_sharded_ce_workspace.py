@@ -485,18 +485,20 @@ def test_graph_submission_failure_requires_restart(monkeypatch, blockwise, failu
     rs_tp, _ = _tp_with_workspace(monkeypatch, "reduce_scatter", rs_workspace)
     tp.reduce_scatter_mode = rs_tp.reduce_scatter_mode
     tp._rs_state = rs_tp._rs_state
+
+    def capture_guard(*_args: object, **_kwargs: object):
+        return tp.graph_capture()
+
     if blockwise:
         model = torch.nn.Module()
         model.blocks = torch.nn.ModuleList([torch.nn.Identity()])
-        model.sharder = SimpleNamespace(
-            graph_replay=tp.graph_replay, graph_capture=tp.graph_capture
-        )
+        model.sharder = SimpleNamespace(graph_replay=tp.graph_replay, graph_capture=capture_guard)
         runner = wrap_blocks_with_cuda_graphs(model, ["blocks"])["transformer.blocks.0"]
         forward = model.blocks[0]
     else:
         runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
         forward = runner.wrap(
-            lambda x: x, replay_guard=tp.graph_replay, capture_guard=tp.graph_capture
+            lambda x: x, replay_guard=tp.graph_replay, capture_guard=capture_guard
         )
     first_capture = failure_at.startswith("capture_") or failure_at == "first_submit"
     if failure_at in ("capture_init", "capture_uninitialized"):
@@ -613,6 +615,82 @@ def test_graph_capture_failure_after_ce_probe_declines(
             with pytest.raises(RuntimeError) as caught, tp.graph_capture():
                 raise error
             assert caught.value is error
+    finally:
+        tp.close()
+
+
+@pytest.mark.parametrize(
+    "below_threshold,gather_mode,restart_required",
+    [(True, "nccl", False), (False, "nccl", True), (True, "auto", True)],
+)
+def test_auto_reduce_scatter_capture_oom_before_warmup(
+    monkeypatch: pytest.MonkeyPatch,
+    below_threshold: bool,
+    gather_mode: str,
+    restart_required: bool,
+) -> None:
+    from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
+        CUDAGraphRunner,
+        CUDAGraphRunnerConfig,
+    )
+    from tensorrt_llm._torch.visual_gen.models.wan.transformer_wan import WanTransformer3DModel
+    from tensorrt_llm._torch.visual_gen.parallel.token_sharded_tp import (
+        MIN_CE_REDUCE_SCATTER_ROWS,
+        TokenShardedSequenceSharder,
+        TokenShardedTP,
+    )
+
+    monkeypatch.setattr(ws.dist, "get_world_size", lambda group: 2)
+    monkeypatch.setattr(ws.dist, "get_rank", lambda group: 0)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(
+        ws.dist,
+        "all_gather_object",
+        lambda out, obj, group: out.__setitem__(slice(None), [obj, obj]),
+    )
+    probes = []
+
+    def decline_transport(*args: object) -> None:
+        probes.append(args)
+
+    monkeypatch.setattr(ws.CeTransport, "create", decline_transport)
+    group = SimpleNamespace(group_name="auto-rs-capture-test")
+    tp = TokenShardedTP(group, gather_mode=gather_mode, reduce_scatter_mode="auto")
+    model = WanTransformer3DModel.__new__(WanTransformer3DModel)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(patch_size=(1, 2, 2))
+    model.sharder = TokenShardedSequenceSharder(tp)
+    model.register_forward_pre_hook(tp.before_forward)
+    runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
+    model.forward = runner.wrap(model.forward, capture_guard=model.cuda_graph_capture_guard)
+
+    rows = MIN_CE_REDUCE_SCATTER_ROWS - int(below_threshold)
+    # Pad the odd token count across two TP ranks. At the threshold, CE can run.
+    seq_len = 2 * rows - 1
+    latent = torch.empty(1, 1, 1, 2, seq_len * 2)
+    error = torch.OutOfMemoryError("injected capture input clone failure")
+    original_clone = torch.Tensor.clone
+
+    def clone(tensor: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+        if tensor is latent:
+            raise error
+        return original_clone(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "clone", clone)
+    try:
+        with pytest.raises(
+            ws.CeRestartRequiredError if restart_required else type(error)
+        ) as caught:
+            model(hidden_states=latent)
+        assert (caught.value.__cause__ if restart_required else caught.value) is error
+        assert tp._rs_state is not None and tp._rs_state.transport is None
+        assert not probes
+
+        if not restart_required:
+            tp.begin(1, seq_len)
+            assert not probes
+            tp.begin(1, 2 * MIN_CE_REDUCE_SCATTER_ROWS)
+            assert len(probes) == 1
     finally:
         tp.close()
 

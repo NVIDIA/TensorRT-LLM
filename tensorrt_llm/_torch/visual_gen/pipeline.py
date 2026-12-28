@@ -925,10 +925,12 @@ class BasePipeline(nn.Module):
             )
             model.register_cuda_graph_extra_key_fns(runner)
             logger.info(f"CUDA graph runner: wrapping {name}.forward{compile_note}")
+            sharder = getattr(model, "sharder", None)
             model.forward = runner.wrap(
                 model.forward,
-                replay_guard=getattr(getattr(model, "sharder", None), "graph_replay", None),
-                capture_guard=getattr(getattr(model, "sharder", None), "graph_capture", None),
+                replay_guard=getattr(sharder, "graph_replay", None),
+                capture_guard=getattr(model, "cuda_graph_capture_guard", None)
+                or getattr(sharder, "graph_capture", None),
             )
             self._cuda_graph_runners[name] = runner
 

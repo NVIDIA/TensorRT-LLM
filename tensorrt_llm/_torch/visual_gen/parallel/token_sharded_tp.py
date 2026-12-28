@@ -69,7 +69,7 @@ NCCL reduce-scatter (:meth:`TokenShardedTP.uses_ce_reduce_scatter`).
 
 import math
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass
 from types import ModuleType
 from typing import TYPE_CHECKING, Literal, NamedTuple, get_args
@@ -685,6 +685,15 @@ class TokenShardedTP:
         sequence; the copy-engine reduce-scatter mode does the same for its own state, after
         the gather's.
         """
+        plan = self._plan_for_shape(batch_size, seq_len)
+        self._plan = plan
+        if self.gather_mode != "nccl":
+            self._ce_begin(plan)
+        if self.reduce_scatter_mode != "nccl":
+            self._rs_begin(plan)
+        return plan
+
+    def _plan_for_shape(self, batch_size: int, seq_len: int) -> TokenShardPlan:
         key = (batch_size, seq_len)
         plan = self._plans.get(key)
         if plan is None:
@@ -703,11 +712,6 @@ class TokenShardedTP:
                     key=("token_sharded_tp_padding", batch_size, seq_len, self.tp_size),
                 )
             self._plans[key] = plan
-        self._plan = plan
-        if self.gather_mode != "nccl":
-            self._ce_begin(plan)
-        if self.reduce_scatter_mode != "nccl":
-            self._rs_begin(plan)
         return plan
 
     def _check_rank_agreement(self, batch_size: int, seq_len: int) -> None:
@@ -1160,8 +1164,12 @@ class TokenShardedTP:
                 rs_state.transport.require_ready()
 
     @contextmanager
-    def graph_capture(self) -> Iterator[None]:
-        """Contain capture setup and first submission failures for both CE protocols."""
+    def graph_capture(self, *, plan: TokenShardPlan | None = None) -> Iterator[None]:
+        """Contain capture failures using the agreed shard plan, if available."""
+        rs_mode = self.reduce_scatter_mode
+        if rs_mode == "auto" and plan is not None and plan.local_rows < MIN_CE_REDUCE_SCATTER_ROWS:
+            # Every rank uses NCCL for this shape. A later shape can still probe CE.
+            rs_mode = "nccl"
         try:
             yield
         except BaseException as exc:
@@ -1170,7 +1178,7 @@ class TokenShardedTP:
                 state
                 for mode, state in (
                     (self.gather_mode, self._ce_state),
-                    (self.reduce_scatter_mode, self._rs_state),
+                    (rs_mode, self._rs_state),
                 )
                 if mode != "nccl"
             )
@@ -1450,9 +1458,24 @@ class TokenShardedSequenceSharder(SequenceSharder):
         """Release the TP helper's copy-engine states (:meth:`TokenShardedTP.close`)."""
         self._tp.close()
 
-    def graph_capture(self):
-        """Guard capture and first submission through the owning TP helper."""
+    def graph_capture(self, *_args: object, **_kwargs: object) -> AbstractContextManager[None]:
+        """Guard capture when the input shard plan is unknown."""
         return self._tp.graph_capture()
+
+    def graph_capture_for_block(
+        self, *_args: object, **_kwargs: object
+    ) -> AbstractContextManager[None]:
+        """Guard block capture with the plan already selected by the forward."""
+        return self._tp.graph_capture(plan=self._tp._plan)
+
+    def graph_capture_for_shape(
+        self, batch_size: int, seq_len: int
+    ) -> AbstractContextManager[None]:
+        """Resolve auto reduce-scatter eligibility before whole-model capture setup."""
+        plan = None
+        if self._tp.reduce_scatter_mode == "auto":
+            plan = self._tp._plan_for_shape(batch_size, seq_len)
+        return self._tp.graph_capture(plan=plan)
 
     def graph_replay(self):
         """Guard graph input copies and submission through the owning TP helper."""

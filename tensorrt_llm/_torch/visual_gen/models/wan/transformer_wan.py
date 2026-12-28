@@ -15,6 +15,7 @@
 
 import math
 from collections import Counter
+from contextlib import AbstractContextManager, nullcontext
 from typing import Optional, Tuple
 
 import torch
@@ -41,6 +42,7 @@ from tensorrt_llm._torch.visual_gen.models.wan.utils_wan import (
     residual_norm_quant,
 )
 from tensorrt_llm._torch.visual_gen.modules.rms_norm import RMSNormTPAware
+from tensorrt_llm._torch.visual_gen.parallel.token_sharded_tp import TokenShardedSequenceSharder
 from tensorrt_llm._torch.visual_gen.quantization.loader import DynamicLinearWeightLoader
 from tensorrt_llm._torch.visual_gen.token_order import TokenReorder, resolve_token_order
 from tensorrt_llm._torch.visual_gen.utils import SequenceSharder
@@ -1011,6 +1013,17 @@ class WanTransformer3DModel(BaseDiffusionModel):
             .permute(0, 7, 1, 4, 2, 5, 3, 6)
             .reshape(N, out_channels, T, H, W)
         )
+
+    def cuda_graph_capture_guard(
+        self, hidden_states: torch.Tensor, *_args: object, **_kwargs: object
+    ) -> AbstractContextManager[None]:
+        """Resolve the token shard shape from latent dimensions before capture setup."""
+        if not isinstance(self.sharder, TokenShardedSequenceSharder):
+            return nullcontext()
+        batch, _, frames, height, width = hidden_states.shape
+        pt, ph, pw = self.config.patch_size
+        seq_len = (frames // pt) * (height // ph) * (width // pw)
+        return self.sharder.graph_capture_for_shape(batch, seq_len)
 
     def forward(
         self,
