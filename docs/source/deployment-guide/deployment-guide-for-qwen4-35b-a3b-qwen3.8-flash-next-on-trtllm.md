@@ -159,6 +159,8 @@ kv_cache_config:
 
 Block reuse stays on only if `mamba_state_config` sets at least one snapshot placement: `periodic_snapshot_interval`, `additional_snapshot_offsets_from_start`, or `additional_snapshot_offsets_from_end`. `block_reuse_config.enable_branch_snapshot` refines where snapshots land but does not by itself keep reuse enabled. The same settings apply in disaggregated serving; configure them on both workers. A snapshot restores the PLE short-convolution state and n-gram context along with the GDN state, because they share one recurrent page. Check the effective LLM arguments and the per-request `num_reused_blocks` metric rather than assuming the submitted setting took effect.
 
+Each periodic snapshot point ends a prefill step, so a small `periodic_snapshot_interval` splits a long uncached prompt into many short steps. Size the interval for the prompts you serve. For multi-turn sessions with prompts longer than about ten thousand tokens, set `block_reuse_config.enable_branch_snapshot: true` and either use an interval of a few thousand tokens (for example `4096`) or set the interval to `0` and snapshot two tokens before the prompt end with `additional_snapshot_offsets_from_end: [2]`, the placement that [`qwen4-35b-a3b-fp8-high-throughput.yaml`](../../../examples/configs/curated/qwen4-35b-a3b-fp8-high-throughput.yaml) uses. This was measured on the built-in model on GB200. The Modeling V2 ModelCores end prefill steps at periodic snapshot points in the same way but were not measured.
+
 ### Launch the TensorRT LLM Server
 
 ```shell
@@ -246,7 +248,7 @@ Selects the GDN recurrent-state dtype independently of the attention KV-cache dt
 
 #### `kv_cache_config.mamba_state_config.periodic_snapshot_interval`
 
-Number of tokens between recurrent-state snapshots in the prefix cache. Snapshots at a fixed interval suit a workload whose shared prefixes vary in length; see [Prefix caching](#prefix-caching).
+Number of tokens between recurrent-state snapshots in the prefix cache. Snapshots at a fixed interval suit a workload whose shared prefixes vary in length. The interval also bounds the length of each prefill step, so size it for long prompts; see [Prefix caching](#prefix-caching).
 
 #### `kv_cache_config.mamba_state_config.additional_snapshot_offsets_from_start`, `..._from_end`
 
