@@ -375,7 +375,10 @@ def test_finish_first_delivers_staged_responses_before_launch(monkeypatch):
     assert events[: len(expected)] == expected
 
 
-def test_finish_first_avoids_forward_after_sampling_failure(monkeypatch):
+@pytest.mark.parametrize("fatal", [False, True])
+def test_finish_first_avoids_forward_after_sampling_failure(
+    monkeypatch: pytest.MonkeyPatch, fatal: bool
+) -> None:
     calls = []
     ex = _executor(
         monkeypatch,
@@ -386,31 +389,33 @@ def test_finish_first_avoids_forward_after_sampling_failure(monkeypatch):
     )
     ex._apply_sample_results = Mock(side_effect=RuntimeError("sample failed"))
     ex._error_budget = Mock()
-    ex._error_budget.consume.return_value = False
+    ex._error_budget.consume.return_value = fatal
     ex._handle_errors = Mock()
     ex._revert_unexecuted_alloc = Mock()
     ex._executor_loop_overlap()
     ex._handle_errors.assert_called_once()
+    assert (ex._fatal_error is not None) == fatal
     ex._revert_unexecuted_alloc.assert_called_once()
     assert "forward" not in calls and "send_kv" not in calls
     assert ex.previous_batch is None
 
 
-@pytest.mark.parametrize("cp", [False, True])
-def test_peer_without_previous_batch_does_not_skip_vote(cp):
+@pytest.mark.parametrize("cp, fatal", [(False, False), (True, False), (False, True)])
+def test_finish_first_rejects_inconsistent_rank_state(cp: bool, fatal: bool) -> None:
     group = FakeDistGroup(world_size=2, tp_size=1 if cp else 2, cp_size=2 if cp else 1)
 
     def run(rank):
         ex = object.__new__(PyExecutor)
-        ex.previous_batch = None if rank else _pending(_request(1))
+        ex.previous_batch = None if rank and not fatal else _pending(_request(1))
         ex.dist = group.rank(rank)
         ex._is_warmup = False
-        ex._fatal_error = None
+        ex._fatal_error = RuntimeError("fatal") if rank and fatal else None
         ex.canceled_req_ids = []
-        with pytest.raises(RuntimeError, match="batch ownership"):
+        with pytest.raises(RuntimeError, match="fatal state" if fatal else "batch ownership"):
             ex._can_finish_context_first(_batch(_request(2)), True)
+        return True
 
-    group.run(run)
+    assert group.run(run) == [True, True]
 
 
 def test_early_sample_error_with_peer_prevents_both_sends():
@@ -450,7 +455,12 @@ def test_fatal_closes_admission_before_publishing(monkeypatch):
     assert attempts == [False]
     assert ex.executor_request_queue.get_request_queue_size() == 0
     ex._disagg_coordinator.has_retiring_gen_receives = False
-    ex._has_pending_native_sends = Mock(return_value=False)
+    ex._has_pending_native_sends = Mock(return_value=True)
     ex._has_pending_connector_transfers = Mock(return_value=False)
-    for _ in range(2):
-        assert ex.should_stop_processing
+    assert not ex.should_stop_processing
+    ex._can_queue.return_value = (False, False)
+    ex._revert_unexecuted_alloc = Mock()
+    ex._executor_loop_overlap()
+    ex._disagg_coordinator.pace_idle.assert_called_once()
+    ex._has_pending_native_sends.return_value = False
+    assert ex.should_stop_processing

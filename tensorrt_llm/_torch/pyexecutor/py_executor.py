@@ -11328,8 +11328,8 @@ class PyExecutor:
         """Every rank votes, including peers without a previous batch."""
         prev = self.previous_batch
         eligible = (can_queue and prev is not None and not prev.multistep_prefix
-                    and not self.canceled_req_ids and not self.is_warmup
-                    and self._context_only(current)
+                    and self._fatal_error is None and not self.canceled_req_ids
+                    and not self.is_warmup and self._context_only(current)
                     and self._context_only(prev.scheduled_requests))
         if eligible:
             previous_ids = {
@@ -11341,11 +11341,10 @@ class PyExecutor:
                 for r in current.context_requests)
         votes = self._context_votes(can_queue, prev is not None, eligible,
                                     self._fatal_error is not None)
-        if any(fatal for _, _, _, fatal in votes):
-            raise RuntimeError("Fatal error before context batch completion"
-                               ) from self._fatal_error
-        if len({(ready, pending) for ready, pending, _, _ in votes}) != 1:
-            raise RuntimeError("Context ranks disagree on batch ownership")
+        if len({(ready, pending, fatal)
+                for ready, pending, _, fatal in votes}) != 1:
+            raise RuntimeError(
+                "Context ranks disagree on batch ownership or fatal state")
         return all(ok for _, _, ok, _ in votes)
 
     def _finish_context_first(self, current: ScheduledRequests) -> bool:
@@ -11387,10 +11386,9 @@ class PyExecutor:
         alive = {id(r) for r in self.active_requests if not r.is_finished}
         intact = ok and protected <= alive
         votes = self._context_votes(intact, self._fatal_error is not None)
-        if any(fatal for _, fatal in votes):
-            raise RuntimeError("Fatal error during context batch completion"
-                               ) from self._fatal_error
-        if all(valid for valid, _ in votes):
+        if len({fatal for _, fatal in votes}) != 1:
+            raise RuntimeError("Context ranks disagree on fatal state")
+        if all(valid and not fatal for valid, fatal in votes):
             return True
         surviving = ScheduledRequests()
         for request in current.context_requests:
