@@ -53,6 +53,12 @@ _TP8_PATTERN = (64, 2048, 3, 4, 3, None)
 # token plus this many draft tokens per request in one step.
 _TP8_DRAFT_LEN = 5
 
+# Environment switches that request deterministic attention or full-engine execution.
+_SM107_LOW_LATENCY_DETERMINISM_ENV = (
+    "FORCE_DETERMINISTIC",
+    "FORCE_ATTENTION_KERNEL_DETERMINISTIC",
+)
+
 
 # Dense MLP projections a mixed-precision export may quantize in the layers before
 # the first MoE layer. The tp8 target's dense MLP fast path runs only on bf16
@@ -316,6 +322,15 @@ def route(
         and mtp_eagle_or_none
         and kv_cache_quant_algo == QuantAlgo.FP8
     ):
+        overrides = getattr(llm_args, "env_overrides", None) or {}
+        for name in _SM107_LOW_LATENCY_DETERMINISM_ENV:
+            value = str(overrides[name]) if name in overrides else os.environ.get(name, "0")
+            if value == "1":
+                raise NoTarget(
+                    f"ModelingV2Glm52Nvfp4Sm107LowLatency does not support {name}=1 "
+                    "(its DSA indexer projection and top-k kernels do not implement "
+                    "deterministic mode)"
+                )
         _decline_unmixed_mla_rope(
             "ModelingV2Glm52Nvfp4Sm107LowLatency",
             "its decode kernels (q_b_fp8_rope, mla_kv_half_append and the decode megakernel)",
@@ -464,6 +479,8 @@ def route(
     ):
         served, quantization = _nvfp4_with_bf16_mtp_layer(pretrained_config)
         if served:
+            if model_config.moe_disable_finalize_fusion:
+                raise NoTarget("ModelingV2Glm52Nvfp4Sm103Tp8 requires the fused MoE finalize")
             _decline_unmixed_mla_rope(
                 "ModelingV2Glm52Nvfp4Sm103Tp8", "its rope_kv_append decode kernels"
             )

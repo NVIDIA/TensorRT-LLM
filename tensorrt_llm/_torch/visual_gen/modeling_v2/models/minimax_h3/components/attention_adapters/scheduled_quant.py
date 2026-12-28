@@ -10,6 +10,7 @@ from typing import Any
 import torch
 
 from tensorrt_llm._torch.visual_gen.cuda_graph_runner import resolved_extra_key
+from tensorrt_llm._torch.visual_gen.utils import Modality
 
 from .base import H3AttentionAdapter, H3StepContext, filter_adapter_inputs
 from .scheduled_sparse import H3ScheduledSparseAttention
@@ -79,7 +80,7 @@ class H3ScheduledQuantAttention:
         valid_seq_len: int | None = None,
         discard_padded_queries: bool = False,
         key_padding_mask: torch.Tensor | None = None,
-        token_tags: torch.Tensor | None = None,
+        token_tags: torch.Tensor | Modality | None = None,
         routes: object = None,
         step_context: H3StepContext | None = None,
     ) -> torch.Tensor:

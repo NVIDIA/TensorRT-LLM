@@ -521,9 +521,14 @@ def rocket_update_kt_cache_ctx_kernel(
         k_values = tl.load(k_ptr + k_indices, mask=combined_mask, other=0.0)
 
         k_values = tl.reshape(k_values, (BLOCK_SIZE_DIM, BLOCK_SIZE_KT, kt_page_size))
+        mask_3d = tl.reshape(combined_mask, (BLOCK_SIZE_DIM, BLOCK_SIZE_KT, kt_page_size))
 
-        k_min = tl.min(k_values, axis=-1).to(kt_cache_tensor_ptr.dtype.element_ty)
-        k_max = tl.max(k_values, axis=-1).to(kt_cache_tensor_ptr.dtype.element_ty)
+        k_min = tl.min(tl.where(mask_3d, k_values, float("inf")), axis=-1).to(
+            kt_cache_tensor_ptr.dtype.element_ty
+        )
+        k_max = tl.max(tl.where(mask_3d, k_values, float("-inf")), axis=-1).to(
+            kt_cache_tensor_ptr.dtype.element_ty
+        )
 
         # Calculate cache locations [BLOCK_SIZE_KT]
         block_offsets_in_seq = kt_offsets // tokens_per_block

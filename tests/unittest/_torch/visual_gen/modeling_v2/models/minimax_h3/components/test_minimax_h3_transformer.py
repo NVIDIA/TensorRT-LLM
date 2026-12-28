@@ -71,6 +71,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops import (
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.weights import (
     remap_feed_forward_weights,
 )
+from tensorrt_llm._torch.visual_gen.utils import Modality
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -1594,8 +1595,11 @@ def test_deco_blocks_share_the_token_tags_and_the_padding_mask(monkeypatch) -> N
     with torch.inference_mode():
         model(**inputs)
 
-    masks, tags = zip(*(call for call in calls if call[1] is not None))
+    masks, tags = zip(*(call for call in calls if isinstance(call[1], torch.Tensor)))
     assert len(tags) == len(model.transformer_blocks)
+    # The refiner attends over text alone.
+    refiner_tags = [call[1] for call in calls if not isinstance(call[1], torch.Tensor)]
+    assert refiner_tags == [Modality.TEXT] * len(model.token_refiner.refiner_blocks)
     assert masks[0] is not None and all(mask is masks[0] for mask in masks)
     assert all(tag is tags[0] for tag in tags)
 

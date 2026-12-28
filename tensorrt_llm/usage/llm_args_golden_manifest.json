@@ -599,6 +599,25 @@
       "path": "encoder_max_num_tokens"
     },
     {
+      "capture_policy": "float",
+      "kind": "value",
+      "path": "engram_config.fabric_sharing.discovery_timeout_s"
+    },
+    {
+      "capture_policy": "int|none",
+      "kind": "value",
+      "path": "engram_config.fabric_sharing.num_export_shards"
+    },
+    {
+      "allowed_values": [
+        "gen_export",
+        "ctx_import"
+      ],
+      "capture_policy": "literal|none",
+      "kind": "categorical",
+      "path": "engram_config.fabric_sharing.role"
+    },
+    {
       "capture_policy": "bool",
       "kind": "value",
       "path": "executor_runtime_config.packed_postproc"

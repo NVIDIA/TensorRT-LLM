@@ -285,6 +285,110 @@ def _make_nano_processor(*, sound_config, **overrides):
     return proc
 
 
+def test_nemotron_media_tokenization_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    from collections import UserString
+
+    from tokenizers import Tokenizer, models, pre_tokenizers, processors
+    from transformers import PreTrainedTokenizerFast
+
+    from tensorrt_llm.sampling_params import SamplingParams
+    from tensorrt_llm.tokenizer import TransformersTokenizer
+
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "20")
+    config = _make_processor().config
+
+    def make(tokenizer: object, enabled: bool = True) -> NemotronHMultimodalInputProcessor:
+        with mock.patch.object(transformers.AutoImageProcessor, "from_pretrained"):
+            return NemotronHMultimodalInputProcessor(
+                "/fake", config, tokenizer, enable_tokenization_cache=enabled
+            )
+
+    alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
+    backend = Tokenizer(models.BPE(dict(zip(alphabet, range(len(alphabet)))), []))
+    backend.pre_tokenizer = pre_tokenizers.Sequence(
+        [pre_tokenizers.Split(" ", "isolated"), pre_tokenizers.ByteLevel(add_prefix_space=False)]
+    )
+    backend.post_processor = processors.TemplateProcessing(
+        single="<s> $A", special_tokens=[("<s>", len(alphabet))]
+    )
+    image = "<img><image></img>"
+    markers = ["<img>", "</img>", "<SPECIAL_11>"]
+    raw = PreTrainedTokenizerFast(
+        tokenizer_object=backend, bos_token="<s>", additional_special_tokens=markers + ["<image>"]
+    )
+    original = TransformersTokenizer(raw)
+    assert NemotronHMultimodalInputProcessor.supports_tokenization_cache
+    plain = make(original, False)
+    options = dict(add_special_tokens=False, return_tensors="pt")
+    prompt = f"history<SPECIAL_11>{image}"
+    with mock.patch("tensorrt_llm.inputs.tokenization.logger.warning") as warn:
+        proc = make(original)
+        ids = raw.encode("hello", add_special_tokens=False)
+        assert isinstance(proc.tokenizer, TransformersTokenizer)
+        assert proc.tokenizer.decode_incrementally(ids, stream_interval=1)[0] == raw.decode(ids)
+        assert proc.tokenizer is original and original.tokenizer is raw
+        assert plain.tokenizer is original and plain._media_encoder is None
+        cached = proc._media_encoder
+        assert cached is not None
+        torch.testing.assert_close(cached.encode(image, **options), raw.encode(image, **options))
+        warn.assert_not_called()
+        for _ in range(2):
+            cached.encode(prompt, add_special_tokens=True, return_tensors="pt")
+        warn.assert_called_once()
+        assert "Media token cache declined" in warn.call_args.args[0]
+    for text in (prompt, f"history<SPECIAL_11>edit{image}"):
+        torch.testing.assert_close(cached.encode(text, **options), raw.encode(text, **options))
+    assert (cached._cache.requests, cached._cache.hits) == (2, 1)
+    inputs = {
+        "prompt": "history<SPECIAL_11>" + "text " * 10 + "<image>",
+        "multi_modal_data": {"image": [Image.new("RGB", (64, 64))]},
+    }
+    actual, _ = proc.call_with_text_prompt(inputs, SamplingParams())
+    expected, _ = plain.call_with_text_prompt(inputs, SamplingParams())
+    assert actual == expected
+    assert (cached._cache.requests, cached._cache.hits) == (3, 2)
+    assert set(cached._markers) == set(markers)
+    with mock.patch.object(cached, "_tokenizer") as fallback:
+        assert cached([prompt], **options) is fallback.return_value
+        for args in [("<img>",), ("plain text " * 2,), (UserString(prompt),), (prompt, "pair")]:
+            assert cached.encode(*args, **options) is fallback.encode.return_value
+            fallback.encode.assert_called_with(*args, **options)
+        for override in (
+            {"add_special_tokens": True},
+            {"return_tensors": UserString("pt")},
+            {"return_tensors": "np"},
+            {"max_length": 4},
+        ):
+            kwargs = {**options, **override}
+            assert cached.encode(prompt, **kwargs) is fallback.encode.return_value
+            fallback.encode.assert_called_with(prompt, **kwargs)
+
+    class CustomTokenizer(PreTrainedTokenizerFast):
+        pass
+
+    custom = CustomTokenizer(tokenizer_object=raw.backend_tokenizer)
+    declined = make(custom)
+    assert declined.tokenizer is custom and declined._media_encoder is None
+    for post in (
+        processors.TemplateProcessing(single="$A $A"),
+        processors.BertProcessing(("x", 1), ("y", 2)),
+    ):
+        raw.backend_tokenizer.post_processor = post
+        declined = make(raw)
+        assert declined.tokenizer is raw and declined._media_encoder is None
+    raw.backend_tokenizer.post_processor = processors.ByteLevel()
+    audio = ["<|im_start|>", "<so_start>", "<so_end>"]
+    raw.add_special_tokens({"additional_special_tokens": audio})
+    proc = make(raw)
+    assert proc.tokenizer is raw
+    omni = proc._media_encoder
+    assert omni is not None
+    prompt = "<|im_start|>user<so_start>sound<so_end>"
+    torch.testing.assert_close(omni.encode(prompt, **options), raw.encode(prompt, **options))
+    assert omni._cache.requests == 1
+    assert set(omni._markers) == set(markers + audio)
+
+
 class TestNemotronHMultimodalInputProcessor:
     """Verify token counts produced by NemotronHMultimodalInputProcessor methods."""
 

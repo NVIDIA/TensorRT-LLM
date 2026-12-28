@@ -964,6 +964,7 @@ def test_pyexecutor_shutdown_tail_failure_is_retryable(monkeypatch: pytest.Monke
         },
         {
             "AsyncWorkerMixin": AsyncWorkerMixin,
+            "ResourceManagerType": SimpleNamespace(KV_CACHE_COMPRESSION_MANAGER="kv_compression"),
             "_LIVE_EXECUTORS": weakref.WeakSet(),
             "torch": SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False)),
             "monitor_providers": SimpleNamespace(
@@ -2560,9 +2561,9 @@ def test_post_moe_hook_releases_a_replica_plan_every_chunk():
 
 
 def test_iteration_context_aborts_the_iteration_of_a_failed_forward():
-    source = _TORCH_ROOT / "moe/fused_moe/moe_load_balancer.py"
-    context_cls = _extract_class(source, "MoeLoadBalancerIterContext", None, {})
-    base_cls = _extract_class(source, "BaseMoeLoadBalancer", {"abort_iter"}, {})
+    eplb = _TORCH_ROOT / "moe/core/eplb"
+    context_cls = _extract_class(eplb / "context.py", "MoeLoadBalancerIterContext", None, {})
+    base_cls = _extract_class(eplb / "base.py", "BaseMoeLoadBalancer", {"abort_iter"}, {})
     events = []
 
     class Manager:
@@ -3173,7 +3174,7 @@ def test_ray_worker_partial_init_without_llm_args_still_checks_background():
 
 def test_standard_load_balancer_unsafe_preflight_skips_destructive_cleanup():
     manager_cls = _extract_class(
-        _TORCH_ROOT / "moe/fused_moe/moe_load_balancer.py",
+        _TORCH_ROOT / "moe/core/eplb/standard/manager.py",
         "MoeLoadBalancer",
         {"shutdown"},
         {},
@@ -3201,7 +3202,7 @@ def test_standard_load_balancer_unsafe_preflight_skips_destructive_cleanup():
 
 def test_standard_load_balancer_finalizer_releases_it_as_on_main():
     manager_cls = _extract_class(
-        _TORCH_ROOT / "moe/fused_moe/moe_load_balancer.py",
+        _TORCH_ROOT / "moe/core/eplb/standard/manager.py",
         "MoeLoadBalancer",
         {"__del__"},
         {},
