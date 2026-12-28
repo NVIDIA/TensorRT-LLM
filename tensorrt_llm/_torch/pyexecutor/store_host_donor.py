@@ -3146,7 +3146,7 @@ class StoreHostDonor:
             # event of its own, bounded by the holder timeout in `_acquire`.
             with node_lock(self._node_lock_path, threading.Event()):
                 registry.remove(self._unit_key)
-        except (OSError, RuntimeError, _Stopped) as error:
+        except (OSError, RuntimeError, ValueError, _Stopped) as error:
             logger.warning(f"{LOG_TAG}_AUTO: cannot leave the node registry: {error}")
 
     def _auto_seconds_left(self, now: float) -> Tuple[float, str]:
