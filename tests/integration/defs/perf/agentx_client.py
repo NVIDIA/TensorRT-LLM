@@ -61,6 +61,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 # Pinned agentx-harness build. It installs *as* ``aiperf`` (shadowing any
@@ -182,15 +183,48 @@ def _env_float(name: str, default: float) -> float:
     return float(os.environ.get(name, default))
 
 
+def _pinned_commit(ref: str) -> str:
+    """Return the pinned 40-char hex commit SHA from a git+ ref, or ''."""
+    parts = urllib.parse.urlsplit(ref.strip())
+    if not parts.scheme.startswith("git+") or "@" not in parts.path:
+        return ""
+    rev = parts.path.rsplit("@", 1)[1].strip()
+    if len(rev) == 40 and all(c in "0123456789abcdefABCDEF" for c in rev):
+        return rev.lower()
+    return ""
+
+
+def _validate_aiperf_build(meta: dict, ref: str) -> "tuple[bool, str]":
+    """Verify the imported Weka synthesis and, for VCS installs, the pinned revision."""
+    if not meta.get("has_reference_weka"):
+        return (
+            False,
+            "aiperf does not provide the pinned agentx-harness TurnBlockGeometry Weka "
+            "synthesis (e.g. stock aiperf>=0.14 uses ParentPrefixes)",
+        )
+    direct_url = meta.get("direct_url")
+    vcs = direct_url.get("vcs_info") if isinstance(direct_url, dict) else None
+    if isinstance(vcs, dict):
+        expected_commit = _pinned_commit(ref)
+        installed_commit = (vcs.get("commit_id") or "").lower()
+        if expected_commit and installed_commit != expected_commit:
+            return (
+                False,
+                f"aiperf commit {installed_commit or '<missing>'} != pinned {expected_commit}",
+            )
+    return True, ""
+
+
 def aiperf_is_usable() -> bool:
     """Return whether the ambient interpreter already has a working agentx stack.
 
-    Checks importability, that the ``aiperf`` found is the agentx-harness fork
-    (it alone ships the ``inferencex-agentx-mvp`` scenario), *and* the datasets
-    major version, since a container with aiperf but datasets 3.x fails only
-    later, when loading the corpus. The fork check matters because
-    requirements-dev.txt pins the upstream PyPI ``aiperf``, which imports fine
-    but rejects ``--scenario`` at the start of the run.
+    Checks importability, that ``aiperf`` ships ``inferencex-agentx-mvp``,
+    accepts ``--warmup-requests-per-lane``, and matches the pinned
+    ``agentx-harness`` reference Weka workload (checking the imported
+    ``weka_synth_buf`` module before accepting VCS provenance, and matching any
+    pinned 40-char commit SHA on VCS installs), *and* that ``datasets`` meets
+    the minimum major version, since a container with aiperf but datasets 3.x
+    fails only later when loading the corpus.
 
     The scenario is looked up through ``aiperf.common.scenario.registry``, the
     module path in the pinned ``DEFAULT_AIPERF_REF`` build. The reason for a
@@ -198,7 +232,7 @@ def aiperf_is_usable() -> bool:
     instead of as a reinstall on every run.
     """
     probe = (
-        "import sys\n"
+        "import importlib.metadata, json, sys\n"
         "try:\n"
         "    import aiperf, cyclopts, datasets, transformers, pydantic, msgspec, orjson\n"
         "except ImportError as e:\n"
@@ -214,11 +248,35 @@ def aiperf_is_usable() -> bool:
         f"    sys.exit(f'aiperf does not provide the {AGENTX_SCENARIO} scenario: {{e}}')\n"
         f"if int(datasets.__version__.split('.')[0]) < {MIN_DATASETS_MAJOR}:\n"
         f"    sys.exit(f'datasets {{datasets.__version__}} < {MIN_DATASETS_MAJOR}')\n"
+        "try:\n"
+        "    from aiperf.cli import app\n"
+        "    app.parse_args(\n"
+        f"        ['profile', '--scenario', {AGENTX_SCENARIO!r}, '-m', 'probe-model',\n"
+        "         '--warmup-requests-per-lane', '1'],\n"
+        "        exit_on_error=False,\n"
+        "        print_error=False,\n"
+        "    )\n"
+        "except Exception as e:\n"
+        "    sys.exit(f'aiperf CLI does not support the AgentX warmup command: {e}')\n"
+        "try:\n"
+        "    import aiperf.dataset.loader.weka_synth_buf as _wsb\n"
+        "except ImportError as e:\n"
+        "    sys.exit(f'aiperf is missing aiperf.dataset.loader.weka_synth_buf: {e}')\n"
+        "try:\n"
+        "    direct_url = importlib.metadata.distribution('aiperf').read_text('direct_url.json')\n"
+        "except importlib.metadata.PackageNotFoundError:\n"
+        "    direct_url = None\n"
+        "print(json.dumps({\n"
+        "    'direct_url': json.loads(direct_url) if direct_url else None,\n"
+        "    'has_reference_weka': (\n"
+        "        hasattr(_wsb, 'TurnBlockGeometry') and not hasattr(_wsb, 'ParentPrefixes')\n"
+        "    ),\n"
+        "}))\n"
     )
     try:
         result = subprocess.run(
             [sys.executable, "-c", probe],
-            stdout=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             timeout=120,
@@ -229,7 +287,20 @@ def aiperf_is_usable() -> bool:
     if result.returncode != 0:
         lines = result.stderr.strip().splitlines()
         _log(f"aiperf stack not usable: {lines[-1] if lines else f'exit {result.returncode}'}")
-    return result.returncode == 0
+        return False
+    out_lines = (result.stdout or "").strip().splitlines()
+    try:
+        meta = json.loads(out_lines[-1]) if out_lines else None
+    except ValueError:
+        meta = None
+    if not isinstance(meta, dict):
+        _log("aiperf stack not usable: import probe returned no build metadata")
+        return False
+    ref = os.environ.get("AGENTX_AIPERF_REF", DEFAULT_AIPERF_REF)
+    ok, reason = _validate_aiperf_build(meta, ref)
+    if not ok:
+        _log(f"aiperf stack not usable: {reason}")
+    return ok
 
 
 def _http_error_text(error: urllib.error.HTTPError) -> str:
