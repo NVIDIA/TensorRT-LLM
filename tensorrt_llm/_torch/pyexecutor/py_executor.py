@@ -140,7 +140,7 @@ from .dwdp import DwdpManager
 from .engine.model_setup import DYNAMO_RECOMPILE_LIMIT
 from .engine.multimodal import (_validate_multimodal_input,
                                 validate_mrope_positions)
-from .error_classification import ErrorBudget, classify_error
+from .error_classification import ErrorBudget
 from .executor_request_queue import (PREFIX_LOAD_COMPLETION_REQUEST_ID,
                                      ExecutorRequestQueue,
                                      RequestAdmissionState, RequestQueueItem)
@@ -9478,9 +9478,9 @@ class PyExecutor:
         try:
             self._apply_sample_results(state, resources)
         except Exception as exc:
+            traceback.print_exc()
             error = str(exc) or "Sampling failed"
-            if classify_error(error) == "immediate_fatal":
-                raise
+            logger.error(f"Encountered an error in sampling: {error}")
             fatal = self._error_budget.consume(error)
         votes = self._context_votes(error is None, fatal)
         if all(ok for ok, _ in votes):

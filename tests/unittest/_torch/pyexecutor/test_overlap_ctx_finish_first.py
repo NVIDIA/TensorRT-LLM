@@ -30,6 +30,7 @@ import pytest
 import torch
 from _torch.disaggregation.fake_dist import FakeDistGroup
 
+from tensorrt_llm._torch.pyexecutor.error_classification import ErrorBudget
 from tensorrt_llm._torch.pyexecutor.py_executor import BatchState, PyExecutor
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import ScheduledRequests
 from tensorrt_llm.mapping import Mapping
@@ -418,22 +419,40 @@ def test_finish_first_rejects_inconsistent_rank_state(cp: bool, fatal: bool) -> 
     assert group.run(run) == [True, True]
 
 
-def test_early_sample_error_with_peer_prevents_both_sends():
+@pytest.mark.parametrize(
+    "error, fatal",
+    [("sampling failed", False), ("CUDA error: an illegal memory access was encountered", True)],
+)
+def test_early_sample_error_with_peer_prevents_both_sends(error: str, fatal: bool) -> None:
     group = FakeDistGroup(world_size=2, tp_size=2)
 
-    def run(rank):
+    def run(rank: int) -> bool:
         ex = object.__new__(PyExecutor)
         ex.dist = group.rank(rank)
-        ex._apply_sample_results = Mock(
-            side_effect=RuntimeError("sampling failed") if rank else None
-        )
-        ex._error_budget = Mock()
-        ex._error_budget.consume.return_value = False
+        ex._fatal_error = None
+        ex._apply_sample_results = Mock(side_effect=RuntimeError(error) if rank else None)
+        ex._error_budget = Mock(wraps=ErrorBudget())
         ex._handle_errors = Mock()
         ok = ex._apply_context_sample(_pending(_request(1)).sample_state)
-        return ok, ex._handle_errors.call_count, ex._error_budget.consume.call_count
+        message = error if rank else "Sampling failed on another context rank"
+        ex._handle_errors.assert_called_once_with(message, charge_budget=False)
+        assert ex._error_budget.consume.call_count == rank
+        assert (ex._fatal_error is not None) == fatal
+        return ok
 
-    assert group.run(run) == [(False, 1, 0), (False, 1, 1)]
+    assert group.run(run) == [False, False]
+
+
+def test_context_sampler_wait_failure_stops_before_update() -> None:
+    ex = object.__new__(PyExecutor)
+    ex._apply_sample_results = Mock()
+    ex._context_votes = Mock()
+    state = Mock()
+    state.sampler_event.synchronize.side_effect = RuntimeError("wait failed")
+    with pytest.raises(RuntimeError, match="wait failed"):
+        ex._apply_context_sample(state)
+    ex._apply_sample_results.assert_not_called()
+    ex._context_votes.assert_not_called()
 
 
 def test_fatal_closes_admission_before_publishing(monkeypatch):
