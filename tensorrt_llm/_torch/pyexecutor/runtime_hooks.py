@@ -458,6 +458,10 @@ class RuntimeHooks:
     # remainder, and a request ordered as short whose first preparation shows a long remainder is
     # retried after the rest of the iteration. Without demotion it does nothing.
     exact_context_demotion: bool = False
+    # Optional `(max_effective_tokens, kv_ref_tokens)` quadratic context chunking budget.
+    # For a disaggregated worker, the V2 scheduler limits chunk `U` at position `C` by
+    # `U * (1 + (C + 0.5 * U) / kv_ref_tokens) <= max_effective_tokens`. None disables it.
+    context_kv_cost_budget: Optional[tuple[float, float]] = None
     # Replaces the attention-DP KV-balanced admission's window and planner
     # (attention_dp_config.enable_kv_balanced_admission); None keeps the engine's.
     kv_balanced_admission_planner: Optional[KvBalancedAdmissionPlanner] = None
