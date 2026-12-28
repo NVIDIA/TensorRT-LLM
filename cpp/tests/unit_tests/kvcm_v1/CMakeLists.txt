@@ -13,93 +13,34 @@
 # License for the specific language governing permissions and limitations under
 # the License.
 
-add_tllm_gtest(
-  blockKeyTest
-  OWNER
-  batch-manager
-  SOURCES
-  blockKeyTest.cpp
-  LINK_LIBRARIES
-  tllm::kv_cache_legacy
-  LABELS
-  "unit;batch-manager;host")
+add_batch_manager_subset(capacitySchedulerTest "-${capacity_pre_merge}" gpu)
+add_batch_manager_subset(evictionPolicyTest "${eviction_post_merge}" host)
+add_batch_manager_subset(microBatchSchedulerTest "${micro_batch_post_merge}"
+                         gpu)
 
-add_tllm_gtest(
-  radixBlockTreeTest
-  OWNER
-  batch-manager
-  SOURCES
-  radixBlockTreeTest.cpp
-  LINK_LIBRARIES
-  tllm::kv_cache_legacy
-  LABELS
-  "unit;batch-manager;host")
+function(add_kvcm_v1_test target hardware)
+  add_tllm_gtest(
+    ${target}
+    OWNER
+    batch-manager
+    SOURCES
+    ../batch_manager/${target}.cpp
+    LINK_LIBRARIES
+    tllm::kv_cache_legacy
+    LABELS
+    "unit;batch-manager;${hardware}"
+    ${ARGN})
+endfunction()
 
-add_tllm_gtest(
-  cacheTransBufferTest
-  OWNER
-  batch-manager
-  SOURCES
-  cacheTransBufferTest.cpp
-  LINK_LIBRARIES
-  tllm::kv_cache_legacy
-  LABELS
-  "unit;batch-manager;gpu")
-
-add_tllm_gtest(
-  bufferIndexHolderTest
-  OWNER
-  batch-manager
-  SOURCES
-  bufferIndexHolderTest.cpp
-  LINK_LIBRARIES
-  tllm::kv_cache_legacy
-  LABELS
-  "unit;batch-manager;gpu")
-
-add_tllm_gtest(
-  capacitySchedulerTest
-  OWNER
-  batch-manager
-  SOURCES
-  capacitySchedulerTest.cpp
-  LINK_LIBRARIES
-  tllm::batch_scheduler
-  LABELS
-  "unit;batch-manager;gpu")
-
-add_tllm_gtest(
-  combinedSchedulerTest
-  OWNER
-  batch-manager
-  SOURCES
-  combinedSchedulerTest.cpp
-  LINK_LIBRARIES
-  tllm::batch_scheduler
-  LABELS
-  "unit;batch-manager;gpu")
-
-add_tllm_gtest(
-  evictionPolicyTest
-  OWNER
-  batch-manager
-  SOURCES
-  evictionPolicyTest.cpp
-  LINK_LIBRARIES
-  tllm::kv_cache_legacy
-  LABELS
-  "unit;batch-manager;host")
-
-add_tllm_gtest(
-  kvCacheManagerTest
-  OWNER
-  batch-manager
-  SOURCES
-  kvCacheManagerTest.cpp
-  LINK_LIBRARIES
-  tllm::kv_cache_legacy
-  LABELS
-  "unit;batch-manager;gpu")
+add_kvcm_v1_test(blockKeyTest host)
+add_kvcm_v1_test(radixBlockTreeTest host)
+add_kvcm_v1_test(cacheTransBufferTest gpu)
+add_kvcm_v1_test(bufferIndexHolderTest gpu)
+add_kvcm_v1_test(kvCacheManagerTest gpu)
+add_kvcm_v1_test(kvCacheManagerFabricMemoryTest gpu TEST_FILTER
+                 "-${fabric_required}")
+add_kvcm_v1_test(kvCacheUtilsTest gpu)
+add_kvcm_v1_test(truncateBlocksTest gpu)
 
 # GDS partial-copy cases load the NIXL wrapper at runtime.
 if(TARGET tensorrt_llm_nixl_wrapper)
@@ -109,36 +50,3 @@ if(TARGET tensorrt_llm_nixl_wrapper)
     APPEND
     PROPERTY BUILD_RPATH "$<TARGET_FILE_DIR:tensorrt_llm_nixl_wrapper>")
 endif()
-
-add_tllm_gtest(
-  kvCacheManagerFabricFallbackTest
-  OWNER
-  batch-manager
-  SOURCES
-  kvCacheManagerFabricFallbackTest.cpp
-  LINK_LIBRARIES
-  tllm::kv_cache_legacy
-  LABELS
-  "unit;batch-manager;gpu")
-
-add_tllm_gtest(
-  kvCacheUtilsTest
-  OWNER
-  batch-manager
-  SOURCES
-  kvCacheUtilsTest.cpp
-  LINK_LIBRARIES
-  tllm::kv_cache_legacy
-  LABELS
-  "unit;batch-manager;gpu")
-
-add_tllm_gtest(
-  truncateBlocksTest
-  OWNER
-  batch-manager
-  SOURCES
-  truncateBlocksTest.cpp
-  LINK_LIBRARIES
-  tllm::kv_cache_legacy
-  LABELS
-  "unit;batch-manager;gpu")

@@ -262,12 +262,10 @@
 /cpp/tensorrt_llm/batch_manager/kvCache* @NVIDIA/trt-llm-kv-cache-manager-devs
 /cpp/tensorrt_llm/batch_manager/kv_cache_manager_v2 @NVIDIA/trt-llm-kv-cache-manager-devs
 /cpp/tensorrt_llm/nanobind/batch_manager/kvCacheManager* @NVIDIA/trt-llm-kv-cache-manager-devs
+/cpp/tests/unit_tests/batch_manager/blockKey* @NVIDIA/trt-llm-kv-cache-manager-devs
+/cpp/tests/unit_tests/batch_manager/evictionPolicy* @NVIDIA/trt-llm-kv-cache-manager-devs
 /cpp/tests/unit_tests/batch_manager/kvCache* @NVIDIA/trt-llm-kv-cache-manager-devs
-/cpp/tests/unit_tests/kvcm_v1/blockKey* @NVIDIA/trt-llm-kv-cache-manager-devs
-/cpp/tests/unit_tests/kvcm_v1/evictionPolicy* @NVIDIA/trt-llm-kv-cache-manager-devs
-/cpp/tests/unit_tests/kvcm_v1/kvCache* @NVIDIA/trt-llm-kv-cache-manager-devs
-/cpp/tests/unit_tests/kvcm_v1/radixBlockTree* @NVIDIA/trt-llm-kv-cache-manager-devs
-/cpp/tests/unit_tests/kvcm_v1_fabric/kvCache* @NVIDIA/trt-llm-kv-cache-manager-devs
+/cpp/tests/unit_tests/batch_manager/radixBlockTree* @NVIDIA/trt-llm-kv-cache-manager-devs
 /tensorrt_llm/_torch/kv_cache_compression @NVIDIA/trt-llm-kv-cache-manager-devs
 /tensorrt_llm/_torch/pyexecutor/kv_cache @NVIDIA/trt-llm-kv-cache-manager-devs
 /tensorrt_llm/_torch/pyexecutor/resource_manager.py @NVIDIA/trt-llm-kv-cache-manager-devs

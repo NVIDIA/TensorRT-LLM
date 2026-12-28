@@ -32,11 +32,13 @@ add_tllm_gtest(
   "unit;batch-manager;host")
 
 add_tllm_gtest(
-  schedulerRequestTest
+  capacitySchedulerTest
   OWNER
   batch-manager
   SOURCES
-  schedulerRequestTest.cpp
+  capacitySchedulerTest.cpp
+  TEST_FILTER
+  "${capacity_pre_merge}"
   LINK_LIBRARIES
   tllm::batch_scheduler
   LABELS
@@ -65,13 +67,15 @@ add_tllm_gtest(
   "unit;batch-manager;host")
 
 add_tllm_gtest(
-  kvCacheRetentionConfigTest
+  evictionPolicyTest
   OWNER
   batch-manager
   SOURCES
-  kvCacheRetentionConfigTest.cpp
+  evictionPolicyTest.cpp
+  TEST_FILTER
+  "-${eviction_post_merge}"
   LINK_LIBRARIES
-  tllm::executor_types
+  tllm::kv_cache_legacy
   LABELS
   "unit;batch-manager;host")
 
@@ -332,6 +336,8 @@ add_tllm_gtest(
   batch-manager
   SOURCES
   microBatchSchedulerTest.cpp
+  TEST_FILTER
+  "-${micro_batch_post_merge}"
   LINK_LIBRARIES
   tllm::batch_scheduler
   LABELS

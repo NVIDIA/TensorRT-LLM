@@ -13,13 +13,5 @@
 # License for the specific language governing permissions and limitations under
 # the License.
 
-add_tllm_gtest(
-  kvCacheManagerFabricMemoryTest
-  OWNER
-  batch-manager
-  SOURCES
-  kvCacheManagerFabricMemoryTest.cpp
-  LINK_LIBRARIES
-  tllm::kv_cache_legacy
-  LABELS
-  "unit;batch-manager;gpu")
+add_batch_manager_subset(kvCacheManagerFabricMemoryTest "${fabric_required}"
+                         gpu)

@@ -28,7 +28,7 @@ while the engine's ``KVCacheManager`` ran at 64, producing a frozen
 
 This test pins the propagation in source so a future refactor cannot quietly
 drop it again. The end-to-end behavior is covered separately by C++ tests
-under cpp/tests/unit_tests/kvcm_v1/kvCacheManagerTest.cpp.
+under cpp/tests/unit_tests/batch_manager/kvCacheManagerTest.cpp.
 """
 
 import inspect

@@ -248,6 +248,7 @@ l0_h100:
       backend: pytorch
       orchestrator: mpi
   tests:
+  - unittest/_torch/attention/test_attention_backends.py::test_attention_backend -m post_merge -k "phi3_mha_hd96 and v1"
   - unittest/_torch/attention/test_attention_mla.py::test_attention_mla -m post_merge -k "v1_kv_cache"
   # Start UCX in a separate process from NIXL.
   - unittest/others/test_kv_cache_transceiver.py -k "test_kv_cache_transceiver_single_process and NIXL and mha and ctx_fp16_gen_fp16"

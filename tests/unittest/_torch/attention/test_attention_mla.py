@@ -552,9 +552,11 @@ _MLA_PRE_MERGE = [
     (torch.bfloat16, 2, 4, 1),
     (torch.bfloat16, 1, 1, 4),
     (torch.bfloat16, 1, 4, 2),
+    (torch.bfloat16, 2, 1, 3),
     (torch.bfloat16, 1, 1, 5),
     (torch.float8_e4m3fn, 1, 1, 0),
     (torch.float8_e4m3fn, 2, 4, 3),
+    (torch.float8_e4m3fn, 1, 4, 1),
     (torch.float8_e4m3fn, 2, 1, 5),
 ]
 
