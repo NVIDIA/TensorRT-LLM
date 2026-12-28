@@ -163,12 +163,16 @@ def _minimum_or_pinned_version(requirement: Requirement) -> Version:
 
 
 def test_transformers_version_floor() -> None:
+    minimum = Version("5.25.0")
     for manifest in ("requirements.txt", "triton_backend/requirements.txt"):
         transformers_req = _requirement("transformers", manifest)
         assert transformers_req.marker is None
-        assert _minimum_or_pinned_version(transformers_req) >= Version("5.15.1")
-        assert Version("5.5.4") not in transformers_req.specifier
-        assert Version("5.15.0") not in transformers_req.specifier
+        assert _minimum_or_pinned_version(transformers_req) >= minimum
+
+        lockfile = REPO_ROOT / "security_scanning" / Path(manifest).parent / "poetry.lock"
+        packages = tomllib.loads(lockfile.read_text())["package"]
+        versions = [Version(pkg["version"]) for pkg in packages if pkg["name"] == "transformers"]
+        assert versions and min(versions) >= minimum, f"Check the Transformers pin in {lockfile}"
 
 
 def test_abseil_cpp_fetch_content_floor() -> None:

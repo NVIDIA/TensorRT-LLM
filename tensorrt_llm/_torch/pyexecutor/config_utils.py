@@ -948,7 +948,7 @@ _CONFIG_REGISTRY: dict[str, type[transformers.PretrainedConfig]] = LazyConfigDic
     cosmos3_edge_vision="Cosmos3EdgeVisionConfig",
     cosmos3_edge_projector="Cosmos3EdgeProjectorConfig",
     deepseek_v32="DeepseekV3Config",
-    # Native 5.15.1 class folds compress_ratios/num_hash_layers and lacks kv_lora_rank.
+    # The local config preserves compress_ratios, n_hash_layers, and kv_lora_rank.
     deepseek_v4="DeepseekV4Config",
     kimi_k2="DeepseekV3Config",
     glm_moe_dsa="DeepseekV3Config",

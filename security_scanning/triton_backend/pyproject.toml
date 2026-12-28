@@ -10,7 +10,7 @@ dependencies = [
     "regex (>=2026.12.31,<2027.0.0)",
     "fire (>=0.7.1,<0.8.0)",
     "tritonclient[all] (>=2.76.0,<3.0.0)",
-    "transformers (==5.5.4)",
+    "transformers (==5.25.0)",
     "pandas (>=3.1.2,<4.0.0)",
     "tabulate (>=0.10.0,<0.11.0)",
     "flash-attn (>=2.8.3.post2,<3.0.0)",

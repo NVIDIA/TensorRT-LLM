@@ -229,6 +229,15 @@ def local_hub_server(tokenizer_json_dir: Path, monkeypatch):
     }
 
     class _HubHandler(BaseHTTPRequestHandler):
+        def _send_json(self, value: object, send_body: bool) -> None:
+            body = json.dumps(value).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if send_body:
+                self.wfile.write(body)
+
         def _serve(self, send_body: bool) -> None:
             requests_log.append((self.command, self.path))
             redirect_prefix = f"/{redirect_repo_id}/resolve/"
@@ -241,7 +250,12 @@ def local_hub_server(tokenizer_json_dir: Path, monkeypatch):
                 return
             active_files = server_state["files"]
             active_sha = server_state["commit_sha"]
-            if self.path.startswith(f"/api/models/{repo_id}/"):
+            # The Hub resolves a branch to a commit before looking up cached files.
+            model_api = f"/api/models/{repo_id}"
+            if self.path.partition("?")[0] in (model_api, f"{model_api}/revision/main"):
+                self._send_json({"id": repo_id, "sha": active_sha}, send_body)
+                return
+            if self.path.startswith(f"{model_api}/"):
                 entries = (
                     []
                     if "additional_chat_templates" in self.path
@@ -255,15 +269,11 @@ def local_hub_server(tokenizer_json_dir: Path, monkeypatch):
                         for name, data in active_files.items()
                     ]
                 )
-                body = json.dumps(entries).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                if send_body:
-                    self.wfile.write(body)
+                self._send_json(entries, send_body)
                 return
-            prefix = f"/{repo_id}/resolve/main/"
+            prefix = f"/{repo_id}/resolve/{active_sha}/"
+            if not self.path.startswith(prefix):
+                prefix = f"/{repo_id}/resolve/main/"
             if server_state["gated"] and self.path.startswith(f"/{repo_id}/resolve/"):
                 self.send_response(403)
                 self.send_header("X-Error-Code", "GatedRepo")

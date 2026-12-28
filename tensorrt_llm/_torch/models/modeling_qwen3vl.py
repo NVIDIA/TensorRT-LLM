@@ -435,13 +435,7 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
         if input_ids is not None:
             processor_kwargs["input_ids"] = [input_ids]
         else:
-            # Transformers 5.15.1 Qwen3VLProcessor emits per-frame vision markers
-            # around `<|video_pad|>`; strip outer framing to avoid duplicates.
-            processor_text = text
-            if videos and isinstance(text, str):
-                framed_video = f"{self._VISION_START}{self._VIDEO_PAD}{self._VISION_END}"
-                processor_text = processor_text.replace(framed_video, self._VIDEO_PAD, len(videos))
-            processor_kwargs["text"] = [processor_text]
+            processor_kwargs["text"] = [text]
         if normalization:
             processor_kwargs.update(do_rescale=False, do_normalize=False)
         processed = processor(**processor_kwargs)

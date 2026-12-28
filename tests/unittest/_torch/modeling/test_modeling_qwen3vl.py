@@ -2584,13 +2584,8 @@ def test_qwen_mixed_media_rescale(model, image_kind, video_kind):
     actual = processor._preprocess(
         prompt, {"image": [image], "video": [VideoData(video, metadata)]}, options
     )
-    expected_prompt = (
-        prompt.replace("<|vision_start|><|video_pad|><|vision_end|>", "<|video_pad|>")
-        if model == "qwen3"
-        else prompt
-    )
     expected = processor.processor(
-        text=[expected_prompt],
+        text=[prompt],
         images=[image],
         videos=[video],
         padding=True,

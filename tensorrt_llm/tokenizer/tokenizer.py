@@ -312,7 +312,7 @@ def _has_hf_tokenizer_files(pretrained_model_dir: str,
         return (os.path.isfile(os.path.join(base, "config.json"))
                 and os.path.isfile(os.path.join(base, "tokenizer.json")))
 
-    import httpx
+    import httpx2
     from huggingface_hub import (_CACHED_NO_EXIST, hf_hub_download,
                                  try_to_load_from_cache)
     from huggingface_hub.errors import (EntryNotFoundError, HFValidationError,
@@ -339,7 +339,7 @@ def _has_hf_tokenizer_files(pretrained_model_dir: str,
             return True
         except (RemoteEntryNotFoundError, HFValidationError):
             return False
-        except (LocalEntryNotFoundError, EntryNotFoundError, httpx.HTTPError,
+        except (LocalEntryNotFoundError, EntryNotFoundError, httpx2.HTTPError,
                 OSError, ValueError):
             pass
 

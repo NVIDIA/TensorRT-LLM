@@ -112,8 +112,6 @@ def _register_custom_configs_with_transformers() -> None:
         "glm5_next_text": Glm5NextTextConfig,
         "glm5_next_vision": Glm5NextVisionConfig,
         "gemma4_assistant": Gemma4AssistantConfig,
-        # Inkling 2 composite config and its sub-configs. The checkpoint ships no
-        # auto_map, so AutoConfig cannot resolve model_type "inkling2" on its own.
         "inkling2": Inkling2Config,
         "inkling2_text": Inkling2TextConfig,
         "inkling2_vision": Inkling2VisionConfig,
@@ -161,6 +159,10 @@ def _register_custom_configs_with_transformers() -> None:
         "cosmos3_edge_text",
         "cosmos3_edge_vision",
         "exaone4_5",
+        # Inkling 2 derives the KV cache layout from local_layer_ids.
+        "inkling2",
+        "inkling2_text",
+        "inkling2_vision",
     }
     for model_type, config_class in custom_configs.items():
         if model_type in extra_content:

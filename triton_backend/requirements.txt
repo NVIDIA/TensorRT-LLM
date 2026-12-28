@@ -1,7 +1,7 @@
 regex
 fire
 tritonclient[all]
-transformers==5.15.1
+transformers==5.25.0
 pandas
 tabulate
 flash_attn
