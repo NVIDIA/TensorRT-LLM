@@ -256,6 +256,7 @@ def test_update_resources_leaves_history_untouched_under_helix() -> None:
     assert resizes == [(100, 54)]
 
 
+@pytest.mark.cpu_only
 def test_helix_quota_fallback_sets_rank_local_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fraction sizing must set max_gpu_total_bytes (rank-local byte cap),
     not max_tokens, which the manager inflates by 1/max_util_for_resume."""
@@ -264,12 +265,12 @@ def test_helix_quota_fallback_sets_rank_local_bytes(monkeypatch: pytest.MonkeyPa
     from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
     from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 
-    def creator(max_gpu_total_bytes, max_tokens, *, is_disagg=False, fraction=0.5):
+    def creator(max_gpu_total_bytes, max_tokens, *, is_disagg=False, fraction=0.5, margin=0):
         return SimpleNamespace(
             _is_disagg=is_disagg,
             _mapping=SimpleNamespace(cp_size=4, world_size=1),
             _model_engine=SimpleNamespace(
-                model=SimpleNamespace(runtime_hooks=RuntimeHooks(torch_mem_safety_margin=0))
+                model=SimpleNamespace(runtime_hooks=RuntimeHooks(torch_mem_safety_margin=margin))
             ),
             _kv_cache_config=SimpleNamespace(
                 max_gpu_total_bytes=max_gpu_total_bytes,
@@ -302,6 +303,16 @@ def test_helix_quota_fallback_sets_rank_local_bytes(monkeypatch: pytest.MonkeyPa
     c = creator(0, None, is_disagg=True, fraction=0.9)
     KvCacheCreator._configure_helix_kv_cache_capacity(c)
     assert c._kv_cache_config.max_gpu_total_bytes == 900_000
+    # Nonzero driver safety margin: automatic fraction sizing reserves min(margin, 1 GiB)
+    # before applying fraction, while an explicit byte quota stays unchanged.
+    gib = 1 << 30
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (11 * gib, 80 * gib))
+    c = creator(0, None, is_disagg=True, fraction=0.9, margin=None)
+    KvCacheCreator._configure_helix_kv_cache_capacity(c)
+    assert c._kv_cache_config.max_gpu_total_bytes == int((11 * gib - gib) * 0.9)
+    c = creator(4 * gib, None, is_disagg=True, fraction=0.9, margin=None)
+    KvCacheCreator._configure_helix_kv_cache_capacity(c)
+    assert c._kv_cache_config.max_gpu_total_bytes == 4 * gib
     # Degenerate free memory: actionable error instead of a deep assert.
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (0, 2_000_000))
     with pytest.raises(ValueError, match="free memory"):
