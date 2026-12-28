@@ -443,7 +443,11 @@ def _check_owned(path: Path, info: os.stat_result | None = None) -> os.stat_resu
 
 
 def check_store(store: Path) -> None:
-    """Raise unless ``store`` is a directory that no other user can write to or replace."""
+    """Raise unless ``store`` is a directory of this user or root that not all users can write to.
+
+    Its group can write to it, as to a project directory. Loads and stores refuse each directory
+    and file below it that another user owns or that others can write to (:func:`_check_owned`).
+    """
     info = os.stat(store)
     if not stat.S_ISDIR(info.st_mode):
         raise StoreError(f"{store} is not a directory")
@@ -1006,7 +1010,7 @@ def _remove_empty_dirs(base: Path, files: dict[str, list]) -> None:
 
 
 def load_pool(store: Path, dest: Path, timeout: float, reserve_bytes: int) -> tuple[str, dict]:
-    """Copy every unit of the pool's types for this node to ``dest``.
+    """Copy every unit of the pool's types for this node to ``dest``, making its missing parents.
 
     A unit that cannot be copied whole is left out, as are the units still to copy when the
     timeout passes; the load is cold when it copies none. After a load that copied ninja builds,
@@ -1029,6 +1033,7 @@ def load_pool(store: Path, dest: Path, timeout: float, reserve_bytes: int) -> tu
     deadline = start + timeout
     summary = {"units": 0, "files": 0, "bytes": 0}
     try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
         _remove_cache_dir(dest)
     except (OSError, StoreError) as error:
         log(f"using no caches: {error}")
@@ -2217,7 +2222,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         sub.add_argument(
             "--dir",
             type=Path,
-            default=os.environ.get(KERNEL_CACHE_DIR_ENV) or None,
+            default=os.path.expanduser(os.environ.get(KERNEL_CACHE_DIR_ENV, "")) or None,
             help=f"Kernel cache directory; ${KERNEL_CACHE_DIR_ENV} by default.",
         )
 

@@ -468,7 +468,10 @@ process that uses the directory has exited, since a process that still runs can
 leave a file half written.
 `prune` removes the units that no job added or read
 in the last 10 days (`--keep-days`), for every GPU and library version, at most
-once an hour. It also removes the units whose files are missing, which a later
+once an hour. `store` finds the reads by the access times of the files in
+`--dir`. Where reads do not change them, as with `noatime`, `prune` removes each
+unit 10 days after a job added it.
+It also removes the units whose files are missing, which a later
 `store` can add again, and quarantined records after 10 days. Nothing else
 removes units, so run `prune` after `store`,
 for example at the end of each job that stores. Jobs can load, store and prune at
@@ -484,7 +487,10 @@ the `RECORD` of each installed wheel lists, as two builds of one version can
 differ. `quarantine --name <run>` keeps later loads from using the units that the
 jobs of a run added, for any GPU and version, for instance after a failure that
 they may have caused. Give every job the same `--dir`, since some caches record absolute
-paths. The pool contains executable GPU code: `load` refuses files that another
+paths. Put it in a file system that is private to the job, such as the `/tmp` of
+a container for each job. `load` replaces a directory that an earlier `load`
+made, also while another job on the host uses it.
+The pool contains executable GPU code: `load` refuses files that another
 user owns or can write to, and only trusted users may write to the store.
 `python3 -I <path of tensorrt_llm/kernel_cache.py>` runs the same commands
 without importing TensorRT-LLM.
