@@ -892,10 +892,10 @@ index 859734e2..91407441 100644
  
      std::unordered_map<std::pair<uint64_t, uint64_t>, OpenedShmEntry, PairHash>
 diff --git a/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp b/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp
-index 1804f9a4..9e105640 100644
+index 1804f9a4..086495bb 100644
 --- a/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp
 +++ b/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp
-@@ -1319,116 +1319,154 @@ int NvlinkTransport::unregisterLocalMemory(void *addr, bool update_metadata) {
+@@ -1319,116 +1319,151 @@ int NvlinkTransport::unregisterLocalMemory(void *addr, bool update_metadata) {
  int NvlinkTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
                                                   uint64_t length,
                                                   uint64_t target_id) {
@@ -941,25 +941,18 @@ index 1804f9a4..9e105640 100644
 +    }
 +    const auto &entry = *region;
 +    // A mapping opened for an earlier registration at the same address maps
-+    // that registration's memory. Refuse a request against another one
-+    // (another handle or length) rather than read or write the old memory.
++    // that registration's memory. When the segment now registers another
++    // handle or length there, the new registration is mapped in its place.
++    // The old mapping is left open: a transfer issued before may still use it.
 +    auto stale_mapping = [&](const OpenedShmEntry &opened) {
-+        if (opened.length == entry.length && opened.shm_name == entry.shm_name)
-+            return false;
-+        LOG(ERROR) << "NVLink mapping of segment " << target_id << " at "
-+                   << (void *)entry.addr << " was opened for another "
-+                   << "registration (" << opened.length << " bytes); the "
-+                   << "segment now registers " << entry.length
-+                   << " bytes there";
-+        return true;
++        return opened.length != entry.length ||
++               opened.shm_name != entry.shm_name;
 +    };
 +    remap_lock_.lockShared();
 +    if (auto it = remap_entries_.find(std::make_pair(target_id, entry.addr));
-+        it != remap_entries_.end()) {
-+        const bool stale = stale_mapping(it->second);
++        it != remap_entries_.end() && !stale_mapping(it->second)) {
 +        void *shm_addr = it->second.shm_addr;
 +        remap_lock_.unlockShared();
-+        if (stale) return ERR_INVALID_ARGUMENT;
 +        dest_addr = dest_addr - entry.addr + ((uint64_t)shm_addr);
 +        return 0;
 +    }
@@ -967,7 +960,11 @@ index 1804f9a4..9e105640 100644
 +    RWSpinlock::WriteGuard lock_guard(remap_lock_);
 +    if (auto it = remap_entries_.find(std::make_pair(target_id, entry.addr));
 +        it != remap_entries_.end() && stale_mapping(it->second)) {
-+        return ERR_INVALID_ARGUMENT;
++        LOG(WARNING) << "NVLink segment " << target_id << " re-registered "
++                     << (void *)entry.addr << " (" << it->second.length
++                     << " -> " << entry.length
++                     << " bytes); mapping the new registration";
++        remap_entries_.erase(it);
 +    }
 +    if (!remap_entries_.count(std::make_pair(target_id, entry.addr))) {
 +        std::vector<unsigned char> output_buffer;
