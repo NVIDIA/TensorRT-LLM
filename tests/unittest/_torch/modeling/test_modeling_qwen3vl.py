@@ -2215,21 +2215,28 @@ def test_cosmos3_edge_media_prefix_cache(monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 @pytest.mark.cpu_only
-def test_qwen_prompt_tensor_conversion() -> None:
-    processor = _make_qwen_media_processor("qwen3")
+@pytest.mark.parametrize("model", ["qwen2", "qwen2.5", "qwen3"])
+def test_qwen_prompt_tensor_conversion(model: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "32")
+    processor = _make_qwen_media_processor(model, _qwen_media_tokenizer())
     hf = processor.processor
-    text = "before<|vision_start|><|image_pad|><|vision_end|>after"
+    text = "history " * 5 + "<|vision_start|><|image_pad|><|vision_end|>after"
     images = [Image.new("RGB", (32, 32))]
     expected = hf(text=[text], images=images, padding=True, return_tensors="pt")
-    with patch.object(torch, "tensor", wraps=torch.tensor) as convert:
-        actual = processor._preprocess(text, {"image": images}, {})
-    assert actual.keys() == expected.keys()
-    for key, value in expected.items():
-        torch.testing.assert_close(actual[key], value, rtol=0, atol=0, check_stride=True)
-    # Check the expanded prompt, including the image placeholders.
-    for call in convert.call_args_list:
-        if call.args and isinstance(call.args[0], list):
-            assert call.args[0] != expected.input_ids.tolist()
+    fields = ["input_ids", "attention_mask"]
+    if model == "qwen3":
+        fields.append("mm_token_type_ids")
+    adapter = _install_qwen_media_tokenizer(processor)
+    for _ in range(2):
+        with patch.object(torch, "from_numpy", wraps=torch.from_numpy) as convert:
+            actual = processor._preprocess(text, {"image": images}, {})
+        assert actual.keys() == expected.keys()
+        for key, value in expected.items():
+            torch.testing.assert_close(actual[key], value, rtol=0, atol=0, check_stride=True)
+        packed = {call.args[0].ctypes.data for call in convert.call_args_list}
+        for key in fields:
+            assert actual[key].data_ptr() in packed
+    assert adapter._cache.hits == 1
 
 
 def _select_qwen_frames(processor, component, options: dict, total: int, fps: float, cap: int):

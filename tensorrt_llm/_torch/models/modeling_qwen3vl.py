@@ -46,8 +46,8 @@ from ...inputs.multimodal import (
     MultimodalParams,
     _call_hf_processor,
     _compute_mm_masks,
-    _tokenize_text,
 )
+from ...inputs.tokenization import _tokenize_text
 from ...logger import logger
 from ..attention.backends import AttentionMetadata
 from ..attention.backends.interface import PositionalEmbeddingParams, RopeParams

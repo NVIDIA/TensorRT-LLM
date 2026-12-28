@@ -778,22 +778,22 @@ def test_generic_metadata_keeps_mixed_order_without_encoder_costs(precomputed) -
 
 
 def test_processor_defers_only_text_tensors() -> None:
-    from transformers import ByT5Tokenizer, LlavaProcessor
+    from transformers import ByT5Tokenizer, LlavaNextProcessor
     from transformers.image_processing_utils import BaseImageProcessor
 
+    from tensorrt_llm.inputs import multimodal
     from tensorrt_llm.inputs.multimodal import _call_hf_processor
 
-    processor = LlavaProcessor(BaseImageProcessor(), ByT5Tokenizer(), patch_size=2)
-    pixels = torch.ones(1, 3, 2, 2)
+    processor = LlavaNextProcessor(BaseImageProcessor(), ByT5Tokenizer(), patch_size=2)
+    pixels = torch.ones(1, 1, 3, 2, 2)
     inputs = dict(text="a", images=pixels, padding=True, return_tensors="pt")
-    with patch.object(
-        processor.image_processor, "preprocess", return_value={"pixel_values": pixels}
-    ) as image:
+    media = {"pixel_values": pixels, "image_sizes": torch.tensor([[2, 2]])}
+    with patch.object(processor.image_processor, "preprocess", return_value=media) as image:
         expected = processor(**inputs)
         with patch.object(torch, "from_numpy", wraps=torch.from_numpy) as convert:
             result = _call_hf_processor(processor, inputs)
     assert image.call_args.kwargs["return_tensors"] == "pt"
-    assert convert.call_count == len(result) - 1
+    assert convert.call_count == len(result) - len(media)
     assert result.pixel_values is pixels
     torch.testing.assert_close(result.data, expected.data)
 
@@ -805,6 +805,14 @@ def test_processor_defers_only_text_tensors() -> None:
     assert str(actual.value) == str(expected.value)
     inputs["padding"] = True
     torch.testing.assert_close(_call_hf_processor(processor, inputs).data, processor(**inputs).data)
+
+    # A new flat text option must move into text_kwargs with padding.
+    options = {"truncation": True, "max_length": 1}
+    with patch.object(multimodal, "_TEXT_KEYS", multimodal._TEXT_KEYS | options.keys()):
+        with patch.object(torch, "from_numpy", wraps=torch.from_numpy) as convert:
+            result = _call_hf_processor(processor, inputs, options)
+        assert convert.call_count == len(result)
+        torch.testing.assert_close(result.data, processor(**inputs, **options).data)
 
     inputs = dict(text="a", return_tensors="pt")
     for obj, method in ((processor, "_merge_kwargs"), (processor.tokenizer, "_encode_plus")):
@@ -818,20 +826,52 @@ def test_processor_defers_only_text_tensors() -> None:
         torch.testing.assert_close(result.data, processor(**inputs).data)
 
 
+@pytest.mark.parametrize("version", [3, 4])
+def test_gemma_processor_packs_text(version: int) -> None:
+    import transformers as hf
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+
+    from tensorrt_llm.inputs.multimodal import _call_hf_processor
+
+    tokenizer = hf.PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(WordLevel({"a": 0, "[PAD]": 1}, unk_token="a")),
+        pad_token="[PAD]",
+        extra_special_tokens={"image_token": "<image>", "boi_token": "<boi>", "eoi_token": "<eoi>"},
+    )
+    if version == 3:
+        processor = hf.Gemma3Processor(hf.Gemma3ImageProcessor(), tokenizer)
+    else:
+        processor = hf.Gemma4Processor(
+            hf.Gemma4AudioFeatureExtractor(),
+            hf.Gemma4ImageProcessor(),
+            tokenizer,
+            hf.Gemma4VideoProcessor(),
+        )
+    inputs = dict(text="a", return_tensors="pt")
+    expected = processor(**inputs)
+    with patch.object(torch, "from_numpy", wraps=torch.from_numpy) as convert:
+        actual = _call_hf_processor(processor, inputs)
+    assert convert.call_count == len(expected)
+    torch.testing.assert_close(actual.data, expected.data, check_stride=True)
+
+
 def test_tokenizer_packs_single_prompt() -> None:
     from tokenizers import Tokenizer
     from tokenizers.models import WordLevel
     from tokenizers.pre_tokenizers import Whitespace
     from transformers import ByT5Tokenizer, PreTrainedTokenizerFast
 
-    from tensorrt_llm.inputs.multimodal import _tokenize_text
+    from tensorrt_llm.inputs.tokenization import _tokenize_ids, _tokenize_text
+    from tensorrt_llm.tokenizer import TransformersTokenizer
 
     backend = Tokenizer(WordLevel({"a": 0, "[PAD]": 1}, unk_token="a"))
     backend.pre_tokenizer = Whitespace()
     tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, pad_token="[PAD]")
-    for tok, text in ((tokenizer, "a"), (tokenizer, ["a"]), (ByT5Tokenizer(), "a")):
+    wrapped = TransformersTokenizer(tokenizer)
+    for tok, text in ((tokenizer, "a"), (wrapped, "a"), (tokenizer, ["a"]), (ByT5Tokenizer(), "a")):
         expected = tok(text, padding=True, return_tensors="pt")
-        with patch.object(torch, "tensor", wraps=torch.tensor) as convert:
+        with patch.object(torch, "from_numpy", wraps=torch.from_numpy) as convert:
             result = _tokenize_text(tok, text, padding=True, return_tensors="pt")
         assert result.keys() == expected.keys()
         for key in expected:
@@ -839,13 +879,20 @@ def test_tokenizer_packs_single_prompt() -> None:
         assert convert.call_count == len(expected)
         assert all(isinstance(call.args[0], np.ndarray) for call in convert.call_args_list)
 
-    with patch.object(torch, "tensor", wraps=torch.tensor) as convert:
-        ids = _tokenize_text(tokenizer.encode, "a", add_special_tokens=False, return_tensors="pt")
-    torch.testing.assert_close(
-        ids, tokenizer.encode("a", add_special_tokens=False, return_tensors="pt")
-    )
-    assert isinstance(convert.call_args.args[0], np.ndarray)
-    assert ids.data_ptr() != convert.call_args.args[0].ctypes.data
+    for tok in (tokenizer, wrapped):
+        with patch.object(torch, "from_numpy", wraps=torch.from_numpy) as convert:
+            ids = _tokenize_text(tok.encode, "a", add_special_tokens=False, return_tensors="pt")
+        torch.testing.assert_close(
+            ids, tok.encode("a", add_special_tokens=False, return_tensors="pt"), check_stride=True
+        )
+        assert convert.call_count == 1
+        assert isinstance(convert.call_args.args[0], np.ndarray)
+
+    with torch.device("meta"):
+        assert _tokenize_text(wrapped, "a", return_tensors="pt").input_ids.device.type == "meta"
+    with patch.object(torch, "tensor", wraps=torch.tensor) as build:
+        assert _tokenize_ids(wrapped, "a", int32=True) == [0]
+        build.assert_not_called()
 
     for text in (" ", [" "]):
         expected = tokenizer(text, return_tensors="pt")
@@ -863,13 +910,26 @@ def test_tokenizer_packs_single_prompt() -> None:
 def test_custom_call_keeps_tensor_options() -> None:
     from unittest.mock import Mock
 
-    from tensorrt_llm.inputs.multimodal import _call_hf_processor, _tokenize_text
+    from transformers import ByT5Tokenizer, LlavaNextProcessor
+    from transformers.image_processing_utils import BaseImageProcessor
 
-    processor = Mock()
-    options = {"text_kwargs": {"return_attention_mask": False}}
+    from tensorrt_llm.inputs.multimodal import _call_hf_processor
+    from tensorrt_llm.inputs.tokenization import _tokenize_text
+
+    processor = LlavaNextProcessor(BaseImageProcessor(), ByT5Tokenizer())
     inputs = dict(text=["a"], return_tensors="pt")
-    assert _call_hf_processor(processor, inputs, options) is processor.return_value
-    processor.assert_called_once_with(**inputs, **options)
+    for options in (
+        {"text_kwargs": {"return_attention_mask": False}},
+        {"audio": None, "padding": True},
+    ):
+        expected = processor(**inputs, **options)
+        with patch.object(torch, "from_numpy", wraps=torch.from_numpy) as convert:
+            actual = _call_hf_processor(processor, inputs, options)
+        convert.assert_not_called()
+        torch.testing.assert_close(actual.data, expected.data, check_stride=True)
+    with torch.device("meta"), patch.object(torch, "from_numpy", wraps=torch.from_numpy) as convert:
+        assert _call_hf_processor(processor, inputs).input_ids.device.type == "meta"
+        convert.assert_not_called()
 
     tokenizer = Mock(tokenizer=SimpleNamespace(is_fast=True, backend_tokenizer=object()))
     assert _tokenize_text(tokenizer, "a", return_tensors="pt") is tokenizer.return_value
@@ -882,11 +942,17 @@ def test_overridden_calls_keep_tensor_options() -> None:
 
     from tokenizers import Tokenizer
     from tokenizers.models import WordLevel
-    from transformers import BatchFeature, ByT5Tokenizer, LlavaProcessor, PreTrainedTokenizerFast
+    from transformers import (
+        BatchFeature,
+        ByT5Tokenizer,
+        LlavaNextProcessor,
+        PreTrainedTokenizerFast,
+    )
     from transformers.image_processing_utils import BaseImageProcessor
     from transformers.processing_utils import ProcessingKwargs, Unpack
 
-    from tensorrt_llm.inputs.multimodal import _call_hf_processor, _tokenize_text
+    from tensorrt_llm.inputs.multimodal import _call_hf_processor
+    from tensorrt_llm.inputs.tokenization import _tokenize_text
     from tensorrt_llm.tokenizer.tokenizer import TransformersTokenizer
 
     calls = []
@@ -915,7 +981,7 @@ def test_overridden_calls_keep_tensor_options() -> None:
     class Wrapper(Marker, TransformersTokenizer):
         pass
 
-    class Processor(Marker, LlavaProcessor):
+    class Processor(Marker, LlavaNextProcessor):
         pass
 
     backend = Tokenizer(WordLevel({"a": 0}, unk_token="a"))
@@ -936,6 +1002,13 @@ def test_overridden_calls_keep_tensor_options() -> None:
         assert calls == [(("a",), {"return_tensors": "pt"})] * 2
         torch.testing.assert_close(result, expected)
 
+    with patch.object(TransformersTokenizer, "__call__", Marker.__call__):
+        wrapped = TransformersTokenizer(fast)
+        calls.clear()
+        result = _tokenize_text(wrapped, "a", return_tensors="pt")
+        assert calls == [(("a",), {"return_tensors": "pt"})]
+        assert result.input_ids.tolist() == [[7, 0]]
+
     calls.clear()
     processor = Processor(BaseImageProcessor(), ByT5Tokenizer())
     inputs = dict(text="a", return_tensors="pt")
@@ -952,7 +1025,7 @@ def test_overridden_calls_keep_tensor_options() -> None:
         torch.testing.assert_close(result.data, expected.data)
 
 
-def test_prompt_ids_pack_only_plain_ints() -> None:
+def test_prompt_ids_pack_only_int64_lists() -> None:
     ids = [-(2**63), 2**33, 2**63 - 1]
     with patch.object(torch, "as_tensor", wraps=torch.as_tensor) as convert:
         packed = _as_cpu_tensor(ids)

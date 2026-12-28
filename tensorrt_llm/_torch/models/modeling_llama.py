@@ -37,7 +37,8 @@ from tensorrt_llm.bindings import ipc_nvls_supported
 from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalItemMetadata,
-    MultimodalParams, _call_hf_processor, _tokenize_text)
+    MultimodalParams)
+from tensorrt_llm.inputs.tokenization import _tokenize_text
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.convert_utils import split_matrix_tp
 
@@ -1515,15 +1516,14 @@ class Llama4InputProcessor(BaseMultimodalInputProcessor,
             truncate_kwargs["truncation"] = True
 
         # preprocess images and insert image tokens
-        processed = _call_hf_processor(
-            self.processor,
-            dict(text=text_prompt,
-                 images=images,
-                 return_tensors="pt",
-                 device="cuda",
-                 do_rescale=do_rescale,
-                 add_special_tokens=sampling_params.add_special_tokens),
-            truncate_kwargs)
+        processed = self.processor(
+            text=text_prompt,
+            images=images,
+            return_tensors="pt",
+            device="cuda",
+            do_rescale=do_rescale,
+            add_special_tokens=sampling_params.add_special_tokens,
+            **truncate_kwargs)
         if images:
             token_ids = processed["input_ids"].squeeze()
             # Keep image_token_index in-vocab; mm positions are located by

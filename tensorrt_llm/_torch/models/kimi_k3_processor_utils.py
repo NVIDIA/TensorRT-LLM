@@ -26,7 +26,6 @@ from tensorrt_llm.inputs import ExtraProcessedInputs, TextPrompt
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
     MultimodalItemMetadata,
-    _call_hf_processor,
 )
 from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.tokenizer import TransformersTokenizer
@@ -43,6 +42,24 @@ def as_pil_image(image: Union[Image.Image, torch.Tensor, np.ndarray]) -> Image.I
     if isinstance(image, np.ndarray):
         return Image.fromarray(image)
     return image
+
+
+def _checked_media_ids(ids: torch.Tensor | list[int]) -> list[int]:
+    """Return the processor IDs as a list if they fit the executor's int32 range.
+
+    Args:
+        ids: One row of token IDs before media placeholder expansion.
+    """
+    values = ids.tolist() if isinstance(ids, torch.Tensor) else ids
+    if not values:
+        return values
+    if isinstance(ids, torch.Tensor) and ids.device.type == "cpu":
+        low, high = torch.aminmax(ids)
+    else:
+        low, high = min(values), max(values)
+    if int(low) < -(2**31) or int(high) >= 2**31:
+        raise RuntimeError("value cannot be converted to type int32 without overflow")
+    return values
 
 
 def _unwrap_tokenizer(tokenizer: Any) -> Any:
@@ -96,8 +113,8 @@ def _extract_raw_image_blocks(
     end_id = _single_token_id(tokenizer, "<|media_end|>", added)
 
     if begin_id is not None and end_id is not None and begin_id != end_id:
-        processed = _call_hf_processor(
-            processor, dict(medias=medias, text=image_placeholder * num_images, return_tensors="pt")
+        processed = processor(
+            medias=medias, text=image_placeholder * num_images, return_tensors="pt"
         )
         raw_ids = processed["input_ids"][0].tolist()
         spans: List[List[int]] = []

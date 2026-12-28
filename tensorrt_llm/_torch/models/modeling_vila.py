@@ -42,7 +42,8 @@ from ...inputs import (BaseMultimodalDummyInputsBuilder,
                        MultimodalPlaceholderPlacement, TextPrompt,
                        register_input_processor)
 from ...inputs.multimodal import (MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
-                                  MultimodalItemMetadata, _tokenize_text)
+                                  MultimodalItemMetadata)
+from ...inputs.tokenization import _tokenize_text
 from ...logger import logger
 from ...sampling_params import SamplingParams
 from ..attention.backends import AttentionMetadata

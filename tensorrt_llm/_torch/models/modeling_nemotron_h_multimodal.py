@@ -39,7 +39,6 @@ from tensorrt_llm.inputs.multimodal import (
     MultimodalItemMetadata,
     MultimodalItemPartition,
     MultimodalParams,
-    _tokenize_text,
 )
 from tensorrt_llm.inputs.multimodal_data import serialize_item
 
@@ -57,7 +56,7 @@ from ...inputs import (
     register_input_processor,
     support_multimodal_disaggregated,
 )
-from ...inputs.tokenization import MediaTokenizer
+from ...inputs.tokenization import MediaTokenizer, _tokenize_text
 from ...logger import logger
 from ...sampling_params import SamplingParams
 from ...tokenizer import TransformersTokenizer

@@ -52,10 +52,9 @@ from ...inputs.multimodal import (
     MultimodalItemPartition,
     MultimodalParams,
     _call_hf_processor,
-    _tokenize_text,
     validate_multimodal_output_lengths,
 )
-from ...inputs.tokenization import MediaTokenizer
+from ...inputs.tokenization import MediaTokenizer, _tokenize_text
 from ...inputs.video import VideoFrameSampler, prepare_video_inputs
 from ...logger import logger
 from ...sampling_params import SamplingParams

@@ -77,7 +77,8 @@ from ...inputs import (
     MultimodalPlaceholderPlacement,
     register_input_processor,
 )
-from ...inputs.multimodal import MultimodalItemMetadata, _tokenize_text
+from ...inputs.multimodal import MultimodalItemMetadata
+from ...inputs.tokenization import _tokenize_text
 from ..modules.layer_norm import LayerNorm
 from ..modules.linear import Linear
 from .modeling_gemma4 import Gemma4ForCausalLM

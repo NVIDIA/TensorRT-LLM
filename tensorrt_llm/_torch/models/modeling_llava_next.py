@@ -20,8 +20,9 @@ from tensorrt_llm._torch.models.checkpoints.hf.llava_next_weight_mapper import \
     LlavaNextHfWeightMapper
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalItemMetadata,
-    MultimodalParams, _call_hf_processor, _tokenize_text,
-    split_multimodal_embedding_items)
+    MultimodalParams, _call_hf_processor, split_multimodal_embedding_items)
+from tensorrt_llm.inputs.tokenization import (_token_id_array, _tokenize_ids,
+                                              _tokenize_text)
 
 from ...inputs import (BaseMultimodalDummyInputsBuilder,
                        BaseMultimodalInputProcessor, ContentFormat,
@@ -352,9 +353,7 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
         text_prompt = inputs.get("prompt")
         prompt_token_ids = inputs.get("prompt_token_ids")
         if text_prompt:
-            prompt_token_ids = _tokenize_text(
-                self.tokenizer, text_prompt,
-                return_tensors="pt").input_ids[0].tolist()
+            prompt_token_ids = _tokenize_ids(self.tokenizer, text_prompt)
         elif not prompt_token_ids:
             raise ValueError(
                 "Text prompt or token IDs are required but neither is provided")
@@ -428,7 +427,8 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
         prompt_token_ids = inputs.get("prompt_token_ids")
         if prompt_token_ids is not None:
             # Token IDs already provided (e.g. tokenized+MM path): use directly, skip tokenization.
-            input_ids = torch.tensor(prompt_token_ids, dtype=torch.long)
+            input_ids = torch.as_tensor(_token_id_array(prompt_token_ids),
+                                        dtype=torch.long)
         else:
             text_prompt = inputs.get("prompt")
             if not text_prompt:
@@ -470,10 +470,8 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
         if not images:
             processor = self.processor
             assert hasattr(processor, "tokenizer")
-            return _tokenize_text(processor.tokenizer,
-                                  text_prompt,
-                                  return_tensors="pt").input_ids[0].to(
-                                      torch.int32).tolist(), {}
+            return _tokenize_ids(processor.tokenizer, text_prompt,
+                                 int32=True), {}
 
         processed_values = _call_hf_processor(
             self.processor,

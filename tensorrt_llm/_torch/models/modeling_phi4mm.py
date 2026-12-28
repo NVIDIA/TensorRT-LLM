@@ -32,7 +32,8 @@ from transformers.image_utils import (ImageInput, is_pil_image,
 from transformers.utils import TensorType
 
 from tensorrt_llm._utils import nvtx_range
-from tensorrt_llm.inputs.multimodal import MultimodalParams, _tokenize_text
+from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.inputs.tokenization import _tokenize_text
 
 from ...executor.request import LoRARequest
 from ...inputs import (BaseMultimodalDummyInputsBuilder,

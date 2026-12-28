@@ -56,10 +56,10 @@ from tensorrt_llm.inputs import (BaseMultimodalDummyInputsBuilder,
 from tensorrt_llm.inputs.media_io import convert_image_mode
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalItemMetadata,
-    MultimodalItemPartition, MultimodalParams, _call_hf_processor,
-    _token_id_array)
+    MultimodalItemPartition, MultimodalParams, _call_hf_processor)
 from tensorrt_llm.inputs.multimodal_data import ImageData
 from tensorrt_llm.inputs.registry import MULTIMODAL_PLACEHOLDER_REGISTRY
+from tensorrt_llm.inputs.tokenization import _token_id_array
 from tensorrt_llm.llmapi import SamplingParams
 from tensorrt_llm.logger import logger
 
