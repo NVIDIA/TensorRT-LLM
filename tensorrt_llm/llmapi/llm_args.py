@@ -299,7 +299,7 @@ class DecodeCudaGraphConfig(BaseCudaGraphConfig):
         status="prototype",
     )
 
-    shared_prefix_tokens: NonNegativeInt = Field(
+    expected_shared_prefix_tokens: NonNegativeInt = Field(
         default=0,
         description=(
             "Prompt prefix length (in tokens) shared by all requests. When "
@@ -314,9 +314,9 @@ class DecodeCudaGraphConfig(BaseCudaGraphConfig):
             raise ValueError(
                 "DecodeCudaGraphConfig.expected_isl and expected_osl must be "
                 "set together.")
-        if self.shared_prefix_tokens > 0 and self.expected_isl is None:
+        if self.expected_shared_prefix_tokens > 0 and self.expected_isl is None:
             raise ValueError(
-                "DecodeCudaGraphConfig.shared_prefix_tokens requires "
+                "DecodeCudaGraphConfig.expected_shared_prefix_tokens requires "
                 "expected_isl and expected_osl to be set.")
         return self
 

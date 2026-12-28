@@ -467,7 +467,7 @@ def _cross_field_rules(definitions: dict) -> None:
             when(isl, osl),
             when(osl, isl),
             when(
-                _is_set_to("shared_prefix_tokens", {"exclusiveMinimum": 0}),
+                _is_set_to("expected_shared_prefix_tokens", {"exclusiveMinimum": 0}),
                 {"allOf": [isl, osl]},
             ),
         ]
