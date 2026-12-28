@@ -340,6 +340,19 @@ def test_a_rank_without_a_share_checks_the_registry_and_each_account_has_its_own
     assert other._probes.registry_path == str(tmp_path / f"measured-registry-{os.getuid()}.json")
 
 
+def test_a_pending_egm_lend_of_another_server_holds_lending(tmp_path, logs):
+    # Its charge is not known yet: it may be uncharged and not yet published.
+    clock = FakeClock()
+    node = FakeNode(tmp_path / "node", usage=600 * GIB)
+    shd.NodeRegistry(str(tmp_path / "registry.json"), node.job).put(
+        "other-server", {"weight": 2, "lent": 0, "egm_pending": True}
+    )
+    donor = donor_on(node, tmp_path, clock, local_size=2, numa_nodes=(0,))
+    record = donor._auto_pass()
+    assert record["reason"] == "egm_pending" and donor._auto_lent == 0
+    donor.close()
+
+
 def test_an_egm_lend_waits_for_a_writable_registry(tmp_path, logs, monkeypatch):
     # A late EGM segment can turn out uncharged, which the job's other
     # servers learn only through the registry: no lend while it takes no writes.

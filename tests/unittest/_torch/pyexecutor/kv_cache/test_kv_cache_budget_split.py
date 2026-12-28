@@ -3328,6 +3328,7 @@ def test_context_server_floor_refuses_a_pool_raised_to_the_allocator_minimum(
     creator = _floor_creator()
     manager = object.__new__(KVCacheManagerV2)
     manager.gpu_pool_byte_limit = 4 * GB + 1
+    manager.kv_cache_manager_py_config = SimpleNamespace(cache_tiers=[SimpleNamespace(quota=GB)])
     manager.impl = SimpleNamespace(get_quota=lambda level: actual)
     monkeypatch.setattr(kvcm, "_gpu_alloc_granularity", lambda quota: 2 << 20)
     monkeypatch.setattr(util_mod, "_any_rank_failed", lambda failed, mapping: failed or peer_failed)

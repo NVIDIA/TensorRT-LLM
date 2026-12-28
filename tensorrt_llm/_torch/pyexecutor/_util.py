@@ -4109,7 +4109,9 @@ class KvCacheCreator:
             if not isinstance(manager, KVCacheManagerV2) or requested is None:
                 continue
             actual = int(manager.impl.get_quota(GPU_LEVEL))
-            granularity = max(1, _gpu_alloc_granularity(requested))
+            # The allocator rounds by the unit of the tier quota it was given.
+            tier_quota = manager.kv_cache_manager_py_config.cache_tiers[0].quota
+            granularity = max(1, _gpu_alloc_granularity(int(tier_quota)))
             if actual > -(-requested // granularity) * granularity:
                 overrun = (requested, actual)
                 break

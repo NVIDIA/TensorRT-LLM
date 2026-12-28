@@ -3017,8 +3017,12 @@ class StoreHostDonor:
         the ranks that own a NUMA node."""
         return self.local_size * len(self.shares) / len(self.numa_nodes)
 
-    def _auto_put(self) -> Dict[str, Dict[str, Any]]:
-        """Record this donor's GPUs and lent bytes in the registry. Call with the node lock held."""
+    def _auto_put(self, egm_pending: bool = False) -> Dict[str, Dict[str, Any]]:
+        """Record this donor's GPUs and lent bytes in the registry. Call with the node lock held.
+
+        ``egm_pending`` marks an EGM lend whose charge is not known yet; the
+        job's other donors hold until a later write clears it.
+        """
         registry = self._auto_registry()
         if registry is None:
             raise RuntimeError(f"{LOG_TAG}: no node registry")
@@ -3030,6 +3034,7 @@ class StoreHostDonor:
             # Read by every measured donor of the job on the node, whatever its
             # server: their shared cgroup reading misses this memory too.
             "egm_uncharged": self._egm_stop == "egm_uncharged",
+            "egm_pending": egm_pending,
             # Samples refresh the entry only once the late delay and the wait
             # for traffic are over: other jobs keep it that much longer.
             "quiet_s": self.late_delay_seconds + self.measured.traffic_timeout_seconds,
@@ -3140,6 +3145,11 @@ class StoreHostDonor:
             "active_gpus": sum(float(u.get("weight", 0)) for u in units.values()),
             "donors_on_node": len(units),
             "lent_node": sum(int(u.get("lent", 0)) for u in units.values()),
+            "egm_pending": any(
+                unit.get("egm_pending") is True
+                for key, unit in units.items()
+                if key != self._unit_key
+            ),
             "memtotal": meminfo.get("MemTotal"),
             "node_gpus": node_gpu_count(probes.gpu_proc_dir, probes.dev_dir),
             "cgroup_limit": job.get("limit"),
@@ -3225,6 +3235,9 @@ class StoreHostDonor:
             missing = [k for k in ("memtotal", "node_gpus", "usage") if not node.get(k)]
             if node and (missing or node["active_gpus"] <= 0):
                 reason = "unknown_" + "_".join(missing or ["active_gpus"])
+            elif node and node["egm_pending"]:
+                # Another donor's EGM lend may be uncharged and not yet published.
+                reason = "egm_pending"
             elif node:
                 active = node["active_gpus"]
                 per_gpu = node["memtotal"] / node["node_gpus"]
@@ -3254,7 +3267,7 @@ class StoreHostDonor:
                     # other servers learn only through the registry: lend only
                     # while it takes writes.
                     try:
-                        self._auto_put()
+                        self._auto_put(egm_pending=True)
                     except (OSError, RuntimeError, ValueError) as error:
                         amount, reason = 0, "registry_unwritable"
                         logger.error(f"{LOG_TAG}_AUTO_FAILED registry rank={self.rank}: {error}")
