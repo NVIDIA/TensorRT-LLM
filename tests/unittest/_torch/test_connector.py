@@ -408,7 +408,9 @@ def test_an_empty_pass_repeat_call_and_a_reset_allocation_stay_in_step(
         worker = MagicMock()
         manager = KvCacheConnectorManager(worker, scheduler=scheduler)
         manager.handle_metadata()
+        assert manager._leader_bcast_seq == 1
         manager.handle_metadata(first_in_pass=False)
+        assert manager._leader_bcast_seq == 1
         worker.bind_connector_meta.assert_not_called()
         if mpi_rank() == 1:
             abandoned = _order_test_request(7)
@@ -425,6 +427,7 @@ def test_an_empty_pass_repeat_call_and_a_reset_allocation_stay_in_step(
                             num_scheduled_tokens=16)
             ]))
         manager.handle_metadata()
+        assert manager._leader_bcast_seq == 2
         worker.bind_connector_meta.assert_called_once_with("metadata")
 
     run_across_mpi(mpi_pool_executor, test, 2)
