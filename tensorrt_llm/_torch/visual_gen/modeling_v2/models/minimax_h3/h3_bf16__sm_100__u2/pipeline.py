@@ -28,9 +28,13 @@ from tensorrt_llm.logger import logger
 
 from ..components.linear import TensorParallelSubgroup
 from ..ops.vsa import build_h3_vsa_metadata
-from ..pipeline import H3PipelineBase, _check_denoise_step
+from ..pipeline import H3PipelineBase, _check_denoise_step, _component_skipped
 from .components.dense_attention import PADDED_ATTENTION
-from .components.tiled_vae import is_adaptive_tile_split_spec, resolve_vae_post_profile_defaults
+from .components.tiled_vae import (
+    TiledAutoencoderKLMiniMaxH3,
+    is_adaptive_tile_split_spec,
+    resolve_vae_post_profile_defaults,
+)
 from .components.transformer import (
     MiniMaxH3Transformer3DModel,
     takes_key_padding_mask,
@@ -237,6 +241,29 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
             self.scheduler.set_shift(self.VIDEO_SCHEDULER_SHIFT)
         if self.audio_scheduler is not None:
             self.audio_scheduler.set_shift(self.AUDIO_SCHEDULER_SHIFT)
+
+    def load_standard_components(
+        self,
+        checkpoint_dir: str,
+        device: torch.device,
+        skip_components: Optional[list[str | PipelineComponent]] = None,
+        **kwargs: object,
+    ) -> None:
+        skip_list = list(skip_components or [])
+        load_vae = not _component_skipped(skip_list, PipelineComponent.VAE)
+        super().load_standard_components(
+            checkpoint_dir,
+            device,
+            skip_components=[*skip_list, PipelineComponent.VAE] if load_vae else skip_list,
+            **kwargs,
+        )
+        if load_vae:
+            self.vae = TiledAutoencoderKLMiniMaxH3.from_pretrained(
+                checkpoint_dir,
+                subfolder=PipelineComponent.VAE,
+                torch_dtype=torch.float32,
+            ).to(device)
+            self.vae.eval()
 
     def setup_parallel_vae(self) -> None:
         super().setup_parallel_vae()
@@ -845,8 +872,13 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
         keyframes: Optional[list[Image.Image]] = None,
         keyframe_anchors: Optional[tuple[str, ...]] = None,
         references: Optional[list] = None,
+        output_type: str = "pt",
     ) -> PipelineOutput:
-        if not self._is_sm100_target:
+        if output_type not in ("pt", "latent"):
+            raise ValueError(
+                f"MiniMax-H3 output_type must be 'pt' or 'latent', got {output_type!r}."
+            )
+        if not self._is_sm100_target or output_type == "latent":
             return super()._forward(
                 prompt=prompt,
                 seed=seed,
@@ -858,6 +890,7 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
                 keyframes=keyframes,
                 keyframe_anchors=keyframe_anchors,
                 references=references,
+                output_type=output_type,
             )
 
         pipeline_start = time.time()

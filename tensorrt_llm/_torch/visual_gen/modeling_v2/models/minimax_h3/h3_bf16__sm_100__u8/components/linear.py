@@ -9,12 +9,8 @@ import torch.nn.functional as F
 from tensorrt_llm._utils import get_sm_version
 
 from ...components.linear import Linear as _BaseLinear
-from ...components.linear import (
-    TensorParallelSubgroup,
-    TensorParallelSum,
-    projection_shard_bounds,
-    shard_bounds,
-)
+from ...components.linear import TensorParallelSubgroup, projection_shard_bounds, shard_bounds
+from ...components.linear import TensorParallelSum as _BaseTensorParallelSum
 from ..ops.linear import (
     H3_TO_OUT_K,
     H3_TO_OUT_MAX_ROWS,
@@ -49,6 +45,14 @@ def prefer_cublaslt_bf16_gemm(in_features: int, out_features: int, x: torch.Tens
         else (x.shape[0] * x.shape[1] if x.ndim == 3 else x.numel() // x.shape[-1])
     )
     return _U8_CUBLASLT_BF16_MIN_ROWS <= rows <= _U8_CUBLASLT_BF16_MAX_ROWS
+
+
+class TensorParallelSum(_BaseTensorParallelSum):
+    """Target-local TensorParallelSum exposing ``process_group`` for TP text encoder helpers."""
+
+    @property
+    def process_group(self):
+        return self._process_group
 
 
 class Linear(_BaseLinear):

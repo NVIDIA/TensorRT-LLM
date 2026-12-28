@@ -556,7 +556,7 @@ def _reduce_inplace(
         return tensor
     if p2p_ar is not None and tensor.is_contiguous():
         return p2p_ar.all_reduce_inplace(tensor)
-    pg = reduce.process_group
+    pg = getattr(reduce, "process_group", None) or getattr(reduce, "_process_group", None)
     if pg is not None and tensor.is_contiguous():
         dist.all_reduce(tensor, group=pg)
         return tensor
@@ -580,7 +580,12 @@ def _projection_reduce(
     """
     if not fp32_partials:
         return _reduce_inplace(F.linear(x, weight, bias), reduce, p2p_ar)
-    if reduce is None or reduce.process_group is None or p2p_ar is not None:
+    if (
+        reduce is None
+        or (getattr(reduce, "process_group", None) or getattr(reduce, "_process_group", None))
+        is None
+        or p2p_ar is not None
+    ):
         raise RuntimeError(
             "FP32 TP4 text projections require the configured NCCL subgroup and P2P off"
         )
@@ -591,7 +596,10 @@ def _projection_reduce(
         raise RuntimeError("CUDA mm did not retain the FP32 projection partial")
     if bias is not None:
         partial.add_(bias.float())
-    dist.all_reduce(partial, group=reduce.process_group)
+    dist.all_reduce(
+        partial,
+        group=(getattr(reduce, "process_group", None) or getattr(reduce, "_process_group", None)),
+    )
     return partial.to(x.dtype)
 
 
@@ -842,7 +850,10 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
                 max(_TEXT_ENCODER_GRAPH_BUCKETS),
             )
             self._p2p_ar = _TextEncoderP2PAllReduce.try_create(
-                group=self.reduce.process_group,
+                group=(
+                    getattr(self.reduce, "process_group", None)
+                    or getattr(self.reduce, "_process_group", None)
+                ),
                 rank=mapping.tp_rank,
                 world_size=mapping.tp_size,
                 device=self.device,
@@ -1061,7 +1072,11 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
         partial_fp32_view = (
             workspaces["partial_fp32"][:seq_len] if layer0._fp32_tp_partials else None
         )
-        pg = reduce.process_group if reduce is not None else None
+        pg = (
+            (getattr(reduce, "process_group", None) or getattr(reduce, "_process_group", None))
+            if reduce is not None
+            else None
+        )
         if layer0._fp32_tp_partials and pg is None:
             raise RuntimeError(
                 "FP32 TP4 text projections require the configured NCCL subgroup and P2P off"

@@ -388,9 +388,21 @@ class ConsolidatedTextEncoderRunner:
 
         pg_name = ""
         if encoder.mapping.tp_size > 1:
-            if encoder.reduce is None or encoder.reduce.process_group is None:
+            if (
+                encoder.reduce is None
+                or (
+                    getattr(encoder.reduce, "process_group", None)
+                    or getattr(encoder.reduce, "_process_group", None)
+                )
+                is None
+            ):
                 raise RuntimeError("C++ runner requires a c10d ProcessGroup for tp_size > 1")
-            pg_name = str(encoder.reduce.process_group.group_name)
+            pg_name = str(
+                (
+                    getattr(encoder.reduce, "process_group", None)
+                    or getattr(encoder.reduce, "_process_group", None)
+                ).group_name
+            )
         elif fp32_partials:
             raise RuntimeError("fp32_partials requires tp_size > 1")
 
@@ -498,9 +510,18 @@ class ConsolidatedTextEncoderRunner:
         if (
             encoder.mapping.tp_size > 1
             and encoder.reduce is not None
-            and encoder.reduce.process_group is not None
+            and (
+                getattr(encoder.reduce, "process_group", None)
+                or getattr(encoder.reduce, "_process_group", None)
+            )
+            is not None
         ):
-            pg_name = str(encoder.reduce.process_group.group_name)
+            pg_name = str(
+                (
+                    getattr(encoder.reduce, "process_group", None)
+                    or getattr(encoder.reduce, "_process_group", None)
+                ).group_name
+            )
         if pg_name != self._pg_name:
             return False
         first_layer = encoder.layers[0]

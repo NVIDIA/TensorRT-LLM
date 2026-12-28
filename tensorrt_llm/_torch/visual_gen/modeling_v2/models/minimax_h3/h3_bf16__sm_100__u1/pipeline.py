@@ -549,7 +549,26 @@ class MiniMaxH3Bf16Sm100U1Pipeline(MiniMaxH3Pipeline):
         keyframes: Optional[list[Image.Image]] = None,
         keyframe_anchors: Optional[tuple[str, ...]] = None,
         references: Optional[list] = None,
+        output_type: str = "pt",
     ) -> PipelineOutput:
+        if output_type not in ("pt", "latent"):
+            raise ValueError(
+                f"MiniMax-H3 output_type must be 'pt' or 'latent', got {output_type!r}."
+            )
+        if output_type == "latent":
+            return super()._forward(
+                prompt=prompt,
+                seed=seed,
+                height=height,
+                width=width,
+                num_frames=num_frames,
+                frame_rate=frame_rate,
+                num_inference_steps=num_inference_steps,
+                keyframes=keyframes,
+                keyframe_anchors=keyframe_anchors,
+                references=references,
+                output_type=output_type,
+            )
         pipeline_start = time.time()
         timer = CudaPhaseTimer()
         timer.mark_pre_start()

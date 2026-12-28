@@ -585,7 +585,7 @@ def _reduce_inplace(
         if reduced is not None:
             return reduced
         multimem.fallback_calls += 1
-    pg = reduce.process_group
+    pg = getattr(reduce, "process_group", None) or getattr(reduce, "_process_group", None)
     if pg is not None and tensor.is_contiguous():
         dist.all_reduce(tensor, group=pg)
         return tensor
@@ -950,7 +950,10 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
         self.reduce = TensorParallelSum(mapping, strategy=AllReduceStrategy.NCCL, dtype=self.dtype)
         self._multimem_reducer: _SymmMemMultimemAllReducer | None = (
             _SymmMemMultimemAllReducer(
-                self.reduce.process_group,
+                (
+                    getattr(self.reduce, "process_group", None)
+                    or getattr(self.reduce, "_process_group", None)
+                ),
                 hidden_size=self.hidden_size,
                 dtype=self.dtype,
                 device=self.device,
@@ -1229,7 +1232,9 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
             # Drain non-captured collectives across all TP subgroup ranks before
             # entering stream capture to avoid ProcessGroupNCCL/symm_mem capture races.
             capture_stream.synchronize()
-            pg = self.reduce.process_group
+            pg = getattr(self.reduce, "process_group", None) or getattr(
+                self.reduce, "_process_group", None
+            )
             if pg is not None:
                 dist.barrier(group=pg)
             else:
@@ -1246,7 +1251,9 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
 
     def _sync_any_failed(self, local_failed: int, device: torch.device) -> bool:
         if self.mapping.tp_size > 1 and dist.is_initialized():
-            pg = self.reduce.process_group
+            pg = getattr(self.reduce, "process_group", None) or getattr(
+                self.reduce, "_process_group", None
+            )
             flag = torch.tensor([local_failed], dtype=torch.int32, device=device)
             if pg is not None:
                 dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=pg)
@@ -1303,7 +1310,9 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
             self.cleanup()
             self._multimem_reducer.set_graph_enabled(False)
             if self.mapping.tp_size > 1 and dist.is_initialized():
-                pg = self.reduce.process_group
+                pg = getattr(self.reduce, "process_group", None) or getattr(
+                    self.reduce, "_process_group", None
+                )
                 dist.barrier(group=pg) if pg is not None else dist.barrier()
             if _capture_all():
                 return
