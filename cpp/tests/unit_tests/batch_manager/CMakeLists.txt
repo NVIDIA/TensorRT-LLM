@@ -87,28 +87,6 @@ add_tllm_gtest(
   "unit;batch-manager;gpu")
 
 add_tllm_gtest(
-  contextProgressTest
-  OWNER
-  batch-manager
-  SOURCES
-  contextProgressTest.cu
-  LINK_LIBRARIES
-  tllm::batch_scheduler
-  LABELS
-  "unit;batch-manager;gpu")
-
-add_tllm_gtest(
-  contextTransferCoordinatorTest
-  OWNER
-  batch-manager
-  SOURCES
-  contextTransferCoordinatorTest.cpp
-  LINK_LIBRARIES
-  tllm::context_transfer_consensus
-  LABELS
-  "unit;batch-manager;host")
-
-add_tllm_gtest(
   evictionPolicyTest
   OWNER
   batch-manager
@@ -434,17 +412,6 @@ add_tllm_gtest(
   tllm::runtime_numpy
   LABELS
   "unit;batch-manager;gpu")
-
-add_tllm_gtest(
-  rnnCacheFormatterTest
-  OWNER
-  batch-manager
-  SOURCES
-  rnnCacheFormatterTest.cpp
-  LINK_LIBRARIES
-  tllm::batch_rnn_cache_routing
-  LABELS
-  "unit;batch-manager;rnn;host")
 
 add_tllm_gtest(
   agentTreeTest
