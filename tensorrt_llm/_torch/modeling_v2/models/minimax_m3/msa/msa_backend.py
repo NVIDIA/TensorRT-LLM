@@ -1710,6 +1710,7 @@ class MiniMaxM31MsaSparseAttention(_StockMsaAttention):
     """MSA-backed MiniMax-M3 sparse attention."""
 
     Metadata = MiniMaxM31MsaSparseAttentionMetadata
+    _default_fmha_libs: ClassVar[list[str | type[Fmha]]] = MINIMAX_M3_V2_FMHA_LIBS
 
     @classmethod
     def with_prefill_proxy(cls, rule: PrefillProxyRule) -> type:
@@ -1743,7 +1744,7 @@ class MiniMaxM31MsaSparseAttention(_StockMsaAttention):
             num_kv_heads=num_kv_heads,
             quant_config=quant_config,
             sparse_params=sparse_params,
-            fmha_libs=MINIMAX_M3_V2_FMHA_LIBS if fmha_libs is None else fmha_libs,
+            fmha_libs=self._default_fmha_libs if fmha_libs is None else fmha_libs,
             **kwargs,
         )
         self.m3_config = MiniMaxM3SparseConfig.from_sparse_params(

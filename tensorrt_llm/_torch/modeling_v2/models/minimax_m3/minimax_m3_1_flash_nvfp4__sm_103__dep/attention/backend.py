@@ -21,6 +21,9 @@ from typing import Any, Dict, Optional, Tuple
 
 import torch
 
+from tensorrt_llm._torch.attention.backends.fmha.interface import Fmha
+from tensorrt_llm._torch.attention.backends.fmha.msa_decode import MsaDecodeFmha
+from tensorrt_llm._torch.attention.backends.fmha.msa_prefill import MsaPrefillFmha
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.cache_manager import (
     default_sparse_layer_ids,
 )
@@ -190,11 +193,27 @@ class DepMsaMetadata(MiniMaxM31MsaSparseAttentionMetadata):
         return self._msa_q8kv4_plan
 
 
+MINIMAX_M31_FLASH_V2_DEP_FMHA_LIBS: list[str | type[Fmha]] = [
+    DepMsaDecodeFmha,
+    M31MsaPrefillFmha,
+    "fp4_mla",
+    "triton_custom_mask",
+    "prims_ts",
+    "cute_dsl_mla",
+    MsaDecodeFmha,
+    MsaPrefillFmha,
+    "flashinfer_sparse_mla",
+    "prims_ts_block_sparse",
+    "prims_ts_dsa_sparse_mla",
+    "fallback",
+]
+
+
 class DepMsaSparseAttention(MiniMaxM31MsaSparseAttention):
     """The family's MSA backend whose pure-decode NVFP4 steps select blocks with the Q8KV4 decode indexer."""
 
     Metadata = DepMsaMetadata
-    prepended_fmha_lib_classes = (DepMsaDecodeFmha, M31MsaPrefillFmha)
+    _default_fmha_libs = MINIMAX_M31_FLASH_V2_DEP_FMHA_LIBS
 
     def run_indexer(
         self,
@@ -357,6 +376,7 @@ def runtime_hooks_fields() -> Dict[str, Any]:
 
 
 __all__ = [
+    "MINIMAX_M31_FLASH_V2_DEP_FMHA_LIBS",
     "DepKVCacheManagerV2",
     "DepMsaDecodeFmha",
     "DepMsaMetadata",
