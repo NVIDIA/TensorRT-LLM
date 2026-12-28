@@ -317,10 +317,11 @@ public:
     }
 
     //! \brief Returns the (tileN, config) pairs valid for the given problem.
-    [[nodiscard]] std::vector<std::vector<int64_t>> getValidConfigs(
-        int64_t topK, int64_t hiddenSize, int64_t intermediateSize, int64_t numLocalExperts, int64_t numTokens) const
+    [[nodiscard]] std::vector<std::vector<int64_t>> getValidConfigs(int64_t topK, int64_t hiddenSize,
+        int64_t intermediateSize, int64_t numLocalExperts, int64_t numTokens, int64_t tileSelectNumExperts = -1) const
     {
-        auto const chosen = computeSelectedTileN(mSupportedTileN, numTokens, topK, numLocalExperts);
+        int64_t const numExpertsForTile = tileSelectNumExperts > 0 ? tileSelectNumExperts : numLocalExperts;
+        auto const chosen = computeSelectedTileN(mSupportedTileN, numTokens, topK, numExpertsForTile);
         std::vector<std::vector<int64_t>> tactics;
         for (auto const& [tileN, runner] : mRunners)
         {
@@ -385,6 +386,9 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
 {
     m.class_<tensorrt_llm::torch_ext::Bf16MoeRunner>("Bf16MoERunner")
         .def(torch::init<int64_t>())
-        .def("get_valid_configs", &tensorrt_llm::torch_ext::Bf16MoeRunner::getValidConfigs)
+        .def("get_valid_configs", &tensorrt_llm::torch_ext::Bf16MoeRunner::getValidConfigs, "",
+            {torch::arg("top_k"), torch::arg("hidden_size"), torch::arg("intermediate_size"),
+                torch::arg("num_local_experts"), torch::arg("num_tokens"),
+                torch::arg("tile_select_num_experts") = int64_t{-1}})
         .def("run_moe", &tensorrt_llm::torch_ext::Bf16MoeRunner::run);
 }

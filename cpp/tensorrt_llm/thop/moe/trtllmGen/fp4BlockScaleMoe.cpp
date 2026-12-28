@@ -634,10 +634,11 @@ public:
 
     // Tuned over the non-fine-grained tile set only: the fine-grained kernels are never profiled,
     // so they reuse the tuned tile with their own default config.
-    [[nodiscard]] std::vector<std::vector<int64_t>> getValidConfigs(
-        int64_t topK, int64_t hiddenSize, int64_t intermediateSize, int64_t numLocalExperts, int64_t numTokens)
+    [[nodiscard]] std::vector<std::vector<int64_t>> getValidConfigs(int64_t topK, int64_t hiddenSize,
+        int64_t intermediateSize, int64_t numLocalExperts, int64_t numTokens, int64_t tileSelectNumExperts = -1)
     {
-        auto chosen = computeSelectedTileN(mSupportedTileN, numTokens, topK, numLocalExperts);
+        int64_t const numExpertsForTile = tileSelectNumExperts > 0 ? tileSelectNumExperts : numLocalExperts;
+        auto chosen = computeSelectedTileN(mSupportedTileN, numTokens, topK, numExpertsForTile);
 
         std::vector<std::vector<int64_t>> result;
         for (int32_t tileN : mSupportedTileN)
@@ -1034,14 +1035,15 @@ public:
         }
     }
 
-    [[nodiscard]] std::vector<std::vector<int64_t>> getValidConfigs(
-        int64_t topK, int64_t hiddenSize, int64_t intermediateSize, int64_t numLocalExperts, int64_t numTokens) const
+    [[nodiscard]] std::vector<std::vector<int64_t>> getValidConfigs(int64_t topK, int64_t hiddenSize,
+        int64_t intermediateSize, int64_t numLocalExperts, int64_t numTokens, int64_t tileSelectNumExperts = -1) const
     {
+        int64_t const numExpertsForTile = tileSelectNumExperts > 0 ? tileSelectNumExperts : numLocalExperts;
+        auto const chosen = computeSelectedTileN(mSupportedTileN, numTokens, topK, numExpertsForTile);
         // returns (tileN, config)
         std::vector<std::vector<int64_t>> tactics;
         for (auto& [tileN, runner] : mRunners)
         {
-            auto chosen = computeSelectedTileN(mSupportedTileN, numTokens, topK, numLocalExperts);
             if (chosen.find(tileN) == chosen.end())
             {
                 continue;
@@ -1122,7 +1124,10 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
 {
     m.class_<tensorrt_llm::torch_ext::FP4BlockScaleMoeRunner>("FP4BlockScaleMoERunner")
         .def(torch::init<int64_t>())
-        .def("get_valid_configs", &tensorrt_llm::torch_ext::FP4BlockScaleMoeRunner::getValidConfigs)
+        .def("get_valid_configs", &tensorrt_llm::torch_ext::FP4BlockScaleMoeRunner::getValidConfigs, "",
+            {torch::arg("top_k"), torch::arg("hidden_size"), torch::arg("intermediate_size"),
+                torch::arg("num_local_experts"), torch::arg("num_tokens"),
+                torch::arg("tile_select_num_experts") = int64_t{-1}})
         .def("get_config_name", &tensorrt_llm::torch_ext::FP4BlockScaleMoeRunner::getConfigName)
         .def("run_moe", &tensorrt_llm::torch_ext::FP4BlockScaleMoeRunner::run)
         .def("run_moe_routing_tables", &tensorrt_llm::torch_ext::FP4BlockScaleMoeRunner::runRoutingTables)
@@ -1137,7 +1142,10 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
         .def("uses_fine_grained_sync", &tensorrt_llm::torch_ext::FP4BlockScaleMoeRunner::usesFineGrainedSync);
     m.class_<tensorrt_llm::torch_ext::FP8FP4BlockScaleMoeRunner>("FP8FP4BlockScaleMoERunner")
         .def(torch::init<int64_t>())
-        .def("get_valid_configs", &tensorrt_llm::torch_ext::FP8FP4BlockScaleMoeRunner::getValidConfigs)
+        .def("get_valid_configs", &tensorrt_llm::torch_ext::FP8FP4BlockScaleMoeRunner::getValidConfigs, "",
+            {torch::arg("top_k"), torch::arg("hidden_size"), torch::arg("intermediate_size"),
+                torch::arg("num_local_experts"), torch::arg("num_tokens"),
+                torch::arg("tile_select_num_experts") = int64_t{-1}})
         .def("run_moe", &tensorrt_llm::torch_ext::FP8FP4BlockScaleMoeRunner::run);
     m.def("set_fine_grained_sync_disabled_override(bool disabled) -> ()",
         &tensorrt_llm::torch_ext::setFineGrainedSyncDisabledOverride);

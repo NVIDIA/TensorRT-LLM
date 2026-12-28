@@ -414,11 +414,14 @@ public:
 
     [[nodiscard]] std::vector<std::vector<int64_t>> getValidConfigs(int64_t topK,
         std::optional<int64_t> const numFusedSharedExpert, int64_t hiddenSize, int64_t intermediateSize,
-        int64_t numLocalExperts, int64_t numTokens) const
+        int64_t numLocalExperts, int64_t numTokens, int64_t tileSelectNumExperts = -1) const
     {
         TORCH_CHECK(numFusedSharedExpert.value_or(0) >= 0, "num_fused_shared_experts must be non-negative.");
         int64_t const totalExpertsPerToken = topK + numFusedSharedExpert.value_or(0);
         int64_t const numTotalLocalExperts = numLocalExperts + numFusedSharedExpert.value_or(0);
+        int64_t const numExpertsForTile
+            = (tileSelectNumExperts > 0 ? tileSelectNumExperts : numLocalExperts) + numFusedSharedExpert.value_or(0);
+        auto const chosen = computeSelectedTileN(mSupportedTileN, numTokens, totalExpertsPerToken, numExpertsForTile);
         // WAR: the small-tile (tileN 8/16) dynB TRTLLM-Gen batched-GEMM cubins flakily hit an
         // illegal memory access (garbage TMA-descriptor pointer, MMU fault in the gemm2 K-loop)
         // when shared experts are fused into the grouped GEMM (num_fused_shared_experts > 0);
@@ -438,7 +441,6 @@ public:
             {
                 continue;
             }
-            auto chosen = computeSelectedTileN(mSupportedTileN, numTokens, totalExpertsPerToken, numTotalLocalExperts);
             if (chosen.find(tileN) == chosen.end())
             {
                 continue;
@@ -550,6 +552,9 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
 {
     m.class_<tensorrt_llm::torch_ext::FP8BlockScaleMoeRunner>("FP8BlockScaleMoERunner")
         .def(torch::init<>())
-        .def("get_valid_configs", &tensorrt_llm::torch_ext::FP8BlockScaleMoeRunner::getValidConfigs)
+        .def("get_valid_configs", &tensorrt_llm::torch_ext::FP8BlockScaleMoeRunner::getValidConfigs, "",
+            {torch::arg("top_k"), torch::arg("num_fused_shared_experts"), torch::arg("hidden_size"),
+                torch::arg("intermediate_size"), torch::arg("num_local_experts"), torch::arg("num_tokens"),
+                torch::arg("tile_select_num_experts") = int64_t{-1}})
         .def("run_moe", &tensorrt_llm::torch_ext::FP8BlockScaleMoeRunner::run);
 }
