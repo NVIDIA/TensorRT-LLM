@@ -56,7 +56,7 @@ index e9702a23..d2f05016 100644
       * @brief Partition drained-but-unbucketed offload tasks into NACKs vs
       * carries (pure function; extracted for direct unit testing).
 diff --git a/mooncake-store/src/file_storage.cpp b/mooncake-store/src/file_storage.cpp
-index 645ac7cf..fb80a022 100644
+index 5212e5c1..db741675 100644
 --- a/mooncake-store/src/file_storage.cpp
 +++ b/mooncake-store/src/file_storage.cpp
 @@ -176,6 +176,24 @@ FileStorage::FileStorage(const FileStorageConfig& config,
@@ -112,7 +112,7 @@ index 645ac7cf..fb80a022 100644
      client_buffer_gc_running_.store(true);
      client_buffer_gc_thread_ =
          std::thread(&FileStorage::ClientBufferGCThreadFunc, this);
-@@ -1403,6 +1435,62 @@ tl::expected<void, ErrorCode> FileStorage::PromoteOneKeyFromLocalDisk(
+@@ -1404,6 +1436,62 @@ tl::expected<void, ErrorCode> FileStorage::PromoteOneKeyFromLocalDisk(
      return {};
  }
  
@@ -175,7 +175,7 @@ index 645ac7cf..fb80a022 100644
  tl::expected<void, ErrorCode> FileStorage::PrefetchKeys(
      const std::vector<std::string>& keys, const std::vector<int64_t>& sizes,
      bool* dram_pressure, PrefetchKeyCallback on_key_done,
-@@ -2073,6 +2161,11 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
+@@ -2074,6 +2162,11 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
              restore_cache_->Clear();
              alloc_result = allocator.allocate(alloc_size);
          }
@@ -187,7 +187,7 @@ index 645ac7cf..fb80a022 100644
          if (!alloc_result) {
              return tl::make_unexpected(ErrorCode::BUFFER_OVERFLOW);
          }
-@@ -2159,9 +2252,85 @@ bool FileStorage::ReleaseBuffer(uint64_t batch_id) {
+@@ -2160,9 +2253,85 @@ bool FileStorage::ReleaseBuffer(uint64_t batch_id) {
                                     held);
          }
      }

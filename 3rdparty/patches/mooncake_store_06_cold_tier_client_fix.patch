@@ -35,7 +35,7 @@ index d4360e6c..e9702a23 100644
      mutable Mutex offloading_mutex_;
      bool GUARDED_BY(offloading_mutex_) enable_offloading_;
 diff --git a/mooncake-store/src/file_storage.cpp b/mooncake-store/src/file_storage.cpp
-index bd566b03..645ac7cf 100644
+index 6d26cde8..5212e5c1 100644
 --- a/mooncake-store/src/file_storage.cpp
 +++ b/mooncake-store/src/file_storage.cpp
 @@ -8,6 +8,8 @@
@@ -180,7 +180,7 @@ index bd566b03..645ac7cf 100644
                      failed_tasks.push_back(task);
                  }
              }
-@@ -1113,7 +1185,7 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
+@@ -1114,7 +1186,7 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
      // Generic removal reclaims files through metadata-checked eviction, not a
      // backend-wide wipe that could remove managed objects or another tenant.
      // === STEP 2: Persist offloaded objects (trigger actual data migration) ===
@@ -189,7 +189,7 @@ index bd566b03..645ac7cf 100644
          auto offload_result = OffloadObjects(offloading_objects);
          if (!offload_result) {
              LOG(ERROR) << "Failed to persist objects with error: "
-@@ -1681,7 +1753,8 @@ tl::expected<void, ErrorCode> FileStorage::BatchLoad(
+@@ -1682,7 +1754,8 @@ tl::expected<void, ErrorCode> FileStorage::BatchLoad(
  tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
      const std::vector<std::string>& keys, const std::string& tenant_id,
      std::unordered_map<std::string, std::vector<Slice>>& batched_slices,
@@ -199,7 +199,7 @@ index bd566b03..645ac7cf 100644
      auto batched_query_results = client_->BatchQuery(keys, tenant_id);
      if (batched_query_results.empty()) {
          return {};
-@@ -1736,31 +1809,109 @@ tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
+@@ -1737,31 +1810,109 @@ tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
      if (remote_keys.empty()) {
          return {};
      }
@@ -331,7 +331,7 @@ index bd566b03..645ac7cf 100644
      const int64_t now_s =
          std::chrono::duration_cast<std::chrono::seconds>(
              std::chrono::steady_clock::now().time_since_epoch())
-@@ -1771,7 +1922,10 @@ tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
+@@ -1772,7 +1923,10 @@ tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
          LOG(WARNING) << "[ColdTier] remote offload fetch ok="
                       << g_remote_fetch_ok.load()
                       << " fail=" << g_remote_fetch_fail.load()
