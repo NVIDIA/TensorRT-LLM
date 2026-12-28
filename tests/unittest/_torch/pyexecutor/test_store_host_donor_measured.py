@@ -395,6 +395,13 @@ def test_a_registry_entry_outlives_its_owners_late_delay(tmp_path, logs):
         with open(path, "w") as handle:
             json.dump({"units": {"owner": unit_at}}, handle)
         assert ("owner" in shd.NodeRegistry(path, "other-job")._all_live()) is kept
+    # A closed donor's retained notice expires even for its own job, since
+    # another PID namespace cannot see its process exit.
+    for age, kept in ((60.0, True), (shd.NodeRegistry.STALE_SECONDS + 1, False)):
+        unit_at = dict(unit, ns="another-namespace", ts=unit["ts"] - age, retained=True, quiet_s=0)
+        with open(path, "w") as handle:
+            json.dump({"units": {"owner": unit_at}}, handle)
+        assert ("owner" in shd.NodeRegistry(path, unit["job"])._all_live()) is kept
     donor.close()
 
 

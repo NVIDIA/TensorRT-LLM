@@ -3314,7 +3314,13 @@ def test_context_server_floor_votes_on_a_zero_share_and_a_settings_error(monkeyp
 
 @pytest.mark.parametrize(
     ("actual", "peer_failed", "refused"),
-    [(4 * GB + (2 << 20), False, False), (5 * GB, False, True), (4 * GB, True, True)],
+    [
+        (4 * GB + (2 << 20), False, False),
+        # Within the physical limit's 8 MiB unit, not the tier quota's 2 MiB one.
+        (4 * GB + (4 << 20), False, True),
+        (5 * GB, False, True),
+        (4 * GB, True, True),
+    ],
 )
 def test_context_server_floor_refuses_a_pool_raised_to_the_allocator_minimum(
     monkeypatch, actual, peer_failed, refused
@@ -3330,7 +3336,9 @@ def test_context_server_floor_refuses_a_pool_raised_to_the_allocator_minimum(
     manager.gpu_pool_byte_limit = 4 * GB + 1
     manager.kv_cache_manager_py_config = SimpleNamespace(cache_tiers=[SimpleNamespace(quota=GB)])
     manager.impl = SimpleNamespace(get_quota=lambda level: actual)
-    monkeypatch.setattr(kvcm, "_gpu_alloc_granularity", lambda quota: 2 << 20)
+    monkeypatch.setattr(
+        kvcm, "_gpu_alloc_granularity", lambda quota: (8 << 20) if quota > 2 * GB else (2 << 20)
+    )
     monkeypatch.setattr(util_mod, "_any_rank_failed", lambda failed, mapping: failed or peer_failed)
     if refused:
         with pytest.raises(ResourceError, match="need at minimum"):
