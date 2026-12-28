@@ -1,13 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Source-level checks of cluster-scope mbarrier waits in the 4x FP4 MLA decode kernel.
+"""Check both ends of cross-CTA handoffs in the 4x FP4 MLA decode kernel.
 
-Peer CTAs write ``sBlockMax``, ``sDenom``, and the landed ``P`` / ``[PSF|META]`` buffers through
-``shared::cluster`` ``st.async`` or ``cp.async.bulk`` with ``mbarrier::complete_tx::bytes``, and
-release credit barriers remotely across CTA pairs. Those releases occur at cluster scope, so the
-receiving CTA must acquire at cluster scope. CTA-scope waits such as ``cute.arch.mbarrier_test_wait``
-or default-scope ``prims.mbarrier_try_wait_parity`` do not synchronize with another CTA under the PTX
-memory model. This test parses the kernel source without requiring a GPU or cutlass installation.
+These CPU checks inspect the source. They do not measure GPU correctness or latency.
 """
 
 import ast
@@ -78,81 +73,163 @@ def test_no_cta_scope_cute_mbarrier_wait_in_4x_kernel(module: ast.Module) -> Non
     )
 
 
-def test_cluster_wait_and_early_probe_helpers_acquire_at_cluster_scope(module: ast.Module) -> None:
-    """Verify _ds_wait_cluster, _ds_seen, and _ds_wait_unless use relaxed cluster waits plus acquire fence."""
-    wait_cluster = _function(module, "_ds_wait_cluster")
-    wc_waits = [c for c in _calls(wait_cluster) if _callee(c) == _TRY_WAIT]
-    assert len(wc_waits) == 1
-    wc_kw = _keywords(wc_waits[0])
-    assert wc_kw.get("scope") == "prims.MBarrierScope.CLUSTER", wc_kw
-    assert wc_kw.get("order") == "prims.MemOrder.RELAXED", wc_kw
-    wc_fences = [
+def _statement_call(stmt: ast.stmt) -> ast.Call:
+    assert isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call), ast.unparse(stmt)
+    return stmt.value
+
+
+def _check_acquire(stmt: ast.stmt) -> None:
+    call = _statement_call(stmt)
+    assert _callee(call) == _FENCE and _arg(call, 0) == "prims.MemOrder.ACQUIRE"
+
+
+def test_cluster_wait_and_early_probe(module: ast.Module) -> None:
+    """A probe cannot suspend. Both first-try success and retries must acquire."""
+    spin = _function(module, "_ds_spin_cluster")
+    (loop,) = spin.body
+    assert isinstance(loop, ast.While)
+    (retry,) = [c for c in _calls(loop.test) if _callee(c) == _TRY_WAIT]
+    (probe,) = [
         c
-        for c in _calls(wait_cluster)
-        if _callee(c) == _FENCE and _arg(c, 0) == "prims.MemOrder.ACQUIRE"
+        for c in _calls(_function(module, "_ds_seen"))
+        if _callee(c) == "prims.mbarrier_wait_parity"
     ]
-    assert len(wc_fences) == 1
-    assert wc_fences[0].lineno > wc_waits[0].lineno
+    assert _arg(probe, 2) == "prims.MBarrierWait.TEST"
+    for call in (probe, retry):
+        assert _keywords(call)["scope"] == "prims.MBarrierScope.CLUSTER"
+        assert _keywords(call)["order"] == "prims.MemOrder.RELAXED"
+    spin_stmt, fence = _function(module, "_ds_wait_cluster").body
+    assert _callee(_statement_call(spin_stmt)) == "_ds_spin_cluster"
+    _check_acquire(fence)
 
-    seen = _function(module, "_ds_seen")
-    seen_waits = [c for c in _calls(seen) if _callee(c) == _TRY_WAIT]
-    assert len(seen_waits) == 1
-    seen_kw = _keywords(seen_waits[0])
-    assert seen_kw.get("time_limit") == "0", seen_kw
-    assert seen_kw.get("scope") == "prims.MBarrierScope.CLUSTER", seen_kw
-    assert seen_kw.get("order") == "prims.MemOrder.RELAXED", seen_kw
 
-    wait_unless = _function(module, "_ds_wait_unless")
-    wu_waits = [c for c in _calls(wait_unless) if _callee(c) == _TRY_WAIT]
-    assert len(wu_waits) == 1
-    wu_kw = _keywords(wu_waits[0])
-    assert wu_kw.get("scope") == "prims.MBarrierScope.CLUSTER", wu_kw
-    assert wu_kw.get("order") == "prims.MemOrder.RELAXED", wu_kw
-    # The acquire fence must run as a top-level statement after the conditional wait so early hits acquire too.
-    top_level_fences = [
-        stmt.value
-        for stmt in wait_unless.body
-        if isinstance(stmt, ast.Expr)
+def test_reuse_acquires_both_credits_even_on_probe_hits(module: ast.Module) -> None:
+    pack = _function(module, "_r93_pack")
+    probes = {
+        ast.unparse(stmt.targets[0]): stmt.value
+        for stmt in pack.body
+        if isinstance(stmt, ast.Assign)
         and isinstance(stmt.value, ast.Call)
-        and _callee(stmt.value) == _FENCE
-        and _arg(stmt.value, 0) == "prims.MemOrder.ACQUIRE"
+        and _callee(stmt.value) == "_ds_seen"
+    }
+    assert {_arg(c, 0) for c in probes.values()} == {"pv_done", "source_done"}
+    kernel = _function(module, "ordered_v30_six_yield_kernel")
+    pack_calls = [c for c in _calls(kernel) if _callee(c) == "_r93_pack"]
+    assert pack_calls and all(_barrier_base(c.args[3]) == "6" for c in pack_calls)
+    (reuse,) = [
+        stmt
+        for stmt in pack.body
+        if isinstance(stmt, ast.If) and any(_callee(c) == "_ds_spin_cluster" for c in _calls(stmt))
     ]
-    assert len(top_level_fences) == 1
-    assert top_level_fences[0].lineno > wu_waits[0].lineno
+    first, second, fence = reuse.body
+    for guard in (first, second):
+        assert isinstance(guard, ast.If)
+        assert isinstance(guard.test, ast.UnaryOp) and isinstance(guard.test.op, ast.Not)
+        probe = probes.pop(ast.unparse(guard.test.operand))
+        (stmt,) = guard.body
+        spin = _statement_call(stmt)
+        assert _callee(spin) == "_ds_spin_cluster"
+        assert list(map(ast.unparse, spin.args)) == list(map(ast.unparse, probe.args))
+    _check_acquire(fence)
 
 
-@pytest.mark.parametrize(
-    ("fn_name", "barrier_expr", "expected_count"),
-    [
-        ("_r93_replay_peer", "full", 1),
-        ("_r93_prep_pv", "bars.subview(DS_BAR_META_LANDED)", 1),
-        ("_r93_issue_pv", "bars.subview(8)", 1),
-        ("_r93_issue_pv", "bars.subview(DS_BAR_META_LANDED)", 1),
-        ("_r93_pack", "bars.subview(ctm.Int32(23) + max_bank)", 1),
-        ("ordered_v30_six_yield_kernel", "bars.subview(DS_BAR_META_FREE)", 2),
-        ("ordered_v30_six_yield_kernel", "bars.subview(7)", 1),
-        ("ordered_v30_six_yield_kernel", "bars.subview(6)", 1),
-        ("ordered_v30_six_yield_kernel", "bars.subview(25)", 1),
-    ],
-)
-def test_shared_cluster_mailbox_and_peer_credit_waits_use_cluster_scope(
-    module: ast.Module,
-    fn_name: str,
-    barrier_expr: str,
-    expected_count: int,
-) -> None:
-    """Verify every shared::cluster mailbox and peer-pair credit wait uses _ds_wait_cluster."""
-    fn = _function(module, fn_name)
-    calls = _calls(fn)
-    cta_waits = [c for c in calls if _callee(c) == "_ds_wait" and _arg(c, 0) == barrier_expr]
-    assert not cta_waits, (
-        f"{fn_name} must not use CTA-scope _ds_wait on {barrier_expr}:\n"
-        + "\n".join(f"  line {c.lineno}: {ast.unparse(c)}" for c in cta_waits)
-    )
-    cluster_waits = [
-        c for c in calls if _callee(c) == "_ds_wait_cluster" and _arg(c, 0) == barrier_expr
-    ]
-    assert len(cluster_waits) == expected_count, (
-        f"expected {expected_count} _ds_wait_cluster call(s) on {barrier_expr} in {fn_name}, "
-        f"found {len(cluster_waits)}"
-    )
+def _barrier_base(expr: ast.expr) -> str:
+    """Identify a barrier family by its base index, independent of the bank variable."""
+    if not isinstance(expr, ast.Call) or _callee(expr) != "bars.subview":
+        return ""
+    index = expr.args[0]
+    if isinstance(index, ast.BinOp) and isinstance(index.op, ast.Add):
+        index = index.left
+    if isinstance(index, ast.Call) and _callee(index) == "ctm.Int32":
+        index = index.args[0]
+    return ast.unparse(index)
+
+
+def test_remote_releases(module: ast.Module) -> None:
+    """Check mapped arrivals and the relayed PTX for pair, P-source and landing credits."""
+    relay = _function(module, "_ur_arrive_remote")
+    (ptx,) = [c for c in _calls(relay) if _callee(c) == "cute_inline_ptx"]
+    assert "mbarrier.arrive.release.cluster.shared::cluster.b64" in ast.literal_eval(ptx.args[0])
+    for name, target in [
+        ("_r93_replay_peer", "23"),
+        ("_ds_load_reg_score_half_and_release", "score_empty"),
+        ("_ds_load_reg_tail_score_half_and_release", "score_empty"),
+        ("_dealloc_tmem_cluster", "tmem_dealloc_mbar"),
+    ]:
+        fn = _function(module, name)
+        (arrive,) = [c for c in _calls(fn) if _callee(c) == "prims.mbarrier_arrive"]
+        assert _keywords(arrive)["scope"] == "prims.MemScope.CLUSTER"
+        assert _keywords(arrive).get("relaxed", "False") == "False"
+        (mapped,) = [c for c in _calls(fn) if _callee(c) == "_mapa_shared_cluster"]
+        assert (_barrier_base(mapped.args[0]) or _arg(mapped, 0)) == target
+    init = _function(module, "_ur_relay_init")
+    slots = {
+        ast.unparse(s.targets[0].slice): _barrier_base(s.value.args[0])
+        for s in init.body
+        if isinstance(s, ast.Assign)
+        and isinstance(s.targets[0], ast.Subscript)
+        and isinstance(s.value, ast.Call)
+        and _callee(s.value) == "_ur_mapa_u32"
+    }
+    assert slots["UR_RELAY_P_CREDIT_BAR"] == "6"
+    assert slots["UR_RELAY_LANDED_BAR"] == "7"
+    assert slots["UR_RELAY_PAIR_BAR"] == "1"
+    for name, slot in [
+        ("_r93_issue_pv", "UR_RELAY_P_CREDIT_BAR"),
+        ("ordered_v30_six_yield_kernel", "UR_RELAY_LANDED_BAR"),
+        ("_ds_pair_sync", "UR_RELAY_PAIR_BAR"),
+    ]:
+        fn = _function(module, name)
+        aliases = {
+            ast.unparse(s.targets[0]): s.value for s in ast.walk(fn) if isinstance(s, ast.Assign)
+        }
+        arrivals = [c for c in _calls(fn) if _callee(c) == "_ur_arrive_remote"]
+        operands = [aliases.get(_arg(c, 0), c.args[0]) for c in arrivals]
+        assert any(isinstance(x, ast.Subscript) and ast.unparse(x.slice) == slot for x in operands)
+
+
+def test_peer_waits_cover_remote_producers(module: ast.Module) -> None:
+    """Only local Q/K TMA loads and intra-CTA payload/prep signals can use a local wait."""
+    local = {"0", "13"} | {"5", "9"}  # Local Q/K loads and local payload/prep signals.
+    remote = set()
+    waited = set()
+    for fn in module.body:
+        if not isinstance(fn, ast.FunctionDef):
+            continue
+        aliases = {
+            ast.unparse(s.targets[0]): _barrier_base(s.value)
+            for s in ast.walk(fn)
+            if isinstance(s, ast.Assign) and _barrier_base(s.value)
+        }
+        calls = _calls(fn)
+        for call in calls:
+            if not call.args:
+                continue
+            name = _callee(call)
+            base = _barrier_base(call.args[0]) or aliases.get(_arg(call, 0))
+            if name in {"_ur_mapa_u32", "_mapa_shared_cluster", "prims.tcgen05_commit"} and base:
+                remote.add(base)
+            if name == "_ds_wait_local":
+                assert base in local, ast.unparse(call)
+            elif name in {"_ds_wait_cluster", "_ds_spin_cluster"} and base:
+                waited.add(base)
+            elif name == _TRY_WAIT:
+                assert fn.name in {"_ds_wait_local", "_ds_spin_cluster"}
+            elif name == "prims.mbarrier_wait_parity":
+                assert fn.name == "_ds_seen"
+        if fn.name in {"_ds_pair_sync", "_dealloc_tmem_cluster"}:
+            assert any(_callee(c) == "_ds_wait_cluster" for c in calls)
+    assert {
+        "1",
+        "6",
+        "7",
+        "8",
+        "11",
+        "21",
+        "23",
+        "25",
+        "DS_BAR_META_LANDED",
+        "DS_BAR_META_FREE",
+    } <= remote
+    assert not remote & local
+    assert remote | {"3", "DS_BAR_V_LANDED"} <= waited
