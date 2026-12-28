@@ -1188,6 +1188,7 @@ class K31DSAtrtllmAttentionMetadata(_EngineDSAtrtllmAttentionMetadata):
         )
         if not (self.block_table_expanded.is_cuda and torch.cuda.is_current_stream_capturing()):
             self.block_table_expanded.zero_()
+            self._forget_expanded_block_table_record()
         self._expanded_block_table_host_clamped = True
         self.host_block_table_expanded = torch.zeros_like(
             self.block_table_expanded,
@@ -1449,6 +1450,7 @@ class K31DSAtrtllmAttentionMetadata(_EngineDSAtrtllmAttentionMetadata):
             and getattr(self, "_indexer_block_offsets_host_clamped", False)
         ):
             self.block_table_expanded.clamp_(min=0)
+        self._forget_expanded_block_table_record()
 
     def prepare_for_indexer_k_cache(self, kv_lens: Optional[torch.Tensor] = None):
         if self.kv_cache_manager is None:
@@ -1843,18 +1845,14 @@ class HelixDSAMetadataMixin:
         self, site: HelixRowCopy, dst: torch.Tensor, host: torch.Tensor, num_rows: int
     ) -> bool:
         """Upload ``host[:num_rows]`` into ``dst[:num_rows]`` through ``site`` unless the buffer's record says it holds
-        them; True if a copy was issued. The record lives with the buffers (``cuda_graph_buffers``, which the decode
-        graphs' metadata share), keyed by the buffer, so a step of another graph's metadata sees what this one wrote."""
-        owner = self.cuda_graph_buffers if self.cuda_graph_buffers is not None else self
-        records = getattr(owner, "_k31_helix_row_uploads", None)
-        if records is None:
-            records = {}
-            owner._k31_helix_row_uploads = records
-        record = records.get(site)
-        if record is None or record.tensor.data_ptr() != dst.data_ptr():
-            record = device_copy.DeviceCopyBuffer(dst, site=site, pin_memory=prefer_pinned())
-            records[site] = record
-        return record.update(host[:num_rows], view=dst[:num_rows])
+        them; True if a copy was issued. The record lives in the DSA copy state of the buffers (``cuda_graph_buffers``,
+        which the decode graphs' metadata share), so a step of another graph's metadata sees what this one wrote, and
+        the pool's release hook drops it."""
+        state = self._get_copy_state(create=True)
+        assert state is not None
+        return state.copies.update(
+            dst, site, host[:num_rows], view=dst[:num_rows], pin_memory=prefer_pinned()
+        )
 
     def _prepare_helix_sparse_rows(self, kv_lens: torch.Tensor) -> None:
         """Lay out one attention row per context request and generation token.
@@ -1905,7 +1903,10 @@ class HelixDSAMetadataMixin:
             self.helix_row_kv_lens_host[:num_rows],
         )
         self._helix_row_upload(
-            HelixRowCopy.PROMPT_LENS, self.helix_row_prompt_lens_cuda, self.helix_row_prompt_lens_cpu, num_rows
+            HelixRowCopy.PROMPT_LENS,
+            self.helix_row_prompt_lens_cuda,
+            self.helix_row_prompt_lens_cpu,
+            num_rows,
         )
         if self._helix_row_upload(
             HelixRowCopy.REQ_IDX, self.helix_row_req_idx_cuda, self.helix_row_req_idx_host, num_rows

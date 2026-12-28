@@ -439,6 +439,7 @@ from tensorrt_llm.quantization import QuantAlgo
 
 from ..input_processor import MEDIA_PLACEHOLDER_TOKEN_ID, moonvit_max_image_grid
 from ..kernels.common.bf16_embed_gather import bf16_embed_gather, can_use_bf16_embed_gather
+from ..ops.attention.decode_page_copies import helix_decode_copy_plan
 from ..ops.comm.oproj_allreduce_push import lamport_workspace, oproj_allreduce_push, push_serves
 from ..ops.comm.seq_parallel_rows_mnnvl import MAX_RANKS as SP_MNNVL_MAX_RANKS
 from ..ops.comm.seq_parallel_rows_mnnvl import (
@@ -460,7 +461,6 @@ from ..ops.moe.moe_head_gemm import HEAD_CONFIGS as _K31_HEAD_CONFIGS
 from ..ops.moe.moe_head_gemm import MIN_ROWS as _K31_MOE_HEAD_MIN_ROWS
 from ..ops.moe.moe_head_gemm import head_config as _k31_head_config
 from ..ops.moe.moe_head_gemm import k31_moe_head_gemm
-from ..ops.attention.decode_page_copies import helix_decode_copy_plan
 from ..ops.moe.moe_head_shard import MAX_ROWS as _K31_HEAD_SHARD_MAX_ROWS
 from ..ops.moe.moe_head_shard import MIN_ROWS as _K31_HEAD_SHARD_MIN_ROWS
 from ..ops.moe.moe_head_shard import compile_shard as _k31_compile_head_shard
@@ -5909,6 +5909,7 @@ class K31DFlashWorker(
         # is taken before the clamp erases the placeholders; it is informative
         # only on the python V2 backend, the cpp one already mapped
         # BAD_PAGE_INDEX to 0.
+        self._forget_ctx_block_tables_record()
         decode_draft_block_table(
             src[self._ctx_pool_idx, :num_seqs, 0],
             self._ctx_block_divisor,

@@ -115,6 +115,9 @@ class UnifiedDraftCacheWorkerMixin:
     # the unified draft cache built them there (_refresh_ctx_block_tables), else None.
     _ctx_kv_manager = None
     _ctx_block_counts_host: Optional[list[int]] = None
+    # The upload record of ``_ctx_block_tables`` on steps that merge its upload into the copy plan's pack; None
+    # after any other write to the table.
+    _ctx_block_tables_record: Optional[device_copy.DeviceCopyBuffer] = None
     _ctx_block_extents: Optional[torch.Tensor] = None
 
     _ctx_window_tap: bool = True
@@ -201,11 +204,36 @@ class UnifiedDraftCacheWorkerMixin:
             (num_slots, max_blocks), dtype=torch.int32, device="cuda"
         )
         self._ctx_block_tables_read = torch.zeros_like(self._ctx_block_tables)
+        self._ctx_block_tables_record = None
         self._ctx_block_indptr = torch.arange(
             0, (num_slots + 1) * max_blocks, max_blocks, dtype=torch.int32, device="cuda"
         )
         self._ctx_block_counts = torch.zeros(num_slots, dtype=torch.long, device="cuda")
         logger.info(f"DFlash: ctx block tables {tuple(self._ctx_block_tables.shape)}")
+
+    def _forget_ctx_block_tables_record(self) -> None:
+        """Forget the upload record of ``_ctx_block_tables`` after a write that bypasses it."""
+        if self._ctx_block_tables_record is not None:
+            self._ctx_block_tables_record.invalidate()
+
+    def _upload_ctx_block_tables(self, table: torch.Tensor, num_seqs: int) -> None:
+        """Upload ``table`` into ``_ctx_block_tables[:num_seqs]``.
+
+        On a step that merges the upload into the copy plan's pack, a record skips an unchanged table and stages only
+        the changed spans of a changed table. Other steps copy the whole table and forget the record.
+        """
+        dst = self._ctx_block_tables[:num_seqs]
+        if not _merges(DraftCacheCopy.BLOCK_TABLES):
+            self._forget_ctx_block_tables_record()
+            _upload(DraftCacheCopy.BLOCK_TABLES, dst, table)
+            return
+        record = self._ctx_block_tables_record
+        if record is None or record.tensor.data_ptr() != self._ctx_block_tables.data_ptr():
+            record = device_copy.DeviceCopyBuffer(
+                self._ctx_block_tables, site=DraftCacheCopy.BLOCK_TABLES, pin_memory=prefer_pinned()
+            )
+            self._ctx_block_tables_record = record
+        record.update(table, view=dst, changed_span=True)
 
     def _reads_shared_manager_offsets(self, draft_kv_cache_manager, attn_metadata) -> bool:
         """Never for a unified draft cache, which keeps its own draft block tables; the engine's answer otherwise."""
@@ -893,6 +921,7 @@ class UnifiedDraftCacheWorkerMixin:
                     f"{type(attn_metadata).__name__} carries no "
                     f"{offsets_name} this iteration."
                 )
+            self._forget_ctx_block_tables_record()
             decode_draft_block_table(
                 src[self._ctx_pool_idx, :num_seqs, 0],
                 self._ctx_block_divisor,
@@ -909,7 +938,7 @@ class UnifiedDraftCacheWorkerMixin:
         table = self._ctx_kv_manager.get_draft_block_table(request_ids[:num_seqs])
         # Pinned: a pageable upload would wait for the step in flight.
         table = maybe_pin_memory(table)
-        _upload(DraftCacheCopy.BLOCK_TABLES, self._ctx_block_tables[:num_seqs], table)
+        self._upload_ctx_block_tables(table, num_seqs)
         counts = [self._ctx_kv_manager.get_draft_num_blocks(rid) for rid in request_ids[:num_seqs]]
         _upload(
             DraftCacheCopy.BLOCK_COUNTS,

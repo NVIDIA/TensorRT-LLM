@@ -136,6 +136,13 @@ def _init_ctx_block_offsets(self, draft_kv_cache_manager, pool, L, nkv, hd, page
     return True
 
 
+def _forget_block_tables_record(self) -> None:
+    """Forget the upload record of ``_ctx_block_tables``, which only the unified draft cache worker keeps."""
+    record = getattr(self, "_ctx_block_tables_record", None)
+    if record is not None:
+        record.invalidate()
+
+
 def _refresh_ctx_block_tables(
     self, attn_metadata, num_seqs: int, request_ids: list[int] | None = None
 ) -> bool:
@@ -156,6 +163,7 @@ def _refresh_ctx_block_tables(
         table = self._ctx_kv_manager.get_draft_block_table(request_ids[:num_seqs])
         # Pinned: a pageable upload would wait for the step in flight.
         table = maybe_pin_memory(table)
+        _forget_block_tables_record(self)
         self._ctx_block_tables[:num_seqs].copy_(table, non_blocking=True)
         counts = [self._ctx_kv_manager.get_draft_num_blocks(rid) for rid in request_ids[:num_seqs]]
         self._ctx_block_counts_host = counts
@@ -208,6 +216,7 @@ def _refresh_unified_block_tables(
     width = min(src.size(-1), self._ctx_block_tables.size(1))
     encoded = src[self._ctx_pool_idx, :num_seqs, 0, :width]
     decoded = torch.div(encoded.clamp(min=0), self._ctx_block_divisor, rounding_mode="floor")
+    _forget_block_tables_record(self)
     self._ctx_block_tables[:num_seqs, :width].copy_(decoded)
     cache_map = self._ctx_kv_manager.kv_cache_map
     counts = []

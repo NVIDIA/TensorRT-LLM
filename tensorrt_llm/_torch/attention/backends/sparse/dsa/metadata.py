@@ -1203,6 +1203,16 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             for candidate in writer_candidates:
                 self._queue_forget_writer_for_owner(candidate, storage_ptrs)
 
+    # Clamped uploads that keep a record and stage only the changed spans of their rows while they merge.
+    # A subclass adds a site here only when its copy plan lists the site in ``changed_span``.
+    _changed_span_clamped_sites: frozenset = frozenset({CopySite.DSA_INDEXER_BLOCK_OFFSETS})
+
+    def _forget_expanded_block_table_record(self) -> None:
+        """Invalidate the upload record of ``block_table_expanded`` after a write that bypasses it."""
+        state = self._get_copy_state(create=False)
+        if state is not None and getattr(self, "block_table_expanded", None) is not None:
+            state.copies.invalidate(self.block_table_expanded)
+
     def _copy_clamped_rows(
         self,
         site: CopySite,
@@ -1226,7 +1236,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 state.clear_clamped(dst_buf)
             state.clamp_once(dst_buf)
             on_drop = state.unclamp_callback(dst_buf) if device_copy.CHECK_MODE else None
-            if site is CopySite.DSA_INDEXER_BLOCK_OFFSETS:
+            if site in self._changed_span_clamped_sites:
                 # DeviceCopyBuffer owns its pinned snapshot on eager fallback, so keep
                 # host rows pageable on unchanged and changed_span decode steps.
                 state.copies.update(
@@ -1243,7 +1253,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 device_copy.copy(site, dst_buf[:num_rows], clamped, on_drop=on_drop)
         else:
             state = self._get_copy_state(create=False, owner=owner)
-            if state is not None and site is CopySite.DSA_INDEXER_BLOCK_OFFSETS:
+            if state is not None and site in self._changed_span_clamped_sites:
                 state.copies.invalidate(dst_buf)
             device_copy.copy(site, dst_buf[:num_rows], src_rows)
             dst_buf.clamp_(min=0)
@@ -2928,6 +2938,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             .index_select(0, req_idx)
             .clamp_(min=0)
         )
+        self._forget_expanded_block_table_record()
 
     def _refresh_expanded_block_table(self, repeat_factor: Optional[int] = None):
         """Refresh the active cache's expanded INDEX_KEY page table."""

@@ -29,9 +29,11 @@ class DecodePage(CopySiteEnum):
 
 
 class HelixRowCopy(CopySiteEnum):
-    """The per-step uploads of a Helix step's sparse attention rows (``HelixDSAMetadataMixin._prepare_helix_sparse_rows``):
-    the rows' KV lengths and prompt lengths, read inside the replayed graph, and their request indices, which the
-    eager block-offset gather reads after a barrier."""
+    """The per-step uploads of a Helix step's sparse attention rows.
+
+    Made by ``HelixDSAMetadataMixin._prepare_helix_sparse_rows``: the rows' KV lengths and prompt lengths, read
+    inside the replayed graph, and their request indices, which the eager block-offset gather reads after a barrier.
+    """
 
     KV_LENS = ("kimi_k31.helix_row_kv_lens", Direction.H2D)
     REQ_IDX = ("kimi_k31.helix_row_req_idx", Direction.H2D)
@@ -123,7 +125,14 @@ HELIX_DECODE_COPIES = CopyPlan(
     | _HELIX_DSA_SITES
     | frozenset(HelixRowCopy)
     | frozenset(DraftCacheCopy),
-    changed_span=frozenset({CopySite.DSA_BLOCK_TABLE, CopySite.DSA_INDEXER_BLOCK_OFFSETS}),
+    changed_span=frozenset(
+        {
+            CopySite.DSA_BLOCK_TABLE,
+            CopySite.DSA_INDEXER_BLOCK_OFFSETS,
+            CopySite.DSA_BLOCK_TABLE_EXPANDED,
+            DraftCacheCopy.BLOCK_TABLES,
+        }
+    ),
     parallel_scatter=True,
     final_flush=InGraph(early_copy=True, prologue_op=scatter_decode_window),
 )

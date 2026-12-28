@@ -585,6 +585,12 @@ class K31HelixDSAMetadata(HelixDSAMetadataMixin, DSAtrtllmAttentionMetadata):
     ``on_update_kv_lens``.
     """
 
+    # The expanded page table of the verify rows changes only when a request gains a page. While it merges into the
+    # copy plan's pack, stage only its changed spans (HELIX_DECODE_COPIES lists the site in ``changed_span``).
+    _changed_span_clamped_sites = frozenset(
+        {CopySite.DSA_INDEXER_BLOCK_OFFSETS, CopySite.DSA_BLOCK_TABLE_EXPANDED}
+    )
+
     #: Set while ``prepare_for_spec_decode`` plans a Helix verify step, whose rows the CuTe DSL paged logits cannot
     #: score.
     _dsl_logits_off = False
