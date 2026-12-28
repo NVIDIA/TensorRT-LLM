@@ -1798,7 +1798,22 @@ class GqaSplitKvDecodeAttnKernel:
             if lane < NQ:
                 sRed[sw, lane] = l_acc[0]
             prims.barrier_cta_sync(BAR_SOFTMAX, thread_count=128)
-            # Partial -> workspace: O^T (thread st owns d = st and 128 + st), then (m, l) per row
+            # Publish the row statistics while the last MMA completes.
+            if sw == 0:
+                if lane < R:
+                    lsum = sRed[0, lane] + sRed[1, lane] + sRed[2, lane] + sRed[3, lane]
+                    mval = -Float32.inf
+                    for k in cutlass.range_constexpr(NQ):
+                        if lane == k:
+                            mval = m_ref[k]
+                    _st_global_v4(
+                        ws_ml_base + ((lane * n_splits + split) * 4) * 4,
+                        mval,
+                        lsum,
+                        Float32(0.0),
+                        Float32(0.0),
+                    )
+            # Each thread stores the output at dimensions st and 128 + st.
             o0 = cute.make_rmem_tensor_like(tSc, Float32)
             o1 = cute.make_rmem_tensor_like(tSc, Float32)
             if n_t > 0:
@@ -1826,20 +1841,8 @@ class GqaSplitKvDecodeAttnKernel:
                     ch_w = (4 * idx) % chunk
                     dst = ws_o_base + ((ch_i * n_splits + split) * chunk_pad + ch_w) * 4
                     _st_global_v4(dst, v4o[0], v4o[1], v4o[2], v4o[3])
-            if sw == 0:
-                if lane < R:
-                    lsum = sRed[0, lane] + sRed[1, lane] + sRed[2, lane] + sRed[3, lane]
-                    mval = -Float32.inf
-                    for k in cutlass.range_constexpr(NQ):
-                        if lane == k:
-                            mval = m_ref[k]
-                    _st_global_v4(
-                        ws_ml_base + ((lane * n_splits + split) * 4) * 4,
-                        mval,
-                        lsum,
-                        Float32(0.0),
-                        Float32(0.0),
-                    )
+            # Publish each partial before the combine warp reads it through the async proxy.
+            cute.arch.fence_proxy("async.global")
         elif warp == 2:
             wwk = cute.make_rmem_tensor((4,), Uint32)
             kvq_k = Float32(0.0)
@@ -1953,42 +1956,37 @@ class GqaSplitKvDecodeAttnKernel:
             while seen < target:
                 _nanosleep(32)
                 seen = _ld_acquire_gpu_u64(cnt)
-        cute.arch.sync_threads()
-
-        # Combine: bulk-copy the splits' chunks to SMEM, reduce with shuffles
-        if n_vec > 0:
-            row0 = o_lo // HEAD_DIM
-            row1 = (o_hi - 1) // HEAD_DIM  # row0 or row0 + 1 (chunk <= 256)
-            if warp == 0:
-                # this CTA's chunk of every split is one contiguous block (chunk-major workspace), and so are the
-                # (m, l) of each of its (at most two) rows: 2-3 bulk copies issued by one lane
-                cute.arch.fence_proxy(
-                    "async.global"
-                )  # acquire (generic proxy) -> bulk reads (async proxy)
-                if lane == 0:
-                    n_ml = row1 - row0 + 1
-                    cute.arch.mbarrier_arrive_and_expect_tx(
-                        comb_bar, n_splits * (chunk_pad + 4 * n_ml) * 4
-                    )
+            # Let the thread that acquired the epoch start the bulk reads before the CTA joins.
+            if n_vec > 0:
+                row0 = o_lo // HEAD_DIM
+                row1 = (o_hi - 1) // HEAD_DIM
+                cute.arch.fence_proxy("async.global")
+                n_ml = row1 - row0 + 1
+                cute.arch.mbarrier_arrive_and_expect_tx(
+                    comb_bar, n_splits * (chunk_pad + 4 * n_ml) * 4
+                )
+                _bulk_g2s(
+                    sComb.iterator.toint(),
+                    ws_o_base + (split * n_splits * chunk_pad) * 4,
+                    n_splits * chunk_pad * 4,
+                    comb_bar.toint(),
+                )
+                _bulk_g2s(
+                    sML0.iterator.toint(),
+                    ws_ml_base + (row0 * n_splits * 4) * 4,
+                    n_splits * 16,
+                    comb_bar.toint(),
+                )
+                if row1 != row0:
                     _bulk_g2s(
-                        sComb.iterator.toint(),
-                        ws_o_base + (split * n_splits * chunk_pad) * 4,
-                        n_splits * chunk_pad * 4,
-                        comb_bar.toint(),
-                    )
-                    _bulk_g2s(
-                        sML0.iterator.toint(),
-                        ws_ml_base + (row0 * n_splits * 4) * 4,
+                        sML1.iterator.toint(),
+                        ws_ml_base + (row1 * n_splits * 4) * 4,
                         n_splits * 16,
                         comb_bar.toint(),
                     )
-                    if row1 != row0:
-                        _bulk_g2s(
-                            sML1.iterator.toint(),
-                            ws_ml_base + (row1 * n_splits * 4) * 4,
-                            n_splits * 16,
-                            comb_bar.toint(),
-                        )
+        cute.arch.sync_threads()
+        if n_vec > 0:
+            row0 = o_lo // HEAD_DIM
             # spin (no suspend hint): every lane of a warp must be awake for the shuffles below
             landed = cute.arch.mbarrier_try_wait(comb_bar, 0)
             while not landed:
