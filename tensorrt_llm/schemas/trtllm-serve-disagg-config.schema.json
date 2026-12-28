@@ -11790,6 +11790,28 @@
               "late_size_per_node"
             ]
           }
+        },
+        {
+          "if": {
+            "properties": {
+              "ssd_tier": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "ssd_tier"
+            ]
+          },
+          "then": {
+            "properties": {
+              "protocol": {
+                "const": "nvlink"
+              }
+            },
+            "required": [
+              "protocol"
+            ]
+          }
         }
       ],
       "description": "Host memory, and optionally GPU memory, this server lends to a Mooncake store pool.\n\nThe worker itself registers the memory with the pool's master, so no KV\nconnector and no helper process is needed; a server that also runs the\n'mooncake-store' connector keeps its connector client separate. Each\nper-node size is split evenly over the node's CPU NUMA nodes and one of\nthis server's ranks per NUMA node registers that share with its memory\nbound there (in a container this needs --cap-add SYS_NICE). Every server\non a node lends the sizes, and in a disaggregated config a top-level\nstore_host_donor is copied into every server section.\nTLLM_DISABLE_STORE_HOST_DONOR=1 turns it off.\n\nWith protocol 'nvlink' the pool is an NVLink pool: every share is EGM\n(host memory the GPUs reach over NVLink-C2C and the NVLink fabric) on a\nMooncake client of its own.",
@@ -12331,7 +12353,7 @@
     },
     "StoreHostDonorSsdTierConfig": {
       "additionalProperties": false,
-      "description": "An SSD tier for every EGM segment this server lends.\n\nEach EGM owner gets a part of the node's SSD capacity in proportion to its\nsegment's share of dram_per_node, under a directory in root. Needs\nTLLM_MOONCAKE_STORE_EGM=1 and a Mooncake build with SSD offload.",
+      "description": "An SSD tier for every EGM segment this server lends.\n\nEach EGM owner gets a part of the node's SSD capacity in proportion to its\nsegment's share of dram_per_node, under a directory in root. Needs\nprotocol 'nvlink' (EGM) and a Mooncake build with SSD offload.",
       "properties": {
         "dram_per_node": {
           "anyOf": [
