@@ -44,6 +44,7 @@ def grouped_gemm_nvfp4_experts(
     situ_beta: float | None = None,
     situ_linear_beta: float | None = None,
     swiglu_limit: float = float("inf"),
+    relu2_clamp: float | None = None,
     memset_stream: torch.cuda.Stream | None = None,
     main_event: torch.cuda.Event | None = None,
     memset_event: torch.cuda.Event | None = None,
@@ -121,10 +122,9 @@ def grouped_gemm_nvfp4_experts(
         if activation_type == ActivationType.SiTu:
             gather_act_kwargs["situ_beta"] = situ_beta
             gather_act_kwargs["situ_linear_beta"] = situ_linear_beta
-        # The clamp is a SwiGLU-only constant: Relu2 layers materialize
-        # act_clamp as +inf, and the kernels reject a finite limit on any
-        # other activation, so only SwiGLU layers forward it.
-        if activation_type == ActivationType.Swiglu:
+        elif activation_type == ActivationType.Relu2 and relu2_clamp is not None:
+            gather_act_kwargs["relu2_clamp"] = relu2_clamp
+        elif activation_type == ActivationType.Swiglu:
             gather_act_kwargs["swiglu_limit_scalar"] = swiglu_limit
 
         if wait_for_input is not None:

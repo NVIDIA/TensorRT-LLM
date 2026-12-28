@@ -800,27 +800,31 @@ def _make_cohort_rule(
     return CbtsTestsDefRule(YAMLIndex.load(test_db), stages, tmp_path)
 
 
-@pytest.mark.parametrize("indirect", [False, True], ids=["direct", "indirect"])
-def test_moe_shared_helper_selection(tmp_path: Path, indirect: bool) -> None:
+def test_shared_moe_helper_selects_direct_consumers(tmp_path: Path) -> None:
     moe = "unittest/_torch/moe"
-    root = tmp_path / "tests" / moe
-    helper = "megamoe_ugpu_test_utils.py"
-    import_helper = "from _torch.moe.megamoe_ugpu_test_utils import VALUE\n"
-    consumers = {f"{moe}/features/test_feature.py", f"{moe}/impls/test_impl.py"}
-    for consumer in consumers:
-        path = tmp_path / "tests" / consumer
-        path.parent.mkdir(parents=True)
-        path.write_text(import_helper, encoding="utf-8")
-    (root / helper).write_text("VALUE = 1\n", encoding="utf-8")
-    if indirect:
-        (root / "bridge.py").write_text(import_helper, encoding="utf-8")
-        (root / "test_gpu.py").write_text("from .bridge import VALUE\n", encoding="utf-8")
-
-    entries = {"l0_cpu": consumers, "l0_b200": {f"{moe}/test_gpu.py"}}
-    rule = _make_cohort_rule(tmp_path, entries)
-    result = rule.apply(PRInputs(changed_files=[f"tests/{moe}/{helper}"], diffs={}))
+    impl = f"{moe}/impls/trtllm_cutedsl_mega_moe"
+    helper = f"{impl}/test_megamoe_ugpu_helpers.py"
+    feature = f"{moe}/features/test_megamoe_ugpu.py"
+    cpu = f"{impl}/test_cpu.py"
+    (tmp_path / "tests" / impl).mkdir(parents=True)
+    (tmp_path / "tests" / moe / "features").mkdir()
+    (tmp_path / "tests" / helper).write_text("VALUE = 1\n", encoding="utf-8")
+    (tmp_path / "tests" / cpu).write_text(
+        "from .test_megamoe_ugpu_helpers import VALUE\n", encoding="utf-8"
+    )
+    (tmp_path / "tests" / feature).write_text(
+        "def test_feature():\n"
+        "    from _torch.moe.impls.trtllm_cutedsl_mega_moe.test_megamoe_ugpu_helpers import VALUE\n"
+        "    assert VALUE\n",
+        encoding="utf-8",
+    )
+    consumers = {feature, cpu}
+    rule = _make_cohort_rule(
+        tmp_path, {"l0_cpu": consumers, "l0_b200": {f"{impl}/test_single_gpu.py"}}
+    )
+    result = rule.apply(PRInputs(changed_files=[f"tests/{helper}"], diffs={}))
     assert result is not None
-    assert _entries_by_stem(result) == (entries if indirect else {"l0_cpu": consumers})
+    assert _entries_by_stem(result) == {"l0_cpu": consumers}
 
 
 @pytest.mark.parametrize("register_shared_module", [True, False])

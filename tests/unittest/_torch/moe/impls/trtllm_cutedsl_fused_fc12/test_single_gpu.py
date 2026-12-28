@@ -15,7 +15,7 @@
 """CuTe DSL MXFP8 fused FC12 weight and scale interleaving."""
 
 import torch
-from _torch.moe import mxfp8_refit_test_utils as mxfp8
+from _torch.moe.moe_test_utils import MXFP8RefitTestUtils as mxfp8
 from _torch.moe.moe_test_utils import finalize_moe_refit, refit_moe_in_buckets
 
 from tensorrt_llm._torch.moe.fused_moe.quantization import (
@@ -25,7 +25,7 @@ from tensorrt_llm._torch.moe.fused_moe.quantization import (
 from tensorrt_llm._torch.utils import unswizzle_sf
 
 
-@mxfp8.requires_mxfp8_moe
+@mxfp8.requires_mxfp8_moe()
 def test_mxfp8_cutedsl_whole_fc1_refit_skips_layout_round_trips(monkeypatch):
     """When w1 and w3 arrive together they overwrite the whole slot, so the
     scale interleave must ride on the raw bytes ahead of the single swizzle
@@ -57,7 +57,7 @@ def test_mxfp8_cutedsl_whole_fc1_refit_skips_layout_round_trips(monkeypatch):
     mxfp8.assert_matches(module, expected, "whole-FC1 refit after finalize")
 
 
-@mxfp8.requires_mxfp8_moe
+@mxfp8.requires_mxfp8_moe()
 def test_mxfp8_cutedsl_layout_is_single_interleave_of_cutlass_layout():
     """The CuTe DSL storage must be exactly one gate/up interleave (granularity
     64 along the expanded intermediate dim) of the Cutlass storage, for the
@@ -105,7 +105,7 @@ def test_mxfp8_cutedsl_layout_is_single_interleave_of_cutlass_layout():
     )
 
 
-@mxfp8.requires_mxfp8_moe
+@mxfp8.requires_mxfp8_moe()
 def test_mxfp8_cutedsl_fc1_weight_is_in_kernel_layout_at_load():
     """White-box: the CuTe DSL FC1 weight is written straight into the gate/up
     interleaved rows while loading, so it already equals the interleave of the

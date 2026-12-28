@@ -128,9 +128,10 @@ def install_ctx_decoder_batch(executor) -> Optional[CtxDecoderBatcher]:
     over final windows and whose scheduler chunks context requests."""
     from ..engine.runners.common import get_speculative_model
     from ..model_engine import ModelEngine
+    from .scheduler import get_llm_scheduler
     from .scheduler_v2 import ContextChunkingPolicy, KVCacheV2Scheduler
 
-    scheduler, engine = executor.scheduler, executor.model_engine
+    scheduler, engine = get_llm_scheduler(executor.scheduler), executor.model_engine
     if not (
         isinstance(engine, ModelEngine)
         and isinstance(scheduler, KVCacheV2Scheduler)
