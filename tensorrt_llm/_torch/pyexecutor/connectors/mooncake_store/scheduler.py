@@ -607,14 +607,17 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
 
         The probe must be at most `PROBE_REUSE_MAX_AGE_S` old and must have
         covered the same candidate window. A block evicted since then fails the
-        load as a clean miss, and the request recomputes. The answer is consumed
-        either way, so a later attempt probes again.
+        load as a clean miss, and the request recomputes. A rank that cannot
+        recover a failed load on its own (tensor-parallel peers share each
+        page) never reuses a probe, since the probe's keys may have outlived
+        their read lease. The answer is consumed either way, so a later
+        attempt probes again.
 
         Returns:
             The probe's hit blocks, or None when the lookup must query the store.
         """
         entry = self._probe_results.pop(request_id, None)
-        if entry is None:
+        if entry is None or getattr(self._worker, "_recover_failed_loads", False) is not True:
             return None
         probe_first, probe_candidates, probe_hit, probed_at = entry
         if (

@@ -3221,6 +3221,15 @@ def test_context_server_keeps_its_free_memory_floor(context_server, budget_gib):
     assert (before, budget) == (100 * GB, budget_gib * GB)
 
 
+def test_context_server_floor_that_leaves_no_kv_memory_is_refused():
+    creator = object.__new__(KvCacheCreator)
+    creator._get_kv_size_per_token = lambda: 1
+    creator._kv_cache_config = KvCacheConfig(context_server_free_gpu_memory_bytes=100 * GB)
+    creator._is_context_server = lambda: True
+    with pytest.raises(ValueError, match="leaves no GPU memory"):
+        creator._cal_max_memory(20 * GB, 120 * GB, 0.75, 0)
+
+
 @pytest.mark.parametrize(
     ("model_margin", "context_server", "expected"),
     [(None, False, None), (None, True, 4 * GB), (8 * GB, True, 8 * GB)],
