@@ -66,6 +66,7 @@ from cutlass.cute import runtime as _crt
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils.smem_allocator import SmemAllocator
 
+from ....build_pool import process_built
 from ....cute_dsl_file_cache import KernelCache
 from . import gvr_topk_decode_self_sampling_bf16 as _bf16
 from . import gvr_topk_decode_self_sampling_fp16 as _fp16
@@ -11400,25 +11401,30 @@ def get_compiled(
         passes n = 0) at dispatch time."""
         nmax = 8 * 32 * int(tpl[0])
 
-        def dispatch(*args):
-            nn = int(args[4])
-            if nn <= 0:
-                nn = int(args[5])
+        def kernel_args(n: int, npad: int) -> tuple:
+            """The ``_get_compiled_lbm`` arguments of a launch whose ABI slot 4 holds ``n`` and
+            slot 5 holds ``npad``. ``npad`` is read only when ``n <= 0``."""
+            nn = n if n > 0 else npad
             lbm = (nn <= nmax) or (adaptive_split > 0 and fused_k >= 2048)
-            return _get_compiled_lbm(
-                tpl,
+            return (
+                tuple(tpl),
                 options_extra,
                 hint_free,
                 prefill,
                 lbm,
                 fused_k,
-                adaptive_split=adaptive_split,
-                adaptive_sms=adaptive_sms,
-                fuse_remap=fuse_remap,
-                remap_bs_shift=remap_bs_shift,
-                remap_sort=remap_sort,
-            )(*args)
+                adaptive_split,
+                adaptive_sms,
+                fuse_remap,
+                remap_bs_shift,
+                remap_sort,
+            )
 
+        def dispatch(*args):
+            n = int(args[4])
+            return _get_compiled_lbm(*kernel_args(n, int(args[5]) if n <= 0 else 0))(*args)
+
+        dispatch.kernel_args = kernel_args
         return dispatch
     else:
         """Compile (or fetch) the gvr_main variant for constexpr tuple
@@ -11595,6 +11601,11 @@ def get_compiled(
         return compiled
 
 
+@process_built(
+    "gvr_topk_decode_self_sampling_lbm",
+    use_build_pool_in_warmup=True,
+    sources=("gvr_topk_decode_self_sampling_bf16.py", "gvr_topk_decode_self_sampling_fp16.py"),
+)
 def _get_compiled_lbm(
     tpl: tuple,
     options_extra: str = "",
