@@ -1371,10 +1371,20 @@ class RADIOVisionModel(PreTrainedModel):
         }
         renamed_weights = modeling_utils.rename_weights_with_regex(
             pattern_mapping, converted_weights)
+        # FP8 linear layers register derived/optional input scales (computed or
+        # cleared in Stage 2) and NVFP4 KV-cache scales unused by a ViT.
+        optional_block_params = frozenset({
+            "input_scale",
+            "inv_input_scale",
+            "kv_scales",
+            "inv_kv_scales",
+        })
         missing_block_keys = []
         for m in deferred_block_keys:
             rel_key = modeling_utils.strip_torch_compile_wrapper(
                 m[len('model.'):])
+            if rel_key.rsplit('.', 1)[-1] in optional_block_params:
+                continue
             parts = rel_key.rsplit('.', 2)
             if (len(parts) == 3
                     and parts[1] in modeling_utils.FUSED_MODULE_COMPONENTS):
