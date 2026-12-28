@@ -352,13 +352,15 @@ def _dkg_obar_interleaved():
     weight.copy_(torch.ones_like(weight, dtype=torch.bfloat16))
     scales.fill_(127)
     latent.zero_()
+    info = torch.finfo(latent.dtype)
     if rank == 0:
-        latent.view(torch.int16)[:2, 0] = 0x0081
-        latent.view(torch.int16)[1, 512] = -128
+        latent[:2, 0] = info.tiny * (1 + info.eps)  # BF16 bits 0x0081
+        latent[1, 512] = -info.tiny  # BF16 bits 0x8080
     if rank == 1:
-        latent.view(torch.int16)[0, 0] = -128
+        latent[0, 0] = -info.tiny
     graph.replay()
-    assert (outputs[1][0][:2].view(torch.int16) == 1).all()
+    bits = outputs[1][0][:2].view(torch.int16)
+    torch.testing.assert_close(bits, torch.ones_like(bits), rtol=0, atol=0)
 
 
 def _run_fabric(size):
