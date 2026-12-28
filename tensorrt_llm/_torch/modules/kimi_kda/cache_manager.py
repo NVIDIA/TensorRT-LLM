@@ -2134,7 +2134,7 @@ class KDAReplayHost(_KDAReplayHostBase):
         if not is_blackwell_datacenter():
             raise ValueError("Native KDA 2FP4 replay requires Blackwell SM100/SM103.")
         if spec_config is not None and model is not None:
-            # DSpark's inverse decay can overflow for larger gate magnitudes.
+            # DSpark multiplies two exponentials, and the inverse decay overflows FP32 above about 88.
             from .kimi_kda_mixer import KimiKDALinearAttention
 
             bounds = {
@@ -2156,6 +2156,7 @@ class KDAReplayHost(_KDAReplayHostBase):
                 raise ValueError("KDA 2FP4 replay requires BF16 activations.")
             if state_layout.conv_state_shape[-1] != 3:
                 raise ValueError("KDA 2FP4 replay requires Conv4.")
+        # Packed checkpoints and their history replace both draft records and MTP replay caches.
         return dict(kda_2fp4_replay=True, kda_draft_records=False, kda_mtp_replay=False)
 
     def _initialize_spec_state(self) -> KDAIntermediateState | KDAReplayState | None:
@@ -2697,7 +2698,8 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, KDAReplayHost, MambaHybridCach
 
     @staticmethod
     def validate_recurrent_transfer(backend: str | None, runtime: str | None) -> None:
-        """Only Python NIXL transfers the KDA recurrent state."""
+        """Reject routes that would serve incorrect results by omitting the KDA recurrent state."""
+        # Model loading resolves NIXL's auto runtime to Python, but some callers skip model defaults.
         if runtime != "PYTHON" or backend != "NIXL":
             raise ValueError(
                 "Kimi K3 disaggregated serving requires the Python "

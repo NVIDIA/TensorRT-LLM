@@ -227,12 +227,12 @@ _SHARED_MTP_KV_CACHE_MODEL_TYPES: set[str] = set()
 
 
 def register_shared_mtp_kv_cache(*model_types: str) -> None:
-    """Declare checkpoint types whose MTP layers share the target's cache."""
+    """Register the ``model_type`` values whose MTP layers share the target's cache."""
     _SHARED_MTP_KV_CACHE_MODEL_TYPES.update(model_types)
 
 
 def requires_shared_mtp_kv_cache(pretrained_config: Any) -> bool:
-    """Check the checkpoint policy even when the config omits its architecture."""
+    """Return whether ``model_type`` requires a shared MTP cache, even without an architecture name."""
     model_type = getattr(pretrained_config, "model_type", None)
     if not model_type:
         return False

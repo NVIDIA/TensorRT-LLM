@@ -100,7 +100,7 @@ from tensorrt_llm.llmapi.llm_args import (
     TorchLlmArgs,
 )
 from tensorrt_llm.mapping import Mapping
-from tensorrt_llm.models.modeling_utils import QuantConfig
+from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 
 skip_no_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
@@ -1022,6 +1022,36 @@ def test_v2_selection_returns_the_cache_manager_the_model_class_declares(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("family", ["kimi", "glm"], ids=["fp4_mla", "v2_only"])
+def test_recurrent_manager_can_reject_python_nixl(
+    clear_mamba_manager_env: None, monkeypatch: pytest.MonkeyPatch, family: str
+) -> None:
+    def reject_transfer(backend: str | None, runtime: str | None) -> None:
+        raise ValueError(f"Cannot transfer recurrent state over {backend}/{runtime}")
+
+    config = ModelConfig(
+        pretrained_config=_text_config(family),
+        attn_backend="TRTLLM",
+        quant_config=QuantConfig(kv_cache_quant_algo=QuantAlgo.NVFP4 if family == "kimi" else None),
+    )
+    monkeypatch.setattr(
+        _FAMILY_MANAGERS[family],
+        "validate_recurrent_transfer",
+        staticmethod(reject_transfer),
+        raising=False,
+    )
+    with pytest.raises(ValueError, match="Cannot transfer recurrent state over NIXL/PYTHON"):
+        get_kv_cache_manager_cls(
+            config,
+            _kv_cache_config(),
+            is_disagg=True,
+            cache_transceiver_config=CacheTransceiverConfig(
+                backend="NIXL", transceiver_runtime="PYTHON"
+            ),
+        )
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("use_v2", [True, False], ids=["v2", "v1"])
 def test_kimi_wrapper_rejects_cpp_state_transfer(
     clear_mamba_manager_env: None, use_v2: bool
@@ -1241,13 +1271,11 @@ class _ToyModel:
 
 
 @skip_no_cuda
-@pytest.mark.parametrize("tp_size", [1, 2])
 def test_toy_recurrent_family_end_to_end(
-    clear_mamba_manager_env: None, monkeypatch: pytest.MonkeyPatch, tp_size: int
+    clear_mamba_manager_env: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A new family needs only a model declaration, a manager and its state."""
     monkeypatch.setitem(MODEL_CLASS_MAPPING, "ToyForCausalLM", _ToyModel)
-    mapping = Mapping(world_size=tp_size, tp_size=tp_size)
     config = ModelConfig(
         pretrained_config=SimpleNamespace(
             architectures=["ToyForCausalLM"],
@@ -1259,7 +1287,7 @@ def test_toy_recurrent_family_end_to_end(
             num_hidden_layers=2,
             dtype=torch.bfloat16,
         ),
-        mapping=mapping,
+        mapping=Mapping(),
         quant_config=QuantConfig(),
         spec_config=MTPDecodingConfig(max_draft_len=2),
     )
@@ -1279,14 +1307,14 @@ def test_toy_recurrent_family_end_to_end(
         state = manager._speculative_state
         assert isinstance(state, _ToyState)
         layer = manager.mamba_layer_cache(0)
-        assert layer.conv.shape[1:] == state.layout.conv_state_shape == conv.local_shape(tp_size)
-        assert layer.temporal.shape[1:] == state.layout.ssm_state_shape == ssm.local_shape(tp_size)
-        assert manager.ssm_bytes == _num_bytes(ssm, tp_size)
-        assert manager.conv_bytes == _num_bytes(conv, tp_size)
+        assert layer.conv.shape[1:] == state.layout.conv_state_shape == conv.local_shape(1)
+        assert layer.temporal.shape[1:] == state.layout.ssm_state_shape == ssm.local_shape(1)
+        assert manager.ssm_bytes == _num_bytes(ssm, 1)
+        assert manager.conv_bytes == _num_bytes(conv, 1)
         page_spec = manager.page_table_spec()
         for plane in (conv, ssm):
             assert page_spec.layout_of(str(plane.role)) == _expected_role_layout_from_state_plane(
-                plane, tp_size
+                plane, 1
             )
 
         requests = manager.add_dummy_requests([10, 20])

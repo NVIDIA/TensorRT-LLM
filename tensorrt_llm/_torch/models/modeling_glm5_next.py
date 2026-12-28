@@ -643,7 +643,7 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
 
     @staticmethod
     def allows_separate_draft_kv_cache(pretrained_config: Any) -> bool:
-        """The target and draft share glm_kpool slot tables in the recurrent metadata."""
+        """Share the target cache because ``draft_kv_cache_context`` does not switch the glm_kpool slot tables."""
         return False
 
     @staticmethod

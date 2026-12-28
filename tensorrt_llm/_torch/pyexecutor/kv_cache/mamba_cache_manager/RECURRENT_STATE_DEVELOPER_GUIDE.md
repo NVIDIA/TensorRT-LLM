@@ -239,6 +239,11 @@ Add a fixture to `test_recurrent_state_spec.py` that exercises the new dependenc
 | `get_recurrent_state_dtype` or `@recurrent_state_dtypes` | Automatic SSM cache dtype and validation or coercion of explicit requests |
 | `get_recurrent_kv_cache_manager_cls` | The V2 manager class of the family. A staticmethod of the model class; `DecoderModelForCausalLM` returns `None`, and a VLM wrapper forwards it as it forwards the declaration. A Modeling V2 family without a built-in class declares a manager selector beside its state selector. `get_kv_cache_manager_cls` returns this class on the V2 route. A model can replace the resolved class with a subclass through `RuntimeHooks.kv_cache_manager_cls` |
 | `requires_kv_cache_manager_v2` | Whether V2 is the only route the model supports, which GLM5Next declares. Model loading and `get_kv_cache_manager_cls` then reject a setting that leads to a V1 manager |
+| `allows_separate_draft_kv_cache` | Return `False` on the model class if MTP must share the target cache. `update_spec_config_from_model_config` honors a denial from either the target or the registered model. |
+| `register_shared_mtp_kv_cache` | Register the family's `model_type` values in `routing.py`. `resolve_allows_separate_draft_kv_cache` also checks these values when the checkpoint omits `architectures`. |
+| `validate_recurrent_transfer` | In disaggregated serving, `get_kv_cache_manager_cls` passes the backend and runtime to the family manager. Raise `ValueError` for unsupported routes, including Python NIXL if necessary. |
+| `supports_kda_2fp4_replay` | Set this flag on managers that support packed KDA replay. `get_kv_cache_manager_cls` checks the flag and the presence of the option resolver. |
+| `kda_2fp4_replay_options` | `_create_kv_cache_manager` calls this resolver before allocation. `KDAReplayHost` validates the model, speculative configuration and state layout, then returns the constructor options. |
 | The V2 manager subclass of the family | Which manager implements the cache, and what its construction needs; see "Construction" below |
 | `MambaState` and the region providers | The family's algorithm over state slots and the memory beyond the base state |
 | `RuntimeHooks`, `get_preferred_kv_cache_manager_version`, `get_preferred_transceiver_runtime` | Unsupported combinations and model-level runtime facts |
@@ -603,6 +608,7 @@ runtime layout rather than checking for `MambaHybridCacheManagerV2`:
    backbone. Accept both the composite config and the text config used to build that model.
    Forward `requires_kv_cache_manager_v2` when the model overrides it. The loader reads it on
    the wrapper class.
+   Forward `allows_separate_draft_kv_cache` when the text model declares an MTP cache policy.
 4. Return `True` from `requires_kv_cache_manager_v2` unless the V1 hybrid managers hold the
    family's state. They hold it only for a family with a branch in
    `legacy_recurrent_manager_arguments` (`mamba_cache_manager/legacy.py`); for any other family,

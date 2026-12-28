@@ -932,7 +932,12 @@ def test_mtp_rejects_unsupported_attention_dp_lm_head_sharding():
     [
         (_config(), None, False),
         (_config().text_config, None, False),
-        (_config(), DecoderModelForCausalLM, False),
+        (
+            SimpleNamespace(architectures=["Glm5NextForConditionalGeneration"]),
+            DecoderModelForCausalLM,
+            False,
+        ),
+        (SimpleNamespace(num_nextn_predict_layers=1), Glm5NextForCausalLM, False),
         (SimpleNamespace(architectures=["Glm5NextForCausalLM"]), None, False),
         (SimpleNamespace(architectures=["Glm5NextForConditionalGeneration"]), None, False),
         (SimpleNamespace(model_type="glm5_next_text", num_nextn_predict_layers=1), None, False),
@@ -943,6 +948,7 @@ def test_mtp_rejects_unsupported_attention_dp_lm_head_sharding():
         "glm5_next",
         "glm5_next_text",
         "target_without_hook",
+        "target_requires_shared_cache",
         "text_without_model_type",
         "composite_without_model_type",
         "text_without_architecture",

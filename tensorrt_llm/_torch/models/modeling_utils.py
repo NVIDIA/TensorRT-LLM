@@ -1872,7 +1872,7 @@ def resolve_allows_separate_draft_kv_cache(
     pretrained_config: Any,
     model_cls: Optional[type] = None,
 ) -> bool:
-    """Keep one cache if the target, registered architecture or checkpoint type requires it."""
+    """Return True unless the target, registered model or ``model_type`` requires a shared MTP cache."""
     from ..modeling_v2._router_index import requires_shared_mtp_kv_cache
 
     return _declared_by_model(
