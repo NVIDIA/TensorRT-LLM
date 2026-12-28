@@ -24,9 +24,7 @@ Copyright 2024 The Abseil Authors
 Copyright 2024 The Abseil Authors.
 Copyright 2025 Google Inc. All Rights Reserved.
 Copyright 2025 The Abseil Authors
-Copyright 2025 The Abseil Authors.
 Copyright 2026 The Abseil Authors
-Copyright 2026 The Abseil Authors.
 ```
 
 ### License Text
