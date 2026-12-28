@@ -1531,7 +1531,11 @@ def _is_bf16_value(value: float) -> bool:
     """Whether ``value`` (rounded to FP32) is exactly a BF16 value."""
     import struct
 
-    return not struct.unpack("<I", struct.pack("<f", value))[0] & 0xFFFF
+    try:
+        bits = struct.unpack("<I", struct.pack("<f", value))[0]
+    except OverflowError:
+        return False
+    return bits != 0 and not bits & 0xFFFF
 
 
 def swiglu_out_supported(m: int, k: int, weight: torch.Tensor, limit: Optional[float]) -> bool:
@@ -1679,7 +1683,8 @@ def mxfp8_linear_scale(module: torch.nn.Module, *, refresh: bool = False) -> Opt
         # Refit must preserve the address that captured projections read.
         if cached.shape != lin.shape or cached.dtype != lin.dtype or cached.device != lin.device:
             raise ValueError("Refit changed the layout of the cached MXFP8 scales")
-        cached.copy_(lin)
+        with torch.inference_mode():
+            cached.copy_(lin)
         return cached
     module._lowm_scale_lin = lin
     return lin

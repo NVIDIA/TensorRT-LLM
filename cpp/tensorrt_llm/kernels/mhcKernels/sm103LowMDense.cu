@@ -17,6 +17,7 @@
 
 #include "tensorrt_llm/common/assert.h"
 #include "tensorrt_llm/common/cudaUtils.h"
+#include "tensorrt_llm/common/envUtils.h"
 #include "tensorrt_llm/kernels/mhcKernels/sm103MhcKernels.h"
 
 TRTLLM_NAMESPACE_BEGIN
@@ -26,7 +27,6 @@ namespace kernels::mhc::sm103
 #if !defined(PLACEHOLDER_KERNELS)
 namespace
 {
-// Only immutable weights and scales can be prefetched before the dependency wait.
 __device__ __forceinline__ void pdlWait()
 {
 #if __CUDA_ARCH__ >= 900
@@ -44,13 +44,14 @@ __device__ __forceinline__ void pdlLaunchDependents()
 __device__ __forceinline__ uint4 ldGlobalCsV4(void const* ptr)
 {
     uint4 v;
-    asm("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
+    asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
     return v;
 }
 
 __device__ __forceinline__ void ldGlobalV8B32(void const* ptr, uint32_t (&out)[8])
 {
-    asm("ld.global.ca.v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+    asm volatile(
+        "ld.global.ca.v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
         : "=r"(out[0]), "=r"(out[1]), "=r"(out[2]), "=r"(out[3]), "=r"(out[4]), "=r"(out[5]), "=r"(out[6]), "=r"(out[7])
         : "l"(ptr));
 }
@@ -80,8 +81,10 @@ __device__ __forceinline__ void fp8x4ToBf16x4S2(uint32_t x, uint32_t s2, uint32_
 
 __device__ __forceinline__ uint32_t u8ToS2(uint32_t b)
 {
-    uint32_t s = (b & 0xFFu) << 23;
-    return s | (s >> 16);
+    b &= 0xffU;
+    // UE8M0 includes 2^-127 and a NaN code. Duplicate the selected byte only.
+    uint32_t const lane = b == 0 ? 0x0040U : (b == 255 ? 0x7fc0U : b << 7);
+    return lane | (lane << 16);
 }
 
 __device__ __forceinline__ uint32_t f32x2ToBf16x2(float lo, float hi)
@@ -141,7 +144,7 @@ void launchPdl(KernelT kernel, int grid_x, int block_x, size_t smem_bytes, cudaS
 
     cudaLaunchAttribute attr{};
     attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
-    attr.val.programmaticStreamSerializationAllowed = 1;
+    attr.val.programmaticStreamSerializationAllowed = tensorrt_llm::common::getEnvEnablePDL();
     cfg.attrs = &attr;
     cfg.numAttrs = 1;
     cudaError_t err = cudaLaunchKernelEx(&cfg, kernel, args...);
@@ -156,6 +159,7 @@ __global__ __launch_bounds__(kWarps * 32, kMinBlocks) void routerKernel(
     extern __shared__ __align__(16) float s_red[]; // [kWarps][8][8]
 
     int const bidx = blockIdx.x;
+    pdlWait();
     int const tid = threadIdx.x;
     int const warp = tid >> 5;
     int const lane = tid & 31;
@@ -174,7 +178,6 @@ __global__ __launch_bounds__(kWarps * 32, kMinBlocks) void routerKernel(
         wb[c] = ldGlobalCsV4(b_r + k_off + 8);
     }
 
-    pdlWait();
     pdlLaunchDependents();
     asm volatile("" : "+l"(A)::"memory");
 
@@ -219,6 +222,7 @@ __global__ __launch_bounds__(kWarps * 32, kMinBlocks) void gateUpKernel(int M, i
     extern __shared__ __align__(16) float s_red[]; // [kWarps][8][16]
 
     int const bidx = blockIdx.x;
+    pdlWait();
     int const tid = threadIdx.x;
     int const warp = tid >> 5;
     int const lane = tid & 31;
@@ -231,8 +235,8 @@ __global__ __launch_bounds__(kWarps * 32, kMinBlocks) void gateUpKernel(int M, i
     uint32_t spack[kSPack];
     uint8_t const* gateWeight = B + int64_t(out_col0 + r) * kK;
     uint8_t const* upWeight = B + int64_t(half_n + out_col0 + r) * kK;
-    uint8_t const* sg = S + int64_t(out_col0 + r) * kSCols;
-    uint8_t const* su = S + int64_t(half_n + out_col0 + r) * kSCols;
+    uint8_t const volatile* sg = S + int64_t(out_col0 + r) * kSCols;
+    uint8_t const volatile* su = S + int64_t(half_n + out_col0 + r) * kSCols;
 
 #pragma unroll
     for (int p = 0; p < kSPack; ++p)
@@ -256,7 +260,6 @@ __global__ __launch_bounds__(kWarps * 32, kMinBlocks) void gateUpKernel(int M, i
         spack[p] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
     }
 
-    pdlWait();
     pdlLaunchDependents();
     asm volatile("" : "+l"(A)::"memory");
 

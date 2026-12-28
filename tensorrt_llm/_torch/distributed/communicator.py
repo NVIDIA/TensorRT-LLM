@@ -220,6 +220,29 @@ class _ObjectSendHandle(Protocol):
         ...
 
 
+@contextmanager
+def replica_setup(mapping: Mapping, stage: str) -> Generator[None, None, None]:
+    """Converge local or TP-local setup failures before the next session collective.
+
+    All live workers must enter in the same order. This cannot recover a failed
+    process or an error inside a collective that has not returned on every rank.
+    """
+    if getattr(mapping, "moe_replica_size", 1) != 3:
+        yield
+        return
+    error = None
+    try:
+        yield
+    except Exception as exc:  # noqa: BLE001 -- propagate only after the vote
+        error = exc
+    status = None if error is None else f"{type(error).__name__}: {error}"
+    outcomes = Distributed.get(mapping).allgather(status)
+    for rank, failure in enumerate(outcomes):
+        if failure is not None:
+            raise RuntimeError(
+                f"Replica {stage} failed on rank {rank}: {failure}") from error
+
+
 class Distributed(ABC):
 
     if TYPE_CHECKING:

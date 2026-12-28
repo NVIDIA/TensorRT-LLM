@@ -49,6 +49,12 @@ class Csa2ObPartials:
     layout: StreamKLayout
 
 
+def _aligned(t: torch.Tensor) -> torch.Tensor:
+    if not t.is_contiguous():
+        return t.contiguous()
+    return t.clone() if t.data_ptr() % 16 else t
+
+
 def hc_dkg_obar(
     latent, weight, scales, residual, post, comb, pre, norm, eps, global_scale, lamport
 ):
@@ -60,11 +66,11 @@ def hc_dkg_obar(
         latent,
         weight,
         scales,
-        residual,
-        post.view(6, 4),
-        comb.view(6, 4, 4),
-        pre.view(6, 4),
-        norm,
+        _aligned(residual),
+        _aligned(post).view(6, 4),
+        _aligned(comb).view(6, 4, 4),
+        _aligned(pre).view(6, 4),
+        _aligned(norm),
         global_scale.view(1),
         local,
         multicast,
@@ -363,6 +369,29 @@ class LamportAllReduce:
         return self.table
 
 
+def validate_replica_transport(mapping, strategy, *, require_mnnvl: bool) -> None:
+    """Check local launch prerequisites before any TP group allocates."""
+    from tensorrt_llm._ipc_utils import can_access_peer
+
+    from ...distributed.ops import AllReduceStrategy, MNNVLAllReduce
+
+    if torch.cuda.get_device_capability() != (10, 3) or torch.cuda.is_current_stream_capturing():
+        raise ValueError("Replica setup requires SM103 outside capture")
+    if mapping.is_multi_node():
+        if strategy in (
+            AllReduceStrategy.AUTO,
+            AllReduceStrategy.MNNVL,
+        ) and MNNVLAllReduce.is_mnnvl(mapping, torch.bfloat16):
+            return
+    elif (
+        not require_mnnvl
+        and strategy in (AllReduceStrategy.AUTO, AllReduceStrategy.ONESHOT)
+        and can_access_peer(mapping)
+    ):
+        return
+    raise ValueError("Unsupported TP transport for MoE replicas")
+
+
 class ReplicaLamportWorkspace:
     """One multicast domain for the six-row verification step of three TP8 replicas."""
 
@@ -376,41 +405,53 @@ class ReplicaLamportWorkspace:
         from tensorrt_llm._utils import mpi_comm
         from tensorrt_llm.bindings.internal.runtime import McastGPUBuffer
 
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("Create the replica workspace before graph capture")
-        if torch.cuda.get_device_capability() != (10, 3):
-            raise ValueError("The replica workspace requires SM103")
+        from ...distributed.communicator import replica_setup
+        from ...memory.monitor.providers import register_component
+        from ...memory.monitor.providers.comm import ReplicaMulticastProvider
+
         comm = mpi_comm()
-        if (
-            comm.Get_size() != 24
-            or comm.Get_rank() != mapping.rank
-            or mapping.tp_size != self.nranks
-            or mapping.moe_replica_size != 3
-            or mapping.world_size != 24
-        ):
-            raise ValueError(
-                "The replica workspace requires a 24-rank MPI session with three TP8 groups"
+        with replica_setup(mapping, "multicast admission"):
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("Create the replica workspace before graph capture")
+            if torch.cuda.get_device_capability() != (10, 3):
+                raise ValueError("The replica workspace requires SM103")
+            if (
+                comm.Get_size() != 24
+                or comm.Get_rank() != mapping.rank
+                or mapping.tp_size != self.nranks
+                or mapping.moe_replica_size != 3
+                or mapping.world_size != 24
+            ):
+                raise ValueError(
+                    "The replica workspace requires a 24-rank MPI session with three TP8 groups"
+                )
+            self.rank = mapping.tp_rank
+            self.replica = mapping.moe_replica_rank
+            self.rows = slice(2 * self.replica, 2 * self.replica + 2)
+        with replica_setup(mapping, "multicast buffers"):
+            self.handle = McastGPUBuffer(
+                3 * self.buffer_bytes,
+                24,
+                mapping.rank,
+                torch.cuda.current_device(),
+                True,
+                comm.py2f(),
             )
-        self.rank = mapping.tp_rank
-        self.replica = mapping.moe_replica_rank
-        self.rows = slice(2 * self.replica, 2 * self.replica + 2)
-        self.handle = McastGPUBuffer(
-            3 * self.buffer_bytes, 24, mapping.rank, torch.cuda.current_device(), True, comm.py2f()
-        )
-        shape = (3 * self.buffer_bytes // 4,)
-        self.local = self.handle.get_uc_buffer(mapping.rank, shape, torch.float32, 0)
-        self.multicast = self.handle.get_mc_buffer(shape, torch.float32, 0)
-        self.local.fill_(-0.0)
-        device = self.local.device
-        self.flags = torch.tensor(
-            [0, 2, self.buffer_bytes, 0, 0, 0, 0, 0, 0], dtype=torch.uint32, device=device
-        )
-        self.table = torch.tensor(
-            [self.local.data_ptr(), self.multicast.data_ptr(), self.flags.data_ptr()],
-            dtype=torch.int64,
-            device=device,
-        )
-        torch.cuda.current_stream().synchronize()
+            shape = (3 * self.buffer_bytes // 4,)
+            self.local = self.handle.get_uc_buffer(mapping.rank, shape, torch.float32, 0)
+            self.multicast = self.handle.get_mc_buffer(shape, torch.float32, 0)
+            self.local.fill_(-0.0)
+            device = self.local.device
+            self.flags = torch.tensor(
+                [0, 2, self.buffer_bytes, 0, 0, 0, 0, 0, 0], dtype=torch.uint32, device=device
+            )
+            self.table = torch.tensor(
+                [self.local.data_ptr(), self.multicast.data_ptr(), self.flags.data_ptr()],
+                dtype=torch.int64,
+                device=device,
+            )
+            torch.cuda.current_stream().synchronize()
+            register_component(ReplicaMulticastProvider, self.local, torch.cuda.current_device())
         ready = comm.Ibarrier()
         deadline = time.monotonic() + 60
         while not ready.Test():
@@ -986,8 +1027,8 @@ def mhc_allreduce_post_collapse_norm(
             x_partial.latent,
             x_partial.weight,
             x_partial.scales,
-            residual_prev,
-            post_mix_prev.float().contiguous(),
+            res_flat.view_as(residual_prev),
+            post_mix_prev.float(),
             comb_mix_prev.float().contiguous(),
             pre_mix.float().contiguous(),
             norm_weight.bfloat16().contiguous(),
@@ -1027,8 +1068,7 @@ def mhc_allreduce_post_collapse_norm(
     table = allreduce.prepare(allreduce.nranks * m * hidden * res_flat.element_size())
     # A contiguous offset view can still violate the compiled kernel's 16-byte alignment.
     res_flat, post, comb, pre, weight, fc2, scales, perm, shared = [
-        t.clone() if t.data_ptr() % 16 else t
-        for t in (res_flat, post, comb, pre, weight, fc2, scales, perm, shared)
+        _aligned(t) for t in (res_flat, post, comb, pre, weight, fc2, scales, perm, shared)
     ]
     # Unfinalized MoE uses shared as x too; keep the alias to avoid a second copy.
     x = (

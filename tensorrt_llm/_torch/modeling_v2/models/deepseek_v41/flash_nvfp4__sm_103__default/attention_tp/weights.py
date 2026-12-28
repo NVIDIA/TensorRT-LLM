@@ -119,9 +119,10 @@ def load_shared_expert(se, weights: dict, prefix: str, device, tp: int, rank: in
                 "expert is E4M3 in the checkpoint)"
             )
         # as stock: dequantized on the GPU, requantized on the host (no load-time device temporaries left in the cache)
-        q, tiles = requantize_block128(
-            dequant_block32(t, weights[prefix + f"{w}.scale"].to(device)).cpu()
-        )
+        scale = weights[prefix + f"{w}.scale"].to(device)
+        if scale.dtype == torch.uint8:
+            scale = scale.view(torch.float8_e8m0fnu)
+        q, tiles = requantize_block128(dequant_block32(t, scale).cpu(), byte_scales=True)
         q, codes, tiles = (
             q.to(device),
             _tile_codes(tiles).to(device),

@@ -100,7 +100,9 @@ class SharedExpertLowm(OpWrapper):
         def deq(w, s):
             return (
                 w.float()
-                * torch.exp2(s.float() - 127).repeat_interleave(32, dim=1)[:, : w.shape[1]]
+                * torch.exp2(s.float() - 127)
+                .masked_fill(s == 255, float("nan"))
+                .repeat_interleave(32, dim=1)[:, : w.shape[1]]
             )
 
         gu = (x.float() @ deq(w13, s13).t()).to(torch.bfloat16).float()

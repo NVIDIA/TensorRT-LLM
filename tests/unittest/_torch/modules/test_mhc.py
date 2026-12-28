@@ -4542,7 +4542,9 @@ def test_sm103_low_m_dense_exact(rows):
     def run(native):
         if native:
             logits = torch.ops.trtllm.low_m_router_sm103(x, router)
-            hidden = torch.ops.trtllm.low_m_gate_up_sm103(x, w13, scales, 7.0)
+            hidden = torch.ops.trtllm.low_m_gate_up_sm103(
+                x, w13, scales, 7.0000001 if rows == 2 else 7.0
+            )
         else:
             logits = bf16_lowm_linear(x, router)
             hidden = mxfp8_lowm_linear(
@@ -4564,6 +4566,21 @@ def test_sm103_low_m_dense_exact(rows):
         graph.replay()
         for a, b in zip(output, run(False)):
             assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+
+    # Probe both lanes before the activation clamp, independent of the
+    # native decoder. A single 1.0 weight exposes the scale verbatim.
+    x.zero_()
+    w13.copy_(torch.ones_like(w13, dtype=torch.bfloat16))
+    scales.fill_(127)
+    scales[0, 0] = 0
+    scales[1, 0] = 255
+    for lane in (0, 1):
+        x.zero_()
+        x[:, lane] = 1
+        raw = mxfp8_lowm_linear(x, w13, scales, mma_options=(True, False))
+        assert (raw[:, 0].view(torch.int16) == 0x0040).all()
+        assert raw[:, 1].isnan().all()
+        assert (raw[:, 2:] == 1).all()
 
 
 @pytest.mark.skipif(

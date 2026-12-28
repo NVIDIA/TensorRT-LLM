@@ -56,7 +56,7 @@ from .params import (
     RowTransform,
     q_fp8_scale_exponent,
 )
-from .sm103_support import is_sm103_device, sm103_aux_supported
+from .sm103_support import is_sm103_device, sm103_aux_supported, sm103_ob_supported
 
 if TYPE_CHECKING:
     from .backend import CSA2TrtllmAttention
@@ -1825,12 +1825,10 @@ class DeepseekV41Attention(nn.Module):
                 and linear.weight.shape == (5120, 1024)
                 and linear.weight.is_contiguous()
             ):
-                from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
                 from tensorrt_llm._torch.modules.low_m_gemm import mxfp8_linear_scale
 
-                if get_env_enable_pdl() and torch.ops.trtllm.mhc_sm103_supported():
+                if sm103_ob_supported(output.device):
                     scales = mxfp8_linear_scale(linear)
-            # Both kernels load their weights before the PDL wait: O-B's stream in under O-A.
             latent = fp8_grouped_lowm(
                 output.reshape(rows, -1).contiguous(),
                 self.o_a_proj.view(groups * rank, depth),

@@ -96,8 +96,10 @@ __device__ __forceinline__ void fp8x4ToBf16x4S2(uint32_t x, uint32_t s2, uint32_
 
 __device__ __forceinline__ uint32_t u8ToS2(uint32_t b)
 {
-    uint32_t const s = (b & 0xFFU) << 23;
-    return s | (s >> 16);
+    b &= 0xffU;
+    // UE8M0 includes 2^-127 and a NaN code. Duplicate the selected byte only.
+    uint32_t const lane = b == 0 ? 0x0040U : (b == 255 ? 0x7fc0U : b << 7);
+    return lane | (lane << 16);
 }
 
 __device__ __forceinline__ bool electOne()

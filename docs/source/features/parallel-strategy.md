@@ -228,8 +228,21 @@ Use one pipeline stage and one context-parallel rank. In a six-row decode step f
 each group computes two FFN rows and shares them with all three groups before the next layer.
 The last FFN and steps with other row counts use full rows. For DSpark, corresponding TP ranks
 share the first replica's accepted tokens, lengths and draft tokens before advancing to the next step.
-Warm up before graph capture. A missing publication in the row exchange causes a CUDA error after
-five seconds. Restart the affected workers together.
+Warm up before graph capture. The three groups use per-hop TP gathers for Markov sampling.
+An attached frontend can run without MPI. The engine workers still require MPI and validate their
+actual topology. The frontend's GPU count does not describe the engine's placement.
+
+Treat all 24 workers as one failure domain. The five-second device check covers a missing
+row publication. It cannot interrupt a blocked MPI setup call or a DSpark NCCL decision gather.
+Set a progress deadline in the serving supervisor based on the longest expected prefill and
+decode steps. Monitor progress while requests are active, and monitor worker exits independently.
+On a timeout or worker failure, stop routing new requests, fail outstanding requests and terminate
+the entire engine. Relaunch all groups together and wait for warmup and readiness before routing
+traffic again. An interrupted request does not resume automatically.
+
+Before deployment, stall a worker between row exchange and the acceptance or draft gather in
+a staging environment. Verify that the supervisor removes the engine from service within the
+configured deadline, restarts all ranks and completes a fresh request after recovery.
 
 ## Wide Expert Parallelism (Wide-EP)
 

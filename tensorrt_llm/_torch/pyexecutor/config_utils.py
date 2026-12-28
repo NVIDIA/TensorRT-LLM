@@ -39,7 +39,8 @@ _LayerType = Union[str, _NamedLayerType]
 
 def validate_moe_replica_layout(llm_args: "TorchLlmArgs",
                                 *,
-                                allow_unresolved_hub: bool = False) -> None:
+                                allow_unresolved_hub: bool = False,
+                                attached_frontend: bool = False) -> None:
     """Only defer draft validation if CachedModelLoader will download and check it."""
     replicas = llm_args.moe_replica_size
     if replicas == 1:
@@ -54,9 +55,9 @@ def validate_moe_replica_layout(llm_args: "TorchLlmArgs",
     if (llm_args.tensor_parallel_size != 8
             or llm_args.pipeline_parallel_size != 1
             or llm_args.context_parallel_size != 1
-            or llm_args.enable_attention_dp
-            or llm_args.orchestrator_type is not None
-            or llm_args.moe_expert_parallel_size != 1
+            or llm_args.enable_attention_dp or
+        (not attached_frontend and llm_args.orchestrator_type is not None)
+            or llm_args.moe_expert_parallel_size not in (-1, 1)
             or llm_args.moe_cluster_parallel_size not in (-1, 1)
             or llm_args.moe_tensor_parallel_size not in (-1, 8)):
         raise ValueError(
@@ -66,7 +67,8 @@ def validate_moe_replica_layout(llm_args: "TorchLlmArgs",
             llm_args.modeling_v2 == "off" and not llm_args.disable_mm_encoder):
         raise ValueError("moe_replica_size=3 requires modeling_v2='require' or "
                          "modeling_v2='off' with disable_mm_encoder=True")
-    if (llm_args.modeling_v2 == "off" and llm_args.gpus_per_node is not None
+    if (not attached_frontend and llm_args.modeling_v2 == "off"
+            and llm_args.gpus_per_node is not None
             and llm_args.gpus_per_node >= llm_args.parallel_config.world_size):
         raise ValueError(
             "moe_replica_size=3 with modeling_v2='off' requires multiple nodes for MNNVL"

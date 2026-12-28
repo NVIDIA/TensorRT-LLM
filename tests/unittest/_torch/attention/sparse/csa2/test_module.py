@@ -1383,7 +1383,7 @@ def test_grouped_mxfp8_output_o_b_cute_gemm(monkeypatch, offset):
 
 @skip_pre_blackwell
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@torch.inference_mode()
+@torch.no_grad()
 def test_native_reload_preserves_pointers_and_rejects_non_pow2_oa_scale():
     """Reloading native CSA2 MXFP8 weights preserves graph-captured buffer pointers and
     rejects non-power-of-two O-A block-128 scales before mutating any parameter."""
@@ -1392,6 +1392,11 @@ def test_native_reload_preserves_pointers_and_rejects_non_pow2_oa_scale():
     assert model._fused_qkv_weight is not None
     assert model._fused_qkv_scale is not None
     assert model._o_a_mxfp8_scale is not None
+    from tensorrt_llm._torch.modules.low_m_gemm import mxfp8_linear_scale
+
+    with torch.inference_mode():
+        table = mxfp8_linear_scale(model.o_b_proj)
+    assert table is not None
     ptrs = (
         model._fused_qkv_weight.data_ptr(),
         model._fused_qkv_scale.data_ptr(),
@@ -1415,6 +1420,8 @@ def test_native_reload_preserves_pointers_and_rejects_non_pow2_oa_scale():
 
     ref, _ = _native_model(grouped_block=128)
     ref.load_hf_weights(updated)
+    assert mxfp8_linear_scale(model.o_b_proj) is table
+    assert torch.equal(table, mxfp8_linear_scale(ref.o_b_proj))
     assert torch.equal(model._fused_qkv_weight, ref._fused_qkv_weight)
     assert torch.equal(model._fused_qkv_scale, ref._fused_qkv_scale)
     assert torch.equal(model.o_a_proj_scale, ref.o_a_proj_scale)
@@ -5464,6 +5471,15 @@ def test_deferred_ob_projection(monkeypatch):
             assert isinstance(deferred, Csa2ObLatent)
             projected = mxfp8_lowm_linear(deferred.latent, deferred.weight, deferred.scales)
             torch.testing.assert_close(projected, expected, rtol=0, atol=0)
+            with monkeypatch.context() as disabled:
+                disabled.setenv("TRTLLM_CSA2_DISABLE_SM103_INDEXER", "1")
+                fallback = model._project_output_small_m(
+                    output,
+                    positions,
+                    rotated,
+                    streamk_mhc=Csa2ObMhc(1e-6, True, False, defer_lowm=True),
+                )
+                assert not isinstance(fallback, Csa2ObLatent)
 
 
 @skip_pre_blackwell

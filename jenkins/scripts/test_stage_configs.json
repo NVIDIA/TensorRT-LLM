@@ -735,6 +735,18 @@
       "nodeCount": 4
     },
     {
+      "name": "GB300-24_GPUs-6_Nodes-PyTorch-SingleNvlinkDomain-Post-Merge",
+      "arch": "SBSA",
+      "slurm": true,
+      "target": "multiNodesSBSA",
+      "platform": "auto:gb300-flex",
+      "testDB": "l0_gb300_multi_nodes_node6_gpu24",
+      "splits": 1,
+      "maxSplits": 1,
+      "gpuCount": 24,
+      "nodeCount": 6
+    },
+    {
       "name": "GB300-24_GPUs-6_Nodes-PyTorch-Disagg-PerfSanity-CTX16-NODE4-GPU16-GEN1-NODE2-GPU8-Post-Merge-2_of_4",
       "arch": "SBSA",
       "slurm": true,

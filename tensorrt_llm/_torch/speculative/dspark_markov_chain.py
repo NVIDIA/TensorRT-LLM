@@ -142,6 +142,10 @@ def allocate_markov_workspace(mapping) -> Optional[MarkovWorkspace]:
     """
     from tensorrt_llm._ipc_utils import can_access_peer
 
+    # The private fabric table can retry on refit without a matching
+    # session-wide teardown. Use the existing per-hop TP gathers on replicas.
+    if getattr(mapping, "moe_replica_size", 1) == 3:
+        return None
     if not _device_supported(mapping.tp_size):
         return None
     if mapping.enable_attention_dp or mapping.tp_size not in (2, 4, 8):

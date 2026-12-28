@@ -82,6 +82,13 @@ def sm103_op_supported(op_name: str, device: torch.device | int | None = None) -
     return ok and not sm103_indexer_disabled()
 
 
+def sm103_ob_supported(device: torch.device) -> bool:
+    """The two-tile O-A and deferred O-B path share the CSA2 opt-out."""
+    from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
+    return get_env_enable_pdl() and sm103_op_supported("mhc_sm103_supported", device)
+
+
 def sm103_indexer_supported(device: torch.device | int | None = None) -> bool:
     """Whether native SM103 CSA2 indexer Torch ops are compiled and supported on ``device``."""
     return sm103_op_supported("csa2_indexer_sm103_supported", device)

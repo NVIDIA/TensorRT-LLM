@@ -1539,9 +1539,7 @@ class MhcPostCollapseNormKernel:
                     for p in cutlass.range_constexpr(ctas):
                         _st_async_dsmem_f32(slot_addr, mbar_addr, Int32(p), sum_sq)
                 done = _mbar_try_wait(mbar_addr, Int32(0))
-                deadline = _deadline()
                 while done == 0:
-                    _check_deadline(deadline)
                     done = _mbar_try_wait(mbar_addr, Int32(0))
             else:
                 # One cluster barrier publishes the partials.
@@ -1820,7 +1818,7 @@ class MhcAllReduceBoundaryKernel(MhcPostCollapseNormKernel):
     def _mnnvl_state(self, flags: Int64):
         cur = _ld_volatile_s32(flags)
         dirty = _ld_volatile_s32(flags + Int64(4))
-        buf_bytes = Int64(_ld_volatile_s32(flags + Int64(8)))
+        buf_bytes = Int64(_ld_volatile_s32(flags + Int64(8))) & Int64(0xFFFFFFFF)
         dirty_stages = _ld_volatile_s32(flags + Int64(12))
         stage_sizes = cute.make_rmem_tensor(cute.make_layout((4,)), Int32)
         for s in cutlass.range_constexpr(4):
@@ -1864,7 +1862,7 @@ class MhcAllReduceBoundaryKernel(MhcPostCollapseNormKernel):
             if Int32(s) < dirty_stages:
                 stage_bytes = buf_bytes // Int64(dirty_stages)
                 stage = own + (Int64(dirty) * Int64(dirty_stages) + Int64(s)) * stage_bytes
-                clear_vecs = Int64(stage_sizes[s]) // Int64(16)
+                clear_vecs = (Int64(stage_sizes[s]) & Int64(0xFFFFFFFF)) // Int64(16)
                 c = idx
                 while c < clear_vecs:
                     _st_v4(stage + c * Int64(16), neg0, neg0, neg0, neg0)
@@ -2262,7 +2260,8 @@ class MhcAllReduceBoundaryKernel(MhcPostCollapseNormKernel):
         # ---- wait for the token's slice of every rank ----
         got = cute.make_rmem_tensor(cute.make_layout((nranks, 4), stride=(4, 1)), Int32)
         pending = Int32(1)
-        deadline = _deadline()
+        if const_expr(self.replica is not None):
+            deadline = _deadline()
         while pending != 0:
             pending = Int32(0)
             for r in cutlass.range_constexpr(nranks):
@@ -2284,8 +2283,9 @@ class MhcAllReduceBoundaryKernel(MhcPostCollapseNormKernel):
                     pending = Int32(1)
                 if d == neg0:
                     pending = Int32(1)
-            if pending != 0:
-                _check_deadline(deadline)
+            if const_expr(self.replica is not None):
+                if pending != 0:
+                    _check_deadline(deadline)
 
         # ---- x = BF16(FP32 sum in rank order), as the library kernel's FP32 accumulation ----
         x_bf = cute.make_rmem_tensor(cute.make_layout((VEC,)), BFloat16)
@@ -2329,17 +2329,14 @@ class MhcAllReduceBoundaryKernel(MhcPostCollapseNormKernel):
         if const_expr(not self.handover_warp):
             if bid == 0:
                 if tidx == 0:
-                    deadline = _deadline()
                     if const_expr(self.mnnvl):
                         arrived = _ld_acquire_s32(flags + Int64(32))
                         while arrived != grid:
-                            _check_deadline(deadline)
                             arrived = _ld_acquire_s32(flags + Int64(32))
                         self._advance_state(cur, m, flags, flags)
                     else:
                         arrived = _ld_volatile_s32(flag_addr)
                         while arrived != grid:
-                            _check_deadline(deadline)
                             arrived = _ld_volatile_s32(flag_addr)
                         self._advance_state(flag, m, flag_addr, layout_addr)
 

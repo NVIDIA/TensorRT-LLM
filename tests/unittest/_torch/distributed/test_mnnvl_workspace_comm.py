@@ -352,3 +352,216 @@ def test_minimax_workspace_constructors_use_tp_process_group(
         synchronize.assert_called_once()
     no_mpi.assert_not_called()
     assert pg.requested_devices == [torch.device("cpu")] * pg.backend.allreduces
+
+
+@pytest.mark.cpu_only
+def test_replica_workspace_uses_only_tp_members(mpi_mode, monkeypatch):
+    parent = Mock()
+    monkeypatch.setattr(ops, "mpi_comm", lambda: parent)
+    mapping = Mock(moe_replica_size=3, tp_group=list(range(8, 16)))
+    assert ops._get_mnnvl_workspace_comm(mapping) is parent.Create_group.return_value
+    group = parent.Get_group.return_value
+    group.Incl.assert_called_once_with(mapping.tp_group)
+    parent.Split.assert_not_called()
+    group.Free.assert_called_once()
+    group.Incl.return_value.Free.assert_called_once()
+
+
+@pytest.mark.cpu_only
+def test_replica_markov_does_not_retry_private_allocation(monkeypatch):
+    from tensorrt_llm._torch.speculative import dspark_markov_chain as markov
+
+    allocate = Mock(side_effect=AssertionError("private workspace"))
+    monkeypatch.setattr(markov, "MarkovWorkspace", allocate)
+    for _ in range(2):
+        for rank in range(24):
+            assert markov.allocate_markov_workspace(Mock(rank=rank, moe_replica_size=3)) is None
+    allocate.assert_not_called()
+
+
+@pytest.mark.cpu_only
+def test_replica_multicast_is_counted_once():
+    from tensorrt_llm._torch.memory.monitor.providers.comm import ReplicaMulticastProvider
+
+    provider = ReplicaMulticastProvider(0)
+    buf = torch.empty(3 * 8 * 6 * 5120, dtype=torch.bfloat16)
+    provider.add(buf)
+    alias = buf.view(-1)
+    provider.add(alias)
+    (entry,) = provider.collect()
+    assert entry.size_bytes == 1474560
+    del alias, buf
+    assert not provider.collect()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("failed", ["transport", "lamport", "engram", None])
+def test_replica_admission_precedes_multicast(monkeypatch, failed):
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__default.attention_tp import (
+        core,
+    )
+    from tensorrt_llm._torch.modules.mhc import mhc_lowm
+
+    class Admitted(Exception):
+        pass
+
+    create = Mock(side_effect=Admitted)
+    monkeypatch.setattr(core, "replica_lamport_workspace", create)
+    for rank in range(24):
+        mapping = SimpleNamespace(rank=rank, moe_replica_size=3)
+        model = SimpleNamespace(
+            mapping=mapping,
+            model_config=SimpleNamespace(allreduce_strategy=None),
+            _replica_tp_lamport=None,
+            replica_workspace=None,
+        )
+        steps = iter(("transport", "lamport", "engram"))
+
+        def vote(status, steps=steps, rank=rank):
+            step = next(steps)
+            failures = [
+                ("unavailable" if step == failed and i // 8 == 1 else None) for i in range(24)
+            ]
+            assert (status is not None) == (failures[rank] is not None)
+            return failures
+
+        monkeypatch.setattr(
+            Distributed, "get", staticmethod(lambda _: SimpleNamespace(allgather=vote))
+        )
+        middle = rank // 8 == 1
+        monkeypatch.setattr(
+            mhc_lowm,
+            "validate_replica_transport",
+            Mock(side_effect=ValueError if middle and failed == "transport" else None),
+        )
+        monkeypatch.setattr(
+            core,
+            "hc_lamport_workspace",
+            Mock(return_value=None if middle and failed == "lamport" else object()),
+        )
+        monkeypatch.setattr(
+            core,
+            "ll_allgather_workspace",
+            Mock(return_value=None if middle and failed == "engram" else object()),
+        )
+        with pytest.raises(
+            RuntimeError if failed else Admitted, match="rank 8" if failed else None
+        ):
+            core.ModelingV2Core.post_load(model)
+    assert create.call_count == (0 if failed else 24)
+
+
+@pytest.mark.cpu_only
+def test_replica_flashinfer_admission():
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.warmup import (
+        _replica_flashinfer_policy,
+    )
+
+    auto = Mock(backend="auto", tune_mxfp8_backends=True)
+    local = ((("auto", True, True),), True)
+    fixed = ((("flashinfer", True, False),), True)
+    votes = [local] * 8 + [fixed] * 8 + [local] * 8
+    dist = Mock()
+    dist.allgather.return_value = votes
+    assert _replica_flashinfer_policy(dist, [auto], [auto], True) == ([auto], True)
+    votes[8] = local
+    with pytest.raises(RuntimeError, match="mandatory"):
+        _replica_flashinfer_policy(dist, [auto], [auto], True)
+    votes[8:16] = [(local[0], False)] * 8
+    assert _replica_flashinfer_policy(dist, [auto], [auto], True) == ([], False)
+    auto.disable_flashinfer_auto.assert_called_once()
+
+
+@pytest.mark.cpu_only
+def test_shared_expert_byte_scale_floor():
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_o_projection import (
+        requantize_block128,
+    )
+    from tensorrt_llm._torch.models.modeling_deepseekv41 import _requantize_block128
+
+    for quantize in (requantize_block128, _requantize_block128):
+        w = torch.full((128, 128), 2.0**-127, dtype=torch.bfloat16)
+        q, scale = quantize(w, byte_scales=True)
+        assert scale.item() == 2.0**-127
+        assert (q.float() == 1).all()
+        w[0, 0] = float("nan")
+        with pytest.raises(ValueError, match="finite"):
+            quantize(w, byte_scales=True)
+
+
+@pytest.mark.cpu_only
+def test_replica_projection_uses_operand_device_and_opt_out(monkeypatch):
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import sm103_support
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention import (
+        csa2_o_projection as proj,
+    )
+    from tensorrt_llm._torch.modules import low_m_gemm
+
+    a = torch.empty(1, 1024, 4096, device="meta")
+    b = torch.empty(5120, 1024, device="meta")
+    att = torch.empty(6, 4096, device="meta")
+    scale = torch.empty(8, 32, device="meta")
+    rope = torch.empty(1, 64, device="meta")
+    gemm = Mock()
+    monkeypatch.setattr(low_m_gemm, "fp8_grouped_lowm", gemm)
+    monkeypatch.setattr(proj, "_lowm_fits", lambda *args: True)
+    monkeypatch.setattr("tensorrt_llm._torch.flashinfer_utils.get_env_enable_pdl", lambda: True)
+    supported = Mock(side_effect=lambda op, dev: not sm103_support.sm103_indexer_disabled())
+    monkeypatch.setattr(sm103_support, "sm103_op_supported", supported)
+    for enabled in (False, True):
+        monkeypatch.setenv("TRTLLM_CSA2_DISABLE_SM103_INDEXER", "0" if enabled else "1")
+        assert proj.can_fuse_o_b(Mock(mnnvl=True, nranks=8), 6, a, b) is enabled
+        supported.assert_called_with("mhc_sm103_supported", b.device)
+        proj.csa2_o_a_latent(att, None, rope, a, scale)
+        supported.assert_called_with("mhc_sm103_supported", att.device)
+        assert gemm.call_args.kwargs["n_tiles"] == (2 if enabled else 1)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("refit", [True, False])
+def test_replica_v1_admission_and_refit(monkeypatch, refit):
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+    from tensorrt_llm._torch.models import modeling_deepseekv41 as v1
+    from tensorrt_llm._torch.modules.mhc import mhc_lowm
+
+    monkeypatch.setattr(v1.DeepseekV4ForCausalLM, "post_load_weights", lambda self: None)
+    monkeypatch.setattr(mhc_lowm, "validate_replica_transport", Mock())
+    monkeypatch.setattr(v1, "_shared_expert_takes_fp8_1x128", lambda mlp: False)
+    monkeypatch.setattr(v1, "is_in_breakable_cuda_graph", lambda: False)
+    create = Mock(side_effect=AssertionError("unexpected multicast allocation"))
+    monkeypatch.setattr(v1, "ReplicaLamportWorkspace", create)
+    for rank in range(24):
+        model = v1.DeepseekV41ForCausalLM.__new__(v1.DeepseekV41ForCausalLM)
+        torch.nn.Module.__init__(model)
+        model.model_config = Mock(mapping=Mock(rank=rank, moe_replica_size=3), moe_backend="TRTLLM")
+        model.model_config.mapping.has_pp.return_value = False
+        model.model_config.spec_config.max_draft_len = 5
+        model.model = SimpleNamespace(disagg_context_only=False)
+        workspace = object() if refit else None
+        layer = Mock(hidden_size=5120, _replica_workspace=workspace, _v41_defer_post_mapping=True)
+        layer.mlp.experts.backend.fc31_act_scale = None
+        layer.self_attn.o_b_proj.weight.dtype = torch.bfloat16
+        model._post_load_decoder_layers = lambda layer=layer: [layer]
+        model._prepare_engram_ep2_p2p = Mock()
+        model._prepare_engram_adp_exchange = Mock()
+        model._prepare_engram_ll_allgather = Mock()
+        monkeypatch.setenv("TRTLLM_V41_MHC_DEFER", "0" if refit or rank // 8 == 1 else "1")
+        dist = Mock()
+        dist.allgather.side_effect = [[None] * 24, [None] * 8 + ["disabled"] * 8 + [None] * 8]
+        monkeypatch.setattr(Distributed, "get", staticmethod(lambda _, dist=dist: dist))
+        if refit:
+            model.post_load_weights()
+            assert layer._replica_workspace is workspace and layer._v41_defer_post_mapping
+            dist.allgather.assert_not_called()
+        else:
+            with pytest.raises(RuntimeError, match="rank 8"):
+                model.post_load_weights()
+            local = dist.allgather.call_args.args[0]
+            assert (local is not None) == (rank // 8 == 1)
+        layer._mhc_fused_allreduce.assert_not_called()
+    create.assert_not_called()

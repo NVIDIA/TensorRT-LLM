@@ -56,6 +56,24 @@ pytestmark = pytest.mark.threadleak(enabled=False)
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("world_size", [None, 8, 24])
+def test_server_info_reports_launched_world(world_size):
+    args = None
+    if world_size is not None:
+        args = SimpleNamespace(
+            tensor_parallel_size=8,
+            pipeline_parallel_size=1,
+            parallel_config=SimpleNamespace(world_size=world_size),
+        )
+    manager = SimpleNamespace(llm=SimpleNamespace(args=args))
+    servicer = TrtllmServiceServicer(manager)
+    response = _run_async(servicer.GetServerInfo(pb2.GetServerInfoRequest(), _MockContext()))
+    assert response.world_size == (world_size or 1)
+    assert response.tensor_parallel_size == (8 if args else 1)
+    assert response.pipeline_parallel_size == 1
+
+
+@pytest.mark.cpu_only
 def test_streaming_deltas_preserve_sequences_logprobs_and_final_tokens() -> None:
     servicer = TrtllmServiceServicer(None)
     first = SimpleNamespace(index=0, token_ids=[10], logprobs=[-0.5], finish_reason=None)

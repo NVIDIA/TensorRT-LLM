@@ -2687,7 +2687,8 @@ def router_gemm_autotuned(input: torch.Tensor,
                           *,
                           use_sm103_low_m: bool = False) -> torch.Tensor:
     """FP32 ``input @ weight.T`` for an MoE router on this bucket's faster kernel."""
-    if is_torch_compiling():
+    if is_torch_compiling() or (use_sm103_low_m
+                                and torch.compiler.is_compiling()):
         return torch.ops.trtllm.dsv3_router_gemm_op(input,
                                                     weight.t(),
                                                     bias=None,
@@ -2706,7 +2707,9 @@ def router_gemm_autotuned(input: torch.Tensor,
     _, tactic = tuner.choose_one(_ROUTER_GEMM_AUTOTUNED_OP, [runner],
                                  runner.tuning_config, inputs)
     if use_sm103_low_m and tactic == 0:
-        return torch.ops.trtllm.low_m_router_sm103(input, weight)
+        from ..modules.low_m_gemm import sm103_dense_supported
+        if sm103_dense_supported(input, weight, 384):
+            return torch.ops.trtllm.low_m_router_sm103(input, weight)
     return runner(inputs, tactic=tactic if tactic in (-1, 0) else -1)
 
 

@@ -2058,8 +2058,17 @@ class FP8BlockScalesLinearMethod(UnquantizedLinearMethod):
         if not (use_deep_gemm_layout or use_indexer_q_cutedsl_layout
                 or round_to_ue8m0):
             return
-        weight, weight_scale = resmooth_to_fp8_e8m0(module.weight,
-                                                    module.weight_scale)
+        if getattr(module, "preserve_ue8m0_tiles", False):
+            # Re-smoothing floors tiny blocks at 1e-4 and loses valid
+            # subnormal scales. The loader has already quantized these tiles.
+            weight, weight_scale = module.weight, module.weight_scale
+            exponents = weight_scale.float().log2()
+            if not ((exponents == exponents.round()) & (exponents >= -127)
+                    & (exponents <= 127)).all():
+                raise ValueError("Expected finite UE8M0 shared expert scales")
+        else:
+            weight, weight_scale = resmooth_to_fp8_e8m0(module.weight,
+                                                        module.weight_scale)
         if use_deep_gemm_layout and _uses_fp8_small_m_gemm(module):
             # The small-M kernel reads the power-of-two 128x128 scales as FP32.
             _set_weight_scale_block128(module, weight_scale)

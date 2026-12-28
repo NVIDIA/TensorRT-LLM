@@ -1444,6 +1444,14 @@ def test_moe_replica_mapping(mode):
         validate_moe_replica_layout(args)
     spec.__dict__["draft_is_embedded_in_target"] = True
     validate_moe_replica_layout(args)
+    for tp in (-1, 8):
+        with patch.object(args, "moe_expert_parallel_size",
+                          -1), patch.object(args, "moe_tensor_parallel_size",
+                                            tp):
+            validate_moe_replica_layout(args)
+    with patch.object(args, "moe_expert_parallel_size",
+                      2), pytest.raises(ValueError, match="EP1"):
+        validate_moe_replica_layout(args)
     with patch.object(args, "cache_transceiver_config",
                       llm_args_mod.CacheTransceiverConfig(backend=None)):
         validate_moe_replica_layout(args)

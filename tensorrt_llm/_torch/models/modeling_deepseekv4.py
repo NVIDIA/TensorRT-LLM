@@ -2026,10 +2026,7 @@ class DeepseekV4Gate(nn.Module):
                 if supports_fused_router_quant(hidden_states, self.weight):
                     return DeferredRouterGemm(hidden_states, self.weight)
         if self.replica_low_m and hidden_states.dtype == self.weight.dtype == torch.bfloat16:
-            from ..modules.low_m_gemm import sm103_dense_supported
-
-            if sm103_dense_supported(hidden_states, self.weight, 384):
-                return router_gemm_autotuned(hidden_states, self.weight, use_sm103_low_m=True)
+            return router_gemm_autotuned(hidden_states, self.weight, use_sm103_low_m=True)
         return router_gemm_autotuned(hidden_states, self.weight)
 
     def load_weights(self, weights: List[Dict], allow_partial_loading: bool = False) -> None:
@@ -2417,6 +2414,10 @@ class DeepseekV4MoE(nn.Module):
             swiglu_limit=swiglu_limit,
             **shared_mlp_kwargs,
         )
+        if self.gate.replica_low_m:
+            for linear in (self.shared_experts.gate_up_proj, self.shared_experts.down_proj):
+                # The V4.1 loader already rounded the shared tiles to UE8M0.
+                linear.preserve_ue8m0_tiles = True
 
         self.allreduce = None
         if not self.use_dp and self.mapping.tp_size > 1:

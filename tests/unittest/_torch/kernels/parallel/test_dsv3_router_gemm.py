@@ -165,14 +165,19 @@ def test_router_gemm_small_m_matches_reference(m, num_experts, hidden_size):
 
 
 @pytest.mark.cpu_only
-def test_router_gemm_autotuned_fullgraph_compile_skips_autotuner(monkeypatch):
+@pytest.mark.parametrize("engine_compile", [False, True])
+def test_router_gemm_autotuned_fullgraph_compile_skips_autotuner(
+        monkeypatch, engine_compile):
     from tensorrt_llm._torch.autotuner import AutoTuner
-    from tensorrt_llm._torch.custom_ops.torch_custom_ops import \
-        router_gemm_autotuned
+    from tensorrt_llm._torch.models.modeling_deepseekv4 import DeepseekV4Gate
     from tensorrt_llm._torch.utils import torch_compiling
 
-    hidden = torch.empty((4, 4096), dtype=torch.bfloat16, device="meta")
-    weight = torch.empty((256, 4096), dtype=torch.bfloat16, device="meta")
+    hidden = torch.empty((6, 5120), dtype=torch.bfloat16, device="meta")
+    gate = DeepseekV4Gate.__new__(DeepseekV4Gate)
+    torch.nn.Module.__init__(gate)
+    gate.weight = torch.nn.Parameter(
+        torch.empty((384, 5120), dtype=torch.bfloat16, device="meta"))
+    gate.replica_low_m = True
     targets = []
 
     def capture(gm, example_inputs):
@@ -182,15 +187,15 @@ def test_router_gemm_autotuned_fullgraph_compile_skips_autotuner(monkeypatch):
 
     monkeypatch.setattr(AutoTuner, "_instance", None)
     torch._dynamo.reset()
-    compiled = torch.compile(router_gemm_autotuned,
+    compiled = torch.compile(lambda x: gate(x + x),
                              backend=capture,
                              fullgraph=True)
-    with torch_compiling(True):
-        actual = compiled(hidden, weight)
+    with torch_compiling(engine_compile):
+        actual = compiled(hidden)
 
     assert AutoTuner._instance is None
     assert (torch.ops.trtllm.dsv3_router_gemm_op in targets
             or torch.ops.trtllm.dsv3_router_gemm_op.default in targets)
     assert actual.device.type == "meta"
-    assert actual.shape == (4, 256)
+    assert actual.shape == (6, 384)
     assert actual.dtype == torch.float32

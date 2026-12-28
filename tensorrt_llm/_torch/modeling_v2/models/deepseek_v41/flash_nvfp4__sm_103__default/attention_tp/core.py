@@ -1280,10 +1280,24 @@ class ModelingV2Core(DecoderModel):
         # The Lamport workspace of the TP group (one-shot all-reduce inside the boundary kernels): looked up now, not
         # during a CUDA-graph capture; collective over the group.
         lamport = self._replica_tp_lamport
-        if lamport is None:
+        if lamport is None and self.mapping.moe_replica_size == 3:
+            from tensorrt_llm._torch.distributed.communicator import replica_setup
+            from tensorrt_llm._torch.modules.mhc.mhc_lowm import validate_replica_transport
+
+            strategy = self.model_config.allreduce_strategy
+            with replica_setup(self.mapping, "TP transport"):
+                validate_replica_transport(self.mapping, strategy, require_mnnvl=False)
+            with replica_setup(self.mapping, "TP Lamport"):
+                lamport = hc_lamport_workspace(self.mapping, strategy)
+                if lamport is None:
+                    raise NoTarget("Missing TP Lamport workspace")
+            with replica_setup(self.mapping, "Engram"):
+                self.ll_gather = ll_allgather_workspace(self.mapping)
+                if self.ll_gather is None:
+                    raise NoTarget("Missing TP Engram workspace")
+        elif lamport is None:
             lamport = hc_lamport_workspace(self.mapping, self.model_config.allreduce_strategy)
-        # The peer-memory all-gather of the Engram shards at decode sizes; collective.
-        self.ll_gather = ll_allgather_workspace(self.mapping)
+            self.ll_gather = ll_allgather_workspace(self.mapping)
         if lamport is None or self.ll_gather is None:
             # MV2-EXCEPTION(routing): whether the TP group has peer memory (IPC inside a node, MNNVL across the trays of
             # GB300 NVL72) is known only when the group sets its buffers up collectively, here at load (routing runs

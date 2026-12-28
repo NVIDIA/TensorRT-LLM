@@ -428,7 +428,11 @@ def _run_shared_moe(
                     lambda *_: shared_expert_streams.append(torch.cuda.current_stream())
                 )
 
-                options = {"use_sm103_fast_fc1": fast_pair, "use_sm103_fast_fc2": fast_pair}
+                options = {
+                    "replica_low_m": False,
+                    "use_sm103_fast_fc1": fast_pair,
+                    "use_sm103_fast_fc2": fast_pair,
+                }
                 applied = []
                 selected = None
                 if fast_pair:

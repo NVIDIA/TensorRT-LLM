@@ -225,7 +225,7 @@ def _initialize_allreduce_mnnvl_protocol(workspace: _MnnvlWorkspace,
 def _get_mnnvl_workspace_comm(mapping: Mapping):
     """Return the TP-group communicator used to set up an MNNVL workspace.
 
-    Under MPI this is a fresh split of the session communicator keyed on TP rank. Under a non-MPI
+    Under MPI use an owned split, or create just the TP group for replicas. Under a non-MPI
     orchestrator (Ray) there is no MPI communicator, so the TP ProcessGroup from the mapping's
     device mesh plays the same role.
     """
@@ -233,6 +233,19 @@ def _get_mnnvl_workspace_comm(mapping: Mapping):
         pg = mapping.tp_group_pg
         assert pg is not None, "TP ProcessGroup not initialised"
         return pg
+    if getattr(mapping, "moe_replica_size", 1) == 3:
+        # TP-local initialization and cache hits need not happen in other
+        # replicas. Create an owned communicator on those ranks alone.
+        parent = mpi_comm()
+        group = parent.Get_group()
+        try:
+            peers = group.Incl(mapping.tp_group)
+            try:
+                return parent.Create_group(peers)
+            finally:
+                peers.Free()
+        finally:
+            group.Free()
     return mpi_comm().Split(mapping.tp_group_index, mapping.tp_rank)
 
 

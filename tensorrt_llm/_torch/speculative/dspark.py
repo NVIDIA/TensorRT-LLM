@@ -955,9 +955,17 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             if self._supports_fused_target_gumbel:
                 logger.info("DSpark verify head: fused Blackwell BF16 argmax/Gumbel-Max enabled")
             return
-        self._vocab_sharded_sampler = VocabShardedSampler.create(
-            lm_head.mapping, lm_head.out_features, lm_head.num_embeddings
-        )
+        from ..distributed.communicator import Distributed, replica_setup
+
+        with replica_setup(lm_head.mapping, "vocabulary sampler"):
+            sampler = VocabShardedSampler.create(
+                lm_head.mapping, lm_head.out_features, lm_head.num_embeddings
+            )
+        if getattr(lm_head.mapping, "moe_replica_size", 1) == 3:
+            choices = Distributed.get(lm_head.mapping).allgather(sampler is not None)
+            if any(choices) and not all(choices):
+                raise RuntimeError("Inconsistent DSpark sampler availability across replicas")
+        self._vocab_sharded_sampler = sampler
         self._supports_fused_target_gumbel = self._can_capture_fused_target_gumbel(lm_head)
 
     def _supports_replicated_bf16_head(self, lm_head: nn.Module) -> bool:

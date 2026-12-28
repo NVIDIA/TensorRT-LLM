@@ -94,15 +94,14 @@ class HcAllreducePostCollapseNorm(OpWrapper):
         """The group's sum (`allreduce.reference_sum`, finalizing a `MoeUnfinalized` first), then the split boundary."""
         workspace = getattr(x_partial, "replica_workspace", None)
         if workspace is not None:
-            # Each owner applies the boundary to its own residual and coefficients.
-            rows = workspace.rows
-            residual, post_prev, comb_prev, pre_mix = (
-                t[rows] for t in (residual, post_prev, comb_prev, pre_mix)
-            )
             x_partial = replace(x_partial, replica_workspace=None)
         part = x_partial.finalize() if hasattr(x_partial, "finalize") else x_partial
+        summed = allreduce.reference_sum(part)
+        if workspace is not None:
+            # Exchange contributions. Each receiver applies its own full boundary state.
+            summed = allreduce.reference_gather(summed)
         out = hc_post_collapse_norm.reference(
-            allreduce.reference_sum(part),
+            summed,
             residual,
             post_prev,
             comb_prev,
@@ -110,8 +109,6 @@ class HcAllreducePostCollapseNorm(OpWrapper):
             norm_weight,
             norm_eps,
         )
-        if workspace is not None:
-            return allreduce.reference_gather(out[0]), allreduce.reference_gather(out[1])
         if nvfp4_scale is None:
             return out
         fp4, scales = torch.ops.trtllm.fp4_quantize(out[1], nvfp4_scale, 16, False, False)

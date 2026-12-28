@@ -21,6 +21,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <algorithm>
 #include <c10/cuda/CUDAGuard.h>
+#include <cmath>
 #include <cstdint>
 #include <torch/extension.h>
 
@@ -337,12 +338,14 @@ torch::Tensor lowMGateUpOp(
     TORCH_CHECK(scales.device() == x.device() && scales.is_contiguous() && scales.scalar_type() == at::kByte
             && scales.sizes() == at::IntArrayRef({768, 160}),
         "Expected linear UE8M0 scales [768,160]");
-    TORCH_CHECK(limit > 0 && static_cast<float>(at::BFloat16(static_cast<float>(limit))) == limit,
+    float const fp32Limit = static_cast<float>(limit);
+    TORCH_CHECK(fp32Limit > 0 && (std::isfinite(fp32Limit) || std::isinf(limit))
+            && static_cast<float>(at::BFloat16(fp32Limit)) == fp32Limit,
         "Expected a positive BF16 SwiGLU limit");
     auto out = torch::empty({x.size(0), 384}, x.options());
     sm103::launchGateUpSm103(static_cast<__nv_bfloat16 const*>(x.data_ptr()),
         static_cast<uint8_t const*>(weight.data_ptr()), scales.data_ptr<uint8_t>(),
-        static_cast<__nv_bfloat16*>(out.data_ptr()), static_cast<int>(x.size(0)), static_cast<float>(limit),
+        static_cast<__nv_bfloat16*>(out.data_ptr()), static_cast<int>(x.size(0)), fp32Limit,
         at::cuda::getCurrentCUDAStream());
     return out;
 }

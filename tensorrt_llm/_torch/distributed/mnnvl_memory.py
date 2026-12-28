@@ -444,6 +444,11 @@ class MnnvlMemory:
                     "required for MNNVL memory when MPI is disabled"
                 )
             cls.comm = ProcessGroupComm(pg)
+        elif cls is TpMnnvlMemory and mapping.moe_replica_size == 3:
+            # IPC peers in other replicas may never request fabric memory.
+            from .ops import _get_mnnvl_workspace_comm
+
+            cls.comm = _get_mnnvl_workspace_comm(mapping)
         else:
             color, key = cls.comm_split_color_key(mapping)
             cls.comm = mpi_comm().Split(color, key)

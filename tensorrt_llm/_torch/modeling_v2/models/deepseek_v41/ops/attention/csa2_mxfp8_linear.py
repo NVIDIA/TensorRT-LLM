@@ -51,6 +51,8 @@ def mxfp8_row_scales(scale: torch.Tensor, shape: Tuple[int, int]) -> torch.Tenso
             "scales must be exact UE8M0 values"
         )
         enc = (e + 127).to(torch.uint8)
+    if bool((enc == 255).any()):
+        raise ValueError("UE8M0 checkpoint scales must be finite")
     return enc.repeat_interleave(_BLOCK, 0)[:r].contiguous()[:, : c // _BLOCK].contiguous()
 
 
@@ -60,7 +62,11 @@ def mxfp8_swizzled_scales(scale: torch.Tensor) -> torch.Tensor:
 
 
 def _dequant(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    s = torch.exp2(scale.float() - 127).repeat_interleave(_BLOCK, 1)
+    s = (
+        torch.exp2(scale.float() - 127)
+        .masked_fill(scale == 255, float("nan"))
+        .repeat_interleave(_BLOCK, 1)
+    )
     return weight.float() * s
 
 

@@ -1554,7 +1554,12 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             return ()
         return tuple(
             t
-            for t in (linear.weight, linear.weight_scale)
+            # Before projection dispatch only the weight is shared by both paths.
+            for t in (
+                (linear.weight,)
+                if self._replica_workspace is not None
+                else (linear.weight, linear.weight_scale)
+            )
             if t.is_contiguous() and t.data_ptr() % 16 == 0 and t.nbytes % 16 == 0
         )
 
@@ -4123,7 +4128,11 @@ def _remap_deepseek_v41_checkpoint_keys(
     def _requant_half(stem: str, want_scale: bool) -> torch.Tensor:
         pair = requant_pairs.pop(stem, None)
         if pair is None:
-            pair = _requantize_dense_stem(weights[f"{stem}.weight"], weights[f"{stem}.scale"])
+            pair = _requantize_dense_stem(
+                weights[f"{stem}.weight"],
+                weights[f"{stem}.scale"],
+                byte_scales=".shared_experts." in stem,
+            )
             requant_pairs[stem] = pair
             census.requantized += 1
         return pair[1] if want_scale else pair[0]
@@ -4248,7 +4257,9 @@ def _pow2_tile_scale(amax: torch.Tensor) -> torch.Tensor:
     )
 
 
-def _requantize_block128(weight: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+def _requantize_block128(
+    weight: torch.Tensor, *, byte_scales: bool = False
+) -> Tuple[torch.Tensor, torch.Tensor]:
     """A bf16 dense weight -> ``(fp8_e4m3, fp32 128x128 block scales)``.
 
     Paired with ``_dequantize_block32``: that reads V4.1's on-disk 32x32 ue8m0
@@ -4274,13 +4285,17 @@ def _requantize_block128(weight: torch.Tensor) -> Tuple[torch.Tensor, torch.Tens
         w = torch.nn.functional.pad(w, (0, pad_n, 0, pad_m))
     amax = w.reshape(tiles_m, block, tiles_n, block).abs().amax(dim=(1, 3))
     scale = _pow2_tile_scale(amax)
+    if byte_scales:
+        if not amax.is_meta and not torch.isfinite(amax).all():
+            raise ValueError("Shared expert weights must be finite")
+        scale = scale.clamp_min(2.0**-127)
     expanded = scale.repeat_interleave(block, dim=0).repeat_interleave(block, dim=1)
     q = (w / expanded)[:m, :n].to(torch.float8_e4m3fn)
     return q.contiguous(), scale.contiguous()
 
 
 def _requantize_dense_stem(
-    weight: torch.Tensor, scale: torch.Tensor
+    weight: torch.Tensor, scale: torch.Tensor, *, byte_scales: bool = False
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """V4.1's on-disk 32x32 fp8 pair -> the 128x128 fp8 pair ``Linear`` expects.
 
@@ -4290,7 +4305,11 @@ def _requantize_dense_stem(
     kernel in the middle. ``_dequantize_block32`` already runs on the GPU and returns
     to the host; the requantization runs on whatever device it is handed.
     """
-    return _requantize_block128(_dequantize_block32(weight, scale))
+    if byte_scales:
+        scale = scale[:] if not isinstance(scale, torch.Tensor) else scale
+        if scale.dtype == torch.uint8:
+            scale = scale.view(torch.float8_e8m0fnu)
+    return _requantize_block128(_dequantize_block32(weight, scale), byte_scales=byte_scales)
 
 
 class DeepseekV41WeightLoader(DeepseekV4WeightLoader):
@@ -4838,50 +4857,75 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
         # which the FFN boundary can produce alongside the BF16 router input. An AWQ/ARC
         # pre-quant scale must apply before that quantization, so those MoEs take BF16.
         nvfp4_moe = self.model_config.moe_backend in ("CUTEDSL", "TRTLLM")
-        for idx, layer in enumerate(layers):
-            layer._moe_nvfp4_input = (
-                nvfp4_moe
-                and layer.mlp.experts.has_nvfp4
-                and getattr(layer.mlp.experts.backend, "fc31_act_scale", None) is None
-            )
-            layer._shared_fp8_1x128 = layer._moe_nvfp4_input and _shared_expert_takes_fp8_1x128(
-                layer.mlp
-            )
-            layer._v41_defer_post_mapping = defer_ok and (
-                idx + 1 < len(layers) or not self.model.disagg_context_only
-            )
-            layer._v41_is_last_layer = idx + 1 == len(layers)
-            layer._v41_next_engram = (
-                layer._v41_defer_post_mapping
-                and idx + 1 < len(layers)
-                and layers[idx + 1].engram is not None
-            )
-            layer._v41_next_consumes_folded_moe = layer._v41_defer_post_mapping and (
-                (idx + 1 < len(layers) and layers[idx + 1].engram is None)
-                or (layer._v41_is_last_layer and self.model_config.mapping.enable_attention_dp)
-            )
-            # Look up the all-reduce workspace now rather than during CUDA-graph capture.
-            layer._mhc_fused_allreduce()
-        if getattr(self.model_config.mapping, "moe_replica_size", 1) == 3:
-            spec = self.model_config.spec_config
-            if (
-                not defer_ok
-                or self.model.disagg_context_only
-                or spec is None
-                or not spec.spec_dec_mode.is_dspark()
-                or spec.max_draft_len != 5
-                or not layers
-                or any(
-                    layer.hidden_size != 5120
-                    or not layer._moe_nvfp4_input
-                    or not layer._moe_supports_unfinalized()
-                    or not getattr(layer._mhc_fused_allreduce(), "mnnvl", False)
-                    for layer in layers
+        mapping = self.model_config.mapping
+        replicated = getattr(mapping, "moe_replica_size", 1) == 3
+        refit = replicated and bool(layers) and layers[0]._replica_workspace is not None
+        from contextlib import nullcontext
+
+        from ..distributed.communicator import replica_setup
+
+        # Admission is a cold-path decision. Keep the graph's deferral and
+        # projection flags on refit, even if the process environment changed.
+        with (
+            replica_setup(mapping, "decoder layers") if replicated and not refit else nullcontext()
+        ):
+            for idx, layer in enumerate(() if refit else layers):
+                layer._moe_nvfp4_input = (
+                    nvfp4_moe
+                    and layer.mlp.experts.has_nvfp4
+                    and getattr(layer.mlp.experts.backend, "fc31_act_scale", None) is None
                 )
-            ):
-                raise ValueError(
-                    "MoE replicas require Flash NVFP4, TP8 MNNVL, deferred mHC and DSpark K=5"
+                layer._shared_fp8_1x128 = layer._moe_nvfp4_input and _shared_expert_takes_fp8_1x128(
+                    layer.mlp
                 )
+                layer._v41_defer_post_mapping = defer_ok and (
+                    idx + 1 < len(layers) or not self.model.disagg_context_only
+                )
+                layer._v41_is_last_layer = idx + 1 == len(layers)
+                layer._v41_next_engram = (
+                    layer._v41_defer_post_mapping
+                    and idx + 1 < len(layers)
+                    and layers[idx + 1].engram is not None
+                )
+                layer._v41_next_consumes_folded_moe = layer._v41_defer_post_mapping and (
+                    (idx + 1 < len(layers) and layers[idx + 1].engram is None)
+                    or (layer._v41_is_last_layer and self.model_config.mapping.enable_attention_dp)
+                )
+                if not replicated:
+                    layer._mhc_fused_allreduce()
+        if replicated and not refit:
+            from ..modules.mhc.mhc_lowm import force_mhc_deterministic, validate_replica_transport
+
+            with replica_setup(mapping, "V1 prerequisites"):
+                validate_replica_transport(
+                    mapping, self.model_config.allreduce_strategy, require_mnnvl=True
+                )
+                spec = self.model_config.spec_config
+                if (
+                    not defer_ok
+                    or force_mhc_deterministic()
+                    or is_in_breakable_cuda_graph()
+                    or self.model.disagg_context_only
+                    or spec is None
+                    or not spec.spec_dec_mode.is_dspark()
+                    or spec.max_draft_len != 5
+                    or not layers
+                    or any(
+                        layer.hidden_size != 5120
+                        or not layer._moe_nvfp4_input
+                        or not layer._moe_supports_unfinalized()
+                        for layer in layers
+                    )
+                ):
+                    raise ValueError(
+                        "MoE replicas require Flash NVFP4, TP8 MNNVL, deferred mHC and DSpark K=5"
+                    )
+            with replica_setup(mapping, "TP Lamport"):
+                for layer in layers:
+                    if not getattr(layer._mhc_fused_allreduce(), "mnnvl", False):
+                        raise ValueError("MoE replicas require a TP8 MNNVL workspace")
+        if replicated:
+            from ..attention.backends.sparse.csa2.sm103_support import sm103_ob_supported
             from ..modules.low_m_gemm import mxfp8_linear_scale
 
             workspace = layers[0]._replica_workspace
@@ -4890,13 +4934,14 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
             for layer in layers:
                 layer._replica_workspace = workspace
                 linear = layer.self_attn.o_b_proj
-                # Rebuild after a weight refit, outside CUDA graph capture.
+                # Prime before capture. The scale writer refreshes an existing table.
                 if (
                     linear.weight.dtype == torch.float8_e4m3fn
                     and linear.weight.shape == (5120, 1024)
                     and linear.weight_scale.dim() == 1
+                    and sm103_ob_supported(linear.weight.device)
                 ):
-                    mxfp8_linear_scale(linear, refresh=True)
+                    mxfp8_linear_scale(linear)
         self._prepare_engram_adp_exchange()
         self._prepare_engram_ep2_p2p()
         self._prepare_engram_ll_allgather()
@@ -4933,9 +4978,17 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
         if not engrams:
             return
         if engrams[0]._ll_allgather is None:
+            if getattr(self, "_replica_engram_fallback", False):
+                return
+            from ..distributed.communicator import replica_setup
             from ..distributed.ll_allgather import LowLatencyAllGather
 
-            gather = LowLatencyAllGather.create(self.model_config.mapping)
+            mapping = self.model_config.mapping
+            with replica_setup(mapping, "Engram"):
+                gather = LowLatencyAllGather.create(mapping)
+            self._replica_engram_fallback = (
+                gather is None and getattr(mapping, "moe_replica_size", 1) == 3
+            )
             if gather is None:
                 logger.info(
                     "DeepSeek-V4.1 Engram: peer-memory all-gather unsupported here; keeping NCCL"

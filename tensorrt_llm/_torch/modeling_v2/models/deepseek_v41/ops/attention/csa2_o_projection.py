@@ -26,6 +26,7 @@ from __future__ import annotations
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 -- registers torch.ops.trtllm.*
+from tensorrt_llm._torch.attention.backends.sparse.csa2.sm103_support import sm103_ob_supported
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modules.mhc.mhc_lowm import hc_dkg_obar as hc_dkg_obar
 
@@ -58,7 +59,7 @@ def csa2_o_a_mxfp8_scales(block_scale: torch.Tensor) -> torch.Tensor:
     return out
 
 
-def requantize_block128(weight: torch.Tensor):
+def requantize_block128(weight: torch.Tensor, *, byte_scales: bool = False):
     """bf16 `[R, C]` -> (E4M3 `[R, C]`, fp32 `[R/128, C/128]` power-of-two multipliers), `w ~= q * s` (a setup helper;
     the engine loader's requantization of the grouped `wo_a`)."""
     r, c = weight.shape
@@ -69,6 +70,10 @@ def requantize_block128(weight: torch.Tensor):
     scale = torch.where(
         ratio > 0, torch.exp2(torch.ceil(torch.log2(ratio))), torch.ones_like(ratio)
     )
+    if byte_scales:
+        if not amax.is_meta and not torch.isfinite(amax).all():
+            raise ValueError("Shared expert weights must be finite")
+        scale = scale.clamp_min(2.0**-127)
     expanded = scale.repeat_interleave(_BLOCK, 0).repeat_interleave(_BLOCK, 1)
     return (w / expanded)[:r, :c].to(torch.float8_e4m3fn).contiguous(), scale.contiguous()
 
@@ -85,14 +90,12 @@ def csa2_o_a_latent(att, pos, cos_sin, wo_a, wo_a_scale):
         r,
         inverse_rope=(pos, cos_sin.view(-1, 2, 32), _HEAD_DIM),
         n_tiles=2
-        if (att.shape[0], g, r, d) == (6, 1, 1024, 4096) and torch.ops.trtllm.mhc_sm103_supported()
+        if (att.shape[0], g, r, d) == (6, 1, 1024, 4096) and sm103_ob_supported(att.device)
         else 1,
     )
 
 
 def can_fuse_o_b(lamport, n, wo_a, wo_b):
-    from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
-
     return (
         n == 6
         and lamport is not None
@@ -102,8 +105,7 @@ def can_fuse_o_b(lamport, n, wo_a, wo_b):
         and wo_b.shape == (5120, 1024)
         and _lowm_fits(n, 1024, 4096, wo_a)
         and _lowm_fits(n, 5120, 1024, wo_b)
-        and get_env_enable_pdl()
-        and torch.ops.trtllm.mhc_sm103_supported()
+        and sm103_ob_supported(wo_b.device)
     )
 
 

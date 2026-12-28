@@ -33,12 +33,6 @@ MPI.pickle.__init__(cloudpickle.dumps, cloudpickle.loads, pickle.HIGHEST_PROTOCO
 
 pytestmark = [
     pytest.mark.threadleak(enabled=False),
-    pytest.mark.skipif(
-        not torch.cuda.is_available()
-        or torch.cuda.device_count() < 4
-        or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
-        reason="needs 4 SM100/SM103/SM107 GPUs",
-    ),
 ]
 
 D, EPS = 5120, 1e-6
@@ -159,6 +153,12 @@ _WORLDS = {c.spec["world"] for c in hc_allreduce_post_collapse_norm.CELLS}
 assert _WORLDS == {4}, _WORLDS
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.device_count() < 4
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
+    reason="needs 4 SM100/SM103/SM107 GPUs",
+)
 @pytest.mark.parametrize(
     "cell",
     hc_allreduce_post_collapse_norm.CELLS,
@@ -179,6 +179,10 @@ def test_certified_cells(mpi_pool_executor, cell):
     MPI.COMM_WORLD.size != 24, reason="requires three TP8 groups on one NVLink domain"
 )
 def test_replica_boundary_graph():
+    _run_fabric(24)
+
+
+def _replica_boundary_graph():
     """Run under 24 MPI ranks. Compare all 39 inter-layer launches with the full-row TP8 kernel."""
     from tensorrt_llm._torch.modules.mhc.mhc_lowm import (
         MnnvlLamportAllReduce,
@@ -194,6 +198,8 @@ def test_replica_boundary_graph():
     replica = ReplicaLamportWorkspace(mapping)
     rows = replica.rows
     full, res, post, comb, pre, norm, eps = _operands(6, 47, mapping.tp_rank, True)
+    # Vary a non-owned row across receivers, but preserve TP agreement.
+    res[(rows.stop % 6)].add_(1 + mapping.moe_replica_rank)
     args = (res, post, comb, pre, norm, eps)
     shard = MoeUnfinalized(full.shared[rows], full.fc2, full.scales[rows], full.perm[rows], replica)
     from tensorrt_llm._torch.modules.mhc.mhc_lowm import mhc_allreduce_post_collapse_norm
@@ -214,24 +220,22 @@ def test_replica_boundary_graph():
     # Independent reference collectives use host tensors and run outside capture.
     tp = world.Split(mapping.moe_replica_rank, mapping.tp_rank)
     peers = world.Split(mapping.tp_rank, mapping.moe_replica_rank)
-    try:
 
-        def reference_sum(t):
-            return torch.stack(tp.allgather(t.float().cpu())).sum(0).to(t)
+    def reference_sum(t):
+        return torch.stack(tp.allgather(t.float().cpu())).sum(0).to(t)
 
-        def reference_gather(t):
-            return torch.cat(peers.allgather(t.cpu())).to(t)
+    def reference_gather(t):
+        return torch.cat(peers.allgather(t.cpu())).to(t)
 
-        regular.reference_sum = reference_sum
-        regular.reference_gather = reference_gather
-        full_ref = op.reference(full, *args, regular)
-        shard_ref = op.reference(shard, *args, regular)
-        assert shard.replica_workspace is replica
-        for actual, expected in zip(shard_ref, full_ref):
-            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-    finally:
-        peers.Free()
-        tp.Free()
+    regular.reference_sum = reference_sum
+    regular.reference_gather = reference_gather
+    full_ref = op.reference(full, *args, regular)
+    shard_ref = op.reference(shard, *args, regular)
+    assert shard.replica_workspace is replica
+    for actual, expected in zip(shard_ref, full_ref):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    peers.Free()
+    tp.Free()
     expected = op(full, *args, regular)
     actual = op(shard, *args, regular)
     for x, y in zip(actual, expected):
@@ -258,6 +262,10 @@ def test_replica_boundary_graph():
     MPI.COMM_WORLD.size != 8, reason="requires two GB300 trays in one NVLink domain"
 )
 def test_dkg_obar_interleaved():
+    _run_fabric(8)
+
+
+def _dkg_obar_interleaved():
     """Alternate DKG and the split TP8 boundary on the same MNNVL workspace, including replay."""
     from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_o_projection import (
         hc_dkg_obar,
@@ -275,6 +283,10 @@ def test_dkg_obar_interleaved():
     weight = torch.randn(D, 1024, generator=gen, device="cuda").to(torch.float8_e4m3fn)
     scales = torch.randint(121, 127, (D, 32), generator=gen, device="cuda", dtype=torch.uint8)
     global_scale = torch.tensor([256.0], device="cuda")
+
+    # A contiguous offset view and a genuinely strided coefficient view.
+    res = torch.cat((res.new_zeros(1), res.flatten()))[1:].view_as(res)
+    post = torch.stack((post, post), dim=-1)[..., 0]
 
     def run():
         partial = mxfp8_lowm_linear(latent, weight, scales)
@@ -299,16 +311,77 @@ def test_dkg_obar_interleaved():
         graph.replay()
         check(*outputs)
 
+    # Normal BF16 operands cancel to the smallest BF16 subnormal. Test
+    # both the TP sum and the two K halves, independently of the reference.
+    res.zero_()
+    post.fill_(1)
+    comb.zero_()
+    weight.copy_(torch.ones_like(weight, dtype=torch.bfloat16))
+    scales.fill_(127)
+    latent.zero_()
+    if rank == 0:
+        latent.view(torch.int16)[:2, 0] = 0x0081
+        latent.view(torch.int16)[1, 512] = -128
+    if rank == 1:
+        latent.view(torch.int16)[0, 0] = -128
+    graph.replay()
+    assert (outputs[1][0][:2].view(torch.int16) == 1).all()
+
+
+def _run_fabric(size):
+    """The controller and the standalone MPI launch use the same fail-fast driver."""
+    from unittest.mock import patch
+
+    from tensorrt_llm._torch.modules.mhc import mhc_lowm
+
+    world = MPI.COMM_WORLD
+    try:
+        assert size in (8, 24) and world.size == size
+        assert torch.cuda.device_count() == 4
+        device = world.rank % 4
+        torch.cuda.set_device(device)
+        assert torch.cuda.get_device_capability() == (10, 3)
+        ids = world.allgather(
+            (MPI.Get_processor_name(), str(torch.cuda.get_device_properties(device).uuid))
+        )
+        assert len(set(ids)) == size
+        assert len({host for host, _ in ids}) == size // 4
+        assert all(host == ids[i - i % 4][0] for i, (host, _) in enumerate(ids))
+
+        compile_boundary = mhc_lowm._compiled_allreduce_boundary
+
+        depth = 0
+
+        def compile_together(*args, **kwargs):
+            nonlocal depth
+            depth += 1
+            try:
+                fn = compile_boundary(*args, **kwargs)
+            finally:
+                depth -= 1
+            # Do not spend the device polling deadline waiting on another
+            # process's cold compilation. Capture is host-collective free.
+            if depth == 0 and not torch.cuda.is_current_stream_capturing():
+                torch.cuda.synchronize()
+                world.Barrier()
+            return fn
+
+        with patch.object(mhc_lowm, "_compiled_allreduce_boundary", compile_together):
+            if size == 24:
+                _replica_boundary_graph()
+            else:
+                _dkg_obar_interleaved()
+        torch.cuda.synchronize()
+        world.Barrier()
+        return world.rank
+    except BaseException:
+        traceback.print_exc(file=sys.__stderr__)
+        sys.__stderr__.flush()
+        world.Abort(1)
+        raise
+
 
 if __name__ == "__main__":
     world = MPI.COMM_WORLD
-    if world.size not in (8, 24) or torch.cuda.get_device_capability() != (10, 3):
-        raise RuntimeError("Run with 8 or 24 GB300 MPI ranks")
-    if world.size == 24:
-        test_replica_boundary_graph()
-    else:
-        test_dkg_obar_interleaved()
-    torch.cuda.synchronize()
-    world.Barrier()
-    if world.rank == 0:
+    if _run_fabric(world.size) == 0:
         print(f"PASSED {world.size}")

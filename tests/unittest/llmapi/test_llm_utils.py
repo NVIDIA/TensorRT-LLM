@@ -206,6 +206,72 @@ def test_download_hf_model_keeps_whole_repo_download(monkeypatch, tmp_path):
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("mode", ["off", "require"])
+@pytest.mark.parametrize("client", ["classic", "supervised", "remote", "owner"])
+@pytest.mark.parametrize("gpus", [None, 4])
+def test_replica_frontend_does_not_create_engine_mesh(monkeypatch, tmp_path,
+                                                      mode, client, gpus):
+    from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig
+
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.flashinfer_utils.IS_FLASHINFER_AVAILABLE", True)
+    monkeypatch.setenv("TLLM_DISABLE_MPI", "1")
+    monkeypatch.setattr(llm_module, "mpi_disabled", lambda: True)
+    monkeypatch.delenv("TLLM_ENGINE_ENDPOINT", raising=False)
+    monkeypatch.delenv("TLLM_EXECUTOR_ATTACH_INFO", raising=False)
+    monkeypatch.setattr(llm_module, "external_mpi_comm_available",
+                        lambda size: False)
+    monkeypatch.setattr(llm_module, "create_input_processor",
+                        lambda *args, **kwargs: SimpleNamespace(tokenizer=None))
+    for method in ("_try_load_hf_model_config", "_try_load_generation_config",
+                   "_try_load_generation_config_explicit_values"):
+        monkeypatch.setattr(_TorchLLM, method, lambda self: None)
+    extra = {}
+    if client == "classic":
+        monkeypatch.setenv("TLLM_EXECUTOR_ATTACH_INFO", "attached")
+    elif client == "supervised":
+        extra["_supervised_attach_info"] = {"address": "test"}
+    elif client == "remote":
+        monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", "localhost:8000")
+    if gpus is not None:
+        extra["gpus_per_node"] = gpus
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {
+            "mtp.0.weight": "model.safetensors"
+        }}))
+    download = MagicMock(return_value=tmp_path)
+    monkeypatch.setattr("tensorrt_llm.llmapi.llm_utils.download_hf_model",
+                        download)
+    executor = MagicMock()
+
+    class ProxyCreated(Exception):
+        pass
+
+    executor.create.side_effect = ProxyCreated
+    hub = client in ("classic", "supervised") and gpus is None
+    spec = DSparkDecodingConfig(
+        max_draft_len=5,
+        speculative_model="example/draft" if hub else str(tmp_path))
+    with pytest.raises(ValueError if client == "owner" else ProxyCreated,
+                       match="requires MPI" if client == "owner" else None):
+        _TorchLLM(model=str(tmp_path),
+                  tensor_parallel_size=8,
+                  moe_replica_size=3,
+                  modeling_v2=mode,
+                  disable_mm_encoder=True,
+                  skip_tokenizer_init=True,
+                  speculative_config=spec,
+                  executor_cls=executor,
+                  **extra)
+    if client == "owner":
+        executor.create.assert_not_called()
+    else:
+        assert executor.create.call_args.kwargs["model_world_size"] == 24
+        assert executor.create.call_args.kwargs["mpi_session"] is None
+    assert download.call_count == int(hub)
+
+
+@pytest.mark.cpu_only
 def test_torch_llm_build_passes_model_dir_to_executor(monkeypatch, tmp_path):
     llm = object.__new__(_TorchLLM)
     llm.args = TorchLlmArgs(model=str(tmp_path), gpus_per_node=1)

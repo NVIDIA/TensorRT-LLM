@@ -306,7 +306,8 @@ class TrtllmServiceServicer(trtllm_service_pb2_grpc.TrtllmServiceServicer):
                     tp_size = args.tensor_parallel_size
                 if hasattr(args, "pipeline_parallel_size") and args.pipeline_parallel_size:
                     pp_size = args.pipeline_parallel_size
-                world_size = tp_size * pp_size
+                parallel = getattr(args, "parallel_config", None)
+                world_size = parallel.world_size if parallel is not None else tp_size * pp_size
         except Exception as e:
             logger.debug(f"Could not get parallelism info: {e}")
 

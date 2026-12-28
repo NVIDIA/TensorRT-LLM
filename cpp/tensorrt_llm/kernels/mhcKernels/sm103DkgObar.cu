@@ -17,6 +17,7 @@
 
 #include "tensorrt_llm/common/assert.h"
 #include "tensorrt_llm/common/cudaUtils.h"
+#include "tensorrt_llm/common/envUtils.h"
 #include "tensorrt_llm/kernels/mhcKernels/sm103MhcKernels.h"
 
 TRTLLM_NAMESPACE_BEGIN
@@ -47,6 +48,14 @@ constexpr int kExtent = 1024;
 constexpr int kTokThreads = kVecs / kClusterDim;
 constexpr int kTokWarps = kTokThreads / 32;
 constexpr int kTotalCtas = kObCtas + kClusterDim * kRows;
+
+// The following BF16 round must see subnormal sums even with --use_fast_math.
+__device__ __forceinline__ float addRn(float x, float y)
+{
+    float result;
+    asm("add.rn.f32 %0, %1, %2;" : "=f"(result) : "f"(x), "f"(y));
+    return result;
+}
 
 __device__ __forceinline__ u64_t readGlobalTimer()
 {
@@ -170,13 +179,6 @@ __device__ __forceinline__ uint4 ldgV4NaL2256b(void const* ptr, u64_t wp)
     return r;
 }
 
-__device__ __forceinline__ uint4 ldgV4Nc(void const* ptr)
-{
-    uint4 r;
-    asm volatile("ld.global.nc.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(ptr));
-    return r;
-}
-
 __device__ __forceinline__ uint4 ldgV4Coh(void const* ptr)
 {
     uint4 r;
@@ -198,10 +200,10 @@ __device__ __forceinline__ U32x8 ldgV8Coh(void const* ptr)
     return r;
 }
 
-__device__ __forceinline__ float ldgF32Nc(float const* ptr)
+__device__ __forceinline__ float ldgF32Coh(float const* ptr)
 {
     float r;
-    asm("ld.global.nc.f32 %0, [%1];" : "=f"(r) : "l"(ptr));
+    asm volatile("ld.global.f32 %0, [%1];" : "=f"(r) : "l"(ptr));
     return r;
 }
 
@@ -314,7 +316,7 @@ __device__ __forceinline__ u32_t negZeroToZeroBf16x2(u32_t w)
 __device__ __forceinline__ u32_t unpackUe8m0S2(u32_t pk, int idx)
 {
     u32_t const b = (pk >> (idx * 8)) & 0xFFu;
-    u32_t const sf = b << 23;
+    u32_t const sf = b == 0 ? 0x00400000u : (b == 255 ? 0x7fc00000u : b << 23);
     return sf | (sf >> 16);
 }
 
@@ -408,14 +410,14 @@ __device__ __forceinline__ void lamportPollV4(u64_t base_addr, i64_t rank_stride
 #pragma unroll
     for (int p = 1; p < kRanks; ++p)
     {
-        l0 += bf16x2Lo(g0[p]);
-        h0 += bf16x2Hi(g0[p]);
-        l1 += bf16x2Lo(g1[p]);
-        h1 += bf16x2Hi(g1[p]);
-        l2 += bf16x2Lo(g2[p]);
-        h2 += bf16x2Hi(g2[p]);
-        l3 += bf16x2Lo(g3[p]);
-        h3 += bf16x2Hi(g3[p]);
+        l0 = addRn(l0, bf16x2Lo(g0[p]));
+        h0 = addRn(h0, bf16x2Hi(g0[p]));
+        l1 = addRn(l1, bf16x2Lo(g1[p]));
+        h1 = addRn(h1, bf16x2Hi(g1[p]));
+        l2 = addRn(l2, bf16x2Lo(g2[p]));
+        h2 = addRn(h2, bf16x2Hi(g2[p]));
+        l3 = addRn(l3, bf16x2Lo(g3[p]));
+        h3 = addRn(h3, bf16x2Hi(g3[p]));
     }
     xw[0] = packBf16x2(l0, h0);
     xw[1] = packBf16x2(l1, h1);
@@ -580,6 +582,7 @@ __device__ __forceinline__ void advanceMnnvlFlags(u64_t flags, int cur, int M, i
     stVolU32(flags + 0ULL, nxt_cur);
 }
 
+template <bool Publish>
 __global__ void __launch_bounds__(kBlockThreads, 2) __cluster_dims__(kClusterDim, 1, 1)
     dkgObarLamportKernel(u8_t const* __restrict__ gA, u8_t const* __restrict__ gB, u8_t const* __restrict__ gS,
         u8_t const* __restrict__ gRes, float const* __restrict__ gPost, float const* __restrict__ gComb,
@@ -587,8 +590,9 @@ __global__ void __launch_bounds__(kBlockThreads, 2) __cluster_dims__(kClusterDim
         u8_t* __restrict__ gOut, u8_t* __restrict__ gQOut, u8_t* __restrict__ gSfOut,
         float const* __restrict__ gScalePtr, u64_t own_ptr, u64_t mcast_ptr, u64_t flags_ptr, float norm_eps, int rank)
 {
+    pdlWait();
     int const tid = threadIdx.x;
-    int const bid = blockIdx.x;
+    int const bid = blockIdx.x + (Publish ? 0 : kObCtas);
     int const warp = tid >> 5;
     int const lane = tid & 31;
 
@@ -606,7 +610,7 @@ __global__ void __launch_bounds__(kBlockThreads, 2) __cluster_dims__(kClusterDim
         fenceMbarInitCluster();
     }
 
-    if (bid < kObCtas)
+    if constexpr (Publish)
     {
         int const n_groups = kMaxGroups;
         int const k_cols_cta = n_groups * 16;
@@ -621,13 +625,12 @@ __global__ void __launch_bounds__(kBlockThreads, 2) __cluster_dims__(kClusterDim
         u32_t s0_pk[2] = {0u, 0u};
         u32_t s1_pk[2] = {0u, 0u};
 
-        // Pre-PDL: load ONLY immutable static MXFP8 weights (gB) and linear UE8M0 scales (gS).
         if (ob_active)
         {
             int const br0 = bid * k_cols_cta + group * 16 + r;
             int const br1 = br0 + 8;
-            uint4 const sv0 = ldgV4Nc(gS + (i64_t) br0 * 32 + (kw << 4));
-            uint4 const sv1 = ldgV4Nc(gS + (i64_t) br1 * 32 + (kw << 4));
+            uint4 const sv0 = ldgV4Coh(gS + (i64_t) br0 * 32 + (kw << 4));
+            uint4 const sv1 = ldgV4Coh(gS + (i64_t) br1 * 32 + (kw << 4));
             u32_t const perm = (q < 2) ? 0x6420u : 0x7531u;
             s0_pk[0] = __byte_perm(sv0.x, sv0.y, perm);
             s0_pk[1] = __byte_perm(sv0.z, sv0.w, perm);
@@ -645,7 +648,6 @@ __global__ void __launch_bounds__(kBlockThreads, 2) __cluster_dims__(kClusterDim
             }
         }
 
-        pdlWait();
         if (tid == 0)
         {
             s_cur = ldVolU32(flags_ptr + 0ULL);
@@ -688,7 +690,6 @@ __global__ void __launch_bounds__(kBlockThreads, 2) __cluster_dims__(kClusterDim
         int const cur = (int) s_cur;
         i64_t const buf_bytes = (i64_t) s_buf_bytes;
         u64_t const mc_slot = mcast_ptr + (u64_t) cur * (u64_t) buf_bytes;
-        u64_t const uc_slot = own_ptr + (u64_t) cur * (u64_t) buf_bytes;
         i64_t const rank_vec_off = (i64_t) rank * ((i64_t) kRows * kVecs);
 
         int const k_tiles_cta = n_groups * 2;
@@ -706,13 +707,12 @@ __global__ void __launch_bounds__(kBlockThreads, 2) __cluster_dims__(kClusterDim
             float4 const b0_ = *reinterpret_cast<float4 const*>(&s_red[i1 + 0]);
             float4 const a1 = *reinterpret_cast<float4 const*>(&s_red[i0 + 4]);
             float4 const b1_ = *reinterpret_cast<float4 const*>(&s_red[i1 + 4]);
-            u32_t const pw0 = negZeroToZeroBf16x2(packBf16x2(a0.x + b0_.x, a0.y + b0_.y));
-            u32_t const pw1 = negZeroToZeroBf16x2(packBf16x2(a0.z + b0_.z, a0.w + b0_.w));
-            u32_t const pw2 = negZeroToZeroBf16x2(packBf16x2(a1.x + b1_.x, a1.y + b1_.y));
-            u32_t const pw3 = negZeroToZeroBf16x2(packBf16x2(a1.z + b1_.z, a1.w + b1_.w));
+            u32_t const pw0 = negZeroToZeroBf16x2(packBf16x2(addRn(a0.x, b0_.x), addRn(a0.y, b0_.y)));
+            u32_t const pw1 = negZeroToZeroBf16x2(packBf16x2(addRn(a0.z, b0_.z), addRn(a0.w, b0_.w)));
+            u32_t const pw2 = negZeroToZeroBf16x2(packBf16x2(addRn(a1.x, b1_.x), addRn(a1.y, b1_.y)));
+            u32_t const pw3 = negZeroToZeroBf16x2(packBf16x2(addRn(a1.z, b1_.z), addRn(a1.w, b1_.w)));
             u64_t const bo = (u64_t) (rank_vec_off + (i64_t) lr * kVecs + (i64_t) vcol) * 16ULL;
             multimemStV4(mc_slot + bo, pw0, pw1, pw2, pw3);
-            stGlobalV4(uc_slot + bo, pw0, pw1, pw2, pw3);
         }
         if (tid == 0)
         {
@@ -730,7 +730,6 @@ __global__ void __launch_bounds__(kBlockThreads, 2) __cluster_dims__(kClusterDim
     clusterArriveWait();
     if (tid >= kTokThreads)
     {
-        pdlWait();
         pdlLaunch();
         return;
     }
@@ -744,12 +743,8 @@ __global__ void __launch_bounds__(kBlockThreads, 2) __cluster_dims__(kClusterDim
     u64_t const res_tok_addr = (u64_t) gRes + (u64_t) tok_h_bytes * 4ULL;
     u64_t const ro_tok_addr = (u64_t) gResOut + (u64_t) tok_h_bytes * 4ULL;
 
-    // Pre-PDL: load ONLY immutable static weights (gW, gScalePtr).
-    uint4 const w_bf = ldgV4Nc(gW + col_bytes);
-    float gscale = 0.0f;
-    gscale = ldgF32Nc(gScalePtr);
-
-    pdlWait();
+    uint4 const w_bf = ldgV4Coh(gW + col_bytes);
+    float const gscale = ldgF32Coh(gScalePtr);
 
     // Zero-barrier direct flag read (including dirty clear byte counts before bar_arrive_1 so
     // advance_mnnvl_flags cannot race with clear_mnnvl_dirty_parallel across varying M / stages).
@@ -856,17 +851,25 @@ void launchDkgObarSm103(uint8_t const* latent, uint8_t const* weight, uint8_t co
 #if defined(PLACEHOLDER_KERNELS)
     TLLM_THROW("DKG O-B requires an SM103 build");
 #else
+    // Complete all local publishers before polling. Independent clusters in one grid
+    // have no scheduling order, so polling CTAs could starve their own publishers.
     cudaLaunchAttribute attr{};
     attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
-    attr.val.programmaticStreamSerializationAllowed = 1;
+    attr.val.programmaticStreamSerializationAllowed = tensorrt_llm::common::getEnvEnablePDL();
     cudaLaunchConfig_t config{};
-    config.gridDim = dim3(kTotalCtas);
+    config.gridDim = dim3(kObCtas);
     config.blockDim = dim3(kBlockThreads);
     config.stream = stream;
     config.attrs = &attr;
     config.numAttrs = 1;
-    TLLM_CUDA_CHECK(cudaLaunchKernelEx(&config, dkgObarLamportKernel, latent, weight, scales, residual, post, comb, pre,
-        norm, residualOut, out, quant, sf, globalScale, reinterpret_cast<u64_t>(local),
+    TLLM_CUDA_CHECK(cudaLaunchKernelEx(&config, dkgObarLamportKernel<true>, latent, weight, scales, residual, post,
+        comb, pre, norm, residualOut, out, quant, sf, globalScale, reinterpret_cast<u64_t>(local),
+        reinterpret_cast<u64_t>(multicast), reinterpret_cast<u64_t>(flags), eps, rank));
+    config.gridDim = dim3(kTotalCtas - kObCtas);
+    config.numAttrs = 0;
+    config.attrs = nullptr;
+    TLLM_CUDA_CHECK(cudaLaunchKernelEx(&config, dkgObarLamportKernel<false>, latent, weight, scales, residual, post,
+        comb, pre, norm, residualOut, out, quant, sf, globalScale, reinterpret_cast<u64_t>(local),
         reinterpret_cast<u64_t>(multicast), reinterpret_cast<u64_t>(flags), eps, rank));
 #endif
 }
