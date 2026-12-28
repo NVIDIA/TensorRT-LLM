@@ -219,6 +219,7 @@ def _tp_with_workspace(monkeypatch: pytest.MonkeyPatch, protocol: str, workspace
     monkeypatch.setattr(state_type, "_registry", {state.group_name: state})
     tp = tp_module.TokenShardedTP.__new__(tp_module.TokenShardedTP)
     tp.group_name = state.group_name
+    tp._control_group = None
     tp.gather_mode = "copy_engine" if protocol == "gather" else "nccl"
     tp.reduce_scatter_mode = "copy_engine" if protocol == "reduce_scatter" else "nccl"
     tp._ce_state = state if protocol == "gather" else None
@@ -758,6 +759,48 @@ def test_workspace_owns_cpu_control_group(monkeypatch: pytest.MonkeyPatch) -> No
         )
     ]
     assert used == [control, control] and destroyed == [control]
+
+
+def test_workspace_borrows_shared_control_group(monkeypatch: pytest.MonkeyPatch) -> None:
+    control = object()
+    used = []
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("A borrowed control group must not be created or destroyed by a workspace")
+
+    def gather(states, state, group):
+        used.append(group)
+        states[:] = [state] * len(states)
+
+    monkeypatch.setattr(ws.dist, "get_backend", lambda group: "nccl")
+    monkeypatch.setattr(ws.dist, "new_group", unexpected)
+    monkeypatch.setattr(ws.dist, "destroy_process_group", unexpected)
+    monkeypatch.setattr(ws.dist, "all_gather_object", gather)
+    for _ in range(2):
+        workspace = ws.CeWorkspace(
+            _Transport(), 2, 0, torch.device("cpu"), slots=2, control_group=control
+        )
+        workspace.drain()
+        workspace.close()
+    assert used == [control] * 4
+
+
+@pytest.mark.parametrize("protocol", ["gather", "reduce_scatter"])
+def test_state_passes_control_group_to_workspace(monkeypatch, protocol):
+    from tensorrt_llm._torch.visual_gen.parallel import token_sharded_ce_gather as gather
+    from tensorrt_llm._torch.visual_gen.parallel import token_sharded_ce_reduce_scatter as rs
+
+    monkeypatch.setattr(ws.dist, "get_world_size", lambda group: 2)
+    monkeypatch.setattr(ws.dist, "get_rank", lambda group: 0)
+    module = gather if protocol == "gather" else rs
+    state_type = module.CeGatherState if protocol == "gather" else module.CeReduceScatterState
+    control = object()
+    state = state_type(object(), "test-control", control_group=control)
+    state.ce = _Transport()
+    state._make_transport()
+    assert state.transport._control_group is control
+    assert not state.transport._owns_control_group
+    state.close()
 
 
 def test_workspace_capture_has_no_host_collectives(monkeypatch: pytest.MonkeyPatch) -> None:

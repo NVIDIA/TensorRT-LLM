@@ -74,6 +74,7 @@ class CeWorkspace:
         device: torch.device,
         *,
         slots: int,
+        control_group: dist.ProcessGroup | None = None,
     ) -> None:
         if slots < 1 or world_size < 2 or not 0 <= rank < world_size:
             raise ValueError("Invalid CE workspace slots or TP rank/size.")
@@ -94,8 +95,10 @@ class CeWorkspace:
         self._replays = 0
         self._replay_pending = False
         self._boundary: AbstractContextManager[None] | None = None
-        self._owns_control_group = dist.get_backend(self.pool.group) != "gloo"
-        self._control_group = self.pool.group
+        self._owns_control_group = (
+            control_group is None and dist.get_backend(self.pool.group) != "gloo"
+        )
+        self._control_group = self.pool.group if control_group is None else control_group
         if self._owns_control_group:
             with torch.inference_mode(False):
                 self._control_group = dist.new_group(
@@ -408,7 +411,12 @@ class CeState:
         cls._registry = {}  # one dict per subclass: protocols over one group never collide
 
     def __init__(
-        self, group: dist.ProcessGroup, group_name: str, *, timeout_ms: int = DEFAULT_TIMEOUT_MS
+        self,
+        group: dist.ProcessGroup,
+        group_name: str,
+        *,
+        timeout_ms: int = DEFAULT_TIMEOUT_MS,
+        control_group: dist.ProcessGroup | None = None,
     ) -> None:
         if group is None:
             raise ValueError(
@@ -418,6 +426,7 @@ class CeState:
             raise ValueError(f"{type(self).__name__} needs timeout_ms >= 0 (got {timeout_ms}).")
         self.group = group
         self.group_name = group_name
+        self.control_group = control_group
         self.timeout_ms = timeout_ms
         self.world_size: int = dist.get_world_size(group)
         self.rank: int = dist.get_rank(group)

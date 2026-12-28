@@ -389,6 +389,7 @@ class CeReduceScatter(CeWorkspace):
         rank: This process's rank in the group.
         device: The CUDA device the copy streams run on.
         slots: Slots to alternate over.
+        control_group: Borrowed Gloo group. The owner releases it after workspace shutdown.
     """
 
     def __init__(
@@ -399,6 +400,7 @@ class CeReduceScatter(CeWorkspace):
         device: torch.device,
         *,
         slots: int = SLOTS,
+        control_group: dist.ProcessGroup | None = None,
     ) -> None:
         self.dest_order: tuple[int, ...] = tuple((rank - i) % tp_size for i in range(1, tp_size))
         """Destinations in push order ``me - 1, me - 2, ...``: at step ``i`` every rank targets
@@ -413,6 +415,7 @@ class CeReduceScatter(CeWorkspace):
             rank,
             device,
             slots=slots,
+            control_group=control_group,
         )
         self._pushed: list[set[int]] = [set() for _ in range(slots)]
         self._layout: list[Bf16RowsRegionLayout | None] = [None] * slots
@@ -605,6 +608,7 @@ class CeReduceScatterState(CeState):
         group: The TP process group.
         group_name: ``group.group_name`` (the registry key and the op's handle).
         timeout_ms: Device-side deadline of every signal wait (:data:`DEFAULT_TIMEOUT_MS`).
+        control_group: Borrowed Gloo group created during mesh setup.
     """
 
     def __init__(
@@ -613,8 +617,9 @@ class CeReduceScatterState(CeState):
         group_name: str,
         *,
         timeout_ms: int = DEFAULT_TIMEOUT_MS,
+        control_group: dist.ProcessGroup | None = None,
     ) -> None:
-        super().__init__(group, group_name, timeout_ms=timeout_ms)
+        super().__init__(group, group_name, timeout_ms=timeout_ms, control_group=control_group)
         self.consumer_ks: set[int] = set()
         """set[int]: The noted row consumers' ``K_local`` (``in_features``)."""
         self.consumer_ns: set[int] = set()
@@ -709,6 +714,7 @@ class CeReduceScatterState(CeState):
             self.rank,
             self._device,
             slots=SLOTS,
+            control_group=self.control_group,
         )
 
 

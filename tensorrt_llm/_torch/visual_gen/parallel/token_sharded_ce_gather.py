@@ -301,6 +301,7 @@ class CeAllGather(CeWorkspace):
         rank: This process's rank in the group.
         device: The CUDA device the side stream runs on.
         slots: Slots to alternate over.
+        control_group: Borrowed Gloo group. The owner releases it after workspace shutdown.
     """
 
     def __init__(
@@ -311,6 +312,7 @@ class CeAllGather(CeWorkspace):
         device: torch.device,
         *,
         slots: int = SLOTS,
+        control_group: dist.ProcessGroup | None = None,
     ) -> None:
         self.push_order: tuple[int, ...] = tuple((rank - i) % tp_size for i in range(1, tp_size))
         """Peers in push order ``me - 1, me - 2, ...``: each consumer's first remote chunk is
@@ -324,6 +326,7 @@ class CeAllGather(CeWorkspace):
             rank,
             device,
             slots=slots,
+            control_group=control_group,
         )
         self._layout: list[RegionLayout | None] = [None] * slots
         self._local: list[tuple[torch.Tensor, torch.Tensor] | None] = [None] * slots
@@ -486,12 +489,18 @@ class CeGatherState(CeState):
         group: The TP process group.
         group_name: ``group.group_name`` (the registry key and the op's handle).
         timeout_ms: Device-side deadline of every signal wait (:data:`DEFAULT_TIMEOUT_MS`).
+        control_group: Borrowed Gloo group created during mesh setup.
     """
 
     def __init__(
-        self, group: dist.ProcessGroup, group_name: str, *, timeout_ms: int = DEFAULT_TIMEOUT_MS
+        self,
+        group: dist.ProcessGroup,
+        group_name: str,
+        *,
+        timeout_ms: int = DEFAULT_TIMEOUT_MS,
+        control_group: dist.ProcessGroup | None = None,
     ) -> None:
-        super().__init__(group, group_name, timeout_ms=timeout_ms)
+        super().__init__(group, group_name, timeout_ms=timeout_ms, control_group=control_group)
         self.consumer_ks: set[int] = set()
         self._counter = 0
 
@@ -566,7 +575,13 @@ class CeGatherState(CeState):
 
     def _make_transport(self) -> None:
         assert self.ce is not None
-        self.transport = CeAllGather(self.ce, self.world_size, self.rank, self._device)
+        self.transport = CeAllGather(
+            self.ce,
+            self.world_size,
+            self.rank,
+            self._device,
+            control_group=self.control_group,
+        )
 
 
 # The registry of this protocol, as TokenShardedTP and the op body call it.

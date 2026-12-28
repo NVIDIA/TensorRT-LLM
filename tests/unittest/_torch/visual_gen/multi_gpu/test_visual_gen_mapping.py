@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """Tests for VisualGenMapping — the unified multi-dimensional communicator mesh.
 
 Single-GPU tests run without dist. Multi-GPU tests run on the NCCL rank pool.
@@ -40,6 +42,36 @@ def _run_multi_gpu(world_size, test_fn):
 
 @pytest.mark.cpu_only
 class TestConstruction:
+    def test_tp_control_group_precedes_vae_and_is_reused(self, monkeypatch):
+        group, control = object(), object()
+        events = []
+        monkeypatch.setattr(VisualGenMapping, "_tp_control_groups", {})
+        monkeypatch.setattr(dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(VisualGenMapping, "setup_communicators", lambda self: None)
+        monkeypatch.setattr(VisualGenMapping, "build_mesh", lambda self: None)
+        monkeypatch.setattr(VisualGenMapping, "tp_group_pg", property(lambda self: group))
+        monkeypatch.setattr(dist, "get_process_group_ranks", lambda pg: [2, 3])
+
+        def create(**kwargs):
+            assert kwargs["ranks"] == [2, 3]
+            assert kwargs["backend"] == "gloo"
+            assert kwargs["use_local_synchronization"] is True
+            events.append("control")
+            return control
+
+        def vae(self):
+            assert self.tp_control_group is control
+            events.append("vae")
+
+        monkeypatch.setattr(dist, "new_group", create)
+        monkeypatch.setattr(VisualGenMapping, "_build_vae_group", vae)
+        for _ in range(2):
+            mapping = VisualGenMapping(
+                world_size=4, rank=2, cfg_size=2, tp_size=2, parallel_vae_size=4
+            )
+            assert mapping.tp_control_group is control
+        assert events == ["control", "vae", "vae"]
+
     def test_single_gpu_defaults(self):
         vgm = VisualGenMapping(world_size=1, rank=0)
         assert vgm.world_size == 1

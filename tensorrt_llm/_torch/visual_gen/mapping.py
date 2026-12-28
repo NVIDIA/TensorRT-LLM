@@ -26,8 +26,10 @@ from __future__ import annotations
 
 import itertools
 import os
+from datetime import timedelta
 from typing import Optional
 
+import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
@@ -152,6 +154,9 @@ class VisualGenMapping(DeviceMeshTopologyImpl):
     # across instances via the class object.
     seq_mesh: Optional[DeviceMesh] = None
 
+    # Control groups share the device mesh lifetime, through distributed shutdown.
+    _tp_control_groups: dict[ProcessGroup, ProcessGroup] = {}
+
     # VisualGen prepares fused workspaces collectively before inference.
     _supports_torch_dist_gemm_allreduce = True
 
@@ -234,6 +239,7 @@ class VisualGenMapping(DeviceMeshTopologyImpl):
         self.attn2d_col_size = attn2d_col_size
         self.parallel_vae_size = parallel_vae_size
         self._vae_ranks = list(range(self.parallel_vae_size))
+        self.tp_control_group: Optional[ProcessGroup] = None
         self._vae_group: Optional[ProcessGroup] = None
         self._vae_adj_groups: list[Optional[ProcessGroup]] = []
         self._attn2d_row_group: Optional[ProcessGroup] = None
@@ -245,6 +251,7 @@ class VisualGenMapping(DeviceMeshTopologyImpl):
             if self.tp_size > 1:
                 self.setup_communicators()
             self.build_mesh()
+            self._build_tp_control_group()
             self._build_vae_group()
 
     def _get_host_id(self):
@@ -412,6 +419,24 @@ class VisualGenMapping(DeviceMeshTopologyImpl):
                 "of _DEVICE_MESH_DIM_ORDER. Either pick parallel_vae_size <= "
                 "ranks_per_cfg_group or derive _vae_ranks from the mesh."
             )
+
+    def _build_tp_control_group(self) -> None:
+        """Create the TP host control group before ranks join unequal VAE groups."""
+        if self.tp_size <= 1:
+            return
+        group = self.tp_group_pg
+        assert group is not None
+        cached = VisualGenMapping._tp_control_groups.get(group)
+        if cached is None:
+            with torch.inference_mode(False):
+                cached = dist.new_group(
+                    ranks=dist.get_process_group_ranks(group),
+                    backend="gloo",
+                    timeout=timedelta(minutes=10),
+                    use_local_synchronization=True,
+                )
+            VisualGenMapping._tp_control_groups[group] = cached
+        self.tp_control_group = cached
 
     def _build_vae_group(self) -> None:
         """Create the process group used by parallel VAE."""

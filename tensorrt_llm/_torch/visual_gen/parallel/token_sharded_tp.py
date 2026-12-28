@@ -586,6 +586,8 @@ class TokenShardedTP:
             active LoRA (:meth:`uses_ce_reduce_scatter`); it is probed at the first
             :meth:`begin` and falls back to ``"nccl"`` with one warning where unavailable
             (:attr:`effective_reduce_scatter_mode`). Independent of ``gather_mode``.
+        control_group: Borrowed Gloo group created before unequal subgroup memberships.
+            Its owner must keep it alive until all CE workspaces close.
     """
 
     def __init__(
@@ -596,6 +598,7 @@ class TokenShardedTP:
         row_align: int = 1,
         gather_mode: GatherMode | None = None,
         reduce_scatter_mode: ReduceScatterMode | None = None,
+        control_group: dist.ProcessGroup | None = None,
     ) -> None:
         self.gather_mode: GatherMode = _check_gather_mode(gather_mode)
         self.reduce_scatter_mode: ReduceScatterMode = _check_reduce_scatter_mode(
@@ -621,6 +624,7 @@ class TokenShardedTP:
         if row_align < 1:
             raise ValueError(f"TokenShardedTP needs row_align >= 1 (got {row_align}).")
         self.group = group
+        self._control_group = control_group
         self.tp_size: int = tp_size
         self.tp_rank: int = actual_rank
         self.row_align: int = row_align
@@ -656,6 +660,7 @@ class TokenShardedTP:
         return cls(
             vgm.tp_group_pg,
             tp_rank=vgm.tp_rank,
+            control_group=vgm.tp_control_group,
             row_align=parallel.row_align,
             gather_mode=parallel.gather_mode,
             reduce_scatter_mode=parallel.reduce_scatter_mode,
@@ -1185,7 +1190,11 @@ class TokenShardedTP:
             mod = _ce_gather_module()
             state = _registered_ce_state(mod, self.group_name)
             if state is None:
-                state = mod.register_state(mod.CeGatherState(self.group, self.group_name))
+                state = mod.register_state(
+                    mod.CeGatherState(
+                        self.group, self.group_name, control_group=self._control_group
+                    )
+                )
             for consumer in self._ce_consumers:
                 _note_gather_consumer(state, consumer)
             self._ce_state = state
@@ -1317,7 +1326,11 @@ class TokenShardedTP:
             mod = _ce_rs_module()
             state = _registered_rs_state(mod, self.group_name)
             if state is None:
-                state = mod.register_rs_state(mod.CeReduceScatterState(self.group, self.group_name))
+                state = mod.register_rs_state(
+                    mod.CeReduceScatterState(
+                        self.group, self.group_name, control_group=self._control_group
+                    )
+                )
             for consumer in self._rs_consumers:
                 _note_row_consumer(state, consumer)
             self._rs_state = state

@@ -609,8 +609,9 @@ class _FakeCeState:
 
     probe_ok = True
 
-    def __init__(self, group, group_name, *, timeout_ms=600_000):
+    def __init__(self, group, group_name, *, timeout_ms=600_000, control_group=None):
         self.group, self.group_name, self.timeout_ms = group, group_name, timeout_ms
+        self.control_group = control_group
         self.effective, self.reason = False, "not probed"
         self.ks: set[int] = set()
         self.calls: list[tuple] = []
@@ -707,7 +708,7 @@ def test_from_model_config_reads_parallel_controls(
 ):
     monkeypatch.setattr(token_sharded_tp.dist, "get_world_size", lambda group: 2)
     monkeypatch.setattr(token_sharded_tp.dist, "get_rank", lambda group: 0)
-    vgm = SimpleNamespace(tp_group_pg=_FAKE_GROUP, tp_rank=0)
+    vgm = SimpleNamespace(tp_group_pg=_FAKE_GROUP, tp_rank=0, tp_control_group=object())
     parallel = ParallelConfig(
         tp_size=2,
         tp_layout="token_sharded",
@@ -721,12 +722,28 @@ def test_from_model_config_reads_parallel_controls(
     assert tp.gather_mode == gather_mode
     assert tp.reduce_scatter_mode == reduce_scatter_mode
     assert tp.row_align == row_align
+    assert tp._control_group is vgm.tp_control_group
     # Exercise begin()'s plan creation while keeping the collective/probes out of this CPU test.
     monkeypatch.setattr(tp, "_check_rank_agreement", lambda b, s: None)
     monkeypatch.setattr(tp, "_ce_begin", lambda p: None)
     monkeypatch.setattr(tp, "_rs_begin", lambda p: None)
     plan = tp.begin(1, 5)
     assert plan.row_align == row_align and plan.local_rows % row_align == 0
+
+
+def test_helper_passes_control_group_to_both_ce_states(monkeypatch):
+    _fake_ce_module(monkeypatch, probe_ok=True)
+    _fake_rs_module(monkeypatch, probe_ok=True)
+    control = object()
+    tp = _fake_group_tp(
+        monkeypatch,
+        gather_mode="copy_engine",
+        reduce_scatter_mode="copy_engine",
+        control_group=control,
+    )
+    assert tp._ensure_ce_state().control_group is control
+    assert tp._ensure_rs_state().control_group is control
+    tp.close()
 
 
 def test_uses_ce_gather_rule(monkeypatch):
@@ -903,8 +920,9 @@ class _FakeRsState:
 
     probe_ok = True
 
-    def __init__(self, group, group_name, *, timeout_ms=600_000):
+    def __init__(self, group, group_name, *, timeout_ms=600_000, control_group=None):
         self.group, self.group_name, self.timeout_ms = group, group_name, timeout_ms
+        self.control_group = control_group
         self.effective, self.reason = False, "not probed"
         self.ks: set[int] = set()
         self.ns: set[int] = set()
@@ -1670,7 +1688,9 @@ def test_model_config_defaults_keep_nccl_and_unaligned_rows(monkeypatch):
     monkeypatch.setattr(token_sharded_tp, "DEFAULT_GATHER_MODE", "copy_engine")
     monkeypatch.setattr(token_sharded_tp, "DEFAULT_REDUCE_SCATTER_MODE", "copy_engine")
     cfg = SimpleNamespace(
-        visual_gen_mapping=SimpleNamespace(tp_group_pg=_FAKE_GROUP, tp_rank=0),
+        visual_gen_mapping=SimpleNamespace(
+            tp_group_pg=_FAKE_GROUP, tp_rank=0, tp_control_group=object()
+        ),
         parallel=ParallelConfig(tp_size=2, tp_layout="token_sharded"),
     )
     tp = TokenShardedTP.from_model_config(cfg)
