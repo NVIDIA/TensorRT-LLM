@@ -296,6 +296,46 @@ The language component decides which quantization methods are supported by a giv
     the worker and context-parallel configuration. The existing
     `TestDeepSeekV3Lite::test_nvfp4_mla` accuracy case covers the Triton path on B300.
 
+## Qwen3.5 block-FP8 QKVZ
+
+Qwen3.5 keeps the packed linear-attention `in_proj_qkvz` projection in BF16 by
+default. With a checkpoint that already stores this projection as 128 × 128
+block-scaled FP8, TP1 can retain its FP8 weights and scales. This changes the
+computation relative to the default BF16 projection and requires application
+accuracy validation.
+
+Use the existing `model_kwargs` override with the checkpoint's complete original
+`quantization_config`, preserving all intentional exclusions. The following example reads the recipe from a composite checkpoint.
+
+```python
+import copy
+import json
+from pathlib import Path
+
+from tensorrt_llm import LLM
+
+model_dir = Path("/path/to/block-fp8-checkpoint")
+checkpoint_config = json.loads((model_dir / "config.json").read_text())
+quantization = copy.deepcopy(checkpoint_config["quantization_config"])
+llm = LLM(
+    model=str(model_dir),
+    tensor_parallel_size=1,
+    model_kwargs={"quantization_config": quantization},
+)
+```
+
+Keep every intentional exclusion, including the LM head. An excluded QKVZ
+projection stays in BF16. If the checkpoint supplies a separate
+`hf_quant_config.json`, that file takes precedence over `config.json`.
+
+The FP8 path requires attention tensor parallelism 1. Attention data parallelism
+replicates the projection on each rank and satisfies this condition. If the
+attention projection is sharded, remove this override or restore the
+`in_proj_qkvz` exclusions before loading the weights.
+
+See [block-FP8 prefill on B300](../deployment-guide/b300-qwen-block-fp8.md)
+for the Gate/Up epilogue, fused activation quantization and memory budget.
+
 ## Hardware Support Matrix
 
 | Model          |  NVFP4  | MXFP4  | FP8(per tensor)| FP8(block scaling) | FP8(rowwise) | FP8 KV Cache | NVFP4 KV Cache | W4A8 AWQ  | W4A16 AWQ | W4A8 GPTQ  | W4A16 GPTQ |

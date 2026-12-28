@@ -53,6 +53,7 @@ from ...utils import (
     is_torch_compiling,
 )
 from ..fla.gdn_metadata import GDNMambaMetadata, GDNVerifyMode, InforwardSnapshotSplit
+from ..fp8_block_fusion import GDN_SHAPE, can_fuse_gdn_norm, single_rank_projection
 from ..linear import (
     FP8QDQLinearMethod,
     FP8RowwiseLinearMethod,
@@ -1366,6 +1367,18 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         # gated norm reads it through its token stride instead of packing a
         # copy.
         attn_out = attn_out.reshape(-1, self.head_v_dim)
+        if (
+            self.head_v_dim == GDN_SHAPE[1]
+            and self.value_dim_per_tp == GDN_SHAPE[0] * GDN_SHAPE[1]
+            and single_rank_projection(self.mapping)
+            and not self._out_proj_fp8_per_token
+            and can_fuse_gdn_norm(self.norm, self.out_proj, attn_out, z)
+        ):
+            from ...kernels.fused_ops.fp8_block_quant import gdn_norm_fp8_block_quant
+
+            logger.info_once("Using GDN gated norm/block-FP8 fusion", key="gdn_norm_block_fp8")
+            packed = gdn_norm_fp8_block_quant(attn_out, z, self.norm.weight, self.norm.eps)
+            return self.out_proj(packed, all_reduce_params=all_reduce_params)
         if self._out_proj_fp8_per_token and (rms_norm_gated_fp8_per_token_eligible(attn_out, z)):
             fp8_out, scale = rms_norm_gated_fp8_per_token(
                 attn_out, z, self.norm.weight, self.norm.eps

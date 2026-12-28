@@ -48,6 +48,9 @@ l0_b300:
   - unittest/_torch/modules/test_bf16_lm_head_sm103.py
   - unittest/_torch/modules/test_mhc.py::test_sm103_mid_tma40_mhc_fold_accuracy_and_graph
   - unittest/_torch/modules/test_gated_mlp.py::test_fp8_block_scale_mlp_small_m_matches_deep_gemm
+  - unittest/_torch/kernels/fused_ops/test_fp8_block_quant.py
+  - unittest/_torch/modules/test_fp8_block_gate_up.py
+  - unittest/_torch/modules/mamba/test_gdn_kernel_optimizations.py::test_fused_gdn_conv_b300_large_prefill_t32
   # Three disjoint attention batches use the default per-entry timeout.
   # cpu_only cases run on CPU. kernels/parallel_hw_agnostic GPU cases run on
   # H100 and GB300.

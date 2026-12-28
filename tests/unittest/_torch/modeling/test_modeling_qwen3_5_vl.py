@@ -30,6 +30,8 @@ from tensorrt_llm._torch.models.modeling_qwen3_5 import (
     _normalize_qwen35_vl_config,
     _validate_qkvz_overrides,
 )
+from tensorrt_llm._torch.modules.fp8_block_gate_up import Fp8BlockGateUp
+from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
 from tensorrt_llm._torch.pyexecutor.config_utils import (
     extract_mamba_kv_cache_params,
     load_pretrained_config,
@@ -139,6 +141,52 @@ def _write_qwen35_dense_vl_config(
     config.update(extra_config)
     (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
     return tmp_path
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "text_only,overrides,enabled",
+    [
+        (True, {}, False),
+        (True, {"use_fp8_block_gate_up": True}, True),
+        (False, {"text_config": {"use_fp8_block_gate_up": True}}, True),
+        (False, {"text_config": {"use_fp8_block_gate_up": False}}, False),
+        (False, {"use_fp8_block_gate_up": True}, True),
+    ],
+)
+def test_gate_up_override_reaches_dense_mlp(
+    tmp_path: Path, text_only: bool, overrides: dict, enabled: bool
+) -> None:
+    checkpoint = _write_qwen35_dense_vl_config(tmp_path, text_only=text_only)
+    args = TorchLlmArgs(model=str(checkpoint), model_kwargs=deepcopy(overrides))
+    config = ModelConfig.from_pretrained(str(checkpoint), model_kwargs=args.model_kwargs)
+    text = config.pretrained_config if text_only else config.pretrained_config.text_config
+    config = config.copy_with(pretrained_config=text, skip_create_weights_in_init=True)
+    mlp = GatedMLP(
+        hidden_size=128, intermediate_size=256, bias=False, dtype=torch.bfloat16, config=config
+    )
+    assert isinstance(mlp._fp8_block_gate_up, Fp8BlockGateUp) is enabled
+    assert args.model_kwargs == overrides
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "overrides,match",
+    [
+        ({"use_fp8_block_gate_up": 1}, "must be a bool"),
+        ({"text_config": {"use_fp8_block_gate_up": "false"}}, "must be a bool"),
+        (
+            {"use_fp8_block_gate_up": True, "text_config": {"use_fp8_block_gate_up": False}},
+            "Conflicting use_fp8_block_gate_up",
+        ),
+    ],
+)
+def test_gate_up_override_rejects_ambiguous_settings(
+    tmp_path: Path, overrides: dict, match: str
+) -> None:
+    checkpoint = _write_qwen35_dense_vl_config(tmp_path)
+    with pytest.raises(ValueError, match=match):
+        ModelConfig.from_pretrained(str(checkpoint), model_kwargs=overrides)
 
 
 @pytest.mark.cpu_only

@@ -417,6 +417,14 @@ def fused_gdn_conv_post_conv(
     num_heads = 2 * num_k_heads + num_v_heads
     block_d = triton.next_power_of_2(max(head_k_dim, head_v_dim))
     block_t = 16
+    if (
+        num_tokens >= 1024
+        and mixed_qkv.dtype == torch.bfloat16
+        and head_k_dim == head_v_dim == 128
+        and width == 4
+        and torch.cuda.get_device_capability(mixed_qkv.device) == (10, 3)
+    ):
+        block_t = 32
     _fused_gdn_conv_post_conv_kernel[(triton.cdiv(num_tokens, block_t), num_heads)](
         mixed_qkv,
         mixed_qkv.stride(0),

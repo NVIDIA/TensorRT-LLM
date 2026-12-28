@@ -17,6 +17,10 @@ The models share the `qwen3_5_moe_text` decoder architecture and use the same Te
 
 Sharing an implementation does not make their deployment configurations interchangeable. Qwen3.8 MoE is substantially larger, uses an FP8 checkpoint, and is text-only. The NVIDIA Qwen3.5 MoE NVFP4 checkpoint uses a multimodal wrapper around the shared text decoder. Parallelism, quantization backends, cache sizing, and expert placement must be selected for the exact checkpoint.
 
+For dense 27B checkpoints with block-scaled FP8 weights, see
+[block-FP8 prefill on B300](b300-qwen-block-fp8.md) for activation fusion
+requirements, memory costs and fallback settings.
+
 ## Architecture and Checkpoint Differences
 
 | Property | Qwen3.8-2.4T-A95B MoE FP8 | Qwen3.5-397B-A17B MoE NVFP4 |

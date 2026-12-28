@@ -5267,6 +5267,33 @@ class Linear(nn.Module):
         return self.quant_config is not None and self.quant_config.layer_quant_mode.has_nvfp4(
         )
 
+    def accepts_packed_block_fp8(self, input: torch.Tensor) -> bool:
+        """Check if the active GEMM accepts E4M3 rows and packed UE8M0 scales.
+
+        The producer must check the BF16 input layout and active LoRA.
+        Preserve the backend choice and the small-M BF16 dispatch.
+        """
+        if (type(self.quant_method) is not FP8BlockScalesLinearMethod
+                or self.tp_size != 1 or self.dtype != torch.bfloat16
+                or self.disable_deep_gemm or self.use_cute_dsl_blockscaling_mm
+                or self._locality_domain_weight_shards is not None
+                or not is_sm_100f()):
+            return False
+        weight, scale = self.weight, self.weight_scale
+        if (weight.dtype != torch.float8_e4m3fn or weight.ndim != 2
+                or weight.shape[1] != input.shape[1]
+                or not weight.is_contiguous() or weight.device != input.device
+                or scale.device != input.device or scale.dtype != torch.int32
+                or scale.shape != (weight.shape[0], input.shape[1] // 512)
+                or scale.stride() != (1, weight.shape[0])):
+            return False
+        low_m = self.fp8_low_m_gemm
+        if input.shape[0] <= max(low_m.max_m, low_m.kernel_max_m):
+            return False
+        block_scale = getattr(self, "weight_scale_block128", None)
+        return not (block_scale is not None and _fp8_block_scale_small_m_tuned(
+            input, weight, scale, block_scale))
+
     def prefers_bf16_swiglu_input(self, gate_up: torch.Tensor,
                                   swiglu_limit: Optional[float]) -> bool:
         """Whether SwiGLU of ``gate_up`` should feed this layer BF16 rows rather than its fused

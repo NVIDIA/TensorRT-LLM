@@ -1,0 +1,318 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""B300 Gate/Up epilogue values, packed scales, reload and dispatch ownership."""
+
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from tensorrt_llm._torch.modules.fp8_block_gate_up import Fp8BlockGateUp
+from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
+from tensorrt_llm._torch.modules.linear import (
+    Fp8BlockScaleLowMGemmRange,
+    FP8BlockScalesLinearMethod,
+    Linear,
+)
+
+
+@pytest.fixture(scope="module")
+def projection() -> Linear:
+    if not torch.cuda.is_available():
+        pytest.skip("Requires CUDA")
+    device = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if (device.major, device.minor, device.multi_processor_count) != (10, 3, 148):
+        pytest.skip("Requires an SM103 GPU with 148 SMs")
+    if not torch.ops.trtllm.fp8_block_gate_up_available():
+        pytest.skip("Requires the SM103 specialization")
+    torch.manual_seed(42)
+    module = object.__new__(Linear)
+    nn.Module.__init__(module)
+    module.quant_method = FP8BlockScalesLinearMethod()
+    module.tp_size, module.dtype = 1, torch.bfloat16
+    module.disable_deep_gemm = module.use_cute_dsl_blockscaling_mm = False
+    module._locality_domain_weight_shards = None
+    module.lora = module.bias = None
+    module._weights_transformed = True
+    module.fp8_low_m_gemm = Fp8BlockScaleLowMGemmRange()
+    module.weight = nn.Parameter(
+        (torch.randn((34816, 5120), device="cuda", dtype=torch.bfloat16) * 0.02).to(
+            torch.float8_e4m3fn
+        ),
+        requires_grad=False,
+    )
+    exponents = torch.randint(124, 129, (272, 10, 4), device="cuda", dtype=torch.int64)
+    packed = (exponents << (torch.arange(4, device="cuda") * 8)).sum(-1).to(torch.int32)
+    scale = torch.empty_strided((34816, 10), (1, 34816), device="cuda", dtype=torch.int32)
+    scale.copy_(packed.repeat_interleave(128, 0))
+    module.weight_scale = nn.Parameter(scale, requires_grad=False)
+    return module
+
+
+def _dequant(quant: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    exponent = scales.contiguous().view(torch.uint8).to(torch.int32)
+    scale = torch.exp2(exponent.float() - 127).repeat_interleave(128, -1)
+    return quant.float() * scale
+
+
+class _RecordedDownProjection(nn.Module):
+    has_fp8_block_scales = True
+    use_cute_dsl_blockscaling_mm = disable_deep_gemm = False
+
+    def forward(
+        self, value: tuple[torch.Tensor, torch.Tensor], *, all_reduce_params: object, layer_idx: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        self.received = (all_reduce_params, layer_idx)
+        return value
+
+
+@torch.inference_mode()
+def test_native_epilogue_against_gemm_swiglu_block_quant(projection: Linear) -> None:
+    component = Fp8BlockGateUp()
+    component.refresh(projection)
+    x = torch.randn((1025, 5120), device="cuda", dtype=torch.bfloat16)
+    amplitude = torch.exp2(torch.arange(40, device="cuda").remainder(3).float() - 1)
+    x *= amplitude.repeat_interleave(128).to(torch.bfloat16)
+    qa, sfa = torch.ops.trtllm.fp8_quantize_1x128_packed_ue8m0(x, False)
+    h1 = torch.ops.trtllm.fp8_prequantized_swap_ab_gemm(
+        qa, sfa, projection.weight, projection.weight_scale, disable_ue8m0_cast=True
+    )
+    expected, expected_sf = torch.ops.trtllm.silu_and_mul_fp8_quantize_1x128_packed_ue8m0(
+        h1, None, False
+    )
+    actual, actual_sf = component(projection, x)
+    assert actual.shape == (1025, 17408) and actual.dtype == torch.float8_e4m3fn
+    assert actual_sf.shape == (1025, 34) and actual_sf.stride() == (1, 1028)
+    actual_dequant, expected_dequant = _dequant(actual, actual_sf), _dequant(expected, expected_sf)
+    # The two GEMM schedules may round BF16 ties differently before the same
+    # BF16 SwiGLU and block quantization. Check both local and aggregate error.
+    torch.testing.assert_close(actual_dequant, expected_dequant, rtol=0.15, atol=3e-3)
+    relative_rmse = (
+        (actual_dequant - expected_dequant).square().mean() / expected_dequant.square().mean()
+    ).sqrt()
+    assert relative_rmse.item() < 0.01
+    mlp = object.__new__(GatedMLP)
+    nn.Module.__init__(mlp)
+    mlp.split_gate_up = False
+    mlp.swiglu_limit = mlp.swiglu_alpha = mlp.swiglu_beta = None
+    mlp.activation = F.silu
+    mlp.gate_up_proj = projection
+    mlp.down_proj = _RecordedDownProjection()
+    mlp.layer_idx = 0
+    mlp._fp8_block_gate_up = component
+    marker = object()
+    padded_sfa = torch.zeros((10, 1028), device="cuda", dtype=torch.int32).T
+    padded_sfa[:1025].copy_(sfa)
+    direct, direct_sf = GatedMLP.forward(
+        mlp, (qa, padded_sfa[:1025]), final_all_reduce_params=marker
+    )
+    assert mlp.down_proj.received == (marker, 0)
+    assert torch.equal(direct.view(torch.uint8), actual.view(torch.uint8))
+    assert torch.equal(direct_sf, actual_sf)
+
+    offset_scale = torch.empty(1028 * 10 + 1, device=sfa.device, dtype=sfa.dtype)
+    offset_scale = offset_scale[1:].view(10, 1028).T[:1025]
+    offset_scale.copy_(sfa)
+    assert offset_scale.stride() == (1, 1028) and offset_scale.data_ptr() % 16 == 4
+    assert component(projection, (qa, offset_scale)) is None
+
+    # A slice with unit stride can be contiguous without satisfying TMA alignment.
+    storage = torch.empty(qa.numel() + 1, device=qa.device, dtype=qa.dtype)
+    offset_qa = storage[1:].view_as(qa)
+    offset_qa.copy_(qa)
+    assert offset_qa.is_contiguous() and offset_qa.data_ptr() % 16 == 1
+    offset_out, offset_sf = torch.ops.trtllm.fp8_block_gate_up_swiglu(
+        offset_qa, padded_sfa[:1025], component.weight, component.scales
+    )
+    assert torch.equal(offset_out.view(torch.uint8), direct.view(torch.uint8))
+    assert torch.equal(offset_sf, direct_sf)
+
+
+@pytest.mark.cpu_only
+def test_packed_fp8_consumer_respects_backend_and_row_limits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.modules import linear
+
+    monkeypatch.setattr(linear, "is_sm_100f", lambda: True)
+    projection = object.__new__(Linear)
+    nn.Module.__init__(projection)
+    projection.quant_method = FP8BlockScalesLinearMethod()
+    projection.tp_size, projection.dtype = 1, torch.bfloat16
+    projection.disable_deep_gemm = projection.use_cute_dsl_blockscaling_mm = False
+    projection._locality_domain_weight_shards = None
+    projection.weight = torch.empty((128, 512), dtype=torch.float8_e4m3fn)
+    projection.weight_scale = torch.empty_strided((128, 1), (1, 128), dtype=torch.int32)
+    projection.fp8_low_m_gemm = Fp8BlockScaleLowMGemmRange(max_m=8, kernel_max_m=16)
+    x = torch.empty((17, 512), dtype=torch.bfloat16)
+    assert projection.accepts_packed_block_fp8(x)
+    assert not projection.accepts_packed_block_fp8(x[:16])
+    assert not projection.accepts_packed_block_fp8(x[:8])
+    assert not projection.accepts_packed_block_fp8(x[:, :256])
+    projection.disable_deep_gemm = True
+    assert not projection.accepts_packed_block_fp8(x)
+    projection.disable_deep_gemm = False
+    projection.use_cute_dsl_blockscaling_mm = True
+    assert not projection.accepts_packed_block_fp8(x)
+    projection.use_cute_dsl_blockscaling_mm = False
+    projection.quant_method = None
+    assert not projection.accepts_packed_block_fp8(x)
+
+
+@pytest.mark.cpu_only
+@torch.inference_mode()
+def test_missing_specialization_preserves_standard_mlp(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The normal MLP handles every row without a layout copy or a fused launch."""
+    from tensorrt_llm._torch.modules import gated_mlp
+    from tensorrt_llm.logger import logger
+
+    monkeypatch.setattr(torch.ops.trtllm, "fp8_block_gate_up_available", lambda: False)
+    monkeypatch.setattr(logger, "_appeared_keys", set())
+    log = Mock()
+    monkeypatch.setattr(logger, "log", log)
+    launch = Mock(side_effect=AssertionError("unexpected Gate/Up launch"))
+    monkeypatch.setattr(torch.ops.trtllm, "fp8_block_gate_up_swiglu", launch)
+    monkeypatch.setattr(gated_mlp, "get_sm_version", lambda: 103)
+    monkeypatch.setattr(gated_mlp, "is_sm_100f", lambda: True)
+    mlp = object.__new__(GatedMLP)
+    nn.Module.__init__(mlp)
+    mlp.split_gate_up = False
+    mlp.activation = F.silu
+    mlp.swiglu_limit = mlp.swiglu_alpha = mlp.swiglu_beta = None
+    mlp.layer_idx = 0
+    mlp._fp8_block_gate_up = component = Fp8BlockGateUp()
+    component.weight = component.scales = torch.ones(1)
+    projection = nn.Module()
+    projection.transform_weights = Mock(side_effect=AssertionError("unexpected layout copy"))
+    projection.can_use_cute_dsl_nvfp4_swiglu_blackwell = Mock(return_value=False)
+    projection.forward = Mock(side_effect=lambda x: x[:, :2])
+    mlp.gate_up_proj = projection
+    mlp.down_proj = nn.Module()
+    mlp.down_proj.has_fp8_block_scales = True
+    mlp.down_proj.use_cute_dsl_blockscaling_mm = mlp.down_proj.disable_deep_gemm = False
+    mlp.down_proj.prefers_bf16_swiglu_input = Mock(return_value=False)
+    mlp.down_proj.forward = Mock(side_effect=lambda value, **kwargs: value[0])
+    quantize = Mock(side_effect=lambda h, *args: (h + 1, h))
+    monkeypatch.setattr(torch.ops.trtllm, "silu_and_mul_fp8_quantize_1x128_packed_ue8m0", quantize)
+
+    mlp.post_load_weights()
+    mlp.post_load_weights()
+    log.assert_called_once()
+    assert "build lacks the SM103 specialization" in log.call_args.args[-1]
+    assert component.weight is None and component.scales is None
+    projection.transform_weights.assert_not_called()
+    x = torch.ones((1025, 5120), dtype=torch.bfloat16)
+    torch.testing.assert_close(mlp(x), x[:, :2] + 1)
+    projection.forward.assert_called_once_with(x)
+    quantize.assert_called_once()
+    mlp.down_proj.forward.assert_called_once()
+    launch.assert_not_called()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("sms", [132, 152])
+def test_other_sm103_devices_decline_layout(monkeypatch: pytest.MonkeyPatch, sms: int) -> None:
+    monkeypatch.setattr(torch.ops.trtllm, "fp8_block_gate_up_available", lambda: True)
+    device = SimpleNamespace(major=10, minor=3, multi_processor_count=sms)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: device)
+    projection = object.__new__(Linear)
+    nn.Module.__init__(projection)
+    projection.quant_method = FP8BlockScalesLinearMethod()
+    projection.tp_size, projection.dtype = 1, torch.bfloat16
+    projection.disable_deep_gemm = projection.use_cute_dsl_blockscaling_mm = False
+    projection._locality_domain_weight_shards = None
+    projection.lora = projection.bias = None
+    projection.weight = SimpleNamespace(is_cuda=True, device="cuda", shape=(34816, 5120))
+    projection.transform_weights = Mock(side_effect=AssertionError("unexpected transform"))
+    component = Fp8BlockGateUp()
+    component.refresh(projection)
+    projection.transform_weights.assert_not_called()
+    assert component.weight is None and component.scales is None
+
+
+@torch.inference_mode()
+def test_capture_rejected_before_scale_padding(projection: Linear) -> None:
+    component = Fp8BlockGateUp()
+    component.refresh(projection)
+    x = torch.empty((1025, 5120), device="cuda", dtype=torch.float8_e4m3fn)
+    scales = torch.empty_strided((1025, 10), (1, 1028), device="cuda", dtype=torch.int32)
+    assert scales.untyped_storage().nbytes() < 1028 * 10 * 4
+    marker = torch.zeros(1, device="cuda")
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        marker.add_(1)
+        before = torch.cuda.memory_stats()["allocation.all.allocated"]
+        with pytest.raises(RuntimeError, match="eager-only"):
+            torch.ops.trtllm.fp8_block_gate_up_swiglu(x, scales, component.weight, component.scales)
+        assert torch.cuda.memory_stats()["allocation.all.allocated"] == before
+    graph.replay()
+    assert marker.item() == 1
+
+
+@torch.inference_mode()
+def test_layout_refresh_and_model_reload_hooks(
+    projection: Linear, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TRTLLM_QWEN3_EAGER_FUSION_DISABLED", "1")
+    mlp = object.__new__(GatedMLP)
+    nn.Module.__init__(mlp)
+    mlp.split_gate_up = False
+    mlp.gate_up_proj = projection
+    mlp._fp8_block_gate_up = component = Fp8BlockGateUp()
+    mlp.activation = F.silu
+    mlp.swiglu_alpha = mlp.swiglu_beta = None
+    mlp.down_proj = _RecordedDownProjection()
+    mlp.swiglu_limit = 7.0
+    mlp.post_load_weights()
+    assert component.weight is None
+    mlp.swiglu_limit = None
+    mlp.down_proj.has_fp8_block_scales = False
+    mlp.post_load_weights()
+    assert component.weight is None
+    mlp.down_proj.has_fp8_block_scales = True
+    mlp.post_load_weights()
+    assert component.weight is not None
+    assert not component.state_dict()
+    source_pointer = projection.weight.data_ptr()
+    projection.weight.view(torch.uint8).bitwise_xor_(128)
+    projection.weight_scale.bitwise_xor_(1)
+    GatedMLP.cache_derived_state(mlp)
+    assert projection.weight.data_ptr() == source_pointer
+    first = torch.arange(17408, device="cuda").reshape(-1, 128)
+    permutation = torch.cat((first, first + 17408), 1).flatten()
+    assert torch.equal(
+        component.weight.view(torch.uint8), projection.weight.view(torch.uint8)[permutation]
+    )
+    assert torch.equal(component.scales, projection.weight_scale[permutation])
+    x = torch.zeros((1025, 5120), device="cuda", dtype=torch.bfloat16)
+    assert component(projection, x[:1023]) is None
+    projection.use_cute_dsl_blockscaling_mm = True
+    assert component(projection, x) is None
+    projection.use_cute_dsl_blockscaling_mm = False
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        declined = component(projection, x)
+    assert declined is None
+    graph.replay()
+    GatedMLP.pre_reload_weights(mlp)
+    assert component.weight is None and component.scales is None
+    assert component(projection, x) is None
+    GatedMLP.post_load_weights(mlp)
+    assert component.weight is not None

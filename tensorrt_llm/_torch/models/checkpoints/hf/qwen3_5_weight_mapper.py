@@ -546,8 +546,8 @@ class Qwen3_5MoeHfWeightMapper(Qwen3NextHfWeightMapper):
         entry, incomplete projection sets, and the in_proj_b / in_proj_a gate
         projections whose fused in_proj_ba stays unquantized): the fused names
         do not match the per-projection quant config entries, so we dequantize
-        to bf16 here -- mirroring _dequantize_linear_attn_fp8_qkvz for the
-        block-scale path -- and drop the now-unused scalar scales.  This also
+        to bf16 here and drop the now-unused scalar scales, as the block-scale
+        path does for excluded modules. This also
         keeps the scalar scales out of _pack_split_projections, which only knows
         how to split [out, ...] weight/bias tensors and would index shape[0] on
         a 0-d scalar.  in_proj_b / in_proj_a are included because
