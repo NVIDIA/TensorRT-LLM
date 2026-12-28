@@ -7,7 +7,7 @@ from typing import Optional
 
 import nvtx
 
-from tensorrt_llm._utils import mpi_comm
+from tensorrt_llm._utils import mpi_comm, preserve_disagg_role
 from tensorrt_llm.llmapi.utils import enable_llm_debug, logger_debug
 
 from .._utils import mpi_rank
@@ -165,6 +165,7 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
         pass
 
     @staticmethod
+    @preserve_disagg_role
     def main_task(
         rpc_addr: str,
         *,

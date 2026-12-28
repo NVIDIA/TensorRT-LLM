@@ -33,7 +33,8 @@ from pydantic import TypeAdapter
 from tqdm import tqdm
 from transformers import PreTrainedTokenizerBase
 
-from tensorrt_llm._utils import mpi_disabled, normalize_disagg_role
+from tensorrt_llm._utils import (mpi_disabled, normalize_disagg_role,
+                                 restore_disagg_role)
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
@@ -433,6 +434,11 @@ class BaseLLM:
         self._disaggregated_params: dict | None = None
         # dict containing startup metrics like weight loading time
         self._startup_metrics: dict | None = None
+        self._orig_disagg_role: tuple[str | None] | None = None
+
+        role_env = "TRTLLM_DISAGG_ROLE"
+        orig_disagg_role = os.environ.get(role_env)
+        role_overridden = False
 
         log_level = logger.level
         logger.set_level("info")  # force display the backend
@@ -447,6 +453,9 @@ class BaseLLM:
                     env_overrides,
                     process_endpoint=os.getenv("TLLM_ENGINE_ENDPOINT"))
             launch_queues = os.environ.get(LAUNCH_QUEUES_ENV)
+            role_overridden = bool(env_overrides and role_env in env_overrides)
+            if role_overridden:
+                self._orig_disagg_role = (orig_disagg_role, )
             # Rebalance validation and launch-queue setup read process state.
             # Apply caller overrides before either one observes that state.
             self._process_env_overrides(env_overrides)
@@ -496,11 +505,12 @@ class BaseLLM:
                 kwargs["gpus_per_node"] = max(1, world_size)
             # Python and gRPC deployments can set the role after external MPI
             # ranks have started. Carry that role in the worker arguments too.
-            role_env = "TRTLLM_DISAGG_ROLE"
-            role = os.environ.get(role_env)
-            if (role and role_env not in (env_overrides or {})
-                    and normalize_disagg_role(role)):
-                env_overrides = {**(env_overrides or {}), role_env: role}
+            if (orig_disagg_role and not role_overridden
+                    and normalize_disagg_role(orig_disagg_role)):
+                env_overrides = {
+                    **(env_overrides or {}),
+                    role_env: orig_disagg_role,
+                }
                 kwargs["env_overrides"] = env_overrides
             if kwargs.get("backend") == "pytorch":
                 # This must precede TorchLlmArgs validators and GPU probes.
@@ -583,92 +593,102 @@ class BaseLLM:
 
             self._capture_usage_startup(llm_args=self.args)
 
-        except Exception as e:
-            logger.error(
-                f"Failed to parse the arguments for the LLM constructor: {e}")
-            raise e
+        except BaseException as e:
+            self._restore_disagg_role()
+            if isinstance(e, Exception):
+                logger.error(
+                    f"Failed to parse the arguments for the LLM constructor: {e}"
+                )
+            raise
 
         finally:
             logger.set_level(log_level)  # restore the log level
 
-        # Before the ranks these args go to are spawned and before the usage
-        # report reads them, so that one description of the deployment reaches
-        # both. Imported behind the check so that no other deployment loads
-        # this connector's package, which pulls in its worker and scheduler.
-        # The registry names every preset's module without importing any of
-        # them, and tolerates an absent connector config.
-        from .._torch.pyexecutor.connectors.registry import uses_connector
-        if uses_connector(self.args.kv_connector_config, "mooncake-store"):
-            from .._torch.pyexecutor.connectors.mooncake_store.settings import \
-                apply_effective_settings
-            apply_effective_settings(self.args)
-
-        logger_debug(f"LLM.args.mpi_session: {self.args.mpi_session}\n",
-                     "yellow")
-        self.mpi_session = self.args.mpi_session
-        # Keep the live session on LLM only. LLM args are passed to model-build
-        # tasks and executor workers, and MpiSession objects are not pickleable.
-        self.args.mpi_session = None
-        self._owns_mpi_session = self.mpi_session is None
-
-        # Build this LLM's post-processing hook for the in-proxy detok path (each
-        # postproc worker builds its own). Resolving here fails fast on a bad
-        # import path at startup rather than per-request.
-        _post_processor_path = getattr(self.args, "post_processor_hook", None)
-        self._post_processor_hook = (
-            load_post_processor_hook(_post_processor_path)
-            if _post_processor_path else None)
-
-        # Attached serving frontends and external gRPC engine frontends connect
-        # to an already-running engine: they must not spawn an MPI session or
-        # probe local GPUs (see GenerationExecutor.create).
-        if self.args.parallel_config.is_multi_gpu and not self._is_attached_frontend:
-            if os.getenv("RAY_LOCAL_WORLD_SIZE") is None:
-                # An LLM that creates its own MPI pool spawns every rank on this
-                # node; Ray and external launches may spread them over nodes.
-                check_visible_gpus(
-                    self.args.parallel_config,
-                    all_ranks_local=self.args.orchestrator_type != "ray"
-                    and self.mpi_session is None
-                    and not get_spawn_proxy_process_env())
-
-            logger.info(
-                f'start MpiSession with {self.args.parallel_config.world_size} workers'
-            )
-            # _owns_mpi_session is already True here: this branch only runs
-            # when no external session was supplied.
-            if not self.mpi_session:
-                mpi_process_pre_spawned: bool = get_spawn_proxy_process_env()
-                if not mpi_process_pre_spawned:
-                    logger_debug("LLM create MpiPoolSession\n", "yellow")
-                    self.mpi_session = MpiPoolSession(
-                        n_workers=self.args.parallel_config.world_size)
-                else:
-                    logger_debug("LLM create MpiCommSession\n", "yellow")
-                    self.mpi_session = create_mpi_comm_session(
-                        self.args.parallel_config.world_size)
-
         try:
-            self._executor: Optional[GenerationExecutor] = None
-            self._encode_only: bool = False
-            self._encoder_executor = None
+            # Before the ranks these args go to are spawned and before the usage
+            # report reads them, so that one description of the deployment reaches
+            # both. Imported behind the check so that no other deployment loads
+            # this connector's package, which pulls in its worker and scheduler.
+            # The registry names every preset's module without importing any of
+            # them, and tolerates an absent connector config.
+            from .._torch.pyexecutor.connectors.registry import uses_connector
+            if uses_connector(self.args.kv_connector_config, "mooncake-store"):
+                from .._torch.pyexecutor.connectors.mooncake_store.settings import \
+                    apply_effective_settings
+                apply_effective_settings(self.args)
 
-            self._hf_model_dir: Optional[Path] = None
-            self._hf_model_config = None
-            # The EOS token id or ids config.json names, for a tokenizer and
-            # a generation_config.json that name none.
-            self._config_eos_token_id: Optional[Union[int, list[int]]] = None
-            self._generation_config = None
-            # Raw JSON preserves explicit keys; GenerationConfig fills defaults.
-            self._generation_config_explicit_values: dict[str, Any] = {}
+            logger_debug(f"LLM.args.mpi_session: {self.args.mpi_session}\n",
+                         "yellow")
+            self.mpi_session = self.args.mpi_session
+            # Keep the live session on LLM only. LLM args are passed to model-build
+            # tasks and executor workers, and MpiSession objects are not pickleable.
+            self.args.mpi_session = None
+            self._owns_mpi_session = self.mpi_session is None
 
-            self._build_model()
+            # Build this LLM's post-processing hook for the in-proxy detok path (each
+            # postproc worker builds its own). Resolving here fails fast on a bad
+            # import path at startup rather than per-request.
+            _post_processor_path = getattr(self.args, "post_processor_hook",
+                                           None)
+            self._post_processor_hook = (
+                load_post_processor_hook(_post_processor_path)
+                if _post_processor_path else None)
 
-        except Exception:
-            # _owns_mpi_session is assigned before this try block, so it is
-            # always present here.
-            if self.mpi_session is not None and self._owns_mpi_session:
-                self.mpi_session.shutdown()
+            # Attached serving frontends and external gRPC engine frontends connect
+            # to an already-running engine: they must not spawn an MPI session or
+            # probe local GPUs (see GenerationExecutor.create).
+            if self.args.parallel_config.is_multi_gpu and not self._is_attached_frontend:
+                if os.getenv("RAY_LOCAL_WORLD_SIZE") is None:
+                    # An LLM that creates its own MPI pool spawns every rank on this
+                    # node; Ray and external launches may spread them over nodes.
+                    check_visible_gpus(
+                        self.args.parallel_config,
+                        all_ranks_local=self.args.orchestrator_type != "ray"
+                        and self.mpi_session is None
+                        and not get_spawn_proxy_process_env())
+
+                logger.info(
+                    f'start MpiSession with {self.args.parallel_config.world_size} workers'
+                )
+                # _owns_mpi_session is already True here: this branch only runs
+                # when no external session was supplied.
+                if not self.mpi_session:
+                    mpi_process_pre_spawned: bool = get_spawn_proxy_process_env(
+                    )
+                    if not mpi_process_pre_spawned:
+                        logger_debug("LLM create MpiPoolSession\n", "yellow")
+                        self.mpi_session = MpiPoolSession(
+                            n_workers=self.args.parallel_config.world_size)
+                    else:
+                        logger_debug("LLM create MpiCommSession\n", "yellow")
+                        self.mpi_session = create_mpi_comm_session(
+                            self.args.parallel_config.world_size)
+
+            try:
+                self._executor: Optional[GenerationExecutor] = None
+                self._encode_only: bool = False
+                self._encoder_executor = None
+
+                self._hf_model_dir: Optional[Path] = None
+                self._hf_model_config = None
+                # The EOS token id or ids config.json names, for a tokenizer and
+                # a generation_config.json that name none.
+                self._config_eos_token_id: Optional[Union[int,
+                                                          list[int]]] = None
+                self._generation_config = None
+                # Raw JSON preserves explicit keys; GenerationConfig fills defaults.
+                self._generation_config_explicit_values: dict[str, Any] = {}
+
+                self._build_model()
+
+            except Exception:
+                # _owns_mpi_session is assigned before this try block, so it is
+                # always present here.
+                if self.mpi_session is not None and self._owns_mpi_session:
+                    self.mpi_session.shutdown()
+                raise
+        except BaseException:
+            self._restore_disagg_role()
             raise
 
         try:
@@ -2307,21 +2327,32 @@ class BaseLLM:
         finally:
             self._record_usage_shutdown()
 
+    def _restore_disagg_role(self) -> None:
+        saved = getattr(self, "_orig_disagg_role", None)
+        if saved is None:
+            return
+        self._orig_disagg_role = None
+        restore_disagg_role(saved[0])
+
     def _shutdown_resources(self) -> None:
         """Release executors and any LLM-owned MPI session."""
-        if hasattr(self, "_executor") and self._executor is not None:
-            self._executor.shutdown()
-            self._executor = None
+        try:
+            if hasattr(self, "_executor") and self._executor is not None:
+                self._executor.shutdown()
+                self._executor = None
 
-        if hasattr(self,
-                   "_encoder_executor") and self._encoder_executor is not None:
-            self._encoder_executor.shutdown()
-            self._encoder_executor = None
+            if hasattr(
+                    self,
+                    "_encoder_executor") and self._encoder_executor is not None:
+                self._encoder_executor.shutdown()
+                self._encoder_executor = None
 
-        if (hasattr(self, 'mpi_session') and self.mpi_session is not None
-                and getattr(self, "_owns_mpi_session", True)):
-            self.mpi_session.shutdown()
-            self.mpi_session = None
+            if (hasattr(self, 'mpi_session') and self.mpi_session is not None
+                    and getattr(self, "_owns_mpi_session", True)):
+                self.mpi_session.shutdown()
+                self.mpi_session = None
+        finally:
+            self._restore_disagg_role()
 
     def _record_usage_shutdown(self) -> None:
         """Update the process counter at most once for this LLM object."""

@@ -37,7 +37,7 @@ from tensorrt_llm.logger import logger
 
 from .._startup_errors import (StartupErrorInfo, classify_startup_error,
                                wrap_worker_startup_error)
-from .._utils import mpi_comm, mpi_rank, print_all_stacks
+from .._utils import mpi_comm, mpi_rank, preserve_disagg_role, print_all_stacks
 from ..llmapi.engine_client.postproc_worker import (PostprocWorker,
                                                     postproc_worker_main)
 from ..llmapi.llm_args import BaseLlmArgs, TorchLlmArgs
@@ -724,6 +724,7 @@ def _start_relay_postproc_pools(
 
 
 @print_traceback_on_error
+@preserve_disagg_role
 def worker_main(
     worker_queues: WorkerCommIpcAddrs,
     log_level: str,
@@ -1596,6 +1597,7 @@ def worker_main(
 
 
 @print_traceback_on_error
+@preserve_disagg_role
 def direct_worker_main(
     log_level: str,
     leader_runner: Optional[Callable[[GenerationExecutorWorker], None]],

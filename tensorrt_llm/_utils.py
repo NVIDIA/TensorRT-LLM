@@ -1800,3 +1800,25 @@ def normalize_disagg_role(role: Optional[str]) -> Optional[str]:
     if normalized.startswith("gen"):
         return "generation"
     return None
+
+
+def restore_disagg_role(orig_role: Optional[str]) -> None:
+    """Restore ``TRTLLM_DISAGG_ROLE`` to a saved value, or remove it if unset."""
+    if orig_role is None:
+        os.environ.pop("TRTLLM_DISAGG_ROLE", None)
+    else:
+        os.environ["TRTLLM_DISAGG_ROLE"] = orig_role
+
+
+def preserve_disagg_role(fn: Callable) -> Callable:
+    """Restore ``TRTLLM_DISAGG_ROLE`` when a reusable worker entrypoint exits."""
+
+    @wraps(fn)
+    def _wrapped(*args: Any, **kwargs: Any) -> Any:
+        orig_role = os.environ.get("TRTLLM_DISAGG_ROLE")
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            restore_disagg_role(orig_role)
+
+    return _wrapped
