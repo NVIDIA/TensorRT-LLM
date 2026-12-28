@@ -27,7 +27,8 @@ from ..quantization.modelopt_config import (is_foreign_hf_quant_config,
                                             reject_checkpoint_nvfp4_plus,
                                             warn_if_inline_diverges)
 # yapf: disable
-from .llm_args import (CalibConfig, CudaGraphConfig, DecodeCudaGraphConfig,
+from .llm_args import (_KV_CACHE_HOST_HELPER_FIELDS, CalibConfig,
+                       CudaGraphConfig, DecodeCudaGraphConfig,
                        DFlashDecodingConfig, DraftTargetDecodingConfig,
                        Eagle3DecodingConfig, EagleDecodingConfig,
                        EncodeCudaGraphConfig, KvCacheConfig, KVEventsConfig,
@@ -909,6 +910,19 @@ def _resolve_kv_cache_manager_v2_auto(llm_args: 'TorchLlmArgs',
             "block_reuse_config.enable_branch_snapshot requires KV cache "
             "manager v2, but use_kv_cache_manager_v2='auto' resolved to V1. "
             "Set kv_cache_config.use_kv_cache_manager_v2=True explicitly.")
+    if not use_v2 and llm_args.kv_cache_config.disagg_gen_prealloc_tokens > 0:
+        raise ValueError(
+            "kv_cache_config.disagg_gen_prealloc_tokens requires KV cache "
+            "manager v2, but use_kv_cache_manager_v2='auto' resolved to V1. "
+            "Set kv_cache_config.use_kv_cache_manager_v2=True explicitly.")
+    if not use_v2:
+        for field in _KV_CACHE_HOST_HELPER_FIELDS:
+            if getattr(llm_args.kv_cache_config, field):
+                raise ValueError(
+                    f"kv_cache_config.{field} requires KV cache manager v2, "
+                    "but use_kv_cache_manager_v2='auto' resolved to V1. "
+                    "Set kv_cache_config.use_kv_cache_manager_v2=True explicitly."
+                )
     if not use_v2 and llm_args.kv_cache_config.enable_disagg_completion_reservation:
         logger.warning(
             "use_kv_cache_manager_v2='auto' resolved to V1; "
@@ -918,11 +932,6 @@ def _resolve_kv_cache_manager_v2_auto(llm_args: 'TorchLlmArgs',
         # V1 plus the opt-in is invalid, so a reloaded dump of the resolved
         # config would fail validation.
         llm_args.kv_cache_config.enable_disagg_completion_reservation = False
-    if not use_v2 and llm_args.kv_cache_config.disagg_gen_prealloc_tokens > 0:
-        raise ValueError(
-            "kv_cache_config.disagg_gen_prealloc_tokens requires KV cache "
-            "manager v2, but use_kv_cache_manager_v2='auto' resolved to V1. "
-            "Set kv_cache_config.use_kv_cache_manager_v2=True explicitly.")
     llm_args.kv_cache_config.use_kv_cache_manager_v2 = use_v2
     return use_v2
 
