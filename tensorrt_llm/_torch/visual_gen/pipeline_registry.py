@@ -63,6 +63,14 @@ if TYPE_CHECKING:
 _PipelineResolver = Callable[["DiffusionPipelineConfig", str], Type["BasePipeline"]]
 
 
+def _is_native_ltx_config(config: object) -> bool:
+    return (
+        isinstance(config, dict)
+        and "transformer" in config
+        and ("vae" in config or "audio_vae" in config)
+    )
+
+
 class PipelineComponent(str, Enum):
     """Identifiers for Diffusers-pipeline components.
 
@@ -243,6 +251,7 @@ class AutoPipeline:
         Resolution order:
         1. ``model_index.json`` or ``modular_model_index.json``
         2. Safetensors metadata (LTX-2 native single-file format)
+        3. Native LongLive 2.0 checkpoint
         """
         index_paths = [
             os.path.join(checkpoint_dir, "model_index.json"),
@@ -326,7 +335,7 @@ class AutoPipeline:
         except Exception:
             return None
 
-        if "transformer" in config and ("vae" in config or "audio_vae" in config):
+        if _is_native_ltx_config(config):
             # Imported here because pipeline_ltx23 imports register_pipeline from
             # this module at import time.
             from .models.ltx23.pipeline_ltx23 import detect_native_ltx_pipeline

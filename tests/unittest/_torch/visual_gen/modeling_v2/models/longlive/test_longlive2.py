@@ -86,6 +86,23 @@ def test_safetensors_metadata_takes_precedence_over_longlive(tmp_path):
     assert config.extra_attrs["monolithic_safetensors_config"] == metadata
 
 
+@pytest.mark.parametrize("metadata", [{}, {"transformer": {}}])
+def test_unrecognized_safetensors_keeps_longlive_defaults(tmp_path: Path, metadata: dict) -> None:
+    with ZipFile(tmp_path / CHECKPOINT_FILE, mode="w") as archive:
+        archive.writestr("longlive2_merged_generator/data.pkl", b"")
+    save_file(
+        {"weight": torch.zeros(1)},
+        tmp_path / "unrecognized.safetensors",
+        metadata={"config": json.dumps(metadata)},
+    )
+
+    config = DiffusionPipelineConfig.from_pretrained(str(tmp_path))
+
+    assert AutoPipeline.resolve_class(config, str(tmp_path)) is LongLive2Pipeline
+    assert config.torch_compile.enable is False
+    assert "monolithic_safetensors_config" not in config.extra_attrs
+
+
 @pytest.mark.parametrize("revision", [None, "explicit-revision"])
 def test_hub_checkpoint_revision(tmp_path, monkeypatch, revision):
     def download(model, *, allow_patterns, revision):
