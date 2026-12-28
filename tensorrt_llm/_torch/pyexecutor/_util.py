@@ -2632,12 +2632,18 @@ class KvCacheCreator:
                                  torch.int32.itemsize)
             elif algorithm == "dsa":
                 from ..attention.backends.sparse.dsa.cache_manager import (
-                    DSA_SPARSE_UNIT_TOKENS, derive_indexer_k_cache_layer_mask)
+                    DSA_SPARSE_UNIT_TOKENS, NVFP4_MLA_RESIDUAL_LAYOUT,
+                    derive_indexer_k_cache_layer_mask,
+                    get_nvfp4_mla_kv_cache_storage_extra_dim)
                 from ..attention.backends.sparse.offload import (
                     SPARSE_OFFLOAD_STATE_COPIES, SparseOffloadState)
 
-                head_dim = int(text_config.kv_lora_rank) + int(
-                    text_config.qk_rope_head_dim)
+                rope_head_dim = int(getattr(text_config, "qk_rope_head_dim", 0))
+                head_dim = int(text_config.kv_lora_rank) + rope_head_dim
+                storage_head_dim = head_dim + (
+                    get_nvfp4_mla_kv_cache_storage_extra_dim(
+                        rope_head_dim, NVFP4_MLA_RESIDUAL_LAYOUT)
+                    if has_fp4 else 0)
                 index_topk = int(
                     getattr(sparse_cfg, "index_topk", 2048) or 2048)
                 index_head_dim = int(
@@ -2668,11 +2674,11 @@ class KvCacheCreator:
                     if has_fp4:
                         bufs = [
                             BufferConfig(role=DataRole("key"),
-                                         size=(head_dim // 2) *
+                                         size=(storage_head_dim // 2) *
                                          tokens_per_block,
                                          is_sparse=True),
                             BufferConfig(role=DataRole("key_block_scale"),
-                                         size=(head_dim // 16) *
+                                         size=(storage_head_dim // 16) *
                                          tokens_per_block,
                                          is_sparse=True),
                             BufferConfig(role=DataRole("index_key"),
@@ -2709,13 +2715,17 @@ class KvCacheCreator:
                     ) + SPARSE_OFFLOAD_STATE_COPIES * max_batch_size *
                     (3 + index_topk) * torch.int32.itemsize)
             elif algorithm == "deepseek_v4":
-                from ..attention.backends.sparse.deepseek_v4.cache_manager import \
-                    DEEPSEEK_V4_SPARSE_RATIO
+                from ..attention.backends.sparse.deepseek_v4.cache_manager import (
+                    DEEPSEEK_V4_SPARSE_RATIO, KV_CACHE_COPY_ALIGNMENT,
+                    get_nvfp4_compress_residual_dim)
                 from ..attention.backends.sparse.offload import (
                     SPARSE_OFFLOAD_STATE_COPIES, SparseOffloadState)
 
                 head_dim = int(text_config.kv_lora_rank) + int(
                     text_config.qk_rope_head_dim)
+                residual_dim = (get_nvfp4_compress_residual_dim()
+                                if has_fp4 else 0)
+                storage_head_dim = head_dim + residual_dim
                 index_topk = int(
                     getattr(sparse_cfg, "index_topk", 2048) or 2048)
                 compress_ratios = getattr(sparse_cfg, "compress_ratios", ())
@@ -2730,51 +2740,80 @@ class KvCacheCreator:
                 index_dim = int(
                     getattr(sparse_cfg, "index_head_dim", 128) or 128)
                 index_page = index_dim * compressed_tokens
-                for local_idx, layer in enumerate(local_layers):
-                    if (layer < len(compress_ratios) and compress_ratios[layer]
-                            == DEEPSEEK_V4_SPARSE_RATIO):
-                        if has_fp4:
-                            bufs = [
-                                BufferConfig(role=DataRole("compress"),
-                                             size=(head_dim // 2) *
-                                             compressed_tokens,
-                                             is_sparse=True),
-                                BufferConfig(role=DataRole("compress_scale"),
-                                             size=(head_dim // 16) *
-                                             compressed_tokens,
-                                             is_sparse=True),
-                                BufferConfig(role=DataRole("indexer_compress"),
-                                             size=index_page,
-                                             is_sparse=False),
-                            ]
-                        else:
-                            bufs = [
-                                BufferConfig(role=DataRole("compress"),
-                                             size=head_dim * elem *
-                                             compressed_tokens,
-                                             is_sparse=True),
-                                BufferConfig(role=DataRole("indexer_compress"),
-                                             size=index_page,
-                                             is_sparse=False),
-                            ]
-                        layers.append(
-                            AttentionLayerConfig(
-                                layer_id=LayerId(local_idx),
-                                buffers=bufs,
-                                sliding_window_size=None,
-                                num_sink_tokens=None,
-                                sparse_cache=sc,
-                            ))
+                sparse_local_layers = [
+                    layer for layer in local_layers
+                    if (layer < len(compress_ratios)
+                        and compress_ratios[layer] == DEEPSEEK_V4_SPARSE_RATIO)
+                ]
+                nvfp4_padding_pages = 0
+                if has_fp4 and sparse_local_layers:
+                    scale_page_size = compressed_tokens * (storage_head_dim //
+                                                           16)
+                    page_count_alignment = KV_CACHE_COPY_ALIGNMENT // math.gcd(
+                        scale_page_size, KV_CACHE_COPY_ALIGNMENT)
+                    nvfp4_padding_pages = ((-len(sparse_local_layers)) %
+                                           page_count_alignment)
+                for idx_in_sparse, layer in enumerate(sparse_local_layers):
+                    if has_fp4:
+                        data_page = (storage_head_dim // 2) * compressed_tokens
+                        scale_page = (storage_head_dim //
+                                      16) * compressed_tokens
+                        bufs = [
+                            BufferConfig(role=DataRole("compress"),
+                                         size=data_page,
+                                         is_sparse=True),
+                            BufferConfig(role=DataRole("compress_scale"),
+                                         size=scale_page,
+                                         is_sparse=True),
+                            BufferConfig(role=DataRole("indexer_compress"),
+                                         size=index_page,
+                                         is_sparse=False),
+                        ]
+                        if (nvfp4_padding_pages and idx_in_sparse
+                                == len(sparse_local_layers) - 1):
+                            for pad_idx in range(nvfp4_padding_pages):
+                                bufs.extend([
+                                    BufferConfig(role=DataRole(
+                                        f"compress_padding_{pad_idx}"),
+                                                 size=data_page,
+                                                 is_sparse=True),
+                                    BufferConfig(role=DataRole(
+                                        f"compress_scale_padding_{pad_idx}"),
+                                                 size=scale_page,
+                                                 is_sparse=True),
+                                ])
+                    else:
+                        bufs = [
+                            BufferConfig(role=DataRole("compress"),
+                                         size=head_dim * elem *
+                                         compressed_tokens,
+                                         is_sparse=True),
+                            BufferConfig(role=DataRole("indexer_compress"),
+                                         size=index_page,
+                                         is_sparse=False),
+                        ]
+                    layers.append(
+                        AttentionLayerConfig(
+                            layer_id=LayerId(idx_in_sparse),
+                            buffers=bufs,
+                            sliding_window_size=None,
+                            num_sink_tokens=None,
+                            sparse_cache=sc,
+                        ))
                 if layers:
-                    sparse_buf_counts = {2 if has_fp4 else 1}
-                    scratch_bytes = (SPARSE_OFFLOAD_STATE_COPIES *
-                                     SparseOffloadState.device_bytes(
-                                         max_batch_size=max_batch_size,
-                                         topk=index_topk,
-                                         buffer_counts=sparse_buf_counts,
-                                         nvfp4_head_dim=None,
-                                         unit_masks=False,
-                                     ))
+                    sparse_buf_counts = {
+                        sum(b.is_sparse for b in layer.buffers)
+                        for layer in layers
+                    }
+                    scratch_bytes = (
+                        SPARSE_OFFLOAD_STATE_COPIES *
+                        SparseOffloadState.device_bytes(
+                            max_batch_size=max_batch_size,
+                            topk=index_topk,
+                            buffer_counts=sparse_buf_counts,
+                            nvfp4_head_dim=(head_dim if has_fp4 else None),
+                            unit_masks=False,
+                        ))
             if not layers:
                 return 0
             provisional = KVCacheManagerConfig(

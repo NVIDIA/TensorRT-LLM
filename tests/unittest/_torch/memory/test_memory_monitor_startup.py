@@ -958,6 +958,155 @@ def test_memory_plan_leaves_out_the_temporary_sizing_pool():
         assert draft_cfg is not None and draft_cfg.max_gpu_total_bytes >= 36 * mib
         assert self_cfg.max_gpu_total_bytes > 0
 
+    # Residual-enabled NVFP4 DSA sparse offload (61 full indexer layers, 512+64 latent + 64
+    # residual = 320B data + 40B scale per token, 8 batch rows, 128-token pages, top-k 2048,
+    # gpu_cache_factor=2, max_util_for_resume=0.95) needs >718 MiB for sparse arenas + buffers
+    # + dequant scratch, so 2718 MiB free with a 2 GiB bounce (670 MiB remaining) must skip
+    # bounce and keep the 2718 MiB budget.
+    from tensorrt_llm.llmapi.llm_args import (
+        DeepSeekSparseAttentionConfig,
+        DeepSeekV4SparseAttentionConfig,
+    )
+
+    dsa_sparse_cfg = DeepSeekSparseAttentionConfig(
+        index_topk=2048,
+        index_head_dim=128,
+        enable_kv_cache_offload=True,
+        kv_cache_offload_config=SparseKvCacheOffloadConfig(gpu_cache_factor=2),
+    )
+    dsa_engine = Mock()
+    dsa_engine.model.model_config.attn_backend = "TRTLLM"
+    dsa_engine.model.model_config.is_encoder_decoder = False
+    dsa_engine.model.model_config.pretrained_config = SimpleNamespace(
+        num_hidden_layers=61,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+    )
+    dsa_engine.model.model_config.quant_config = QuantConfig(kv_cache_quant_algo=QuantAlgo.NVFP4)
+    dsa_engine.mm_encoder_output_budget_bytes = None
+    dsa_engine.mm_encoder_cache = None
+    dsa_cfg = KvCacheConfig(free_gpu_memory_fraction=1.0, max_util_for_resume=0.95)
+    with patch.object(
+        KvCacheCreator, "_get_model_kv_cache_manager_cls", return_value=KVCacheManagerV2
+    ):
+        dsa_creator = KvCacheCreator(
+            model_engine=dsa_engine,
+            mapping=Mapping(),
+            net_max_seq_len=8192,
+            kv_connector_manager=None,
+            max_num_tokens=256,
+            max_beam_width=1,
+            tokens_per_block=128,
+            max_seq_len=8192,
+            max_batch_size=8,
+            kv_cache_config=dsa_cfg,
+            llm_args=Mock(
+                cache_transceiver_config=CacheTransceiverConfig(
+                    backend="NIXL",
+                    transceiver_runtime="PYTHON",
+                    kv_cache_bounce_size_mb=2048,
+                ),
+                enable_chunked_prefill=False,
+                cuda_graph_config=None,
+            ),
+            speculative_config=None,
+            sparse_attention_config=dsa_sparse_cfg,
+            profiling_stage_data=None,
+            is_disagg=True,
+        )
+    dsa_creator._skip_est = True
+    dsa_reserved = dsa_creator._estimate_sparse_offload_reserved_device_bytes()
+    assert dsa_reserved > 718 * mib
+    with (
+        patch.object(
+            dsa_creator, "_get_kv_size_per_token", return_value=CacheCost(slope=61 * (128 + 4))
+        ),
+        patch.object(torch.cuda, "mem_get_info", return_value=(2718 * mib, 4096 * mib)),
+        patch.object(torch.cuda, "memory_stats", return_value={"allocated_bytes.all.current": 0}),
+        patch.object(dsa_creator, "_get_multimodal_encoder_memory_reserve", return_value=0),
+        patch.object(dsa_creator, "_get_penalty_workspace_reserve", return_value=0),
+        patch.object(dsa_creator, "_get_context_kv_only_drafter_reserve", return_value=0),
+        patch.object(torch.cuda, "empty_cache"),
+        patch.object(torch.cuda, "reset_peak_memory_stats"),
+        patch(f"{util}.get_attention_workspace_fixed_bytes", return_value=0),
+        patch(f"{util}.get_attention_workspace_bytes_per_token", return_value=0),
+        patch(f"{util}.get_kv_cache_bounce_reserve_bytes", return_value=2048 * mib),
+    ):
+        dsa_creator.configure_kv_cache_capacity(None)
+    assert dsa_cfg.max_gpu_total_bytes == 2718 * mib
+
+    # DeepSeek-V4 NVFP4 sparse offload includes residual dim (64) + dequant scratch buffers.
+    dsv4_sparse_cfg = DeepSeekV4SparseAttentionConfig(
+        index_topk=2048,
+        index_head_dim=128,
+        compress_ratios=[4] * 16,
+        enable_kv_cache_offload=True,
+        kv_cache_offload_config=SparseKvCacheOffloadConfig(gpu_cache_factor=2),
+    )
+    dsv4_engine = Mock()
+    dsv4_engine.model.model_config.attn_backend = "TRTLLM"
+    dsv4_engine.model.model_config.is_encoder_decoder = False
+    dsv4_engine.model.model_config.pretrained_config = SimpleNamespace(
+        num_hidden_layers=16,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+    )
+    dsv4_engine.model.model_config.quant_config = QuantConfig(kv_cache_quant_algo=QuantAlgo.NVFP4)
+    dsv4_engine.mm_encoder_output_budget_bytes = None
+    dsv4_engine.mm_encoder_cache = None
+    dsv4_cfg = KvCacheConfig(free_gpu_memory_fraction=1.0, max_util_for_resume=0.95)
+    with patch.object(
+        KvCacheCreator, "_get_model_kv_cache_manager_cls", return_value=KVCacheManagerV2
+    ):
+        dsv4_creator = KvCacheCreator(
+            model_engine=dsv4_engine,
+            mapping=Mapping(),
+            net_max_seq_len=8192,
+            kv_connector_manager=None,
+            max_num_tokens=256,
+            max_beam_width=1,
+            tokens_per_block=128,
+            max_seq_len=8192,
+            max_batch_size=8,
+            kv_cache_config=dsv4_cfg,
+            llm_args=Mock(
+                cache_transceiver_config=CacheTransceiverConfig(
+                    backend="NIXL",
+                    transceiver_runtime="PYTHON",
+                    kv_cache_bounce_size_mb=512,
+                ),
+                enable_chunked_prefill=False,
+                cuda_graph_config=None,
+            ),
+            speculative_config=None,
+            sparse_attention_config=dsv4_sparse_cfg,
+            profiling_stage_data=None,
+            is_disagg=True,
+        )
+    dsv4_creator._skip_est = True
+    dsv4_reserved = dsv4_creator._estimate_sparse_offload_reserved_device_bytes()
+    # Two NVFP4 dequant scratch copies alone are 2 * (8 * 2048 + 32) * 576 B (~18 MiB) on top of
+    # the residual-aware arenas; a budget whose post-indexer/post-bounce remainder sits 1 MiB
+    # below dsv4_reserved must skip the 512 MiB bounce and deduct only the mandatory 8 MiB
+    # indexer workspace (256 * 8192 * 4 B).
+    indexer_ws = 256 * 8192 * 4
+    dsv4_free = dsv4_reserved + indexer_ws + 512 * mib - mib
+    with (
+        patch.object(dsv4_creator, "_get_kv_size_per_token", return_value=CacheCost(slope=16 * 32)),
+        patch.object(torch.cuda, "mem_get_info", return_value=(dsv4_free, dsv4_free + gib)),
+        patch.object(torch.cuda, "memory_stats", return_value={"allocated_bytes.all.current": 0}),
+        patch.object(dsv4_creator, "_get_multimodal_encoder_memory_reserve", return_value=0),
+        patch.object(dsv4_creator, "_get_penalty_workspace_reserve", return_value=0),
+        patch.object(dsv4_creator, "_get_context_kv_only_drafter_reserve", return_value=0),
+        patch.object(torch.cuda, "empty_cache"),
+        patch.object(torch.cuda, "reset_peak_memory_stats"),
+        patch(f"{util}.get_attention_workspace_fixed_bytes", return_value=0),
+        patch(f"{util}.get_attention_workspace_bytes_per_token", return_value=0),
+        patch(f"{util}.get_kv_cache_bounce_reserve_bytes", return_value=512 * mib),
+    ):
+        dsv4_creator.configure_kv_cache_capacity(None)
+    assert dsv4_cfg.max_gpu_total_bytes == dsv4_free - indexer_ws
+
 
 @pytest.mark.cpu_only
 def test_rows_list_their_parts():
