@@ -336,6 +336,39 @@ def _register_fake():
             shape, dtype=out_dtype if out_dtype is not None else mat_a.dtype)
         return ret
 
+    @torch.library.register_fake("trtllm::low_m_router_sm103")
+    def _(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        return x.new_empty((x.shape[0], weight.shape[0]), dtype=torch.float32)
+
+    @torch.library.register_fake("trtllm::low_m_gate_up_sm103")
+    def _(x: torch.Tensor, weight: torch.Tensor, scales: torch.Tensor,
+          limit: float) -> torch.Tensor:
+        return x.new_empty((x.shape[0], weight.shape[0] // 2))
+
+    @torch.library.register_fake("trtllm::mhc_dkg_obar_sm103")
+    def _(
+        latent: torch.Tensor,
+        weight: torch.Tensor,
+        scales: torch.Tensor,
+        residual: torch.Tensor,
+        post: torch.Tensor,
+        comb: torch.Tensor,
+        pre: torch.Tensor,
+        norm: torch.Tensor,
+        global_scale: torch.Tensor,
+        local: torch.Tensor,
+        multicast: torch.Tensor,
+        flags: torch.Tensor,
+        eps: float,
+        rank: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        shape = (latent.shape[0], weight.shape[0])
+        quant_shape, scale_count = fp4_utils.get_fp4_shape(
+            shape, 16, is_swizzled_layout=False)
+        return (torch.empty_like(residual), latent.new_empty(shape),
+                latent.new_empty(quant_shape, dtype=torch.uint8),
+                latent.new_empty((scale_count, ), dtype=torch.uint8))
+
     if hasattr(torch.ops.trtllm, "sm103_fast_shared_fc2_ab"):
 
         @torch.library.register_fake("trtllm::sm103_fast_shared_fc2_ab")

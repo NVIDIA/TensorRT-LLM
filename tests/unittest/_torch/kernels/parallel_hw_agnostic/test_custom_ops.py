@@ -137,6 +137,58 @@ def test_register_fake(custom_ops):
     assert len(ops_missing_fake_impl) == 0, f"Custom ops missing fake impl: {names}"
 
 
+@pytest.mark.parametrize("rows", [2, 6])
+def test_sm103_low_m_fake(rows):
+    with FakeTensorMode():
+        x = torch.empty((rows, 5120), dtype=torch.bfloat16, device="cuda:0")
+        router = x.new_empty((384, 5120))
+        gate_up = x.new_empty((768, 5120), dtype=torch.float8_e4m3fn)
+        scales = x.new_empty((768, 160), dtype=torch.uint8)
+        logits = torch.ops.trtllm.low_m_router_sm103(x, router)
+        hidden = torch.ops.trtllm.low_m_gate_up_sm103(x, gate_up, scales, 7.0)
+        assert logits.dtype == torch.float32
+        assert hidden.dtype == torch.bfloat16
+        for out in (logits, hidden):
+            assert out.shape == (rows, 384)
+            assert out.device == x.device
+            assert out.is_contiguous()
+
+
+def test_sm103_mhc_dkg_obar_fake():
+    with FakeTensorMode():
+        latent = torch.empty((6, 1024), dtype=torch.bfloat16, device="cuda:0")
+        residual = latent.new_empty((6, 4, 5120))
+        workspace = latent.new_empty((3 * 8 * 6 * 5120 // 2,), dtype=torch.float32)
+        outputs = torch.ops.trtllm.mhc_dkg_obar_sm103(
+            latent,
+            latent.new_empty((5120, 1024), dtype=torch.float8_e4m3fn),
+            latent.new_empty((5120, 32), dtype=torch.uint8),
+            residual,
+            latent.new_empty((6, 4), dtype=torch.float32),
+            latent.new_empty((6, 4, 4), dtype=torch.float32),
+            latent.new_empty((6, 4), dtype=torch.float32),
+            latent.new_empty((5120,)),
+            latent.new_empty((1,), dtype=torch.float32),
+            workspace,
+            torch.empty_like(workspace),
+            latent.new_empty((9,), dtype=torch.uint32),
+            1e-6,
+            0,
+        )
+        assert outputs[0] is not residual
+        expected = (
+            (residual.shape, residual.dtype),
+            ((6, 5120), torch.bfloat16),
+            ((6, 2560), torch.uint8),
+            ((1920,), torch.uint8),
+        )
+        for out, (shape, dtype) in zip(outputs, expected, strict=True):
+            assert out.shape == shape
+            assert out.dtype == dtype
+            assert out.device == latent.device
+            assert out.is_contiguous()
+
+
 def test_sm103_fast_shared_fc2_ab_fake():
     with FakeTensorMode():
         hidden = torch.empty((9, 576), dtype=torch.bfloat16, device="cuda:0")
