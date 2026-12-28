@@ -42,7 +42,7 @@ index 71752f84..63792dd5 100644
      // Dummy Client manage related members
      void dummy_client_monitor_func();
 diff --git a/mooncake-store/src/real_client.cpp b/mooncake-store/src/real_client.cpp
-index b1cf8ad6..9d071af5 100644
+index 5335f298..3b1c266c 100644
 --- a/mooncake-store/src/real_client.cpp
 +++ b/mooncake-store/src/real_client.cpp
 @@ -66,6 +66,9 @@
@@ -73,7 +73,7 @@ index b1cf8ad6..9d071af5 100644
  size_t DivideRoundUp(size_t value, size_t divisor) {
      return value / divisor + (value % divisor != 0);
  }
-@@ -8537,6 +8551,124 @@ RealClient::batch_get_into_multi_buffers_internal(
+@@ -8536,6 +8550,124 @@ RealClient::batch_get_into_multi_buffers_internal(
          return results;
      }
  
@@ -198,7 +198,7 @@ index b1cf8ad6..9d071af5 100644
      // ---- Memory/NOF replica: existing BatchGet path ----
      if (!valid_operations.empty()) {
          std::vector<std::string> batch_keys;
-@@ -8589,76 +8721,12 @@ RealClient::batch_get_into_multi_buffers_internal(
+@@ -8588,76 +8720,12 @@ RealClient::batch_get_into_multi_buffers_internal(
  
      // ---- LOCAL_DISK / file-backed replica read paths ----
      if (!valid_local_disk_ops.empty()) {
@@ -280,7 +280,7 @@ index b1cf8ad6..9d071af5 100644
                  }
              }
  
-@@ -9035,7 +9103,25 @@ std::vector<Replica::Descriptor> RealClient::get_replica_desc(
+@@ -9034,7 +9102,25 @@ std::vector<Replica::Descriptor> RealClient::get_replica_desc(
  
  std::map<std::string, std::vector<Replica::Descriptor>>
  RealClient::batch_get_replica_desc(const std::vector<std::string> &keys) {

@@ -1,8 +1,8 @@
 diff --git a/mooncake-store/include/file_storage.h b/mooncake-store/include/file_storage.h
-index 7f4cc6d0..d4360e6c 100644
+index 1a7628d3..2a7dc04a 100644
 --- a/mooncake-store/include/file_storage.h
 +++ b/mooncake-store/include/file_storage.h
-@@ -304,7 +304,8 @@ class FileStorage {
+@@ -288,7 +288,8 @@ class FileStorage {
  
      tl::expected<void, ErrorCode> BatchQuerySegmentSlices(
          const std::vector<std::string>& keys, const std::string& tenant_id,
@@ -70,10 +70,10 @@ index 4fc7e6f5..c71a2557 100644
                             int64_t ssd_total_capacity_bytes)
          -> tl::expected<void, ErrorCode>;
 diff --git a/mooncake-store/src/file_storage.cpp b/mooncake-store/src/file_storage.cpp
-index 19044bd7..42484a49 100644
+index fb154d14..7e2eeef2 100644
 --- a/mooncake-store/src/file_storage.cpp
 +++ b/mooncake-store/src/file_storage.cpp
-@@ -250,6 +250,36 @@ FileStorage::~FileStorage() {
+@@ -208,6 +208,36 @@ FileStorage::~FileStorage() {
      }
  }
  
@@ -110,7 +110,7 @@ index 19044bd7..42484a49 100644
  tl::expected<void, ErrorCode> FileStorage::Init() {
      auto register_memory_result = RegisterLocalMemory();
      if (!register_memory_result) {
-@@ -298,7 +328,8 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
+@@ -256,7 +286,8 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
      // Called once at init; old Masters that lack this RPC will log an error
      // but FileStorage continues normally.
      if (config_.total_size_limit > 0) {
@@ -120,7 +120,7 @@ index 19044bd7..42484a49 100644
          if (!cap_result) {
              LOG(WARNING) << "ReportSsdCapacity failed (old Master?): "
                           << cap_result.error();
-@@ -586,6 +617,9 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
+@@ -544,6 +575,9 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
      // left waiting on the TTL reaper.
      std::optional<ErrorCode> abort_error;
  
@@ -130,7 +130,7 @@ index 19044bd7..42484a49 100644
      for (const auto& keys : buckets_keys) {
          for (const auto& k : keys) all_bucket_keys.insert(k);
          std::unordered_map<std::string, std::vector<Slice>> batch_object;
-@@ -607,7 +641,7 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
+@@ -565,7 +599,7 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
              std::unordered_map<std::string, std::vector<Slice>>
                  user_batch_object;
              [[maybe_unused]] auto query_result = BatchQuerySegmentSlices(
@@ -139,7 +139,7 @@ index 19044bd7..42484a49 100644
              // BatchQuerySegmentSlices is now best-effort: it always returns
              // OK. Keys present in user_batch_object go to batch_object; the
              // rest are reported as failed.
-@@ -1036,7 +1070,8 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
+@@ -994,7 +1028,8 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
                      // re-reporting it here avoids the 0 B display.
                      if (config_.total_size_limit > 0) {
                          auto cap_result = client_->ReportSsdCapacity(
@@ -149,7 +149,7 @@ index 19044bd7..42484a49 100644
                          if (!cap_result) {
                              LOG(WARNING)
                                  << "ReportSsdCapacity failed during "
-@@ -1649,13 +1684,20 @@ tl::expected<void, ErrorCode> FileStorage::BatchLoad(
+@@ -1590,13 +1625,20 @@ tl::expected<void, ErrorCode> FileStorage::BatchLoad(
  
  tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
      const std::vector<std::string>& keys, const std::string& tenant_id,
@@ -171,7 +171,7 @@ index 19044bd7..42484a49 100644
              for (const auto& descriptor :
                   batched_query_results[i].value().replicas) {
                  if (client_->IsReplicaOnLocalMemory(descriptor)) {
-@@ -1667,10 +1709,73 @@ tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
+@@ -1608,10 +1650,73 @@ tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
                      slices.emplace_back(Slice{
                          slice_ptr, memory_descriptor.buffer_descriptor.size_});
                      batched_slices.insert({keys[i], std::move(slices)});
