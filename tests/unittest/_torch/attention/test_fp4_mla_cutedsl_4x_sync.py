@@ -124,6 +124,7 @@ def test_reuse_acquires_both_credits_even_on_probe_hits(module: ast.Module) -> N
         if isinstance(stmt, ast.If) and any(_callee(c) == "_ds_spin_cluster" for c in _calls(stmt))
     ]
     first, second, fence = reuse.body
+    allowed_spins = {_statement_call(_function(module, "_ds_wait_cluster").body[0])}
     for guard in (first, second):
         assert isinstance(guard, ast.If)
         assert isinstance(guard.test, ast.UnaryOp) and isinstance(guard.test.op, ast.Not)
@@ -132,7 +133,25 @@ def test_reuse_acquires_both_credits_even_on_probe_hits(module: ast.Module) -> N
         spin = _statement_call(stmt)
         assert _callee(spin) == "_ds_spin_cluster"
         assert list(map(ast.unparse, spin.args)) == list(map(ast.unparse, probe.args))
+        allowed_spins.add(spin)
     _check_acquire(fence)
+
+    # The final metadata wait acquires both preceding drain credits.
+    (drain,) = [
+        stmt
+        for stmt in ast.walk(kernel)
+        if isinstance(stmt, ast.If)
+        and any(
+            isinstance(s, ast.Assign) and ast.unparse(s.targets[0]) == "drain_phase"
+            for s in stmt.body
+        )
+    ]
+    pv, source, meta = map(_statement_call, drain.body[-3:])
+    assert [_barrier_base(c.args[0]) for c in (pv, source, meta)] == ["11", "6", "DS_BAR_META_FREE"]
+    assert all(_arg(c, 1) == "drain_phase" for c in (pv, source, meta))
+    assert _callee(meta) == "_ds_wait_cluster"
+    allowed_spins.update((pv, source))
+    assert {c for c in _calls(module) if _callee(c) == "_ds_spin_cluster"} == allowed_spins
 
 
 def _barrier_base(expr: ast.expr) -> str:
@@ -182,16 +201,19 @@ def test_remote_releases(module: ast.Module) -> None:
         assert ast.unparse(_resolve_operand(fn, mapped.args[1])) == rank
     init = _function(module, "_ur_relay_init")
     slots = {
-        ast.unparse(s.targets[0].slice): _barrier_base(s.value.args[0])
+        ast.unparse(s.targets[0].slice): (
+            _barrier_base(s.value.args[0]),
+            ast.unparse(_resolve_operand(init, s.value.args[1])),
+        )
         for s in init.body
         if isinstance(s, ast.Assign)
         and isinstance(s.targets[0], ast.Subscript)
         and isinstance(s.value, ast.Call)
         and _callee(s.value) == "_ur_mapa_u32"
     }
-    assert slots["UR_RELAY_P_CREDIT_BAR"] == "6"
-    assert slots["UR_RELAY_LANDED_BAR"] == "7"
-    assert slots["UR_RELAY_PAIR_BAR"] == "1"
+    assert slots["UR_RELAY_P_CREDIT_BAR"] == ("6", "rank ^ ctm.Int32(2)")
+    assert slots["UR_RELAY_LANDED_BAR"] == ("7", "rank ^ ctm.Int32(2)")
+    assert slots["UR_RELAY_PAIR_BAR"] == ("1", "rank ^ ctm.Int32(1)")
     for name, slot in [
         ("_r93_issue_pv", "UR_RELAY_P_CREDIT_BAR"),
         ("ordered_v30_six_yield_kernel", "UR_RELAY_LANDED_BAR"),
