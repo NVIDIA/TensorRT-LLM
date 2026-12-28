@@ -121,6 +121,7 @@ def resolve_remote_tokenizer_dir(
     if not source or source.startswith((".", "/", "~")):
         return None
 
+    from httpx2 import HTTPError as HubTransportError
     from huggingface_hub.errors import HfHubHTTPError
 
     from .utils import download_hf_partial as download_metadata
@@ -130,6 +131,7 @@ def resolve_remote_tokenizer_dir(
         RuntimeError,
         ValueError,
         HfHubHTTPError,
+        HubTransportError,
     )
     try:
         from httpx import HTTPError as HttpxError

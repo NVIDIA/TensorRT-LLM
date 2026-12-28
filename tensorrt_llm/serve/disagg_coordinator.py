@@ -1273,7 +1273,7 @@ class CoordinatorClient(DisaggCoordinator):
         if published is None:
             return
         for role, router in (("context", self._ctx_router), ("generation", self._gen_router)):
-            local = getattr(router, "_local", None)
+            local = getattr(router, "_local", router)
             setter = getattr(local, "set_published_render_fingerprints", None)
             if setter is not None:
                 setter(published.get(role, {}))

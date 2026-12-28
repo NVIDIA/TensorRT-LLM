@@ -576,6 +576,7 @@ def test_batch_pixel_values(in_shapes, image_sizes, expected_out_shape):
         start_idx += batch_size
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("height, width", [(37, 91), (128, 256), (512, 512)])
 @torch.no_grad()
 def test_processor_get_num_tokens_per_image(
@@ -584,33 +585,47 @@ def test_processor_get_num_tokens_per_image(
     height,
     width,
 ):
-    # NOTES:
-    # 1. Setting up a fake model checkpoint that `AutoTokenizer.from_pretrained` /
-    #    `AutoProcessor.from_pretrained` is too involved (need at least several config JSONs, as well
-    #    as tokenizer files like vocab files, etc.).
-    # 2. On the other hand, using an actual model checkpoint for what should be a simple unit test
-    #    feels overkill.
-    # We therefore settle for this intermediate approach where we check that the expected calls are
-    # are made by mocking the auto classes out.
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
 
-    mistral_3_config = transformers.Mistral3Config.from_dict(mistral_small_3_1_24b_config)
+    from tensorrt_llm.inputs.registry import create_input_processor_with_hash
 
-    with mock.patch(
-        "tensorrt_llm._torch.models.modeling_mistral.AutoProcessor"
-    ) as mocked_auto_processor:
-        input_processor = modeling_mistral.MistralHFInputProcessor(
-            model_path=str(tmp_path),
-            config=mistral_3_config,
-            tokenizer=mock.MagicMock(),
+    config = transformers.Mistral3Config.from_dict(mistral_small_3_1_24b_config)
+    tokenizer = transformers.PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]")),
+        unk_token="[UNK]",
+        additional_special_tokens=["[IMG]", "[IMG_BREAK]", "[IMG_END]"],
+    )
+    processor = transformers.PixtralProcessor(
+        image_processor=transformers.PixtralImageProcessor(size={"longest_edge": 140}),
+        tokenizer=tokenizer,
+        patch_size=_PATCH_SIZE,
+        spatial_merge_size=config.spatial_merge_size,
+    )
+    with mock.patch.object(
+        modeling_mistral.AutoProcessor, "from_pretrained", return_value=processor
+    ):
+        input_processor = MistralHFInputProcessor(str(tmp_path), config, tokenizer)
+    process = create_input_processor_with_hash(input_processor)
+
+    def encode(color):
+        image = Image.new("RGB", (width, height), color)
+        ids, extra = process(
+            {"prompt": "[IMG]", "multi_modal_data": {"image": [image]}},
+            tensorrt_llm.SamplingParams(),
         )
+        assert input_processor.multimodal_hashing_supported
+        assert extra is not None
+        mm_input = extra["multimodal_input"]
+        metadata = extra["multimodal_data"][MULTIMODAL_ENCODER_ITEM_METADATA_KEY]
+        assert mm_input.multimodal_lengths == [len(ids)]
+        assert metadata.output_embedding_lengths == (ids.count(processor.image_token_id),)
+        return ids, mm_input.multimodal_hashes
 
-    input_processor.get_num_tokens_per_image(
-        image=Image.new("RGB", (width, height), color=(255, 128, 0))
-    )
-
-    mocked_auto_processor.from_pretrained.return_value._get_num_multimodal_tokens.assert_called_once_with(
-        [(height, width)]
-    )
+    ids, hashes = encode("red")
+    other_ids, other_hashes = encode("blue")
+    assert ids == other_ids
+    assert hashes != other_hashes
 
 
 def test_mistral_attention_swa_wiring():

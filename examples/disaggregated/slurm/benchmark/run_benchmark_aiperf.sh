@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 
 # aiperf-based benchmark script for disaggregated serving
 # Args: model_name dataset_file multi_round num_gen_servers concurrency_list streaming log_path hostname port ucx_warmup_requests
@@ -30,11 +32,6 @@ if [[ ${SLURM_PROCID} != "0" ]]; then
     exit 0
 fi
 
-# Always install/upgrade aiperf to ensure we have the version with trust_remote_code fix
-# (container may have an older version with parallel_decode.py that lacks trust_remote_code)
-echo "Installing aiperf..."
-pip install --force-reinstall --no-deps 'aiperf @ git+https://github.com/ai-dynamo/aiperf.git@ac3d91652e5e024bfb4ac38d48603423aad666bc'
-
 # warmup requests for ucx connections
 if [ "${ucx_warmup_requests}" -gt 0 ]; then
     echo "warming up ucx connections with small requests... ${ucx_warmup_requests}"
@@ -53,6 +50,13 @@ if [ "${ucx_warmup_requests}" -gt 0 ]; then
     echo "UCX warmup done"
 fi
 
+# Keep the UCX warm-up in the server environment. Only the profiler needs the client fork.
+unset PYTHONPATH BASH_ENV
+if [[ -n "${PIP_INDEX_URL:-}" ]]; then
+    export UV_DEFAULT_INDEX="$PIP_INDEX_URL"
+fi
+client_ref='git+https://github.com/ai-dynamo/aiperf.git@ac3d91652e5e024bfb4ac38d48603423aad666bc'
+
 # Trust remote code globally for custom tokenizers in parallel workers
 export HF_HUB_TRUST_REMOTE_CODE=1
 
@@ -68,7 +72,7 @@ for concurrency in ${concurrency_list}; do
     echo "Benchmarking with concurrency ${concurrency} ... ${request_count} requests, duration ${benchmark_duration}s"
     mkdir -p ${log_path}/concurrency_${concurrency}
 
-    aiperf profile \
+    uv run --no-project --isolated --python 3.12 --with "aiperf @ $client_ref" -- aiperf profile \
         -m ${model_name} \
         --tokenizer ${model_name} \
         --tokenizer-trust-remote-code \

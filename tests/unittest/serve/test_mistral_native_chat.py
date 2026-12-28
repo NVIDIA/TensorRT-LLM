@@ -229,6 +229,62 @@ def test_chat_parsing(model_type):
     assert conversation[1]["tool_calls"][0]["function"]["arguments"] == "{not json"
 
 
+def test_cached_tekken_text_chat():
+    from tensorrt_llm.serve.render.chat import render_conversation
+    from tensorrt_llm.serve.render.prompt_embeds import resource_continuation
+
+    tokenizer = load_tekken("bundled")
+    tokenizer._hub_reload_spec = (
+        "org/repo",
+        "a" * 40,
+        "tekken.json",
+        tokenizer.tokenizer.file_path,
+    )
+    backend = tokenizer.transformers_tokenizer
+    resources = SimpleNamespace(
+        model_type="mistral",
+        tokenizer=tokenizer,
+        processor=None,
+        default_chat_template=None,
+        input_processor=None,
+    )
+
+    async def render(messages, **kwargs):
+        conversation, media, counts, _ = parse_chat_messages_coroutines(
+            messages, _config("mistral")
+        )
+        await media
+        return await render_conversation(
+            resources,
+            conversation=conversation,
+            mm_placeholder_counts=counts,
+            add_generation_prompt=True,
+            prefer_native_ids=True,
+            **kwargs,
+        )
+
+    messages = [
+        {"role": "developer", "content": "Be concise."},
+        {"role": "user", "content": [{"type": "text", "text": "h"}, {"type": "text", "text": "i"}]},
+    ]
+    expected = backend.apply_chat_template(
+        [{"role": "system", "content": "Be concise."}, messages[1]],
+        return_dict=False,
+        add_generation_prompt=True,
+    )
+    assert asyncio.run(render(messages)).token_ids == expected
+    assert asyncio.run(render(messages, truncate_prompt_tokens=2)).token_ids == expected[-2:]
+    special = asyncio.run(render(messages, add_special_tokens=True))
+    assert special.token_ids == backend.build_inputs_with_special_tokens(expected)
+    template = "{{ bos_token }}{{ messages[0].content }}"
+    assert asyncio.run(render(_HI, chat_template=template)).text == backend.bos_token + "Hi."
+    assert resource_continuation(resources)(" hi") == backend.encode(
+        " hi", add_special_tokens=False
+    )
+    with pytest.raises(ChatRejectedError):
+        asyncio.run(render([*_HI, {"role": "tool", "content": "oops", "tool_call_id": "abc"}]))
+
+
 @pytest.fixture(scope="module")
 def tokenizer():
     # Model settings (reasoning effort, response format) and an image encoder.

@@ -39,7 +39,7 @@ from tensorrt_llm.inputs.multimodal import (
 from tensorrt_llm.inputs.tokenization import MediaTokenizer
 from tensorrt_llm.inputs.video import VideoFrameSampler, prepare_video_inputs
 
-from ..._utils import async_tensor_h2d, nvtx_range
+from ..._utils import async_tensor_h2d, get_hf_rope_theta, nvtx_range
 from ...inputs import (BaseMultimodalDummyInputsBuilder,
                        BaseMultimodalInputProcessor, ContentFormat,
                        ExtraProcessedInputs, MultimodalPlaceholderMetadata,
@@ -2364,17 +2364,13 @@ class Qwen2_5_VLPatchMerger(torch.nn.Module):
 
 
 def _qwen_vision_rope_params(config: PretrainedConfig) -> RopeParams:
-    """Build one frequency table for the height and width of each image."""
-    vision = copy.copy(config.vision_config)
+    """Height and width each use the same unscaled half-head RoPE table."""
+    vision = config.vision_config
     text = getattr(config, "text_config", config)
-    vision.max_position_embeddings = text.max_position_embeddings
-    vision.num_attention_heads = vision.num_heads
-    vision.partial_rotary_factor = 0.5
-    # The tower gathers both axes from the same unscaled half-head table.
-    params = getattr(vision, "rope_parameters", None)
-    if params and params.get("rope_type") == "axial":
-        vision.rope_parameters = {**params, "rope_type": "default"}
-    return RopeParams.from_config(vision)
+    head_dim = vision.hidden_size // vision.num_heads
+    return RopeParams(dim=head_dim // 2,
+                      theta=get_hf_rope_theta(vision),
+                      max_positions=text.max_position_embeddings)
 
 
 class Qwen2_5_VisionModel(torch.nn.Module, MultimodalEncoderMixin):

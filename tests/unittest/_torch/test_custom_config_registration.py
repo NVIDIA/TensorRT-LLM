@@ -16,6 +16,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -378,6 +379,22 @@ def test_inkling2_text_config_publishes_kv_cache_layout():
     assert [get_layer_attention_window(text, i) for i in range(12)] == [
         None if i in (5, 11) else 1024 for i in range(12)
     ]
+
+
+def test_inkling2_preserves_the_native_sequence_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    from transformers.models.inkling2.configuration_inkling2 import (
+        Inkling2TextConfig as HFInkling2TextConfig,
+    )
+
+    from tensorrt_llm._torch.pyexecutor.engine.model_setup import resolve_max_seq_len
+
+    monkeypatch.delenv("TLLM_ALLOW_LONG_MAX_MODEL_LEN", raising=False)
+    fields = HFInkling2TextConfig.from_dict({"model_max_length": 32768}).to_dict()
+    for config in (Inkling2TextConfig(**fields), Inkling2Config(text_config=fields)):
+        model = torch.nn.Module()
+        model.model_config = SimpleNamespace(pretrained_config=config)
+        assert resolve_max_seq_len(model, 65536) == 32768
+    assert Inkling2TextConfig(**fields, model_max_length=4096).max_position_embeddings == 4096
 
 
 def test_inkling2_text_config_derives_layout_from_local_layer_ids():

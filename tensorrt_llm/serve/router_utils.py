@@ -444,7 +444,11 @@ class BlockHashMixin:
         return resources
 
     def _write_back_decision(
-        self, model: str, resolved_thinking: Optional[dict[str, bool]] = None
+        self,
+        model: str,
+        resolved_thinking: Optional[dict[str, bool]] = None,
+        *,
+        completion: bool = False,
     ) -> "WriteBackDecision":
         """Whether prompt ids rendered here may replace the worker's own rendering.
 
@@ -461,27 +465,20 @@ class BlockHashMixin:
         ``asyncio.to_thread``), so the decision and the reasons for it are built from local
         values and returned, never kept on the instance.
         """
-        published = self.__dict__.get("_published_render_fingerprints")
-        servers = list(getattr(self, "_servers", None) or [])
-        if published is not None:
-            # A coordinator frontend: it never fetches /server_info, so it judges the
-            # servers it was told about by the fingerprints the coordinator published.
-            # A server the coordinator has not reported yet counts as a mismatch.
-            remote = [published.get(server) for server in servers]
-        else:
-            # Every active worker, not only those whose /server_info was fetched: a failed
-            # fetch leaves a worker active with no entry, and it must not be skipped.
-            info = getattr(self, "_server_info", None) or {}
-            remote = [(info.get(server) or {}).get("render_fingerprint") for server in servers]
-        if not remote:
+        fingerprints = getattr(self, "render_fingerprints", None)
+        remote = fingerprints() if fingerprints is not None else {}
+        if not remote or (completion and not all(remote.values())):
             return WriteBackDecision(allowed=False)
         cache = self.__dict__.setdefault("_render_fingerprint_cache", {})
         key = self._render_key(model)
         local = cache.get(key)
         if local is None:
             local = cache[key] = self._render_resources(model).fingerprint()
+        if completion and (local.get("compared") or {}).get("use_harmony"):
+            # Harmony identifies the chat renderer but does not identify the text tokenizer.
+            return WriteBackDecision(allowed=False)
         mismatched: dict[str, str] = {}
-        for server, fingerprint in zip(servers, remote):
+        for server, fingerprint in remote.items():
             reason = fingerprint_mismatch(local, fingerprint)
             if reason is not None:
                 mismatched[server] = reason
@@ -489,7 +486,7 @@ class BlockHashMixin:
             return WriteBackDecision(allowed=False, mismatched=mismatched)
         needs_prompt_text = [
             server
-            for server, fingerprint in zip(servers, remote)
+            for server, fingerprint in remote.items()
             if worker_resolves_thinking(fingerprint, resolved_thinking or {})
         ]
         return WriteBackDecision(allowed=not needs_prompt_text, needs_prompt_text=needs_prompt_text)
@@ -498,10 +495,6 @@ class BlockHashMixin:
         self, model: str, resolved_thinking: Optional[dict[str, bool]] = None
     ) -> bool:
         return self._write_back_decision(model, resolved_thinking).allowed
-
-    def set_published_render_fingerprints(self, fingerprints: dict[str, Optional[dict]]) -> None:
-        """Worker fingerprints (summaries) a disagg coordinator published, by server."""
-        self._published_render_fingerprints = dict(fingerprints)
 
     def _tokenize_chat(self, request: ChatCompletionRequest) -> list[int]:
         """Render a chat request with the shared core and decide on write-back."""
@@ -605,9 +598,8 @@ class BlockHashMixin:
 
         tokenizer = self._get_tokenizer(request.model)
         token_lists = [tokenizer(prompt)["input_ids"] for prompt in prompts]
-        # Replace string prompts with token IDs so the worker server
-        # skips re-tokenization
-        request.prompt = token_lists if len(token_lists) > 1 else token_lists[0]
+        if self._write_back_decision(request.model, completion=True).allowed:
+            request.prompt = token_lists if len(token_lists) > 1 else token_lists[0]
         return token_lists
 
     def _tokenize_responses_request(self, request: ResponsesRequest) -> list[int]:

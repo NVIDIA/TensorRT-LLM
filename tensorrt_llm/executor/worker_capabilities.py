@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+from tensorrt_llm._tokenizer_metadata import tokenizer_backend
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.logger import logger
 
@@ -132,10 +133,14 @@ def populate_worker_model_metadata(
     if pretrained is None:
         pretrained = getattr(model, "config", None)
     if not caps.model.vocab_size:
+        text_config = config.get("text_config")
         caps.model.vocab_size = (
             _positive_int(getattr(pretrained, "vocab_size", None))
             or _positive_int(config.get("vocab_size"))
-            or 0
+            or _positive_int(getattr(getattr(pretrained, "text_config", None), "vocab_size", None))
+            or _positive_int(
+                text_config.get("vocab_size") if isinstance(text_config, dict) else None
+            )
         )
     engine = getattr(worker, "engine", None)
     features = getattr(getattr(engine, "model_engine", None), "attn_runtime_features", None)
@@ -171,6 +176,8 @@ def populate_worker_model_metadata(
     tokenizer = getattr(worker, "_tokenizer", None)
     if tokenizer is None:
         tokenizer = getattr(worker, "tokenizer", None)
+    if tokenizer is None and not isinstance(source, (str, Path)):
+        tokenizer = source
     if tokenizer is None:
         metadata = _tokenizer_metadata(tok_root)
         tokenizer = SimpleNamespace(
@@ -185,9 +192,12 @@ def populate_worker_model_metadata(
             ),
             pad_token_id=metadata.get("pad_token_id"),
         )
-    hf = getattr(tokenizer, "tokenizer", None)
-    if hf is None:
-        hf = tokenizer
+    hf = tokenizer_backend(tokenizer)
+    if not caps.model.vocab_size:
+        try:
+            caps.model.vocab_size = _positive_int(getattr(hf, "vocab_size", None))
+        except NotImplementedError:
+            pass
     for name in ("bos_token_id", "pad_token_id"):
         if caps.model.HasField(name):
             continue

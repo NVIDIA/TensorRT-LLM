@@ -58,6 +58,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -74,38 +75,6 @@ DEFAULT_AIPERF_REF = (
 # own keep-alive timeout: trtllm-serve's is 5 s (TIMEOUT_KEEP_ALIVE in
 # tensorrt_llm/serve/openai_server.py).
 AIPERF_HTTP_KEEPALIVE_TIMEOUT_S = 4
-
-# aiperf's CLI/serialization/UI dependencies. The TRT-LLM container already
-# carries its ML stack (numpy/pandas/torch/huggingface-hub/aiohttp); installing
-# only this set has been verified to add packages without reinstalling the
-# pinned scientific stack.
-AIPERF_EXTRA_DEPS = [
-    "cyclopts",
-    "ruamel.yaml",
-    "msgspec",
-    "orjson",
-    "kaleido",
-    "dash",
-    "dash-bootstrap-components",
-    "textual",
-    "starlette-compress",
-    "setproctitle",
-    "jmespath",
-    "aiofiles",
-    "ffmpeg-python",
-    "pydantic-settings",
-    "prometheus_client",
-    "fastapi",
-    "soundfile",
-    "plotly",
-    "seaborn",
-    "tiktoken",
-    "tqdm",
-    "uvicorn[standard]",
-    "uvloop",
-    "crick",
-    "zstandard",
-]
 
 # The container ships datasets 3.x, which cannot parse the trace corpus schema
 # ("Feature type 'Json' not found"). 4.x+ is required.
@@ -182,8 +151,17 @@ def _env_float(name: str, default: float) -> float:
     return float(os.environ.get(name, default))
 
 
-def aiperf_is_usable() -> bool:
-    """Return whether the ambient interpreter already has a working agentx stack.
+def _client_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
+    env.pop("BASH_ENV", None)
+    if index := env.get("PIP_INDEX_URL"):
+        env["UV_DEFAULT_INDEX"] = index
+    return env
+
+
+def aiperf_is_usable(python: str) -> bool:
+    """Check the selected client interpreter for the AgentX scenario.
 
     Checks importability, that the ``aiperf`` found is the agentx-harness fork
     (it alone ships the ``inferencex-agentx-mvp`` scenario), *and* the datasets
@@ -214,16 +192,20 @@ def aiperf_is_usable() -> bool:
         f"if int(datasets.__version__.split('.')[0]) < {MIN_DATASETS_MAJOR}:\n"
         f"    sys.exit(f'datasets {{datasets.__version__}} < {MIN_DATASETS_MAJOR}')\n"
     )
-    try:
-        result = subprocess.run(
-            [sys.executable, "-c", probe],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=120,
-        )
-    except subprocess.TimeoutExpired as error:
-        _log(f"aiperf stack not usable: import probe timed out after {error.timeout}s")
+    for _ in range(2):
+        try:
+            result = subprocess.run(
+                [python, "-c", probe],
+                env=_client_env(),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=120,
+            )
+            break
+        except subprocess.TimeoutExpired as error:
+            _log(f"aiperf stack not usable: import probe timed out after {error.timeout}s")
+    else:
         return False
     if result.returncode != 0:
         lines = result.stderr.strip().splitlines()
@@ -307,35 +289,37 @@ class _Heartbeat:
         self._thread.join(timeout=HEARTBEAT_PERIOD_S + 30)
 
 
-def _pip(*args: str) -> None:
-    subprocess.check_call([sys.executable, "-m", "pip", "install", *args])
-
-
-def ensure_aiperf(url: str, model: str) -> None:
-    """Install the pinned agentx build unless a usable one is already present."""
-    if os.environ.get("AGENTX_FORCE_REINSTALL", "0") == "1":
-        _log("AGENTX_FORCE_REINSTALL=1 -> reinstalling unconditionally")
-    elif aiperf_is_usable():
-        _log("aiperf + deps already usable; skipping install")
-        return
-
+def ensure_aiperf(url: str, model: str, client_dir: str) -> str:
+    """Install the requested fork and its dependencies in this run's private environment."""
     ref = os.environ.get("AGENTX_AIPERF_REF", DEFAULT_AIPERF_REF)
+    python = os.path.join(client_dir, "bin", "python")
+    env = _client_env()
     with _Heartbeat(url, model):
-        _log(f"installing aiperf (agentx) from {ref}")
-        _pip("--force-reinstall", "--no-deps", f"aiperf @ {ref}")
-        _pip(*AIPERF_EXTRA_DEPS)
-        _pip("-U", "datasets")
-        _pip("transformers==5.8.1")
-        # aiperf needs a newer pydantic than the container pins, but its own
-        # dependency resolution would drag in a fresh ML stack; pin the pair
-        # directly with --no-deps instead.
-        _pip("--force-reinstall", "--no-deps", "pydantic==2.12.5", "pydantic-core==2.41.5")
-
-    if not aiperf_is_usable():
-        raise RuntimeError(
-            "aiperf is still not importable after install; refusing to start the "
-            "benchmark (see the pip output above)"
+        subprocess.check_call(["uv", "venv", "--python", "3.12", client_dir], env=env)
+        options: list[str] = []
+        if os.environ.get("AGENTX_FORCE_REINSTALL") == "1":
+            options = ["--reinstall-package", "aiperf"]
+        subprocess.check_call(
+            [
+                "uv",
+                "pip",
+                "install",
+                "--python",
+                python,
+                *options,
+                f"aiperf @ {ref}",
+                f"datasets>={MIN_DATASETS_MAJOR}",
+                "transformers==5.8.1",
+                "pydantic==2.12.5",
+            ],
+            env=env,
         )
+        if not aiperf_is_usable(python):
+            raise RuntimeError(
+                "aiperf is still not importable after install; refusing to start the "
+                "benchmark (see the pip output above)"
+            )
+    return python
 
 
 def _is_completion(response: "str | None") -> bool:
@@ -373,20 +357,19 @@ def verify_endpoint(url: str, model: str) -> None:
     )
 
 
-def build_aiperf_cmd(args: argparse.Namespace, url: str, artifact_dir: str) -> "list[str]":
+def build_aiperf_cmd(
+    args: argparse.Namespace, url: str, artifact_dir: str, python: str
+) -> list[str]:
     """Assemble the ``aiperf profile`` argv.
 
     Note ``--url`` carries scheme+host+port only; the request path is a separate
     ``--endpoint``. That is why this client takes ``--host``/``--port`` and
     composes them itself instead of having them appended to the argv.
 
-    aiperf runs as ``python -m aiperf`` under ``sys.executable``, the interpreter
-    that ``aiperf_is_usable`` checked and ``ensure_aiperf`` installed into. A bare
-    ``aiperf`` on PATH could be a different installation, such as the upstream
-    PyPI build that has no AgentX scenario.
+    Use the same interpreter for the probe and the profile.
     """
     cmd = [
-        sys.executable,
+        python,
         "-m",
         "aiperf",
         "profile",
@@ -656,10 +639,6 @@ def _run(args: argparse.Namespace, artifact_dir: str) -> int:
     # connections on the client side first avoids that.
     os.environ.setdefault("AIPERF_HTTP_KEEPALIVE_TIMEOUT", str(AIPERF_HTTP_KEEPALIVE_TIMEOUT_S))
 
-    ensure_aiperf(url, args.model)
-    verify_endpoint(url, args.model)
-
-    cmd = build_aiperf_cmd(args, url, artifact_dir)
     export_path = os.path.join(artifact_dir, "profile_export_aiperf.json")
     # Drop any export left by an earlier invocation that reused this directory
     # (a retried lane, or a local rerun pointed at the same --output-dir).
@@ -670,9 +649,15 @@ def _run(args: argparse.Namespace, artifact_dir: str) -> int:
     if os.path.exists(export_path):
         _log(f"removing export from a previous run: {export_path}")
         os.remove(export_path)
-    _log("running: " + " ".join(cmd))
-    grace = _env_int("AGENTX_TIMEOUT_GRACE", 900)
-    completed = subprocess.run(cmd, timeout=_env_int("AGENTX_DURATION", 3600) + grace)
+    with tempfile.TemporaryDirectory(prefix="agentx-") as client_dir:
+        python = ensure_aiperf(url, args.model, client_dir)
+        verify_endpoint(url, args.model)
+        cmd = build_aiperf_cmd(args, url, artifact_dir, python)
+        _log("running: " + " ".join(cmd))
+        grace = _env_int("AGENTX_TIMEOUT_GRACE", 900)
+        completed = subprocess.run(
+            cmd, env=_client_env(), timeout=_env_int("AGENTX_DURATION", 3600) + grace
+        )
 
     if not os.path.exists(export_path):
         # No export at all means aiperf died before writing results; its exit

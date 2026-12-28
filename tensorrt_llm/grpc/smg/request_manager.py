@@ -28,6 +28,7 @@ import traceback
 from collections.abc import AsyncGenerator
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from tensorrt_llm._tokenizer_metadata import tokenizer_backend
 from tensorrt_llm.disaggregated_params import DisaggregatedParams
 from tensorrt_llm.executor.request import LoRARequest, PromptAdapterRequest
 from tensorrt_llm.llmapi.engine_client.result import GenerationResult
@@ -210,20 +211,18 @@ class GrpcRequestManager:
                 if hasattr(self.llm.args, "model"):
                     config["model_path"] = str(self.llm.args.model)
 
-            # Try to get tokenizer info
-            if hasattr(self.llm, "tokenizer") and self.llm.tokenizer is not None:
-                # TransformersTokenizer wraps the HF tokenizer without
-                # overriding vocab_size, so the wrapper attribute resolves to
-                # PreTrainedTokenizerBase's abstract property (raises
-                # NotImplementedError). Read from the inner tokenizer.
-                tokenizer = self.llm.tokenizer
-                inner_tokenizer = getattr(tokenizer, "tokenizer", tokenizer)
+            model = getattr(self.llm, "_hf_model_config", None)
+            for source in (model, getattr(model, "text_config", None)):
+                vocab_size = getattr(source, "vocab_size", None)
+                if isinstance(vocab_size, int) and vocab_size > 0:
+                    config["vocab_size"] = vocab_size
+                    break
+            else:
+                tokenizer = tokenizer_backend(getattr(self.llm, "tokenizer", None))
                 try:
-                    vocab_size = inner_tokenizer.vocab_size
-                except (AttributeError, NotImplementedError):
-                    vocab_size = None
-                if vocab_size:
-                    config["vocab_size"] = int(vocab_size)
+                    config["vocab_size"] = int(getattr(tokenizer, "vocab_size", 0) or 0)
+                except NotImplementedError:
+                    pass
 
             # Try to get max context length from various sources
             if hasattr(self.llm, "args") and self.llm.args is not None:

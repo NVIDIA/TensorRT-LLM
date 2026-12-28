@@ -44,8 +44,8 @@ from test_common.mistral_tekken import (
 
 pytest.importorskip("mistral_common")
 
-from mistral_common.tokens.tokenizers.mistral import (  # noqa: E402
-    MistralTokenizer as MistralCommonTokenizer,
+from mistral_common.tokens.tokenizers.mistral import (
+    MistralTokenizer as MistralCommonTokenizer,  # noqa: E402
 )
 
 from tensorrt_llm._torch.models.checkpoints.mistral.tokenizer import MistralTokenizer  # noqa: E402
@@ -173,6 +173,13 @@ def test_transformers_tokenizer_hub_id_matches_local_dual_format_and_explicit_ov
     (tekken_snapshot / "config.json").write_text(json.dumps({"model_type": "mistral"}))
     shutil.copy(bundled_tekken_file(), tekken_snapshot / "tekken.json")
 
+    with pytest.raises(RuntimeError, match="Cache tokenizer_config.json"):
+        load_hf_tokenizer(repo_id, cache_dir=str(cache_dir), local_files_only=True)
+    absent = repo_cache / ".no_exist" / tekken_rev
+    absent.mkdir(parents=True)
+    for name in ("tokenizer.json", "tokenizer_config.json"):
+        (absent / name).touch()
+
     dual_snapshot = repo_cache / "snapshots" / dual_rev
     shutil.copytree(tokenizer_json_dir, dual_snapshot)
 
@@ -202,7 +209,8 @@ def test_transformers_tokenizer_hub_id_matches_local_dual_format_and_explicit_ov
         local_files_only=True,
         mistral_format=True,
     )
-    assert explicit_mistral.encode(PROMPT) == mistral_common_ids
+    _assert_reads_like_mistral_common(explicit_mistral, mistral_common_ids)
+    assert explicit_mistral.name_or_path == repo_id
 
 
 @pytest.fixture
@@ -489,10 +497,7 @@ def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
     tekken_tok = TransformersTokenizer.from_pretrained(str(tekken_dir), config=MistralConfig())
     assert tekken_tok.encode(PROMPT) == mistral_common_ids
 
-    # Reloading the cache just populated by explicit MistralConfig (without config.json)
-    # retains HF IDs offline/gated when only HF assets are cached; once tekken.json is also
-    # cached without config.json, offline explicit-Mistral loads preserve Tekken + native chat/
-    # grammar/options/export/serialization across all entry points while preserving online/gated behavior.
+    # A dry run can establish the online format without caching config.json.
     orig_files = dict(server_state["files"])
     orig_sha = server_state["commit_sha"]
 
@@ -544,8 +549,7 @@ def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
         )
         assert dual_cached_mistral.encode(PROMPT) == mistral_common_ids
 
-        # Prepopulated offline caches (root and subfolder-only) with both tokenizer formats and
-        # no config.json preserve MistralTokenizer across all three loaders.
+        # Loading Tekken explicitly must not silently change the format of later loads.
         nested_only_cache, _ = _make_hub_snapshot(
             "hf_mistral_nested_only_cache",
             subfolder="nested",
@@ -568,13 +572,19 @@ def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
                 tokenizer_factory,
                 load_hf_tokenizer,
             ):
-                tok = loader(repo_id, **common_kw)
+                with pytest.raises(RuntimeError, match="Ambiguous tokenizer cache"):
+                    loader(repo_id, **common_kw)
+                tok = loader(repo_id, mistral_format=True, **common_kw)
                 _assert_reads_like_mistral_common(tok, mistral_common_ids)
                 assert tok.name_or_path == repo_id
                 if adapter_tok is None:
                     adapter_tok = tok
             trunc_tok = TransformersTokenizer.from_pretrained(
-                repo_id, model_max_length=3, truncation_side="left", **common_kw
+                repo_id,
+                mistral_format=True,
+                model_max_length=3,
+                truncation_side="left",
+                **common_kw,
             )
             expected_left = [mistral_common_ids[0], *mistral_common_ids[-2:]]
             assert trunc_tok.encode(PROMPT, truncation=True) == expected_left
@@ -652,6 +662,7 @@ def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
                 repo_id,
                 cache_dir=str(driver_cache),
                 config=locked_cfg,
+                mistral_format=True,
                 token=secret_marker,
                 mode="finetuning",
                 model_max_length=6,
@@ -796,7 +807,7 @@ def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
                 "class _StrictLegacyTokenizer(PreTrainedTokenizerFast):\n"
                 "    @classmethod\n"
                 "    def from_pretrained(cls, *args, **kwargs):\n"
-                "        strict_calls.append(dict(kwargs))\n"
+                "        strict_calls.append(dict(model=args[0], **kwargs))\n"
                 "        if 'legacy' in kwargs:\n"
                 "            raise ValueError('legacy option is not supported')\n"
                 "        return super().from_pretrained(*args, **kwargs)\n",
@@ -809,6 +820,7 @@ def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
         strict_cache, strict_snap = _make_hub_snapshot(
             "hf_strict_legacy_cache",
             target_repo="org/strict-legacy",
+            subfolder="nested",
             copy_names=("tekken.json", "tokenizer.json"),
         )
         (strict_snap / "tokenizer_config.json").write_text(
@@ -820,10 +832,13 @@ def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
                 tokenizer_factory(
                     "org/strict-legacy",
                     cache_dir=str(strict_cache),
+                    subfolder="nested",
                     config=enc_dec_cfg,
                     local_files_only=True,
                 )
             assert len(strict_calls) == 1
+            assert strict_calls[0]["model"] == "org/strict-legacy"
+            assert strict_calls[0]["subfolder"] == "nested"
         finally:
             TOKENIZER_MAPPING._extra_content.pop(_StrictLegacyConfig, None)
             REGISTERED_TOKENIZER_CLASSES.pop("_StrictLegacyTokenizer", None)
@@ -875,7 +890,9 @@ def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
             cache_root=custom_cache,
             commit_sha="6666666666666666666666666666666666666666",
         )
-        (other_snap / "tokenization_other_rev.py").write_text(code_tpl.format(tag="from-other"))
+        (other_snap / "tokenization_other_rev.py").write_text(
+            code_tpl.format(tag="from-other").replace("CustomRevTokenizer", "MistralCommonBackend")
+        )
         _, custom_cross = _make_hub_snapshot(
             "hf_custom_auto_map_cache",
             target_repo=custom_repo,
@@ -889,7 +906,7 @@ def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
                 {
                     "auto_map": {
                         "AutoTokenizer": [
-                            f"{other_repo}--tokenization_other_rev.CustomRevTokenizer",
+                            f"{other_repo}--tokenization_other_rev.MistralCommonBackend",
                             None,
                         ]
                     }
@@ -922,12 +939,31 @@ def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
             subfolder="nested",
             copy_names=("tekken.json", "tokenizer.json"),
         )
+        from tokenizers import Tokenizer, decoders, models, normalizers, pre_tokenizers
+
+        vocab = {"<unk>": 0, "<s>": 1, "</s>": 2, "a": 3, "Ġ": 4, "b": 5}
+        backend = Tokenizer(models.BPE(vocab=vocab, merges=[]))
+        backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+        backend.normalizer = normalizers.Lowercase()
+        backend.decoder = decoders.ByteLevel()
+        backend.save(str(custom_sub_root / "tokenizer.json"))
         (custom_sub_root.parent / "tokenization_sub_root.py").write_text(
-            code_tpl.format(tag="from-sub-root")
+            "from transformers import LlamaTokenizer\n"
+            "class CustomRevTokenizer(LlamaTokenizer):\n"
+            "    REV_TAG = 'from-sub-root'\n"
+            "    def __init__(self, **kwargs):\n"
+            "        super().__init__(**kwargs)\n"
+            "        self.pretokenizer = type(self.backend_tokenizer.pre_tokenizer).__name__\n"
+            "        assert self.pretokenizer == 'ByteLevel'\n"
         )
         (custom_sub_root / "tokenizer_config.json").write_text(
             json.dumps(
-                {"auto_map": {"AutoTokenizer": ["tokenization_sub_root.CustomRevTokenizer", None]}}
+                {
+                    "auto_map": {
+                        "AutoTokenizer": ["tokenization_sub_root.CustomRevTokenizer", None]
+                    },
+                    "add_prefix_space": False,
+                }
             )
         )
         _, custom_code_rev = _make_hub_snapshot(
@@ -1013,6 +1049,16 @@ def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
                     assert loaded is not None
                     assert loaded.tokenizer.REV_TAG == expected_tag
                     assert loaded.name_or_path == custom_repo
+                    if rev == "sub_root":
+                        assert loaded.tokenizer.pretokenizer == "ByteLevel"
+                        assert loaded.encode("A b", add_special_tokens=False) == [3, 4, 5]
+                        assert loaded.decode([3, 4, 5]) == "a b"
+            export = tmp_path_factory.mktemp("hf_export_byte_level")
+            loaded.save_pretrained(str(export))
+            restored = tokenizer_factory(str(export), config=MistralConfig())
+            assert restored.tokenizer.REV_TAG == "from-sub-root"
+            assert restored.encode("A b", add_special_tokens=False) == [3, 4, 5]
+            assert restored.decode([3, 4, 5]) == "a b"
             with pytest.raises(OSError):
                 TransformersTokenizer.from_pretrained(
                     custom_repo,
@@ -1030,6 +1076,7 @@ def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
                 revision="pinned",
                 config=MistralConfig(),
                 trust_remote_code=False,
+                mistral_format=True,
                 local_files_only=True,
             )
             assert untrusted_tok.encode(PROMPT) == mistral_common_ids
@@ -1041,7 +1088,9 @@ def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
                 trust_remote_code=True,
                 local_files_only=True,
             )
+            assert type(cross_tok) is TransformersTokenizer
             assert cross_tok.tokenizer.REV_TAG == "from-other"
+            assert cross_tok.encode(HF_TOKENIZER_TEXT) == HF_TOKENIZER_IDS
 
         with pytest.raises(OSError, match="force_download"):
             TransformersTokenizer.from_pretrained(
@@ -1059,6 +1108,7 @@ def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
                 cache_dir=str(mistral_cache),
                 config=MistralConfig(),
                 local_files_only=True,
+                mistral_format=True,
                 legacy=True,
             )
 
@@ -1103,7 +1153,12 @@ def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
         with monkeypatch.context() as mp:
             mp.setattr(hf_constants, "HF_HUB_OFFLINE", True)
             assert (
-                load_hf_tokenizer(repo_id, cache_dir=str(corrupt_cache), config=MistralConfig())
+                load_hf_tokenizer(
+                    repo_id,
+                    cache_dir=str(corrupt_cache),
+                    config=MistralConfig(),
+                    mistral_format=True,
+                )
                 is None
             )
 
@@ -1113,14 +1168,15 @@ def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
         )
         assert gated_hf_with_tekken.encode(HF_TOKENIZER_TEXT) == HF_TOKENIZER_IDS
 
-        # Online gated 403 on optional tokenizer.model triggers load_hf_tokenizer's internal retry
-        # and must preserve HF selection on a prepopulated dual-format cache.
+        # The gated retry must not infer the format of a mixed, incomplete cache.
         gated_retry_cache, _ = _make_hub_snapshot(
             "hf_gated_retry_cache",
             copy_names=("tekken.json", "tokenizer.json", "tokenizer_config.json"),
         )
+        with pytest.raises(RuntimeError, match="Ambiguous tokenizer cache"):
+            load_hf_tokenizer(repo_id, cache_dir=str(gated_retry_cache), config=MistralConfig())
         gated_retry_tok = load_hf_tokenizer(
-            repo_id, cache_dir=str(gated_retry_cache), config=MistralConfig()
+            repo_id, cache_dir=str(gated_retry_cache), config=MistralConfig(), mistral_format=False
         )
         assert gated_retry_tok is not None
         assert gated_retry_tok.encode(HF_TOKENIZER_TEXT) == HF_TOKENIZER_IDS
@@ -1187,9 +1243,7 @@ def test_transformers_tokenizer_gated_hub_repo_uses_warm_cache_and_fails_cold(
     """Gated Hub 403 responses serve a warm HF cache (matching AutoTokenizer) and fail on a cold cache."""
     repo_id, _, server_state = local_hub_server
     warm_cache = tmp_path_factory.mktemp("hf_gated_warm_cache")
-    explicit_mistral = TransformersTokenizer.from_pretrained(
-        repo_id, cache_dir=str(warm_cache), mistral_format=True
-    )
+    explicit_mistral = tokenizer_factory(repo_id, cache_dir=str(warm_cache), mistral_format=True)
     assert explicit_mistral.encode(PROMPT) == mistral_common_ids
     hf_tok = TransformersTokenizer.from_pretrained(repo_id, cache_dir=str(warm_cache))
     assert hf_tok.encode(HF_TOKENIZER_TEXT) == HF_TOKENIZER_IDS

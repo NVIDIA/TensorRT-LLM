@@ -226,12 +226,8 @@ def check_mixed_prompt_batch(client,
         print_info(f"[{label}] content:   {content!r}")
 
 
-def test_config_override_precedence(llm_root, llm_venv, tmp_path) -> None:
+def test_config_override_precedence(llm_venv, tmp_path) -> None:
     """Verify YAML < dedicated CLI < --set with a single-GPU serving request."""
-    llm_venv.run_cmd([
-        "-m", "pip", "install", "-r",
-        os.path.join(llm_root, "examples", "serve", "requirements.txt")
-    ])
     model_path = os.environ.get("LLM_ENGINE_DIR") or os.path.join(
         llm_models_root(), "llama-models-v2", "TinyLlama-1.1B-Chat-v1.0")
     config_path = tmp_path / "config.yaml"

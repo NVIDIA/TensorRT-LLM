@@ -10,6 +10,7 @@ from typing import (TYPE_CHECKING, Any, List, Optional, Protocol, Sequence,
 import torch
 import transformers
 
+from tensorrt_llm._torch.configs.glm5_next import glm5_next_runtime_layer_types
 from tensorrt_llm._torch.configs.nemotron_shortcut import (
     NemotronShortcutConfig, NemotronShortcutTextConfig)
 from tensorrt_llm._utils import normalize_disagg_role, str_dtype_to_torch
@@ -302,10 +303,7 @@ def get_glm5_next_layer_masks(
         config: transformers.PretrainedConfig) -> tuple[list[bool], list[bool]]:
     """Return (full_attention_layer_mask, kda_layer_mask) for GLM-5.3-Flash.
 
-    The text config's literal ``layer_types`` list names every decoder layer
-    as exactly one of ``linear_attention`` (KDA) or
-    ``deepseek_sparse_attention`` (sparse MLA + indexer); 34 + 11 on the real
-    checkpoint.
+    The runtime uses linear attention for KDA and sparse MLA for indexed attention.
     """
     config = unwrap_glm5_next_text_config(config)
     if (getattr(config, "layer_types", None) is None
@@ -313,7 +311,8 @@ def get_glm5_next_layer_masks(
         raise ValueError(
             "glm5_next layer_types must contain num_hidden_layers entries")
     full_mask, kda_mask = [], []
-    for layer_idx, layer_type in enumerate(config.layer_types):
+    layer_types = glm5_next_runtime_layer_types(config.layer_types)
+    for layer_idx, layer_type in enumerate(layer_types):
         is_kda = layer_type == "linear_attention"
         is_full = layer_type == "deepseek_sparse_attention"
         if is_kda == is_full:
@@ -918,11 +917,14 @@ def _normalize_qwen4_exp_quantization_config(
     if not isinstance(quantization_config, dict):
         return None
 
+    from tensorrt_llm._torch.configs.qwen4_exp import \
+        normalize_qwen4_exp_layer_types
     from tensorrt_llm._torch.models.modeling_qwen3_5 import Qwen35ConfigCompat
 
     normalized = dict(quantization_config)
     modules = normalized.get("modules_to_not_convert")
     if isinstance(modules, list):
+        normalize_qwen4_exp_layer_types(text_config)
         modules = Qwen35ConfigCompat._normalize_exclude_modules(modules)
         modules = Qwen35ConfigCompat._add_qkvz_bf16_workaround(
             text_config, modules)
@@ -1246,17 +1248,9 @@ def load_pretrained_config(model_name_or_path: str,
             model_config.quantization_config = config_dict[
                 "quantization_config"]
     elif model_type in ("glm5_next", "glm5_next_text"):
-        from tensorrt_llm._torch import configs
-        from tensorrt_llm._torch.configs.glm5_next import \
-            normalize_glm5_next_layer_types
-        config_name = ("Glm5NextConfig"
-                       if model_type == "glm5_next" else "Glm5NextTextConfig")
-        config_class = getattr(transformers, config_name,
-                               getattr(configs, config_name))
-        model_config = config_class.from_dict(config_dict, **kwargs)
-        text_config = unwrap_glm5_next_text_config(model_config)
-        text_config.layer_types = normalize_glm5_next_layer_types(
-            text_config.layer_types)
+        from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+        model_config = CONFIG_MAPPING[model_type].from_dict(
+            config_dict, **kwargs)
     elif model_type == "glm_moe_dsa":
         # GLM-MoE-DSA configs tag every layer with
         # layer_types=['deepseek_sparse_attention', ...] for HF bookkeeping.

@@ -53,6 +53,7 @@ from tensorrt_llm._torch.attention.backends.sparse.glm_kpool import (
     glm_kpool_cache_row_dim,
 )
 from tensorrt_llm._torch.attention.backends.utils import create_attention
+from tensorrt_llm._torch.configs.glm5_next import glm5_next_runtime_layer_types
 from tensorrt_llm._torch.distributed import AllReduceStrategy
 from tensorrt_llm._torch.distributed.ops import allgather
 from tensorrt_llm._torch.model_config import ModelConfig
@@ -107,6 +108,7 @@ UNCERTIFIED_GENERIC_CALLS = (
     "tensorrt_llm._torch.modules.decoder_layer.DecoderLayer",
     "tensorrt_llm._torch.models.checkpoints.base_weight_mapper.BaseWeightMapper",
     "tensorrt_llm._torch.models.checkpoints.hf.glm5_next_weight_mapper.glm5_next_is_quantized",
+    "tensorrt_llm._torch.configs.glm5_next.glm5_next_runtime_layer_types",
     "tensorrt_llm._torch.pyexecutor.config_utils.unwrap_glm5_next_text_config",
     "tensorrt_llm._utils.async_tensor_h2d",
     # KDA: the stock mixer and its recurrent-state metadata.
@@ -187,7 +189,7 @@ def resolve_glm5_next_schedule(config: PretrainedConfig) -> Glm5NextSchedule:
     text = unwrap_glm5_next_text_config(config)
     num_layers = int(text.num_hidden_layers)
 
-    attention = tuple(text.layer_types)
+    attention = glm5_next_runtime_layer_types(text.layer_types)
     mlp = tuple(text.mlp_layer_types)
 
     for name, values, allowed in (

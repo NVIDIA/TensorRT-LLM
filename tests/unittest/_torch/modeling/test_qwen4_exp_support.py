@@ -100,14 +100,24 @@ def test_vision_config_default_matches_text_projection_width() -> None:
     assert Qwen4ExpVisionConfig().out_hidden_size == 2560
 
 
+@pytest.mark.cpu_only
 def test_config_normalizes_hf_qsa_layer_alias() -> None:
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import (
+        Qwen4ExpTextConfig as HFQwen4ExpTextConfig,
+    )
+
     from tensorrt_llm._torch.configs import Qwen4ExpTextConfig
+    from tensorrt_llm._torch.pyexecutor.config_utils import get_qwen3_hybrid_layer_types
+
+    layers = (["linear_attention"] * 3 + ["full_attention"]) * 12
+    native = HFQwen4ExpTextConfig(num_hidden_layers=len(layers), layer_types=layers)
+    config = Qwen4ExpTextConfig.from_dict(native.to_dict())
+    assert get_qwen3_hybrid_layer_types(config) == layers
 
     fields = _text_config_dict()
-    fields["layer_types"][-1] = "deepseek_sparse_attention"
+    fields["layer_types"][-2:] = ["qwen_sparse_attention", "deepseek_sparse_attention"]
     config = Qwen4ExpTextConfig.from_dict(fields)
-
-    assert config.layer_types[-1] == "full_attention"
+    assert config.layer_types[-2:] == ["full_attention", "full_attention"]
 
 
 def test_language_only_config_flattens_to_text_without_remote_code(tmp_path) -> None:
@@ -391,6 +401,8 @@ def test_fp8_config_preserves_mtp_exclusions(tmp_path: Path, language_model_only
     from tensorrt_llm.quantization.mode import QuantAlgo
 
     text_config = _text_config_dict()
+    if language_model_only:
+        text_config["layer_types"][-1] = "indexed_attention"
     config_dict = {
         "model_type": "qwen4_exp",
         "architectures": ["Qwen4ExpForConditionalGeneration"],
@@ -426,6 +438,9 @@ def test_fp8_config_preserves_mtp_exclusions(tmp_path: Path, language_model_only
     _normalize_qwen35_exclude_modules(model_config)
 
     quant_config = model_config.quant_config
+    assert quant_config.is_module_excluded_from_quantization(
+        "model.layers.0.linear_attn.in_proj_qkvz"
+    )
     mtp_layer = text_config["num_hidden_layers"]
     assert quant_config.quant_algo == QuantAlgo.FP8_BLOCK_SCALES
     assert quant_config.is_module_excluded_from_quantization(

@@ -15,10 +15,11 @@
 
 import os
 import tempfile
+from pathlib import Path
 
 import pytest
 import yaml
-from test_common.aiperf_cli import with_aiperf
+from test_common.aiperf_cli import check_aiperf_example
 
 from .openai_server import RemoteOpenAIServer, run_command_with_output
 
@@ -82,11 +83,11 @@ def example_root():
                          [("python3", "openai_chat_client_for_multimodal.py"),
                           ("bash", "aiperf_client_for_multimodal.sh")])
 def test_trtllm_serve_examples(exe: str, script: str, model_name: str,
-                               server: RemoteOpenAIServer, example_root: str):
+                               server: RemoteOpenAIServer, example_root: str,
+                               tmp_path: Path):
     client_script = os.path.join(example_root, script)
     command = [exe, client_script]
-    custom_env = os.environ.copy()
-    custom_env["AIPERF_TOKENIZER_PATH"] = get_model_path(model_name)
     if script.startswith("aiperf"):
-        command = with_aiperf(command)
-    run_command_with_output(command, env=custom_env, timeout=600)
+        check_aiperf_example(command, get_model_path(model_name), tmp_path)
+        return
+    run_command_with_output(command, timeout=600)

@@ -23,6 +23,7 @@ from transformers import AutoProcessor, PreTrainedTokenizerBase, ProcessorMixin
 from transformers.utils import logging
 from transformers.utils.chat_template_utils import render_jinja_template
 
+from tensorrt_llm._tokenizer_metadata import tokenizer_backend
 from tensorrt_llm.inputs.chat_template_guard import \
     validate_chat_template_kwargs
 from tensorrt_llm.inputs.content_format import (ContentFormat,
@@ -796,7 +797,7 @@ def uses_tokenizer_native_renderer(tokenizer: Union[TransformersTokenizer,
     `apply_chat_template` in Python, as the kimi_k3 checkpoint tokenizer does.
     """
     if isinstance(tokenizer, TransformersTokenizer):
-        tokenizer = tokenizer.tokenizer
+        tokenizer = tokenizer_backend(tokenizer)
     return (chat_template is None
             and getattr(processor, "chat_template", None) is None
             and getattr(tokenizer, "chat_template", None) is None
@@ -902,7 +903,7 @@ def _resolve_render_dispatch(
         return _RenderDispatch("passthrough", tokenizer)
     if isinstance(tokenizer, TransformersTokenizer):
         # The TokenizerBase renders the template.
-        tokenizer = tokenizer.tokenizer
+        tokenizer = tokenizer_backend(tokenizer)
     if uses_tokenizer_native_renderer(tokenizer, processor, chat_template):
         return _RenderDispatch("native", tokenizer)
     return _RenderDispatch(
@@ -2281,9 +2282,29 @@ def apply_chat_template(
     if dispatch.kind == "passthrough":
         return "".join([conv["content"] for conv in conversation])
 
+    hub_mistral = getattr(tokenizer, "is_hub_tokenizer", False) is True
     tokenizer = dispatch.tokenizer
     if dispatch.kind == "native":
         native_kwargs = dict(chat_template_kwargs or {})
+        if hub_mistral:
+            from mistral_common.exceptions import MistralCommonException
+
+            messages = _openai_chat_messages(conversation,
+                                             mm_placeholder_counts)
+            for message in messages:
+                if message.get("role") == "developer":
+                    message["role"] = "system"
+            native_kwargs["return_dict"] = False
+            try:
+                return tokenizer.apply_chat_template(
+                    messages,
+                    tools=tools,
+                    tokenize=enable_tokenize,
+                    add_generation_prompt=add_generation_prompt,
+                    **native_kwargs,
+                )
+            except (MistralCommonException, KeyError, ValueError) as error:
+                raise ChatRejectedError(str(error)) from error
         if is_qwen4_tokenizer(tokenizer):
             # Map API thinking controls onto the three kwargs Qwen4Tokenizer reads.
             native_kwargs = normalize_qwen4_chat_template_kwargs(native_kwargs)
@@ -2433,6 +2454,24 @@ def apply_chat_template(
                 converted.append(conv)
         render_conversation = converted
     # STRING path: placeholders already inserted in content by caller
+
+    if hub_mistral:
+        # The Mistral backend does not implement Jinja template lookup.
+        template_kwargs = {
+            **tokenizer.special_tokens_map,
+            **(chat_template_kwargs or {})
+        }
+        prompts, _ = render_jinja_template(
+            conversations=[render_conversation],
+            tools=tools,
+            documents=documents,
+            chat_template=hf_chat_template,
+            add_generation_prompt=add_generation_prompt,
+            **template_kwargs,
+        )
+        if enable_tokenize:
+            return tokenizer.encode(prompts[0], add_special_tokens=False)
+        return prompts[0]
 
     template_renderer = tokenizer.apply_chat_template
     if (model_type in ("kimi_k3", "kimi_linear")

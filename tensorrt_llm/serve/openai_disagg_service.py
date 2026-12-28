@@ -52,6 +52,7 @@ from tensorrt_llm.serve.openai_protocol import (
 )
 from tensorrt_llm.serve.openai_service import OpenAIService
 from tensorrt_llm.serve.output_length_predictor import RECORD_FLUSH_S, OutputLengthPriority
+from tensorrt_llm.serve.render.fingerprint import fingerprints_match
 from tensorrt_llm.serve.responses_utils import (
     ResponseHooks,
     UCompletionResponseOrGenerator,
@@ -622,7 +623,9 @@ class OpenAIDisaggregatedService(OpenAIService):
         request.disaggregated_params.disagg_request_id = disagg_request_id
         return request
 
-    async def _check_conditional_disagg(self, request: UCompletionRequest, req_id: int) -> bool:
+    async def _check_conditional_disagg(
+        self, request: UCompletionRequest, req_id: int
+    ) -> tuple[Optional[str], bool]:
         if self.conditional_disagg_config:
             local_gen_router = (
                 self._gen_router._local
@@ -633,8 +636,8 @@ class OpenAIDisaggregatedService(OpenAIService):
                 raise TypeError(
                     "conditional disaggregation requires a KV-cache-aware generation router"
                 )
-            # Query kv cache status and select a best gen_server.
-            # The server is reserved for generation request
+            # The router reserves the server by request identity and may replace text with IDs.
+            prompt = request.prompt if isinstance(request, CompletionRequest) else None
             gen_server, info = await self._gen_router.get_next_server(request, req_id=req_id)
             match_length = info["match_length"]
             total_length = info["num_tokens"]
@@ -649,6 +652,13 @@ class OpenAIDisaggregatedService(OpenAIService):
                 or total_length - match_length
                 > self.conditional_disagg_config.max_local_prefill_length
             )
+            if (
+                need_ctx_decision
+                and isinstance(request, CompletionRequest)
+                and isinstance(prompt, str)
+            ):
+                # The context worker must choose the IDs for both phases.
+                request.prompt = prompt
             # Visibility hook for verifying bypass triggers in disagg deployments.
             logger.debug(
                 f"[conditional_disagg] gen={gen_server} match={match_length} "
@@ -758,6 +768,21 @@ class OpenAIDisaggregatedService(OpenAIService):
             # keeping GEN streaming, affinity and disaggregation settings separate.
             if isinstance(ctx_req, CompletionRequest):
                 assert isinstance(request, CompletionRequest)
+                if isinstance(ctx_req.prompt, str):
+                    # Generation starts before context can return its IDs.
+                    context = self._ctx_router.render_fingerprints().get(ctx_server)
+                    targets = self._gen_router.render_fingerprints()
+                    if (
+                        not context
+                        or (context.get("compared") or {}).get("use_harmony")
+                        or not targets
+                        or not all(fingerprints_match(context, fp) for fp in targets.values())
+                    ):
+                        raise HTTPException(
+                            status_code=400,
+                            detail="Cannot verify text tokenization across context and generation "
+                            "workers. Send prompt token IDs or use context-first scheduling.",
+                        )
                 request.prompt = ctx_req.prompt
             elif ctx_req is not None:
                 assert isinstance(request, (ChatCompletionRequest, ResponsesRequest))

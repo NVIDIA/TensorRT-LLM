@@ -15,6 +15,9 @@ from torch import nn
 from transformers import (AutoProcessor, AutoTokenizer, Mistral3Config,
                           MistralConfig, PretrainedConfig, PreTrainedModel)
 from transformers.activations import ACT2FN
+from transformers.image_utils import ChannelDimension, get_image_size
+from transformers.models.pixtral.image_processing_pixtral import \
+    get_resize_output_image_size
 
 from tensorrt_llm._torch.attention.attention import Attention
 from tensorrt_llm._torch.attention.backends import AttentionMetadata
@@ -783,6 +786,30 @@ class MistralHFInputProcessor(MistralPixtralEncoderContract,
         # Unlike some other VLMs, mistral3's vocab size is stored in its `text_config`, not the top-level
         # config.
         return self.config.get_text_config().vocab_size
+
+    def get_num_tokens_per_image(
+        self,
+        *,
+        image: Image.Image | torch.Tensor | np.ndarray,
+        **kwargs,
+    ) -> int:
+        """Count image placeholders and one break or end token per row."""
+        tile = self.processor.patch_size * self.processor.spatial_merge_size
+        processor = self.processor.image_processor
+        layout = (ChannelDimension.FIRST
+                  if isinstance(image, torch.Tensor) else ChannelDimension.LAST)
+        if processor.do_resize:
+            size = processor.size
+            height, width = get_resize_output_image_size(
+                image,
+                size=size.get("longest_edge")
+                or (size["height"], size["width"]),
+                patch_size=tile,
+                input_data_format=layout,
+            )
+        else:
+            height, width = get_image_size(image, layout)
+        return (height // tile) * (width // tile + 1)
 
     def get_mm_token_ids(self) -> torch.Tensor:
         return torch.tensor([

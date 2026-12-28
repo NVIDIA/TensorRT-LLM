@@ -11,6 +11,7 @@ import os
 from collections.abc import Mapping, Sized
 from pathlib import Path
 
+from tensorrt_llm._tokenizer_metadata import hub_tokenizer_dir, tokenizer_backend
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 
 __all__ = [
@@ -83,9 +84,9 @@ def compute_local_tokenizer_fingerprint(
     generation_eos_token_ids: tuple[int, ...] = (),
 ) -> LocalTokenizerFingerprint:
     """Compute canonical CAP-02 tokenizer fingerprint from tokenizer, tokenizer_dir, and model_dir."""
-    hf_tokenizer = getattr(tokenizer, "tokenizer", None)
-    if hf_tokenizer is None:
-        hf_tokenizer = tokenizer
+    hf_tokenizer = tokenizer_backend(tokenizer)
+    if tokenizer_dir is not None or model_dir is not None:
+        tokenizer_dir = hub_tokenizer_dir(tokenizer) or tokenizer_dir
     vocab_size: int | None = None
     if isinstance(hf_tokenizer, Sized):
         try:

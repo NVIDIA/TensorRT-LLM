@@ -499,6 +499,22 @@ class Router(ABC):
     def server_role(self) -> ServerRole:
         return self._server_role
 
+    def set_published_render_fingerprints(
+            self, fingerprints: dict[str, Optional[dict]]) -> None:
+        """Store the worker fingerprints published by the coordinator."""
+        self._published_render_fingerprints = dict(fingerprints)
+
+    def render_fingerprints(self) -> dict[str, Optional[dict]]:
+        """Include every active worker, even when its server info is missing."""
+        published = getattr(self, "_published_render_fingerprints", None)
+        if published is not None:
+            return {server: published.get(server) for server in self.servers}
+        info = getattr(self, "_server_info", None) or {}
+        return {
+            server: (info.get(server) or {}).get("render_fingerprint")
+            for server in self.servers
+        }
+
     def server_infos(self) -> dict[str, dict]:
         """The ``/server_info`` of every prepared server, by server."""
         return self._server_info

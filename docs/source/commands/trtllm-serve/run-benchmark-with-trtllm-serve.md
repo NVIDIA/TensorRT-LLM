@@ -461,7 +461,18 @@ AIPerf integrates directly with the OpenAI-compatible endpoints exposed by
 
 ### Installation
 
-AIPerf is installed with TensorRT-LLM by default.  
+Install `uv` and Python 3.12 on the client machine.
+The example scripts use `uv run` to install AIPerf in a separate environment.
+Keep these client dependencies out of the TensorRT-LLM server environment.
+
+To run the individual `aiperf profile` commands below, create a separate client environment from the repository root.
+
+```bash
+uv venv --python 3.12 .venv-aiperf
+source .venv-aiperf/bin/activate
+unset PYTHONPATH BASH_ENV
+uv pip install -r examples/serve/requirements.txt
+```
 
 
 ### Running AIPerf with trtllm-serve
@@ -478,7 +489,7 @@ the profile command in AIPerf.
 Once trtllm-serve is running on localhost:8000, run:
 
 ```bash
-bash examples/serve/aiperf_client.sh
+env -u PYTHONPATH -u BASH_ENV bash examples/serve/aiperf_client.sh
 ```
 
 The script issues a profiling run:
@@ -505,7 +516,7 @@ aiperf profile \
 Benchmark multimodal inference using:
 
 ```bash
-bash examples/serve/aiperf_client_for_multimodal.sh
+env -u PYTHONPATH -u BASH_ENV bash examples/serve/aiperf_client_for_multimodal.sh
 ```
 
 This runs:

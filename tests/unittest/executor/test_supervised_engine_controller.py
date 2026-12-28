@@ -1029,6 +1029,22 @@ def test_fingerprint_parity_and_eos_union(tmp_path, monkeypatch):
         fingerprints.append(caps.tokenizer.files_sha256)
     assert fingerprints[0] == fingerprints[1]
 
+    # A restored adapter selects its own subfolder and HF metadata ahead of the model files.
+    worker._tokenizer_dir = tmp_path
+    worker.llm_args.tokenizer = SimpleNamespace(
+        is_hub_tokenizer=True,
+        hub_tokenizer_dir=root,
+        tokenizer=SimpleNamespace(),
+        transformers_tokenizer=tokenizer,
+    )
+    server = ZmqControlServer(worker, "inproc://info", b"test")
+    server.prepare_metadata()
+    restored = server._get_info().capabilities
+    assert restored.tokenizer == expected.to_proto()
+    assert restored.model.vocab_size == 32
+    assert restored.model.bos_token_id == 0
+    assert list(restored.model.eos_token_ids) == [9, 2, 7, 1]
+
 
 def test_monitor_failure_after_ready(session, monkeypatch):
     controller = EngineController(mpi_session=session, shutdown_timeout_s=2)

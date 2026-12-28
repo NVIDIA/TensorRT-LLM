@@ -229,7 +229,8 @@ def test_get_num_tokens_per_video(model_key, multimodal_model_configs):
             # Get predicted number of tokens using get_num_tokens_per_video
             if model_type == 'qwen3_vl':
                 processed_inputs = input_processor._preprocess(
-                    "dummy", {"video": [video_data]}, {})
+                    "<|vision_start|><|video_pad|><|vision_end|>",
+                    {"video": [video_data]}, {})
                 predicted_num_tokens = input_processor.get_num_tokens_per_video(
                     video=video_data.frames,
                     video_grid_thw=processed_inputs["video_grid_thw"])

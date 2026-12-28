@@ -161,6 +161,8 @@ config-parse time rather than silently falling through to the default client.
 | `agentx` | `perf/agentx_client.py` | AgentX agentic multi-turn trace replay (a fork of `aiperf`). |
 
 **AgentX specifics**:
+- The client uses `uv` to install the pinned fork and its dependencies in a temporary Python 3.12 environment.
+  For offline runs, set `AGENTX_AIPERF_REF` to the local fork wheel URI and cache its dependencies before setting `UV_OFFLINE=1`.
 - Duration-bounded, not count-bounded: the run replays a conversation trace for
   `AGENTX_DURATION` seconds, so `dataset_file` names an `aiperf` dataset loader (fetched
   from HF), *not* a path — `get_dataset_dir` must not be applied to it.

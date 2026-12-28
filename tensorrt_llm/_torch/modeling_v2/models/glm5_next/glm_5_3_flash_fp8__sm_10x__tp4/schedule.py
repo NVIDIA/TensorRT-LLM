@@ -23,6 +23,7 @@ import torch
 from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+from tensorrt_llm._torch.configs.glm5_next import glm5_next_runtime_layer_types
 from tensorrt_llm._utils import async_tensor_h2d
 
 LINEAR_ATTENTION = "linear_attention"
@@ -46,7 +47,7 @@ class LayerSchedule:
     @classmethod
     def from_text_config(cls, text: PretrainedConfig) -> "LayerSchedule":
         num_layers = int(text.num_hidden_layers)
-        attention = tuple(text.layer_types)
+        attention = glm5_next_runtime_layer_types(text.layer_types)
         mlp = tuple(text.mlp_layer_types)
         for name, values, allowed in (
             ("layer_types", attention, {LINEAR_ATTENTION, SPARSE_ATTENTION}),

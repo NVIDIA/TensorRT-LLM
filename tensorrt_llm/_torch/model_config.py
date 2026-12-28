@@ -32,8 +32,10 @@ import transformers
 from transformers.utils import HF_MODULES_CACHE
 
 from tensorrt_llm._errors import ModelLoadError
+from tensorrt_llm._torch.configs.glm5_next import glm5_next_config_layer_types
 from tensorrt_llm._torch.locality_domain.policy import LocalityDomainPolicy
-from tensorrt_llm._torch.pyexecutor.config_utils import load_pretrained_config
+from tensorrt_llm._torch.pyexecutor.config_utils import (is_glm5_next,
+                                                         load_pretrained_config)
 from tensorrt_llm._utils import (get_sm_version, is_sm_100f, is_sm_120f,
                                  torch_dtype_to_binding)
 from tensorrt_llm.bindings import LayerType as LayerTypeCpp
@@ -2454,7 +2456,9 @@ class ModelConfig(Generic[TConfig]):
                             f"Applied model_kwargs: {key}={dtype} (previous value: {target_value})"
                         )
                     else:
-                        # Direct update for simple values
+                        if (key == "layer_types" and value_new is not None
+                                and is_glm5_next(config)):
+                            value_new = glm5_next_config_layer_types(value_new)
                         setattr(config, key, value_new)
                         logger.info(
                             f"Applied model_kwargs: {key}={value_new} (previous value: {target_value})"

@@ -55,8 +55,7 @@ if TYPE_CHECKING:
 def _rope_is_unscaled(rope, theta: float) -> bool:
     """Whether a `rope_scaling` or `rope_parameters` value rotates as `theta` alone does.
 
-    It does with the default type, a factor of 1 and no other base. The settings it holds for
-    a layer type are checked the same way: the ModelCore rotates every layer by one base.
+    The ModelCore rotates the full head on sliding layers and skips rotation on full layers.
     """
     if not isinstance(rope, dict):
         return False
@@ -64,7 +63,11 @@ def _rope_is_unscaled(rope, theta: float) -> bool:
     factor = rope.get("factor")
     if kind not in (None, "default") or not (factor is None or factor == 1):
         return False
-    if rope.get("rope_theta", theta) != theta:
+    if rope.get("rope_theta", theta) != theta or rope.get("partial_rotary_factor", 1) != 1:
+        return False
+    if rope.get("full_attention") is not None:
+        return False
+    if "sliding_attention" in rope and not isinstance(rope["sliding_attention"], dict):
         return False
     return all(
         _rope_is_unscaled(value, theta) for value in rope.values() if isinstance(value, dict)
@@ -252,6 +255,11 @@ def route(
     head_dim_served = isinstance(head_dim, int) and head_dim in (64, 128, 256)
     shape_served = all(isinstance(size, int) for size in shape) and shape == (64, 8192, 256)
     experts_per_token_served = isinstance(experts_per_token, int) and experts_per_token == 8
+    every = getattr(pretrained_config, "global_attention_every_n_layers", None)
+    window = getattr(pretrained_config, "local_attention_window", None)
+    layer_types = getattr(pretrained_config, "layer_types", None)
+    dense = getattr(pretrained_config, "num_dense_blocks", None)
+    mlp_types = getattr(pretrained_config, "mlp_layer_types", None)
     # The base the ModelCore rotates the positions by, read as it reads it: Transformers 5
     # keeps it in `rope_parameters` once the config holds a rope dict. 0 stands for unset.
     rope_theta = get_hf_rope_theta(pretrained_config, default=0.0)
@@ -358,14 +366,35 @@ def route(
             (f"num_experts_per_tok {experts_per_token}", "8 only", experts_per_token_served),
             (f"head_dim {head_dim}", "64, 128 or 256", head_dim_served),
             (
+                f"local_attention_window {window}",
+                "a positive integer",
+                isinstance(window, int) and not isinstance(window, bool) and window > 0,
+            ),
+            (
+                f"global_attention_every_n_layers {every} and layer_types",
+                "three sliding layers followed by one full layer in each group of four",
+                isinstance(every, int)
+                and every == 4
+                and layer_types == (["sliding_attention"] * 3 + ["full_attention"]) * 16,
+            ),
+            (
+                f"num_dense_blocks {dense} and mlp_layer_types",
+                "a dense prefix of 0 to 64 layers followed by sparse layers",
+                isinstance(dense, int)
+                and not isinstance(dense, bool)
+                and 0 <= dense <= 64
+                and (
+                    mlp_types is None or mlp_types == ["dense"] * dense + ["sparse"] * (64 - dense)
+                ),
+            ),
+            (
                 f"rope_theta {rope_theta or None}",
                 "a positive rope_theta, in the config or in rope_parameters",
                 rope_theta > 0,
             ),
             (
                 f"rope {ropes}",
-                "no scaling: the default rope type, a factor of 1 and the base of rope_theta, "
-                "for every layer type",
+                "no scaling on sliding layers and no RoPE on full layers",
                 rope_unscaled,
             ),
             (

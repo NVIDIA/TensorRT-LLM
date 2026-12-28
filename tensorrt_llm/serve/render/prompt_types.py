@@ -104,11 +104,11 @@ class ReasoningParserKwargs(BaseModel):
 class RenderedRequest(BaseModel):
     """What a render route returns: the prompt token ids plus what a consumer needs to use them.
 
-    ``token_ids`` are the tokens the worker's own chat route would render for the original
-    request, valid when the renderer's ``render_fingerprint`` equals the worker's (both on
-    ``GET /server_info``; compare them once when a worker is admitted, not per response). A
-    routing consumer (the Dynamo EPP) reads ``token_ids`` and forwards the original request
-    unchanged.
+    Check the renderer and worker fingerprints from ``GET /server_info`` when a worker joins.
+    Equal digests alone do not establish that the worker would encode the same IDs.
+    Both fingerprints must identify the complete encoding for the request.
+    A Harmony chat fingerprint cannot verify plain text completions.
+    Routing consumers can always use ``token_ids`` as an estimate and forward the original request.
 
     To have a worker execute the ids without rendering, use its existing token-in routes
     rather than a dedicated endpoint: ``POST /v1/completions`` with ``token_ids`` as the

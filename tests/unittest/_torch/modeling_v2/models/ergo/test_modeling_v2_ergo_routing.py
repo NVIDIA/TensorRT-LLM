@@ -159,6 +159,25 @@ def test_tep4_on_sm103_matches(mode):
     assert _qualified(modeling_v2_resolve(config, _llm_args(mode))) == _TARGET
 
 
+def test_native_ergo_config_preserves_the_route_and_window() -> None:
+    from transformers.models.ergo.configuration_ergo import ErgoConfig as HFErgoConfig
+
+    from tensorrt_llm._torch.pyexecutor.config_utils import get_layer_attention_window
+
+    release = _ergo_config()
+    native = HFErgoConfig.from_dict(release.to_dict())
+    restored = ErgoConfig.from_dict(native.to_dict())
+    for config in (release, restored):
+        assert _qualified(modeling_v2_resolve(_model_config(config), _llm_args())) == _TARGET
+        assert get_hf_rope_theta(config) == 1000000.0
+        assert config.local_attention_window == get_layer_attention_window(config, 0) == 512
+        assert get_layer_attention_window(config, 3) is None
+        config.local_attention_window = 256
+        assert get_layer_attention_window(config, 0) == 256
+        config.sliding_window = 1024
+        assert config.local_attention_window == 1024
+
+
 def test_tep4_matches_when_modeling_v2_is_left_at_its_default():
     """Ergo has no built-in model, so the default mode has to build the ModelCore."""
     config = _model_config(_ergo_config())
@@ -551,12 +570,19 @@ def test_an_engine_setting_the_modelcore_does_not_read_does_not_match(settings, 
             r"rope \{.*'linear'.*\(no scaling",
         ),
         (dict(rope_parameters=dict(rope_type="default", factor=2.0)), r"rope \{.*'factor': 2\.0"),
-        # One base rotates every layer, so the settings of a layer type are checked too.
+        # The sliding layers must use unscaled RoPE.
         (
             dict(rope_parameters=dict(sliding_attention=dict(rope_type="linear", factor=2.0))),
             r"rope \{.*'sliding_attention'.*\(no scaling",
         ),
         (dict(rope_theta=None), r"rope_theta None \(a positive rope_theta"),
+        (dict(rope_parameters=dict(full_attention=dict(rope_type="default"))), "no RoPE"),
+        (dict(local_attention_window=0), "local_attention_window"),
+        (dict(global_attention_every_n_layers=2), "global_attention_every_n_layers"),
+        (dict(layer_types=["full_attention"] * 64), "layer_types"),
+        (dict(num_dense_blocks=-1), "num_dense_blocks"),
+        (dict(num_dense_blocks=65), "num_dense_blocks"),
+        (dict(mlp_layer_types=["sparse"] * 64), "mlp_layer_types"),
     ],
     ids=[
         "other-depth",
@@ -577,6 +603,13 @@ def test_an_engine_setting_the_modelcore_does_not_read_does_not_match(settings, 
         "default-rope-with-a-factor",
         "linear-rope-for-a-layer-type",
         "no-rope-base",
+        "full-layer-rope",
+        "empty-window",
+        "wrong-global-interval",
+        "wrong-layer-types",
+        "negative-dense-prefix",
+        "oversized-dense-prefix",
+        "wrong-mlp-types",
     ],
 )
 def test_another_shape_does_not_match(config_kwargs, missed):

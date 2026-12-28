@@ -150,13 +150,15 @@ def _prompt_is_native_ids(
     Such a renderer (see ``uses_tokenizer_native_renderer``) tokenizes segment by segment: its
     structural markers become control tokens and message content stays ordinary text, so a
     control-token string inside user or tool text stays text. Encoding its rendered string
-    instead turns that string into a control token, or into an id past the vocabulary. Its ids
-    are the prompt only when nothing is appended to them, added around them or cut from them.
+    instead turns that string into a control token, or into an id past the vocabulary.
+    The Hub Mistral backend can add special tokens and truncate the native ids directly.
     """
     return (
         forced_prefix is None
-        and not add_special_tokens
-        and truncate_prompt_tokens is None
+        and (
+            (not add_special_tokens and truncate_prompt_tokens is None)
+            or getattr(res.tokenizer, "is_hub_tokenizer", False) is True
+        )
         and uses_tokenizer_native_renderer(
             res.tokenizer, res.processor, chat_template or res.default_chat_template
         )
@@ -276,6 +278,10 @@ def _finish(
             token_ids = rendered
         else:
             token_ids = list(rendered)
+        if add_special_tokens and getattr(res.tokenizer, "is_hub_tokenizer", False) is True:
+            token_ids = res.tokenizer.transformers_tokenizer.build_inputs_with_special_tokens(
+                token_ids
+            )
         if truncate_prompt_tokens is not None:
             token_ids = token_ids[-truncate_prompt_tokens:]
         return RenderedPrompt(

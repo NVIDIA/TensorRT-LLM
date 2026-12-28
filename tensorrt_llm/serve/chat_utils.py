@@ -701,7 +701,7 @@ def parse_chat_messages_coroutines(
                 lenient_tool_call_arguments=serving_extension.
                 lenient_tool_call_arguments,
                 keep_message_tools=serving_extension.keeps_message_tools,
-                keep_text_parts=native_mistral,
+                keep_text_parts=native_mistral or model_type == "mistral",
                 raw_tool_call_arguments=native_mistral,
                 prompt_embeds_parts=prompt_embeds_parts)
             conversation.append(parsed_msg)

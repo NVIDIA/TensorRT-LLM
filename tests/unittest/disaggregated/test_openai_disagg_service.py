@@ -96,6 +96,9 @@ def _make_service(schedule_style: str) -> OpenAIDisaggregatedService:
     cluster = DisaggCoordinatorService(config, client_factory=_client_factory)
     ctx_router = AsyncMock(spec=Router)
     gen_router = AsyncMock(spec=Router)
+    fingerprint = {"digest": "shared", "compared": {"tokenizer": {"complete": True}}}
+    ctx_router.render_fingerprints.return_value = {"ctx:9000": fingerprint}
+    gen_router.render_fingerprints.return_value = {"gen:9001": fingerprint}
     cluster._ctx_router = ctx_router
     cluster._gen_router = gen_router
     service = OpenAIDisaggregatedService(config, cluster, client_factory=_client_factory)
@@ -156,22 +159,21 @@ async def test_conditional_disagg_remote_tail_allows_cold_local_prefill(
     service._config.bounded_replay_on_generation = remote_tail
     service._config.conditional_disagg_config = ConditionalDisaggConfig(max_local_prefill_length=32)
     router = KvCacheAwareRouter(server_role=ServerRole.GENERATION, servers=[])
-    router.get_next_server = AsyncMock(
-        return_value=(
-            "gen:8000",
-            {
-                "match_length": 0,
-                "num_tokens": num_tokens,
-            },
-        )
-    )
+
+    async def select(req, **kwargs):
+        assert req is request
+        req.prompt = [1] * num_tokens
+        return "gen:8000", {"match_length": 0, "num_tokens": num_tokens}
+
+    router.get_next_server = AsyncMock(side_effect=select)
     service._gen_router = router
-    request = CompletionRequest(model="model", prompt=[1] * num_tokens)
+    request = CompletionRequest(model="model", prompt="hello")
 
     server, need_context = await service._check_conditional_disagg(request, 123)
 
     assert server == "gen:8000"
     assert need_context is expected_need_context
+    assert request.prompt == ("hello" if need_context else [1] * num_tokens)
 
 
 @pytest.mark.asyncio
@@ -1503,6 +1505,18 @@ def generation_first_stream_service():
     service._check_gen_only_disagg = AsyncMock(return_value=False)
     service._ctx_router.get_next_server = AsyncMock(return_value=("ctx:9000", {"server_info": {}}))
     return service
+
+
+@pytest.mark.asyncio
+async def test_gen_first_requires_matching_text_tokenizers(generation_first_stream_service):
+    service = generation_first_stream_service
+    service._gen_router.render_fingerprints.return_value["other"] = None
+    request = CompletionRequest(model="m", prompt="hello")
+    with pytest.raises(HTTPException, match="Cannot verify text tokenization"):
+        await service._send_disagg_request(request)
+    service._ctx_router.finish_request.assert_awaited_once()
+    service._ctx_client.send_request.assert_not_called()
+    service._gen_client.send_request.assert_not_called()
 
 
 @pytest.mark.asyncio

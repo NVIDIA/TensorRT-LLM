@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """GLM configuration, loading and vision ownership regressions without checkpoint files."""
 
+import json
 from copy import deepcopy
+from pathlib import Path
 from types import MethodType, SimpleNamespace
 from unittest.mock import Mock, create_autospec, patch
 
@@ -28,6 +30,7 @@ from tensorrt_llm._torch.models.modeling_glm5_next import (
     Glm5NextSparseAttention,
     build_glm5_next_runtime_context,
     glm5_next_tp_reduces,
+    resolve_glm5_next_schedule,
 )
 from tensorrt_llm._torch.models.modeling_glm5_next_vision import (
     Glm5NextVisionModelBase,
@@ -192,7 +195,7 @@ def test_config_fallback_round_trip(tmp_path):
     loaded = load_pretrained_config(str(tmp_path))
     assert isinstance(loaded, CONFIG_MAPPING["glm5_next"])
     assert isinstance(AutoConfig.from_pretrained(tmp_path), type(loaded))
-    assert loaded.text_config.layer_types == fields["text_config"]["layer_types"]
+    assert loaded.text_config.layer_types == ["linear_attention", "indexed_attention"]
     assert loaded.text_config.linear_attn_config == fields["text_config"]["linear_attn_config"]
     assert loaded.text_config.qk_head_dim == 256
     assert loaded.text_config.head_dim == 0
@@ -204,25 +207,45 @@ def test_config_fallback_round_trip(tmp_path):
         assert type(loaded) is not Glm5NextConfig
     else:
         assert type(loaded.text_config) is Glm5NextTextConfig
+    with patch.dict(CONFIG_MAPPING._extra_content):
+        AutoConfig.register("glm5_next", Glm5NextConfig, exist_ok=True)
+        assert type(load_pretrained_config(str(tmp_path))) is Glm5NextConfig
+
+
+@pytest.mark.cpu_only
+def test_glm5_layer_overrides_preserve_native_schedule(tmp_path: Path) -> None:
+    from tensorrt_llm._torch.configs.glm5_next import Glm5NextConfig
+
+    config = Glm5NextConfig.from_dict(_config().to_dict())
+    native = ["linear_attention", "indexed_attention"]
+    legacy = ["linear_attention", "deepseek_sparse_attention"]
+    for checkpoint, overrides in (
+        (config, {"text_config": {"layer_types": native}}),
+        (config, {"text_config": {"layer_types": legacy}}),
+        (config.text_config, {"layer_types": legacy}),
+    ):
+        checkpoint.save_pretrained(tmp_path)
+        loaded = ModelConfig.from_pretrained(
+            str(tmp_path), model_kwargs=overrides, moe_backend="CUTLASS"
+        ).pretrained_config
+        assert resolve_glm5_next_schedule(loaded).attention == tuple(legacy)
+        assert get_glm5_next_layer_masks(loaded) == ([False, True], [True, False])
+        loaded.save_pretrained(tmp_path)
+        saved = json.loads((tmp_path / "config.json").read_text())
+        assert saved.get("text_config", saved)["layer_types"] == native
 
 
 @pytest.mark.cpu_only
 def test_config_fallback_matches_native():
-    from tensorrt_llm._torch.configs.glm5_next import (
-        Glm5NextConfig,
-        normalize_glm5_next_layer_types,
-    )
+    from tensorrt_llm._torch.configs.glm5_next import Glm5NextConfig
 
     native = pytest.importorskip("transformers.models.glm5_next.configuration_glm5_next")
 
     fields = _config().to_dict()
     fallback = Glm5NextConfig.from_dict(fields)
     reference = native.Glm5NextConfig.from_dict(fields)
-    assert fallback.text_config.layer_types == fields["text_config"]["layer_types"]
-    assert fallback.text_config.layer_types == normalize_glm5_next_layer_types(
-        reference.text_config.layer_types
-    )
     for key in (
+        "layer_types",
         "num_hidden_layers",
         "num_attention_heads",
         "num_key_value_heads",
@@ -1080,8 +1103,15 @@ def test_model_type_recognition_does_not_hide_missing_schedule(model_type):
 def test_layer_masks_accept_composite_and_text_configs():
     config = _config()
     expected = ([False, True], [True, False])
-    assert get_glm5_next_layer_masks(config) == expected
-    assert get_glm5_next_layer_masks(config.text_config) == expected
+    for sparse in ("deepseek_sparse_attention", "full_attention", "indexed_attention"):
+        config.text_config.layer_types = ["linear_attention", sparse]
+        assert get_glm5_next_layer_masks(config) == expected
+        assert get_glm5_next_layer_masks(config.text_config) == expected
+        assert resolve_glm5_next_schedule(config).attention == (
+            "linear_attention",
+            "deepseek_sparse_attention",
+        )
+        assert config.text_config.layer_types == ["linear_attention", sparse]
     config.text_config.layer_types.pop()
     with pytest.raises(ValueError, match="num_hidden_layers"):
         get_glm5_next_layer_masks(config)

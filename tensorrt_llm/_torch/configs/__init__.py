@@ -167,6 +167,10 @@ def _register_custom_configs_with_transformers() -> None:
         "inkling2",
         "inkling2_text",
         "inkling2_vision",
+        # The Qwen4-Exp decoder uses full_attention for indexed attention layers.
+        "qwen4_exp",
+        "qwen4_exp_text",
+        "qwen4_exp_vision",
     }
     for model_type, config_class in custom_configs.items():
         if model_type in extra_content:

@@ -3684,18 +3684,26 @@ def test_rot_pos_emb_cos_sin_matches_old_repeat_chain():
 
 
 def test_rope_cos_sin_buffers_match_hf_rotary():
-    """The cos/sin cache must match HF vision RoPE at positions `[0, max_hw)`."""
+    """Check the half-head table and full rotation against HF vision RoPE."""
     from transformers.models.qwen3_vl.modeling_qwen3_vl import (
         Qwen3VLVisionRotaryEmbedding as HFQwen3VLVisionRotaryEmbedding,
     )
+    from transformers.models.qwen3_vl.modeling_qwen3_vl import apply_rotary_pos_emb_vision
 
-    head_dim = 64
+    head_dim = 72
     max_hw = 128
     config = Qwen3VLConfig(
-        vision_config={"hidden_size": head_dim, "num_heads": 1},
+        vision_config={
+            "hidden_size": head_dim,
+            "num_heads": 1,
+            "partial_rotary_factor": 1.0,
+            "rope_theta": 12345.0,
+        },
         text_config={"max_position_embeddings": max_hw},
     )
+    original = config.to_dict()
     params = modeling_qwen2vl._qwen_vision_rope_params(config)
+    assert config.to_dict() == original
     cache = modeling_qwen3vl.RotaryEmbedding(params, head_dim=head_dim).rotary_cos_sin
     hf = HFQwen3VLVisionRotaryEmbedding(config.vision_config).to(cache.device)
     positions = torch.arange(max_hw, device=cache.device)
@@ -3703,8 +3711,14 @@ def test_rope_cos_sin_buffers_match_hf_rotary():
     ref_cos, ref_sin = hf(cache, position_ids)
     # HF concatenates the height and width frequencies twice for full-head rotation.
     cos, sin = cache[position_ids].unbind(dim=2)
-    torch.testing.assert_close(cos.flatten(1).repeat(1, 2), ref_cos, atol=1e-6, rtol=1e-6)
-    torch.testing.assert_close(sin.flatten(1).repeat(1, 2), ref_sin, atol=1e-6, rtol=1e-6)
+    cos, sin = cos.flatten(1), sin.flatten(1)
+    torch.testing.assert_close(cos.repeat(1, 2), ref_cos, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(sin.repeat(1, 2), ref_sin, atol=1e-6, rtol=1e-6)
+
+    q = torch.linspace(-1, 1, head_dim, device=cache.device).expand(max_hw, 1, -1)
+    expected, _ = apply_rotary_pos_emb_vision(q, q, ref_cos, ref_sin)
+    actual = modeling_qwen3vl.RotaryEmbedding.apply_rotary_pos_emb(q, cos, sin)
+    torch.testing.assert_close(actual, expected)
 
 
 # ---------------------------------------------------------------------------

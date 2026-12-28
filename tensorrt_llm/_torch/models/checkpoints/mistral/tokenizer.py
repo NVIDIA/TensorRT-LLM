@@ -172,7 +172,7 @@ def _reconstruct_mistral_hub_tokenizer(
     if isinstance(getattr(backend, "init_kwargs", None), dict):
         backend.init_kwargs["name_or_path"] = repo_id
     tok = MistralTokenizer(backend)
-    tok._hub_reload_spec = hub_reload_spec
+    tok._hub_reload_spec = (repo_id, commit_sha, rel_path, tekken_path)
     return tok
 
 
@@ -223,6 +223,18 @@ class MistralTokenizer(TransformersTokenizer):
         self._grid_only_mistral: Optional["MistralCommonTokenizer"] = None
         self._grammar_factory_and_template: Optional[tuple["GrammarFactory", str]] = None
         self._hub_reload_spec: Optional[tuple[str, str, str, str]] = None
+
+    @property
+    def is_hub_tokenizer(self) -> bool:
+        """Whether the adapter uses the Hugging Face tokenizer API for a cached snapshot."""
+        return self._hub_reload_spec is not None
+
+    @property
+    def hub_tokenizer_dir(self) -> Path | None:
+        """Return the local snapshot directory, including the selected tokenizer subfolder."""
+        if self._hub_reload_spec is None:
+            return None
+        return Path(self._hub_reload_spec[3]).parent
 
     def __reduce__(self):
         # TransformersTokenizer.__reduce__ would rebuild a TransformersTokenizer
@@ -470,8 +482,8 @@ class MistralTokenizer(TransformersTokenizer):
     def pad_token_id(self) -> int:
         return self.transformers_tokenizer.pad_token_id
 
-    def __call__(self, text: str, *args, **kwargs) -> any:
-        return self.transformers_tokenizer(text=text, *args, **kwargs)
+    def __call__(self, text: str, *args, **kwargs) -> Any:
+        return self.transformers_tokenizer(text, *args, **kwargs)
 
     @property
     def name_or_path(self) -> str:
@@ -495,6 +507,8 @@ class MistralTokenizer(TransformersTokenizer):
         raise NotImplementedError
 
     def clean_up_tokenization(self, out_string: str) -> str:
+        if self.is_hub_tokenizer:
+            return self.transformers_tokenizer.clean_up_tokenization(out_string)
         raise NotImplementedError
 
     @property
@@ -599,7 +613,7 @@ class MistralTokenizer(TransformersTokenizer):
                 return encoded
 
     def encode(self, text: Any, *args, **kwargs) -> list[int]:
-        if self._hub_reload_spec is None:
+        if not self.is_hub_tokenizer:
             return self._encode_local(text, *args, **kwargs)
         return self.transformers_tokenizer.encode(text, *args, **kwargs)
 
@@ -611,15 +625,25 @@ class MistralTokenizer(TransformersTokenizer):
         )
 
     def decode(self, token_ids: list[int] | int, *args, **kwargs) -> str:
-        if self._hub_reload_spec is None:
+        if not self.is_hub_tokenizer:
             return self._decode_local(token_ids, *args, **kwargs)
+        # The result processor also passes a spacing option for added tokens. Tekken has none.
+        kwargs.pop("spaces_between_special_tokens", None)
         return self.transformers_tokenizer.decode(token_ids, *args, **kwargs)
 
     def convert_ids_to_tokens(
-        self,
-        ids: list[int],
-        skip_special_tokens: bool = True,
-    ) -> list[str]:
+        self, ids: int | list[int], skip_special_tokens: bool | None = None
+    ) -> str | list[str]:
+        if self.is_hub_tokenizer or isinstance(ids, int):
+            return self.transformers_tokenizer.convert_ids_to_tokens(
+                ids, skip_special_tokens=bool(skip_special_tokens)
+            )
+        return self._streaming_tokens(
+            ids, True if skip_special_tokens is None else skip_special_tokens
+        )
+
+    def _streaming_tokens(self, ids: list[int], skip_special_tokens: bool) -> list[str]:
+        """Preserve incomplete UTF-8 byte pieces across streaming calls."""
         from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy, SpecialTokens
         from mistral_common.tokens.tokenizers.instruct import InstructTokenizerV13
 
@@ -662,7 +686,7 @@ class MistralTokenizer(TransformersTokenizer):
 
     @property
     def vocab_size(self) -> int:
-        return len(self._vocab_dict)
+        return self.transformers_tokenizer.vocab_size
 
     @property
     def clean_up_tokenization_spaces(self):
