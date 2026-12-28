@@ -2631,12 +2631,13 @@ def test_qwen3vl_image_digest_is_the_same_on_device_and_host() -> None:
 
     processor = _make_qwen_media_processor("qwen3")
     processor._dtype = torch.bfloat16
+    hf_processor: Any = processor.processor
     for field, token in (
         ("image_token_id", "<|image_pad|>"),
         ("vision_start_token_id", "<|vision_start|>"),
         ("vision_end_token_id", "<|vision_end|>"),
     ):
-        setattr(processor.config, field, processor.processor.tokenizer.convert_tokens_to_ids(token))
+        setattr(processor.config, field, hf_processor.tokenizer.convert_tokens_to_ids(token))
     process = create_input_processor_with_hash(processor)
     request = {
         "prompt": "<|vision_start|><|image_pad|><|vision_end|>",
@@ -2677,12 +2678,13 @@ def test_qwen3vl_image_strings_match_the_decoded_image() -> None:
 
     processor = _make_qwen_media_processor("qwen3")
     processor._dtype = torch.bfloat16
+    hf_processor: Any = processor.processor
     for field, token in (
         ("image_token_id", "<|image_pad|>"),
         ("vision_start_token_id", "<|vision_start|>"),
         ("vision_end_token_id", "<|vision_end|>"),
     ):
-        setattr(processor.config, field, processor.processor.tokenizer.convert_tokens_to_ids(token))
+        setattr(processor.config, field, hf_processor.tokenizer.convert_tokens_to_ids(token))
     process = create_input_processor_with_hash(processor)
     image = Image.fromarray(np.random.default_rng(7).integers(0, 256, (64, 64, 3), dtype=np.uint8))
     png = BytesIO()
@@ -2725,12 +2727,13 @@ def test_qwen3vl_image_batch_array_is_keyed_per_image() -> None:
 
     processor = _make_qwen_media_processor("qwen3")
     processor._dtype = torch.bfloat16
+    hf_processor: Any = processor.processor
     for field, token in (
         ("image_token_id", "<|image_pad|>"),
         ("vision_start_token_id", "<|vision_start|>"),
         ("vision_end_token_id", "<|vision_end|>"),
     ):
-        setattr(processor.config, field, processor.processor.tokenizer.convert_tokens_to_ids(token))
+        setattr(processor.config, field, hf_processor.tokenizer.convert_tokens_to_ids(token))
     process = create_input_processor_with_hash(processor)
     batch = torch.from_numpy(
         np.random.default_rng(3).integers(0, 256, (2, 3, 64, 96), dtype=np.uint8)
@@ -2768,15 +2771,16 @@ def test_qwen3vl_video_digest_includes_resolved_rescale() -> None:
 
     processor = _make_qwen_media_processor("qwen3")
     processor._dtype = torch.bfloat16
+    hf_processor: Any = processor.processor
     for field, token in (
         ("video_token_id", "<|video_pad|>"),
         ("vision_start_token_id", "<|vision_start|>"),
         ("vision_end_token_id", "<|vision_end|>"),
     ):
-        setattr(processor.config, field, processor.processor.tokenizer.convert_tokens_to_ids(token))
-    processor.processor.video_processor.image_mean = [0.5] * 3
-    processor.processor.video_processor.image_std = [0.5] * 3
-    processor.processor.video_processor.size = {"shortest_edge": 4096, "longest_edge": 25165824}
+        setattr(processor.config, field, hf_processor.tokenizer.convert_tokens_to_ids(token))
+    hf_processor.video_processor.image_mean = [0.5] * 3
+    hf_processor.video_processor.image_std = [0.5] * 3
+    hf_processor.video_processor.size = {"shortest_edge": 4096, "longest_edge": 25165824}
     process = create_input_processor_with_hash(processor)
     rng = np.random.default_rng(1201)
     normalized = rng.random((64, 64, 3), dtype=np.float32)
@@ -2818,12 +2822,13 @@ def test_qwen3vl_video_digest_includes_sampled_frames() -> None:
 
     processor = _make_qwen_media_processor("qwen3")
     processor._dtype = torch.bfloat16
+    hf_processor: Any = processor.processor
     for field, token in (
         ("video_token_id", "<|video_pad|>"),
         ("vision_start_token_id", "<|vision_start|>"),
         ("vision_end_token_id", "<|vision_end|>"),
     ):
-        setattr(processor.config, field, processor.processor.tokenizer.convert_tokens_to_ids(token))
+        setattr(processor.config, field, hf_processor.tokenizer.convert_tokens_to_ids(token))
     process = create_input_processor_with_hash(processor)
     rng = np.random.default_rng(1209)
 
@@ -2920,7 +2925,8 @@ def test_qwen2_5_clip_is_keyed_by_the_metadata_of_its_slot() -> None:
     first, second, third = keys(request([typed, typed, slow], nested=False))
     assert len({first, second, third}) == 3
     # The frame planner supplies each record, even when the processor has default metadata.
-    processor.processor.video_processor.video_metadata = [slow, fast, slow]
+    hf_processor: Any = processor.processor
+    hf_processor.video_processor.video_metadata = [slow, fast, slow]
     first, second, third = keys(dict(sampling), [4, 4, 4])
     assert first == second == third
     options = {"video_metadata": [slow] * 3, "videos_kwargs": dict(sampling)}
@@ -2935,12 +2941,13 @@ def test_exaone4_5_image_input_gets_pixels_and_identity() -> None:
     # The Qwen2.5-VL HF processor stands in for the EXAONE 4.5 one, which
     # transformers ships from 5.8.
     processor = _make_qwen_media_processor("exaone4_5")
+    hf_processor: Any = processor.processor
     for field, token in (
         ("image_token_id", "<|image_pad|>"),
         ("vision_start_token_id", "<|vision_start|>"),
         ("vision_end_token_id", "<|vision_end|>"),
     ):
-        setattr(processor.config, field, processor.processor.tokenizer.convert_tokens_to_ids(token))
+        setattr(processor.config, field, hf_processor.tokenizer.convert_tokens_to_ids(token))
     pixels = np.random.default_rng(0).integers(0, 256, (64, 64, 3), dtype=np.uint8)
     _, extra = create_input_processor_with_hash(processor)(
         {
