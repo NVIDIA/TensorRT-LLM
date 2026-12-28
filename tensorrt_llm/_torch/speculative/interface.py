@@ -57,7 +57,8 @@ if IS_FLASHINFER_AVAILABLE:
 from tensorrt_llm.llmapi.llm_args import (AdvancedSamplingMode,
                                           RejectionSampleMethod)
 
-from ...watermark.sampling import gumbel_sample_from_probs, keyed_recovery
+from ...watermark.sampling import (gumbel_sample_draft_step,
+                                   gumbel_sample_from_probs, keyed_recovery)
 from ..pyexecutor.sampler import penalties as penalty_ops
 from ..pyexecutor.sampler.ops import custom as fused_sampling
 from ..pyexecutor.sampler.ops import flashinfer as flashinfer_sampling
@@ -225,6 +226,24 @@ _ChainSpecSlotOverride = Callable[[
     Tensor, torch.Tensor
 ], Optional[tuple[torch.Tensor, torch.Tensor]]]
 _CHAIN_SPEC_SLOT_OVERRIDE: Optional[_ChainSpecSlotOverride] = None
+
+# Older native libraries only expose the gathered sampler.
+_WATERMARKED_CHAIN = getattr(torch.ops.trtllm,
+                             "chain_speculative_sampling_watermarked", None)
+
+
+def _can_use_watermarked_chain(draft_probs: torch.Tensor, slots: torch.Tensor,
+                               vocab: int) -> bool:
+    """Preserve model overrides and the gathered sampler's reduction order."""
+    return (_WATERMARKED_CHAIN is not None and _CHAIN_SPEC_OVERRIDE is None
+            and _CHAIN_SPEC_SLOT_OVERRIDE is None and draft_probs.is_cuda
+            and draft_probs.dtype == torch.float32 and draft_probs.ndim == 3
+            and draft_probs.shape[0] > 0 and draft_probs.stride(2) == 1
+            and slots.device == draft_probs.device and slots.ndim == 1
+            and slots.dtype == torch.int64 and slots.is_contiguous() and
+            (vocab % 4 != 0 or
+             (draft_probs.storage_offset() % 4 == 0 and draft_probs.stride(0) %
+              4 == 0 and draft_probs.stride(1) % 4 == 0)))
 
 
 def set_chain_speculative_sampling_slot_override(
@@ -538,12 +557,16 @@ def draft_layer_picks_rows(layer: nn.Module | None,
     without the attribute. A subclass of a supporting layer that overrides
     ``forward`` without ``pick_rows``, or keeps its own row selection, sets
     ``supports_pick_rows = False``. ``TLLM_SPEC_DISABLE_DRAFT_ROW_PICK=1``
-    turns picking off.
+    turns picking off. A layer with ``row_pick_resolved_at_load = True``
+    includes this switch in its rank agreement and freezes the result in
+    ``supports_pick_rows``. The worker must not apply a later local override.
     """
     if layer is None or not getattr(layer, "supports_pick_rows", False):
         return False
     if mapping is not None and mapping.cp_size > 1:
         return False
+    if getattr(type(layer), "row_pick_resolved_at_load", False):
+        return True
     return os.environ.get(DISABLE_DRAFT_ROW_PICK_ENV_VAR, "0") != "1"
 
 
@@ -3668,10 +3691,12 @@ class SpecWorkerBase(nn.Module, ABC):
                 # step indexed by py_seq_slot.
                 gen_slot_ids = spec_metadata.batch_slot_ids[
                     num_contexts:batch_size]
-                if (_CHAIN_SPEC_SLOT_OVERRIDE is not None
-                        and not _watermark_active(spec_metadata)):
-                    # Gathered only if the slot-indexed op cannot take them
-                    # (the watermark's keyed recovery reads the gathered rows).
+                if ((_CHAIN_SPEC_SLOT_OVERRIDE is not None
+                     and not _watermark_active(spec_metadata))
+                        or (_WATERMARKED_CHAIN is not None
+                            and _watermark_active(spec_metadata))):
+                    # Delay the gather until after checking whether both
+                    # verification and recovery can use the stable slots.
                     draft_probs = None
                     slot_rows = (spec_metadata.draft_probs, gen_slot_ids,
                                  draft_len, stored_vocab)
@@ -4092,14 +4117,22 @@ class SpecWorkerBase(nn.Module, ABC):
                 "batch_slot_ids must be populated by "
                 "populate_sampling_params_for_one_model before draft probs "
                 "storage")
-            batch_slots = spec_metadata.batch_slot_ids[:batch_size]
             vocab = probs.shape[-1]
-            spec_metadata.draft_probs[batch_slots, draft_step, :vocab] = probs
             spec_metadata.draft_probs_last_dim = vocab
             if (_watermark_active(spec_metadata)
                     and spec_metadata.watermark.keys_drafts):
                 draft_tokens = self._watermark_draft_step(
-                    spec_metadata, batch_size, draft_step, draft_tokens, probs)
+                    spec_metadata,
+                    batch_size,
+                    draft_step,
+                    draft_tokens,
+                    probs,
+                    draft_probs_out=spec_metadata.
+                    draft_probs[:, draft_step, :vocab])
+            else:
+                batch_slots = spec_metadata.batch_slot_ids[:batch_size]
+                spec_metadata.draft_probs[batch_slots,
+                                          draft_step, :vocab] = probs
         else:
             draft_tokens = self._sample_from_logits(
                 spec_metadata.advanced_sampling_mode,
@@ -4429,9 +4462,27 @@ class SpecWorkerBase(nn.Module, ABC):
                 slot=spec_metadata.rng_accept_slot)
 
             use_block = spec_metadata.rejection_sample_method == "block"
-            slot_out = None
+            slot_out = recovery_slots = None
             if slot_rows is not None:
-                if not use_block:
+                if (not use_block and runtime_draft_len > 0
+                        and _watermark_active(spec_metadata)
+                        and _can_use_watermarked_chain(*slot_rows, vocab_size)):
+                    # Only active rows can skip the ordinary inverse CDF.
+                    # Both kernels must use this same per-position plan.
+                    _, generation_plan = self._plan_watermark(
+                        spec_metadata,
+                        num_contexts,
+                        batch_size,
+                        draft_tokens,
+                        plan_contexts=False)
+                    full_draft_probs, recovery_slots = slot_rows
+                    slot_out = _WATERMARKED_CHAIN(full_draft_probs,
+                                                  recovery_slots,
+                                                  full_draft_tokens,
+                                                  target_probs, seed, offset,
+                                                  generation_plan.active)
+                elif (not use_block and _CHAIN_SPEC_SLOT_OVERRIDE is not None
+                      and not _watermark_active(spec_metadata)):
                     slot_out = _CHAIN_SPEC_SLOT_OVERRIDE(
                         slot_rows[0], slot_rows[1], runtime_draft_len,
                         full_draft_tokens, target_probs, seed, offset)
@@ -4464,15 +4515,20 @@ class SpecWorkerBase(nn.Module, ABC):
                 # The kernel decides which drafts are accepted and draws the token that
                 # follows them. Redraw that token under the watermark's second key so the
                 # output distribution stays the target's (see keyed_recovery).
-                _, generation_plan = self._plan_watermark(spec_metadata,
-                                                          num_contexts,
-                                                          batch_size,
-                                                          draft_tokens,
-                                                          plan_contexts=False)
-                gen_accepted = keyed_recovery(gen_accepted, gen_num_accepted,
-                                              target_probs, full_draft_probs,
+                if generation_plan is None:
+                    _, generation_plan = self._plan_watermark(
+                        spec_metadata,
+                        num_contexts,
+                        batch_size,
+                        draft_tokens,
+                        plan_contexts=False)
+                gen_accepted = keyed_recovery(gen_accepted,
+                                              gen_num_accepted,
+                                              target_probs,
+                                              full_draft_probs,
                                               generation_plan.seeds_secondary,
-                                              generation_plan.active)
+                                              generation_plan.active,
+                                              slots=recovery_slots)
 
             if getattr(self, "force_num_accepted_tokens", None):
                 # Fill gen_accepted positions 1..runtime_draft_len with all draft tokens
@@ -4778,10 +4834,15 @@ class SpecWorkerBase(nn.Module, ABC):
         tokens_out.copy_(tokens)
         return tokens_out
 
-    def _watermark_draft_step(self, spec_metadata: "SpecMetadata",
-                              batch_size: int, draft_step: int,
-                              draft_tokens: torch.Tensor,
-                              probs: torch.Tensor) -> torch.Tensor:
+    def _watermark_draft_step(
+            self,
+            spec_metadata: "SpecMetadata",
+            batch_size: int,
+            draft_step: int,
+            draft_tokens: torch.Tensor,
+            probs: torch.Tensor,
+            *,
+            draft_probs_out: Optional[torch.Tensor] = None) -> torch.Tensor:
         """Draw one draft token per request under the watermark key.
 
         ``probs`` is the draft distribution the token was sampled from. Its columns are
@@ -4795,17 +4856,27 @@ class SpecWorkerBase(nn.Module, ABC):
             slots, enabled,
             spec_metadata.watermark.drafts[:batch_size, :draft_step],
             spec_metadata.watermark.draft_seeds[:batch_size, :draft_step])
-        id_map = None
-        if self._d2t is not None:
-            id_map = self._d2t.data.to(torch.int64) + torch.arange(
-                probs.shape[-1], device=probs.device)
+        draft_ids = spec_metadata.watermark.drafts[:batch_size, draft_step]
+        draft_seeds = spec_metadata.watermark.draft_seeds[:batch_size,
+                                                          draft_step]
+        if self._d2t is None:
+            return gumbel_sample_draft_step(
+                probs,
+                seeds,
+                active,
+                draft_tokens,
+                draft_ids,
+                draft_seeds,
+                slots=slots if draft_probs_out is not None else None,
+                draft_probs_out=draft_probs_out)
+        if draft_probs_out is not None:
+            draft_probs_out[slots] = probs
+        id_map = self._d2t.data.to(torch.int64) + torch.arange(
+            probs.shape[-1], device=probs.device)
         keyed = gumbel_sample_from_probs(probs, seeds, active, id_map)
         tokens = torch.where(active, keyed, draft_tokens.to(keyed.dtype))
-        target_ids = tokens.to(torch.int64)
-        if id_map is not None:
-            target_ids = id_map[target_ids]
-        spec_metadata.watermark.drafts[:batch_size, draft_step] = target_ids
-        spec_metadata.watermark.draft_seeds[:batch_size, draft_step] = seeds
+        draft_ids.copy_(id_map[tokens.to(torch.int64)])
+        draft_seeds.copy_(seeds)
         return tokens
 
     @staticmethod

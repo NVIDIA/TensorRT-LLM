@@ -313,7 +313,7 @@ def test_connector_retention_request_validation(
         None if connector_mode is None else _connector(capacity_only=connector_mode == "capacity")
     )
     executor.kv_cache_manager = SimpleNamespace(
-        num_pools=num_groups, validate_completion_capacity=Mock()
+        num_pools=num_groups, is_context_only_cache=False, validate_completion_capacity=Mock()
     )
     executor.kv_cache_transceiver = None
     executor._configure_csa2_remote_tail = Mock()

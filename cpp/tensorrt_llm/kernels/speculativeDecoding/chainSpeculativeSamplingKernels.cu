@@ -23,6 +23,7 @@
 #include <curand_kernel.h>
 
 #include <cstdint>
+#include <type_traits>
 
 TRTLLM_NAMESPACE_BEGIN
 
@@ -93,8 +94,8 @@ __device__ __forceinline__ void loadResidual(
     }
 }
 
-template <int32_t BLOCK_SIZE, int32_t VEC_SIZE>
-__global__ void __launch_bounds__(BLOCK_SIZE) chainSpeculativeSamplingKernel(ChainSpeculativeSamplingParams params)
+template <int32_t BLOCK_SIZE, int32_t VEC_SIZE, typename Params>
+__global__ void __launch_bounds__(BLOCK_SIZE) chainSpeculativeSamplingKernel(Params params)
 {
     using BlockReduce = cub::BlockReduce<float, BLOCK_SIZE>;
     using BlockReducePair = cub::BlockReduce<float2, BLOCK_SIZE>;
@@ -122,6 +123,20 @@ __global__ void __launch_bounds__(BLOCK_SIZE) chainSpeculativeSamplingKernel(Cha
     int32_t const numDraft = params.numDraftTokens;
     uint32_t const vocabSize = static_cast<uint32_t>(params.vocabSize);
     int32_t* outTokens = params.outputTokenIds + row * (numDraft + 1);
+    constexpr bool watermarked = std::is_same_v<Params, WatermarkedChainSpeculativeSamplingParams>;
+    int64_t draftBase{0};
+    int64_t draftStride{0};
+    if constexpr (watermarked)
+    {
+        int64_t const slot = params.slots[row];
+        if (slot < 0 || slot >= params.numSlots)
+        {
+            // Slots can change on graph replay. Reject bad indices on device even in release builds.
+            __trap();
+        }
+        draftBase = slot * params.slotStride;
+        draftStride = params.draftStride;
+    }
 
     if (tid == 0)
     {
@@ -132,8 +147,16 @@ __global__ void __launch_bounds__(BLOCK_SIZE) chainSpeculativeSamplingKernel(Cha
         for (int32_t i = 0; i < numDraft; ++i)
         {
             int32_t const token = params.draftTokenIds[row * numDraft + i];
+            if constexpr (watermarked)
+            {
+                if (static_cast<uint32_t>(token) >= vocabSize)
+                {
+                    __trap();
+                }
+            }
             float const pTarget = params.targetProbs[(row * (numDraft + 1) + i) * vocabSize + token];
-            float const pDraft = params.draftProbs[(row * numDraft + i) * vocabSize + token];
+            float const pDraft = watermarked ? params.draftProbs[draftBase + i * draftStride + token]
+                                             : params.draftProbs[(row * numDraft + i) * vocabSize + token];
             // curand_uniform can return exactly 1.0f, which would reject a
             // draft whose acceptance probability min(1, pTarget / pDraft) is 1.
             // Consume the draw either way so the stream does not shift.
@@ -156,8 +179,28 @@ __global__ void __launch_bounds__(BLOCK_SIZE) chainSpeculativeSamplingKernel(Cha
     __syncthreads();
 
     int32_t const pos = sPos;
+    if constexpr (watermarked)
+    {
+        // All acceptance decisions and RNG draws are complete. Skip the inverse CDF only
+        // where keyed_recovery unconditionally supplies the last committed token instead.
+        if (params.active[row * params.activeStride + pos])
+        {
+            if (tid == 0)
+            {
+                outTokens[pos] = 0;
+                for (int32_t i = pos + 1; i <= numDraft; ++i)
+                {
+                    outTokens[i] = -1;
+                }
+                params.outputNumTokens[row] = pos + 1;
+            }
+            return;
+        }
+    }
     float const* target = params.targetProbs + (row * (numDraft + 1) + pos) * vocabSize;
-    float const* draft = pos < numDraft ? params.draftProbs + (row * numDraft + pos) * vocabSize : nullptr;
+    float const* draft = pos < numDraft ? (watermarked ? params.draftProbs + draftBase + pos * draftStride
+                                                       : params.draftProbs + (row * numDraft + pos) * vocabSize)
+                                        : nullptr;
     uint32_t const tileSize = BLOCK_SIZE * VEC_SIZE;
 
     // x: target mass, y: residual mass.
@@ -259,9 +302,8 @@ bool isAligned(void const* ptr, uintptr_t alignment)
     return reinterpret_cast<uintptr_t>(ptr) % alignment == 0;
 }
 
-} // namespace
-
-void invokeChainSpeculativeSampling(ChainSpeculativeSamplingParams const& params, cudaStream_t stream)
+template <typename Params>
+void launchChainSpeculativeSampling(Params const& params, cudaStream_t stream)
 {
     if (params.batchSize == 0)
     {
@@ -280,6 +322,19 @@ void invokeChainSpeculativeSampling(ChainSpeculativeSamplingParams const& params
         chainSpeculativeSamplingKernel<kBlockSize, 1><<<grid, block, 0, stream>>>(params);
     }
     sync_check_cuda_error(stream);
+}
+
+} // namespace
+
+void invokeChainSpeculativeSampling(ChainSpeculativeSamplingParams const& params, cudaStream_t stream)
+{
+    launchChainSpeculativeSampling(params, stream);
+}
+
+void invokeWatermarkedChainSpeculativeSampling(
+    WatermarkedChainSpeculativeSamplingParams const& params, cudaStream_t stream)
+{
+    launchChainSpeculativeSampling(params, stream);
 }
 
 } // namespace kernels::speculative_decoding

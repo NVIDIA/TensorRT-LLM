@@ -60,6 +60,22 @@ struct ChainSpeculativeSamplingParams
 
 void invokeChainSpeculativeSampling(ChainSpeculativeSamplingParams const& params, cudaStream_t stream);
 
+//! Slot-indexed verification for dual-key watermarking. draftProbs is a strided
+//! [numSlots, numDraftTokens, vocabSize] view. A zero in the last committed
+//! position of an active row is a placeholder that keyed_recovery must replace.
+struct WatermarkedChainSpeculativeSamplingParams : ChainSpeculativeSamplingParams
+{
+    int64_t const* slots{nullptr}; // [batchSize]
+    bool const* active{nullptr};   // [batchSize, numDraftTokens + 1]
+    int64_t numSlots{0};
+    int64_t slotStride{0};
+    int64_t draftStride{0};
+    int64_t activeStride{0};
+};
+
+void invokeWatermarkedChainSpeculativeSampling(
+    WatermarkedChainSpeculativeSamplingParams const& params, cudaStream_t stream);
+
 } // namespace kernels::speculative_decoding
 
 TRTLLM_NAMESPACE_END

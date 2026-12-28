@@ -413,6 +413,102 @@ class TestHandler:
         config = WatermarkConfig(key=99, context_width=3, **kwargs)
         return config, WatermarkHandler(config, max_num_sequences=4, max_seq_len=64)
 
+    @pytest.mark.parametrize(
+        "scope,width,history,position",
+        [
+            ("none", 1, 1, 4),
+            ("single_turn", 4, 1, 0),
+            ("single_turn", 4, 3, 4),
+            ("single_turn", 4, 1031, 2),
+            ("all", 6, 7, 3),
+        ],
+    )
+    def test_draft_plan_matches_reference(
+        self, scope: str, width: int, history: int, position: int
+    ) -> None:
+        cfg = WatermarkConfig(
+            key=7,
+            algorithm="gumbel_dual_key",
+            context_width=width,
+            deduplicate_contexts=scope,
+            deduplicate_contexts_max_history=history,
+        )
+        handler = WatermarkHandler(cfg, max_num_sequences=5, max_seq_len=2048, route_alpha=0.0)
+        # Include two disabled padding requests sharing the scratch slot.
+        slots = _device([3, 0, 2, 1, 4, 5, 5]).repeat_interleave(2)[::2]
+        enabled = (slots != 5).repeat_interleave(2)[::2]
+        handler._tail.fill_(PAD_TOKEN)
+        drafts = torch.arange(35, device="cuda", dtype=torch.int32).view(7, 5)[:, :position]
+        prior = torch.zeros((7, 10), device="cuda", dtype=torch.int64)[:, : position * 2 : 2]
+        seeds, _ = handler.plan_draft_step_reference(slots, enabled, drafts, prior)
+        if position:
+            prior[0, 0] = seeds[0]  # Expires when the prefix exceeds the repeat window.
+            prior[1, -1] = seeds[1]
+        if scope != "none":
+            count = (1 << 33) + 5
+            handler._count[2] = count
+            handler._count[1] = count
+            handler._ring[2, (count - 1) % history] = seeds[2]
+            handler._ring[1, count % history] = seeds[3]  # The oldest entry.
+            handler._ring[4, 0] = seeds[4]  # The empty slot cannot see stale history.
+        if scope == "all":
+            handler._skip[4] = position + 1
+        expected = handler.plan_draft_step_reference(slots, enabled, drafts, prior)
+        actual = handler.plan_draft_step(slots, enabled, drafts, prior)
+        for value, reference in zip(actual, expected, strict=True):
+            torch.testing.assert_close(value, reference, atol=0, rtol=0)
+
+    def test_draft_plan_unsupported_layouts(self, monkeypatch) -> None:
+        _, handler = self._handler(**_DUAL)
+        slots = _device([0, 1])
+        enabled = _device([True, False], torch.bool)
+        drafts = torch.arange(36, device="cuda").view(2, 18)
+
+        def unexpected_kernel(*args):
+            pytest.fail("The draft kernel does not support this layout")
+
+        monkeypatch.setattr(watermark_module, "plan_draft", unexpected_kernel)
+        for prefix in (drafts[:, :8:2], drafts):
+            prior = torch.zeros_like(prefix)
+            seeds, active = handler.plan_draft_step(slots, enabled, prefix, prior)
+            expected = handler.plan_draft_step_reference(slots, enabled, prefix, prior)
+            assert torch.equal(seeds, expected[0]) and torch.equal(active, expected[1])
+
+    def test_draft_plan_replays_live_state(self) -> None:
+        _, handler = self._handler(**_DUAL)
+        slots = _device([3, 1])
+        enabled = _device([True, False], torch.bool)
+        drafts = _device([[1, 2, 3, 4, 5], [9, 8, 7, 6, 5]])
+        prior = torch.zeros_like(drafts)
+
+        def plan():
+            return [
+                handler.plan_draft_step(slots, enabled, drafts[:, :i], prior[:, :i])
+                for i in range(5)
+            ]
+
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            plan()
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            outputs = plan()
+        for _ in range(2):
+            graph.replay()
+            for i, (seeds, active) in enumerate(outputs):
+                expected = handler.plan_draft_step_reference(
+                    slots, enabled, drafts[:, :i], prior[:, :i]
+                )
+                assert torch.equal(seeds, expected[0]) and torch.equal(active, expected[1])
+            enabled.logical_not_()
+            handler._tail.add_(1)
+            drafts.add_(1)
+            prior[1, 0] = handler.plan_draft_step_reference(
+                slots, enabled, drafts[:, :1], prior[:, :1]
+            )[0][1]
+
     def test_repeat_history_is_capped_by_memory(self, monkeypatch):
         monkeypatch.setattr(watermark_module, "MAX_RING_BYTES", 8 * 3000 * 5)
         config = WatermarkConfig(key=99, context_width=3, deduplicate_contexts_max_history=None)
@@ -576,6 +672,48 @@ class TestHandler:
         again = handler.begin([1])
         assert torch.equal(again.seeds, rows.seeds)
         assert again.active.all()  # the repeat history was cleared with the slot
+
+    @pytest.mark.parametrize("scope", ["none", "single_turn", "all"])
+    def test_observe_reads_only_retained_contexts(self, scope):
+        config, handler = self._handler(
+            deduplicate_contexts=scope, deduplicate_contexts_max_history=5, **_DUAL
+        )
+        width = config.context_width
+        # Reuse one slot for long resumed sequences, a remote first token, a
+        # prompt-only request, short inputs, an empty request and a fresh prompt.
+        for request_id, (size, prompt) in enumerate(
+            [(128, 16), (80, 79), (37, None), (2, 1), (0, 0), (23, 23), (8, 0)]
+        ):
+            tokens = list(range(size))
+            request = _request(request_id, 0, tokens)
+            if prompt is not None:
+                request.orig_prompt_len = prompt
+            prompt_len = size if prompt is None else prompt
+            start = 0 if scope == "all" else max(prompt_len - width, 0)
+            recent = tokens[start:][-(handler._ring_size + width) :]
+            expected = 0 if scope == "none" else max(len(recent) - width, 0)
+            reads = []
+
+            def read(beam, begin, end, reads=reads, tokens=tokens):
+                reads.append((beam, begin, end))
+                return tokens[begin:end]
+
+            request.get_num_tokens = lambda beam, size=size: size
+            request.get_tokens_range = read
+            request.get_tokens = lambda beam: pytest.fail("copied the entire request")
+            handler.observe([request], _can_sample)
+            handler.observe([request], _can_sample)
+            assert reads == [(0, max(size - width - expected, 0), size)]
+            assert handler._tail[0].tolist() == ([PAD_TOKEN] * width + tokens)[-width:]
+            assert handler._count[0].item() == expected
+            assert handler._route_state[0, 1].item() == size - prompt_len - expected
+            if expected:
+                windows = _device(recent).unfold(0, width, 1)[:expected]
+                assert torch.equal(
+                    handler._ring[0, :expected], context_seeds_torch(config.key, windows)
+                )
+            if scope == "all":
+                assert handler._skip[0].item() == max(width - (size - prompt_len), 0)
 
     def test_repeated_context_falls_back(self):
         _, handler = self._handler()

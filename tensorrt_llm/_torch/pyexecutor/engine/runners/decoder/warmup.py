@@ -27,7 +27,7 @@ from tensorrt_llm._torch.models.modeling_utils import timing_metric
 from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
 from tensorrt_llm._torch.nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph.context import enable_parent_moe_graph
-from tensorrt_llm._torch.pyexecutor.config_utils import is_decode_only
+from tensorrt_llm._torch.pyexecutor.config_utils import is_decode_only, is_speculation_gate_enabled
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
     ResourceManager,
     ResourceManagerType,
@@ -332,10 +332,7 @@ def _generation_draft_lens(config: DecoderRunnerConfig) -> list[int]:
             draft_lens.add(0)
     if spec_config.max_concurrency is not None and not spec_config.spec_dec_mode.use_one_engine():
         draft_lens.add(0)
-    if (
-        spec_config.acceptance_rate_window_size
-        and spec_config.acceptance_rate_threshold is not None
-    ):
+    if is_speculation_gate_enabled(spec_config):
         draft_lens.add(0)
     draft_lens.discard(static_draft_len)
     return [static_draft_len, *sorted(draft_lens, reverse=True)]
@@ -1798,6 +1795,9 @@ class DecoderWarmup:
            ``_chunk_state_varlen_kernel``.
 
         The model's metadata class may request additional prefill shapes.
+        A model can also declare ``mamba_prefill_fallback_tokens()``. It returns
+        the smallest token count that selects its second scan backend, or zero
+        when the base passes already cover the active backend.
 
         Runs regardless of ``enable_autotuner``. Wraps in ``autotune()`` when
         the autotuner is enabled so op-level (M,N,K) caches also get primed
@@ -1860,6 +1860,22 @@ class DecoderWarmup:
             (capped_num_tokens, 0, False, False, False),
             (capped_num_tokens, 0, False, True, True),
         ]
+
+        # Only models with a second scan backend request a larger pass. The
+        # class declares the hook on all ranks. Loaded weights and available
+        # KV capacity can differ, so all ranks must agree before each pass.
+        fallback = getattr(type(self.model), "mamba_prefill_fallback_tokens", None)
+        if fallback is not None:
+            tokens = fallback(self.model)
+            if self._agreement.agree_flag(
+                0 < tokens <= min(curr_max_num_tokens, token_num_upper_bound)
+            ):
+                # Pack the fewest sequences to limit per-request KV and state
+                # storage. The autotuner may already have run the fresh shape.
+                warmed = self._completed_autotuner_warmup_num_tokens or 0
+                if not self._agreement.agree_flag(warmed >= tokens):
+                    mamba_warmup_shapes.append((tokens, 0, True, False, False))
+                mamba_warmup_shapes.append((tokens, 0, True, True, False))
 
         # A model can share a cache manager without using the same prefill kernels.
         extra_shapes = resolve_mamba_metadata_cls(self.model).extra_warmup_shapes(

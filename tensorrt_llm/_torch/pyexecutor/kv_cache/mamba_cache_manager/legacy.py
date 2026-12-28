@@ -131,11 +131,12 @@ def _resolve_legacy_replay_options(
     head_k_dim: int | None = None,
     head_dim: int | None = None,
     conv_kernel: int | None = None,
+    max_batch_size: int | None = None,
 ) -> tuple[str, bool, int | None]:
     """Resolve legacy replay policy before allocating model state.
 
     Kimi uses the Qwen convolution layout but needs its own replay selection.
-    An explicit Mamba2 replay flag retains the existing caller override.
+    Mamba2 callers can explicitly enable replay for fixed-width drafts.
     """
     if model_type == "kimi_linear":
         from tensorrt_llm._torch.modules.kimi_kda.cache_manager import select_kda_replay_state
@@ -151,6 +152,11 @@ def _resolve_legacy_replay_options(
             if state is not None:
                 kda_num_spec = state.num_speculative_tokens
         model_type = "qwen3_next"
+    elif model_type == "nemotron_hybrid" and use_replay is not None:
+        from tensorrt_llm._torch.modules.mamba.cache_manager import mamba2_has_variable_draft_width
+
+        if mamba2_has_variable_draft_width(spec_config, max_batch_size) and use_replay:
+            raise ValueError("Mamba2 replay requires a fixed draft width")
     elif model_type == "nemotron_hybrid" and use_replay is None:
         from tensorrt_llm._torch.modules.mamba.cache_manager import select_mamba2_state
 
@@ -158,6 +164,7 @@ def _resolve_legacy_replay_options(
             spec_config=spec_config,
             ssm_cache_dtype=ssm_cache_dtype,
             stochastic_rounding=stochastic_rounding,
+            max_batch_size=max_batch_size,
         ).uses_replay
     elif model_type == "qwen3_next" and use_replay is None:
         from tensorrt_llm._torch.modules.fla.cache_manager import select_gdn_replay_state
@@ -1648,6 +1655,7 @@ class MixedMambaHybridCacheManager(KVCacheManager, MambaCacheManager, MambaHybri
             head_k_dim=mamba_d_state,
             head_dim=mamba_head_dim,
             conv_kernel=mamba_d_conv,
+            max_batch_size=max_batch_size,
         )
         assert not kv_cache_config.enable_block_reuse, (
             "mamba hybrid cache requires block reuse to be disabled in KV cache config"
@@ -1857,6 +1865,7 @@ class CppMambaHybridCacheManager(KVCacheManager, _LegacyMambaHybridCacheManager)
             head_k_dim=mamba_d_state,
             head_dim=mamba_head_dim,
             conv_kernel=mamba_d_conv,
+            max_batch_size=max_batch_size,
         )
         total_layers = len(mamba_layer_mask)
         if layer_mask is None:

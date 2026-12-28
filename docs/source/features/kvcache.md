@@ -343,9 +343,17 @@ configuration files should use the nested field. The prototype
 `additional_snapshot_offsets_from_end` options add fixed boundaries. Start
 offsets count tokens from the beginning of the prompt. End offsets count
 backward from the prompt end, and an end offset of `0` selects the final
-prompt boundary. The `per_conversation` block reuse policy disables periodic
-Mamba snapshots, so configure one or more explicit stable boundaries (usually
-an end offset of `0`) when using it with a hybrid Mamba model. For example:
+prompt boundary.
+
+Most hybrid models disable periodic Mamba snapshots with `per_conversation`.
+Nemotron 3 Ultra NVFP4 Modeling V2 (TEP4 and DEP4) supports a positive
+`periodic_snapshot_interval` with KV cache manager V2 and block reuse enabled.
+Each periodic boundary can split a prefill chunk and increase TTFT. The default
+interval of `0` keeps periodic snapshots off. Set
+`additional_snapshot_offsets_from_end: [0]` to also save the prompt end,
+including for prompts shorter than the interval.
+
+The following configuration uses explicit boundaries only:
 
 ```yaml
 kv_cache_config:

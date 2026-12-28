@@ -798,15 +798,22 @@ def test_context_model_without_decoder_rejects_non_context_requests(
         (LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY, 1, True, False),
     ],
 )
-def test_dspark_context_worker_rejects_requests_that_would_decode(
-    request_type: LlmRequestType, max_new_tokens: int, overlap: bool, rejected: bool
+@pytest.mark.parametrize("dspark_context", [True, False], ids=["dspark", "context-cache"])
+def test_context_worker_rejects_requests_that_would_decode(
+    request_type: LlmRequestType,
+    max_new_tokens: int,
+    overlap: bool,
+    rejected: bool,
+    dspark_context: bool,
 ) -> None:
     executor = types.SimpleNamespace(
-        model_engine=types.SimpleNamespace(_dspark_context_worker=True),
+        model_engine=types.SimpleNamespace(_dspark_context_worker=dspark_context),
+        kv_cache_manager=types.SimpleNamespace(
+            is_context_only_cache=not dspark_context, validate_completion_capacity=Mock()
+        ),
         disable_overlap_scheduler=not overlap,
         _configure_csa2_remote_tail=Mock(),
         _is_kv_manager_v2=True,
-        kv_cache_manager=types.SimpleNamespace(validate_completion_capacity=Mock()),
         kv_cache_transceiver=None,
         max_beam_width=1,
         _validate_token_id_range=Mock(),
@@ -823,7 +830,7 @@ def test_dspark_context_worker_rejects_requests_that_would_decode(
         llm_request_type=request_type,
     )
     if rejected:
-        with pytest.raises(ValueError, match="DSpark context worker cannot run decode"):
+        with pytest.raises(ValueError, match="context worker cannot run decode"):
             PyExecutor._validate_request(executor, request)
         executor.kv_cache_manager.validate_completion_capacity.assert_not_called()
         executor.sampler.validate_request.assert_not_called()
@@ -841,7 +848,9 @@ def test_arrival_leaves_guaranteed_no_evict_to_the_budget_check(reserves_complet
         _configure_csa2_remote_tail=Mock(),
         _is_kv_manager_v2=True,
         kv_cache_manager=types.SimpleNamespace(
-            reserves_completion=reserves_completion, validate_completion_capacity=Mock()
+            is_context_only_cache=False,
+            reserves_completion=reserves_completion,
+            validate_completion_capacity=Mock(),
         ),
         kv_cache_transceiver=None,
         max_beam_width=1,
@@ -986,7 +995,9 @@ def test_retention_duration_rejected_with_reuse_under_agg_helix(
         _is_kv_manager_v2=True,
         _kv_connector_moves_kv=False,
         kv_cache_manager=types.SimpleNamespace(
-            enable_block_reuse=enable_block_reuse, validate_completion_capacity=Mock()
+            enable_block_reuse=enable_block_reuse,
+            is_context_only_cache=False,
+            validate_completion_capacity=Mock(),
         ),
         dist=types.SimpleNamespace(
             mapping=types.SimpleNamespace(has_cp_helix=lambda: has_cp_helix), pp_size=1

@@ -27,8 +27,10 @@ import torch
 from tensorrt_llm._errors import ConfigInputError
 from tensorrt_llm._torch.models.checkpoints import memory_init, model_hooks
 from tensorrt_llm._torch.models.checkpoints.hf.checkpoint_loader import (
+    HfCheckpointLoader,
     checkpoint_io_policy_metadata,
 )
+from tensorrt_llm._torch.models.checkpoints.hf.weight_loader import HfWeightLoader
 from tensorrt_llm._torch.models.checkpoints.mx import model_loading as mx_loading
 from tensorrt_llm._torch.models.modeling_utils import ModelLoaderMetricNames, timing_metric
 from tensorrt_llm._torch.weight_sharing import (
@@ -172,6 +174,22 @@ def load_gms_weights(
         raise
 
 
+def _writer_prefetch_kwargs(
+    model: "DecoderModelForCausalLM", checkpoint_loader: "BaseCheckpointLoader", mapping: "Mapping"
+) -> dict[str, bool]:
+    """Keep native prefetch collectives out of GMS reads that require load agreement."""
+    # A peer can fail before either read and wait in the world-wide load agreement.
+    # It cannot join the node-local prefetch collective, even on a cache hit.
+    if (
+        isinstance(checkpoint_loader, HfCheckpointLoader)
+        and getattr(type(model), "finalize_collective_load", None) is not None
+        and mapping.world_size > 1
+        and isinstance(checkpoint_loader.weight_loader, HfWeightLoader)
+    ):
+        return {"_allow_prefetch": False}
+    return {}
+
+
 def _load_gms_writer_weights(
     gms_backend: "GMSBackend",
     model: "DecoderModelForCausalLM",
@@ -224,6 +242,7 @@ def _load_gms_writer_weights(
             "mapping": mapping,
             "model": model,
             "source_identity": source_identity,
+            **_writer_prefetch_kwargs(model, checkpoint_loader, mapping),
         }
         if checkpoint_loader.checkpoint_format == CheckpointFormat.MX:
             load_weights_kwargs.update(
@@ -304,6 +323,7 @@ def _load_gms_writer_draft_weights(
     draft_load_kwargs = {
         **model_hooks.draft_checkpoint_load_kwargs(model),
         **mx_loading.get_mx_draft_load_weights_kwargs(checkpoint_loader),
+        **_writer_prefetch_kwargs(model, checkpoint_loader, mapping),
     }
     with timing_metric(ModelLoaderMetricNames.DRAFT_CHECKPOINT_PREPARATION_SECONDS.value, metrics):
         draft_weights = checkpoint_loader.load_weights(

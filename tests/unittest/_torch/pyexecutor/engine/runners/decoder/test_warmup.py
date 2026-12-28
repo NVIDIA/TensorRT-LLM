@@ -782,6 +782,13 @@ def test_attention_warmup_covers_enabled_request_phases(
             ),
             [(3, True), (0, True)],
         ),
+        # A zero threshold cannot disable speculation, so replay needs only the static width.
+        (
+            MTPDecodingConfig(
+                max_draft_len=3, acceptance_rate_window_size=8, acceptance_rate_threshold=0.0
+            ),
+            [(3, True)],
+        ),
         # A drafter pads its drafts back to the static length...
         (NGramDecodingConfig(max_draft_len=3, draft_len_schedule={1: 3, 4: 1}), [(3, True)]),
         # ...and runs without speculation where its schedule gives zero,
@@ -810,6 +817,7 @@ def test_attention_warmup_covers_enabled_request_phases(
         "schedule-covers-batch",
         "mtp-max-concurrency",
         "acceptance",
+        "zero-acceptance-threshold",
         "drafter-schedule",
         "drafter-schedule-zero",
         "drafter-schedule-below-smallest",
@@ -1285,6 +1293,45 @@ def test_mamba_warmup_without_extra_shapes(
     assert [c.args[1:] for c in create.call_args_list] == [(min(budget, 4096), 0)] * 2
     assert [c.kwargs["chunk_alignment"] for c in create.call_args_list] == [alignment] * 2
     assert [c.kwargs["chunk_aligned"] for c in create.call_args_list] == [False, True]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "limit,budget,peer_fits,warmed,expected_states",
+    [
+        pytest.param(16384, 32768, True, None, [], id="configured-limit"),
+        pytest.param(32768, 16384, True, None, [], id="local-capacity"),
+        pytest.param(32768, 32768, False, None, [], id="peer-capacity"),
+        pytest.param(16385, 16385, True, None, [False, True], id="first-fallback-shape"),
+        pytest.param(32768, 32768, True, 32768, [True], id="fresh-already-warm"),
+    ],
+)
+def test_mamba_warmup_prefill_fallback(
+    limit: int, budget: int, peer_fits: bool, warmed: int | None, expected_states: list[bool]
+) -> None:
+    """Warm the fallback with carried state only when every rank can run it."""
+
+    class Model:
+        def mamba_prefill_fallback_tokens(self) -> int:
+            return 16385
+
+    engine, resources = _mamba_engine(world_size=2, budget=budget)
+    engine._config = replace(engine._config, max_num_tokens=limit, max_seq_len=65536)
+    engine.model = Model()
+    engine._completed_autotuner_warmup_num_tokens = warmed
+    create = engine._dummy_requests.create_warmup_request = Mock()
+    initial_states = []
+    engine._forward_warmup = lambda *a, **kw: initial_states.append(
+        warmup_module.Mamba2Metadata._warmup_force_initial_states
+    )
+    peer = iter([1, int(peer_fits)])
+    engine.dist.allgather = lambda flag: [flag, next(peer, flag)]
+    with _no_cuda_side_effects():
+        _run_mamba_warmup(engine, resources)
+    shapes = [(c.args[1], c.args[2], c.kwargs["least_requests"]) for c in create.call_args_list]
+    assert shapes == [(4096, 0, False)] * 2 + [(16385, 0, True)] * len(expected_states)
+    assert initial_states == [False, True, *expected_states]
+    assert not warmup_module.Mamba2Metadata._warmup_force_initial_states
 
 
 @pytest.mark.cpu_only

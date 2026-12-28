@@ -128,7 +128,8 @@ def _state_passing_fwd_kernel(
                     # has changed.
                     # - so we do not propagate the state from previous chunk
                     # - but rather we load that sequence's init state
-                    initstates_ptrs = initstates_ptr + seq_idx_chunk_end * stride_initstates_batch
+                    initstates_ptrs = initstates_ptr + seq_idx_chunk_end.to(
+                        tl.int64) * stride_initstates_batch
 
                     # - update state with seq_idx_new's init state
                     states = tl.load(initstates_ptrs,

@@ -15,6 +15,7 @@ from torch import nn
 
 from tensorrt_llm._errors import RuntimeInitError
 from tensorrt_llm._torch import memory as memory_mod
+from tensorrt_llm._torch.distributed.communicator import Distributed
 from tensorrt_llm._torch.locality_domain.policy import LocalityDomainPolicy
 from tensorrt_llm._torch.models.checkpoints import memory_init, model_hooks
 from tensorrt_llm._torch.models.checkpoints.gms import model_loading as gms_loading
@@ -260,6 +261,76 @@ def _tiny_profile_registry() -> PostTransformProfileRegistry:
 
 
 @pytest.mark.parametrize(
+    "collective,failure",
+    [
+        (False, None),
+        (True, None),
+        (True, "peer-construction"),
+        (True, "peer-identity"),
+        (True, "local-identity"),
+    ],
+    ids=["ordinary", "collective", "peer-construction", "peer-identity", "local-identity"],
+)
+def test_gms_load_agreement(
+    monkeypatch: pytest.MonkeyPatch, collective: bool, failure: str | None
+) -> None:
+    events = []
+    loader = _make_loader(monkeypatch, events=events)
+    config = loader._load_and_validate_config.return_value
+    reports = []
+
+    def resolve_target(*_args: object) -> SimpleNamespace:
+        loader._needs_load_agreement = collective
+        return config
+
+    def gather(report: str | None) -> list[str | None]:
+        events.append("agree")
+        reports.append(report)
+        if failure == "peer-construction" and len(reports) == 1:
+            return [report, "RuntimeError: construction failed"]
+        if failure == "peer-identity" and len(reports) == 2:
+            return [report, "ValueError: identity mismatch"]
+        return [report, None]
+
+    loader._load_and_validate_config.side_effect = resolve_target
+    monkeypatch.setattr(Distributed, "get", lambda _: SimpleNamespace(allgather=gather))
+    if collective:
+        model = memory_init.AutoModelForCausalLM.from_config.return_value
+        model.finalize_collective_load = lambda: events.append("finalize")
+    _install_gms_backend(monkeypatch, _build_gms_backend(is_rw=False, events=events))
+    checkpoint = MagicMock(checkpoint_format="HF")
+    read = ["setup_aliases", "materialize", "cache_derived_state"]
+
+    if failure == "peer-construction":
+        with pytest.raises(
+            RuntimeError, match="Rank 1 failed to load the model: RuntimeError: construction failed"
+        ):
+            loader.load("/ckpt", checkpoint)
+        gms_loading.load_gms_weights.assert_not_called()
+        assert events == ["agree"]
+    elif failure == "peer-identity":
+        with pytest.raises(
+            RuntimeError, match="Rank 1 failed to load the model: ValueError: identity mismatch"
+        ):
+            loader.load("/ckpt", checkpoint)
+        assert events == ["agree", *read, "agree"]
+        assert reports == [None, None]
+    elif failure == "local-identity":
+        monkeypatch.setattr(
+            gms_loading,
+            "check_gms_source_identity",
+            MagicMock(side_effect=ValueError("identity mismatch")),
+        )
+        with pytest.raises(ValueError, match="identity mismatch"):
+            loader.load("/ckpt", checkpoint)
+        assert events == ["agree", "setup_aliases", "agree"]
+        assert reports == [None, "ValueError: identity mismatch"]
+    else:
+        loader.load("/ckpt", checkpoint)
+        assert events == (["agree", *read, "agree", "finalize"] if collective else read)
+
+
+@pytest.mark.parametrize(
     "load_format, is_rw, expected_releases",
     [
         pytest.param(LoadFormat.AUTO, None, 2, id="auto"),
@@ -443,17 +514,41 @@ def test_gms_load_branch(monkeypatch, is_rw, expected_events):
 
 
 @pytest.mark.parametrize(
-    ("is_rw", "include_draft"),
-    [(True, False), (True, True), (False, False)],
-    ids=["writer", "writer-with-draft", "reader"],
+    ("is_rw", "include_draft", "collective", "world_size"),
+    [
+        pytest.param(True, False, False, 1, id="writer"),
+        pytest.param(True, True, False, 2, id="writer-with-draft"),
+        pytest.param(True, True, True, 2, id="collective-writer-with-draft"),
+        pytest.param(True, True, True, 1, id="single-rank-collective-writer"),
+        pytest.param(False, False, False, 1, id="reader"),
+    ],
 )
 def test_gms_checkpoint_policy_records_only_writer_disk_load(
-    monkeypatch: pytest.MonkeyPatch, is_rw: bool, include_draft: bool
+    monkeypatch: pytest.MonkeyPatch,
+    is_rw: bool,
+    include_draft: bool,
+    collective: bool,
+    world_size: int,
 ) -> None:
     """Preserve the writer's observed policy across a draft load; readers stay unknown."""
     events = []
     spec_config = _spec_config_needing_draft_weights() if include_draft else None
     loader = _make_loader(monkeypatch, events=events, spec_config=spec_config)
+    loader.mapping.world_size = world_size
+    if collective:
+        config = loader._load_and_validate_config.return_value
+
+        def resolve_target(*_args: object) -> SimpleNamespace:
+            loader._needs_load_agreement = True
+            return config
+
+        loader._load_and_validate_config.side_effect = resolve_target
+        monkeypatch.setattr(
+            _TinyModel, "finalize_collective_load", lambda self: None, raising=False
+        )
+        monkeypatch.setattr(
+            Distributed, "get", lambda _: SimpleNamespace(allgather=lambda msg: [msg] * world_size)
+        )
     backend = _build_gms_backend(is_rw=is_rw, events=events)
     _install_gms_backend(monkeypatch, backend)
     checkpoint_loader = model_loader_mod.construct_checkpoint_loader(
@@ -508,6 +603,11 @@ def test_gms_checkpoint_policy_records_only_writer_disk_load(
     assert loader.startup_metadata["checkpoint_io_policy"] == (expected if is_rw else None)
     paths = [call.args[0] for call in native_read.call_args_list]
     assert paths == (["/ckpt", "/draft"] if include_draft else ["/ckpt"] if is_rw else [])
+    for call in native_read.call_args_list:
+        if collective and world_size > 1:
+            assert call.kwargs["_allow_prefetch"] is False
+        else:
+            assert "_allow_prefetch" not in call.kwargs
     # The page-cache release gets exactly the directories read from disk.
     assert released_dirs == [paths]
     assert loader.metrics["checkpoint_page_cache_release_seconds"] == 2.5

@@ -47,7 +47,7 @@ The following is a table of supported models for the PyTorch backend:
 | `MllamaForConditionalGeneration`     | Llama 3.2                          | `meta-llama/Llama-3.2-11B-Vision`            |
 | `MuseSparkForConditionalGeneration` [^25] | Muse Spark Open                 | `meta-models/Muse-Spark-Open-816B-A42B-NVFP4`        |
 | `NemotronForCausalLM`                | Nemotron-3, Nemotron-4, Minitron   | `nvidia/Minitron-8B-Base`                    |
-| `NemotronHForCausalLM`               | Nemotron-3-Nano, Nemotron-3-Super, Nemotron-3-Ultra, Nemotron-3.5-Lightning | `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4`, `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4` |
+| `NemotronHForCausalLM` [^ultra-mv2]               | Nemotron-3-Nano, Nemotron-3-Super, Nemotron-3-Ultra, Nemotron-3.5-Lightning | `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4`, `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4` |
 | `NemotronH_Nano_Omni_Reasoning_V3`  | Nemotron-3-Nano-Omni               | `nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16` |
 | `NemotronH_Omni_Reasoning_V3` [^34] | Nemotron-3.5-Super-VL              | `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16`, `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4` |
 | `NemotronNASForCausalLM`             | NemotronNAS                        | `nvidia/Llama-3_3-Nemotron-Super-49B-v1`     |
@@ -115,7 +115,7 @@ statuses for the same architecture in the two matrices.
 | `KimiK31ForConditionalGeneration` [^28] | Yes               | Yes        | Yes                        | Yes                   | Yes             | DFlash, DSpark [^35]       | Yes           | Yes            | N/A                      | Yes                   | Yes [^29]       |
 | `ErgoForCausalLM` [^41]          | Yes               | Yes        | Yes                        | Untested              | Yes             | DSpark                     | Yes           | Yes            | Yes                      | Untested              | Untested        |
 | `MuseSparkForConditionalGeneration` [^25] | Yes               | Yes        | Untested                   | Yes                   | Yes             | DFlash                     | Yes           | Yes            | Yes                      | Untested              | Yes             |
-| `NemotronHForCausalLM`           | Yes               | Yes        | Yes                        | Yes                   | Yes             | MTP                        | Yes           | Yes            | N/A                      | Yes                   | Yes             |
+| `NemotronHForCausalLM` [^ultra-mv2]           | Yes               | Yes        | Yes                        | Yes                   | Yes             | MTP                        | Yes           | Yes            | N/A                      | Yes                   | Yes             |
 | `NemotronShortcutForCausalLM` [^37] | Yes            | Yes        | Yes                        | Yes                   | Yes             | MTP                        | Yes           | Yes [^19]      | N/A                      | Yes                   | Yes             |
 | `Gemma4ForConditionalGeneration` | Yes                | Yes        | Yes                        | No                    | Yes             | MTP                        | Yes           | No             | Yes                      | Yes                   | Yes             |
 | `Gemma4UnifiedForConditionalGeneration` | Yes                | Yes        | Yes                        | No                    | Yes             | No                         | Yes           | No             | Yes                      | Yes                   | Yes             |
@@ -124,6 +124,7 @@ statuses for the same architecture in the two matrices.
 | `MiniMaxM3SparseForConditionalGeneration` (MiniMax-M3.1-Flash) [^39] | Yes | Yes | Yes | Yes [^21] | Yes [^21] | DSpark [^21] | Yes [^39] | Yes [^27] | N/A | Untested | Untested |
 | `MistralLarge4ForCausalLM` [^32] | Yes               | Yes        | Yes                        | Yes [^33]             | Yes             | DSpark                     | Yes           | Yes            | N/A                      | Untested              | Yes             |
 
+[^ultra-mv2]: Nemotron-3-Ultra NVFP4 has two opt-in, text-only Modeling V2 targets for four GB200 GPUs with TP4 and EP4. Both support KV cache manager V2, fixed-width MTP and breakable prefill CUDA graphs. See the [attention DP configuration](../deployment-guide/deployment-guide-for-nemotron-3-on-trtllm.md) and the [TEP4 configuration](../deployment-guide/deployment-guide-for-nemotron-3-on-trtllm.md#ultra-with-tensor-parallel-attention-tep4).
 [^1]: Chunked Prefill for MLA can only be enabled on SM90/SM100/SM103/SM107/SM120.
 [^2]: KV cache reuse for MLA can only be enabled on SM90/SM100/SM103/SM107/SM120/SM121 and in BF16/FP8 KV cache dtype.
 [^3]: Qwen3-Next-80B-A3B exhibits relatively low accuracy on the SciCode-AA-v2 benchmark.

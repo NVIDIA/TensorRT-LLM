@@ -1,0 +1,108 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Dense NoPE attention arguments shared by Ultra's target and MTP head."""
+
+from tensorrt_llm._torch.attention.backends.fmha.phased import get_spec_decoding_position_offsets
+from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import QM_FP8_KV_CACHE
+
+ATTENTION_CONSTANTS = dict(
+    output_sf=None,
+    k=None,
+    v=None,
+    is_fused_qkv=True,
+    update_kv_cache=True,
+    predicted_tokens_per_seq=1,
+    attention_input_type=0,
+    is_mla_enable=False,
+    mask_type=1,
+    q_scaling=1.0,
+    # FP8 KV cache. The checkpoint's k/v scales are exactly 1.0 (asserted at load); both
+    # are passed as one fp32 [1] tensor of ones (`kv_unit_scale`) at the call sites.
+    quant_mode=QM_FP8_KV_CACHE,
+    attention_sinks=None,
+    # No positional encoding: in-kernel RoPE is disabled; the rope_* values below are
+    # inert placeholders.
+    position_embedding_type=0,
+    rotary_inv_freq=None,
+    rotary_cos_sin=None,
+    rope_dim=0,
+    rope_base=10000.0,
+    rope_scale_type=0,
+    rope_scale=1.0,
+    rope_short_m_scale=1.0,
+    rope_long_m_scale=1.0,
+    rope_max_positions=1024,
+    rope_original_max_positions=1024,
+    out_scale=None,
+    latent_cache=None,
+    q_pe=None,
+    q_lora_rank=None,
+    kv_lora_rank=None,
+    qk_nope_head_dim=None,
+    qk_rope_head_dim=None,
+    v_head_dim=None,
+    rope_append=None,
+    chunked_prefill_buffer_batch_size=1,
+    attention_chunk_size=None,
+    softmax_stats_tensor=None,
+    sparse_kv_indices=None,
+    sparse_kv_offsets=None,
+    sparse_attn_indices=None,
+    sparse_attn_offsets=None,
+    sparse_attn_indices_block_size=0,
+    mrope_rotary_cos_sin=None,
+    mrope_position_deltas=None,
+    helix_position_offsets=None,
+    helix_is_inactive_rank=None,
+    cross_kv=None,
+    relative_attention_bias=None,
+    relative_attention_max_distance=0,
+    kv_norm_weight=None,
+    kv_norm_eps=1e-6,
+    skip_correction_threshold=0.0,
+)
+
+
+def attention_step_args(md: TrtllmAttentionMetadata) -> dict:
+    """Project the prepared metadata onto thop_attention's explicit batch state."""
+    return dict(
+        sequence_length=md.kv_lens_cuda_runtime,
+        host_past_key_value_lengths=md.kv_lens_runtime,
+        host_total_kv_lens=md.host_total_kv_lens,
+        context_lengths=md.prompt_lens_cuda_runtime,
+        host_context_lengths=md.prompt_lens_cpu_runtime,
+        host_request_types=md.host_request_types_runtime,
+        kv_cache_block_offsets=md.kv_cache_block_offsets,
+        host_kv_cache_pool_pointers=md.host_kv_cache_pool_pointers,
+        host_kv_cache_pool_mapping=md.host_kv_cache_pool_mapping,
+        workspace=md.effective_workspace,
+        tokens_per_block=md.tokens_per_block,
+        max_num_requests=md.max_num_requests,
+        max_context_length=md.max_context_length,
+        max_seq_len=md.max_seq_len,
+        num_contexts=md.num_contexts,
+        num_ctx_tokens=md.num_ctx_tokens,
+        trtllm_gen_jit_warmup=md.trtllm_gen_jit_warmup,
+        use_paged_context_fmha=md.use_paged_context_fmha,
+        beam_width=md.effective_beam_width,
+        cache_indirection=md.cache_indirection,
+        block_ids_per_seq=md.block_ids_per_seq,
+        max_context_q_len_override=md.max_context_q_len_override,
+        is_cross=md.is_cross,
+        is_spec_decoding_enabled=md.is_spec_decoding_enabled,
+        use_spec_decoding=md.use_spec_decoding,
+        is_spec_dec_tree=md.is_spec_dec_tree,
+        spec_decoding_generation_lengths=md.spec_decoding_generation_lengths,
+        spec_decoding_position_offsets=get_spec_decoding_position_offsets(md),
+        spec_decoding_packed_mask=md.spec_decoding_packed_mask,
+        spec_decoding_bl_tree_mask_offset=md.spec_decoding_bl_tree_mask_offset,
+        spec_decoding_bl_tree_mask=md.spec_decoding_bl_tree_mask,
+        spec_decoding_target_max_draft_tokens=md.max_total_draft_tokens,
+        spec_bl_tree_first_sparse_mask_offset_kv=md.spec_bl_tree_first_sparse_mask_offset_kv,
+        num_sparse_topk=md.num_sparse_topk,
+        flash_mla_tile_scheduler_metadata=md.flash_mla_tile_scheduler_metadata,
+        flash_mla_num_splits=md.flash_mla_num_splits,
+        max_num_sequences=md.max_num_sequences,
+        force_prepare_spec_dec_tree_mask=md.force_prepare_spec_dec_tree_mask,
+    )
