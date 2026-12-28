@@ -37,7 +37,7 @@ def _rms_norm_ref(
 class RowRmsNorm(OpWrapper):
     """Apply BF16 RMSNorm to a 2-D tensor with up to two fused BF16 residual addends."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(
             why="single decode token with BF16 input and no addend",

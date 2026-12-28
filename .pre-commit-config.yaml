@@ -621,7 +621,6 @@ common-files: &common_files |
         tests/unittest/_torch/moe/features/test_moe_load_balancer.py |
         tests/unittest/_torch/moe/kernels/serial/test_moe.py |
         tests/unittest/_torch/moe/kernels/serial/test_moe_alltoall.py |
-        tests/unittest/_torch/moe/test_fused_moe.py |
         tests/unittest/_torch/moe/test_moe_routing.py |
         tests/unittest/_torch/multi_gpu/test_allreduce.py |
         tests/unittest/_torch/multi_gpu/test_alltoall.py |
@@ -1377,7 +1376,6 @@ legacy-files: &legacy_files |
         tests/unittest/_torch/moe/features/test_moe_load_balancer.py |
         tests/unittest/_torch/moe/kernels/serial/test_moe.py |
         tests/unittest/_torch/moe/kernels/serial/test_moe_alltoall.py |
-        tests/unittest/_torch/moe/test_fused_moe.py |
         tests/unittest/_torch/moe/test_moe_routing.py |
         tests/unittest/_torch/multi_gpu/test_allreduce.py |
         tests/unittest/_torch/multi_gpu/test_alltoall.py |
@@ -1693,6 +1691,11 @@ repos:
         entry: ./scripts/check_pinned_memory_usage.py
         language: script
         files: ^(tensorrt_llm|triton_backend)/.*\.py$
+    -   id: mpi pool usage policy
+        name: Disallow direct MPIPoolExecutor calls in unit tests
+        entry: ./scripts/check_mpi_pool_usage.py
+        language: script
+        files: ^tests/unittest/.*\.py$
     -   id: check-requirements
         name: Check the requirement files at the repository root
         entry: python scripts/check_requirements.py

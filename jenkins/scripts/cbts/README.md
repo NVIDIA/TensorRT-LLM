@@ -13,7 +13,7 @@ run, based on what the PR changed. New rules are added in Python only.
 | Tier | Where | Basis |
 |---|---|---|
 | **1. Rules** | `cbts/rules/` | Path patterns and diffs. Each rule claims the files it understands and narrows to the blocks they affect. |
-| **2. Coverage** | `cbts/coverage/selection/`, `cbts/coverage/tier.py` | Runs only on what Tier 1 left unclaimed (the *residual*), and only when every residual file is Python with test-attributed records in the touch DB, subject to AST checks for shared pytest state. Maps changed lines to qualnames and removes entries no changed function reaches. Declines to the full run otherwise. See `cbts/coverage/selection/SELECTION.md`. |
+| **2. Coverage** | `cbts/coverage/selection/`, `cbts/coverage/tier.py` | Maps residual Python changes to tests using the touch DB. Only files in the collection scope may contribute zero local cases when rows are absent. Coverage keeps package sanity and known hits. Global pytest hook changes require a full run. See `cbts/coverage/selection/SELECTION.md`. |
 
 The touch DB is produced by the post-merge collection under
 `cbts/coverage/collection/`; see `cbts/coverage/collection/COLLECTION.md`
@@ -27,6 +27,12 @@ residuals, and successful coverage decisions narrow the actual test run.
 If coverage is unavailable or cannot safely narrow the changes, CI keeps the
 command-selected stages. `/bot run --disable-cbts` still disables CBTS.
 
+Tier 2 automatically deduplicates GPU entries selected only by coverage.
+Each group keeps at least 50% of its entries, rounded up.
+The selector takes one entry per pytest function each round until it fills the quota. See
+[GPU deduplication](cbts/coverage/selection/SELECTION.md#gpu-deduplication-of-tier-2-hits)
+for the grouping and protection rules.
+
 ## Consumption layers
 
 CBTS narrows test cases only; Build always runs.
@@ -34,19 +40,20 @@ CBTS narrows test cases only; Build always runs.
 | Layer | Where | Action |
 |---|---|---|
 | **2. Stage** | `L0_Test.groovy::launchTestJobs` | Intersect the command-selected stages with `affected_stages`, including affected PerfSanity stages. Also keep eligible PackageSanityCheck stages if `sanity_required`. The coverage tier can retain eligible multi-GPU and auto-triggered stages. |
-| **2.5. Split-resize** | `L0_Test.groovy::launchTestJobs` (`cbtsResizeSplits`) | Keep only shards `1..k` per narrowed stage, where `k` (duration-sized to ~2h/shard) is `affected_stage_split_counts`. |
+| **2.5. Split-resize** | `L0_Test.groovy::launchTestJobs` (`cbtsResizeSplits`) | Keep only shards `1..k` per narrowed stage, where `k` (duration-sized to ~1h/shard) is `affected_stage_split_counts`. |
 | **3. Within-stage tests** | `L0_Test.groovy::renderTestDB` | Point trt-test-db at the narrowed `cbts_test_db/`. Each affected block's `tests:` is restricted to entries in the filter prefix subtree; unaffected blocks are dropped. |
 
 CBTS narrows the command-selected stage set. If it cannot make a selection, CI keeps that set.
 
 ## Rules
 
-Eleven rules, registered in `cbts/command/main.py::RULE_CLASSES`:
+Rules registered in `cbts/command/main.py::RULE_CLASSES`:
 
 | Rule | Scope | Files |
 |---|---|---|
 | `PythonFormattingRule` | `noop` | Python files whose patch is a verified pure reformat: identical complete ASTs (docstrings and type comments included) and unchanged comments |
 | `WaivesRule` | `waiveonly` | `tests/integration/test_lists/waives.txt` |
+| `VendorRule` | `noop` / `coverage` | Match lock and patch updates to managed sources. Use [whole-tree coverage](cbts/rules/README.md#vendorrule) when source edits alone cannot bound the update. |
 | `TestsDefRule` | `testdefonly` | `tests/**/*` (.py via AST; data files via dir walk-up) |
 | `TestListRule` | `testlistonly` | `tests/integration/test_lists/test-db/*.yml` |
 | `VisualGenRule` | `visualgenonly` | VG source, including `tensorrt_llm/serve/api/visual_gen/**`, the exact VG serve schema, and the native build files VG shares with Modeling V2 (`cpp/cmake/modules/modeling_v2.cmake`, `cpp/tensorrt_llm/modeling_v2/common/familyLibrary.version`); public VG/media changes also keep full CPU and shared serving tests, package sanity, and performance sanity; missing required validation forces fallback |
@@ -76,8 +83,9 @@ See `cbts/rules/README.md` for per-rule logic.
 | `noop` | Rule(s) claimed files without contributing tests. No implicit CPU tests. CBTS infrastructure changes explicitly select CPU scripts tests with `testsonly` scope. |
 | `null` (fallback) | A rule cannot decide, scopes don't combine, or there are unhandled files. Groovy defers to baseline filter chain. |
 
-Actionable rules explicitly select their CPU stages and test entries; the entry
-point does not append a generic CPU suite to their decisions.
+Coverage selection keeps all eligible `l0_cpu` stages with their original splits.
+Tier 1 rules select their own CPU tests. Tier 2 analyzes import effects and runtime changes together.
+An unbounded module or class effect requires the baseline pipeline, even with a separate runtime edit.
 
 `_combine_scopes` (`cbts/command/main.py`): rules with `scope="noop"` give way to any
 actionable rule that also fired. Identical actionable scopes pass through;
@@ -111,6 +119,7 @@ jenkins/scripts/cbts/                  outer vendor dir — put on PYTHONPATH fo
 │   │   ├── README.md      per-rule logic
 │   │   ├── base.py        Rule ABC + PRInputs + RuleResult
 │   │   ├── _helpers.py    diff iteration + lookup-into-block_filters + stages_by_yaml_stem
+│   │   ├── vendor.py
 │   │   ├── waives.py
 │   │   ├── tests_def.py
 │   │   ├── test_list.py
@@ -138,7 +147,7 @@ jenkins/scripts/cbts/                  outer vendor dir — put on PYTHONPATH fo
 │           ├── selection/
 │           │   ├── artifact.py `coverage selection artifact` — resolve and merge the x86/SBSA post-merge touch DBs
 │           │   ├── audit.py    `coverage selection audit` — report a touch DB's format, scale, untrusted rate and HEAD coverage gap
-│           │   └── explain.py  `coverage selection explain` — explain one commit's decision case by case (delegates to CoverageSelector)
+│           │   └── explain.py  `coverage selection explain` — show impact before GPU deduplication (see coverage_dedup for removals)
 │           └── collection/
 │               ├── pystart_report.py    `coverage collection pystart-report` — union leaf coverage DBs into the touch DB / report
 │               └── compact_touch_db.py  `coverage collection compact-touch-db` — one-shot compact-schema sizing spike (dev only)
@@ -240,18 +249,14 @@ The `ci: full pre-merge approved` label authorizes multi-GPU dispatch; it does
 not itself add stages to the scope. Dispatch also requires eligible multi-GPU
 work and the normal single-GPU prerequisite checks.
 
-Tier 2 only narrows single-GPU coverage. Its `enable_multi_gpu=true` means
-“retain baseline multi-GPU work”, not that coverage proved a multi-GPU impact.
-Coverage decisions retain all multi-GPU stages already in the command scope,
-including Post-Merge PerfSanity stages selected by `--post-merge` or an explicit
-stage flag. These run the original case lists without coverage narrowing.
-Post-Merge multi-GPU stages are intentionally not excluded by the retention
-clause. Auto-trigger retention in coverage mode also remains within the command
-scope. Null decisions use the full command-selected baseline.
+Tier 2 can narrow single-node, single-GPU and multi-GPU stages.
+The normal scheduling gates still apply. CBTS keeps multi-node blocks and
+blocks that serve an uninstrumented stage. If selection fails, the command
+uses its baseline stage set.
 
 ## How it's invoked (CI)
 
-`getCbtsResult` calls `cbts.command main` twice on the L0_MergeRequest agent
+`getCbtsResult` calls `cbts.command main` on the L0_MergeRequest agent
 (via `PYTHONPATH=jenkins/scripts/cbts python3 -m cbts.command main ...`):
 
 1. `main --list-needed-diffs` → file patterns whose diffs Groovy must fetch
@@ -260,6 +265,15 @@ scope. Null decisions use the full command-selected baseline.
    narrowed, writes `${LLM_ROOT}/cbts_test_db/` with the affected YAMLs and
    only their affected blocks (kept entries preserve `TIMEOUT (n)`,
    `ISOLATION`, `-k`, `-m` verbatim).
+
+3. For eligible residual files, Jenkins repeats the selection with
+   `--coverage-db-meta` and the available `--coverage-db`. Tier 2 deduplicates
+   eligible GPU entries when it writes the test DB. Tier 1 selections stay
+   outside the groups and do not count toward the quota.
+
+The console and the dry-run summary show `coverage_dedup`. Its `groups` list
+identifies the representatives and the entries removed from the generated
+YAMLs. Jenkins sends only the summary in `reasons` to downstream jobs.
 
 INPUT_JSON:
 
@@ -329,12 +343,9 @@ Explicit stage selection instead preserves the original shard assignment and
 applies `--cbts-test-list` after splitting. This applies to both ordinary and
 sbatch execution.
 
-`cbtsResizeSplits` also renames each narrowed stage with a `-cbts` suffix so its
-narrowed result is never reused (whole-stage `REUSE_STAGE_LIST` or per-test
-`reusePassedTestResults`) by a non-CBTS full run on the same commit. A suffix (not
-a prefix) keeps the GPU type as the first `-` token, so positional stage-name
-parsers need no change; full sanity / PerfSanity stages keep their original names
-and reuse normally.
+`cbtsResizeSplits` adds `-cbts` to each narrowed stage name.
+The suffix separates whole-stage reuse for narrowed and full stages.
+`reusePassedTestResults` shares individual passing results across sibling shards, including their narrowed and full variants.
 
 ## Adding a new rule
 
@@ -398,13 +409,9 @@ CBTS defers to the existing filter chain when:
   but cannot decide; e.g. testdef blast-radius cap, testlist structural
   YAML edit)
 - Combined scope is `None` (incompatible mix)
-- Tier 2 declines: a residual edit reaches shared pytest state, a file is not Python, lacks test-attributed records in the
-  touch DB, has an unbounded import-executed change (class body, signature,
-  decorator, or unsupported module statement), has no usable patch, has
-  unparsable source, or has a closure change with no wider row set. A small AST
-  allowlist maps literal bindings, newly added builtin imports, and plain
-  declarations to consumers/callers after a repository reference check (see
-  `cbts/coverage/selection/SELECTION.md` §3-4).
+- Tier 2 declines unmapped non-Python files and uncovered paths outside collection.
+  Missing patches, invalid Python, and unreadable pytest dependencies can also stop selection.
+  Import effects require a bound or a sanity suite. See [selection gates](cbts/coverage/selection/SELECTION.md#3-the-decline-gates).
 - No touch DB artifact could be resolved — Tier 2 never runs
 - The Tier-2 residual cannot be applied without conflicts to the selected coverage DB (the
   freshest complete build on a PR head's first run, then pinned for that head)

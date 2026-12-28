@@ -17,7 +17,9 @@ Two questions decide what happens to a per-step copy, and two different owners a
   `device_copy.fill_tail`). A model declares a `CopyPlan` as `copy_plan` on the model:
   * `merge`: the sites whose copies are staged into the step's pack. The pack is issued as one upload and one scatter
     launch, at the latest when the graph replays.
-  * `flush_after`: barrier sites, whose staged copy must land before anything that runs next.
+  * `flush_after`: barrier sites, whose staged copy must land before anything that runs next. Shared code with an eager
+    reader calls `device_copy.barrier()` when `device_copy.merges_now()` holds for the sites it reads. `merges_now()` is
+    an eligibility hint, because a copy still runs eagerly when the pack cannot stage it.
   * `parallel_scatter`, `changed_span` and `final_flush=InGraph(...)`: how the pack is issued. `InGraph` makes the
     replayed graph's own prologue issue it.
 * **Whether the copy is needed at all** is decided by the buffer owner, because it depends on the values and on who

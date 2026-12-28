@@ -120,7 +120,7 @@ class GdpStateScatter(OpWrapper):
 class GdpChunkedPrefill(OpWrapper):
     """Chunked GDP prefill via cuDNN, updating ``pool`` in place."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(why="multi-sequence chunked GDP prefill", spec=dict(lengths=(64, 128), heads=8, m=3)),
     )

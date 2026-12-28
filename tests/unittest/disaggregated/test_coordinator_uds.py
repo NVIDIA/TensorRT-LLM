@@ -29,6 +29,7 @@ import threading
 import time
 from types import SimpleNamespace
 
+import msgpack
 import pytest
 
 from tensorrt_llm.commands import serve
@@ -43,7 +44,13 @@ class _StubCoordinatorService:
     cluster_storage = None
 
     def __init__(self, *args, **kwargs):
-        pass
+        self.allow_local_generation = kwargs["allow_local_generation"]
+
+    async def cluster_info(self):
+        info = {"is_ready": True}
+        if self.allow_local_generation:
+            info["local_generation_owner_pid"] = os.getpid()
+        return info
 
     async def start(self):
         pass
@@ -109,7 +116,13 @@ class _CoordinatorRun:
         monkeypatch.setenv(
             serve.DisaggWorkerEnvs.TLLM_DISAGG_COORDINATOR_PORT, str(self.coord_port)
         )
-        monkeypatch.setattr(disagg_coordinator, "DisaggCoordinatorService", _StubCoordinatorService)
+        self.allow_local_generation = None
+
+        def build_coordinator(*args, **kwargs):
+            self.allow_local_generation = kwargs["allow_local_generation"]
+            return _StubCoordinatorService(*args, **kwargs)
+
+        monkeypatch.setattr(disagg_coordinator, "DisaggCoordinatorService", build_coordinator)
         monkeypatch.setattr(serve, "_launch_disagg_fleet", self._launch_fleet)
         disagg_cfg = SimpleNamespace(
             hostname="127.0.0.1",
@@ -173,6 +186,7 @@ def test_coordinator_unix_socket_is_in_new_owner_only_directory(
     monkeypatch, short_temp_root, umask
 ):
     monkeypatch.delenv(serve.DisaggWorkerEnvs.TLLM_DISAGG_COORDINATOR_UDS, raising=False)
+    monkeypatch.delenv("TRTLLM_DISAGG_LOCAL_GENERATION", raising=False)
     run = _CoordinatorRun(monkeypatch)
     old_umask = os.umask(umask)
     try:
@@ -195,11 +209,40 @@ def test_coordinator_unix_socket_is_in_new_owner_only_directory(
     finally:
         os.umask(old_umask)
         run.stop()
+    assert run.allow_local_generation is False
     assert not os.path.exists(uds_dir)
+
+
+def test_local_generation_grant_requires_private_listener_and_opt_in(monkeypatch, short_temp_root):
+    monkeypatch.setenv(serve.DisaggWorkerEnvs.TLLM_DISAGG_COORDINATOR_UDS, "1")
+    monkeypatch.setenv("TRTLLM_DISAGG_LOCAL_GENERATION", "1")
+    run = _CoordinatorRun(monkeypatch)
+    run.start()
+    try:
+        run.wait_for(lambda: run.fleet_urls and _tcp_ready(run.coord_port))
+        assert run.allow_local_generation is True
+        path = run.fleet_urls[0].removeprefix("unix:")
+        run.wait_for(lambda: os.path.exists(path))
+
+        def unpack(response):
+            headers, body = response.split(b"\r\n\r\n", 1)
+            assert b" 200 " in headers.split(b"\r\n", 1)[0]
+            return msgpack.unpackb(body, raw=False)
+
+        route = "/cluster_info?local_generation=1"
+        assert unpack(_http_get_unix(path, route)) == {
+            "is_ready": True,
+            "local_generation_owner_pid": os.getpid(),
+        }
+        assert unpack(_http_get_tcp(run.coord_port, route)) == {"is_ready": True}
+        assert unpack(_http_get_unix(path, "/cluster_info")) == {"is_ready": True}
+    finally:
+        run.stop()
 
 
 def test_coordinator_tcp_transport_creates_no_socket_directory(monkeypatch):
     monkeypatch.setenv(serve.DisaggWorkerEnvs.TLLM_DISAGG_COORDINATOR_UDS, "0")
+    monkeypatch.setenv("TRTLLM_DISAGG_LOCAL_GENERATION", "1")
     run = _CoordinatorRun(monkeypatch)
     name_prefix = f"trtllm_disagg_coord_{run.public_port}"
 
@@ -216,6 +259,7 @@ def test_coordinator_tcp_transport_creates_no_socket_directory(monkeypatch):
     try:
         run.wait_for(lambda: run.fleet_urls and _tcp_ready(run.coord_port))
         assert run.fleet_urls == [f"http://127.0.0.1:{run.coord_port}"]
+        assert run.allow_local_generation is False
         assert socket_entries() == before
     finally:
         run.stop()
