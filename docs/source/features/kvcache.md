@@ -501,7 +501,7 @@ Four prototype options reduce the cost of disk I/O. The first three are off by d
 
 | Option | Effect |
 |---|---|
-| `disk_io_threads` | Runs disk reads and writes on this many worker threads instead of in a CUDA host callback, so several transfers proceed at once and a restore does not wait behind an eviction write. Reads are served first, then eviction writes, then background (write-through) writes; a write that has waited too long is served ahead of that order. Range 0-256. |
+| `disk_io_threads` | Sets the number of disk I/O workers (0–256). With 0 workers, the CUDA host callback runs the transfers. Workers prefer reads, then eviction writes, then background writes. Older writes can move ahead of reads. A restore can wait if all workers are busy. |
 | `disk_keep_copy_after_restore` | When a block is restored from disk, its disk copy is kept. If the block is evicted to disk again, it takes that copy back instead of being written again. |
 | `disk_write_through` | When a block is evicted from GPU to host memory, it is also copied to disk in the background, so its later host-to-disk eviction writes nothing. These copies use free disk space only: on a full disk the copy is skipped and the block is written when it is evicted, as without this option. If the block is evicted to disk while its copy is still being written, the eviction takes the copy and waits for that write, which then runs ahead of other background writes, instead of writing the block again. Requires `disk_io_threads` > 0 and a host tier (`host_cache_size` > 0); without a host tier it is turned off with a warning. |
 | `disk_protected_copy_fraction` | Share of the disk tier, 0.0-1.0 (default 1.0), that the copies kept by the two options above may hold ahead of blocks whose only copy is on disk. See below. |
@@ -544,6 +544,15 @@ kv_cache_config:
   disk_keep_copy_after_restore: true
   disk_write_through: true
 ```
+
+To keep workers available for restores, set `TLLM_KV_DISK_IO_MAX_WRITE_THREADS` before the pool starts.
+In the example above, set it to `8` to let at most eight of the 16 workers write at once.
+Evictions and background write-through copies share this limit, including copies promoted to required writes.
+The variable has no effect without an asynchronous pool. It does not limit disk bandwidth or guarantee read latency.
+
+Use an unsigned decimal integer that fits in `size_t`. An unset, empty or zero value lets every worker write.
+Invalid values log a warning and use the same default. A limit at or above the actual worker count leaves no
+workers reserved for reads. Restart the process to change the limit.
 
 KV cache compression can reduce the storage and transfer cost of offloaded
 Pages, or reduce the amount of KV retained by an algorithm. Compression is

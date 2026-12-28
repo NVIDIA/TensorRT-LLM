@@ -16,6 +16,7 @@
  */
 
 #include "kv_cache_manager_v2/utils/copyUtils.h"
+#include "kv_cache_manager_v2/utils/diskIoScheduler.h"
 #include "tensorrt_llm/common/logger.h"
 
 #include <algorithm>
@@ -25,6 +26,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <exception>
@@ -229,12 +231,6 @@ constexpr ssize_t kDiskIoChunkBytes = ssize_t{4} << 20;
 // second of NVMe write bandwidth.
 constexpr size_t kMaxBackgroundDiskWriteBytes = size_t{1} << 30;
 
-// Pieces are served reads first, then required writes, then background writes. A piece that has waited longer than
-// its limit is served ahead of that order (at most every other piece while reads wait), so a steady stream of reads
-// cannot starve writes. Required writes free host slots that restores may be waiting for, so they age sooner.
-constexpr auto kRequiredWriteMaxWait = std::chrono::milliseconds(10);
-constexpr auto kBackgroundWriteMaxWait = std::chrono::milliseconds(100);
-
 std::atomic<size_t> gAsyncDiskIoThreads{0};
 std::atomic<size_t> gBackgroundDiskWriteBytes{0};
 // Non-null while a BackgroundDiskWriteScope is alive on this thread: host-to-disk copies are background writes and are
@@ -395,8 +391,10 @@ class DiskIoPool
 {
 public:
     //! Returns how many of \p numThreads workers started.
-    size_t start(size_t numThreads) noexcept
+    size_t start(size_t numThreads, size_t maxWriters) noexcept
     {
+        // Only a start with no workers can retry. Set the limit before any worker sees the queues.
+        mScheduler = detail::DiskIoScheduler(maxWriters);
         size_t started = 0;
         try
         {
@@ -512,44 +510,6 @@ private:
         std::chrono::steady_clock::time_point queued;
     };
 
-    // Testing only: a background piece may start once it has been queued for mBackgroundDelay.
-    [[nodiscard]] bool backgroundReady(std::chrono::steady_clock::time_point now) const noexcept
-    {
-        return !mBackground.empty() && now - mBackground.front().queued >= mBackgroundDelay;
-    }
-
-    [[nodiscard]] bool hasWork(std::chrono::steady_clock::time_point now) const noexcept
-    {
-        return !mReads.empty() || !mWrites.empty() || backgroundReady(now);
-    }
-
-    // Called with mMutex held and hasWork(now).
-    std::deque<Piece>& nextQueue(std::chrono::steady_clock::time_point now)
-    {
-        bool const readsWaiting = !mReads.empty();
-        if (!readsWaiting || !mServedAgedPiece)
-        {
-            auto const overdue = [now](std::deque<Piece> const& queue, auto maxWait)
-            { return !queue.empty() && now - queue.front().queued >= maxWait; };
-            if (overdue(mWrites, kRequiredWriteMaxWait))
-            {
-                mServedAgedPiece = readsWaiting;
-                return mWrites;
-            }
-            if (backgroundReady(now) && overdue(mBackground, kBackgroundWriteMaxWait))
-            {
-                mServedAgedPiece = readsWaiting;
-                return mBackground;
-            }
-        }
-        mServedAgedPiece = false;
-        if (readsWaiting)
-        {
-            return mReads;
-        }
-        return !mWrites.empty() || !backgroundReady(now) ? mWrites : mBackground;
-    }
-
     void run()
     {
         for (;;)
@@ -557,23 +517,26 @@ private:
             Piece piece;
             {
                 std::unique_lock<std::mutex> lock(mMutex);
-                auto now = std::chrono::steady_clock::now();
-                while (!hasWork(now))
+                for (;;)
                 {
-                    if (mBackground.empty())
+                    auto* queue = mScheduler.nextQueue(
+                        mReads, mWrites, mBackground, std::chrono::steady_clock::now(), mBackgroundDelay);
+                    if (queue != nullptr)
                     {
-                        mCv.wait(lock);
+                        piece = std::move(queue->front());
+                        queue->pop_front();
+                        break;
+                    }
+                    // At the writer limit only a completion can free a slot, even if the delay has expired.
+                    if (mScheduler.canStartWrite() && !mBackground.empty())
+                    {
+                        mCv.wait_until(lock, mBackground.front().queued + mBackgroundDelay);
                     }
                     else
                     {
-                        // Only with a testing delay: wake when the oldest background piece may start.
-                        mCv.wait_until(lock, mBackground.front().queued + mBackgroundDelay);
+                        mCv.wait(lock);
                     }
-                    now = std::chrono::steady_clock::now();
                 }
-                auto& queue = nextQueue(now);
-                piece = std::move(queue.front());
-                queue.pop_front();
             }
             DiskTransfer& transfer = *piece.transfer;
             // Once a piece has failed, the transfer has failed: skip the syscalls of its remaining pieces.
@@ -588,6 +551,10 @@ private:
             }
             {
                 std::lock_guard<std::mutex> lock(mMutex);
+                if (mScheduler.complete(transfer.isRead) && (!mWrites.empty() || !mBackground.empty()))
+                {
+                    mCv.notify_one();
+                }
                 if (--mInFlight == 0)
                 {
                     mIdleCv.notify_all();
@@ -600,7 +567,7 @@ private:
     std::condition_variable mCv;
     std::condition_variable mIdleCv;
     size_t mInFlight = 0;                                    // pieces queued or running
-    bool mServedAgedPiece = false;                           // the last piece jumped the queue while reads were waiting
+    detail::DiskIoScheduler mScheduler;
     std::chrono::steady_clock::duration mBackgroundDelay{0}; // testing only: delayBackgroundDiskWritesForTesting
     std::deque<Piece> mReads;                                // restores: on the critical path
     std::deque<Piece> mWrites;                               // required evictions to disk
@@ -850,14 +817,23 @@ void configureAsyncDiskIo(size_t numThreads) noexcept
         }
         gDiskIoPool.store(pool, std::memory_order_release);
     }
-    size_t const started = pool->start(numThreads);
+    auto const limit = detail::parseDiskWriterLimit(std::getenv("TLLM_KV_DISK_IO_MAX_WRITE_THREADS"), numThreads);
+    if (!limit)
+    {
+        TLLM_LOG_WARNING(
+            "[kvCacheManagerV2Utils] TLLM_KV_DISK_IO_MAX_WRITE_THREADS must be an unsigned decimal "
+            "integer in the size_t range. Using unlimited writers.");
+    }
+    size_t const maxWriters = limit.value_or(0);
+    size_t const started = pool->start(numThreads, maxWriters);
     if (started == 0)
     {
         TLLM_LOG_WARNING("[kvCacheManagerV2Utils] no disk I/O thread started; using synchronous disk I/O");
         return;
     }
     gAsyncDiskIoThreads.store(started, std::memory_order_release);
-    TLLM_LOG_INFO("[kvCacheManagerV2Utils] async disk I/O: threads=%zu", started);
+    TLLM_LOG_INFO("[kvCacheManagerV2Utils] async disk I/O: threads=%zu, max writers=%zu", started,
+        maxWriters == 0 ? started : std::min(maxWriters, started));
 }
 
 CUresult copyDiskToDisk(std::vector<Task<DiskAddress, DiskAddress>> tasks, ssize_t numBytes, CUstream stream) noexcept
