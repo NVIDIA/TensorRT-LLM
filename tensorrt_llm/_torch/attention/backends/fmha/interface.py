@@ -37,6 +37,22 @@ class FmhaPhase(str, Enum):
     GENERATION = "generation"
 
 
+class FmhaCompileCost(str, Enum):
+    """Startup/JIT compilation cost tier for an FMHA library."""
+
+    PREBUILT = "prebuilt"
+    FAST_JIT = "fast_jit"
+    SLOW_JIT = "slow_jit"
+
+    @property
+    def rank(self) -> int:
+        if self is FmhaCompileCost.PREBUILT:
+            return 0
+        if self is FmhaCompileCost.FAST_JIT:
+            return 1
+        return 2
+
+
 class Fmha(ABC):
     """Common runtime contract for TRT-LLM attention FMHA libraries."""
 
@@ -55,6 +71,7 @@ class Fmha(ABC):
     # Field of the iteration-stats record that carries ``step_stats`` (None: the library keeps no
     # per-step counters).
     step_stats_field: ClassVar[Optional[str]] = None
+    compile_cost: ClassVar[FmhaCompileCost] = FmhaCompileCost.PREBUILT
 
     def __init__(self, attn: "TrtllmAttention"):
         self._attn_ref: weakref.ReferenceType["TrtllmAttention"] = weakref.ref(attn)
@@ -194,6 +211,23 @@ class Fmha(ABC):
             logger.debug(f"{type(self).__name__} does not support SageAttention V smoothing.")
             return False
         return self._is_supported(q, k, v, metadata, forward_args, phase=phase)
+
+    @final
+    def can_support(
+        self,
+        q: torch.Tensor,
+        k: Optional[torch.Tensor],
+        v: Optional[torch.Tensor],
+        metadata: "TrtllmAttentionMetadata",
+        forward_args: AttentionForwardArgs,
+        *,
+        phase: Optional[FmhaPhase] = None,
+    ) -> bool:
+        """Return whether this library can functionally serve the request, ignoring perf gates."""
+        from .selection import bypass_fmha_perf_gates
+
+        with bypass_fmha_perf_gates(True):
+            return self.is_supported(q, k, v, metadata, forward_args, phase=phase)
 
     def _is_supported(
         self,

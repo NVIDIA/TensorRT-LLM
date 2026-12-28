@@ -38,9 +38,18 @@ from tensorrt_llm.logger import logger
 
 from . import registry
 from .combined import CombinedFmha, generation_rows_uniform
+from .global_selector import FMHA_GLOBAL_KV_LEN_BUCKETS, GlobalFmhaSelector
 from .interface import Fmha, FmhaPhase
 from .phased import PhasedFmha
 from .registry import get_enabled_fmha_lib_classes
+from .selection import (
+    FmhaSelectionContext,
+    FmhaSelectionPolicy,
+    FmhaSelectionTrace,
+    FmhaSelector,
+    _extract_max_kv_len,
+    fmha_lib_name,
+)
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import (
@@ -187,6 +196,8 @@ class _FmhaCacheKey(NamedTuple):
     # Per-step choice of each generation library paired with a whole-batch context library
     # (PhasedFmha.serves_mixed_generation_rows) for a batch with both phases.
     mixed_generation_rows: tuple
+    # Quantized KV-length bucket; 0 unless the active selector uses KV-length rules or global selection.
+    kv_len_bucket: int = 0
 
 
 _FmhaCacheInputs = dict[str, str]
@@ -210,9 +221,13 @@ def _normalize_fmha_cache_grid_value(value: int, grid: tuple[int, ...]) -> int:
 
 
 def _is_fmha_cache_enabled() -> bool:
-    # Selection policy may differ while tuning (currently for CuTe DSL MLA).
-    # Keep all temporary selections out of the serving cache so future FMHAs
-    # inherit the same cache boundary.
+    # Selection policy may differ while tuning (currently for CuTe DSL MLA) or
+    # during benchmark perf-gate bypass sweeps. Keep all temporary selections
+    # out of the serving cache so future FMHAs inherit the same cache boundary.
+    from .selection import is_fmha_perf_gate_bypassed
+
+    if is_fmha_perf_gate_bypassed():
+        return False
     autotuner = AutoTuner._instance
     return autotuner is None or not autotuner.is_tuning_mode
 
@@ -383,25 +398,46 @@ class FmhaManager:
         attn: TrtllmAttention,
         fmha_libs: Sequence[str | type[Fmha]] | None = None,
         use_fmha_libs_env: bool = True,
+        fmha_selector: FmhaSelector | None = None,
     ) -> None:
         """Resolve and construct the available libraries for one layer.
 
         Args:
             attn: The owning attention layer.
             fmha_libs: Ordered base FMHA names or classes. None selects the
-                defaults, and [] selects an empty base list. The layer's
-                legacy prepends are tried first.
+                policy's ``fmha_libs`` when provided, or the defaults. ``[]``
+                selects an empty base list. The layer's legacy prepends are
+                tried first.
             use_fmha_libs_env: Apply TLLM_FMHA_LIBS to the base candidates.
                 Initialized classes are also registered for shared metadata.
+            fmha_selector: Optional kernel selection policy or custom selector
+                that reorders/filters resolved candidates per request context.
         """
         self._cache: dict[_FmhaCacheKey, Fmha] = {}
         self._cache_inputs: dict[_FmhaCacheKey, _FmhaCacheInputs] = {}
         # Environment configuration is fixed for the manager lifetime so
         # normal forwarding never pays for an environment lookup.
         self._cache_sanity_check_enabled = _is_fmha_cache_sanity_check_enabled()
+        if fmha_selector is None:
+            fmha_selector = GlobalFmhaSelector.from_env()
+        elif isinstance(fmha_selector, FmhaSelectionPolicy):
+            env_global = GlobalFmhaSelector.from_env(prior_policy=fmha_selector)
+            if env_global is not None:
+                fmha_selector = env_global
+        self._selector: FmhaSelector | None = fmha_selector
+        (
+            self._batch_size_grid,
+            self._seq_len_q_grid,
+            self._kv_len_grid,
+            self._keys_kv_len,
+        ) = self._build_cache_grids(self._selector)
+        base_fmha_libs = fmha_libs
+        selector_fmha_libs = getattr(self._selector, "fmha_libs", None)
+        if base_fmha_libs is None and selector_fmha_libs is not None:
+            base_fmha_libs = selector_fmha_libs
         self.fmha_libs: list[Fmha] = []
         candidates = get_enabled_fmha_lib_classes(
-            fmha_libs,
+            base_fmha_libs,
             use_fmha_libs_env=use_fmha_libs_env,
             prepended_fmha_lib_classes=getattr(attn, "prepended_fmha_lib_classes", ()),
         )
@@ -420,6 +456,76 @@ class FmhaManager:
             getattr(fmha, "requires_uniform_generation_rows", False) for fmha in self.fmha_libs
         )
         registry.INITIALIZED_FMHA_LIBS.update(available)
+
+    @staticmethod
+    def _build_cache_grids(
+        selector: FmhaSelector | None,
+    ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...], bool]:
+        """Merge selector size boundaries into the selection-cache ceiling grids."""
+        if selector is None:
+            return _FMHA_CACHE_BATCH_SIZE_GRID, _FMHA_CACHE_SEQ_LEN_Q_GRID, (), False
+        batch_fn = getattr(selector, "batch_size_boundaries", None)
+        seq_fn = getattr(selector, "seq_len_q_boundaries", None)
+        kv_fn = getattr(selector, "kv_len_boundaries", None)
+        extra_batch = tuple(batch_fn()) if callable(batch_fn) else ()
+        extra_seq = tuple(seq_fn()) if callable(seq_fn) else ()
+        extra_kv = tuple(kv_fn()) if callable(kv_fn) else ()
+        batch_grid = (
+            tuple(sorted(set(_FMHA_CACHE_BATCH_SIZE_GRID) | set(extra_batch)))
+            if extra_batch
+            else _FMHA_CACHE_BATCH_SIZE_GRID
+        )
+        seq_grid = (
+            tuple(sorted(set(_FMHA_CACHE_SEQ_LEN_Q_GRID) | set(extra_seq)))
+            if extra_seq
+            else _FMHA_CACHE_SEQ_LEN_Q_GRID
+        )
+        uses_kv = bool(getattr(selector, "uses_kv_len_bucketing", False)) or bool(extra_kv)
+        kv_grid = tuple(sorted(set(FMHA_GLOBAL_KV_LEN_BUCKETS) | set(extra_kv))) if uses_kv else ()
+        return batch_grid, seq_grid, kv_grid, uses_kv
+
+    @property
+    def selector(self) -> FmhaSelector | None:
+        """Active FMHA kernel selector for this layer, or None for fixed order."""
+        return self._selector
+
+    def set_selector(self, selector: FmhaSelector | None) -> None:
+        """Replace the active selector, refresh cache grids, and clear cached selections."""
+        self._selector = selector
+        (
+            self._batch_size_grid,
+            self._seq_len_q_grid,
+            self._kv_len_grid,
+            self._keys_kv_len,
+        ) = self._build_cache_grids(selector)
+        self._cache.clear()
+        self._cache_inputs.clear()
+
+    def _is_global_selector(self) -> bool:
+        return callable(getattr(self._selector, "select_best", None))
+
+    def _bypass_perf_gate_libs(self, context: FmhaSelectionContext) -> frozenset[str]:
+        if self._selector is None:
+            return frozenset()
+        fn = getattr(self._selector, "bypass_perf_gate_libs", None)
+        return fn(context) if callable(fn) else frozenset()
+
+    @staticmethod
+    def _supports_candidate(
+        fmha: Fmha,
+        q: torch.Tensor,
+        k: torch.Tensor | None,
+        v: torch.Tensor | None,
+        metadata: TrtllmAttentionMetadata,
+        forward_args: AttentionForwardArgs,
+        *,
+        phase: FmhaPhase | None = None,
+        bypass_libs: frozenset[str] = frozenset(),
+    ) -> bool:
+        check_phase = phase if isinstance(fmha, PhasedFmha) else None
+        if bypass_libs and fmha_lib_name(fmha) in bypass_libs:
+            return fmha.can_support(q, k, v, metadata, forward_args, phase=check_phase)
+        return fmha.is_supported(q, k, v, metadata, forward_args, phase=check_phase)
 
     def _announce(self, fmha: Fmha, cache_key: _FmhaCacheKey) -> None:
         # One line per library per layer is enough to tell which kernel
@@ -482,10 +588,10 @@ class FmhaManager:
         )
 
         context_batch_size = _normalize_fmha_cache_grid_value(
-            metadata.num_contexts, _FMHA_CACHE_BATCH_SIZE_GRID
+            metadata.num_contexts, self._batch_size_grid
         )
         generation_batch_size = _normalize_fmha_cache_grid_value(
-            metadata.num_generations, _FMHA_CACHE_BATCH_SIZE_GRID
+            metadata.num_generations, self._batch_size_grid
         )
         generation_seq_len_q = 0
         rows_uniform = True
@@ -497,11 +603,15 @@ class FmhaManager:
                 rows_uniform = generation_rows_uniform(q, metadata, generation_num_tokens)
             generation_seq_len_q = generation_num_tokens // metadata.num_generations
             generation_seq_len_q = _normalize_fmha_cache_grid_value(
-                generation_seq_len_q, _FMHA_CACHE_SEQ_LEN_Q_GRID
+                generation_seq_len_q, self._seq_len_q_grid
             )
 
         sparse_runtime_params = forward_args.sparse_runtime_params
         block_sparse_inputs = sparse_runtime_params.block_sparse_inputs
+        kv_len_bucket = 0
+        if self._keys_kv_len:
+            raw_kv_len = _extract_max_kv_len(metadata)
+            kv_len_bucket = _normalize_fmha_cache_grid_value(raw_kv_len, self._kv_len_grid)
         read_only_kv_inputs: _ReadOnlyKVCacheInputs | None = None
         if not forward_args.update_kv_cache:
             read_only_kv_inputs = _ReadOnlyKVCacheInputs(
@@ -548,7 +658,61 @@ class FmhaManager:
                 if self._get_paired_mixed_libs()
                 else ()
             ),
+            kv_len_bucket=kv_len_bucket,
         )
+
+    def _build_selection_context(
+        self,
+        attn: TrtllmAttention,
+        q: torch.Tensor,
+        metadata: TrtllmAttentionMetadata,
+        forward_args: AttentionForwardArgs,
+        *,
+        phase: FmhaPhase | None = None,
+        cache_key: _FmhaCacheKey | None = None,
+    ) -> FmhaSelectionContext:
+        key = (
+            cache_key if cache_key is not None else self._make_cache_key(q, metadata, forward_args)
+        )
+        max_kv_len = key.kv_len_bucket if self._keys_kv_len else None
+        return FmhaSelectionContext.from_request(
+            attn,
+            q,
+            metadata,
+            forward_args,
+            phase=phase,
+            context_batch_size=key.context_batch_size,
+            generation_batch_size=key.generation_batch_size,
+            generation_seq_len_q=key.generation_seq_len_q,
+            max_kv_len=max_kv_len,
+            generation_rows_uniform=key.generation_rows_uniform,
+            attention_mask_type=key.attention_mask_type.name,
+        )
+
+    def _rank_candidates(
+        self,
+        attn: TrtllmAttention,
+        q: torch.Tensor,
+        metadata: TrtllmAttentionMetadata,
+        forward_args: AttentionForwardArgs,
+        *,
+        phase: FmhaPhase | None = None,
+        cache_key: _FmhaCacheKey | None = None,
+    ) -> list[Fmha]:
+        if self._selector is None:
+            return self.fmha_libs
+        context = self._build_selection_context(
+            attn, q, metadata, forward_args, phase=phase, cache_key=cache_key
+        )
+        return list(self._selector.rank_candidates(context, self.fmha_libs))
+
+    def _matched_rule_ids(self, context: FmhaSelectionContext) -> tuple[str, ...]:
+        if self._selector is None:
+            return ()
+        match_fn = getattr(self._selector, "match_rules", None)
+        if not callable(match_fn):
+            return ()
+        return tuple(rule.id for rule in match_fn(context))
 
     def select(
         self,
@@ -567,7 +731,9 @@ class FmhaManager:
         fmha = self._cache.get(cache_key)
         if fmha is not None:
             if self._cache_sanity_check_enabled:
-                uncached_fmha = self._select_uncached(attn, q, k, v, metadata, forward_args)
+                uncached_fmha = self._select_uncached(
+                    attn, q, k, v, metadata, forward_args, cache_key=cache_key
+                )
                 if not _fmha_cache_values_match(fmha, uncached_fmha):
                     uncached_inputs = _snapshot_fmha_cache_inputs(q, k, v, metadata, forward_args)
                     input_diff = _format_fmha_cache_input_diff(
@@ -589,7 +755,7 @@ class FmhaManager:
                     )
             return fmha
 
-        fmha = self._select_uncached(attn, q, k, v, metadata, forward_args)
+        fmha = self._select_uncached(attn, q, k, v, metadata, forward_args, cache_key=cache_key)
         if fmha is None:
             return None
         self._cache[cache_key] = fmha
@@ -600,6 +766,198 @@ class FmhaManager:
             )
         return fmha
 
+    def select_for_phase(
+        self,
+        attn: TrtllmAttention,
+        q: torch.Tensor,
+        k: torch.Tensor | None,
+        v: torch.Tensor | None,
+        metadata: TrtllmAttentionMetadata,
+        forward_args: AttentionForwardArgs,
+        phase: FmhaPhase,
+    ) -> Fmha | None:
+        """Select the highest-priority supported FMHA library for a specific attention phase."""
+        if self._is_global_selector():
+            context = self._build_selection_context(attn, q, metadata, forward_args, phase=phase)
+            return self._selector.select_best(  # type: ignore[union-attr]
+                context, self.fmha_libs, q, k, v, metadata, forward_args, phase=phase
+            ).selected
+        context = self._build_selection_context(attn, q, metadata, forward_args, phase=phase)
+        bypass_libs = self._bypass_perf_gate_libs(context)
+        candidates = (
+            list(self._selector.rank_candidates(context, self.fmha_libs))
+            if self._selector is not None
+            else self.fmha_libs
+        )
+        for fmha in candidates:
+            if self._supports_candidate(
+                fmha, q, k, v, metadata, forward_args, phase=phase, bypass_libs=bypass_libs
+            ):
+                return fmha
+        return None
+
+    def explain_selection(
+        self,
+        attn: TrtllmAttention,
+        q: torch.Tensor,
+        k: torch.Tensor | None,
+        v: torch.Tensor | None,
+        metadata: TrtllmAttentionMetadata,
+        forward_args: AttentionForwardArgs,
+    ) -> FmhaSelectionTrace:
+        """Run uncached selection and return a structured trace of rules and candidate checks."""
+        cache_key = self._make_cache_key(q, metadata, forward_args)
+
+        def _trace_phase(
+            phase: FmhaPhase | None,
+            declined: tuple[PhasedFmha, ...] = (),
+        ) -> tuple[Fmha | None, FmhaSelectionTrace]:
+            ctx = self._build_selection_context(
+                attn, q, metadata, forward_args, phase=phase, cache_key=cache_key
+            )
+            if self._is_global_selector():
+                decision = self._selector.select_best(  # type: ignore[union-attr]
+                    ctx,
+                    self.fmha_libs,
+                    q,
+                    k,
+                    v,
+                    metadata,
+                    forward_args,
+                    phase=phase,
+                    declined=declined,
+                )
+                feasible_set = set(decision.feasible_names)
+                rejected = tuple(
+                    (fmha_lib_name(lib), "unsupported")
+                    for lib in self.fmha_libs
+                    if fmha_lib_name(lib) not in feasible_set
+                )
+                trace = FmhaSelectionTrace(
+                    context=ctx,
+                    matched_rule_ids=decision.matched_rule_ids,
+                    candidate_order=decision.feasible_names,
+                    rejected=rejected,
+                    selected=(
+                        fmha_lib_name(decision.selected) if decision.selected is not None else None
+                    ),
+                    selection_tier=decision.tier,
+                    scores_us=dict(decision.scores_us),
+                )
+                return decision.selected, trace
+            matched_ids = self._matched_rule_ids(ctx)
+            bypass_libs = self._bypass_perf_gate_libs(ctx)
+            candidates = (
+                list(self._selector.rank_candidates(ctx, self.fmha_libs))
+                if self._selector is not None
+                else list(self.fmha_libs)
+            )
+            rejected: list[tuple[str, str]] = []
+            selected_fmha: Fmha | None = None
+            declined_fallback: Fmha | None = None
+            for fmha in candidates:
+                name = fmha_lib_name(fmha)
+                if phase is not None and isinstance(fmha, PhasedFmha):
+                    supported = self._supports_candidate(
+                        fmha, q, k, v, metadata, forward_args, phase=phase, bypass_libs=bypass_libs
+                    )
+                else:
+                    supported = self._supports_candidate(
+                        fmha, q, k, v, metadata, forward_args, phase=None, bypass_libs=bypass_libs
+                    )
+                    if not supported and phase is not None and isinstance(fmha, PhasedFmha):
+                        supported = self._supports_candidate(
+                            fmha,
+                            q,
+                            k,
+                            v,
+                            metadata,
+                            forward_args,
+                            phase=phase,
+                            bypass_libs=bypass_libs,
+                        )
+                if not supported:
+                    rejected.append((name, "unsupported"))
+                    continue
+                if fmha in declined:
+                    rejected.append((name, "declined_mixed_generation_rows"))
+                    if declined_fallback is None:
+                        declined_fallback = fmha
+                    continue
+                selected_fmha = fmha
+                break
+            if selected_fmha is None and declined_fallback is not None:
+                selected_fmha = declined_fallback
+            trace = FmhaSelectionTrace(
+                context=ctx,
+                matched_rule_ids=matched_ids,
+                candidate_order=tuple(fmha_lib_name(lib) for lib in candidates),
+                rejected=tuple(rejected),
+                selected=fmha_lib_name(selected_fmha) if selected_fmha is not None else None,
+            )
+            return selected_fmha, trace
+
+        if attn.is_mla_enable:
+            if forward_args.attention_input_type == AttentionInputType.context_only:
+                phase = FmhaPhase.CONTEXT
+            elif forward_args.attention_input_type == AttentionInputType.generation_only:
+                phase = FmhaPhase.GENERATION
+            else:
+                ctx = self._build_selection_context(
+                    attn, q, metadata, forward_args, phase=None, cache_key=cache_key
+                )
+                return FmhaSelectionTrace(
+                    context=ctx,
+                    matched_rule_ids=(),
+                    candidate_order=(),
+                    rejected=(),
+                    selected=None,
+                )
+            _, trace = _trace_phase(phase)
+            return trace
+
+        has_context = metadata.num_contexts > 0
+        has_generation = metadata.num_generations > 0
+        if has_context and not has_generation:
+            _, trace = _trace_phase(FmhaPhase.CONTEXT)
+            return trace
+        if has_generation and not has_context:
+            _, trace = _trace_phase(FmhaPhase.GENERATION)
+            return trace
+
+        declined = tuple(
+            fmha
+            for fmha, serves in self._mixed_generation_choices(metadata, forward_args)
+            if not serves
+        )
+        whole_ctx = self._build_selection_context(
+            attn, q, metadata, forward_args, phase=None, cache_key=cache_key
+        )
+        _, ctx_trace = _trace_phase(FmhaPhase.CONTEXT)
+        _, gen_trace = _trace_phase(FmhaPhase.GENERATION, declined=declined)
+        actual = self._select_non_mla(
+            attn, q, k, v, metadata, forward_args, declined, cache_key=cache_key
+        )
+        selected_desc = (
+            _describe_fmha_cache_value(actual)
+            if isinstance(actual, CombinedFmha)
+            else (fmha_lib_name(actual) if actual is not None else None)
+        )
+        whole_candidates = self._rank_candidates(
+            attn, q, metadata, forward_args, phase=None, cache_key=cache_key
+        )
+        return FmhaSelectionTrace(
+            context=whole_ctx,
+            matched_rule_ids=self._matched_rule_ids(whole_ctx),
+            candidate_order=tuple(fmha_lib_name(lib) for lib in whole_candidates),
+            rejected=(),
+            selected=selected_desc,
+            phase_traces={
+                FmhaPhase.CONTEXT.value: ctx_trace,
+                FmhaPhase.GENERATION.value: gen_trace,
+            },
+        )
+
     def _select_uncached(
         self,
         attn: TrtllmAttention,
@@ -608,15 +966,19 @@ class FmhaManager:
         v: torch.Tensor | None,
         metadata: TrtllmAttentionMetadata,
         forward_args: AttentionForwardArgs,
+        *,
+        cache_key: _FmhaCacheKey | None = None,
     ) -> Fmha | None:
         if attn.is_mla_enable:
-            return self._select_mla(q, k, v, metadata, forward_args)
+            return self._select_mla(q, k, v, metadata, forward_args, attn=attn, cache_key=cache_key)
         declined = tuple(
             fmha
             for fmha, serves in self._mixed_generation_choices(metadata, forward_args)
             if not serves
         )
-        return self._select_non_mla(attn, q, k, v, metadata, forward_args, declined)
+        return self._select_non_mla(
+            attn, q, k, v, metadata, forward_args, declined, cache_key=cache_key
+        )
 
     def _get_paired_mixed_libs(self) -> tuple[PhasedFmha, ...]:
         if self._paired_mixed_libs_src is not self.fmha_libs:
@@ -647,18 +1009,311 @@ class FmhaManager:
         metadata: TrtllmAttentionMetadata,
         forward_args: AttentionForwardArgs,
         declined_generation: tuple[PhasedFmha, ...] = (),
+        *,
+        cache_key: _FmhaCacheKey | None = None,
     ) -> Fmha | None:
         has_context = metadata.num_contexts > 0
         has_generation = metadata.num_generations > 0
         if not has_context and not has_generation:
             return None
 
+        if self._selector is None:
+            return self._select_non_mla_ordered(
+                attn,
+                q,
+                k,
+                v,
+                metadata,
+                forward_args,
+                self.fmha_libs,
+                declined_generation,
+            )
+
+        if self._is_global_selector():
+            return self._select_non_mla_global(
+                attn,
+                q,
+                k,
+                v,
+                metadata,
+                forward_args,
+                declined_generation,
+                cache_key=cache_key,
+            )
+
+        if has_context and not has_generation:
+            ctx = self._build_selection_context(
+                attn, q, metadata, forward_args, phase=FmhaPhase.CONTEXT, cache_key=cache_key
+            )
+            candidates = list(self._selector.rank_candidates(ctx, self.fmha_libs))
+            return self._select_non_mla_ordered(
+                attn,
+                q,
+                k,
+                v,
+                metadata,
+                forward_args,
+                candidates,
+                declined_generation,
+                bypass_libs=self._bypass_perf_gate_libs(ctx),
+            )
+
+        if has_generation and not has_context:
+            ctx = self._build_selection_context(
+                attn, q, metadata, forward_args, phase=FmhaPhase.GENERATION, cache_key=cache_key
+            )
+            candidates = list(self._selector.rank_candidates(ctx, self.fmha_libs))
+            return self._select_non_mla_ordered(
+                attn,
+                q,
+                k,
+                v,
+                metadata,
+                forward_args,
+                candidates,
+                declined_generation,
+                bypass_libs=self._bypass_perf_gate_libs(ctx),
+            )
+
+        whole_ctx = self._build_selection_context(
+            attn, q, metadata, forward_args, phase=None, cache_key=cache_key
+        )
+        ctx_ctx = self._build_selection_context(
+            attn, q, metadata, forward_args, phase=FmhaPhase.CONTEXT, cache_key=cache_key
+        )
+        gen_ctx = self._build_selection_context(
+            attn, q, metadata, forward_args, phase=FmhaPhase.GENERATION, cache_key=cache_key
+        )
+        whole_candidates = list(self._selector.rank_candidates(whole_ctx, self.fmha_libs))
+        ctx_candidates = list(self._selector.rank_candidates(ctx_ctx, self.fmha_libs))
+        gen_candidates = list(self._selector.rank_candidates(gen_ctx, self.fmha_libs))
+        ctx_bypass = self._bypass_perf_gate_libs(ctx_ctx)
+        gen_bypass = self._bypass_perf_gate_libs(gen_ctx)
+        whole_bypass = self._bypass_perf_gate_libs(whole_ctx)
+        if (
+            ctx_candidates == whole_candidates
+            and gen_candidates == whole_candidates
+            and ctx_bypass == whole_bypass
+            and gen_bypass == whole_bypass
+        ):
+            return self._select_non_mla_ordered(
+                attn,
+                q,
+                k,
+                v,
+                metadata,
+                forward_args,
+                whole_candidates,
+                declined_generation,
+                bypass_libs=whole_bypass,
+            )
+
+        context_fmha = next(
+            (
+                fmha
+                for fmha in ctx_candidates
+                if isinstance(fmha, PhasedFmha)
+                and self._supports_candidate(
+                    fmha,
+                    q,
+                    k,
+                    v,
+                    metadata,
+                    forward_args,
+                    phase=FmhaPhase.CONTEXT,
+                    bypass_libs=ctx_bypass,
+                )
+            ),
+            None,
+        )
+        generation_fmha = None
+        declined_fmha = None
+        for fmha in gen_candidates:
+            if isinstance(fmha, PhasedFmha) and self._supports_candidate(
+                fmha,
+                q,
+                k,
+                v,
+                metadata,
+                forward_args,
+                phase=FmhaPhase.GENERATION,
+                bypass_libs=gen_bypass,
+            ):
+                if fmha not in declined_generation:
+                    generation_fmha = fmha
+                    break
+                if declined_fmha is None:
+                    declined_fmha = fmha
+        if generation_fmha is None:
+            generation_fmha = declined_fmha
+
+        if context_fmha is not None and generation_fmha is not None:
+            if context_fmha is generation_fmha:
+                if self._supports_candidate(
+                    context_fmha,
+                    q,
+                    k,
+                    v,
+                    metadata,
+                    forward_args,
+                    phase=None,
+                    bypass_libs=whole_bypass | ctx_bypass | gen_bypass,
+                ):
+                    return context_fmha
+            else:
+                combined_fmha = CombinedFmha(attn)
+                combined_fmha.set_fmha_impls(context_fmha, generation_fmha)
+                return combined_fmha
+
+        return self._select_non_mla_ordered(
+            attn,
+            q,
+            k,
+            v,
+            metadata,
+            forward_args,
+            whole_candidates,
+            declined_generation,
+            bypass_libs=whole_bypass,
+        )
+
+    def _select_non_mla_global(
+        self,
+        attn: TrtllmAttention,
+        q: torch.Tensor,
+        k: torch.Tensor | None,
+        v: torch.Tensor | None,
+        metadata: TrtllmAttentionMetadata,
+        forward_args: AttentionForwardArgs,
+        declined_generation: tuple[PhasedFmha, ...] = (),
+        *,
+        cache_key: _FmhaCacheKey | None = None,
+    ) -> Fmha | None:
+        """Select globally across all feasible candidates for non-MLA requests."""
+        has_context = metadata.num_contexts > 0
+        has_generation = metadata.num_generations > 0
+
+        if has_context and not has_generation:
+            ctx = self._build_selection_context(
+                attn, q, metadata, forward_args, phase=FmhaPhase.CONTEXT, cache_key=cache_key
+            )
+            return self._selector.select_best(  # type: ignore[union-attr]
+                ctx,
+                self.fmha_libs,
+                q,
+                k,
+                v,
+                metadata,
+                forward_args,
+                phase=FmhaPhase.CONTEXT,
+            ).selected
+
+        if has_generation and not has_context:
+            ctx = self._build_selection_context(
+                attn, q, metadata, forward_args, phase=FmhaPhase.GENERATION, cache_key=cache_key
+            )
+            return self._selector.select_best(  # type: ignore[union-attr]
+                ctx,
+                self.fmha_libs,
+                q,
+                k,
+                v,
+                metadata,
+                forward_args,
+                phase=FmhaPhase.GENERATION,
+                declined=declined_generation,
+            ).selected
+
+        phased_libs = [fmha for fmha in self.fmha_libs if isinstance(fmha, PhasedFmha)]
+        ctx_context = self._build_selection_context(
+            attn, q, metadata, forward_args, phase=FmhaPhase.CONTEXT, cache_key=cache_key
+        )
+        gen_context = self._build_selection_context(
+            attn, q, metadata, forward_args, phase=FmhaPhase.GENERATION, cache_key=cache_key
+        )
+        ctx_decision = self._selector.select_best(  # type: ignore[union-attr]
+            ctx_context,
+            phased_libs,
+            q,
+            k,
+            v,
+            metadata,
+            forward_args,
+            phase=FmhaPhase.CONTEXT,
+        )
+        gen_decision = self._selector.select_best(  # type: ignore[union-attr]
+            gen_context,
+            phased_libs,
+            q,
+            k,
+            v,
+            metadata,
+            forward_args,
+            phase=FmhaPhase.GENERATION,
+            declined=declined_generation,
+        )
+        ctx_fmha = ctx_decision.selected
+        gen_fmha = gen_decision.selected
+        if ctx_fmha is not None and gen_fmha is not None:
+            if ctx_fmha is gen_fmha:
+                if ctx_fmha.can_support(q, k, v, metadata, forward_args):
+                    return ctx_fmha
+            else:
+                combined_fmha = CombinedFmha(attn)
+                combined_fmha.set_fmha_impls(ctx_fmha, gen_fmha)
+                return combined_fmha
+
+        whole_context = self._build_selection_context(
+            attn, q, metadata, forward_args, phase=None, cache_key=cache_key
+        )
+        whole_fmha = self._selector.select_best(  # type: ignore[union-attr]
+            whole_context,
+            self.fmha_libs,
+            q,
+            k,
+            v,
+            metadata,
+            forward_args,
+            phase=None,
+        ).selected
+        if (
+            whole_fmha is not None
+            and gen_fmha is not None
+            and isinstance(gen_fmha, PhasedFmha)
+            and gen_fmha.pairs_with_whole_batch_context
+            and forward_args.attention_input_type == AttentionInputType.mixed
+            and gen_fmha is not whole_fmha
+            and self._serves_context_phase(whole_fmha, q, k, v, metadata, forward_args)
+        ):
+            combined_fmha = CombinedFmha(attn)
+            combined_fmha.set_fmha_impls(whole_fmha, gen_fmha)
+            return combined_fmha
+        return whole_fmha
+
+    def _select_non_mla_ordered(
+        self,
+        attn: TrtllmAttention,
+        q: torch.Tensor,
+        k: torch.Tensor | None,
+        v: torch.Tensor | None,
+        metadata: TrtllmAttentionMetadata,
+        forward_args: AttentionForwardArgs,
+        candidates: Sequence[Fmha],
+        declined_generation: tuple[PhasedFmha, ...] = (),
+        *,
+        bypass_libs: frozenset[str] = frozenset(),
+    ) -> Fmha | None:
+        has_context = metadata.num_contexts > 0
+        has_generation = metadata.num_generations > 0
+
         context_fmha = None
         generation_fmha = None
         # A library declining this step's generation rows serves them only if no other one does.
         declined_fmha = None
-        for fmha in self.fmha_libs:
-            if fmha.is_supported(q, k, v, metadata, forward_args):
+        for fmha in candidates:
+            if self._supports_candidate(
+                fmha, q, k, v, metadata, forward_args, phase=None, bypass_libs=bypass_libs
+            ):
                 # A higher-priority phased library that opted in already took the
                 # generation rows of this mixed batch: let this library serve only the
                 # context requests rather than the whole batch.
@@ -679,23 +1334,27 @@ class FmhaManager:
                 continue
 
             if has_context and context_fmha is None:
-                if fmha.is_supported(
+                if self._supports_candidate(
+                    fmha,
                     q,
                     k,
                     v,
                     metadata,
                     forward_args,
                     phase=FmhaPhase.CONTEXT,
+                    bypass_libs=bypass_libs,
                 ):
                     context_fmha = fmha
             if has_generation and generation_fmha is None:
-                if fmha.is_supported(
+                if self._supports_candidate(
+                    fmha,
                     q,
                     k,
                     v,
                     metadata,
                     forward_args,
                     phase=FmhaPhase.GENERATION,
+                    bypass_libs=bypass_libs,
                 ):
                     if fmha not in declined_generation:
                         generation_fmha = fmha
@@ -743,6 +1402,9 @@ class FmhaManager:
         v: torch.Tensor | None,
         metadata: TrtllmAttentionMetadata,
         forward_args: AttentionForwardArgs,
+        *,
+        attn: TrtllmAttention | None = None,
+        cache_key: _FmhaCacheKey | None = None,
     ) -> Fmha | None:
         if forward_args.attention_input_type == AttentionInputType.context_only:
             phase = FmhaPhase.CONTEXT
@@ -751,19 +1413,30 @@ class FmhaManager:
         else:
             return None
 
-        for fmha in self.fmha_libs:
-            if isinstance(fmha, PhasedFmha):
-                supported = fmha.is_supported(
+        if getattr(self, "_selector", None) is not None and attn is not None:
+            ctx = self._build_selection_context(
+                attn, q, metadata, forward_args, phase=phase, cache_key=cache_key
+            )
+            if self._is_global_selector():
+                return self._selector.select_best(  # type: ignore[union-attr]
+                    ctx,
+                    self.fmha_libs,
                     q,
                     k,
                     v,
                     metadata,
                     forward_args,
                     phase=phase,
-                )
-            else:
-                supported = fmha.is_supported(q, k, v, metadata, forward_args)
-            if supported:
+                ).selected
+            candidates = list(self._selector.rank_candidates(ctx, self.fmha_libs))
+            bypass_libs = self._bypass_perf_gate_libs(ctx)
+        else:
+            candidates = self.fmha_libs
+            bypass_libs = frozenset()
+        for fmha in candidates:
+            if self._supports_candidate(
+                fmha, q, k, v, metadata, forward_args, phase=phase, bypass_libs=bypass_libs
+            ):
                 return fmha
         return None
 
