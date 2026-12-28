@@ -16,15 +16,99 @@
 
 import cutlass.cute as cute
 import cutlass
-from cutlass import Boolean
+from cutlass import Boolean, pipeline
 from cutlass.cutlass_dsl import dsl_user_op, if_generate
 from cutlass.experimental import primitives as prims
 from cutlass.experimental.task_scheduling.resources import (
     MemoryResource,
 )
-from dataclasses import dataclass, fields as dataclass_fields
+from dataclasses import dataclass, fields as dataclass_fields, replace
 from typing import ClassVar
 from ...device.task_locals import install_task_local_specs
+
+
+@dataclass(frozen=True)
+class _ClusterBarriers:
+    """Synchronize each end of a two-CTA MMA pipeline at cluster scope."""
+
+    barriers: pipeline.MbarrierArray
+    publish_smem: bool = False
+
+    @property
+    def tx_count(self):
+        return self.barriers.tx_count
+
+    def get_barrier(self, *args, **kwargs):
+        return self.barriers.get_barrier(*args, **kwargs)
+
+    def arrive_and_expect_tx(self, *args, **kwargs):
+        self.barriers.arrive_and_expect_tx(*args, **kwargs)
+
+    @dsl_user_op
+    def arrive(self, index, dst, *args, loc=None, ip=None):
+        if self.barriers.op_type is pipeline.PipelineOp.AsyncThread and dst is not None:
+            ptr = self.get_barrier(index, loc=loc, ip=ip)
+            remote = prims.mapa(ptr, dst, loc=loc, ip=ip)
+            # A full P slot publishes shared data. An empty accumulator slot orders TMEM operations.
+            if self.publish_smem:
+                prims.fence_sync_restrict(prims.MemOrder.RELEASE, loc=loc, ip=ip)
+            else:
+                prims.tcgen05_fence(
+                    prims.Tcgen05Fence.BEFORE_THREAD_SYNC, loc=loc, ip=ip
+                )
+            prims.mbarrier_arrive(
+                remote, scope=prims.MemScope.CLUSTER, relaxed=True, loc=loc, ip=ip
+            )
+        else:
+            self.barriers.arrive(index, dst, *args, loc=loc, ip=ip)
+
+    @dsl_user_op
+    def try_wait(self, index, phase, *, loc=None, ip=None):
+        return prims.mbarrier_wait_parity(
+            self.get_barrier(index, loc=loc, ip=ip),
+            phase,
+            prims.MBarrierWait.TRY,
+            scope=prims.MBarrierScope.CLUSTER,
+            order=prims.MemOrder.ACQUIRE,
+            loc=loc,
+            ip=ip,
+        )
+
+    @dsl_user_op
+    def wait(self, index, phase, *, loc=None, ip=None):
+        self.wait_for_phase(index, phase)
+        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC, loc=loc, ip=ip)
+
+    @cute.jit
+    def wait_for_phase(self, index, phase):
+        while not self.try_wait(index, phase):
+            pass
+
+
+def _paired_pipeline(pipe):
+    """Use cluster synchronization for TMA, P and accumulator stages shared by a CTA pair."""
+    if isinstance(pipe, pipeline.PipelineAsyncUmma):
+        cls = type(pipe)
+
+        class PairedProducer(cls):
+            @dsl_user_op
+            def producer_commit(self, state, *, loc=None, ip=None):
+                if (
+                    self.producer_op == pipeline.PipelineOp.AsyncThread
+                    and self.cta_group is cute.nvgpu.tcgen05.CtaGroup.TWO
+                ):
+                    self.sync_object_full.arrive(state.index, 0, loc=loc, ip=ip)
+                else:
+                    super().producer_commit(state, loc=loc, ip=ip)
+
+        pipe = PairedProducer(
+            **{f.name: getattr(pipe, f.name) for f in dataclass_fields(pipe)}
+        )
+    return replace(
+        pipe,
+        sync_object_full=_ClusterBarriers(pipe.sync_object_full, publish_smem=True),
+        sync_object_empty=_ClusterBarriers(pipe.sync_object_empty),
+    )
 
 
 @dataclass(kw_only=True)
@@ -32,6 +116,19 @@ class HighThroughputMlaResource(MemoryResource):
     """Base class that binds captured-schedule task-local variables."""
 
     task_local_specs: ClassVar[tuple[tuple, ...]] = ()
+
+    def create_pipeline(self, pipeline_config):
+        base = super().create_pipeline(pipeline_config)
+        if isinstance(
+            base,
+            (
+                pipeline.PipelineTmaUmma,
+                pipeline.PipelineUmmaAsync,
+                pipeline.PipelineAsyncUmma,
+            ),
+        ):
+            return _paired_pipeline(base)
+        return base
 
     def __post_init__(self) -> None:
         install_task_local_specs(self, self.task_local_specs)
