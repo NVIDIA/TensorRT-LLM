@@ -360,17 +360,21 @@ class _QwenMediaTokenizer(MediaTokenizer):
                     kwargs: dict[str, Any]) -> "BatchEncoding | None":
         # Padding to the longest sequence adds nothing to one prompt.
         side = kwargs.get("padding_side", "right")
+        tensor_type = kwargs.get("return_tensors")
         if (kwargs.get("padding") is True and isinstance(side, str)
                 and side in ("left", "right")
                 and kwargs.get("return_token_type_ids", False) is False
-                and kwargs.get("return_tensors") is None and kwargs.keys() <= {
+                and (tensor_type is None or
+                     (isinstance(tensor_type, str) and tensor_type == "pt"))
+                and kwargs.keys() <= {
                     "padding", "padding_side", "return_token_type_ids",
                     "return_tensors"
                 }):
             if self._has_cacheable_prefix(prompt):
                 from transformers import BatchEncoding
 
-                return BatchEncoding(self._encode(prompt))
+                return BatchEncoding(self._encode(prompt),
+                                     tensor_type=tensor_type)
         return None
 
 
@@ -2359,6 +2363,20 @@ class Qwen2_5_VLPatchMerger(torch.nn.Module):
         return hidden_states
 
 
+def _qwen_vision_rope_params(config: PretrainedConfig) -> RopeParams:
+    """Build one frequency table for the height and width of each image."""
+    vision = copy.copy(config.vision_config)
+    text = getattr(config, "text_config", config)
+    vision.max_position_embeddings = text.max_position_embeddings
+    vision.num_attention_heads = vision.num_heads
+    vision.partial_rotary_factor = 0.5
+    # The tower gathers both axes from the same unscaled half-head table.
+    params = getattr(vision, "rope_parameters", None)
+    if params and params.get("rope_type") == "axial":
+        vision.rope_parameters = {**params, "rope_type": "default"}
+    return RopeParams.from_config(vision)
+
+
 class Qwen2_5_VisionModel(torch.nn.Module, MultimodalEncoderMixin):
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig]):
@@ -2379,14 +2397,10 @@ class Qwen2_5_VisionModel(torch.nn.Module, MultimodalEncoderMixin):
             embed_dim=self.config.hidden_size,
         )
 
-        text_config = getattr(model_config.pretrained_config, "text_config",
-                              model_config.pretrained_config)
-        self.config.max_position_embeddings = text_config.max_position_embeddings
-        self.config.partial_rotary_factor = 0.5
         self.head_dim = self.config.hidden_size // self.config.num_heads
         self.pos_embd_params = PositionalEmbeddingParams(
             type=PositionEmbeddingType.rope_gpt_neox,
-            rope=RopeParams.from_config(self.config),
+            rope=_qwen_vision_rope_params(model_config.pretrained_config),
         )
         self.rotary_pos_emb = RotaryEmbedding(
             self.pos_embd_params.rope,

@@ -43,6 +43,7 @@ class Exaone4_5_Config(HFExaone4_5Config):
     def __post_init__(self, **kwargs) -> None:
         if isinstance(self.text_config, dict):
             self.text_config = copy.deepcopy(self.text_config)
+            self.text_config.setdefault("model_type", "exaone4")
             _normalize_exaone4_5_mtp_layer_types(self.text_config)
         if isinstance(self.vision_config, dict):
             self.vision_config = copy.deepcopy(self.vision_config)

@@ -81,6 +81,7 @@ from .modeling_qwen2vl import (
     _prepare_qwen_vl_mrope_config,
     _qwen_vision_groups,
     _qwen_vision_item_partitions,
+    _qwen_vision_rope_params,
 )
 from .modeling_utils import (
     ModelConfig,
@@ -957,20 +958,10 @@ class Qwen3VisionModel(torch.nn.Module, MultimodalEncoderMixin):
         # `forward` only gathers `rotary_cos_sin[pos_ids]` -- no
         # per-forward `torch.outer` or `.cos()` / `.sin()` kernels
         # and no hard-coded upper bound on the per-axis image grid.
-        text_config = getattr(
-            model_config.pretrained_config, "text_config", model_config.pretrained_config
-        )
-        self.config.max_position_embeddings = text_config.max_position_embeddings
-        # Vision RoPE uses half of head_dim (partial_rotary_factor=0.5),
-        # so the cos/sin tables hold `head_dim/2` columns -- which
-        # matches the per-token (h_pos, w_pos) layout produced by
-        # `rot_pos_ids`.
-        self.config.partial_rotary_factor = 0.5
-        self.config.num_attention_heads = self.config.num_heads
         self.head_dim = self.config.hidden_size // self.config.num_heads
         self.pos_embd_params = PositionalEmbeddingParams(
             type=PositionEmbeddingType.rope_gpt_neox,
-            rope=RopeParams.from_config(self.config),
+            rope=_qwen_vision_rope_params(model_config.pretrained_config),
         )
         self.rotary_pos_emb = RotaryEmbedding(
             self.pos_embd_params.rope,

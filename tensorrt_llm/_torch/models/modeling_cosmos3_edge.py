@@ -19,7 +19,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from torchvision.transforms import InterpolationMode
-from transformers import AutoTokenizer, PretrainedConfig, PreTrainedTokenizerFast, ProcessorMixin
+from transformers import PretrainedConfig, PreTrainedTokenizerFast, ProcessorMixin
 from transformers.feature_extraction_utils import BatchFeature
 from transformers.image_utils import ChannelDimension, PILImageResampling, SizeDict, get_image_size
 from transformers.models.qwen3_vl.processing_qwen3_vl import Qwen3VLProcessor
@@ -912,32 +912,29 @@ class Cosmos3EdgeVideoProcessor(Qwen3VLVideoProcessor):
 class Cosmos3EdgeProcessor(Qwen3VLProcessor):
     """Qwen3-VL chat template with Cosmos3-Edge image and video processors."""
 
-    attributes = ["image_processor", "tokenizer", "video_processor"]
-
     @classmethod
-    def _get_arguments_from_pretrained(
-        cls,
-        pretrained_model_name_or_path,
-        processor_dict=None,
-        **kwargs,
-    ):
-        del processor_dict
-        component_kwargs = dict(kwargs)
-        component_kwargs.pop("trust_remote_code", None)
-        image_processor = Cosmos3EdgeImageProcessor.from_pretrained(
+    def from_pretrained(
+        cls, pretrained_model_name_or_path: str | os.PathLike, **kwargs: Any
+    ) -> "Cosmos3EdgeProcessor":
+        # The Edge tower expects raster-order patches from the local processors.
+        kwargs.pop("trust_remote_code", None)
+        image_processor = kwargs.pop("image_processor", None)
+        video_processor = kwargs.pop("video_processor", None)
+        if image_processor is None:
+            image_processor = Cosmos3EdgeImageProcessor.from_pretrained(
+                pretrained_model_name_or_path, **kwargs
+            )
+        if video_processor is None:
+            video_processor = Cosmos3EdgeVideoProcessor.from_pretrained(
+                pretrained_model_name_or_path, **kwargs
+            )
+        return super().from_pretrained(
             pretrained_model_name_or_path,
-            **component_kwargs,
-        )
-        tokenizer = AutoTokenizer.from_pretrained(
-            pretrained_model_name_or_path,
+            image_processor=image_processor,
+            video_processor=video_processor,
             trust_remote_code=False,
-            **component_kwargs,
+            **kwargs,
         )
-        video_processor = Cosmos3EdgeVideoProcessor.from_pretrained(
-            pretrained_model_name_or_path,
-            **component_kwargs,
-        )
-        return [image_processor, tokenizer, video_processor]
 
 
 PLACEHOLDER_METADATA = MultimodalPlaceholderMetadata(

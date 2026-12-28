@@ -13,10 +13,12 @@ features produced by the tower.
 
 from __future__ import annotations
 
+import inspect
 import math
 import numbers
 import typing
 from dataclasses import dataclass, field
+from functools import partialmethod
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -1745,6 +1747,18 @@ def load_minimax_m3_vl_state_dict(
 # ---------------------------------------------------------------------------
 
 
+def _make_minimax_video_processor(base: Any, config: dict[str, Any]) -> Any:
+    """Keep the checkpoint's RGB argument after Transformers converts the frames."""
+
+    class MiniMaxM3VLVideoProcessor(base):
+        _preprocess = partialmethod(base._preprocess, do_convert_rgb=False)
+
+        def __reduce__(self):
+            return _make_minimax_video_processor, (base, self.to_dict())
+
+    return MiniMaxM3VLVideoProcessor.from_dict(config)
+
+
 class _MiniMaxMediaTokenizer(MediaTokenizer):
     _markers = ("]~b]", MINIMAX_M3_VL_VISION_START_TOKEN, MINIMAX_M3_VL_VISION_END_TOKEN)
     _media_markers = _markers[1:]
@@ -1938,6 +1952,17 @@ class MiniMaxM3VLInputProcessor(_InputProcessorBase):
                             "model directory whose processor loads with AutoProcessor (for "
                             "example, processor code registered through an auto_map entry)."
                         )
+                    video_processor = getattr(processor, "video_processor", None)
+                    if (
+                        video_processor is not None
+                        and type(video_processor).__name__ == "MiniMaxM3VLVideoProcessor"
+                    ):
+                        params = inspect.signature(video_processor._preprocess).parameters
+                        rgb = params.get("do_convert_rgb")
+                        if rgb is not None and rgb.default is inspect.Parameter.empty:
+                            processor.video_processor = _make_minimax_video_processor(
+                                type(video_processor), video_processor.to_dict()
+                            )
                     owner = typing.cast("BaseMultimodalInputProcessor", self)
                     owner._init_media_tokenization_cache(processor)
                     self._processor = processor

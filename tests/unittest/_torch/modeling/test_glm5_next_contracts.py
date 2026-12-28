@@ -208,12 +208,20 @@ def test_config_fallback_round_trip(tmp_path):
 
 @pytest.mark.cpu_only
 def test_config_fallback_matches_native():
-    from tensorrt_llm._torch.configs.glm5_next import Glm5NextConfig
+    from tensorrt_llm._torch.configs.glm5_next import (
+        Glm5NextConfig,
+        normalize_glm5_next_layer_types,
+    )
 
     native = pytest.importorskip("transformers.models.glm5_next.configuration_glm5_next")
+
     fields = _config().to_dict()
     fallback = Glm5NextConfig.from_dict(fields)
     reference = native.Glm5NextConfig.from_dict(fields)
+    assert fallback.text_config.layer_types == fields["text_config"]["layer_types"]
+    assert fallback.text_config.layer_types == normalize_glm5_next_layer_types(
+        reference.text_config.layer_types
+    )
     for key in (
         "num_hidden_layers",
         "num_attention_heads",
@@ -232,7 +240,6 @@ def test_config_fallback_matches_native():
         "linear_num_heads",
         "linear_conv_kernel_dim",
         "linear_lower_bound",
-        "layer_types",
         "mlp_layer_types",
         "hc_mult",
         "hc_eps",

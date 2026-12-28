@@ -117,6 +117,7 @@ class Qwen4ExpTextConfig(Qwen3NextConfig):
                 kwargs["intermediate_size"] = top_k * moe_inter + shared
         kwargs.pop("model_type", None)
         super().__init__(**kwargs)
+        self.partial_rotary_factor = (self.rope_parameters or {}).get("partial_rotary_factor")
 
 
 class Qwen4ExpVisionConfig(PretrainedConfig):

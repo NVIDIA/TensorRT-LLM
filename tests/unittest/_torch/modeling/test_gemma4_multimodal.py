@@ -766,7 +766,7 @@ def test_gemma4_vision_gpu_normalize_mixed_fallback(processor_class):
     expected_image = image_processor(images=[image], return_tensors="pt")["pixel_values"]
     expected_video = video_processor(videos=[frames], do_sample_frames=False, return_tensors="pt")[
         "pixel_values_videos"
-    ].flatten(0, 1)
+    ]
     for modality, expected in (("image", expected_image), ("video", expected_video)):
         bucket = output["multimodal_data"][modality]
         assert "vision_normalization" not in bucket
@@ -2177,9 +2177,7 @@ class TestGemma4EncoderItems(unittest.TestCase):
         video = processor.get_dummy_mm_data(max_num_encoder_tokens=1260, mm_counts={"video": 1})[
             "video"
         ]
-        torch.testing.assert_close(
-            video["image_position_ids"], hf_video["video_position_ids"].flatten(0, 1)
-        )
+        torch.testing.assert_close(video["image_position_ids"], hf_video["video_position_ids"])
         self.assertEqual(video["num_frames"], [2])
 
     def test_only_the_encoder_model_opts_into_item_scheduling(self):

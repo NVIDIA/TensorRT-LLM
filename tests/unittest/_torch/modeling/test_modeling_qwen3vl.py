@@ -38,6 +38,7 @@ from tensorrt_llm._torch.models.checkpoints.hf.qwen3vl_weight_mapper import Qwen
 from tensorrt_llm._torch.models.modeling_cosmos3 import Cosmos3InputProcessor
 from tensorrt_llm._torch.models.modeling_cosmos3_edge import (
     Cosmos3EdgeInputProcessor,
+    Cosmos3EdgeProcessor,
     Cosmos3EdgeVisionEncoder,
 )
 from tensorrt_llm._torch.models.modeling_exaone4_5 import Exaone4_5InputProcessor
@@ -1862,6 +1863,7 @@ def test_media_cache_preserves_streaming_tokenizer(monkeypatch: pytest.MonkeyPat
         hf = SimpleNamespace(tokenizer=raw, image_processor=object())
         with (
             patch("transformers.AutoProcessor.from_pretrained", return_value=hf),
+            patch.object(Cosmos3EdgeProcessor, "from_pretrained", return_value=hf),
             patch("transformers.AutoImageProcessor.from_pretrained", return_value=hf),
             patch(
                 "tensorrt_llm._torch.models.modeling_step3p7vl.get_class_from_dynamic_module",
@@ -1928,13 +1930,17 @@ def test_qwen_media_prefix_cache(model: str, monkeypatch: pytest.MonkeyPatch) ->
     check(prompt.replace("Old", "Edited"))
     pads = ids.count(off.config.image_token_id)
     assert pads > 1
-    assert check(prompt.replace("<|image_pad|>", "<|placeholder|>" * pads)) == ids
+    assert check(prompt + "<|placeholder|>") == ids + original.encode("<|placeholder|>")
     assert (cache.hits, cache.misses) == (2, 1)
     assert check(prompt, truncation=True, max_length=len(ids) - 2) == ids[:-2]
     assert cache.requests == 3
     for processor in (off, on):
-        with pytest.raises(IndexError):
-            processor._preprocess(prompt + "<|image_pad|>", media, {})
+        for invalid in (
+            prompt.replace("<|image_pad|>", "<|placeholder|>"),
+            prompt + "<|image_pad|>",
+        ):
+            with pytest.raises(ValueError, match="number of images"):
+                processor._preprocess(invalid, media, {})
     request = {"prompt_token_ids": outer.encode(prompt), "multi_modal_data": media}
     expected = off(request, SamplingParams())
     actual = on(request, SamplingParams())
@@ -2026,10 +2032,9 @@ def test_qwen_media_prefix_cache_segments(monkeypatch: pytest.MonkeyPatch) -> No
         assert encode.call_args.args[0] == ["user\nremoved<|im_start|>"]
     check(three, image, image, image)
     check(three.replace("한글", "edited"), image, image, image)
-    literal = three.replace(
-        user + frame, user + frame.replace("<|image_pad|>", "<|placeholder|>" * pads), 1
-    )
-    assert check(literal, image, image, image) == ids
+    literal = three.replace(user + frame, user + "<|placeholder|>" + frame, 1)
+    literal_ids = check(literal, image, image, image)
+    assert len(literal_ids) > len(ids) and literal_ids.count(off.config.image_token_id) == 3 * pads
     early = frame + "reply " * 12 + user + frame
     check(early, image, image)
     hits = cache.hits
@@ -2075,6 +2080,10 @@ def test_qwen_media_prefix_cache_call_options(monkeypatch: pytest.MonkeyPatch) -
         with pytest.raises(TypeError):
             call(prompt, padding=True, padding_side=UserString("left"))
     assert adapter._cache.requests == 2
+    result = adapter(prompt, padding=True, return_tensors="pt")
+    expected = reference(prompt, padding=True, return_tensors="pt")
+    torch.testing.assert_close(dict(result), dict(expected), rtol=0, atol=0)
+    assert adapter._cache.requests == 3
     with patch.object(adapter, "_tokenizer") as original:
         for args in (
             (prompt, prompt),
@@ -2091,7 +2100,7 @@ def test_qwen_media_prefix_cache_call_options(monkeypatch: pytest.MonkeyPatch) -
             {"padding": True, "padding_side": "center"},
             {"padding": True, "padding_side": UserString("left")},
             {"padding": True, "return_token_type_ids": True},
-            {"padding": True, "return_tensors": "pt"},
+            {"padding": True, "return_tensors": "np"},
             {"padding": True, "truncation": True},
         ):
             assert adapter(prompt, **options) is original.return_value
@@ -2164,7 +2173,6 @@ def test_qwen_media_prefix_cache_fast_backend() -> None:
 def test_cosmos3_edge_media_prefix_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     from tensorrt_llm._torch.models.modeling_cosmos3_edge import (
         Cosmos3EdgeImageProcessor,
-        Cosmos3EdgeProcessor,
         Cosmos3EdgeVideoProcessor,
     )
 
@@ -2196,7 +2204,7 @@ def test_cosmos3_edge_media_prefix_cache(monkeypatch: pytest.MonkeyPatch) -> Non
     expected = processor(text=[prompt], **options)
     config = _make_qwen_media_processor("qwen3").config
     original = getattr(processor, "tokenizer")
-    with patch.object(modeling_qwen2vl.AutoProcessor, "from_pretrained", return_value=processor):
+    with patch.object(Cosmos3EdgeProcessor, "from_pretrained", return_value=processor):
         off = Cosmos3EdgeInputProcessor("unused", config, source, enable_tokenization_cache=False)
         assert getattr(off.processor, "tokenizer") is original
         Cosmos3EdgeInputProcessor("unused", config, source, enable_tokenization_cache=True)
@@ -3681,18 +3689,22 @@ def test_rope_cos_sin_buffers_match_hf_rotary():
         Qwen3VLVisionRotaryEmbedding as HFQwen3VLVisionRotaryEmbedding,
     )
 
-    vm = _make_qwen3_vision_model_for_l2()
-    hf = HFQwen3VLVisionRotaryEmbedding(36).to("cuda")
-    atol = rtol = 1e-6
-    # `rotary_cos_sin` is stacked along dim 1 as (max_pos, 2, freq_dim);
-    # index 0 holds cos, index 1 holds sin.
-    cos_cache = vm.rotary_pos_emb.rotary_cos_sin[:, 0, :]
-    sin_cache = vm.rotary_pos_emb.rotary_cos_sin[:, 1, :]
-    for max_hw in [16, 32, 48, 64, 100, 128]:
-        position_ids = torch.arange(max_hw, device=hf.inv_freq.device, dtype=hf.inv_freq.dtype)
-        ref_freqs = hf(position_ids)
-        torch.testing.assert_close(cos_cache[:max_hw], ref_freqs.cos(), atol=atol, rtol=rtol)
-        torch.testing.assert_close(sin_cache[:max_hw], ref_freqs.sin(), atol=atol, rtol=rtol)
+    head_dim = 64
+    max_hw = 128
+    config = Qwen3VLConfig(
+        vision_config={"hidden_size": head_dim, "num_heads": 1},
+        text_config={"max_position_embeddings": max_hw},
+    )
+    params = modeling_qwen2vl._qwen_vision_rope_params(config)
+    cache = modeling_qwen3vl.RotaryEmbedding(params, head_dim=head_dim).rotary_cos_sin
+    hf = HFQwen3VLVisionRotaryEmbedding(config.vision_config).to(cache.device)
+    positions = torch.arange(max_hw, device=cache.device)
+    position_ids = torch.stack((positions, positions.flip(0)), dim=-1)
+    ref_cos, ref_sin = hf(cache, position_ids)
+    # HF concatenates the height and width frequencies twice for full-head rotation.
+    cos, sin = cache[position_ids].unbind(dim=2)
+    torch.testing.assert_close(cos.flatten(1).repeat(1, 2), ref_cos, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(sin.flatten(1).repeat(1, 2), ref_sin, atol=1e-6, rtol=1e-6)
 
 
 # ---------------------------------------------------------------------------

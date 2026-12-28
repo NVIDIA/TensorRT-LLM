@@ -18,7 +18,6 @@ from typing import Any
 from transformers.configuration_utils import PretrainedConfig
 
 
-# A workaround until the installed transformers ships an Ergo config.
 class ErgoConfig(PretrainedConfig):
     """Amazon Ergo (`ErgoForCausalLM`, `model_type: ergo`).
 

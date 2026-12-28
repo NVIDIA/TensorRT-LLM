@@ -862,11 +862,12 @@ def test_beam_standard_config_and_tokenizer_loading(tmp_path, tokenizer_metadata
     from tokenizers import Tokenizer, models, pre_tokenizers
     from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
-    from tensorrt_llm._torch.configs import BeamConfig
+    from tensorrt_llm._torch.configs import BeamConfig, TrtllmBeamConfig
     from tensorrt_llm._torch.pyexecutor.config_utils import _CONFIG_REGISTRY, load_pretrained_config
     from tensorrt_llm.tokenizer import load_hf_tokenizer
 
-    config = BeamConfig().to_dict()
+    assert BeamConfig is TrtllmBeamConfig
+    config = TrtllmBeamConfig().to_dict()
     # The full-attention NoPE entry must survive both config-loading paths.
     assert config["rope_parameters"]["full_attention"] is None
     (tmp_path / "config.json").write_text(json.dumps(config))
@@ -880,9 +881,9 @@ def test_beam_standard_config_and_tokenizer_loading(tmp_path, tokenizer_metadata
     else:
         backend.save(str(tmp_path / "tokenizer.json"))
 
-    assert _CONFIG_REGISTRY["beam"] is BeamConfig
+    assert _CONFIG_REGISTRY["beam"] is TrtllmBeamConfig
     for loaded in (AutoConfig.from_pretrained(tmp_path), load_pretrained_config(str(tmp_path))):
-        assert isinstance(loaded, BeamConfig)
+        assert isinstance(loaded, TrtllmBeamConfig)
         assert loaded.name_or_path == str(tmp_path)
         assert loaded.rope_parameters == config["rope_parameters"]
     automatic = AutoTokenizer.from_pretrained(tmp_path, trust_remote_code=False)

@@ -37,6 +37,14 @@ def get_glm5_next_state_dtype(
     )
 
 
+def normalize_glm5_next_layer_types(layer_types: list[str]) -> list[str]:
+    """Map the Transformers sparse MLA aliases to the GLM-5.3 checkpoint name."""
+    return [
+        "deepseek_sparse_attention" if kind in ("full_attention", "indexed_attention") else kind
+        for kind in layer_types
+    ]
+
+
 class Glm5NextTextConfig(DeepseekV3Config):
     model_type = "glm5_next_text"
     base_config_key = "text_config"
@@ -79,17 +87,12 @@ class Glm5NextTextConfig(DeepseekV3Config):
         super().__init__(**fields)
         self.head_dim = self.qk_rope_head_dim
         self.qk_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
-        self.layer_types = [
-            "deepseek_sparse_attention" if kind == "full_attention" else kind
-            for kind in (
-                layer_types
-                if layer_types is not None
-                else [
-                    "deepseek_sparse_attention" if i % 4 == 3 else "linear_attention"
-                    for i in range(self.num_hidden_layers)
-                ]
-            )
-        ]
+        if layer_types is None:
+            layer_types = [
+                "deepseek_sparse_attention" if i % 4 == 3 else "linear_attention"
+                for i in range(self.num_hidden_layers)
+            ]
+        self.layer_types = normalize_glm5_next_layer_types(layer_types)
         if getattr(self, "mlp_layer_types", None) is None:
             self.mlp_layer_types = [
                 "dense" if i < 3 else "sparse" for i in range(self.num_hidden_layers)

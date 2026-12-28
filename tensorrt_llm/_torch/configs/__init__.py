@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from tensorrt_llm._torch.configs.beam import BeamConfig
+from tensorrt_llm._torch.configs.beam import BeamConfig, TrtllmBeamConfig
 from tensorrt_llm._torch.configs.cosmos3 import Cosmos3Config
 from tensorrt_llm._torch.configs.cosmos3_edge import (
     Cosmos3EdgeConfig,
@@ -86,7 +86,7 @@ def _register_custom_configs_with_transformers() -> None:
     from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLVisionConfig
 
     custom_configs = {
-        "beam": BeamConfig,
+        "beam": TrtllmBeamConfig,
         # "cosmos3" is the canonical model_type; "cosmos3_omni" is kept as a
         # backward-compat alias for checkpoints that predate the rename.
         "cosmos3": Cosmos3Config,
@@ -155,9 +155,13 @@ def _register_custom_configs_with_transformers() -> None:
     # Preserve any explicitly registered application provider in _extra_content.
     extra_content = CONFIG_MAPPING._extra_content
     override_config_types = {
+        # Beam disables RoPE on full-attention layers.
+        "beam",
         "cosmos3_edge",
         "cosmos3_edge_text",
         "cosmos3_edge_vision",
+        # Ergo derives layer_types and sliding_window from the checkpoint.
+        "ergo",
         "exaone4_5",
         # Inkling 2 derives the KV cache layout from local_layer_ids.
         "inkling2",
@@ -185,7 +189,9 @@ def _register_custom_configs_with_transformers() -> None:
     # whose optional tokenizer_config.json does not name a tokenizer class.
     from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
-    AutoTokenizer.register(BeamConfig, fast_tokenizer_class=PreTrainedTokenizerFast, exist_ok=True)
+    AutoTokenizer.register(
+        TrtllmBeamConfig, fast_tokenizer_class=PreTrainedTokenizerFast, exist_ok=True
+    )
 
 
 _register_custom_configs_with_transformers()
@@ -233,4 +239,5 @@ __all__ = [
     "Qwen4ExpConfig",
     "Qwen4ExpTextConfig",
     "Qwen4ExpVisionConfig",
+    "TrtllmBeamConfig",
 ]

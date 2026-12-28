@@ -881,8 +881,7 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
             eoi_token = getattr(self._processor, "eoi_token", "<end_of_image>")
             replacements = []
             pixels, positions = [], []
-            # HF stacks videos on a rectangular frame axis. A short or truncated clip can
-            # deliver fewer frames than its neighbors.
+            # The unified processor stacks clips, so process clips of different lengths separately.
             for frames, record in zip(norm_videos, metadata):
                 video_out = self._video_processor(
                     videos=[frames],
@@ -891,8 +890,9 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
                     return_metadata=True,
                     **video_kwargs,
                 )
-                pixels.append(video_out["pixel_values_videos"][0])
-                positions.append(video_out["video_position_ids"][0])
+                # Keep [frames, patches, features] with or without a leading video axis.
+                pixels.append(video_out["pixel_values_videos"].flatten(end_dim=-3))
+                positions.append(video_out["video_position_ids"].flatten(end_dim=-3))
                 n_tokens = video_out["num_soft_tokens_per_video"][0]
                 source = video_out["video_metadata"][0]
                 if source.fps is None:

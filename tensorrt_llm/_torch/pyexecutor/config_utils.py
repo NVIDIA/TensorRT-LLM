@@ -939,7 +939,7 @@ class LazyConfigDict(dict):
 
 
 _CONFIG_REGISTRY: dict[str, type[transformers.PretrainedConfig]] = LazyConfigDict(
-    beam="BeamConfig",
+    beam="TrtllmBeamConfig",
     cosmos3="Cosmos3Config",
     cosmos3_omni=
     "Cosmos3Config",  # backward-compat alias for pre-rename checkpoints
@@ -1247,11 +1247,16 @@ def load_pretrained_config(model_name_or_path: str,
                 "quantization_config"]
     elif model_type in ("glm5_next", "glm5_next_text"):
         from tensorrt_llm._torch import configs
+        from tensorrt_llm._torch.configs.glm5_next import \
+            normalize_glm5_next_layer_types
         config_name = ("Glm5NextConfig"
                        if model_type == "glm5_next" else "Glm5NextTextConfig")
         config_class = getattr(transformers, config_name,
                                getattr(configs, config_name))
         model_config = config_class.from_dict(config_dict, **kwargs)
+        text_config = unwrap_glm5_next_text_config(model_config)
+        text_config.layer_types = normalize_glm5_next_layer_types(
+            text_config.layer_types)
     elif model_type == "glm_moe_dsa":
         # GLM-MoE-DSA configs tag every layer with
         # layer_types=['deepseek_sparse_attention', ...] for HF bookkeeping.
