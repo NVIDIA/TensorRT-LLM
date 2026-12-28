@@ -15,7 +15,7 @@ import torch
 import torch.nn as nn
 from torch.nn import functional as F
 from transformers import (AutoProcessor, AutoTokenizer, PretrainedConfig,
-                          PreTrainedModel)
+                          PreTrainedModel, PreTrainedTokenizerBase)
 from transformers.image_utils import is_scaled_image as _is_scaled_image
 from transformers.modeling_outputs import BaseModelOutputWithPooling
 from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import (
@@ -36,6 +36,7 @@ from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalItemMetadata,
     MultimodalItemPartition, MultimodalParams, split_multimodal_embedding_items)
+from tensorrt_llm.inputs.tokenization import MediaTokenizer
 from tensorrt_llm.inputs.video import VideoFrameSampler, prepare_video_inputs
 
 from ..._utils import async_tensor_h2d, nvtx_range
@@ -93,6 +94,8 @@ from .modeling_utils import (ModelConfig, QuantConfig, _load_weights_impl,
 PAD_INDEX = -100  # NOTE: refer to https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen2_5_vl/modular_qwen2_5_vl.py#L269
 
 if TYPE_CHECKING:
+    from transformers import BatchEncoding, ProcessorMixin
+
     from ..pyexecutor.llm_request import LlmRequest
 
 
@@ -142,7 +145,7 @@ def _prepare_qwen_vl_mrope_config(
     num_generation_requests: int,
     position_ids: Optional[torch.Tensor],
     rotary_emb: MRotaryEmbedding,
-    mrope_position_deltas_cache: torch.Tensor,
+    mrope_position_deltas_cache: torch.Tensor | None,
     mrope_rotary_cos_sin_workspace: torch.Tensor,
     mrope_delta_write_seq_slots: Optional[torch.Tensor] = None,
     mrope_delta_read_seq_slots: Optional[torch.Tensor] = None
@@ -150,6 +153,7 @@ def _prepare_qwen_vl_mrope_config(
     mrope_config: Dict[str, torch.Tensor] = {}
 
     if mrope_delta_write_seq_slots is not None:
+        assert mrope_position_deltas_cache is not None, "Bind M-RoPE deltas before writing sequence slots"
         seq_slots = mrope_delta_write_seq_slots
         num_seq_slots = seq_slots.numel()
         delta_tensors = []
@@ -186,6 +190,7 @@ def _prepare_qwen_vl_mrope_config(
         mrope_config['mrope_rotary_cos_sin'] = packed
 
     if mrope_delta_read_seq_slots is not None:
+        assert mrope_position_deltas_cache is not None, "Bind M-RoPE deltas before reading sequence slots"
         mrope_config[
             'mrope_position_deltas'] = mrope_position_deltas_cache.index_select(
                 0, mrope_delta_read_seq_slots).unsqueeze(1)
@@ -346,10 +351,52 @@ def _check_attached_embedding(embedding: Any, name: str) -> torch.Tensor:
     return embedding
 
 
+class _QwenMediaTokenizer(MediaTokenizer):
+    _VISION = "<|vision_start|>"
+    _MESSAGE = "<|im_start|>"
+    _media_markers = (_VISION, "<|vision_end|>")
+    _markers = (_MESSAGE, *_media_markers)
+
+    @staticmethod
+    def _supports(processor: "ProcessorMixin") -> bool:
+        from transformers import (PreTrainedTokenizerFast, Qwen2_5_VLProcessor,
+                                  Qwen2Tokenizer, Qwen2VLProcessor,
+                                  Qwen3VLProcessor)
+
+        if type(processor) not in (Qwen2VLProcessor, Qwen2_5_VLProcessor,
+                                   Qwen3VLProcessor):
+            return False
+        tokenizer = getattr(processor, "tokenizer")
+        return type(tokenizer) in (Qwen2Tokenizer, PreTrainedTokenizerFast)
+
+    def _has_cacheable_prefix(self, prompt: str) -> bool:
+        vision = prompt.rfind(self._VISION)
+        message = prompt.rfind(self._MESSAGE)
+        return vision >= 0 and max(vision, message) >= self._min_chars
+
+    def _try_encode(self, prompt: str,
+                    kwargs: dict[str, Any]) -> "BatchEncoding | None":
+        # Padding to the longest sequence adds nothing to one prompt.
+        side = kwargs.get("padding_side", "right")
+        if (kwargs.get("padding") is True and isinstance(side, str)
+                and side in ("left", "right")
+                and kwargs.get("return_token_type_ids", False) is False
+                and kwargs.get("return_tensors") is None and kwargs.keys() <= {
+                    "padding", "padding_side", "return_token_type_ids",
+                    "return_tensors"
+                }):
+            if self._has_cacheable_prefix(prompt):
+                from transformers import BatchEncoding
+
+                return BatchEncoding(self._encode(prompt))
+        return None
+
+
 class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                                 BaseMultimodalDummyInputsBuilder):
 
     supports_tokenization_cache = True
+    media_tokenizer = _QwenMediaTokenizer
 
     # The checkpoint's HF sampler. Qwen2-VL and Qwen2.5-VL checkpoints leave
     # sampling off; the Qwen3-VL family and EXAONE 4.5 inherit this rule.
@@ -440,7 +487,7 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
     def __init__(self,
                  model_path: str,
                  config: PretrainedConfig,
-                 tokenizer: AutoTokenizer,
+                 tokenizer: Optional[PreTrainedTokenizerBase],
                  trust_remote_code: bool = True,
                  enable_tokenization_cache: bool = False,
                  **kwargs):
@@ -449,10 +496,13 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                          config=config,
                          tokenizer=tokenizer,
                          trust_remote_code=trust_remote_code,
+                         enable_tokenization_cache=enable_tokenization_cache,
                          **kwargs)
         self._dtype = self._config.torch_dtype
-        self._tokenizer = tokenizer if tokenizer is not None else AutoTokenizer.from_pretrained(
-            model_path, trust_remote_code=trust_remote_code)
+        self._tokenizer: PreTrainedTokenizerBase = (
+            tokenizer
+            if tokenizer is not None else AutoTokenizer.from_pretrained(
+                model_path, trust_remote_code=trust_remote_code))
         # The text-only path tokenizes with special tokens and the cache
         # without, so their ids match only for a tokenizer that adds none.
         self._init_tokenization_cache(
@@ -464,6 +514,7 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
             model_path,
             use_fast=self.use_fast,
             trust_remote_code=trust_remote_code)
+        self._init_media_tokenization_cache(self._processor)
 
         # temporal patch size for video frames
         self.temporal_patch_size = getattr(self.config.vision_config,
@@ -478,7 +529,7 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
         return self._config
 
     @property
-    def tokenizer(self) -> AutoTokenizer:
+    def tokenizer(self) -> PreTrainedTokenizerBase:
         return self._tokenizer
 
     @property
@@ -2819,7 +2870,8 @@ class Qwen2VLModelBase(PreTrainedModel, MultimodalModelMixin):
 
         # NOTE: Setting disable_fuse_rope to True to do mrope fusion in the model engine by pre-computing rotary_cos_sin in the model engine
         disable_fuse_rope = kwargs.get('disable_fuse_rope', False)
-        model_config.pretrained_config.disable_fuse_rope = disable_fuse_rope
+        setattr(model_config.pretrained_config, "disable_fuse_rope",
+                disable_fuse_rope)
         # Checkpoints set tie_word_embeddings only at the top level, but the LM
         # is built from text_config, which lacks it in transformers>=5.
         text_config = getattr(model_config.pretrained_config, 'text_config',
@@ -2848,14 +2900,6 @@ class Qwen2VLModelBase(PreTrainedModel, MultimodalModelMixin):
             raise ValueError("Qwen2/2.5-VL only supports TRTLLM backend now")
         if not disable_fuse_rope:
             self.init_mrope_embedding(model_config)
-            # Extra slot is reserved for CUDA graph / warmup dummy requests.
-            max_mrope_delta_slots = (
-                model_config.max_num_tokens * model_config.mapping.pp_size + 1)
-            self.register_buffer('mrope_position_deltas_cache',
-                                 torch.zeros(max_mrope_delta_slots,
-                                             dtype=torch.int32,
-                                             device='cuda'),
-                                 persistent=False)
             rotary_dim = self.rotary_emb.rotary_cos_sin.shape[-1]
             self.register_buffer(
                 'mrope_rotary_cos_sin_workspace',
@@ -2974,18 +3018,19 @@ class Qwen2VLModelBase(PreTrainedModel, MultimodalModelMixin):
 
     @nvtx_range("Qwen2.5-VL prepare_mrope_config")
     def prepare_mrope_config(
-            self,
-            multimodal_params: List[MultimodalParams],
-            num_generation_requests: int,
-            position_ids: torch.Tensor,
-            mrope_delta_write_seq_slots: Optional[torch.Tensor] = None,
-            mrope_delta_read_seq_slots: Optional[torch.Tensor] = None):
+        self,
+        multimodal_params: List[MultimodalParams],
+        num_generation_requests: int,
+        position_ids: torch.Tensor,
+        mrope_delta_write_seq_slots: Optional[torch.Tensor] = None,
+        mrope_delta_read_seq_slots: Optional[torch.Tensor] = None
+    ) -> Dict[str, torch.Tensor]:
         return _prepare_qwen_vl_mrope_config(
             multimodal_params=multimodal_params,
             num_generation_requests=num_generation_requests,
             position_ids=position_ids,
             rotary_emb=self.rotary_emb,
-            mrope_position_deltas_cache=self.mrope_position_deltas_cache,
+            mrope_position_deltas_cache=self._mrope_deltas,
             mrope_rotary_cos_sin_workspace=self.mrope_rotary_cos_sin_workspace,
             mrope_delta_write_seq_slots=mrope_delta_write_seq_slots,
             mrope_delta_read_seq_slots=mrope_delta_read_seq_slots)

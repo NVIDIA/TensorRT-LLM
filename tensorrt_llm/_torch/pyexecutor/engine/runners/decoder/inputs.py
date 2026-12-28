@@ -25,6 +25,7 @@ from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadat
 from tensorrt_llm._torch.attention.metadata.batch_inputs import BatchInputs, SpecStepInputs
 from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
 from tensorrt_llm._torch.distributed import Distributed, allgather
+from tensorrt_llm._torch.host_completion import host_completion_event
 from tensorrt_llm._torch.host_staging import HostUploader
 from tensorrt_llm._torch.kernels.spec_step_copies import op as spec_step_copies
 from tensorrt_llm._torch.metadata import KVCacheParams
@@ -36,10 +37,7 @@ from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
 from tensorrt_llm._torch.pyexecutor import device_copy, step_inputs
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import enable_breakable_cuda_graph
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph_runner import BreakableCUDAGraphRunner
-from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
-    CUDAGraphRunner,
-    get_mrope_dummy_seq_slot,
-)
+from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner, DSparkCUDAGraphRunner
 from tensorrt_llm._torch.pyexecutor.device_copy import CopySite
 from tensorrt_llm._torch.pyexecutor.guided_decoder import CapturableGuidedDecoder
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
@@ -112,7 +110,6 @@ from ..common import (
     get_top_level_model,
     pad_input_tokens,
     prepare_multimodal_indices,
-    resolve_mrope_position_deltas_cache,
     set_adp_token_counts,
     ship_multimodal_indices,
     token_model_inputs,
@@ -249,10 +246,14 @@ class DecoderInputBuffers(InputBuffers):
     previous_pos_id_offsets_cuda: torch.Tensor | None = None
     previous_kv_lens_offsets_cuda: torch.Tensor | None = None
     mrope_position_ids_cuda: torch.Tensor | None = None
+    mrope_deltas: torch.Tensor | None = None
 
     @classmethod
     def for_config(
-        cls, config: DecoderRunnerConfig, use_beam_search: bool
+        cls,
+        config: DecoderRunnerConfig,
+        use_beam_search: bool,
+        mrope_deltas: torch.Tensor | None = None,
     ) -> "DecoderInputBuffers":
         """Allocate the buffers ``config`` needs before warmup or graph capture."""
         base = InputBuffers.allocate(
@@ -270,6 +271,7 @@ class DecoderInputBuffers(InputBuffers):
         spec = config.is_spec_decode
         return cls(
             **{f.name: getattr(base, f.name) for f in fields(InputBuffers)},
+            mrope_deltas=mrope_deltas,
             previous_batch_indices_cuda=torch.empty(
                 (config.max_num_tokens,), dtype=torch.int, device="cuda"
             ),
@@ -411,7 +413,7 @@ class HostInputs:
     """
 
     use_mrope: bool
-    # Extra model-side cache slot reserved for CUDA graph / warmup dummy
+    # Extra engine cache slot reserved for CUDA graph / warmup dummy
     # requests, whose outputs are discarded, and for generation requests
     # that carry no MRoPE metadata at all. The cache is zero-initialized and
     # the write path only ever targets real ``py_seq_slot``s, so this slot
@@ -612,11 +614,12 @@ class DecoderInputPreparer:
             )
             from tensorrt_llm.version import __version__ as trtllm_version
 
+            dspark_config: DSparkDecodingConfig = spec_config
             self._dspark_sps_cost_table = load_runtime_sps_cost_table(
                 table_path,
                 graph_batch_sizes=self._config.cuda_graph_batch_sizes,
-                max_draft_len=int(spec_config.max_draft_len),
-                minimum_predicted_gain=float(spec_config.confidence_min_predicted_gain),
+                max_draft_len=int(dspark_config.max_draft_len),
+                minimum_predicted_gain=float(dspark_config.confidence_min_predicted_gain),
                 live_setup=CostTableSetup(
                     gpu=torch.cuda.get_device_name(self._buffers.input_ids_cuda.device),
                     world_size=int(self.mapping.world_size),
@@ -670,8 +673,8 @@ class DecoderInputPreparer:
         if not self._config.use_mrope or padded_requests.num_generation_requests == 0:
             return
 
-        mrope_position_deltas_cache = resolve_mrope_position_deltas_cache(self.model)
-        if mrope_position_deltas_cache is None:
+        mrope_deltas = self._buffers.mrope_deltas
+        if mrope_deltas is None:
             # The host builds the MRoPE positions from each delta, so marking the slot is
             # enough for the request to replay a CUDA graph.
             for request in padded_requests.generation_requests:
@@ -718,10 +721,10 @@ class DecoderInputPreparer:
             mrope_seed_seq_slots, dtype=torch.long, pin_memory=prefer_pinned()
         ).to(device="cuda", non_blocking=True)
         mrope_seed_deltas_tensor = torch.cat(mrope_seed_deltas, dim=0)
-        mrope_position_deltas_cache.index_copy_(
+        mrope_deltas.index_copy_(
             0,
             mrope_seed_seq_slots_tensor,
-            mrope_seed_deltas_tensor.to(dtype=mrope_position_deltas_cache.dtype),
+            mrope_seed_deltas_tensor.to(dtype=mrope_deltas.dtype),
         )
         for request in mrope_seed_requests:
             request.py_mrope_delta_cache_slot = request.py_seq_slot
@@ -1621,9 +1624,7 @@ class DecoderInputPreparer:
 
         host = HostInputs(
             use_mrope=self._config.use_mrope,
-            mrope_dummy_seq_slot=get_mrope_dummy_seq_slot(
-                self._config.max_num_tokens, self.mapping.pp_size
-            ),
+            mrope_dummy_seq_slot=self._config.num_seq_slots,
             extra_inputs=self._new_extra_inputs(),
             context_prompt_lookahead=(
                 []
@@ -2978,6 +2979,7 @@ class DecoderInputPreparer:
             # Graph padding normally reuses an existing input buffer. An idle
             # rank has no real row to initialize that buffer on its first step.
             input_ids = [1] * len(position_ids)
+            host.lists.unwritten_input_id_rows.clear()
         num_tokens = len(input_ids)
         num_draft_tokens = len(draft_tokens)
         total_num_tokens = len(position_ids)
@@ -3004,13 +3006,26 @@ class DecoderInputPreparer:
         )
         # if exist requests that do not have previous batch, copy input_ids and draft_tokens
         if num_tokens > 0 and not staged:
-            input_ids = torch.tensor(input_ids, dtype=torch.int, pin_memory=prefer_pinned())
-            step_inputs.copy_metadata_(self._buffers.input_ids_cuda[:num_tokens], input_ids)
+            input_ids_t = torch.tensor(
+                input_ids,
+                dtype=torch.int,
+                pin_memory=prefer_pinned() and not device_copy.merges_now(CopySite.INPUT_IDS),
+            )
+            device_copy.copy(
+                CopySite.INPUT_IDS, self._buffers.input_ids_cuda[:num_tokens], input_ids_t
+            )
 
         if num_draft_tokens > 0 and not staged:
-            draft_tokens = torch.tensor(draft_tokens, dtype=torch.int, pin_memory=prefer_pinned())
-            step_inputs.copy_metadata_(
-                self._buffers.draft_tokens_cuda[: len(draft_tokens)], draft_tokens
+            draft_tokens_t = torch.tensor(
+                draft_tokens,
+                dtype=torch.int,
+                pin_memory=prefer_pinned()
+                and not device_copy.merges_now(CopySite.INPUT_DRAFT_TOKENS),
+            )
+            device_copy.copy(
+                CopySite.INPUT_DRAFT_TOKENS,
+                self._buffers.draft_tokens_cuda[: len(draft_tokens_t)],
+                draft_tokens_t,
             )
         step_fold = (
             self.runtime_hooks.spec_step_fold
@@ -3987,7 +4002,7 @@ class DecoderInputPreparer:
         the latest record.
         """
         if self._prepare_inputs_event is None:
-            self._prepare_inputs_event = torch.cuda.Event()
+            self._prepare_inputs_event = host_completion_event("fence")
         self._prepare_inputs_event.record(current_cuda_stream())
 
     def wait_for_input_copy(self) -> None:
@@ -4480,7 +4495,7 @@ class DecoderInputPreparer:
         the remaining low/high rows without publishing output or KV ownership
         for a real request.
         """
-        runner = self.cuda_graph_runner
+        runner: DSparkCUDAGraphRunner = self.cuda_graph_runner
         # Cleared on entry so every early return leaves no stale value: a
         # bucket carried over from a previous step would key into the wrong
         # graph. The padded row count follows the same rule.
@@ -4692,7 +4707,7 @@ class DecoderInputPreparer:
             select_windows_device,
         )
 
-        runner = self.cuda_graph_runner
+        runner: DSparkCUDAGraphRunner = self.cuda_graph_runner
         budget = self._dspark_device_budget
         self._dspark_device_budget = None
         if budget is None or runner.agreed_ragged_bucket is None:

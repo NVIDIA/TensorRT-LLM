@@ -419,6 +419,20 @@ def _make_side_state_page_table(*, include_side: bool = True):
 
 
 @pytest.mark.cpu_only
+def test_recurrent_registration_rejects_incompatible_shards_with_equal_global_bytes() -> None:
+    local = _make_side_state_page_table(include_side=False)
+    remote = _make_side_state_page_table(include_side=False)
+    for view in remote.layer_groups[0].pool_views:
+        view.bytes_per_layer = 24
+        if view.section_bytes:
+            view.section_bytes = [6, 6, 12]
+    with pytest.raises(ValueError, match="Recurrent head group sizes must divide"):
+        peer.MambaPolicy.validate_peer_compatible(
+            _make_rank_info(tp_size=3), _make_rank_info(tp_size=2), local, remote
+        )
+
+
+@pytest.mark.cpu_only
 def test_mamba_policy_rejects_incompatible_replicated_side_state():
     rank_info = _make_rank_info(tp_size=1)
     pt_with_side = _make_side_state_page_table()

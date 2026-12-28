@@ -26,6 +26,7 @@ import os
 os.environ["TLLM_DISABLE_MPI"] = "1"
 
 import gc
+from contextlib import ExitStack
 
 import numpy as np
 import pytest
@@ -190,19 +191,33 @@ def _assert_pipeline_matches_hf(
         "Check model_index.json for 'boundary_ratio' key."
     )
 
-    trtllm_video = _capture_trtllm_video(
-        trtllm_pipe,
-        image=test_image,
-        prompt=PROMPT,
-        negative_prompt=NEGATIVE_PROMPT,
-        height=height,
-        width=width,
-        num_frames=num_frames,
-        num_inference_steps=NUM_STEPS,
-        guidance_scale=guidance_scale,
-        seed=SEED,
-    )
-    del trtllm_pipe
+    conditioning_batches = []
+
+    def check_shared_timestep(module, args):
+        conditioning_batches.append(args[0].shape[0])
+        assert args[0].shape[0] == 1, "CFG samples must share scheduler timestep conditioning"
+
+    with ExitStack() as stack:
+        for transformer in (trtllm_pipe.transformer, trtllm_pipe.transformer_2):
+            stack.enter_context(
+                transformer.condition_embedder.time_embedder.register_forward_pre_hook(
+                    check_shared_timestep
+                )
+            )
+        trtllm_video = _capture_trtllm_video(
+            trtllm_pipe,
+            image=test_image,
+            prompt=PROMPT,
+            negative_prompt=NEGATIVE_PROMPT,
+            height=height,
+            width=width,
+            num_frames=num_frames,
+            num_inference_steps=NUM_STEPS,
+            guidance_scale=guidance_scale,
+            seed=SEED,
+        )
+    assert len(conditioning_batches) == NUM_STEPS
+    del transformer, trtllm_pipe
     gc.collect()
     torch.cuda.empty_cache()
 

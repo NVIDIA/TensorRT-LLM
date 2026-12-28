@@ -34,7 +34,7 @@ from tensorrt_llm._torch.host_staging import HostUploader
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModelMixin
 from tensorrt_llm._torch.models.modeling_multimodal_utils import get_multimodal_embeddings
 from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
-from tensorrt_llm._torch.pyexecutor import numa_pinned, steady_spec_prepare, step_inputs
+from tensorrt_llm._torch.pyexecutor import numa_pinned, steady_spec_prepare
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import DecoderRunner
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import inputs as inputs_module
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import (
@@ -1124,7 +1124,7 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
             ),
         )
 
-        def batch(include_context: bool) -> ScheduledRequests:
+        def batch() -> ScheduledRequests:
             fresh = _create_request_with_tokens([50, 51, 52, 53, 54], 2)
             fresh.py_seq_slot = 1
             fresh.py_draft_tokens = [7, 8, 9]
@@ -1139,13 +1139,10 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
             dummy.py_draft_tokens = [1, 1, 1]
             dummy.is_cuda_graph_dummy = True
             scheduled = ScheduledRequests()
-            if include_context:
-                context = _create_request_with_tokens(list(range(100, 107)), 1)
-                context.py_seq_slot = 0
-                scheduled.context_requests_last_chunk = [context]
-                scheduled.generation_requests = [fresh, *verifying, dummy]
-            else:
-                scheduled.generation_requests = [fresh, verifying[0], dummy]
+            context = _create_request_with_tokens(list(range(100, 107)), 1)
+            context.py_seq_slot = 0
+            scheduled.context_requests_last_chunk = [context]
+            scheduled.generation_requests = [fresh, *verifying, dummy]
             return scheduled
 
         # The gather ids take their cached upload on both paths.
@@ -1160,12 +1157,7 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
         # The staging runs for models that opt in (RuntimeHooks.stage_decode_inputs).
         preparer._host_uploader = HostUploader()
 
-        def prepare(
-            *,
-            staging: bool = False,
-            include_context: bool = True,
-            pack: step_inputs.StepInputPack | None = None,
-        ) -> dict[str, torch.Tensor]:
+        def prepare(*, staging: bool = False) -> dict[str, torch.Tensor]:
             preparer._spec_overlap_staging = staging
             preparer._staged_previous_batch_indices = None
             preparer._staged_previous_pos_indices = None
@@ -1175,23 +1167,16 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
                 max_num_requests=8, max_num_tokens=64, kv_cache_manager=kv_cache_manager
             )
             attn_metadata.is_cuda_graph = False
-            with step_inputs.active(pack):
-                step_inputs.begin()
-                inputs = preparer.prepare_inputs(
-                    scheduled_requests=batch(include_context),
-                    kv_cache_manager=kv_cache_manager,
-                    attn_metadata=attn_metadata,
-                    new_tensors_device=previous,
-                    resource_manager=resource_manager,
-                    enable_spec_decode=True,
-                    runtime_draft_len=tokens_per_step - 1,
-                    is_dummy=False,
-                ).kwargs
-                if pack is not None:
-                    pending = {dst for dst, _, _ in pack.h2d}
-                    self.assertIn(buffers.input_ids_cuda.data_ptr(), pending)
-                    self.assertIn(buffers.draft_tokens_cuda.data_ptr(), pending)
-                step_inputs.flush()
+            inputs = preparer.prepare_inputs(
+                scheduled_requests=batch(),
+                kv_cache_manager=kv_cache_manager,
+                attn_metadata=attn_metadata,
+                new_tensors_device=previous,
+                resource_manager=resource_manager,
+                enable_spec_decode=True,
+                runtime_draft_len=tokens_per_step - 1,
+                is_dummy=False,
+            ).kwargs
             torch.cuda.synchronize()
             return {
                 "input_ids": inputs["input_ids"].cpu(),
@@ -1214,27 +1199,6 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
         self.assertEqual(
             staged["kv_lens_offsets"][:4].tolist(),
             [0, lens[4].item() - tokens_per_step, lens[2].item() - tokens_per_step, 0],
-        )
-
-        class EarlyPack(step_inputs.StepInputPack):
-            issue_after_prepare = True
-
-        decode_plain = prepare(include_context=False)
-        decode_packed = prepare(
-            include_context=False, pack=EarlyPack(buffers.input_ids_cuda.device)
-        )
-        for name, expected in decode_plain.items():
-            self.assertTrue(torch.equal(decode_packed[name], expected), name)
-        # The first request is uploaded from the host, the second comes from
-        # the previous step, and the trailing graph padding is cleared.
-        self.assertEqual(decode_packed["input_ids"][:4].tolist(), [54, 7, 8, 9])
-        self.assertEqual(
-            decode_packed["input_ids"][4:8].tolist(), previous.new_tokens[:, 4, 0].tolist()
-        )
-        self.assertEqual(decode_packed["input_ids"][8:].tolist(), [0] * tokens_per_step)
-        self.assertEqual(decode_packed["draft_tokens"][:3].tolist(), [7, 8, 9])
-        self.assertEqual(
-            decode_packed["draft_tokens"][3:6].tolist(), previous.next_draft_tokens[4].tolist()
         )
 
     @skip_ray
@@ -1379,7 +1343,7 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
             requests.append(request)
         host = HostInputs(
             use_mrope=True,
-            mrope_dummy_seq_slot=config.max_num_tokens,
+            mrope_dummy_seq_slot=config.num_seq_slots,
             extra_inputs=preparer._new_extra_inputs(),
             context_prompt_lookahead=None,
         )
@@ -1445,7 +1409,7 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
                 requests.append(request)
             host = HostInputs(
                 use_mrope=True,
-                mrope_dummy_seq_slot=config.max_num_tokens,
+                mrope_dummy_seq_slot=config.num_seq_slots,
                 extra_inputs=preparer._new_extra_inputs(),
                 context_prompt_lookahead=None,
             )
@@ -1485,6 +1449,7 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
         config = decoder_config(
             **{
                 "max_num_tokens": max_num_tokens,
+                "num_seq_slots": 40,
                 "spec_config": spec_config,
                 "use_mrope": True,
                 **config_changes,
@@ -1592,8 +1557,8 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
             [[[13, 14, 4, 5, 25, 26, 1, 2]]] * 3, dtype=torch.int32, device="cuda"
         )
         torch.testing.assert_close(position_ids, expected, atol=0, rtol=0)
-        # Slot 32 is the reserved zero slot (max_num_tokens * pp_size).
-        self.assertEqual(result["mrope_delta_read_seq_slots"].cpu().tolist(), [0, 32, 2, 32])
+        # Text-only and padding requests read the reserved zero slot.
+        self.assertEqual(result["mrope_delta_read_seq_slots"].cpu().tolist(), [0, 40, 2, 40])
         self.assertEqual(result["mrope_delta_write_seq_slots"].cpu().tolist(), [0, 2])
         self.assertEqual(
             [request.py_mrope_delta_cache_slot for request in multimodal_requests], [0, 2]
@@ -1631,7 +1596,7 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
         # The host packs positions from the stale base (past_seen + delta).
         stale = torch.tensor([[[13, 14, 4, 5, 25, 26, 1, 2]]] * 3, dtype=torch.int32, device="cuda")
         torch.testing.assert_close(inputs["position_ids"], stale, atol=0, rtol=0)
-        self.assertEqual(inputs["mrope_delta_read_seq_slots"].cpu().tolist(), [0, 32, 2, 32])
+        self.assertEqual(inputs["mrope_delta_read_seq_slots"].cpu().tolist(), [0, 40, 2, 40])
         # The delta cache already holds both multimodal requests' deltas.
         self.assertNotIn("mrope_delta_write_seq_slots", inputs)
 
@@ -1731,9 +1696,8 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
         # Packed order: verify_mm, verify_text, plain_mm, plain_text. The
         # verify groups hold two rows each, the plain requests one.
         self._assert_mrope_positions(result, [13, 14, 2, 3, 25, 4])
-        # Slot 32 is the reserved zero slot (max_num_tokens * pp_size) read by
-        # the text-only requests.
-        self.assertEqual(result["mrope_delta_read_seq_slots"].cpu().tolist(), [1, 32, 0, 32])
+        # The text-only requests read the reserved zero slot.
+        self.assertEqual(result["mrope_delta_read_seq_slots"].cpu().tolist(), [1, 40, 0, 40])
         self.assertEqual(result["mrope_delta_write_seq_slots"].cpu().tolist(), [1, 0])
 
     def test_prepare_inputs_spec_decode_mrope_context_takes_no_read_slot(self) -> None:
@@ -2086,7 +2050,7 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
         )
 
         self._assert_mrope_positions(result, [13, 14, 2, 3, 25, 4])
-        self.assertEqual(result["mrope_delta_read_seq_slots"].cpu().tolist(), [2, 32])
+        self.assertEqual(result["mrope_delta_read_seq_slots"].cpu().tolist(), [2, 40])
         # The verify group still seeds the delta cache for the plain steps
         # that follow it.
         self.assertEqual(result["mrope_delta_write_seq_slots"].cpu().tolist(), [0, 2])

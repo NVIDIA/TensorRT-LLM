@@ -28,7 +28,7 @@ bit like history indexed by the state slots.
 
 import math
 from types import SimpleNamespace
-from typing import Literal
+from typing import Literal, NamedTuple
 
 import pytest
 import torch
@@ -983,3 +983,348 @@ def test_gdn_commit_tune_applies_only_to_unspecified_args_and_derives_warps(monk
     assert kw["num_warps"] == 8
     assert grid == (264,) and kw["NUM_PERSISTENT"] == 264
     assert not kw["USE_L2_STATE_CACHE"] and not kw["USE_L2_STREAMING_INPUTS"]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(
+    "indirect,mode,fp8",
+    [
+        (False, "cached", False),
+        (True, "cached", False),
+        (False, "native", False),
+        (False, "native", True),
+        (False, "tcgen05", True),
+    ],
+    ids=["cached-affine", "cached-indirect", "native-bf16", "native-fp8", "tcgen05-fp8"],
+)
+@torch.inference_mode()
+def test_gdn_replay_batch_schedule(
+    indirect: bool,
+    mode: Literal["cached", "native", "tcgen05"],
+    fp8: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Scheduled graph buckets share history across widths and commit strategies."""
+    from tensorrt_llm._torch.modules.fla.cache_manager import GDNCachedReplayState
+    from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNMambaMetadata
+    from tensorrt_llm._torch.modules.mamba.causal_conv1d_triton import causal_conv1d_update
+    from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
+        MambaAcceptanceBatch,
+    )
+    from tensorrt_llm._utils import is_sm_100f
+
+    class _ReplayScheduleBucket(NamedTuple):
+        """Store tensors and graph state for one batch size."""
+
+        raw: torch.Tensor
+        a: torch.Tensor
+        b: torch.Tensor
+        si: torch.Tensor
+        ri: torch.Tensor
+        accepted: torch.Tensor
+        out: torch.Tensor
+        processed: torch.Tensor
+        z: torch.Tensor
+        normed: torch.Tensor
+        attn: SimpleNamespace
+        acceptance: MambaAcceptanceBatch
+        graph: torch.cuda.CUDAGraph | None
+
+    fused = mode != "cached"
+    if fused and not is_sm_100f():
+        pytest.skip("Fused scheduled replay requires SM100-family hardware")
+    torch.manual_seed(29)
+    layers, max_batch, capacity, slots = 2, 17, 8, 35
+    heads, value_heads, dim = 1, 2, 128 if fused else 32
+    channels = (2 * heads + value_heads) * dim
+    if indirect:
+        states = [
+            torch.zeros(slots, value_heads * dim * dim + 8 * (i + 1), device="cuda")
+            .bfloat16()[:, : value_heads * dim * dim]
+            .view(slots, value_heads, dim, dim)
+            for i in range(layers)
+        ]
+        conv = [
+            torch.zeros(slots, channels * 3 + 8 * (i + 1), device="cuda")
+            .bfloat16()[:, : channels * 3]
+            .view(slots, channels, 3)
+            for i in range(layers)
+        ]
+    else:
+        states = list(
+            torch.zeros(layers, slots, value_heads, dim, dim, device="cuda").bfloat16().unbind()
+        )
+        conv = list(torch.zeros(layers, slots, channels, 3, device="cuda").bfloat16().unbind())
+    context = SimpleNamespace(
+        mamba_pp_layers=list(range(layers)),
+        mapping=SimpleNamespace(tp_rank=0, pp_rank=0, rank=0),
+        spec_config=SimpleNamespace(tokens_per_gen_step=capacity),
+        max_batch_size=max_batch,
+        ssm_state_shape=(value_heads, dim, dim),
+        conv_state_shape=(channels, 3),
+        n_groups_per_rank=heads,
+        conv_state_dtype=torch.bfloat16,
+    )
+    state = GDNCachedReplayState(capacity)
+    state.fused_verify = fused
+    state.bind(context, states, conv)
+    state.intermediate_conv.fill_(torch.nan)
+    caches = [state.make_layer_cache(i, conv[i], states[i]) for i in range(layers)]
+    mm = GDNMambaMetadata(max_batch_size=max_batch, chunk_size=64)
+    manager = SimpleNamespace(
+        supports_dynamic_draft_len=True,
+        gdn_verify_mode=state.verify_mode,
+        get_replay_state_update_metadata=state.get_replay_metadata,
+        use_gdn_cached_replay_all_layer_commit=True,
+        gdn_replay_partitioned=lambda n: not fused and n >= 16,
+        is_speculative=lambda: True,
+        mamba_layer_cache=lambda i: caches[i],
+        intermediate_state_indices=state.intermediate_indices,
+    )
+    layer = Qwen3NextGatedDeltaNet.__new__(Qwen3NextGatedDeltaNet)
+    torch.nn.Module.__init__(layer)
+    layer.A_log = torch.full((value_heads,), -1.0, device="cuda")
+    layer.dt_bias = torch.zeros(value_heads, device="cuda")
+    layer.fused_verify = fused
+    layer.verify_tcgen05_min_rows = 1 if mode == "tcgen05" else 0
+    layer.verify_tcgen05_widths = (2, 3, 8)
+    layer.activation = "silu"
+    layer.head_v_dim, layer.value_dim_per_tp = dim, value_heads * dim
+    layer._out_proj_fp8_per_token = False
+    layer.out_proj = lambda result, **kwargs: result
+    layer.norm = SimpleNamespace(
+        weight=torch.ones(dim, device="cuda", dtype=torch.bfloat16),
+        eps=1e-6,
+        fp8_scale=torch.tensor(0.02, device="cuda") if fp8 else None,
+    )
+    weights = (torch.randn(layers, channels, 4, device="cuda") * 0.1).bfloat16()
+    ref_states = [s.float().clone() for s in states]
+    ref_conv = [c.clone() for c in conv]
+    ref_lengths = torch.zeros(slots, device="cuda", dtype=torch.int32)
+    ref_buffers = torch.zeros_like(ref_lengths)
+    persistent = [*states, *conv]
+    for buffer in (
+        state.old_x,
+        state.old_B,
+        state.old_dt,
+        state.prev_num_accepted_tokens,
+        state.cache_buf_idx,
+    ):
+        assert isinstance(buffer, torch.Tensor)
+        persistent.append(buffer)
+    buckets: dict[int, _ReplayScheduleBucket] = {}
+    flushes = 0
+    tcgen05_launches = None
+    if mode == "tcgen05":
+        from unittest.mock import Mock
+
+        from tensorrt_llm._torch.kernels.blackwell import gdn_verify_tcgen05 as tcgen05
+
+        tcgen05_launches = Mock(wraps=tcgen05.gdn_verify_tcgen05)
+        monkeypatch.setattr(tcgen05, "gdn_verify_tcgen05", tcgen05_launches)
+
+    for step, batch_size in enumerate([2, 15, 3, 16, 2, 17] * 4):
+        width = {2: 8, 3: 3, 15: 2, 16: 2, 17: 1}[batch_size]
+        if batch_size not in buckets:
+            si = torch.arange(1, batch_size + 1, device="cuda", dtype=torch.int32)
+            ri = si + max_batch
+            raw = torch.empty(
+                layers, batch_size, channels, width, device="cuda", dtype=torch.bfloat16
+            )
+            a = torch.empty(
+                layers, batch_size, width, value_heads, device="cuda", dtype=torch.bfloat16
+            )
+            b = torch.empty_like(a)
+            accepted = torch.ones(batch_size, device="cuda", dtype=torch.int32)
+            dummy = torch.zeros(batch_size, device="cuda", dtype=torch.bool)
+            out = torch.empty(
+                layers, batch_size, width, value_heads, dim, device="cuda", dtype=torch.bfloat16
+            )
+            processed = torch.empty_like(raw)
+            z = torch.empty(
+                layers, batch_size * width, value_heads, dim, device="cuda", dtype=torch.bfloat16
+            )
+            normed = torch.empty(
+                layers,
+                batch_size * width,
+                value_heads * dim,
+                device="cuda",
+                dtype=torch.float8_e4m3fn if fp8 else torch.bfloat16,
+            )
+            attn = SimpleNamespace(
+                seq_lens=torch.full((batch_size,), width, dtype=torch.int32),
+                num_contexts=0,
+                num_ctx_tokens=0,
+                num_tokens=batch_size * width,
+                kv_cache_manager=manager,
+                mamba_metadata=mm,
+            )
+            acceptance = MambaAcceptanceBatch(
+                attention_metadata=attn,
+                num_contexts=0,
+                num_generations=batch_size,
+                num_accepted_tokens=accepted,
+                accepted_positions=torch.zeros_like(accepted),
+                source_state_indices=torch.arange(batch_size, device="cuda", dtype=torch.int32),
+                destination_state_indices=si,
+                is_dummy_request=dummy,
+            )
+            buckets[batch_size] = _ReplayScheduleBucket(
+                raw,
+                a,
+                b,
+                si,
+                ri,
+                accepted,
+                out,
+                processed,
+                z,
+                normed,
+                attn,
+                acceptance,
+                None,
+            )
+        raw, a, b, si, ri, accepted, out, processed, z, normed, attn, acceptance, graph = buckets[
+            batch_size
+        ]
+        raw.normal_(std=0.1)
+        a.normal_(std=0.3)
+        b.normal_(std=0.3)
+        z.normal_(std=0.3)
+        accepted.copy_(1 + (torch.arange(batch_size, device="cuda") + step) % width)
+        acceptance.accepted_positions.copy_(accepted - 1)
+
+        def run_step() -> None:
+            mm.state_indices[:batch_size].copy_(si)
+            mm.replay_state_indices = ri
+            mm.prepare_steady_gen_step(attn)
+            spec = SimpleNamespace(runtime_draft_len=width - 1)
+            context = layer._iteration_context(attn, mm, spec, has_layer_cache=True)
+            assert context.step_width == width
+            for i in range(layers):
+                if fused:
+                    layer.layer_idx = i
+                    layer.conv1d = SimpleNamespace(weight=weights[i], bias=None)
+                    plan = layer._fused_verify_plan(attn, spec, batch_size * width)
+                    assert (plan is None) == (width == 1)
+                    if plan is not None:
+                        normed[i].copy_(
+                            layer._fused_verify(
+                                raw[i].transpose(1, 2).reshape(batch_size * width, channels),
+                                z[i],
+                                a[i].reshape(-1, value_heads),
+                                b[i].reshape(-1, value_heads),
+                                None,
+                                plan,
+                            )
+                        )
+                        continue
+                packed = (
+                    causal_conv1d_update(
+                        raw[i],
+                        conv[i],
+                        weights[i],
+                        activation="silu",
+                        conv_state_indices=si,
+                        intermediate_conv_window=state.intermediate_conv[i],
+                        intermediate_state_indices=acceptance.source_state_indices,
+                    )
+                    .transpose(1, 2)
+                    .contiguous()
+                )
+                processed[i].copy_(packed.transpose(1, 2))
+                q, k, v = packed.split([dim, dim, value_heads * dim], dim=-1)
+                layer._replay_verify_recurrent(
+                    q.view(batch_size, width, heads, dim),
+                    k.view(batch_size, width, heads, dim),
+                    v.view(batch_size, width, value_heads, dim),
+                    a[i],
+                    b[i],
+                    states[i],
+                    si,
+                    batch_size,
+                    context.step_width,
+                    context.replay_metadata,
+                    caches[i],
+                    context.replay_work_items,
+                    context.replay_n_writes,
+                    output_d=out[i],
+                    use_all_layer_commit=context.use_cached_replay_all_layer_commit,
+                    replay_indices_d=ri,
+                )
+                if fused:
+                    normed[i].copy_(layer._postprocess_gdn_output(out[i], z[i]))
+            state.update(acceptance, replay_slots=ri)
+
+        if graph is None:
+            saved = [p.clone() for p in persistent]
+            run_step()
+            torch.cuda.synchronize()
+            for actual, before in zip(persistent, saved):
+                actual.copy_(before)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                run_step()
+            for actual, before in zip(persistent, saved):
+                actual.copy_(before)
+            buckets[batch_size] = buckets[batch_size]._replace(graph=graph)
+        graph.replay()
+        sr, rr = si.long(), ri.long()
+        flushed = ref_lengths[rr] + width > 16
+        flushes += int(flushed.sum())
+        ref_lengths[rr] = torch.where(flushed, accepted, ref_lengths[rr] + accepted)
+        ref_buffers[rr] = torch.where(flushed, 1 - ref_buffers[rr], ref_buffers[rr])
+        for i in range(layers):
+            if fused:
+                ref_processed = causal_conv1d_update(
+                    raw[i],
+                    ref_conv[i].clone(),
+                    weights[i],
+                    activation="silu",
+                    conv_state_indices=si,
+                ).transpose(1, 2)
+            else:
+                ref_processed = processed[i].transpose(1, 2)
+            q, k, v = ref_processed.split([dim, dim, value_heads * dim], dim=-1)
+            q = q.view(batch_size, width, heads, dim).float()
+            k = k.view(batch_size, width, heads, dim).float()
+            v = v.view(batch_size, width, value_heads, dim).float()
+            q = q / (q.square().sum(-1, keepdim=True) + 1e-6).sqrt() * dim**-0.5
+            k = k / (k.square().sum(-1, keepdim=True) + 1e-6).sqrt()
+            q = q.repeat_interleave(value_heads, dim=2)
+            k = k.repeat_interleave(value_heads, dim=2)
+            g = -layer.A_log.exp() * torch.nn.functional.softplus(a[i].float())
+            beta = b[i].float().sigmoid()
+            current = ref_states[i][sr].clone()
+            expected = torch.empty_like(out[i]).float()
+            for token in range(width):
+                current *= g[:, token].exp()[:, :, None, None]
+                residual = beta[:, token, :, None] * (
+                    v[:, token] - (current * k[:, token, :, None, :]).sum(-1)
+                )
+                current += residual[:, :, :, None] * k[:, token, :, None, :]
+                expected[:, token] = (current * q[:, token, :, None, :]).sum(-1)
+                rows = accepted == token + 1
+                ref_states[i][sr[rows]] = current[rows]
+            if fused:
+                expected_normed = layer._postprocess_gdn_output(expected.bfloat16(), z[i]).float()
+                relative_error = (
+                    normed[i].float() - expected_normed
+                ).norm() / expected_normed.norm().clamp_min(1e-20)
+                assert relative_error < 5e-2
+                assert normed[i].dtype == (torch.float8_e4m3fn if fp8 else torch.bfloat16)
+            else:
+                torch.testing.assert_close(out[i].float(), expected, rtol=3e-2, atol=6e-3)
+            sequence = torch.cat((ref_conv[i][sr], raw[i]), dim=-1)
+            offsets = accepted.long()[:, None, None] + torch.arange(3, device="cuda")
+            ref_conv[i][sr] = sequence.gather(2, offsets.expand(-1, channels, -1))
+            torch.testing.assert_close(conv[i], ref_conv[i], rtol=0, atol=0)
+        torch.testing.assert_close(state.prev_num_accepted_tokens, ref_lengths)
+        torch.testing.assert_close(state.cache_buf_idx, ref_buffers)
+    assert flushes > 0
+    if tcgen05_launches is not None:
+        assert {
+            call.args[0].shape[0] // call.args[10].numel()
+            for call in tcgen05_launches.call_args_list
+        } == {2, 3, 8}

@@ -2621,9 +2621,6 @@ class ServerConfig:
         self.speculative_model = speculative_config.get("speculative_model", "")
         self.eagle3_one_model = speculative_config.get("eagle3_one_model", False)
 
-        # match_mode: "config" (default) or "scenario"
-        self.match_mode = server_config_data.get("match_mode", "config")
-
         # Store filtered config for extra_llm_api_config
         exclude_keys = [
             "mode",
@@ -2633,7 +2630,7 @@ class ServerConfig:
             "disagg_run_type",
             "gpus",
             "gpus_per_node",
-            "match_mode",
+            "match_mode",  # legacy inert key
             "client_configs",
             "backend",
             "extra_llm_api_config_path",

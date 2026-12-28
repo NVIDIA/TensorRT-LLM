@@ -2,7 +2,8 @@
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import copy
-from typing import Any, ClassVar, Dict, List, Optional, Tuple, Union
+from typing import (TYPE_CHECKING, Any, ClassVar, Dict, List, Optional, Tuple,
+                    Union)
 
 import numpy as np
 import torch
@@ -36,6 +37,14 @@ from .modeling_multimodal_utils import (find_input_mm_embeds, fuse_input_embeds,
                                         get_attached_multimodal_embeddings,
                                         get_multimodal_embeddings)
 from .modeling_utils import register_auto_model, register_vision_encoder
+
+if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerBase
+    from transformers.models.llava_next.processing_llava_next import \
+        LlavaNextProcessor
+
+    class _LlavaNextProcessor(LlavaNextProcessor):
+        tokenizer: PreTrainedTokenizerBase
 
 
 class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
@@ -82,7 +91,7 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
         return self._model_path
 
     @property
-    def processor(self) -> AutoProcessor:
+    def processor(self) -> "_LlavaNextProcessor":
         return self._processor
 
     @property
