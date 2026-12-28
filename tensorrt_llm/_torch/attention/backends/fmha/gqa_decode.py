@@ -761,6 +761,20 @@ class _GqaKvReplicaFmha(GqaDecodeFmha):
     def _takes(self, batch: int, q_len: int, metadata: "TrtllmAttentionMetadata") -> bool:
         return True
 
+    if TYPE_CHECKING:
+
+        def _run_kv_replica(
+            self,
+            params: FmhaParams,
+            exchange: object,
+            q: torch.Tensor,
+            kv_pool: torch.Tensor,
+            block_tables: torch.Tensor,
+            bmm1_scale: torch.Tensor,
+            bmm2_scale: torch.Tensor,
+            gate: Optional[torch.Tensor],
+        ) -> None: ...
+
     def prepare_workspace(
         self,
         q: torch.Tensor,

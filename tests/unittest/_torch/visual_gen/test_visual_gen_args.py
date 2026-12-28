@@ -615,6 +615,15 @@ class TestAttentionConfigQuantValidation:
                 ),
                 id="nvfp4_uncompensated_smoothing",
             ),
+            pytest.param(
+                dict(
+                    qk_dtype="nvfp4",
+                    q_channels=0,
+                    k_channels=0,
+                    qk_smoothing=False,
+                ),
+                id="nvfp4_uncompensated_no_smoothing",
+            ),
         ],
     )
     def test_supported_quant_config_deco_attention(self, recipe: dict) -> None:
@@ -712,7 +721,7 @@ class TestAttentionConfigQuantValidation:
         assert (sage.qk_dtype, sage.v_dtype) == (None, "fp8")
         assert (sage.q_block_size, sage.k_block_size) == (None, None)
         assert (sage.smooth_k, sage.smooth_v) == (False, False)
-        assert (deco.qk_dtype, deco.v_dtype) == ("nvfp4", "fp8")
+        assert (deco.qk_dtype, deco.v_dtype, deco.qk_smoothing) == ("nvfp4", "fp8", True)
         assert (deco.q_channels, deco.k_channels, deco.min_sample_rows) == (
             None,
             None,

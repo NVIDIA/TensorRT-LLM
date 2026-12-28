@@ -53,28 +53,52 @@ E4M3_NAN = 0x7F
 
 _KERNELS = {
     "_nvfp4_sparse_gqa_prefill_kernel": "prefill",
+    "_nvfp4_sparse_gqa_prefill_v3_kernel": "prefill",
     "_nvfp4_sparse_gqa_splitk_kernel": "splitk",
+    "_nvfp4_sparse_gqa_splitk_v3_kernel": "splitk",
     "_nvfp4_merge_splitk_kernel": "merge",
+    "_nvfp4_merge_mh4_kernel": "merge",
 }
 
 
-class _LaunchRecorder:
-    """Records a Triton kernel's grid indexing, then delegates to the kernel."""
+class _LaunchLog(list):
+    def __init__(self) -> None:
+        super().__init__()
+        self.kernels: list[str] = []
 
-    def __init__(self, inner, name, log):
-        self._inner, self._name, self._log = inner, name, log
+    def clear(self) -> None:
+        super().clear()
+        self.kernels.clear()
+
+
+class _LaunchRecorder:
+    """Records a Triton kernel's grid indexing or a helper call, then delegates."""
+
+    def __init__(self, inner, name, sym_name, log: _LaunchLog):
+        self._inner, self._name, self._sym_name, self._log = inner, name, sym_name, log
 
     def __getitem__(self, grid):
         self._log.append((self._name, tuple(grid)))
+        self._log.kernels.append(self._sym_name)
         return self._inner[grid]
+
+    def __call__(self, *args, **kwargs):
+        self._log.append((self._name, ()))
+        self._log.kernels.append(self._sym_name)
+        return self._inner(*args, **kwargs)
 
 
 @pytest.fixture
 def launches(monkeypatch):
     """Which branch kernels the next call launches, in order, with grids."""
-    log: list = []
+    log = _LaunchLog()
     for name, tag in _KERNELS.items():
-        monkeypatch.setattr(_entry, name, _LaunchRecorder(getattr(_entry, name), tag, log))
+        monkeypatch.setattr(_entry, name, _LaunchRecorder(getattr(_entry, name), tag, name, log))
+    monkeypatch.setattr(
+        _entry,
+        "sparse_gqa_merge_cute",
+        _LaunchRecorder(_entry.sparse_gqa_merge_cute, "merge", "sparse_gqa_merge_cute", log),
+    )
     return log
 
 

@@ -822,10 +822,9 @@ class RequestBroadcaster:
 
     def _root_payloads(self, new_requests: list["RequestQueueItem"]) -> list["RequestQueueItem"]:
         """Prepare peer payloads without changing the requests that rank zero keeps."""
-        payloads = [_without_prompt_embeds_rows(item) for item in new_requests]
         if self.prompts_to_owners:
-            payloads = [_without_prompt(item) for item in payloads]
-        return payloads
+            return [_without_prompt(_without_prompt_embeds_rows(item)) for item in new_requests]
+        return [_without_prompt_embeds_rows(item) for item in new_requests]
 
     @nvtx_range("deliver_prompts")
     def deliver_prompts(self, all_ranks_new_requests: dict[int, list["RequestQueueItem"]]) -> None:

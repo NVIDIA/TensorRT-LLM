@@ -8,7 +8,7 @@ import dataclasses
 import datetime
 import json
 from collections.abc import Sequence
-from typing import cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 import grpc
 from google.protobuf.message import Message as ProtoMessage
@@ -17,6 +17,14 @@ from grpc_health.v1 import health_pb2, health_pb2_grpc
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import grpc_stubs
 from tensorrt_llm.executor.zmq_wire.control_stats import kv_event_to_native
+
+if TYPE_CHECKING:
+
+    class _HealthStub(Protocol):
+        async def Check(
+            self, request: health_pb2.HealthCheckRequest, *, timeout: float
+        ) -> health_pb2.HealthCheckResponse: ...
+
 
 __all__ = [
     "ControlClient",
@@ -81,7 +89,7 @@ _NATIVE_EXTRA_KEYS: tuple[str, ...] = (
 _MAX_STATS_JSON_DEPTH = 32
 
 
-def _kv_cache_stats_to_dict(kv: ProtoMessage) -> dict[str, int | float]:
+def _kv_cache_stats_to_dict(kv: pb.stats_pb2.KvCacheStats) -> dict[str, int | float]:
     return {
         "maxNumBlocks": int(kv.max_num_blocks),
         "freeNumBlocks": int(kv.free_num_blocks),
@@ -136,7 +144,7 @@ def _unix_seconds_to_iso(seconds: float) -> str:
         return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
 
-def iteration_stats_proto_to_native(stat: ProtoMessage) -> dict[str, object]:
+def iteration_stats_proto_to_native(stat: pb.stats_pb2.IterationStats) -> dict[str, object]:
     """Convert stats_pb2.IterationStats into native TRT-LLM /metrics JSON dict format."""
     if stat.wall_time_unix_ms:
         ts = _unix_seconds_to_iso(stat.wall_time_unix_ms / 1000.0)
@@ -368,7 +376,7 @@ def kv_event_proto_to_native(
     return converted
 
 
-def load_info_proto_to_iteration_stat(load: ProtoMessage) -> dict[str, object]:
+def load_info_proto_to_iteration_stat(load: pb.control_pb2.LoadInfo) -> dict[str, object]:
     """Fallback /metrics entry derived from LoadInfo when iteration_stats are unavailable."""
     if load.HasField("sampled_at_unix_nanos") and load.sampled_at_unix_nanos:
         ts = _unix_seconds_to_iso(load.sampled_at_unix_nanos / 1e9)
@@ -398,7 +406,7 @@ class ControlClient:
     def __init__(self, channel: grpc.aio.Channel, *, timeout: float = 5.0) -> None:
         self._channel = channel
         self._stub = grpc_stubs.ControlServiceStub(channel)
-        self._health_stub = health_pb2_grpc.HealthStub(channel)
+        self._health_stub: _HealthStub = health_pb2_grpc.HealthStub(channel)
         self._timeout = float(timeout)
 
     def _eff_timeout(self, timeout: float | None) -> float:

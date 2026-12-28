@@ -30,6 +30,7 @@ from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.bindings.internal import suffix_automaton as _sa_native
 from tensorrt_llm.logger import logger as trtllm_logger
 
+from ..host_completion import synchronize_stream
 from ..pyexecutor.llm_request import LlmRequest
 from ..pyexecutor.resource_manager import BaseResourceManager
 from ..pyexecutor.scheduler import ScheduledRequests
@@ -426,7 +427,7 @@ class SuffixAutomatonManager(BaseResourceManager):
         # Stream-ordered: the non_blocking copies above are on the current
         # stream, so any kernel launched on the same stream afterwards will
         # see the updated values. No device-wide sync needed.
-        torch.cuda.current_stream().synchronize()
+        synchronize_stream(torch.cuda.current_stream(), "result")
 
     def extend(
         self,

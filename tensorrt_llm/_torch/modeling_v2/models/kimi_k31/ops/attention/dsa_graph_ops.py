@@ -48,11 +48,12 @@ _DEFERRED_INDEXER_OUTPUTS = 2
 
 def _fused_index_prologue_layer(mla) -> bool:
     """Whether this DSA MLA layer quantizes its indexer Q / K in Op 2's fused FP8 prologue: a layer of the
-    SM 10.3 perf targets' backend (``mqa._k31_perf``) with a full indexer and the packed hidden-state
-    projection, whose wq_b / index-key / index-weights outputs the prologue consumes."""
+    SM 10.3 perf targets' backend (``mqa._k31_perf``), or of a target whose MLA module sets
+    ``dsa_fused_index_prologue`` (another backend with the same indexer interface), with a full indexer and the
+    packed hidden-state projection, whose wq_b / index-key / index-weights outputs the prologue consumes."""
     mqa = getattr(mla, "mqa", None)
     return (
-        getattr(mqa, "_k31_perf", False)
+        (getattr(mqa, "_k31_perf", False) or getattr(mla, "dsa_fused_index_prologue", False))
         and getattr(mqa, "indexer", None) is not None
         and getattr(mla, PACKED_HIDDEN_WEIGHT, None) is not None
     )

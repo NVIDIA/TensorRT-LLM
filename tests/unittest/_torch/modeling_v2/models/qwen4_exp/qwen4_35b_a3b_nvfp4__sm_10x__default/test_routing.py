@@ -8,6 +8,9 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen4_35b_a3b_nvfp4__sm_10x__default import (  # noqa: E501
+    modeling as _modeling,
+)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen4_35b_a3b_nvfp4__sm_10x__default.modeling import (  # noqa: E501
     ModelingV2Qwen435bA3bNvfp4Sm10xDefault,
 )
@@ -50,7 +53,8 @@ def test_claimed_layouts_and_default_routing(ckpt, monkeypatch, gpu):
 
 
 def test_claimed_feature_profiles(ckpt):
-    """Core serving profiles (no-spec, MTP3, FP8/NVFP4 KV, reuse, disagg) route to the target."""
+    """Core serving profiles (no-spec, MTP3, FP8/NVFP4 KV, reuse, disagg) route to the target,
+    and disaggregated KV goes through the fabric writer by default."""
     profiles = (
         dict(),
         dict(kv_cache_config=dict(dtype="fp8", enable_block_reuse=True)),
@@ -61,12 +65,16 @@ def test_claimed_feature_profiles(ckpt):
                 max_draft_len=3,
                 use_rejection_sampling=True,
                 advanced_sampling_mode="full",
+                draft_moe_dtype="nvfp4",
+                draft_lm_head_dtype="mxfp8",
             )
         ),
         dict(cache_transceiver_config=dict(backend="NIXL")),
     )
     for options in profiles:
         claimed(TARGET, ckpt, member="tp1", options=options)
+    # Disaggregated serving writes KV to fabric peers with batched copies by default.
+    assert _modeling._runtime_hooks().kv_fabric_write is True
 
     _, model_config = loaded(ckpt, "require", options=mtp_options(3))
     assert model_config.quant_config.quant_algo == QuantAlgo.MIXED_PRECISION
@@ -83,10 +91,43 @@ def test_unsupported_deployments_decline(tmp_path, ckpt, monkeypatch):
     declined(ckpt, "dep8: the Qwen4-35B-A3B ModelCores serve", member=Mapping(**DEP8))
     for bad in (
         dict(use_relaxed_acceptance_for_thinking=True),
-        dict(draft_moe_dtype="nvfp4"),
         dict(moe_backend="CUTLASS"),
     ):
         declined(ckpt, "speculative_config sets", options=mtp_options(3, **bad))
+    declined(
+        ckpt,
+        "draft_moe_dtype",
+        member="tp4",
+        options=mtp_options(3, draft_moe_dtype="nvfp4"),
+    )
+    declined(
+        ckpt,
+        "draft_lm_head_dtype",
+        member="tp4",
+        options=mtp_options(3, draft_lm_head_dtype="mxfp8"),
+    )
+    declined(
+        ckpt,
+        "draft_lm_head_dtype",
+        member="tp1",
+        options=dict(**mtp_options(3, draft_lm_head_dtype="mxfp8"), max_batch_size=8),
+    )
+    monkeypatch.setenv("TLLM_SPEC_FUSED_DRAFT_HEAD", "0")
+    claimed(
+        TARGET,
+        ckpt,
+        member="tp1",
+        options=dict(**mtp_options(3, draft_lm_head_dtype="mxfp8"), max_batch_size=8),
+    )
+    monkeypatch.delenv("TLLM_SPEC_FUSED_DRAFT_HEAD", raising=False)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 7))
+    declined(
+        ckpt,
+        "draft_lm_head_dtype",
+        member="tp1",
+        options=mtp_options(3, draft_lm_head_dtype="mxfp8"),
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 3))
 
     q38 = write_checkpoint(
         tmp_path / "q38",
