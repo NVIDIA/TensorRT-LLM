@@ -109,6 +109,7 @@ def _executor(
     executor.dense_dwdp_manager = None
     executor.active_requests = []
     executor._early_host_work = False
+    executor._fatal_error = None
     executor.control_requests = []
     executor.executor_request_queue = SimpleNamespace(batch_wait_timeout_ms=0)
     executor._enqueue_early_context_requests = lambda: calls.append("intake")
@@ -195,6 +196,37 @@ def test_context_order(monkeypatch, engine, enabled, v2, gen, wait, expected):
         )
     )
     assert [labels.get(c, c) for c in calls] == [*expected, "send", "respond"]
+
+
+@pytest.mark.parametrize("case", ["forward", "sample", "mixed", "mixed_fatal"])
+def test_early_step_failure(monkeypatch: pytest.MonkeyPatch, engine: tuple, case: str) -> None:
+    group = FakeDistGroup(world_size=2, tp_size=2)
+    calls = [[], []]
+    workers = [
+        _executor(monkeypatch, engine, calls[rank], _batch(engine, 1), v2=True) for rank in range(2)
+    ]
+
+    def run(rank: int) -> bool:
+        ex = workers[rank]
+        ex.dist = group.rank(rank)
+        ex._early_host_work = True
+        if case == "sample" or (case == "mixed" and rank == 1):
+            ex._forward_step.return_value = {"logits": None}
+        if case == "mixed" and rank == 1:
+            ex._sample_async.return_value = SimpleNamespace(sampler_event=None)
+        if case == "mixed_fatal" and rank == 1:
+            ex._fatal_error = RuntimeError("fatal")
+        if case in ("mixed", "mixed_fatal"):
+            with pytest.raises(RuntimeError, match="step outcome"):
+                ex._executor_loop()
+        else:
+            ex._executor_loop()
+            assert ex._event_loop_completed
+        ex._forward_step.assert_called_once()
+        assert ex._sample_async.called == (case == "sample" or (case == "mixed" and rank == 1))
+        return not calls[rank]
+
+    assert group.run(run) == [True, True]
 
 
 def test_failed_sampling_does_not_send_or_update_generation(monkeypatch, engine):

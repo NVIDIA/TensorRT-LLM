@@ -9396,6 +9396,14 @@ class PyExecutor:
             return [flags]
         return [tuple(bool(v) for v in row) for row in rows]
 
+    def _context_step_votes(self, ok: bool, *flags:
+                            bool) -> list[tuple[bool, ...]]:
+        """Keep ranks on the same recovery path before the next collective."""
+        votes = self._context_votes(ok, self._fatal_error is not None, *flags)
+        if len({(success, fatal) for success, fatal, *_ in votes}) != 1:
+            raise RuntimeError("Context ranks disagree on the step outcome")
+        return votes
+
     def _configure_disagg_overlap_switches(self) -> None:
         """Select one CTX optimization for the worker's scheduling loop."""
         self._early_host_work = self._overlap_ctx_finish_first = False
@@ -9685,21 +9693,21 @@ class PyExecutor:
                     early = self._early_host_work and not self.is_warmup
                     can_fetch = False
                     if early:
-                        if batch_outputs is None or sample_state is None:
-                            if self.dist.world_size > 1:
-                                raise RuntimeError(
-                                    "Context forward or sampling failed before intake"
-                                )
-                            batch_outputs = sample_state = None
+                        step_ok = sample_state is not None
+                        ctx_only = step_ok and self._context_only(
+                            scheduled_batch)
+                        queue = self.executor_request_queue
+                        fetch_ok = (not self.control_requests
+                                    and not self.is_shutdown
+                                    and queue.batch_wait_timeout_ms == 0)
+                        votes = self._context_step_votes(
+                            step_ok, ctx_only, fetch_ok)
+                        if step_ok:
+                            early = all(ctx for _, _, ctx, _ in votes)
+                            can_fetch = all(fetch for _, _, _, fetch in votes)
                         else:
-                            votes = self._context_votes(
-                                self._context_only(scheduled_batch),
-                                not self.control_requests
-                                and not self.is_shutdown
-                                and self.executor_request_queue.
-                                batch_wait_timeout_ms == 0)
-                            early = all(ctx for ctx, _ in votes)
-                            can_fetch = all(fetch for _, fetch in votes)
+                            # The forward or sampler already failed the batch.
+                            batch_outputs = None
                     if batch_outputs is not None:
                         if self.perf_manager.enabled:
                             assert sample_timing is not None
@@ -11039,10 +11047,9 @@ class PyExecutor:
                                 scheduled_batch, previous_tensors_device)
 
                     self._stage_mark('forward')
+                    if self._overlap_ctx_finish_first and self.dist.world_size > 1:
+                        self._context_step_votes(batch_outputs is not None)
                     if batch_outputs is None:
-                        if self._overlap_ctx_finish_first and self.dist.world_size > 1:
-                            raise RuntimeError(
-                                "Forward failed during context overlap")
                         # _forward_step hit an exception; _handle_errors
                         # already failed the affected requests (the previous
                         # batch's included) and enqueued their error responses.

@@ -260,6 +260,37 @@ def test_finish_order(monkeypatch, case):
     assert ex.previous_batch.scheduled_requests is batch
 
 
+@pytest.mark.parametrize("case", ["both", "mixed", "mixed_fatal"])
+def test_finish_first_forward_failure(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    group = FakeDistGroup(world_size=2, tp_size=1, cp_size=2)
+    calls = [[], []]
+    workers = [
+        _executor(monkeypatch, log, finish_first=True, previous=None, batch=_batch(_request(1)))
+        for log in calls
+    ]
+
+    def run(rank: int) -> bool:
+        ex = workers[rank]
+        ex.dist = group.rank(rank)
+
+        def forward(*args: object) -> dict | None:
+            if case == "mixed_fatal" and rank == 1:
+                ex._fatal_error = RuntimeError("fatal")
+            return {"logits": None} if case == "mixed" and rank == 1 else None
+
+        ex._forward_step = Mock(side_effect=forward)
+        if case == "both":
+            ex._executor_loop_overlap()
+            assert ex._event_loop_completed
+        else:
+            with pytest.raises(RuntimeError, match="step outcome"):
+                ex._executor_loop_overlap()
+        ex._forward_step.assert_called_once()
+        return "sample" not in calls[rank] and ex.previous_batch is None
+
+    assert group.run(run) == [True, True]
+
+
 def test_finish_first_delivers_staged_responses_before_launch(monkeypatch):
     """Early first-token and staged transfer responses both flush before the next forward."""
     prev_req = _request(1)
