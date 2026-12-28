@@ -305,6 +305,7 @@ def test_hop_route_into_k2_cuda_graph_replay() -> None:
         _fill_slot(buf_cursor % N_BUF, p0)
         _fill_slot((buf_cursor + 1) % N_BUF, p1)
         buf_cursor += 2
+        s.wait_stream(torch.cuda.current_stream(device))
         with torch.cuda.stream(s):
             g.replay()
         torch.cuda.synchronize()

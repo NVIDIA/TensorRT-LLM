@@ -497,9 +497,10 @@ class GlmMoeHopRoute:
                         yw[p][3],
                     )
             px.fence_gpu()
+            cute.arch.fence_proxy("async.global")
             cute.arch.sync_threads()
             if tidx == 0:
-                px.st_u32(x_ready.toint() + Int64(s) * 4, tag)
+                px.st_release_gpu_u32(x_ready.toint() + Int64(s) * 4, tag)
 
         # ---- Ranking: CTA t of cluster 3 takes token t. Every expert's thread polls its score;
         # warp 0 bounds the eighth best from below by the eighth best of the 16 group maxima,
@@ -587,11 +588,11 @@ class GlmMoeHopRoute:
                         )
                         rex = s_sel[lane]
                         rwb = px.weight_bits_f32(s_val[lane], wtot, px.bits_f32(scale_bits))
-                        px.st_u32(
+                        px.st_relaxed_gpu_u32(
                             route_idw.toint() + Int64(s * TOPK + lane) * 4,
                             rex | (rwb << 10) | (tag << 26),
                         )
-                        px.st_u32(
+                        px.st_relaxed_gpu_u32(
                             route_ids.toint() + Int64(s * TOPK + lane) * 4,
                             rex | (tag << 26),
                         )

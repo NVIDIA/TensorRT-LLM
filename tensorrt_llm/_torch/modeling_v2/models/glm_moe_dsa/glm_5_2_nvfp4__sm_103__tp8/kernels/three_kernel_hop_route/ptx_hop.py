@@ -114,7 +114,7 @@ def poll_lo_u64(addr: Int64, *, loc=None, ip=None) -> Int64:
             " cvt.u32.u64 lo, $0;\n setp.eq.s32 p, lo, -2147483648;\n"
             " vote.sync.any.pred p, p, 0xffffffff;\n"
             " @p bra Lpolll${:uid};\n}",
-            "=l,l",
+            "=&l,l",
             loc,
             ip,
         )
@@ -147,6 +147,30 @@ def st_u64(addr: Int64, v: Int64, *, loc=None, ip=None) -> None:
 @dsl_user_op
 def st_u32(addr: Int64, v: Int32, *, loc=None, ip=None) -> None:
     _asm(None, [_i64(addr, loc, ip), _i32(v, loc, ip)], "st.global.b32 [$0], $1;", "l,r", loc, ip)
+
+
+@dsl_user_op
+def st_relaxed_gpu_u32(addr: Int64, v: Int32, *, loc=None, ip=None) -> None:
+    _asm(
+        None,
+        [_i64(addr, loc, ip), _i32(v, loc, ip)],
+        "st.relaxed.gpu.global.b32 [$0], $1;",
+        "l,r",
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
+def st_release_gpu_u32(addr: Int64, v: Int32, *, loc=None, ip=None) -> None:
+    _asm(
+        None,
+        [_i64(addr, loc, ip), _i32(v, loc, ip)],
+        "st.release.gpu.global.b32 [$0], $1;",
+        "l,r",
+        loc,
+        ip,
+    )
 
 
 @dsl_user_op

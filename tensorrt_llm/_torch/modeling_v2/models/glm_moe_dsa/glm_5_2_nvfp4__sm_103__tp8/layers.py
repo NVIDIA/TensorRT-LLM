@@ -111,8 +111,16 @@ class GlmMoE(Deepseekv3MoE):
         # Router logits come from at most one producer: the post-attention hop (the
         # argument), the router GEMM, or the native gate. None behind the three-kernel
         # hop-routing head, which already wrote K2's tagged routing words.
+        routed_into_hop = getattr(self, "_routed_into_hop", None)
         has_three_head = (
-            three_kernel_handover is not None
+            hidden_states_fp4 is None
+            and not self.use_dp
+            and not use_dp_padding
+            and not do_finalize
+            and routed_into_hop is not None
+            and dispatch.is_enabled("routed_moe")
+            and dispatch.is_enabled("routed_moe_into_hop")
+            and three_kernel_handover is not None
             and three_kernel_handover.rows == hidden_states.shape[0]
         )
         if router_logits is None and not has_three_head:
@@ -157,7 +165,6 @@ class GlmMoE(Deepseekv3MoE):
             # result straight into the hop's routed-input buffer (in the hop's mode) and
             # returns [buffer]; None keeps the raw tuple below. The hop is set only when every
             # TP rank enabled it.
-            routed_into_hop = getattr(self, "_routed_into_hop", None)
             if (
                 routed_into_hop is not None
                 and not do_finalize
@@ -682,7 +689,17 @@ class GlmDecoderLayer(_AdoptedLayerMixin, _PostAttentionHopMixin, DeepseekV3Deco
         routing_bias = self.mlp.gate.e_score_correction_bias if router_weight is not None else None
         # Opt-in (TRTLLM_GLM52_THREE_KERNEL=1): run the three-kernel hop-routing head directly on
         # the post-attention hop transport, producing normed rows, routing words, and NVFP4 rows.
-        if into_hop_published and self._into_hop is not None and router_weight is not None:
+        if (
+            into_hop_published
+            and self._into_hop is not None
+            and router_weight is not None
+            and self.post_moe_hop is not None
+            and self.fusion_config.POST_MOE_FUSION
+            and self.mlp.experts.has_nvfp4
+            and self.post_moe_hop.can_run(residual.shape[0])
+            and dispatch.is_enabled("routed_moe")
+            and dispatch.is_enabled("routed_moe_into_hop")
+        ):
             head_out = three_kernel_routed.hop_route_head(
                 self.mlp, self._into_hop, residual, self.post_attention_layernorm, router_weight
             )

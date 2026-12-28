@@ -30,7 +30,11 @@ def load(model: "ModelingV2Glm52Nvfp4Sm103Tp8", weights: Any) -> None:
         for layer in model.model.layers:
             experts = getattr(getattr(layer, "mlp", None), "experts", None)
             owner = getattr(experts, "backend", experts)
-            if owner is None or not hasattr(owner, "fc31_alpha"):
+            if (
+                owner is None
+                or not hasattr(owner, "fc31_alpha")
+                or not hasattr(owner, "fc31_scale_c")
+            ):
                 continue
 
             def load_and_attach(weights, *args, _load=owner.load_weights, _owner=owner, **kwargs):
