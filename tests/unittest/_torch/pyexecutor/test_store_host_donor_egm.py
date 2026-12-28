@@ -259,15 +259,10 @@ def test_measured_lend_counts_each_egm_segment(tmp_path):
         shd.plan_shares(0, 0, [0, 1], 0, 4), node, measured=shd.MeasuredAuto(), probes=probes
     )
     segments = []
-    # Pending through every segment of the lend, cleared once it settles.
-    donor._egm_pending = True
     assert donor._auto_lend_egm_locked(0, 10 * GIB, segments) == 10 * GIB
     assert donor._auto_lent == 10 * GIB and segments[0]["bytes"] == 10 * GIB
     (unit,) = shd.NodeRegistry(probes.registry_path, "nojob").units().values()
-    assert unit["lent"] == 10 * GIB and unit["weight"] == 2 and unit["egm_pending"]
-    donor._auto_settle(locked=True)
-    (unit,) = shd.NodeRegistry(probes.registry_path, "nojob").units().values()
-    assert not unit["egm_pending"]
+    assert unit["lent"] == 10 * GIB and unit["weight"] == 2
 
 
 def test_measured_lend_reports_a_failed_egm_setup_and_stops(tmp_path):
@@ -474,9 +469,6 @@ def test_uncharged_startup_segment_of_a_measured_donor_reaches_the_registry(logs
     units = shd.NodeRegistry(probes.registry_path, "nojob").units().values()
     assert any(unit.get("egm_uncharged") is True for unit in units)
     assert donor.close()
-    # The segment stays allocated until the process exits, and so does its notice.
-    units = shd.NodeRegistry(probes.registry_path, "nojob").units().values()
-    assert any(unit.get("egm_uncharged") is True for unit in units)
 
 
 def test_an_uncharged_startup_segment_that_cannot_be_published_fails_startup(
@@ -503,9 +495,6 @@ def test_an_uncharged_startup_segment_that_cannot_be_published_fails_startup(
         donor.wait_startup()
     assert "cannot publish an uncharged EGM segment" in str(error.value.__cause__)
     assert donor._egm_stop == "egm_uncharged"
-    # The pending notice written before the segment keeps the job's other donors holding.
-    (unit,) = shd.NodeRegistry(probes.registry_path, "nojob").units().values()
-    assert unit["egm_pending"]
     donor.close()
 
 

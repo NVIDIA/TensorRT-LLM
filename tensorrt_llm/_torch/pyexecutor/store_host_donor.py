@@ -1334,9 +1334,9 @@ class NodeRegistry:
                     continue
                 except PermissionError:
                     pass
-            elif str(unit.get("job")) != self.job or unit.get("retained") is True:
-                # Another job's process this namespace cannot see, or a closed
-                # donor's notice: kept while its owner refreshes it.
+            elif str(unit.get("job")) != self.job:
+                # Another job's process this namespace cannot see: kept while
+                # its owner refreshes it.
                 stamp = unit.get("ts")
                 quiet = unit.get("quiet_s", 0)
                 if not isinstance(quiet, (int, float)) or quiet < 0:
@@ -1718,10 +1718,6 @@ class StoreHostDonor:
         self.wait_traffic = False
         self._unit_key = f"{socket.gethostname()}:{os.getpid()}:{rank}:{id(self):x}"
         self._auto_lent = 0
-        #: EGM segments are being set up whose charge is not known yet.
-        self._egm_pending = False
-        #: Closed with an uncharged EGM segment, which stays until the process exits.
-        self._egm_retained = False
         self._auto_passes = 0
         self._auto_samples: deque = deque()
         self._auto_retries = 0
@@ -2198,20 +2194,23 @@ class StoreHostDonor:
         now = node_obtainable_bytes(self._meminfo(node))
         node_taken = None if was is None or now is None else was - now
         egm = {"cgroup_delta": cgroup_delta, "node_taken": node_taken}
+        publish = False
         if node_taken is None and self._egm_stop is None:
             # No node reading: nothing this donor lends can be measured.
             self._egm_stop = "egm_unmeasured"
+            publish = self.measured is not None
         limited = (
             job_before_info.get("limit") is not None or job_after_info.get("limit") is not None
         )
         if cgroup_delta is None and limited and self._egm_stop is None:
             # Its charge could not be read under a cgroup limit: lend no more
-            # on memory that cannot be measured.
+            # on memory that cannot be measured, and neither may the job's
+            # other measured donors on the node.
             self._egm_stop = "egm_unmeasured"
+            publish = self.measured is not None
         # Judged against the segment's own size, so a small change in usage
         # elsewhere cannot trip it.
         threshold = EGM_CHARGED_FRACTION * reg.bytes
-        publish = False
         if (
             cgroup_delta is not None
             and node_taken is not None
@@ -2267,25 +2266,7 @@ class StoreHostDonor:
         node = self.numa_nodes[self.local_rank * len(self.numa_nodes) // self.local_size]
         # Under the connector's address when it sets one, as its own mount would.
         reg = _Registration("startup_adopted", DonorShare(node, size, 0), size, hostname=hostname)
-        if self.measured is not None:
-            # The segment may turn out uncharged: pending until it is set up,
-            # and no segment if that cannot be recorded.
-            self._egm_pending = True
-            try:
-                with self._node_serialized():
-                    self._auto_put()
-            except (OSError, RuntimeError, ValueError) as error:
-                self._egm_pending = False
-                raise RuntimeError(
-                    f"{LOG_TAG}: late_measured cannot use the node registry: {error}"
-                ) from error
-            try:
-                self._open_client(reg)
-            finally:
-                if self._egm_pending:
-                    self._auto_settle(locked=False)
-        else:
-            self._open_client(reg)
+        self._open_client(reg)
         if reg not in self._registrations:
             if self._egm_stop is not None:
                 # Lending stopped: this rank's connector provides no segment.
@@ -2542,8 +2523,6 @@ class StoreHostDonor:
         def target():
             try:
                 self._register_startup()
-                if self._egm_pending:
-                    self._auto_settle(locked=False)
             except _Stopped:
                 return
             except BaseException as error:  # noqa: BLE001 - surfaced by wait_startup
@@ -3053,18 +3032,10 @@ class StoreHostDonor:
             "cgroup": cgroup_identity(self._job_memory().get("path")),
             # Read by every measured donor of the job on the node, whatever its
             # server: their shared cgroup reading misses this memory too.
-            "egm_uncharged": self._egm_stop == "egm_uncharged",
-            # EGM segments whose charge is not known yet: the job's other
-            # donors hold until a later write clears it.
-            "egm_pending": self._egm_pending,
-            # Written at close: a reader in another PID namespace cannot tell
-            # when the process exits, so it keeps the notice for STALE_SECONDS.
-            "retained": self._egm_retained,
+            "egm_uncharged": self._egm_stop in ("egm_uncharged", "egm_unmeasured"),
             # Samples refresh the entry only once the late delay and the wait
             # for traffic are over: other jobs keep it that much longer.
-            "quiet_s": 0
-            if self._egm_retained
-            else self.late_delay_seconds + self.measured.traffic_timeout_seconds,
+            "quiet_s": self.late_delay_seconds + self.measured.traffic_timeout_seconds,
         }
         return registry.put(self._unit_key, unit)
 
@@ -3082,8 +3053,6 @@ class StoreHostDonor:
             raise RuntimeError(
                 f"{LOG_TAG}: late_measured needs the node registry beside a shared node lock"
             )
-        # Startup EGM segments may turn out uncharged: pending until they are set up.
-        self._egm_pending = self.egm
         try:
             with self._node_serialized():
                 self._auto_put()
@@ -3107,20 +3076,6 @@ class StoreHostDonor:
                 f"{LOG_TAG}: late_measured cannot use the node registry {registry.path}: {error}"
             ) from error
 
-    def _auto_settle(self, locked: bool) -> None:
-        """Clear the pending notice once the EGM segments being set up are
-        recorded, uncharged or not. A failed write keeps the job's other
-        donors holding until a later write succeeds."""
-        self._egm_pending = False
-        try:
-            if locked:
-                self._auto_put()
-            else:
-                with self._node_serialized():
-                    self._auto_put()
-        except (OSError, RuntimeError, ValueError) as error:
-            logger.error(f"{LOG_TAG}_AUTO_FAILED registry rank={self.rank}: {error}")
-
     def _auto_unregister(self) -> None:
         registry = self._auto_registry()
         if registry is None:
@@ -3129,13 +3084,7 @@ class StoreHostDonor:
             # Runs at close, after the stop is set: wait for the lock on an
             # event of its own, bounded by the holder timeout in `_acquire`.
             with node_lock(self._node_lock_path, threading.Event()):
-                if self._egm_stop == "egm_uncharged" or self._egm_pending:
-                    # An uncharged (or possibly uncharged) EGM segment stays
-                    # allocated until the process exits, and so does its notice.
-                    self._egm_retained = True
-                    self._auto_put()
-                else:
-                    registry.remove(self._unit_key)
+                registry.remove(self._unit_key)
         except (OSError, RuntimeError, ValueError, _Stopped) as error:
             logger.warning(f"{LOG_TAG}_AUTO: cannot leave the node registry: {error}")
 
@@ -3192,11 +3141,6 @@ class StoreHostDonor:
             "active_gpus": sum(float(u.get("weight", 0)) for u in units.values()),
             "donors_on_node": len(units),
             "lent_node": sum(int(u.get("lent", 0)) for u in units.values()),
-            "egm_pending": any(
-                unit.get("egm_pending") is True
-                for key, unit in units.items()
-                if key != self._unit_key
-            ),
             "memtotal": meminfo.get("MemTotal"),
             "node_gpus": node_gpu_count(probes.gpu_proc_dir, probes.dev_dir),
             "cgroup_limit": job.get("limit"),
@@ -3282,9 +3226,6 @@ class StoreHostDonor:
             missing = [k for k in ("memtotal", "node_gpus", "usage") if not node.get(k)]
             if node and (missing or node["active_gpus"] <= 0):
                 reason = "unknown_" + "_".join(missing or ["active_gpus"])
-            elif node and node["egm_pending"]:
-                # Another donor's EGM lend may be uncharged and not yet published.
-                reason = "egm_pending"
             elif node:
                 active = node["active_gpus"]
                 per_gpu = node["memtotal"] / node["node_gpus"]
@@ -3313,19 +3254,13 @@ class StoreHostDonor:
                     # An EGM segment can turn out uncharged, which the job's
                     # other servers learn only through the registry: lend only
                     # while it takes writes.
-                    self._egm_pending = True
                     try:
                         self._auto_put()
                     except (OSError, RuntimeError, ValueError) as error:
-                        self._egm_pending = False
                         amount, reason = 0, "registry_unwritable"
                         logger.error(f"{LOG_TAG}_AUTO_FAILED registry rank={self.rank}: {error}")
                 if amount > 0:
-                    try:
-                        amount, segments = self._auto_lend_locked(amount)
-                    finally:
-                        if self._egm_pending:
-                            self._auto_settle(locked=True)
+                    amount, segments = self._auto_lend_locked(amount)
                     record["segments"] = segments
                     record["lend_failed"] = any(
                         seg.get("failures") or seg.get("short") for seg in segments
