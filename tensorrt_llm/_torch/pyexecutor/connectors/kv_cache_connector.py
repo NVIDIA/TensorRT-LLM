@@ -1910,6 +1910,8 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             raise RuntimeError("Cannot reset connector state while a load owns the allocation")
         self.release_prefix_reservation(request)
         self.scheduler_output_manager.reset_request(request.request_id)
+        # An abandoned allocation is never bound: the TP ranks compare only live ones.
+        self._reported_allocations.pop(request.request_id, None)
         self.finished_async_loading_requests.pop(request.request_id, None)
         self._deferred_load_terminations.pop(request.request_id, None)
         # The connector's own per-request state is keyed to the allocation too.

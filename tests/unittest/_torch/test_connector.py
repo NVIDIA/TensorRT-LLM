@@ -391,6 +391,46 @@ def test_metadata_is_bound_only_onto_the_leader_s_page_slots(
 
 
 @pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
+def test_an_empty_pass_repeat_call_and_a_reset_allocation_stay_in_step(
+        mpi_pool_executor):
+    """An empty pass broadcasts once: its repeat metadata call enters no
+    collective, so the next pass pairs with the leader. An allocation reset
+    before it was bound (here only on the follower, request 7) is not
+    compared."""
+
+    def test():
+        from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
+            RequestData, SchedulerOutput)
+
+        scheduler = MagicMock() if mpi_rank() == 0 else None
+        if scheduler is not None:
+            scheduler.build_connector_meta.return_value = "metadata"
+        worker = MagicMock()
+        manager = KvCacheConnectorManager(worker, scheduler=scheduler)
+        manager.handle_metadata()
+        manager.handle_metadata(first_in_pass=False)
+        worker.bind_connector_meta.assert_not_called()
+        if mpi_rank() == 1:
+            abandoned = _order_test_request(7)
+            manager.update_state_after_alloc(abandoned, [], [[3]])
+            manager.reset_request_state(abandoned)
+        req = _order_test_request(1)
+        manager.update_state_after_alloc(req, [], [[0]])
+        manager.set_scheduler_output(
+            SchedulerOutput(new_requests=[
+                RequestData(request_id=1,
+                            new_tokens=[],
+                            new_block_ids=[8],
+                            computed_position=0,
+                            num_scheduled_tokens=16)
+            ]))
+        manager.handle_metadata()
+        worker.bind_connector_meta.assert_called_once_with("metadata")
+
+    run_across_mpi(mpi_pool_executor, test, 2)
+
+
+@pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
 def test_request_finished_checks_the_save_source_pages(mpi_pool_executor):
     """A follower whose finished request holds other pages than the leader's
     fails instead of taking the leader's save decision for them."""
