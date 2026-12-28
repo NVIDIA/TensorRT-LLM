@@ -669,10 +669,9 @@ def test_prefetch_files_emits_progress_heartbeat(tmp_path, monkeypatch):
 
     monkeypatch.setattr(wl, "_PREFETCH_CHUNK_SIZE_BYTES", mmap.PAGESIZE)
     monkeypatch.setattr(wl, "_PREFETCH_LOG_INTERVAL_SEC", 0.0)
-    # prefetch_files shards its input across local MPI ranks; pin to a single
+    # prefetch_files shards its input across the local ranks; pin to a single
     # rank so the asserted file set does not depend on how tests are launched.
-    monkeypatch.setattr(wl, "local_mpi_rank", lambda: 0)
-    monkeypatch.setattr(wl, "local_mpi_size", lambda: 1)
+    single_rank = mock.Mock(**{"Get_rank.return_value": 0, "Get_size.return_value": 1})
     files = []
     for i in range(3):
         file = tmp_path / f"model-0000{i}-of-00003.safetensors"
@@ -680,7 +679,7 @@ def test_prefetch_files_emits_progress_heartbeat(tmp_path, monkeypatch):
         files.append(str(file))
 
     with mock.patch.object(wl.logger, "info") as info:
-        HfWeightLoader().prefetch_files(files)
+        HfWeightLoader().prefetch_files(files, single_rank)
 
     progress_logs = [call for call in info.call_args_list if "Prefetch progress" in str(call)]
     # Every chunk logs when the interval is zero: 3 files x 4 KB at a 1 KB

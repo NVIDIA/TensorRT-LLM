@@ -1649,6 +1649,11 @@ class HfWeightLoader(BaseWeightLoader):
         """
         # Find out the files to prefetch for the current rank.
         # Each rank loads files with indices local_rank, local_rank + local_mpi_size, local_rank + 2*local_mpi_size, etc.
+        if (local_communicator is None and ENABLE_MULTI_DEVICE
+                and not mpi_disabled()):
+            # The prefetch collectives use the node communicator. Its rank
+            # needs no GPU, unlike local_mpi_rank().
+            local_communicator = local_mpi_comm()
         if local_communicator is None:
             rank, size = local_mpi_rank(), local_mpi_size()
             if mpi_disabled():
