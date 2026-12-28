@@ -611,6 +611,7 @@ def test_constructor_initializes_remote_tail_adp_before_starting_worker(
         SimpleNamespace(
             get_status_dump=Mock(),
             reads_unique_tokens=False,
+            set_queued_request_lookup=Mock(),
             set_execution_stream=lambda stream: False,
         )
         if has_transceiver
