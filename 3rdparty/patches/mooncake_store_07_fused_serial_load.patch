@@ -23,7 +23,7 @@ index 2c0a0d18..aa276ab6 100644
      return v % kOffsetLoadAlignment == 0;
  }
 diff --git a/mooncake-store/src/storage_backend.cpp b/mooncake-store/src/storage_backend.cpp
-index 40197c7a..e556925b 100644
+index 846181a5..edefd81b 100644
 --- a/mooncake-store/src/storage_backend.cpp
 +++ b/mooncake-store/src/storage_backend.cpp
 @@ -5783,8 +5783,86 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::BatchLoad(

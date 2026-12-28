@@ -1,8 +1,8 @@
 diff --git a/mooncake-integration/store/store_py.cpp b/mooncake-integration/store/store_py.cpp
-index bfc4dbfa..78fc7531 100644
+index 0547743c..f73c936b 100644
 --- a/mooncake-integration/store/store_py.cpp
 +++ b/mooncake-integration/store/store_py.cpp
-@@ -2596,6 +2596,14 @@ PYBIND11_MODULE(_store, m) {
+@@ -2621,6 +2621,14 @@ PYBIND11_MODULE(_store, m) {
                   return real_client ? real_client->get_offload_rpc_read_count()
                                      : 0;
               })
@@ -25,7 +25,7 @@ index 71752f84..63792dd5 100644
          return offload_rpc_read_count_.load(std::memory_order_relaxed);
      }
  
-+    // [StoreE8] Calls whose SSD owners were read in parallel.
++    // [ParallelOwners] Calls whose SSD owners were read in parallel.
 +    int64_t get_owner_parallel_get_count() const {
 +        return owner_parallel_get_count_.load(std::memory_order_relaxed);
 +    }
@@ -148,7 +148,7 @@ index b1cf8ad6..10d4abaa 100644
 +                }
 +            }
 +        };
-+    // [StoreE8] Walk this call's SSD owners in parallel (one thread per owner)
++    // [ParallelOwners] Walk this call's SSD owners in parallel (one thread per owner)
 +    // and overlap them with the memory BatchGet below, instead of memory
 +    // first and then one owner after another. Same keys, bytes, owners and
 +    // destinations; only the order of the transfers changes.
@@ -159,9 +159,9 @@ index b1cf8ad6..10d4abaa 100644
 +        (offload_objects.size() > 1 || !valid_operations.empty()) &&
 +        EnvFlagDefaultOn("MOONCAKE_GET_PARALLEL_OWNERS");
 +    if (parallel_owners) {
-+        static std::once_flag e8_logged;
-+        std::call_once(e8_logged, [] {
-+            LOG(INFO) << "[StoreE8] per-owner parallel get engaged";
++        static std::once_flag parallel_owners_logged;
++        std::call_once(parallel_owners_logged, [] {
++            LOG(INFO) << "[ParallelOwners] per-owner parallel get engaged";
 +        });
 +        owner_parallel_get_count_.fetch_add(1, std::memory_order_relaxed);
 +        int device = -1;
@@ -187,7 +187,7 @@ index b1cf8ad6..10d4abaa 100644
 +                owner_tasks.push_back(
 +                    std::async(std::launch::async, std::move(task)));
 +            } catch (const std::system_error &e) {
-+                LOG(WARNING) << "[StoreE8] thread start failed (" << e.what()
++                LOG(WARNING) << "[ParallelOwners] thread start failed (" << e.what()
 +                             << "); reading owner " << endpoint << " inline";
 +                read_offload_owner(endpoint, objects);
 +            }

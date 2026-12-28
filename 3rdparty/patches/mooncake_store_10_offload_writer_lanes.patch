@@ -6,7 +6,7 @@ index ca579d2e..91e86e7f 100644
  #define MOONCAKE_CRC32C_HAVE_SSE42 1
  #endif
  
-+// SSDW2: Armv8 CRC32C instructions (crc32cx/crc32cb). Same polynomial and
++// Armv8 CRC32C instructions (crc32cx/crc32cb). Same polynomial and
 +// reflection as the tables, so the value is bit-identical; selected at run
 +// time from HWCAP. MOONCAKE_CRC32C_SOFTWARE=1 forces the table path.
 +#if defined(__aarch64__) && defined(__linux__) && \
@@ -67,16 +67,16 @@ index ca579d2e..91e86e7f 100644
      __builtin_cpu_init();
      if (__builtin_cpu_supports("sse4.2")) return ExtendSse42;
 diff --git a/mooncake-store/include/storage_backend.h b/mooncake-store/include/storage_backend.h
-index 5f42028d..dd929b1f 100644
+index 305b4f30..335f893a 100644
 --- a/mooncake-store/include/storage_backend.h
 +++ b/mooncake-store/include/storage_backend.h
-@@ -1657,6 +1657,17 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
+@@ -1659,6 +1659,17 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
      // writes (offset_parallel_write.h).
      bool serial_offload_{true};
      std::unique_ptr<detail::OffsetWriterPool> writer_pool_;
 +    size_t writer_pool_threads_{0};
 +
-+    // SSDW2: write lanes while serial_offload_ (MOONCAKE_OFFLOAD_WRITERS,
++    // write lanes while serial_offload_ (MOONCAKE_OFFLOAD_WRITERS,
 +    // offset_parallel_write.h); 1 = serial loop.
 +    size_t offload_writers_{1};
 +    std::atomic<int64_t> lane_flushes_{0};
@@ -86,9 +86,9 @@ index 5f42028d..dd929b1f 100644
 +    // Write lanes BatchOffload uses now (1 = serial loop).
 +    size_t OffloadLanes() const;
  
-     // R1 second chance (offset_second_chance.h); MOONCAKE_OFFSET_SECOND_CHANCE
+     // Second chance (offset_second_chance.h); MOONCAKE_OFFSET_SECOND_CHANCE
      // at construction, default off.
-@@ -1679,6 +1690,16 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
+@@ -1681,6 +1692,16 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
      void SetSerialBatchLoadForTest(bool serial) { serial_batch_load_ = serial; }
      void SetSerialOffloadForTest(bool serial) { serial_offload_ = serial; }
      bool SerialOffloadForTest() const { return serial_offload_; }
@@ -113,7 +113,7 @@ index 40e424c7..06efa1f7 100644
      return !(v && std::strcmp(v, "0") == 0);
  }
  
-+// SSDW2: write lanes per SSD owner while offloads are serial (the default;
++// write lanes per SSD owner while offloads are serial (the default;
 +// MOONCAKE_OFFSET_SERIAL_OFFLOAD unset or 1). The serial loop writes one record at a time
 +// (CRC inline, unaligned head -> bounce copy, queue depth 1), ~1.4 GB/s per
 +// owner. N lanes run the parallel path above with N threads (caller + N-1)
@@ -143,7 +143,7 @@ index 40e424c7..06efa1f7 100644
  // runs jobs, so RunAll never waits on an idle pool.
  class OffsetWriterPool {
 diff --git a/mooncake-store/src/storage_backend.cpp b/mooncake-store/src/storage_backend.cpp
-index e556925b..2af7e79c 100644
+index edefd81b..f4cc3396 100644
 --- a/mooncake-store/src/storage_backend.cpp
 +++ b/mooncake-store/src/storage_backend.cpp
 @@ -3672,9 +3672,17 @@ OffsetAllocatorStorageBackend::OffsetAllocatorStorageBackend(
@@ -155,7 +155,7 @@ index e556925b..2af7e79c 100644
                << (serial_offload_ ? "serial"
                                    : "parallel (MOONCAKE_OFFSET_SERIAL_OFFLOAD=0)");
 +    if (serial_offload_) {
-+        LOG(INFO) << "[SSDW2] offset backend offload write lanes="
++        LOG(INFO) << "[SsdWriters] offset backend offload write lanes="
 +                  << offload_writers_
 +                  << (offload_writers_ > 1
 +                          ? " (MOONCAKE_OFFLOAD_WRITERS; 1 = serial loop)"
@@ -180,7 +180,7 @@ index e556925b..2af7e79c 100644
  
      // ---- Parallel writes (offset_parallel_write.h) ----
 -    const bool parallel_writes = !serial_offload_;
-+    // SSDW2: lanes = kOffsetWriters (SERIAL_OFFLOAD off) or
++    // lanes = kOffsetWriters (SERIAL_OFFLOAD off) or
 +    // MOONCAKE_OFFLOAD_WRITERS (serial offloads); 1 lane = serial loop.
 +    const size_t lanes = OffloadLanes();
 +    const bool parallel_writes = lanes > 1;
@@ -200,7 +200,7 @@ index e556925b..2af7e79c 100644
 +            writer_pool_ =
 +                std::make_unique<detail::OffsetWriterPool>(lanes - 1);
 +            writer_pool_threads_ = lanes - 1;
-+            LOG(INFO) << "[SSDW2] offload writer pool engaged lanes=" << lanes
++            LOG(INFO) << "[SsdWriters] offload writer pool engaged lanes=" << lanes
 +                      << " group=" << detail::kOffsetWriteGroup;
 +        }
 +        lane_flushes_.fetch_add(1, std::memory_order_relaxed);

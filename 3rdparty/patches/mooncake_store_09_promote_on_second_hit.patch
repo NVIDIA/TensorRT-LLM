@@ -1,5 +1,5 @@
 diff --git a/mooncake-store/include/file_storage.h b/mooncake-store/include/file_storage.h
-index f49bf581..f27b6797 100644
+index d2f05016..bc9439f9 100644
 --- a/mooncake-store/include/file_storage.h
 +++ b/mooncake-store/include/file_storage.h
 @@ -4,6 +4,7 @@
@@ -29,10 +29,10 @@ index f49bf581..f27b6797 100644
      void ParEnqueue(const std::shared_ptr<AllocatedBatch>& batch);
      void ParWorker();
 diff --git a/mooncake-store/src/file_storage.cpp b/mooncake-store/src/file_storage.cpp
-index 6093bd50..dd1ae3c7 100644
+index 8185922d..00f8f179 100644
 --- a/mooncake-store/src/file_storage.cpp
 +++ b/mooncake-store/src/file_storage.cpp
-@@ -184,11 +184,20 @@ FileStorage::FileStorage(const FileStorageConfig& config,
+@@ -188,11 +188,20 @@ FileStorage::FileStorage(const FileStorageConfig& config,
          if (const char* n = std::getenv("MOONCAKE_PAR_THREADS")) {
              par_threads_n_ = std::max(1, std::atoi(n));
          }
@@ -54,7 +54,7 @@ index 6093bd50..dd1ae3c7 100644
      }
      if (promotion_local_only_) {
          LOG(WARNING) << "[SsdRdma] promotions local-only (CPU memcpy into "
-@@ -2173,6 +2182,10 @@ void FileStorage::ParEnqueue(const std::shared_ptr<AllocatedBatch>& batch) {
+@@ -2255,6 +2264,10 @@ void FileStorage::ParEnqueue(const std::shared_ptr<AllocatedBatch>& batch) {
      {
          std::lock_guard<std::mutex> lk(par_mu_);
          for (const auto& [storage_key, slice] : batch->slices) {
@@ -65,7 +65,7 @@ index 6093bd50..dd1ae3c7 100644
              if (now_ns < par_pressure_until_ns_.load(std::memory_order_relaxed)) {
                  par_drop_pressure_.fetch_add(1, std::memory_order_relaxed);
                  continue;
-@@ -2187,6 +2200,27 @@ void FileStorage::ParEnqueue(const std::shared_ptr<AllocatedBatch>& batch) {
+@@ -2269,6 +2282,27 @@ void FileStorage::ParEnqueue(const std::shared_ptr<AllocatedBatch>& batch) {
      par_cv_.notify_all();
  }
  
@@ -93,7 +93,7 @@ index 6093bd50..dd1ae3c7 100644
  size_t FileStorage::ParDropAll() {
      std::deque<ParItem> dropped;
      {
-@@ -2230,6 +2264,7 @@ void FileStorage::ParMaybeLog(bool force) {
+@@ -2312,6 +2346,7 @@ void FileStorage::ParMaybeLog(bool force) {
      if (!force && now - last < 10'000'000'000LL) return;
      if (!force && !par_last_log_ns_.compare_exchange_strong(last, now)) return;
      LOG(WARNING) << "[PAR] promoted=" << par_promoted_.load()

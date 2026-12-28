@@ -1,5 +1,5 @@
 diff --git a/mooncake-store/include/file_storage.h b/mooncake-store/include/file_storage.h
-index aa087e4c..f49bf581 100644
+index e9702a23..d2f05016 100644
 --- a/mooncake-store/include/file_storage.h
 +++ b/mooncake-store/include/file_storage.h
 @@ -1,6 +1,9 @@
@@ -56,10 +56,10 @@ index aa087e4c..f49bf581 100644
       * @brief Partition drained-but-unbucketed offload tasks into NACKs vs
       * carries (pure function; extracted for direct unit testing).
 diff --git a/mooncake-store/src/file_storage.cpp b/mooncake-store/src/file_storage.cpp
-index a3eb0448..6093bd50 100644
+index 478d02fa..8185922d 100644
 --- a/mooncake-store/src/file_storage.cpp
 +++ b/mooncake-store/src/file_storage.cpp
-@@ -172,6 +172,24 @@ FileStorage::FileStorage(const FileStorageConfig& config,
+@@ -176,6 +176,24 @@ FileStorage::FileStorage(const FileStorageConfig& config,
          const char* inline_env = std::getenv("MOONCAKE_PROMOTION_INLINE");
          promotion_inline_ = !(inline_env && std::strcmp(inline_env, "0") == 0);
      }
@@ -84,7 +84,7 @@ index a3eb0448..6093bd50 100644
      if (promotion_local_only_) {
          LOG(WARNING) << "[SsdRdma] promotions local-only (CPU memcpy into "
                          "this client's DRAM segment; needs MC_STORE_MEMCPY=1)";
-@@ -228,6 +246,14 @@ FileStorage::~FileStorage() {
+@@ -232,6 +250,14 @@ FileStorage::~FileStorage() {
      if (promotion_thread_.joinable()) {
          promotion_thread_.join();
      }
@@ -99,7 +99,7 @@ index a3eb0448..6093bd50 100644
      if (restore_cache_) restore_cache_->Clear();
      client_buffer_gc_running_ = false;
      if (client_buffer_gc_thread_.joinable()) {
-@@ -402,6 +428,12 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
+@@ -406,6 +432,12 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
          promotion_thread_ =
              std::thread(&FileStorage::PromotionThreadFunc, this);
      }
@@ -112,7 +112,7 @@ index a3eb0448..6093bd50 100644
      client_buffer_gc_running_.store(true);
      client_buffer_gc_thread_ =
          std::thread(&FileStorage::ClientBufferGCThreadFunc, this);
-@@ -1372,6 +1404,62 @@ tl::expected<void, ErrorCode> FileStorage::PromoteOneKeyFromLocalDisk(
+@@ -1398,6 +1430,62 @@ tl::expected<void, ErrorCode> FileStorage::PromoteOneKeyFromLocalDisk(
      return {};
  }
  
@@ -175,7 +175,7 @@ index a3eb0448..6093bd50 100644
  tl::expected<void, ErrorCode> FileStorage::PrefetchKeys(
      const std::vector<std::string>& keys, const std::vector<int64_t>& sizes,
      bool* dram_pressure, PrefetchKeyCallback on_key_done,
-@@ -1987,6 +2075,11 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
+@@ -2068,6 +2156,11 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
              restore_cache_->Clear();
              alloc_result = allocator.allocate(alloc_size);
          }
@@ -187,8 +187,8 @@ index a3eb0448..6093bd50 100644
          if (!alloc_result) {
              return tl::make_unexpected(ErrorCode::BUFFER_OVERFLOW);
          }
-@@ -2068,9 +2161,85 @@ bool FileStorage::ReleaseBuffer(uint64_t batch_id) {
-             restore_cache_->Insert(storage_key, batch, slice.ptr, slice.size);
+@@ -2150,9 +2243,85 @@ bool FileStorage::ReleaseBuffer(uint64_t batch_id) {
+                                    static_cast<size_t>(batch->total_size));
          }
      }
 +    if (par_enabled_) {
