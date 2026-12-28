@@ -80,46 +80,67 @@ def test_cached_model_loader_returns_model_dir(tmp_path):
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("embedded", [True, False])
+@pytest.mark.parametrize(
+    "case", ["embedded", "standalone", "ancestral", "metadata_only"])
 def test_moe_replica_hub_draft_checked_after_download(monkeypatch, tmp_path,
-                                                      embedded):
-    from tensorrt_llm._torch.pyexecutor.config_utils import \
-        validate_moe_replica_layout
+                                                      case):
     from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig
 
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.flashinfer_utils.IS_FLASHINFER_AVAILABLE", True)
     repo = "example/replica-draft"
     draft = tmp_path / "draft"
     draft.mkdir()
-    key = "mtp.0.weight" if embedded else "model.layers.0.weight"
+    key = "model.layers.0.weight" if case == "standalone" else "mtp.0.weight"
     (draft / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": {
             key: "model.safetensors"
         }}))
-    args = TorchLlmArgs(model=str(tmp_path),
-                        gpus_per_node=4,
-                        tensor_parallel_size=8,
-                        moe_expert_parallel_size=1,
-                        moe_replica_size=3,
-                        modeling_v2="off",
-                        disable_mm_encoder=True,
-                        skip_tokenizer_init=True,
-                        speculative_config=DSparkDecodingConfig(
-                            max_draft_len=5, speculative_model=repo))
-    spec = args.speculative_config
-    assert isinstance(spec, DSparkDecodingConfig)
-    assert not spec.draft_is_embedded_in_target
-    validate_moe_replica_layout(args)
     download = MagicMock(return_value=draft)
     monkeypatch.setattr("tensorrt_llm.llmapi.llm_utils.download_hf_model",
                         download)
-    loader = CachedModelLoader(args, is_attached_frontend=True)
-    if embedded:
-        assert loader() == tmp_path
+    monkeypatch.setattr(llm_module, "mpi_disabled", lambda: False)
+    # Use the real constructor and loader without creating an MPI pool.
+    if case == "metadata_only":
+        monkeypatch.delenv("TLLM_EXECUTOR_ATTACH_INFO", raising=False)
+        monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", "localhost:8000")
     else:
-        with pytest.raises(ValueError, match="embedded DSpark"):
-            loader()
-    download.assert_called_once_with(repo, None)
-    assert spec.draft_is_embedded_in_target is embedded
+        monkeypatch.delenv("TLLM_ENGINE_ENDPOINT", raising=False)
+        monkeypatch.setenv("TLLM_EXECUTOR_ATTACH_INFO", "attached")
+
+    class Loaded(Exception):
+        pass
+
+    def stop_after_loading(llm):
+        assert llm.args.speculative_config.draft_is_embedded_in_target
+        raise Loaded
+
+    monkeypatch.setattr(_TorchLLM, "_try_load_tokenizer", stop_after_loading)
+    spec = DSparkDecodingConfig(
+        max_draft_len=5,
+        speculative_model=repo,
+        use_rejection_sampling=case == "ancestral",
+        use_ancestral_draft_sampling=case == "ancestral")
+    errors = {
+        "standalone": "embedded DSpark",
+        "ancestral": "ancestral draft sampling",
+        "metadata_only": "resolved local DSpark",
+    }
+    with pytest.raises(Loaded if case == "embedded" else ValueError,
+                       match=errors.get(case)):
+        llm_module.LLM(model=str(tmp_path),
+                       gpus_per_node=4,
+                       tensor_parallel_size=8,
+                       moe_expert_parallel_size=1,
+                       moe_replica_size=3,
+                       modeling_v2="off",
+                       disable_mm_encoder=True,
+                       skip_tokenizer_init=True,
+                       speculative_config=spec)
+    if case in ("ancestral", "metadata_only"):
+        download.assert_not_called()
+    else:
+        download.assert_called_once_with(repo, None)
 
 
 @pytest.mark.cpu_only

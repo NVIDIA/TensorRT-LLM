@@ -570,7 +570,11 @@ class BaseLLM:
             if self.args.moe_replica_size != 1:
                 from .._torch.pyexecutor.config_utils import \
                     validate_moe_replica_layout
-                validate_moe_replica_layout(self.args)
+
+                # Remote engine frontends skip the draft download and its validation.
+                validate_moe_replica_layout(
+                    self.args,
+                    allow_unresolved_hub=not self._is_remote_engine_frontend)
             self.args._enable_routing_load = enable_routing_load
             self.args._openengine_discovery = openengine_discovery
             from tensorrt_llm.executor.checkpoint import (

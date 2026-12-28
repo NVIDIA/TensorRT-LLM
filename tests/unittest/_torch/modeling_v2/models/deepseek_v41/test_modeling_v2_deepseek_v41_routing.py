@@ -605,6 +605,30 @@ def test_routing(case, monkeypatch):
             assert got is not None and _qualified(got) == want, mode
 
 
+@pytest.mark.parametrize("mode", ["off", "require"])
+@pytest.mark.parametrize(
+    "draft, error",
+    [("example/replica-draft", "resolved local DSpark"), ("local", "embedded DSpark")],
+)
+def test_worker_rejects_unverified_replica_draft(mode, draft, error, tmp_path):
+    # Direct workers can bypass the LLM constructor and its Hub download.
+    args = TorchLlmArgs(
+        model=_DUMMY_MODEL,
+        modeling_v2=mode,
+        moe_replica_size=3,
+        tensor_parallel_size=8,
+        moe_expert_parallel_size=1,
+        disable_mm_encoder=True,
+        gpus_per_node=4,
+        speculative_config=DSparkDecodingConfig(
+            max_draft_len=5, speculative_model=str(tmp_path) if draft == "local" else draft
+        ),
+    )
+    config = ModelConfig(pretrained_config=_config(), mapping=args.parallel_config.to_mapping())
+    with pytest.raises(ValueError, match=error):
+        modeling_v2_resolve(config, args)
+
+
 @pytest.mark.parametrize("mode", ["off", "auto", "require"])
 def test_unsupported_replica_count_cannot_fall_back(mode):
     args = TorchLlmArgs(

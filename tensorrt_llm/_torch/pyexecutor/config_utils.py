@@ -37,8 +37,10 @@ class _NamedLayerType(Protocol):
 _LayerType = Union[str, _NamedLayerType]
 
 
-def validate_moe_replica_layout(llm_args: "TorchLlmArgs") -> None:
-    """Check the PyTorch backend's replica support before allocating workers."""
+def validate_moe_replica_layout(llm_args: "TorchLlmArgs",
+                                *,
+                                allow_unresolved_hub: bool = False) -> None:
+    """Only defer draft validation if CachedModelLoader will download and check it."""
     replicas = llm_args.moe_replica_size
     if replicas == 1:
         return
@@ -77,15 +79,17 @@ def validate_moe_replica_layout(llm_args: "TorchLlmArgs") -> None:
     if spec.enable_confidence_scheduling:
         raise ValueError(
             "moe_replica_size=3 requires enable_confidence_scheduling=False")
-    # CachedModelLoader repeats this check when the Hub checkpoint is local.
-    if spec.speculative_model and _ModelWrapper(
-            spec.speculative_model).is_hub_model:
-        return
-    if not spec.draft_is_embedded_in_target:
-        raise ValueError("moe_replica_size=3 requires an embedded DSpark draft")
     if spec.use_ancestral_draft_sampling:
         raise ValueError(
             "Embedded DSpark drafts do not support ancestral draft sampling")
+    if spec.speculative_model and _ModelWrapper(
+            spec.speculative_model).is_hub_model:
+        if allow_unresolved_hub:
+            return
+        raise ValueError(
+            "moe_replica_size=3 requires a resolved local DSpark checkpoint")
+    if not spec.draft_is_embedded_in_target:
+        raise ValueError("moe_replica_size=3 requires an embedded DSpark draft")
 
 
 def configured_disagg_role(llm_args: "TorchLlmArgs | None") -> str | None:

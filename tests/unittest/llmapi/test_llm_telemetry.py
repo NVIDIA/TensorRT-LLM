@@ -295,8 +295,8 @@ class TestProcessLifecycleCounters:
 
         class Args:
             model_fields = {}
-            # Read by the constructor before it reaches mpi_session, so the
-            # double has to carry the real field's default to get that far.
+            # The constructor checks these fields before it reads mpi_session.
+            moe_replica_size = 1
             kv_connector_config = None
             env_overrides = None
 
