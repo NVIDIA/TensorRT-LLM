@@ -87,9 +87,6 @@ class DepMsaDecodeFmha(M31MsaDecodeFmha):
         from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.kernels.msa_utils import (
             msa_paged_kv,
         )
-        from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.msa_prefill import (
-            _aligned_nvfp4_dequant_scales,
-        )
 
         attn = params.attn
         head_dim = attn.head_dim
@@ -99,10 +96,11 @@ class DepMsaDecodeFmha(M31MsaDecodeFmha):
             raise RuntimeError(
                 f"MiniMax-M3.1 DEP layer {attn.layer_idx}: the sparse decode needs an NVFP4 KV cache layer"
             )
-        if params.fwd.kv_scale_quant_orig is None:
+        dequant_scales = params.fwd.sparse_runtime_params.nvfp4_kv_dequant_scales
+        if dequant_scales is None:
             raise RuntimeError("NVFP4 sparse decode requires dequantization scales")
         k_paged, v_paged = msa_paged_kv(manager, attn.layer_idx)
-        k_scale, v_scale = _aligned_nvfp4_dequant_scales(attn, params.fwd.kv_scale_quant_orig)
+        k_scale, v_scale = dequant_scales
         scales = manager.get_block_scale_buffers(attn.layer_idx, "HND")
         decode_args = (
             params.query_input.view(num_tokens, attn.num_heads, head_dim),

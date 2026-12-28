@@ -19,7 +19,7 @@ from __future__ import annotations
 import functools
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, Optional, Tuple, Union
+from typing import Dict, Optional, Tuple, Union
 
 import torch
 
@@ -28,15 +28,13 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionInputType,
     MLAParams,
 )
+from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
 from tensorrt_llm._torch.attention.backends.sparse.params import SparseRuntimeParams
-from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
+from tensorrt_llm.quantization.mode import QuantMode
 
 from .phased import FmhaParams
 from .trtllm_gen import TrtllmGenFmha
 from .utils import pdl_wait_barrier
-
-if TYPE_CHECKING:
-    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 
 _LOG2E = math.log2(math.e)
 _POOL_MAPPING = torch.zeros((1, 2), dtype=torch.int32, device="cpu")
@@ -159,19 +157,15 @@ def _gqa_attention(
     head_dim: int,
     fp8_kv: bool,
     q_scaling: float,
-) -> Tuple["TrtllmAttention", TrtllmGenFmha]:
-    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
-
+) -> Tuple[AttentionLayerConfig, TrtllmGenFmha]:
     del device_index
-    quant_config = QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8) if fp8_kv else None
-    attn = TrtllmAttention(
+    attn = AttentionLayerConfig(
         layer_idx=0,
         num_heads=num_heads,
         head_dim=head_dim,
         num_kv_heads=num_kv_heads,
-        quant_config=quant_config,
+        quant_mode=QuantMode.FP8_KV_CACHE if fp8_kv else QuantMode(0),
         q_scaling=q_scaling,
-        predicted_tokens_per_seq=1,
     )
     return attn, TrtllmGenFmha(attn)
 
@@ -185,11 +179,8 @@ def _mla_attention(
     qk_rope_head_dim: int,
     fp8_kv: bool,
     q_scaling: float,
-) -> Tuple["TrtllmAttention", TrtllmGenFmha]:
-    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
-
+) -> Tuple[AttentionLayerConfig, TrtllmGenFmha]:
     del device_index
-    quant_config = QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8) if fp8_kv else None
     mla_params = MLAParams(
         kv_lora_rank=kv_lora_rank,
         qk_rope_head_dim=qk_rope_head_dim,
@@ -198,14 +189,13 @@ def _mla_attention(
         rope_append=True,
         predicted_tokens_per_seq=1,
     )
-    attn = TrtllmAttention(
+    attn = AttentionLayerConfig(
         layer_idx=0,
         num_heads=num_heads,
         head_dim=kv_lora_rank + qk_rope_head_dim,
         num_kv_heads=1,
-        quant_config=quant_config,
+        quant_mode=QuantMode.FP8_KV_CACHE if fp8_kv else QuantMode(0),
         q_scaling=q_scaling,
-        predicted_tokens_per_seq=1,
         mla_params=mla_params,
     )
     return attn, TrtllmGenFmha(attn)

@@ -303,8 +303,8 @@ class Dep4ctxMsaPrefillFmha(_fam_prefill.M31MsaPrefillFmha):
         num_tokens = int(params.query_input.shape[0])
         if num_tokens == 0:
             return
-        kv_scale_quant_orig = params.fwd.kv_scale_quant_orig
-        if kv_scale_quant_orig is None:
+        dequant_scales = params.fwd.sparse_runtime_params.nvfp4_kv_dequant_scales
+        if dequant_scales is None:
             raise RuntimeError("NVFP4 sparse prefill requires dequantization scales")
         if params.seq_offset != 0:
             raise ValueError("NVFP4 sparse prefill must cover the context prefix")
@@ -313,7 +313,7 @@ class Dep4ctxMsaPrefillFmha(_fam_prefill.M31MsaPrefillFmha):
         ]
         head_dim = attn.head_dim
         k_paged, v_paged = msa_paged_kv(kv_cache_manager, attn.layer_idx)
-        k_scale, v_scale = _fam_prefill._aligned_nvfp4_dequant_scales(attn, kv_scale_quant_orig)
+        k_scale, v_scale = dequant_scales
         run_nvfp4_sparse_prefill(
             params.query_input.view(num_tokens, attn.num_heads, head_dim),
             k_paged,

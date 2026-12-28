@@ -251,7 +251,7 @@ class RubinDSATrtllmAttention(TrtllmAttention):
 
         gather_nvfp4 = (
             kv_cache_dtype == tensorrt_llm.bindings.DataType.NVFP4
-            and not prims_ts_reads_nvfp4_mla_records(metadata, self)
+            and not prims_ts_reads_nvfp4_mla_records(metadata, self.attn_layer_config)
         )
         if gather_nvfp4:
             metadata.ensure_nvfp4_mla_generation_buffers()

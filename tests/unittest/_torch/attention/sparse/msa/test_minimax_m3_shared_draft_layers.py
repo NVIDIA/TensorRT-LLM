@@ -40,7 +40,7 @@ from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.cache_manager impo
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.trtllm_gen_dense_decode import (
     uniform_subpages_per_slot,
 )
-from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention, TrtllmAttentionMetadata
+from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     _DEVICE_PAGE_TABLE_ENV,
@@ -156,8 +156,7 @@ def test_nvfp4_shared_draft_constructs_and_converts_heterogeneous_page_tables(
 
         # FMHA must use the view's extent and K/V displacement rather than
         # rejecting the view or delegating to its differently rooted owner.
-        attn = TrtllmAttention.__new__(TrtllmAttention)
-        attn.attn_layer_config = AttentionLayerConfig(
+        attn = AttentionLayerConfig(
             layer_idx=4, local_layer_idx=4, num_heads=1, num_kv_heads=1, head_dim=128
         )
         fmha = TrtllmGenFmha.__new__(TrtllmGenFmha)

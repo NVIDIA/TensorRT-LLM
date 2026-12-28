@@ -23,7 +23,7 @@ from tensorrt_llm._torch.attention.backends.fp4_mla import (
     scatter_fp4_mla_kv_cache,
 )
 from tensorrt_llm._torch.attention.backends.fp4_mla.fp4_mla_context import (
-    _build_fp8_mla_context_attn,
+    Fp8MlaContextForward,
     _build_fp8_mla_context_metadata,
     _execute_fp8_context_with_cache_update,
     _Fp8MlaContextScratch,
@@ -43,10 +43,8 @@ from .phased import FmhaParams, PhasedFmha
 from .registry import fmha_lib
 
 if TYPE_CHECKING:
-    from tensorrt_llm._torch.attention.backends.trtllm import (
-        TrtllmAttention,
-        TrtllmAttentionMetadata,
-    )
+    from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 
 
 @fmha_lib("fp4_mla")
@@ -55,12 +53,12 @@ class Fp4MlaFmha(PhasedFmha):
 
     supports_fp4_mla = True
 
-    def __init__(self, attn: "TrtllmAttention") -> None:
+    def __init__(self, attn: "AttentionLayerConfig") -> None:
         super().__init__(attn)
-        self._fp8_attention: Optional["TrtllmAttention"] = None
+        self.fp8_context_forward: Optional[Fp8MlaContextForward] = None
 
     @classmethod
-    def _is_available(cls, attn: "TrtllmAttention") -> bool:
+    def _is_available(cls, attn: "AttentionLayerConfig") -> bool:
         return bool(getattr(attn, "uses_fp4_mla_attention", False))
 
     def _is_supported(
@@ -154,8 +152,10 @@ class Fp4MlaFmha(PhasedFmha):
         self,
         metadata: "TrtllmAttentionMetadata",
         q: torch.Tensor,
-    ) -> tuple["TrtllmAttention", _Fp8MlaContextScratch]:
-        """Reuse one manager-owned scratch and one layer-local FP8 attention view."""
+    ) -> tuple[Fp8MlaContextForward, _Fp8MlaContextScratch]:
+        """Return the layer's FP8 context callback and the cache manager's scratch."""
+        if self.fp8_context_forward is None:
+            raise RuntimeError("FP4 MLA prefill requires an FP8 context callback.")
         attn = self.attn
         scratch_head_dim = (attn.kv_lora_rank or 0) + (attn.qk_rope_head_dim or 0)
         scratch = get_or_create_fp8_mla_context_scratch(
@@ -165,13 +165,7 @@ class Fp4MlaFmha(PhasedFmha):
             head_dim=scratch_head_dim,
         )
 
-        fp8_attention = self._fp8_attention
-        if fp8_attention is None:
-            fp8_attention = _build_fp8_mla_context_attn(attn)
-            self._fp8_attention = fp8_attention
-        fp8_attention.rotary_inv_freq = attn.rotary_inv_freq
-        fp8_attention.rotary_cos_sin = attn.rotary_cos_sin
-        return fp8_attention, scratch
+        return self.fp8_context_forward, scratch
 
     def run_mla_context(self, params: FmhaParams) -> None:
         attn = params.attn
@@ -221,7 +215,7 @@ class Fp4MlaFmha(PhasedFmha):
             if not hp_pool_updated:
                 raise RuntimeError("Fused FP4 MLA context scatter did not update the HP pool.")
 
-        fp8_attention, scratch = self._get_fp8_context_resources(metadata, q)
+        fp8_context_forward, scratch = self._get_fp8_context_resources(metadata, q)
         fp8_metadata = _get_fp8_mla_context_metadata(metadata, scratch)
         fp8_forward_args = replace(
             forward_args,
@@ -232,7 +226,7 @@ class Fp4MlaFmha(PhasedFmha):
         )
 
         def run_fp8_context() -> None:
-            fp8_attention.forward(q, k, v, fp8_metadata, fp8_forward_args)
+            fp8_context_forward(q, k, v, fp8_metadata, fp8_forward_args)
 
         _execute_fp8_context_with_cache_update(
             run_fp8_context,
@@ -256,8 +250,7 @@ class Fp4MlaFmha(PhasedFmha):
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Run one explicit-KV partition through the FP8 MLA context kernel.
 
-        Returns whatever ``TrtllmAttention.forward`` returns for the FP8
-        context copy: the attention output plus its optional output scale.
+        Return the output and optional output scale from the FP8 context callback.
         """
         if forward_args.output is None:
             raise RuntimeError("FP4 MLA context partition requires an output buffer.")
@@ -304,7 +297,7 @@ class Fp4MlaFmha(PhasedFmha):
             raise NotImplementedError("FP4 MLA chunked prefill does not support sparse attention.")
 
         require_fp4_mla_fp8_context_support()
-        fp8_attention, scratch = self._get_fp8_context_resources(metadata, q)
+        fp8_context_forward, scratch = self._get_fp8_context_resources(metadata, q)
 
         expected_kv_tokens = int(kv_lens_cpu[: metadata.num_contexts].sum().item())
         if k.shape[0] != expected_kv_tokens:
@@ -330,7 +323,7 @@ class Fp4MlaFmha(PhasedFmha):
             kv_scale_quant_orig=None,
             latent_cache=None,
         )
-        output = fp8_attention.forward(q, k, v, fp8_metadata, fp8_forward_args)
+        output = fp8_context_forward(q, k, v, fp8_metadata, fp8_forward_args)
         forward_args.softmax_stats_is_lse = fp8_forward_args.softmax_stats_is_lse
         return output
 

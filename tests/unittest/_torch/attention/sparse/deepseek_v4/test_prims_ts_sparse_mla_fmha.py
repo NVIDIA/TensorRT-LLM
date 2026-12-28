@@ -182,7 +182,7 @@ def test_pool_view_covers_rows_a_rebalance_grows_into(monkeypatch) -> None:
         DeepseekV4AttentionType,
     )
 
-    class _Owner:  # weak-referenceable stand-in for TrtllmAttention
+    class _Owner:  # weak-referenceable stand-in for AttentionLayerConfig
         pass
 
     class _Manager:
@@ -268,12 +268,10 @@ def test_plans_are_shared_through_the_metadata_cache(monkeypatch) -> None:
     monkeypatch.setattr(mla_decode, "BatchSparseMLADecodePagedTSWrapper", _FakeWrapper)
     monkeypatch.setattr(mla_decode, "get_prims_ts_sparse_mla_decode_workspace_size", fake_resolve)
 
-    class _Attn:  # weak-referenceable stand-in for TrtllmAttention
+    class _Attn:  # weak-referenceable stand-in for AttentionLayerConfig
         num_heads = 16
-        attn_layer_config = SimpleNamespace(
-            sparse_attention_config=SimpleNamespace(
-                window_size=128, enable_kv_cache_offload=False, enable_heuristic_topk=False
-            )
+        sparse_attention_config = SimpleNamespace(
+            window_size=128, enable_kv_cache_offload=False, enable_heuristic_topk=False
         )
 
     attn_a, attn_b = _Attn(), _Attn()
@@ -365,11 +363,11 @@ def test_offloaded_compressed_rows_need_their_arena(
     their compress pool whether or not offload is on."""
 
     class _Attn:
-        attn_layer_config: SimpleNamespace
+        compress_ratio: int
         layer_idx: int
 
     attn = _Attn()
-    attn.attn_layer_config = SimpleNamespace(compress_ratio=compress_ratio)
+    attn.compress_ratio = compress_ratio
     attn.layer_idx = 3
     library = PrimsTSSparseMlaFmha(attn)
     metadata = SimpleNamespace(
@@ -416,12 +414,10 @@ def test_plan_keeps_the_hole_checking_path(monkeypatch, offload, heuristic_topk)
 
     class _Attn:
         num_heads = 16
-        attn_layer_config = SimpleNamespace(
-            sparse_attention_config=SimpleNamespace(
-                window_size=128,
-                enable_kv_cache_offload=offload,
-                enable_heuristic_topk=heuristic_topk,
-            )
+        sparse_attention_config = SimpleNamespace(
+            window_size=128,
+            enable_kv_cache_offload=offload,
+            enable_heuristic_topk=heuristic_topk,
         )
 
     attn = _Attn()  # the library only holds a weak reference to its attention module
@@ -480,11 +476,9 @@ class _OffloadAttn:
     q_scaling = 1.0
 
     def __init__(self, offload: bool):
-        self.attn_layer_config = SimpleNamespace(
-            compress_ratio=4,
-            sparse_attention_config=SimpleNamespace(
-                window_size=BLOCK, enable_kv_cache_offload=offload, enable_heuristic_topk=False
-            ),
+        self.compress_ratio = 4
+        self.sparse_attention_config = SimpleNamespace(
+            window_size=BLOCK, enable_kv_cache_offload=offload, enable_heuristic_topk=False
         )
 
 
@@ -502,8 +496,8 @@ def _run_adapter(attn, manager, query, indices, lengths, extra_lengths, offload_
         fmha_plan_caches={},
         token_positions_cuda=torch.zeros(rows, dtype=torch.int32, device=query.device),
         sparse_mla_swa_lens=lengths,
-        sparse_mla_extra_lens={attn.attn_layer_config.compress_ratio: extra_lengths},
-        max_compressed_indices={attn.attn_layer_config.compress_ratio: indices.shape[1] - BLOCK},
+        sparse_mla_extra_lens={attn.compress_ratio: extra_lengths},
+        max_compressed_indices={attn.compress_ratio: indices.shape[1] - BLOCK},
         sparse_offload_state=(
             SimpleNamespace(layers=offload_layers) if offload_layers is not None else None
         ),
@@ -1234,12 +1228,12 @@ def test_warmup_collects_only_enabled_layer_profiles(monkeypatch) -> None:
         ("fallback_first", False, True, torch.bfloat16),
     ):
         attn = Mock(spec=DeepseekV4TrtllmAttention)
-        attn.attn_layer_config = SimpleNamespace(compress_ratio=4)
+        config = Mock(compress_ratio=4, is_mla_enable=True, attn_sink=None)
+        attn.attn_layer_config = config
         attn.attn_sink = object() if sinks else None
-        attn.is_mla_enable = True
-        libraries = [FallbackFmha(attn)] if enabled == "fallback_first" else []
+        libraries = [FallbackFmha(config)] if enabled == "fallback_first" else []
         if enabled != "disabled":
-            libraries.append(PrimsTSSparseMlaFmha(attn))
+            libraries.append(PrimsTSSparseMlaFmha(config))
         attn._fmha_manager = SimpleNamespace(fmha_libs=libraries)
         layer = MLA.__new__(MLA)
         torch.nn.Module.__init__(layer)
@@ -1462,10 +1456,8 @@ def _fake_sparse_plan(monkeypatch, planned, *, signature_div=8):
 def _attn_and_profile():
     class _Attn:
         num_heads = 16
-        attn_layer_config = SimpleNamespace(
-            sparse_attention_config=SimpleNamespace(
-                window_size=128, enable_kv_cache_offload=False, enable_heuristic_topk=False
-            )
+        sparse_attention_config = SimpleNamespace(
+            window_size=128, enable_kv_cache_offload=False, enable_heuristic_topk=False
         )
 
     attn = _Attn()  # the library holds a weak reference to its owner

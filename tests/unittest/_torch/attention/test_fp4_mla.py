@@ -318,13 +318,15 @@ def test_fp4_mla_rope_generation_forwards_helix_cache_ownership(
         _helix_spec_tokens_valid=False,
     )
     attn = SimpleNamespace(
-        kv_lora_rank=kv_lora_rank,
-        qk_rope_head_dim=qk_rope_head_dim,
-        rope_params=SimpleNamespace(duplicate_data=True),
-        rotary_cos_sin=torch.empty(1024, qk_rope_head_dim, 2, dtype=torch.float32),
-        layer_idx=7,
+        attn_layer_config=SimpleNamespace(
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=qk_rope_head_dim,
+            rope_params=SimpleNamespace(duplicate_data=True),
+            rotary_cos_sin=torch.empty(1024, qk_rope_head_dim, 2, dtype=torch.float32),
+            layer_idx=7,
+            get_fp4_mla_local_layer_idx=lambda observed: 5,
+        ),
         can_fuse_fp4_mla_q_quant=lambda *args: True,
-        get_fp4_mla_local_layer_idx=lambda observed: 5,
     )
     calls = []
 

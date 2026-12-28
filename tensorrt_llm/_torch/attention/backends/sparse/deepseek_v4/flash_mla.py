@@ -67,7 +67,7 @@ class DeepSeekV4FlashMLA:
         latent_rows = latent_cache.view(num_tokens, head_dim)
         with nvtx_range_debug("deepseek_v4_hopper_footer_scale_cache_append"):
             footer_scale_kv.apply_rope_and_append_swa(
-                self._attention,
+                self._attention.attn_layer_config,
                 metadata,
                 q,
                 latent_rows,

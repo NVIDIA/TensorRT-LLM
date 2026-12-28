@@ -67,10 +67,8 @@ if IS_FLASHINFER_AVAILABLE:
     import flashinfer
 
 if TYPE_CHECKING:
-    from tensorrt_llm._torch.attention.backends.trtllm import (
-        TrtllmAttention,
-        TrtllmAttentionMetadata,
-    )
+    from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
     from .shared_prefix_fa4 import Fa4Prefix, PrefixGroups
@@ -859,7 +857,7 @@ class BeamSharedPrefixFmha(PhasedFmha):
 
     supports_workspace_reclamation = False
 
-    def __init__(self, attn: "TrtllmAttention"):
+    def __init__(self, attn: "AttentionLayerConfig"):
         """Create the library for one attention layer."""
         super().__init__(attn)
         # Context requests that share a step with the beams run on the regular library.
@@ -872,7 +870,7 @@ class BeamSharedPrefixFmha(PhasedFmha):
         self._pool_generation: int = -1
 
     @classmethod
-    def _is_available(cls, attn: "TrtllmAttention") -> bool:
+    def _is_available(cls, attn: "AttentionLayerConfig") -> bool:
         """Whether this layer's attention module can use the library."""
         if not IS_FLASHINFER_AVAILABLE:
             return False

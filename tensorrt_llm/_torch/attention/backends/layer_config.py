@@ -30,6 +30,7 @@ from .sparse.params import SparseParams
 
 if TYPE_CHECKING:
     from .fmha.gqa_decode import GqaDecodeSetup
+    from .fmha.interface import Fmha
 
 
 class AttentionLayerConfigExtension:
@@ -119,6 +120,9 @@ class AttentionLayerConfig:
 
     local_layer_idx: int | None = None
     gqa_decode: GqaDecodeSetup | None = None
+    # Temporary workaround for legacy DSA dispatch order.
+    # New code must not depend on this snapshot of enabled FMHA classes.
+    _legacy_fmha_lib_classes: tuple[type[Fmha], ...] = field(default=(), init=False, repr=False)
     _owners: dict[str, AttentionLayerConfigExtension] = field(
         init=False, default_factory=dict, repr=False
     )

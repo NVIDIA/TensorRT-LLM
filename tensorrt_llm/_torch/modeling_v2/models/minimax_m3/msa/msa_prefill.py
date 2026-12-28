@@ -36,10 +36,8 @@ from tensorrt_llm.logger import logger
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs
-    from tensorrt_llm._torch.attention.backends.trtllm import (
-        TrtllmAttention,
-        TrtllmAttentionMetadata,
-    )
+    from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 
 
 def run_msa_sparse_gqa(
@@ -121,44 +119,6 @@ def run_msa_sparse_gqa(
         sm_scale=sm_scale,
         output_maxscore=False,
     )
-
-
-def _aligned_nvfp4_dequant_scales(
-    attn: "TrtllmAttention", kv_scale_quant_orig: torch.Tensor, *, refresh: bool = False
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return stable, separately 16-byte-aligned K/V dequant scales.
-
-    M3 checkpoints expose the Q/K/V scales as one contiguous three-float
-    tensor.  Slicing elements 1 and 2 leaves addresses four and eight bytes
-    past the allocation base, while CuTe DSL requires every tensor argument
-    to start on a 16-byte boundary.  Keep one padded two-row buffer per
-    layer-attention object. Populate it during eager warmup, and refresh its
-    contents after weight loading without changing captured tensor addresses.
-    """
-    if kv_scale_quant_orig.dtype != torch.float32 or kv_scale_quant_orig.numel() < 3:
-        raise ValueError("MiniMax-M3 NVFP4 dequantization scales must be FP32 [Q, K, V]")
-
-    cache = getattr(attn, "_msa_nvfp4_dequant_scales", None)
-    source_ptr = int(kv_scale_quant_orig.data_ptr())
-    if cache is None:
-        if kv_scale_quant_orig.is_cuda and torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(
-                "MiniMax-M3 NVFP4 scale alignment buffer must be initialized during eager warmup"
-            )
-        cache = torch.empty((2, 4), dtype=torch.float32, device=kv_scale_quant_orig.device)
-        attn._msa_nvfp4_dequant_scales = cache
-        refresh = True
-    if cache.device != kv_scale_quant_orig.device:
-        raise ValueError("MiniMax-M3 NVFP4 scale reload must preserve the scale buffer device")
-    if refresh or getattr(attn, "_msa_nvfp4_dequant_scale_source_ptr", None) != source_ptr:
-        cache[:, 0].copy_(kv_scale_quant_orig[1:3])
-        attn._msa_nvfp4_dequant_scale_source_ptr = source_ptr
-
-    k_global_scale = cache[0, :1]
-    v_global_scale = cache[1, :1]
-    assert k_global_scale.data_ptr() % 16 == 0
-    assert v_global_scale.data_ptr() % 16 == 0
-    return k_global_scale, v_global_scale
 
 
 @functools.lru_cache(maxsize=1)
@@ -1148,7 +1108,7 @@ def _csr_builder_takes_order(func) -> bool:
 
 
 def run_msa_prefill_gqa(
-    attn: "TrtllmAttention",
+    attn: "AttentionLayerConfig",
     q: torch.Tensor,
     metadata: "TrtllmAttentionMetadata",
     output: torch.Tensor,
@@ -1157,7 +1117,7 @@ def run_msa_prefill_gqa(
     plan: Optional[tuple],
     row_first: int,
     num_rows: int,
-    kv_scale_quant_orig: Optional[torch.Tensor] = None,
+    nvfp4_kv_dequant_scales: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> None:
     """Run paged GQA over one row range into output in place.
 
@@ -1182,13 +1142,13 @@ def run_msa_prefill_gqa(
     sm_scale = (head_dim**-0.5) / float(attn.q_scaling)
 
     if getattr(metadata.kv_cache_manager, "is_nvfp4_layer", lambda _: False)(attn.layer_idx):
-        if kv_block_indexes is None or kv_scale_quant_orig is None:
+        if kv_block_indexes is None or nvfp4_kv_dequant_scales is None:
             raise RuntimeError(
                 "NVFP4 sparse prefill requires selected blocks and dequantization scales"
             )
         if row_first != 0:
             raise ValueError("NVFP4 sparse prefill must cover the context prefix")
-        k_scale, v_scale = _aligned_nvfp4_dequant_scales(attn, kv_scale_quant_orig)
+        k_scale, v_scale = nvfp4_kv_dequant_scales
         run_msa_nvfp4_sparse_gqa(
             q_view,
             k_paged,
@@ -1257,7 +1217,7 @@ class M31MsaPrefillFmha(_StockMsaPrefillFmha):
     """
 
     @classmethod
-    def _is_available(cls, attn: "TrtllmAttention") -> bool:
+    def _is_available(cls, attn: "AttentionLayerConfig") -> bool:
         from .kernels.msa_utils import is_msa_layer
 
         return is_msa_layer(attn)
@@ -1313,7 +1273,7 @@ class M31MsaPrefillFmha(_StockMsaPrefillFmha):
             ),
             row_first=params.seq_offset,
             num_rows=metadata.num_contexts,
-            kv_scale_quant_orig=params.fwd.kv_scale_quant_orig,
+            nvfp4_kv_dequant_scales=params.fwd.sparse_runtime_params.nvfp4_kv_dequant_scales,
         )
 
 

@@ -106,10 +106,8 @@ from .shared_prefix_fa4 import (
 from .shared_prefix_triton import TritonPrefix, TritonTail, triton_prefix_splits, triton_supported
 
 if TYPE_CHECKING:
-    from tensorrt_llm._torch.attention.backends.trtllm import (
-        TrtllmAttention,
-        TrtllmAttentionMetadata,
-    )
+    from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
 LIB_NAME = "sampling_shared_prefix"
@@ -1260,7 +1258,7 @@ class SamplingSharedPrefixFmha(PhasedFmha):
     def reset_step_stats(cls, kv_cache_manager: object) -> None:
         reset_step_stats(kv_cache_manager)
 
-    def __init__(self, attn: "TrtllmAttention"):
+    def __init__(self, attn: "AttentionLayerConfig"):
         super().__init__(attn)
         check_env()
         self._pool_views: dict[int, torch.Tensor] = {}
@@ -1287,7 +1285,7 @@ class SamplingSharedPrefixFmha(PhasedFmha):
             self._pool_generation = generation
 
     @classmethod
-    def _is_available(cls, attn: "TrtllmAttention") -> bool:
+    def _is_available(cls, attn: "AttentionLayerConfig") -> bool:
         if (
             getattr(attn, "is_mla_enable", False)
             or getattr(attn, "sparse_params", None) is not None

@@ -72,6 +72,7 @@ from .fmha.xqa import XqaFmha
 from .fp4_mla import (can_fuse_fp4_mla_q_quant, has_fp4_mla_cache_layout,
                       load_fp4_mla_chunked_kv_cache,
                       populate_helix_spec_buffers, scatter_fp4_mla_kv_cache)
+from .fp4_mla.fp4_mla_context import make_fp8_mla_context_forward
 from .fp4_mla.state import Fp4MlaState
 from .interface import (AttentionBackend, AttentionForwardArgs,
                         AttentionInputType, AttentionMask, AttentionMetadata,
@@ -4246,10 +4247,16 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         self._rebuild_fmha_manager()
 
     def _rebuild_fmha_manager(self) -> None:
-        manager = FmhaManager(self,
-                              fmha_libs=self._fmha_libs,
-                              use_fmha_libs_env=self._use_fmha_libs_env)
+        manager = FmhaManager(
+            self.attn_layer_config,
+            fmha_libs=self._fmha_libs,
+            use_fmha_libs_env=self._use_fmha_libs_env,
+            prepended_fmha_lib_classes=self.prepended_fmha_lib_classes,
+        )
         self._fmha_manager = manager
+        for fmha in manager.fmha_libs:
+            if isinstance(fmha, Fp4MlaFmha):
+                fmha.fp8_context_forward = make_fp8_mla_context_forward(self)
         from .fmha.gqa_decode import GqaDecodeFmha
         self.gqa_decode_fmha = next(
             (fmha
@@ -5083,8 +5090,8 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                 partitions = ((q, k, v, forward_args), )
             try:
                 for q_part, k_part, v_part, part_args in partitions:
-                    fmha = self._fmha_manager.select(self, q_part, k_part,
-                                                     v_part, metadata,
+                    fmha = self._fmha_manager.select(attn_layer_config, q_part,
+                                                     k_part, v_part, metadata,
                                                      part_args)
 
                     if fmha is None:

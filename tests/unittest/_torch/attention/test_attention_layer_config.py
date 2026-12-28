@@ -14,6 +14,7 @@
 # limitations under the License.
 
 from dataclasses import dataclass, replace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -23,7 +24,8 @@ from tensorrt_llm._torch.attention.backends import (
     AttentionLayerConfigExtension,
     trtllm,
 )
-from tensorrt_llm._torch.attention.backends.interface import MLAParams
+from tensorrt_llm._torch.attention.backends.fp4_mla import fp4_mla_context
+from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs, MLAParams
 from tensorrt_llm._torch.attention.backends.sparse.csa2 import backend as csa2
 from tensorrt_llm._torch.attention.backends.sparse.csa2.layer_config import CSA2LayerConfig
 from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Params
@@ -33,6 +35,8 @@ from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.layer_config impo
 )
 from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.params import DeepSeekV4Params
 from tensorrt_llm._torch.attention.backends.utils import create_attention
+from tensorrt_llm.models.modeling_utils import QuantConfig
+from tensorrt_llm.quantization.mode import QuantAlgo
 
 pytestmark = pytest.mark.cpu_only
 
@@ -75,6 +79,46 @@ def cpu_layer_init(monkeypatch):
     monkeypatch.setattr(
         torch, "zeros", lambda size, *, dtype, device: torch.full((size,), 0, dtype=dtype)
     )
+
+
+def test_fp4_mla_reuses_the_fp8_view_after_first_prefill(monkeypatch, cpu_layer_init):
+    build = Mock(wraps=fp4_mla_context._build_fp8_mla_context_attn)
+    monkeypatch.setattr(fp4_mla_context, "_build_fp8_mla_context_attn", build)
+    views = []
+
+    def record_view(layer: trtllm.TrtllmAttention, *args: object) -> None:
+        assert layer._fmha_manager is not None
+        (fp8_library,) = layer._fmha_manager.fmha_libs
+        assert isinstance(fp8_library, trtllm.FallbackFmha)
+        assert fp8_library.attn is layer.attn_layer_config
+        views.append(layer.attn_layer_config)
+
+    monkeypatch.setattr(trtllm.TrtllmAttention, "forward", record_view)
+    layer = trtllm.TrtllmAttention(
+        layer_idx=7,
+        num_heads=1,
+        head_dim=8,
+        mla_params=MLAParams(),
+        quant_config=QuantConfig(kv_cache_quant_algo=QuantAlgo.NVFP4),
+        fmha_libs=["fp4_mla", trtllm.FallbackFmha],
+        use_fmha_libs_env=False,
+    )
+    config = layer.attn_layer_config
+    assert layer._fmha_manager is not None
+    (library,) = layer._fmha_manager.fmha_libs
+    assert isinstance(library, trtllm.Fp4MlaFmha)
+    forward = library.fp8_context_forward
+    assert forward is not None
+    build.assert_not_called()
+    q = torch.empty(1)
+    forward(q, q, q, Mock(), AttentionForwardArgs())
+    config.rotary_cos_sin = torch.empty(1)
+    forward(q, q, q, Mock(), AttentionForwardArgs())
+    build.assert_called_once_with(layer)
+    assert views[0] is views[1]
+    assert views[1].rotary_cos_sin is config.rotary_cos_sin
+    assert views[0].has_fp8_kv_cache and views[0].layer_idx == 0
+    assert config.has_fp4_kv_cache and config.layer_idx == 7
 
 
 def test_backend_registers_extensions_before_fmha_selection(monkeypatch, cpu_layer_init):

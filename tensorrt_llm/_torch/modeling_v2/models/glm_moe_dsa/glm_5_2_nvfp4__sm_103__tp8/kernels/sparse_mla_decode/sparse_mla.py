@@ -62,10 +62,8 @@ from tensorrt_llm._utils import get_sm_version
 from ... import dispatch, native_ops
 
 if TYPE_CHECKING:
-    from tensorrt_llm._torch.attention.backends.trtllm import (
-        TrtllmAttention,
-        TrtllmAttentionMetadata,
-    )
+    from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 
 FEATURE_ID = "sparse_mla_decode"
 NUM_HEADS = 8
@@ -150,7 +148,7 @@ def pool_base_pointer(metadata: "TrtllmAttentionMetadata", local_layer_idx: int)
     return int(base)
 
 
-def static_ineligibility(attn: "TrtllmAttention") -> Optional[str]:
+def static_ineligibility(attn: "AttentionLayerConfig") -> Optional[str]:
     """Return why ``attn`` can never use sparse_mla_decode, or None if it may."""
     if getattr(attn.sparse_params, "algorithm", None) != "dsa":
         return "not a DSA layer"
@@ -258,7 +256,7 @@ class SparseMlaDecodeFmha(Fmha):
     """Generation-only sparse MLA library for GLM DSA layers with an FP8 cache."""
 
     @classmethod
-    def _is_available(cls, attn: "TrtllmAttention") -> bool:
+    def _is_available(cls, attn: "AttentionLayerConfig") -> bool:
         reason = static_ineligibility(attn)
         _STATIC_DECISIONS[attn.layer_idx] = reason or ""
         return dispatch.log_capability(

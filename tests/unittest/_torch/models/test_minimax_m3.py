@@ -62,6 +62,7 @@ from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.msa_backend import
     MiniMaxM3MsaSparseAttentionMetadata,
 )
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.msa_indexer import _group_max_reduce
+from tensorrt_llm._torch.attention.backends.sparse.params import SparseBackendForwardArgs
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention, TrtllmAttentionMetadata
 from tensorrt_llm._torch.compilation.remove_copy_pass import remove_copy_for_mutates_args
 from tensorrt_llm._torch.model_config import ModelConfig
@@ -328,7 +329,12 @@ def test_nvfp4_reload_preserves_attention_scale_storage(
     target.model = nn.Module()
     decoder = nn.Module()
     decoder.self_attn = nn.Module()
-    decoder.self_attn.attn = nn.Module()
+    backend = object.__new__(MiniMaxM3MsaSparseAttention)
+    decoder.self_attn.attn = backend
+    msa_config = backend._make_msa_layer_config(MiniMaxM3SparseParams(), 4, 1, 128)
+    backend.attn_layer_config = AttentionLayerConfig(
+        layer_idx=0, num_heads=4, num_kv_heads=1, head_dim=128, extensions=(msa_config,)
+    )
     projection = nn.Module()
     projection.kv_scales = nn.Parameter(torch.ones(3, device=device), requires_grad=False)
     projection.inv_kv_scales = nn.Parameter(torch.ones(3, device=device), requires_grad=False)
@@ -341,7 +347,20 @@ def test_nvfp4_reload_preserves_attention_scale_storage(
 
     monkeypatch.setattr(SpecDecOneEngineForCausalLM, "load_weights", load_scales)
     monkeypatch.setenv("TRTLLM_LOAD_KV_SCALES", "1")
-    k_scale, v_scale = _aligned_nvfp4_dequant_scales(decoder.self_attn.attn, projection.kv_scales)
+
+    args = AttentionForwardArgs(
+        kv_scale_quant_orig=projection.kv_scales,
+        sparse_backend_args=SparseBackendForwardArgs(
+            topk_indices=torch.zeros(1, dtype=torch.int32)
+        ),
+    )
+    metadata = SimpleNamespace(kv_cache_manager=SimpleNamespace(is_nvfp4_layer=lambda _: True))
+    backend.sparse_attn_predict(torch.empty(0), None, metadata, args)
+    scales = args.sparse_runtime_params.nvfp4_kv_dequant_scales
+    assert scales is not None
+    k_scale, v_scale = scales
+    assert backend._msa_nvfp4_dequant_scales.data_ptr() == k_scale.data_ptr()
+    assert not hasattr(backend.attn_layer_config, "_msa_nvfp4_dequant_scales")
     pointers = [
         x.data_ptr() for x in (projection.kv_scales, projection.inv_kv_scales, k_scale, v_scale)
     ]
@@ -360,7 +379,7 @@ def test_nvfp4_reload_preserves_attention_scale_storage(
     target.load_weights(
         {"k_scale": torch.tensor(0.5), "v_scale": torch.tensor(0.25)}, weight_mapper=mapper
     )
-    new_k, new_v = _aligned_nvfp4_dequant_scales(decoder.self_attn.attn, projection.kv_scales)
+    new_k, new_v = _aligned_nvfp4_dequant_scales(backend, projection.kv_scales)
     assert [
         x.data_ptr() for x in (projection.kv_scales, projection.inv_kv_scales, new_k, new_v)
     ] == pointers
@@ -3733,7 +3752,8 @@ def test_minimax_m3_dense_backend_library_order(
         "tensorrt_llm._torch.attention.backends.fmha.trtllm_gen:TrtllmGenFmha._is_available"
     )
     @classmethod
-    def _is_available(cls, attn: TrtllmAttention) -> bool:
+    def _is_available(cls, attn: AttentionLayerConfig) -> bool:
+        assert attn is native.attn_layer_config
         return available
 
     monkeypatch.setattr(modeling_minimaxm3.TrtllmGenFmha, "_is_available", _is_available)
@@ -3874,7 +3894,7 @@ def test_minimax_m3_dense_backend_library_order(
         "tensorrt_llm._torch.attention.backends.fmha.manager:FmhaManager.select", bound=True
     )
     def select_fmha(
-        attn: TrtllmAttention,
+        attn: AttentionLayerConfig,
         q: torch.Tensor,
         k: torch.Tensor | None,
         v: torch.Tensor | None,

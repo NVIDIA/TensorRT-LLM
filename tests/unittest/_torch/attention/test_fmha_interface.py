@@ -70,7 +70,12 @@ _NEEDS_GPU = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a G
 def test_fallback_support_follows_native_input_requirements(overrides, expected) -> None:
     with native_batch(torch.bfloat16, num_contexts=1, num_generations=1) as (attn, metadata, qkv):
         forward_args = native_forward_args(attn, metadata, qkv, **overrides)
-        assert FallbackFmha(attn).is_supported(qkv, None, None, metadata, forward_args) is expected
+        assert (
+            FallbackFmha(attn.attn_layer_config).is_supported(
+                qkv, None, None, metadata, forward_args
+            )
+            is expected
+        )
 
 
 @_NEEDS_GPU
@@ -97,7 +102,8 @@ def test_native_selection_admits_read_only_q_only_context(library: str) -> None:
             update_kv_cache=False,
             attention_input_type=AttentionInputType.context_only,
         )
-        fmha = FallbackFmha(attn) if library == "fallback" else FMHA_LIBS[library](attn)
+        fmha_cls = FallbackFmha if library == "fallback" else FMHA_LIBS[library]
+        fmha = fmha_cls(attn.attn_layer_config)
         reference_args = native_forward_args(
             attn, metadata, qkv, attention_input_type=AttentionInputType.context_only
         )
@@ -149,7 +155,7 @@ def test_native_selection_rejects_invalid_read_only_q_only_context(
             update_kv_cache=False,
             attention_input_type=AttentionInputType.context_only,
         )
-        fmha = FallbackFmha(attn)
+        fmha = FallbackFmha(attn.attn_layer_config)
         params = fmha.context_params(
             q, None, None, metadata, forward_args, metadata.effective_workspace, 0, 8, 8
         )
@@ -199,7 +205,9 @@ def test_fallback_admits_separate_qkv_only_for_cross_and_sage(mode: str) -> None
             else nullcontext()
         )
         with cross:
-            supported = FallbackFmha(attn).is_supported(q, k, v, metadata, forward_args)
+            supported = FallbackFmha(attn.attn_layer_config).is_supported(
+                q, k, v, metadata, forward_args
+            )
         assert supported is (mode != "separate")
 
 
@@ -247,7 +255,9 @@ def test_only_primts_block_sparse_adds_back_the_sage_v_mean() -> None:
 def test_native_libraries_decline_sage_v_smoothing(fmha_cls) -> None:
     with native_batch(torch.bfloat16, num_contexts=1, num_generations=1) as (attn, metadata, qkv):
         forward_args = native_forward_args(attn, metadata, qkv, sage_attn_smooth_v=True)
-        assert not fmha_cls(attn).is_supported(qkv, None, None, metadata, forward_args)
+        assert not fmha_cls(attn.attn_layer_config).is_supported(
+            qkv, None, None, metadata, forward_args
+        )
 
 
 @_NEEDS_GPU
@@ -255,7 +265,9 @@ def test_fallback_rejects_raw_fp8_input() -> None:
     with native_batch(torch.bfloat16, num_contexts=1, num_generations=1) as (attn, metadata, qkv):
         forward_args = native_forward_args(attn, metadata, qkv)
         q = qkv.to(torch.float8_e4m3fn)
-        assert not FallbackFmha(attn).is_supported(q, None, None, metadata, forward_args)
+        assert not FallbackFmha(attn.attn_layer_config).is_supported(
+            q, None, None, metadata, forward_args
+        )
 
 
 @pytest.mark.cpu_only
@@ -325,7 +337,9 @@ def test_mla_forward_clears_fused_qkv_before_fmha_selection(
     output = TrtllmAttention.forward(attn, q, k, v, metadata, forward_args)
 
     metadata.presented_token_major.assert_called_once_with(None)
-    attn._fmha_manager.select.assert_called_once_with(attn, q, k, v, metadata, forward_args)
+    attn._fmha_manager.select.assert_called_once_with(
+        attn.attn_layer_config, q, k, v, metadata, forward_args
+    )
     fmha.forward.assert_called_once_with(q, k, v, metadata, forward_args)
     assert forward_args.sparse_runtime_params is sparse_params
     assert not forward_args.is_fused_qkv
@@ -342,7 +356,7 @@ def test_availability_checks_capabilities_before_implementation(
     threshold: float,
     implementation_available: bool,
 ) -> None:
-    attn = cast(TrtllmAttention, FakeAttention())
+    attn = cast(AttentionLayerConfig, FakeAttention())
     attn.skip_correction_threshold = threshold
     capability_supported = threshold == 0.0 or fmha_cls in NATIVE_FMHA_LIBS
 
@@ -358,7 +372,7 @@ def test_availability_checks_capabilities_before_implementation(
 @pytest.mark.parametrize("phase", [None, FmhaPhase.CONTEXT, FmhaPhase.GENERATION])
 @pytest.mark.parametrize("supported", [False, True])
 def test_support_forwards_request_and_phase(phase: FmhaPhase | None, supported: bool) -> None:
-    attn = cast(TrtllmAttention, FakeAttention())
+    attn = cast(AttentionLayerConfig, FakeAttention())
     fmha = _MinimalFmha(attn)
     q, k, v = (torch.empty((2, 4)) for _ in range(3))
     metadata = Mock(spec=TrtllmAttentionMetadata)
@@ -371,7 +385,7 @@ def test_support_forwards_request_and_phase(phase: FmhaPhase | None, supported: 
 
 @pytest.mark.cpu_only
 def test_default_hooks_accept_requests() -> None:
-    attn = cast(TrtllmAttention, FakeAttention())
+    attn = cast(AttentionLayerConfig, FakeAttention())
     fmha = _MinimalFmha(attn)
 
     assert _MinimalFmha.is_available(attn)
@@ -386,10 +400,10 @@ def test_inherited_availability_hook_uses_subclass_capabilities() -> None:
         supports_skip_correction = True
 
         @classmethod
-        def _is_available(cls, attn: TrtllmAttention) -> bool:
+        def _is_available(cls, attn: AttentionLayerConfig) -> bool:
             return super()._is_available(attn)
 
-    attn = cast(TrtllmAttention, FakeAttention())
+    attn = cast(AttentionLayerConfig, FakeAttention())
     attn.skip_correction_threshold = 0.1
 
     assert not _MinimalFmha.is_available(attn)
@@ -431,7 +445,7 @@ def test_support_checks_capabilities_before_implementation(
 ) -> None:
     _CapableFmha = type("_CapableFmha", (_MinimalFmha,), {capability: True})
 
-    attn = cast(TrtllmAttention, FakeAttention())
+    attn = cast(AttentionLayerConfig, FakeAttention())
     q, k, v = (torch.empty((2, 4)) for _ in range(3))
     metadata = Mock(spec=TrtllmAttentionMetadata)
     forward_args = AttentionForwardArgs(**request_args) if requested else AttentionForwardArgs()
@@ -450,7 +464,7 @@ def test_support_checks_capabilities_before_implementation(
 
 @pytest.mark.cpu_only
 def test_variable_window_gate_allows_generation_phase() -> None:
-    attn = cast(TrtllmAttention, FakeAttention())
+    attn = cast(AttentionLayerConfig, FakeAttention())
     fmha = _MinimalFmha(attn)
     q = torch.empty((2, 4))
     metadata = Mock(spec=TrtllmAttentionMetadata)
@@ -476,21 +490,21 @@ def test_native_libraries_filter_static_sm_availability(monkeypatch: pytest.Monk
     monkeypatch.setattr(fmha_v2, "is_sm_100f", lambda: True)
     monkeypatch.setattr(xqa, "is_sm_100f", lambda: True)
     monkeypatch.setattr(flash_mla, "get_sm_version", lambda: 100)
-    assert trtllm_gen.TrtllmGenFmha.is_available(cast(TrtllmAttention, attn))
-    assert not fmha_v2.FmhaV2Fmha.is_available(cast(TrtllmAttention, attn))
-    assert not xqa.XqaFmha.is_available(cast(TrtllmAttention, attn))
-    assert not flash_mla.FlashMlaFmha.is_available(cast(TrtllmAttention, attn))
+    assert trtllm_gen.TrtllmGenFmha.is_available(cast(AttentionLayerConfig, attn))
+    assert not fmha_v2.FmhaV2Fmha.is_available(cast(AttentionLayerConfig, attn))
+    assert not xqa.XqaFmha.is_available(cast(AttentionLayerConfig, attn))
+    assert not flash_mla.FlashMlaFmha.is_available(cast(AttentionLayerConfig, attn))
 
     attn.head_dim = 72
-    assert fmha_v2.FmhaV2Fmha.is_available(cast(TrtllmAttention, attn))
+    assert fmha_v2.FmhaV2Fmha.is_available(cast(AttentionLayerConfig, attn))
 
     monkeypatch.setattr(trtllm_gen, "is_sm_100f", lambda: False)
     monkeypatch.setattr(fmha_v2, "is_sm_100f", lambda: False)
     monkeypatch.setattr(xqa, "is_sm_100f", lambda: False)
     monkeypatch.setattr(flash_mla, "get_sm_version", lambda: 90)
-    assert not trtllm_gen.TrtllmGenFmha.is_available(cast(TrtllmAttention, attn))
-    assert fmha_v2.FmhaV2Fmha.is_available(cast(TrtllmAttention, attn))
-    assert xqa.XqaFmha.is_available(cast(TrtllmAttention, attn))
+    assert not trtllm_gen.TrtllmGenFmha.is_available(cast(AttentionLayerConfig, attn))
+    assert fmha_v2.FmhaV2Fmha.is_available(cast(AttentionLayerConfig, attn))
+    assert xqa.XqaFmha.is_available(cast(AttentionLayerConfig, attn))
 
 
 @pytest.mark.cpu_only
@@ -647,8 +661,8 @@ def test_metadata_host_len_caches_reuse_and_invalidate(monkeypatch: pytest.Monke
 
     attn_l0 = FakeAttention()
     attn_l1 = FakeAttention()
-    fmha_l0 = _CountingPhasedFmha(cast(TrtllmAttention, attn_l0))
-    fmha_l1 = _CountingPhasedFmha(cast(TrtllmAttention, attn_l1))
+    fmha_l0 = _CountingPhasedFmha(cast(AttentionLayerConfig, attn_l0))
+    fmha_l1 = _CountingPhasedFmha(cast(AttentionLayerConfig, attn_l1))
     metadata._num_contexts = 2
     metadata._num_generations = 2
     metadata._num_ctx_tokens = 8
@@ -722,7 +736,7 @@ def test_context_params_skips_host_sum_for_fused_qkv(
     """Fused QKV calls do not run the separate-KV host length sum."""
     attn = FakeAttention()
     attn.num_heads = 2
-    fmha = PhasedFmha(cast(TrtllmAttention, attn))
+    fmha = PhasedFmha(cast(AttentionLayerConfig, attn))
     host_sum = Mock(wraps=phased._host_sum)
     monkeypatch.setattr(phased, "_host_sum", host_sum)
     metadata = Mock(spec=TrtllmAttentionMetadata)

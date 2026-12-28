@@ -16,10 +16,8 @@ from .interface import Fmha
 from .registry import fmha_lib
 
 if TYPE_CHECKING:
-    from tensorrt_llm._torch.attention.backends.trtllm import (
-        TrtllmAttention,
-        TrtllmAttentionMetadata,
-    )
+    from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 
 
 _SUPPORTED_ALGORITHMS = frozenset({"deepseek_v4", "dsa"})
@@ -47,7 +45,7 @@ def is_flashinfer_sparse_mla_enabled(algorithm: Optional[str]) -> bool:
 class FlashInferSparseMlaFmha(Fmha):
     """SM120/SM121 sparse MLA for DSA and DeepSeek-V4."""
 
-    def __init__(self, attn: "TrtllmAttention"):
+    def __init__(self, attn: "AttentionLayerConfig"):
         super().__init__(attn)
         # Imported here, not at module level: loading the backends package
         # imports this module, and importing the backends must not load the
@@ -61,7 +59,7 @@ class FlashInferSparseMlaFmha(Fmha):
         )
 
     @classmethod
-    def _is_available(cls, attn: "TrtllmAttention") -> bool:
+    def _is_available(cls, attn: "AttentionLayerConfig") -> bool:
         if not attn.is_mla_enable or getattr(attn, "kv_cache_dtype", None) != "fp8_ds_mla":
             return False
         return is_flashinfer_sparse_mla_enabled(getattr(attn.sparse_params, "algorithm", None))

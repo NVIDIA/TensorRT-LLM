@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import copy
+import weakref
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Optional, Tuple
 
@@ -29,6 +30,7 @@ from .config import require_fp4_mla_fp8_context_support as require_fp4_mla_fp8_c
 from .fp4_mla_kernels import _fp8_mla_context_block_table_kernel
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs
     from tensorrt_llm._torch.attention.backends.trtllm import (
         TrtllmAttention,
         TrtllmAttentionMetadata,
@@ -293,6 +295,32 @@ class _Fp8MlaContextScratch:
             num_warps=8,
         )
         self.mapping_signature = context_lengths
+
+
+Fp8MlaContextForward = Callable[
+    [torch.Tensor, torch.Tensor, torch.Tensor, "TrtllmAttentionMetadata", "AttentionForwardArgs"],
+    tuple[torch.Tensor, Optional[torch.Tensor]],
+]
+
+
+def make_fp8_mla_context_forward(attn: "TrtllmAttention") -> Fp8MlaContextForward:
+    """Create the FP8 attention view only when this layer first runs prefill."""
+    owner = weakref.ref(attn)
+    fp8_attn = None
+
+    def forward(q, k, v, metadata, forward_args):
+        nonlocal fp8_attn
+        layer = owner()
+        if layer is None:
+            raise RuntimeError("The FP4 MLA layer has been garbage collected.")
+        if fp8_attn is None:
+            fp8_attn = _build_fp8_mla_context_attn(layer)
+        # The layer can replace its RoPE tables when the sequence length grows.
+        fp8_attn.attn_layer_config.rotary_inv_freq = layer.attn_layer_config.rotary_inv_freq
+        fp8_attn.attn_layer_config.rotary_cos_sin = layer.attn_layer_config.rotary_cos_sin
+        return fp8_attn.forward(q, k, v, metadata, forward_args)
+
+    return forward
 
 
 def _build_fp8_mla_context_attn(attn: "TrtllmAttention") -> "TrtllmAttention":

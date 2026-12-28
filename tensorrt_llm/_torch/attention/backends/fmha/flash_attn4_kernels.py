@@ -43,10 +43,8 @@ from tensorrt_llm.functional import PositionEmbeddingType, RotaryScalingType
 from tensorrt_llm.logger import logger
 
 if TYPE_CHECKING:
-    from tensorrt_llm._torch.attention.backends.trtllm import (
-        TrtllmAttention,
-        TrtllmAttentionMetadata,
-    )
+    from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
 
@@ -656,11 +654,11 @@ def page_layout(metadata: "TrtllmAttentionMetadata", layer_idx: int) -> tuple[in
     return pool_index, manager.get_layer_page_index_scale(layer_idx), int(manager.kv_factor)
 
 
-def rotary_dim(attn: "TrtllmAttention") -> int:
+def rotary_dim(attn: "AttentionLayerConfig") -> int:
     return int(attn.rope_params.dim)
 
 
-def fused_rope_supported(attn: "TrtllmAttention") -> bool:
+def fused_rope_supported(attn: "AttentionLayerConfig") -> bool:
     """Whether the rotary embedding the attention op would apply is one that
     ``rope_write_kv_paged`` reproduces: NeoX-style rotation with no or linear scaling over a
     full or partial rotary dim that is a power of two."""

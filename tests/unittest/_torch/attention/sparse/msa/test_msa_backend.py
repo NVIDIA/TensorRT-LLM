@@ -1660,10 +1660,7 @@ def _phase_libraries():
     from tensorrt_llm._torch.attention.backends.fmha.msa_decode import MsaDecodeFmha
     from tensorrt_llm._torch.attention.backends.fmha.msa_prefill import MsaPrefillFmha
 
-    attention = MiniMaxM3MsaSparseAttention.__new__(MiniMaxM3MsaSparseAttention)
-    attention.attn_layer_config = AttentionLayerConfig(
-        layer_idx=3, num_heads=1, num_kv_heads=1, head_dim=128
-    )
+    attention = AttentionLayerConfig(layer_idx=3, num_heads=1, num_kv_heads=1, head_dim=128)
     attn_ref = weakref.ref(attention)
     libraries = []
     for cls in (MsaDecodeFmha, MsaPrefillFmha):
@@ -1787,7 +1784,7 @@ def test_the_pair_takes_one_phase_each_and_a_mixed_step_together(
 
     attention, libraries = _phase_libraries()
     with patch.object(fmha_manager, "get_enabled_fmha_lib_classes", return_value=[]):
-        manager = FmhaManager(attention.attn_layer_config)
+        manager = FmhaManager(attention)
     manager.fmha_libs = libraries
 
     q = torch.empty((num_contexts + num_generations, 4))
@@ -1934,7 +1931,7 @@ def test_mixed_batch_generation_span_matches_the_whole_batch_msa_path():
     def run_gqa(output, *, token_first, token_last, row_first, num_rows):
         """One fmha_sm100 call, as MsaPrefillFmha.run_context makes it."""
         run_msa_prefill_gqa(
-            attention,
+            attention.attn_layer_config,
             q[token_first:token_last],
             metadata,
             output[token_first:token_last],

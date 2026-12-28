@@ -43,10 +43,8 @@ from .phased import PhasedFmha
 from .registry import get_enabled_fmha_lib_classes
 
 if TYPE_CHECKING:
-    from tensorrt_llm._torch.attention.backends.trtllm import (
-        TrtllmAttention,
-        TrtllmAttentionMetadata,
-    )
+    from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 
 
 # Keep these general-purpose cache buckets aligned with the shape coverage used
@@ -380,19 +378,19 @@ class FmhaManager:
 
     def __init__(
         self,
-        attn: TrtllmAttention,
+        attn: AttentionLayerConfig,
         fmha_libs: Sequence[str | type[Fmha]] | None = None,
         use_fmha_libs_env: bool = True,
+        prepended_fmha_lib_classes: Sequence[type[Fmha]] = (),
     ) -> None:
         """Resolve and construct the available libraries for one layer.
 
         Args:
-            attn: The owning attention layer.
+            attn: The configuration of this attention layer.
             fmha_libs: Ordered base FMHA names or classes. None selects the
-                defaults, and [] selects an empty base list. The layer's
-                legacy prepends are tried first.
+                defaults, and [] selects an empty base list.
             use_fmha_libs_env: Apply TLLM_FMHA_LIBS to the base candidates.
-                Initialized classes are also registered for shared metadata.
+            prepended_fmha_lib_classes: Try these model libraries before the resolved base list.
         """
         self._cache: dict[_FmhaCacheKey, Fmha] = {}
         self._cache_inputs: dict[_FmhaCacheKey, _FmhaCacheInputs] = {}
@@ -403,14 +401,15 @@ class FmhaManager:
         candidates = get_enabled_fmha_lib_classes(
             fmha_libs,
             use_fmha_libs_env=use_fmha_libs_env,
-            prepended_fmha_lib_classes=getattr(attn, "prepended_fmha_lib_classes", ()),
+            prepended_fmha_lib_classes=prepended_fmha_lib_classes,
         )
         for fmha_cls in candidates:
             if fmha_cls.is_available(attn):
                 self.fmha_libs.append(fmha_cls(attn))
+        available = tuple(type(fmha) for fmha in self.fmha_libs)
+        attn._legacy_fmha_lib_classes = available
         # Libraries of this layer that prepare() plans every step (Fmha.plan_step): their
         # support follows that plan.
-        available = tuple(type(fmha) for fmha in self.fmha_libs)
         self._planning_libs = tuple(fmha_cls for fmha_cls in available if fmha_cls.plans_steps())
         self._paired_mixed_libs_src: list[Fmha] | None = None
         self._paired_mixed_libs: tuple[PhasedFmha, ...] = ()
@@ -552,7 +551,7 @@ class FmhaManager:
 
     def select(
         self,
-        attn: TrtllmAttention,
+        attn: AttentionLayerConfig,
         q: torch.Tensor,
         k: torch.Tensor | None,
         v: torch.Tensor | None,
@@ -602,7 +601,7 @@ class FmhaManager:
 
     def _select_uncached(
         self,
-        attn: TrtllmAttention,
+        attn: AttentionLayerConfig,
         q: torch.Tensor,
         k: torch.Tensor | None,
         v: torch.Tensor | None,
@@ -640,7 +639,7 @@ class FmhaManager:
 
     def _select_non_mla(
         self,
-        attn: TrtllmAttention,
+        attn: AttentionLayerConfig,
         q: torch.Tensor,
         k: torch.Tensor | None,
         v: torch.Tensor | None,

@@ -23,7 +23,7 @@ from .kernels import deepseek_v4_local_to_global_indices
 from .params import DeepseekV4AttentionType
 
 if TYPE_CHECKING:
-    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
+    from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
 
     from .metadata import DeepseekV4TrtllmAttentionMetadata
 
@@ -209,7 +209,7 @@ def get_pool_2d(
 
 
 def append_swa(
-    attn: TrtllmAttention,
+    attn: AttentionLayerConfig,
     metadata: DeepseekV4TrtllmAttentionMetadata,
     latent_rows: torch.Tensor,
     start_idx: int,
@@ -237,7 +237,7 @@ def append_swa(
 
 
 def apply_rope_and_append_swa(
-    attn: TrtllmAttention,
+    attn: AttentionLayerConfig,
     metadata: DeepseekV4TrtllmAttentionMetadata,
     q: torch.Tensor,
     latent_rows: torch.Tensor | None,
@@ -253,7 +253,7 @@ def apply_rope_and_append_swa(
     num_tokens = end_idx - start_idx
     if num_tokens == 0:
         return
-    mla_params = attn.attn_layer_config.mla_params
+    mla_params = attn.mla_params
     if mla_params is None:
         raise ValueError("Footer-scale MLA cache requires MLA parameters")
 

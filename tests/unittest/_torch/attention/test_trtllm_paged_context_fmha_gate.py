@@ -101,7 +101,7 @@ def test_csa2_swa_scratch_architecture_gate(sm_version: int, scratch: bool) -> N
 def _is_supported(fmha_cls, batch, **overrides) -> bool:
     attn, metadata, qkv = batch
     forward_args = native_forward_args(attn, metadata, qkv, **overrides)
-    return fmha_cls(attn).is_supported(qkv, None, None, metadata, forward_args)
+    return fmha_cls(attn.attn_layer_config).is_supported(qkv, None, None, metadata, forward_args)
 
 
 @_NEEDS_GPU

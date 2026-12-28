@@ -36,7 +36,6 @@ from tensorrt_llm._torch.attention.backends.sparse.params import (
     BlockSparseForwardInputs,
     SparseRuntimeParams,
 )
-from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 from tensorrt_llm._torch.attention.kernels.sage_quant import SageQuantized
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm.functional import PositionEmbeddingType
@@ -146,7 +145,8 @@ def test_proxy_reference_weights_present_tokens(kv_seq_len: int, exact_block: in
 
 
 class _Attention:
-    out_head_size = TrtllmAttention.out_head_size
+    def out_head_size(self, is_gen_only: bool) -> int:
+        return self.head_dim
 
     def __init__(self) -> None:
         self.sparse_params = None
@@ -491,10 +491,12 @@ def _set_sage_recipe(args: AttentionForwardArgs) -> None:
 
 @pytest.mark.cpu_only
 def test_attention_core_quantizes_sage_inputs_ahead_of_the_fmha(monkeypatch) -> None:
-    attention, fmha, q, k, v, metadata, args = _contiguous_case()
+    attn_layer_config, fmha, q, k, v, metadata, args = _contiguous_case()
     # The core quantizes whichever libraries the layer has; each library decides whether it
     # takes the quantized inputs.
-    attention._fmha_manager = SimpleNamespace(fmha_libs=[])
+    attention = SimpleNamespace(
+        attn_layer_config=attn_layer_config, _fmha_manager=SimpleNamespace(fmha_libs=[])
+    )
     quantized = SageQuantized._make(Mock(name=name) for name in SageQuantized._fields)
     sage_quantize = Mock(return_value=quantized)
     monkeypatch.setattr(trtllm_backend, "sage_quantize", sage_quantize)

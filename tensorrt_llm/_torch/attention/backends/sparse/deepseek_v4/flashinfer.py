@@ -91,9 +91,8 @@ def run_flashinfer_sparse_mla(
     if swa_indices is None:
         raise RuntimeError("FlashInfer DSv4 FMHA requires sparse attention indices.")
 
-    attn_layer_config = attn.attn_layer_config
-    compress_ratio = attn_layer_config.compress_ratio
-    window = attn_layer_config.sparse_attention_config.window_size
+    compress_ratio = attn.compress_ratio
+    window = attn.sparse_attention_config.window_size
     swa_lens = (positions + 1).clamp(max=window).to(torch.int32)
 
     if compress_ratio > 1:

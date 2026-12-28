@@ -35,10 +35,8 @@ from .phased import FmhaParams, PhasedFmha
 from .registry import fmha_lib
 
 if TYPE_CHECKING:
-    from tensorrt_llm._torch.attention.backends.trtllm import (
-        TrtllmAttention,
-        TrtllmAttentionMetadata,
-    )
+    from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 
 
 # Per-request split-KV plan for the CuTe DSL MLA decode kernels. The kernel grid
@@ -215,7 +213,7 @@ class CuteDslMlaFmha(PhasedFmha):
         return softmax_scale, output_scale
 
     @classmethod
-    def _is_available(cls, attn: "TrtllmAttention") -> bool:
+    def _is_available(cls, attn: "AttentionLayerConfig") -> bool:
         if not IS_CUTLASS_DSL_AVAILABLE:
             logger.debug("CuTe DSL MLA FMHA is unavailable: nvidia-cutlass-dsl is not installed.")
             return False
@@ -291,7 +289,7 @@ class CuteDslMlaFmha(PhasedFmha):
         return True
 
     @staticmethod
-    def _get_kernel_dtype(attn: "TrtllmAttention", q: torch.Tensor) -> Optional[torch.dtype]:
+    def _get_kernel_dtype(attn: "AttentionLayerConfig", q: torch.Tensor) -> Optional[torch.dtype]:
         if getattr(attn, "has_fp8_kv_cache", False):
             return torch.float8_e4m3fn
         if q.dtype in (torch.float16, torch.bfloat16):
@@ -469,7 +467,7 @@ class CuteDslMlaFmha(PhasedFmha):
     def _is_supported_with_reason(
         self,
         q: torch.Tensor,
-        attn: "TrtllmAttention",
+        attn: "AttentionLayerConfig",
         meta: "TrtllmAttentionMetadata",
         fwd: AttentionForwardArgs,
     ) -> tuple[bool, str]:

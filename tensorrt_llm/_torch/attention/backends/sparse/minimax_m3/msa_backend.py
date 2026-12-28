@@ -47,6 +47,7 @@ from tensorrt_llm.bindings import DataType
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
+from ...fmha.msa_prefill import _aligned_nvfp4_dequant_scales
 from ..offload import (
     SparseOffloadState,
     allocate_sparse_offload_state,
@@ -1950,6 +1951,18 @@ class MiniMaxM3MsaSparseAttention(TrtllmAttention):
         # through the sparse backend payload.
         sparse_backend_args = forward_args.sparse_backend_args
         topk_indices = sparse_backend_args.topk_indices if sparse_backend_args is not None else None
+        scales = forward_args.kv_scale_quant_orig
+        forward_args.sparse_runtime_params.nvfp4_kv_dequant_scales = None
+        if (
+            topk_indices is not None
+            and scales is not None
+            and getattr(metadata.kv_cache_manager, "is_nvfp4_layer", lambda _: False)(
+                self.layer_idx
+            )
+        ):
+            forward_args.sparse_runtime_params.nvfp4_kv_dequant_scales = (
+                _aligned_nvfp4_dequant_scales(self, scales)
+            )
         return topk_indices, None
 
     def sparse_kv_predict(

@@ -1382,7 +1382,7 @@ class MiniMaxM3Attention(Attention):
             pos_embd_params=None,
             skip_create_weights_in_init=model_config.skip_create_weights_in_init,
         )
-        if not TrtllmGenFmha.is_available(native_attn):
+        if not TrtllmGenFmha.is_available(native_attn.attn_layer_config):
             return
         self.attn = native_attn
         self.support_fused_qkv = self.attn.support_fused_qkv()

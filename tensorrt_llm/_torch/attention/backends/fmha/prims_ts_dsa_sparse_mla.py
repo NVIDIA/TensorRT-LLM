@@ -40,6 +40,7 @@ import math
 import time
 import weakref
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -63,13 +64,11 @@ from .prims_ts_sparse_mla import (
 from .registry import fmha_lib
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
     from tensorrt_llm._torch.attention.backends.prims_ts.mla_decode import (
         BatchSparseMLADecodePagedTSWrapper,
     )
-    from tensorrt_llm._torch.attention.backends.trtllm import (
-        TrtllmAttention,
-        TrtllmAttentionMetadata,
-    )
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 
 
 _LATENT_DIM = 512
@@ -91,7 +90,7 @@ class _SparsePlan:
     lengths: torch.Tensor
 
 
-def may_use_nvfp4_mla_record_cache(attn: "TrtllmAttention") -> bool:
+def may_use_nvfp4_mla_record_cache(attn: "AttentionLayerConfig") -> bool:
     """Whether the latent cache of a DSA layer may hold PrimTS ``nvfp4.fp8rope`` records.
 
     The cache manager settles the layout of its cache after the layers are built, so a layer can
@@ -158,31 +157,25 @@ def get_nvfp4_mla_record_reader_unsupported_reason(mapping=None) -> Optional[str
     return get_prims_ts_toolchain_unsupported_reason()
 
 
-def _layer_prefers_record_reader(attn: "TrtllmAttention") -> bool:
+@lru_cache
+def _layer_prefers_record_reader(fmha_lib_classes: tuple[type[Fmha], ...]) -> bool:
     """Whether PrimTS precedes native MLA generation in this layer's dispatch order."""
-    manager = getattr(attn, "_fmha_manager", None)
-    if manager is None:
-        return False
-    cached = getattr(attn, "_prims_ts_record_reader", None)
-    if cached is None or cached[0] is not manager:
-        reads_records = False
-        for fmha in manager.fmha_libs:
-            if isinstance(fmha, PrimsTSDsaSparseMlaFmha):
-                reads_records = True
-                break
-            if isinstance(fmha, NativeFmha) and fmha.serves(is_mla=True, is_gen=True):
-                # Even probing native MLA generation requires the gathered FP8 rows.
-                break
-        cached = (manager, reads_records)
-        setattr(attn, "_prims_ts_record_reader", cached)
-    return cached[1]
+    for fmha_cls in fmha_lib_classes:
+        if issubclass(fmha_cls, PrimsTSDsaSparseMlaFmha):
+            return True
+        if issubclass(fmha_cls, NativeFmha) and fmha_cls.serves(is_mla=True, is_gen=True):
+            # Even probing native MLA generation requires the gathered FP8 rows.
+            return False
+    return False
 
 
-def prims_ts_reads_nvfp4_mla_records(metadata, attn: Optional["TrtllmAttention"] = None) -> bool:
+def prims_ts_reads_nvfp4_mla_records(
+    metadata, attn: Optional["AttentionLayerConfig"] = None
+) -> bool:
     """Whether DSA generation reads the NVFP4 records in place on :class:`PrimsTSDsaSparseMlaFmha`.
 
     The one decision behind both gather skips, so they agree with each other and with what the
-    library serves. ``DSATrtllmAttention.sparse_attn_predict`` passes its layer and skips the
+    library serves. ``DSATrtllmAttention.sparse_attn_predict`` passes its layer config and skips the
     gather when this holds. DSA metadata asks without a layer, before the layers are known to
     it, and then leaves out the gather's FP8 rows. Layers that gather allocate those rows with
     ``DSAtrtllmAttentionMetadata.ensure_nvfp4_mla_generation_buffers``.
@@ -194,7 +187,7 @@ def prims_ts_reads_nvfp4_mla_records(metadata, attn: Optional["TrtllmAttention"]
     if _metadata_unsupported_reason(metadata) is not None:
         return False
     if attn is not None:
-        return _layer_prefers_record_reader(attn)
+        return _layer_prefers_record_reader(attn._legacy_fmha_lib_classes)
     return get_nvfp4_mla_record_reader_unsupported_reason() is None
 
 
@@ -210,7 +203,7 @@ class PrimsTSDsaSparseMlaFmha(Fmha):
     WARM_ROW_SCAN = 128
     WARM_ROW_TAIL = (192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096)
 
-    def __init__(self, attn: "TrtllmAttention") -> None:
+    def __init__(self, attn: "AttentionLayerConfig") -> None:
         super().__init__(attn)
         self._checked_key = None
         # Record view of the primary pool, owned (weakly) by the manager it was built from.
@@ -219,7 +212,7 @@ class PrimsTSDsaSparseMlaFmha(Fmha):
 
     # ------------------------------------------------------------------ availability
     @classmethod
-    def _is_available(cls, attn: "TrtllmAttention") -> bool:
+    def _is_available(cls, attn: "AttentionLayerConfig") -> bool:
         if not attn.is_mla_enable:
             return False
         if getattr(getattr(attn, "sparse_params", None), "algorithm", None) != "dsa":
@@ -237,7 +230,7 @@ class PrimsTSDsaSparseMlaFmha(Fmha):
         return True
 
     @classmethod
-    def _unavailable_reason(cls, attn: "TrtllmAttention") -> Optional[str]:
+    def _unavailable_reason(cls, attn: "AttentionLayerConfig") -> Optional[str]:
         reason = _gpu_unsupported_reason()
         if reason is not None:
             return reason
@@ -384,7 +377,7 @@ class PrimsTSDsaSparseMlaFmha(Fmha):
         return records
 
     @staticmethod
-    def _softmax_scale(attn: "TrtllmAttention") -> float:
+    def _softmax_scale(attn: "AttentionLayerConfig") -> float:
         """TRT-LLM's MLA softmax scale, ``1 / (q_scaling * sqrt(qk_nope + qk_rope))``."""
         qk_head_dim = int(attn.qk_nope_head_dim) + int(attn.qk_rope_head_dim)
         return 1.0 / (float(attn.q_scaling) * math.sqrt(float(qk_head_dim)))

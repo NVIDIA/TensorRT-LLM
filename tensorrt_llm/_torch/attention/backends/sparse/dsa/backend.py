@@ -401,7 +401,7 @@ class DSATrtllmAttention(TrtllmAttention):
                 )
 
         if is_nvfp4_layer:
-            if prims_ts_reads_nvfp4_mla_records(metadata, self):
+            if prims_ts_reads_nvfp4_mla_records(metadata, self.attn_layer_config):
                 # PrimTS dequantizes the selected records itself; it takes the global rows.
                 return topk_indices_global, None
             # Metadata leaves these rows out when it expects PrimTS to read the records.

@@ -29,14 +29,12 @@ from tensorrt_llm.bindings.internal import thop
 from tensorrt_llm.math_utils import ceil_div
 
 if TYPE_CHECKING:
-    from tensorrt_llm._torch.attention.backends.trtllm import (
-        TrtllmAttention,
-        TrtllmAttentionMetadata,
-    )
+    from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 
 
 def get_kv_page_offset(
-    attn: "TrtllmAttention",
+    attn: "AttentionLayerConfig",
     metadata: "TrtllmAttentionMetadata",
     seq_offset: int,
     *,
@@ -152,7 +150,7 @@ def get_trtllm_gen_generation_workspace_layout(
 
 
 def prepare_generation_preprocess_workspace(
-    attn: "TrtllmAttention",
+    attn: "AttentionLayerConfig",
     q: torch.Tensor,
     metadata: "TrtllmAttentionMetadata",
     workspace: torch.Tensor,
@@ -323,11 +321,11 @@ def kv_pool_rebalance_enabled(kv_cache_manager: object) -> bool:
     return getattr(kv_cache_manager, "enable_kv_pool_rebalance", False) is True
 
 
-def get_bmm1_scale(attn: "TrtllmAttention") -> float:
+def get_bmm1_scale(attn: "AttentionLayerConfig") -> float:
     return 1.0 / (math.sqrt(attn.head_dim) * attn.q_scaling)
 
 
-def get_attention_chunk_size(attn: "TrtllmAttention") -> int:
+def get_attention_chunk_size(attn: "AttentionLayerConfig") -> int:
     return attn.attention_chunk_size if attn.attention_chunk_size is not None else 0
 
 
