@@ -2517,7 +2517,7 @@ async def create_response(
     request: ResponsesRequest,
     sampling_params: SamplingParams,
     model_name: str,
-    conversation_store: ConversationHistoryStore,
+    conversation_store: Optional[ConversationHistoryStore],
     generator: Optional[AsyncGenerator[RequestOutput, None]] = None,
     generation_result: Optional[RequestOutput] = None,
     enable_store: bool = False,
@@ -2526,6 +2526,8 @@ async def create_response(
     reasoning_parser: Optional[str] = None,
     tool_parser: Optional[str] = None,
     num_prompt_tokens: Optional[int] = None,
+    streamed_tool_calls: Optional[list[ResponseOutputItem]] = None,
+    streamed_item_ids: Optional[list[StreamedItem]] = None,
     tokenizer: Optional[TokenizerBase] = None,
 ) -> ResponsesResponse:
 
@@ -2552,10 +2554,12 @@ async def create_response(
         reasoning_parser=reasoning_parser,
         tool_parser=tool_parser,
         num_prompt_tokens=num_prompt_tokens,
+        streamed_tool_calls=streamed_tool_calls,
+        streamed_item_ids=streamed_item_ids,
         tokenizer=tokenizer,
     )
 
-    if enable_store and request.store:
+    if enable_store and request.store and conversation_store is not None:
         # Store the turn only after generation returns, so a refused request
         # stores nothing. The turn gets its own copy of the history. Only a
         # request that reuses a response id replaces that id's history.
@@ -3323,6 +3327,33 @@ class ResponsesStreamingProcessor:
         created.sequence_number = 0
         in_progress.sequence_number = 1
         return [_format_sse_event(created), _format_sse_event(in_progress)]
+
+    async def get_final_response(
+        self,
+        final_res: RequestOutput,
+        num_prompt_tokens: Optional[int] = None,
+        tokenizer: Optional[TokenizerBase] = None,
+    ) -> str:
+        """Build the terminal event and persist the turn when storage is enabled."""
+        final_response = await create_response(
+            generator=None,
+            request=self.request,
+            sampling_params=self.sampling_params,
+            model_name=self.model_name,
+            conversation_store=self.conversation_store,
+            generation_result=final_res,
+            enable_store=self.enable_store,
+            use_harmony=self.use_harmony,
+            create_time=self.response_creation_time,
+            reasoning_parser=self.reasoning_parser,
+            tool_parser=self.tool_parser,
+            num_prompt_tokens=num_prompt_tokens,
+            streamed_tool_calls=self.streaming_events_helper.
+            emitted_tool_call_items,
+            streamed_item_ids=self.streaming_events_helper.emitted_item_ids,
+            tokenizer=tokenizer,
+        )
+        return self._send_event(_stream_terminal_event(final_response))
 
     def get_final_response_non_store(
         self,

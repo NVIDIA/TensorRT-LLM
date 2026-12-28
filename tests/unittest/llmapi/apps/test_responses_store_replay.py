@@ -15,16 +15,23 @@
 """Offline tests for Responses storage and replay, and the endpoint up to preprocessing."""
 
 import asyncio
+import json
+import pickle
 from types import SimpleNamespace
 from typing import Callable
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from fastapi.testclient import TestClient
 from openai.types.responses import ResponseFunctionToolCall
+from test_common.serve.app_factory import AggConfig, isolated_serve_env
+from test_common.serve.fakes import ScriptedOutput, ScriptedStep
 
+from tensorrt_llm.executor import RequestError
 from tensorrt_llm.serve.openai_protocol import DisaggregatedParams, ResponsesRequest
 from tensorrt_llm.serve.responses_utils import (
     ConversationHistoryStore,
+    ResponsesStreamingProcessor,
     _create_input_messages,
     _create_output_messages,
     request_preprocess,
@@ -811,3 +818,269 @@ def test_a_relayed_turn_stores_its_whole_conversation(
         {"role": "user", "content": "next"},
         {"role": "assistant", "content": "answer 1"},
     ]
+
+
+# ---------------------------------------------------------------------------
+# Streaming persistence: POST /v1/responses (stream=true) -> GET / continuation
+# ---------------------------------------------------------------------------
+
+
+def _parse_sse_events(body: str) -> list[dict]:
+    events = []
+    for frame in body.split("\n\n"):
+        for line in frame.splitlines():
+            if line.startswith("data: "):
+                events.append(json.loads(line[len("data: ") :]))
+    return events
+
+
+def test_streamed_response_is_stored_and_can_be_continued(tmp_path) -> None:
+    with isolated_serve_env(tmp_path) as env:
+        server = env.build_openai_server(AggConfig())
+        server.generator.script(
+            ScriptedOutput(
+                steps=(
+                    ScriptedStep(text="hello", token_ids=(6,)),
+                    ScriptedStep(text=" ok", token_ids=(7,), finish_reason="stop"),
+                )
+            ),
+            ScriptedOutput(steps=(ScriptedStep(text="ok", token_ids=(7,), finish_reason="stop"),)),
+        )
+        client = env.client(server.app)
+
+        first = client.post(
+            "/v1/responses",
+            json={"model": "fake-model", "input": "hi", "stream": True, "store": True},
+        )
+        assert first.status_code == 200
+        events = _parse_sse_events(first.text)
+        completed = [e for e in events if e.get("type") == "response.completed"]
+        assert len(completed) == 1
+        terminal_snapshot = completed[0]["response"]
+        resp_id = terminal_snapshot["id"]
+
+        fetched = client.get(f"/v1/responses/{resp_id}")
+        assert fetched.status_code == 200, fetched.text
+        fetched_body = fetched.json()
+        assert fetched_body
+        for key, value in fetched_body.items():
+            assert terminal_snapshot[key] == value, f"field {key!r} differs"
+
+        follow_up = client.post(
+            "/v1/responses",
+            json={
+                "model": "fake-model",
+                "input": "ok",
+                "previous_response_id": resp_id,
+                "stream": True,
+                "store": True,
+            },
+        )
+        assert follow_up.status_code == 200, follow_up.text
+        follow_up_events = _parse_sse_events(follow_up.text)
+        follow_up_id = [e for e in follow_up_events if e.get("type") == "response.completed"][0][
+            "response"
+        ]["id"]
+        history = asyncio.run(server.conversation_store.get_conversation_history(follow_up_id))
+        assert history == [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello ok"},
+            {"role": "user", "content": "ok"},
+            {"role": "assistant", "content": "ok"},
+        ]
+
+        deleted = client.delete(f"/v1/responses/{resp_id}")
+        assert deleted.status_code == 200
+        assert client.get(f"/v1/responses/{resp_id}").status_code == 404
+
+
+def test_streamed_tool_call_pairs_with_follow_up_output(tmp_path) -> None:
+    with isolated_serve_env(tmp_path) as env:
+        server = env.build_openai_server(AggConfig(tool_parser="qwen3"))
+        server.generator.script(
+            ScriptedOutput(
+                steps=(
+                    ScriptedStep(text="<tool_call>\n", token_ids=(5,)),
+                    ScriptedStep(
+                        text='{"name": "exec", "arguments": {"cmd": "ls"}}\n</tool_call>',
+                        token_ids=(6,),
+                        finish_reason="stop",
+                    ),
+                )
+            ),
+            ScriptedOutput(steps=(ScriptedStep(text="ok", token_ids=(7,), finish_reason="stop"),)),
+        )
+        client = env.client(server.app)
+
+        first = client.post(
+            "/v1/responses",
+            json={
+                "model": "fake-model",
+                "input": "hi",
+                "stream": True,
+                "store": True,
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "exec",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"cmd": {"type": "string"}},
+                        },
+                    }
+                ],
+            },
+        )
+        assert first.status_code == 200
+        events = _parse_sse_events(first.text)
+        completed = [e for e in events if e.get("type") == "response.completed"][0]["response"]
+        resp_id = completed["id"]
+        call_items = [item for item in completed["output"] if item["type"] == "function_call"]
+        assert len(call_items) == 1
+        streamed_call_id = call_items[0]["call_id"]
+
+        follow_up = client.post(
+            "/v1/responses",
+            json={
+                "model": "fake-model",
+                "input": [_tool_result_item(call_id=streamed_call_id, output="done")],
+                "previous_response_id": resp_id,
+                "stream": False,
+                "store": True,
+            },
+        )
+        assert follow_up.status_code == 200, follow_up.text
+        history = asyncio.run(
+            server.conversation_store.get_conversation_history(follow_up.json()["id"])
+        )
+        call_pos = [
+            i
+            for i, m in enumerate(history)
+            if any(c.get("id") == streamed_call_id for c in (m.get("tool_calls") or []))
+        ]
+        result_pos = [
+            i
+            for i, m in enumerate(history)
+            if m.get("role") == "tool" and m.get("tool_call_id") == streamed_call_id
+        ]
+        assert call_pos and result_pos and call_pos[0] < result_pos[0]
+
+
+def test_streamed_store_false_and_disabled_store_persist_nothing(tmp_path) -> None:
+    with isolated_serve_env(tmp_path) as env:
+        server = env.build_openai_server(AggConfig())
+        server.generator.script(
+            ScriptedOutput(
+                steps=(ScriptedStep(text="hello", token_ids=(6,), finish_reason="stop"),)
+            ),
+            ScriptedOutput(steps=(ScriptedStep(text="ok", token_ids=(7,), finish_reason="stop"),)),
+            ScriptedOutput(steps=(ScriptedStep(text="ok", token_ids=(7,), finish_reason="stop"),)),
+        )
+        client = env.client(server.app)
+
+        # Turn 1 stored; turn 2 store=False must still read turn 1 without storing turn 2.
+        r1 = client.post(
+            "/v1/responses",
+            json={"model": "fake-model", "input": "hi", "stream": True, "store": True},
+        )
+        r1_id = [e for e in _parse_sse_events(r1.text) if e.get("type") == "response.completed"][0][
+            "response"
+        ]["id"]
+
+        r2 = client.post(
+            "/v1/responses",
+            json={
+                "model": "fake-model",
+                "input": "ok",
+                "previous_response_id": r1_id,
+                "stream": True,
+                "store": False,
+            },
+        )
+        assert r2.status_code == 200
+        r2_id = [e for e in _parse_sse_events(r2.text) if e.get("type") == "response.completed"][0][
+            "response"
+        ]["id"]
+        assert client.get(f"/v1/responses/{r2_id}").status_code == 404
+        assert r2_id not in server.conversation_store.response_to_conversation
+
+        # Fresh store=False streamed turn persists nothing.
+        r3 = client.post(
+            "/v1/responses",
+            json={"model": "fake-model", "input": "hi", "stream": True, "store": False},
+        )
+        r3_id = [e for e in _parse_sse_events(r3.text) if e.get("type") == "response.completed"][0][
+            "response"
+        ]["id"]
+        assert client.get(f"/v1/responses/{r3_id}").status_code == 404
+
+    with isolated_serve_env(tmp_path) as env:
+        server = env.build_openai_server(
+            AggConfig(env=(("TRTLLM_RESPONSES_API_DISABLE_STORE", "1"),))
+        )
+        server.generator.script(
+            ScriptedOutput(
+                steps=(ScriptedStep(text="hello", token_ids=(6,), finish_reason="stop"),)
+            )
+        )
+        client = env.client(server.app)
+        resp = client.post(
+            "/v1/responses",
+            json={"model": "fake-model", "input": "hi", "stream": True, "store": True},
+        )
+        assert resp.status_code == 200
+        assert not server.conversation_store.responses
+        assert not server.conversation_store.response_to_conversation
+
+
+def test_streamed_incomplete_response_is_stored_and_failed_stream_is_not(tmp_path) -> None:
+    with isolated_serve_env(tmp_path) as env:
+        server = env.build_openai_server(AggConfig())
+        server.generator.script(
+            ScriptedOutput(
+                steps=(ScriptedStep(text="hello", token_ids=(6,), finish_reason="length"),)
+            ),
+            ScriptedOutput(
+                steps=(),
+                raise_after_steps=RequestError("boom"),
+            ),
+        )
+        client = env.client(server.app)
+
+        incomplete = client.post(
+            "/v1/responses",
+            json={"model": "fake-model", "input": "hi", "stream": True, "store": True},
+        )
+        assert incomplete.status_code == 200
+        inc_events = _parse_sse_events(incomplete.text)
+        inc_resp = [e for e in inc_events if e.get("type") == "response.incomplete"][0]["response"]
+        fetched = client.get(f"/v1/responses/{inc_resp['id']}")
+        assert fetched.status_code == 200
+        assert fetched.json()["status"] == "incomplete"
+        assert fetched.json()["incomplete_details"] == {"reason": "max_output_tokens"}
+
+        with TestClient(server.app, raise_server_exceptions=False) as no_raise_client:
+            failed = no_raise_client.post(
+                "/v1/responses",
+                json={"model": "fake-model", "input": "hi", "stream": True, "store": True},
+            )
+        assert failed.status_code == 200
+        fail_events = _parse_sse_events(failed.text)
+        fail_resp = [e for e in fail_events if e.get("type") == "response.failed"][0]["response"]
+        assert client.get(f"/v1/responses/{fail_resp['id']}").status_code == 404
+        assert fail_resp["id"] not in server.conversation_store.response_to_conversation
+
+
+def test_streaming_processor_without_store_is_picklable() -> None:
+    request = ResponsesRequest(model="fake-model", input="hi", stream=True, store=True)
+    processor = ResponsesStreamingProcessor(
+        request=request,
+        sampling_params=request.to_sampling_params(),
+        model_name="fake-model",
+        conversation_store=None,
+        enable_store=False,
+        use_harmony=False,
+    )
+    restored = pickle.loads(pickle.dumps(processor))
+    assert restored.conversation_store is None
+    assert restored.enable_store is False
