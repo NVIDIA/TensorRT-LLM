@@ -635,9 +635,18 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
         )
         sparse_kv_offload_config = sparse_attention_config.get_kv_cache_offload_config()
         self._init_sparse_offload(
-            enabled=sparse_kv_offload_config is not None, topk=sparse_params.index_topk
+            enabled=sparse_kv_offload_config is not None,
+            topk=sparse_params.index_topk,
+            verify_tokens=self._sparse_verify_tokens,
+            max_input_tokens=self._sparse_max_input_tokens,
         )
         if sparse_kv_offload_config is not None:
+            if self._sparse_verify_tokens > 1 and (
+                spec_config is None or self._sparse_offload_topk != 2048 or get_sm_version() != 103
+            ):
+                raise NotImplementedError(
+                    "Sparse verification requires SM103 DSpark and top-k 2048"
+                )
             self._check_dsa_offload_support(dtype)
 
         from tensorrt_llm._torch.speculative import get_num_spec_layers
@@ -997,12 +1006,14 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
             return None if leader is None else -(leader + 1)
 
         def cache_for(local_layer_idx: int):
+            assert self._sparse_offload_topk is not None
             return sparse_cache_config(
-                num_selected_units=self._sparse_offload_topk,
+                num_selected_units=self._sparse_offload_topk * self._sparse_verify_tokens,
                 unit_tokens=DSA_SPARSE_UNIT_TOKENS,
                 tokens_per_block=self.tokens_per_block,
                 gpu_cache_factor=self._sparse_kv_offload.gpu_cache_factor,
                 selection_id=selection_id(local_layer_idx),
+                max_input_tokens=self._sparse_max_input_tokens,
             )
 
         sparse_roles = self._sparse_latent_roles()

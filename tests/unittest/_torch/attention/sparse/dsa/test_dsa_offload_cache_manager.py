@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """DSACacheManagerV2 with sparse KV cache offload, on the native KV cache manager."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -15,7 +16,9 @@ from tensorrt_llm._torch.attention.backends.sparse.dsa.module import forward_spa
 from tensorrt_llm._torch.attention.backends.sparse.offload import (
     SPARSE_OFFLOAD_STATE_COPIES,
     SparseOffloadState,
+    _verify_followers,
     allocate_sparse_offload_state,
+    validate_sparse_offload_batch,
 )
 from tensorrt_llm._torch.attention.backends.sparse.offload_kernels import merge_sparse_arena_indices
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
@@ -227,6 +230,47 @@ def test_shared_indexer_layers_name_one_selection(manager):
 
     descriptors = manager.get_sparse_offload_descriptors()
     assert {layer: d.selection_owner for layer, d in descriptors.items()} == expected_owner
+
+
+def test_verify_split_group_and_write_extent(manager) -> None:
+    # The physical indexer at 2 stays resident. Layer 3 must resolve the shared
+    # selection for the two offloaded layers, each with its own arena payload.
+    original = manager.get_sparse_offload_descriptors()
+    split = {i: replace(original[i], selection_owner=3, selection_id=-4) for i in (3, 4)}
+    with pytest.raises(ValueError, match="first offloaded owner"):
+        _verify_followers({3: replace(split[3], selection_owner=2), 4: split[4]})
+    allocated = []
+
+    def allocate(name: str, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+        tensor = torch.empty(shape, dtype=dtype, device="cuda")
+        allocated.append(tensor.nbytes)
+        return tensor
+
+    state = allocate_sparse_offload_state(
+        allocate,
+        split,
+        max_batch_size=2,
+        topk=8192,
+        max_in_flight_units=10,
+    )
+    assert state.next_follower == {3: 4}
+    assert state.selected_history_units.shape == (2, 8192)
+    assert state.fetched_indices[1].shape == (2, 1, 8192)
+    assert state.write_indices[1].shape == (2, 1, 10)
+    assert state.write_indices[1].is_contiguous()
+    # Reuse the fixture's single-buffer geometry for the cost calculation only.
+    # Each metadata copy retains the original DSA writer and raw top-k scratch.
+    sizing = object.__new__(DSACacheManagerV2)
+    sizing.dtype = DataType.FP8
+    sizing.max_batch_size = 2
+    sizing._init_sparse_offload(enabled=True, topk=2048, verify_tokens=4, max_input_tokens=10)
+    dsa_bytes = 2 * (3 + 2048) * torch.int32.itemsize
+    estimated = sizing.get_sparse_offload_scratch_bytes(manager.kv_cache_manager_py_config)
+    assert estimated == 2 * (sum(allocated) + dsa_bytes)
+    lengths = torch.tensor([4, 4])
+    validate_sparse_offload_batch(0, lengths, lengths, verify_tokens=4)
+    with pytest.raises(NotImplementedError, match="uniform decode width"):
+        validate_sparse_offload_batch(0, lengths + 1, lengths + 1, verify_tokens=4)
 
 
 def test_a_model_without_indexer_sharing_shares_no_selection():

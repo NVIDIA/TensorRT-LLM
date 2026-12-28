@@ -510,6 +510,91 @@ class SparseCacheConfig:
     require an independent selection per layer (``selection_id=None``).
     """
 
+    max_input_tokens: int = 1
+    """Maximum reserved capacity above committed history for one request."""
+
+def sparse_resolve_shared_bytes(
+    entries_per_selection: int,
+    selection_width: int,
+    max_in_flight_units: int,
+    multi_chunk: bool = True,
+) -> int:
+    """Return aligned temporary bytes for one sparse resolve row."""
+    ...
+
+def sparse_resolve_shared_limit_bytes() -> int:
+    """Return available dynamic shared memory in the current CUDA context."""
+    ...
+
+def merge_verify_selections_smem_bytes(width: int) -> int:
+    """Return dynamic shared memory bytes required per CTA by mergeVerifySelectionsKernel."""
+    ...
+
+def merge_verify_selections_smem_limit_bytes() -> int:
+    """Return available dynamic shared memory for mergeVerifySelectionsKernel."""
+    ...
+
+def merge_verify_selections_cuda(
+    topk_ptr: int,
+    lengths_ptr: int,
+    selected_ptr: int,
+    units_ptr: int,
+    remap_ptr: int,
+    batch: int,
+    q_len: int,
+    topk_width: int,
+    unit_tokens: int,
+    stride_b: int,
+    stride_q: int,
+    stride_k: int,
+    stride_l: int,
+    stride_sb: int,
+    stride_sk: int,
+    stride_u: int,
+    stride_rb: int,
+    stride_rq: int,
+    stride_rk: int,
+    stream: int = 0,
+) -> None:
+    """Launch linear O(Q * K) SMEM Fibonacci-hash deduplication of verify selections."""
+    ...
+
+def merge_and_select_verify_history_smem_limit_bytes() -> int:
+    """Return available dynamic shared memory for mergeAndSelectVerifyHistoryKernel."""
+    ...
+
+def merge_and_select_verify_history_cuda(
+    topk_ptr: int,
+    lengths_ptr: int,
+    batch_rows_ptr: int,
+    active_count_ptr: int,
+    history_lengths_ptr: int,
+    selected_history_ptr: int,
+    units_ptr: int,
+    remap_ptr: int,
+    batch: int,
+    num_rows: int,
+    q_len: int,
+    topk_width: int,
+    selected_width: int,
+    unit_tokens: int,
+    stride_b: int,
+    stride_q: int,
+    stride_k: int,
+    stride_l: int,
+    stride_br: int,
+    stride_h: int,
+    stride_sb: int,
+    stride_sk: int,
+    stride_u: int,
+    stride_rb: int,
+    stride_rq: int,
+    stride_rk: int,
+    stream: int = 0,
+) -> None:
+    """Launch fused O(Q * K) SMEM verify deduplication and Batch-row history scatter."""
+    ...
+
 class ReusePolicy(enum.IntEnum):
     REQUIRED = 0
     PRIVATE = 1
@@ -963,23 +1048,10 @@ class _KVCache:
         ...
     @property
     def max_input_length(self) -> int | None:
-        """Bound on ``capacity - history_length``: how far capacity may outrun the watermark.
+        """Bound on ``capacity - history_length``, or None without a sparse fetch path.
 
-        ``None`` unless a sparse buffer's fetch path is configured, since a bound on
-        in-flight blocks describes nothing without a cache to hold them. :meth:`resize`
-        rejects a gap wider than this.
-
-        **One token**, and read-only, because it is a consequence of the supported shape
-        rather than of how wide a cache is. A sparse request contributes exactly one query
-        token per step: :meth:`Batch.fetch_sparse_pages` resolves one selection
-        per request, while an attention kernel indexes its selection per query token, and
-        the two agree only at one token each. Prefill and speculative decoding give a
-        request several query tokens per step and are out of scope; this bound is the guard
-        that keeps them out.
-
-        It follows that at most one unit is ever in flight, so essentially all of
-        :attr:`SparseCacheConfig.max_cached_units` is available to the selection rather than
-        being reserved as headroom.
+        Equals the smallest ``SparseCacheConfig.max_input_tokens`` across sparse fetch paths.
+        :meth:`resize` rejects a gap wider than this.
         """
 
     @property
@@ -1532,74 +1604,18 @@ class Batch:
     def prepare_sparse_write_indices(
         self,
         buffers: Sequence[BufferId],
-        out: DeviceArray,  # int32[batch, len(buffers)]
+        out: DeviceArray,  # int32[batch, len(buffers)] or int32[batch, len(buffers), write_width]
         stream: CudaStream | None = None,
     ) -> None:
-        """Give each request's in-flight unit a cell, and report where to write it.
+        """Reserve in-flight cells in ordinal order before writing KV.
 
-        The unit between the two watermarks is the one the model is about to produce. It
-        has no complete host copy yet. By default the call assigns a cell and leaves
-        its bytes to the model. With ``SparseCacheConfig.include_partial_units=True``,
-        a newly reserved partial block restores its host prefix before returning the
-        write index. A block already resident keeps its live writes.
-
-        Separate from :meth:`fetch_sparse_pages` because the orders differ. A fetch needs
-        the selection, which the indexer produces from the previous layer's output; a write
-        needs only the watermarks. So this can run first, which is the order the model
-        requires, and it needs no top-k.
-
-        Idempotent while the watermarks and the reservation hold. The resolve probes
-        residency before taking a victim, so a later call -- including the one inside
-        :meth:`fetch_sparse_pages` -- finds the entry and reuses it rather than assigning a
-        second. The entry is pinned for as long as its unit is in flight, so no fetch can
-        evict it. Subsequent fetches see it as a hit and never copy over the model's writes.
-
-        The Batch's published rows own the arena leases; each seated cache uses its row's
-        lease until it leaves the Batch.
-
-        Args:
-            buffers: exactly one layer's sparse buffers, in the cache's order -- the same
-                rule and the same order as :meth:`fetch_sparse_pages`.
-            out: int32 ``[batch.max_batch_size, len(buffers)]``. ``out[b][s]`` is the index
-                of the in-flight unit's cell, and ``BAD_PAGE_INDEX`` where the row holds no
-                reservation or has nothing in flight. ``s`` is the buffer's output slice
-                from :meth:`sparse_out_slots`, the same assignment a fetch uses: buffers
-                that share a slice are written once, and unused slices are left untouched.
-                One entry per request, not per query token: :meth:`_KVCache.resize`
-                bounds ``capacity - history_length`` to a single token, so at most one unit
-                is ever in flight.
-
-                ``BAD_PAGE_INDEX`` is an ordinary outcome, not an error. A unit is in flight
-                only once it is whole by default: with ``SparseCacheConfig.unit_tokens`` of 4, that is one
-                step in four, which is also the only step on which a ratio-4 compressor has
-                produced anything to write. With one token per unit or with
-                ``include_partial_units=True`` it is every step.
-            stream: the CUDA stream to enqueue on.
-
-        Indices are in the same expanded index space :meth:`fetch_sparse_pages` produces
-        and relative to the same base -- :meth:`get_sparse_cache_base_address` for that
-        buffer, **not** :meth:`get_mem_pool_base_address`. The latter names the buffer's
-        host-backed *pages*; the cells live in a separate GPU arena.
-
-        Call it after publication and before the model's KV writes, ordering the two
-        through the stream. Regenerate the output whenever a watermark or a reservation
-        changes, and keep it unmodified until its consumers are done. Complete the writes
-        before :meth:`flush_sparse_units` writes a finished unit back to its host page,
-        then advance history through :meth:`_KVCache.resize`.
-
-        Device-driven and stream-ordered, with static shapes, so a CUDA graph can capture
-        it.
-
-
-        Order it after batch publication and before consumers, on the same stream or
-        through events across streams. The call reads no device values on the host, and
-        with fixed batch and output shapes it is CUDA-graph-capturable.
-
-        The entry is shared by all of the layer's sparse buffers, but each buffer's index
-        is relative to its own :meth:`get_sparse_cache_base_address`, including when data
-        and scales sit in different pools. The indices carry request and buffer placement;
-        they are neither request-local cache-entry numbers nor byte addresses.
+        A growing partial unit restores its host prefix only on the first reservation.
+        Pass contiguous CUDA int32 ``[batch, len(buffers)]`` for one position or
+        ``[batch, len(buffers), write_width]`` for several. The last extent must cover
+        the configured maximum in-flight units. Each used output slice receives
+        ``BAD_PAGE_INDEX`` where the row or position is inactive.
         """
+
     def fetch_sparse_pages(
         self,
         buffers: Sequence[BufferId],
@@ -1727,6 +1743,7 @@ class Batch:
         buffers: Sequence[BufferId],
         selected: DeviceArray,  # int32[batch, topk]
         stream: CudaStream | None = None,
+        unit_masks: DeviceArray | None = None,
     ) -> None:
         """Resolve one selection, admitting what it names and listing what to copy.
 
@@ -1753,13 +1770,15 @@ class Batch:
         selected: DeviceArray,  # int32[batch, topk]
         out: DeviceArray,  # int32[batch, len(buffers), topk]
         stream: CudaStream | None = None,
+        write_out_indices: bool = True,
     ) -> None:
-        """Copy one layer's share of a resolved selection, and write its indices.
+        """Copy one layer's share of a resolved selection, and optionally write its indices.
 
         The second half of :meth:`fetch_sparse_pages`. ``selected`` must be the array the
         matching :meth:`resolve_sparse_selection` read, since the indices written are
         those units'; ``out`` is exactly as :meth:`fetch_sparse_pages` describes it, for
-        this layer's buffers alone.
+        this layer's buffers alone. Pass ``write_out_indices=False`` for group followers
+        that derive their slots by constant arena displacement.
 
         Every layer of the selection copies the same units, each into its own cells: the
         entry index is shared, the bytes behind it are not.
@@ -2209,6 +2228,9 @@ class KVCacheManager:
     def get_aggregated_pages(self, buffers: Iterable[BufferId]) -> Iterator[AggregatedPageDesc]: ...
     @property
     def pool_group_descs(self) -> Sequence[PoolGroupDesc]: ...
+    def wait_for_sparse_registration(self, ranges: Iterable[tuple[MemAddress, int]]) -> None:
+        """Wait until each hot-level sparse DRAM KV extent is committed before registration."""
+        ...
     def host_drop_ring(self, ring_bytes: int) -> tuple[int, int, int, bool]:
         """Set up the pinned ring the last host-memory level copies its drops into.
 

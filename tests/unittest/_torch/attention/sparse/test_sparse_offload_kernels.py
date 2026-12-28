@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for the kernels that assemble sparse offload arena rows."""
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -9,8 +10,13 @@ import torch
 
 from tensorrt_llm._torch.attention.backends.sparse.offload_kernels import (
     SPARSE_ARENA_COVERAGE_MESSAGE,
+    check_sparse_offload_tensor,
     gather_sparse_batch_rows,
+    gather_sparse_write_slots,
+    merge_and_select_verify_history,
     merge_sparse_arena_indices,
+    merge_verify_selections,
+    remap_verify_slots,
     select_sparse_history_units,
 )
 
@@ -300,3 +306,588 @@ def test_gather_rejects_invalid_layout(invalid):
         out = torch.empty(3, dtype=torch.int32, device="cuda")
     with pytest.raises(ValueError):
         gather_sparse_batch_rows(values, rows, out)
+
+
+@_requires_cuda
+def test_strided_verify_union_and_overlapping_writes() -> None:
+    # A reordered live pair and two invalid rows. Exercise the real selection width
+    # and ordinals that would wrap if the sort key were packed into 32 bits.
+    topk = torch.full((4, 4, 2048), -1, dtype=torch.int32)
+    topk[0, :, :3] = torch.tensor(
+        [[3, 1048575, 3], [1048574, 3, 1048576], [4, 3, -1], [4, 1048575, 3]]
+    )
+    topk[1:, :, :2] = torch.tensor([2, 10])
+    lengths = [1048576, 11, 11, 11]
+    selected = torch.full((4, 8192), -1, dtype=torch.int32)
+    remap = torch.full_like(topk, -1)
+    for b, length in enumerate(lengths):
+        first = {}
+        for i, unit in enumerate(topk[b].flatten().tolist()):
+            if 0 <= unit < length:
+                canonical = first.setdefault(unit, i)
+                selected[b, canonical] = unit
+                remap[b].view(-1)[i] = canonical
+
+    indices = _cuda_tensor(topk, strided=True)
+    union = _cuda_tensor(torch.zeros_like(selected), strided=True)
+    mapping = _cuda_tensor(torch.zeros_like(topk), strided=True)
+    units = _cuda_tensor([0] * 4, strided=True)
+    merge_verify_selections(
+        indices, _cuda_tensor(lengths, strided=True), union, units, mapping, unit_tokens=1
+    )
+    assert units.tolist() == lengths
+    torch.testing.assert_close(union.cpu(), selected)
+    torch.testing.assert_close(mapping.cpu(), remap)
+
+    # A shorter graph uses the first two queries of each row, with the
+    # original 8192-entry pitch. Its caller clears the unused tail before merge.
+    short = torch.full_like(selected[:2], -1, device="cuda")
+    prefix = short[:, :4096]
+    assert prefix.stride() == (8192, 1)
+    short_map = torch.empty_like(indices[:2, :2])
+    merge_verify_selections(
+        indices[:2, :2], _cuda_tensor(lengths[:2]), prefix, units[:2], short_map, unit_tokens=1
+    )
+    torch.testing.assert_close(prefix.cpu(), selected[:2, :4096])
+    torch.testing.assert_close(short_map.cpu(), remap[:2, :2])
+    assert (short[:, 4096:] == -1).all()
+
+    rows = _cuda_tensor([1, 0, -1, 2], strided=True)
+    history = _cuda_tensor([10, 1048570], strided=True)
+    writes = _cuda_tensor(torch.arange(20).view(2, 10) + 100, strided=True)
+    fetched = _cuda_tensor(torch.arange(16384).view(2, 8192), strided=True)
+    out = _cuda_tensor(torch.zeros((16, 2048)), strided=True)
+    remap_verify_slots(fetched, writes, rows, history, indices, mapping, out, unit_tokens=1)
+    assert out[:4, :3].tolist() == [
+        [8192, 115, 8192],
+        [114, 8192, -1],
+        [12288, 8192, -1],
+        [12288, 115, 8192],
+    ]
+    assert out[4:8, :2].tolist() == [[0, 100]] * 4
+    assert (out[8:] == -1).all()
+
+    slots = _cuda_tensor([0] * 16, strided=True)
+    for start in (0, 4):
+        positions = [1048570 + start + i for i in range(4)] + [9, 10, 19, 20] + [0] * 8
+        gather_sparse_write_slots(
+            writes,
+            rows,
+            slots,
+            q_len=4,
+            positions=_cuda_tensor(positions, strided=True),
+            history_lengths=history,
+        )
+        assert (
+            slots.tolist() == list(range(110 + start, 114 + start)) + [-1, 100, 109, -1] + [-1] * 8
+        )
+
+
+@pytest.mark.cpu_only
+def test_sparse_offload_rejects_negative_strides() -> None:
+    device = torch.device("cuda:0")
+    fake = SimpleNamespace(
+        dtype=torch.int32,
+        ndim=2,
+        is_cuda=True,
+        device=device,
+        shape=(2, 4),
+        stride=lambda: (4, -1),
+        numel=lambda: 8,
+    )
+    with pytest.raises(ValueError, match="non-negative strides"):
+        check_sparse_offload_tensor(fake, "topk_indices", 2, device)
+    with pytest.raises(ValueError, match="non-negative strides"):
+        check_sparse_offload_tensor(fake, "selected", 2, device, is_output=True)
+
+
+@_requires_cuda
+def test_verify_kernels_reject_broadcast_overlapping_and_aliased_outputs() -> None:
+    topk = torch.zeros((2, 2, 4), dtype=torch.int32, device="cuda")
+    lengths = torch.full((2,), 8, dtype=torch.int32, device="cuda")
+    selected = torch.empty((2, 8), dtype=torch.int32, device="cuda")
+    units = torch.empty((2,), dtype=torch.int32, device="cuda")
+    remap = torch.empty((2, 2, 4), dtype=torch.int32, device="cuda")
+
+    # Broadcast / zero-stride output tensors must be rejected.
+    with pytest.raises(ValueError, match="zero/broadcast strides"):
+        merge_verify_selections(
+            topk, lengths, selected[:1].expand(2, 8), units, remap, unit_tokens=1
+        )
+    with pytest.raises(ValueError, match="zero/broadcast strides"):
+        merge_verify_selections(topk, lengths, selected, units[:1].expand(2), remap, unit_tokens=1)
+    with pytest.raises(ValueError, match="zero/broadcast strides"):
+        merge_verify_selections(
+            topk, lengths, selected, units, remap[:, :1].expand(2, 2, 4), unit_tokens=1
+        )
+
+    # Overlapping self-strided output views and cross-output aliases must be rejected.
+    overlap_base = torch.empty(16, dtype=torch.int32, device="cuda")
+    overlap_selected = overlap_base.as_strided((2, 8), (4, 1))
+    with pytest.raises(ValueError, match="non-overlapping strides"):
+        merge_verify_selections(topk, lengths, overlap_selected, units, remap, unit_tokens=1)
+    with pytest.raises(ValueError, match="must not alias"):
+        merge_verify_selections(topk, lengths, selected, selected[0, :2], remap, unit_tokens=1)
+
+    # Broadcast read-only inputs remain accepted when outputs are valid.
+    merge_verify_selections(topk, lengths[:1].expand(2), selected, units, remap, unit_tokens=1)
+
+    fetched = torch.zeros((2, 8), dtype=torch.int32, device="cuda")
+    writes = torch.zeros((2, 10), dtype=torch.int32, device="cuda")
+    rows = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+    history = torch.tensor([4, 4], dtype=torch.int32, device="cuda")
+    out_slots = torch.empty((4, 4), dtype=torch.int32, device="cuda")
+    with pytest.raises(ValueError, match="zero/broadcast strides"):
+        remap_verify_slots(
+            fetched, writes, rows, history, topk, remap, out_slots[:1].expand(4, 4), unit_tokens=1
+        )
+    with pytest.raises(ValueError, match="non-overlapping strides"):
+        remap_verify_slots(
+            fetched,
+            writes,
+            rows,
+            history,
+            topk,
+            remap,
+            overlap_base.as_strided((4, 4), (2, 1)),
+            unit_tokens=1,
+        )
+
+    positions = torch.tensor([4, 5, 4, 5], dtype=torch.int32, device="cuda")
+    out = torch.empty((4,), dtype=torch.int32, device="cuda")
+    with pytest.raises(ValueError, match="zero/broadcast strides"):
+        gather_sparse_write_slots(
+            writes, rows, out[:1].expand(4), q_len=2, positions=positions, history_lengths=history
+        )
+    # Transposed non-overlapping output views remain valid.
+    transposed = torch.empty((4, 4), dtype=torch.int32, device="cuda").transpose(0, 1)
+    remap_verify_slots(fetched, writes, rows, history, topk, remap, transposed, unit_tokens=1)
+
+
+@_requires_cuda
+@pytest.mark.parametrize("batch", [1, 4, 16, 32])
+@pytest.mark.parametrize("unit_tokens", [1, 16])
+def test_merge_verify_selections_cuda_matches_triton_across_shapes_and_graph(
+    batch: int, unit_tokens: int
+) -> None:
+    """Verify native SMEM CUDA merge matches the Triton fallback across shapes and graph replay."""
+    from tensorrt_llm._torch.attention.backends.sparse import offload_kernels
+
+    if not offload_kernels._can_use_native_merge_verify(4 * 2048, torch.device("cuda")):
+        pytest.skip("Native merge_verify_selections_cuda binding not built or exceeds SMEM")
+
+    q_len, topk_w = 4, 2048
+    width = q_len * topk_w
+    gen = torch.Generator().manual_seed(100 + batch * 7 + unit_tokens)
+    max_ctx = 1_048_576
+    seq_lens_vals = []
+    for b in range(batch):
+        if b == 0:
+            seq_lens_vals.append(max_ctx)
+        elif b == 1:
+            seq_lens_vals.append(0)
+        elif b == 2:
+            seq_lens_vals.append(-5)
+        elif b == 3:
+            seq_lens_vals.append(112_003)
+        else:
+            seq_lens_vals.append(int(torch.randint(1, max_ctx + 1, (1,), generator=gen).item()))
+    seq_lens_cpu = torch.tensor(seq_lens_vals, dtype=torch.int32)
+    max_units = (max_ctx + unit_tokens - 1) // unit_tokens
+    topk_cpu = torch.randint(
+        0, max_units + 64, (batch, q_len, topk_w), generator=gen, dtype=torch.int32
+    )
+    shared = torch.randint(
+        0, max(1, min(65_536, max_units)), (1, 1, 1024), generator=gen, dtype=torch.int32
+    )
+    topk_cpu[:, :, :1024] = shared
+    topk_cpu[:, :, 7::19] = -1
+    topk_cpu[0, 0, 1500] = max_units - 1
+    topk_cpu[0, 2, 1500] = max_units - 1
+    topk_cpu[0, 3, 1501] = max_units  # OOB sentinel
+
+    # Non-contiguous views on every tensor (including selected pitch > width and strided lengths/units).
+    topk_gpu = _cuda_tensor(topk_cpu, strided=(batch <= 4))
+    if batch > 4:
+        topk_backing = torch.full((batch, q_len, topk_w + 8), -7, dtype=torch.int32, device="cuda")
+        topk_backing[:, :, :topk_w].copy_(topk_cpu.cuda())
+        topk_gpu = topk_backing[:, :, :topk_w]
+    lengths_gpu = _cuda_tensor(seq_lens_cpu, strided=True)
+
+    sel_cuda_backing = torch.full((batch, width + 64), -9, dtype=torch.int32, device="cuda")
+    sel_cuda = sel_cuda_backing[:, :width]
+    units_cuda = _cuda_tensor(torch.full((batch,), -9, dtype=torch.int32), strided=True)
+    remap_cuda_backing = torch.full(
+        (batch, q_len, topk_w + 8), -9, dtype=torch.int32, device="cuda"
+    )
+    remap_cuda = remap_cuda_backing[:, :, :topk_w]
+
+    sel_triton_backing = torch.full((batch, width + 64), -9, dtype=torch.int32, device="cuda")
+    sel_triton = sel_triton_backing[:, :width]
+    units_triton = _cuda_tensor(torch.full((batch,), -9, dtype=torch.int32), strided=True)
+    remap_triton_backing = torch.full(
+        (batch, q_len, topk_w + 8), -9, dtype=torch.int32, device="cuda"
+    )
+    remap_triton = remap_triton_backing[:, :, :topk_w]
+
+    merge_verify_selections(
+        topk_gpu, lengths_gpu, sel_cuda, units_cuda, remap_cuda, unit_tokens=unit_tokens
+    )
+    offload_kernels._merge_verify_selections_triton(
+        topk_gpu, lengths_gpu, sel_triton, units_triton, remap_triton, unit_tokens=unit_tokens
+    )
+
+    assert torch.equal(units_cuda, units_triton)
+    assert torch.equal(sel_cuda, sel_triton)
+    assert torch.equal(remap_cuda, remap_triton)
+    assert (sel_cuda_backing[:, width:] == -9).all()
+    assert (remap_cuda_backing[:, :, topk_w:] == -9).all()
+
+    # Verify CUDA-graph capture + replay with mutated live inputs stays bit-exact.
+    if unit_tokens == 1 and batch in (4, 32):
+        sel_cuda.fill_(-9)
+        units_cuda.fill_(-9)
+        remap_cuda.fill_(-9)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            merge_verify_selections(
+                topk_gpu, lengths_gpu, sel_cuda, units_cuda, remap_cuda, unit_tokens=1
+            )
+        graph.replay()
+        assert torch.equal(units_cuda, units_triton)
+        assert torch.equal(sel_cuda, sel_triton)
+        assert torch.equal(remap_cuda, remap_triton)
+
+        # Mutate seq_lens and topk in place and verify replay picks up updated device data.
+        lengths_gpu[0] = 2048
+        topk_gpu[0, 0, 0] = 2047
+        topk_gpu[0, 1, 0] = 2047
+        graph.replay()
+        offload_kernels._merge_verify_selections_triton(
+            topk_gpu, lengths_gpu, sel_triton, units_triton, remap_triton, unit_tokens=1
+        )
+        assert torch.equal(units_cuda, units_triton)
+        assert torch.equal(sel_cuda, sel_triton)
+        assert torch.equal(remap_cuda, remap_triton)
+
+
+@_requires_cuda
+def test_merge_verify_selections_smem_binding_and_triton_fallback() -> None:
+    """Verify native SMEM sizing helper and fallback to Triton when SMEM is exceeded."""
+    from tensorrt_llm._torch.attention.backends.sparse import offload_kernels
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+        merge_verify_selections_smem_bytes,
+        merge_verify_selections_smem_limit_bytes,
+    )
+
+    if (
+        merge_verify_selections_smem_bytes is None
+        or merge_verify_selections_smem_limit_bytes is None
+    ):
+        pytest.skip("Native merge_verify_selections SMEM helpers not built")
+
+    assert merge_verify_selections_smem_bytes(0) == 0
+    assert merge_verify_selections_smem_bytes(-1) == 0
+    assert merge_verify_selections_smem_bytes(8192) == 131_072
+    # Widths beyond the probe table limit return a bounded sentinel.
+    assert merge_verify_selections_smem_bytes(1 << 30) > merge_verify_selections_smem_limit_bytes()
+    limit = merge_verify_selections_smem_limit_bytes()
+    assert limit > 0
+    if limit >= 131_072:
+        assert merge_verify_selections_smem_bytes(8192) <= limit
+
+    topk = _cuda_tensor([[[3, 1, 3, -1], [1, 5, 2, 0]]])
+    lengths = _cuda_tensor([4])
+    sel = torch.full((1, 8), -9, dtype=torch.int32, device="cuda")
+    units = torch.zeros(1, dtype=torch.int32, device="cuda")
+    remap = torch.full((1, 2, 4), -9, dtype=torch.int32, device="cuda")
+
+    with (
+        patch.object(offload_kernels, "_can_use_native_merge_verify", return_value=False),
+        patch.object(
+            offload_kernels,
+            "_merge_verify_selections_triton",
+            wraps=offload_kernels._merge_verify_selections_triton,
+        ) as triton_spy,
+    ):
+        merge_verify_selections(topk, lengths, sel, units, remap, unit_tokens=1)
+    assert triton_spy.call_count == 1
+    assert units.tolist() == [4]
+    assert sel.tolist() == [[3, 1, -1, -1, -1, -1, 2, 0]]
+    assert remap.tolist() == [[[0, 1, 0, -1], [1, -1, 6, 7]]]
+
+
+@_requires_cuda
+@pytest.mark.parametrize(
+    "batch,num_rows,active,queries,unit_tokens",
+    [
+        (4, 8, 3, 4, 1),
+        (4, 8, 0, 4, 1),
+        (8, 8, 8, 2, 1),
+        (16, 32, 13, 4, 1),
+        (32, 32, 24, 4, 1),
+        (4, 8, 4, 4, 16),
+    ],
+)
+def test_merge_and_select_verify_history_matches_unfused_and_graph(
+    batch: int, num_rows: int, active: int, queries: int, unit_tokens: int
+) -> None:
+    """Verify fused merge+select matches the unfused path and stays exact under CUDA graph replay."""
+    from tensorrt_llm._torch.attention.backends.sparse import offload_kernels
+
+    topk_w = 2048
+    selected_width = 4 * topk_w
+    live_width = queries * topk_w
+    if not offload_kernels._can_use_native_merge_and_select_verify(
+        live_width, torch.device("cuda")
+    ):
+        pytest.skip("Native merge_and_select_verify_history_cuda binding not built or exceeds SMEM")
+
+    gen = torch.Generator().manual_seed(700 + batch * 17 + num_rows * 3 + active + unit_tokens)
+    max_ctx = 1_048_576
+    max_units = (max_ctx + unit_tokens - 1) // unit_tokens
+
+    # Non-contiguous permutation of live Batch rows with holes and an unmapped active slot (-1).
+    perm = torch.randperm(num_rows, generator=gen).tolist()
+    batch_rows_list = [-1] * num_rows
+    for i in range(min(active, batch)):
+        batch_rows_list[i] = perm[i]
+    if active >= 3 and batch >= 3:
+        # Leave one active request unmapped (-1) to verify exact parity with select_sparse_history_units.
+        batch_rows_list[active - 1] = -1
+    batch_rows_cpu = torch.tensor(batch_rows_list, dtype=torch.int32)
+
+    seq_lens_vals = []
+    for b in range(batch):
+        if b == 0:
+            seq_lens_vals.append(max_ctx)
+        elif b == 1:
+            seq_lens_vals.append(0)
+        elif b == 2:
+            seq_lens_vals.append(-3)
+        else:
+            seq_lens_vals.append(int(torch.randint(1, max_ctx + 1, (1,), generator=gen).item()))
+    seq_lens_cpu = torch.tensor(seq_lens_vals, dtype=torch.int32)
+
+    history_vals = [
+        int(torch.randint(0, max_ctx + 1, (1,), generator=gen).item()) for _ in range(num_rows)
+    ]
+    if batch_rows_list[0] >= 0:
+        # Put history just below 1M so topk hits both history (< history_units) and in-flight (>= history_units).
+        history_vals[batch_rows_list[0]] = max_ctx - 4 * unit_tokens
+    history_cpu = torch.tensor(history_vals, dtype=torch.int32)
+
+    topk_cpu = torch.randint(
+        0, max_units + 32, (batch, queries, topk_w), generator=gen, dtype=torch.int32
+    )
+    shared = torch.randint(
+        0, max(1, min(32_768, max_units)), (1, 1, 512), generator=gen, dtype=torch.int32
+    )
+    topk_cpu[:, :, :512] = shared
+    topk_cpu[:, :, 5::17] = -1
+    topk_cpu[0, 0, 1000] = max_units - 1  # in-flight (>= history_units)
+    topk_cpu[0, 0, 1001] = max_units - 5  # history (< history_units)
+    if queries > 1:
+        topk_cpu[0, 1, 1001] = max_units - 5  # duplicate across queries
+
+    # Exercise strided views on inputs & outputs.
+    topk_backing = torch.full((batch, queries, topk_w + 8), -7, dtype=torch.int32, device="cuda")
+    topk_backing[:, :, :topk_w].copy_(topk_cpu.cuda())
+    topk_gpu = topk_backing[:, :, :topk_w]
+    lengths_gpu = _cuda_tensor(seq_lens_cpu, strided=True)
+    batch_rows_gpu = _cuda_tensor(batch_rows_cpu, strided=True)
+    active_gpu = _cuda_tensor([active])
+    history_gpu = _cuda_tensor(history_cpu, strided=True)
+
+    # Pre-poison outputs to prove fused kernel overwrites every active & inactive Batch row + tail.
+    sel_fused_backing = torch.full(
+        (num_rows, selected_width + 32), 777, dtype=torch.int32, device="cuda"
+    )
+    sel_fused = sel_fused_backing[:, :selected_width]
+    units_fused = _cuda_tensor(torch.full((batch,), 777, dtype=torch.int32), strided=True)
+    remap_fused_backing = torch.full(
+        (batch, queries, topk_w + 8), 777, dtype=torch.int32, device="cuda"
+    )
+    remap_fused = remap_fused_backing[:, :, :topk_w]
+
+    ran = merge_and_select_verify_history(
+        topk_gpu,
+        lengths_gpu,
+        batch_rows_gpu,
+        active_gpu,
+        history_gpu,
+        sel_fused,
+        units_fused,
+        remap_fused,
+        unit_tokens=unit_tokens,
+    )
+    assert ran is True
+
+    # Reference: unfused merge_verify_selections + select_sparse_history_units.
+    scratch_ref = torch.full((batch, selected_width), -1, dtype=torch.int32, device="cuda")
+    units_ref = torch.empty((batch,), dtype=torch.int32, device="cuda")
+    remap_ref = torch.empty((batch, queries, topk_w), dtype=torch.int32, device="cuda")
+    sel_ref = torch.full((num_rows, selected_width), 555, dtype=torch.int32, device="cuda")
+    req_idx = torch.arange(batch, dtype=torch.int32, device="cuda")
+    merge_verify_selections(
+        topk_gpu,
+        lengths_gpu,
+        scratch_ref[:, :live_width],
+        units_ref,
+        remap_ref,
+        unit_tokens=unit_tokens,
+    )
+    select_sparse_history_units(
+        scratch_ref,
+        req_idx,
+        batch_rows_gpu,
+        active_gpu,
+        units_ref,
+        history_gpu,
+        sel_ref,
+        unit_tokens=unit_tokens,
+    )
+
+    assert torch.equal(sel_fused, sel_ref)
+    assert torch.equal(units_fused, units_ref)
+    assert torch.equal(remap_fused, remap_ref)
+    assert (sel_fused_backing[:, selected_width:] == 777).all()
+    assert (remap_fused_backing[:, :, topk_w:] == 777).all()
+
+    # CUDA-graph capture + replay with mutated active count, batch_rows permutation, and history.
+    if batch == 32 and num_rows == 32 and queries == 4 and unit_tokens == 1:
+        sel_fused.fill_(333)
+        units_fused.fill_(333)
+        remap_fused.fill_(333)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            merge_and_select_verify_history(
+                topk_gpu,
+                lengths_gpu,
+                batch_rows_gpu,
+                active_gpu,
+                history_gpu,
+                sel_fused,
+                units_fused,
+                remap_fused,
+                unit_tokens=1,
+            )
+        # Mutate active count and rotate batch_rows before replay.
+        active_gpu.fill_(11)
+        rotated = batch_rows_cpu.roll(3)
+        batch_rows_gpu.copy_(rotated.cuda())
+        history_gpu.copy_(torch.clamp(history_gpu - 128, min=0))
+        sel_fused.fill_(444)
+        graph.replay()
+        merge_verify_selections(
+            topk_gpu,
+            lengths_gpu,
+            scratch_ref[:, :live_width],
+            units_ref,
+            remap_ref,
+            unit_tokens=1,
+        )
+        select_sparse_history_units(
+            scratch_ref,
+            req_idx,
+            batch_rows_gpu,
+            active_gpu,
+            units_ref,
+            history_gpu,
+            sel_ref,
+            unit_tokens=1,
+        )
+        assert torch.equal(sel_fused, sel_ref)
+        assert torch.equal(units_fused, units_ref)
+        assert torch.equal(remap_fused, remap_ref)
+
+
+@_requires_cuda
+def test_prepare_sparse_offload_zero_dynamic_pin_memory_on_steady_steps() -> None:
+    """Verify steady prepare_sparse_offload reuses its bounded pinned ring without allocations."""
+    from tensorrt_llm._torch.attention.backends.sparse.offload import (
+        _BATCH_ROWS_PINNED_RING_SLOTS,
+        SparseOffloadCacheMixin,
+        SparseOffloadState,
+    )
+    from tensorrt_llm._utils import prefer_pinned
+
+    max_batch = 8
+
+    class _DummyBatch:
+        def __init__(self) -> None:
+            self.max_batch_size = max_batch
+            self._hist = torch.zeros(max_batch, dtype=torch.int32, device="cuda")
+
+        def history_lengths(self):
+            return self._hist
+
+    class _DummyMgr(SparseOffloadCacheMixin):
+        def __init__(self) -> None:
+            self._init_sparse_offload(enabled=True, topk=2048, verify_tokens=4, max_input_tokens=10)
+            self.max_batch_size = max_batch
+            self._stream = torch.cuda.current_stream()
+            self._sparse_batch = _DummyBatch()
+            self._sparse_batch_prepared = True
+            self._sparse_batch_members = {
+                100 + i: SimpleNamespace(row=(max_batch - 1 - i)) for i in range(4)
+            }
+            self._sparse_forward_ids = frozenset(self._sparse_batch_members)
+
+        def get_sparse_batch(self, request_ids):
+            return self._sparse_batch
+
+    mgr = _DummyMgr()
+    state = SparseOffloadState(
+        layers={},
+        active_request_count=torch.zeros(1, dtype=torch.int32, device="cuda"),
+        batch_rows=torch.full((max_batch,), -1, dtype=torch.int32, device="cuda"),
+        selected_history_units=torch.full((max_batch, 8192), -1, dtype=torch.int32, device="cuda"),
+        fetched_indices={1: torch.full((max_batch, 1, 8192), -1, dtype=torch.int32, device="cuda")},
+        write_indices={1: torch.full((max_batch, 1, 10), -1, dtype=torch.int32, device="cuda")},
+        scatter_start_positions=torch.zeros(max_batch, dtype=torch.int32, device="cuda"),
+    )
+
+    # First call lazily allocates the bounded pinned ring once.
+    rids = [100, 101, 102, 103]
+    mgr.prepare_sparse_offload(state, rids, beam_width=1)
+    assert len(state._batch_rows_host_ring) == _BATCH_ROWS_PINNED_RING_SLOTS
+    ring_ptrs = [buf.data_ptr() for buf in state._batch_rows_host_ring]
+    if prefer_pinned():
+        assert all(buf.is_pinned() for buf in state._batch_rows_host_ring)
+    assert state.batch_rows.tolist() == [7, 6, 5, 4, -1, -1, -1, -1]
+    assert state.active_request_count.item() == 4
+
+    # Subsequent steady steps must reuse the ring without dynamic pin_memory allocations
+    # and skip redundant per-step fills when verify_tokens > 1.
+    state.selected_history_units.fill_(123)
+    state.fetched_indices[1].fill_(456)
+    state.write_indices[1].fill_(789)
+    orig_tensor = torch.tensor
+    orig_empty = torch.empty
+
+    def _forbid_pinned_tensor(*args, **kwargs):
+        if kwargs.get("pin_memory", False):
+            raise AssertionError("Dynamic pin_memory=True torch.tensor() called on steady step")
+        return orig_tensor(*args, **kwargs)
+
+    def _forbid_pinned_empty(*args, **kwargs):
+        if kwargs.get("pin_memory", False):
+            raise AssertionError("Dynamic pin_memory=True torch.empty() called on steady step")
+        return orig_empty(*args, **kwargs)
+
+    with (
+        patch.object(torch, "tensor", side_effect=_forbid_pinned_tensor),
+        patch.object(torch, "empty", side_effect=_forbid_pinned_empty),
+    ):
+        for step_idx in range(_BATCH_ROWS_PINNED_RING_SLOTS * 3):
+            perm_rids = rids[step_idx % 4 :] + rids[: step_idx % 4]
+            mgr.prepare_sparse_offload(state, perm_rids, beam_width=1)
+            expected_rows = [mgr._sparse_batch_members[r].row for r in perm_rids] + [-1] * 4
+            assert state.batch_rows.tolist() == expected_rows
+            assert state.active_request_count.item() == 4
+
+    assert [buf.data_ptr() for buf in state._batch_rows_host_ring] == ring_ptrs
+    assert (state.selected_history_units == 123).all()
+    assert (state.fetched_indices[1] == 456).all()
+    assert (state.write_indices[1] == 789).all()
