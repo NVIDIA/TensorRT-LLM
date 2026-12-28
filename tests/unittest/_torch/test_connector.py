@@ -322,9 +322,10 @@ def test_a_skipped_leader_call_is_reported_by_call_site(mpi_pool_executor):
 
 
 @pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
-@pytest.mark.parametrize(
-    "diverge",
-    [None, "allocation", "committed", "new_block_ids", "order", "empty_batch"])
+@pytest.mark.parametrize("diverge", [
+    None, "allocation", "committed", "new_block_ids", "order", "batch_order",
+    "empty_batch"
+])
 def test_metadata_is_bound_only_onto_the_leader_s_page_slots(
         mpi_pool_executor, diverge):
     """The leader's metadata writes every rank's load into the page slots the
@@ -376,6 +377,9 @@ def test_metadata_is_bound_only_onto_the_leader_s_page_slots(
                             num_scheduled_tokens=16)
             ],
                             cached_requests=cached))
+        # The model's row order across new and continuing requests.
+        manager._scheduled_order = ((5, 1, 6) if follower
+                                    and diverge == "batch_order" else (1, 5, 6))
 
         if diverge is None or not follower:
             manager.handle_metadata()
