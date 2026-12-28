@@ -1566,14 +1566,16 @@ def _run_real_mpi_scenarios(checkpoint_dir: str) -> dict:
 
     # auto on NFS: prefetch only when each rank prefers it ("dissent": the last
     # rank is not on NFS), and a rank-local error in the prefetch must not stop
-    # the other rank in a collective of the prefetch.
+    # the other rank in a collective of the prefetch. A rank-local error after
+    # the prefetch ("map_error") stops the load on every rank.
     original_is_nfs_file = weight_loader.is_nfs_file
     original_getsize = weight_loader.os.path.getsize
     original_prefetch_one_file = weight_loader.HfWeightLoader._prefetch_one_file
+    original_map_files = weight_loader.HfWeightLoader._map_safetensors_files
     last_rank = rank == world_size - 1
     nfs_results = {}
     try:
-        for scenario in ("prefetch", "dissent", "size_error", "read_error"):
+        for scenario in ("prefetch", "dissent", "size_error", "read_error", "map_error"):
             on_nfs = not (scenario == "dissent" and last_rank)
             weight_loader.is_nfs_file = lambda _path, on_nfs=on_nfs: on_nfs
             if scenario == "size_error" and last_rank:
@@ -1591,21 +1593,34 @@ def _run_real_mpi_scenarios(checkpoint_dir: str) -> dict:
                     raise OSError("rank-local prefetch failure")
 
                 weight_loader.HfWeightLoader._prefetch_one_file = fail_prefetch
+            if scenario == "map_error" and last_rank:
+
+                def fail_map(_loader, _weight_files):
+                    raise OSError("rank-local map failure")
+
+                weight_loader.HfWeightLoader._map_safetensors_files = fail_map
             nfs_loader = HfWeightLoader(
                 checkpoint_io_policy="read_ahead", requested_checkpoint_io_policy="auto"
             )
+            nfs_sum, nfs_error = None, None
             try:
                 with nfs_loader.open_weight_session(checkpoint_dir, mapping=mapping) as nfs_weights:
                     nfs_sum = float(nfs_weights["model.norm.weight"].sum())
+            except RuntimeError as error:
+                if scenario != "map_error":
+                    raise
+                nfs_error = str(error)
             finally:
                 weight_loader.os.path.getsize = original_getsize
                 weight_loader.HfWeightLoader._prefetch_one_file = original_prefetch_one_file
+                weight_loader.HfWeightLoader._map_safetensors_files = original_map_files
             nfs_status = nfs_loader.last_checkpoint_io_status
             nfs_results[scenario] = {
                 "selected": str(nfs_status.selected),
                 "effective": str(nfs_status.effective),
                 "reason": nfs_status.fallback_reason,
                 "sum": nfs_sum,
+                "error": nfs_error,
             }
             communicator.Barrier()
     finally:
@@ -1635,6 +1650,8 @@ def _run_real_mpi_scenarios(checkpoint_dir: str) -> dict:
     reason="requires an MPI-enabled TensorRT-LLM build",
 )
 @pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
+# A rank that waits in a collective for a failed peer hangs: fail the test instead.
+@pytest.mark.timeout(300)
 def test_real_mpi_success_and_rank_local_failures(tmp_path, mpi_pool_executor):
     checkpoint_dir, expected = _write_checkpoint(tmp_path)
     save_file(
@@ -1675,14 +1692,24 @@ def test_real_mpi_success_and_rank_local_failures(tmp_path, mpi_pool_executor):
     nfs_reason = weight_loader_module._AUTO_NFS_PREFETCH_REASON
     for result in results:
         nfs = result["nfs"]
-        assert all(outcome["sum"] == expected_sum for outcome in nfs.values())
+        loaded = [outcome for scenario, outcome in nfs.items() if scenario != "map_error"]
+        assert all(
+            outcome["sum"] == expected_sum and outcome["error"] is None for outcome in loaded
+        )
         # Each rank prefers prefetch, and each rank reads its share.
         assert nfs["prefetch"] == {
             "selected": "prefetch",
             "effective": "prefetch",
             "reason": nfs_reason,
             "sum": expected_sum,
+            "error": None,
         }
+        # A rank-local error after the prefetch stops the load on both ranks.
+        map_error = (
+            "Rank 1 failed during rank-striped fallback load: OSError: rank-local map failure"
+        )
+        assert (nfs["map_error"]["effective"], nfs["map_error"]["sum"]) == ("none", None)
+        assert nfs["map_error"]["error"] == map_error
         # One rank that is not on NFS keeps every rank on read-ahead.
         assert (nfs["dissent"]["selected"], nfs["dissent"]["effective"]) == (
             "read_ahead",

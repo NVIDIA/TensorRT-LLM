@@ -1275,9 +1275,8 @@ def test_prefetched_checkpoint_keeps_its_page_cache_during_the_copy(
             side_effect=lambda *_args: released.append(mmap_utils.release_file_page_cache([shard]))
         ),
     )
-    checkpoint_loader = HfCheckpointLoader(
-        weight_loader=HfWeightLoader(checkpoint_io_policy=policy)
-    )
+    weight_loader = HfWeightLoader(checkpoint_io_policy=policy)
+    checkpoint_loader = HfCheckpointLoader(weight_loader=weight_loader)
 
     _load_checkpoint_into_model(
         checkpoint_loader,
@@ -1290,7 +1289,7 @@ def test_prefetched_checkpoint_keeps_its_page_cache_during_the_copy(
         metrics={},
     )
 
-    assert checkpoint_loader.weight_loader.last_checkpoint_io_status.effective == policy
+    assert weight_loader.last_checkpoint_io_status.effective == policy
     # The other ranks of the node read the prefetched pages while they copy the weights.
     assert len(released) == 1 and (released[0] == 0) is (policy == "prefetch")
     assert mmap_utils.release_file_page_cache([shard]) > 0

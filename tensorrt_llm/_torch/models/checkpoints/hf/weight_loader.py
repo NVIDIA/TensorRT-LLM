@@ -263,6 +263,8 @@ class HfWeightLoader(BaseWeightLoader):
                  selection_fallback_reason: str | None = None,
                  partial_model_loading: bool = False) -> None:
         self._partial_model_loading = partial_model_loading
+        # True after this rank ran the last node collective of a prefetch.
+        self._prefetch_collectives_done = False
         self._configure_checkpoint_io_policy(
             checkpoint_io_policy,
             requested_checkpoint_io_policy=requested_checkpoint_io_policy,
@@ -996,17 +998,20 @@ class HfWeightLoader(BaseWeightLoader):
         fallback_load_may_use_node_collectives = (
             allow_prefetch and fallback_communicator is not None
             and fallback_communicator.Get_size() > 1)
-        if fallback_load_may_use_node_collectives:
-            # A rank-local failure can strand peers in the node collectives of
-            # the prefetch. Let it escape instead of switching to cleanup or
-            # active consensus.
+        self._prefetch_collectives_done = False
+        try:
             weights = load_fallback()
-        else:
-            try:
-                weights = load_fallback()
-            except BaseException as error:
-                load_error = error
-                weights = None
+        except BaseException as error:
+            if (fallback_load_may_use_node_collectives
+                    and not self._prefetch_collectives_done):
+                # A rank-local failure before the end of the node collectives
+                # of the prefetch can strand peers in them. Let it escape
+                # instead of switching to cleanup or active consensus.
+                raise
+            # After the node collectives, every rank reaches the consensus
+            # below, so all ranks raise the same error.
+            load_error = error
+            weights = None
         close_error = None
         try:
             close_node_communicator(node_communicator)
@@ -1443,6 +1448,7 @@ class HfWeightLoader(BaseWeightLoader):
             skip_reasons = local_mpi_comm().allgather(skip_reason)
         else:
             skip_reasons = [skip_reason]
+        self._prefetch_collectives_done = True
         if skip_reason is None:
             skip_reason = next((f"local rank {rank}: {reason}"
                                 for rank, reason in enumerate(skip_reasons)
