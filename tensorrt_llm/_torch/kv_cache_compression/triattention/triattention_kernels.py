@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Triton reduction, TP-fold, and selection kernels for TriAttention."""
+"""TriAttention phase, scoring and token selection kernels."""
 
 from __future__ import annotations
 
@@ -8,80 +8,8 @@ import torch
 import triton
 import triton.language as tl
 
-# ---- Mean-phase gather: per-request phase-row fetch + width derivation ----
-
 # Score z-normalization epsilon; must stay a plain float (the CuTe DSL traces it).
 STD_EPSILON = 1e-6
-
-
-@triton.jit
-def _gather_mean_phase_kernel(
-    logical_source_lengths,
-    phase_cos,
-    phase_sin,
-    source_lengths,
-    prompt_lengths,
-    mean_cos,
-    mean_sin,
-    decode_lengths,
-    swa_destination_bases,
-    swa_rebase_delta,
-    NUM_FREQS: tl.constexpr,
-    F_BLOCK: tl.constexpr,
-    HAS_SWA: tl.constexpr,
-):
-    """Copy each request's phase-table row; derive decode lengths and SWA landing bases."""
-    request = tl.program_id(0)
-    frequency = tl.arange(0, F_BLOCK)
-    frequency_mask = frequency < NUM_FREQS
-    table_row = tl.load(logical_source_lengths + request).to(tl.int64)
-    source_offset = table_row * NUM_FREQS + frequency
-    output_offset = request * NUM_FREQS + frequency
-    row_cos = tl.load(phase_cos + source_offset, mask=frequency_mask, other=0.0)
-    row_sin = tl.load(phase_sin + source_offset, mask=frequency_mask, other=0.0)
-    tl.store(mean_cos + output_offset, row_cos, mask=frequency_mask)
-    tl.store(mean_sin + output_offset, row_sin, mask=frequency_mask)
-    prompt_length = tl.load(prompt_lengths + request)
-    tl.store(decode_lengths + request, tl.load(source_lengths + request) - prompt_length)
-    if HAS_SWA:
-        tl.store(swa_destination_bases + request, prompt_length + swa_rebase_delta)
-
-
-def gather_mean_phase(
-    logical_source_lengths: torch.Tensor,
-    phase_cos: torch.Tensor,
-    phase_sin: torch.Tensor,
-    source_lengths: torch.Tensor,
-    prompt_lengths: torch.Tensor,
-    mean_cos: torch.Tensor,
-    mean_sin: torch.Tensor,
-    decode_lengths: torch.Tensor,
-    swa_destination_bases: torch.Tensor | None,
-    *,
-    request_count: int,
-    swa_rebase_delta: int,
-) -> None:
-    """Gather mean-phase rows and derive per-request decode metadata."""
-    num_freqs = int(phase_cos.shape[1])
-    _gather_mean_phase_kernel[(request_count,)](
-        logical_source_lengths,
-        phase_cos,
-        phase_sin,
-        source_lengths,
-        prompt_lengths,
-        mean_cos,
-        mean_sin,
-        decode_lengths,
-        swa_destination_bases,
-        swa_rebase_delta,
-        NUM_FREQS=num_freqs,
-        F_BLOCK=triton.next_power_of_2(num_freqs),
-        HAS_SWA=swa_destination_bases is not None,
-        num_warps=1,
-    )
-
-
-# ---- Selection: combine scores per mode, then finalize the top-k set ----
 
 
 @triton.jit
@@ -323,23 +251,12 @@ def _fold_union_ranks_kernel(
     tl.store(selection_scores_rows + request * WIDTH + token, folded, mask=mask)
 
 
-def fold_union_ranks(
-    gathered_rows: torch.Tensor,
-    selection_scores_rows: torch.Tensor,
-    *,
-    request_count: int,
-) -> None:
-    """Max-fold TP rank-local score rows into the global union rows."""
-    width = int(selection_scores_rows.shape[1])
-    tp_size = int(gathered_rows.shape[0]) // request_count
-    block = 1024
+def fold_union_ranks(gathered: torch.Tensor, scores: torch.Tensor, *, request_count: int) -> None:
+    """Reduce the ranks that serve the same requests."""
+    width, block = scores.shape[1], 1024
+    ranks = gathered.shape[0] // request_count
     _fold_union_ranks_kernel[(request_count, triton.cdiv(width, block))](
-        gathered_rows,
-        selection_scores_rows,
-        request_count,
-        TP_SIZE=tp_size,
-        WIDTH=width,
-        BLOCK=block,
+        gathered, scores, request_count, TP_SIZE=ranks, WIDTH=width, BLOCK=block
     )
 
 
@@ -455,13 +372,10 @@ def _compute_mean_phase_kernel(
     mean_cos,
     mean_sin,
     decode_lengths,
-    swa_bases,
-    swa_delta,
     NUM_FREQS: tl.constexpr,
     F_BLOCK: tl.constexpr,
-    HAS_SWA: tl.constexpr,
 ):
-    """Evaluate fixed-order phase means and derive active decode/SWA metadata."""
+    """Compute the mean phase and the number of generated tokens for each request."""
     request = tl.program_id(0)
     f = tl.arange(0, F_BLOCK)
     position = tl.load(logical_lengths + request).to(tl.float32)
@@ -476,8 +390,6 @@ def _compute_mean_phase_kernel(
     tl.store(mean_sin + request * NUM_FREQS + f, sin_sum * (1.0 / 17), f < NUM_FREQS)
     prompt = tl.load(prompt_lengths + request)
     tl.store(decode_lengths + request, tl.load(source_lengths + request) - prompt)
-    if HAS_SWA:
-        tl.store(swa_bases + request, prompt + swa_delta)
 
 
 def compute_mean_phase(
@@ -488,10 +400,8 @@ def compute_mean_phase(
     mean_cos: torch.Tensor,
     mean_sin: torch.Tensor,
     decode_lengths: torch.Tensor,
-    swa_bases: torch.Tensor | None,
     *,
     request_count: int,
-    swa_rebase_delta: int,
 ) -> None:
     """Evaluate active phase rows without a sequence-length-sized lookup table."""
     _compute_mean_phase_kernel[(request_count,)](
@@ -502,11 +412,8 @@ def compute_mean_phase(
         mean_cos,
         mean_sin,
         decode_lengths,
-        swa_bases,
-        swa_rebase_delta,
         NUM_FREQS=omega.numel(),
         F_BLOCK=triton.next_power_of_2(omega.numel()),
-        HAS_SWA=swa_bases is not None,
         num_warps=1,
         enable_fp_fusion=False,
     )

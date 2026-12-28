@@ -386,6 +386,7 @@ class _StubPipeline:
     """Minimal stand-in exercising ``BasePipeline.run_inference`` glue."""
 
     run_inference = BasePipeline.run_inference
+    _run_scoped = BasePipeline._run_scoped
     _stop_block_graph_capture = BasePipeline._stop_block_graph_capture
 
     def __init__(self, profiler: VisualGenProfiler, is_warmup: bool = False) -> None:

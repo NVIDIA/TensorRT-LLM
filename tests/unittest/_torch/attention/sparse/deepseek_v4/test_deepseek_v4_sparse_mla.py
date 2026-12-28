@@ -969,13 +969,17 @@ def test_deepseek_v4_module_decode_start_event(monkeypatch: pytest.MonkeyPatch) 
 
 
 @skip_pre_blackwell
-def test_deepseek_v4_sparse_mla_single_token_tp4_local_heads_repro():
+# 16 local heads is the TP=4 Flash shape. With a single one-token request the
+# dynamic sparse SwapsMmaAb autotuner halves the Q tile when it can, so 8, 16 and
+# 32 heads run the Q8 (full and half tile) and Q16 kernels.
+@pytest.mark.parametrize("local_num_heads", [8, 16, 32])
+def test_deepseek_v4_sparse_mla_single_token_tp4_local_heads_repro(local_num_heads: int):
     """Reproduce the tp=4 Flash warmup sparse-MLA kernel shape.
 
     The full DeepSeek-V4 model has 64 effective Q heads when rope_append=False.
     With TP=4, each rank launches the sparse MLA kernel with 16 local Q heads.
-    This single-rank test directly uses that local head count to cover the
-    attention kernel argument shape without involving TP collectives.
+    This single-rank test uses that local head count, plus 8 and 32 heads, to
+    cover the attention kernel argument shape without involving TP collectives.
     """
     scenario = Scenario()
     device = torch.device("cuda")
@@ -983,7 +987,6 @@ def test_deepseek_v4_sparse_mla_single_token_tp4_local_heads_repro():
     torch.manual_seed(42)
 
     context_lengths = [1]
-    local_num_heads = 16
     layer_idx = 0
     ratio = scenario.compress_ratios[layer_idx]
     assert ratio == 1
@@ -1034,7 +1037,7 @@ def test_deepseek_v4_sparse_mla_single_token_tp4_local_heads_repro():
     )
     layer.update_quant_config(None)
     attn_sink = torch.randn(local_num_heads, dtype=torch.float32, device=device).mul_(0.5)
-    layer.attn_sink = torch.nn.Parameter(attn_sink, requires_grad=False)
+    setattr(layer, "attn_sink", torch.nn.Parameter(attn_sink, requires_grad=False))
 
     attn_metadata = DeepseekV4TrtllmAttentionMetadata(
         seq_lens=torch.tensor(context_lengths, dtype=torch.int),
@@ -1315,7 +1318,7 @@ def _run_deepseek_v4_sparse_mla(
             sink = torch.empty(num_heads, dtype=torch.float32, device=device).uniform_(3.0, 9.0)
         else:
             sink = torch.randn(num_heads, dtype=torch.float32, device=device).mul_(0.5)
-        layers[layer_idx].attn_sink = torch.nn.Parameter(sink, requires_grad=False)
+        setattr(layers[layer_idx], "attn_sink", torch.nn.Parameter(sink, requires_grad=False))
         attn_sinks[layer_idx] = sink
 
     # 5. Create random inputs per layer
@@ -1463,6 +1466,7 @@ def _run_deepseek_v4_sparse_mla(
 
         inp = inputs_per_layer[layer_idx]
         fused_q = inp["ctx_fused_q"]
+        assert isinstance(fused_q, torch.Tensor)
         compressed_kv = inp["ctx_compressed_kv"]
         k_pe = inp["ctx_k_pe"]
         q_pe = inp["ctx_q_pe"]
@@ -1894,7 +1898,7 @@ def test_deepseek_v4_sparse_mla_mixed_batch(context_lengths: List[int]):
     attn_sinks: Dict[int, torch.Tensor] = {}
     for li in TEST_LAYERS:
         sink = torch.randn(num_heads, dtype=torch.float32, device=device).mul_(0.5)
-        layers[li].attn_sink = torch.nn.Parameter(sink, requires_grad=False)
+        setattr(layers[li], "attn_sink", torch.nn.Parameter(sink, requires_grad=False))
         attn_sinks[li] = sink
 
     # 2. Pre-fill KV cache for gen requests (1..N) — all layers, all ratios.

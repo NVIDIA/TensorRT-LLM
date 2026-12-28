@@ -55,6 +55,7 @@ from ..spec.rubin_draft_gemm_push import (
     _bmm_push,
     _lds_v4,
     _make_layout_tensor,
+    _mbar_wait_cluster_acquire,
     _swapped,
     ensure_cute_runtime,
     validate_push_tactic,
@@ -199,7 +200,8 @@ class UllPushGemmKernel(SplitKArPushGemmKernel):
                     cute.arch.mbarrier_arrive_and_expect_tx(
                         bar_reduce, self.expected_transaction_bytes
                     )
-                cute.arch.mbarrier_wait(bar_reduce, 0)
+                # The peers' st.async complete-tx releases at cluster scope.
+                _mbar_wait_cluster_acquire(bar_reduce, Int32(0))
                 for peer in cutlass.range_constexpr(self.split_k - 1):
                     for value_idx in cutlass.range_constexpr(values_per_thread):
                         rAcc[value_idx] = (

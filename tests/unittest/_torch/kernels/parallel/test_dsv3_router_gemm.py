@@ -162,3 +162,35 @@ def test_router_gemm_small_m_matches_reference(m, num_experts, hidden_size):
     served = router_gemm_autotuned(x, weight)
     torch.testing.assert_close(served, tuned, rtol=0, atol=0)
     torch.testing.assert_close(served, reference, rtol=1e-3, atol=1e-2)
+
+
+@pytest.mark.cpu_only
+def test_router_gemm_autotuned_fullgraph_compile_skips_autotuner(monkeypatch):
+    from tensorrt_llm._torch.autotuner import AutoTuner
+    from tensorrt_llm._torch.custom_ops.torch_custom_ops import \
+        router_gemm_autotuned
+    from tensorrt_llm._torch.utils import torch_compiling
+
+    hidden = torch.empty((4, 4096), dtype=torch.bfloat16, device="meta")
+    weight = torch.empty((256, 4096), dtype=torch.bfloat16, device="meta")
+    targets = []
+
+    def capture(gm, example_inputs):
+        targets.extend(node.target for node in gm.graph.nodes
+                       if node.op == "call_function")
+        return gm.forward
+
+    monkeypatch.setattr(AutoTuner, "_instance", None)
+    torch._dynamo.reset()
+    compiled = torch.compile(router_gemm_autotuned,
+                             backend=capture,
+                             fullgraph=True)
+    with torch_compiling(True):
+        actual = compiled(hidden, weight)
+
+    assert AutoTuner._instance is None
+    assert (torch.ops.trtllm.dsv3_router_gemm_op in targets
+            or torch.ops.trtllm.dsv3_router_gemm_op.default in targets)
+    assert actual.device.type == "meta"
+    assert actual.shape == (4, 256)
+    assert actual.dtype == torch.float32

@@ -18,6 +18,7 @@ from tensorrt_llm._torch.pyexecutor.engine.runners import (
 from tensorrt_llm._torch.pyexecutor.engine.runners.common import (
     apply_position_id_offset,
     get_all_rank_num_tokens,
+    get_all_rank_num_tokens_and_contexts,
     get_padding_params,
     get_speculative_model,
     get_top_level_model,
@@ -154,6 +155,124 @@ def test_get_all_rank_num_tokens_reports_post_reduce_scatter_helix_count() -> No
 
     assert result == [3, 4]
     dist.tp_cp_allgather_int64.assert_called_once_with([3])
+
+
+def test_get_all_rank_num_tokens_csa2_replay_agreement() -> None:
+    from tensorrt_llm._torch.attention.metadata.base import _Registry
+    from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
+    from tensorrt_llm._torch.attention.metadata.csa2 import CSA2Metadata
+
+    def _make_csa2_root(
+        num_tokens: int,
+        *,
+        num_replay_tokens: int,
+        replays_local_tokens: bool,
+        updates_local_metadata: bool,
+    ) -> tuple[TrtllmCoreMetadata, CSA2Metadata, SimpleNamespace]:
+        plan = SimpleNamespace(
+            num_replay_tokens=num_replay_tokens,
+            replays_local_tokens=replays_local_tokens,
+            updates_local_metadata=updates_local_metadata,
+            saved_all_rank_num_tokens=None,
+            replay_all_rank_num_tokens=None,
+        )
+        registry = _Registry()
+        csa2 = object.__new__(CSA2Metadata)
+        object.__setattr__(csa2, "_registry", registry)
+        csa2.padded_num_tokens = None
+        csa2.num_tokens = num_tokens
+        csa2.decoder_replay_plan = plan
+        core = object.__new__(TrtllmCoreMetadata)
+        object.__setattr__(core, "_registry", registry)
+        object.__setattr__(core, "get_metadata", lambda cls: csa2 if cls is CSA2Metadata else None)
+        return core, csa2, plan
+
+    mapping = SimpleNamespace(has_cp_helix=lambda: False)
+
+    # One compact rank and one identity rank: both keep their plans and receive [4, 6].
+    compact_root, compact_csa2, compact_plan = _make_csa2_root(
+        8,
+        num_replay_tokens=4,
+        replays_local_tokens=True,
+        updates_local_metadata=True,
+    )
+    identity_root, identity_csa2, identity_plan = _make_csa2_root(
+        6,
+        num_replay_tokens=6,
+        replays_local_tokens=False,
+        updates_local_metadata=False,
+    )
+    gathered_compact = torch.tensor([[8, 4, 1], [6, 6, 0]], dtype=torch.int64)
+    dist_compact = SimpleNamespace(tp_allgather_int64=Mock(return_value=gathered_compact))
+
+    assert get_all_rank_num_tokens(
+        compact_root, enable_attention_dp=True, mapping=mapping, dist=dist_compact
+    ) == [8, 6]
+    assert get_all_rank_num_tokens(
+        identity_root, enable_attention_dp=True, mapping=mapping, dist=dist_compact
+    ) == [8, 6]
+    assert dist_compact.tp_allgather_int64.call_args_list[0].args == ([8, 4, 1],)
+    assert dist_compact.tp_allgather_int64.call_args_list[1].args == ([6, 6, 0],)
+    assert compact_csa2.decoder_replay_plan is compact_plan
+    assert identity_csa2.decoder_replay_plan is identity_plan
+    assert compact_plan.saved_all_rank_num_tokens == [8, 6]
+    assert identity_plan.saved_all_rank_num_tokens == [8, 6]
+    assert compact_plan.replay_all_rank_num_tokens == [4, 6]
+    assert identity_plan.replay_all_rank_num_tokens == [4, 6]
+
+    # All-identity ranks: both plans are dropped.
+    id0_root, id0_csa2, _ = _make_csa2_root(
+        8,
+        num_replay_tokens=8,
+        replays_local_tokens=False,
+        updates_local_metadata=False,
+    )
+    id1_root, id1_csa2, _ = _make_csa2_root(
+        6,
+        num_replay_tokens=6,
+        replays_local_tokens=False,
+        updates_local_metadata=False,
+    )
+    gathered_identity = torch.tensor([[8, 8, 0], [6, 6, 0]], dtype=torch.int64)
+    dist_identity = SimpleNamespace(tp_allgather_int64=Mock(return_value=gathered_identity))
+
+    assert get_all_rank_num_tokens(
+        id0_root, enable_attention_dp=True, mapping=mapping, dist=dist_identity
+    ) == [8, 6]
+    assert get_all_rank_num_tokens(
+        id1_root, enable_attention_dp=True, mapping=mapping, dist=dist_identity
+    ) == [8, 6]
+    assert id0_csa2.decoder_replay_plan is None
+    assert id1_csa2.decoder_replay_plan is None
+
+
+def test_the_token_count_exchange_carries_every_ranks_context_requests() -> None:
+    """One more column of the same exchange gives every rank's context requests (adaptive EPLB of
+    an aggregated server); the helix count stays unscaled, and without attention DP this rank's
+    count is every rank's."""
+    metadata = SimpleNamespace(
+        get_adp_token_counts=lambda: [5],
+        set_adp_token_counts=lambda counts: AttentionMetadata.set_adp_token_counts(None, counts),
+    )
+    mapping = SimpleNamespace(has_cp_helix=lambda: False)
+    dist = SimpleNamespace(tp_allgather_int64=Mock(return_value=torch.tensor([[5, 2], [7, 0]])))
+    result = get_all_rank_num_tokens_and_contexts(
+        metadata, 2, enable_attention_dp=True, mapping=mapping, dist=dist
+    )
+    assert result == ([5, 7], [2, 0])
+    dist.tp_allgather_int64.assert_called_once_with([5, 2])
+    helix = SimpleNamespace(tp_cp_allgather_int64=Mock(return_value=torch.tensor([[3, 1], [4, 0]])))
+    helix_mapping = SimpleNamespace(cp_size=2, has_cp_helix=lambda: True)
+    result = get_all_rank_num_tokens_and_contexts(
+        metadata, 1, enable_attention_dp=True, mapping=helix_mapping, dist=helix
+    )
+    assert result == ([3, 4], [1, 0])
+    helix.tp_cp_allgather_int64.assert_called_once_with([3, 1])
+    for contexts, want in ((2, [2]), (None, None)):
+        result = get_all_rank_num_tokens_and_contexts(
+            metadata, contexts, enable_attention_dp=False, mapping=mapping, dist=None
+        )
+        assert result == (None, want)
 
 
 @pytest.mark.parametrize(

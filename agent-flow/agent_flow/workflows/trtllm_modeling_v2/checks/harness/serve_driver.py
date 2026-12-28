@@ -31,7 +31,9 @@ Output, on stdout, each one JSON line behind a marker (see ``harness/workload_io
 * ``MV2FLOW_SERVER`` once, last, after the server is stopped: ``healthy``,
   ``boot_s``, ``error`` and ``cause`` when it never became healthy, ``argv``,
   ``log``, the server's ``returncode``, and the device holders ``reaped`` after
-  it stopped and ``left`` alive after that.
+  it stopped and ``left`` alive after that. Before it, the import hooks'
+  ``[mv2flow-resolve]`` lines from the server's log, which name the tree the
+  server imported.
 
 The server, every rank it started and every process left holding one of its
 devices are stopped whatever happened, a SIGTERM to this process included.
@@ -104,9 +106,14 @@ def entry_point(name: str) -> str:
     return shutil.which(name) or name
 
 
-def server_argv(spec: dict[str, Any], port: int) -> list[str]:
+def server_argv(spec: dict[str, Any], port: int, *, single_process: bool = False) -> list[str]:
     """The server's command line: its ranks' launch, ``trtllm-serve``, the checkpoint and flags."""
     world = max(1, int(spec.get("world_size", 1)))
+    args = [str(arg) for arg in spec.get("serve_args") or ()]
+    # trtllm-serve defaults to multi-frontend, which requires the IPC executor proxy absent in
+    # single-process TP1 worker mode.
+    if single_process and not any(a.split("=", 1)[0] == "--num_serve_frontends" for a in args):
+        args.extend(["--num_serve_frontends", "1"])
     return [
         *runtime.rank_launch(world, entry_point("trtllm-llmapi-launch")),
         entry_point("trtllm-serve"),
@@ -115,7 +122,7 @@ def server_argv(spec: dict[str, Any], port: int) -> list[str]:
         "127.0.0.1",
         "--port",
         str(port),
-        *(str(arg) for arg in spec.get("serve_args") or ()),
+        *args,
     ]
 
 
@@ -261,8 +268,10 @@ def run(spec: dict[str, Any]) -> dict[str, Any]:
     if spec.get("attach"):
         return run_attached(spec, log_path)
     port = runtime.free_port()
-    argv = server_argv(spec, port)
     env = {"TLLM_WORKER_USE_SINGLE_PROCESS": "1"} | dict(os.environ)
+    argv = server_argv(
+        spec, port, single_process=world == 1 and env.get("TLLM_WORKER_USE_SINGLE_PROCESS") == "1"
+    )
     report: dict[str, Any] = {"healthy": False, "argv": argv, "log": str(log_path)}
     before = _holders(world)
     try:
@@ -287,10 +296,11 @@ def run(spec: dict[str, Any]) -> dict[str, Any]:
                 wio.emit(wio.RECORD_MARKER, ask(port, index, dict(request), timeout))
     finally:
         report.update(stop(server, world, before))
-        tail = runtime.tail(log_path)
         if not report["healthy"]:
+            tail = runtime.tail(log_path)
             report["cause"] = last_error(tail)
             print(tail, flush=True)
+        print(runtime.resolved(log_path), end="", flush=True)
         wio.emit(SERVER_MARKER, report)
     return report
 
@@ -321,6 +331,7 @@ def run_attached(spec: dict[str, Any], log_path: Path) -> dict[str, Any]:
         timeout = float(spec.get("request_timeout", DEFAULT_REQUEST_TIMEOUT_S))
         for index, request in enumerate(spec.get("requests") or ()):
             wio.emit(wio.RECORD_MARKER, ask(url, index, dict(request), timeout))
+    print(runtime.resolved(log_path), end="", flush=True)
     wio.emit(SERVER_MARKER, report)
     return report
 

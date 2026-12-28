@@ -30,7 +30,7 @@ from tensorrt_llm import LLM, SamplingParams
 from tensorrt_llm._utils import EnergyMonitor
 from tensorrt_llm.bench.dataclasses.general import InferenceRequest
 from tensorrt_llm.bench.dataclasses.reporting import PerfItemTuple, StatsKeeper
-from tensorrt_llm.executor.postproc_worker import PostprocParams
+from tensorrt_llm.executor.request import PostprocParams
 from tensorrt_llm.llmapi.llm import RequestOutput
 from tensorrt_llm.logger import logger
 
@@ -140,13 +140,14 @@ class LlmManager:
                 _postproc_params=post_proc_params,
                 streaming=self.streaming,
                 lora_request=request.lora_request)
+            response = None
             if self.streaming:
                 async for stream_output in output:
                     if time_on_first_token is None:
                         time_on_first_token = time.perf_counter_ns()
                         response = stream_output
-            else:
-                response: RequestOutput = await output.aresult()
+            if response is None:
+                response = await output.aresult()
 
         response_end_timestamp = time.perf_counter_ns()
 
@@ -500,6 +501,7 @@ async def async_benchmark(
                          tokenizer=tokenizer,
                          duration=duration)
     enqueue_task: Optional[asyncio.Task] = None
+    no_requests_completed = False
     try:
         backend.run(iteration_addr=iteration_log_addr)
 
@@ -525,18 +527,26 @@ async def async_benchmark(
 
             if duration is None:
                 assert finished_requests == len(requests), "Benchmark failed"
+            elif finished_requests == 0 and backend._duration_exceeded():
+                no_requests_completed = True
             elif finished_requests < len(requests):
                 logger.info(
                     f"Duration limit reached. Processed {finished_requests}/{len(requests)} requests."
                 )
 
         statistics.set_energy(monitor.total_energy)
-        logger.info("Benchmark complete.")
-
-        return statistics
 
     finally:
         if enqueue_task is not None and not enqueue_task.done():
             enqueue_task.cancel()
             await enqueue_task
         await backend.stop()
+
+    if no_requests_completed:
+        # No request failed, because backend.stop() raises the error of a
+        # failed request. So the deadline dropped every request.
+        raise RuntimeError(
+            "No requests completed before the benchmark deadline. "
+            "Increase --duration to allow requests to finish.")
+    logger.info("Benchmark complete.")
+    return statistics

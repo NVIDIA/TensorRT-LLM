@@ -208,6 +208,30 @@ private:
 // NCCL Version Check
 //==============================================================================
 
+inline constexpr size_t kTunedReduceScatterGroupSize = 8;
+
+//! Eligibility for the opt-in, NVLS-disabled ReduceScatter communicator.
+//! Launch ordering must already be enabled for every communicator in the process.
+constexpr bool isTunedReduceScatterCommEligible(
+    int smVersion, int ncclRuntimeVersion, size_t groupSize, bool launchOrderImplicit, bool nvlsDisabled)
+{
+    constexpr int kTargetSm = 103;
+    constexpr int kMinRuntimeVersion = NCCL_VERSION(2, 31, 0);
+    constexpr int kMaxRuntimeVersionExclusive = NCCL_VERSION(2, 32, 7);
+    // TODO: Remove this tuning once the upstream ReduceScatter regression is fixed (https://nvbugs/6973280).
+    return smVersion == kTargetSm && ncclRuntimeVersion >= kMinRuntimeVersion
+        && ncclRuntimeVersion < kMaxRuntimeVersionExclusive && groupSize == kTunedReduceScatterGroupSize
+        && launchOrderImplicit && nvlsDisabled;
+}
+
+//! Select equal-split BF16 messages by output bytes, independently of prefill/decode phase.
+constexpr bool isTunedReduceScatterMessage(ncclDataType_t datatype, size_t outputBytes)
+{
+    constexpr size_t kMinOutputBytes = 2 * 1024 * 1024;
+    constexpr size_t kMaxOutputBytes = 16 * 1024 * 1024;
+    return datatype == ncclBfloat16 && outputBytes >= kMinOutputBytes && outputBytes <= kMaxOutputBytes;
+}
+
 // Returns true if NCCL window buffers (ncclMemAlloc / ncclCommWindowRegister)
 // are supported for the given SM version, integrated-device flag, and runtime NCCL version.
 // Exposed for focused unit testing of platform/version gates.
@@ -275,6 +299,9 @@ public:
     // New allocation/registration during capture requires NCCL runtime 2.30.7+ and a graph-pool owner.
     // Uses the supplied stream for capture detection and stream-scoped reuse eligibility.
     // Callers using a non-default stream must pass it explicitly.
+    // Every rank of comm makes each request at the same point: a new allocation is collective, and
+    // the first request also changes hasRequestedBuffers(). A request that only some ranks make must
+    // run with allocation suppressed (setWindowAllocationSuppressed).
     NCCLWindowBuffer requestBuffer(ncclComm_t comm, size_t size, cudaStream_t stream = nullptr);
 
     // Select the allocation domain on this host thread. owner == -1 explicitly selects eager;
@@ -328,6 +355,13 @@ public:
     void endTensorLeaseScope(std::vector<c10::StorageImpl const*> const& outputStorages, int device,
         cudaStream_t stream, bool failed, std::optional<size_t> entryDepth = std::nullopt);
 
+    //! Release the leases of the calling thread's innermost scope on \p device on \p stream, as a
+    //! successful exit of that scope would, except those of \p keptStorages, which stay with the
+    //! scope. The scope stays open. Without an open scope, this releases nothing and logs a warning
+    //! the first time.
+    void releaseTensorLeaseScopeLeases(
+        std::vector<c10::StorageImpl const*> const& keptStorages, int device, cudaStream_t stream);
+
     // Destructor fallback. The lease ID prevents a late tensor destructor from releasing a newer
     // checkout of the same allocation. Fallback-released buffers are quarantined until communicator
     // teardown because destructor timing and stream identity are not rank-deterministic.
@@ -344,6 +378,12 @@ public:
 
     // Get the number of buffers allocated for a communicator
     size_t getBufferCount(ncclComm_t comm) const;
+
+    //! Whether this process has made a window request while NCCL windows are supported and allocation
+    //! is not suppressed on the calling thread, whatever the request's outcome. No tensor can hold a
+    //! window lease before the first such request. Every rank makes its requests at the same points
+    //! (see requestBuffer), so the answer changes at the same point on every rank. It never reverts.
+    bool hasRequestedBuffers() const noexcept;
 
     // Get the number of buffers in use for a communicator
     size_t getBufferInUseCount(ncclComm_t comm) const;
@@ -472,6 +512,7 @@ private:
     bool const mCaptureRegistrationSupported;
     mutable std::mutex mMutex;
     std::atomic_bool mSuppressLifecycleWarningAssertionsForTest{false};
+    std::atomic_bool mBufferRequested{false};
     std::unordered_map<ncclComm_t, std::vector<BufferEntry>> mBufferPool;
     // Per-device totals of mBufferPool, guarded by mUsageMutex (taken after mMutex, never before it).
     mutable std::mutex mUsageMutex;

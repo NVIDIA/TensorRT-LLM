@@ -91,6 +91,7 @@ class TestSendToGxt:
             urllib.request.HTTPSHandler,
             usage_lib._NoRedirectHandler,
         )
+        # pyrefly: ignore [missing-attribute]
         handler_names = [h.__class__.__name__ for h in opener.handlers]
         assert "HTTPRedirectHandler" not in handler_names
         assert "_NoRedirectHandler" in handler_names

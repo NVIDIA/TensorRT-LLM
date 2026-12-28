@@ -51,6 +51,7 @@ from ..attention.backends.interface import (
     RopeParams,
 )
 from ..attention.backends.trtllm import trtllm_supports_swa_scratch_reuse
+from ..attention.metadata.core import TrtllmCoreMetadata
 from ..distributed import AllReduce
 from ..flashinfer_utils import IS_FLASHINFER_AVAILABLE
 from ..kernels.fused_ops.gelu_tanh_mul import gelu_tanh_mul
@@ -414,6 +415,7 @@ class Gemma4Attention(QKNormRoPEAttention):
         # Build RoPE params per layer type
         rope_params = RopeParams()
         rope_params.max_positions = _gemma4_rope_max_positions(model_config)
+        partial_rotary_factor = 1.0
         if is_sliding:
             # Sliding: default RoPE, theta=10K, full rotation
             rope_config = (
@@ -521,7 +523,7 @@ class Gemma4Attention(QKNormRoPEAttention):
         # elsewhere. The TRTLLM backend selects phased FMHA directly and does
         # not expose this FlashInfer option.
         if hasattr(self.attn, "flashinfer_backend"):
-            self.attn.flashinfer_backend = "trtllm-gen" if is_sm_100f() else "fa2"
+            setattr(self.attn, "flashinfer_backend", "trtllm-gen" if is_sm_100f() else "fa2")
 
         # KV shared layers: use target layer's index for KV cache access
         # so the attention backend reads from the target layer's cache slot.
@@ -750,7 +752,7 @@ class Gemma4Attention(QKNormRoPEAttention):
         if attention_mask_data is not None:
             assert isinstance(
                 attn_metadata,
-                (FlashInferAttentionMetadata, TrtllmAttentionMetadata),
+                (FlashInferAttentionMetadata, TrtllmAttentionMetadata, TrtllmCoreMetadata),
             ), "Only FlashInfer and TRTLLM backends support custom attention masks."
             assert attention_mask == CustomAttentionMask.CUSTOM
         assert (variable_window_token_starts is None) == (variable_window_token_ends is None), (
@@ -1611,7 +1613,27 @@ class Gemma4TextModel(DecoderModel):
 
 @register_auto_model("Gemma4ForCausalLM")
 class Gemma4ForCausalLM(SpecDecOneEngineForCausalLM[Gemma4TextModel, Gemma4TextConfig]):
+    supports_prompt_embeds = True
+
     build_mtp_draft_model_from_config = True
+
+    def prompt_embeds_model_inputs(
+        self, input_ids: torch.Tensor, embed_rows: torch.Tensor
+    ) -> dict[str, torch.Tensor]:
+        """Per-layer embeddings read ids; embedding rows use ``pad_token_id`` like image rows."""
+        if not self.model.hidden_size_per_layer_input:
+            return {}
+        ple_input_ids = input_ids.clone()
+        ple_input_ids.index_fill_(0, embed_rows, self.config.pad_token_id)
+        return {"ple_input_ids": ple_input_ids}
+
+    def prompt_embeds_config_unsupported_reason(self) -> Optional[str]:
+        if (
+            self.model.hidden_size_per_layer_input
+            and getattr(self.config, "pad_token_id", None) is None
+        ):
+            return "per-layer embeddings need pad_token_id for embedding rows"
+        return None
 
     def __init__(
         self,
@@ -1869,7 +1891,7 @@ class Gemma4ForCausalLM(SpecDecOneEngineForCausalLM[Gemma4TextModel, Gemma4TextC
         if needs_bidir:
             use_variable_window = (
                 is_sm_100f()
-                and isinstance(attn_metadata, TrtllmAttentionMetadata)
+                and isinstance(attn_metadata, (TrtllmAttentionMetadata, TrtllmCoreMetadata))
                 and not attn_metadata.is_cuda_graph
                 and not is_torch_compiling()
                 and self._supports_variable_window_attention(attn_metadata)

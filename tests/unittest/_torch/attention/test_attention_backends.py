@@ -22,6 +22,7 @@ cannot serve a case (dtype/layout/feature) are skipped via the capability matrix
 (``unsupported_reason``), which also gates sm-dependent dtypes.
 """
 
+import dataclasses
 import os
 import threading
 import warnings
@@ -294,8 +295,7 @@ def _flashinfer_jit_specs() -> list:
     the same prefill module on tensor cores for an FP8 KV cache or for at least
     four query heads per KV head; any other decode loads a split-K decode
     module. MLA generation loads the MLA decode module, KV-cache appends load
-    the page module, the sparse cases' indexer loads the RoPE module, and the
-    TRTLLM backend loads the trtllm-gen FMHA module.
+    the page module, and the sparse cases' indexer loads the RoPE module.
     """
     from flashinfer import jit
     from flashinfer.aot import gen_fa2
@@ -360,7 +360,6 @@ def _flashinfer_jit_specs() -> list:
         ),
         gen_page_module(),
         gen_rope_module(),
-        jit.gen_trtllm_gen_fmha_module(),
     ]
     return specs
 
@@ -447,8 +446,8 @@ def flashinfer_modules_prewarmed(request: pytest.FixtureRequest):
     rebuilt.
 
     pytest-xdist workers share the JIT cache, so one process at a time runs
-    the prewarm: the first builds the modules, and the others wait for it and
-    then find every module up to date.
+    the prewarm: the first downloads the artifacts and builds the modules, and
+    the others wait for it and then find everything up to date.
 
     On teardown, warns about any JIT module the tests loaded that this fixture
     did not build, so that _flashinfer_jit_specs keeps up with the tests.
@@ -467,11 +466,14 @@ def flashinfer_modules_prewarmed(request: pytest.FixtureRequest):
 
     registered_before = set(jit.jit_spec_registry.get_all_specs())
     try:
-        specs = _flashinfer_jit_specs()
-        jit_specs = [spec for spec in specs if not spec.is_aot]
-        if jit_specs:
-            prewarm_lock = get_tmpdir() / "test_attention_backends_prewarm.lock"
-            with FileLock(prewarm_lock, thread_local=False):
+        prewarm_lock = get_tmpdir() / "test_attention_backends_prewarm.lock"
+        # Creating the specs downloads FlashInfer artifacts, and FlashInfer
+        # waits only 30 s for another process's download of the same file, so
+        # the specs are created under the prewarm lock too.
+        with FileLock(prewarm_lock, thread_local=False):
+            specs = _flashinfer_jit_specs()
+            jit_specs = [spec for spec in specs if not spec.is_aot]
+            if jit_specs:
                 _build_flashinfer_modules(jit_specs, _flashinfer_prewarm_job_budget())
     except RuntimeError as error:
         # FlashInfer raises RuntimeError for a failed build and for an artifact
@@ -512,6 +514,46 @@ def test_attention_backend(name):
         # SM100 through the module's FlashMLA dispatch.
         pytest.skip(f"DSA requires sm>=100/Blackwell (have sm{getSMVersion()})")
     run_case(case)
+
+
+# The trtllm-gen cubin table carries dense paged-KV kernels for 32-token pages only;
+# NVRTC generates those of the other page sizes. Rerun representative 32-token cases
+# at those sizes on the native libraries alone.
+_NVRTC_PAGE_SIZES = (16, 64, 128)
+_NVRTC_PAGE_CONFIG_IDS = (
+    "llama3_8b_gqa",
+    "qwen3_5_27b_gqa_hd256",
+    "gemma3_1b_mqa_hd256",
+    "deepseekv3_mla",
+)
+
+
+def _nvrtc_page_cases():
+    cases = {}
+    for name, case in MODEL_CASES.items():
+        cfg_id = name.split("-", 1)[0]
+        if cfg_id not in _NVRTC_PAGE_CONFIG_IDS or case.page_size != 32 or case.kv_layout != "HND":
+            continue
+        for page_size in _NVRTC_PAGE_SIZES:
+            cases[f"{name}-native_p{page_size}"] = dataclasses.replace(case, page_size=page_size)
+    return cases
+
+
+NVRTC_PAGE_CASES = _nvrtc_page_cases()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not 100 <= getSMVersion() < 110,
+    reason="trtllm-gen kernels need an SM100-family GPU",
+)
+@pytest.mark.parametrize("name", list(NVRTC_PAGE_CASES), ids=lambda n: n)
+def test_trtllm_native_page_sizes_outside_cubin_table(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    monkeypatch.setattr(backend_case, "BACKENDS_UNDER_TEST", ("TRTLLM",))
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "fallback")
+    results = run_case(NVRTC_PAGE_CASES[name])
+    assert "TRTLLM" in results, "TRTLLM was skipped by unsupported_reason"
 
 
 def _mla_context_v_stride_case() -> BackendCase:
@@ -628,7 +670,7 @@ def test_trtllm_mla_kimi_k3_h96(
         qk_rope_head_dim=64,
     )
     monkeypatch.setattr(backend_case, "BACKENDS_UNDER_TEST", ("TRTLLM",))
-    monkeypatch.setenv("TLLM_FMHA_LIBS", "flashinfer_trtllm_gen,fallback")
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "fallback")
     backend_case.run_case(case)
 
 

@@ -28,8 +28,7 @@ Totals come from spec_dec_totals (exact) while the histogram comes from the
 per-position vectors, so the second identity is the one that would break first
 if the two ever stopped agreeing.
 
-GPU-free logic, but importing postprocess_handlers is unproven on the CPU-only
-CI stage, so this file is wired into a GPU list (l0_a10.yml) like its sibling
+GPU-free logic, so it runs on the CPU stage, like its sibling
 test_spec_dec_stats_pairing.py.
 """
 
@@ -42,7 +41,7 @@ from pytest import param
 from tensorrt_llm import SamplingParams
 from tensorrt_llm._torch.pyexecutor.llm_request import MAX_SPEC_DECODE_POSITIONS
 from tensorrt_llm.bindings import executor as tllm
-from tensorrt_llm.executor.result import GenerationResultBase
+from tensorrt_llm.llmapi.engine_client.result import GenerationResultBase
 from tensorrt_llm.serve.openai_server import OpenAIServer, resolve_spec_decode_num_spec_tokens
 from tensorrt_llm.serve.postprocess_handlers import (
     ChatPostprocArgs,
@@ -53,6 +52,8 @@ from tensorrt_llm.serve.postprocess_handlers import (
     completion_response_post_processor,
     completion_stream_post_processor,
 )
+
+pytestmark = pytest.mark.cpu_only
 
 
 def _rsp(survival, num_spec_steps, totals):

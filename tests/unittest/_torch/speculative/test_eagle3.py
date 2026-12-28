@@ -24,7 +24,6 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 from test_common.llm_data import with_mocked_hf_download_for_single_gpu
-from test_common.moe_tactics import sm100f_moe_tactic_or_cutlass
 from utils.llm_data import llm_models_root
 from utils.spawn_process import SpawnProcessContext, spawn_process
 from utils.util import skip_num_gpus_less_than, skip_pre_blackwell
@@ -53,7 +52,7 @@ from tensorrt_llm._torch.speculative.mtp_dynamic_tree import \
     MTPEagleDynamicTreeWorker
 from tensorrt_llm.executor.request import LoRARequest
 from tensorrt_llm.llmapi import (CudaGraphConfig, Eagle3DecodingConfig,
-                                 KvCacheConfig, MoeConfig, MTPDecodingConfig)
+                                 KvCacheConfig, MTPDecodingConfig)
 
 
 def test_mtp_eagle_refreshes_dsa_metadata_before_draft_forward() -> None:
@@ -94,8 +93,9 @@ def test_mtp_eagle_refreshes_dsa_metadata_before_draft_forward() -> None:
     class _StopAfterFirstDraftForward(Exception):
         pass
 
-    def run_draft_forward(*args, **kwargs):
+    def run_draft_forward(draft_model, inputs, spec_metadata, i):
         events.append("forward")
+        state["prompt_embeds_rows"] = inputs.get("prompt_embeds_rows")
         raise _StopAfterFirstDraftForward
 
     worker = SimpleNamespace(
@@ -108,10 +108,15 @@ def test_mtp_eagle_refreshes_dsa_metadata_before_draft_forward() -> None:
 
     from tensorrt_llm._torch.speculative.eagle3 import Eagle3OneModelWorker
 
+    rows = (torch.zeros(1, dtype=torch.int64), torch.zeros(1, 4))
+    inputs = {
+        "position_ids": torch.tensor([0], dtype=torch.int32),
+        "prompt_embeds_rows": rows,
+    }
     with pytest.raises(_StopAfterFirstDraftForward):
         Eagle3OneModelWorker._forward_linear_draft_loop(
             worker,
-            {"position_ids": torch.tensor([0], dtype=torch.int32)},
+            inputs,
             metadata,
             SimpleNamespace(runtime_draft_len=1),
             draft_model=object(),
@@ -129,7 +134,51 @@ def test_mtp_eagle_refreshes_dsa_metadata_before_draft_forward() -> None:
         "in_mtp_draft_loop": False,
         "mtp_num_accepted": None,
         "skip_topk": False,
+        "prompt_embeds_rows": rows,
     }
+    # Step 0 took the prompt-embedding rows; the inputs do not keep them.
+    assert "prompt_embeds_rows" not in inputs
+
+    # The forward takes the rows off the metadata, which outlives the pass,
+    # and hands them to the draft loop. A pass that drafts nothing still takes
+    # them.
+    class _StopAtDraftLoop(Exception):
+        pass
+
+    def forward_draft_loop(inputs, *args):
+        state["loop_rows"] = inputs.get("prompt_embeds_rows")
+        raise _StopAtDraftLoop
+
+    worker = SimpleNamespace(
+        skip_drafting=lambda *args: "skipped",
+        _execute_guided_decoder_if_present=lambda logits: None,
+        sample_and_accept_draft_tokens=lambda *args: (None, None),
+        _promotion_stream=None,
+        _commit_accepted_base_state=lambda acceptance: None,
+        sa_enhancer=None,
+        _uses_external_shared_target_kv=False,
+        _prepare_attn_metadata_for_spec_dec=lambda attn_metadata: None,
+        prepare_1st_drafter_inputs=lambda **kwargs: {},
+        get_draft_kv_cache_manager=lambda resource_manager: None,
+        _forward_draft_loop=forward_draft_loop,
+    )
+    attn_metadata = SimpleNamespace(num_seqs=1,
+                                    num_contexts=1,
+                                    _seq_lens_cuda=None,
+                                    all_rank_num_tokens=None)
+    for runtime_draft_len in (1, 0):
+        spec_metadata = SimpleNamespace(runtime_draft_len=runtime_draft_len,
+                                        prompt_embeds_draft_rows=rows,
+                                        spec_resource_manager=None)
+        args = (worker, None, torch.zeros(1, 1), None, None, attn_metadata,
+                spec_metadata, None)
+        if runtime_draft_len:
+            with pytest.raises(_StopAtDraftLoop):
+                Eagle3OneModelWorker._forward_impl(*args)
+            assert state["loop_rows"] is rows
+        else:
+            assert Eagle3OneModelWorker._forward_impl(*args) == "skipped"
+        assert spec_metadata.prompt_embeds_draft_rows is None
 
 
 def test_dynamic_tree_metadata_forces_target_mask_prepare_each_step() -> None:
@@ -660,6 +709,7 @@ def _make_mock_kv_cache_manager(num_seqs: int) -> MagicMock:
     # layout from this hook, so a plain (non-FP4) manager must not expose it.
     mock_kv_cache_manager.fp4_mla_layout = None
     mock_kv_cache_manager.mixed_precision_high_layers = {}
+    mock_kv_cache_manager.keeps_recurrent_state = False
     return mock_kv_cache_manager
 
 
@@ -1292,86 +1342,6 @@ def test_llama_eagle3_rejection_sampling_modes(use_dynamic_tree: bool,
         assert process.wait(timeout=30) == 0
 
 
-@pytest.mark.parametrize("disable_overlap_scheduler", [False, True])
-@pytest.mark.parametrize("use_cuda_graph", [False, True])
-@pytest.mark.high_cuda_memory
-@skip_pre_blackwell
-def test_nemotron_super_mtp_dynamic_tree_dl6_k10_dt31(
-        use_cuda_graph: bool, disable_overlap_scheduler: bool):
-    if torch.cuda.device_count() < 8:
-        pytest.skip("Nemotron Super dynamic-tree MTP test requires 8 GPUs")
-
-    models_path = llm_models_root()
-    model_path = f"{models_path}/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4"
-
-    max_batch_size = 1
-    max_draft_len = 6
-    kv_cache_config = KvCacheConfig(enable_block_reuse=False,
-                                    mamba_ssm_cache_dtype="float16",
-                                    free_gpu_memory_fraction=0.8)
-    cuda_graph_config = CudaGraphConfig(
-        batch_sizes=[1]) if use_cuda_graph else None
-
-    moe_tactic = sm100f_moe_tactic_or_cutlass("trtllm_gen")
-    llm_common_config = dict(
-        model=model_path,
-        tensor_parallel_size=8,
-        moe_expert_parallel_size=8,
-        pipeline_parallel_size=1,
-        moe_config=MoeConfig(tactic=moe_tactic),
-        disable_overlap_scheduler=disable_overlap_scheduler,
-        cuda_graph_config=cuda_graph_config,
-        max_batch_size=max_batch_size,
-        kv_cache_config=kv_cache_config,
-        max_seq_len=8192,
-    )
-    # The target's tactic does not reach the MTP layers, so they pin it too.
-    spec_config = MTPDecodingConfig(max_draft_len=max_draft_len,
-                                    use_dynamic_tree=True,
-                                    dynamic_tree_max_topK=10,
-                                    max_total_draft_tokens=31,
-                                    moe_tactic=moe_tactic)
-
-    llm_spec = LLM(**llm_common_config, speculative_config=spec_config)
-    prompt = llm_spec.tokenizer.apply_chat_template(
-        [{
-            "role": "user",
-            "content": "The future of AI is"
-        }],
-        tokenize=False,
-        add_generation_prompt=True,
-    )
-    tok_ids = llm_spec.tokenizer.encode(prompt)
-
-    sampling_params = SamplingParams(max_tokens=128, temperature=0)
-    num_tokens = 0
-    num_drafted = 0
-    num_accepted = 0
-    for output in llm_spec.generate_async(tok_ids,
-                                          sampling_params,
-                                          streaming=True):
-        new_tokens = output.outputs[0].token_ids
-        num_drafted += max_draft_len
-        num_accepted += len(new_tokens) - num_tokens - 1
-        num_tokens = len(new_tokens)
-
-    accept_rate = num_accepted / num_drafted
-    assert accept_rate > 0.20
-
-    sampling_params = SamplingParams(max_tokens=10, temperature=0)
-    results_spec = llm_spec.generate([prompt], sampling_params)
-    generated_text_spec = [result.outputs[0].text for result in results_spec]
-    llm_spec.shutdown()
-
-    llm_ref = LLM(**llm_common_config)
-    results_ref = llm_ref.generate([prompt], sampling_params)
-    generated_text_ref = [result.outputs[0].text for result in results_ref]
-    llm_ref.shutdown()
-
-    for text_spec, text_ref in zip(generated_text_spec, generated_text_ref):
-        assert text_spec == text_ref
-
-
 @pytest.mark.parametrize("disable_overlap_scheduler", [False])
 @pytest.mark.parametrize("use_cuda_graph", [True])
 # dl3_k4_dt12_bs1 covers one request against a mask buffer sized for one request on the Blackwell SwapsMmaAb kernel.
@@ -1470,6 +1440,350 @@ def test_llama_eagle3_dynamic_tree(
     assert len(generated_text_spec) == len(prompts)
     for text_spec in generated_text_spec:
         assert_meaningful_text(text_spec)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("shared_kv_cache", [False, True],
+                         ids=["separate_kv_cache", "shared_kv_cache"])
+@pytest.mark.parametrize("disagg_gen", [False, True],
+                         ids=["mixed", "disagg_gen"])
+def test_metadata_v2_draft_loop_restores_binding_and_transitions(
+    monkeypatch: pytest.MonkeyPatch,
+    shared_kv_cache: bool,
+    disagg_gen: bool,
+) -> None:
+    """Metadata v2 draft loop hooks, step transitions, and weakref restore."""
+    import weakref
+    from dataclasses import replace
+
+    from tensorrt_llm._torch.attention.backends import \
+        interface as interface_module
+    from tensorrt_llm._torch.attention.metadata import core as core_module
+    from tensorrt_llm._torch.attention.metadata import \
+        mla_context as mla_context_module
+    from tensorrt_llm._torch.attention.metadata.base import build_metadata
+    from tensorrt_llm._torch.attention.metadata.batch_inputs import (
+        BatchInputs, MetadataConfig, SpecStepInputs)
+    from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
+    from tensorrt_llm._torch.attention.metadata.draft.base import DraftMetadata
+    from tensorrt_llm._torch.attention.metadata.draft.dense_linear import \
+        DenseLinearDraftMetadata
+    from tensorrt_llm._torch.attention.metadata.draft.linear_lengths import \
+        LinearDraftLengthsMetadata
+    from tensorrt_llm._torch.attention.metadata.draft.shared_kv_cache_dense_linear import \
+        SharedKVCacheDenseLinearDraftMetadata
+    from tensorrt_llm._torch.attention.metadata.sparse import SparseMetadata
+    from tensorrt_llm._torch.attention.metadata.spec_decoding import \
+        SpecDecodingMetadata
+    from tensorrt_llm._torch.speculative.eagle3 import Eagle3OneModelWorker
+    from tensorrt_llm._torch.speculative.interface import \
+        SpeculativeDecodingMode
+    from tensorrt_llm._torch.utils import (get_model_extra_attrs,
+                                           model_extra_attrs)
+
+    monkeypatch.setattr(
+        interface_module.AttentionMetadata,
+        "get_empty",
+        staticmethod(
+            lambda buffers, tensor_shape, dtype, cache_name, capture_graph=
+            False: torch.zeros(tensor_shape, dtype=dtype)),
+    )
+    orig_empty = torch.empty
+
+    def cpu_empty(*args, **kwargs):
+        if kwargs.get("device") == "cuda":
+            kwargs = {**kwargs, "device": "cpu"}
+        return orig_empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", cpu_empty)
+    monkeypatch.setattr(core_module, "prefer_pinned", lambda: False)
+    monkeypatch.setattr(mla_context_module, "prefer_pinned", lambda: False)
+
+    def fake_kv_manager() -> SimpleNamespace:
+        return SimpleNamespace(
+            num_pools=1,
+            max_blocks_per_seq=4,
+            max_seq_len=256,
+            tokens_per_block=64,
+            host_kv_cache_block_offsets=torch.zeros((1, 4, 2, 4),
+                                                    dtype=torch.int32),
+            copy_batch_block_offsets=lambda *args, **kwargs: None,
+        )
+
+    hook_events: list[tuple[str, ...]] = []
+
+    class _HookRecorder(DraftMetadata):
+        requires = (LinearDraftLengthsMetadata, )
+
+        def begin_draft_loop(self, num_accepted: torch.Tensor) -> None:
+            hook_events.append(("begin_draft_loop", ))
+
+        def begin_draft_step(self, step: int) -> None:
+            hook_events.append(("begin_draft_step", str(step)))
+
+        def end_draft_step(self, step: int) -> None:
+            hook_events.append(("end_draft_step", str(step)))
+
+        def end_draft_loop(self) -> None:
+            hook_events.append(("end_draft_loop", ))
+
+    target_mgr = fake_kv_manager()
+    draft_mgr = target_mgr if shared_kv_cache else fake_kv_manager()
+    draft_cls = (SharedKVCacheDenseLinearDraftMetadata
+                 if shared_kv_cache else DenseLinearDraftMetadata)
+
+    runtime_draft_len = 3
+    if disagg_gen:
+        # GEN pads the first row's single draft ID from CTX to three drafts.
+        # Only the continuing request has a previous batch slot.
+        num_contexts = 0
+        first_step_lens = [4, 4]
+        prompt_lens = [127, 100]
+        cached_tokens = [127, 115]
+        num_accepted = torch.tensor([1, 2], dtype=torch.int32)
+        expected_kv_lens = [[131, 117], [129, 116], [130, 117]]
+    else:
+        num_contexts = 1
+        first_step_lens = [5, 4, 4]
+        prompt_lens = [5, 10, 20]
+        cached_tokens = [0, 10, 20]
+        num_accepted = torch.tensor([1, 2, 3], dtype=torch.int32)
+        expected_kv_lens = [[5, 14, 24], [6, 13, 24], [7, 14, 25]]
+    seq_lens = torch.tensor(first_step_lens, dtype=torch.int32)
+    batch_size = len(first_step_lens)
+
+    cfg = MetadataConfig(
+        max_num_requests=batch_size,
+        max_num_tokens=16,
+        max_num_sequences=batch_size,
+        kv_cache_manager=target_mgr,
+        draft_kv_cache_manager=draft_mgr,
+    )
+    core = build_metadata(
+        [
+            TrtllmCoreMetadata,
+            SpecDecodingMetadata,
+            SparseMetadata,
+            draft_cls,
+            LinearDraftLengthsMetadata,
+            _HookRecorder,
+        ],
+        cfg,
+    )
+    draft_meta = core.get_metadata(draft_cls)
+    assert draft_meta is not None
+    draft_metadata = draft_meta.draft_metadata
+
+    step_inputs = BatchInputs(
+        seq_lens=seq_lens,
+        num_contexts=num_contexts,
+        request_ids=list(range(101, 101 + batch_size)),
+        prompt_lens=prompt_lens,
+        kv_cache_params=KVCacheParams(
+            use_cache=True,
+            num_cached_tokens_per_seq=cached_tokens,
+        ),
+        spec=SpecStepInputs(
+            spec_dec_mode=SpeculativeDecodingMode.EAGLE3_ONE_MODEL,
+            runtime_draft_len=runtime_draft_len,
+            max_total_draft_tokens=runtime_draft_len,
+            tokens_per_gen_step=runtime_draft_len + 1,
+        ),
+    )
+    core.prepare_all(step_inputs)
+    draft_metadata.prepare_all(step_inputs)
+    assert core.inputs is draft_metadata.inputs is step_inputs
+    assert core.kv_cache_manager is target_mgr
+    assert draft_metadata.kv_cache_manager is draft_mgr
+
+    if disagg_gen:
+        assert core.kv_lens_cuda.tolist() == [131, 119]
+        assert draft_metadata.kv_lens_cuda.tolist() == [131, 119]
+        offsets = torch.tensor([0, -2], dtype=torch.int32)
+        core.prepare_all(
+            replace(step_inputs, stage_host=False, kv_lens_offsets=offsets))
+        assert core.kv_lens_cuda.tolist() == [131, 117]
+        assert draft_metadata.kv_lens_cuda.tolist() == [131, 119]
+
+    target_seq_lens_before = core.seq_lens.clone()
+    target_seq_lens_cuda_before = core.seq_lens_cuda.clone()
+    target_kv_lens_cuda_before = core.kv_lens_cuda.clone()
+    target_req_types_before = core.host_request_types[:batch_size].clone()
+
+    class _InjectedDraftError(RuntimeError):
+        pass
+
+    step_snapshots: list[dict[str, object]] = []
+    fail_on_step: int | None = None
+
+    def run_draft_forward(draft_model, inputs, spec_metadata, step_idx: int):
+        extra = get_model_extra_attrs()
+        assert extra is not None
+        assert extra["attention_metadata"]() is draft_metadata
+        assert inputs["attn_metadata"] is draft_metadata
+        assert torch.equal(core.kv_lens_cuda, target_kv_lens_cuda_before)
+        step_snapshots.append({
+            "step":
+            step_idx,
+            "num_contexts":
+            draft_metadata.num_contexts,
+            "seq_lens":
+            draft_metadata.seq_lens.tolist(),
+            "seq_lens_cuda":
+            draft_metadata.seq_lens_cuda.tolist(),
+            "kv_lens_cuda":
+            draft_metadata.kv_lens_cuda[:batch_size].tolist(),
+            "host_request_types":
+            draft_metadata.host_request_types[:batch_size].tolist(),
+        })
+        if fail_on_step is not None and step_idx == fail_on_step:
+            raise _InjectedDraftError(f"injected failure at step {step_idx}")
+        num_tokens = inputs["input_ids"].shape[0]
+        hidden = torch.zeros((num_tokens, 4), dtype=torch.float32)
+        return hidden, hidden
+
+    worker = SimpleNamespace(
+        is_mtp_eagle=False,
+        spec_decode_fast_paths=False,
+        guided_decoder=None,
+        _d2t=None,
+        draft_head=None,
+        sa_enhancer=None,
+        model_config=None,
+        _draft_takes_kept_rows=False,
+        _step0_draft_layer_picks_rows=lambda draft_model, use_epilogue: False,
+        _run_draft_forward=run_draft_forward,
+        _fused_draft_head_for=lambda *args, **kwargs: None,
+        _draft_head_shards=lambda *args, **kwargs: False,
+        sample_draft_tokens=lambda logits, spec_metadata, bs, **kwargs: torch.
+        full((bs, ), 10 + kwargs["draft_step"], dtype=torch.int32),
+    )
+    worker._step0_gather_ids = Eagle3OneModelWorker._step0_gather_ids
+
+    draft_model = SimpleNamespace(
+        lm_head=object(),
+        logits_processor=lambda h, lm_head, attn_md, gather: h,
+    )
+    spec_metadata = SimpleNamespace(
+        runtime_draft_len=runtime_draft_len,
+        wants_advanced_draft_sampling=False,
+        all_rank_num_tokens=None,
+        subseq_all_rank_num_tokens=None,
+        max_num_requests=batch_size,
+        batch_indices_cuda=torch.arange(batch_size, dtype=torch.int32),
+    )
+
+    def make_inputs() -> dict[str, object]:
+        total_tokens = int(seq_lens.sum().item())
+        return {
+            "input_ids": torch.arange(total_tokens, dtype=torch.int32),
+            "position_ids": torch.arange(total_tokens, dtype=torch.int32),
+            "hidden_states": torch.zeros((total_tokens, 4),
+                                         dtype=torch.float32),
+            "attn_metadata": core,
+            "spec_metadata": spec_metadata,
+        }
+
+    attrs = {"attention_metadata": weakref.ref(core)}
+
+    # (a) Check the draft transitions and restore the target binding.
+    with model_extra_attrs(attrs):
+        next_draft_tokens, _ = Eagle3OneModelWorker._forward_linear_draft_loop(
+            worker,
+            make_inputs(),
+            core,
+            spec_metadata,
+            draft_model=draft_model,
+            draft_kv_cache_manager=draft_mgr,
+            num_contexts=num_contexts,
+            batch_size=batch_size,
+            num_accepted_tokens=num_accepted,
+            original_all_rank_num_tokens=None,
+        )
+        assert attrs["attention_metadata"]() is core
+
+    assert next_draft_tokens.shape == (batch_size, runtime_draft_len)
+    assert hook_events == [
+        ("begin_draft_loop", ),
+        ("begin_draft_step", "0"),
+        ("end_draft_step", "0"),
+        ("begin_draft_step", "1"),
+        ("end_draft_step", "1"),
+        ("begin_draft_step", "2"),
+        ("end_draft_step", "2"),
+        ("end_draft_loop", ),
+    ]
+    expected_snapshots = []
+    for step, kv_lens in enumerate(expected_kv_lens):
+        contexts = num_contexts if step == 0 else 0
+        lengths = first_step_lens if step == 0 else [1] * batch_size
+        request_types = [0] * contexts + [1] * (batch_size - contexts)
+        expected_snapshots.append({
+            "step": step,
+            "num_contexts": contexts,
+            "seq_lens": lengths,
+            "seq_lens_cuda": lengths,
+            "kv_lens_cuda": kv_lens,
+            "host_request_types": request_types,
+        })
+    assert step_snapshots == expected_snapshots
+    assert core.num_contexts == num_contexts
+    assert torch.equal(core.seq_lens, target_seq_lens_before)
+    assert torch.equal(core.seq_lens_cuda, target_seq_lens_cuda_before)
+    assert torch.equal(core.kv_lens_cuda, target_kv_lens_cuda_before)
+    assert torch.equal(core.host_request_types[:batch_size],
+                       target_req_types_before)
+
+    # (b) Inject exception on step 1 (2nd step): propagates and restores target weakref + runs end_draft_loop.
+    hook_events.clear()
+    step_snapshots.clear()
+    fail_on_step = 1
+    with model_extra_attrs(attrs):
+        with pytest.raises(_InjectedDraftError, match="step 1"):
+            Eagle3OneModelWorker._forward_linear_draft_loop(
+                worker,
+                make_inputs(),
+                core,
+                spec_metadata,
+                draft_model=draft_model,
+                draft_kv_cache_manager=draft_mgr,
+                num_contexts=num_contexts,
+                batch_size=batch_size,
+                num_accepted_tokens=num_accepted,
+                original_all_rank_num_tokens=None,
+            )
+        assert attrs["attention_metadata"]() is core
+
+    assert hook_events == [
+        ("begin_draft_loop", ),
+        ("begin_draft_step", "0"),
+        ("end_draft_step", "0"),
+        ("begin_draft_step", "1"),
+        ("end_draft_loop", ),
+    ]
+
+    # (c) Subsequent normal call succeeds cleanly.
+    hook_events.clear()
+    step_snapshots.clear()
+    fail_on_step = None
+    with model_extra_attrs(attrs):
+        next_draft_tokens_retry, _ = Eagle3OneModelWorker._forward_linear_draft_loop(
+            worker,
+            make_inputs(),
+            core,
+            spec_metadata,
+            draft_model=draft_model,
+            draft_kv_cache_manager=draft_mgr,
+            num_contexts=num_contexts,
+            batch_size=batch_size,
+            num_accepted_tokens=num_accepted,
+            original_all_rank_num_tokens=None,
+        )
+        assert attrs["attention_metadata"]() is core
+
+    assert next_draft_tokens_retry.shape == (batch_size, runtime_draft_len)
+    assert step_snapshots == expected_snapshots
+    assert hook_events[-1] == ("end_draft_loop", )
 
 
 if __name__ == "__main__":

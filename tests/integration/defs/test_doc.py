@@ -23,7 +23,9 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+# pyrefly: ignore [missing-attribute]
 requests.packages.urllib3.disable_warnings(
+    # pyrefly: ignore [missing-attribute]
     requests.packages.urllib3.exceptions.InsecureRequestWarning
 )
 

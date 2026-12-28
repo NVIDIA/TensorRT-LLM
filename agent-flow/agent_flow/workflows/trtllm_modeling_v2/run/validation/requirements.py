@@ -18,9 +18,6 @@ from ...spec import variants as variants_mod
 from ...spec.task_schema import assembly_units
 from . import contract as contract_mod
 
-#: Where the coverage is written, beside ``contract.yaml``.
-COVERAGE_FILENAME = "coverage.yaml"
-
 
 def feature_checks(
     task_data: Mapping[str, Any], contract: contract_mod.Contract
@@ -48,7 +45,6 @@ def render(coverage: Mapping[str, list[str]]) -> str:
 
 
 __all__ = [
-    "COVERAGE_FILENAME",
     "feature_checks",
     "render",
     "uncovered",

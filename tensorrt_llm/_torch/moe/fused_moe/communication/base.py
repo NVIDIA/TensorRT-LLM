@@ -82,10 +82,25 @@ class Communication(ABC):
 
     supports_graph_padding_trim = False
 
+    @staticmethod
+    def validate_mapping(mapping: Mapping) -> None:
+        """Reject incompatible groups before strategy selection or direct construction."""
+        if mapping.has_cp_helix():
+            raise ValueError(
+                "MoE communication does not support Helix context parallelism directly. "
+                "Call Mapping.repurpose_helix_cp_to_tp() before strategy selection."
+            )
+        if mapping.has_cp_ulysses():
+            raise ValueError(
+                "MoE communication does not support Ulysses context parallelism because "
+                "the TP communicator excludes expert ranks with a different CP rank."
+            )
+
     def __init__(
         self,
         mapping: Mapping,
     ):
+        self.validate_mapping(mapping)
         self.mapping = mapping
         self.ep_size = mapping.moe_ep_size
         self.ep_rank = mapping.moe_ep_rank
@@ -170,6 +185,10 @@ class Communication(ABC):
     def carries_unrouted_rows(self) -> bool:
         """Whether dispatch carries a row whose expert ids are the invalid id (-1) to no expert:
         every backend's sort skips it, as an unused receive row."""
+        return False
+
+    def dispatch_output_is_compact(self) -> bool:
+        """Whether dispatch avoids worst-case all-to-all row padding (e.g. eager DeepEP with num_worst_tokens=0)."""
         return False
 
     def uses_internal_dispatch_quantization(self) -> bool:

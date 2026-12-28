@@ -99,25 +99,40 @@ class NixlTransferAgent(BaseTransferAgent):
         world_size: int | None = None,
         agent_buffer_size_mb: int = 0,
         agent_bounce_params: dict[str, str] | None = None,
+        progress_thread_delay_us: int = 0,
+        num_workers: int | None = None,
+        enable_numa_affinity: bool = False,
+        numa_node: int | None = None,
         **kwargs,
     ):
-        """
-        Initialize NixlTransferAgent.
+        """Initialize NixlTransferAgent.
+
         :param name: Name of the agent.
         :param use_prog_thread: Whether to enable the progress thread, if available.
-        :param num_workers: Specify number of threads for the supported multi-threaded backends.
+        :param num_threads: Specify number of threads for the supported multi-threaded backends.
         :param rank: Process rank, used only to keep the shared agent interface consistent.
         :param world_size: Process count, used only to keep the shared agent interface consistent.
         :param agent_buffer_size_mb: Accepted for interface consistency; this agent has no
             transfer-agent bounce buffer, so a positive size is ignored with a warning.
         :param agent_bounce_params: Accepted for interface consistency; ignored alongside
             agent_buffer_size_mb.
+        :param progress_thread_delay_us: Accepted for interface consistency; ignored by the
+            pure-Python agent.
+        :param num_workers: Accepted for interface consistency; ignored by the pure-Python agent.
+        :param enable_numa_affinity: Accepted for interface consistency; ignored by the
+            pure-Python agent.
+        :param numa_node: Accepted for interface consistency; ignored by the pure-Python agent.
         """
         if agent_buffer_size_mb > 0:
             logger.warning(
                 "kv_cache_bounce_size_mb > 0 requests the transfer-agent bounce buffer, which "
                 "the pure-Python NIXL agent does not implement; ignoring it and any "
                 "agent_bounce_params (standard NIXL transfers are used)"
+            )
+        if num_workers is not None or numa_node is not None:
+            logger.warning(
+                "Pure-Python NIXL agent ignores C++ transfer-agent options "
+                f"(num_workers={num_workers}, numa_node={numa_node})"
             )
         if (rank is None) != (world_size is None):
             raise ValueError("rank and world_size must be specified together")
@@ -180,6 +195,10 @@ class NixlTransferAgent(BaseTransferAgent):
         if descs is None:
             raise RuntimeError("nixl get_xfer_descs returned None for remote descriptors")
         return self.agent.check_remote_metadata(name, descs)
+
+    def set_scatter_order_stream(self, stream_handle: int) -> bool:
+        """No transfer-agent bounce here, so there are no receive scatters to order."""
+        return False
 
     def notify_sync_message(self, name: str, sync_message: str):
         raise NotImplementedError

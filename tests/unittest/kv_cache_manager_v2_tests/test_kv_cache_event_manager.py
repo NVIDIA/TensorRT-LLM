@@ -29,11 +29,17 @@ import msgspec
 import pytest
 import zmq
 
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+    _augment_tokens_with_prompt_embeds,
+)
 from tensorrt_llm._torch.pyexecutor.kv_cache_events import (
+    BlockStored,
     KVEventBatch,
     StreamingKVCacheEventManager,
+    ZmqEventPublisher,
 )
 from tensorrt_llm._utils import KVCacheEventSerializer
+from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
 from tensorrt_llm.llmapi.llm_args import KVEventsConfig
 from tensorrt_llm.runtime.kv_cache_hash import (
     KV_CACHE_HASH_ALGO_V1,
@@ -319,6 +325,7 @@ def test_native_streaming_sink_to_python_wire_structs(real_block_factory, lora_i
         assert stored[0].lora_id == lora_id
         assert stored[0].lora_name is None
         wire_batch = msgspec.msgpack.decode(msgspec.msgpack.encode(published[0]), type=KVEventBatch)
+        assert isinstance(wire_batch.events[0], BlockStored)
         assert wire_batch.events[0].lora_id == lora_id
 
         # Descendants retain the scope after their parent's event has been drained.
@@ -391,8 +398,8 @@ def test_buffered_cache_reset_does_not_start_event_gather(failure_stage):
 
 
 @pytest.mark.skipif(torch is None or not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("failure_stage", ["native_clear", "conversation_clear"])
-def test_reset_route_state_follows_native_cache_clear(failure_stage):
+@pytest.mark.parametrize("case", ["open_cache", "conversation_clear"])
+def test_reset_route_state_follows_native_cache_clear(case):
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
     from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
     from tensorrt_llm._torch.route_capture import RouteCapture
@@ -403,13 +410,14 @@ def test_reset_route_state_follows_native_cache_clear(failure_stage):
     tokens = _token_ids(1, 9)
     _commit_and_close(native, cast(CudaStream, stream_holder.handle), tokens)
     assert native.probe_reuse(input_tokens=tokens) == len(tokens)
-    held = native.create_kv_cache() if failure_stage == "native_clear" else None
+    held = native.create_kv_cache() if case == "open_cache" else None
     wrapper = KVCacheManagerV2.__new__(KVCacheManagerV2)
     wrapper.impl = native
+    wrapper.kv_cache_map = {42: held} if held is not None else {}
     wrapper.event_manager = None
     wrapper.conversation_manager = Mock()
     wrapper._sharing = None
-    if failure_stage == "conversation_clear":
+    if case == "conversation_clear":
         wrapper.conversation_manager.clear.side_effect = RuntimeError("conversation clear failed")
     route_capture = RouteCapture(rank=0)
     route_capture._shared[1] = torch.ones((1, 1), dtype=torch.int16)
@@ -419,17 +427,14 @@ def test_reset_route_state_follows_native_cache_clear(failure_stage):
     executor.model_engine = SimpleNamespace(route_capture=route_capture)
 
     try:
-        expected_error = (
-            r"KV cache\(s\) still open"
-            if failure_stage == "native_clear"
-            else "conversation clear failed"
-        )
-        with pytest.raises(RuntimeError, match=expected_error):
+        if case == "open_cache":
             PyExecutor.reset_prefix_cache(executor)
-        if failure_stage == "native_clear":
-            assert native.probe_reuse(input_tokens=tokens) == len(tokens)
-            assert 1 in route_capture._shared
+            assert native.probe_reuse(input_tokens=tokens) == 0
+            assert not route_capture._shared
+            assert 42 in route_capture._stale_rids
         else:
+            with pytest.raises(RuntimeError, match="conversation clear failed"):
+                PyExecutor.reset_prefix_cache(executor)
             assert native.probe_reuse(input_tokens=tokens) == 0
             assert not route_capture._shared
     finally:
@@ -461,11 +466,16 @@ def test_streaming_reset_failure_flushes_pending_events(failure_stage):
     wrapper._sharing = None
     stream_holder = CachedCudaStream()
     _commit_and_close(native, cast(CudaStream, stream_holder.handle), _token_ids(1, 5))
-    held = native.create_kv_cache() if failure_stage == "native_clear" else None
-    if failure_stage == "conversation_clear":
+    if failure_stage == "native_clear":
+        wrapper.impl = SimpleNamespace(
+            clear_reusable_blocks=Mock(side_effect=RuntimeError("native clear failed"))
+        )
+        expected_error = "native clear failed"
+    else:
         wrapper.conversation_manager.clear.side_effect = RuntimeError("conversation clear failed")
+        expected_error = "conversation clear failed"
     try:
-        with pytest.raises(RuntimeError):
+        with pytest.raises(RuntimeError, match=expected_error):
             wrapper.reset_reuse_state()
         assert len(published) == 1
         wire_events = msgspec.msgpack.decode(msgspec.msgpack.encode(published[0]))[1]
@@ -474,8 +484,6 @@ def test_streaming_reset_failure_flushes_pending_events(failure_stage):
             failure_stage == "conversation_clear"
         )
     finally:
-        if held is not None:
-            held.close()
         native.shutdown()
         events.shutdown()
 
@@ -529,7 +537,7 @@ def test_streaming_cache_clear_is_published_while_idle_and_replayed(populated, o
             batches = []
             while True:
                 _, _, seq, payload = replay.recv_multipart()
-                if seq == events._publisher.END_SEQ:
+                if seq == ZmqEventPublisher.END_SEQ:
                     break
                 batches.append((int.from_bytes(seq, "big"), msgspec.msgpack.decode(payload)))
             if len(batches) >= expected_batches:
@@ -909,6 +917,79 @@ def test_native_streaming_sink_preserves_multimodal_event_data(real_block_factor
         manager.shutdown()
 
 
+@pytest.mark.parametrize("vlm", [False, True], ids=["text", "vlm"])
+def test_native_streaming_sink_reports_prompt_embeds_rows_as_text(
+    real_block_factory, vlm: bool
+) -> None:
+    """Prompt-embedding row keys hash like digests but are text in KV cache events."""
+    manager = StreamingKVCacheEventManager(
+        KVEventsConfig(enable_kv_cache_events=True, publisher="null"),
+        data_parallel_rank=0,
+        block_size=4,
+        max_window_size=128,
+        max_entries=8,
+        mm_token_id_offset=1000,
+    )
+    event_sink = manager.event_sink
+    manager.start()
+    try:
+        manager.set_layer_group_window_sizes({0: 128})
+        published = []
+        manager._publisher.publish = lambda batch: published.append(batch) or True
+        make_block = real_block_factory(event_sink, tokens_per_block=4)
+        video = bytes(range(32))
+        # vlm: a video item whose frame runs (ids above 1000) are split by rows on timestamp text.
+        ids = [1, 50, 1001, 60, 1002, 1003, 61, 1004] if vlm else [1, 60, 2, 3, 4, 61, 5, 6]
+        mask = [token in (60, 61) for token in ids]
+        _, prompt_embeds = build_prompt_embeds(ids, torch.rand(sum(mask), 8), mask)
+        tokens = list(ids)
+        if vlm:
+            tokens[1] = MmItemContext(video)
+        tokens = _augment_tokens_with_prompt_embeds(
+            tokens, prompt_embeds, 0, prompt_embeds.chunk_rows(0, len(ids))
+        )
+        rows = [tokens[3], tokens[6]] if vlm else [tokens[1], tokens[5]]
+        assert all(
+            isinstance(row, MmItemContext) and row.prompt_embed and row.uuid is None for row in rows
+        )
+        assert pickle.loads(pickle.dumps(rows[0])).prompt_embed
+
+        first = make_block(tokens[:4], [4])
+        second = make_block(tokens[4:], [4], parent=first)
+        for block in (first, second):
+            _add_streaming_stored_block(event_sink, block)
+        manager.flush_iteration_events()
+
+        stored = published[0].events[0]
+        assert stored.token_ids == [
+            token.digest.hex() if isinstance(token, MmItemContext) else token for token in tokens
+        ]
+        # The flag does not reach the block key: hashing the bare digests gives the same chain.
+        raw_tokens = [
+            token.digest if isinstance(token, MmItemContext) else token for token in tokens
+        ]
+        assert stored.block_hashes == [
+            int.from_bytes(key[:8], byteorder="big", signed=True)
+            for key in _blockchain_keys(4, raw_tokens)
+        ]
+        # Token lists handed back to Python keep the flag.
+        returned = [block for block, _ in sequence_to_blockchain_keys(4, ReuseScope(), tokens)]
+        assert [t for block in returned for t in block if getattr(t, "prompt_embed", False)] == rows
+        mm_keys = [[(key.hash, key.start_offset) for key in keys] for keys in stored.mm_keys]
+        if vlm:
+            # Each frame run after a row still belongs to the video, across the block boundary too.
+            assert mm_keys == [
+                [(video.hex(), 0)],
+                [(video.hex(), 2), (video.hex(), 4)],
+            ]
+            assert stored.trtllm_image_routing.token_id_offset == 1000
+        else:
+            assert mm_keys == [[], []]
+            assert stored.trtllm_image_routing is None
+    finally:
+        manager.shutdown()
+
+
 @pytest.mark.parametrize("overflow", [False, True])
 def test_native_streaming_removals_are_never_dropped_by_the_entry_cap(real_block_factory, overflow):
     manager = StreamingKVCacheEventManager(
@@ -1183,6 +1264,7 @@ def test_v2_kv_cache_event_manager_default_get_latest_events_waits():
 
     assert not thread.is_alive()
     assert len(events) == 1
+    assert isinstance(events[0].data, KVCacheCreatedData)
     assert events[0].data.num_blocks_per_cache_level == [1]
 
 

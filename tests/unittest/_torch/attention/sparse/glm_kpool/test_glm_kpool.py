@@ -91,7 +91,9 @@ def test_indexer_static_cache_cost(
     from tensorrt_llm.models.modeling_utils import QuantConfig
 
     monkeypatch.setattr(
-        _kda_kernels, "kda_mtp_replay_num_spec", lambda num_spec: num_spec if replay else None
+        _kda_kernels,
+        "kda_mtp_replay_num_spec",
+        lambda num_spec, **_kw: num_spec if replay else None,
     )
     config = Glm5NextTextConfig(
         architectures=["Glm5NextForCausalLM"],
@@ -172,6 +174,7 @@ def test_indexer_runtime_cache_cost_matches_registered_buffers(fp8, snapshot_int
     manager.kv_factor = 1
     manager.dtype = DataType.FP8 if fp8 else DataType.BF16
     manager.tokens_per_block = 32
+    manager._ledger_tokens_per_block = 32
     manager.max_batch_size = 4
     manager.max_num_tokens = 16
     manager.max_seq_len = 512
@@ -180,7 +183,6 @@ def test_indexer_runtime_cache_cost_matches_registered_buffers(fp8, snapshot_int
     manager._generation_kv_capacity_headroom = 0
     manager._has_cp_helix = False
     manager._num_reserved_dummy_slots = 1
-    manager._ple_layer_ids = []
     manager.ssm_bytes, manager.conv_bytes = 256, 144
     manager.kv_cache_config = KvCacheConfig(
         enable_block_reuse=bool(snapshot_interval),
@@ -436,6 +438,110 @@ def test_metadata_prepare_rejects_non_glm_cache_manager():
     manager.get_batch_slot_tables.assert_not_called()
 
 
+def _slot_table_manager(slots):
+    """A cache manager stand-in: the slots of every block of every request."""
+    from tensorrt_llm._torch.attention.backends.sparse.glm_kpool.cache_manager import (
+        Glm5NextCacheManager,
+    )
+
+    manager = Mock(spec=Glm5NextCacheManager)
+    manager.max_blocks_per_seq = 8
+    manager.kv_cache_map = {
+        request_id: SimpleNamespace(num_blocks=len(request_slots))
+        for request_id, request_slots in slots.items()
+    }
+    manager.get_batch_slot_tables = Mock(
+        side_effect=lambda request_ids: [list(slots[request_id]) for request_id in request_ids]
+    )
+    return manager
+
+
+def test_steady_gen_step_restages_slot_rows_of_requests_that_start_a_block():
+    from tensorrt_llm._torch.attention.backends.sparse.glm_kpool import metadata as glm_metadata
+    from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import KimiK3MambaMetadata
+
+    slots = {7: [20, 21], 9: [30]}
+    manager = _slot_table_manager(slots)
+    prepared = object.__new__(Glm5NextMamba2Metadata)
+    prepared.max_batch_size = 4
+    prepared.glm_block_tables = None
+    orig_zeros = torch.zeros
+    with (
+        patch.object(glm_metadata, "prefer_pinned", return_value=False),
+        patch.object(
+            torch,
+            "zeros",
+            side_effect=lambda *args, **kwargs: orig_zeros(*args, **{**kwargs, "device": "cpu"}),
+        ),
+    ):
+        prepared._glm_ensure_tables(8)
+    # _glm_block_tables_cpu must stay 2D [max_batch_size, width] for subclasses.
+    assert prepared._glm_block_tables_cpu.shape == (4, 8)
+    assert len(prepared._glm_staging_ring) == 3
+    assert prepared._glm_staging_ring[0] is prepared._glm_block_tables_cpu
+    metadata = SimpleNamespace(
+        kv_cache_manager=manager,
+        kv_cache_params=SimpleNamespace(num_cached_tokens_per_seq=[40, 31]),
+        request_ids=[7, 9],
+        seq_lens=torch.ones(2, dtype=torch.long),
+        num_contexts=0,
+    )
+    with (
+        patch.object(KimiK3MambaMetadata, "prepare"),
+        patch.object(KimiK3MambaMetadata, "prepare_steady_gen_step") as base_step,
+        patch("torch.tensor", side_effect=AssertionError("hot path must not allocate new tensors")),
+        patch.object(
+            glm_metadata,
+            "prefer_pinned",
+            side_effect=AssertionError("hot path must reuse pre-allocated staging buffer"),
+        ),
+    ):
+        prepared.prepare(metadata)
+        assert prepared.glm_block_tables[:2, :3].tolist() == [[20, 21, 0], [30, 0, 0]]
+        assert prepared._glm_staging_slot == 1
+
+        # No request started a block: nothing is staged again and ring slot stays put.
+        manager.get_batch_slot_tables.reset_mock()
+        prepared.prepare_steady_gen_step(metadata)
+        manager.get_batch_slot_tables.assert_not_called()
+        assert prepared._glm_staging_slot == 1
+
+        # Request 9 starts its second block in a steady decode step (rotates ring slot 1 -> 2).
+        slots[9].append(31)
+        manager.kv_cache_map[9].num_blocks = 2
+        metadata.kv_cache_params = SimpleNamespace(num_cached_tokens_per_seq=[42, 33])
+        prepared.prepare_steady_gen_step(metadata)
+        manager.get_batch_slot_tables.assert_called_once_with([9])
+        assert prepared.glm_block_tables[:2, :3].tolist() == [[20, 21, 0], [30, 31, 0]]
+        assert prepared.glm_cached_lens_host == [42, 33]
+        assert prepared._glm_staging_slot == 2
+
+        # The row is current again: the next step leaves it alone.
+        manager.get_batch_slot_tables.reset_mock()
+        prepared.prepare_steady_gen_step(metadata)
+        manager.get_batch_slot_tables.assert_not_called()
+
+        # Shrinking a row zeroes trailing slots and wraps ring slot 2 -> 0.
+        slots[9].pop()
+        manager.kv_cache_map[9].num_blocks = 1
+        prepared.prepare_steady_gen_step(metadata)
+        manager.get_batch_slot_tables.assert_called_once_with([9])
+        assert prepared.glm_block_tables[:2, :3].tolist() == [[20, 21, 0], [30, 0, 0]]
+        assert prepared._glm_staging_slot == 0
+        assert base_step.call_count == 4
+
+
+def test_steady_gen_step_is_a_no_op_before_the_tables_are_staged():
+    from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import KimiK3MambaMetadata
+
+    prepared = object.__new__(Glm5NextMamba2Metadata)
+    manager = _slot_table_manager({7: [20]})
+    metadata = SimpleNamespace(kv_cache_manager=manager, request_ids=[7])
+    with patch.object(KimiK3MambaMetadata, "prepare_steady_gen_step"):
+        prepared.prepare_steady_gen_step(metadata)
+    manager.get_batch_slot_tables.assert_not_called()
+
+
 @pytest.mark.parametrize("heads", [16, 64])
 def test_backend_output_keeps_flat_contract_without_copy(heads):
     storage = torch.randn(3, 64, 512)
@@ -621,21 +727,49 @@ def test_kv_cache_reserve_covers_every_planned_call(capacities, fp8):
         assert max(_call_costs(backend, calls)) * 4 <= reserve
 
 
-def test_kv_cache_sizing_reserves_the_context_score_bound():
+def test_kv_cache_sizing_reserves_the_context_score_bound() -> None:
     from tensorrt_llm._torch.pyexecutor._util import get_attention_workspace_fixed_bytes
 
     capacities = dict(
         max_batch_size=64, max_num_tokens=16384, max_seq_len=131072, enable_cuda_graph=True
     )
 
-    def reserve(model_type):
+    def reserve(
+        architecture: str,
+        model_type: str,
+        *,
+        attn_backend: str = "TRTLLM",
+        modeling_v2_target: type | None = None,
+    ) -> int:
         config = SimpleNamespace(
-            attn_backend="TRTLLM",
+            attn_backend=attn_backend,
             sparse_attention_config=None,
-            pretrained_config=SimpleNamespace(model_type=model_type),
+            modeling_v2_target=modeling_v2_target,
+            pretrained_config=SimpleNamespace(architectures=[architecture], model_type=model_type),
         )
         return get_attention_workspace_fixed_bytes(config, None, **capacities)
 
     bound = GlmKpoolSparseAttention._CONTEXT_SCORE_ELEMENTS * 4
-    assert reserve("glm5_next") == reserve("glm5_next_text") == bound
-    assert reserve("llama") == 0
+    assert (
+        reserve("Glm5NextForConditionalGeneration", "glm5_next")
+        == reserve("Glm5NextForCausalLM", "glm5_next_text")
+        == bound
+    )
+    assert reserve("Glm5NextForCausalLM", "glm5_next_text", attn_backend="VANILLA") == 0
+    assert reserve("LlamaForCausalLM", "llama") == 0
+
+    class _CustomBackend:
+        @classmethod
+        def runtime_workspace_fixed_bytes(
+            cls, model_config: object, mapping: object, **kwargs: object
+        ) -> int:
+            return 12345
+
+    class _CustomTarget:
+        @staticmethod
+        def get_attention_backend_cls(
+            pretrained_config: object, attn_backend: str = "TRTLLM"
+        ) -> type:
+            return _CustomBackend
+
+    assert reserve("LlamaForCausalLM", "llama", modeling_v2_target=_CustomTarget) == 12345

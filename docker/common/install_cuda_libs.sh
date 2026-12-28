@@ -62,7 +62,9 @@ install_ubuntu_requirements() {
     # source https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/ /: /usr/share/keyrings/cuda-archive-keyring.gpg !=
     rm -f /etc/apt/sources.list.d/cuda.list
 
-    curl -fsSLO https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/${ARCH}/cuda-keyring_1.1-1_all.deb
+    # The repository directory is named after the Ubuntu release without its dot, e.g. ubuntu2404.
+    UBUNTU_RELEASE=$(. /etc/os-release && echo "${VERSION_ID//./}")
+    curl -fsSLO https://developer.download.nvidia.com/compute/cuda/repos/ubuntu${UBUNTU_RELEASE}/${ARCH}/cuda-keyring_1.1-1_all.deb
     dpkg -i cuda-keyring_1.1-1_all.deb
     rm cuda-keyring_1.1-1_all.deb
 

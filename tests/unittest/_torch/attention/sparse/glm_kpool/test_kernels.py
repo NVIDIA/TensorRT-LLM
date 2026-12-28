@@ -911,6 +911,8 @@ def test_native_sparse_decode_coalesced_rows_and_graph_replay(
             torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.02)
 
 
+# Checks the GPU's free memory before an 8 GiB allocation; other xdist workers would change it.
+@pytest.mark.no_xdist
 def test_pool_scores_offsets_beyond_int32() -> None:
     from tensorrt_llm._torch.attention.backends.sparse.glm_kpool.kernels import _kpool_score_kernel
 

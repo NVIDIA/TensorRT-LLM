@@ -67,13 +67,13 @@ MPI_ENV_PREFIXES = ("PMIX_", "PMI_", "OMPI_COMM_WORLD_", "OMPI_MCA_")
 # replaced codec would still reuse cold pages and be reported as the requested format).
 MEASURED_LLM_ARGS = ("model", "kv_cache_compression_config")
 MOVED = ("iterOffloadBytes", "iterOffloadBlocks", "iterOnboardBytes", "iterOnboardBlocks")
-FIRST = """Aaron Abigail Adrian Agnes Albert Alice Amelia Andrea Angela Anton Arthur Astrid Bianca
-Boris Brenda Bruno Camille Carlos Cecilia Cedric Clara Colin Damian Daniela Dennis Diana Dmitri
-Edgar Edith Elias Emil Esther Felix Fiona Gabriel Gemma Gerald Gloria Hannah Harold Hazel Hector
-Henrik Hugo Ingrid Irene Isaac Ivan Jasper Julian Karl Lars Laura Leonard Lucia Magnus Marcel
-Miriam Nadia Oscar Pavel Quentin Rachel Rupert Simone Tobias Ursula Victor Walter Yvonne""".split()
-LAST = """Abbott Albrecht Alvarez Andersen Archer Baker Barlow Becker Bennett Bishop Brennan Brooks
-Castillo Chandler Clarke Coleman Crawford Dalton Delgado Donovan Dunbar Ellison Engel Fischer
+FIRST = """Aaron Abigail Adele Agnes Anita Alice Amelia Andrea Angela Anton Ava Astrid Bianca
+Beth Brenda Bruno Beatrice Carmen Cecilia Cedric Clara Connie Damian Daniela Dennis Diana Dmitri
+Edgar Edith Elena Emil Esther Francine Fiona Gabriel Gemma Gerald Gloria Hannah Harold Hazel Hector
+Henrik Hugo Ingrid Irene Iris Ivan Jasper Julian Karl Lars Louise Leonard Lucia Magnus Marcel
+Miriam Nadia Oscar Pavel Quentin Rebecca Rupert Sylvia Teresa Ursula Victor Walter Yvonne""".split()
+LAST = """Abbott Albrecht Alvarez Andersen Archer Baker Barlow Becker Bennett Bishop Barton Brooks
+Castillo Chapman Clarke Coleman Crawford Dalton Delgado Donovan Dunbar Ellison Engel Fischer
 Fletcher Forsyth Gallagher Gibson Goodwin Granger Hartmann Hawkins Holloway Ingram Jansen Keller
 Kowalski Lambert Langley Lowell Maddox Mercer Morrison Nakamura Navarro Nielsen Novak Oakley Olsen
 Palmer Pearson Petrov Ramsey Richter Rossi Sinclair Tanaka Thornton Vance Wagner Winslow""".split()

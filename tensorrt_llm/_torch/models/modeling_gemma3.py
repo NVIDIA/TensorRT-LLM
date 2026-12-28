@@ -35,6 +35,7 @@ from ..attention.backends.interface import (AttentionMask, CustomAttentionMask,
                                             PositionalEmbeddingParams,
                                             PredefinedAttentionMask, RopeParams)
 from ..attention.backends.trtllm import trtllm_supports_swa_scratch_reuse
+from ..attention.metadata.core import TrtllmCoreMetadata
 from ..flashinfer_utils import IS_FLASHINFER_AVAILABLE
 from ..model_config import ModelConfig
 from ..modules.decoder_layer import DecoderLayer
@@ -294,7 +295,8 @@ class Gemma3Attention(QKNormRoPEAttention):
         if attention_mask_data is not None:
             assert isinstance(
                 attn_metadata,
-                (FlashInferAttentionMetadata, TrtllmAttentionMetadata),
+                (FlashInferAttentionMetadata, TrtllmAttentionMetadata,
+                 TrtllmCoreMetadata),
             ), "Only FlashInfer and TRTLLM backends support custom attention masks."
             assert attention_mask == CustomAttentionMask.CUSTOM
         return super().forward(position_ids=position_ids,
@@ -460,6 +462,8 @@ class Gemma3TextModel(DecoderModel):
 @register_auto_model("Gemma3ForCausalLM")
 class Gemma3ForCausalLM(DecoderModelForCausalLM[Gemma3TextModel,
                                                 Gemma3TextConfig]):
+
+    supports_prompt_embeds = True
 
     @classmethod
     def get_model_defaults(cls, llm_args: 'TorchLlmArgs') -> dict:

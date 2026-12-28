@@ -65,6 +65,23 @@ def rms_norm_ref(
     return normed_output, residual_out
 
 
+def layer_norm_ref(
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor,
+    gamma: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Reference LayerNorm implementation with residual addition."""
+    input_dtype = hidden_states.dtype
+    hidden_states_fp32 = hidden_states.float() + residual.float()
+    residual_out = hidden_states_fp32.to(input_dtype)
+    mean = hidden_states_fp32.mean(-1, keepdim=True)
+    variance = hidden_states_fp32.var(-1, unbiased=False, keepdim=True)
+    normed = (hidden_states_fp32 - mean) * torch.rsqrt(variance + eps)
+    normed_output = (gamma.float() * normed).to(input_dtype)
+    return normed_output, residual_out
+
+
 def get_swizzled_sf_indices(m: int, n: int, sf_vec_size: int = 16) -> list[int]:
     """
     Compute the valid indices in swizzled SF layout for given m and n.
@@ -336,6 +353,39 @@ def test_low_latency_layernorm_hp_output_consistency(dtype):
     sf_out_hp_valid = sf_out_hp[valid_sf_indices]
     sf_out_no_hp_valid = sf_out_no_hp[valid_sf_indices]
     torch.testing.assert_close(sf_out_hp_valid, sf_out_no_hp_valid, rtol=0, atol=0)
+
+
+@skip_unsupported
+def test_low_latency_layernorm_nonzero_mean():
+    """LayerNorm (use_rms_norm=False) on the low-latency path (m=1) with a
+    nonzero-mean row must match the reference and stay finite.
+
+    Regression test: the low-latency kernel squared the row sum instead of
+    the mean in the variance, so the rsqrt argument went negative and the
+    output was NaN for any row whose sum was not near zero.
+    """
+    torch.manual_seed(42)
+    device = torch.device("cuda")
+
+    m, n = 1, 4096  # m=1 triggers low_latency_layernorm path
+    dtype = torch.bfloat16
+    eps = 1e-6
+
+    # Offset both inputs so the summed row has a clearly nonzero mean.
+    hidden_states = torch.randn(m, n, dtype=dtype, device=device) + 2.0
+    residual = torch.randn(m, n, dtype=dtype, device=device) + 2.0
+    gamma = torch.ones(n, dtype=dtype, device=device)
+
+    normed_ref, residual_ref = layer_norm_ref(hidden_states, residual, gamma, eps)
+    sf_scale = (normed_ref.abs().amax().float() / (6.0 * 448.0)).view(1)
+
+    _, residual_out, _, hp_normed_output = torch.ops.trtllm.fused_add_rms_norm_quant(
+        hidden_states, residual, gamma, sf_scale, False, eps=eps, output_hp_norm=True
+    )
+
+    assert torch.isfinite(hp_normed_output).all()
+    torch.testing.assert_close(hp_normed_output, normed_ref, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(residual_out, residual_ref, rtol=1e-3, atol=1e-3)
 
 
 @skip_unsupported

@@ -4,6 +4,7 @@ import json
 import os
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING, cast
 
 import ray
 import torch
@@ -20,6 +21,9 @@ from transformers import AutoConfig
 from tensorrt_llm import AsyncLLM
 from tensorrt_llm.llmapi import CudaGraphConfig, KvCacheConfig, SamplingParams
 from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType, SleepConfig
+
+if TYPE_CHECKING:
+    from ray.actor import ActorClass
 
 
 @ray.remote
@@ -165,7 +169,8 @@ async def setup_rl_llm(args):
         llm_instances = []
         for i in range(num_instances):
             llm_instances.append(
-                TRTLLMInstance.options(
+                cast("ActorClass", TRTLLMInstance)
+                .options(
                     num_cpus=0,
                     num_gpus=0,
                     runtime_env=runtime_env,
@@ -173,7 +178,8 @@ async def setup_rl_llm(args):
                         placement_group=pg,
                         placement_group_capture_child_tasks=True,
                     ),
-                ).remote(
+                )
+                .remote(
                     async_llm_kwargs={
                         "model": args.model_dir,
                         "backend": "pytorch",

@@ -81,6 +81,56 @@ _FP8_TP2_ROW = dict(
 )
 _FP8_MTP = dict(heads=24, head_dim=256, dtype=torch.bfloat16, gate="interleaved")
 
+#: Qwen4's fused input projection row [q | k | v | gate | index scratch 768] at each attention
+#: TP share (heads of 256): the gate is the 2-D window at column qkv_width. tp1 (and a dep2 /
+#: dep4 rank) 16 q / 2 kv heads, 9984 columns; tp2 / tep2 8 / 1, 5376; tp4 / tep4 4 / 1, 3328.
+_QWEN4_TP1_ROW = dict(
+    heads=16, head_dim=256, dtype=torch.bfloat16, gate="fused_row", row_stride=9984, gate_col=5120
+)
+_QWEN4_TP2_ROW = dict(
+    heads=8, head_dim=256, dtype=torch.bfloat16, gate="fused_row", row_stride=5376, gate_col=2560
+)
+_QWEN4_TP4_ROW = dict(
+    heads=4, head_dim=256, dtype=torch.bfloat16, gate="fused_row", row_stride=3328, gate_col=1536
+)
+
+#: The Qwen4 ModelCores' calls (trunk and MTP layer alike take the gate off the fused row, with
+#: `direct_launch=True`); the FP8 and the BF16 ModelCore make the same calls.
+_QWEN4_CELLS = (
+    Cell(
+        why="Qwen4 tp1/dep2/dep4 decode, one token: 16 heads off the 9984-wide row",
+        spec=dict(tokens=1, direct_launch=True, **_QWEN4_TP1_ROW),
+    ),
+    Cell(
+        why="Qwen4 tp1/dep2/dep4 MTP3 verify, 64 rows (16 requests x 4), 16 heads",
+        spec=dict(tokens=64, direct_launch=True, **_QWEN4_TP1_ROW),
+    ),
+    Cell(
+        why="Qwen4 tp1/dep2/dep4 prefill chunk, 8192 rows, 16 heads off the 9984-wide row",
+        spec=dict(tokens=8192, direct_launch=True, **_QWEN4_TP1_ROW),
+    ),
+    Cell(
+        why="Qwen4 tp1 prefill step at max_num_tokens 32768, 16 heads",
+        spec=dict(tokens=32768, direct_launch=True, **_QWEN4_TP1_ROW),
+    ),
+    Cell(
+        why="Qwen4 tp2/tep2 decode, one token: 8 heads off the 5376-wide row",
+        spec=dict(tokens=1, direct_launch=True, **_QWEN4_TP2_ROW),
+    ),
+    Cell(
+        why="Qwen4 tp2/tep2 prefill chunk, 8192 rows, 8 heads off the 5376-wide row",
+        spec=dict(tokens=8192, direct_launch=True, **_QWEN4_TP2_ROW),
+    ),
+    Cell(
+        why="Qwen4 tp4/tep4 decode, one token: 4 heads off the 3328-wide row",
+        spec=dict(tokens=1, direct_launch=True, **_QWEN4_TP4_ROW),
+    ),
+    Cell(
+        why="Qwen4 tp4/tep4 prefill chunk, 8192 rows, 4 heads off the 3328-wide row",
+        spec=dict(tokens=8192, direct_launch=True, **_QWEN4_TP4_ROW),
+    ),
+)
+
 #: The shapes each target calls this entry with beyond its own cells, by target directory.
 TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
     "qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default": (
@@ -101,6 +151,8 @@ TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
             spec=dict(tokens=8192, direct_launch=True, **_FP8_MTP),
         ),
     ),
+    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": _QWEN4_CELLS,
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default": _QWEN4_CELLS,
 }
 
 CELLS = certified_cells(op, TARGET_CELLS)

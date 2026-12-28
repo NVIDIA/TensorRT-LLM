@@ -39,6 +39,10 @@ from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_prefill_share import (
     disagg_role,
 )
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dspark_config import (
+    dspark_draft_window,
+    is_standalone_dspark,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.unified_draft_cache import (
     DraftHistoryUpdate,
     StandaloneDraftHistory,
@@ -84,35 +88,45 @@ def dflash2_sliding_window(pretrained_config) -> Optional[int]:
     return int(window)
 
 
-@functools.lru_cache(maxsize=8)
-def dflash2_drafter_config(checkpoint: str):
+@functools.lru_cache(maxsize=16)
+def dflash2_drafter_config(checkpoint: str, trust_remote_code: bool = False):
     """The drafter checkpoint's config, parsed as the drafter's ``ModelConfig`` parses it."""
-    return ModelConfig.from_pretrained(checkpoint, trust_remote_code=True).pretrained_config
+    return ModelConfig.from_pretrained(
+        checkpoint, trust_remote_code=trust_remote_code
+    ).pretrained_config
 
 
-def dflash2_draft_window(spec_config) -> Optional[int]:
-    """The sliding window of the DFlash2 MLA drafter ``spec_config`` names, or None.
+def dflash2_draft_window(spec_config, *, trust_remote_code: Optional[bool] = None) -> Optional[int]:
+    """The sliding window of the drafter ``spec_config`` names, or None.
 
-    :func:`dflash2_sliding_window` of the drafter's config: the window the KV cache manager
+    :func:`dflash2_sliding_window` of a DFlash2 MLA drafter's config, or the causal window of a
+    standalone DSpark drafter (``ops/spec/dspark_config``): the window the KV cache manager
     keeps of the drafter's context. None for any other speculative config.
     """
-    if spec_config is None or not spec_config.spec_dec_mode.is_dflash():
+    if spec_config is None:
         return None
+    if not spec_config.spec_dec_mode.is_dflash():
+        return dspark_draft_window(spec_config)
     checkpoint = getattr(spec_config, "speculative_model", None)
     if checkpoint is None:
         return None
-    return dflash2_sliding_window(dflash2_drafter_config(str(checkpoint)))
+    if trust_remote_code is None:
+        trust_remote_code = bool(getattr(spec_config, "_k31_trust_remote_code", False))
+    return dflash2_sliding_window(
+        dflash2_drafter_config(str(checkpoint), trust_remote_code=trust_remote_code)
+    )
 
 
 def dflash2_context_kv_only(spec_config) -> bool:
-    """Whether this server builds a context-only DFlash drafter (``context_kv_only``).
+    """Whether this server builds a context-only drafter (``context_kv_only``), DFlash2 or
+    standalone DSpark.
 
     A disaggregated context server (:func:`disagg_role` ``context``) never drafts: its drafter
     only builds the prompt's context latents, which the draft pages carry to the generation server.
     """
     return (
         spec_config is not None
-        and spec_config.spec_dec_mode.is_dflash()
+        and (spec_config.spec_dec_mode.is_dflash() or is_standalone_dspark(spec_config))
         and disagg_role() == "context"
     )
 
@@ -413,6 +427,8 @@ class DFlash2DraftPagesWorkerMixin:
     :meth:`_queue_draft_page_seed` from it.
     """
 
+    _seed_ring_from_pages = staticmethod(dflash2_seed_ring_from_pages)
+
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         # Generation requests given a ring slot this step, seeded before the forward.
@@ -547,7 +563,7 @@ class DFlash2DraftPagesWorkerMixin:
                 key="k31_dflash2_no_ring_to_seed",
             )
             return False
-        dflash2_seed_ring_from_pages(
+        self._seed_ring_from_pages(
             manager,
             self._draft_page_pools(draft_model, manager),
             self._ctx_kv_buf,

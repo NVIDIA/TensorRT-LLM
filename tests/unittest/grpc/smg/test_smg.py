@@ -234,7 +234,7 @@ class TestLoraRequestConversion:
         request = create_lora_request_from_proto(lora_config)
 
         assert request is not None
-        assert request.task_id == 123
+        assert request.lora_int_id == 123
 
     def test_none_lora_config(self):
         """Test None LoRA config returns None."""
