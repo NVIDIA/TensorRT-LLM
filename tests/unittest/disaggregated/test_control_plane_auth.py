@@ -72,11 +72,7 @@ def _rank_info_server(master_key: Optional[bytes]) -> Iterator[RankInfoServer]:
 def _fetch(receiver: Receiver, server: RankInfoServer) -> None:
     receiver._extract_info_endpoint = Mock(return_value=server.endpoint)
     sender_info = Mock(sender_endpoints=[], protocol_version=NATIVE_TRANSFER_PROTOCOL_VERSION)
-    with (
-        patch(f"{_TRANSFER_MODULE}.RankInfo.from_bytes", return_value=sender_info) as decode,
-        patch(f"{_TRANSFER_MODULE}.MambaPolicy.validate_peer_compatible"),
-        patch(f"{_TRANSFER_MODULE}.AttentionPolicy.validate_peer_compatible"),
-    ):
+    with patch(f"{_TRANSFER_MODULE}.RankInfo.from_bytes", return_value=sender_info) as decode:
         assert receiver._get_sender_info(Mock()) is sender_info
     decode.assert_called_once_with(b"rank-info")
 
