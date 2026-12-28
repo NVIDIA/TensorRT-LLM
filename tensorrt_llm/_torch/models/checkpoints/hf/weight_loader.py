@@ -263,7 +263,9 @@ class HfWeightLoader(BaseWeightLoader):
                  selection_fallback_reason: str | None = None,
                  partial_model_loading: bool = False) -> None:
         self._partial_model_loading = partial_model_loading
-        # True after this rank ran the last node collective of a prefetch.
+        # True when no node collective of the current load remains for this
+        # rank: after the last collective of a prefetch, or on a load of bin
+        # or pth files, which runs none.
         self._prefetch_collectives_done = False
         self._configure_checkpoint_io_policy(
             checkpoint_io_policy,
@@ -929,6 +931,7 @@ class HfWeightLoader(BaseWeightLoader):
                                   session=None,
                                   *,
                                   allow_prefetch: bool | None = None,
+                                  weight_files: list[str] | None = None,
                                   **kwargs) -> dict[str, Any]:
         """Load with the prefetch policy, or with native I/O, instead of read-ahead.
 
@@ -942,6 +945,8 @@ class HfWeightLoader(BaseWeightLoader):
             session: read-ahead session to close, or None
             allow_prefetch: whether the load can prefetch. None allows it
                 unless a distributed load has no node communicator.
+            weight_files: SafeTensors files that every rank of the load
+                found, or None to list them again
             **kwargs: other arguments of `_load_weights_native`
 
         Returns:
@@ -992,6 +997,7 @@ class HfWeightLoader(BaseWeightLoader):
                 use_consolidated,
                 _local_communicator=fallback_communicator,
                 _allow_prefetch=allow_prefetch,
+                _weight_files=weight_files,
                 **kwargs)
 
         load_error = None
@@ -1008,8 +1014,8 @@ class HfWeightLoader(BaseWeightLoader):
                 # of the prefetch can strand peers in them. Let it escape
                 # instead of switching to cleanup or active consensus.
                 raise
-            # After the node collectives, every rank reaches the consensus
-            # below, so all ranks raise the same error.
+            # No node collective remains, so every rank reaches the consensus
+            # below, and all ranks raise the same error.
             load_error = error
             weights = None
         close_error = None
@@ -1184,20 +1190,24 @@ class HfWeightLoader(BaseWeightLoader):
                             if selection[1] is not None]
         if fallback_reasons:
             rank, reason = fallback_reasons[0]
-            return self._fallback_from_read_ahead(checkpoint_dir, mapping,
+            return self._fallback_from_read_ahead(checkpoint_dir,
+                                                  mapping,
                                                   use_consolidated,
                                                   f"rank {rank}: {reason}",
                                                   active_communicator,
                                                   node_communicator,
+                                                  weight_files=weight_files,
                                                   **kwargs), None
         # Prefetch only when every rank prefers it, so that a node that needs
         # its narrowed share keeps read-ahead.
         if all(selection[2] for selection in selections):
-            return self._fallback_from_read_ahead(checkpoint_dir, mapping,
+            return self._fallback_from_read_ahead(checkpoint_dir,
+                                                  mapping,
                                                   use_consolidated,
                                                   _AUTO_NFS_PREFETCH_REASON,
                                                   active_communicator,
                                                   node_communicator,
+                                                  weight_files=weight_files,
                                                   **kwargs), None
 
         self._last_checkpoint_io_status.selected = CheckpointIOPolicy.READ_AHEAD
@@ -1226,11 +1236,14 @@ class HfWeightLoader(BaseWeightLoader):
                                                    "rank-striped reader setup",
                                                    setup_error)
         if coordinated_setup_error is not None:
-            return self._fallback_from_read_ahead(checkpoint_dir, mapping,
+            return self._fallback_from_read_ahead(checkpoint_dir,
+                                                  mapping,
                                                   use_consolidated,
                                                   str(coordinated_setup_error),
                                                   active_communicator,
-                                                  node_communicator, session,
+                                                  node_communicator,
+                                                  session,
+                                                  weight_files=weight_files,
                                                   **kwargs), None
         assert session is not None and plan is not None
 
@@ -1270,25 +1283,10 @@ class HfWeightLoader(BaseWeightLoader):
         assert weights is not None
         return weights, session
 
-    def _load_weights_native(self,
-                             checkpoint_dir: str,
-                             mapping: Mapping,
-                             use_consolidated: bool = False,
-                             *,
-                             _local_communicator=None,
-                             _allow_prefetch: bool = False,
-                             key_prefixes: tuple[str, ...] | None = None,
-                             **kwargs) -> dict[str, Any]:
-        """Load weights with the native or the prefetch I/O policy.
-
-        With ``_allow_prefetch``, the SafeTensors files are read into the
-        page cache first when they fit in the available host memory. The
-        I/O status records the policy that read the checkpoint.
-        """
-        self._last_checkpoint_io_status.effective = CheckpointIOPolicy.NATIVE
-        lazy_safetensors = self._requires_lazy_safetensors(checkpoint_dir)
-        if lazy_safetensors and not _allow_prefetch:
-            return self._load_lazy_safetensors(checkpoint_dir, use_consolidated)
+    def _native_safetensors_files(
+            self, checkpoint_dir: str, use_consolidated: bool,
+            key_prefixes: tuple[str, ...] | None) -> list[str]:
+        """Return the SafeTensors files that a native or prefetch load reads."""
         weight_files = glob.glob(f"{checkpoint_dir}/*.safetensors")
         # Some model checkpoint directories contain not only the sharded safetensors, but one
         # consolidated tensor. In the presence of both, we favor the former unless specified explicitly, as there really is no need
@@ -1309,6 +1307,35 @@ class HfWeightLoader(BaseWeightLoader):
                 "Reading every checkpoint file because a SafeTensors header "
                 f"could not be read: {error}{cause}.",
                 key="hf_weight_loader_key_prefix_header")
+        return weight_files
+
+    def _load_weights_native(self,
+                             checkpoint_dir: str,
+                             mapping: Mapping,
+                             use_consolidated: bool = False,
+                             *,
+                             _local_communicator=None,
+                             _allow_prefetch: bool = False,
+                             _weight_files: list[str] | None = None,
+                             key_prefixes: tuple[str, ...] | None = None,
+                             **kwargs) -> dict[str, Any]:
+        """Load weights with the native or the prefetch I/O policy.
+
+        With ``_allow_prefetch``, the SafeTensors files are read into the
+        page cache first when they fit in the available host memory. The
+        I/O status records the policy that read the checkpoint. When
+        ``_weight_files`` is not None, it gives the SafeTensors files that
+        every rank found, and the load does not list them again.
+        """
+        self._last_checkpoint_io_status.effective = CheckpointIOPolicy.NATIVE
+        lazy_safetensors = self._requires_lazy_safetensors(checkpoint_dir)
+        if lazy_safetensors and not _allow_prefetch:
+            return self._load_lazy_safetensors(checkpoint_dir, use_consolidated)
+        if _weight_files is not None:
+            weight_files = list(_weight_files)
+        else:
+            weight_files = self._native_safetensors_files(
+                checkpoint_dir, use_consolidated, key_prefixes)
         if lazy_safetensors:
             # The lazy slices read only the bytes that the model asks for. Read
             # the files into the page cache first, as for the other checkpoints.
@@ -1330,6 +1357,9 @@ class HfWeightLoader(BaseWeightLoader):
                     weight_files, _local_communicator, _allow_prefetch),
                 local_communicator=_local_communicator)
 
+        # The bin and pth loads run no node collective, so a failure from here
+        # on cannot strand a peer in one.
+        self._prefetch_collectives_done = True
         weight_files = glob.glob(f"{checkpoint_dir}/*.bin")
         if not weight_files:
             weight_files = glob.glob(f"{checkpoint_dir}/*.pth")

@@ -1449,7 +1449,7 @@ def test_read_ahead_reads_only_the_node_ranks_stages_and_experts(
     assert [(p, o) for p, start, n in plan for o in range(start, start + n)] == read_offsets
 
 
-def _run_real_mpi_scenarios(checkpoint_dir: str) -> dict:
+def _run_real_mpi_scenarios(checkpoint_dir: str, bin_checkpoint_dir: str) -> dict:
     from tensorrt_llm._torch.models.checkpoints.hf import rank_striped_read_ahead, weight_loader
     from tensorrt_llm._utils import mpi_comm, set_thread_local_mpi_comm
 
@@ -1567,15 +1567,26 @@ def _run_real_mpi_scenarios(checkpoint_dir: str) -> dict:
     # auto on NFS: prefetch only when each rank prefers it ("dissent": the last
     # rank is not on NFS), and a rank-local error in the prefetch must not stop
     # the other rank in a collective of the prefetch. A rank-local error after
-    # the prefetch ("map_error") stops the load on every rank.
+    # the prefetch ("map_error") stops the load on every rank. The prefetch
+    # reads the files that the ranks agreed on, also when the listing of a rank
+    # changes after the agreement ("listing").
     original_is_nfs_file = weight_loader.is_nfs_file
     original_getsize = weight_loader.os.path.getsize
     original_prefetch_one_file = weight_loader.HfWeightLoader._prefetch_one_file
     original_map_files = weight_loader.HfWeightLoader._map_safetensors_files
+    original_fallback = weight_loader.HfWeightLoader._fallback_from_read_ahead
+    original_glob = weight_loader.glob.glob
     last_rank = rank == world_size - 1
     nfs_results = {}
     try:
-        for scenario in ("prefetch", "dissent", "size_error", "read_error", "map_error"):
+        for scenario in (
+            "prefetch",
+            "dissent",
+            "size_error",
+            "read_error",
+            "map_error",
+            "listing",
+        ):
             on_nfs = not (scenario == "dissent" and last_rank)
             weight_loader.is_nfs_file = lambda _path, on_nfs=on_nfs: on_nfs
             if scenario == "size_error" and last_rank:
@@ -1599,6 +1610,21 @@ def _run_real_mpi_scenarios(checkpoint_dir: str) -> dict:
                     raise OSError("rank-local map failure")
 
                 weight_loader.HfWeightLoader._map_safetensors_files = fail_map
+            if scenario == "listing" and last_rank:
+
+                def fallback_without_listing(*args, **kwargs):
+                    def glob_without_safetensors(pattern, *glob_args, **glob_kwargs):
+                        if pattern.endswith("*.safetensors"):
+                            return []
+                        return original_glob(pattern, *glob_args, **glob_kwargs)
+
+                    weight_loader.glob.glob = glob_without_safetensors
+                    try:
+                        return original_fallback(*args, **kwargs)
+                    finally:
+                        weight_loader.glob.glob = original_glob
+
+                weight_loader.HfWeightLoader._fallback_from_read_ahead = fallback_without_listing
             nfs_loader = HfWeightLoader(
                 checkpoint_io_policy="read_ahead", requested_checkpoint_io_policy="auto"
             )
@@ -1614,6 +1640,7 @@ def _run_real_mpi_scenarios(checkpoint_dir: str) -> dict:
                 weight_loader.os.path.getsize = original_getsize
                 weight_loader.HfWeightLoader._prefetch_one_file = original_prefetch_one_file
                 weight_loader.HfWeightLoader._map_safetensors_files = original_map_files
+                weight_loader.HfWeightLoader._fallback_from_read_ahead = original_fallback
             nfs_status = nfs_loader.last_checkpoint_io_status
             nfs_results[scenario] = {
                 "selected": str(nfs_status.selected),
@@ -1626,7 +1653,25 @@ def _run_real_mpi_scenarios(checkpoint_dir: str) -> dict:
     finally:
         weight_loader.is_nfs_file = original_is_nfs_file
 
+    # A checkpoint of bin files falls back with prefetch allowed, and its load
+    # runs no node collective: a rank-local error stops the load on every rank.
+    bin_loader = _rank_striped_loader()
+    if last_rank:
+
+        def fail_bin(_file):
+            raise OSError("rank-local bin failure")
+
+        bin_loader._load_bin_or_path_file = fail_bin
+    bin_error = None
+    try:
+        with bin_loader.open_weight_session(bin_checkpoint_dir, mapping=mapping):
+            pass
+    except RuntimeError as error:
+        bin_error = str(error)
+    communicator.Barrier()
+
     return {
+        "bin_error": bin_error,
         "nfs": nfs_results,
         "rank": rank,
         "success": success,
@@ -1657,10 +1702,17 @@ def test_real_mpi_success_and_rank_local_failures(tmp_path, mpi_pool_executor):
     save_file(
         {"lm_head.weight": torch.ones(6, 4)}, str(checkpoint_dir / "model-lm-head.safetensors")
     )
+    bin_checkpoint_dir = tmp_path / "bin_checkpoint"
+    bin_checkpoint_dir.mkdir()
+    torch.save(
+        {"model.norm.weight": expected["model.norm.weight"]},
+        str(bin_checkpoint_dir / "pytorch_model.bin"),
+    )
     results = list(
         mpi_pool_executor.map(
             _run_real_mpi_scenarios,
             [str(checkpoint_dir)] * mpi_pool_executor.num_workers,
+            [str(bin_checkpoint_dir)] * mpi_pool_executor.num_workers,
         )
     )
 
@@ -1710,6 +1762,12 @@ def test_real_mpi_success_and_rank_local_failures(tmp_path, mpi_pool_executor):
         )
         assert (nfs["map_error"]["effective"], nfs["map_error"]["sum"]) == ("none", None)
         assert nfs["map_error"]["error"] == map_error
+        # A listing that changes after the agreement does not change the files.
+        assert nfs["listing"] == nfs["prefetch"]
+        # A rank-local error in a load of bin files stops the load on both ranks.
+        assert result["bin_error"] == (
+            "Rank 1 failed during rank-striped fallback load: OSError: rank-local bin failure"
+        )
         # One rank that is not on NFS keeps every rank on read-ahead.
         assert (nfs["dissent"]["selected"], nfs["dissent"]["effective"]) == (
             "read_ahead",
