@@ -10,6 +10,7 @@ with four ranks per GB300 node in one NVLink domain. Launch this file as a Pytho
 with 24 MPI ranks for RSAR or eight for DKG/ObAR.
 """
 
+import os
 import pickle
 import sys
 import traceback
@@ -265,6 +266,28 @@ def test_dkg_obar_interleaved():
     _run_fabric(8)
 
 
+def _check_pdl_edges(launch, count):
+    """Only the first edge may be programmatic. DKG must publish before polling."""
+    from cuda.bindings import driver
+
+    marker = torch.zeros(1024, device="cuda")
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
+    with torch.cuda.graph(graph):
+        marker.add_(1)
+        launch()
+    raw = graph.raw_cuda_graph()
+    err, _, _, _, n = driver.cuGraphGetEdges(raw, 0)
+    assert err == driver.CUresult.CUDA_SUCCESS and n == count, (err, n)
+    err, src, dst, data, _ = driver.cuGraphGetEdges(raw, n)
+    assert err == driver.CUresult.CUDA_SUCCESS
+    targets = {int(node) for node in dst}
+    programmatic = int(driver.CUgraphDependencyType.CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC)
+    enabled = os.environ.get("TRTLLM_ENABLE_PDL") != "0"
+    for node, edge in zip(src, data, strict=True):
+        expected = programmatic if enabled and int(node) not in targets else 0
+        assert int(edge.type) == expected, (edge.type, expected)
+
+
 def _dkg_obar_interleaved():
     """Alternate DKG and the split TP8 boundary on the same MNNVL workspace, including replay."""
     from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_o_projection import (
@@ -283,6 +306,16 @@ def _dkg_obar_interleaved():
     weight = torch.randn(D, 1024, generator=gen, device="cuda").to(torch.float8_e4m3fn)
     scales = torch.randint(121, 127, (D, 32), generator=gen, device="cuda", dtype=torch.uint8)
     global_scale = torch.tensor([256.0], device="cuda")
+
+    router_x = torch.empty((6, D), dtype=torch.bfloat16, device="cuda")
+    router_w = torch.empty((384, D), dtype=torch.bfloat16, device="cuda")
+    _check_pdl_edges(lambda: torch.ops.trtllm.low_m_router_sm103(router_x, router_w), 1)
+    _check_pdl_edges(
+        lambda: hc_dkg_obar(
+            latent, weight, scales, res, post, comb, pre, norm, eps, global_scale, workspace
+        ),
+        2,
+    )
 
     # A contiguous offset view and a genuinely strided coefficient view.
     res = torch.cat((res.new_zeros(1), res.flatten()))[1:].view_as(res)
