@@ -371,12 +371,14 @@ The three resulting topologies:
 ```{note}
 The coordinator handles `load_balancing`, `kv_cache_aware`, and `conversation` placement across workers. Each worker handles `round_robin` locally.
 
-With an implicit coordinator, workers can also select a single static `load_balancing` generation server locally after the coordinator confirms the route.
-Discovery, token weighting, seat limits, output length prediction, and requests that exclude the server disable this optimization.
-Local placements skip `/select`, `/renew`, and `/finish` and do not appear in coordinator reservation counts.
+By default, every `load_balancing` placement goes through the coordinator.
+To skip generation reservations for context-first requests, set `TRTLLM_DISAGG_LOCAL_GENERATION=1` on the implicit fleet launcher.
+This requires the launcher's private Unix socket and one static, unweighted generation server.
+Discovery, seat limits, output length prediction, and requests that exclude the server keep delegated placement.
+TCP fleets, external coordinators, direct router calls, and generation-first requests also keep delegated placement.
 
-Set `disagg_coordinator_url` when the coordinator can restart or change destinations independently of the fleet.
-Workers then consult the external coordinator for each new `load_balancing` placement, even between server list updates.
+Local dispatch skips `/select`, `/renew`, and `/finish`, so these requests do not appear in coordinator reservation counts.
+A missing grant on refresh stops new local dispatches. Drain the old workers before retiring a generation server so that in-flight requests can finish.
 ```
 
 #### Generation admission by predicted output length

@@ -375,11 +375,11 @@ class CoordinatorServer:
             return self._response({"error": str(e)}, status_code=500)
         return self._response({})
 
-    async def cluster_info(self, static_generation_route: bool = False) -> Response:
+    async def cluster_info(self, local_generation: bool = False) -> Response:
         info = await self._coordinator.cluster_info()
         # Older frontend versions forward the entire response to public clients.
-        if not static_generation_route:
-            info.pop("static_generation_route", None)
+        if not local_generation:
+            info.pop("local_generation_owner_pid", None)
         return self._response(info)
 
     async def health(self) -> Response:

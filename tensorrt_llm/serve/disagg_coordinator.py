@@ -38,9 +38,11 @@ Two implementations for the coordinator/worker deployment:
 import asyncio
 import heapq
 import math
+import os
 import time
 from abc import ABC, abstractmethod
 from collections import OrderedDict
+from os import getppid
 from typing import Any, Dict, Optional, Sequence, Tuple
 
 import aiohttp
@@ -217,7 +219,9 @@ class DisaggCoordinatorService(DisaggCoordinator):
         health_check_interval_secs: int = 3,
         reservation_timeout_secs: Optional[float] = None,
         request_timeout_secs: Optional[float] = None,
+        allow_local_generation: bool = False,
     ):
+        self._allow_local_generation = allow_local_generation
         self._config = config
         self._client_factory = client_factory
         self._metadata_config = metadata_config
@@ -865,17 +869,15 @@ class DisaggCoordinatorService(DisaggCoordinator):
         # the owner knows whether discovery can change the pool.
         gen = self._gen_router
         if (
-            self._metadata_config is None
+            self._allow_local_generation
+            and self._metadata_config is None
             and self._config.disagg_cluster_config is None
-            and type(gen) is LoadBalancingRouter
-            and not gen.routing_key_is_cpu_bound
-            and len(gen.servers) == 1
+            and isinstance(gen, LoadBalancingRouter)
+            and gen.unweighted_singleton is not None
             and self._output_length_predictor is None
         ):
-            server = gen.servers[0]
-            info["static_generation_route"] = self._compact_route_info(
-                {"server_info": gen.server_infos().get(server, {})}
-            )
+            # The address is already in server_lists. Never cache transfer parameters.
+            info["local_generation_owner_pid"] = os.getpid()
         routing_key_configs = {}
         for role, router in (("context", self._ctx_router), ("generation", self._gen_router)):
             if isinstance(router, KvCacheAwareRouter):
@@ -1042,14 +1044,9 @@ class CoordinatorClient(DisaggCoordinator):
         # binds to the running event loop.
         self._remote_url_raw = remote_url
         self._remote_url = coordinator_base_url(remote_url)
-        # An external coordinator can change destinations between two polls.
-        # Only a fleet that starts with its coordinator can cache the destination.
-        self._allow_static_generation_route = (
-            config.num_workers > 1 and not config.disagg_coordinator_url
-        )
         self._cluster_info_url = f"{self._remote_url}/cluster_info"
-        if self._allow_static_generation_route:
-            self._cluster_info_url += "?static_generation_route=1"
+        self._local_owner_pid: Optional[int] = None
+        self._owner_socket: Optional[os.stat_result] = None
         self._request_timeout_s = request_timeout_s
         self._startup_timeout_s = startup_timeout_s
         self._request_auth_key = config.internal_request_auth_key
@@ -1083,6 +1080,23 @@ class CoordinatorClient(DisaggCoordinator):
         )
         self._ctx_router = self._maybe_delegate(ctx_router, "context")
         self._gen_router = self._maybe_delegate(gen_router, "generation")
+
+    def enable_local_generation(self) -> None:
+        """Called only by the implicit Unix fleet launcher, before startup."""
+        if self._remote_url_raw.startswith("unix:"):
+            self._local_owner_pid = getppid()
+            self._cluster_info_url = f"{self._remote_url}/cluster_info?local_generation=1"
+
+    def _owner_alive(self) -> bool:
+        # Recheck after prefill. A worker may outlive a killed launcher, and
+        # a stale socket file alone does not prove the parent is still alive.
+        if not self._is_ready or self._stopping or self._local_owner_pid != getppid():
+            return False
+        try:
+            current = os.stat(self._remote_url_raw.removeprefix("unix:"))
+        except OSError:
+            return False
+        return self._owner_socket is not None and os.path.samestat(self._owner_socket, current)
 
     def _maybe_delegate(self, local_router: Router, role: str) -> Router:
         # Routers that expose get_next_server_by_key delegate placement to the
@@ -1289,10 +1303,24 @@ class CoordinatorClient(DisaggCoordinator):
         self._is_ready = False
         self._sync_delegating_router_configs(info)
         await self._sync_router_server_lists(info)
-        if self._allow_static_generation_route and isinstance(
+        if self._local_owner_pid is not None and isinstance(
             self._gen_router, CoordinatorDelegatingRouter
         ):
-            self._gen_router.set_static_generation_route(info.get("static_generation_route"))
+            servers = info.get("server_lists", {}).get("generation", [])
+            server = None
+            if (
+                info.get("local_generation_owner_pid") == self._local_owner_pid
+                and len(servers) == 1
+            ):
+                if self._owner_socket is None:
+                    try:
+                        self._owner_socket = os.stat(self._remote_url_raw.removeprefix("unix:"))
+                    except OSError:
+                        # The listener disappeared while preparing the worker.
+                        pass
+                if self._owner_socket is not None:
+                    server = servers[0]
+            self._gen_router.set_local_generation(server, self._owner_alive)
         self._sync_render_fingerprints(info)
         self._is_ready = info.get("is_ready", False)
 

@@ -109,7 +109,13 @@ class _CoordinatorRun:
         monkeypatch.setenv(
             serve.DisaggWorkerEnvs.TLLM_DISAGG_COORDINATOR_PORT, str(self.coord_port)
         )
-        monkeypatch.setattr(disagg_coordinator, "DisaggCoordinatorService", _StubCoordinatorService)
+        self.allow_local_generation = None
+
+        def build_coordinator(*args, **kwargs):
+            self.allow_local_generation = kwargs["allow_local_generation"]
+            return _StubCoordinatorService(*args, **kwargs)
+
+        monkeypatch.setattr(disagg_coordinator, "DisaggCoordinatorService", build_coordinator)
         monkeypatch.setattr(serve, "_launch_disagg_fleet", self._launch_fleet)
         disagg_cfg = SimpleNamespace(
             hostname="127.0.0.1",
@@ -173,6 +179,7 @@ def test_coordinator_unix_socket_is_in_new_owner_only_directory(
     monkeypatch, short_temp_root, umask
 ):
     monkeypatch.delenv(serve.DisaggWorkerEnvs.TLLM_DISAGG_COORDINATOR_UDS, raising=False)
+    monkeypatch.delenv("TRTLLM_DISAGG_LOCAL_GENERATION", raising=False)
     run = _CoordinatorRun(monkeypatch)
     old_umask = os.umask(umask)
     try:
@@ -195,11 +202,13 @@ def test_coordinator_unix_socket_is_in_new_owner_only_directory(
     finally:
         os.umask(old_umask)
         run.stop()
+    assert run.allow_local_generation is False
     assert not os.path.exists(uds_dir)
 
 
 def test_coordinator_tcp_transport_creates_no_socket_directory(monkeypatch):
     monkeypatch.setenv(serve.DisaggWorkerEnvs.TLLM_DISAGG_COORDINATOR_UDS, "0")
+    monkeypatch.setenv("TRTLLM_DISAGG_LOCAL_GENERATION", "1")
     run = _CoordinatorRun(monkeypatch)
     name_prefix = f"trtllm_disagg_coord_{run.public_port}"
 
@@ -216,6 +225,7 @@ def test_coordinator_tcp_transport_creates_no_socket_directory(monkeypatch):
     try:
         run.wait_for(lambda: run.fleet_urls and _tcp_ready(run.coord_port))
         assert run.fleet_urls == [f"http://127.0.0.1:{run.coord_port}"]
+        assert run.allow_local_generation is False
         assert socket_entries() == before
     finally:
         run.stop()
