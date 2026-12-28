@@ -49,6 +49,8 @@ _ROUTING_METHODS: Dict[str, type | str] = {
     "RENORMALIZE_NAIVE": RenormalizeNaiveMoeRoutingMethod,
     "LLAMA4_RENORMALIZE": Llama4RenormalizeMoeRoutingMethod,
     "DEEPSEEK_V3": DeepSeekV3MoeRoutingMethod,
+    "ERGO": ".ergo:ErgoRoutingMethod",
+    "MISTRAL_5_FLASH": ".mapping:Mistral5FlashRoutingMethod",
     "DEEPSEEK_V4": DeepSeekV4MoeRoutingMethod,
     "MINIMAX_M2": MiniMaxM2MoeRoutingMethod,
     "MINIMAX_M3": MiniMaxM3MoeRoutingMethod,
@@ -142,13 +144,14 @@ class ModelSpec:
     router_fp32: bool = False
     # Muse routing's denominator epsilon before weights are cast to the output dtype.
     routing_renorm_eps: float | None = None
-    # Enables the Muse per-expert norm wrapper and its layout/capability restrictions.
+    # Enables the model-specific per-expert normalization before weighted combine.
     post_expert_norm_eps: float | None = None
     # SiTU constants (Kimi-K3: activation_situ_beta / activation_situ_linear_beta).
     # SiTU is gated, so ``activation_type`` stays SWIGLU and only the epilogue
     # changes; backends take it through their own parameters (see build.py).
     situ_beta: Optional[float] = None
     situ_linear_beta: Optional[float] = None
+    relu2_tanh_scale: float | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -157,6 +160,26 @@ class ModelSpec:
             and self.shared_expert_mode == "fused"
         ):
             raise ValueError("Output routed scaling cannot also scale fused shared experts.")
+        if self.routing_method == "MISTRAL_5_FLASH":
+            if not self.router_fp32 or (self.n_group or 1, self.topk_group or 1) != (1, 1):
+                raise ValueError("Mistral 5 Flash requires single-group FP32 routing.")
+            if self.n_shared_experts:
+                raise ValueError(
+                    f"MISTRAL_5_FLASH requires n_shared_experts=0, got {self.n_shared_experts!r}."
+                )
+            if self.routed_scale_after_combine:
+                raise ValueError(
+                    "MISTRAL_5_FLASH requires routed_scale_after_combine=False, "
+                    f"got {self.routed_scale_after_combine!r}."
+                )
+            if self.top_k <= 1:
+                raise ValueError(f"MISTRAL_5_FLASH requires top_k > 1, got {self.top_k!r}.")
+            if self.relu2_tanh_scale is None:
+                raise ValueError("Mistral 5 Flash requires tanh-clamped ReLU2.")
+        if self.relu2_tanh_scale is not None and (
+            self.activation_type != "RELU2" or not 0 < self.relu2_tanh_scale < float("inf")
+        ):
+            raise ValueError("relu2_tanh_scale requires RELU2 and a finite positive scale.")
         if self.routing_method == "MUSE_SPARK_OPEN":
             if self.routing_renorm_eps is None or not self.routing_renorm_eps > 0:
                 raise ValueError(
@@ -192,10 +215,17 @@ class ModelSpec:
                 raise ValueError(
                     f"MUSE_SPARK_OPEN requires swiglu_limit=inf, got {self.swiglu_limit!r}."
                 )
+        elif self.routing_method == "ERGO":
+            if self.post_expert_norm_eps is None or not self.post_expert_norm_eps > 0:
+                raise ValueError("ERGO requires a positive post_expert_norm_eps.")
+            if self.activation_type != "RELU2" or self.quant_algo != "NVFP4":
+                raise ValueError("The Ergo routed-expert benchmark requires RELU2 and NVFP4.")
+            if (self.n_group, self.topk_group) != (1, 1) or not self.router_fp32:
+                raise ValueError("ERGO requires single-group FP32 routing.")
         elif self.post_expert_norm_eps is not None:
             raise ValueError(
                 f"post_expert_norm_eps={self.post_expert_norm_eps!r} requires "
-                f"routing_method='MUSE_SPARK_OPEN', got {self.routing_method!r}."
+                f"MUSE_SPARK_OPEN or ERGO routing, got {self.routing_method!r}."
             )
         if self.routing_renorm_eps is not None and self.routing_method != "MUSE_SPARK_OPEN":
             raise ValueError(
@@ -205,7 +235,8 @@ class ModelSpec:
         if (
             self.routed_scaling_factor != 1.0
             and not self.routed_scale_after_combine
-            and self.routing_method not in ("DEEPSEEK_V3", "DEEPSEEK_V4", "MINIMAX_M3")
+            and self.routing_method
+            not in ("DEEPSEEK_V3", "DEEPSEEK_V4", "MINIMAX_M3", "ERGO", "MISTRAL_5_FLASH")
         ):
             raise ValueError(
                 f"routing_method={self.routing_method!r} does not apply "
@@ -254,7 +285,7 @@ class ModelSpec:
         if isinstance(cls, str):
             # Keep model imports lazy so other presets do not depend on this model module.
             module, name = cls.split(":")
-            cls = getattr(import_module(module), name)
+            cls = getattr(import_module(module, __package__), name)
             _ROUTING_METHODS[self.routing_method] = cls
         return cls
 
@@ -286,6 +317,9 @@ class ModelSpec:
 
     def to_dict(self) -> Dict[str, Any]:
         d = _to_jsonable_dict(self)
+        # The serialized spec seeds synthetic inputs. Preserve existing presets' seeds.
+        if self.relu2_tanh_scale is None:
+            d.pop("relu2_tanh_scale")
         d["routing_method_class"] = self.routing_method_cls.__name__
         return d
 
@@ -539,6 +573,16 @@ BUILT_IN_MODELS: Dict[str, ModelSpec] = {
         quant_algo=None,
         routing_method="RENORMALIZE",
     ),
+    # Shapes from Qwen/Qwen4-35B-A3B text_config. The benchmark excludes the gated shared expert.
+    "qwen4_35b_a3b": ModelSpec(
+        name="qwen4_35b_a3b",
+        num_experts=256,
+        top_k=8,
+        hidden_size=2048,
+        intermediate_size=512,
+        quant_algo=None,
+        routing_method="RENORMALIZE",
+    ),
     # Kimi-K3. SiTU is gated, so ``activation_type`` stays SWIGLU (same fc1
     # geometry). ``build._situ_kwargs`` switches the epilogue for the backends
     # that implement it (TRTLLM / MEGAMOE_DEEPGEMM on W4A8_MXFP4_MXFP8,
@@ -646,6 +690,22 @@ BUILT_IN_MODELS: Dict[str, ModelSpec] = {
         routing_renorm_eps=1e-15,
         post_expert_norm_eps=1e-8,
     ),
+    # Amazon-FMR/Ergo: synthetic NVFP4 routed experts at the checkpoint dimensions.
+    "ergo": ModelSpec(
+        name="ergo",
+        num_experts=256,
+        top_k=8,
+        hidden_size=8192,
+        intermediate_size=4096,
+        quant_algo="NVFP4",
+        routing_method="ERGO",
+        n_group=1,
+        topk_group=1,
+        router_fp32=True,
+        activation_type="RELU2",
+        routed_scaling_factor=2.8284271247461903,
+        post_expert_norm_eps=1e-12,
+    ),
     # mistralai/Mistral-Large-4-1T-A52B: routed-expert shape in text_config.
     "mistral_large_4": ModelSpec(
         name="mistral_large_4",
@@ -659,6 +719,22 @@ BUILT_IN_MODELS: Dict[str, ModelSpec] = {
         # Unused by RENORMALIZE; retained to keep the preset's serialized input seed stable.
         n_group=1,
         topk_group=1,
+    ),
+    # mistralai/NemoChonk-Flash-422B-A24B-Preview params.json: routed latent experts only.
+    "mistral_5_flash": ModelSpec(
+        name="mistral_5_flash",
+        num_experts=512,
+        top_k=10,
+        hidden_size=1536,
+        intermediate_size=7168,
+        quant_algo="NVFP4",
+        routing_method="MISTRAL_5_FLASH",
+        n_group=1,
+        topk_group=1,
+        router_fp32=True,
+        routed_scaling_factor=3.16,
+        activation_type="RELU2",
+        relu2_tanh_scale=16.0,
     ),
     # reflection/Beam-1.0-501B-A23B: n_group / topk_group / routed_scaling_factor.
     "reflection_beam": ModelSpec(

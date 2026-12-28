@@ -71,6 +71,7 @@ static void dispatchCopy(std::vector<CopyTask> const& tasks, size_t numBytes, CU
 
 CopyEngine::CopyEngine(StagingBufferManager* pageStagingManager)
     : mPageStagingManager(pageStagingManager)
+    , mDriver(common::CUDADriverWrapper::getInstance())
 {
 }
 

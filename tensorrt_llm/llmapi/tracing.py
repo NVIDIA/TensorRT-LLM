@@ -1,4 +1,4 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+# Copyright (c) 2025-2026, NVIDIA CORPORATION.  All rights reserved.
 
 __all__ = [
     'SpanAttributes', 'SpanKind', 'contains_trace_headers',
@@ -12,7 +12,7 @@ import functools
 import os
 import typing
 from collections.abc import Mapping
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from strenum import StrEnum
 
@@ -49,11 +49,13 @@ except ImportError:
     class BaseSpanAttributes:  # type: ignore
         pass
 
-    class SpanKind:  # type: ignore
-        pass
+    if not TYPE_CHECKING:
 
-    class Tracer:  # type: ignore
-        pass
+        class SpanKind:  # type: ignore
+            pass
+
+        class Tracer:  # type: ignore
+            pass
 
 
 def is_otel_available() -> bool:

@@ -58,7 +58,9 @@ def test_hf_config_lookup_names_the_native_format_only_for_mistral_large_4(
         config_loader, "is_mistral_large4_checkpoint", lambda path: is_mistral_large_4
     )
     args = SimpleNamespace(model="m", trust_remote_code=False, checkpoint_format=checkpoint_format)
-    llm_module.BaseLLM._try_load_hf_model_config(SimpleNamespace(args=args))
+    llm_module.BaseLLM._try_load_hf_model_config(
+        SimpleNamespace(args=args, _hf_model_dir=None, _is_remote_engine_frontend=False)
+    )
     expected = {"trust_remote_code": False}
     if is_mistral_large_4 and checkpoint_format in ("mistral", "mistral_large_3"):
         expected["checkpoint_format"] = checkpoint_format

@@ -375,6 +375,117 @@ def _init_specdec_with_mocked_base(model_config, **kwargs):
     return captured_kwargs
 
 
+@pytest.mark.cpu_only
+def test_specdec_one_engine_hands_prompt_embeds_ids_to_the_drafter() -> None:
+    # A pass that takes prompt embeddings runs the target on inputs_embeds and
+    # the drafter on the scheduled ids; the target body never sees those ids.
+    # The text-only Qwen3.5 class (the VL wrapper hands ids as orig_input_ids).
+    from tensorrt_llm._torch.models.modeling_qwen3_5 import Qwen3_5ForCausalLM
+
+    model = Qwen3_5ForCausalLM.__new__(Qwen3_5ForCausalLM)
+    nn.Module.__init__(model)
+    drafted = {}
+    model.spec_worker = lambda **kwargs: drafted.update(kwargs)
+    ids = torch.tensor([5, 0, 0, 7])
+    extra = model.prompt_embeds_model_inputs(ids, torch.tensor([1, 2]))
+    assert extra == {"draft_input_ids": ids}
+    model.spec_decode_fast_paths = False
+    model.layer_idx = -1
+    model.draft_model = None
+    body_kwargs = {}
+    hidden = torch.zeros(4, 2)
+    model.model = lambda **kwargs: body_kwargs.update(kwargs) or hidden
+    model._verify_logits = lambda *args: (torch.zeros(4, 3), False)
+    model.forward(
+        SimpleNamespace(num_contexts=1, padded_num_tokens=None),
+        input_ids=None,
+        inputs_embeds=torch.zeros(4, 2),
+        **extra,
+    )
+    assert "draft_input_ids" not in body_kwargs
+    assert drafted["input_ids"] is ids
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("fused", [False, True], ids=["unfused", "fused_input"])
+@pytest.mark.parametrize("tp_size", [1, 3])
+def test_mtp_step0_prompt_embeds_rows_match_embedded_ids(
+    monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype, fused: bool, tp_size: int
+) -> None:
+    # Float32 rows at placeholder ids give the fc input of ids whose embeddings
+    # are those rows. This holds on the fused fc-input kernel and the unfused
+    # path, on every rank's column chunk. TP 3 gives one all-embedding, one
+    # split and one all-hidden chunk.
+    from tensorrt_llm._torch.models.modeling_qwen3_next import (
+        Qwen3NextFullAttentionDecoderLayer,
+        Qwen3NextMTP,
+    )
+    from tensorrt_llm._torch.utils import EventType
+
+    if not torch.cuda.is_available():
+        pytest.skip("the fused fc-input kernel runs on the GPU")
+    monkeypatch.setattr(
+        Qwen3NextFullAttentionDecoderLayer,
+        "forward",
+        lambda self, **kwargs: (kwargs["hidden_states"], None),
+    )
+    torch.manual_seed(0)
+    num_tokens, hidden_size, vocab_size, device = 8, 96, 16, torch.device("cuda")
+    dst = torch.tensor([1, 4, 7], device=device)
+    rows = torch.randn(len(dst), hidden_size, device=device)
+    table = torch.randn(vocab_size + len(dst), hidden_size, device=device).to(dtype)
+    # The reference reads each row through an id of its own.
+    table[vocab_size:] = rows.to(dtype)
+    ids = torch.randint(0, vocab_size, (num_tokens,), device=device)
+    reference_ids = ids.clone()
+    reference_ids[dst] = torch.arange(vocab_size, vocab_size + len(dst), device=device)
+    ids[dst] = 0
+    embed_tokens = nn.Embedding(len(table), hidden_size, device=device, dtype=dtype)
+    embed_tokens.weight.copy_(table)
+    hidden_states = torch.randn(num_tokens, hidden_size, device=device, dtype=dtype)
+
+    def norm() -> RMSNorm:
+        module = RMSNorm(
+            hidden_size=hidden_size, eps=1e-6, dtype=dtype, device=device, use_gemma=True
+        )
+        module.weight.normal_()
+        return module
+
+    pre_fc_norm_embedding, pre_fc_norm_hidden = norm(), norm()
+    for tp_rank in range(tp_size):
+        model = Qwen3NextMTP.__new__(Qwen3NextMTP)
+        nn.Module.__init__(model)
+        model.pre_fc_norm_embedding = pre_fc_norm_embedding
+        model.pre_fc_norm_hidden = pre_fc_norm_hidden
+        model.fc = nn.Identity()
+        model.shared_head = nn.Module()
+        model.shared_head.norm = lambda hidden_states, residual: (hidden_states, None)
+        model.event_dict = {EventType.Main: None, EventType.MoeShared: None}
+        model.aux_stream = None
+        model.model_config = SimpleNamespace(
+            mapping=SimpleNamespace(tp_size=tp_size, tp_rank=tp_rank, enable_attention_dp=False)
+        )
+        model.decode_kernels = fused
+        model._fc_zero_residual = None
+
+        def step(input_ids: torch.Tensor, draft_rows: tuple | None) -> torch.Tensor:
+            return model(
+                input_ids=input_ids,
+                position_ids=torch.arange(num_tokens, device=device),
+                hidden_states=hidden_states,
+                embed_tokens=embed_tokens,
+                attn_metadata=SimpleNamespace(all_rank_num_tokens=None),
+                spec_metadata=SimpleNamespace(maybe_capture_hidden_states=lambda *args: None),
+                prompt_embeds_rows=draft_rows,
+            )
+
+        expected = step(reference_ids, None)
+        actual = step(ids, (dst, rows))
+        assert actual.dtype == dtype
+        torch.testing.assert_close(actual, expected)
+
+
 def test_specdec_one_engine_reads_from_pretrained_config() -> None:
     """Default path: hidden_size/vocab_size come from pretrained_config."""
     hidden_size = 4096
@@ -795,14 +906,30 @@ def test_replacement_owns_quantized_mtp_head_across_architectures(
 
 
 @pytest.mark.cpu_only
-def test_mtp_drafter_builds_the_target_models_own_layer():
-    """A target model that names ``mtp_layer_cls`` gets that layer, whatever its model type."""
+@pytest.mark.parametrize(
+    "takes_rows, mode, reads_rows",
+    [
+        (True, SpeculativeDecodingMode.MTP_EAGLE_ONE_MODEL, True),
+        (False, SpeculativeDecodingMode.MTP_EAGLE_ONE_MODEL, False),
+        # None: the layer has no takes_prompt_embeds_rows attribute at all.
+        (None, SpeculativeDecodingMode.MTP_EAGLE_ONE_MODEL, False),
+        (True, SpeculativeDecodingMode.MTP, False),
+    ],
+)
+def test_mtp_drafter_builds_the_target_models_own_layer(
+    takes_rows: bool | None, mode: SpeculativeDecodingMode, reads_rows: bool
+) -> None:
+    """A target model that names ``mtp_layer_cls`` gets that layer, whatever its model type.
+    Only the MTP-Eagle drafter reads prompt-embedding rows, when its layer declares it takes them."""
     built = []
 
     class OwnedMTPLayer(nn.Module):
         def __init__(self, model_config, layer_idx, aux_stream_dict):
             super().__init__()
             built.append(layer_idx)
+
+    if takes_rows is not None:
+        OwnedMTPLayer.takes_prompt_embeds_rows = takes_rows
 
     config = ModelConfig(
         pretrained_config=SimpleNamespace(
@@ -816,7 +943,7 @@ def test_mtp_drafter_builds_the_target_models_own_layer():
         spec_config=SimpleNamespace(
             uses_replacement_heads=False,
             max_draft_len=3,
-            spec_dec_mode=SpeculativeDecodingMode.MTP_EAGLE_ONE_MODEL,
+            spec_dec_mode=mode,
         ),
     )
     with torch.device("cpu"):
@@ -828,6 +955,7 @@ def test_mtp_drafter_builds_the_target_models_own_layer():
     assert [type(layer) for layer in draft.mtp_layers] == [OwnedMTPLayer]
     assert built == [2]
     assert draft.lm_head is target_head
+    assert draft.takes_prompt_embeds_rows is reads_rows
 
 
 @pytest.mark.parametrize("requested_backend", ["TRTLLM", "AUTO"])

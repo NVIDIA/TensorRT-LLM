@@ -6,6 +6,8 @@ import pytest
 
 from tensorrt_llm._torch.attention.backends.fp4_mla import fp4_mla_twostream as ts
 
+pytestmark = pytest.mark.cpu_only
+
 SM_COUNT = 212  # 106 TPCs: 46 four-CTA clusters + 14 two-CTA pairs
 ROWS_Q4 = 128 * 4
 

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+from tensorrt_llm._torch.attention.backends.sparse.csa2.decoder_replay import get_csa2_metadata_v2
 from tensorrt_llm._torch.distributed import Distributed
 from tensorrt_llm._torch.models.modeling_multimodal_utils import filter_mm_token_from_input_ids
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
@@ -25,6 +26,22 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.sampler.sampler import SampleStateTensors
 
 
+def get_adp_token_counts(attn_metadata: AttentionMetadata) -> list[int]:
+    """This rank's token counts of the attention-DP count exchange."""
+    request_state = get_csa2_metadata_v2(attn_metadata)
+    if request_state is not None:
+        return request_state.get_replay_adp_token_counts()
+    return attn_metadata.get_adp_token_counts()
+
+
+def set_adp_token_counts(attn_metadata: AttentionMetadata, counts: list[list[int]]) -> list[int]:
+    """Save the exchanged counts of every rank and return the input-stage counts."""
+    request_state = get_csa2_metadata_v2(attn_metadata)
+    if request_state is not None:
+        return request_state.set_replay_adp_token_counts(counts)
+    return attn_metadata.set_adp_token_counts(counts)
+
+
 def get_all_rank_num_tokens(
     attn_metadata: AttentionMetadata,
     *,
@@ -32,9 +49,30 @@ def get_all_rank_num_tokens(
     mapping: Mapping,
     dist: Distributed | None,
 ) -> list[int] | None:
+    return get_all_rank_num_tokens_and_contexts(
+        attn_metadata,
+        None,
+        enable_attention_dp=enable_attention_dp,
+        mapping=mapping,
+        dist=dist,
+    )[0]
+
+
+def get_all_rank_num_tokens_and_contexts(
+    attn_metadata: AttentionMetadata,
+    num_contexts: int | None,
+    *,
+    enable_attention_dp: bool,
+    mapping: Mapping,
+    dist: Distributed | None,
+) -> tuple[list[int] | None, list[int] | None]:
+    """:func:`get_all_rank_num_tokens`, and with ``num_contexts`` (this rank's context requests)
+    every rank's context requests, one more column of the same exchange; under attention TP the
+    ranks run one batch, so this rank's count is every rank's."""
+    extra = [] if num_contexts is None else [int(num_contexts)]
     if enable_attention_dp:
         assert dist is not None, "attention DP requires a distributed communicator"
-        counts = attn_metadata.get_adp_token_counts()
+        counts = get_adp_token_counts(attn_metadata)
         if mapping.has_cp_helix():
             # With CP, attention uses reduce-scatter to divide tokens
             # among CP ranks. Report the post-RS token count.
@@ -42,11 +80,13 @@ def get_all_rank_num_tokens(
             # mapping where tp_size = original tp * cp) can index
             # with its tp_rank.
             counts = [math.ceil(count / mapping.cp_size) for count in counts]
-            gathered = dist.tp_cp_allgather_int64(counts)
+            gathered = dist.tp_cp_allgather_int64(counts + extra)
         else:
-            gathered = dist.tp_allgather_int64(counts)
-        return attn_metadata.set_adp_token_counts(gathered.T.tolist())
-    return None
+            gathered = dist.tp_allgather_int64(counts + extra)
+        columns = gathered.T.tolist()
+        contexts = columns.pop() if extra else None
+        return set_adp_token_counts(attn_metadata, columns), contexts
+    return None, extra or None
 
 
 def get_all_rank_ctx_requests(
@@ -285,16 +325,3 @@ def make_scheduled_inputs(
         enable_spec_decode=enable_spec_decode,
         runtime_draft_len=runtime_draft_len,
     )
-
-
-def resolve_mrope_position_deltas_cache(model: torch.nn.Module | None) -> torch.Tensor | None:
-    """The MRoPE delta cache held by ``model`` or by its draft model.
-
-    ``None`` for every model that does not keep one, which is also how
-    ``should_enable_overlap_headroom`` learns that the seat pool may be widened:
-    the cache is sized from ``max_num_tokens`` rather than from the seat pool.
-    """
-    cache = getattr(model, "mrope_position_deltas_cache", None)
-    if cache is None:
-        cache = getattr(getattr(model, "draft_model", None), "mrope_position_deltas_cache", None)
-    return cache

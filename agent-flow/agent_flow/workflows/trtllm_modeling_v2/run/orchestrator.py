@@ -11,8 +11,7 @@ Each task's worker runs in a thread of its own, every check on one bounded
 pool, and the planner's turn in a thread beside them, one turn at a time.
 Only the loop's own thread changes the graph or writes it: a planner's
 revision is applied when its turn returns, against the graph as it is by
-then. Work whose shape no planner turn decides (the survey's kernel tasks)
-the loop adds itself.
+then. The planner chooses the tasks and their dependencies.
 
 The workflow's services arrive as callables (:class:`Services`), so the loop
 runs under fakes on CPU exactly as it runs under the workflow.
@@ -21,7 +20,6 @@ runs under fakes on CPU exactly as it runs under the workflow.
 from __future__ import annotations
 
 import contextlib
-import copy
 import errno
 import json
 import re
@@ -30,12 +28,11 @@ import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from ..agents import decisions as decision_table
-from ..agents.slots import AgentGate, Priority, run_at, turn_priority
 from ..infra.files import write_text_atomic
-from ..operators import coverage as vocab_mod
 from . import graph as graph_mod
 from . import inbox as inbox_mod
 from .records import metrics as metrics_mod
@@ -127,9 +124,6 @@ class Event:
     #: It wakes no turn of its own: a success the graph already answered
     #: (:meth:`GraphOrchestrator._answered_ahead`). The next turn reads it.
     quiet: bool = False
-    #: The tasks the orchestrator added that it reports: a revision written from
-    #: a graph that holds them all answers it (:meth:`GraphOrchestrator._drop_answered`).
-    added: tuple[str, ...] = ()
 
 
 @dataclass
@@ -167,9 +161,6 @@ class Services:
     #: ``correct``: name the bring-up's commit the first time its checks hold. ``None``:
     #: no bring-up is named.
     bringup: Callable[[str, contract_mod.Evaluation], Any] | None = None
-    #: The same, for each cell (a unit or variant at one member) whose checks all hold:
-    #: record where. ``None``: no cell is recorded.
-    cells: Callable[[str, contract_mod.Evaluation], Any] | None = None
     #: The delivery checks on disk (the CI accuracy test, the test list entry, the
     #: accuracy reference, the target's files and commits), as cheap as reading files:
     #: what fails, one line each; empty when all pass. ``None``: none are checked here.
@@ -177,12 +168,16 @@ class Services:
     #: What the stage has for the planner outside any task since last asked (the
     #: operator's messages): each an event of the next turn.
     stage_notes: Callable[[], list[str]] | None = None
+    #: Check pending dispatches after the orchestrator reconciles concurrent status changes.
+    validate_plan: Callable[[graph_mod.Graph], list[str]] | None = None
     #: What a gate result read of the tree, as the contract records it
     #: (:attr:`~.contract.Verdict.reads`, ``reads_marker``).
     narrow: Callable[[Any], tuple[str, str]] | None = None
     #: Whether a verdict recorded on another state of the target holds on it as it
     #: is now: what it read of the tree is unchanged.
     holds: Callable[[contract_mod.Verdict], bool] | None = None
+    #: Content digest of the extra-check files judging a check at a commit (None = current tree).
+    judge_digest: Callable[[contract_mod.Check, str | None], str] | None = None
 
 
 #: What a ``check`` task ends with once its checks are in; no worker writes it.
@@ -262,13 +257,12 @@ class GraphOrchestrator:
         allowed_paths: Iterable[str] = (),
         max_gpus: int | None = None,
         after_core: tuple[Iterable[str], Iterable[str]] = ((), ()),
-        own_paths: Iterable[str] = (),
-        repo_root: str | Path = "",
     ) -> None:
         self.s = services
         self.contract = contract
-        #: The full benchmarks, which run again at milestones only (:meth:`_settle`).
-        self._accuracy_keys = {c.key for c in contract.checks if c.gate.startswith("accuracy[")}
+        #: The checks that score the engine (a benchmark), which run again at milestones
+        #: only (:meth:`_settle`).
+        self._accuracy_keys = {c.key for c in contract.checks if c.scores}
         #: State writes a full filesystem refused, by what they write: each is tried
         #: again as the loop goes round, and nothing new starts until all have landed.
         self._unwritten: dict[str, Callable[[], None]] = {}
@@ -315,12 +309,9 @@ class GraphOrchestrator:
         #: One lock per check key: the same check never runs twice at once.
         self._check_locks: dict[str, threading.RLock] = {}
         self._check_locks_guard = threading.Lock()
-        #: The checkout a kernel task's files are named from: a multi-rank entry's op matrix.
-        self.repo_root = str(repo_root)
         self.validation = {
             "allowed_paths": tuple(allowed_paths),
             "max_gpus": max_gpus,
-            "own_paths": tuple(own_paths),
             "known_checks": [c.key for c in contract.checks],
         }
         #: Events the planner has not read yet. On disk, so a process that dies
@@ -365,9 +356,8 @@ class GraphOrchestrator:
         #: at once. What a dead process left unread is read first.
         self._urgent = bool(self.events) or self.unread_reports
         self.revisions_since_progress = 0
-        #: The planner's turn in flight, and the tasks the orchestrator added while it ran.
+        #: The single planner turn in flight.
         self._planner: Future | None = None
-        self._added_in_turn: set[str] = set()
         #: The turn in flight: how many of the events it was given, which attempt
         #: it is, and whether a worker reported while it ran.
         self._turn_events = 0
@@ -399,9 +389,6 @@ class GraphOrchestrator:
         #: Tasks whose commits were integrated on the target, and the attempt that did:
         #: a soft dependency is met then, without waiting for its checks.
         self._integrated: dict[str, int] = {}
-        #: The work that wants an agent now (ready or running required tasks), as the
-        #: loop last counted it.
-        self._foreground_demand = 0
         #: When each ready task was first seen ready, for the order they start in.
         self._ready_since: dict[str, float] = {}
         #: The loop's own checks in flight: what the planner is told if one fails, and the checks.
@@ -475,7 +462,6 @@ class GraphOrchestrator:
         outcome: _Outcome | None = None,
         report: bool = False,
         quiet: bool = False,
-        added: Sequence[str] = (),
     ) -> None:
         """An event for the planner's next turn; an urgent one wakes it at once.
 
@@ -484,12 +470,9 @@ class GraphOrchestrator:
         ``report`` marks a worker's report, which keeps the run from being
         delivered until the planner reads it (:attr:`unread_reports`). A
         ``quiet`` one wakes no turn: it waits for the next turn something else
-        wakes. ``added`` are the tasks the orchestrator added that the event
-        reports, for a revision that already holds them (:meth:`_drop_answered`).
-        An event with neither ``outcome`` nor ``added`` is answered only by a
-        turn that reads it.
+        wakes. Other reports are answered only by a turn that reads them.
         """
-        self.events.append(Event(event, urgent, outcome, report, quiet, tuple(added)))
+        self.events.append(Event(event, urgent, outcome, report, quiet))
         if report:
             self.unread_reports = self._reports_in_turn = True
         if self._first_event_at is None and not quiet:
@@ -501,13 +484,13 @@ class GraphOrchestrator:
         return next((c for c in self.contract.checks if c.key == key), None)
 
     def _delivery_keys(self) -> set[str]:
-        return {c.key for c in self.contract.by_tier(contract_mod.TIER_DELIVERY)}
+        return {c.key for c in self.contract.by_stage(contract_mod.STAGE_DELIVERY)}
 
     def _check_lock(self, key: str) -> threading.RLock:
         with self._check_locks_guard:
             return self._check_locks.setdefault(key, threading.RLock())
 
-    def _run_check(self, check: contract_mod.Check) -> bool:
+    def _run_check(self, check: contract_mod.Check, answer_run: Future | None = None) -> bool:
         """One check, in a pool thread, recorded under the target as it was when it started.
 
         A check that already passed on this very target does not run again;
@@ -518,9 +501,15 @@ class GraphOrchestrator:
         task that claims it and has just landed, or the final tree. A check that
         needs another's verdict first (:attr:`Check.after`: a relative
         variant's benchmark, judged against its unit's) has it on this target
-        before it starts, the other run here if it has none.
+        before it starts, the other run here if it has none. A check another
+        answers (:attr:`Check.answered_by`) takes that one's pass on this
+        target, waiting for a run of it in flight, and runs itself only
+        without one.
         """
         try:
+            if answer_run is not None:
+                # An unsuccessful or inconclusive answer still lets this check run.
+                wait([answer_run])
             first = self._check_by_key(check.after) if check.after else None
             if first is not None:
                 with self._check_lock(first.key):
@@ -529,8 +518,9 @@ class GraphOrchestrator:
                         had = contract_mod.verdict_on(self.status, first.key, marker, self.s.holds)
                     if had is None:
                         self._run_check(first)
+            answer = self._check_by_key(check.answered_by) if check.answered_by else None
             with self._check_lock(check.key):
-                return self._run_check_once(check)
+                return self._run_check_once(check, answer)
         except Exception:
             # No verdict (its session was lost): whoever asked, the check is owed
             # still, whatever an earlier pass of it says.
@@ -545,37 +535,103 @@ class GraphOrchestrator:
                 self._owed.add(key)
                 self._claims[key] = self._claims.get(key, 0) + 1
 
-    def _run_check_once(self, check: contract_mod.Check) -> bool:
+    def _judge(self, check: contract_mod.Check, commit: str | None = None) -> str:
+        return self.s.judge_digest(check, commit) if self.s.judge_digest is not None else ""
+
+    def _run_check_once(
+        self, check: contract_mod.Check, answer: contract_mod.Check | None = None
+    ) -> bool:
         # The claims are read before the target: one that lands after this read is not
         # answered by a pass on the state read next, nor by the run that follows.
         with self._status_lock:
             claims = self._claims.get(check.key, 0)
         marker = self.s.marker()
+        judge_fn = (lambda c: self._judge(c)) if self.s.judge_digest is not None else None
         with self._status_lock:
             here = bool(marker) and contract_mod.passed_here(
-                self.contract, self.status, check, marker, self.s.holds
+                self.contract, self.status, check, marker, self.s.holds, judge_fn
             )
             if here and self._claims.get(check.key, 0) == claims:
                 self._owed.discard(check.key)
         if here:
             return True
+        if answer is not None:
+            with self._check_lock(answer.key):
+                marker = self.s.marker()
+                if self._answered(check, answer, marker, claims):
+                    return True
         result = self.s.check(check)
         reads = self.s.narrow(result) if self.s.narrow is not None else ("", "")
+        commit = getattr(result, "requested_commit", "") or None
+        judge = self._judge(check, commit) if check.extra_checks else ""
         with self._status_lock:
-            self.status.record(check.unit, result, marker=marker, inputs=check.inputs, reads=reads)
+            verdict = self.status.record(
+                check.unit,
+                result,
+                marker=marker,
+                inputs=check.inputs,
+                reads=reads,
+                judge_digest=judge,
+            )
             if self._claims.get(check.key, 0) == claims:
                 self._owed.discard(check.key)
-        return bool(result.passed)
+        return verdict.passed and verdict.has_scores(check)
+
+    def _answered(
+        self, check: contract_mod.Check, answer: contract_mod.Check, marker: str, claims: int
+    ) -> bool:
+        """Record ``answer``'s pass on the target at ``marker`` as ``check``'s, if it has one.
+
+        The verdict is ``answer``'s, under its name: the same state of the target,
+        the same files read, the same score.
+        """
+        cur_judge = self._judge(check) if check.extra_checks else ""
+        with self._status_lock:
+            verdict = contract_mod.verdict_on(self.status, answer.key, marker, self.s.holds)
+            if (
+                not marker
+                or verdict is None
+                or not verdict.passed
+                or not verdict.has_scores(answer)
+                or not verdict.matches_inputs(answer)
+                or (cur_judge and verdict.judge_digest != cur_judge)
+            ):
+                return False
+            said = SimpleNamespace(
+                name=check.gate,
+                member=check.member,
+                passed=True,
+                detail=f"answered by {answer.key}'s pass on this tree: {verdict.detail}",
+                tree_state=verdict.tree_state,
+                marker=verdict.marker,
+                imported=list(verdict.imported),
+                measured=verdict.measured if check.scores else None,
+                benchmark_scores=verdict.benchmark_scores if check.scores else {},
+            )
+            reads = (verdict.reads, verdict.reads_marker)
+            self.status.record(
+                check.unit,
+                said,
+                marker=marker,
+                inputs=check.inputs,
+                reads=reads,
+                judge_digest=verdict.judge_digest,
+            )
+            if self._claims.get(check.key, 0) == claims:
+                self._owed.discard(check.key)
+        self.s.log(f"[check] {check.key}: answered by {answer.key}'s pass on this tree")
+        return True
 
     def _submit_checks(
         self, pool: ThreadPoolExecutor, keys: Iterable[str]
     ) -> list[tuple[str, Future]]:
-        submitted = []
-        for key in keys:
-            check = self._check_by_key(key)
-            if check is not None:
-                submitted.append((key, pool.submit(self._run_check, check)))
-        return submitted
+        checks = [check for key in keys if (check := self._check_by_key(key)) is not None]
+        futures: dict[str, Future] = {}
+        # An answering check has no answer of its own. Queue it before its dependents,
+        # so even a single-worker pool can finish it before they wait on its future.
+        for check in sorted(checks, key=lambda check: bool(check.answered_by)):
+            futures[check.key] = pool.submit(self._run_check, check, futures.get(check.answered_by))
+        return [(check.key, futures[check.key]) for check in checks]
 
     def _run_checks(self, keys: Iterable[str]) -> list[str]:
         """Run the named checks at once, record their verdicts, and return the keys that failed.
@@ -595,13 +651,12 @@ class GraphOrchestrator:
     def _run_task(self, task: graph_mod.Task) -> tuple[str, list[str]]:
         """A task's worker, then, in the same thread, the checks it claims.
 
-        The delivery-tier checks it claims wait for the delivery tier. They are
+        The delivery-stage checks it claims wait for their stage. They are
         owed from here on: an earlier pass of one does not answer for the tree
         this task left.
         """
         try:
-            with turn_priority(self._priority_of(task)):
-                decision = self.s.work(task)
+            decision = self.s.work(task)
         except Exception as exc:  # a turn that raised is a failed task, not a crashed run
             return f"raised {type(exc).__name__}: {exc}", []
         if decision.partition("\n")[0] not in FINISHED:
@@ -618,27 +673,6 @@ class GraphOrchestrator:
             return decision, exc.failed
         finally:
             self._agentless.discard(task.id)
-
-    def _priority_of(self, task: graph_mod.Task) -> Priority:
-        """The priority ``task``'s turns take agent slots at (``slots.Priority``).
-
-        A required task on the longest open critical path is critical; other
-        required tasks are required, and a ``nice_to_have`` one is side work.
-        """
-        if task.priority != "required":
-            return Priority.SIDE
-        path = graph_mod.critical_path_minutes(self.graph)
-        open_paths = [
-            path.get(t.id, 0)
-            for t in self.graph.tasks
-            if t.status in ("pending", "running") and t.priority == "required"
-        ]
-        longest = max(open_paths, default=0)
-        return Priority.CRITICAL if path.get(task.id, 0) >= longest else Priority.REQUIRED
-
-    def idle_agent_slots(self) -> int:
-        """Agent slots the open required work leaves idle: what a side turn may use."""
-        return max(0, AgentGate(self.max_parallel).task_slots - self._foreground_demand)
 
     def agentless(self, task_id: str) -> bool:
         """Whether running ``task_id`` needs no agent and no device now (waiting or checking)."""
@@ -657,9 +691,18 @@ class GraphOrchestrator:
     def _evaluated(self) -> tuple[str, contract_mod.Evaluation]:
         """The target's marker now, and the contract evaluated on it."""
         marker = self.s.marker()
+        if not marker and self.contract.required():
+            raise RuntimeError(
+                "cannot fingerprint the target checkout; restore access to its Git HEAD and resume"
+            )
+        judge_fn = (lambda c: self._judge(c)) if self.s.judge_digest is not None else None
         with self._status_lock:
             return marker, contract_mod.evaluate(
-                self.contract, self.status, marker=marker, holds=self.s.holds
+                self.contract,
+                self.status,
+                marker=marker,
+                holds=self.s.holds,
+                judge_digest=judge_fn,
             )
 
     def _completion(
@@ -698,8 +741,11 @@ class GraphOrchestrator:
 
     def _confirmed(self, marker: str) -> bool:
         """Whether the target as it is was measured before delivery (``contract.confirmed``)."""
+        judge_fn = (lambda c: self._judge(c)) if self.s.judge_digest is not None else None
         with self._status_lock:
-            return contract_mod.confirmed(self.contract, self.status, marker, self.s.holds)
+            return contract_mod.confirmed(
+                self.contract, self.status, marker, self.s.holds, judge_fn
+            )
 
     def completion(self, files: Sequence[str]) -> Completion:
         """Final delivery re-evaluates current verdicts and the graph."""
@@ -720,8 +766,6 @@ class GraphOrchestrator:
             return
         if self.s.bringup is not None:
             self.s.bringup(marker, evaluation)
-        if self.s.cells is not None:
-            self.s.cells(marker, evaluation)
         if self.s.correct is None:
             return
         held = self.milestone
@@ -798,10 +842,9 @@ class GraphOrchestrator:
           ran it): every required check passes once, whoever claimed it.
           ``busy``, with foreground work running, these run once per landing;
           otherwise at once. A benchmark among them waits until no required
-          task is open, unless the bring-up still needs it;
+          task is open, unless the bring-up still needs it (it has never passed);
         - with no required task open and every other required check passed,
-          the delivery tier: its checks with no pass, and those a task that
-          landed since claims;
+          the delivery stage: each check still missing a pass on this target;
         - then, when no benchmark has scored the target as it is, the one check
           that confirms the final tree (:attr:`~.contract.Contract.confirm`).
 
@@ -822,8 +865,11 @@ class GraphOrchestrator:
         due = [c.key for c in evaluation.missing if c.key in claimed and c.key not in delivery]
         due += [c.key for c in self.contract.checks if c.key in owed - set(due)]
         if open_work:
+            # The bring-up still needs a benchmark of its that has never passed; one that has
+            # proved it, whether or not its milestone is written yet, waits like any other.
+            proved = {c.key for c in evaluation.passed}
             bringup = (
-                {c.key for c in contract_mod.bringup_checks(self.contract)}
+                {c.key for c in contract_mod.bringup_checks(self.contract)} - proved
                 if contract_mod.bringup_milestone(self.workspace) is None
                 else set()
             )
@@ -875,7 +921,6 @@ class GraphOrchestrator:
         self._reports_in_turn = False
         self._urgent = False
         self._first_event_at = None
-        self._added_in_turn = set()
         marker, evaluation = self._evaluated()
         turn = PlannerTurn(
             evaluation,
@@ -883,16 +928,13 @@ class GraphOrchestrator:
             list(refusals),
             marker=marker,
         )
-        self._planner = pool.submit(run_at, Priority.PLANNER, self.s.plan, turn)
+        self._planner = pool.submit(self.s.plan, turn)
 
     def _planner_returned(self, pool: ThreadPoolExecutor) -> str | None:
         """Apply what the planner's thread returned; a final answer is the run's verdict.
 
         A refused graph goes back at once, up to :data:`MAX_REFUSALS` turns.
-        An admissible graph is adopted at once.
-        The tasks the orchestrator added while the turn ran, which its graph
-        could not name, are kept (:meth:`_added_during`). An adopted revision
-        answers the events of its turn that it re-planned (:meth:`_drop_answered`).
+        An adopted revision answers the events that it re-planned (:meth:`_drop_answered`).
         """
         future, self._planner = self._planner, None
         try:
@@ -924,28 +966,22 @@ class GraphOrchestrator:
         if answer.graph is None:
             refusals = [answer.problem or "GRAPH_UPDATED without a graph"]
         else:
-            # As the planner wrote them, before the orchestrator's own are carried over.
-            written = {t.id: (t.status, t.attempts) for t in answer.graph.tasks}
-            proposed = graph_mod.Graph(
-                tasks=[*answer.graph.tasks, *self._added_during(answer.graph)],
-                revisions=answer.graph.revisions,
-            )
-            long = graph_mod.long_goals(self.graph, proposed)
+            proposed = answer.graph
+            written = {t.id: (t.status, t.attempts) for t in proposed.tasks}
             adopted, refusals = graph_mod.apply_revision(
                 self.graph,
                 proposed,
                 answer.summary,
                 not_started_attempts=self.not_started_attempts,
                 max_attempts=self.max_attempts,
-                **self._admission(),
+                **self.validation,
             )
+            if not refusals and self.s.validate_plan is not None:
+                refusals = self.s.validate_plan(adopted)
             if not refusals:
                 self._consume_turn_events()
                 self.graph = adopted
-                self._added_in_turn = set()
                 self._drop_answered(written)
-                for note in long:
-                    self._note(note, quiet=True)
                 self._save_graph()
                 self._wake_soft_waiters()
                 self.revisions_since_progress += 1
@@ -1009,36 +1045,16 @@ class GraphOrchestrator:
         self._save_events()
         return None
 
-    def _added_during(self, proposal: graph_mod.Graph) -> list[graph_mod.Task]:
-        """The tasks the orchestrator added while the turn ran that ``proposal`` does not name.
-
-        The turn read the graph before they existed, so leaving them out is
-        not dropping them; they are kept as they are, and the next turn may
-        reshape them.
-        """
-        named = {t.id for t in proposal.tasks}
-        return [
-            copy.deepcopy(t)
-            for t in self.graph.tasks
-            if t.id in self._added_in_turn and t.id not in named
-        ]
-
     def _drop_answered(self, written: Mapping[str, tuple[str, int]]) -> None:
         """Drop the events that arrived during the turn which the revision just adopted answered.
 
         An event that reports how a task's run ended is answered when the
-        revision re-planned that task past it (:func:`_answered`); one that
-        reports tasks the orchestrator added, when the revision holds them all;
-        every other event, a finished run's report among them, is kept.
-        ``written`` is each task's status and attempt as the planner wrote
-        them, before the orchestrator's own were carried over.
+        revision re-planned that task past it (:func:`_answered`). Worker reports stay unread.
         """
         tasks = self.graph.by_id()
         kept, dropped = [], []
         for event in self.events:
-            answered = (event.outcome is not None and _answered(event.outcome, written, tasks)) or (
-                bool(event.added) and all(task_id in written for task_id in event.added)
-            )
+            answered = event.outcome is not None and _answered(event.outcome, written, tasks)
             (dropped if answered else kept).append(event)
         if not dropped:
             return
@@ -1134,7 +1150,8 @@ class GraphOrchestrator:
                 # acting on, so nothing answers it but a turn.
                 self._note(
                     f"task {task.id} ({task.kind}) reports: {note}",
-                    urgent=ended == "failed" and blocks_work,
+                    urgent=(ended == "failed" and blocks_work)
+                    or (task.kind == "survey" and decision == "DRAFT_READY"),
                     outcome=None if decision in FINISHED else outcome,
                     report=True,
                 )
@@ -1180,8 +1197,6 @@ class GraphOrchestrator:
                 self._note(f"nice_to_have task {task.id} abandoned", outcome=outcome)
             if task.status in ("failed", "abandoned", "split"):
                 self._note_soft_dependents(task)
-            if task.kind == "survey" and task.status == "done":
-                self._add_kernel_tasks(task)
         # Progress is a task done, a change landed on the target (a failed
         # receipt's included) or a check turning green. The task's own checks
         # already ran in its thread, so they count against what was passing the
@@ -1200,34 +1215,6 @@ class GraphOrchestrator:
         self._persist("state", self.s.checkpoint)
         self.s.finished(task)
         self._wake_soft_waiters()
-
-    def _wire_core_rows(self, rows: list[graph_mod.Task]) -> str:
-        """Make each pending core assembly soft-depend on ``rows``; the ids of those wired.
-
-        An assembly that already names a row keeps it as it is; one the edges
-        would put on a cycle is left unwired.
-        """
-        wired = []
-        for task in self.graph.tasks:
-            if not (
-                task.kind == "assemble"
-                and (task.ref or task.id) == vocab_mod.UNIT_CORE
-                and task.status == "pending"
-            ):
-                continue
-            new = [
-                r.id
-                for r in rows
-                if r.id not in task.depends_on and r.id not in task.depends_on_soft
-            ]
-            if not new:
-                continue
-            task.depends_on_soft.extend(new)
-            if graph_mod._cycle(self.graph.by_id()):
-                del task.depends_on_soft[-len(new) :]
-                continue
-            wired.append(task.id)
-        return ", ".join(wired)
 
     def _landed_receipt_note(self, task: graph_mod.Task) -> str:
         """What the planner hears of the tasks that hard-depend on ``task``, whose receipt landed."""
@@ -1341,8 +1328,8 @@ class GraphOrchestrator:
         No agent turn runs and no task slot is taken: its checks wait for
         devices on the check pool as every check does.
         The future holds what a worker's thread returns, :data:`CHECKED` and
-        the keys that failed, once every check is in. Its delivery-tier checks
-        wait for the delivery tier, as any task's do.
+        the keys that failed, once every check is in. Its delivery-stage checks
+        wait for their stage, as any task's do.
         """
         delivery = self._delivery_keys()
         self._claim(k for k in task.satisfies if k in delivery)
@@ -1371,97 +1358,6 @@ class GraphOrchestrator:
         for _, future in submitted:
             future.add_done_callback(one_in)
         return outcome
-
-    def _add_kernel_tasks(self, survey: graph_mod.Task) -> None:
-        """One kernel task per queue row of the vocabulary the survey wrote, with no planner turn.
-
-        Each works on its row (``ref``) and touches the row's entry and its test
-        (:func:`~..operators.coverage.entry_paths`). A row that depends on
-        others waits for their tasks, and a row a kernel task already names is
-        left to that task. Rows of the core unit are wired at once into the
-        core assembly that has not started (:meth:`_wire_core_rows`), so they
-        rank on its critical path.
-        """
-        try:
-            queue = vocab_mod.load_vocabulary(self.workspace / vocab_mod.VOCABULARY_FILENAME)
-        except vocab_mod.VocabularyError as exc:
-            self.s.log(f"[survey] no kernel tasks added: {exc}")
-            return
-        own = self.validation["own_paths"]
-        target = survey.ref or (own[0] if own else "")
-        kernels = {t.ref: t.id for t in self.graph.tasks if t.kind == "kernel"}
-        taken = {t.id for t in self.graph.tasks}
-        units = {c.unit for c in self.contract.checks}
-        required = {c.unit for c in self.contract.required()}
-        rows = [item for item in queue if str(item.n) not in kernels]
-        added: list[graph_mod.Task] = []
-        unplaced: list[str] = []
-        for item in rows:
-            paths = vocab_mod.entry_paths(item, target, self.repo_root or None)
-            if paths is None or not all(
-                graph_mod.inside(p, self.validation["allowed_paths"]) for p in paths
-            ):
-                unplaced.append(str(item.n))
-                continue
-            task_id = _kernel_task_id(item, taken)
-            taken.add(task_id)
-            kernels[str(item.n)] = task_id
-            added.append(
-                graph_mod.Task(
-                    id=task_id,
-                    kind="kernel",
-                    goal=(
-                        f"{item.mode} `{item.target}` as vocabulary queue row {item.n} says, "
-                        f"with its GPU test driving the cells it certifies"
-                    ),
-                    touches=list(paths),
-                    # A verify row's kernel writer runs tests whose jobs take their own devices.
-                    gpus=0 if item.mode == vocab_mod.MODE_VERIFY else 1,
-                    est_minutes=120 if item.writes_implementation else 60,
-                    priority=("nice_to_have" if item.unit in units - required else "required"),
-                    ref=str(item.n),
-                )
-            )
-        if not added and not unplaced:
-            return
-        by_row = {item.n: item for item in queue}
-        for task in added:
-            deps = by_row[int(task.ref)].depends_on
-            task.depends_on = [kernels[str(n)] for n in deps if str(n) in kernels]
-        names = ", ".join(t.id for t in added)
-        if added:
-            self.graph.tasks.extend(added)
-            wired = self._wire_core_rows(
-                [t for t in added if by_row[int(t.ref)].unit == vocab_mod.UNIT_CORE]
-            )
-            if wired:
-                names += f" ({wired} soft-depends on the core rows)"
-            self.graph.revisions.append(
-                graph_mod.Revision(
-                    len(self.graph.revisions) + 1,
-                    f"orchestrator: one kernel task per queue row of the vocabulary {survey.id} "
-                    f"wrote: {names}",
-                )
-            )
-            if self._planner is not None:
-                self._added_in_turn |= {t.id for t in added}
-        said = [f"task {survey.id} wrote {len(queue)} vocabulary queue row(s)"]
-        if added:
-            said.append(
-                f"the orchestrator added a kernel task for {len(added)} of them, which start "
-                f"now: {names}"
-            )
-        if unplaced:
-            said.append(
-                f"rows {', '.join(unplaced)} name an entry it could not place (under a target "
-                f"it does not know, or outside the paths the run may change): give them tasks"
-            )
-        # What asks the planner for nothing is answered by a revision that holds the tasks.
-        self._note("; ".join(said), added=() if unplaced else tuple(t.id for t in added))
-
-    def _admission(self) -> dict[str, Any]:
-        """What a planner's graph is validated against."""
-        return {k: v for k, v in self.validation.items() if k != "own_paths"}
 
     def _timeout(self) -> float | None:
         """How long to wait for something in flight to end before looking again (None: until then)."""
@@ -1577,8 +1473,7 @@ class GraphOrchestrator:
                 for tid in running
                 if kinds.get(tid) != graph_mod.CHECK_KIND and tid not in self._agentless
             )
-            # One agent slot stays free for the planner (agents/slots.py).
-            slots = max(AgentGate(self.max_parallel).task_slots - workers, 0)
+            slots = max(worker_slots(self.max_parallel) - workers, 0)
             self._resumed &= {t.id for t in self.graph.tasks if t.status == "pending"}
             waiting = self._closing_holds() | self._waiting_for_core()
             ready_now = {t.id for t in graph_mod.ready(self.graph, self._receipts_landed)}
@@ -1605,20 +1500,9 @@ class GraphOrchestrator:
                     running[task.id] = tasks.submit(self._run_task, task)
             if started:
                 self._save_graph()
-            self._foreground_demand = (
-                workers
-                + len([t for t in started if t.kind != graph_mod.CHECK_KIND])
-                + len(
-                    [
-                        t
-                        for t in graph_mod.ready(self.graph, self._receipts_landed)
-                        if t.priority == "required" and t.kind != graph_mod.CHECK_KIND
-                    ]
-                )
-            )
             # What is due with no task to ask for it: a failed check once the target
             # has changed, a check whose run was lost, and, once no required task is
-            # open, the delivery tier and the check of the final tree.
+            # open, the delivery stage and the check of the final tree.
             if self._settling is None:
                 self._settle(busy=bool(running))
             spent = not running and self._settling is None and self._planner is None
@@ -1719,40 +1603,9 @@ class GraphOrchestrator:
         return in_flight
 
 
-def seed(workspace: Path | str, tasks: Sequence[graph_mod.Task], reason: str, event: str) -> bool:
-    """Start a run that has no graph yet with ``tasks``, beside the planner's first turn.
-
-    Writes ``graph.yaml`` holding them, as the orchestrator's own revision
-    (``reason``), and leaves ``event`` for the planner: the loop wakes it at
-    once and starts the tasks beside its turn, with no turn before them. A
-    workspace that has a graph is left as it is. Returns whether it was seeded.
-    """
-    workspace = Path(workspace)
-    path = workspace / graph_mod.GRAPH_FILENAME
-    if path.exists():
-        return False
-    events = workspace / EVENTS_FILENAME
-    saved = json.loads(events.read_text(encoding="utf-8") or "{}") if events.is_file() else {}
-    # The event first: a graph on disk is what says the run was seeded.
-    if event not in (saved.get("events") or ()):
-        saved["events"] = [*(saved.get("events") or ()), event]
-        write_text_atomic(events, json.dumps(saved, indent=1))
-    graph = graph_mod.Graph(
-        tasks=list(tasks), revisions=[graph_mod.Revision(1, f"orchestrator: {reason}")]
-    )
-    graph.save(path)
-    return True
-
-
-def _kernel_task_id(item: vocab_mod.QueueItem, taken: Iterable[str]) -> str:
-    """``k<row>-<entry name>`` for a queue row's kernel task, numbered on when that is taken."""
-    taken = set(taken)
-    stem = f"k{item.n}-{item.target.rstrip('/').rsplit('/', 1)[-1].replace('_', '-')}"
-    name, n = stem, 1
-    while name in taken:
-        n += 1
-        name = f"{stem}-{n}"
-    return name
+def worker_slots(max_parallel: int) -> int:
+    """Reserve one slot for the planner; a single-slot run shares it with workers."""
+    return max(1, max_parallel - 1)
 
 
 def _check_task_event(task: graph_mod.Task, failed: Sequence[str]) -> str:
@@ -1805,5 +1658,5 @@ __all__ = [
     "PlannerAnswer",
     "PlannerTurn",
     "Services",
-    "seed",
+    "worker_slots",
 ]

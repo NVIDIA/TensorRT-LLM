@@ -164,6 +164,8 @@ struct RowParams
     bool needTopK;
     bool needTopP;
     bool needMinP;
+    //! Temperature at or below FusedSamplingParams::greedyTemperatureThreshold.
+    bool greedy;
 };
 
 //! Seeds one row's Philox stream (see FusedSamplingParams::perRowRng).
@@ -186,8 +188,10 @@ __device__ inline RowParams loadRowParams(FusedSamplingParams const& p, int row)
 {
     RowParams r;
     float const temperature = p.temperatures != nullptr ? p.temperatures[row] : 1.0f;
-    // In-tree callers pass T > 0: a zero temperature is sampled greedily before it gets here.
-    r.tempInv = temperature > 0.0f ? 1.0f / temperature : 1.0f / kTempEpsilon;
+    r.greedy = temperature <= p.greedyTemperatureThreshold;
+    // A greedy row ends after pass 1 and only needs its argmax, so it compares the raw logits: scaling by 1 / T could
+    // merge two close fp32 logits and break the tie rule of torch.argmax. For T <= 0 keep the scale finite.
+    r.tempInv = r.greedy ? 1.0f : (temperature > 0.0f ? 1.0f / temperature : 1.0f / kTempEpsilon);
 
     // min_p is a fraction of the row maximum, so a value above 1 keeps nothing: keptMass
     // would be 0 and the renormalized row would come back all-inf instead of raising.
@@ -253,9 +257,9 @@ static_assert(kSplitHistogramOffset + kSmallBatchSplits * kSplitHistogramStride 
 // tail in smallBatchSplitOutputKernel can overlap on a sub-float4 slice.
 static_assert(kSmallBatchSplitMinVocab / kSmallBatchSplits > kSmallBatchWorkspaceFloats);
 
-//! Merge two partial online-softmax states by rebasing the smaller max onto the larger.
-//! Associative and commutative, so a block reduce over it is order-independent -- which is
-//! what keeps two TP ranks holding identical logits in agreement.
+//! Merge two partial online-softmax states by rebasing the smaller max onto the larger. Equal
+//! maxima keep ``a``: callers fold in increasing index order, so ``b`` holds the higher indices and
+//! the argmax stays the lowest of the equal maxima.
 __device__ inline OnlineSoftmax combineOnlineSoftmax(OnlineSoftmax a, OnlineSoftmax b)
 {
     if (a.max >= b.max)
@@ -265,11 +269,21 @@ __device__ inline OnlineSoftmax combineOnlineSoftmax(OnlineSoftmax a, OnlineSoft
     return OnlineSoftmax{b.max, b.sum + a.sum * __expf(a.max - b.max), b.argmax};
 }
 
+//! ``combineOnlineSoftmax`` for operands in any order (a block reduce): equal maxima keep the lower
+//! index, so the argmax is the one torch.argmax and greedy_argmax return whatever the reduction tree,
+//! and the merge is associative and commutative, which is what keeps two TP ranks holding identical
+//! logits in agreement. The two sums of equal maxima add the same terms either way, so the mass is
+//! bit-identical to ``combineOnlineSoftmax``.
+__device__ inline OnlineSoftmax mergeOnlineSoftmax(OnlineSoftmax a, OnlineSoftmax b)
+{
+    return (a.max == b.max && b.argmax < a.argmax) ? combineOnlineSoftmax(b, a) : combineOnlineSoftmax(a, b);
+}
+
 struct OnlineSoftmaxOp
 {
     __device__ inline OnlineSoftmax operator()(OnlineSoftmax const& a, OnlineSoftmax const& b) const
     {
-        return combineOnlineSoftmax(a, b);
+        return mergeOnlineSoftmax(a, b);
     }
 };
 
@@ -286,7 +300,7 @@ struct MaxArgOp
 {
     __device__ inline MaxArg operator()(MaxArg const& a, MaxArg const& b) const
     {
-        return a.max >= b.max ? a : b;
+        return (a.max > b.max || (a.max == b.max && a.argmax <= b.argmax)) ? a : b; // lower index on ties
     }
 };
 
@@ -758,6 +772,23 @@ __device__ void walkSupport(T const* rowLogits, int vocabSize, float tempInv, fl
     }
 }
 
+//! A greedy row's outputs: the token is the argmax and the distribution its one-hot.
+template <bool NEED_TOKENS, bool NEED_PROBS>
+__device__ inline void writeGreedyRow(FusedSamplingParams const& params, int row, int argmax, float* rowProbs)
+{
+    if (NEED_TOKENS && threadIdx.x == 0)
+    {
+        params.outputTokens[row] = argmax;
+    }
+    if (NEED_PROBS)
+    {
+        for (int i = threadIdx.x; i < params.vocabSize; i += blockDim.x)
+        {
+            rowProbs[i] = i == argmax ? 1.0f : 0.0f;
+        }
+    }
+}
+
 //! \brief The kernel body, shared by both entry points below.
 //!
 //! A __device__ function rather than the __global__ itself because only ONE of the six
@@ -858,8 +889,11 @@ __device__ void fusedSamplingBody(FusedSamplingParams const& params, FusedSampli
             {
                 MaxArg local{-FLT_MAX, 0};
                 forEachLogit(rowLogits, vocabSize,
-                    [&](int i, float logit) {
-                        local = MaxArgOp()(local, MaxArg{__fmul_rn(logit, rp.tempInv), i});
+                    [&](int i, float logit)
+                    {
+                        // Increasing index within a thread: a tie keeps the earlier element.
+                        float const scaled = __fmul_rn(logit, rp.tempInv);
+                        local = local.max >= scaled ? local : MaxArg{scaled, i};
                     });
                 MaxArg const rowStats = BlockReduceMaxArg(temp.reduceMaxArg).Reduce(local, MaxArgOp());
                 if (tid == 0)
@@ -901,6 +935,12 @@ __device__ void fusedSamplingBody(FusedSamplingParams const& params, FusedSampli
         }
     }
     __syncthreads();
+    // Pass 1 ends a greedy row: its argmax is the answer, and no filter or draw follows.
+    if (rp.greedy)
+    {
+        writeGreedyRow<NEED_TOKENS, NEED_PROBS>(params, row, sArgMax, rowProbs);
+        return;
+    }
     float const maxScaled = sMaxScaled;
     float const cachedLocalMass
         = reuseThreadMass ? cachedThreadStats.sum * __expf(cachedThreadStats.max - maxScaled) : 0.0f;

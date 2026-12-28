@@ -945,6 +945,8 @@ class _Layer:
     """The ConfigurableMoE state ``_decide_dwdp`` reads and writes, with ``MoE.__init__``'s
     layout under ``moe_ep_size`` 1: every expert."""
 
+    enable_dwdp: bool
+
     _decide_dwdp = ConfigurableMoE._decide_dwdp
     _init_dwdp_expert_layout = MoE._init_dwdp_expert_layout
 

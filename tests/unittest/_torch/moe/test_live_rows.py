@@ -12,8 +12,6 @@ import torch
 from tensorrt_llm._torch.moe import live_rows as lr
 from tensorrt_llm._torch.utils import model_extra_attrs
 
-pytestmark = pytest.mark.cpu_only
-
 
 def _requests(*kinds: str) -> List[SimpleNamespace]:
     """Requests in row order: ``r`` real, ``d`` padding."""
@@ -34,6 +32,7 @@ def _word(
 
 @pytest.mark.parametrize("rows_per_request", [1, 4, 3])
 @pytest.mark.parametrize("kinds", ["rrrrrrrr", "rrrrrddd", "rddddddd", "dddddddd", "d"])
+@pytest.mark.cpu_only
 def test_padding_rows_dropped_and_real_rows_kept(kinds: str, rows_per_request: int) -> None:
     # 1 row per request: no speculation; 4: an MTP target forward with three draft tokens;
     # 3: an MTP draft layer.
@@ -42,6 +41,7 @@ def test_padding_rows_dropped_and_real_rows_kept(kinds: str, rows_per_request: i
     assert kept == kinds.count("r") * rows_per_request, (kinds, rows_per_request)
 
 
+@pytest.mark.cpu_only
 def test_a_forward_with_contexts_or_unequal_rows_keeps_every_row() -> None:
     requests = _requests(*"rrdd")
     assert _word(requests, 4) == lr.encode(2, 4)
@@ -62,6 +62,7 @@ def test_a_forward_with_contexts_or_unequal_rows_keeps_every_row() -> None:
     assert _word(_requests(*"rrdr")) == lr.ALL_ROWS
 
 
+@pytest.mark.cpu_only
 def test_word_layout() -> None:
     assert lr.ALL_ROWS == lr.encode(1, 1)
     assert lr.NO_ROWS == 0
@@ -82,6 +83,7 @@ def test_word_layout() -> None:
 
 
 @pytest.mark.parametrize("keep", ["0", "1"])
+@pytest.mark.cpu_only
 def test_the_debug_switch_keeps_every_row(monkeypatch: pytest.MonkeyPatch, keep: str) -> None:
     """With ``TRTLLM_MEGAMOE_KEEP_PADDING_ROWS=1`` the engine registers no word, so kernels read
     the word that keeps every row."""
@@ -102,6 +104,7 @@ _CHUNKED_FORWARD = dict(real=400, requests=512, rows=2048, chunk=1024)
 
 
 @pytest.mark.parametrize("num_chunks", [1, 2])
+@pytest.mark.cpu_only
 def test_a_moe_layer_reads_the_forward_word_only_when_it_runs_in_one_chunk(
     monkeypatch: pytest.MonkeyPatch, num_chunks: int
 ) -> None:
@@ -158,3 +161,36 @@ def test_a_moe_layer_reads_the_forward_word_only_when_it_runs_in_one_chunk(
         assert lr.current_word("cuda:0") is engine  # restored after the chunks
     # One launch over the whole forward keeps the real rows; chunks keep every row.
     assert seen == ([1600] if num_chunks == 1 else [chunk] * num_chunks)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_live_row_word_writes_are_stream_ordered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cuda.bindings import driver
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    word = lr.LiveRowWord()
+    word.write(lr.encode(3, 8))  # before the word exists: it is allocated holding this
+    tensor = word.tensor(device)
+    seen = [tensor.clone()]
+    expected = [lr.encode(3, 8)]
+    for value in (lr.encode(5, 8), lr.ALL_ROWS, lr.NO_ROWS, lr.NO_ROWS):
+        # Work enqueued before a write reads the old value even while the host runs ahead.
+        torch.cuda._sleep(2_000_000)
+        seen.append(tensor.clone())
+        expected.append(expected[-1])
+        word.write(value)
+        seen.append(tensor.clone())
+        expected.append(value)
+    torch.cuda.synchronize()
+    assert [int(t.item()) for t in seen] == expected
+
+    # Without stream memory operations the word keeps every row.
+    monkeypatch.setattr(
+        driver, "cuStreamWriteValue32", lambda *_: (driver.CUresult.CUDA_ERROR_NOT_SUPPORTED,)
+    )
+    unsupported = lr.LiveRowWord()
+    for value in (lr.encode(3, 8), lr.NO_ROWS):
+        unsupported.write(value)
+        assert int(unsupported.tensor(device).item()) == lr.ALL_ROWS

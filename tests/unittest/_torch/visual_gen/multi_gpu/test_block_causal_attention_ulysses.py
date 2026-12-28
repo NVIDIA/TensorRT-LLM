@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""BlockCausalKVCacheManager under Ulysses: two ranks, each holding a head slice of the cache.
+"""PagedRolloutKVCache under Ulysses: two ranks, each holding a head slice of the cache.
 
 Every rank builds the same random full-head q/k/v, feeds the wrapper its token
 slice, and checks its token slice of the output against a full-head dense
@@ -30,21 +30,17 @@ os.environ["TLLM_DISABLE_MPI"] = "1"
 
 import pytest
 import torch
-import torch.distributed as dist
-import torch.multiprocessing as mp
 from utils.block_causal_reference import exact_reference
 
 from tensorrt_llm._torch.distributed import all_to_all_4d
 from tensorrt_llm._torch.visual_gen.attention.attention import Attention
 from tensorrt_llm._torch.visual_gen.attention.backends import UlyssesAttention
 from tensorrt_llm._torch.visual_gen.attention.backends.cudnn import CuDNNAttention
-from tensorrt_llm._torch.visual_gen.attention.backends.trtllm import TrtllmAttention
-from tensorrt_llm._torch.visual_gen.cache import BlockCausalKVCacheManager, RolloutSpec
-from tensorrt_llm._torch.visual_gen.config import (
-    DiffusionModelConfig,
-    create_attention_metadata_state,
-)
+from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl import CuTeDSLAttention
+from tensorrt_llm._torch.visual_gen.cache import PagedRolloutKVCache, RolloutSpec
+from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
+from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.visual_gen.args import AttentionConfig
 
 WORLD = 2
@@ -68,23 +64,10 @@ def _cleanup_mpi_env():
     os.environ.pop("TLLM_DISABLE_MPI", None)
 
 
-def _worker(rank, world_size, test_fn, port):
-    os.environ["MASTER_ADDR"] = "localhost"
-    os.environ["MASTER_PORT"] = str(port)
-    torch.cuda.set_device(rank)
-    dist.init_process_group(backend="nccl", rank=rank, world_size=world_size)
-    try:
-        test_fn(rank, world_size)
-    finally:
-        dist.destroy_process_group()
-
-
 def run_distributed(test_fn):
-    from ._visual_gen_dist_utils import spawn_with_retry
+    from ._worker_pool import run_distributed as _run_distributed
 
-    spawn_with_retry(
-        lambda port: mp.spawn(_worker, args=(WORLD, test_fn, port), nprocs=WORLD, join=True)
-    )
+    _run_distributed(WORLD, test_fn, dist_backend="nccl", preload=("tensorrt_llm",))
 
 
 def make_backend(name, chunk, prompt=PROMPT, window=WINDOW):
@@ -93,20 +76,11 @@ def make_backend(name, chunk, prompt=PROMPT, window=WINDOW):
         return CuDNNAttention(
             layer_idx=0, num_heads=heads, head_dim=HEAD_DIM, num_kv_heads=kv_heads, dtype=DTYPE
         )
-    return TrtllmAttention(
-        layer_idx=0,
-        num_heads=heads,
-        head_dim=HEAD_DIM,
-        num_kv_heads=kv_heads,
-        dtype=DTYPE,
-        max_seq_len=prompt + window + chunk + TPB,
-        attention_metadata_state={},
-    )
+    return CuTeDSLAttention(layer_idx=0, num_heads=heads, head_dim=HEAD_DIM, num_kv_heads=kv_heads)
 
 
 def make_cache(chunk, prompt=PROMPT, window=WINDOW, kv_heads=NUM_KV_HEADS // WORLD, sizes=None):
-    """A cache whose pool is sized for this spec; the spec rides on the object so
-    ``open_cache`` can open it (tests only)."""
+    """Return the cache and the rollout spec used to size its pool."""
     sizes = sizes if sizes is not None else (chunk, chunk // 4)
     spec = RolloutSpec(
         window_tokens=window,
@@ -114,20 +88,15 @@ def make_cache(chunk, prompt=PROMPT, window=WINDOW, kv_heads=NUM_KV_HEADS // WOR
         causal_blocks={size: chunk // size for size in sizes},
         max_pin_tokens=prompt,
     )
-    cache = BlockCausalKVCacheManager(
+    cache = PagedRolloutKVCache(
         num_layers=1,
         num_kv_heads=kv_heads,
         head_dim=HEAD_DIM,
         dtype=DTYPE,
         tokens_per_page=TPB,
-        pool_tokens=BlockCausalKVCacheManager.pool_tokens_for(spec, tokens_per_page=TPB),
+        pool_tokens=PagedRolloutKVCache.pool_tokens_for(spec, tokens_per_page=TPB),
     )
-    cache.test_spec = spec
-    return cache
-
-
-def open_cache(cache, pin_tokens=0):
-    cache.open(cache.test_spec, pin_tokens=pin_tokens)
+    return cache, spec
 
 
 def rand_qkv(n):
@@ -161,9 +130,7 @@ def make_ulysses(rank, world_size, backend, chunk, prompt=PROMPT, window=WINDOW)
 
 def read_kv(cache, positions):
     buf = cache.kv_buffer(0)
-    table = cache.table.long()
-    page = table[positions // cache.tokens_per_page]
-    slot = positions % cache.tokens_per_page
+    page, slot = (torch.from_numpy(x).to(buf.device) for x in cache.locate(positions.cpu()))
     return buf[page, 0, :, slot, :], buf[page, 1, :, slot, :]
 
 
@@ -187,17 +154,17 @@ def forward(attn, cache, q, k, v, rank, causal_block_size=None, num_tokens=None)
 def _logic_rollout(rank, world_size, backend):
     torch.manual_seed(0)  # same tensors on every rank
     chunk = 40
-    cache = make_cache(chunk)
+    cache, spec = make_cache(chunk)
     attn, group = make_ulysses(rank, world_size, backend, chunk)
     try:
-        open_cache(cache, pin_tokens=PROMPT)
+        cache.open(spec, pin_tokens=PROMPT)
         _, pk, pv = rand_qkv(PROMPT)
         cache.write_range(0, 0, to_head_layout(pk, rank, group), to_head_layout(pv, rank, group))
         cache.commit(PROMPT)
         history_k, history_v = [], []
         empty = pk.new_zeros((0, NUM_KV_HEADS, HEAD_DIM))
         per = chunk // world_size
-        for step in range(8):  # rotates the table more than once
+        for step in range(8):  # recycles every resident page
             q, k, v = rand_qkv(chunk)
             out = forward(attn, cache, q, k, v, rank)
             torch.cuda.synchronize()
@@ -219,7 +186,6 @@ def _logic_rollout(rank, world_size, backend):
             cache.commit(cache.max_staged_tokens)
             history_k.append(k)
             history_v.append(v)
-        assert cache.history_tokens < 8 * chunk, "window never rotated"
     finally:
         cache.shutdown()
 
@@ -228,10 +194,10 @@ def _logic_causal_blocks(
     rank, world_size, backend, chunk, num_causal_blocks, prompt=PROMPT, window=WINDOW
 ):
     torch.manual_seed(1)
-    cache = make_cache(chunk, prompt, window)
+    cache, spec = make_cache(chunk, prompt, window)
     attn, group = make_ulysses(rank, world_size, backend, chunk, prompt, window)
     try:
-        open_cache(cache, pin_tokens=prompt)
+        cache.open(spec, pin_tokens=prompt)
         _, pk, pv = rand_qkv(prompt)
         cache.write_range(0, 0, to_head_layout(pk, rank, group), to_head_layout(pv, rank, group))
         cache.commit(prompt)
@@ -267,10 +233,10 @@ def _logic_padded_first_chunk(rank, world_size, backend):
     attended nor written."""
     torch.manual_seed(2)  # same tensors on every rank
     chunk, causal_block_size = 44, 11  # 11 real tokens on 2 ranks: padded to 12
-    cache = make_cache(chunk)
+    cache, spec = make_cache(chunk)
     attn, group = make_ulysses(rank, world_size, backend, chunk)
     try:
-        open_cache(cache, pin_tokens=PROMPT)
+        cache.open(spec, pin_tokens=PROMPT)
         _, pk, pv = rand_qkv(PROMPT)
         cache.write_range(0, 0, to_head_layout(pk, rank, group), to_head_layout(pv, rank, group))
         cache.commit(PROMPT)
@@ -309,12 +275,12 @@ def _logic_padded_first_chunk(rank, world_size, backend):
 def _logic_head_count_guard(rank, world_size, backend):
     """A cache built for the wrong head count is refused, not silently written."""
     chunk = 40
-    cache = make_cache(
+    cache, spec = make_cache(
         chunk, kv_heads=NUM_KV_HEADS, sizes=(chunk,)
     )  # full count: wrong under Ulysses
     attn, _ = make_ulysses(rank, world_size, backend, chunk)
     try:
-        open_cache(cache)
+        cache.open(spec)
         q, k, v = rand_qkv(chunk)
         with pytest.raises(ValueError, match="per rank"):
             forward(attn, cache, q, k, v, rank)
@@ -338,9 +304,6 @@ def _logic_through_the_attention_module(rank, world_size, backend):
         attention=AttentionConfig(backend=backend.upper()),
         skip_create_weights_in_init=True,
     )
-    config.attention_metadata_state = (
-        create_attention_metadata_state() if backend == "trtllm" else None
-    )
     config.visual_gen_mapping = vgm
     attn = Attention(
         hidden_size=NUM_HEADS * HEAD_DIM,
@@ -351,10 +314,10 @@ def _logic_through_the_attention_module(rank, world_size, backend):
         layer_idx=0,
     )
     assert attn.attn.support_kv_cache()
-    cache = make_cache(chunk)
+    cache, spec = make_cache(chunk)
     group = vgm.ulysses_group
     try:
-        open_cache(cache, pin_tokens=PROMPT)
+        cache.open(spec, pin_tokens=PROMPT)
         _, pk, pv = rand_qkv(PROMPT)
         cache.write_range(0, 0, to_head_layout(pk, rank, group), to_head_layout(pv, rank, group))
         cache.commit(PROMPT)
@@ -376,8 +339,25 @@ def _logic_through_the_attention_module(rank, world_size, backend):
         cache.shutdown()
 
 
+def test_cache_upload_records_on_cache_device() -> None:
+    """Pinned mirror reuse is fenced on the destination device even off that device."""
+    cache, spec = make_cache(40)
+    try:
+        other_device = (torch.cuda.current_device() + 1) % torch.cuda.device_count()
+        with torch.cuda.device(other_device):
+            for _ in range(2):
+                cache.open(spec)
+                cache.close()
+        assert cache._state is not None
+        for mirror in cache._state.mirrors:
+            assert mirror.uploaded is not None
+            assert mirror.uploaded.device == cache._device
+    finally:
+        cache.shutdown()
+
+
 def _logic_all(rank, world_size, backend):
-    """Every scenario in one process group per backend: spawning costs more than the tests."""
+    """Run all scenarios for this backend in one pool task."""
     _logic_rollout(rank, world_size, backend)
     _logic_causal_blocks(rank, world_size, backend, chunk=40, num_causal_blocks=4)
     _logic_padded_first_chunk(rank, world_size, backend)
@@ -385,9 +365,21 @@ def _logic_all(rank, world_size, backend):
     _logic_through_the_attention_module(rank, world_size, backend)
 
 
-@pytest.mark.parametrize("backend", ["cudnn", "trtllm"])
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "cudnn",
+        pytest.param(
+            "cutedsl",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available() or get_sm_version() not in (100, 103),
+                reason="the CuTe DSL kernel runs on SM100/SM103",
+            ),
+        ),
+    ],
+)
 def test_kv_cache_attention_under_ulysses(backend):
-    """A rollout through rotations, the clean pass in four page-unaligned causal blocks
+    """A rollout recycling its pages, the clean pass in four page-unaligned causal blocks
     cut after the all-to-all, a padded single-frame first chunk, a refused cache built
     for the full head count, and the model's path through the Attention module."""
     run_distributed(functools.partial(_logic_all, backend=backend))

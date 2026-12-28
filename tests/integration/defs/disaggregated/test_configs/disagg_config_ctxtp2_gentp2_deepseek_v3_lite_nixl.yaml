@@ -2,9 +2,11 @@ hostname: localhost
 model: DeepSeek-V3-Lite/fp8
 free_gpu_memory_fraction: 0.25
 backend: pytorch
+enable_autotuner: false
 disable_overlap_scheduler: true
 context_servers:
   num_instances: 1
+  max_batch_size: 8
   tensor_parallel_size: 2
   pipeline_parallel_size: 1
   cache_transceiver_config:
@@ -12,6 +14,7 @@ context_servers:
     transceiver_runtime: PYTHON
 generation_servers:
   num_instances: 1
+  max_batch_size: 8
   tensor_parallel_size: 2
   pipeline_parallel_size: 1
   cache_transceiver_config:

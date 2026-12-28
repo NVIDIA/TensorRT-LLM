@@ -12,31 +12,28 @@ work and write.
 - **Do only your task.** Its goal says what finished means, and its
   `touches` the paths you may commit. Work another task owns is out of bounds
   even when you can see it is needed: say so in your report.
-- **Edit only in your worktree.** The checkout, other tasks' worktrees and the
-  run's records are read-only to you.
+- Edit source only in your assigned worktree. In the workspace write only
+  the outputs named by the dispatch, including your decision file.
 - **Start from what your task builds on**: the receipts of the tasks it
   depends on, an earlier attempt's report, `git log` in your worktree. They
   are claims, including what their authors could not finish.
-- **Commit as you go**, the way your prompt names. Uncommitted work is lost
-  when a session ends, and never integrated.
-- **You say what checks your work; the orchestrator runs it.** Every check
-  the run asks for loads the whole model, and the run is delivered sooner for
-  each load it does not spend. So test in layers, fastest first: a test of
-  the piece you changed (one `pytest` case, no model load), then a boot (the
-  model loads and answers one request), then a benchmark (a load and every
-  question). Use the fastest layer that can answer what your change puts in
-  question, and a slower one only once the faster has passed. Your task's
-  `satisfies` is the planner's guess, made before the work. When your work is
-  done, answer with `satisfies` in your decision file: the fewest keys of the
-  run's `contract.yaml` that can show whether your work does what the task
-  asks, not every check it could touch. They run on the target once your
-  branch lands, passed before or not, and a check that fails comes back to
-  the planner. Without an answer, the planner's run. A check nobody names
-  keeps its verdict, and one that has never passed still runs before
-  delivery. Run a gate yourself to debug.
+- Commit code changes in the assigned worktree. Uncommitted changes are not
+  integrated. A survey or investigation produces evidence, not a code commit.
+- **Choose the cheapest evidence that answers the question.** Test a changed
+  piece before spending a model load on it. When landing code, `satisfies`
+  in your decision replaces the planner's selection. Name the fewest relevant
+  keys from `contract.yaml` (`<feature>:<test>@<member>`); omit the field to
+  keep the plan. The workflow reuses matching results, confirms the final
+  target and reports failed checks.
 - **The workflow's checks are the reference, not the only checks.** Start
-  from `trtllm-modeling-v2 gate` and the checks it runs: they use the
-  settings the verdicts use. When they do not fit what the user asked for (a
+  from `trtllm-modeling-v2 gate <test>` and the checks it runs: they use the
+  settings the verdicts use. The `e2e` and `boot` tests run the target's
+  generated `test_e2e.py` (the flow writes it and its `e2e_cases.yaml` from the
+  spec; do not edit either), as CI does; `--datasets` runs a part of one. The
+  checks you name run when your work lands: do not run them first only to see
+  them pass. To debug, run the cheapest datasets that show what you are
+  debugging: `--datasets generate` for a load or an answer, the benchmark only
+  for a score. When they do not fit what the user asked for (a
   benchmark subset, another benchmark or scoring, a check suited to this
   model), or do not reach a path your work changes, write a check of your
   own. Commit it with your work, and say in your summary what it checks, the
@@ -67,8 +64,8 @@ work and write.
   configuration reaches, how serving is measured. When something fails, and
   before you write a launcher, server, transport, harness or benchmark of your
   own, find the test that already does it and start from its configuration.
-  `tree_map.md` in the workspace says where each kind is in this checkout,
-  and what finds it if the tree has moved:
+  Search the checkout directly (`git grep <pattern> HEAD`, which also searches
+  files outside a sparse cone) for each kind:
   - unit tests, by area (attention, executor, modeling_v2, multimodal,
     speculative, disaggregation, the LLM API): one op, cache behaviour,
     transfer or API path;
@@ -85,4 +82,15 @@ work and write.
   through the spool. They show what works; this run's checks still give its
   verdicts. When nothing in the tree covers what you need, say so in your
   report before you build it.
+- **A task assigned to register the target's e2e tests in CI** adds the
+  generated cases to `tests/integration/test_lists/test-db/` by case ID
+  (`accuracy/modeling_v2/<family>/<target>/test_e2e.py::TestModelingV2<Cls>::test_e2e[<case-id>]`),
+  using the whole file only when `e2e_cases.yaml` has at most two cases, and
+  choosing lists whose hardware can run each case. Other tasks leave
+  `test_lists/` untouched.
+- **Delivery runs unit tests from the checkout root with `--timeout=180` per
+  test**: keep `tests/unittest/` fast and synthetic or single-slice
+  (full-checkpoint `LLM` loads belong in `test_e2e.py`), and resolve optional
+  checkpoint or dataset paths from `LLM_MODELS_ROOT` rather than host-local
+  scratch paths.
 - Follow the repository's `AGENTS.md`.

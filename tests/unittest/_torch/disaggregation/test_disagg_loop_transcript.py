@@ -129,6 +129,8 @@ def _idle_executor(monkeypatch, calls: list) -> PyExecutor:
     executor._flush_pending_transfer_responses = lambda **kwargs: calls.append(
         ("flush_pending_transfer_responses",)
     )
+    # Moves buffers onto the next gather without a collective of its own.
+    executor._merge_pending_transfer_responses = Mock()
     executor.kv_cache_transceiver = Mock()
     executor.async_transfer_manager = Mock()
     executor.async_transfer_manager.has_any_inflight_requests.return_value = False
@@ -438,7 +440,9 @@ def test_overlap_kv_events_keep_adp_collectives_aligned(
     """Buffered V2 events occupy the same collective slot despite rank-local batch state."""
 
     def make_previous_batch() -> BatchState:
-        return BatchState(scheduled_requests=ScheduledRequests(), sample_state=Mock())
+        return BatchState(
+            scheduled_requests=ScheduledRequests(), sample_state=Mock(nonfinite_requests=[])
+        )
 
     def make_cache_manager(rank: int, gather: Callable[[list], list]) -> KVCacheManagerV2:
         manager = object.__new__(KVCacheManagerV2)

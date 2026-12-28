@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """General-purpose CuTe DSL helpers."""
 
 from typing import Callable, Literal, Optional, Union
@@ -101,17 +103,33 @@ def spin_wait(
     scope: str = "gpu",
     sleep_cycles: int = 150,
     peek_status: Optional[Boolean] = None,
+    relaxed_poll: bool = False,
 ) -> None:
-    """Wait until an acquire-loaded value satisfies the condition."""
+    """Wait until the flag at ``pointer`` satisfies ``condition`` with acquire semantics.
+
+    By default (``relaxed_poll=False``) every poll issues an acquire load. When
+    ``relaxed_poll=True``, polls after an initial acquire miss use relaxed loads
+    followed by a single trailing acquire load once the condition holds.
+    """
     wait_required = Boolean(True)
     if cutlass.const_expr(peek_status is not None):
         wait_required = not peek_status
 
     if wait_required:
-        value = cute.arch.load(pointer, pointer.dtype, sem="acquire", scope=scope)
-        while not condition(value):
-            nanosleep(sleep_cycles)
+        if cutlass.const_expr(relaxed_poll):
             value = cute.arch.load(pointer, pointer.dtype, sem="acquire", scope=scope)
+            if not condition(value):
+                while not condition(value):
+                    if cutlass.const_expr(sleep_cycles > 0):
+                        nanosleep(sleep_cycles)
+                    value = cute.arch.load(pointer, pointer.dtype, sem="relaxed", scope=scope)
+                _ = cute.arch.load(pointer, pointer.dtype, sem="acquire", scope=scope)
+        else:
+            value = cute.arch.load(pointer, pointer.dtype, sem="acquire", scope=scope)
+            while not condition(value):
+                if cutlass.const_expr(sleep_cycles > 0):
+                    nanosleep(sleep_cycles)
+                value = cute.arch.load(pointer, pointer.dtype, sem="acquire", scope=scope)
 
 
 class ReadyFlag:

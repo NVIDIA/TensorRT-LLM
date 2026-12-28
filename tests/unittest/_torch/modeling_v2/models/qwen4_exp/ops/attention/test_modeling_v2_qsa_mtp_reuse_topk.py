@@ -15,11 +15,13 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_mtp_reuse_topk import (  # noqa: E501
     qsa_mtp_reuse_topk as op,
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import certifying, validating  # noqa: E402,F401
 
 assert torch.cuda.is_available(), "qsa_mtp_reuse_topk requires a CUDA device"
@@ -222,7 +224,47 @@ def _check_graph(spec, seed: int) -> None:
         del graph
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+def _qwen4_spec(contexts, drafted) -> dict:
+    """A Qwen4 draft step under IndexShare: one row a request over the engine's 160-row shared
+    buffer (max_batch_size 160) at max_seq_len 262144; the shared buffer's slot layout and the
+    metadata dtypes are the entry's own cells' (the op reads one slot's view)."""
+    return dict(
+        contexts=contexts,
+        drafted=drafted,
+        rows_per_request=1,
+        shared_rows=160,
+        slots=(13, 12),
+        block_topk=512,
+        metadata_dtype=torch.int32,
+        graph_batches=(),
+        max_seq_len=262144,
+    )
+
+
+#: The shapes both Qwen4 ModelCores call this entry with: MTP3's later draft steps, 1 and 2
+#: positions past the draft-extend step that captured the selection.
+_QWEN4_CELLS = (
+    Cell(
+        why="Qwen4 tp1/dep2/dep4 MTP3 draft with IndexShare: 160 requests, drafted 1 and 2",
+        spec=_qwen4_spec(("mixed", 160), (1, 2)),
+    ),
+    Cell(
+        why="Qwen4 tp1/dep2/dep4 MTP3 draft with IndexShare: 1 request at 262138, drafted 2",
+        spec=_qwen4_spec(("explicit", (262138,)), (2,)),
+    ),
+)
+
+#: The shapes each Qwen4 ModelCore calls this entry with beyond its own cells, by ModelCore
+#: directory.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": _QWEN4_CELLS,
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default": _QWEN4_CELLS,
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
+
+
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:44] for c in CELLS])
 def test_certified_cells(cell, certifying):  # noqa: F811
     """Eager at the cell's own request count (bitwise, legal selection, nothing outside
     the views moved), then each of its CUDA-graph request counts."""

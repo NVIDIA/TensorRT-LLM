@@ -87,9 +87,7 @@ class RemoteOpenAIServer:
         if cli_args:
             args += cli_args
         if extra_config:
-            with tempfile.NamedTemporaryFile(mode="w+",
-                                             delete=False,
-                                             delete_on_close=False) as f:
+            with tempfile.NamedTemporaryFile(mode="w+", delete=False) as f:
                 f.write(yaml.dump(extra_config))
                 self.extra_config_file = f.name
             args += ["--extra_llm_api_options", self.extra_config_file]
@@ -279,7 +277,7 @@ class RemoteMMEncoderServer(RemoteOpenAIServer):
 
         self.host = "localhost"
         self.port = port if port is not None else get_free_port()
-        self.rank = os.environ.get("SLURM_PROCID", 0)
+        self.rank = int(os.environ.get("SLURM_PROCID", 0))
         self.log_path = log_path
         self.log_file = None
 

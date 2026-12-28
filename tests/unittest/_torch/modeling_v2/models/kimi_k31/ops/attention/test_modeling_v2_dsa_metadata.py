@@ -20,6 +20,9 @@ from types import MethodType, SimpleNamespace
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention import (
+    dsa_metadata as dsa_metadata_mod,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_metadata import (
     K31DSAtrtllmAttentionMetadata,
 )
@@ -172,3 +175,100 @@ def test_graph_replay_keeps_the_captured_dsl_split_and_its_table(next_n, graph_s
     eager = _dsl_spec_metadata(False, next_n, num_generations=2)
     K31DSAtrtllmAttentionMetadata.prepare_for_spec_decode(eager, torch.tensor([3000, 3000]))
     assert _dsl_split(eager) == eager_split
+
+
+@pytest.mark.parametrize("num_contexts", [0, 2])
+def test_generation_request_indices_in_pool_view(num_contexts):
+    pool = torch.empty((2, 1, 1, 64, 128), dtype=torch.uint8)
+    manager = SimpleNamespace(
+        get_unique_primary_pool=lambda: pool, tokens_per_block=64, head_dim=128
+    )
+    orig_values = [*range(num_contexts), num_contexts, num_contexts, num_contexts + 1]
+    requests = torch.tensor(orig_values, dtype=torch.int32)
+    md = SimpleNamespace(
+        _pool_cache_valid=False,
+        kv_cache_manager=manager,
+        block_table=torch.zeros((num_contexts + 2, 1), dtype=torch.int32),
+        req_idx_per_token=requests,
+        num_contexts=num_contexts,
+        num_ctx_tokens=num_contexts,
+        num_seqs=num_contexts + 2,
+        num_tokens=len(requests),
+    )
+    dsa_metadata_mod.K31DSAtrtllmAttentionMetadata._ensure_pool_view_cached(md)
+    assert md._cached_req_idx_gen.tolist() == [0, 0, 1]
+    assert torch.equal(md._cached_req_idx_ctx, requests[:num_contexts])
+    assert requests.tolist() == orig_values
+    if num_contexts == 0:
+        assert md._cached_req_idx_gen.data_ptr() == requests.data_ptr()
+    else:
+        assert md._cached_req_idx_gen.data_ptr() != requests.data_ptr()
+
+
+@pytest.mark.parametrize("capacity,crossover", [(1_048_576, 163_840), (1_048_832, 196_608)])
+def test_bounded_fp8_verify_preserves_padded_cache_order(capacity, crossover):
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_key_shard import (
+        resolve_key_shard_graph_variant,
+    )
+
+    manager = SimpleNamespace(
+        use_fp4=False, tokens_per_block=64, max_seq_len=capacity, max_blocks_per_seq=16388
+    )
+    mapping = SimpleNamespace(tp_size=16, tp_rank=0, cp_size=1, enable_attention_dp=False)
+    policy = resolve_key_shard_graph_variant(
+        kv_cache_manager=manager,
+        mapping=mapping,
+        sm_count_fn=lambda: 152,
+        separate_full_index_band=True,
+    )
+    assert policy.values(1, 7) == (0, 1, 5, 3, 4)
+    assert policy.replayable(5, [0, 1, 2]) == 2
+    assert policy.replayable(5, [0, 1]) == 0
+    assert policy.replayable(5, [1]) == 1
+    assert (98_304, 5) in policy.capture_passes([capacity], policy.values(1, 7))
+    for cached in (
+        2048,
+        2049,
+        26_374,
+        *range(65_529, 65_547),
+        *range(98_292, 98_317),
+        *range(131_052, 131_090),
+        *range(163_816, 163_848),
+        *range(196_584, 196_616),
+        *range(262_126, 262_152),
+    ):
+        arm = policy.of_step(1, 7, [cached])
+        if cached <= 2048:
+            assert arm == 0
+        elif cached <= 98_296:
+            assert arm == 5
+            assert cached + 8 <= 98_304
+        elif cached < crossover - 16 or crossover <= cached <= 262_136:
+            assert arm == 3
+        elif crossover - 16 <= cached < crossover:
+            assert arm == 0
+        assert arm in policy.values(1, 7)
+        if arm == 3:
+            for offset in range(-8, 9):
+                length = cached + offset
+                assert length <= 262_144
+                assert (length < crossover - 8) == (cached < crossover)
+
+
+@pytest.mark.parametrize("sms", [120, 148])
+def test_middle_fp8_verify_requires_ordered_producer_geometry(sms):
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_key_shard import (
+        resolve_key_shard_graph_variant,
+    )
+
+    manager = SimpleNamespace(
+        use_fp4=False, tokens_per_block=64, max_seq_len=1_048_832, max_blocks_per_seq=16388
+    )
+    mapping = SimpleNamespace(tp_size=16, tp_rank=0, cp_size=1, enable_attention_dp=False)
+    graphs = resolve_key_shard_graph_variant(
+        kv_cache_manager=manager,
+        mapping=mapping,
+        sm_count_fn=lambda: sms,
+        separate_full_index_band=True,
+    )
+    assert graphs.of_step(1, 7, [98_304]) != 3

@@ -44,7 +44,10 @@ from tensorrt_llm import LLM
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm.executor import RequestError
 from tensorrt_llm.executor.request import GenerationRequest
-from tensorrt_llm.executor.zmq_wire.worker_bridge import reset_global_wire_stats
+from tensorrt_llm.executor.zmq_wire.worker_bridge import (
+    reset_global_wire_stats,
+    worker_decode_raw_frame,
+)
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 from tensorrt_llm.llmapi.engine_client.proxy import (
     GenerationExecutorFrontendProxy,
@@ -52,10 +55,17 @@ from tensorrt_llm.llmapi.engine_client.proxy import (
 )
 from tensorrt_llm.llmapi.engine_client.zmq_wire import proxy_send_request
 from tensorrt_llm.llmapi.llm_args import NGramDecodingConfig
-from tensorrt_llm.sampling_params import SamplingParams
+from tensorrt_llm.sampling_params import LogitsProcessor, SamplingParams
 
 from .llm_test_utils import global_kvcache_config, prompts
 from .model_paths import llama_model_path
+
+
+class _NoOpLogitsProcessor(LogitsProcessor):
+    """Picklable custom logits processor that exercises auto-mode pickle fallback."""
+
+    def __call__(self, req_id, logits, token_ids, stream_ptr, client_id):
+        pass
 
 
 def _read_wire_stats(stats_path: pathlib.Path) -> list[dict[str, object]]:
@@ -494,8 +504,10 @@ def test_engine_proto_auto_fallbacks_real_gpu_shared_tensors_and_postproc(
         def send_raw(self, data: bytes) -> None:
             self.sent.append(data)
 
-    # 1. Real GPU CUDA (REBUILD_CUDA) + CPU (REBUILD_CPU) SharedTensorContainer handles must
-    #    fall back cleanly in auto mode without CUDA_ERROR_INVALID_CONTEXT or SHM ENOENT.
+    # 1. Real GPU CUDA (REBUILD_CUDA) + CPU (REBUILD_CPU) SharedTensorContainer handles:
+    #    - v1.2 peers (peer_protocol_minor=2) must fall back cleanly in auto mode without
+    #      CUDA_ERROR_INVALID_CONTEXT or SHM ENOENT.
+    #    - v1.3 peers carry both descriptors natively over the proto wire without consuming them.
     cuda_tensor = torch.arange(16, dtype=torch.float32, device="cuda")
     cuda_dict = SharedTensorContainer.from_tensor(cuda_tensor).dump_to_dict()
     cpu_tensor = torch.arange(16, dtype=torch.float32, device="cpu")
@@ -509,12 +521,23 @@ def test_engine_proto_auto_fallbacks_real_gpu_shared_tensors_and_postproc(
         ),
     )
     cap_q = _CaptureQueue()
-    assert proxy_send_request(cap_q, mixed_req, mode="auto") is False
+    assert proxy_send_request(cap_q, mixed_req, mode="auto", peer_protocol_minor=2) is False
     assert cap_q.sent == []
-    restored_cpu = SharedTensorContainer.from_dict(cpu_dict).get_local_view()
+
+    assert proxy_send_request(cap_q, mixed_req, mode="auto") is True
+    assert len(cap_q.sent) == 1
+    (rebuilt_mixed,) = worker_decode_raw_frame(cap_q.sent.pop(), cap_q.hmac_key)
+    assert isinstance(rebuilt_mixed, GenerationRequest)
+    assert rebuilt_mixed.multimodal_params is not None
+    assert rebuilt_mixed.multimodal_params.multimodal_data is not None
+    rebuilt_cpu = rebuilt_mixed.multimodal_params.multimodal_data["cpu_img"]
+    rebuilt_cuda = rebuilt_mixed.multimodal_params.multimodal_data["cuda_img"]
+    assert rebuilt_cuda["storage_handle"] == cuda_dict["storage_handle"]
+    restored_cpu = SharedTensorContainer.from_dict(rebuilt_cpu).get_local_view()
     assert torch.equal(restored_cpu, cpu_tensor)
 
-    # Pure CPU SharedTensorContainer with a later non-tensor field restores SHM in-place on rollback.
+    # Pure CPU SharedTensorContainer with a later non-tensor field restores SHM in-place on
+    # v1.2 rollback and remains untouched on v1.3 fallback.
     cpu_tensor_rb = torch.arange(32, dtype=torch.float32, device="cpu")
     cpu_dict_rb = SharedTensorContainer.from_tensor(cpu_tensor_rb).dump_to_dict()
     rollback_req = GenerationRequest(
@@ -524,12 +547,15 @@ def test_engine_proto_auto_fallbacks_real_gpu_shared_tensors_and_postproc(
             multimodal_data={"cpu_ok": cpu_dict_rb, "bad_obj": object()}
         ),
     )
+    assert proxy_send_request(cap_q, rollback_req, mode="auto", peer_protocol_minor=2) is False
+    assert cap_q.sent == []
     assert proxy_send_request(cap_q, rollback_req, mode="auto") is False
     assert cap_q.sent == []
     restored_cpu_rb = SharedTensorContainer.from_dict(cpu_dict_rb).get_local_view()
     assert torch.equal(restored_cpu_rb, cpu_tensor_rb)
 
     # Release exported CUDA IPC handle cleanly before spawning LLM workers.
+    SharedTensorContainer.release_dict(cuda_dict)
     del cuda_dict
     del cuda_tensor
 
@@ -555,7 +581,7 @@ def test_engine_proto_auto_fallbacks_real_gpu_shared_tensors_and_postproc(
                 sampling_params=SamplingParams(
                     max_tokens=4,
                     temperature=0.0,
-                    exclude_input_from_output=False,
+                    logits_processor=_NoOpLogitsProcessor(),
                 ),
             )
             assert len(out_fallback.outputs[0].token_ids) > 0
@@ -581,7 +607,7 @@ def test_engine_proto_auto_fallbacks_real_gpu_shared_tensors_and_postproc(
     finally:
         reset_global_wire_stats()
 
-    # 3. Real postprocess worker startup: auto falls back cleanly, strict fails fast.
+    # 3. Real postprocess worker startup: both auto and strict run cleanly via frontend postproc.
     stats_pp = tmp_path / "auto_postproc_stats.jsonl"
     monkeypatch.setenv("TLLM_ENGINE_PROTO_MODE", "auto")
     monkeypatch.setenv("TLLM_ENGINE_PROTO_STATS_PATH", str(stats_pp))
@@ -599,13 +625,21 @@ def test_engine_proto_auto_fallbacks_real_gpu_shared_tensors_and_postproc(
             )
             assert len(pp_out.outputs[0].token_ids) > 0
 
+        stats_pp_strict = tmp_path / "strict_postproc_stats.jsonl"
         monkeypatch.setenv("TLLM_ENGINE_PROTO_MODE", "strict")
-        with pytest.raises(ValueError, match="postprocess workers"):
-            LLM(
-                model=llama_model_path,
-                kv_cache_config=global_kvcache_config,
-                num_postprocess_workers=1,
-                postprocess_tokenizer_dir=llama_model_path,
+        monkeypatch.setenv("TLLM_ENGINE_PROTO_STATS_PATH", str(stats_pp_strict))
+        reset_global_wire_stats()
+        with LLM(
+            model=llama_model_path,
+            kv_cache_config=global_kvcache_config,
+            num_postprocess_workers=1,
+            postprocess_tokenizer_dir=llama_model_path,
+        ) as llm:
+            strict_pp_out = llm.generate(
+                "A B C",
+                sampling_params=SamplingParams(max_tokens=4, temperature=0.0),
             )
+            assert len(strict_pp_out.outputs[0].token_ids) > 0
+        _assert_strict_zero_fallback(stats_pp_strict)
     finally:
         reset_global_wire_stats()

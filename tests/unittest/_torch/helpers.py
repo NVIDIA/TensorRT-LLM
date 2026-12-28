@@ -1,9 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
 import math
 from types import SimpleNamespace
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Tuple, TypeVar
 
 import pytest
 import torch
@@ -11,9 +12,54 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.autotuner import AutoTuner
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
     CUDAGraphRunner, CUDAGraphRunnerConfig)
 from tensorrt_llm.mapping import Mapping
+
+_T = TypeVar("_T")
+
+
+def isolate_autotuner_cache(monkeypatch: pytest.MonkeyPatch) -> AutoTuner:
+    """Install a fresh AutoTuner singleton for the duration of a test.
+
+    Replacing ``AutoTuner._instance`` isolates all mutable state (profiling
+    cache, stats, ``nvmmh_config``, ``_last_capture``, etc.) without enumerating
+    private fields and restores the prior singleton automatically on teardown.
+    """
+    tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", tuner)
+    return tuner
+
+
+def assert_autotuned(tuner: AutoTuner) -> None:
+    """Assert that profiling populated the cache with zero failed tactics."""
+    assert len(tuner.profiling_cache) > 0
+    assert not any(tuner.stats.failed_profiling_count.values())
+
+
+def assert_autotuner_cache_hit(tuner: AutoTuner, fn: Callable[[], _T]) -> _T:
+    """Run ``fn`` and assert every AutoTuner cache lookup hits."""
+    cache = tuner.profiling_cache
+    orig_search = cache.search_cache
+    lookups: List[Tuple[str, bool]] = []
+
+    def tracked_search(*args, **kwargs):
+        custom_op = str(
+            args[0] if args else kwargs.get("custom_op", "<unknown>"))
+        result = orig_search(*args, **kwargs)
+        lookups.append((custom_op, bool(result[0])))
+        return result
+
+    cache.search_cache = tracked_search
+    try:
+        out = fn()
+    finally:
+        cache.search_cache = orig_search
+    misses = [op for op, hit in lookups if not hit]
+    assert lookups and not misses, (
+        f"Expected AutoTuner cache hits, lookups={lookups}, misses={misses}")
+    return out
 
 
 def ceil_div(x: int, y: int) -> int:
@@ -250,7 +296,10 @@ def create_mock_cuda_graph_runner(
         use_mrope: bool = False,
         max_num_tokens: int = 1,
         static_input_ids: Optional[torch.Tensor] = None,
-        static_position_ids: Optional[torch.Tensor] = None):
+        static_position_ids: Optional[torch.Tensor] = None,
+        num_seq_slots: Optional[int] = None):
+    if num_seq_slots is None:
+        num_seq_slots = batch_size
     config = CUDAGraphRunnerConfig(use_cuda_graph=True,
                                    cuda_graph_padding_enabled=False,
                                    cuda_graph_batch_sizes=[batch_size],
@@ -258,6 +307,7 @@ def create_mock_cuda_graph_runner(
                                    batch_size=batch_size,
                                    max_beam_width=1,
                                    max_num_tokens=max_num_tokens,
+                                   num_seq_slots=num_seq_slots,
                                    use_mrope=use_mrope,
                                    spec_config=None,
                                    enable_attention_dp=False,
@@ -404,25 +454,6 @@ def check_breakable_prefill_replay(model: torch.nn.Module, extra_attrs: dict,
             runner.clear()
 
 
-def make_hf_hybrid_cache_for_tests(
-    config,
-    *,
-    max_cache_len: int,
-    max_batch_size: Optional[int] = None,
-    device=None,
-    dtype=None,
-):
-    """Build Hugging Face ``past_key_values`` for hybrid / sliding-window models in tests.
-
-    Transformers v5 removed ``HybridCache`` in favor of ``StaticCache`` for fixed-length
-    pre-allocated KV.
-    """
-    del max_batch_size, device, dtype  # StaticCache doesn't accept these kwargs.
-    from transformers.cache_utils import StaticCache
-
-    return StaticCache(config=config, max_cache_len=max_cache_len)
-
-
 def dspark_markov_chain_logits_reference(base_logits: torch.Tensor,
                                          first_prev_tokens: torch.Tensor,
                                          markov_w1: torch.Tensor,
@@ -549,6 +580,9 @@ def triton_num_compiled(kernel) -> int:
     return sum(len(cache[0]) for cache in caches.values())
 
 
+_COPY_BLOCK = 1024
+
+
 @triton.jit
 def _late_copy_kernel(src_ptr, dst_ptr, n, delay_ns, BLOCK: tl.constexpr):
     # Releases its PDL dependents at entry, then copies after ~delay_ns.
@@ -565,23 +599,48 @@ def _late_copy_kernel(src_ptr, dst_ptr, n, delay_ns, BLOCK: tl.constexpr):
                                       dtype=tl.int64,
                                       is_pure=False,
                                       pack=1)
-    offs = tl.arange(0, BLOCK)
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n
     tl.store(dst_ptr + offs, tl.load(src_ptr + offs, mask=mask), mask=mask)
 
 
-def late_copy(src: torch.Tensor, dst: torch.Tensor, delay_ns: int) -> None:
-    """``dst.copy_(src)`` by a one-program kernel that releases a PDL-launched
-    successor at entry and stores ``dst`` only ~``delay_ns`` later: a
-    successor that reads ``dst`` before its griddepcontrol.wait sees the old
-    values."""
+@triton.jit
+def _copy_without_wait_kernel(src_ptr, dst_ptr, n, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    tl.store(dst_ptr + offs, tl.load(src_ptr + offs, mask=mask), mask=mask)
+
+
+def _check_copy_operands(src: torch.Tensor, dst: torch.Tensor) -> None:
     assert src.is_contiguous() and dst.is_contiguous()
     assert src.dtype == dst.dtype and src.numel() == dst.numel()
-    _late_copy_kernel[(1, )](src,
-                             dst,
-                             src.numel(),
-                             delay_ns,
-                             BLOCK=triton.next_power_of_2(src.numel()))
+
+
+def late_copy(src: torch.Tensor, dst: torch.Tensor, delay_ns: int) -> None:
+    """``dst.copy_(src)`` by a kernel that releases a PDL-launched successor at
+    entry and stores ``dst`` only ~``delay_ns`` later: a successor that reads
+    ``dst`` before its griddepcontrol.wait sees the old values."""
+    _check_copy_operands(src, dst)
+    _late_copy_kernel[(triton.cdiv(src.numel(),
+                                   _COPY_BLOCK), )](src,
+                                                    dst,
+                                                    src.numel(),
+                                                    delay_ns,
+                                                    BLOCK=_COPY_BLOCK)
+
+
+def copy_without_wait(src: torch.Tensor, dst: torch.Tensor) -> None:
+    """``dst.copy_(src)`` launched as a PDL dependent that never executes
+    griddepcontrol.wait: right after ``late_copy`` into ``src``, it reads the
+    values ``src`` held before that copy's delayed stores."""
+    _check_copy_operands(src, dst)
+    _copy_without_wait_kernel[(triton.cdiv(src.numel(), _COPY_BLOCK), )](
+        src,
+        dst,
+        src.numel(),
+        BLOCK=_COPY_BLOCK,
+        # pyrefly: ignore [unexpected-keyword]
+        launch_pdl=True)
 
 
 def chi_square(counts: torch.Tensor,
@@ -624,3 +683,78 @@ def chi_square(counts: torch.Tensor,
         return stat, 1.0
     crit = dof * (1 - 2 / (9 * dof) + z * math.sqrt(2 / (9 * dof)))**3
     return stat, crit
+
+
+class CollectiveChecks:
+    """Record rank-local assertion failures until after collective cleanup.
+
+    Raising inside a lockstep GPU-exchange loop strands peer ranks inside the
+    next collective or barrier. Record checks during the loop, run the normal
+    barrier and close calls, then call ``raise_if_failed()``.
+    """
+
+    def __init__(self, rank: int) -> None:
+        self._rank = rank
+        self._failures: List[str] = []
+
+    def require(self, cond: object, detail: object = "") -> bool:
+        ok = bool(cond)
+        if not ok:
+            self._failures.append(f"rank {self._rank}: {detail}")
+        return ok
+
+    def assert_close(self, *args, **kwargs) -> bool:
+        try:
+            torch.testing.assert_close(*args, **kwargs)
+            return True
+        except AssertionError as exc:
+            self._failures.append(f"rank {self._rank}: {exc}")
+            return False
+
+    def raises(self,
+               exc_type,
+               match: Optional[str],
+               fn: Callable[[], object],
+               detail: object = "") -> bool:
+        try:
+            with pytest.raises(exc_type, match=match):
+                fn()
+            return True
+        except (AssertionError, pytest.fail.Exception) as exc:
+            msg = f"{detail}: {exc}" if detail else str(exc)
+            self._failures.append(f"rank {self._rank}: {msg}")
+            return False
+
+    def raise_if_failed(self) -> None:
+        if self._failures:
+            raise AssertionError("; ".join(self._failures))
+
+
+@contextlib.contextmanager
+def collective_checks(
+    rank: int,
+    *,
+    barrier: Optional[Callable[[], object]] = None,
+    close: Optional[Callable[[], object]] = None,
+    sync_cuda: bool = True,
+) -> Iterator[CollectiveChecks]:
+    """Yield a ``CollectiveChecks`` and run collective cleanup before raising.
+
+    On a normal exit from the ``with`` block, synchronize CUDA when requested,
+    run ``barrier`` and ``close``, then raise any recorded check failures. An
+    unexpected exception raised inside the ``with`` block or in
+    ``torch.cuda.synchronize()`` propagates immediately without running
+    ``barrier``. Peer ranks then wait in their next exchange, MPI collective,
+    or the epilogue ``barrier`` until ``pytest-timeout`` fires. Under a
+    module-scoped worker pool, that timeout can land on a later test in the
+    module. Each suite's worker wrapper prints the traceback, not this helper.
+    """
+    checks = CollectiveChecks(rank)
+    yield checks
+    if sync_cuda:
+        torch.cuda.synchronize()
+    if barrier is not None:
+        barrier()
+    if close is not None:
+        close()
+    checks.raise_if_failed()

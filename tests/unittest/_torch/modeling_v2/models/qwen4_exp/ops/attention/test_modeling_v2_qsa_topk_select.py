@@ -10,6 +10,7 @@ permutation, which the op leaves unspecified.
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_topk_select import (  # noqa: E501
     TopkExpectation,
 )
@@ -18,6 +19,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_topk_sel
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import certifying, validating  # noqa: E402,F401
 
 assert torch.cuda.is_available(), "qsa_topk_select requires a CUDA device"
@@ -88,7 +90,84 @@ def _build(spec: dict, seed: int):
     return logits, row_starts, row_ends, indices, index_topk
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+#: Qwen4's score tables: `[rows, table pages x 8]` fp32, one column per 4-token group of the
+#: engine's QSA table -- 32772 pages (262176 columns) at max_seq_len 1048576, and the narrower
+#: tables a rank's KV pool caps it to. 16 decode requests: an empty window, one block, 511 / 512
+#: / 513 blocks around the budget, the 1048576-token envelope's last position, ten spread between.
+_QWEN4_DECODE_POSITIONS = (2, 3, 2046, 2047, 2051, 1048575) + tuple(
+    4096 + 104000 * i for i in range(10)
+)
+#: 16 MTP3 verify requests at a 217856-column table, 4 consecutive positions each: one from
+#: position 0, two straddling the budget, one ending at the table's last column, 12 spread between.
+_QWEN4_VERIFY_STARTS = (0, 2040, 2044, 217856 * 4 - 4) + tuple(8192 + 70000 * i for i in range(12))
+
+
+def _qwen4_cell(why: str, rows: int, cols: int, windows) -> Cell:
+    return Cell(
+        why=why,
+        spec=dict(
+            rows=rows,
+            cols=cols,
+            index_topk=BLOCK_TOPK,
+            windows=windows,
+            logits="relu",
+            tail="nan",
+        ),
+    )
+
+
+#: The shapes both Qwen4 ModelCores call this entry with (per row and replicated across
+#: attention ranks, so the layout changes only the row count and the table's width).
+_QWEN4_CELLS = (
+    _qwen4_cell(
+        "Qwen4 tp2/tep2/tp4/tep4 decode, 1 row at the 262176-column table's last position",
+        1,
+        262176,
+        ("positions", (1048575,)),
+    ),
+    _qwen4_cell(
+        "Qwen4 tp2/tep2 decode, 16 rows at 262176 columns: empty to full-envelope windows",
+        16,
+        262176,
+        ("positions", _QWEN4_DECODE_POSITIONS),
+    ),
+    _qwen4_cell(
+        "Qwen4 dep2 MTP3 verify, 16 requests x 4 = 64 rows at 217856 columns",
+        64,
+        217856,
+        ("positions", tuple(s + j for s in _QWEN4_VERIFY_STARTS for j in range(4))),
+    ),
+    _qwen4_cell(
+        "Qwen4 tp4/tep4 prefill chunk, 4096 rows at 262176 columns (positions 28672..32767)",
+        4096,
+        262176,
+        ("chunk", 28672),
+    ),
+    _qwen4_cell(
+        "Qwen4 tp1/dep2/dep4 prefill chunk, 8192 rows at 208096 columns (positions 0..8191)",
+        8192,
+        208096,
+        ("chunk", 0),
+    ),
+    _qwen4_cell(
+        "Qwen4 tp1 prefill step, 10944 rows at 194176 columns (positions 21824..32767)",
+        10944,
+        194176,
+        ("chunk", 21824),
+    ),
+)
+
+#: The shapes each Qwen4 ModelCore calls this entry with beyond its own cells, by ModelCore
+#: directory.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": _QWEN4_CELLS,
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default": _QWEN4_CELLS,
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
+
+
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:44] for c in CELLS])
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     certifying(op)
     args = _build(cell.spec, seed=sum(map(ord, cell.why)))

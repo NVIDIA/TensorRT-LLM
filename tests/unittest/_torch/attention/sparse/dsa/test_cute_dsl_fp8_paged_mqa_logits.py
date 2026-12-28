@@ -153,10 +153,11 @@ def _generate_test_data(
 
 
 @skip_not_sm100
-def test_cute_dsl_fp8_paged_mqa_logits_cold_compile_traces_kernel(monkeypatch):
-    """A cache miss traces the kernel body and produces the reference logits."""
-    from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import \
-        CuteDSLPagedMQALogitsRunner
+def test_cute_dsl_fp8_paged_mqa_logits_cold_compile_traces_kernel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A runner cache miss compiles the 16-head kernel and yields exact integer logits."""
+    from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import CuteDSLPagedMQALogitsRunner
     from tensorrt_llm.deep_gemm import get_paged_mqa_logits_metadata
 
     monkeypatch.setattr(CuteDSLPagedMQALogitsRunner, "kernel_cache", {})
@@ -170,10 +171,8 @@ def test_cute_dsl_fp8_paged_mqa_logits_cold_compile_traces_kernel(monkeypatch):
         max_model_len=128,
         use_int_data=True,
     )
-    num_sms = torch.cuda.get_device_properties(0).multi_processor_count
-    schedule_meta = get_paged_mqa_logits_metadata(
-        data["context_lens"].unsqueeze(-1), 64, num_sms
-    )
+    num_sms = torch.cuda.get_device_properties(data["q_fp8"].device).multi_processor_count
+    schedule_meta = get_paged_mqa_logits_metadata(data["context_lens"].unsqueeze(-1), 64, num_sms)
     expected = paged_mqa_logits_quantized(
         data["q_fp8"],
         data["kv_fp8"],

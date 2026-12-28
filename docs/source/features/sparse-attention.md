@@ -364,6 +364,9 @@ DeepSeek-V4.1 selects `CSA2SparseAttentionConfig` from its checkpoint. Keep
 checkpoint compression ratios, KV/index source ownership, window and Top-K
 geometry intact; CSA2 is model-native rather than a switch for arbitrary MLA models.
 
+CSA2 automatically checks for page changes on the CPU during steady decode.
+It uses NumPy when the native check is unavailable or the inputs are unsupported.
+
 ```yaml
 sparse_attention_config:
   algorithm: csa2
@@ -371,14 +374,36 @@ sparse_attention_config:
 
 | Constraint | CSA2 support |
 |---|---|
-| Hardware | SM100 family: native trtllm-gen. SM90 (FlashMLA BF16) and SM120/121 (FlashInfer BF16 FA2) only for checkpoints without candidate-consumer layers |
+| Hardware | SM100 family: PrimTS on SM100/103/107 with `dtype: fp8`, native trtllm-gen otherwise (see the KV-cache dtypes below). SM90 (FlashMLA BF16) and SM120/121 (FlashInfer BF16 FA2) only for checkpoints without candidate-consumer layers |
 | Attention shape | One KV head, 512-dimensional queries/values, 448 non-RoPE and 64 RoPE channels; checkpoint-defined Q heads |
 | Compression | Ratios `0` (SWA only), `1`, `2`; checkpoint-defined shared KV/index sources |
 | KV-cache block size | `128` or `256` tokens |
-| Persistent cache | Fixed E4M3 SWA, NVFP4 main/index records; `dtype` selects compute staging |
+| Persistent cache | SWA records selected by `dtype` (see the KV-cache dtypes below); NVFP4 main/index records |
 | Staging | BF16; FP8 on native trtllm-gen without packed attention via `dtype: fp8` or `fp8_ds_mla` |
 | Parallelism | TP/EP and attention DP; PP/CP and disabled-layer masks unsupported |
 | Runtime | Chunked prefill, prefix reuse, overlap and CUDA graphs; embedded DSpark linear verification; tree verification and `kv_cache_config.enable_kv_pool_rebalance` unsupported |
+
+`kv_cache_config.dtype` selects the persistent SWA record and, unless
+`TRTLLM_CSA2_COMPUTE_BACKEND` names a provider, the attention provider on
+SM100/103/107. `fp8` and `fp8_ds_mla` are different formats:
+
+| `kv_cache_config.dtype` | Persistent SWA row (512 channels) | Default provider on SM100/103/107 | Native trtllm-gen generation |
+|---|---|---|---|
+| `fp8` | 512 E4M3 bytes at one process-wide power-of-two scale: unit by default, saturating at ±448; `TRTLLM_CSA2_SWA_FP8_AMAX` names the largest magnitude to hold | PrimTS | Stages every generation step |
+| `fp8_ds_mla` | 528 bytes: 512 E4M3 bytes and 16 UE8M0 scales, one per 32 channels | Native trtllm-gen | Fused decode (64 query heads) and direct decode read the packed caches |
+| `auto`, `bfloat16` | 528 bytes, as for `fp8_ds_mla` | Native trtllm-gen | Fused decode (64 query heads); other tiles stage in BF16 |
+
+To serve DeepSeek-V4.1 on the native provider with per-group SWA scales, use
+`dtype: fp8_ds_mla`. `TRTLLM_CSA2_COMPUTE_BACKEND=trtllm` or `prims_ts` overrides
+the default provider for any dtype; PrimTS reads both SWA records. Context and
+generation instances of a disaggregated deployment must use the same dtype, and with
+`fp8` the same `TRTLLM_CSA2_SWA_FP8_AMAX` storage scale: a peer whose SWA records differ
+is rejected when it registers.
+
+CSA2 context preparation uses the main Python bindings to pack shared KV staging
+offsets and scan mapped page-table bounds on the CPU. Small shared plans are
+packed in Python. Packing and page scanning fall back independently when their
+native helper is unavailable or declines the input.
 
 Candidate-consumer layers (index-source layers after the checkpoint's
 `candidate_source_layer_id`; the released checkpoint has them) score their
@@ -413,6 +438,37 @@ deploying bounded replay or optional packed/approximate selector paths. Include
 fresh prompts, reused prefixes, chunk boundaries and speculative verification;
 component tests of cache bytes and graph replay do not establish whole-model
 accuracy or end-to-end disaggregated-serving support.
+
+##### ModelingV2 targets on GB300
+
+On SM103 (GB300), DeepSeek-V4.1-Flash-NVFP4 checkpoints (NVFP4 routed experts,
+FP8 or MXFP4 Engram tables) are served by default by the ModelingV2 targets of
+`tensorrt_llm/_torch/modeling_v2/models/deepseek_v41` instead of the built-in
+model, at three parallel layouts:
+
+| Target | Layout |
+|---|---|
+| `flash_nvfp4__sm_103__dep2` | 2 ranks, attention DP, MoE EP2 (the context role; no speculative decoding) |
+| `flash_nvfp4__sm_103__dep` | 8 or 32 ranks, attention DP, MoE EP over every rank; DSpark or no speculation |
+| `flash_nvfp4__sm_103__tep8_moe_tp4_ep2` | 8 ranks, tensor-parallel attention, MoE TP4 x EP2; DSpark or no speculation |
+
+They need an FP8 KV cache of 528-byte scaled SWA records
+(`kv_cache_config.dtype: fp8_ds_mla`) with 128-token blocks,
+and a checkpoint with a vision tower only with `disable_mm_encoder: true`
+(image requests are then refused). A deployment with a setting a target does
+not implement runs the built-in model instead, with a log line naming the
+setting: other MoE backends (each target runs AUTO and the backend it
+implements: CUTEDSL for `dep2`, TRTLLM or MEGAMOE_CUTEDSL for `dep`, TRTLLM
+for `tep8_moe_tp4_ep2`), expert load balancers other than MegaMoE's static and
+warmup placement, low-precision MoE combine where a target combines in bf16,
+the CSA2 options `use_fp8_staging: false`, `use_cute_dsl_paged_mqa_logits`,
+`use_gvr_emission` and the temporal-hint GVR engine, `FORCE_DETERMINISTIC`,
+LoRA, `torch_compile_config`, piecewise prefill CUDA graphs, dummy weights, the
+Ray orchestrator, `bounded_replay_on_generation`, and more than 13 DSpark
+drafts per step. The full list is `limits.py` of that family.
+
+Set `modeling_v2: off` to serve these layouts with the built-in model, or
+`modeling_v2: require` to fail instead of falling back.
 
 #### MiniMax-M3 Block-Sparse GQA
 

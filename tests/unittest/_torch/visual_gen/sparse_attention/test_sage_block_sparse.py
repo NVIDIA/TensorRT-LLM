@@ -33,6 +33,7 @@ from tensorrt_llm._torch.attention.backends.sparse.params import (
     SparseBackendForwardArgs,
 )
 from tensorrt_llm._torch.visual_gen.attention.backends.sparse.sol import predictor as sol_predictor
+from tensorrt_llm._torch.visual_gen.attention.backends.sparse.sol.backend import SOLTrtllmAttention
 from tensorrt_llm._torch.visual_gen.attention.backends.sparse.vsa.metadata import (
     VSAMetadataBuilder,
     set_vsa_forward_context,
@@ -119,11 +120,13 @@ def _sol(
     phase: _SolPhase = "proxy",
     k_block_size: int | None = None,
     smooth_v: bool = False,
-) -> TrtllmAttention:
+) -> SOLTrtllmAttention:
     sparse_config = SolAttentionConfig(
         tau=-1.0e6 if phase == "exact" else 1.0e6, disabled_until_timestep=0.6
     )
-    return _backend(qk_dtype, sparse_config, k_block_size=k_block_size, smooth_v=smooth_v)
+    backend = _backend(qk_dtype, sparse_config, k_block_size=k_block_size, smooth_v=smooth_v)
+    assert isinstance(backend, SOLTrtllmAttention)
+    return backend
 
 
 def _inputs(seq_len: int, *, seed: int = 20260921) -> tuple[torch.Tensor, ...]:
@@ -188,7 +191,7 @@ def _assert_sparse_sage_active(
     assert isinstance(quant_config, SageQuantAttentionConfig)
     qk_dtype = torch.int8 if quant_config.qk_dtype == "int8" else torch.float8_e4m3fn
     for wrapper in wrappers:
-        state = wrapper._plan_state
+        state = wrapper.plan_state
         assert state is not None and state.sage is not None
         assert state.use_block_sparse
         assert state.use_proxy_routes == proxy
@@ -350,7 +353,7 @@ def test_sage_smooth_v_matches_unquantized_attention(case: str) -> None:
     wrappers = _sparse_wrappers(candidate)
     assert wrappers, "V smoothing bypassed the PrimTS kernels"
     for wrapper in wrappers:
-        state = wrapper._plan_state
+        state = wrapper.plan_state
         assert state.sage is not None and state.sage.v_mean
         assert state.use_block_sparse == (case == "sol_proxy")
     _assert_parity(actual, expected, label=f"Sage fp8 smooth_v, {case}", qk_dtype="fp8")

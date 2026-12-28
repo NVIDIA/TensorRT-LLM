@@ -65,6 +65,7 @@ public:
     std::optional<NodeRef> nodeRef; // present → scheduled for eviction
     //! Dedupes the pages of one batched call: the StorageManager::nextVisitStamp() of the last call that took it.
     uint64_t visitStamp = 0;
+    bool hostDropHandled{false}; //!< Set once eviction has handed this page off, so its destruction does not again.
 
     Page(StorageManager* mgr, LifeCycleId lc, CacheLevel level, Priority prio);
 
@@ -275,6 +276,12 @@ public:
     {
         return mUniqLock != nullptr;
     }
+
+    //! Number of pointer-chasing prefetch stages issued before releasing a block group.
+    static constexpr int kReleasePrefetchStages = 5;
+
+    //! Prefetch stage `stage` of this lock's release chain (UniqPageLock -> PageHolder -> Page -> Block).
+    void prefetchForRelease(int stage) const noexcept;
 
 private:
     // Internal helpers that update KvCache page index tables.

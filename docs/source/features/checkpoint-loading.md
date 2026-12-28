@@ -408,15 +408,30 @@ The experimental `checkpoint_io_policy` option controls how the built-in HF
 loader reads SafeTensors files from storage into GPU memory. It provides
 options to speed up weight loading via efficient streaming from storage.
 
-- `native`: It reads the checkpoint files into the OS page cache if there is
-  enough CPU memory. It then opens each tensor via mmap and loads them to GPU.
-  There could be many read contentions.
+- `native`: It starts no background reader threads. It reads the checkpoint
+  files into the OS page cache if there is enough CPU memory. It then maps
+  each file one time, and loads each tensor to GPU through a view of that
+  mapping. There could be many read contentions. For the model families that
+  load their checkpoint lazily, each rank then reads only the tensors that it
+  loads. It does not read the files first for a model that drops the page
+  cache of its checkpoint files while it loads them.
 - `rank_striped_read_ahead`: It divides the checkpoint files into pieces and
   reads each piece into the OS page cache while copying tensors to GPU at the
   same time. This assumes most tensors being copied are from the OS page cache.
-  It runs only when the whole checkpoint fits in the available host memory,
-  minus some headroom. Otherwise it falls back to `native`. Inside a
-  memory-limited cgroup, file-backed page cache charged to it, such as
+  It runs only when the bytes that a node reads fit in the available host
+  memory, minus some headroom. Otherwise it falls back to `native`. The bytes
+  that a node reads are as follows:
+  - Whole files, when the whole checkpoint fits in that memory.
+  - Whole files, when a rank on the node loads the full model, with no
+    pipeline parallelism (PP) and no expert parallelism (EP).
+  - Only the byte ranges of the tensors that the ranks on the node load, when
+    the whole checkpoint does not fit and each rank loads a part of the model.
+    A rank loads the decoder layers of its PP stage and the experts of its EP
+    rank. With the MoE load balancer, a rank can load each expert, so EP does
+    not decrease the byte ranges. Each node reads the tensors that have no
+    decoder layer and no expert in their name.
+
+  Inside a memory-limited cgroup, file-backed page cache charged to it, such as
   checkpoints that earlier loads left cached, counts as available, as it does
   for host memory, because the kernel reclaims it before the cgroup runs out
   of memory.
@@ -425,6 +440,10 @@ options to speed up weight loading via efficient streaming from storage.
   reclaim for the limit keeps it or takes it last.
 - `auto` (default): use `rank_striped_read_ahead` when the load supports it,
   and `native` I/O otherwise.
+- `model_streamer` (prototype): It streams the SafeTensors files that each
+  node needs to GPU using NVIDIA DSX AI Factory
+  [Model Streamer](https://github.com/dsx-ai-factory/model-streamer). See
+  [Model Streamer](#model-streamer) for more details.
 
 Apart from built-in HF checkpoint and built-in checkpoint loader, to enable
 non-native I/O policy, the following must all be true:
@@ -449,8 +468,8 @@ is a refresh.
   seconds. A burst of faults queues one refresh, which starts when the wait
   ends.
 - Memory check: before each refresh, the reader checks again that the
-  available host memory can hold the full checkpoint plus the startup
-  headroom. If the check fails, or the reader cannot read the memory status,
+  available host memory can hold the bytes that the node reads plus the
+  startup headroom. If the check fails, or the reader cannot read the memory status,
   the refresh stays queued and the reader checks again at later polls. A
   warning is logged once each time a refresh starts to wait on memory. This
   check is conservative and does not reserve memory: memory charged to a
@@ -458,6 +477,24 @@ is a refresh.
   a refresh even when only a small part of the checkpoint is missing from the
   page cache.
 - Tensor copies to GPU continue while a refresh waits.
+
+### Model Streamer
+
+With `checkpoint_io_policy=model_streamer`, NVIDIA DSX AI Factory Model
+Streamer is used to stream weights directly from SafeTensors files to each node.
+This is usually faster than the above I/O policies. It requires Model Streamer
+0.18.0 or later, via `pip install "tensorrt-llm[model-streamer]"`.
+Support for this policy among the existing LLM models is limited. We are in the
+process of expanding it.
+
+Two modes of Model Streamer are supported:
+- Non-distributed mode: set the environment variable `RUNAI_STREAMER_DIST=0`,
+  and it streams the tensor weights to each GPU independently.
+- Intra-node distributed mode (the default): the GPUs of a node collaborate on
+  weight streaming via a `torch.distributed` group.
+
+`model_streamer` does not fall back to `native` or `rank_striped_read_ahead`
+if the policy fails due to an unsupported configuration or an I/O error.
 
 ### Logs
 
@@ -477,12 +514,24 @@ started.
 like communication error, it could fall back to `native`.
 - `fallback_reason`: why loading switched to native I/O.
 
-The `/server_info` response also reports these five fields in
-`startup_metrics.model_loader`: `checkpoint_io_policy` for the target
+Prototype use of Model Streamer has its own logs for debugging:
+
+```text
+Model Streamer metrics for rank <rank>: model_streamer_seconds=<seconds>, model_streamer_node_tensors=<count>, model_streamer_node_bytes=<bytes>, model_streamer_batches=<count>, model_streamer_rank_tensors=<count>
+```
+
+- `model_streamer_seconds`: the time to stream all batches.
+- `model_streamer_node_tensors` and `model_streamer_node_bytes`: what the node
+  streamed for all its ranks.
+- `model_streamer_batches`: the number of batches that the model's plan asked for.
+- `model_streamer_rank_tensors`: the tensors that this rank loads.
+
+The `/server_info` response also reports the five checkpoint I/O policy fields
+in `startup_metrics.model_loader`: `checkpoint_io_policy` for the target
 checkpoint read, and `draft_checkpoint_io_policy` for a separate draft
-checkpoint read. The value is `null` when the built-in HF weight loader did not
-read the checkpoint from storage, for example with preloaded weights, a custom
-weight loader, or a GMS reader.
+checkpoint read. The value can be `null` when the built-in HF weight loader did not
+read the checkpoint from storage, for example with `model_streamer`, preloaded
+weights, a custom weight loader, or a GMS reader.
 
 ## Releasing the Page Cache After Loading
 
@@ -493,7 +542,14 @@ drops a file's cached pages once its lock has been idle for
 hundred GB, and the kernel's compaction of the freed memory, can land about 10
 minutes into serving, where host threads that touch pages under migration stall.
 
-`TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE=1` (default: off) moves both into startup.
+`TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE` moves both into startup:
+- unset or `0` (the `ModelLoader` default, preserving host page cache for
+  non-serving `LLM(...)` runs): off.
+- `1`: always drop after loading.
+- `auto`: drop Lustre-backed checkpoint files (resolving symlinks) when this node's Lustre
+  client expires idle locks within 10 minutes (`lru_max_age <= 600000` ms, the
+  default of Lustre 2.16 and later clients).
+
 Once every rank of the server on a node has finished loading, rank 0 of the node
 advises the kernel to drop (`POSIX_FADV_DONTNEED`) the page cache of the
 top-level files of every directory the load read checkpoint files from: the
@@ -508,12 +564,34 @@ nothing. The time spent is reported as the
 - Other servers on the node that read the same files are not coordinated with.
 - The setting is ignored when MPI is disabled (`TLLM_DISABLE_MPI=1`, as under Ray).
 
-Perf-sanity turns it on for its GB300 servers on nodes whose Lustre client ages
-idle locks out within 10 minutes (`lru_max_age` of at most 600000 ms), as on
-oci-jhb and oci-aga. It sets it through `env_overrides` in the generated server
-config, which every rank applies before loading, and leaves DWDP context
-instances out. A server's YAML `env_vars`, then the job's environment, take
+PyTorch `trtllm-serve <model>` (HTTP and `--grpc`) and `disaggregated_mpi_worker`
+propagate the effective `TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE` setting through
+`env_overrides` so existing MPI workers see the same mode as rank 0: an explicit
+server YAML `env_overrides` value takes precedence, then the CLI process
+environment, then the default (`auto`, or `0` when `disaggregated_mpi_worker`
+hosts multiple server instances on the same physical node). Encoder subcommands
+(`embeddings`, `rerank`, and `mm_embedding_serve`) keep `ModelLoader`'s default
+of `0`. If you launch multiple
+separate `trtllm-serve` processes on one physical host (for example, single-node
+disaggregated serving with separate processes or multiple replicas sharing a
+checkpoint), setting `TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE=0` prevents one
+server from dropping pages another is still reading (at the risk of a
+lock-expiry drop ~10 minutes into serving on short-lock Lustre), whereas `1` or
+`auto` moves the drop into startup for co-launched servers at the cost of a
+re-read by the slower loader (a server started while another is already serving
+runs its release during that peer's serving). Perf-sanity sets `1` for its GB300
+servers on short-lock Lustre nodes (`lru_max_age <= 600000` ms), defaults DWDP
+context instances to `0` unless the job's environment sets
+`TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE`, and gives single-node disaggregated
+(`hardware.single_node: true`) servers the job's value if exported, else `1` on
+short-lock GB300 nodes, else `0`. A
+server's YAML `env_vars` / `env_overrides`, then the job's environment, take
 precedence.
+
+`trtllm-bench` sets it to `1` through `env_overrides`, so that a later drop of
+the checkpoint's pages does not land in its measurement. A value in the
+environment or in the `--config` file's `env_overrides` takes precedence; `0`
+keeps the page cache.
 
 ## Startup Telemetry
 

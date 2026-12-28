@@ -61,6 +61,7 @@ class WorkflowState:
     slug: str = ""
     branch: str = ""
     devices: list[int] = field(default_factory=list)
+    starting_commit: str = ""
 
 
 def load_state(path: Path) -> WorkflowState:
@@ -84,6 +85,7 @@ def load_state(path: Path) -> WorkflowState:
         verdict=str(data.get("verdict", "")),
         slug=str(data.get("slug", "")),
         branch=str(data.get("branch", "")),
+        starting_commit=str(data.get("starting_commit", "")),
         devices=[int(d) for d in data.get("devices", [])],
     )
 

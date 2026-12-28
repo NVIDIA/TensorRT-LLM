@@ -264,6 +264,8 @@ def test_module_continuation_decode_and_verify(conv_mode: str) -> None:
         torch.testing.assert_close(convs[1], convs[0], rtol=0, atol=0)
         batch.metadata.has_initial_states.fill_(True)
         batch.metadata.use_initial_states = True
+    from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import KDAVerifyMode
+
     for _ in range(3):
         x = torch.randn(batch.n, hidden, device="cuda", dtype=torch.bfloat16) * 0.1
         outputs = [
@@ -273,7 +275,10 @@ def test_module_continuation_decode_and_verify(conv_mode: str) -> None:
                 state,
                 batch.indices,
                 batch.metadata,
-                SimpleNamespace(kda_k_cache=None, has_kda_replay_caches=False),
+                SimpleNamespace(
+                    kda_k_cache=None,
+                    kda_verify_mode=KDAVerifyMode.INTERMEDIATE,
+                ),
                 ssm_state_indices=batch.indices,
             )
             for module, conv, state in zip((baseline, candidate), convs, states)
@@ -286,7 +291,7 @@ def test_module_continuation_decode_and_verify(conv_mode: str) -> None:
     for module, conv, state in zip((baseline, candidate), convs, states):
         cache = SimpleNamespace(
             kda_k_cache=None,
-            has_kda_replay_caches=False,
+            kda_verify_mode=KDAVerifyMode.INTERMEDIATE,
             intermediate_conv_window=torch.empty(
                 batch.n, steps, 3 * heads * 128, 3, device="cuda", dtype=torch.bfloat16
             ),
@@ -305,7 +310,7 @@ def test_module_continuation_decode_and_verify(conv_mode: str) -> None:
 @torch.inference_mode()
 def test_graph_replay_refreshes_packed_lengths(mode: str, conv_mode: str) -> None:
     candidate = make_attention(6, hidden_size=768)
-    candidate._dispatch.prefill_mode = mode
+    setattr(candidate._dispatch, "prefill_mode", mode)
     candidate._fuse_prefill_conv = conv_mode == "fused_all"
     batch = make_batch(6, [17, 65], hidden_size=768, initial="mixed")
     batch.metadata.kda_max_seqlen = sum([17, 65])

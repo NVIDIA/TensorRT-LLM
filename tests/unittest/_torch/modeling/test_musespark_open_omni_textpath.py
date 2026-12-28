@@ -1340,39 +1340,89 @@ def test_the_merge_hooks_are_the_raw_embedding_and_the_embed_carrying_ids():
     assert wrapper.embedding_dtype == llm.model.embed_tokens.weight.dtype
 
 
-def test_spec_metadata_and_lora_params_reach_the_decoder():
+def test_speculative_decoding_and_lora_arguments_reach_the_decoder():
     """The mixin's default `get_language_model_extra_forward_kwargs` returns `{}`.
 
-    The decoder's `forward` defaults both arguments to None rather than
-    complaining, so dropping them would be silent.
+    The decoder's `forward` defaults these arguments to None rather than
+    complaining, so dropping them would be silent. A one-engine drafter needs
+    `resource_manager` to find the KV cache manager it shares with the target,
+    and `orig_input_ids` for the prompt's tokens when media replaced
+    `input_ids` with `inputs_embeds`.
     """
     llm = _RecordingLLM()
     wrapper = _wrapper_with(llm)
 
     spec = object()
     lora = {"whatever": 1}
+    resource_manager = object()
+    raw_input_ids = torch.arange(3, dtype=torch.int32)
     extra = wrapper.get_language_model_extra_forward_kwargs(
-        raw_input_ids=None,
+        raw_input_ids=raw_input_ids,
         position_ids=None,
         mm_inputs=None,
         spec_metadata=spec,
         lora_params=lora,
+        resource_manager=resource_manager,
         text_token_indices=None,
     )
 
-    assert extra == {"spec_metadata": spec, "lora_params": lora}
+    assert extra == {
+        "spec_metadata": spec,
+        "lora_params": lora,
+        "resource_manager": resource_manager,
+        "orig_input_ids": raw_input_ids,
+    }
 
     # And end to end through the mixin's forward: the decoder stub records them.
+    input_ids = torch.arange(3, dtype=torch.int32)
     wrapper.forward(
         attn_metadata=_attn(num_contexts=0, num_generations=1),
-        input_ids=torch.arange(3, dtype=torch.int32),
+        input_ids=input_ids,
         position_ids=torch.arange(3, dtype=torch.int32),
         spec_metadata=spec,
         lora_params=lora,
+        resource_manager=resource_manager,
     )
     call = llm.calls[0]
     assert call["spec_metadata"] is spec
     assert call["lora_params"] is lora
+    assert call["resource_manager"] is resource_manager
+    assert call["orig_input_ids"] is input_ids
+
+
+def test_a_media_step_passes_the_prompt_ids_beside_the_merged_embeddings(monkeypatch):
+    """Once media is merged, the decoder gets `inputs_embeds` and no `input_ids`.
+
+    A one-engine drafter then reads the prompt's token IDs from
+    `orig_input_ids`. The merge itself is stubbed: this pins what the wrapper
+    hands the decoder after it.
+    """
+    from tensorrt_llm._torch.models.modeling_multimodal_mixin import (  # noqa: PLC0415
+        PreparedLlmInputs,
+    )
+
+    llm = _RecordingLLM()
+    wrapper = _wrapper_with(llm)
+    input_ids = torch.arange(5, dtype=torch.int32)
+    merged = torch.zeros(5, llm.config.hidden_size)
+    monkeypatch.setattr(
+        wrapper,
+        "prepare_multimodal_inputs",
+        lambda **kwargs: PreparedLlmInputs(input_ids=None, inputs_embeds=merged),
+    )
+
+    wrapper.forward(
+        attn_metadata=_attn(num_contexts=1),
+        input_ids=input_ids,
+        position_ids=torch.arange(5, dtype=torch.int32),
+        spec_metadata=object(),
+        multimodal_params=[object()],
+    )
+
+    call = llm.calls[0]
+    assert call["input_ids"] is None
+    assert call["inputs_embeds"] is merged
+    assert call["orig_input_ids"] is input_ids
 
 
 def test_the_mixins_opt_in_features_stay_off():
@@ -1389,6 +1439,44 @@ def test_the_mixins_opt_in_features_stay_off():
 
     assert Omni.supports_encoder_cache is False
     assert Omni.supports_mm_encoder_item_scheduling is False
+
+
+def test_the_wrapper_opts_into_breakable_prefill_graphs():
+    """The engine refuses breakable prefill for a mixin model without the flag."""
+    from tensorrt_llm._torch.models.modeling_musespark_open_omni import (  # noqa: PLC0415
+        MuseSparkForConditionalGeneration as Omni,
+    )
+
+    assert vars(Omni)["supports_multimodal_breakable_cuda_graph"] is True
+
+
+def test_text_and_media_steps_stage_the_same_breakable_body_inputs():
+    """Text and media steps replay one captured decoder body.
+
+    Both stage `[num_tokens, hidden_size]` raw embeddings and no token IDs, so
+    neither kind of step falls back to eager for having a different input
+    tree. Text rows are the raw embedding: the decoder body applies its norm
+    itself.
+    """
+    llm = _RecordingLLM()
+    with torch.no_grad():
+        llm.model.embed_tokens.weight.normal_()
+    wrapper = _wrapper_with(llm)
+    input_ids = torch.tensor([1, 2, 3])
+    text = {"input_ids": input_ids, "inputs_embeds": None}
+    media = {"input_ids": None, "inputs_embeds": torch.randn(3, llm.config.hidden_size)}
+
+    staged_text = wrapper.prepare_breakable_cuda_graph_inputs(text)
+    staged_media = wrapper.prepare_breakable_cuda_graph_inputs(media)
+
+    assert staged_text.keys() == staged_media.keys()
+    assert staged_text["input_ids"] is None and staged_media["input_ids"] is None
+    assert staged_text["inputs_embeds"].shape == staged_media["inputs_embeds"].shape
+    assert staged_text["inputs_embeds"].dtype == staged_media["inputs_embeds"].dtype
+    torch.testing.assert_close(
+        staged_text["inputs_embeds"], llm.model.embed_tokens(input_ids), atol=0, rtol=0
+    )
+    assert text["input_ids"] is input_ids
 
 
 # -- encoder row order ------------------------------------------------------

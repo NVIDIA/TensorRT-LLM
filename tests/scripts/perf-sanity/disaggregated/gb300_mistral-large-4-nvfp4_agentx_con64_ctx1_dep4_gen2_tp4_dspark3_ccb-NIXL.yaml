@@ -1,0 +1,138 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Mistral Large 4 NVFP4 (MistralLarge4ForCausalLM) on GB300, AgentX agentic
+# trace-replay benchmark — medium-concurrency Pareto frontier point
+# (`b_dep4_2xtp4_c64` from final_bd54aa6bb3_x90):
+#   - 1P2D: 1 x DEP4 ctx (1 node, 4 GPUs) + 2 x TP4 gen (2 nodes, 8 GPUs) = 12 GPUs,
+#     concurrency 64, max_seq_len 1,048,576, DSpark K=3 with forced acceptance 1.772
+#     (total acceptance length 2.772), stream_interval 1, conversation + subagent
+#     affinity on ctx and load-balancing across the two TP4 gen servers.
+metadata:
+  model_name: mistral_large_4_nvfp4
+  precision: fp4
+  model_dir_name: Mistral-Large-4-1T-A52B-NVFP4
+  supported_gpus:
+  - GB300
+  script_file: disaggr_torch.slurm
+  benchmark_type: agentx
+slurm:
+  script_file: disaggr_torch.slurm
+  partition: <partition>
+  account: <account>
+  job_time: 04:00:00
+  job_name: unified-benchmark
+  extra_args: --gres=gpu:4
+  numa_bind: true
+benchmark:
+  mode: e2e
+  use_nv_sa_benchmark: false
+  benchmark_client: agentx
+  multi_round: 1
+  benchmark_ratio: 0.8
+  streaming: true
+  concurrency_list: '64'
+  # Envelope metadata only; AgentX replays actual turn lengths from the corpus.
+  input_length: 1040384
+  output_length: 8192
+  dataset_file: semianalysis_cc_traces_weka_062126
+hardware:
+  gpus_per_node: 4
+  num_ctx_servers: 1
+  num_gen_servers: 2
+environment:
+  container_mount: <container_mount>
+  container_image: <container_image>
+  model_path: <model_path>
+  trtllm_repo: ''
+  build_wheel: false
+  work_dir: <full_path_to_work_dir>
+  client_env_var: AGENTX_MAX_CTX=1048576 AGENTX_DURATION=3600 AGENTX_WARMUP_PER_LANE=3 AGENTX_TIMEOUT_GRACE=5400 AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID=true
+  worker_env_var: TLLM_LOG_LEVEL=INFO TRTLLM_SERVER_DISABLE_GC=1 TRTLLM_WORKER_DISABLE_GC=1 ENROOT_ALLOW_DEV=yes NCCL_GRAPH_MIXING_SUPPORT=0 MIMALLOC_ARENA_RESERVE=0 OMP_NUM_THREADS=1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=1.772
+  ctx_worker_env_var: CUDA_DEVICE_MAX_CONNECTIONS=32
+  gen_worker_env_var: CUDA_DEVICE_MAX_CONNECTIONS=8
+  server_env_var: TRTLLM_SERVER_DISABLE_GC=1
+profiling:
+  nsys_on: false
+ctx_router_config:
+  type: conversation
+gen_router_config:
+  type: load_balancing
+server_config_extra:
+  gen_strip_message_history: true
+  gen_tokids_ctxbytes: true
+  server_keep_alive_timeout: 3600
+  conversation_affinity_header_for_subagents: X-Dynamo-Parent-Session-ID
+worker_config:
+  gen:
+    checkpoint_format: mistral
+    modeling_v2: require
+    tensor_parallel_size: 4
+    moe_tensor_parallel_size: 4
+    moe_expert_parallel_size: 1
+    pipeline_parallel_size: 1
+    enable_attention_dp: false
+    enable_chunked_prefill: false
+    max_batch_size: 32
+    max_num_tokens: 256
+    max_seq_len: 1048576
+    print_iter_log: true
+    stream_interval: 1
+    num_postprocess_workers: 4
+    num_serve_frontends: 4
+    cuda_graph_config:
+      enable_padding: true
+      batch_sizes: [1, 2, 4, 6, 8, 10, 12, 16, 20, 24, 32]
+    kv_cache_config:
+      use_kv_cache_manager_v2: true
+      enable_block_reuse: false
+      free_gpu_memory_fraction: 0.85
+      dtype: fp8_ds_mla
+      # With attention TP, every rank keeps the MLA cache of every request on
+      # its server, so 32 agentic sessions can fill the pool. A host tier lets
+      # the scheduler suspend decodes there instead of failing them.
+      host_cache_size: 171798691840
+    cache_transceiver_config:
+      kv_transfer_timeout_ms: 600000
+      backend: NIXL
+      transceiver_runtime: PYTHON
+    speculative_config: &dspark
+      decoding_type: DSpark
+      max_draft_len: 3
+      speculative_model: Mistral-Large-4-1T-A52B-NVFP4
+  ctx:
+    checkpoint_format: mistral
+    modeling_v2: require
+    tensor_parallel_size: 4
+    moe_tensor_parallel_size: 1
+    moe_expert_parallel_size: 4
+    pipeline_parallel_size: 1
+    enable_attention_dp: true
+    enable_lm_head_tp_in_adp: false
+    attention_dp_config:
+      enable_balance: true
+      batching_wait_iters: 0
+      timeout_iters: 60
+      kv_cache_routing_conversation_affinity: true
+      kv_cache_routing_new_conv_placement: least_tokens
+    max_batch_size: 128
+    max_num_tokens: 16384
+    max_seq_len: 1048576
+    enable_chunked_prefill: true
+    print_iter_log: true
+    num_serve_frontends: 8
+    cuda_graph_config: null
+    kv_cache_config:
+      use_kv_cache_manager_v2: true
+      enable_block_reuse: true
+      block_reuse_config:
+        policy: per_conversation
+        max_num_turns: 5
+      free_gpu_memory_fraction: 0.85
+      dtype: fp8_ds_mla
+      host_cache_size: 171798691840
+    cache_transceiver_config:
+      kv_transfer_timeout_ms: 600000
+      backend: NIXL
+      transceiver_runtime: PYTHON
+    speculative_config: *dspark

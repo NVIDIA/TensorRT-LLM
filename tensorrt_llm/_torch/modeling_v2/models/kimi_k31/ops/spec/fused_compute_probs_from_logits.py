@@ -11,6 +11,7 @@ import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
 
 #: Kimi K3.1's vocabulary.
 VOCAB = 163840
@@ -158,7 +159,7 @@ class FusedComputeProbsFromLogits(OpWrapper):
         min_ps: torch.Tensor,
     ) -> torch.Tensor:
         return torch.ops.trtllm.fused_compute_probs_from_logits(
-            logits, temperatures, top_ks, top_ps, min_ps
+            logits, temperatures, top_ks, top_ps, min_ps, GREEDY_TEMPERATURE_THRESHOLD
         )
 
     def reference(

@@ -8,7 +8,9 @@ from typing import TypedDict
 import torch
 from typing_extensions import NotRequired
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell
+
+from ._key_padding import AttentionOpWrapper
 
 
 class PrimsRoutes(TypedDict):
@@ -48,14 +50,16 @@ def _sage_config(spec: PrimsSageQuantization):
 def supports_dense_sage_profile(
     q: torch.Tensor, k: torch.Tensor, sage: PrimsSageQuantization
 ) -> bool:
-    from tensorrt_llm._torch.attention.backends.prims_ts._block_sparse.config import (
-        _validate_block_sparse_static_profile,
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.block_sparse.config import (
+        validate_block_sparse_static_profile,
     )
-    from tensorrt_llm._torch.attention.backends.prims_ts.sage.config import _validate_int8_qk_device
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.sage.config import (
+        validate_int8_qk_device,
+    )
 
     batch, q_len, heads, dim = q.shape
     try:
-        _validate_block_sparse_static_profile(
+        validate_block_sparse_static_profile(
             batch_size=batch,
             seq_len_q=q_len,
             seq_len_kv=k.shape[1],
@@ -74,7 +78,7 @@ def supports_dense_sage_profile(
             sage=_sage_config(sage),
         )
         if q.is_cuda:
-            _validate_int8_qk_device(sage.qk_dtype, q.device.index)
+            validate_int8_qk_device(sage.qk_dtype, q.device.index)
     except (ValueError, TypeError, OverflowError, NotImplementedError):
         return False
     return True
@@ -139,7 +143,7 @@ def _sage_operands(q, k, v, k_summary, v_summary, spec):
     )
 
 
-class PrimsRoutedAttention(OpWrapper):
+class PrimsRoutedAttention(AttentionOpWrapper):
     """Attention over explicit per-batch, per-KV-head routes on compact BSHD tensors.
 
     BSR lists or packed exact-block bits select full KV blocks. Optional summary

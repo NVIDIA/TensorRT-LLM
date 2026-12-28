@@ -12,16 +12,12 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.paged_mqa_sch
 
 __extra_import_path__ = ["../../../..", ".", "../.."]
 import _k31_topk_inputs as inputs  # noqa: E402
-from _k31_utils import sample_cells  # noqa: E402
 from _validating import certifying  # noqa: E402,F401
 
 pytestmark = inputs.on_sm103
 
-#: A boundary and a typical cell of ``op.CELLS``.
-_CELLS = sample_cells(op.CELLS, size_key="rows")[:2]
 
-
-@pytest.mark.parametrize("cell", _CELLS, ids=[c.why[:48] for c in _CELLS])
+@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:48] for c in op.CELLS])
 def test_certified_cells(cell, certifying):  # noqa: F811
     certifying(op)
     args = inputs.schedule_args(cell.spec, inputs.seed_of(cell))

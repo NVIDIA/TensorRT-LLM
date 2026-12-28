@@ -87,7 +87,7 @@ def _capacities() -> Callable[[int, int], tuple[int, int]]:
     return partial(_capacity_function(), **{name: geometry[name] for name in fields})
 
 
-def _profiles(**overrides: object) -> list[tuple[int, int, str, bool]]:
+def _profiles(**overrides: object) -> list[tuple[int, int, str, bool, bool]]:
     fields = dict(
         max_num_tokens=2048,
         max_seq_len=4608,
@@ -103,11 +103,11 @@ def _profiles(**overrides: object) -> list[tuple[int, int, str, bool]]:
 def test_normalized_context_envelope_includes_tails_and_three_families() -> None:
     profiles = _profiles()
     assert len(profiles) == 38
-    assert (256, 128, "causal", False) in profiles
-    assert (256, 128, "causal", True) in profiles
-    assert (256, 4096, "dense", True) in profiles
-    assert (512, 8192, "dense", True) in profiles
-    assert (1024, 8192, "dense", True) in profiles
+    assert (256, 128, "causal", False, False) in profiles
+    assert (256, 128, "causal", True, False) in profiles
+    assert (256, 4096, "dense", True, False) in profiles
+    assert (512, 8192, "dense", True, False) in profiles
+    assert (1024, 8192, "dense", True, False) in profiles
     assert len(set(profiles)) == len(profiles)
 
 
@@ -123,8 +123,8 @@ def test_context_envelope_covers_independent_mixed_batch_maxima() -> None:
     max_query = int(query_lengths.max())
     max_cached_kv = int(cached_kv_lengths.max())
     assert max_query + max_cached_kv > max_seq_len
-    profile = (*_capacities()(max_query, max_cached_kv), "dense", True)
-    assert profile == (1024, 8192, "dense", True)
+    profile = (*_capacities()(max_query, max_cached_kv), "dense", True, False)
+    assert profile == (1024, 8192, "dense", True, False)
     assert profile in _profiles(
         max_num_tokens=max_num_tokens,
         max_seq_len=max_seq_len,
@@ -139,22 +139,32 @@ def test_context_envelope_covers_every_small_reachable_length() -> None:
         _profiles(max_num_tokens=257, max_seq_len=513, chunk_size=129, chunk_batch_size=1)
     )
     for query in range(1, 258):
-        assert (*capacities(query, query), "causal", False) in profiles
-        assert (*capacities(query, query), "causal", True) in profiles
+        assert (*capacities(query, query), "causal", False, False) in profiles
+        assert (*capacities(query, query), "causal", True, False) in profiles
         for kv_length in range(130):
-            assert (*capacities(query, kv_length), "dense", True) in profiles
+            assert (*capacities(query, kv_length), "dense", True, False) in profiles
 
 
 def test_context_profiles_respect_staging_and_cache_modes() -> None:
     assert len(_profiles(cached_context=False)) == 5
     limited = _profiles(chunk_size=128, chunk_batch_size=1)
-    assert all(kv == 128 for _, kv, mask, _ in limited if mask == "dense")
+    assert all(kv == 128 for _, kv, mask, _, _ in limited if mask == "dense")
     unchunked = _profiles(chunked_prefill=False)
-    assert (256, 8192, "causal", False) in unchunked
-    assert all(mask == "causal" and not stats for _, _, mask, stats in unchunked)
-    assert _profiles(max_seq_len=1) == [(256, 128, "causal", False)]
+    # A causal call over a cached prefix keeps the bottom-right offset form, and
+    # fresh requests of the same model keep the zero-offset form.
+    assert (256, 8192, "causal", False, True) in unchunked
+    assert (256, 128, "causal", False, False) in unchunked
+    assert all(mask == "causal" and not stats for _, _, mask, stats, _ in unchunked)
+    assert _profiles(max_seq_len=1) == [(256, 128, "causal", False, False)]
     with pytest.raises(ValueError, match="positive staging capacity"):
         _profiles(chunk_size=0)
+
+
+def test_context_profiles_mark_bottom_right_q_offsets() -> None:
+    # Fresh and current-chunk causal calls have Sq == Sk for every request.
+    for profiles in (_profiles(), _profiles(cached_context=False)):
+        assert not any(offset for _, _, mask, _, offset in profiles if mask == "causal")
+    assert not any(offset for _, _, mask, _, offset in _profiles() if mask == "dense")
 
 
 @pytest.fixture
@@ -183,18 +193,19 @@ def planners(
         "tensorrt_llm._torch.attention.backends",
         "tensorrt_llm._torch.attention.backends.fmha",
         "tensorrt_llm._torch.attention.backends.prims_ts",
+        "tensorrt_llm._torch.attention.metadata",
     ):
         module = ModuleType(name)
         module.__path__ = []
         monkeypatch.setitem(sys.modules, name, module)
     package = sys.modules["tensorrt_llm._torch.attention.backends.prims_ts"]
     package.__path__ = [str(_FMHA.parent / "prims_ts")]
-    context_api = importlib.import_module(f"{package.__name__}.context")
-    decode_api = importlib.import_module(f"{package.__name__}.mla_decode")
-    context = ModuleType(context_api.__name__)
+    context_api = importlib.import_module(f"{package.__name__}.variants.context")
+    decode_api = importlib.import_module(f"{package.__name__}.variants.mla_decode")
+    context = ModuleType(f"{package.__name__}.context")
     context.plan = create_autospec(context_api.BatchPrefillTSWrapper().plan)
     context.BatchPrefillTSWrapper = Mock(side_effect=lambda: SimpleNamespace(plan=context.plan))
-    decode = ModuleType(decode_api.__name__)
+    decode = ModuleType(f"{package.__name__}.mla_decode")
     decode.plan = create_autospec(decode_api.BatchMLADecodePagedTSWrapper().plan)
     decode.BatchMLADecodePagedTSWrapper = Mock(
         side_effect=lambda: SimpleNamespace(plan=decode.plan)
@@ -232,6 +243,21 @@ def planners(
             chunked_prefill=True, chunk_size=2048, chunked_prefill_buffer_batch_size=4
         )
 
+    class MlaContextMetadata:
+        pass
+
+    class CoreMetadata:
+        runtime_features = Metadata.runtime_features
+
+        def __init__(self, *, cached_context: bool | None) -> None:
+            self.features = {}
+            if cached_context is not None:
+                self.features[MlaContextMetadata] = MlaContextMetadata()
+                self.enable_context_mla_with_cached_kv = cached_context
+
+        def get_metadata(self, feature: type) -> MlaContextMetadata | None:
+            return self.features.get(feature)
+
     class PrimsTSFmha:
         pass
 
@@ -242,6 +268,12 @@ def planners(
     trtllm = ModuleType("tensorrt_llm._torch.attention.backends.trtllm")
     trtllm.TrtllmAttention, trtllm.TrtllmAttentionMetadata = TrtllmAttention, Metadata
     monkeypatch.setitem(sys.modules, trtllm.__name__, trtllm)
+    core_meta = ModuleType("tensorrt_llm._torch.attention.metadata.core")
+    core_meta.TrtllmCoreMetadata = CoreMetadata
+    monkeypatch.setitem(sys.modules, core_meta.__name__, core_meta)
+    mla_context = ModuleType("tensorrt_llm._torch.attention.metadata.mla_context")
+    mla_context.MlaContextMetadata = MlaContextMetadata
+    monkeypatch.setitem(sys.modules, mla_context.__name__, mla_context)
     mla = ModuleType("tensorrt_llm._torch.attention.mla")
     mla.MLA = MLA
     monkeypatch.setitem(sys.modules, mla.__name__, mla)
@@ -257,6 +289,7 @@ def planners(
         MLA=MLA,
         backend=TrtllmAttention,
         metadata=Metadata(),
+        CoreMetadata=CoreMetadata,
         provider=PrimsTSFmha,
     )
 
@@ -322,6 +355,7 @@ def test_context_public_planning_and_model_profile_dedup(planners: SimpleNamespa
             c.kwargs["max_kv_len"],
             c.kwargs["mask_type"],
             c.kwargs["lse_mode"] == "base2",
+            c.kwargs["has_q_offset"],
         )
         for c in planners.context.plan.call_args_list
     } == set(_profiles())
@@ -451,3 +485,37 @@ def test_selected_provider_and_capture_gates(
         torch.cuda, "is_current_stream_capturing", Mock(side_effect=AssertionError("CUDA touched"))
     )
     assert _run(warmer, planners, cpu_model) == (0, 0)
+
+
+def test_core_metadata_is_admitted_for_startup_planning(planners: SimpleNamespace) -> None:
+    warmer = _warmup.PrimsTSDenseMlaWarmup()
+    model, _, _ = _model(planners, contexts=(_geometry(),), decodes=(_decode_profile(),))
+    assert warmer.run(
+        model,
+        planners.CoreMetadata(cached_context=True),
+        max_batch_size=4,
+        max_num_tokens=2048,
+        max_seq_len=4608,
+    ) == (38, 4)
+
+
+@pytest.mark.parametrize(
+    ("target_cached_context", "expected_contexts"),
+    [(None, 3), (False, 1)],
+    ids=["gqa-target", "mla-target"],
+)
+def test_mla_draft_context_warmup(
+    planners: SimpleNamespace, target_cached_context: bool | None, expected_contexts: int
+) -> None:
+    target = planners.CoreMetadata(cached_context=target_cached_context)
+    target.draft_metadata = planners.CoreMetadata(cached_context=True)
+    profile = _geometry(q_dtype=torch.bfloat16, k_dtype=torch.bfloat16, v_dtype=torch.bfloat16)
+    model, _, _ = _model(planners, contexts=(profile,))
+    warmer = _warmup.PrimsTSDenseMlaWarmup()
+    assert warmer.run(model, target, max_batch_size=1, max_num_tokens=1, max_seq_len=2) == (
+        expected_contexts,
+        0,
+    )
+    assert any(c.kwargs["mask_type"] == "dense" for c in planners.context.plan.call_args_list) == (
+        target_cached_context is None
+    )

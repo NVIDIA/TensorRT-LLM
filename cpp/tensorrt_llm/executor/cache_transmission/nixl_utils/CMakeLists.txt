@@ -21,6 +21,18 @@ if(NIXL_ROOT)
   endif()
 endif()
 
+# The VRAM an agent registered for transfers, against which bounce scatters are
+# checked. It needs no NIXL, so host tests can link it.
+add_library(tllm_executor_registered_vram STATIC EXCLUDE_FROM_ALL
+            registeredVram.cpp)
+add_library(tllm::executor_registered_vram ALIAS tllm_executor_registered_vram)
+target_include_directories(tllm_executor_registered_vram
+                           PUBLIC ${PROJECT_SOURCE_DIR}/include)
+target_compile_features(tllm_executor_registered_vram PUBLIC cxx_std_20)
+target_link_libraries(tllm_executor_registered_vram PUBLIC Threads::Threads)
+set_target_properties(tllm_executor_registered_vram
+                      PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
 add_subdirectory(bounce)
 
 # ============================================================================
@@ -44,6 +56,7 @@ if(NIXL_ROOT)
     ${NIXL_WRAPPER_TARGET}
     PRIVATE NIXL::nixl
             tllm::common_environment
+            tllm::executor_registered_vram
             tllm::executor_transfer_agent
             tllm::kv_cache_legacy
             tllm::runtime_distributed

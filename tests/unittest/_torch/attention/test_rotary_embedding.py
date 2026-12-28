@@ -12,12 +12,17 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import math
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
 
 from tensorrt_llm._torch.attention.backends.interface import (RopeParams,
                                                               RotaryScalingType)
+from tensorrt_llm._torch.attention.qk_norm_attention import \
+    compute_yarn_parameters
 from tensorrt_llm._torch.attention.rotary_embedding import (MRotaryEmbedding,
                                                             RotaryEmbedding)
 from tensorrt_llm.functional import RopeEmbeddingUtils
@@ -232,6 +237,29 @@ class TestDuplicateData:
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("scaling, expected_factor, expected_attention", [
+    (dict(factor=4.0), 4.0, 1.0 + 0.1 * math.log(4.0)),
+    (dict(factor=None), 2.0, 1.0 + 0.1 * math.log(2.0)),
+    (dict(factor=1.0, attention_factor=1.1), 1.0, 1.1),
+])
+def test_yarn_factor_precedence(scaling, expected_factor, expected_attention):
+    config = SimpleNamespace(rope_theta=10000.0,
+                             hidden_size=4096,
+                             num_attention_heads=32,
+                             max_position_embeddings=65536,
+                             rope_scaling={
+                                 "rope_type": "yarn",
+                                 "original_max_position_embeddings": 32768,
+                                 **scaling,
+                             })
+
+    factor, _, _, attention_factor = compute_yarn_parameters(config)
+
+    assert factor == expected_factor
+    assert attention_factor == pytest.approx(expected_attention)
+
+
+@pytest.mark.cpu_only
 class TestLongRopeFactorChoice:
     """LongRoPE builds one table for every request: the short factors only when
     max_seq_len fits in original_max_position_embeddings, the long factors
@@ -319,6 +347,38 @@ class TestFromConfigDuplicateData:
         assert rp.dim == 64
 
 
+@pytest.mark.cpu_only
+class TestFromConfigPerLayerType:
+    """RopeParams.from_config on Gemma 3, whose rope_parameters is keyed by
+    layer type on transformers 5.x and flat on 4.x."""
+
+    @staticmethod
+    def _gemma3_4b_text_config():
+        from transformers import Gemma3TextConfig
+
+        # Text config of google/gemma-3-4b-it, as written in its config.json.
+        return Gemma3TextConfig(
+            hidden_size=2560,
+            num_attention_heads=8,
+            num_key_value_heads=4,
+            head_dim=256,
+            num_hidden_layers=34,
+            max_position_embeddings=131072,
+            rope_theta=1000000.0,
+            rope_local_base_freq=10000.0,
+            rope_scaling={
+                "rope_type": "linear",
+                "factor": 8.0
+            },
+        )
+
+    def test_full_attention_keeps_linear_scaling(self):
+        rp = RopeParams.from_config(self._gemma3_4b_text_config())
+        assert rp.theta == 1000000.0
+        assert rp.scale_type == RotaryScalingType.linear
+        assert rp.scale == 8.0
+
+
 class TestUnfusedRopeOwnership:
     """With rope_fusion=False the Python rotary module owns RoPE; the backend
     must receive no position-embedding params. yarn is not listed in
@@ -329,6 +389,8 @@ class TestUnfusedRopeOwnership:
         from tensorrt_llm._torch.attention.attention import Attention
         from tensorrt_llm._torch.attention.backends.interface import \
             PositionalEmbeddingParams
+        from tensorrt_llm._torch.attention.backends.trtllm import \
+            TrtllmAttention
         from tensorrt_llm._torch.model_config import ModelConfig
         from tensorrt_llm.functional import PositionEmbeddingType
 
@@ -362,6 +424,7 @@ class TestUnfusedRopeOwnership:
 
         assert attn.rotary_emb is not None
         # 0 means the kernel side received no position embedding.
+        assert isinstance(attn.attn, TrtllmAttention)
         assert attn.attn.position_embedding_type == 0
 
     def test_unfused_yarn_rotation_matches_fused_kernel_convention(self):

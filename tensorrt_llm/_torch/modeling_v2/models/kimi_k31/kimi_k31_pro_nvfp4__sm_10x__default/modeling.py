@@ -312,6 +312,7 @@ from tensorrt_llm._torch.models.modeling_multimodal_utils import (
     get_multimodal_embeddings,
 )
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
+from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
 from tensorrt_llm._torch.nccl_window_tensor_scope import nccl_window_tensor_scoped_module
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManager
@@ -331,7 +332,7 @@ from tensorrt_llm._torch.speculative.vocab_parallel import VocabShardedLogits
 from tensorrt_llm._torch.utils import ActivationType, AuxStreamType
 from tensorrt_llm._utils import get_sm_version, prefer_pinned
 from tensorrt_llm.functional import PositionEmbeddingType
-from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.inputs.multimodal import MultimodalParams, select_multimodal_inputs
 from tensorrt_llm.llmapi.llm_args import is_dflash2_checkpoint
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import CpType, Mapping
@@ -650,6 +651,16 @@ class K31KdaLayer(nn.Module):
             self.layer_idx_str = register_kda_layer(extra_attrs, self, layer_idx)
             self.register_to_config = True
 
+    def validate_breakable_cuda_graph(self) -> None:
+        """Check, before the breakable CUDA graph captures, what its KDA core break needs (ModelEngine calls it on
+        every registered KDA layer). The constructor admits only the layer shape the break runs, so the fused decode
+        weights of ``finalize_decode_weights`` are what remains."""
+        if self._qkvg_proj_weight is None or self._bfa_proj_weight is None:
+            raise ValueError(
+                "the Kimi K3.1 KDA layer's breakable CUDA graph needs its fused decode weights "
+                "(finalize_decode_weights, after the weight load)"
+            )
+
     # ---------------------------------------------------------------------------------------------------------------
     # Weights
     # ---------------------------------------------------------------------------------------------------------------
@@ -864,7 +875,7 @@ class K31KdaLayer(nn.Module):
 
     def _sync_kda_replay_conv_window(self, layer_cache, slot_indices, conv_pool) -> None:
         """Seed the fused verify's replay convolution windows from the live pool after it advanced."""
-        if getattr(layer_cache, "has_kda_replay_caches", False):
+        if layer_cache is not None and layer_cache.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY:
             copy_kda_replay_conv_window(
                 conv_pool,
                 layer_cache.kda_conv_q,
@@ -1028,9 +1039,9 @@ class K31KdaLayer(nn.Module):
 
     def _verify_rows(self, x2d: torch.Tensor, num_steps: int, layer_cache):
         """``(requests, [requests, steps, hidden] view, total rows)`` of a verify, after checking its preconditions."""
-        assert getattr(layer_cache, "has_kda_replay_caches", False), (
-            "Kimi K3.1 KDA verify needs the cache manager's replay caches"
-        )
+        assert (
+            layer_cache is not None and layer_cache.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY
+        ), "Kimi K3.1 KDA verify needs the cache manager's replay caches"
         assert self._qkvg_proj_weight is not None, "KDA forward before finalize_decode_weights"
         num_generations = x2d.shape[0] // num_steps
         return (
@@ -5771,12 +5782,6 @@ class K31HelixDFlashWorker(K31DFlashWorker):
 # counted. The tower's checkpoint key prefixes are ``weights.py``'s.
 
 
-def multimodal_disaggregated() -> bool:
-    """Whether the deployment sets encoder / prefill disaggregation (``TLLM_MULTIMODAL_DISAGGREGATED``): the
-    prefill server then runs no local vision tower."""
-    return os.getenv("TLLM_MULTIMODAL_DISAGGREGATED", "0") == "1"
-
-
 #: The vision config fields this tower builds, at the only value it builds them with.
 _SUPPORTED_VARIANT = (
     ("norm_type", "rmsnorm"),
@@ -6199,26 +6204,6 @@ _NO_LOCAL_TOWER = (
 )
 
 
-def validate_image_request(tower: Optional[K31VisionTower], request: Any) -> None:
-    """The admission check of one request's processed media (``request.py_multimodal_data``), before it is scheduled.
-
-    A tower refuses grids it cannot encode (``K31VisionTower.validate_multimodal_data``). Without a local tower
-    (``tower`` None) a request with media is refused, unless it is generation-only: the decode side of P/D
-    disaggregation receives the context's KV and never encodes, so it needs no tower. A refusal here fails only this
-    request; the same condition in the forward would fail the whole batch.
-
-    Raises:
-        ValueError: If the request carries media this server would have to encode and cannot.
-    """
-    multimodal_data = getattr(request, "py_multimodal_data", None)
-    if not multimodal_data:
-        return
-    if tower is not None:
-        tower.validate_multimodal_data(multimodal_data)
-    elif not getattr(request, "is_generation_only_request", False):
-        raise ValueError(_NO_LOCAL_TOWER)
-
-
 def image_embeddings(
     tower: Optional[K31VisionTower],
     multimodal_params: Sequence[MultimodalParams],
@@ -6228,14 +6213,15 @@ def image_embeddings(
     step that needs it) and its rows stay on the request's multimodal data for the later chunks.
 
     Raises:
-        NotImplementedError: If an image reaches a server that runs no local vision tower, which admission
-            (``validate_image_request``) refuses first.
+        NotImplementedError: If a context step needs to encode an image without a local vision tower.
     """
-    if not multimodal_params:
+    if not multimodal_params or num_contexts == 0:
+        return []
+    context_params = select_multimodal_inputs(multimodal_params[:num_contexts])
+    if not context_params:
         return []
     if tower is None:
         raise NotImplementedError(_NO_LOCAL_TOWER)
-    context_params = list(multimodal_params[:num_contexts])
     embeds = get_multimodal_embeddings(
         encoder_forward_fn=tower.forward, multimodal_params=context_params
     )
@@ -6332,7 +6318,7 @@ class K31VLWrapper(PreTrainedModel):
         # serving (disable_mm_encoder) and E/P disaggregation both run without
         # a local vision tower.
         self.mm_encoder: Optional[K31VisionTower] = None
-        self._skip_mm_encoder = multimodal_disaggregated() or model_config.disable_mm_encoder
+        self._skip_mm_encoder = model_config.disable_mm_encoder
 
         text_model_config = copy.copy(model_config)
         assert hasattr(config, "text_config"), "Kimi K3.1 config must have text_config"
@@ -6425,11 +6411,14 @@ class K31VLWrapper(PreTrainedModel):
         """The vision tower this server encodes images with; None where it runs none."""
         return None if self._skip_mm_encoder else self.mm_encoder
 
-    def validate_request(self, request) -> None:
-        """Refuse, before the request is scheduled, media this server would have to encode and cannot
-        (``validate_image_request``): grids MoonViT cannot encode, and media without a local vision tower on a request
-        that runs its context here."""
-        validate_image_request(self._local_tower, request)
+    def validate_multimodal_request_data(self, mm_data: dict) -> None:
+        """Validate the image grids this worker will encode during prefill."""
+        tower = self._local_tower
+        if tower is not None:
+            tower.validate_multimodal_data(mm_data)
+        elif mm_data.get("image") is not None:
+            # The checkpoint had no tower weights (``weights.py``).
+            raise ValueError(_NO_LOCAL_TOWER)
 
     def load_weights(self, weights, weight_mapper=None, **kwargs) -> None:
         """The explicit key split of ``weights.py``: text model, vision tower, unknown keys fail.

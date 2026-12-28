@@ -150,6 +150,10 @@ class DsaFp8DecodePrologue(OpWrapper):
         num_tokens: int,
         compressed_kv: Optional[torch.Tensor],
         k_pe: Optional[torch.Tensor],
+        *,
+        key_norm_weight: Optional[torch.Tensor] = None,
+        key_norm_bias: Optional[torch.Tensor] = None,
+        key_norm_eps: float = 1e-6,
     ) -> tuple[torch.Tensor, ...]:
         heads = q.shape[1]
         device = q.device
@@ -183,6 +187,9 @@ class DsaFp8DecodePrologue(OpWrapper):
             compressed_kv,
             k_pe,
             latent_cache,
+            key_norm_weight=key_norm_weight,
+            key_norm_bias=key_norm_bias,
+            key_norm_eps=key_norm_eps,
         )
         return q_fp8, q_scale, weights, k_fp8, k_scale, latent_cache
 
@@ -239,7 +246,16 @@ class DsaFp8DecodePrologue(OpWrapper):
         num_tokens: int,
         compressed_kv: Optional[torch.Tensor],
         k_pe: Optional[torch.Tensor],
+        *,
+        key_norm_weight: Optional[torch.Tensor] = None,
+        key_norm_bias: Optional[torch.Tensor] = None,
+        key_norm_eps: float = 1e-6,
     ) -> None:
+        if key_norm_weight is not None:
+            assert key_norm_weight.numel() == HEAD_DIM and key_norm_weight.device == k.device
+        if key_norm_bias is not None:
+            assert key_norm_bias.numel() == HEAD_DIM and key_norm_bias.device == k.device
+        assert key_norm_eps > 0.0
         # Rows past the inputs are read from whatever follows them.
         assert q.shape[0] >= num_tokens and k.shape[0] >= num_tokens, "num_tokens exceeds q or k"
         assert weights_bf16.shape[0] >= num_tokens and weights_bf16.shape[1] == q.shape[1], (

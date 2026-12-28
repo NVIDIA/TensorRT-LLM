@@ -168,6 +168,68 @@ def _rank2_cell(lengths, initial, slots) -> dict:
     )
 
 
+#: Qwen4's GDN layers sharing one stock conv page slot.
+QWEN4_GDN_LAYERS = 30
+
+
+def _qwen4_cell(k_heads, lengths, initial, pool_slots, slots) -> dict:
+    """A Qwen4 rank's call: `k_heads` key and twice as many value heads of 128 (16 / 32 at tp1 and
+    on a dep2 / dep4 rank, 8 / 16 at tp2 / tep2, 4 / 8 at tp4 / tep4) over its own
+    `[q|k|v|z|a|b]` projection, one layer's view of the 30-layer conv page at `pool_slots`."""
+    hv = 2 * k_heads
+    return dict(
+        num_k_heads=k_heads,
+        num_v_heads=hv,
+        head_dim=HEAD_K_DIM,
+        x_row_stride=(2 * k_heads + 2 * hv) * HEAD_K_DIM + 2 * hv,
+        lengths=lengths,
+        initial=initial,
+        pool_slots=pool_slots,
+        page_layers=QWEN4_GDN_LAYERS,
+        slots=slots,
+        linear_gate=True,
+    )
+
+
+#: The Qwen4 ModelCores' calls (the FP8 and the BF16 ModelCore make the same ones), each at the
+#: slot count of a pool such a rank binds.
+_QWEN4_CELLS = (
+    Cell(
+        why="Qwen4 tp1 16/32 heads: one carried 2-token context at the last of 614 slots",
+        spec=_qwen4_cell(16, (2,), (True,), 614, (613,)),
+    ),
+    Cell(
+        why="Qwen4 tp1/dep2/dep4 16/32: 16 contexts of 256 (4096 rows) over 3510 slots",
+        spec=_qwen4_cell(
+            16,
+            (256,) * 16,
+            (True, False) * 8,
+            3510,
+            (3509, 0) + tuple(219 * i for i in range(1, 15)),
+        ),
+    ),
+    Cell(
+        why="Qwen4 tp1 16/32: one fresh 32768-token prompt at the last of 3037 slots",
+        spec=_qwen4_cell(16, (32768,), (False,), 3037, (3036,)),
+    ),
+    Cell(
+        why="Qwen4 tp2/tep2 8/16: one carried 183-token context at the last of 6786 slots",
+        spec=_qwen4_cell(8, (183,), (True,), 6786, (6785,)),
+    ),
+    Cell(
+        why="Qwen4 tp2/tep2 8/16: one fresh 8192-token chunk at the last of 6786 slots",
+        spec=_qwen4_cell(8, (8192,), (False,), 6786, (6785,)),
+    ),
+    Cell(
+        why="Qwen4 tp4/tep4 4/8: one carried 183-token context at the last of 11323 slots",
+        spec=_qwen4_cell(4, (183,), (True,), 11323, (11322,)),
+    ),
+    Cell(
+        why="Qwen4 tp4/tep4 4/8: one carried 8192-token chunk at the last of 11323 slots",
+        spec=_qwen4_cell(4, (8192,), (True,), 11323, (11322,)),
+    ),
+)
+
 #: The shapes each target calls this entry with beyond its own cells, by target directory.
 TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
     "qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default": (
@@ -180,6 +242,8 @@ TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
             spec=_rank2_cell((8192,), (True,), (8191,)),
         ),
     ),
+    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": _QWEN4_CELLS,
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default": _QWEN4_CELLS,
 }
 
 CELLS = certified_cells(op, TARGET_CELLS)

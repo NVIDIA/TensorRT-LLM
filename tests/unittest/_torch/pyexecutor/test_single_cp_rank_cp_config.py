@@ -8,6 +8,9 @@ from utils.llm_data import llm_models_root
 from tensorrt_llm import LLM, SamplingParams
 from tensorrt_llm.llmapi.llm_args import CpConfig
 
+# The LLM sizes its KV cache from the GPU's free memory, which other xdist workers would share.
+pytestmark = pytest.mark.no_xdist
+
 PROMPTS = ["The capital of France is", "Hello, my name is"]
 
 
