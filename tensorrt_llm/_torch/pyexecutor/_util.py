@@ -2665,8 +2665,10 @@ class KvCacheCreator:
                 f"context-KV-only drafter's resident tensors: KV cache budget "
                 f"{budget_before / GB:.2f} -> {kv_cache_max_memory / GB:.2f} GiB."
             )
-        if (self._kv_cache_config.context_server_free_gpu_memory_bytes > 0
-                and self._is_context_server()):
+        floor_active = (
+            self._kv_cache_config.context_server_free_gpu_memory_bytes > 0
+            and self._is_context_server())
+        if floor_active:
             # Every rank of the server takes this branch, so a floor only one
             # rank cannot keep fails every rank instead of stranding the others
             # in a later collective. Checked on the final integer budget: a zero
@@ -2695,8 +2697,22 @@ class KvCacheCreator:
             workspace_memory = get_indexer_mqa_logits_workspace_bytes(
                 self._max_num_tokens, reserve_max_seq_len)
             budget_before = kv_cache_max_memory
-            workspace_reserve = get_indexer_mqa_logits_workspace_reserve(
-                budget_before, workspace_memory)
+            indexer_error = None
+            try:
+                workspace_reserve = get_indexer_mqa_logits_workspace_reserve(
+                    budget_before, workspace_memory)
+            except ResourceError as error:
+                if not floor_active:
+                    raise
+                indexer_error, workspace_reserve = error, 0
+            # The floor can leave one rank short of the workspace while its peers
+            # fit it: every rank fails together instead.
+            if floor_active and _any_rank_failed(indexer_error is not None,
+                                                 self._mapping):
+                raise indexer_error or ResourceError(
+                    "The DeepSeek-V4 indexer workspace does not fit the KV cache "
+                    "budget that context_server_free_gpu_memory_bytes leaves on "
+                    "another rank; see that rank's error.")
             if workspace_reserve > 0:
                 kv_cache_max_memory = int(budget_before - workspace_reserve)
                 indexer_reserve = workspace_reserve
@@ -2846,6 +2862,14 @@ class KvCacheCreator:
                     f"{cap_at_floor} tokens and reserve "
                     f"{additional_reserve} additional bytes on this rank.")
 
+        if floor_active and _any_rank_failed(
+                int(kv_cache_max_memory) <= 0, self._mapping):
+            # The workspace reserves can round what the floor left down to zero,
+            # which would leave the KV cache bounded by max_tokens alone.
+            raise ResourceError(
+                "kv_cache_config.context_server_free_gpu_memory_bytes leaves no "
+                "KV cache memory after the attention workspace reserves on at "
+                "least one rank.")
         before_limits = kv_cache_max_memory
 
         # NOTE:

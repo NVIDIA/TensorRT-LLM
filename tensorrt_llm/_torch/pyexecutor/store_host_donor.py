@@ -1384,30 +1384,40 @@ class NodeRegistry:
             return ""
 
     def _all_live(self) -> Dict[str, Dict[str, Any]]:
-        """Every job's entries, without those that are provably gone."""
+        """Every job's entries, without those that are provably gone.
+
+        Raises:
+            OSError, ValueError: The file exists but cannot be read. Nothing is
+                written then, so a transient failure never erases other loans.
+        """
         try:
             with open(self.path) as handle:
                 data = json.load(handle)
-        except (OSError, ValueError):
-            data = {}
+        except FileNotFoundError:
+            data = {"units": {}}
         units = data.get("units") if isinstance(data, dict) else None
+        if not isinstance(units, dict):
+            raise ValueError(f"{LOG_TAG}: the node registry {self.path} is not readable")
         namespace = self._pid_namespace()
         now = time.time()
         live = {}
-        for key, unit in (units if isinstance(units, dict) else {}).items():
+        for key, unit in units.items():
             if not isinstance(unit, dict):
                 continue
-            if str(unit.get("job")) != self.job:
-                stamp = unit.get("ts")
-                if not isinstance(stamp, (int, float)) or now - stamp > self.STALE_SECONDS:
-                    continue
             if unit.get("ns") == namespace and isinstance(unit.get("pid"), int):
+                # A process this namespace can see: alive or gone, whatever its age.
                 try:
                     os.kill(unit["pid"], 0)
                 except ProcessLookupError:
                     continue
                 except PermissionError:
                     pass
+            elif str(unit.get("job")) != self.job:
+                # Another job's process this namespace cannot see: kept while
+                # its owner refreshes it.
+                stamp = unit.get("ts")
+                if not isinstance(stamp, (int, float)) or now - stamp > self.STALE_SECONDS:
+                    continue
             live[key] = unit
         return live
 
