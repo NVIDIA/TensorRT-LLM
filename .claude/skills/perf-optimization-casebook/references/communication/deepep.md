@@ -32,6 +32,6 @@ measured: []
 - **Apply via:** env `TRTLLM_CAN_USE_DEEP_EP=1`; auto-resolves to `DeepEPLowLatency` under CUDA Graphs else `DeepEP` (only when `deep_ep_installed and dtype==bfloat16`); module `enable_alltoall` gates the path; requires the DeepEP/NVSHMEM build (`docker/common/install_deep_ep.sh`). Delegate config exploration to **perf-sweep-workflow**.
 - **Expected effect:** lower MoE dispatch/combine latency + higher EP throughput at scale; no number — measured Δ to be recorded from run.
 - **Accuracy risk:** lossless (bf16 token exchange; path asserts `dtype==bfloat16` — changes transport, not math).
-- **Verify:** end-to-end throughput/latency vs allgather/reducescatter baseline; correctness with `test_fused_moe.py`; sanity accuracy on a small eval.
+- **Verify:** Compare end-to-end throughput and latency with the allgather/reducescatter baseline. Verify DeepEP dispatch and combine with `test_moe_comm.py`. Check accuracy on a small evaluation set.
 - **Rollback:** unset `TRTLLM_CAN_USE_DEEP_EP` (falls back to allgather/reducescatter). Trigger: DeepEP build/IBGDA unavailable, regression vs baseline, or CUDA-Graph capture failure on the non-LL method.
 - **Prior art:** PR #4792. Files: `_torch/moe/fused_moe/deep_ep_utils.py`, `fused_moe_cutlass.py` (`AlltoallMethodType`), `modeling_deepseekv3.py`, `docker/common/install_deep_ep.sh`. Owning skill: **trtllm-moe-develop**; sweep with **perf-sweep-workflow**.
