@@ -19,6 +19,8 @@ import os
 import re
 import subprocess
 import sys
+from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -144,7 +146,7 @@ def test_cute_compile_reused_across_processes(tmp_path):
         assert outcomes in (["miss"], ["hit"]), out[-6000:]
     assert any(outcomes == ["miss"] for outcomes, _, _ in cold), cold[0][2][-6000:]
     assert stock[0] == [], stock[2][-6000:]
-    entries = list(cache.iterdir())
+    entries = list(cache.glob("*.mlir"))
     assert len(entries) == 1, entries
 
     # A later process loads the stored compile; a changed kernel compiles and stores its own.
@@ -164,7 +166,7 @@ def test_cute_compile_reused_across_processes(tmp_path):
 
     assert {digest for _, digest, _ in [*cold, warm, repaired, reloaded]} == {stock[1]}
     # Only whole entries are left behind: the kernel's and the changed kernel's.
-    names = [p.name for p in cache.iterdir()]
+    names = [p.name for p in cache.iterdir() if p.is_file()]
     assert len(names) == 2, names
     assert all(re.fullmatch(r"cute_dsl_[0-9a-f]{64}\.mlir", name) for name in names), names
 
@@ -176,12 +178,12 @@ def test_kernel_cache_loads_stored_kernels(tmp_path):
     script.write_text(_KERNEL_CACHE_CHILD)
     cache = tmp_path / "cache"
 
-    (cold,) = _finish(_start(script, cache))
+    cold = _finish(_start(script, cache), _start(script, cache))
     (warm,) = _finish(_start(script, cache))
-    assert "COMPILED" in cold[2], cold[2][-6000:]
+    assert any("COMPILED" in result[2] for result in cold)
     assert "LOADED" in warm[2] and warm[0] == [], warm[2][-6000:]
-    assert warm[1] == cold[1]
-    assert sorted(p.suffix for p in (cache / "kernels").iterdir()) == [".json", ".o"]
+    assert {result[1] for result in cold} == {warm[1]}
+    assert sorted(p.suffix for p in (cache / "kernels").iterdir() if p.is_file()) == [".json", ".o"]
 
     # A broken entry is compiled again and replaced, and the next process loads the new one.
     (obj,) = (cache / "kernels").glob("*.o")
@@ -191,7 +193,40 @@ def test_kernel_cache_loads_stored_kernels(tmp_path):
     assert f"entry {obj.stem} unusable" in repaired[2], repaired[2][-6000:]
     (reloaded,) = _finish(_start(script, cache))
     assert "LOADED" in reloaded[2], reloaded[2][-6000:]
-    assert repaired[1] == reloaded[1] == cold[1]
+    assert repaired[1] == reloaded[1] == warm[1]
+
+
+@pytest.mark.cpu_only
+def test_kernel_cache_lock_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch import cute_dsl_file_cache as cache
+
+    monkeypatch.setattr(cache, "_LOCK_WAIT_SECONDS", 0.0)
+    kernels = cache.KernelCache("owner", __file__)
+    obj, meta = str(tmp_path / "k.o"), str(tmp_path / "k.json")
+    monkeypatch.setattr(kernels, "_paths", lambda key: ("k", obj, meta))
+    load, export = Mock(), Mock()
+    monkeypatch.setattr(cache, "_load_kernel", load)
+    monkeypatch.setattr(cache, "_export_kernel", export)
+
+    # A reader excludes writers. A timed-out writer keeps the kernel in memory only.
+    with cache._entry_lock(obj, shared=True) as acquired:
+        assert acquired
+        kernel = object()
+        kernels[0] = kernel
+        assert kernels[0] is kernel
+        export.assert_not_called()
+
+    # A reader that times out can retry the same entry after the writer exits.
+    kernels.clear()
+    Path(obj).touch()
+    with cache._entry_lock(obj) as acquired:
+        assert acquired
+        assert kernels.get(0) is None
+        load.assert_not_called()
+    with cache._entry_lock(obj, shared=True) as acquired:
+        assert acquired
+        assert kernels[0] is load.return_value
+        load.assert_called_once_with(obj, "k", meta)
 
 
 def test_kernel_cache_skips_requested_outputs(monkeypatch, tmp_path):

@@ -296,14 +296,19 @@ and its directory only grows: nothing prunes it, and kernels whose generated nam
 per-process value add an entry on every launch. An entry is keyed on everything the compile
 reads: the traced kernel, the compile pipeline and options, the CuTe DSL build, the target
 architecture and the call's TVM-FFI signature, so a changed kernel or toolchain compiles anew.
-Entries run as compiled code, so only trusted users may write to the directory. A process
-killed while it writes an entry leaves a `.tmp.<pid>.<hex>` file, which the cache never reads
-and which can be deleted.
+Entries run as compiled code, so only trusted users may write to the directory.
 
-The directories are created by their respective consumers when needed.
-TensorRT-LLM does not add cache locking or cleanup, except for the per-worker
-and JIT-share isolation mechanisms described below. The configured values are
-forwarded to dynamically spawned MPI workers.
+To share `TRTLLM_CUTE_DSL_CACHE_DIR`, use a file system that supports `flock` across processes.
+After an MLIR cache miss, the process locks the entry and checks again before it compiles.
+A single lock protects both the `.json` and `.o` files of each exported kernel.
+If a process cannot acquire a lock within five seconds, it compiles locally and skips that cache write.
+On a read-only file system, processes can still load MLIR entries.
+They skip exported kernels if they cannot open the lock files for writing.
+Keep the files in the `.locks` directories while processes use the cache.
+You can delete temporary `.tmp.<pid>.<hex>` files that interrupted writes leave behind.
+
+Each cache creates its directory when needed. TensorRT-LLM forwards the configured values
+to dynamically spawned MPI workers.
 
 Set `TRTLLM_LOCAL_CACHE_DIR=<path>` before importing TensorRT-LLM to isolate
 `TRITON_CACHE_DIR` and `TORCHINDUCTOR_CACHE_DIR` per worker on node-local disk.
