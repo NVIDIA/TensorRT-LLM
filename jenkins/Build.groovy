@@ -153,6 +153,9 @@ def CONFIG_LINUX_X86_64_WHEEL_PY314 = "linux_x86_64_WheelPy314"
 @Field
 def CONFIG_LINUX_AARCH64_WHEEL_PY312 = "linux_aarch64_WheelPy312"
 
+@Field
+def CONFIG_LINUX_AARCH64_WHEEL_PY314 = "linux_aarch64_WheelPy314"
+
 
 @Field
 def BUILD_CONFIGS = [
@@ -213,6 +216,13 @@ def BUILD_CONFIGS = [
     imageKey: "LLM_SBSA_WHEEL_DOCKER_IMAGE",
     imageParameter: "wheelDockerImage",
   ],
+  (CONFIG_LINUX_AARCH64_WHEEL_PY314): [
+    (WHEEL_EXTRA_ARGS): "--nixl_root /opt/nvidia/nvda_nixl",
+    pythonTag: "cp314",
+    platformTag: "manylinux_2_43_aarch64",
+    wheelDirectory: "",
+    imageKey: "LLM_SBSA_WHEEL_PY314_DOCKER_IMAGE",
+  ],
 ]
 
 @Field
@@ -257,12 +267,13 @@ def globalVars = [
     LLM_ROCKYLINUX8_PY312_DOCKER_IMAGE: null,
     LLM_ROCKYLINUX8_PY314_DOCKER_IMAGE: null,
     LLM_SBSA_WHEEL_DOCKER_IMAGE: null,
+    LLM_SBSA_WHEEL_PY314_DOCKER_IMAGE: null,
 ]
 
 // TODO: Move common variables to an unified location
 BUILD_CORES_REQUEST = "8"
 BUILD_CORES_LIMIT = "8"
-BUILD_MEMORY_REQUEST = "48Gi"
+BUILD_MEMORY_REQUEST = "24Gi"
 BUILD_MEMORY_LIMIT = "96Gi"
 BUILD_JOBS = "8"
 
@@ -299,6 +310,9 @@ def createKubernetesPodConfig(image, type, arch = "amd64", stageName = null)
     switch(type)
     {
     case "build":
+    case "build-debug":
+        // The Debug build uses more memory than the other wheel builds.
+        def buildMemoryRequest = type == "build-debug" ? "48Gi" : BUILD_MEMORY_REQUEST
         containerConfig = """
                   - name: trt-llm
                     image: ${image}
@@ -311,7 +325,7 @@ def createKubernetesPodConfig(image, type, arch = "amd64", stageName = null)
                     resources:
                       requests:
                         cpu: ${BUILD_CORES_REQUEST}
-                        memory: ${BUILD_MEMORY_REQUEST}
+                        memory: ${buildMemoryRequest}
                         ephemeral-storage: 200Gi
                       limits:
                         cpu: ${BUILD_CORES_LIMIT}
@@ -328,12 +342,12 @@ def createKubernetesPodConfig(image, type, arch = "amd64", stageName = null)
                     tty: true
                     resources:
                       requests:
-                        cpu: '2'
-                        memory: 10Gi
+                        cpu: '1'
+                        memory: 2Gi
                         ephemeral-storage: 25Gi
                       limits:
-                        cpu: '2'
-                        memory: 10Gi
+                        cpu: '1'
+                        memory: 2Gi
                         ephemeral-storage: 25Gi
                     imagePullPolicy: Always"""
         nodeLabelPrefix = "cpu"
@@ -381,12 +395,12 @@ def createKubernetesPodConfig(image, type, arch = "amd64", stageName = null)
                     args: ['\$(JENKINS_SECRET)', '\$(JENKINS_NAME)']
                     resources:
                       requests:
-                        cpu: '2'
-                        memory: 10Gi
+                        cpu: '1'
+                        memory: 4Gi
                         ephemeral-storage: 25Gi
                       limits:
                         cpu: '2'
-                        memory: 10Gi
+                        memory: 4Gi
                         ephemeral-storage: 25Gi
                 qosClass: Guaranteed
                 volumes:
@@ -1118,7 +1132,7 @@ def launchStages(pipeline, cpu_arch, enableFailFast, globalVars)
 
     def wheelConfigs = cpu_arch == X86_64_TRIPLE ?
         [CONFIG_LINUX_X86_64_WHEEL_PY312, CONFIG_LINUX_X86_64_WHEEL_PY314] :
-        [CONFIG_LINUX_AARCH64_WHEEL_PY312]
+        [CONFIG_LINUX_AARCH64_WHEEL_PY312, CONFIG_LINUX_AARCH64_WHEEL_PY314]
     def imageDefaults = [:]
     for (config in wheelConfigs) {
         def buildFlags = BUILD_CONFIGS[config]
@@ -1163,7 +1177,7 @@ def launchStages(pipeline, cpu_arch, enableFailFast, globalVars)
         parallelJobs += [
         (key): {
             script {
-                trtllm_utils.launchKubernetesPod(pipeline, createKubernetesPodConfig(LLM_DOCKER_IMAGE, "build", k8s_cpu, key), "trt-llm", {
+                trtllm_utils.launchKubernetesPod(pipeline, createKubernetesPodConfig(LLM_DOCKER_IMAGE, "build-debug", k8s_cpu, key), "trt-llm", {
                     stage(key) {
                         stage("[${key}] Run") {
                             echoNodeAndGpuInfo(pipeline, key)
@@ -1209,7 +1223,7 @@ pipeline {
         HF_HOME="${env.WORKSPACE_TMP}/.cache/huggingface"
         CCACHE_DIR="${CCACHE_DIR}"
         GITHUB_MIRROR="https://artifactory.nvidia.com/artifactory/github-go-remote"
-        PIP_INDEX_URL="https://artifactory.pdx.nvidia.com/artifactory/api/pypi/pypi-remote/simple"
+        PIP_INDEX_URL="https://artifactory.nvidia.com/artifactory/api/pypi/pypi-remote/simple"
         // force datasets to be offline mode, to prevent CI jobs are downloading HF dataset causing test failures
         HF_DATASETS_OFFLINE=1
     }

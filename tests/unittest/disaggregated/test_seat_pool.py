@@ -16,6 +16,7 @@
 
 import asyncio
 from types import SimpleNamespace
+from typing import Optional
 from unittest.mock import AsyncMock, Mock
 
 import msgpack
@@ -32,6 +33,8 @@ from tensorrt_llm.llmapi.disagg_utils import (
     ServerRole,
     extract_disagg_cfg,
 )
+from tensorrt_llm.serve import router as router_module
+from tensorrt_llm.serve import seat_pool
 from tensorrt_llm.serve.coordinator_auth import CoordinatorRequestSigner
 from tensorrt_llm.serve.coordinator_server import CoordinatorServer
 from tensorrt_llm.serve.disagg_coordinator import (
@@ -39,7 +42,11 @@ from tensorrt_llm.serve.disagg_coordinator import (
     DisaggCoordinatorService,
 )
 from tensorrt_llm.serve.openai_disagg_server import OpenAIDisaggServer
-from tensorrt_llm.serve.openai_protocol import CompletionRequest, DisaggregatedParams
+from tensorrt_llm.serve.openai_protocol import (
+    CompletionRequest,
+    ConversationParams,
+    DisaggregatedParams,
+)
 from tensorrt_llm.serve.router import (
     POOLED_SELECT_TIMEOUT_S,
     CoordinatorDelegatingRouter,
@@ -189,20 +196,37 @@ def test_pool_pick_does_not_scan_every_waiter(monkeypatch):
 
 
 @pytest.mark.parametrize("cap", [None, 600.0])
-def test_pool_heaps_stay_bounded_under_a_queue_that_never_drains(cap):
-    """Granted waiters leave both heaps, with or without a wait cap: no growth per placement."""
-    pool = SeatPool(1, max_wait_s=cap, clock=_Clock())
+@pytest.mark.parametrize("order", seat_pool.QUEUE_ORDERS)
+def test_pool_heaps_stay_bounded_under_a_queue_that_never_drains(
+    cap: Optional[float], order: str
+) -> None:
+    """Placements do not grow the pool, with or without a wait cap.
+
+    Granted waiters leave every heap and, once finished, the seat records.
+    """
+    if order == seat_pool.ORDER_SHORTEST_PREVIOUS_TURN and cap is None:
+        cap = 1e9  # This order needs a cap; one that never ages anyone.
+    clock = _Clock()
+    pool = SeatPool(1, max_wait_s=cap, clock=clock, order=order)
+    _seat_turn(pool, clock, -1, "a", 1.0)
     live = 9
+
+    def add(rid: int) -> None:
+        # Alternate sized (conversation "a") and unsized waiters.
+        pool.add(rid, 0.5, None, None, conversation_id="a" if rid % 2 else None)
+
     for rid in range(live):
-        pool.add(rid, 0.5, None, None)
+        add(rid)
     for rid in range(live, live + 20000):
-        pool.add(rid, 0.5, None, None)
+        add(rid)
         waiter, _ = pool.pick(["s"])
         pool.record_grant(waiter)
+        # A failed finish frees the seat record and keeps the seeded size.
+        pool.record_finish(waiter.rid, success=False)
         bucket = pool._buckets[None]
         assert len(bucket.by_arrival) <= 2 * bucket.live + 64
-        assert len(bucket.by_priority) <= 2 * bucket.live + 64
-    assert len(pool) == live
+        assert len(bucket.ranked) + len(bucket.unsized) <= 2 * bucket.live + 64
+    assert len(pool) == live and pool._seated == {}
 
 
 def test_pool_skips_excluded_server():
@@ -215,13 +239,155 @@ def test_pool_skips_excluded_server():
     assert pool.pick([]) is None
 
 
+def _seat_turn(pool: SeatPool, clock: _Clock, rid: int, conv: str, seconds: float) -> None:
+    """Run one request of conversation conv that holds its seat for the given seconds."""
+    pool.add(rid, None, None, None, conversation_id=conv)
+    waiter, _ = pool.pick(["s"])
+    assert waiter.rid == rid
+    pool.record_grant(waiter)
+    clock.now += seconds
+    pool.record_finish(rid, success=True)
+
+
+def test_pool_shortest_previous_turn_order() -> None:
+    """Shortest previous seat time first; a request without one is not passed by later ones."""
+    clock = _Clock()
+    pool = SeatPool(1, max_wait_s=600.0, clock=clock, order="shortest_previous_turn")
+    for rid, (conv, seconds) in enumerate([("a", 9.0), ("b", 1.0), ("c", 4.0)]):
+        _seat_turn(pool, clock, 100 + rid, conv, seconds)
+    pool.add(1, 0.9, None, None, conversation_id="a")  # Priority is not used.
+    clock.now += 1
+    pool.add(2, None, None, None, conversation_id="new")  # No size: arrival position.
+    clock.now += 1
+    pool.add(3, None, None, None, conversation_id="c")
+    pool.add(4, None, None, None, conversation_id="b")
+    clock.now += 1
+    pool.add(5, None, None, None)  # No conversation: arrival position.
+    order = []
+    while len(pool):
+        waiter, _ = pool.pick(["s"])
+        pool.record_grant(waiter)
+        order.append(waiter.rid)
+    # 4 and 3 cannot pass 2, which arrived before them; 1 arrived before 5, so 5 cannot pass it.
+    assert order == [2, 4, 3, 1, 5]
+
+
+def test_pool_shortest_previous_turn_ages_and_sizes_on_success_only() -> None:
+    clock = _Clock()
+    pool = SeatPool(1, max_wait_s=30.0, clock=clock, order="shortest_previous_turn")
+    _seat_turn(pool, clock, 100, "long", 20.0)
+    _seat_turn(pool, clock, 101, "short", 1.0)
+    pool.add(102, None, None, None, conversation_id="short")
+    waiter, _ = pool.pick(["s"])
+    pool.record_grant(waiter)
+    clock.now += 50.0
+    pool.record_finish(102, success=False)  # A failed request keeps the previous size.
+    pool.add(1, None, None, None, conversation_id="long")
+    clock.now += 10.0
+    pool.add(2, None, None, None, conversation_id="short")
+    assert pool.pick(["s"])[0].rid == 2
+    clock.now += 20.0  # Request 1 has waited 30 s.
+    waiter, _ = pool.pick(["s"])
+    pool.record_grant(waiter)
+    assert waiter.rid == 1 and pool.aged == 1
+    clock.now += 2.0
+    pool.record_finish(1, success=True)
+    # Measured from the placement, not from the queue entry 32 s ago.
+    assert pool._sizes["long"] == 2.0
+    assert pool.pick(["s"])[0].rid == 2
+
+
+@pytest.mark.parametrize("cap, admitted_at", [(30.0, 30.0), (57.0, None), (60.0, None)])
+def test_pool_shortest_previous_turn_admits_a_long_waiter_under_sustained_short_turns(
+    cap: float, admitted_at: Optional[float]
+) -> None:
+    """One seat, a short turn arriving every second: the long waiter goes once it has waited cap.
+
+    Each short turn holds the seat for 2 s. With a cap at or near the 60 s KV transfer timeout the
+    long waiter reaches its deadline (57 s) before a seat frees after the cap.
+    """
+    clock = _Clock()
+    pool = SeatPool(
+        1, max_wait_s=cap, kv_transfer_timeout_s=60.0, clock=clock, order="shortest_previous_turn"
+    )
+    _seat_turn(pool, clock, 100, "long", 10.0)
+    _seat_turn(pool, clock, 101, "short", 1.0)
+    clock.now = 0.0
+    pool.add(1, None, None, None, conversation_id="long")
+    rid = 1000
+    seat_frees_at = 0.0
+    admitted = expired = None
+    while admitted is None and expired is None and clock.now < 120.0:
+        if 1 in [w.rid for w in pool.expire()]:
+            expired = clock.now
+            break
+        pool.add(rid, None, None, None, conversation_id="short")
+        rid += 1
+        if clock.now >= seat_frees_at:
+            waiter, _ = pool.pick(["s"])
+            pool.record_grant(waiter)
+            if waiter.rid == 1:
+                admitted = clock.now
+            seat_frees_at = clock.now + 2.0
+        clock.now += 1.0
+    if admitted_at is None:
+        assert admitted is None and expired == 57.0
+    else:
+        assert admitted == admitted_at and expired is None and pool.aged == 1
+
+
+def test_pool_shortest_previous_turn_counts_arrival_from_the_orchestrator() -> None:
+    """A sized request that arrived earlier at the orchestrator passes a later unsized one."""
+    clock = _Clock()
+    pool = SeatPool(1, max_wait_s=600.0, clock=clock, order="shortest_previous_turn")
+    _seat_turn(pool, clock, 100, "a", 1.0)
+    clock.now = 10.0
+    pool.add(1, None, None, None)  # Unsized, arrives at 10 s.
+    clock.now = 12.0
+    pool.add(2, None, None, None, orig_elapsed_s=5.0, conversation_id="a")  # Arrived at 7 s.
+    assert pool.pick(["s"])[0].rid == 2
+
+
+def test_pool_shortest_previous_turn_forgets_the_least_recently_sized(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(seat_pool, "MAX_SIZED_CONVERSATIONS", 2)
+    clock = _Clock()
+    pool = SeatPool(1, max_wait_s=600.0, clock=clock, order="shortest_previous_turn")
+    for rid, (conv, seconds) in enumerate([("a", 1.0), ("b", 2.0), ("a", 3.0), ("c", 4.0)]):
+        _seat_turn(pool, clock, 100 + rid, conv, seconds)
+    assert pool._sizes == {"a": 3.0, "c": 4.0}
+    assert pool.add(1, None, None, None, conversation_id="b").size_s is None
+
+
+def test_pool_shortest_previous_turn_respects_excluded_servers() -> None:
+    clock = _Clock()
+    pool = SeatPool(1, max_wait_s=600.0, clock=clock, order="shortest_previous_turn")
+    _seat_turn(pool, clock, 100, "a", 1.0)
+    _seat_turn(pool, clock, 101, "b", 5.0)
+    # The longer waiter arrives first, so only the size puts request 1 ahead of it.
+    pool.add(2, None, None, None, conversation_id="b")
+    pool.add(1, None, "s0", None, conversation_id="a")
+    assert pool.pick(["s0"])[0].rid == 2
+    waiter, servers = pool.pick(["s0", "s1"])
+    assert waiter.rid == 1 and servers == ["s1"]
+
+
 # ---------------------------------------------------------------------------------- router
 
 
-def _router(servers=("s0", "s1"), seats=1, cap=None, kv_ms=None) -> PooledLoadBalancingRouter:
+def _router(
+    servers: tuple[str, ...] = ("s0", "s1"),
+    seats: int = 1,
+    cap: Optional[float] = None,
+    kv_ms: Optional[float] = None,
+    order: Optional[str] = None,
+) -> PooledLoadBalancingRouter:
     args = {"max_requests_per_server": seats, "max_queue_wait_s": cap}
     if kv_ms is not None:
         args["kv_transfer_timeout_ms"] = kv_ms
+    if order is not None:
+        args["queue_order"] = order
     config = RouterConfig(type="load_balancing", server_role=ServerRole.GENERATION, args=args)
     router = create_router(config, list(servers))
     assert isinstance(router, PooledLoadBalancingRouter)
@@ -260,6 +426,58 @@ def test_create_router():
             ),
             ["s"],
         )
+
+
+def test_routing_key_carries_the_conversation_id_with_shortest_previous_turn() -> None:
+    router = _router(cap=600.0, order="shortest_previous_turn")
+    request = CompletionRequest(
+        model="m", prompt="x", conversation_params=ConversationParams(conversation_id="c1")
+    )
+    assert router.routing_key(request)["conversation_id"] == "c1"
+    # Present but None: the coordinator can tell this worker sizes requests.
+    assert router.routing_key(CompletionRequest(model="m", prompt="x"))["conversation_id"] is None
+    assert "conversation_id" not in _router().routing_key(request)
+    child = CompletionRequest(
+        model="m",
+        prompt="x",
+        conversation_params=ConversationParams(
+            conversation_id="child", subagent_affinity_id="parent"
+        ),
+    )
+    assert router.routing_key(child)["conversation_id"] == "parent"
+
+
+@pytest.mark.asyncio
+async def test_an_id_generated_for_one_request_sizes_no_conversation() -> None:
+    """A sub-agent call with only its parent's header gets an id that never recurs."""
+    router = _router(servers=("s0",), cap=600.0, order="shortest_previous_turn")
+    one_off = CompletionRequest(
+        model="m",
+        prompt="x",
+        conversation_params=ConversationParams.for_one_request("subagent:x"),
+    )
+    assert router.routing_key(one_off)["conversation_id"] is None
+    await router.get_next_server(one_off)
+    await router.finish_request(one_off, success=True)
+    assert router._pool._sizes == {}
+    one_off.conversation_params.subagent_affinity_id = "parent"
+    assert router.routing_key(one_off)["conversation_id"] == "parent"
+
+
+@pytest.mark.asyncio
+async def test_coordinator_warns_once_about_a_key_without_conversation_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    warnings = []
+    monkeypatch.setattr(router_module.logger, "warning", warnings.append)
+    router = _router(servers=("s0",), seats=4, cap=600.0, order="shortest_previous_turn")
+    await router.get_next_server_by_key({"conversation_id": None}, req_id=1)
+    assert warnings == []
+    await router.get_next_server_by_key({"priority": 0.5}, req_id=2)
+    await router.get_next_server_by_key({"priority": 0.5}, req_id=3)
+    assert len(warnings) == 1 and "no conversation_id" in warnings[0]
+    await _router(servers=("s0",)).get_next_server_by_key({}, req_id=4)
+    assert len(warnings) == 1
 
 
 def test_routing_key_carries_priority():
@@ -380,6 +598,26 @@ async def test_cancellation_releases_queue_place_and_seat():
 
 
 @pytest.mark.asyncio
+async def test_cancelled_placement_keeps_the_conversation_size() -> None:
+    """A placement whose only caller was cancelled frees its seat without resizing."""
+    clock = _Clock()
+    router = _router(servers=("s0",), seats=1, cap=600.0, order="shortest_previous_turn")
+    router._pool._clock = clock
+    await router.get_next_server_by_key({"conversation_id": "c"}, req_id=1)
+    clock.now += 2.0
+    await router.finish_request_by_id(1)
+    await router.get_next_server_by_key({}, req_id=2)
+    late = asyncio.create_task(router.get_next_server_by_key({"conversation_id": "c"}, req_id=3))
+    await _settle()
+    await router.finish_request_by_id(2)
+    clock.now += 50.0
+    late.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await late
+    assert router._get_server_load("s0") == 0 and router._pool._sizes == {"c": 2.0}
+
+
+@pytest.mark.asyncio
 async def test_waiter_fails_at_the_kv_transfer_timeout():
     """A request that finds no seat within the timeout fails, generation_first ones too."""
     router = _router(servers=("s0",), seats=1, kv_ms=50)
@@ -463,6 +701,116 @@ async def test_pooled_select_waits_outside_the_reservation_lock():
     await coordinator.finish("generation", other)
     assert coordinator.gen_router._get_server_load("g:1") == 0
     assert coordinator._reservation_tasks == {}
+
+
+@pytest.mark.parametrize(
+    "gen_args, error",
+    [
+        ({"queue_order": "shortest_previous_turn"}, "needs max_requests_per_server"),
+        (
+            {"max_requests_per_server": 1, "queue_order": "shortest_previous_turn"},
+            "needs max_queue_wait_s",
+        ),
+    ],
+    ids=["no_seat_cap", "no_wait_cap"],
+)
+def test_a_config_built_in_code_gets_the_pooled_dispatch_checks(gen_args, error):
+    with pytest.raises(ValueError, match=error):
+        DisaggServerConfig(
+            server_configs=[CtxGenServerConfig(type="gen", hostname="g", port=1)],
+            gen_router_config=RouterConfig(
+                type="load_balancing", server_role=ServerRole.GENERATION, args=gen_args
+            ),
+        )
+
+
+def _shortest_turn_coordinator() -> DisaggCoordinatorService:
+    config = DisaggServerConfig(
+        server_configs=[CtxGenServerConfig(type="gen", hostname="g", port=1)],
+        ctx_router_config=RouterConfig(type="round_robin", server_role=ServerRole.CONTEXT),
+        gen_router_config=RouterConfig(
+            type="load_balancing",
+            server_role=ServerRole.GENERATION,
+            args={
+                "max_requests_per_server": 1,
+                "max_queue_wait_s": 600.0,
+                "queue_order": "shortest_previous_turn",
+            },
+        ),
+    )
+    return DisaggCoordinatorService(config, _client_factory, reservation_timeout_secs=60)
+
+
+async def _until(condition) -> None:
+    for _ in range(500):
+        if condition():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition not met")
+
+
+@pytest.mark.asyncio
+async def test_fleet_worker_sizes_conversations_at_the_coordinator() -> None:
+    """Worker routing key -> /select -> coordinator queue; /finish sizes a turn that completed.
+
+    A turn_completed from the worker decides; without one, the request's success does.
+    """
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    coordinator = _shortest_turn_coordinator()
+    gen_router = coordinator.gen_router
+    assert isinstance(gen_router, PooledLoadBalancingRouter)
+    pool = gen_router._pool
+    clock = _Clock()
+    pool._clock = clock
+
+    async def select(request):
+        body = msgpack.unpackb(await request.read(), raw=False)
+        server, info, req_id = await coordinator.select(
+            body["role"], body["routing_key"], body["req_id"], body["exclude_server"]
+        )
+        reply = {"server": server, "info": info, "req_id": req_id}
+        return web.Response(body=msgpack.packb(reply), content_type="application/msgpack")
+
+    async def finish(request):
+        body = msgpack.unpackb(await request.read(), raw=False)
+        assert "items" not in body  # A pooled router never batches.
+        await coordinator.finish(
+            body["role"], body["req_id"], body.get("success", True), body.get("turn_completed")
+        )
+        return web.Response(body=msgpack.packb({}), content_type="application/msgpack")
+
+    app = web.Application()
+    app.router.add_post("/select", select)
+    app.router.add_post("/finish", finish)
+    async with TestServer(app) as server:
+        worker = CoordinatorDelegatingRouter(
+            f"http://{server.host}:{server.port}",
+            _router(servers=("g:1",), cap=600.0, order="shortest_previous_turn"),
+            "generation",
+            5.0,
+        )
+        try:
+            for rid, conv, seconds, success, turn_completed in [
+                (1, "long", 8.0, True, None),
+                (2, "short", 2.0, True, None),
+                (3, "failed", 1.0, False, None),
+                # Responses turns: closed right after a whole response.incomplete, and failed.
+                (4, "incomplete", 3.0, False, True),
+                (5, "responses_failed", 1.0, True, False),
+            ]:
+                request = _gen_request(rid)
+                request.conversation_params = ConversationParams(conversation_id=conv)
+                assert (await worker.get_next_server(request))[0] == "g:1"
+                assert pool._seated[rid][0] == conv
+                clock.now += seconds
+                extra = {} if turn_completed is None else {"turn_completed": turn_completed}
+                await worker.finish_request(request, success=success, **extra)
+                await _until(lambda: rid not in pool._seated)
+        finally:
+            await worker.close()
+    assert pool._sizes == {"long": 8.0, "short": 2.0, "incomplete": 3.0}
 
 
 def test_delegating_router_waits_longer_for_a_pooled_select():

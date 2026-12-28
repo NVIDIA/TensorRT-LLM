@@ -17,6 +17,7 @@ from ..modules.gated_mlp import GatedMLP
 from ..modules.linear import Linear
 from .checkpoints.base_weight_mapper import BaseWeightMapper
 from .modeling_dflash import DFlashForCausalLM
+from .modeling_utils import DecoderModel
 
 
 class LiLiCorrRMSNorm(nn.Module):
@@ -300,6 +301,7 @@ def _normalize_lilicorr_weights(weights: dict[str, torch.Tensor]) -> dict[str, t
 
 
 class LiLiCorrForCausalLM(DFlashForCausalLM):
+    model: DecoderModel
     _uses_lilicorr = True
 
     def __init__(

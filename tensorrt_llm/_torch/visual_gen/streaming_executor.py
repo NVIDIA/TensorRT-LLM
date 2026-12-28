@@ -174,14 +174,16 @@ class StreamingDiffusionExecutor(DiffusionExecutor):
             if self.rank == 0:
                 req = scheduler.next_request(
                     self._next_message,
-                    self.requests_ipc.poll,
+                    self._poll_requests,
                     enabled=batching_enabled,
                 )
                 if isinstance(req, DiffusionRequest):
                     req.refs_from_shm()
                 elif isinstance(req, SessionOpen):
                     req.request.refs_from_shm()
-                elif req is not None:
+                if self._sender_failure_event.is_set():
+                    req = None
+                elif req is not None and not isinstance(req, (DiffusionRequest, SessionOpen)):
                     self._answer_stray_command(req)
                     continue
                 logger.info(f"Worker {self.device_id}: Request available")
@@ -225,6 +227,8 @@ class StreamingDiffusionExecutor(DiffusionExecutor):
         with no session open are strays (a close that crossed its SessionClosed):
         answered, never queued."""
         while True:
+            if self._sender_failure_event.is_set():
+                return None
             for command in self._drain_controls():
                 self._answer_stray_command(command)
             try:
@@ -235,6 +239,8 @@ class StreamingDiffusionExecutor(DiffusionExecutor):
     def _wait_for_message(self, timeout: Optional[float]) -> None:
         """Rank 0: block until the request or the control socket has a message,
         for at most ``timeout`` seconds (``None``: no limit)."""
+        if self._sender_failure_callback is not None:
+            timeout = POLL_TIMEOUT if timeout is None else min(timeout, POLL_TIMEOUT)
         self._command_poller.poll(None if timeout is None else max(1, math.ceil(timeout * 1000)))
 
     def _drain_controls(self) -> List[Any]:
@@ -259,6 +265,8 @@ class StreamingDiffusionExecutor(DiffusionExecutor):
     def _waiting_commands(self) -> List[Any]:
         """Every command already waiting on either socket, controls first, without
         waiting for more."""
+        if self._sender_failure_event.is_set():
+            return [None]
         return self._drain_controls() + self.requests_ipc.drain()
 
     def _wait_for_commands(self, deadline: Optional[float]) -> List[Any]:
@@ -452,6 +460,9 @@ class StreamingDiffusionRemoteClient(DiffusionRemoteClient):
         req = None
         try:
             for _ in range(max_requests):
+                # A shutdown signal must wait for earlier CUDA IPC output clones.
+                if getattr(self, "_ce_pending_response_ids", None):
+                    return
                 if self._request_to_send is None:
                     req = self.pending_requests.get(timeout=0)
                     if req is None:
@@ -469,6 +480,7 @@ class StreamingDiffusionRemoteClient(DiffusionRemoteClient):
                 self._request_to_send = None
                 # The client tracks requests handed to workers as in flight.
                 if isinstance(req, DiffusionRequest):
+                    self._mark_ce_request_sent(req)
                     self._iter_stats.record_request_started(
                         req.request_id, self.pending_requests.qsize()
                     )
@@ -606,7 +618,7 @@ class StreamingDiffusionRemoteClient(DiffusionRemoteClient):
                         self._store_response(response), self._event_loop
                     )
         except Exception as e:
-            logger.error(f"DiffusionClient: Error processing response: {e}")
+            self._response_processing_failed(e)
             return False
         return True
 
@@ -833,7 +845,11 @@ class StreamingDiffusionRemoteClient(DiffusionRemoteClient):
                 )
                 # A request still queued behind this pass's burst goes out in the
                 # next one; one the socket refused waits for the retry instead.
-                more = more or (self._request_to_send is None and not self.pending_requests.empty())
+                more = more or (
+                    not getattr(self, "_ce_pending_response_ids", None)
+                    and self._request_to_send is None
+                    and not self.pending_requests.empty()
+                )
             if more:
                 await asyncio.sleep(0)  # let other coroutines run, then go on
             else:

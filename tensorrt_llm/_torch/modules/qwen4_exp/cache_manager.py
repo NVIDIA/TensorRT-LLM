@@ -86,6 +86,12 @@ _POSITION_ELEMENT_BYTES = torch.empty((), dtype=QSA_POSITION_CACHE_DTYPE).elemen
 # They are request state shared by all local QSA layers.
 QSA_INDEX_POSITION = DataRole("qsa_index_position")
 QSA_SIDE_PLANES = DataRole("qsa_side_planes")
+# Non-compact FP8 index anchors (`TRTLLM_QWEN4_EXP_INDEX_KEY_FP8=1` with compact indexing off)
+# share the BF16 slot byte size but store e4m3 anchor bytes. Distinct DataRoles ensure
+# `AttentionPolicy.validate_peer_compatible` rejects mismatched CTX/GEN index formats before
+# transferring KV.
+QSA_INDEX_KEY_FP8 = DataRole("qsa_index_key_fp8")
+QSA_SIDE_PLANES_FP8 = DataRole("qsa_side_planes_fp8")
 # Compact hot-tier QSA index (C1): per-sequence trailing raw keys (<=3 tokens/layer)
 # and per-layer group-first coordinates, stored in PG1 alongside GDN/PLE recurrent state.
 QSA_INDEX_TAIL_K = DataRole("qsa_index_tail_k")
@@ -252,6 +258,7 @@ class Qwen4ExpHybridCacheManager(
     _supports_mixed_precision_kv = False
     # Safe defaults for unit-test stubs constructed via object.__new__ without __init__.
     _hot_compact_index: bool = False
+    _index_key_fp8: bool = False
     _qsa_tail_num_layers: int = 0
     _qsa_tail_host_layer_id: Optional[int] = None
     _qsa_tail_k: Optional[torch.Tensor] = None
@@ -287,6 +294,8 @@ class Qwen4ExpHybridCacheManager(
             PLE_NGRAM_CONTEXT,
             QSA_INDEX_POSITION,
             QSA_SIDE_PLANES,
+            QSA_INDEX_KEY_FP8,
+            QSA_SIDE_PLANES_FP8,
             QSA_INDEX_TAIL_K,
             QSA_INDEX_TAIL_POS,
         )
@@ -303,6 +312,8 @@ class Qwen4ExpHybridCacheManager(
             PLE_NGRAM_CONTEXT: MapperKind.REPLICATED,
             QSA_INDEX_POSITION: MapperKind.REPLICATED,
             QSA_SIDE_PLANES: MapperKind.REPLICATED,
+            QSA_INDEX_KEY_FP8: MapperKind.REPLICATED,
+            QSA_SIDE_PLANES_FP8: MapperKind.REPLICATED,
             QSA_INDEX_TAIL_K: MapperKind.REPLICATED,
             QSA_INDEX_TAIL_POS: MapperKind.REPLICATED,
         }
@@ -384,6 +395,7 @@ class Qwen4ExpHybridCacheManager(
             sparse_attention_config is not None and sparse_attention_config.algorithm == "qsa"
         )
         self._hot_compact_index = self._qsa_enabled and qsa_hot_compact_index_enabled()
+        self._index_key_fp8 = self._qsa_enabled and _env_on(_INDEX_KEY_FP8_ENV)
         if self._hot_compact_index:
             if not _env_on(_INDEX_KEY_FP8_ENV):
                 raise ValueError(f"{HOT_COMPACT_INDEX_ENV}=1 requires {_INDEX_KEY_FP8_ENV}=1")
@@ -494,9 +506,11 @@ class Qwen4ExpHybridCacheManager(
             while packed_size in main_page_sizes:
                 packed_size += _SIDE_PLANES_SIZE_STEP
             self.qsa_side_planes_size = packed_size
-            return {position_local_idx: [BufferConfig(role=QSA_SIDE_PLANES, size=packed_size)]}
+            return {
+                position_local_idx: [BufferConfig(role=self._side_planes_role, size=packed_size)]
+            }
         result = {
-            self.layer_offsets[layer_id]: [BufferConfig(role=Role.INDEX_KEY, size=index_size)]
+            self.layer_offsets[layer_id]: [BufferConfig(role=self._index_key_role, size=index_size)]
             for layer_id in local_sparse_layers
         }
         result[position_local_idx].append(BufferConfig(role=QSA_INDEX_POSITION, size=position_size))
@@ -505,6 +519,18 @@ class Qwen4ExpHybridCacheManager(
     @property
     def hot_compact_index(self) -> bool:
         return self._hot_compact_index
+
+    @property
+    def _uses_noncompact_fp8_index(self) -> bool:
+        return bool(self._index_key_fp8 and not self._hot_compact_index)
+
+    @property
+    def _side_planes_role(self) -> DataRole:
+        return QSA_SIDE_PLANES_FP8 if self._uses_noncompact_fp8_index else QSA_SIDE_PLANES
+
+    @property
+    def _index_key_role(self) -> DataRole:
+        return QSA_INDEX_KEY_FP8 if self._uses_noncompact_fp8_index else Role.INDEX_KEY
 
     def qsa_layer_ordinal(self, layer_idx: int) -> int:
         """Ordinal (0..N_tail-1) of sparse layer `layer_idx` in QSA_INDEX_TAIL_*."""
@@ -551,6 +577,22 @@ class Qwen4ExpHybridCacheManager(
             else:
                 page_shape = [self.qsa_index_kv_heads, self.tokens_per_block, self.qsa_index_dim]
             return plane.view(QSA_INDEX_K_CACHE_DTYPE).view(planes.shape[0], *page_shape)
+        if self._index_key_role != Role.INDEX_KEY:
+            if kv_layout not in ("NHD", "HND"):
+                raise ValueError(f"Unsupported kv_layout: {kv_layout}")
+            if layer_idx not in self.qsa_local_sparse_layer_ids:
+                return None
+            page_shape = (
+                [self.tokens_per_block, self.qsa_index_kv_heads, self.qsa_index_dim]
+                if kv_layout == "NHD"
+                else [self.qsa_index_kv_heads, self.tokens_per_block, self.qsa_index_dim]
+            )
+            return self._get_view_by_role_and_layer(
+                layer_idx,
+                (self._index_key_role,),
+                dtype=QSA_INDEX_K_CACHE_DTYPE,
+                page_shape=page_shape,
+            )[:, 0]
         return super().get_index_k_buffer(
             layer_idx,
             num_heads=self.qsa_index_kv_heads,
@@ -798,13 +840,14 @@ class Qwen4ExpHybridCacheManager(
     def _side_planes(self) -> torch.Tensor:
         """uint8 ``[slots, qsa_side_planes_size]`` over the packed side-plane pool."""
         local_idx = self.layer_offsets[self.qsa_position_layer_id]
-        page_stride = self.impl.get_page_stride(local_idx, QSA_SIDE_PLANES)
+        role = self._side_planes_role
+        page_stride = self.impl.get_page_stride(local_idx, role)
         if page_stride != self.qsa_side_planes_size:
             raise RuntimeError(
                 "QSA side-plane page stride mismatch: "
                 f"expected {self.qsa_side_planes_size}, got {page_stride}"
             )
-        converter = self.impl.get_page_index_converter(local_idx, QSA_SIDE_PLANES)
+        converter = self.impl.get_page_index_converter(local_idx, role)
         if (
             int(converter.scale) != 1
             or int(converter.layer_offset) != 0
@@ -815,8 +858,8 @@ class Qwen4ExpHybridCacheManager(
                 f"scale={int(converter.scale)}, layer_offset={int(converter.layer_offset)}, "
                 f"expansion={int(converter.expansion)}"
             )
-        addr = self.impl.get_mem_pool_base_address(local_idx, QSA_SIDE_PLANES, PageIndexMode.SHARED)
-        num_slots = self.impl.get_page_index_upper_bound(local_idx, QSA_SIDE_PLANES)
+        addr = self.impl.get_mem_pool_base_address(local_idx, role, PageIndexMode.SHARED)
+        num_slots = self.impl.get_page_index_upper_bound(local_idx, role)
         return convert_to_torch_tensor(
             TensorWrapper(addr, torch.uint8, [num_slots, self.qsa_side_planes_size])
         )
@@ -1439,4 +1482,6 @@ __all__ = [
     "qsa_hot_compact_index_enabled",
     "QSA_INDEX_POSITION",
     "QSA_SIDE_PLANES",
+    "QSA_INDEX_KEY_FP8",
+    "QSA_SIDE_PLANES_FP8",
 ]

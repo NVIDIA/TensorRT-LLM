@@ -264,9 +264,10 @@ class mHC(nn.Module):
         # SM100/SM103).
         self._coeff_counters: Optional[torch.Tensor] = None
         # The weight and arrival counters of the tcgen05 coefficient kernel (split boundaries from
-        # ``_tc_min_rows()`` rows), built on first use by ``coefficient_kernel_ready``.
+        # ``_tc_min_rows()`` rows), built by ``prewarm_boundary`` or ``coefficient_kernel_ready``.
         self._tc_weight: Optional[torch.Tensor] = None
         self._tc_counters: Optional[torch.Tensor] = None
+        self._tc_max_rows = 0
         # Mixer weight and arrival ticket of the CUDA-core coefficient kernel, built lazily.
         self._fma_weight: Optional[torch.Tensor] = None
         self._fma_counter: Optional[torch.Tensor] = None
@@ -310,6 +311,8 @@ class mHC(nn.Module):
         # writes must be complete before the next launch.
         torch.cuda.current_stream().synchronize()
 
+    # A later weight reload must be able to update this storage outside inference mode.
+    @torch.inference_mode(False)
     @torch.no_grad()
     def _build_tc_state(self) -> bool:
         """Build the tcgen05 coefficient kernel's weight and counters; False where it cannot run."""
@@ -318,8 +321,11 @@ class mHC(nn.Module):
         if self._coeff_counters is None or not tc.MhcCoefficientTcKernel.supports(self.hidden_size):
             return False
         kernel = _boundary_kernel(self.fn.device, self.hidden_size)
-        self._tc_weight = kernel.prepare_coefficient_weight(self.fn)
+        weight = kernel.prepare_coefficient_weight(self.fn)
         self._tc_counters = tc.coefficient_counters(self.fn.device)
+        self._tc_max_rows = self._tc_counters.numel() * tc.GROUP
+        # Prewarm can fail and be retried. Publish the readiness marker last.
+        self._tc_weight = weight
         return True
 
     def post_load_weights(self) -> None:
@@ -330,8 +336,10 @@ class mHC(nn.Module):
         self.cache_derived_state()
 
     def prewarm_boundary(self, max_tokens: int) -> int:
-        """Compile the CuTe DSL kernels of :meth:`_single_pass_boundary` for eager boundaries of up
-        to ``max_tokens`` tokens; returns how many were not compiled yet."""
+        """Compile boundary kernels for up to ``max_tokens`` tokens. Return the number of new compilations.
+
+        On SM103 above 8192 tokens, also prepare the TC state and compile the coefficient kernel.
+        """
         from .mhc_lowm import force_mhc_deterministic
 
         if self._boundary_weight is None or force_mhc_deterministic():
@@ -339,7 +347,16 @@ class mHC(nn.Module):
         kernel = _boundary_kernel(self.fn.device, self.hidden_size)
         if kernel is None:
             return 0
-        return kernel.prewarm(self.hidden_size, self.sinkhorn_iters, max_tokens)
+        count = kernel.prewarm(self.hidden_size, self.sinkhorn_iters, max_tokens)
+        from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
+
+        if (
+            max_tokens > tc.MAX_TOKENS
+            and torch.cuda.get_device_capability(self.fn.device) == (10, 3)
+            and (self._tc_weight is not None or self._build_tc_state())
+        ):
+            count += tc.prewarm(self.hidden_size, self.sinkhorn_iters)
+        return count
 
     def _single_pass_boundary(
         self,
@@ -699,6 +716,20 @@ class mHC(nn.Module):
             and v2.MhcCoefficientTcV2Kernel.supports(self.hidden_size)
         )
 
+    def _tc_launcher(self, num_tokens: int, capturing: bool) -> Optional[Callable]:
+        """Prefer V2 where eligible. During capture, select only a compiled kernel."""
+        from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
+        from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc_v2 as v2
+
+        if self._use_tc_v2(num_tokens) and (
+            not capturing
+            or tc.compiled(self.hidden_size, self.sinkhorn_iters, v2.MhcCoefficientTcV2Kernel)
+        ):
+            return v2.mhc_coefficients_tc_v2
+        if not capturing or tc.compiled(self.hidden_size, self.sinkhorn_iters):
+            return tc.mhc_coefficients_tc
+        return None
+
     def tune_split_coefficients(self, max_tokens: int) -> None:
         """Profile grid caps if the largest decode graph (``max_tokens`` rows) can use both."""
         if self._coeff_counters is None or self.replicated:
@@ -733,17 +764,9 @@ class mHC(nn.Module):
         if num_tokens >= _tc_min_rows():
             # Built in the warm-up that precedes capture at the same shape.
             if self._tc_weight is not None or (not capturing and self._build_tc_state()):
-                if not capturing:
-                    return True
-                from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
-                from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc_v2 as v2
-
-                cls = (
-                    v2.MhcCoefficientTcV2Kernel
-                    if self._use_tc_v2(num_tokens)
-                    else tc.MhcCoefficientTcKernel
-                )
-                return tc.compiled(self.hidden_size, self.sinkhorn_iters, cls)
+                if num_tokens > self._tc_max_rows:
+                    return False
+                return not capturing or self._tc_launcher(num_tokens, capturing) is not None
             if num_tokens > MMA_SYNC_MAX_TOKENS:
                 return False
         if self._coeff_counters is None:
@@ -770,7 +793,7 @@ class mHC(nn.Module):
 
     def tc_rows(self, num_tokens: int) -> bool:
         """Whether :meth:`lagged_coefficients` of ``num_tokens`` rows runs the tcgen05 kernel."""
-        return num_tokens >= _tc_min_rows() and self._tc_weight is not None
+        return _tc_min_rows() <= num_tokens <= self._tc_max_rows and self._tc_weight is not None
 
     @torch.no_grad()
     def _fma_coefficients_ready(self, num_tokens: int) -> bool:
@@ -915,11 +938,12 @@ class mHC(nn.Module):
                 return pre.view(m, n, 1), post.view(m, n, 1), comb.view(m, n, n)
             # Without the tcgen05 weight (another architecture or hidden size) these rows take the
             # mma.sync kernel up to MMA_SYNC_MAX_TOKENS rows, else the bigfuse path below.
-            if self.tc_rows(m):
-                from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
-                from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc_v2 as v2
-
-                launch = v2.mhc_coefficients_tc_v2 if self._use_tc_v2(m) else tc.mhc_coefficients_tc
+            launch = (
+                self._tc_launcher(m, torch.cuda.is_current_stream_capturing())
+                if self.tc_rows(m)
+                else None
+            )
+            if launch is not None:
                 pre, post, comb = launch(
                     residual.view(m, n, self.hidden_size),
                     self._tc_weight,

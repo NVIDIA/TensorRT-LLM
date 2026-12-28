@@ -39,6 +39,9 @@ requests>=2.32.4,<3
 # Standalone Decisions is available in the OpenAI Python SDK from 3.26.0.
 openai>=3.26.0
 typesafe-sdk>=0.5.7
+# Optional lib to stream LLM weights efficiently.
+# setup.py will read this line for the extra dependency: `pip install "tensorrt-llm[model-streamer]"`
+runai-model-streamer>=0.18.0,<0.19
 boto3
 einops
 lpips

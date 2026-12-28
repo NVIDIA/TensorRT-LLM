@@ -13,7 +13,7 @@ module.
 import sys
 import weakref
 from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock, create_autospec
+from unittest.mock import Mock, create_autospec, patch
 
 import pytest
 import torch
@@ -1452,10 +1452,9 @@ def test_the_triton_sparse_decode_rejects_a_q_that_outruns_the_batch():
 def test_the_trtllm_gen_dense_decode_rejects_a_q_that_outruns_the_batch():
     """The same padded q against the dense kernel, which had no such guard.
 
-    It is handed no cache manager: its multi-CTA counters are sized off the
-    batch, so it has to decline before consulting one.
+    It is handed no attention metadata: its multi-CTA counters are sized off
+    the batch, so it has to decline before consulting the step.
     """
-    pytest.importorskip("flashinfer")
     from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.trtllm_gen_dense_decode import (
         minimax_m3_trtllm_gen_dense_decode,
     )
@@ -1475,7 +1474,7 @@ def test_the_trtllm_gen_dense_decode_rejects_a_q_that_outruns_the_batch():
             output=torch.empty_like(q),
             decode_query_len=query_len,
             max_seq_len=1024,
-            max_num_requests=batch,
+            workspace=torch.empty(0, dtype=torch.uint8),
         )
 
 
@@ -1738,6 +1737,7 @@ def test_the_pair_takes_one_phase_each_and_a_mixed_step_together(
     to CombinedFmha, which is the only way its generation rows reach the
     decode kernels.
     """
+    from tensorrt_llm._torch.attention.backends.fmha import manager as fmha_manager
     from tensorrt_llm._torch.attention.backends.fmha.combined import CombinedFmha
     from tensorrt_llm._torch.attention.backends.fmha.manager import FmhaManager
     from tensorrt_llm._torch.attention.backends.interface import (
@@ -1751,7 +1751,8 @@ def test_the_pair_takes_one_phase_each_and_a_mixed_step_together(
     attention.kv_lora_rank = None
     attention.v_head_dim = None
     attention.head_dim = 128
-    manager = FmhaManager.__new__(FmhaManager)
+    with patch.object(fmha_manager, "get_enabled_fmha_lib_classes", return_value=[]):
+        manager = FmhaManager(attention)
     manager.fmha_libs = libraries
 
     q = torch.empty((num_contexts + num_generations, 4))

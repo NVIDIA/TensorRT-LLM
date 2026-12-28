@@ -276,6 +276,7 @@ def test_declaration_and_parameters_survive_the_ready_handshake():
         default_generation_params={"num_inference_steps": 4},
         extra_param_specs=action_observation_param_specs(SPEC),
         supports_image_edit=False,
+        supports_dynamic_batching=False,
         ref_slot_specs={},
         action_policy_spec=SPEC,
     )
@@ -340,22 +341,29 @@ def test_a_request_is_refused_once_shutdown_starts():
 
 
 def test_an_output_the_client_cannot_receive_still_answers_its_request():
-    """Rebuilding a response's tensors fails: its request is answered, not left waiting."""
+    """Rebuilding a response's tensors fails: its request is answered, not left waiting.
+
+    A CE single-flight request's failed handoff still raises, so that the receive loop
+    ends the worker group.
+    """
     from tensorrt_llm._torch.visual_gen.output import PipelineOutput
 
     class _Unreceivable(PipelineOutput):
         def to_tensor(self) -> None:
             raise MemoryError("cannot allocate the clone")
 
-    received = DiffusionRemoteClient._received(
-        DiffusionResponse(request_id=7, output=_Unreceivable())
-    )
+    client = DiffusionRemoteClient.__new__(DiffusionRemoteClient)
+    received = client._received(DiffusionResponse(request_id=7, output=_Unreceivable()))
     assert (received.request_id, received.output, received.error_type) == (7, None, OUTPUT_LOST)
     assert received.error_msg == (
         "the workers' output could not be received: cannot allocate the clone"
     )
     answered = DiffusionResponse(request_id=8, output=PipelineOutput())
-    assert DiffusionRemoteClient._received(answered) is answered
+    assert client._received(answered) is answered
+
+    client._ce_pending_response_ids = {9}
+    with pytest.raises(MemoryError, match="cannot allocate the clone"):
+        client._received(DiffusionResponse(request_id=9, output=_Unreceivable()))
 
 
 def test_a_lost_output_raises_with_output_lost_set():

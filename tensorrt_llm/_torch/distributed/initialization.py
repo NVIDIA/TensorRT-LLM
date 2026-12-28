@@ -5,10 +5,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import os
 import socket
-from collections.abc import Callable
+import sys
+from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING
 
 import psutil
@@ -16,6 +18,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed.constants import default_pg_timeout
 
+from tensorrt_llm.bindings import set_nccl_env_defaults
 from tensorrt_llm.logger import logger
 
 if TYPE_CHECKING:
@@ -23,6 +26,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "init_torch_distributed",
+    "model_streamer_torch_distributed",
     "ensure_cutedsl_torch_distributed",
     "ensure_deepgemm_torch_distributed",
     "ensure_lamport_torch_distributed",
@@ -518,6 +522,72 @@ def ensure_lamport_torch_distributed(
         world_size=world,
         device_id=device_id,
     )
+
+
+@contextlib.contextmanager
+def model_streamer_torch_distributed(rank: int, world_size: int) -> Iterator[None]:
+    """Provide a NCCL group for Model Streamer to stream weights.
+
+    Does nothing if world size is 1.
+
+    If there is an existing torch.distributed group, the group must match the
+    requested mapping and send CUDA tensors through NCCL, and it stays after this
+    context exits.
+
+    If there is no existing group, this context will create a default group
+    and destroy it when the context exits. It uses MPI to coordinate group creation
+    and avoids using env var MASTER_ADDR/MASTER_PORT so it won't affect other
+    distributed functions.
+
+    Args:
+        rank: Rank in the TRT-LLM model's MPI world.
+        world_size: Number of ranks in that world.
+
+    Raises:
+        RuntimeError: If the group or the MPI world does not match ``rank`` and
+            ``world_size``, if an existing group does not send CUDA tensors
+            through NCCL, or if rank 0 cannot host a rendezvous store that all
+            ranks can reach.
+    """
+    if world_size == 1:
+        yield
+        return
+
+    created_group = False
+    saved_excepthook = sys.excepthook
+    if dist.is_initialized():
+        if dist.get_rank() != rank or dist.get_world_size() != world_size:
+            raise RuntimeError(
+                f"Torch distributed group (rank {dist.get_rank()} of {dist.get_world_size()}) "
+                f"does not match the TRT-LLM mapping (rank {rank} of {world_size})"
+            )
+        backends = dict(entry.split(":", 1) for entry in dist.get_backend_config().split(","))
+        if backends.get("cuda") != "nccl":
+            raise RuntimeError(
+                f"Model Streamer distributed streaming only works with nccl, but got {backends}"
+            )
+    else:
+        from tensorrt_llm._utils import mpi_comm, mpi_rank, mpi_world_size
+
+        if mpi_rank() != rank or mpi_world_size() != world_size:
+            raise RuntimeError(
+                f"MPI world (rank {mpi_rank()} of {mpi_world_size()}) "
+                f"does not match the TRT-LLM mapping (rank {rank} of {world_size})"
+            )
+        store, _, _ = _create_mpi_tcp_store(mpi_comm(), rank, world_size, tag="Model Streamer")
+        # Before initializing ``torch.distributed``, we need to set up required NCCL env var defaults:
+        set_nccl_env_defaults()
+        # Model Streamer sends only CUDA tensors between ranks.
+        init_torch_distributed(backend="nccl", rank=rank, world_size=world_size, store=store)
+        created_group = True
+    try:
+        yield
+    finally:
+        if created_group:
+            dist.destroy_process_group()
+            # init_process_group() replaces sys.excepthook to add the rank to
+            # tracebacks, and destroy_process_group() keeps that hook.
+            sys.excepthook = saved_excepthook
 
 
 def moe_ep_process_group(mapping) -> dist.ProcessGroup:

@@ -112,6 +112,7 @@ def test_logger_and_prometheus_share_one_collection_without_extra_source_reads()
     assert "prev_device_step_time = N/A" in messages[0]
     assert len(messages) == 1
     assert "kv_reused_blocks = 3, kv_missed_blocks = 1, kv_hit_rate = 0.750" in messages[0]
+    assert messages[0].endswith("kv_movement_fresh = false")
     assert kv_cache_utilization(record.per_rank["kvCacheStats"]) == pytest.approx(0.6)
     assert prom.kv_cache_utilization.labels(
         **prom.labels, dp_rank="0"
@@ -335,6 +336,54 @@ def test_logger_reports_unavailable_kv_as_na(capacity: int | None) -> None:
     messages = []
     LoggerExposure(messages.append).emit(collector.collect_loop(_loop()))
     assert "kv_cache_util = N/A" in messages[0]
+
+
+_UNAVAILABLE_KV_MOVEMENT = (
+    ", kv_offload_blocks = N/A, kv_offload_blocks_by_pg = N/A"
+    ", kv_onboard_blocks = N/A, kv_onboard_blocks_by_pg = N/A"
+    ", kv_host_dropped_blocks = N/A, kv_host_dropped_blocks_by_pg = N/A"
+)
+
+
+@pytest.mark.parametrize(
+    ("snapshot", "expected_suffix"),
+    [
+        pytest.param({}, "false", id="unavailable"),
+        pytest.param(
+            {"numPausedRequests": 0},
+            "false, num_paused_requests = 0, kv_alloc_total_blocks = N/A, kv_alloc_new_blocks = N/A"
+            ", kv_pool_group_ids = N/A, kv_free_blocks = N/A, kv_free_blocks_by_pg = N/A"
+            ", kv_evictable_blocks = N/A, kv_evictable_blocks_by_pg = N/A"
+            + _UNAVAILABLE_KV_MOVEMENT,
+            id="zero-paused",
+        ),
+        pytest.param(
+            {"kvCacheStorageStats": []},
+            "false, num_paused_requests = N/A, kv_alloc_total_blocks = N/A, kv_alloc_new_blocks = N/A"
+            ", kv_pool_group_ids = [], kv_free_blocks = 0, kv_free_blocks_by_pg = []"
+            ", kv_evictable_blocks = 0, kv_evictable_blocks_by_pg = []" + _UNAVAILABLE_KV_MOVEMENT,
+            id="empty-pools",
+        ),
+        pytest.param(
+            {"kvCacheIterationStatsByPoolGroup": {"0": {"iterOffloadBlocks": 2}}},
+            "true, num_paused_requests = N/A, kv_alloc_total_blocks = N/A, kv_alloc_new_blocks = N/A"
+            ", kv_pool_group_ids = 0, kv_free_blocks = N/A, kv_free_blocks_by_pg = N/A"
+            ", kv_evictable_blocks = N/A, kv_evictable_blocks_by_pg = N/A"
+            ", kv_offload_blocks = 2, kv_offload_blocks_by_pg = 2"
+            ", kv_onboard_blocks = N/A, kv_onboard_blocks_by_pg = N/A"
+            ", kv_host_dropped_blocks = N/A, kv_host_dropped_blocks_by_pg = N/A",
+            id="movement-only",
+        ),
+    ],
+)
+def test_logger_omits_only_unavailable_kv_diagnostics(snapshot: dict, expected_suffix: str) -> None:
+    collector = PerfMetricsCollector()
+    collector.collect_rank(snapshot, capture_iter=0)
+    messages = []
+    LoggerExposure(messages.append).emit(collector.collect_loop(_loop()))
+
+    (line,) = messages
+    assert line.endswith(f"kv_movement_fresh = {expected_suffix}")
 
 
 def test_prometheus_missing_used_count_does_not_infer_utilization() -> None:

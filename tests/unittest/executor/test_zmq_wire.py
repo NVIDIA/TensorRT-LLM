@@ -1749,6 +1749,7 @@ def test_strict_proxy_continues_builtin_thinking_budget_without_pickle(
         submit = GenerationExecutorProxy.submit
         dispatch_result_task = GenerationExecutorProxy.dispatch_result_task
         _get_admission_lock = GenerationExecutorProxy._get_admission_lock
+        _fail_results_once = GenerationExecutorProxy._fail_results_once
         _retire_postprocessed_result = GenerationExecutorProxy._retire_postprocessed_result
 
         def __init__(self) -> None:
@@ -1860,6 +1861,7 @@ def test_strict_proxy_thinking_budget_honors_synthesized_stop_tokens(
         submit = GenerationExecutorProxy.submit
         dispatch_result_task = GenerationExecutorProxy.dispatch_result_task
         _get_admission_lock = GenerationExecutorProxy._get_admission_lock
+        _fail_results_once = GenerationExecutorProxy._fail_results_once
         _retire_postprocessed_result = GenerationExecutorProxy._retire_postprocessed_result
 
         def __init__(self) -> None:
@@ -1929,7 +1931,7 @@ def test_strict_proxy_thinking_budget_honors_synthesized_stop_tokens(
     if not include_stop:
         # 2. prompt_ignore_length > original prompt length clamps to original prompt length on
         # phase-two continuation; non-empty handoff DisaggregatedParams is still rejected.
-        with pytest.raises(StrictProtoWireError, match="aggregated decoder-only"):
+        with pytest.raises(StrictProtoWireError, match="disaggregated handoff state"):
             proxy.submit(
                 GenerationRequest(
                     [1, 28],
@@ -2129,6 +2131,7 @@ def test_strict_proxy_thinking_budget_cp_max_seq_len_parity(
         submit = GenerationExecutorProxy.submit
         dispatch_result_task = GenerationExecutorProxy.dispatch_result_task
         _get_admission_lock = GenerationExecutorProxy._get_admission_lock
+        _fail_results_once = GenerationExecutorProxy._fail_results_once
         _retire_postprocessed_result = GenerationExecutorProxy._retire_postprocessed_result
 
         def __init__(self) -> None:
@@ -2661,6 +2664,8 @@ def test_shutdown_sentinel_does_not_block_without_a_peer() -> None:
 
 
 def test_embedding_bias_sparse_and_dense_validation() -> None:
+    import torch
+
     from tensorrt_llm.executor.request import GenerationRequest
     from tensorrt_llm.executor.zmq_wire.worker_bridge import (
         get_global_wire_stats,
@@ -2675,6 +2680,30 @@ def test_embedding_bias_sparse_and_dense_validation() -> None:
     rebuilt = _send_real_request(req_sparse, mode="strict")
     assert isinstance(rebuilt.sampling_params.embedding_bias, tuple)
     assert rebuilt.sampling_params.embedding_bias == ((42, -0.5), (-1, -2.5), (999999, 1.0))
+
+    # The wire narrows a value to float32 before admission checks it: the largest value that
+    # rounds to float32 max arrives as float32 max, which admission accepts as it does when the
+    # value is submitted directly (test_embedding_bias_rejection_is_per_request). The sparse and
+    # dense forms agree, and from the value that rounds to inf the dense form is rejected.
+    overflow = 2.0**128 - 2.0**103
+    largest = math.nextafter(overflow, 0.0)
+    float32_max = struct.unpack("<f", bytes.fromhex("ffff7f7f"))[0]
+    dense_list = [0.0, 0.0, 0.0, largest, -largest]
+    forms = (
+        ((3, largest), (4, -largest)),
+        dense_list,
+        torch.tensor(dense_list, dtype=torch.float64),
+    )
+    for offset, bias in enumerate(forms):
+        sp = SamplingParams(max_tokens=4, embedding_bias=bias)
+        req = GenerationRequest([1, 2, 3], sampling_params=sp).set_id(203 + offset)
+        rebuilt = _send_real_request(req, mode="strict", worker=types.SimpleNamespace(vocab_size=5))
+        assert rebuilt.sampling_params.embedding_bias == ((3, float32_max), (4, -float32_max))
+    for offset, value in enumerate((overflow, -overflow)):
+        sp = SamplingParams(max_tokens=4, embedding_bias=[0.0, value])
+        req = GenerationRequest([1, 2, 3], sampling_params=sp).set_id(206 + offset)
+        with pytest.raises(StrictProtoWireError, match="values must be finite"):
+            _send_real_request(req, mode="strict")
 
     from tensorrt_llm.executor.utils import ErrorResponse
 
@@ -6596,6 +6625,7 @@ def test_worker_main_postproc_auto_keeps_response_helper_off_wire(
 
     key = os.urandom(32)
     created_workers: list[object] = []
+    pool_start_methods: list[str | None] = []
 
     class _FakeIpcQueue:
         def __init__(self, *args: object, name: str = "", **kwargs: object) -> None:
@@ -6616,8 +6646,11 @@ def test_worker_main_postproc_auto_keeps_response_helper_off_wire(
             return True
 
     class _FakePool:
-        def __init__(self, max_workers: int) -> None:
+        def __init__(self, max_workers: int, mp_context: object = None) -> None:
             self.max_workers = max_workers
+            pool_start_methods.append(
+                mp_context.get_start_method() if mp_context is not None else None
+            )
 
         def submit(self, *_args: object, **_kwargs: object) -> object:
             return types.SimpleNamespace()
@@ -6680,6 +6713,8 @@ def test_worker_main_postproc_auto_keeps_response_helper_off_wire(
             assert len(created_workers) == 1
             assert created_workers[0]._await_response_helper.serve_engine_wire_mode == "off"
             assert worker_bridge.get_global_wire_stats()["pickle_fallbacks"] == 1
+            # The postprocess workers must be forked copies of the worker process.
+            assert pool_start_methods == ["fork"]
 
             # Under strict mode, worker_main now fails fast with StrictProtoWireError before
             # spawning postprocess workers or constructing the worker instance.
@@ -10525,6 +10560,68 @@ def test_empty_message_error_response_encodes_and_decodes_as_error_row() -> None
     (dec_proxy,) = proxy_decode_raw_frame(raw, key)
     assert isinstance(dec_proxy, ErrorResponse)
     assert dec_proxy.client_id == 2010
+
+
+def test_a_rejection_keeps_its_type_through_the_proxy_decoder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A RequestRejectedError crosses protobuf IPC as INVALID_ARGUMENT and is rebuilt.
+
+    Its frame also carries another request's error, a third request's output,
+    and a row of the rejected request that fails to decode locally, which keep
+    their kinds.
+    """
+    from tensorrt_llm.executor.utils import ErrorResponse, RequestError, RequestRejectedError
+    from tensorrt_llm.llmapi.engine_client import zmq_wire as proxy_wire
+    from tensorrt_llm.llmapi.engine_client.zmq_wire import proxy_decode_raw_frame
+
+    done = ZmqStepResponse(
+        client_id=2013,
+        request_id=2013,
+        result=ZmqStepResult(
+            is_final=True,
+            is_request_done=True,
+            output_token_ids=[[5]],
+            finish_reasons=[ZmqFinishReason.LENGTH],
+        ),
+    )
+    smsg = encode_step_responses(
+        [
+            ErrorResponse(2011, RequestRejectedError("bad prompt"), 2011),
+            # Another request's internal error, with the same message.
+            ErrorResponse(2012, RequestError("bad prompt"), 2012),
+            done,
+            dataclasses.replace(done, client_id=2011, request_id=2011),
+        ],
+        frame_seq=1,
+    )
+    rows = wc.decode_frame(smsg.frame)
+    assert [require_row_extra(row).error.code for row in rows[:2]] == [
+        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+        pb.common_pb2.ERROR_CODE_INTERNAL,
+    ]
+
+    key = os.urandom(32)
+    raw = pack_raw_frame(ChannelTag.SERVER_MESSAGE, 0, smsg.SerializeToString(), key)
+
+    def _fail(*args: object) -> None:
+        raise ValueError("unreadable")
+
+    # 2011's output row fails to decode on the proxy.
+    monkeypatch.setattr(proxy_wire, "_apply_empty_additional_outputs", _fail)
+    unreadable = types.SimpleNamespace(sampling_params=types.SimpleNamespace())
+    rejected, failed, output, undecoded = proxy_decode_raw_frame(
+        raw, key, results_map={2011: unreadable}
+    )
+    assert isinstance(rejected, ErrorResponse) and isinstance(failed, ErrorResponse)
+    assert (rejected.client_id, rejected.request_id) == (2011, 2011)
+    assert type(rejected.error_msg) is RequestRejectedError
+    assert str(rejected.error_msg) == "bad prompt"
+    assert (failed.client_id, failed.request_id) == (2012, 2012)
+    assert failed.error_msg == "bad prompt"
+    assert not isinstance(output, ErrorResponse)
+    assert output.client_id == 2013 and not output.has_error()
+    assert undecoded == ErrorResponse(2011, "Failed to decode response payload", 2011)
 
 
 def test_error_row_from_an_independent_protobuf_pool(monkeypatch: pytest.MonkeyPatch) -> None:

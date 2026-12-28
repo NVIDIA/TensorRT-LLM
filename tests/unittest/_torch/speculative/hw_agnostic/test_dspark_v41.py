@@ -879,6 +879,40 @@ def test_v41_stage_collapses_with_previous_not_current_mix(monkeypatch, batched)
     assert next_pre is ffn_pre
 
 
+@pytest.mark.parametrize("sm,store_residual", [(100, True), (103, False)])
+def test_v41_deferred_head_selects_residual_store_by_architecture(monkeypatch, sm, store_residual):
+    model = DSv41DSparkDraftModel.__new__(DSv41DSparkDraftModel)
+    nn.Module.__init__(model)
+    model.block_size = 2
+    model.lm_head = nn.Identity()
+    model._compact_tp_argmax = modeling_dspark.CompactTPArgmax()
+    model.mtp_layers = [
+        SimpleNamespace(
+            norm=SimpleNamespace(weight=torch.ones(3), variance_epsilon=1e-6),
+            markov_head=None,
+            confidence_head=None,
+        )
+    ]
+    normalized = torch.arange(6, dtype=torch.bfloat16).reshape(2, 3)
+    boundary = Mock(return_value=(None, normalized))
+    monkeypatch.setattr(modeling_dspark, "get_sm_version", lambda: sm)
+    monkeypatch.setattr(modeling_dspark, "mhc_allreduce_post_collapse_norm", boundary)
+    deferred = modeling_dspark.DSparkDeferredMoe(
+        normalized, torch.zeros(2, 4), torch.zeros(2, 4, 4), None, object()
+    )
+
+    _, _, logits = model.forward_head(
+        torch.zeros(1, 2, 4, 3, dtype=torch.bfloat16),
+        torch.zeros(1, dtype=torch.long),
+        pre_mix=torch.ones(1, 2, 4, 1),
+        deferred=deferred,
+        return_logits=True,
+    )
+
+    assert boundary.call_args.kwargs["store_residual"] is store_residual
+    torch.testing.assert_close(logits, normalized.reshape(1, 2, 3))
+
+
 def test_v41_attention_query_has_no_per_head_rmsnorm(monkeypatch):
     torch.manual_seed(24)
     hidden, heads, head_dim, q_rank, block = 8, 2, 4, 4, 3

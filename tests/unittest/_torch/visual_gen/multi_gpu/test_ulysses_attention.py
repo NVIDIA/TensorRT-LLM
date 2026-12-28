@@ -24,7 +24,8 @@ import math
 from collections.abc import Iterator
 from contextlib import contextmanager
 from types import SimpleNamespace
-from typing import Callable
+from typing import Callable, NoReturn
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -58,7 +59,10 @@ with _disable_mpi():
         create_attention_metadata_state,
     )
     from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
+    from tensorrt_llm._torch.visual_gen.parallel.ce_transport import _peer_atomics_error
+    from tensorrt_llm._torch.visual_gen.ulysses_ce_context import HeadChunkedUlysses
     from tensorrt_llm._utils import get_sm_version
+    from tensorrt_llm.logger import logger
     from tensorrt_llm.visual_gen.args import AttentionConfig, QuantAttentionConfig
 
 
@@ -74,8 +78,65 @@ def run_test_in_distributed(world_size: int, test_fn: Callable, use_cuda: bool =
     if use_cuda and torch.cuda.device_count() < world_size:
         pytest.skip(f"Test requires {world_size} GPUs, only {torch.cuda.device_count()} available")
     run_distributed(
-        world_size, test_fn, dist_backend="nccl" if use_cuda else "gloo", preload=("tensorrt_llm",)
+        world_size,
+        test_fn,
+        dist_backend="nccl" if use_cuda else "gloo",
+        preload=("tensorrt_llm",),
     )
+
+
+def _run_ce_test(test_fn: Callable, world_size: int = 2) -> None:
+    ranks = range(world_size)
+    if torch.cuda.device_count() < world_size:
+        pytest.skip(f"Copy-engine Ulysses requires {world_size} GPUs")
+    devices = [torch.cuda.get_device_properties(rank) for rank in ranks]
+    if (
+        len({(device.major, device.minor, device.multi_processor_count) for device in devices}) != 1
+        or (devices[0].major, devices[0].minor) not in ((10, 0), (10, 3))
+        or any(
+            not torch.cuda.can_device_access_peer(src, dst)
+            for src in ranks
+            for dst in ranks
+            if src != dst
+        )
+    ):
+        pytest.skip(
+            f"Copy-engine Ulysses requires {world_size} matching SM100 or SM103 GPUs with peer access"
+        )
+    member_ids = [str(device.uuid) for device in devices]
+    for rank in ranks:
+        with torch.cuda.device(rank):
+            error = _peer_atomics_error(member_ids)
+        if error.startswith("native peer atomics unavailable"):
+            pytest.skip(f"GPU {rank}: {error}")
+        assert not error, error
+    run_test_in_distributed(world_size=world_size, test_fn=test_fn)
+
+
+class _PreparedCEContext:
+    """Own exchanges for direct attention tests, as a VisualGen pipeline does."""
+
+    def __init__(self) -> None:
+        self._exchanges: dict[dist.ProcessGroup, HeadChunkedUlysses] = {}
+
+    def get_exchange(self, group: dist.ProcessGroup, plan: str) -> HeadChunkedUlysses:
+        exchange = self._exchanges.get(group)
+        if exchange is None:
+            exchange = HeadChunkedUlysses(group, torch.device("cuda"), plan)
+            exchange.prepare()
+            self._exchanges[group] = exchange
+        elif exchange.plan != plan:
+            raise ValueError("One Ulysses group cannot use different CE head plans in one pipeline")
+        return exchange
+
+    def before_graph_replay(self) -> None:
+        for exchange in self._exchanges.values():
+            exchange.before_graph_replay()
+
+    def close(self) -> None:
+        for exchange in self._exchanges.values():
+            exchange.close()
+        self._exchanges.clear()
 
 
 def test_forward_async_redistributes_vsa_gates(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -336,6 +397,725 @@ def _logic_ulysses_vs_standard_multi_gpu(rank, world_size):
         atol=1e-4,
         msg=f"Rank {rank}: Ulysses multi-GPU output differs from standard attention",
     )
+
+
+@torch.inference_mode()
+def _logic_head_chunked_exchange(rank: int, world_size: int) -> None:
+    from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
+        CUDAGraphRunner,
+        CUDAGraphRunnerConfig,
+    )
+    from tensorrt_llm._torch.visual_gen.parallel import _wait_many
+
+    # At B=2 and 256 global tokens, two blocks per head fit this many heads in one wave.
+    heads_per_wave = torch.cuda.get_device_properties(rank).multi_processor_count // 2
+    groups = (4, heads_per_wave)
+    local_heads = sum(groups)
+    head_dim = 64
+    inner = VanillaAttention(num_heads=local_heads, head_dim=head_dim)
+    context = _PreparedCEContext()
+    attention = UlyssesAttention(
+        inner_backend=inner,
+        process_group=dist.group.WORLD,
+        ulysses_head_plan="auto",
+        ulysses_ce_context=context,
+    )
+    torch.manual_seed(42 + rank)
+    inputs = [
+        torch.randn(
+            2,
+            256 // world_size,
+            3,
+            world_size * local_heads,
+            head_dim,
+            dtype=torch.bfloat16,
+            device="cuda",
+        ).unbind(dim=2)
+        for _ in range(2)
+    ]
+    mask = torch.ones(2, 256, dtype=torch.bool, device="cuda")
+    mask[:, -17:] = False
+    kwargs = dict(key_padding_mask=mask, valid_seq_len=239, discard_padded_queries=True)
+    expected = [attention._forward_unfused(*qkv, **kwargs) for qkv in inputs]
+    runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
+    runner.set_ce_replay_hook(context.before_graph_replay)
+    graph_call = runner.wrap(attention)
+    unmanaged = None
+    try:
+        transport = context.get_exchange(dist.group.WORLD, "auto").transport
+        assert transport is not None
+        with patch.object(
+            F, "scaled_dot_product_attention", wraps=F.scaled_dot_product_attention
+        ) as sdpa:
+            # Keep the first output live while the second call reuses the exchange buffers.
+            actual = [attention(*qkv, **kwargs) for qkv in inputs]
+            with (
+                patch.object(
+                    _wait_many, "wait_signal_words", wraps=_wait_many.wait_signal_words
+                ) as batches,
+                patch.object(transport, "wait_ready", wraps=transport.wait_ready) as native_waits,
+            ):
+                captured_output = graph_call(*inputs[0], **kwargs)
+        assert [call.args[0].shape[1] for call in sdpa.call_args_list] == list(groups) * (
+            runner.WARMUP_STEPS + 3
+        )
+        # A single source still uses the native wait. All output groups share one final wait.
+        peers = world_size - 1
+        input_waits = [peers] * len(groups) if peers > 1 else []
+        if transport.fused_waits:
+            assert [int((call.args[1] >= 0).sum()) for call in batches.call_args_list] == [
+                *input_waits,
+                peers * len(groups),
+            ] * (runner.WARMUP_STEPS + 1)
+        else:
+            batches.assert_not_called()
+            assert native_waits.call_count == (2 * peers * len(groups) * (runner.WARMUP_STEPS + 1))
+        actual.append(captured_output.clone())
+        actual.append(graph_call(*inputs[1], **kwargs))
+        for output, reference in zip(actual, expected * 2, strict=True):
+            torch.testing.assert_close(output, reference)
+
+        with (
+            patch.object(transport, "_fused_waits", False),
+            patch.object(transport, "push", wraps=transport.push) as pushes,
+        ):
+            native_output = attention(*inputs[0], **kwargs)
+        torch.testing.assert_close(native_output, expected[0])
+        # Native waits must also join outgoing publications before FMHA.
+        assert [
+            call.kwargs["record_publication"]
+            for call in pushes.call_args_list
+            if call.args[0] % 2 == 0
+        ] == [True] * len(groups)
+
+        # A capture outside the VisualGen runner may be replayed concurrently.
+        unmanaged = torch.cuda.CUDAGraph()
+        with patch.object(inner, "forward_head_group", wraps=inner.forward_head_group) as fmha:
+            with torch.cuda.graph(unmanaged):
+                independent_output = attention(*inputs[1], **kwargs)
+        assert not fmha.called
+        unmanaged.replay()
+        torch.testing.assert_close(independent_output, expected[1])
+        unmanaged = None
+        # The next plan uses a new pipeline-owned pool; release captured graphs first.
+        runner.clear()
+        context.close()
+
+        cudnn = CuDNNAttention(num_heads=local_heads, head_dim=head_dim, dtype=torch.bfloat16)
+        context = _PreparedCEContext()
+        attention = UlyssesAttention(
+            inner_backend=cudnn,
+            process_group=dist.group.WORLD,
+            ulysses_head_plan="2,rest",
+            ulysses_ce_context=context,
+        )
+        q, k, v = inputs[1]
+        assert (
+            attention._head_group_ineligibility_reason(q, k, v, {"attention_mask": None})
+            == "attention mask None is not FULL"
+        )
+        reference = attention._forward_unfused(*inputs[1])
+        with patch.object(cudnn, "forward_head_group", wraps=cudnn.forward_head_group) as fmha:
+            output = attention(*inputs[1])
+        assert [call.kwargs["q"].shape[2] for call in fmha.call_args_list] == [
+            2,
+            local_heads - 2,
+        ]
+        torch.testing.assert_close(output, reference)
+    finally:
+        runner.clear()
+        unmanaged = None
+        context.close()
+
+
+@torch.inference_mode()
+def _logic_stream_handoff_and_terminal_failure(rank: int, world_size: int) -> None:
+    from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
+        CUDAGraphRunner,
+        CUDAGraphRunnerConfig,
+    )
+    from tensorrt_llm._torch.visual_gen.parallel.ce_transport import CeTransportUnrecoverableError
+
+    torch.manual_seed(106 + rank)
+    single_head_qkv = torch.randn(
+        1, 128, 3, world_size, 64, device="cuda", dtype=torch.bfloat16
+    ).unbind(2)
+    single_head_inner = VanillaAttention(num_heads=1, head_dim=64)
+    for plan in ("whole", "per_head", "auto"):
+        single_head_context = _PreparedCEContext()
+        single_head_attention = UlyssesAttention(
+            single_head_inner,
+            dist.group.WORLD,
+            ulysses_head_plan=plan,
+            ulysses_ce_context=single_head_context,
+        )
+        try:
+            reference = single_head_attention._forward_unfused(
+                *single_head_qkv, attention_mask=None
+            )
+            exchange = single_head_attention._ce_exchange
+            if plan == "auto":
+                assert exchange is None
+                assert not single_head_context._exchanges
+                actual = single_head_attention(*single_head_qkv, attention_mask=None)
+            else:
+                assert exchange is not None
+                with patch.object(exchange, "acquire", wraps=exchange.acquire) as acquire:
+                    actual = single_head_attention(*single_head_qkv, attention_mask=None)
+                acquire.assert_called_once()
+            torch.testing.assert_close(actual, reference)
+        finally:
+            single_head_context.close()
+
+    inner = VanillaAttention(num_heads=8, head_dim=64)
+    context = _PreparedCEContext()
+    attention = UlyssesAttention(
+        inner,
+        dist.group.WORLD,
+        ulysses_head_plan="4,4",
+        ulysses_ce_context=context,
+    )
+    torch.manual_seed(105 + rank)
+    inputs = [
+        torch.randn(1, 128, 3, 8 * world_size, 64, device="cuda", dtype=torch.bfloat16).unbind(2)
+        for _ in range(2)
+    ]
+    refs = [attention._forward_unfused(*qkv) for qkv in inputs]
+    runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
+    runner.set_ce_replay_hook(context.before_graph_replay)
+    graph_call = runner.wrap(attention)
+    try:
+        # Allocate and warm the pool before testing a stream switch without a host barrier.
+        attention(*inputs[0])
+        producer = torch.cuda.current_stream()
+        streams = [torch.cuda.Stream() for _ in inputs]
+        outputs = []
+        for stream, qkv in zip(streams, inputs, strict=True):
+            stream.wait_stream(producer)
+            with torch.cuda.stream(stream):
+                outputs.append(attention(*qkv))
+        for stream in streams:
+            producer.wait_stream(stream)
+        for actual, ref in zip(outputs, refs, strict=True):
+            torch.testing.assert_close(actual, ref)
+        captured = graph_call(*inputs[0])
+        torch.testing.assert_close(captured, refs[0])
+        torch.testing.assert_close(graph_call(*inputs[1]), refs[1])
+        runner.clear()
+        torch.testing.assert_close(attention(*inputs[1]), refs[1])
+        # Once CE has begun, even a local attention failure requires group retirement.
+        with patch.object(inner, "forward_head_group", side_effect=RuntimeError("injected")):
+            with pytest.raises(
+                CeTransportUnrecoverableError, match="restart the process group"
+            ) as error:
+                attention(*inputs[0])
+        assert isinstance(error.value.__cause__, RuntimeError)
+        assert str(error.value.__cause__) == "injected"
+    finally:
+        runner.clear()
+        context.close()
+
+
+@torch.inference_mode()
+def _logic_graph_replay_stream_handoff(rank: int, world_size: int) -> None:
+    """Managed replay and eager CE can reuse one pool on alternating CUDA streams."""
+    from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
+        CUDAGraphRunner,
+        CUDAGraphRunnerConfig,
+    )
+    from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline, _PipelineUlyssesCEContext
+
+    context = _PipelineUlyssesCEContext(torch.device("cuda"))
+    attention = UlyssesAttention(
+        VanillaAttention(num_heads=8, head_dim=64),
+        dist.group.WORLD,
+        ulysses_head_plan="4,4",
+        ulysses_ce_context=context,
+    )
+    context.prepare()
+    exchange = context.get_exchange(dist.group.WORLD, "4,4")
+    torch.manual_seed(207 + rank)
+    inputs = [
+        torch.randn(1, 128, 3, 8 * world_size, 64, device="cuda", dtype=torch.bfloat16).unbind(2)
+        for _ in range(2)
+    ]
+    references = [attention._forward_unfused(*qkv) for qkv in inputs]
+    runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
+    BasePipeline._install_ulysses_ce_replay_hook(
+        SimpleNamespace(_ulysses_ce_context=context), (runner,)
+    )
+    wrapped = runner.wrap(attention.forward)
+    stream_a, stream_b = torch.cuda.Stream(), torch.cuda.Stream()
+    stream_a.wait_stream(torch.cuda.current_stream())
+    stream_b.wait_stream(torch.cuda.current_stream())
+    try:
+        # The first call warms and captures the VisualGen graph.
+        torch.testing.assert_close(wrapped(*inputs[0]), references[0])
+        assert runner.graphs
+        wait_stream = torch.cuda.Stream.wait_stream
+        handoffs = []
+
+        def track_wait_stream(current: torch.cuda.Stream, previous: torch.cuda.Stream) -> None:
+            wait_stream(current, previous)
+            if (current, previous) in ((stream_b, stream_a), (stream_a, stream_b)):
+                handoffs.append((current, previous))
+
+        with patch.object(torch.cuda.Stream, "wait_stream", track_wait_stream):
+            with torch.cuda.stream(stream_a):
+                replay_a = wrapped(*inputs[0]).clone()
+            with torch.cuda.stream(stream_b):
+                eager_b = attention(*inputs[1]).clone()
+            with torch.cuda.stream(stream_a):
+                replay_after_eager = wrapped(*inputs[0]).clone()
+        # Each reuse of the shared scratch queues a device-side wait on its prior stream.
+        assert handoffs == [(stream_b, stream_a), (stream_a, stream_b)]
+        torch.cuda.synchronize()
+        for actual, reference in (
+            (replay_a, references[0]),
+            (eager_b, references[1]),
+            (replay_after_eager, references[0]),
+        ):
+            torch.testing.assert_close(actual, reference)
+
+        transport = exchange.transport
+        assert transport is not None
+        for attribute, unavailable in (("_unfinished", True), ("_enabled", False)):
+            original = getattr(transport, attribute)
+            try:
+                setattr(transport, attribute, unavailable)
+                with pytest.raises(RuntimeError, match="restart the process group"):
+                    context.before_graph_replay()
+            finally:
+                setattr(transport, attribute, original)
+
+        exchange.transport = None
+        try:
+            with pytest.raises(RuntimeError, match="lost its transport"):
+                context.before_graph_replay()
+        finally:
+            exchange.transport = transport
+
+        native_context = _PipelineUlyssesCEContext(torch.device("cuda"))
+        native_context.get_exchange(dist.group.WORLD, "auto")
+        native_context.before_graph_replay()
+    finally:
+        torch.cuda.synchronize()
+        runner.clear()
+        context.close()
+
+
+@torch.inference_mode()
+def _logic_whole_group_dynamic_fp8(rank: int, world_size: int) -> None:
+    from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl import CuTeDSLAttention
+
+    inner = CuTeDSLAttention(
+        num_heads=2,
+        head_dim=128,
+        dtype=torch.bfloat16,
+        quant_attention_config=QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8"),
+    )
+    context = _PreparedCEContext()
+    attention = UlyssesAttention(
+        inner,
+        dist.group.WORLD,
+        ulysses_head_plan="whole",
+        ulysses_ce_context=context,
+    )
+    torch.manual_seed(92 + rank)
+    q, k, v = (
+        torch.randn(1, 64, world_size * 2, 128, device="cuda", dtype=torch.bfloat16)
+        for _ in range(3)
+    )
+    # Make the amax differ between the two heads on each destination and between senders.
+    for x in (q, k, v):
+        x[:, :, ::2].mul_(16 * (rank + 1))
+    try:
+        reference = attention._forward_unfused(q, k, v)
+        with patch.object(inner, "forward_head_group", wraps=inner.forward_head_group) as fmha:
+            actual = attention(q, k, v)
+        assert fmha.call_count == 1
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+        context.close()
+        context = _PreparedCEContext()
+        split = UlyssesAttention(
+            inner,
+            dist.group.WORLD,
+            ulysses_head_plan="per_head",
+            ulysses_ce_context=context,
+        )
+        assert split._fp8_head_group_ineligibility_reason(q, {}, (1, 1)) == (
+            "CuTe FP8 head groups need FP32 scalar Q/K/V scales, except for one group"
+        )
+        with pytest.raises(RuntimeError, match="CuTe FP8 head groups need FP32 scalar"):
+            split(q, k, v)
+        scales = {
+            "static_q_scale": torch.tensor(0.5, device="cuda", dtype=torch.float32),
+            "static_k_scale": torch.tensor(1.0, device="cuda", dtype=torch.float32),
+            "static_v_scale": torch.tensor(2.0, device="cuda", dtype=torch.float32),
+        }
+        scaled_reference = split._forward_unfused(q, k, v, **scales)
+        with patch.object(inner, "forward_head_group", wraps=inner.forward_head_group) as grouped:
+            scaled_output = split(q, k, v, **scales)
+        assert [call.kwargs["q"].shape[2] for call in grouped.call_args_list] == [1, 1]
+        assert all(
+            call.kwargs[name] is scale
+            for call in grouped.call_args_list
+            for name, scale in scales.items()
+        )
+        torch.testing.assert_close(scaled_output, scaled_reference)
+
+        context.close()
+        context = _PreparedCEContext()
+        single_head_inner = CuTeDSLAttention(
+            num_heads=1,
+            head_dim=128,
+            dtype=torch.bfloat16,
+            quant_attention_config=QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8"),
+        )
+        single_head = UlyssesAttention(
+            single_head_inner,
+            dist.group.WORLD,
+            ulysses_head_plan="per_head",
+            ulysses_ce_context=context,
+        )
+        single_qkv = tuple(x[:, :, :world_size].contiguous() for x in (q, k, v))
+        assert single_head._fp8_head_group_ineligibility_reason(single_qkv[0], {}, (1,)) is None
+        single_reference = single_head._forward_unfused(*single_qkv)
+        with patch.object(
+            single_head_inner, "forward_head_group", wraps=single_head_inner.forward_head_group
+        ) as grouped:
+            single_output = single_head(*single_qkv)
+        assert grouped.call_count == 1
+        torch.testing.assert_close(single_output, single_reference, rtol=0, atol=0)
+    finally:
+        context.close()
+
+
+@torch.inference_mode()
+def _logic_compiled_head_groups(rank: int, world_size: int) -> None:
+    """Compiled blocks must still enter CE, including VisualGen-managed graph replay."""
+    from torch._dynamo.testing import CompileCounterWithBackend
+
+    from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
+        CUDAGraphRunner,
+        CUDAGraphRunnerConfig,
+        resolved_extra_keys_scope,
+    )
+
+    context = _PreparedCEContext()
+    inner = VanillaAttention(num_heads=8, head_dim=64)
+    attention = UlyssesAttention(
+        inner,
+        dist.group.WORLD,
+        ulysses_head_plan="4,4",
+        ulysses_ce_context=context,
+    )
+    other = UlyssesAttention(
+        inner,
+        dist.group.WORLD,
+        ulysses_head_plan="4,4",
+        ulysses_ce_context=context,
+    )
+    assert other._ce_exchange is attention._ce_exchange
+    torch.manual_seed(734 + rank)
+    q, k, v = (
+        torch.randn(1, 128, 8 * world_size, 64, dtype=torch.bfloat16, device="cuda")
+        for _ in range(3)
+    )
+    reference = attention._forward_unfused(q, k, v)
+    counter = CompileCounterWithBackend("eager")
+
+    def block(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        return attention(q * 1, k, v) + 0
+
+    compiled = torch.compile(block, backend=counter, fullgraph=False)
+    runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
+    runner.set_ce_replay_hook(context.before_graph_replay)
+    try:
+        actual = compiled(q, k, v)
+        assert counter.frame_count >= 1
+        assert attention._ce_warmed_shapes, "compiled call missed head-group CE"
+        assert not other._ce_warmed_shapes
+        torch.testing.assert_close(actual, reference)
+
+        with (
+            resolved_extra_keys_scope({}),
+            patch("torch.cuda.is_current_stream_capturing", return_value=True),
+            pytest.raises(RuntimeError, match="requires a warmed VisualGen runner"),
+        ):
+            attention._try_head_groups(q, k, v, {})
+        graph_call = runner.wrap(compiled)
+        torch.testing.assert_close(graph_call(q, k, v), reference)
+        torch.testing.assert_close(graph_call(q, k, v), reference)
+    finally:
+        runner.clear()
+        context.close()
+
+
+def _logic_explicit_head_plan_subgroup_rejected(rank: int, world_size: int) -> None:
+    """A subgroup cannot reserve symmetric memory until its rendezvous order is safe."""
+    from tensorrt_llm._torch.visual_gen import ulysses_ce_context
+
+    groups = (dist.new_group([0, 1]), dist.new_group([2, 3]))
+    group = groups[rank // 2]
+    with (
+        patch.object(
+            torch.cuda,
+            "get_device_properties",
+            side_effect=AssertionError("CUDA probe"),
+        ),
+        patch.object(
+            ulysses_ce_context.CeTransport,
+            "create",
+            side_effect=AssertionError("CE transport setup"),
+        ),
+    ):
+        explicit = HeadChunkedUlysses(group, torch.device("cuda", rank), "per_head")
+        with pytest.raises(RuntimeError, match="subgroup"):
+            explicit.prepare()
+        assert "subgroup" in explicit.unavailable_reason
+        assert explicit.sm_count == 0
+        automatic = HeadChunkedUlysses(group, torch.device("cuda", rank), "auto")
+        automatic.prepare()
+        assert "subgroup" in automatic.unavailable_reason
+        assert automatic.sm_count == 0
+    props = SimpleNamespace(major=10, minor=0, multi_processor_count=148 + rank)
+    with (
+        patch.object(torch.cuda, "get_device_properties", return_value=props),
+        patch.object(
+            ulysses_ce_context.CeTransport,
+            "create",
+            side_effect=AssertionError("CE transport setup before rank agreement"),
+        ),
+    ):
+        mismatched = HeadChunkedUlysses(dist.group.WORLD, torch.device("cuda", rank), "auto")
+        mismatched.prepare()
+    assert "matching GPUs" in mismatched.unavailable_reason
+    assert mismatched.transport is None
+
+
+def _logic_fullgraph_plan_validation(rank: int, world_size: int) -> None:
+    """Unsupported backends use native Ulysses and log the reason once."""
+
+    from tensorrt_llm._torch.visual_gen.attention.backends.flash_attn4 import FlashAttn4Attention
+
+    class _NoCEContext:
+        def get_exchange(self, group: dist.ProcessGroup, plan: str) -> NoReturn:
+            raise AssertionError("attempted to create a CE exchange")
+
+    inner = VanillaAttention(num_heads=8, head_dim=16)
+    unsupported = FlashAttn4Attention(num_heads=2, head_dim=16)
+    too_few_heads = UlyssesAttention(
+        VanillaAttention(num_heads=5, head_dim=16),
+        dist.group.WORLD,
+        ulysses_head_plan="auto",
+        ulysses_ce_context=_NoCEContext(),
+    )
+    assert too_few_heads._ce_exchange is None
+    for plan, severity in (
+        ("per_head", logger.WARNING),
+        ("2,1", logger.WARNING),
+        ("auto", logger.INFO),
+    ):
+        with (
+            patch.object(logger, "_appeared_keys", set()),
+            patch.object(logger, "log", wraps=logger.log) as emitted,
+        ):
+            for fullgraph in (False, True):
+                attention = UlyssesAttention(
+                    unsupported,
+                    dist.group.WORLD,
+                    ulysses_head_plan=plan,
+                    ulysses_ce_context=_NoCEContext(),
+                    head_group_fullgraph=fullgraph,
+                )
+                assert attention._ce_exchange is None
+            logged = [call for call in emitted.call_args_list if "Ulysses CE" in str(call)]
+            assert len(logged) == (1 if rank == 0 else 0)
+            if rank == 0:
+                assert logged[0].args[0] == severity
+                assert ("head plan" if plan != "auto" else "auto") in str(logged[0])
+                assert "FlashAttn4Attention" in str(logged[0])
+    attention = UlyssesAttention(unsupported, dist.group.WORLD, ulysses_head_plan="per_head")
+    assert attention._ce_exchange is None
+    for plan in (None, "auto"):
+        attention = UlyssesAttention(
+            inner,
+            dist.group.WORLD,
+            ulysses_head_plan=plan,
+            ulysses_ce_context=_NoCEContext(),
+            head_group_fullgraph=True,
+        )
+        assert attention._ce_exchange is None
+        torch.manual_seed(701 + rank)
+        q, k, v = (torch.randn(1, 4, 8 * world_size, 16) for _ in range(3))
+        torch.testing.assert_close(attention(q, k, v), attention._forward_unfused(q, k, v))
+    with pytest.raises(RuntimeError, match="fullgraph"):
+        UlyssesAttention(
+            inner,
+            dist.group.WORLD,
+            ulysses_head_plan="4,4",
+            ulysses_ce_context=_NoCEContext(),
+            head_group_fullgraph=True,
+        )
+    with pytest.raises(RuntimeError, match="requires a pipeline CE context"):
+        UlyssesAttention(inner, dist.group.WORLD, ulysses_head_plan="4,4")
+
+    class _CPUContext:
+        def get_exchange(self, group: dist.ProcessGroup, plan: str) -> HeadChunkedUlysses:
+            return HeadChunkedUlysses(group, torch.device("cpu"), plan)
+
+    valid = UlyssesAttention(
+        VanillaAttention(num_heads=8, head_dim=16),
+        dist.group.WORLD,
+        ulysses_head_plan="4,4",
+        ulysses_ce_context=_CPUContext(),
+    )
+    assert valid._ce_exchange is not None
+    with pytest.raises(ValueError, match="at least 4"):
+        UlyssesAttention(
+            inner,
+            dist.group.WORLD,
+            ulysses_head_plan="per_head",
+            ulysses_ce_context=_CPUContext(),
+        )
+    with pytest.raises(ValueError, match="sum to 8"):
+        UlyssesAttention(
+            inner,
+            dist.group.WORLD,
+            ulysses_head_plan="2,1",
+            ulysses_ce_context=_NoCEContext(),
+        )
+
+
+def _logic_ce_call_eligibility(rank: int, world_size: int) -> None:
+    """Explicit CE plans reject ineligible calls; auto falls back to native once."""
+
+    class _CEContext:
+        def get_exchange(self, group: dist.ProcessGroup, plan: str) -> HeadChunkedUlysses:
+            exchange = HeadChunkedUlysses(group, torch.device("cpu"), plan)
+            exchange.sm_count = 1
+            return exchange
+
+    inner = VanillaAttention(num_heads=8, head_dim=16)
+    torch.manual_seed(704 + rank)
+    q, k, v = (torch.randn(1, 4, 8 * world_size, 16) for _ in range(3))
+    causal = dict(attention_mask=PredefinedAttentionMask.CAUSAL)
+    for plan in ("whole", "4,4"):
+        attention = UlyssesAttention(
+            inner,
+            dist.group.WORLD,
+            ulysses_head_plan=plan,
+            ulysses_ce_context=_CEContext(),
+        )
+        assert attention._ce_exchange is not None
+        assert attention._head_group_ineligibility_reason(q, k, v, {"attention_mask": None}) is None
+        from tensorrt_llm._torch.visual_gen.utils import Modality
+
+        assert (
+            attention._head_group_ineligibility_reason(
+                q, k, v, {"attention_mask": None, "token_tags": Modality.VISUAL}
+            )
+            is None
+        )
+        with (
+            patch.object(
+                attention._ce_exchange,
+                "acquire",
+                side_effect=AssertionError("CE exchange acquired for an ineligible call"),
+            ) as acquire,
+            patch.object(logger, "_appeared_keys", set()),
+            patch.object(logger, "log", wraps=logger.log) as emitted,
+        ):
+            with pytest.raises(RuntimeError, match="Ulysses CE head plan.*attention mask"):
+                attention(q, k, v, **causal)
+            with pytest.raises(RuntimeError, match="Ulysses CE head plan.*Q/K/V"):
+                attention(q, k, v)
+            acquire.assert_not_called()
+            logged = [call for call in emitted.call_args_list if "Ulysses CE" in str(call)]
+            assert not logged
+
+    attention = UlyssesAttention(
+        inner,
+        dist.group.WORLD,
+        ulysses_head_plan="auto",
+        ulysses_ce_context=_CEContext(),
+    )
+    assert attention._ce_exchange is not None
+    with (
+        patch.object(logger, "_appeared_keys", set()),
+        patch.object(logger, "log", wraps=logger.log) as emitted,
+    ):
+        for _ in range(2):
+            torch.testing.assert_close(
+                attention(q, k, v, **causal),
+                attention._forward_unfused(q, k, v, **causal),
+            )
+        logged = [call for call in emitted.call_args_list if "Ulysses CE" in str(call)]
+        assert len(logged) == (1 if rank == 0 else 0)
+        if rank == 0:
+            assert logged[0].args[0] == logger.INFO
+            assert "causal" in str(logged[0]).lower()
+
+
+def _logic_ce_first_cause_log_once(rank: int, world_size: int) -> None:
+    """Preparation and allocation failures keep their first fallback reason."""
+
+    from tensorrt_llm._torch.visual_gen.parallel.symm_mem_pool import SymmMemAllocationError
+
+    def check_first_reason(emitted: MagicMock, reason: str) -> None:
+        logged = [call for call in emitted.call_args_list if "Ulysses" in str(call)]
+        assert len(logged) == (1 if rank == 0 else 0)
+        if rank == 0:
+            assert logged[0].args[0] == logger.INFO
+            assert reason in str(logged[0]).lower()
+
+    class _CPUContext:
+        def get_exchange(self, group: dist.ProcessGroup, plan: str) -> HeadChunkedUlysses:
+            exchange = HeadChunkedUlysses(group, torch.device("cpu"), plan)
+            exchange.prepare()
+            return exchange
+
+    inner = VanillaAttention(num_heads=8, head_dim=16)
+    q, k, v = (torch.randn(1, 2, 8 * world_size, 16) for _ in range(3))
+    with (
+        patch.object(logger, "_appeared_keys", set()),
+        patch.object(logger, "log", wraps=logger.log) as emitted,
+    ):
+        attention = UlyssesAttention(
+            inner,
+            dist.group.WORLD,
+            ulysses_head_plan="auto",
+            ulysses_ce_context=_CPUContext(),
+        )
+        assert attention._ce_exchange.sm_count == 0
+        for _ in range(2):
+            assert attention(q, k, v).shape == q.shape
+    check_first_reason(emitted, "at least two cuda ranks")
+
+    class _FailingPool:
+        reserved = False
+        slot_nbytes = 0
+
+        def reserve(self, *args: object, **kwargs: object) -> NoReturn:
+            raise SymmMemAllocationError("test allocation failure")
+
+    from tensorrt_llm._torch.visual_gen.ulysses_ce_context import log_ulysses_ce_fallback
+
+    exchange = HeadChunkedUlysses(dist.group.WORLD, torch.device("cpu"), "auto")
+    exchange.transport = SimpleNamespace(pool=_FailingPool(), interrupted=False, close=lambda: None)
+    exchange._prepared = True
+    with (
+        patch.object(torch.cuda, "current_stream", return_value=object()),
+        patch.object(logger, "_appeared_keys", set()),
+        patch.object(logger, "log", wraps=logger.log) as emitted,
+    ):
+        for _ in range(2):
+            assert exchange.acquire(q, (1, 1), capturing=False) is None
+            assert exchange.unavailable_reason is not None
+            assert "symmetric-memory allocation failed" in exchange.unavailable_reason
+            log_ulysses_ce_fallback("auto", dist.group.WORLD, exchange.unavailable_reason)
+    check_first_reason(emitted, "symmetric-memory allocation failed")
 
 
 def _logic_ulysses_with_key_padding_mask_parity(rank, world_size):
@@ -668,7 +1448,13 @@ def _logic_a2a_5d_seq_to_head(rank, world_size):
 
     output = all_to_all_5d(input_tensor, scatter_dim=3, gather_dim=1, process_group=None)
 
-    expected_shape = (batch, seq_per_rank * world_size, qkv_count, heads // world_size, head_dim)
+    expected_shape = (
+        batch,
+        seq_per_rank * world_size,
+        qkv_count,
+        heads // world_size,
+        head_dim,
+    )
     assert output.shape == expected_shape, (
         f"Rank {rank}: Expected {expected_shape}, got {output.shape}"
     )
@@ -688,7 +1474,13 @@ def _logic_a2a_5d_head_to_seq(rank, world_size):
 
     output = all_to_all_5d(input_tensor, scatter_dim=1, gather_dim=3, process_group=None)
 
-    expected_shape = (batch, seq // world_size, qkv_count, heads_per_rank * world_size, head_dim)
+    expected_shape = (
+        batch,
+        seq // world_size,
+        qkv_count,
+        heads_per_rank * world_size,
+        head_dim,
+    )
     assert output.shape == expected_shape, (
         f"Rank {rank}: Expected {expected_shape}, got {output.shape}"
     )
@@ -885,6 +1677,46 @@ class TestUlyssesAttention:
         """Compare UlyssesAttention across GPUs with standard attention on full sequence."""
         run_test_in_distributed(
             world_size=2, test_fn=_logic_ulysses_vs_standard_multi_gpu, use_cuda=True
+        )
+
+    @pytest.mark.parametrize("world_size", [2, 4])
+    def test_head_chunked_exchange(self, world_size: int) -> None:
+        _run_ce_test(_logic_head_chunked_exchange, world_size=world_size)
+
+    def test_stream_handoff_and_terminal_failure(self) -> None:
+        _run_ce_test(_logic_stream_handoff_and_terminal_failure)
+
+    def test_graph_replay_stream_handoff(self) -> None:
+        _run_ce_test(_logic_graph_replay_stream_handoff)
+
+    def test_whole_group_dynamic_fp8(self) -> None:
+        _run_ce_test(_logic_whole_group_dynamic_fp8, world_size=4)
+
+    def test_compiled_head_groups_and_graph_replay(self) -> None:
+        _run_ce_test(_logic_compiled_head_groups)
+
+    @pytest.mark.cpu_only
+    def test_explicit_head_plan_subgroup_rejected(self) -> None:
+        run_test_in_distributed(
+            world_size=4,
+            test_fn=_logic_explicit_head_plan_subgroup_rejected,
+            use_cuda=False,
+        )
+
+    @pytest.mark.cpu_only
+    def test_fullgraph_plan_validation(self) -> None:
+        run_test_in_distributed(
+            world_size=2, test_fn=_logic_fullgraph_plan_validation, use_cuda=False
+        )
+
+    @pytest.mark.cpu_only
+    def test_ce_call_eligibility(self) -> None:
+        run_test_in_distributed(world_size=2, test_fn=_logic_ce_call_eligibility, use_cuda=False)
+
+    @pytest.mark.cpu_only
+    def test_ce_first_cause_log_once(self) -> None:
+        run_test_in_distributed(
+            world_size=2, test_fn=_logic_ce_first_cause_log_once, use_cuda=False
         )
 
     def test_ulysses_with_key_padding_mask_parity(self):
@@ -1093,7 +1925,8 @@ def _logic_attn2d_runs_on_cudnn_fp8(rank, world_size):
     with torch.no_grad():
         out = attn(hidden[:, rows].contiguous(), freqs=(cos[:, rows], sin[:, rows]))
         single = _fp8_wan_self_attention(
-            _fp8_config("CUDNN", quant_attention_config=None), enable_sequence_parallel=False
+            _fp8_config("CUDNN", quant_attention_config=None),
+            enable_sequence_parallel=False,
         )
         single.load_state_dict(attn.state_dict())
         ref = single(hidden, freqs=(cos, sin))[:, rows]

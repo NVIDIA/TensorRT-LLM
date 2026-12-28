@@ -298,6 +298,7 @@ def _enable_dspark_draft_moe(experts: nn.Module) -> None:
     backend = getattr(experts, "backend", experts)
     if isinstance(backend, TrtllmTrtllmGenW4a8Mxfp4Mxfp8Impl):
         backend.unfinalized_output_opt_in = True
+        backend.sm103_draft_moe = True
         backend.cute_fc2_rows = _MOE_CUTE_FC2_ROWS
 
 
