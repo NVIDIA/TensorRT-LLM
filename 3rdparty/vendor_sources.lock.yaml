@@ -1,9 +1,9 @@
 schema_version: 1
 vendors:
   flashinfer-kda-bt16:
-    url: https://github.com/flashinfer-ai/flashinfer.git
-    branch: main
-    commit: b8e81a7dae6c2aa5c9aa19c06e81e9a729271493
+    url: https://github.com/yuxianq/flashinfer.git
+    branch: attention-pipeline-sync--kda-gate
+    commit: dbaca51fa4298dc5e6f68ba7ccf20de5094add6d
     source: flashinfer/kda_kernels
     destination: tensorrt_llm/_torch/attention/kernels/blackwell/kimi_k3_kda
     include:
@@ -11,7 +11,7 @@ vendors:
     - kda_chunked_bt16_small_bh.py
     patch: 3rdparty/vendor_patches/flashinfer-kda-bt16.patch
     patch_digest: sha256:86287f83b203680146bc1615715356e6a493ebf2de952d0f7f810cedc8d719d5
-    digest: sha256-tree-v1:f9929759e37be72b72efec5cd179bc12065170833c65e1b6756fdac0eee4ed1e
+    digest: sha256-tree-v1:85c17e38acbff951f56ceabc60c1e6203a0a0fb5c1334fc1bb987f1d9b5aac5e
   flashinfer-prims-ts:
     url: https://github.com/yuxianq/flashinfer.git
     branch: trtllm-prims-ts-dev-20261208

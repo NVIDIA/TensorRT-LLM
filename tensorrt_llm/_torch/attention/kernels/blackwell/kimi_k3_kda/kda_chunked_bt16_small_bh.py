@@ -30,6 +30,7 @@ from typing import Optional
 
 import cutlass
 import cutlass.cute as cute
+import cutlass.experimental.primitives as prims
 import cutlass.pipeline as pipeline
 import cutlass.utils as utils
 import torch
@@ -875,9 +876,7 @@ class ChunkKdaFwdK1:
 
             gate_scale = gate_scale * 0.5 * RCP_LN2
 
-            cutlass.pipeline.arrive_and_wait(
-                barrier_id=1, num_threads=self.warpgroup_threads
-            )
+            prims.barrier_cta_sync(1, thread_count=self.warpgroup_threads)
 
             tile_sched = utils.StaticPersistentTileScheduler.create(
                 tile_sched_params, cute.arch.block_idx(), cute.arch.grid_dim()
