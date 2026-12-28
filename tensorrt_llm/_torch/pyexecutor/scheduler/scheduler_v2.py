@@ -272,6 +272,9 @@ class KVCacheV2Scheduler(RequestScheduler):
     # by _try_allocate_generation and by the context and disagg generation-init admissions, consumed by
     # _on_lost_kv_cache.
     _lost_kv_error: Optional[RemoteMemError] = None
+    # Active state of the target cache before the last refused generation admission.
+    # Separates genuine self-eviction from rollback of a temporary resume.
+    _failed_gen_was_active: bool = True
     # (request, error message) of requests to fail alone: those that lost KV pages and cannot recompute them, and
     # under GUARANTEED_NO_EVICT those that can never fit; take_lost_kv_requests.
     _lost_kv_requests: tuple = ()
@@ -3800,8 +3803,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         """
         if failed_allocation_tokens is not None:
             # Prefix admission already checked the budget and attempted allocation.
-            # Preserve the manager and any lost-KV error for the recovery steps below.
+            # Preserve the manager, prior active state, and any lost-KV error for recovery.
             req_tokens = failed_allocation_tokens
+            was_active: bool = getattr(self, "_failed_gen_was_active", True)
         else:
             beam_width = (
                 1 if self._single_beam else req.get_beam_width_by_iter(for_next_iteration=False)
@@ -3819,6 +3823,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._lost_kv_error = None
             if self._try_allocate_generation(req):
                 return ScheduleAction.SCHEDULED, req_tokens, scheduled_beam_width, req_it_end
+            was_active = getattr(self, "_failed_gen_was_active", True)
 
         if self._lost_kv_error is not None:
             lost = self._on_lost_kv_cache(req, inflight_request_ids, recompute_paused)
@@ -3908,12 +3913,17 @@ class KVCacheV2Scheduler(RequestScheduler):
         elif self.kv_cache_manager.is_request_active(
             req.py_request_id
         ) and not self._has_pending_connector_load(req):
-            logger.debug(
-                f"[V2Scheduler] Self-evicting request {req.py_request_id} "
-                f"(state={req.state.name}) to free GPU pages"
-            )
-            self._suspend_request(req)
-            evicted.append(req)
+            if was_active:
+                logger.debug(
+                    f"[V2Scheduler] Self-evicting request {req.py_request_id} "
+                    f"(state={req.state.name}) to free GPU pages"
+                )
+                self._suspend_request(req)
+                evicted.append(req)
+            else:
+                # Rollback of a temporary resume frees no net pages and must not clear a stall.
+                self._clear_request_runtime_state(req)
+                self.kv_cache_manager.suspend_request(req)
 
         return ScheduleAction.STOP, 0, scheduled_beam_width, req_it_end
 
@@ -3921,33 +3931,53 @@ class KVCacheV2Scheduler(RequestScheduler):
         """Atomically admit one generation step in target and draft pools.
 
         The draft pool mirrors the target pool's requests and token counts (a
-        standalone drafter's pool may use its own ``tokens_per_block``), so a
-        draft-side failure just means this request does not fit. Roll the target growth back and report
-        a plain allocation failure, letting the caller run the same evict /
-        recompute-pause / self-suspend ladder it uses for target-pool pressure.
+        standalone drafter's pool may use its own ``tokens_per_block``). A
+        capacity shortage on the draft side rolls the target growth back,
+        restores a previously suspended target cache, and reports a plain
+        allocation failure. A ``RemoteMemError`` on either pool rolls the
+        target growth back and records ``self._lost_kv_error`` so the caller
+        routes the request to ``_on_lost_kv_cache``.
 
         An unpaired draft pool sizes itself in ``prepare_resources`` rather than
         here, but its mirror still has to be admitted under this rollback: see
         ``_admit_unpaired_draft``.
         """
+        target_was_active = self.kv_cache_manager.is_request_active(req.py_request_id)
         try:
             if not self.kv_cache_manager.try_allocate_generation(req):
                 self._short_manager = self.kv_cache_manager
+                self._failed_gen_was_active = target_was_active
                 return False
         except RemoteMemError as error:
             # Its resume read pages a failed remote cache level took with it: no room brings them back.
             self._lost_kv_error = error
+            self._failed_gen_was_active = target_was_active
             return False
 
         draft_manager = self._joint_draft_manager
-        if draft_manager is None:
-            if self._admit_unpaired_draft(req):
-                return True
-        elif draft_manager.try_allocate_generation(req):
+        try:
+            ok = (
+                self._admit_unpaired_draft(req)
+                if draft_manager is None
+                else draft_manager.try_allocate_generation(req)
+            )
+        except RemoteMemError as error:
+            self._lost_kv_error = error
+            ok = False
+        if ok:
             return True
 
-        self._short_manager = self.draft_kv_cache_manager
+        if self.draft_kv_cache_manager is not None:
+            self._short_manager = self.draft_kv_cache_manager
+        self._failed_gen_was_active = target_was_active
+        # Shrink target capacity while the target cache is active.
         self.kv_cache_manager.revert_allocate_generation(req)
+        if (
+            not target_was_active
+            and self._lost_kv_error is None
+            and not self._has_pending_connector_load(req)
+        ):
+            self.kv_cache_manager.suspend_request(req)
         return False
 
     def _on_lost_kv_cache(

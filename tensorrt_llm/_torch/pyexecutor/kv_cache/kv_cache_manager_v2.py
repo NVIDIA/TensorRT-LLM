@@ -8865,6 +8865,14 @@ class KVCacheManagerV2(BaseResourceManager):
         self._allocated_draft_lens[request_id] = draft_slots
         self._inflight_draft_lens.setdefault(request_id, []).append(draft_slots)
 
+    def _rollback_generation_resume(self, req: LlmRequest, was_active: bool) -> None:
+        if was_active:
+            return
+        # A pending load still owns its destination pages.
+        connector = self.kv_connector_manager
+        if connector is None or not connector.has_pending_load(req):
+            self.suspend_request(req)
+
     def try_allocate_generation(self, req: LlmRequest) -> bool:
         """Try to allocate KV cache capacity for a generation step (1 + draft tokens).
 
@@ -8877,6 +8885,7 @@ class KVCacheManagerV2(BaseResourceManager):
         if kv_cache is None:
             return False
 
+        was_active = kv_cache.is_active
         if self._can_defer_decode_resize():
             draft_slots = self._generation_draft_slots(req)
             prev_logical = self._logical_cap.get(request_id)
@@ -8892,7 +8901,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 self._record_gen_draft_slots(request_id, draft_slots)
                 return True
             if kv_cache.batch_row is None:
-                if not kv_cache.is_active:
+                if not was_active:
                     if not KVCacheManagerV2._resume_with_prealloc_reclaim(
                         self, request_id, kv_cache, self._stream.cuda_stream
                     ):
@@ -8908,6 +8917,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     ):
                         if credit > 0:
                             self._disagg_prealloc_credit[request_id] = credit
+                        self._rollback_generation_resume(req, was_active)
                         return False
                     self._log_window_crossing(req, kv_cache, pre_capacity, target_cpp, "generation")
                 if credit > 0:
@@ -8920,7 +8930,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 self._record_gen_draft_slots(request_id, draft_slots)
                 return True
 
-        if not kv_cache.is_active:
+        if not was_active:
             if not KVCacheManagerV2._resume_with_prealloc_reclaim(
                 self, request_id, kv_cache, self._stream.cuda_stream
             ):
@@ -8928,6 +8938,7 @@ class KVCacheManagerV2(BaseResourceManager):
             self._restore_page_index_bufs(request_id, kv_cache)
 
         if not self._ensure_generation_beam_width(req, kv_cache):
+            self._rollback_generation_resume(req, was_active)
             return False
 
         retained = self._retained_generation_allocations.pop(request_id, None)
@@ -8941,6 +8952,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     self, request_id, kv_cache, kv_cache.capacity + extra_slots
                 ):
                     self._retained_generation_allocations[request_id] = retained
+                    self._rollback_generation_resume(req, was_active)
                     return False
                 self._fill_fresh_kv_pages(request_id)
             self._record_gen_draft_slots(request_id, draft_slots)
@@ -8973,6 +8985,7 @@ class KVCacheManagerV2(BaseResourceManager):
         if delta > 0 and not KVCacheManagerV2._resize_with_prealloc_reclaim(
             self, request_id, kv_cache, new_capacity
         ):
+            self._rollback_generation_resume(req, was_active)
             return False
         if used > 0 or self._disagg_prealloc_inflight_used:
             self._commit_disagg_credit_usage(request_id, used, append_step=True)
