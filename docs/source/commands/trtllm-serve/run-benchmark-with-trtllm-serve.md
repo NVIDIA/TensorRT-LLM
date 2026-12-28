@@ -461,7 +461,7 @@ AIPerf integrates directly with the OpenAI-compatible endpoints exposed by
 
 ### Installation
 
-AIPerf is installed with TensorRT-LLM by default.  
+Install AIPerf with `pip install -r examples/serve/requirements.txt` (AIPerf 0.14.0 or later; AIPerf supports Python 3.11 to 3.13).
 
 
 ### Running AIPerf with trtllm-serve

@@ -112,9 +112,9 @@ AIPERF_EXTRA_DEPS = [
 # ("Feature type 'Json' not found"). 4.x+ is required.
 MIN_DATASETS_MAJOR = 4
 
-# The aiperf scenario that defines the AgentX workload. Only the agentx-harness
-# fork registers it, so its presence is also how the fork is told apart from the
-# upstream PyPI aiperf of the same import name.
+# The aiperf scenario that defines the AgentX workload. Stock aiperf 0.14+ also
+# registers this name, so aiperf_is_usable() additionally verifies the fork's
+# warmup CLI flag, Weka synthesis symbols, and pinned VCS commit metadata.
 AGENTX_SCENARIO = "inferencex-agentx-mvp"
 
 # PyExecutor's HangDetector is hard-coded at 300 s with no env override, so a
@@ -455,7 +455,7 @@ def build_aiperf_cmd(args: argparse.Namespace, url: str, artifact_dir: str) -> "
     aiperf runs as ``python -m aiperf`` under ``sys.executable``, the interpreter
     that ``aiperf_is_usable`` checked and ``ensure_aiperf`` installed into. A bare
     ``aiperf`` on PATH could be a different installation, such as the upstream
-    PyPI build that has no AgentX scenario.
+    PyPI build that does not match the pinned AgentX harness.
     """
     cmd = [
         sys.executable,

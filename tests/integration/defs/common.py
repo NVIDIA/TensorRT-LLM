@@ -545,8 +545,8 @@ def enforce_aiperf_error_rate(artifact_dir,
 
     Each JSONL line is a MetricRecordInfo object ({"metadata", "metrics",
     "error"}). Only profiling requests count toward the error rate and
-    expected record count. Records without a benchmark phase also count for
-    compatibility with exports that omit it. Reference gate output from the
+    expected record count. Records without a benchmark phase (such as minimal
+    test fixtures) also count. Reference gate output from the
     35000-request DeepSeek R1 FP4 validation run (cancellation_rate=10):
     [aiperf-gate] non-cancellation errors: 0/31561 (0.00%), cancelled: 3439.
 

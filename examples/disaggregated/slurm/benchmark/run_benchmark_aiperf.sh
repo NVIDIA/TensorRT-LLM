@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 
 # aiperf-based benchmark script for disaggregated serving
 # Args: model_name dataset_file multi_round num_gen_servers concurrency_list streaming log_path hostname port ucx_warmup_requests
@@ -30,9 +32,12 @@ if [[ ${SLURM_PROCID} != "0" ]]; then
     exit 0
 fi
 
-# Install AIPerf 0.14.0 for trust_remote_code support and optional GpuSummary.hostname.
+# Install AIPerf 0.14.0 and its dependencies into a private temporary directory
+# so pip does not mutate shared packages and PYTHONPATH/cwd cannot shadow it.
 echo "Installing aiperf..."
-pip install 'aiperf==0.14.0'
+AIPERF_DIR="$(mktemp -d)"
+trap 'rm -rf "${AIPERF_DIR}"' EXIT
+PYTHONSAFEPATH=1 python3 -m pip install --no-user --prefix "" --root / --target "${AIPERF_DIR}" 'aiperf==0.14.0'
 
 # warmup requests for ucx connections
 if [ "${ucx_warmup_requests}" -gt 0 ]; then
@@ -67,7 +72,7 @@ for concurrency in ${concurrency_list}; do
     echo "Benchmarking with concurrency ${concurrency} ... ${request_count} requests, duration ${benchmark_duration}s"
     mkdir -p ${log_path}/concurrency_${concurrency}
 
-    aiperf profile \
+    PYTHONSAFEPATH=1 PYTHONPATH="${AIPERF_DIR}${PYTHONPATH:+:${PYTHONPATH}}" python3 -m aiperf profile \
         -m ${model_name} \
         --tokenizer ${model_name} \
         --tokenizer-trust-remote-code \

@@ -2539,7 +2539,7 @@ def run_disaggregated_aiperf(config_file,
         output_tokens: Mean output tokens to generate
         concurrency: Number of concurrent requests
         endpoint_type: 'chat' or 'completions'
-        request_count: Total requests (if None, uses concurrency*1024 or num_dataset_entries)
+        request_count: Total requests (if None, uses max(10, concurrency * 2))
         warmup_request_count: Number of warmup requests
         streaming: Whether to use streaming mode
         random_seed: Random seed for reproducibility
@@ -2622,8 +2622,10 @@ def run_disaggregated_aiperf(config_file,
             str(warmup_request_count),
         ])
 
-        # Pass both request count and prompt-pool size so AIPerf 0.14.0 does not
-        # generate one unique prompt per request or fall back to 10 requests.
+        # aiperf sends max(10, 2*concurrency) requests when no count is set;
+        # pass it explicitly so the gate expects what aiperf sends. Pass
+        # --num-dataset-entries because aiperf otherwise makes one prompt per
+        # request.
         expected_records = (request_count if request_count is not None else max(
             10, concurrency * 2))
         aiperf_cmd.extend([

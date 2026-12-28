@@ -39,7 +39,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from glob import glob
-from typing import Callable, List, Optional, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 
 import pandas as pd
 import pytest
@@ -939,10 +939,10 @@ def stress_test(config,
             os.unlink(extra_llm_options_path)
 
 
-def aiperf_export_concurrency(input_config):
+def aiperf_export_concurrency(input_config: dict[str, Any]) -> int:
     """Return the profiling concurrency from an aiperf export input_config.
 
-    Reads phases[] for AIPerf 0.13+ exports, skipping excluded warmup phases,
+    Reads phases[] for AIPerf 0.12+ exports, skipping excluded warmup phases,
     and falls back to legacy loadgen and perf_analyzer layouts.
     """
     for phase in input_config.get("phases") or []:
@@ -953,10 +953,10 @@ def aiperf_export_concurrency(input_config):
                 or {}).get("concurrency") or 0)
 
 
-def aiperf_export_model_name(input_config):
+def aiperf_export_model_name(input_config: dict[str, Any]) -> str:
     """Return the model name from an aiperf export input_config.
 
-    Reads models.items[].name for AIPerf 0.13+ exports and falls back to
+    Reads models.items[].name for AIPerf 0.12+ exports and falls back to
     legacy endpoint.model_names and top-level model_names layouts.
     """
     for item in (input_config.get("models") or {}).get("items") or []:
