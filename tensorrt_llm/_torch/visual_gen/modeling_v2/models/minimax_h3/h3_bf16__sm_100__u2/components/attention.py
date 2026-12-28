@@ -685,7 +685,11 @@ class MiniMaxH3Attention(nn.Module):
                 if (
                     not is_capturing
                     and min(m0_arg, m1_arg) >= 4096
-                    and to_out_proj.use_quack_bf16_gemm
+                    and getattr(
+                        getattr(to_out_proj, "strategy", None),
+                        "use_quack_bf16_gemm",
+                        getattr(to_out_proj, "use_quack_bf16_gemm", False),
+                    )
                     and out_raw.dtype == torch.bfloat16
                     and out_raw.shape[0] == 1
                     and to_out_proj.bias is None

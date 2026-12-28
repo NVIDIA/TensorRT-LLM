@@ -49,7 +49,11 @@ def _can_direct_bf16_linear(lin: Linear) -> bool:
     return (
         not getattr(lin, "has_any_quant", False)
         and getattr(lin, "all_reduce", None) is None
-        and not getattr(lin, "use_quack_bf16_gemm", False)
+        and not getattr(
+            getattr(lin, "strategy", None),
+            "use_quack_bf16_gemm",
+            getattr(lin, "use_quack_bf16_gemm", False),
+        )
         and hasattr(lin, "weight")
     )
 
