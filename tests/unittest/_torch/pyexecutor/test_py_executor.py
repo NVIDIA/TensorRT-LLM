@@ -168,6 +168,7 @@ def test_intermediate_pp_records_blocking_sampler_event_before_host_wait(
 
     operations = []
     event = Mock()
+    event.query.return_value = False
     event.record.side_effect = lambda: operations.append("record")
     event.synchronize.side_effect = lambda: operations.append("host-wait")
     factory = Mock(side_effect=lambda **kwargs: operations.append(("event", kwargs)) or event)

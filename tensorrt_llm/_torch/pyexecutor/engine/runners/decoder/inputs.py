@@ -83,7 +83,13 @@ from tensorrt_llm._torch.utils import (
     helix_local_len,
     set_per_request_prefill_cuda_graph_flag,
 )
-from tensorrt_llm._utils import current_cuda_stream, maybe_pin_memory, nvtx_range, prefer_pinned
+from tensorrt_llm._utils import (
+    current_cuda_stream,
+    maybe_pin_memory,
+    nvtx_range,
+    prefer_pinned,
+    wait_event,
+)
 from tensorrt_llm.inputs.multimodal import (
     MultimodalParams,
     MultimodalRuntimeData,
@@ -4069,7 +4075,7 @@ class DecoderInputPreparer:
 
     def wait_for_input_copy(self) -> None:
         if self._prepare_inputs_event is not None:
-            self._prepare_inputs_event.synchronize()
+            wait_event(self._prepare_inputs_event)
 
     def _record_steady_gen_cache(
         self,

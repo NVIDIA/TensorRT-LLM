@@ -1129,6 +1129,7 @@ class ModelEngineTestCase(unittest.TestCase):
         engine._torch_compile_backend = None
         decoder._inputs = object.__new__(DecoderInputPreparer)
         decoder._inputs._prepare_inputs_event = Mock()
+        decoder._inputs._prepare_inputs_event.query.return_value = False
         decoder._graphs = DecoderCudaGraphs(
             cuda_graph_runner=Mock(),
             breakable_cuda_graph_runner=Mock(),

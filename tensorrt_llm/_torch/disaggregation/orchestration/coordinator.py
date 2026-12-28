@@ -15,7 +15,7 @@ from itertools import chain
 from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
 
 from tensorrt_llm._torch.disaggregation import diagnostics as disagg_diagnostics
-from tensorrt_llm._torch.disaggregation.base.transfer import get_unique_rid
+from tensorrt_llm._torch.disaggregation.base.transfer import get_unique_rid, logical_request_id
 from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import (
     is_disagg_inflight_cancel_enabled,
     is_gen_only_no_context_benchmark,
@@ -1878,11 +1878,7 @@ class DisaggTransferCoordinator:
         loop-head all-gather and, on a positive vote, runs
         ``handle_errors_synced`` itself on every rank.
         """
-        pending_ids = self.take_pending_context_failures()
-        if pending_ids:
-            for req in self._registry.active_requests():
-                if get_unique_rid(req) in pending_ids:
-                    req.state = LlmRequestState.DISAGG_TRANS_ERROR
+        self._mark_pending_context_failures()
         local_error_requests = [
             req
             for req in self._registry.active_requests()
@@ -1902,6 +1898,31 @@ class DisaggTransferCoordinator:
         pending = self._pending_ctx_transfer_failures
         self._pending_ctx_transfer_failures = set()
         return pending
+
+    def _mark_pending_context_failures(self) -> List[LlmRequest]:
+        """Mark active requests whose pipelined context send failed as ``DISAGG_TRANS_ERROR``."""
+        pending_ids = self.take_pending_context_failures()
+        if not pending_ids:
+            return []
+        pending_requests = [
+            req for req in self._registry.active_requests() if get_unique_rid(req) in pending_ids
+        ]
+        for request in pending_requests:
+            request.state = LlmRequestState.DISAGG_TRANS_ERROR
+        return pending_requests
+
+    def apply_pending_context_failures(self) -> None:
+        """Fail active requests whose pipelined context send failed before response publication.
+
+        Under multi-rank attention DP, leaves pending failures for ``handle_errors_synced``
+        so the TP group votes on them together.
+        """
+        if not self._pending_ctx_transfer_failures:
+            return
+        if self._enable_attention_dp and self._dist.world_size != 1:
+            return
+        if self._mark_pending_context_failures():
+            self._check_transfer_errors("context requests")
 
     def forget_request(self, request: LlmRequest) -> None:
         """Drop request bookkeeping; retain shared outcome latches until the last alias is freed."""
@@ -2059,7 +2080,7 @@ class DisaggTransferCoordinator:
 
     @staticmethod
     def _vote_id(request: LlmRequest) -> int:
-        return request.parent_request_id if request.is_child else request.py_request_id
+        return logical_request_id(request)
 
     # -- loop tail -----------------------------------------------------------
 
@@ -2232,6 +2253,9 @@ class NoopDisaggCoordinator(DisaggTransferCoordinator):
 
     def take_pending_context_failures(self) -> Set[int]:
         return set()
+
+    def apply_pending_context_failures(self) -> None:
+        return None
 
     def forget_request(self, request: LlmRequest) -> None:
         return None
