@@ -245,19 +245,42 @@ def test_colocated_cgroups_count_the_whole_node(tmp_path, logs):
     assert record["usage"] == shd.node_used_nonfile(str(node.root / "meminfo")) > node.usage
 
 
-def test_registry_drops_other_jobs_and_close_leaves_it(tmp_path, logs):
+def test_registry_keeps_other_live_jobs_and_close_leaves_it(tmp_path, logs):
     clock = FakeClock()
     node = FakeNode(tmp_path / "node", usage=600 * GIB)
     path = str(tmp_path / "registry.json")
-    shd.NodeRegistry(path, "other-job").put("stale", {"weight": 4, "lent": 100 * GIB})
+    # A live donor of another job on the node, and an entry an earlier job left.
+    shd.NodeRegistry(path, "other-job").put("live", {"weight": 4, "lent": 100 * GIB})
+    with open(path) as handle:
+        data = json.load(handle)
+    data["units"]["gone"] = {"job": "earlier-job", "weight": 4, "lent": GIB, "ts": 0}
+    with open(path, "w") as handle:
+        json.dump(data, handle)
     donor = donor_on(node, tmp_path, clock, local_size=2, numa_nodes=(0,))
     record = donor._auto_pass()
+    # Other jobs' donors do not count against this job's budget.
     assert record["donors_on_node"] == 1 and record["active_gpus"] == 2
     assert record["reason"] == "room" and donor._auto_lent > 0
     assert donor.close()
-    # The entry of an earlier job on the node is dropped at the first write.
     assert shd.NodeRegistry(path, node.job).units() == {}
-    assert shd.NodeRegistry(path, "other-job").units() == {}
+    # The other job's live loan survives this job's writes; the stale one is dropped.
+    assert list(shd.NodeRegistry(path, "other-job").units()) == ["live"]
+    assert shd.NodeRegistry(path, "earlier-job").units() == {}
+
+
+def test_an_uncharged_egm_segment_of_another_server_stops_measured_lending(tmp_path, logs):
+    clock = FakeClock()
+    node = FakeNode(tmp_path / "node", usage=600 * GIB)
+    path = str(tmp_path / "registry.json")
+    # A co-located server of the same job found a segment its cgroup missed.
+    shd.NodeRegistry(path, node.job).put(
+        "other-server", {"weight": 2, "lent": 0, "egm_uncharged": True}
+    )
+    donor = donor_on(node, tmp_path, clock, local_size=2, numa_nodes=(0,))
+    record = donor._auto_pass()
+    assert record["reason"] == "egm_uncharged" and record["amount"] == 0
+    assert donor._auto_lent == 0
+    donor.close()
 
 
 def test_close_leaves_the_registry_while_another_donor_holds_the_lock(tmp_path, logs):

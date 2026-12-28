@@ -17134,15 +17134,19 @@ class PyExecutor:
                                    error: RuntimeError) -> bool:
         """Whether a response creation error may fail only *request*.
 
-        Only where each rank owns its requests (attention DP): a rank that
-        shares a request with its tensor-parallel peers cannot retire it alone
-        without their batches diverging. A request of a sequence group (n > 1)
-        keeps the group-aware error path, and a device error is never
-        absorbed, since it poisons every later step.
+        Only where each rank owns its requests alone (attention DP without
+        context or pipeline parallelism): a rank that shares a request with
+        peers cannot retire it alone without their batches diverging. A
+        request of a sequence group (n > 1) keeps the group-aware error path,
+        and a device error is never absorbed, since it poisons every later
+        step.
         """
         accelerator_error = getattr(torch, "AcceleratorError", None)
+        dist = getattr(self, "dist", None)
         return (bool(getattr(self, "enable_attention_dp", False))
-                and not request.is_child and not request.child_requests
+                and getattr(dist, "cp_size", 1) == 1
+                and getattr(dist, "pp_size", 1) == 1 and not request.is_child
+                and not request.child_requests
                 and not (accelerator_error is not None
                          and isinstance(error, accelerator_error)))
 
