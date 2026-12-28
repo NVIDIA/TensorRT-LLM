@@ -138,6 +138,27 @@ def test_a_build_the_workers_do_not_take_or_that_fails_is_left_to_the_op(builder
     assert (stats.built, stats.failed, stats.inline) == (0, 1, 1)
 
 
+def test_prestarted_workers_start_as_a_pass_begins_and_take_its_builds(
+    builder, tmp_path, monkeypatch
+):
+    pool = BuildPool.get()
+    with builder.build_pass("first"):
+        assert pool._workers_started == 0
+        # Asked for inside a pass, the workers start at once and take the pass's builds.
+        builder.prestart_workers()
+        assert pool._workers_started == pool.max_workers
+        builder.build("op", [("k", *_record(tmp_path / "k", 1))])
+    value, pid = (tmp_path / "k").read_text().split()
+    assert int(value) == 1 and int(pid) != os.getpid()
+    assert pool._workers_started == pool.max_workers
+    assert pool.counts() == {"built": 1}
+    # Each later pass starts them as it begins.
+    depths = []
+    monkeypatch.setattr(pool, "prestart", lambda: depths.append(pool._depth))
+    with builder.build_pass("second"):
+        assert depths == [1]
+
+
 def test_only_the_memory_profiling_warmup_is_build_mode(builder):
     # A warmup with the final KV cache builds in this process.
     with builder.warmup_pass("final_executor"):

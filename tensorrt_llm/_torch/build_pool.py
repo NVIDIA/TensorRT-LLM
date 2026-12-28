@@ -408,9 +408,9 @@ class BuildPool:
     @contextlib.contextmanager
     def pass_scope(self) -> Iterator[None]:
         """A build pass: workers take the builds asked for inside it, and stop when the
-        outermost pass ends. Once a worker takes a build, the rank's shared kernel caches
-        (``tensorrt_llm._jit_share``) keep CuTe DSL kernels in the store the workers build into,
-        until the pass ends."""
+        outermost pass ends. Once workers start (with a build, or :meth:`prestart`), the rank's
+        shared kernel caches (``tensorrt_llm._jit_share``) keep CuTe DSL kernels in the store the
+        workers build into, until the pass ends."""
         from tensorrt_llm import _jit_share
 
         with self._lock:
@@ -429,6 +429,18 @@ class BuildPool:
     def accepting(self) -> bool:
         """Whether a worker takes a build asked for now."""
         return self.enabled and not self.in_worker and self._depth > 0
+
+    def prestart(self) -> None:
+        """Inside a pass, start the workers now, up to ``TLLM_KERNEL_BUILDER_WORKERS`` and while
+        the GPU has room, instead of with the first builds. A worker imports TensorRT LLM as it
+        starts, which takes seconds. It makes its CUDA context in its first build, so a worker
+        without a build takes no GPU memory."""
+        if not self.accepting():
+            return
+        with self._lock:
+            pool = self._ensure_pool()
+        if pool is not None:
+            pool.start_workers()
 
     def takes(self, args: tuple) -> bool:
         """Whether a worker takes a build asked for now with ``args`` (see :meth:`build`)."""
@@ -747,6 +759,24 @@ class _Pool:
                     self.queue.put(task)
                     return
         self._owner._settle(task, BuildResult(REFUSED, 0.0, "no worker process is running"))
+
+    def start_workers(self) -> None:
+        """Start workers up to the cap while the GPU has room for one more."""
+        with self._lock:
+            while (
+                not self._stopping
+                and len(self._processes) < self._max
+                and _gpu_has_room(self._reserved_bytes())
+            ):
+                try:
+                    self._start_worker()
+                except (OSError, RuntimeError) as e:
+                    self._max = len(self._processes)
+                    logger.warning(
+                        f"[BuildPool] a worker process did not start, and no other starts "
+                        f"in this pass: {e}"
+                    )
+                    return
 
     def stop(self, timeout: float) -> None:
         with self._lock:
