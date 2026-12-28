@@ -417,7 +417,9 @@ options to speed up weight loading via efficient streaming from storage.
   loads the weights as `native` does. The ranks of a node read different files
   at the same time. It reads the files only when they fit in the available
   host memory, minus some headroom, and `TLLM_OVERRIDE_LAYER_NUM` is not set.
-  Otherwise it loads the weights as `native` does.
+  Otherwise it loads the weights as `native` does. If a rank cannot read its
+  files, the load continues, and the model reads those files on demand. The
+  page cache of the read files stays until the model has copied the weights.
 - `read_ahead`: It divides the checkpoint files into pieces and
   reads each piece into the OS page cache while copying tensors to GPU at the
   same time. This assumes most tensors being copied are from the OS page cache.
@@ -520,9 +522,9 @@ config incompatibility could lead to a `prefetch` or `native` fallback.
 started.
 - `effective`: the final policy that read the checkpoint. If there is a runtime issue
 like communication error, it could fall back to `native`. It is also `native` when
-`prefetch` did not read the files first.
+a rank of the node did not read its share of the files in `prefetch`.
 - `fallback_reason`: why loading used a different policy, or why `prefetch` did
-not read the files first.
+not read the files first. When both apply, it gives both causes, separated by `;`.
 
 Prototype use of Model Streamer has its own logs for debugging:
 

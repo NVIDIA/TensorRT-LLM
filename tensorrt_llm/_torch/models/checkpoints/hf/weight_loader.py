@@ -50,9 +50,9 @@ from tensorrt_llm._torch.models.checkpoints.hf.rank_striped_read_ahead import (
     coordinate_error, effective_available_host_memory, memory_admission)
 from tensorrt_llm._torch.models.modeling_utils import (
     register_checkpoint_weight_loader, run_concurrently)
-from tensorrt_llm._utils import (ENABLE_MULTI_DEVICE, local_mpi_barrier,
-                                 local_mpi_comm, local_mpi_rank, local_mpi_size,
-                                 mpi_comm, mpi_disabled)
+from tensorrt_llm._utils import (ENABLE_MULTI_DEVICE, local_mpi_comm,
+                                 local_mpi_rank, local_mpi_size, mpi_comm,
+                                 mpi_disabled)
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.llmapi.llm_args import CheckpointIOPolicy
 from tensorrt_llm.logger import logger
@@ -116,6 +116,15 @@ def _first_layer(path: str) -> int:
     finally:
         os.close(fd)
     return min(map(int, _LAYER_IN_HEADER.findall(header)), default=-1)
+
+
+def _join_reasons(reason: str | None, other: str | None) -> str | None:
+    """Join two fallback reasons in their order, and do not repeat ``other``."""
+    if not reason:
+        return other
+    if not other or other in reason:
+        return reason
+    return f"{reason}; {other}"
 
 
 @contextmanager
@@ -485,10 +494,9 @@ class HfWeightLoader(BaseWeightLoader):
 
         Because effective_available_host_memory() is just a snapshot in time,
         it is possible for the local ranks to get different numbers due to
-        timing differences. This can lead to disagreement among the local ranks
-        as to whether prefetch should be enabled, which causes a deadlock,
-        because the ranks that think prefetch is enabled will wait at a local
-        mpi barrier indefinitely for the ranks that do not.
+        timing differences. Then the local ranks could disagree about the
+        prefetch, and a rank that skips it leaves its share of the files
+        unread.
 
         Uses cgroup-aware availability, consistent with rank-striped
         read-ahead admission.
@@ -508,9 +516,9 @@ class HfWeightLoader(BaseWeightLoader):
                            local_communicator=None) -> ConsumableWeightsDict:
         """Wrap ``load_fn`` with the optional raw-weight cache.
 
-        Key -> hit (optionally joining the local barrier the miss path is
-        about to enter) -> evict-before-load (so CPU never holds the old
-        cached and the new loading weights at once) -> load -> store.
+        Key -> hit (optionally joining the collectives that the miss path
+        runs) -> evict-before-load (so CPU never holds the old cached and
+        the new loading weights at once) -> load -> store.
         A checkpoint that host memory cannot keep resident is loaded like a
         miss, without the lookup and the store.
         """
@@ -527,23 +535,21 @@ class HfWeightLoader(BaseWeightLoader):
                 logger.info("Reusing cached HF checkpoint weights.")
                 if mirror_load_collectives:
                     # The miss path of a prefetch load would read the files.
-                    status = self._last_checkpoint_io_status
-                    status.fallback_reason = (
-                        status.fallback_reason
-                        or "the raw HF weight cache held the weights")
                     # Rank-local caches can diverge, so a hit on one rank must
                     # enqueue EXACTLY the collectives a miss on another rank
                     # enqueues, in the same order, or the job deadlocks. The
                     # safetensors miss path performs an Allreduce (inside
-                    # _get_local_available_host_memory) and then a Barrier;
-                    # mirror both here (the allreduce result is unused).
+                    # _get_local_available_host_memory) and then the Allgather
+                    # of _record_local_prefetch; mirror both here (the
+                    # allreduce result is unused).
                     if local_communicator is None:
                         self._get_local_available_host_memory()
-                        local_mpi_barrier()
                     else:
                         self._get_local_available_host_memory(
                             local_communicator)
-                        local_communicator.Barrier()
+                    self._record_local_prefetch(
+                        "the raw HF weight cache held the weights",
+                        local_communicator)
                 return cached_weights
             self._evict_to_make_room()
         weights = load_fn()
@@ -748,7 +754,8 @@ class HfWeightLoader(BaseWeightLoader):
             # raises before this line, so it leaves no registration.
             register_read_ahead_dir(read_ahead_dir)
         try:
-            yield weights
+            with self.keep_prefetched_page_cache(checkpoint_dir):
+                yield weights
         except BaseException as error:
             body_error = error
             raise
@@ -763,6 +770,29 @@ class HfWeightLoader(BaseWeightLoader):
                         preparation_seconds=preparation_seconds,
                         finalization_seconds=time.perf_counter() -
                         finalization_started)
+
+    @contextmanager
+    def keep_prefetched_page_cache(self, checkpoint_dir: str) -> Iterator[None]:
+        """Keep the page cache of the files that the last load prefetched.
+
+        Use this around the copy of the weights into the model. Some models
+        drop the page cache of each checkpoint file that they finish, while
+        the other ranks of the node still read that file. When the last load
+        did not prefetch the files, this keeps nothing.
+
+        Args:
+            checkpoint_dir: checkpoint that the last load read
+        """
+        if (self._last_checkpoint_io_status.effective
+                != CheckpointIOPolicy.PREFETCH):
+            yield
+            return
+        directory = os.path.abspath(checkpoint_dir)
+        register_read_ahead_dir(directory)
+        try:
+            yield
+        finally:
+            unregister_read_ahead_dir(directory)
 
     def _finish_read_ahead_session(self, session: RankStripedReadAheadSession,
                                    body_error: BaseException | None) -> None:
@@ -1105,14 +1135,6 @@ class HfWeightLoader(BaseWeightLoader):
             if eligibility_reason is None and None not in read_sets and not fits:
                 with _gc_paused():
                     extents = _node_read_extents(stats, read_sets)
-            # Models load layer by layer, but shard names sort layer 10 before
-            # layer 2: read ahead in layer order so the pages a rank needs next
-            # are the ones read first, and the oldest pages are the first evicted.
-            if eligibility_reason is None:
-                first_layer = {path: _first_layer(path) for path, _ in stats}
-                # An extent is (path, offset, length): order by the file's
-                # first decoder layer, then by file, then by offset in it.
-                extents.sort(key=lambda e: (first_layer[e[0]], e[0], e[1]))
         except Exception as error:
             node_error = error
 
@@ -1178,6 +1200,15 @@ class HfWeightLoader(BaseWeightLoader):
         setup_error = None
         plan = None
         try:
+            # Models load layer by layer, but shard names sort layer 10 before
+            # layer 2: read ahead in layer order so the pages a rank needs next
+            # are the ones read first, and the oldest pages are the first
+            # evicted. Read the file headers for this only here, because a
+            # fallback above does not use the order.
+            first_layer = {path: _first_layer(path) for path, _ in stats}
+            # An extent is (path, offset, length): order by the file's first
+            # decoder layer, then by file, then by offset in it.
+            extents.sort(key=lambda e: (first_layer[e[0]], e[0], e[1]))
             plan = build_local_plan(extents, local_rank, local_size)
             session = RankStripedReadAheadSession(
                 active_communicator,
@@ -1302,9 +1333,9 @@ class HfWeightLoader(BaseWeightLoader):
             if _allow_prefetch:
                 # The prefetch reads only SafeTensors files.
                 status = self._last_checkpoint_io_status
-                status.fallback_reason = (
-                    status.fallback_reason
-                    or "no SafeTensors checkpoint files were found")
+                status.fallback_reason = _join_reasons(
+                    status.fallback_reason,
+                    "no SafeTensors checkpoint files were found")
             return self._with_weight_cache(
                 weight_files,
                 use_consolidated,
@@ -1336,20 +1367,31 @@ class HfWeightLoader(BaseWeightLoader):
         The files are read when their size passes `memory_admission` for the
         minimum cgroup-aware available host memory of the local ranks, and
         ``TLLM_OVERRIDE_LAYER_NUM`` is not set. When ``allow_prefetch`` is
-        set, every local rank must call this, because it ends with a barrier
-        of the local ranks. The I/O status records whether the files were
-        read, or why not.
+        set, every local rank must call this, because it runs two collectives
+        of the local ranks. A rank that cannot read the file sizes or the
+        files records the error and continues: the model then reads those
+        files on demand. The I/O status reports ``effective=prefetch`` only
+        when each local rank read its share of the files. Otherwise,
+        ``fallback_reason`` gives the cause.
         """
         if not allow_prefetch:
             return
-        prefetch_size = sum(os.path.getsize(file) for file in weight_files)
+        size_error = None
+        try:
+            prefetch_size = sum(os.path.getsize(file) for file in weight_files)
+        except OSError as error:
+            # Join the collectives below all the same: the other local ranks
+            # wait in them for this rank.
+            prefetch_size, size_error = 0, error
         available_memory = (
             self._get_local_available_host_memory()
             if local_communicator is None else
             self._get_local_available_host_memory(local_communicator))
         fits, headroom = memory_admission(prefetch_size, available_memory)
-        status = self._last_checkpoint_io_status
-        if int(os.environ.get("TLLM_OVERRIDE_LAYER_NUM", "0")) != 0:
+        if size_error is not None:
+            skip_reason = ("cannot read the size of the checkpoint files "
+                           f"({size_error})")
+        elif int(os.environ.get("TLLM_OVERRIDE_LAYER_NUM", "0")) != 0:
             # The model loads only a subset of the layers.
             skip_reason = "TLLM_OVERRIDE_LAYER_NUM is set"
         elif not fits:
@@ -1362,23 +1404,55 @@ class HfWeightLoader(BaseWeightLoader):
             logger.info(
                 f"Prefetching {prefetch_size / (1024**3):.2f}GB checkpoint files."
             )
-            if local_communicator is None:
-                self.prefetch_files(weight_files)
-            else:
-                self.prefetch_files(weight_files, local_communicator)
-            status.effective = CheckpointIOPolicy.PREFETCH
+            try:
+                if local_communicator is None:
+                    self.prefetch_files(weight_files)
+                else:
+                    self.prefetch_files(weight_files, local_communicator)
+            except OSError as error:
+                # The prefetch only fills the page cache, so a read error does
+                # not stop the load.
+                skip_reason = f"reading the checkpoint files failed ({error})"
+                logger.warning(
+                    f"Prefetch stopped: {skip_reason}. The model reads the "
+                    "checkpoint files on demand.")
         else:
             logger.info(f"Not prefetching the checkpoint files: {skip_reason}.")
-            status.fallback_reason = status.fallback_reason or skip_reason
-        # Sync all local ranks unconditionally. The prefetch decision depends
-        # on the files of each rank, so different ranks may take different
-        # branches; gating the barrier on it would deadlock between ranks that
-        # prefetched and ranks that skipped. Ranks that didn't prefetch reach
-        # the barrier immediately.
-        if local_communicator is None:
-            local_mpi_barrier()
+        self._record_local_prefetch(skip_reason, local_communicator)
+
+    def _record_local_prefetch(self,
+                               skip_reason: str | None,
+                               local_communicator=None) -> None:
+        """Gather the prefetch result of each local rank into the I/O status.
+
+        Every local rank must call this one time for each prefetch decision,
+        because it runs an allgather of the local ranks. The decision depends
+        on the files of each rank, so the ranks can take different branches.
+        The allgather makes a rank that did not prefetch wait for the ranks
+        that read their share.
+
+        Args:
+            skip_reason: why this rank did not read its share of the files, or
+                None when it read its share
+            local_communicator: communicator of the local ranks, or None for
+                the local MPI communicator
+        """
+        if local_communicator is not None:
+            skip_reasons = local_communicator.allgather(skip_reason)
+        elif ENABLE_MULTI_DEVICE:
+            skip_reasons = local_mpi_comm().allgather(skip_reason)
         else:
-            local_communicator.Barrier()
+            skip_reasons = [skip_reason]
+        if skip_reason is None:
+            skip_reason = next((f"local rank {rank}: {reason}"
+                                for rank, reason in enumerate(skip_reasons)
+                                if reason is not None), None)
+        status = self._last_checkpoint_io_status
+        if skip_reason is None:
+            status.effective = CheckpointIOPolicy.PREFETCH
+        else:
+            status.fallback_reason = _join_reasons(status.fallback_reason,
+                                                   skip_reason)
 
     def _map_safetensors_files(
             self, weight_files: List[str]) -> ConsumableWeightsDict:

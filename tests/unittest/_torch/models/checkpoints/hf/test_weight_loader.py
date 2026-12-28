@@ -405,11 +405,23 @@ def test_weight_cache_detects_inplace_mutation_and_reloads(tmp_path, monkeypatch
     assert torch.equal(second["a.weight"], torch.ones(64))  # clean weights
 
 
+def _record_local_allgather(monkeypatch, record) -> None:
+    """Make the local MPI communicator record each allgather of one rank."""
+
+    def allgather(value):
+        record("allgather")
+        return [value]
+
+    monkeypatch.setattr(wl, "ENABLE_MULTI_DEVICE", True)
+    monkeypatch.setattr(wl, "local_mpi_comm", lambda: mock.Mock(allgather=allgather))
+
+
 def test_cache_hit_and_miss_issue_identical_collectives(tmp_path, monkeypatch):
     # Rank-local caches can diverge, so a hit on one rank and a miss on
     # another must enqueue the SAME collectives in the same order (Allreduce
-    # from _get_local_available_host_memory, then Barrier) or the job
-    # deadlocks. Record the sequence each path produces and compare.
+    # from _get_local_available_host_memory, then the Allgather of
+    # _record_local_prefetch) or the job deadlocks. Record the sequence each
+    # path produces and compare.
     monkeypatch.setenv("TRTLLM_HF_WEIGHT_CACHE", "1")
 
     checkpoint_dir = tmp_path / "foo"
@@ -420,10 +432,7 @@ def test_cache_hit_and_miss_issue_identical_collectives(tmp_path, monkeypatch):
     sequences = {"miss": [], "hit": []}
     current: list = []
 
-    monkeypatch.setattr(
-        "tensorrt_llm._torch.models.checkpoints.hf.weight_loader.local_mpi_barrier",
-        lambda: current.append("barrier"),
-    )
+    _record_local_allgather(monkeypatch, lambda name: current.append(name))
 
     def record_allreduce():
         current.append("allreduce")
@@ -447,14 +456,14 @@ def test_cache_hit_and_miss_issue_identical_collectives(tmp_path, monkeypatch):
         current = sequences["hit"]
         loader.load_weights(str(checkpoint_dir), mapping=Mapping())
 
-    assert sequences["miss"] == ["allreduce", "barrier"]
+    assert sequences["miss"] == ["allreduce", "allgather"]
     assert sequences["hit"] == sequences["miss"]  # divergence-safe ordering
 
 
 def test_cache_skip_issues_the_miss_collectives(tmp_path, monkeypatch):
     # Ranks check host memory on their own, so near the limit one rank can
     # skip the cache while another misses: the skip must enqueue the same
-    # collectives as a miss (Allreduce, then Barrier).
+    # collectives as a miss (Allreduce, then Allgather).
 
     monkeypatch.setenv("TRTLLM_HF_WEIGHT_CACHE", "1")
 
@@ -466,10 +475,7 @@ def test_cache_skip_issues_the_miss_collectives(tmp_path, monkeypatch):
     sequences = {"miss": [], "skip": []}
     current: list = []
 
-    monkeypatch.setattr(
-        "tensorrt_llm._torch.models.checkpoints.hf.weight_loader.local_mpi_barrier",
-        lambda: current.append("barrier"),
-    )
+    _record_local_allgather(monkeypatch, lambda name: current.append(name))
 
     def record_allreduce():
         current.append("allreduce")
@@ -496,7 +502,7 @@ def test_cache_skip_issues_the_miss_collectives(tmp_path, monkeypatch):
         current = sequences["skip"]
         loader.load_weights(str(checkpoint_dir), mapping=Mapping())
 
-    assert sequences["miss"] == ["allreduce", "barrier"]
+    assert sequences["miss"] == ["allreduce", "allgather"]
     assert sequences["skip"] == sequences["miss"]
     assert len(wl._WEIGHT_CACHE) == 0
 

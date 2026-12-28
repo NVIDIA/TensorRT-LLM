@@ -428,18 +428,20 @@ def is_nfs_file(path: str) -> bool:
         os.close(fd)
 
 
-# Checkpoint directories this process is reading ahead, each with the number of
-# its open read-ahead sessions. Their pages are the node's admitted share, which
-# the node's other ranks may still be reading.
+# Checkpoint directories that this process reads ahead or prefetched, each with
+# the number of its registrations: open read-ahead sessions and weight copies
+# after a prefetch. Their pages are the node's admitted share, which the node's
+# other ranks may still be reading.
 READ_AHEAD_DIRS: dict[str, int] = {}
 _READ_AHEAD_DIRS_LOCK = threading.Lock()
 
 
 def register_read_ahead_dir(directory: str) -> None:
-    """Keep the page cache of the files in `directory` for one read-ahead session.
+    """Keep the page cache of the files in `directory` for one registration.
 
-    `release_file_page_cache` skips these files until each session that registered
-    the directory has called `unregister_read_ahead_dir`.
+    A registration is a read-ahead session, or a weight copy after a prefetch.
+    `release_file_page_cache` skips these files until each registration of the
+    directory has called `unregister_read_ahead_dir`.
     """
     with _READ_AHEAD_DIRS_LOCK:
         READ_AHEAD_DIRS[directory] = READ_AHEAD_DIRS.get(directory, 0) + 1
@@ -464,8 +466,8 @@ def release_file_page_cache(paths: Iterable[str], *, lustre_only: bool = False) 
 
     Returns the total size in bytes of the files advised, not the bytes
     dropped: the kernel keeps pages that are dirty or mapped by a process.
-    Files that cannot be opened or advised, or that are being read ahead
-    (``READ_AHEAD_DIRS``), are skipped.
+    Files that cannot be opened or advised, or that are being read ahead or
+    were prefetched (``READ_AHEAD_DIRS``), are skipped.
     """
     advised_bytes = 0
     seen_inodes: set[tuple[int, int]] = set()

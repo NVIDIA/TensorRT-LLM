@@ -16,6 +16,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from tensorrt_llm._torch import mmap_utils
 from tensorrt_llm._torch.distributed import initialization as distributed_initialization
 from tensorrt_llm._torch.models import modeling_utils
 from tensorrt_llm._torch.models.checkpoints import base_checkpoint_loader, memory_init, model_hooks
@@ -1251,6 +1252,50 @@ def test_read_ahead_copies_inside_weight_session_and_reports_its_timings(
     assert metrics["checkpoint_finalization_seconds"] == 3.0
 
 
+@pytest.mark.parametrize("policy", ["prefetch", "native"])
+def test_prefetched_checkpoint_keeps_its_page_cache_during_the_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, policy: str
+) -> None:
+    # One CPU rank without MPI, as in the rank-striped read-ahead tests.
+    monkeypatch.delenv("TRTLLM_HF_WEIGHT_CACHE", raising=False)
+    monkeypatch.setattr(weight_loader_module, "ENABLE_MULTI_DEVICE", False)
+    monkeypatch.setattr(weight_loader_module, "local_mpi_rank", lambda: 0)
+    monkeypatch.setattr(weight_loader_module, "local_mpi_size", lambda: 1)
+    monkeypatch.setattr(weight_loader_module, "effective_available_host_memory", lambda: 1 << 40)
+    checkpoint_dir = tmp_path / "checkpoint"
+    checkpoint_dir.mkdir()
+    shard = str(checkpoint_dir / "model.safetensors")
+    save_file({"model.weight": torch.ones(4)}, shard)
+    # Some models drop the page cache of each checkpoint file that they finish.
+    released = []
+    monkeypatch.setattr(
+        model_hooks,
+        "call_load_weights",
+        MagicMock(
+            side_effect=lambda *_args: released.append(mmap_utils.release_file_page_cache([shard]))
+        ),
+    )
+    checkpoint_loader = HfCheckpointLoader(
+        weight_loader=HfWeightLoader(checkpoint_io_policy=policy)
+    )
+
+    _load_checkpoint_into_model(
+        checkpoint_loader,
+        str(checkpoint_dir),
+        model=SimpleNamespace(load_weights=object()),
+        is_draft_model=False,
+        mapping=Mapping(),
+        weight_mapper=None,
+        extra_load_weights_kwargs=None,
+        metrics={},
+    )
+
+    assert checkpoint_loader.weight_loader.last_checkpoint_io_status.effective == policy
+    # The other ranks of the node read the prefetched pages while they copy the weights.
+    assert len(released) == 1 and (released[0] == 0) is (policy == "prefetch")
+    assert mmap_utils.release_file_page_cache([shard]) > 0
+
+
 def test_model_loader_lets_a_model_read_its_own_checkpoint(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1611,7 +1656,6 @@ def test_draft_load_reads_only_the_shards_holding_draft_keys(
     monkeypatch.setattr(weight_loader_module, "ENABLE_MULTI_DEVICE", False)
     monkeypatch.setattr(weight_loader_module, "local_mpi_rank", lambda: 0)
     monkeypatch.setattr(weight_loader_module, "local_mpi_size", lambda: 1)
-    monkeypatch.setattr(weight_loader_module, "local_mpi_barrier", lambda: None)
     monkeypatch.setattr(weight_loader_module, "effective_available_host_memory", lambda: 1 << 40)
     monkeypatch.setattr(read_ahead, "effective_available_host_memory", lambda: 1 << 40)
     read_files = []

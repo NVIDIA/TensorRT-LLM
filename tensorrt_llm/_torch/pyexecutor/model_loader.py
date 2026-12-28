@@ -1136,10 +1136,11 @@ def _load_checkpoint_into_model(
         # Separate draft checkpoints still go through the model's draft loader.
         if weights or is_draft_model or not checkpoint_loader.is_weights_preloaded(
         ):
-            _copy_weights_into_model(
-                model_load_weights,
-                model_hooks.select_draft_weights(weights, key_prefixes),
-                weight_mapper, population_metric.value, metrics)
+            with _keep_prefetched_page_cache(checkpoint_loader, checkpoint_dir):
+                _copy_weights_into_model(
+                    model_load_weights,
+                    model_hooks.select_draft_weights(weights, key_prefixes),
+                    weight_mapper, population_metric.value, metrics)
         metrics.setdefault(finalization_metric.value, 0.0)
 
     _inspect_shadow_weight_load_plan(checkpoint_loader, checkpoint_dir,
@@ -1150,6 +1151,23 @@ def _load_checkpoint_into_model(
     return checkpoint_io_policy_metadata(
         checkpoint_loader,
         weights_preloaded=mx_loading.is_mx_weights_preloaded(checkpoint_loader))
+
+
+@contextmanager
+def _keep_prefetched_page_cache(checkpoint_loader: BaseCheckpointLoader,
+                                checkpoint_dir: str) -> Iterator[None]:
+    """Keep the page cache of a checkpoint that the HF weight loader prefetched.
+
+    The ranks of a node read the prefetched files while they copy the weights,
+    so a model that drops the page cache of each file that it finishes must
+    not drop these files.
+    """
+    weight_loader = getattr(checkpoint_loader, "weight_loader", None)
+    if not isinstance(weight_loader, HfWeightLoader):
+        yield
+        return
+    with weight_loader.keep_prefetched_page_cache(checkpoint_dir):
+        yield
 
 
 def _copy_weights_into_model(model_load_weights: Callable[..., None],

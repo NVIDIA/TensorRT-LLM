@@ -677,6 +677,43 @@ def test_auto_selects_prefetch_for_a_checkpoint_on_nfs_that_fits(
         assert status.effective == "read_ahead"
 
 
+@pytest.mark.parametrize("load", ["auto_session", "sessionless"])
+def test_prefetch_skip_reason_follows_the_selection_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, load: str
+) -> None:
+    checkpoint_dir, expected = _write_checkpoint(tmp_path)
+    if load == "auto_session":
+        # The preflight admits the checkpoint on NFS. The prefetch then finds no free host memory.
+        monkeypatch.setattr(weight_loader_module, "is_nfs_file", lambda path: True)
+        loader = HfWeightLoader(
+            checkpoint_io_policy="read_ahead", requested_checkpoint_io_policy="auto"
+        )
+        load_weights_native = loader._load_weights_native
+
+        def load_without_memory(*args, **kwargs):
+            monkeypatch.setattr(weight_loader_module, "effective_available_host_memory", lambda: 0)
+            return load_weights_native(*args, **kwargs)
+
+        monkeypatch.setattr(loader, "_load_weights_native", load_without_memory)
+        with loader.open_weight_session(str(checkpoint_dir), mapping=Mapping()) as weights:
+            loaded = {name: weights[name].clone() for name in expected}
+        causes = (weight_loader_module._AUTO_NFS_PREFETCH_REASON, "available host memory (0)")
+    else:
+        monkeypatch.setenv("TLLM_OVERRIDE_LAYER_NUM", "1")
+        loader = HfWeightLoader(checkpoint_io_policy="read_ahead")
+        weights = loader.load_weights(str(checkpoint_dir), mapping=Mapping())
+        loaded = {name: weights[name] for name in expected}
+        causes = ("open_weight_session()", "TLLM_OVERRIDE_LAYER_NUM is set")
+
+    status = loader.last_checkpoint_io_status
+    assert (status.selected, status.effective) == ("prefetch", "native")
+    # The reason gives the cause of the selection, then why the prefetch did not read the files.
+    selection_reason, prefetch_reason = status.fallback_reason.split("; ")
+    assert causes[0] in selection_reason and causes[1] in prefetch_reason
+    for name, tensor in expected.items():
+        assert torch.equal(loaded[name], tensor)
+
+
 def test_disabled_weight_cache_does_not_force_fallback(tmp_path, monkeypatch):
     checkpoint_dir, _ = _write_checkpoint(tmp_path)
     monkeypatch.setenv("TRTLLM_HF_WEIGHT_CACHE", "1")
@@ -1239,7 +1276,6 @@ def test_native_and_rank_striped_outputs_match(tmp_path, monkeypatch):
     # loader output parity, not MPI rank discovery.
     monkeypatch.setattr(weight_loader_module, "local_mpi_rank", lambda: 0)
     monkeypatch.setattr(weight_loader_module, "local_mpi_size", lambda: 1)
-    monkeypatch.setattr(weight_loader_module, "local_mpi_barrier", lambda: None)
 
     checkpoint_dir, expected = _write_checkpoint(tmp_path)
     native_loader = HfWeightLoader(checkpoint_io_policy="native")
@@ -1290,6 +1326,26 @@ def test_native_and_rank_striped_outputs_match(tmp_path, monkeypatch):
         assert mmap_utils.release_file_page_cache(shard) == 0
     assert mmap_utils.release_file_page_cache(shard) > 0
 
+    # The other ranks of a node read the prefetched pages too, so a prefetch keeps them until the
+    # model has copied the weights: in the session where auto selects prefetch, and around the copy
+    # after a load without a session. A load that did not prefetch keeps nothing.
+    monkeypatch.setattr(weight_loader_module, "is_nfs_file", lambda path: True)
+    auto_loader = HfWeightLoader(
+        checkpoint_io_policy="read_ahead", requested_checkpoint_io_policy="auto"
+    )
+    with auto_loader.open_weight_session(str(checkpoint_dir), mapping=Mapping()) as lazy:
+        assert auto_loader.last_checkpoint_io_status.effective == "prefetch"
+        assert torch.equal(lazy["model.norm.weight"][...], expected["model.norm.weight"])
+        assert mmap_utils.release_file_page_cache(shard) == 0
+    assert mmap_utils.release_file_page_cache(shard) > 0
+    prefetch_loader.load_weights(str(checkpoint_dir), mapping=Mapping())
+    assert prefetch_loader.last_checkpoint_io_status.effective == "prefetch"
+    with prefetch_loader.keep_prefetched_page_cache(str(checkpoint_dir)):
+        assert mmap_utils.release_file_page_cache(shard) == 0
+    with native_loader.keep_prefetched_page_cache(str(checkpoint_dir)):
+        assert mmap_utils.release_file_page_cache(shard) > 0
+    assert mmap_utils.release_file_page_cache(shard) > 0
+
 
 def test_loader_passes_full_checkpoint_bytes_to_reader(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1314,9 +1370,12 @@ def test_loader_passes_full_checkpoint_bytes_to_reader(
     assert session_factory.call_args.kwargs["checkpoint_bytes"] == checkpoint_bytes
 
 
-@pytest.mark.parametrize("checkpoint_fits", [True, False])
+@pytest.mark.parametrize(
+    "checkpoint_fits,requested_policy",
+    [(True, "read_ahead"), (False, "read_ahead"), (False, "auto")],
+)
 def test_read_ahead_reads_only_the_node_ranks_stages_and_experts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, checkpoint_fits: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, checkpoint_fits: bool, requested_policy: str
 ) -> None:
     # PP2 x EP2: this node holds rank 0 (layers 0-1, experts 0-1) and rank 3 (layers 2-3, experts 2-3).
     # Shard names sort layer 2 before layer 0.
@@ -1371,11 +1430,20 @@ def test_read_ahead_reads_only_the_node_ranks_stages_and_experts(
     monkeypatch.setattr(weight_loader_module, "effective_available_host_memory", lambda: available)
     plan_factory = mock.Mock(wraps=read_ahead.build_local_plan)
     monkeypatch.setattr(weight_loader_module, "build_local_plan", plan_factory)
+    # On NFS, auto selects prefetch only when the whole checkpoint fits; a node
+    # whose share fits keeps read-ahead.
+    monkeypatch.setattr(weight_loader_module, "is_nfs_file", lambda path: True)
 
-    loader = _rank_striped_loader()
+    loader = HfWeightLoader(
+        checkpoint_io_policy="read_ahead", requested_checkpoint_io_policy=requested_policy
+    )
+    monkeypatch.setattr(
+        loader, "_load_weights_native", mock.Mock(side_effect=AssertionError("must not fall back"))
+    )
     with loader.open_weight_session(str(checkpoint_dir), mapping=mapping(0), model=model):
         pass
 
+    assert loader.last_checkpoint_io_status.selected == "read_ahead"
     assert loader.last_checkpoint_io_status.activated
     plan = plan_factory.call_args.args[0]
     assert [(p, o) for p, start, n in plan for o in range(start, start + n)] == read_offsets
@@ -1496,7 +1564,55 @@ def _run_real_mpi_scenarios(checkpoint_dir: str) -> dict:
         weight_loader._read_safetensors_header = original_read_header
     communicator.Barrier()
 
+    # auto on NFS: prefetch only when each rank prefers it ("dissent": the last
+    # rank is not on NFS), and a rank-local error in the prefetch must not stop
+    # the other rank in a collective of the prefetch.
+    original_is_nfs_file = weight_loader.is_nfs_file
+    original_getsize = weight_loader.os.path.getsize
+    original_prefetch_one_file = weight_loader.HfWeightLoader._prefetch_one_file
+    last_rank = rank == world_size - 1
+    nfs_results = {}
+    try:
+        for scenario in ("prefetch", "dissent", "size_error", "read_error"):
+            on_nfs = not (scenario == "dissent" and last_rank)
+            weight_loader.is_nfs_file = lambda _path, on_nfs=on_nfs: on_nfs
+            if scenario == "size_error" and last_rank:
+                failures = [OSError("rank-local stat failure")]
+
+                def fail_getsize(path, failures=failures):
+                    if failures:
+                        raise failures.pop()
+                    return original_getsize(path)
+
+                weight_loader.os.path.getsize = fail_getsize
+            if scenario == "read_error" and last_rank:
+
+                def fail_prefetch(_loader, _file_name, _report_progress=None):
+                    raise OSError("rank-local prefetch failure")
+
+                weight_loader.HfWeightLoader._prefetch_one_file = fail_prefetch
+            nfs_loader = HfWeightLoader(
+                checkpoint_io_policy="read_ahead", requested_checkpoint_io_policy="auto"
+            )
+            try:
+                with nfs_loader.open_weight_session(checkpoint_dir, mapping=mapping) as nfs_weights:
+                    nfs_sum = float(nfs_weights["model.norm.weight"].sum())
+            finally:
+                weight_loader.os.path.getsize = original_getsize
+                weight_loader.HfWeightLoader._prefetch_one_file = original_prefetch_one_file
+            nfs_status = nfs_loader.last_checkpoint_io_status
+            nfs_results[scenario] = {
+                "selected": str(nfs_status.selected),
+                "effective": str(nfs_status.effective),
+                "reason": nfs_status.fallback_reason,
+                "sum": nfs_sum,
+            }
+            communicator.Barrier()
+    finally:
+        weight_loader.is_nfs_file = original_is_nfs_file
+
     return {
+        "nfs": nfs_results,
         "rank": rank,
         "success": success,
         "sum": float(success_weights["model.norm.weight"].sum()),
@@ -1556,3 +1672,31 @@ def test_real_mpi_success_and_rank_local_failures(tmp_path, mpi_pool_executor):
         0: False,
         1: True,
     }
+    nfs_reason = weight_loader_module._AUTO_NFS_PREFETCH_REASON
+    for result in results:
+        nfs = result["nfs"]
+        assert all(outcome["sum"] == expected_sum for outcome in nfs.values())
+        # Each rank prefers prefetch, and each rank reads its share.
+        assert nfs["prefetch"] == {
+            "selected": "prefetch",
+            "effective": "prefetch",
+            "reason": nfs_reason,
+            "sum": expected_sum,
+        }
+        # One rank that is not on NFS keeps every rank on read-ahead.
+        assert (nfs["dissent"]["selected"], nfs["dissent"]["effective"]) == (
+            "read_ahead",
+            "read_ahead",
+        )
+        # A rank-local error stops only the prefetch, and both ranks report it.
+        for scenario, error in (
+            (
+                "size_error",
+                "cannot read the size of the checkpoint files (rank-local stat failure)",
+            ),
+            ("read_error", "reading the checkpoint files failed (rank-local prefetch failure)"),
+        ):
+            outcome = nfs[scenario]
+            assert (outcome["selected"], outcome["effective"]) == ("prefetch", "native")
+            cause = error if result["rank"] == 1 else f"local rank 1: {error}"
+            assert outcome["reason"] == f"{nfs_reason}; {cause}"
