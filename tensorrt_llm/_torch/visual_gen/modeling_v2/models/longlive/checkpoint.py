@@ -1,0 +1,46 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+from pathlib import Path
+from zipfile import BadZipFile, ZipFile
+
+import torch
+
+HF_ID = "Efficient-Large-Model/LongLive-2.0-5B"
+PIPELINE_NAME = "LongLive2Pipeline"
+CHECKPOINT_FILE = "model_bf16.pt"
+WAN_COMPONENTS_ID = "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
+# Use only the matching base VAE and text encoder.
+WAN_COMPONENTS_REVISION = "b8fff7315c768468a5333511427288870b2e9635"
+
+
+def is_longlive2_checkpoint(directory: Path) -> bool:
+    """Recognize the official torch archive without deserializing its contents."""
+    path = directory / CHECKPOINT_FILE
+    if not path.is_file():
+        return False
+    try:
+        with ZipFile(path) as archive:
+            return "longlive2_merged_generator/data.pkl" in archive.namelist()
+    except BadZipFile:
+        return False
+
+
+def load_denoiser_weights(directory: str) -> dict[str, torch.Tensor]:
+    checkpoint = torch.load(
+        Path(directory) / CHECKPOINT_FILE, map_location="cpu", weights_only=True, mmap=True
+    )
+    generator = checkpoint.get("generator")
+    if (
+        checkpoint.get("checkpoint_format") != "longlive_generator_merged_lora"
+        or checkpoint.get("model_name") != "Wan2.2-TI2V-5B"
+        or checkpoint.get("dtype") != "bfloat16"
+        or not isinstance(generator, dict)
+        or not generator
+        or any(
+            not name.startswith("model.") or not isinstance(weight, torch.Tensor)
+            for name, weight in generator.items()
+        )
+    ):
+        raise ValueError("Expected the merged LongLive 2.0 5B BF16 generator checkpoint.")
+    return {name.removeprefix("model."): weight for name, weight in generator.items()}

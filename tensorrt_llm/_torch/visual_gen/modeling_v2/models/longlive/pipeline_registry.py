@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+from tensorrt_llm._torch.visual_gen.pipeline_registry import register_pipeline
+
+from .bf16.pipeline import LongLive2Pipeline
+from .checkpoint import CHECKPOINT_FILE, HF_ID, PIPELINE_NAME
+
+register_pipeline(
+    PIPELINE_NAME,
+    hf_ids=[HF_ID],
+    download_patterns=[CHECKPOINT_FILE],
+    doc="LongLive 2.0 5B BF16 text-to-video generation with chunked VisualGen sessions.",
+)(LongLive2Pipeline)

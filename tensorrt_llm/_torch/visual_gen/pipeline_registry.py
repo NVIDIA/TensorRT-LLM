@@ -285,9 +285,16 @@ class AutoPipeline:
         if detected is not None:
             return detected
 
+        from pathlib import Path
+
+        from .modeling_v2.models.longlive.checkpoint import PIPELINE_NAME, is_longlive2_checkpoint
+
+        if is_longlive2_checkpoint(Path(checkpoint_dir)):
+            return PIPELINE_NAME
+
         raise ValueError(
             f"Cannot detect pipeline type for {checkpoint_dir}\n"
-            "Expected model_index.json or modular_model_index.json with an "
+            "Expected a supported native checkpoint, or model_index.json or modular_model_index.json with an "
             "'_class_name' field, "
             f"or safetensors file(s) with embedded 'config' metadata."
         )

@@ -666,6 +666,7 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
         runtime_lora_cfg = args.runtime_lora_config if args else None
         enable_layerwise_nvtx_marker = bool(args.enable_layerwise_nvtx_marker) if args else False
 
+        from .modeling_v2.models.longlive.checkpoint import is_longlive2_checkpoint
         from .pipeline_registry import PipelineComponent
 
         component = PipelineComponent.TRANSFORMER
@@ -747,6 +748,12 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
                         pretrained_config.boundary_ratio = model_index["boundary_ratio"]
                 if "expand_timesteps" in model_index:
                     pretrained_config.expand_timesteps = bool(model_index["expand_timesteps"])
+        elif is_longlive2_checkpoint(checkpoint_path):
+            # The native LongLive release contains the fixed 5B denoiser only.
+            pretrained_config = SimpleNamespace(_name_or_path=str(checkpoint_path))
+            component_config_dicts[component] = vars(pretrained_config)
+            if "enable" not in torch_compile_cfg.model_fields_set:
+                torch_compile_cfg = torch_compile_cfg.model_copy(update={"enable": False})
         else:
             # ---------- Single safetensors ----------
             native_config = cls._try_load_safetensors_config(checkpoint_path)

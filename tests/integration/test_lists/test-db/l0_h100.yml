@@ -16,6 +16,7 @@ l0_h100:
       backend: pytorch
       orchestrator: mpi
   tests:
+  - visual_gen/modeling_v2/longlive/test_streaming_quality.py::test_longlive2_example_streams_two_chunks
   - unittest/_torch/modeling/test_gemma_swa_scratch.py
   - unittest/llmapi/test_memory_profiling.py::test_multimodal_encoder_profile_survives_release_resume
   - unittest/_torch/moe/impls/test_moe_impl.py::test_cutlass_moe_routing_round_trip
