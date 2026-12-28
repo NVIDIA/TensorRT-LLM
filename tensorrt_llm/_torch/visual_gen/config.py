@@ -748,14 +748,8 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
                         pretrained_config.boundary_ratio = model_index["boundary_ratio"]
                 if "expand_timesteps" in model_index:
                     pretrained_config.expand_timesteps = bool(model_index["expand_timesteps"])
-        elif is_longlive2_checkpoint(checkpoint_path):
-            # The native LongLive release contains the fixed 5B denoiser only.
-            pretrained_config = SimpleNamespace(_name_or_path=str(checkpoint_path))
-            component_config_dicts[component] = vars(pretrained_config)
-            if "enable" not in torch_compile_cfg.model_fields_set:
-                torch_compile_cfg = torch_compile_cfg.model_copy(update={"enable": False})
         else:
-            # ---------- Single safetensors ----------
+            # ---------- Native checkpoint formats ----------
             native_config = cls._try_load_safetensors_config(checkpoint_path)
 
             if native_config is not None:
@@ -803,6 +797,12 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
                             cleaned.append(entry)
                         qc["ignore"] = cleaned
                     pretrained_config.quantization_config = qc
+            elif is_longlive2_checkpoint(checkpoint_path):
+                # The native LongLive checkpoint contains the fixed 5B denoiser.
+                pretrained_config = SimpleNamespace(_name_or_path=str(checkpoint_path))
+                component_config_dicts[component] = vars(pretrained_config)
+                if "enable" not in torch_compile_cfg.model_fields_set:
+                    torch_compile_cfg = torch_compile_cfg.model_copy(update={"enable": False})
             else:
                 raise ValueError(
                     f"Config not found at {checkpoint_dir}. "

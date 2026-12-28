@@ -39,6 +39,10 @@ MAX_FRAMES = 128 * TEMPORAL_SCALE - (TEMPORAL_SCALE - 1)
 PROMPT_TOKENS = 512
 
 
+class _InvalidLongLiveRequest(ValueError):
+    """A request contains an input that the checkpoint cannot use."""
+
+
 def _decode_chunk(
     vae: AutoencoderKLWan,
     latents: torch.Tensor,
@@ -191,25 +195,39 @@ class LongLive2Pipeline(BasePipeline):
 
     def prepare_request(self, req: DiffusionRequest) -> None:
         params = req.params
-        self.validate_resolution(params.height, params.width, params.num_frames)
+        try:
+            self.validate_resolution(params.height, params.width, params.num_frames)
+        except ValueError as exc:
+            raise _InvalidLongLiveRequest(str(exc)) from exc
         if params.height * params.width > 704 * 1280:
-            raise ValueError("LongLive 2.0 supports up to 901120 pixels per frame.")
+            raise _InvalidLongLiveRequest("LongLive 2.0 supports up to 901120 pixels per frame.")
         if params.num_frames > MAX_FRAMES:
-            raise ValueError(f"LongLive 2.0 supports at most {MAX_FRAMES} video frames.")
+            raise _InvalidLongLiveRequest(
+                f"LongLive 2.0 supports at most {MAX_FRAMES} video frames."
+            )
         if len(req.prompt) != 1 or not req.prompt[0].strip() or params.num_images_per_prompt != 1:
-            raise ValueError(
+            raise _InvalidLongLiveRequest(
                 "LongLive 2.0 requires one non-empty prompt and one video per request."
             )
         if params.guidance_scale != 1.0 or params.negative_prompt:
-            raise ValueError(
+            raise _InvalidLongLiveRequest(
                 "LongLive 2.0 requires guidance_scale=1.0 and an empty negative prompt."
             )
         if params.num_inference_steps != 4:
-            raise ValueError("The LongLive 2.0 BF16 checkpoint uses four denoising steps.")
+            raise _InvalidLongLiveRequest(
+                "The LongLive 2.0 BF16 checkpoint uses four denoising steps."
+            )
         if not 1 <= params.max_sequence_length <= PROMPT_TOKENS:
-            raise ValueError(f"max_sequence_length must be between 1 and {PROMPT_TOKENS}.")
+            raise _InvalidLongLiveRequest(
+                f"max_sequence_length must be between 1 and {PROMPT_TOKENS}."
+            )
         if params.image_reference or params.video_reference or params.audio_reference:
-            raise ValueError("LongLive 2.0 supports text-to-video generation.")
+            raise _InvalidLongLiveRequest("LongLive 2.0 supports text-to-video generation.")
+
+    def classify_request_failure(self, exc: BaseException) -> str | None:
+        if isinstance(exc, _InvalidLongLiveRequest):
+            return "client"
+        return super().classify_request_failure(exc)
 
     def session_capabilities(self, req: DiffusionRequest) -> SessionCapabilities:
         self.prepare_request(req)

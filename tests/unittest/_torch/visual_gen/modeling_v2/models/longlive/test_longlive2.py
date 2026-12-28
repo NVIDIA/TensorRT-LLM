@@ -1,16 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import json
+from types import SimpleNamespace
+from unittest.mock import Mock
 from zipfile import ZipFile
 
 import pytest
 import torch
+from safetensors.torch import save_file
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
 from tensorrt_llm._torch.visual_gen.executor import DiffusionRequest
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.longlive.bf16.pipeline import (
     LongLive2Pipeline,
     _decode_chunk,
+    _GenerationState,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.longlive.bf16.scheduler import (
     LongLiveScheduler,
@@ -22,9 +27,15 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.longlive.checkpoint impor
     PIPELINE_NAME,
     load_denoiser_weights,
 )
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.longlive.denoiser import LongLiveDenoiser
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.longlive.denoiser import (
+    LATENT_CHUNK_FRAMES,
+    LayerCache,
+    LongLiveDenoiser,
+)
 from tensorrt_llm._torch.visual_gen.pipeline_loader import PipelineLoader
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PIPELINE_REGISTRY, AutoPipeline
+from tensorrt_llm._torch.visual_gen.session_protocol import SessionOpened
+from tensorrt_llm._torch.visual_gen.slot_pool import StreamBuffer
 from tensorrt_llm.visual_gen.args import VisualGenArgs
 from tensorrt_llm.visual_gen.params import MediaRef, VisualGenParams
 
@@ -51,6 +62,21 @@ def test_native_checkpoint_routing(tmp_path, local_vae, enable):
     assert args.torch_compile_config.model_fields_set == original_fields
     assert AutoPipeline.resolve_class(config, str(tmp_path)) is LongLive2Pipeline
     assert CHECKPOINT_FILE in PIPELINE_REGISTRY[PIPELINE_NAME].download_patterns
+
+
+def test_safetensors_metadata_takes_precedence_over_longlive(tmp_path):
+    with ZipFile(tmp_path / CHECKPOINT_FILE, mode="w") as archive:
+        archive.writestr("longlive2_merged_generator/data.pkl", b"")
+    metadata = {"transformer": {"num_layers": 4}, "vae": {}}
+    save_file(
+        {"weight": torch.zeros(1)},
+        tmp_path / "ltx-2.safetensors",
+        metadata={"config": json.dumps(metadata)},
+    )
+    assert AutoPipeline._detect_from_checkpoint(str(tmp_path)) == "LTX2Pipeline"
+    config = DiffusionPipelineConfig.from_pretrained(str(tmp_path))
+    assert config.primary_pretrained_config.num_layers == 4
+    assert config.extra_attrs["monolithic_safetensors_config"] == metadata
 
 
 @pytest.mark.parametrize("revision", [None, "explicit-revision"])
@@ -94,7 +120,21 @@ def test_checkpoint_load_is_strict(tmp_path, native_checkpoint):
         f"model.{key}": value for key, value in model.state_dict().items()
     }
     torch.save(native_checkpoint, tmp_path / CHECKPOINT_FILE)
-    model.load_state_dict(load_denoiser_weights(str(tmp_path)), strict=True)
+    weights = load_denoiser_weights(str(tmp_path))
+    pipeline = object.__new__(LongLive2Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.pipeline_config = SimpleNamespace(torch_dtype=torch.bfloat16)
+    pipeline.transformer = model
+    pipeline.load_weights(weights)
+    for name, param in model.state_dict().items():
+        torch.testing.assert_close(param, weights[name].to(torch.bfloat16))
+
+    missing = weights.copy()
+    missing.pop("patch_embedding.weight")
+    with pytest.raises(RuntimeError, match="Missing key"):
+        pipeline.load_weights(missing)
+    with pytest.raises(RuntimeError, match="Unexpected key"):
+        pipeline.load_weights({**weights, "unexpected": torch.zeros(1)})
 
 
 @pytest.mark.parametrize(
@@ -120,6 +160,7 @@ def test_checkpoint_rejects_invalid_fields(tmp_path, native_checkpoint, field, v
     [
         (["A robot"], {"num_frames": 510}, "supports at most"),
         (["A robot"], {"height": 736}, "pixels per frame"),
+        (["A robot"], {"width": 257}, "must be multiples"),
         ([], {}, "one non-empty prompt"),
         (["First", "Second"], {}, "one non-empty prompt"),
         ([" "], {}, "one non-empty prompt"),
@@ -139,8 +180,15 @@ def test_checkpoint_rejects_invalid_fields(tmp_path, native_checkpoint, field, v
 def test_request_rejects_unsupported_inputs(prompts, overrides, message):
     pipeline = object.__new__(LongLive2Pipeline)
     params = VisualGenParams(**{**pipeline.default_generation_params, **overrides})
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(ValueError, match=message) as error:
         pipeline.prepare_request(DiffusionRequest(0, prompts, params))
+    reply = SessionOpened(
+        session_id=0,
+        error=str(error.value),
+        error_type=pipeline.classify_request_failure(error.value),
+    )
+    assert type(reply.exception()) is ValueError
+    assert pipeline.classify_request_failure(ValueError("Internal failure")) is None
 
 
 @pytest.mark.parametrize(
@@ -184,6 +232,78 @@ def test_chunk_cache_preserves_first_block_and_commits_clean_history():
             committed.append(caches[0].history[-1])
     assert [id(kv) for kv in caches[0].history] == [id(committed[i]) for i in (0, 3, 4)]
     assert not model.new_cache(prompt)[0].history
+
+
+def test_attention_consumes_the_sink_and_latest_blocks_after_eviction():
+    blocks = [
+        (torch.full((1, 1, 1, 2), index), torch.full((1, 1, 1, 2), -index)) for index in range(5)
+    ]
+    cache = LayerCache(text=blocks[0])
+    for block in blocks[:4]:
+        cache.commit(block)
+    keys, values = cache.with_current(blocks[4])
+    assert keys[0, :, 0, 0].tolist() == [0, 2, 3, 4]
+    assert values[0, :, 0, 0].tolist() == [0, -2, -3, -4]
+
+
+def test_scheduler_matches_upstream_bf16_samples():
+    scheduler = LongLiveScheduler()
+    sample = torch.tensor([[1.375, -0.625, 0.25, -1.125]], dtype=torch.bfloat16)
+    flows = [
+        [0.625, -0.375, 0.375, -0.625],
+        [1.0, -0.5, 0.25, -0.875],
+        [0.375, 0.25, -0.125, 0.625],
+        [-0.125, 0.5, -1.0, 0.875],
+    ]
+    # CPU outputs from FlowUniPCMultistepScheduler at NVlabs/LongLive commit 9fe46db.
+    expected = [
+        [1.3359375, -0.6015625, 0.2265625, -1.0859375],
+        [1.2265625, -0.546875, 0.205078125, -0.98828125],
+        [1.234375, -0.70703125, 0.28515625, -1.3359375],
+        [1.3125, -1.015625, 0.91015625, -1.8828125],
+    ]
+    for flow, target in zip(flows, expected, strict=True):
+        sample = scheduler.step(torch.tensor([flow], dtype=sample.dtype), sample)
+        torch.testing.assert_close(
+            sample, torch.tensor([target], dtype=torch.bfloat16), rtol=0, atol=0
+        )
+
+
+@pytest.mark.parametrize("frame_counts", [(29, 1), (29, 32, 1)])
+def test_advance_trims_the_final_chunk(monkeypatch, frame_counts):
+    pipeline = object.__new__(LongLive2Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline._device = torch.device("cpu")
+    pipeline.vae = SimpleNamespace(dtype=torch.float32)
+    pipeline._latent_inv_std = torch.ones(1)
+    pipeline._latent_mean = torch.zeros(1)
+    pipeline._profile_denoise_steps = enumerate
+    pipeline.transformer = Mock(
+        side_effect=lambda latent, *_args, **_kwargs: torch.zeros_like(latent)
+    )
+
+    def decode(vae, latent, history, first):
+        return torch.zeros(1, 3, 29 if first else 32, 1, 1)
+
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.visual_gen.modeling_v2.models.longlive.bf16.pipeline._decode_chunk",
+        decode,
+    )
+    monkeypatch.setattr(torch.cuda, "Event", Mock())
+    state = _GenerationState(
+        noise=torch.zeros(1, 1, len(frame_counts) * LATENT_CHUNK_FRAMES, 1, 1),
+        caches=[],
+        decode_history=[],
+        requested_frames=sum(frame_counts),
+    )
+    buffer = object.__new__(StreamBuffer)
+    buffer.storage = torch.empty(32 * 3, dtype=torch.uint8)
+    for index, frames in enumerate(frame_counts):
+        slot = {"video": buffer}
+        advance = pipeline.advance(state, {}, slot)
+        assert advance.written["video"].shape[1] == frames
+        assert state.frames_sent == sum(frame_counts[: index + 1])
+        assert advance.done is (index == len(frame_counts) - 1)
 
 
 def test_reference_timesteps_reset_for_each_chunk():
