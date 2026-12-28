@@ -234,6 +234,12 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
     NVFP4_MODEL_PATH = f"{llm_models_root()}/DeepSeek-V3-Lite/nvfp4_moe_only"
     NVFP4_MTP_MODEL_PATH = f"{llm_models_root()}/DeepSeek-V3-Lite/nvfp4_moe_only_mtp"
 
+    @staticmethod
+    def _assert_mtp_drafting(llm: LLM, label: str) -> float:
+        acceptance_length = compute_acceptance_length(llm)
+        print(f"[AL] {label} acceptance_length = {acceptance_length:.3f}")
+        return acceptance_length
+
     @skip_pre_blackwell
     @pytest.mark.skip_less_device_memory(60000)
     def test_prims_ts_bfloat16(self, mocker):
@@ -1058,16 +1064,22 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
         if fp8kv:
             kv_cache_config.dtype = "fp8"
 
+        stats_kwargs = (dict(max_stats_len=-1, enable_iter_perf_stats=True)
+                        if mtp_nextn > 0 else {})
         with LLM(self.NVFP4_MTP_MODEL_PATH,
                  kv_cache_config=kv_cache_config,
                  **pytorch_config,
                  enable_attention_dp=attention_dp,
                  autotuner_nvmmh_config=AutoTunerNvMMHConfig(),
-                 speculative_config=mtp_config) as llm:
+                 speculative_config=mtp_config,
+                 **stats_kwargs) as llm:
             assert llm.args.quant_config.quant_algo == QuantAlgo.NVFP4
 
             task = GSM8K(self.MODEL_NAME)
             task.evaluate(llm)
+            if mtp_nextn > 0:
+                self._assert_mtp_drafting(
+                    llm, f"test_nvfp4[{moe_tactic}] mtp_nextn={mtp_nextn}")
 
     @skip_pre_blackwell
     @parametrize_with_ids("torch_compile", [False, True])
@@ -1303,6 +1315,8 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
         if fp8kv:
             kv_cache_config.dtype = "fp8"
 
+        stats_kwargs = (dict(max_stats_len=-1, enable_iter_perf_stats=True)
+                        if mtp_nextn > 0 else {})
         with LLM(
                 self.NVFP4_MTP_MODEL_PATH,
                 tensor_parallel_size=tp_size,
@@ -1313,11 +1327,16 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
                 enable_attention_dp=attention_dp,
                 autotuner_nvmmh_config=AutoTunerNvMMHConfig(),
                 speculative_config=mtp_config,
+                **stats_kwargs,
         ) as llm:
             assert llm.args.quant_config.quant_algo == QuantAlgo.NVFP4
 
             task = GSM8K(self.MODEL_NAME)
             task.evaluate(llm)
+            if mtp_nextn > 0:
+                self._assert_mtp_drafting(
+                    llm,
+                    f"test_nvfp4_4gpus[{moe_tactic}] mtp_nextn={mtp_nextn}")
 
     @pytest.mark.skipif(get_sm_version() != 107,
                         reason="fine-grained sync requires SM107")
@@ -1346,17 +1365,24 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
         if fp8kv:
             kv_cache_config.dtype = "fp8"
 
+        stats_kwargs = (dict(max_stats_len=-1, enable_iter_perf_stats=True)
+                        if mtp_nextn > 0 else {})
         with LLM(self.NVFP4_MTP_MODEL_PATH,
                  kv_cache_config=kv_cache_config,
                  **pytorch_config,
                  enable_attention_dp=attention_dp,
                  enable_autotuner=enable_autotuner,
                  use_fine_grained_sync=True,
-                 speculative_config=mtp_config) as llm:
+                 speculative_config=mtp_config,
+                 **stats_kwargs) as llm:
             assert llm.args.quant_config.quant_algo == QuantAlgo.NVFP4
 
             task = GSM8K(self.MODEL_NAME)
             task.evaluate(llm)
+            if mtp_nextn > 0:
+                self._assert_mtp_drafting(
+                    llm, f"test_nvfp4_fine_grained_sync[{moe_tactic}] "
+                    f"mtp_nextn={mtp_nextn}")
 
     # NOTE: the quant_dtype=nvfp4 + fp8kv=True ids never run. nvfp4 needs SM >= 100
     # (skip_pre_blackwell) and fp8kv=True needs SM == 90 (skip_no_hopper), so no GPU
@@ -1599,6 +1625,8 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
         mtp_config = None
         if mtp_nextn > 0:
             mtp_config = MTPDecodingConfig(max_draft_len=mtp_nextn)
+        stats_kwargs = (dict(max_stats_len=-1, enable_iter_perf_stats=True)
+                        if mtp_nextn > 0 else {})
         llm = LLM(self.MODEL_PATH,
                   guided_decoding_backend=backend,
                   kv_cache_config=kv_cache_config,
@@ -1606,10 +1634,15 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
                   enable_chunked_prefill=True,
                   max_num_tokens=256,
                   speculative_config=mtp_config,
+                  **stats_kwargs,
                   **llm_kwargs)
         with llm:
             task = JsonModeEval(self.MODEL_NAME)
             task.evaluate(llm)
+            if mtp_nextn > 0:
+                self._assert_mtp_drafting(
+                    llm,
+                    f"test_guided_decoding[{backend}] mtp_nextn={mtp_nextn}")
 
     @parametrize_with_ids("mtp_nextn",
                           [0, pytest.param(2, marks=skip_pre_hopper)])
@@ -1630,25 +1663,12 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
                           [0, pytest.param(2, marks=skip_pre_hopper)])
     @pytest.mark.parametrize("backend", ["xgrammar", "llguidance"])
     def test_guided_decoding_4gpus(self, backend: str, mtp_nextn: int, mocker):
-        mocker.patch.dict(os.environ, {"TRTLLM_XGUIDANCE_LENIENT": "1"})
-        kv_cache_config = KvCacheConfig(free_gpu_memory_fraction=0.75)
-        cuda_graph_config = CudaGraphConfig(enable_padding=True)
-        mtp_config = None
-        if mtp_nextn > 0:
-            mtp_config = MTPDecodingConfig(max_draft_len=mtp_nextn)
-        llm = LLM(self.MODEL_PATH,
-                  tensor_parallel_size=4,
-                  moe_expert_parallel_size=4,
-                  enable_attention_dp=True,
-                  guided_decoding_backend=backend,
-                  kv_cache_config=kv_cache_config,
-                  cuda_graph_config=cuda_graph_config,
-                  enable_chunked_prefill=True,
-                  max_num_tokens=256,
-                  speculative_config=mtp_config)
-        with llm:
-            task = JsonModeEval(self.MODEL_NAME)
-            task.evaluate(llm)
+        self._evaluate_guided_decoding(backend,
+                                       mtp_nextn,
+                                       mocker,
+                                       tensor_parallel_size=4,
+                                       moe_expert_parallel_size=4,
+                                       enable_attention_dp=True)
 
     @skip_pre_hopper
     @pytest.mark.prefetch_model_dir(FP8_MODEL_PATH)
