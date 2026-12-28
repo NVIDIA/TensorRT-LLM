@@ -52,6 +52,8 @@ See kernel.py for how.
 * ``res_gpu``: the residual is read with GPU-scope loads (it comes from a kernel of this GPU).
 * ``min_blocks``: the launch bound (CTAs an SM must hold by registers). 4 keeps a thread at 32 registers
   where an SM has 64K, so the tail's CTAs fit beside the routed kernel's (48K registers a CTA).
+* ``mc_out``: store through ``xch_mcast`` with ``multimem.st`` (default True). Pass False when
+  ``xch_mcast`` is a unicast buffer, such as on one GPU.
 """
 
 import threading
@@ -177,6 +179,7 @@ def _kernel(
     res_skip: bool = False,
     compact_smem: bool = False,
     cols: int = COLS,
+    mc_out: bool = True,
 ):
     key = (
         _device_index(device),
@@ -193,6 +196,7 @@ def _kernel(
         res_skip,
         compact_smem,
         cols,
+        mc_out,
     )
     kern = _kernels.get(key)
     if kern is None:
@@ -213,6 +217,7 @@ def _kernel(
                     res_skip=res_skip,
                     compact_smem=compact_smem,
                     cols=cols,
+                    mc_out=mc_out,
                 )
                 kern = (k, cute.compile(k, *args))
                 _kernels[key] = kern
@@ -248,6 +253,7 @@ def moe_tail(
     res_skip: bool = False,
     compact_smem: bool = False,
     cols: int = COLS,
+    mc_out: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """See the module docstring. ``stamps`` (profiling): int64 [grid, N_STAMPS], filled by a separately compiled
     variant."""
@@ -278,6 +284,9 @@ def moe_tail(
     set_bytes = RMAX * SLOTS * hidden * 2
     mc = xch_mcast.data_ptr() if isinstance(xch_mcast, torch.Tensor) else int(xch_mcast)
     assert mc % 32 == 0
+    assert not (mc_out and mc == xch.data_ptr()), (
+        "mc_out=True requires a multicast mapping distinct from xch; pass mc_out=False for single-GPU local buffers"
+    )
     if norm_out is None:
         norm_out = torch.empty_like(residual)
     if residual_out is None:
@@ -326,6 +335,7 @@ def moe_tail(
         res_skip,
         compact_smem,
         cols,
+        mc_out,
     )
     compiled(*args)
     return norm_out, residual_out
@@ -346,6 +356,7 @@ def prepare(
     res_skip: bool = False,
     compact_smem: bool = False,
     cols: int = COLS,
+    mc_out: bool = True,
 ) -> None:
     """Compile the variants for these row counts (outside graph capture). Nothing is launched."""
     device = torch.device(device)
@@ -387,4 +398,5 @@ def prepare(
             res_skip,
             compact_smem,
             cols,
+            mc_out,
         )

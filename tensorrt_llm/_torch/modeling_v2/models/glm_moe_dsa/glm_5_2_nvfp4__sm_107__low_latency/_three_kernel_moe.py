@@ -80,7 +80,7 @@ class ThreeKernelMoe:
         self._layers = {}
         rows = list(range(1, ROWS + 1))
         head_mod.prepare(device, rows)
-        tail_mod.prepare(device, rows, cols=TAIL_COLS)
+        tail_mod.prepare(device, rows, cols=TAIL_COLS, mc_out=True)
         # For >4 rows on high-SM devices, leave room beside K2 for all tail CTAs
         # (e.g. sm_107 with 212 SMs: 180 K2 CTAs + 32 tail CTAs == 212 SMs).
         self._k2_grid_hi = 0
@@ -171,6 +171,7 @@ class ThreeKernelMoe:
             tag,
             h_words=self._head.h_writers(rows),
             cols=TAIL_COLS,
+            mc_out=True,
         )
 
 

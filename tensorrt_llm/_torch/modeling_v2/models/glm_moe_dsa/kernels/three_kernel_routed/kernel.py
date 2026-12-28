@@ -1562,6 +1562,7 @@ class SmallMoeNvfp4Kernel:
             for y_z in cutlass.range_constexpr((4 * NW + 31) // 32):
                 if lane + 32 * y_z < 4 * NW:
                     s_map[lane + 32 * y_z] = Int64(0)
+            cute.arch.sync_warp()
             if cutlass.const_expr(self.ids_mode == IDS_WAIT):
                 cute.arch.griddepcontrol_wait()
             if cutlass.const_expr(self.ids_mode == IDS_FLAG):
@@ -1571,6 +1572,7 @@ class SmallMoeNvfp4Kernel:
                     if cutlass.const_expr(self.gap_ids):
                         poll_gap(Int32(1))
                     y_fv = ptx.ld_relaxed_gpu_u32(idsf_addr)
+                ptx.fence_acq_rel_gpu()
             if cutlass.const_expr(self.prof and self.ids_mode != IDS_PACK):
                 if lane == 0:
                     prof_t[bidx, 19] = ptx.globaltimer()
@@ -1635,6 +1637,7 @@ class SmallMoeNvfp4Kernel:
                 # A byte per local expert (plain stores: equal ids store the same byte) ...
                 if (lane + 32 * it < n_ids) & (y_e >= 0) & (y_e < self.EL):
                     s_mapb[y_e] = Int32(1).to(cutlass.Uint8)
+            cute.arch.sync_warp()
             # ... gathered into a bitmap, lane w holding word w (8 bytes -> 8 bits by a
             # multiplication) ...
             b_word = Int32(0)
@@ -1698,6 +1701,7 @@ class SmallMoeNvfp4Kernel:
                 # (x_early: the stagers leave their rounds on the exchange rows)
                 if lane == 0:
                     s_xcd[self.KT] = Int32(1)
+            cute.arch.sync_warp()
             if lane == 0:
                 cute.arch.mbarrier_arrive(ids_bar)
         if cutlass.const_expr(self.x_early):
@@ -1761,6 +1765,7 @@ class SmallMoeNvfp4Kernel:
                                     s_xcs[(xe_kt * N + xe_n) * 16 + xe_gl] = (
                                         Int32((xe_pw[2 * xe_k] >> Int64(32)) & Int64(0xFF)) & xe_m
                                     ).to(cutlass.Uint8)
+                            cute.arch.sync_warp()
                             if (xe_miss == 0) & (lane == 0):
                                 s_xcd[xe_kt] = Int32(1)
                                 cute.arch.mbarrier_arrive(xc_bar + xe_kt)
@@ -1961,12 +1966,14 @@ class SmallMoeNvfp4Kernel:
                     y_xo = cute.arch.vote_ballot_sync(ptx.ld_relaxed_gpu_u32(y_xa) != x_tag)
                     if cutlass.const_expr(self.gap_gate):
                         poll_gap(y_xo)
+                ptx.fence_acq_rel_gpu()
             if cutlass.const_expr(self.x_mode == X_FLAG and not self.x_words and not self.x_pieces):
                 y_xv = ptx.ld_relaxed_gpu_u32(xf_addr)
                 while y_xv != x_tag:
                     if cutlass.const_expr(self.gap_gate):
                         poll_gap(Int32(1))
                     y_xv = ptx.ld_relaxed_gpu_u32(xf_addr)
+                ptx.fence_acq_rel_gpu()
             if cutlass.const_expr(self.x_hint):
                 # ``x_pieces``: the ids have opened the gate. A hint for the stagers, which check
                 # every word they take: lane l polls the second word of a group of rank l % R's
@@ -2021,6 +2028,7 @@ class SmallMoeNvfp4Kernel:
                         y_pok = _sel(cute.arch.vote_all_sync((y_pb == 0) | (y_use == 0)), 1, 0)
                         if cutlass.const_expr(self.gap_x):
                             poll_gap(y_pok ^ 1)
+            cute.arch.sync_warp()
             if lane == 0:
                 cute.arch.mbarrier_arrive(x_bar)
             if cutlass.const_expr(self.prof):
@@ -2067,6 +2075,7 @@ class SmallMoeNvfp4Kernel:
                 for it in cutlass.range_constexpr(self.NSF):
                     if lane + 32 * it < TE * WPT:
                         s_xsf[lane + 32 * it] = _sel(lane + 32 * it < T * WPT, y_sf[it], 0)
+                cute.arch.sync_warp()
                 if lane == 0:
                     cute.arch.mbarrier_arrive(xsf_bar)
             if cutlass.const_expr(self.pdl and self.x_mode == X_FLAG):
@@ -2287,6 +2296,7 @@ class SmallMoeNvfp4Kernel:
                                 s_xcs[(c_kt * N + c_n) * 16 + c_gl] = (
                                     Int32((c_pw[2 * c_k] >> Int64(32)) & Int64(0xFF)) & c_m
                                 ).to(cutlass.Uint8)
+                        cute.arch.sync_warp()
                         if lane == 0:
                             cute.arch.mbarrier_arrive(xc_bar + c_kt)
             kt_u = Int32(0)
@@ -2379,6 +2389,7 @@ class SmallMoeNvfp4Kernel:
                                 if (lane == 0) & (j == 0):
                                     prof_t[bidx, 33] = ptx.globaltimer()
                             cute.arch.fence_proxy("async.shared", space="cta")
+                            cute.arch.sync_warp()
                             if cutlass.const_expr(self.prof):
                                 if (lane == 0) & (j == 0):
                                     prof_t[bidx, 34] = ptx.globaltimer()
@@ -2436,6 +2447,7 @@ class SmallMoeNvfp4Kernel:
                                                     )
                                                     & c_m
                                                 ).to(cutlass.Uint8)
+                                        cute.arch.sync_warp()
                                         if lane == 0:
                                             cute.arch.mbarrier_arrive(xc_bar + c_kt)
                         if cutlass.const_expr(self.x_pieces and not self.x_cache):
@@ -2489,6 +2501,7 @@ class SmallMoeNvfp4Kernel:
                                         Int32((x_pw[2 * x_k] >> Int64(32)) & Int64(0xFF)) & x_m
                                     ).to(cutlass.Uint8)
                             cute.arch.fence_proxy("async.shared", space="cta")
+                            cute.arch.sync_warp()
                             if cutlass.const_expr(self.prof):
                                 # (slot 34: the first FC1 unit's tokens are staged)
                                 if (lane == 0) & (j == 0):
@@ -2526,6 +2539,7 @@ class SmallMoeNvfp4Kernel:
                                             a_tk * WPT + kt_u * CPK + a_i % CPK
                                         ]
                                 cute.arch.fence_proxy("async.shared", space="cta")
+                                cute.arch.sync_warp()
                                 if lane == 0:
                                     cute.arch.mbarrier_arrive(fb)
                         if cutlass.const_expr(not self.act_sf and not self.x_pieces):
@@ -2615,6 +2629,7 @@ class SmallMoeNvfp4Kernel:
                                         (a_pw[2 * a_k] >> Int64(32)) & Int64(0xFF)
                                     ).to(cutlass.Uint8)
                             cute.arch.fence_proxy("async.shared", space="cta")
+                            cute.arch.sync_warp()
                             if lane == 0:
                                 cute.arch.mbarrier_arrive(fb)
                         else:
@@ -2873,6 +2888,7 @@ class SmallMoeNvfp4Kernel:
                 for b_c in cutlass.range(0, nact * TE, 256):
                     for it in cutlass.range_constexpr(8):
                         s_wtab[b_c + lane + 32 * it] = Float32(0.0)
+                cute.arch.sync_warp()
                 b_pk = cute.make_rmem_tensor((NI,), Int32)
                 if cutlass.const_expr(self.ids_mode == IDS_PACK):
                     for it in cutlass.range_constexpr(NI):
@@ -2954,6 +2970,7 @@ class SmallMoeNvfp4Kernel:
                         if lane == 0:
                             s_wref[n] = b_m
                             s_fac[n] = out_scale * b_m
+                    cute.arch.sync_warp()
                     for it in cutlass.range_constexpr(NI):
                         b_tk = cutlass.min((lane + 32 * it) // TOPK, TE - 1)
                         b_rf = s_wref[b_tk]
@@ -3083,6 +3100,7 @@ class SmallMoeNvfp4Kernel:
                         )
                         cute.arch.fence_view_async_tmem_load()
                         if cutlass.const_expr(ps == self.NPASS - 1):
+                            cute.arch.sync_warp()
                             if lane == 0:
                                 cute.arch.mbarrier_arrive(ae_bar + (mm * 2 + (t & 1)))
                         has = (t < nf1) | (n1 + (mm + NM - n1 % NM) % NM < n_tot)
@@ -3132,6 +3150,7 @@ class SmallMoeNvfp4Kernel:
                             for n in cutlass.range_constexpr(TW):
                                 s_xbuf[x_ti * TW + n] = ptx.f32_as_i32(r_sum[n])
                             cute.arch.fence_view_async_shared()
+                            cute.arch.sync_warp()
                             if lane == 0:
                                 cute.arch.mbarrier_arrive_and_expect_tx(xf_bar, XB, peer)
                                 ptx.cp_bulk_to_peer(
@@ -3196,6 +3215,7 @@ class SmallMoeNvfp4Kernel:
                             for n in cutlass.range_constexpr(TW):
                                 r_sum[n] = r_sum[n] + ptx.i32_as_f32(s_xbuf[x_ti * TW + n])
                             if cutlass.const_expr(ps == self.NPASS - 1):
+                                cute.arch.sync_warp()
                                 if lane == 0:
                                     cute.arch.mbarrier_arrive(xe_bar, peer)
                                 n_recv = n_recv + 1

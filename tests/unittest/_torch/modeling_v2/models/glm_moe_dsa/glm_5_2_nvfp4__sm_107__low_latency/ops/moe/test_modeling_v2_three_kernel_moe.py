@@ -193,10 +193,34 @@ def test_moe_tail_matches_reference_and_cols192_matches_cols64():
             xch[0, :, 8 + rank, :].view(torch.int32).fill_(_EMPTY_I32)
 
         norm64, res64 = tail.moe_tail(
-            h, h_ready64, down, xch64, xch64, 0, residual, gamma, _EPS, rank, tag64, cols=64
+            h,
+            h_ready64,
+            down,
+            xch64,
+            xch64,
+            0,
+            residual,
+            gamma,
+            _EPS,
+            rank,
+            tag64,
+            cols=64,
+            mc_out=False,
         )
         norm192, res192 = tail.moe_tail(
-            h, h_ready192, down, xch192, xch192, 0, residual, gamma, _EPS, rank, tag192, cols=192
+            h,
+            h_ready192,
+            down,
+            xch192,
+            xch192,
+            0,
+            residual,
+            gamma,
+            _EPS,
+            rank,
+            tag192,
+            cols=192,
+            mc_out=False,
         )
         torch.cuda.synchronize(device)
 
@@ -206,6 +230,25 @@ def test_moe_tail_matches_reference_and_cols192_matches_cols64():
         ref_norm, ref_res = _tail_reference(h, down, slots, residual, gamma, _EPS, rank)
         torch.testing.assert_close(res192.float(), ref_res.float(), atol=2e-2, rtol=2e-2)
         torch.testing.assert_close(norm192.float(), ref_norm.float(), atol=2e-2, rtol=2e-2)
+
+    # Verify the production multimem.st variant compiles and rejects aliasing local xch.
+    tail.prepare(device, (4,), cols=192, mc_out=True)
+    with pytest.raises(AssertionError, match="mc_out=True"):
+        tail.moe_tail(
+            h,
+            h_ready192,
+            down,
+            xch192,
+            xch192,
+            0,
+            residual,
+            gamma,
+            _EPS,
+            rank,
+            tag192,
+            cols=192,
+            mc_out=True,
+        )
 
 
 def test_three_kernel_chain_replays_in_cuda_graph():
@@ -318,6 +361,7 @@ def test_three_kernel_chain_replays_in_cuda_graph():
             residual_out=res_out,
             h_words=head.h_writers(rows),
             cols=TAIL_COLS,
+            mc_out=False,
         )
 
     # Capture two consecutive layers with distinct tags (matching multi-layer decode where
