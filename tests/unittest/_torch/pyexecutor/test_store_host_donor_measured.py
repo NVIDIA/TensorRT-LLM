@@ -307,16 +307,23 @@ def test_an_unusable_registry_refuses_startup(tmp_path, logs):
         donor.start_startup()
 
 
-def test_a_rank_without_a_share_checks_the_registry_and_each_account_has_its_own(tmp_path, logs):
+def test_a_rank_without_a_share_checks_the_registry_and_each_account_has_its_own(
+    tmp_path, logs, monkeypatch
+):
     # Ranks 0 and 2 own the two NUMA shares; rank 1 can still adopt its
-    # connector's EGM segment, so it checks the registry too.
+    # connector's EGM segment, so it must be able to write the registry too.
     clock = FakeClock()
     node = FakeNode(tmp_path / "node", usage=600 * GIB)
-    (tmp_path / "registry.json").write_text("{not json")
     donor = donor_on(node, tmp_path, clock, rank=1, start=False)
     assert donor.shares == []
-    with pytest.raises(RuntimeError, match="cannot use the node registry"):
-        donor.start_startup()
+
+    def read_only(registry, units):
+        raise PermissionError("read-only registry")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shd.NodeRegistry, "_write", read_only)
+        with pytest.raises(RuntimeError, match="cannot use the node registry"):
+            donor.start_startup()
     # The lock directory is shared with other accounts: one registry per account.
     default = dataclasses.replace(donor._probes, registry_path="")
     other = shd.StoreHostDonor(
