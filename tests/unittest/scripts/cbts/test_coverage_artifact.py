@@ -387,6 +387,44 @@ def test_build_commit_returns_none_when_build_info_is_absent(
     assert len(helper_stub.calls) == 1
 
 
+@pytest.mark.parametrize("branch_line", ("branch=release/x\n", ""))
+def test_build_commit_rejects_non_main_or_unknown_branch(branch_line: str) -> None:
+    data = f"commit={_COMMIT}\n{branch_line}".encode()
+    with mock.patch.object(artifact, "_fetch_build_artifact", return_value=data):
+        assert artifact.build_commit(_BUILD) is None
+
+
+def test_probe_skips_release_build_before_measuring_topology() -> None:
+    release_info = f"commit={'c' * 40}\nbranch=release/x\n".encode()
+    with (
+        mock.patch.object(artifact, "latest_build_number", return_value=_BUILD),
+        mock.patch.object(artifact, "_coverage_archive_urls", return_value=["archive"]),
+        mock.patch.object(
+            artifact, "_fetch_build_artifact", side_effect=[release_info, _BUILD_INFO.encode()]
+        ),
+        mock.patch.object(artifact, "drift", return_value=(0, "identical")) as drift,
+        mock.patch.object(artifact, "compare_distance", return_value=0),
+    ):
+        selected = artifact.select_tarball("pr-base", max_probe=2)
+
+    assert selected is not None
+    assert selected["build"] == _BUILD - 1
+    assert selected["commit"] == _COMMIT
+    drift.assert_called_once_with(_COMMIT, "pr-base")
+
+
+def test_pinned_release_build_declines_before_measuring_topology() -> None:
+    data = f"commit={_COMMIT}\nbranch=release/x\n".encode()
+    with (
+        mock.patch.object(artifact, "_coverage_archive_urls", return_value=["archive"]),
+        mock.patch.object(artifact, "_fetch_build_artifact", return_value=data),
+        mock.patch.object(artifact, "drift") as drift,
+    ):
+        assert artifact.select_build(_BUILD, "pr-base", expected_commit=_COMMIT) is None
+
+    drift.assert_not_called()
+
+
 def test_build_commit_returns_none_when_the_transfer_fails(
     helper_stub: _HelperStub, capfd: pytest.CaptureFixture[str]
 ) -> None:

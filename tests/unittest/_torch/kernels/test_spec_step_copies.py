@@ -74,7 +74,8 @@ pytestmark = pytest.mark.skipif(
     reason="the slot scatter runs on SM 100 / SM 103 / SM 107 with the CuTe DSL",
 )
 needs_gather = pytest.mark.skipif(
-    not _supported(), reason="the step-input gather runs on SM 100 / SM 103 with the CuTe DSL"
+    not _supported(),
+    reason="the step-input gather runs on SM 100 / SM 103 / SM 107 with the CuTe DSL",
 )
 
 

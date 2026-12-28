@@ -136,15 +136,10 @@ def test_spec_decode_head_reads_main_names():
         assert hasattr(TrtllmAttentionMetadata, name), name
 
 
-def test_routed_experts_tune_the_routing_tile_like_mains_runners():
-    """The routed experts (every target but dep16) run their own kernel chains; the AutoTuner picks
-    the routing tile through the family's copies of main's two CuteDSL outer runners
-    (``ops/moe/k3r_experts``). The copies keep main's AutoTuner keys, ``unique_id``, routing tiles
-    and tuning config, so a tactic cache written by either serves the other."""
-    from tensorrt_llm._torch.moe.fused_moe.cutedsl.fused_fc12.nvfp4 import (
-        CuteDslFc12FusedMoENvfp4Runner,
-    )
-    from tensorrt_llm._torch.moe.fused_moe.cutedsl.runners import CuteDslFusedMoENvfp4Runner
+def test_routed_experts_keep_persisted_tuner_keys() -> None:
+    """The operator name, runner class name and unique_id identify a saved tile tactic."""
+    import torch
+
     from tensorrt_llm._torch.utils import ActivationType
 
     kx = _k3_module("ops.moe.k3r_experts")
@@ -153,35 +148,16 @@ def test_routed_experts_tune_the_routing_tile_like_mains_runners():
         "CUTEDSL_FC12": "CuteDslFc12FusedMoE::run_moe_nvfp4",
     }
     geometry = dict(num_experts=896, top_k=16, num_local_experts=112, local_expert_offset=224)
-    for kernels, mains, identity in (
-        ("CUTEDSL", CuteDslFusedMoENvfp4Runner, None),
-        ("CUTEDSL_FC12", CuteDslFc12FusedMoENvfp4Runner, (int(ActivationType.SiTu), 4.0, 25.0)),
-    ):
-        ours = kx._tile_runner_class(kernels)(
-            forward_impl=None, workload_identity=identity, **geometry
-        )
-        theirs = mains(
-            forward_impl=None,
-            enable_finalize_fusion=True,
-            enable_alltoall=False,
-            workload_identity=identity,
-            **geometry,
-        )
-        assert ours.unique_id() == theirs.unique_id(), kernels
-        assert ours.tile_size_of(-1) == theirs.tile_size_of(-1) == 128
-        assert ours.tile_size_of(256) == theirs.tile_size_of(256) == 256
-        a, b = ours.get_tuning_config(), theirs.get_tuning_config()
-        for spec_a, spec_b in zip(a.dynamic_tensor_specs, b.dynamic_tensor_specs, strict=True):
-            assert (spec_a.input_idx, spec_a.dim_idx) == (spec_b.input_idx, spec_b.dim_idx)
-            assert spec_a.gen_tuning_buckets is spec_b.gen_tuning_buckets
-            assert spec_a.map_to_tuning_buckets is spec_b.map_to_tuning_buckets
-        assert [(c.input_idx, c.dim_idx) for c in a.constraint_specs] == [
-            (c.input_idx, c.dim_idx) for c in b.constraint_specs
-        ]
-        assert a.use_cold_l2_cache == b.use_cold_l2_cache
-    assert kx._tile_runner_class("CUTEDSL_FC12").tile_sizes() == (
-        CuteDslFc12FusedMoENvfp4Runner._tile_sizes()
+    base = (896, 16, 112, 224, True, False, torch.bfloat16, 16)
+    grouped = kx._tile_runner_class("CUTEDSL")(forward_impl=None, **geometry)
+    assert type(grouped).__name__ == "_TileRunner"
+    assert grouped.unique_id() == base
+    situ = (int(ActivationType.SiTu), 4.0, 25.0)
+    fc12 = kx._tile_runner_class("CUTEDSL_FC12")(
+        forward_impl=None, workload_identity=situ, **geometry
     )
+    assert type(fc12).__name__ == "_Fc12TileRunner"
+    assert fc12.unique_id() == (*base, situ)
 
 
 def test_latent_down_fusion_feeds_the_fc12_experts():

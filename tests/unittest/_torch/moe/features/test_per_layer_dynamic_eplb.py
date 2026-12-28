@@ -4,7 +4,7 @@
 import dataclasses
 from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -562,16 +562,21 @@ def test_per_layer_dynamic_manager_shares_the_base_lifecycle_only():
     assert layer.produces_replica_plan
 
 
-def test_factory_selects_per_layer_dynamic_manager():
+@pytest.mark.parametrize(
+    "architecture",
+    ["DeepseekV4ForCausalLM", "KimiK31ForConditionalGeneration"],
+)
+def test_factory_selects_per_layer_dynamic_manager(architecture):
     mapping = SimpleNamespace(
         moe_ep_rank=0,
         moe_ep_size=4,
+        moe_tp_size=1,
         moe_cluster_size=1,
     )
     config = _Config()
     model_config = SimpleNamespace(
         mapping=mapping,
-        pretrained_config=SimpleNamespace(architectures=["DeepseekV4ForCausalLM"]),
+        pretrained_config=SimpleNamespace(architectures=[architecture]),
         moe_load_balancer=config,
     )
 
@@ -582,19 +587,21 @@ def test_factory_selects_per_layer_dynamic_manager():
 
 
 @pytest.mark.parametrize(
-    "architecture, ep_size, cluster_size, message",
+    "architecture, ep_size, cluster_size, moe_tp_size, message",
     [
-        ("UnsupportedForCausalLM", 4, 1, "does not support model architecture"),
-        ("DeepseekV4ForCausalLM", 1, 1, "requires expert parallelism"),
-        ("DeepseekV4ForCausalLM", 4, 2, "incompatible with smart routing"),
+        ("LlamaForCausalLM", 4, 1, 1, "does not support model architecture"),
+        ("DeepseekV4ForCausalLM", 1, 1, 1, "requires expert parallelism"),
+        ("DeepseekV4ForCausalLM", 4, 2, 1, "incompatible with smart routing"),
+        ("KimiK31ForConditionalGeneration", 4, 1, 2, "requires moe_tp_size 1"),
     ],
 )
 def test_per_layer_dynamic_factory_fails_fast_for_unsupported_topology(
-    architecture, ep_size, cluster_size, message
-):
+    architecture: str, ep_size: int, cluster_size: int, moe_tp_size: int, message: str
+) -> None:
     mapping = SimpleNamespace(
         moe_ep_rank=0,
         moe_ep_size=ep_size,
+        moe_tp_size=moe_tp_size,
         moe_cluster_size=cluster_size,
     )
     model_config = SimpleNamespace(
@@ -603,8 +610,12 @@ def test_per_layer_dynamic_factory_fails_fast_for_unsupported_topology(
         moe_load_balancer=_Config(),
     )
 
-    with pytest.raises(ValueError, match=message):
+    with (
+        patch.object(model_config.moe_load_balancer, "setup") as setup,
+        pytest.raises(ValueError, match=message),
+    ):
         maybe_create_moe_load_balancer(model_config, mapping)
+    setup.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -629,3 +640,134 @@ def test_standard_factory_keeps_unsupported_topology_disabled(architecture, ep_s
 
     with maybe_create_moe_load_balancer(model_config, mapping) as manager:
         assert manager is None
+
+
+def test_per_layer_dynamic_mode_needs_moe_tp_1():
+    from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import moe_load_balancer_mode
+
+    def mode(moe_tp_size):
+        mapping = SimpleNamespace(moe_ep_size=4, moe_tp_size=moe_tp_size, moe_cluster_size=1)
+        model_config = SimpleNamespace(
+            pretrained_config=SimpleNamespace(architectures=["KimiK31ForConditionalGeneration"]),
+            moe_load_balancer=_Config(),
+        )
+        return moe_load_balancer_mode(model_config, mapping)
+
+    assert mode(1) == "per_layer_dynamic"
+    assert mode(2) is None
+
+
+def test_live_weight_bundle_layout_and_rejections():
+    from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.live_planes import (
+        live_weight_bundle,
+    )
+
+    # A 272-byte row: 256B-aligned plane base, 16B slot stride; an FP32 scalar plane after it.
+    rows = torch.zeros((4, 17, 16), dtype=torch.uint8)
+    bundle = live_weight_bundle(
+        [("w", rows), ("a", torch.zeros(4, dtype=torch.float32))], hidden=32, intermediate=16
+    )
+    w, a = bundle.planes
+    assert (w.alignment, w.storage.pointer_alignment, w.nbytes) == (256, 16, 272)
+    assert (a.alignment, a.storage.pointer_alignment) == (4, 4)
+
+    # Native TMA faults on 1- and 2-byte scalar planes.
+    for dtype in (torch.uint8, torch.float16):
+        with pytest.raises(ValueError, match="multiple of 4"):
+            live_weight_bundle([("s", torch.zeros(4, dtype=dtype))], hidden=32, intermediate=16)
+    # Planes of different row counts would index different experts.
+    with pytest.raises(ValueError, match="expected 4"):
+        live_weight_bundle(
+            [("w1", rows), ("w2", torch.zeros((2, 16, 16), dtype=torch.uint8))],
+            hidden=32,
+            intermediate=16,
+        )
+
+
+def test_bind_live_weight_planes_needs_whole_parameters_on_the_local_rank():
+    from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.live_planes import (
+        bind_live_weight_planes,
+    )
+
+    layer = SimpleNamespace(resident_experts_per_rank=4, allocate_arena=MagicMock())
+
+    def bind(plane):
+        module = SimpleNamespace(
+            layer_load_balancer=layer,
+            expert_size_per_partition=4,
+            mapping=SimpleNamespace(local_rank=1),
+            layer_idx=0,
+            w=plane,
+        )
+        bind_live_weight_planes(module, ["w"], hidden=16, intermediate=16)
+
+    rows = torch.zeros((4, 16), dtype=torch.uint8)
+    # A plain tensor or a Parameter sharing its storage would leave other holders on the old rows.
+    with pytest.raises(ValueError, match="must be a Parameter"):
+        bind(rows)
+    with pytest.raises(ValueError, match="own its whole storage"):
+        bind(torch.nn.Parameter(torch.zeros((8, 16), dtype=torch.uint8)[:4], requires_grad=False))
+    # The layer's planner runs on mapping.local_rank; an arena elsewhere would be on another GPU.
+    with pytest.raises(ValueError, match="cuda:1"):
+        bind(torch.nn.Parameter(rows, requires_grad=False))
+    layer.allocate_arena.assert_not_called()
+
+
+def test_moe_ep_process_group_resolves_or_bootstraps(monkeypatch):
+    from tensorrt_llm._torch.distributed import initialization as init_mod
+
+    bootstrapped = []
+    state = {"initialized": True}
+    monkeypatch.setattr(
+        init_mod,
+        "dist",
+        SimpleNamespace(
+            is_available=lambda: True,
+            is_initialized=lambda: state["initialized"],
+            get_world_size=lambda: 8,
+            group=SimpleNamespace(WORLD="WORLD_PG"),
+        ),
+    )
+    monkeypatch.setattr(
+        init_mod,
+        "ensure_cutedsl_torch_distributed",
+        lambda ep_size: (bootstrapped.append(ep_size), state.__setitem__("initialized", True)),
+    )
+    pure_ep = SimpleNamespace(world_size=8, moe_ep_size=8, moe_ep_group_pg=None)
+    subset = SimpleNamespace(world_size=8, moe_ep_size=4, moe_ep_group_pg=None)
+
+    assert (
+        init_mod.moe_ep_process_group(
+            SimpleNamespace(world_size=8, moe_ep_size=4, moe_ep_group_pg="SUB_EP")
+        )
+        == "SUB_EP"
+    )
+    assert init_mod.moe_ep_process_group(pure_ep) == "WORLD_PG"
+    with pytest.raises(RuntimeError, match="strict subset of the world"):
+        init_mod.moe_ep_process_group(subset)
+    assert bootstrapped == []
+
+    # An MPI worker without torch.distributed bootstraps it over the EP size first.
+    state["initialized"] = False
+    assert init_mod.moe_ep_process_group(pure_ep) == "WORLD_PG"
+    assert bootstrapped == [8]
+
+
+def test_pick_rendezvous_host_skips_exclusion_lists_and_link_local(monkeypatch):
+    from tensorrt_llm._torch.distributed import initialization as init_mod
+
+    addresses = {
+        "lo": "127.0.0.1",
+        "docker0": "172.17.0.1",
+        "eth0": "10.0.0.42",
+        "ll0": "169.254.1.2",
+    }
+    monkeypatch.setattr(init_mod, "_ipv4_of_interface", addresses.get)
+    monkeypatch.setattr(init_mod.socket, "gethostbyname", lambda _host: "10.0.0.99")
+    monkeypatch.delenv("GLOO_SOCKET_IFNAME", raising=False)
+
+    # '^lo,docker0' only excludes interfaces, so the hostname's address is used.
+    monkeypatch.setenv("NCCL_SOCKET_IFNAME", "^lo,docker0")
+    assert init_mod._pick_rendezvous_host() == "10.0.0.99"
+    monkeypatch.setenv("NCCL_SOCKET_IFNAME", "ll0,=eth0")
+    assert init_mod._pick_rendezvous_host() == "10.0.0.42"

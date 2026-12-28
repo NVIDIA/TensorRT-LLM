@@ -23,7 +23,8 @@ add_modeling_v2_family(qwen4_exp)
 add_modeling_v2_shared(
   qwen4_exp
   ARCHS 103a 107a
-  SOURCES fp8BlockMoeTpb.cu fp8BlockMoeTpbOp.cpp)
+  SOURCES fp8BlockMoeTpb.cu fp8BlockMoeTpbOp.cpp fastSplitTopKSample.cu
+          fastSplitTopKSampleOp.cpp)
 
 # The Qwen3.8 FP8 ModelCore serves SM103 and SM107 (its kernels need only SM90+
 # features). Its hyper-connection all-reduce uses the stock all-reduce's IPC

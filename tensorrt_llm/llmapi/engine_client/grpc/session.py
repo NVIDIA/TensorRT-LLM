@@ -148,8 +148,10 @@ class SessionState:
     session_id: int
     version_major: int
     version_minor: int
-    limits: ProtoMessage
+    limits: pb.session_pb2.SessionLimits
     host_clock_ns: int
+    handshake_send_ns: int = 0
+    handshake_recv_ns: int = 0
     draining: bool = False
     engine_dead: bool = False
     closed: bool = False
@@ -172,7 +174,9 @@ class RequestStream:
         self._max_queued_rows = max(1, int(max_queued_rows))
         self._queue: asyncio.Queue[DecodedRow | BaseException | object] = asyncio.Queue()
         self._accepted_future: asyncio.Future[None] | None = None
+        self.sent = False
         self.accepted = False
+        self.rejection_code: int | None = None
         self.done = False
         self._exhausted = False
         self.cancelled_by_client = False
@@ -212,6 +216,7 @@ class RequestStream:
         if self.done:
             return
         self.done = True
+        self.rejection_code = int(exc.code)
         self._terminal_error = exc
         if self._accepted_future is not None and not self._accepted_future.done():
             self._accepted_future.set_exception(exc)
@@ -326,7 +331,7 @@ class SessionClient:
         self._pending_batches: collections.deque[tuple[int, list[int]]] = collections.deque()
         self._next_batch_seq = 1
 
-        self._pending_submits: collections.deque[tuple[ProtoMessage, RequestStream]] = (
+        self._pending_submits: collections.deque[tuple[pb.request_pb2.Request, RequestStream]] = (
             collections.deque()
         )
         self._pending_cancels: collections.deque[tuple[int, int]] = collections.deque()
@@ -358,7 +363,7 @@ class SessionClient:
         return self._state.session_id if self._state is not None else 0
 
     @property
-    def limits(self) -> ProtoMessage | None:
+    def limits(self) -> pb.session_pb2.SessionLimits | None:
         return self._state.limits if self._state is not None else None
 
     @property
@@ -512,10 +517,14 @@ class SessionClient:
             )
         )
         handshake_ok = False
+        handshake_send_ns = 0
+        handshake_recv_ns = 0
         try:
             try:
+                handshake_send_ns = time.monotonic_ns()
                 await asyncio.wait_for(call.write(open_msg), timeout=timeout)
                 first = await asyncio.wait_for(call.read(), timeout=timeout)
+                handshake_recv_ns = time.monotonic_ns()
             except asyncio.TimeoutError as exc:
                 logger.warning(
                     "SessionOpen handshake timed out after %.1fs for %s",
@@ -550,7 +559,7 @@ class SessionClient:
                     f"Expected SessionAccepted as first ServerMessage, got {first_kind!r}"
                 )
 
-            acc = first_payload
+            acc = cast("pb.session_pb2.SessionAccepted", first_payload)
             if acc.version.major != pb.PROTOCOL_MAJOR:
                 raise EngineStartupError(
                     f"Protocol major version mismatch: client={pb.PROTOCOL_MAJOR}, "
@@ -564,6 +573,8 @@ class SessionClient:
                 version_minor=int(acc.version.minor),
                 limits=acc.limits,
                 host_clock_ns=int(acc.host_clock_ns),
+                handshake_send_ns=handshake_send_ns,
+                handshake_recv_ns=handshake_recv_ns,
             )
             self._connected = True
             self._writer_task = asyncio.create_task(
@@ -735,7 +746,7 @@ class SessionClient:
             self._fail_all_inflight(pb.common_pb2.ERROR_CODE_ENGINE_DEAD, "Session stream closed")
             self._decoder.clear_all()
 
-    def submit(self, request: ProtoMessage, *, validate: bool = True) -> RequestStream:
+    def submit(self, request: pb.request_pb2.Request, *, validate: bool = True) -> RequestStream:
         """Enqueue a Request for same-event-loop-turn SubmitBatch submission."""
         phase = int(request.phase)
         if not self._connected or self._closing or self._state is None:
@@ -932,7 +943,9 @@ class SessionClient:
             return set()
         locally_cancelled: set[int] = set()
         sink_cancel_rows: list[wire_codec.FrameRow] = []
-        remaining: collections.deque[tuple[ProtoMessage, RequestStream]] = collections.deque()
+        remaining: collections.deque[tuple[pb.request_pb2.Request, RequestStream]] = (
+            collections.deque()
+        )
         while self._pending_submits:
             req, stream = self._pending_submits.popleft()
             h = int(req.handle)
@@ -943,8 +956,7 @@ class SessionClient:
                 stream.cancelled_by_client = True
                 self._inflight.pop(h, None)
                 self._decoder.clear_handle(h)
-                request = cast("pb.request_pb2.Request", req)
-                num_seq = max(1, int(request.sampling.num_sequences))
+                num_seq = max(1, int(req.sampling.num_sequences))
                 if self._frame_sink is not None:
                     stream._mark_accepted()
                     stream.done = True
@@ -1059,7 +1071,7 @@ class SessionClient:
                     if not self._pending_submits:
                         break
 
-                    batch_reqs: list[ProtoMessage] = []
+                    batch_reqs: list[pb.request_pb2.Request] = []
                     batch_handles: list[int] = []
                     cur_bytes = 16
                     while self._pending_submits and len(batch_reqs) < max_batch:
@@ -1159,6 +1171,9 @@ class SessionClient:
 
                     batch_seq = self._next_batch_seq
                     self._next_batch_seq += 1
+                    for batch_handle in batch_handles:
+                        if (batch_stream := self._inflight.get(batch_handle)) is not None:
+                            batch_stream.sent = True
                     self._pending_batches.append((batch_seq, batch_handles))
                     await self._call.write(final_msg)
                     wrote_any = True
@@ -1241,7 +1256,10 @@ class SessionClient:
         if kind == "frame":
             if not isinstance(payload, (ProtoMessage, wire_codec.DecodedFrame)):
                 raise EngineProtocolError(f"Unexpected frame payload type: {type(payload)!r}")
-            self._apply_frame(payload, wire_bytes=wire_bytes)
+            self._apply_frame(
+                cast("pb.output_pb2.Frame | wire_codec.DecodedFrame", payload),
+                wire_bytes=wire_bytes,
+            )
             return
         if kind == "accepted":
             raise EngineProtocolError("Duplicate SessionAccepted received on open stream")
@@ -1252,7 +1270,7 @@ class SessionClient:
         if kind == "submit_ack":
             self._apply_submit_ack(payload)
         elif kind == "notice":
-            self._apply_notice(payload)
+            self._apply_notice(cast("pb.session_pb2.SessionNotice", payload))
         elif kind == "iteration_stats":
             self._apply_iteration_stats(payload)
 
@@ -1365,7 +1383,9 @@ class SessionClient:
         h = int(handle)
         was_unsent = False
         if self._pending_submits:
-            remaining: collections.deque[tuple[ProtoMessage, RequestStream]] = collections.deque()
+            remaining: collections.deque[tuple[pb.request_pb2.Request, RequestStream]] = (
+                collections.deque()
+            )
             while self._pending_submits:
                 req, pending_stream = self._pending_submits.popleft()
                 if int(req.handle) == h:
@@ -1440,7 +1460,7 @@ class SessionClient:
 
     def _apply_frame(
         self,
-        frame: ProtoMessage | wire_codec.DecodedFrame,
+        frame: pb.output_pb2.Frame | wire_codec.DecodedFrame,
         *,
         wire_bytes: int | None = None,
     ) -> None:
@@ -1559,7 +1579,7 @@ class SessionClient:
             if self._needs_standalone_progress() and self._flush_event is not None:
                 self._flush_event.set()
 
-    def _apply_notice(self, notice: ProtoMessage) -> None:
+    def _apply_notice(self, notice: pb.session_pb2.SessionNotice) -> None:
         kind = int(notice.kind)
         if kind == pb.session_pb2.SESSION_NOTICE_KIND_DRAINING:
             if self._state is not None:

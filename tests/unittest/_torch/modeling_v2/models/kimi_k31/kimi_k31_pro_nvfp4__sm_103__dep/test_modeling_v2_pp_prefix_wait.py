@@ -64,6 +64,7 @@ def test_pp_prefix_wait_planner_holds_owner_until_commit_and_skips_short_uncache
 
     class _FakeMgr:
         tokens_per_block = 64
+        _ledger_tokens_per_block = tokens_per_block
         _kv_alloc_extra_tokens = 0
         _record_branch_snapshots = True
         _kda_prefill_reuse_alignment = 16

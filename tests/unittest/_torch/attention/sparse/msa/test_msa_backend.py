@@ -13,7 +13,7 @@ module.
 import sys
 import weakref
 from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock, create_autospec
+from unittest.mock import Mock, create_autospec, patch
 
 import pytest
 import torch
@@ -1452,10 +1452,9 @@ def test_the_triton_sparse_decode_rejects_a_q_that_outruns_the_batch():
 def test_the_trtllm_gen_dense_decode_rejects_a_q_that_outruns_the_batch():
     """The same padded q against the dense kernel, which had no such guard.
 
-    It is handed no cache manager: its multi-CTA counters are sized off the
-    batch, so it has to decline before consulting one.
+    It is handed no attention metadata: its multi-CTA counters are sized off
+    the batch, so it has to decline before consulting the step.
     """
-    pytest.importorskip("flashinfer")
     from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.trtllm_gen_dense_decode import (
         minimax_m3_trtllm_gen_dense_decode,
     )
@@ -1475,7 +1474,7 @@ def test_the_trtllm_gen_dense_decode_rejects_a_q_that_outruns_the_batch():
             output=torch.empty_like(q),
             decode_query_len=query_len,
             max_seq_len=1024,
-            max_num_requests=batch,
+            workspace=torch.empty(0, dtype=torch.uint8),
         )
 
 
@@ -1738,6 +1737,7 @@ def test_the_pair_takes_one_phase_each_and_a_mixed_step_together(
     to CombinedFmha, which is the only way its generation rows reach the
     decode kernels.
     """
+    from tensorrt_llm._torch.attention.backends.fmha import manager as fmha_manager
     from tensorrt_llm._torch.attention.backends.fmha.combined import CombinedFmha
     from tensorrt_llm._torch.attention.backends.fmha.manager import FmhaManager
     from tensorrt_llm._torch.attention.backends.interface import (
@@ -1751,7 +1751,8 @@ def test_the_pair_takes_one_phase_each_and_a_mixed_step_together(
     attention.kv_lora_rank = None
     attention.v_head_dim = None
     attention.head_dim = 128
-    manager = FmhaManager.__new__(FmhaManager)
+    with patch.object(fmha_manager, "get_enabled_fmha_lib_classes", return_value=[]):
+        manager = FmhaManager(attention)
     manager.fmha_libs = libraries
 
     q = torch.empty((num_contexts + num_generations, 4))
@@ -2526,3 +2527,70 @@ def test_nvfp4_scatter_writes_physical_p32_data_and_scale_layouts():
     for backing in (k_backing, v_backing, ksf_backing, vsf_backing):
         assert torch.count_nonzero(backing[0]).item() == 0
         assert torch.count_nonzero(backing[-1]).item() == 0
+
+
+@pytest.mark.cpu_only
+def test_metadata_v2_msa_two_phase_prepare_refreshes_shrinking_spec_batch() -> None:
+    """Two-phase MiniMaxM3MsaMetadata.prepare defers _update_msa_kv_lens to stage_host=False."""
+    from tensorrt_llm._torch.attention.metadata.base import Metadata, _Registry
+    from tensorrt_llm._torch.attention.metadata.minimax_m3 import MiniMaxM3MsaMetadata
+
+    meta = MiniMaxM3MsaMetadata.__new__(MiniMaxM3MsaMetadata)
+    Metadata.__init__(meta, _Registry(), SimpleNamespace())
+    meta._msa_fields_ready = True
+    meta._msa_kv_lens_dynamic = True
+    meta._msa_subpage_expanded = True
+    meta._msa_prefill_n_valid_blocks = None
+    meta.num_seqs = 2
+    meta.num_tokens = 4
+    meta.kv_cache_manager = SimpleNamespace(tokens_per_block=4)
+    meta.msa_policy = SimpleNamespace(kv_update=None)
+
+    # Staged full-acceptance lengths [10, 8], then shrunk on device to [7, 4].
+    meta.msa_kv_lens_staged = torch.tensor([10, 8], dtype=torch.int32)
+    meta.kv_lens_cuda = torch.tensor([7, 4], dtype=torch.int32)
+    meta.seq_lens_cuda = torch.tensor([2, 2], dtype=torch.int32)
+    meta.msa_q_batch_row = torch.tensor([0, 0, 1, 1], dtype=torch.int32)
+    meta.msa_q_intra = torch.tensor([0, 1, 0, 1], dtype=torch.int32)
+    meta.msa_block_table = torch.tensor([[5, 6, 7], [8, 9, 10]], dtype=torch.int32)
+
+    meta.msa_seq_lens_cuda = torch.tensor([10, 8], dtype=torch.int32)
+    meta.msa_cu_kv_lens = torch.tensor([0, 10, 18], dtype=torch.int32)
+    meta.msa_out_cache_loc = torch.full((4,), -1, dtype=torch.int32)
+    meta.msa_n_valid_blocks = torch.full((4,), 99, dtype=torch.int32)
+
+    stage_calls: list[str] = []
+    meta._check_beam_width = lambda: stage_calls.append("beam")
+    meta._stage_host_lengths = lambda: stage_calls.append("lengths")
+    meta._set_decode_span = lambda: stage_calls.append("span")
+    meta._build_msa_fields = lambda: stage_calls.append("fields")
+    meta._check_capture_is_pure_decode = lambda: stage_calls.append("capture")
+    meta._build_step_plans = lambda: stage_calls.append("plans")
+    meta._fill_tail_in_forward = lambda: stage_calls.append("tail")
+
+    update_calls = 0
+    real_update = MiniMaxM3MsaMetadata._update_msa_kv_lens
+
+    def _spy_update() -> None:
+        nonlocal update_calls
+        update_calls += 1
+        real_update(meta)
+
+    meta._update_msa_kv_lens = _spy_update  # type: ignore[method-assign]
+
+    # Phase 1: stage_host=True stages host fields and does not call _update_msa_kv_lens().
+    meta.prepare(SimpleNamespace(stage_host=True))
+    assert stage_calls == ["beam", "lengths", "span", "fields", "capture", "plans"]
+    assert update_calls == 0
+    assert meta.msa_seq_lens_cuda.tolist() == [10, 8]
+    assert meta.msa_out_cache_loc.tolist() == [-1, -1, -1, -1]
+    assert meta.msa_n_valid_blocks.tolist() == [99, 99, 99, 99]
+
+    # Phase 2: stage_host=False refreshes lengths, slots, and valid-block counts in place.
+    meta.prepare(SimpleNamespace(stage_host=False))
+    assert update_calls == 1
+    assert meta._msa_subpage_expanded is False
+    assert meta.msa_seq_lens_cuda.tolist() == [7, 4]
+    assert meta.msa_cu_kv_lens.tolist() == [0, 7, 11]
+    assert meta.msa_out_cache_loc.tolist() == [25, 26, 34, 35]
+    assert meta.msa_n_valid_blocks.tolist() == [2, 2, 1, 1]

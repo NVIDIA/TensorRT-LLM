@@ -38,9 +38,13 @@ from pydantic import ValidationError
 from tensorrt_llm._torch.model_config import ModelConfig, MoESelection
 from tensorrt_llm._torch.moe.fused_moe import moe_resolution
 from tensorrt_llm._torch.moe.fused_moe.activation import (
+    ACTIVATION_PAYLOAD,
     ActivationParamShape,
     MoEActivationSupport,
+    Relu2Activation,
     SwigluActivation,
+    activation_constant_names,
+    materialize_activation_params,
 )
 from tensorrt_llm._torch.moe.fused_moe.configurable_moe import ConfigurableMoE
 from tensorrt_llm._torch.moe.fused_moe.create_moe import create_moe_backend
@@ -2503,6 +2507,46 @@ _CUTEDSL_GROUPED_GEMM_IDS = (
 )
 
 
+def test_tanh_clamped_relu2_requires_explicit_backend_support() -> None:
+    """A SwiGLU limit must not opt other ReLU2 implementations into a tanh cap."""
+    assert ACTIVATION_PAYLOAD[ActivationType.Relu2] is Relu2Activation
+    assert not activation_constant_names(Relu2Activation())
+    for scale in (0.0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="finite and positive"):
+            Relu2Activation(tanh_clamp=scale)
+    activation = Relu2Activation(tanh_clamp=16.0)
+    assert activation_constant_names(activation) == {"clamp"}
+    deployment = _single_rank_deployment(MoEEnvironment(sm=100))
+    for leaf, config in (
+        (TrtllmCutedslGroupedGemmNvfp4Impl, _cutedsl_model_config()),
+        (TrtllmTrtllmGenNvfp4Impl, _trtllm_gen_model_config()),
+        (TrtllmCutlassNvfp4Impl, _cutlass_model_config()),
+    ):
+        report = resolve_moe_impl(
+            config,
+            deployment=deployment,
+            activation=activation,
+            impl_id=leaf.descriptor.identity,
+            dtype=torch.bfloat16,
+        )
+        support = leaf.activation_support
+        if leaf is TrtllmCutedslGroupedGemmNvfp4Impl:
+            assert impl_class_for(report) is leaf
+            params = materialize_activation_params(
+                activation, support, num_local_experts=2, device="cpu", owner=leaf.__name__
+            )
+            assert params.activation_type == ActivationType.Relu2
+            assert params.clamp == 16.0
+        else:
+            assert report.winner is None
+            assert report.rejected[-1].reason is MoERejectReason.ACTIVATION_UNSUPPORTED
+            assert "tanh-clamped ReLU2" in report.rejected[-1].detail
+            with pytest.raises(ValueError, match="tanh-clamped ReLU2"):
+                materialize_activation_params(
+                    activation, support, num_local_experts=2, device="cpu", owner=leaf.__name__
+                )
+
+
 def _cutedsl_environment(sm: int = 107) -> MoEEnvironment:
     """``sm``, with CuTe DSL's Rubin support present on SM107."""
     deps = (MoEDep.CUTEDSL_RUBIN.value,) if sm == 107 else ()
@@ -2538,6 +2582,7 @@ _CUTEDSL_DECLARATIONS = (
             alpha_beta=ActivationParamShape.UNIFORM_SCALAR,
             limit=ActivationParamShape.UNIFORM_SCALAR,
             limit_when_absent=float("inf"),
+            relu2_tanh_clamp=True,
         ),
         id="nvfp4",
     ),
@@ -3415,6 +3460,88 @@ def test_a_clamped_bf16_swiglu_leaves_the_cutedsl_literal_for_cutlass_and_fails_
 
 _DENSEGEMM_IMPL_ID = "trtllm.cutedsl.dense_gemm.nvfp4"
 
+
+def test_densegemm_literal_selects_the_nvfp4_leaf_on_blackwell() -> None:
+    config = _cutedsl_model_config(QuantAlgo.NVFP4)
+    config.moe_backend = "DENSEGEMM"
+    with override_moe_environment(_cutedsl_environment(103)):
+        report = resolve_moe_impl(config)
+    assert impl_class_for(report) is TrtllmCutedslDenseGemmNvfp4Impl
+    assert not report.degraded
+
+
+@pytest.mark.parametrize(
+    "backend,sm,leaf,tp_size",
+    [
+        ("DENSEGEMM", 103, TrtllmCutedslDenseGemmNvfp4Impl, 2),
+        ("CUTEDSL_FC12", 107, TrtllmCutedslFusedFc12Nvfp4Impl, 4),
+    ],
+)
+def test_nvfp4_fc2_requires_whole_k_tiles_per_rank(
+    backend: str, sm: int, leaf: type[MoEImplBase], tp_size: int
+) -> None:
+    # 768 fits the kernel on one rank. The 384- and 192-wide shards fit
+    # CUTLASS's gated FC1 layout but not the requested kernel's FC2 K tile.
+    config = ModelConfig(moe_backend=backend)
+    problem = dataclasses.replace(_fc12_problem(), hidden_size=2048, intermediate_size=768)
+    single = _single_rank_deployment(_cutedsl_environment(sm))
+    sharded = dataclasses.replace(single, tp_size=tp_size, parallel_size=tp_size)
+    report = resolve_moe_impl(config, problem=problem, deployment=sharded)
+    assert report.degraded
+    assert impl_class_for(report) is TrtllmCutlassNvfp4Impl
+
+    config.moe_tactic = leaf.descriptor.impl_id
+    pinned = resolve_moe_impl(config, problem=problem, deployment=sharded)
+    assert pinned.winner is None
+    assert [r.reason for r in pinned.rejected] == [MoERejectReason.SHAPE_UNALIGNED]
+    with pytest.raises(ValueError, match="intermediate_size_per_partition"):
+        impl_class_for(pinned)
+    assert impl_class_for(resolve_moe_impl(config, problem=problem, deployment=single)) is leaf
+    aligned = dataclasses.replace(problem, intermediate_size=1024)
+    assert impl_class_for(resolve_moe_impl(config, problem=aligned, deployment=sharded)) is leaf
+
+
+@pytest.mark.parametrize("width,tp_size", [(768, 8), (513, 2)])
+def test_fc12_does_not_fall_back_to_an_invalid_nvfp4_shard(width: int, tp_size: int) -> None:
+    # TP8 gives only 192 gated FC1 rows. For 513/TP2, rounding down would
+    # appear to give a valid 256-wide shard, but the loader slices 257 rows.
+    report = resolve_moe_impl(
+        ModelConfig(moe_backend="CUTEDSL_FC12"),
+        problem=dataclasses.replace(_fc12_problem(), hidden_size=2048, intermediate_size=width),
+        deployment=dataclasses.replace(_fc12_deployment(), tp_size=tp_size, parallel_size=tp_size),
+    )
+    assert report.winner is None
+    for leaf in (TrtllmCutedslFusedFc12Nvfp4Impl, TrtllmCutlassNvfp4Impl):
+        assert _rejection_of(report, leaf).reason is MoERejectReason.SHAPE_UNALIGNED
+
+
+@pytest.mark.parametrize(
+    "hidden,intermediate,accepted",
+    [(None, None, True), (2176, None, False), (0, None, False), (None, 0, False)],
+)
+def test_fc12_checks_each_known_k_dimension(
+    hidden: int | None, intermediate: int | None, accepted: bool
+) -> None:
+    problem = dataclasses.replace(
+        _fc12_problem(), hidden_size=hidden, intermediate_size=intermediate
+    )
+    verdict = TrtllmCutedslFusedFc12Nvfp4Impl.can_implement(problem, _fc12_deployment())
+    assert verdict.eligible is accepted
+    if not accepted:
+        assert verdict.reject_reason is MoERejectReason.SHAPE_UNALIGNED
+
+
+def test_densegemm_scalar_alpha_does_not_split_fc2_at_expert_boundaries() -> None:
+    problem = dataclasses.replace(_fc12_problem(), hidden_size=2048, intermediate_size=768)
+    env = MoEEnvironment(sm=103, env_flags=((MoEEnvFlag.FUSED_FC2_ALPHA.value, "1"),))
+    deployment = dataclasses.replace(_single_rank_deployment(env), tp_size=2, parallel_size=2)
+    leaf = TrtllmCutedslDenseGemmNvfp4Impl
+    assert leaf.can_implement(problem, deployment).eligible
+    # The scalar-alpha path still uses the same gated FC1 loader.
+    tp8 = dataclasses.replace(deployment, tp_size=8, parallel_size=8)
+    assert leaf.can_implement(problem, tp8).reject_reason is MoERejectReason.SHAPE_UNALIGNED
+
+
 # The legacy alias, the class that carries the identity, the id it publishes,
 # and the scheduler kind that class declares.
 _SINGLE_FORMAT_IMPLS = (
@@ -3902,6 +4029,9 @@ def test_cutlass_communication_selection(monkeypatch, is_oss, method, force_sour
         constructors[name] = MagicMock(name=name)
         monkeypatch.setattr(communication_factory, name, constructors[name])
     monkeypatch.setattr(communication_factory, "get_wide_ep_ft_options", lambda _: (None, 60, 1))
+    factory = communication_factory.CommunicationFactory
+    forced_method = MagicMock(wraps=factory._create_forced_method)
+    monkeypatch.setattr(factory, "_create_forced_method", forced_method)
     backend = TrtllmCutlassUnquantizedImpl.__new__(TrtllmCutlassUnquantizedImpl)
     # __new__ skips __init__, which normally sets quant_config from model_config.
     backend.quant_config = config.quant_config
@@ -3923,6 +4053,9 @@ def test_cutlass_communication_selection(monkeypatch, is_oss, method, force_sour
             assert all(constructor.call_count == 0 for constructor in constructors.values())
         else:
             strategy = ConfigurableMoE._create_comm_strategy_auto(moe)
+            if is_oss and method is not None:
+                forced_method.assert_called_once()
+                assert forced_method.call_args.args[0] == method
             selected = (
                 "AllGatherReduceScatter"
                 if not is_oss or method == "ALLGATHER"

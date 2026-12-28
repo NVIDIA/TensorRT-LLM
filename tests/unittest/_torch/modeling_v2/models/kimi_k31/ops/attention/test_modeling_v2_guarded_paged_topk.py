@@ -12,12 +12,12 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.guarded_paged
     guarded_paged_topk,
 )
 
-__extra_import_path__ = ["../../../..", "."]
-from _k31_topk_inputs import on_sm103  # noqa: E402
+__extra_import_path__ = ["../../../..", "../.."]
+from _k31_utils import on_sm  # noqa: E402
 from _validating import certifying  # noqa: E402,F401
 
 
-@on_sm103
+@on_sm(103)
 @pytest.mark.parametrize("cell", guarded_paged_topk.CELLS, ids=lambda cell: cell.why)
 def test_guarded_paged_topk(cell, certifying, monkeypatch):  # noqa: F811
     certifying(guarded_paged_topk)

@@ -29,7 +29,7 @@ _OP_TESTS = (
     "_torch/modeling_v2/models/qwen4_exp/ops/moe/test_modeling_v2_fp8_block_scale_moe_runner.py",
     "_torch/modeling_v2/norm/test_modeling_v2_flashinfer_fused_add_rmsnorm.py",
     "_torch/modules/test_qwen4_exp_hyper_connection.py",
-    "_torch/moe/test_kimi_k3_situ_and_mul.py",
+    "_torch/moe/models/kimi_k3/general/test_situ_and_mul.py",
     "_torch/moe/test_moe_lowm_fc2.py",
     "_torch/peft/test_moe_lora_op.py",
 )

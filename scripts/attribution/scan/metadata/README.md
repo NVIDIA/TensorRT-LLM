@@ -27,7 +27,11 @@ metadata/
 - **fetch_content.json**: FetchContent dependencies (cutlass, xgrammar, etc.)
 - **Vendor inference**: Vendored code in `third-party/`, `_deps/`, etc.
 
-YAML patterns are only needed for container-installed packages that aren't dpkg-managed.
+A YAML pattern is necessary for a file that these rules do not name correctly. Examples are a container-installed
+package that dpkg does not manage and a part of a fetched source with a name of its own. `tensorrt-llm.yml` gives
+the name `tensorrt-llm` to first-party directories that the scan code does not name. Code from a different project
+in a first-party directory needs an entry of its own (see "Code from a different project in a first-party
+directory").
 
 ## File Formats
 
@@ -316,6 +320,19 @@ directory_matches:
 - `"oo/ba"` does NOT match `/foo/bar/file.h` ✗
 - Rightmost match wins if pattern appears multiple times in path
 
+**Priority of the matches** (more than one entry can match a file):
+1. A `basename_matches` pattern that is equal to the file name.
+2. The `directory_matches` pattern that ends deepest in the path.
+3. If two patterns end at the same directory, the pattern with more components.
+
+A vendor directory has one of the names in `VENDOR_MARKERS` of `_pattern_matcher.py`, for example `ext`,
+`third_party`, `external`, `vendor` or `deps`. A vendor directory below the best directory match has priority over
+rule 2 and rule 3. A file below `<vendor directory>/<name>/` then gets the name `<name>`. Its version is the result
+of `git describe` in a Git submodule below `_deps/`. In each other location, the file gets no version. The scan
+does not use a `<name>` that it does not know. The build step looks for the content of each such file in the
+attribution database. With no file mapping for that content, the build step tries to add one for the name and the
+version of the scan. With no name or no version, it reports the file as a file with no attribution data.
+
 ### Pattern Matching Power Ranking
 
 **Most Powerful → Least Powerful:**
@@ -355,6 +372,28 @@ Valid `source` values:
 - `container` - Pre-installed in container image (e.g., PyTorch, CUDA)
 - `fetched` - Downloaded from URL and built from source
 
+### Version of an entry
+
+A file can get the name of the entry from a `basename_matches` pattern or from a `directory_matches` pattern.
+For such a file, the scan reports `version`, if no other source gives a version.
+The other sources are the tag in `3rdparty/fetch_content.json`, `git describe` in a Git submodule below `_deps/`,
+and the version files and paths of some packages. `_get_special_version` in `_pattern_matcher.py` lists these
+packages.
+The tag is the tag of the name, or the tag of the fetched dependency whose `_deps/` directory holds the file.
+The key applies to each such file of the name, not only to the files that the entry matches.
+Thus two entries of one name must not have different versions. The scan prints a warning for a second version.
+For a second copy at a different commit, use an entry with a different name.
+The key does not apply to a file that gets the name in a different way. Examples are a package resolver (dpkg,
+rpm, Python), a vendor directory and a library file name (`lib<name>.so`).
+
+The scan makes one list of the versions that it reports for each name. A name with no reported version has no
+list. The build input files can map to more than one record of a name. The attribution step then keeps only the
+records with a version of the list of that name. It keeps each record of a name that has no list.
+Thus do not use the key in an entry with the name of a package or of a fetched dependency.
+Use the key for a copy of code from a project that the build does not fetch.
+The attribution database uses the version in the record key `<name>/<version>`, so a version must not contain `/`.
+Use the commit SHA or the release number.
+
 ## Multi-Directory Pattern Examples
 
 ### Example 1: Single vs Multi-Directory Patterns
@@ -391,7 +430,7 @@ directory_matches:
 
 These patterns match container-installed PyTorch at paths like `/usr/local/lib/python/torch/`
 
-**Note:** Most vendored/fetched dependencies are handled automatically by `fetch_content.json` and vendor inference. YAML patterns are only needed for container-installed packages.
+**Note:** Most vendored/fetched dependencies are handled automatically by `fetch_content.json` and vendor inference. YAML patterns are only needed for container-installed packages. One exception is code from a different project in a first-party directory, which also needs a YAML pattern. The section "Structure" gives the other cases.
 
 ## Finding Which File to Edit
 
@@ -406,14 +445,14 @@ grep -r "libtorch.so" .
 Search by dependency name:
 
 ```bash
-grep "^name: pytorch" *.yml
+grep -E "^(- )?name: pytorch" *.yml
 # Output: pytorch.yml:name: pytorch
 ```
 
 List all dependencies:
 
 ```bash
-grep "^name:" *.yml | sort
+grep -E "^(- )?name:" *.yml | sort
 ```
 
 Search in list format files (cuda.yml):
@@ -477,6 +516,87 @@ The `_schema.yml` file defines validation rules:
 - Field patterns (e.g., linker flags must start with `-l`)
 - Minimum lengths
 - Unique items in arrays
+
+## Code from a different project in a first-party directory
+
+`tensorrt-llm.yml` gives the name `tensorrt-llm` to the Modeling V2 source directories. The scan ignores the
+files with this name, so they get no attribution. A header in these directories that comes from a different
+project must have an entry with the name of that project:
+
+1. Find the pattern file of the project. If there is none, make a new pattern file.
+2. Add the directory or the file name of the header to the entry. "Priority of the matches" gives the entry that
+   the scan uses.
+3. Add a `version` key to the entry. Use the commit SHA or the release number of the code, with no `/`. The scan
+   reports this version, and the attribution database uses it as the record version.
+4. Add the record and the file mappings with `trtllm-sbom import` and `trtllm-sbom map-files` (see
+   `scripts/attribution/README.md`). After a later change to the header, the build step adds the new file mapping
+   to this record automatically.
+5. Add the path of the header and the name of the entry to `_MARKED_HEADERS` or to `_UNMARKED_HEADERS` in
+   `tests/unittest/_torch/modeling_v2/test_modeling_v2_native_attribution.py`. Use `_MARKED_HEADERS` if the header
+   has a mark (see "Limits of the check"). If not, use `_UNMARKED_HEADERS`.
+
+Some projects already have a name in the scan. An example is `flashinfer`, a package in the build image. The scan
+reports no version for the files of that package. With an entry of the name `flashinfer`, the version of the entry
+would be the only version in the list of that name. The attribution step would then remove the record of a later
+package version (see "Version of an entry"). For such a project, use a different name for the entry (for example
+`flashinfer-quantization`).
+
+### Limits of the check
+
+The build step does not examine the files with the name `tensorrt-llm`. It prints no message for a header in
+these directories that has code of a different project and no entry. The wheel then has no notice of that project.
+
+The test file of step 5 is the only check. It examines each header in the directories of `tensorrt-llm.yml`.
+The test fails for a header in one of these conditions:
+
+- The scan gives the header a name that is not its expected name. For a header in the two lists, the expected
+  name is the name in the list. For each other header, it is `tensorrt-llm`.
+- The header has a mark, and the scan gives it the name `tensorrt-llm`.
+- The attribution database has a record for the content of the header, and the scan gives the header a different
+  name. This condition finds a copy with no change of a file that has a record.
+
+A header of TensorRT-LLM can have a line that the second condition or the third condition reports. For such a
+header, add an entry to `_REVIEWED_HEADERS` of the test file, with the reason and the reported lines. For the
+third condition, the reported line is `record of <name>`. The two conditions then ignore these lines. They report
+each other line of the header, and the first condition stays.
+
+A mark is one of these lines:
+
+- A copyright line or an `SPDX-FileCopyrightText` line that names a holder other than NVIDIA. The word is
+  `Copyright` or `COPYRIGHT`. The word `copyright` starts a notice only before `(c)`, `(C)`, `©` or a year.
+  `_SENTENCE_WORDS` of the test file has the first words of a sentence, such as "notice". With no year and no
+  copyright sign before such a word, the line is not a notice.
+- An `SPDX-License-Identifier` line with an identifier that is not in `_NVIDIA_LICENSE_IDS` of the test file.
+  `Apache-2.0` is in that list.
+- A line with the words "vendored from" and a source that is not TensorRT-LLM.
+- A line with an origin phrase and a URL. The URL starts with `http://` or `https://` and can also be on the next
+  line. A URL of this repository or of the Apache license text is not a mark. The origin phrases are "adapted
+  from", "adopted from", "copied from", "ported from", "derived from", "taken from", "forked from", "modified
+  from", "borrowed from", "vendored from", "copy of", "port of", "fork of", "based on" and "inspired by". One
+  word can be between the two words of a phrase with "from".
+- A line with an origin phrase and the name of a project. The test knows only the names in `_PROJECT_NAMES` of
+  the test file. The phrases "based on" and "inspired by" are not sufficient for this mark.
+- A line with an origin phrase and the repository of a dependency in `3rdparty/fetch_content.json`. The phrases
+  "based on" and "inspired by" are not sufficient for this mark.
+
+The test does not find these headers:
+
+- A header with code of a different project and no mark, if the database has no record for its content. A copy
+  with no change of a file that has no record is such a header.
+- A header that gives its source in a different form. One example is a project name or a URL on a line with no
+  origin phrase. Other examples are a license text with no `SPDX-License-Identifier` line, and a holder name on
+  the line after the copyright line.
+- A header that names, with an origin phrase, only a project that `_PROJECT_NAMES` does not have.
+- A header of a different project with the identifier `Apache-2.0` and no other mark.
+- A header of the two lists that also has code of a second project. The mark check examines only the headers
+  that the scan ignores.
+- A header in `cpp/` or in `tensorrt_llm/executor/native/`. The scan code gives the name `tensorrt-llm` to these
+  directories (`_add_project_root_pattern` in `_pattern_matcher.py`), and no test examines them.
+
+The scan reads only headers and libraries. Thus no step examines the source files (`.cu`, `.cpp`) of these
+directories.
+
+Thus the review of a new native header must find the source of its code.
 
 ## Common Mistakes
 
@@ -648,7 +768,7 @@ Only used when dpkg-query doesn't know about the artifact:
 3. **YAML patterns** → Container-installed packages
 4. **Generic library inference** → Low confidence fallback
 
-**Key insight**: Most dependencies are resolved automatically. YAML patterns are only needed for container-installed packages that aren't dpkg-managed (PyTorch, CUDA, TensorRT, etc.).
+**Key insight**: Most dependencies are resolved automatically. YAML patterns are only needed for container-installed packages that aren't dpkg-managed (PyTorch, CUDA, TensorRT, etc.). One exception is code from a different project in a first-party directory, which also needs a YAML pattern. The section "Structure" gives the other cases.
 
 ## Example: Complete Dependency File
 
@@ -679,7 +799,7 @@ See `_schema.yml` for full JSON schema definition.
 Key constraints:
 - `name`: Required, string, pattern `^[a-z0-9-+]+$`, min length 1
 - `description`: Required, string, min length 10
-- `version`: Optional, string, min length 1
+- `version`: Optional, string, min length 1, no `/`. See "Version of an entry".
 - `basename_matches`: Optional, array of strings, unique items
 - `directory_matches`: Optional, array of strings, unique items (supports multi-directory)
 - `source`: Optional, enum (submodule/container/fetched)

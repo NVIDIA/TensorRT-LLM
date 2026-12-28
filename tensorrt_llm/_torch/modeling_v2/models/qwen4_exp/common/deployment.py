@@ -25,7 +25,11 @@ from tensorrt_llm._torch.utils import (
     is_gdn_replay_enabled,
 )
 from tensorrt_llm.functional import AllReduceStrategy
-from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
+from tensorrt_llm.llmapi.llm_args import (
+    LoadFormat,
+    MultimodalEncoderSchedulingPolicy,
+    PrefillCudaGraphBackend,
+)
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from .. import archs
@@ -301,6 +305,8 @@ def check_deployment(
     llm_args: TorchLlmArgs,
     layout: str,
     compute_capability: tuple[int, int],
+    *,
+    gpus: frozenset[tuple[int, int]] = frozenset({GPU}),
 ) -> None:
     """Raise `NoTarget` for a checkpoint field, GPU, layout or engine choice neither ModelCore
     runs.
@@ -309,10 +315,11 @@ def check_deployment(
     path (one-model MTP-Eagle or none); the ModelCore's own `check_deployment` adds the checks of
     its checkpoint format, so `auto` falls back to the built-in implementation instead of failing
     in the build."""
-    if tuple(compute_capability) != GPU:
+    if tuple(compute_capability) not in gpus:
         major, minor = compute_capability
+        served_gpus = ", ".join(f"sm_{m}{n}" for m, n in sorted(gpus))
         raise NoTarget(
-            f"sm_{major}{minor}: the Qwen4-35B-A3B ModelCores run on sm_{GPU[0]}{GPU[1]} only"
+            f"sm_{major}{minor}: this Qwen4-35B-A3B ModelCore runs on {served_gpus} only"
         )
     if layout not in LAYOUTS:
         raise NoTarget(
@@ -404,14 +411,29 @@ def check_deployment(
         getattr(model_config, "disable_mm_encoder", False)
         or getattr(llm_args, "disable_mm_encoder", False)
     )
-    if not disable_mm_encoder and getattr(
-        llm_args.multimodal_config, "vision_gpu_normalize", False
-    ):
-        raise NoTarget(
-            "multimodal_config.vision_gpu_normalize: the input processor then ships uint8 "
-            "pixels, and the vision tower runs at the bf16 activation dtype"
-        )
     mm_config = llm_args.multimodal_config
+    if not disable_mm_encoder and mm_config is not None:
+        if getattr(mm_config, "vision_gpu_normalize", False):
+            raise NoTarget(
+                "multimodal_config.vision_gpu_normalize: the input processor then ships uint8 "
+                "pixels, and the vision tower runs at the bf16 activation dtype"
+            )
+        if mm_config.encoder_cuda_graph:
+            raise NoTarget(
+                "multimodal_config.encoder_cuda_graph: the ModelCore runs its vision tower "
+                "inline without encoder CUDA graphs"
+            )
+        if mm_config.encoder_side_stream_max_ahead > 0:
+            raise NoTarget(
+                f"multimodal_config.encoder_side_stream_max_ahead="
+                f"{mm_config.encoder_side_stream_max_ahead}: the ModelCore runs its vision tower "
+                "inline without side-stream prefetch"
+            )
+        if mm_config.encoder_scheduling_policy == MultimodalEncoderSchedulingPolicy.EAGER:
+            raise NoTarget(
+                "multimodal_config.encoder_scheduling_policy=EAGER: the ModelCore runs its "
+                "vision tower inline without item-level encoder scheduling"
+            )
     if mm_config is not None and mm_config.encoder_attention_backend:
         raise NoTarget(
             "multimodal_config.encoder_attention_backend="
@@ -449,6 +471,12 @@ def check_deployment(
     if (llm_args.max_beam_width or 1) > 1:
         raise NoTarget(
             f"max_beam_width={llm_args.max_beam_width}: the ModelCore implements no beam search"
+        )
+    if llm_args.load_format != LoadFormat.AUTO:
+        load_format = getattr(llm_args.load_format, "name", llm_args.load_format)
+        raise NoTarget(
+            f"load_format={load_format}: the ModelCore builds its host-resident PLE table while "
+            "loading checkpoint weights and requires load_format=AUTO"
         )
     if llm_args.lora_config is not None:
         raise NoTarget("lora_config: the ModelCore implements no LoRA adapters")

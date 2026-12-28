@@ -184,6 +184,7 @@ def attach_lender(manager: "KVCacheManagerV2", *, scope: bytes, staging: Staging
             counts as reading none: for one-model DraftTarget, staging accepts the target's manager
             and refuses its unpaired draft pool, which commits no blocks, so a fetch fills only the
             target's blocks, as the manager's own prefix reuse does.
+            The lender also rejects DKV because each rank holds only one page of each logical block.
         MemoryError: Page-locking the staging memory failed.
     """
     from ._lender import _attach_staging as _attach

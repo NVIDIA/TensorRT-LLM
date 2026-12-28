@@ -78,7 +78,7 @@ Whole-forward capture is lazy:
 
 1. On the first call with a new graph key, VisualGen runs a short warmup, captures a CUDA graph, and stores static input buffers for that key.
 2. On later calls with the same key, VisualGen copies new tensor values into the static buffers in place and replays the captured graph.
-3. On a call with a different key, VisualGen captures a separate graph.
+3. On a call with a different key, VisualGen captures a separate graph, up to 16 retained graphs per whole-forward runner for post-warmup requests (warmup captures are exempt; later uncached keys run eagerly and log a warning once per runner).
 
 This means the first denoising step for a new shape or phase pays capture cost. Later matching steps replay the graph.
 

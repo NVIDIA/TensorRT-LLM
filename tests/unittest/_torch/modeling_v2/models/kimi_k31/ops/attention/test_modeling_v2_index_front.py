@@ -20,9 +20,10 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.index_front i
 
 __extra_import_path__ = ["../../../..", ".", "../.."]
 import _k31_dsa_inputs as inputs  # noqa: E402
+from _k31_utils import on_sm  # noqa: E402
 from _validating import certifying  # noqa: E402,F401
 
-pytestmark = inputs.on_sm103
+pytestmark = on_sm(103)
 
 WEIGHT_SCALE = (128**-0.5) * (32**-0.5)
 Q_EPS = 1e-6

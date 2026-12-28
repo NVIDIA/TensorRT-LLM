@@ -173,6 +173,11 @@ class MoEImplDescriptor:
         return self.identity.canonical()
 
 
+def descriptor_of(cls: type) -> MoEImplDescriptor:
+    """Return the descriptor that a concrete implementation declares for registration."""
+    return cls.descriptor
+
+
 class MoEImplRegistry:
     """Map unique implementation identities and query tokens to classes."""
 

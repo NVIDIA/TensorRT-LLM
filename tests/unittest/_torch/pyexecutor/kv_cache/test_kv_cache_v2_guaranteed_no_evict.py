@@ -249,6 +249,8 @@ def test_padding_is_admitted_with_no_bound_and_only_the_pad_dummy_takes_a_step(
     request_id: int, charged: bool
 ) -> None:
     manager = object.__new__(KVCacheManagerV2)
+    # `_reserve_padding_forward` serves both ledgers; this one is GUARANTEED_NO_EVICT's.
+    manager._reserves_completion = True
     manager._completion_limits = {}
     manager._completion_dummy_limits = {}
     manager._ledger_tokens_per_block = 4

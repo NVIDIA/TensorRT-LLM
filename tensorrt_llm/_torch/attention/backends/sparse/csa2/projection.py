@@ -603,7 +603,7 @@ def projection_backends(rows: int, allowed_backends: tuple[str, ...]) -> tuple[s
         if not (rows <= PROJECTION_CUTE_DSL_ROWS and backend == "flashinfer_cutlass")
         and not (not allow_splitk and backend == "cutedsl_splitk")
     )
-    return kept or allowed_backends
+    return kept if kept and kept != ("cutedsl_sm103_ob",) else allowed_backends
 
 
 def mxfp8_query_gemm(

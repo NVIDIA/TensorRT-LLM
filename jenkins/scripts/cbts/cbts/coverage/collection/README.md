@@ -278,9 +278,9 @@ into `process` without implying the process ever ran a test to completion.
 
 ## Output
 
-Every instrumented process saves every `CBTS_PERIODIC_SAVE_SECONDS` (default 5s), and the pytest
-process flushes the session's whole record — touches, outcomes and taints — at
-`pytest_sessionfinish`.
+Every instrumented process checks every `CBTS_PERIODIC_SAVE_SECONDS` (default 5s) and rewrites its
+leaf only when its record changed since the last save (or after a fork), and the pytest process
+flushes the session's whole record — touches, outcomes and taints — at `pytest_sessionfinish`.
 
 Per-process `.cbtscov.<stage>.<host>.X<rand>.pid<N>.sqlite` files ride back inside the standard
 `results-<stage>.tar.gz` under `cbts/`. Travelling inside a compressed tarball keeps their plaintext

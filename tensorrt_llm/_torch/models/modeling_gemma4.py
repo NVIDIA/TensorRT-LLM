@@ -51,6 +51,7 @@ from ..attention.backends.interface import (
     RopeParams,
 )
 from ..attention.backends.trtllm import trtllm_supports_swa_scratch_reuse
+from ..attention.metadata.core import TrtllmCoreMetadata
 from ..distributed import AllReduce
 from ..flashinfer_utils import IS_FLASHINFER_AVAILABLE
 from ..kernels.fused_ops.gelu_tanh_mul import gelu_tanh_mul
@@ -522,7 +523,7 @@ class Gemma4Attention(QKNormRoPEAttention):
         # elsewhere. The TRTLLM backend selects phased FMHA directly and does
         # not expose this FlashInfer option.
         if hasattr(self.attn, "flashinfer_backend"):
-            self.attn.flashinfer_backend = "trtllm-gen" if is_sm_100f() else "fa2"
+            setattr(self.attn, "flashinfer_backend", "trtllm-gen" if is_sm_100f() else "fa2")
 
         # KV shared layers: use target layer's index for KV cache access
         # so the attention backend reads from the target layer's cache slot.
@@ -751,7 +752,7 @@ class Gemma4Attention(QKNormRoPEAttention):
         if attention_mask_data is not None:
             assert isinstance(
                 attn_metadata,
-                (FlashInferAttentionMetadata, TrtllmAttentionMetadata),
+                (FlashInferAttentionMetadata, TrtllmAttentionMetadata, TrtllmCoreMetadata),
             ), "Only FlashInfer and TRTLLM backends support custom attention masks."
             assert attention_mask == CustomAttentionMask.CUSTOM
         assert (variable_window_token_starts is None) == (variable_window_token_ends is None), (
@@ -1890,7 +1891,7 @@ class Gemma4ForCausalLM(SpecDecOneEngineForCausalLM[Gemma4TextModel, Gemma4TextC
         if needs_bidir:
             use_variable_window = (
                 is_sm_100f()
-                and isinstance(attn_metadata, TrtllmAttentionMetadata)
+                and isinstance(attn_metadata, (TrtllmAttentionMetadata, TrtllmCoreMetadata))
                 and not attn_metadata.is_cuda_graph
                 and not is_torch_compiling()
                 and self._supports_variable_window_attention(attn_metadata)
