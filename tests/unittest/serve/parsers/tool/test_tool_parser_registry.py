@@ -3,6 +3,7 @@
 """Contracts for tool-parser discovery and the CLI."""
 
 import inspect
+import json
 import pkgutil
 import sys
 from importlib import import_module
@@ -15,12 +16,16 @@ from click.testing import CliRunner
 
 from tensorrt_llm.commands.serve import serve
 from tensorrt_llm.sampling_params import SamplingParams
+from tensorrt_llm.serve.openai_protocol import ChatCompletionToolsParam, FunctionDefinition
 from tensorrt_llm.serve.openai_server import _configure_parser_special_token_decoding
 from tensorrt_llm.serve.parsers import tool
 from tensorrt_llm.serve.parsers.tool import TOOL_PARSERS, ToolParserFactory, register_tool_parser
 from tensorrt_llm.serve.parsers.tool.base_tool_parser import BaseToolParser
 from tensorrt_llm.serve.parsers.tool.qwen3_tool_parser import Qwen3ToolParser
-from tensorrt_llm.serve.parsers.tool.registry import MODEL_TYPE_TO_TOOL_PARSER
+from tensorrt_llm.serve.parsers.tool.registry import (
+    MODEL_TYPE_TO_TOOL_PARSER,
+    resolve_auto_tool_parser,
+)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -158,3 +163,58 @@ def test_register_normalizes_mixed_case_name() -> None:
         params = SamplingParams(spaces_between_special_tokens=True)
         _configure_parser_special_token_decoding(params, None, "MixedCasePlugin", True)
         assert not params.skip_special_tokens
+
+
+# Tool-call lines from the Hugging Face chat templates of each format.
+_QWEN_XML_TEMPLATE = "{{- '<tool_call>\\n<function=' + tool_call.name + '>\\n' }}"
+_QWEN_JSON_TEMPLATE = '{{- \'<tool_call>\\n{"name": "\' }}{{- tool_call.name }}'
+
+
+@pytest.mark.parametrize(
+    ("model_type", "jinja", "tokenizer_template", "expected"),
+    [
+        # Qwen3.5, Qwen3.6 and Qwen3.8 checkpoints.
+        ("qwen3_5", _QWEN_XML_TEMPLATE, None, "qwen3_coder"),
+        ("qwen3_5_moe", _QWEN_XML_TEMPLATE, None, "qwen3_coder"),
+        ("qwen3_5", None, _QWEN_XML_TEMPLATE, "qwen3_coder"),
+        # Qwen3-Coder and Qwen3-Coder-Next checkpoints.
+        ("qwen3_moe", _QWEN_XML_TEMPLATE, None, "qwen3_coder"),
+        ("qwen3_next", _QWEN_XML_TEMPLATE, None, "qwen3_coder"),
+        # Qwen2.5 and Qwen3 checkpoints, and fine-tunes with a JSON template.
+        ("qwen2", None, _QWEN_JSON_TEMPLATE, "qwen3"),
+        ("qwen3", None, _QWEN_JSON_TEMPLATE, "qwen3"),
+        ("qwen3_5", _QWEN_JSON_TEMPLATE, None, "qwen3"),
+        ("qwen3_5", "{# <function=x> #}" + _QWEN_JSON_TEMPLATE, None, "qwen3"),
+        ("qwen3_5", None, None, "qwen3"),
+    ],
+)
+def test_auto_qwen_tool_parser_follows_chat_template(
+    tmp_path: Path, model_type: str, jinja, tokenizer_template, expected: str
+) -> None:
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type}))
+    if jinja is not None:
+        (tmp_path / "chat_template.jinja").write_text(jinja)
+    if tokenizer_template is not None:
+        (tmp_path / "tokenizer_config.json").write_text(
+            json.dumps({"chat_template": tokenizer_template})
+        )
+    assert resolve_auto_tool_parser(str(tmp_path)) == expected
+
+
+def test_auto_qwen3_8_tool_parser_returns_tool_calls(tmp_path: Path) -> None:
+    (tmp_path / "config.json").write_text('{"model_type":"qwen3_5"}')
+    (tmp_path / "chat_template.jinja").write_text(_QWEN_XML_TEMPLATE)
+    parser = ToolParserFactory.create_tool_parser(resolve_auto_tool_parser(str(tmp_path)))
+    tools = [
+        ChatCompletionToolsParam(
+            type="function",
+            function=FunctionDefinition(
+                name="get_weather",
+                parameters={"type": "object", "properties": {"city": {"type": "string"}}},
+            ),
+        )
+    ]
+    text = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>"
+    result = parser.detect_and_parse(text, tools)
+    assert [call.name for call in result.calls] == ["get_weather"]
+    assert json.loads(result.calls[0].parameters) == {"city": "Paris"}

@@ -7,6 +7,8 @@ from typing import Any, List, Optional
 
 from partial_json_parser.core.options import Allow
 
+from tensorrt_llm.llmapi.reasoning.resolvers import (_JINJA_COMMENT,
+                                                     read_chat_template)
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.openai_protocol import ChatCompletionToolsParam as Tool
 
@@ -18,9 +20,25 @@ from .utils import (_NON_STRICT_JSON_DECODER, _STRICT_JSON_DECODER,
                     partial_json_loads)
 
 
+def resolve_qwen3_tool_parser(model: str) -> str:
+    """Select the Qwen tool-call format that the chat template renders.
+
+    Qwen3.5, Qwen3.6, Qwen3.8 and Qwen3-Coder templates write
+    ``<function=name>`` XML in ``<tool_call>``. Qwen2.5 and Qwen3 templates
+    write JSON. If the template is not available, the JSON parser is used.
+    """
+    template = read_chat_template(model)
+    if template and "<function=" in _JINJA_COMMENT.sub("", template):
+        logger.info(
+            "Detected the Qwen3-Coder tool-call format in the chat template.")
+        return "qwen3_coder"
+    return "qwen3"
+
+
 @register_tool_parser("qwen3",
                       model_types=('qwen2', 'qwen3', 'qwen3_moe', 'qwen3_5',
-                                   'qwen3_5_moe', 'qwen3_next'))
+                                   'qwen3_5_moe', 'qwen3_next'),
+                      resolver=resolve_qwen3_tool_parser)
 class Qwen3ToolParser(BaseToolParser):
     r"""
     Detector for Qwen 2.5 and Qwen 3 model function call format.

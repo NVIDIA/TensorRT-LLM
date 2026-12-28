@@ -168,10 +168,10 @@ Tiling can change Q/K rounding. Changing batch size across a dispatch boundary c
 Below is an example command to launch the TensorRT LLM server from within the container with the checkpoint that matches the configuration file you selected above.
 
 ```shell
-trtllm-serve <model_path_or_hf_id> --host 0.0.0.0 --port 8000 --reasoning_parser qwen3_5 --tool_parser qwen3 --config ${EXTRA_LLM_API_FILE}
+trtllm-serve <model_path_or_hf_id> --host 0.0.0.0 --port 8000 --reasoning_parser qwen3_5 --tool_parser qwen3_coder --config ${EXTRA_LLM_API_FILE}
 ```
 
-Qwen3.8 and Qwen3.5 both use the `qwen3_5` reasoning parser (their chat template pre-injects a `<think>` block, so reasoning starts at the beginning of the response). The `qwen3` tool parser handles the Qwen3 function-call format.
+Qwen3.8 and Qwen3.5 both use the `qwen3_5` reasoning parser (their chat template pre-injects a `<think>` block, so reasoning starts at the beginning of the response). Their chat templates write tool calls in the Qwen3-Coder XML format (`<function=name>` in `<tool_call>`), so use the `qwen3_coder` tool parser. The `qwen3` tool parser reads only JSON tool calls and returns no `tool_calls` for these models. With `--tool_parser auto`, TensorRT LLM reads the chat template and selects `qwen3_coder`.
 
 After the server is set up, the client can now send prompt requests to the server and receive results.
 
