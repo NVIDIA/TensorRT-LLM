@@ -722,6 +722,7 @@ class ExecutorRequestQueue:
         timeout: Optional[datetime.timedelta],
         *,
         wait_for_batch: bool = True,
+        wait_for_batch_if_empty: bool = True,
         idle_tick: Optional[Callable[[],
                                      float]] = None) -> List[RequestQueueItem]:
         """Fetch requests from the queue with optional timeout.
@@ -729,6 +730,7 @@ class ExecutorRequestQueue:
         Args:
             timeout: Optional timeout for waiting on queue.
             wait_for_batch: Whether to wait for additional items to fill a batch.
+            wait_for_batch_if_empty: Whether to begin batch filling without an initial item.
             idle_tick: Optional callback used while blocked on an empty queue.
                 It runs before each wait and returns the seconds until it
                 should run again, so the caller can do periodic local work
@@ -758,7 +760,8 @@ class ExecutorRequestQueue:
         except queue.Empty:
             pass
 
-        if not wait_for_batch or self.batch_wait_timeout_ms == 0:
+        if (not wait_for_batch or self.batch_wait_timeout_ms == 0
+                or (not items and not wait_for_batch_if_empty)):
             return items
 
         # A non-blocking fetch returns what the queue holds when the caller

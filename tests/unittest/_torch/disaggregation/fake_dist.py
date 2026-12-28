@@ -127,6 +127,7 @@ class FakeDistRank:
     mapping: "Mapping"
     has_pp = False
     pp_size = 1
+    supports_single_round_broadcast = False
 
     def __init__(self, group: "FakeDistGroup", rank: int) -> None:
         self._group = group
@@ -154,6 +155,10 @@ class FakeDistRank:
             value,
             label=f"broadcast_int64(root={root}, prefer_cpu={prefer_cpu})",
         )[root]
+
+    def broadcast_or_none(self, value: object, root: int = 0) -> object:
+        """Model the single-round object transport, including an empty envelope."""
+        return self._gather(self._group.world_rendezvous(), "broadcast_or_none", value)[root]
 
     def tp_allgather(self, obj, *, small_payload: bool = False) -> list:
         return self._gather(self._group.tp_rendezvous(self.rank), "tp_allgather", obj)

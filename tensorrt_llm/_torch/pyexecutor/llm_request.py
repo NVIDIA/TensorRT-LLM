@@ -2363,7 +2363,14 @@ def executor_request_to_llm_request(
     llm_request.py_no_repeat_ngram_size = ngram_size if ngram_size else None
 
     llm_request.py_original_end_id = inputs.original_end_id
-    llm_request.py_disaggregated_params = inputs.disaggregated_params
+    disagg_params = inputs.disaggregated_params
+    if (llm_request_type == LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY
+            and not child_req_ids and disagg_params is not None
+            and disagg_params.disagg_request_id in (None, 0)):
+        # A family with children keeps its per-sequence keys and claims.
+        disagg_params = copy(disagg_params)
+        disagg_params.disagg_request_id = req_id
+    llm_request.py_disaggregated_params = disagg_params
     llm_request.py_conversation_params = inputs.conversation_params
     # Published by the attention-DP router before this conversion, if at all.
     llm_request.py_uncached_prefill_tokens = inputs.uncached_prefill_tokens

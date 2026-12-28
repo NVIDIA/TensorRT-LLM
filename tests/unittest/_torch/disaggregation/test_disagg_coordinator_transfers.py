@@ -16,12 +16,17 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from _torch.pyexecutor.executor_test_utils import make_partial_executor
 from coordinator_harness import CoordinatorHarness as _Harness
 from coordinator_harness import TransferRequest as _Request
 from fake_dist import FakeDistGroup
 
 from tensorrt_llm._torch.disaggregation import transceiver as transceiver_module
-from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus, WaitResult
+from tensorrt_llm._torch.disaggregation.base.transfer import (
+    SessionStatus,
+    WaitResult,
+    get_unique_rid,
+)
 from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import (
     CtxTransferStatus,
     GenTransferStatus,
@@ -29,9 +34,20 @@ from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import (
 from tensorrt_llm._torch.disaggregation.native.transfer import Receiver
 from tensorrt_llm._torch.disaggregation.orchestration import coordinator as coordinator_module
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
+from tensorrt_llm._torch.pyexecutor.disagg_adapter import (
+    PyExecutorEffects,
+    PyExecutorRequestRegistry,
+)
+from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestType, SamplingConfig
+from tensorrt_llm._torch.pyexecutor.llm_request import (
+    LlmRequest,
+    LlmRequestType,
+    SamplingConfig,
+    executor_request_to_llm_request,
+)
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+from tensorrt_llm._torch.pyexecutor.request_inputs import ExecutorRequest, PythonRequestInputs
 from tensorrt_llm._torch.pyexecutor.request_utils import RequestBroadcaster
 from tensorrt_llm._torch.pyexecutor.sampler.finish_reasons import (
     FinishReasonsHandler,
@@ -39,13 +55,133 @@ from tensorrt_llm._torch.pyexecutor.sampler.finish_reasons import (
 )
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
 from tensorrt_llm.bindings import LlmRequestState
-from tensorrt_llm.bindings.executor import ContextPhaseParams
+from tensorrt_llm.bindings.executor import ContextPhaseParams, FinishReason, Request, RequestType
+from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
 from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy
 
 pytestmark = pytest.mark.cpu_only
 
 
 # -- sending -----------------------------------------------------------------
+
+
+def _context_request_with_queue(supplied_id, num_return_sequences=1):
+    h = _Harness()
+    queue = ExecutorRequestQueue(h.dist, 8, False, 0)
+    params = DisaggregatedParams(
+        request_type="context_only",
+        disagg_request_id=supplied_id,
+        schedule_style=DisaggScheduleStyle.CONTEXT_FIRST,
+    )
+    native = Request(
+        input_token_ids=[1],
+        max_tokens=1,
+        sampling_config=SamplingConfig(num_return_sequences=num_return_sequences),
+        type=RequestType.REQUEST_TYPE_CONTEXT_ONLY,
+        disagg_request_id=supplied_id,
+    )
+    admitted = queue.enqueue_request(
+        ExecutorRequest(native, PythonRequestInputs(disaggregated_params=params))
+    )
+    item = queue.request_queue.get_nowait()
+    parent = executor_request_to_llm_request(item.id, item.request, item.child_req_ids or [], False)
+    assert admitted == item.id == parent.py_request_id
+    return h, queue, params, parent
+
+
+def _production_transfer_executor(h, transceiver, queue) -> PyExecutor:
+    executor = make_partial_executor(
+        dist=h.dist,
+        executor_request_queue=queue,
+        kv_cache_manager=h.kv_cache_manager,
+        kv_cache_transceiver=transceiver,
+        async_transfer_manager=h.transfers,
+        _staged_responses=[],
+        _staged_request_id_releases=[],
+        _is_preemption_pending=Mock(return_value=False),
+        _free_request_resources=Mock(),
+        _release_multimodal_resources=Mock(),
+    )
+    executor._disagg_coordinator = coordinator_module.DisaggTransferCoordinator(
+        transceiver=transceiver,
+        transfer_manager=h.transfers,
+        kv_cache_manager=h.kv_cache_manager,
+        dist=h.dist,
+        effects=PyExecutorEffects(executor),
+        registry=PyExecutorRequestRegistry(executor),
+        enable_attention_dp=False,
+    )
+    return executor
+
+
+@pytest.mark.parametrize("supplied_id", [0, None, 42], ids=["zero", "unset", "explicit"])
+def test_single_context_id_reaches_send_completion_and_retirement(monkeypatch, supplied_id) -> None:
+    h, queue, params, request = _context_request_with_queue(supplied_id)
+    request.context_current_position = request.prompt_len
+    request.finish_by_reason(FinishReason.LENGTH)
+    assert request.is_finished_due_to_length
+
+    transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._send_sessions = {}
+    transceiver._send_reqs = {}
+    transceiver._ever_had_send_session = False
+    transceiver._ctx_need_tp_sync = False
+    transceiver._ctx_need_pp_sync = False
+    transceiver._ctx_sync_over_cp = False
+    transceiver._agent_recovery = False
+    transceiver._dist = h.dist
+    transceiver._mapping = SimpleNamespace(rank=0, world_size=1, pp_size=1)
+    transceiver._transfer_worker = Mock()
+    transceiver._context_first_ownership = True
+    transceiver._context_first_ownership_logged = False
+    transceiver._create_cache_extent = Mock(
+        return_value=SimpleNamespace(local=SimpleNamespace(is_last=True))
+    )
+    transceiver._need_aux_transfer = Mock(return_value=False)
+    transceiver._enable_pipelined_transfer = False
+    transceiver._dp_rank = 0
+    transceiver._context_info_endpoint = ""
+    transceiver.kv_transfer_timeout_ms = None
+    sessions = []
+
+    def create_session(_request):
+        session = Mock(status=SessionStatus.TRANSFERRED, _enforce_physical_ownership=False)
+        session.is_completed.return_value = False
+        session.has_failed.return_value = False
+        session.wait_complete.return_value = WaitResult.COMPLETED
+        session.has_transferring_tasks.return_value = False
+        session.close.return_value = True
+        sessions.append(session)
+        return session
+
+    transceiver._transfer_worker.create_tx_session.side_effect = create_session
+    monkeypatch.setattr(transceiver_module.PeerPublish, "publish", lambda *_: None)
+    executor = _production_transfer_executor(h, transceiver, queue)
+    executor._response_channel.register([request.py_request_id], Mock())
+    executor.disagg.send_completed_context([request])
+    send_keys = set(transceiver._send_sessions)
+    assert h.transfers.requests_in_transfer()
+    for session in sessions:
+        session.is_completed.return_value = True
+    executor.disagg.reap_context_sends(0)
+
+    assert params.disagg_request_id == supplied_id
+    assert send_keys == {request.py_request_id}
+    assert len(sessions) == 1 and sessions[0].close.call_count == 1
+    assert not h.transfers.requests_in_transfer()
+    assert not queue._inflight_request_ids
+    assert not transceiver._send_sessions and not transceiver._send_reqs
+
+
+@pytest.mark.parametrize("supplied_id,expected", [(None, (8, 9)), (0, (0, 0))])
+def test_multi_context_keeps_its_existing_transfer_keys(supplied_id, expected) -> None:
+    _, queue, params, parent = _context_request_with_queue(supplied_id, 2)
+    (child,) = parent.child_requests
+
+    assert (get_unique_rid(parent), get_unique_rid(child)) == expected
+    assert (parent.py_request_id, child.py_request_id) == (8, 9)
+    assert params.disagg_request_id == supplied_id
+    assert queue._inflight_request_ids == {8, 9}
 
 
 def test_send_pins_blocks_before_the_final_slice_leaves() -> None:

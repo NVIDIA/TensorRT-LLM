@@ -40,6 +40,7 @@ from tensorrt_llm._torch.pyexecutor.llm_request import (
 from tensorrt_llm._torch.pyexecutor.py_executor import BatchStatePP, PyExecutor
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 from tensorrt_llm._torch.pyexecutor.request_inputs import ExecutorRequest, PythonRequestInputs
+from tensorrt_llm._torch.pyexecutor.request_utils import RequestBroadcaster
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.scheduler import (
     FCFSWaitingQueue,
@@ -120,6 +121,7 @@ def _make_executor() -> PyExecutor:
         has_cp_helix=False,
         mapping=SimpleNamespace(tp_group=[0]),
     )
+    engine.max_beam_width = 1
     engine.active_requests = []
     engine.canceled_req_ids = []
     engine.waiting_queue = FCFSWaitingQueue()
@@ -1599,6 +1601,138 @@ def test_ray_broadcast_transport_remains_shared_while_owner_is_busy() -> None:
     assert root.executor_request_queue.get_from_request_queue.call_args.args[
         0
     ] == datetime.timedelta(seconds=1200)
+
+
+def test_ray_transfer_poll_moves_peer_to_cpu_before_host_wait() -> None:
+    group = FakeDistGroup(2, 2)
+    engines = [_make_executor(), _make_executor()]
+    cpu_probes = [[], []]
+    for rank, engine in enumerate(engines):
+        dist = group.rank(rank)
+        dist.supports_single_round_broadcast = True
+        dist.mapping = SimpleNamespace(tp_group=[0, 1], pp_rank=0, cp_rank=0)
+        original_broadcast_int64 = dist.broadcast_int64
+
+        def record_probe(
+            values, root=0, prefer_cpu=False, rank=rank, broadcast=original_broadcast_int64
+        ):
+            cpu_probes[rank].append(prefer_cpu)
+            return broadcast(values, root=root, prefer_cpu=prefer_cpu)
+
+        dist.broadcast_int64 = record_probe
+        engine.dist = dist
+        engine._disable_mpi = True
+        engine.request_broadcaster = RequestBroadcaster(dist, engine.hang_detector)
+        engine.executor_request_queue.get_from_request_queue = Mock(return_value=[])
+        engine.kv_cache_transceiver = SimpleNamespace(
+            kv_transfer_poll_interval_ms=5000, has_pending_agent_recovery=False
+        )
+        engine.async_transfer_manager = SimpleNamespace(
+            requests_in_transfer=lambda: {42: object()},
+            has_any_inflight_requests=lambda: True,
+        )
+        engine._disagg_coordinator = Mock(has_retiring_gen_receives=False)
+        engine._has_pending_context_retirement = Mock(return_value=False)
+
+    envelope = RequestQueueItem(42)
+    group.run(
+        lambda rank: engines[rank].request_broadcaster.broadcast(
+            [envelope] if rank == 0 else [], prefer_cpu=True, coordinate_idle=True
+        )
+    )
+    assert all(not engine.request_broadcaster.prefer_cpu_next for engine in engines)
+
+    def fetch(rank):
+        engine = engines[rank]
+        engine._fetch_and_enqueue_requests(engine.waiting_queue, 0)
+
+    group.run(fetch)
+    assert engines[0].executor_request_queue.get_from_request_queue.call_args.args[
+        0
+    ] == datetime.timedelta(0)
+    assert all(engine.request_broadcaster.prefer_cpu_next for engine in engines)
+
+    group.run(fetch)
+    assert engines[0].executor_request_queue.get_from_request_queue.call_args.args[
+        0
+    ] == datetime.timedelta(seconds=5)
+    assert [probes[-1] for probes in cpu_probes] == [True, True]
+    assert all(group.rank(rank).calls[-1][0] == "broadcast_int64" for rank in range(2))
+
+    # An ordinary idle pass can also wait to fill a batch after its initial
+    # nonblocking read. The transport transition must precede that second wait.
+    for engine in engines:
+        engine.kv_cache_transceiver = None
+        engine.async_transfer_manager = SimpleNamespace(
+            requests_in_transfer=lambda: {}, has_any_inflight_requests=lambda: False
+        )
+        engine.executor_request_queue.batch_wait_timeout_ms = 250
+    group.run(
+        lambda rank: engines[rank].request_broadcaster.broadcast(
+            [RequestQueueItem(43)] if rank == 0 else [],
+            prefer_cpu=True,
+            coordinate_idle=True,
+        )
+    )
+    assert all(not engine.request_broadcaster.prefer_cpu_next for engine in engines)
+    root_queue = engines[0].executor_request_queue
+    real_fetch = ExecutorRequestQueue.get_from_request_queue.__get__(root_queue)
+    requested_waits = []
+
+    def empty_get(block=True, timeout=None):
+        if timeout is not None and timeout > 0:
+            requested_waits.append(timeout)
+        raise Empty
+
+    with (
+        patch.object(root_queue, "get_from_request_queue", wraps=real_fetch),
+        patch.object(root_queue.request_queue, "get", side_effect=empty_get),
+    ):
+        group.run(fetch)
+        assert requested_waits == []
+        assert all(engine.request_broadcaster.prefer_cpu_next for engine in engines)
+
+        probe_counts = [len(probes) for probes in cpu_probes]
+        group.run(fetch)
+        assert requested_waits[0] == pytest.approx(1200.0)
+        assert [len(probes) for probes in cpu_probes] == [n + 1 for n in probe_counts]
+        assert [probes[-1] for probes in cpu_probes] == [True, True]
+
+    # A ready item keeps the configured fill wait. The second arrives during
+    # that read, so both requests use the existing nonempty GPU envelope.
+    group.run(
+        lambda rank: engines[rank].request_broadcaster.broadcast(
+            [RequestQueueItem(44)] if rank == 0 else [],
+            prefer_cpu=True,
+            coordinate_idle=True,
+        )
+    )
+    assert all(not engine.request_broadcaster.prefer_cpu_next for engine in engines)
+    root_queue.max_batch_size = 2
+    first_id = root_queue.enqueue_request(_request(client_id=201))
+    real_get = root_queue.request_queue.get
+    second_ids = []
+    fill_waits = []
+    probe_counts = [len(probes) for probes in cpu_probes]
+
+    def fill_get(block=True, timeout=None):
+        if block and timeout is not None and timeout > 0:
+            fill_waits.append(timeout)
+            if not second_ids:
+                second_ids.append(root_queue.enqueue_request(_request(client_id=202)))
+        return real_get(block=block, timeout=timeout)
+
+    with (
+        patch.object(root_queue, "get_from_request_queue", wraps=real_fetch),
+        patch.object(root_queue.request_queue, "get", side_effect=fill_get),
+    ):
+        group.run(fetch)
+    assert fill_waits and 0 < fill_waits[0] <= 0.25
+    assert [item.id for item in engines[0].waiting_queue] == [first_id, *second_ids]
+    assert [item.id for item in engines[1].waiting_queue] == [first_id, *second_ids]
+    assert [len(probes) for probes in cpu_probes] == probe_counts
+    assert all(group.rank(rank).calls[-1][0] == "broadcast_or_none" for rank in range(2))
+    assert all(not engine.request_broadcaster.prefer_cpu_next for engine in engines)
 
 
 @pytest.mark.parametrize("tp_size,cp_size", [(2, 1), (1, 2)])

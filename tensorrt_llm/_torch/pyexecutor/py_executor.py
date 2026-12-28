@@ -2930,7 +2930,10 @@ class PyExecutor:
             self.disagg.release_transfer(request)
             return
         if self.async_transfer_manager.end_transfer(request):
-            self._terminate_request(request)
+            if request.py_request_terminated:
+                self._retire_request_id_if_unowned(request)
+            else:
+                self._terminate_request(request)
 
     def _flush_pending_transfer_responses(self, merge: bool = False):
         """Enqueue responses buffered by rank-divergent executor paths.
@@ -10645,7 +10648,7 @@ class PyExecutor:
                 del holds[request_key]
                 retired_request = parked.pop(request_key, None)
                 if retired_request is not None:
-                    self._notify_request_id_retirement(retired_request)
+                    self._retire_request_id_if_unowned(retired_request)
 
     def _executor_loop_overlap(self) -> None:
         torch.cuda.set_device(self.device_id)
@@ -12057,8 +12060,13 @@ class PyExecutor:
                     seconds=_BENCHMARK_STAGE_STALL_WARN_SECONDS / 2)
                 timeout = wake if timeout is None else min(timeout, wake)
 
-        if (coordinate_ray_idle and idle
-                and not self.request_broadcaster.prefer_cpu_next):
+        ray_wait_after_fetch = (coordinate_ray_idle and self.dist.rank == 0
+                                and (timeout is None
+                                     or timeout.total_seconds() > 0))
+        ray_transport_transition = (
+            ray_wait_after_fetch
+            and not self.request_broadcaster.prefer_cpu_next)
+        if ray_transport_transition:
             timeout = datetime.timedelta(0)
 
         # Fetch requests from rank 0
@@ -12080,6 +12088,8 @@ class PyExecutor:
                      or pp_termination_ready or self.is_shutdown or
                      (self._benchmark_sweep and self._benchmark_stage_draining))
             }
+            if ray_transport_transition and not new_requests:
+                fetch_kwargs["wait_for_batch_if_empty"] = False
             if idle_tick is not None:
                 fetch_kwargs["idle_tick"] = idle_tick
             self._fetch_may_block = (timeout is None
@@ -12139,7 +12149,7 @@ class PyExecutor:
         }
         if coordinate_ray_idle:
             broadcast_kwargs["coordinate_idle"] = True
-            broadcast_kwargs["idle_after_fetch"] = idle
+            broadcast_kwargs["idle_after_fetch"] = ray_wait_after_fetch
         if use_hint and new_requests_hint > 0:
             # Every rank agrees rank 0 holds requests: skip the count probe.
             broadcast_kwargs["known_nonempty"] = True
@@ -16503,15 +16513,22 @@ class PyExecutor:
         if getattr(request, "py_encoder_output", None) is not None:
             request.py_encoder_output = None
             request.py_encoder_output_ready_event = None
+        self._retire_request_id_if_unowned(request)
+        request.py_request_terminated = True
+
+    def _retire_request_id_if_unowned(self, request: LlmRequest) -> None:
+        """Retire an ID after overlapping work and transfer claims have ended."""
         if request.is_dummy or request.py_request_id_release_notified:
-            request.py_request_terminated = True
             return
         if self._overlap_request_id_holds.get(id(request), 0):
             self._overlap_deferred_request_id_releases[id(request)] = request
-        else:
-            self._notify_request_id_retirement(request)
+            return
+        transfers = getattr(self, "async_transfer_manager", None)
+        if (transfers is not None
+                and request.py_request_id in transfers.requests_in_transfer()):
+            return
+        self._notify_request_id_retirement(request)
         request.py_request_id_release_notified = True
-        request.py_request_terminated = True
 
     def _notify_request_id_retirement(self, request: LlmRequest) -> None:
         """Report local retirement and release an eligible response route."""

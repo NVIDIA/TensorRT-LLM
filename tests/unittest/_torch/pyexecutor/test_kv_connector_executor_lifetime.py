@@ -19,14 +19,16 @@ from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
     CONTROL_REQUEST_ID,
     PREFIX_LOAD_COMPLETION_REQUEST_ID,
     SHUTDOWN_REQUEST_ID,
+    ExecutorRequestQueue,
     RequestQueueItem,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor, _failed_kv_connector_executors
+from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 from tensorrt_llm._torch.pyexecutor.request_utils import RequestBroadcaster
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm.bindings import LlmRequestState
-from tensorrt_llm.bindings.executor import FinishReason
+from tensorrt_llm.bindings.executor import FinishReason, Request, SamplingConfig
 
 pytestmark = pytest.mark.cpu_only
 
@@ -90,6 +92,7 @@ def _request(request_id: int = 1) -> SimpleNamespace:
         state=LlmRequestState.CONTEXT_INIT,
         is_child=False,
         is_dummy_request=False,
+        is_dummy=False,
         py_connector_load_failed=False,
         is_finished=False,
         py_decoding_iter=0,
@@ -359,6 +362,91 @@ def test_legacy_pinned_save_keeps_its_existing_early_teardown() -> None:
     executor._terminate_request(request)
 
     executor._do_terminate_request.assert_called_once_with(request)
+
+
+@pytest.mark.parametrize("overlap_hold", [False, True], ids=["plain", "overlap"])
+def test_legacy_connector_save_keeps_id_until_completion(overlap_hold: bool) -> None:
+    executor = _executor()
+    executor._is_kv_manager_v2 = False
+    executor._disagg_coordinator = Mock()
+    executor._disagg_coordinator.defer_gen_termination.return_value = False
+    executor._do_terminate_request = MethodType(PyExecutor._do_terminate_request, executor)
+    executor._release_transfer = MethodType(PyExecutor._release_transfer, executor)
+    executor._free_request_resources = Mock()
+    executor._release_multimodal_resources = Mock()
+    executor._overlap_request_id_holds = {}
+    executor._overlap_deferred_request_id_releases = {}
+    executor._staged_responses = []
+    executor._staged_request_id_releases = []
+    executor._response_channel = ResponseChannel()
+    executor.executor_request_queue = ExecutorRequestQueue(executor.dist, 8, False, 0)
+    executor.async_transfer_manager = AsyncTransferManager(
+        SimpleNamespace(resource_managers={}), should_store_blocks=False
+    )
+    executor.kv_cache_manager.get_cache_indices.return_value = [1]
+
+    saves = {}
+    offered = []
+    finished = []
+    connector = executor.kv_connector_manager
+    connector.has_outstanding_save.side_effect = lambda request_id: request_id in saves
+
+    def offer(req, _cache_block_ids, _by_layer_group):
+        saves[req.request_id] = req
+        offered.append(req.request_id)
+        return True
+
+    def take_finished():
+        ready = list(finished)
+        finished.clear()
+        for req in ready:
+            saves.pop(req.request_id)
+        return ready
+
+    connector.request_finished.side_effect = offer
+    connector.get_finished.side_effect = take_finished
+    queue = executor.executor_request_queue
+    first_id = queue.enqueue_request(
+        Request(
+            input_token_ids=[1], max_tokens=1, sampling_config=SamplingConfig(), disagg_request_id=8
+        )
+    )
+    queue.request_queue.get_nowait()
+    first = _request(first_id)
+    first.is_finished = True
+    held_batch = ScheduledRequests()
+    if overlap_hold:
+        held_batch.context_requests.append(first)
+        executor._hold_overlap_request_ids(held_batch)
+    executor._start_connector_async_save(first)
+    executor._terminate_request(first)
+    if overlap_hold:
+        executor._release_overlap_request_id_holds(held_batch)
+    assert first.py_request_terminated
+    executor._free_request_resources.assert_called_once_with(first)
+
+    second_id = queue.enqueue_request(
+        Request(
+            input_token_ids=[1], max_tokens=1, sampling_config=SamplingConfig(), disagg_request_id=0
+        )
+    )
+    queue.request_queue.get_nowait()
+    second = _request(second_id)
+    second.is_finished = True
+    executor._start_connector_async_save(second)
+    executor._terminate_request(second)
+    assert (first_id, second_id) == (8, 9)
+    assert offered == [8, 9]
+    assert not first.py_request_id_release_notified
+    assert queue._inflight_request_ids == {8, 9}
+
+    finished.append(first)
+    executor._kv_connector_terminate_requests()
+    assert queue._inflight_request_ids == {9}
+    finished.append(second)
+    executor._kv_connector_terminate_requests()
+    assert queue._inflight_request_ids == set()
+    assert not executor.async_transfer_manager.has_any_inflight_requests()
 
 
 def test_control_drain_waits_for_detached_connector_load() -> None:
