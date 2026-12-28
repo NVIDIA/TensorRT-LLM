@@ -287,6 +287,17 @@ class Buffers:
         self._lock = threading.RLock()
         self._in_use_depth = 0
         self._pending_clear_pools: set[GraphPoolHandle] = set()
+        self._release_hooks: list[Callable[[Optional[set[int]]], None]] = []
+
+    def register_release_hook(
+            self, hook: Callable[[Optional[set[int]]], None]) -> None:
+        """Register a callback invoked inside ``release_guard()`` when blocks are freed.
+
+        The hook receives the set of released ``untyped_storage().data_ptr()``
+        values, or ``None`` for full-cache invalidation during ``clear_all()``.
+        """
+        with self._lock:
+            self._release_hooks.append(hook)
 
     @staticmethod
     def _view_as(buffer: torch.Tensor, target_shape: list[int],
@@ -302,8 +313,10 @@ class Buffers:
         return buffer[:required_memory_size].view(target_dtype).view(
             target_shape)
 
-    def _release_blocks(self, should_release: Callable[[BufferBlock],
-                                                       bool]) -> int:
+    def _release_blocks(self,
+                        should_release: Callable[[BufferBlock], bool],
+                        *,
+                        notify_all: bool = False) -> int:
         """Release blocks matching ``should_release`` and prune empty entries.
 
         Counts as an active use so a re-entrant ``clear_for_pool`` (for example
@@ -313,9 +326,12 @@ class Buffers:
         Returns:
             Total bytes of blocks released from the pool.
         """
-        if not self.buffers:
+        if not self.buffers and not (notify_all and self._release_hooks):
             return 0
         released_bytes = 0
+        released_storages: Optional[set[int]] = (set() if
+                                                 (self._release_hooks
+                                                  and not notify_all) else None)
         self._in_use_depth += 1
         try:
             with release_guard():
@@ -324,6 +340,9 @@ class Buffers:
                     for block in blocks:
                         if should_release(block):
                             released_bytes += block.buffer.numel()
+                            if released_storages is not None:
+                                released_storages.add(
+                                    block.buffer.untyped_storage().data_ptr())
                             del block.buffer
                         else:
                             remaining.append(block)
@@ -331,6 +350,12 @@ class Buffers:
                         self.buffers[buffer_name] = remaining
                     else:
                         del self.buffers[buffer_name]
+                if notify_all and self._release_hooks:
+                    for hook in tuple(self._release_hooks):
+                        hook(None)
+                elif released_storages:
+                    for hook in tuple(self._release_hooks):
+                        hook(released_storages)
         finally:
             self._in_use_depth -= 1
         return released_bytes
@@ -476,6 +501,9 @@ class Buffers:
                                              tensor_shape, dtype)
 
                     if not is_capturing:
+                        released_storages: Optional[set[int]] = (
+                            set() if self._release_hooks else None)
+                        needs_empty_cache = False
                         with release_guard():
                             for block in list(candidate_blocks):
                                 if (not block.is_reserved
@@ -484,11 +512,20 @@ class Buffers:
                                              == target_device)):
                                     # Need to call del BufferBlock.buffer, otherwise memory isn't
                                     # released and OOM may happen.
+                                    if released_storages is not None:
+                                        released_storages.add(
+                                            block.buffer.untyped_storage(
+                                            ).data_ptr())
                                     buffer_size = block.buffer.numel()
                                     del block.buffer
                                     if buffer_size >= 1024 * 1024 * 1024:
-                                        torch.cuda.empty_cache()
+                                        needs_empty_cache = True
                                     candidate_blocks.remove(block)
+                            if released_storages:
+                                for hook in tuple(self._release_hooks):
+                                    hook(released_storages)
+                            if needs_empty_cache:
+                                torch.cuda.empty_cache()
 
                     # No suitable buffer was found, so allocate a new one.
                     # The new buffer is created with uint8 to represent raw bytes.
@@ -545,10 +582,12 @@ class Buffers:
         if _is_finalizing():
             self.buffers.clear()
             self._pending_clear_pools.clear()
+            for hook in tuple(self._release_hooks):
+                hook(None)
             return
         with defer_cyclic_gc():
             with self._lock:
-                self._release_blocks(lambda _block: True)
+                self._release_blocks(lambda _block: True, notify_all=True)
                 self._flush_pending_pool_clears()
 
     def clear_for_pool(self, pool: Optional[GraphPoolLike]) -> None:

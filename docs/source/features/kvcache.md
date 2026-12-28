@@ -460,6 +460,13 @@ When offloading is enabled, `KvCacheConfig.cold_tier_offload_min_priority` contr
 
 With the V2 KV cache manager, `host_cache_bind_to_gpu_numa_node: true` (prototype) allocates the host tier only on the GPU's host NUMA node, reclaiming page cache there instead of spilling to another node. When the binding cannot be honored, startup fails instead of falling back, for example when a GPU reports no host NUMA node or a node cannot hold the host tiers of all the ranks bound to it.
 
+The V2 KV cache manager also automatically enables internal block-granular deferred decode resize on eligible GPU-only configurations (`KVCacheManagerV2` and opted-in subclasses such as `CSA2CacheManager`, non-draft, `max_beam_width == 1`, `tokens_per_block > 1`, `enable_block_reuse: false`, no cache tier below GPU, `enable_kv_pool_rebalance: false`, `enable_swa_scratch_reuse: false`, and without KV sharing, helix CP, connectors, sparse offload, history-managing KV compression, or fresh-page fill), rounding decode capacity growth to block boundaries and deferring per-step history synchronization until the next block growth or exact per-lifecycle SWA stale-block boundary.
+
+In addition, V2 provides opt-in (default-off, prototype) `KvCacheConfig` options for remote donation selection and disaggregated admission preallocation:
+
+- `remote_cache_config.donor.ranks` (default `None`, prototype): restricts remote KV cache donation to the listed per-server MPI ranks (`mapping.rank`), skips donation on unlisted ranks, and adjusts automatic host-tier sizing to subtract only donating co-located ranks. When using `remote_cache_config.level.expected.num_donors`, set it to the count of donating ranks across all servers so capacity rendezvous does not wait on skipped ranks.
+- `disagg_gen_prealloc_tokens` (default `0`, prototype): preallocates extra tokens on disaggregated generation admission, consumes that credit across early decode steps (returning speculative `rewind_len` back to credit rather than shrinking preallocated blocks), falls back to the base target under tight GPU memory, and reclaims unused preallocated blocks on demand if another active or resuming request needs GPU pages or resume headroom. It is ignored with a one-time warning on generation workers when `enable_block_reuse: true` (the default), `pipeline_parallel_size > 1`, draft managers, helix CP, sparse KV offload, SWA scratch reuse, history-managing KV cache compression such as TriAttention, or a custom `prepare_disagg_gen_init` admission gate such as Kimi K3.1's decode headroom gate is active.
+
 Here is an [example](../../../examples/llm-api/llm_kv_cache_offloading.py) to show how to enable host offloading.
 
 ### Offloading to Disk (KV Cache Manager V2)

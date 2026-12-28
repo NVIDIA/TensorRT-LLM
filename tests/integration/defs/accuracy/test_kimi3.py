@@ -756,9 +756,7 @@ class TestKimiK3DSpark(LlmapiAccuracyTestHarness):
             cuda_graph_config=CudaGraphConfig(max_batch_size=8),
             # K3's NVFP4 routed experts on the fused-comm MegaMoE CuteDSL
             # kernels; TestKimiK3 covers them on TRTLLM-Gen.
-            moe_config=MoeConfig(
-                tactic="cutedsl.mega_moe", max_num_tokens=33024, use_low_precision_moe_combine=True
-            ),
+            moe_config=MoeConfig(tactic="cutedsl.mega_moe", max_num_tokens=33024),
             kv_cache_config=kv_cache_config,
             max_stats_len=-1,
             enable_iter_perf_stats=True,

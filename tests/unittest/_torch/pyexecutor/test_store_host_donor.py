@@ -92,9 +92,9 @@ def reset(monkeypatch):
     monkeypatch.delenv(shd.DISABLE_ENV, raising=False)
     monkeypatch.delenv(shd.MASTER_ENV, raising=False)
     monkeypatch.delenv(shd.CONFIG_PATH_ENV, raising=False)
-    # The EGM switch is read from the environment, and its latch writes MC_*
-    # variables; setenv first, so teardown restores keys the latch creates.
-    for name in (shd.STORE_EGM_ENV, *shd._EGM_ENV_SET, *shd._EGM_ENV_POP):
+    # The EGM latch writes MC_* variables; setenv first, so teardown restores
+    # keys the latch creates.
+    for name in (*shd._EGM_ENV_SET, *shd._EGM_ENV_POP):
         monkeypatch.setenv(name, "")
         monkeypatch.delenv(name)
     yield
@@ -1799,28 +1799,49 @@ def test_fleet_vote_and_late_phase():
     # lending here too, before the late shares; a peer elsewhere does not.
     import platform
 
+    # The node's first rank names the marker scope on every rank there.
     stopped = []
     for host, expect in ((platform.node(), ["egm_uncharged"]), ("other-host", [])):
         calls.clear()
         stopped.clear()
+        scopes = []
         donor = SimpleNamespace(
             wait_startup=lambda: calls.append("wait"),
             register_late=lambda: calls.append("late"),
             late_delay_seconds=0.0,
             egm=True,
             egm_stop=None,
+            egm_scope_token="mine",
+            set_egm_scope=scopes.append,
             stop_lending=stopped.append,
         )
         votes = ScriptedDist(
             [
                 [None, None],
-                [None, (host, "egm_uncharged")],
+                [None, (host, "egm_uncharged", "peer")],
                 [None, None],
-                [None, (host, None)],
             ]
         )
         creator._register_store_host_donor_late(executor, donor, votes)
-        assert stopped == expect and calls == ["wait", "late"]
+        assert stopped == expect and calls == ["wait", "late"] and votes.answers == []
+        assert scopes == ["mine"]
+
+    # A follower adopts the token of an earlier rank on its node, not its own.
+    scopes = []
+    follower = SimpleNamespace(
+        egm=True,
+        egm_stop=None,
+        egm_scope_token="mine",
+        set_egm_scope=scopes.append,
+        stop_lending=stopped.append,
+    )
+
+    class FollowerDist:
+        def allgather(self, obj):
+            return [("other-host", None, "far"), (platform.node(), None, "first"), obj]
+
+    creator._share_egm_stop(follower, FollowerDist())
+    assert scopes == ["first"]
 
     with pytest.raises(RuntimeError, match="other ranks"):
         creator._fleet_vote(FakeDist(0, ["rank 3: boom"]), lambda: None)
@@ -1849,6 +1870,32 @@ def test_fleet_vote_and_late_phase():
     assert len(gathered) == 1 and gathered[0].startswith("rank 0:")
 
 
+def test_the_donor_reads_the_client_config_an_external_launcher_provisioned(monkeypatch, tmp_path):
+    """A rank without MOONCAKE_CONFIG_PATH finds the connector's config in run_dir."""
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import config as store_config
+
+    creator = _creator()
+    run_dir = tmp_path
+    rendered = run_dir / store_config.CLIENT_CONFIG_NAME
+    rendered.write_text("{}")
+    llm_args = SimpleNamespace(
+        kv_connector_config=SimpleNamespace(mooncake_store=SimpleNamespace(run_dir=str(run_dir)))
+    )
+    monkeypatch.delenv(store_config.CONFIG_PATH_ENV, raising=False)
+    environ = creator._donor_environ(llm_args)
+    assert environ[store_config.CONFIG_PATH_ENV] == str(rendered)
+    # An inherited config wins, and a server without the block changes nothing.
+    monkeypatch.setenv(store_config.CONFIG_PATH_ENV, "/elsewhere.json")
+    assert creator._donor_environ(llm_args) is None
+    monkeypatch.delenv(store_config.CONFIG_PATH_ENV)
+    assert creator._donor_environ(SimpleNamespace(kv_connector_config=None)) is None
+    # The connector's protocol comes from the same file; absent means rdma.
+    assert creator._connector_protocol(llm_args) == "rdma"
+    rendered.write_text('{"protocol": "nvlink"}')
+    assert creator._connector_protocol(llm_args) == "nvlink"
+    assert creator._connector_protocol(SimpleNamespace(kv_connector_config=None)) is None
+
+
 def test_start_vote_fails_every_rank_before_model_load(monkeypatch):
     creator = _creator()
     monkeypatch.setattr(creator, "mpi_disabled", lambda: False)
@@ -1864,21 +1911,19 @@ def test_start_vote_fails_every_rank_before_model_load(monkeypatch):
     detect = SimpleNamespace(numa_nodes=None)
     assert creator._start_store_host_donor(None, FakeDist(0, ["unused"]), 0) is None
     assert started == []
-    ok = ScriptedDist([[None, (host, None, False, False)], [None, None]])
+    ok = ScriptedDist([[None, (host, None, False)], [None, None]])
     assert creator._start_store_host_donor(fixed, ok, 0) == "donor"
     # Another rank failed to start: this rank fails too instead of loading the model.
-    other = ScriptedDist([[None, (host, None, False, False)], [None, "rank 3: no NUMA node"]])
+    other = ScriptedDist([[None, (host, None, False)], [None, "rank 3: no NUMA node"]])
     with pytest.raises(RuntimeError, match="other ranks"):
         creator._start_store_host_donor(fixed, other, 0)
 
     # Detected sockets: ranks on one host must agree before any rank plans.
     started.clear()
-    agree = ScriptedDist(
-        [[None, (host, [0, 1], False, False), ("other", [0], False, False)], [None, None, None]]
-    )
+    agree = ScriptedDist([[None, (host, [0, 1], False), ("other", [0], False)], [None, None, None]])
     assert creator._start_store_host_donor(detect, agree, 0) == "donor"
     assert started[0]["numa_nodes"] == [0, 1]
-    split = ScriptedDist([[None, (host, [1], False, False)], [None, None]])
+    split = ScriptedDist([[None, (host, [1], False)], [None, None]])
     with pytest.raises(ValueError, match="different CPU NUMA nodes"):
         creator._start_store_host_donor(detect, split, 0)
     assert split.answers == []  # the refusal was voted on, not raised before the vote
@@ -1902,7 +1947,7 @@ def test_start_vote_fails_every_rank_before_model_load(monkeypatch):
             order.append("allgather")
             return super().allgather(obj)
 
-    broken = OrderedDist([[None, (host, None, False, False)], [None, None]])
+    broken = OrderedDist([[None, (host, None, False)], [None, None]])
     with pytest.raises(OSError, match="no sysfs"):
         creator._start_store_host_donor(detect, broken, 0)
     assert order == ["split", "allgather", "allgather"] and broken.answers == []
@@ -1912,7 +1957,7 @@ def test_start_vote_fails_every_rank_before_model_load(monkeypatch):
     started.clear()
     monkeypatch.setattr(creator, "local_mpi_size", lambda: 8)
     monkeypatch.setattr(creator, "local_mpi_comm", lambda: SimpleNamespace(Get_rank=lambda: 5))
-    ok = ScriptedDist([[None, (host, None, False, False)], [None, None]])
+    ok = ScriptedDist([[None, (host, None, False)], [None, None]])
     assert creator._start_store_host_donor(fixed, ok, 5) == "donor"
     assert (started[0]["local_rank"], started[0]["local_size"]) == (5, 8)
 
@@ -1925,7 +1970,7 @@ def test_mpi_disabled_rank_refuses_before_planning(monkeypatch):
     host = creator.platform.node()
     fixed = SimpleNamespace(numa_nodes=[0, 1])
     # Node-local rank and size are not consistent without MPI: refuse before planning.
-    dist = ScriptedDist([[None, (host, None, False, False)], [None, None]])
+    dist = ScriptedDist([[None, (host, None, False)], [None, None]])
     with pytest.raises(ValueError, match="TLLM_DISABLE_MPI"):
         creator._start_store_host_donor(fixed, dist, 0)
     assert started == []
@@ -1940,13 +1985,13 @@ def test_kill_switch_must_agree_across_ranks(monkeypatch):
     fixed = SimpleNamespace(numa_nodes=[0, 1])
     host = creator.platform.node()
     # This rank is enabled, another is disabled: every rank fails, none starts.
-    mixed = ScriptedDist([[None, (host, None, True, False)], [None, None]])
+    mixed = ScriptedDist([[None, (host, None, True)], [None, None]])
     with pytest.raises(ValueError, match="differs across ranks"):
         creator._start_store_host_donor(fixed, mixed, 0)
     assert mixed.answers == []
     # Disabled everywhere: every rank skips the donor, with no vote.
     monkeypatch.setenv(shd.DISABLE_ENV, "1")
-    off = ScriptedDist([[None, (host, None, True, False)]])
+    off = ScriptedDist([[None, (host, None, True)]])
     assert creator._start_store_host_donor(fixed, off, 0) is None
     assert off.answers == []
     # The node split is collective, so a disabled rank takes it too; nothing started.

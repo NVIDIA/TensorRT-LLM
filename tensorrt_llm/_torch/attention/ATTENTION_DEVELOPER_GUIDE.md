@@ -386,11 +386,11 @@ subtracted from that earlier peak. The fixed reserve also covers one prefill
 indexer group's FP32 logits, whose width follows the attended prefix; the MQA
 logits element budget and the step's query rows bound them.
 The attended-KV admission cap applies to the prefix gather, independently of
-the fixed graph arena. The attention-DP minimum-KV-split scratch of
-`fmha/gqa_decode.py` needs no declaration: it is sized by the largest
-generation CUDA-graph batch, which graph warmup runs before KV-cache sizing,
-and larger eager batches keep FlashInfer's split heuristic. Projection and
-native/provider scratch still require representative peak-memory profiling.
+the fixed graph arena. The attention-DP minimum-KV-split workspace in
+`fmha/gqa_decode.py` needs no declaration. Graph warmup sizes it for the
+largest generation CUDA graph batch before KV cache sizing.
+For larger eager batches, the selected kernel determines the KV split.
+Projection and native kernel workspaces still need representative peak-memory profiling.
 
 ### 2.4 Capability reference
 
@@ -406,7 +406,7 @@ metadata and cache behavior.
 
 ### 3.1 Metadata families
 
-All backend metadata types inherit from `AttentionMetadata`. The base contract
+In v1, backend metadata types inherit from `AttentionMetadata`. The base contract
 includes sequence-length and request-level state, KV-cache manager and
 parameters, runtime feature flags, and optional CUDA-graph buffer management.
 A backend may declare graph variants (`GraphVariant`), further dimensions its
@@ -490,6 +490,33 @@ Uniform indexer scheduling uses the runtime query width, not the persistent
 draft-cap allocation width. Ragged generation is not supported with FlashMLA:
 its tile schedule uses a request-major scalar query width, so the backend
 rejects that combination before scheduling or dispatch.
+
+#### 3.1.2 Attention metadata v2
+
+Set `TRTLLM_ATTENTION_METADATA_VERSION=v2` before engine construction to use
+the [v2 metadata package](metadata/). The default is `v1`.
+[The engine builder](../pyexecutor/engine/metadata.py) selects one metadata
+class per feature and returns `TrtllmCoreMetadata` to the decoder.
+
+- Put engine settings in `MetadataConfig` and step inputs in `BatchInputs`.
+  Declare dependencies in the feature class's `requires` tuple.
+  [The registry](metadata/base.py) constructs dependencies first.
+  Each step, `prepare_all(inputs)` calls each feature's `prepare(inputs)`
+  in dependency order.
+- Give each public field one owner. The registry routes reads and writes
+  by field name to that owner. Use `get_metadata(FeatureClass)` to access
+  an attached instance. It returns `None` for an absent feature.
+- Declare draft dependencies on each [draft subclass](metadata/draft/).
+  The worker calls the `_all` dispatchers for the draft loop and each step.
+  They call the `begin_*` hooks in dependency order and the `end_*` hooks
+  in reverse order.
+
+The builder supports dense TRTLLM attention, MLA, DeepSeek-V4, CSA2 and
+MiniMax-M3. Supported draft modes include one-model MTP-Eagle and Eagle3,
+DFlash, DSpark and suffix automata. The builder raises
+`UnsupportedMetadataConfiguration` for unsupported combinations, including
+CSA2 with MTP-Eagle, tree drafting, ragged verification, beam search and Helix.
+Multi-query speculative attention requires an SM100-family GPU.
 
 ### 3.2 KV-cache and decode-time semantics
 
@@ -603,16 +630,10 @@ constructing fresh library instances and starting with an empty selection cache.
 `TrtllmAttention` prepares the per-forward state and executes the library that
 the manager selects.
 
-Libraries with a shared JIT module can implement `Fmha.can_prewarm()` and
-`Fmha.prewarm()`. The first checks static layer, dtype and page-size eligibility
-from `FmhaPrewarmConfig`; it does not replace request-level selection.
-Under pipeline parallelism, decoder warmup finds backend attributes on modules
-with retained projection weights, including MLA's `mqa`/`mha` and cross-attention,
-and asks each manager to prewarm its eligible libraries. A shared set limits
-each library to one attempt across the rank's layers. Failures are logged and
-deferred to first use, and all TP peers synchronize before the first forward.
-FlashInfer's decode, prefill and MLA getters load the same `fmha_gen` JIT spec,
-so its prewarm invokes one getter to build the shared library.
+Decoder startup no longer calls `Fmha.can_prewarm()` or `Fmha.prewarm()`.
+For model-specific decode kernels, implement
+`prewarm_decode_kernels(max_num_tokens: int, verify_batches: bool) -> int`
+on the model module. Return the number of kernels that the module compiled.
 
 The native attention op exposes each of its kernel libraries as its own FMHA
 library: `TrtllmGenFmha`, `FlashMlaFmha`, `XqaFmha`, `FmhaV2Fmha`, `MmhaFmha`
@@ -707,11 +728,21 @@ cache arena (§3.2.5).
 
 Each FMHA library exposes `is_available()`
 for module/static environment checks and `is_supported()` for per-forward
-request checks. `AttentionForwardArgs.sparse_runtime_params` is the sole
-per-call lowered sparse runtime carrier and defaults to an empty
-`SparseRuntimeParams()`. The core forward installs the predicted carrier in a new arguments object,
-leaving the caller's `sparse_runtime_params` unchanged. The carrier holds both flat `AttentionOp` parameters and optional
-`BlockSparseForwardInputs` in its nested `block_sparse_inputs` field.
+request checks. Create a new `AttentionForwardArgs` for each backend call.
+Its default factory creates a separate `SparseRuntimeParams` for that call.
+If you supply `sparse_runtime_params`, give each call its own instance.
+The backend can update both objects in place, even if the call fails.
+Copy any reusable template before the call, including its sparse parameters.
+Read fields back only when the backend writes them on the original arguments.
+For DeepSeek V4, use the returned output.
+
+The sparse hooks return predictions. `prepare_sparse_runtime_params` writes
+them to `sparse_runtime_params`, which holds flat `AttentionOp` parameters and
+optional `BlockSparseForwardInputs` in `block_sparse_inputs`.
+The tensors can still share storage with metadata. For example, RocketKV
+returns offsets that view a reusable buffer. Clone the offsets before the
+next step if you need to keep them.
+
 `Fmha.is_supported()` rejects a request that carries routes for every library
 that does not declare `supports_block_sparse_inputs`, so no dense kernel can
 silently drop the routing semantics. Likewise a generation call whose

@@ -22,6 +22,7 @@ import pytest
 from .._common import _MiniMaxM3Target, skip_not_sm103
 
 
+@pytest.mark.usefixtures("require_multicast")
 class TestModelingV2MiniMaxM3Nvfp4Sm103Tp8(_MiniMaxM3Target):
     """MiniMax-M3 NVFP4 / sm_103 / tp8: eight GB300s over two trays (an 8-rank MPI world across the two nodes)."""
 

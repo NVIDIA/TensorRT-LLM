@@ -37,14 +37,8 @@ on the leader process; with attention DP, they run on each owning rank.
   * **Returns**: An arbitrary metadata object (picklable) that describes the tasks for the workers. Without attention DP, this object is broadcast to all workers. With attention DP, metadata stays local to the owning rank.
 
 * **`get_num_new_matched_tokens(self, request: LlmRequest, num_computed_tokens: int) -> tuple[int, bool]`**
-  * **Description**: Queries external KV after the compute batch is selected on the legacy path. With early admission (see `loads_async`), the query runs in the scheduling pass instead, right after a first chunk gets its pages. Connectors that implement the complete reservation protocol use `reserve_prefix` during admission when prefix-aware scheduling and KV cache manager V2 are enabled.
+  * **Description**: Queries external KV after the compute batch is selected on the legacy path. Connectors that implement the complete reservation protocol use `reserve_prefix` during admission when prefix-aware scheduling and KV cache manager V2 are enabled.
   * **Returns**: A tuple `(num_tokens, is_async)`. `num_tokens` is the number of tokens found in the external cache. `is_async` indicates if the loading will happen asynchronously (background) or requires blocking.
-
-* **`loads_async: Optional[bool]`** (class attribute or property, default `None`)
-  * **Description**: Declares whether offered prefixes load asynchronously. Only an explicit `True` enables early admission, which needs KV cache manager V2 and its scheduler. Under attention DP or on a single rank, the scheduler then queries the connector as soon as a first chunk gets its pages. An asynchronous answer parks the request at once, so it takes no batch slot or token budget that iteration. Early admission parks at most 8 requests per pass; later hits, starved requests and remote-tail requests take the final-batch query and its budget. It stays off with prefix reservations, a cross-attention KV cache, a PEFT cache or Helix context parallelism. `TRTLLM_DISABLE_KV_CONNECTOR_EARLY_ADMISSION=1` turns it off.
-
-* **`dispatch_async_loads(self, fence: AllocationFence) -> None`**
-  * **Description**: Required for early admission: a scheduler that declares `loads_async = True` without it keeps the final-batch query, and the runtime logs a warning. The runtime calls it on the owning rank right after it parks a request at admission, because an iteration with nothing to compute builds no metadata. Hand the loads queued since the last `build_connector_meta` to this rank's worker, behind `fence`, exactly once. A load the worker received but could not start must be reported as failed: through `take_failed_async_load_requests` with `reports_failed_loads`, or by raising from `get_finished`. Reporting it only as finished would resume the request over pages nothing wrote. If `dispatch_async_loads` itself raises, the request has no worker to report it, so the runtime fails the executor at the next `get_finished`.
 
 * **`reserve_prefix(self, request: LlmRequest, num_computed_tokens: int, reservation_id: int) -> tuple[int, bool]`**
   * **Description**: Reserves an additional contiguous prefix beginning at `num_computed_tokens` during batch construction. A positive answer protects that source range against mutation and eviction. The query must start no KV transmission or destination writes.
@@ -93,6 +87,9 @@ on the leader process; with attention DP, they run on each owning rank.
 
 * **`supports_speculative_prefill: bool`** (class attribute)
   * **Description**: Optional, `False` by default. Declares a scheduler whose offers and saves stay valid for a one-model draft's prompt lookahead. See [Speculative decoding on a disaggregated context server](#speculative-decoding-on-a-disaggregated-context-server).
+
+* **`supports_admission_query: bool`** (class attribute)
+  * **Description**: Optional, `False` by default; only an explicit `True` counts. The runtime reads it from the class, so every rank agrees. Declares that the scheduler may call `get_num_new_matched_tokens` while it admits the request; see [Admission-time queries](#admission-time-queries).
 
 ##### Running under VSWA
 
@@ -346,11 +343,13 @@ worker's transfer stream. Inference does not wait for the retirement control ite
 
 ##### Legacy final-batch queries
 
-`get_num_new_matched_tokens` is called at most once per KV allocation after batch selection.
-Its offer can reduce computation for that request, but does not free token budget for another
-request in the same iteration. Early admission (see `loads_async`) is the exception: it queries a
-first chunk in the scheduling pass, and a parked request's slot and tokens go to other requests. With chunked prefill, allocation growth can limit the served prefix;
-`RequestData.computed_position` reflects the load interval that the runtime honors.
+On this path, the runtime calls `get_num_new_matched_tokens` at most once per KV allocation, after
+batch selection. Its offer can reduce computation for that request, but does not free token budget
+for another request in the same iteration. [Admission-time queries](#admission-time-queries) ask
+while the scheduler admits the request, and can ask again for the same allocation. They free token
+budget only for a chunk that the scheduler admits without a token charge (`max_uncharged_parks`).
+With chunked prefill, allocation growth can limit the served prefix; `RequestData.computed_position`
+reflects the load interval that the runtime honors.
 
 Destroying an allocation clears its connector state, so replay queries again. Specify
 `enable_block_reuse=True` alongside the connector; see
@@ -359,6 +358,94 @@ Restarting a request whose prefix load failed (`reports_failed_loads`) is availa
 this path.
 
 **Deployment note.** Under a connector, a workload that was token-bound becomes KV-bound: the connector removes forward-pass tokens but its prefix still occupies GPU pages. Lowering `max_num_tokens` to hand memory back to the KV pool is usually the right adjustment, the opposite of the guidance for a connector-free deployment.
+
+##### Admission-time queries
+
+The KV cache manager V2 scheduler can ask a connector without source reservations while it admits
+a first context chunk. On the [final-batch path](#legacy-final-batch-queries), the runtime asks
+later, after the batch is final. Such a connector's scheduler declares
+`supports_admission_query = True`, which promises:
+
+- `get_num_new_matched_tokens` has no effect beyond its answer until `update_state_after_alloc`;
+- asking again for the same allocation replaces the earlier answer;
+- the runtime may call `request_reset` and then query again, with no `update_state_after_alloc` in
+  between.
+
+A connector that starts a transfer inside `get_num_new_matched_tokens` must not declare it. The
+[`mooncake-store`](#asynchronous-loads) connector declares it.
+
+After an admission-time query, the runtime can still drop the request before `prepare_resources`.
+The causes are:
+
+- the disaggregated benchmark gate;
+- batch waiting for generation requests;
+- the total-KV cap;
+- the multimodal scheduler wrapper;
+- a batch that the executor cannot queue.
+
+After a drop, the scheduler asks again each time it admits the request. Batch waiting and the
+total-KV cap can hold a first chunk for several iterations, with one query in each.
+
+Enable it per server with `kv_connector_config.admission_query`:
+
+```yaml
+kv_connector_config:
+  connector: <name>
+  admission_query:
+    max_uncharged_parks: 2     # default 0; needs a connector that loads asynchronously
+disable_overlap_scheduler: true
+enable_chunked_prefill: true
+```
+
+The scheduler asks about each scheduled first chunk after it sizes the chunk and allocates its
+pages. `prepare_resources` then uses that answer and does not ask again. An offer that reaches past
+the chunk moves the chunk window, so the scheduler immediately books the pages that the offer needs.
+When the KV cache cannot cover them, the scheduler still admits the request in that iteration. If
+`prepare_resources` cannot grow them either, it caps the offer to the whole blocks that the chunk's
+pages hold. Booking serves the whole offer. Under `MAX_UTILIZATION`, a later chunk in the same
+iteration can then find fewer pages and preempt a started request.
+
+With `max_uncharged_parks > 0`, the scheduler admits up to that many first chunks per iteration
+without a charge to `max_num_tokens`. Each such chunk has at least two blocks, and the connector
+loads its prefix asynchronously. The executor parks these chunks before the forward pass. They still
+take a batch slot and keep their pages. Batch waiting and the total-KV cap skip these parked chunks,
+so a park never ends a batch-waiting hold or displaces a charged chunk. Because the scheduler does
+not charge their tokens, `max_num_tokens` does not limit how many of them it admits. The scheduler
+still sizes each chunk within the token budget that remains when it reaches the chunk, and admits
+none once no budget remains. `max_uncharged_parks` limits the batch slots, KV pages and store reads
+that they use in each iteration. It has an effect only with a connector that loads asynchronously,
+for example `mooncake-store` with `async_load: true`. If the scheduler admits a request without a
+charge and the request does not park, the executor stops with a connector failure. You must then
+restart the process.
+
+| Setting | Effect |
+|---|---|
+| unset | Final-batch queries only. |
+| `admission_query: {}` | Admission-time queries and page booking. |
+| `admission_query: {max_uncharged_parks: N}` | Also admits up to `N` parking chunks per iteration without a token charge. |
+
+Comparing the first two measures admission-time queries with page booking, and the last two isolate
+the token charge.
+
+Admission-time queries require KV cache manager V2 and `disable_overlap_scheduler=True`, which the
+server checks at startup. They also need context chunking: `enable_chunked_prefill: true`, or the
+chunking that `kv_cache_config.block_reuse_config.enable_branch_snapshot` forces on a model with
+SWA layers. Without chunking they have no effect. The executor ignores them and logs a warning in
+these cases:
+
+- under attention data parallelism;
+- for a capacity-only connector role;
+- for a connector that reserves its prefix during admission;
+- for a connector scheduler that does not declare `supports_admission_query`.
+
+Under `enable_swa_scratch_reuse`, or when a layer group has a sliding window, the scheduler does not
+book the pages of a shifting offer at admission. `prepare_resources` grows them, as on the
+final-batch path. The booked pages cover the offer as `prepare_resources` trims it (the reuse-match
+backoff of a one-model draft, for example), not the raw answer.
+
+Local in-progress prefix sharing has priority. The scheduler does not ask the connector about a
+request that waits for another local request to compute a shared prefix (`PrefixWaitPlanner`). It
+asks after the wait ends. The planner limits the wait.
 
 ##### Completion headroom on disaggregated servers
 
@@ -409,8 +496,7 @@ kv_cache_config:
 
 A reservation is released when the request finishes or is cancelled, when an unconsumed first
 chunk returns to the queue, when a generation-init admission is reverted before its transfer, and
-on shutdown. A first chunk already reported to the connector at early admission keeps its
-allocation and its reservation when the executor drops it, until it runs or is cancelled. The check counts free and evictable GPU pages, so droppable reusable pages do not
+on shutdown. The check counts free and evictable GPU pages, so droppable reusable pages do not
 block admission. Conservative padding and copy-on-write bounds are capped at idle pool capacity
 after subtracting live CUDA-graph padding allocations, including dummies created or resized
 after warmup. Requests whose completion cannot fit that capacity fail admission individually
@@ -484,10 +570,17 @@ These methods run on all workers (GPU processes) and interact with the actual GP
 * **`requires_completion_reservation: bool`** (class attribute)
   * **Description**: Optional, `False` by default; only an explicit `True` counts. Turns on the completion reservation of a disaggregated server with no tier below GPU (see [Completion headroom on disaggregated servers](#completion-headroom-on-disaggregated-servers)): `KVCacheManagerV2` then admits a decode or a connector first chunk only while the pages every admitted request needs to finish still fit. Declare it when the connector restores a prefix only after the final batch is chosen, so other requests' chunks must not take the pages that restore needs. Read from the worker, which every rank holds, once when the cache manager is built after the connector, so a worker may set it per instance in `__init__`. Must be the same on every rank. A `capacity_only` worker's declaration is ignored.
 
+* **`shares_prefixes_across_ranks(self) -> bool`** (property)
+  * **Description**: Optional, `False` by default; only an explicit `True` counts. Declares that every attention-DP rank can load the prompts that this server computes. The worker saves them to storage that every rank shares, except for requests that it skips. It saves a prompt when the forward pass computes it, not when a cache tier below GPU drops it. Every rank loads prefixes from that storage, and a prefix stays there after one rank loads it. Routing by uncached prefill requires it (see [Attention data parallelism](#attention-data-parallelism)). That routing charges a request only its growth over an earlier request of the same conversation. It therefore undercharges the follow-ups of requests that the worker skips, and requests that the pool does not serve. Must be the same on every rank. The runtime ignores the declaration of a `capacity_only` worker.
+
+* **`wants_private_loop_stream: bool`** (class attribute)
+  * **Description**: Optional, `False` by default; may be set per instance in `__init__`. Asks the executor to run its loop on a private CUDA stream instead of the legacy default stream. Declare it when the connector's transfer engine host-waits on its own thread's per-thread default stream, which the legacy default stream would order behind every forward (the Mooncake store sets it under EGM). Must be the same on every rank.
+
 Only an explicit `True` counts for these declarations, and a `capacity_only` worker's are ignored.
 Under tensor parallelism, startup rejects ranks that disagree on `capacity_only`,
-`requires_block_aligned_reuse`, `drops_reuse_match_backoff`, `requires_completion_reservation` or
-`reports_failed_loads`; attention-DP owners are not checked against each other. If both reuse
+`requires_block_aligned_reuse`, `drops_reuse_match_backoff`, `requires_completion_reservation`,
+`reports_failed_loads` or `wants_private_loop_stream`; attention-DP owners are not checked against
+each other. If both reuse
 declarations are true, `drops_reuse_match_backoff` takes precedence: whole local blocks need no
 additional alignment. The block-aligned declaration still disables partial reuse.
 
@@ -623,6 +716,59 @@ kv_connector_config:
 Add `examples/llm-api` to `PYTHONPATH`. The example supports one full-attention
 layer group and no chunked prefill; it demonstrates shared storage, not
 production transfer performance.
+
+**Routing by uncached prefill.** With a shared pool, a later request of a
+conversation restores most of its prompt on any attention-DP rank. So its
+prompt length says little about the prefill that it needs. Enable routing by
+uncached prefill with:
+
+```yaml
+attention_dp_config:
+  enable_work_aware_routing: true
+```
+
+This setting balances ranks by an estimate of each request's uncached prefill.
+The estimate is the prompt length minus the longest of the conversation's last
+8 prompt lengths that does not exceed it. A request with no such length, such
+as a first turn, counts its whole prompt. The router keeps 8 lengths, so a
+side request under the same conversation ID does not reset the estimate of the
+main thread.
+
+A request's `conversation_params.conversation_id` identifies its conversation.
+When a `trtllm-serve` request has no `conversation_params`, a session header
+such as `x-session-id` or `x-claude-code-session-id` sets the ID (see
+[Request headers](subagent-routing.md#request-headers)). The disaggregated
+orchestrator (`trtllm-serve disaggregated`) reads the same headers and forwards
+the ID to its context servers. A request without a conversation ID counts its
+whole prompt.
+
+A rank's load counts each request still to prefill, including one that waits
+for an asynchronous connector load. Once the connector answers for a request's
+allocation, the request counts its remaining context. Before that, it counts
+the smaller of its estimate and its remaining context. An n>1 request takes a
+slot and adds its estimate for each sequence.
+
+The connector must save the prompts that this server computes to a pool that
+every attention-DP rank loads from
+(`KvCacheConnectorWorker.shares_prefixes_across_ranks`). The attention-DP
+filesystem example declares it. For `mooncake-store`, only role `both` without
+`host_tier_chain` declares it. Aggregated attention DP rejects role `both`, so
+in practice only a disaggregated context server can use this routing with
+`mooncake-store`. Without such a connector, the server logs a warning and
+routes by load.
+
+The estimate assumes that the pool holds a conversation's earlier prompt when a
+later request prefills. So the router undercharges a follow-up that arrives
+before its predecessor finishes prefilling and saving. It also undercharges a
+follow-up whose predecessor never prefilled, for example when the client
+cancels it after routing. The router also undercharges requests that the pool
+does not serve, and follow-ups of requests that it does not save. No connector
+serves a prefix to a request that asks for prompt logprobs. `mooncake-store`
+neither looks up nor saves LoRA requests or multimodal requests without hashes.
+Under attention DP, it saves only context-only requests.
+
+You cannot combine this setting with `enable_kv_cache_aware_routing`,
+`kv_cache_routing_conversation_affinity` or `enable_kv_balanced_admission`.
 
 ## Example Implementation
 
@@ -785,7 +931,16 @@ kv_connector_config:
 
 Both are per-server settings like `transfer_batch_size`, rendered into the client config and read
 back from an inherited `MOONCAKE_CONFIG_PATH`. Servers sharing a pool should agree on
-`soft_pin_ttl_ms`, since the master evicts unpinned pages first.
+`soft_pin_ttl_ms`, since the master evicts unpinned pages first. With `group_blocks`, the
+`host_tier_chain` puts keep the store's defaults, so neither `soft_pin_ttl_ms` nor the eviction
+groups apply to them.
+
+With `host_tier_chain`, `exclusive_pool: true` removes the pool copy of a block that a load brought
+back into GPU pages, so each block lives in one tier. The removal starts `exclusive_delete_delay_s`
+(default 12) seconds after the load. That delay must exceed the master's `--default_kv_lease_ttl`,
+because the master refuses to remove a block whose read lease is still running. A request that the
+chain cannot write back, such as one with multimodal inputs, keeps its pool copies. These settings
+are read from the `mooncake_store` block or from an inherited client config.
 
 ### Settings this connector overrides
 
@@ -796,7 +951,7 @@ naming each, rather than rejected:
 
 | Setting | Effective value | Why |
 |---|---|---|
-| `kv_cache_config.host_cache_size`, `kv_cache_config.disk_cache_size` | `0` | Put the memory into `mooncake_store.segment_size`, where every server on the node can reuse what any of them stored. |
+| `kv_cache_config.host_cache_size`, `kv_cache_config.disk_cache_size` | `0` | Put the memory into `mooncake_store.segment_size`, where every server on the node can reuse what any of them stored. A role that saves with `host_tier_chain: true` keeps both as configured: its host tier then writes to the pool only what it drops, and the server refuses a nonzero `disk_cache_size`. |
 | `kv_cache_config.enable_partial_reuse` | `False` | The connector addresses whole blocks, so a partial match leaves the matched length off a block boundary and the lookup is declined — trading part of one block for every stored block of the remaining prefix. |
 
 Both are settled in the `LLM` constructor, before the ranks are spawned and before the usage report
@@ -888,7 +1043,10 @@ its last line and skipped when there is nothing to report:
   `max_holed_tokens` the stored tokens behind a hole that are recomputed anyway. They come from the
   lookup's own existence probe, so they cost no extra store call. Only a rank that looks prefixes
   up reports them: rank 0 under tensor parallelism, every owner under attention DP. Frequent holes
-  are what [`soft_pin_ttl_ms` and `group_blocks`](#pool-eviction) address.
+  are what [`soft_pin_ttl_ms` and `group_blocks`](#pool-eviction) address. The counters count
+  lookups, not requests. With [admission-time queries](#admission-time-queries), the scheduler can
+  ask about a request more than once for one allocation, and each lookup counts. So `holed_tokens`
+  can exceed the tokens that the server recomputes.
 * `mooncake-store load stats` counts loads (`start_load_kv` passes that moved pages, or with
   [`async_load`](#asynchronous-loads) each parked request's load), their `pages`, store calls
   (`batches`), `loaded_gib` and `failed_pages`, the transfer time from the destinations being ready
@@ -945,10 +1103,10 @@ kv_connector_config:
   `kv_cache_compression_config` may supply a cold-page codec (skipped for `triattention` and when
   NVFP4 cold-page quantization is configured on an active NVFP4 KV cache), and checks the arenas'
   real size again before pinning them.
-- A page missing at load time restarts only its request, as for raw pages (see
-  [Restrictions](#restrictions)); any other failed read fails the server, and one that may still
-  be writing the arena keeps it, and the store, through shutdown. `async_load` is refused at
-  startup, since its load threads move only raw pages.
+- The [restart rules](#restrictions) for missing pages and expired read leases also apply to
+  encoded pages. Other read failures stop the server. If a transfer might still write to the arena,
+  the worker keeps the arena and the store through shutdown. The worker rejects `async_load`
+  at startup because load threads move only raw pages.
 - `mixed_precision_first_n` and `mixed_precision_last_n` stay rejected with any connector.
 
 ### Restrictions
@@ -965,18 +1123,27 @@ sliding-window attention, `sparse_attention_config` with an index-V cache unless
 one-model MTP or EAGLE3 sharing the target KV cache; it bypasses individual requests that carry a
 LoRA adapter or multimodal content without hashes, leaving the rest of the deployment served.
 
-A page offered at lookup can still be gone at load time, evicted from a full pool or left behind by
-a put that never completed, whether the load runs synchronously or on a
-[load thread](#asynchronous-loads). The worker declares
-[`reports_failed_loads`](#2-worker-interface-kvcacheconnectorworker), so on a single-rank server or
-an attention-DP owner only the affected request restarts, without the offered prefix, and the rest
-of its batch runs. Under tensor parallelism every rank holds a shard of the same page and cannot
-restart the request alone, so a missing page fails the executor there.
+A page can disappear between lookup and load, or its read lease can expire.
+On a single rank or an attention-DP owner, the worker reports these failures through
+[`reports_failed_loads`](#2-worker-interface-kvcacheconnectorworker).
+The executor restarts only the affected request without the offered prefix.
+This applies to both synchronous and [asynchronous loads](#asynchronous-loads).
 
-Only a miss Mooncake reports before it submits a transfer (`OBJECT_NOT_FOUND` or
-`INVALID_REPLICA`) restarts a request. Any other failed read, or an answer that does not cover
-every page, fails the executor in every layout: Mooncake can report such a failure before the
-transfer stops writing, and a restart would recompute into pages that write may still reach.
+A restart is safe only when no transfer can still write the page.
+Mooncake reports `OBJECT_NOT_FOUND` and `INVALID_REPLICA` before it submits a transfer.
+It reports `LEASE_EXPIRED` before submission or after a transfer that outlasted the read lease
+(`--default_kv_lease_ttl`). In the latter case, the transferred bytes may be stale.
+Other read failures and incomplete responses stop the executor in every layout.
+A transfer could still overwrite the recomputed page.
+
+Under tensor parallelism, each rank holds a shard of the same page.
+No rank can restart the request alone. A synchronous load failure stops only the rank that
+detects it. Peers can wait in their next collective until the watchdog terminates the job.
+For background failures, all ranks share their status at the completion poll and stop together.
+
+If `store.close()` fails during shutdown, the executor keeps the worker and registered buffers
+until process exit. Mooncake drops the native client even on failure, so the worker cannot retry
+the close.
 
 Aggregated serving under attention data parallelism rejects saving roles (`producer`, `both`)
 at startup. When the attention-DP gate skips a forward pass after the batch was prepared, the
@@ -1044,37 +1211,74 @@ same budget instead (see [Compressed pages](#compressed-pages)).
 ### EGM over NVLink
 
 On systems whose GPUs reach host memory over NVLink (EGM), the store can keep its segments in that
-memory and move pages with NVLink copies instead of RDMA. Set `TLLM_MOONCAKE_STORE_EGM=1` on every
-rank of every server that shares the pool. It needs:
+memory and move pages with NVLink copies instead of RDMA. Set `protocol: nvlink` in the Mooncake
+config of every server that shares the pool, and in its `store_host_donor`. It needs:
 
-- `store_host_donor`, which provides every EGM segment, including this server's own `segment_size`;
+- `store_host_donor` with `protocol: nvlink`, which provides every EGM segment, including this
+  server's own `segment_size`; a connector on another protocol next to such a donor is refused;
 - a Mooncake wheel whose `setup` can allocate the EGM store pool, and whose
   `batch_get_into_multi_buffers` takes the argument that groups copies by segment;
-- the same setting on every rank: the ranks compare it at startup and refuse to start otherwise.
+- the same protocol on every rank: the ranks compare it at startup and refuse to start otherwise.
 
 Under EGM the connector copies pages straight between the store and the KV pools, without
-registering or staging the KV pools; a `host_tier_chain` ring is still registered. It overrides the
-pool's protocol (`nvlink`), `segment_size` (the donor provides the segment), `stage_through_host`
-and the RDMA devices. It refuses `tenant_id` and a cold-page codec. Saves keep the store's
+registering or staging the KV pools; a `host_tier_chain` ring is still registered. It overrides
+`segment_size` (the donor provides the segment), `stage_through_host` and the RDMA devices. It refuses `tenant_id` and a cold-page codec. Saves keep the store's
 placement. Loads group their copies by source segment, and asynchronous loads of 64 pages or more
 are split over two copy streams. The executor runs its loop on a private CUDA stream, so a copy
 does not wait for the forward pass in flight.
 
-The standalone donor (`trtllm-serve mooncake_donor`) lends RDMA segments only, so it refuses to start
-when `TLLM_MOONCAKE_STORE_EGM=1` is set. The donor lends each share as whole 1 GiB EGM segments, each its own Mooncake client, and sets the
+The standalone donor (`trtllm-serve mooncake_donor`) lends RDMA segments only, so it refuses a pool
+whose manifest names `nvlink`. A donor in a server with `protocol: nvlink` refuses a pool whose
+manifest or config file declares another protocol (for example, a master started without
+`--protocol nvlink`). A bare `host:port` declares no protocol. The donor lends each share as whole 1 GiB EGM segments, each its own Mooncake client, and sets the
 `MC_*` variables EGM needs for the whole process before its first client. A late share that does not
-fit in one piece is lent as smaller segments, also on the node's other NUMA nodes, and what is
-still short is retried in the background. A segment the job's memory cgroup does not account for
-stops further lending on that rank, and so does a failed setup whose memory the cgroup did not see
-or could not measure. The server keeps the capacity it already lent. The node's other ranks pick up
-the stop after startup and around a synchronous late registration (`late_delay_seconds: 0`); a
-delayed late registration and background retries see only their own rank's stop.
+fit in one piece is lent as smaller segments, also on the node's other NUMA nodes that the rank can
+bind to. A late setup that fails ends all EGM lending on that rank for the run: its shares stay short
+and nothing is retried. The memory that the failed setup took, at most its size, stays charged to the
+job and is not lent. Under `late_size_per_node: auto`, whose size comes from the cgroup, a segment the
+job's memory cgroup does not account for also stops further lending on that rank. With a fixed late
+size such a segment is only logged and lending goes on: the room checks read the NUMA node's free
+memory, which does see it. A segment set up without a node reading or a cgroup reading, or while its
+binding cgroup appeared or changed, stops further lending on that rank whatever the late size. The
+server keeps the capacity it already lent. An uncharged segment that stops lending also stops the
+server's other ranks on the node. The ranks share a stop found at startup after startup. A stop
+found later leaves a marker file beside the node lock, under a name that the server's ranks on the node agree on at startup. Each rank checks
+the marker under the node lock before it lends a late share, so the stop also reaches a late pass
+that runs at the same time or after a delay.
 
 `store_host_donor.hbm_lend_size_per_gpu` also lends GPU memory to the pool. It needs a Mooncake
 binding whose `mount_segment` takes a caller buffer (`buffer_ptr`), which the pinned
-`mooncake-transfer-engine-cuda13` release does not have, so startup refuses the setting with that
-release. The KV cache does not plan for the lend: lower `kv_cache_config.free_gpu_memory_fraction`
-to leave it free.
+`mooncake-transfer-engine-cuda13` release does not have, or a native bridge that mounts the buffer
+through the Mooncake client instead: build it once per runtime image with
+`examples/disaggregated/mooncake_gpu_lend/build_bridge.sh`, check it with `check_bridge.py` next to
+it, and point `store_host_donor.hbm_lend_bridge_path` at it. The bridge is bound to the exact
+Mooncake store library it was built against: the lend refuses it unless the record its build wrote
+next to it (`<path>.mooncake_store.sha256`) names the library the server loaded. Without either,
+startup refuses the setting. The KV cache does not plan for the lend: lower
+`kv_cache_config.free_gpu_memory_fraction` to leave it free.
+
+```bash
+# Once per runtime image: the Mooncake commit and store library the image ships.
+THIRD_PARTY_SOURCE_DIR=/third-party-source \
+    examples/disaggregated/mooncake_gpu_lend/build_bridge.sh <mooncake commit> <store sha256> <out dir>
+python3 examples/disaggregated/mooncake_gpu_lend/check_bridge.py <out dir>/mooncake_gpu_lend_bridge.so
+```
+
+`THIRD_PARTY_SOURCE_DIR` keeps an archive of every source the build downloads, as
+`3rdparty/cpp-thirdparty.md` asks of an image build; `/third-party-source` is the directory the
+image's other third-party sources use.
+
+At shutdown the bridge retires the lent segment with a 10 s grace period. The master keeps the
+segment readable for that time and then removes it. The client deregisters the memory once it sees
+the segment removed, at least 20 s after the retirement. The server waits for that release and
+then keeps the buffer, unused, until it exits. A peer read that started before the removal and
+ends before the deregistration finishes first, and a lookup after the removal finds nothing and
+recomputes. A read still running at the deregistration can fail, and so can a load whose lookup
+found the page before the removal. If the release does not come within a minute, the
+server keeps the client too. Without the bridge, the
+binding refuses a grace period for caller memory, so the segment goes at once. A peer read in
+flight at that moment then fails, and the KV connector treats the failure as fatal. Use the
+bridge when other servers keep reading the pool while a server that lends GPU memory restarts.
 
 ### Asynchronous loads
 
@@ -1084,9 +1288,7 @@ request, before its forward pass. With `async_load: true`, a server that reads t
 `async_load_workers` background threads per rank (default 1) load its pages while other requests
 keep computing. The request rejoins the batch once every rank holds its pages. Every hit is
 offered this way, including a one-block offer under `local_reuse_backoff: align`, and parking a
-request costs it at least one iteration. Under attention DP or on a single rank, the runtime parks
-such a request as soon as its first chunk gets pages, before it takes a batch slot (early admission;
-see `loads_async`).
+request costs it at least one iteration.
 
 ```yaml
 kv_connector_config:
@@ -1104,13 +1306,36 @@ disable_overlap_scheduler: true
 | Zero copy (default) | The NIC writes into the registered KV pools, from the load thread. |
 | `stage_through_host` | Each load thread has its own CUDA stream and `staging_buffer_bytes / async_load_workers` of pinned slots, and scatters each batch on that stream. That share is a target: each thread pins at least one page, so with a share below one page the load threads together pin more than `staging_buffer_bytes`. No separate synchronous load buffer is pinned. |
 
-A load thread first waits for the KV cache manager's allocation fence for the request's pages,
-so the executor never blocks on it. A page that is gone by load time restarts only that request,
-without the offered prefix, on a single-rank server or an attention-DP owner, and fails the
-server under tensor parallelism, as for synchronous loads; any other failed read fails the
-server (see [Restrictions](#restrictions)). An exception raised by Mooncake on a
-load thread always fails the server, at the next executor call. Under attention DP a parked load
+A load thread waits for the KV cache manager's allocation fence without blocking the executor.
+On a single rank or an attention-DP owner, a missing page or expired read lease restarts only
+the affected request. Under tensor parallelism, either failure stops all ranks at the next
+completion poll (see [Restrictions](#restrictions)).
+
+Other read failures and load-thread exceptions stop the server.
+Single ranks and attention-DP owners raise the error at the next batch start or completion poll.
+Tensor-parallel ranks raise it together at the next completion poll.
+Under attention DP a parked load
 counts toward `kv_connector_config.transfer_timeout_sec` (see
 [Attention data parallelism](#attention-data-parallelism)). Asynchronous loads are tested only
 with `disable_overlap_scheduler: true`. Running them under the overlap scheduler, the default, is
 untested, and the worker logs a warning at startup when it does.
+
+The scheduler adapter declares [admission-time queries](#admission-time-queries). With chunked
+prefill, `kv_connector_config.admission_query: {}` books the pages for a hit past the first chunk
+during admission, with or without `async_load`. `max_uncharged_parks > 0` needs `async_load: true`
+on a role that loads, because only an asynchronous offer parks the request:
+
+```yaml
+kv_connector_config:
+  connector: mooncake-store
+  mooncake_store:
+    pool: file:///shared/pool.json
+    model_key: qwen2-1.5b-instruct
+    async_load: true          # needed for max_uncharged_parks > 0
+  admission_query:
+    max_uncharged_parks: 2
+disable_overlap_scheduler: true
+enable_chunked_prefill: true
+```
+
+Otherwise the server logs a warning at startup, and every chunk keeps its token charge.

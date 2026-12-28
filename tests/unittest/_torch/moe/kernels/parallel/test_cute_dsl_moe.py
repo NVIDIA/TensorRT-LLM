@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import gc
 import itertools
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -67,6 +68,7 @@ from tensorrt_llm._torch.moe.fused_moe.quantization import (
     interleave_gate_and_linear,
     interleave_linear_and_gate,
 )
+from tensorrt_llm._torch.nccl_window_graph import defer_capture_gc
 from tensorrt_llm._torch.utils import (
     ActivationType,
     Fp4QuantizedTensor,
@@ -1631,6 +1633,262 @@ def test_nvfp4_gather_grouped_gemm_act_fusion_blackwell(
         )
 
 
+@pytest.mark.cpu_only
+@pytest.mark.skipif(not IS_CUTLASS_DSL_AVAILABLE, reason="cutlass-dsl is not available")
+def test_sm100_gather_grouped_gemm_default_mma_tiler_selection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Validate untuned default MMA N tile selection across threshold, EP, and alignment cases."""
+    import cutlass
+
+    from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import (
+        Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner,
+    )
+
+    monkeypatch.setattr(cute_dsl_custom_ops, "get_sm_version", lambda: 100)
+
+    def make_runner(
+        *,
+        activation_type: ActivationType = ActivationType.Relu2,
+        tile_size: int = 128,
+        scaling_vector_size: int = 16,
+        num_experts: int = 4,
+        num_local_experts: int = 4,
+        top_k: int = 2,
+        use_expert_counts: bool = False,
+    ) -> Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner:
+        return Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner(
+            num_experts=num_experts,
+            top_k=1 if use_expert_counts else top_k,
+            num_local_experts=num_local_experts,
+            local_expert_offset=0,
+            tile_size=tile_size,
+            scaling_vector_size=scaling_vector_size,
+            activation_type=activation_type,
+            use_expert_counts=use_expert_counts,
+        )
+
+    relu2_runner = make_runner()
+    assert relu2_runner._default_mma_tiler_mn(1023, 256, 256) == (128, 128)
+    assert relu2_runner._default_mma_tiler_mn(1024, 256, 256) == (128, 256)
+    assert relu2_runner._default_mma_tiler_mn(1024, 384, 256) == (128, 128)
+    assert relu2_runner._default_mma_tiler_mn(1024, 256, 240) == (128, 128)
+
+    swiglu_runner = make_runner(activation_type=ActivationType.Swiglu)
+    assert swiglu_runner._default_mma_tiler_mn(1024, 256, 256) == (128, 128)
+
+    count_runner = make_runner(use_expert_counts=True)
+    assert count_runner._default_mma_tiler_mn(1024, 256, 256) == (128, 128)
+
+    # Expert-sharded rank scales the threshold by num_experts / num_local_experts.
+    ep8_runner = make_runner(num_experts=8, num_local_experts=1, top_k=1)
+    assert ep8_runner._default_mma_tiler_mn(1024, 256, 256) == (128, 128)
+    assert ep8_runner._default_mma_tiler_mn(8192, 256, 256) == (128, 256)
+
+    # Verify policy guard matches kernel_class.can_implement across tile heights and scale sizes.
+    for tile_size in (128, 256):
+        for sf_vec_size in (16, 32):
+            runner = make_runner(tile_size=tile_size, scaling_vector_size=sf_vec_size)
+            expected_wide = runner.__class__.kernel_class.can_implement(
+                ab_dtype=cutlass.Float4E2M1FN,
+                sf_dtype=cutlass.Float8E4M3FN,
+                sf_vec_size=sf_vec_size,
+                c_dtype=cutlass.Float4E2M1FN,
+                mma_tiler_mn=(tile_size, 256),
+                cluster_shape_mn=(tile_size // 128, 1),
+                m=2560,
+                n=256,
+                k=256,
+                l=4,
+                a_major="k",
+                b_major="k",
+                c_major="n",
+            )
+            expected_n = 256 if expected_wide else 128
+            assert runner._default_mma_tiler_mn(1024, 256, 256) == (tile_size, expected_n)
+
+
+@pytest.mark.skipif(
+    get_sm_version() not in (100, 103),
+    reason="This test is only supported on SM 100 and SM 103 GPUs",
+)
+@pytest.mark.skipif(not IS_CUTLASS_DSL_AVAILABLE, reason="cutlass-dsl is not available")
+@pytest.mark.parametrize(
+    ("num_tokens", "interm_size", "use_row_scales", "expected_default_n"),
+    [
+        (128, 256, False, 128),
+        (1024, 256, True, 256),
+    ],
+    ids=["m128_unscaled_n128", "m1024_scaled_n256"],
+)
+def test_nvfp4_gather_grouped_gemm_clamped_relu2_and_default_tiler_blackwell(
+    monkeypatch: pytest.MonkeyPatch,
+    num_tokens: int,
+    interm_size: int,
+    use_row_scales: bool,
+    expected_default_n: int,
+) -> None:
+    """Validate packed BF16x2 clamped-ReLU2 epilogue and untuned large-M MMA N tile selection."""
+    from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import (
+        Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner,
+    )
+
+    torch.manual_seed(2026)
+    sf_vec_size = 16
+    hidden_size = 256
+    num_experts = 4
+    num_local_experts = 4
+    top_k = 2
+    tile_size = 128
+    relu2_clamp = 7.0
+
+    routing_logits = torch.randn(num_tokens, num_experts, device="cuda")
+    token_final_scales, token_selected_experts = routing_logits.topk(top_k, dim=-1)
+    token_selected_experts = token_selected_experts.to(torch.int32).contiguous()
+    token_final_scales = token_final_scales.softmax(dim=-1).to(torch.float32).contiguous()
+
+    (
+        tile_idx_to_group_idx,
+        tile_idx_to_mn_limit,
+        _,
+        permuted_idx_to_expanded_idx,
+        total_num_padded_tokens,
+        num_non_exiting_tiles,
+    ) = torch.ops.trtllm.moe_sort(
+        token_selected_experts=token_selected_experts,
+        token_final_scales=token_final_scales,
+        num_experts=num_experts,
+        top_k=top_k,
+        local_expert_offset=0,
+        local_num_experts=num_local_experts,
+        tile_tokens_dim=tile_size,
+    )
+
+    max_num_permuted_tokens = permuted_idx_to_expanded_idx.size(0)
+    num_valid_permuted_tokens = int(total_num_padded_tokens.item())
+
+    # Span negative, mid-range, and above-clamp magnitudes to exercise tanh clamp saturation.
+    a_bf16 = torch.randn(num_tokens, hidden_size, dtype=torch.bfloat16, device="cuda") * 2.5
+    b_bf16 = (
+        torch.randn(
+            num_local_experts, interm_size, hidden_size, dtype=torch.bfloat16, device="cuda"
+        )
+        * 0.5
+    )
+
+    a_global_sf = a_bf16.abs().max().float() / (448 * 6)
+    b_global_sf = b_bf16.abs().amax(dim=(1, 2)).float() / (448 * 6)
+    a, a_sf = torch.ops.trtllm.fp4_quantize(a_bf16, 1 / a_global_sf, sf_vec_size, False)
+    a = a.view(torch.float4_e2m1fn_x2)
+    a_sf_unswizzled = unswizzle_sf(a_sf, (num_tokens + 127) // 128 * 128, hidden_size)[:num_tokens]
+    b, b_sf = torch.ops.trtllm.fp4_quantize(b_bf16, 1 / b_global_sf, sf_vec_size, False)
+    b = b.view(torch.float4_e2m1fn_x2)
+    b_sf = b_sf.view(num_local_experts, interm_size, hidden_size // sf_vec_size)
+    alpha = a_global_sf * b_global_sf
+
+    row_idx = torch.arange(num_valid_permuted_tokens, device="cuda")
+    valid_mask = row_idx < tile_idx_to_mn_limit[row_idx // tile_size]
+    valid_rows = row_idx[valid_mask]
+    expanded_valid = permuted_idx_to_expanded_idx[valid_rows].long()
+    tok_ids = expanded_valid // top_k
+    a_gathered_u8 = torch.zeros(
+        max_num_permuted_tokens, hidden_size // 2, dtype=torch.uint8, device="cuda"
+    )
+    a_sf_gathered = torch.zeros(
+        max_num_permuted_tokens, hidden_size // sf_vec_size, dtype=a_sf.dtype, device="cuda"
+    )
+    a_gathered_u8[valid_rows] = a.view(torch.uint8)[tok_ids]
+    a_gathered = a_gathered_u8.view(a.dtype)
+    a_sf_gathered[valid_rows] = a_sf_unswizzled[tok_ids]
+    row_scales_gathered = torch.ones(max_num_permuted_tokens, 1, dtype=torch.float32, device="cuda")
+    if use_row_scales:
+        row_scales_gathered[valid_rows, 0] = token_final_scales[tok_ids, expanded_valid % top_k]
+
+    a_sf_gathered_swizzled = swizzle_sf(a_sf_gathered, max_num_permuted_tokens, hidden_size)
+    c_gemm = cute_dsl_nvfp4_grouped_gemm_ref(
+        a_gathered,
+        b,
+        a_sf_gathered_swizzled,
+        b_sf,
+        alpha,
+        tile_idx_to_group_idx,
+        num_non_exiting_tiles,
+        tile_size=tile_size,
+        output_dtype=torch.float32,
+        scaling_vector_size=sf_vec_size,
+    )
+    val = c_gemm.to(torch.bfloat16).float().clamp_min(0.0)
+    val = (relu2_clamp * torch.tanh(val / relu2_clamp)).clamp_min(0.0).to(torch.bfloat16)
+    val = (val * val).to(torch.bfloat16)
+    if use_row_scales:
+        val = (val.float() * row_scales_gathered).to(torch.bfloat16)
+    global_sf = val[:num_valid_permuted_tokens][valid_mask].abs().max().float() / (448 * 6)
+    c_ref, c_sf_ref = torch.ops.trtllm.fp4_quantize(val, 1 / global_sf, sf_vec_size, False)
+
+    runner = Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner(
+        num_experts=num_experts,
+        top_k=top_k,
+        num_local_experts=num_local_experts,
+        local_expert_offset=0,
+        tile_size=tile_size,
+        scaling_vector_size=sf_vec_size,
+        activation_type=ActivationType.Relu2,
+        relu2_clamp=relu2_clamp,
+        has_row_scales=use_row_scales,
+    )
+
+    class _TrackingCache(dict):
+        def __init__(self, backing: dict[tuple[Any, ...], Any]) -> None:
+            super().__init__()
+            self._backing = backing
+            self.dispatched_keys: list[tuple[Any, ...]] = []
+
+        def __contains__(self, key: object) -> bool:
+            return key in self._backing
+
+        def __getitem__(self, key: tuple[Any, ...]) -> Any:
+            self.dispatched_keys.append(key)
+            return self._backing[key]
+
+        def __setitem__(self, key: tuple[Any, ...], value: Any) -> None:
+            self.dispatched_keys.append(key)
+            self._backing[key] = value
+
+    tracking_cache = _TrackingCache(runner.__class__.kernel_cache)
+    monkeypatch.setattr(runner.__class__, "kernel_cache", tracking_cache)
+    inputs = [
+        a,
+        b,
+        a_sf_unswizzled.contiguous(),
+        b_sf,
+        alpha,
+        tile_idx_to_group_idx,
+        tile_idx_to_mn_limit,
+        permuted_idx_to_expanded_idx,
+        num_non_exiting_tiles,
+        torch.tensor([1 / global_sf], dtype=torch.float32, device="cuda"),
+    ]
+    if use_row_scales:
+        inputs.append(token_final_scales)
+    c, c_sf = runner.forward(inputs, tactic=-1)
+    assert len(tracking_cache.dispatched_keys) == 1
+    assert tracking_cache.dispatched_keys[0][3] == (tile_size, expected_default_n)
+
+    c_valid = c[:num_valid_permuted_tokens].view(torch.uint8)[valid_mask]
+    c_ref_valid = c_ref[:num_valid_permuted_tokens][valid_mask]
+    check_accuracy(c_valid, c_ref_valid, atol=1e-4, rtol=1e-4, percent=0.99)
+
+    c_sf_unswizzled = unswizzle_sf(c_sf, max_num_permuted_tokens, interm_size, sf_vec_size)
+    c_sf_ref_unswizzled = unswizzle_sf(c_sf_ref, max_num_permuted_tokens, interm_size, sf_vec_size)
+    check_accuracy(
+        c_sf_unswizzled[:num_valid_permuted_tokens][valid_mask],
+        c_sf_ref_unswizzled[:num_valid_permuted_tokens][valid_mask],
+        atol=1e-4,
+        rtol=1e-4,
+        percent=0.99,
+    )
+
+
 # ============================================================================
 # Rubin (SM107) Tests
 # ============================================================================
@@ -1881,6 +2139,65 @@ def test_rubin_act_fusion_kernel_rejects_finite_swiglu_limit_for_non_swiglu(
     # No limit, and the op-level "disabled" sentinel, both construct.
     assert not Kernel(**kwargs).has_swiglu_limit
     assert not Kernel(swiglu_limit=-1.0, **kwargs).has_swiglu_limit
+
+
+@pytest.mark.skipif(
+    get_sm_version() not in (100, 103, 107)
+    or not IS_CUTLASS_DSL_AVAILABLE
+    or (get_sm_version() == 107 and not IS_CUTLASS_DSL_RUBIN_AVAILABLE),
+    reason="Requires Blackwell or Rubin NVFP4 CuTe DSL",
+)
+def test_nvfp4_fc1_tanh_clamped_relu2() -> None:
+    """Check BF16 rounding before tanh and reuse the unclamped kernel after both clamps."""
+    rows, width = 128, 512
+    ids = torch.zeros((rows, 1), device="cuda", dtype=torch.int32)
+    groups, limits, _, permutation, _, tiles = torch.ops.trtllm.moe_sort(
+        ids, torch.ones_like(ids, dtype=torch.float32), 1, 1, 0, 1, rows
+    )
+    # Packed E2M1 pairs: 1, -1, 0.5 and 2. E4M3 block scales are all 1.
+    a = torch.full((rows, width // 2), 0x22, device="cuda", dtype=torch.uint8)
+    b = torch.tensor([0x22, 0xAA, 0x11, 0x44], device="cuda", dtype=torch.uint8)
+    b = b.view(1, 4, 1).repeat(1, width // 4, width // 2)
+    a_sf = torch.full((rows, width // 16), 0x38, device="cuda", dtype=torch.uint8)
+    b_sf = torch.full((1, width, width // 16), 0x38, device="cuda", dtype=torch.uint8)
+    global_sf = torch.full((1,), 0.5, device="cuda")
+    acc = width * torch.tensor([1.0, -1.0, 0.5, 2.0], device="cuda").repeat(rows, width // 4)
+    rubin = get_sm_version() == 107
+    op = (
+        torch.ops.trtllm.cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_rubin
+        if rubin
+        else torch.ops.trtllm.cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell
+    )
+    kwargs = dict(output_tensor=None, output_sf_tensor=None) if rubin else {}
+    for scale in (None, 16.0, 8.0, None):
+        # BF16 rounds 26.3125 to 26.25. Skipping this step changes the FP4 codes for both clamps.
+        alpha = torch.tensor([(32.0 if scale is None else 26.3125) / width], device="cuda")
+        out, sf = op(
+            a.view(torch.float4_e2m1fn_x2),
+            b.view(torch.float4_e2m1fn_x2),
+            a_sf,
+            b_sf,
+            alpha,
+            groups,
+            limits,
+            permutation,
+            tiles,
+            global_sf,
+            1,
+            1,
+            1,
+            0,
+            rows,
+            activation_type=int(ActivationType.Relu2),
+            relu2_clamp=scale,
+            **kwargs,
+        )
+        x = acc * alpha
+        capped = x if scale is None else scale * torch.tanh(x.bfloat16().float() / scale)
+        ref = capped.bfloat16().relu().square()
+        expected, expected_sf = torch.ops.trtllm.fp4_quantize(ref, global_sf, 16, False)
+        assert torch.equal(out[:rows].view(torch.uint8), expected.view(torch.uint8))
+        assert torch.equal(sf.flatten()[: expected_sf.numel()], expected_sf.flatten())
 
 
 @pytest.mark.skipif(
@@ -2309,10 +2626,13 @@ def test_nvfp4_gather_grouped_gemm_swiglu_rubin_small_tokens(
         max_num_permuted_tokens, hidden_size // sf_vec_size, dtype=a_sf.dtype, device=a_sf.device
     )
     num_valid_permuted_tokens = n_tiles * tile_size
+    tile_idx_to_mn_limit_list = tile_idx_to_mn_limit[:n_tiles].tolist()
+    valid_token_mask = torch.zeros(num_valid_permuted_tokens, dtype=torch.bool, device="cuda")
     for i in range(min(num_valid_permuted_tokens, max_num_permuted_tokens)):
         # Routing metadata defines valid rows; expanded index zero is valid.
-        if i >= tile_idx_to_mn_limit[i // tile_size].item():
+        if i >= tile_idx_to_mn_limit_list[i // tile_size]:
             continue
+        valid_token_mask[i] = True
         expanded_idx = permuted_idx_to_expanded_idx[i].item()
         token_id = expanded_idx // top_k
         a_gathered[i] = a[token_id]
@@ -2364,14 +2684,12 @@ def test_nvfp4_gather_grouped_gemm_swiglu_rubin_small_tokens(
         activation_type=ActivationType.Swiglu,
     )
 
-    # Verify output for valid (non-padding) tokens
-    valid_token_mask = permuted_idx_to_expanded_idx[:num_valid_permuted_tokens] != 0
-    valid_token_mask[0] = True  # index 0 is always valid
+    # Verify output for valid (non-padding) tokens from per-tile routing limits.
     num_valid_tokens = valid_token_mask.sum().item()
-    if num_valid_tokens > 0:
-        c_valid = c[:num_valid_permuted_tokens].view(torch.uint8)[valid_token_mask]
-        c_ref_valid = c_ref[:num_valid_permuted_tokens][valid_token_mask]
-        check_accuracy(c_valid, c_ref_valid, atol=1e-4, rtol=1e-4, percent=0.95)
+    assert num_valid_tokens == num_tokens * top_k
+    c_valid = c[:num_valid_permuted_tokens].view(torch.uint8)[valid_token_mask]
+    c_ref_valid = c_ref[:num_valid_permuted_tokens][valid_token_mask]
+    check_accuracy(c_valid, c_ref_valid, atol=1e-4, rtol=1e-4, percent=0.95)
 
 
 @pytest.mark.skipif(
@@ -3796,6 +4114,7 @@ def _assert_rubin_moe_op_schema(
                 "situ_linear_beta",
                 "swiglu_limit_scalar",
                 "precomputed_tactic",
+                "relu2_clamp",
             ),
             {
                 "scaling_vector_size": 16,
@@ -3805,6 +4124,7 @@ def _assert_rubin_moe_op_schema(
                 "situ_linear_beta": SITU_BETA_DISABLED,
                 "swiglu_limit_scalar": SWIGLU_LIMIT_SCALAR_DISABLED,
                 "precomputed_tactic": None,
+                "relu2_clamp": None,
             },
             {"output_tensor", "output_sf_tensor"},
             ("Optional[Tensor]", "Optional[Tensor]"),
@@ -5906,44 +6226,50 @@ def test_moe_module_mxfp8_locality_domain_refit_under_cuda_graph_rubin(
         torch.cuda.current_stream().wait_stream(side)
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
-        with torch.inference_mode(), torch.cuda.graph(graph):
-            graph_out = split_module(x, router_logits)
+        try:
+            with torch.inference_mode(), defer_capture_gc(), torch.cuda.graph(graph):
+                assert not gc.isenabled()
+                graph_out = split_module(x, router_logits)
 
-        graph.replay()
-        torch.cuda.synchronize()
-        out_before = graph_out.clone()
-        assert_matches(out_before, reference(weights), "graph replay before refit")
+            graph.replay()
+            torch.cuda.synchronize()
+            out_before = graph_out.clone()
+            assert_matches(out_before, reference(weights), "graph replay before refit")
 
-        # A full refit with different weights, without recapturing.
-        torch.manual_seed(1)
-        weights2 = quantize_util.create_weights(**quant_kwargs)
-        split_module.load_weights([weights2])
-        split_module.transform_weights()
-        split_module.cache_derived_state()
-        graph.replay()
-        torch.cuda.synchronize()
-        out_after = graph_out.clone()
-        # A stale graph would still match the old weights.
-        assert rms_rel(out_after, out_before) > 0.1, "replay after refit still sees the old weights"
-        assert_matches(out_after, reference(weights2), "graph replay after a full refit")
+            # A full refit with different weights, without recapturing.
+            torch.manual_seed(1)
+            weights2 = quantize_util.create_weights(**quant_kwargs)
+            split_module.load_weights([weights2])
+            split_module.transform_weights()
+            split_module.cache_derived_state()
+            graph.replay()
+            torch.cuda.synchronize()
+            out_after = graph_out.clone()
+            # A stale graph would still match the old weights.
+            assert rms_rel(out_after, out_before) > 0.1, (
+                "replay after refit still sees the old weights"
+            )
+            assert_matches(out_after, reference(weights2), "graph replay after a full refit")
 
-        # A partial refit (w1 of every expert, with its scales), finalized as
-        # the RLHF walk does, again without recapturing.
-        torch.manual_seed(2)
-        weights3 = quantize_util.create_weights(**quant_kwargs)
-        w1_only = {k: v for k, v in weights3.items() if ".w1." in k}
-        assert w1_only
-        split_module.load_weights([w1_only], allow_partial_loading=True)
-        for mod in split_module.modules():
-            if hasattr(mod, "process_weights_after_loading"):
-                mod.process_weights_after_loading()
-        split_module.transform_weights()
-        split_module.cache_derived_state()
-        graph.replay()
-        torch.cuda.synchronize()
-        merged = dict(weights2)
-        merged.update(w1_only)
-        assert_matches(graph_out, reference(merged), "graph replay after a w1-only refit")
+            # A partial refit (w1 of every expert, with its scales), finalized as
+            # the RLHF walk does, again without recapturing.
+            torch.manual_seed(2)
+            weights3 = quantize_util.create_weights(**quant_kwargs)
+            w1_only = {k: v for k, v in weights3.items() if ".w1." in k}
+            assert w1_only
+            split_module.load_weights([w1_only], allow_partial_loading=True)
+            for mod in split_module.modules():
+                if hasattr(mod, "process_weights_after_loading"):
+                    mod.process_weights_after_loading()
+            split_module.transform_weights()
+            split_module.cache_derived_state()
+            graph.replay()
+            torch.cuda.synchronize()
+            merged = dict(weights2)
+            merged.update(w1_only)
+            assert_matches(graph_out, reference(merged), "graph replay after a w1-only refit")
+        finally:
+            graph.reset()
 
 
 @pytest.mark.skipif(
@@ -6694,6 +7020,8 @@ def _run_mxfp8_fused_fc12_moe_case(
                 fused_op(output=forced_output, **common_kwargs)
                 compiled = list(runner_cls.kernel_cache)
             torch.cuda.synchronize()
+            # Reclaim dropped CuTe DSL modules before later CUDA graph captures.
+            gc.collect()
             label = f"forced sparse_gather={sparse_gather}"
             assert chosen == [sparse_gather], label
             # The compile key's ninth element is the gather variant.
@@ -6712,21 +7040,25 @@ def _run_mxfp8_fused_fc12_moe_case(
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         graph = torch.cuda.CUDAGraph()
-        with (
-            monkeypatch.context() as m,
-            torch.cuda.stream(stream),
-            torch.inference_mode(),
-        ):
-            m.setattr(runner_cls, "new_fc1_scratch", new_fc1_scratch)
-            fused_op(output=graph_output, zero_output=True, **raw_kwargs)
-            with torch.cuda.graph(graph, stream=stream):
-                for _ in range(2):
-                    fused_op(output=graph_output, zero_output=True, **raw_kwargs)
-        torch.cuda.current_stream().wait_stream(stream)
-        graph_output.fill_(float("nan"))
-        for _ in range(8):
-            graph.replay()
-        torch.cuda.synchronize()
+        try:
+            with (
+                monkeypatch.context() as m,
+                torch.cuda.stream(stream),
+                torch.inference_mode(),
+            ):
+                m.setattr(runner_cls, "new_fc1_scratch", new_fc1_scratch)
+                fused_op(output=graph_output, zero_output=True, **raw_kwargs)
+                with defer_capture_gc(), torch.cuda.graph(graph, stream=stream):
+                    assert not gc.isenabled()
+                    for _ in range(2):
+                        fused_op(output=graph_output, zero_output=True, **raw_kwargs)
+            torch.cuda.current_stream().wait_stream(stream)
+            graph_output.fill_(float("nan"))
+            for _ in range(8):
+                graph.replay()
+            torch.cuda.synchronize()
+        finally:
+            graph.reset()
         assert not torch.isnan(graph_output).any(), "graph replay left rows uncleared"
         check(graph_output, "graph replay, raw BF16 input")
         torch.testing.assert_close(graph_output.float(), output.float(), rtol=2e-2, atol=2e-2)
