@@ -56,6 +56,28 @@ def _mapa_shared_cluster(address: Any, rank: Any, *, loc: Any = None, ip: Any = 
 
 
 @ctm.dsl_user_op
+def _try_wait_cluster(barrier, phase, *, loc=None, ip=None):
+    return prims.mbarrier_try_wait_parity(
+        barrier,
+        phase,
+        scope=prims.MBarrierScope.CLUSTER,
+        order=prims.MemOrder.ACQUIRE,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@ctm.dsl_user_op
+def _publish_mla_tile(barrier, *, loc=None, ip=None) -> None:
+    """Order tensor memory operations and local shared stores before signaling the peer."""
+    prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC, loc=loc, ip=ip)
+    prims.fence_sync_restrict(prims.MemOrder.RELEASE, loc=loc, ip=ip)
+    prims.mbarrier_arrive(
+        barrier, count=1, scope=prims.MemScope.CLUSTER, relaxed=True, loc=loc, ip=ip
+    )
+
+
+@ctm.dsl_user_op
 def _mbarrier_arrive_release_cta_shared_cluster(
     mbar: Any, count: int = 1, *, loc: Any = None, ip: Any = None
 ) -> None:
