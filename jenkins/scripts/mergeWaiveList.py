@@ -104,6 +104,20 @@ def parse_maintenance_config(content, source='<maintenance>'):
     return rules
 
 
+def check_maintenance_config(content, source):
+    """Require the shared header in files that older PRs must read."""
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith('#'):
+            continue
+        if line.startswith('Reason:'):
+            return parse_maintenance_config(content, source)
+        break
+    raise ValueError(
+        f"{source}: The first non-empty, non-comment line must be 'Reason: <reason>'."
+    )
+
+
 def write_maintenance_entries(rules, output_file):
     with open(output_file, 'w', encoding='utf-8') as output:
         json.dump({'rules': rules}, output, indent=2)
@@ -202,7 +216,7 @@ def merge_maintenance_config(cur_config, main_config, diff_file, output_file):
             'Deleting or renaming the maintenance config is not allowed.')
     with open(cur_config, encoding='utf-8') as source:
         content = source.read()
-    pr_rules = parse_maintenance_config(content, cur_config)
+    pr_rules = check_maintenance_config(content, cur_config)
     base_rules = parse_maintenance_config(
         maintenance_base_content(content, diff), f'{cur_config} (PR base)')
     merged = _merge_maintenance_rules(base_rules, pr_rules, target_rules)
@@ -228,7 +242,7 @@ if __name__ == '__main__':
     if args.check_maintenance:
         try:
             with open(args.check_maintenance, encoding='utf-8') as source:
-                rules = parse_maintenance_config(source.read(),
+                rules = check_maintenance_config(source.read(),
                                                  args.check_maintenance)
         except ValueError as error:
             parser.error(str(error))
