@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The dep and tep8 attentions' compressed groups of a step (`_owner_plan`). A context chunk: request `r` of the
-step's `segs` has `t1 - t0` rows ending at position `span`, as the engine's prepare uploads its query lengths and KV
-ends; every owner's GLOBAL write slots, first positions and (ratio 2) compression batch then equal the engine's
-PyTorch form (`CSA2TrtllmMetadata._refresh_owner_slots`) bit for bit, and its batch has the step's rows as output
-rows. Generation steps: likewise, and a uniform step's plan keeps its buffers at fixed addresses."""
+"""Check DeepSeek-V4.1 owner plans against the engine's GLOBAL slots and compression batches.
+
+The dep and tep8 tests cover context and generation steps, including buffer reuse for uniform steps.
+The attention TP tests check that Encoder replay skips retired compressor pages and publishes
+only live groups for both compression ratios.
+"""
 
 import importlib
 from types import SimpleNamespace as NS
@@ -179,9 +180,15 @@ def test_generation_owner_plans_are_the_engines(att):
     _assert_engines(again, tables, (4, 4, 4, 4))
 
 
-@pytest.mark.parametrize("prefix,tail", [(256, 4), (257, 69)])
-def test_tp_encoder_replay_skips_retired_compressor_pages(monkeypatch, prefix, tail):
+@pytest.mark.parametrize("prefix,tail,fused", [(256, 4, True), (257, 69, False)])
+def test_tp_encoder_replay_skips_retired_compressor_pages(
+    monkeypatch: pytest.MonkeyPatch, prefix: int, tail: int, fused: bool
+) -> None:
     """Exercise both the fused and native reductions with a 140-row replay and a fresh request."""
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_compressor import (
+        COMPRESS_DECODE_MAX_ROWS,
+    )
+
     tp = importlib.import_module(
         "tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__default.attention_tp.attention"
     )
@@ -196,7 +203,7 @@ def test_tp_encoder_replay_skips_retired_compressor_pages(monkeypatch, prefix, t
     core = importlib.import_module(f"{tp.__package__}.core")
     monkeypatch.setattr(core, "engine_swa_tables", lambda *args: None)
     monkeypatch.setattr(core, "KvPools", lambda *args: None)
-    model = NS(_recovery=([prefix, 0], [prefix - 140, 0]), cfg=NS(num_hidden_layers=3), rope={})
+    model = NS(_recovery=([prefix, 0], [prefix - 140, 0]), cfg=NS(num_hidden_layers=4), rope={})
     step = NS(
         positions=torch.empty(n + 4, device=DEV),
         tok_req=None,
@@ -212,27 +219,37 @@ def test_tp_encoder_replay_skips_retired_compressor_pages(monkeypatch, prefix, t
     ctx.cache.update(
         {
             ("t", 2, tp.GLOBAL): pages,
+            ("t", 3, tp.GLOBAL): pages,
             ("t", 2, tp.COMP_KV): pages,
             ("t", 2, tp.COMP_SCORE): pages,
             ("p", 2, tp.COMP_KV): state,
             ("p", 2, tp.COMP_SCORE): score,
         }
     )
-    layer = NS(
-        layer=2,
-        sources=(2,),
-        ratios={2: 2},
-        ratio=2,
-        c_wkvg_bf16=None,
+    shared = dict(
+        sources=[2, 3],
+        ratios=[0, 0, 2, 1],
         c_norm=torch.ones(512, device=DEV, dtype=src.dtype),
         eps=1e-6,
         i_wk=torch.randn(128, 512, device=DEV, dtype=src.dtype),
     )
-    _, _, slots, first = tp._Attention._compress(layer, ctx, src, None)
+    layer = NS(layer=2, ratio=2, c_wkvg_bf16=None, **shared)
+    latent, _, slots, first = tp._Attention._compress(layer, ctx, src, ctx.pos)
     count = tail + prefix % 2
     assert (state[0] == 123).all() and (score[0] == 123).all()
+    assert latent.shape[0] == slots.numel() == count + 4
+    assert (latent.shape[0] <= COMPRESS_DECODE_MAX_ROWS) == fused
     for page, rows in [(1, src[n - count : n]), (2, src[n:])]:
         assert torch.equal(state[page, : len(rows)], rows[:, :512].float())
         assert torch.equal(score[page, : len(rows)], rows[:, 512:].float())
     assert slots[slots >= 0].tolist() == [*range(64, 64 + count // 2), 128, 129]
     assert first[slots >= 0].tolist() == [*range(256, 256 + count, 2), 0, 2]
+
+    # The ratio-1 boundary owner shares the step but starts exactly at the GLOBAL prefix.
+    boundary = NS(layer=3, ratio=1, c_wkv=None, **shared)
+    values = src[:, :512].contiguous()
+    latent, _, slots, first = tp._Attention._compress(boundary, ctx, values, ctx.pos)
+    assert latent.shape[0] == tail + 4
+    start = 128 + prefix % 128
+    assert slots.tolist() == [*range(start, start + tail), *range(256, 260)]
+    assert first.tolist() == [*range(prefix, prefix + tail), *range(4)]

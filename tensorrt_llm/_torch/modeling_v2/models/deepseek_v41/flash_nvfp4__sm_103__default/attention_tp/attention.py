@@ -16,7 +16,7 @@ device tables (rewritten before each replay).
 import collections
 import contextlib
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 import torch
 from torch import nn
@@ -138,7 +138,7 @@ class StepCtx:
     rid: torch.Tensor  # [n] int64 request row of each token
     cs: torch.Tensor  # [n] first position of the token's request in this step
     ce: torch.Tensor  # [n] one past its last position
-    segs: List[Tuple[int, int, int, int]]  # (t0, t1, row, span) per request
+    segs: list[tuple[int, int, int, int]]  # (t0, t1, row, span) per request
     kvm: object  # the CSA2CacheManager
     rope: Dict[int, torch.Tensor]  # 0: base-theta table, 1: compressed-KV (YaRN) table
     nreq: int  # table rows (requests in the batch, padding included)
@@ -163,11 +163,13 @@ class StepCtx:
     floor: Optional[torch.Tensor] = (
         None  # int64 [nreq] first window position each request's rows may read (bounded replay)
     )
-    # Host-side GLOBAL prefix lengths for a context step with pending Encoder replay.
-    hist_end: Optional[List[int]] = None
+    # Host-side GLOBAL prefix lengths. Requests without pending Encoder replay have a zero prefix.
+    hist_end: list[int] | None = None
 
 
-def _replay_sources(segs, hist_end, ratio):
+def _replay_sources(
+    segs: list[tuple[int, int, int, int]], hist_end: list[int], ratio: int
+) -> list[slice]:
     """Keep the source suffix used by CSA2TrtllmMetadata._prepare_owner_tables.
 
     Historical queries rebuild SWA, but their compressor pages may already be
@@ -320,10 +322,19 @@ def _owner_plan(ctx: StepCtx, sources, ratios) -> dict:
     return plan
 
 
-def _context_owner_plan(ctx: StepCtx, sources, ratios, source_slices=None) -> dict:
-    """`_owner_plan` of a context chunk: request `r` (`segs[r]`) has `t1 - t0` rows ending at position `span`, as the
-    engine's prepare uploads its query lengths and KV ends; its compression batch has as many output rows as the step
-    has rows (the engine's `capacity`). (The dep target's form.)"""
+def _context_owner_plan(
+    ctx: StepCtx,
+    sources: list[int],
+    ratios: list[int],
+    source_slices: list[slice] | None = None,
+) -> dict:
+    """Build GLOBAL slots and compression offsets for a context chunk.
+
+    Each request normally contributes all rows in its segment. During Encoder replay,
+    `source_slices` selects one suffix per request for owners with the same compression ratio.
+    The offsets and output capacity count only the selected rows. Each request keeps its
+    original exclusive end position (`span`).
+    """
     n, dev = ctx.pos.shape[0], ctx.pos.device
     nreq = len(ctx.segs)
     i32 = dict(dtype=torch.int32, device=dev)
@@ -744,11 +755,14 @@ class _Attention(nn.Module):
         """`x_mxfp8`: `x` already quantized by its producer (the mHC boundary), for the quantized q_a | kv GEMM."""
         return self._forward_fused(x, ctx, x_mxfp8)
 
-    def _compress(self, ctx, x, pos):
-        """Owner layers: this step's pooled latent rows (normalised, not rotated), their index-key projection, the flat
-        GLOBAL pool row each is published at and the first position of its pair: the engine's compressor
-        (`CSA2Compressor.project`: `csa2_compressor_project` over the bf16 projection) on the step's compressed groups
-        (`_owner_plan`), for generation steps and context chunks alike (as the dep target)."""
+    def _compress(
+        self, ctx: StepCtx, x: torch.Tensor, pos: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return normalized latents, index keys, GLOBAL slots and the first position of each group.
+
+        Encoder replay restricts the compressor input to each request's live suffix.
+        Sliding-window attention still uses the full input.
+        """
         L = self.layer
         if ctx.hist_end is None:
             plan = _owner_plan(ctx, self.sources, self.ratios)
@@ -792,9 +806,10 @@ class _Attention(nn.Module):
         return lat, k_raw, slots, first
 
     def publish_global(self, x: torch.Tensor, ctx: StepCtx) -> None:
-        """Owner layer at the bounded-replay boundary (stock's `prepare_ced_global_kv`): publish the compressed KV and
-        index-key rows of every row of `x` (the layer's normalised attention input) without running the layer; the layer
-        then runs over the replay rows only, with `ctx.published` set."""
+        """Publish the live KV and index-key rows before bounded replay narrows the input.
+
+        The layer then runs on the replay rows with `ctx.published` set.
+        """
         assert self.ratio == 1 and self.is_owner and not ctx.paged, (
             "the replay boundary is an unpooled KV owner of a context step"
         )
