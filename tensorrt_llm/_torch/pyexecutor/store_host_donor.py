@@ -102,7 +102,8 @@ release one ``STORE_HOST_DONOR_RETIRED`` line.
 Every donor on a node takes one lock around its room check and allocation.
 It lives in ``/dev/shm`` by default; donors whose containers do not share
 that mount name a shared directory with ``TLLM_STORE_HOST_DONOR_LOCK_DIR``,
-which a ``late_auto.job_memory_limit`` (a host-wide bound) requires.
+which a ``late_auto.job_memory_limit`` (a host-wide bound) and
+``late_measured`` (whose donors share a registry beside the lock) require.
 
 ``protocol: nvlink`` runs the whole store over NVLink with EGM (host memory
 the GPUs reach through NVLink-C2C and the NVLink fabric) instead of RDMA.
@@ -1278,9 +1279,15 @@ class NodeRegistry:
     """The GPUs and measured lends of the donors on this node, in one JSON file.
 
     Writes happen under the node lock. The file is replaced atomically, so a
-    read needs no lock. Entries of other jobs, and of processes in this PID
-    namespace that no longer exist, are skipped and dropped at the next write.
+    read needs no lock. `units` returns this job's live entries. A write keeps
+    the entries of other jobs that share the file, so jobs on one node never
+    erase each other's loans; it drops entries of processes in this PID
+    namespace that no longer exist, and entries not rewritten for
+    `STALE_SECONDS`, which outlive no job.
     """
+
+    #: An entry not rewritten for this long belongs to a job that is gone.
+    STALE_SECONDS = 24 * 3600.0
 
     def __init__(self, path: str, job: str) -> None:
         self.path = path
@@ -1293,7 +1300,8 @@ class NodeRegistry:
         except OSError:
             return ""
 
-    def units(self) -> Dict[str, Dict[str, Any]]:
+    def _all_live(self) -> Dict[str, Dict[str, Any]]:
+        """Every job's entries, without those that are provably gone."""
         try:
             with open(self.path) as handle:
                 data = json.load(handle)
@@ -1301,10 +1309,15 @@ class NodeRegistry:
             data = {}
         units = data.get("units") if isinstance(data, dict) else None
         namespace = self._pid_namespace()
+        now = time.time()
         live = {}
         for key, unit in (units if isinstance(units, dict) else {}).items():
-            if not isinstance(unit, dict) or str(unit.get("job")) != self.job:
+            if not isinstance(unit, dict):
                 continue
+            if str(unit.get("job")) != self.job:
+                stamp = unit.get("ts")
+                if not isinstance(stamp, (int, float)) or now - stamp > self.STALE_SECONDS:
+                    continue
             if unit.get("ns") == namespace and isinstance(unit.get("pid"), int):
                 try:
                     os.kill(unit["pid"], 0)
@@ -1315,16 +1328,27 @@ class NodeRegistry:
             live[key] = unit
         return live
 
+    def units(self) -> Dict[str, Dict[str, Any]]:
+        return {
+            key: unit for key, unit in self._all_live().items() if str(unit.get("job")) == self.job
+        }
+
     def put(self, key: str, unit: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
-        units = self.units()
-        units[key] = {**unit, "job": self.job, "pid": os.getpid(), "ns": self._pid_namespace()}
-        self._write(units)
-        return units
+        everyone = self._all_live()
+        everyone[key] = {
+            **unit,
+            "job": self.job,
+            "pid": os.getpid(),
+            "ns": self._pid_namespace(),
+            "ts": time.time(),
+        }
+        self._write(everyone)
+        return {k: u for k, u in everyone.items() if str(u.get("job")) == self.job}
 
     def remove(self, key: str) -> None:
-        units = self.units()
-        if units.pop(key, None) is not None:
-            self._write(units)
+        everyone = self._all_live()
+        if everyone.pop(key, None) is not None:
+            self._write(everyone)
 
     def _write(self, units: Dict[str, Dict[str, Any]]) -> None:
         handle = tempfile.NamedTemporaryFile(
@@ -2972,6 +2996,9 @@ class StoreHostDonor:
             "lent": self._auto_lent,
             "rank": self.rank,
             "cgroup": cgroup_identity(self._job_memory().get("path")),
+            # Read by every measured donor of the job on the node, whatever its
+            # server: their shared cgroup reading misses this memory too.
+            "egm_uncharged": self._egm_stop == "egm_uncharged",
         }
         return registry.put(self._unit_key, unit)
 
@@ -3003,6 +3030,17 @@ class StoreHostDonor:
         if end is None:
             return float(self.measured.horizon_seconds), "horizon"
         return max(0.0, end - now), source
+
+    def _uncharged_seen(self) -> bool:
+        """Whether a donor of this job on the node left an uncharged EGM
+        segment: this server's marker, or any measured donor's registry entry.
+        Call with the node lock held."""
+        if self._uncharged_marked():
+            return True
+        registry = self._auto_registry()
+        return registry is not None and any(
+            unit.get("egm_uncharged") is True for unit in registry.units().values()
+        )
 
     def _auto_node(self) -> Dict[str, Any]:
         """The budget inputs of this node now. Call with the node lock held."""
@@ -3084,9 +3122,9 @@ class StoreHostDonor:
         amount, reason = 0, "unknown"
         with self._node_serialized():
             node: Dict[str, Any] = {}
-            if self.egm and self._egm_stop is None and self._uncharged_marked():
-                # Another rank of this server found a segment its cgroup missed,
-                # so the usage this pass would read is too low.
+            if self._egm_stop is None and self._uncharged_seen():
+                # Another rank or server of this job found a segment its cgroup
+                # missed, so the usage this pass would read is too low.
                 self.stop_lending("egm_uncharged")
             if self._egm_stop is not None:
                 reason = self._egm_stop

@@ -1008,6 +1008,10 @@ def get_mla_context_workspace_reserve(
         kv_len_cap, max(min_workspace_tokens, int(reserve / w_bytes_per_token)))
 
 
+class _KvFloorError(ValueError):
+    """A context-server free-memory floor that leaves no KV cache memory."""
+
+
 def _any_rank_failed(failed: bool, mapping: Mapping) -> bool:
     """Whether ``failed`` holds on any rank; every rank gets the same answer."""
     if mapping.world_size > 1:
@@ -1924,15 +1928,16 @@ class KvCacheCreator:
         before_fraction = total_gpu_memory - peak_memory + allocated_bytes
         available_kv_mem = before_fraction * fraction
         min_free = self._kv_cache_config.context_server_free_gpu_memory_bytes
+        if min_free > 0 and self._is_context_server() and min(
+                available_kv_mem, before_fraction - min_free) <= 0:
+            # A zero budget would leave the KV cache unbounded by bytes.
+            raise _KvFloorError(
+                "kv_cache_config.context_server_free_gpu_memory_bytes "
+                f"({min_free / GB:.2f} GiB) leaves no GPU memory for the KV "
+                f"cache: {before_fraction / GB:.2f} GiB is free after setup and "
+                f"the fraction allows {available_kv_mem / GB:.2f} GiB.")
         if (min_free > 0 and self._is_context_server()
                 and available_kv_mem > before_fraction - min_free):
-            if before_fraction <= min_free:
-                # A zero budget would leave the KV cache unbounded by bytes.
-                raise ValueError(
-                    "kv_cache_config.context_server_free_gpu_memory_bytes "
-                    f"({min_free / GB:.2f} GiB) leaves no GPU memory for the KV "
-                    f"cache: only {before_fraction / GB:.2f} GiB is free after setup."
-                )
             logger.info(
                 f"Context server: KV cache memory lowered from {available_kv_mem / GB:.2f} "
                 f"GiB to keep {min_free / GB:.2f} GiB free after setup "
@@ -2643,8 +2648,23 @@ class KvCacheCreator:
                 "the first penalized request.")
 
         # calculate max memory from peak memory and free gpu memory fraction
-        before_fraction, fraction_budget = self._cal_max_memory(
-            peak_memory, total_gpu_memory, fraction, allocated_bytes)
+        kv_floor_error = None
+        try:
+            before_fraction, fraction_budget = self._cal_max_memory(
+                peak_memory, total_gpu_memory, fraction, allocated_bytes)
+        except _KvFloorError as error:
+            kv_floor_error = error
+            before_fraction = fraction_budget = 0
+        if (self._kv_cache_config.context_server_free_gpu_memory_bytes > 0
+                and self._is_context_server()):
+            # Every rank of the server takes this branch, so a floor only one
+            # rank cannot keep fails every rank instead of stranding the others
+            # in a later collective.
+            if _any_rank_failed(kv_floor_error is not None, self._mapping):
+                raise kv_floor_error or _KvFloorError(
+                    "kv_cache_config.context_server_free_gpu_memory_bytes leaves "
+                    "no GPU memory for the KV cache on another rank; see that "
+                    "rank's error.")
         kv_cache_max_memory = fraction_budget
         drafter_reserve = self._get_context_kv_only_drafter_reserve(fraction)
         if drafter_reserve > 0:

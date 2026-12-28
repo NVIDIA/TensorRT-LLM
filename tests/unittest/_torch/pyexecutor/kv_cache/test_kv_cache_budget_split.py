@@ -3228,6 +3228,12 @@ def test_context_server_floor_that_leaves_no_kv_memory_is_refused():
     creator._is_context_server = lambda: True
     with pytest.raises(ValueError, match="leaves no GPU memory"):
         creator._cal_max_memory(20 * GB, 120 * GB, 0.75, 0)
+    # A zero fraction leaves no budget either, even when the floor itself fits.
+    creator._kv_cache_config = KvCacheConfig(
+        context_server_free_gpu_memory_bytes=40 * GB, free_gpu_memory_fraction=0.0
+    )
+    with pytest.raises(ValueError, match="leaves no GPU memory"):
+        creator._cal_max_memory(20 * GB, 120 * GB, 0.0, 0)
 
 
 @pytest.mark.parametrize(
