@@ -820,52 +820,67 @@ def _finish_interrupted_mpi_shutdown(real: Any) -> None:
     """Complete teardown if ``MpiPoolSession.shutdown()`` was interrupted mid-claim.
 
     If a previous ``shutdown(wait=False)`` was interrupted after setting
-    ``_shutting_down = True`` and before finishing teardown (leaving
-    ``mpi_pool`` / ``_shutdown_pool`` open and ``_shutdown_done`` unset), a
-    retry of ``real.shutdown(wait=False)`` returns early. Close the underlying
-    executor directly and signal completion events so teardown completes and
-    waiters never deadlock.
+    ``_shutting_down = True`` and before finishing executor teardown:
+    - before entering ``try:`` -> ``mpi_pool`` is still non-None (even if
+      ``release_exit_joins()`` already set ``_shutdown_done``);
+    - inside ``try:`` before ``_shutdown_owned_executor`` completed ->
+      ``finally:`` cleared ``mpi_pool`` and set ``_shutdown_done``, but
+      ``_shutdown_pool`` still holds the executor and ``_shutdown_error``
+      records the interrupting ``BaseException`` (e.g. ``KeyboardInterrupt``).
+    A retry of ``real.shutdown(wait=False)`` returns early in both cases, so
+    claim and shut down the underlying executor directly and clear the
+    references so later retries remain idempotent.
     """
     if not getattr(real, "_shutting_down", False):
         return
     get_done = getattr(real, "_get_shutdown_done", None)
     done = get_done() if callable(get_done) else getattr(real, "_shutdown_done", None)
-    if done is None or done.is_set():
-        return
     get_lock = getattr(real, "_get_submit_lock", None)
     submit_lock = get_lock() if callable(get_lock) else None
-    mpi_pool = None
-    if submit_lock is not None:
-        with submit_lock:
-            if done.is_set():
-                return
-            mpi_pool = getattr(real, "mpi_pool", None) or getattr(real, "_shutdown_pool", None)
-            for attr in ("mpi_pool", "_shutdown_pool"):
+
+    def _claim_stranded_executor() -> Any:
+        live_pool = getattr(real, "mpi_pool", None)
+        saved_pool = getattr(real, "_shutdown_pool", None)
+        err = getattr(real, "_shutdown_error", None)
+        interrupted_by_base = isinstance(err, BaseException) and not isinstance(err, Exception)
+        incomplete_done = done is not None and not done.is_set()
+        if live_pool is not None:
+            pool = live_pool
+        elif saved_pool is not None and (interrupted_by_base or incomplete_done):
+            pool = saved_pool
+        else:
+            return None
+        for attr in ("mpi_pool", "_shutdown_pool", "_shutdown_error"):
+            if hasattr(real, attr):
                 try:
                     setattr(real, attr, None)
                 except Exception:
                     pass
+        return pool
+
+    if submit_lock is not None:
+        with submit_lock:
+            mpi_pool = _claim_stranded_executor()
     else:
-        mpi_pool = getattr(real, "mpi_pool", None) or getattr(real, "_shutdown_pool", None)
-        for attr in ("mpi_pool", "_shutdown_pool"):
-            try:
-                setattr(real, attr, None)
-            except Exception:
-                pass
-    if mpi_pool is not None:
-        owned_shutdown = getattr(real, "_shutdown_owned_executor", None)
-        pool_shutdown = getattr(mpi_pool, "shutdown", None)
-        try:
-            if callable(owned_shutdown):
-                owned_shutdown(mpi_pool, wait=False)
-            elif callable(pool_shutdown):
-                pool_shutdown(wait=False)
-        except Exception:
-            pass
+        mpi_pool = _claim_stranded_executor()
+
+    if mpi_pool is None:
+        return
+
+    owned_shutdown = getattr(real, "_shutdown_owned_executor", None)
+    pool_shutdown = getattr(mpi_pool, "shutdown", None)
     try:
-        done.set()
+        if callable(owned_shutdown):
+            owned_shutdown(mpi_pool, wait=False)
+        elif callable(pool_shutdown):
+            pool_shutdown(wait=False)
     except Exception:
         pass
+    if done is not None and not done.is_set():
+        try:
+            done.set()
+        except Exception:
+            pass
     get_wait_done = getattr(real, "_get_shutdown_wait_done", None)
     wait_done = (
         get_wait_done() if callable(get_wait_done) else getattr(real, "_shutdown_wait_done", None)
@@ -2427,19 +2442,33 @@ class SessionReuseCache:
                     if drain_done is not None and not drain_done.is_set():
                         _finalize_retire_event(drain_done, on_locked=_handoff_started_threads)
             _flush_deferred()
+            lock_state = _active_lock_state()
             with self._lock:
                 with _RETIRE_LOCK:
-                    has_unwaited_retires = (
-                        any(t not in waited_threads for t in _RETIRE_THREADS)
-                        or any(e not in waited_events for e in _RETIRE_EVENTS)
-                        or bool(_PENDING_REAP_POOLS)
-                    )
+                    has_unwaited_retires = bool(_PENDING_REAP_POOLS)
+                    if not has_unwaited_retires:
+                        for t in _RETIRE_THREADS:
+                            if t not in waited_threads:
+                                has_unwaited_retires = True
+                                break
+                    if not has_unwaited_retires:
+                        for ev in _RETIRE_EVENTS:
+                            if ev not in waited_events:
+                                has_unwaited_retires = True
+                                break
                     all_clean = (
                         not self._pools
                         and self._cache_version == cache_version_before
                         and not has_unwaited_retires
+                        and not getattr(lock_state, "deferred", None)
+                        and not _ORPHANED_DEFERRED
                     )
-            if all_clean and _global_flush_count() == flushed_before:
+            if (
+                all_clean
+                and not getattr(lock_state, "deferred", None)
+                and not _ORPHANED_DEFERRED
+                and _global_flush_count() == flushed_before
+            ):
                 return
 
 

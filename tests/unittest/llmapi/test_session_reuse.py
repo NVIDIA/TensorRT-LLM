@@ -4152,6 +4152,35 @@ def test_drain_catches_pool_returned_by_unlocked_gc_finalizer_on_background_thre
     assert victim2_pool.shut
     assert not session_reuse._RETIRE_THREADS
 
+    # Also verify cyclic GC firing inside drain()'s final lock check (which
+    # queues a deferred callback on _LOCK_STATE while holding the locks) is
+    # flushed and drained before the first drain() returns.
+    victim3 = reuse_cache.acquire(_FakePool, 2)
+    victim3_pool = victim3._real
+    cyc3 = _CyclicWrapper(victim3)
+    cyc3.ref = cyc3
+    del victim3, cyc3
+
+    gc_fired = [False]
+
+    def _trace_final_lock_check(frame, event, arg):
+        if (
+            event == "line"
+            and not gc_fired[0]
+            and frame.f_code is SessionReuseCache.drain.__code__
+            and "has_unwaited_retires" in frame.f_locals
+        ):
+            gc_fired[0] = True
+            gc.collect()
+        return _trace_final_lock_check
+
+    with _restore_trace(_trace_final_lock_check):
+        reuse_cache.drain()
+    assert gc_fired[0]
+    assert reuse_cache._pools == {}
+    assert victim3_pool.shut
+    assert not getattr(session_reuse._LOCK_STATE, "deferred", None)
+
 
 def test_sync_fallback_return_event_interrupt_preserves_pool_ownership(reuse_cache, monkeypatch):
     """Interrupting on the return event of _start_retire or _try_cache_or_retire preserves ownership."""
@@ -4251,19 +4280,22 @@ def test_real_mpi_pool_session_shutdown_interrupted_mid_claim_is_recovered(reuse
     import ast
     import pathlib
 
-    # Load MpiPoolSession.shutdown's real method body without importing mpi4py/bindings.
+    # Load MpiPoolSession.shutdown and release_exit_joins's real method bodies
+    # without importing mpi4py/bindings.
     mpi_src = (
         pathlib.Path(__file__).resolve().parents[3] / "tensorrt_llm" / "executor" / "mpi_session.py"
     ).read_text()
     tree = ast.parse(mpi_src)
-    shutdown_node = None
+    methods: dict[str, ast.FunctionDef] = {}
     for node in tree.body:
         if isinstance(node, ast.ClassDef) and node.name == "MpiPoolSession":
             for item in node.body:
-                if isinstance(item, ast.FunctionDef) and item.name == "shutdown":
-                    shutdown_node = item
-                    break
-    assert shutdown_node is not None
+                if isinstance(item, ast.FunctionDef) and item.name in (
+                    "shutdown",
+                    "release_exit_joins",
+                ):
+                    methods[item.name] = item
+    assert set(methods) == {"shutdown", "release_exit_joins"}
     ns = {
         "threading": threading,
         "logger": type(
@@ -4277,8 +4309,27 @@ def test_real_mpi_pool_session_shutdown_interrupted_mid_claim_is_recovered(reuse
         "_abandon_mpi_pool_threads": lambda *_a, **_k: None,
         "_abandon_mpi_thread": lambda *_a, **_k: None,
     }
-    exec(compile(ast.Module(body=[shutdown_node], type_ignores=[]), "<mpi_session>", "exec"), ns)
+    exec(
+        compile(
+            ast.Module(body=[methods["shutdown"], methods["release_exit_joins"]], type_ignores=[]),
+            "<mpi_session>",
+            "exec",
+        ),
+        ns,
+    )
     real_shutdown = ns["shutdown"]
+    real_release_exit_joins = ns["release_exit_joins"]
+
+    owned_exec_line = None
+    for sub in ast.walk(methods["shutdown"]):
+        if (
+            isinstance(sub, ast.Call)
+            and isinstance(sub.func, ast.Attribute)
+            and sub.func.attr == "_shutdown_owned_executor"
+        ):
+            owned_exec_line = sub.lineno
+            break
+    assert owned_exec_line is not None
 
     class _FakeExecutor:
         def __init__(self):
@@ -4292,17 +4343,26 @@ def test_real_mpi_pool_session_shutdown_interrupted_mid_claim_is_recovered(reuse
             self.n_workers = n_workers
             self.mpi_pool = _FakeExecutor()
             self._submit_lock = threading.Lock()
+            self._abort_lock = threading.Lock()
             self._shutting_down = False
             self._shutdown_done = threading.Event()
             self._shutdown_wait_done = threading.Event()
             self._shutdown_pool = None
             self._shutdown_pool_thread = None
             self._shutdown_wait_claimed = False
+            self._shutdown_error = None
+            self._shutdown_wait_error = None
             self._pool_dead = False
             self._reuse_worker_pids = ()
 
         def _get_submit_lock(self):
             return self._submit_lock
+
+        def _get_abort_lock(self):
+            return self._abort_lock
+
+        def _notify_abandoned(self):
+            pass
 
         def _get_shutdown_done(self):
             return self._shutdown_done
@@ -4313,45 +4373,65 @@ def test_real_mpi_pool_session_shutdown_interrupted_mid_claim_is_recovered(reuse
         def _shutdown_owned_executor(self, pool, wait=True):
             pool.shutdown(wait=wait)
 
-        def release_exit_joins(self):
-            self._pool_dead = True
-
+        release_exit_joins = real_release_exit_joins
         shutdown = real_shutdown
 
-    fake_session = _RealLikeMpiPoolSession(2)
-    exec_pool = fake_session.mpi_pool
-    session_reuse._PENDING_REAP_POOLS.append((fake_session, True, False))
+    # Case 1: interrupted right after setting _shutting_down = True (before try:).
+    # Case 2: interrupted inside try: right before _shutdown_owned_executor().
+    for mode in ("after_claim", "before_executor"):
+        fake_session = _RealLikeMpiPoolSession(2)
+        exec_pool = fake_session.mpi_pool
+        session_reuse._PENDING_REAP_POOLS.append((fake_session, True, False))
 
-    fired = [False]
+        fired = [False]
 
-    def _interrupt_after_claim(frame, event, arg):
-        if (
-            event == "line"
-            and not fired[0]
-            and frame.f_code is real_shutdown.__code__
-            and frame.f_locals.get("self") is fake_session
-            and fake_session._shutting_down
-        ):
-            fired[0] = True
-            raise KeyboardInterrupt
-        return _interrupt_after_claim
+        def _interrupt(frame, event, arg, cur_mode=mode, cur_sess=fake_session, flag=fired):
+            if (
+                event == "line"
+                and not flag[0]
+                and frame.f_code is real_shutdown.__code__
+                and frame.f_locals.get("self") is cur_sess
+            ):
+                should_fire = (
+                    cur_sess._shutting_down
+                    if cur_mode == "after_claim"
+                    else frame.f_lineno == owned_exec_line
+                )
+                if should_fire:
+                    flag[0] = True
+                    raise KeyboardInterrupt
+            return _interrupt
 
-    with _restore_trace(_interrupt_after_claim):
-        with pytest.raises(KeyboardInterrupt):
-            reuse_cache.drain()
+        with _restore_trace(_interrupt):
+            with pytest.raises(KeyboardInterrupt):
+                reuse_cache.drain()
 
-    assert fired[0]
-    assert fake_session._shutting_down
-    assert exec_pool.shutdown_calls == []
-    assert any(
-        p is fake_session and needs_sd for p, needs_sd, _ in session_reuse._PENDING_REAP_POOLS
-    )
+        assert fired[0], f"interrupt did not fire for {mode}"
+        assert fake_session._shutting_down
+        assert exec_pool.shutdown_calls == []
+        assert any(
+            p is fake_session and needs_sd for p, needs_sd, _ in session_reuse._PENDING_REAP_POOLS
+        )
 
-    reuse_cache.drain()
-    assert exec_pool.shutdown_calls == [False]
-    assert fake_session.mpi_pool is None
-    assert fake_session._shutdown_done.is_set()
-    assert not session_reuse._PENDING_REAP_POOLS
+        # Retry uses real release_exit_joins() (which sets _shutdown_done before shutdown()).
+        reuse_cache.drain()
+        assert exec_pool.shutdown_calls == [False], f"{mode}: executor not shut down on retry"
+        assert fake_session.mpi_pool is None
+        assert fake_session._shutdown_pool is None
+        assert fake_session._shutdown_done.is_set()
+        assert not session_reuse._PENDING_REAP_POOLS
+
+        # A subsequent retry must stay idempotent (no duplicate executor shutdown).
+        session_reuse._shutdown_nonblocking(fake_session)
+        assert exec_pool.shutdown_calls == [False]
+
+    # Case 3: a normal completed shutdown must not be double-closed by _shutdown_nonblocking.
+    normal = _RealLikeMpiPoolSession(2)
+    normal_exec = normal.mpi_pool
+    normal.shutdown(wait=False)
+    assert normal_exec.shutdown_calls == [False]
+    session_reuse._shutdown_nonblocking(normal)
+    assert normal_exec.shutdown_calls == [False]
 
 
 def test_drain_pool_shutdown_failure_enqueues_pending_reap_for_retry(reuse_cache, capsys):
