@@ -6,10 +6,12 @@
 :func:`pack_routed_experts` runs once after the weights load and lays the routed expert banks out
 for the implementation that serves their device; :func:`moe_feed_forward` runs the layer with it.
 
-Routing: float32 logits, sigmoid scores, and a float32 bias that changes which ``top_k`` experts are
-picked but not their weights. The picked scores are normalized to sum to one, rounded to the
-activation dtype, then scaled by ``routed_scaling_factor`` in float32. Every implementation runs the
-experts that :func:`route_sigmoid_topk` picks, with its weights.
+Routing computes logits and sigmoid scores in float32. The float32 ``expert_bias`` affects top-k
+selection only; it does not enter the mixture coefficients. The coefficients come from the selected
+experts' un-biased sigmoid scores. They are normalized to sum to one and cast to the activation
+dtype. The implementation then converts them to float32 and multiplies them by
+``routed_scaling_factor``. Every implementation uses the expert IDs and coefficients returned by
+:func:`route_sigmoid_topk`.
 
 Implementations of the routed experts (:data:`MoEImpl`):
 

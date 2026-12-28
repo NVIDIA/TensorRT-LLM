@@ -198,15 +198,13 @@ class MoEFeedForward(nn.Module):
         return self
 
     def prepare_experts(self) -> None:
-        """Lay the routed banks out for the MoE implementation; run once after the weights load.
+        """Prepare routed expert weights for the selected MoE implementation; run once after the weights load.
 
-        The torch reference reads the checkpoint layout, so its banks are the parameters. A kernel
-        layout is a copy on the GPU, held in the non-persistent buffers ``gate_up_packed`` and
-        ``down_packed`` that :meth:`forward` reads: ``buffers()`` counts them, and the state dict
-        keeps the checkpoint layout. The routed parameters are then released (left empty): the
-        published checkpoints' routed experts take about 51 GB in bf16, and two copies do not fit
-        one 96 GB GPU. A released model cannot pack or save its routed experts again; build and
-        load it anew instead.
+        Native MoE kernels require weights in a kernel-specific layout. After packing, this method registers
+        the packed weights as non-persistent buffers and releases the checkpoint-layout parameters.
+        The Torch implementation uses the checkpoint-layout parameters and does not pack or release them.
+
+        A released model cannot pack or save its routed experts again; build and load it anew instead.
         """
         gate_up, down = self.routed.gate_up_weight, self.routed.down_weight
         if gate_up.numel() == 0 or down.numel() == 0:
