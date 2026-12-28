@@ -962,6 +962,8 @@ def main():
             "environment.worker_env_var or ctx_worker_env_var": env_config["ctx_worker_env_var"],
             "environment.worker_env_var or gen_worker_env_var": env_config["gen_worker_env_var"],
         },
+        config,
+        args.llm_src,
     )
     benchmark_config = get_benchmark_config(config)
 

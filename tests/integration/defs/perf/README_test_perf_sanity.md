@@ -610,7 +610,7 @@ By default, each ctx and gen server gets whole nodes. A disagg config with `hard
 - The job takes `ceil(total worker GPUs / gpus_per_node)` nodes.
 - Each server is still one SLURM step. A server with fewer GPUs than a node runs as an `--overlap` step, and `CUDA_VISIBLE_DEVICES` shows it only its GPUs.
 
-Both `submit.py` scripts reject a layout in which a server crosses a node boundary but does not get whole nodes. They also reject a layout that puts all servers on one node, and DWDP ctx servers. `local/submit.py` also rejects `hardware.single_node`. Both scripts also reject a `CUDA_VISIBLE_DEVICES` assignment in the worker env (`environment.worker_env_var`, `ctx_worker_env_var` or `gen_worker_env_var`, and `EXTRA_CONTAINER_EXPORTS` of `local/submit.py`): it would replace the GPU list of each server. Servers on one node share its host memory, so make sure that their host-memory use (for example, KV cache host tiers) fits on the node.
+Both `submit.py` scripts reject a layout in which a server crosses a node boundary but does not get whole nodes. They also reject a layout that puts all servers on one node, and DWDP ctx servers. `local/submit.py` also rejects `hardware.single_node`. Both scripts also reject a `CUDA_VISIBLE_DEVICES` assignment in the worker env (`environment.worker_env_var`, `ctx_worker_env_var` or `gen_worker_env_var`, and `EXTRA_CONTAINER_EXPORTS` of `local/submit.py`) and in the `env_overrides` of `worker_config.ctx` or `worker_config.gen` (inline or in the file of their `extra_llm_api_config_path`): it would replace the GPU list of each server. Servers on one node share its host memory, so make sure that their host-memory use (for example, KV cache host tiers) fits on the node.
 
 ## Quick Reference for AI Agents
 

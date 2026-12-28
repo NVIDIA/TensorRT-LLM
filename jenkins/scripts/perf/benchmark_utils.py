@@ -260,24 +260,41 @@ def share_nodes_exports(layout):
     return lines
 
 
-def reject_share_nodes_device_mask(layout, worker_envs):
+def reject_share_nodes_device_mask(layout, worker_envs, config, llm_src):
     """Reject a device mask in the worker env of a shared-node layout.
 
     A server that shares a node gets ``export CUDA_VISIBLE_DEVICES=<its GPUs>``
     before its command. An assignment in the env prefix of the command comes
-    later and wins, so two servers on one node could select the same GPUs.
+    later and wins. Each executor rank also applies the ``env_overrides`` of its
+    LLM API config before it selects its GPU. So a device mask in either place
+    could give two servers on one node the same GPUs.
 
     Args:
         layout: The ``share_nodes_layout`` result, or None.
         worker_envs: dict of source name to the env assignments that go before
             a worker command.
+        config: The disaggregated perf-sanity config.
+        llm_src: The TRT-LLM source root. The test reads a relative
+            ``extra_llm_api_config_path`` from it.
 
     Raises:
-        ValueError: If ``layout`` is not None and an env assigns ``CUDA_VISIBLE_DEVICES``.
+        ValueError: If ``layout`` is not None and one of these assigns
+            ``CUDA_VISIBLE_DEVICES``.
     """
     if layout is None:
         return
-    for source, env in worker_envs.items():
+    sources = dict(worker_envs)
+    for role in ("ctx", "gen"):
+        role_config = (config.get("worker_config") or {}).get(role) or {}
+        overrides = {f"worker_config.{role}.env_overrides": role_config.get("env_overrides")}
+        path = role_config.get("extra_llm_api_config_path")
+        if path:
+            with open(path if os.path.isabs(path) else os.path.join(llm_src, path)) as f:
+                external = yaml.safe_load(f) or {}
+            overrides[f"env_overrides in {path}"] = external.get("env_overrides")
+        for source, env in overrides.items():
+            sources[source] = " ".join(f"{key}={value}" for key, value in (env or {}).items())
+    for source, env in sources.items():
         if any(item.startswith("CUDA_VISIBLE_DEVICES=") for item in (env or "").split()):
             raise ValueError(
                 "hardware.share_nodes sets CUDA_VISIBLE_DEVICES for each server; "
