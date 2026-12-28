@@ -17,6 +17,7 @@
 import pytest
 from pydantic import ValidationError
 from test_common.serve.app_factory import AggConfig, isolated_serve_env
+from test_common.serve.fakes import FakeLLM
 
 from tensorrt_llm.serve.openai_protocol.chat import ChatCompletionRequest
 from tensorrt_llm.serve.openai_protocol.tools import (
@@ -122,4 +123,5 @@ def test_native_forced_call_parser_rejects_unknown_named_tool_choice_over_http(t
         )
         assert resp.status_code == 400
         assert "not present in `tools`" in resp.text
+        assert isinstance(server.generator, FakeLLM)
         assert server.generator.generate_calls == []
