@@ -37,7 +37,6 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels.qkv_qk
     HEAD_DIM,
     K_DIM,
     N_QKV,
-    NUM_HEADS,
     ROT,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.pipeline import H3PipelineBase
@@ -241,8 +240,8 @@ def test_u8_sm100_cuda_ops_parity_against_reference() -> None:
     # 3. Fused QKV + QK-Norm + RoPE
     qx = torch.randn(128, K_DIM, device=dev, dtype=torch.bfloat16) * 0.1
     qw = torch.randn(N_QKV, K_DIM, device=dev, dtype=torch.bfloat16) * 0.02
-    nq = torch.ones(NUM_HEADS * HEAD_DIM, device=dev, dtype=torch.bfloat16)
-    nk = torch.ones(NUM_HEADS * HEAD_DIM, device=dev, dtype=torch.bfloat16)
+    nq = torch.ones(HEAD_DIM, device=dev, dtype=torch.bfloat16)
+    nk = torch.ones(HEAD_DIM, device=dev, dtype=torch.bfloat16)
     ang = torch.linspace(0.0, 1.0, 128 * ROT, device=dev, dtype=torch.float32).view(128, ROT)
     cos, sin = torch.cos(ang), torch.sin(ang)
     qkv_qk_rope.h3_qkv_qk_norm_rope.is_valid(qx, qw, nq, nk, cos, sin)
