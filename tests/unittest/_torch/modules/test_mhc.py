@@ -4570,6 +4570,8 @@ def test_sm103_low_m_dense_exact(rows):
         mxfp8_lowm_linear,
     )
 
+    _require_sm103_mhc()
+
     gen = torch.Generator(device="cuda").manual_seed(704 + rows)
 
     def rand(*shape):
@@ -4636,6 +4638,8 @@ def test_sm103_dkg_obar_rejects_invalid_workspace():
     """Reject undersized buffers before a multicast store can be issued."""
 
     from tensorrt_llm._torch.modules.mhc.mhc_lowm import ReplicaLamportWorkspace, hc_dkg_obar
+
+    _require_sm103_mhc()
 
     workspace = ReplicaLamportWorkspace.__new__(ReplicaLamportWorkspace)
     with pytest.raises(ValueError, match="TP8 MNNVL"):

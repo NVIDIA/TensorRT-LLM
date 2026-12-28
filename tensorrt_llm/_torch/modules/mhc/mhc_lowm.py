@@ -459,6 +459,30 @@ class ReplicaLamportWorkspace:
                 raise TimeoutError("Replica multicast initialization timed out")
             time.sleep(0.001)
 
+        self._mapping = mapping
+        self._boundaries: dict[tuple, dict[bool, Callable]] = {}
+
+    def boundary(self, *args, use_pdl: bool, early_clear: bool, **kwargs):
+        """Warm both FC2 variants before any rank starts its device watchdog."""
+        key = (args, use_pdl, tuple(kwargs.items()))
+        if key not in self._boundaries:
+            from ...distributed.communicator import replica_setup
+
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("The replica mHC kernel needs eager warmup at this shape")
+            # Readiness belongs to this session. A process-local compiler cache hit
+            # must still rendezvous with peers that may be compiling from scratch.
+            with replica_setup(self._mapping, "mHC boundary warmup"):
+                variants = {
+                    clear: _compiled_allreduce_boundary(
+                        *args, use_pdl=use_pdl, early_clear=clear, **kwargs
+                    )
+                    for clear in ((False, True) if use_pdl else (False,))
+                }
+                torch.cuda.synchronize(self.local.device)
+            self._boundaries[key] = variants
+        return self._boundaries[key][early_clear]
+
     def prepare(self, nbytes: int) -> torch.Tensor:
         if nbytes != self.buffer_bytes:
             raise ValueError(
@@ -902,27 +926,6 @@ def _compiled_allreduce_boundary(
 
     if replica is not None and torch.cuda.is_current_stream_capturing():
         raise RuntimeError("The replica mHC kernel needs eager warmup at this shape")
-    if replica is not None and use_pdl and not early_clear:
-        # A captured FC2 may enable early clear. Prime that specialization on the eager cache miss.
-        _compiled_allreduce_boundary(
-            m,
-            hidden,
-            norm_eps,
-            nranks,
-            use_pdl,
-            moe,
-            ctas_per_token,
-            mnnvl=mnnvl,
-            quant=quant,
-            mbar_exchange=mbar_exchange,
-            early_moe_rows=early_moe_rows,
-            replica=replica,
-            early_clear=True,
-            own_slot=own_slot,
-            handover_warp=handover_warp,
-            l2_prefetch=l2_prefetch,
-            store_residual=store_residual,
-        )
     kernel = MhcAllReduceBoundaryKernel(
         replica=replica,
         hidden=hidden,
@@ -1036,6 +1039,7 @@ def mhc_allreduce_post_collapse_norm(
             nvfp4_scale,
             allreduce,
         )
+    compile_boundary = _compiled_allreduce_boundary
     replica = None
     local_rows = m
     if isinstance(x_partial, MoeUnfinalized):
@@ -1043,6 +1047,7 @@ def mhc_allreduce_post_collapse_norm(
             if (m, hidden) != (6, 5120) or nvfp4_scale is not None:
                 raise ValueError("Unsupported row-split mHC boundary")
             allreduce = x_partial.replica_workspace
+            compile_boundary = x_partial.replica_workspace.boundary
             replica = x_partial.replica_workspace.replica
             local_rows = 2
         fc2 = x_partial.fc2
@@ -1078,16 +1083,16 @@ def mhc_allreduce_post_collapse_norm(
     )
     use_pdl = get_env_enable_pdl()
     early_clear = _early_clear(x_partial, allreduce, use_pdl, m)
-    fn = _compiled_allreduce_boundary(
+    fn = compile_boundary(
         m,
         hidden,
         float(norm_eps),
         allreduce.nranks,
-        use_pdl,
-        moe_key,
+        use_pdl=use_pdl,
+        moe=moe_key,
         # A cluster of 4 CTAs per token for the smallest batches, when the token's warps
         # (8 channels per thread) split evenly over them.
-        4 if m <= 12 and hidden % (4 * 32 * 8) == 0 else 1,
+        ctas_per_token=4 if m <= 12 and hidden % (4 * 32 * 8) == 0 else 1,
         mnnvl=allreduce.mnnvl,
         quant=quant,
         mbar_exchange=is_blackwell_datacenter(),

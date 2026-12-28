@@ -43,6 +43,55 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("availability", ["all", "none", "mixed", "error"])
+def test_replica_vocab_sampler_agreement(monkeypatch, availability):
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+    from tensorrt_llm._torch.modules.embedding import LMHead
+    from tensorrt_llm._torch.modules.linear import TensorParallelMode
+    from tensorrt_llm._torch.speculative.sharded_sampling import VocabShardedSampler
+    from tensorrt_llm.mapping import Mapping
+
+    worker = DSv4DSparkWorker.__new__(DSv4DSparkWorker)
+    worker.mapping = Mapping(world_size=24, tp_size=8, rank=19, moe_replica_size=3)
+    worker._vocab_sharded_sampler = None
+    monkeypatch.setattr(worker, "_can_capture_fused_target_gumbel", lambda head: False)
+    head = Mock(
+        spec=LMHead,
+        mapping=worker.mapping,
+        tp_mode=TensorParallelMode.COLUMN,
+        gather_output=True,
+        tp_size=8,
+        out_features=128,
+        num_embeddings=1024,
+    )
+    sampler = None if availability == "none" else sentinel.sampler
+    create = Mock(return_value=sampler)
+    monkeypatch.setattr(VocabShardedSampler, "create", create)
+    choices = [sampler is not None] * 24
+    if availability == "mixed":
+        choices[8] = False
+    dist = Mock()
+    dist.allgather.side_effect = [[None] * 24, choices]
+    monkeypatch.setattr(Distributed, "get", staticmethod(lambda mapping: dist))
+    if availability == "error":
+        create.side_effect = ValueError("allocation failed")
+        dist.allgather.side_effect = lambda status: [None] * 19 + [status] + [None] * 4
+        with pytest.raises(RuntimeError, match="Replica vocabulary sampler failed on rank 19"):
+            worker.prepare_vocab_sharded_sampling(head)
+        assert worker._vocab_sharded_sampler is None
+        dist.allgather.assert_called_once_with("ValueError: allocation failed")
+        return
+    if availability == "mixed":
+        with pytest.raises(RuntimeError, match="Inconsistent DSpark sampler"):
+            worker.prepare_vocab_sharded_sampling(head)
+        assert worker._vocab_sharded_sampler is None
+    else:
+        worker.prepare_vocab_sharded_sampling(head)
+        assert worker._vocab_sharded_sampler is sampler
+    assert dist.allgather.call_args_list == [call(None), call(sampler is not None)]
+
+
+@pytest.mark.cpu_only
 def test_replica_nonfinite_flags_include_other_tp_groups(monkeypatch):
     from tensorrt_llm._torch.distributed import ops
     from tensorrt_llm._torch.speculative.interface import _flag_nonfinite_rows

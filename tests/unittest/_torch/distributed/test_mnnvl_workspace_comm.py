@@ -371,12 +371,60 @@ def test_replica_workspace_uses_only_tp_members(mpi_mode, monkeypatch):
 def test_replica_markov_does_not_retry_private_allocation(monkeypatch):
     from tensorrt_llm._torch.speculative import dspark_markov_chain as markov
 
-    allocate = Mock(side_effect=AssertionError("private workspace"))
+    allocate = Mock()
     monkeypatch.setattr(markov, "MarkovWorkspace", allocate)
+    monkeypatch.setattr(markov, "_device_supported", lambda tp: True)
+    monkeypatch.setattr("tensorrt_llm._ipc_utils.can_access_peer", lambda mapping: True)
+    mapping = Mock(tp_size=8, enable_attention_dp=False, moe_replica_size=3)
     for _ in range(2):
-        for rank in range(24):
-            assert markov.allocate_markov_workspace(Mock(rank=rank, moe_replica_size=3)) is None
+        assert markov.allocate_markov_workspace(mapping) is None
     allocate.assert_not_called()
+    mapping.moe_replica_size = 1
+    assert markov.allocate_markov_workspace(mapping) is allocate.return_value
+    allocate.assert_called_once_with(mapping)
+
+
+@pytest.mark.cpu_only
+def test_replica_boundary_warmup_order(monkeypatch):
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+    from tensorrt_llm._torch.modules.mhc import mhc_lowm
+
+    workspace = mhc_lowm.ReplicaLamportWorkspace.__new__(mhc_lowm.ReplicaLamportWorkspace)
+    workspace._mapping = Mock(moe_replica_size=3)
+    workspace._boundaries = {}
+    workspace.local = torch.empty(0)
+    events = []
+    kernels = {False: Mock(), True: Mock()}
+
+    def compile_kernel(*args, early_clear, **kwargs):
+        events.append(("compile", early_clear))
+        return kernels[early_clear]
+
+    def vote(status):
+        assert status is None
+        events.append("vote")
+        return [None] * 24
+
+    monkeypatch.setattr(Distributed, "get", staticmethod(lambda _: Mock(allgather=vote)))
+    monkeypatch.setattr(mhc_lowm, "_compiled_allreduce_boundary", compile_kernel)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: events.append("sync"))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    assert workspace.boundary(6, use_pdl=True, early_clear=False) is kernels[False]
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    assert workspace.boundary(6, use_pdl=True, early_clear=True) is kernels[True]
+    with pytest.raises(RuntimeError, match="eager warmup"):
+        workspace.boundary(6, use_pdl=False, early_clear=False)
+    assert events == [("compile", False), ("compile", True), "sync", "vote"]
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    dist = Mock()
+    dist.allgather.return_value = [None] * 23 + ["compile failed"]
+    monkeypatch.setattr(Distributed, "get", staticmethod(lambda _: dist))
+    with pytest.raises(RuntimeError, match="rank 23"):
+        workspace.boundary(6, use_pdl=False, early_clear=False)
+    dist.allgather.return_value = [None] * 24
+    assert workspace.boundary(6, use_pdl=False, early_clear=False) is kernels[False]
+    assert dist.allgather.call_count == 2
 
 
 @pytest.mark.cpu_only

@@ -833,3 +833,44 @@ def test_perf_sanity_recipes_declare_compatible_kv_cache_dtypes(monkeypatch):
         assert len(set(swa_formats.values())) == 1, (path.name, swa_formats)
 
     assert checked >= 3, f"Expected at least 3 DeepSeek-V4.1 Modeling V2 perf recipes in {perf_dir}"
+
+
+@pytest.mark.parametrize(
+    "n,contexts,requests,replay,eligible",
+    [
+        (6, 0, 1, False, True),
+        (5, 0, 1, False, False),
+        (6, 1, 1, False, False),
+        (6, 0, 2, False, False),
+        (6, 0, 1, True, False),
+    ],
+)
+def test_replica_interlayer_workspace(monkeypatch, n, contexts, requests, replay, eligible):
+    from unittest.mock import Mock
+
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__default.attention_tp import (
+        core,
+    )
+
+    plan = object() if replay else None
+    monkeypatch.setattr(core, "csa2_step_replay_plan", lambda *args: plan)
+    workspace = object()
+    seen = []
+
+    def layer(state, ctx, metadata, engram, spec, rows, replica_workspace=None):
+        seen.append(replica_workspace)
+        return state
+
+    model = Mock(
+        layers=[layer] * 3,
+        replica_workspace=workspace,
+        encoder_replay_enabled=True,
+        decoder_replay_split=1,
+    )
+    model._prologue.return_value = (torch.empty(n, 4, 1), torch.empty(n, 4), None)
+    model._engram_launch.return_value = {}
+    model._enter_decoder.side_effect = lambda layer, state, ctx, *args: (state, ctx, None)
+    core.ModelingV2Core._run_layers(
+        model, Mock(n=n, nreq=requests), Mock(), Mock(num_contexts=contexts), torch.zeros(n)
+    )
+    assert seen == ([workspace, workspace, None] if eligible else [None] * 3)

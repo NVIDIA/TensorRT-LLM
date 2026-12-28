@@ -31,11 +31,13 @@ def _check_workers(size: int) -> None:
     assert sorted(results) == list(range(size))
 
 
+@pytest.mark.skip_less_mpi_world_size(8)
 @pytest.mark.timeout(840)
 def test_dkg_tp8():
     _check_workers(8)
 
 
+@pytest.mark.skip_less_mpi_world_size(24)
 @pytest.mark.timeout(840)
 def test_replica_tp8():
     _check_workers(24)

@@ -5479,7 +5479,8 @@ def test_deferred_ob_projection(monkeypatch):
                     rotated,
                     streamk_mhc=Csa2ObMhc(1e-6, True, False, defer_lowm=True),
                 )
-                assert not isinstance(fallback, Csa2ObLatent)
+                assert isinstance(fallback, torch.Tensor)
+                torch.testing.assert_close(fallback, expected, rtol=0, atol=0)
 
 
 @skip_pre_blackwell

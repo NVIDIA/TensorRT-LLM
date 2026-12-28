@@ -10,7 +10,6 @@ with four ranks per GB300 node in one NVLink domain. Launch this file as a Pytho
 with 24 MPI ranks for RSAR or eight for DKG/ObAR.
 """
 
-import os
 import pickle
 import sys
 import traceback
@@ -23,6 +22,7 @@ from mpi4py import MPI
 import tensorrt_llm
 from tensorrt_llm._torch.distributed import AllReduce, AllReduceStrategy
 from tensorrt_llm._torch.distributed.ops import get_allreduce_workspace
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_allreduce_post_collapse_norm import (  # noqa: E501
     hc_allreduce_post_collapse_norm,
 )
@@ -282,7 +282,7 @@ def _check_pdl_edges(launch, count):
     assert err == driver.CUresult.CUDA_SUCCESS
     targets = {int(node) for node in dst}
     programmatic = int(driver.CUgraphDependencyType.CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC)
-    enabled = os.environ.get("TRTLLM_ENABLE_PDL") != "0"
+    enabled = get_env_enable_pdl()
     for node, edge in zip(src, data, strict=True):
         expected = programmatic if enabled and int(node) not in targets else 0
         assert int(edge.type) == expected, (edge.type, expected)
@@ -365,10 +365,6 @@ def _dkg_obar_interleaved():
 
 def _run_fabric(size):
     """The controller and the standalone MPI launch use the same fail-fast driver."""
-    from unittest.mock import patch
-
-    from tensorrt_llm._torch.modules.mhc import mhc_lowm
-
     world = MPI.COMM_WORLD
     try:
         assert size in (8, 24) and world.size == size
@@ -383,29 +379,10 @@ def _run_fabric(size):
         assert len({host for host, _ in ids}) == size // 4
         assert all(host == ids[i - i % 4][0] for i, (host, _) in enumerate(ids))
 
-        compile_boundary = mhc_lowm._compiled_allreduce_boundary
-
-        depth = 0
-
-        def compile_together(*args, **kwargs):
-            nonlocal depth
-            depth += 1
-            try:
-                fn = compile_boundary(*args, **kwargs)
-            finally:
-                depth -= 1
-            # Do not spend the device polling deadline waiting on another
-            # process's cold compilation. Capture is host-collective free.
-            if depth == 0 and not torch.cuda.is_current_stream_capturing():
-                torch.cuda.synchronize()
-                world.Barrier()
-            return fn
-
-        with patch.object(mhc_lowm, "_compiled_allreduce_boundary", compile_together):
-            if size == 24:
-                _replica_boundary_graph()
-            else:
-                _dkg_obar_interleaved()
+        if size == 24:
+            _replica_boundary_graph()
+        else:
+            _dkg_obar_interleaved()
         torch.cuda.synchronize()
         world.Barrier()
         return world.rank

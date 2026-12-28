@@ -66,6 +66,29 @@ def test_mxfp8_refit_preserves_captured_scales(monkeypatch):
     assert captured.data_ptr() == updated.data_ptr()
     assert torch.equal(captured, linear.weight_scale)
 
+    address = captured.data_ptr()
+    before = captured.clone()
+    for incompatible in (
+        torch.zeros((9, 2), dtype=torch.uint8),
+        torch.zeros((8, 2), dtype=torch.float32),
+        torch.empty((8, 2), dtype=torch.uint8, device="meta"),
+    ):
+        linear.weight = torch.nn.Parameter(torch.empty(incompatible.shape[0], 64))
+        linear.weight_scale = incompatible
+        with pytest.raises(ValueError, match="layout"):
+            _mod.mxfp8_linear_scale(linear, refresh=True)
+        assert _mod.mxfp8_linear_scale(linear) is captured
+        assert captured.data_ptr() == address
+        assert torch.equal(captured, before)
+
+
+@pytest.mark.cpu_only
+def test_swiglu_out_limit_float32_conversion():
+    weight = torch.empty(8, 64, dtype=torch.float8_e4m3fn)
+    assert _mod.swiglu_out_supported(2, 64, weight, 7.0000001)
+    assert not _mod.swiglu_out_supported(2, 64, weight, 1e39)
+    assert not _mod.swiglu_out_supported(2, 64, weight, 1e-50)
+
 
 # ---------------------------------------------------------------------------
 # Backend env-var parsing
@@ -742,6 +765,8 @@ def test_replica_shared_expert_projection(monkeypatch):
     from tensorrt_llm._torch.models.modeling_deepseekv4 import full_tp_shared_expert_forward
 
     monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    if not torch.ops.trtllm.mhc_sm103_supported():
+        pytest.skip("requires the SM103 mHC build")
     calls = []
     gate_up = torch.ops.trtllm.low_m_gate_up_sm103
 
@@ -759,7 +784,9 @@ def test_replica_shared_expert_projection(monkeypatch):
     for rows in (2, 6, 3):
         x = torch.randn(rows, 5120, device="cuda", dtype=torch.bfloat16)
         expected = full_tp_shared_expert_forward(x, weights, 7.0)
-        actual = full_tp_shared_expert_forward(x, weights, 7.0, replica_low_m=True)
+        actual = full_tp_shared_expert_forward(
+            x, weights, 7.0, replica_low_m=True, use_sm103_fast_fc1=True, use_sm103_fast_fc2=True
+        )
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     assert calls == [2, 6]
 

@@ -2150,18 +2150,8 @@ def full_tp_shared_expert_forward(
     if (is_blackwell_datacenter() or sm107_fusion) and swiglu_out_supported(
         x.shape[0], x.shape[1], w13, swiglu_limit
     ):
-        if (
-            (use_sm103_fast_fc1 or use_sm103_fast_fc2)
-            and 1 <= x.shape[0] <= 8
-            and swiglu_limit is not None
-        ):
-            from ..moe.kernels.blackwell.sm103_shared_expert import run_sm103_shared_expert
-
-            result = run_sm103_shared_expert(
-                x, weights, swiglu_limit, native_fc1=use_sm103_fast_fc1, tune_fc2=use_sm103_fast_fc2
-            )
-            if result is not None:
-                return result
+        # The narrower replica specialization takes priority over the general
+        # SM103 pair. Keep the pair available when any replica guard fails.
         if replica_low_m and swiglu_limit is not None:
             from ..modules.low_m_gemm import sm103_dense_supported
 
@@ -2175,6 +2165,18 @@ def full_tp_shared_expert_forward(
             ):
                 hidden = torch.ops.trtllm.low_m_gate_up_sm103(x, w13, s13, swiglu_limit)
                 return mxfp8_lowm_linear(hidden, w2, s2)
+        if (
+            (use_sm103_fast_fc1 or use_sm103_fast_fc2)
+            and 1 <= x.shape[0] <= 8
+            and swiglu_limit is not None
+        ):
+            from ..moe.kernels.blackwell.sm103_shared_expert import run_sm103_shared_expert
+
+            result = run_sm103_shared_expert(
+                x, weights, swiglu_limit, native_fc1=use_sm103_fast_fc1, tune_fc2=use_sm103_fast_fc2
+            )
+            if result is not None:
+                return result
         # Dependents wait before reading hidden; SM107 lets their weight loads start earlier.
         hidden = mxfp8_lowm_linear(
             x,
