@@ -285,8 +285,6 @@ class KVCacheV2Scheduler(RequestScheduler):
     _ctx_decoder_held = False
     # A positive forward limit enables overlap prefetch.
     _prefetch_batch_size = 0
-    # Request ID and free GPU blocks before the last GPU capacity rejection.
-    _prefetch_floor: Optional[tuple[int, int]] = None
     # Holds since take_decision_counters (see RequestScheduler.take_decision_counters).
     _num_gen_init_cap_holds = 0
     _num_gen_init_transfer_budget_holds = 0
@@ -955,9 +953,11 @@ class KVCacheV2Scheduler(RequestScheduler):
     def set_prefetch_batch_size(self, batch_size: int) -> None:
         """Limit forward passes to the executor cap during prefetch."""
         self._prefetch_batch_size = min(batch_size, self.max_num_requests)
+        # Map each rejected request to its free block count and next retry iteration.
+        self._prefetch_floors: dict[int, tuple[int, int]] = {}
 
     def _free_prefetch_seats(self, active_requests: RequestList) -> int:
-        """Clear a stale retry floor and count free forward seats across all phases."""
+        """Count regular receive seats and discard retry limits for requests that left GEN_INIT."""
         seated = (
             self._generation_in_progress_state_value,
             LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS.value,
@@ -965,29 +965,34 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._context_init_state_value,
             self._encoder_init_state_value,
         )
-        if self._prefetch_floor is not None:
-            blocked_id = self._prefetch_floor[0]
-            if not any(
-                req.py_request_id == blocked_id
-                and req.state_value == self._disagg_gen_init_state_value
+        if self._prefetch_floors:
+            waiting = {
+                req.py_request_id
                 for req in active_requests
-            ):
-                self._prefetch_floor = None
-        return max(
-            0, self._prefetch_batch_size - sum(req.state_value in seated for req in active_requests)
+                if req.state_value == self._disagg_gen_init_state_value
+            }
+            for rid in self._prefetch_floors.keys() - waiting:
+                del self._prefetch_floors[rid]
+        # Padding consumes KV and forward budget but has its own reserved slot.
+        occupied = sum(
+            req.state_value in seated and not req.is_attention_dp_dummy for req in active_requests
         )
+        return max(0, self._prefetch_batch_size - occupied)
 
     def _try_prefetch(
         self, req: LlmRequest, budget: BudgetTracker, active_requests: RequestList
     ) -> ScheduleAction:
         """Keep one free GPU block for each seat before prefetch."""
+        rid = req.py_request_id
         free = self.kv_cache_manager.num_free_gpu_blocks()
-        if self._prefetch_floor is not None and free <= self._prefetch_floor[1]:
-            return ScheduleAction.SKIP
+        floor = self._prefetch_floors.get(rid)
+        if floor is not None:
+            # Decode growth can fall even when the number of free blocks stays constant.
+            blocks, retry_at = floor
+            if free <= blocks and self._sched_iter < retry_at:
+                return ScheduleAction.SKIP
+            del self._prefetch_floors[rid]
         action, _ = self._try_schedule_disagg_gen_init(req, budget)
-        # Preparation can wait on host history or a completion ledger. Only
-        # back off on GPU free space after a GPU capacity check fails.
-        self._prefetch_floor = None
         if action is not ScheduleAction.SCHEDULED:
             return action
         remaining = self.kv_cache_manager.num_free_gpu_blocks()
@@ -997,7 +1002,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             return action
         # A shrink can leave a remote-tail prefix pinned on a GPU-only worker.
         self.release_context_admission(req)
-        self._prefetch_floor = (req.py_request_id, free)
+        self._prefetch_floors[rid] = (free, self._sched_iter + _OOP_GATE_MAX_SKIP)
         return ScheduleAction.SKIP
 
     def set_disagg_transfer_admission_controller(self, controller) -> None:
@@ -1700,7 +1705,11 @@ class KVCacheV2Scheduler(RequestScheduler):
                         req_it += 1
                         continue
                     action = self._try_prefetch(req, budget, active_requests)
-                    prefetch_closed = action is ScheduleAction.SKIP
+                    # A smaller receive can fit after a GPU capacity rejection.
+                    prefetch_closed = (
+                        action is ScheduleAction.SKIP
+                        and req.py_request_id not in self._prefetch_floors
+                    )
                 else:
                     action, _ = self._try_schedule_disagg_gen_init(req, budget)
                 if action is ScheduleAction.STOP:

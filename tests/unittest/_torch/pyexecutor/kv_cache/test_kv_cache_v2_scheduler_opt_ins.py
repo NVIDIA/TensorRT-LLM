@@ -21,7 +21,10 @@ from _torch.pyexecutor.kv_cache.test_kv_cache_v2_scheduler import (
 )
 
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
-from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import _StoreLeaseTouch
+from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import (
+    _OOP_GATE_MAX_SKIP,
+    _StoreLeaseTouch,
+)
 from tensorrt_llm.llmapi.llm_args import ContextSchedulingPolicy
 
 pytestmark = pytest.mark.cpu_only
@@ -260,9 +263,8 @@ def test_prefetch_reserves_pages_and_waits_for_more_free_blocks() -> None:
         make_gen_request(1),
         _gen(2, DISAGG_GEN_TRANS_IN_PROGRESS),
         make_disagg_request(3),
-        make_disagg_request(4),
     ]
-    manager.num_free_gpu_blocks.side_effect = [5, 1, 5, 6, 2, 2, 0]
+    manager.num_free_gpu_blocks.side_effect = [5, 1, 5, 6, 2]
     for _ in range(2):
         out = sched.schedule_request(requests, set())
         assert ids(out.generation_requests) == [0, 1]
@@ -271,7 +273,47 @@ def test_prefetch_reserves_pages_and_waits_for_more_free_blocks() -> None:
     requests[3].set_prepopulated_prompt_len.assert_called_once_with(0, manager.tokens_per_block)
     out = sched.schedule_request(requests, set())
     assert ids(out.fitting_disagg_gen_init_requests) == [3]
-    requests[4].set_prepopulated_prompt_len.assert_called_once_with(0, manager.tokens_per_block)
+
+
+def test_prefetch_retries_growth_without_more_free_blocks() -> None:
+    manager = make_kv_cache_manager()
+    manager.prefetch_growth_fits.side_effect = [False, True]
+    sched = make_scheduler(manager, max_batch_size=1)
+    sched.set_prefetch_batch_size(1)
+    requests = [make_gen_request(0), make_disagg_request(1)]
+    for _ in range(_OOP_GATE_MAX_SKIP):
+        assert not sched.schedule_request(requests, set()).fitting_disagg_gen_init_requests
+    manager.prepare_disagg_gen_init.assert_called_once_with(requests[1])
+    assert ids(sched.schedule_request(requests, set()).fitting_disagg_gen_init_requests) == [1]
+
+
+def test_gpu_rejection_does_not_block_a_smaller_prefetch() -> None:
+    manager = make_kv_cache_manager()
+    sched = make_scheduler(manager, max_batch_size=2)
+    sched.set_prefetch_batch_size(2)
+    large, small = make_disagg_request(2, prompt_len=512), make_disagg_request(3, prompt_len=128)
+    manager.num_free_gpu_blocks.side_effect = [5, 1, 5, 4, 4]
+    requests = [make_gen_request(0), make_gen_request(1), large, small]
+    first = sched.schedule_request(requests, set())
+    assert ids(first.fitting_disagg_gen_init_requests) == [3]
+    large.set_prepopulated_prompt_len.assert_called_once_with(0, manager.tokens_per_block)
+    small.state_value = DISAGG_GEN_TRANS_IN_PROGRESS
+    assert not sched.schedule_request(requests, set()).fitting_disagg_gen_init_requests
+    assert manager.prepare_disagg_gen_init.call_count == 2
+
+
+def test_adp_padding_keeps_the_last_regular_receive_seat() -> None:
+    manager = make_kv_cache_manager()
+    sched = make_scheduler(manager, max_batch_size=2)
+    sched.set_prefetch_batch_size(2)
+    dummy = make_gen_request(2)
+    dummy.is_attention_dp_dummy = True
+    manager.num_free_gpu_blocks.side_effect = [3, 1]
+    requests = [_gen(0, DISAGG_GEN_TRANS_IN_PROGRESS), make_disagg_request(1), dummy]
+    out = sched.schedule_request(requests, set())
+    assert ids(out.generation_requests) == [2]
+    assert ids(out.fitting_disagg_gen_init_requests) == [1]
+    manager.num_free_gpu_blocks.assert_not_called()
 
 
 def test_prefetch_keeps_running_decodes_before_received_requests() -> None:
@@ -299,11 +341,12 @@ def test_prefetch_clears_allocation_floor_when_blocker_leaves() -> None:
     sched.set_prefetch_batch_size(1)
     manager.num_free_gpu_blocks.return_value = 4
     running = make_gen_request(0)
-    next_request = make_disagg_request(2)
-    first = sched.schedule_request([running, make_disagg_request(1), next_request], set())
+    first = sched.schedule_request([running, make_disagg_request(1)], set())
     assert not first.fitting_disagg_gen_init_requests
-    second = sched.schedule_request([running, next_request], set())
-    assert ids(second.fitting_disagg_gen_init_requests) == [2]
+    sched.schedule_request([running], set())
+    # A new request can reuse the ID after the rejected request leaves.
+    second = sched.schedule_request([running, make_disagg_request(1)], set())
+    assert ids(second.fitting_disagg_gen_init_requests) == [1]
 
 
 @pytest.mark.parametrize(

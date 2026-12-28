@@ -251,7 +251,9 @@ DISAGG_CTX_COMPLETE = LlmRequestState.DISAGG_CONTEXT_COMPLETE.value  # 22
 # Mock factories
 # ---------------------------------------------------------------------------
 def _scheduler_request() -> Mock:
-    return make_llm_request_mock()
+    req = make_llm_request_mock()
+    req.is_attention_dp_dummy = False
+    return req
 
 
 def make_gen_request(

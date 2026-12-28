@@ -40,7 +40,12 @@ GEN = RequestType.REQUEST_TYPE_GENERATION_ONLY
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
-    for name in (PRIORITIZE_FIRST_TOKEN_ENV, DISAGG_GEN_PREFETCH_REQUESTS_ENV, DISABLE_ENV):
+    for name in (
+        PRIORITIZE_FIRST_TOKEN_ENV,
+        DISAGG_GEN_PREFETCH_REQUESTS_ENV,
+        DISABLE_ENV,
+        "TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP",
+    ):
         monkeypatch.delenv(name, raising=False)
     yield
     set_model_default(0)
