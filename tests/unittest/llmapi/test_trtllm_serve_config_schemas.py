@@ -1998,6 +1998,12 @@ _GIB = 1 << 30
                 ("", False),
             )
         ),
+        ("kv_cache_config", {"defer_context_only_release": True}, True),
+        (
+            "kv_cache_config",
+            {"defer_context_only_release": True, "use_kv_cache_manager_v2": False},
+            False,
+        ),
         ("kv_cache_config", {"defer_generation_only_release": True}, True),
         (
             "kv_cache_config",
@@ -2279,6 +2285,18 @@ def test_store_host_donor_rules_match_runtime(
 @pytest.mark.parametrize(
     ("config", "valid"),
     [
+        ({"kv_cache_config": {"defer_context_only_release": True}}, True),
+        (
+            {"kv_cache_config": {"defer_context_only_release": True}, "pipeline_parallel_size": 2},
+            False,
+        ),
+        (
+            {
+                "kv_cache_config": {"defer_context_only_release": True},
+                "disable_overlap_scheduler": True,
+            },
+            False,
+        ),
         ({"kv_cache_config": {"defer_generation_only_release": True}}, True),
         (
             {
@@ -2315,7 +2333,7 @@ def test_store_host_donor_rules_match_runtime(
 def test_deferred_release_launch_rule_matches_runtime(
     schemas: dict[str, dict], config: dict, valid: bool
 ) -> None:
-    """Both schemas accept defer_generation_only_release with the overlap loop exactly when TorchLlmArgs does."""
+    """Both schemas enforce the overlap requirements for context and generation release."""
     from types import SimpleNamespace
 
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig, TorchLlmArgs
@@ -2329,7 +2347,7 @@ def test_deferred_release_launch_rule_matches_runtime(
     if valid:
         TorchLlmArgs.validate_defer_generation_only_release(args)
     else:
-        with pytest.raises(ValueError, match="defer_generation_only_release"):
+        with pytest.raises(ValueError, match="defer_(context|generation)_only_release"):
             TorchLlmArgs.validate_defer_generation_only_release(args)
 
     for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA):

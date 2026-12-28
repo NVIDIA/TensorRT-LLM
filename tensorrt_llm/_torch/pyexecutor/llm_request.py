@@ -1225,6 +1225,8 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         self.py_locality_domain_id = locality_domain_id
         # Prevent recreation after a send session drops peer registration.
         self.py_kv_send_session_retired = False
+        # End-of-transfer state alone also covers cancelled sends.
+        self.py_kv_send_succeeded = False
         # Written once by the receive owner after closure; duplicate-call
         # outcome, not independent evidence that memory may be released.
         self.py_kv_receive_cancel_outcome: "ReceiveCancellation | None" = None

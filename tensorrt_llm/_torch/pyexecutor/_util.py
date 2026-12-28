@@ -1474,6 +1474,8 @@ class KvCacheCreator:
             kv_cache_config.remote_cache_config is not None,
             "defer_generation_only_release":
             kv_cache_config.defer_generation_only_release,
+            "defer_context_only_release":
+            kv_cache_config.defer_context_only_release,
             "disagg_gen_prealloc_tokens":
             kv_cache_config.disagg_gen_prealloc_tokens > 0,
         }
@@ -1485,12 +1487,18 @@ class KvCacheCreator:
                     "kv_cache_config.use_kv_cache_manager_v2=True and disable "
                     "features that fall back to V1.")
         # TorchLlmArgs rejects the same at parse time; this sees the resolved values.
-        if kv_cache_config.defer_generation_only_release and (
-                llm_args.disable_overlap_scheduler or mapping.pp_size > 1):
-            raise ValueError(
-                "kv_cache_config.defer_generation_only_release is used only "
-                "by the overlap scheduler loop, which needs "
-                "disable_overlap_scheduler=False and pipeline parallel size 1.")
+        for field in ("defer_generation_only_release",
+                      "defer_context_only_release"):
+            if used_fields[field] and (llm_args.disable_overlap_scheduler
+                                       or mapping.pp_size > 1):
+                raise ValueError(
+                    f"kv_cache_config.{field} is used only by the overlap "
+                    "scheduler loop, which needs disable_overlap_scheduler=False "
+                    "and pipeline parallel size 1.")
+        if kv_cache_config.defer_context_only_release and not self._is_disagg:
+            logger.warning(
+                "kv_cache_config.defer_context_only_release has no effect "
+                "without a cache transceiver.")
         if kv_cache_config.defer_generation_only_release and not self._is_disagg:
             logger.warning(
                 "kv_cache_config.defer_generation_only_release has no effect "

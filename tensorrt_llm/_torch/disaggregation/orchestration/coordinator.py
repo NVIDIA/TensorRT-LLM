@@ -1308,7 +1308,16 @@ class DisaggTransferCoordinator:
                     logger.warning(f"Request {request_id} not found in transfer manager")
                 continue
             request = requests_in_transfer[request_id]
-            if self._has_observed_transfer_timeout(request):
+            timed_out = self._has_observed_transfer_timeout(request)
+            request.py_kv_send_succeeded = (
+                request_id in succeeded_ids
+                and request_id not in cancelled_ids
+                and request_id not in self._context_cancellation_drains
+                and request_id not in failed_req_ids
+                and request_id not in backend_failed_ids
+                and not timed_out
+            )
+            if timed_out:
                 self._record_transfer_outcome(request, "timeout")
             elif request_id in backend_failed_ids:
                 self._record_transfer_outcome(request, "error", backend_failure=True)

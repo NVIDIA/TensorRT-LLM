@@ -286,6 +286,15 @@ def _encoder_parallel_launch_rules() -> list[dict]:
     ]
 
 
+def _deferred_release_enabled() -> dict:
+    return {
+        "anyOf": [
+            _is_set_to(field, {"const": True})
+            for field in ("defer_generation_only_release", "defer_context_only_release")
+        ]
+    }
+
+
 def _launch_rules() -> list[dict]:
     """Top-level ``if``/``then`` rules: DWDP, encoder parallelism and deferred release.
 
@@ -293,7 +302,7 @@ def _launch_rules() -> list[dict]:
     ``TorchLlmArgs.validate_defer_generation_only_release()`` (the overlap loop without pipeline
     parallelism). As there, values the YAML does not set are left to runtime validation.
     """
-    defer = {"type": "object", **_is_set_to("defer_generation_only_release", {"const": True})}
+    defer = {"type": "object", **_deferred_release_enabled()}
     return [
         *_dwdp_launch_rules(),
         *_encoder_parallel_launch_rules(),
@@ -336,7 +345,7 @@ def _cross_field_rules(definitions: dict) -> None:
     definitions["KvCacheConfig"].setdefault("allOf", []).extend(
         [
             when(_is_set_to("remote_cache_config", {"type": "object"}), kv_v2),
-            when(_is_set_to("defer_generation_only_release", {"const": True}), kv_v2),
+            when(_deferred_release_enabled(), kv_v2),
             when(_is_set_to("disagg_gen_prealloc_tokens", {"exclusiveMinimum": 0}), kv_v2),
             when(
                 _is_set_to("remote_cache_config", _is_set_to("level", {"type": "object"})),

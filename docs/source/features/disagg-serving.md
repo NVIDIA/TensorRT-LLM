@@ -717,6 +717,24 @@ Pool headroom belongs to each executor. Configuring preemption on a context
 worker also reserves headroom. `target_output_tps` has simulation coverage only;
 GPU validation is limited to `tpot_budget`.
 
+### Deferred KV cache release on context servers (prototype)
+
+On SM103, a context worker can release KV pages after it launches the next
+forward pass. This lets the host release pages while the GPU processes the next batch.
+The option is off by default. To enable it on a context server, set
+
+```yaml
+kv_cache_config:
+  use_kv_cache_manager_v2: true
+  defer_context_only_release: true
+```
+
+Use the overlap scheduler with one pipeline stage, one beam and no KV connector.
+Only successful transfers qualify. Shared caches and failed transfers retain
+immediate release. Pages and their release events can arrive one iteration later.
+The worker drains pending releases when idle or under memory pressure.
+This setting leaves generation release and prefix commits unchanged.
+
 ### Deferred KV cache release on generation servers (prototype)
 
 On a generation server, releasing a finished request's KV cache is host work on
