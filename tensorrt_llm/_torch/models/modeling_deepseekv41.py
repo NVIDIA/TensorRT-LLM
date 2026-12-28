@@ -1860,6 +1860,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                     allreduce=entry_allreduce,
                     mxfp8=mxfp8,
                     skip_bf16=skip_bf16,
+                    allow_rms_reorder=True,
                     # The split FFN boundary reads these coefficients after its dependency wait.
                     coefficients_release_after_wait=ffn_split,
                     # The attention's o_b projection then reads its weights from L2.

@@ -38,7 +38,12 @@ from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
 from tensorrt_llm._torch.pyexecutor.model_loader import validate_encoder_decoder_kv_cache_config
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager, ResourceManagerType
-from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy, KvCacheConfig, TorchLlmArgs
+from tensorrt_llm.llmapi.llm_args import (
+    CacheTransceiverConfig,
+    CapacitySchedulerPolicy,
+    KvCacheConfig,
+    TorchLlmArgs,
+)
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization import QuantAlgo
@@ -1083,7 +1088,7 @@ class TestKVCacheV2SchedulerCrossParam:
         ("cache_transceiver_config", "enable_recompute_pause"),
         [
             (None, True),
-            (SimpleNamespace(backend="NIXL"), False),
+            (CacheTransceiverConfig(backend="NIXL"), False),
         ],
     )
     def test_factory_forwards_v2_scheduler_gates(

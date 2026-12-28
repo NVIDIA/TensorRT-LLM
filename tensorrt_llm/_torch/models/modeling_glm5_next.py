@@ -643,6 +643,11 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
         return True
 
     @staticmethod
+    def allows_separate_draft_kv_cache(pretrained_config: Any) -> bool:
+        """Share the target cache because ``draft_kv_cache_context`` does not switch the glm_kpool slot tables."""
+        return False
+
+    @staticmethod
     def get_attention_backend_cls(
         pretrained_config: Any,
         attn_backend: str = "TRTLLM",

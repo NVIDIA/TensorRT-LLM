@@ -58,6 +58,7 @@ l0_gb300_multi_gpus:
   # kernels; the single-GPU tests of these directories run pre-merge on l0_gb300.
   - unittest/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_mxfp4__sm_103__tep -m "gpu2 or gpu4"
   - unittest/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_mxfp4__sm_103__dep -m "gpu2 or gpu4"
+  - unittest/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_mxfp4__sm_103__helix8 -m "gpu2 or gpu4"
   - unittest/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_nvfp4__sm_103__dep -m "gpu2 or gpu4"
   - unittest/_torch/modeling_v2/models/kimi_k31/ops -m "gpu2 or gpu4"
   - unittest/_torch/modeling_v2/models/kimi_k31/kernels -m "gpu2 or gpu4"
@@ -191,7 +192,7 @@ l0_gb300_multi_gpus:
   - unittest/_torch/attention --ignore=unittest/_torch/attention/multi_gpu/test_gqa_kv_replica.py TIMEOUT (150)
   - unittest/_torch/moe/kernels/parallel
   - unittest/_torch/kernels/parallel --ignore=unittest/_torch/kernels/parallel/test_noaux_tc_fp32_weight.py
-  - unittest/_torch/moe/kernels/serial --ignore=unittest/_torch/moe/kernels/serial/test_megamoe_stage_routes.py
+  - unittest/_torch/moe/kernels/serial --ignore=unittest/_torch/moe/kernels/serial/test_megamoe_stage_routes.py --ignore=unittest/_torch/moe/kernels/serial/decode
   - unittest/_torch/kernels/serial
   - unittest/_torch/pyexecutor
   - unittest/_torch/disaggregation

@@ -17,7 +17,7 @@ from .dep_lamport_reducescatter_rmsnorm import dep_lamport_reducescatter_rmsnorm
 
 
 class DepLamportReducescatterRmsnormNvfp4(OpWrapper):
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS = (Cell(why="batched DEP decode RS+RMSNorm+NVFP4", spec=dict(rows=4, latent=128)),)
     note = (
         "Returns 128x4 swizzled block scales. Quantization uses `rcp.approx.ftz` to match native "

@@ -191,7 +191,11 @@ class InfraDryRunPipelineTest(unittest.TestCase):
         )
         self.assertRegex(
             sbatch,
-            r"if \(modelExpress && ARTIFACTORY_DOCKER_HOST in mxImageHosts\) \{\n\s*"
+            r"(?m)^\s*boolean mxNeedsCredentials = modelExpress && ARTIFACTORY_DOCKER_HOST in mxImageHosts\s*$",
+        )
+        self.assertRegex(
+            sbatch,
+            r"if \(mxNeedsCredentials\) \{\s*"
             r'jobFiles \+= \[\[local: credsLocal, remote: "\$\{mxEnrootConfigDirNode\}/\.credentials"',
         )
         # Only the service steps overlap: the test step stays a normal step, so it gets every

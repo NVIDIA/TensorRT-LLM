@@ -319,6 +319,39 @@ directory), on an executable mount, and under trusted ancestors; otherwise
 TensorRT-LLM warns and falls back to the default or `TRTLLM_CACHE_DIR` paths.
 Spawned MPI pool and Ray workers drop the parent's auto-managed paths so each
 worker claims its own local slot while preserving explicit overrides.
+When you also set `TRTLLM_CACHE_DIR` without setting `TRITON_CACHE_DIR`, each
+importing process seeds its local slot from `<TRTLLM_CACHE_DIR>/triton`.
+Seeding copies valid entries older than 60 s (Triton metadata, UTF-8 IR text,
+and ELF binaries) into the slot and promotes them into `<local_root>/.seed/`.
+Later `worker-<N>/triton` slots hard-link provenance-matched files from
+`.seed/` and write only their own group manifests. Seeding enforces a
+cooperative 300 s limit, keeps 512 MiB free, and stops on disk-full errors. Seeding stops admitting new entries once unique Triton bytes across `.seed/`
+and all `worker-*/triton` slots (including prior compilations and staging
+files) reach 1 GiB. This limit gates seed admissions only, not new Triton
+compilations, so size local disk for both seeded and compiled caches. Reserve
+at least 1.5 GiB locally for seeded files and free headroom, plus space for
+each slot's newly compiled caches. Set `TRTLLM_MPI_IDENTITY_TIMEOUT` above the
+seed time plus worker startup when running `MpiPoolSession(wait_shutdown=True)`
+with a large shared cache. At startup, each importing process records existing
+completion markers (`__grp__*.json` or standalone binaries) and publishes only
+new or marker-replaced entries every 60 s. This suppresses unchanged leftovers
+and child-only edits, while an external marker replacement can still publish a
+reused key. At clean Python exit, it runs one best-effort pass without the 5 s
+limit and waits up to 5 s. Forced kills such as `SIGKILL` or `ray.kill()` skip
+that exit pass and rely on the 60 s passes. Publishing uses atomic renames in
+random key order, stops on target-wide read-only or permission errors, and
+replaces empty shared key directories older than 60 s. Published manifests
+store the configured absolute `<TRTLLM_CACHE_DIR>/triton` path, so keep that
+alias pointing to the same backing store while publishers run. Direct readers
+without `TRTLLM_LOCAL_CACHE_DIR` must resolve that exact path or common
+symlink. Each writer cleans its own `.trtllm.*` temp directory; remove
+abandoned shared temp directories during maintenance after all writers stop.
+Seeded entries, including native `.so` modules and cubins, run as code in each
+process, so only trusted accounts may write to `<TRTLLM_CACHE_DIR>/triton`.
+Seeded files stay in `.seed/` and `worker-<N>/triton` until you delete them. To
+disable shared Triton seeding and publishing, unset `TRTLLM_CACHE_DIR` or set
+`TRITON_CACHE_DIR` explicitly. Unsetting `TRTLLM_CACHE_DIR` disables its other
+cache defaults, and setting `TRITON_CACHE_DIR` disables the local Triton slot.
 
 Configuring `TRTLLM_DG_CACHE_DIR`, either directly or through
 `TRTLLM_CACHE_DIR`, also defaults `TRTLLM_DG_JIT_DUMP_CUBIN` to `1` so its

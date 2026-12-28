@@ -43,6 +43,15 @@ Because of this isolation, changes under the package narrow like other internal
 VisualGen paths.
 `tests/unittest/llmapi/apps/visual_gen/test_visual_gen_import_isolation.py`
 asserts this; if it fails, claiming this prefix is no longer safe.
+
+Native headers:
+The wheel attribution scan ignores the headers under
+`tensorrt_llm/_torch/visual_gen/modeling_v2/` as TensorRT-LLM files. A change to
+such a header keeps `_NATIVE_ATTRIBUTION_TEST`, the only CPU check of these
+headers for code of a different project.
+`scripts/attribution/scan/metadata/README.md` ("Limits of the check") lists the
+headers that this check does not find. If no pre-merge CPU stage runs that
+check, the rule keeps the baseline fallback.
 """
 
 from __future__ import annotations
@@ -118,6 +127,16 @@ _VG_CE_GENERIC_SOURCES = {
     "tensorrt_llm/_torch/visual_gen/parallel/symm_mem_pool.py",
 }
 _CATALOG_CONTRACT_TEST = "unittest/_torch/modeling_v2/test_modeling_v2_contracts.py"
+# The wheel attribution scan ignores the headers under `_VG_V2` as TensorRT-LLM files.
+# This test is the only check of these headers for code of a different project.
+# scripts/attribution/scan/metadata/README.md lists the headers that the test does not find.
+_NATIVE_ATTRIBUTION_TEST = "unittest/_torch/modeling_v2/test_modeling_v2_native_attribution.py"
+# The suffixes of HEADER_EXTENSIONS in scripts/attribution/scan/identify_build_inputs.py.
+_NATIVE_HEADER_SUFFIXES = frozenset(
+    {".h", ".hpp", ".hxx", ".h++", ".hh", ".cuh", ".inc", ".inl", ".tpp"}
+)
+# Checks whose tests are `cpu_only`: only a pre-merge stage of the CPU test list runs them.
+_PRE_MERGE_CPU_CHECKS = frozenset({_SERVE_IMPORT_ISOLATION_CHECK, _NATIVE_ATTRIBUTION_TEST})
 # Trace shared provider packages as units, including changes to private or deleted implementation files.
 _PRIMS_PACKAGE = "tensorrt_llm._torch.attention.backends.prims_ts"
 _SAGE_PACKAGE = "tensorrt_llm._torch.attention.kernels.sage_quant"
@@ -640,6 +659,12 @@ class VisualGenRule(Rule):
             for path in claimed
         ):
             required_checks[_CATALOG_CONTRACT_TEST] = "catalog contract"
+        if any(
+            path.startswith(f"{_VG_V2}/")
+            and PurePosixPath(path).suffix.lower() in _NATIVE_HEADER_SUFFIXES
+            for path in claimed
+        ):
+            required_checks[_NATIVE_ATTRIBUTION_TEST] = "native attribution"
         if any(path.startswith(_VG_SERVE_PREFIX) for path in claimed):
             required_checks[_SERVE_IMPORT_ISOLATION_CHECK] = "serve import isolation"
         check_filters_by_target: dict[str, dict[tuple[str, int], dict[str, set[str]]]] = {
@@ -650,7 +675,7 @@ class VisualGenRule(Rule):
             if not all_vg:
                 entries = _kept_entries(entries, selected)
             for check, filters in check_filters_by_target.items():
-                if check == _SERVE_IMPORT_ISOLATION_CHECK and block.yaml_stem != CPU_TEST_YAML_STEM:
+                if check in _PRE_MERGE_CPU_CHECKS and block.yaml_stem != CPU_TEST_YAML_STEM:
                     continue
                 for entry in block.tests:
                     if _covers_check(entry, check):
@@ -721,7 +746,7 @@ class VisualGenRule(Rule):
             )
         for check, filters in check_filters_by_target.items():
             check_stages = resolve_affected_stages(filters, self.yaml_index, self._stages_by_yaml)
-            if check == _SERVE_IMPORT_ISOLATION_CHECK and not any(
+            if check in _PRE_MERGE_CPU_CHECKS and not any(
                 _is_pre_merge_stage(name, stage)
                 for name, stage in self._stages_by_yaml.get(CPU_TEST_YAML_STEM, [])
                 if name in check_stages
