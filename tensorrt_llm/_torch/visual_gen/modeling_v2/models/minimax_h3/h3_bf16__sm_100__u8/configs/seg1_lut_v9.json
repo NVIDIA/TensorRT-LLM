@@ -1,0 +1,567 @@
+{
+  "schema": "h3.seg1_lut/2",
+  "version": "v9_sustained",
+  "timestamp_utc": "2026-12-23T02:18:27.874892+00:00",
+  "gpu_name": "NVIDIA GB200",
+  "sm": "SM100",
+  "ref_freq_mhz": 1214.5,
+  "warmup_s": 2.5,
+  "measure_s": 3.0,
+  "cublaslt_config": null,
+  "densified": true,
+  "m_min": 4352,
+  "m_max": 5248,
+  "measured_m_min": 4608,
+  "measured_m_max": 5056,
+  "measured_anchors": [
+    4608,
+    4624,
+    4656,
+    4672,
+    4720,
+    4736,
+    4800,
+    4848,
+    4864,
+    4880,
+    4928,
+    4992,
+    5056
+  ],
+  "rows": [
+    {
+      "M": 4352,
+      "compute_us": 2457.286748,
+      "hbm_us": 62.994214,
+      "total_us": 2520.280962,
+      "measured": false,
+      "source": "v8_c0_anchored"
+    },
+    {
+      "M": 4368,
+      "compute_us": 2463.25692,
+      "hbm_us": 62.398762,
+      "total_us": 2525.655682,
+      "measured": false,
+      "source": "v8_c0_anchored"
+    },
+    {
+      "M": 4384,
+      "compute_us": 2451.547285,
+      "hbm_us": 61.523658,
+      "total_us": 2513.070943,
+      "measured": false,
+      "source": "v8_c0_anchored"
+    },
+    {
+      "M": 4400,
+      "compute_us": 2458.524977,
+      "hbm_us": 63.056993,
+      "total_us": 2521.58197,
+      "measured": false,
+      "source": "v8_c0_anchored"
+    },
+    {
+      "M": 4416,
+      "compute_us": 2485.417519,
+      "hbm_us": 62.72217,
+      "total_us": 2548.139689,
+      "measured": false,
+      "source": "v8_c0_anchored"
+    },
+    {
+      "M": 4432,
+      "compute_us": 2449.639322,
+      "hbm_us": 60.728454,
+      "total_us": 2510.367776,
+      "measured": false,
+      "source": "v8_c0_anchored"
+    },
+    {
+      "M": 4448,
+      "compute_us": 2491.085921,
+      "hbm_us": 62.606124,
+      "total_us": 2553.692045,
+      "measured": false,
+      "source": "v8_c0_anchored"
+    },
+    {
+      "M": 4464,
+      "compute_us": 2466.371961,
+      "hbm_us": 61.801408,
+      "total_us": 2528.173369,
+      "measured": false,
+      "source": "v8_c0_anchored"
+    },
+    {
+      "M": 4480,
+      "compute_us": 2466.687359,
+      "hbm_us": 63.344256,
+      "total_us": 2530.031615,
+      "measured": false,
+      "source": "v8_c0_anchored"
+    },
+    {
+      "M": 4496,
+      "compute_us": 2476.370271,
+      "hbm_us": 61.434245,
+      "total_us": 2537.804516,
+      "measured": false,
+      "source": "v8_c0_anchored"
+    },
+    {
+      "M": 4512,
+      "compute_us": 2501.793875,
+      "hbm_us": 63.504057,
+      "total_us": 2565.297932,
+      "measured": false,
+      "source": "v8_c0_anchored"
+    },
+    {
+      "M": 4528,
+      "compute_us": 2486.841677,
+      "hbm_us": 63.766589,
+      "total_us": 2550.608266,
+      "measured": false,
+      "source": "v8_c0_anchored"
+    },
+    {
+      "M": 4544,
+      "compute_us": 2514.988996,
+      "hbm_us": 63.551617,
+      "total_us": 2578.540613,
+      "measured": false,
+      "source": "v8_c0_anchored"
+    },
+    {
+      "M": 4560,
+      "compute_us": 2499.414762,
+      "hbm_us": 65.008857,
+      "total_us": 2564.423619,
+      "measured": false,
+      "source": "v8_c0_anchored"
+    },
+    {
+      "M": 4576,
+      "compute_us": 2502.165733,
+      "hbm_us": 60.659967,
+      "total_us": 2562.8257,
+      "measured": false,
+      "source": "v8_c0_anchored"
+    },
+    {
+      "M": 4592,
+      "compute_us": 2498.2291,
+      "hbm_us": 63.84649,
+      "total_us": 2562.07559,
+      "measured": false,
+      "source": "v8_c0_anchored"
+    },
+    {
+      "M": 4608,
+      "qkv_us": 768.972,
+      "swiglu_us": 949.679,
+      "down_proj_us": 506.765,
+      "out_proj_us": 265.997,
+      "adaln_us": 63.934,
+      "compute_us": 2491.413,
+      "hbm_us": 63.934,
+      "total_us": 2555.347,
+      "total_energy_mj": 2986.683,
+      "measured": true,
+      "source": "gb200_sustained_measured"
+    },
+    {
+      "M": 4624,
+      "qkv_us": 782.708,
+      "swiglu_us": 988.598,
+      "down_proj_us": 520.614,
+      "out_proj_us": 271.538,
+      "adaln_us": 63.422,
+      "compute_us": 2563.458,
+      "hbm_us": 63.422,
+      "total_us": 2626.88,
+      "total_energy_mj": 3073.082,
+      "measured": true,
+      "source": "gb200_sustained_measured"
+    },
+    {
+      "M": 4640,
+      "compute_us": 2567.3205,
+      "hbm_us": 62.83,
+      "total_us": 2630.1505,
+      "measured": false,
+      "source": "piecewise_linear"
+    },
+    {
+      "M": 4656,
+      "qkv_us": 784.192,
+      "swiglu_us": 992.66,
+      "down_proj_us": 528.94,
+      "out_proj_us": 265.391,
+      "adaln_us": 62.238,
+      "compute_us": 2571.183,
+      "hbm_us": 62.238,
+      "total_us": 2633.421,
+      "total_energy_mj": 3085.747,
+      "measured": true,
+      "source": "gb200_sustained_measured"
+    },
+    {
+      "M": 4672,
+      "qkv_us": 784.882,
+      "swiglu_us": 997.572,
+      "down_proj_us": 530.139,
+      "out_proj_us": 269.926,
+      "adaln_us": 63.246,
+      "compute_us": 2582.519,
+      "hbm_us": 63.246,
+      "total_us": 2645.765,
+      "total_energy_mj": 3097.55,
+      "measured": true,
+      "source": "gb200_sustained_measured"
+    },
+    {
+      "M": 4688,
+      "compute_us": 2585.952333,
+      "hbm_us": 63.110667,
+      "total_us": 2649.063,
+      "measured": false,
+      "source": "piecewise_linear"
+    },
+    {
+      "M": 4704,
+      "compute_us": 2589.385667,
+      "hbm_us": 62.975333,
+      "total_us": 2652.361,
+      "measured": false,
+      "source": "piecewise_linear"
+    },
+    {
+      "M": 4720,
+      "qkv_us": 787.603,
+      "swiglu_us": 1003.979,
+      "down_proj_us": 526.121,
+      "out_proj_us": 275.116,
+      "adaln_us": 62.84,
+      "compute_us": 2592.819,
+      "hbm_us": 62.84,
+      "total_us": 2655.659,
+      "total_energy_mj": 3108.202,
+      "measured": true,
+      "source": "gb200_sustained_measured"
+    },
+    {
+      "M": 4736,
+      "qkv_us": 785.288,
+      "swiglu_us": 1003.929,
+      "down_proj_us": 523.723,
+      "out_proj_us": 270.472,
+      "adaln_us": 61.908,
+      "compute_us": 2583.412,
+      "hbm_us": 61.908,
+      "total_us": 2645.32,
+      "total_energy_mj": 3097.433,
+      "measured": true,
+      "source": "gb200_sustained_measured"
+    },
+    {
+      "M": 4752,
+      "compute_us": 2588.6765,
+      "hbm_us": 62.218,
+      "total_us": 2650.8945,
+      "measured": false,
+      "source": "piecewise_linear"
+    },
+    {
+      "M": 4768,
+      "compute_us": 2593.941,
+      "hbm_us": 62.528,
+      "total_us": 2656.469,
+      "measured": false,
+      "source": "piecewise_linear"
+    },
+    {
+      "M": 4784,
+      "compute_us": 2599.2055,
+      "hbm_us": 62.838,
+      "total_us": 2662.0435,
+      "measured": false,
+      "source": "piecewise_linear"
+    },
+    {
+      "M": 4800,
+      "qkv_us": 788.052,
+      "swiglu_us": 1018.69,
+      "down_proj_us": 526.847,
+      "out_proj_us": 270.881,
+      "adaln_us": 63.148,
+      "compute_us": 2604.47,
+      "hbm_us": 63.148,
+      "total_us": 2667.618,
+      "total_energy_mj": 3129.317,
+      "measured": true,
+      "source": "gb200_sustained_measured"
+    },
+    {
+      "M": 4816,
+      "compute_us": 2606.969667,
+      "hbm_us": 63.039333,
+      "total_us": 2670.009,
+      "measured": false,
+      "source": "piecewise_linear"
+    },
+    {
+      "M": 4832,
+      "compute_us": 2609.469333,
+      "hbm_us": 62.930667,
+      "total_us": 2672.4,
+      "measured": false,
+      "source": "piecewise_linear"
+    },
+    {
+      "M": 4848,
+      "qkv_us": 791.414,
+      "swiglu_us": 1019.035,
+      "down_proj_us": 534.351,
+      "out_proj_us": 267.169,
+      "adaln_us": 62.822,
+      "compute_us": 2611.969,
+      "hbm_us": 62.822,
+      "total_us": 2674.791,
+      "total_energy_mj": 3135.818,
+      "measured": true,
+      "source": "gb200_sustained_measured"
+    },
+    {
+      "M": 4864,
+      "qkv_us": 791.377,
+      "swiglu_us": 1000.252,
+      "down_proj_us": 529.187,
+      "out_proj_us": 274.797,
+      "adaln_us": 63.11,
+      "compute_us": 2595.613,
+      "hbm_us": 63.11,
+      "total_us": 2658.723,
+      "total_energy_mj": 3108.029,
+      "measured": true,
+      "source": "gb200_sustained_measured"
+    },
+    {
+      "M": 4880,
+      "qkv_us": 838.431,
+      "swiglu_us": 1047.905,
+      "down_proj_us": 548.627,
+      "out_proj_us": 283.718,
+      "adaln_us": 62.696,
+      "compute_us": 2718.681,
+      "hbm_us": 62.696,
+      "total_us": 2781.377,
+      "total_energy_mj": 3250.653,
+      "measured": true,
+      "source": "gb200_sustained_measured"
+    },
+    {
+      "M": 4896,
+      "compute_us": 2726.752667,
+      "hbm_us": 63.025333,
+      "total_us": 2789.778,
+      "measured": false,
+      "source": "piecewise_linear"
+    },
+    {
+      "M": 4912,
+      "compute_us": 2734.824333,
+      "hbm_us": 63.354667,
+      "total_us": 2798.179,
+      "measured": false,
+      "source": "piecewise_linear"
+    },
+    {
+      "M": 4928,
+      "qkv_us": 849.536,
+      "swiglu_us": 1057.697,
+      "down_proj_us": 550.887,
+      "out_proj_us": 284.776,
+      "adaln_us": 63.684,
+      "compute_us": 2742.896,
+      "hbm_us": 63.684,
+      "total_us": 2806.58,
+      "total_energy_mj": 3283.438,
+      "measured": true,
+      "source": "gb200_sustained_measured"
+    },
+    {
+      "M": 4944,
+      "compute_us": 2739.69325,
+      "hbm_us": 63.878,
+      "total_us": 2803.57125,
+      "measured": false,
+      "source": "piecewise_linear"
+    },
+    {
+      "M": 4960,
+      "compute_us": 2736.4905,
+      "hbm_us": 64.072,
+      "total_us": 2800.5625,
+      "measured": false,
+      "source": "piecewise_linear"
+    },
+    {
+      "M": 4976,
+      "compute_us": 2733.28775,
+      "hbm_us": 64.266,
+      "total_us": 2797.55375,
+      "measured": false,
+      "source": "piecewise_linear"
+    },
+    {
+      "M": 4992,
+      "qkv_us": 844.501,
+      "swiglu_us": 1057.433,
+      "down_proj_us": 549.505,
+      "out_proj_us": 278.646,
+      "adaln_us": 64.46,
+      "compute_us": 2730.085,
+      "hbm_us": 64.46,
+      "total_us": 2794.545,
+      "total_energy_mj": 3260.354,
+      "measured": true,
+      "source": "gb200_sustained_measured"
+    },
+    {
+      "M": 5008,
+      "compute_us": 2744.91525,
+      "hbm_us": 64.8055,
+      "total_us": 2809.72075,
+      "measured": false,
+      "source": "piecewise_linear"
+    },
+    {
+      "M": 5024,
+      "compute_us": 2759.7455,
+      "hbm_us": 65.151,
+      "total_us": 2824.8965,
+      "measured": false,
+      "source": "piecewise_linear"
+    },
+    {
+      "M": 5040,
+      "compute_us": 2774.57575,
+      "hbm_us": 65.4965,
+      "total_us": 2840.07225,
+      "measured": false,
+      "source": "piecewise_linear"
+    },
+    {
+      "M": 5056,
+      "qkv_us": 846.894,
+      "swiglu_us": 1083.129,
+      "down_proj_us": 566.803,
+      "out_proj_us": 292.58,
+      "adaln_us": 65.842,
+      "compute_us": 2789.406,
+      "hbm_us": 65.842,
+      "total_us": 2855.248,
+      "total_energy_mj": 3342.499,
+      "measured": true,
+      "source": "gb200_sustained_measured"
+    },
+    {
+      "M": 5072,
+      "compute_us": 2824.856995,
+      "hbm_us": 65.012966,
+      "total_us": 2889.869961,
+      "measured": false,
+      "source": "v8_c0_anchored"
+    },
+    {
+      "M": 5088,
+      "compute_us": 2814.178949,
+      "hbm_us": 64.353243,
+      "total_us": 2878.532192,
+      "measured": false,
+      "source": "v8_c0_anchored"
+    },
+    {
+      "M": 5104,
+      "compute_us": 2830.050111,
+      "hbm_us": 65.733019,
+      "total_us": 2895.78313,
+      "measured": false,
+      "source": "v8_c0_anchored"
+    },
+    {
+      "M": 5120,
+      "compute_us": 2794.608876,
+      "hbm_us": 65.651283,
+      "total_us": 2860.260159,
+      "measured": false,
+      "source": "v8_c0_anchored"
+    },
+    {
+      "M": 5136,
+      "compute_us": 2908.605629,
+      "hbm_us": 67.375517,
+      "total_us": 2975.981146,
+      "measured": false,
+      "source": "v8_c0_anchored"
+    },
+    {
+      "M": 5152,
+      "compute_us": 2910.508763,
+      "hbm_us": 65.04605,
+      "total_us": 2975.554813,
+      "measured": false,
+      "source": "v8_c0_anchored"
+    },
+    {
+      "M": 5168,
+      "compute_us": 2931.087986,
+      "hbm_us": 66.336306,
+      "total_us": 2997.424292,
+      "measured": false,
+      "source": "v8_c0_anchored"
+    },
+    {
+      "M": 5184,
+      "compute_us": 2940.316722,
+      "hbm_us": 65.571494,
+      "total_us": 3005.888216,
+      "measured": false,
+      "source": "v8_c0_anchored"
+    },
+    {
+      "M": 5200,
+      "compute_us": 2916.792033,
+      "hbm_us": 66.820882,
+      "total_us": 2983.612915,
+      "measured": false,
+      "source": "v8_c0_anchored"
+    },
+    {
+      "M": 5216,
+      "compute_us": 2908.984304,
+      "hbm_us": 66.850074,
+      "total_us": 2975.834378,
+      "measured": false,
+      "source": "v8_c0_anchored"
+    },
+    {
+      "M": 5232,
+      "compute_us": 2894.295037,
+      "hbm_us": 66.888995,
+      "total_us": 2961.184032,
+      "measured": false,
+      "source": "v8_c0_anchored"
+    },
+    {
+      "M": 5248,
+      "compute_us": 2896.476321,
+      "hbm_us": 67.311297,
+      "total_us": 2963.787618,
+      "measured": false,
+      "source": "v8_c0_anchored"
+    }
+  ]
+}

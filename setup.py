@@ -256,6 +256,8 @@ package_data += [
     'contracts/engine/v1/_generated/*.pyi',
     'contracts/engine/v1/_generated/.contracts-generated',
     'contracts/engine/v1/manifest.json',
+    '_torch/visual_gen/modeling_v2/models/minimax_h3/h3_bf16__sm_100__u8/h3_pipeline/te_cpp_runner.cpp',
+    '_torch/visual_gen/modeling_v2/models/minimax_h3/h3_bf16__sm_100__u8/configs/*.json',
 ]
 
 # MSA packages staged under 3rdparty/ by scripts/build_wheel.py from the msa_vllm
@@ -379,10 +381,17 @@ def should_skip_precompiled_package_data(filename: str) -> bool:
     if filename.startswith(prefix) and is_visual_gen_native_artifact(
             filename[len(prefix):]):
         return True
-    if filename.startswith(
-        ("tensorrt_llm/schemas/", "tensorrt_llm/usage/schemas/",
-         "tensorrt_llm/_torch/modeling_v2/models/minimax_m3/m31_tuning/")):
+    if filename.startswith((
+            "tensorrt_llm/schemas/",
+            "tensorrt_llm/usage/schemas/",
+            "tensorrt_llm/_torch/modeling_v2/models/minimax_m3/m31_tuning/",
+            "tensorrt_llm/_torch/visual_gen/modeling_v2/models/minimax_h3/h3_bf16__sm_100__u8/configs/",
+    )):
         return filename.endswith(".json")
+    if filename == (
+            "tensorrt_llm/_torch/visual_gen/modeling_v2/models/minimax_h3/"
+            "h3_bf16__sm_100__u8/h3_pipeline/te_cpp_runner.cpp"):
+        return True
     if filename.startswith("tensorrt_llm/_torch/modeling_v2/models/qwen3_5/"
                            "qwen3_5_27b_fp8__sm_120__tp4/csrc/"):
         return filename.endswith((".h", ".cu"))

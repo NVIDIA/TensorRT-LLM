@@ -11,7 +11,7 @@ on every successful output and is ``None`` on error outputs.
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Union, get_args
+from typing import Any, List, Optional, Union, get_args
 
 import torch
 
@@ -33,6 +33,13 @@ def _check_x264(x264: X264Settings) -> None:
         raise ValueError(f"x264_preset={x264.preset!r} is not a libx264 preset")
     if isinstance(x264.crf, bool) or not isinstance(x264.crf, int) or not 0 <= x264.crf <= 51:
         raise ValueError(f"x264_crf={x264.crf!r} is not an integer from 0 to 51")
+
+
+def _safe_audio_version(audio: Any) -> Optional[int]:
+    try:
+        return getattr(audio, "_version", None)
+    except RuntimeError:
+        return None
 
 
 def _infer_format_from_path(

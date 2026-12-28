@@ -4,6 +4,7 @@
 
 import contextlib
 import fcntl
+import hashlib
 import math
 import os
 import queue
@@ -314,6 +315,156 @@ def _get_ffmpeg_path() -> str:
 # ---------------------------------------------------------------------------
 
 
+_PREENCODED_AAC_ENV = "TRTLLM_VIDEO_ENCODING_PREENCODED_AAC"
+_PREENCODED_AAC_MUX_COUNT: int = 0
+
+
+def preencoded_audio_aac_enabled() -> bool:
+    """Return True when reusing pre-encoded AAC sidecars for MP4 muxing is enabled."""
+    return os.environ.get(_PREENCODED_AAC_ENV, "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def get_preencoded_aac_mux_count() -> int:
+    """Return how many MP4 encodes reused a pre-encoded AAC sidecar in this process."""
+    return _PREENCODED_AAC_MUX_COUNT
+
+
+class _PreencodedAudioAac(NamedTuple):
+    num_frames: int
+    frame_rate: float
+    audio_sample_rate: int
+    normalized_audio_shape: Tuple[int, int]
+    m4a_bytes: bytes
+    pcm_digest: bytes = b""
+
+
+_preencoded_audio_aac: ContextVar[Optional[_PreencodedAudioAac]] = ContextVar(
+    "preencoded_audio_aac", default=None
+)
+
+
+def _audio_normalized_shape(audio: Any) -> Optional[Tuple[int, int]]:
+    if not isinstance(audio, torch.Tensor):
+        return None
+    if audio.ndim == 1:
+        return (int(audio.shape[0]), 1)
+    if audio.ndim == 2:
+        if audio.shape[1] != 2 and audio.shape[0] == 2:
+            rows, cols = int(audio.shape[1]), int(audio.shape[0])
+        else:
+            rows, cols = int(audio.shape[0]), int(audio.shape[1])
+        return (rows, min(cols, 2))
+    if audio.ndim == 3:
+        sub0, sub1 = int(audio.shape[1]), int(audio.shape[2])
+        if sub1 != 2 and sub0 == 2:
+            rows, cols = sub1, sub0
+        else:
+            rows, cols = sub0, sub1
+        return (rows, min(cols, 2))
+    return None
+
+
+def _audio_content_digest(audio: Any) -> Optional[bytes]:
+    if not isinstance(audio, torch.Tensor):
+        return None
+    audio_norm_shape = _audio_normalized_shape(audio)
+    if audio_norm_shape is None:
+        return None
+    try:
+        tensor = audio.detach()
+        if tensor.ndim == 3:
+            if tensor.shape[0] != 1:
+                return None
+            tensor = tensor[0]
+        if tensor.device.type != "cpu" or not tensor.is_contiguous():
+            tensor = tensor.contiguous().cpu()
+        digest = hashlib.blake2b(digest_size=16)
+        digest.update(f"{audio_norm_shape}:{tuple(tensor.shape)}:{tensor.dtype}:".encode("ascii"))
+        digest.update(memoryview(tensor.numpy()).cast("B"))
+        return digest.digest()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _write_wav_file(path: str, audio: Any, sample_rate: int) -> None:
+    import numpy as np
+
+    if audio.ndim == 1:
+        audio = np.column_stack([audio, audio])
+    elif audio.shape[1] == 1:
+        audio = np.column_stack([audio, audio])
+
+    audio_interleaved = audio.flatten().astype(np.int16)
+    with wave.open(path, "wb") as wav_file:
+        wav_file.setnchannels(2)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(sample_rate)
+        wav_file.writeframes(audio_interleaved.tobytes())
+
+
+def preencode_audio_aac_m4a(
+    audio: torch.Tensor,
+    *,
+    num_frames: int,
+    frame_rate: float,
+    audio_sample_rate: int = 24000,
+) -> Optional[_PreencodedAudioAac]:
+    """Pre-encode validated audio to an AAC-in-M4A byte buffer matching _FfmpegCliEncoder."""
+    if (
+        not preencoded_audio_aac_enabled()
+        or num_frames <= 0
+        or frame_rate <= 0
+        or audio_sample_rate <= 0
+        or not _check_ffmpeg_available()
+    ):
+        return None
+    norm_shape = _audio_normalized_shape(audio)
+    if norm_shape is None:
+        return None
+    pcm_digest = _audio_content_digest(audio)
+    if not pcm_digest:
+        return None
+    ffmpeg_path = _get_ffmpeg_path()
+    if not ffmpeg_path:
+        return None
+    try:
+        audio_tensor = _VideoEncoder._validate_audio_tensor(audio)
+        required_samples = math.ceil(num_frames * audio_sample_rate / frame_rate)
+        missing_samples = required_samples - audio_tensor.shape[0]
+        if missing_samples > 0:
+            audio_tensor = torch.nn.functional.pad(audio_tensor, (0, 0, 0, missing_samples))
+        audio_tensor = audio_tensor[:required_samples]
+        audio_np = audio_tensor.cpu().numpy()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_wav_path = os.path.join(tmp_dir, "audio.wav")
+            tmp_m4a_path = os.path.join(tmp_dir, "audio.m4a")
+            _write_wav_file(tmp_wav_path, audio_np, sample_rate=audio_sample_rate)
+            subprocess.run(
+                [ffmpeg_path, "-y", "-i", tmp_wav_path, "-c:a", "aac", tmp_m4a_path],
+                capture_output=True,
+                check=True,
+            )
+            m4a_bytes = Path(tmp_m4a_path).read_bytes()
+        if not m4a_bytes:
+            return None
+        return _PreencodedAudioAac(
+            num_frames=int(num_frames),
+            frame_rate=float(frame_rate),
+            audio_sample_rate=int(audio_sample_rate),
+            normalized_audio_shape=norm_shape,
+            m4a_bytes=m4a_bytes,
+            pcm_digest=pcm_digest,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
+        logger.debug(f"Pre-encoding AAC sidecar skipped, falling back to inline AAC: {exc}")
+        return None
+
+
 class _VideoEncoder(ABC):
     """Internal abstract base for video encoders."""
 
@@ -411,20 +562,45 @@ class _FfmpegCliEncoder(_VideoEncoder):
             audio_input_args: list = []
             audio_output_args: list = []
             if audio is not None:
-                audio_tensor = self._validate_audio_tensor(audio)
-                # Fit only the encoding copy to the video's length: pad short audio with silence
-                # and trim long audio, so the MP4 keeps every audio sample of the clip and ends
-                # with the video.
-                required_samples = math.ceil(num_frames * audio_sample_rate / frame_rate)
-                missing_samples = required_samples - audio_tensor.shape[0]
-                if missing_samples > 0:
-                    audio_tensor = torch.nn.functional.pad(audio_tensor, (0, 0, 0, missing_samples))
-                audio_tensor = audio_tensor[:required_samples]
-                audio_np = audio_tensor.cpu().numpy()
-                tmp_audio_path = os.path.join(tmp_dir, "audio.wav")
-                self._write_wav(tmp_audio_path, audio_np, sample_rate=audio_sample_rate)
-                audio_input_args = ["-i", tmp_audio_path]
-                audio_output_args = ["-c:a", "aac"]
+                pre_aac = _preencoded_audio_aac.get()
+                use_preencoded = (
+                    pre_aac is not None
+                    and preencoded_audio_aac_enabled()
+                    and output_path.lower().endswith(".mp4")
+                    and isinstance(pre_aac, _PreencodedAudioAac)
+                    and pre_aac.num_frames == int(num_frames)
+                    and math.isclose(
+                        pre_aac.frame_rate, float(frame_rate), rel_tol=0.0, abs_tol=1e-6
+                    )
+                    and pre_aac.audio_sample_rate == int(audio_sample_rate)
+                    and pre_aac.normalized_audio_shape == _audio_normalized_shape(audio)
+                    and bool(pre_aac.m4a_bytes)
+                    and bool(pre_aac.pcm_digest)
+                    and pre_aac.pcm_digest == _audio_content_digest(audio)
+                )
+                if use_preencoded:
+                    assert pre_aac is not None
+                    tmp_audio_path = os.path.join(tmp_dir, "audio.m4a")
+                    with open(tmp_audio_path, "wb") as m4a_file:
+                        m4a_file.write(pre_aac.m4a_bytes)
+                    audio_input_args = ["-i", tmp_audio_path]
+                    audio_output_args = ["-c:a", "copy"]
+                    global _PREENCODED_AAC_MUX_COUNT
+                    _PREENCODED_AAC_MUX_COUNT += 1
+                else:
+                    audio_tensor = self._validate_audio_tensor(audio)
+                    required_samples = math.ceil(num_frames * audio_sample_rate / frame_rate)
+                    missing_samples = required_samples - audio_tensor.shape[0]
+                    if missing_samples > 0:
+                        audio_tensor = torch.nn.functional.pad(
+                            audio_tensor, (0, 0, 0, missing_samples)
+                        )
+                    audio_tensor = audio_tensor[:required_samples]
+                    audio_np = audio_tensor.cpu().numpy()
+                    tmp_audio_path = os.path.join(tmp_dir, "audio.wav")
+                    self._write_wav(tmp_audio_path, audio_np, sample_rate=audio_sample_rate)
+                    audio_input_args = ["-i", tmp_audio_path]
+                    audio_output_args = ["-c:a", "aac"]
 
             ffmpeg_path = _get_ffmpeg_path()
             # A save's own x264 settings apply to MP4 output; other containers use the

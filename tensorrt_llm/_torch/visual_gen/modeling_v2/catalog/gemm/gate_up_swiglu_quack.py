@@ -268,3 +268,137 @@ class GateUpSwiGLUFp16(OpWrapper):
 
 
 gate_up_swiglu_quack_fp16 = GateUpSwiGLUFp16()
+
+
+@torch.library.custom_op(
+    "trtllm::visual_gen_v2_gate_up_swiglu_bf16_bias",
+    mutates_args=(),
+    device_types="cuda",
+    tags=(torch.Tag.needs_fixed_stride_order,),
+)
+def _gate_up_swiglu_bf16_bias(
+    x: torch.Tensor,
+    weight_interleaved: torch.Tensor,
+    bias_interleaved: torch.Tensor | None = None,
+    tuned: bool = False,
+) -> torch.Tensor:
+    if (
+        not x.is_cuda
+        or x.dtype != torch.bfloat16
+        or weight_interleaved.dtype != torch.bfloat16
+        or weight_interleaved.device != x.device
+        or weight_interleaved.ndim != 2
+        or weight_interleaved.shape[1] != x.shape[-1]
+        or weight_interleaved.shape[0] % 2 != 0
+        or not gate_up_swiglu_quack_shape_ok(x.shape[-1], weight_interleaved.shape[0] // 2)
+    ):
+        raise ValueError(
+            "Expected CUDA BF16 x [..., K] and weight [2I, K] on one device, with K and I divisible by 8."
+        )
+    if bias_interleaved is not None and (
+        bias_interleaved.device != x.device
+        or bias_interleaved.ndim != 1
+        or bias_interleaved.shape[0] != weight_interleaved.shape[0]
+        or bias_interleaved.dtype not in (torch.bfloat16, torch.float32)
+    ):
+        raise ValueError("Expected 1D BF16/FP32 bias matching weight.shape[0] on x.device.")
+    gemm_act = _quack_gemm_act()
+    if gemm_act is None:
+        raise RuntimeError("QuACK gemm_act is unavailable.")
+    out_shape = (*x.shape[:-1], weight_interleaved.shape[0] // 2)
+    x_2d = x.reshape(-1, x.shape[-1]).contiguous()
+    if x_2d.shape[0] == 0:
+        return x.new_empty(out_shape)
+    bias_arg = bias_interleaved.contiguous() if bias_interleaved is not None else None
+    _, out = gemm_act(
+        x_2d,
+        weight_interleaved.contiguous().t(),
+        bias=bias_arg,
+        activation="swiglu",
+        store_preact=False,
+        tuned=tuned,
+        concat_layout=None,
+    )
+    return out.reshape(out_shape)
+
+
+@_gate_up_swiglu_bf16_bias.register_fake
+def _(
+    x: torch.Tensor,
+    weight_interleaved: torch.Tensor,
+    bias_interleaved: torch.Tensor | None = None,
+    tuned: bool = False,
+) -> torch.Tensor:
+    return x.new_empty((*x.shape[:-1], weight_interleaved.shape[0] // 2), dtype=torch.bfloat16)
+
+
+class GateUpSwiGLUBf16Bias(OpWrapper):
+    """Apply QuACK BF16 GEMM + optional bias + SwiGLU to interleaved ``[g0, u0, ...]`` weights."""
+
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    CELLS = (
+        Cell(
+            "BF16 SwiGLU with bias and partial token tile",
+            dict(tokens=133, hidden=256, intermediate=200, with_bias=True),
+        ),
+        Cell(
+            "BF16 SwiGLU without bias",
+            dict(tokens=64, hidden=128, intermediate=256, with_bias=False),
+        ),
+    )
+
+    def __call__(
+        self,
+        x: torch.Tensor,
+        weight_interleaved: torch.Tensor,
+        bias_interleaved: torch.Tensor | None = None,
+        *,
+        tuned: bool = False,
+    ) -> torch.Tensor:
+        if torch.is_grad_enabled() and (
+            x.requires_grad
+            or weight_interleaved.requires_grad
+            or (bias_interleaved is not None and bias_interleaved.requires_grad)
+        ):
+            raise ValueError("QuACK BF16 GateUpSwiGLUBf16Bias does not support autograd.")
+        return _gate_up_swiglu_bf16_bias(x, weight_interleaved, bias_interleaved, bool(tuned))
+
+    def reference(
+        self,
+        x: torch.Tensor,
+        weight_interleaved: torch.Tensor,
+        bias_interleaved: torch.Tensor | None = None,
+        *,
+        tuned: bool = False,
+    ) -> torch.Tensor:
+        del tuned
+        w_gate = weight_interleaved[0::2].float()
+        w_up = weight_interleaved[1::2].float()
+        b_gate = bias_interleaved[0::2].float() if bias_interleaved is not None else None
+        b_up = bias_interleaved[1::2].float() if bias_interleaved is not None else None
+        with true_fp32_matmul():
+            gate = F.linear(x.float(), w_gate, b_gate)
+            up = F.linear(x.float(), w_up, b_up)
+        return (F.silu(gate) * up).to(x.dtype)
+
+    def is_valid(
+        self,
+        x: torch.Tensor,
+        weight_interleaved: torch.Tensor,
+        bias_interleaved: torch.Tensor | None = None,
+        *,
+        tuned: bool = False,
+    ) -> None:
+        del tuned
+        assert x.is_cuda and weight_interleaved.device == x.device
+        assert x.dtype == torch.bfloat16 and weight_interleaved.dtype == torch.bfloat16
+        assert weight_interleaved.ndim == 2 and weight_interleaved.shape[1] == x.shape[-1]
+        assert weight_interleaved.shape[0] % 2 == 0
+        assert gate_up_swiglu_quack_shape_ok(x.shape[-1], weight_interleaved.shape[0] // 2)
+        if bias_interleaved is not None:
+            assert bias_interleaved.device == x.device and bias_interleaved.ndim == 1
+            assert bias_interleaved.shape[0] == weight_interleaved.shape[0]
+            assert bias_interleaved.dtype in (torch.bfloat16, torch.float32)
+
+
+gate_up_swiglu_quack_bf16_bias = GateUpSwiGLUBf16Bias()
