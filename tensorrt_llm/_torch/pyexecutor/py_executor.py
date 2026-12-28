@@ -8532,7 +8532,7 @@ class PyExecutor:
             scheduled_batch: The batch the plan was built for. Requests whose
                 synchronous load failed are removed from it.
         """
-        self.kv_connector_manager.handle_metadata()
+        self.kv_connector_manager.handle_metadata(first_in_pass=False)
         self.kv_connector_manager.mark_prefix_loads_dispatched()
         self.kv_connector_manager.worker.start_load_kv(
             torch.cuda.current_stream())
