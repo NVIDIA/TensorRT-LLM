@@ -4555,6 +4555,63 @@ def test_normalization_processor_uses_config(
 
 
 @pytest.mark.cpu_only
+def test_normalization_video_frame_options() -> None:
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+
+    processor = _make_qwen_media_processor("qwen3")
+    processor._vision_gpu_normalize = True
+    frames = np.zeros((6, 64, 64, 3), dtype=np.uint8)
+    clip = VideoData(frames, {"fps": 30.0})
+    prompt = "<|vision_start|><|video_pad|><|vision_end|>"
+    options = {"do_sample_frames": False, "fps": 4.0}
+    result = processor._preprocess(prompt, {"video": [clip]}, options)
+    assert result["video_grid_thw"][0, 0].item() == 3
+    assert result["pixel_values_videos"].dtype == torch.uint8
+    assert "video" in result["vision_normalization"]
+    for override in (
+        {**options, "do_normalize": False},
+        {"max_frames": 1},
+        {"videos_kwargs": {"fps": 4.0}},
+    ):
+        result = processor._preprocess(prompt, {"video": [clip]}, override)
+        assert "vision_normalization" not in result
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        pytest.param("cpu", marks=pytest.mark.cpu_only),
+        pytest.param(
+            "cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+        ),
+    ],
+)
+def test_normalization_sampled_video_matches_cpu_processor(device: str) -> None:
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+
+    processor = _make_qwen_media_processor("qwen3")
+    frames = np.empty((2, 64, 64, 3), dtype=np.uint8)
+    frames[0], frames[1] = (32, 96, 192), (192, 32, 96)
+    media = {"video": [VideoData(frames, {"fps": 30.0})]}
+    prompt = "<|vision_start|><|video_pad|><|vision_end|>"
+    options = {"num_frames": 1}
+    processor._vision_gpu_normalize = False
+    reference = processor._preprocess(prompt, media, options)
+    processor._vision_gpu_normalize = True
+    result = processor._preprocess(prompt, media, options)
+    assert torch.equal(result["video_grid_thw"], reference["video_grid_thw"])
+    assert torch.equal(result["input_ids"], reference["input_ids"])
+    raw = result["pixel_values_videos"]
+    assert raw.dtype == torch.uint8
+    # Qwen selects the first frame and repeats it to complete the temporal patch.
+    rgb = raw.view(-1, 3, raw.shape[-1] // 3)
+    assert torch.equal(rgb, torch.from_numpy(frames[0, 0, 0]).view(1, 3, 1).expand_as(rgb))
+    spec = result["vision_normalization"]["video"]
+    actual = normalize_vision_pixels(rgb.to(device), spec).view(raw.shape)
+    assert torch.equal(actual.cpu(), reference["pixel_values_videos"].to(spec.out_dtype))
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 def test_normalization_metadata_survives_processor_output(
     monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype

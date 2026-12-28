@@ -359,6 +359,41 @@ where `clip` is the video's position among the request's videos.
 trtllm-serve's chat route, `default_multimodal_input_loader(mm_processor_kwargs=...)`
 and `async_build_multimodal_prompt(input_processor=...)` bind it themselves.
 
+### Qwen3-VL video normalization and encoder scheduling
+
+Use `vision_gpu_normalize=True` to transfer eligible RGB pixels as `uint8`.
+The vision encoder rescales and normalizes these pixels on the GPU.
+Qwen3-VL accepts RGB PIL frames and NumPy `uint8` frames in HWC order with a
+compatible processor. It checks the original `mm_processor_kwargs` for
+normalization eligibility before it sends pixels to the encoder.
+
+Only the top-level keys `do_sample_frames`, `fps`, and `num_frames` preserve
+eligibility. For example, `{"do_sample_frames": False, "fps": 4.0}` keeps the
+delivered frames. Other keys select host processing. These include
+`min_frames`, `max_frames`, `video_metadata`, nested `videos_kwargs`, and
+pixel overrides such as `do_rescale` or `image_mean`.
+
+This B300 example enables `EAGER` on one GPU. The scheduler advances
+encoder work for active requests before it checks the language model's
+token budget. Pass `**video_kwargs` to `LLM`.
+
+```python
+from tensorrt_llm.llmapi import MultimodalConfig
+
+video_kwargs = {
+    "multimodal_config": MultimodalConfig(
+        vision_gpu_normalize=True,
+        encoder_scheduling_policy="EAGER",
+        encoder_cache_max_bytes=0,
+    ),
+    "encoder_max_num_tokens": 98304,
+}
+```
+
+The example budgets 98,304 vision tokens before spatial merging.
+Tune `encoder_max_num_tokens` for your video sizes and available memory.
+Set the language model's `max_num_tokens` separately.
+
 ## Onboarding a Model
 
 Follow [Adding a New Model](../models/adding-new-model.md) for model definition,
