@@ -55,6 +55,7 @@ from ...device.gather import gather4, gather4_cached_warp, select_gather_map
 from ...device.constants import CP_ASYNC_CACHE_CA, PAGE_OFFSET_BYTES, WARP_LANES
 
 from ...device.layout import (
+    warp_tmem_base,
     get_task_cache,
     TASK_CACHE_TMEM_BASE_OFFSET,
     head_dim_cta_offset_v,
@@ -2003,7 +2004,7 @@ class SmemQResource(MlaResource):
                 + Int64(storage_flat) * Int64(self.q_tensor.stride[0])
             )
             cache = get_task_cache(stage_info)
-            tbase = cache[TASK_CACHE_TMEM_BASE_OFFSET] + Int32(self.tmem_alloc.offset)
+            tbase = warp_tmem_base(cache) + Int32(self.tmem_alloc.offset)
             for part in cutlass.range_constexpr(4):
                 words = cutlass.Array(Int32, 32, space=cutlass.AddressSpace.rmem)
                 for j in cutlass.range_constexpr(32):
