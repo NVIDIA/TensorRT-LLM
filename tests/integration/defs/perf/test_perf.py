@@ -24,6 +24,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 from typing import Dict, List, NamedTuple, Optional
 
 import pytest
@@ -166,9 +167,9 @@ SPEC_DEC_REAL_DATASET_MODELS = {
     "qwen3.6_35b_a3b_fp4_mtp": "cnn_dailymail",
 }
 
-# All spec-decoding models (MTP, Eagle3, etc.). Used to skip --ignore-eos in
-# benchmark client commands and fixed sequence-length inference: forcing
-# generation past EOS produces unstable acceptance rates for spec-dec.
+# Spec-decoding models (MTP, Eagle3, DSpark) and their non-speculative
+# controls. These serve cases honor EOS (using --no-ignore-eos when supported
+# by the installed benchmark_serving CLI) and skip fixed sequence-length inference.
 SPEC_DEC_MODELS = {
     "minimax_m3.1_flash_nvfp4_dspark",
     "glm_5.3_flash_fp8_mtp",
@@ -1082,6 +1083,7 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
         self.lora_dirs = []
         # This will store each test's result
         self._test_results = {}
+        self._serve_client_supports_no_ignore_eos: Optional[bool] = None
 
     def get_test_name(self) -> str:
         return str(self._config)
@@ -1599,6 +1601,57 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
         print_info(f"Generated {req_count} samples from {dataset_source} to "
                    f"{dst_dataset_path}")
 
+    def _benchmark_serving_supports_no_ignore_eos(self) -> bool:
+        """Return True when the serve client CLI accepts --no-ignore-eos.
+
+        Perf definitions are sometimes reused with an older wheel during
+        release walkbacks and bisection. Pre-PR-#21338 clients honor EOS when
+        --ignore-eos is omitted and reject --no-ignore-eos; newer clients
+        auto-enable ignore_eos on non-speculative servers unless
+        --no-ignore-eos is passed.
+
+        Probes ``python -m tensorrt_llm.serve.scripts.benchmark_serving
+        --help`` once per runner in ``self.get_working_dir()`` so the check
+        uses the same interpreter, environment, and working directory as
+        ``PerfServeScriptTestCmds.run_cmd``.
+        """
+        cached = getattr(self, "_serve_client_supports_no_ignore_eos", None)
+        if cached is not None:
+            return cached
+
+        working_dir = self.get_working_dir()
+        probe_cmd = [
+            "python",
+            "-m",
+            "tensorrt_llm.serve.scripts.benchmark_serving",
+            "--help",
+        ]
+        try:
+            result = subprocess.run(
+                probe_cmd,
+                cwd=working_dir,
+                env=os.environ.copy(),
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(
+                f"Failed to probe benchmark_serving CLI capabilities with "
+                f"{probe_cmd} in {working_dir}: {exc}") from exc
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip()
+            raise RuntimeError(
+                f"Failed to probe benchmark_serving CLI capabilities with "
+                f"{probe_cmd} in {working_dir} (exit code "
+                f"{result.returncode}): {detail}")
+
+        supports = bool(
+            re.search(r"(?:^|\s)--no-ignore-eos(?:\s|,|$)", result.stdout))
+        self._serve_client_supports_no_ignore_eos = supports
+        return supports
+
     def get_trtllm_serve_client_command(self,
                                         engine_dir,
                                         input_len,
@@ -1654,10 +1707,14 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
                 "--result-filename",
                 f"result_{input_len}_{output_len}.json",
             ]
-        # --ignore-eos must be off for spec-decoding models: forcing generation
-        # past EOS produces unstable acceptance rates.
+        # Honor EOS for spec-decoding models and their non-speculative
+        # controls so paired comparisons use natural sequence lengths. Older
+        # benchmark_serving wheels honor EOS when --ignore-eos is omitted and
+        # reject --no-ignore-eos.
         if self._config.model_name not in SPEC_DEC_MODELS:
             client_cmd.append("--ignore-eos")
+        elif self._benchmark_serving_supports_no_ignore_eos():
+            client_cmd.append("--no-ignore-eos")
         if self._config.model_name in OPENAI_CHAT_BACKEND_MODELS:
             client_cmd += ["--backend", "openai-chat"]
         if real_dataset_path:

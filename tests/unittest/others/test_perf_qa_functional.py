@@ -325,3 +325,145 @@ def test_qa_serve_results_and_cleanup(
         kill_index = cleanup_calls.index("kill")
         assert first_wait_index < kill_index
         assert "wait" in cleanup_calls[kill_index + 1 :]
+
+
+SPEC_DEC_CONTROL_CASE = (
+    "perf/test_perf.py::test_perf[deepseek_v41_flash_nvfp4-serve-pytorch-streaming-"
+    "float4-maxbs:32-maxnt:8192-kv_frac:0.5-input_output_len:8192,1024-reqs:32-"
+    "con:1-ep:4-tp:4-gpus:4-cfg:v41_flash_dep4]"
+)
+
+
+def _make_serve_runner(
+    case: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    perf_modules,
+    qa_environment,
+):
+    perf_test, _ = perf_modules
+    clock, _, _, output = qa_environment
+    monkeypatch.setenv("TRTLLM_TOTAL_GPU_COUNT", "4")
+    monkeypatch.setattr(perf_test, "get_device_count", lambda: 4)
+    runner = perf_test.MultiMetricPerfTest(case)
+    runner.set_runtime_configs(str(tmp_path), str(tmp_path), str(output), None, clock)
+    monkeypatch.setattr(runner, "generate_trtllm_custom_dataset", lambda *args, **kwargs: None)
+    return runner
+
+
+@pytest.mark.parametrize(
+    ("case", "help_stdout", "expected_flag", "unexpected_flags"),
+    [
+        (
+            SPEC_DEC_CONTROL_CASE,
+            "  --ignore-eos, --no-ignore-eos\n",
+            "--no-ignore-eos",
+            ("--ignore-eos",),
+        ),
+        (
+            SPEC_DEC_CONTROL_CASE,
+            "  --ignore-eos          Ignore EOS\n",
+            None,
+            ("--ignore-eos", "--no-ignore-eos"),
+        ),
+        (
+            CASE.replace("-bench-", "-serve-"),
+            "  --ignore-eos, --no-ignore-eos\n",
+            "--ignore-eos",
+            ("--no-ignore-eos",),
+        ),
+    ],
+    ids=["modern_spec_dec_control", "legacy_spec_dec_control", "non_spec_dec_default_control"],
+)
+def test_qa_serve_eos_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    perf_modules,
+    qa_environment,
+    case: str,
+    help_stdout: str,
+    expected_flag: str | None,
+    unexpected_flags: tuple[str, ...],
+) -> None:
+    runner = _make_serve_runner(case, tmp_path, monkeypatch, perf_modules, qa_environment)
+    help_probes: list[list[str]] = []
+
+    def fake_run(cmd, *args, **kwargs):
+        if "--help" in cmd:
+            help_probes.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout=help_stdout, stderr="")
+        raise AssertionError(f"Unexpected subprocess call: {cmd}")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    commands = runner.get_commands()
+    assert commands.warmup_passes[0] is not None
+    for cmd in (commands.client_cmds[0], commands.warmup_passes[0].cmd):
+        if expected_flag is not None:
+            assert expected_flag in cmd
+        for flag in unexpected_flags:
+            assert flag not in cmd
+    if expected_flag == "--ignore-eos":
+        assert help_probes == []
+
+
+def test_qa_serve_eos_help_probe_reused_across_rebuilds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    perf_modules,
+    qa_environment,
+) -> None:
+    runner = _make_serve_runner(
+        SPEC_DEC_CONTROL_CASE, tmp_path, monkeypatch, perf_modules, qa_environment
+    )
+    help_probes: list[list[str]] = []
+
+    def fake_run(cmd, *args, **kwargs):
+        if "--help" in cmd:
+            help_probes.append(cmd)
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="  --ignore-eos, --no-ignore-eos\n", stderr=""
+            )
+        raise AssertionError(f"Unexpected subprocess call: {cmd}")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    first = runner.get_commands()
+    second = runner.get_commands()
+
+    assert len(help_probes) == 1
+    assert first.warmup_passes[0] is not None
+    assert second.warmup_passes[0] is not None
+    for cmd in (
+        first.client_cmds[0],
+        first.warmup_passes[0].cmd,
+        second.client_cmds[0],
+        second.warmup_passes[0].cmd,
+    ):
+        assert "--no-ignore-eos" in cmd
+        assert "--ignore-eos" not in cmd
+
+
+@pytest.mark.parametrize("failure_mode", ["nonzero_exit", "timeout", "missing_python"])
+def test_qa_serve_eos_probe_failure_raises(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    perf_modules,
+    qa_environment,
+    failure_mode: str,
+) -> None:
+    runner = _make_serve_runner(
+        SPEC_DEC_CONTROL_CASE, tmp_path, monkeypatch, perf_modules, qa_environment
+    )
+
+    def fake_run(cmd, *args, **kwargs):
+        if failure_mode == "nonzero_exit":
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="broken client")
+        if failure_mode == "timeout":
+            raise subprocess.TimeoutExpired(cmd, timeout=60)
+        raise FileNotFoundError("python")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    with pytest.raises(RuntimeError, match="Failed to probe benchmark_serving CLI capabilities"):
+        runner.get_commands()
