@@ -29,6 +29,7 @@ import json
 import math
 import operator
 import os
+import tempfile
 import time
 from typing import Any, Protocol, Sequence
 
@@ -4673,7 +4674,7 @@ def dump_runtime_retry_counters(
             t.zero_()
     target_path = out_jsonl or os.environ.get(
         "TRTLLM_H3_DIT_ATTN_RETRY_LOG_PATH",
-        f"/tmp/h3_dit_attn_retry_counters_rank{rank}.jsonl",
+        os.path.join(tempfile.gettempdir(), f"h3_dit_attn_retry_counters_rank{rank}.jsonl"),
     )
     if target_path:
         with open(target_path, "a", encoding="utf-8") as fh:

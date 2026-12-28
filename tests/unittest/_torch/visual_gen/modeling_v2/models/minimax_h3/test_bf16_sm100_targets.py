@@ -181,6 +181,8 @@ def test_route_falls_back_to_default_for_non_target_configs(overrides) -> None:
 
 
 def test_normalize_pipeline_config_preserves_caller_config() -> None:
+    from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+
     for cls, expected_internal in (
         (MiniMaxH3Bf16Sm100U1Pipeline, "VANILLA"),
         (MiniMaxH3Bf16Sm100U2Pipeline, "FA4"),
@@ -188,8 +190,13 @@ def test_normalize_pipeline_config_preserves_caller_config() -> None:
         (H3Bf16Sm100U8Pipeline, "FLASHINFER"),
     ):
         cfg = _make_config(backend="CUTEDSL", enable_autotune=True)
+        cfg.model_configs = {
+            "transformer": DiffusionModelConfig(attention=AttentionConfig(backend="CUTEDSL")),
+        }
         norm = cls._normalize_pipeline_config(cfg)
         assert cfg.attention.backend == "CUTEDSL"
+        assert cfg.model_configs["transformer"].attention.backend == "CUTEDSL"
         assert cfg.torch_compile.enable_autotune is True
         assert norm.attention.backend == expected_internal
+        assert norm.model_configs["transformer"].attention.backend == expected_internal
         assert norm.torch_compile.enable_autotune is False

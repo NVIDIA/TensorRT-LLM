@@ -100,7 +100,7 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
         pipeline_config: DiffusionPipelineConfig,
     ) -> DiffusionPipelineConfig:
         import copy
-        from dataclasses import replace
+        from dataclasses import is_dataclass, replace
 
         cfg = copy.copy(pipeline_config)
         attn = getattr(cfg, "attention", None)
@@ -124,7 +124,15 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
                     and getattr(v_attn, "quant_attention_config", None) is None
                     and getattr(v_attn, "sparse_attention_config", None) is None
                 ):
-                    new_mc[k] = replace(v, attention=v_attn.model_copy(update={"backend": "FA4"}))
+                    updated_attn = v_attn.model_copy(update={"backend": "FA4"})
+                    if hasattr(v, "model_copy"):
+                        new_mc[k] = v.model_copy(update={"attention": updated_attn})
+                    elif is_dataclass(v):
+                        new_mc[k] = replace(v, attention=updated_attn)
+                    else:
+                        v_copy = copy.copy(v)
+                        v_copy.attention = updated_attn
+                        new_mc[k] = v_copy
             cfg.model_configs = new_mc
         return cfg
 
