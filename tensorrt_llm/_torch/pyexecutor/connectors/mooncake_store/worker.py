@@ -1955,10 +1955,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 sizes = [batch.sizes[offset] for offset in wanted]
                 store_calls += 1
                 try:
-                    results = self._store.batch_get_into_multi_buffers(
-                        keys,
-                        [[host_base + batch.addresses[offset]] for offset in wanted],
-                        [[size] for size in sizes],
+                    results = self._get_with_staging_retry(
+                        (
+                            keys,
+                            [[host_base + batch.addresses[offset]] for offset in wanted],
+                            [[size] for size in sizes],
+                        )
                     )
                 except BaseException:
                     # Whether the store submitted a transfer before raising is

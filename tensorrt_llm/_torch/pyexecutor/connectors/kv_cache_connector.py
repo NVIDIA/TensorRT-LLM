@@ -185,7 +185,7 @@ def _request_data_key(data: RequestData) -> tuple:
     """One request's part of a batch every tensor-parallel rank must agree on, page slots included."""
     new, pages = tuple(data.new_block_ids), _grouped_pages_key(data.new_block_ids_by_layer_group)
     # The tokens the connector saves: a hash keeps the broadcast small.
-    tokens = hash(tuple(int(token) for token in data.new_tokens))
+    tokens = hash(tuple(data.new_tokens))
     return (data.request_id, data.computed_position, data.num_scheduled_tokens, new, pages, tokens)
 
 
