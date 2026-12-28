@@ -112,15 +112,11 @@ def test_iter_perf_stats_interval_defaults_and_validation() -> None:
 
 
 @pytest.mark.cpu_only
-def test_context_admission_and_memory_fields_reject_invalid_values() -> None:
+def test_context_admission_and_executor_fields_reject_invalid_values() -> None:
     assert SchedulerConfig(
         context_srpt_max_wait_s=30).context_srpt_max_wait_s == 30.0
     with pytest.raises(ValidationError, match="context_srpt_max_wait_s"):
         SchedulerConfig(context_srpt_max_wait_s=0)
-    for name in ("context_server_free_gpu_memory_bytes",
-                 "context_server_torch_memory_margin_bytes"):
-        with pytest.raises(ValidationError, match=name):
-            KvCacheConfig(**{name: -1})
     assert TorchLlmArgs(
         model=llama_model_path,
         iter_perf_stats_gpu_mem_refresh_iters=-1,

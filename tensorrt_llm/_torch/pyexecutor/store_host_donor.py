@@ -82,8 +82,9 @@ again every few minutes. A context server first waits for its first request.
 
 * budget: per GPU in use, ``min(MemTotal / GPUs on the node, cgroup
   memory.max / GPUs in use)``, optionally capped by ``budget_per_gpu``. The
-  donors of a node record their GPUs in a registry file next to the node lock,
-  so that co-located workers split one budget.
+  donors of a node record their GPUs in a registry file next to the node lock
+  (one per account), so that co-located workers split one budget. A donor
+  that cannot use it refuses to start.
 * usage: the job cgroup's memory that reclaim cannot free, or the node's
   ``/proc/meminfo`` usage when there is no cgroup limit, or when a donor of
   another cgroup shares the node.
@@ -1148,8 +1149,10 @@ def reserve_ssd_capacity(
 # Measured late donation (late_size_per_node: auto with late_measured)
 # --------------------------------------------------------------------------
 
-#: The registry of the measured donors on a node, in the node lock's directory.
-REGISTRY_NAME = "measured-registry.json"
+#: The registry of one account's measured donors on a node, in the node lock's
+#: directory. The directory is shared with other accounts and sticky, so a file
+#: of another account could be neither read nor replaced: each account has its own.
+REGISTRY_NAME = "measured-registry-{uid}.json"
 #: Seconds between checks for a context server's first request.
 TRAFFIC_POLL_S = 5.0
 
@@ -1162,7 +1165,7 @@ class MeasuredAuto:
     buffer_per_gpu: int = 36 * _GIB
     #: The same on the head node (frontend, client and pool master).
     head_buffer_per_gpu: int = 64 * _GIB
-    #: Most that all measured donors of a node lend together.
+    #: Most that all measured donors of this job on a node lend together.
     max_lent_per_node: Optional[int] = None
     #: Optional cap on the per-GPU budget.
     budget_per_gpu: Optional[int] = None
@@ -1365,11 +1368,13 @@ class NodeRegistry:
     read needs no lock. `units` returns this job's live entries. A write keeps
     the entries of other jobs that share the file, so jobs on one node never
     erase each other's loans; it drops entries of processes in this PID
-    namespace that no longer exist, and entries not rewritten for
-    `STALE_SECONDS`, which outlive no job.
+    namespace that no longer exist, and entries not rewritten for their
+    lifetime: `STALE_SECONDS` past the longest time their owner may go
+    without a rewrite (``quiet_s``, for example a late delay), which outlive
+    no job.
     """
 
-    #: An entry not rewritten for this long belongs to a job that is gone.
+    #: An entry not rewritten for this long past its ``quiet_s`` belongs to a job that is gone.
     STALE_SECONDS = 24 * 3600.0
 
     def __init__(self, path: str, job: str) -> None:
@@ -1416,7 +1421,10 @@ class NodeRegistry:
                 # Another job's process this namespace cannot see: kept while
                 # its owner refreshes it.
                 stamp = unit.get("ts")
-                if not isinstance(stamp, (int, float)) or now - stamp > self.STALE_SECONDS:
+                quiet = unit.get("quiet_s", 0)
+                if not isinstance(quiet, (int, float)) or quiet < 0:
+                    quiet = 0
+                if not isinstance(stamp, (int, float)) or now - stamp > self.STALE_SECONDS + quiet:
                     continue
             live[key] = unit
         return live
@@ -1784,7 +1792,9 @@ class StoreHostDonor:
         if self._probes.registry_path == "":
             lock = node_lock_path()[0] if self._node_lock_path == "" else self._node_lock_path
             self._probes.registry_path = (
-                os.path.join(os.path.dirname(lock), REGISTRY_NAME) if lock else None
+                os.path.join(os.path.dirname(lock), REGISTRY_NAME.format(uid=os.getuid()))
+                if lock
+                else None
             )
         #: Set by the executor: True once the server received its first request.
         self.traffic_probe: Optional[Callable[[], bool]] = None
@@ -2274,6 +2284,7 @@ class StoreHostDonor:
         reg.segment_name = _segment_name(reg.store, hostname)
         with self._lock:
             self._registrations.append(reg)
+        stop_before = self._egm_stop
         job_after_info = self._job_memory()
         job_after = job_after_info.get("nonfile")
         appeared = (job_before_info.get("limit") is None) != (job_after_info.get("limit") is None)
@@ -2301,7 +2312,8 @@ class StoreHostDonor:
         )
         if cgroup_delta is None and limited and self._egm_stop is None:
             # Its charge could not be read under a cgroup limit: lend no more
-            # on memory that cannot be measured.
+            # on memory that cannot be measured, and neither may the job's
+            # other measured donors on the node.
             self._egm_stop = "egm_unmeasured"
         # Judged against the segment's own size, so a small change in usage
         # elsewhere cannot trip it.
@@ -2322,7 +2334,6 @@ class StoreHostDonor:
                 # into it twice.
                 self._egm_stop = "egm_uncharged"
                 self._mark_uncharged()
-                self._publish_uncharged()
                 log = logger.error
             log(
                 f"{EGM_TAG}_UNCHARGED "
@@ -2330,6 +2341,16 @@ class StoreHostDonor:
             )
         # Logged after the stop is set, so a logging failure cannot skip it.
         self._log_registered(reg, time.monotonic() - started, before, egm=egm)
+        # An unmeasured segment is published like an uncharged one: the job's
+        # other measured donors must not lend into it either.
+        if (
+            self.measured is not None
+            and stop_before is None
+            and self._egm_stop in ("egm_uncharged", "egm_unmeasured")
+        ):
+            # A startup segment the job's other servers cannot learn of fails
+            # startup; a late one has stopped this donor's lending already.
+            self._publish_uncharged(required=_egm_kind(reg.phase) != "late")
 
     def adopt_store_segment(
         self, size: int, master: str, metadata_server: str, hostname: Optional[str] = None
@@ -2600,11 +2621,13 @@ class StoreHostDonor:
         """Begin the startup registrations on a background thread."""
         if self._startup_thread is not None:
             raise RuntimeError(f"{LOG_TAG}: startup already started")
+        if self.measured is not None:
+            # Co-located workers see each other's GPUs before any of them
+            # lends, and a rank without a share can still adopt its
+            # connector's EGM segment, which must be published if uncharged.
+            self._auto_register_unit()
         if not self.shares:
             return
-        if self.measured is not None:
-            # Co-located workers see each other's GPUs before any of them lends.
-            self._auto_register_unit()
 
         def target():
             try:
@@ -3124,18 +3147,34 @@ class StoreHostDonor:
             "cgroup": cgroup_identity(self._job_memory().get("path")),
             # Read by every measured donor of the job on the node, whatever its
             # server: their shared cgroup reading misses this memory too.
-            "egm_uncharged": self._egm_stop == "egm_uncharged",
+            "egm_uncharged": self._egm_stop in ("egm_uncharged", "egm_unmeasured"),
+            # Samples refresh the entry only once the late delay and the wait
+            # for traffic are over: other jobs keep it that much longer.
+            "quiet_s": self.late_delay_seconds + self.measured.traffic_timeout_seconds,
         }
         return registry.put(self._unit_key, unit)
 
     def _auto_register_unit(self) -> None:
+        """Record this donor in the node registry before any registration.
+
+        Raises:
+            RuntimeError: The registry cannot be used. Co-located donors split
+                the node through it, and an uncharged EGM segment is published
+                to the job's other servers through it, so the donor refuses to
+                start rather than lend or allocate without it.
+        """
+        registry = self._auto_registry()
+        if registry is None:
+            raise RuntimeError(
+                f"{LOG_TAG}: late_measured needs the node registry beside a shared node lock"
+            )
         try:
             with self._node_serialized():
                 self._auto_put()
         except (OSError, RuntimeError, ValueError) as error:
-            # Without the registry, co-located donors cannot split the node.
-            self._probes.registry_path = None
-            logger.error(f"{LOG_TAG}_AUTO_FAILED registry rank={self.rank}: {error}")
+            raise RuntimeError(
+                f"{LOG_TAG}: late_measured cannot use the node registry {registry.path}: {error}"
+            ) from error
 
     def _auto_unregister(self) -> None:
         registry = self._auto_registry()
@@ -3157,15 +3196,24 @@ class StoreHostDonor:
             return float(self.measured.horizon_seconds), "horizon"
         return max(0.0, end - now), source
 
-    def _publish_uncharged(self) -> None:
+    def _publish_uncharged(self, required: bool = False) -> None:
         """Tell the measured donors of other servers of the job on the node,
         through the registry, about an uncharged segment. Call with the node
-        lock held."""
-        if self.measured is None or self._auto_registry() is None:
+        lock held.
+
+        Raises:
+            RuntimeError: ``required`` and the registry cannot be written.
+        """
+        if self.measured is None:
             return
         try:
             self._auto_put()
         except (OSError, RuntimeError, ValueError) as error:
+            if required:
+                raise RuntimeError(
+                    f"{LOG_TAG}: cannot publish an uncharged EGM segment to the node registry: "
+                    f"{error}"
+                ) from error
             logger.error(f"{LOG_TAG}_AUTO_FAILED registry rank={self.rank}: {error}")
 
     def _uncharged_seen(self) -> bool:
@@ -3302,6 +3350,15 @@ class StoreHostDonor:
                     min_segment=m.min_segment,
                 )
                 record.update(terms, budget=budget, buffer=buffer)
+                if amount > 0 and self.egm:
+                    # An EGM segment can turn out uncharged, which the job's
+                    # other servers learn only through the registry: lend only
+                    # while it takes writes.
+                    try:
+                        self._auto_put()
+                    except (OSError, RuntimeError, ValueError) as error:
+                        amount, reason = 0, "registry_unwritable"
+                        logger.error(f"{LOG_TAG}_AUTO_FAILED registry rank={self.rank}: {error}")
                 if amount > 0:
                     amount, segments = self._auto_lend_locked(amount)
                     record["segments"] = segments

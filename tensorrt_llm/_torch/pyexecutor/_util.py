@@ -1008,10 +1008,6 @@ def get_mla_context_workspace_reserve(
         kv_len_cap, max(min_workspace_tokens, int(reserve / w_bytes_per_token)))
 
 
-class _KvFloorError(ValueError):
-    """A context-server free-memory floor that leaves no KV cache memory."""
-
-
 def _any_rank_failed(failed: bool, mapping: Mapping) -> bool:
     """Whether ``failed`` holds on any rank; every rank gets the same answer."""
     if mapping.world_size > 1:
@@ -1927,22 +1923,6 @@ class KvCacheCreator:
 
         before_fraction = total_gpu_memory - peak_memory + allocated_bytes
         available_kv_mem = before_fraction * fraction
-        min_free = self._kv_cache_config.context_server_free_gpu_memory_bytes
-        if min_free > 0 and self._is_context_server() and min(
-                int(available_kv_mem), int(before_fraction - min_free)) <= 0:
-            # A zero budget would leave the KV cache unbounded by bytes.
-            raise _KvFloorError(
-                "kv_cache_config.context_server_free_gpu_memory_bytes "
-                f"({min_free / GB:.2f} GiB) leaves no GPU memory for the KV "
-                f"cache: {before_fraction / GB:.2f} GiB is free after setup and "
-                f"the fraction allows {available_kv_mem / GB:.2f} GiB.")
-        if (min_free > 0 and self._is_context_server()
-                and available_kv_mem > before_fraction - min_free):
-            logger.info(
-                f"Context server: KV cache memory lowered from {available_kv_mem / GB:.2f} "
-                f"GiB to keep {min_free / GB:.2f} GiB free after setup "
-                "(kv_cache_config.context_server_free_gpu_memory_bytes).")
-            available_kv_mem = before_fraction - min_free
         logger.info(
             f"Peak memory during memory usage profiling (torch + non-torch): {peak_memory / (GB):.2f} GiB, "
             f"available KV cache memory when calculating max tokens: {available_kv_mem / (GB):.2f} GiB, "
@@ -2492,12 +2472,6 @@ class KvCacheCreator:
                     "TRTLLM_SKIP_KV_CACHE_ESTIMATION with helix CP requires "
                     "the V2 KV cache manager "
                     "(kv_cache_config.use_kv_cache_manager_v2=True).")
-            if (self._kv_cache_config.context_server_free_gpu_memory_bytes > 0
-                    and self._is_context_server()):
-                # The helix sizing below is fraction based and keeps no floor.
-                raise NotImplementedError(
-                    "kv_cache_config.context_server_free_gpu_memory_bytes is not "
-                    "supported with disaggregated helix CP.")
             self._configure_helix_kv_cache_capacity()
             return
         assert not _cp_splits_kv(mapping) or mapping.has_cp_helix()
@@ -2648,13 +2622,8 @@ class KvCacheCreator:
                 "the first penalized request.")
 
         # calculate max memory from peak memory and free gpu memory fraction
-        kv_floor_error = None
-        try:
-            before_fraction, fraction_budget = self._cal_max_memory(
-                peak_memory, total_gpu_memory, fraction, allocated_bytes)
-        except _KvFloorError as error:
-            kv_floor_error = error
-            before_fraction = fraction_budget = 0
+        before_fraction, fraction_budget = self._cal_max_memory(
+            peak_memory, total_gpu_memory, fraction, allocated_bytes)
         kv_cache_max_memory = fraction_budget
         drafter_reserve = self._get_context_kv_only_drafter_reserve(fraction)
         if drafter_reserve > 0:
@@ -2665,24 +2634,6 @@ class KvCacheCreator:
                 f"context-KV-only drafter's resident tensors: KV cache budget "
                 f"{budget_before / GB:.2f} -> {kv_cache_max_memory / GB:.2f} GiB."
             )
-        floor_active = (
-            self._kv_cache_config.context_server_free_gpu_memory_bytes > 0
-            and self._is_context_server())
-        if floor_active:
-            # Every rank of the server takes this branch, so a floor only one
-            # rank cannot keep fails every rank instead of stranding the others
-            # in a later collective. Checked on the final integer budget: a zero
-            # budget would leave the KV cache bounded by max_tokens alone.
-            if kv_floor_error is None and int(kv_cache_max_memory) <= 0:
-                kv_floor_error = _KvFloorError(
-                    "kv_cache_config.context_server_free_gpu_memory_bytes leaves "
-                    "no GPU memory for the KV cache after the drafter's reserve."
-                )
-            if _any_rank_failed(kv_floor_error is not None, self._mapping):
-                raise kv_floor_error or _KvFloorError(
-                    "kv_cache_config.context_server_free_gpu_memory_bytes leaves "
-                    "no GPU memory for the KV cache on another rank; see that "
-                    "rank's error.")
 
         # Estimation uses inferred pool sizing; the final manager uses the
         # user-provided configuration.
@@ -2697,22 +2648,8 @@ class KvCacheCreator:
             workspace_memory = get_indexer_mqa_logits_workspace_bytes(
                 self._max_num_tokens, reserve_max_seq_len)
             budget_before = kv_cache_max_memory
-            indexer_error = None
-            try:
-                workspace_reserve = get_indexer_mqa_logits_workspace_reserve(
-                    budget_before, workspace_memory)
-            except ResourceError as error:
-                if not floor_active:
-                    raise
-                indexer_error, workspace_reserve = error, 0
-            # The floor can leave one rank short of the workspace while its peers
-            # fit it: every rank fails together instead.
-            if floor_active and _any_rank_failed(indexer_error is not None,
-                                                 self._mapping):
-                raise indexer_error or ResourceError(
-                    "The DeepSeek-V4 indexer workspace does not fit the KV cache "
-                    "budget that context_server_free_gpu_memory_bytes leaves on "
-                    "another rank; see that rank's error.")
+            workspace_reserve = get_indexer_mqa_logits_workspace_reserve(
+                budget_before, workspace_memory)
             if workspace_reserve > 0:
                 kv_cache_max_memory = int(budget_before - workspace_reserve)
                 indexer_reserve = workspace_reserve
@@ -2862,14 +2799,6 @@ class KvCacheCreator:
                     f"{cap_at_floor} tokens and reserve "
                     f"{additional_reserve} additional bytes on this rank.")
 
-        if floor_active and _any_rank_failed(
-                int(kv_cache_max_memory) <= 0, self._mapping):
-            # The workspace reserves can round what the floor left down to zero,
-            # which would leave the KV cache bounded by max_tokens alone.
-            raise ResourceError(
-                "kv_cache_config.context_server_free_gpu_memory_bytes leaves no "
-                "KV cache memory after the attention workspace reserves on at "
-                "least one rank.")
         before_limits = kv_cache_max_memory
 
         # NOTE:
@@ -4010,20 +3939,6 @@ class KvCacheCreator:
             return False
         return self._draft_kv_opt_ins.get("draft_pool_fixes", False)
 
-    def _trims_idle_draft_mirrors(self) -> bool:
-        """Whether the executor trims each standalone-drafter mirror to its
-        window after every context forward (``KVCacheManagerV2.trim_context_mirrors``).
-
-        Only on a disaggregated context server: there a mirror that waits for
-        its next chunk or for its KV transfer computes nothing, and the separate
-        draft pool is never transferred.
-        """
-        return self._is_standalone_draft_pool() and self._is_context_server()
-
-    def _is_context_server(self) -> bool:
-        """Whether this executor serves only the disaggregated context phase."""
-        return self._is_disagg and _disagg_role(self._llm_args) == "context"
-
     def _standalone_draft_mirror_window(self, kv_cache_config: KvCacheConfig,
                                         tokens_per_block: int) -> Optional[int]:
         """The largest attention window the standalone drafter's pool keeps,
@@ -4139,22 +4054,6 @@ class KvCacheCreator:
             if not kv_cache_config.enable_block_reuse:
                 return per_token_cost
             tokens_per_mirror = self._max_seq_len + headroom
-        elif self._trims_idle_draft_mirrors():
-            # An idle mirror keeps only its window. Only the chunks of the batch
-            # being prepared and of the batch in flight hold more, at most
-            # 2 x max_num_tokens together. The pool funds a share of the
-            # admissible mirrors; the pool's max_util_for_resume gate defers
-            # a mirror past them like any other KV refusal.
-            num_mirrors = max(
-                1, math.ceil(_TRIMMED_DRAFT_MIRROR_SHARE * num_mirrors))
-            per_mirror = window + 2 * headroom + 3 * tokens_per_block
-            pages = (num_mirrors *
-                     (math.ceil(per_mirror / tokens_per_block) + 1) +
-                     math.ceil(2 * self._max_num_tokens / tokens_per_block))
-            return self._standalone_draft_pool_worst_case_cost(
-                per_token_cost.slope, tokens_per_block,
-                pages * tokens_per_block, 1,
-                kv_cache_config.max_util_for_resume)
         else:
             tokens_per_mirror = (window + self._max_num_tokens + 2 * headroom +
                                  tokens_per_block)
@@ -4320,8 +4219,6 @@ class KvCacheCreator:
             remote_donor=remote_donor,
             **self._draft_kv_opt_ins,
         )
-        draft_kv_cache_manager.trims_idle_context_mirrors = (
-            self._trims_idle_draft_mirrors())
         _arm_kv_cache_gil_fast_path(draft_kv_cache_manager,
                                     self._model_engine.model)
         return draft_kv_cache_manager
@@ -7121,21 +7018,6 @@ def _try_infer_num_experts(model_config: ModelConfig) -> int:
 
 
 _DEFAULT_TORCH_MEM_SAFETY_MARGIN = 1024**3
-# Share of the admissible mirrors a standalone-drafter pool funds when the
-# executor trims idle mirrors to their window (a disaggregated context server).
-_TRIMMED_DRAFT_MIRROR_SHARE = 0.75
-
-
-def torch_mem_safety_margin(model_margin: Optional[int],
-                            kv_cache_config: KvCacheConfig,
-                            context_server: bool) -> Optional[int]:
-    """The PyTorch cap margin: the model's margin (None: 1 GiB), raised on a
-    disaggregated context server to
-    ``kv_cache_config.context_server_torch_memory_margin_bytes``."""
-    floor = kv_cache_config.context_server_torch_memory_margin_bytes
-    if floor <= 0 or not context_server:
-        return model_margin
-    return max(model_margin or _DEFAULT_TORCH_MEM_SAFETY_MARGIN, floor)
 
 
 def _adjust_torch_mem_fraction(

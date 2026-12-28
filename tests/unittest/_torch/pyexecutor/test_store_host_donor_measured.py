@@ -127,7 +127,18 @@ def records(lines, tag):
     return [json.loads(msg[len(prefix) :]) for msg in lines if msg.startswith(prefix)]
 
 
-def donor_on(node, tmp_path, clock, *, rank=0, local_size=4, numa_nodes=(0, 1), **measured):
+def donor_on(
+    node,
+    tmp_path,
+    clock,
+    *,
+    rank=0,
+    local_size=4,
+    numa_nodes=(0, 1),
+    late_delay_seconds=0.0,
+    start=True,
+    **measured,
+):
     measured = shd.MeasuredAuto(**{"first_lend_needs_slope": False, **measured})
     donor = shd.StoreHostDonor(
         master="10.0.0.1:8700",
@@ -154,9 +165,11 @@ def donor_on(node, tmp_path, clock, *, rank=0, local_size=4, numa_nodes=(0, 1), 
         store_factory=lambda: ChargingStore(node),
         bind_thread=lambda numa: None,
         meminfo=node.numa,
+        late_delay_seconds=late_delay_seconds,
     )
-    donor.start_startup()
-    donor.wait_startup()
+    if start:
+        donor.start_startup()
+        donor.wait_startup()
     return donor
 
 
@@ -275,6 +288,108 @@ def test_an_unreadable_registry_is_never_overwritten(tmp_path):
     with pytest.raises(ValueError):
         shd.NodeRegistry(str(path), "job").put("unit", {"weight": 1, "lent": 0})
     assert path.read_text() == "{not json"
+
+
+def test_an_unusable_registry_refuses_startup(tmp_path, logs):
+    # Without its registry entry a donor's uncharged segment could never be
+    # published to the job's other servers: it refuses to start instead.
+    clock = FakeClock()
+    node = FakeNode(tmp_path / "node", usage=600 * GIB)
+    (tmp_path / "registry.json").write_text("{not json")
+    donor = donor_on(node, tmp_path, clock, local_size=2, numa_nodes=(0,), start=False)
+    with pytest.raises(RuntimeError, match="cannot use the node registry"):
+        donor.start_startup()
+    # Nothing was allocated, and the unreadable file was left alone.
+    assert node.usage == 600 * GIB and donor._startup_thread is None
+    assert (tmp_path / "registry.json").read_text() == "{not json"
+    donor._probes.registry_path = None
+    with pytest.raises(RuntimeError, match="needs the node registry"):
+        donor.start_startup()
+
+
+def test_a_rank_without_a_share_checks_the_registry_and_each_account_has_its_own(
+    tmp_path, logs, monkeypatch
+):
+    # Ranks 0 and 2 own the two NUMA shares; rank 1 can still adopt its
+    # connector's EGM segment, so it must be able to write the registry too.
+    clock = FakeClock()
+    node = FakeNode(tmp_path / "node", usage=600 * GIB)
+    donor = donor_on(node, tmp_path, clock, rank=1, start=False)
+    assert donor.shares == []
+
+    def read_only(registry, units):
+        raise PermissionError("read-only registry")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shd.NodeRegistry, "_write", read_only)
+        with pytest.raises(RuntimeError, match="cannot use the node registry"):
+            donor.start_startup()
+    # The lock directory is shared with other accounts: one registry per account.
+    default = dataclasses.replace(donor._probes, registry_path="")
+    other = shd.StoreHostDonor(
+        master="10.0.0.1:8700",
+        shares=[],
+        rank=1,
+        local_rank=1,
+        local_size=4,
+        device_name="mlx5_0",
+        local_hostname="10.0.0.2",
+        numa_nodes=[0, 1],
+        measured=shd.MeasuredAuto(),
+        probes=default,
+        head_role=lambda master, hosts: (False, "test"),
+        job_memory=node.job_memory,
+        node_lock=str(tmp_path / "node.lock"),
+        store_factory=lambda: ChargingStore(node),
+        bind_thread=lambda numa: None,
+        meminfo=node.numa,
+    )
+    assert other._probes.registry_path == str(tmp_path / f"measured-registry-{os.getuid()}.json")
+
+
+def test_an_egm_lend_waits_for_a_writable_registry(tmp_path, logs, monkeypatch):
+    # A late EGM segment can turn out uncharged, which the job's other
+    # servers learn only through the registry: no lend while it takes no writes.
+    clock = FakeClock()
+    node = FakeNode(tmp_path / "node", usage=600 * GIB)
+    donor = donor_on(node, tmp_path, clock, local_size=2, numa_nodes=(0,))
+    donor.egm = True
+    lends = []
+    monkeypatch.setattr(donor, "_auto_lend_locked", lambda amount: lends.append(amount))
+
+    def full(*args, **kwargs):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(shd.NodeRegistry, "put", full)
+    record = donor._auto_pass()
+    assert record["reason"] == "registry_unwritable" and record["amount"] == 0
+    assert lends == []
+    monkeypatch.undo()
+    donor.egm = False
+    donor.close()
+
+
+def test_a_registry_entry_outlives_its_owners_late_delay(tmp_path, logs):
+    # A donor refreshes its entry only once its late delay and its wait for
+    # traffic are over; another job keeps the entry that much longer.
+    clock = FakeClock()
+    node = FakeNode(tmp_path / "node", usage=600 * GIB)
+    delay = 3 * 24 * 3600.0
+    donor = donor_on(node, tmp_path, clock, local_size=2, numa_nodes=(0,), late_delay_seconds=delay)
+    path = str(tmp_path / "registry.json")
+    with open(path) as handle:
+        data = json.load(handle)
+    (unit,) = data["units"].values()
+    quiet = delay + shd.MeasuredAuto().traffic_timeout_seconds
+    assert unit["quiet_s"] == quiet
+    # Seen from another job in another PID namespace, 2 days later and past
+    # the lifetime.
+    for age, kept in ((2 * 24 * 3600.0, True), (quiet + shd.NodeRegistry.STALE_SECONDS + 1, False)):
+        unit_at = dict(unit, ns="another-namespace", ts=unit["ts"] - age)
+        with open(path, "w") as handle:
+            json.dump({"units": {"owner": unit_at}}, handle)
+        assert ("owner" in shd.NodeRegistry(path, "other-job")._all_live()) is kept
+    donor.close()
 
 
 def test_an_uncharged_egm_segment_of_another_server_stops_measured_lending(tmp_path, logs):
