@@ -382,8 +382,8 @@ class CoverageSelector:
                     no_data.add(f"{cf}::{qualname}")
                     if bounded:
                         caller_bounded.add(f"{cf}::{qualname}")
-        if reasons or cache_files:
-            expanded = expanded_import_files(images) if reasons else {}
+        expanded = expanded_import_files(images)
+        if expanded or reasons or cache_files:
             expanded.update(dict.fromkeys(cache_files, "cache method forwarding"))
             for path, why in reasons.items():
                 if path not in expanded:

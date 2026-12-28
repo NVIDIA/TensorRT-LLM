@@ -1238,6 +1238,56 @@ def test_kernel_prefix_requires_verified_call(before: str, extra: str) -> None:
     assert not expanded_import_files({"pkg/ops.py": (before, after)})
 
 
+def test_mixed_dataclass_edit_preserves_consumer_tests(setup_case: Case, tmp_path: Path) -> None:
+    path, source, index, stages = setup_case
+    before = (
+        "from dataclasses import dataclass\n@dataclass\nclass Options:\n"
+        "    size: int = 1\n    def value(self): return 1\n"
+    )
+    after = before.replace("return 1", "return 2") + "    cache: bool = False\n"
+    source.write_text(after)
+    reader = "tensorrt_llm/reader.py"
+    (tmp_path / reader).write_text(
+        "from dataclasses import asdict\nfrom .helper import Options\n"
+        "def payload(): return asdict(Options())\n"
+    )
+    test_dir = tmp_path / "tests/integration/defs"
+    test_dir.mkdir(parents=True)
+    (test_dir / "test_reader.py").write_text(
+        "from tensorrt_llm.reader import payload\n"
+        "def test_schema(): assert payload() == {'size': 1}\n"
+    )
+    entries = {
+        "test_local.py::test_value",
+        "test_payload.py::test_payload",
+        "test_reader.py::test_schema",
+        "test_other.py::test_run",
+    }
+    index.blocks[1].tests = sorted(entries)
+
+    class DataclassDB(_DB):
+        def known_by_family(self) -> dict[str, set[str]]:
+            return {"A10-PyTorch": entries}
+
+        def tests_touching_func(self, file: str, name: str) -> set[str]:
+            if file == path and name == "Options.value":
+                return {"A10-PyTorch-1/test_local.py::test_value"}
+            return set()
+
+        def tests_touching_file(self, file: str) -> set[str]:
+            hits = {
+                path: "test_local.py::test_value",
+                reader: "test_payload.py::test_payload",
+            }
+            return {f"A10-PyTorch-1/{hits[file]}"} if file in hits else set()
+
+    pr = PRInputs([path], {path: _diff(before, after)})
+    tier, note = apply_coverage_tier(pr, [], set(), stages, index, tmp_path, DataclassDB())
+    assert tier is not None, note
+    assert tier.removed == {("l0_a10", 0): {"test_other.py::test_run"}}
+    assert tier.detail["expanded_import_files"] == {path: "dataclass fields"}
+
+
 def test_expanded_dataclass_only_accepts_appended_constant_fields() -> None:
     before = (
         "from dataclasses import dataclass as record\n@record\nclass Options:\n    size: int = 1\n"
