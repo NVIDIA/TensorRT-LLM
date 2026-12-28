@@ -64,8 +64,12 @@ SRC="${WORK}/Mooncake"
 git init -q "${SRC}"
 git -C "${SRC}" fetch -q --depth 1 "${MOONCAKE_REPO}" "${MOONCAKE_COMMIT}"
 git -C "${SRC}" checkout -q --detach FETCH_HEAD
-git -C "${SRC}" -c url."${GITHUB_URL}/".insteadOf=https://github.com/ \
-    submodule update -q --init --depth 1 extern/pybind11
+git -C "${SRC}" submodule init -q extern/pybind11
+if [ -n "${GITHUB_MIRROR:-}" ]; then
+    # Set the URL itself: a URL rewrite would lose to the github.com token rewrite.
+    git -C "${SRC}" config submodule.extern/pybind11.url "${GITHUB_URL}/pybind/pybind11.git"
+fi
+git -C "${SRC}" submodule update -q --depth 1 extern/pybind11
 for patch_file in "${PATCHES[@]}"; do
     echo "applying $(basename "${patch_file}")"
     patch -d "${SRC}" -p1 --batch --forward --no-backup-if-mismatch -i "${patch_file}"
