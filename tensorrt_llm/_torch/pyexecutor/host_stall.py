@@ -11,6 +11,11 @@ The model-driven pin honors the affinity opt-out ``TLLM_NUMA_AWARE_WORKER_AFFINI
 node never share cores, and the plan is reused when the executor loop is entered again.
 ``TRTLLM_EXECUTOR_THREAD_PIN_RESERVE_TAIL=<k>`` (default 8) leaves the last k physical cores of each NUMA node to
 other processes (e.g. a frontend).
+
+At loop entry the executor thread records whether it runs on cores of its own, for its own result host waits
+(``host_completion.set_current_thread_pinned``): yes where this module pins it and sysfs lists its CPUs' SMT siblings;
+where it does not pin it, :func:`executor_thread_has_own_cores` checks once whether a pin by the model's hooks before
+the loop gives it some.
 """
 
 import os
@@ -401,9 +406,91 @@ def pin_executor_thread(
     return f"cpus={format_cpulist(dedicated)} {description}", t
 
 
+def _model_pin_opted_out() -> bool:
+    """Whether the affinity opt-out drops a model's pin: TLLM_NUMA_AWARE_WORKER_AFFINITY is not 1 and
+    TRTLLM_EXECUTOR_THREAD_PIN_CORES is unset."""
+    from tensorrt_llm.llmapi.utils import worker_affinity_managed
+
+    return not os.environ.get(PIN_CORES_ENV, "").strip() and not worker_affinity_managed()
+
+
+def _smt_cores(cpus) -> Optional[Set[int]]:
+    """``cpus`` with all their SMT siblings, or None when sysfs does not list some CPU's: the topology is then
+    unknown, not one CPU per core."""
+    cores = set()
+    for cpu in cpus:
+        try:
+            siblings = parse_cpulist(
+                _read(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")
+            )
+        except (OSError, ValueError):
+            return None
+        cores |= siblings | {cpu}
+    return cores
+
+
+def executor_thread_has_own_cores() -> bool:
+    """Whether the calling (executor) thread runs on cores of its own: no other thread of this process may run on
+    its CPUs or on their SMT siblings, and at least one other thread is seen to keep off them. Whoever pinned it does
+    not matter (this module, or the model's hooks before the loop). Each thread's mask is read once, so a thread
+    created later is not seen; one that has exited by then is skipped. If its own mask, the thread list or its CPUs'
+    SMT siblings cannot be read, the answer is no. An unpinned thread usually shares a CPU with the first other
+    thread read, so the check stops there."""
+    if not hasattr(os, "sched_getaffinity"):
+        return False  # no CPU masks on this platform
+    try:
+        own = os.sched_getaffinity(0)
+        tids = [int(name) for name in os.listdir("/proc/self/task")]
+    except (OSError, ValueError):
+        return False
+    if not own:
+        return False
+    self_tid = threading.get_native_id()
+    others = []
+    for tid in tids:
+        if tid == self_tid:
+            continue
+        try:
+            mask = os.sched_getaffinity(tid)
+        except OSError:
+            continue  # the thread has exited
+        if mask & own:
+            return False
+        others.append(mask)
+    cores = _smt_cores(own)
+    if cores is None:
+        return False  # without the topology, a sibling of its CPUs may be another thread's
+    return bool(others) and not any(mask & cores for mask in others)
+
+
 def arm_executor_thread(executor) -> None:
     """Called once on the executor thread at loop entry: pins it to ``pin_cores`` cores (the model's
-    ``RuntimeHooks.executor_thread_pin_cores`` unless TRTLLM_EXECUTOR_THREAD_PIN_CORES is set)."""
+    ``RuntimeHooks.executor_thread_pin_cores`` unless TRTLLM_EXECUTOR_THREAD_PIN_CORES is set). Then records, for
+    this thread alone (host_completion.set_current_thread_pinned), whether it runs on cores of its own, so its result
+    waits spin only there: yes where this pin happens and sysfs lists its CPUs' SMT siblings; where it does not happen
+    (none is asked for, or it fails or pins nothing), whether a pin by the model's hooks before the loop gives it some
+    (:func:`executor_thread_has_own_cores`, checked once)."""
+    _record_cores_of_its_own(_pin_at_loop_entry(executor))
+
+
+def _record_cores_of_its_own(pinned: bool) -> None:
+    """Record whether the calling executor thread runs on cores of its own. Where :func:`arm_executor_thread` pinned
+    it, yes if sysfs lists its CPUs' SMT siblings: the pin keeps other threads off the siblings its plan read, so with
+    a list unread a sibling may be another thread's. Else :func:`executor_thread_has_own_cores`. The check runs only
+    where result waits would sleep (TLLM_HOST_COMPLETION_EVENTS=auto); with 0 they spin anyway, and nothing is read."""
+    from ..host_completion import host_completion_policy, set_current_thread_pinned
+
+    if not host_completion_policy()["result"]:
+        own = False
+    elif pinned:
+        own = hasattr(os, "sched_getaffinity") and _smt_cores(os.sched_getaffinity(0)) is not None
+    else:
+        own = executor_thread_has_own_cores()
+    set_current_thread_pinned(own)
+
+
+def _pin_at_loop_entry(executor) -> bool:
+    """:func:`arm_executor_thread`'s pin. Returns whether it pinned the executor thread."""
     from .runtime_hooks import RuntimeHooks
 
     model = getattr(getattr(executor, "model_engine", None), "model", None)
@@ -415,17 +502,15 @@ def arm_executor_thread(executor) -> None:
         )
     except ValueError as error:
         logger.warning(f"Executor thread pinning skipped on rank {rank}: {error}")
-        return
+        return False
     if ncores <= 0:
-        return
-    from tensorrt_llm.llmapi.utils import worker_affinity_managed
-
-    if not os.environ.get(PIN_CORES_ENV, "").strip() and not worker_affinity_managed():
+        return False
+    if _model_pin_opted_out():
         logger.info(
             f"Executor thread pinning skipped on rank {rank}: TLLM_NUMA_AWARE_WORKER_AFFINITY="
             f"{os.environ.get('TLLM_NUMA_AWARE_WORKER_AFFINITY')} (affinity opt-out); set {PIN_CORES_ENV} to force"
         )
-        return
+        return False
     # A remask thread left by an earlier loop entry stops, and has restored the masks it changed,
     # before this one starts, so the old loop cannot undo the new one's exclusions.
     previous = getattr(executor, "_pin_remask_stop", None)
@@ -447,5 +532,6 @@ def arm_executor_thread(executor) -> None:
         )
     except (OSError, RuntimeError, ValueError) as error:
         logger.warning(f"Executor thread pinning failed on rank {rank}: {error}")
-        return
+        return False
     logger.info(f"Executor thread pinning on rank {rank}: {pin}")
+    return executor._pin_remask_thread is not None  # None: no core was free, so nothing is pinned

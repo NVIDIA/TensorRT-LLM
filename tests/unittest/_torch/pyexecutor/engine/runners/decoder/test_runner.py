@@ -135,11 +135,10 @@ def _make_decoder_runner(
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("mode", ["disabled", "stock", "early"])
+@pytest.mark.parametrize("mode", ["disabled", "stock", "factory"])
 def test_step_pack_is_issued_at_the_declared_point(mode: str) -> None:
-    early = mode == "early"
+    custom = mode == "factory"
     pack = Mock(
-        issue_after_prepare=early or step_inputs.StepInputPack.issue_after_prepare,
         parallel_scatter=False,
         in_graph=False,
         early_copy=False,
@@ -149,8 +148,8 @@ def test_step_pack_is_issued_at_the_declared_point(mode: str) -> None:
     factory = Mock(return_value=pack)
     hooks = RuntimeHooks(
         pack_step_inputs=mode != "disabled",
-        step_input_pack_factory=None if mode == "stock" else factory,
-        numa_local_pinned_buffers=early,
+        step_input_pack_factory=factory if custom else None,
+        numa_local_pinned_buffers=custom,
     )
     with (
         patch.object(torch.cuda, "current_device", return_value=0) as current_device,
@@ -160,8 +159,8 @@ def test_step_pack_is_issued_at_the_declared_point(mode: str) -> None:
             KeyType(batch_size=1, draft_len=0), runtime_hooks=hooks
         )
     assert current_device.call_count == int(mode != "disabled")
-    assert factory.call_count == int(early)
-    if early:
+    assert factory.call_count == int(custom)
+    if custom:
         factory.assert_called_once_with(torch.device("cuda", 0))
     assert stock.call_count == int(mode == "stock")
     assert engine._step_pack is (None if mode == "disabled" else pack)
@@ -175,11 +174,11 @@ def test_step_pack_is_issued_at_the_declared_point(mode: str) -> None:
 
     def record_input_copy() -> None:
         engine._inputs.prepare_inputs.assert_called_once()
-        assert pack.flush.call_count == int(early)
+        pack.flush.assert_not_called()
 
     def replay(*args: object, **kwargs: object) -> dict[str, object]:
         engine._inputs.record_input_copy.assert_called_once()
-        assert pack.flush.call_count == int(early)
+        pack.flush.assert_not_called()
         return outputs
 
     engine._inputs.prepare_inputs.side_effect = prepare
@@ -384,7 +383,7 @@ def test_encoder_replay_with_context_logits(has_workspace: bool, has_processor: 
 @pytest.mark.cpu_only
 def test_full_context_logits_mixed_with_decode() -> None:
     """Only B requests prompt scores. A and B both occupy their full token spans."""
-    engine, _, resources, _, _ = _make_decoder_runner(None)
+    engine, _, resources, _, forward_outputs = _make_decoder_runner(None)
     engine._model.returns_full_context_logits = True
     a, b, c = _make_request_stub(1, 3), _make_request_stub(2, 2), _make_request_stub(3)
     for request in (a, b):
@@ -401,7 +400,7 @@ def test_full_context_logits_mixed_with_decode() -> None:
     raw = torch.tensor(
         [[8, 0, 0], [0, 7, 1], [1, 6, 0], [9, 1, 0], [0, 8, 2], [1, 0, 10]], dtype=torch.float32
     )
-    engine._forward_step.return_value = {"logits": raw}
+    forward_outputs["logits"] = raw
     with patch("tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs.torch.cuda.Event"):
         outputs = engine.forward(
             ScheduledInputs(batch=batch, gather_context_logits=True), resource_manager=resources
@@ -1049,6 +1048,7 @@ class TestDecodeGraphMetadataPreparation(unittest.TestCase):
                         self.assertEqual(actual_outputs, {**outputs, "runtime_draft_len": 0})
                         self.assertIs(actual_outputs["logits"], outputs["logits"])
                 self.assertFalse(metadata._csa2_defer_decode_outputs)
+                engine._inputs.record_input_copy.assert_called_once()
                 if mode in ("warmup", "capture"):
                     runner.capture.assert_called_once()
                 if mode in ("capture", "replay"):

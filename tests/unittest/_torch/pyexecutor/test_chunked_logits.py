@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """
 Unit tests for chunked logits functionality in TensorRT-LLM.
 
@@ -148,6 +150,7 @@ class TestPyResult:
 
 
 @pytest.mark.cpu_only
+@pytest.mark.usefixtures("host_completion_mode")
 @pytest.mark.parametrize("consumer", ["property", "diff", "snapshot", "drop"])
 def test_pending_context_logits_host_copy(monkeypatch, consumer):
 
@@ -165,8 +168,13 @@ def test_pending_context_logits_host_copy(monkeypatch, consumer):
         assert non_blocking
         pending.append((destination, source.as_subclass(torch.Tensor)))
 
+    created = []
+
     class CopyEvent:
         recorded = False
+
+        def __init__(self, **flags: bool) -> None:
+            created.append(flags)
 
         def record(self):
             assert len(pending) == 1
@@ -188,6 +196,8 @@ def test_pending_context_logits_host_copy(monkeypatch, consumer):
                                  retain_owned=True)
     assert len(pending) == 1
     assert result._context_logits_copy_event is not None
+    # The host waits on this copy, so the event blocks (the "result" kind).
+    assert created == [{"blocking": True}]
     owned, = result.diff.context_logits_list
     assert owned.data_ptr() != expected.data_ptr()
 

@@ -309,6 +309,13 @@ class DisaggServerConfig():
     # Generation priority from the predicted output length; None: off.
     output_length_prediction: Optional[OutputLengthPredictionConfig] = None
 
+    def __post_init__(self) -> None:
+        # A config built in code gets the pooled dispatch checks of a parsed one.
+        if self.ctx_router_config is not None or self.gen_router_config is not None:
+            _check_pooled_router_args(self.ctx_router_config,
+                                      self.gen_router_config,
+                                      self.output_length_prediction is not None)
+
 
 class MetadataServerConfig(StrictBaseModel):
     """Settings of the metadata server that context and generation servers register with."""
@@ -525,15 +532,8 @@ def extract_disagg_cfg(
     gen_router_config = extract_router_config(generation_servers)
     ctx_router_config.server_role = ServerRole.CONTEXT
     gen_router_config.server_role = ServerRole.GENERATION
-    if ctx_router_config.args.get("max_queue_wait_s") is not None:
-        raise ValueError(
-            "context_servers.router.max_queue_wait_s is a generation router "
-            "option (pooled generation dispatch); remove it, or set it on "
-            "generation_servers.router together with max_requests_per_server")
-    if (gen_router_config.args.get("max_queue_wait_s") is not None
-            and gen_router_config.args.get("max_requests_per_server") is None):
-        raise ValueError("generation_servers.router.max_queue_wait_s needs "
-                         "max_requests_per_server")
+    _check_pooled_router_args(ctx_router_config, gen_router_config,
+                              output_length_prediction is not None)
     if gen_router_config.args.get("max_requests_per_server") is not None:
         # The pooled generation router fails a request that waits for a seat past
         # the context servers' KV transfer timeout. This is the fallback until the
@@ -710,8 +710,83 @@ def extract_ctx_gen_cfgs(type: Literal['ctx', 'gen'],
     return cfgs
 
 
-_BUILTIN_ROUTER_TYPES = frozenset(
+BUILTIN_ROUTER_TYPES: frozenset[str] = frozenset(
     {"round_robin", "load_balancing", "kv_cache_aware", "conversation"})
+
+
+def _is_builtin_router(router_config: Optional[RouterConfig]) -> bool:
+    router_type = router_config.type if router_config is not None else None
+    return isinstance(
+        router_type,
+        str) and router_type.strip().lower() in BUILTIN_ROUTER_TYPES
+
+
+def _check_pooled_router_args(ctx_router_config: Optional[RouterConfig],
+                              gen_router_config: Optional[RouterConfig],
+                              predicts_output_length: bool) -> None:
+    """Validate the pooled generation dispatch options of both routers.
+
+    For every router type, `max_queue_wait_s` is a generation router option
+    that needs `max_requests_per_server`. A built-in router also gets the
+    `queue_order` rules, and its null options and default `queue_order` are
+    dropped. A custom router plugin gets its arguments as written.
+    """
+    # Imported here: seat_pool pulls in the executor request types.
+    from tensorrt_llm.serve.seat_pool import (ORDER_PRIORITY,
+                                              ORDER_SHORTEST_PREVIOUS_TURN,
+                                              POOLED_DISPATCH_OPTIONS,
+                                              QUEUE_ORDERS, is_positive_number)
+
+    for role, config in (("context_servers", ctx_router_config),
+                         ("generation_servers", gen_router_config)):
+        args = config.args if config is not None else {}
+        builtin = _is_builtin_router(config)
+        if builtin:
+            for pooled_key in POOLED_DISPATCH_OPTIONS[1:]:
+                if pooled_key in args and args[pooled_key] is None:
+                    del args[pooled_key]
+            order = args.get("queue_order")
+            if order is not None and (not isinstance(order, str)
+                                      or order.lower() not in QUEUE_ORDERS):
+                raise ValueError(f"{role}.router.queue_order={order!r} must "
+                                 f"be one of {', '.join(QUEUE_ORDERS)}")
+            if order is not None and order.lower() == ORDER_PRIORITY:
+                del args["queue_order"]
+            elif order is not None:
+                args["queue_order"] = order.lower()
+        for pooled_key in (POOLED_DISPATCH_OPTIONS[1:] if builtin else
+                           ("max_queue_wait_s", )):
+            if args.get(pooled_key) is None:
+                continue
+            if role == "context_servers":
+                raise ValueError(
+                    f"context_servers.router.{pooled_key} is a generation "
+                    "router option (pooled generation dispatch); remove it, or "
+                    "set it on generation_servers.router together with "
+                    "max_requests_per_server")
+            if args.get("max_requests_per_server") is None:
+                raise ValueError(f"generation_servers.router.{pooled_key} "
+                                 "needs max_requests_per_server")
+    gen_args = gen_router_config.args if gen_router_config is not None else {}
+    if not _is_builtin_router(gen_router_config):
+        return
+    max_queue_wait_s = gen_args.get("max_queue_wait_s")
+    if max_queue_wait_s is not None and not is_positive_number(
+            max_queue_wait_s):
+        raise ValueError(
+            f"generation_servers.router.max_queue_wait_s={max_queue_wait_s!r} "
+            "must be a positive number")
+    if gen_args.get("queue_order") == ORDER_SHORTEST_PREVIOUS_TURN:
+        if max_queue_wait_s is None:
+            raise ValueError(
+                "generation_servers.router.queue_order shortest_previous_turn "
+                "needs max_queue_wait_s, which bounds the wait of a "
+                "conversation whose previous turn was long")
+        if predicts_output_length:
+            raise ValueError(
+                "generation_servers.router.queue_order: shortest_previous_turn "
+                "ignores the request priority that output_length_prediction "
+                "sets; remove one of them")
 
 
 def extract_router_config(server_cfg: dict) -> RouterConfig:
@@ -724,7 +799,7 @@ def extract_router_config(server_cfg: dict) -> RouterConfig:
     router_type_lower = raw_router_type.strip().lower() if isinstance(
         raw_router_type, str) else raw_router_type
     router_type = (router_type_lower if router_type_lower
-                   in _BUILTIN_ROUTER_TYPES else raw_router_type)
+                   in BUILTIN_ROUTER_TYPES else raw_router_type)
 
     if router_type_lower == "kv_cache_aware":
         # The cache-aware router loads the servers' tokenizer and prompt renderer
@@ -740,7 +815,7 @@ def extract_router_config(server_cfg: dict) -> RouterConfig:
             if value is not None:
                 args.setdefault(key, value)
 
-    if router_type_lower in _BUILTIN_ROUTER_TYPES:
+    if router_type_lower in BUILTIN_ROUTER_TYPES:
         # Built-in routers consume server-level batching / tokenization defaults.
         # ConversationRouter only uses enable_tokenization_cache (batching knobs
         # are no-ops there). Custom routers receive only explicit router args.

@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import gc
 import itertools
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -67,6 +68,7 @@ from tensorrt_llm._torch.moe.fused_moe.quantization import (
     interleave_gate_and_linear,
     interleave_linear_and_gate,
 )
+from tensorrt_llm._torch.nccl_window_graph import defer_capture_gc
 from tensorrt_llm._torch.utils import (
     ActivationType,
     Fp4QuantizedTensor,
@@ -6162,44 +6164,50 @@ def test_moe_module_mxfp8_locality_domain_refit_under_cuda_graph_rubin(
         torch.cuda.current_stream().wait_stream(side)
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
-        with torch.inference_mode(), torch.cuda.graph(graph):
-            graph_out = split_module(x, router_logits)
+        try:
+            with torch.inference_mode(), defer_capture_gc(), torch.cuda.graph(graph):
+                assert not gc.isenabled()
+                graph_out = split_module(x, router_logits)
 
-        graph.replay()
-        torch.cuda.synchronize()
-        out_before = graph_out.clone()
-        assert_matches(out_before, reference(weights), "graph replay before refit")
+            graph.replay()
+            torch.cuda.synchronize()
+            out_before = graph_out.clone()
+            assert_matches(out_before, reference(weights), "graph replay before refit")
 
-        # A full refit with different weights, without recapturing.
-        torch.manual_seed(1)
-        weights2 = quantize_util.create_weights(**quant_kwargs)
-        split_module.load_weights([weights2])
-        split_module.transform_weights()
-        split_module.cache_derived_state()
-        graph.replay()
-        torch.cuda.synchronize()
-        out_after = graph_out.clone()
-        # A stale graph would still match the old weights.
-        assert rms_rel(out_after, out_before) > 0.1, "replay after refit still sees the old weights"
-        assert_matches(out_after, reference(weights2), "graph replay after a full refit")
+            # A full refit with different weights, without recapturing.
+            torch.manual_seed(1)
+            weights2 = quantize_util.create_weights(**quant_kwargs)
+            split_module.load_weights([weights2])
+            split_module.transform_weights()
+            split_module.cache_derived_state()
+            graph.replay()
+            torch.cuda.synchronize()
+            out_after = graph_out.clone()
+            # A stale graph would still match the old weights.
+            assert rms_rel(out_after, out_before) > 0.1, (
+                "replay after refit still sees the old weights"
+            )
+            assert_matches(out_after, reference(weights2), "graph replay after a full refit")
 
-        # A partial refit (w1 of every expert, with its scales), finalized as
-        # the RLHF walk does, again without recapturing.
-        torch.manual_seed(2)
-        weights3 = quantize_util.create_weights(**quant_kwargs)
-        w1_only = {k: v for k, v in weights3.items() if ".w1." in k}
-        assert w1_only
-        split_module.load_weights([w1_only], allow_partial_loading=True)
-        for mod in split_module.modules():
-            if hasattr(mod, "process_weights_after_loading"):
-                mod.process_weights_after_loading()
-        split_module.transform_weights()
-        split_module.cache_derived_state()
-        graph.replay()
-        torch.cuda.synchronize()
-        merged = dict(weights2)
-        merged.update(w1_only)
-        assert_matches(graph_out, reference(merged), "graph replay after a w1-only refit")
+            # A partial refit (w1 of every expert, with its scales), finalized as
+            # the RLHF walk does, again without recapturing.
+            torch.manual_seed(2)
+            weights3 = quantize_util.create_weights(**quant_kwargs)
+            w1_only = {k: v for k, v in weights3.items() if ".w1." in k}
+            assert w1_only
+            split_module.load_weights([w1_only], allow_partial_loading=True)
+            for mod in split_module.modules():
+                if hasattr(mod, "process_weights_after_loading"):
+                    mod.process_weights_after_loading()
+            split_module.transform_weights()
+            split_module.cache_derived_state()
+            graph.replay()
+            torch.cuda.synchronize()
+            merged = dict(weights2)
+            merged.update(w1_only)
+            assert_matches(graph_out, reference(merged), "graph replay after a w1-only refit")
+        finally:
+            graph.reset()
 
 
 @pytest.mark.skipif(
@@ -6950,6 +6958,8 @@ def _run_mxfp8_fused_fc12_moe_case(
                 fused_op(output=forced_output, **common_kwargs)
                 compiled = list(runner_cls.kernel_cache)
             torch.cuda.synchronize()
+            # Reclaim dropped CuTe DSL modules before later CUDA graph captures.
+            gc.collect()
             label = f"forced sparse_gather={sparse_gather}"
             assert chosen == [sparse_gather], label
             # The compile key's ninth element is the gather variant.
@@ -6968,21 +6978,25 @@ def _run_mxfp8_fused_fc12_moe_case(
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         graph = torch.cuda.CUDAGraph()
-        with (
-            monkeypatch.context() as m,
-            torch.cuda.stream(stream),
-            torch.inference_mode(),
-        ):
-            m.setattr(runner_cls, "new_fc1_scratch", new_fc1_scratch)
-            fused_op(output=graph_output, zero_output=True, **raw_kwargs)
-            with torch.cuda.graph(graph, stream=stream):
-                for _ in range(2):
-                    fused_op(output=graph_output, zero_output=True, **raw_kwargs)
-        torch.cuda.current_stream().wait_stream(stream)
-        graph_output.fill_(float("nan"))
-        for _ in range(8):
-            graph.replay()
-        torch.cuda.synchronize()
+        try:
+            with (
+                monkeypatch.context() as m,
+                torch.cuda.stream(stream),
+                torch.inference_mode(),
+            ):
+                m.setattr(runner_cls, "new_fc1_scratch", new_fc1_scratch)
+                fused_op(output=graph_output, zero_output=True, **raw_kwargs)
+                with defer_capture_gc(), torch.cuda.graph(graph, stream=stream):
+                    assert not gc.isenabled()
+                    for _ in range(2):
+                        fused_op(output=graph_output, zero_output=True, **raw_kwargs)
+            torch.cuda.current_stream().wait_stream(stream)
+            graph_output.fill_(float("nan"))
+            for _ in range(8):
+                graph.replay()
+            torch.cuda.synchronize()
+        finally:
+            graph.reset()
         assert not torch.isnan(graph_output).any(), "graph replay left rows uncleared"
         check(graph_output, "graph replay, raw BF16 input")
         torch.testing.assert_close(graph_output.float(), output.float(), rtol=2e-2, atol=2e-2)

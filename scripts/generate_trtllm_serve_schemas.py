@@ -813,13 +813,45 @@ def _serve_schema() -> dict:
     return schema
 
 
+def _whole_any_case(*tokens: str) -> str:
+    """A pattern matching a whole string equal to one of `tokens` in any case."""
+    return "^(?:" + "|".join(_any_case(token) for token in tokens) + r")$(?![\s\S])"
+
+
+def _builtin_router() -> dict:
+    """The router is a built-in one, which owns no plugin arguments.
+
+    Its type, if set, is a built-in type in any case, around the whitespace extract_router_config() strips.
+    """
+    from tensorrt_llm.llmapi.disagg_utils import BUILTIN_ROUTER_TYPES
+
+    space = _stripped_whitespace()
+    names = "|".join(_any_case(name) for name in sorted(BUILTIN_ROUTER_TYPES))
+    return {
+        "properties": {
+            "type": {"type": "string", "pattern": rf"^{space}*(?:{names}){space}*$(?![\s\S])"}
+        }
+    }
+
+
+def _shortest_previous_turn() -> dict:
+    """The queue_order value shortest_previous_turn, which extract_disagg_cfg() matches in any case."""
+    from tensorrt_llm.serve.seat_pool import ORDER_SHORTEST_PREVIOUS_TURN
+
+    return {"type": "string", "pattern": _whole_any_case(ORDER_SHORTEST_PREVIOUS_TURN)}
+
+
 def _router_schema(router_type: dict) -> dict:
     """Validate pooled dispatch and conversation options in a disaggregated server's router.
 
-    Mirrors extract_disagg_cfg() (``max_queue_wait_s`` needs ``max_requests_per_server``), create_router()
-    (pooling needs the ``load_balancing`` type, matched case-insensitively), PooledLoadBalancingRouter (no
-    ``use_tokens``) and SeatPool (seats an integer >= 1, wait > 0). A null value is unset, as at runtime.
+    Mirrors extract_disagg_cfg() (max_queue_wait_s needs max_requests_per_server; for a built-in
+    router, queue_order is one of the SeatPool queue orders in any case, and shortest_previous_turn
+    needs max_requests_per_server and max_queue_wait_s), create_router() (pooling needs the load_balancing type, matched
+    case-insensitively), PooledLoadBalancingRouter (no use_tokens) and SeatPool (seats an integer >= 1,
+    wait > 0). A null value is unset, as at runtime.
     """
+    from tensorrt_llm.serve.seat_pool import QUEUE_ORDERS
+
     pooled_type = _any_case("load_balancing")
     conversation_type = _any_case("conversation")
     falsy = [False, None, 0, "", [], {}]
@@ -852,6 +884,13 @@ def _router_schema(router_type: dict) -> dict:
                 "description": "Pooled generation dispatch: seconds after which a waiting request goes "
                 "first (needs max_requests_per_server).",
             },
+            "queue_order": {
+                "description": "Pooled generation dispatch (built-in routers): the order waiting requests get a "
+                "seat in, in any case. 'priority' (the default): highest request priority first. "
+                "'shortest_previous_turn': shortest seat time of the conversation's previous request "
+                "first, a request without one at its arrival position (needs max_requests_per_server "
+                "and max_queue_wait_s).",
+            },
         },
         "additionalProperties": True,
         "allOf": [
@@ -867,6 +906,24 @@ def _router_schema(router_type: dict) -> dict:
             {
                 "if": _is_set_to("max_queue_wait_s", {"type": "number"}),
                 "then": _is_set_to("max_requests_per_server", {"type": "integer"}),
+            },
+            {
+                "if": _builtin_router(),
+                "then": {
+                    "properties": {
+                        "queue_order": {
+                            "type": ["string", "null"],
+                            "pattern": _whole_any_case(*QUEUE_ORDERS),
+                        }
+                    },
+                    "if": _is_set_to("queue_order", _shortest_previous_turn()),
+                    "then": {
+                        "allOf": [
+                            _is_set_to("max_requests_per_server", {"type": "integer"}),
+                            _is_set_to("max_queue_wait_s", {"type": "number"}),
+                        ]
+                    },
+                },
             },
             {
                 "if": _is_set_to("max_requests_per_server", {"type": "integer"}),
@@ -947,6 +1004,28 @@ def generate_disagg_schema() -> dict:
         {
             "if": _is_set_to("output_length_prediction", {"type": "object"}),
             "then": {"properties": {"schedule_style": {"not": {"const": "generation_first"}}}},
+        }
+    )
+    # Mirror extract_disagg_cfg(): the shortest-previous-turn seat order ignores the predicted priority.
+    schema["allOf"].append(
+        {
+            "if": _is_set_to("output_length_prediction", {"type": "object"}),
+            "then": {
+                "properties": {
+                    "generation_servers": {
+                        "properties": {
+                            "router": {
+                                "if": _builtin_router(),
+                                "then": {
+                                    "properties": {
+                                        "queue_order": {"not": _shortest_previous_turn()}
+                                    }
+                                },
+                            }
+                        }
+                    }
+                }
+            },
         }
     )
     _cross_field_rules(schema["$defs"])

@@ -54,6 +54,7 @@ from ..blackwell.dense_gemm_persistent import (
     PersistentDenseGemmKernel as SM100PersistentDenseGemmKernel,
 )
 from ..blackwell.dense_gemm_persistent import _compute_stages
+from ..blackwell.utils import wait_for_tmem_alloc
 
 """
 A high-performance persistent batched dense GEMM example for the NVIDIA Rubin SM107 architecture
@@ -633,7 +634,7 @@ class SM107PersistentDenseGemmKernel(SM100PersistentDenseGemmKernel):
             #
             # Retrieving tensor memory ptr and make accumulator tensor
             #
-            tmem.wait_for_alloc()
+            wait_for_tmem_alloc(tmem_alloc_barrier)
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             # (MMA, MMA_M, MMA_N, STAGE)
 
@@ -794,7 +795,7 @@ class SM107PersistentDenseGemmKernel(SM100PersistentDenseGemmKernel):
             #
             # Retrieving tensor memory ptr and make accumulator tensor
             #
-            tmem.wait_for_alloc()
+            wait_for_tmem_alloc(tmem_alloc_barrier)
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
 
             tCtAcc = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
@@ -831,6 +832,12 @@ class SM107PersistentDenseGemmKernel(SM100PersistentDenseGemmKernel):
                     b_scale=b_scale,
                 )
             else:
+                # A partial cluster can schedule CTAs beyond C even for CTA-aligned shapes.
+                cC_mnl = cute.local_tile(
+                    cute.make_identity_tensor(mC_mnl.shape),
+                    cute.slice_(self.mma_tiler, (None, None, 0)),
+                    (None, None, None),
+                )
                 gemm_sm100.epilogue(
                     self,
                     tidx,
@@ -842,6 +849,8 @@ class SM107PersistentDenseGemmKernel(SM100PersistentDenseGemmKernel):
                     tile_sched,
                     epilogue_op,
                     tmem_dealloc_barrier,
+                    tCcC_base=thr_mma.partition_C(cC_mnl),
+                    mC_mnl=mC_mnl,
                     a_scale=a_scale,
                     b_scale=b_scale,
                 )
@@ -1104,3 +1113,10 @@ class SM107PersistentDenseGemmKernel(SM100PersistentDenseGemmKernel):
             a_scale=a_scale_tensor,
             b_scale=b_scale_tensor,
         )
+
+
+SM107PersistentDenseGemmKernel.kernel.set_name_prefix(
+    SM107PersistentDenseGemmKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)

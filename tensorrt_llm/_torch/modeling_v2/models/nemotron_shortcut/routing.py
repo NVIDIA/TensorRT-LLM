@@ -410,10 +410,10 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             )
     media = bool(getattr(cfg, "media_config", None))
     if llm_args.prefill_cuda_graph_backend == PrefillCudaGraphBackend.BREAKABLE:
-        if media and not llm_args.disable_mm_encoder:
+        if media and not llm_args.disable_mm_encoder and mapping.pp_size > 1:
             raise NoTarget(
-                "Breakable prefill CUDA graphs do not support enabled multimodal encoders; "
-                "set disable_mm_encoder=True or prefill_cuda_graph_backend='disabled'."
+                "Breakable prefill CUDA graphs support multimodal encoders only with a single "
+                "pipeline stage; set disable_mm_encoder=True or prefill_cuda_graph_backend='disabled'."
             )
         if online_eplb:
             raise NoTarget(
@@ -497,6 +497,18 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             check_vision_config(cfg.get_media_config())
         except ValueError as error:
             raise NoTarget(str(error)) from error
+    mm_config = model_config.multimodal_config
+    if (
+        media
+        and not llm_args.disable_mm_encoder
+        and mm_config is not None
+        and mm_config.encoder_data_parallel_size is not None
+        and mm_config.encoder_data_parallel_size != mapping.tp_size
+    ):
+        raise NoTarget(
+            "Nemotron Shortcut's replicated vision tower requires "
+            "encoder_data_parallel_size == tensor_parallel_size."
+        )
     if online_eplb:
         if quant is None:
             raise NoTarget(
