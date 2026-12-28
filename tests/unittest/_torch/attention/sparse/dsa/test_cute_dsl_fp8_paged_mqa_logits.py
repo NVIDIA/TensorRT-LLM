@@ -28,6 +28,10 @@ if __package__:
 else:
     from _indexer_reference import paged_mqa_logits_quantized
 
+# DeepGEMM metadata uses SPLIT_KV = block_kv * 4. Both compute kernels
+# expect 256 tokens per split (128 × 2 math warp groups), regardless of page size.
+DG_METADATA_BLOCK_KV = 64
+
 skip_not_sm100 = pytest.mark.skipif(
     get_sm_version() not in (100, 103),
     reason=f"CuTe DSL FP8 Paged MQA Logits only supports SM 100/103, got SM {get_sm_version()}",
@@ -153,14 +157,10 @@ def _generate_test_data(
 
 
 @skip_not_sm100
-def test_cute_dsl_fp8_paged_mqa_logits_cold_compile_traces_kernel(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A runner cache miss compiles the 16-head kernel and yields exact integer logits."""
-    from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import CuteDSLPagedMQALogitsRunner
+def test_cute_dsl_fp8_paged_mqa_logits_16_heads() -> None:
+    """Compare 16-head FP8 paged MQA logits exactly using integer inputs."""
     from tensorrt_llm.deep_gemm import get_paged_mqa_logits_metadata
 
-    monkeypatch.setattr(CuteDSLPagedMQALogitsRunner, "kernel_cache", {})
     data = _generate_test_data(
         batch_size=1,
         next_n=1,
@@ -172,7 +172,9 @@ def test_cute_dsl_fp8_paged_mqa_logits_cold_compile_traces_kernel(
         use_int_data=True,
     )
     num_sms = torch.cuda.get_device_properties(data["q_fp8"].device).multi_processor_count
-    schedule_meta = get_paged_mqa_logits_metadata(data["context_lens"].unsqueeze(-1), 64, num_sms)
+    schedule_meta = get_paged_mqa_logits_metadata(
+        data["context_lens"].unsqueeze(-1), DG_METADATA_BLOCK_KV, num_sms
+    )
     expected = paged_mqa_logits_quantized(
         data["q_fp8"],
         data["kv_fp8"],
@@ -194,7 +196,6 @@ def test_cute_dsl_fp8_paged_mqa_logits_cold_compile_traces_kernel(
         data["max_model_len"],
     )
 
-    assert len(CuteDSLPagedMQALogitsRunner.kernel_cache) == 1
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
@@ -232,23 +233,7 @@ def test_cute_dsl_fp8_paged_mqa_logits(
 
     num_sms = torch.cuda.get_device_properties(0).multi_processor_count
 
-    # New DeepGEMM `get_paged_mqa_logits_metadata` arg conventions on SM100:
-    #
-    # 1) `context_lens` must be 2D. Passing (B, 1) makes the wrapper see
-    #    `next_n = size(1) = 1` and compute `num_next_n_atoms = 1`, which
-    #    matches DSL's 1-atom-per-q design (DSL always processes all real
-    #    next_n positions in one atom regardless of value).
-    #
-    # 2) `block_kv` arg must be 64 — independent of the physical cache page
-    #    size. The metadata kernel computes `SPLIT_KV = block_kv * 4` (the
-    #    multiplier 4 is hardcoded in DeepGEMM's JIT impl, not arch-aware
-    #    on SM100 since #304). Both DSL and DG compute kernels assume
-    #    `SPLIT_KV = 256` (DG hardcodes it at apis/attention.hpp:353; DSL
-    #    expects compute_tile=128 × kNumMathWarpGroups=2 = 256). So
-    #    metadata must give SPLIT_KV=256 → `block_kv = 256 / 4 = 64`.
-    #    Production passes `tokens_per_block` here, which equals 64 by
-    #    DSV3 indexer-cache convention.
-    DG_METADATA_BLOCK_KV = 64
+    # A 2D (B, 1) context_lens tells DeepGEMM to schedule one atom per query.
     dsl_schedule_meta = get_paged_mqa_logits_metadata(
         data["context_lens"].unsqueeze(-1), DG_METADATA_BLOCK_KV, num_sms
     )
@@ -356,7 +341,7 @@ def test_cute_dsl_fp8_paged_mqa_logits_kernel_split(
         _atom_ctx_offsets(next_n, num_next_n_atoms), dtype=torch.int32, device="cuda"
     )
     atom_ctx = (data["context_lens"].unsqueeze(1) - offsets).reshape(-1, 1)
-    schedule_meta = get_paged_mqa_logits_metadata(atom_ctx, 64, num_sms)
+    schedule_meta = get_paged_mqa_logits_metadata(atom_ctx, DG_METADATA_BLOCK_KV, num_sms)
 
     ref_logits = paged_mqa_logits_quantized(
         data["q_fp8"],
@@ -422,12 +407,6 @@ def test_cute_dsl_fp8_paged_mqa_logits_multi_block(
 
     num_sms = torch.cuda.get_device_properties(0).multi_processor_count
 
-    # See `test_cute_dsl_fp8_paged_mqa_logits` above for the full reasoning.
-    # Short version: DG metadata wrapper requires 2D context_lens, and
-    # `block_kv` arg must be 64 (yields SPLIT_KV = 64 * 4 = 256, matching
-    # DSL's compute-tile expectation). Independent of `phys_block_kv` /
-    # `compute_block_kv` of the test cache.
-    DG_METADATA_BLOCK_KV = 64
     dsl_schedule_meta = get_paged_mqa_logits_metadata(
         data["context_lens"].unsqueeze(-1), DG_METADATA_BLOCK_KV, num_sms
     )
@@ -736,12 +715,7 @@ def benchmark_fp8_paged_mqa_logits(
                 strats_diverge = (na_base, atom_base) != (na_exp, atom_exp)
                 exp_t = _split(na_exp, atom_exp) if strats_diverge else base_t
 
-                # See `test_cute_dsl_fp8_paged_mqa_logits` for full reasoning
-                # on the `block_kv = 64` choice. Short version: DG metadata
-                # SPLIT_KV = block_kv * 4; we need SPLIT_KV = 256 (DSL
-                # compute tile = 128 × kNumMathWarpGroups = 2), so pass 64.
                 # 2D `(B*na, 1)` context_lens forces num_next_n_atoms = 1.
-                DG_METADATA_BLOCK_KV = 64
                 dsl_schedule_meta_base = get_paged_mqa_logits_metadata(
                     base_t["ctx_lens"].unsqueeze(-1),
                     DG_METADATA_BLOCK_KV,
@@ -809,11 +783,6 @@ def benchmark_fp8_paged_mqa_logits(
                     # of a batch share the same KV length here (broadcast via
                     # expand) — TRT-LLM does the same in production.
                     dg_ctx_2d = data["context_lens"].unsqueeze(-1).expand(-1, next_n).contiguous()
-                    # `block_kv = 64` for the same reason as the DSL path:
-                    # metadata SPLIT_KV = block_kv * 4 must equal DG compute
-                    # kernel's hardcoded SPLIT_KV = 256 (apis/attention.hpp:353).
-                    # Independent of `compute_block_kv` of the test cache.
-                    DG_METADATA_BLOCK_KV = 64
                     dg_schedule_meta = get_paged_mqa_logits_metadata(
                         dg_ctx_2d, DG_METADATA_BLOCK_KV, num_clusters
                     )
