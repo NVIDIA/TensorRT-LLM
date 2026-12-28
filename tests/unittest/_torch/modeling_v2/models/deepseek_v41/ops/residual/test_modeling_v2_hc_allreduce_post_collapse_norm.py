@@ -10,6 +10,7 @@ with four ranks per GB300 node in one NVLink domain. Launch this file as a Pytho
 with 24 MPI ranks for RSAR or eight for DKG/ObAR.
 """
 
+import os
 import pickle
 import sys
 import traceback
@@ -22,7 +23,6 @@ from mpi4py import MPI
 import tensorrt_llm
 from tensorrt_llm._torch.distributed import AllReduce, AllReduceStrategy
 from tensorrt_llm._torch.distributed.ops import get_allreduce_workspace
-from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_allreduce_post_collapse_norm import (  # noqa: E501
     hc_allreduce_post_collapse_norm,
 )
@@ -282,10 +282,12 @@ def _check_pdl_edges(launch, count):
     assert err == driver.CUresult.CUDA_SUCCESS
     targets = {int(node) for node in dst}
     programmatic = int(driver.CUgraphDependencyType.CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC)
-    enabled = get_env_enable_pdl()
+    # Both native launches use common::getEnvEnablePDL() in envUtils.cpp.
+    # Only an exact "0" disables PDL there. Even "false" keeps the default on.
+    pdl = os.environ.get("TRTLLM_ENABLE_PDL")
     for node, edge in zip(src, data, strict=True):
-        expected = programmatic if enabled and int(node) not in targets else 0
-        assert int(edge.type) == expected, (edge.type, expected)
+        expected = programmatic if pdl != "0" and int(node) not in targets else 0
+        assert int(edge.type) == expected, (edge.type, expected, pdl)
 
 
 def _dkg_obar_interleaved():
