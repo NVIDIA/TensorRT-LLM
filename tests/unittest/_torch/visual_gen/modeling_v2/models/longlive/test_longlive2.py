@@ -355,6 +355,62 @@ def test_cache_concatenates_sink_and_latest_blocks_after_eviction() -> None:
     assert values[0, :, 0, 0].tolist() == [0, -2, -3, -4]
 
 
+def test_bf16_attention_matches_upstream_after_eviction() -> None:
+    generator = torch.Generator().manual_seed(21)
+    dtype = torch.bfloat16
+    model = (
+        LongLiveDenoiser(
+            dim=24, ffn_dim=32, heads=2, layers=2, text_dim=16, freq_dim=24, channels=2
+        )
+        .eval()
+        .to(dtype)
+    )
+    indices = [0, 7, 13, 22, 31, 44, 53, 63]
+    observed = []
+    with torch.inference_mode():
+        for _, parameter in sorted(model.named_parameters()):
+            parameter.copy_(torch.randn(parameter.shape, generator=generator) * 0.25)
+        prompt = torch.randn((1, 8, 16), generator=generator, dtype=dtype)
+        caches = model.new_cache(prompt)
+        for chunk in range(6):
+            latent = torch.randn((1, 2, 8, 2, 2), generator=generator, dtype=dtype)
+            rotary = model.rotary(latent, chunk * 8)
+            if chunk >= 4:
+                flow = model(latent, torch.tensor(999), rotary, caches)
+                assert flow is not None
+                observed.append(flow.flatten()[indices])
+            model(latent, torch.tensor(0), rotary, caches, commit=True)
+
+    # Samples from NVlabs/LongLive 9fe46db at timestep 999 in chunks five and six.
+    # The reference uses eight latent frames per block, a 32-frame window, and an 8-frame sink.
+    expected = torch.tensor(
+        [
+            [
+                0.1181640625,
+                1.7890625,
+                -0.06982421875,
+                0.470703125,
+                -0.125,
+                -0.2333984375,
+                -3.9375,
+                0.388671875,
+            ],
+            [
+                -1.5859375,
+                0.734375,
+                1.15625,
+                -0.1669921875,
+                0.640625,
+                -0.302734375,
+                -3.171875,
+                -0.11181640625,
+            ],
+        ],
+        dtype=dtype,
+    )
+    torch.testing.assert_close(torch.stack(observed), expected, atol=0.005, rtol=0.01)
+
+
 def test_scheduler_matches_upstream_bf16_samples():
     scheduler = LongLiveScheduler()
     sample = torch.tensor([[1.375, -0.625, 0.25, -1.125]], dtype=torch.bfloat16)
