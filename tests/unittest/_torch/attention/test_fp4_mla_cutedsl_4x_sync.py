@@ -88,14 +88,16 @@ def test_cluster_wait_and_early_probe(module: ast.Module) -> None:
     spin = _function(module, "_ds_spin_cluster")
     (loop,) = spin.body
     assert isinstance(loop, ast.While)
-    (retry,) = [c for c in _calls(loop.test) if _callee(c) == _TRY_WAIT]
-    (probe,) = [
-        c
-        for c in _calls(_function(module, "_ds_seen"))
-        if _callee(c) == "prims.mbarrier_wait_parity"
-    ]
+    assert isinstance(loop.test, ast.UnaryOp) and isinstance(loop.test.op, ast.Not)
+    retry = loop.test.operand
+    assert isinstance(retry, ast.Call) and _callee(retry) == _TRY_WAIT
+    (result,) = _function(module, "_ds_seen").body
+    assert isinstance(result, ast.Return)
+    probe = result.value
+    assert isinstance(probe, ast.Call) and _callee(probe) == "prims.mbarrier_wait_parity"
     assert _arg(probe, 2) == "prims.MBarrierWait.TEST"
     for call in (probe, retry):
+        assert (_arg(call, 0), _arg(call, 1)) == ("mbar", "phase")
         assert _keywords(call)["scope"] == "prims.MBarrierScope.CLUSTER"
         assert _keywords(call)["order"] == "prims.MemOrder.RELAXED"
     spin_stmt, fence = _function(module, "_ds_wait_cluster").body
@@ -145,23 +147,39 @@ def _barrier_base(expr: ast.expr) -> str:
     return ast.unparse(index)
 
 
+def _resolve_operand(fn: ast.FunctionDef, operand: ast.expr) -> ast.expr:
+    """Follow simple local assignments before the operand's use."""
+    assignments = sorted(
+        (s for s in ast.walk(fn) if isinstance(s, ast.Assign)), key=lambda s: s.lineno, reverse=True
+    )
+    for stmt in assignments:
+        if not isinstance(operand, ast.Name):
+            break
+        if stmt.lineno < operand.lineno and ast.unparse(stmt.targets[0]) == operand.id:
+            operand = stmt.value
+    return operand
+
+
 def test_remote_releases(module: ast.Module) -> None:
     """Check mapped arrivals and the relayed PTX for pair, P-source and landing credits."""
     relay = _function(module, "_ur_arrive_remote")
     (ptx,) = [c for c in _calls(relay) if _callee(c) == "cute_inline_ptx"]
     assert "mbarrier.arrive.release.cluster.shared::cluster.b64" in ast.literal_eval(ptx.args[0])
-    for name, target in [
-        ("_r93_replay_peer", "23"),
-        ("_ds_load_reg_score_half_and_release", "score_empty"),
-        ("_ds_load_reg_tail_score_half_and_release", "score_empty"),
-        ("_dealloc_tmem_cluster", "tmem_dealloc_mbar"),
+    score_rank = "cute.arch.block_idx_in_cluster() & ctm.Int32(2)"
+    for name, target, rank in [
+        ("_r93_replay_peer", "bars.subview(ctm.Int32(23) + bank)", "rank ^ ctm.Int32(2)"),
+        ("_ds_load_reg_score_half_and_release", "score_empty", score_rank),
+        ("_ds_load_reg_tail_score_half_and_release", "score_empty", score_rank),
+        ("_dealloc_tmem_cluster", "tmem_dealloc_mbar", "cta_rank ^ 1"),
     ]:
         fn = _function(module, name)
         (arrive,) = [c for c in _calls(fn) if _callee(c) == "prims.mbarrier_arrive"]
         assert _keywords(arrive)["scope"] == "prims.MemScope.CLUSTER"
         assert _keywords(arrive).get("relaxed", "False") == "False"
-        (mapped,) = [c for c in _calls(fn) if _callee(c) == "_mapa_shared_cluster"]
-        assert (_barrier_base(mapped.args[0]) or _arg(mapped, 0)) == target
+        mapped = _resolve_operand(fn, arrive.args[0])
+        assert isinstance(mapped, ast.Call) and _callee(mapped) == "_mapa_shared_cluster"
+        assert _arg(mapped, 0) == target
+        assert ast.unparse(_resolve_operand(fn, mapped.args[1])) == rank
     init = _function(module, "_ur_relay_init")
     slots = {
         ast.unparse(s.targets[0].slice): _barrier_base(s.value.args[0])
@@ -180,11 +198,8 @@ def test_remote_releases(module: ast.Module) -> None:
         ("_ds_pair_sync", "UR_RELAY_PAIR_BAR"),
     ]:
         fn = _function(module, name)
-        aliases = {
-            ast.unparse(s.targets[0]): s.value for s in ast.walk(fn) if isinstance(s, ast.Assign)
-        }
         arrivals = [c for c in _calls(fn) if _callee(c) == "_ur_arrive_remote"]
-        operands = [aliases.get(_arg(c, 0), c.args[0]) for c in arrivals]
+        operands = [_resolve_operand(fn, c.args[0]) for c in arrivals]
         assert any(isinstance(x, ast.Subscript) and ast.unparse(x.slice) == slot for x in operands)
 
 
