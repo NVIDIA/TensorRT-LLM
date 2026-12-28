@@ -86,8 +86,25 @@ def test_deepseek_streaming(model_name, backend, quant, tp_size):
             future = llm.generate_async(prompt,
                                         streaming=True,
                                         sampling_params=sampling_params)
-            output = await future.aresult()
-            return output.outputs[0].text
+            non_final_token_updates = 0
+            prev_num_tokens = 0
+            final_output = None
+            async for output in future:
+                num_tokens = len(output.outputs[0].token_ids)
+                assert num_tokens >= prev_num_tokens, (
+                    f"Streaming token count decreased: "
+                    f"{prev_num_tokens} -> {num_tokens}")
+                prev_num_tokens = num_tokens
+                if output.finished:
+                    final_output = output
+                elif num_tokens > 0:
+                    non_final_token_updates += 1
+            assert final_output is not None, (
+                "Streaming ended without a final output")
+            assert non_final_token_updates > 0, (
+                "Expected a non-final streaming update with generated tokens "
+                "before the final output")
+            return final_output.outputs[0].text
 
         async def test():
             tasks = [task(prompt) for prompt in prompts]
