@@ -26,6 +26,8 @@ from typing import (TYPE_CHECKING, Any, Callable, ClassVar, Dict, FrozenSet,
 import numpy as np
 import torch
 
+from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
+
 if TYPE_CHECKING:
     from tensorrt_llm.mapping import Mapping
 
@@ -4819,10 +4821,8 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             raise ValueError(
                 "variable-window bounds are supported only for context attention"
             )
-        assert isinstance(
-            metadata,
-            TrtllmAttentionMetadata,
-        )
+        assert isinstance(metadata,
+                          (TrtllmAttentionMetadata, TrtllmCoreMetadata))
         token_major_view = (metadata.token_major_gen_view()
                             if forward_args.attention_input_type
                             == AttentionInputType.generation_only else None)

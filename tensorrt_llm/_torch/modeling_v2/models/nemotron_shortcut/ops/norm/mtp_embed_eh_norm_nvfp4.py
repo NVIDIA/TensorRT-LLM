@@ -25,7 +25,7 @@ class MtpEmbedEhNormNvfp4(OpWrapper):
     Pass ``global_scale`` (the inverse input scale multiplier, matching ``fp4_quantize``).
     """
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(
             why="strided hidden rows with 128-row scale padding and H=1536 (H != H_PAD)",

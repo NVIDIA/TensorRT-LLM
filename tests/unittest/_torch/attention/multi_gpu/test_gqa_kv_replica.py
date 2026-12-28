@@ -20,6 +20,7 @@ import traceback
 import cloudpickle
 import pytest
 import torch
+from _torch.helpers import collective_checks
 from mpi4py import MPI
 
 import tensorrt_llm
@@ -164,7 +165,7 @@ def _kv_replica(tp):
     max_bytes, max_merge_rows = _kv_replica_exchange_sizes(128, 7, HQ, D)
     ex = TPGroupExchange.create(mapping, tp, max_bytes, max_merge_rows)
     assert ex is not None, "no peer memory for the exchange"
-    try:
+    with collective_checks(rank, barrier=MPI.COMM_WORLD.barrier, close=ex.close) as checks:
         # The segmented partials (kv_replica_decode) run the layer's native trtllm-gen generation, so they are
         # covered through an attention layer, not here.
         plans = set()
@@ -189,22 +190,28 @@ def _kv_replica(tp):
                     expected_fp8 = (outs["fused"].float() * (1.0 / out_scale)).to(
                         torch.float8_e4m3fn
                     )
-                    assert torch.equal(
-                        outs.pop("fused_fp8").view(torch.uint8), expected_fp8.view(torch.uint8)
-                    ), (lens, q_len, enable_pdl)
+                    checks.require(
+                        torch.equal(
+                            outs.pop("fused_fp8").view(torch.uint8), expected_fp8.view(torch.uint8)
+                        ),
+                        ("fused_fp8", lens, q_len, enable_pdl),
+                    )
                 if "fused_fresh" in outs:
-                    assert torch.equal(
-                        outs.pop("fused_fresh").view(torch.uint8), outs["fused"].view(torch.uint8)
-                    ), (lens, q_len, enable_pdl)
+                    checks.require(
+                        torch.equal(
+                            outs.pop("fused_fresh").view(torch.uint8),
+                            outs["fused"].view(torch.uint8),
+                        ),
+                        ("fused_fresh", lens, q_len, enable_pdl),
+                    )
                 for name, out in outs.items():
                     # FP8 P / partials: a few percent of the row max per element
                     err = (out.float() - ref.float()).abs().amax(dim=-1)
                     scale = ref.float().abs().amax(dim=-1).clamp_min(1e-3)
-                    assert (err / scale).amax().item() < 0.08, (name, lens, q_len, enable_pdl)
-        assert {"lane", "wide", "two"} <= plans, plans
-    finally:
-        MPI.COMM_WORLD.barrier()
-        ex.close()
+                    checks.require(
+                        (err / scale).amax().item() < 0.08, (name, lens, q_len, enable_pdl)
+                    )
+        checks.require({"lane", "wide", "two"} <= plans, plans)
 
 
 def _worker(tp):
@@ -213,6 +220,7 @@ def _worker(tp):
             _kv_replica(tp)
     except Exception:
         traceback.print_exc()
+        sys.stderr.flush()
         raise
     return True
 
