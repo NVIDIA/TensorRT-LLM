@@ -9399,9 +9399,17 @@ class PyExecutor:
     def _context_step_votes(self, ok: bool, *flags:
                             bool) -> list[tuple[bool, ...]]:
         """Keep ranks on the same recovery path before the next collective."""
-        votes = self._context_votes(ok, self._fatal_error is not None, *flags)
-        if len({(success, fatal) for success, fatal, *_ in votes}) != 1:
-            raise RuntimeError("Context ranks disagree on the step outcome")
+        fatal = self._fatal_error is not None
+        votes = self._context_votes(ok, fatal, *flags)
+        if any(row[0] != ok or (ok and row[1] != fatal) for row in votes):
+            raise RuntimeError(
+                f"Context ranks disagree on the step outcome: {votes}")
+        if not ok and not fatal and any(row[1] for row in votes):
+            # All ranks failed the step. A peer exhausted its local budget.
+            # Drain this rank without charging it for the failure twice.
+            message = "Fatal error on another context rank"
+            self._fatal_error = RuntimeError(message)
+            self._handle_errors(message, charge_budget=False)
         return votes
 
     def _configure_disagg_overlap_switches(self) -> None:

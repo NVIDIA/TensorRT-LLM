@@ -198,7 +198,9 @@ def test_context_order(monkeypatch, engine, enabled, v2, gen, wait, expected):
     assert [labels.get(c, c) for c in calls] == [*expected, "send", "respond"]
 
 
-@pytest.mark.parametrize("case", ["forward", "sample", "mixed", "mixed_fatal"])
+@pytest.mark.parametrize(
+    "case", ["forward", "sample", "mixed", "mixed_fatal", "success_mixed_fatal"]
+)
 def test_early_step_failure(monkeypatch: pytest.MonkeyPatch, engine: tuple, case: str) -> None:
     group = FakeDistGroup(world_size=2, tp_size=2)
     calls = [[], []]
@@ -210,20 +212,27 @@ def test_early_step_failure(monkeypatch: pytest.MonkeyPatch, engine: tuple, case
         ex = workers[rank]
         ex.dist = group.rank(rank)
         ex._early_host_work = True
-        if case == "sample" or (case == "mixed" and rank == 1):
+        ex._handle_errors = Mock()
+        succeeds = case == "success_mixed_fatal" or (case == "mixed" and rank == 1)
+        if case == "sample" or succeeds:
             ex._forward_step.return_value = {"logits": None}
-        if case == "mixed" and rank == 1:
+        if succeeds:
             ex._sample_async.return_value = SimpleNamespace(sampler_event=None)
-        if case == "mixed_fatal" and rank == 1:
+        if case in ("mixed_fatal", "success_mixed_fatal") and rank == 1:
             ex._fatal_error = RuntimeError("fatal")
-        if case in ("mixed", "mixed_fatal"):
+        if case in ("mixed", "success_mixed_fatal"):
             with pytest.raises(RuntimeError, match="step outcome"):
                 ex._executor_loop()
         else:
             ex._executor_loop()
             assert ex._event_loop_completed
+            assert (ex._fatal_error is not None) == (case == "mixed_fatal")
+        if case == "mixed_fatal" and rank == 0:
+            ex._handle_errors.assert_called_once_with(str(ex._fatal_error), charge_budget=False)
+        else:
+            ex._handle_errors.assert_not_called()
         ex._forward_step.assert_called_once()
-        assert ex._sample_async.called == (case == "sample" or (case == "mixed" and rank == 1))
+        assert ex._sample_async.called == (case == "sample" or succeeds)
         return not calls[rank]
 
     assert group.run(run) == [True, True]

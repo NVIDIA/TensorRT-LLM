@@ -261,7 +261,7 @@ def test_finish_order(monkeypatch, case):
     assert ex.previous_batch.scheduled_requests is batch
 
 
-@pytest.mark.parametrize("case", ["both", "mixed", "mixed_fatal"])
+@pytest.mark.parametrize("case", ["both", "mixed", "mixed_fatal", "success_mixed_fatal"])
 def test_finish_first_forward_failure(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     group = FakeDistGroup(world_size=2, tp_size=1, cp_size=2)
     calls = [[], []]
@@ -275,17 +275,25 @@ def test_finish_first_forward_failure(monkeypatch: pytest.MonkeyPatch, case: str
         ex.dist = group.rank(rank)
 
         def forward(*args: object) -> dict | None:
-            if case == "mixed_fatal" and rank == 1:
+            if case in ("mixed_fatal", "success_mixed_fatal") and rank == 1:
                 ex._fatal_error = RuntimeError("fatal")
-            return {"logits": None} if case == "mixed" and rank == 1 else None
+            if case == "success_mixed_fatal" or (case == "mixed" and rank == 1):
+                return {"logits": None}
+            return None
 
         ex._forward_step = Mock(side_effect=forward)
-        if case == "both":
+        ex._handle_errors = Mock()
+        if case in ("both", "mixed_fatal"):
             ex._executor_loop_overlap()
             assert ex._event_loop_completed
+            assert (ex._fatal_error is not None) == (case == "mixed_fatal")
         else:
             with pytest.raises(RuntimeError, match="step outcome"):
                 ex._executor_loop_overlap()
+        if case == "mixed_fatal" and rank == 0:
+            ex._handle_errors.assert_called_once_with(str(ex._fatal_error), charge_budget=False)
+        else:
+            ex._handle_errors.assert_not_called()
         ex._forward_step.assert_called_once()
         return "sample" not in calls[rank] and ex.previous_batch is None
 
