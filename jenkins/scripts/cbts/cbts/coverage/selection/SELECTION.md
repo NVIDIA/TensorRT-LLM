@@ -173,6 +173,41 @@ Later tests that reuse the cached class can lack rows for that helper.
 Every coverage decision sets `sanity_required=True`.
 Jenkins keeps all eligible PackageSanityCheck jobs, including jobs outside the static stage map.
 Other rules and coverage cannot narrow their shared `l0_sanity_check.yml` list.
+The analysis also declines if the binding is consumed by import-executed code. Otherwise its consumers
+are resolved exactly like changed function bodies. If a consumer is new or absent from the DB, Tier 2
+may walk direct, unshadowed local caller edges until every branch reaches a qualname with DB rows. An
+unresolved branch, cycle, or use of the function as a value falls back to the configured no-data policy
+(all touches in the same file by default, §5).
+This is why `_LINUX_EBADHANDLE = 521` can be bounded through `_is_lock_infra_error` and its recorded
+callers without treating all import-time execution as safe or assuming that `_` means private.
+
+### 4.1 Closures
+
+A named closure's body is recorded under its own qualname (`COLLECTION.md` §2.1), so both ways a
+changed line reaches it resolve to the closure itself, not its enclosing def:
+
+- **A direct line change inside the closure** resolves to that qualname through `qualnames_for_lines`
+  and uses `tests_touching_func(f, q)` when it has rows. Otherwise `_uncovered_impact`
+  tries a local-caller bound for eligible consumers and applies the configured no-data
+  policy if no bound is available.
+- **Binding-consumer resolution** — "does this def use a binding that just changed" — is a separate
+  mechanism, `_FunctionNames` in `python_change_analysis.py`. `_recorded_definition_groups` records a
+  nested def under its own qualname, so it gets its own fact there too; only a nested def's *signature*
+  (decorators, defaults, annotations), which genuinely runs in the outer scope at definition time, rolls
+  up into the outer def's own fact (`_include_signature_loads`) — its body, which only runs when the
+  nested def itself is later called, gets its own independent `_FunctionNames` fact instead, same as
+  any other qualname in `definition_groups`. A closure built by one test and invoked by a different one
+  (a cached decorator, a session-scoped fixture) is why this distinction matters: resolving to the outer
+  def would only find the constructing test, missing the one that actually depends on the binding.
+
+One case remains conservative by construction: **a lambda or genexpr body** attributes to its nearest
+enclosing *named* def, since `_collect_scopes` only discovers named `def`/`class` statements. A lambda or
+genexpr can appear anywhere an expression can, nested inside each other and themselves to arbitrary depth,
+so there is no static-analysis path to resolve a changed line to it directly; collection follows this by
+dropping their frames too (`COLLECTION.md` §5.1). The enclosing def's rows stand in instead, but only
+reflect when the enclosing def *itself* ran, not when the lambda inside it did, so the gap is the same
+shape as the cached-closure case above: a lambda created by one test and invoked by another gives the
+invoking test no rows on the enclosing def, and it can be missed.
 
 ## 5. Full impact resolution
 

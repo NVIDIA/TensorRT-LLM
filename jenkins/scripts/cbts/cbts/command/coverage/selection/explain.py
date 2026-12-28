@@ -23,6 +23,9 @@ justification is the forward touch lookup — the audit view that makes
 This command uses the standalone coverage selector. It does not run Tier 1 rules
 or apply Jenkins sanity policies. CI can therefore select a different set of tests.
 Files in collection scope without attributed rows contribute no local runtime cases.
+This command shows the impact classification before Tier-1 protection and GPU
+deduplication. The decision JSON lists the GPU duplicates removed from the
+generated test DB in `coverage_dedup.groups[].removed`.
 
 Example::
 

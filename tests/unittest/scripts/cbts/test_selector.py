@@ -1125,8 +1125,11 @@ def test_selector_declines_deleted_literal_with_external_reference() -> None:
     assert "VALUE" in result.reason
 
 
+@pytest.mark.parametrize("reference", ["VALUE", "helper"])
 @pytest.mark.parametrize("import_sanity", [False, True])
-def test_selector_selects_registered_external_test_reference(import_sanity: bool) -> None:
+def test_selector_selects_registered_external_test_reference(
+    reference: str, import_sanity: bool
+) -> None:
     path = "tensorrt_llm/example.py"
     source = "VALUE = 522\n"
     if reference == "helper":
@@ -1149,6 +1152,7 @@ def test_selector_selects_registered_external_test_reference(import_sanity: bool
     unrelated = "test_unittests.py::test_unittests_v2[unittest/pkg/test_unrelated.py]"
     assert result.ok
     assert not result.import_sanity_files
+    assert result.dependency_impacted == result.impacted
     assert result.impacted == {
         "B300-PyTorch": {
             "test_unittests.py::test_unittests_v2[unittest/pkg/test_consumer.py::test_one]",

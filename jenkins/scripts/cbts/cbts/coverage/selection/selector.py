@@ -22,6 +22,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from functools import cache
+from itertools import chain
 from pathlib import Path
 
 from cbts.blocks import _entry_matches_filter
@@ -80,6 +81,12 @@ class CoverageResult:
     import_sanity_files: set[str] = field(default_factory=set)
     shared_state_sanity: dict[str, str] = field(default_factory=dict)
     expanded_import_files: dict[str, str] = field(default_factory=dict)
+    # Direct runtime rows for changed production functions and binding consumers.
+    changed_function_tests: dict[tuple[str, str], set[str]] = field(default_factory=dict)
+    consumer_function_tests: dict[tuple[str, str], set[str]] = field(default_factory=dict)
+    declaration_function_tests: dict[tuple[str, str], set[str]] = field(default_factory=dict)
+    # Declaration-only hits and protected bounds, including overlaps with runtime hits.
+    dependency_impacted: dict[str, set[str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -327,6 +334,7 @@ class CoverageSelector:
             runtime = qualnames - imports
             # A class in the new image can replace a function with the same name.
             runtime.update(phases.runtime_qualnames & import_executed)
+            changed_runtime = set(runtime)
             if imports:
                 try:
                     tests, limitation = self._binding_impact(cf, dependencies)
@@ -334,6 +342,7 @@ class CoverageSelector:
                     why = f"import-executed change, no sound bound: {path}::{min(imports)} ({exc})"
                     return impacted, sorted(no_data), sorted(caller_bounded), no_diff, why
                 impacted.update(tests)
+                evidence.dependency_tests.update(tests)
                 if limitation:
                     if (
                         self._allow_shared_state_sanity
@@ -344,7 +353,9 @@ class CoverageSelector:
                         and not is_pytest_module(path, previous or "")
                     ):
                         # Ordinary test helpers can have import-time consumers without rows.
-                        impacted.update(self.db.tests_touching_file(cf))
+                        helper_hits = self.db.tests_touching_file(cf)
+                        impacted.update(helper_hits)
+                        evidence.dependency_tests.update(helper_hits)
                         self._helper_importers.update(
                             self._pytest_impact.helper_test_importers(path)
                         )
@@ -360,7 +371,20 @@ class CoverageSelector:
             if path in self._zero_touch_files:
                 continue
             for qualname in sorted(runtime):
-                tests, bounded, limitation = self._qualname_impact(
+                direct = self.db.tests_touching_func(cf, qualname)
+                if direct:
+                    impacted.update(direct)
+                    if not path.startswith("tensorrt_llm/"):
+                        evidence.dependency_tests.update(direct)
+                    elif qualname in import_executed:
+                        evidence.declarations[(cf, qualname)] = direct
+                    else:
+                        if qualname in dependencies.binding_consumers:
+                            evidence.consumer_functions[(cf, qualname)] = direct
+                        if qualname in changed_runtime:
+                            evidence.direct_functions[(cf, qualname)] = direct
+                    continue
+                tests, bounded, limitation = self._uncovered_impact(
                     cf,
                     qualname,
                     dependencies,
@@ -378,6 +402,7 @@ class CoverageSelector:
                     self._sanity_fallbacks.add(path)
                     tests = self._no_data_fallback(cf)
                 impacted |= tests
+                evidence.dependency_tests.update(tests)
                 if not self.db.tests_touching_func(cf, qualname):
                     no_data.add(f"{cf}::{qualname}")
                     if bounded:
@@ -404,6 +429,7 @@ class CoverageSelector:
                     why = reasons.get(path, f"no file or importer coverage: {path}")
                     return impacted, sorted(no_data), sorted(caller_bounded), no_diff, why
                 impacted.update(hits)
+                evidence.dependency_tests.update(hits)
                 if path in cache_files:
                     # Cache controls preserve the wrapper API. Keep importer hits and
                     # their tests without treating their helpers as changed bindings.
@@ -710,9 +736,10 @@ class CoverageSelector:
             if not path.endswith(".py"):
                 return CoverageResult(ok=False, reason=f"non-Python residual file: {path}")
 
+        evidence = _ImpactEvidence()
         try:
             impacted_tests, no_data_funcs, caller_bounded_funcs, no_diff_files, decline = (
-                self._impacted_tests(residual_files, diffs, selection_diffs)
+                self._impacted_tests(residual_files, diffs, selection_diffs, evidence=evidence)
             )
         except _UnboundedTestReference as exc:
             return CoverageResult(
@@ -724,13 +751,21 @@ class CoverageSelector:
             return CoverageResult(ok=False, reason=decline, no_diff_files=no_diff_files)
 
         for path in whole_files or ():
-            impacted_tests.update(self.db.tests_touching_file(path))
+            hits = self.db.tests_touching_file(path)
+            impacted_tests.update(hits)
+            evidence.dependency_tests.update(hits)
 
-        impacted: dict[str, set[str]] = {}
-        for test in impacted_tests:
-            stage, nodeid = split_stage(test)
-            if stage:
-                impacted.setdefault(stage_family(stage), set()).add(nodeid)
+        impacted = tests_by_family(impacted_tests)
+        dependency_impacted = tests_by_family(evidence.dependency_tests)
+        if evidence.declarations:
+            # A class body may be observed on a different shard from the method.
+            # Only declaration protection can be lifted by a runtime hit.
+            functions = evidence.direct_functions | evidence.consumer_functions
+            runtime = tests_by_family(chain.from_iterable(functions.values()))
+            declarations = tests_by_family(chain.from_iterable(evidence.declarations.values()))
+            for family, nodes in declarations.items():
+                if declaration_only := nodes - runtime.get(family, set()):
+                    dependency_impacted.setdefault(family, set()).update(declaration_only)
 
         untrusted = self.untrusted_families()
         skippable: dict[str, set[str]] = {}
@@ -745,6 +780,7 @@ class CoverageSelector:
                     entry = unwrap_unittest(nodeid) or nodeid
                     if any(_entry_matches_filter(entry, path) for path in anchors):
                         impacted.setdefault(family, set()).add(nodeid)
+                        dependency_impacted.setdefault(family, set()).add(nodeid)
             imp = impacted.get(family, set())
             keep_untrusted = {n for n in known_nodeids if f"{family}/{n}" in untrusted}
             n_untrusted += len(keep_untrusted - imp)
@@ -766,4 +802,8 @@ class CoverageSelector:
             import_sanity_files=set(self._sanity_fallbacks),
             expanded_import_files=dict(self._expanded_import_files),
             shared_state_sanity=dict(self._shared_state_sanity),
+            changed_function_tests=evidence.direct_functions,
+            consumer_function_tests=evidence.consumer_functions,
+            declaration_function_tests=evidence.declarations,
+            dependency_impacted=dependency_impacted,
         )

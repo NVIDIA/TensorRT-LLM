@@ -100,6 +100,9 @@ class _DB:
     def known_by_family(self) -> dict[str, set[str]]:
         return {"A10-PyTorch": {"test_x.py::test_caller", "test_x.py::test_unrelated"}}
 
+    def model_classes_by_family(self, *_args: object) -> dict:
+        return {}
+
     def untrusted_tests(self, *_args: object) -> set[str]:
         return set()
 
@@ -372,6 +375,30 @@ def test_cpu_and_gpu_list_edits_cannot_mask_unbounded_import(
         '"CPU-Generic-x86-2": ["cpu", "l0_cpu", 2, 2],\n'
         '"A10-PyTorch-1": ["a10", "l0_a10", 1, 1],\n'
     )
+    stage_config = tmp_path / "jenkins/scripts/test_stage_configs.json"
+    stage_config.parent.mkdir()
+    stage_config.write_text(
+        json.dumps(
+            {
+                "configs": [
+                    {
+                        "name": "CPU-Generic-x86",
+                        "arch": "x86",
+                        "platform": "cpu",
+                        "testDB": "l0_cpu",
+                        "splits": 2,
+                    },
+                    {
+                        "name": "A10-PyTorch",
+                        "arch": "x86",
+                        "platform": "a10",
+                        "testDB": "l0_a10",
+                        "splits": 1,
+                    },
+                ]
+            }
+        )
+    )
     payload = tmp_path / "input.json"
     payload.write_text(json.dumps({"changed_files": list(diffs), "diffs": diffs}))
     assert _run(_Args(str(payload), False, str(tmp_path), None, None, None, None, "file")) == 0
@@ -477,6 +504,9 @@ def test_bounded_import_command_keeps_package_sanity(
     test_db.mkdir(parents=True)
     (tmp_path / "jenkins").mkdir()
     (tmp_path / "jenkins/L0_Test.groovy").write_text("")
+    stage_config = tmp_path / "jenkins/scripts/test_stage_configs.json"
+    stage_config.parent.mkdir()
+    stage_config.write_text("{}")
     payload = tmp_path / "input.json"
     payload.write_text(
         json.dumps({"changed_files": [path], "diffs": {path: _diff(before, source.read_text())}})
@@ -492,7 +522,7 @@ def test_bounded_import_command_keeps_package_sanity(
             return {**super().known_by_family(), "CPU-Generic-x86": {"test_cpu.py::test_unrelated"}}
 
     monkeypatch.setattr(command.YAMLIndex, "load", lambda _: index)
-    monkeypatch.setattr(command, "parse_stages_from_groovy", lambda *a, **k: stages)
+    monkeypatch.setattr(command, "parse_stages", lambda *a, **k: stages)
     monkeypatch.setattr(command, "build_rules", lambda *a: [])
     monkeypatch.setattr(command, "open_db", lambda _: CPUDB())
     assert _run(_Args(str(payload), False, str(tmp_path), None, None, "fake.db", None, "file")) == 0

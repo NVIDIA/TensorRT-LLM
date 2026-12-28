@@ -63,19 +63,7 @@ class CoverageTierResult:
     reason: str = ""
     must_run_reasons: dict[str, int] = field(default_factory=dict)
     detail: dict[str, object] = field(default_factory=dict)
-
-
-def _rule_kept_entries(block, prefix_to_waives: dict[str, set[str]]) -> set[str]:
-    """Entries a rule's block_filters would keep."""
-    kept: set[str] = set()
-    for t in block.tests:
-        matched: set[str] = set()
-        for prefix, waives in prefix_to_waives.items():
-            if _entry_in_filter_subtree(t, prefix):
-                matched |= waives
-        if matched and any(_entry_applies_to_waive(t, w) for w in matched):
-            kept.add(t)
-    return kept
+    coverage_dedup: dict[str, object] = field(default_factory=dict)
 
 
 _R_SAFE = "safe"
@@ -140,8 +128,8 @@ def _build_narrowing(
         if (
             block.yaml_stem == "l0_sanity_check"
             or not served
-            or any("_Nodes" in name for name in served)
-            or any(f not in instrumented for f in served_families)
+            or any(map(is_never_pruned, served))
+            or any(f not in cov.skippable for f in served_families)
         ):
             continue
         key = (block.yaml_stem, block.block_index)
@@ -300,6 +288,41 @@ def apply_coverage_tier(
     removed, tier2_entries, must_run_reasons = _build_narrowing(
         cov, stages, yaml_index, pairs, known, untrusted
     )
+    dedup = {}
+    dedup_summary = {}
+    n_deduplicated = 0
+    # Future native tiers must contribute their own evidence before participating.
+    if all(path.endswith(".py") for path in residual):
+        # Mixed hits must match the same declaration evidence, even when their
+        # runtime hit comes from another file. Declaration-only hits stay protected.
+        projection = (
+            cov.changed_function_tests
+            | cov.consumer_function_tests
+            | cov.declaration_function_tests
+        )
+        duplicates, dedup = deduplicate_gpu_entries(
+            projection,
+            stages,
+            yaml_index,
+            tier2_entries,
+            untrusted,
+            models=model_identities(db) if projection and tier2_entries else {},
+        )
+        for key, entries in duplicates.items():
+            removed.setdefault(key, set()).update(entries)
+        n_deduplicated = dedup["removed_cases"]
+        dedup["applied"] = True
+        # Only scalar fields may travel in the Jenkins testFilter parameter.
+        dedup_summary = {
+            "keep_ratio": dedup["keep_ratio"],
+            "applied": True,
+            "removed_cases": n_deduplicated,
+            "unknown_model_entries": dedup["unknown_model_entries"],
+            "group_count": len(dedup["groups"]),
+        }
+    dropped = _empty_stages(stages, yaml_index, removed)
+    if tier2_entries:
+        must_run_reasons[_R_IMPACTED] = sum(map(len, tier2_entries.values())) - n_deduplicated
     n_impacted = sum(len(v) for v in cov.impacted.values())
     n_removed = sum(len(v) for v in removed.values())
     narrowed = bool(removed or dropped)
@@ -322,6 +345,7 @@ def apply_coverage_tier(
         dropped=dropped,
         reason=reason,
         must_run_reasons=dict(must_run_reasons),
+        coverage_dedup=dedup,
         detail={
             "source": "coverage",
             **(

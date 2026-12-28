@@ -165,6 +165,7 @@ class SelectionResult:
     coverage_decline_category: str = ""
     # Residual files the forge API returned no patch for; they fall back to file level.
     coverage_no_diff_files: int = 0
+    coverage_dedup: dict[str, object] = field(default_factory=dict)
 
     def to_json(self) -> str:
         data = {
