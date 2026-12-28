@@ -30,7 +30,10 @@ def _between(source: str, start: str, end: str) -> str:
 
 def test_name_based_skip_needs_the_recorded_layout_to_match():
     skip = _between(L0_TEST, "def reuseByName = key in", 'stage("Skip - Reused")')
-    assert "stageLayoutAllowsReuse(key, stageLayoutCounts, recordedStageLayouts)" in skip
+    assert (
+        "if (reuseByName && !stageLayoutAllowsReuse(key, stageLayoutCounts, recordedStageLayouts))"
+        in skip
+    )
     assert "reuseByName = false" in skip
 
 
@@ -40,7 +43,10 @@ def test_layout_check_refuses_unreadable_or_missing_records():
     assert "if (current == null) {\n        return true" in body
     # An unreadable or absent record, or any earlier run with another count, refuses the skip.
     assert "recordedCounts == null ? null" in body
-    assert "recorded != null && !recorded.isEmpty() && recorded.every" in body
+    assert (
+        "return recorded != null && !recorded.isEmpty() && "
+        "recorded.every { (it as int) == (current as int) }"
+    ) in body
 
 
 def test_earlier_layouts_are_read_before_this_run_records_its_own():
