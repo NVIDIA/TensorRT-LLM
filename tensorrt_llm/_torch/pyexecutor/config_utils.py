@@ -15,6 +15,7 @@ from tensorrt_llm._torch.configs.nemotron_shortcut import (
 from tensorrt_llm._utils import normalize_disagg_role, str_dtype_to_torch
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.llmapi.llm_args import (CacheTransceiverConfig,
+                                          DSparkDecodingConfig,
                                           SparseAttentionConfig,
                                           is_speculators_dspark_config,
                                           translate_speculators_dspark_config)
@@ -51,14 +52,30 @@ def validate_moe_replica_layout(llm_args: "TorchLlmArgs") -> None:
             or llm_args.enable_attention_dp
             or llm_args.orchestrator_type is not None
             or llm_args.moe_expert_parallel_size != 1
+            or llm_args.moe_cluster_parallel_size not in (-1, 1)
             or llm_args.moe_tensor_parallel_size not in (-1, 8)):
         raise ValueError(
-            "moe_replica_size=3 requires MPI, TP8, MoE EP1, PP1, CP1 and attention TP"
+            "moe_replica_size=3 requires MPI, TP8, MoE EP1, one MoE cluster, PP1, CP1 and attention TP"
         )
     if llm_args.modeling_v2 not in ("off", "require") or (
             llm_args.modeling_v2 == "off" and not llm_args.disable_mm_encoder):
         raise ValueError("moe_replica_size=3 requires modeling_v2='require' or "
                          "modeling_v2='off' with disable_mm_encoder=True")
+    if (llm_args.modeling_v2 == "off" and llm_args.gpus_per_node is not None
+            and llm_args.gpus_per_node >= llm_args.parallel_config.world_size):
+        raise ValueError(
+            "moe_replica_size=3 with modeling_v2='off' requires multiple nodes for MNNVL"
+        )
+    spec = llm_args.speculative_config
+    if not isinstance(spec, DSparkDecodingConfig) or spec.max_draft_len != 5:
+        raise ValueError(
+            "moe_replica_size=3 requires DSpark with five draft tokens")
+    if not spec.draft_is_embedded_in_target:
+        raise ValueError("moe_replica_size=3 requires an embedded DSpark draft")
+    # Replica-local readiness can select different verification widths before RSAR.
+    if spec.enable_confidence_scheduling:
+        raise ValueError(
+            "moe_replica_size=3 requires enable_confidence_scheduling=False")
 
 
 def configured_disagg_role(llm_args: "TorchLlmArgs | None") -> str | None:

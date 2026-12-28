@@ -173,6 +173,8 @@ def get_llm(runtime_config: RuntimeConfig, kwargs: dict):
         llm_cls = PyTorchLLM
 
     llm = llm_cls(**kwargs)
+    # The YAML overrides can change the rank count after CLI parsing.
+    runtime_config.mapping["world_size"] = llm.args.parallel_config.world_size
     return llm
 
 

@@ -695,6 +695,9 @@ def extract_ctx_gen_cfgs(type: Literal['ctx', 'gen'],
         hostnames = [None] * num_instances
         ports = [None] * num_instances
 
+    if kwargs.get("moe_replica_size", 1) != 1:
+        raise ValueError("Disaggregated serving requires moe_replica_size=1")
+
     # Compute the number of ranks per instance
     instance_num_ranks = kwargs.get('tensor_parallel_size', 1) * kwargs.get(
         'pipeline_parallel_size', 1) * kwargs.get('context_parallel_size', 1)

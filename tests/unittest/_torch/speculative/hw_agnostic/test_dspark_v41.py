@@ -43,6 +43,91 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 
 
 @pytest.mark.cpu_only
+def test_replica_nonfinite_flags_include_other_tp_groups(monkeypatch):
+    from tensorrt_llm._torch.distributed import ops
+    from tensorrt_llm._torch.speculative.interface import _flag_nonfinite_rows
+    from tensorrt_llm.mapping import Mapping
+
+    mapping = Mapping(world_size=24, tp_size=8, rank=19, moe_replica_size=3)
+
+    def gather_tp(flags, mapping, dim):
+        assert dim == 0
+        votes = flags.repeat(mapping.tp_size, 1)
+        votes[0, 1] = True
+        return votes.flatten()
+
+    def gather_replicas(flags, sizes, ranks):
+        assert ranks == [3, 11, 19] and sizes is None
+        assert flags.flatten().tolist() == [True, True, False, False]
+        votes = flags.repeat(3, 1)
+        votes[2] = True
+        return votes
+
+    monkeypatch.setattr(ops, "allgather", gather_tp)
+    monkeypatch.setattr(torch.ops.trtllm, "allgather", gather_replicas)
+    rows = torch.tensor([[torch.nan], [0.0], [1.0], [2.0]])
+    assert _flag_nonfinite_rows(rows, mapping).tolist() == [True, True, True, False]
+
+
+@pytest.mark.cpu_only
+def test_replica_forward_synchronizes_before_advancing(monkeypatch):
+    from tensorrt_llm.mapping import Mapping
+
+    worker = DSv4DSparkWorker.__new__(DSv4DSparkWorker)
+    worker.mapping = Mapping(world_size=24, tp_size=8, rank=19, moe_replica_size=3)
+    worker.spec_config = SimpleNamespace(max_draft_len=5)
+    worker._output_verify_lens = None
+    worker._lazy_init = Mock()
+    worker._execute_guided_decoder_if_present = Mock()
+    worker._all_rank_draft_tokens = Mock(return_value=None)
+    worker._can_reuse_draft_tokens = Mock(return_value=True)
+    worker._join_prep_fork = Mock()
+    worker._rollback_guided_decoder_after_verify = Mock()
+    worker.write_context_onehot_draft_probs = Mock()
+    attn = SimpleNamespace(num_contexts=0, num_seqs=1)
+    meta = SimpleNamespace(
+        runtime_draft_len=5,
+        verify_lens=None,
+        enable_penalty=False,
+        batch_indices_cuda=torch.arange(1),
+        get_hidden_states=lambda n: torch.zeros(n, 1),
+    )
+    tokens = torch.arange(6, dtype=torch.int32).view(1, 6)
+    length = torch.ones(1, dtype=torch.int32)
+    proposals = tokens[:, 1:] + 10
+    worker._fused_accept = Mock(return_value=(tokens, length, sentinel.local_state))
+    worker._draft_gen_block_batched = Mock(return_value=proposals)
+    worker._prepare_next_new_tokens = lambda ids, draft, *args: torch.cat((ids[:, 1:2], draft), 1)
+
+    def gather(values, sizes, ranks):
+        return [torch.cat((x + 1, x, x)) for x in values]
+
+    monkeypatch.setattr(torch.ops.trtllm, "allgather_list", gather)
+    ids = torch.arange(6)
+    out = worker._forward_impl(ids, ids, None, torch.zeros(6, 20), attn, meta, None)
+    assert worker._fused_accept.call_args.kwargs["prepare"] is None
+    call_args = worker._draft_gen_block_batched.call_args
+    assert call_args.kwargs["prepared"] is None and not call_args.kwargs["next_tokens"]
+    assert torch.equal(call_args.args[3], tokens + 1)
+    assert torch.equal(call_args.args[4], length + 1)
+    assert torch.equal(out["next_new_tokens"][:, 1:], proposals + 1)
+
+    meta.runtime_draft_len = 0
+    worker.skip_drafting = Mock(
+        return_value=dict(
+            new_tokens=tokens[:, :1],
+            new_tokens_lens=length,
+            next_draft_tokens=tokens[:, :0],
+            next_new_tokens=tokens[:, :1],
+        )
+    )
+    worker._follow_target_step = Mock()
+    out = worker._forward_impl(ids[:1], ids[:1], None, torch.zeros(1, 20), attn, meta, None)
+    assert torch.equal(out["next_new_tokens"], tokens[:, :1] + 1)
+    assert torch.equal(worker._follow_target_step.call_args.args[3], out["next_new_tokens"])
+
+
+@pytest.mark.cpu_only
 def test_replica_decisions_use_the_same_draft_and_accepted_length(monkeypatch):
     from tensorrt_llm.mapping import Mapping
 

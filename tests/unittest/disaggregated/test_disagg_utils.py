@@ -294,6 +294,14 @@ def test_extract_disagg_cfg_rejects_non_string_internal_request_auth_key():
         extract_disagg_cfg(internal_request_auth_key=123)
 
 
+@pytest.mark.parametrize("role", ["ctx", "gen"])
+def test_replicas_rejected_before_disagg_split(role):
+    with pytest.raises(ValueError, match="moe_replica_size=1"):
+        extract_ctx_gen_cfgs(type=role,
+                             tensor_parallel_size=8,
+                             moe_replica_size=3)
+
+
 def test_extract_ctx_gen_cfgs():
     configs = extract_ctx_gen_cfgs(
         type="ctx",

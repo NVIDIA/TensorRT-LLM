@@ -2462,7 +2462,13 @@ def _flag_nonfinite_rows(rows: torch.Tensor,
     from ..distributed.ops import allgather
     gathered = allgather(flags, mapping, dim=0)
     assert isinstance(gathered, torch.Tensor)
-    return gathered.view(mapping.tp_size, -1).any(dim=0)
+    flags = gathered.view(mapping.tp_size, -1).any(dim=0)
+    if getattr(mapping, "moe_replica_size", 1) > 1:
+        # Every TP group now has one vote. Share failures before any sampler removes a request.
+        votes = torch.ops.trtllm.allgather(flags.view(-1, 1), None,
+                                           mapping.moe_replica_group)
+        flags = votes.view(mapping.moe_replica_size, -1).any(dim=0)
+    return flags
 
 
 def _publish_nonfinite_request_flags(

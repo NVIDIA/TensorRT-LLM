@@ -5,7 +5,9 @@
 rank order, one bf16 rounding), eager and replayed from a CUDA graph, for a bf16 partial and for an unfinalized
 MoE partial (exact inputs, so any finalize summation order gives the same bits).
 
-Needs `world` visible GPUs of one tray; run under the repo's `mpi_pool_executor` fixture.
+The certified cells use four GPUs via `mpi_pool_executor`. Run the fabric checks separately
+with four ranks per GB300 node in one NVLink domain. Launch this file as a Python script
+with 24 MPI ranks for RSAR or eight for DKG/ObAR.
 """
 
 import pickle
@@ -209,6 +211,27 @@ def test_replica_boundary_graph():
     check_quantized(quantized(shard))
     op = hc_allreduce_post_collapse_norm
     op.is_valid(shard, *args, regular)
+    # Independent reference collectives use host tensors and run outside capture.
+    tp = world.Split(mapping.moe_replica_rank, mapping.tp_rank)
+    peers = world.Split(mapping.tp_rank, mapping.moe_replica_rank)
+    try:
+
+        def reference_sum(t):
+            return torch.stack(tp.allgather(t.float().cpu())).sum(0).to(t)
+
+        def reference_gather(t):
+            return torch.cat(peers.allgather(t.cpu())).to(t)
+
+        regular.reference_sum = reference_sum
+        regular.reference_gather = reference_gather
+        full_ref = op.reference(full, *args, regular)
+        shard_ref = op.reference(shard, *args, regular)
+        assert shard.replica_workspace is replica
+        for actual, expected in zip(shard_ref, full_ref):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    finally:
+        peers.Free()
+        tp.Free()
     expected = op(full, *args, regular)
     actual = op(shard, *args, regular)
     for x, y in zip(actual, expected):
@@ -275,3 +298,17 @@ def test_dkg_obar_interleaved():
         latent.normal_(generator=gen)
         graph.replay()
         check(*outputs)
+
+
+if __name__ == "__main__":
+    world = MPI.COMM_WORLD
+    if world.size not in (8, 24) or torch.cuda.get_device_capability() != (10, 3):
+        raise RuntimeError("Run with 8 or 24 GB300 MPI ranks")
+    if world.size == 24:
+        test_replica_boundary_graph()
+    else:
+        test_dkg_obar_interleaved()
+    torch.cuda.synchronize()
+    world.Barrier()
+    if world.rank == 0:
+        print(f"PASSED {world.size}")

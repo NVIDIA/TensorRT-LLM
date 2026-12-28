@@ -204,8 +204,10 @@ The product of `moe_tensor_parallel_size` and `moe_expert_parallel_size` must eq
 The SM103 NVFP4 text target can use three MPI groups of eight GPUs in one NVLink domain.
 All groups process the same requests. Each group stores a full set of expert shards.
 Set `moe_replica_size` to a positive integer. The default of 1 keeps one group.
-The PyTorch backend currently supports three groups for this model with five DSpark draft tokens.
-It rejects other replica counts before starting workers.
+The PyTorch backend rejects replica counts other than 1 and 3 before starting workers.
+Three groups require an embedded DSpark draft with five draft tokens and confidence scheduling disabled.
+Use one MoE cluster. Disaggregated serving supports only one group.
+The built-in V1 model requires multiple nodes for the MNNVL workspace.
 Launch 24 ranks and add these settings to your DSpark configuration.
 
 ```yaml

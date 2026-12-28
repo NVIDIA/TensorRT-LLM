@@ -23,7 +23,12 @@ cloudpickle.register_pickle_by_value(sys.modules[__name__])
 MPI.pickle.__init__(cloudpickle.dumps, cloudpickle.loads, pickle.HIGHEST_PROTOCOL)
 
 ADMISSION_ERROR = "KV cache admission made no progress within the scheduler limit"
-COLLECTIVES = {"tp": "tp_allgather", "cp": "tp_cp_allgather", "pp": "allgather"}
+COLLECTIVES = {
+    "tp": "tp_allgather",
+    "cp": "tp_cp_allgather",
+    "pp": "allgather",
+    "replica": "allgather",
+}
 
 
 def _executor(dist, active_requests=(), *, attention_dp=False):
@@ -55,6 +60,9 @@ def _two_rank_executors(parallelism, on_gather=None):
         dist = SimpleNamespace(
             **{f"{p}_size": 2 if p == parallelism else 1 for p in "tp cp pp".split()}
         )
+        if parallelism == "replica":
+            dist.tp_size = 8
+            dist.moe_replica_size = 3
         setattr(dist, COLLECTIVES[parallelism], lambda vote, rank=rank: gather(rank, vote))
         executors.append(_executor(dist))
     return executors
@@ -66,7 +74,7 @@ def _on_both_ranks(fn, args_by_rank):
         return [pool.submit(fn, *args) for args in args_by_rank]
 
 
-@pytest.mark.parametrize("parallelism", ["tp", "cp", "pp"])
+@pytest.mark.parametrize("parallelism", ["tp", "cp", "pp", "replica"])
 def test_asymmetric_admission_failure_uses_request_error_path(parallelism):
     failed = [
         SimpleNamespace(py_request_id=7, is_last_context_chunk=True),

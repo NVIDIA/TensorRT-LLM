@@ -1418,7 +1418,29 @@ def test_moe_replica_mapping(mode):
     assert mapping.tp_group == list(range(16, 24))
     from tensorrt_llm._torch.pyexecutor.config_utils import \
         validate_moe_replica_layout
+    with pytest.raises(ValueError, match="DSpark"):
+        validate_moe_replica_layout(args)
+    spec = llm_args_mod.DSparkDecodingConfig(max_draft_len=5)
+    args.speculative_config = spec
+    with pytest.raises(ValueError, match="embedded"):
+        validate_moe_replica_layout(args)
+    spec.__dict__["draft_is_embedded_in_target"] = True
     validate_moe_replica_layout(args)
+    for field, value, message in (
+        ("max_draft_len", 4, "five draft"),
+        ("enable_confidence_scheduling", True, "confidence"),
+    ):
+        with patch.object(spec, field, value), pytest.raises(ValueError,
+                                                             match=message):
+            validate_moe_replica_layout(args)
+    with patch.object(args, "moe_cluster_parallel_size",
+                      2), pytest.raises(ValueError, match="one MoE cluster"):
+        validate_moe_replica_layout(args)
+    if mode == "off":
+        with patch.object(args, "gpus_per_node",
+                          24), pytest.raises(ValueError,
+                                             match="multiple nodes"):
+            validate_moe_replica_layout(args)
     for change in (dict(modeling_v2="auto"), dict(enable_attention_dp=True),
                    dict(tensor_parallel_size=4),
                    dict(moe_expert_parallel_size=2)):

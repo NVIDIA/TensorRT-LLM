@@ -735,6 +735,36 @@ def test_fp8_lowm_index_query_matches_packed_rope_projection(m):
 
 
 @pytest.mark.skipif(
+    not torch.cuda.is_available() or get_sm_version() != 103, reason="requires SM103"
+)
+@torch.inference_mode()
+def test_replica_shared_expert_projection(monkeypatch):
+    from tensorrt_llm._torch.models.modeling_deepseekv4 import full_tp_shared_expert_forward
+
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    calls = []
+    gate_up = torch.ops.trtllm.low_m_gate_up_sm103
+
+    def record(x, *args):
+        calls.append(x.shape[0])
+        return gate_up(x, *args)
+
+    def weight(n, k):
+        w = torch.randn(n, k, device="cuda").to(torch.float8_e4m3fn)
+        s = torch.randint(115, 128, (n, k // 32), device="cuda", dtype=torch.uint8)
+        return w, s
+
+    monkeypatch.setattr(torch.ops.trtllm, "low_m_gate_up_sm103", record)
+    weights = (*weight(768, 5120), *weight(5120, 384))
+    for rows in (2, 6, 3):
+        x = torch.randn(rows, 5120, device="cuda", dtype=torch.bfloat16)
+        expected = full_tp_shared_expert_forward(x, weights, 7.0)
+        actual = full_tp_shared_expert_forward(x, weights, 7.0, replica_low_m=True)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert calls == [2, 6]
+
+
+@pytest.mark.skipif(
     not torch.cuda.is_available() or not (is_blackwell_datacenter() or get_sm_version() == 107),
     reason="the fused shared expert requires SM100, SM103 or SM107",
 )

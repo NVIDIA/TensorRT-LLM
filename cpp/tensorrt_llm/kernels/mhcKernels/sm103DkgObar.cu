@@ -180,16 +180,21 @@ __device__ __forceinline__ uint4 ldgV4Nc(void const* ptr)
 __device__ __forceinline__ uint4 ldgV4Coh(void const* ptr)
 {
     uint4 r;
-    asm("ld.global.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(ptr));
+    asm volatile("ld.global.v4.b32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                 : "l"(ptr)
+                 : "memory");
     return r;
 }
 
 __device__ __forceinline__ U32x8 ldgV8Coh(void const* ptr)
 {
     U32x8 r;
-    asm("ld.global.v8.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+    asm volatile(
+        "ld.global.v8.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
         : "=r"(r.w[0]), "=r"(r.w[1]), "=r"(r.w[2]), "=r"(r.w[3]), "=r"(r.w[4]), "=r"(r.w[5]), "=r"(r.w[6]), "=r"(r.w[7])
-        : "l"(ptr));
+        : "l"(ptr)
+        : "memory");
     return r;
 }
 
@@ -203,7 +208,10 @@ __device__ __forceinline__ float ldgF32Nc(float const* ptr)
 __device__ __forceinline__ float4 ldgF4Coh(float const* ptr)
 {
     float4 r;
-    asm("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];" : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w) : "l"(ptr));
+    asm volatile("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w)
+                 : "l"(ptr)
+                 : "memory");
     return r;
 }
 

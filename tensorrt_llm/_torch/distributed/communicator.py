@@ -284,6 +284,10 @@ class Distributed(ABC):
         return self.mapping.world_size
 
     @property
+    def moe_replica_size(self):
+        return self.mapping.moe_replica_size
+
+    @property
     def has_tp(self):
         return self.mapping.has_tp()
 

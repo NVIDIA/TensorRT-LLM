@@ -18,6 +18,7 @@ import ast
 import importlib
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -41,6 +42,8 @@ pytestmark = pytest.mark.cpu_only
 
 _DUMMY_MODEL = "/tmp/dummy_model"
 _DSPARK = DSparkDecodingConfig(max_draft_len=5)
+_EMBEDDED_DSPARK = DSparkDecodingConfig(max_draft_len=5)
+_EMBEDDED_DSPARK.__dict__["draft_is_embedded_in_target"] = True
 _DEP2_TARGET = (
     "models.deepseek_v41.flash_nvfp4__sm_103__dep2.modeling."
     "ModelingV2DeepseekV41FlashNvfp4Sm103Dep2"
@@ -264,6 +267,7 @@ CASES = [
     _case("tep8", "tep8", spec=None),
     _case("tp8-three-replicas", "tep8", target=_DEFAULT_TARGET, modes=("require",),
           args=dict(tensor_parallel_size=8, moe_expert_parallel_size=1, moe_replica_size=3),
+          fields=dict(speculative_config=_EMBEDDED_DSPARK), spec=_EMBEDDED_DSPARK,
           mapping=dict(world_size=24, moe_replica_size=3, moe_ep_size=1, moe_tp_size=8, gpus_per_node=4)),
     _case("replicas-without-dspark", "tep8", "MoE replicas require DSpark", spec=None,
           mapping=dict(world_size=24, moe_replica_size=3, moe_ep_size=1, moe_tp_size=8, gpus_per_node=4)),
@@ -515,6 +519,59 @@ def _model_config(case) -> ModelConfig:
     )
     fields.update(case["model"])
     return ModelConfig(**fields)
+
+
+def test_replica_layer_passes_partial_to_next_boundary(monkeypatch):
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__default.attention_tp import (
+        core,
+    )
+
+    hidden = torch.arange(12).view(6, 2)
+    residual = torch.zeros(6, 4, 2)
+    workspace = SimpleNamespace(rows=slice(2, 4))
+    partial = SimpleNamespace(replica_workspace=None)
+    packed = torch.arange(24).view(6, 4)
+    scales = torch.arange(12)
+
+    def ffn(rows, counts, unfinalized, xq):
+        assert unfinalized and torch.equal(rows, hidden[2:4])
+        assert torch.equal(xq[0], packed[2:4]) and torch.equal(xq[1], scales[4:8])
+        return partial
+
+    class Attention:
+        o_a_w = wo_b = wo_b_s = None
+
+        def __call__(self, *args, defer_ob):
+            assert defer_ob
+
+    layer = SimpleNamespace(
+        attn=Attention(),
+        mapping=SimpleNamespace(moe_replica_size=3),
+        engram=None,
+        lamport=object(),
+        _split=lambda n: True,
+        _split_boundary=lambda *args: (residual, hidden),
+        _coefficients=lambda *args, **kwargs: (None, None, None, None),
+        moe=SimpleNamespace(boundary_quantizes=lambda n: True, g1=1),
+        _ffn=ffn,
+        _reduce_unfinalized=object(),
+        ffn_norm=None,
+        norm_eps=1e-6,
+    )
+    monkeypatch.setattr(core, "can_fuse_o_b", lambda *args: True)
+    monkeypatch.setattr(core, "hc_dkg_obar", lambda *args: (residual, hidden, (packed, scales)))
+    stream = SimpleNamespace(wait_event=lambda event: None)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
+    result = core._Layer.forward(
+        layer,
+        core._HcState(residual, torch.ones(6, 4)),
+        None,
+        SimpleNamespace(all_rank_num_tokens=None),
+        None,
+        replica_workspace=workspace,
+    )
+    assert result.x_prev is partial and partial.replica_workspace is workspace
+    assert result.residual.shape[0] == 6
 
 
 @pytest.mark.parametrize("case", CASES)

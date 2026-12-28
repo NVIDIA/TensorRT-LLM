@@ -4656,6 +4656,25 @@ def test_private_engram_table_refit_preserves_storage_and_lookups(monkeypatch):
 
 
 @pytest.mark.cpu_only
+def test_partial_attention_preserves_deferred_ob(monkeypatch):
+    attn = v41.DeepseekV41Attention.__new__(v41.DeepseekV41Attention)
+    torch.nn.Module.__init__(attn)
+    attn.o_b_proj = SimpleNamespace(reduce_output=True)
+    request = v41.Csa2ObMhc(1e-6, True, False, defer_lowm=True)
+    monkeypatch.setattr(v41, "is_in_breakable_cuda_graph", lambda: False)
+
+    def project(self, *args, streamk_mhc, **kwargs):
+        assert not self.o_b_proj.reduce_output
+        assert streamk_mhc is request
+        return request
+
+    monkeypatch.setattr(v41.CSA2Attention, "forward", project)
+    params = SimpleNamespace(enable_allreduce=False)
+    result = attn._forward(torch.arange(6), None, None, params, None, None, None, None, request)
+    assert result is request and attn.o_b_proj.reduce_output
+
+
+@pytest.mark.cpu_only
 def test_decoder_forwards_streamk_mhc_to_csa2(monkeypatch):
     from tensorrt_llm._torch.modules.mhc.mhc_lowm import Csa2ObPartials
 
