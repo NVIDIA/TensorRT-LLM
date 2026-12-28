@@ -776,6 +776,37 @@ def test_cutedsl_ineligible_reason_is_reported(make, expect) -> None:
 
 
 @_CPU_ONLY
+@pytest.mark.parametrize(
+    ("q_device", "expect"),
+    [(0, None), (1, "no Sol-Attn kernel for SM89")],
+    ids=["q-on-sm120", "q-on-sm89"],
+)
+def test_cutedsl_ineligible_reason_checks_the_device_of_q(monkeypatch, q_device, expect) -> None:
+    """The arch gate reads q's GPU, as the kernel interface does, not the current one.
+
+    On a node with mixed GPU types, gating on the current device would admit q
+    on a GPU without a kernel, and the interface would then raise instead of
+    the wrapper falling back to dense.
+    """
+
+    capabilities = {0: (12, 0), 1: (8, 9)}
+
+    def _capability(device):
+        return capabilities[torch.device(device).index]
+
+    wrapper = _kernel_wrapper()
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", _capability)
+    q = _fake_cuda_q((1, 4, 2, 128))
+    q.device = torch.device("cuda", q_device)
+    reason = wrapper.sol_attn_ineligible_reason(q)
+    if expect is None:
+        assert reason is None
+    else:
+        assert reason is not None and expect in reason
+
+
+@_CPU_ONLY
 def test_cutedsl_strict_raises_on_ineligible_input(monkeypatch) -> None:
     """TRTLLM_SOL_ATTN_STRICT=1 turns an unservable input into an error."""
 
@@ -837,10 +868,11 @@ def test_cutedsl_blackwell_archs_are_supported() -> None:
         "cute_sm100": interface._compile_sm100,
         "cute_sm120": interface._compile_sm120,
     }
-    # The catalog op (also MiniMax-H3 V2's runtime gate) may only claim
-    # architectures the kernel map serves.
+    # The catalog op (also MiniMax-H3 V2's runtime gate) claims exactly the
+    # architectures the kernel map serves: none without a kernel, and none
+    # dropped, so the V2 path never falls back where the kernel runs.
     served = {f"sm_{major}{minor}" for major, minor in interface._CUTE_BACKENDS}
-    assert {arch.value for arch in SolAttention.ARCHS} <= served
+    assert {arch.value for arch in SolAttention.ARCHS} == served
 
 
 @_CPU_ONLY

@@ -66,7 +66,6 @@ from typing import Callable, Optional
 
 import torch
 
-from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
 
 from .sol_attn.interface import _CUTE_BACKENDS
@@ -122,7 +121,10 @@ def sol_attn_ineligible_reason(q) -> Optional[str]:
         return f"head_dim must be {HEAD_DIM}, got {q.shape[-1]}"
     if q.dtype != torch.bfloat16:
         return f"dtype must be bfloat16, got {q.dtype}"
-    sm = get_sm_version()
+    # The arch of the GPU holding q, which is what the kernel interface checks;
+    # the current device can differ on a node with mixed GPU types.
+    major, minor = torch.cuda.get_device_capability(q.device)
+    sm = major * 10 + minor
     if sm not in SUPPORTED_ARCHS:
         return f"no Sol-Attn kernel for SM{sm}; supported: " + ", ".join(
             f"SM{v}" for v in sorted(SUPPORTED_ARCHS)
