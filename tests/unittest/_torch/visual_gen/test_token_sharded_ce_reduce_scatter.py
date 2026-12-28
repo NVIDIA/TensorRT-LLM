@@ -654,7 +654,7 @@ def test_rs_prepare_caps_workspace_at_large_token_counts(monkeypatch):
         return bool(reserved) and reserved[-1].region_nbytes >= layout.region_nbytes
 
     state = SimpleNamespace(
-        probe_once=lambda **kwargs: True,
+        probe=lambda: True,
         group_name="cpu-cap-test",
         world_size=4,
         consumer_ns={5120},

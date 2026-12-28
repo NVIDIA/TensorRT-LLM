@@ -779,7 +779,10 @@ def test_oversized_shape_keeps_captured_pool_and_uses_nccl(monkeypatch, protocol
     workspace._captured = True  # simulate a graph retaining the warmed-up addresses
     for capturing in (False, True):
         with patch.object(ws, "_is_capturing", return_value=capturing):
-            state.prepare(SimpleNamespace(local_rows=16))
+            if protocol == "gather":
+                state.prepare(SimpleNamespace(local_rows=16))
+            else:
+                tp._rs_begin(SimpleNamespace(local_rows=16))
         mode = (
             tp.effective_gather_mode if protocol == "gather" else tp.effective_reduce_scatter_mode
         )

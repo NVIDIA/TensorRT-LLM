@@ -650,6 +650,11 @@ class CeReduceScatterState(CeState):
 
     # --- begin() ----------------------------------------------------------------------------
 
+    def probe(self) -> bool:
+        """Check backend availability without reserving a payload for a shape."""
+        what = f"Token-sharded TP ({self.group_name}): copy-engine reduce-scatter"
+        return self.probe_once(min_channels=SLOTS + 1, what=what)
+
     def prepare(self, plan: "TokenShardPlan") -> None:
         """Probe once, start the forward's slot sequence and size the pool for ``plan``.
 
@@ -661,8 +666,7 @@ class CeReduceScatterState(CeState):
         is reset; a probe or an allocation under capture raises, as does a closed state.
         A shape exceeding a captured allocation selects NCCL without growing that allocation.
         """
-        what = f"Token-sharded TP ({self.group_name}): copy-engine reduce-scatter"
-        self.effective = self.probe_once(min_channels=SLOTS + 1, what=what)
+        self.effective = self.probe()
         if not self.effective:
             return
         self.reason = ""
@@ -676,6 +680,10 @@ class CeReduceScatterState(CeState):
         if self.transport._captured and self.pool is not None and self.pool.reserved:
             self.effective = False
             self.reason = "shape exceeds captured CE reduce-scatter capacity"
+            logger.info_once(
+                f"Token-sharded TP ({self.group_name}): {self.reason}; using NCCL.",
+                key=("token_sharded_ce_reduce_scatter_capacity", self.group_name),
+            )
             return
         if _is_capturing():
             raise RuntimeError(

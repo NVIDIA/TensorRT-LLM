@@ -55,9 +55,10 @@ GEMM runs per destination rank, each destination's block is pushed with copy eng
 region of the TP group's symmetric-memory pool while the next block is multiplied, and the
 destination reduces the ``tp`` landed partials in fp32 in source-rank order
 (``token_sharded_ce_reduce_scatter``, the fused op
-``trtllm::token_sharded_fp8_ce_gemm_reduce_scatter``). It is probed once, rank-agreed, at the
-first :meth:`TokenShardedTP.begin` and uses a separate pool from the gather. Where unavailable
-or below the row threshold, ``"auto"`` uses NCCL and ``"copy_engine"`` raises. The bias stays
+``trtllm::token_sharded_fp8_ce_gemm_reduce_scatter``). Reduce-scatter uses a separate pool.
+In ``"auto"``, the first eligible shape probes the backend, and small shards use NCCL.
+Explicit ``"copy_engine"`` requires the backend at startup and permits small shards.
+Both modes use NCCL for shapes that exceed a captured pool's capacity. The bias stays
 rank 0's, added to source 0's partial in bf16 before the fp32 chain. This accumulation
 comparison assumes identical bf16 partials. The CE row path pins
 :func:`quantize_fp8_block`, while stock DeepGEMM may use a different quantizer that produces
@@ -129,12 +130,7 @@ FP8_BLOCK_SIZE = 128
 _CE_ROW_ALIGN = 64
 
 MIN_CE_REDUCE_SCATTER_ROWS = 8192
-"""Minimum rows per destination GEMM for biased FP8 row projections.
-
-Smaller shards and bias-free projections use the whole-M GEMM and NCCL reduce-scatter.
-This internal cutoff is rank-independent and shape-only, so dispatch stays identical on
-every rank and under capture.
-"""
+"""Minimum rows per destination GEMM for copy-engine reduce-scatter in auto mode."""
 
 GatherMode = Literal["nccl", "auto", "copy_engine"]
 """The column-projection input gathers a :class:`TokenShardedTP` can run."""
@@ -585,8 +581,8 @@ class TokenShardedTP:
             :data:`DEFAULT_GATHER_MODE`. Copy engines serve eligible FP8 block-scale
             projections. Only ``"auto"`` falls back when the backend is unavailable.
         reduce_scatter_mode: ``"nccl"``, ``"auto"``, or ``"copy_engine"``. None selects
-            :data:`DEFAULT_REDUCE_SCATTER_MODE`. Only ``"auto"`` falls back when the backend
-            is unavailable or the shard is below the row threshold.
+            :data:`DEFAULT_REDUCE_SCATTER_MODE`. Only ``"auto"`` applies the row threshold
+            and falls back when the backend is unavailable.
         control_group: Borrowed Gloo group created before unequal subgroup memberships.
             Its owner must keep it alive until all CE workspaces close.
     """
@@ -1294,13 +1290,13 @@ class TokenShardedTP:
         ``down_proj`` input (the ``B * S`` real rows), the row adapter its padded input
         (:meth:`pad_row_input`: ``B * S_pad`` rows, contiguous when the plan pads). Anything
         else (NVFP4 and bf16 row consumers, pre-quantized inputs, bias-free projections, or
-        fewer than :data:`MIN_CE_REDUCE_SCATTER_ROWS` rows per destination) takes the
+        in auto mode fewer than :data:`MIN_CE_REDUCE_SCATTER_ROWS` rows per destination) takes the
         module's GEMM and :meth:`reduce_scatter` as in the NCCL mode. Decided per call: the quant method is
         final only after loading, the range once the weight is in the DeepGEMM layout.
         """
         if self.effective_reduce_scatter_mode != "copy_engine" or lora_params:
             return False
-        if self.plan.local_rows < MIN_CE_REDUCE_SCATTER_ROWS:
+        if self.reduce_scatter_mode == "auto" and self.plan.local_rows < MIN_CE_REDUCE_SCATTER_ROWS:
             return False
         if not _ce_reduce_scatter_consumer_ok(consumer):
             return False
@@ -1366,28 +1362,31 @@ class TokenShardedTP:
             self._rs_state = state
         return self._rs_state
 
+    def prepare_required_reduce_scatter(self) -> None:
+        """Check an explicitly requested backend before the first forward."""
+        if self.reduce_scatter_mode == "copy_engine":
+            self._require_rs_backend(self._ensure_rs_state())
+
+    def _require_rs_backend(self, state: "CeReduceScatterState") -> None:
+        if not state.probe():
+            raise RuntimeError(
+                f"tp_reduce_scatter_mode='copy_engine' cannot run: {state.reason}. "
+                "Use tp_reduce_scatter_mode='auto' to allow NCCL fallback."
+            )
+
     def _rs_begin(self, plan: TokenShardPlan) -> None:
         # As _ce_begin, over the reduce-scatter's own state and pool: eager, every rank, same
         # order; the state probes once (rank-agreed; on failure it warns once and stays off,
         # so the NCCL reduce-scatter is kept), starts the forward's slot sequence and sizes
         # its pool for the plan.
-        if plan.local_rows < MIN_CE_REDUCE_SCATTER_ROWS:
-            if self.reduce_scatter_mode == "copy_engine":
-                raise RuntimeError(
-                    f"tp_reduce_scatter_mode='copy_engine' requires at least "
-                    f"{MIN_CE_REDUCE_SCATTER_ROWS} rows per TP rank, got {plan.local_rows}. "
-                    "Use tp_reduce_scatter_mode='auto' to allow NCCL fallback."
-                )
+        if self.reduce_scatter_mode == "auto" and plan.local_rows < MIN_CE_REDUCE_SCATTER_ROWS:
             return
         state = self._ensure_rs_state()
         state.prepare(plan)
         if state.effective:
             self._validate_rs_consumers()
         elif self.reduce_scatter_mode == "copy_engine":
-            raise RuntimeError(
-                f"tp_reduce_scatter_mode='copy_engine' cannot run: {state.reason}. "
-                "Use tp_reduce_scatter_mode='auto' to allow NCCL fallback."
-            )
+            self._require_rs_backend(state)
 
     def _validate_rs_consumers(self) -> None:
         # Once, after the weights are loaded: every row consumer the fused op will run must
@@ -1470,6 +1469,10 @@ class TokenShardedSequenceSharder(SequenceSharder):
     def close(self) -> None:
         """Release the TP helper's copy-engine states (:meth:`TokenShardedTP.close`)."""
         self._tp.close()
+
+    def prepare_required_reduce_scatter(self) -> None:
+        """Check the explicitly requested backend after weights load."""
+        self._tp.prepare_required_reduce_scatter()
 
     def graph_capture(self, *_args: object, **_kwargs: object) -> AbstractContextManager[None]:
         """Guard capture when the input shard plan is unknown."""

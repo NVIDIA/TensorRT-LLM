@@ -87,9 +87,7 @@ def test_ce_reduce_scatter_small_m_fallback(tokens, bias, expected, monkeypatch)
     consumer = _fp8_row_linear(bias=bias)
     x = torch.zeros(tokens, 256, dtype=torch.bfloat16)
     for rank in range(4):
-        ts = simulated_helper(
-            TokenShardPlan.build(1, tokens, 4, rank), reduce_scatter_mode="copy_engine"
-        )
+        ts = simulated_helper(TokenShardPlan.build(1, tokens, 4, rank), reduce_scatter_mode="auto")
         ts._rs_state = SimpleNamespace(effective=True, reason="")
         assert ts.uses_ce_reduce_scatter(consumer, x) is expected
 
@@ -830,13 +828,39 @@ def test_explicit_copy_engine_rejects_unavailable_transport(monkeypatch, protoco
         helper.begin(2, 8)
 
 
-def test_explicit_copy_engine_reduce_scatter_rejects_small_shards(monkeypatch):
-    monkeypatch.setattr(token_sharded_tp, "MIN_CE_REDUCE_SCATTER_ROWS", 8192)
-    plan = TokenShardPlan.build(2, 8, 2, 0)
-    helper = simulated_helper(plan, reduce_scatter_mode="copy_engine")
+@pytest.mark.parametrize("probe_ok", [True, False])
+def test_wan_explicit_reduce_scatter_probes_before_first_forward(
+    monkeypatch: pytest.MonkeyPatch, probe_ok: bool
+) -> None:
+    from tensorrt_llm._torch.visual_gen.models.wan.transformer_wan import WanTransformer3DModel
 
-    with pytest.raises(RuntimeError, match="requires at least 8192 rows"):
-        helper.begin(2, 8)
+    monkeypatch.setattr(token_sharded_tp, "MIN_CE_REDUCE_SCATTER_ROWS", 8192)
+    monkeypatch.setattr(token_sharded_tp, "is_sm_100f", lambda: True)
+    mod, _, _ = _fake_rs_module(monkeypatch, probe_ok=probe_ok)
+    helper = _fake_group_tp(monkeypatch, reduce_scatter_mode="copy_engine")
+    monkeypatch.setattr(helper, "_check_rank_agreement", lambda batch, seq: None)
+    model = WanTransformer3DModel.__new__(WanTransformer3DModel)
+    nn.Module.__init__(model)
+    model.condition_embedder = nn.Identity()
+    model.blocks = nn.ModuleList()
+    model.model_config = SimpleNamespace(torch_dtype=torch.bfloat16, extra_attrs={})
+    model.sharder = TokenShardedSequenceSharder(helper)
+    consumer = _fp8_row_linear()
+    helper.note_row_consumer(consumer)
+
+    if not probe_ok:
+        with pytest.raises(RuntimeError, match="tp_reduce_scatter_mode.*no symmetric memory"):
+            model.post_load_weights()
+    else:
+        model.post_load_weights()
+    state = mod.registry[helper.group_name]
+    assert state.calls == [("probe",)]
+    if probe_ok:
+        plan = helper.begin(1, 16)
+        assert plan.local_rows < 8192
+        assert state.calls[-1] == ("prepare", 1, 16)
+        assert helper.uses_ce_reduce_scatter(consumer, torch.zeros(16, 256, dtype=torch.bfloat16))
+    helper.close()
 
 
 def test_copy_engine_lifecycle_effective(monkeypatch):
@@ -949,6 +973,11 @@ class _FakeRsState:
         self.ks.add(k_local)
         if out_features is not None:
             self.ns.add(out_features)
+
+    def probe(self) -> bool:
+        self.calls.append(("probe",))
+        self.reason = "" if self.probe_ok else "fake: no symmetric memory on this group"
+        return self.probe_ok
 
     def prepare(self, plan):  # starts the forward's slot sequence itself (no begin_forward)
         self.calls.append(("prepare", plan.batch_size, plan.seq_len))

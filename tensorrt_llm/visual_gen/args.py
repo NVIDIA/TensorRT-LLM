@@ -848,8 +848,10 @@ class ParallelConfig(StrictBaseModel):
         status="prototype",
         description=(
             "Token-sharded TP output reduction backend for eligible FP8 block-scale projections. "
-            "'nccl' uses NCCL, 'auto' tries copy engines with NCCL fallback, and 'copy_engine' "
-            "raises if the backend is unavailable or the shard is below the row threshold. "
+            "'nccl' uses NCCL. 'auto' uses NCCL when copy engines are unavailable "
+            "or a shard has fewer than 8192 rows per TP rank. "
+            "'copy_engine' requires copy-engine support at startup and permits smaller shards. "
+            "Both copy-engine modes use NCCL for shapes that exceed a captured pool. "
             "Non-default values require tp_layout='token_sharded'."
         ),
     )
