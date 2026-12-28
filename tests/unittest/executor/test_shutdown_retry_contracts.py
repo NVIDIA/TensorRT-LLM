@@ -4,6 +4,7 @@
 
 import ast
 import gc
+import queue
 import sys
 import threading
 import types
@@ -1071,6 +1072,7 @@ def test_rpc_server_notifies_worker_after_failed_setup_engine_response():
             "RPCStreamingError": RuntimeError,
             "logger": SimpleNamespace(error=lambda *_a, **_kw: None),
             "logger_debug": lambda *_a, **_kw: None,
+            "logger_debug_enabled": lambda: False,
         },
     )
     events: list[object] = []
@@ -1499,11 +1501,28 @@ def test_ray_shutdown_without_per_layer_eplb_tears_down_best_effort():
 
 class _BaseWorker:
     base_outcomes: list[BaseException | None]
+    submit_hook: Any = None
+
+    def submit(self, request):
+        if self.submit_hook is not None:
+            return self.submit_hook(request)
+        return request
 
     def shutdown(self):
         outcome = self.base_outcomes.pop(0)
         if isinstance(outcome, BaseException):
             raise outcome
+
+
+class _RequestError(RuntimeError):
+    pass
+
+
+class _ErrorResponse:
+    def __init__(self, client_id, error_msg, request_id):
+        self.client_id = client_id
+        self.error_msg = error_msg
+        self.request_id = request_id
 
 
 class _Comm:
@@ -1523,7 +1542,14 @@ def _rpc_worker(comm):
     cls = _extract_class(
         _ROOT / "tensorrt_llm/executor/rpc_worker.py",
         "RpcWorker",
-        {"shutdown", "commit_shutdown", "_complete_shutdown_commit"},
+        {
+            "submit",
+            "_reject_closed_submit",
+            "_release_rejected_request_handles",
+            "shutdown",
+            "commit_shutdown",
+            "_complete_shutdown_commit",
+        },
         {
             "Base": _BaseWorker,
             "mpi_rank": lambda: 0,
@@ -1531,7 +1557,11 @@ def _rpc_worker(comm):
             "logger_debug": lambda *args, **kwargs: None,
             "_RPC_SHUTDOWN_RETRY": "retry",
             "_RPC_SHUTDOWN_COMMIT": "commit",
+            "Condition": threading.Condition,
             "Lock": threading.Lock,
+            "GenerationRequest": object,
+            "RequestError": _RequestError,
+            "ErrorResponse": _ErrorResponse,
         },
         bases=("Base",),
     )
@@ -1542,6 +1572,10 @@ def _rpc_worker(comm):
     worker._rpc_shutdown_ready = False
     worker._rpc_shutdown_committed = False
     worker._rpc_shutdown_lock = threading.Lock()
+    worker._rpc_admission_cond = threading.Condition(threading.Lock())
+    worker._rpc_admission_closed = False
+    worker._rpc_inflight_submits = 0
+    worker._results_lock = threading.RLock()
     worker.shutdown_event = threading.Event()
     return worker
 
@@ -1630,6 +1664,192 @@ def test_rpc_worker_collective_shutdown_aborts_pending_requests_before_base_shut
         "base_shutdown",
     ]
     assert worker._rpc_shutdown_ready is True
+
+
+def test_rpc_worker_shutdown_closes_admission_and_waits_for_inflight_submits():
+    events: list[object] = []
+    inflight_entered = threading.Event()
+    release_inflight = threading.Event()
+    shutdown_done = threading.Event()
+    errors: list[BaseException] = []
+
+    comm = _Comm([[None, None]])
+    worker = _rpc_worker(comm)
+    worker.engine = object()
+    worker._results = {}
+    worker._client_id_to_request_id = {}
+    worker._response_queue = queue.Queue()
+    worker._await_response_helper = SimpleNamespace(temp_error_responses=queue.Queue())
+    worker.base_outcomes = [None]
+
+    def _submit_hook(request):
+        worker._results[request.id] = object()
+        events.append(("submit_enter", request.id))
+        inflight_entered.set()
+        assert release_inflight.wait(timeout=5.0)
+        with worker._results_lock:
+            worker._client_id_to_request_id[request.id] = 9001
+        events.append(("submit_registered", request.id, 9001))
+        return "ok"
+
+    worker.submit_hook = _submit_hook
+    worker.abort_request = lambda cid: events.append(
+        ("abort", cid, worker._client_id_to_request_id.get(cid))
+    )
+
+    orig_base_shutdown = _BaseWorker.shutdown
+
+    def _recording_base_shutdown(self):
+        events.append("base_shutdown")
+        orig_base_shutdown(self)
+
+    req_inflight = SimpleNamespace(id=501, multimodal_params=None, disaggregated_params=None)
+    released_handles: list[str] = []
+    req_late = SimpleNamespace(
+        id=502,
+        multimodal_params=SimpleNamespace(
+            release_handles=lambda: released_handles.append("mm_released"),
+            multimodal_data=None,
+            _require_verified_handles=False,
+        ),
+        disaggregated_params=None,
+    )
+
+    def _run_inflight():
+        try:
+            assert worker.submit(req_inflight) == "ok"
+        except BaseException as exc:
+            errors.append(exc)
+
+    def _run_shutdown():
+        try:
+            worker.shutdown()
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            shutdown_done.set()
+
+    _BaseWorker.shutdown = _recording_base_shutdown
+    try:
+        t_submit = threading.Thread(target=_run_inflight)
+        t_submit.start()
+        assert inflight_entered.wait(timeout=5.0)
+
+        t_shutdown = threading.Thread(target=_run_shutdown)
+        t_shutdown.start()
+
+        # Wait until shutdown has closed admission while waiting on the in-flight submit.
+        deadline = __import__("time").monotonic() + 5.0
+        while not worker._rpc_admission_closed:
+            assert __import__("time").monotonic() < deadline
+            __import__("time").sleep(0.005)
+        assert not shutdown_done.wait(timeout=0.05)
+
+        # New submits arriving while shutdown waits are refused immediately without reaching base submit.
+        assert worker.submit(req_late) is None
+        err_resp = worker._await_response_helper.temp_error_responses.get_nowait()
+        assert (err_resp.client_id, err_resp.error_msg, err_resp.request_id) == (
+            502,
+            "Worker is shutting down",
+            502,
+        )
+        assert released_handles == ["mm_released"]
+        assert 502 not in worker._results
+
+        # Releasing the in-flight submit lets it register request_id before shutdown aborts and drains.
+        release_inflight.set()
+        t_submit.join(timeout=5.0)
+        t_shutdown.join(timeout=5.0)
+        assert shutdown_done.is_set()
+        assert not errors
+    finally:
+        _BaseWorker.shutdown = orig_base_shutdown
+
+    assert events == [
+        ("submit_enter", 501),
+        ("submit_registered", 501, 9001),
+        ("abort", 501, 9001),
+        "base_shutdown",
+    ]
+    assert worker._rpc_shutdown_ready is True
+
+    # Without a response queue, closed admission raises RequestError directly.
+    worker._response_queue = None
+    with pytest.raises(_RequestError, match="Worker is shutting down"):
+        worker.submit(SimpleNamespace(id=503, multimodal_params=None, disaggregated_params=None))
+
+
+def test_rpc_worker_shutdown_unblocks_when_inflight_submit_raises_and_keeps_gate_closed_on_retry():
+    inflight_entered = threading.Event()
+    release_inflight = threading.Event()
+    shutdown_done = threading.Event()
+    submit_errors: list[BaseException] = []
+    shutdown_errors: list[BaseException] = []
+
+    comm = _Comm([["RuntimeError: first shutdown failed", None], [None, None]])
+    worker = _rpc_worker(comm)
+    worker.engine = object()
+    worker._results = {}
+    worker._response_queue = queue.Queue()
+    worker._await_response_helper = SimpleNamespace(temp_error_responses=queue.Queue())
+    worker.base_outcomes = [RuntimeError("first shutdown failed"), None]
+
+    def _failing_submit(request):
+        inflight_entered.set()
+        assert release_inflight.wait(timeout=5.0)
+        raise RuntimeError("enqueue exploded")
+
+    worker.submit_hook = _failing_submit
+
+    def _run_submit():
+        try:
+            worker.submit(
+                SimpleNamespace(id=601, multimodal_params=None, disaggregated_params=None)
+            )
+        except BaseException as exc:
+            submit_errors.append(exc)
+
+    def _run_shutdown():
+        try:
+            worker.shutdown()
+        except BaseException as exc:
+            shutdown_errors.append(exc)
+        finally:
+            shutdown_done.set()
+
+    t_submit = threading.Thread(target=_run_submit)
+    t_submit.start()
+    assert inflight_entered.wait(timeout=5.0)
+
+    t_shutdown = threading.Thread(target=_run_shutdown)
+    t_shutdown.start()
+
+    deadline = __import__("time").monotonic() + 5.0
+    while not worker._rpc_admission_closed:
+        assert __import__("time").monotonic() < deadline
+        __import__("time").sleep(0.005)
+    assert not shutdown_done.wait(timeout=0.05)
+
+    release_inflight.set()
+    t_submit.join(timeout=5.0)
+    t_shutdown.join(timeout=5.0)
+    assert len(submit_errors) == 1 and "enqueue exploded" in str(submit_errors[0])
+    assert len(shutdown_errors) == 1 and "first shutdown failed" in str(shutdown_errors[0])
+    assert worker._rpc_inflight_submits == 0
+    assert worker._rpc_admission_closed is True
+
+    # Admission stays closed between failed collective shutdown and retry.
+    assert (
+        worker.submit(SimpleNamespace(id=602, multimodal_params=None, disaggregated_params=None))
+        is None
+    )
+    err_resp = worker._await_response_helper.temp_error_responses.get_nowait()
+    assert err_resp.client_id == 602
+    assert err_resp.error_msg == "Worker is shutting down"
+
+    worker.shutdown()
+    assert worker._rpc_shutdown_ready is True
+    assert comm.broadcasts == ["retry"]
 
 
 def test_rpc_proxy_timeout_keeps_shutdown_gate_closed():

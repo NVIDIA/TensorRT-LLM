@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from pathlib import Path
 from queue import Queue
-from threading import Event, Lock
+from threading import Condition, Event, Lock
 from typing import Optional
 
 import nvtx
@@ -16,9 +16,10 @@ from ..llmapi.tokenizer import TokenizerBase
 from ..logger import set_level
 from ._load_balance_env import uses_collective_shutdown
 from .base_worker import BaseWorker
+from .request import GenerationRequest
 from .rpc import RPCServer
 from .rpc_worker_mixin import RpcWorkerMixin
-from .utils import PostprocWorkerConfig
+from .utils import ErrorResponse, PostprocWorkerConfig, RequestError
 
 _RPC_SHUTDOWN_RETRY = "retry"
 _RPC_SHUTDOWN_COMMIT = "commit"
@@ -85,6 +86,9 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
         self._rpc_shutdown_ready = False
         self._rpc_shutdown_committed = False
         self._rpc_shutdown_lock = Lock()
+        self._rpc_admission_cond = Condition(Lock())
+        self._rpc_admission_closed = False
+        self._rpc_inflight_submits = 0
         self._rpc_setup_delivery_error: Optional[BaseException] = None
 
         self._response_queue = Queue()
@@ -107,6 +111,76 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
             raise
         self._rpc_collective_shutdown = collective
         return collective
+
+    def _release_rejected_request_handles(self,
+                                          request: GenerationRequest) -> None:
+        """Release external tensor handles attached to a rejected submit."""
+        mm = getattr(request, "multimodal_params", None)
+        dp = getattr(request, "disaggregated_params", None)
+        mm_handle_ids: set[int] = set()
+        use_verified = (mm is not None
+                        and getattr(mm, "_require_verified_handles", False))
+        if mm is not None and dp is not None:
+            from .zmq_wire.tensor_handles import (
+                _collect_external_tensor_handles, iter_verified_tensor_handles)
+            collect_handles = (iter_verified_tensor_handles if use_verified else
+                               _collect_external_tensor_handles)
+            mm_handle_ids.update(
+                id(h) for h in collect_handles(mm.multimodal_data))
+        if mm is not None:
+            mm.release_handles()
+        if dp is not None:
+            from .zmq_wire.tensor_handles import (
+                _collect_external_tensor_handles, iter_verified_tensor_handles,
+                release_external_tensor_handle)
+            collect_handles = (iter_verified_tensor_handles if use_verified else
+                               _collect_external_tensor_handles)
+            for h in collect_handles(
+                    getattr(dp, "multimodal_embedding_handles", None),
+                    getattr(dp, "mrope_position_ids_handle", None),
+                    getattr(dp, "mrope_position_deltas_handle", None),
+            ):
+                if id(h) not in mm_handle_ids:
+                    mm_handle_ids.add(id(h))
+                    release_external_tensor_handle(h)
+
+    def _reject_closed_submit(self, request: GenerationRequest) -> None:
+        """Reject a request after shutdown closes submit admission."""
+        self._release_rejected_request_handles(request)
+        error = RequestError("Worker is shutting down")
+        if getattr(self, "_response_queue", None) is None:
+            raise error
+        logger_debug(f"[worker] Rejecting request {request.id}: {error}",
+                     color="yellow")
+        helper = getattr(self, "_await_response_helper", None)
+        if helper is None:
+            raise error
+        helper.temp_error_responses.put(
+            ErrorResponse(request.id, str(error), request.id))
+
+    def submit(self, request: GenerationRequest):
+        """Submit a request while admission is open and track in-flight submits."""
+        admission_cond = getattr(self, "_rpc_admission_cond", None)
+        if admission_cond is None:
+            admission_cond = Condition(Lock())
+            self._rpc_admission_cond = admission_cond
+        with admission_cond:
+            if getattr(self, "_rpc_admission_closed", False):
+                rejected = True
+            else:
+                rejected = False
+                self._rpc_inflight_submits = (
+                    getattr(self, "_rpc_inflight_submits", 0) + 1)
+        if rejected:
+            self._reject_closed_submit(request)
+            return None
+        try:
+            return super().submit(request)
+        finally:
+            with admission_cond:
+                self._rpc_inflight_submits -= 1
+                if self._rpc_inflight_submits == 0:
+                    admission_cond.notify_all()
 
     def shutdown(self):
         if getattr(self, "_rpc_shutdown_committed", False):
@@ -143,8 +217,25 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
             self._rpc_shutdown_converged = False
             self._rpc_shutdown_ready = False
 
+            # Close submit admission and wait for in-flight submits to register
+            # their request IDs before aborting active requests.
+            admission_cond = getattr(self, "_rpc_admission_cond", None)
+            if admission_cond is None:
+                self._rpc_admission_closed = True
+            else:
+                with admission_cond:
+                    self._rpc_admission_closed = True
+                    while getattr(self, "_rpc_inflight_submits", 0) > 0:
+                        admission_cond.wait()
+
             if getattr(self, "engine", None) is not None:
-                for client_id in list(getattr(self, "_results", ())):
+                results_lock = getattr(self, "_results_lock", None)
+                if results_lock is not None:
+                    with results_lock:
+                        client_ids = list(getattr(self, "_results", ()))
+                else:
+                    client_ids = list(getattr(self, "_results", ()))
+                for client_id in client_ids:
                     try:
                         self.abort_request(client_id)
                     except Exception as error:  # best effort: never skip the cleanup below
