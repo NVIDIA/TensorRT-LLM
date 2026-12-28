@@ -39,6 +39,7 @@ from cuda.bindings import driver
 
 import tensorrt_llm
 from tensorrt_llm import _jit_share as jit_share
+from tensorrt_llm._torch import autotuner_timing_cache as timing_cache
 from tensorrt_llm._torch.build_pool import (FAILED, REFUSED, Build, BuildPool,
                                             BuildStrategy)
 from tensorrt_llm._torch.distributed import Distributed
@@ -298,6 +299,10 @@ class TunableRunner(ABC):
     # there rather than when serving starts. A runner class that keeps its kernels in a
     # ``kernel_cache`` dict counts as one without it.
     primes_cached_tactics: bool = False
+    # Whether the timing cache (``TRTLLM_AUTOTUNER_TIMING_CACHE_DIR``) may keep and reuse the
+    # runner's timings. A runner whose timing depends on more than its inputs and its kernels,
+    # such as the other ranks of a collective, sets it to False.
+    supports_timing_cache: bool = True
 
     @classmethod
     def share_library_kernel_caches(cls) -> None:
@@ -613,6 +618,7 @@ def autotune(tune_mode: bool = True,
             AutoTuner.L2_FLUSH_BUFFERS.clear()
             torch.ops.trtllm.set_fine_grained_sync_disabled_override(False)
             log_bounds("[Autotuner] Autotuning process ends")
+            autotuner._log_timing_cache(log_bounds)
             log_bounds(
                 f"[Autotuner] Summary: {autotuner.stats.summary(since=stats_start)}"
             )
@@ -1489,6 +1495,14 @@ class AutoTuner:
         self.mapping: Mapping = Mapping()
         # Depth of this rank's _profile_runners_impl calls, which may run on this rank alone.
         self._profiling_depth = 0
+        # The timing cache of TRTLLM_AUTOTUNER_TIMING_CACHE_DIR, by the variable's value.
+        self._timing_cache: Optional[Tuple[str, Optional[
+            timing_cache.TimingCache]]] = None
+        # Timings of the timing cache that the current tuning uses, by (op, runner, shapes).
+        self._timing_plans: Dict[Tuple, Tuple[Optional[Tuple[str, dict]],
+                                              Dict[str, float]]] = {}
+        # Set while a profile that a reused timing failed for is timed again.
+        self._timing_cache_off = False
 
     @classmethod
     def get(cls):
@@ -1872,6 +1886,89 @@ class AutoTuner:
                 custom_op, 0) + tuning_end_time - tuning_start_time
         return (runners[runner_id], tactic)
 
+    def timing_cache(self) -> Optional[timing_cache.TimingCache]:
+        """The timing cache of ``TRTLLM_AUTOTUNER_TIMING_CACHE_DIR``, or None."""
+        value = os.environ.get(timing_cache.TIMING_CACHE_DIR_ENV, "")
+        if self._timing_cache is None or self._timing_cache[0] != value:
+            self._timing_cache = (value, timing_cache.TimingCache.from_env())
+        return self._timing_cache[1]
+
+    def _timing_context(self, tuning_config: TuningConfig) -> Dict[str, Any]:
+        return {
+            "cold_l2": bool(tuning_config.use_cold_l2_cache),
+            "flush": int(tuning_config.cold_l2_flush_bytes),
+            "graph": bool(tuning_config.use_cuda_graph),
+            "global_timer": bool(self._use_global_timer),
+            "warmup": self.warmup,
+            "repeat": self.repeat,
+        }
+
+    def _reused_timings(
+        self, custom_op: str, runner: TunableRunner,
+        tensors: List[torch.Tensor], profile: OptimizationProfile,
+        tuning_config: TuningConfig, tactics: List[Any]
+    ) -> Tuple[Optional[Tuple[str, dict]], Dict[str, float]]:
+        """The timing-cache unit of ``runner`` at ``profile``, and the timings of ``tactics``
+        that it holds and this process uses, by tactic id."""
+        cache = self.timing_cache()
+        if (cache is None or self._timing_cache_off
+                or not timing_cache.eligible(runner, tuning_config)):
+            return None, {}
+        key = (custom_op, id(runner), repr(profile.get_opt_shapes()))
+        if key not in self._timing_plans:
+            unit = cache.unit(custom_op, runner, tensors,
+                              profile.get_opt_shapes(),
+                              self._timing_context(tuning_config))
+            reused = cache.reusable(unit[0], tactics) if unit else {}
+            self._timing_plans[key] = (unit, reused)
+        return self._timing_plans[key]
+
+    def _timed_tactics(self, custom_op: str, runner: TunableRunner,
+                       tensors: List[torch.Tensor],
+                       profile: OptimizationProfile,
+                       tuning_config: TuningConfig, **kwargs) -> List[Any]:
+        """The valid tactics of ``runner`` at ``profile`` whose timing the timing cache does not
+        give: those that tuning runs, and so builds."""
+        tactics = runner.get_valid_tactics(tensors, profile, **kwargs)
+        _, reused = self._reused_timings(custom_op, runner, tensors, profile,
+                                         tuning_config, tactics)
+        return [t for t in tactics if timing_cache.tactic_id(t) not in reused]
+
+    def _reused_winner_runs(self, runner: TunableRunner, prepare: bool,
+                            tensors: List[torch.Tensor], tactic: Any,
+                            **kwargs) -> bool:
+        """Whether ``tactic``, which won with a timing of the timing cache, runs."""
+        try:
+            if prepare and "do_preparation" in inspect.signature(
+                    runner.forward).parameters:
+                runner(tensors, tactic=-1, do_preparation=True, **kwargs)
+            self._run_profile_runner(runner, tensors, tactic, **kwargs)
+            torch.cuda.current_stream().synchronize()
+            return True
+        except _CollectiveReplayError:
+            raise
+        except Exception as e:  # noqa: BLE001 - the profile is timed again instead
+            if jit_share.is_busy(e):
+                raise
+            try:
+                torch.cuda.synchronize()
+            except Exception:  # noqa: BLE001
+                pass
+            logger.warning(
+                f"[Autotuner] Timing cache: runner={runner}, tactic={tactic} won with a reused "
+                f"timing but fails to run ({e}); timing its profile again")
+            return False
+
+    def _log_timing_cache(self, log: Callable[[str], None]) -> None:
+        cache = self.timing_cache()
+        self._timing_plans.clear()
+        if cache is None or not (cache.hits or cache.misses):
+            return
+        ids = cache.kernel_ids()
+        log(f"[Autotuner] Timing cache: {cache.hits} reused, {cache.misses} timed, "
+            f"{cache.written} kept; kernel identities {ids.seconds:.1f}s")
+        cache.hits = cache.misses = cache.written = 0
+
     def _tuning_tensors(self, profile: OptimizationProfile,
                         inputs: List[torch.Tensor],
                         tuning_config: TuningConfig) -> List[torch.Tensor]:
@@ -1957,9 +2054,8 @@ class AutoTuner:
             tensors = self._tuning_tensors(p, inputs, tuning_config)
             specs[i] = [_TensorSpec.of(t, keep_values) for t in tensors]
             for r, runner in enumerate(runners):
-                items.extend((i, r, tactic)
-                             for tactic in runner.get_valid_tactics(
-                                 tensors, p, **kwargs))
+                items.extend((i, r, tactic) for tactic in self._timed_tactics(
+                    custom_op, runner, tensors, p, tuning_config, **kwargs))
             del tensors
         if not items:
             return True
@@ -2020,9 +2116,8 @@ class AutoTuner:
         for i, p in enumerate(pending):
             tensors = self._tuning_tensors(p, inputs, tuning_config)
             for r, runner in enumerate(runners):
-                items.extend((i, r, tactic)
-                             for tactic in runner.get_valid_tactics(
-                                 tensors, p, **kwargs))
+                items.extend((i, r, tactic) for tactic in self._timed_tactics(
+                    custom_op, runner, tensors, p, tuning_config, **kwargs))
         if not items:
             return
         sweep = jit_share.SharedSweep(
@@ -2453,6 +2548,9 @@ class AutoTuner:
             # at every shape.
             pair_offset = self._parallel_deal_start(
                 custom_op, profile, tuning_config.distributed_tuning_strategy)
+            cache = self.timing_cache()
+            best_reused = False
+            prepared = set()
             for runner_id, runner, runner_arg_names, all_valid_tactics in candidates:
                 valid_tactics = (self._maybe_parallelize_tactics(
                     all_valid_tactics,
@@ -2460,17 +2558,37 @@ class AutoTuner:
                     offset=pair_offset) if deal else all_valid_tactics)
                 pair_offset += len(all_valid_tactics)
                 local_pairs += len(valid_tactics)
-                if "do_preparation" in runner_arg_names and len(
-                        valid_tactics) > 0:
+                # Timings of the timing cache stand for the tactics' profiling.
+                unit, reused = self._reused_timings(custom_op, runner,
+                                                    input_tensors, profile,
+                                                    tuning_config,
+                                                    all_valid_tactics)
+                if "do_preparation" in runner_arg_names and any(
+                        timing_cache.tactic_id(t) not in reused
+                        for t in valid_tactics):
                     runner(
                         input_tensors,
                         tactic=-1,
                         do_preparation=True,
                         **kwargs,
                     )
+                    prepared.add(runner_id)
 
                 stats = getattr(self, "stats", None)
                 for tac in valid_tactics:
+                    reused_ms = reused.get(timing_cache.tactic_id(tac))
+                    if reused_ms is not None:
+                        cache.hits += 1
+                        self._debug_logger(
+                            f"[Autotuner] Candidate: custom_op={custom_op}, "
+                            f"runner={runner}, tactic={tac}, "
+                            f"shapes={profile.get_opt_shapes()}, "
+                            f"time={reused_ms:.3f}ms (timing cache)")
+                        if reused_ms < min_time:
+                            min_time = reused_ms
+                            best_runner_id, best_tactic = runner_id, tac
+                            best_reused = True
+                        continue
                     if stats is not None:
                         stats.tuned_op_tactic_runs[custom_op] = (
                             stats.tuned_op_tactic_runs.get(custom_op, 0) + 1)
@@ -2528,9 +2646,35 @@ class AutoTuner:
                         f"runner={runner}, tactic={tac}, "
                         f"shapes={profile.get_opt_shapes()}, "
                         f"time={time_measured:.3f}ms")
+                    if unit is not None:
+                        cache.misses += 1
+                        if cache.write and time_measured < float('inf'):
+                            # One more run, untimed, tells which kernels the tactic launches.
+                            names = timing_cache.kernel_names(
+                                lambda: self._run_profile_runner(
+                                    runner, input_tensors, tac, **kwargs))
+                            cache.add(unit[0], unit[1], tac, time_measured,
+                                      names)
                     if time_measured < min_time:
                         min_time = time_measured
                         best_runner_id, best_tactic = runner_id, tac
+                        best_reused = False
+            if best_reused and not self._reused_winner_runs(
+                    runners[best_runner_id], best_runner_id
+                    not in prepared, input_tensors, best_tactic, **kwargs):
+                # The fastest timing came from the cache, and the tactic does not run now:
+                # time the profile again, every tactic live.
+                self._timing_cache_off = True
+                try:
+                    return self._profile_runners_impl(custom_op,
+                                                      runners,
+                                                      input_tensors,
+                                                      profile,
+                                                      tuning_config,
+                                                      deal=deal,
+                                                      **kwargs)
+                finally:
+                    self._timing_cache_off = False
 
         if best_runner_id is not None:
             # At least one valid (runner, tactic) pair is found

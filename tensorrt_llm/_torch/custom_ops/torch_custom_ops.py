@@ -3111,6 +3111,8 @@ _AR_TUNE_NCCL_SYMMETRIC_LOGGED = False
 
 
 class AllReduceRunner(TunableRunner):
+    # Its timings depend on the other ranks.
+    supports_timing_cache = False
     _prealloc_lock: ClassVar[threading.Lock] = threading.Lock()
     # Set from AllReduce.__init__ via extra_attrs when the model is built.
     _prealloc_max_num_tokens: ClassVar[Optional[int]] = None
@@ -3869,6 +3871,8 @@ class Fp4GemmAllreduceRunner(TunableRunner):
     before inference. Unprepared runners retain checked execution for profiling
     different tactics and require warmup on every capture stream.
     """
+    # Its timings depend on the other ranks.
+    supports_timing_cache = False
 
     runner_dict = dict()
     tuning_config = TuningConfig(dynamic_tensor_specs=(DynamicTensorSpec(
