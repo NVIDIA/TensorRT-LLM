@@ -737,6 +737,7 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
         return warmed_out
 
     def post_load_weights(self) -> None:
+        prepared_vae = None
         if self._is_sm100_target and self.vae is not None and self.device.type == "cuda":
             _prepare_vae_decoder(
                 self.vae,
@@ -744,7 +745,13 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
                 attn_backend="cute_1cta_pers_v2_deg2_prescaled",
                 use_cute_norm=True,
             )
-        super().post_load_weights()
+            prepared_vae = self.vae
+            self.vae = None
+        try:
+            super().post_load_weights()
+        finally:
+            if prepared_vae is not None:
+                self.vae = prepared_vae
         if self.transformer is not None:
             for module in self.transformer.modules():
                 if hasattr(module, "refresh_qk_norm_policy"):

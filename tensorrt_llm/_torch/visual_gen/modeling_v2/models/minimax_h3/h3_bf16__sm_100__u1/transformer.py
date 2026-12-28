@@ -459,7 +459,7 @@ class H3Bf16Sm100U1TransformerBlock(MiniMaxH3TransformerBlock):
                     query, key, value, head_norm_max = self.attn._project_qkv_with_norm(
                         norm_hidden_states,
                         rotary_emb,
-                        want_head_norm_max=(key_padding_mask is None),
+                        want_head_norm_max=(key_padding_mask is None and valid_seq_len is None),
                     )
                 else:
                     query, key, value = self.attn._project_qkv(norm_hidden_states, rotary_emb)
@@ -583,6 +583,9 @@ class H3Bf16Sm100U1Transformer3DModel(MiniMaxH3Transformer3DModel):
     ) -> None:
         super().__init__(
             model_config, attention_cls=attention_cls, attention_runtime=attention_runtime
+        )
+        self._projection_act_dtype = (
+            model_config.torch_dtype if self.proj_in.has_nvfp4 else torch.float32
         )
         self.transformer_blocks = nn.ModuleList(
             [
@@ -1023,8 +1026,7 @@ class H3Bf16Sm100U1Transformer3DModel(MiniMaxH3Transformer3DModel):
             token_tags,
             rotary_emb,
             self.sharder,
-            self._attn_backend,
-            self._supports_key_padding_mask,
+            self._padding_delivery,
             self._requires_trailing_padding,
             has_existing_padding=(
                 layout_info.has_existing_padding if layout_info is not None else None
@@ -1038,7 +1040,7 @@ class H3Bf16Sm100U1Transformer3DModel(MiniMaxH3Transformer3DModel):
         )
 
         attention_inputs = {} if vsa_metadata is None else {"vsa_metadata": vsa_metadata}
-        if self._uses_deco:
+        if self._takes_token_tags:
             attention_inputs["token_tags"] = padded_token_tags
         can_fuse_mlp_res = (
             packed_hidden_states.is_cuda

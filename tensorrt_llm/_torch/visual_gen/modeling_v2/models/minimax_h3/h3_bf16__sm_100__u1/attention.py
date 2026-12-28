@@ -31,7 +31,7 @@ BLOCK_ONLINE_HEAD_MASK: dict[int, int] = {
 class H3Bf16Sm100U1DenseAttention(H3AdapterBase):
     """Single-GPU BF16 SM100 dense attention backed by 2-CTA CuTe-DSL FMHA."""
 
-    accepted_inputs = frozenset({"key_padding_mask", "precomputed_head_norm_max"})
+    accepted_inputs = frozenset({"key_padding_mask", "valid_seq_len", "precomputed_head_norm_max"})
     padded_config_description = "CUTEDSL_U1"
 
     def __init__(
@@ -89,24 +89,38 @@ class H3Bf16Sm100U1DenseAttention(H3AdapterBase):
         seq_len: int | None = None,
         seq_len_kv: int | None = None,
         key_padding_mask: torch.Tensor | None = None,
+        valid_seq_len: int | None = None,
         precomputed_head_norm_max: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor:
         del batch_size, seq_len, seq_len_kv, kwargs
+        k_eff = k
+        v_eff = v
+        if valid_seq_len is not None and key_padding_mask is None:
+            keys = int(valid_seq_len)
+            if keys < 0 or keys > k.shape[1]:
+                raise ValueError(
+                    f"valid_seq_len must be in [0, {k.shape[1]}], got {valid_seq_len}."
+                )
+            if keys == 0:
+                return q.new_zeros(q.shape)
+            if keys < k.shape[1]:
+                k_eff = k[:, :keys]
+                v_eff = v[:, :keys]
         if self.backend in ("VANILLA", "CUTEDSL") and self._use_sm100_dit_attn:
             if h3_dit_attn_cute.can_use(
                 enabled=self._use_sm100_dit_attn,
                 q=q,
-                k=k,
-                v=v,
+                k=k_eff,
+                v=v_eff,
                 key_padding_mask=key_padding_mask,
                 sm_scale=self.scale,
                 precomputed_head_norm_max=precomputed_head_norm_max,
             ):
                 return h3_dit_attn_cute(
                     q,
-                    k,
-                    v,
+                    k_eff,
+                    v_eff,
                     sm_scale=self.scale,
                     is_token_refiner=self._is_token_refiner,
                     online_head_mask=self._online_head_mask,
@@ -116,11 +130,13 @@ class H3Bf16Sm100U1DenseAttention(H3AdapterBase):
             mask = key_padding_mask[:, None, None, :] if key_padding_mask is not None else None
             return F.scaled_dot_product_attention(
                 q.transpose(1, 2),
-                k.transpose(1, 2),
-                v.transpose(1, 2),
+                k_eff.transpose(1, 2),
+                v_eff.transpose(1, 2),
                 attn_mask=mask,
                 scale=self.scale,
             ).transpose(1, 2)
+        if valid_seq_len is not None and key_padding_mask is None:
+            return self._fallback_attn.forward(q, k, v, valid_seq_len=valid_seq_len)
         return self._fallback_attn.forward(q, k, v, key_padding_mask=key_padding_mask)
 
 
@@ -238,7 +254,7 @@ class H3Bf16Sm100U1Attention(MiniMaxH3Attention):
         query, key, value, head_norm_max = self._project_qkv_with_norm(
             hidden_states,
             rotary_emb,
-            want_head_norm_max=(key_padding_mask is None),
+            want_head_norm_max=(key_padding_mask is None and valid_seq_len is None),
         )
         if head_norm_max is not None:
             hidden_states = self._attn_impl(
