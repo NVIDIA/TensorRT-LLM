@@ -226,7 +226,7 @@ RUN --mount=type=bind,source=docker/common,target=/opt/docker/common \
     --mount=type=bind,source=3rdparty/patches,target=/opt/mooncake_patches \
     --mount=type=secret,id=github_clone_token \
     mkdir -p /out && \
-    if [ -n "${MOONCAKE_PATCHED}" ] && [ ! -f /etc/redhat-release ]; then \
+    if [ "${MOONCAKE_PATCHED}" = "1" ] && [ ! -f /etc/redhat-release ]; then \
       GITHUB_MIRROR=${GITHUB_MIRROR} \
       bash /opt/docker/common/install_mooncake_patched.sh store /opt/mooncake_patches /out/store; \
     fi
