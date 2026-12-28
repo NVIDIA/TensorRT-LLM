@@ -63,22 +63,26 @@ std::tuple<at::Tensor, int64_t, int64_t> allocateOutputWithNcclWindowOp(at::Tens
     {
         std::set<int> groupSet;
         for (auto const& rank : *group)
+        {
             groupSet.insert(static_cast<int>(rank));
+        }
+        std::shared_ptr<ncclComm_t> commPtr;
         try
         {
-            auto commPtr = getComm(groupSet);
-            if (commPtr && *commPtr != nullptr)
-            {
-                auto [tensor, buffer]
-                    = tensorrt_llm::common::nccl_util::createNCCLWindowTensor(commPtr, outShape, dtype);
-                if (tensor.defined() && buffer.isValid())
-                    return {tensor, static_cast<int64_t>(BufferKind::NcclWindow),
-                        static_cast<int64_t>(reinterpret_cast<uintptr_t>(buffer.window))};
-            }
+            commPtr = getComm(groupSet);
         }
         catch (std::exception const& e)
         {
-            TLLM_LOG_DEBUG("[allocate_output_with_nccl_window] NCCL window alloc failed: %s", e.what());
+            TLLM_LOG_DEBUG("[allocate_output_with_nccl_window] getComm failed: %s", e.what());
+        }
+        if (commPtr && *commPtr != nullptr)
+        {
+            auto [tensor, buffer] = tensorrt_llm::common::nccl_util::createNCCLWindowTensor(commPtr, outShape, dtype);
+            if (tensor.defined() && buffer.isValid())
+            {
+                return {tensor, static_cast<int64_t>(BufferKind::NcclWindow),
+                    static_cast<int64_t>(reinterpret_cast<uintptr_t>(buffer.window))};
+            }
         }
     }
 #endif

@@ -1566,21 +1566,15 @@ bool preallocateNCCLWindowBufferBytes(torch::Tensor const& input, torch::List<in
         bufferSize, static_cast<void*>(comm));
     std::vector<void*> allocatedPtrs;
     allocatedPtrs.reserve(buffersPerSize);
-    try
+    // Expected allocation failures return an invalid buffer. Exceptions must reach the worker failure handler.
+    for (int64_t i = 0; i < buffersPerSize; ++i)
     {
-        for (int64_t i = 0; i < buffersPerSize; ++i)
+        auto buffer = allocator.requestBuffer(comm, bufferSize, at::cuda::getCurrentCUDAStream().stream());
+        if (!buffer.isValid())
         {
-            auto buffer = allocator.requestBuffer(comm, bufferSize, at::cuda::getCurrentCUDAStream().stream());
-            if (!buffer.isValid())
-            {
-                break;
-            }
-            allocatedPtrs.push_back(buffer.ptr);
+            break;
         }
-    }
-    catch (std::exception const& e)
-    {
-        TLLM_LOG_DEBUG("[preallocateNCCLWindowBuffer] requestBuffer failed for %zu bytes: %s", bufferSize, e.what());
+        allocatedPtrs.push_back(buffer.ptr);
     }
 
     for (auto ptr : allocatedPtrs)

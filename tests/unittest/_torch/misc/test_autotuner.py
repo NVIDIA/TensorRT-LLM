@@ -1607,6 +1607,49 @@ def test_single_pair_shortcut_failure_is_logged_as_inf(monkeypatch):
     ), (f"a failed single-pair candidate must be logged as inf; got {lines}")
 
 
+@pytest.mark.parametrize("tactic_count", [1, 2])
+def test_profiling_propagates_fatal_nccl_errors(monkeypatch: pytest.MonkeyPatch,
+                                                tactic_count: int) -> None:
+    """A failed communicator must not be retried as another profiling tactic."""
+    error = RuntimeError(
+        "ncclCommWindowRegister failed: unhandled cuda error. "
+        "NCCL communicator abort required; cannot fall back to allreduce.")
+    calls = []
+
+    class FailingRunner(TunableRunner):
+
+        def unique_id(self) -> tuple[int]:
+            return (tactic_count, )
+
+        def get_valid_tactics(self, inputs: list[torch.Tensor],
+                              profile: OptimizationProfile,
+                              **kwargs: object) -> list[int]:
+            return list(range(tactic_count))
+
+        def forward(self,
+                    inputs: list[torch.Tensor],
+                    *,
+                    tactic: int = -1,
+                    **kwargs: object) -> None:
+            calls.append(tactic)
+            raise error
+
+    def profile_runner(*, runner: TunableRunner, inputs: list[torch.Tensor],
+                       tactic: int, **kwargs: object) -> None:
+        runner(inputs, tactic=tactic)
+
+    tuner = AutoTuner.get()
+    tuner.clear_cache()
+    monkeypatch.setattr(tuner, "_profile_single_kernel", profile_runner)
+    x = torch.empty(1, device="cuda")
+    with autotune(), pytest.raises(RuntimeError) as excinfo:
+        tuner.choose_one("autotuner_test::fatal_nccl_error", [FailingRunner()],
+                         TuningConfig(), [x])
+
+    assert excinfo.value is error
+    assert calls == [0]
+
+
 def test_cutedsl_nvfp4_heuristic_matches_full_sweep(monkeypatch):
     """End-to-end guard for the nvMatmulHeuristics tactic generation.
 
