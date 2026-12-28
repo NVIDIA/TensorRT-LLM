@@ -930,14 +930,14 @@ __device__ __forceinline__ void qkv_setup(
             // The split-K reduce barrier: this CTA's own arrival carries the peers' partial bytes.
             uint32_t const red = gbar + 8 * (2 * kQkvRing + 2 + kQkvMaxTiles);
             mbar_init(red, 1);
-            mbar_expect_tx(red, (kQkvSplits - 1) * kQkvOwnRows * kMaxTok * 4);
             uint32_t const ob = smem_u32(smem + SX::kOBar);
             for (int i = 0; i < kOpTiles + 3; ++i)
             {
                 mbar_init(ob + 8 * i, 1);
             }
-            mbar_expect_tx(ob + 8 * (kOpTiles + 2), (kOpSplits - 1) * kOpOwnRows * kMaxTok * 4);
             asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+            mbar_expect_tx(red, (kQkvSplits - 1) * kQkvOwnRows * kMaxTok * 4);
+            mbar_expect_tx(ob + 8 * (kOpTiles + 2), (kOpSplits - 1) * kOpOwnRows * kMaxTok * 4);
         }
         asm volatile("tcgen05.fence::before_thread_sync;\n" ::: "memory");
     }
@@ -2186,10 +2186,10 @@ __global__ void __launch_bounds__(kThreads, 1) m3_fused_decode_attn_kernel(__gri
     {
         asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" ::"r"(mbar), "r"(1));
         asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" ::"r"(mma_bar), "r"(1));
+        asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
         asm volatile(
             "mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" ::"r"(mbar), "r"(kBlocks * QG * BPC * kPushBytes)
             : "memory");
-        asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
     }
     // This thread's packed K / V chunks, held in registers until they are dequantized after the PDL wait.
     RawChunk kraw[kKPer];
