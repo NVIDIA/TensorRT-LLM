@@ -517,12 +517,15 @@ def _allocate_workload_batch(
     """
     from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
     from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
-    from tensorrt_llm._torch.speculative.utils import get_draft_kv_cache_manager
 
     runner: Any = model_engine._runner
     factory = runner._dummy_requests
     config = factory._config
-    draft_kv = get_draft_kv_cache_manager(config.spec_config, resource_manager)
+    draft_kv = None
+    if config.spec_config is not None:
+        from tensorrt_llm._torch.speculative import get_draft_kv_cache_manager
+
+        draft_kv = get_draft_kv_cache_manager(config.spec_config, resource_manager)
 
     kind = workload["kind"]
     ctx_specs: list[tuple[int, int, int]] = []  # (past_kv, chunk, total)

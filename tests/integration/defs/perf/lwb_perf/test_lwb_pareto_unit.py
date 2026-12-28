@@ -163,17 +163,12 @@ def test_allocate_workload_batch_cleanup_on_none_allocation(
     sched_mod = types.ModuleType("tensorrt_llm._torch.pyexecutor.scheduler")
     setattr(sched_mod, "ScheduledRequests", _FakeScheduledRequests)
 
-    spec_mod = types.ModuleType("tensorrt_llm._torch.speculative.utils")
-    setattr(spec_mod, "get_draft_kv_cache_manager", lambda _cfg, _rm: None)
-
     for name, mod in (
         ("tensorrt_llm", types.ModuleType("tensorrt_llm")),
         ("tensorrt_llm._torch", types.ModuleType("tensorrt_llm._torch")),
         ("tensorrt_llm._torch.pyexecutor", types.ModuleType("tensorrt_llm._torch.pyexecutor")),
         ("tensorrt_llm._torch.pyexecutor.llm_request", llm_req_mod),
         ("tensorrt_llm._torch.pyexecutor.scheduler", sched_mod),
-        ("tensorrt_llm._torch.speculative", types.ModuleType("tensorrt_llm._torch.speculative")),
-        ("tensorrt_llm._torch.speculative.utils", spec_mod),
     ):
         monkeypatch.setitem(sys.modules, name, mod)
 
