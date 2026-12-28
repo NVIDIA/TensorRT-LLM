@@ -892,10 +892,10 @@ index 859734e2..91407441 100644
  
      std::unordered_map<std::pair<uint64_t, uint64_t>, OpenedShmEntry, PairHash>
 diff --git a/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp b/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp
-index 1804f9a4..8eb65954 100644
+index 1804f9a4..9e105640 100644
 --- a/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp
 +++ b/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp
-@@ -1319,116 +1319,153 @@ int NvlinkTransport::unregisterLocalMemory(void *addr, bool update_metadata) {
+@@ -1319,116 +1319,154 @@ int NvlinkTransport::unregisterLocalMemory(void *addr, bool update_metadata) {
  int NvlinkTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
                                                   uint64_t length,
                                                   uint64_t target_id) {
@@ -954,12 +954,13 @@ index 1804f9a4..8eb65954 100644
 +        return true;
 +    };
 +    remap_lock_.lockShared();
-+    if (remap_entries_.count(std::make_pair(target_id, entry.addr))) {
-+        const OpenedShmEntry opened =
-+            remap_entries_[std::make_pair(target_id, entry.addr)];
++    if (auto it = remap_entries_.find(std::make_pair(target_id, entry.addr));
++        it != remap_entries_.end()) {
++        const bool stale = stale_mapping(it->second);
++        void *shm_addr = it->second.shm_addr;
 +        remap_lock_.unlockShared();
-+        if (stale_mapping(opened)) return ERR_INVALID_ARGUMENT;
-+        dest_addr = dest_addr - entry.addr + ((uint64_t)opened.shm_addr);
++        if (stale) return ERR_INVALID_ARGUMENT;
++        dest_addr = dest_addr - entry.addr + ((uint64_t)shm_addr);
 +        return 0;
 +    }
 +    remap_lock_.unlockShared();
