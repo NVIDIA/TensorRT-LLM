@@ -135,10 +135,15 @@ def _any_session_lock_owned() -> bool:
 
 _ORPHANED_DEFERRED_LOCK = threading.RLock()
 _ORPHANED_DEFERRED: list[Any] = []
+_GLOBAL_FLUSH_COUNT = [0]
 
 
 def _flush_count() -> int:
     return getattr(_LOCK_STATE, "flush_count", 0)
+
+
+def _global_flush_count() -> int:
+    return _GLOBAL_FLUSH_COUNT[0]
 
 
 def _defer_reentrant(fn: Callable[[], None], key: Any = None) -> None:
@@ -149,17 +154,6 @@ def _defer_reentrant(fn: Callable[[], None], key: Any = None) -> None:
     pending.append((fn, key))
 
 
-def _take_orphaned_deferred() -> list[Any]:
-    if not _ORPHANED_DEFERRED:
-        return []
-    with _ORPHANED_DEFERRED_LOCK:
-        if not _ORPHANED_DEFERRED:
-            return []
-        taken = list(_ORPHANED_DEFERRED)
-        _ORPHANED_DEFERRED.clear()
-        return taken
-
-
 def _stash_orphaned_deferred(entries: list[Any], queue: list[Any] | None = None) -> None:
     if not entries:
         return
@@ -168,31 +162,47 @@ def _stash_orphaned_deferred(entries: list[Any], queue: list[Any] | None = None)
         target.extend(entries)
 
 
-def _flush_deferred_on_thread_exit(orphaned_queue: list[Any] | None = None) -> None:
+def _flush_deferred_on_thread_exit(
+    orphaned_queue: list[Any] | None = None,
+    lock_state: threading.local | None = None,
+) -> None:
     """Flush deferred finalizers before a helper thread exits; hand off leftovers.
 
     A background retire/reap thread holds ``_RETIRE_LOCK`` while running. If
     cyclic GC invokes another session's ``__del__`` on that thread, the
     re-entrant release lands in that thread's thread-local deferred queue.
-    Flushing here runs it while the thread is still alive (with locks released),
-    and moving any remaining entries to ``_ORPHANED_DEFERRED`` prevents them
-    from vanishing when the thread exits.
+    Flushing here (using the thread-local state captured at launch time as
+    well as the current ``_LOCK_STATE``) runs it while the thread is still
+    alive, and moving any remaining entries to ``orphaned_queue`` prevents
+    them from vanishing when the thread exits or when a test fixture swaps
+    module globals.
     """
+    states: list[threading.local] = []
+    if lock_state is not None:
+        states.append(lock_state)
+    if _LOCK_STATE not in states:
+        states.append(_LOCK_STATE)
     try:
-        _flush_deferred()
+        for state in states:
+            _flush_deferred(lock_state=state, orphaned_queue=orphaned_queue)
     finally:
-        leftover = getattr(_LOCK_STATE, "deferred", None)
-        if leftover:
-            _LOCK_STATE.deferred = []
-            _stash_orphaned_deferred(list(leftover), queue=orphaned_queue)
+        for state in states:
+            leftover = getattr(state, "deferred", None)
+            if leftover:
+                state.deferred = []
+                _stash_orphaned_deferred(list(leftover), queue=orphaned_queue)
 
 
-def _run_deferred_callback(entry: Any) -> bool:
+def _run_deferred_callback(entry: Any, lock_state: threading.local | None = None) -> bool:
+    state = _LOCK_STATE if lock_state is None else lock_state
     if isinstance(entry, tuple) and len(entry) == 2:
         fn, key = entry
     else:
         fn, key = entry, None
-    pending_before = len(getattr(_LOCK_STATE, "deferred", None) or ())
+    pending_before = len(getattr(state, "deferred", None) or ())
+    global_before = (
+        len(getattr(_LOCK_STATE, "deferred", None) or ()) if _LOCK_STATE is not state else 0
+    )
     try:
         fn()
     except Exception as exc:
@@ -200,46 +210,70 @@ def _run_deferred_callback(entry: Any) -> bool:
         return True
     if key is None:
         return True
-    pending_after = getattr(_LOCK_STATE, "deferred", None) or ()
-    return not any(
+    pending_after = getattr(state, "deferred", None) or ()
+    if any(
         isinstance(item, tuple) and len(item) == 2 and item[1] == key
         for item in pending_after[pending_before:]
-    )
+    ):
+        return False
+    if _LOCK_STATE is not state:
+        global_after = getattr(_LOCK_STATE, "deferred", None) or ()
+        if any(
+            isinstance(item, tuple) and len(item) == 2 and item[1] == key
+            for item in global_after[global_before:]
+        ):
+            return False
+    return True
 
 
-def _flush_deferred() -> None:
-    if getattr(_LOCK_STATE, "flushing", False):
+def _flush_deferred(
+    lock_state: threading.local | None = None,
+    orphaned_queue: list[Any] | None = None,
+) -> None:
+    state = _LOCK_STATE if lock_state is None else lock_state
+    orphaned = _ORPHANED_DEFERRED if orphaned_queue is None else orphaned_queue
+    if getattr(state, "flushing", False):
         return
-    if not getattr(_LOCK_STATE, "deferred", None) and not _ORPHANED_DEFERRED:
+    if not getattr(state, "deferred", None) and not orphaned:
         return
     batch: list[Any] | None = None
+    lock_held = [False]
     try:
-        _LOCK_STATE.flushing = True
+        state.flushing = True
         while True:
-            pending = getattr(_LOCK_STATE, "deferred", None) or []
-            orphaned = _take_orphaned_deferred()
+            pending = getattr(state, "deferred", None) or []
             if not pending and not orphaned:
                 break
-            batch = list(pending) + orphaned
-            _LOCK_STATE.deferred = []
+            batch = list(pending)
+            state.deferred = []
+            if orphaned:
+                lock_held[0] = _ORPHANED_DEFERRED_LOCK.acquire()
+                if orphaned:
+                    (batch.extend(orphaned), orphaned.clear())
+                (_ORPHANED_DEFERRED_LOCK.release(), lock_held.__setitem__(0, False))
             made_progress = False
             while batch:
-                progressed = _run_deferred_callback(batch[0])
+                progressed = _run_deferred_callback(batch[0], lock_state=state)
                 batch.pop(0)
                 if progressed:
                     made_progress = True
-                    _LOCK_STATE.flush_count = getattr(_LOCK_STATE, "flush_count", 0) + 1
+                    state.flush_count = getattr(state, "flush_count", 0) + 1
+                    lock_held[0] = _ORPHANED_DEFERRED_LOCK.acquire()
+                    _GLOBAL_FLUSH_COUNT[0] += 1
+                    (_ORPHANED_DEFERRED_LOCK.release(), lock_held.__setitem__(0, False))
             if not made_progress:
                 break
-        _LOCK_STATE.flushing = False
+        state.flushing = False
     finally:
-        if batch and getattr(_LOCK_STATE, "deferred", None) is not batch:
-            deferred = getattr(_LOCK_STATE, "deferred", None)
+        if lock_held[0]:
+            (_ORPHANED_DEFERRED_LOCK.release(), lock_held.__setitem__(0, False))
+        if batch and getattr(state, "deferred", None) is not batch:
+            deferred = getattr(state, "deferred", None)
             if deferred is None:
-                _LOCK_STATE.deferred = list(batch)
+                state.deferred = list(batch)
             else:
                 deferred[:0] = batch
-        _LOCK_STATE.flushing = False
+        state.flushing = False
 
 
 class _OwnershipClaim:
@@ -776,12 +810,13 @@ def _shutdown_nonblocking(
     Falls back to ``real.shutdown()`` only for minimal test fakes whose
     ``shutdown`` signature accepts no ``wait`` parameter. ``on_start`` (if
     provided, and a C callable) runs on the same source line immediately
-    before ``shutdown`` is invoked so:
-    - a line-event interrupt before entering the shutdown line leaves
-      ``on_start`` uncalled (retry still calls ``shutdown`` once);
-    - a return-event interrupt or exception after ``shutdown`` ran leaves
-      ``on_start`` called (retry reaps workers without invoking ``shutdown``
-      a second time).
+    after ``shutdown`` returns (or raises ``Exception``):
+    - interrupts on any line outside ``shutdown`` invoke ``shutdown`` strictly
+      once;
+    - a ``BaseException`` (such as ``KeyboardInterrupt``) raised inside
+      ``shutdown`` leaves ``on_start`` uncalled so recovery fails safe
+      (at-least-once teardown; ``MpiPoolSession.shutdown`` is idempotent),
+      guaranteeing an entry-line interrupt can never skip pool shutdown.
     """
     fn: Any = real.shutdown
     try:
@@ -791,10 +826,15 @@ def _shutdown_nonblocking(
         )
     except (TypeError, ValueError):
         accepts_wait = True
-    if accepts_wait:
-        (on_start() if on_start is not None else None, fn(wait=False))
-    else:
-        (on_start() if on_start is not None else None, fn())
+    try:
+        if accepts_wait:
+            (fn(wait=False), on_start() if on_start is not None else None)
+        else:
+            (fn(), on_start() if on_start is not None else None)
+    except Exception:
+        if on_start is not None:
+            on_start()
+        raise
 
 
 def _run_sync_retire_fallback(
@@ -879,6 +919,18 @@ class _ReusableSession:
         self._failed_items_at_acquire = cache.failed_items
         ref = weakref.ref(self._lock_box, _drop_lock_box_ref)
         _ACTIVE_LOCK_BOXES[id(ref)] = ref
+
+    def __del__(self):
+        # Safety net for wrappers dropped before the caller receives them
+        # (for example, a KeyboardInterrupt on acquire()'s own return event).
+        if getattr(self, "_released", True) or getattr(self._real, "_reuse_pending_reap", False):
+            return
+        if sys.is_finalizing():
+            return
+        try:
+            self.shutdown()
+        except Exception:
+            pass
 
     @property
     def _inflight_submits(self) -> int:
@@ -1348,6 +1400,7 @@ class SessionReuseCache:
         retire_thread_done = _RETIRE_THREAD_DONE
         retire_thread_pool = _RETIRE_THREAD_POOL
         orphaned_deferred = _ORPHANED_DEFERRED
+        lock_state = _LOCK_STATE
         t: threading.Thread | None = None
         try:
 
@@ -1376,7 +1429,9 @@ class SessionReuseCache:
                             _shutdown()
                         finally:
                             try:
-                                _flush_deferred_on_thread_exit(orphaned_deferred)
+                                _flush_deferred_on_thread_exit(
+                                    orphaned_deferred, lock_state=lock_state
+                                )
                             finally:
                                 assert shutdown_done is not None
                                 shutdown_done.set()
@@ -1407,6 +1462,8 @@ class SessionReuseCache:
                             "remains after worker termination"
                         )
                     completed = True
+                except Exception as exc:
+                    _safe_log(f"[session-reuse] background pool retirement failed: {exc}")
                 finally:
                     try:
                         with _RETIRE_LOCK:
@@ -1430,11 +1487,11 @@ class SessionReuseCache:
                                     )
                     finally:
                         try:
-                            _flush_deferred_on_thread_exit(orphaned_deferred)
+                            _flush_deferred_on_thread_exit(orphaned_deferred, lock_state=lock_state)
                         finally:
                             with _RETIRE_LOCK:
                                 thread_done.set()
-                            _flush_deferred_on_thread_exit(orphaned_deferred)
+                            _flush_deferred_on_thread_exit(orphaned_deferred, lock_state=lock_state)
 
             t = threading.Thread(target=_dispose, daemon=True, name="session-reuse-retire")
 
@@ -1559,6 +1616,7 @@ class SessionReuseCache:
         thread_done = threading.Event()
         pending_queue = _PENDING_REAP_POOLS
         orphaned_deferred = _ORPHANED_DEFERRED
+        lock_state = _LOCK_STATE
         t: threading.Thread | None = None
         try:
             pids = getattr(real, "_reuse_worker_pids", ())
@@ -1585,6 +1643,8 @@ class SessionReuseCache:
                         reap_window, _ = _escalation_windows(timeout)
                         _recorded_workers_exited(real, time.monotonic() + reap_window)
                     completed = True
+                except Exception as exc:
+                    _safe_log(f"[session-reuse] background worker reaping failed: {exc}")
                 finally:
                     try:
                         with _RETIRE_LOCK:
@@ -1594,11 +1654,11 @@ class SessionReuseCache:
                                 )
                     finally:
                         try:
-                            _flush_deferred_on_thread_exit(orphaned_deferred)
+                            _flush_deferred_on_thread_exit(orphaned_deferred, lock_state=lock_state)
                         finally:
                             with _RETIRE_LOCK:
                                 thread_done.set()
-                            _flush_deferred_on_thread_exit(orphaned_deferred)
+                            _flush_deferred_on_thread_exit(orphaned_deferred, lock_state=lock_state)
 
             t = threading.Thread(target=_reap, daemon=True, name="session-reuse-reap")
 
@@ -1969,7 +2029,7 @@ class SessionReuseCache:
         if timeout is None:
             timeout = _RETIRE_TIMEOUT_S
         while True:
-            flushed_before = _flush_count()
+            flushed_before = _global_flush_count()
             waited_threads: set[threading.Thread] = set()
             waited_events: set[threading.Event] = set()
             drain_done: threading.Event | None = None
@@ -2067,21 +2127,25 @@ class SessionReuseCache:
                 t_done = threading.Event()
 
                 orphaned_deferred = _ORPHANED_DEFERRED
+                drain_lock_state = _LOCK_STATE
 
                 def _run_pool_shutdown(
                     pool: _PoolSession = p,
                     handoff: _ThreadHandoff = t_handoff,
                     done: threading.Event = t_done,
                     orphaned_queue: list[Any] = orphaned_deferred,
+                    lock_state: threading.local = drain_lock_state,
                 ) -> None:
                     if not handoff.claim_for_thread():
                         done.set()
                         return
                     try:
                         pool.shutdown()
+                    except Exception as exc:
+                        _safe_log(f"[session-reuse] drain pool shutdown failed: {exc}")
                     finally:
                         try:
-                            _flush_deferred_on_thread_exit(orphaned_queue)
+                            _flush_deferred_on_thread_exit(orphaned_queue, lock_state=lock_state)
                         finally:
                             done.set()
 
@@ -2244,7 +2308,7 @@ class SessionReuseCache:
                     if drain_done is not None and not drain_done.is_set():
                         _finalize_retire_event(drain_done, on_locked=_handoff_started_threads)
             _flush_deferred()
-            if _flush_count() == flushed_before:
+            if _global_flush_count() == flushed_before:
                 return
 
 

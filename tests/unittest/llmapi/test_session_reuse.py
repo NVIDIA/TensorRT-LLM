@@ -3845,9 +3845,156 @@ def test_submit_and_submit_sync_interrupt_during_error_handling_never_recaches(r
             assert real.shut
 
 
-def test_shutdown_nonblocking_return_event_interrupt_calls_shutdown_once(reuse_cache, monkeypatch):
-    """KeyboardInterrupt on real.shutdown's return event must not cause a second shutdown."""
+def test_shutdown_nonblocking_entry_and_return_event_interrupts(reuse_cache, monkeypatch):
+    """Entry-line interrupt inside shutdown() must retry; return-event interrupt fails safe."""
     monkeypatch.setattr(session_reuse, "_worker_start_time", lambda _pid: None)
+
+    class _IdempotentPool(_FakePool):
+        def __init__(self, n_workers, wait_shutdown=False, env_overrides=None):
+            super().__init__(n_workers, wait_shutdown=wait_shutdown, env_overrides=env_overrides)
+            self.call_count = 0
+            self.teardown_count = 0
+
+        def shutdown(self, wait=True):
+            self.call_count += 1
+            if not self.shut:
+                self.shut = True
+                self.teardown_count += 1
+
+    # Case 1: KeyboardInterrupt on the FIRST executable line inside real.shutdown()
+    # (before teardown starts). Recovery must keep needs_shutdown=True and retry on drain().
+    s1 = reuse_cache.acquire(_IdempotentPool, 2)
+    real1 = s1._real
+    real1._reuse_worker_pids = ((999999999, b"dummy-start"),)
+    s1.release_exit_joins()
+    entry_injected = [False]
+
+    def _inject_on_entry(frame, event, arg):
+        if event == "line" and frame.f_code.co_name == "shutdown" and not entry_injected[0]:
+            if frame.f_locals.get("self") is real1:
+                entry_injected[0] = True
+                raise KeyboardInterrupt("interrupt on shutdown entry")
+        return _inject_on_entry
+
+    with pytest.raises(KeyboardInterrupt):
+        with _restore_trace(_inject_on_entry):
+            s1.shutdown()
+
+    assert entry_injected[0]
+    assert not real1.shut
+    assert real1.call_count == 0
+    assert any(p is real1 and needs_sd for p, needs_sd, _ in session_reuse._PENDING_REAP_POOLS)
+    reuse_cache.drain()
+    assert real1.shut
+    assert real1.teardown_count == 1
+    assert real1.call_count == 1
+
+    # Case 2: KeyboardInterrupt on real.shutdown()'s return event inside pending-reap drain.
+    # Recovery keeps needs_shutdown=True (fail-safe at-least-once) and idempotent shutdown
+    # performs real teardown exactly once.
+    pool2 = _IdempotentPool(2, wait_shutdown=True)
+    pool2._reuse_worker_pids = ((999999999, b"dummy-start"),)
+    done2 = threading.Event()
+    session_reuse._RETIRE_EVENTS.append(done2)
+    return_injected = [False]
+
+    def _inject_on_return(frame, event, arg):
+        if event == "return" and frame.f_code.co_name == "shutdown" and not return_injected[0]:
+            if frame.f_locals.get("self") is pool2:
+                return_injected[0] = True
+                raise KeyboardInterrupt("interrupt on pending-reap shutdown return")
+        return _inject_on_return
+
+    with pytest.raises(KeyboardInterrupt):
+        with _restore_trace(_inject_on_return):
+            session_reuse._drain_pending_reap_pools([(pool2, True, False)], done2, 1.0)
+
+    assert return_injected[0]
+    assert pool2.shut
+    assert pool2.teardown_count == 1
+    assert any(p is pool2 and needs_sd for p, needs_sd, _ in session_reuse._PENDING_REAP_POOLS)
+    reuse_cache.drain()
+    assert pool2.shut
+    assert pool2.teardown_count == 1
+
+
+def test_flush_deferred_orphaned_queue_interrupt_every_line_preserves_callbacks(reuse_cache):
+    """Interrupt on any line of _flush_deferred() must never drop _ORPHANED_DEFERRED entries."""
+    lines: list[int] = []
+    outer_frame: list[object] = [None]
+
+    def _rec(frame, event, arg):
+        if frame.f_code.co_name == "_flush_deferred":
+            if event == "call" and outer_frame[0] is None:
+                outer_frame[0] = frame
+            elif event == "line" and frame is outer_frame[0]:
+                lines.append(frame.f_lineno)
+        return _rec
+
+    s_probe = reuse_cache.acquire(_FakePool, 2)
+    session_reuse._ORPHANED_DEFERRED.append((s_probe.shutdown, (id(s_probe), "shutdown")))
+    with _restore_trace(_rec):
+        session_reuse._flush_deferred()
+    assert s_probe._released
+    reuse_cache.drain()
+    assert lines
+
+    for idx, target_line in enumerate(lines):
+        s = reuse_cache.acquire(_FakePool, 2)
+        real = s._real
+        session_reuse._ORPHANED_DEFERRED.clear()
+        session_reuse._LOCK_STATE.deferred = []
+        session_reuse._ORPHANED_DEFERRED.append((s.shutdown, (id(s), "shutdown")))
+        seen = [0]
+        inj_frame: list[object] = [None]
+
+        def _inject(frame, event, arg, ti=idx, tl=target_line):
+            if frame.f_code.co_name == "_flush_deferred":
+                if event == "call" and inj_frame[0] is None:
+                    inj_frame[0] = frame
+                elif event == "line" and frame is inj_frame[0]:
+                    cur = seen[0]
+                    seen[0] += 1
+                    if cur == ti:
+                        assert frame.f_lineno == tl
+                        raise KeyboardInterrupt(f"interrupt _flush_deferred:{tl}")
+            return _inject
+
+        with pytest.raises(KeyboardInterrupt):
+            with _restore_trace(_inject):
+                session_reuse._flush_deferred()
+
+        reuse_cache.drain()
+        assert s._released, f"_flush_deferred:{target_line} dropped orphaned deferred callback"
+        assert real.shut, f"_flush_deferred:{target_line} left pool un-shutdown after drain()"
+
+
+def test_drain_loops_when_background_shutdown_thread_returns_another_pool(reuse_cache):
+    """A pool returned to cache by a background drain thread's deferred finalizer must also drain."""
+    s_keep = reuse_cache.acquire(_FakePool, 2)
+    keep_pool = s_keep._real
+    s_drain = reuse_cache.acquire(_FakePool, 3)
+    drain_pool = s_drain._real
+
+    def _shutdown_triggering_deferred(wait=True):
+        drain_pool.shut = True
+        with session_reuse._RETIRE_LOCK:
+            # Simulates cyclic GC invoking s_keep.shutdown() while the drain thread holds a lock.
+            s_keep.shutdown()
+            assert len(getattr(session_reuse._LOCK_STATE, "deferred", []) or ()) == 1
+
+    drain_pool.shutdown = _shutdown_triggering_deferred
+    s_drain.shutdown()
+    assert 3 in reuse_cache._pools
+
+    reuse_cache.drain()
+    assert reuse_cache._pools == {}
+    assert drain_pool.shut
+    assert keep_pool.shut
+
+
+def test_acquire_own_return_event_interrupt_cleans_up_pool(reuse_cache):
+    """KeyboardInterrupt on acquire()'s own return event must still release the pool via __del__."""
 
     class _CountingPool(_FakePool):
         def __init__(self, n_workers, wait_shutdown=False, env_overrides=None):
@@ -3858,68 +4005,56 @@ def test_shutdown_nonblocking_return_event_interrupt_calls_shutdown_once(reuse_c
             self.shutdown_calls += 1
             self.shut = True
 
-    # Case 1: dead-pool shutdown path (_retire_dead -> _shutdown_nonblocking).
-    s = reuse_cache.acquire(_CountingPool, 2)
-    real = s._real
-    real._reuse_worker_pids = ((999999999, b"dummy-start"),)
-    s.release_exit_joins()
+    created: list[_CountingPool] = []
+
+    def _make_pool(*args, **kwargs):
+        p = _CountingPool(*args, **kwargs)
+        created.append(p)
+        return p
 
     injected = [False]
 
-    def _inject_on_return(frame, event, arg):
-        if event == "return" and frame.f_code.co_name == "shutdown" and not injected[0]:
-            if frame.f_locals.get("self") is real:
-                injected[0] = True
-                raise KeyboardInterrupt("interrupt on shutdown return")
-        return _inject_on_return
+    def _inject_acquire_return(frame, event, arg):
+        if event == "return" and frame.f_code.co_name == "acquire" and not injected[0]:
+            injected[0] = True
+            raise KeyboardInterrupt("interrupt on acquire return")
+        return _inject_acquire_return
 
     with pytest.raises(KeyboardInterrupt):
-        with _restore_trace(_inject_on_return):
-            s.shutdown()
+        with _restore_trace(_inject_acquire_return):
+            reuse_cache.acquire(_make_pool, 2)
 
     assert injected[0]
-    assert real.shutdown_calls == 1
+    assert len(created) == 1
+    gc.collect()
     reuse_cache.drain()
-    assert real.shutdown_calls == 1
-
-    # Case 2: pending-reap drain path (_drain_pending_reap_pools -> re-enqueued with needs_shutdown=False).
-    pool2 = _CountingPool(2, wait_shutdown=True)
-    pool2._reuse_worker_pids = ((999999999, b"dummy-start"),)
-    done2 = threading.Event()
-    session_reuse._RETIRE_EVENTS.append(done2)
-    injected2 = [False]
-
-    def _inject_on_return2(frame, event, arg):
-        if event == "return" and frame.f_code.co_name == "shutdown" and not injected2[0]:
-            if frame.f_locals.get("self") is pool2:
-                injected2[0] = True
-                raise KeyboardInterrupt("interrupt on pending-reap shutdown return")
-        return _inject_on_return2
-
-    with pytest.raises(KeyboardInterrupt):
-        with _restore_trace(_inject_on_return2):
-            session_reuse._drain_pending_reap_pools([(pool2, True, False)], done2, 1.0)
-
-    assert injected2[0]
-    assert pool2.shutdown_calls == 1
-    assert any(p is pool2 and not needs_sd for p, needs_sd, _ in session_reuse._PENDING_REAP_POOLS)
-    reuse_cache.drain()
-    assert pool2.shutdown_calls == 1
+    assert created[0].shutdown_calls == 1
 
 
 def test_reuse_cache_fixture_does_not_swallow_outer_retire_thread_fallback(monkeypatch):
-    """An outer background retire thread must write fallback state to its own container."""
+    """Outer background retire thread fallback and thread-local deferred callbacks survive fixture swap."""
     outer_pending: list = []
     outer_threads: list = []
     outer_done: dict = {}
     outer_pool: dict = {}
+    outer_orphaned: list = []
+    outer_lock_state = threading.local()
     monkeypatch.setattr(session_reuse, "_PENDING_REAP_POOLS", outer_pending)
     monkeypatch.setattr(session_reuse, "_RETIRE_THREADS", outer_threads)
     monkeypatch.setattr(session_reuse, "_RETIRE_THREAD_DONE", outer_done)
     monkeypatch.setattr(session_reuse, "_RETIRE_THREAD_POOL", outer_pool)
+    monkeypatch.setattr(session_reuse, "_ORPHANED_DEFERRED", outer_orphaned)
+    monkeypatch.setattr(session_reuse, "_LOCK_STATE", outer_lock_state)
 
     entered = threading.Event()
     release_outer = threading.Event()
+    outer_cache = SessionReuseCache()
+    monkeypatch.setenv("TRTLLM_TEST_REUSE_SESSION", "1")
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    monkeypatch.setattr(session_reuse, "_prefetcher", lambda: None)
+    monkeypatch.setattr(session_reuse, "submit_sync_per_worker", lambda _s, _fn: None)
+    outer_victim = outer_cache.acquire(_FakePool, 4)
+    outer_victim_pool = outer_victim._real
 
     class _BlockingPool(_FakePool):
         def __init__(self):
@@ -3927,6 +4062,10 @@ def test_reuse_cache_fixture_does_not_swallow_outer_retire_thread_fallback(monke
             self.shutdown_calls = 0
 
         def release_exit_joins(self):
+            with session_reuse._RETIRE_LOCK:
+                # Queue a deferred callback on this thread's outer_lock_state BEFORE
+                # the inner reuse_cache fixture replaces session_reuse._LOCK_STATE.
+                outer_victim.shutdown()
             entered.set()
             assert release_outer.wait(timeout=5.0)
             raise RuntimeError("outer retire failed")
@@ -3949,4 +4088,7 @@ def test_reuse_cache_fixture_does_not_swallow_outer_retire_thread_fallback(monke
 
     assert any(p is pool and needs_sd for p, needs_sd, _ in outer_pending)
     session_reuse._reap_retires()
+    outer_cache.drain()
     assert pool.shutdown_calls == 1
+    assert outer_victim._released
+    assert outer_victim_pool.shut
