@@ -4344,10 +4344,9 @@ class PyExecutor:
     def terminal_cleanup(self, *, local_safe: bool = True) -> None:
         """Collectively release model resources after all worker threads stop.
 
-        Every rank completes local graph preparation for every engine, joins
-        every load-balancer collective preflight in the same order, closes
-        collective model workspaces, and then releases rank-local state and
-        process caches.
+        Every rank first completes local graph preparation for every engine,
+        then participates in every manager preflight/collective in the same
+        order. Rank-local model and FC12 cache release happens only afterwards.
         """
         engines = getattr(self, "_terminal_model_engines", ())
         if not engines:
@@ -4386,12 +4385,6 @@ class PyExecutor:
             raise RuntimeError(
                 "MoE load-balancer collective shutdown was not safe on every rank"
             )
-
-        for engine in engines:
-            close_ws = getattr(engine, "_close_collective_model_workspaces",
-                               None)
-            if callable(close_ws):
-                close_ws()
 
         local_errors = []
         for engine in engines:

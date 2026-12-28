@@ -1268,18 +1268,6 @@ class MuseSparkOpenModel(DecoderModel):
         )
         self.dtype = config.torch_dtype
 
-    def close_finalize_allreduce_workspace(self) -> None:
-        """Collectively release the TP finalize+all-reduce IPC workspace after graph teardown."""
-        ws = getattr(self, "finalize_allreduce_workspace", None)
-        if ws is None:
-            return
-        self.finalize_allreduce_workspace = None
-        for layer in getattr(self, "layers", ()):
-            ff = getattr(layer, "feed_forward", None)
-            if ff is not None and getattr(ff, "finalize_allreduce_workspace", None) is ws:
-                ff.finalize_allreduce_workspace = None
-        ws.close()
-
     def forward(
         self,
         attn_metadata: AttentionMetadata,

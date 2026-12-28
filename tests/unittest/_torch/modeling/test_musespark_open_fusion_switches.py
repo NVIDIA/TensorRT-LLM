@@ -124,32 +124,6 @@ def test_other_dtypes_and_devices_are_not(device):
     assert not modeling._finalize_allreduce_supported(_mapping(), BF16, _layers())
 
 
-def test_close_finalize_allreduce_workspace_clears_model_and_layer_refs():
-    closed = []
-
-    class _FakeWorkspace:
-        def close(self):
-            closed.append(True)
-
-    ws = _FakeWorkspace()
-    model = modeling.MuseSparkOpenModel.__new__(modeling.MuseSparkOpenModel)
-    torch.nn.Module.__init__(model)
-    model.finalize_allreduce_workspace = ws
-    model.layers = torch.nn.ModuleList()
-    for _ in range(2):
-        layer = torch.nn.Module()
-        layer.feed_forward = SimpleNamespace(finalize_allreduce_workspace=ws)
-        model.layers.append(layer)
-
-    model.close_finalize_allreduce_workspace()
-    assert closed == [True]
-    assert model.finalize_allreduce_workspace is None
-    assert all(layer.feed_forward.finalize_allreduce_workspace is None for layer in model.layers)
-    # Idempotent on repeated calls.
-    model.close_finalize_allreduce_workspace()
-    assert closed == [True]
-
-
 def test_kimi_k3_identity_rope_clear_releases_superseded_and_active(monkeypatch):
     import ast
     from pathlib import Path

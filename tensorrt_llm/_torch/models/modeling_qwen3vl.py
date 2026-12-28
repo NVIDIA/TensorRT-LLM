@@ -8,7 +8,18 @@ import re
 import weakref
 from collections import OrderedDict
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    List,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+    overload,
+)
 from typing import Mapping as TypingMapping
 
 import numpy as np
@@ -1010,6 +1021,12 @@ class _RotaryPosEmbCacheDescriptor:
     def __init__(self, *, maxsize: int = 1024, max_bytes: int = 64 << 20) -> None:
         self._maxsize = maxsize
         self._max_bytes = max_bytes
+
+    @overload
+    def __get__(self, instance: None, owner: type) -> "_RotaryPosEmbCacheDescriptor": ...
+
+    @overload
+    def __get__(self, instance: "Qwen3VisionModel", owner: type) -> "_BoundedRotaryPosEmbCache": ...
 
     def __get__(
         self, instance: Optional["Qwen3VisionModel"], owner: type

@@ -1171,19 +1171,7 @@ class ModelEngine:
             raise prepare_error
         if not manager_safe:
             raise RuntimeError("MoE load-balancer collective shutdown was not safe on every rank")
-        self._close_collective_model_workspaces()
         self.finish_cleanup()
-
-    def _close_collective_model_workspaces(self) -> None:
-        """Close model-owned collective IPC workspaces during rank-aligned terminal teardown."""
-        model = getattr(self, "model", None)
-        modules_fn = getattr(model, "modules", None) if model is not None else None
-        if not callable(modules_fn):
-            return
-        for module in modules_fn():
-            close_ws = getattr(module, "close_finalize_allreduce_workspace", None)
-            if callable(close_ws):
-                close_ws()
 
     def __del__(self) -> None:
         """Best-effort rank-local cleanup during garbage collection."""

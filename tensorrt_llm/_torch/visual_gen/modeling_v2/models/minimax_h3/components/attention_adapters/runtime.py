@@ -18,30 +18,67 @@ _V = TypeVar("_V")
 
 
 class BoundedPlanDict(OrderedDict[_K, _V], Generic[_K, _V]):
-    """OrderedDict with bounded LRU eviction when new keys are inserted."""
+    """OrderedDict with bounded LRU eviction for non-captured entries.
+
+    Entries touched while CUDA stream capture is active are pinned so eager
+    calls cannot evict a plan or graph wrapper whose device buffers a captured
+    CUDA graph replays. ``clear()`` releases both pinned and unpinned entries
+    during graph teardown / ``cleanup()``.
+    """
 
     def __init__(self, max_entries: int) -> None:
         if max_entries < 1:
             raise ValueError(f"max_entries must be >= 1, got {max_entries}.")
         super().__init__()
         self.max_entries = max_entries
+        self._pinned: set[_K] = set()
+
+    @staticmethod
+    def _is_capturing() -> bool:
+        import torch
+
+        return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+
+    def _pin_if_capturing(self, key: _K) -> None:
+        if self._is_capturing():
+            self._pinned.add(key)
+
+    def _evict_unpinned(self) -> None:
+        unpinned_count = len(self) - len(self._pinned)
+        if unpinned_count <= self.max_entries:
+            return
+        to_evict: list[_K] = []
+        for candidate in self:
+            if candidate not in self._pinned:
+                to_evict.append(candidate)
+                unpinned_count -= 1
+                if unpinned_count <= self.max_entries:
+                    break
+        for candidate in to_evict:
+            super().__delitem__(candidate)
 
     def __getitem__(self, key: _K) -> _V:
         value = super().__getitem__(key)
+        self._pin_if_capturing(key)
         self.move_to_end(key)
         return value
 
     def get(self, key: _K, default: Any = None) -> Any:
         if key in self:
+            self._pin_if_capturing(key)
             self.move_to_end(key)
             return super().__getitem__(key)
         return default
 
     def __setitem__(self, key: _K, value: _V) -> None:
         super().__setitem__(key, value)
+        self._pin_if_capturing(key)
         self.move_to_end(key)
-        while len(self) > self.max_entries:
-            self.popitem(last=False)
+        self._evict_unpinned()
+
+    def clear(self) -> None:
+        self._pinned.clear()
+        super().clear()
 
 
 class H3SharedResource(Protocol):

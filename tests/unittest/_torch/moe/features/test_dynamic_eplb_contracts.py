@@ -671,7 +671,6 @@ def test_model_engine_cleanup_shuts_manager_after_graphs_while_model_is_alive():
         {
             "prepare_cleanup",
             "shutdown_moe_load_balancer",
-            "_close_collective_model_workspaces",
             "finish_cleanup",
             "_release_model_loader",
             "cleanup",
@@ -723,7 +722,6 @@ def test_model_engine_prepare_failure_participates_in_unsafe_preflight():
         {
             "prepare_cleanup",
             "shutdown_moe_load_balancer",
-            "_close_collective_model_workspaces",
             "finish_cleanup",
             "_release_model_loader",
             "cleanup",
@@ -840,9 +838,6 @@ def test_executor_terminal_cleanup_is_three_phase_and_stream_scoped(monkeypatch)
             events.append(("collective", self.name, local_safe))
             return local_safe
 
-        def _close_collective_model_workspaces(self):
-            events.append(("close_ws", self.name))
-
         def finish_cleanup(self):
             events.append(("finish", self.name))
 
@@ -858,8 +853,6 @@ def test_executor_terminal_cleanup_is_three_phase_and_stream_scoped(monkeypatch)
         ("prepare", "second"),
         ("collective", "first", True),
         ("collective", "second", True),
-        ("close_ws", "first"),
-        ("close_ws", "second"),
         ("finish", "first"),
         ("finish", "second"),
         ("cache", 3, 99),
@@ -908,9 +901,6 @@ def test_executor_terminal_cleanup_propagates_prepare_failure_to_all_managers(mo
         def shutdown_moe_load_balancer(self, *, local_safe):
             events.append(("collective", self.name, local_safe))
             return local_safe
-
-        def _close_collective_model_workspaces(self):
-            events.append(("close_ws", self.name))
 
         def finish_cleanup(self):
             events.append(("finish", self.name))

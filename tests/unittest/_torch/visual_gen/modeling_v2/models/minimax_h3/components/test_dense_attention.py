@@ -1298,13 +1298,13 @@ def test_h3_attention_runtime_lru_eviction_and_validation() -> None:
             with pytest.raises(ValueError, match=f"{kwarg} must be >= 1"):
                 cache_cls(**{kwarg: invalid})
         cap1 = cache_cls(**{kwarg: 1})
-        mapping = (
-            cap1.state.setdefault("v2_flashinfer_plans", {})
-            if isinstance(cap1, H3FlashInferCache)
-            else getattr(cap1, "plans", None)
-            if hasattr(cap1, "plans")
-            else cap1.graphs
-        )
+        mapping: dict[tuple[object, ...], object]
+        if isinstance(cap1, H3FlashInferCache):
+            mapping = cap1.state.setdefault("v2_flashinfer_plans", {})
+        elif isinstance(cap1, H3CudnnCache):
+            mapping = cap1.graphs
+        else:
+            mapping = cap1.plans
         mapping[("k1",)] = 1
         mapping[("k2",)] = 2
         assert list(mapping.keys()) == [("k2",)]
@@ -1344,6 +1344,22 @@ def test_h3_attention_runtime_lru_eviction_and_validation() -> None:
     for idx in range(4):
         fi_plans_after[(idx,)] = idx
     assert list(fi_plans_after.keys()) == [(2,), (3,)]
+
+    # Entries accessed during CUDA graph capture are pinned against eager LRU eviction
+    # and released only on cleanup().
+    pinned_fi = H3FlashInferCache(max_plans=2)
+    pinned_plans = pinned_fi.state.setdefault("v2_flashinfer_plans", {})
+    pinned_plans[("captured",)] = "graph_wrapper"
+    with patch.object(type(pinned_plans), "_is_capturing", staticmethod(lambda: True)):
+        assert pinned_plans.get(("captured",)) == "graph_wrapper"
+    pinned_plans[("eager1",)] = 1
+    pinned_plans[("eager2",)] = 2
+    pinned_plans[("eager3",)] = 3
+    assert ("captured",) in pinned_plans
+    assert ("eager1",) not in pinned_plans
+    assert ("eager2",) in pinned_plans and ("eager3",) in pinned_plans
+    pinned_fi.cleanup()
+    assert not pinned_fi.state
 
 
 @pytest.mark.cpu_only
