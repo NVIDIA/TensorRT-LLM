@@ -617,7 +617,7 @@ migration. The legacy hook will be removed after those targets move to
 
 Pass `fmha_libs` to `create_attention()` or `TrtllmAttention` to supply the
 layer's complete ordered base list. Its entries are names registered with
-`@fmha_lib("name")` or FMHA classes that accept the owning attention in their
+`@fmha_lib("name")` or FMHA classes that accept an `AttentionLayerConfig` in their
 constructor. `None` selects the defaults, while `[]` selects an empty base
 list. The resolver places legacy `prepended_fmha_lib_classes` before the
 resolved base candidates and keeps the first occurrence of each class.
@@ -634,6 +634,34 @@ Decoder startup no longer calls `Fmha.can_prewarm()` or `Fmha.prewarm()`.
 For model-specific decode kernels, implement
 `prewarm_decode_kernels(max_num_tokens: int, verify_batches: bool) -> int`
 on the model module. Return the number of kernels that the module compiled.
+
+**Generating native FMHA layer parameters**
+
+`FmhaParams.attn` holds the layer's `AttentionLayerConfig` from `backends/layer_config.py`.
+During configuration, CMake runs `scripts/generate_fmha_params.py` to generate
+the fields of `AttentionLayerParams` and the nanobind code that reads them.
+The script scans the Python source without importing TensorRT-LLM.
+
+- Keep settings that only Python backends use in an `AttentionLayerConfigExtension`.
+  For example, Python can read `self.attn.compress_ratio` from the DeepSeek-V4 extension.
+  The generator cannot discover fields that `__getattr__` resolves at runtime.
+- For a value that C++ needs, declare a typed field or property on `AttentionLayerConfig`.
+  Give the property a name that differs from the extension field.
+  Define a default for layers without the extension. The native reader loads every generated field on each call.
+- The generator scans the C++ files in `TRTLLM_FMHA_PARAMS_USAGE_SOURCES` for `attn.<name>` reads.
+  It emits the selected fields in Python declaration order.
+  It maps `int` to `std::int64_t`, `bool` to `bool`, and `float` to `double`.
+  For example, the return type of `kv_lora_rank` is `int | None`, which generates `std::optional<std::int64_t>`.
+
+Set `BUILD_DIR` to an existing CMake build directory.
+Run this check from the repository root to detect stale generated files.
+
+```bash
+python3 scripts/generate_fmha_params.py --check --out-dir "$BUILD_DIR/tensorrt_llm/generated/tensorrt_llm/thop"
+```
+
+After a schema change, rerun CMake to regenerate the includes.
+Inspect `attention_layer_params_fields.inc` and `fmha_params_update.inc` for changes to the fields and their readers.
 
 The native attention op exposes each of its kernel libraries as its own FMHA
 library: `TrtllmGenFmha`, `FlashMlaFmha`, `XqaFmha`, `FmhaV2Fmha`, `MmhaFmha`
@@ -759,7 +787,7 @@ a full BF16 `output`; callers that set them must read the result accordingly:
   that applies the gate may write the gated output as E4M3 at o_proj's static
   input scale into `output_fp8` and leave `output` unwritten. The caller then
   feeds `output_fp8` to o_proj; `output` holds stale data.
-- `context_last_rows_only` (a `TrtllmAttention` field the model sets, e.g. the
+- `context_last_rows_only` (an `AttentionLayerConfig` field the model sets, e.g. the
   Qwen3.5 MTP layer): in a context-only step with paged context FMHA, the native
   context attention computes only each request's last output row, against the
   full KV, and writes zeros to the other rows; every row's K / V is still
