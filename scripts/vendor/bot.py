@@ -25,16 +25,20 @@ from pathlib import Path
 if __package__:
     from . import manage, metadata, promote
     from .diagnostics import Diagnostic, field
+    from .promote import _pages
 else:
     import manage
     import metadata
     import promote
     from diagnostics import Diagnostic, field
+    from promote import _pages
 
 _LOG = logging.getLogger("vendor-bot")
 _STATE_FILE = "state.sqlite"
 _STOP = threading.Event()
 _HEARTBEAT_SECONDS = 30
+_REVIEW_URL = "https://tensorrt-llm-review-bot.sc2-paas.nvidia.com/api/review"
+_REVIEW_TIMEOUT = 10
 _FEEDBACK_KEY = re.compile(r"<!-- vendor-bot-feedback:v1 ([0-9a-f]{64}) -->")
 _FEEDBACK_BASE = re.compile(r"<!-- vendor-bot-base:v1 ([^\s<>]+) -->")
 
@@ -58,9 +62,16 @@ def _now() -> str:
 def _summary(error: object) -> str:
     """Keep diagnostics single-line; exclude YAML excerpts and authentication secrets."""
     text = str(error).splitlines()[0] if str(error) else type(error).__name__
-    for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
-        if os.environ.get(name):
-            text = text.replace(os.environ[name], "[REDACTED]")
+    for name in (
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_ENTERPRISE_TOKEN",
+        "GITHUB_ENTERPRISE_TOKEN",
+        "INFERENCE_API_KEY",
+    ):
+        secret = os.environ.get(name, "").strip()
+        if secret:
+            text = text.replace(secret, "[REDACTED]")
     text = re.sub(r"https?://[^\s/]+@", "https://[REDACTED]@", text)
     text = re.sub(r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)", "[REDACTED]", text)
     text = re.sub(r"(?i)(authorization\s*[:=]\s*).+", r"\1[REDACTED]", text)
@@ -205,19 +216,6 @@ class Progress:
         finally:
             finished.set()
             thread.join()
-
-
-def _pages(gh: promote.GitHub, endpoint: str) -> Iterator[dict]:
-    separator = "&" if "?" in endpoint else "?"
-    page = 1
-    while True:
-        values = gh.api(f"{endpoint}{separator}per_page=100&page={page}")
-        if not isinstance(values, list):
-            raise ValueError(f"Expected a list from {endpoint}.")
-        yield from values
-        if len(values) < 100:
-            return
-        page += 1
 
 
 class Monitor:
@@ -910,6 +908,54 @@ class Monitor:
             timeout=3600,
         )
 
+    def _request_agent_review(self, number: int) -> None:
+        """Make at most one advisory review request for a new promotion PR."""
+        # The review API accepts only PR numbers in NVIDIA/TensorRT-LLM.
+        key = os.environ.get("INFERENCE_API_KEY", "").strip()
+        if not key or self.gh.consumer_repo.lower() != "nvidia/tensorrt-llm":
+            return
+        if "\n" in key or "\r" in key:
+            _LOG.warning("PR #%d: review request skipped (invalid credential)", number)
+            return
+        # Disable curl configuration and pass the bearer header only through stdin.
+        try:
+            result = subprocess.run(
+                [
+                    "curl",
+                    "-q",
+                    "--silent",
+                    "--max-time",
+                    str(_REVIEW_TIMEOUT),
+                    "--output",
+                    os.devnull,
+                    "--write-out",
+                    "%{http_code}",
+                    "--header",
+                    "Content-Type: application/json",
+                    "--header",
+                    "@-",
+                    "--data",
+                    json.dumps({"prs": [number]}),
+                    _REVIEW_URL,
+                ],
+                input=f"Authorization: Bearer {key}\n",
+                env=manage._subprocess_environment(),
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=_REVIEW_TIMEOUT,
+            )
+        except (OSError, subprocess.TimeoutExpired, UnicodeError) as error:
+            _LOG.warning("PR #%d: review request failed (%s)", number, type(error).__name__)
+            return
+        if result.returncode:
+            _LOG.warning("PR #%d: review request failed (curl exit %d)", number, result.returncode)
+        elif re.fullmatch(r"2[0-9]{2}", result.stdout):
+            _LOG.info("PR #%d: requested agent review", number)
+        else:
+            status = result.stdout if re.fullmatch(r"[0-9]{3}", result.stdout) else "unknown"
+            _LOG.warning("PR #%d: review request failed (HTTP %s)", number, status)
+
     def _publish(self, arguments: argparse.Namespace, plan: promote.Promotion) -> None:
         number = plan.number
         if plan.completed_pr is not None:
@@ -921,7 +967,7 @@ class Monitor:
             return
         self.progress.operation("publishing_promotion", number)
         self._transition(number, "promoting", "create or resume verified lock-only promotion")
-        followup = promote._publish(arguments, self.gh, plan)
+        followup = promote._publish(arguments, self.gh, plan, on_created=self._request_agent_review)
         self.store.put(f"promotion:{number}", followup["number"])
         latest = self.gh.get(f"{self.prefix}/pulls/{followup['number']}")
         if latest.get("merged"):
@@ -1121,6 +1167,7 @@ def _initialize_workdir(path: Path) -> None:
         raise ValueError("Workdir must be owned by the current user.")
     result = subprocess.run(
         ["git", "-C", str(path), "rev-parse", "--is-inside-work-tree"],
+        env=manage._subprocess_environment(),
         capture_output=True,
         text=True,
     )

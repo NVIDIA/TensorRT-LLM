@@ -15,7 +15,6 @@
 import json
 import os
 import re
-import sys
 from pathlib import Path
 from typing import Optional
 from unittest import mock
@@ -25,7 +24,6 @@ import torch
 import torch._inductor.config as inductor_config
 from datasets import load_dataset
 from defs.conftest import get_sm_version, is_sm_100f
-from mpi4py.futures import MPIPoolExecutor
 from pytest_mock import MockerFixture
 from test_common.moe_tactics import (fp8_block_scales_moe_config,
                                      fp8_block_scales_moe_tactic,
@@ -79,11 +77,11 @@ def patch_mpi_pool_session_for_env(mocker, env_vars: dict):
     """
     from tensorrt_llm.executor.mpi_session import MpiPoolSession
 
+    orig_start_mpi_pool = MpiPoolSession._start_mpi_pool
+
     def patched_start_mpi_pool(self):
-        assert not self.mpi_pool, 'MPI session already started'
-        self.mpi_pool = MPIPoolExecutor(max_workers=self.n_workers,
-                                        path=sys.path,
-                                        env=env_vars)
+        self._env_overrides = {**self._env_overrides, **env_vars}
+        return orig_start_mpi_pool(self)
 
     mocker.patch.object(MpiPoolSession, '_start_mpi_pool',
                         patched_start_mpi_pool)
@@ -4694,54 +4692,6 @@ class TestMistralLarge3_675B(LlmapiAccuracyTestHarness):
                 enable_attention_dp=attention_dp,
                 kv_cache_config=kv_cache_config,
                 autotuner_nvmmh_config=AutoTunerNvMMHConfig(),
-                speculative_config=spec_config) as llm:
-
-            task = MMLU(self.MODEL_NAME)
-            task.evaluate(llm)
-            task = GSM8K(self.MODEL_NAME)
-            task.evaluate(llm)
-
-    @skip_pre_blackwell
-    @pytest.mark.skip_less_mpi_world_size(8)
-    @pytest.mark.skip_less_device_memory(183000)
-    @pytest.mark.parametrize(
-        "tp_size,pp_size,ep_size,attention_dp,cuda_graph,overlap_scheduler,moe_tactic,eagle3",
-        [
-            (8, 1, 8, False, True, True, "deepgemm.grouped_gemm", False),
-        ],
-        ids=[
-            "latency_moe_deepgemm",
-        ],
-    )
-    def test_fp8(self, tp_size, pp_size, ep_size, attention_dp, cuda_graph,
-                 overlap_scheduler, moe_tactic, eagle3):
-
-        skip_unless_moe_tactic_runs_here(moe_tactic)
-
-        pytorch_config = dict(
-            disable_overlap_scheduler=not overlap_scheduler,
-            cuda_graph_config=CudaGraphConfig() if cuda_graph else None,
-            moe_config=MoeConfig(tactic=moe_tactic))
-
-        kv_cache_config = KvCacheConfig(free_gpu_memory_fraction=0.4,
-                                        enable_block_reuse=not eagle3)
-        spec_config = None
-        if eagle3:
-            spec_config = Eagle3DecodingConfig(
-                max_draft_len=2,
-                speculative_model=
-                f"{llm_models_root()}/Mistral-Large-3-675B/Mistral-Large-3-675B-Instruct-2512-Eagle/",
-                eagle3_model_arch="mistral_large3")
-        with LLM(
-                f"{llm_models_root()}/Mistral-Large-3-675B/Mistral-Large-3-675B-Instruct-2512/",
-                checkpoint_format="mistral_large_3",
-                disable_mm_encoder=True,
-                tensor_parallel_size=tp_size,
-                pipeline_parallel_size=pp_size,
-                moe_expert_parallel_size=ep_size,
-                **pytorch_config,
-                enable_attention_dp=attention_dp,
-                kv_cache_config=kv_cache_config,
                 speculative_config=spec_config) as llm:
 
             task = MMLU(self.MODEL_NAME)

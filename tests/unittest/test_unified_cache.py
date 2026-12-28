@@ -4,6 +4,7 @@
 import os
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -14,21 +15,28 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from tensorrt_llm import _bootstrap, _flashinfer_ccache
+from tensorrt_llm import _bootstrap, _flashinfer_ccache, _local_cache
 from tensorrt_llm.executor import mpi_session
 
 pytestmark = pytest.mark.cpu_only
 
 
 @pytest.fixture(autouse=True)
-def _clear_cache_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+def _clear_cache_environment(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.delenv(_bootstrap._UNIFIED_CACHE_ROOT_ENV, raising=False)
+    monkeypatch.delenv(_bootstrap._LOCAL_CACHE_ROOT_ENV, raising=False)
     monkeypatch.delenv(_bootstrap._TRTLLM_DG_DUMP_CUBIN_ENV, raising=False)
     monkeypatch.delenv("TRTLLM_DEEP_GEMM_CACHE_PER_PROCESS", raising=False)
     monkeypatch.delenv("TRTLLM_FLASHINFER_WORKSPACE_MANAGED", raising=False)
     monkeypatch.delenv("TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS", raising=False)
     for name in _bootstrap._UNIFIED_CACHE_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
+    locks_before = len(_local_cache._held_locks)
+    _local_cache._managed_paths.clear()
+    yield
+    while len(_local_cache._held_locks) > locks_before:
+        os.close(_local_cache._held_locks.pop())
+    _local_cache._managed_paths.clear()
 
 
 def test_unified_cache_is_disabled_without_root() -> None:
@@ -472,3 +480,323 @@ def test_mpi_pool_flashinfer_isolation_respects_unified_cache_configuration(
             mpi_session._WORKER_ENV_BOOTSTRAP + mpi_session._WORKER_SERVER_MAIN,
         ]
         assert worker_env["FLASHINFER_WORKSPACE_BASE"] == expected_workspace
+
+
+def test_local_cache_disabled_when_unset_or_blank(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert _local_cache.setup() is None
+    monkeypatch.setenv(_bootstrap._LOCAL_CACHE_ROOT_ENV, "   ")
+    _bootstrap._setup_unified_cache()
+    assert "TRITON_CACHE_DIR" not in os.environ
+    assert "TORCHINDUCTOR_CACHE_DIR" not in os.environ
+
+
+def test_local_cache_isolates_triton_and_inductor_alongside_unified_cache(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    local_root = tmp_path / "local"
+    shared_root = tmp_path / "shared"
+    monkeypatch.setenv(_bootstrap._LOCAL_CACHE_ROOT_ENV, str(local_root))
+    monkeypatch.setenv(_bootstrap._UNIFIED_CACHE_ROOT_ENV, str(shared_root))
+
+    _bootstrap._setup_unified_cache()
+
+    worker0 = local_root / "worker-0"
+    assert os.environ["TRITON_CACHE_DIR"] == str(worker0 / "triton")
+    assert os.environ["TORCHINDUCTOR_CACHE_DIR"] == str(worker0 / "inductor")
+    assert os.environ["DG_JIT_CACHE_DIR"] == str(shared_root / "deep_gemm")
+    assert os.environ["CUDA_CACHE_PATH"] == str(shared_root / "cuda")
+    assert stat.S_IMODE(local_root.stat().st_mode) == 0o700
+    assert stat.S_IMODE(worker0.stat().st_mode) == 0o700
+    assert (worker0 / _local_cache._MARKER_FILE).is_file()
+
+    # Re-running setup in the same process is idempotent and does not claim a new slot.
+    locks_count = len(_local_cache._held_locks)
+    _bootstrap._setup_unified_cache()
+    assert len(_local_cache._held_locks) == locks_count
+    assert os.environ["TRITON_CACHE_DIR"] == str(worker0 / "triton")
+
+
+def test_local_cache_preserves_explicit_overrides(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    local_root = tmp_path / "local"
+    explicit_triton = str(tmp_path / "explicit-triton")
+    explicit_inductor = str(tmp_path / "explicit-inductor")
+    monkeypatch.setenv(_bootstrap._LOCAL_CACHE_ROOT_ENV, str(local_root))
+    monkeypatch.setenv("TRITON_CACHE_DIR", explicit_triton)
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", explicit_inductor)
+
+    _bootstrap._setup_unified_cache()
+
+    assert os.environ["TRITON_CACHE_DIR"] == explicit_triton
+    assert os.environ["TORCHINDUCTOR_CACHE_DIR"] == explicit_inductor
+    assert not local_root.exists()
+
+    # Partial override: preserve explicit TRITON_CACHE_DIR, isolate TORCHINDUCTOR_CACHE_DIR.
+    monkeypatch.delenv("TORCHINDUCTOR_CACHE_DIR")
+    _bootstrap._setup_unified_cache()
+
+    assert os.environ["TRITON_CACHE_DIR"] == explicit_triton
+    assert os.environ["TORCHINDUCTOR_CACHE_DIR"] == str(local_root / "worker-0" / "inductor")
+    assert not (local_root / "worker-0" / "triton").exists()
+
+
+def test_local_cache_scopes_under_uid_for_sticky_base(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sticky_dir = tmp_path / "sticky"
+    sticky_dir.mkdir(mode=0o755)
+    os.chmod(sticky_dir, 0o1777)
+    monkeypatch.setenv(_bootstrap._LOCAL_CACHE_ROOT_ENV, str(sticky_dir))
+
+    _bootstrap._setup_unified_cache()
+
+    scoped = sticky_dir / f"trtllm_local_cache_{os.getuid()}"
+    assert stat.S_IMODE(scoped.stat().st_mode) == 0o700
+    assert os.environ["TRITON_CACHE_DIR"] == str(scoped / "worker-0" / "triton")
+    assert os.environ["TORCHINDUCTOR_CACHE_DIR"] == str(scoped / "worker-0" / "inductor")
+
+
+def test_local_cache_refuses_untrusted_or_noexec_base_and_falls_back(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    shared_root = tmp_path / "shared"
+    monkeypatch.setenv(_bootstrap._UNIFIED_CACHE_ROOT_ENV, str(shared_root))
+
+    def _check_refused(local_path: Path) -> None:
+        monkeypatch.delenv("TRITON_CACHE_DIR", raising=False)
+        monkeypatch.delenv("TORCHINDUCTOR_CACHE_DIR", raising=False)
+        monkeypatch.setenv(_bootstrap._LOCAL_CACHE_ROOT_ENV, str(local_path))
+        _bootstrap._setup_unified_cache()
+        assert os.environ["TRITON_CACHE_DIR"] == str(shared_root / "triton")
+        assert os.environ["TORCHINDUCTOR_CACHE_DIR"] == str(shared_root / "inductor")
+        assert "[local-cache] WARNING:" in capfd.readouterr().err
+
+    # Group-writable non-sticky base.
+    group_writable = tmp_path / "group_writable"
+    group_writable.mkdir()
+    os.chmod(group_writable, 0o775)
+    _check_refused(group_writable)
+
+    # Symlink base.
+    real_dir = tmp_path / "real"
+    real_dir.mkdir(mode=0o700)
+    symlink_base = tmp_path / "link"
+    symlink_base.symlink_to(real_dir)
+    _check_refused(symlink_base)
+
+    # World-writable non-sticky ancestor.
+    world_parent = tmp_path / "world_parent"
+    world_parent.mkdir()
+    os.chmod(world_parent, 0o777)
+    _check_refused(world_parent / "sub")
+
+    # Wrong owner uid.
+    other_uid_dir = tmp_path / "other_uid"
+    other_uid_dir.mkdir(mode=0o700)
+    monkeypatch.setattr(os, "getuid", lambda: os.stat(other_uid_dir).st_uid + 1)
+    _check_refused(other_uid_dir)
+    monkeypatch.undo()
+    monkeypatch.setenv(_bootstrap._UNIFIED_CACHE_ROOT_ENV, str(shared_root))
+
+    # noexec mount.
+    st_noexec = getattr(os, "ST_NOEXEC", 0)
+    if st_noexec:
+        noexec_dir = tmp_path / "noexec_dir"
+        noexec_dir.mkdir(mode=0o700)
+        real_statvfs = os.statvfs
+
+        def _fake_statvfs(path: str | bytes | os.PathLike[str]) -> SimpleNamespace:
+            res = real_statvfs(path)
+            return SimpleNamespace(f_flag=res.f_flag | st_noexec)
+
+        monkeypatch.setattr(os, "statvfs", _fake_statvfs)
+        _check_refused(noexec_dir)
+
+
+def test_local_cache_concurrent_workers_claim_disjoint_slots_and_reuse_after_exit(
+    tmp_path: Path,
+) -> None:
+    local_root = tmp_path / "concurrent"
+    release_file = tmp_path / "release"
+    worker_code = "\n".join(
+        [
+            "import importlib.util, os, subprocess, sys, time",
+            "spec = importlib.util.spec_from_file_location('_lc', sys.argv[1])",
+            "mod = importlib.util.module_from_spec(spec)",
+            "spec.loader.exec_module(mod)",
+            "ws = mod.setup()",
+            "child_cmd = \"import os; print(os.environ['TRITON_CACHE_DIR'], os.environ['TORCHINDUCTOR_CACHE_DIR'])\"",
+            "child = subprocess.check_output([sys.executable, '-c', child_cmd], text=True).strip()",
+            "print(ws, child, flush=True)",
+            "deadline = time.monotonic() + 15",
+            "while not os.path.exists(sys.argv[2]) and time.monotonic() < deadline:",
+            "    time.sleep(0.02)",
+        ]
+    )
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k
+        not in ("TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR", _bootstrap._UNIFIED_CACHE_ROOT_ENV)
+    }
+    env[_bootstrap._LOCAL_CACHE_ROOT_ENV] = str(local_root)
+
+    procs = [
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                worker_code,
+                str(Path(_local_cache.__file__)),
+                str(release_file),
+            ],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(4)
+    ]
+    try:
+        claimed = []
+        for proc in procs:
+            assert proc.stdout is not None
+            line = proc.stdout.readline().strip()
+            assert line, f"worker failed: {proc.stderr.read() if proc.stderr else ''}"
+            ws, child_triton, child_inductor = line.split()
+            assert child_triton == os.path.join(ws, "triton")
+            assert child_inductor == os.path.join(ws, "inductor")
+            claimed.append(Path(ws).name)
+        assert sorted(claimed) == ["worker-0", "worker-1", "worker-2", "worker-3"]
+    finally:
+        release_file.touch()
+        for proc in procs:
+            proc.wait(timeout=15)
+            assert proc.returncode == 0
+
+    # After all workers exit, slot worker-0 is reclaimed rather than growing unboundedly.
+    env_after = {_bootstrap._LOCAL_CACHE_ROOT_ENV: str(local_root)}
+    ws_after = _local_cache.setup(env_after)
+    assert ws_after == str(local_root / "worker-0")
+
+
+def test_mpi_pool_strips_managed_local_cache_but_keeps_explicit_overrides(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    local_root = tmp_path / "local"
+    explicit_triton = str(tmp_path / "explicit-triton")
+    monkeypatch.setenv(_bootstrap._LOCAL_CACHE_ROOT_ENV, str(local_root))
+    monkeypatch.setenv("TRITON_CACHE_DIR", explicit_triton)
+    _bootstrap._setup_unified_cache()
+
+    captured: dict[str, object] = {}
+
+    class FakeMpiPoolExecutor:
+        def __init__(self, **kwargs: object) -> None:
+            captured.update(kwargs)
+
+    monkeypatch.setattr(mpi_session, "MPIPoolExecutor", FakeMpiPoolExecutor, raising=False)
+    session = SimpleNamespace(mpi_pool=None, n_workers=2, _env_overrides={}, _mpi_info=None)
+    mpi_session.MpiPoolSession._start_mpi_pool(session)
+
+    worker_env = captured["env"]
+    assert isinstance(worker_env, dict)
+    assert worker_env[_bootstrap._LOCAL_CACHE_ROOT_ENV] == str(local_root)
+    assert worker_env["TRITON_CACHE_DIR"] == explicit_triton
+    assert "TORCHINDUCTOR_CACHE_DIR" not in worker_env
+
+    # Nested-process strip: even when _managed_paths is empty, marker-verified slots are stripped.
+    _local_cache._managed_paths.clear()
+    nested_env = {
+        _bootstrap._LOCAL_CACHE_ROOT_ENV: str(local_root),
+        "TRITON_CACHE_DIR": explicit_triton,
+        "TORCHINDUCTOR_CACHE_DIR": str(local_root / "worker-0" / "inductor"),
+    }
+    _local_cache.strip_managed_env(nested_env)
+    assert nested_env["TRITON_CACHE_DIR"] == explicit_triton
+    assert "TORCHINDUCTOR_CACHE_DIR" not in nested_env
+    assert nested_env[_bootstrap._LOCAL_CACHE_ROOT_ENV] == str(local_root)
+
+
+def test_ray_executor_strips_managed_local_cache_but_keeps_explicit_overrides(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import types
+
+    stubbed_ray = False
+    try:
+        import ray  # noqa: F401
+    except ModuleNotFoundError:
+        stubbed_ray = True
+        fake_ray = types.ModuleType("ray")
+        fake_ray.runtime_env = SimpleNamespace(RuntimeEnv=dict)
+        fake_ray_util = types.ModuleType("ray.util")
+        fake_pg = types.ModuleType("ray.util.placement_group")
+        fake_pg.get_current_placement_group = lambda: None
+        fake_pg.placement_group = lambda *a, **kw: None
+        fake_ss = types.ModuleType("ray.util.scheduling_strategies")
+        fake_ss.PlacementGroupSchedulingStrategy = lambda **kw: kw
+        fake_gpu_worker = types.ModuleType("tensorrt_llm.executor.ray.gpu_worker")
+        fake_gpu_worker.RayGPUWorker = object
+        fake_gpu_worker.RayWorkerWrapper = object
+        fake_ray_utils = types.ModuleType("tensorrt_llm.executor.ray.utils")
+        fake_ray_utils.unwrap_ray_errors = lambda *a, **kw: (lambda fn: fn)
+        for mod_name, mod_obj in (
+            ("ray", fake_ray),
+            ("ray.util", fake_ray_util),
+            ("ray.util.placement_group", fake_pg),
+            ("ray.util.scheduling_strategies", fake_ss),
+            ("tensorrt_llm.executor.ray.gpu_worker", fake_gpu_worker),
+            ("tensorrt_llm.executor.ray.utils", fake_ray_utils),
+        ):
+            monkeypatch.setitem(sys.modules, mod_name, mod_obj)
+        monkeypatch.delitem(
+            sys.modules, "tensorrt_llm.llmapi.engine_client.ray_executor", raising=False
+        )
+
+    from tensorrt_llm.llmapi.engine_client import ray_executor
+
+    try:
+        local_root = tmp_path / "local"
+        explicit_triton = str(tmp_path / "explicit-triton")
+        monkeypatch.delenv("TORCHINDUCTOR_CACHE_DIR", raising=False)
+        monkeypatch.setenv(_bootstrap._LOCAL_CACHE_ROOT_ENV, str(local_root))
+        monkeypatch.setenv("TRITON_CACHE_DIR", explicit_triton)
+        _bootstrap._setup_unified_cache()
+        assert os.environ["TORCHINDUCTOR_CACHE_DIR"] == str(local_root / "worker-0" / "inductor")
+
+        captured_runtime_env: dict[str, object] = {}
+
+        class FakeActorHandle:
+            def remote(self, *args: object, **kwargs: object) -> str:
+                return "worker"
+
+        class FakeWrapper:
+            @staticmethod
+            def options(**kwargs: object) -> FakeActorHandle:
+                captured_runtime_env.update(kwargs["runtime_env"])
+                return FakeActorHandle()
+
+        monkeypatch.setattr(ray_executor, "RayWorkerWrapper", FakeWrapper)
+        monkeypatch.setattr(
+            ray_executor, "PlacementGroupSchedulingStrategy", lambda **kwargs: kwargs
+        )
+        executor = SimpleNamespace(
+            master_address="127.0.0.1",
+            tp_size=1,
+            world_size=1,
+            _get_placement_group=lambda **kwargs: ("pg", [0]),
+        )
+        ray_executor.RayExecutor.create_workers(executor, object, {})
+
+        worker_env = captured_runtime_env["env_vars"]
+        assert isinstance(worker_env, dict)
+        assert worker_env[_bootstrap._LOCAL_CACHE_ROOT_ENV] == str(local_root)
+        assert worker_env["TRITON_CACHE_DIR"] == explicit_triton
+        assert "TORCHINDUCTOR_CACHE_DIR" not in worker_env
+    finally:
+        if stubbed_ray:
+            sys.modules.pop("tensorrt_llm.llmapi.engine_client.ray_executor", None)

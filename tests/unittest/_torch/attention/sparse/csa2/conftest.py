@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """CSA2 test fixtures shared across modules."""
 
+import os
+
 import pytest
 
 
@@ -13,6 +15,31 @@ def _prims_ts_supported_in_cpu_only_tests(request: pytest.FixtureRequest, monkey
         from tensorrt_llm._torch.attention.backends.sparse.csa2 import params
 
         monkeypatch.setattr(params, "csa2_prims_ts_unsupported_reason", lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def _enable_prims_ts_parallel_warmup(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+):
+    """Enable PrimTS worker-pool precompilation for multi-band plans in GPU tests."""
+    if (
+        request.node.get_closest_marker("cpu_only") is not None
+        or request.node.originalname == "test_prims_ts_precompiles_once_per_arena"
+    ):
+        yield
+        return
+    from ._utils import _prims_ts_precompile_worker_budget
+
+    budget = _prims_ts_precompile_worker_budget()
+    if budget < 2:
+        yield
+        return
+    from tensorrt_llm._torch.attention.backends.fmha import prims_ts_precompile
+
+    if os.environ.get("TLLM_PRIMTS_WARM_WORKERS") is None:
+        monkeypatch.setenv("TLLM_PRIMTS_WARM_WORKERS", str(budget))
+    with prims_ts_precompile.warmup_workers():
+        yield
 
 
 @pytest.fixture

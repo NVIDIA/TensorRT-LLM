@@ -1,10 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 import torch
-from transformers import AutoTokenizer, PretrainedConfig, PreTrainedModel
+from transformers import (
+    AutoTokenizer,
+    BatchEncoding,
+    PretrainedConfig,
+    PreTrainedModel,
+    ProcessorMixin,
+)
 
 from tensorrt_llm._torch.configs.exaone4_5 import Exaone4_5Config as Exaone4_5Config
 from tensorrt_llm._torch.models.checkpoints.base_weight_mapper import BaseWeightMapper
@@ -17,6 +23,7 @@ from ...inputs import (
     TextPrompt,
     register_input_processor,
 )
+from ...inputs.tokenization import MediaTokenizer
 from ...sampling_params import SamplingParams
 from ..attention.backends import AttentionMetadata
 from .checkpoints.hf.exaone4_5_weight_mapper import Exaone4_5HfWeightMapper
@@ -35,7 +42,36 @@ from .modeling_qwen2vl import (
 from .modeling_utils import ModelConfig, register_auto_model, register_vision_encoder
 
 
+class _ExaoneMediaTokenizer(MediaTokenizer):
+    _markers = ("<|endofturn|>", "<vision>", "</vision>")
+    _media_markers = _markers[1:]
+
+    @staticmethod
+    def _supports(processor: ProcessorMixin) -> bool:
+        import transformers
+
+        return (
+            type(processor) is getattr(transformers, "Exaone4_5_Processor", None)
+            and type(getattr(processor, "tokenizer", None)) is transformers.PreTrainedTokenizerFast
+        )
+
+    def _try_encode(self, prompt: str, kwargs: dict[str, Any]) -> BatchEncoding | None:
+        if (
+            len(prompt) >= self._min_chars
+            and kwargs.get("padding") is True
+            and isinstance(kwargs.get("padding_side"), str)
+            and kwargs["padding_side"] == "right"
+            and isinstance(kwargs.get("return_tensors"), str)
+            and kwargs["return_tensors"] == "pt"
+            and len(kwargs) == 3
+        ):
+            return BatchEncoding(self._encode(prompt), tensor_type="pt")
+        return None
+
+
 class Exaone4_5InputProcessor(Qwen2VLInputProcessorBase):
+    media_tokenizer = _ExaoneMediaTokenizer
+
     def __init__(
         self,
         model_path: str,

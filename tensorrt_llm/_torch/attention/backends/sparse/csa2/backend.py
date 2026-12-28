@@ -8,7 +8,7 @@ import functools
 import math
 import os
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, cast
 
 import torch
 import torch.nn.functional as F
@@ -28,8 +28,8 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..params import csa2_indexer_logits_budget
 from .compute import CSA2ComputeCapabilities
-from .indexer import CSA2Indexer
-from .metadata import CSA2TrtllmMetadata
+from .indexer import CSA2Indexer, full_prefill_workspace_bytes
+from .metadata import CSA2TrtllmMetadata, decode_capacity
 from .params import (
     CSA2BackendForwardArgs,
     CSA2ForwardState,
@@ -115,6 +115,8 @@ def _csa2_parent_quant_config(quant_config, native_fp8: bool):
 class CSA2TrtllmAttention(TrtllmAttention):
     """CSA2 sparse prediction with the inherited native trtllm-gen forward."""
 
+    sparse_params: CSA2Params
+
     Metadata = CSA2TrtllmMetadata
     compute_backend = "trtllm"
 
@@ -148,7 +150,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
         )
         spec_config = model_config.spec_config
         draft_width = spec_config.tokens_per_gen_step if spec_config is not None else 1
-        query_capacity = max_batch_size * draft_width
+        query_capacity = decode_capacity(max_batch_size, draft_width, max_num_tokens)
         reserve = 0
         # The model loader records kv_cache_config.dtype here; the cache manager resolves
         # the same SWA encoding, so the reservation follows the provider the layers select.
@@ -180,13 +182,18 @@ class CSA2TrtllmAttention(TrtllmAttention):
                     heads,
                     width,
                     max_num_tokens,
-                    generation_queries=min(max_num_tokens, query_capacity),
+                    generation_queries=query_capacity,
                     main_pool_rows=main_pool_rows,
                 )
                 for width in widths
             )
         if not owners:
             return reserve
+        # The profiling KV pool can clamp its sequence length below the serving limit.
+        serving_length = max(max_seq_len, getattr(model_config, "max_seq_len", None) or 0)
+        reserve += full_prefill_workspace_bytes(
+            layout, max_num_tokens, serving_length, model_config, mapping
+        )
         max_positions = max(1, max_seq_len // min(layout.compress_ratios[i] for i in owners))
         pages = max(1, (max_positions + 63) // 64)
         num_sms = torch.cuda.get_device_properties(
@@ -207,7 +214,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
         # Eager arenas grow to a power-of-two page capacity. The graph arena
         # uses exact maximum geometry and is shared across captured batch sizes.
         eager_pages = 1 << (pages - 1).bit_length()
-        reserve += arena_bytes(min(max_num_tokens, query_capacity), eager_pages)
+        reserve += arena_bytes(query_capacity, eager_pages)
         if enable_cuda_graph:
             reserve += arena_bytes(query_capacity, pages)
         if layout.index_head_dim == 128:
@@ -1015,8 +1022,9 @@ class CSA2TrtllmAttention(TrtllmAttention):
         if main_indices is not None and mapping is None:
             main_indices = main_indices.int()
         table, page_size, max_positions, requests, visible = mapping or (None, 0, 0, None, None)
-        if forward_args.sparse_backend_args.query_ready is not None:
-            forward_args.sparse_backend_args.query_ready.wait()
+        original_inputs = cast(CSA2BackendForwardArgs, forward_args.sparse_backend_args)
+        if original_inputs.query_ready is not None:
+            original_inputs.query_ready.wait()
         if inputs.state.decode_start is not None:
             inputs.state.decode_start.record()
         quant_q = inputs.projected_quant_q
@@ -1042,7 +1050,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
         if mxfp8 is not None:
             # The module reads the flag on the state it passed in; publishing the rows can
             # replace ``inputs.state`` with a copy that holds the packed index queries.
-            forward_args.sparse_backend_args.state.output_mxfp8_written = True
+            original_inputs.state.output_mxfp8_written = True
 
     def _native_slot_mapping(self, logical: torch.Tensor) -> bool:
         """Logical main selections may stay logical when native staging maps them."""
@@ -1438,12 +1446,59 @@ class CSA2FlashMLA(CSA2ComputeCapabilities):
 class CSA2FlashInfer(CSA2ComputeCapabilities):
     """Module-owned FlashInfer plans and selected-row attention execution."""
 
+    # Every plan disables split-KV (disable_split_kv=True), so FlashInfer FA2 never
+    # writes split-K partial outputs into float_workspace_buffer; a 16-byte aligned
+    # placeholder per wrapper satisfies FlashInfer's alignment check without tying
+    # multi-MiB scratch to process-wide or executor lifetime.
+    _FLOAT_WORKSPACE_PLACEHOLDER_BYTES = 16
+    # Shared per-KV-cache-manager store attribute name (matching SM120 Modeling V2)
+    # so all CSA2 layers share one plan per geometry instead of one per layer.
+    _SHARED_PLAN_STORE_ATTR = "_csa2_flashinfer_plans"
+    # Retain at most one unprotected eager context plan (evicted on every context miss)
+    # and up to _MAX_EAGER_GENERATION_PLANS unprotected eager generation plans per geometry
+    # across ragged and paged caches.
+    _MAX_EAGER_GENERATION_PLANS = 3
+
     @dataclass
     class _Plan:
         wrapper: BatchPrefillWithRaggedKVCacheWrapper | BatchPrefillWithPagedKVCacheWrapper
         packed_mask: torch.Tensor
         indices: torch.Tensor | None = None
         protected: bool = False
+        context: bool = False
+
+    @staticmethod
+    def _allocate_float_workspace(device: torch.device) -> torch.Tensor:
+        return torch.empty(
+            CSA2FlashInfer._FLOAT_WORKSPACE_PLACEHOLDER_BYTES,
+            dtype=torch.uint8,
+            device=device,
+        )
+
+    def _plan_caches(self, metadata=None) -> tuple[dict, dict]:
+        """Return ``(ragged_plans, paged_plans)``, shared on ``metadata.kv_cache_manager`` when available."""
+        kvm = getattr(metadata, "kv_cache_manager", None) if metadata is not None else None
+        if kvm is not None:
+            store = getattr(kvm, self._SHARED_PLAN_STORE_ATTR, None)
+            if store is None:
+                store = ({}, {})
+                setattr(kvm, self._SHARED_PLAN_STORE_ATTR, store)
+            return store
+        return self._plans, self._paged_plans
+
+    @staticmethod
+    def _evict_unprotected_plans(
+        plans: dict, paged_plans: dict, key: tuple, *, context: bool
+    ) -> None:
+        """Evict unprotected eager plans for ``key[1:]`` in the matching phase."""
+        unprotected: list[tuple[dict, tuple]] = []
+        for cache in (plans, paged_plans):
+            for previous, cached in cache.items():
+                if previous[1:] == key[1:] and not cached.protected and cached.context == context:
+                    unprotected.append((cache, previous))
+        if context or len(unprotected) >= CSA2FlashInfer._MAX_EAGER_GENERATION_PLANS:
+            for cache, previous in unprotected:
+                del cache[previous]
 
     @staticmethod
     def pack_query_masks(valid: torch.Tensor) -> torch.Tensor:
@@ -1456,7 +1511,6 @@ class CSA2FlashInfer(CSA2ComputeCapabilities):
     def __init__(self, attention=None) -> None:
         self.attention = attention
         self._plans: dict[tuple[int, int, int, torch.device, float], CSA2FlashInfer._Plan] = {}
-        self._workspaces: dict[torch.device, torch.Tensor] = {}
         self._paged_plans: dict[tuple, CSA2FlashInfer._Plan] = {}
 
     def __call__(
@@ -1467,12 +1521,14 @@ class CSA2FlashInfer(CSA2ComputeCapabilities):
         sink: torch.Tensor,
         scale: float,
         protect: bool = False,
+        *,
+        plans: dict | None = None,
     ) -> torch.Tensor:
         """``protect`` retains the plan across eager prefill evictions (generation warmup)."""
         with torch.cuda.device(q.device):
-            return self._forward(q, kv, valid, sink, scale, protect)
+            return self._forward(q, kv, valid, sink, scale, protect, plans=plans)
 
-    def _forward(self, q, kv, valid, sink, scale, protect=False):
+    def _forward(self, q, kv, valid, sink, scale, protect=False, *, plans: dict | None = None):
         from flashinfer.prefill import BatchPrefillWithRaggedKVCacheWrapper
 
         count, heads, dim = q.shape
@@ -1481,18 +1537,15 @@ class CSA2FlashInfer(CSA2ComputeCapabilities):
             raise ValueError("CSA2 FlashInfer requires BF16 Q/KV with head dimension 512")
         if count == 0 or width == 0:
             return torch.zeros_like(q)
+        plan_cache = self._plans if plans is None else plans
         key = (count, heads, width, q.device, scale)
-        plan = self._plans.get(key)
+        plan = plan_cache.get(key)
         if plan is None:
             with torch.cuda.device(q.device):
                 capturing = torch.cuda.is_current_stream_capturing()
             if capturing:
                 raise RuntimeError("Warm up the CSA2 FlashInfer shape before CUDA Graph capture")
-            if q.device not in self._workspaces:
-                # Plans use fixed query geometry and disable split-KV.
-                self._workspaces[q.device] = torch.empty(
-                    8 * 1024 * 1024, dtype=torch.uint8, device=q.device
-                )
+            workspace = self._allocate_float_workspace(q.device)
             qo_host = torch.arange(count + 1, dtype=torch.int32, device="cpu")
             kv_host = qo_host * width
             # Geometry is fixed per cached plan. FA2's graph-mode scheduler
@@ -1500,7 +1553,7 @@ class CSA2FlashInfer(CSA2ComputeCapabilities):
             # in FlashInfer 0.6.18. Use the fixed (non-padded) scheduler; run()
             # remains capturable because these plans and buffers never resize.
             wrapper = BatchPrefillWithRaggedKVCacheWrapper(
-                self._workspaces[q.device],
+                workspace,
                 kv_layout="NHD",
                 backend="fa2",
                 use_cuda_graph=False,
@@ -1523,7 +1576,7 @@ class CSA2FlashInfer(CSA2ComputeCapabilities):
             # plan() packs the bool mask into its own persistent byte buffer.
             # Update that exact buffer on replay, not the original bool mask.
             plan = self._Plan(wrapper, wrapper._custom_mask_buf)
-            self._plans[key] = plan
+            plan_cache[key] = plan
         plan.protected |= protect or torch.cuda.is_current_stream_capturing()
         # Updating the original bool mask would not update the planned wrapper.
         plan.packed_mask.copy_(self.pack_query_masks(valid))
@@ -1535,7 +1588,9 @@ class CSA2FlashInfer(CSA2ComputeCapabilities):
         output = output.float() * correction[..., None]
         return torch.where(valid.any(-1)[:, None, None], output, 0).to(q.dtype)
 
-    def run_shared(self, q, bank, indices, sink, scale, protect=False) -> torch.Tensor:
+    def run_shared(
+        self, q, bank, indices, sink, scale, protect=False, *, paged_plans: dict | None = None
+    ) -> torch.Tensor:
         """Use one-row pages to share converted KV across sparse queries."""
         from flashinfer.prefill import BatchPrefillWithPagedKVCacheWrapper
 
@@ -1547,19 +1602,17 @@ class CSA2FlashInfer(CSA2ComputeCapabilities):
         width = indices.shape[1]
         if width == 0:
             return torch.zeros_like(q)
+        plan_cache = self._paged_plans if paged_plans is None else paged_plans
         key = (count, heads, width, q.device, scale)
-        plan = self._paged_plans.get(key)
+        plan = plan_cache.get(key)
         if plan is None:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("Warm up CSA2 FlashInfer shared rows before graph capture")
-            if q.device not in self._workspaces:
-                self._workspaces[q.device] = torch.empty(
-                    8 * 1024 * 1024, dtype=torch.uint8, device=q.device
-                )
+            workspace = self._allocate_float_workspace(q.device)
             qo_host = torch.arange(count + 1, dtype=torch.int32, device="cpu")
             page_indices = indices.clamp_min(0).flatten().contiguous()
             wrapper = BatchPrefillWithPagedKVCacheWrapper(
-                self._workspaces[q.device], kv_layout="NHD", backend="fa2", use_cuda_graph=False
+                workspace, kv_layout="NHD", backend="fa2", use_cuda_graph=False
             )
             wrapper.plan(
                 qo_host,
@@ -1580,7 +1633,7 @@ class CSA2FlashInfer(CSA2ComputeCapabilities):
                 disable_split_kv=True,
             )
             plan = self._Plan(wrapper, wrapper._custom_mask_buf, wrapper._paged_kv_indices_buf)
-            self._paged_plans[key] = plan
+            plan_cache[key] = plan
         plan.protected |= protect or torch.cuda.is_current_stream_capturing()
         valid = indices >= 0
         plan.indices.copy_(indices.clamp_min(0).flatten())
@@ -1609,19 +1662,28 @@ class CSA2FlashInfer(CSA2ComputeCapabilities):
         query, values, selection, _, scale = inputs
         width = selection.shape[1] if shared else values.shape[1]
         key = (query.shape[0], query.shape[1], width, q.device, scale)
-        real_context = metadata.num_contexts > 0
-        if real_context:
-            # Whole eager phases have variable Q. Preserve plans that CUDA graphs
-            # warm up or capture, but do not retain every historical eager shape.
-            for cache in (self._plans, self._paged_plans):
-                for previous, plan in tuple(cache.items()):
-                    if previous != key and previous[1:] == key[1:] and not plan.protected:
-                        del cache[previous]
+        plans, paged_plans = self._plan_caches(metadata)
+        active_cache = paged_plans if shared else plans
+        is_context = forward_args.attention_input_type == AttentionInputType.context_only
+        missed = key not in active_cache
+        if missed and not metadata._csa2_graph_reserved:
+            with torch.cuda.device(q.device):
+                capturing = torch.cuda.is_current_stream_capturing()
+            if not capturing:
+                # Bound unprotected eager plans per phase while preserving plans
+                # that CUDA graphs warm up or capture.
+                self._evict_unprotected_plans(plans, paged_plans, key, context=is_context)
         if shared:
             with torch.cuda.device(q.device):
-                result = self.run_shared(*inputs, protect=metadata._csa2_graph_reserved).flatten(1)
+                result = self.run_shared(
+                    *inputs, protect=metadata._csa2_graph_reserved, paged_plans=paged_plans
+                ).flatten(1)
         else:
-            result = self(*inputs, protect=metadata._csa2_graph_reserved).flatten(1)
+            result = self(*inputs, protect=metadata._csa2_graph_reserved, plans=plans).flatten(1)
+        if missed:
+            new_plan = active_cache.get(key)
+            if new_plan is not None:
+                new_plan.context = is_context
         if forward_args.output is not None:
             forward_args.output.copy_(result)
             return forward_args.output

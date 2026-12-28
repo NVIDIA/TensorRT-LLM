@@ -54,8 +54,11 @@ from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import DataRole
 
 if TYPE_CHECKING:
+    from tensorrt_llm._device_copy import DeviceCopyBuffer as LegacyDeviceCopyBuffer
+    from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
+    from tensorrt_llm._torch.pyexecutor.device_copy import DeviceCopyBuffer
     from tensorrt_llm._torch.recurrent_state_spec import StatePlaneSpec
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
 
@@ -414,6 +417,24 @@ class MambaHybridCacheManager(BaseResourceManager, BaseMambaCacheManager):
 
     keeps_recurrent_state = True
     _supports_additional_snapshot_offsets = False
+
+    if TYPE_CHECKING:
+        _state_indices_buffer: DeviceCopyBuffer | LegacyDeviceCopyBuffer
+        _dummy_request_mask_buffer: DeviceCopyBuffer | LegacyDeviceCopyBuffer | None
+        enable_block_reuse: bool
+        kv_cache_config: KvCacheConfig
+        spec_config: DecodingBaseConfig | None
+        mamba_layer_offsets: dict[int, int]
+        all_ssm_states: torch.Tensor | list[torch.Tensor] | None
+        all_conv_states: torch.Tensor | list[torch.Tensor] | None
+
+        def update_mamba_states(
+            self,
+            attn_metadata: AttentionMetadata,
+            num_accepted_tokens: torch.Tensor,
+            state_indices: torch.Tensor,
+            accepted_leaf_positions: torch.Tensor | None = None,
+        ) -> None: ...
 
     @property
     def cuda_state_indices(self) -> torch.Tensor:

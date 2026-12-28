@@ -30,7 +30,7 @@ from http import HTTPStatus
 from pathlib import Path
 from queue import Empty, Queue
 from typing import (TYPE_CHECKING, Any, Callable, List, NamedTuple, Optional,
-                    Union)
+                    TypeGuard, Union)
 
 from strenum import StrEnum
 
@@ -44,9 +44,13 @@ from .mpi_session import (MpiCommSession, MpiPoolSession, MpiSession,
                           RemoteMpiCommSessionClient)
 
 if TYPE_CHECKING:
+    from .._torch.pyexecutor.llm_request import LlmResponse, LlmResult
     from ..bindings import executor as tllm
     from ..llmapi.engine_client.postproc_worker import PostprocWorker
     from .logprobs import LogProbsResult
+    from .zmq_wire.codec import ZmqStepResponse
+
+    RawResponse = tllm.Response | LlmResponse | ZmqStepResponse
 
 
 class LlmLauncherEnvs(StrEnum):
@@ -279,7 +283,7 @@ class ResponseWrapper:
     """
 
     def __init__(self,
-                 response: Union["PostprocWorker.Output", "tllm.Response"],
+                 response: Union["PostprocWorker.Output", "RawResponse"],
                  logprobs: Optional["LogProbsResult"] = None,
                  request_perf_metrics: Optional[dict[str, float]] = None):
         self._response = response
@@ -332,12 +336,18 @@ def _build_perf_metrics_dict(
     return metrics
 
 
+def is_wrapped_result(result: object) -> TypeGuard["LlmResult"]:
+    """Identify the Python result wrapper without importing the PyTorch executor."""
+    return hasattr(result, "_result")
+
+
 def get_metrics_dict(
-        response: "tllm.Response") -> dict[RequestEventTiming, float]:
+        response: "tllm.Response | LlmResponse"
+) -> dict[RequestEventTiming, float]:
     req_perf_metrics = None
     res = response.result
     if res:
-        if hasattr(res, '_result'):
+        if is_wrapped_result(res):
             if result := res.get_result():
                 req_perf_metrics = result.request_perf_metrics
         else:
@@ -354,6 +364,9 @@ def get_metrics_dict(
 # full mode gathers the other ranks' reports over its own communicator.
 _MULTI_RANK_ALLOWED_METHODS: frozenset[str] = frozenset({
     "get_memory_report", "get_memory_status", "sleep", "wakeup",
+    "forward_hot_reload_install", "forward_hot_reload_restore",
+    "forward_hot_reload_status", "forward_hot_reload_hold",
+    "forward_hot_reload_release", "forward_hot_reload_fence",
     "checkpoint_profile", "checkpoint_step", "checkpoint_fail_closed"
 })
 
@@ -674,10 +687,8 @@ class PackedResponses(NamedTuple):
     payload: bytes
 
 
-def is_llm_response(instance):
-    # Duck typing, expect one of:
-    #  tensorrt_llm.bindings.executor.Response
-    #  tensorrt_llm._torch.pyexecutor.llm_request.LlmResponse
+def is_llm_response(
+        instance: object) -> TypeGuard["RawResponse | ResponseWrapper"]:
     # Avoid testing for "result", because an error bindings.executor.Response
     # throws when accessing its result property.
     return hasattr(instance, "has_error")

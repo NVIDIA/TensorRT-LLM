@@ -140,7 +140,7 @@ def _mtp_embed_eh_norm_kernel(
         out_sc = tl.where(block_max != 0.0, _rcp_approx(sf_rnd * inv_gs), 0.0)
         v_sc = v_blk * out_sc[:, None]
         v_even, v_odd = tl.split(tl.reshape(v_sc, [HALF_H_PAD, 2]))
-        codes = (_e2m1x2(v_even, v_odd) & 0xFF).to(tl.uint8)
+        codes = (_e2m1x2(v_even, v_odd, HAS_FP4_CVT=True) & 0xFF).to(tl.uint8)
         tl.store(out_q + row64 * H + half * HALF_H + half_cols, codes, mask=half_ok)
         sf_u8 = sf_code.to(tl.uint8, bitcast=True)
         gblk = half * N_BLK + blk

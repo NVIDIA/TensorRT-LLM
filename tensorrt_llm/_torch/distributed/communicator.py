@@ -23,7 +23,7 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from enum import Enum, IntEnum
 from functools import lru_cache, wraps
 from typing import (TYPE_CHECKING, Any, Callable, List, Literal, Optional,
-                    Tuple, TypeVar, cast)
+                    Protocol, Tuple, TypeVar, cast)
 
 import numpy as np
 import torch
@@ -213,9 +213,31 @@ def reduce_op_to_mpi(op: ReduceOp) -> MPI.Op:
     return _reduce_op_to_mpi_dict[op]
 
 
+class _ObjectSendHandle(Protocol):
+
+    def wait(self) -> object:
+        """Wait until the object send completes."""
+        ...
+
+
 class Distributed(ABC):
 
     if TYPE_CHECKING:
+
+        def isend(self,
+                  buf: np.ndarray,
+                  dest: int,
+                  tag: int = 0) -> "MPIRequest | dist.Work | None":
+            ...
+
+        def recv(self,
+                 buf: np.ndarray,
+                 src: int,
+                 tag: int = 0) -> np.ndarray | None:
+            ...
+
+        def send_object(self, obj: object, dest: int, tag: int = 0) -> None:
+            ...
 
         def recv_object(self, src: int, tag: int = 0) -> Any:
             ...
@@ -337,6 +359,18 @@ class Distributed(ABC):
     @abstractmethod
     def tp_barrier(self):
         pass
+
+    def isend_object(self,
+                     obj: object,
+                     dest: int,
+                     tag: int = 0) -> Optional[_ObjectSendHandle]:
+        """Start sending a Python object on backends with point-to-point transport."""
+        raise NotImplementedError("This backend does not support object sends")
+
+    def recv_object(self, src: int, tag: int = 0) -> Any:
+        """Receive a Python object on backends with point-to-point transport."""
+        raise NotImplementedError(
+            "This backend does not support object receives")
 
     @abstractmethod
     def broadcast(self, obj, root=0, prefer_cpu=False):

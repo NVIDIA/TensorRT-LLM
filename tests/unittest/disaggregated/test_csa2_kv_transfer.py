@@ -66,7 +66,7 @@ def _managers(
     return [
         CSA2CacheManager(
             KvCacheConfig(
-                max_gpu_total_bytes=128 << 20, enable_block_reuse=reuse, dtype=kv_cache_dtype
+                max_gpu_total_bytes=64 << 20, enable_block_reuse=reuse, dtype=kv_cache_dtype
             ),
             CacheType.SELFKONLY,
             num_layers=len(layout.compress_ratios),

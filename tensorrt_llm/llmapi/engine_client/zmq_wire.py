@@ -21,9 +21,9 @@ import threading
 from collections.abc import Callable, Mapping, Sequence
 from copy import copy
 from dataclasses import fields, is_dataclass
+from typing import cast
 
 from google.protobuf.message import DecodeError
-from google.protobuf.message import Message as ProtoMessage
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import wire_codec as wc
@@ -111,7 +111,7 @@ _PROXY_CONSUMED_SEQ: dict[int | tuple[object, int], int] = {}
 # Outstanding request-side SHM locations keyed by (state_key, handle). Entries are added once a
 # request carrying SHM tensors is sent and removed when any response for that handle arrives
 # (proving the worker read the frame and unlinked its SHM), or unlinked on engine death / reset.
-_PROXY_PENDING_SHM: dict[int | tuple[object, int], dict[int, list[ProtoMessage]]] = {}
+_PROXY_PENDING_SHM: dict[int | tuple[object, int], dict[int, list[pb.common_pb2.ShmLocation]]] = {}
 # Deduplication keys (exc_type_name, code_field) for auto-mode pickle fallback warnings.
 _AUTO_FALLBACK_LOGGED: set[tuple[str, str]] = set()
 
@@ -180,17 +180,22 @@ class ProxyThinkingBudget:
                 "thinking_token_budget does not support token-aligned generation outputs"
             )
         dp = request.disaggregated_params
-        if (
-            not _is_plain_aggregated_disagg(dp)
-            or (sp.best_of or 1) != 1
-            or sp.beam_width_array
-            or request.multimodal_params is not None
-            or request.encoder_input_token_ids is not None
-        ):
+        if not _is_plain_aggregated_disagg(dp):
+            req_type = getattr(dp, "request_type", None)
+            if req_type == "context_only":
+                reason = "the first sampled token is committed in the KV handoff"
+            elif req_type not in (None, "aggregated", "context_and_generation"):
+                reason = "a continuation cannot reuse the original KV handoff"
+            else:
+                reason = "a continuation cannot carry disaggregated handoff state"
             raise StrictProtoWireError(
-                "thinking_token_budget requires an aggregated decoder-only request with one "
-                "sequence and beam width 1"
+                f"thinking_token_budget cannot continue a {req_type} disaggregated "
+                f"request because {reason}"
             )
+        if sp.use_beam_search or sp.beam_width_array:
+            raise StrictProtoWireError("thinking_token_budget does not support beam search")
+        if request.multimodal_params is not None or request.encoder_input_token_ids is not None:
+            raise StrictProtoWireError("thinking_token_budget requires a text decoder-only request")
         if sp.params_imply_top_p_decay_active(sp.top_p_decay):
             raise StrictProtoWireError("thinking_token_budget cannot continue top_p_decay state")
         if sp.guided_decoding is not None:
@@ -201,17 +206,16 @@ class ProxyThinkingBudget:
         request: GenerationRequest,
         processor: ThinkingBudgetLogitsProcessor,
         effective_max_tokens: int | None,
+        sequence_index: int = 0,
     ) -> None:
-        self.validate_request(request)
         sp = request.sampling_params
-        self.request = copy(request)
-        self.request.sampling_params = copy(sp)
-        self.request.sampling_params.logits_processor = None
-        self.request.streaming = True
+        self.request = request
+        self.sequence_index = sequence_index
         assert request.id is not None
         self.active_id = request.id
         self.budget = ThinkingBudget(processor, request.prompt_token_ids)
         self.aborted = False
+        self.submitted = False
         self._generated: list[int] = []
         self._pending_tokens: list[int] = []
         self._pending_logprobs: list = []
@@ -252,7 +256,25 @@ class ProxyThinkingBudget:
                 sp.prompt_ignore_length, len(self.request.prompt_token_ids)
             )
         sp._decoder_output_token_prefix = ()
+        sp._begin_suppress_token_ids = ()
+        if isinstance(sp.logits_processor, list):
+            from ..._whisper_logits import _WhisperSuppressTokensLogitsProcessor
+
+            callbacks = []
+            for processor in sp.logits_processor:
+                if type(processor) is _WhisperSuppressTokensLogitsProcessor:
+                    if processor.suppress_token_ids:
+                        callbacks.append(
+                            _WhisperSuppressTokensLogitsProcessor(
+                                suppress_token_ids=processor.suppress_token_ids,
+                                begin_suppress_token_ids=(),
+                            )
+                        )
+                else:
+                    callbacks.append(processor)
+            sp.logits_processor = callbacks or None
         sp.prompt_logprobs = None
+        sp.prompt_logprobs_simple_format = False
         sp.return_context_logits = False
         return request
 
@@ -376,9 +398,9 @@ def _pop_pending_shm_locked(
     frontend_id: int | None = None,
     *,
     session_key: object = None,
-) -> list[ProtoMessage]:
+) -> list[pb.common_pb2.ShmLocation]:
     """Remove and return tracked request SHM locations matching the given scope."""
-    stale_locs: list[ProtoMessage] = []
+    stale_locs: list[pb.common_pb2.ShmLocation] = []
     if session_key is not None:
         if frontend_id is None:
             stale_keys = [
@@ -412,7 +434,7 @@ def _pop_pending_shm_locked(
 def _track_pending_shm(
     state_key: int | tuple[object, int],
     handle: int,
-    shm_locs: Sequence[ProtoMessage],
+    shm_locs: Sequence[pb.common_pb2.ShmLocation],
 ) -> None:
     if not shm_locs:
         return
@@ -838,6 +860,18 @@ def proxy_send_request(
                 if legacy_multimodal and multimodal_requires_v1_3(wire_request.mm):
                     raise StrictProtoWireError(
                         f"Request {request.id} uses multimodal features that require protocol v1.3 "
+                        f"(engine supports v1.{peer_protocol_minor})"
+                    )
+                if (
+                    peer_protocol_minor is not None
+                    and peer_protocol_minor < 4
+                    and (
+                        wire_request.stop.begin_suppress_token_ids
+                        or wire_request.stop.suppress_token_ids
+                    )
+                ):
+                    raise StrictProtoWireError(
+                        f"Request {request.id} uses Whisper token suppression fields that require protocol v1.4 "
                         f"(engine supports v1.{peer_protocol_minor})"
                     )
                 wire_request.accepts_external_tensor_results = not legacy_multimodal
@@ -1532,6 +1566,8 @@ def finalize_step_responses(
                     lp_res = LogProbsResult(prompt=prompt_entries)
                 base_s = 0.0
                 if isinstance(res.request_perf_metrics, dict):
+                    # Only the full result carries mutable timing data.
+                    res = cast(ZmqStepResult, res)
                     timing_dict = res.request_perf_metrics
                     base_s = float(timing_dict.get("host_accept_ns", 0)) * 1e-9
                     want_perf = return_perf_metrics_default or (
@@ -1579,6 +1615,7 @@ def finalize_step_responses(
                         else:
                             res.request_perf_metrics = None
                 if isinstance(res.time_breakdown_metrics, dict):
+                    res = cast(ZmqStepResult, res)
                     res.time_breakdown_metrics = _build_native_time_breakdown(
                         res.time_breakdown_metrics, base_s=base_s
                     )
