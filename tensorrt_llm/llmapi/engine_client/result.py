@@ -29,7 +29,8 @@ from ...executor.logprobs import (Logprob, LogProbsResult, SimpleTokenLogprobs,
                                   reduce_prompt_logprobs)
 from ...executor.utils import (EngineDeadError, ErrorResponse, ResponseWrapper,
                                _build_perf_metrics_dict, get_metrics_dict,
-                               has_event_loop, is_llm_response)
+                               has_event_loop, is_llm_response,
+                               is_wrapped_result)
 from ...logger import logger
 from ...metrics import MetricNames, RequestEventTiming
 from ...metrics.perf import (FINISH_REASON_LABEL, PerfMetricsCollector,
@@ -54,6 +55,7 @@ _REEXPORTS = (
 
 if TYPE_CHECKING:
     from ...executor.request import GenerationRequest, PostprocParams
+    from ...executor.utils import RawResponse
     from .executor import GenerationExecutor
     from .postproc_worker import PostprocWorker
 
@@ -243,6 +245,8 @@ def _apply_completion_delta(
 
 class GenerationResultBase:
     """This holds the core logic of the GenerationResult class."""
+
+    _multimodal_hashes: list[list[int]] | None = None
 
     def __init__(self,
                  id: int,
@@ -707,7 +711,7 @@ class GenerationResultBase:
                       color="red",
                       category="GenerationResultBase")
     def _handle_response(self,
-                         response: Union["PostprocWorker.Output", tllm.Response,
+                         response: Union["PostprocWorker.Output", "RawResponse",
                                          ResponseWrapper, ErrorResponse]):
         """Update outputs, completion state, and handoff metadata from a response.
 
@@ -819,7 +823,7 @@ class GenerationResultBase:
                 return  # Never fall through to response.result
 
             response_result = response.result
-            if hasattr(response_result, "_result") and isinstance(
+            if is_wrapped_result(response_result) and isinstance(
                     response_result._result, bytes):
                 response_result.deserialize()
 
@@ -968,7 +972,8 @@ class GenerationResultBase:
                 self._disaggregated_params.mrope_position_ids_handle = (
                     response_result.mrope_position_ids_handle)
                 self._disaggregated_params.mrope_position_deltas_handle = (
-                    response_result.mrope_position_deltas_handle)
+                    getattr(response_result, "mrope_position_deltas_handle",
+                            None))
 
             # Processing background errors here ASAF during generation.
             if self._background_error_handler and (
@@ -1265,7 +1270,10 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
             return
         self.abort()
 
-    def _handle_response(self, response: "GenerationExecutor.Response"):
+    def _handle_response(
+        self, response: Union["PostprocWorker.Output", "RawResponse",
+                              ResponseWrapper, ErrorResponse]
+    ) -> None:
         raw_response = (response._response if isinstance(
             response, ResponseWrapper) else response)
         try:
@@ -1487,6 +1495,8 @@ class GenerationResult(GenerationResultBase):
         background_error_handler (Callable, optional): The error handler to process the errors from the background threads/processes. Defaults to None.
         executor (GenerationExecutor, optional): The executor that created this result. Defaults to None.
     """
+
+    _cached_prompt_logprobs: TokenLogprobs | SimpleTokenLogprobs | None
 
     def __init__(
         self,

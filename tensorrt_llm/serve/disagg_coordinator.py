@@ -84,6 +84,7 @@ from tensorrt_llm.serve.render.fingerprint import fingerprint_summary
 from tensorrt_llm.serve.router import (
     ROUTING_CONTENT_REQUIRED,
     CoordinatorDelegatingRouter,
+    KeyedRouter,
     KvCacheAwareRouter,
     ReservationNotFoundError,
     Router,
@@ -265,7 +266,7 @@ class DisaggCoordinatorService(DisaggCoordinator):
         )
         # Active reservations keyed by (role, req_id) -> (deadline, seq, router).
         # Expired lazily by one shared min-heap reaper task.
-        self._reservation_deadlines: dict[tuple[str, int], tuple[float, int, Router]] = {}
+        self._reservation_deadlines: dict[tuple[str, int], tuple[float, int, KeyedRouter]] = {}
         self._reservation_tasks = self._reservation_deadlines
         self._reservation_heap: list[tuple[float, int, tuple[str, int]]] = []
         self._reservation_seq: int = 0
@@ -334,7 +335,7 @@ class DisaggCoordinatorService(DisaggCoordinator):
     ) -> Tuple[Optional[str], dict, Optional[int]]:
         _t0 = time.monotonic()
         normalized_role = self._normalize_role(role)
-        router = self._router_for_role(normalized_role)
+        router = self._keyed_router_for_role(normalized_role)
         reservation_key = (normalized_role, req_id)
         prediction = self._predict_in_select(normalized_role, routing_key, req_id)
         try:
@@ -356,7 +357,7 @@ class DisaggCoordinatorService(DisaggCoordinator):
 
     async def _select_reserved(
         self,
-        router: Router,
+        router: KeyedRouter,
         routing_key: Any,
         req_id: int,
         exclude_server: Optional[str],
@@ -440,7 +441,7 @@ class DisaggCoordinatorService(DisaggCoordinator):
 
     async def _select_pooled(
         self,
-        router: Router,
+        router: KeyedRouter,
         role: str,
         routing_key: Any,
         req_id: int,
@@ -511,7 +512,7 @@ class DisaggCoordinatorService(DisaggCoordinator):
         if not self._reservation_deadlines and self._reaper_wakeup is not None:
             self._reaper_wakeup.set()
 
-    def _arm_reservation(self, key: tuple[str, int], router: Router) -> None:
+    def _arm_reservation(self, key: tuple[str, int], router: KeyedRouter) -> None:
         """Record or refresh a reservation's deadline on the shared single reaper."""
         deadline = time.monotonic() + self._reservation_timeout_for(router)
         self._reservation_seq += 1
@@ -539,7 +540,7 @@ class DisaggCoordinatorService(DisaggCoordinator):
         self,
         entry_key: tuple[str, int],
         entry_seq: int,
-        entry_router: Router,
+        entry_router: KeyedRouter,
     ) -> None:
         try:
             async with self._reservation_lock(entry_key):
@@ -600,7 +601,7 @@ class DisaggCoordinatorService(DisaggCoordinator):
                         pass
                     continue
 
-                expired: list[tuple[tuple[str, int], int, Router]] = []
+                expired: list[tuple[tuple[str, int], int, KeyedRouter]] = []
                 due_popped = 0
                 while (
                     self._reservation_heap
@@ -640,7 +641,7 @@ class DisaggCoordinatorService(DisaggCoordinator):
             self._prediction_keys.pop(req_id, None)
         async with self._reservation_lock(reservation_key):
             self._disarm_reservation(reservation_key)
-            await self._router_for_role(normalized_role).finish_request_by_id(req_id, success)
+            await self._keyed_router_for_role(normalized_role).finish_request_by_id(req_id, success)
         self._api_lat(f"finish[{role}]").record(time.monotonic() - _t0)
 
     async def finish_batch(self, role: str, items: Sequence[tuple[int, bool]]) -> None:
@@ -660,7 +661,7 @@ class DisaggCoordinatorService(DisaggCoordinator):
             return
         _t0 = time.monotonic()
         normalized_role = self._normalize_role(role)
-        router = self._router_for_role(normalized_role)
+        router = self._keyed_router_for_role(normalized_role)
         if router.pooled:
             raise ValueError("batched finish is not supported for pooled routers")
         is_gen = normalized_role == "generation"
@@ -706,7 +707,7 @@ class DisaggCoordinatorService(DisaggCoordinator):
                 raise ReservationNotFoundError(
                     f"No active coordinator reservation for role={normalized_role}, req_id={req_id}"
                 )
-            self._arm_reservation(reservation_key, self._router_for_role(normalized_role))
+            self._arm_reservation(reservation_key, self._keyed_router_for_role(normalized_role))
 
     def _reservation_lock(self, key: tuple[str, int]) -> asyncio.Lock:
         return self._reservation_locks[hash(key) % len(self._reservation_locks)]
@@ -725,6 +726,12 @@ class DisaggCoordinatorService(DisaggCoordinator):
         if normalized_role == "context":
             return self._ctx_router
         return self._gen_router
+
+    def _keyed_router_for_role(self, role: str) -> KeyedRouter:
+        router = self._router_for_role(role)
+        if not isinstance(router, KeyedRouter):
+            raise ValueError(f"The {role} router does not support keyed routing")
+        return router
 
     async def start(self) -> None:
         await self._ctx_router.prepare_servers()

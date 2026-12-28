@@ -48,6 +48,7 @@ from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.logger import logger
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX
 
+from ...llm_request import LlmRequest as PythonLlmRequest
 from ..kv_cache_connector import KvCacheConnectorScheduler, RequestData, SchedulerOutput
 from .config import MooncakeStoreConnectorConfig
 from .keys import BlockHashChain, ReuseScope
@@ -423,7 +424,9 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         if not state.load_async:
             return
 
-        transfers = RequestTransfers(request.request_id)
+        # A request the chain cannot write back keeps its pool copies, as in
+        # the synchronous path.
+        transfers = RequestTransfers(request.request_id, keep_pool_copy=state.unmappable)
         limit = min(
             len(state.chain.hashes),
             min((len(indices) for indices in block_ids_by_layer_group), default=0),
@@ -638,7 +641,7 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
 
     # ---- internals ----
 
-    def _settle_offer(self, request: LlmRequest) -> None:
+    def _settle_offer(self, request: PythonLlmRequest) -> None:
         """Trim the request's outstanding offer to the whole blocks the runtime honoured.
 
         Both the load and the computed-block bound of this pass's saves then

@@ -1054,6 +1054,7 @@ class BaseLLM:
         cache_salt: Optional[str] = None,
         priority: float = DEFAULT_REQUEST_PRIORITY,
         kv_hints: Optional[KvHintsInput] = None,
+        _keep_prompt_int32: bool = False,
     ) -> RequestOutput:
         """Generate output for the given prompt in the asynchronous mode.
         Asynchronous generation accepts single prompt only.
@@ -1234,6 +1235,7 @@ class BaseLLM:
             priority=priority,
             kv_hints=kv_hints,
             prompt_embeds=prompt_embeds,
+            keep_prompt_int32=_keep_prompt_int32,
         )
 
         if sampling_params.return_perf_metrics:
@@ -2780,6 +2782,8 @@ class _TorchLLM(BaseLLM):
             input_processor_kwargs['video_pruning_rate'] = video_pruning_rate
         if self.args.multimodal_config.vision_gpu_normalize:
             input_processor_kwargs['vision_gpu_normalize'] = True
+        if getattr(self.args, "mm_encoder_only", False):
+            input_processor_kwargs['mm_encoder_only'] = True
         self.input_processor = create_input_processor(
             self._hf_model_dir,
             self.tokenizer,

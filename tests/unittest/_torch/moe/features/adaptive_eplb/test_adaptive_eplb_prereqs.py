@@ -15,7 +15,7 @@ pytestmark = pytest.mark.cpu_only
 ROOT = Path(__file__).resolve().parents[6]
 MOE = ROOT / "tensorrt_llm/_torch/moe"
 CUSTOM_OP = MOE / "custom_ops/cute_dsl_megamoe_custom_op.py"
-LOAD_BALANCER = MOE / "fused_moe/moe_load_balancer.py"
+LOAD_BALANCER = MOE / "core/moe_load_balancer.py"
 
 
 def _load(path: Path, names: list, namespace: dict) -> dict:

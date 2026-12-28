@@ -156,9 +156,9 @@ def test_ci_submit_selects_same_least_duration_shard_as_pytest_split(
 ) -> None:
     test_lines = [
         "perf/test_perf_sanity.py::test_e2e[disagg_upload-gen_only-gb300_deepseek-r1] TIMEOUT (90)",
-        "perf/test_perf_sanity.py::test_e2e[disagg_upload-gen_only-gb300_kimi-k25] TIMEOUT (90)",
+        "perf/test_perf_sanity.py::test_e2e[disagg_upload-gen_only-gb300_deepseek-v32] TIMEOUT (90)",
         "perf/test_perf_sanity.py::test_e2e[disagg_upload-e2e-gb300_deepseek-r1] TIMEOUT (90)",
-        "perf/test_perf_sanity.py::test_e2e[disagg_upload-e2e-gb300_kimi-k25] TIMEOUT (90)",
+        "perf/test_perf_sanity.py::test_e2e[disagg_upload-e2e-gb300_deepseek-v32] TIMEOUT (90)",
     ]
     test_list_path = tmp_path / "test_list.txt"
     test_list_path.write_text("\n".join(test_lines), encoding="utf-8")
@@ -641,10 +641,6 @@ def test_ctx_only_without_dwdp_sizes_from_ctx_parallelism(submit_module: ModuleT
 
 # ------------------------- online-EPLB /dev/shm mount ----------------------------
 BENCHMARK_UTILS_PATH = REPO_ROOT / "jenkins" / "scripts" / "perf" / "benchmark_utils.py"
-KIMI_K25_EPLB416_CONFIG = (
-    "tests/scripts/perf-sanity/disaggregated/"
-    "gb300_kimi-k25-thinking-fp4_8k1k_con1024_ctx1_dep4_gen1_dep32_eplb416_mtp3_ccb-NIXL.yaml"
-)
 DSV4_STATIC_EPLB_CONFIG = (
     "tests/scripts/perf-sanity/disaggregated/"
     "gb300_deepseek-v4-pro-fp4_8k1k_con180_ctx3_dep4_gen1_dep32_eplb384_mtp3_ccb-NIXL.yaml"
@@ -661,6 +657,36 @@ def _load_repo_yaml(relative_path: str) -> dict:
 
     with open(REPO_ROOT / relative_path) as f:
         return yaml.safe_load(f)
+
+
+_ONLINE_EPLB_DISAGG_YAML = """\
+metadata:
+  supported_gpus: [GB300]
+hardware:
+  gpus_per_node: 4
+  num_ctx_servers: 1
+  num_gen_servers: 1
+benchmark:
+  concurrency_list: '8'
+worker_config:
+  ctx:
+    tensor_parallel_size: 4
+  gen:
+    tensor_parallel_size: 4
+    moe_config:
+      load_balancer:
+        num_slots: 256
+        layer_updates_per_iter: 1
+"""
+
+
+def _online_eplb_case(module: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    config_dir = tmp_path / "configs"
+    config_dir.mkdir()
+    (config_dir / "online_eplb_case.yaml").write_text(_ONLINE_EPLB_DISAGG_YAML)
+    # os.path.join(llm_src, DISAGG_CONFIG_FOLDER, ...) keeps an absolute folder.
+    monkeypatch.setattr(module, "DISAGG_CONFIG_FOLDER", str(config_dir))
+    return "online_eplb_case"
 
 
 def _lb_config(load_balancer, role="gen") -> dict:
@@ -750,10 +776,7 @@ def test_uses_online_eplb_rejects_non_mapping_extra_llm_api_config(
         benchmark_utils_module.uses_online_eplb(config, str(tmp_path))
 
 
-def test_uses_online_eplb_on_checked_in_configs(benchmark_utils_module: ModuleType):
-    assert benchmark_utils_module.uses_online_eplb(
-        _load_repo_yaml(KIMI_K25_EPLB416_CONFIG), str(REPO_ROOT)
-    )
+def test_uses_online_eplb_on_checked_in_static_config(benchmark_utils_module: ModuleType):
     assert not benchmark_utils_module.uses_online_eplb(
         _load_repo_yaml(DSV4_STATIC_EPLB_CONFIG), str(REPO_ROOT)
     )
@@ -798,10 +821,8 @@ def test_add_eplb_shm_mount_noop_without_online_eplb(benchmark_utils_module: Mod
 def test_ci_submit_adds_eplb_shm_mount_to_launch_script(
     ci_submit_module: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    test_id = (
-        "perf/test_perf_sanity.py::test_e2e[disagg-gen_only-"
-        "gb300_kimi-k25-thinking-fp4_8k1k_con1024_ctx1_dep4_gen1_dep32_eplb416_mtp3_ccb-NIXL]"
-    )
+    case = _online_eplb_case(ci_submit_module, tmp_path, monkeypatch)
+    test_id = f"perf/test_perf_sanity.py::test_e2e[disagg-gen_only-{case}]"
     test_list = tmp_path / "test_list.txt"
     test_list.write_text(test_id + "\n")
     prefix = tmp_path / "prefix.sh"
@@ -847,10 +868,8 @@ def test_ci_submit_adds_eplb_shm_mount_to_launch_script(
 def test_local_submit_adds_eplb_shm_mount_to_launch_script(
     local_submit_module: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    test_id = (
-        "perf/test_perf_sanity.py::test_e2e[disagg-e2e-"
-        "gb300_kimi-k25-thinking-fp4_8k1k_con1024_ctx1_dep4_gen1_dep32_eplb416_mtp3_ccb-NIXL]"
-    )
+    case = _online_eplb_case(local_submit_module, tmp_path, monkeypatch)
+    test_id = f"perf/test_perf_sanity.py::test_e2e[disagg-e2e-{case}]"
     _fake_sinfo(monkeypatch, local_submit_module, "gpu:4\n")
     launch = tmp_path / "launch.sh"
     monkeypatch.setattr(

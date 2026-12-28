@@ -211,15 +211,17 @@ def BUILD_CONFIGS = [
 ]
 
 // TODO: Move common variables to an unified location
-BUILD_CORES_REQUEST = "8"
-BUILD_CORES_LIMIT = "8"
-BUILD_MEMORY_REQUEST = "48Gi"
-BUILD_MEMORY_LIMIT = "96Gi"
+// Only the NGC devel image check compiles a wheel in L0_Test.
+BUILD_POD_RESOURCES = [
+    "build":      [cpuRequest: 8, cpuLimit: 8, memoryRequest: "48Gi", memoryLimit: "96Gi"],
+    "docs":       [cpuRequest: 6, cpuLimit: 8, memoryRequest: "16Gi", memoryLimit: "32Gi"],
+    "agent-flow": [cpuRequest: 2, cpuLimit: 2, memoryRequest: "4Gi",  memoryLimit: "4Gi"],
+]
 BUILD_JOBS = "4"
 
-SLURM_CORES_REQUEST = "1"
+SLURM_CORES_REQUEST = "500m"
 SLURM_CORES_LIMIT = "1"
-SLURM_MEMORY_REQUEST = "8Gi"
+SLURM_MEMORY_REQUEST = "4Gi"
 SLURM_MEMORY_LIMIT = "12Gi"
 
 TESTER_CORES = "12"
@@ -230,7 +232,8 @@ FLASHINFER_CCACHE_DEFAULT = '${TRTLLM_FLASHINFER_CCACHE:-1}'
 TESTER_CPU_ONLY_CORES = "8"
 // CPU the scheduler reserves for a CPU-only pod; the pod uses idle node CPU up to its limit.
 TESTER_CPU_ONLY_CORES_REQUEST = "4"
-TESTER_CPU_ONLY_MEMORY = "64Gi"
+TESTER_CPU_ONLY_MEMORY_REQUEST = "32Gi"
+TESTER_CPU_ONLY_MEMORY_LIMIT = "64Gi"
 
 CCACHE_DIR = env.targetArch == AARCH64_TRIPLE ?
     "/mnt/sw-tensorrt-pvc/scratch.trt_ccache/llm_ccache_aarch64" :
@@ -1563,21 +1566,17 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
                     }
                 }
 
-                def slurmCommand = SlurmConfig.generateCommand(cluster, partition, nodeSecret, nodeName, Jenkins.instance.rootUrl, containerImageForAgent, mounts)
                 def clusterExcludes = placementContext?.excludedSlurmNodeListsByCluster?.get(partition.clusterName)
-                def slurmCommandWithExclusion = trtllm_utils.addSlurmExcludeToCommand(slurmCommand, clusterExcludes)
-                def slurmExcludeArg = trtllm_utils.buildSlurmExcludeArg(clusterExcludes)
-                if (slurmExcludeArg) {
-                    if (slurmCommandWithExclusion != slurmCommand) {
-                        echo "[INFRA-RETRY] ${stageName}: requesting SLURM retry placement exclusion: ${slurmExcludeArg}"
-                    } else {
-                        echo "[INFRA-RETRY] ${stageName}: could not inject ${slurmExcludeArg} into generated SLURM agent command; submitting without node exclusion"
-                    }
+                if (clusterExcludes) {
+                    echo "[INFRA-RETRY] ${stageName}: requesting SLURM retry placement exclusion: ${trtllm_utils.buildSlurmExcludeArg(clusterExcludes)}"
                 }
+                def submitPartition = SlurmConfig.withSlurmPlacementArgs(pipeline, remote, partition, clusterExcludes)
 
-                def slurmSubmitCommand = slurmCommandWithExclusion
+                def slurmCommand = SlurmConfig.generateCommand(cluster, submitPartition, nodeSecret, nodeName, Jenkins.instance.rootUrl, containerImageForAgent, mounts)
+
+                def slurmSubmitCommand = slurmCommand
                 if (enrootConfigDir) {
-                    slurmSubmitCommand = "export ENROOT_CONFIG_PATH='${enrootConfigDir}'; ${slurmCommandWithExclusion}"
+                    slurmSubmitCommand = "export ENROOT_CONFIG_PATH='${enrootConfigDir}'; ${slurmCommand}"
                 }
                 slurmSubmitCommand = SlurmConfig.withGpuBudget(pipeline, partition.clusterName, slurmSubmitCommand, gpuCount)
 
@@ -1750,6 +1749,7 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
                         sh "nvidia-smi && nvidia-smi -q && nvidia-smi topo -m"
                         // Use single quotes to avoid Jenkins variable expansion
                         sh 'echo "CUDA_VISIBLE_DEVICES: $CUDA_VISIBLE_DEVICES"'
+                        sh 'echo "NVIDIA_VISIBLE_DEVICES: $NVIDIA_VISIBLE_DEVICES"'
                         sh 'echo "NV_GPU: $NV_GPU"'
 
                         // Dynamically set GPU arguments based on environment variables
@@ -1758,6 +1758,11 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
                         dockerArgs = sh(script: """
                             if [ -n "\$NV_GPU" ]; then
                                 echo "--gpus '\\"device=\$NV_GPU\\"'"
+                            elif [ -n "\$NVIDIA_VISIBLE_DEVICES" ] &&
+                                [ "\$NVIDIA_VISIBLE_DEVICES" != "all" ] &&
+                                [ "\$NVIDIA_VISIBLE_DEVICES" != "none" ] &&
+                                [ "\$NVIDIA_VISIBLE_DEVICES" != "void" ]; then
+                                echo "--gpus '\\"device=\$NVIDIA_VISIBLE_DEVICES\\"'"
                             elif [ -n "\$CUDA_VISIBLE_DEVICES" ]; then
                                 echo "--gpus '\\"device=\$CUDA_VISIBLE_DEVICES\\"'"
                             else
@@ -2924,11 +2929,11 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 if (SlurmConfig.needsIdleGpuExemption(cluster)) {
                     exemptionComment = "--comment='${SlurmConfig.IDLE_GPU_EXEMPTION_PAYLOAD}'"
                 }
-                def slurmExcludeArg = trtllm_utils.buildSlurmExcludeArg(placementContext?.excludedSlurmNodeListsByCluster?.get(partition.clusterName))
-                def slurmExcludeDirective = slurmExcludeArg ? "#SBATCH ${slurmExcludeArg}" : ""
-                if (slurmExcludeArg) {
-                    echo "[INFRA-RETRY] ${stageName}: requesting SLURM retry placement exclusion: ${slurmExcludeArg}"
+                def clusterExcludes = placementContext?.excludedSlurmNodeListsByCluster?.get(partition.clusterName)
+                if (clusterExcludes) {
+                    echo "[INFRA-RETRY] ${stageName}: requesting SLURM retry placement exclusion: ${trtllm_utils.buildSlurmExcludeArg(clusterExcludes)}"
                 }
+                def submitPartition = SlurmConfig.withSlurmPlacementArgs(pipeline, remote, partition, clusterExcludes)
 
                 def envExportStatements = envVarNames.collect { varName ->
                     // Original OCI/base reference; derived .sqsh identity is not captured.
@@ -2940,8 +2945,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     #SBATCH ${exemptionComment}
                     #SBATCH --output=${slurmJobLogPath}
                     ${taskArgs.collect { "#SBATCH $it" }.join('\n')}
-                    #SBATCH ${partition.additionalArgs}
-                    ${slurmExcludeDirective}
+                    #SBATCH ${submitPartition.additionalArgs}
                     ${partition?.time ? "#SBATCH --time=${partition.time}" : "#SBATCH --time=${SlurmConfig.DEFAULT_TIMEOUT_SHORT}"}
                     ${(partition?.name && partition.name != "unspecified") ? "#SBATCH --partition=${partition.name}" : ""}
 
@@ -3494,7 +3498,9 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 // job's results back when the remote results.xml's mtime has advanced and
                 // uploads them as a checkpoint.
                 def remoteWorkspaceTrk = "/home/svc_tensorrt/bloom/scripts/${jobUID}"
-                def trackCmd = Utils.sshUserCmd(remote, scriptTrackPathNode)
+                // Keep the long-lived track session off the ControlMaster socket so it
+                // does not share fate with short ssh/scp calls or checkpoint polling.
+                def trackCmd = Utils.sshUserCmd(remote, scriptTrackPathNode, CloudManager.SLURM_SSH_NO_MUX_OPTIONS)
                 // Stat on the compute node via srun --overlap to bypass the login
                 // node's NFS attribute cache.  The login node's NFS client can cache
                 // a stale directory view for up to acdirmax seconds after the compute
@@ -4804,6 +4810,8 @@ def createKubernetesPodConfig(image, type, arch = "amd64", gpuCount = 1, modelEx
     def extraDeviceEnv = ""
     def serviceContainerConfig = ""
 
+    def jnlpCpuRequest = type == "slurm" ? "500m" : "1"
+    def jnlpMemory = type == "slurm" ? "2Gi" : "4Gi"
     def jnlpImageName = arch == "arm64" ?
         "custom_jnlp_images_arm_linux:jdk17" :
         "custom_jnlp_images_amd_linux:jdk17-java4shell-fix"
@@ -4819,12 +4827,12 @@ def createKubernetesPodConfig(image, type, arch = "amd64", gpuCount = 1, modelEx
                     tty: true
                     resources:
                       requests:
-                        cpu: '2'
-                        memory: 10Gi
+                        cpu: '1'
+                        memory: 2Gi
                         ephemeral-storage: 25Gi
                       limits:
-                        cpu: '2'
-                        memory: 10Gi
+                        cpu: '1'
+                        memory: 2Gi
                         ephemeral-storage: 25Gi
                     imagePullPolicy: Always"""
         nodeLabelPrefix = "cpu"
@@ -4848,6 +4856,9 @@ def createKubernetesPodConfig(image, type, arch = "amd64", gpuCount = 1, modelEx
         nodeLabelPrefix = "cpu"
         break
     case "build":
+    case "docs":
+    case "agent-flow":
+        def buildResources = BUILD_POD_RESOURCES[type]
         containerConfig = """
                   - name: trt-llm
                     image: ${image}
@@ -4859,12 +4870,12 @@ def createKubernetesPodConfig(image, type, arch = "amd64", gpuCount = 1, modelEx
                     tty: true
                     resources:
                       requests:
-                        cpu: ${BUILD_CORES_REQUEST}
-                        memory: ${BUILD_MEMORY_REQUEST}
+                        cpu: ${buildResources.cpuRequest}
+                        memory: ${buildResources.memoryRequest}
                         ephemeral-storage: 200Gi
                       limits:
-                        cpu: ${BUILD_CORES_LIMIT}
-                        memory: ${BUILD_MEMORY_LIMIT}
+                        cpu: ${buildResources.cpuLimit}
+                        memory: ${buildResources.memoryLimit}
                         ephemeral-storage: 200Gi
                     imagePullPolicy: Always"""
         nodeLabelPrefix = "cpu"
@@ -4877,12 +4888,12 @@ def createKubernetesPodConfig(image, type, arch = "amd64", gpuCount = 1, modelEx
                     tty: true
                     resources:
                       requests:
-                        cpu: '2'
-                        memory: 10Gi
+                        cpu: '1'
+                        memory: 4Gi
                         ephemeral-storage: 25Gi
                       limits:
                         cpu: '2'
-                        memory: 10Gi
+                        memory: 4Gi
                         ephemeral-storage: 25Gi
                     imagePullPolicy: Always"""
         nodeLabelPrefix = "cpu"
@@ -4896,12 +4907,12 @@ def createKubernetesPodConfig(image, type, arch = "amd64", gpuCount = 1, modelEx
                     resources:
                       requests:
                         cpu: ${TESTER_CPU_ONLY_CORES_REQUEST}
-                        memory: ${TESTER_CPU_ONLY_MEMORY}
-                        ephemeral-storage: 300Gi
+                        memory: ${TESTER_CPU_ONLY_MEMORY_REQUEST}
+                        ephemeral-storage: 150Gi
                       limits:
                         cpu: ${TESTER_CPU_ONLY_CORES}
-                        memory: ${TESTER_CPU_ONLY_MEMORY}
-                        ephemeral-storage: 300Gi
+                        memory: ${TESTER_CPU_ONLY_MEMORY_LIMIT}
+                        ephemeral-storage: 150Gi
                     imagePullPolicy: Always
                     volumeMounts:
                     - name: dshm
@@ -4936,6 +4947,9 @@ def createKubernetesPodConfig(image, type, arch = "amd64", gpuCount = 1, modelEx
             memorySize = "${gpuCount * 150 - serviceMemoryReserveGi}" + "Gi"
             storageSize = "${gpuCount * 150 - serviceStorageReserveGi}" + "Gi"
             cpuCount = "${gpuCount * 12 - serviceCpuReserve}"
+        } else if (type == "b100-ts2") {
+            // Four B200 PCIe pods share a node. Each pod also needs one CPU for jnlp.
+            cpuCount = "6"
         }
 
         def gpuType = KubernetesManager.selectGPU(type)
@@ -5140,12 +5154,12 @@ def createKubernetesPodConfig(image, type, arch = "amd64", gpuCount = 1, modelEx
                     args: ['\$(JENKINS_SECRET)', '\$(JENKINS_NAME)']
                     resources:
                       requests:
-                        cpu: '2'
-                        memory: 10Gi
+                        cpu: '${jnlpCpuRequest}'
+                        memory: ${jnlpMemory}
                         ephemeral-storage: 25Gi
                       limits:
-                        cpu: '2'
-                        memory: 10Gi
+                        cpu: '1'
+                        memory: ${jnlpMemory}
                         ephemeral-storage: 25Gi
                 qosClass: Guaranteed
                 volumes:
@@ -6932,7 +6946,9 @@ def runPackageSanityTest(pipeline, key, values, String versionOverride, boolean 
 
     stage("[${toStageName(values[0], key)}] Run LLMAPI Test") {
         def pipInstallSanitySpec = createKubernetesPodConfig(values[3], gpu_type, k8s_arch)
-        runKubernetesPodWithInfraRetry(pipeline, pipInstallSanitySpec, "trt-llm", toStageName(values[0], key), { attemptTag, isFinalAttempt, retryContext = null ->
+        // The caller wraps this function in cacheErrorAndUploadResult, which reports this stage
+        // from the parent agent. A second report here gives two entries for one failure.
+        runKubernetesPodWithInfraRetry([reportAgentStartFailure: false], pipeline, pipInstallSanitySpec, "trt-llm", toStageName(values[0], key), { attemptTag, isFinalAttempt, retryContext = null ->
             echo "###### Prerequisites Start ######"
             echoNodeAndGpuInfo(pipeline, toStageName(values[0], key))
             // Clean up the pip constraint file from the base NGC PyTorch image.
@@ -7368,6 +7384,30 @@ def runInKubernetes(pipeline, podSpec, containerName)
     }
 }
 
+// Reports a stage with a final failure before its body starts. A final failure gets
+// no retry. The cause is the node policy, the pod launch, or the set-up of the agent.
+// The body did not run, thus the stage has no result. The function runs on the parent
+// agent, in a directory of its own. The directory is outside the workspace, thus the
+// workspace cleanup of a different stage does not remove it. The function makes the
+// "Stage Failed" entry of the test report and uploads the entry with the tag of the attempt.
+def uploadAgentStartFailureResult(pipeline, String stageName, String postTag, Throwable failure)
+{
+    def resultStage = stageName.replaceAll(/[^-+\w\[\]]/, "_")
+    echo "[INFRA-RETRY] ${stageName}: the stage failed before its body started. The parent agent reports the stage failure."
+    preservePrimaryFailure(failure) {
+        try {
+            dir("${pwd(tmp: true)}/agent-start-${resultStage}${postTag}") {
+                // The call sets isFinalAttempt to true and gives no retry context. Thus
+                // cacheErrorAndUploadResult does not suppress the entry.
+                cacheErrorAndUploadResult(pipeline, resultStage, { throw failure }, {}, true,
+                    postTag, true, null, false, false)
+            }
+        } catch (Exception reportError) {
+            if (!reportError.is(failure)) throw reportError
+        }
+    }
+}
+
 // Retry-aware K8s pod launcher. Mirrors the SLURM retry loop's classification
 // (classify(ex, InfraFailure.K8S)), budget (K8S_INFRA_RETRY_MAX), and backoff,
 // but operates at the pod-launch level so transient pod failures
@@ -7391,9 +7431,19 @@ def runInKubernetes(pipeline, podSpec, containerName)
 //                                       pod-level retry does not nest on top
 //                                       of the inner SLURM retry and inflate
 //                                       the worst-case attempt budget.
+//   reportAgentStartFailure (bool, default true) report a stage with a final
+//                                       failure before its body starts. A
+//                                       final failure gets no retry. The cause
+//                                       is the node policy, the pod launch, or
+//                                       the set-up of the agent. Set it to
+//                                       false if the caller reports the stage
+//                                       from the parent agent. The option has
+//                                       no effect with singleAttempt or in
+//                                       DEBUG_MODE.
 def runKubernetesPodWithInfraRetry(Map opts = [:], pipeline, podSpec, containerName, String stageName, Closure runner)
 {
     boolean singleAttempt = opts.singleAttempt ?: false
+    boolean reportsAgentStartFailure = opts.reportAgentStartFailure != false
     // SLURM dispatcher pods opt in to off-pod resource reconciliation: on a
     // mid-run pod death their SLURM job / Jenkins node would otherwise leak.
     boolean slurmDispatcher = opts.slurmDispatcher ?: false
@@ -7506,7 +7556,17 @@ def runKubernetesPodWithInfraRetry(Map opts = [:], pipeline, podSpec, containerN
     def avoidedKubernetesHostNodes = []
     while (true) {
         attempt++
-        Map attemptPlacementContext = [:]
+        // runnerStarted tells the catch block if the body of the stage started on an agent.
+        Map attemptPlacementContext = [runnerStarted: false]
+        // Attempt 1 keeps the caller-supplied postTag verbatim so the
+        // canonical artifact name is unchanged for downstream consumers.
+        // Retries append "-pod-N" to dodge the upload-once guard and
+        // preserve every attempt's tarball in Artifactory. The "-pod-"
+        // separator is distinct from the inner SLURM retry's "-attempt-"
+        // suffix so the two nest unambiguously: outer-pod 2 / inner-attempt
+        // 2 yields "-pod-2-attempt-2" rather than colliding with "-attempt-2".
+        // The declaration is above the try because the catch block also reads it.
+        def attemptTag = (attempt == 1) ? "" : "-pod-${attempt}"
         // Shared by result suppression and the retry decision for this attempt only.
         Map retryContext = [
             scope: InfraFailure.K8S,
@@ -7523,14 +7583,6 @@ def runKubernetesPodWithInfraRetry(Map opts = [:], pipeline, podSpec, containerN
                     echo "[INFRA-RETRY] ${stageName}: avoiding prior Kubernetes host node(s): ${avoidedKubernetesHostNodes.join(', ')}"
                 }
             }
-            // Attempt 1 keeps the caller-supplied postTag verbatim so the
-            // canonical artifact name is unchanged for downstream consumers.
-            // Retries append "-pod-N" to dodge the upload-once guard and
-            // preserve every attempt's tarball in Artifactory. The "-pod-"
-            // separator is distinct from the inner SLURM retry's "-attempt-"
-            // suffix so the two nest unambiguously: outer-pod 2 / inner-attempt
-            // 2 yields "-pod-2-attempt-2" rather than colliding with "-attempt-2".
-            def attemptTag = (attempt == 1) ? "" : "-pod-${attempt}"
             // For attempt 1 we don't yet know whether the failure (if any) will
             // be PERSISTENT, so use the worst-case multi-retry budget. From
             // attempt 2 onward we know the prior classification — if it was
@@ -7542,10 +7594,14 @@ def runKubernetesPodWithInfraRetry(Map opts = [:], pipeline, podSpec, containerN
             def effectiveMaxThisAttempt = (lastSeverity == InfraFailure.PERSISTENT) ? Math.min(1, k8sInfraRetryMax) : k8sInfraRetryMax
             boolean isFinalAttempt = (attempt > effectiveMaxThisAttempt)
             def attemptPodSpec = trtllm_utils.withKubernetesHostNodeExclusion(podSpec, avoidedKubernetesHostNodes)
+            // The catch block reports a final failure that occurs before the body of the stage starts.
+            // The launch makes no report, thus a failure does not get two reports.
             launchKubernetesStagePod(pipeline, attemptPodSpec, containerName, stageName,
-                [placementContext: attemptPlacementContext, postTag: attemptTag,
-                 isFinalAttempt: isFinalAttempt, retryContext: retryContext],
-                { runner(attemptTag, isFinalAttempt, retryContext) })
+                [placementContext: attemptPlacementContext, reportFailure: false],
+                {
+                    attemptPlacementContext.runnerStarted = true
+                    runner(attemptTag, isFinalAttempt, retryContext)
+                })
             if (attempt > 1) {
                 echo "[INFRA-RETRY] ${stageName}: Succeeded on attempt ${attempt}"
             }
@@ -7560,10 +7616,17 @@ def runKubernetesPodWithInfraRetry(Map opts = [:], pipeline, podSpec, containerN
             // exhausted its own budget) from being treated as K8s infra here.
             def c = classifyFailure(pipeline, e, InfraFailure.K8S, retryContext)
             if (c instanceof PipelineInterruption) throw e
+            // The body of the stage uploads the results on its agent. A failure before the
+            // body starts has no result, thus the parent agent reports a final failure.
+            boolean needsAgentStartReport = reportsAgentStartFailure && !attemptPlacementContext.runnerStarted
             if (!(c instanceof InfraFailure)) {
                 // UserFailure -> don't retry, but leave a trace so the decline
                 // is diagnosable from the console (see the launch-loop twin above).
                 echo "[INFRA-RETRY] ${stageName}: stage failed with no infra pattern matched (classified as user failure); not retrying. Exception: ${e.toString()}"
+                // A user failure gets no retry, thus the failure is final.
+                if (needsAgentStartReport) {
+                    uploadAgentStartFailureResult(pipeline, stageName, attemptTag, e)
+                }
                 throw e
             }
 
@@ -7574,11 +7637,17 @@ def runKubernetesPodWithInfraRetry(Map opts = [:], pipeline, podSpec, containerN
             if (attempt > effectiveMax) {
                 echo "[INFRA-RETRY] ${stageName}: Infrastructure failure (${c.detectedPattern}) " +
                      "but max retries (${effectiveMax}) exhausted after ${attempt} attempts. Failing."
+                if (needsAgentStartReport) {
+                    uploadAgentStartFailureResult(pipeline, stageName, attemptTag, c)
+                }
                 throw c
             }
             if (!hasBudgetForInfraRetry(pipeline, stageName, InfraFailure.K8S, c, attempt, effectiveMax, 60L * 1000L, true)) {
                 echo "[INFRA-RETRY] ${stageName}: Infrastructure failure (${c.detectedPattern}) is retryable, " +
                      "but remaining CI timeout budget is too small for another K8s attempt. Failing without retry."
+                if (needsAgentStartReport) {
+                    uploadAgentStartFailureResult(pipeline, stageName, attemptTag, c)
+                }
                 throw c
             }
 
@@ -8005,11 +8074,14 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         "GB300-4_GPUs-PyTorch-4": ["auto:gb300-x4", "l0_gb300", 4, 6, 4, 1, true, false],
         "GB300-4_GPUs-PyTorch-5": ["auto:gb300-x4", "l0_gb300", 5, 6, 4, 1, true, false],
         "GB300-4_GPUs-PyTorch-6": ["auto:gb300-x4", "l0_gb300", 6, 6, 4, 1, true, false],
-        "GB300-4_GPUs-PyTorch-Post-Merge-1": ["auto:gb300-x4", "l0_gb300_multi_gpus", 1, 5, 4, 1, true, false],
-        "GB300-4_GPUs-PyTorch-Post-Merge-2": ["auto:gb300-x4", "l0_gb300_multi_gpus", 2, 5, 4, 1, true, false],
-        "GB300-4_GPUs-PyTorch-Post-Merge-3": ["auto:gb300-x4", "l0_gb300_multi_gpus", 3, 5, 4, 1, true, false],
-        "GB300-4_GPUs-PyTorch-Post-Merge-4": ["auto:gb300-x4", "l0_gb300_multi_gpus", 4, 5, 4, 1, true, false],
-        "GB300-4_GPUs-PyTorch-Post-Merge-5": ["auto:gb300-x4", "l0_gb300_multi_gpus", 5, 5, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-Post-Merge-1": ["auto:gb300-x4", "l0_gb300_multi_gpus", 1, 7, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-Post-Merge-2": ["auto:gb300-x4", "l0_gb300_multi_gpus", 2, 7, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-Post-Merge-3": ["auto:gb300-x4", "l0_gb300_multi_gpus", 3, 7, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-Post-Merge-4": ["auto:gb300-x4", "l0_gb300_multi_gpus", 4, 7, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-Post-Merge-5": ["auto:gb300-x4", "l0_gb300_multi_gpus", 5, 7, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-Post-Merge-6": ["auto:gb300-x4", "l0_gb300_multi_gpus", 6, 7, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-Post-Merge-7": ["auto:gb300-x4", "l0_gb300_multi_gpus", 7, 7, 4, 1, true, false],
+        "VR200-PyTorch-Post-Merge-1": ["auto:vr200-x1", "l0_vr200", 1, 1],
     ]
     // PerfSanity post-merge stages end in -k_of_N and run on the official post-merge builds whose
     // BUILD_NUMBER % N == k % N: key models (DeepSeek-V4.1-Flash, Mistral Large 4, and the
@@ -8102,10 +8174,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         parallelJobs += parallelMultiNodesSBSAJobs
     }
 
-    // Doc build is pure CPU work (checkout + wheel install + doxygen/sphinx
-    // `make html` + upload); it never touches a GPU, so run it on the CPU
-    // "build" pod. Mirrors the CPU-only agent-flow job below.
-    docBuildSpec = createKubernetesPodConfig(LLM_DOCKER_IMAGE, "build")
+    docBuildSpec = createKubernetesPodConfig(LLM_DOCKER_IMAGE, "docs")
     docBuildConfigs = [
         "CPU-Build_Docs": [docBuildSpec, {
             LocalTimeout.run(pipeline, 30, "CPU-Build_Docs") {
@@ -8131,12 +8200,11 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     }]]}
 
     // agent-flow: pure-CPU pytest suite for the imported agent-flow sub-project.
-    // Runs on a CPU node ("build" pod type, kubernetes-cpu cloud) — it needs no
-    // GPU and no TRT-LLM wheel, only its own `pip install -e agent-flow[test]`.
+    // It needs no GPU or TRT-LLM wheel, only its own `pip install -e agent-flow[test]`.
     // CBTS narrows this to agent-flow-only changes via
     // jenkins/scripts/cbts/cbts/rules/agent_flow.py; AGENT_FLOW_STAGE in that
     // rule MUST equal the stage name below or CBTS Layer 2 will drop it.
-    agentFlowTestSpec = createKubernetesPodConfig(LLM_DOCKER_IMAGE, "build")
+    agentFlowTestSpec = createKubernetesPodConfig(LLM_DOCKER_IMAGE, "agent-flow")
     // Single source of truth for the stage name: it is both the map key (which
     // cacheErrorAndUploadResult uses for the results dir it tars and feeds to
     // junit) and the name passed to runLLMAgentFlowTest (which writes

@@ -297,6 +297,46 @@ class TestOpenAIHttpClient:
         assert timing["last_token_time"] == pytest.approx(100.3)
 
     @pytest.mark.asyncio
+    async def test_request_metrics_malformed_clock_sync_warns_once(
+        self,
+        openai_client,
+        completion_request,
+        mock_session,
+    ):
+        """OpenAIHttpClient parses X-TRTLLM-Clock-Sync once per response."""
+        from tensorrt_llm.serve.perf_metrics import logger as pm_logger
+
+        openai_client._request_perf_metrics = True
+        response = self.dummy_response()
+        http_response = AsyncMock()
+        http_response.status = 200
+        http_response.headers = {
+            "Content-Type": "application/json",
+            CLOCK_SYNC_HEADER: "malformed",
+            START_END_TIME_HEADER: "server-start;ts=100.1, server-end;ts=100.3",
+            SERVER_TIMING_HEADER: (
+                "server_queue;dur=10.0, server_ttft;dur=50.0, server_e2e;dur=200.0"
+            ),
+        }
+        http_response.json = AsyncMock(return_value=response.model_dump())
+        http_response.__aenter__ = AsyncMock(return_value=http_response)
+        http_response.__aexit__ = AsyncMock()
+        mock_session.post.return_value = http_response
+        hooks = MagicMock(spec=ResponseHooks)
+
+        with (
+            patch(
+                "tensorrt_llm.serve.openai_client.get_steady_clock_now_in_seconds",
+                side_effect=[100.0, 100.4, 100.5],
+            ),
+            patch.object(pm_logger, "warning") as mock_warn,
+        ):
+            await openai_client.send_request(completion_request, hooks=hooks)
+
+        assert mock_warn.call_count == 1
+        hooks.on_perf_metrics.assert_called_once()
+
+    @pytest.mark.asyncio
     async def test_streaming_metrics_normalize_frontend_clock_domain(
         self,
         openai_client,

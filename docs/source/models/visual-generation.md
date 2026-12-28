@@ -178,8 +178,8 @@ Conditioning references are supplied through the typed fields `image_reference`,
 
 | `format` | Content | Notes |
 |---|---|---|
-| `path` | A local file readable by the coordinator process | Bare path or `file://` URI. Over HTTP, only a regular file under `TRTLLM_MEDIA_ALLOWED_INPUT_DIR`, of at most 200 MiB, and at most 512 MiB across the `path` references of one request; send a larger file as a multipart upload. |
-| `url` | An `http(s)` URL | Fetched on the coordinator through the SSRF-guarded loader. |
+| `path` | A local file readable by the coordinator process | Bare path or `file://` URI. Over HTTP, only a regular file under `TRTLLM_MEDIA_ALLOWED_INPUT_DIR`. Video routes allow up to 200 MiB per file and 512 MiB across the `path` references of one request; send a larger file as a multipart upload. `/v1/images/edits` caps every input form (multipart upload, `path`, and `base64`) at 16 images, 50 MiB per image, and 256 MiB total. |
+| `url` | An `http(s)` URL | Fetched on the coordinator through the SSRF-guarded loader. Accepted on video routes; `/v1/images/edits` rejects `format="url"` with HTTP 400. |
 | `base64` | Base64 text | A `data:` URI is also accepted. |
 | `bytes` | Raw `bytes` | Python API only. |
 

@@ -379,6 +379,21 @@ def _all_to_all_5d_raw(
     return out_flat.view_as(inp)
 
 
+def release_async_ulysses_op(pg_boxed: Optional[torch.ScriptObject]) -> None:
+    """Release C++ AsyncUlyssesOp cached and retired slots for a boxed ProcessGroup.
+
+    Call this on every rank in the group only after resetting CUDA graphs and
+    draining streams that referenced the group's slots. The release clears the
+    process-wide op cache entry keyed by group name.
+
+    Args:
+        pg_boxed: Boxed ``c10d::ProcessGroup`` ``ScriptObject``, or ``None``.
+    """
+    if pg_boxed is None:
+        return
+    torch.ops.trtllm.ulysses_a2a_async_release(pg_boxed)
+
+
 class UlyssesAttention(AttentionBackend):
     """
     Ulysses Sequence Parallelism wrapper.
@@ -667,6 +682,12 @@ class UlyssesAttention(AttentionBackend):
                 exchange.unavailable_reason or "the CE exchange declined before communication"
             )
             return None
+        # Head-group backends (Vanilla, cuDNN, CuTe) ignore modality tags.
+        ce_kwargs = {
+            key: value
+            for key, value in kwargs.items()
+            if key not in ("token_tags", "kv_token_tags")
+        }
         output = ulysses_ce_exchange(
             transport,
             q,
@@ -675,7 +696,7 @@ class UlyssesAttention(AttentionBackend):
             groups,
             self.inner_backend.forward_head_group,
             heads_first=self.inner_backend.preferred_layout == AttentionTensorLayout.HND,
-            **kwargs,
+            **ce_kwargs,
         )
         exchange.finish(capturing=capturing)
         if not capturing:
@@ -721,6 +742,8 @@ class UlyssesAttention(AttentionBackend):
             "seq_len_kv",
             "attention_mask",
             "timestep",
+            "token_tags",
+            "kv_token_tags",
             *scales,
         )
         backend = self.inner_backend

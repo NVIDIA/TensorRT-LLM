@@ -58,8 +58,16 @@ from ._kda_kernels import KDAKernelDispatch, fused_kda_post_conv, is_kda_verify_
 from .kimi_k3_mamba_metadata import KDAVerifyMode
 
 if TYPE_CHECKING:
-    from .cache_manager import Kda2Fp4LayerCache
+    from ...pyexecutor.kv_cache.mamba_cache_manager.legacy import (
+        CppMambaHybridCacheManager,
+        MambaCacheManager,
+        PythonMambaCacheManager,
+    )
+    from .cache_manager import Kda2Fp4LayerCache, KDAReplayHost, KDAVerificationLayerCache
     from .kimi_k3_mamba_metadata import KimiK3MambaMetadata
+
+    _KDACacheManager = KDAReplayHost | MambaCacheManager | CppMambaHybridCacheManager
+    _VerifyCache = KDAVerificationLayerCache | PythonMambaCacheManager.SpeculativeState
 
 _KDA_INDEXED_STATE_POOL_ENABLED = os.environ.get("TLLM_KDA_ENABLE_INDEXED_STATE_POOL", "1") == "1"
 # Heuristic ported from SGLang's Blackwell cutoff:
@@ -660,7 +668,8 @@ class KimiKDALinearAttention(nn.Module):
             cu_seqlens = mamba_metadata.query_start_loc_long[: num_prefills + 1]
         num_decodes = batch_size - num_prefills
 
-        layer_cache = attn_metadata.kv_cache_manager.mamba_layer_cache(self.layer_idx)
+        manager: _KDACacheManager = attn_metadata.kv_cache_manager
+        layer_cache = manager.mamba_layer_cache(self.layer_idx)
         conv_pool = layer_cache.conv  # [slots, 3D, W - 1] bf16
         ssm_pool = layer_cache.temporal  # Dense FP32/BF16 state or a packed 2FP4 payload.
         generation_state_indices = mamba_metadata.generation_state_indices
@@ -698,16 +707,16 @@ class KimiKDALinearAttention(nn.Module):
             if verify_mode is KDAVerifyMode.REPLAY_2FP4:
                 if ragged_verify or decode_rows % num_decodes:
                     raise ValueError("2FP4 DSpark requires uniform verification widths")
+                fp4_host: "KDAReplayHost" = attn_metadata.kv_cache_manager
+                fp4_cache: "Kda2Fp4LayerCache" = layer_cache
                 decode_core = self.forward_decode_2fp4(
                     hidden_states[num_ctx_tokens:num_tokens],
                     conv_pool,
                     ssm_pool,
                     generation_state_indices,
                     generation_replay_state_indices,
-                    attn_metadata.kv_cache_manager.get_replay_dummy_request_mask()[
-                        num_prefills:batch_size
-                    ],
-                    layer_cache,
+                    fp4_host.get_replay_dummy_request_mask()[num_prefills:batch_size],
+                    fp4_cache,
                     output=output[num_ctx_tokens:num_tokens] if output is not None else None,
                 )
                 if output is None:
@@ -750,7 +759,8 @@ class KimiKDALinearAttention(nn.Module):
                     # (sequential) or the accepted rows' history kept (MTP replay), and
                     # the accepted count is capped at n_i, so neither the outputs nor
                     # the per-draft records of the repeated rows are ever read.
-                    num_steps = layer_cache.uniform_verify_steps
+                    ragged_cache: _VerifyCache = layer_cache
+                    num_steps = ragged_cache.uniform_verify_steps
                     source_rows, kept_rows = attn_metadata.ragged_uniform_rows(num_steps)
                     verify_states = verify_states.index_select(0, source_rows)
                 else:
@@ -766,7 +776,8 @@ class KimiKDALinearAttention(nn.Module):
                     pairs = mamba_metadata.generation_slot_pairs
                     if pairs is not None:
                         verify_state_indices, verify_replay_indices = pairs[:, 0], pairs[:, 1]
-                    dummy_mask = attn_metadata.kv_cache_manager.get_replay_dummy_request_mask()
+                    replay_host: "KDAReplayHost" = attn_metadata.kv_cache_manager
+                    dummy_mask = replay_host.get_replay_dummy_request_mask()
                     if dummy_mask is None:
                         raise RuntimeError("KDA MTP replay requires the dummy-request mask")
                     replay_kwargs["replay_is_dummy"] = dummy_mask[num_prefills:batch_size]
@@ -794,8 +805,9 @@ class KimiKDALinearAttention(nn.Module):
                     **replay_kwargs,
                 )
                 if ragged_verify:
+                    ragged_core: torch.Tensor = verify_core
                     verify_core = self._store_core(
-                        verify_core.index_select(0, kept_rows), verify_output
+                        ragged_core.index_select(0, kept_rows), verify_output
                     )
                 if output is None:
                     cores.append(verify_core)
@@ -1848,12 +1860,12 @@ class KimiKDALinearAttention(nn.Module):
         )
         cu_seqlens[:num_generations].sub_(pending)
 
-        out = self._dispatch.mtp_verify(
+        replay_output: torch.Tensor = self._dispatch.mtp_verify(
             **verify_kwargs,
             cu_seqlens=cu_seqlens,
             num_accepted_tokens=pending,
         )
-        o = out.view(num_generations, num_steps, H, self.head_dim)
+        o = replay_output.view(num_generations, num_steps, H, self.head_dim)
         core = self._output_gate(x, o, onorm_g)
         # Can be removed once attention writes the core in place.
         return self._store_core(core, output)

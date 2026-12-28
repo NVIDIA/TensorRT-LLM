@@ -179,8 +179,11 @@ class MoEOpBackend:
         dynamic_experts: int = 0,
         sm103_lowm_moe_rows: int = 0,
         sm103_draft_moe: bool = False,
-    ) -> List[torch.Tensor]:
-        """Run FP4 block scale MoE computation. ``prerouted``: routing the caller
+    ) -> Union[torch.Tensor, List[torch.Tensor]]:
+        """Run FP4 block scale MoE computation.
+
+        Return a tensor for finalized output or a list of tensors for unfinalized output.
+        ``prerouted``: routing the caller
         computed (native op backend only). ``decode_tuning``: the native NVFP4 op
         tunes for the model's decode steps and runs its decode kernels
         (``FP4BlockScaleMoERunner``); ``decode_engine_state`` /
