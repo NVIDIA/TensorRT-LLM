@@ -2259,7 +2259,7 @@ def test_promote_mamba_state_fuses_replay_bookkeeping(
         replay_pnat=replay_pnat,
         replay_cache_buf_idx=replay_cache_buf_idx,
         dummy_request_mask=dummy_request_mask,
-        replay_step_width=4,
+        step_width=4,
         replay_history_size=MIN_REPLAY_HISTORY_SIZE,
     )
 
@@ -2307,7 +2307,7 @@ def test_promote_mamba_state_advances_replay_rows_at_replay_slots():
             replay_pnat=replay_pnat,
             replay_cache_buf_idx=replay_cache_buf_idx,
             dummy_request_mask=dummy_request_mask,
-            replay_step_width=4,
+            step_width=4,
             replay_history_size=MIN_REPLAY_HISTORY_SIZE,
             **kwargs,
         )
@@ -2390,7 +2390,7 @@ def test_cpp_hybrid_replay_bookkeeping_is_fused_into_conv_promotion(monkeypatch,
     assert kwargs["replay_pnat"] is mgr.prev_num_accepted_tokens
     assert kwargs["replay_cache_buf_idx"] is mgr.cache_buf_idx
     assert kwargs["dummy_request_mask"].tolist() == [False, True]
-    assert kwargs["replay_step_width"] == 4
+    assert kwargs["step_width"] == 4
     assert kwargs["replay_history_size"] == MIN_REPLAY_HISTORY_SIZE
     # The replay slots are the destination state slots.
     assert kwargs.get("replay_indices") is None
@@ -2450,7 +2450,9 @@ def test_v2_hybrid_fused_replay_promotion_matches_unfused_path():
             SimpleNamespace(
                 num_seqs=batch_size,
                 num_contexts=0,
-                mamba_metadata=SimpleNamespace(replay_state_indices=replay_slots),
+                mamba_metadata=SimpleNamespace(
+                    replay_state_indices=replay_slots, replay_active_width=4
+                ),
             ),
             num_accepted,
             state_indices=slots,
@@ -8865,6 +8867,7 @@ def test_v2_gdn_replay_commits_before_advancing_bookkeeping(monkeypatch):
             num_contexts=0,
             mamba_metadata=SimpleNamespace(
                 replay_num_decodes=batch_size,
+                replay_active_width=4,
                 replay_work_items=torch.empty((batch_size, 4), dtype=torch.int32),
                 replay_n_writes=torch.empty(1, dtype=torch.int32),
             ),
@@ -10818,7 +10821,9 @@ def test_v2_gdn_private_replay_update_advances_replay_rows(manager_cls):
         metadata = SimpleNamespace(
             num_seqs=2,
             num_contexts=0,
-            mamba_metadata=SimpleNamespace(replay_state_indices=replay_slots),
+            mamba_metadata=SimpleNamespace(
+                replay_state_indices=replay_slots, replay_active_width=4
+            ),
         )
 
         mgr.update_mamba_states(metadata, accepted, state_indices=state_slots)

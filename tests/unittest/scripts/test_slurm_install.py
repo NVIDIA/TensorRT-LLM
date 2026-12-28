@@ -796,7 +796,9 @@ def test_l0_slurm_job_gets_the_read_helper_and_its_netrc() -> None:
     openers = _enclosing_blocks(body_lines, netrc_writes[0])
     assert 'stage("Initialize Test") {' in openers
     within_stage = openers[: openers.index('stage("Initialize Test") {')]
-    assert [opener for opener in within_stage if opener.startswith("if")] == []
+    assert [opener for opener in within_stage if opener.startswith("if")] == [
+        "if (!withholdNetrcOnFailover || shouldCopySanityNetrc(pipeline, remote, jobWorkspace)) {"
+    ]
     assert (
         'jobFiles += [[local: artifactoryNetrcPathLocal, remote: artifactoryNetrcPathNode, mode: "600"]]'
         in body
@@ -907,7 +909,7 @@ def test_l0_slurm_initialize_test_uploads_in_two_batches() -> None:
     assert not [line for line in stage_lines[uploads[1] :] if "jobFiles +=" in line]
     assert _enclosing_blocks(stage_lines, uploads[0])[:2] == [
         "try {",
-        "if (cluster.fatBuilderArgs != null) {",
+        "if (useFatBuilder) {",
     ]
 
     entries = _upload_entries(stage)
@@ -915,9 +917,14 @@ def test_l0_slurm_initialize_test_uploads_in_two_batches() -> None:
     atomic = {
         remote for remote, found in entries.items() if any("atomic: true" in e for e in found)
     }
-    assert atomic == {"testListPathNode", '"${testListPathNode}.cbts"'}
-    # An atomic entry goes up as <name>.tmp and is renamed over <name> only after tar has unpacked
-    # every file, so a reader sees the whole old or the whole new list.
+    assert atomic == {
+        "testListPathNode",
+        '"${testListPathNode}.cbts"',
+        '"${enrootConfigDirNode}/.credentials"',
+    }
+    # The main registry file has an early upload and a no-builder upload.
+    assert all("atomic: true" in entry for remote in atomic for entry in entries[remote])
+    # The final name becomes visible only after tar has unpacked the complete file.
     helper = _groovy_function_body(_l0_test_code_lines(), "slurmUploadScripts")
     assert 'String staged = file.atomic ? "${relative}.tmp" : relative' in helper
     assert (
@@ -978,7 +985,7 @@ def test_l0_slurm_secrets_reach_the_job_workspace_only_with_mode_600() -> None:
         'if (!(fatEarlySubmit.result in ["submitted", "own"])) {'
     )
     assert _enclosing_blocks(stage_lines, fat_netrc_writes[1])[0] == (
-        'if (cluster.fatBuilderArgs != null && fatEarlySubmit.result in ["waiting", "failed"]) {'
+        'if (useFatBuilder && fatEarlySubmit.result in ["waiting", "failed"]) {'
     )
 
     # The local copies exist only for the upload.
@@ -998,12 +1005,19 @@ def test_l0_slurm_secrets_reach_the_job_workspace_only_with_mode_600() -> None:
     cleanup = next(
         i for i in range(first_upload, len(stage_lines)) if "} finally {" in stage_lines[i]
     )
-    assert "rm -f '${fatNetrcPathLocal}'" in stage_lines[cleanup + 1]
+    for local in ("fatNetrcPathLocal", "credsLocal"):
+        assert f"'${{{local}}}'" in stage_lines[cleanup + 1]
+    assert '"${enrootConfigDirNode}/.credentials"' in _upload_entries(
+        "\n".join(stage_lines[:first_upload])
+    )
 
     # Files are staged under umask 077 with their final modes, and unpacked with those modes.
     helper = _groovy_function_body(_l0_test_code_lines(), "slurmUploadScripts")
     assert '"umask 077"' in helper
-    assert "install -D -m ${mode}" in helper
+    # Create the private parent under umask 077 before install -D can create it as 0755.
+    private = helper.index('if (mode == "600" && relative.contains("/"))')
+    install = helper.index("install -D -m ${mode}")
+    assert "mkdir -p" in helper[private:install]
     assert "tar -xpmf - -C" in helper
     assert 'if (mode == "600" || label.contains("\'")) {' in helper
 
@@ -1042,120 +1056,150 @@ def test_l0_early_fat_builder_submit_falls_back_to_prepare_container() -> None:
     )
 
 
-# Stands in for squeue, scontrol and scancel, as the cleanup's cancel script calls them. A job can
-# start between squeue and scancel: its "state_at_cancel" is the state scancel sees.
-_QUEUE_STUB = r"""
-import json
-import os
-import sys
-
-command, args = sys.argv[1], sys.argv[2:]
-jobs = json.loads(os.environ["QUEUE_STUB_JOBS"])
-if command == "squeue":
-    state = args[args.index("-t") + 1]
-    assert args[args.index("-o") + 1] == "%i %j"
-    for job in jobs:
-        if job["state"] == state:
-            print(job["id"], job["name"])
-elif command == "scontrol":
-    job = next(job for job in jobs if job["id"] == args[2])
-    print(f"JobId={job['id']} JobName={job['name']}")
-    print(f"   JobState={job['state']}")
-    print(f"   Command={job['command']}")
-elif command == "scancel":
-    job = next(job for job in jobs if job["id"] == args[-1])
-    states = [arg.split("=", 1)[1] for arg in args if arg.startswith("--state=")]
-    # Without --ctld, scancel filters on the state it listed and then signals the job by id; with
-    # --ctld the controller applies the filter as it handles the request.
-    state = job.get("state_at_cancel", job["state"]) if "--ctld" in args else job["state"]
-    if not states or state in states:
-        with open(os.environ["QUEUE_STUB_LOG"], "a", encoding="utf-8") as log:
-            log.write(args[-1] + "\n")
-"""
-
-
-def _cancel_queued_fat_builder_script(job_workspace: str, job_uid: str) -> str:
-    r"""Build the script with which cleanUpSlurmResources cancels the stage's queued builder.
-
-    The Groovy string is put together as Groovy does: ``${name}`` takes the value of the local
-    variable, an escaped character stands for itself, and stripIndent removes the indentation.
-    """
+def _enroot_cleanup_script(workspace: Path, config: Path, *, agent_finished: bool = False) -> str:
+    """Render the single-line cleanup command with all deletion targets under tmp_path."""
     source = L0_TEST.read_text(encoding="utf-8")
     match = re.search(
-        r'def cancelQueuedFatBuilder = """\\\n(?P<text>.*?)"""\.stripIndent\(\)', source, re.DOTALL
+        r'def cleanUpEnrootConfig\(.*?return """\\\n(.*?)"""\.stripIndent\(\)', source, re.DOTALL
     )
     assert match
-    values = {"jobWorkspace": job_workspace, "jobUID": job_uid}
-    text = re.sub(r"(?<!\\)\$\{(\w+)\}", lambda name: values[name[1]], match["text"])
-    return textwrap.dedent(re.sub(r"\\(.)", r"\1", text))
+    stage = workspace.name
+    values = {
+        "dir": config,
+        "stageId": stage,
+        "gpu": "987",
+        "agentFinished": str(agent_finished).lower(),
+        "wrapper": workspace / f"{stage}-fat_build_sbatch.sh",
+        "jobWorkspace": workspace,
+    }
+    text = re.sub(r"(?<!\\)\$\{(\w+)\}", lambda m: str(values[m[1]]), match[1])
+    script = textwrap.dedent(re.sub(r"\\(.)", r"\1", text)).replace("\n", " ")
+    assert "/home/svc_tensorrt/bloom/scripts/" not in script
+    return script
 
 
-def test_l0_slurm_cleanup_cancels_only_the_stages_queued_builder(tmp_path: Path) -> None:
-    job_uid = "cluster-multi_node_test-0a1b2c"
-    job_workspace = f"/home/svc_tensorrt/bloom/scripts/{job_uid}"
-    own_wrapper = f"{job_workspace}/{job_uid}-fat_build_sbatch.sh"
-    other_wrapper = "/home/svc_tensorrt/bloom/scripts/other-3d4e5f/other-3d4e5f-fat_build_sbatch.sh"
-    jobs = [
-        {"id": "101", "name": "fat_build_fat-a", "state": "PENDING", "command": own_wrapper},
-        {"id": "102", "name": "fat_build_fat-a", "state": "PENDING", "command": other_wrapper},
-        {"id": "103", "name": "fat_build_fat-b", "state": "RUNNING", "command": own_wrapper},
-        {"id": "104", "name": "slurm_launch", "state": "PENDING", "command": own_wrapper},
-        {"id": "105", "name": "fat_build_fat-c", "state": "PENDING", "command": own_wrapper + ".x"},
-        # Queued when squeue lists it, running by the time scancel reaches the controller.
-        {
-            "id": "106",
-            "name": "fat_build_fat-d",
-            "state": "PENDING",
-            "state_at_cancel": "RUNNING",
-            "command": own_wrapper,
-        },
-    ]
-    bin_dir = tmp_path / "stub_bin"
-    bin_dir.mkdir()
-    stub = tmp_path / "queue_stub.py"
-    stub.write_text(_QUEUE_STUB, encoding="utf-8")
-    for command in ("squeue", "scontrol", "scancel"):
-        _write_executable(
-            bin_dir / command,
-            f"#!/bin/bash\nexec {shlex.quote(sys.executable)} -I -S {shlex.quote(str(stub))} "
-            f'{command} "$@"\n',
-        )
-    cancelled = tmp_path / "scancel.log"
-    env = {name: value for name, value in os.environ.items() if name != "BASH_ENV"}
-    env.update(
-        {
-            "PATH": os.pathsep.join((str(bin_dir), env.get("PATH", os.defpath))),
-            "QUEUE_STUB_JOBS": json.dumps(jobs),
-            "QUEUE_STUB_LOG": str(cancelled),
-        }
+@pytest.mark.parametrize(
+    "stage,after_cancel",
+    [("cluster-test-abc", ""), ("cluster-multi_node_test-def", "RUNNING")],
+)
+def test_l0_slurm_cleanup_cancels_only_the_stages_queued_builder(
+    tmp_path: Path, stage: str, after_cancel: str
+) -> None:
+    workspace = tmp_path / stage
+    workspace.mkdir()
+    netrc = workspace / "fat-artifactory-netrc"
+    netrc.touch()
+    config = workspace / "enroot-config" if after_cancel else tmp_path / f"enroot-config-{stage}"
+    config.mkdir()
+    creds = config / ".credentials"
+    creds.touch()
+    wrapper = workspace / f"{stage}-fat_build_sbatch.sh"
+    # The controller can start our job between the listing and the conditional cancellation.
+    listing = (
+        f"101 PENDING fat_build_a {wrapper}\n"
+        "102 PENDING fat_build_a /peer/other.sh\n"
+        f"103 RUNNING fat_build_b {wrapper}\n"
+        f"104 PENDING slurm_launch {wrapper}\n"
+        f"105 PENDING fat_build_c {wrapper}.x\n"
     )
-
+    (tmp_path / "queue").write_text(listing)
+    (tmp_path / "next").write_text(
+        f"101 {after_cancel} fat_build_a {wrapper}\n" if after_cancel else ""
+    )
+    stub = r"""
+        squeue() { [[ "${!#}" == "%i %T %j %o" ]] && cat queue; }
+        scancel() {
+            test -f "$NETRC" || exit 1
+            echo "$@" >> cancelled
+            cp next queue
+        }
+    """
     result = subprocess.run(
-        ["bash", "-c", _cancel_queued_fat_builder_script(job_workspace, job_uid)],
-        env=env,
+        ["bash", "-c", stub + _enroot_cleanup_script(workspace, config)],
+        cwd=tmp_path,
+        env={"PATH": os.defpath, "NETRC": str(netrc)},
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=30,
+        check=True,
     )
+    assert (tmp_path / "cancelled").read_text().splitlines() == ["--ctld --state=PENDING 101"]
+    assert ("ENROOT_CLEANUP_DEFERRED" in result.stdout) == bool(after_cancel)
+    assert creds.exists() == netrc.exists() == bool(after_cancel)
 
-    assert result.returncode == 0, result.stderr
-    # Only the builder that this stage submitted and that has not started, even when it starts
-    # after squeue lists it; a running builder may be the one that other stages wait for.
-    assert cancelled.read_text(encoding="utf-8").split() == ["101"]
-    assert f"Cancelling fat sqsh builder 101 of {job_uid} unless it has started" in result.stdout
 
-    # The wrapper is the one the stage submits, and the cancel comes before the netrc goes.
+@pytest.mark.parametrize(
+    "row,agent_finished,deferred",
+    [
+        ("987 RUNNING gpu /launch", True, True),
+        ("987 COMPLETING gpu /launch", False, True),
+        ("987 COMPLETING gpu /launch", True, False),
+        ("988 COMPLETING {stage} /launch", True, True),
+        ("987 COMPLETING gpu /launch\n201 SUSPENDED fat_build_a {wrapper}", True, True),
+        ("202 PENDING fat_build_b (null)", False, True),
+        (None, False, True),
+    ],
+)
+def test_enroot_cleanup_checks_readers(
+    tmp_path: Path, row: str | None, agent_finished: bool, deferred: bool
+) -> None:
+    config = tmp_path / "enroot-config"
+    config.mkdir()
+    creds = config / ".credentials"
+    creds.touch()
+    wrapper = tmp_path / f"{tmp_path.name}-fat_build_sbatch.sh"
+    listing = (
+        "exit 1"
+        if row is None
+        else "echo " + shlex.quote(row.format(wrapper=wrapper, stage=tmp_path.name))
+    )
+    stub = "squeue() { " + listing + "; }; scancel() { exit 9; }; "
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            stub + _enroot_cleanup_script(tmp_path, config, agent_finished=agent_finished),
+        ],
+        env={"PATH": os.defpath},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert creds.exists() == deferred
+    if row is None:
+        assert result.returncode == 1
+    else:
+        assert result.returncode == 0
+        assert ("ENROOT_CLEANUP_DEFERRED" in result.stdout.splitlines()) == deferred
+        assert ("reason=" in result.stderr) == deferred
+        assert "/launch" not in result.stderr and str(wrapper) not in result.stderr
+
+
+def test_both_slurm_finalizers_keep_deferred_cleanup_registered() -> None:
     lines = _l0_test_code_lines()
-    sbatch = _groovy_function_body(lines, "runLLMTestlistWithSbatch")
-    cleanup = _groovy_function_body(lines, "cleanUpSlurmResources")
-    workspace = 'def jobWorkspace = "/home/svc_tensorrt/bloom/scripts/${jobUID}"'
-    assert workspace in sbatch and workspace in cleanup
-    assert (
-        'def scriptFatBuildSbatchPathNode = "${jobWorkspace}/${jobUID}-fat_build_sbatch.sh"'
-        in sbatch
-    )
-    cancel = cleanup.index("echo ${cancelQueuedFatBuilder.bytes.encodeBase64().toString()}")
-    assert cancel < cleanup.index("${jobWorkspace}/fat-artifactory-netrc")
+    for flow, cleanup, stage in (
+        ("runLLMTestlistWithAgent", "cleanUpNodeResources", "nodeName"),
+        ("runLLMTestlistWithSbatch", "cleanUpSlurmResources", "jobUID"),
+    ):
+        caller = _groovy_function_body(lines, flow)
+        assert f"cleaned = {cleanup}(" in caller
+        assert re.search(
+            rf"if \(cleaned\) \{{\s*deregisterSlurmResource\(stageName, {stage}\)", caller
+        )
+        body = _groovy_function_body(lines, cleanup)
+        assert "cleanUpEnrootConfig(" in body and "fat-artifactory-netrc" not in body
+        if cleanup == "cleanUpNodeResources":
+            # Only a successful Agent run can ignore its own finishing GPU job.
+            run = caller.index("executeLLMTestOnSlurm(")
+            assert "agentFinished = false" in caller[:run]
+            assert "agentFinished = true" in caller[run : caller.index("catch", run)]
+            assert re.search(r"cleanUpNodeResources\([^)]*,\s*agentFinished\s*\)", caller)
+            assert re.search(r"cleanUpEnrootConfig\([^)]*,\s*agentFinished\s*\)", body)
+            assert "agentFinished = false" in body
+    assert "ENROOT_CLEANUP_DEFERRED" in _groovy_function_body(lines, "cleanUpSlurmWorkspace")
+    recovery = _groovy_function_body(lines, "reconcileSlurmResource")
+    assert re.search(r"cleanUpNodeResources\([^)]*entry\.slurmJobId\s*\)", recovery)
+    assert "return cleaned" in recovery
 
 
 def test_l0_reads_build_artifacts_and_pulls_images_with_separate_credential_settings() -> None:
@@ -1317,6 +1361,14 @@ def test_l0_checkpoint_watcher_gets_its_target_only_with_its_netrc() -> None:
     assert "throw" not in on_failure
 
 
+# A call of a shared-library helper that signs in to the index of TensorRT's internal packages,
+# such as trt-test-db: the install, the download, and any other whose name ends as theirs do.
+_INDEX_SIGN_IN = re.compile(r"\btrtllm_utils\.\w*FromTensorrtPypi\(")
+# What else puts an Artifactory credential on the node: the library's netrc writer, a credential
+# binding, and the read helper's callers.
+_OTHER_SIGN_INS = ("writeArtifactoryNetrc(", "withCredentials(", "fetchBuildArtifact(")
+
+
 def test_l0_wheel_sanity_tests_get_no_checkpoint_netrc() -> None:
     """The "Run LLMAPI Test" step's sanity tests run code from the wheel without a credential."""
     lines = _l0_test_code_lines()
@@ -1324,10 +1376,9 @@ def test_l0_wheel_sanity_tests_get_no_checkpoint_netrc() -> None:
 
     # The step names its attempt before it starts the sanity tests, and no other step does.
     withheld = "CHECKPOINT_NETRC_WITHHELD << (toStageName(values[0], key) + sanityPostTag)"
+    sanity_tests = 'runLLMTestlistOnPlatform(pipeline, gpu_type, "l0_sanity_check"'
     assert code.count("CHECKPOINT_NETRC_WITHHELD <<") == 1
-    run_call_start = code.index(
-        'runLLMTestlistOnPlatform(pipeline, gpu_type, "l0_sanity_check"', code.index(withheld)
-    )
+    run_call_start = code.index(sanity_tests, code.index(withheld))
     run_call = code[run_call_start : code.index("\n", run_call_start)]
     assert "toStageName(values[0], key)" in run_call
     assert "sanityPostTag" in run_call
@@ -1343,6 +1394,72 @@ def test_l0_wheel_sanity_tests_get_no_checkpoint_netrc() -> None:
         "CHECKPOINT_NETRC_FILE",
     ):
         assert prepare.index(later) > returned, later
+
+    # The pipelines sign in to the index that serves trt-test-db. The step downloads the package
+    # signed in with its other reads, and records the copy among them, before the block that runs
+    # code from the wheel and may run it again. From that block to the sanity tests, nothing
+    # signs in.
+    download = "trtllm_utils.downloadFromTensorrtPypi("
+    assert code.count(download) == 1
+    downloaded = code.index(download, code.index("def sanityReads = prefetchTestlistReads("))
+    wheel_runs = code.index('trtllm_utils.llmRetry(1, "checkPipInstall", {', downloaded)
+    assert "sanityReads[testDbRequirement] = " in code[downloaded:wheel_runs]
+    tests_start = code.index(sanity_tests, wheel_runs)
+    after_wheel = code[wheel_runs:tests_start]
+    assert "checkPipInstall(pipeline, wheelFile)" in after_wheel
+    assert not _INDEX_SIGN_IN.search(after_wheel)
+    for other in _OTHER_SIGN_INS:
+        assert other not in after_wheel, other
+
+    # The sanity tests hand those reads on, and they reach renderTestDB.
+    assert code[tests_start:].split("\n", 1)[0].rstrip().endswith(", packageFile, sanityReads)")
+    wrapper = _groovy_function_body(lines, "runLLMTestlistOnPlatform")
+    assert "retryContext, prefetchedPackage, prefetchedReads)" in wrapper
+    tests = _groovy_function_body(lines, "runLLMTestlistOnPlatformImpl")
+    assert re.search(r"\brenderTestDB\([^\n]*, prefetchedReads\)", tests)
+
+    # renderTestDB signs in to the index once, for a caller that hands over no reads, and binds
+    # no Artifactory credential itself: its read of the CBTS archive goes through
+    # fetchOrUsePrefetched, which binds none when it is given reads. Given reads, it installs
+    # the wheel that the step downloaded, by its path, and names no index and no requirement.
+    render = _groovy_function_body(lines, "renderTestDB").splitlines()
+    sign_ins = [index for index, line in enumerate(render) if _INDEX_SIGN_IN.search(line)]
+    assert len(sign_ins) == 1, "renderTestDB signs in to the index in one place"
+    sign_in = sign_ins[0]
+    assert "trtllm_utils.installFromTensorrtPypi(" in render[sign_in]
+    assert _enclosing_blocks(render, sign_in)[0] == "if (prefetched == null) {"
+    for other in _OTHER_SIGN_INS:
+        assert other not in "\n".join(render), other
+    offline_installs = [index for index, line in enumerate(render) if "testDb.file" in line]
+    assert len(offline_installs) == 1, "renderTestDB installs the downloaded copy in one place"
+    offline = offline_installs[0]
+    # Between the two installs, the else of that check alone is outside the check's first branch.
+    depth = len(render[sign_in]) - len(render[sign_in].lstrip())
+    outside = [
+        line.strip()
+        for line in render[sign_in + 1 : offline]
+        if line.strip() and len(line) - len(line.lstrip()) < depth
+    ]
+    assert outside == ["} else {"]
+    assert "pip3 install" in render[offline]
+    assert "--ignore-installed" in render[offline]
+    assert "'${testDb.file}/'*.whl" in render[offline]
+    assert not re.search(r"index-url|api/pypi|find-links|testDbRequirement", render[offline])
+
+
+def test_l0_pip_signs_in_to_the_internal_index_with_one_credential_setting() -> None:
+    """Every sign-in to the index of internal packages takes its credential from one setting."""
+    code = _groovy_code(L0_TEST)
+
+    # Every sign-in to the index names one setting as its credential, the second argument.
+    sign_ins = list(_INDEX_SIGN_IN.finditer(code))
+    assert sign_ins
+    for call in sign_ins:
+        arguments = code[call.end() :]
+        assert re.match(r"\s*[^,]+?,\s*TENSORRT_PYPI_CREDENTIALS_ID\s*[,)]", arguments), (
+            "a sign-in to the internal index names TENSORRT_PYPI_CREDENTIALS_ID as its "
+            f"credential, the second argument: {call[0]}{arguments.splitlines()[0]}"
+        )
 
 
 # A netrc entry that a pipeline writes with printf, which keeps the secret off the command line.
@@ -1390,6 +1507,8 @@ _LIBRARY_HELPERS = (
     "llmArtifactsHost",
     "llmArtifactsBrowseUrl",
     "writeArtifactoryNetrc",
+    "installFromTensorrtPypi",
+    "downloadFromTensorrtPypi",
 )
 
 
@@ -1845,3 +1964,55 @@ def test_slurm_env_setup_overrides_single_node_ib_ucx(
         assert vals["UCX_TLS"] == "all"
         assert vals["UCX_NET_DEVICES"] == net_devices
         assert vals["UCX_IB_TRAFFIC_CLASS"] == "41"
+
+
+@pytest.mark.parametrize(
+    "initial_ld_mode",
+    ["unset", "prefix-collision", "trailing-colon"],
+)
+def test_slurm_env_setup_handles_unset_ld_library_path_and_bundled_ucx(
+    tmp_path: Path, initial_ld_mode: str
+) -> None:
+    site_dir = tmp_path / "site"
+    libs_dir = site_dir / "tensorrt_llm" / "libs"
+    ucx_dir = libs_dir / "ucx"
+    ucx_dir.mkdir(parents=True)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _write_executable(bin_dir / "pip3", f'#!/bin/bash\necho "Location: {site_dir}"\n')
+    env = {k: v for k, v in os.environ.items() if k != "LD_LIBRARY_PATH"}
+    expected_extra: str | None = None
+    if initial_ld_mode == "prefix-collision":
+        expected_extra = str(libs_dir / "ucx-extra")
+        env["LD_LIBRARY_PATH"] = expected_extra
+    elif initial_ld_mode == "trailing-colon":
+        expected_extra = str(tmp_path / "existing")
+        env["LD_LIBRARY_PATH"] = f"{expected_extra}:"
+    env["PATH"] = os.pathsep.join((str(bin_dir), env.get("PATH", os.defpath)))
+    env["UCX_TLS"] = "tcp"
+    env_setup = REPO_ROOT / "jenkins" / "scripts" / "slurm_env_setup.sh"
+    proc = subprocess.run(
+        [
+            "bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            f'source "{env_setup}" && slurm_setup_runtime_env >/dev/null '
+            "&& slurm_setup_runtime_env >/dev/null "
+            '&& printf "LD_LIBRARY_PATH=%s\\nUCX_TLS=%s\\n" "$LD_LIBRARY_PATH" "${UCX_TLS:-}"',
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    values = dict(line.split("=", 1) for line in proc.stdout.strip().splitlines())
+    parts = values["LD_LIBRARY_PATH"].split(":")
+    assert "" not in parts
+    assert parts.count(str(ucx_dir)) == 1
+    assert parts.count(str(libs_dir)) == 1
+    assert parts[0] == str(ucx_dir)
+    if expected_extra is not None:
+        assert expected_extra in parts
+    assert values["UCX_TLS"] == ""

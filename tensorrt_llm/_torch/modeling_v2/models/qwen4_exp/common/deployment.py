@@ -25,7 +25,11 @@ from tensorrt_llm._torch.utils import (
     is_gdn_replay_enabled,
 )
 from tensorrt_llm.functional import AllReduceStrategy
-from tensorrt_llm.llmapi.llm_args import MultimodalEncoderSchedulingPolicy, PrefillCudaGraphBackend
+from tensorrt_llm.llmapi.llm_args import (
+    LoadFormat,
+    MultimodalEncoderSchedulingPolicy,
+    PrefillCudaGraphBackend,
+)
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from .. import archs
@@ -301,6 +305,8 @@ def check_deployment(
     llm_args: TorchLlmArgs,
     layout: str,
     compute_capability: tuple[int, int],
+    *,
+    gpus: frozenset[tuple[int, int]] = frozenset({GPU}),
 ) -> None:
     """Raise `NoTarget` for a checkpoint field, GPU, layout or engine choice neither ModelCore
     runs.
@@ -309,10 +315,11 @@ def check_deployment(
     path (one-model MTP-Eagle or none); the ModelCore's own `check_deployment` adds the checks of
     its checkpoint format, so `auto` falls back to the built-in implementation instead of failing
     in the build."""
-    if tuple(compute_capability) != GPU:
+    if tuple(compute_capability) not in gpus:
         major, minor = compute_capability
+        served_gpus = ", ".join(f"sm_{m}{n}" for m, n in sorted(gpus))
         raise NoTarget(
-            f"sm_{major}{minor}: the Qwen4-35B-A3B ModelCores run on sm_{GPU[0]}{GPU[1]} only"
+            f"sm_{major}{minor}: this Qwen4-35B-A3B ModelCore runs on {served_gpus} only"
         )
     if layout not in LAYOUTS:
         raise NoTarget(
@@ -464,6 +471,12 @@ def check_deployment(
     if (llm_args.max_beam_width or 1) > 1:
         raise NoTarget(
             f"max_beam_width={llm_args.max_beam_width}: the ModelCore implements no beam search"
+        )
+    if llm_args.load_format != LoadFormat.AUTO:
+        load_format = getattr(llm_args.load_format, "name", llm_args.load_format)
+        raise NoTarget(
+            f"load_format={load_format}: the ModelCore builds its host-resident PLE table while "
+            "loading checkpoint weights and requires load_format=AUTO"
         )
     if llm_args.lora_config is not None:
         raise NoTarget("lora_config: the ModelCore implements no LoRA adapters")

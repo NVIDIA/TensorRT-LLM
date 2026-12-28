@@ -45,7 +45,7 @@ from tensorrt_llm.inputs.utils import load_image
 from tensorrt_llm.logger import logger
 from tensorrt_llm.visual_gen.args import SeaCacheConfig, VCQuantAttentionConfig
 
-from .components.attention_adapters import resolve_h3_attention_cls
+from .components.attention_adapters import H3StepContext, resolve_h3_attention_cls
 from .components.attention_adapters.runtime import H3AttentionRuntime
 from .components.text_encoder import encode_text_tokens
 from .components.tiled_vae import TiledAutoencoderKLMiniMaxH3
@@ -206,16 +206,9 @@ class H3PipelineBase(BasePipeline):
             raise NotImplementedError(
                 "CUDA graphs are not yet supported for MiniMax-H3's packed layout inputs."
             )
-        recipe = getattr(pipeline_config.attention, "quant_attention_config", None)
-        if recipe is not None and (
-            getattr(recipe, "ignore", None) or getattr(recipe, "ignore_steps", None)
-        ):
-            raise NotImplementedError(
-                "MiniMax-H3 does not yet support quant_attention_config.ignore or "
-                "quant_attention_config.ignore_steps."
-            )
         vgm = getattr(pipeline_config, "visual_gen_mapping", None)
         world_size = vgm.world_size if vgm is not None else pipeline_config.mapping.world_size
+        recipe = getattr(pipeline_config.attention, "quant_attention_config", None)
         if self._seacache_config is not None:
             if world_size != 1:
                 raise NotImplementedError("MiniMax-H3 SeaCache currently requires one GPU.")
@@ -508,7 +501,7 @@ class H3PipelineBase(BasePipeline):
             )
             _prepare_vae_decoder(self.vae, cache_rope=not managed_vae)
         if self.audio_vae is not None:
-            removed = _prepare_audio_vae_decoder(self.audio_vae)
+            removed = _prepare_audio_vae_decoder(self.audio_vae, device=self.device)
             if removed:
                 logger.info(
                     f"MiniMax-H3 audio VAE: folded {removed} weight_norm modules into static weights"
@@ -899,11 +892,6 @@ class H3PipelineBase(BasePipeline):
                     seen.add(id(model_runtime))
                     yield model_runtime
 
-    def _publish_denoise_step(self, denoise_step: tuple[int, int] | None) -> None:
-        super()._publish_denoise_step(denoise_step)
-        for runtime in self._iter_attention_runtimes():
-            runtime.denoise_step = denoise_step
-
     def _release_attention_runtimes(self) -> None:
         for runtime in self._iter_attention_runtimes():
             runtime.cleanup()
@@ -915,6 +903,16 @@ class H3PipelineBase(BasePipeline):
             torch.cuda.synchronize(device)
         self._audio_decode_stream = None
         self._release_attention_runtimes()
+        pipeline_cfg = getattr(self, "pipeline_config", None)
+        vgm = getattr(pipeline_cfg, "visual_gen_mapping", None)
+        parallel_cfg = getattr(pipeline_cfg, "parallel", None)
+        if (
+            vgm is not None
+            and vgm.ulysses_size > 1
+            and parallel_cfg is not None
+            and parallel_cfg.async_ulysses
+        ):
+            torch.ops.trtllm.ulysses_a2a_async_release(vgm.ulysses_group.boxed())
         vae = getattr(self, "vae", None)
         decoder = getattr(vae, "decoder", None) if vae is not None else None
         if decoder is not None:
@@ -975,6 +973,19 @@ class H3PipelineBase(BasePipeline):
         finally:
             primary_stream.wait_stream(audio_stream)
         return video_result, audio_result
+
+    def _has_attention_ignore_steps(self) -> bool:
+        schedule = getattr(self, "_transformer_quant_schedules", {}).get("transformer")
+        return bool(schedule is not None and schedule.attention)
+
+    def _is_attention_quant_ignored(self, step_index: int) -> bool:
+        schedule = getattr(self, "_transformer_quant_schedules", {}).get("transformer")
+        if schedule is None or not schedule.attention:
+            return False
+        forced = getattr(self, "_forced_quant_ignore_key", None)
+        if forced is not None:
+            return bool(forced[1])
+        return (step_index + getattr(self, "_quant_ignore_step_offset", 0)) in schedule.attention
 
     @torch.inference_mode()
     def forward(
@@ -1125,28 +1136,53 @@ class H3PipelineBase(BasePipeline):
         attach_layout_info = getattr(self.transformer, "attach_layout_info", None)
         adaln_plan = None
         prepare_adaln_plan = getattr(self.transformer, "prepare_adaln_plan", None)
+        static_contexts: dict[bool, object] | None = None
+        static_context: object = None
+        layout_attach_kwargs = dict(
+            token_tags=token_tags,
+            video_indices=video_indices,
+            audio_indices=audio_indices,
+            text_indices=text_indices,
+            cpu_token_tags=layout.token_tags,
+            cpu_video_indices=layout.video_indices,
+            cpu_audio_indices=layout.audio_indices,
+            cpu_text_indices=layout.text_indices,
+            num_condition_video_rows=layout.num_condition_video_rows,
+            timestep_plan=row_timestep_plan,
+            cpu_timestep_plan=row_timestep_plan_cpu,
+        )
+
+        def _attach_layout_to_bundle(bundle: object) -> None:
+            if attach_layout_info is None or bundle is None:
+                return
+            variant_map = getattr(bundle, "models", None)
+            if isinstance(variant_map, dict):
+                for ctx in variant_map.values():
+                    if ctx is not None:
+                        attach_layout_info(ctx, **layout_attach_kwargs)
+            else:
+                attach_layout_info(bundle, **layout_attach_kwargs)
+
         with self.offloader.context_if_requested("transformer"):
-            static_context = self.prepare_transformer_inputs(
-                "prepare_static_context",
-                encoder_hidden_states=prompt_embeds,
-                position_ids=position_ids,
-            )
-            resolved_static_context = self.resolve_transformer_inputs(static_context)
-            if attach_layout_info is not None and resolved_static_context is not None:
-                attach_layout_info(
-                    resolved_static_context,
-                    token_tags=token_tags,
-                    video_indices=video_indices,
-                    audio_indices=audio_indices,
-                    text_indices=text_indices,
-                    cpu_token_tags=layout.token_tags,
-                    cpu_video_indices=layout.video_indices,
-                    cpu_audio_indices=layout.audio_indices,
-                    cpu_text_indices=layout.text_indices,
-                    num_condition_video_rows=layout.num_condition_video_rows,
-                    timestep_plan=row_timestep_plan,
-                    cpu_timestep_plan=row_timestep_plan_cpu,
+            if self._has_attention_ignore_steps():
+                static_contexts = {}
+                for ignored in (False, True):
+                    bundle = self.prepare_transformer_inputs(
+                        "prepare_static_context",
+                        encoder_hidden_states=prompt_embeds,
+                        position_ids=position_ids,
+                        step_context=H3StepContext(attention_quant_ignored=ignored),
+                    )
+                    _attach_layout_to_bundle(bundle)
+                    static_contexts[ignored] = bundle
+                bundle = None
+            else:
+                static_context = self.prepare_transformer_inputs(
+                    "prepare_static_context",
+                    encoder_hidden_states=prompt_embeds,
+                    position_ids=position_ids,
                 )
+                _attach_layout_to_bundle(static_context)
             if prepare_adaln_plan is not None:
                 adaln_plan = prepare_adaln_plan(
                     [unique_timesteps for unique_timesteps, _ in row_timestep_plan]
@@ -1181,6 +1217,7 @@ class H3PipelineBase(BasePipeline):
             )
 
         step_check_tensors: list[tuple[int, torch.Tensor]] = []
+        num_steps = len(row_timestep_plan)
         sea_cache = None
         sea_sigmas: list[float] = []
         sea_cfg = self._seacache_config
@@ -1210,6 +1247,10 @@ class H3PipelineBase(BasePipeline):
         ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
             del timestep, encoder_hidden_states, extra_tensors
             unique_timesteps, timestep_indices = row_timestep_plan[index]
+            attn_ignored = self._is_attention_quant_ignored(index)
+            step_static_context = self.resolve_transformer_inputs(
+                static_contexts[attn_ignored] if static_contexts is not None else static_context
+            )
             transformer_kwargs = dict(
                 hidden_states=(
                     video_latents
@@ -1231,7 +1272,11 @@ class H3PipelineBase(BasePipeline):
                 audio_indices=audio_indices,
                 text_indices=text_indices,
                 return_dict=False,
-                static_context=self.resolve_transformer_inputs(static_context),
+                static_context=step_static_context,
+                step_context=H3StepContext(
+                    denoise_step=(index, num_steps),
+                    attention_quant_ignored=attn_ignored,
+                ),
             )
             if vsa_metadata is not None:
                 transformer_kwargs["vsa_metadata"] = vsa_metadata
@@ -1292,6 +1337,7 @@ class H3PipelineBase(BasePipeline):
         finally:
             adaln_plan = None
             static_context = None
+            static_contexts = None
             if sea_cache is not None:
                 sea_cache.release()
         if sea_cache is not None:

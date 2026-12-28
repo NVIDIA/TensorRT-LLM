@@ -35,7 +35,12 @@ from tensorrt_llm._torch.attention.backends.sparse.registry import get_sparse_at
 from tensorrt_llm._torch.utils import MxFp8QuantizedTensor
 from tensorrt_llm.llmapi.llm_args import CSA2SparseAttentionConfig, SparseAttentionConfig
 
-from ._utils import _assert_fp8_close
+from ._utils import (
+    _assert_fp8_close,
+    _precompile_csa2_plans,
+    _prims_ts_precompile_worker_budget,
+    _selected_module_params,
+)
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.interface import (
@@ -56,6 +61,168 @@ skip_no_fused_context = pytest.mark.skipif(
     not torch.cuda.is_available() or not _fused_context_supported(torch.cuda.current_device()),
     reason="The fused CSA2 context kernel requires an SM100-family GPU",
 )
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _precompile_module_prims_ts_kernels(request: pytest.FixtureRequest) -> None:
+    if _prims_ts_precompile_worker_budget() < 2:
+        return
+    selected = _selected_module_params(request)
+    plans: list[tuple[int, int, dict[str, object], bool]] = []
+    if any(
+        params.get("implementation") == "prims_ts"
+        for params in selected.get("test_module_composed_flash_helper", ())
+    ):
+        for main_fmt in ("main", "main_fp8"):
+            plans.append(
+                (
+                    8,
+                    8,
+                    dict(
+                        max_extra_topk=2,
+                        swa_cache_format="swa",
+                        main_cache_format=main_fmt,
+                        valid_prefix=True,
+                        raw_selections=False,
+                    ),
+                    False,
+                )
+            )
+        plans.append(
+            (
+                8,
+                8,
+                dict(
+                    max_extra_topk=2,
+                    swa_cache_format="swa",
+                    valid_prefix=False,
+                    raw_selections=True,
+                ),
+                False,
+            )
+        )
+    if (
+        any(
+            params.get("implementation") == "prims_ts"
+            for params in selected.get("test_module_ordinary_fp8_publication_and_attention", ())
+        )
+        or "test_prims_ts_decode_unit_scale_query_matches_bf16" in selected
+    ):
+        for main_fmt in ("main", "main_fp8"):
+            plans.append(
+                (
+                    8,
+                    8,
+                    dict(
+                        max_extra_topk=2,
+                        swa_cache_format="swa_fp8",
+                        main_cache_format=main_fmt,
+                        valid_prefix=True,
+                        raw_selections=False,
+                    ),
+                    False,
+                )
+            )
+        plans.append(
+            (
+                8,
+                8,
+                dict(
+                    max_extra_topk=2,
+                    swa_cache_format="swa_fp8",
+                    valid_prefix=False,
+                    raw_selections=True,
+                ),
+                False,
+            )
+        )
+    if "test_prims_ts_early_selection_resolves_swa_slots_first" in selected:
+        for raw in (False, True):
+            plans.append(
+                (
+                    8,
+                    8,
+                    dict(
+                        max_extra_topk=0,
+                        swa_cache_format="swa_fp8",
+                        valid_prefix=not raw,
+                        raw_selections=raw,
+                    ),
+                    False,
+                )
+            )
+    if "test_prims_ts_context_reads_projected_unit_scale_query" in selected:
+        plans.append(
+            (
+                8192,
+                64,
+                dict(max_extra_topk=0, swa_cache_format="swa", valid_prefix=True, output_groups=8),
+                False,
+            )
+        )
+        plans.append(
+            (
+                8192,
+                64,
+                dict(
+                    max_extra_topk=512,
+                    swa_cache_format="swa",
+                    main_cache_format="main_fp8",
+                    valid_prefix=True,
+                    output_groups=8,
+                ),
+                False,
+            )
+        )
+    if "test_prims_ts_context_offers_mxfp8_output_only_to_plans_that_write_it" in selected:
+        plans.append(
+            (8192, 16, dict(max_extra_topk=0, swa_cache_format="swa", valid_prefix=True), False)
+        )
+        plans.append(
+            (
+                8192,
+                16,
+                dict(
+                    max_extra_topk=512,
+                    swa_cache_format="swa",
+                    main_cache_format="main_fp8",
+                    valid_prefix=True,
+                ),
+                False,
+            )
+        )
+    if (
+        "test_prims_ts_context_runs_fused_kernel" in selected
+        or "test_prims_ts_reuse_layer_reads_its_owners_main_bank" in selected
+    ):
+        plans.append(
+            (
+                8192,
+                64,
+                dict(
+                    max_extra_topk=0,
+                    swa_cache_format="swa_fp8",
+                    valid_prefix=True,
+                    output_groups=8,
+                ),
+                False,
+            )
+        )
+        plans.append(
+            (
+                8192,
+                64,
+                dict(
+                    max_extra_topk=512,
+                    swa_cache_format="swa_fp8",
+                    main_cache_format="main_fp8",
+                    valid_prefix=True,
+                    output_groups=8,
+                ),
+                False,
+            )
+        )
+    _precompile_csa2_plans(plans)
 
 
 def _rotate(x, positions, cos_sin, inverse=False):
@@ -4084,9 +4251,9 @@ def test_context_prefill_runs_fused_kernel(monkeypatch, fused_context_cache):
     op = torch.ops.trtllm.csa2_sparse_context
     calls = []
 
-    def record(*args):
+    def record(*args, **kwargs):
         calls.append(args[1].shape[0])
-        return op(*args)
+        return op(*args, **kwargs)
 
     monkeypatch.setattr(torch.ops.trtllm, "csa2_sparse_context", record)
     fused = _prefill_attention(layers, manager, requests, hidden)
@@ -4268,6 +4435,89 @@ def _prefill(layers, manager, requests, hidden):
 def _prefill_outputs(layers, manager, requests, hidden):
     """One prefill forward through every layer on fresh metadata; returns each layer's output."""
     return _prefill(layers, manager, requests, hidden)[0]
+
+
+@skip_no_fused_context
+@pytest.mark.parametrize("fused_context_cache", [(2, (4096, 2304), 8192)], indirect=True)
+@torch.inference_mode()
+def test_sm103_context_swa_dispatch(monkeypatch, fused_context_cache):
+    """Run two continuations together, then one alone. Only the single request may reuse windows."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
+    from tensorrt_llm._torch.metadata import KVCacheParams
+
+    manager, requests = fused_context_cache
+    model, _ = _native_model(
+        layout=manager.layout,
+        attention_heads=64,
+        num_groups=8,
+        grouped_block=128,
+        kv_cache_dtype="fp8_ds_mla",
+        max_positions=4096,
+        hidden_size=256,
+    )
+    op = torch.ops.trtllm.csa2_sparse_context
+    hints = []
+
+    def record(*args, **kwargs):
+        hints.append(kwargs.get("full_swa_window", False))
+        return op(*args, **kwargs)
+
+    monkeypatch.setattr(torch.ops.trtllm, "csa2_sparse_context", record)
+    metadata = CSA2TrtllmMetadata(
+        max_num_requests=2, max_num_tokens=manager.max_num_tokens, kv_cache_manager=manager
+    )
+    for cached, lengths in ((0, [128, 128]), (128, [896, 2176]), (1024, [3072])):
+        batch = requests[: len(lengths)]
+        metadata.request_ids = [request.py_request_id for request in batch]
+        metadata.num_contexts = len(batch)
+        metadata.prompt_lens = [request.prompt_len for request in batch]
+        metadata.seq_lens = torch.tensor(lengths, dtype=torch.int32)
+        metadata.kv_cache_params = KVCacheParams(
+            use_cache=True, num_cached_tokens_per_seq=[cached] * len(batch)
+        )
+        metadata.prepare()
+        metadata.reset_routing()
+        hidden = torch.randn(sum(lengths), 256, device="cuda", dtype=torch.bfloat16)
+        assert torch.isfinite(model(hidden, metadata.csa2_positions, metadata)).all()
+    assert hints == [False, False, True]
+
+
+@skip_no_fused_context
+@pytest.mark.parametrize("fused_context_cache", [(2, (3072, 1), 4096)], indirect=True)
+@torch.inference_mode()
+def test_sm103_context_native_mxfp8_projection(monkeypatch, fused_context_cache):
+    """A native block-32 O-A consumes the fused SWA buffers, preserving the original GEMMs."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import gen_fmha
+
+    if not gen_fmha.sm103_engine_supported(torch.cuda.current_device()):
+        pytest.skip("Requires the native SM103 CSA2 image")
+    manager, requests = fused_context_cache
+    model, _ = _native_model(
+        layout=manager.layout,
+        attention_heads=64,
+        num_groups=8,
+        kv_cache_dtype="fp8_ds_mla",
+        max_positions=4096,
+        hidden_size=256,
+    )
+    hidden = torch.randn(
+        sum(request.prompt_len for request in requests), 256, device="cuda", dtype=torch.bfloat16
+    )
+    calls = []
+    project = model._project_grouped_mxfp8
+
+    def record(output, prequantized=None):
+        calls.append(prequantized is not None)
+        return project(output, prequantized)
+
+    monkeypatch.setattr(model, "_project_grouped_mxfp8", record)
+    actual = _prefill_outputs([model], manager, requests, hidden)
+    monkeypatch.setattr(gen_fmha, "sm103_engine_supported", lambda _: False)
+    expected = _prefill_outputs([model], manager, requests, hidden)
+    assert calls == [True, False]
+    # Centered FP32 softmax and the legacy BF16 path can round differently before quantization.
+    error = (actual[0].float() - expected[0].float()).norm() / expected[0].float().norm()
+    assert error < 1e-3
 
 
 @skip_no_fused_context
@@ -4506,10 +4756,12 @@ def test_prims_ts_context_runs_fused_kernel(monkeypatch, fused_context_cache):
     )
     op = torch.ops.trtllm.csa2_sparse_context
     calls = []
+    swa_hints = []
 
-    def record(*args):
+    def record(*args, **kwargs):
+        swa_hints.append(kwargs.get("full_swa_window", False))
         calls.append(args[1].shape[0])
-        return op(*args)
+        return op(*args, **kwargs)
 
     monkeypatch.setattr(torch.ops.trtllm, "csa2_sparse_context", record)
     attended = []
@@ -4522,6 +4774,7 @@ def test_prims_ts_context_runs_fused_kernel(monkeypatch, fused_context_cache):
     monkeypatch.setattr(prims_ts.CSA2PrimsTS, "_forward_packed", record_prims_ts)
     expected, native_metadata = _prefill(native, manager, requests, hidden)
     assert calls == [hidden.shape[0]] * len(native)
+    assert not any(swa_hints)  # Multiple requests, each starting with an empty window.
     calls.clear()
     actual, prims_metadata = _prefill(layers, manager, requests, hidden)
     assert calls == [hidden.shape[0]] * len(layers) and not attended

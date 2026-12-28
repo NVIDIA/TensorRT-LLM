@@ -10,7 +10,7 @@ import sys
 from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 
@@ -839,7 +839,7 @@ class KDAReplayState:
         layer_offset: int,
         conv: torch.Tensor,
         temporal: torch.Tensor,
-    ) -> KDAReplayLayerCache:
+    ) -> KDAReplayLayerCache | KDAMtpReplayLayerCache | Kda2Fp4LayerCache:
         return KDAReplayLayerCache(
             conv=conv,
             temporal=temporal,
@@ -1429,7 +1429,7 @@ class Kda2Fp4LayerCache(MambaLayerCache):
     history: ReplayHistory | None = field(default=None, metadata={"slot_shared": True})
 
     @property
-    def kda_verify_mode(self) -> KDAVerifyMode:
+    def kda_verify_mode(self) -> Literal[KDAVerifyMode.REPLAY_2FP4]:
         return KDAVerifyMode.REPLAY_2FP4
 
 
@@ -1746,7 +1746,7 @@ class KDA2Fp4ReplayState(KDAReplayState):
         layer_offset: int,
         conv: torch.Tensor,
         temporal: torch.Tensor,
-    ) -> MambaLayerCache:
+    ) -> Kda2Fp4LayerCache:
         return Kda2Fp4LayerCache(
             conv=conv,
             temporal=temporal,
@@ -2124,6 +2124,9 @@ def _insert_draft_pool_ratio(
     return ratio
 
 
+KDAVerificationLayerCache = KDAIntermediateLayerCache | KDAReplayLayerCache | KDAMtpReplayLayerCache
+
+
 if TYPE_CHECKING:
     _KDAReplayHostBase = MambaHybridCacheManagerV2
 else:
@@ -2133,6 +2136,7 @@ else:
 class KDAReplayHost(_KDAReplayHostBase):
     """Shared KDA replay lifecycle, region hooks, and variant-mode queries."""
 
+    supports_kda_2fp4_replay = True
     spec_config: object | None = None
     kda_context_only = False
     _kda_replay: KDAReplayState | None = None
@@ -2142,6 +2146,47 @@ class KDAReplayHost(_KDAReplayHostBase):
     _requested_num_spec: int | None = None
     _mamba_ssm_stochastic_rounding: bool = False
     _requested_draft_records: bool = False
+
+    @staticmethod
+    def kda_2fp4_replay_options(
+        model_config: ModelConfig,
+        model: torch.nn.Module | None,
+        spec_config: DecodingBaseConfig | None,
+        state_layout: MambaStateLayout,
+    ) -> dict[str, bool]:
+        """Validate the packed replay kernels and select their cache options."""
+        from tensorrt_llm._utils import is_blackwell_datacenter
+
+        from .kda_2fp4 import validate_speculative_config
+
+        validate_speculative_config(spec_config)
+        if not is_blackwell_datacenter():
+            raise ValueError("Native KDA 2FP4 replay requires Blackwell SM100/SM103.")
+        if spec_config is not None and model is not None:
+            # DSpark multiplies two exponentials, and the inverse decay overflows FP32 above about 88.
+            from .kimi_kda_mixer import KimiKDALinearAttention
+
+            bounds = {
+                module.gate_lower_bound
+                for module in model.modules()
+                if isinstance(module, KimiKDALinearAttention)
+            }
+            if bounds - {-5.0}:
+                raise ValueError(
+                    "KDA 2FP4 DSpark verification requires the -5 KDA "
+                    f"gate lower bound, got {sorted(map(str, bounds))}."
+                )
+        if getattr(model_config.quant_config, "mamba_ssm_stochastic_rounding", False):
+            raise ValueError("KDA 2FP4 replay uses round-to-nearest-even, not stochastic rounding.")
+        if state_layout.mamba_pp_layers:
+            if state_layout.ssm_state_shape[1:] != (128, 128):
+                raise ValueError("KDA 2FP4 replay requires K=V=128.")
+            if state_layout.conv_state_dtype != torch.bfloat16:
+                raise ValueError("KDA 2FP4 replay requires BF16 activations.")
+            if state_layout.conv_state_shape[-1] != 3:
+                raise ValueError("KDA 2FP4 replay requires Conv4.")
+        # Packed checkpoints and their history replace both draft records and MTP replay caches.
+        return dict(kda_2fp4_replay=True, kda_draft_records=False, kda_mtp_replay=False)
 
     def _initialize_spec_state(self) -> KDAIntermediateState | KDAReplayState | None:
         if self._kda_2fp4:
@@ -2204,9 +2249,12 @@ class KDAReplayHost(_KDAReplayHostBase):
             return KDAVerifyMode.INTERMEDIATE
         return replay.verify_mode
 
-    def mamba_layer_cache(self, layer_idx: int) -> MambaLayerCache:
-        if self._speculative_state is not None and (self._kda_2fp4 or self.spec_config is not None):
-            return self._speculative_state.make_layer_cache(
+    def mamba_layer_cache(
+        self, layer_idx: int
+    ) -> _PlainKDALayerCache | KDAVerificationLayerCache | Kda2Fp4LayerCache:
+        state: KDAIntermediateState | KDAReplayState | None = self._speculative_state
+        if state is not None and (self._kda_2fp4 or self.spec_config is not None):
+            return state.make_layer_cache(
                 self.mamba_layer_offsets[layer_idx],
                 self.get_conv_states(layer_idx),
                 self.get_ssm_states(layer_idx),
@@ -2686,6 +2734,21 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, KDAReplayHost, MambaHybridCach
         super()._validate_speculative_config(spec_config)
         validate_kda_ngram_replay_state(self, spec_config)
 
+    @staticmethod
+    def validate_recurrent_transfer(backend: str | None, runtime: str | None) -> None:
+        """Reject routes that would serve incorrect results by omitting the KDA recurrent state."""
+        # Model loading resolves NIXL's auto runtime to Python, but some callers skip model defaults.
+        if runtime != "PYTHON" or backend != "NIXL":
+            raise ValueError(
+                "Kimi K3 disaggregated serving requires the Python "
+                "transceiver: set cache_transceiver_config "
+                "backend='NIXL' with transceiver_runtime='PYTHON' (or "
+                "leave transceiver_runtime='auto' with the NIXL "
+                "backend). The C++ transceiver cannot transfer KDA "
+                f"recurrent state (got backend={backend!r}, "
+                f"transceiver_runtime={runtime!r})."
+            )
+
     @property
     @override
     def is_context_only_cache(self) -> bool:
@@ -3149,6 +3212,7 @@ __all__ = [
     "KDAReplayHost",
     "KDAReplayLayerCache",
     "KDAReplayState",
+    "KDAVerificationLayerCache",
     "KDAVerifyMode",
     "KimiK3HybridCacheManager",
     "allocate_kda_replay_fields",

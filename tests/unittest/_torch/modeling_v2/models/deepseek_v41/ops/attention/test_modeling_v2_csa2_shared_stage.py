@@ -36,6 +36,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_shar
     csa2_local_window,
     csa2_shared_plan,
     csa2_shared_stage,
+    has_full_swa_window,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_sparse_context import (  # noqa: E501
     csa2_sparse_context,
@@ -79,6 +80,15 @@ def _step(reqs, floor=None):
     if floor is not None:
         fl = torch.cat([torch.full((k,), f) for f, (_, k) in zip(floor, reqs)]).int().to(DEV)
     return segs, pos, rid, cs, req_cs, fl
+
+
+def test_swa_window_after_recovery():
+    """A retained floor stops clipping the window once the request rebuilds enough history."""
+    segment = [(0, 3072, 0, 4096)]
+    assert not has_full_swa_window(segment, 128, 1024)
+    assert not has_full_swa_window(segment, 128, 1024 - 126)
+    assert has_full_swa_window(segment, 128, 1024 - 127)
+    assert not has_full_swa_window(segment + [(3072, 4096, 1, 2048)], 128, 0)
 
 
 @pytest.mark.parametrize("cell", csa2_shared_plan.CELLS, ids=_ids(csa2_shared_plan.CELLS))

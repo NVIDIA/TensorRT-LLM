@@ -23,4 +23,4 @@ Applied after DeepEP's `third-party/nvshmem.patch` and
 `nvshmem_fast_build.patch`. Before removing this patch during a future NVSHMEM
 upgrade, confirm the target NVSHMEM release dynamically allocates
 `ibgda_state->devices` and reconcile its port-storage, PE-mapping-limit, and
-finalize-error behavior with `tests/unittest/_torch/moe/test_nvshmem_ibgda_device_enum.py`.
+finalize-error behavior with `tests/unittest/_torch/moe/communication/test_nvshmem_ibgda_device_enum.py`.

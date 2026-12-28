@@ -76,11 +76,11 @@ def test_scope_files_cover_the_serve_tree_and_the_cli() -> None:
         path.relative_to(REPO_ROOT).as_posix() for path in scope_files(REPO_ROOT, visual_gen=True)
     }
     assert visual_gen_relative == {
-        "tensorrt_llm/serve/openai_video_routes.py",
-        "tensorrt_llm/serve/visual_gen_utils.py",
-        "tensorrt_llm/serve/visual_gen_metrics.py",
-        "tensorrt_llm/serve/_visual_gen_errors.py",
+        path.relative_to(REPO_ROOT).as_posix()
+        for path in (REPO_ROOT / "tensorrt_llm/serve/api/visual_gen").rglob("*.py")
     }
+    assert "tensorrt_llm/serve/api/visual_gen/media.py" in visual_gen_relative
+    assert "tensorrt_llm/serve/api/visual_gen/utils.py" in visual_gen_relative
     assert visual_gen_relative <= relative
 
 
@@ -752,6 +752,7 @@ EXPECTED = {
     "TLLM_DISAGG_RUN_REMOTE_MPI_SESSION_CLIENT": RAW,
     "TLLM_DISAGG_COLOCATED_INSTANCES": RAW,
     "TLLM_EXECUTOR_ATTACH_INFO": PRESENT,
+    "TLLM_REMOTE_FRONTEND_ATTACHED": FLAG_OFF_UNLESS_1,
     "TLLM_EXECUTOR_FRONTEND_ID": REQUIRED_INT,
     "TLLM_FRONTEND_READY_FD": RAW,
     "TLLM_FRONTEND_AFFINITY_FD": RAW,

@@ -74,6 +74,7 @@ def _build(pages, kv_lens, tpb, *, q_len=1, max_sharing_groups=None, padded_grou
 # --------------------------------------------------------------------------- #
 # Grouping (host)
 # --------------------------------------------------------------------------- #
+@pytest.mark.cpu_only
 def test_grouping_groups_rows_with_common_leading_pages():
     tpb = 4
     # Rows 0, 2, 3 share pages 5, 6 (a third page differs); row 1 is alone;
@@ -92,6 +93,7 @@ def test_grouping_groups_rows_with_common_leading_pages():
     assert grouping.shared_tokens == 3 * 2 * tpb
 
 
+@pytest.mark.cpu_only
 def test_grouping_with_draft_tokens_shares_only_pages_before_the_step():
     """With ``q_len`` tokens per row, the shared run ends before the page of the row's first step token."""
     tpb, q_len = 4, 4
@@ -103,6 +105,7 @@ def test_grouping_with_draft_tokens_shares_only_pages_before_the_step():
     assert grouping.private_from.tolist() == [2, 2] and grouping.last_pages.tolist() == [3, 3]
 
 
+@pytest.mark.cpu_only
 def test_grouping_pads_groups_and_demotes_surplus_sharing_groups():
     """A batch size gets a fixed number of prefix groups: the sharing groups that save the most page
     reads, the placeholder group (also without rows) and empty padding groups."""
@@ -159,6 +162,7 @@ def _stats_state(grouping, *, planned=True, captured=False):
     )
 
 
+@pytest.mark.cpu_only
 def test_grouping_keeps_padding_and_dummy_rows_out_of_groups():
     """Rows marked not groupable go to the placeholder group even when they share pages."""
     tables = [[1, 2, 9], [1, 2, 10], [7, 8, 0], [7, 8, 0]]
@@ -171,6 +175,7 @@ def test_grouping_keeps_padding_and_dummy_rows_out_of_groups():
     assert grouping.prefix_indices.tolist()[2] == 7
 
 
+@pytest.mark.cpu_only
 def test_step_stats_count_request_steps_per_kv_manager():
     """Every real generation request of a step counts once; padding and attention-DP dummies do
     not; shared rows count when the library attends the step."""
@@ -230,6 +235,7 @@ def test_step_stats_count_request_steps_per_kv_manager():
     lib.reset_step_stats()
 
 
+@pytest.mark.cpu_only
 def test_step_stats_are_reported_only_while_the_library_is_enabled(monkeypatch):
     """The executor reports ``fmha_step_stats``: the counters of the enabled libraries that keep
     them, under their record field; None (nothing added to the record) when none is enabled."""
@@ -257,6 +263,7 @@ def test_step_stats_are_reported_only_while_the_library_is_enabled(monkeypatch):
     lib.reset_step_stats()
 
 
+@pytest.mark.cpu_only
 def test_grouping_drops_groups_that_do_not_pay():
     """``group_pays`` sees each candidate group's rows and shared tokens; the rows of the
     groups it rejects take the tail alone."""
@@ -276,6 +283,7 @@ def test_grouping_drops_groups_that_do_not_pay():
     assert grouping.shared_g.tolist() == [2, 2, 2, 0, 0]
 
 
+@pytest.mark.cpu_only
 def test_grouping_advances_across_page_boundaries_unless_a_capped_run_may_grow():
     """Rows crossing a page boundary keep their groups, unless a group's shared run was limited
     by its members' full pages."""
@@ -318,6 +326,7 @@ def test_grouping_advances_across_page_boundaries_unless_a_capped_run_may_grow()
 # --------------------------------------------------------------------------- #
 # Cost model (host)
 # --------------------------------------------------------------------------- #
+@pytest.mark.cpu_only
 def test_size_gate_follows_saved_bytes(monkeypatch):
     """A group shares when the KV bytes it saves per layer reach the threshold of its attention
     type: MHA needs wide groups or long prefixes, GQA shares every group (see ``COST_MODEL``)."""
@@ -337,6 +346,7 @@ def test_size_gate_follows_saved_bytes(monkeypatch):
     assert lib._group_filter(9, mha)(wide[:, 0], wide[:, 1]).all()
 
 
+@pytest.mark.cpu_only
 def test_group_filter_follows_the_env_threshold(monkeypatch):
     rows, tokens = np.array([2, 40, 40, 1]), np.array([4000, 32, 4000, 4000])
     mha = (20, 20, 128)
@@ -366,6 +376,7 @@ def _eligible_meta(manager, beam_width=1):
     )
 
 
+@pytest.mark.cpu_only
 def test_beam_search_batches_and_a_v1_manager_are_declined():
     """n-sample batches on the V2 manager only: with ``beam_width > 1`` or a V1 manager (no index
     mapper) the library plans nothing and the regular kernel runs."""
@@ -387,6 +398,7 @@ def test_beam_search_batches_and_a_v1_manager_are_declined():
     assert beam.fmha_plan_caches == {} and not lib.has_active_plan(beam)
 
 
+@pytest.mark.cpu_only
 def test_per_layer_page_tables_are_declined():
     """With per-layer page tables (SWA scratch reuse) the block-offset table is indexed by local
     layer, and two layers of one lifecycle group can map different pages; the library reads the
@@ -973,19 +985,38 @@ def _run(case, pool, q, k, v, out, prefix, tail, head_dim):
                            prefix=prefix, tail=tail, sm_scale=1.0 / math.sqrt(head_dim))  # fmt: skip
 
 
+_FA4_SHARED_PREFIX_SHAPES = [
+    (28, 4, 128, 9, True, 2, True, False),
+    (28, 4, 128, 9, True, 2, True, True),
+    (20, 20, 128, 4, False, 0, False, False),
+    (20, 20, 128, 9, True, 2, False, False),
+]
+_FA4_SHARED_PREFIX_SPLITS = [(1, 1, 512), (3, 1, 32), (1, 4, 32), (8, 16, 32)]
+
+# Pre-merge cells cover every shape tuple (GQA/MHA, massive activations,
+# placeholder rows, overshoot) and every split configuration.
+PRE_MERGE_CELLS = {
+    "test_fa4_shared_prefix_attention_matches_dense_and_writes_kv": [
+        dict(num_heads=28, num_kv_heads=4, q_len=9, massive=False, prefix_splits=1, tail_splits=1),
+        dict(num_heads=28, num_kv_heads=4, q_len=9, massive=False, prefix_splits=8, tail_splits=16),
+        dict(num_heads=28, num_kv_heads=4, q_len=9, massive=True, prefix_splits=3, tail_splits=1),
+        dict(num_heads=20, num_kv_heads=20, q_len=4, massive=False, prefix_splits=1, tail_splits=4),
+        dict(num_heads=20, num_kv_heads=20, q_len=9, massive=False, prefix_splits=1, tail_splits=1),
+        dict(
+            num_heads=20, num_kv_heads=20, q_len=9, massive=False, prefix_splits=8, tail_splits=16
+        ),
+    ],
+}
+
+
 @needs_fa4
 @pytest.mark.parametrize(
     "num_heads,num_kv_heads,head_dim,q_len,shuffled,placeholder_rows,overshoot,massive",
-    [
-        (28, 4, 128, 9, True, 2, True, False),
-        (28, 4, 128, 9, True, 2, True, True),
-        (20, 20, 128, 4, False, 0, False, False),
-        (20, 20, 128, 9, True, 2, False, False),
-    ],
+    _FA4_SHARED_PREFIX_SHAPES,
 )
 @pytest.mark.parametrize(
     "prefix_splits,tail_splits,min_split_tokens",
-    [(1, 1, 512), (3, 1, 32), (1, 4, 32), (8, 16, 32)],
+    _FA4_SHARED_PREFIX_SPLITS,
 )
 def test_fa4_shared_prefix_attention_matches_dense_and_writes_kv(
     num_heads, num_kv_heads, head_dim, q_len, shuffled, placeholder_rows, overshoot, massive,
@@ -1059,6 +1090,7 @@ def test_fa4_shared_prefix_attention_graph_replay_is_bit_exact(q_len):
         assert torch.equal(pool, eager_pool)
 
 
+@pytest.mark.cpu_only
 def test_fa4_prefix_splits_follow_the_grid():
     from tensorrt_llm._torch.attention.backends.fmha.shared_prefix_fa4 import fa4_prefix_splits
 
@@ -1176,7 +1208,7 @@ def _eagle3_llm(model, prompts, n, max_tokens, draft_len, block_reuse=True):
             use_kv_cache_manager_v2=True,
             free_gpu_memory_fraction=0.3,
         ),
-        cuda_graph_config=CudaGraphConfig(max_batch_size=len(prompts) * n),
+        cuda_graph_config=CudaGraphConfig(batch_sizes=[len(prompts) * n], enable_padding=True),
         skip_tokenizer_init=True,
         enable_iter_perf_stats=True,
     )

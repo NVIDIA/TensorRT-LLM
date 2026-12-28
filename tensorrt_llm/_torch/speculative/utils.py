@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
 
-from ..pyexecutor.config_utils import is_glm5_next, match_nemotron_h_layer_types
+from ..pyexecutor.config_utils import match_nemotron_h_layer_types
 from ..pyexecutor.sampler import TorchSampler
 from ..pyexecutor.sampler.watermark import WatermarkSpecState
 from ..speculative.interface import SpecMetadata, SpeculativeDecodingMode
@@ -991,27 +991,35 @@ def get_draft_block_width(spec_config, *, shift_label: bool = True) -> int:
     return 0
 
 
-def get_draft_kv_cache_manager(spec_config, resource_manager):
-    """
-    Return the one-model draft cache manager, including a shared draft KV view
-    when the target manager owns the draft cache storage.
-    """
+def get_draft_request_manager(spec_config, resource_manager):
+    """Only a separately registered one-engine draft cache owns request bookkeeping."""
     from ..pyexecutor.resource_manager import ResourceManagerType
 
-    if spec_config is None:
-        return None
-    if not spec_config.spec_dec_mode.use_one_engine():
+    if spec_config is None or not spec_config.spec_dec_mode.use_one_engine():
         return None
     draft = resource_manager.get_resource_manager(
         ResourceManagerType.DRAFT_KV_CACHE_MANAGER)
+    if draft is not None and draft is resource_manager.get_resource_manager(
+            ResourceManagerType.KV_CACHE_MANAGER):
+        return None
+    return draft
+
+
+def get_draft_kv_for_metadata(spec_config, resource_manager):
+    """Return a separate manager or a backend view with its own attention metadata."""
+    from ..pyexecutor.resource_manager import ResourceManagerType
+
+    if spec_config is None or not spec_config.spec_dec_mode.use_one_engine():
+        return None
+    draft = get_draft_request_manager(spec_config, resource_manager)
     if draft is not None:
         return draft
     target = resource_manager.get_resource_manager(
         ResourceManagerType.KV_CACHE_MANAGER)
+    if getattr(target, "holds_draft_layers", False) is True:
+        return None
     get_view = getattr(target, "get_draft_kv_cache_view", None)
-    view = get_view() if get_view is not None else None
-    # A unified manager's request resources are already handled through target.
-    return None if view is target else view
+    return get_view() if get_view is not None else None
 
 
 def update_spec_config_from_model_config(spec_config,
@@ -1020,7 +1028,8 @@ def update_spec_config_from_model_config(spec_config,
     from tensorrt_llm.llmapi.llm_args import (MTPDecodingConfig,
                                               _MTPDraftCheckpointType)
 
-    from ..models.modeling_utils import (resolve_language_model_config,
+    from ..models.modeling_utils import (resolve_allows_separate_draft_kv_cache,
+                                         resolve_language_model_config,
                                          resolve_num_mtp_layers)
     if not isinstance(spec_config, MTPDecodingConfig):
         return
@@ -1030,11 +1039,8 @@ def update_spec_config_from_model_config(spec_config,
             and architectures[0] in _GEMMA4_SHARED_KV_TARGET_ARCHITECTURES):
         spec_config._use_shared_kv_cache = (
             spec_config.spec_dec_mode.is_mtp_eagle_one_model())
-    if is_glm5_next(model_config):
-        # The glm_kpool slot tables live in the recurrent metadata and are not
-        # switched by draft_kv_cache_context. Keep the MTP layers in the
-        # target KV cache manager so that one table is valid for both target
-        # and draft layers.
+    if not resolve_allows_separate_draft_kv_cache(model_config,
+                                                  target_model_cls):
         spec_config._allow_separate_draft_kv_cache = False
 
     # The target implementation owns the contract for its MTP drafter. Some one-model MTP

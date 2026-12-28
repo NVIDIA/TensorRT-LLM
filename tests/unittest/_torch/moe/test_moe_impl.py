@@ -935,7 +935,7 @@ def test_fp4_block_scale_moe_decode_tuning(
     monkeypatch: pytest.MonkeyPatch, decode_tuning: bool
 ) -> None:
     """Only a model that declares decode tuning gets the decode-step buckets and rank 0's tactic on every
-    rank; otherwise every rank tunes on its own over the power-of-2 ladder."""
+    rank; otherwise every rank tunes on its own over the half-octave ladder above 128."""
     from tensorrt_llm._torch.autotuner import DistributedTuningStrategy
     from tensorrt_llm._torch.custom_ops import trtllm_gen_custom_ops
     from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import FP4BlockScaleMoERunner
@@ -965,7 +965,7 @@ def test_fp4_block_scale_moe_decode_tuning(
         assert runner.unique_id() == (
             (10, 512, 64, 0)
             + ((True, do_finalize) if decode_tuning else ())
-            + (512, False, 1, None, None, "random")
+            + (512, False, 1, None, None, "random_v2")
         )
 
 
@@ -5293,6 +5293,7 @@ def _cpu_cutedsl_nvfp4_backend(
     quant_algo: QuantAlgo,
     *,
     top_k: int,
+    activation: MoEActivation = DEFAULT_MOE_ACTIVATION,
 ) -> _Nvfp4Leaf:
     monkeypatch.setattr(torch.cuda, "Stream", Mock())
     monkeypatch.setattr(torch.cuda, "Event", Mock())
@@ -5303,6 +5304,7 @@ def _cpu_cutedsl_nvfp4_backend(
         intermediate_size=256,
         dtype=torch.bfloat16,
         model_config=ModelConfig(quant_config=QuantConfig(quant_algo=quant_algo)),
+        activation=activation,
     )
     backend.post_load_weights()
     return backend
@@ -5327,7 +5329,7 @@ def test_cutedsl_weight_view_binds_reloaded_parameters(
     expert_fn: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The first run after replacing packed weights must dispatch the new Parameters."""
+    """Check the expert launch receives reloaded weights and the configured activation limits."""
     backend = _cpu_cutedsl_nvfp4_backend(monkeypatch, leaf_cls, quant_algo, top_k=1)
     tuner = Mock()
     tuner.choose_one.return_value = (None, 128)
@@ -5365,6 +5367,32 @@ def test_cutedsl_weight_view_binds_reloaded_parameters(
     for field, name in names.items():
         assert getattr(view, field) is getattr(backend, name)
         assert getattr(view, field) is not before[name]
+
+    if leaf_cls is TrtllmCutedslGroupedGemmNvfp4Impl:
+        # Only the grouped NVFP4 leaf supports tanh-clamped ReLU2.
+        keys = {}
+        for activation, relu2_clamp, swiglu_limit in (
+            (build_test_activation(ActivationType.Relu2, swiglu_limit=8.0), 8.0, math.inf),
+            (
+                build_test_activation(ActivationType.Relu2, swiglu_limit=torch.tensor(16.0)),
+                16.0,
+                math.inf,
+            ),
+            (build_test_activation(ActivationType.Relu2), None, math.inf),
+            (SwigluActivation(clamp=10.0), None, 10.0),
+        ):
+            backend = _cpu_cutedsl_nvfp4_backend(
+                monkeypatch, leaf_cls, quant_algo, top_k=1, activation=activation
+            )
+            launch.reset_mock()
+            backend.run_moe(ctx)
+            launch.assert_called_once()
+            assert launch.call_args.kwargs["relu2_clamp"] == relu2_clamp
+            assert launch.call_args.kwargs["swiglu_limit"] == swiglu_limit
+            if relu2_clamp is not None:
+                _, (runner,), _, _ = tuner.choose_one.call_args.args
+                keys[relu2_clamp] = runner.unique_id()
+        assert keys[8.0] != keys[16.0]
 
 
 def _make_cutedsl_sibling_for_quantize_input_test(
@@ -6502,11 +6530,10 @@ def test_megamoe_runner_refuses_a_shared_workspace_smaller_than_its_kernel_needs
 
 
 @pytest.mark.cpu_only
-def test_megamoe_symm_provider_is_never_shared_across_adaptive_route(
+def test_megamoe_workspaces_isolate_adaptive_routes_and_combine_formats(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Layers whose dispatch router applies an adaptive route get their own symmetric buffer: a
-    shared workspace pairs with one local workspace layout, and the two kinds of layers differ."""
+    """Different layouts or wire formats need distinct buffers even at equal byte counts."""
     from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as megamoe_op
 
     if not megamoe_op.IS_MEGAMOE_OP_AVAILABLE:
@@ -6533,6 +6560,12 @@ def test_megamoe_symm_provider_is_never_shared_across_adaptive_route(
     adaptive = megamoe_op.get_megamoe_symm_provider(**layout, adaptive_route=True)
     assert adaptive is not plain
     assert megamoe_op.get_megamoe_symm_provider(**layout, adaptive_route=True) is adaptive
+
+    target = dict(layout, combine_format="16e2m1xbf16")
+    monkeypatch.setattr(megamoe_op, "_MEGAMOE_PROFILING_SCRATCH_CACHE", {})
+    for get in (megamoe_op.get_megamoe_symm_provider, megamoe_op.get_megamoe_profiling_scratch):
+        assert get(**layout) is not get(**target)
+        assert get(**layout) is get(**layout)
 
 
 @pytest.mark.cpu_only

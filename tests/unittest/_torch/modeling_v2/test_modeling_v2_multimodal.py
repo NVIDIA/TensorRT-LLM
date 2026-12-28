@@ -17,9 +17,10 @@ from tensorrt_llm._torch.modeling_v2.multimodal import (
     MultimodalModelForCausalLM,
 )
 from tensorrt_llm._torch.models.checkpoints.base_weight_loader import ConsumableWeightsDict
-from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModelMixin
+from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModelMixin, use_mrope
 from tensorrt_llm._torch.pyexecutor.engine.multimodal import (
     _validate_multimodal_input,
+    maybe_bind_mrope_delta_cache,
     setup_mm_encoder_attn_metadata,
 )
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, SamplingConfig
@@ -29,6 +30,7 @@ from tensorrt_llm.inputs.multimodal import (
     MultimodalParams,
 )
 from tensorrt_llm.llmapi.llm_args import MultimodalConfig, MultimodalEncoderCudaGraphConfig
+from tensorrt_llm.mapping import Mapping
 
 pytestmark = pytest.mark.cpu_only
 
@@ -149,6 +151,13 @@ def test_embedding_dtype_uses_configured_activations() -> None:
     assert model.embedding_dtype == torch.bfloat16
 
 
+def test_mrope_decoder_binds_no_engine_delta_table() -> None:
+    model = _model()
+    model.config.rope_scaling = {"type": "mrope"}
+    assert use_mrope(model) and not model.uses_mrope_deltas
+    assert maybe_bind_mrope_delta_cache(model, 4) is None
+
+
 def test_decoder_kv_layer_specs_reach_engine_config(monkeypatch: pytest.MonkeyPatch) -> None:
     specs = (
         KVCacheLayerSpec(head_dim=128, num_kv_heads=2, num_q_heads=8),
@@ -210,6 +219,77 @@ def test_composite_requires_a_config_for_each_declared_tower() -> None:
     config = PretrainedConfig(text_config=PretrainedConfig(hidden_size=1))
     with pytest.raises(ValueError, match="declares the 'vision' encoder.*no vision_config"):
         _TinyModel(ModelConfig(pretrained_config=config, modeling_v2_target=_TinyModel))
+
+
+def _encoder_parallel_config(
+    cls,
+    *,
+    vision_config,
+    encoder_data_parallel_size: int | None,
+) -> ModelConfig:
+    return ModelConfig(
+        pretrained_config=PretrainedConfig(
+            text_config=PretrainedConfig(hidden_size=1),
+            vision_config=vision_config,
+        ),
+        mapping=Mapping(world_size=2, rank=0, tp_size=2),
+        multimodal_config=MultimodalConfig(
+            encoder_data_parallel_size=encoder_data_parallel_size,
+        ),
+        modeling_v2_target=cls,
+    )
+
+
+def test_encoder_parallel_layout_requires_a_local_tower() -> None:
+    from tensorrt_llm._torch.models.modeling_multimodal_mixin import _active_encoder_layout
+
+    class EncoderDataParallel(_TinyModel):
+        supports_mm_encoder_data_parallel = True
+
+    config = _encoder_parallel_config(
+        EncoderDataParallel,
+        vision_config=None,
+        encoder_data_parallel_size=2,
+    )
+    model = EncoderDataParallel(config)
+    assert not model.mm_encoders
+    assert config._mm_encoder_parallel_layout is None
+    assert _active_encoder_layout(model) is None
+
+
+def test_fixed_attention_encoder_rejects_encoder_tensor_parallelism() -> None:
+    class FixedAttentionTower(_TinyTower):
+        supported_encoder_attention_backends = frozenset()
+
+    class FixedAttention(_TinyModel):
+        supports_mm_encoder_data_parallel = True
+        mm_encoder_specs = {
+            "vision": MultimodalEncoderSpec(FixedAttentionTower, "model.visual.", ("image",))
+        }
+
+    assert FixedAttention.supported_encoder_attention_backends == {"vision": frozenset()}
+    config = _encoder_parallel_config(
+        FixedAttention,
+        vision_config=PretrainedConfig(),
+        encoder_data_parallel_size=1,
+    )
+    with pytest.raises(ValueError, match="encoder tensor parallelism"):
+        FixedAttention(config)
+    assert config._mm_encoder_parallel_layout is None
+
+
+def test_language_model_tensor_parallelism_keeps_a_replicated_encoder() -> None:
+    class EncoderDataParallel(_TinyModel):
+        supports_mm_encoder_data_parallel = True
+
+    config = _encoder_parallel_config(
+        EncoderDataParallel,
+        vision_config=PretrainedConfig(),
+        encoder_data_parallel_size=None,
+    )
+    model = EncoderDataParallel(config)
+    assert "vision" in model.mm_encoders
+    assert config._mm_encoder_parallel_layout is None
 
 
 @pytest.mark.parametrize("disable", [False, True], ids=["encoder", "disabled"])
@@ -349,6 +429,48 @@ def test_caller_and_multimodal_embeddings_conflict():
 def test_the_multimodal_token_count_must_match_the_placeholder_indices():
     with pytest.raises(ValueError, match="Multimodal token count mismatch"):
         _forward(_model(), _params(8, 9), indices=(1,))
+
+
+def test_composite_forwards_vocab_shard_hooks_and_recurrent_class_flags():
+    hooks = object()
+
+    class _ShardedRecurrentLlm(_TinyLlm):
+        resets_recurrent_state_in_context = True
+        inforward_snapshot_min_main = 1
+        inforward_snapshot_max_tail = 64
+
+        def __init__(self, model_config):
+            super().__init__(model_config)
+            self._sharded = True
+            self.runtime_hooks = hooks
+
+        @property
+        def samples_from_vocab_shards(self) -> bool:
+            return self._sharded
+
+    class _ShardedRecurrentModel(MultimodalModelForCausalLM):
+        llm_class = _ShardedRecurrentLlm
+        mm_encoder_specs = {
+            "vision": MultimodalEncoderSpec(_TinyTower, "model.visual.", ("image",))
+        }
+
+    assert _TinyModel.resets_recurrent_state_in_context is False
+    assert _TinyModel.inforward_snapshot_min_main == 0
+    assert _TinyModel.inforward_snapshot_max_tail == 0
+
+    assert _ShardedRecurrentModel.resets_recurrent_state_in_context is True
+    assert _ShardedRecurrentModel.inforward_snapshot_min_main == 1
+    assert _ShardedRecurrentModel.inforward_snapshot_max_tail == 64
+
+    default_model = _model()
+    assert default_model.samples_from_vocab_shards is False
+    assert default_model.runtime_hooks is None
+
+    model = _model(_ShardedRecurrentModel)
+    assert model.samples_from_vocab_shards is True
+    assert model.runtime_hooks is hooks
+    model.llm._sharded = False
+    assert model.samples_from_vocab_shards is False
 
 
 def test_multimodal_forwards_model_declaration_hooks_to_llm_class() -> None:

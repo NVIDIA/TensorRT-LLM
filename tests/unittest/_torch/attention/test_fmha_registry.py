@@ -53,15 +53,16 @@ def _enabled_names() -> tuple[str, ...]:
     return tuple(names_by_class[cls] for cls in classes)
 
 
+@pytest.mark.cpu_only
 def test_prims_ts_precedes_trtllm_gen_in_default_order() -> None:
     names = registry.DEFAULT_FMHA_LIBS
     assert names.index("triton_custom_mask") < names.index(PRIMS_TS)
     assert names.index(PRIMS_TS) < names.index("cute_dsl_mla")
-    assert names.index(PRIMS_TS) < names.index("flashinfer_trtllm_gen")
-    assert names.index(PRIMS_TS_SPARSE_MLA) < names.index("flashinfer_trtllm_gen")
+    assert names.index(PRIMS_TS) < names.index("trtllm_gen")
     assert names.index(PRIMS_TS_SPARSE_MLA) < names.index("trtllm_gen")
 
 
+@pytest.mark.cpu_only
 def test_default_fmha_libs_include_prims_ts(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("TLLM_FMHA_LIBS", raising=False)
 
@@ -72,11 +73,13 @@ def test_default_fmha_libs_include_prims_ts(monkeypatch: pytest.MonkeyPatch) -> 
     assert _enabled_names() == registry.DEFAULT_FMHA_LIBS
 
 
+@pytest.mark.cpu_only
 def test_dsa_sparse_mla_is_registered_by_default() -> None:
     assert PRIMS_TS_DSA_SPARSE_MLA in registry.FMHA_LIBS
     assert PRIMS_TS_DSA_SPARSE_MLA in registry.DEFAULT_FMHA_LIBS
 
 
+@pytest.mark.cpu_only
 def test_sampling_shared_prefix_is_opt_in_and_precedes_the_native_libraries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -90,12 +93,14 @@ def test_sampling_shared_prefix_is_opt_in_and_precedes_the_native_libraries(
     assert enabled.index(SAMPLING_SHARED_PREFIX) < enabled.index("trtllm_gen")
 
 
+@pytest.mark.cpu_only
 def test_only_the_block_sparse_fmha_declares_block_sparse_support() -> None:
     assert Fmha.supports_block_sparse_inputs is False
     for name, fmha_cls in registry.FMHA_LIBS.items():
         assert fmha_cls.supports_block_sparse_inputs is (name == PRIMS_TS_BLOCK_SPARSE), name
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("value", ["", "   ", ", ,"])
 def test_empty_fmha_lib_env_uses_default(
     monkeypatch: pytest.MonkeyPatch,
@@ -106,6 +111,7 @@ def test_empty_fmha_lib_env_uses_default(
     assert _enabled_names() == registry.DEFAULT_FMHA_LIBS
 
 
+@pytest.mark.cpu_only
 def test_exact_fmha_lib_env_preserves_order_and_deduplicates(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -115,6 +121,7 @@ def test_exact_fmha_lib_env_preserves_order_and_deduplicates(
     assert _enabled_names() == (other_name, PRIMS_TS)
 
 
+@pytest.mark.cpu_only
 def test_fmha_lib_env_prepends_registered_names_in_written_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -127,6 +134,7 @@ def test_fmha_lib_env_prepends_registered_names_in_written_order(
     )
 
 
+@pytest.mark.cpu_only
 def test_delta_fmha_lib_env_removes_default_library(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TLLM_FMHA_LIBS", f"-{PRIMS_TS}")
 
@@ -135,6 +143,7 @@ def test_delta_fmha_lib_env_removes_default_library(monkeypatch: pytest.MonkeyPa
     )
 
 
+@pytest.mark.cpu_only
 def test_mixed_exact_and_delta_fmha_lib_env_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TLLM_FMHA_LIBS", f"{PRIMS_TS},-{PRIMS_TS}")
 
@@ -142,6 +151,7 @@ def test_mixed_exact_and_delta_fmha_lib_env_is_rejected(monkeypatch: pytest.Monk
         registry.get_enabled_fmha_lib_classes()
 
 
+@pytest.mark.cpu_only
 def test_unknown_fmha_lib_env_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
     unknown_name = "unknown"
     while unknown_name in registry.FMHA_LIBS:
@@ -152,6 +162,19 @@ def test_unknown_fmha_lib_env_is_rejected(monkeypatch: pytest.MonkeyPatch) -> No
         registry.get_enabled_fmha_lib_classes()
 
 
+@pytest.mark.parametrize(
+    "value", ["flashinfer_trtllm_gen", "-flashinfer_trtllm_gen", "+flashinfer_trtllm_gen"]
+)
+def test_removed_flashinfer_trtllm_gen_env_names_trtllm_gen(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("TLLM_FMHA_LIBS", value)
+
+    with pytest.raises(ValueError, match="was removed.*run on 'trtllm_gen'"):
+        registry.get_enabled_fmha_lib_classes()
+
+
+@pytest.mark.cpu_only
 def test_empty_delta_fmha_lib_env_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TLLM_FMHA_LIBS", "+")
 
@@ -159,6 +182,7 @@ def test_empty_delta_fmha_lib_env_is_rejected(monkeypatch: pytest.MonkeyPatch) -
         registry.get_enabled_fmha_lib_classes()
 
 
+@pytest.mark.cpu_only
 def test_fallback_group_names_the_native_libraries(monkeypatch: pytest.MonkeyPatch) -> None:
     native = registry.FMHA_LIB_GROUPS["fallback"]
     monkeypatch.setenv("TLLM_FMHA_LIBS", f"{PRIMS_TS},fallback")
@@ -168,6 +192,7 @@ def test_fallback_group_names_the_native_libraries(monkeypatch: pytest.MonkeyPat
     assert not set(_enabled_names()) & set(native)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("is_mla", [False, True], ids=["mha", "mla"])
 @pytest.mark.parametrize("is_gen", [False, True], ids=["context", "generation"])
 def test_registry_order_matches_native_priority(is_mla: bool, is_gen: bool) -> None:
@@ -198,6 +223,7 @@ class _LocalFmha(Fmha):
     pass
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("fmha_libs", "env", "expected"),
     [
@@ -247,6 +273,7 @@ def test_fmha_lib_env_overrides_candidates(
     ]
 
 
+@pytest.mark.cpu_only
 def test_explicit_list_can_disable_fmha_lib_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TLLM_FMHA_LIBS", "invalid")
 
@@ -256,6 +283,7 @@ def test_explicit_list_can_disable_fmha_lib_env(monkeypatch: pytest.MonkeyPatch)
     assert registry.get_enabled_fmha_lib_classes([], use_fmha_libs_env=False) == []
 
 
+@pytest.mark.cpu_only
 def test_beam_shared_prefix_is_opt_in_and_precedes_the_native_libraries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -272,6 +300,7 @@ def test_beam_shared_prefix_is_opt_in_and_precedes_the_native_libraries(
     assert set(NATIVE_LIBS) <= set(enabled)
 
 
+@pytest.mark.cpu_only
 def test_initialized_libraries_supply_step_planners_and_stats(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

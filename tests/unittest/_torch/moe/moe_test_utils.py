@@ -34,10 +34,12 @@ from tensorrt_llm._torch.moe.fused_moe import RenormalizeMoeRoutingMethod
 from tensorrt_llm._torch.moe.fused_moe.activation import (
     ACTIVATION_PAYLOAD,
     MoEActivation,
+    Relu2Activation,
     SimpleActivation,
     SiTuActivation,
     SwigluActivation,
     SwigluBiasActivation,
+    _reduce_to_uniform_scalar,
     activation_constant_names,
 )
 from tensorrt_llm._torch.moe.fused_moe.cutedsl import TrtllmCutedslFusedFc12Mxfp8Impl
@@ -187,7 +189,7 @@ def get_test_impl_id(family: MoeTestFamily, quant_algo: QuantAlgo | None) -> str
 # ============================================================================
 @dataclass
 class MoeModelConfig:
-    """MoE model configuration: (num_experts, top_k, hidden_size, intermediate_size)."""
+    """MoE model dimensions and optional configuration for module tests."""
 
     num_experts: int
     top_k: int
@@ -195,6 +197,7 @@ class MoeModelConfig:
     intermediate_size: int
     n_group: Optional[int] = None
     topk_group: Optional[int] = None
+    moe_max_num_tokens: Optional[int] = None
 
     def __str__(self) -> str:
         return f"e{self.num_experts}_k{self.top_k}_h{self.hidden_size}_i{self.intermediate_size}"
@@ -1039,13 +1042,14 @@ def build_test_activation(
     activation_type: ActivationType,
     swiglu_alpha: Optional[torch.Tensor] = None,
     swiglu_beta: Optional[torch.Tensor] = None,
-    swiglu_limit: Optional[torch.Tensor] = None,
-) -> "SimpleActivation | SwigluActivation | SwigluBiasActivation | SiTuActivation":
+    swiglu_limit: float | torch.Tensor | None = None,
+) -> MoEActivation:
     """Package the flat parameters these tests parametrize over as one activation.
 
     The tests still sweep alpha / beta / limit independently because that is
     what ``quantize_util.get_swiglu_tensors`` produces for the reference
-    implementation. Presence of alpha or beta means the gpt-oss package, which
+    implementation. For ReLU2, the limit holds the layer-wide tanh scale.
+    Presence of alpha or beta means the gpt-oss package, which
     is the same rule the C++ op applied when it upgraded a bare ``Swiglu`` with
     constants to ``SwigluBias``.
 
@@ -1058,6 +1062,9 @@ def build_test_activation(
     kind = ActivationType(activation_type)
     if kind is ActivationType.SiTu:
         return SiTuActivation(gate_softcap=swiglu_alpha, linear_softcap=swiglu_beta)
+    if kind is ActivationType.Relu2 and swiglu_limit is not None:
+        scale = _reduce_to_uniform_scalar(swiglu_limit, name="clamp", owner="ReLU2")
+        return Relu2Activation(tanh_clamp=scale)
     if swiglu_alpha is not None or swiglu_beta is not None:
         return SwigluBiasActivation(
             gate_sigmoid_scale=swiglu_alpha,

@@ -19,9 +19,11 @@
 
 #include "kv_cache_manager_v2/common.h"
 #include "kv_cache_manager_v2/stagingBuffer.h"
+#include "tensorrt_llm/common/cudaDriverWrapper.h"
 
 #include <cstddef>
 #include <cuda.h>
+#include <memory>
 #include <vector>
 
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
@@ -57,6 +59,8 @@ private:
 
     // Non-owning; null when every cold tier is GPU or host memory.
     StagingBufferManager* mPageStagingManager;
+    // Keeps the CUDADriverWrapper weak-singleton alive across GPU copy launches.
+    std::shared_ptr<common::CUDADriverWrapper> mDriver;
 };
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
