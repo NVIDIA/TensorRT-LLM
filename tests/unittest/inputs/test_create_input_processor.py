@@ -23,6 +23,7 @@ import pytest
 import torch
 
 import tensorrt_llm._torch.model_config as model_config_mod
+import tensorrt_llm._torch.modeling_v2._router_index as router_index_mod
 import tensorrt_llm._torch.models as models_mod
 from tensorrt_llm._torch.models.modeling_multimodal_utils import (
     find_input_mm_embeds,
@@ -277,6 +278,34 @@ def test_vision_gpu_normalize_requires_model_opt_in(
     if capability is not None:
         monkeypatch.setattr(
             _FakeVisionLanguageModel, "supports_vision_gpu_normalize", capability, raising=False
+        )
+    options = {} if enabled is None else {"vision_gpu_normalize": enabled}
+    processor = create_input_processor("/ckpt", object(), **options)
+    assert isinstance(processor, _RecordingInputProcessor)
+    if enabled is None:
+        assert "vision_gpu_normalize" not in processor.kwargs
+    else:
+        assert processor.kwargs["vision_gpu_normalize"] is (enabled and capability is True)
+
+
+@pytest.mark.parametrize("capability", [None, False, True])
+@pytest.mark.parametrize("enabled", [None, False, True])
+def test_vision_gpu_normalize_uses_processor_opt_in_without_model_class(
+    config_loads: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    capability: bool | None,
+    enabled: bool | None,
+) -> None:
+    def _get_model_architecture(_config):
+        raise RuntimeError("unregistered model")
+
+    monkeypatch.setattr(models_mod, "get_model_architecture", _get_model_architecture)
+    monkeypatch.setattr(
+        router_index_mod, "modeling_v2_input_processor", lambda config: _RecordingInputProcessor
+    )
+    if capability is not None:
+        monkeypatch.setattr(
+            _RecordingInputProcessor, "supports_vision_gpu_normalize", capability, raising=False
         )
     options = {} if enabled is None else {"vision_gpu_normalize": enabled}
     processor = create_input_processor("/ckpt", object(), **options)

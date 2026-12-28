@@ -341,7 +341,22 @@ def test_loader_defers_backend_validation_for_routed_architecture() -> None:
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
     config = ModelConfig(
-        pretrained_config=PretrainedConfig(architectures=["Qwen4ExpForConditionalGeneration"])
+        pretrained_config=PretrainedConfig(
+            architectures=["Qwen4ExpForConditionalGeneration"],
+            num_hidden_layers=2,
+            layer_types=["linear_attention", "full_attention"],
+            linear_key_head_dim=8,
+            linear_conv_kernel_dim=4,
+            linear_num_value_heads=4,
+            linear_num_key_heads=1,
+            linear_value_head_dim=8,
+            hidden_size=64,
+            ple_layer_ids=[1],
+            ple_conv_kernel_size=2,
+            ngram_size=3,
+            hc_count=1,
+            torch_dtype=torch.bfloat16,
+        )
     )
     checkpoint = SimpleNamespace(load_config=lambda *args, **kwargs: config)
     llm_args = TorchLlmArgs(

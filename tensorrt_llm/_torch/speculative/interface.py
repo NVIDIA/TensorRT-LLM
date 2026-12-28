@@ -63,7 +63,8 @@ from ..pyexecutor.sampler.ops import custom as fused_sampling
 from ..pyexecutor.sampler.ops import flashinfer as flashinfer_sampling
 from ..pyexecutor.sampler.ops.vanilla import (GREEDY_TEMPERATURE_THRESHOLD,
                                               greedy_search_sampling_batch)
-from ..pyexecutor.sampler.sampler_common import request_random_seed
+from ..pyexecutor.sampler.sampler_common import (request_random_seed,
+                                                 slot_owner_ref)
 from ..pyexecutor.sampler.seed_manager import \
     DEFAULT_SAMPLING_SEED as DEFAULT_SAMPLING_SEED
 from ..pyexecutor.sampler.seed_manager import _SeedManager
@@ -385,6 +386,17 @@ def draft_prompt_lookahead(spec_config) -> Optional[int]:
     return None
 
 
+def draft_uses_target_offsets(attn_metadata, draft) -> bool:
+    """A forward using the target itself or its explicitly hosted layers reads target offsets."""
+    if draft is None:
+        return False
+    target = getattr(attn_metadata, "kv_cache_manager", None)
+    if draft is target:
+        return True
+    return (getattr(target, "holds_draft_layers", False) is True
+            and getattr(attn_metadata, "draft_kv_cache_manager", None) is None)
+
+
 def prepare_attn_metadata_for_draft_replay(attn_metadata,
                                            draft_kv_cache_manager):
     """
@@ -395,8 +407,8 @@ def prepare_attn_metadata_for_draft_replay(attn_metadata,
     Call restore_attn_metadata_after_draft_replay in a finally block.
     Returns saved state or None if no-op.
     """
-    if (draft_kv_cache_manager is None
-            or draft_kv_cache_manager is attn_metadata.kv_cache_manager):
+    if (draft_kv_cache_manager is None or draft_uses_target_offsets(
+            attn_metadata, draft_kv_cache_manager)):
         return None
     if not isinstance(attn_metadata, TrtllmAttentionMetadata):
         return None
@@ -972,6 +984,12 @@ class SpecMetadata:
     host_position_ids: Optional[torch.Tensor] = None
     # The gather ids for logits.
     gather_ids: Optional[torch.Tensor] = None
+    # Prompt-embedding rows of the step-0 draft input: (dst [K] int64 rows of
+    # the context draft input, rows [K, hidden]). Row r of the context draft
+    # input reads the prompt token at r's position + 1. Set by each full input
+    # preparation (fast paths carry no context rows). The worker takes it off
+    # at the start of each forward and hands it to draft step 0.
+    prompt_embeds_draft_rows: Optional[tuple[torch.Tensor, torch.Tensor]] = None
     # The number of tokens for speculative model/layer
     num_tokens: int = 0
     # The number of tokens for speculative model/layer of different rank
@@ -1599,19 +1617,16 @@ class SpecMetadata:
                             non_blocking=True)
 
     @staticmethod
-    def _request_prompt_tokens(request):
-        """The request's prompt token ids, or None when they are unavailable.
+    def _request_tokens(request):
+        """The token ids the request holds, or None when they are unavailable.
 
-        Sliced to ``py_orig_prompt_len`` so only the prompt is taken, never tokens
-        the model has already generated -- those belong to the output counts.
+        Its prompt, followed by every token it generated before it took its slot:
+        on a disaggregated context worker, or before a pause it replays.
         """
         get_tokens = getattr(request, "get_tokens", None)
         if get_tokens is None:
             return None
-        prompt_len = getattr(request, "py_orig_prompt_len", None)
         tokens = get_tokens(0)
-        if prompt_len is not None:
-            tokens = tokens[:prompt_len]
         if not len(tokens):
             return None
         return torch.tensor(tokens,
@@ -1675,17 +1690,24 @@ class SpecMetadata:
             presence.append(pre)
             frequency.append(freq)
             active.append(rep != 1.0 or pre != 0.0 or freq != 0.0)
-            # A context request is starting its sequence: drop whatever the slot's
-            # previous occupant accumulated, then seed the prompt this one starts
-            # from. Only penalized requests are seeded -- reading the prompt costs a
-            # host-side copy that an unpenalized request would never consult.
+            # A request is starting its sequence in this slot: drop whatever the
+            # slot's previous occupant accumulated, then seed the tokens this one
+            # starts from. Only penalized requests are seeded -- reading the tokens
+            # costs a host-side copy that an unpenalized request would never consult.
             #
-            # Gated on the LAST context chunk rather than merely on the context
-            # state: under chunked prefill ``is_context_init_state`` stays true for
-            # every chunk, so resetting on each one would repeatedly wipe the state
-            # the earlier chunks built and re-seed the prompt several times.
-            if getattr(request, "is_context_init_state", False) and getattr(
-                    request, "is_last_context_chunk", True):
+            # A context request starts at its LAST chunk, not merely in the context
+            # state. Under chunked prefill ``is_context_init_state`` stays true for
+            # every chunk. Resetting on each one would wipe the state the earlier
+            # chunks built and re-seed the prompt several times.
+            # A disaggregated generation request reaches the slot without a context
+            # step. It starts when it first holds the slot.
+            owner = state.slot_owner[slot]
+            if getattr(request, "is_context_init_state", False):
+                starts = getattr(request, "is_last_context_chunk", True)
+            else:
+                starts = owner is None or owner() is not request
+            if starts:
+                state.slot_owner[slot] = slot_owner_ref(request)
                 reset_slots.append(slot)
                 if active[-1]:
                     seed_requests.append((slot, request, ignore_len))
@@ -1725,9 +1747,25 @@ class SpecMetadata:
 
         # Seeded after the reset above, or the clear would wipe what we just wrote.
         for slot, request, ignore_len in seed_requests:
-            prompt = self._request_prompt_tokens(request)
-            if prompt is not None:
-                penalty_ops.seed_prompt(self, slot, prompt, ignore_len)
+            tokens = self._request_tokens(request)
+            # The ignored prefix stays within the prompt as submitted, never the
+            # tokens generated after it (a paused request's prompt grows to hold them).
+            prompt_len = getattr(request, "orig_prompt_len", None)
+            if prompt_len is not None:
+                ignore_len = min(ignore_len, prompt_len)
+            # Under disaggregated Helix each CP rank holds only its slice of the
+            # prompt (merge_helix_requests, which also sets py_helix_prompt_tail).
+            # The ranks sample the same logits and must stay in step, so only the
+            # tokens generated after the prompt, the same on every rank, are seeded.
+            if tokens is not None and getattr(request, "py_helix_prompt_tail",
+                                              None) is not None:
+                if prompt_len is not None and len(tokens) > prompt_len:
+                    tokens = tokens[prompt_len:]
+                    ignore_len = 0
+                else:
+                    tokens = None
+            if tokens is not None:
+                penalty_ops.seed_prompt(self, slot, tokens, ignore_len)
 
     def write_padding_onehot_draft_probs(self, padding_slot_ids, draft_len):
         """Write a one-hot draft-prob row (prob 1.0 at draft-vocab token id 0,
@@ -2095,11 +2133,15 @@ class SpecMetadata:
         # same table to map logits rows back to their slot, so they enable it too.
         if (self.use_rejection_sampling or self.enable_penalty
                 or self.watermark_ready) and self.batch_slot_ids is not None:
-            step_inputs.copy_metadata_(
+            device_copy.copy(
+                CopySite.SPEC_BATCH_SLOT_IDS,
                 self.batch_slot_ids[:len(per_request_slot_ids)],
-                torch.tensor(per_request_slot_ids,
-                             dtype=torch.long,
-                             pin_memory=prefer_pinned()),
+                torch.tensor(
+                    per_request_slot_ids,
+                    dtype=torch.long,
+                    pin_memory=prefer_pinned() and
+                    not device_copy.merges_now(CopySite.SPEC_BATCH_SLOT_IDS),
+                ),
             )
 
         # Penalties are independent of the greedy/advanced split -- they rewrite the
@@ -2681,6 +2723,9 @@ class SpecWorkerBase(nn.Module, ABC):
 
     def snapshot_managed_draft_history(self) -> None:
         """Runtime hook after each non-warmup forward for such a worker; a no-op by default."""
+
+    def release_ctx_buffers(self) -> None:
+        """Release worker-owned context cache arenas on terminal executor teardown; a no-op by default."""
 
     def _commit_accepted_base_state(self,
                                     acceptance: SpeculativeAcceptance) -> None:
@@ -3567,6 +3612,20 @@ class SpecWorkerBase(nn.Module, ABC):
         if edit_state is not None:
             logit_edits.apply_bad_words(edited, edit_state, row_slots,
                                         intra_tokens, intra_valid)
+        # The samplers divide by the temperature before normalizing. Below 1, that
+        # overflows a logit near float32 max to inf, and the softmax turns NaN. So rows
+        # sampled below 1, greedy ones included, are shifted by their maximum. The shift
+        # changes no argmax and leaves every logit at or below zero. It changes no
+        # softmax either. A logit more than float32 max below the maximum becomes -inf,
+        # but its probability at such a temperature is already zero. Dividing a finite
+        # float32 by 1 or more cannot overflow, so those rows stay as they are. A row
+        # with no finite maximum (every token banned) is left as it is. Without the edit
+        # tables (no vocabulary size), every other row is shifted.
+        row_max = edited.amax(dim=-1, keepdim=True)
+        shift = torch.isfinite(row_max)
+        if edit_state is not None:
+            shift &= edit_state.shift_rows[row_slots]
+        edited -= torch.where(shift, row_max, 0.0)
         return edited
 
     def _accept_draft_tokens(self, logits, draft_tokens, num_contexts,
@@ -5101,8 +5160,10 @@ class SpecWorkerBase(nn.Module, ABC):
             return torch.empty(0, dtype=torch.int32, device="cuda")
 
     def get_draft_kv_cache_manager(self, resource_manager):
-        """
-        Get the draft KV cache manager if using separate KV cache layouts.
+        """Return the manager or view used by the draft forward pass.
+
+        Prefer the registered draft manager when separate draft KV is enabled.
+        Otherwise use the target's draft view, which may be the target itself.
         """
         if self.use_separate_draft_kv_cache and resource_manager is not None:
             draft = resource_manager.get_resource_manager(
@@ -5139,8 +5200,8 @@ class SpecWorkerBase(nn.Module, ABC):
 
         # draft_kv_cache_manager is None if using two-engine speculative decoding
         # or not enabling separate draft KV cache.
-        if (draft_kv_cache_manager is None
-                or draft_kv_cache_manager is attn_metadata.kv_cache_manager):
+        if (draft_kv_cache_manager is None or draft_uses_target_offsets(
+                attn_metadata, draft_kv_cache_manager)):
             if (enable_draft_locality_domain_forkjoin or not getattr(
                     attn_metadata, 'locality_domain_enabled', False)):
                 yield attn_metadata

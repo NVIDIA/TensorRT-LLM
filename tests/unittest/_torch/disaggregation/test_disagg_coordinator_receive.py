@@ -311,6 +311,24 @@ def test_sync_receive_counts_cp_timeout_on_both_ranks(sync_mode, local_timeout) 
     assert h.coordinator.transfer_outcomes == (0, 0, 1)
 
 
+def test_sync_receive_timeout_spans_tp_and_cp(sync_mode) -> None:
+    """A timeout in one CP group must stop the same request in every TP shard."""
+    group = FakeDistGroup(world_size=4, tp_size=2, cp_size=2)
+    ranks = [CoordinatorHarness(dist=group.rank(rank)) for rank in range(group.world_size)]
+    admitted = [[_gen_init(h, 1), _gen_init(h, 2)] for h in ranks]
+    ranks[0].transceiver.script_sync_recv(admitted[0][0], "error")
+    admitted[0][0].py_kv_transfer_timed_out = True
+
+    group.run(lambda rank: ranks[rank].coordinator.receive_gen_init(admitted[rank]))
+
+    for h, (failed, received) in zip(ranks, admitted, strict=True):
+        assert h.effects.failed == [(_GEN_ERROR_MSG, [failed], False)]
+        assert failed.state == LlmRequestState.DISAGG_TRANS_ERROR
+        assert failed.py_kv_transfer_timed_out
+        assert received.state == LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
+        assert h.coordinator.transfer_outcomes == (1, 0, 1)
+
+
 def test_sync_receive_failed_on_a_cp_peer_under_adp_reaches_the_synced_vote(sync_mode) -> None:
     """Under attention DP the error waits for the synced pass, whose vote spans
     only the TP group; the CP gather already put it in error on this CP rank."""

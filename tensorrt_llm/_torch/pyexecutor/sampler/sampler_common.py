@@ -36,9 +36,10 @@ feature instead -- the ``*Store`` classes all live in their own modules.
 Resolving a request's sampling params lives in ``sampling_resolution``.
 """
 
+import weakref
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from typing import Optional, TypeAlias, cast
+from typing import Callable, Optional, TypeAlias, TypeVar, cast
 
 import torch
 
@@ -50,6 +51,26 @@ from ..llm_request import LlmRequest
 DEFAULT_BEAM_IDX = 0
 # Step index to use when no speculative decoding is used but a step index is required
 DEFAULT_STEP_IDX = 0
+
+# Logit dtypes accepted at the TorchSampler boundary. In-place logit modifiers
+# (embedding bias, occurrence penalties, token bans) compute in float32 and
+# write back in the input dtype; all sampling math, probabilities, logprobs,
+# and beam-search state are computed and stored in float32.
+SUPPORTED_LOGIT_DTYPES: tuple[torch.dtype, ...] = (
+    torch.float32,
+    torch.bfloat16,
+    torch.float16,
+)
+
+
+def validate_logits_dtype(logits: torch.Tensor) -> None:
+    """Validate that ``logits`` uses one of :data:`SUPPORTED_LOGIT_DTYPES`."""
+    if logits.dtype not in SUPPORTED_LOGIT_DTYPES:
+        supported = ", ".join(str(dtype) for dtype in SUPPORTED_LOGIT_DTYPES)
+        raise ValueError(
+            f"Unsupported logits dtype {logits.dtype}; TorchSampler supports ({supported})."
+        )
+
 
 FinishReasonsList: TypeAlias = list[list[list[int]]]
 
@@ -188,6 +209,21 @@ def request_random_seed(request: LlmRequest) -> Optional[int]:
     if seed is None:
         return None
     return seed - (1 << 64) if seed >= (1 << 63) else seed
+
+
+_Owner = TypeVar("_Owner")
+
+
+def slot_owner_ref(request: _Owner) -> Callable[[], Optional[_Owner]]:
+    """A reference to the request holding a sequence slot, for an owner table compared by identity.
+
+    Weak when the object allows it, so the table never keeps a finished request alive. Identity, not
+    the request id: warmup dummy requests reuse the ids real requests get.
+    """
+    try:
+        return weakref.ref(request)
+    except TypeError:
+        return lambda: request
 
 
 def _request_get_sampling_params(request: LlmRequest) -> UtilsSamplingParams:

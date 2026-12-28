@@ -85,8 +85,10 @@ def _get_compiled(
     lens: Lens | None,
     rescale_threshold: float,
     qk_dtype: str = "nvfp4",
+    lse: bool = False,
 ) -> Callable:
-    """Return the kernel compiled for args, kept per key; lens: the lengths given (Lens of True), or None."""
+    """Return the kernel compiled for args, kept per key; lens: the lengths given (Lens of True), or None; lse: whether
+    the launch writes the LSE."""
     return compiled(
         _compiled,
         (
@@ -99,6 +101,7 @@ def _get_compiled(
             pdl,
             lens,
             rescale_threshold,
+            lse,
         ),
         lambda: (
             PingPongAttention(
@@ -110,6 +113,7 @@ def _get_compiled(
                 lens=lens,
                 rescale_threshold=rescale_threshold,
                 qk_dtype=qk_dtype,
+                lse=lse,
             ),
             *args,
         ),
@@ -127,6 +131,7 @@ def _make_args(
     b: int,
     score_scale: torch.Tensor,
     v_scale: torch.Tensor,
+    lse: torch.Tensor | None,
     lens: Lens | None,
     stream: cuda.CUstream,
     n_full: int,
@@ -150,6 +155,8 @@ def _make_args(
         *((Int64(t.data_ptr()) for t in ws) if ws is not None else (Int64(0),) * 3),
         # the addresses of the valid lengths, read in place
         Int64(0) if lens is None else lens.map(lambda t: Int64(t.data_ptr())),
+        # the address of the LSE output: None without one, so that the launch without it keeps its parameters
+        None if lse is None else Int64(lse.data_ptr()),
         stream,
     )
 
@@ -163,8 +170,10 @@ def run(
     lens: Lens | None,
     rescale_threshold: float,
     qk_dtype: str = "nvfp4",
+    lse: torch.Tensor | None = None,
 ) -> None:
-    """Run the Q'K' (NVFP4 or MXFP8) + FP8 PV attention on the operands of the preparation into BF16 o [B, SQ, H, 128].
+    """Run the Q'K' (NVFP4 or MXFP8) + FP8 PV attention on the operands of the preparation into BF16 o [B, SQ, H, 128],
+    and with lse the log2 LSE of every query row into FP32 lse [B, SQ, H].
 
     sk is the sequence length of k and v. The kernel takes its score scale (at least 2^MIN_SCORE_LOG2) and v8_scale on
     the device, allocates nothing and reads no device value back, so prepare and attention capture into one CUDA graph
@@ -207,6 +216,7 @@ def run(
             b,
             score_scale,
             v8_scale,
+            lse,
             lens,
             stream,
             n_full,
@@ -235,6 +245,7 @@ def run(
             lens=lens and lens.map(lambda t: True),
             rescale_threshold=rescale_threshold,
             qk_dtype=qk_dtype,
+            lse=lse is not None,
         )(*args)
     if "split_flags" in buffers:
         # last partial wave: every remaining unit split into n_parts KV pieces (at most one piece per SM)
@@ -251,4 +262,5 @@ def run(
             lens=lens and lens.map(lambda t: True),
             rescale_threshold=rescale_threshold,
             qk_dtype=qk_dtype,
+            lse=lse is not None,
         )(*args)

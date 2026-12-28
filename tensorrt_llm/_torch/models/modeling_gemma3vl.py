@@ -32,7 +32,14 @@ from .modeling_siglip import SiglipVisionModel
 from .modeling_utils import ModelConfig, filter_weights, register_auto_model
 
 if TYPE_CHECKING:
+    from transformers.models.gemma3.image_processing_gemma3 import \
+        Gemma3ImageProcessor
+    from transformers.models.gemma3.processing_gemma3 import Gemma3Processor
+
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+
+    class _Gemma3Processor(Gemma3Processor):
+        image_processor: Gemma3ImageProcessor
 
 
 class Gemma3InputProcessor(BaseMultimodalInputProcessor,
@@ -71,7 +78,7 @@ class Gemma3InputProcessor(BaseMultimodalInputProcessor,
         return self._model_path
 
     @property
-    def processor(self) -> AutoProcessor:
+    def processor(self) -> "_Gemma3Processor":
         return self._processor
 
     @property
