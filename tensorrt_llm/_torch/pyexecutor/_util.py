@@ -6952,8 +6952,9 @@ def _resolve_torch_mem_safety_margin(safety_margin: Optional[int]) -> int:
     return resolved
 
 
-def _torch_mem_safety_margin_kv_reserve(safety_margin: Optional[int]) -> int:
-    """Bytes creator-side automatic KV fraction sizing reserves for the PyTorch driver safety margin.
+def _model_engine_torch_mem_safety_margin_kv_reserve(
+    model_engine: Optional[ModelEngine], ) -> int:
+    """Resolve the creator-side KV driver safety margin reserve for ``model_engine``.
 
     ``None`` and an explicit 1 GiB reserve 1 GiB identically; smaller explicit margins
     reserve their exact value; larger explicit margins cap the KV-sizing reserve at
@@ -6961,17 +6962,11 @@ def _torch_mem_safety_margin_kv_reserve(safety_margin: Optional[int]) -> int:
     is shifted from KV capacity back to PyTorch and the remaining
     ``margin - fraction * 1 GiB`` is still deducted from PyTorch's post-KV headroom.
     """
-    return min(_resolve_torch_mem_safety_margin(safety_margin),
-               _MAX_TORCH_MEM_SAFETY_MARGIN_KV_RESERVE)
-
-
-def _model_engine_torch_mem_safety_margin_kv_reserve(
-    model_engine: Optional[ModelEngine], ) -> int:
-    """Resolve the creator-side KV driver safety margin reserve for ``model_engine``."""
     declared_margin = (runtime_hooks_of(
         model_engine.model).torch_mem_safety_margin if model_engine is not None
                        and model_engine.model is not None else None)
-    return _torch_mem_safety_margin_kv_reserve(declared_margin)
+    return min(_resolve_torch_mem_safety_margin(declared_margin),
+               _MAX_TORCH_MEM_SAFETY_MARGIN_KV_RESERVE)
 
 
 def _adjust_torch_mem_fraction(
