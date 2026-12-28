@@ -294,25 +294,34 @@ class RpcWorkerMixin(_WorkerBase):
             actual_timeout = (
                 timeout if timeout is not None else getattr(self, "_fetch_timeout", 0.1)
             )
-            # The engine sets shutdown_event only after publishing its last
-            # response, so reading it before the poll lets the poll drain them first.
-            loop_error = (
-                self.engine.execution_error if self.engine.shutdown_event.is_set() else None
-            )
-            responses = super().await_responses(timeout=actual_timeout)
-            responses = self._await_response_helper.process_and_handle_responses(responses)
-            if loop_error is not None:
-                self._fail_pending_requests(loop_error)
-            logger_debug(f"[worker] Fetched {len(responses)} responses", color="green")
+            responses, loop_error = self._poll_engine(actual_timeout)
+            return self._dispatch_responses(responses, loop_error)
 
+    def _dispatch_responses(self, responses: list, loop_error: BaseException | None) -> list:
+        self._await_response_helper.process_and_handle_responses(responses)
+        if loop_error is not None:
+            self._fail_pending_requests(loop_error)
+        return self._drain_response_queue()
+
+    def _poll_engine(self, timeout: float):
+        # The engine sets shutdown_event only after publishing its last
+        # response. Read it before polling so that the poll drains those first.
+        loop_error = self.engine.execution_error if self.engine.shutdown_event.is_set() else None
+        return super().await_responses(timeout=timeout), loop_error
+
+    def _drain_response_queue(self) -> list:
         assert self._response_queue is not None
         qsize = self._response_queue.qsize()
         logger_debug(f"[worker] RpcWorker returning {qsize} responses", color="yellow")
 
         all_responses = []
         for _ in range(qsize):
-            # The queue contains batches of responses, so extend the list
-            all_responses.extend(self._response_queue.get())
+            try:
+                batch = self._response_queue.get_nowait()
+            except Empty:
+                # Another fetch can take the last batch after the size check.
+                break
+            all_responses.extend(batch)
         return all_responses
 
     def _fail_pending_requests(self, error: BaseException) -> None:

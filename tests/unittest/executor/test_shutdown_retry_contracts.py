@@ -10,6 +10,7 @@ import types
 import weakref
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -255,9 +256,10 @@ def _rpc_worker(comm):
     cls = _extract_class(
         _ROOT / "tensorrt_llm/executor/rpc_worker.py",
         "RpcWorker",
-        {"shutdown", "commit_shutdown", "_complete_shutdown_commit"},
+        {"shutdown", "_shutdown", "_cleanup_collectively", "commit_shutdown", "_on_rpc_response"},
         {
             "Base": _BaseWorker,
+            "RpcCleanupError": RuntimeError,
             "mpi_rank": lambda: 0,
             "mpi_comm": lambda: comm,
             "logger_debug": lambda *args, **kwargs: None,
@@ -267,10 +269,15 @@ def _rpc_worker(comm):
         bases=("Base",),
     )
     worker = cls()
+    worker._submit_local = threading.local()
+    worker._rpc_shutdown_lock = threading.Lock()
+    worker._engine_condition = threading.Condition()
+    worker._active_calls = 0
+    worker._draining_engine = None
+    worker._rpc_failure = None
+    worker._setup_requested = threading.Event()
     worker._rpc_collective_shutdown = True
-    worker._rpc_shutdown_attempted = False
-    worker._rpc_shutdown_ready = False
-    worker._rpc_shutdown_committed = False
+    worker._rpc_shutdown_state = "running"
     worker.shutdown_event = threading.Event()
     return worker
 
@@ -282,11 +289,12 @@ def test_rpc_cleanup_retry_and_commit_are_rank_aligned_and_idempotent():
 
     with pytest.raises(RuntimeError, match="local failure"):
         worker.shutdown()
-    assert not worker._rpc_shutdown_ready
+    assert worker._rpc_shutdown_state == "retryable"
     assert comm.broadcasts == []
 
     worker.shutdown()
-    assert worker._rpc_shutdown_ready
+    assert worker._rpc_shutdown_state == "ready"
+    worker.shutdown()
     assert comm.broadcasts == ["retry"]
 
     worker.commit_shutdown()
@@ -294,8 +302,20 @@ def test_rpc_cleanup_retry_and_commit_are_rank_aligned_and_idempotent():
     assert comm.broadcasts == ["retry", "commit"]
     assert not worker.shutdown_event.is_set()
 
-    worker._complete_shutdown_commit()
+    worker._on_rpc_response("commit_shutdown", True)
     assert worker.shutdown_event.is_set()
+
+
+def test_rpc_setup_error_reply_and_delivery_failure_have_distinct_rank_outcomes():
+    worker = _rpc_worker(_Comm([]))
+    worker._rpc_shutdown_state = "starting"
+    worker._on_rpc_response("setup_engine", False)
+    assert worker.shutdown_event.is_set() and worker._rpc_failure is None
+
+    worker = _rpc_worker(_Comm([]))
+    worker._on_rpc_response("setup_engine", None)
+    assert worker.shutdown_event.is_set()
+    assert isinstance(worker._rpc_failure, RuntimeError)
 
 
 def test_rpc_peer_failure_is_propagated_to_rank_zero():
@@ -305,122 +325,28 @@ def test_rpc_peer_failure_is_propagated_to_rank_zero():
 
     with pytest.raises(RuntimeError, match="rank 1: RuntimeError: peer failure"):
         worker.shutdown()
-    assert not worker._rpc_shutdown_ready
+    assert worker._rpc_shutdown_state == "retryable"
 
 
-class _RemoteCall:
-    def __init__(self, name, calls, error=None):
-        self.name = name
-        self.calls = calls
-        self.error = error
-
-    def remote(self, *, need_response, timeout=None):
-        self.calls.append((self.name, need_response, timeout))
-        if self.error is not None:
-            raise self.error
-
-
-class _RpcClient:
-    def __init__(self, calls, shutdown_error=None):
-        self.calls = calls
-        self.shutdown_error = shutdown_error
-
-    def shutdown(self):
-        return _RemoteCall("cleanup", self.calls, self.shutdown_error)
-
-    def commit_shutdown(self):
-        return _RemoteCall("commit", self.calls)
-
-    def close(self):
-        self.calls.append(("close", True, None))
-
-
-def _rpc_proxy(per_layer_dynamic=True):
+def test_rpc_proxy_uses_acknowledged_cleanup_only_for_collective_shutdown():
     cls = _extract_class(
         _ROOT / "tensorrt_llm/llmapi/engine_client/rpc_proxy.py",
         "GenerationExecutorRpcProxy",
-        {"_uses_collective_shutdown", "shutdown_remote", "shutdown", "_shutdown_rank_local"},
-        {
-            "uses_collective_shutdown": _uses_collective_shutdown,
-            "logger_debug": lambda *args, **kwargs: None,
-            "logger": SimpleNamespace(warning=lambda *args, **kwargs: None),
-            "threading": threading,
-        },
+        {"_uses_collective_shutdown", "shutdown_remote"},
+        {"uses_collective_shutdown": _uses_collective_shutdown, "logger_debug": Mock()},
     )
     cls._COLLECTIVE_SHUTDOWN_TIMEOUT_S = 300.0
-    proxy = cls()
-    proxy.worker_kwargs = {"llm_args": _llm_args(per_layer_dynamic)}
-    return proxy
-
-
-def test_rpc_proxy_requires_cleanup_and_commit_responses():
-    calls = []
-    proxy = _rpc_proxy()
-    proxy.rpc_client = _RpcClient(calls)
-
-    proxy.shutdown_remote()
-
-    assert calls == [("cleanup", True, 300.0), ("commit", True, 300.0)]
-
-
-def test_rpc_proxy_without_per_layer_eplb_sends_one_unacknowledged_shutdown():
-    calls = []
-    proxy = _rpc_proxy(per_layer_dynamic=False)
-    proxy.rpc_client = _RpcClient(calls)
-
-    proxy.shutdown_remote()
-
-    assert calls == [("cleanup", False, None)]
-
-
-def test_rpc_proxy_cleanup_failure_keeps_retry_gate_and_resources_live():
-    calls = []
-    proxy = _rpc_proxy()
-    proxy._shutdown_event = threading.Event()
-    proxy.rpc_client = _RpcClient(calls, RuntimeError("remote cleanup failed"))
-    proxy.main_loop = None
-    proxy.main_loop_task_obj = None
-    proxy.main_loop_thread = None
-    proxy.mpi_session = object()
-
-    with pytest.raises(RuntimeError, match="remote cleanup failed"):
-        proxy.shutdown()
-
-    assert not proxy._shutdown_event.is_set()
-    assert proxy.mpi_session is not None
-    assert calls == [("cleanup", True, 300.0)]
-
-
-def test_rpc_server_completes_commit_only_after_response_send():
-    source = _ROOT / "tensorrt_llm/executor/rpc/rpc_server.py"
-    tree = ast.parse(source.read_text())
-    server = next(
-        node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "RPCServer"
-    )
-    process = next(
-        node
-        for node in server.body
-        if isinstance(node, ast.AsyncFunctionDef) and node.name == "_process_requests"
-    )
-    send_line = min(
-        node.lineno
-        for node in ast.walk(process)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "_send_response"
-    )
-    complete_line = min(
-        node.lineno
-        for node in ast.walk(process)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "complete_commit"
-    )
-    method_source = ast.get_source_segment(source.read_text(), process)
-
-    assert send_line < complete_line
-    assert 'req.method_name == "commit_shutdown"' in method_source
-    assert "response.error is None" in method_source
+    for collective in (True, False):
+        proxy = cls()
+        proxy.worker_kwargs = {"llm_args": _llm_args(collective)}
+        proxy.rpc_client = Mock()
+        proxy._shutdown_call = proxy.rpc_client.control
+        proxy._drain_stream = proxy.rpc_client.drain
+        proxy.shutdown_remote()
+        expected = [call.shutdown(), call.shutdown().remote(need_response=False)]
+        if collective:
+            expected = [call.control("shutdown"), call.drain(), call.control("commit_shutdown")]
+        assert proxy.rpc_client.mock_calls == expected
 
 
 def test_symm_buffer_release_retains_failures_for_retry():
