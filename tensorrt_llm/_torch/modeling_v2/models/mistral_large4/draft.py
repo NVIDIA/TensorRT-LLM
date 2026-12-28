@@ -133,6 +133,7 @@ class DraftModel(nn.Module):
                 cap,
                 w.dtype,
                 w.device,
+                identity_rows=0,
             )
 
     def _rotate(self, x, positions):

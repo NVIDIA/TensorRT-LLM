@@ -27,15 +27,23 @@ TILE = 128
 HEADS = _kernel.SUPPORTED_HEADS
 #: The split-K counts (CTAs per row) a batch can select.
 SPLITS = _kernel.SUPPORTED_SPLITS
-#: Low-row split-K counts supported on SM107 (`GLOBAL_SPLITS[0]` is 2-launch global16).
-GLOBAL_SPLITS = (16, 32)
-#: The most rows the low-row high-split variants run. A CTA holds a whole SM, so a call also
-#: needs its rows x splits CTAs to fit in one wave; past it the cluster split is faster.
+#: Low/mid-row split-K counts supported on SM103/SM107 (`GLOBAL_SPLITS[0]` is 2-launch global16).
+GLOBAL_SPLITS = (16, 32, 8, 4)
+#: The most rows the non-direct 2-launch global16 variant runs. A CTA holds a whole SM, so a call
+#: also needs its rows x splits CTAs to fit in one wave; past it the cluster split is faster.
 GLOBAL_MAX_ROWS = 8
-#: Optimal V-block parallelism for fused combine+V-up on SM107.
+#: The most rows direct split-K + fused/coop combine+V-up runs (1..4: ns=32, 5..9: ns=16, 10..19: ns=8,
+#: 20..38: ns=4).
+GLOBAL_DIRECT_MAX_ROWS = 38
+#: Optimal V-block parallelism for fused combine+V-up on SM103/SM107.
 VUP_BLOCKS = _kernel.VUP_BLOCKS
+VUP_BLOCKS_SUPPORTED = (2, 4, 8)
+_VUP_CTAS_PER_SM = 3
+#: Maximum rows using 32-way direct split-K before 16-way split-K runs.
+_DIRECT_NS32_MAX_ROWS = 4
 #: Default number of pre-allocated per-stream FP32 partial workspace slots.
 _WS_SLOTS = 8
+_BAR_SLOT_BY_NS = {8: 0, 16: 1, 32: 2}
 
 #: The tp4 / tep4 (16 heads) and tp8 / tep8 (8 heads) targets at their 1M config (max_seq_len
 #: 1048576, chunked prefill, 16 sequences): top-2048 selections over keys up to 1048576 in the
@@ -48,7 +56,7 @@ _BOOT_BLOCKS, _FAR_BLOCKS, _BOUND_BLOCKS = 74183, 107917, 147456
 
 
 class _WorkspacePool:
-    """Pre-allocated FP32 partial workspace slots keyed by CUDA stream handle.
+    """Pre-allocated FP32 partial workspace + per-split monotonic barrier slots keyed by CUDA stream.
 
     Avoids tensor allocation during CUDA-graph capture while keeping concurrent streams isolated.
     """
@@ -60,35 +68,57 @@ class _WorkspacePool:
         max_rows: int,
         num_heads: int,
         num_slots: int = _WS_SLOTS,
+        max_row_splits: int | None = None,
     ) -> None:
         self._device = torch.device("cuda", device_index)
-        self._partials_len = max_rows * max(GLOBAL_SPLITS) * num_heads * 516
+        self._max_rows = max_rows
+        row_splits = max_row_splits if max_row_splits is not None else max_rows * max(GLOBAL_SPLITS)
+        self._partials_len = row_splits * num_heads * 516
         self._lock = threading.Lock()
         self._slots: list[torch.Tensor] = [self._alloc_slot() for _ in range(num_slots)]
+        self._bar_slots: list[torch.Tensor] = [self._alloc_bar() for _ in range(num_slots)]
         self._stream_to_slot: dict[int, int] = {}
         self._next_free = 0
 
     def _alloc_slot(self) -> torch.Tensor:
         return torch.empty(self._partials_len, dtype=torch.float32, device=self._device)
 
-    def for_current_stream(self) -> torch.Tensor | None:
+    def _alloc_bar(self) -> torch.Tensor:
+        return torch.zeros(
+            (3, self._max_rows * _kernel.COOP_BAR_ROW_STRIDE),
+            dtype=torch.int32,
+            device=self._device,
+        )
+
+    def _slot_index(self) -> int | None:
         sid = int(torch.cuda.current_stream(self._device).cuda_stream)
         with self._lock:
             idx = self._stream_to_slot.get(sid)
             if idx is not None:
-                return self._slots[idx]
+                return idx
             if self._next_free < len(self._slots):
                 idx = self._next_free
                 self._next_free += 1
                 self._stream_to_slot[sid] = idx
-                return self._slots[idx]
+                return idx
             if torch.cuda.is_current_stream_capturing():
                 return None
             idx = len(self._slots)
             self._slots.append(self._alloc_slot())
+            self._bar_slots.append(self._alloc_bar())
             self._next_free = idx + 1
             self._stream_to_slot[sid] = idx
-            return self._slots[idx]
+            return idx
+
+    def for_current_stream(self) -> torch.Tensor | None:
+        idx = self._slot_index()
+        return None if idx is None else self._slots[idx]
+
+    def bar_for_current_stream(self, num_splits: int) -> torch.Tensor | None:
+        idx = self._slot_index()
+        if idx is None or num_splits not in _BAR_SLOT_BY_NS:
+            return None
+        return self._bar_slots[idx][_BAR_SLOT_BY_NS[num_splits]]
 
 
 @dataclass(frozen=True)
@@ -102,14 +132,85 @@ class CompiledDsMlaSparseDecode:
     fns: Mapping[int, Callable]
     global_fns: tuple[Callable, Callable] | None = None
     global_direct_fns: Mapping[int, tuple[Callable, Callable]] | None = None
-    combine_vup_fns: Mapping[int, Callable] | None = None
+    combine_vup_fns: Mapping[tuple[int, int], Callable] | None = None
+    coop_direct_vup_fns: Mapping[tuple[int, bool], Callable] | None = None
     direct_fns: Mapping[int, Callable] | None = None
     workspaces: _WorkspacePool | None = None
 
 
+def pick_vup_blocks(rows: int, num_heads: int, num_sms: int) -> int:
+    """Choose the largest supported V-block split fitting one combine+V-up wave."""
+    budget = num_sms * _VUP_CTAS_PER_SM
+    for vb in reversed(VUP_BLOCKS_SUPPORTED):
+        if rows * num_heads * vb <= budget:
+            return vb
+    return VUP_BLOCKS_SUPPORTED[0]
+
+
+#: Maximum ``rows * num_heads`` where fused combine+V-up fits one 3-CTA/SM wave (224 * 2 <= 456)
+#: and beats 2-launch global direct + bmm_out on GB300.
+_FUSED_VUP_MAX_ROW_HEADS = 224
+
+
+def _use_evict_first_kv(num_heads: int, num_splits: int) -> bool:
+    """Whether TMA KV gathers use L2::evict_first for this (heads, splits) cell."""
+    del num_splits
+    return num_heads <= 8
+
+
+def _coop_direct_vup_modes(num_heads: int) -> tuple[tuple[int, bool], ...]:
+    """Compiled (num_splits, evict_first_kv) cooperative combine+V-up variants per head count.
+
+    All head counts intentionally stay restricted to ``num_splits == 32`` (``num_kt == 1``,
+    dedicated ``sVb`` with 155–203 KiB SMEM); ``num_splits == 16`` (``num_kt == 2``, 226.15 KiB
+    SMEM aliasing ``sVb`` onto ``sKV[0]``) triggered a TP16-only multi-GPU SM103 CUDA 719 launch
+    failure localized in commit ``0e86da0001`` that could not be reproduced on 1-GPU sanitizers, so
+    ``(H=4, ns=16)`` remains disabled until 4N/16G silicon root-cause verification proves it safe.
+    """
+    if num_heads == 4:
+        return ((32, False),)
+    if num_heads == 8:
+        return ((32, True), (32, False))
+    return ((32, True),)
+
+
+def _coop_direct_vup_key(num_heads: int, rows: int, num_splits: int) -> tuple[int, bool] | None:
+    """Select single-launch cooperative combine+V-up variant for winning low-row (H, M, ns) cells."""
+    if num_splits != 32:
+        return None
+    if num_heads == 4:
+        return (32, False)
+    if num_heads == 8:
+        return (32, rows == 1)
+    if num_heads == 16:
+        return (32, True)
+    return None
+
+
+def _select_low_row_direct_splits(
+    rows: int,
+    num_sms: int,
+    available_splits: Mapping[int, object] | tuple[int, ...],
+    *,
+    allow_ns8: bool,
+    num_heads: int = 16,
+) -> int | None:
+    del num_heads
+    max_rows = GLOBAL_DIRECT_MAX_ROWS if allow_ns8 else GLOBAL_MAX_ROWS
+    if not (1 <= rows <= max_rows):
+        return None
+    splits = (32, 16, 8, 4) if allow_ns8 else (32, 16)
+    for ns in splits:
+        if ns == 32 and rows > _DIRECT_NS32_MAX_ROWS:
+            continue
+        if ns in available_splits and rows * ns <= num_sms:
+            return ns
+    return None
+
+
 def build(device_id: int, *, num_heads: int) -> CompiledDsMlaSparseDecode:
-    """Compile the cluster variants, direct req-index variants, and SM107 low-row
-    direct/combine+V-up variants.
+    """Compile the cluster variants, direct req-index variants, and SM103/SM107 low-row
+    direct/combine+V-up and single-launch cooperative combine+V-up variants.
 
     The compiled object owns code and pre-allocated FP32 partial workspace slots; caller outputs
     belong to PyTorch's allocator and CUDA graph pools.
@@ -120,19 +221,45 @@ def build(device_id: int, *, num_heads: int) -> CompiledDsMlaSparseDecode:
         num_sms = torch.cuda.get_device_properties(device_id).multi_processor_count
         global_fns = None
         global_direct_fns: dict[int, tuple[Callable, Callable]] | None = None
-        combine_vup_fns: dict[int, Callable] | None = None
+        combine_vup_fns: dict[tuple[int, int], Callable] | None = None
+        coop_direct_vup_fns: dict[tuple[int, bool], Callable] | None = None
         workspaces: _WorkspacePool | None = None
-        if torch.cuda.get_device_capability(device_id) == (10, 7):
+        if torch.cuda.get_device_capability(device_id) in ((10, 3), (10, 7)):
             global_fns = _kernel._compile_global_variant(num_heads, GLOBAL_SPLITS[0], device_id)
             global_direct_fns = {
-                ns: _kernel.compile_global_direct_variant(num_heads, ns, device_id)
+                ns: _kernel.compile_global_direct_variant(
+                    num_heads, ns, device_id, evict_first_kv=_use_evict_first_kv(num_heads, ns)
+                )
                 for ns in GLOBAL_SPLITS
             }
+            coop_direct_vup_fns = {
+                (ns, ev): _kernel.compile_coop_direct_vup_variant(
+                    num_heads, ns, device_id, evict_first_kv=ev
+                )
+                for ns, ev in _coop_direct_vup_modes(num_heads)
+            }
+            vup_keys: set[tuple[int, int]] = set()
+            for r in range(1, GLOBAL_DIRECT_MAX_ROWS + 1):
+                if r * num_heads > _FUSED_VUP_MAX_ROW_HEADS:
+                    continue
+                ns = _select_low_row_direct_splits(
+                    r, num_sms, global_direct_fns, allow_ns8=True, num_heads=num_heads
+                )
+                if ns is not None:
+                    vup_keys.add((ns, pick_vup_blocks(r, num_heads, num_sms)))
+                if r <= GLOBAL_MAX_ROWS and r * GLOBAL_SPLITS[0] <= num_sms:
+                    vup_keys.add((GLOBAL_SPLITS[0], pick_vup_blocks(r, num_heads, num_sms)))
             combine_vup_fns = {
-                ns: _kernel.compile_combine_vup_variant(num_heads, ns, VUP_BLOCKS, device_id)
-                for ns in GLOBAL_SPLITS
+                (ns, vb): _kernel.compile_combine_vup_variant(num_heads, ns, vb, device_id)
+                for ns, vb in sorted(vup_keys)
             }
-            workspaces = _WorkspacePool(device_id, max_rows=GLOBAL_MAX_ROWS, num_heads=num_heads)
+            max_row_splits = min(GLOBAL_DIRECT_MAX_ROWS * max(GLOBAL_SPLITS), num_sms)
+            workspaces = _WorkspacePool(
+                device_id,
+                max_rows=GLOBAL_DIRECT_MAX_ROWS,
+                num_heads=num_heads,
+                max_row_splits=max_row_splits,
+            )
     return CompiledDsMlaSparseDecode(
         device_index=device_id,
         num_heads=num_heads,
@@ -141,28 +268,38 @@ def build(device_id: int, *, num_heads: int) -> CompiledDsMlaSparseDecode:
         global_fns=global_fns,
         global_direct_fns=global_direct_fns,
         combine_vup_fns=combine_vup_fns,
+        coop_direct_vup_fns=coop_direct_vup_fns,
         direct_fns=direct_fns,
         workspaces=workspaces,
     )
 
 
-def supports_fused_vup(rows: int, compiled: CompiledDsMlaSparseDecode) -> bool:
+def supports_fused_vup(
+    rows: int, compiled: CompiledDsMlaSparseDecode, *, direct: bool = True
+) -> bool:
     """Whether fused combine+V-up serves `rows` on this compiled SparseMLA bundle."""
-    return (
-        getattr(compiled, "combine_vup_fns", None) is not None
-        and 1 <= rows <= GLOBAL_MAX_ROWS
-        and rows * 16 <= compiled.num_sms
-    )
+    if getattr(compiled, "combine_vup_fns", None) is None or rows < 1:
+        return False
+    if rows * compiled.num_heads > _FUSED_VUP_MAX_ROW_HEADS:
+        return False
+    if direct and compiled.global_direct_fns:
+        return _pick_low_row_direct_splits(rows, compiled, allow_ns8=True) is not None
+    return rows <= GLOBAL_MAX_ROWS and rows * GLOBAL_SPLITS[0] <= compiled.num_sms
 
 
-def _pick_low_row_direct_splits(rows: int, compiled: CompiledDsMlaSparseDecode) -> int | None:
-    """Choose split-K count (32 when `rows * 32 <= num_sms`, else 16) for SM107 low-row decode."""
-    if not (1 <= rows <= GLOBAL_MAX_ROWS) or not compiled.global_direct_fns:
+def _pick_low_row_direct_splits(
+    rows: int, compiled: CompiledDsMlaSparseDecode, *, allow_ns8: bool = False
+) -> int | None:
+    """Choose split-K count fitting in one SM wave for low/mid-row direct decode."""
+    if not compiled.global_direct_fns:
         return None
-    for ns in (32, 16):
-        if ns in compiled.global_direct_fns and rows * ns <= compiled.num_sms:
-            return ns
-    return None
+    return _select_low_row_direct_splits(
+        rows,
+        compiled.num_sms,
+        compiled.global_direct_fns,
+        allow_ns8=allow_ns8,
+        num_heads=compiled.num_heads,
+    )
 
 
 def _runs_global(rows: int, compiled: CompiledDsMlaSparseDecode) -> bool:
@@ -841,7 +978,7 @@ class CuteDslDsMlaSparseDecode(OpWrapper):
         direct = req_id is not None and block_table is not None
         rows = q.shape[0]
         if direct:
-            low_ns = _pick_low_row_direct_splits(rows, compiled)
+            low_ns = _pick_low_row_direct_splits(rows, compiled, allow_ns8=True)
             if (
                 low_ns is not None
                 and compiled.global_direct_fns is not None
@@ -962,7 +1099,7 @@ class CuteDslDsMlaSparseDecodeVUp(OpWrapper):
     Writes `out` (`[rows, heads, 128]` bf16, contiguous) and returns it.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(
@@ -1030,11 +1167,75 @@ class CuteDslDsMlaSparseDecodeVUp(OpWrapper):
             ),
         ),
         Cell(
-            why="SM107 tp8 batch 16 (8 heads, >GLOBAL_MAX_ROWS fallback to decode + bmm_out)",
+            why="SM103/SM107 tp8 batch 4 (8 heads, 32 splits, direct req-index) coop combine+V-up",
+            spec=dict(
+                rows=4,
+                heads=8,
+                h_q=8,
+                topk=2048,
+                kv_len=32768,
+                page_size=32,
+                owners=63,
+                pages=339,
+                layers=2,
+                direct=True,
+                captured=True,
+            ),
+        ),
+        Cell(
+            why="SM103/SM107 tp8 batch 16 (8 heads, 8 splits, direct req-index) fused combine+V-up",
             spec=dict(
                 rows=16,
                 heads=8,
                 h_q=8,
+                topk=2048,
+                kv_len=32768,
+                page_size=32,
+                owners=63,
+                pages=614,
+                layers=1,
+                direct=True,
+                captured=True,
+            ),
+        ),
+        Cell(
+            why="SM103/SM107 tp4 batch 16 (16 heads, global_direct ns=8 + bmm_out fallback)",
+            spec=dict(
+                rows=16,
+                heads=16,
+                h_q=16,
+                topk=2048,
+                kv_len=32768,
+                page_size=32,
+                owners=63,
+                pages=614,
+                layers=1,
+                direct=True,
+                captured=True,
+            ),
+        ),
+        Cell(
+            why="SM103/SM107 tp8 batch 20 (8 heads, global_direct ns=4 fused combine+V-up)",
+            spec=dict(
+                rows=20,
+                heads=8,
+                h_q=8,
+                topk=2048,
+                kv_len=32768,
+                page_size=32,
+                owners=63,
+                pages=768,
+                layers=1,
+                direct=True,
+                captured=True,
+            ),
+        ),
+        Cell(
+            why="SM103/SM107 tp4 batch 40 (16 heads, >GLOBAL_DIRECT_MAX_ROWS fallback to decode + bmm_out)",
+            spec=dict(
+                rows=40,
+                heads=16,
+                h_q=16,
                 topk=2048,
                 kv_len=32768,
                 page_size=32,
@@ -1071,9 +1272,11 @@ class CuteDslDsMlaSparseDecodeVUp(OpWrapper):
         lat_out: torch.Tensor | None = None,
         v_b_t: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        # MV2-EXCEPTION(op): companion split-K partial + fused/coop combine+V-up kernels for low/mid rows,
+        # and shape-boundary fallback to cute_dsl_ds_mla_sparse_decode + bmm_out above GLOBAL_DIRECT_MAX_ROWS.
         direct = req_id is not None and block_table is not None
         rows = q.shape[0]
-        if not supports_fused_vup(rows, compiled):
+        if not supports_fused_vup(rows, compiled, direct=direct):
             lat = (
                 lat_out if lat_out is not None else q.new_empty((rows, compiled.num_heads, D_NOPE))
             )
@@ -1097,12 +1300,39 @@ class CuteDslDsMlaSparseDecodeVUp(OpWrapper):
             raise ValueError("v_b must be pre-prepared contiguous bf16 [heads, 128, 512]")
         v_b_2d = v_b.view(compiled.num_heads * 128, D_NOPE)
         ns = (
-            _pick_low_row_direct_splits(rows, compiled) or GLOBAL_SPLITS[0]
+            _pick_low_row_direct_splits(rows, compiled, allow_ns8=True) or GLOBAL_SPLITS[0]
             if direct
             else GLOBAL_SPLITS[0]
         )
-        combine_vup_fn = compiled.combine_vup_fns[ns]
         workspace = _acquire_workspace(rows, ns, compiled, q.device)
+        coop_key = _coop_direct_vup_key(compiled.num_heads, rows, ns) if direct else None
+        if (
+            coop_key is not None
+            and compiled.coop_direct_vup_fns is not None
+            and coop_key in compiled.coop_direct_vup_fns
+            and rows * ns <= compiled.num_sms
+            and compiled.workspaces is not None
+        ):
+            bar_buf = compiled.workspaces.bar_for_current_stream(ns)
+            if bar_buf is not None:
+                return _kernel.launch_coop_direct_vup(
+                    compiled.coop_direct_vup_fns[coop_key],
+                    q,
+                    kv_cache,
+                    indices,
+                    v_b_2d,
+                    out,
+                    softmax_scale,
+                    workspace,
+                    bar_buf,
+                    req_id=req_id,
+                    block_table=block_table,
+                    block_size=block_size,
+                    stride_factor=stride_factor,
+                    layer_id=layer_id,
+                )
+        vb = pick_vup_blocks(rows, compiled.num_heads, compiled.num_sms)
+        combine_vup_fn = compiled.combine_vup_fns[(ns, vb)]
         if direct and compiled.global_direct_fns is not None and ns in compiled.global_direct_fns:
             return _kernel.launch_global_direct_vup(
                 compiled.global_direct_fns[ns][0],
@@ -1208,7 +1438,8 @@ class CuteDslDsMlaSparseDecodeVUp(OpWrapper):
             or v_b.dtype != torch.bfloat16
         ):
             raise ValueError(f"v_b must be bf16 [{heads}, 128, {D_NOPE}]")
-        if supports_fused_vup(q.shape[0], compiled) and (
+        direct = req_id is not None and block_table is not None
+        if supports_fused_vup(q.shape[0], compiled, direct=direct) and (
             not v_b.is_contiguous() or v_b.data_ptr() % 16
         ):
             raise ValueError("v_b must be contiguous and 16-byte aligned")

@@ -321,12 +321,12 @@ class Fp8MqaLogitsPrefillKernel:
 
         # --- pipelines ---
         prod_group = pipeline.CooperativeGroup(pipeline.Agent.Thread)
-        # Queries + weights: every math warpgroup consumes (and releases) every staged block.
+        # Queries + weights: every math warp and both UMMA warps consume and release each staged block.
         q_pipeline = pipeline.PipelineTmaAsync.create(
             barrier_storage=storage.q_mbar.data_ptr(),
             num_stages=self.num_q_stages,
             producer_group=prod_group,
-            consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, mw),
+            consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, mw + 2),
             tx_count=self.num_q_tma_bytes,
             cta_layout_vmnk=cluster_layout_vmnk,
             tidx=tidx,
@@ -614,17 +614,15 @@ class Fp8MqaLogitsPrefillKernel:
         kv_per_split,
         num_splits,
     ):
-        """One group's MMAs. The queries' stage is waited on only by a group with key blocks
-        in the item: the math warps release it, so a group with none could otherwise find the
-        stage already refilled for a later item."""
+        """One group's MMAs. Both UMMA warps participate in q_pipeline's consumer group and wait
+        and release on every non-empty item so pipeline parity stays aligned across 1-block items."""
         item = cta
         while item < num_items:
             qb, sp_lo, sp_hi, c_lo, c_hi = self._item(
                 item, mStarts, mEnds, num_rows, num_keys, num_kb, kv_per_split, num_splits
             )
             if c_hi > c_lo:
-                if c_hi > c_lo + group:
-                    q_pipeline.consumer_wait(q_cons)
+                q_pipeline.consumer_wait(q_cons)
                 q_stage = q_cons.index
                 kb = c_lo + group
                 while kb < c_hi:
@@ -646,6 +644,7 @@ class Fp8MqaLogitsPrefillKernel:
                     umma_pipeline.producer_commit(umma_prod)
                     umma_prod.advance()
                     kb = kb + 2
+                q_pipeline.consumer_release(q_cons)
                 q_cons.advance()
             item = item + num_ctas
 

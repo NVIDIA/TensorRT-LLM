@@ -23,12 +23,15 @@ WARPS = 2
 @triton.jit
 def _gather_tiled_kernel(
     pool_ptr,  # uint8 [blocks, owners, tpb, 656]
+    num_blocks,
     owners,
     row,
     kv_req_ptr,  # int32 [N]
     kv_pos_ptr,  # int32 [N]
     block_table_ptr,
     bt_stride,
+    bt_rows,
+    bt_cols,
     out_ptr,  # bf16 [N, 576] (row stride out_stride)
     out_stride,
     n,
@@ -39,19 +42,25 @@ def _gather_tiled_kernel(
     live = w < n
     req = tl.load(kv_req_ptr + w, mask=live, other=0).to(tl.int64)
     pos = tl.load(kv_pos_ptr + w, mask=live, other=0).to(tl.int64)
-    block = tl.load(block_table_ptr + req * bt_stride + pos // TPB, mask=live, other=0)
+    page_idx = pos // TPB
+    in_bt = live & (req >= 0) & (req < bt_rows) & (pos >= 0) & (page_idx < bt_cols)
+    block = tl.load(block_table_ptr + req * bt_stride + page_idx, mask=in_bt, other=-1)
+    valid = in_bt & (block >= 0) & (block < num_blocks)
+    safe_block = tl.where(valid, block, 0).to(tl.int64)
+    safe_off = tl.where(valid, pos % TPB, 0)
     # Every row starts on a 16-byte boundary (656 = 41 x 16), so each access below is a
     # 16-byte vector.
-    src = tl.multiple_of(((block.to(tl.int64) * owners + row) * TPB + pos % TPB) * 656, 16)
+    src = tl.multiple_of(((safe_block * owners + row) * TPB + safe_off) * 656, 16)
     dst = w * out_stride
     tile = tl.arange(0, 4)
     col = tl.arange(0, 128)
     cols = tile[None, :, None] * 128 + col[None, None, :]
+    valid3 = valid[:, None, None]
     live3 = live[:, None, None]
-    codes = tl.load(pool_ptr + src[:, None, None] + cols, mask=live3, other=0)
+    codes = tl.load(pool_ptr + src[:, None, None] + cols, mask=valid3, other=0)
     codes = codes.to(tl.float8e4nv, bitcast=True).to(tl.float32)
     scale_ptr = (pool_ptr + src[:, None] + 512 + tile[None, :] * 4).to(tl.pointer_type(tl.float32))
-    scale = tl.load(scale_ptr, mask=live[:, None], other=0.0)
+    scale = tl.load(scale_ptr, mask=valid[:, None], other=0.0)
     tl.store(
         out_ptr + dst[:, None, None] + cols,
         (codes * scale[:, :, None]).to(tl.bfloat16),
@@ -59,7 +68,7 @@ def _gather_tiled_kernel(
     )
     r = tl.arange(0, 64)
     rope_ptr = (pool_ptr + src[:, None] + 528).to(tl.pointer_type(tl.bfloat16)) + r[None, :]
-    rope = tl.load(rope_ptr, mask=live[:, None], other=0.0)
+    rope = tl.load(rope_ptr, mask=valid[:, None], other=0.0)
     tl.store(out_ptr + dst[:, None] + 512 + r[None, :], rope, mask=live[:, None])
 
 
@@ -74,7 +83,7 @@ class DsMlaDequantGatherTiled(DsMlaDequantGather):
     int32 `[N]`; `out`: bf16 `[N, 576]` (row stride free). Returns `out`.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(
@@ -155,7 +164,8 @@ class DsMlaDequantGatherTiled(DsMlaDequantGather):
                     "have unit last-dimension stride"
                 )
             _gather_tiled_kernel[(triton.cdiv(n, ROWS),)](
-                pool, pool.shape[1], row, kv_req, kv_pos, block_table, block_table.stride(0),
+                pool, pool.shape[0], pool.shape[1], row, kv_req, kv_pos, block_table,
+                block_table.stride(0), block_table.shape[0], block_table.shape[1],
                 out, out.stride(0), n, TPB=pool.shape[2], ROWS=ROWS, num_warps=WARPS,
             )  # fmt: skip
         return out

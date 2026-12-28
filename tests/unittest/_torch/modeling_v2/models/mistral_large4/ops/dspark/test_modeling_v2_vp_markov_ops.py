@@ -19,8 +19,8 @@ __extra_import_path__ = ["../../../.."]
 from _validating import certifying, validating  # noqa: E402,F401
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
-    reason="requires VR200/SM107",
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 3), (10, 7)),
+    reason="requires SM103 or SM107",
 )
 
 VOCAB = 204800

@@ -104,6 +104,7 @@ def test_indexer_preserves_request_geometry(modeling, monkeypatch, next_n, mixed
         q_norm_b=None,
         wq_b=None,
         wq_b_s=None,
+        wq_b_s_r128c4=None,
         wq_b_ugpu=None,
         wp=None,
         ssmax_s=None,
@@ -165,6 +166,8 @@ def test_indexer_preserves_request_geometry(modeling, monkeypatch, next_n, mixed
     target = SimpleNamespace(
         core=core, _linear_fp8=lambda *a: torch.zeros(rows, heads * dim), _select_ctx=Mock()
     )
+    if hasattr(modeling.DecodeTarget, "_indexer_keys"):
+        target._indexer_keys = MethodType(modeling.DecodeTarget._indexer_keys, target)
     output = torch.full((rows, topk), -1, dtype=torch.int32)
     args = (
         target,

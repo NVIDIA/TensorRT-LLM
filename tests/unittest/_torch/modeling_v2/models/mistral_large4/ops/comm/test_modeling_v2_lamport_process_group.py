@@ -191,7 +191,21 @@ def test_build_workspace_sizes_ready_flags_by_four_row_blocks(monkeypatch):
 
     def _rec(name: str):
         def _fn(*_a, **kw):
-            key = f"{name}_add2" if kw.get("add_second_input") else name
+            if kw.get("add_second_input"):
+                key = f"{name}_add2"
+            elif kw.get("skip_publish"):
+                if (
+                    name == "fused"
+                    and f"{name}_skip_publish" in recorded
+                    and kw.get("ctas_per_row") != _lamport._MID_CTAS_PER_ROW
+                ):
+                    key = f"{name}_skip_publish_moe"
+                else:
+                    key = f"{name}_skip_publish"
+            else:
+                key = name
+            if kw.get("ctas_per_row") == _lamport._MID_CTAS_PER_ROW:
+                key = f"{key}_mid"
             recorded[key] = dict(kw)
             return key
 
@@ -201,6 +215,9 @@ def test_build_workspace_sizes_ready_flags_by_four_row_blocks(monkeypatch):
     monkeypatch.setattr(_lamport._ar, "compile_fused_for_rank", _rec("fused"))
     monkeypatch.setattr(_lamport._ar, "compile_fused_out_quant_for_rank", _rec("quant"))
     monkeypatch.setattr(_lamport._ar, "compile_fused_twoshot_for_rank", _rec("twoshot"))
+    monkeypatch.setattr(
+        _lamport._ar, "compile_fused_twoshot_out_quant_for_rank", _rec("twoshot_quant")
+    )
 
     ws = _lamport.build_workspace(
         hidden=8, eps=1e-5, max_rows=32768, rank=0, world=8, add_second_input=True
@@ -212,16 +229,126 @@ def test_build_workspace_sizes_ready_flags_by_four_row_blocks(monkeypatch):
     assert tuple(ws.flags.shape) == (3, 2, 8192)
     assert ws.flags.numel() * ws.flags.element_size() == 192 * 1024
     assert all(tuple(pf.shape) == (3, 2, 8192) for pf in ws.peer_flags)
+    assert ws.fused_skip_publish is None
+    assert recorded["pure"]["pure_elide_self_rank"] is True
+    # SM107 leaves parallel_poll_peers unset so SM107 TP8/TP16 uses its tuned heuristic.
     for key in ("pure", "fused", "fused_add2", "quant", "twoshot"):
         assert "parallel_poll_peers" not in recorded[key]
 
+    # SM103 (GB300) explicitly enables parallel_poll_peers on fused compiles; skip_publish
+    # compiles only when multicast is available.
     cap[0] = (10, 3)
+    recorded.clear()
+    ws_no_mc = _lamport.build_workspace(
+        hidden=8,
+        eps=1e-5,
+        max_rows=32768,
+        rank=0,
+        world=8,
+        add_second_input=True,
+        skip_publish=True,
+    )
+    assert ws_no_mc.fused_skip_publish is None
+    assert ws_no_mc.fused_quant_skip_publish is None
+    assert "parallel_poll_peers" not in recorded["pure"]
+    assert "parallel_poll_peers" not in recorded["twoshot"]
+    for key in ("fused", "fused_add2", "quant"):
+        assert recorded[key]["parallel_poll_peers"] is True
+
+    class _FakeMcHandle(_FakeHandle):
+        multicast_ptr = 0x10000
+
+    monkeypatch.setattr(symm_mem, "rendezvous", lambda tensor, group: _FakeMcHandle(tensor))
+    recorded.clear()
+    ws_mc = _lamport.build_workspace(
+        hidden=8,
+        eps=1e-5,
+        max_rows=32768,
+        rank=0,
+        world=4,
+        add_second_input=True,
+        skip_publish=True,
+        twoshot_quant=True,
+    )
+    assert ws_mc.fused_skip_publish == "fused_skip_publish"
+    assert recorded["fused_skip_publish"]["skip_publish"] is True
+    assert recorded["fused_skip_publish"]["multicast_publish"] is True
+    assert recorded["fused_skip_publish"]["elide_self_rank"] is False
+    assert recorded["fused_skip_publish"]["pdl_release_policy"] == "entry"
+    assert ws_mc.fused_skip_publish_moe == ws_mc.fused_skip_publish
+    assert ws_mc.fused_quant_skip_publish == "quant_skip_publish"
+    assert recorded["quant_skip_publish"]["skip_publish"] is True
+    assert recorded["quant_skip_publish"]["multicast_publish"] is True
+    assert recorded["quant_skip_publish"]["elide_self_rank"] is False
+    assert ws_mc.fused_twoshot_quant == "twoshot_quant"
+    assert recorded["twoshot_quant"]["pdl_release_policy"] == "output_safe"
+    # SM103 world=4 preserves HEAD two-shot defaults and TWOSHOT_ABOVE unchanged.
+    assert "direct" not in recorded["twoshot"]
+    assert "clear_mode" not in recorded["twoshot"]
+    assert tuple(ws_mc.flags.shape) == (3, 2, 8192)
+    assert ws_mc.twoshot_above == _lamport.TWOSHOT_ABOVE
+    assert ws_no_mc.twoshot_above == _lamport.TWOSHOT_ABOVE
+    assert "direct" not in recorded["pure"]
+    assert ws.fused_twoshot_quant is None
+    assert ws_mc.fused_mid is None
+
+    # SM103 world=8 and world=16 with hidden=6144 compile dual-geometry mid-M kernels (c4_t256),
+    # elide_self_rank=False on all skip_publish kernels (matching y.store / out.store elision on
+    # wo and MoE AR-push callers), and 152-SM NVLS two-shot (rows_per_cta=2, tpb=768).
+    for world_sz, expect_low_tpb, expect_ts_above, expect_elide in (
+        (8, None, 640, False),
+        (16, 96, 384, False),
+    ):
+        recorded.clear()
+        ws_w = _lamport.build_workspace(
+            hidden=6144,
+            eps=1e-5,
+            max_rows=64,
+            rank=0,
+            world=world_sz,
+            add_second_input=True,
+            skip_publish=True,
+        )
+        assert ws_w.fused_mid == "fused_mid"
+        assert ws_w.fused_quant_mid == "quant_mid"
+        assert ws_w.fused_add2_mid == "fused_add2_mid"
+        assert ws_w.fused_skip_publish_mid == "fused_skip_publish_mid"
+        assert ws_w.fused_quant_skip_publish_mid == "quant_skip_publish_mid"
+        assert ws_w.twoshot_above == expect_ts_above
+        assert tuple(ws_w.flags.shape) == (3, 2, 32)
+        assert recorded["twoshot"]["direct"] == 0
+        assert recorded["twoshot"]["max_ctas"] == 152
+        assert recorded["twoshot"]["consumer_ctas"] == 0
+        assert recorded["twoshot"]["rows_per_cta"] == 2
+        assert recorded["twoshot"]["threads_per_block"] == 768
+        assert recorded["twoshot"]["clear_mode"] == 2
+        assert recorded["twoshot"]["early_release_sum"] is True
+        assert recorded["fused"].get("fused_threads_per_block") == expect_low_tpb
+        assert recorded["quant"].get("threads_per_block") == expect_low_tpb
+        assert recorded["fused_mid"]["ctas_per_row"] == 4
+        assert recorded["fused_mid"]["fused_threads_per_block"] == 256
+        assert recorded["quant_mid"]["ctas_per_row"] == 4
+        assert recorded["quant_mid"]["threads_per_block"] == 256
+        assert recorded["fused_skip_publish"]["elide_self_rank"] is expect_elide
+        assert recorded["fused_skip_publish"]["pdl_release_policy"] == "entry"
+        if expect_elide:
+            assert ws_w.fused_skip_publish_moe == "fused_skip_publish_moe"
+            assert recorded["fused_skip_publish_moe"]["elide_self_rank"] is False
+            assert recorded["fused_skip_publish_moe"]["pdl_release_policy"] == "entry"
+        else:
+            assert ws_w.fused_skip_publish_moe == ws_w.fused_skip_publish
+        assert recorded["fused_skip_publish_mid"]["elide_self_rank"] is expect_elide
+        assert recorded["fused_skip_publish_mid"]["pdl_release_policy"] == "entry"
+        assert recorded["quant_skip_publish_mid"]["elide_self_rank"] is expect_elide
+        assert recorded["fused"]["pdl_release_policy"] == "entry"
+        assert recorded["fused_mid"]["pdl_release_policy"] == "entry"
+
+    # Other capabilities explicitly disable parallel_poll_peers on fused compiles.
+    cap[0] = (10, 0)
     recorded.clear()
     _lamport.build_workspace(
         hidden=8, eps=1e-5, max_rows=32768, rank=0, world=8, add_second_input=True
     )
-    assert "parallel_poll_peers" not in recorded["pure"]
-    assert "parallel_poll_peers" not in recorded["twoshot"]
     for key in ("fused", "fused_add2", "quant"):
         assert recorded[key]["parallel_poll_peers"] is False
 
@@ -628,3 +755,52 @@ def test_mistral_large4_accuracy_placement_skip_policy(
     else:
         create_session.assert_called_once_with(8)
         assert submitted == [peer_buffers.probe_worker_placement]
+
+
+def test_cute_dsl_allreduce_add_rmsnorm_rejects_read_self_from_peer_at_mid_rows(monkeypatch):
+    """`skip_publish=True, read_self_from_peer=True` must fail at `rows >= MID_ROWS_MIN`
+    instead of falling through to `elide_self_rank=True` `fused_skip_publish_mid`."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.comm import (
+        cute_dsl_allreduce_add_rmsnorm as ar_mod,
+    )
+
+    called: list[str] = []
+    ws = SimpleNamespace(
+        max_rows=64,
+        twoshot_above=384,
+        fused=lambda *a: called.append("fused"),
+        fused_mid=lambda *a: called.append("fused_mid"),
+        fused_twoshot=lambda *a: called.append("fused_twoshot"),
+        fused_skip_publish=lambda *a: called.append("fused_skip_publish"),
+        fused_skip_publish_moe=lambda *a: called.append("fused_skip_publish_moe"),
+        fused_skip_publish_mid=lambda *a: called.append("fused_skip_publish_mid"),
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(ar_mod, "tail", lambda _ws, fused=True: [])
+
+    op = ar_mod.cute_dsl_allreduce_add_rmsnorm
+    w = torch.empty(8, dtype=torch.bfloat16)
+
+    for bad_rows in (_lamport.MID_ROWS_MIN, _lamport.MID_ROWS_MIN + 4):
+        p = torch.empty((bad_rows, 8), dtype=torch.bfloat16)
+        r = torch.empty_like(p)
+        o = torch.empty_like(p)
+        with pytest.raises(AssertionError, match="read_self_from_peer"):
+            op.is_valid(p, r, w, o, ws, skip_publish=True, read_self_from_peer=True)
+        with pytest.raises(ValueError, match="read_self_from_peer"):
+            op(p, r, w, o, ws, skip_publish=True, read_self_from_peer=True)
+    assert called == []
+
+    # Below MID_ROWS_MIN, read_self_from_peer routes to fused_skip_publish_moe.
+    low_rows = _lamport.MID_ROWS_MIN - 1
+    p_low = torch.empty((low_rows, 8), dtype=torch.bfloat16)
+    op.is_valid(p_low, p_low, w, p_low, ws, skip_publish=True, read_self_from_peer=True)
+    op(p_low, p_low, w, p_low, ws, skip_publish=True, read_self_from_peer=True)
+    assert called == ["fused_skip_publish_moe"]
+
+    # At MID_ROWS_MIN without read_self_from_peer, skip_publish routes to fused_skip_publish_mid.
+    called.clear()
+    p_mid = torch.empty((_lamport.MID_ROWS_MIN, 8), dtype=torch.bfloat16)
+    op.is_valid(p_mid, p_mid, w, p_mid, ws, skip_publish=True, read_self_from_peer=False)
+    op(p_mid, p_mid, w, p_mid, ws, skip_publish=True, read_self_from_peer=False)
+    assert called == ["fused_skip_publish_mid"]

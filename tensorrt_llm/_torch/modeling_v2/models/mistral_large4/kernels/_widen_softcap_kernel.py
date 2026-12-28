@@ -15,6 +15,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
+from triton.language.extra.cuda import gdc_wait
 
 
 @triton.jit
@@ -27,7 +28,15 @@ def _mul_rn(a, b):
 
 @triton.jit
 def softcap_gather_kernel(
-    buf_ptr, rows_cap, shard, out_ptr, out_s_row, inv_cap, cap, BLOCK_V: tl.constexpr
+    buf_ptr,
+    rows_cap,
+    shard,
+    out_ptr,
+    out_s_row,
+    inv_cap,
+    cap,
+    BLOCK_V: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     """`out[r, p * shard + v] = cap * tanh(float(buf[p, r, v]) * inv_cap)`, grid `(rows, blocks,
     cdiv(shard, BLOCK_V))`. `x * inv_cap` is the torch division by a Python float; tanh is
@@ -38,6 +47,8 @@ def softcap_gather_kernel(
     chunk = tl.program_id(2)
     v = chunk * BLOCK_V + tl.arange(0, BLOCK_V)
     mask = v < shard
+    if USE_PDL:
+        gdc_wait()
     x = tl.load(buf_ptr + (peer * rows_cap + r) * shard + v, mask=mask, other=0.0)
     y = _mul_rn(x.to(tl.float32), inv_cap)
     t = tl.where(tl.abs(y) < 1.1754943508222875e-38, y, libdevice.tanh(y))

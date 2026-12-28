@@ -522,12 +522,16 @@ cute_dsl_radix_topk_decode = CuteDslRadixTopkDecode()
 CLUSTER_SIZES = (2, 4, 8, 16, 32)
 #: Portable CUDA cluster limit; larger sizes require non-portable opt-in and device verification.
 _PORTABLE_MAX_CLUSTER = 8
-#: Default verification cluster ladder ordered from portable baseline to SM107 wide CGA.
-DEFAULT_VERIFY_CLUSTERS = (8, 16, 32)
+#: Default verification cluster ladder ordered from portable C=4/8 baseline to SM107 wide CGA.
+DEFAULT_VERIFY_CLUSTERS = (4, 8, 16, 32)
 #: Minimum scorer width (columns) per cluster size so each CTA scans enough vectors to amortize
-#: DSMEM histogram reduction: C=8 through 64K, C=16 above 64K, and C=32 from 256K upward when
+#: DSMEM histogram reduction: C=4/8 through 64K, C=16 above 64K, and C=32 from 256K upward when
 #: supported by the device.
-_CLUSTER_MIN_WIDTH = {8: 20480, 16: 65537, 32: 262144}
+_CLUSTER_MIN_WIDTH = {4: 20480, 8: 20480, 16: 65537, 32: 262144}
+#: Wide 32-CTA clusters are reserved for high-SM devices (>=192 SMs, e.g. SM107's 212 SMs);
+#: on 152-SM SM103 GPUs capping at C=16 avoids 32-CTA DSMEM and wave overhead.
+_WIDE_CLUSTER_MIN_SMS = 192
+_COMPACT_SM_MAX_CLUSTER = 16
 
 
 def select_cluster_size(
@@ -547,9 +551,14 @@ def select_cluster_size(
         raise ValueError("available_clusters must contain at least one valid cluster size")
     if rows <= 0:
         return candidates[0]
+    max_cluster = _COMPACT_SM_MAX_CLUSTER if sm_count < _WIDE_CLUSTER_MIN_SMS else max(candidates)
     best = candidates[0]
     for cluster in candidates:
-        if rows * cluster <= sm_count and width >= _CLUSTER_MIN_WIDTH.get(cluster, 0):
+        if (
+            cluster <= max_cluster
+            and rows * cluster <= sm_count
+            and width >= _CLUSTER_MIN_WIDTH.get(cluster, 0)
+        ):
             best = cluster
     return best
 
@@ -586,8 +595,12 @@ def _cluster_call_runs(
     if logits.ndim != 2 or logits.dtype != torch.float32 or not logits.is_cuda:
         raise ValueError("logits must be a two-dimensional CUDA float32 tensor")
     rows, width = logits.shape
-    if not 4096 <= width <= 1048584 or rows > 64:
-        raise ValueError("cluster radix requires width 4096..1048584 and at most 64 rows")
+    max_rows = _cluster_kernel.MAX_REQUESTS * next_n
+    if not 4096 <= width <= 1048584 or rows > max_rows:
+        raise ValueError(
+            f"cluster radix requires width 4096..1048584 and at most "
+            f"{_cluster_kernel.MAX_REQUESTS} requests ({max_rows} rows)"
+        )
     if logits.stride(1) != 1 or logits.stride(0) < width:
         raise ValueError("logits must have unit column stride and non-overlapping rows")
     if seq_lens.shape != (rows // next_n,) or rows % next_n:
@@ -878,7 +891,7 @@ class ClusterRadixTopkDecode(OpWrapper):
     `{cluster_size: handle}` mapping from `build_cluster_variants`.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(

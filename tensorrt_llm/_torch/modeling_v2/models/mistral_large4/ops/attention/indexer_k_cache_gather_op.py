@@ -8,6 +8,10 @@ import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._indexer_k_cache_gather_kernel import (  # noqa: E501
+    can_use_triton_kcache_gather,
+    triton_indexer_k_cache_gather,
+)
 
 #: Mistral Large 4's indexer cache: 128 fp8 bytes plus one fp32 scale per token, 32
 #: tokens per page. A page stores all 32 tokens' data first, then their scales. In its cells
@@ -271,6 +275,22 @@ class IndexerKCacheGatherOp(OpWrapper):
         num_tokens: int,
         head_dim: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if can_use_triton_kcache_gather(
+            k_cache,
+            slot_mapping_fp8,
+            slot_mapping_scale,
+            k_token_start,
+            num_tokens,
+            head_dim,
+        ):
+            return triton_indexer_k_cache_gather(
+                k_cache,
+                slot_mapping_fp8,
+                slot_mapping_scale,
+                k_token_start,
+                num_tokens,
+                head_dim,
+            )
         return torch.ops.trtllm.indexer_k_cache_gather_op(
             k_cache,
             slot_mapping_fp8,

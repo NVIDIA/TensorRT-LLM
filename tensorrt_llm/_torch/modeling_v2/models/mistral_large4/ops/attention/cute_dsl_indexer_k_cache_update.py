@@ -399,7 +399,9 @@ class CuteDslIndexerKCacheUpdate(OpWrapper):
         normed = normed.float().to(torch.bfloat16).double()
 
         pe, nope = normed[:, :_ROPE_DIM], normed[:, _ROPE_DIM:]
-        table = rotary_cos_sin[position_ids[:n].long()].double()  # [n, 2, 32]
+        table = rotary_cos_sin[
+            position_ids[:n].long().clamp(0, rotary_cos_sin.shape[0] - 1)
+        ].double()  # [n, 2, 32]
         cos, sin = table[:, 0], table[:, 1]
         if is_neox:
             partner = torch.cat([pe[:, _HALF:], pe[:, :_HALF]], dim=-1)
@@ -479,7 +481,9 @@ class CuteDslIndexerKCacheUpdate(OpWrapper):
         if n == 0:
             return
         pos = position_ids[:n]
-        assert int(pos.min()) >= 0 and int(pos.max()) < rotary_cos_sin.shape[0], (
+        assert int(pos.min()) >= 0 and (
+            rotary_cos_sin.shape[0] == 1 or int(pos.max()) < rotary_cos_sin.shape[0]
+        ), (
             f"a position is outside the {rotary_cos_sin.shape[0]}-row rope table; "
             "the kernel reads past it"
         )

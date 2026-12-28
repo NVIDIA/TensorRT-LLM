@@ -600,4 +600,18 @@ class MistralLarge4TpWeights(MistralLarge4Weights):
         )
 
 
+def prepare_decode_v_b(
+    wkv_b: torch.Tensor, heads: int, nope: int, v_dim: int, kv_lora: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return ``(v_b, v_b_t)`` for one layer's regrouped ``wkv_b`` parameter.
+
+    ``v_b`` is pre-prepared once at load as contiguous, 16-byte aligned bf16
+    ``[heads, v_dim, kv_lora]`` for ``cute_dsl_ds_mla_sparse_decode_vup`` so the decode
+    hot path launches zero layout copies. ``v_b_t`` is its ``[heads, kv_lora, v_dim]`` view.
+    """
+    hn = heads * nope
+    v_b = wkv_b[hn:].reshape(heads, v_dim, kv_lora).contiguous()
+    return v_b, torch.transpose(v_b, 1, 2)
+
+
 MODEL_WEIGHTS = MistralLarge4TpWeights()

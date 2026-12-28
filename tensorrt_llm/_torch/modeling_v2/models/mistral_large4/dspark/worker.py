@@ -52,6 +52,7 @@ from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
 from ..ops.dspark.ctx_ops import (
     compute_gen_ctx_positions,
     prepare_next_new_tokens,
+    rebase_ctx_block_tables,
     scatter_context_latents,
 )
 from .vp_markov import SoftcapVocabParallelHead
@@ -113,6 +114,7 @@ class MistralLarge4DSparkWorker(DSparkWorker):
             and self._vocab_parallel.head.lm_head is lm_head
             and self._vocab_parallel.head.softcap == resolved_softcap
         ):
+            self._vocab_parallel.head.maybe_upgrade_symm_exchange()
             return
         self._vocab_parallel = VocabParallelSelection(
             head=SoftcapVocabParallelHead(lm_head, softcap=resolved_softcap, gather_fn=gather_fn),
@@ -129,6 +131,10 @@ class MistralLarge4DSparkWorker(DSparkWorker):
             self._vocab_parallel.head, SoftcapVocabParallelHead
         ):
             self._markov_tp_exchange = self._vocab_parallel.head.exchange
+            hook = getattr(draft_model, "launch_markov_h_proj", None)
+            self._vocab_parallel.head.bind_draft_h_proj(
+                hook if getattr(draft_model, "has_markov_head", False) and callable(hook) else None
+            )
             return
         mapping = self.mapping
         if (
@@ -304,7 +310,7 @@ class MistralLarge4DSparkWorker(DSparkWorker):
         # Compute pre-step context RoPE positions on main BEFORE forking so aux
         # never races with prepare_1st_drafter_inputs updating _ctx_len in place.
         slots = self._batch_to_slot_buffer.tensor[:num_gens]
-        positions = compute_gen_ctx_positions(slots, self._ctx_len, width)
+        positions = compute_gen_ctx_positions(slots, self._ctx_len, width, max_ctx=self._max_ctx)
         fork_ev.record(main)
         aux.wait_event(fork_ev)
         try:
@@ -312,23 +318,25 @@ class MistralLarge4DSparkWorker(DSparkWorker):
                 gen_start = attn_metadata.num_ctx_tokens
                 gen_hs = captured_hs[gen_start : gen_start + num_gens * width]
                 projected = draft_model.project_target_hidden(gen_hs.reshape(-1, gen_hs.shape[-1]))
-                k_new, v_new = draft_model.precompute_context_kv(
-                    projected.to(cache_dtype), positions
-                )
+                projected_cast = projected.to(cache_dtype)
+                k_new, v_new = draft_model.precompute_context_kv(projected_cast, positions)
                 join_ev.record(aux)
             if not torch.cuda.is_current_stream_capturing():
+                captured_hs.record_stream(aux)
+                gen_hs.record_stream(aux)
                 positions.record_stream(aux)
+                projected_cast.record_stream(aux)
                 for tensor in (k_new, v_new):
                     if tensor is not None:
                         tensor.record_stream(main)
-            # Keep `draft_model`, `positions`, and `projected` alive until after
-            # `main.wait_event(join_ev)` so CUDA-graph pool reuse on `main` cannot clobber
-            # `aux` operands while in flight.
+            # Keep `draft_model`, `captured_hs`, `gen_hs`, `positions`, and `projected` alive
+            # until after `main.wait_event(join_ev)` so CUDA-graph pool reuse on `main` cannot
+            # clobber `aux` operands while in flight.
             return {
                 "ev": join_ev,
                 "k": k_new,
                 "v": v_new,
-                "keep": (draft_model, positions, projected),
+                "keep": (draft_model, captured_hs, gen_hs, positions, projected, projected_cast),
             }
         except Exception:
             join_ev.record(aux)
@@ -374,6 +382,20 @@ class MistralLarge4DSparkWorker(DSparkWorker):
         self._step_draft_holder = [draft_model] if draft_model is not None else None
         self._step_total_target_tokens = input_ids.shape[0]
         self._pending_ctx_projection = None
+        use_raw_greedy = (
+            draft_model is not None
+            and not spec_metadata.wants_advanced_draft_sampling
+            and getattr(draft_model, "has_markov_head", False)
+            and not getattr(draft_model, "markov_output_is_sharded", False)
+            and getattr(draft_model, "_supports_raw_greedy_markov", False)
+            and getattr(draft_model, "lilicorr", None) is None
+            and not getattr(draft_model, "has_candidate_selector", False)
+            and self._vocab_parallel is None
+            and self.guided_decoder is None
+            and (self._accept_stats is None or self._accept_stats.confidence_provider is None)
+        )
+        if use_raw_greedy:
+            draft_model._raw_base_logits_for_greedy = True
         try:
             outputs = super()._forward_impl(
                 input_ids,
@@ -386,12 +408,15 @@ class MistralLarge4DSparkWorker(DSparkWorker):
                 resource_manager=resource_manager,
             )
         finally:
+            if use_raw_greedy:
+                draft_model._raw_base_logits_for_greedy = False
             self._drain_pending_ctx_projection()
             self._step_draft_holder = None
             self._step_total_target_tokens = 0
             vp = self._vocab_parallel
             if vp is not None and isinstance(vp.head, SoftcapVocabParallelHead):
                 vp.head.consume_last_local_hidden()
+                vp.head.drain_pending_h_proj()
         # SpecWorkerBase.forward publishes target logprobs from `logits.local` after
         # `_forward_impl` returns. When `SoftcapVocabParallelHead` applies soft-capping
         # inside token selection, replace `.local` (and the returned shard tensor) with a
@@ -539,9 +564,22 @@ class MistralLarge4DSparkWorker(DSparkWorker):
             gen_rows = torch.arange(
                 num_contexts, num_contexts + num_gens, dtype=torch.long, device=prep.bonus.device
             )
-        self._ctx_block_tables_read[gen_rows] = dflash_rebased_ctx_rows(
-            self._ctx_block_tables[gen_rows], prep.rebase_pages
-        )
+        if (
+            self._ctx_block_tables.is_cuda
+            and self._ctx_block_tables_read.is_cuda
+            and self._ctx_block_tables.stride(1) == 1
+            and self._ctx_block_tables_read.stride(1) == 1
+        ):
+            rebase_ctx_block_tables(
+                self._ctx_block_tables,
+                self._ctx_block_tables_read,
+                num_contexts,
+                prep.rebase_pages,
+            )
+        else:
+            self._ctx_block_tables_read[gen_rows] = dflash_rebased_ctx_rows(
+                self._ctx_block_tables[gen_rows], prep.rebase_pages
+            )
         return {
             "lilicorr_anchor": None,
             "noise_embedding": noise_embedding,

@@ -33,7 +33,11 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_ds
     GLOBAL_SPLITS,
     SPLITS,
     CompiledDsMlaSparseDecode,
+    _coop_direct_vup_key,
+    _coop_direct_vup_modes,
+    _pick_low_row_direct_splits,
     build,
+    pick_vup_blocks,
     splits_for,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_ds_mla_sparse_decode import (  # noqa: E501
@@ -653,6 +657,53 @@ def test_global_split_row_gate(num_sms, global_fns, global_rows) -> None:
     for rows in range(33):
         expected = GLOBAL_SPLITS[0] if rows in global_rows else kernel.pick_splits(rows, num_sms)
         assert splits_for(rows, compiled) == expected
+    if num_sms == 212 and global_fns is not None:
+        gb300 = CompiledDsMlaSparseDecode(
+            device_index=0,
+            num_heads=16,
+            num_sms=152,
+            fns={},
+            global_direct_fns={ns: (None, None) for ns in GLOBAL_SPLITS},
+        )
+        assert _pick_low_row_direct_splits(1, gb300, allow_ns8=True) == 32
+        assert _pick_low_row_direct_splits(4, gb300, allow_ns8=True) == 32
+        assert _pick_low_row_direct_splits(5, gb300, allow_ns8=True) == 16
+        assert _pick_low_row_direct_splits(8, gb300, allow_ns8=True) == 16
+        assert _pick_low_row_direct_splits(12, gb300, allow_ns8=True) == 8
+        assert _pick_low_row_direct_splits(19, gb300, allow_ns8=True) == 8
+        assert _pick_low_row_direct_splits(20, gb300, allow_ns8=True) == 4
+        assert _pick_low_row_direct_splits(38, gb300, allow_ns8=True) == 4
+        assert _pick_low_row_direct_splits(39, gb300, allow_ns8=True) is None
+        assert kernel.pick_splits(15, 152) == 8
+        assert kernel.pick_splits(16, 152) == 4
+        assert kernel.pick_splits(38, 152) == 4
+        assert kernel.pick_splits(40, 152) == 2
+        assert pick_vup_blocks(1, 16, 152) == 8
+        assert pick_vup_blocks(2, 16, 152) == 8
+        assert pick_vup_blocks(4, 16, 152) == 4
+        assert pick_vup_blocks(8, 16, 152) == 2
+        assert pick_vup_blocks(12, 16, 152) == 2
+        assert pick_vup_blocks(4, 8, 152) == 8
+        assert pick_vup_blocks(8, 8, 152) == 4
+        assert pick_vup_blocks(16, 8, 152) == 2
+        assert _coop_direct_vup_modes(4) == ((32, False),)
+        assert _coop_direct_vup_modes(8) == ((32, True), (32, False))
+        assert _coop_direct_vup_modes(16) == ((32, True),)
+        assert _coop_direct_vup_key(4, 4, 32) == (32, False)
+        assert _coop_direct_vup_key(4, 8, 16) is None
+        assert _coop_direct_vup_key(4, 16, 8) is None
+        assert _coop_direct_vup_key(4, 20, 4) is None
+        assert _coop_direct_vup_key(8, 1, 32) == (32, True)
+        assert _coop_direct_vup_key(8, 4, 32) == (32, False)
+        assert _coop_direct_vup_key(8, 8, 16) is None
+        assert _coop_direct_vup_key(8, 12, 8) is None
+        assert _coop_direct_vup_key(8, 15, 8) is None
+        assert _coop_direct_vup_key(8, 16, 8) is None
+        assert _coop_direct_vup_key(8, 19, 8) is None
+        assert _coop_direct_vup_key(8, 20, 4) is None
+        assert _coop_direct_vup_key(16, 4, 32) == (32, True)
+        assert _coop_direct_vup_key(16, 8, 16) is None
+        assert _coop_direct_vup_key(16, 16, 8) is None
 
 
 @pytest.mark.parametrize("heads", [8, 16])
@@ -691,8 +742,8 @@ def test_low_row_wrapper_padded_query_and_graph(heads: int, rows: int) -> None:
 
 @pytest.mark.parametrize("cell", vup_op.CELLS, ids=[c.why[:52] for c in vup_op.CELLS])
 def test_vup_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by name
-    if torch.cuda.get_device_capability() != (10, 7):
-        pytest.skip("cute_dsl_ds_mla_sparse_decode_vup requires SM107")
+    if torch.cuda.get_device_capability() not in ((10, 3), (10, 7)):
+        pytest.skip("cute_dsl_ds_mla_sparse_decode_vup requires SM103 or SM107")
     spec = cell.spec
     seed = zlib.crc32(cell.why.encode())
     rows, heads, page, owners = spec["rows"], spec["heads"], spec["page_size"], spec["owners"]
@@ -739,3 +790,164 @@ def test_vup_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixtur
         got = vup_op(q, kv, idx, v_b, SCALE, out, compiled=compiled, **kw)
         assert got is out
     _gate(out, vup_op.reference(q, kv, idx, v_b, SCALE, out, **kw))
+
+    if spec.get("captured"):
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            vup_op(q, kv, idx, v_b, SCALE, out, compiled=compiled, **kw)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            vup_op(q, kv, idx, v_b, SCALE, out, compiled=compiled, **kw)
+        q.copy_(torch.randn(q.shape, generator=g, device="cuda").to(torch.bfloat16))
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        _gate(out, vup_op.reference(q, kv, idx, v_b, SCALE, out, **kw))
+
+
+def _bf16_ulp_diff(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    ai = a.view(torch.int16).to(torch.int32)
+    bi = b.view(torch.int16).to(torch.int32)
+    ao = torch.where(ai < 0, 0x8000 - (ai & 0xFFFF), ai)
+    bo = torch.where(bi < 0, 0x8000 - (bi & 0xFFFF), bi)
+    return (ao - bo).abs()
+
+
+@pytest.mark.parametrize(
+    "heads,rows",
+    [
+        (4, 4),
+        (4, 8),
+        (4, 16),
+        (8, 1),
+        (8, 4),
+        (8, 8),
+        (8, 12),
+        (8, 16),
+        (16, 4),
+        (16, 8),
+    ],
+)
+def test_coop_direct_vup_shared_disjoint_empty_and_graph(heads: int, rows: int) -> None:
+    """Single-launch cooperative V-up matches 2-launch and FP32 ref across shared/disjoint/empty
+    indices and multi-layer CUDA graph replays."""
+    if torch.cuda.get_device_capability() not in ((10, 3), (10, 7)):
+        pytest.skip("cute_dsl_ds_mla_sparse_decode_vup requires SM103 or SM107")
+    compiled = _compiled(heads)
+    g = torch.Generator(device="cuda").manual_seed(rows * 97 + heads * 13)
+    page, owners, blocks, layer_id = 32, 63, 72, 1
+    kv_len = blocks * page
+    pool = torch.full((blocks, owners, page, 656), 0xFF, dtype=torch.uint8, device="cuda")
+    pool[:, layer_id] = _draw_rows(blocks * page, g, nope=False).view(blocks, page, 656)
+    kv = pool.view(blocks * owners, page, 1, 656)
+    block_table = (
+        torch.arange(blocks, device="cuda", dtype=torch.int32)
+        .unsqueeze(0)
+        .expand(rows, -1)
+        .contiguous()
+    )
+    req_id = torch.arange(rows, dtype=torch.int32, device="cuda")
+    v_b = (
+        (torch.randn(heads, 128, 512, generator=g, device="cuda") * 0.05)
+        .to(torch.bfloat16)
+        .contiguous()
+    )
+    q = torch.randn(rows, heads, 576, generator=g, device="cuda").to(torch.bfloat16)
+    out = torch.full((rows, heads, 128), float("nan"), dtype=torch.bfloat16, device="cuda")
+    kw = dict(
+        req_id=req_id,
+        block_table=block_table,
+        block_size=page,
+        stride_factor=owners * page,
+        layer_id=layer_id,
+    )
+
+    def _run_2launch(q_in, idx_in):
+        ns = _pick_low_row_direct_splits(rows, compiled, allow_ns8=True)
+        vb = pick_vup_blocks(rows, heads, compiled.num_sms)
+        ws = torch.empty((rows, ns, heads, 516), dtype=torch.float32, device="cuda")
+        ref_out = torch.empty((rows, heads, 128), dtype=torch.bfloat16, device="cuda")
+        kernel.launch_global_direct_vup(
+            compiled.global_direct_fns[ns][0],
+            compiled.combine_vup_fns[(ns, vb)],
+            q_in,
+            kv,
+            idx_in,
+            v_b.view(heads * 128, 512),
+            ref_out,
+            SCALE,
+            ws,
+            **kw,
+        )
+        return ref_out
+
+    # 1. Shared 90%-overlap next_n=4 verify indices
+    idx_shared = torch.empty((rows, 2048), dtype=torch.int32, device="cuda")
+    for r in range(rows):
+        if r % 4 == 0:
+            base = torch.randperm(kv_len, generator=g, device="cuda")[:2048].to(torch.int32)
+            idx_shared[r] = base
+        else:
+            row_idx = base.clone()
+            rep = torch.randperm(2048, generator=g, device="cuda")[:204]
+            row_idx[rep] = torch.randint(0, kv_len, (204,), generator=g, device="cuda").to(
+                torch.int32
+            )
+            idx_shared[r] = row_idx
+
+    # 2. 0%-disjoint indices across rows
+    idx_disjoint = torch.stack(
+        [
+            torch.randperm(kv_len, generator=g, device="cuda")[:2048].to(torch.int32)
+            for _ in range(rows)
+        ]
+    )
+
+    # 3. Empty row + single-token last-split edge (all other splits empty)
+    idx_edge = idx_disjoint.clone()
+    idx_edge[0].fill_(-1)
+    if rows >= 2:
+        idx_edge[1].fill_(-1)
+        idx_edge[1, 2047] = 17
+
+    for tag, idx in (("shared", idx_shared), ("disjoint", idx_disjoint), ("edge", idx_edge)):
+        out.fill_(float("nan"))
+        vup_op(q, kv, idx, v_b, SCALE, out, compiled=compiled, **kw)
+        torch.cuda.synchronize()
+        assert bool(torch.isfinite(out).all()), f"non-finite output on {tag}"
+        if tag == "edge":
+            assert bool((out[0] == 0).all()), "all-empty row must produce exact zeros"
+        ref_fp32 = vup_op.reference(q, kv, idx, v_b, SCALE, out, **kw)
+        _gate(out, ref_fp32)
+        ref_2l = _run_2launch(q, idx)
+        torch.cuda.synchronize()
+        diff = (out.float() - ref_2l.float()).abs()
+        rel_l2 = float(diff.norm() / ref_2l.float().norm().clamp_min(1e-30))
+        max_ulp = int(_bf16_ulp_diff(out, ref_2l).max())
+        denom = out.float().norm() * ref_2l.float().norm()
+        cos = 1.0 if float(denom) == 0.0 else float((out.float() * ref_2l.float()).sum() / denom)
+        assert max_ulp <= 2 and rel_l2 < 1e-3 and cos >= 0.99999, (tag, max_ulp, rel_l2, cos)
+
+    # 4. Multi-layer CUDA graph capture + mutated replays (verifies monotonic per-row barrier)
+    idx_cg = idx_shared.clone()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        vup_op(q, kv, idx_cg, v_b, SCALE, out, compiled=compiled, **kw)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        for _ in range(4):
+            vup_op(q, kv, idx_cg, v_b, SCALE, out, compiled=compiled, **kw)
+    for _ in range(6):
+        q.copy_(torch.randn(q.shape, generator=g, device="cuda").to(torch.bfloat16))
+        idx_cg.copy_(idx_cg.roll(64, dims=-1))
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        assert bool(torch.isfinite(out).all())
+        eager = vup_op(q, kv, idx_cg, v_b, SCALE, torch.empty_like(out), compiled=compiled, **kw)
+        torch.cuda.synchronize()
+        assert torch.equal(out.view(torch.int16), eager.view(torch.int16))

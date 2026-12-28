@@ -19,8 +19,8 @@ __extra_import_path__ = ["../../../.."]
 from _validating import certifying, validating  # noqa: E402,F401
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
-    reason="requires a VR200/SM107 device",
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 3), (10, 7)),
+    reason="requires a GB300/SM103 or VR200/SM107 device",
 )
 
 _ULPS = 8
@@ -119,3 +119,37 @@ def test_empty_calls_and_guard(compiled) -> None:
             op(q.bfloat16(), kv, weight, start, end, compiled=compiled)
         with pytest.raises(ValueError, match=r"\[rows, 32, 128\]"):
             op(q[:, :16].contiguous(), kv, weight, start, end, compiled=compiled)
+
+
+def test_consecutive_single_block_items_async(compiled) -> None:
+    """Consecutive 1-key-block items per CTA keep q_pipeline parity aligned across async launches."""
+    sm_count = compiled.sm_count
+    counts = [3, 1, 1, 1, 1, 1, 5, 5]
+    num_q_blocks = sm_count * len(counts)
+    rows = num_q_blocks * 4
+    keys = 128 * 8
+    generator = torch.Generator(device="cuda").manual_seed(103)
+    q = torch.randn(rows, 32, 128, device="cuda", generator=generator).to(torch.float8_e4m3fn)
+    k = torch.randn(keys, 128, device="cuda", generator=generator).to(torch.float8_e4m3fn)
+    scale = torch.rand(keys, device="cuda", generator=generator) + 0.01
+    weight = torch.randn(rows, 32, device="cuda", generator=generator)
+    start = torch.zeros(rows, device="cuda", dtype=torch.int32)
+    end = torch.empty(rows, device="cuda", dtype=torch.int32)
+    for idx, count in enumerate(counts):
+        lo_qb = idx * sm_count
+        hi_qb = (idx + 1) * sm_count
+        end[lo_qb * 4 : hi_qb * 4] = count * 128
+    reference = op.reference(q, (k, scale), weight, start, end)
+    live = torch.isfinite(reference)
+    magnitude = _magnitude(q, (k, scale), weight)[live].double()
+    ref_norm = reference[live].double().square().sum().sqrt().clamp_min(1e-30)
+    last = None
+    for _ in range(1000):
+        last = op(q, (k, scale), weight, start, end, compiled=compiled)
+    torch.cuda.synchronize()
+    assert last is not None
+    torch.testing.assert_close(torch.isneginf(last), torch.isneginf(reference))
+    assert bool(torch.isfinite(last[live]).all())
+    error = (last[live].double() - reference[live].double()).abs()
+    assert float((error / magnitude.clamp_min(1e-30)).max()) <= _ULPS * 2**-23
+    assert float(error.square().sum().sqrt() / ref_norm) <= _ULPS * 2**-23

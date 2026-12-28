@@ -537,3 +537,14 @@ def test_is_valid_refuses_a_strided_pool() -> None:
     args[6] = b["pool"][:, :2]
     with pytest.raises(ValueError, match="contiguous"):
         op.is_valid(*args)
+
+
+def test_negative_block_skips_pool_write() -> None:
+    spec = dict(phase="decode", tokens=4, heads=16, rope=True, blocks=16, owners=4,
+                tokens_per_block=32, row=1)  # fmt: skip
+    b = _build(spec, seed=11)
+    b["block_table"].fill_(-1)
+    pool_before = b["pool"].clone()
+    op(*_args(b))
+    torch.cuda.synchronize()
+    assert torch.equal(b["pool"], pool_before)

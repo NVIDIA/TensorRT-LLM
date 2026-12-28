@@ -44,10 +44,16 @@ targets' shards.
 
 from __future__ import annotations
 
+import contextlib
+import threading
+from typing import Iterator, Optional
+
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
+from tensorrt_llm._torch.autotuner import AutoTuner
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
+from tensorrt_llm.deep_gemm import fp8_gemm_nt as _deep_gemm_fp8_gemm_nt
 
 #: Every FP8 block-scale projection of the Mistral Large 4 targets, as the weight's [N, K]: per rank
 #: at tep4 (FP8 and NVFP4 alike), then the NVFP4 target's attention projections at dep4, where
@@ -96,6 +102,151 @@ LARGE_WINDOWED = ((49152, 6144), (6144, 24576))
 
 _AT_CALL_SITE = dict(output_dtype=torch.bfloat16, disable_ue8m0_cast=True)
 _LARGE_WHY = "; large: past the 10 s cell budget at this N x K"
+
+_DECODE_JIT_SCOPE = threading.local()
+_WARMED_DECODE_SHAPES: set[tuple[int, int, int, int, torch.dtype, bool]] = set()
+_WARMED_DECODE_SHAPES_LOCK = threading.Lock()
+
+
+def _decode_jit_warmup_buckets(limit: int) -> tuple[int, ...]:
+    """Return decode-bounded DeepGEMM M buckets up to ``limit`` (inclusive).
+
+    DeepGEMM's SM100/SM103 layout heuristic depends on M only through 16-row tile
+    windows ``[16j + 1, 16j + 16]``. Stepping by 8 up to ``limit`` (plus
+    ``limit`` when not divisible by 8, or ``1`` when ``limit < 8``) warms every
+    decode CUDA-graph bucket and every DeepGEMM layout window without pulling
+    decode-only GEN workers up to ``deep_gemm_jit_warmup_buckets``'s 4096 floor.
+    """
+    if limit <= 0:
+        return ()
+    buckets = list(range(8, limit + 1, 8))
+    if not buckets:
+        buckets.append(1)
+    if buckets[-1] != limit:
+        buckets.append(limit)
+    return tuple(buckets)
+
+
+def _active_decode_jit_max_m() -> int:
+    return int(getattr(_DECODE_JIT_SCOPE, "max_m", 0) or 0)
+
+
+@contextlib.contextmanager
+def decode_jit_warmup_scope(max_m: int) -> Iterator[None]:
+    """Scope DeepGEMM JIT warmup inside ``DecodeTarget`` tuning to ``M <= max_m``.
+
+    Nested positive scopes take the larger ``max_m`` so an inner scope never
+    silently shrinks an outer decode bound; ``max_m <= 0`` disables the scope
+    within the block. The prior value is restored unconditionally on exit.
+    """
+    prev = _active_decode_jit_max_m()
+    bound = max(int(max_m), 0)
+    _DECODE_JIT_SCOPE.max_m = max(prev, bound) if prev > 0 and bound > 0 else bound
+    try:
+        yield
+    finally:
+        _DECODE_JIT_SCOPE.max_m = prev
+
+
+def _normalize_activation_scale(activation_scale: torch.Tensor) -> torch.Tensor:
+    scale_m_aligned = (activation_scale.size(0) + 3) // 4 * 4
+    if activation_scale.stride() == (1, scale_m_aligned):
+        return activation_scale
+    normalized_scale = torch.empty_strided(
+        activation_scale.shape,
+        (1, scale_m_aligned),
+        dtype=activation_scale.dtype,
+        device=activation_scale.device,
+    )
+    normalized_scale.copy_(activation_scale)
+    return normalized_scale
+
+
+def _warmup_decode_buckets(
+    activation: torch.Tensor,
+    activation_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    output_dtype: torch.dtype,
+    disable_ue8m0_cast: bool,
+    scope_max_m: int,
+) -> None:
+    """Sequentially JIT-warm decode-bounded DeepGEMM M buckets on the current stream.
+
+    Reuses one ``[limit, N]`` output buffer and at most one ``[limit, K]``
+    activation / MN-major scale scratch buffer (only when ``limit > activation.size(0)``)
+    so peak HBM overhead stays bounded by a single decode-sized buffer instead of
+    32-thread ``M=4096`` parallel allocations.
+    """
+    if not activation.is_cuda or torch.cuda.is_current_stream_capturing():
+        return
+    if (
+        activation.dim() != 2
+        or activation_scale.dim() != 2
+        or weight.dim() != 2
+        or activation_scale.size(0) != activation.size(0)
+    ):
+        return
+    m_in, k = activation.shape
+    n = weight.shape[0]
+    limit = max(int(scope_max_m), m_in)
+    if limit <= 0 or n <= 0 or k <= 0:
+        return
+    dev_idx = activation.device.index if activation.device.index is not None else -1
+    shape_key = (dev_idx, limit, n, k, output_dtype, disable_ue8m0_cast)
+    with _WARMED_DECODE_SHAPES_LOCK:
+        if shape_key in _WARMED_DECODE_SHAPES:
+            return
+
+    buckets = _decode_jit_warmup_buckets(limit)
+    out_buf = torch.empty((limit, n), dtype=output_dtype, device=activation.device)
+    scale_cols = activation_scale.size(1)
+    if limit > m_in:
+        act_buf = torch.empty((limit, k), dtype=activation.dtype, device=activation.device)
+        if m_in > 0:
+            act_buf[:m_in].copy_(activation)
+            act_buf[m_in:].zero_()
+        else:
+            act_buf.zero_()
+        scale_src = torch.empty(
+            (limit, scale_cols), dtype=activation_scale.dtype, device=activation_scale.device
+        )
+        if m_in > 0:
+            scale_src[:m_in].copy_(activation_scale)
+            scale_src[m_in:].fill_(0x7F7F7F7F if activation_scale.dtype == torch.int32 else 1.0)
+        else:
+            scale_src.fill_(0x7F7F7F7F if activation_scale.dtype == torch.int32 else 1.0)
+    else:
+        act_buf = activation
+        scale_src = activation_scale
+
+    # Reuse one MN-major scale backing buffer large enough for every bucket's
+    # (1, align(m, 4)) view: bucket m needs at most (cols - 1) * align(m, 4) + m
+    # elements <= cols * align(limit, 4).
+    scale_limit_aligned = (limit + 3) // 4 * 4
+    scale_storage = torch.empty(
+        (scale_limit_aligned * scale_cols,),
+        dtype=activation_scale.dtype,
+        device=activation_scale.device,
+    )
+
+    for m in buckets:
+        m_aligned = (m + 3) // 4 * 4
+        scale_view = scale_storage.as_strided((m, scale_cols), (1, m_aligned))
+        scale_view.copy_(scale_src[:m])
+        _deep_gemm_fp8_gemm_nt(
+            (act_buf[:m], scale_view),
+            (weight, weight_scale),
+            out_buf[:m],
+            disable_ue8m0_cast=disable_ue8m0_cast,
+        )
+
+    del scale_storage, out_buf
+    if limit > m_in:
+        del act_buf, scale_src
+
+    with _WARMED_DECODE_SHAPES_LOCK:
+        _WARMED_DECODE_SHAPES.add(shape_key)
 
 
 def _per_element_scale(scale: torch.Tensor, rows: int, k: int) -> torch.Tensor:
@@ -346,6 +497,11 @@ class Fp8PrequantizedSwapAbGemm(OpWrapper):
     through fp32.
     """
 
+    @staticmethod
+    def decode_jit_warmup_scope(max_m: int) -> contextlib.AbstractContextManager[None]:
+        """Scope DeepGEMM JIT warmup inside ``DecodeTarget`` tuning to ``M <= max_m``."""
+        return decode_jit_warmup_scope(max_m)
+
     def __call__(
         self,
         activation: torch.Tensor,
@@ -354,15 +510,66 @@ class Fp8PrequantizedSwapAbGemm(OpWrapper):
         weight_scale: torch.Tensor,
         output_dtype: torch.dtype = torch.bfloat16,
         disable_ue8m0_cast: bool = False,
+        *,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        return torch.ops.trtllm.fp8_prequantized_swap_ab_gemm(
-            activation,
-            activation_scale,
-            weight,
-            weight_scale,
-            output_dtype=output_dtype,
-            disable_ue8m0_cast=disable_ue8m0_cast,
-        )
+        tuner = AutoTuner.get()
+        if not tuner.is_tuning_mode:
+            if out is not None:
+                activation_scale = _normalize_activation_scale(activation_scale)
+                _deep_gemm_fp8_gemm_nt(
+                    (activation, activation_scale),
+                    (weight, weight_scale),
+                    out,
+                    disable_ue8m0_cast=disable_ue8m0_cast,
+                )
+                return out
+            return torch.ops.trtllm.fp8_prequantized_swap_ab_gemm(
+                activation,
+                activation_scale,
+                weight,
+                weight_scale,
+                output_dtype=output_dtype,
+                disable_ue8m0_cast=disable_ue8m0_cast,
+            )
+
+        scope_max_m = _active_decode_jit_max_m()
+        if scope_max_m > 0:
+            _warmup_decode_buckets(
+                activation,
+                activation_scale,
+                weight,
+                weight_scale,
+                output_dtype,
+                disable_ue8m0_cast,
+                scope_max_m,
+            )
+            prev_skip = tuner.skip_dynamic_tuning_buckets
+            tuner.skip_dynamic_tuning_buckets = True
+            try:
+                res = torch.ops.trtllm.fp8_prequantized_swap_ab_gemm(
+                    activation,
+                    activation_scale,
+                    weight,
+                    weight_scale,
+                    output_dtype=output_dtype,
+                    disable_ue8m0_cast=disable_ue8m0_cast,
+                )
+            finally:
+                tuner.skip_dynamic_tuning_buckets = prev_skip
+        else:
+            res = torch.ops.trtllm.fp8_prequantized_swap_ab_gemm(
+                activation,
+                activation_scale,
+                weight,
+                weight_scale,
+                output_dtype=output_dtype,
+                disable_ue8m0_cast=disable_ue8m0_cast,
+            )
+        if out is not None:
+            out.copy_(res)
+            return out
+        return res
 
     def reference(
         self,
@@ -372,6 +579,8 @@ class Fp8PrequantizedSwapAbGemm(OpWrapper):
         weight_scale: torch.Tensor,
         output_dtype: torch.dtype = torch.bfloat16,
         disable_ue8m0_cast: bool = False,
+        *,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Dequantize both operands to fp32 (exact: a power-of-two scale times an e4m3
         code), multiply in fp32 with TF32 off (`true_fp32_matmul`), round once.
@@ -379,6 +588,7 @@ class Fp8PrequantizedSwapAbGemm(OpWrapper):
         Takes int32 packed scales only. `disable_ue8m0_cast` is ignored: on int32 scales it
         changes nothing.
         """
+        del out
         m, k = activation.shape
         n = weight.shape[0]
         a = activation.float() * _per_element_scale(activation_scale, m, k)

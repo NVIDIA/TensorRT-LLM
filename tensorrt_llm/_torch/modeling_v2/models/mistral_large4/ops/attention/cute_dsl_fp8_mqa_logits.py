@@ -142,7 +142,7 @@ class CuteDslFp8MqaLogits(OpWrapper):
     `build(device)`'s handle.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(

@@ -168,17 +168,25 @@ l0_b300:
   - unittest/_torch/modeling_v2/models/minimax_m3/test_shared_kernel_contracts.py --import-mode=importlib TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4 --import-mode=importlib --ignore-glob=unittest/_torch/modeling_v2/models/minimax_m3/**/comm/* TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8 --import-mode=importlib --ignore-glob=unittest/_torch/modeling_v2/models/minimax_m3/**/comm/* TIMEOUT (30)
-  # mistral_large4: its GPU-run top-level file and op categories (ops/comm needs four GPUs
-  # and runs in l0_gb300_multi_gpus; target weight tests are cpu_only and run in l0_cpu).
+  # mistral_large4: its GPU-run top-level files, dspark/op categories, and sm_103 target tests
+  # (ops/comm and sm_103__dep/ops/comm need four GPUs and run in l0_gb300_multi_gpus; cpu_only
+  # tests run in l0_cpu).
   - unittest/_torch/modeling_v2/models/mistral_large4/test_multimodal_vision.py TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/mistral_large4/test_cute_hist_topk.py TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/mistral_large4/test_tp_wo_ar_and_coop_vup.py TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/mistral_large4/test_ml4_static_retention_filter.py TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/mistral_large4/dspark TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/activation TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/attention TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/cache TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/mistral_large4/ops/dspark TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/gemm TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/moe TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/norm TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/quantization TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/vision TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_103__tp TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_103__dep --ignore=unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_103__dep/ops/comm TIMEOUT (30)
   # Kimi K3 single-GPU KDA, attention-residual and MoE routing unit tests (SM103, single GPU).
   - unittest/_torch/modules/kimi_kda/test_kda_flashinfer_prefill.py
   - unittest/_torch/modules/kimi_kda/test_kda_fused_prefill_conv.py
@@ -391,6 +399,7 @@ l0_b300:
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/activation -m post_merge TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/attention -m post_merge TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/gemm -m post_merge TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_103__dep --ignore=unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_103__dep/ops/comm -m post_merge TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/qwen4_exp/ops -m post_merge TIMEOUT (30)
   # qwen4_exp Qwen3.8-Flash-Next FP8 and NVFP4 at tp1, post-merge (pre-merge covers the release
   # Qwen4-35B-A3B FP8, BF16 and NVFP4 ModelCores).

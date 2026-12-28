@@ -13,6 +13,7 @@ import torch
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._lamport import (
+    MID_ROWS_MIN,
     TWOSHOT_ABOVE,
     LamportWorkspace,
     check_rows,
@@ -25,8 +26,15 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._lamport impo
     build_workspace as build_workspace,
 )
 
-#: The most rows the one-shot fused variants take; `cute_dsl_allreduce_add_rmsnorm` runs two-shot above it.
+#: The default row cutoff above which fused collectives switch to two-shot; per-workspace
+#: SM103 NVLS cutoffs live on `workspace.twoshot_above`.
 ONE_SHOT_ROWS = TWOSHOT_ABOVE
+
+
+def _twoshot_above(workspace: LamportWorkspace) -> int:
+    return int(getattr(workspace, "twoshot_above", TWOSHOT_ABOVE))
+
+
 #: NVFP4: two e2m1 codes per byte, one e4m3 scale per 16 columns.
 _E2M1_PER_BYTE = 2
 _SF_VEC = 16
@@ -366,9 +374,45 @@ class CuteDslAllreduceAddRmsnorm(OpWrapper):
         weight: torch.Tensor,
         out: torch.Tensor,
         workspace: LamportWorkspace,
+        *,
+        residual_out: torch.Tensor | None = None,
+        skip_publish: bool = False,
+        read_self_from_peer: bool = False,
     ) -> torch.Tensor:
-        compiled = workspace.fused_twoshot if partial.shape[0] > TWOSHOT_ABOVE else workspace.fused
-        compiled(partial, residual, weight, out, residual, *tail(workspace, fused=True))
+        rows = int(partial.shape[0])
+        twoshot_cutoff = _twoshot_above(workspace)
+        if rows > workspace.max_rows and not torch.cuda.is_current_stream_capturing():
+            raise ValueError(f"{rows} rows exceed the collective's budget of {workspace.max_rows}")
+        if skip_publish:
+            if rows > twoshot_cutoff:
+                raise ValueError(f"skip_publish is one-shot only ({rows} rows > {twoshot_cutoff})")
+            if workspace.fused_skip_publish is None:
+                raise ValueError("the workspace was built without skip_publish support")
+            if read_self_from_peer:
+                if rows >= MID_ROWS_MIN:
+                    raise ValueError(
+                        f"read_self_from_peer with skip_publish requires rows < {MID_ROWS_MIN} "
+                        f"(got {rows})"
+                    )
+                if workspace.fused_skip_publish_moe is None:
+                    raise ValueError(
+                        "the workspace was built without fused_skip_publish_moe support"
+                    )
+                compiled = workspace.fused_skip_publish_moe
+            else:
+                compiled = (
+                    workspace.fused_skip_publish_mid
+                    if rows >= MID_ROWS_MIN and workspace.fused_skip_publish_mid is not None
+                    else workspace.fused_skip_publish
+                )
+        elif rows > twoshot_cutoff:
+            compiled = workspace.fused_twoshot
+        elif rows >= MID_ROWS_MIN and workspace.fused_mid is not None:
+            compiled = workspace.fused_mid
+        else:
+            compiled = workspace.fused
+        res_out = residual if residual_out is None else residual_out
+        compiled(partial, residual, weight, out, res_out, *tail(workspace, fused=True))
         return out
 
     def reference(
@@ -396,8 +440,35 @@ class CuteDslAllreduceAddRmsnorm(OpWrapper):
         weight: torch.Tensor,
         out: torch.Tensor,
         workspace: LamportWorkspace,
+        *,
+        residual_out: torch.Tensor | None = None,
+        skip_publish: bool = False,
+        read_self_from_peer: bool = False,
     ) -> None:
-        check_rows(int(partial.shape[0]), workspace)
+        rows = int(partial.shape[0])
+        check_rows(rows, workspace)
+        if residual_out is not None and (
+            residual_out.shape != residual.shape
+            or residual_out.dtype != residual.dtype
+            or residual_out.device != residual.device
+        ):
+            raise ValueError("residual_out must match residual shape, dtype, and device")
+        if skip_publish:
+            twoshot_cutoff = _twoshot_above(workspace)
+            assert rows <= twoshot_cutoff, (
+                f"skip_publish is one-shot only ({rows} rows > {twoshot_cutoff})"
+            )
+            assert workspace.fused_skip_publish is not None, (
+                "the workspace was built without skip_publish support"
+            )
+            if read_self_from_peer:
+                assert rows < MID_ROWS_MIN, (
+                    f"read_self_from_peer with skip_publish requires rows < {MID_ROWS_MIN} "
+                    f"(got {rows})"
+                )
+                assert workspace.fused_skip_publish_moe is not None, (
+                    "the workspace was built without fused_skip_publish_moe support"
+                )
 
 
 class CuteDslAllreduceAddRmsnormNvfp4(OpWrapper):
@@ -412,7 +483,7 @@ class CuteDslAllreduceAddRmsnormNvfp4(OpWrapper):
     `cute_dsl_allreduce_add_rmsnorm` through `workspace.fused_quant`.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(
@@ -450,17 +521,38 @@ class CuteDslAllreduceAddRmsnormNvfp4(OpWrapper):
         weight: torch.Tensor,
         global_scale: torch.Tensor,
         workspace: LamportWorkspace,
+        *,
+        skip_publish: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         rows = int(partial.shape[0])
+        twoshot_cutoff = _twoshot_above(workspace)
         check_rows(rows, workspace)
         norm = torch.empty_like(partial)
-        if rows <= ONE_SHOT_ROWS:
+        if skip_publish:
+            if rows > twoshot_cutoff:
+                raise ValueError(f"skip_publish is one-shot only ({rows} rows > {twoshot_cutoff})")
+            if workspace.fused_quant_skip_publish is None:
+                raise ValueError("the workspace was built without skip_publish support")
+            compiled = (
+                workspace.fused_quant_skip_publish_mid
+                if rows >= MID_ROWS_MIN and workspace.fused_quant_skip_publish_mid is not None
+                else workspace.fused_quant_skip_publish
+            )
+        elif rows <= twoshot_cutoff:
+            compiled = (
+                workspace.fused_quant_mid
+                if rows >= MID_ROWS_MIN and workspace.fused_quant_mid is not None
+                else workspace.fused_quant
+            )
+        else:
+            compiled = workspace.fused_twoshot_quant
+        if compiled is not None:
             hidden = partial.shape[1]
             codes = torch.empty(
                 (rows, hidden // _E2M1_PER_BYTE), dtype=torch.int8, device=partial.device
             )
             scales = torch.empty((rows, hidden // _SF_VEC), dtype=torch.int8, device=partial.device)
-            workspace.fused_quant(
+            compiled(
                 partial, residual, weight, global_scale, norm, codes, scales, residual,
                 *tail(workspace, fused=True),
             )  # fmt: skip
@@ -500,9 +592,19 @@ class CuteDslAllreduceAddRmsnormNvfp4(OpWrapper):
         weight: torch.Tensor,
         global_scale: torch.Tensor,
         workspace: LamportWorkspace,
+        *,
+        skip_publish: bool = False,
     ) -> None:
         rows = int(partial.shape[0])
         check_rows(rows, workspace)
+        if skip_publish:
+            twoshot_cutoff = _twoshot_above(workspace)
+            assert rows <= twoshot_cutoff, (
+                f"skip_publish is one-shot only ({rows} rows > {twoshot_cutoff})"
+            )
+            assert workspace.fused_quant_skip_publish is not None, (
+                "the workspace was built without skip_publish support"
+            )
         assert global_scale.numel() == 1 and global_scale.dtype == torch.float32, (
             "global_scale must be a 1-element fp32 tensor"
         )
@@ -519,7 +621,7 @@ class CuteDslAllreduceAdd2Rmsnorm(OpWrapper):
     for `rows <= ONE_SHOT_ROWS` and `torch.add` + two-shot `cute_dsl_allreduce_add_rmsnorm` above.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(
@@ -561,11 +663,16 @@ class CuteDslAllreduceAdd2Rmsnorm(OpWrapper):
     ) -> torch.Tensor:
         rows = int(partial.shape[0])
         check_rows(rows, workspace)
-        if rows <= ONE_SHOT_ROWS:
+        if rows <= _twoshot_above(workspace):
             assert workspace.fused_add2 is not None, (
                 "the workspace was built without add_second_input"
             )
-            workspace.fused_add2(
+            compiled = (
+                workspace.fused_add2_mid
+                if rows >= MID_ROWS_MIN and workspace.fused_add2_mid is not None
+                else workspace.fused_add2
+            )
+            compiled(
                 partial, partial2, residual, weight, out, residual, *tail(workspace, fused=True)
             )
             return out
@@ -604,7 +711,7 @@ class CuteDslAllreduceAdd2Rmsnorm(OpWrapper):
     ) -> None:
         rows = int(partial.shape[0])
         check_rows(rows, workspace)
-        if rows <= ONE_SHOT_ROWS:
+        if rows <= _twoshot_above(workspace):
             assert workspace.fused_add2 is not None, (
                 "the workspace was built without add_second_input"
             )

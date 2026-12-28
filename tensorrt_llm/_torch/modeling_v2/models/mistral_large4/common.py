@@ -247,18 +247,41 @@ def _yarn_lerope_inv_freq(cfg, alpha: torch.Tensor) -> torch.Tensor:
     return interpolated * (1 - extrapolation) + extrapolated * extrapolation
 
 
-def _rope_tables(cfg, alpha: torch.Tensor, positions: int, dtype, device) -> SimpleNamespace:
+def _rope_tables(
+    cfg,
+    alpha: torch.Tensor,
+    positions: int,
+    dtype,
+    device,
+    *,
+    identity_rows: int | None = None,
+) -> SimpleNamespace:
     """The rotary cos/sin tables built from one fp32 angle grid and rounded to `dtype`."""
     inv = _yarn_lerope_inv_freq(cfg, alpha)
     t = torch.arange(positions, dtype=torch.float32)
     angle = torch.einsum("i,j -> ij", t, inv)
     cos = angle.cos().to(dtype).float()
     sin = angle.sin().to(dtype).float()
-    identity = torch.cat([torch.ones_like(cos), torch.zeros_like(sin)], dim=1)
+    id_rows = positions if identity_rows is None else int(identity_rows)
+    if id_rows <= 0:
+        identity = None
+    else:
+        half = inv.shape[0]
+        identity = (
+            torch.cat(
+                [
+                    torch.ones((id_rows, half), dtype=torch.float32),
+                    torch.zeros((id_rows, half), dtype=torch.float32),
+                ],
+                dim=1,
+            )
+            .to(device)
+            .contiguous()
+        )
     return SimpleNamespace(
         rows=positions,
         indexer=torch.cat([cos, sin], dim=1).to(device).contiguous(),
-        identity=identity.to(device).contiguous(),
+        identity=identity,
     )
 
 

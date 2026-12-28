@@ -412,7 +412,9 @@ _TP8 = dict(_TEP8, moe_ep_size=1, moe_tp_size=8)
 _TP8_BARE = dict(world_size=8, tp_size=8, gpus_per_node=4)
 # Eight ranks over two nodes of four with attention data parallel (dep8): dep4 over eight ranks.
 _DEP8 = dict(_DEP4, world_size=8, tp_size=8, moe_ep_size=8, gpus_per_node=4)
-# Sixteen ranks over four nodes of four with tensor-parallel experts (tp16): sm_107 tp target only.
+# Sixteen ranks over four nodes of four with attention data parallel (dep16): sm_103 dep target only.
+_DEP16 = dict(_DEP4, world_size=16, tp_size=16, moe_ep_size=16, gpus_per_node=4)
+# Sixteen ranks over four nodes of four with tensor-parallel experts (tp16): sm_103 and sm_107 tp targets.
 _TP16 = dict(_TP8, world_size=16, tp_size=16, moe_tp_size=16, gpus_per_node=4)
 _TP16_BARE = dict(world_size=16, tp_size=16, gpus_per_node=4)
 
@@ -3060,8 +3062,21 @@ _ML4_TOPO_CASES = [
     (dict(world_size=4, tp_size=4, gpus_per_node=4), _MISTRAL_LARGE4_NVFP4_TP_TARGET),
     (_TP8, _MISTRAL_LARGE4_NVFP4_TP_TARGET),
     (_TP8_BARE, _MISTRAL_LARGE4_NVFP4_TP_TARGET),
+    (_TP16, _MISTRAL_LARGE4_NVFP4_TP_TARGET),
+    (_TP16_BARE, _MISTRAL_LARGE4_NVFP4_TP_TARGET),
 ]
-_ML4_TOPO_IDS = ["tep4", "tep8", "dep4", "dep8", "tp4", "tp4_bare", "tp8", "tp8_bare"]
+_ML4_TOPO_IDS = [
+    "tep4",
+    "tep8",
+    "dep4",
+    "dep8",
+    "tp4",
+    "tp4_bare",
+    "tp8",
+    "tp8_bare",
+    "tp16",
+    "tp16_bare",
+]
 
 
 def _ml4_target_for_sm(target: str, sm: int) -> str:
@@ -3323,20 +3338,69 @@ def test_mistral_large4_nvfp4_with_a_vision_encoder_serves_images(monkeypatch, m
 
 @pytest.mark.usefixtures("_mistral_large4_sm")
 @pytest.mark.parametrize("mode", ["auto", "require"])
-@pytest.mark.parametrize("mapping", [_TP16, _TP16_BARE], ids=["tp16", "tp16_bare"])
-def test_mistral_large4_nvfp4_sm107_tp16_routes_and_sm103_refuses(monkeypatch, mode, mapping):
-    """TP16 routes to the sm_107 tp target and is declined on sm_103."""
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 7))
-    config = _model_config(_mistral_large4_nvfp4_config(), **mapping)
-    assert (
-        _qualified(modeling_v2_resolve(config, _llm_args(mode)))
-        == _MISTRAL_LARGE4_NVFP4_SM107_TP_TARGET
-    )
+def test_mistral_large4_nvfp4_sm103_dep16_routes_and_sm107_refuses(tmp_path, monkeypatch, mode):
+    """DEP16 routes to the sm_103 dep target (including native DSpark and vision) and is declined on sm_107."""
+    import json
+
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 3))
+    config = _model_config(_mistral_large4_nvfp4_config(), **_DEP16)
+    assert (
+        _qualified(modeling_v2_resolve(config, _llm_args(mode))) == _MISTRAL_LARGE4_NVFP4_DEP_TARGET
+    )
+    (tmp_path / "params.json").write_text(
+        json.dumps(
+            {
+                "vocab_size": 204800,
+                "mtp": {
+                    "n_layers": 3,
+                    "depth": 3,
+                    "target_activation_layers": "1,18,36,54,71",
+                    "ragged_attention": "2048,2048,2048",
+                    "norm_strategy": "eagle",
+                    "dspark": {
+                        "markov_rank": 512,
+                        "head_type": "rnn",
+                        "draft_input": "position_specific",
+                    },
+                },
+            }
+        )
+    )
+    spec = DSparkDecodingConfig(max_draft_len=3)
+    from tensorrt_llm._torch.models.checkpoints.dspark_config import resolve_dspark_checkpoint
+
+    resolve_dspark_checkpoint(spec, str(tmp_path))
+    dspark_vision = _model_config(
+        _mistral_large4_nvfp4_config(vision_config=SimpleNamespace(**_ML4_VISION)),
+        spec_config=spec,
+        **_DEP16,
+    )
+    assert (
+        _qualified(modeling_v2_resolve(dspark_vision, _llm_args(mode)))
+        == _MISTRAL_LARGE4_NVFP4_DEP_TARGET
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 7))
     assert modeling_v2_resolve(config, _llm_args("auto")) is None
     with pytest.raises(
         ValueError, match=r"compute capability \(10, 3\).*world_size=16.*on sm107 tp also serves 16"
     ):
+        modeling_v2_resolve(config, _llm_args("require"))
+
+
+@pytest.mark.usefixtures("_mistral_large4_sm")
+@pytest.mark.parametrize("sm", [103, 107])
+@pytest.mark.parametrize("mode", ["auto", "require"])
+@pytest.mark.parametrize("mapping", [_TP16, _TP16_BARE], ids=["tp16", "tp16_bare"])
+def test_mistral_large4_nvfp4_tp16_routes_on_sm103_and_sm107(monkeypatch, sm, mode, mapping):
+    """TP16 routes to the sm_103 and sm_107 tp targets and is declined on sm_100."""
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (sm // 10, sm % 10))
+    config = _model_config(_mistral_large4_nvfp4_config(), **mapping)
+    assert _qualified(modeling_v2_resolve(config, _llm_args(mode))) == _ml4_target_for_sm(
+        _MISTRAL_LARGE4_NVFP4_TP_TARGET, sm
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 0))
+    assert modeling_v2_resolve(config, _llm_args("auto")) is None
+    with pytest.raises(ValueError, match=r"compute capability \(10, 0\)"):
         modeling_v2_resolve(config, _llm_args("require"))
 
 

@@ -8,34 +8,38 @@ add (`pad` entries at `key(-FLT_MAX)`, ranked after the columns of that key), ti
 taken in no particular order. The selected columns come first and every selected pad as a -1 after
 them.
 
-The row's `C` CTAs (power of two in `2..32`) each own a contiguous slice of its causal window, read
-in 16-byte vectors. An exact radix select over the full 32-bit key runs digit by digit (bits
-31..20, 19..10, 9..0):
+The row's `C` CTAs (power of two in `2..32`) dynamically select `active_C` CTAs based on the
+runtime causal window `end` (`8` when `end <= 65536` on `C >= 16`, `16` when `end <= 262144` on
+`C == 32`, otherwise `C`; never below `min(C, 8)`), so a single captured CUDA graph avoids wide
+cluster overhead on short contexts while scaling to full cluster width on medium/long contexts.
+Each active CTA owns a contiguous slice of `[0, end)`, read in 16-byte vectors. An exact radix
+select over the full 32-bit key runs digit by digit (bits 31..20, 19..10, 9..0):
 
-1. Each CTA counts its slice's digit (rank 0 adds the row's pads) into a shared-memory histogram
-   and publishes the first nonzero bin and the bin where its own cumulative count reaches the
-   number still needed. The row's threshold bin lies between the smallest of the first bins and
-   the smallest of the crossing bins, so after a cluster barrier each CTA sums only that range of
-   the C histograms over distributed shared memory (reading local SMEM first and staggering remote
-   peer ranks to avoid crossbar hotspots at 16/32 CTAs) and finds the threshold bin, the count
-   above it and the count in it, identically in every CTA.
-2. While the threshold bin holds more columns than rank 0's gather list, the next digit is counted
-   over the slice among the keys sharing the prefix, into the other histogram buffer.
-3. One pass over the slice writes each column above the prefix to the output, at a base each CTA
+1. Each active CTA counts its slice's digit (rank 0 adds the row's pads) into a shared-memory
+   histogram (`4096` bins at level 0, `1024` at levels 1/2) and pushes each peer's owned slice of
+   `nbins / active_C` bins via `st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.b32`.
+2. After waiting on its single histogram mbarrier, each CTA reduces its owned bins in place into
+   its uncontested self-slot in `s_slots`, exchanges its scalar chunk total (and level-0
+   negative-NaN count) across the active cluster, and only the unique CTA owning the threshold
+   bin scans its `nbins / active_C` bins and pushes `(t, before, count)` to the remaining active
+   CTAs.
+3. While the threshold bin holds more columns than rank 0's gather list, the next digit is counted
+   over the slice among the keys sharing the prefix.
+4. One pass over the slice writes each column above the prefix to the output, at a base each CTA
    claims with one atomic on rank 0's counter; a thread whose scores all fall below the prefix's
    floor (`_score_floor`) skips its batch, and a warp of such threads skips the claims. A column
    sharing the prefix goes to rank 0's gather list, which rank 0 resolves over the remaining
-   digits after a cluster barrier; with all 32 bits resolved, each CTA instead claims its share of
-   the tie group from a counter on rank 0. Rank 0 then writes the -1s.
+   digits after all active CTAs arrive on rank 0's completion mbarrier; with all 32 bits resolved,
+   each CTA instead claims its share of the tie group from a counter on rank 0. Rank 0 then writes
+   the -1s.
 
 A row of at most `top_k` columns takes every column whose key is at most key(-FLT_MAX), in column
 order, in rank 0 alone; the other CTAs of its cluster exit at once. The clusters take the rows
 longest request first.
 
 A row holding a negative NaN (counted in the first pass, which the op's fp16 first pass ranks
-differently from its key) runs the partition and merge launches' code instead: the CTAs take the
-ten partitions round-robin into the aux buffers, and rank 0 merges them after a cluster barrier
-(a short row: rank 0 alone, all ten).
+differently from its key) runs the partition and merge launches' code instead: the active CTAs
+take the ten partitions round-robin into the aux buffers, and rank 0 merges them after completion.
 """
 
 from __future__ import annotations
@@ -66,8 +70,14 @@ from ._radix_topk_decode import (
 
 #: The op's blocks per row on the long-row split this kernel replaces.
 PARTITIONS = 10
-#: The radix digits, most significant first: (shift, mask, bins).
+#: The radix digits, most significant first: (shift, mask, bins) = 12 + 10 + 10 = 32 bits.
 LEVELS = ((20, 0xFFF, 4096), (10, 0x3FF, 1024), (0, 0x3FF, 1024))
+L0_BINS = LEVELS[0][2]
+L1_BINS = LEVELS[1][2]
+L2_BINS = LEVELS[2][2]
+#: Runtime causal-length cutoffs for dynamic active-CTA gating within a single captured graph.
+_ACTIVE_C8_MAX_END = 65536
+_ACTIVE_C16_MAX_END = 262144
 #: Columns rank 0 gathers for the remaining digits once the threshold bin holds at most this many.
 GATHER_CAPACITY = LIST_CAPACITY
 #: The most requests a call holds (its rows, at most 64, over next_n).
@@ -79,13 +89,7 @@ _GATHER = 1  # the threshold bin's columns go to rank 0's list
 _DIRECT = 2  # the threshold key is known: ties are claimed from rank 0's counter
 _FALLBACK = 3  # a negative NaN: the partition and merge code
 
-# A CTA's published words per level (two sets, by level parity), read by its peers.
-_I_LO = 0  # first nonzero bin
-_I_CUT = 1  # bin where the CTA's cumulative count reaches the count still needed
-_I_NEG = 2  # negative NaNs in the slice (first level)
-_INFO_WORDS = 4
-
-# Rank 0's counters, claimed by every CTA of the cluster.
+# Rank 0's counters, claimed by every active CTA of the cluster.
 _C_ABOVE = 0  # output positions of the columns above the prefix
 _C_LIST = 1  # gather list slots
 _C_TIE = 2  # tie group slots
@@ -94,13 +98,41 @@ _COUNTERS = 4
 # Local scalars.
 _S_OUT = _N_OUT  # rank 0: list winners written (the base class's slot)
 _S_TIE = _N_TIE  # rank 0: list tie slots claimed (the base class's slot)
+_S_NEG = 6  # local negative-NaN count (level 0)
+_S_RNEG = 7  # cluster negative-NaN count
 _S_ABOVE = 8  # local claims of the CTA's above columns
 _S_EQ = 9  # local claims of the CTA's prefix-sharing columns
 _S_EQN = 10  # the CTA's count in the threshold bin
 _S_BASE_A = 11  # the CTA's first output position
 _S_BASE_E = 12  # the CTA's first gather or tie slot
+_S_OWNER = 13  # active CTA rank owning the threshold bin
+_S_CBEFORE = 14  # cumulative count across chunks before `_S_OWNER`
 _SCALARS = 16
-assert len({_S_ABOVE, _S_EQ, _S_EQN, _S_BASE_A, _S_BASE_E, _S_OUT, _S_TIE}) == 7
+assert (
+    len(
+        {
+            _S_OUT,
+            _S_TIE,
+            _S_NEG,
+            _S_RNEG,
+            _S_ABOVE,
+            _S_EQ,
+            _S_EQN,
+            _S_BASE_A,
+            _S_BASE_E,
+            _S_OWNER,
+            _S_CBEFORE,
+        }
+    )
+    == 11
+)
+
+# Mbarrier slots (uint64): 0..2 hist, 3..5 chunk totals, 6..8 threshold broadcast, 9 done.
+_MBAR_HIST = 0
+_MBAR_CHUNK = 3
+_MBAR_THR = 6
+_MBAR_DONE = 9
+_NUM_MBARS = 16
 
 
 @dsl_user_op
@@ -113,23 +145,6 @@ def _mapa(saddr, rank, *, loc=None, ip=None):
             "mapa.shared::cluster.u32 $0, $1, $2;",
             "=r,r,r",
             has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def _ld_cluster(caddr, *, loc=None, ip=None):
-    return cutlass.Int32(
-        llvm.inline_asm(
-            T.i32(),
-            [caddr.ir_value(loc=loc, ip=ip)],
-            "ld.shared::cluster.b32 $0, [$1];",
-            "=r,r",
-            has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
             loc=loc,
@@ -171,6 +186,133 @@ def _atom_add_cluster(caddr, value, *, loc=None, ip=None):
     )
 
 
+@dsl_user_op
+def _bar_init(saddr, count, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Int32(saddr).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(count).ir_value(loc=loc, ip=ip),
+        ],
+        "mbarrier.init.shared::cta.b64 [$0], $1;",
+        "r,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _bar_arrive_expect_tx(saddr, nbytes, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Int32(saddr).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(nbytes).ir_value(loc=loc, ip=ip),
+        ],
+        "mbarrier.arrive.expect_tx.shared::cta.b64 _, [$0], $1;",
+        "r,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _bar_test_wait(saddr, parity, *, loc=None, ip=None):
+    done = cutlass.Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                cutlass.Int32(saddr).ir_value(loc=loc, ip=ip),
+                cutlass.Int32(parity).ir_value(loc=loc, ip=ip),
+            ],
+            "{\n\t.reg .pred p;\n\t"
+            "mbarrier.test_wait.parity.acquire.cluster.shared::cta.b64 p, [$1], $2;\n\t"
+            "selp.u32 $0, 1, 0, p;\n\t}",
+            "=r,r,r,~{memory}",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+    return done != cutlass.Int32(0)
+
+
+@dsl_user_op
+def _bar_arrive_cluster(remote_mbar, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [cutlass.Int32(remote_mbar).ir_value(loc=loc, ip=ip)],
+        "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [$0], 1;",
+        "r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _fence_mbarrier_init(*, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [],
+        "fence.mbarrier_init.release.cluster;",
+        "~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _fence_acq_rel_cluster(*, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [],
+        "fence.acq_rel.cluster;",
+        "~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _st_async_v4(remote_dst, w0, w1, w2, w3, remote_mbar, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Int32(remote_dst).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(w0).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(w1).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(w2).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(w3).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(remote_mbar).ir_value(loc=loc, ip=ip),
+        ],
+        "st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.b32 "
+        "[$0], {$1, $2, $3, $4}, [$5];",
+        "r,r,r,r,r,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
 @cute.jit
 def _score_floor(key_max):
     """A floor of the scores whose keys are at most `key_max`: every such score but a NaN compares
@@ -203,9 +345,11 @@ def cluster_kernel_smem_bytes(cluster: int, threads: int) -> int:
     """Dynamic shared memory footprint (bytes) of `ClusterRadixTopkDecodeKernel.cluster_kernel`."""
     warps = threads // 32
     allocs = (
-        (D1_BINS * 4, 128),  # s_hist0
-        (LEVELS[1][2] * 4, 128),  # s_hist1
-        (D1_BINS * 4, 128),  # s_ghist
+        (D1_BINS * 4, 128),  # s_hist (4096 int32; also fallback histogram slab)
+        (
+            L0_BINS * 4,
+            128,
+        ),  # s_slots (4096 int32; self-slot holds reduced owned bins, fallback s_out)
         (LIST_CAPACITY * 4, 128),  # s_lkey
         (LIST_CAPACITY * 4, 128),  # s_lcol
         (warps * 4, 128),  # s_warp
@@ -213,11 +357,10 @@ def cluster_kernel_smem_bytes(cluster: int, threads: int) -> int:
         (8 * 4, 16),  # s_thr
         (_SCALARS * 4, 16),  # s_scal
         (8 * 4, 16),  # s_fb
-        (_INFO_WORDS * 4, 16),  # s_info0
-        (_INFO_WORDS * 4, 16),  # s_info1
-        (3 * cluster * 4, 16),  # s_peer
+        (4 * cluster * 4, 16),  # s_chunk
         (_COUNTERS * 4, 16),  # s_cnt
         (MAX_REQUESTS * 4, 16),  # s_order
+        (_NUM_MBARS * 8, 16),  # s_mbar
     )
     offset = 0
     for size, align in allocs:
@@ -240,14 +383,16 @@ class ClusterRadixTopkDecodeKernel(PartitionedRadixTopkDecodeBase):
         use_pdl: bool,
         pipe: bool = True,
         min_blocks: int = 0,
+        active_c8_max_end: int = _ACTIVE_C8_MAX_END,
     ):
         super().__init__(next_n, PARTITIONS, use_pdl)
         assert (
             2 <= cluster <= 32
             and (cluster & (cluster - 1)) == 0
             and threads % 32 == 0
-            and D1_BINS % threads == 0
-            and LEVELS[1][2] % threads == 0
+            and L0_BINS % threads == 0
+            and L2_BINS % threads == 0
+            and L2_BINS % (cluster * 4) == 0
         )
         self.C = cluster
         self.T = threads
@@ -255,6 +400,7 @@ class ClusterRadixTopkDecodeKernel(PartitionedRadixTopkDecodeBase):
         self.U = unroll
         self.pipe = pipe
         self.min_blocks = min_blocks
+        self.active_c8_max_end = int(active_c8_max_end)
 
     # ------------------------------------------------------------------ passes over the slice
     @cute.jit
@@ -453,85 +599,206 @@ class ClusterRadixTopkDecodeKernel(PartitionedRadixTopkDecodeBase):
                 )  # fmt: skip
                 i0 = i0 + step
 
-    # ------------------------------------------------------------------ one digit
+    # ------------------------------------------------------------------ owner-bin st.async push
     @cute.jit
-    def _publish(self, s_hist, nbins: cutlass.Constexpr[int], need, s_info, s_warp, tid):
-        """The CTA's first nonzero bin and the bin where its cumulative count reaches `need` (the
-        last bin when it never does) into `s_info`, whose first-bin word holds `nbins`."""
-        per = cutlass.const_expr(nbins // self.T)
+    def _push_and_reduce_hist(
+        self,
+        s_hist,
+        s_slots,
+        s_chunk,
+        s_red,
+        s_scal,
+        s_mbar,
+        nbins: cutlass.Constexpr[int],
+        level: cutlass.Constexpr[int],
+        active_C,
+        log2_C,
+        rank,
+        need,
+        tid,
+    ):
+        """Push each peer's owned `nbins // active_C` bins with `st.async.shared::cluster`, wait
+        on the single histogram mbarrier, reduce this CTA's owned bins in place into its uncontested
+        `s_slots[rank * per_cta : (rank + 1) * per_cta]` slice, exchange scalar chunk totals (plus
+        level-0 negative-NaN counts), and return `(rneg, owner_cta, chunk_before, per_cta,
+        per_shift)` identically on every active CTA."""
+        zero = cutlass.Int32(0)
         lane = cute.arch.lane_idx()
         warp = tid // cutlass.Int32(32)
-        base = tid * cutlass.Int32(per)
-        local = cutlass.Int32(0)
-        first = cutlass.Int32(nbins)
-        for j in cutlass.range_constexpr(per):
-            v = s_hist[base + cutlass.Int32(j)]
-            local = local + v
-            if (v != cutlass.Int32(0)) & (first == cutlass.Int32(nbins)):
-                first = base + cutlass.Int32(j)
-        if first < cutlass.Int32(nbins):
-            cute.arch.atomic_min(
-                ptr=(s_info.iterator + _I_LO).llvm_ptr, val=first, sem="relaxed", scope="cta"
-            )
-        inclusive = self._warp_scan(local)
-        if lane == cutlass.Int32(31):
-            s_warp[warp] = inclusive
-        cute.arch.barrier()
-        prefix, total = self._warp_offsets(s_warp, warp)
-        prefix = prefix + inclusive - local
-        for j in cutlass.range_constexpr(per):
-            count = s_hist[base + cutlass.Int32(j)]
-            if (prefix < need) & (prefix + count >= need):
-                s_info[_I_CUT] = base + cutlass.Int32(j)
-            prefix = prefix + count
-        if (tid == cutlass.Int32(0)) & (total < need):
-            s_info[_I_CUT] = cutlass.Int32(nbins - 1)
+        log2_nbins = cutlass.const_expr(nbins.bit_length() - 1)
+        per_shift = cutlass.Int32(log2_nbins) - log2_C
+        per_cta = cutlass.Int32(1) << per_shift
+        vecs_shift = per_shift - cutlass.Int32(2)
+        vecs_mask = (cutlass.Int32(1) << vecs_shift) - cutlass.Int32(1)
+        total_vecs = cutlass.Int32(nbins // 4)
+        mbar_hist_slot = cutlass.const_expr(_MBAR_HIST + level)
+        mbar_chunk_slot = cutlass.const_expr(_MBAR_CHUNK + level)
 
-    @cute.jit
-    def _peer_range(self, s_info, s_peer, rank, tid):
-        """(first bin, crossing bin, negative NaNs) over the cluster: the smallest first bin and
-        crossing bin, and the summed count. Every CTA reads the same words in rank-staggered
-        order to avoid crossbar hotspots."""
-        if tid < cutlass.Int32(self.C):
-            peer = (rank + tid) & cutlass.Int32(self.C - 1)
-            for i in cutlass.range_constexpr(3):
-                s_peer[tid * cutlass.Int32(3) + cutlass.Int32(i)] = _ld_cluster(
-                    _mapa(_saddr(s_info, cutlass.Int32(i)), peer)
+        i = tid
+        while i < total_vecs:
+            owner = i >> vecs_shift
+            if owner != rank:
+                k = i & vecs_mask
+                src_base = i << cutlass.Int32(2)
+                dst_addr = _mapa(
+                    _saddr(s_slots, (rank << per_shift) + (k << cutlass.Int32(2))), owner
                 )
+                mbar_addr = _mapa(_saddr(s_mbar, mbar_hist_slot), owner)
+                _st_async_v4(
+                    dst_addr,
+                    s_hist[src_base],
+                    s_hist[src_base + cutlass.Int32(1)],
+                    s_hist[src_base + cutlass.Int32(2)],
+                    s_hist[src_base + cutlass.Int32(3)],
+                    mbar_addr,
+                )
+            i = i + cutlass.Int32(self.T)
+
+        if tid == zero:
+            mbar_local = _saddr(s_mbar, mbar_hist_slot)
+            while not _bar_test_wait(mbar_local, zero):
+                pass
         cute.arch.barrier()
-        lo = s_peer[_I_LO]
-        cut = s_peer[_I_CUT]
-        neg = s_peer[_I_NEG]
-        for r in cutlass.range_constexpr(1, self.C):
-            if s_peer[r * 3 + _I_LO] < lo:
-                lo = s_peer[r * 3 + _I_LO]
-            if s_peer[r * 3 + _I_CUT] < cut:
-                cut = s_peer[r * 3 + _I_CUT]
-            neg = neg + s_peer[r * 3 + _I_NEG]
-        return lo, cut, neg
+
+        rank_off = rank << per_shift
+        my_sum = zero
+        b = tid
+        while b < per_cta:
+            s = s_hist[rank_off + b]
+            q = zero
+            while q < active_C:
+                if q != rank:
+                    s = s + s_slots[(q << per_shift) + b]
+                q = q + cutlass.Int32(1)
+            s_slots[rank_off + b] = s
+            my_sum = my_sum + s
+            b = b + cutlass.Int32(self.T)
+
+        wsum = cute.arch.warp_reduction(my_sum, lambda x, y: x + y)
+        if lane == zero:
+            s_red[warp] = wsum
+        # Orders all reads of `s_slots` before any peer can start the next level's push.
+        cute.arch.barrier()
+
+        if warp == zero:
+            wval = zero
+            if lane < cutlass.Int32(self.W):
+                wval = s_red[lane]
+            chunk_total = cute.arch.warp_reduction(wval, lambda x, y: x + y)
+            cta_neg = zero
+            if cutlass.const_expr(level == 0):
+                cta_neg = s_scal[_S_NEG]
+            if lane == zero:
+                s_chunk[rank * cutlass.Int32(4)] = chunk_total
+                s_chunk[rank * cutlass.Int32(4) + cutlass.Int32(1)] = cta_neg
+            if (lane < active_C) & (lane != rank):
+                _st_async_v4(
+                    _mapa(_saddr(s_chunk, rank * cutlass.Int32(4)), lane),
+                    chunk_total,
+                    cta_neg,
+                    zero,
+                    zero,
+                    _mapa(_saddr(s_mbar, mbar_chunk_slot), lane),
+                )
+
+        if tid == zero:
+            mbar_c = _saddr(s_mbar, mbar_chunk_slot)
+            while not _bar_test_wait(mbar_c, zero):
+                pass
+        cute.arch.barrier()
+
+        if warp == zero:
+            ct = zero
+            cn = zero
+            if lane < active_C:
+                ct = s_chunk[lane * cutlass.Int32(4)]
+                cn = s_chunk[lane * cutlass.Int32(4) + cutlass.Int32(1)]
+            rneg = cute.arch.warp_reduction(cn, lambda x, y: x + y)
+            incl = self._warp_scan(ct)
+            excl = incl - ct
+            if lane == zero:
+                s_scal[_S_RNEG] = rneg
+            if (lane < active_C) & (excl < need) & (incl >= need):
+                s_scal[_S_OWNER] = lane
+                s_scal[_S_CBEFORE] = excl
+            elif (lane == active_C - cutlass.Int32(1)) & (incl < need):
+                s_scal[_S_OWNER] = lane
+                s_scal[_S_CBEFORE] = excl
+        cute.arch.barrier()
+        return s_scal[_S_RNEG], s_scal[_S_OWNER], s_scal[_S_CBEFORE], per_cta, per_shift
 
     @cute.jit
-    def _sum_range(self, s_hist, s_ghist, nbins: cutlass.Constexpr[int], lo, cut, rank, tid):
-        """The cluster's histogram over bins [lo, cut] into `s_ghist`, zero elsewhere. The bins of
-        the range go to the threads in turn (each reads local SMEM then the C-1 peers in
-        rank-staggered ring order); the rest are zeroed by the thread that owns them in the base
-        class's `_threshold`. Ends with a barrier."""
-        per = cutlass.const_expr(nbins // self.T)
-        base = tid * cutlass.Int32(per)
-        for j in cutlass.range_constexpr(per):
-            b = base + cutlass.Int32(j)
-            if (b < lo) | (b > cut):
-                s_ghist[b] = cutlass.Int32(0)
-        b = lo + tid
-        while b <= cut:
-            addr = _saddr(s_hist, b)
-            g = s_hist[b]
-            for r in cutlass.range_constexpr(1, self.C):
-                peer = (rank + cutlass.Int32(r)) & cutlass.Int32(self.C - 1)
-                g = g + _ld_cluster(_mapa(addr, peer))
-            s_ghist[b] = g
-            b = b + cutlass.Int32(self.T)
-        cute.arch.barrier()
+    def _owner_threshold_bcast(
+        self,
+        s_slots,
+        s_warp,
+        s_thr,
+        s_mbar,
+        level: cutlass.Constexpr[int],
+        owner_cta,
+        chunk_before,
+        per_cta,
+        per_shift,
+        active_C,
+        rank,
+        need,
+        tid,
+    ):
+        """Only `owner_cta` scans its `per_cta` local bins in `s_slots[rank * per_cta + ...]` and
+        broadcasts `(t, before, count)` to all other active CTAs via `st.async.v4`; returns
+        `(t, before, count)` on every active CTA."""
+        zero = cutlass.Int32(0)
+        lane = cute.arch.lane_idx()
+        warp = tid // cutlass.Int32(32)
+        mbar_thr_slot = cutlass.const_expr(_MBAR_THR + level)
+
+        if rank == owner_cta:
+            rank_off = rank << per_shift
+            need_in = need - chunk_before
+            per_t = per_cta // cutlass.Int32(self.T)
+            if per_t < cutlass.Int32(1):
+                per_t = cutlass.Int32(1)
+            base = tid * per_t
+            local_sum = zero
+            j = zero
+            while j < per_t:
+                if base + j < per_cta:
+                    local_sum = local_sum + s_slots[rank_off + base + j]
+                j = j + cutlass.Int32(1)
+            inclusive = self._warp_scan(local_sum)
+            if lane == cutlass.Int32(31):
+                s_warp[warp] = inclusive
+            cute.arch.barrier()
+            prefix_w, _ = self._warp_offsets(s_warp, warp)
+            p = prefix_w + inclusive - local_sum
+            j = zero
+            while j < per_t:
+                if base + j < per_cta:
+                    c = s_slots[rank_off + base + j]
+                    if (p < need_in) & (p + c >= need_in):
+                        s_thr[0] = rank_off + base + j
+                        s_thr[1] = chunk_before + p
+                        s_thr[2] = c
+                    p = p + c
+                j = j + cutlass.Int32(1)
+            cute.arch.barrier()
+            if (tid < active_C) & (tid != rank):
+                _st_async_v4(
+                    _mapa(_saddr(s_thr, zero), tid),
+                    s_thr[0],
+                    s_thr[1],
+                    s_thr[2],
+                    zero,
+                    _mapa(_saddr(s_mbar, mbar_thr_slot), tid),
+                )
+        else:
+            if tid == zero:
+                mbar_t = _saddr(s_mbar, mbar_thr_slot)
+                while not _bar_test_wait(mbar_t, zero):
+                    pass
+            cute.arch.barrier()
+
+        return s_thr[0], s_thr[1], s_thr[2]
 
     @cute.jit
     def _short_row(
@@ -684,8 +951,6 @@ class ClusterRadixTopkDecodeKernel(PartitionedRadixTopkDecodeBase):
         aux_logits: cute.Tensor,
         out: cute.Tensor,
     ):
-        if cutlass.const_expr(self.use_pdl):
-            cute.arch.griddepcontrol_wait()
         bid, _, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
         rank = bid % cutlass.Int32(self.C)
@@ -693,13 +958,10 @@ class ClusterRadixTopkDecodeKernel(PartitionedRadixTopkDecodeBase):
         zero = cutlass.Int32(0)
 
         smem = SmemAllocator()
-        # Histograms by level parity (read by the peers; the second level's has 1024 bins), and
-        # the cluster's sum, whose space the negative-NaN path takes for its selection.
-        s_hist0 = smem.allocate_tensor(cutlass.Int32, cute.make_layout((D1_BINS,)), 128)
-        s_hist1 = smem.allocate_tensor(cutlass.Int32, cute.make_layout((LEVELS[1][2],)), 128)
-        s_hists = (s_hist0, s_hist1)
-        s_ghist = smem.allocate_tensor(cutlass.Int32, cute.make_layout((D1_BINS,)), 128)
-        s_out = cute.make_tensor(s_ghist.iterator, cute.make_layout((TOP_K,)))
+        # Local level histogram (4096 at level 0, 1024 at levels 1/2, or D1_BINS on fallback).
+        s_hist = smem.allocate_tensor(cutlass.Int32, cute.make_layout((D1_BINS,)), 128)
+        s_slots = smem.allocate_tensor(cutlass.Int32, cute.make_layout((L0_BINS,)), 128)
+        s_out = cute.make_tensor(s_slots.iterator, cute.make_layout((TOP_K,)))
         s_lkey = smem.allocate_tensor(cutlass.Uint32, cute.make_layout((LIST_CAPACITY,)), 128)
         s_lcol = smem.allocate_tensor(cutlass.Int32, cute.make_layout((LIST_CAPACITY,)), 128)
         s_warp = smem.allocate_tensor(cutlass.Int32, cute.make_layout((self.W,)), 128)
@@ -707,12 +969,23 @@ class ClusterRadixTopkDecodeKernel(PartitionedRadixTopkDecodeBase):
         s_thr = smem.allocate_tensor(cutlass.Int32, cute.make_layout((8,)), 16)
         s_scal = smem.allocate_tensor(cutlass.Int32, cute.make_layout((_SCALARS,)), 16)
         s_fb = smem.allocate_tensor(cutlass.Int32, cute.make_layout((8,)), 16)
-        s_info0 = smem.allocate_tensor(cutlass.Int32, cute.make_layout((_INFO_WORDS,)), 16)
-        s_info1 = smem.allocate_tensor(cutlass.Int32, cute.make_layout((_INFO_WORDS,)), 16)
-        s_infos = (s_info0, s_info1)
-        s_peer = smem.allocate_tensor(cutlass.Int32, cute.make_layout((3 * self.C,)), 16)
+        s_chunk = smem.allocate_tensor(cutlass.Int32, cute.make_layout((4 * self.C,)), 16)
         s_cnt = smem.allocate_tensor(cutlass.Int32, cute.make_layout((_COUNTERS,)), 16)
         s_order = smem.allocate_tensor(cutlass.Int32, cute.make_layout((MAX_REQUESTS,)), 16)
+        s_mbar = smem.allocate_tensor(cutlass.Int64, cute.make_layout((_NUM_MBARS,)), 16)
+
+        # Overlap SMEM zeroing with the predecessor's tail (e.g. fp8_paged_mqa_logits PDL).
+        i = tid
+        while i < cutlass.Int32(L0_BINS):
+            s_hist[i] = zero
+            i = i + cutlass.Int32(self.T)
+        if tid < cutlass.Int32(_SCALARS):
+            s_scal[tid] = zero
+        if tid < cutlass.Int32(_COUNTERS):
+            s_cnt[tid] = zero
+
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
 
         # The clusters take the requests longest first (ties by index): not every cluster of a
         # call fits on the GPU at once, and those it starts late then hold the short rows.
@@ -732,24 +1005,7 @@ class ClusterRadixTopkDecodeKernel(PartitionedRadixTopkDecodeBase):
         row = s_order[slot // cutlass.Int32(self.next_n)] * cutlass.Int32(self.next_n)
         row = row + slot % cutlass.Int32(self.next_n)
 
-        # The causal end, its slice, and the op's pads (its blocks of at most top_k columns
-        # each pad to top_k).
         end = self._row_end(logits, seq_lens, row)
-        span = (end + cutlass.Int32(self.C - 1)) // cutlass.Int32(self.C)
-        span = (span + cutlass.Int32(7)) // cutlass.Int32(8) * cutlass.Int32(8)
-        lo = rank * span
-        if lo > end:
-            lo = end
-        hi = lo + span
-        if hi > end:
-            hi = end
-        block = end // cutlass.Int32(PARTITIONS)
-        last = end - block * cutlass.Int32(PARTITIONS - 1)
-        pad = cutlass.Int32(0)
-        if block < top_k:
-            pad = cutlass.Int32(PARTITIONS - 1) * (top_k - block)
-        if last < top_k:
-            pad = pad + top_k - last
         row_addr = logits[row, None].iterator.toint()
         dst = out[row, None]
 
@@ -757,143 +1013,211 @@ class ClusterRadixTopkDecodeKernel(PartitionedRadixTopkDecodeBase):
             # A short row (a padding dummy among them): rank 0 alone, the others exit.
             if rank == zero:
                 self._short_row(
-                    logits, seq_lens, aux_indices, aux_logits, out, row, end, dst, s_hist0, s_out,
-                    s_lkey, s_lcol, s_warp, s_fb, tid,
+                    logits, seq_lens, aux_indices, aux_logits, out, row, end, dst, s_hist,
+                    s_out, s_lkey, s_lcol, s_warp, s_fb, tid,
                 )  # fmt: skip
         else:
-            i = tid
-            while i < cutlass.Int32(D1_BINS):
-                s_hist0[i] = zero
-                if i < cutlass.Int32(LEVELS[1][2]):
-                    s_hist1[i] = zero
-                i = i + cutlass.Int32(self.T)
-            if tid < cutlass.Int32(_SCALARS):
-                s_scal[tid] = zero
-            if tid < cutlass.Int32(_INFO_WORDS):
-                s_info0[tid] = zero
-                s_info1[tid] = zero
-            if tid < cutlass.Int32(_COUNTERS):
-                s_cnt[tid] = zero
+            # Runtime active-CTA gating inside a single captured graph (never drops below min(C, 8)).
+            active_C = cutlass.Int32(self.C)
+            log2_C = cutlass.Int32(self.C.bit_length() - 1)
+            if cutlass.const_expr(self.C > 8):
+                if end <= cutlass.Int32(self.active_c8_max_end):
+                    active_C = cutlass.Int32(8)
+                    log2_C = cutlass.Int32(3)
+                elif cutlass.const_expr(self.C > 16):
+                    if end <= cutlass.Int32(_ACTIVE_C16_MAX_END):
+                        active_C = cutlass.Int32(16)
+                        log2_C = cutlass.Int32(4)
+
+            if (rank < active_C) & (tid == zero):
+                peers = active_C - cutlass.Int32(1)
+                for lv in cutlass.range_constexpr(3):
+                    nbins_lv = cutlass.const_expr(LEVELS[lv][2])
+                    per_lv = cutlass.Int32(nbins_lv) >> log2_C
+                    m_h = _saddr(s_mbar, _MBAR_HIST + lv)
+                    _bar_init(m_h, cutlass.Int32(1))
+                    _bar_arrive_expect_tx(m_h, peers * per_lv * cutlass.Int32(4))
+                    m_c = _saddr(s_mbar, _MBAR_CHUNK + lv)
+                    _bar_init(m_c, cutlass.Int32(1))
+                    _bar_arrive_expect_tx(m_c, peers * cutlass.Int32(16))
+                    m_t = _saddr(s_mbar, _MBAR_THR + lv)
+                    _bar_init(m_t, cutlass.Int32(1))
+                    _bar_arrive_expect_tx(m_t, cutlass.Int32(16))
+                if rank == zero:
+                    _bar_init(_saddr(s_mbar, _MBAR_DONE), peers)
+                _fence_mbarrier_init()
             cute.arch.barrier()
-            # A level's first-bin word starts at its bin count (the third level's is reset below);
-            # the barrier after each level's pass orders this before its atomics.
-            if tid == zero:
-                s_info0[_I_LO] = cutlass.Int32(LEVELS[0][2])
-                s_info1[_I_LO] = cutlass.Int32(LEVELS[1][2])
+            # One entry rendezvous across all C CTAs overlaps with level-0 slice counting and
+            # guarantees every active CTA's mbarriers are resident before any DSMEM push.
+            cute.arch.cluster_arrive()
 
-            mode = cutlass.Int32(_NARROW)
-            need = top_k
-            pad_in = pad
-            prefix = cutlass.Uint32(0)
-            shift = cutlass.Int32(32)
-            a_total = zero  # columns above the prefix, over the row
-            my_above = zero  # of them in this slice
-            my_eq = zero  # this slice's columns sharing the prefix
-            count_cols = zero  # the row's columns sharing the prefix
-            for level in cutlass.range_constexpr(3):
-                sh, mask, nbins = LEVELS[level]
-                s_hist = s_hists[level % 2]
-                s_info = s_infos[level % 2]
-                pad_digit = cutlass.const_expr((PAD_KEY >> sh) & mask)
-                if mode == cutlass.Int32(_NARROW):
-                    if cutlass.const_expr(level == 2):
-                        # The first level's buffers: every peer read them before the second
-                        # level's cluster barrier.
-                        if tid == zero:
-                            s_info[_I_LO] = cutlass.Int32(nbins)
-                        self._clear(s_hist, nbins, tid)
-                    neg = self._count_slice(row_addr, lo, hi, s_hist, level, prefix, tid)
-                    if neg > zero:
-                        self._count(s_info, cutlass.Int32(_I_NEG), neg)
-                    if (rank == zero) & (tid == zero) & (pad_in > zero):
-                        self._count(s_hist, cutlass.Int32(pad_digit), pad_in)
-                    cute.arch.barrier()
-                    self._publish(s_hist, nbins, need, s_info, s_warp, tid)
-                    cute.arch.cluster_arrive()
-                    cute.arch.cluster_wait()
-                    rlo, rcut, rneg = self._peer_range(s_info, s_peer, rank, tid)
-                    if rneg > zero:
-                        mode = cutlass.Int32(_FALLBACK)
-                    else:
-                        self._sum_range(s_hist, s_ghist, nbins, rlo, rcut, rank, tid)
-                        t, before, count = self._threshold(s_ghist, s_warp, s_thr, nbins, need, tid)
-                        below = self._split_at(s_hist, nbins, t, s_red, s_scal, tid)
-                        eq = s_scal[_S_EQN]
-                        pads_before = zero
-                        if cutlass.Int32(pad_digit) < t:
-                            pads_before = pad_in
-                        if cutlass.Int32(pad_digit) != t:
-                            pad_in = zero
-                        if rank == zero:
-                            below = below - pads_before
-                            eq = eq - pad_in
-                        a_total = a_total + before - pads_before
-                        need = need - before
-                        my_above = my_above + below
-                        my_eq = eq
-                        count_cols = count - pad_in
-                        prefix = prefix | (cutlass.Uint32(t) << sh)
-                        shift = cutlass.Int32(sh)
-                        if cutlass.const_expr(level == 2):
-                            mode = cutlass.Int32(_DIRECT)
-                        else:
-                            if count_cols <= cutlass.Int32(GATHER_CAPACITY):
-                                mode = cutlass.Int32(_GATHER)
+            lo = zero
+            hi = zero
+            pad = zero
+            if rank < active_C:
+                span = (end + active_C - cutlass.Int32(1)) >> log2_C
+                span = (span + cutlass.Int32(7)) // cutlass.Int32(8) * cutlass.Int32(8)
+                lo = rank * span
+                if lo > end:
+                    lo = end
+                hi = lo + span
+                if hi > end:
+                    hi = end
+                block = end // cutlass.Int32(PARTITIONS)
+                last = end - block * cutlass.Int32(PARTITIONS - 1)
+                if block < top_k:
+                    pad = cutlass.Int32(PARTITIONS - 1) * (top_k - block)
+                if last < top_k:
+                    pad = pad + top_k - last
 
-            if mode == cutlass.Int32(_FALLBACK):
-                part = rank
-                while part < cutlass.Int32(PARTITIONS):
-                    self._partition(
-                        logits, seq_lens, aux_indices, aux_logits, row, part,
-                        s_hists[0], s_out, s_lkey, s_lcol, s_warp, s_fb, tid,
-                    )  # fmt: skip
-                    cute.arch.barrier()
-                    part = part + cutlass.Int32(self.C)
-                cute.arch.fence_acq_rel_gpu()
-                cute.arch.cluster_arrive()
-                cute.arch.cluster_wait()
-                if rank == zero:
-                    self._merge(
-                        aux_indices, aux_logits, out, row, s_hists[0], s_out, s_lkey, s_lcol, s_warp,
-                        s_fb, tid,
-                    )  # fmt: skip
-            else:
-                gather = mode == cutlass.Int32(_GATHER)
-                if tid == zero:
-                    if my_above > zero:
-                        s_scal[_S_BASE_A] = _atom_add_cluster(
-                            _mapa(_saddr(s_cnt, _C_ABOVE), zero), my_above
-                        )
-                    if my_eq > zero:
-                        slot = cutlass.Int32(_C_TIE)
-                        if gather:
-                            slot = cutlass.Int32(_C_LIST)
-                        s_scal[_S_BASE_E] = _atom_add_cluster(
-                            _mapa(_saddr(s_cnt, slot), zero), my_eq
-                        )
+                neg0 = self._count_slice(row_addr, lo, hi, s_hist, 0, cutlass.Uint32(0), tid)
+                if neg0 > zero:
+                    self._count(s_scal, cutlass.Int32(_S_NEG), neg0)
+                pad_d0 = cutlass.const_expr((PAD_KEY >> LEVELS[0][0]) & LEVELS[0][1])
+                if (rank == zero) & (tid == zero) & (pad > zero):
+                    self._count(s_hist, cutlass.Int32(pad_d0), pad)
                 cute.arch.barrier()
-                take = need
-                if count_cols < take:
-                    take = count_cols
-                emit_eq = (my_eq > zero) & (gather | (s_scal[_S_BASE_E] < take))
-                if (my_above > zero) | emit_eq:
-                    self._emit_slice(
-                        row_addr, lo, hi, prefix, shift, gather, take, a_total, dst, s_lkey, s_lcol,
-                        s_scal, tid,
-                    )  # fmt: skip
-                cute.arch.cluster_arrive()
-                cute.arch.cluster_wait()
-                if rank == zero:
-                    written = take
-                    if gather:
-                        written = self._resolve_list(
-                            s_cnt[_C_LIST], need, pad_in, prefix, shift, a_total, dst, s_hists[0],
-                            s_lkey, s_lcol, s_warp, s_thr, s_scal, tid,
+
+            cute.arch.cluster_wait()
+
+            if rank < active_C:
+                mode = cutlass.Int32(_NARROW)
+                need = top_k
+                pad_in = pad
+                prefix = cutlass.Uint32(0)
+                shift = cutlass.Int32(32)
+                a_total = zero  # columns above the prefix, over the row
+                my_above = zero  # of them in this slice
+                my_eq = zero  # this slice's columns sharing the prefix
+                count_cols = zero  # the row's columns sharing the prefix
+
+                for level in cutlass.range_constexpr(3):
+                    sh, mask, nbins = LEVELS[level]
+                    pad_digit = cutlass.const_expr((PAD_KEY >> sh) & mask)
+                    if mode == cutlass.Int32(_NARROW):
+                        if cutlass.const_expr(level > 0):
+                            self._clear(s_hist, nbins, tid)
+                            self._count_slice(row_addr, lo, hi, s_hist, level, prefix, tid)
+                            if (rank == zero) & (tid == zero) & (pad_in > zero):
+                                self._count(s_hist, cutlass.Int32(pad_digit), pad_in)
+                            cute.arch.barrier()
+                        rneg, owner_cta, chunk_before, per_cta, per_shift = (
+                            self._push_and_reduce_hist(
+                                s_hist,
+                                s_slots,
+                                s_chunk,
+                                s_red,
+                                s_scal,
+                                s_mbar,
+                                nbins,
+                                level,
+                                active_C,
+                                log2_C,
+                                rank,
+                                need,
+                                tid,
+                            )
+                        )
+                        if rneg > zero:
+                            mode = cutlass.Int32(_FALLBACK)
+                        else:
+                            t, before, count = self._owner_threshold_bcast(
+                                s_slots, s_warp, s_thr, s_mbar, level, owner_cta, chunk_before,
+                                per_cta, per_shift, active_C, rank, need, tid,
+                            )  # fmt: skip
+                            below = self._split_at(s_hist, nbins, t, s_red, s_scal, tid)
+                            eq = s_scal[_S_EQN]
+                            pads_before = zero
+                            if cutlass.Int32(pad_digit) < t:
+                                pads_before = pad_in
+                            if cutlass.Int32(pad_digit) != t:
+                                pad_in = zero
+                            if rank == zero:
+                                below = below - pads_before
+                                eq = eq - pad_in
+                            a_total = a_total + before - pads_before
+                            need = need - before
+                            my_above = my_above + below
+                            my_eq = eq
+                            count_cols = count - pad_in
+                            prefix = prefix | (cutlass.Uint32(t) << sh)
+                            shift = cutlass.Int32(sh)
+                            if cutlass.const_expr(level == 2):
+                                mode = cutlass.Int32(_DIRECT)
+                            else:
+                                if count_cols <= cutlass.Int32(GATHER_CAPACITY):
+                                    mode = cutlass.Int32(_GATHER)
+
+                if mode == cutlass.Int32(_FALLBACK):
+                    part = rank
+                    while part < cutlass.Int32(PARTITIONS):
+                        self._partition(
+                            logits, seq_lens, aux_indices, aux_logits, row, part,
+                            s_hist, s_out, s_lkey, s_lcol, s_warp, s_fb, tid,
                         )  # fmt: skip
-                    k = a_total + written + tid
-                    while k < top_k:
-                        dst[k] = cutlass.Int32(-1)
-                        k = k + cutlass.Int32(self.T)
+                        cute.arch.barrier()
+                        part = part + active_C
+                    cute.arch.fence_acq_rel_gpu()
+                    cute.arch.barrier()
+                    if rank != zero:
+                        if tid == zero:
+                            _bar_arrive_cluster(_mapa(_saddr(s_mbar, _MBAR_DONE), zero))
+                    else:
+                        if tid == zero:
+                            mbar_d = _saddr(s_mbar, _MBAR_DONE)
+                            while not _bar_test_wait(mbar_d, zero):
+                                pass
+                        cute.arch.barrier()
+                        self._merge(
+                            aux_indices, aux_logits, out, row, s_hist, s_out, s_lkey, s_lcol,
+                            s_warp, s_fb, tid,
+                        )  # fmt: skip
+                else:
+                    gather = mode == cutlass.Int32(_GATHER)
+                    if tid == zero:
+                        if my_above > zero:
+                            s_scal[_S_BASE_A] = _atom_add_cluster(
+                                _mapa(_saddr(s_cnt, _C_ABOVE), zero), my_above
+                            )
+                        if my_eq > zero:
+                            cslot = cutlass.Int32(_C_TIE)
+                            if gather:
+                                cslot = cutlass.Int32(_C_LIST)
+                            s_scal[_S_BASE_E] = _atom_add_cluster(
+                                _mapa(_saddr(s_cnt, cslot), zero), my_eq
+                            )
+                    cute.arch.barrier()
+                    take = need
+                    if count_cols < take:
+                        take = count_cols
+                    emit_eq = (my_eq > zero) & (gather | (s_scal[_S_BASE_E] < take))
+                    if (my_above > zero) | emit_eq:
+                        self._emit_slice(
+                            row_addr, lo, hi, prefix, shift, gather, take, a_total, dst, s_lkey,
+                            s_lcol, s_scal, tid,
+                        )  # fmt: skip
+                        if gather:
+                            _fence_acq_rel_cluster()
+                    cute.arch.barrier()
+                    if rank != zero:
+                        if tid == zero:
+                            _bar_arrive_cluster(_mapa(_saddr(s_mbar, _MBAR_DONE), zero))
+                    else:
+                        if tid == zero:
+                            mbar_d = _saddr(s_mbar, _MBAR_DONE)
+                            while not _bar_test_wait(mbar_d, zero):
+                                pass
+                        cute.arch.barrier()
+                        written = take
+                        if gather:
+                            written = self._resolve_list(
+                                s_cnt[_C_LIST], need, pad_in, prefix, shift, a_total, dst,
+                                s_hist, s_lkey, s_lcol, s_warp, s_thr, s_scal, tid,
+                            )  # fmt: skip
+                        k = a_total + written + tid
+                        while k < top_k:
+                            dst[k] = cutlass.Int32(-1)
+                            k = k + cutlass.Int32(self.T)
 
     @cute.jit
     def __call__(

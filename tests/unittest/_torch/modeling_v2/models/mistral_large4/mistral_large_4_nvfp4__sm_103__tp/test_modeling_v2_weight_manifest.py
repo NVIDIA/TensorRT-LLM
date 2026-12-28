@@ -48,8 +48,8 @@ from tensorrt_llm.quantization.utils.fp8_utils import (
 
 pytestmark = pytest.mark.cpu_only
 
-#: The world sizes: tp4, four ranks on one node, and tp8, eight ranks over two.
-WORLDS = (4, 8)
+#: The world sizes: tp4 (1 node), tp8 (2 nodes), and tp16 (4 nodes).
+WORLDS = (4, 8, 16)
 #: GB300 nodes carry four devices.
 GPUS_PER_NODE = 4
 
@@ -103,6 +103,7 @@ _EXPERT_SUFFIXES = {
 _GEOMETRY = {
     4: SimpleNamespace(heads=16, dense=6144, shared=1536, inter=1536, vocab=51200),
     8: SimpleNamespace(heads=8, dense=3072, shared=768, inter=768, vocab=25600),
+    16: SimpleNamespace(heads=4, dense=1536, shared=384, inter=384, vocab=12800),
 }
 
 #: Each sliced expert parameter's source as stored (`[out, in/2]` codes, `[out, in/16]` block
@@ -121,6 +122,12 @@ _SLICED = {
         "fc1_s": ((6144, 384), 0, 768),
         "fc2_w": ((6144, 3072), 1, 384),
         "fc2_s": ((6144, 384), 1, 48),
+    },
+    16: {
+        "fc1_w": ((6144, 3072), 0, 384),
+        "fc1_s": ((6144, 384), 0, 384),
+        "fc2_w": ((6144, 3072), 1, 192),
+        "fc2_s": ((6144, 384), 1, 24),
     },
 }
 
@@ -219,6 +226,35 @@ _PER_RANK_SHARDED = {
         ("layers.N.shared_experts.w3.weight_scale", "F32", (48, 1, 48, 1), (6, 1, 48, 1)): 71,
         ("output.weight", "BF16", (204800, 6144), (25600, 6144)): 1,
     },
+    16: {
+        ("layers.N.attention.ssmax_scaling.b", "BF16", (64,), (4,)): 72,
+        ("layers.N.attention.ssmax_scaling.s", "BF16", (64,), (4,)): 72,
+        ("layers.N.attention.wkv_b.weight", "BF16", (12288, 512), (768, 512)): 54,
+        ("layers.N.attention.wkv_b.weight", "BF16", (16384, 512), (1024, 512)): 18,
+        ("layers.N.attention.wo.weight", "F8_E4M3", (6144, 8192), (6144, 512)): 72,
+        ("layers.N.attention.wo.weight_scale", "F32", (48, 1, 64, 1), (48, 1, 4, 1)): 72,
+        ("layers.N.attention.wq.weight", "F8_E4M3", (8192, 6144), (512, 6144)): 72,
+        ("layers.N.attention.wq.weight_scale", "F32", (64, 1, 48, 1), (4, 1, 48, 1)): 72,
+        ("layers.N.experts.E.w1.weight", "U8", (6144, 3072), (384, 3072)): 9088,
+        ("layers.N.experts.E.w1.weight_scale", "F8_E4M3", (6144, 384), (384, 384)): 9088,
+        ("layers.N.experts.E.w2.weight", "U8", (6144, 3072), (6144, 192)): 9088,
+        ("layers.N.experts.E.w2.weight_scale", "F8_E4M3", (6144, 384), (6144, 24)): 9088,
+        ("layers.N.experts.E.w3.weight", "U8", (6144, 3072), (384, 3072)): 9088,
+        ("layers.N.experts.E.w3.weight_scale", "F8_E4M3", (6144, 384), (384, 384)): 9088,
+        ("layers.N.feed_forward.w1.weight", "F8_E4M3", (24576, 6144), (1536, 6144)): 1,
+        ("layers.N.feed_forward.w1.weight_scale", "F32", (192, 1, 48, 1), (12, 1, 48, 1)): 1,
+        ("layers.N.feed_forward.w2.weight", "F8_E4M3", (6144, 24576), (6144, 1536)): 1,
+        ("layers.N.feed_forward.w2.weight_scale", "F32", (48, 1, 192, 1), (48, 1, 12, 1)): 1,
+        ("layers.N.feed_forward.w3.weight", "F8_E4M3", (24576, 6144), (1536, 6144)): 1,
+        ("layers.N.feed_forward.w3.weight_scale", "F32", (192, 1, 48, 1), (12, 1, 48, 1)): 1,
+        ("layers.N.shared_experts.w1.weight", "F8_E4M3", (6144, 6144), (384, 6144)): 71,
+        ("layers.N.shared_experts.w1.weight_scale", "F32", (48, 1, 48, 1), (3, 1, 48, 1)): 71,
+        ("layers.N.shared_experts.w2.weight", "F8_E4M3", (6144, 6144), (6144, 384)): 71,
+        ("layers.N.shared_experts.w2.weight_scale", "F32", (48, 1, 48, 1), (48, 1, 3, 1)): 71,
+        ("layers.N.shared_experts.w3.weight", "F8_E4M3", (6144, 6144), (384, 6144)): 71,
+        ("layers.N.shared_experts.w3.weight_scale", "F32", (48, 1, 48, 1), (3, 1, 48, 1)): 71,
+        ("output.weight", "BF16", (204800, 6144), (12800, 6144)): 1,
+    },
 }
 #: Besides, every rank reads the BF16 vision tower whole -- encoder, pre-projector norm, patch
 #: merger and language adapter -- at either size: 276 keys, the transformer's 9 on each of its 30
@@ -250,7 +286,7 @@ _PER_RANK = {
 }
 
 #: The language model and routed experts in GiB, to the second decimal: (rank, routed experts).
-_RANK_GIB = {4: (143.24, 134.79), 8: (73.61, 67.39)}
+_RANK_GIB = {4: (143.24, 134.79), 8: (73.61, 67.39), 16: (38.80, 33.70)}
 
 
 @pytest.fixture(autouse=True)
@@ -511,6 +547,7 @@ def test_layer_sets_and_per_rank_shapes(world, rank):
     per_expert, expert_bytes, low, high = {
         4: (15925248, 144_728_727_096, 143.24, 143.30),
         8: (7962624, 72_364_400_184, 73.61, 73.66),
+        16: (3981312, 36_182_236_728, 38.79, 38.85),
     }[world]
     nbytes = {k: p.numel() * p.element_size() for k, p in declared.items()}
     experts = sum(n for k, n in nbytes.items() if _role(k) in _EXPERT_PARAMS)
@@ -599,6 +636,12 @@ def test_the_per_rank_slices_are_laid_out_unpadded(world):
             "fc2_w": (6144, 384),
             "fc2_s": (6144, 48),
         },
+        16: {
+            "fc1_w": (768, 3072),
+            "fc1_s": (768, 384),
+            "fc2_w": (6144, 192),
+            "fc2_s": (6144, 24),
+        },
     }[world]
     laid_out = {}
     for entry in W.MODEL_WEIGHTS.WEIGHTS:
@@ -660,6 +703,13 @@ _TINY = {
         num_attention_heads=16,
         n_routed_experts=16,
         moe_intermediate_size=1024,
+        intermediate_size=6144,
+    ),
+    16: dict(
+        _TINY_COMMON,
+        num_attention_heads=32,
+        n_routed_experts=32,
+        moe_intermediate_size=2048,
         intermediate_size=6144,
     ),
 }
@@ -889,7 +939,7 @@ def test_tiny_scale_operands_cover_whole_and_partial_words(world):
     last word, which the values test below compares whole. Every rank holds all 8 (tp4) or 16
     (tp8) experts, each at its 128-wide slice."""
     d = W.MODEL_WEIGHTS.dims(_core(_TINY[world], world, 0))
-    experts, dense, dense_words = {4: (8, 256, 1), 8: (16, 768, 2)}[world]
+    experts, dense, dense_words = {4: (8, 256, 1), 8: (16, 768, 2), 16: (32, 384, 1)}[world]
     assert (d.heads, d.dense_inter, d.shared_inter) == (2, dense, 128)
     assert (d.local_experts, d.expert_offset, d.moe_inter) == (experts, 0, _TINY_INTER)
     with torch.device("meta"):
@@ -1515,7 +1565,9 @@ def test_tiny_load_refuses_a_two_dimensional_fp8_scale(world):
 
 
 @pytest.mark.parametrize(
-    "world, expert", [(4, 0), (4, 6), (8, 0), (8, 13)], ids=["tp4-0", "tp4-6", "tp8-0", "tp8-13"]
+    "world, expert",
+    [(4, 0), (4, 6), (8, 0), (8, 13), (16, 0), (16, 29)],
+    ids=["tp4-0", "tp4-6", "tp8-0", "tp8-13", "tp16-0", "tp16-29"],
 )
 @pytest.mark.parametrize("scalar", ["weight_scale_2", "input_scale"])
 def test_tiny_load_refuses_w1_and_w3_scalars_that_differ(world, expert, scalar):
@@ -1583,7 +1635,7 @@ def test_ue8m0_assert(value, exact):
             WT._assert_ue8m0(s)
 
 
-@pytest.mark.parametrize("world", [4, 8])
+@pytest.mark.parametrize("world", [4, 8, 16])
 def test_native_dspark_manifest_shards_and_off_coverage(world):
     native = {
         "n_layers": 3,
@@ -1598,11 +1650,10 @@ def test_native_dspark_manifest_shards_and_off_coverage(world):
         "wq": (8192, 6144, 0),
         "wkv_b": (12288, 512, 0),
         "wo": (6144, 8192, 1),
-        "w1": (24576, 6144, 0),
-        "w3": (24576, 6144, 0),
         "w2": (6144, 24576, 1),
     }
-    shards = {key: [] for key in projections}
+    shards = {key: [] for key in (*projections, "w1", "w3", "target_proj", "markov_out")}
+    dense_inter = 24576 // world
     for rank in range(world):
         core = _core(_CONFIG, world=world, rank=rank)
         off = W.MODEL_WEIGHTS.manifest(core)
@@ -1611,16 +1662,26 @@ def test_native_dspark_manifest_shards_and_off_coverage(world):
         )
         manifest = W.MODEL_WEIGHTS.manifest(core)
         added = set(manifest) - set(off)
-        assert len(added) == 38
-        keys = {manifest[name][0][0] for name in added}
+        assert len(added) == 35
+        keys = {src[0] for name in added for src in manifest[name]}
         assert len(keys) == 38 and all(key.startswith("mtp_dspark.") for key in keys)
         assert not keys.intersection(W.MODEL_WEIGHTS.expected_unconsumed(core, dict.fromkeys(keys)))
         with torch.device("meta"):
             declared = W.MODEL_WEIGHTS.declare(W.MODEL_WEIGHTS.dims(core))
-        assert tuple(declared["draft_target_projection"].shape) == (6144, 30720)
+        assert tuple(declared["draft_target_projection"].shape) == (6144, 30720 // world)
+        assert tuple(declared["draft_markov_output"].shape) == (204800 // world, 512)
         assert tuple(declared["draft_joint"].shape) == (1536, 7168)
         assert tuple(declared["draft_joint_bias"].shape) == (1536,)
         assert tuple(declared["draft_mask"].shape) == (2, 6144)
+        for layer_idx in range(3):
+            name = f"l{layer_idx}_draft_w13"
+            assert tuple(declared[name].shape) == (2 * dense_inter, 6144)
+            sources = manifest[name]
+            assert len(sources) == 2
+            assert sources[0][0] == f"mtp_dspark.backbone.layers.{layer_idx}.feed_forward.w1.weight"
+            assert sources[0][1] == (slice(0, dense_inter),)
+            assert sources[1][0] == f"mtp_dspark.backbone.layers.{layer_idx}.feed_forward.w3.weight"
+            assert sources[1][1] == (slice(dense_inter, 2 * dense_inter),)
         assert all(declared[name].dtype == torch.bfloat16 for name in added)
         for role, (rows, cols, axis) in projections.items():
             ids = torch.arange((rows, cols)[axis])
@@ -1632,12 +1693,34 @@ def test_native_dspark_manifest_shards_and_off_coverage(world):
             sliced = source if shard is None else shard(source)
             assert tuple(sliced.shape) == tuple(declared[f"l0_draft_{role}"].shape)
             shards[role].append(sliced[:, 0] if axis == 0 else sliced[0])
+        w13_src = torch.arange(24576)[:, None].expand(24576, 6144)
+        for idx, role in enumerate(("w1", "w3")):
+            _, _, transform, shard = manifest["l0_draft_w13"][idx]
+            assert transform is None and shard is not None
+            sliced = shard(w13_src)
+            assert tuple(sliced.shape) == (dense_inter, 6144)
+            shards[role].append(sliced[:, 0])
+        _, index, transform, shard = manifest["draft_target_projection"][0]
+        assert index is None and transform is None and shard is not None
+        tp_sliced = shard(torch.arange(30720)[None, :].expand(6144, 30720))
+        assert tuple(tp_sliced.shape) == tuple(declared["draft_target_projection"].shape)
+        shards["target_proj"].append(tp_sliced[0])
+        _, index, transform, shard = manifest["draft_markov_output"][0]
+        assert index is None and transform is None and shard is not None
+        mo_sliced = shard(torch.arange(204800)[:, None].expand(204800, 512))
+        assert tuple(mo_sliced.shape) == tuple(declared["draft_markov_output"].shape)
+        shards["markov_out"].append(mo_sliced[:, 0])
         core.model_config.spec_config = None
         assert keys.issubset(W.MODEL_WEIGHTS.expected_unconsumed(core, dict.fromkeys(keys)))
+    expected_lengths = {
+        **{role: (rows, cols)[axis] for role, (rows, cols, axis) in projections.items()},
+        "w1": 24576,
+        "w3": 24576,
+        "target_proj": 30720,
+        "markov_out": 204800,
+    }
     for role, parts in shards.items():
-        rows, cols, axis = projections[role]
-        expected = torch.arange((rows, cols)[axis])
-        torch.testing.assert_close(torch.cat(parts), expected)
+        torch.testing.assert_close(torch.cat(parts), torch.arange(expected_lengths[role]))
 
 
 def test_initialize_dummy_weights_populates_int32_fp8_scales():
@@ -1690,3 +1773,66 @@ def test_initialize_dummy_weights_populates_int32_fp8_scales():
         assert bool((stub.w["l0_mlp_gu_s"].data == 0x7F7F7F7F).all()), cls.__name__
         assert bool((stub.w["l0_wo_s"].data == 0x7F7F7F7F).all()), cls.__name__
         assert torch.equal(_decode_sf(stub.w["l0_mlp_gu_s"].data, 4, 8), torch.ones((4, 8)))
+
+
+def test_sm103_tp_dual_fp8_scale_views_preserve_deepgemm_and_r128c4():
+    """SM103 TP dual scale preparation preserves MN-major int32 scales and derives exact R128c4."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.gemm.ml4_mx_gemv import (  # noqa: E501
+        prepare_r128c4_weight_scale,
+        r128c4_to_deepgemm_weight_scale,
+    )
+
+    gen = torch.Generator().manual_seed(7)
+    for n_blk, k_blk in ((16, 48), (48, 16), (48, 6), (32, 48)):
+        exps = torch.randint(-12, 8, (n_blk, k_blk), generator=gen)
+        grid = torch.ldexp(torch.ones((n_blk, k_blk), dtype=torch.float32), exps)
+        storage = _packed(grid)
+        dg_view = storage.t()
+        r128c4 = prepare_r128c4_weight_scale(dg_view, k_blk * 128)
+        assert r128c4.dtype == torch.uint8 and r128c4.numel() == (n_blk * 128) * (k_blk * 4)
+        recovered = r128c4_to_deepgemm_weight_scale(r128c4, n_blk * 128, k_blk * 128)
+        assert recovered.stride() == dg_view.stride()
+        assert torch.equal(recovered, dg_view)
+
+
+def test_sm103_tp_shared_expert_r128c4_scale_roundtrip():
+    """Shared-expert packed MN-major int32 scales convert losslessly to R128c4 uint8."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__tp.ops.moe.ml4_moe_kernel import (  # noqa: E501
+        expand_fp8_128x128_scale_to_ue8m0_r128c4,
+        packed_ue8m0_to_r128c4,
+        r128c4_to_packed_ue8m0,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.gemm.ml4_mx_gemv import (  # noqa: E501
+        prepare_r128c4_weight_scale,
+    )
+
+    gen = torch.Generator().manual_seed(103)
+    for inter in (384, 768, 1536):
+        for n, k in ((2 * inter, 6144), (6144, inter)):
+            n_blk, k_blk = n // 128, k // 128
+            exps = torch.randint(-12, 8, (n_blk, k_blk), generator=gen)
+            grid = torch.ldexp(torch.ones((n_blk, k_blk), dtype=torch.float32), exps)
+            storage = _packed(grid)
+            dg_view = storage.t()
+            r128c4 = packed_ue8m0_to_r128c4(dg_view, k)
+            expected_r128c4, ok = expand_fp8_128x128_scale_to_ue8m0_r128c4(grid, n, k, strict=True)
+            assert ok and torch.equal(r128c4, expected_r128c4)
+            assert torch.equal(prepare_r128c4_weight_scale(dg_view, k).reshape(-1), r128c4)
+            recovered = r128c4_to_packed_ue8m0(r128c4, n, k)
+            assert recovered.stride() == (1, n)
+            assert torch.equal(recovered, dg_view)
+            assert torch.equal(packed_ue8m0_to_r128c4(recovered, k), r128c4)
+
+
+def test_sm103_tp_low_m_moe_cap_and_logits_gather():
+    """TP4 caps ml4_moe_engine at 4 tokens while TP8/TP16 keep 8; verify_rows=4..80 (C>=8), logits_gather=80."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__tp import (
+        modeling as tp_mod,
+    )
+
+    assert tp_mod._ml4_moe_engine_max_tokens(1536) == 4
+    assert tp_mod._ml4_moe_engine_max_tokens(768) == 8
+    assert tp_mod._ml4_moe_engine_max_tokens(384) == 8
+    assert tp_mod._TOPK_VERIFY_ROWS == tuple(range(4, 81, 4))
+    assert not hasattr(tp_mod, "_TOPK_VERIFY_CLUSTERS")
+    assert tp_mod._LOGITS_GATHER_ROWS == 80

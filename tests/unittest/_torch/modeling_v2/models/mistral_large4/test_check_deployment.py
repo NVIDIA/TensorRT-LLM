@@ -18,6 +18,8 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.cache.cache_manag
     MistralLarge4CacheManager,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.runtime_hooks import (
+    MistralLarge4PerfCacheManager,
+    MistralLarge4SteadyDSABackend,
     build_dep_runtime_hooks,
     build_tep_runtime_hooks,
     build_tp_runtime_hooks,
@@ -96,7 +98,25 @@ def _llm_args(*, use_v2_kv: bool = True, kv_dtype: str = "auto", tpb: int = 32) 
 @pytest.mark.parametrize(
     "core_key, sm, mapping_spec, llm_kw, spec_cfg, match",
     [
-        # Coverage not duplicated in test_modeling_v2_routing.py: dep16, KV cache V2, bf16 KV.
+        # Accepted deployments across all 6 ModelCores (including SM103 DEP16 and SM103/SM107 TP16).
+        ("sm103_tep", (10, 3), ("tep", 4, {}), {}, None, None),
+        ("sm103_tep", (10, 3), ("tep", 8, {}), {}, None, None),
+        ("sm103_dep", (10, 3), ("dep", 4, {}), {}, None, None),
+        ("sm103_dep", (10, 3), ("dep", 8, {}), {}, None, None),
+        ("sm103_dep", (10, 3), ("dep", 16, {}), {}, None, None),
+        ("sm103_tp", (10, 3), ("tp", 4, {}), {}, None, None),
+        ("sm103_tp", (10, 3), ("tp", 8, {}), {}, None, None),
+        ("sm103_tp", (10, 3), ("tp", 16, {}), {}, None, None),
+        ("sm107_tep", (10, 7), ("tep", 4, {}), {}, None, None),
+        ("sm107_tep", (10, 7), ("tep", 8, {}), {}, None, None),
+        ("sm107_dep", (10, 7), ("dep", 4, {}), {}, None, None),
+        ("sm107_dep", (10, 7), ("dep", 8, {}), {}, None, None),
+        ("sm107_tp", (10, 7), ("tp", 4, {}), {}, None, None),
+        ("sm107_tp", (10, 7), ("tp", 8, {}), {}, None, None),
+        ("sm107_tp", (10, 7), ("tp", 16, {}), {}, None, None),
+        # Rejected deployments: SM mismatch, unsupported world/layout, KV cache, spec.
+        ("sm107_tp", (10, 3), ("tp", 4, {}), {}, None, "sm_107"),
+        ("sm103_tep", (10, 3), ("tep", 16, {}), {}, None, r"world_size=16"),
         ("sm107_dep", (10, 7), ("dep", 16, {}), {}, None, r"world_size=16"),
         (
             "sm107_dep",
@@ -110,19 +130,22 @@ def _llm_args(*, use_v2_kv: bool = True, kv_dtype: str = "auto", tpb: int = 32) 
     ],
 )
 def test_check_deployment_matrix(core_key, sm, mapping_spec, llm_kw, spec_cfg, match) -> None:
-    """`check_deployment` rejects unsupported world/KV-cache settings before weight loading."""
+    """`check_deployment` accepts valid deployments and rejects unsupported settings before weight loading."""
     cls = _core_cls(core_key)
     layout, world, extra = mapping_spec
     m = _mapping(layout, world, **extra)
     mc = _model_cfg(m, spec_config=spec_cfg)
     args = _llm_args(**llm_kw)
-    with pytest.raises(NoTarget, match=match):
+    if match is None:
         cls.check_deployment(mc, args, sm)
+    else:
+        with pytest.raises(NoTarget, match=match):
+            cls.check_deployment(mc, args, sm)
 
 
 def test_runtime_hooks_builders_preserve_cache_manager() -> None:
-    """Family runtime-hooks builders wire `MistralLarge4CacheManager`, fused spec-offset op,
-    and orthogonal non-legacy switches while leaving legacy step-input packing disabled."""
+    """Family runtime-hooks builders wire `MistralLarge4CacheManager` by default and enable
+    `MistralLarge4PerfCacheManager` + steady decode hooks when `perf_hooks=True`."""
     mapping = SimpleNamespace(local_rank=1, enable_attention_dp=True)
 
     for hooks in (
@@ -147,8 +170,39 @@ def test_runtime_hooks_builders_preserve_cache_manager() -> None:
         assert hooks.h2d_changed_span is False
         assert hooks.steady_decode_prepare is False
         assert hooks.pack_spec_rng_uploads is False
-        assert not hasattr(hooks.executor_events, "disable_gc")
+        assert hooks.executor_events._disable_gc is False
         assert not hasattr(hooks.executor_events, "pin")
+
+    dep_graph = build_dep_runtime_hooks(mapping, use_cuda_graph=True, perf_hooks=True)
+    assert dep_graph.kv_cache_manager_cls is MistralLarge4PerfCacheManager
+    assert issubclass(dep_graph.kv_cache_manager_cls, MistralLarge4CacheManager)
+    assert dep_graph.attention_backend_cls is MistralLarge4SteadyDSABackend
+    assert dep_graph.executor_thread_pin_cores == 1
+    assert dep_graph.steady_decode_prepare is True
+    assert dep_graph.pack_spec_rng_uploads is True
+    assert dep_graph.spec_offsets_op is fused_spec_offsets_op
+    assert dep_graph.executor_events._disable_gc is False
+    assert not hasattr(dep_graph.executor_events, "pin")
+
+    dep_eager = build_dep_runtime_hooks(mapping, use_cuda_graph=False, perf_hooks=True)
+    assert dep_eager.kv_cache_manager_cls is MistralLarge4PerfCacheManager
+    assert issubclass(dep_eager.kv_cache_manager_cls, MistralLarge4CacheManager)
+    assert dep_eager.attention_backend_cls is None
+    assert dep_eager.executor_thread_pin_cores == 1
+    assert dep_eager.steady_decode_prepare is False
+    assert dep_eager.pack_spec_rng_uploads is False
+    assert dep_eager.pack_step_inputs is False
+    assert dep_eager.skip_unchanged_h2d is False
+    assert dep_eager.executor_events._disable_gc is False
+
+    for builder in (build_tp_runtime_hooks, build_tep_runtime_hooks):
+        hooks = builder(SimpleNamespace(local_rank=0), use_cuda_graph=True, perf_hooks=True)
+        assert hooks.kv_cache_manager_cls is MistralLarge4PerfCacheManager
+        assert issubclass(hooks.kv_cache_manager_cls, MistralLarge4CacheManager)
+        assert hooks.attention_backend_cls is MistralLarge4SteadyDSABackend
+        assert hooks.executor_thread_pin_cores == 1
+        assert hooks.steady_decode_prepare is True
+        assert hooks.spec_offsets_op is fused_spec_offsets_op
 
 
 def test_ml4_executor_events_gil_lifecycle() -> None:
@@ -171,6 +225,99 @@ def test_ml4_executor_events_gil_lifecycle() -> None:
         assert sys.getswitchinterval() == pytest.approx(prev)
     finally:
         sys.setswitchinterval(prev)
+
+
+def test_runtime_hooks_numa_fallback_helpers() -> None:
+    """NUMA pinned staging helpers return valid fallback shapes/values on CPU."""
+    assert rh.gpu_numa_node() is None or isinstance(rh.gpu_numa_node(), int)
+    assert rh.numa_node_cpus(0) is None or isinstance(rh.numa_node_cpus(0), set)
+    buf = rh.numa_pinned_empty(16, dtype=torch.int32, device=torch.device("cpu"), pin_memory=False)
+    assert buf.shape == (16,)
+    assert buf.dtype == torch.int32
+    assert buf.device.type == "cpu"
+    assert not buf.is_pinned()
+
+
+@pytest.mark.parametrize("mode", ["no_current", "no_generation", "with_generation"])
+def test_perf_cache_manager_block_offset_patcher_gating(monkeypatch, mode: str) -> None:
+    """Incremental block-offset patching activates only when H2DSkipCache exposes generation."""
+    mgr = object.__new__(MistralLarge4PerfCacheManager)
+    mgr.max_copy_beam_width = 1
+    mgr.kv_cache_type = None
+    mgr._use_per_layer_page_tables = False
+    mgr._page_table_materializer = SimpleNamespace(uses_device_expansion=False)
+    mgr.index_mapper = SimpleNamespace(
+        get_copy_index=lambda req_ids, num_ctx, beam, is_cross: torch.tensor([0], dtype=torch.int32)
+    )
+    mgr.host_kv_cache_block_offsets = torch.zeros(1, 2, 2, 4, dtype=torch.int32)
+    mgr._index_scale_ints = [1]
+    mgr._kv_offset_ints = [0]
+    mgr.index_scales = torch.tensor([1], dtype=torch.int32)
+    mgr.kv_offset = torch.tensor([0], dtype=torch.int32)
+    mgr._stream = SimpleNamespace(cuda_stream=0)
+    mgr._uncached_block_offset_gen = 0
+
+    patch_calls: list[tuple] = []
+    full_calls: list[int] = []
+    mgr._block_offset_patcher = SimpleNamespace(
+        copy_block_offsets=lambda *args, **kwargs: patch_calls.append(kwargs["cache_key"])
+    )
+    monkeypatch.setattr(
+        rh,
+        "copy_batch_block_offsets_to_device",
+        lambda *args, **kwargs: full_calls.append(len(args)),
+    )
+
+    if mode == "no_current":
+        monkeypatch.setattr(rh, "h2d_cache", SimpleNamespace())
+    elif mode == "no_generation":
+        cache_obj = SimpleNamespace()
+        monkeypatch.setattr(rh, "h2d_cache", SimpleNamespace(current=lambda: cache_obj))
+    else:
+        cache_obj = SimpleNamespace(generation=7)
+        monkeypatch.setattr(rh, "h2d_cache", SimpleNamespace(current=lambda: cache_obj))
+
+    dst = torch.zeros(1, 1, 2, 4, dtype=torch.int32)
+    mgr.copy_batch_block_offsets(dst, [42], beam_width=1, num_contexts=0, num_seqs=1)
+
+    if mode == "with_generation":
+        assert len(patch_calls) == 1
+        assert patch_calls[0][1] == 7
+        assert full_calls == []
+        assert mgr._uncached_block_offset_gen == 0
+    else:
+        assert patch_calls == []
+        assert len(full_calls) == 1
+        assert mgr._uncached_block_offset_gen == 1
+
+
+def test_block_offset_patcher_fences_staging_slots() -> None:
+    """Reusing a staging ring slot waits on its recorded completion event."""
+    patcher = rh._IncrementalBlockOffsetPatcher()
+    synced: list[int] = []
+
+    class _FakeEvent:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.done = False
+
+        def query(self) -> bool:
+            return self.done
+
+        def synchronize(self) -> None:
+            synced.append(self.idx)
+            self.done = True
+
+    slot0, _ = patcher._get_stage(4, torch.device("cpu"))
+    assert slot0 == 0
+    patcher._stage_events[0] = _FakeEvent(0)
+    for expected in (1, 2, 3):
+        slot, _ = patcher._get_stage(4, torch.device("cpu"))
+        assert slot == expected
+    assert synced == []
+    reused, _ = patcher._get_stage(4, torch.device("cpu"))
+    assert reused == 0
+    assert synced == [0]
 
 
 def test_dspark_worker_keeps_pending_projection_on_embedding_error(monkeypatch) -> None:
@@ -1332,3 +1479,406 @@ def test_sm107_tp_logits_gather_checks_lm_head_output_dtype(monkeypatch) -> None
         else:
             assert shell._logits_gather is None
             assert built_calls == []
+
+
+def test_block_offset_patcher_span_128_and_slot_shadow_reuse() -> None:
+    """`_IncrementalBlockOffsetPatcher` allows spans up to 128 and reuses surviving slot shadows."""
+    import numpy as np
+
+    patcher = rh._IncrementalBlockOffsetPatcher()
+    assert patcher.BLOCK_OFFSET_MAX_SPAN == 128
+
+    src = np.full((1, 4, 1, 256), -1, dtype=np.int32)
+    src[0, 0, 0, :10] = np.arange(10, dtype=np.int32)
+    src[0, 1, 0, :20] = np.arange(20, 40, dtype=np.int32)
+    src[0, 2, 0, :5] = np.arange(50, 55, dtype=np.int32)
+    src[0, 3, 0, :12] = np.arange(70, 82, dtype=np.int32)
+
+    snap0, tails0 = patcher._build_snapshot(src, (0, 1, 2), 1, 3, -1)
+    assert tails0 == [[10, 20, 5]]
+
+    # Replace slot 1 with slot 3 while slots 0 and 2 survive unchanged.
+    snap1, tails1 = patcher._build_snapshot(
+        src, (0, 3, 2), 1, 3, -1, prev_slots=(0, 1, 2), prev_snap=snap0, prev_tails=tails0
+    )
+    assert tails1 == [[10, 12, 5]]
+    assert np.array_equal(snap1[0, 0], src[0, 0, 0])
+    assert np.array_equal(snap1[0, 1], src[0, 3, 0])
+    assert np.array_equal(snap1[0, 2], src[0, 2, 0])
+
+
+def test_steady_dsa_metadata_partial_churn_and_prompt_lens(monkeypatch) -> None:
+    """`MistralLarge4SteadyDSAMetadata` patches partial request-set churn without full `prepare()`."""
+    import numpy as np
+
+    from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+
+    md = object.__new__(rh.MistralLarge4SteadyDSAMetadata)
+    n_cols = 32
+    host_kv = torch.full((1, 6, 1, n_cols), -1, dtype=torch.int32)
+    host_kv[0, 0, 0, :3] = torch.tensor([10, 11, 12], dtype=torch.int32)
+    host_kv[0, 1, 0, :2] = torch.tensor([20, 21], dtype=torch.int32)
+    host_kv[0, 2, 0, :4] = torch.tensor([30, 31, 32, 33], dtype=torch.int32)
+    host_kv[0, 3, 0, :3] = torch.tensor([40, 41, 42], dtype=torch.int32)
+    host_kv[0, 4, 0, :5] = torch.tensor([50, 51, 52, 53, 54], dtype=torch.int32)
+
+    slot_map = {100: 0, 101: 1, 102: 2, 103: 3, 104: 4}
+
+    class _FakeMapper:
+        def get_copy_index(self, req_ids, _num_ctx, _beam):
+            return torch.tensor([slot_map[r] for r in req_ids], dtype=torch.int32)
+
+    kv_copy_reqs: list[list[int]] = []
+
+    class _FakeCacheMgr:
+        host_kv_cache_block_offsets = host_kv
+        index_mapper = _FakeMapper()
+        tokens_per_block = 64
+        max_seq_len = 2048
+        num_blocks = 128
+        indexer_k_cache_page_scale = 2
+
+        def copy_batch_block_offsets(self, _dst, req_ids, *_args, **_kw):
+            kv_copy_reqs.append(list(req_ids))
+
+    raw_init = np.stack(
+        [host_kv.numpy()[0, slot_map[r], 0, :] for r in (100, 101, 102, 103)], axis=0
+    ).copy()
+    md.__dict__.update(
+        _ml4_steady_dsa_snapshot=rh._SteadyDsaSnapshot(
+            request_ids=(100, 101, 102, 103),
+            raw_blocks=raw_init,
+            num_blocks=[3, 2, 4, 3],
+            max_blocks=4,
+            tokens_per_step=4,
+        ),
+        _ml4_bt_stage_ring=[],
+        _ml4_bt_stage_events=[],
+        _ml4_bt_stage_idx=0,
+        _ml4_bt_stage_cap=0,
+        kv_cache_manager=_FakeCacheMgr(),
+        draft_kv_cache_manager=None,
+        _num_contexts=0,
+        _num_generations=4,
+        _seq_lens=torch.ones(4, dtype=torch.int32),
+        sparse_offload_state=None,
+        request_ids=[100, 104, 102, 103],
+        kv_cache_params=SimpleNamespace(num_extra_kv_tokens=0),
+        enable_indexer_skip=False,
+        num_sparse_topk=2048,
+        enable_context_mla_with_cached_kv=False,
+        kv_lens=torch.zeros(4, dtype=torch.int32),
+        kv_lens_cuda=torch.zeros(4, dtype=torch.int32),
+        prompt_lens_cpu=torch.zeros(4, dtype=torch.int32),
+        prompt_lens_cuda=torch.zeros(4, dtype=torch.int32),
+        host_total_kv_lens=torch.zeros(2, dtype=torch.int64),
+        host_request_types=torch.zeros(4, dtype=torch.int32),
+        kv_cache_block_offsets=torch.zeros((1, 4, 2, n_cols), dtype=torch.int32),
+        host_indexer_k_cache_block_offsets=torch.zeros((4, n_cols), dtype=torch.int32),
+        indexer_k_cache_block_offsets=torch.zeros((4, n_cols), dtype=torch.int32),
+        block_table=torch.full((4, n_cols), -1, dtype=torch.int32),
+        _steady_block_table_keys=(None, None),
+    )
+    # Pre-populate surviving rows to verify they stay intact while row 0 grows 1 block and row 1 churns.
+    for s, rid in enumerate((100, 101, 102, 103)):
+        row_vals = host_kv[0, slot_map[rid], 0].clamp(0, 127)
+        md.host_indexer_k_cache_block_offsets[s] = row_vals * 2
+        md.indexer_k_cache_block_offsets[s] = row_vals * 2
+        nb = [3, 2, 4, 3][s]
+        md.block_table[s, :nb] = row_vals[:nb]
+
+    # Surviving row 0 grows by 1 block; row 1 replaced by req 104 (5 blocks).
+    host_kv[0, 0, 0, 3] = 13
+
+    monkeypatch.setattr(AttentionMetadata, "prepare", lambda _self: None)
+    monkeypatch.setattr(md, "_invalidate_mla_scheduler_buffers", lambda: None)
+    monkeypatch.setattr(md, "_invalidate_pool_view_cache", lambda: None)
+    monkeypatch.setattr(md, "_bind_runtime_views", lambda **_kw: None)
+    monkeypatch.setattr(rh, "get_model_extra_attrs", lambda: object())
+    monkeypatch.setattr(rh.h2d_cache, "forget", lambda _t: None)
+    monkeypatch.setattr(rh.step_inputs, "is_open", lambda: False)
+    monkeypatch.setattr(rh.step_inputs, "copy_", lambda dst, src: dst.copy_(src))
+    monkeypatch.setattr(rh, "maybe_pin_memory", lambda t: t)
+    monkeypatch.setattr(
+        md,
+        "prepare",
+        lambda: (_ for _ in ()).throw(AssertionError("should not fall back to full prepare()")),
+    )
+
+    md.prepare_steady_decode_step([256, 320, 256, 192], prompt_lens=[200, 300, 210, 150])
+    assert md._ml4_steady_dsa_snapshot.request_ids == (100, 104, 102, 103)
+    assert md._ml4_steady_dsa_snapshot.max_blocks == 5
+    assert md.prompt_lens_cpu.tolist() == [200, 300, 210, 150]
+    assert kv_copy_reqs == [[100, 104, 102, 103]]
+    # Row 0 got its 4th block patched; column 4 padded to -1 because max_blocks grew 4 -> 5.
+    assert md.indexer_k_cache_block_offsets[0, :4].tolist() == [20, 22, 24, 26]
+    assert md.block_table[0, :5].tolist() == [10, 11, 12, 13, -1]
+    # Row 1 got full req 104 blocks [50..54] (scaled x2 for indexer).
+    assert md.indexer_k_cache_block_offsets[1, :5].tolist() == [100, 102, 104, 106, 108]
+    assert md.block_table[1, :5].tolist() == [50, 51, 52, 53, 54]
+    # Surviving rows 2 & 3 kept their blocks and got column 4 padded to -1.
+    assert md.block_table[2, :5].tolist() == [30, 31, 32, 33, -1]
+    assert md.block_table[3, :5].tolist() == [40, 41, 42, -1, -1]
+
+    # Replacing all 4 requests must reject partial churn and return False.
+    md.request_ids = [200, 201, 202, 203]
+    assert md._try_prepare_steady_dsa([128, 128, 128, 128]) is False
+
+    # Missing `sparse_offload_state` attribute (e.g. partial __dict__ fixture) must not AttributeError.
+    del md.__dict__["sparse_offload_state"]
+    md.request_ids = [100, 104, 102, 103]
+    assert md._try_prepare_steady_dsa([256, 320, 256, 192]) is True
+
+
+def test_steady_dsa_metadata_b1_single_slot_churn_and_shrink(monkeypatch) -> None:
+    """`MistralLarge4SteadyDSAMetadata` fast-paths b=1 request swaps, shrinks max_blocks, and honors safety guards."""
+    import numpy as np
+
+    from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+
+    md = object.__new__(rh.MistralLarge4SteadyDSAMetadata)
+    n_cols = 32
+    host_kv = torch.full((1, 4, 1, n_cols), -1, dtype=torch.int32)
+    host_kv[0, 0, 0, :5] = torch.tensor([10, 11, 12, 13, 14], dtype=torch.int32)
+    host_kv[0, 1, 0, :2] = torch.tensor([40, 41], dtype=torch.int32)
+    slot_map = {100: 0, 104: 1}
+
+    class _FakeMapper:
+        def get_copy_index(self, req_ids, _num_ctx, _beam):
+            return torch.tensor([slot_map[r] for r in req_ids], dtype=torch.int32)
+
+    class _FakeCacheMgr:
+        host_kv_cache_block_offsets = host_kv
+        index_mapper = _FakeMapper()
+        tokens_per_block = 64
+        max_seq_len = 2048
+        num_blocks = 128
+        indexer_k_cache_page_scale = 2
+
+        def copy_batch_block_offsets(self, *_args, **_kw):
+            return None
+
+    raw_init = np.stack([host_kv.numpy()[0, slot_map[100], 0, :]], axis=0).copy()
+    md.__dict__.update(
+        _ml4_steady_dsa_snapshot=rh._SteadyDsaSnapshot(
+            request_ids=(100,),
+            raw_blocks=raw_init,
+            num_blocks=[5],
+            max_blocks=5,
+            tokens_per_step=4,
+        ),
+        _ml4_bt_stage_ring=[],
+        _ml4_bt_stage_events=[],
+        _ml4_bt_stage_idx=0,
+        _ml4_bt_stage_cap=0,
+        kv_cache_manager=_FakeCacheMgr(),
+        draft_kv_cache_manager=None,
+        _num_contexts=0,
+        _num_generations=1,
+        _seq_lens=torch.ones(1, dtype=torch.int32),
+        sparse_offload_state=None,
+        request_ids=[104],
+        kv_cache_params=SimpleNamespace(num_extra_kv_tokens=0),
+        enable_indexer_skip=False,
+        num_sparse_topk=2048,
+        enable_context_mla_with_cached_kv=False,
+        kv_lens=torch.zeros(1, dtype=torch.int32),
+        kv_lens_cuda=torch.zeros(1, dtype=torch.int32),
+        prompt_lens_cpu=torch.zeros(1, dtype=torch.int32),
+        prompt_lens_cuda=torch.zeros(1, dtype=torch.int32),
+        host_total_kv_lens=torch.zeros(2, dtype=torch.int64),
+        host_request_types=torch.zeros(1, dtype=torch.int32),
+        kv_cache_block_offsets=torch.zeros((1, 1, 2, n_cols), dtype=torch.int32),
+        host_indexer_k_cache_block_offsets=torch.zeros((1, n_cols), dtype=torch.int32),
+        indexer_k_cache_block_offsets=torch.zeros((1, n_cols), dtype=torch.int32),
+        block_table=torch.full((1, n_cols), -1, dtype=torch.int32),
+        _steady_block_table_keys=(None, None),
+    )
+    md.block_table[0, :5] = torch.tensor([10, 11, 12, 13, 14], dtype=torch.int32)
+
+    monkeypatch.setattr(AttentionMetadata, "prepare", lambda _self: None)
+    monkeypatch.setattr(md, "_invalidate_mla_scheduler_buffers", lambda: None)
+    monkeypatch.setattr(md, "_invalidate_pool_view_cache", lambda: None)
+    monkeypatch.setattr(md, "_bind_runtime_views", lambda **_kw: None)
+    monkeypatch.setattr(rh, "get_model_extra_attrs", lambda: object())
+    monkeypatch.setattr(rh.h2d_cache, "forget", lambda _t: None)
+    monkeypatch.setattr(rh.step_inputs, "is_open", lambda: False)
+    monkeypatch.setattr(rh.step_inputs, "copy_", lambda dst, src: dst.copy_(src))
+    monkeypatch.setattr(rh, "maybe_pin_memory", lambda t: t)
+    monkeypatch.setattr(
+        md,
+        "prepare",
+        lambda: (_ for _ in ()).throw(AssertionError("should not fall back to full prepare()")),
+    )
+
+    # b=1 shrink swap: 100 (5 blocks) -> 104 (2 blocks) writes -1 across [2:5] and shrinks max_blocks 5 -> 2.
+    md.prepare_steady_decode_step([128], prompt_lens=[120])
+    assert md._ml4_steady_dsa_snapshot.request_ids == (104,)
+    assert md._ml4_steady_dsa_snapshot.max_blocks == 2
+    assert md.prompt_lens_cpu.tolist() == [120]
+    assert md.indexer_k_cache_block_offsets[0, :2].tolist() == [80, 82]
+    assert md.block_table[0, :5].tolist() == [40, 41, -1, -1, -1]
+
+    # b=1 growth swap: 104 (2 blocks) -> 100 (5 blocks) restores all 5 blocks and grows max_blocks 2 -> 5.
+    md.request_ids = [100]
+    md.prepare_steady_decode_step([320], prompt_lens=[300])
+    assert md._ml4_steady_dsa_snapshot.request_ids == (100,)
+    assert md._ml4_steady_dsa_snapshot.max_blocks == 5
+    assert md.block_table[0, :5].tolist() == [10, 11, 12, 13, 14]
+    assert md.indexer_k_cache_block_offsets[0, :5].tolist() == [20, 22, 24, 26, 28]
+
+    # Safety guards: expanded buffers / DSL expansion / draft indexer table must reject steady fast path.
+    md.expand_for_dsl = True
+    assert md._try_prepare_steady_dsa([320]) is False
+    md.expand_for_dsl = False
+    md.use_expanded_buffers_for_mtp = True
+    assert md._try_prepare_steady_dsa([320]) is False
+    md.use_expanded_buffers_for_mtp = False
+    md.draft_indexer_k_cache_block_offsets = torch.zeros((1, n_cols), dtype=torch.int32)
+    assert md._try_prepare_steady_dsa([320]) is False
+    md.draft_indexer_k_cache_block_offsets = None
+
+    # `_ml4_ix_row_event` is synchronized before mutating `host_indexer_k_cache_block_offsets`
+    # in both `ix_patches` and `super().prepare()` fallback paths.
+    order: list[str] = []
+
+    class _FakeIxEvent:
+        def __init__(self, done: bool = False) -> None:
+            self.done = done
+            self.syncs = 0
+            self.records = 0
+
+        def query(self) -> bool:
+            return self.done
+
+        def synchronize(self) -> None:
+            self.syncs += 1
+            order.append("sync")
+            self.done = True
+
+        def record(self, _stream=None) -> None:
+            self.records += 1
+            order.append("record")
+            self.done = False
+
+    class _HostRowSpy:
+        def __init__(self, buf: torch.Tensor, ev_ref: list[_FakeIxEvent]) -> None:
+            self._buf, self._ev = buf, ev_ref
+
+        def __getitem__(self, key):
+            view, ev = self._buf[key], self._ev[0]
+
+            def _copy(src: torch.Tensor) -> torch.Tensor:
+                assert ev.done is True
+                order.append("write_host")
+                return view.copy_(src)
+
+            return SimpleNamespace(_view=view, copy_=_copy)
+
+    class _FakeCudaIx:
+        is_cuda = True
+        device = torch.device("cpu")
+
+        def __getitem__(self, key):
+            return dev_ix[key]
+
+    ev1 = _FakeIxEvent(done=False)
+    ev_ref = [ev1]
+    dev_ix = torch.zeros((1, n_cols), dtype=torch.int32)
+    md._ml4_ix_row_event = ev1
+    md.host_indexer_k_cache_block_offsets = _HostRowSpy(
+        torch.zeros((1, n_cols), dtype=torch.int32), ev_ref
+    )
+    md.indexer_k_cache_block_offsets = _FakeCudaIx()
+    monkeypatch.setattr(
+        rh.step_inputs, "copy_", lambda dst, src: dst.copy_(getattr(src, "_view", src))
+    )
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _dev=None: None)
+    host_kv[0, 0, 0, 5] = 15
+    assert md._try_prepare_steady_dsa([384]) is True
+    assert (
+        order == ["sync", "write_host", "record"]
+        and ev1.syncs == 1
+        and ev1.records == 1
+        and dev_ix[0, 5].item() == 30
+    )
+
+    order.clear()
+    host_kv[0, 0, 0, 6] = 16
+    assert md._try_prepare_steady_dsa([448]) is True
+    assert order == ["sync", "write_host", "record"] and ev1.syncs == 2 and ev1.records == 2
+
+    ev2 = _FakeIxEvent(done=False)
+    ev_ref[0] = md._ml4_ix_row_event = ev2
+    order.clear()
+    monkeypatch.delattr(md, "prepare")
+
+    def _fake_super_prepare(_self) -> None:
+        assert ev2.done is True
+        order.append("super_prepare")
+
+    monkeypatch.setattr(rh.DSAtrtllmAttentionMetadata, "prepare", _fake_super_prepare)
+    monkeypatch.setattr(md, "_can_snapshot_steady_dsa", lambda: False)
+    md.expand_for_dsl = True
+    md.prepare_steady_decode_step([448])
+    assert order == ["sync", "super_prepare"] and ev2.syncs == 1
+
+    ev3 = _FakeIxEvent(done=False)
+    md._ml4_ix_row_event = ev3
+    md.indexer_k_cache_block_offsets = dev_ix
+    md._wait_ix_row_event()
+    assert ev3.syncs == 0 and ev3.done is False
+
+
+def test_ml4_executor_events_gc_lifecycle_and_retention_priority_clamp() -> None:
+    """`Ml4ExecutorEvents` freezes/disables GC on SM103 TP/TEP (not DEP), restores cleanly, and elevates keep_prio."""
+    import gc
+
+    tp_hooks = rh.build_tp_runtime_hooks(SimpleNamespace(local_rank=0), perf_hooks=True)
+    dep_hooks = rh.build_dep_runtime_hooks(
+        SimpleNamespace(local_rank=0, enable_attention_dp=True), perf_hooks=True
+    )
+    assert tp_hooks.executor_events._disable_gc is True
+    assert dep_hooks.executor_events._disable_gc is False
+
+    was_enabled = gc.isenabled()
+    gc.enable()
+    events = rh.Ml4ExecutorEvents(freeze_gc=True, disable_gc=True)
+    try:
+        events.after_warmup()
+        assert gc.isenabled() is False
+        # Idempotent second call keeps previous enabled state intact for restore.
+        events.after_warmup()
+        assert gc.isenabled() is False
+        events.at_shutdown()
+        assert gc.isenabled() is True
+    finally:
+        if was_enabled:
+            gc.enable()
+        else:
+            gc.disable()
+
+    # Keep priority tracks cold_tier_offload_min_priority up to 100.
+    mgr = object.__new__(rh.MistralLarge4PerfCacheManager)
+    mgr.enable_block_reuse = True
+    mgr.is_draft = False
+    mgr.is_estimating_kv_cache = False
+    mgr._ml4_seen_conv_ids = {}
+    req = SimpleNamespace(
+        is_dummy=False,
+        prompt_len=32768,
+        py_conversation_params=SimpleNamespace(conversation_id="conv-nb4"),
+        py_retention_config=None,
+        kv_cache_retention_config=None,
+    )
+    mgr._ml4_cold_tier_offload_min_priority = 90
+    cfg90 = mgr._retention_config_for_request(req)
+    assert cfg90 is not None
+    assert cfg90.decode_retention_priority == 90
+    assert cfg90.token_range_retention_configs[0].priority == 90
+
+    mgr._ml4_cold_tier_offload_min_priority = 120
+    cfg100 = mgr._retention_config_for_request(req)
+    assert cfg100 is not None
+    assert cfg100.decode_retention_priority == 100
+    assert cfg100.token_range_retention_configs[0].priority == 100

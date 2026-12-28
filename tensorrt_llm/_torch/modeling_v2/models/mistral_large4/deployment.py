@@ -14,12 +14,23 @@ import it without CUDA or target native libraries.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional, Tuple
 
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..._router_index import NoTarget, engine_kv_cache_quant_algo
+from .ops.cache.sparse_layout import (
+    LOGICAL_MAX_SEQ_LEN,
+    SPARSE_HANDOFF_DEPTH_ENV,
+    SPARSE_PAGE_TOKENS,
+    SPARSE_PREFETCH_FOLLOWERS_ENV,
+    SUPPORTED_SPARSE_HANDOFF_DEPTHS,
+    requested_sparse_handoff_depth,
+    requested_sparse_prefetch_followers,
+    resolved_disagg_role,
+)
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
@@ -45,8 +56,8 @@ class CoreChecks:
 
 CORE_CHECKS: dict[str, CoreChecks] = {
     "mistral_large_4_nvfp4__sm_103__tep": CoreChecks(_SM103, "tep", (4, 8)),
-    "mistral_large_4_nvfp4__sm_103__dep": CoreChecks(_SM103, "dep", (4, 8)),
-    "mistral_large_4_nvfp4__sm_103__tp": CoreChecks(_SM103, "tp", (4, 8)),
+    "mistral_large_4_nvfp4__sm_103__dep": CoreChecks(_SM103, "dep", (4, 8, 16)),
+    "mistral_large_4_nvfp4__sm_103__tp": CoreChecks(_SM103, "tp", (4, 8, 16)),
     "mistral_large_4_nvfp4__sm_107__tep": CoreChecks(_SM107, "tep", (4, 8)),
     "mistral_large_4_nvfp4__sm_107__dep": CoreChecks(_SM107, "dep", (4, 8)),
     "mistral_large_4_nvfp4__sm_107__tp": CoreChecks(_SM107, "tp", (4, 8, 16)),
@@ -191,6 +202,142 @@ def _check_kv_cache(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs])
     return reasons
 
 
+def _check_sparse_handoff(
+    want: CoreChecks, model_config: ModelConfig, llm_args: Optional[TorchLlmArgs]
+) -> list[str]:
+    """Validate explicit ML4 multi-depth sparse handoff and GEN sparse offload before weight load."""
+    sparse_cfg = (
+        getattr(llm_args, "sparse_attention_config", None) if llm_args is not None else None
+    )
+    if sparse_cfg is None:
+        sparse_cfg = getattr(model_config, "sparse_attention_config", None)
+    offload_enabled = bool(
+        sparse_cfg is not None
+        and callable(getattr(sparse_cfg, "get_kv_cache_offload_config", None))
+        and sparse_cfg.get_kv_cache_offload_config() is not None
+    )
+    try:
+        depth = requested_sparse_handoff_depth()
+        prefetch = requested_sparse_prefetch_followers(handoff_depth=depth)
+    except ValueError as exc:
+        return [str(exc)]
+    explicit_prefetch_on = (os.environ.get(SPARSE_PREFETCH_FOLLOWERS_ENV) or "").strip() == "1"
+    if depth is None and not offload_enabled:
+        return []
+    reasons: list[str] = []
+    if depth not in SUPPORTED_SPARSE_HANDOFF_DEPTHS:
+        reasons.append(
+            f"ML4 sparse KV cache offload requires explicit opt-in "
+            f"{SPARSE_HANDOFF_DEPTH_ENV} in {SUPPORTED_SPARSE_HANDOFF_DEPTHS} on both matched "
+            "SM103 DEP CTX and GEN peers"
+        )
+    if want.sm != _SM103 or want.layout != "dep":
+        reasons.append(
+            f"ML4 sparse handoff is supported only on SM103 DEP, not sm_{want.sm[0]}{want.sm[1]} "
+            f"{want.layout}"
+        )
+    mapping = model_config.mapping
+    if getattr(mapping, "has_cp_helix", lambda: False)():
+        reasons.append("ML4 sparse handoff does not support Helix context parallelism")
+    if llm_args is not None:
+        transceiver = getattr(llm_args, "cache_transceiver_config", None)
+        backend = getattr(transceiver, "backend", None) if transceiver is not None else None
+        if transceiver is None or backend is None:
+            reasons.append(
+                "ML4 sparse handoff requires disaggregated serving "
+                "(cache_transceiver_config.backend)"
+            )
+        else:
+            if backend != "NIXL":
+                reasons.append(
+                    f"ML4 sparse handoff requires NIXL cache transceiver backend, got {backend!r}"
+                )
+            transceiver_runtime = getattr(transceiver, "transceiver_runtime", "PYTHON")
+            if transceiver_runtime is None or transceiver_runtime == "CPP":
+                reasons.append(
+                    "ML4 sparse handoff requires Python cache transceiver runtime "
+                    f"(transceiver_runtime != 'CPP'), got {transceiver_runtime!r}"
+                )
+        kv_cfg = getattr(llm_args, "kv_cache_config", None)
+        if kv_cfg is not None:
+            tpb = getattr(kv_cfg, "tokens_per_block", None)
+            if tpb != SPARSE_PAGE_TOKENS:
+                reasons.append(
+                    f"ML4 sparse handoff requires {SPARSE_PAGE_TOKENS}-token pages, got {tpb}"
+                )
+            if getattr(kv_cfg, "enable_kv_pool_rebalance", False):
+                reasons.append("ML4 sparse handoff does not support enable_kv_pool_rebalance")
+        max_beam = getattr(llm_args, "max_beam_width", 1)
+        if max_beam is not None and max_beam != 1:
+            reasons.append(f"ML4 sparse handoff requires single-beam execution, got {max_beam}")
+    max_seq = getattr(llm_args, "max_seq_len", None) if llm_args is not None else None
+    if max_seq is None:
+        max_seq = getattr(model_config, "max_seq_len", None)
+    if max_seq is None:
+        max_seq = getattr(model_config.pretrained_config, "max_position_embeddings", None)
+    if max_seq != LOGICAL_MAX_SEQ_LEN:
+        reasons.append(
+            f"ML4 sparse handoff requires unmodified logical max_seq_len={LOGICAL_MAX_SEQ_LEN}, "
+            f"got {max_seq}"
+        )
+    role = resolved_disagg_role()
+    if offload_enabled:
+        if role != "generation":
+            reasons.append(
+                "ML4 sparse offload requires TRTLLM_DISAGG_ROLE=generation (CTX stays dense)"
+            )
+        if llm_args is not None and getattr(llm_args, "kv_connector_config", None) is not None:
+            reasons.append("ML4 sparse GEN offload does not support kv_connector_config")
+        if llm_args is not None:
+            prompt_tail = getattr(llm_args, "gen_prompt_tail_tokens", None)
+            if prompt_tail is not None and prompt_tail > 0:
+                reasons.append(
+                    "ML4 sparse GEN offload does not support gen_prompt_tail_tokens > 0 "
+                    f"(got {prompt_tail}); omit gen_prompt_tail_tokens (None) on sparse GEN "
+                    "workers because sparse DecodeTarget cannot run context or mixed steps"
+                )
+        spec = model_config.spec_config
+        if (
+            spec is None
+            or not native_dspark(spec)
+            or getattr(spec, "max_total_draft_tokens", None) != 3
+            or getattr(spec, "draft_is_embedded_in_target", False)
+            or not getattr(spec, "_allow_separate_draft_kv_cache", False)
+        ):
+            reasons.append(
+                "ML4 sparse GEN offload requires native DSpark K=3 "
+                "(max_total_draft_tokens=3, non-embedded) with separate dense draft KV"
+            )
+        if sparse_cfg is not None:
+            if getattr(sparse_cfg, "indexer_k_dtype", "fp8") != "fp8":
+                reasons.append("ML4 sparse GEN offload requires FP8 indexer_k_dtype")
+            index_topk = getattr(sparse_cfg, "index_topk", None)
+            if index_topk is not None and index_topk != 2048:
+                reasons.append(f"ML4 sparse GEN offload requires index_topk=2048, got {index_topk}")
+    else:
+        if role != "context":
+            reasons.append(
+                f"{SPARSE_HANDOFF_DEPTH_ENV}={depth} without "
+                "enable_kv_cache_offload is valid only for dense CTX "
+                "(TRTLLM_DISAGG_ROLE=context); never run GEN dense as activated sparse"
+            )
+        if prefetch and explicit_prefetch_on:
+            reasons.append(
+                f"{SPARSE_PREFETCH_FOLLOWERS_ENV}=1 is valid only on sparse GEN "
+                "(enable_kv_cache_offload=True, TRTLLM_DISAGG_ROLE=generation); keep CTX dense "
+                "with prefetch disabled"
+            )
+    if not reasons:
+        from .ops.cache.cache_manager import _ml4_sparse_runtime_prerequisites_missing
+
+        missing = _ml4_sparse_runtime_prerequisites_missing(require_gen_apis=offload_enabled)
+        if missing:
+            reasons.append(
+                "ML4 sparse handoff is missing required components: " + ", ".join(missing)
+            )
+    return reasons
+
+
 def check_deployment(
     target_name: str,
     model_config: ModelConfig,
@@ -216,6 +363,7 @@ def check_deployment(
         )
     reasons.extend(_check_parallel(want, cfg, mapping))
     reasons.extend(_check_kv_cache(model_config, llm_args))
+    reasons.extend(_check_sparse_handoff(want, model_config, llm_args))
     if not native_dspark(model_config.spec_config):
         spec = model_config.spec_config
         name = "off" if spec is None else spec.spec_dec_mode.name

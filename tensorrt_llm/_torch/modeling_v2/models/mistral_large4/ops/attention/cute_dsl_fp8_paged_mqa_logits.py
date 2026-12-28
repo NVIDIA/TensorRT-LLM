@@ -4,10 +4,214 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
+
+import cutlass
+import cutlass.cute as cute
 import torch
 
-import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+from tensorrt_llm._torch.memory_buffer_utils import get_memory_buffers
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._fp8_paged_mqa_logits import (
+    Ml4FP8MQALogitsKernel,
+)
+from tensorrt_llm._utils import get_sm_version, is_sm_100f
+
+#: 64-bit L2::evict_first cache policy for streaming indexer K-cache TMA loads so logits
+#: written by MQA stay hot in L2 for the immediately following decode Top-K kernel.
+_L2_EVICT_FIRST_POLICY = 0x12F0000000000000
+
+_TORCH_TO_CUTLASS_DTYPE = {
+    torch.float16: cutlass.Float16,
+    torch.bfloat16: cutlass.BFloat16,
+    torch.float32: cutlass.Float32,
+}
+
+
+@lru_cache(maxsize=None)
+def _get_num_sms(device_id: int) -> int:
+    return torch.cuda.get_device_properties(device_id).multi_processor_count
+
+
+class _Ml4PagedMQALogitsRunner:
+    """Direct CuTe DSL FP8 paged MQA logits runner with configurable PDL and L2 cache policy."""
+
+    kernel_cache: dict[tuple, object] = {}
+
+    @classmethod
+    def _compile(
+        cls,
+        compute_block_kv: int,
+        phys_block_kv: int,
+        num_heads: int,
+        head_dim: int,
+        next_n: int,
+        num_sms: int,
+        num_epi_subtiles: int,
+        epi_dtype: torch.dtype,
+        acc_dtype: torch.dtype,
+        output_dtype: torch.dtype,
+        pdl: bool,
+        kv_cache_policy: int | None,
+    ) -> object:
+        key = (
+            compute_block_kv,
+            phys_block_kv,
+            num_heads,
+            head_dim,
+            next_n,
+            num_sms,
+            num_epi_subtiles,
+            epi_dtype,
+            acc_dtype,
+            output_dtype,
+            pdl,
+            kv_cache_policy,
+        )
+        compiled = cls.kernel_cache.get(key)
+        if compiled is not None:
+            return compiled
+
+        to_cutlass = _TORCH_TO_CUTLASS_DTYPE
+        N = next_n * num_heads
+        block_bytes = phys_block_kv * (head_dim + 4)
+
+        sym_num_phys_blocks = cute.sym_int()
+        sym_B = cute.sym_int()
+        max_ctx = cute.sym_int()
+        max_blocks_per_seq = cute.sym_int()
+        num_ctas = cute.sym_int()
+
+        kv_fake = cute.runtime.make_fake_tensor(
+            cutlass.Uint8, (sym_num_phys_blocks, block_bytes), stride=(cute.sym_int64(), 1)
+        )
+        w_dtype = cutlass.Float16 if epi_dtype == torch.float16 else to_cutlass[epi_dtype]
+        q_fake = cute.runtime.make_fake_compact_tensor(
+            cutlass.Uint8, (N, head_dim, sym_B), stride_order=(1, 0, 2)
+        )
+        w_fake = cute.runtime.make_fake_compact_tensor(w_dtype, (N, sym_B), stride_order=(0, 1))
+        logits_fake = cute.runtime.make_fake_tensor(
+            to_cutlass[output_dtype], (cute.sym_int(), max_ctx), stride=(cute.sym_int64(), 1)
+        )
+        bt_fake = cute.runtime.make_fake_compact_tensor(
+            cutlass.Int32, (sym_B, max_blocks_per_seq), stride_order=(1, 0)
+        )
+        cl_fake = cute.runtime.make_fake_compact_tensor(cutlass.Int32, (sym_B,), stride_order=(0,))
+        sm_fake = cute.runtime.make_fake_compact_tensor(
+            cutlass.Int32, (num_ctas, 2), stride_order=(1, 0)
+        )
+        fake_stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+
+        kernel = Ml4FP8MQALogitsKernel(
+            block_kv=compute_block_kv,
+            phys_block_kv=phys_block_kv,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            next_n=next_n,
+            num_sms=num_sms,
+            num_epi_subtiles=num_epi_subtiles,
+            epi_dtype=to_cutlass[epi_dtype],
+            acc_dtype=to_cutlass[acc_dtype],
+            output_dtype=to_cutlass[output_dtype],
+            pdl=pdl,
+            early_prologue=False,
+            kv_cache_policy=kv_cache_policy,
+        )
+        compiled = cute.compile(
+            kernel,
+            kv_fake,
+            q_fake,
+            w_fake,
+            logits_fake,
+            bt_fake,
+            cl_fake,
+            sm_fake,
+            cutlass.Int32(1),
+            cutlass.Int32(1),
+            fake_stream,
+            options="--enable-tvm-ffi",
+        )
+        cls.kernel_cache[key] = compiled
+        return compiled
+
+    @classmethod
+    def forward(
+        cls,
+        q: torch.Tensor,
+        kv_fused: torch.Tensor,
+        weights: torch.Tensor,
+        context_lens: torch.Tensor,
+        block_table: torch.Tensor,
+        schedule_meta: torch.Tensor,
+        max_context_len: int,
+        num_epi_subtiles: int = 1,
+        epi_dtype: torch.dtype = torch.float32,
+        acc_dtype: torch.dtype = torch.float32,
+        output_dtype: torch.dtype = torch.float32,
+        *,
+        pdl: bool = False,
+        kv_cache_policy: int | None = _L2_EVICT_FIRST_POLICY,
+    ) -> torch.Tensor:
+        if not is_sm_100f():
+            raise ValueError(
+                f"CuteDSL: SM version {get_sm_version()} is not supported. "
+                "CuteDSL FP8 Paged MQA Logits only supports SM 100 family."
+            )
+        B, next_n, H, D = q.shape
+        N = next_n * H
+        phys_block_kv = kv_fused.shape[1]
+        compute_block_kv = 128
+        num_phys_blocks = kv_fused.shape[0]
+        num_sms = _get_num_sms(q.device.index)
+
+        w_src = weights.half() if epi_dtype == torch.float16 else weights
+        q_3d = q.reshape(-1).as_strided((N, D, B), (D, 1, N * D))
+        w_2d = w_src.reshape(-1).as_strided((N, B), (1, N))
+        kv_flat = kv_fused.reshape(num_phys_blocks, -1)
+
+        split_kv = compute_block_kv * 2
+        aligned_max_ctx = ((max_context_len + split_kv - 1) // split_kv) * split_kv
+        logits = get_memory_buffers().get_buffer(
+            [B * next_n, aligned_max_ctx],
+            output_dtype,
+            buffer_name="cute_dsl_mqa_logits",
+            reserve_buffer=torch.cuda.is_current_stream_capturing(),
+        )
+        logits = logits[:, :max_context_len]
+
+        compiled = cls._compile(
+            compute_block_kv,
+            phys_block_kv,
+            H,
+            D,
+            next_n,
+            num_sms,
+            num_epi_subtiles,
+            epi_dtype,
+            acc_dtype,
+            output_dtype,
+            pdl,
+            kv_cache_policy,
+        )
+        q_for_ffi = (
+            q_3d.view(torch.uint8)
+            if q_3d.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+            else q_3d
+        )
+        compiled(
+            kv_flat,
+            q_for_ffi,
+            w_2d,
+            logits,
+            block_table,
+            context_lens,
+            schedule_meta,
+            num_phys_blocks,
+            B,
+        )
+        return logits
+
 
 #: Mistral Large 4's indexer: 32 heads of 128; the K cache holds 32 tokens per page,
 #: each as 128 fp8 bytes plus one fp32 scale (132 bytes). It scores
@@ -383,6 +587,9 @@ class CuteDslFp8PagedMqaLogits(OpWrapper):
     padding dummies), mixed steps, DSpark verify steps, and V2 manager paged pools.
     """
 
+    def __init__(self) -> None:
+        self._use_pdl = get_env_enable_pdl()
+
     def __call__(
         self,
         q: torch.Tensor,
@@ -397,7 +604,7 @@ class CuteDslFp8PagedMqaLogits(OpWrapper):
         acc_dtype: torch.dtype = torch.float32,
         output_dtype: torch.dtype = torch.float32,
     ) -> torch.Tensor:
-        return torch.ops.trtllm.cute_dsl_fp8_paged_mqa_logits(
+        return _Ml4PagedMQALogitsRunner.forward(
             q,
             kv_fused,
             weights,
@@ -405,10 +612,12 @@ class CuteDslFp8PagedMqaLogits(OpWrapper):
             block_table,
             schedule_meta,
             max_context_len,
-            num_epi_subtiles,
-            epi_dtype,
-            acc_dtype,
-            output_dtype,
+            num_epi_subtiles=num_epi_subtiles,
+            epi_dtype=epi_dtype,
+            acc_dtype=acc_dtype,
+            output_dtype=output_dtype,
+            pdl=self._use_pdl,
+            kv_cache_policy=_L2_EVICT_FIRST_POLICY,
         )
 
     @staticmethod

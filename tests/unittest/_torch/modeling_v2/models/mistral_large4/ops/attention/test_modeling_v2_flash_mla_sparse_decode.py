@@ -1007,3 +1007,12 @@ def test_topk_length_decode_and_guard() -> None:
     for bad in (tl.long(), tl[:-1], tl.cpu(), torch.stack([tl, tl], 1)[:, 0]):
         with pytest.raises(ValueError, match="topk_length"):
             op.is_valid(q, kv, idx, None, SCALE, None, topk_length=bad)
+
+    tl_sq4 = tl.view(len(kv_lens), 4).amax(dim=1).contiguous()
+    with validating(op):
+        sq4 = op(q, kv, idx, get_mla_metadata()[0], SCALE, None, topk_length=tl_sq4, s_q=4)
+    assert torch.equal(sq4.view(torch.int16), new.view(torch.int16))
+    ref_sq4 = op.reference(q, kv, idx, None, SCALE, None, topk_length=tl_sq4, s_q=4)
+    assert torch.equal(ref_sq4, op.reference(q, kv, idx, None, SCALE, None, topk_length=tl))
+    with pytest.raises(ValueError, match="topk_length"):
+        op.is_valid(q, kv, idx, None, SCALE, None, topk_length=tl, s_q=4)

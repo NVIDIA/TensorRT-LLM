@@ -7,6 +7,8 @@ reads."""
 
 from __future__ import annotations
 
+from typing import Optional
+
 import torch
 import triton
 import triton.language as tl
@@ -82,8 +84,11 @@ def _ssmax_fused_q_kernel(
     tail_ptr,  # bf16 [T, H, 64], unit stride over the last dim
     t_st,
     t_sh,
+    rope_table_ptr,  # fp32 [positions, 64]: 32 cos then 32 sin (unused when APPLY_ROPE=False)
+    max_pos,
     heads,
     ROPE: tl.constexpr,
+    APPLY_ROPE: tl.constexpr,
     HB: tl.constexpr,
     USE_PDL: tl.constexpr,
 ):
@@ -96,7 +101,8 @@ def _ssmax_fused_q_kernel(
         gdc_wait()
     # The chain of `ssmax_scaling`, one rounding per torch op: the position to fp32, + 1,
     # logf, rounded to bf16; then * s and + b, each rounded to bf16; then q * scale.
-    pos = tl.load(pos_ptr + t).to(tl.float32)
+    pos_raw = tl.load(pos_ptr + t)
+    pos = tl.maximum(pos_raw, 0).to(tl.float32)
     lp = _round_bf16(libdevice.log(pos + 1.0))
     s = _round_bf16(tl.load(s_ptr + h * s_st, mask=hmask, other=0.0).to(tl.float32))
     b = _round_bf16(tl.load(b_ptr + h * b_st, mask=hmask, other=0.0).to(tl.float32))
@@ -112,7 +118,19 @@ def _ssmax_fused_q_kernel(
     tl.store(o_row + 64, hi, mask=m2)
     t_row = tail_ptr + t * t_st + h[:, None].to(tl.int64) * t_sh + d[None, :]
     if ROPE:
-        tl.store(t_row, hi, mask=m2)
+        if APPLY_ROPE:
+            safe_pos = tl.minimum(tl.maximum(pos_raw.to(tl.int64), 0), max_pos)
+            half = tl.arange(0, 32)
+            qc = tl.load(rope_table_ptr + safe_pos * 64 + half)
+            qs = tl.load(rope_table_ptr + safe_pos * 64 + 32 + half)
+            q0, q1 = tl.split(tl.reshape(hi, [HB, 32, 2]))
+            q0 = q0.to(tl.float32)
+            q1 = q1.to(tl.float32)
+            r0 = (q0 * qc[None, :] - q1 * qs[None, :]).to(tl.bfloat16)
+            r1 = (q0 * qs[None, :] + q1 * qc[None, :]).to(tl.bfloat16)
+            tl.store(t_row, tl.reshape(tl.join(r0, r1), [HB, 64]), mask=m2)
+        else:
+            tl.store(t_row, hi, mask=m2)
     else:
         tl.store(t_row, tl.zeros([HB, 64], dtype=tl.bfloat16), mask=m2)
 
@@ -592,17 +610,23 @@ class SSMaxScalingFusedQ(OpWrapper):
         out: torch.Tensor,
         tail: torch.Tensor,
         rope: bool,
+        *,
+        rope_table: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         tokens, heads = q.shape[0], q.shape[1]
         if tokens == 0:
             return out
         hb = min(_HEADS_PER_PROGRAM, triton.next_power_of_2(heads))
         pdl = get_env_enable_pdl()
+        apply_rope = bool(rope) and rope_table is not None
+        table = rope_table if apply_rope else q
+        max_pos = rope_table.shape[0] - 1 if apply_rope else 0
         _ssmax_fused_q_kernel[(tokens, triton.cdiv(heads, hb))](
             q, q.stride(0), q.stride(1), positions, s, s.stride(0), b, b.stride(0),
-            out, out.stride(0), out.stride(1), tail, tail.stride(0), tail.stride(1), heads,
-            ROPE=bool(rope), HB=hb, USE_PDL=pdl, num_warps=4, launch_pdl=pdl,
-            enable_fp_fusion=False,
+            out, out.stride(0), out.stride(1), tail, tail.stride(0), tail.stride(1),
+            table, max_pos, heads,
+            ROPE=bool(rope), APPLY_ROPE=apply_rope, HB=hb, USE_PDL=pdl, num_warps=4,
+            launch_pdl=pdl, enable_fp_fusion=False,
         )  # fmt: skip
         return out
 
@@ -615,11 +639,24 @@ class SSMaxScalingFusedQ(OpWrapper):
         out: torch.Tensor,
         tail: torch.Tensor,
         rope: bool,
+        *,
+        rope_table: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Fresh ``(out, tail)``: `ssmax_scaling`'s reference chain, then its rope half or
-        zeros; `out` and `tail` are not read."""
+        """Fresh ``(out, tail)``: `ssmax_scaling`'s reference chain, then its rope half (optionally
+        rotated with `rope_table`) or zeros; `out` and `tail` are not read."""
         scaled = ssmax_scaling.reference(q, positions, s, b)
-        new_tail = scaled[..., HALF:].clone() if rope else torch.zeros_like(scaled[..., HALF:])
+        if not rope:
+            return scaled, torch.zeros_like(scaled[..., HALF:])
+        new_tail = scaled[..., HALF:].clone()
+        if rope_table is not None:
+            p = positions.long().clamp(0, rope_table.shape[0] - 1)
+            pair = new_tail.float().reshape(*new_tail.shape[:-1], HALF // 2, 2)
+            c = rope_table[p, : HALF // 2].unsqueeze(1)
+            s_t = rope_table[p, HALF // 2 :].unsqueeze(1)
+            rot = torch.stack(
+                [pair[..., 0] * c - pair[..., 1] * s_t, pair[..., 0] * s_t + pair[..., 1] * c], -1
+            )
+            new_tail = rot.reshape(new_tail.shape).to(torch.bfloat16)
         return scaled, new_tail
 
     def is_valid(
@@ -631,6 +668,8 @@ class SSMaxScalingFusedQ(OpWrapper):
         out: torch.Tensor,
         tail: torch.Tensor,
         rope: bool,
+        *,
+        rope_table: Optional[torch.Tensor] = None,
     ) -> None:
         # Each is addressed through strides the kernel assumes, and answers wrongly otherwise.
         if q.dim() != 3 or q.shape[2] != HEAD_DIM or q.dtype != torch.bfloat16:
@@ -652,6 +691,13 @@ class SSMaxScalingFusedQ(OpWrapper):
             raise ValueError("ssmax_scaling_fused_q: out must be q itself or not overlap it")
         if _overlap(tail, q) or _overlap(tail, out):
             raise ValueError("ssmax_scaling_fused_q: tail must not overlap q or out")
+        if rope_table is not None and (
+            rope_table.dim() != 2
+            or rope_table.shape[1] != HALF
+            or rope_table.dtype != torch.float32
+            or not rope_table.is_contiguous()
+        ):
+            raise ValueError("ssmax_scaling_fused_q: rope_table must be contiguous fp32 [pos, 64]")
 
 
 def _overlap(a: torch.Tensor, b: torch.Tensor) -> bool:

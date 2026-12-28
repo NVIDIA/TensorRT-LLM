@@ -19,8 +19,11 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.dspark import (
 )
 from tensorrt_llm._torch.speculative import vocab_parallel as vp
 
-_IS_SM107 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 7)
-_requires_sm107 = pytest.mark.skipif(not _IS_SM107, reason="requires VR200/SM107")
+_IS_SUPPORTED_SM = torch.cuda.is_available() and torch.cuda.get_device_capability() in (
+    (10, 3),
+    (10, 7),
+)
+_requires_supported_sm = pytest.mark.skipif(not _IS_SUPPORTED_SM, reason="requires SM103 or SM107")
 
 VOCAB = 204800
 SOFTCAP = 30.0
@@ -54,6 +57,22 @@ def test_softcap_vocab_parallel_head_cpu_behavior(monkeypatch: pytest.MonkeyPatc
     assert local.shape == (2, 4)
     assert head.consume_last_local_hidden() is h
     assert head.consume_last_local_hidden() is None
+
+    # Pending h_proj handoff validates pointer+numel match and clears cleanly on drain.
+    proj_stub = torch.randn(2, 12)
+    head._pending_h_proj = proj_stub
+    head._pending_h_proj_event = None
+    head._pending_h_proj_ptr = int(h.data_ptr())
+    head._pending_h_proj_numel = int(h.numel())
+    assert head.consume_last_h_proj(h.reshape(1, 2, 6)) is proj_stub
+    assert head.consume_last_h_proj(h) is None
+    head._pending_h_proj = proj_stub
+    head._pending_h_proj_ptr = int(h.data_ptr())
+    head._pending_h_proj_numel = int(h.numel())
+    assert head.consume_last_h_proj(torch.randn(2, 6)) is None
+    head._pending_h_proj = proj_stub
+    head.drain_pending_h_proj()
+    assert head._pending_h_proj is None
 
     monkeypatch.setattr(
         vp_markov, "allgather", lambda t, mapping, dim=-1: torch.cat([t, t], dim=dim)
@@ -89,8 +108,55 @@ def test_softcap_vocab_parallel_head_cpu_behavior(monkeypatch: pytest.MonkeyPatc
     assert torch.equal(seen["out_rows"], full_out_w[8:12])
     assert seen["col_base"] == 8 and seen["softcap"] == SOFTCAP
 
+    # build_symm_pair_exchange cleanly declines ineligible mappings and CPU environments.
+    fallback = vp._PairExchange(None, 4, 0)
+    assert vp_markov.build_symm_pair_exchange(None, fallback) is None
+    assert (
+        vp_markov.build_symm_pair_exchange(
+            SimpleNamespace(
+                tp_size=1,
+                tp_rank=0,
+                world_size=1,
+                enable_attention_dp=False,
+                has_cp=lambda: False,
+            ),
+            fallback,
+        )
+        is None
+    )
+    assert (
+        vp_markov.build_symm_pair_exchange(
+            SimpleNamespace(
+                tp_size=4,
+                tp_rank=0,
+                world_size=4,
+                enable_attention_dp=True,
+                has_cp=lambda: False,
+            ),
+            fallback,
+        )
+        is None
+    )
+    # SymmPairExchange falls back to _PairExchange on CPU or when rows > max_rows.
+    symm_stub = vp_markov.SymmPairExchange(
+        tp_size=4,
+        tp_rank=0,
+        max_rows=2,
+        uc_buf=torch.zeros((3, 2, 4, 4), dtype=torch.int32),
+        peer_buffers=[],
+        peer_ptrs=torch.zeros((4,), dtype=torch.int64),
+        state=torch.zeros((8,), dtype=torch.int32),
+        multicast_base=0,
+        compiled=lambda *args: (_ for _ in ()).throw(AssertionError("should not invoke")),
+        fallback=fallback,
+    )
+    cpu_layout = symm_stub.layout(2, 1024, torch.device("cpu"))
+    assert cpu_layout.buffer.shape == (2, 2 * 4 * cpu_layout.splits)
+    assert symm_stub._uses_symm(2, torch.device("cpu")) is False
+    assert symm_stub._uses_symm(3, torch.device("cuda", 0)) is False
 
-@_requires_sm107
+
+@_requires_supported_sm
 @pytest.mark.parametrize("tp_size", [4, 8, 16])
 def test_vp_softcap_argmax_and_rnn_markov_gpu(tp_size: int) -> None:
     """Single-GPU TP-simulated bitwise verification of soft-cap argmax and RNN-Markov chain."""

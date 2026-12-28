@@ -1,16 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The DSpark draft block's fused glue on SM107: its attention over the paged context window
-plus the query block, the latent and query rope tails, and the recurrent Markov head's
+"""The DSpark draft block's fused glue on SM103 and SM107: its attention over the paged context
+window plus the query block, the latent and query rope tails, and the recurrent Markov head's
 per-step input, gate and biased-logit argmax, for the Mistral Large 4 targets' draft (tp4, tp8
 and tp16 with their heads per rank, dep with all 64 on each rank's own requests). Each entry's
 `reference` is the torch chain it stands in for."""
 
 from __future__ import annotations
 
+import functools
+
+import numpy as np
 import torch
 import triton
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels import (
     _dspark_draft_kernels as _kernels,
@@ -38,14 +42,65 @@ _ATTN_64_HEADS = (
     (8, (32, 32, 8, 4, 3)),
     (None, (32, 128, 2, 8, 3)),
 )
+#: SM103 has 232,448 B shared memory per SM; a 32x128 key tile needs 233,472 B even at 2 stages,
+#: so use a 64-key tile with 2 stages for the 32-row 64-head configs on SM103 while keeping the
+#: SM107 table intact.
+_ATTN_64_HEADS_SM103 = (
+    (4, (16, 128, 16, 4, 2)),
+    (8, (32, 64, 8, 8, 2)),
+    (12, (32, 32, 4, 4, 2)),
+    (16, (32, 32, 8, 4, 3)),
+    (24, (32, 32, 2, 4, 2)),
+    (None, (32, 32, 4, 4, 3)),
+)
+#: SM103 (152 SMs) wave-aligned split tables for TP16 (4H), TP8 (8H), and TP4 (16H) draft
+#: attention: pick splits so `batch * ceil(block * heads / 16) * (nsplit + 1)` fills a single
+#: wave instead of spilling into 2-3 partial waves.
+_ATTN_TP_HEADS_SM103: dict[
+    int, tuple[tuple[int | None, tuple[int, int, int, int, int | None]], ...]
+] = {
+    4: (
+        (1, (16, 16, 128, 4, 2)),
+        (2, (16, 16, 128, 4, None)),
+        (4, (16, 32, 32, 4, 2)),
+        (None, (16, 64, 16, 4, 2)),
+    ),
+    8: (
+        (1, (16, 16, 128, 4, 2)),
+        (2, (16, 32, 64, 4, 3)),
+        (4, (16, 64, 16, 4, 2)),
+        (None, (16, 64, 8, 4, None)),
+    ),
+    16: (
+        (2, (16, 64, 16, 4, 2)),
+        (4, (16, 64, 8, 4, None)),
+        (None, (16, 64, 8, 4, None)),
+    ),
+}
 #: The Markov logit add and argmax read the vocabulary in chunks of this many columns.
 _ARGMAX_BLOCK = 4096
 
 
-def _attn_config(batch: int, heads: int) -> tuple[int, int, int, int, int | None]:
+@functools.lru_cache(maxsize=None)
+def _device_capability(device_index: int) -> tuple[int, int]:
+    return torch.cuda.get_device_capability(device_index)
+
+
+def _attn_config(
+    batch: int, heads: int, device: torch.device | None = None
+) -> tuple[int, int, int, int, int | None]:
     """(rows per program, key tile, window splits, warps, stages or None for Triton's default)."""
+    is_sm103 = False
+    if device is not None and device.type == "cuda":
+        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+        is_sm103 = _device_capability(dev_idx) < (10, 7)
     if heads == 64:
-        for most, config in _ATTN_64_HEADS:
+        table = _ATTN_64_HEADS_SM103 if is_sm103 else _ATTN_64_HEADS
+        for most, config in table:
+            if most is None or batch <= most:
+                return config
+    if is_sm103 and heads in _ATTN_TP_HEADS_SM103:
+        for most, config in _ATTN_TP_HEADS_SM103[heads]:
             if most is None or batch <= most:
                 return config
     splits = _ATTN_SPLITS_FEW if batch <= _ATTN_FEW_SEQUENCES else _ATTN_SPLITS_MANY
@@ -77,7 +132,7 @@ class TritonDraftAttention(OpWrapper):
     bf16 probabilities by bf16 rounding.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     note = """
     The window is a multiple of 16 * 64 keys (of 16 * 128 at 64 heads); heads 16 (tp4), 8 (tp8),
     4 (tp16) or 64 (dep); the pool's last dim contiguous. A masked key loads as zero, so pool
@@ -90,6 +145,12 @@ class TritonDraftAttention(OpWrapper):
         Cell(
             why="tp4 small batch (16 heads, 32 splits) over long paged context",
             spec=dict(batch=1, heads=16, block=3, window=2048, page=64, lengths=(17800,)),
+        ),
+        Cell(
+            why="tp8 low-latency batch (8 heads, wave-aligned splits on SM103)",
+            spec=dict(
+                batch=4, heads=8, block=3, window=2048, page=64, lengths=(1, 2048, 4096, 17800)
+            ),
         ),
         Cell(
             why="tp8 larger batch (8 heads, 8 splits) crossing window edges and short contexts",
@@ -139,7 +200,7 @@ class TritonDraftAttention(OpWrapper):
         batch, block, heads, _ = query.shape
         qrows = block * heads
         page = pool.shape[1]
-        rows_per, block_t, nsplit, warps, stages = _attn_config(batch, heads)
+        rows_per, block_t, nsplit, warps, stages = _attn_config(batch, heads, query.device)
         splits = nsplit + 1
         partial_max = query.new_empty((batch, splits, qrows), dtype=torch.float32)
         partial_sum = torch.empty_like(partial_max)
@@ -149,6 +210,7 @@ class TritonDraftAttention(OpWrapper):
         launch = {} if stages is None else dict(num_stages=stages)
         _kernels.draft_attention_partial_kernel[grid](
             query, pool, pool.stride(0), pool.stride(1), page_table, page_table.stride(0),
+            page_table.shape[0], pool.shape[0],
             table_rows, lengths, block_kv, partial_max, partial_sum, partial_out, float(scale),
             page_table.shape[1] * page - 1,
             PAGE=page, WINDOW=window, BLOCK=block, QROWS=qrows, NSPLIT=nsplit,
@@ -174,13 +236,26 @@ class TritonDraftAttention(OpWrapper):
     ) -> torch.Tensor:
         batch, block = query.shape[:2]
         page = pool.shape[1]
+        num_table_rows = page_table.shape[0]
+        num_pages = pool.shape[0]
         lengths = lengths[:batch].long()
         offsets = torch.arange(window, device=query.device)
         positions = (lengths - window).clamp_min(0)[:, None] + offsets[None, :]
-        valid = positions < lengths[:, None]
-        table = page_table.index_select(0, table_rows.long()).long()
-        safe = positions.clamp(max=table.shape[1] * page - 1)
-        pages = table.gather(1, safe // page).clamp_min(0)
+        max_pos = page_table.shape[1] * page - 1
+        row_ids = table_rows[:batch].long()
+        row_valid = (row_ids >= 0) & (row_ids < num_table_rows)
+        safe_rows = row_ids.clamp(0, max(num_table_rows - 1, 0))
+        valid = (
+            row_valid[:, None]
+            & (positions >= 0)
+            & (positions < lengths[:, None])
+            & (positions <= max_pos)
+        )
+        table = page_table.index_select(0, safe_rows).long()
+        safe = positions.clamp(0, max(max_pos, 0))
+        raw_pages = table.gather(1, safe // page)
+        valid = valid & (raw_pages >= 0) & (raw_pages < num_pages)
+        pages = raw_pages.clamp(0, max(num_pages - 1, 0))
         context = pool[pages, safe % page].masked_fill(~valid.unsqueeze(-1), 0)
         keys = torch.cat((context, block_kv), dim=1)
         key_valid = torch.cat(
@@ -213,7 +288,7 @@ class TritonDraftAttention(OpWrapper):
             raise ValueError(f"pool must be [pages, page_size, {LAT + PE}] with unit last stride")
         if tuple(block_kv.shape) != (batch, block, LAT + PE) or not block_kv.is_contiguous():
             raise ValueError(f"block_kv must be contiguous [{batch}, {block}, {LAT + PE}]")
-        _, block_t, nsplit, _, _ = _attn_config(batch, heads)
+        _, block_t, nsplit, _, _ = _attn_config(batch, heads, query.device)
         if window <= 0 or window % (nsplit * block_t) != 0:
             raise ValueError(f"window ({window}) must be a positive multiple of {nsplit * block_t}")
         if block > block_t:
@@ -229,7 +304,7 @@ class TritonLatentTail(OpWrapper):
     The rope is bit-identical to the torch chain; the RMSNorm reduces in fp32 in its own order,
     so it can differ from flashinfer's by one bf16 ulp."""
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(
             why="tp4 draft layer with fused Q rope (16 heads, 1 sequence)",
@@ -272,7 +347,7 @@ class TritonLatentTail(OpWrapper):
         _kernels.latent_tail_kernel[(rows, layers)](
             kv, kv.stride(0), LAT + PE, weight, out_rows, out_rows.stride(0), out_rows.stride(1),
             q if has_q else kv, q.stride(0) if has_q else 0, query if has_q else out_rows,
-            heads * (LAT + PE), positions, table, float(eps),
+            heads * (LAT + PE), positions, table, table.shape[0] - 1, float(eps),
             HEADS=heads, NOPE=nope, QK=nope + PE, LAT=LAT, PE=PE, HAS_Q=has_q, num_warps=4,
             enable_fp_fusion=False,
         )  # fmt: skip
@@ -341,7 +416,7 @@ class TritonQueryRopeTail(OpWrapper):
     auxiliary stream without any write hazard. Bit-identical to the torch chain.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(why="tp4 draft layer, 1 sequence (3 rows, 16 heads)", spec=dict(rows=3, heads=16)),
         Cell(why="tp16 draft layer, 16 sequences (48 rows, 4 heads)", spec=dict(rows=48, heads=4)),
@@ -359,7 +434,7 @@ class TritonQueryRopeTail(OpWrapper):
         rows = q.shape[0]
         heads = query.shape[-2]
         _kernels.query_rope_tail_kernel[(rows,)](
-            q, q.stride(0), query, heads * (LAT + PE), positions, table,
+            q, q.stride(0), query, heads * (LAT + PE), positions, table, table.shape[0] - 1,
             HEADS=heads, NOPE=nope, QK=nope + PE, LAT=LAT, PE=PE, num_warps=4,
             enable_fp_fusion=False,
         )  # fmt: skip
@@ -403,7 +478,7 @@ class TritonEmbedDraftBlock(OpWrapper):
     ``masks[0..block-2]``. Copies only, so bit-identical to the torch chain.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(why="single sequence draft block", spec=dict(batch=1, block=3)),
         Cell(why="mid-size tp draft block", spec=dict(batch=4, block=3)),
@@ -465,7 +540,7 @@ class TritonMarkovInput(OpWrapper):
     the embedding zero for a token id off the vocabulary and the state zero when `state` is
     None (the chain's first step). Copies only, so bit-identical to the torch chain."""
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(why="1 sequence, first step (zero initial state)", spec=dict(batch=1, first=True)),
         Cell(why="1 sequence, later step (live recurrent state)", spec=dict(batch=1, first=False)),
@@ -530,7 +605,7 @@ class TritonMarkovGate(OpWrapper):
     `state = sigmoid(gate) * state + (1 - sigmoid(gate)) * tanh(cand)` and `tanh(emit)`,
     every op rounded to bf16 as the torch chain rounds it. Returns `(state, tanh(emit))`."""
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(why="1 sequence, first step (zero initial state)", spec=dict(batch=1, first=True)),
         Cell(why="1 sequence, later step (live recurrent state)", spec=dict(batch=1, first=False)),
@@ -539,27 +614,51 @@ class TritonMarkovGate(OpWrapper):
     )
 
     def __call__(
-        self, joint: torch.Tensor, state: torch.Tensor | None
+        self,
+        joint: torch.Tensor,
+        state: torch.Tensor | None,
+        *,
+        bias: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         batch, rank = joint.shape[0], joint.shape[1] // 3
         new_state = joint.new_empty((batch, rank))
         emit = torch.empty_like(new_state)
         _kernels.markov_gate_kernel[(batch,)](
-            joint, state if state is not None else new_state, new_state, emit,
-            HAS_STATE=state is not None, RANK=rank, num_warps=4, enable_fp_fusion=False,
-        )  # fmt: skip
+            joint,
+            state if state is not None else new_state,
+            bias if bias is not None else new_state,
+            new_state,
+            emit,
+            HAS_STATE=state is not None,
+            HAS_BIAS=bias is not None,
+            RANK=rank,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
         return new_state, emit
 
     def reference(
-        self, joint: torch.Tensor, state: torch.Tensor | None
+        self,
+        joint: torch.Tensor,
+        state: torch.Tensor | None,
+        *,
+        bias: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if bias is not None:
+            joint = joint + bias
         gate, candidate, emitted = joint.chunk(3, dim=-1)
         if state is None:
             state = torch.zeros_like(gate)
         gate = torch.sigmoid(gate)
         return gate * state + (1 - gate) * torch.tanh(candidate), torch.tanh(emitted)
 
-    def is_valid(self, joint: torch.Tensor, state: torch.Tensor | None) -> None:
+    def is_valid(
+        self,
+        joint: torch.Tensor,
+        state: torch.Tensor | None,
+        *,
+        bias: torch.Tensor | None = None,
+    ) -> None:
         if joint.ndim != 2 or not joint.is_contiguous() or joint.shape[1] % 3 != 0:
             raise ValueError("joint must be contiguous [batch, 3 * rank]")
         rank = joint.shape[1] // 3
@@ -569,6 +668,10 @@ class TritonMarkovGate(OpWrapper):
             tuple(state.shape) != (joint.shape[0], rank) or not state.is_contiguous()
         ):
             raise ValueError("state must be contiguous [batch, rank]")
+        if bias is not None and (
+            bias.ndim != 1 or bias.shape[0] != joint.shape[1] or not bias.is_contiguous()
+        ):
+            raise ValueError("bias must be contiguous [3 * rank]")
 
 
 class TritonMarkovLogits(OpWrapper):
@@ -576,7 +679,7 @@ class TritonMarkovLogits(OpWrapper):
     None), and the row's argmax as int64 with torch.argmax's first-index tie-break. Bit-identical
     sums; the argmax matches torch.argmax, including NaN rows."""
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(why="1 sequence over the 204800 vocabulary", spec=dict(batch=1)),
         Cell(why="16 sequences (tp max batch) over the 204800 vocabulary", spec=dict(batch=16)),
@@ -584,7 +687,12 @@ class TritonMarkovLogits(OpWrapper):
     )
 
     def __call__(
-        self, base: torch.Tensor, bias: torch.Tensor, out: torch.Tensor | None = None
+        self,
+        base: torch.Tensor,
+        bias: torch.Tensor,
+        out: torch.Tensor | None = None,
+        *,
+        softcap: float | None = None,
     ) -> torch.Tensor:
         batch, vocab = bias.shape
         chunks = triton.cdiv(vocab, _ARGMAX_BLOCK)
@@ -593,9 +701,15 @@ class TritonMarkovLogits(OpWrapper):
         tokens = bias.new_empty((batch,), dtype=torch.int64)
         write_out = out is not None
         out_buf = out if write_out else base
+        do_softcap = softcap is not None
+        cap = float(softcap) if do_softcap else 1.0
+        inv_cap = float(np.float32(1.0) / np.float32(cap)) if do_softcap else 1.0
+        pdl = get_env_enable_pdl()
         _kernels.markov_logits_kernel[(batch, chunks)](
             base, base.stride(0), bias, out_buf, out_buf.stride(0), part_max, part_idx, vocab,
-            CHUNKS=chunks, BLOCK_V=_ARGMAX_BLOCK, WRITE_OUT=write_out, num_warps=8,
+            inv_cap, cap,
+            CHUNKS=chunks, BLOCK_V=_ARGMAX_BLOCK, WRITE_OUT=write_out, SOFTCAP=do_softcap,
+            USE_PDL=pdl, num_warps=8, enable_fp_fusion=not do_softcap, launch_pdl=pdl,
         )  # fmt: skip
         _kernels.argmax_finish_kernel[(batch,)](
             part_max, part_idx, tokens, CHUNKS=chunks, CHUNKS_P2=triton.next_power_of_2(chunks),
@@ -604,15 +718,30 @@ class TritonMarkovLogits(OpWrapper):
         return tokens
 
     def reference(
-        self, base: torch.Tensor, bias: torch.Tensor, out: torch.Tensor | None = None
+        self,
+        base: torch.Tensor,
+        bias: torch.Tensor,
+        out: torch.Tensor | None = None,
+        *,
+        softcap: float | None = None,
     ) -> torch.Tensor:
-        summed = base + bias
+        base_f32 = (
+            torch.tanh(base.float() / float(softcap)) * float(softcap)
+            if softcap is not None
+            else base
+        )
+        summed = base_f32 + bias
         if out is not None:
             out.copy_(summed)
         return torch.argmax(summed, dim=-1)
 
     def is_valid(
-        self, base: torch.Tensor, bias: torch.Tensor, out: torch.Tensor | None = None
+        self,
+        base: torch.Tensor,
+        bias: torch.Tensor,
+        out: torch.Tensor | None = None,
+        *,
+        softcap: float | None = None,
     ) -> None:
         if base.ndim != 2 or bias.ndim != 2 or base.shape != bias.shape:
             raise ValueError("base and bias must have matching 2-D shapes [batch, vocab]")
@@ -620,6 +749,8 @@ class TritonMarkovLogits(OpWrapper):
             raise ValueError("base needs unit last stride and bias must be contiguous")
         if out is not None and (out.shape != base.shape or out.stride(1) != 1):
             raise ValueError("out must match base shape with unit last stride")
+        if softcap is not None and (not np.isfinite(softcap) or softcap == 0.0):
+            raise ValueError(f"softcap must be finite and non-zero, got {softcap!r}")
 
 
 triton_draft_attention = TritonDraftAttention()
