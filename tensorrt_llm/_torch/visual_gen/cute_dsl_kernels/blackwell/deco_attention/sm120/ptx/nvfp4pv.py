@@ -34,10 +34,9 @@ from .shared import f32_literal
 # -------------------------------------------------------------------------------- Barriers and waits
 @dsl_user_op
 def barrier_turn(bid, pred, op: str, *, loc=None, ip=None):
-    """i32 barrier id bid, i32 pred: bar.<op> bid, 64 when pred != 0 (pred warp-uniform; the 64 threads are the two
-    warps that take turns). op: "sync", the barrier, or "arrive", its arrival without the wait."""
+    """Synchronize the warp pair or signal the partner warp when the warp-uniform predicate is nonzero."""
     asm(
-        "{\n.reg .pred p;\nsetp.ne.u32 p, $1, 0;\n@p bar." + op + " $0, 64;\n}",
+        "{\n.reg .pred p;\nsetp.ne.u32 p, $1, 0;\n@p barrier.cta." + op + " $0, 64;\n}",
         [i32(bid), i32(pred)],
         side_effects=True,
         loc=loc,
