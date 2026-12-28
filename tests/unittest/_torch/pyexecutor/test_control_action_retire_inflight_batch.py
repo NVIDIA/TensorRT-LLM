@@ -92,7 +92,7 @@ class _Rank:
     def _wait_for_model_engine_input_copy(self):
         self.calls.append("wait_input_copy")
 
-    def _process_previous_batch(self):
+    def _process_previous_batch(self, current_batch=None, *, scheduled_next=None):
         self.calls.append("process_previous_batch")
         self.gathers += 1  # _handle_responses -> one _enqueue_responses gather
 

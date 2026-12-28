@@ -1164,6 +1164,7 @@ class PyExecutor:
     # the real values.
     _packed_sync_enabled = False
     _stage_timing = False
+    should_exclude_last_generation_logits = False
     # Set on a rank that reports completions while requests its first-token
     # check finished, which run no batch, wait for an iteration-stats record.
     _has_close_outs_pending_iter_stats = False
@@ -5545,8 +5546,9 @@ class PyExecutor:
                         scheduled_batch.generation_requests + paused_requests)
         }
         if current_batch is not None:
-            # The overlap scheduler collects this record after the next batch
-            # entered its forward pass; that batch is scheduled, not queued.
+            # The overlap scheduler collects this record after scheduling the
+            # next batch (before or after launching its forward pass); that
+            # batch is scheduled, not queued.
             excluded_request_ids.update(
                 req.py_request_id
                 for req in (current_batch.context_requests +
@@ -5888,8 +5890,9 @@ class PyExecutor:
     ):
         """All ranks: build local stats; ADP queues them for later fanout.
 
-        ``current_batch`` is the batch already in its forward pass when the
-        overlap scheduler collects ``batch_state``, if any.
+        ``current_batch`` is the next scheduled batch when the overlap
+        scheduler collects ``batch_state`` (before or after its forward
+        launches), if any.
         """
         iter_end_time = time.time()
         # iterLatencyMS semantics differ by scheduler:
@@ -8224,6 +8227,7 @@ class PyExecutor:
     @staticmethod
     def _filter_scheduled_batch(scheduled_batch: ScheduledRequests,
                                 keep: Callable[[LlmRequest], bool]) -> None:
+        """Filter encoder, context, generation, and recompute-paused lists in place."""
         scheduled_batch.encoder_requests = [
             r for r in scheduled_batch.encoder_requests if keep(r)
         ]
@@ -9724,30 +9728,29 @@ class PyExecutor:
 
     def _maybe_retire_ready_context_batch(
             self, scheduled_batch: ScheduledRequests) -> bool:
-        """Retire an already-completed context batch before another context step.
+        """Retire a completed context-only batch before another prefill.
 
-        In the overlap loop, a host-bound eager context step can finish on the
-        GPU before the next iteration launches. When the scheduled next batch
-        also contains context requests, holding a completed context-only
-        ``previous_batch`` across the second ``_forward_step`` delays its
-        first-token responses by the host duration of the second prefill
-        without hiding GPU work.
+        In the overlap loop, an eager context step can finish on the GPU before
+        the next iteration launches. Holding it across a second prefill delays
+        its first tokens without hiding GPU work.
 
-        Returns True when ``previous_batch`` was retired and
-        ``scheduled_batch`` was revalidated against live active requests.
+        Returns:
+            True if this call retired ``previous_batch`` and removed finished
+            or inactive requests from ``scheduled_batch``.
         """
+        # Rank-uniform exclusions: keep multi-rank collectives, disagg/connector
+        # transfers, paused-request handling, and multistep prefixes untouched.
         if (not scheduled_batch.context_requests
-                or getattr(scheduled_batch, "paused_requests", None)
-                or getattr(scheduled_batch, "recompute_paused_requests", None)):
+                or scheduled_batch.paused_requests
+                or scheduled_batch.recompute_paused_requests):
             return False
-        batch = getattr(self, "previous_batch", None)
-        if batch is None or getattr(batch, "multistep_prefix", ()):
+        batch = self.previous_batch
+        if batch is None or batch.multistep_prefix:
             return False
-        if (getattr(self, "disable_overlap_scheduler", False)
-                or self._dist_size(self.dist, "world_size") > 1
-                or getattr(self, "enable_attention_dp", False)
-                or getattr(self, "kv_cache_transceiver", None) is not None
-                or getattr(self, "kv_connector_manager", None) is not None):
+        if (self._dist_size(self.dist, "world_size") > 1
+                or self.enable_attention_dp
+                or self.kv_cache_transceiver is not None
+                or self.kv_connector_manager is not None):
             return False
         prev_scheduled = batch.scheduled_requests
         if prev_scheduled.generation_requests:
@@ -9759,16 +9762,17 @@ class PyExecutor:
                 r.streaming or r.state == LlmRequestState.GENERATION_TO_COMPLETE
                 for r in prev_ctx):
             return False
+        # Rank-local readiness poll (safe because world_size == 1 above).
         sample_state = batch.sample_state
         sampler_event = (sample_state.sampler_event
                          if sample_state is not None else None)
-        if (sampler_event is None or not hasattr(sampler_event, "is_ready")
-                or not sampler_event.is_ready()):
+        if sampler_event is None or not sampler_event.is_ready():
             return False
-        self._retire_inflight_batch_for_control()
+        self._retire_inflight_batch_for_control(scheduled_next=scheduled_batch)
         self._flush_staged_responses()
-        if (getattr(self, "_defer_generation_only_release", False)
+        if (self._defer_generation_only_release
                 and self.kv_cache_manager is not None):
+            # Release closed KV pages before the next prefill's prepare_resources.
             self.kv_cache_manager.flush_deferred_closes()
         active_ids = {id(r) for r in self.active_requests}
 
@@ -9779,8 +9783,11 @@ class PyExecutor:
         PyExecutor._record_scheduled_request_counts(self, scheduled_batch)
         return True
 
-    def _retire_inflight_batch_for_control(self) -> None:
-        """Retire the overlap loop's in-flight batch before a control action fires.
+    def _retire_inflight_batch_for_control(
+            self,
+            *,
+            scheduled_next: Optional[ScheduledRequests] = None) -> None:
+        """Retire the overlap loop's in-flight batch before a control action or prefill.
 
         ``_handle_control_request`` runs on the executor-loop thread at a point
         every rank reaches in the same iteration (the control sentinel travels
@@ -9805,6 +9812,12 @@ class PyExecutor:
         (``previous_batch`` is a ``BatchStatePP`` consumed by
         ``_handle_executed_batch``) and is out of scope, as is the non-overlap
         loop, which never has an in-flight batch.
+
+        Also called by ``_maybe_retire_ready_context_batch`` on single-rank
+        executors before a back-to-back prefill. Every caller must make a
+        rank-uniform retirement decision. When ``scheduled_next`` is given,
+        ``_process_previous_batch`` forwards it to iteration stats so the
+        already-scheduled batch is not counted as queued.
         """
         if self.dist.pp_size > 1 or self.disable_overlap_scheduler:
             return
@@ -9828,7 +9841,7 @@ class PyExecutor:
         if batch is not None:
             self._commit_kv_cache_stats(batch.scheduled_requests)
             self._wait_for_model_engine_input_copy()
-            self._process_previous_batch()
+            self._process_previous_batch(scheduled_next=scheduled_next)
             self.perf_manager.compute_batch_gpu_times(
                 batch.scheduled_requests.all_requests())
             self.previous_batch = None
@@ -11154,7 +11167,11 @@ class PyExecutor:
                                                kv_cache_dtype_byte_size)
 
     def _process_previous_batch(
-            self, current_batch: Optional[ScheduledRequests] = None):
+        self,
+        current_batch: Optional[ScheduledRequests] = None,
+        *,
+        scheduled_next: Optional[ScheduledRequests] = None,
+    ):
         scheduled_requests = self.previous_batch.scheduled_requests
         # A request that finishes here may still be in the in-flight next
         # batch, which writes KV past the committed prefix after commit/close.
@@ -11177,15 +11194,11 @@ class PyExecutor:
         self._handle_canceled_requests()
         # Skip iter-1 emission when `_emit_first_token_responses` already
         # handled it.
-        include_latest_logits = (current_batch is None and getattr(
-            self, "should_exclude_last_generation_logits", False))
-        if include_latest_logits:
-            finished_requests = self._handle_responses(
-                emit_first_iter=not self.enable_early_first_token_response,
-                include_latest_logits=True)
-        else:
-            finished_requests = self._handle_responses(
-                emit_first_iter=not self.enable_early_first_token_response)
+        include_latest_logits = (current_batch is None
+                                 and self.should_exclude_last_generation_logits)
+        finished_requests = self._handle_responses(
+            emit_first_iter=not self.enable_early_first_token_response,
+            include_latest_logits=include_latest_logits)
         attn_metadata = self.model_engine.attn_metadata
         kv_cache_dtype_byte_size = self.model_engine.kv_cache_dtype_byte_size
         self.resource_manager.update_resources(
@@ -11195,10 +11208,13 @@ class PyExecutor:
             skip_kv_cache_manager=self._is_kv_manager_v2)
 
         if self.enable_iter_perf_stats:
-            self._process_iter_stats(finished_requests,
-                                     self.active_requests,
-                                     self.previous_batch,
-                                     current_batch=current_batch)
+            self._process_iter_stats(
+                finished_requests,
+                self.active_requests,
+                self.previous_batch,
+                current_batch=(current_batch if current_batch is not None else
+                               scheduled_next),
+            )
 
         # The previous sample is now harvested. Requests absent from the
         # current forward must resume from their host tokens, not an unrelated
@@ -17112,8 +17128,13 @@ class PyExecutor:
             gpu_times_cache: Dict[tuple, tuple],
             *,
             include_latest_logits: bool = False) -> Optional[LlmResponse]:
-        """Create ``request``'s response for ``_handle_responses`` and the
-        first-token finish, with the fields both attach."""
+        """Create ``request``'s response for ``_handle_responses`` and first-token finish.
+
+        When ``include_latest_logits`` is True, no overlapping forward appended
+        an extra logits row. Streaming requests snapshot the latest row; finished
+        non-streaming requests clear ``exclude_last_generation_logits`` on the
+        request so the final response keeps every stored row.
+        """
         if request.return_perf_metrics:
             # Response creation may finalize and copy scalar ctx GPU totals.
             self.perf_manager.compute_batch_gpu_times(
@@ -17142,6 +17163,10 @@ class PyExecutor:
             emit_first_iter: Whether iteration-1 responses are emitted here.
             handled_inflight_ids: Under PP, inflight ids of the microbatch
                 being handled; they leave ``inflight_req_ids`` after this call.
+            include_latest_logits: True when no overlapping forward appended a
+                logits row since this batch. Passes through to response creation
+                and clears ``exclude_last_generation_logits`` on finished
+                non-streaming requests.
         """
         new_responses = []
         requests_to_terminate = []

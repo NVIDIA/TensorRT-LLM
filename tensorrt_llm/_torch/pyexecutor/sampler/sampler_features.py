@@ -781,6 +781,7 @@ class SamplerEvent:
             wait_event(self.side_stream_event)
 
     def is_ready(self) -> bool:
+        """Return whether every handle that ``synchronize`` waits on has completed, without blocking."""
         if self.worker_futures and not all(f.done() for f in self.worker_futures):
             return False
         if not self.cuda_event.query():

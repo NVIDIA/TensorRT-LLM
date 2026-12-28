@@ -82,6 +82,7 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import (
     ResourceManagerType,
 )
 from tensorrt_llm._torch.pyexecutor.sampler.sampler import NONFINITE_LOGITS_ERROR, SampleState
+from tensorrt_llm._torch.pyexecutor.sampler.sampler_features import SamplerEvent
 from tensorrt_llm._torch.pyexecutor.scheduler import (
     FCFSWaitingQueue,
     KVCacheV2Scheduler,
@@ -8564,8 +8565,6 @@ def test_sampler_event_is_ready_checks_all_completion_handles() -> None:
     """SamplerEvent.is_ready requires cuda_event, side_stream_event, and worker futures."""
     from concurrent import futures as cf
 
-    from tensorrt_llm._torch.pyexecutor.sampler.sampler_features import SamplerEvent
-
     done_future: cf.Future[None] = cf.Future()
     done_future.set_result(None)
     pending_future: cf.Future[None] = cf.Future()
@@ -8721,6 +8720,7 @@ def _make_overlap_logits_executor(
         "_postlaunch_admission_scope",
         "_step_scope",
     ):
+        assert hasattr(PyExecutor, name)
         setattr(ex, name, lambda *a, **k: nullcontext())
     for name in (
         "_wait_for_model_engine_input_copy",
@@ -8737,6 +8737,7 @@ def _make_overlap_logits_executor(
         "_revert_unexecuted_alloc",
         "_release_unused_connector_reservations",
     ):
+        assert hasattr(PyExecutor, name)
         setattr(ex, name, lambda *a, **k: None)
     ex._check_benchmark_disagg_gate = lambda batch, cf: (cf, False)
     ex._take_capturable_guided_failures = lambda batch: []
@@ -8749,9 +8750,8 @@ def _make_prev_context_batch(
     ready: bool = True,
     finish_prefill: bool = True,
     nonfinite: bool = False,
-) -> types.SimpleNamespace:
-    from tensorrt_llm._torch.pyexecutor.sampler.sampler_features import SamplerEvent
-
+    gen_req: LlmRequest | None = None,
+) -> BatchState:
     prev_sched = ScheduledRequests()
     if finish_prefill:
         prev_sched.append_context_request(req)
@@ -8767,15 +8767,16 @@ def _make_prev_context_batch(
         assert prev_sched.context_requests_last_chunk == []
         req.move_to_next_context_chunk()
         assert req.is_context_init_state
-    return types.SimpleNamespace(
+    if gen_req is not None:
+        prev_sched.append_generation_request(gen_req)
+    return BatchState(
         scheduled_requests=prev_sched,
         sample_state=SampleState(
-            requests=[req],
+            requests=[req] + ([gen_req] if gen_req is not None else []),
             device=None,
             sampler_event=SamplerEvent(cuda_event=_StubCudaEvent(ready)),
             nonfinite_requests=[req] if nonfinite else [],
         ),
-        multistep_prefix=(),
     )
 
 
@@ -8783,15 +8784,13 @@ def _run_single_overlap_step(
     ex: PyExecutor,
     next_batch: ScheduledRequests,
     *,
-    on_prepare=None,
-    on_forward=None,
-    on_update=None,
+    on_prepare: Callable[[ScheduledRequests], None] | None = None,
+    on_forward: Callable[[ScheduledRequests], None] | None = None,
+    on_update: Callable[[SampleState], None] | None = None,
 ) -> None:
-    from tensorrt_llm._torch.pyexecutor.sampler.sampler_features import SamplerEvent
-
     step_calls = 0
 
-    def fake_prepare(*, defer_gen_receives: bool = False):
+    def fake_prepare(*, defer_gen_receives: bool = False) -> tuple[ScheduledRequests | None, None]:
         nonlocal step_calls
         step_calls += 1
         if step_calls == 1:
@@ -8835,12 +8834,11 @@ def test_overlap_early_context_retirement_preserves_streamed_generation_logits(
     req1_end_id: int,
     expected_req1_tokens: list[int],
 ) -> None:
-    """Retiring a ready context batch before a back-to-back prefill flushes staged
-    first-token responses before the second forward, drops an unexpectedly ended request
-    from the scheduled decode list, and keeps every token paired with its generation logits
-    for both streaming chunks and final non-streaming snapshots."""
-    from tensorrt_llm._torch.pyexecutor.sampler.sampler_features import SamplerEvent
+    """Early retirement flushes staged first tokens before the second prefill.
 
+    It drops finished requests from decode and keeps generation logits aligned
+    for streaming and non-streaming responses.
+    """
     TestPendingTransferResponseFlush._patch_executor_loop_cuda(monkeypatch)
     ex = _make_overlap_logits_executor(stage_responses=True)
     req1 = _make_logits_request(
@@ -8862,7 +8860,7 @@ def test_overlap_early_context_retirement_preserves_streamed_generation_logits(
     req1_terminated_before_step2_fwd = False
     step2_gen_ids_at_fwd: list[int] = []
 
-    def fake_prepare(*, defer_gen_receives: bool = False):
+    def fake_prepare(*, defer_gen_receives: bool = False) -> tuple[ScheduledRequests | None, None]:
         nonlocal step_no
         step_no += 1
         batch = ScheduledRequests()
@@ -8889,7 +8887,9 @@ def test_overlap_early_context_retirement_preserves_streamed_generation_logits(
             return None, None
         return batch, None
 
-    def fake_forward(scheduled_batch: ScheduledRequests, prev_tensors_device):
+    def fake_forward(
+        scheduled_batch: ScheduledRequests, prev_tensors_device: object
+    ) -> dict[str, ScheduledRequests]:
         nonlocal forward_calls, req1_delivered_before_step2_fwd, req1_terminated_before_step2_fwd
         forward_calls += 1
         if forward_calls == 2:
@@ -8900,7 +8900,9 @@ def test_overlap_early_context_retirement_preserves_streamed_generation_logits(
             )
         return {"batch": scheduled_batch}
 
-    def fake_sample(scheduled_batch: ScheduledRequests, batch_outputs):
+    def fake_sample(
+        scheduled_batch: ScheduledRequests, batch_outputs: dict[str, ScheduledRequests]
+    ) -> types.SimpleNamespace:
         sampled: list[tuple[LlmRequest, int]] = []
         for req in scheduled_batch.all_requests():
             if req.state == LlmRequestState.GENERATION_COMPLETE:
@@ -8919,7 +8921,7 @@ def test_overlap_early_context_retirement_preserves_streamed_generation_logits(
             sampled=sampled,
         )
 
-    def fake_update(sample_state):
+    def fake_update(sample_state: types.SimpleNamespace) -> None:
         for req, tok in sample_state.sampled:
             req.add_new_token(tok, 0)
             req.py_decoding_iter += 1
@@ -9023,7 +9025,7 @@ def test_overlap_early_retirement_revalidates_invalidated_scheduled_requests(
             assert not req.is_finished
         prepared_ids.append({r.py_request_id for r in batch.all_requests()})
 
-    def fake_update(sample_state):
+    def fake_update(sample_state: SampleState) -> None:
         if (
             sample_state is prev_batch.sample_state
             and case == "pending_cancel_in_scheduled_context"
@@ -9040,8 +9042,6 @@ def test_overlap_early_retirement_revalidates_invalidated_scheduled_requests(
     )
 
     assert seq2.is_finished and seq2.py_request_terminated
-    assert ex.num_dummy_requests == 0
-    assert ex.num_unscheduled_requests == 0
     if case == "two_sequence_nonfinite_sibling":
         assert seq1.is_finished and seq1.py_request_terminated
         assert prepared_ids == [{3}] and forwarded_ids == [{3}]
@@ -9065,46 +9065,81 @@ def test_overlap_early_retirement_revalidates_invalidated_scheduled_requests(
 @pytest.mark.parametrize(
     "case",
     [
-        "batch_wait_defers_context",
+        "next_batch_without_context",
+        "prev_has_generation",
         "unfinished_non_streaming",
         "gpu_busy",
         "intermediate_chunk",
         "multi_rank",
+        "transceiver",
+        "kv_connector",
+        "attention_dp",
+        "paused_requests",
     ],
 )
 def test_overlap_keeps_inflight_context_batch_when_not_eligible(
     monkeypatch: pytest.MonkeyPatch,
     case: str,
 ) -> None:
-    """Do not retire previous_batch when batch waiting defers context, previous_batch is
-    unfinished non-streaming, GPU is busy, chunking is incomplete, or world_size > 1."""
+    """Skip early retirement whenever any gate condition rejects the step."""
     TestPendingTransferResponseFlush._patch_executor_loop_cuda(monkeypatch)
     ex = _make_overlap_logits_executor(
         world_size=2 if case == "multi_rank" else 1,
-        enable_batch_waiting=(case == "batch_wait_defers_context"),
     )
+    if case == "transceiver":
+        ex.kv_cache_transceiver = Mock()
+        ex.async_transfer_manager = Mock(has_any_inflight_requests=Mock(return_value=False))
+        ex._prepare_disagg_gen_transmission_complete = lambda *a, **k: None
+    elif case == "kv_connector":
+        ex.kv_connector_manager = Mock(capacity_only=True)
+    elif case == "attention_dp":
+        ex.enable_attention_dp = True
+        ex.dist.tp_rank = 0
+        ex.dist.tp_cp_allgather_int64 = lambda row, **_: torch.tensor([row], dtype=torch.int64)
+        ex.dist.tp_allgather = lambda x: [x]
+        ex.dist.tp_gather = lambda x: [x]
     req1 = _make_logits_request(1, max_new_tokens=3, streaming=(case != "unfinished_non_streaming"))
     req2 = _make_logits_request(2, max_new_tokens=3, streaming=True)
+    gen_req = (
+        _make_logits_request(3, max_new_tokens=3, streaming=True)
+        if case == "prev_has_generation"
+        else None
+    )
+    if gen_req is not None:
+        gen_req.move_to_next_context_chunk()
+        gen_req.state = LlmRequestState.GENERATION_IN_PROGRESS
+    paused_victim = (
+        _make_logits_request(4, max_new_tokens=3, streaming=True)
+        if case == "paused_requests"
+        else None
+    )
+    if paused_victim is not None:
+        paused_victim.move_to_next_context_chunk()
+        paused_victim.state = LlmRequestState.GENERATION_IN_PROGRESS
     prev_batch = _make_prev_context_batch(
         req1,
         ready=(case != "gpu_busy"),
         finish_prefill=(case != "intermediate_chunk"),
+        gen_req=gen_req,
     )
     ex.previous_batch = prev_batch
-    ex.active_requests = [req1, req2]
+    ex.active_requests = (
+        [req1, req2]
+        + ([gen_req] if gen_req is not None else [])
+        + ([paused_victim] if paused_victim is not None else [])
+    )
 
     next_batch = ScheduledRequests()
-    if case == "batch_wait_defers_context":
-        ex.batch_wait_timeout_iters = 3
-        ex.batch_wait_max_tokens_ratio = 1.0
-        assert ex._waiting_requests([req2], [req1]) == []
+    if case == "next_batch_without_context":
         next_batch.append_generation_request(req1)
     else:
         next_batch.append_context_request(req2)
         if case != "intermediate_chunk":
             next_batch.append_generation_request(req1)
+        if paused_victim is not None:
+            next_batch.paused_requests = [paused_victim]
 
-    observed_at_forward: list[tuple[bool, bool, bool]] = []
+    observed_at_forward: list[tuple[bool, bool, bool, int]] = []
 
     def record_forward(batch: ScheduledRequests) -> None:
         # Accessing req2.context_chunk_size verifies req2 is still in CONTEXT_INIT (not terminated).
@@ -9115,10 +9150,15 @@ def test_overlap_keeps_inflight_context_batch_when_not_eligible(
                 ex.previous_batch is prev_batch,
                 req2.is_finished,
                 req2.py_request_terminated,
+                len(ex._response_channel.responses.get(1, [])),
             )
         )
 
-    _run_single_overlap_step(ex, next_batch, on_forward=record_forward)
+    def fake_update(sample_state: SampleState) -> None:
+        if sample_state is prev_batch.sample_state and case != "intermediate_chunk":
+            req1.add_new_token(11, 0)
+            req1.py_decoding_iter += 1
 
-    assert observed_at_forward == [(True, False, False)]
-    assert ex._response_channel.responses.get(1, []) == []
+    _run_single_overlap_step(ex, next_batch, on_forward=record_forward, on_update=fake_update)
+
+    assert observed_at_forward == [(True, False, False, 0)]

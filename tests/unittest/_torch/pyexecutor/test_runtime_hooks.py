@@ -824,6 +824,7 @@ def _overlap_executor(monkeypatch, log, declared, policy):
     executor.disagg.handle_errors_synced.return_value = False
     executor._check_benchmark_disagg_gate.return_value = (True, False)
     executor._can_queue.return_value = (False, False)
+    executor._maybe_retire_ready_context_batch.return_value = False
     batch = types.SimpleNamespace(paused_requests=[], encoder_requests=[], context_requests=[])
     if policy is not None:
         executor.dist.tp_allgather_int64.side_effect = lambda row, **_: torch.tensor([row])
