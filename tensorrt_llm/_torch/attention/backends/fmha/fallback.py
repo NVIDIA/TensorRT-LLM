@@ -130,6 +130,7 @@ class FallbackFmha(NativeFmha):
             phase.qkv_input = phase.output = phase.fwd.output = None
             params = phase
 
+        @torch.compiler.disable
         def attend(q: torch.Tensor, output: torch.Tensor, layer: int) -> torch.Tensor:
             if (
                 params is None

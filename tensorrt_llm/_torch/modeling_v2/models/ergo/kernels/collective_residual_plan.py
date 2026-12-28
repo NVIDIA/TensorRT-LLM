@@ -224,119 +224,141 @@ class CollectiveResidualPlan:
             data += 2 * _REGION
             control += ROW_GRID * STATE_STRIDE
         dev = torch.device("cuda", torch.cuda.current_device())
-        row_arena = None
-        row_plan = None
-        result = None
-        failure = None
-        try:
-            handle = _make_mnnvl_mcast_buffer(comm, data, mapping, use_mnnvl_fabric_handle(mapping))
-            local = handle.get_uc_buffer(rank, (data // 4,), torch.float32, 0)
-            multicast = handle.get_mc_buffer((data // 4,), torch.float32, 0)
-            peers = tuple(handle.get_uc_buffer(i, (1,), torch.float32, 0) for i in range(ranks))
-            with torch.inference_mode():
-                local.fill_(-0.0)
-                ctl = torch.zeros(control // 4, device=dev, dtype=torch.int32)
-                addresses = {
-                    (a.kind, a.two_shot): _Addresses(
-                        local.data_ptr() + a.offset,
-                        multicast.data_ptr() + a.offset,
-                        ctl.data_ptr() + a.control_offset,
-                        torch.tensor(
-                            [p.data_ptr() + a.offset for p in peers], dtype=torch.int64, device=dev
-                        ),
-                        a.tokens,
-                    )
-                    for a in arenas
-                }
-                if wide:
-                    start = data - 2 * _REGION
-                    row_arena = _Addresses(
-                        local.data_ptr() + start,
-                        multicast.data_ptr() + start,
-                        ctl.data_ptr() + control - ROW_GRID * STATE_STRIDE,
-                        torch.tensor(
-                            [p.data_ptr() + start for p in peers], dtype=torch.int64, device=dev
-                        ),
-                        _MAX_ROWS,
-                    )
-            torch.cuda.synchronize(dev)
-            _TIMEOUT.register()
-            launchers = {}
-            stream = cuda.CUstream(torch.cuda.current_stream(dev).cuda_stream)
-            signature = [Int64(1 << 20)] * 21 + [
-                Int64(_TIMEOUT.timeout_ns),
-                Int32(rank),
-                Int32(1),
-                Int32(HIDDEN),
-                Int32(CTAS),
-                stream,
-            ]
-            for a in arenas:
-                if a.kind == KIND_ATTN:
-                    modes = ((False, False), (False, True))
-                else:
-                    modes = ((True, False), (False, False)) if a.two_shot else ((True, False),)
-                for fold, quant in modes:
-                    kernel = ErgoCollectiveResidualKernel(
-                        a.kind,
-                        a.two_shot,
-                        fold,
-                        quant,
-                        float(eps),
-                        a.region,
-                        a.scatter,
-                        offset,
-                        local_experts,
-                        ranks,
-                        enable_pdl=enable_pdl,
-                    )
-                    launchers[a.kind, a.two_shot, fold, quant] = cute.compile(kernel, *signature)
-            if row_arena is not None:
-                row_launchers = tuple(
-                    cute.compile(
-                        ErgoCollectiveResidualKernel(
-                            kind,
-                            True,
-                            False,
-                            kind == KIND_ATTN,
+
+        def attempt() -> tuple["CollectiveResidualPlan | None", Exception | None, bool, bool]:
+            row_arena = None
+            row_plan = None
+            result = None
+            failure = None
+            try:
+                handle = _make_mnnvl_mcast_buffer(
+                    comm, data, mapping, use_mnnvl_fabric_handle(mapping)
+                )
+                local = handle.get_uc_buffer(rank, (data // 4,), torch.float32, 0)
+                multicast = handle.get_mc_buffer((data // 4,), torch.float32, 0)
+                peers = tuple(handle.get_uc_buffer(i, (1,), torch.float32, 0) for i in range(ranks))
+                with torch.inference_mode():
+                    local.fill_(-0.0)
+                    ctl = torch.zeros(control // 4, device=dev, dtype=torch.int32)
+                    addresses = {
+                        (a.kind, a.two_shot): _Addresses(
+                            local.data_ptr() + a.offset,
+                            multicast.data_ptr() + a.offset,
+                            ctl.data_ptr() + a.control_offset,
+                            torch.tensor(
+                                [p.data_ptr() + a.offset for p in peers],
+                                dtype=torch.int64,
+                                device=dev,
+                            ),
+                            a.tokens,
+                        )
+                        for a in arenas
+                    }
+                    if wide:
+                        start = data - 2 * _REGION
+                        row_arena = _Addresses(
+                            local.data_ptr() + start,
+                            multicast.data_ptr() + start,
+                            ctl.data_ptr() + control - ROW_GRID * STATE_STRIDE,
+                            torch.tensor(
+                                [p.data_ptr() + start for p in peers], dtype=torch.int64, device=dev
+                            ),
+                            _MAX_ROWS,
+                        )
+                torch.cuda.synchronize(dev)
+                _TIMEOUT.register()
+                launchers = {}
+                stream = cuda.CUstream(torch.cuda.current_stream(dev).cuda_stream)
+                signature = [Int64(1 << 20)] * 21 + [
+                    Int64(_TIMEOUT.timeout_ns),
+                    Int32(rank),
+                    Int32(1),
+                    Int32(HIDDEN),
+                    Int32(CTAS),
+                    stream,
+                ]
+                for a in arenas:
+                    if a.kind == KIND_ATTN:
+                        modes = ((False, False), (False, True))
+                    else:
+                        modes = ((True, False), (False, False)) if a.two_shot else ((True, False),)
+                    for fold, quant in modes:
+                        kernel = ErgoCollectiveResidualKernel(
+                            a.kind,
+                            a.two_shot,
+                            fold,
+                            quant,
                             float(eps),
-                            _REGION,
-                            _SCATTER,
+                            a.region,
+                            a.scatter,
                             offset,
                             local_experts,
                             ranks,
-                            enable_pdl=True,
-                            whole_rows=True,
-                        ),
-                        *signature,
+                            enable_pdl=enable_pdl,
+                        )
+                        launchers[a.kind, a.two_shot, fold, quant] = cute.compile(
+                            kernel, *signature
+                        )
+                if row_arena is not None:
+                    row_launchers = tuple(
+                        cute.compile(
+                            ErgoCollectiveResidualKernel(
+                                kind,
+                                True,
+                                False,
+                                kind == KIND_ATTN,
+                                float(eps),
+                                _REGION,
+                                _SCATTER,
+                                offset,
+                                local_experts,
+                                ranks,
+                                enable_pdl=True,
+                                whole_rows=True,
+                            ),
+                            *signature,
+                        )
+                        for kind in (KIND_ATTN, KIND_MOE)
                     )
-                    for kind in (KIND_ATTN, KIND_MOE)
+                    row_plan = _WholeRows(handle, comm, local, ctl, row_arena, row_launchers)
+                result = cls(
+                    rank,
+                    ranks,
+                    float(eps),
+                    offset,
+                    local_experts,
+                    data,
+                    control,
+                    (handle, local, multicast, peers, ctl),
+                    dev,
+                    MappingProxyType(addresses),
+                    MappingProxyType(launchers),
+                    row_plan,
                 )
-                row_plan = _WholeRows(handle, comm, local, ctl, row_arena, row_launchers)
-            result = cls(
-                rank,
-                ranks,
-                float(eps),
-                offset,
-                local_experts,
-                data,
-                control,
-                (handle, local, multicast, peers, ctl),
-                dev,
-                MappingProxyType(addresses),
-                MappingProxyType(launchers),
-                row_plan,
-            )
-        except (DSLBaseError, ImportError, MemoryError, OSError, RuntimeError, ValueError) as exc:
-            failure = exc
-        finally:
-            # An unexpected error must stop all peers instead of triggering a partial retry.
-            recoverable = _mnnvl_workspace_all_succeeded(
-                comm, result is not None or failure is not None
-            )
+            except (
+                DSLBaseError,
+                ImportError,
+                MemoryError,
+                OSError,
+                RuntimeError,
+                ValueError,
+            ) as exc:
+                failure = exc
+            finally:
+                # An unexpected error must stop all peers instead of triggering a partial retry.
+                recoverable = _mnnvl_workspace_all_succeeded(
+                    comm, result is not None or failure is not None
+                )
+            if not recoverable:
+                return None, failure, False, False
+            if not _mnnvl_workspace_all_succeeded(comm, result is not None):
+                return None, failure, True, False
+            return result, None, True, True
+
+        result, failure, recoverable, succeeded = attempt()
         if not recoverable:
             raise RuntimeError("A peer failed during collective residual setup")
-        if not _mnnvl_workspace_all_succeeded(comm, result is not None):
+        if not succeeded:
             if wide:
                 logger.warning(
                     f"Using short joins after TP8 whole-row setup failed on a rank ({failure or 'peer failure'})"

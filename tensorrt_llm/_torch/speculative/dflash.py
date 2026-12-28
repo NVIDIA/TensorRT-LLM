@@ -2927,6 +2927,10 @@ class DFlashWorker(SpecWorkerBase):
                     self._ctx_kv_buf,
                 ):
                     self._after_context_chunk(req_id, slot, end)
+                    if self.supports_context_draft and spec_metadata.context_draft is not None:
+                        spec_metadata.context_draft.stored = (
+                            spec_metadata.context_draft.request_id == req_id
+                        )
                     offset += slen
                     continue
                 # Precompute post-norm/post-RoPE K,V for this prefill chunk

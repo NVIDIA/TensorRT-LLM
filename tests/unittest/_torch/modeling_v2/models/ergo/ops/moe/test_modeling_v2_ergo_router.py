@@ -270,7 +270,8 @@ def test_router_logits_certified_cells(
 
 
 _joint_grid = pytest.mark.skipif(
-    torch.cuda.get_device_properties("cuda").multi_processor_count < JOINT_TILES * SPLITS,
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_properties("cuda").multi_processor_count < JOINT_TILES * SPLITS,
     reason="The cooperative joint projection needs one resident CTA per tile and split",
 )
 

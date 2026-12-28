@@ -290,12 +290,13 @@ class ErgoKVCacheManager(KVCacheManagerV2):
         if dst_tensor.is_contiguous():
             super()._write_per_layer_block_offsets(source, rows, dst_tensor, num_blocks, stream)
             return
+        pools = min(dst_tensor.size(0), self.num_attention_op_pools)
         with torch.cuda.stream(stream):
-            output = dst_tensor.new_empty((dst_tensor.size(0), rows.size(0), *dst_tensor.shape[2:]))
+            output = dst_tensor.new_empty((pools, rows.size(0), *dst_tensor.shape[2:]))
             super()._write_per_layer_block_offsets(source, rows, output, num_blocks, stream)
             device_copy.copy(
                 _CopySite.TABLE,
-                dst_tensor[:, : rows.size(0), :, :num_blocks],
+                dst_tensor[:pools, : rows.size(0), :, :num_blocks],
                 output[..., :num_blocks],
             )
 

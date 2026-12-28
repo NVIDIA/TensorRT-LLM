@@ -118,6 +118,7 @@ def _draw_token(
     # The last program acquires all stores and scans the columns in a fixed order.
     tl.debug_barrier()
     ticket = tl.atomic_add(tickets, 1, sem="acq_rel", scope="gpu")
+    tl.debug_barrier()
     if ticket == columns // width - 1:
         first = tl.load(indices + parts)
         argmax = tl.min(tl.where(peaks == peak, first, 2147483647), 0)

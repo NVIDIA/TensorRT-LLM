@@ -280,7 +280,12 @@ def _launch_gated_residual(
         num_warps=_ROW_WARPS,
     )
     data, scales = (nxt, nxt) if expert_input is None else expert_input
-    if prefill_sms > 0 and rows >= PERSISTENT_JOIN_MIN_ROWS and hidden == 8192:
+    if (
+        prefill_sms > 0
+        and rows >= PERSISTENT_JOIN_MIN_ROWS
+        and hidden == 8192
+        and not (has_shared and shared.ndim == 3)
+    ):
         persistent_gated_residual[(min(rows, prefill_sms),)](
             *operands, rows, data, scales, WRITE_MXFP8=expert_input is not None, **launch
         )

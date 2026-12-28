@@ -3827,7 +3827,8 @@ class DecoderInputPreparer:
         ):
             # The first verification uses its saved proposal and keeps its natural acceptance.
             if self._mark_real_drafts:
-                host.lists.draft_prob_lens[0] = width
+                if host.lists.draft_prob_lens:
+                    host.lists.draft_prob_lens[0] = width
             elif pending.slot in host.lists.padding_gen_slots:
                 host.lists.padding_gen_slots.remove(pending.slot)
 

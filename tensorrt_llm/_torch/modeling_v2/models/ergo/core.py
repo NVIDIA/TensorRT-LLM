@@ -1160,138 +1160,153 @@ class LayerTarget:
             and self._shared_projection is not None
             and num_tokens in self._shared_projection.rows
         )
-        for i, L in enumerate(self._layers):
-            collective = self._row_join if whole_rows and L.router is not None else short_join
-            # --- attention
-            if projected is not None:
-                attn_out = projected(x, attn_out, i)
-            else:
-                qkv = ergo_qk_norm(
-                    ergo_mm(x, L.qkv, _SMALL_GEMM_ROWS, captured, pdl),
-                    self._qk_weight[i],
-                    eps,
-                    d.heads_q,
-                    d.heads_kv,
-                    head_dim,
-                    position_ids=pos if L.is_local and fuse_local_rope else None,
-                    base=core.theta,
-                    group_rows=group_qk_rows,
-                )
-                if L.is_local and not fuse_local_rope:
-                    qkv = fused_qk_norm_rope(
-                        qkv,
-                        num_heads_q=d.heads_q,
-                        num_heads_k=d.heads_kv,
-                        num_heads_v=d.heads_kv,
-                        head_dim=head_dim,
-                        rotary_dim=head_dim,
-                        eps=eps,
-                        q_weight=self._no_qk_norm,
-                        k_weight=self._no_qk_norm,
+        try:
+            for i, L in enumerate(self._layers):
+                collective = self._row_join if whole_rows and L.router is not None else short_join
+                # --- attention
+                if projected is not None:
+                    attn_out = projected(x, attn_out, i)
+                else:
+                    qkv = ergo_qk_norm(
+                        ergo_mm(x, L.qkv, _SMALL_GEMM_ROWS, captured, pdl),
+                        self._qk_weight[i],
+                        eps,
+                        d.heads_q,
+                        d.heads_kv,
+                        head_dim,
+                        position_ids=pos if L.is_local and fuse_local_rope else None,
                         base=core.theta,
-                        is_neox=False,
-                        position_ids=pos,
-                        is_qk_norm=False,
+                        group_rows=group_qk_rows,
                     )
-                attn_out = attention(qkv, attn_out, i)
-            partial = self._project(attn_out, L.o, "o", captured, pdl)
-            if projections is not None and L.router is not None:
-                projections.prefetch(num_tokens, L.shared_up, L.router, L.shared_down)
-            expert_input = None
-            if collective is not None:
-                operands = (
-                    collective,
-                    partial,
-                    h,
-                    L.post_attn_norm,
-                    L.attn_branch,
-                    L.attn_residual,
-                    L.norm2,
-                )
-                if L.router is None:
-                    h, x = ergo_collective_join(*operands)
-                else:
-                    h, x, data, scales = ergo_collective_join(*operands, quant=True)
-                    expert_input = (data, scales)
-            else:
-                o = self._tp_sum(partial)
-                if L.router is not None and expert_join_sms:
-                    h, x, data, scales = ergo_gated_residual_for_experts(
-                        o,
-                        h,
-                        L.post_attn_norm,
-                        L.attn_branch,
-                        L.attn_residual,
-                        L.norm2,
-                        eps,
-                        expert_join_sms,
-                        expert_output=expert_output,
-                        **expert_opts,
-                    )
-                    expert_input = (data, scales)
-                else:
-                    h, x = ergo_gated_residual(
-                        o,
-                        h,
-                        L.post_attn_norm,
-                        L.attn_branch,
-                        L.attn_residual,
-                        L.norm2,
-                        eps,
-                        dtype,
-                        prefill_sms=self._prefill_sms,
-                        **(attn_opts if not L.is_local and L.router is not None else join_options),
-                    )
-            # --- feed-forward
-            next_norm = self._next_norm[i]
-            if L.dense_up is not None:
-                up = self._activate(ergo_mm(x, L.dense_up, _SMALL_GEMM_ROWS, captured, pdl), pdl)
-                f = ergo_mm(up, L.dense_down, _SMALL_GEMM_ROWS, captured, pdl)
+                    if L.is_local and not fuse_local_rope:
+                        qkv = fused_qk_norm_rope(
+                            qkv,
+                            num_heads_q=d.heads_q,
+                            num_heads_k=d.heads_kv,
+                            num_heads_v=d.heads_kv,
+                            head_dim=head_dim,
+                            rotary_dim=head_dim,
+                            eps=eps,
+                            q_weight=self._no_qk_norm,
+                            k_weight=self._no_qk_norm,
+                            base=core.theta,
+                            is_neox=False,
+                            position_ids=pos,
+                            is_qk_norm=False,
+                        )
+                    attn_out = attention(qkv, attn_out, i)
+                partial = self._project(attn_out, L.o, "o", captured, pdl)
+                if projections is not None and L.router is not None:
+                    projections.prefetch(num_tokens, L.shared_up, L.router, L.shared_down)
+                expert_input = None
                 if collective is not None:
-                    h, x = ergo_collective_join(
-                        collective, f, h, L.post_ffn_norm, L.ffn_branch, L.ffn_residual, next_norm
-                    )
-                else:
-                    h, x = ergo_gated_residual(
-                        self._tp_sum(f),
+                    operands = (
+                        collective,
+                        partial,
                         h,
-                        L.post_ffn_norm,
-                        L.ffn_branch,
-                        L.ffn_residual,
-                        next_norm,
-                        eps,
-                        dtype,
-                        prefill_sms=self._prefill_sms,
-                        **join_options,
+                        L.post_attn_norm,
+                        L.attn_branch,
+                        L.attn_residual,
+                        L.norm2,
                     )
-                del up, f
-            elif expert_step is not None:
-                h, x = expert_step.forward(L, x, h, next_norm)
-            else:
-                prefetch = None
-                if projections is not None and i + 1 < len(self._layers):
-                    nxt = self._layers[i + 1]
-                    prefetch = functools.partial(projections.prefetch, num_tokens, nxt.qkv, nxt.o)
-                h, x = self._moe_feed_forward(
-                    L,
-                    x,
-                    h,
-                    next_norm,
-                    num_tokens,
-                    dp_sizes,
-                    captured,
-                    expert_input,
-                    collective,
-                    prefetch,
-                    context_chunks,
-                    context_plan,
-                )
-            # The drafter conditions on the residual stream after this layer, before any norm.
-            if spec_metadata is not None and spec_metadata.is_layer_capture(i):
-                spec_metadata.maybe_capture_hidden_states(i, h)
-
-        if projections is not None:
-            projections.finish()
+                    if L.router is None:
+                        h, x = ergo_collective_join(*operands)
+                    else:
+                        h, x, data, scales = ergo_collective_join(*operands, quant=True)
+                        expert_input = (data, scales)
+                else:
+                    o = self._tp_sum(partial)
+                    if L.router is not None and expert_join_sms:
+                        h, x, data, scales = ergo_gated_residual_for_experts(
+                            o,
+                            h,
+                            L.post_attn_norm,
+                            L.attn_branch,
+                            L.attn_residual,
+                            L.norm2,
+                            eps,
+                            expert_join_sms,
+                            expert_output=expert_output,
+                            **expert_opts,
+                        )
+                        expert_input = (data, scales)
+                    else:
+                        h, x = ergo_gated_residual(
+                            o,
+                            h,
+                            L.post_attn_norm,
+                            L.attn_branch,
+                            L.attn_residual,
+                            L.norm2,
+                            eps,
+                            dtype,
+                            prefill_sms=self._prefill_sms,
+                            **(
+                                attn_opts
+                                if not L.is_local and L.router is not None
+                                else join_options
+                            ),
+                        )
+                # --- feed-forward
+                next_norm = self._next_norm[i]
+                if L.dense_up is not None:
+                    up = self._activate(
+                        ergo_mm(x, L.dense_up, _SMALL_GEMM_ROWS, captured, pdl), pdl
+                    )
+                    f = ergo_mm(up, L.dense_down, _SMALL_GEMM_ROWS, captured, pdl)
+                    if collective is not None:
+                        h, x = ergo_collective_join(
+                            collective,
+                            f,
+                            h,
+                            L.post_ffn_norm,
+                            L.ffn_branch,
+                            L.ffn_residual,
+                            next_norm,
+                        )
+                    else:
+                        h, x = ergo_gated_residual(
+                            self._tp_sum(f),
+                            h,
+                            L.post_ffn_norm,
+                            L.ffn_branch,
+                            L.ffn_residual,
+                            next_norm,
+                            eps,
+                            dtype,
+                            prefill_sms=self._prefill_sms,
+                            **join_options,
+                        )
+                    del up, f
+                elif expert_step is not None:
+                    h, x = expert_step.forward(L, x, h, next_norm)
+                else:
+                    prefetch = None
+                    if projections is not None and i + 1 < len(self._layers):
+                        nxt = self._layers[i + 1]
+                        prefetch = functools.partial(
+                            projections.prefetch, num_tokens, nxt.qkv, nxt.o
+                        )
+                    h, x = self._moe_feed_forward(
+                        L,
+                        x,
+                        h,
+                        next_norm,
+                        num_tokens,
+                        dp_sizes,
+                        captured,
+                        expert_input,
+                        collective,
+                        prefetch,
+                        context_chunks,
+                        context_plan,
+                    )
+                # The drafter conditions on the residual stream after this layer, before any norm.
+                if spec_metadata is not None and spec_metadata.is_layer_capture(i):
+                    spec_metadata.maybe_capture_hidden_states(i, h)
+        finally:
+            if projections is not None:
+                projections.finish()
         # The last join's pre-norm is the final norm.
         return x
 

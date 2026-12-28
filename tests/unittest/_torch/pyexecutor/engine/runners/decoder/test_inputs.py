@@ -54,7 +54,7 @@ from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager, ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
-from tensorrt_llm._torch.speculative.interface import INVALID_PROMPT_LOOKAHEAD_TOKEN
+from tensorrt_llm._torch.speculative.interface import INVALID_PROMPT_LOOKAHEAD_TOKEN, SpecWorkerBase
 from tensorrt_llm._torch.speculative.spec_sampler_base import SampleStateTensorsSpec
 from tensorrt_llm._torch.utils import (
     get_per_request_prefill_cuda_graph_flag,
@@ -151,6 +151,105 @@ def test_bulk_verifying_prefix_matches_per_request_packing(extend_as_context: bo
     assert host.lists.previous_batch_indices == [9, 4]
     assert host.lists.padding_gen_slots == [5]
     assert not host.lists.extend_requests[0].py_needs_onehot_draft_probs
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("mark_real_drafts", "draft_prob_lens"),
+    [
+        (True, [0]),
+        (True, []),
+        (False, []),
+    ],
+)
+def test_prepare_context_draft_publishes_and_consumes_once(
+    mark_real_drafts: bool, draft_prob_lens: list[int]
+) -> None:
+    class _StubWorker(SpecWorkerBase):
+        supports_context_draft = True
+
+        @property
+        def max_draft_len(self) -> int:
+            return 8
+
+        def _forward_impl(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("not called")
+
+    worker = object.__new__(_StubWorker)
+
+    preparer = object.__new__(DecoderInputPreparer)
+    preparer._config = SimpleNamespace(disable_overlap_scheduler=False)
+    preparer._context_draft = None
+    preparer._mark_real_drafts = mark_real_drafts
+    preparer._get_spec_worker = lambda: worker
+
+    req_id = 42
+    slot = 3
+    width = 8
+    metadata = SimpleNamespace(use_rejection_sampling=True, context_draft=None)
+
+    def make_host() -> HostInputs:
+        return HostInputs(
+            use_mrope=False,
+            mrope_dummy_seq_slot=0,
+            extra_inputs=_NO_EXTRA_INPUTS,
+            context_prompt_lookahead=None,
+        )
+
+    # Step 1: final context chunk publishes a ContextDraft.
+    ctx_host = make_host()
+    ctx_host.lists.request_ids.append(req_id)
+    ctx_req = SimpleNamespace(
+        is_dummy=False,
+        is_last_context_chunk=True,
+        py_seq_slot=slot,
+        py_request_id=req_id,
+    )
+    ctx_scheduled = SimpleNamespace(
+        num_context_requests=1,
+        context_requests=[ctx_req],
+        generation_requests=[],
+    )
+    preparer._prepare_context_draft(ctx_host, ctx_scheduled, metadata, width)
+    assert metadata.context_draft is not None
+    assert metadata.context_draft.request_id == req_id
+    assert metadata.context_draft.slot == slot
+
+    # Simulate the worker storing context KV and emitting a full block.
+    metadata.context_draft.stored = True
+    metadata.context_draft.width = width
+
+    # Step 2: first generation step on the same slot consumes the pending proposal.
+    gen_host = make_host()
+    gen_host.lists.request_ids.append(req_id)
+    gen_host.lists.previous_batch_indices.append(slot)
+    gen_host.lists.draft_prob_lens.extend(draft_prob_lens)
+    gen_host.lists.real_draft_rows.append(False)
+    gen_host.lists.padding_gen_slots.append(slot)
+    gen_req = SimpleNamespace(py_seq_slot=slot)
+    gen_scheduled = SimpleNamespace(
+        num_context_requests=0,
+        context_requests=[],
+        generation_requests=[gen_req],
+    )
+    preparer._prepare_context_draft(gen_host, gen_scheduled, metadata, width)
+    assert metadata.context_draft is None
+    assert gen_host.lists.real_draft_rows == [False]
+    if mark_real_drafts:
+        assert gen_host.lists.draft_prob_lens == ([width] if draft_prob_lens else [])
+        assert gen_host.lists.padding_gen_slots == [slot]
+    else:
+        assert gen_host.lists.padding_gen_slots == []
+
+    # Step 3: pending proposal is consumed once and does not apply again.
+    next_host = make_host()
+    next_host.lists.request_ids.append(req_id)
+    next_host.lists.previous_batch_indices.append(slot)
+    next_host.lists.draft_prob_lens.append(0)
+    next_host.lists.padding_gen_slots.append(slot)
+    preparer._prepare_context_draft(next_host, gen_scheduled, metadata, width)
+    assert next_host.lists.draft_prob_lens == [0]
+    assert next_host.lists.padding_gen_slots == [slot]
 
 
 def _input_preparer(**config_changes: Any) -> DecoderInputPreparer:

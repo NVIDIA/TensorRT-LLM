@@ -248,6 +248,9 @@ class FilteredMarkovSampler:
                     plan = compile_plan(buffers)
                     if plan is not None:
                         return plan
+                if buffers is not None:
+                    buffers.close()
+                    buffers = None
             logger.info("Using the replicated Markov projection for ancestral sampling")
             return compile_plan(None)
 
