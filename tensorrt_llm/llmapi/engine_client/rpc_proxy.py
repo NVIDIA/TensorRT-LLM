@@ -21,7 +21,7 @@ from ...executor.mpi_session import (MpiPoolSession, MpiSession,
                                      validate_session_world_size)
 from ...executor.rpc.rpc_common import RPCError
 from ...executor.rpc_worker import RpcWorker
-from ...executor.utils import (PostprocWorkerConfig,
+from ...executor.utils import (EngineDeadError, PostprocWorkerConfig,
                                _check_collective_rpc_guard,
                                create_mpi_comm_session,
                                get_spawn_proxy_process_env)
@@ -97,6 +97,32 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
         self.worker_futures = self.mpi_session.submit(RpcWorker.main_task,
                                                       rpc_addr=self.rpc_addr,
                                                       **self.worker_kwargs)
+        futures = self.worker_futures
+        # Pre-spawned workers report failures through a one-shot notification.
+        check_remote = getattr(self.mpi_session, "check_worker_error", None)
+        lock = threading.Lock()
+        error: Optional[BaseException] = None
+
+        def control_error(method: str) -> Optional[Exception]:
+            nonlocal error
+            # A surviving rank zero must still receive shutdown.
+            if method not in ("setup_engine", "sleep", "wakeup"):
+                return None
+            with lock:
+                if error is None and check_remote is not None:
+                    error = check_remote()
+                if error is None:
+                    for future in futures:
+                        if future.cancelled():
+                            error = RuntimeError("RPC worker cancelled")
+                            break
+                        if future.done():
+                            error = future.exception()
+                            if error is not None:
+                                break
+                return EngineDeadError(error) if error is not None else None
+
+        self.rpc_client.call_error = control_error
 
     def _setup_mainloop_with_tasks(self):
         """Setup mainloop with tasks needed for RpcProxy.

@@ -12,7 +12,7 @@ import os
 import time
 import traceback
 from itertools import chain
-from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Set, Tuple
 
 from tensorrt_llm._torch.disaggregation import diagnostics as disagg_diagnostics
 from tensorrt_llm._torch.disaggregation.base.transfer import get_unique_rid
@@ -648,7 +648,7 @@ class DisaggTransferCoordinator:
                     for request in deferred_requests:
                         disagg_diagnostics.emit_kv_rollback(request, dist=self._dist, reason=reason)
 
-    def _gen_batch_gather(self):
+    def _gen_batch_gather(self) -> Optional[Callable[..., list]]:
         """Select the collective over ranks sharing a generation batch."""
         if not self._enable_attention_dp and self._dist.tp_size > 1:
             return self._dist.tp_cp_allgather if self._dist.cp_size > 1 else self._dist.tp_allgather

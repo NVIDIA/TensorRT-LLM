@@ -2232,6 +2232,13 @@ def test_bounce_cancel_settles_parked_write_with_original_token(evict_route):
         transfer_mod._KV_RESULT_FRAME.unpack(evidence[1])[4]
         == (transfer_mod._AGENT_RESULT_CODE[AgentResult.NOT_SUBMITTED])
     )
+    if not evict_route:
+        # A routed retry still sees the parked publication as well as its saved result.
+        sender._handle_cancel_session([*message, b"gen", b"0"])
+        tasks = sender._send_task_queues[0]
+        assert isinstance(tasks.get_nowait(), transfer_mod._SessionQuiescence)
+        assert tasks.get_nowait() == (endpoint, evidence)
+        assert tasks.empty()
     Receiver._process_kv_agent_result(receiver, b"", evidence)
     if evict_route:
         assert not session.close()
@@ -2575,17 +2582,22 @@ def test_failed_legacy_bounce_receive_keeps_waiting_after_session_ack() -> None:
 
     assert session.failed_receive_awaits_writers()
     assert KvCacheTransceiverV2._retirement_blocked(session)
-    dealer = Mock()
-    listener = SimpleNamespace(
-        _sleep_tracker=None,
-        _get_session=lambda _: session,
-        _get_or_connect_dealer=lambda _: dealer,
-        _registrar=SimpleNamespace(
-            self_rank_info=SimpleNamespace(instance_name="gen", instance_rank=0)
-        ),
+    listener = object.__new__(Receiver)
+    listener._shutdown = True
+    listener._agent = receiver._agent
+    listener._get_session = lambda _: session
+    listener._registrar = SimpleNamespace(
+        self_rank_info=SimpleNamespace(instance_name="gen", instance_rank=0)
     )
-    Receiver.send_cancel_to_senders(listener, 112, {"sender"})
-    dealer.send.assert_called_once_with([MessageType.CANCEL_SESSION, b"112", b"gen", b"0"])
+    with ZMQMessenger("DEALER", "inproc://resident-bounce-writer") as dealer:
+        listener._get_or_connect_dealer = lambda _: dealer
+        dealer.send = Mock(side_effect=AssertionError("blocking send on a shared DEALER"))
+        for _ in range(dealer._socket.getsockopt(transfer_mod.zmq.SNDHWM) - 1):
+            assert dealer.try_send([b"queued"])
+        assert listener.send_cancel_to_senders(112, {"sender"}) == {"sender"}
+        assert not listener.send_cancel_to_senders(112, {"sender"})
+        with pytest.raises(transfer_mod._RequestNotSent, match="queue full"):
+            listener._request_sender_data("sender", b"next", _KV_RESULT_REPORT_TOKEN)
 
 
 @pytest.mark.cpu_only
@@ -5311,9 +5323,13 @@ def test_bounce_cancel_settles_unsubmitted_destination_in_either_cancel_order(ct
 
 
 @pytest.mark.cpu_only
-def test_bounce_cancel_replays_after_full_result_backlog(monkeypatch):
+@pytest.mark.parametrize("publication", ["active", "sleep", "stale_binding"])
+def test_bounce_cancel_replays_after_full_result_backlog(monkeypatch, publication) -> None:
     rid = 137
-    sender, ctx = _make_bounce_ctx(rid)
+    if publication == "active":
+        sender, ctx = _make_bounce_ctx(rid)
+    else:
+        sender, ctx = _make_bounce_ctx_sender(), None
     receiver, session = _make_one_writer_bounce_rx(rid, aux=False)
     session._sender_endpoints = {"ctx"}
     sender._MAX_DEFERRED_RESULTS = 1
@@ -5341,10 +5357,22 @@ def test_bounce_cancel_replays_after_full_result_backlog(monkeypatch):
                 flushed.set()
         return True
 
+    cancel_frames = [MessageType.CANCEL_SESSION, str(rid).encode(), b"gen", b"0"]
+    if ctx is None:
+        sender._sleep_fenced = publication == "sleep"
+        info = _bounce_publication(rid)
+        frames = [MessageType.REQUEST_DATA, info.to_bytes(), _KV_RESULT_REPORT_TOKEN]
+        if publication == "stale_binding":
+            sender._registrar.self_rank_info = SimpleNamespace(instance_name="ctx", instance_rank=0)
+            sender._peer_kv_bindings.record("gen0", 1, b"new")
+            frames.append(transfer_mod.msgpack.packb(("ctx", 0)))
+            cancel_frames.extend([b"ctx", _KV_RESULT_REPORT_TOKEN])
+        sender._respond_with_kv(b"peer", frames)
+        assert not sender._peer_requests
+
     def cancel(request_id, targets, **kwargs):
-        sender._handle_cancel_session(
-            [MessageType.CANCEL_SESSION, str(request_id).encode(), b"gen", b"0"]
-        )
+        assert request_id == rid
+        sender._handle_cancel_session(cancel_frames)
         return targets
 
     receiver.send_cancel_to_senders = cancel
@@ -5356,7 +5384,8 @@ def test_bounce_cancel_replays_after_full_result_backlog(monkeypatch):
     try:
         assert full.wait(2)
         assert not _closes_reusably(session, rid)
-        assert ctx.close()
+        if ctx is not None:
+            assert ctx.close()
         recovered.set()
         assert flushed.wait(2)
         assert not delivered.is_set()
@@ -5946,7 +5975,16 @@ def test_sleep_rollback_cannot_block_publication_on_a_full_dealer():
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "failure", ["send", "connect", "full_first", "full_second", "sleep_first", "sleep_second"]
+    "failure",
+    [
+        "send",
+        "connect",
+        "full_first",
+        "full_second",
+        "sleep_first",
+        "sleep_second",
+        "sleep_shutdown",
+    ],
 )
 def test_interrupted_request_fan_out_stops_awaiting_only_unasked_writers(failure):
     rid = 152
@@ -6007,6 +6045,23 @@ def test_interrupted_request_fan_out_stops_awaiting_only_unasked_writers(failure
     if sleep:
         assert session.capture_cancel_targets() == (set() if first else {"ctx0"})
         assert KvCacheTransceiverV2._retirement_blocked(session) == (not first)
+        if failure == "sleep_shutdown":
+            receiver._sender_ep_instance_map = {}
+            token = session.writer_token(0)
+            refusal = transfer_mod._make_kv_result_msg(
+                0, rid, 0, True, AgentResult.NOT_SUBMITTED, kv_result_report_token=token
+            )
+            receiver._dealers["ctx0"].try_receive.side_effect = [refusal, None]
+            transceiver = object.__new__(KvCacheTransceiverV2)
+            transceiver._agent_recovery = True
+            sender = Mock(_retirement_timeout_s=0.5)
+            transceiver._transfer_worker = SimpleNamespace(
+                _sender=sender, drain_rank_info_replies=receiver.drain_rank_info_replies
+            )
+            transceiver._close_session_or_raise(session, rid, "shutdown")
+            sender._fail_agent_recovery.assert_not_called()
+            assert not receiver._sessions and not receiver._sleep_tracker
+            return
         if not first:
             # Keep the live session open until its only published writer responds.
             with ZMQMessenger("DEALER", "inproc://delayed-writer") as writer:

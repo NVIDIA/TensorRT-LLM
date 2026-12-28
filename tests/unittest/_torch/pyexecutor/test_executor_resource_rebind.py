@@ -485,7 +485,7 @@ def test_transfer_drain_failure_keeps_cache_owned(executor):
     assert not ex._resources_released
 
 
-def test_public_shutdown_retries_refused_kv_drain(executor, monkeypatch):
+def test_public_shutdown_retries_refused_kv_drain(executor, monkeypatch) -> None:
     from tensorrt_llm.executor.worker import GenerationExecutorWorker
     from tensorrt_llm.llmapi.llm import LLM
 
@@ -511,6 +511,7 @@ def test_public_shutdown_retries_refused_kv_drain(executor, monkeypatch):
     llm.shutdown()
     assert llm._executor is None and worker.engine is None
     assert ex.kv_cache_transceiver.prepare_shutdown.call_count == 2
+    ex._shutdown_sleep_wakeup_listeners.assert_called_once_with()
     assert events.count("cache") == events.count("unregister") == 1
     assert events.index("cache") < events.index("unregister")
 

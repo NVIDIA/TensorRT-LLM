@@ -243,7 +243,7 @@ def test_sleep_keeps_agent_and_listeners_and_refreshes_only_kv(
     ):
         setattr(transceiver, attr, {})
     transceiver._gen_deferred_receives = 1
-    assert participant.has_pending_sleep_work()
+    assert transceiver.has_pending_sleep_sessions()
     transceiver._gen_deferred_receives = 0
     for pending in (
         transceiver._send_reqs,
@@ -252,7 +252,7 @@ def test_sleep_keeps_agent_and_listeners_and_refreshes_only_kv(
         transceiver._pending_rank_info_admissions,
     ):
         pending[1] = object()
-        assert participant.has_pending_sleep_work()
+        assert transceiver.has_pending_sleep_sessions()
         with pytest.raises(RuntimeError, match="await retirement"):
             participant.prepare_sleep()
         pending.clear()
@@ -260,9 +260,9 @@ def test_sleep_keeps_agent_and_listeners_and_refreshes_only_kv(
     fence.can_retire.side_effect = [False, True]
     transceiver._cancelled_receive_fences[1] = {0: fence}
     transceiver._recv_reqs[1] = object()
-    assert participant.has_pending_sleep_work()
+    assert transceiver.has_pending_sleep_sessions()
     fence.owner.close.assert_not_called()
-    assert not participant.has_pending_sleep_work()
+    assert not transceiver.has_pending_sleep_sessions()
     fence.owner.close.assert_called_once_with()
     assert not transceiver._recv_reqs
     with pytest.raises(RuntimeError, match="unretired receives"):

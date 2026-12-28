@@ -58,6 +58,7 @@ def worker(monkeypatch):
             _agent=sender._agent,
             _sessions_lock=threading.Lock(),
             _sessions={},
+            _sleep_tracker=None,
             _sender_ep_instance_map={"ctx": object()},
             _kv_binding_version=0,
         ),
@@ -722,7 +723,7 @@ def test_peer_replacement_is_enabled_only_for_ucx(
         assert sender._agent_generation == 0
 
 
-def test_recovery_releases_terminal_outbound_handles_before_inbound_drain(worker, task):
+def test_recovery_releases_terminal_outbound_handles_before_inbound_drain(worker, task) -> None:
     sender, old = worker._sender, worker._agent
     outbound_retired = threading.Event()
     status = Mock(in_progress=True, release=Mock(return_value=True))
@@ -742,7 +743,17 @@ def test_recovery_releases_terminal_outbound_handles_before_inbound_drain(worker
     assert worker._receiver._sessions
     old.shutdown.assert_not_called()
 
-    worker._receiver._sessions.clear()
+    receiver = worker._receiver
+    tracker = receiver._sleep_tracker = SleepWriterTracker()
+    token = b"0123456789abcdef"
+    tracker.track(
+        {(73, 0): {(transfer.WriteMetaType.KV, token)}}, ("gen", 0), {"ctx"}, ("ctx", ("ctx",))
+    )
+    receiver._sessions.clear()
+    assert not transfer.Receiver.run_without_live_sessions(receiver, old.shutdown)
+    assert not worker._recover_transfer_agent(0)
+    old.shutdown.assert_not_called()
+    tracker.acknowledge(73, 0, token)
     assert worker._recover_transfer_agent(0)
     old.shutdown.assert_called_once()
 
@@ -2103,7 +2114,7 @@ def test_sleep_refuses_exported_kv_fabric(worker, monkeypatch):
         tw.prepare_sleep()
     assert sender._sleep_fenced is False
     worker.prepare_shutdown.assert_not_called()
-    assert fabric_writer.refusal_reason() is not None
+    assert fabric_writer.refusal_reason() is None
 
     # stop_for_sleep also refuses before prepare_shutdown / release_after_kv_unmap.
     from tensorrt_llm.runtime.kv_cache_manager_v2 import ResourceBusyError

@@ -4141,7 +4141,9 @@ class PyExecutor:
             # after the worker thread has joined, which guarantees that the non-rank-0
             # executor loops have already processed the shutdown broadcast and are
             # no longer driving NCCL, so the send cannot deadlock.
-            self._shutdown_sleep_wakeup_listeners()
+            if not getattr(self, "_shutdown_listeners_complete", False):
+                self._shutdown_sleep_wakeup_listeners()
+                self._shutdown_listeners_complete = True
         finally:
             self._release_memory_monitor()
         encoder_launch_executor = getattr(self, "encoder_launch_executor", None)
@@ -4316,6 +4318,7 @@ class PyExecutor:
         # failed rebind bound, starts over.
         self._kv_cache_managers_preserved = False
         self._shutdown_runtime_complete = False
+        self._shutdown_listeners_complete = False
         self._shutdown_sampler_complete = False
         return True
 

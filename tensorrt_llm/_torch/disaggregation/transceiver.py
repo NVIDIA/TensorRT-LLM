@@ -956,11 +956,10 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         # separate drain snapshot would not be sufficient: late evidence can make an
         # owner unretirable before close() acquires its lock.
         for rid, session in list(self._recv_sessions.items()):
-            if isinstance(session, RxSession) and session._bounce_writers_pending():
-                # The scheduler is stopped. A retry must still drive missing
-                # settlements and collect refusals on the publication sockets.
+            if isinstance(session, RxSession):
+                # Shutdown owns progress once the scheduler stops.
                 if session._sleep_sender_info:
-                    session._receiver._drain_writer_rejections()
+                    self._drain_rank_info_replies()
                 self._cancel_unreached_bounce_writers(session)
             if getattr(session, "_retirement", None) is not None:
                 # Close unpublished admission before inspecting drain state.
@@ -1734,6 +1733,10 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             deadline = started_at + timeout_s
             session.cancel()
             while self._retirement_blocked(session):
+                if isinstance(session, RxSession) and session._sleep_sender_info:
+                    self._drain_rank_info_replies()
+                    if not self._retirement_blocked(session):
+                        break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     if recovery_enabled:

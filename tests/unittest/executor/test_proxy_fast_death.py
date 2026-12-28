@@ -154,11 +154,15 @@ def test_worker_death_interrupts_protobuf_wakeup() -> None:
         client.close()
 
 
-def test_worker_death_fails_pending_and_new_control_calls(monkeypatch: pytest.MonkeyPatch) -> None:
-    import asyncio
+@pytest.mark.parametrize("orchestrator", ["ipc", "rpc", "remote_rpc", "broken_pool"])
+def test_worker_death_fails_pending_and_new_control_calls(
+    monkeypatch: pytest.MonkeyPatch, orchestrator: str
+) -> None:
+    from types import SimpleNamespace
 
     from tensorrt_llm.executor.rpc import RPCClient
     from tensorrt_llm.executor.rpc.rpc_common import get_unique_ipc_addr
+    from tensorrt_llm.llmapi.engine_client.rpc_proxy import GenerationExecutorRpcProxy
 
     proxy = _bare_proxy()
     proxy._error_queue = _queue.Queue()
@@ -169,18 +173,44 @@ def test_worker_death_fails_pending_and_new_control_calls(monkeypatch: pytest.Mo
 
     with RPCClient(get_unique_ipc_addr(), hmac_key=b"k" * 32) as client:
         proxy.rpc_client = client
+        worker = _Future()
+        follower = _Future()
+        futures = [] if orchestrator == "remote_rpc" else [follower, worker]
+        rpc = SimpleNamespace(
+            rpc_client=client,
+            rpc_addr="unused",
+            worker_kwargs={},
+            _uses_collective_shutdown=lambda: False,
+            mpi_session=Mock(
+                submit=Mock(return_value=futures), check_worker_error=Mock(return_value=None)
+            ),
+        )
+        if orchestrator != "ipc":
+            GenerationExecutorRpcProxy.launch_workers(rpc)
+            follower.set_result(None)
         monkeypatch.setattr(client._client_socket, "put_async", send)
         stale_loop = asyncio.new_event_loop()
         client._pending_futures["stale"] = (stale_loop.create_future(), stale_loop)
         stale_loop.close()
         pending = client.wakeup().remote_future()
         assert sent.wait(2)
-        proxy._handle_worker_death(RuntimeError("worker died"))
+        if orchestrator in ("remote_rpc", "broken_pool"):
+            rpc.mpi_session.check_worker_error.return_value = RuntimeError("worker died")
+        elif orchestrator == "rpc":
+            worker.set_exception(RuntimeError("worker died"))
+        else:
+            proxy._handle_worker_death(RuntimeError("worker died"))
         del client._pending_futures["stale"]
         with pytest.raises(EngineDeadError, match="worker died"):
             pending.result(timeout=2)
+        if orchestrator in ("remote_rpc", "broken_pool"):
+            rpc.mpi_session.check_worker_error.return_value = None
         with pytest.raises(EngineDeadError, match="worker died"):
             client.wakeup().remote()
+        if orchestrator != "ipc":
+            sent.clear()
+            GenerationExecutorRpcProxy.shutdown_remote(rpc)
+            assert sent.is_set()
         assert not client._pending_futures
 
 

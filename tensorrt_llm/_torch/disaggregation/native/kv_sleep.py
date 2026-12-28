@@ -53,13 +53,6 @@ class KvTransportSleepAdapter:
     def validate_sleep_ownership(self) -> None:
         self._tx.validate_sleep_ownership()
 
-    def has_pending_sleep_work(self) -> bool:
-        """Progress outstanding writer cancellations during a standby drain."""
-        return (
-            self._tx.has_pending_sleep_sessions()
-            or self._tx._transfer_worker.has_pending_sleep_work()
-        )
-
     def prepare_sleep(self) -> None:
         """Run with the executor parked, before any irreversible resource release."""
         self.validate_sleep_ownership()

@@ -89,6 +89,7 @@ class RPCClient:
     """
 
     _terminal_error: Callable[[], Exception] | None = None
+    call_error: Callable[[str], Exception | None] | None = None
 
     def __init__(self,
                  address: str,
@@ -607,6 +608,9 @@ class RPCClient:
         nvtx_mark_debug(f"RPC.sync.{method_name}",
                         color="green",
                         category="RPC")
+        check_error = self.call_error
+        if check_error and (error := check_error(method_name)):
+            raise error
         with self._call_lock:
             if self._terminal_error is not None:
                 raise self._terminal_error()
@@ -620,6 +624,9 @@ class RPCClient:
             except concurrent.futures.TimeoutError:
                 if future.done():
                     return future.result()
+                if check_error and (error := check_error(method_name)):
+                    future.cancel()
+                    raise error
                 if self._closed and not self._loop.is_running():
                     future.cancel()
                     raise RPCCancelled("RPC client closed")
