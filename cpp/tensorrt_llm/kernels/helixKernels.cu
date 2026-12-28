@@ -65,7 +65,7 @@ __device__ inline void warpReduceCorrectedSum(float (&correctedVal)[N], float (&
         }
         else
         {
-            corrected_max_exp[nn] = sumVal[nn] > 0.F ? sumVal[nn] * expf(maxVal[nn] - warp_max) : 0.F;
+            corrected_max_exp[nn] = !(sumVal[nn] <= 0.F) ? sumVal[nn] * expf(maxVal[nn] - warp_max) : 0.F;
         }
         global_sum += corrected_max_exp[nn];
     }
@@ -213,7 +213,8 @@ __global__ void helix_postprocess_kernel(
 #pragma unroll
                 for (int o_idx = 0; o_idx < NUM_O_PER_THREAD; ++o_idx)
                 {
-                    final_sum[o_idx] = accumulateHelixValue<IsLse>(vals[cp_idx][o_idx], corr_vals[cp_idx], final_sum[o_idx]);
+                    final_sum[o_idx]
+                        = accumulateHelixValue<IsLse>(vals[cp_idx][o_idx], corr_vals[cp_idx], final_sum[o_idx]);
                 }
             }
 #pragma unroll
@@ -231,7 +232,8 @@ __global__ void helix_postprocess_kernel(
 #pragma unroll
             for (int o_idx = 0; o_idx < NUM_O_PER_THREAD; ++o_idx)
             {
-                final_sum[o_idx] = accumulateHelixValue<IsLse>(vals[cp_idx][o_idx], corr_vals[cp_idx], final_sum[o_idx]);
+                final_sum[o_idx]
+                    = accumulateHelixValue<IsLse>(vals[cp_idx][o_idx], corr_vals[cp_idx], final_sum[o_idx]);
             }
         }
         T output_typed[NUM_O_PER_THREAD];
@@ -363,7 +365,8 @@ __global__ void __launch_bounds__(MAX_THREADS) helix_postprocess_kernel_native_v
 #pragma unroll
             for (int o_idx = 0; o_idx < NUM_O_PER_THREAD; ++o_idx)
             {
-                final_sum[o_idx] = accumulateHelixValue<IsLse>(vals[cp_idx][o_idx], corr_vals[cp_idx], final_sum[o_idx]);
+                final_sum[o_idx]
+                    = accumulateHelixValue<IsLse>(vals[cp_idx][o_idx], corr_vals[cp_idx], final_sum[o_idx]);
             }
         }
 #pragma unroll
@@ -510,7 +513,8 @@ __global__ void __launch_bounds__(MAX_THREADS) helix_postprocess_kernel_native_v
 #pragma unroll
             for (int o_idx = 0; o_idx < NUM_O_PER_THREAD; ++o_idx)
             {
-                final_sum[o_idx] = accumulateHelixValue<IsLse>(vals[cp_idx][o_idx], corr_vals[cp_idx], final_sum[o_idx]);
+                final_sum[o_idx]
+                    = accumulateHelixValue<IsLse>(vals[cp_idx][o_idx], corr_vals[cp_idx], final_sum[o_idx]);
             }
         }
 #pragma unroll

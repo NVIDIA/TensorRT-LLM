@@ -760,7 +760,11 @@ def _combine_partials(partial, stats, cp_dim, is_lse):
     else:
         order = (1, 0, 2, 3) if cp_dim == 1 else (1, 2, 0, 3)
         return torch.ops.trtllm.helix_post_process_native(
-            partial.permute(order).contiguous(), stats.permute(order).contiguous(), 1.0, cp_dim, is_lse
+            partial.permute(order).contiguous(),
+            stats.permute(order).contiguous(),
+            1.0,
+            cp_dim,
+            is_lse,
         )
 
 
@@ -789,6 +793,26 @@ def test_helix_max_sum_empty_rows(cp_dim):
     assert (output[1] == 7).all()
     assert output[2].isnan().all()
     assert (output[3] == 1.390625).all()
+
+
+@pytest.mark.parametrize("cp_dim", [0, 1, 2], ids=["nccl", "fifo-v2", "fifo-v1"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_helix_max_sum_nan_sum(cp_dim, dtype):
+    # Go beyond NUM_PRE_LOAD so both the main loop and the tail see empty ranks.
+    partial = torch.full((16, 8, 1, 512), torch.nan, dtype=dtype, device="cuda")
+    stats = torch.zeros(16, 8, 1, 2, device="cuda")
+    stats[..., 0] = -torch.inf
+    stats[[0, 15], :, :, 0] = 0
+    stats[[0, 15], :, :, 1] = 1
+    partial[0] = 2
+    partial[15] = 4
+    # A NaN sum with a finite partial must not be treated as an empty rank.
+    stats[15, 0, :, 1] = torch.nan
+    stats[0, 1, :, 1] = torch.nan
+
+    output = _combine_partials(partial, stats, cp_dim, False)
+    assert output[:2].isnan().all()
+    assert (output[2:] == 3).all()
 
 
 if __name__ == "__main__":
