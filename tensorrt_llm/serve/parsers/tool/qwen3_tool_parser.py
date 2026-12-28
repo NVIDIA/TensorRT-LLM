@@ -25,9 +25,12 @@ def resolve_qwen3_tool_parser(model: str) -> str:
 
     Qwen3.5, Qwen3.6, Qwen3.8 and Qwen3-Coder templates write
     ``<function=name>`` XML in ``<tool_call>``. Qwen2.5 and Qwen3 templates
-    write JSON. If the template is not available, the JSON parser is used.
+    write JSON. As for a request with tools, a named ``tool_use`` template
+    has priority over ``default``. If no template is available, the JSON
+    parser is used.
     """
-    template = read_chat_template(model)
+    template = read_chat_template(model,
+                                  preferred_names=("tool_use", "default"))
     if template and "<function=" in _JINJA_COMMENT.sub("", template):
         logger.info(
             "Detected the Qwen3-Coder tool-call format in the chat template.")

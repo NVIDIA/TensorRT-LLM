@@ -186,6 +186,27 @@ _QWEN_JSON_TEMPLATE = '{{- \'<tool_call>\\n{"name": "\' }}{{- tool_call.name }}'
         ("qwen3_5", _QWEN_JSON_TEMPLATE, None, "qwen3"),
         ("qwen3_5", "{# <function=x> #}" + _QWEN_JSON_TEMPLATE, None, "qwen3"),
         ("qwen3_5", None, None, "qwen3"),
+        # Named templates: "tool_use" has priority over "default".
+        (
+            "qwen3_5",
+            None,
+            [
+                {"name": "default", "template": _QWEN_JSON_TEMPLATE},
+                {"name": "tool_use", "template": _QWEN_XML_TEMPLATE},
+            ],
+            "qwen3_coder",
+        ),
+        (
+            "qwen3_5",
+            None,
+            [
+                {"name": "default", "template": _QWEN_XML_TEMPLATE},
+                {"name": "tool_use", "template": _QWEN_JSON_TEMPLATE},
+            ],
+            "qwen3",
+        ),
+        ("qwen3_5", None, [{"name": "tool_use", "template": _QWEN_XML_TEMPLATE}], "qwen3_coder"),
+        ("qwen3_5", None, [{"name": "default", "template": _QWEN_XML_TEMPLATE}], "qwen3_coder"),
     ],
 )
 def test_auto_qwen_tool_parser_follows_chat_template(
