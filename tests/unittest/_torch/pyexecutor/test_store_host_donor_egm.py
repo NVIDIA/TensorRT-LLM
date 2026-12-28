@@ -576,8 +576,10 @@ def test_a_measured_donor_allocates_no_egm_after_a_published_stop(logs, tmp_path
         [shd.DonorShare(0, 8 * GIB, 0)], node, driver, measured=shd.MeasuredAuto(), probes=probes
     )
     donor.start_startup()
+    # Seen at registration, before the connector budgets its segment.
+    assert donor.egm_stop == "egm_uncharged"
     donor.wait_startup()
-    assert driver.calls == [] and donor._egm_stop == "egm_uncharged"
+    assert driver.calls == []
     assert donor.close()
 
 

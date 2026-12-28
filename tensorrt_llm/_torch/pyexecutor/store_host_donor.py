@@ -3178,6 +3178,10 @@ class StoreHostDonor:
         try:
             with self._node_serialized():
                 self._auto_put()
+                # A stop the job already published holds before the connector
+                # budgets its segment, not only at the allocation.
+                if self.egm and self._uncharged_seen():
+                    self.stop_lending("egm_uncharged")
         except (OSError, RuntimeError, ValueError) as error:
             raise RuntimeError(
                 f"{LOG_TAG}: late_measured cannot use the node registry {registry.path}: {error}"
