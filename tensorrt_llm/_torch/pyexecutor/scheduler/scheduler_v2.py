@@ -3730,6 +3730,8 @@ class KVCacheV2Scheduler(RequestScheduler):
                 and self._sched_iter - since > self._ctx_starvation_iterations
             ):
                 continue
+            if self.kv_cache_manager.completion_admission_blocked(req):
+                continue
             if pos < seats and demotion.can_finish(
                 req, budget.remaining_tokens, self._context_chunk_limit()
             ):
@@ -3779,12 +3781,13 @@ class KVCacheV2Scheduler(RequestScheduler):
             promoted = [req for _, _, req in aged[:slots]]
             tail = [req for _, _, req in aged[slots:]]
             if demotion and demotion.holders and aged and self.kv_cache_manager.can_evict:
-                demotion.promoted = promoted
+                blocked = self.kv_cache_manager.completion_admission_blocked
+                demotion.promoted = [req for req in promoted if not blocked(req)]
                 # When a continuation uses the promotion, an aged starter
                 # must not lose the released pages to a replacement partial.
                 occupied = {demotion.domain(r) for r in demotion.holders.values()}
                 for req in tail:
-                    if not req.is_first_context_chunk:
+                    if not req.is_first_context_chunk or blocked(req):
                         continue
                     domain = demotion.domain(req)
                     if domain in occupied:
@@ -3881,7 +3884,10 @@ class KVCacheV2Scheduler(RequestScheduler):
             if req.py_ctx_sched_since_iter is None:
                 req.py_ctx_sched_since_iter = now
             elif now - req.py_ctx_sched_since_iter > self._ctx_starvation_iterations:
-                starved.append(req)
+                # Keep its age, but leave the admission waiter the slots, tokens
+                # and prefill turn it needs to open the gate.
+                if not self.kv_cache_manager.completion_admission_blocked(req):
+                    starved.append(req)
         if (
             not starved
             or len(pending_ctx) < 2

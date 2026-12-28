@@ -4114,6 +4114,7 @@ class PyExecutor:
         self.resource_manager = None
         self.scheduler = None
         self._record_completed_prefills = None
+        self._note_decode_forward = None
         self.kv_cache_manager = None
         self.draft_kv_cache_manager = None
         self.kv_cache_transceiver = None

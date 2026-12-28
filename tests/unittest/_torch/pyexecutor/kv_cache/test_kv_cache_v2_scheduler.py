@@ -8608,6 +8608,32 @@ class TestLongContextDemotionExact:
         assert image not in active
         mgr.can_fit_context_prompts.assert_not_called()
 
+    @pytest.mark.parametrize("max_batch_size", [1, 2])
+    def test_blocked_aged_request_leaves_the_completion_waiter_a_turn(self, max_batch_size):
+        sched, mgr = self._make(
+            exact=False,
+            enable_recompute_pause=False,
+            max_batch_size=max_batch_size,
+            context_demote_uncached_tokens=2048,
+            context_demote_max_iters=24,
+            context_scheduling_policy=ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
+            context_starvation_iterations=8,
+        )
+        mgr.can_evict = False
+        sched._sched_iter = 10
+        aged = self._req(1, 128, 128)
+        waiter = self._req(2, 2048, 2048)
+        aged.py_ctx_sched_since_iter = 0
+        aged.py_locality_domain_id = waiter.py_locality_domain_id = 0
+        mgr.completion_admission_blocked.side_effect = lambda req: req is aged
+
+        # With one slot a held share blocks admission. With two slots the
+        # same reservation can still block a partial prefill in this domain.
+        out = sched.schedule_request([aged, waiter], set())
+        assert out.context_requests == [waiter]
+        assert not out.failed_requests
+        assert aged.py_ctx_sched_since_iter == 0
+
     @pytest.mark.parametrize("new_domain, tiered", [(0, True), (1, True), (0, False)])
     def test_aged_share_cannot_be_blocked_by_a_new_partial_prefill(self, new_domain, tiered):
         sched, mgr = self._make(

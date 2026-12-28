@@ -3,6 +3,7 @@
 """Contracts for switching a stopped executor from profiling to serving resources."""
 
 import threading
+import weakref
 from contextlib import nullcontext
 from dataclasses import fields
 from types import SimpleNamespace
@@ -137,7 +138,12 @@ def test_release_preserves_model_and_orders_gpu_teardown(executor):
 
     slots.shutdown = shutdown_slots
     ex.resource_manager.resource_managers.move_to_end(ResourceManagerType.KV_CACHE_MANAGER)
+    # GEN preemption and the handoff seat both cache a bound scheduler method.
+    ex.scheduler = object.__new__(executor_module.KVCacheV2Scheduler)
+    ex._note_decode_forward = ex.scheduler.note_decode_forward
+    scheduler_ref = weakref.ref(ex.scheduler)
     ex.release_resources()
+    assert scheduler_ref() is None
 
     assert slots.slot_manager.slot_mapping == {}
     assert slots.slot_manager.free_slots == {0, 1}
