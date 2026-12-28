@@ -1252,6 +1252,8 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         self._last_finished_load_ids: Set[int] = set()
         # Leader broadcasts this rank has taken part in; see `_run_on_leader`.
         self._leader_bcast_seq = 0
+        # Request ids of the batch the pending scheduler output describes, in order.
+        self._scheduled_order: tuple = ()
         # Page slots per layer group reported by `update_state_after_alloc` since
         # the last metadata, by request id. Without attention DP every rank records
         # its own, and `handle_metadata` checks them against the leader's, which
@@ -2067,6 +2069,12 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         self._scheduler_output = self.scheduler_output_manager.build_scheduler_output(
             scheduled_batch, async_requests, kv_cache_manager
         )
+        # The output splits new from continuing requests; the batch order across
+        # both is the order of the model's rows, which the ranks must share.
+        self._scheduled_order = tuple(
+            request.request_id
+            for request in (*scheduled_batch.context_requests, *scheduled_batch.generation_requests)
+        )
         # Every page of this batch is allocated by now; see
         # `KvCacheConnectorWorker.get_allocation_fence`.
         self._allocation_fence = getattr(kv_cache_manager, "wait_allocation_fences", None)
@@ -2125,7 +2133,10 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         """
         output = self._scheduler_output
         if output is None and (
-            not first_in_pass or self.enable_attention_dp or mpi_world_size() <= 1
+            not first_in_pass
+            or self.capacity_only
+            or self.enable_attention_dp
+            or mpi_world_size() <= 1
         ):
             return
         # Without attention DP the pass's first call is a broadcast on every
@@ -2135,7 +2146,14 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         metadata = self._run_on_leader(
             lambda: None if output is None else self.scheduler.build_connector_meta(output),
             site="handle_metadata",
-            key=lambda: _scheduler_output_key(output, self._reported_allocations),
+            key=lambda: (
+                None
+                if output is None
+                else (
+                    _scheduler_output_key(output, self._reported_allocations),
+                    self._scheduled_order,
+                )
+            ),
         )
         if output is None:
             return
