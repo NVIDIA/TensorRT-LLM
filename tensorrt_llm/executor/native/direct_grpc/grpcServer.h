@@ -34,6 +34,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #if !defined(TRTLLM_DIRECT_ENGINE_SERVICE_NO_NANOBIND)
@@ -107,6 +108,8 @@ struct DirectServerConfig
     uint32_t sessionStallTimeoutMs = 30000U;
     uint32_t sessionHandshakeTimeoutMs = 10000U;
     uint32_t maxSessions = 256U;
+    uint32_t maxConcurrentControlRpcs = 64U;
+    uint32_t controlRpcTimeoutMs = 5000U;
     uint64_t sessionBlobQuotaBytes = uint64_t{64U} << 20U;
     uint64_t maxReceiveMessageBytes = uint64_t{64U} << 20U;
     uint64_t maxSendMessageBytes = uint64_t{64U} << 20U;
@@ -178,6 +181,7 @@ private:
     class GenericServiceImpl;
     class UnaryControlReactor;
     class SessionBidiReactor;
+    struct ControlRpcRecord;
     struct SessionRecord;
 
     void applyBuiltInHealthState();
@@ -217,6 +221,9 @@ private:
     std::atomic<bool> mDraining{false};
     std::atomic<uint64_t> mNextSessionId{1U};
     std::atomic<uint64_t> mTotalInflight{0U};
+
+    mutable std::mutex mControlMu;
+    std::unordered_set<std::shared_ptr<ControlRpcRecord>> mActiveControlRpcs;
 
     mutable std::mutex mSnapshotMu;
     std::shared_ptr<ProtocolValidator const> mValidator;

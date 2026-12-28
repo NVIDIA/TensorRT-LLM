@@ -2214,7 +2214,11 @@ def test_frontend_terminal_failure_bypasses_blocked_formatter(
         assert release.wait(5)
         return "late result"
 
-    monkeypatch.setattr(frontend_postproc, "release_undelivered_response", discarded.put)
+    monkeypatch.setattr(
+        frontend_postproc,
+        "release_undelivered_response",
+        lambda item: discarded.put(item) if hasattr(item, "client_id") else None,
+    )
     proxy = _proxy("strict", os.urandom(32))
     proxy._configure_frontend_postproc(PostprocWorkerConfig(1))
     pool = proxy._frontend_postproc_pool
@@ -2270,6 +2274,46 @@ def test_frontend_terminal_failure_bypasses_blocked_formatter(
         release.set()
         proxy.shutdown()
         pool._shards[0].thread.join(timeout=2)
+
+
+def test_frontend_postproc_fail_clears_shard_record_and_completion_state() -> None:
+    from tensorrt_llm.executor.utils import ErrorResponse
+
+    proxy = _proxy("strict", os.urandom(32))
+    proxy._configure_frontend_postproc(PostprocWorkerConfig(1))
+    pool = proxy._frontend_postproc_pool
+    assert pool is not None
+    shard = pool._shards[0]
+
+    async def run() -> None:
+        req1 = proxy.submit(GenerationRequest([1], SamplingParams(max_tokens=4), streaming=True))
+        _dispatch(proxy, req1.request_id, "tok1", final=False)
+        first = await asyncio.wait_for(req1.aqueue.get(), timeout=2)
+        assert first is not None
+        assert req1.request_id in shard.processor._records
+        assert (req1.request_id, 0) in shard.completion_state
+
+        pool.fail(
+            req1,
+            ErrorResponse(req1.request_id, "slow consumer", req1.request_id),
+            proxy._retire_postprocessed_result,
+        )
+        err_item = await asyncio.wait_for(req1.aqueue.get(), timeout=2)
+        assert isinstance(err_item, ErrorResponse)
+
+        # Let the shard drain req1's cleanup item by processing a second request.
+        req2 = proxy.submit(GenerationRequest([1], SamplingParams(max_tokens=2), streaming=False))
+        _dispatch(proxy, req2.request_id, "done", final=True)
+        await asyncio.wait_for(req2.aresult(), timeout=2)
+
+        assert req1.request_id not in shard.processor._records
+        assert (req1.request_id, 0) not in shard.completion_state
+
+    try:
+        asyncio.run(run())
+    finally:
+        proxy.shutdown()
+        shard.thread.join(timeout=2)
 
 
 def test_non_streaming_formatter_waits_for_thinking_budget_terminal_step(
@@ -3854,6 +3898,7 @@ def test_proxy_stats_finite_snapshot_pagination_and_timeouts(
             control_pb2.GetIterationStatsRequest(consume=True, max_count=2, consume_token=101),
             timeout=1.0,
         )
+        assert isinstance(r_live_p1, control_pb2.GetIterationStatsResponse)
         assert [s.iter for s in r_live_p1.stats] == [0, 1]
         # Live client's page 2 times out after the server pops [2, 3] into its replay cache.
         with pytest.raises(TimeoutError):
@@ -3876,6 +3921,7 @@ def test_proxy_stats_finite_snapshot_pagination_and_timeouts(
                     ),
                     timeout=1.0,
                 )
+                assert isinstance(r_short, control_pb2.GetIterationStatsResponse)
                 assert len(r_short.stats) == 1
             finally:
                 short_client.close()
@@ -3891,6 +3937,7 @@ def test_proxy_stats_finite_snapshot_pagination_and_timeouts(
             control_pb2.GetIterationStatsRequest(consume=True, max_count=2, consume_token=102),
             timeout=1.0,
         )
+        assert isinstance(replayed_live, control_pb2.GetIterationStatsResponse)
         assert [s.iter for s in replayed_live.stats] == [2, 3]
     finally:
         dep_release.set()
@@ -4059,6 +4106,7 @@ def test_proxy_stats_finite_snapshot_pagination_and_timeouts(
             control_pb2.GetIterationStatsRequest(consume=True, max_count=1, consume_token=1),
             timeout=1.0,
         )
+        assert isinstance(r_old, control_pb2.GetIterationStatsResponse)
         assert [s.iter for s in r_old.stats] == [1]
     finally:
         close_t0 = time.monotonic()

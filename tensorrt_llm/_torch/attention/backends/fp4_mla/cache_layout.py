@@ -395,7 +395,7 @@ class Fp4MlaCacheLayout:
                 + self._manager._kv_reserve_draft_tokens
                 + 2
             )
-            draft_layer = cache_layers[int(layer_id)]
+            draft_layer: AttentionLayerConfig = cache_layers[int(layer_id)]
             cache_layers[int(layer_id)] = AttentionLayerConfig(
                 layer_id=layer_id,
                 buffers=list(draft_layer.buffers),

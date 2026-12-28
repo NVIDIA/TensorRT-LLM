@@ -44,7 +44,6 @@ from typing import Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from transformers.activations import ACT2FN
 
 from tensorrt_llm._utils import maybe_pin_memory
@@ -664,7 +663,7 @@ class Gemma4VisionPooler(nn.Module):
     def _avg_pool_by_positions(
         self, hidden_states: torch.Tensor, pixel_position_ids: torch.Tensor, length: int
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        input_seq_len = hidden_states.shape[1]
+        batch_size, input_seq_len, hidden_size = hidden_states.shape
         k = int((input_seq_len // length) ** 0.5)
         k_squared = k**2
         if k_squared * length != input_seq_len:
@@ -675,11 +674,19 @@ class Gemma4VisionPooler(nn.Module):
         clamped = pixel_position_ids.clamp(min=0)
         max_x = clamped[..., 0].max(dim=-1, keepdim=True)[0] + 1
         kernel_idxs = torch.div(clamped, k, rounding_mode="floor")
-        kernel_idxs = kernel_idxs[..., 0] + (max_x // k) * kernel_idxs[..., 1]
-        weights = F.one_hot(kernel_idxs.long(), length).float() / k_squared
-        output = weights.transpose(1, 2) @ hidden_states.float()
-        mask = torch.logical_not((weights == 0).all(dim=1))
-        return output.to(hidden_states.dtype), mask
+        kernel_idxs = (kernel_idxs[..., 0] + (max_x // k) * kernel_idxs[..., 1]).long()
+
+        # Accumulate into [B * length, H] via index_add_ instead of materializing
+        # an O(B * N * length) dense one-hot matrix.
+        batch_offsets = torch.arange(batch_size, device=hidden_states.device, dtype=torch.long)
+        flat_idxs = (kernel_idxs + batch_offsets.unsqueeze(1) * length).reshape(-1)
+        output = hidden_states.new_zeros((batch_size * length, hidden_size), dtype=torch.float32)
+        output.index_add_(0, flat_idxs, hidden_states.float().reshape(-1, hidden_size))
+        output.div_(k_squared)
+
+        mask = torch.zeros((batch_size, length), dtype=torch.bool, device=hidden_states.device)
+        mask.scatter_(1, kernel_idxs, True)
+        return output.view(batch_size, length, hidden_size).to(hidden_states.dtype), mask
 
     def forward(
         self,

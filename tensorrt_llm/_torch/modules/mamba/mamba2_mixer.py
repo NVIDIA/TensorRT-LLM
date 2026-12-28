@@ -16,7 +16,7 @@
 import functools
 import os
 import weakref
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 from einops import rearrange, repeat
@@ -50,6 +50,17 @@ from .selective_state_update import \
     selective_state_update as selective_state_update_native
 from .selective_state_update import selective_state_update_mtp_ssm_cache_trtllm
 from .ssd_combined import mamba_chunk_scan_combined
+
+if TYPE_CHECKING:
+    from ...pyexecutor.kv_cache.mamba_cache_manager.common import \
+        MambaLayerCache
+    from ...pyexecutor.kv_cache.mamba_cache_manager.legacy import (
+        CppMambaHybridCacheManager, MambaCacheManager, PythonMambaCacheManager)
+    from .cache_manager import Mamba2LayerCache, NemotronHybridCacheManager
+    from .replay_metadata import ReplayMamba2Metadata
+
+    _Mamba2Manager = CppMambaHybridCacheManager | MambaCacheManager | NemotronHybridCacheManager
+    _VerifyCache = Mamba2LayerCache | PythonMambaCacheManager.SpeculativeState
 
 
 def _extract_mamba2_extra_attrs(layer_idx: str):
@@ -504,7 +515,8 @@ class Mamba2Mixer(nn.Module):
 
         state_indices = mamba_metadata.state_indices[:num_prefills +
                                                      num_decodes]
-        layer_cache = attn_metadata.kv_cache_manager.mamba_layer_cache(
+        manager: "_Mamba2Manager" = attn_metadata.kv_cache_manager
+        layer_cache: "MambaLayerCache | PythonMambaCacheManager.State" = manager.mamba_layer_cache(
             self.layer_idx)
         conv_states = layer_cache.conv
         ssm_states = layer_cache.temporal
@@ -642,18 +654,20 @@ class Mamba2Mixer(nn.Module):
             ssm_states[state_indices_p] = current_ssm_states
 
         if num_decodes > 0:
-            is_target_verify = attn_metadata.kv_cache_manager.is_speculative(
+            is_target_verify = manager.is_speculative(
             ) and spec_metadata is not None
             use_replay = is_dyn_tree = False
             retrieve_parent_token = intermediate_state_indices = None
             draft_token_num = 1
+            verify_cache: Optional[
+                "_VerifyCache"] = layer_cache if is_target_verify else None
             if is_target_verify:
                 kv_cache_manager: Any = attn_metadata.kv_cache_manager
                 # Speculative decoding only supported with Python path
-                assert layer_cache is not None, \
+                assert verify_cache is not None, \
                     "Speculative decoding requires Python MambaCacheManager"
-                intermediate_conv_states = layer_cache.intermediate_conv_window
-                use_replay = (layer_cache.mamba2_verify_mode
+                intermediate_conv_states = verify_cache.intermediate_conv_window
+                use_replay = (verify_cache.mamba2_verify_mode
                               is Mamba2VerifyMode.REPLAY)
                 draft_token_num = spec_metadata.runtime_draft_len + 1
                 if use_replay:
@@ -771,9 +785,9 @@ class Mamba2Mixer(nn.Module):
             A = self._A_expanded
             dt_bias = self._dt_bias_expanded
             D = self._D_expanded
-            if is_target_verify:
+            if verify_cache is not None:
                 # 4D views for multi-token processing (shared by all paths).
-                intermediate_ssm_states = layer_cache.intermediate_ssm
+                intermediate_ssm_states = verify_cache.intermediate_ssm
                 x_d_4d = x_d.view(num_decodes, draft_token_num, self.tp_nheads,
                                   self.head_dim)
                 dt_d_4d = dt_d.view(num_decodes, draft_token_num,
@@ -797,7 +811,7 @@ class Mamba2Mixer(nn.Module):
                     # Both replay and flashinfer use a single Philox seed. The
                     # cache manager owns the persistent buffer; passing a (1,)
                     # view avoids allocating CUDA tensors per forward.
-                    rand_seed = layer_cache.mamba_ssm_rand_seed
+                    rand_seed = verify_cache.mamba_ssm_rand_seed
                     if rand_seed is None:
                         raise RuntimeError(
                             "Mamba SSM stochastic rounding is enabled but the "
@@ -812,16 +826,17 @@ class Mamba2Mixer(nn.Module):
                     # replay_work_items is write-first for persistent_main and
                     # carries decode-batch position, state slot, PNAT, active
                     # cache buffer index and replay slot for replay kernels.
-                    replay_batch_indices = mamba_metadata.replay_state_indices[
+                    replay: "ReplayMamba2Metadata" = mamba_metadata
+                    replay_batch_indices = replay.replay_state_indices[
                         num_prefills:num_prefills + num_decodes]
                     replay_selective_state_update(
                         ssm_states,
-                        layer_cache.old_x,
-                        layer_cache.old_B,
-                        layer_cache.old_dt,
-                        layer_cache.old_dA_cumsum,
-                        layer_cache.cache_buf_idx,
-                        layer_cache.prev_num_accepted_tokens,
+                        verify_cache.old_x,
+                        verify_cache.old_B,
+                        verify_cache.old_dt,
+                        verify_cache.old_dA_cumsum,
+                        verify_cache.cache_buf_idx,
+                        verify_cache.prev_num_accepted_tokens,
                         x_d_4d,
                         dt_d_4d,
                         A,
@@ -833,9 +848,9 @@ class Mamba2Mixer(nn.Module):
                         state_batch_indices=state_batch_indices,
                         replay_batch_indices=replay_batch_indices,
                         out=out_4d,
-                        n_writes=mamba_metadata.replay_n_writes,
+                        n_writes=replay.replay_n_writes,
                         replay_work_items=(
-                            mamba_metadata.replay_work_items[:num_decodes]),
+                            replay.replay_work_items[:num_decodes]),
                         launch_with_pdl=True,
                         **philox_kwargs,
                     )
@@ -926,8 +941,7 @@ class Mamba2Mixer(nn.Module):
                     # from the cache manager and pass slot 0 as a (1,) view to
                     # flashinfer.  No per-call CUDA tensor allocation; the
                     # in-place add_(1) is CUDA-graph-friendly.
-                    rand_seed = (attn_metadata.kv_cache_manager.
-                                 get_mamba_ssm_rand_seed())
+                    rand_seed = manager.get_mamba_ssm_rand_seed()
                     if rand_seed is None:
                         raise RuntimeError(
                             "Mamba SSM stochastic rounding is enabled but the "

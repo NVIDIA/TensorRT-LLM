@@ -36,6 +36,8 @@ if TYPE_CHECKING:
         TrtllmAttentionMetadata,
     )
 
+    from ..sparse.minimax_m3.cache_manager import MiniMaxM3KVCacheManagerV2
+
 
 @fmha_lib("msa_decode")
 class MsaDecodeFmha(PhasedFmha):
@@ -122,7 +124,7 @@ class MsaDecodeFmha(PhasedFmha):
         attn = params.attn
         head_dim = attn.head_dim
         num_tokens = params.num_tokens
-        manager = params.meta.kv_cache_manager
+        manager: "MiniMaxM3KVCacheManagerV2" = params.meta.kv_cache_manager
         # With offload, block_table names sparse cache arena cells rather than pages.
         offloaded = params.meta.sparse_offload_state is not None
         if offloaded:

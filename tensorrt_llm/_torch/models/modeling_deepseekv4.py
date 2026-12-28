@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Union
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
-    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+    from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig, TorchLlmArgs
 
 import torch
 import triton
@@ -1251,7 +1251,7 @@ class DeepseekV4WeightLoader:
                                 .view(*attn_module.v_b_proj_dequant.shape)
                                 .to(attn_module.v_b_proj_dequant.dtype)
                             )
-                    if mark_consumed:
+                    if mark_consumed and isinstance(weights, ConsumableWeightsDict):
                         weights.mark_consumed(name)
                 elif names[-1] == "kv_a_proj_with_mqa":
                     parent_prefix = ".".join(names[:-1])
@@ -1453,7 +1453,7 @@ class DeepseekV4WeightLoader:
                         module.weight.data[0 : fused_a.shape[0]].copy_(fused_a)
                         module._weights_transformed = False
                         module._output_slice_cache = None
-                    if mark_consumed:
+                    if mark_consumed and isinstance(weights, ConsumableWeightsDict):
                         if (
                             not allow_partial_loading
                             or kv_a_w_key in weights
@@ -1477,7 +1477,7 @@ class DeepseekV4WeightLoader:
                     module.load_weights(
                         weights=module_weights, allow_partial_loading=allow_partial_loading
                     )
-                    if mark_consumed:
+                    if mark_consumed and isinstance(weights, ConsumableWeightsDict):
                         for src_name, src_weights in zip(params_map[names[-1]], module_weights):
                             if src_weights:
                                 weights.mark_consumed(".".join(names[:-1] + [src_name]))
@@ -3773,8 +3773,8 @@ class DeepseekV4Model(DecoderModel):
             self.engram_layer_ids = engram_config.layer_ids
             # Store engram config and per-layer vocab sizes on the pretrained config so
             # DeepseekV4DecoderLayer can read them directly from model_config without extra params.
-            config.engram_config = engram_config
-            config.engram_vocab_sizes_by_layer = {
+            setattr(config, "engram_config", engram_config)
+            engram_vocab_sizes_by_layer = {
                 layer_id: [
                     x
                     for y in self.engram_hash_provider.vocab_size_across_layers[layer_id]
@@ -3782,6 +3782,7 @@ class DeepseekV4Model(DecoderModel):
                 ]
                 for layer_id in engram_config.layer_ids
             }
+            setattr(config, "engram_vocab_sizes_by_layer", engram_vocab_sizes_by_layer)
 
         self.layers = nn.ModuleList(
             [
@@ -4335,11 +4336,12 @@ class DeepseekV4ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV4Model, Pretrai
             model_config.spec_config is not None
             and model_config.spec_config.spec_dec_mode.is_mtp_one_model()
         ):
-            self.model_nextn = model_config.spec_config.num_nextn_predict_layers
+            mtp_config: "MTPDecodingConfig" = model_config.spec_config
+            self.model_nextn = mtp_config.num_nextn_predict_layers
             ckpt_nextn = self.config.num_nextn_predict_layers
             self.num_hidden_layers = self.config.num_hidden_layers
             assert ckpt_nextn > 0, "There is not MTP modules in the checkpoint."
-            if ckpt_nextn == 1 and not model_config.spec_config.use_mtp_vanilla:
+            if ckpt_nextn == 1 and not mtp_config.use_mtp_vanilla:
                 pass
             else:
                 # modify the QuantConfig to support duplicated mtp layers

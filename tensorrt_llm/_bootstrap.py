@@ -318,8 +318,7 @@ def _keep_inductor_compile_pool_alive() -> None:
 
 
 def _add_trt_llm_dll_directory():
-    on_windows = platform.system() == "Windows"
-    if on_windows:
+    if sys.platform == "win32":
         import sysconfig
 
         os.add_dll_directory(Path(sysconfig.get_paths()["purelib"]) / "tensorrt_llm" / "libs")

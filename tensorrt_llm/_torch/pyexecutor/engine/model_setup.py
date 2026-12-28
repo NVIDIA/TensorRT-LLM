@@ -28,6 +28,7 @@ from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.checkpoints.base_checkpoint_loader import BaseCheckpointLoader
 from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
 from tensorrt_llm._torch.moe.expert_statistic import ExpertStatistic
+from tensorrt_llm._torch.moe.fused_moe.configurable_moe import ConfigurableMoE
 from tensorrt_llm._torch.nccl_window_tensor_scope import install_eager_nccl_window_tensor_scopes
 from tensorrt_llm._torch.pyexecutor.engine.cuda_graph import plan_cuda_graphs
 from tensorrt_llm._torch.pyexecutor.engine.model_call import ModelCaller
@@ -326,6 +327,13 @@ def compile_model(
     backend_num_streams = None
     try:
         if torch_compile_enabled:
+            # Validate model-owned combines before changing the compile policy.
+            for module in model.modules():
+                if (
+                    isinstance(module, ConfigurableMoE)
+                    and module.unfinalized_combine_fn is not None
+                ):
+                    module.backend.validate_compiled_unfinalized_output()
             set_torch_compiling(True)
             if mpi_disabled() and mapping.world_size > 1:
                 # Resolve the device-mesh dims the compiled forward reads

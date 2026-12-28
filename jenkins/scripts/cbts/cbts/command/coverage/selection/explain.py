@@ -14,14 +14,9 @@
 # limitations under the License.
 r"""Explain a coverage-selection decision for one commit.
 
-For each instrumented stage, prints why each known case is kept (it entered a
-changed function), forced-kept (its capture is untrusted), or removed (it is in
-the DB, entered no changed function, and its capture is trusted). The
-justification is the forward touch lookup — the audit view that makes
-`cbts_removed_cases.txt` self-verifying.
-
-Mirrors `CoverageSelector.decide()`'s safety gates: a changed file with no DB
-rows refuses the whole change, and untrusted tests are never removable.
+This command shows the impact classification before Tier-1 protection and GPU
+deduplication. The decision JSON lists the GPU duplicates removed from the
+generated test DB in `coverage_dedup.groups[].removed`.
 
 Example::
 
@@ -88,9 +83,9 @@ def _caller_frontier(db: TouchDB, cf: str, qualname: str, callers, visiting=None
 @click.option("--sha", required=True)
 @click.option("--repo-root", default=str(_REPO_ROOT))
 @click.option("--stage", default=None, help="limit to one stage")
-@click.option("--show-kept", is_flag=True, help="also list kept (impacted) cases")
+@click.option("--show-kept", is_flag=True, help="also list impacted cases before GPU dedup")
 def main(db, sha, repo_root, stage, show_kept):
-    """Explain a coverage-selection decision for one commit."""
+    """Explain impact before GPU dedup. See coverage_dedup in the decision JSON."""
     args = _Args(db, sha, repo_root, stage, show_kept)
     _run(args)
 
@@ -210,11 +205,11 @@ def _run(args: _Args) -> int:
         forced_s = {n for n in known_s - imp_s if f"{fam}/{n}" in untrusted_fam}
         skip_s = known_s - imp_s - forced_s
         print(
-            f"\n=== {stage}  known={len(known_s)}  kept={len(imp_s)}  "
-            f"forced={len(forced_s)}  removed={len(skip_s)} ==="
+            f"\n=== {stage}  known={len(known_s)}  impacted={len(imp_s)}  "
+            f"forced={len(forced_s)}  safe={len(skip_s)} ==="
         )
         if args.show_kept and imp_s:
-            print("  KEPT (impacted):")
+            print("  IMPACTED (before GPU dedup):")
             for n in sorted(imp_s):
                 _, _, hits = entered_changed(n, stage)
                 print(f"    {n}\n        entered: {', '.join(hits) or '(file-level)'}")
@@ -222,7 +217,7 @@ def _run(args: _Args) -> int:
             print("  FORCED-KEPT (untrusted capture; not impacted but never removable):")
             for n in sorted(forced_s):
                 print(f"    {n}")
-        print("  REMOVED (safe to skip):")
+        print("  SAFE (before Tier-1 protection):")
         for n in sorted(skip_s):
             total, in_changed, _ = entered_changed(n, stage)
             if in_changed == 0:

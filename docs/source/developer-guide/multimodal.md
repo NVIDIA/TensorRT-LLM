@@ -154,6 +154,26 @@ for reuse because its forward keeps cached embeddings. A request
 that reuses the blocks of an identical attached image fails in
 `fuse_input_embeds` with a token-count mismatch.
 
+## Reuse tokenized media prompts
+
+For processors that expand media placeholders before tokenization, use the
+[prefix-tokenization cache](../features/prefix-tokenization-cache.md#media-requests)
+to reuse unchanged segments.
+
+1. Define a private `MediaTokenizer` subclass beside the input processor.
+2. Set `_markers` to the segment delimiters and `_media_markers` to the media delimiters used for warnings.
+3. Check the processor and tokenizer classes in `_supports`.
+4. Implement `_try_encode` for the options that preserve the original token IDs, masks and return type.
+5. Return `None` for other calls so the original tokenizer handles them.
+6. Set the input processor's `media_tokenizer` class attribute to the adapter class.
+7. Set `supports_tokenization_cache = True`.
+8. Accept `enable_tokenization_cache` in the constructor.
+9. When caching is enabled, call `_init_media_tokenization_cache(processor)` after the processor loads.
+
+A subclass inherits the adapter. Set `media_tokenizer = None` if its processor
+cannot use that adapter. Check that encoding each segment independently gives
+the same IDs as encoding the full prompt, including adjacent added tokens.
+
 ## Video frame selection
 
 One frame plan decides which source frames a video delivers. The loader runs

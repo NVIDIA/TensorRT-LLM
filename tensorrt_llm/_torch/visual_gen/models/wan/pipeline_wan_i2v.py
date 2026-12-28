@@ -17,7 +17,7 @@ import json
 import os
 import time
 from io import BytesIO
-from typing import List, Optional, Tuple, Union
+from typing import Any, List, Optional, Tuple, Union
 
 import diffusers
 import PIL.Image
@@ -270,7 +270,7 @@ class WanImageToVideoPipeline(BasePipeline):
 
         if PipelineComponent.SCHEDULER not in skip_components:
             logger.info("Loading scheduler...")
-            sched_cfg = FlowMatchEulerDiscreteScheduler.load_config(
+            sched_cfg: dict[str, Any] = FlowMatchEulerDiscreteScheduler.load_config(
                 checkpoint_dir, subfolder=PipelineComponent.SCHEDULER
             )
             scheduler_class_name = sched_cfg.get("_class_name", "FlowMatchEulerDiscreteScheduler")

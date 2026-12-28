@@ -249,6 +249,8 @@ class VSACuTeDSLAttention(CuTeDSLAttention):
             if not isinstance(actual, int) or isinstance(actual, bool) or actual != expected:
                 raise ValueError(f"VSA {name}={actual!r} does not match Q/K/V extent {expected}")
         kwargs.pop("timestep", None)
+        kwargs.pop("token_tags", None)
+        kwargs.pop("kv_token_tags", None)
         if kwargs:
             unexpected_names = ", ".join(sorted(kwargs))
             raise TypeError(f"Unexpected CuTeDSL VSA forward keyword arguments: {unexpected_names}")

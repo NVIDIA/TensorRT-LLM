@@ -309,8 +309,10 @@ Extract a packing rule or launcher when it has a precise tensor contract.
 A weight bundle describes operands; it need not own them. Load-only helpers
 need no op. A kernel the V2 model calls in forward goes through an `OpWrapper`.
 Trace that call: a layout entry, custom-op registration or test does not
-establish model use. Keep private ops with the model or family; use
-`catalog/moe/` for shared contracts.
+establish model use. Keep private ops with the model or family. Use
+`catalog/moe/` for ops that multiple families call directly. Keep ops used
+only by EPLB, such as [`EplbRoute`](../../modeling_v2/eplb/eplb_route.py),
+in `modeling_v2/eplb/` with their callers.
 
 Prefer one kernel per op. A fixed sequence such as FC1 and FC2 can share an
 op if nothing else reads the intermediate. If the shared expert also needs
@@ -524,6 +526,13 @@ Activation is **declared, never class-inspected** (`activation.py`):
 
 ### Scheduler / EPLB Constraints
 
+The [loader factory](moe_load_balancer.py) uses [mode selection](../core/moe_load_balancer.py)
+to create one load balancer per model on each rank. All modes share the
+[load balancer lifecycle](../core/eplb/base.py) and [active context](../core/eplb/context.py).
+[Standard EPLB](../core/eplb/standard/) handles both static and online placement.
+The factory, warmup placement, per-layer dynamic EPLB and adaptive EPLB live in `fused_moe/`.
+The factory module also preserves the existing V1 imports.
+
 Selection checks the deployment and the leaf's declared capabilities, including
 `supports_eplb`, `supports_per_layer_dynamic_eplb` and `supports_adaptive_eplb`.
 `ConfigurableMoE` checks `_supports_load_balancer()` on the constructed
@@ -589,7 +598,7 @@ server, context tokens on any rank suppress counting for the whole step.
 To support adaptive EPLB, implement `transport.AdaptiveEplbBackend` and
 `decode_time_model` in addition to declaring the capability. A V2 model
 launching its own kernels uses
-[`AdaptiveEplbBackendModule`](../../modeling_v2/catalog/moe/eplb.py).
+[`AdaptiveEplbBackendModule`](../../modeling_v2/eplb/adaptive_eplb.py).
 See [adaptive_eplb/](adaptive_eplb/) for policy, calibration, statistics windows
 and replica installs, and the [Adaptive EP Load Balancer guide](../../../../examples/wide_ep/ep_load_balancer/README.md#adaptive-ep-load-balancer)
 for configuration.

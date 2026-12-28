@@ -92,9 +92,9 @@ the file's row set recovers those cases but is a **recovery heuristic, not an up
 same reason — a test whose only interaction with the file is the bare import still records nothing,
 so it is absent from the file set too.
 
-Consequently, Tier 2 never uses `<module>` or class-body rows as an impact bound. Most import-executed
-changes still decline. A small AST allowlist can instead translate these low-risk module statements to
-the local functions and methods that consume the changed binding:
+Tier 2 does not rely on import rows alone to identify all consumers of a changed binding.
+It declines most import-time changes. For the following statements, the AST analysis identifies
+the local functions and methods that use the binding.
 
 - a module binding whose value is a literal container/scalar, including replacement when both
   the old and new statements are safe assignments to the same names;
@@ -159,7 +159,7 @@ The analysis also declines if the binding is consumed by import-executed code. O
 are resolved exactly like changed function bodies. If a consumer is new or absent from the DB, Tier 2
 may walk direct, unshadowed local caller edges until every branch reaches a qualname with DB rows. An
 unresolved branch, cycle, or use of the function as a value falls back to the configured no-data policy
-(the whole file by default).
+(all touches in the same file by default, §5).
 This is why `_LINUX_EBADHANDLE = 521` can be bounded through `_is_lock_infra_error` and its recorded
 callers without treating all import-time execution as safe or assuming that `_` means private.
 
@@ -169,9 +169,9 @@ A named closure's body is recorded under its own qualname (`COLLECTION.md` §2.1
 changed line reaches it resolve to the closure itself, not its enclosing def:
 
 - **A direct line change inside the closure** resolves to that qualname through `qualnames_for_lines`
-  and goes through the ordinary `_qualname_impact` path below like any other function:
-  `tests_touching_func(f, q)` if it has rows, a local-caller bound or the configured no-data fallback
-  (file-level by default) if it does not yet.
+  and uses `tests_touching_func(f, q)` when it has rows. Otherwise `_uncovered_impact`
+  tries a local-caller bound for eligible consumers and applies the configured no-data
+  policy if no bound is available.
 - **Binding-consumer resolution** — "does this def use a binding that just changed" — is a separate
   mechanism, `_FunctionNames` in `python_change_analysis.py`. `_recorded_definition_groups` records a
   nested def under its own qualname, so it gets its own fact there too; only a nested def's *signature*
@@ -205,6 +205,14 @@ for each residual file:
        ├ has DB rows     → tests_touching_func(cf, q)       precise (includes closures, §4.1)
        └ no DB rows      → no_data_policy fallback (file by default)
 ```
+
+When a changed function has no coverage rows or caller bound, the default `file`
+policy keeps every test that touched its file. This includes tests with only
+`<module>` or class-body rows, even if other tests called functions in the file.
+A compiler can inline a helper without starting its Python frame.
+The selector protects these fallback entries from deduplication.
+The explicit `importers` policy uses only `<module>`. The `ignore` policy
+adds no fallback entries.
 
 Comments and blank lines are stripped upstream by `strip_noop_diff_lines` (`^\s*#` and empty
 lines), so a change that edits a function body and adds a module-level comment is not mistaken
@@ -255,13 +263,15 @@ serve is ever pruned.
 
 ## 7. From test sets to a narrowed test-db
 
-`coverage_tier._build_narrowing` classifies every entry of every block and removes only the `SAFE`
-ones:
+`_build_narrowing` classifies entries in eligible blocks. Tier 2 removes safe
+entries. It then [deduplicates eligible GPU hits](#gpu-deduplication-of-tier-2-hits)
+before writing the narrowed test DB.
 
 | Verdict | Meaning |
 |---|---|
 | `rule_kept` | a Tier 1 rule already asked to keep it |
 | `coarse` | the entry carries `-k` and expands to many nodeids, so there is no 1:1 DB key |
+| `dependency_bound` | a dependency bound or declaration-only hit protects the entry |
 | `no_data` | the entry has no rows in the DB |
 | `impacted` | it entered changed code |
 | `untrusted` | see the previous section |
@@ -283,6 +293,68 @@ Single-node stages left with nothing go into `coverage_dropped_stages`. Remainin
 stages are included in `affected_stages` and can have their splits resized. Groovy intersects
 the selection with the baseline-eligible stages, preserving the multi-GPU scheduling gates.
 Missing or untrusted coverage keeps cases running; empty stages are not re-added at baseline.
+
+### GPU deduplication of Tier-2 hits
+
+Tier 2 first protects all Tier-1 selections. These include whole stages and
+blocks where a rule filter matches no entry. Tier 2 also protects CPU,
+PackageSanityCheck and multi-node stages, untrusted captures, unknown models
+and entries without a projection in every family that the block serves.
+Caller bounds, file bounds, imported targets, external references and
+non-production dependencies protect an entry even when it also runs a
+changed production function.
+
+Only GPU entries selected exclusively by Tier 2 can enter a group.
+Tier 1 entries cannot fill a group's quota, even when coverage also selects them.
+
+For each remaining entry, the selector combines shard observations within
+the stage family. It builds the projection from changed functions and
+runtime consumers of changed bindings. Each member uses its file and
+qualified name. An entry with only declaration evidence stays protected.
+When an entry has both runtime and declaration evidence, the projection
+includes the declaration. An unrelated runtime hit cannot replace the only
+entry that loads a class.
+
+The coverage DB identifies model implementations through calls to
+`__init__`, `forward` and `load_weights`. The selector keeps the full set of
+model and drafter classes. It excludes the shared
+`SpecDecOneEngineForCausalLM` base but counts concrete Eagle3 classes.
+Some modes can still share a model identity, including NGram and SA without
+a drafter class, MTP variants that run the same classes, and an external
+drafter with the target architecture. The identity does not encode
+checkpoint, size or quantization.
+
+The selector groups only entries with the same stage family, full model
+class set, projection and block conditions. The condition check prevents
+a representative for one runtime environment from replacing an entry for
+another. The quota is `ceil(group_size * 0.5)`. A group of seven has four slots.
+
+Within a group, each pytest function gets one entry per round until the selector fills the quota.
+The function identity includes the file path, class names and function name.
+It excludes parameter IDs, pytest options and test-list directives.
+For entries that select a class, file or directory, the selector uses the full target.
+For example, `a.py::TestA::test_run[x]` and `a.py::TestA::test_run[y]` share an identity.
+The same method in `TestB` has a different identity.
+If the group has more functions than slots, some functions can have no representative.
+
+The selector sorts entries by raw test string, YAML context and block index.
+It visits functions in order of their first entry.
+Function number `i` starts at parameter index `i % variant_count`, counting from zero.
+It protects all representatives across families before it removes any duplicate from a shared block.
+
+Tier 2 applies GPU deduplication automatically. The console, decision JSON
+and dry-run summary show the `coverage_dedup` record, including
+representatives and removed entries. The quota applies to the
+family before Jenkins intersects the selection with any requested shards.
+A run limited to specific shards can omit a group's representatives.
+`coverage selection explain` shows impact before deduplication.
+
+The quota counts selected YAML entries. Deduplication does not read waive lists or evaluate skip directives.
+The runner can skip a selected representative, including the only representative of a group.
+
+Matching projections do not guarantee equal branch, input, assertion or
+fault coverage. The policy uses the changed functions and their consumers.
+It does not require all other functions in the file to match.
 
 ## 8. Where the DB comes from
 
@@ -430,7 +502,8 @@ so the decline rate is queryable per verdict rather than only readable in `s_rea
   "affected_stage_test_counts": {...},
   "affected_stage_split_counts": {...},
   "test_db_dir_override": "cbts_test_db",
-  "enable_multi_gpu": true,
+  "enable_multi_gpu": false,
+  "coverage_dedup": {"applied": true, "keep_ratio": 0.5, "removed_cases": 4, "groups": [...]},
   "coverage_dropped_stages": [...],
   "coverage_db_build": 2887,
   "coverage_db_commit": "50edd738...",
@@ -446,6 +519,9 @@ so the decline rate is queryable per verdict rather than only readable in `s_rea
   "reasons": [{"source": "coverage", "impacted": 118, "untrusted": 104, ...}]
 }
 ```
+
+Jenkins sends only the scalar dedup summary in `reasons` to downstream jobs.
+It keeps the full group list out of `testFilter`.
 
 Groovy filters stages by `affected_stages` and renders each stage's test list from
 `test_db_dir_override`; when that YAML is absent the stage falls back to the source test-db, i.e.

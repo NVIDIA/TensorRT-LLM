@@ -82,7 +82,8 @@ _PAGE_CACHE_DROPPING_MODEL_TYPES = ("kimi_k3", "kimi_k31", "kimi_linear")
 # via TRTLLM_HF_WEIGHT_CACHE_MAX_ENTRIES.
 _DEFAULT_WEIGHT_CACHE_MAX_ENTRIES = 1
 _WEIGHT_CACHE_LOCK = threading.Lock()
-_WEIGHT_CACHE: OrderedDict[tuple, dict[str, Any]] = OrderedDict()
+_WEIGHT_CACHE: OrderedDict[tuple, tuple[dict[str, Any],
+                                        dict[str, tuple]]] = OrderedDict()
 
 # Prefetch warms the OS page cache with mmap + madvise(MADV_POPULATE_READ)
 # (no user-space copy, no anonymous buffer), falling back to chunked reads
