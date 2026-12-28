@@ -264,6 +264,31 @@ def test_load_components_falls_back_to_pinned_wan_snapshot(
     vae_loader.assert_called_once_with(snapshot, subfolder="vae", torch_dtype=dtype)
 
 
+def test_encode_short_prompt_masks_and_pads_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    from transformers import BatchEncoding
+
+    pipeline = object.__new__(LongLive2Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline._device = torch.device("cpu")
+    monkeypatch.setattr(LongLive2Pipeline, "dtype", torch.bfloat16)
+    tokens = BatchEncoding(
+        {"input_ids": torch.tensor([[3, 7, 0, 0]]), "attention_mask": torch.tensor([[1, 1, 0, 0]])}
+    )
+    hidden = torch.arange(1, 9, dtype=torch.float32).reshape(1, 4, 2)
+    pipeline.tokenizer = Mock(return_value=tokens)
+    pipeline.text_encoder = Mock(return_value=SimpleNamespace(last_hidden_state=hidden))
+
+    context = pipeline._encode_prompt("A robot", max_length=4)
+
+    pipeline.tokenizer.assert_called_once_with(
+        "A robot", padding="max_length", max_length=4, truncation=True, return_tensors="pt"
+    )
+    pipeline.text_encoder.assert_called_once_with(**tokens)
+    assert context.shape == (1, 512, 2)
+    torch.testing.assert_close(context[:, :2], hidden[:, :2].to(torch.bfloat16))
+    torch.testing.assert_close(context[:, 2:], torch.zeros_like(context[:, 2:]))
+
+
 def test_chunk_cache_preserves_first_block_and_commits_clean_history(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
