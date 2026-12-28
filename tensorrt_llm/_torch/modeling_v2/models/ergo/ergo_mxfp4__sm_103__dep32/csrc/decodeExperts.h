@@ -29,6 +29,24 @@ struct PairedDecodeExperts : ExpertGroup<32, 256, 4>
         void const* fc2, void const* fc2Scales, float const* gamma, int rows, float epsilon, unsigned timeoutSeconds,
         void* output, SharedOperands const& shared, cudaStream_t stream);
 };
+
+//! PairedDecodeExperts with one replica slot per rank: nine slots a rank, which the weights hold and routes name.
+struct PairedReplicaDecodeExperts : ExpertGroup<32, 256, 4, 1>
+{
+    static constexpr int kAlignment = PairedDecodeExperts::kAlignment;
+    static constexpr bool kAllowExtraSpace = PairedDecodeExperts::kAllowExtraSpace;
+    static constexpr int kSharedRowsPerRow = PairedDecodeExperts::kSharedRowsPerRow;
+    static constexpr int kSharedInter = PairedDecodeExperts::kSharedInter;
+
+    static bool accepts(int64_t rows) noexcept
+    {
+        return PairedDecodeExperts::accepts(rows);
+    }
+
+    static cudaError_t launchShared(Peers const& addresses, int rank, void const* fc1, void const* fc1Scales,
+        void const* fc2, void const* fc2Scales, float const* gamma, int rows, float epsilon, unsigned timeoutSeconds,
+        void* output, SharedOperands const& shared, cudaStream_t stream);
+};
 } // namespace kernels
 
 TRTLLM_MV2_NAMESPACE_END

@@ -142,8 +142,9 @@ class ErgoSharedDecodeExperts(OpWrapper):
         exchange: DecodeExperts,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """`ergo_mxfp4_experts.reference` of the routes, on its checkpoint-layout expert weights,
-        and the shared expert half in fp32, rounded to BF16 where its GEMMs and `ergo_relu2` round."""
-        local = 256 // exchange.ep_size
+        and the shared expert half in fp32, rounded to BF16 where its GEMMs and `ergo_relu2` round.
+        With replica slots the routes name slots, and the weights hold every slot of this rank."""
+        local = 256 // exchange.ep_size + exchange.replicas
         routed = ergo_mxfp4_experts.reference(
             x,
             topk_ids,

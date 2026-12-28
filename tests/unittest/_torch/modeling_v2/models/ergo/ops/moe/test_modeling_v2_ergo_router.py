@@ -79,6 +79,46 @@ def _inputs(tokens: int, experts: int, seed: int):
     return logits, bias
 
 
+def _copy_table(slot_of: torch.Tensor, ranks: int = 32, copies: int = 4) -> torch.Tensor:
+    """The copy table `[E, 1 + copies]` of a DEP32 launch with one replica slot per rank: each
+    expert's primary at its slot of `slot_of`, and every rank's replica slot a copy of one of
+    twelve hot experts."""
+    experts = slot_of.shape[0]
+    per_rank = experts // ranks
+    table = torch.zeros(experts, 1 + copies, dtype=torch.int32)
+    owner = slot_of.long().cpu()
+    table[:, 0] = 1
+    table[:, 1] = (owner // per_rank * (per_rank + 1) + owner % per_rank).int()
+    hot = torch.arange(0, experts, experts // 12)[:12]
+    for rank in range(ranks):
+        e = int(hot[rank % len(hot)])
+        held = int(table[e, 0])
+        table[e, 1 + held] = rank * (per_rank + 1) + per_rank
+        table[e, 0] = held + 1
+    return table.to(slot_of.device)
+
+
+def _place(ids: torch.Tensor, table: torch.Tensor, holder: int) -> torch.Tensor:
+    """The slots `ergo_router` writes for expert ids `ids` under the slot or copy table."""
+    table = table.long()
+    if table.dim() == 1:
+        return table[ids.long()].int()
+    row = torch.arange(ids.shape[0], device=ids.device)[:, None]
+    ids = ids.long()
+    return table[ids, 1 + (row + holder) % table[ids, 0]].int()
+
+
+def _expert_of(table: torch.Tensor) -> torch.Tensor:
+    """The expert each slot of the slot or copy table holds."""
+    if table.dim() == 1:
+        return table.argsort()
+    out = torch.full((int(table[:, 1:].max()) + 1,), -1, dtype=torch.long, device=table.device)
+    for e, row in enumerate(table.tolist()):
+        for slot in row[1 : 1 + row[0]]:
+            out[slot] = e
+    return out
+
+
 def _unbiased_weights(logits: torch.Tensor, ids: torch.Tensor, scale: float) -> torch.Tensor:
     """The weights of the chosen experts from the unbiased scores, in fp64."""
     scores = torch.sigmoid(logits.double()).gather(1, ids.long())
@@ -105,15 +145,18 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
             torch.empty(tokens, top_k, dtype=torch.float32, device="cuda"),
         )
     placement = counts = None
+    holder = spec.get("holder", 0)
     if spec.get("placement"):
         # A permutation of the experts over the slots, and counts of earlier steps.
         g = torch.Generator(device="cuda").manual_seed(_seed(cell.why) + 1)
         slot_of = torch.randperm(experts, generator=g, device="cuda").int()
+        if spec.get("copies"):
+            slot_of = _copy_table(slot_of)
         if spec.get("count"):
             counts = torch.randint(0, 1000, (experts,), generator=g, device="cuda").int()
         placement = (slot_of, counts)
     before = None if counts is None else counts.clone()
-    kwargs = dict(routes=routes, padding=padding, placement=placement)
+    kwargs = dict(routes=routes, padding=padding, placement=placement, holder=holder)
     ids, weights = op(logits, bias, top_k, scale, **kwargs)
     ref_ids, ref_weights = op.reference(logits, bias, top_k, scale, **kwargs)
 
@@ -123,7 +166,7 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     real = tokens - 9 * spec.get("padding", 0)
     if placement is not None and counts is not None:
         # fp32 and fp64 can route a near tie apart, so compare with the kernel's own routes.
-        experts_of = placement[0].argsort()[ids[:real].long()].flatten()
+        experts_of = _expert_of(placement[0])[ids[:real].long()].flatten()
         assert torch.equal(counts - before, torch.bincount(experts_of, minlength=experts).int())
     if padding is not None:
         assert torch.equal(ids[real:], ref_ids[real:]) and (ids[real:] == -1).all()
@@ -131,7 +174,7 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
         # Real rows route as without padding.
         plain_ids, plain_weights = op(logits[:real], bias, top_k, scale)
         if placement is not None:
-            plain_ids = placement[0][plain_ids.long()]
+            plain_ids = _place(plain_ids, placement[0], holder)
         assert torch.equal(ids[:real].int(), plain_ids)
         assert torch.equal(weights[:real], plain_weights)
         logits, ids, weights = logits[:real], ids[:real], weights[:real]
@@ -139,7 +182,8 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     # The selection is a set; order the two by expert id before comparing.
     order, ref_order = ids.long().sort(-1), ref_ids.long().sort(-1)
     assert (order.values[:, 1:] != order.values[:, :-1]).all(), "an expert was chosen twice"
-    assert order.values.min() >= 0 and order.values.max() < experts
+    slots = experts if placement is None else _expert_of(placement[0]).shape[0]
+    assert order.values.min() >= 0 and order.values.max() < slots
 
     # fp32 and fp64 may choose differently only where the last expert in and the first one
     # out are within an fp32 rounding of each other. Everywhere else the choice is the same.

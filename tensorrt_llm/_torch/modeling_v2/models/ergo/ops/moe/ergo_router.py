@@ -14,7 +14,8 @@ The router has four entries.
 
 * `ergo_router` starts at the logits and is one kernel a step: a program sorts one token's
   biased scores and writes its ids and weights. With a placement, it writes the slot that
-  holds each chosen expert and can count the routes of each expert.
+  holds each chosen expert and can count the routes of each expert. With a copy table, the rows
+  of an expert take its copies in turn.
 * `ergo_router_logits` computes the logits, on one of two kernels by the step's row count. A
   few rows are fp32 dot products, one program per token and expert block: a decode step has
   too few rows for a GEMM library call to pay off. A larger step is `gemm/cublas_mm` at an
@@ -128,31 +129,39 @@ def _padded_router_kernel(
         _router_kernel(logits_ptr, bias_ptr, ids_ptr, weights_ptr, scale, EXPERTS, TOP_K)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["holder"])
 def _placed_router_kernel(
     logits_ptr,
     bias_ptr,
     ids_ptr,
     weights_ptr,
     scale,
-    slot_of_ptr,  # [EXPERTS] int32: the slot that holds each expert
+    slot_of_ptr,  # [EXPERTS] int32: the slot that holds each expert, or [EXPERTS, 1 + COPIES]
     counts_ptr,  # [EXPERTS] int32: routes per expert, added to with COUNT
+    holder,  # with COPIES: the row offset at which the rows take an expert's copies in turn
     EXPERTS: tl.constexpr,
     TOP_K: tl.constexpr,
     COUNT: tl.constexpr,
+    COPIES: tl.constexpr,
 ):
-    """`_router_kernel` writing each route's slot `slot_of[id]` in place of its expert id."""
+    """`_router_kernel` writing each route's slot in place of its expert id: `slot_of[id]`, or
+    with COPIES the slot `(row + holder) % n` of the copy table row `[n, slot 0, ..., slot n - 1]`."""
     row = tl.program_id(0)
     expert, ids, weights = _top_k_routes(logits_ptr, bias_ptr, scale, EXPERTS, TOP_K)
     picks = expert < TOP_K
     if COUNT:
         tl.atomic_add(counts_ptr + ids, tl.full([EXPERTS], 1, tl.int32), mask=picks)
-    slots = tl.load(slot_of_ptr + ids, mask=picks, other=0)
+    if COPIES > 0:
+        table = slot_of_ptr + ids * (COPIES + 1)
+        held = tl.load(table, mask=picks, other=1)
+        slots = tl.load(table + 1 + (row + holder) % held, mask=picks, other=0)
+    else:
+        slots = tl.load(slot_of_ptr + ids, mask=picks, other=0)
     tl.store(ids_ptr + row * TOP_K + expert, slots, picks)
     tl.store(weights_ptr + row * TOP_K + expert, weights, picks)
 
 
-@triton.jit(do_not_specialize=["dummy"])
+@triton.jit(do_not_specialize=["holder", "dummy"])
 def _placed_padded_router_kernel(
     logits_ptr,
     bias_ptr,
@@ -161,12 +170,14 @@ def _placed_padded_router_kernel(
     scale,
     slot_of_ptr,
     counts_ptr,
+    holder,
     slots_ptr,
     dummy,
     EXPERTS: tl.constexpr,
     TOP_K: tl.constexpr,
     ROWS: tl.constexpr,
     COUNT: tl.constexpr,
+    COPIES: tl.constexpr,
 ):
     """`_placed_router_kernel` for real requests; a padding request's rows get id -1 and
     weight 0 and are not counted."""
@@ -186,9 +197,11 @@ def _placed_padded_router_kernel(
             scale,
             slot_of_ptr,
             counts_ptr,
+            holder,
             EXPERTS,
             TOP_K,
             COUNT,
+            COPIES,
         )
 
 
@@ -223,7 +236,9 @@ class ErgoRouter(OpWrapper):
     `dummy` the ids -1 and weights 0, which every expert exchange sends nowhere.
     `placement` `(slot_of, counts)` writes the slot `slot_of[id]` of a route in place of its expert
     id. Unless `counts` is None, it also adds each route of a real row to `counts[id]`. Both
-    tables are int32 `[E]`."""
+    tables are int32 `[E]`. A copy table `slot_of` (int32 `[E, 1 + copies]`, rows
+    `[n, slot 0, ..., slot n - 1]`) sends row `t` to slot `(t + holder) % n` of its expert's
+    copies."""
 
     ARCHS = frozenset({Arch.SM_103})
 
@@ -275,6 +290,22 @@ class ErgoRouter(OpWrapper):
             why="placed DEP16 rows gathered from every rank: renamed, not counted",
             spec=dict(tokens=432, experts=256, top_k=8, scale=2.8284271247461903, placement=True),
         ),
+        Cell(
+            why="placed fused DEP32 step of twelve requests, two padding, into native route slots: "
+            "a copy table splits the rows of twelve hot experts over their copies from row offset 5",
+            spec=dict(
+                tokens=108,
+                experts=256,
+                top_k=8,
+                scale=2.8284271247461903,
+                padding=2,
+                routes=True,
+                placement=True,
+                count=True,
+                copies=True,
+                holder=5,
+            ),
+        ),
     )
 
     note = """
@@ -295,6 +326,7 @@ class ErgoRouter(OpWrapper):
         routes: tuple[torch.Tensor, torch.Tensor] | None = None,
         padding: tuple[torch.Tensor, int] | None = None,
         placement: tuple[torch.Tensor, torch.Tensor | None] | None = None,
+        holder: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         tokens, experts = logits.shape
         if routes is None:
@@ -306,13 +338,15 @@ class ErgoRouter(OpWrapper):
             slot_of, counts = placement
             # Without counts the kernel never reads the second table.
             args = (logits, router_bias, ids, weights, routed_scaling_factor, slot_of)
-            args += (slot_of if counts is None else counts,)
+            args += (slot_of if counts is None else counts, holder)
+            copies = slot_of.shape[1] - 1 if slot_of.dim() == 2 else 0
             if padding is None:
                 _placed_router_kernel[(tokens,)](
                     *args,
                     EXPERTS=experts,
                     TOP_K=top_k,
                     COUNT=counts is not None,
+                    COPIES=copies,
                     num_warps=_ROUTER_WARPS,
                 )
             else:
@@ -325,6 +359,7 @@ class ErgoRouter(OpWrapper):
                     TOP_K=top_k,
                     ROWS=tokens // slots.shape[0],
                     COUNT=counts is not None,
+                    COPIES=copies,
                     num_warps=_ROUTER_WARPS,
                 )
             return ids, weights
@@ -366,6 +401,7 @@ class ErgoRouter(OpWrapper):
         routes: tuple[torch.Tensor, torch.Tensor] | None = None,
         padding: tuple[torch.Tensor, int] | None = None,
         placement: tuple[torch.Tensor, torch.Tensor | None] | None = None,
+        holder: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The same arithmetic in fp64, plain torch. A stable sort keeps exactly equal scores
         in id order, so a tie goes to the lower id as in the kernel. The placement's `counts`
@@ -376,7 +412,12 @@ class ErgoRouter(OpWrapper):
         selected = torch.nn.functional.logsigmoid(logits.double().gather(1, ids))
         weights = torch.softmax(selected, dim=-1) * routed_scaling_factor
         if placement is not None:
-            ids = placement[0].long()[ids]
+            table = placement[0].long()
+            if table.dim() == 2:
+                row = torch.arange(ids.shape[0], device=ids.device)[:, None]
+                ids = table[ids, 1 + (row + holder) % table[ids, 0]]
+            else:
+                ids = table[ids]
         if padding is not None:
             slots, dummy = padding
             pad = (slots == dummy).repeat_interleave(logits.shape[0] // slots.shape[0])
@@ -396,6 +437,7 @@ class ErgoRouter(OpWrapper):
         routes: tuple[torch.Tensor, torch.Tensor] | None = None,
         padding: tuple[torch.Tensor, int] | None = None,
         placement: tuple[torch.Tensor, torch.Tensor | None] | None = None,
+        holder: int = 0,
     ) -> None:
         assert logits.dtype == torch.float32 and logits.dim() == 2, (
             "logits are fp32 [T, E]: bf16 logits lose the differences the top-k decides on"
@@ -435,10 +477,14 @@ class ErgoRouter(OpWrapper):
             for table in tables:
                 assert (
                     table.dtype == torch.int32
-                    and table.shape == (logits.shape[1],)
+                    and table.shape[0] == logits.shape[1]
                     and table.is_contiguous()
                     and table.device == logits.device
                 ), "placement tables are contiguous int32 [E] on the logits' device"
+            assert counts is None or counts.dim() == 1, "the route counts are int32 [E]"
+            # A copy table holds each expert's copy count and at least one slot.
+            assert slot_of.dim() == 1 or (slot_of.dim() == 2 and slot_of.shape[1] > 1)
+            assert 0 <= holder < 2**31
             assert (
                 counts is None
                 or counts.data_ptr() + counts.nbytes <= slot_of.data_ptr()

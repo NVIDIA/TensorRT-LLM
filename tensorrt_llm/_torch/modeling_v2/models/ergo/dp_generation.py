@@ -63,6 +63,8 @@ class GenerationDecodeTarget(StagedDecodeTarget):
     # The attention-DP ranks of the worker and the plan of their fused expert workspace.
     ranks = 16
     expert_plan: type[DecodeExperts] = DecodeExperts
+    # The plan of the launch with replica slots, which the online placement fills; None without one.
+    replica_plan: type[DecodeExperts] | None = None
     overlap = True
     _verify_sms = 0
     _verify_expert_plan: DecodeExpertPlan | None = None
@@ -161,9 +163,7 @@ class GenerationDecodeTarget(StagedDecodeTarget):
                 batch_size * QUERY_ROWS in self.expert_plan.verify_rows
                 for batch_size in core.model_config.cuda_graph_batch_sizes
             ):
-                core._decode_experts = self.expert_plan.prepare(
-                    core.model_config.mapping, self._decode_expert_layout
-                )
+                core._decode_experts = self._prepare_decode_experts()
         if plan is not None:
             self._verify_sms = plan.num_sms
             self._dp_verify_experts = functools.partial(
@@ -197,16 +197,53 @@ class GenerationDecodeTarget(StagedDecodeTarget):
         """The ModelCore's native decode expert ops, or None without its library."""
         raise NotImplementedError
 
-    def _decode_expert_layout(self) -> tuple[list[int], Callable] | None:
+    def _prepare_decode_experts(self) -> DecodeExperts | None:
+        """The launch with replica slots where every rank can run it, else the plain launch.
+        Collective: every rank takes the same plan or none."""
+        core = self.core
+        mapping = core.model_config.mapping
+        replica = self.replica_plan
+        if replica is not None and core.dims.decode_replicas == replica.replicas:
+            plan = replica.prepare(mapping, functools.partial(self._decode_expert_layout, replica))
+            if plan is not None:
+                if mapping.rank == 0:
+                    logger.info(
+                        f"Ergo DEP{self.ranks} decode experts: {replica.replicas} replica slot(s) per "
+                        "rank, which the online placement fills with copies of hot experts"
+                    )
+                return plan
+            if mapping.rank == 0:
+                logger.warning(
+                    f"Ergo DEP{self.ranks} decode experts: not every rank can run the launch with "
+                    "replica slots; all ranks keep the plain launch"
+                )
+        return self.expert_plan.prepare(
+            mapping, functools.partial(self._decode_expert_layout, self.expert_plan)
+        )
+
+    def _paired_launch(self, replicas: bool) -> tuple[Callable[[], list[int]], Callable] | None:
+        """The layout probe and the launch of the paired expert kernel, with or without replica
+        slots, or None without the native library."""
+        native_ops = self._native_ops()
+        if native_ops is None:
+            return None
+        if replicas:
+            return (
+                native_ops.paired_replica_decode_expert_layout,
+                native_ops.paired_replica_decode_experts,
+            )
+        return native_ops.paired_decode_expert_layout, native_ops.paired_decode_experts
+
+    def _decode_expert_layout(self, plan: type[DecodeExperts]) -> tuple[list[int], Callable] | None:
         """Check the optional kernel and the paired exchange before allocating either. The kernel
         also runs this rank's half of the paired shared expert and returns the partner's rows."""
-        native_ops = self._native_ops()
         core = self.core
         d = core.dims
         device = core.w["final_norm"].device
         first = core.rank // 2 * 2
+        launch = self._paired_launch(plan.replicas > 0)
         if (
-            native_ops is None
+            launch is None
             # Validated on the native allocator only: a side stream reads the step's rows.
             or torch.cuda.memory.get_allocator_backend() != "native"
             or core._shared_group != [first, first + 1]
@@ -227,12 +264,13 @@ class GenerationDecodeTarget(StagedDecodeTarget):
             if L.router is not None
         ):
             return None
-        layout = native_ops.paired_decode_expert_layout()
-        if not self.expert_plan.eligible(
+        probe, run = launch
+        layout = probe()
+        if not plan.eligible(
             core.model_config.mapping, device, self._layers, core.checkpoint.rms_norm_eps, layout
         ):
             return None
-        return layout, native_ops.paired_decode_experts
+        return layout, run
 
     def _bind_expert_step(
         self,
@@ -312,11 +350,12 @@ class GenerationDecodeTarget(StagedDecodeTarget):
             cfg.moe_routed_scaling_factor,
             routes=(plan.ids[:rows], plan.weights[:rows]),
             padding=padding,
-            placement=None if placement is None else placement.rows(layer_index),
+            placement=None if placement is None else placement.launch_rows(layer_index),
+            holder=plan.ep_rank,
         )
         # The pair exchange waits for the partner, so it must not run beside the cooperative grid.
         main.wait_stream(side)
-        expert = layer.owner
+        expert = plan.experts(layer)
         routed, shared = ergo_paired_decode_experts(
             inputs,
             ids,
@@ -601,15 +640,24 @@ class GenerationDecoder(StagedDecoder):
 
     def prepare_targets(self) -> None:
         super().prepare_targets()
+        plan = self._decode_experts
         # The overlap loop moves the experts; every rank has the workspace or none has.
         if (
-            self._decode_experts is not None
+            plan is not None
             and self._decode is not None
             and self.model_config.extra_attrs.get("ergo_overlap_scheduler") is True
         ):
             self._decode_placement = DecodePlacement(
-                self._decode_experts,
-                {i: L.owner for i, L in enumerate(self._decode._layers) if L.owner is not None},
+                plan,
+                {
+                    i: plan.experts(L)
+                    for i, L in enumerate(self._decode._layers)
+                    if L.owner is not None
+                },
+            )
+        if plan is not None and plan.replicas and self._decode_placement is None:
+            raise RuntimeError(
+                "Replica slots need the online placement, which maps routes onto them"
             )
 
 
@@ -682,10 +730,26 @@ class GenerationWorker(PagedModel):
     def _build_decoder(cls, model_config: ModelConfig) -> GenerationDecoder:
         decode = cls.step_targets[1]
         assert issubclass(decode, GenerationDecodeTarget)
+        group = _shared_expert_group(model_config, decode.ranks)
+        # Replica slots run in the paired launch of captured batches, and the placement of the
+        # overlap loop fills them. Every rank decides alike; the ranks vote on the launch later.
+        replica = decode.replica_plan
+        replicas = (
+            replica.replicas
+            if replica is not None
+            and group is not None
+            and model_config.extra_attrs.get("ergo_overlap_scheduler") is True
+            and any(
+                batch * QUERY_ROWS in replica.verify_rows
+                for batch in model_config.cuda_graph_batch_sizes
+            )
+            else 0
+        )
         return GenerationDecoder(
             model_config,
             step_targets=cls.step_targets,
             mixed_global=True,
             generation_only=True,
-            shared_group=_shared_expert_group(model_config, decode.ranks),
+            shared_group=group,
+            decode_replicas=replicas,
         )

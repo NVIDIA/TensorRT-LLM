@@ -299,7 +299,7 @@ def _layer_views(
         )
         owner = (
             ExpertShard(*(v[: d.local_experts] for v in slots))
-            if slots is not None and d.replica_offset is not None
+            if slots is not None and d.local_slots > d.local_experts
             else slots
         )
         layers.append(
@@ -506,6 +506,8 @@ class _TargetEmbedding(nn.Module):
 
 class ErgoDecoder(DecoderModel):
     _shared_group: list[int] | None = None
+    # Empty expert slots per rank after its own experts, which the decode placement fills.
+    _decode_replicas = 0
     _mixed_global = False
     # The progress that both step targets report (RuntimeHooks.late_context_schedule).
     layer_progress: LayerProgress | None = None
@@ -575,7 +577,7 @@ class ErgoDecoder(DecoderModel):
         if prepare_global_attention is not None:
             self._declare_global_storage()
 
-        self.dims = _weights.MODEL_WEIGHTS.dims(self, self._shared_group)
+        self.dims = _weights.MODEL_WEIGHTS.dims(self, self._shared_group, self._decode_replicas)
         self.w = _weights.MODEL_WEIGHTS.declare(self.dims)
         # The engine balances static replicas only; the decode target moves online ones itself.
         if model_config.moe_load_balancer is not None and not self.dims.online_replicas:
@@ -949,7 +951,7 @@ class LayerTarget:
         # The MoE kernel's three output-scale operands; MXFP4 weights with MXFP8 activations
         # leave them at 1.
         ones = torch.ones(d.local_slots, dtype=torch.float32, device=device)
-        self._scale_ones = ones[: d.local_experts] if d.replica_offset is not None else ones
+        self._scale_ones = ones[: d.local_experts]
         self._slot_ones = ones
         # The fp8 pool's write and read scales, both 1.0: the kernels dereference them
         # whenever the pool is quantized. None over a bf16 pool.
@@ -2110,8 +2112,10 @@ class StagedDecoder(ErgoDecoder):
         share_heads: bool = False,
         generation_only: bool = False,
         shared_group: list[int] | None = None,
+        decode_replicas: int = 0,
     ) -> None:
         self._shared_group = shared_group
+        self._decode_replicas = decode_replicas
         self._mixed_global = mixed_global
         super().__init__(model_config, step_targets=step_targets)
         self._share_heads = share_heads

@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from tensorrt_llm.bindings.internal.runtime import McastGPUBuffer
 
     from ...core import LayerWeights
+    from ..comm.ergo_collective_join import ExpertShard
 
 
 class _Workspace:
@@ -66,6 +67,9 @@ class ContextExperts(nn.Module):
     _alignment = 128
     _timeout_name = "ErgoContextExperts"
     _mapping_floor = 0
+    # Slots per rank after its own experts: copies of experts that other ranks own. Routes name
+    # slots, and the launch reads every slot's weights.
+    replicas = 0
 
     @classmethod
     def _valid_layout(cls, layout: list[int]) -> bool:
@@ -109,7 +113,7 @@ class ContextExperts(nn.Module):
             or not 0 < eps < float("inf")
         ):
             return False
-        local = 256 // ranks
+        local = 256 // ranks + cls.replicas
         shapes = (
             (local, 4096, 4096),
             (local, 4096, 256),
@@ -120,9 +124,10 @@ class ContextExperts(nn.Module):
         for layer in layers:
             if layer.router is None:
                 continue
-            if layer.owner is None:
+            experts = layer.slots if cls.replicas else layer.owner
+            if experts is None:
                 return False
-            for i, (tensor, shape) in enumerate(zip(layer.owner, shapes, strict=True)):
+            for i, (tensor, shape) in enumerate(zip(experts, shapes, strict=True)):
                 if (
                     tensor.device != device
                     or tensor.shape != shape
@@ -294,6 +299,10 @@ class DecodeExperts(ContextExperts):
         if rows not in self.verify_rows:
             raise ValueError("Unsupported DEP16 verification row count")
         return super().inputs(rows)
+
+    def experts(self, layer: LayerWeights) -> ExpertShard | None:
+        """The expert weights of `layer` that the launch reads: every slot with replica slots."""
+        return layer.slots if self.replicas else layer.owner
 
     def owns_inputs(
         self, data: torch.Tensor, scales: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor

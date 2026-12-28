@@ -461,6 +461,18 @@ cooperative expert kernel with eight routed experts per rank, the paired shared
 expert, the online placement, the vocabulary shards (all 32 ranks for 1–4 requests
 per rank, one tray for 5–12), the tray-split draft MLP and tray sampling.
 
+With the cooperative kernel and the overlap scheduler, each DP32 rank also holds
+one replica slot per routed layer, about 2.1 GiB of expert weights. The placement
+copies hot experts that other ranks own into these slots. The router reads a copy
+table: row `t` of rank `r` goes to copy `(t + r) mod n` of an expert with `n`
+copies. A rebalance repacks a layer once its busiest rank has drifted by twice the
+minimum gain since the layer's last packing. The packing gives copies to the
+experts with the most routes per copy, at most four copies an expert, and places
+every copy and primary on the least loaded rank with room. A rebalance moves at
+most 4,096 primaries and copies. Cooperative steps compute the same results bit for
+bit. Steps of up to five requests route to the primaries. If a rank cannot run the
+launch with replica slots, every rank keeps the plain launch.
+
 The two layouts share a kernel for 512-token sliding attention. TP8 uses
 it for 1–16 requests per rank and DP16 for 2–9. For 1–10 requests, TP8 passes
 the raw QKV rows, and the sliding kernel applies the local q/k norm and RoPE

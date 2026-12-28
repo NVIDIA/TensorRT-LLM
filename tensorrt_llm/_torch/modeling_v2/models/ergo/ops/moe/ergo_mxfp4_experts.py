@@ -1078,7 +1078,7 @@ class ErgoMxfp4Experts(OpWrapper):
                 8192,
                 4096,
                 8,
-                256 // exchange.ep_size,
+                256 // exchange.ep_size + exchange.replicas,
                 256,
             )
             assert enable_pdl and out_dtype == torch.bfloat16 and append is None and eps > 0

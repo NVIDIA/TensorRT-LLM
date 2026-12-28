@@ -101,6 +101,14 @@ struct DecodeSharedScheduler : Base
     }
 };
 
+// One more token of 16-bit count `index`, by a 32-bit add on its word: the old count. Counts stay below 65536, so the
+// low half never carries into the high one.
+CUTLASS_DEVICE uint32_t add_count16(uint16_t* counts, int const& index)
+{
+    uint32_t const shift = 16 * (index & 1);
+    return (atomicAdd_block(reinterpret_cast<uint32_t*>(counts) + index / 2, 1u << shift) >> shift) & 0xffffu;
+}
+
 template <uint32_t kNumMaxTokensPerRank, uint32_t kHidden, uint32_t kIntermediateHidden, uint32_t kNumExperts,
     uint32_t kNumSharedExperts, uint32_t kNumTopk, uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
     uint32_t STORE_BLOCK_M, uint32_t SF_BLOCK_M, uint32_t SF_BLOCK_N, uint32_t kNumRingTokens,
@@ -285,9 +293,15 @@ CUTLASS_GLOBAL __launch_bounds__(kNumThreads, 1) void sm100_fp8_fp4_decode_mega_
     // Two full-width FP8 stages fit in the same union as one BF16 output stage.
     constexpr uint32_t AMAX_REDUCTION_WARP_BUFFER_SIZE = STORE_BLOCK_M / 2; // float2
 
+    // More than 256 slots (replica groups) keep 16-bit token counts, so the counts still fill one aligned kilobyte.
+    using count_t = cute::conditional_t<kNumExperts <= 256, uint32_t, uint16_t>;
+    DG_STATIC_ASSERT(kNumExperts * sizeof(count_t) <= kSharedMemoryAlignment, "Expert counts exceed one kilobyte");
+    DG_STATIC_ASSERT(sizeof(count_t) == sizeof(uint32_t) or kNumMaxTokensPerRank * kNumTopk < 65536,
+        "16-bit expert counts overflow");
+
     struct SharedStorage
     {
-        alignas(kSharedMemoryAlignment) uint32_t expert_token_count[kNumExperts];
+        alignas(kSharedMemoryAlignment) count_t expert_token_count[kNumExperts];
         alignas(kSharedMemoryAlignment) uint8_t dispatch_send_buffer[kNumDispatchWarps][kNumBytesPerPull];
 
         union
@@ -344,7 +358,7 @@ CUTLASS_GLOBAL __launch_bounds__(kNumThreads, 1) void sm100_fp8_fp4_decode_mega_
         {
             // The bytes must be 8 bytes aligned
             ptx::st_shared_bulk(shared_storage.expert_token_count,
-                math::constexpr_align<uint32_t>(kNumExperts * sizeof(uint32_t), kSharedMemoryAlignment));
+                math::constexpr_align<uint32_t>(kNumExperts * sizeof(count_t), kSharedMemoryAlignment));
         }
     }
     else if (warp_idx == 1)
@@ -472,8 +486,14 @@ CUTLASS_GLOBAL __launch_bounds__(kNumThreads, 1) void sm100_fp8_fp4_decode_mega_
         };
 
         // Count experts' tokens
-        read_topk_idx([&](uint32_t const& token_topk_idx, int const& expert_idx)
-            { atomicAdd_block(shared_storage.expert_token_count + expert_idx, 1); });
+        read_topk_idx(
+            [&](uint32_t const& token_topk_idx, int const& expert_idx)
+            {
+                if constexpr (sizeof(count_t) == sizeof(uint32_t))
+                    atomicAdd_block(shared_storage.expert_token_count + expert_idx, 1);
+                else
+                    add_count16(shared_storage.expert_token_count, expert_idx);
+            });
         ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
 
 // Get SM offset (~6.5 us)
@@ -482,7 +502,7 @@ CUTLASS_GLOBAL __launch_bounds__(kNumThreads, 1) void sm100_fp8_fp4_decode_mega_
         {
             const uint64_t send_value = (1ull << 32) | static_cast<uint64_t>(shared_storage.expert_token_count[i]);
             shared_storage.expert_token_count[i]
-                = static_cast<uint32_t>(ptx::atomic_add(workspace.get_expert_send_count_ptr(i), send_value));
+                = static_cast<count_t>(ptx::atomic_add(workspace.get_expert_send_count_ptr(i), send_value));
         }
         ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
 
@@ -491,7 +511,11 @@ CUTLASS_GLOBAL __launch_bounds__(kNumThreads, 1) void sm100_fp8_fp4_decode_mega_
             [&](uint32_t const& token_topk_idx, int const& expert_idx)
             {
                 const auto dst_rank_idx = expert_idx / kNumExpertsPerRank;
-                const auto dst_slot_idx = atomicAdd_block(shared_storage.expert_token_count + expert_idx, 1);
+                uint32_t dst_slot_idx;
+                if constexpr (sizeof(count_t) == sizeof(uint32_t))
+                    dst_slot_idx = atomicAdd_block(shared_storage.expert_token_count + expert_idx, 1);
+                else
+                    dst_slot_idx = add_count16(shared_storage.expert_token_count, expert_idx);
                 const auto dst_ptr = workspace.get_src_token_topk_idx_ptr(
                     expert_idx % kNumExpertsPerRank, sym_buffer.rank_idx, dst_slot_idx);
                 *sym_buffer.map(dst_ptr, dst_rank_idx) = token_topk_idx;

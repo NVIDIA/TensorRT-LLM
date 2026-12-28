@@ -41,14 +41,17 @@ struct SharedOperands
     void* out;
 };
 
-//! The CUDA translation unit instantiates this interface for its own expert group and kernel variant.
-template <int Ranks, int MaxRows, int Variant = 0>
+//! The CUDA translation unit instantiates this interface for its own expert group and kernel variant. With
+//! `Replicas` every rank holds that many more expert slots: copies of experts that other ranks own. Routes name
+//! slots, `kRanks * kExpertsPerRank` of them.
+template <int Ranks, int MaxRows, int Variant = 0, int Replicas = 0>
 struct ExpertGroup
 {
     static constexpr int kRanks = Ranks;
     static constexpr int kMaxRows = MaxRows;
     static constexpr int kVariant = Variant;
-    static constexpr int kExpertsPerRank = kExperts / kRanks;
+    static constexpr int kReplicas = Replicas;
+    static constexpr int kExpertsPerRank = kExperts / kRanks + kReplicas;
     using Peers = std::array<int64_t, kRanks>;
 
     //! Return the rank-local workspace layout.

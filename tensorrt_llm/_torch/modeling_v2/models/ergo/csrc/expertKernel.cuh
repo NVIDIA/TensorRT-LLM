@@ -39,7 +39,7 @@ struct Schedule;
 
 namespace
 {
-template <int Ranks, int MaxRows, int Variant>
+template <int Ranks, int MaxRows, int Variant, int Replicas = 0>
 struct Launch
 {
     using Config = Schedule<Ranks, Variant>;
@@ -47,7 +47,9 @@ struct Launch
     static constexpr int kRanks = Ranks;
     static constexpr int kMaxRows = MaxRows;
     static constexpr int kNumSms = 152;
-    static constexpr int kExpertsPerRank = kExperts / kRanks;
+    static constexpr int kExpertsPerRank = kExperts / kRanks + Replicas;
+    // The kernels see slots as experts.
+    static constexpr int kSlots = kRanks * kExpertsPerRank;
     static constexpr int kBlockM = Config::kBlockM;
     static constexpr int kStoreM = Config::kStoreM;
     static constexpr int kStages = Config::kStages;
@@ -62,6 +64,8 @@ struct Launch
     static constexpr bool kShared = Variant >= 2;
     static constexpr bool kPairReturn = Variant == 4;
     static_assert(Variant < 3 || Config::kCooperative);
+    // Only the decode kernel counts the routes of more than 256 slots.
+    static_assert(Replicas == 0 || Variant >= 3);
 
     // The scheduler uses twice its intermediate width for the gated projection.
     static constexpr int kMaxBlocks = (kMaxRows * kTopK * kRanks + kBlockM - 1) / kBlockM + kExpertsPerRank;
@@ -83,7 +87,7 @@ struct Launch
     {
         if constexpr (Variant == 0)
         {
-            return &dg::sm100_fp8_fp4_mega_moe_impl<kMaxRows, kHidden, kIntermediate, kExperts,
+            return &dg::sm100_fp8_fp4_mega_moe_impl<kMaxRows, kHidden, kIntermediate, kSlots,
                 /*kNumSharedExperts=*/0, kTopK, kBlockM, kTile, kTile, kStoreM, /*SF_BLOCK_M=*/kScaleRows, kTile, kRing,
                 kSfRing, kStages, kHidden, /*kNumDispatchThreads=*/128, /*kNumNonEpilogueThreads=*/128,
                 /*kNumEpilogueThreads=*/256, kNumSms, kRanks,
@@ -94,7 +98,7 @@ struct Launch
         else if constexpr (Variant >= 3)
         {
             // This rank's 4096-wide half of the paired BF16 shared expert, one unit of the scheduler.
-            return &dg::sm100_fp8_fp4_decode_mega_moe_impl<kMaxRows, kHidden, kIntermediate, kExperts,
+            return &dg::sm100_fp8_fp4_decode_mega_moe_impl<kMaxRows, kHidden, kIntermediate, kSlots,
                 /*kNumSharedExperts=*/1, kTopK, kBlockM, kTile, kTile, kStoreM, /*SF_BLOCK_M=*/kScaleRows, kTile, kRing,
                 kSfRing, kStages, kHidden, /*kNumDispatchThreads=*/128, /*kNumNonEpilogueThreads=*/128,
                 /*kNumEpilogueThreads=*/256, kNumSms, kRanks,
@@ -105,7 +109,7 @@ struct Launch
         else
         {
             // Variant 2 also runs the 8192-wide BF16 shared expert, as two 4096-wide units of the scheduler.
-            return &dg::sm100_fp8_fp4_context_mega_moe_impl < kMaxRows, kHidden, kIntermediate, kExperts,
+            return &dg::sm100_fp8_fp4_context_mega_moe_impl < kMaxRows, kHidden, kIntermediate, kSlots,
                    /*kNumSharedExperts=*/Variant == 2 ? 2 : 0, kTopK, kBlockM, kTile, kTile, kStoreM,
                    /*SF_BLOCK_M=*/kScaleRows, kTile, kRing, kSfRing, kStages, kHidden, /*kNumDispatchThreads=*/128,
                    /*kNumNonEpilogueThreads=*/128,
@@ -119,7 +123,7 @@ struct Launch
     static Workspace workspace(void* ptr)
     {
         return Workspace(
-            ptr, kHidden, kIntermediate, kRanks, kExperts, kMaxRows, kTopK, kRing, kSfRing, /*with_sf=*/true);
+            ptr, kHidden, kIntermediate, kRanks, kSlots, kMaxRows, kTopK, kRing, kSfRing, /*with_sf=*/true);
     }
 
     template <size_t N>
@@ -346,24 +350,24 @@ struct Launch
 };
 } // namespace
 
-template <int Ranks, int MaxRows, int Variant>
-ExpertLayout ExpertGroup<Ranks, MaxRows, Variant>::layout()
+template <int Ranks, int MaxRows, int Variant, int Replicas>
+ExpertLayout ExpertGroup<Ranks, MaxRows, Variant, Replicas>::layout()
 {
-    return Launch<Ranks, MaxRows, Variant>::getLayout();
+    return Launch<Ranks, MaxRows, Variant, Replicas>::getLayout();
 }
 
-template <int Ranks, int MaxRows, int Variant>
-bool ExpertGroup<Ranks, MaxRows, Variant>::supported(void* scratch)
+template <int Ranks, int MaxRows, int Variant, int Replicas>
+bool ExpertGroup<Ranks, MaxRows, Variant, Replicas>::supported(void* scratch)
 {
-    return Launch<Ranks, MaxRows, Variant>::supports(scratch);
+    return Launch<Ranks, MaxRows, Variant, Replicas>::supports(scratch);
 }
 
-template <int Ranks, int MaxRows, int Variant>
-cudaError_t ExpertGroup<Ranks, MaxRows, Variant>::launch(Peers const& addresses, int rank, void const* fc1,
+template <int Ranks, int MaxRows, int Variant, int Replicas>
+cudaError_t ExpertGroup<Ranks, MaxRows, Variant, Replicas>::launch(Peers const& addresses, int rank, void const* fc1,
     void const* fc1Scales, void const* fc2, void const* fc2Scales, float const* gamma, int rows, float epsilon,
     unsigned timeoutSeconds, void* output, cudaStream_t stream)
 {
-    return Launch<Ranks, MaxRows, Variant>::run(
+    return Launch<Ranks, MaxRows, Variant, Replicas>::run(
         addresses, rank, fc1, fc1Scales, fc2, fc2Scales, gamma, rows, epsilon, timeoutSeconds, output, stream);
 }
 } // namespace kernels
