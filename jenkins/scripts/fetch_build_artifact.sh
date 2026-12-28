@@ -43,6 +43,7 @@ readonly FETCH_USAGE=64
 usage() {
     cat <<'EOF'
 Usage: fetch_build_artifact.sh [--properties | --exists] <artifact-path> [<dest-file>]
+       fetch_build_artifact.sh --dispatcher <package-path> <dest-file>
        fetch_build_artifact.sh --list <directory-path>
 
 Reads a build artifact from artifactory.nvidia.com, repository sw-tensorrt-llm-generic-local,
@@ -56,6 +57,8 @@ Arguments:
                    Required unless --exists is given; not allowed with --list.
   --properties     Write the artifact's properties (storage API JSON) instead of the file.
   --exists         Write no file; print "<url> <sha1>" for the artifact.
+  --dispatcher     Print the full package location as with --exists. Download its dispatcher
+                   archive, or the package itself if the build has no dispatcher archive.
   --list           Print the name of each file directly in the folder <directory-path>, a
                    legacy or layout path that may end in "/", one name per line.
 
@@ -388,6 +391,22 @@ read_artifact() {
     if (( rc != 0 )) || [[ "$MODE" == exists ]]; then
         return "$rc"
     fi
+    if [[ "$MODE" == dispatcher ]]; then
+        # Check the exact worker package even on a fat image cache hit. An older
+        # slurm_install.sh also needs its URL. The two BOLT variants share one source tree.
+        PACKAGE_LOCATION="$(file_url) $SHA1"
+        local package_path="$LAYOUT_PATH" package_sha1="$SHA1" name="${LAYOUT_PATH##*/}"
+        LAYOUT_PATH="${package_path%/*}/dispatcher-${name#bolted-}"
+        with_retries lookup_step
+        rc=$?
+        if (( rc == FETCH_ABSENT )); then
+            log "No dispatcher archive at $LAYOUT_PATH; downloading the full package."
+            LAYOUT_PATH="$package_path"
+            SHA1="$package_sha1"
+        elif (( rc != 0 )); then
+            return "$rc"
+        fi
+    fi
     # The lookup found the file, so a failed download is a transfer failure, unless a new lookup
     # shows that the file is gone.
     STALE_LOOKUP=false
@@ -443,7 +462,7 @@ while (( $# > 0 )); do
             usage
             exit 0
             ;;
-        --properties | --exists | --list)
+        --properties | --exists | --list | --dispatcher)
             if [[ "$MODE" != download && "$MODE" != "${1#--}" ]]; then
                 usage_error "--$MODE and $1 cannot be combined."
             fi
@@ -461,7 +480,7 @@ while (( $# > 0 )); do
 done
 
 case "$MODE:${#ARGS[@]}" in
-    download:2 | properties:2 | exists:1 | exists:2 | list:1) ;;
+    download:2 | dispatcher:2 | properties:2 | exists:1 | exists:2 | list:1) ;;
     list:2) usage_error "--list takes no <dest-file>." ;;
     *) usage_error "wrong number of arguments." ;;
 esac
@@ -478,7 +497,7 @@ fi
 # --exists and --list write no file, and --exists ignores <dest-file>.
 DEST=""
 PART=""
-if [[ "$MODE" == download || "$MODE" == properties ]]; then
+if [[ "$MODE" == download || "$MODE" == dispatcher || "$MODE" == properties ]]; then
     DEST="${ARGS[1]}"
     if [[ -z "$DEST" || "$DEST" == */ || -d "$DEST" ]]; then
         fail "$FETCH_USAGE" "<dest-file> must name a file: '$DEST'"
@@ -507,7 +526,7 @@ if [[ ! "$LOC_ROOT" =~ ^https?://[^/]+ || -z "$LOC_REPO" ]]; then
 fi
 
 command -v curl >/dev/null 2>&1 || fail "$FETCH_USAGE" "curl is required."
-if [[ "$MODE" == download ]]; then
+if [[ "$MODE" == download || "$MODE" == dispatcher ]]; then
     command -v sha1sum >/dev/null 2>&1 || fail "$FETCH_USAGE" "sha1sum is required."
 fi
 require_netrc
@@ -533,6 +552,8 @@ case $? in
     0)
         if [[ "$MODE" == exists ]]; then
             printf '%s %s\n' "$(file_url)" "$SHA1"
+        elif [[ "$MODE" == dispatcher ]]; then
+            printf '%s\n' "$PACKAGE_LOCATION"
         fi
         log "served-by=aws path=$LAYOUT_PATH"
         exit 0

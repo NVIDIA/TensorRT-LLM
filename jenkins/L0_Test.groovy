@@ -806,27 +806,123 @@ def isValidSlurmJobId(def slurmJobID) {
     return slurmJobID && slurmJobID.toString() ==~ /\d+/
 }
 
-// Named after what the fat sqsh bakes in: the commit, the base image, the package
-// (which also tells x86 from SBSA) and the builder script.
-// Every pipeline that tests the same commit therefore reuses one file.
-// Computed only here; the builder and prepare_container.sh receive it as FAT_SQSH_PATH.
-def computeFatSqshPath(String fatSqshDir, String llmTarArtifactPath, String fatBuildScriptLocalPath) {
-    def shortHash = { String text -> sh(returnStdout: true, script: "printf '%s' '${text}' | sha256sum | cut -c1-8").trim() }
+// The cache key uses the worker package and its builder script, not the dispatcher archive.
+def extractDispatcher(String archive, String llmTarArtifactPath, String fatSqshDir) {
+    def hashes = sh(label: "Extract dispatcher files", returnStdout: true, script: """
+        tar -zxf '${archive}'
+        rm -f '${archive}'
+        if [ -n '${fatSqshDir}' ]; then
+            sha256sum TensorRT-LLM/src/jenkins/scripts/fat_build_inline.sh
+            printf '%s' "${escapeShellDoubleQuoted(LLM_DOCKER_IMAGE)}" | sha256sum
+            printf '%s' "${escapeShellDoubleQuoted(llmTarArtifactPath)}" | sha256sum
+            if grep -q FAT_BUILD_SUBMIT_ONLY TensorRT-LLM/src/jenkins/scripts/prepare_container.sh; then
+                echo submit-only
+            fi
+        fi
+    """).readLines()
+    if (!fatSqshDir) {
+        return [:]
+    }
     // The commit the package was built from: L0_MergeRequest passes gitlabCommit with the artifactPath
     // it built, and artifactCommit overrides it when testing another commit's artifacts (as linuxPkgName).
     def commit = env.artifactCommit ?: env.gitlabCommit
     // Without a commit, fall back to the artifact path, which is unique per pipeline.
-    def commitTag = commit ? commit.take(8) : shortHash(llmTarArtifactPath)
-    def imageTag = LLM_DOCKER_IMAGE.contains("@sha256:") ? LLM_DOCKER_IMAGE.split("@sha256:")[1].take(8) : shortHash(LLM_DOCKER_IMAGE)
+    def commitTag = commit ? commit.take(8) : hashes[2].take(8)
+    def imageTag = LLM_DOCKER_IMAGE.contains("@sha256:") ? LLM_DOCKER_IMAGE.split("@sha256:")[1].take(8) : hashes[1].take(8)
     // Pre-merge tests the canonical package and post-merge tests bolted-<package>; both
     // are the commit's build for that arch, so the BOLT prefix is not part of the name.
     def packageTag = llmTarArtifactPath.tokenize('/')[-1]
         .replaceAll(/^bolted-/, '').replaceAll(/\.tar\.gz$/, '').replaceAll(/[^A-Za-z0-9._-]/, '_')
-    def scriptHash = sh(returnStdout: true, script: "sha256sum ${fatBuildScriptLocalPath} | cut -c1-8").trim()
+    def scriptHash = hashes[0].take(8)
     def name = "fat-commit-${commitTag}-image-${imageTag}-${packageTag}-script-${scriptHash}"
-    return [name: name, path: "${fatSqshDir}/${name}.sqsh"]
+    return [path: "${fatSqshDir}/${name}.sqsh", canSubmitEarly: hashes.contains("submit-only")]
 }
 
+def slurmContainerImage(cluster) {
+    return cluster.containerRuntime.toString() == "ENROOT"
+        ? LLM_DOCKER_IMAGE.replace("${ARTIFACTORY_DOCKER_HOST}/", "${ARTIFACTORY_DOCKER_HOST}#")
+        : LLM_DOCKER_IMAGE
+}
+
+// Both dispatchers need the same builder files. Only sbatch starts the builder
+// before rendering its test list. The agent renders the list on its compute node.
+def prepareDispatcher(pipeline, remote, cluster, String config, String jobWorkspace, String jobUID, Map sbatch = null) {
+    return withBuildArtifactReader(pipeline, sbatch?.tmpDir) { reader ->
+        def tarName = BUILD_CONFIGS[config][TARNAME]
+        def llmTarArtifactPath = boltedTarArtifactPath(pipeline, config, tarName, reader)
+        def archive = "dispatcher-${tarName}"
+        def url = LocalTimeout.run(pipeline, 30, "package download") {
+            fetchBuildArtifact(pipeline, llmTarArtifactPath, archive, "dispatcher", reader)
+        }
+        def needsSqsh = cluster.fatBuilderArgs != null || cluster.containerRuntime.toString() == "ENROOT"
+        def result = extractDispatcher(archive, llmTarArtifactPath,
+            needsSqsh ? "${cluster.scratchPath}/users/svc_tensorrt/fat_sqsh" : "")
+        result.artifactPath = llmTarArtifactPath
+        result.url = url  // Older slurm_install.sh scripts download this URL.
+        result.container = slurmContainerImage(cluster)
+        def scriptFetchHelperPathNode = "${jobWorkspace}/${jobUID}-fetch_build_artifact.sh"
+        // Use the helper from this run even when the scripts come from a reused build.
+        def files = [[local: reader.helper, remote: scriptFetchHelperPathNode, mode: "755"]]
+        if (cluster.fatBuilderArgs != null) {
+            result.preparePath = "${jobWorkspace}/${jobUID}-prepare_container.sh"
+            result.fatNetrc = "${jobWorkspace}/fat-artifactory-netrc"
+            files += fatBuilderFiles(cluster, jobWorkspace, jobUID, result, tarName, scriptFetchHelperPathNode)
+            result.keep = files.collect { it.remote } + [result.fatNetrc]
+            // A builder submitted before frontend failover already has its own copy.
+            if (!(sbatch?.earlySubmit?.result in ["submitted", "own"])) {
+                files += [[local: reader.netrc, remote: result.fatNetrc, mode: "600"]]
+            }
+            uploadToSlurmWorkspace(pipeline, remote, jobWorkspace, files, reader.tmpDir)
+            result.pendingFiles = []
+            if (sbatch != null && result.canSubmitEarly) {
+                sbatch.earlySubmit.result = submitFatBuilderEarly(pipeline, remote, result.preparePath)
+            }
+        } else {
+            result.keep = [scriptFetchHelperPathNode]
+            result.pendingFiles = files
+        }
+        return result
+    }
+}
+
+def fatBuilderFiles(cluster, String jobWorkspace, String jobUID, Map dispatcher, String tarName, String scriptFetchHelperPathNode) {
+    def scripts = "TensorRT-LLM/src/jenkins/scripts"
+    def scriptFatBuildPathNode = "${jobWorkspace}/${jobUID}-fat_build_inline.sh"
+    def scriptFatBuildBodyPathNode = "${jobWorkspace}/${jobUID}-fat_build_sbatch_body.sh"
+    def scriptFatBuildSbatchPathNode = "${jobWorkspace}/${jobUID}-fat_build_sbatch.sh"
+    def scriptPrepareBodyPathNode = "${jobWorkspace}/${jobUID}-prepare_container_body.sh"
+    def fatBuildLogPath = SlurmConfig.getOutputFilePath("${cluster.homeDir}/slurm-logs", "${jobUID}-fat_build")
+    def builder = generateFatBuildSbatchScript(
+        fatBuildLogPath: fatBuildLogPath,
+        fatBuilderArgs: cluster.fatBuilderArgs,
+        containerDir: "${cluster.scratchPath}/users/svc_tensorrt/containers",
+        container: dispatcher.container,
+        fatSqshPath: dispatcher.path,
+        llmTarArtifactPath: dispatcher.artifactPath,
+        fatBuildScriptPathNode: scriptFatBuildPathNode,
+        tarName: tarName,
+        fetchHelperPathNode: scriptFetchHelperPathNode,
+        artifactoryNetrcPathNode: dispatcher.fatNetrc,
+        fatBuildBodyPathNode: scriptFatBuildBodyPathNode,
+        pipIndexUrl: env.PIP_INDEX_URL
+    )
+    def prepare = generateFatPrepareScript(
+        fatSqshPath: dispatcher.path,
+        fatBuildSbatchPathNode: scriptFatBuildSbatchPathNode,
+        fatBuildLogPath: fatBuildLogPath,
+        artifactoryNetrcPathNode: dispatcher.fatNetrc,
+        prepareBodyPathNode: scriptPrepareBodyPathNode
+    )
+    return [
+        [local: "${scripts}/fat_build_inline.sh", remote: scriptFatBuildPathNode, mode: "755"],
+        [local: "${scripts}/fat_build_sbatch_body.sh", remote: scriptFatBuildBodyPathNode, mode: "755"],
+        [local: "${scripts}/prepare_container.sh", remote: scriptPrepareBodyPathNode, mode: "755"],
+        [text: builder, remote: scriptFatBuildSbatchPathNode, mode: "755"],
+        [text: prepare, remote: dispatcher.preparePath, mode: "755"],
+    ]
+}
+
+@NonCPS
 def escapeShellDoubleQuoted(def value) {
     return (value?.toString() ?: '')
         .replace('\\', '\\\\')    // Backslash
@@ -836,6 +932,7 @@ def escapeShellDoubleQuoted(def value) {
 }
 
 // Shared by the SLURM agent and sbatch flows.
+@NonCPS
 def generateFatBuildSbatchScript(Map args) {
     def pipIndexUrl = escapeShellDoubleQuoted(args.pipIndexUrl)
     def pipIndexExport = pipIndexUrl ? "export PIP_INDEX_URL=\"${pipIndexUrl}\"\n" : ""
@@ -856,6 +953,7 @@ ${pipIndexExport}bash "${args.fatBuildBodyPathNode}"
 """.stripIndent()
 }
 
+@NonCPS
 def generateFatPrepareScript(Map args) {
     return """\
 #!/bin/bash
@@ -867,40 +965,64 @@ bash "${args.prepareBodyPathNode}"
 """.stripIndent()
 }
 
-// Delivers the netrc with which the fat sqsh builder reads the packaged build. It is separate from
-// the GPU job's netrc, which slurm_install.sh deletes after its own download while a builder that
-// is still queued has yet to read the package. The builder deletes it once its download is done,
-// and prepare_container.sh deletes it when this stage submits no builder.
-def deliverFatBuilderNetrc(pipeline, def remote, String netrcPathNode) {
-    def netrcPathLocal = "${pipeline.pwd(tmp: true)}/artifactory-netrc-${UUID.randomUUID().toString()}"
-    try {
-        trtllm_utils.writeArtifactoryNetrc(netrcPathLocal)
-        // scp -p keeps the netrc's 600 mode on the node.
-        Utils.copyFileToRemoteHost(pipeline, remote, netrcPathLocal, netrcPathNode)
-    } finally {
-        sh(label: "Remove Artifactory netrc", script: "rm -f '${netrcPathLocal}'")
+// Each entry has a remote path, a mode and a local path or generated script text.
+// Keep secrets in files, not in the step arguments. Retry the entire transfer in one step.
+def uploadToSlurmWorkspace(pipeline, def remote, String workspace, List files, String tmpDir) {
+    def stageDir = "${tmpDir}/slurm-upload-${UUID.randomUUID().toString()}"
+    def scripts = slurmUploadScripts(stageDir, workspace, files)
+    def transfer = Utils.sshUserCmd(remote, "\"${scripts.unpack}\"")
+    LocalTimeout.convert("upload the SLURM workspace files") {
+        Utils.exec(pipeline, label: "Upload Slurm workspace files", numRetries: 3,
+            script: "${scripts.stage}\n${transfer} < '${stageDir}.tar'")
     }
 }
 
-// Copies files into a Slurm job workspace on the frontend in one ssh round trip. Each entry is
-//   [local: <path on this node>, remote: <path inside the workspace>, mode: "755" | "644" | "600",
-//    atomic: <true to replace the file through a .tmp copy and a rename>,
-//    label: <title under which the file is printed to the log>].
-// The files are staged with their final modes under umask 077 and unpacked with tar -p, so a
-// secret never exists on the frontend with a wider mode. The remote command has only words,
-// single quotes and &&, which every login shell parses the same way.
-def uploadToSlurmWorkspace(pipeline, def remote, String workspace, List files) {
-    def stageDir = "${pipeline.pwd(tmp: true)}/slurm-upload-${UUID.randomUUID().toString()}"
-    def scripts = slurmUploadScripts(stageDir, workspace, files)
-    try {
-        pipeline.sh(label: "Stage files for the Slurm job workspace", script: scripts.stage)
-        LocalTimeout.convert("upload the SLURM workspace files") { Utils.exec(
-            pipeline,
-            script: "cat '${stageDir}.tar' | " + Utils.sshUserCmd(remote, "\"${scripts.unpack}\""),
-            numRetries: 3
-        ) }
-    } finally {
-        pipeline.sh(label: "Remove staged files", script: "rm -rf '${stageDir}' '${stageDir}.tar'")
+// PerfSanity can print its input script. Keep all job credentials out of that
+// script and out of Groovy. The caller removes the local files after the upload.
+def writeSlurmCredentials(pipeline, String enrootFile, String jobEnvFile = null) {
+    def bindings = []
+    if (jobEnvFile) {
+        bindings += [
+            string(credentialsId: 'TRTLLM_HF_TOKEN', variable: 'HF_TOKEN'),
+            string(credentialsId: 'github_read_public_only_token', variable: 'GITHUB_CLONE_TOKEN'),
+        ]
+        if (ENABLE_UPLOAD_TEST_RESULTS) {
+            bindings << string(credentialsId: 'svc_tensorrt-swift-stack-key', variable: 'S3_SECRET_KEY')
+        }
+    }
+    if (enrootFile) {
+        bindings << usernamePassword(
+            credentialsId: ARTIFACTORY_CREDENTIALS_ID,
+            usernameVariable: 'ARTIFACTORY_USER',
+            passwordVariable: 'ARTIFACTORY_PASSWORD'
+        )
+    }
+    withCredentials(bindings) {
+        withEnv([
+            "ENROOT_CREDS_PATH=${enrootFile ?: ''}",
+            "ARTIFACTORY_DOCKER_HOST=${ARTIFACTORY_DOCKER_HOST}",
+            "SLURM_JOB_ENV=${jobEnvFile ?: ''}",
+            "UPLOAD_TEST_RESULTS=${ENABLE_UPLOAD_TEST_RESULTS}",
+        ]) {
+            pipeline.sh(label: "Write Slurm credentials", script: '''
+                set +x
+                set -eu
+                umask 077
+                if [ -n "$ENROOT_CREDS_PATH" ]; then
+                    printf 'machine %s login %s password %s\\n' "$ARTIFACTORY_DOCKER_HOST" "$ARTIFACTORY_USER" "$ARTIFACTORY_PASSWORD" > "$ENROOT_CREDS_PATH"
+                fi
+                if [ -n "$SLURM_JOB_ENV" ]; then
+                    # NUL separates values without shell expansion on the worker.
+                    printf '%s\\0' "HF_TOKEN=$HF_TOKEN" "GITHUB_CLONE_TOKEN=$GITHUB_CLONE_TOKEN" \\
+                        "OPEN_SEARCH_DB_BASE_URL=$OPEN_SEARCH_DB_BASE_URL" \\
+                        "OPEN_SEARCH_DB_CREDENTIALS_USR=$OPEN_SEARCH_DB_CREDENTIALS_USR" \\
+                        "OPEN_SEARCH_DB_CREDENTIALS_PSW=$OPEN_SEARCH_DB_CREDENTIALS_PSW" > "$SLURM_JOB_ENV"
+                    if [ "$UPLOAD_TEST_RESULTS" = true ]; then
+                        printf '%s\\0' "S3_SECRET_KEY=$S3_SECRET_KEY" >> "$SLURM_JOB_ENV"
+                    fi
+                fi
+            ''')
+        }
     }
 }
 
@@ -908,22 +1030,28 @@ def uploadToSlurmWorkspace(pipeline, def remote, String workspace, List files) {
 @NonCPS
 def slurmUploadScripts(String stageDir, String workspace, List files) {
     def safePath = ~/[A-Za-z0-9._\/+-]+/
-    if (!workspace.startsWith("/") || !(workspace ==~ safePath)) {
+    if (!stageDir.startsWith("/") || stageDir.contains("'")) {
+        throw new Exception("Unsafe local staging directory: ${stageDir}")
+    }
+    if (!workspace.startsWith("/") || !(workspace ==~ safePath) || workspace.tokenize("/").any { it in [".", ".."] }) {
         throw new Exception("Unsafe Slurm job workspace: ${workspace}")
     }
-    def lines = ["set -eu", "umask 077", "mkdir -p '${stageDir}'"]
+    def lines = [
+        "set -eu",
+        "umask 077",
+        "cleanup() { rm -rf '${stageDir}' '${stageDir}.tar'; }",
+        "trap cleanup EXIT",
+        "trap 'exit 1' HUP INT TERM",
+        "mkdir -p '${stageDir}'",
+    ]
     def members = [] as LinkedHashSet
     def renames = []
     files.each { file ->
         String local = file.local
         String remotePath = file.remote
         String mode = file.mode
-        String label = file.label
         if (!(mode in ["755", "644", "600"])) {
             throw new Exception("Unsupported mode ${mode} for ${remotePath}")
-        }
-        if (!local || local.contains("'")) {
-            throw new Exception("Unsafe local path for ${remotePath}: ${local}")
         }
         if (!remotePath?.startsWith("${workspace}/")) {
             throw new Exception("${remotePath} is outside ${workspace}")
@@ -933,35 +1061,37 @@ def slurmUploadScripts(String stageDir, String workspace, List files) {
             throw new Exception("Unsafe path in the Slurm job workspace: ${remotePath}")
         }
         String staged = file.atomic ? "${relative}.tmp" : relative
-        lines << "install -D -m ${mode} '${local}' '${stageDir}/${staged}'"
-        if (label) {
-            if (mode == "600" || label.contains("'")) {
-                throw new Exception("Refusing to print ${remotePath} under label ${label}")
+        if (file.text != null) {
+            String text = file.text
+            if (mode != "755" || relative.contains("/") || text.readLines().contains("SLURM_SCRIPT_EOF")) {
+                throw new Exception("Invalid generated script for ${remotePath}")
             }
-            lines << "echo '${label}:'"
-            lines << "cat '${local}'"
+            // A quoted here-document keeps worker-side variables literal.
+            lines << "cat > '${stageDir}/${staged}' <<'SLURM_SCRIPT_EOF'\n${text}\nSLURM_SCRIPT_EOF"
+            lines << "chmod 755 '${stageDir}/${staged}'"
+        } else {
+            if (!local || local.contains("'")) {
+                throw new Exception("Unsafe local path for ${remotePath}: ${local}")
+            }
+            lines << "install -D -m ${mode} '${local}' '${stageDir}/${staged}'"
         }
         members << staged.tokenize("/")[0]
         if (file.atomic) {
             renames << "mv -f '${workspace}/${relative}.tmp' '${workspace}/${relative}'"
         }
     }
-    lines << "tar -C '${stageDir}' -cf '${stageDir}.tar' ${members.collect { "'${it}'" }.join(' ')}"
+    lines << "tar -C '${stageDir}' -cf '${stageDir}.tar' -- ${members.collect { "'${it}'" }.join(' ')}"
     lines << "tar -tvf '${stageDir}.tar'"
+    // Preserve modes on extraction. The login shell can be csh, not bash.
     def unpack = (["mkdir -p '${workspace}'", "tar -xpmf - -C '${workspace}'"] + renames).join(" && ")
     return [stage: lines.join("\n"), unpack: unpack]
 }
 
 // Starts the fat sqsh builder as soon as its files are on the frontend, so that the build overlaps
 // the rest of Initialize Test and Prepare Container only waits for it. Returns the result that
-// prepare_container.sh prints in submit-only mode (FAT_EARLY_SUBMIT_RESULT), or null when it did
-// not run: the package's prepare_container.sh has no submit-only mode, or the step failed. Either
-// way Prepare Container then submits the builder itself when it finds none.
-def submitFatBuilderEarly(pipeline, def remote, String preparePathNode, String prepareBodyLocalPath) {
-    if (!pipeline.readFile(prepareBodyLocalPath).contains("FAT_BUILD_SUBMIT_ONLY")) {
-        echo "[Fat sqsh early submit] Skipped: this package's prepare_container.sh has no submit-only mode."
-        return null
-    }
+// prepare_container.sh prints in submit-only mode, or null on failure.
+// Prepare Container submits the builder itself when it finds none.
+def submitFatBuilderEarly(pipeline, def remote, String preparePathNode) {
     try {
         def output = Utils.exec(
             pipeline,
@@ -987,6 +1117,21 @@ def submitFatBuilderEarly(pipeline, def remote, String preparePathNode, String p
 def fatEarlySubmitResult(String output) {
     def match = (output ?: "") =~ /FAT_EARLY_SUBMIT_RESULT=(\w+)/
     return match.find() ? match.group(1) : null
+}
+
+// Run on each attempt. The builder may have finished or failed since early submission.
+def waitForFatBuilder(pipeline, remote, String preparePath) {
+    if (!preparePath) {
+        echo "No fat sqsh builder configured; skipping Prepare Container."
+        return
+    }
+    try {
+        Utils.exec(pipeline, timeout: false, script: Utils.sshUserCmd(remote, preparePath), numRetries: 3)
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception e) {
+        echo "[Prepare Container] Non-fatal failure: ${e.message}. GPU job will fall back to base sqsh + full install."
+    }
 }
 
 @NonCPS
@@ -1093,7 +1238,7 @@ def cleanUpSlurmResources(def pipeline, SlurmCluster cluster, String clusterName
 
         // The scheduled pruner owns shared images and retained workspaces.
         // Remove this job's spool and credential-bearing files immediately.
-        def cleanupCommands = "rm -rf ${s3SpoolRoot} ${jobWorkspace}/s3_secret_key " +
+        def cleanupCommands = "rm -rf ${s3SpoolRoot} ${jobWorkspace}/job-env ${jobWorkspace}/job-env.tmp " +
             "${jobWorkspace}/enroot-config ${jobWorkspace}/mx-enroot-config " +
             "${jobWorkspace}/${jobUID}-slurm_launch.sh ${jobWorkspace}/artifactory-netrc " +
             "${jobWorkspace}/fat-artifactory-netrc || true"
@@ -1262,7 +1407,7 @@ def reconcileSlurmResource(pipeline, def entry, def podSpecOverride = null) {
         echo "[SLURM-FINALIZER] ${entry.id}: reconciling orphaned SLURM resources off-pod " +
              "(job=${entry.slurmJobId ?: entry.jobUID}, node=${entry.nodeName ?: 'n/a'})."
         def stageName = entry.id.toString().replaceFirst(/\/slurm\/[^\/]+$/, "")
-        launchKubernetesStagePod(pipeline, podSpec, containerName, stageName, [reportFailure: false], {
+        launchKubernetesStagePod(pipeline, podSpec, containerName, stageName, [reportFailure: false, placementContext: [slurmDispatcher: true]], {
             if (entry.usedSbatch) {
                 cleanUpSlurmResources(pipeline, cluster, entry.clusterName, entry.jobUID)
             } else {
@@ -1366,122 +1511,34 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
     Throwable primaryError = null
 
     try {
+        // The builder can receive its credentials before the GPU job has an ID.
+        registerSlurmResource(stageName, [clusterName: partition.clusterName, nodeName: nodeName, usedSbatch: false])
         // Run ssh command to start node in desired cluster via SLURM.
         // Prepare Container runs first (inside the same SSH session) so that the fat sqsh
         // is on disk before the GPU agent job starts and slurm_install.sh checks for it.
         CloudManager.withSlurmFrontendFailover(pipeline, partition.clusterName, cluster) { remote ->
 
-            def tarName = BUILD_CONFIGS[config][TARNAME]
-            // The fat sqsh replaces the download in runLLMTestlistOnPlatformImpl, so it
-            // must bake the same build that function would have fetched.
-            def llmTarArtifactPath = cluster.fatBuilderArgs != null ? boltedTarArtifactPath(pipeline, config, tarName) : null
-            def llmPath = sh(script: "realpath .", returnStdout: true).trim()
-            def llmSrcLocal = "${llmPath}/TensorRT-LLM/src"
             def agentJobWorkspace = "/home/svc_tensorrt/bloom/scripts/${nodeName}"
-            def scriptFatBuildLocalPath = "${llmSrcLocal}/jenkins/scripts/fat_build_inline.sh"
-            def scriptFatBuildPathNode = "${agentJobWorkspace}/${nodeName}-fat_build_inline.sh"
-            def scriptFatBuildSbatchPathLocal = Utils.createTempLocation(pipeline, "./fat_build_sbatch.sh")
-            def scriptFatBuildSbatchPathNode = "${agentJobWorkspace}/${nodeName}-fat_build_sbatch.sh"
-            def scriptPreparePathLocal = Utils.createTempLocation(pipeline, "./prepare_container.sh")
-            def scriptPreparePathNode = "${agentJobWorkspace}/${nodeName}-prepare_container.sh"
-            def scriptFatBuildBodyLocalPath = "${llmSrcLocal}/jenkins/scripts/fat_build_sbatch_body.sh"
-            def scriptFatBuildBodyPathNode = "${agentJobWorkspace}/${nodeName}-fat_build_sbatch_body.sh"
-            def scriptPrepareBodyLocalPath = "${llmSrcLocal}/jenkins/scripts/prepare_container.sh"
-            def scriptPrepareBodyPathNode = "${agentJobWorkspace}/${nodeName}-prepare_container_body.sh"
-            def scriptFetchHelperPathNode = "${agentJobWorkspace}/${nodeName}-fetch_build_artifact.sh"
-            def fatArtifactoryNetrcPathNode = "${agentJobWorkspace}/fat-artifactory-netrc"
-            // Named once the package is unpacked, since the name hashes its builder script.
-            def fatSqshPath = null
+            def dispatcher = null
 
             stage("Initialize Test") {
                 println("Selected Cluster: ${cluster.name}")
-                LocalTimeout.convert("create the agent job workspace") { Utils.exec(pipeline, script: Utils.sshUserCmd(remote, "\"mkdir -p ${agentJobWorkspace}\""), numRetries: 3) }
-
                 if (cluster.fatBuilderArgs != null) {
-                    LocalTimeout.run(pipeline, 30, "package download") {
-                        fetchBuildArtifact(pipeline, llmTarArtifactPath, "${llmPath}/${tarName}")
-                    }
-                    sh "cd ${llmPath} && tar -zxf ${tarName}"
-                    fatSqshPath = computeFatSqshPath("${cluster.scratchPath}/users/svc_tensorrt/fat_sqsh", llmTarArtifactPath, scriptFatBuildLocalPath).path
-
-                    Utils.exec(pipeline, script: "echo 'Script to build fat sqsh inline:' && cat ${scriptFatBuildLocalPath}")
-                    Utils.copyFileToRemoteHost(pipeline, remote, scriptFatBuildLocalPath, scriptFatBuildPathNode, true)
-
-                    // Must match the agent's enroot form, or the two import separate
-                    // copies of the same base sqsh.
-                    def container = LLM_DOCKER_IMAGE
-                    if (cluster.containerRuntime.toString() == "ENROOT") {
-                        container = LLM_DOCKER_IMAGE
-                            .replace("${ARTIFACTORY_DOCKER_HOST}/", "${ARTIFACTORY_DOCKER_HOST}#")
-                    }
-                    def containerDir = "${cluster.scratchPath}/users/svc_tensorrt/containers"
-                    def fatBuildLogPath = SlurmConfig.getOutputFilePath("${cluster.homeDir}/slurm-logs", "${nodeName}-fat_build")
-
-                    Utils.copyFileToRemoteHost(pipeline, remote, scriptFatBuildBodyLocalPath, scriptFatBuildBodyPathNode, true)
-                    Utils.copyFileToRemoteHost(pipeline, remote, scriptPrepareBodyLocalPath, scriptPrepareBodyPathNode, true)
-                    Utils.copyFileToRemoteHost(pipeline, remote, readHelperPath(pipeline), scriptFetchHelperPathNode, true)
-                    deliverFatBuilderNetrc(pipeline, remote, fatArtifactoryNetrcPathNode)
-
-                    def scriptFatBuildSbatchContent = generateFatBuildSbatchScript(
-                        fatBuildLogPath: fatBuildLogPath,
-                        fatBuilderArgs: cluster.fatBuilderArgs,
-                        containerDir: containerDir,
-                        container: container,
-                        fatSqshPath: fatSqshPath,
-                        llmTarArtifactPath: llmTarArtifactPath,
-                        fatBuildScriptPathNode: scriptFatBuildPathNode,
-                        tarName: tarName,
-                        fetchHelperPathNode: scriptFetchHelperPathNode,
-                        artifactoryNetrcPathNode: fatArtifactoryNetrcPathNode,
-                        fatBuildBodyPathNode: scriptFatBuildBodyPathNode,
-                        pipIndexUrl: env.PIP_INDEX_URL
-                    )
-                    pipeline.writeFile(file: scriptFatBuildSbatchPathLocal, text: scriptFatBuildSbatchContent)
-                    Utils.exec(pipeline, script: "echo 'Fat builder sbatch script:' && cat ${scriptFatBuildSbatchPathLocal}")
-                    Utils.copyFileToRemoteHost(pipeline, remote, scriptFatBuildSbatchPathLocal, scriptFatBuildSbatchPathNode, true)
-
-                    def scriptPrepareContent = generateFatPrepareScript(
-                        fatSqshPath: fatSqshPath,
-                        fatBuildSbatchPathNode: scriptFatBuildSbatchPathNode,
-                        fatBuildLogPath: fatBuildLogPath,
-                        artifactoryNetrcPathNode: fatArtifactoryNetrcPathNode,
-                        prepareBodyPathNode: scriptPrepareBodyPathNode
-                    )
-                    pipeline.writeFile(file: scriptPreparePathLocal, text: scriptPrepareContent)
-                    Utils.exec(pipeline, script: "echo 'Prepare Container script:' && cat ${scriptPreparePathLocal}")
-                    Utils.copyFileToRemoteHost(pipeline, remote, scriptPreparePathLocal, scriptPreparePathNode, true)
+                    dispatcher = prepareDispatcher(pipeline, remote, cluster, config, agentJobWorkspace, nodeName)
                 } else {
+                    LocalTimeout.convert("create the agent job workspace") {
+                        Utils.exec(pipeline, script: Utils.sshUserCmd(remote, "\"mkdir -p ${agentJobWorkspace}\""), numRetries: 3)
+                    }
                     echo "No fat sqsh builder configured for cluster ${cluster.name}; skipping fat sqsh script preparation."
                 }
             }
 
-            // Runs on every attempt: prepare_container.sh exits immediately if the fat
-            // sqsh already exists, and a retry whose attempt 1 died before the build
-            // still needs one.
             stage("[${stageName}] Prepare Container") {
-                if (cluster.fatBuilderArgs != null) {
-                    try {
-                        Utils.exec(
-                            pipeline,
-                            timeout: false,
-                            script: Utils.sshUserCmd(remote, scriptPreparePathNode),
-                            numRetries: 3
-                        )
-                    } catch (InterruptedException e) {
-                        throw e
-                    } catch (Exception e) {
-                        echo "[Prepare Container] Non-fatal failure: ${e.message}. GPU agent job will fall back to base sqsh + full install."
-                    }
-                } else {
-                    echo "No fat sqsh builder configured; skipping Prepare Container."
-                }
+                waitForFatBuilder(pipeline, remote, dispatcher?.preparePath)
             }
 
             stage('Request Node Via Slurm') {
                 def jenkinsSetupPath = Utils.copyLibraryResource(pipeline, entrypoint)
-
-                Utils.exec(pipeline, script: "cat ${jenkinsSetupPath}")
-
                 Utils.copyFileToRemoteHost(pipeline, remote, jenkinsSetupPath, "/home/svc_tensorrt/bloom/scripts/${nodeName}-${entrypoint}", true)
 
                 Utils.exec(pipeline, script: "echo Sleeping before Slurm job submission; sleep \$((RANDOM % 29 + 1))")
@@ -1493,44 +1550,25 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
                 def enrootConfigDir = null
                 if (cluster.containerRuntime.toString() == "ENROOT") {
                     enrootConfigDir = "${cluster.scratchPath}/users/svc_tensorrt/enroot-config-${nodeName}"
-                    withCredentials([usernamePassword(
-                        credentialsId: ARTIFACTORY_CREDENTIALS_ID,
-                        usernameVariable: 'ARTIFACTORY_USER',
-                        passwordVariable: 'ARTIFACTORY_PASSWORD'
-                    )]) {
-                        def credsLocal = Utils.createTempLocation(pipeline, "./enroot_credentials_slurm-${nodeName}")
-                        withEnv([
-                            "ENROOT_CREDS_PATH=${credsLocal}",
-                            "ARTIFACTORY_DOCKER_HOST=${ARTIFACTORY_DOCKER_HOST}",
-                        ]) {
-                            Utils.exec(pipeline, script: '''
-                                set +x
-                                umask 077
-                                cat > "$ENROOT_CREDS_PATH" <<EOF
-                                machine ${ARTIFACTORY_DOCKER_HOST} login ${ARTIFACTORY_USER} password ${ARTIFACTORY_PASSWORD}
-                                EOF
-                            '''.replaceAll("\\n\\s*", "\n"))
-                        }
-                        LocalTimeout.convert("create the enroot config directory") { Utils.exec(pipeline, script: Utils.sshUserCmd(remote, Utils.bashWrappedRemoteCmd("mkdir -p '${enrootConfigDir}'"))) }
-                        Utils.copyFileToRemoteHost(
-                            pipeline,
-                            remote,
-                            credsLocal,
-                            "${enrootConfigDir}/.credentials"
-                        )
+                    def tmpDir = pipeline.pwd(tmp: true)
+                    def credsLocal = "${tmpDir}/enroot_credentials_slurm-${nodeName}"
+                    try {
+                        writeSlurmCredentials(pipeline, credsLocal)
+                        uploadToSlurmWorkspace(pipeline, remote, enrootConfigDir, [
+                            [local: credsLocal, remote: "${enrootConfigDir}/.credentials", mode: "600"],
+                        ], tmpDir)
+                    } finally {
+                        sh(label: "Remove Enroot credentials", script: "rm -f '${credsLocal}'")
                     }
                 }
 
                 def mounts = getMountListForSlurmTest(cluster, false).join(",")
 
-                def containerImageForAgent = LLM_DOCKER_IMAGE
-                if (cluster.containerRuntime.toString() == "ENROOT") {
-                    containerImageForAgent = LLM_DOCKER_IMAGE
-                        .replace("${ARTIFACTORY_DOCKER_HOST}/", "${ARTIFACTORY_DOCKER_HOST}#")
-                }
+                def containerImageForAgent = slurmContainerImage(cluster)
                 // Run the agent inside the pre-built fat sqsh (TRT-LLM + pip deps baked in).
                 // ENROOT only: a .sqsh path is not a valid image for a Docker runtime.
                 if (cluster.fatBuilderArgs != null && cluster.containerRuntime.toString() == "ENROOT") {
+                    def fatSqshPath = dispatcher.path
                     echo "Fat sqsh check: ${fatSqshPath}"
                     // Simple SSH check: just test the pre-computed literal path.
                     def fatCheckResult = LocalTimeout.convert("check the fat sqsh") { Utils.exec(
@@ -1716,56 +1754,57 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
 
                 if (CloudManager.isNodeOnline(nodeName)) {
                     node(nodeName) {
-                        sh """
-                            env | sort
-                            pwd && ls -alh
+                        sh(label: "Check Slurm agent environment", script: """
+                            pwd
+                            ls -alh
                             ls -alh ${env.WORKSPACE}
                             ls -alh ${env.WORKSPACE_TMP}
-                        """
-
-                        sh "nproc && free -g && hostname"
+                            nproc
+                            free -g
+                            hostname
+                            nvidia-smi
+                            nvidia-smi -q
+                            nvidia-smi topo -m
+                            echo "CUDA_VISIBLE_DEVICES: \$CUDA_VISIBLE_DEVICES"
+                            echo "NVIDIA_VISIBLE_DEVICES: \$NVIDIA_VISIBLE_DEVICES"
+                            echo "NV_GPU: \$NV_GPU"
+                        """)
                         if (placementContext != null) {
                             placementContext.lastSlurmNodeList = sh(script: "hostname -f || hostname", returnStdout: true).trim()
                             echo "[INFRA-RETRY] ${stageName}: SLURM agent is running on ${placementContext.lastSlurmNodeList}"
                         }
                         echoNodeAndGpuInfo(pipeline, stageName)
-                        sh "nvidia-smi && nvidia-smi -q && nvidia-smi topo -m"
-                        // Use single quotes to avoid Jenkins variable expansion
-                        sh 'echo "CUDA_VISIBLE_DEVICES: $CUDA_VISIBLE_DEVICES"'
-                        sh 'echo "NVIDIA_VISIBLE_DEVICES: $NVIDIA_VISIBLE_DEVICES"'
-                        sh 'echo "NV_GPU: $NV_GPU"'
 
                         // Dynamically set GPU arguments based on environment variables
                         // https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/docker-specialized.html
                         // It's intentional to check NV_GPU first.
                         dockerArgs = sh(script: """
                             if [ -n "\$NV_GPU" ]; then
-                                echo "--gpus '\\"device=\$NV_GPU\\"'"
+                                printf '%s' "--gpus '\\"device=\$NV_GPU\\"'"
                             elif [ -n "\$NVIDIA_VISIBLE_DEVICES" ] &&
                                 [ "\$NVIDIA_VISIBLE_DEVICES" != "all" ] &&
                                 [ "\$NVIDIA_VISIBLE_DEVICES" != "none" ] &&
                                 [ "\$NVIDIA_VISIBLE_DEVICES" != "void" ]; then
-                                echo "--gpus '\\"device=\$NVIDIA_VISIBLE_DEVICES\\"'"
+                                printf '%s' "--gpus '\\"device=\$NVIDIA_VISIBLE_DEVICES\\"'"
                             elif [ -n "\$CUDA_VISIBLE_DEVICES" ]; then
-                                echo "--gpus '\\"device=\$CUDA_VISIBLE_DEVICES\\"'"
+                                printf '%s' "--gpus '\\"device=\$CUDA_VISIBLE_DEVICES\\"'"
                             else
-                                echo "--gpus ${gpuCount}"
+                                printf '%s' "--gpus ${gpuCount}"
+                            fi
+                            if ${cluster.host.contains("dlcluster")}; then
+                                printf ' -e NVIDIA_IMEX_CHANNELS=%s' "\${NVIDIA_IMEX_CHANNELS:-0}"
+                                if [ -e /dev/gdrdrv ]; then
+                                    printf ' --device=/dev/gdrdrv:/dev/gdrdrv'
+                                fi
+                            fi
+                            if [ -e /home/scratch.trt_llm_data_ci ]; then
+                                printf ' -v /home/scratch.trt_llm_data_ci:/scratch.trt_llm_data:ro'
+                            elif [ -e /home/scratch.trt_llm_data ]; then
+                                printf ' -v /home/scratch.trt_llm_data:/scratch.trt_llm_data:ro'
+                            else
+                                echo 'No TRT-LLM data scratch mount on this cluster.' >&2
                             fi
                         """, returnStdout: true).trim()
-
-                        if (cluster.host.contains("dlcluster")) {
-                            dockerArgs += " " + sh(script: 'echo " -e NVIDIA_IMEX_CHANNELS=${NVIDIA_IMEX_CHANNELS:-0}"', returnStdout: true).trim()
-                            if (fileExists('/dev/gdrdrv')) {
-                                dockerArgs += " --device=/dev/gdrdrv:/dev/gdrdrv"
-                            }
-                        }
-                        if (fileExists('/home/scratch.trt_llm_data_ci')) {
-                            dockerArgs += " -v /home/scratch.trt_llm_data_ci:/scratch.trt_llm_data:ro "
-                        } else if (fileExists('/home/scratch.trt_llm_data')) {
-                            dockerArgs += " -v /home/scratch.trt_llm_data:/scratch.trt_llm_data:ro "
-                        } else {
-                            echo "Existing TRT-LLM data scratch mount points cannot be set up in this cluster, ignore..."
-                        }
                     }
 
                     dockerArgs = "${dockerArgs} " +
@@ -1975,6 +2014,7 @@ def executeLLMTestOnSlurm(pipeline, platform, testList, config=VANILLA_CONFIG, s
 }
 // End of Methods to run Slurm job with Jenkins Agent
 
+@NonCPS
 def getNodeArgs(int nodeCount, int gpuCount, boolean setSegment = false) {
     int gpusPerNode = ((gpuCount / nodeCount) as BigDecimal).setScale(0, BigDecimal.ROUND_CEILING).intValue()
     def args = nodeCount == 1 ? [
@@ -2158,9 +2198,9 @@ def getMountListForSlurmTest(SlurmCluster cluster, boolean useSbatch = false)
 // Returns the path of the read helper, jenkins/scripts/fetch_build_artifact.sh from the run's
 // commit, in the node's temporary directory, which workspace resets and package extraction leave
 // alone. Unstashes it there the first time.
-def readHelperPath(pipeline)
+def readHelperPath(pipeline, String tmpDir)
 {
-    def helperDir = "${pipeline.pwd(tmp: true)}/fetch-build-artifact"
+    def helperDir = "${tmpDir}/fetch-build-artifact"
     def helper = "${helperDir}/fetch_build_artifact.sh"
     if (!pipeline.fileExists(helper)) {
         pipeline.dir(helperDir) {
@@ -2170,12 +2210,30 @@ def readHelperPath(pipeline)
     return helper
 }
 
-// Reads one build artifact or test result from artifactory.nvidia.com with the read helper, which
-// checks each download against the SHA-1 that the location reports. The helper's netrc lives in
-// the node's temporary directory beside the helper, and is removed before this returns.
+// Share one helper and netrc for adjacent reads on this node. End the scope before
+// running any programs from the package. The reader contains paths, not credentials.
+def withBuildArtifactReader(pipeline, String tmpDir = null, Closure body) {
+    tmpDir = tmpDir ?: pipeline.pwd(tmp: true)
+    def helper = readHelperPath(pipeline, tmpDir)
+    def netrcPath = "${tmpDir}/artifactory-netrc-${UUID.randomUUID().toString()}"
+    try {
+        trtllm_utils.writeArtifactoryNetrc(netrcPath)
+        return pipeline.withEnv([
+            "ARTIFACTORY_NETRC=${netrcPath}",
+            "ARTIFACTORY_CREDENTIAL_ID=${LLM_ARTIFACTS_CREDENTIALS_ID}",
+        ]) {
+            body([helper: helper, netrc: netrcPath, tmpDir: tmpDir])
+        }
+    } finally {
+        pipeline.sh(label: "Remove Artifactory netrc", script: "rm -f '${netrcPath}'")
+    }
+}
+
+// Reads one build artifact or test result. The helper checks each download against
+// the SHA-1 from Artifactory.
 //
-// "download" writes dest and returns null. "exists" writes nothing and returns "<url> <sha1>" of
-// the file. Both fail the step at once on a final failure of the helper,
+// "download" writes dest and returns null. "dispatcher" writes the dispatcher archive and
+// returns the full worker package URL. Both fail on a final failure of the helper,
 // such as FETCH_ABSENT or a rejected credential, and on FETCH_TRANSFER_FAILED once the helper's
 // and llmExecStepWithRetry's retries are spent. "download-status" downloads like "download" but
 // returns the helper's final exit status instead of failing: 0 when dest is written, otherwise one
@@ -2185,64 +2243,58 @@ def readHelperPath(pipeline)
 // when the location has no properties for it.
 //
 // "list" returns the files directly in artifactPath, one name per line.
-def fetchBuildArtifact(pipeline, String artifactPath, String dest, String mode = "download")
+def fetchBuildArtifact(pipeline, String artifactPath, String dest, String mode = "download", Map reader = null)
 {
-    if (!(mode in ["download", "download-status", "exists", "properties", "list"])) {
+    if (!(mode in ["download", "download-status", "dispatcher", "properties", "list"])) {
         pipeline.error("fetchBuildArtifact: unknown mode '${mode}'")
     }
-    def helper = readHelperPath(pipeline)
-    def helperOption = mode in ["exists", "properties", "list"] ? " --${mode}" : ""
-    def command = "bash '${helper}'${helperOption} '${artifactPath}'" + (mode in ["exists", "list"] ? "" : " '${dest}'")
-    def netrcPath = "${pipeline.pwd(tmp: true)}/artifactory-netrc-${UUID.randomUUID().toString()}"
-    def statusPath = "${pipeline.pwd(tmp: true)}/fetch-status-${UUID.randomUUID().toString()}"
-    try {
-        trtllm_utils.writeArtifactoryNetrc(netrcPath)
-        return pipeline.withEnv([
-            "ARTIFACTORY_NETRC=${netrcPath}",
-            "ARTIFACTORY_CREDENTIAL_ID=${LLM_ARTIFACTS_CREDENTIALS_ID}",
-        ]) {
-            if (mode == "properties") {
-                // The helper retries transient errors itself.
-                return pipeline.sh(label: "Fetch properties of ${artifactPath}", script: command, returnStatus: true)
-            }
-            // The helper retries transient errors itself, so only FETCH_TRANSFER_FAILED fails the
-            // script and lets llmExecStepWithRetry repeat it. Any other status is final: the script
-            // records it and succeeds, and the step fails on it below without a retry.
-            def script = "status=0; ${command} || status=\$?; " +
-                "if [ \"\$status\" -eq ${FETCH_TRANSFER_FAILED} ]; then exit \"\$status\"; fi; " +
-                "echo \"\$status\" > '${statusPath}'"
-            if (mode == "download-status") {
-                try {
-                    trtllm_utils.llmExecStepWithRetry(pipeline, label: "Fetch ${artifactPath}", script: script)
-                } catch (InterruptedException e) {
-                    throw e
-                } catch (Exception e) {
-                    return FETCH_TRANSFER_FAILED
-                }
-                return pipeline.readFile(statusPath).trim().toInteger()
-            }
-            def stdout = trtllm_utils.llmExecStepWithRetry(pipeline, label: "Fetch ${artifactPath}", script: script,
-                returnStdout: mode in ["exists", "list"])
-            def status = pipeline.readFile(statusPath).trim()
-            if (status != "0") {
-                pipeline.error("fetch_build_artifact.sh could not read ${artifactPath} (exit status ${status}); " +
-                    "its message above says why.")
-            }
-            if (mode == "list") {
-                return stdout
-            }
-            if (mode == "download") {
-                return null
-            }
-            def location = stdout.trim()
-            if (!(location ==~ /\S+ [0-9a-f]{40}/)) {
-                pipeline.error("fetchBuildArtifact: unexpected location '${location}' for ${artifactPath}")
-            }
-            return location
+    if (reader == null) {
+        return withBuildArtifactReader(pipeline) { active ->
+            fetchBuildArtifact(pipeline, artifactPath, dest, mode, active)
         }
-    } finally {
-        pipeline.sh(label: "Remove Artifactory netrc", script: "rm -f '${netrcPath}' '${statusPath}'")
     }
+    def helperOption = mode in ["dispatcher", "properties", "list"] ? " --${mode}" : ""
+    def command = "bash '${reader.helper}'${helperOption} '${artifactPath}'" + (mode == "list" ? "" : " '${dest}'")
+    if (mode == "properties") {
+        return pipeline.sh(label: "Fetch properties of ${artifactPath}", script: command, returnStatus: true)
+    }
+    // Only a transfer failure can trigger the outer retry. Append the other exit
+    // codes to stdout so that Jenkins needs no status file or readFile step.
+    def script = "status=0; ${command} || status=\$?; " +
+        "if [ \"\$status\" -eq ${FETCH_TRANSFER_FAILED} ]; then exit \"\$status\"; fi; " +
+        "printf '\\n%s' \"\$status\""
+    def output
+    try {
+        output = trtllm_utils.llmExecStepWithRetry(pipeline, label: "Fetch ${artifactPath}",
+            script: script, returnStdout: true)
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception e) {
+        if (mode == "download-status") {
+            return FETCH_TRANSFER_FAILED
+        }
+        throw e
+    }
+    int separator = output.lastIndexOf('\n')
+    int status = output.substring(separator + 1).toInteger()
+    if (mode == "download-status") {
+        return status
+    }
+    if (status != 0) {
+        pipeline.error("fetch_build_artifact.sh could not read ${artifactPath} (exit status ${status}); " +
+            "its message above says why.")
+    }
+    if (mode == "download") {
+        return null
+    }
+    def payload = output.substring(0, separator)
+    if (mode == "list") {
+        return payload
+    }
+    if (!(payload.trim() ==~ /\S+ [0-9a-f]{40}/)) {
+        pipeline.error("fetchBuildArtifact: unexpected location for ${artifactPath}")
+    }
+    return payload.tokenize()[0]
 }
 
 // Reads artifactPath to dest as fetchBuildArtifact does in "download" or "download-status" mode,
@@ -2379,7 +2431,7 @@ def cppTestArtifactPath(String config, String stageName)
 // on one profile set. Absent property means an artifact predating the label:
 // reported and allowed rather than failed, as is a property lookup that keeps
 // failing. A rejected credential fails the stage.
-def boltedTarArtifactPath(pipeline, String config, String tarName)
+def boltedTarArtifactPath(pipeline, String config, String tarName, Map reader = null)
 {
     // Only the SBSA build is BOLTed, so only its tarball has a bolted- variant.
     // Asking for one on any other config would 404 the stage rather than fail
@@ -2388,8 +2440,8 @@ def boltedTarArtifactPath(pipeline, String config, String tarName)
         return "${ARTIFACT_PATH}/${tarName}"
     }
     if (BOLT_PINNED_REF) {
-        def propsFile = "${pipeline.pwd(tmp: true)}/bolted-${tarName}.properties.json"
-        def propsStatus = fetchBuildArtifact(pipeline, "${ARTIFACT_PATH}/bolted-${tarName}", propsFile, "properties")
+        def propsFile = "${reader?.tmpDir ?: pipeline.pwd(tmp: true)}/bolted-${tarName}.properties.json"
+        def propsStatus = fetchBuildArtifact(pipeline, "${ARTIFACT_PATH}/bolted-${tarName}", propsFile, "properties", reader)
         // FETCH_ABSENT: the location has no properties for it. FETCH_TRANSFER_FAILED: the lookup
         // kept failing.
         if (!(propsStatus in [0, FETCH_ABSENT, FETCH_TRANSFER_FAILED])) {
@@ -2449,9 +2501,11 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
     }
 
     clearTimeoutEvidence(stageName)
-    sh "rm -f '${WORKSPACE}/${stageName}/phase_timeline.jsonl'"
-
-    Utils.exec(pipeline, script: "env | sort && pwd && ls -alh")
+    sh """
+        rm -f '${WORKSPACE}/${stageName}/phase_timeline.jsonl'
+        pwd
+        ls -alh
+    """
 
     // Captured so the finally can suppress this attempt's junit when the failure is
     // a retryable infra failure (a retry follows) -- otherwise a stage that fails
@@ -2468,15 +2522,10 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
 
     try {
         // Run ssh command to start node in desired cluster via SLURM
-        withCredentials([
-            string(credentialsId: 'TRTLLM_HF_TOKEN', variable: 'HF_TOKEN'),
-            string(credentialsId: 'svc_tensorrt-swift-stack-key', variable: 'S3_SECRET_KEY'),
-            string(credentialsId: 'github_read_public_only_token', variable: 'GITHUB_CLONE_TOKEN'),
-        ]) {
-            CloudManager.withSlurmFrontendFailover(pipeline, partition.clusterName, cluster) { remote ->
+        CloudManager.withSlurmFrontendFailover(pipeline, partition.clusterName, cluster) { remote ->
             def tarName = BUILD_CONFIGS[config][TARNAME]
-            def llmTarArtifactPath = boltedTarArtifactPath(pipeline, config, tarName)
-            def llmPath = sh (script: "realpath .", returnStdout: true).trim()
+            def llmPath = pipeline.pwd()
+            def tmpDir = pipeline.pwd(tmp: true)
             def resourcePathNode = "/tmp"
             def llmSrcNode = "${resourcePathNode}/TensorRT-LLM/src"
             llmSrcLocal = "${llmPath}/TensorRT-LLM/src"
@@ -2484,14 +2533,8 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
             def scriptRunPathNode = "${jobWorkspace}/${jobUID}-slurm_run.sh"
             def scriptInstallLocalPath = "${llmSrcLocal}/jenkins/scripts/slurm_install.sh"
             def scriptInstallPathNode = "${jobWorkspace}/${jobUID}-slurm_install.sh"
-            def scriptFatBuildLocalPath = "${llmSrcLocal}/jenkins/scripts/fat_build_inline.sh"
-            def scriptFatBuildPathNode = "${jobWorkspace}/${jobUID}-fat_build_inline.sh"
-            // Fat builder sbatch wrapper: generated inline by Groovy (not a static file).
-            def scriptFatBuildSbatchPathLocal = Utils.createTempLocation(pipeline, "./fat_build_sbatch.sh")
-            def scriptFatBuildSbatchPathNode = "${jobWorkspace}/${jobUID}-fat_build_sbatch.sh"
             def scriptBashUtilsLocalPath = "${llmSrcLocal}/jenkins/scripts/bash_utils.sh"
             def scriptBashUtilsPathNode = "${jobWorkspace}/${jobUID}-bash_utils.sh"
-            def scriptFetchHelperPathNode = "${jobWorkspace}/${jobUID}-fetch_build_artifact.sh"
             def scriptProfilerEnvLocalPath = "${llmSrcLocal}/jenkins/scripts/slurm_profiler_env.sh"
             def scriptProfilerEnvPathNode = "${jobWorkspace}/${jobUID}-slurm_profiler_env.sh"
             def scriptMxServicesLocalPath = "${llmSrcLocal}/jenkins/scripts/slurm_model_express_services.sh"
@@ -2505,24 +2548,15 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 ? "${llmPath}/infra_dry_run_waives.txt"
                 : "${llmSrcLocal}/tests/integration/test_lists/waives.txt"
             def slurmJobLogPath = "${jobWorkspace}/job-output.log"
-            def scriptLaunchPathLocal = Utils.createTempLocation(pipeline, "./slurm_launch.sh")
+            def scriptLaunchPathLocal = "${tmpDir}/slurm_launch.sh"
             def scriptLaunchPathNode = "${jobWorkspace}/${jobUID}-slurm_launch.sh"
-            def scriptPreparePathLocal = Utils.createTempLocation(pipeline, "./prepare_container.sh")
-            def scriptPreparePathNode = "${jobWorkspace}/${jobUID}-prepare_container.sh"
-            def scriptFatBuildBodyLocalPath = "${llmSrcLocal}/jenkins/scripts/fat_build_sbatch_body.sh"
-            def scriptFatBuildBodyPathNode = "${jobWorkspace}/${jobUID}-fat_build_sbatch_body.sh"
-            def scriptPrepareBodyLocalPath = "${llmSrcLocal}/jenkins/scripts/prepare_container.sh"
-            def scriptPrepareBodyPathNode = "${jobWorkspace}/${jobUID}-prepare_container_body.sh"
-            // The fat sqsh builder's own netrc; see deliverFatBuilderNetrc.
-            def fatArtifactoryNetrcPathNode = "${jobWorkspace}/fat-artifactory-netrc"
-            def scriptSubmitPathLocal = Utils.createTempLocation(pipeline, "./slurm_submit.sh")
+            def scriptPreparePathNode
             def scriptSubmitPathNode = "${jobWorkspace}/${jobUID}-slurm_submit.sh"
             def sbatchFailureMarker = "[TRTLLM_SBATCH_FINAL_FAILURE]"
             def slurmStateQueryFailureMarker = "[TRTLLM_SLURM_STATE_QUERY_FAILURE]"
-            def scriptTrackPathLocal = Utils.createTempLocation(pipeline, "./slurm_track.sh")
+            def scriptTrackPathLocal = "${tmpDir}/slurm_track.sh"
             def scriptTrackPathNode = "${jobWorkspace}/${jobUID}-slurm_track.sh"
-            def s3SecretKeyPathLocal = Utils.createTempLocation(pipeline, "./s3_secret_key")
-            def s3SecretKeyPathNode = "${jobWorkspace}/s3_secret_key"
+            def jobEnvPathNode = "${jobWorkspace}/job-env"
             // Per-job enroot config (never shared ~/.config/enroot — that races across jobs).
             def enrootConfigDirNode = "${jobWorkspace}/enroot-config"
             // Per-job netrc for the read helper that slurm_install.sh runs. It is not kept in
@@ -2548,98 +2582,23 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 // entry; an earlier attempt's entry stays for its own cleanup.
                 registerSlurmResource(stageName, [clusterName: partition.clusterName, jobUID: jobUID, usedSbatch: true])
 
-                // Download and Unzip Tar File. The node downloads it again itself, with the read
-                // helper. The URL that --exists resolves is for the older slurm_install.sh inside a
-                // package built before the helper existed, which downloads that URL instead.
-                def llmTarfileLocation = ""
-                LocalTimeout.run(pipeline, 30, "package download") {
-                    llmTarfileLocation = fetchBuildArtifact(pipeline, llmTarArtifactPath, null, "exists")
-                    fetchBuildArtifact(pipeline, llmTarArtifactPath, "${llmPath}/${tarName}")
-                }
-                sh "cd ${llmPath} && tar -zxf ${BUILD_CONFIGS[config][TARNAME]}"
-                def llmTarfile = llmTarfileLocation.tokenize(" ")[0]
-                // One name for the builder, Prepare Container and the srun prologue.
-                def fatSqshPath = null
-                if (cluster.fatBuilderArgs != null || cluster.containerRuntime.toString() == "ENROOT") {
-                    fatSqshPath = computeFatSqshPath("${cluster.scratchPath}/users/svc_tensorrt/fat_sqsh", llmTarArtifactPath, scriptFatBuildLocalPath).path
-                }
+                def dispatcher = prepareDispatcher(pipeline, remote, cluster, config, jobWorkspace, jobUID,
+                    [earlySubmit: fatEarlySubmit, tmpDir: tmpDir])
+                scriptPreparePathNode = dispatcher.preparePath
+                def llmTarArtifactPath = dispatcher.artifactPath
+                def llmTarfile = dispatcher.url
+                def fatSqshPath = dispatcher.path
+                def container = dispatcher.container
 
-                // Image for both the fat sqsh builder and the job launch script below.
-                def container = LLM_DOCKER_IMAGE
-                if (cluster.containerRuntime.toString() == "ENROOT") {
-                    container = LLM_DOCKER_IMAGE
-                        .replace("${ARTIFACTORY_DOCKER_HOST}/", "${ARTIFACTORY_DOCKER_HOST}#")
-                }
-                // The read helper from the run's commit, which slurm_install.sh and the fat sqsh
-                // builder run to download the packaged build.
-                def scriptFetchHelperLocalPath = readHelperPath(pipeline)
-                def fetchHelperFile = [local: scriptFetchHelperLocalPath, remote: scriptFetchHelperPathNode, mode: "755"]
-                // Every other file goes up in one batch at the end of this stage.
-                def jobFiles = [
-                    [local: scriptProfilerEnvLocalPath, remote: scriptProfilerEnvPathNode, mode: "755", label: "Script for Slurm profiler environment"],
-                    [local: scriptRunLocalPath, remote: scriptRunPathNode, mode: "755", label: "Script for Slurm srun job to submit"],
-                    [local: scriptInstallLocalPath, remote: scriptInstallPathNode, mode: "755", label: "Script to install TensorRT LLM dependencies"],
-                    [local: scriptBashUtilsLocalPath, remote: scriptBashUtilsPathNode, mode: "755", label: "Script for Bash utilities"],
+                // Without a builder the read helper goes up with the GPU job.
+                def jobFiles = dispatcher.pendingFiles + [
+                    [local: scriptProfilerEnvLocalPath, remote: scriptProfilerEnvPathNode, mode: "755"],
+                    [local: scriptRunLocalPath, remote: scriptRunPathNode, mode: "755"],
+                    [local: scriptInstallLocalPath, remote: scriptInstallPathNode, mode: "755"],
+                    [local: scriptBashUtilsLocalPath, remote: scriptBashUtilsPathNode, mode: "755"],
                 ]
                 if (modelExpress) {
-                    jobFiles += [[local: scriptMxServicesLocalPath, remote: scriptMxServicesPathNode, mode: "755", label: "Script for the ModelExpress services"]]
-                }
-                if (cluster.fatBuilderArgs != null) {
-                    def containerDir = "${cluster.scratchPath}/users/svc_tensorrt/containers"
-                    def fatBuildLogPath = SlurmConfig.getOutputFilePath("${cluster.homeDir}/slurm-logs", "${jobUID}-fat_build")
-                    def scriptFatBuildSbatchContent = generateFatBuildSbatchScript(
-                        fatBuildLogPath: fatBuildLogPath,
-                        fatBuilderArgs: cluster.fatBuilderArgs,
-                        containerDir: containerDir,
-                        container: container,
-                        fatSqshPath: fatSqshPath,
-                        llmTarArtifactPath: llmTarArtifactPath,
-                        fatBuildScriptPathNode: scriptFatBuildPathNode,
-                        tarName: tarName,
-                        fetchHelperPathNode: scriptFetchHelperPathNode,
-                        artifactoryNetrcPathNode: fatArtifactoryNetrcPathNode,
-                        fatBuildBodyPathNode: scriptFatBuildBodyPathNode,
-                        pipIndexUrl: env.PIP_INDEX_URL
-                    )
-                    pipeline.writeFile(file: scriptFatBuildSbatchPathLocal, text: scriptFatBuildSbatchContent)
-                    // Prepare Container script: submits the CPU fat-sqsh builder job (if needed)
-                    // and polls until it completes. Run Pytest starts only after that stage
-                    // returns, so the fat sqsh is already on disk when the GPU job starts and the
-                    // srunPrologue can reuse it (SKIP_INSTALL=1).
-                    def scriptPrepareContent = generateFatPrepareScript(
-                        fatSqshPath: fatSqshPath,
-                        fatBuildSbatchPathNode: scriptFatBuildSbatchPathNode,
-                        fatBuildLogPath: fatBuildLogPath,
-                        artifactoryNetrcPathNode: fatArtifactoryNetrcPathNode,
-                        prepareBodyPathNode: scriptPrepareBodyPathNode
-                    )
-                    pipeline.writeFile(file: scriptPreparePathLocal, text: scriptPrepareContent)
-                    // The builder's files go up first, so that the builder runs while the rest of
-                    // this stage does.
-                    def fatBuilderFiles = [
-                        fetchHelperFile,
-                        [local: scriptFatBuildLocalPath, remote: scriptFatBuildPathNode, mode: "755", label: "Script to build fat sqsh inline"],
-                        [local: scriptFatBuildBodyLocalPath, remote: scriptFatBuildBodyPathNode, mode: "755"],
-                        [local: scriptPrepareBodyLocalPath, remote: scriptPrepareBodyPathNode, mode: "755"],
-                        [local: scriptFatBuildSbatchPathLocal, remote: scriptFatBuildSbatchPathNode, mode: "755", label: "Fat builder sbatch script"],
-                        [local: scriptPreparePathLocal, remote: scriptPreparePathNode, mode: "755", label: "Prepare Container script"],
-                    ]
-                    // The builder's own netrc; see deliverFatBuilderNetrc. A builder that an
-                    // earlier run of this closure submitted reads the copy that run sent.
-                    def fatNetrcPathLocal = "${pipeline.pwd(tmp: true)}/fat-artifactory-netrc-${UUID.randomUUID().toString()}"
-                    try {
-                        if (!(fatEarlySubmit.result in ["submitted", "own"])) {
-                            trtllm_utils.writeArtifactoryNetrc(fatNetrcPathLocal)
-                            fatBuilderFiles += [[local: fatNetrcPathLocal, remote: fatArtifactoryNetrcPathNode, mode: "600"]]
-                        }
-                        uploadToSlurmWorkspace(pipeline, remote, jobWorkspace, fatBuilderFiles)
-                    } finally {
-                        sh(label: "Remove Artifactory netrc", script: "rm -f '${fatNetrcPathLocal}'")
-                    }
-                    fatEarlySubmit.result = submitFatBuilderEarly(pipeline, remote, scriptPreparePathNode, scriptPrepareBodyLocalPath)
-                    echo "[Fat sqsh early submit] Result: ${fatEarlySubmit.result ?: 'none; Prepare Container submits the builder'}"
-                } else {
-                    jobFiles += [fetchHelperFile]
+                    jobFiles += [[local: scriptMxServicesLocalPath, remote: scriptMxServicesPathNode, mode: "755"]]
                 }
 
                 // Generate Test List and Upload to Frontend Node
@@ -2864,9 +2823,6 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 def envVarNames = [
                     'PIP_INDEX_URL',
                     'FLASHINFER_CUBINS_REPOSITORY',
-                    'OPEN_SEARCH_DB_BASE_URL',
-                    'OPEN_SEARCH_DB_CREDENTIALS_USR',
-                    'OPEN_SEARCH_DB_CREDENTIALS_PSW',
                     'BUILD_ID',
                     'BUILD_URL',
                     'JOB_NAME',
@@ -2953,19 +2909,15 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     export testGroup="$splitId"
                     export failSignaturesList="$failSignaturesList"
                     export pytestTargets="$pytestTargets"
-                    # Keep xtrace off around the token exports so they are not echoed into the Slurm job log.
+                    # Read data, not shell code. A requeued job needs the file until cleanup.
                     set +x
-                    export HF_TOKEN=$HF_TOKEN
-                    export GITHUB_CLONE_TOKEN=$GITHUB_CLONE_TOKEN
+                    while IFS= read -r -d '' entry; do
+                        export "\$entry"
+                    done < "${jobEnvPathNode}"
+                    unset entry
                     set -x
-                    if [ -f "${s3SecretKeyPathNode}" ]; then
-                        set +x
-                        export S3_SECRET_KEY="\$(cat "${s3SecretKeyPathNode}")"
-                        set -x
-                    fi
                     export NVIDIA_IMEX_CHANNELS=\${NVIDIA_IMEX_CHANNELS:-0}
                     export NVIDIA_VISIBLE_DEVICES=\${NVIDIA_VISIBLE_DEVICES:-\$(seq -s, 0 \$((\$(nvidia-smi --query-gpu=count -i 0 --format=csv,noheader)-1)))}
-                    # Keep xtrace off here too: the exported pipeline env includes OpenSearch credentials.
                     set +x
                     ${envExportStatements}
                     set -x
@@ -2977,8 +2929,8 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 """.replaceAll("(?m)^\\s*", "")
 
                 if (!isInfraDryRun() && (disaggMultiNodeMode || aggMultiNodeMode)) {
-                    def scriptLaunchPrefixPathLocal = Utils.createTempLocation(pipeline, "./slurm_launch_prefix.sh")
-                    def scriptLaunchSrunArgsPathLocal = Utils.createTempLocation(pipeline, "./slurm_srun_args.txt")
+                    def scriptLaunchPrefixPathLocal = "${tmpDir}/slurm_launch_prefix.sh"
+                    def scriptLaunchSrunArgsPathLocal = "${tmpDir}/slurm_srun_args.txt"
                     // The unified submit.py handles both agg and disagg; only the
                     // draft launch script differs between the two paths.
                     def scriptLaunchDraftPathLocal = disaggMultiNodeMode
@@ -3039,23 +2991,18 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     pipeline.writeFile(file: scriptLaunchPathLocal, text: scriptContent)
                 }
 
-                jobFiles += [[local: scriptLaunchPathLocal, remote: scriptLaunchPathNode, mode: "755", label: "Script for Slurm sbatch job to submit"]]
+                // sbatch reads the launch script. It does not need execute permission.
+                jobFiles += [[local: scriptLaunchPathLocal, remote: scriptLaunchPathNode, mode: "600"]]
 
-                def filesToKeepWhenRetry = [
+                def filesToKeepWhenRetry = dispatcher.keep + [
                     scriptRunPathNode,
                     scriptInstallPathNode,
-                    scriptFatBuildPathNode,
-                    scriptFatBuildSbatchPathNode,
-                    scriptFatBuildBodyPathNode,
-                    scriptPrepareBodyPathNode,
                     scriptBashUtilsPathNode,
-                    scriptFetchHelperPathNode,
                     scriptProfilerEnvPathNode,
                     scriptMxServicesPathNode,
                     artifactoryNetrcPathNode,
-                    fatArtifactoryNetrcPathNode,
+                    jobEnvPathNode,
                     scriptLaunchPathNode,
-                    scriptPreparePathNode,
                     scriptSubmitPathNode,
                     scriptTrackPathNode,
                     testListPathNode,
@@ -3065,11 +3012,6 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 if (fileExists("${testListPathLocal}.cbts")) {
                     filesToKeepWhenRetry += ["${testListPathNode}.cbts"]
                 }
-                if (ENABLE_UPLOAD_TEST_RESULTS) {
-                    filesToKeepWhenRetry += [
-                        s3SecretKeyPathNode
-                    ]
-                }
                 if (cluster.containerRuntime.toString() == "ENROOT") {
                     filesToKeepWhenRetry += [
                         enrootConfigDirNode,
@@ -3077,16 +3019,6 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     ]
                 }
                 def findKeepWhenRetryArgs = filesToKeepWhenRetry.collect { " ! -name \"\$(basename \"${it}\")\"" }.join("")
-
-                // A cluster with a fat sqsh builder got its Prepare Container script with the
-                // builder's files above.
-                if (cluster.fatBuilderArgs == null) {
-                    pipeline.writeFile(
-                        file: scriptPreparePathLocal,
-                        text: "#!/bin/bash\nset -euo pipefail\necho 'No fat sqsh builder configured; skipping Prepare Container.'\n"
-                    )
-                    jobFiles += [[local: scriptPreparePathLocal, remote: scriptPreparePathNode, mode: "755", label: "Prepare Container script"]]
-                }
 
                 def scriptSubmit = """#!/bin/bash
                     set -xEeuo pipefail
@@ -3184,14 +3116,12 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     echo "\$jobId" > "${jobWorkspace}/slurm_job_id.txt"
                 """.replaceAll("(?m)^\\s*", "").trim()
 
-                pipeline.writeFile(file: scriptSubmitPathLocal, text: scriptSubmit)
-                jobFiles += [[local: scriptSubmitPathLocal, remote: scriptSubmitPathNode, mode: "755", label: "Script to submit the final Slurm job"]]
+                jobFiles += [[text: scriptSubmit, remote: scriptSubmitPathNode, mode: "755"]]
 
                 // The secrets exist on this node only for the upload.
-                def artifactoryNetrcPathLocal = "${pipeline.pwd(tmp: true)}/artifactory-netrc-${UUID.randomUUID().toString()}"
-                def fatNetrcResendPathLocal = "${pipeline.pwd(tmp: true)}/fat-artifactory-netrc-${UUID.randomUUID().toString()}"
-                // Unique per stage so parallel stages do not share one @tmp path.
-                def credsLocal = Utils.createTempLocation(pipeline, "./enroot_credentials-${stageName}")
+                def artifactoryNetrcPathLocal = "${tmpDir}/artifactory-netrc-${UUID.randomUUID().toString()}"
+                def jobEnvPathLocal = "${tmpDir}/job-env-${jobUID}"
+                def credsLocal = "${tmpDir}/enroot_credentials-${jobUID}"
                 try {
                     // Every job gets the helper's netrc: the read helper on the node reads the
                     // package from artifactory.nvidia.com.
@@ -3206,32 +3136,12 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     // builder or could not submit one. Prepare Container may still have to submit
                     // this stage's builder, which needs the netrc.
                     if (cluster.fatBuilderArgs != null && fatEarlySubmit.result in ["waiting", "failed"]) {
-                        trtllm_utils.writeArtifactoryNetrc(fatNetrcResendPathLocal)
-                        jobFiles += [[local: fatNetrcResendPathLocal, remote: fatArtifactoryNetrcPathNode, mode: "600"]]
+                        jobFiles += [[local: artifactoryNetrcPathLocal, remote: dispatcher.fatNetrc, mode: "600"]]
                     }
-                    if (ENABLE_UPLOAD_TEST_RESULTS) {
-                        pipeline.writeFile(file: s3SecretKeyPathLocal, text: S3_SECRET_KEY)
-                        jobFiles += [[local: s3SecretKeyPathLocal, remote: s3SecretKeyPathNode, mode: "600"]]
-                    }
-                    if (cluster.containerRuntime.toString() == "ENROOT") {
-                        withCredentials([usernamePassword(
-                            credentialsId: ARTIFACTORY_CREDENTIALS_ID,
-                            usernameVariable: 'ARTIFACTORY_USER',
-                            passwordVariable: 'ARTIFACTORY_PASSWORD'
-                        )]) {
-                            withEnv([
-                                "ENROOT_CREDS_PATH=${credsLocal}",
-                                "ARTIFACTORY_DOCKER_HOST=${ARTIFACTORY_DOCKER_HOST}",
-                            ]) {
-                                Utils.exec(pipeline, script: '''
-                                    set +x
-                                    umask 077
-                                    cat > "$ENROOT_CREDS_PATH" <<EOF
-                                    machine ${ARTIFACTORY_DOCKER_HOST} login ${ARTIFACTORY_USER} password ${ARTIFACTORY_PASSWORD}
-                                    EOF
-                                '''.replaceAll("\\n\\s*", "\n"))
-                            }
-                        }
+                    def enroot = cluster.containerRuntime.toString() == "ENROOT"
+                    writeSlurmCredentials(pipeline, enroot ? credsLocal : null, jobEnvPathLocal)
+                    jobFiles += [[local: jobEnvPathLocal, remote: jobEnvPathNode, mode: "600", atomic: true]]
+                    if (enroot) {
                         jobFiles += [[local: credsLocal, remote: "${enrootConfigDirNode}/.credentials", mode: "600"]]
                         // The credential is valid on ARTIFACTORY_DOCKER_HOST only, and a registry that
                         // rejects the credentials it is sent fails the pull, even one that allows
@@ -3242,33 +3152,17 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                             jobFiles += [[local: credsLocal, remote: "${mxEnrootConfigDirNode}/.credentials", mode: "600"]]
                         }
                     }
-                    uploadToSlurmWorkspace(pipeline, remote, jobWorkspace, jobFiles)
+                    uploadToSlurmWorkspace(pipeline, remote, jobWorkspace, jobFiles, tmpDir)
                 } finally {
                     sh(
                         label: "Remove local secrets",
-                        script: "rm -f '${artifactoryNetrcPathLocal}' '${fatNetrcResendPathLocal}' '${s3SecretKeyPathLocal}' '${credsLocal}'"
+                        script: "rm -f '${artifactoryNetrcPathLocal}' '${jobEnvPathLocal}' '${credsLocal}' '${scriptLaunchPathLocal}' '${tmpDir}/slurm_launch_prefix.sh'"
                     )
                 }
             }
 
-            // Submit the CPU fat-sqsh builder job (if configured) and poll until it
-            // completes. Non-fatal: any failure here lets the GPU job fall back to base
-            // sqsh + full pip install. Runs on every attempt: prepare_container.sh exits
-            // immediately if the fat sqsh already exists, and a retry whose attempt 1
-            // died before the build still needs one.
             stage("[${stageName}] Prepare Container") {
-                try {
-                    Utils.exec(
-                        pipeline,
-                        timeout: false,
-                        script: Utils.sshUserCmd(remote, scriptPreparePathNode),
-                        numRetries: 3
-                    )
-                } catch (InterruptedException e) {
-                    throw e
-                } catch (Exception e) {
-                    echo "[Prepare Container] Non-fatal failure: ${e.message}. GPU job will fall back to base sqsh + full install."
-                }
+                waitForFatBuilder(pipeline, remote, scriptPreparePathNode)
             }
 
             runPytestStage(stageName) {
@@ -3708,8 +3602,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 requireFinalSlurmResults(stageName, finalXmlMarker)
             }
             echo "Finished test stage execution."
-            }  // end CloudManager.withSlurmFrontendFailover
-        }  // end withCredentials
+        }  // end CloudManager.withSlurmFrontendFailover
     } catch (InterruptedException e) {
         primaryError = e
         throw e
@@ -4633,25 +4526,6 @@ def getStartingPortForHost(String hostNodeName, String stageName = "") {
     }
 }
 
-/**
- * Gets the HOST_NODE_NAME from the current environment.
- * Falls back to hostname if HOST_NODE_NAME is not set.
- *
- * The name must stay distinct per pod: getStartingPortForHost() hands out a
- * private port section per name.
- *
- * @return The host node name
- */
-def getHostNodeName() {
-    return sh(script: '''
-        if [ -n "$HOST_NODE_NAME" ]; then
-            echo "$HOST_NODE_NAME"
-        else
-            hostname -f || hostname
-        fi
-    ''', returnStdout: true).trim()
-}
-
 // deferCheckpointDelete leaves the delete of the attempt's checkpoints to the caller, which runs
 // it where no test runs: a Slurm agent stage deletes them from its dispatcher pod. Otherwise the
 // delete runs in the pod's jnlp container.
@@ -5157,16 +5031,18 @@ def createKubernetesPodConfig(image, type, arch = "amd64", gpuCount = 1, modelEx
 
 def echoNodeAndGpuInfo(pipeline, stageName)
 {
-    String hostNodeName = sh(script: '''
+    def info = pipeline.sh(script: '''
         if [ -n "$HOST_NODE_NAME" ]; then
             echo "$HOST_NODE_NAME"
         else
             hostname -f || hostname
         fi
-    ''', returnStdout: true).trim()
-
-    String gpuUuids = pipeline.sh(script: "nvidia-smi -q | grep \"GPU UUID\" | awk '{print \$4}' | tr '\n' ',' || true", returnStdout: true)
+        nvidia-smi -q | awk '/GPU UUID/ {printf "%s,", $4}' || true
+    ''', returnStdout: true).readLines()
+    String hostNodeName = info[0].trim()
+    String gpuUuids = info.size() > 1 ? info[1] : ""
     pipeline.echo "HOST_NODE_NAME = ${hostNodeName} ; GPU_UUIDS = ${gpuUuids} ; STAGE_NAME = ${stageName}"
+    return hostNodeName
 }
 
 def runLLMDocBuild(pipeline, config, versionOverride="")
@@ -6232,66 +6108,61 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
 {
     // Step 1: create LLM_ROOT dir and clean up the workspace
     def llmRootConfig = "${LLM_ROOT}${config}"
-    sh """
-        env | sort
-        pwd && ls -alh
+    def llmPath = sh(label: "Prepare test workspace", returnStdout: true, script: """
+        pwd >&2
+        ls -alh >&2
         rm -rf ./*
-        mkdir ${llmRootConfig}
-        ls -alh ${env.WORKSPACE}
-        ls -alh ${env.WORKSPACE_TMP}
-    """
+        mkdir '${llmRootConfig}'
+        ls -alh '${env.WORKSPACE}' '${env.WORKSPACE_TMP}' >&2
+        realpath '${llmRootConfig}'
+    """).trim()
     clearTimeoutEvidence(stageName)
 
-    def llmPath = sh (script: "realpath ${llmRootConfig}", returnStdout: true).trim()
     def llmSrc = "${llmPath}/TensorRT-LLM/src"
-    echoNodeAndGpuInfo(pipeline, stageName)
+    def hostNodeName = echoNodeAndGpuInfo(pipeline, stageName)
 
     // Step 2: run tests
     stage ("Setup Environment")
     {
         // Random sleep to avoid resource contention
         sleep(10 * Math.random())
-        sh "curl ifconfig.me || true"
-        sh "nproc && free -g && hostname"
-        echoNodeAndGpuInfo(pipeline, stageName)
-        sh "cat ${MODEL_CACHE_DIR}/README"
-        if (stageName.startsWith("CPU-")) {
-            sh "ln -s /usr/local/cuda/compat/lib.real /usr/local/cuda/compat/lib"
-        } else {
-            sh "nvidia-smi && nvidia-smi -q && nvidia-smi topo -m"
-        }
-        sh "df -h"
-
-        // setup HF_HOME to cache model and datasets
-        // init the huggingface cache from nfs, since the nfs is read-only, and HF_HOME needs to be writable, otherwise it will fail at creating file lock
-        sh "mkdir -p ${HF_HOME} && ls -alh ${HF_HOME}"
+        def platformSetup = stageName.startsWith("CPU-")
+            ? "ln -s /usr/local/cuda/compat/lib.real /usr/local/cuda/compat/lib"
+            : "nvidia-smi && nvidia-smi -q && nvidia-smi topo -m"
+        // Only fat_build_inline.sh writes the marker. A base image can also contain a source tree.
+        def fatSource = sh(label: "Check test environment", returnStdout: true, script: """
+            {
+                nproc
+                free -g
+                hostname
+                cat '${MODEL_CACHE_DIR}/README'
+                ${platformSetup} || exit \$?
+                df -h
+                # Dataset locks need a writable HF_HOME. The model cache is read-only.
+                mkdir -p '${HF_HOME}'
+                ls -alh '${HF_HOME}'
+                which python3
+                python3 --version
+                rm -rf 'results-${stageName}.tar.gz' '${stageName}'/*
+            } >&2
+            for root in /opt/trtllm-fat /tmp; do
+                if [ -f "\$root/trtllm_installed.txt" ] && [ -d "\$root/TensorRT-LLM" ]; then
+                    ln -sfn "\$root/TensorRT-LLM" '${llmPath}/TensorRT-LLM'
+                    realpath '${llmPath}/TensorRT-LLM/src'
+                    break
+                fi
+            done
+        """).trim()
         // The package sanity tests load their models from LLM_MODELS_ROOT and read nothing
         // from the Hugging Face cache, which holds datasets.
         if (!stageName.contains("PackageSanityCheck")) {
             trtllm_utils.llmExecStepWithRetry(pipeline, script: "rsync -r ${MODEL_CACHE_DIR}/hugging-face-cache/ ${HF_HOME}/ && ls -lh ${HF_HOME}")
         }
-        sh "df -h"
-
-        // install package
-        sh "env | sort"
-        sh "which python3"
-        sh "python3 --version"
-
-        sh "rm -rf results-${stageName}.tar.gz ${stageName}/*"
-        // Inside a fat sqsh (SLURM agent) TRT-LLM is pre-extracted at /opt/trtllm-fat/TensorRT-LLM
-        // (or legacy /tmp/TensorRT-LLM); symlink it to skip the ~2-min download.
         def tarName = BUILD_CONFIGS[config][TARNAME]
-        // trtllm_installed.txt is written only by fat_build_inline.sh, distinguishing
-        // a pre-baked fat sqsh from a base image that merely has a leftover tree.
-        def fatRoot = sh(
-            script: "if [ -f /opt/trtllm-fat/trtllm_installed.txt ] && [ -d /opt/trtllm-fat/TensorRT-LLM ]; then echo /opt/trtllm-fat; elif [ -f /tmp/trtllm_installed.txt ] && [ -d /tmp/TensorRT-LLM ]; then echo /tmp; fi",
-            returnStdout: true
-        ).trim()
-        def isFatSqsh = !fatRoot.isEmpty()
+        def isFatSqsh = !fatSource.isEmpty()
         if (isFatSqsh) {
-            sh "ln -sfn ${fatRoot}/TensorRT-LLM ${llmPath}/TensorRT-LLM"
-            // Resolve to real path so pytest --rootdir doesn't produce ../../../ node IDs.
-            llmSrc = sh(script: "realpath ${llmPath}/TensorRT-LLM/src", returnStdout: true).trim()
+            // Use the real path so pytest --rootdir does not produce ../../../ node IDs.
+            llmSrc = fatSource
         } else if (prefetchedPackage) {
             // The caller read the package before code from a wheel ran on this node, while the
             // read's credential could still be bound. Only a path passed in is used, so a package
@@ -6442,8 +6313,12 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
         }
 
         // Test Coverage
-        def TRTLLM_WHL_PATH = sh(returnStdout: true, script: "pip3 show tensorrt_llm | grep Location | cut -d ' ' -f 2").replaceAll("\\s","")
-        sh "echo ${TRTLLM_WHL_PATH}"
+        def libraryPaths = sh(returnStdout: true, script: '''
+            wheel=$(pip3 show tensorrt_llm)
+            printf '%s\\n' "$wheel" | sed -n 's/^Location: //p'
+            printf '%s\\n' "$LD_LIBRARY_PATH"
+        ''').readLines()
+        def TRTLLM_WHL_PATH = libraryPaths[0]
         def coverageConfigFile = "${llmSrc}/${stageName}/.coveragerc"
         sh "mkdir -p ${llmSrc}/${stageName} && touch ${coverageConfigFile}"
         // CBTS stages render coveragerc.template; all other stages leave the rcfile empty (no coverage). Keep in sync with the SLURM branch.
@@ -6460,10 +6335,8 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
                 cat ${coverageConfigFile}
             """
         }
-        echoNodeAndGpuInfo(pipeline, stageName)
 
         // Allocate a unique port section for this container to avoid port conflicts
-        def hostNodeName = getHostNodeName()
         def containerPortStart = getStartingPortForHost(hostNodeName, stageName)
         def containerPortNum = GlobalState.PORT_SECTION_SIZE
         def uploadPath = UPLOAD_PATH.replaceFirst("sw-tensorrt-generic/llm-artifacts/LLM/", "")
@@ -6493,8 +6366,8 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
         // Passed separately so run_tests.py also narrows its --collect-only step.
         def pytestTargetArgs = getInfraDryRunPytestTargets(testDBList).collect { "--pytest-target ${it}" }.join(" ")
 
-        def containerPIP_LLM_LIB_PATH = sh(script: "pip3 show tensorrt_llm | grep \"Location\" | awk -F\":\" '{ gsub(/ /, \"\", \$2); print \$2\"/tensorrt_llm/libs\"}'", returnStdout: true).replaceAll("\\s","")
-        def containerLD_LIBRARY_PATH = sh(script: "echo \${LD_LIBRARY_PATH}", returnStdout: true).replaceAll("\\s","")
+        def containerPIP_LLM_LIB_PATH = "${TRTLLM_WHL_PATH}/tensorrt_llm/libs"
+        def containerLD_LIBRARY_PATH = libraryPaths[1]
         if (!containerLD_LIBRARY_PATH.contains("${containerPIP_LLM_LIB_PATH}:")) {
             echo "Prepend ${containerPIP_LLM_LIB_PATH} into \${LD_LIBRARY_PATH}"
             containerLD_LIBRARY_PATH = "${containerPIP_LLM_LIB_PATH}:${containerLD_LIBRARY_PATH}"
@@ -6510,8 +6383,6 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
                 string(credentialsId: 'svc_tensorrt-swift-stack-key', variable: 'S3_SECRET_KEY'),
                 string(credentialsId: 'llm_evaltool_repo_url', variable: 'EVALTOOL_REPO_URL')
             ]) {
-                sh "env | sort"
-
                 // Signatures can contain single quotes (e.g. 'cicc' died), so escape them.
                 def failSignaturesArg = "'" + trtllm_utils.getFailSignaturesList().join(",").replace("'", "'\\''") + "'"
 
@@ -6671,7 +6542,7 @@ def runLLMTestlistOnPlatform(pipeline, platform, testList, config=VANILLA_CONFIG
         // 50-byte buffer; our 63-character pod names overflow it and every
         // MpiPoolSession spawn fails. PMIX_HOSTNAME replaces only the name PMIx
         // sees, so the pod keeps its own for logging and for port sectioning in
-        // getHostNodeName(). Kept out of runLLMTestlistOnPlatformImpl: the SLURM
+        // echoNodeAndGpuInfo(). Kept out of runLLMTestlistOnPlatformImpl: the SLURM
         // path runs that on the compute node, where one shared name would break
         // locality. The ALLOW_RUN_AS_ROOT pair now comes from the image
         // (Dockerfile.multi); only the bare-metal sanity stages still set it.
@@ -7440,7 +7311,7 @@ def runKubernetesPodWithInfraRetry(Map opts = [:], pipeline, podSpec, containerN
         def launchAttempt = 0
         while (true) {
             launchAttempt++
-            Map attemptPlacementContext = [runnerStarted: false]
+            Map attemptPlacementContext = [runnerStarted: false, slurmDispatcher: slurmDispatcher]
             // Declared above the try so the catch can reference it when reconciling
             // a dispatcher-pod death: Groovy block-scopes a try-local `def`, so a
             // declaration inside the try is not visible in the catch (it would
