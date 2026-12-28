@@ -838,44 +838,53 @@ def _finish_interrupted_mpi_shutdown(real: Any) -> None:
     get_lock = getattr(real, "_get_submit_lock", None)
     submit_lock = get_lock() if callable(get_lock) else None
 
-    def _claim_stranded_executor() -> Any:
+    def _find_stranded_executor() -> Any:
         live_pool = getattr(real, "mpi_pool", None)
         saved_pool = getattr(real, "_shutdown_pool", None)
         err = getattr(real, "_shutdown_error", None)
         interrupted_by_base = isinstance(err, BaseException) and not isinstance(err, Exception)
         incomplete_done = done is not None and not done.is_set()
         if live_pool is not None:
-            pool = live_pool
-        elif saved_pool is not None and (interrupted_by_base or incomplete_done):
-            pool = saved_pool
-        else:
-            return None
+            return live_pool
+        if saved_pool is not None and (interrupted_by_base or incomplete_done):
+            return saved_pool
+        return None
+
+    def _clear_stranded_refs() -> None:
         for attr in ("mpi_pool", "_shutdown_pool", "_shutdown_error"):
             if hasattr(real, attr):
                 try:
                     setattr(real, attr, None)
                 except Exception:
                     pass
-        return pool
 
     if submit_lock is not None:
         with submit_lock:
-            mpi_pool = _claim_stranded_executor()
+            mpi_pool = _find_stranded_executor()
     else:
-        mpi_pool = _claim_stranded_executor()
+        mpi_pool = _find_stranded_executor()
 
     if mpi_pool is None:
         return
 
     owned_shutdown = getattr(real, "_shutdown_owned_executor", None)
     pool_shutdown = getattr(mpi_pool, "shutdown", None)
+    shutdown_finished = False
     try:
         if callable(owned_shutdown):
             owned_shutdown(mpi_pool, wait=False)
         elif callable(pool_shutdown):
             pool_shutdown(wait=False)
+        shutdown_finished = True
     except Exception:
-        pass
+        shutdown_finished = True
+    finally:
+        if shutdown_finished:
+            if submit_lock is not None:
+                with submit_lock:
+                    _clear_stranded_refs()
+            else:
+                _clear_stranded_refs()
     if done is not None and not done.is_set():
         try:
             done.set()
@@ -2456,20 +2465,15 @@ class SessionReuseCache:
                             if ev not in waited_events:
                                 has_unwaited_retires = True
                                 break
-                    all_clean = (
+                    if (
                         not self._pools
                         and self._cache_version == cache_version_before
                         and not has_unwaited_retires
-                        and not getattr(lock_state, "deferred", None)
                         and not _ORPHANED_DEFERRED
-                    )
-            if (
-                all_clean
-                and not getattr(lock_state, "deferred", None)
-                and not _ORPHANED_DEFERRED
-                and _global_flush_count() == flushed_before
-            ):
-                return
+                        and _global_flush_count() == flushed_before
+                        and not getattr(lock_state, "deferred", None)
+                    ):
+                        return
 
 
 REUSE = SessionReuseCache()

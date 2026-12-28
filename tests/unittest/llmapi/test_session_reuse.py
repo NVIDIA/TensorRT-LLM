@@ -4152,34 +4152,47 @@ def test_drain_catches_pool_returned_by_unlocked_gc_finalizer_on_background_thre
     assert victim2_pool.shut
     assert not session_reuse._RETIRE_THREADS
 
-    # Also verify cyclic GC firing inside drain()'s final lock check (which
-    # queues a deferred callback on _LOCK_STATE while holding the locks) is
-    # flushed and drained before the first drain() returns.
-    victim3 = reuse_cache.acquire(_FakePool, 2)
-    victim3_pool = victim3._real
-    cyc3 = _CyclicWrapper(victim3)
-    cyc3.ref = cyc3
-    del victim3, cyc3
+    # Also verify cyclic GC firing on ANY line of drain()'s final exit check
+    # before the terminal ``return`` (which emits only RETURN_CONST + C lock
+    # __exit__ with no allocations) is caught and drained before drain() returns.
+    drain_code = SessionReuseCache.drain.__code__
+    final_check_lines = sorted(
+        {
+            lineno
+            for _, _, lineno in drain_code.co_lines()
+            if lineno is not None and lineno >= drain_code.co_firstlineno
+        }
+    )[-12:-1]
+    assert final_check_lines
+    fired_count = 0
+    for target_line in final_check_lines:
+        victim3 = reuse_cache.acquire(_FakePool, 2)
+        victim3_pool = victim3._real
+        cyc3 = _CyclicWrapper(victim3)
+        cyc3.ref = cyc3
+        del victim3, cyc3
 
-    gc_fired = [False]
+        gc_fired = [False]
 
-    def _trace_final_lock_check(frame, event, arg):
-        if (
-            event == "line"
-            and not gc_fired[0]
-            and frame.f_code is SessionReuseCache.drain.__code__
-            and "has_unwaited_retires" in frame.f_locals
+        def _trace_final_lock_check(
+            frame, event, arg, tgt=target_line, flag=gc_fired, dc=drain_code
         ):
-            gc_fired[0] = True
-            gc.collect()
-        return _trace_final_lock_check
+            if event == "line" and not flag[0] and frame.f_code is dc and frame.f_lineno == tgt:
+                flag[0] = True
+                gc.collect()
+            return _trace_final_lock_check
 
-    with _restore_trace(_trace_final_lock_check):
-        reuse_cache.drain()
-    assert gc_fired[0]
-    assert reuse_cache._pools == {}
-    assert victim3_pool.shut
-    assert not getattr(session_reuse._LOCK_STATE, "deferred", None)
+        with _restore_trace(_trace_final_lock_check):
+            reuse_cache.drain()
+        if gc_fired[0]:
+            fired_count += 1
+            assert reuse_cache._pools == {}, f"drain line {target_line} left pool cached"
+            assert victim3_pool.shut, f"drain line {target_line} left pool unshut"
+            assert not getattr(session_reuse._LOCK_STATE, "deferred", None)
+        else:
+            gc.collect()
+            reuse_cache.drain()
+    assert fired_count >= 5
 
 
 def test_sync_fallback_return_event_interrupt_preserves_pool_ownership(reuse_cache, monkeypatch):
@@ -4413,7 +4426,33 @@ def test_real_mpi_pool_session_shutdown_interrupted_mid_claim_is_recovered(reuse
             p is fake_session and needs_sd for p, needs_sd, _ in session_reuse._PENDING_REAP_POOLS
         )
 
-        # Retry uses real release_exit_joins() (which sets _shutdown_done before shutdown()).
+        # Retry 1: interrupt recovery itself right before owned_shutdown(mpi_pool, wait=False).
+        # Ownership must stay recoverable for Retry 2.
+        recovery_fired = [False]
+
+        def _interrupt_recovery(frame, event, arg, cur_exec=exec_pool, flag=recovery_fired):
+            if (
+                event == "line"
+                and not flag[0]
+                and frame.f_code is session_reuse._finish_interrupted_mpi_shutdown.__code__
+                and frame.f_locals.get("mpi_pool") is cur_exec
+                and "shutdown_finished" in frame.f_locals
+            ):
+                flag[0] = True
+                raise KeyboardInterrupt
+            return _interrupt_recovery
+
+        with _restore_trace(_interrupt_recovery):
+            with pytest.raises(KeyboardInterrupt):
+                reuse_cache.drain()
+
+        assert recovery_fired[0], f"recovery interrupt did not fire for {mode}"
+        assert exec_pool.shutdown_calls == []
+        assert any(
+            p is fake_session and needs_sd for p, needs_sd, _ in session_reuse._PENDING_REAP_POOLS
+        )
+
+        # Retry 2 uses real release_exit_joins() (which sets _shutdown_done before shutdown()).
         reuse_cache.drain()
         assert exec_pool.shutdown_calls == [False], f"{mode}: executor not shut down on retry"
         assert fake_session.mpi_pool is None
