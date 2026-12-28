@@ -284,6 +284,7 @@ class ZmqControlClient:
         self._timeout = timeout
         self._closed = Event()
         self._lock = Lock()
+        self._terminal_error: Callable[[], Exception] | None = None
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="zmq_control_client")
         self._completion_queue: SimpleQueue[Callable[[], None] | None] = SimpleQueue()
         self._completion_thread: Thread | None = None
@@ -292,6 +293,11 @@ class ZmqControlClient:
         self._timed_out_stop_profile_ids: set[int] = set()
         self._timed_out_start_profile_ids: set[int] = set()
         self._late_stop_profile_error: str | None = None
+
+    def fail(self, error: Callable[[], Exception]) -> None:
+        """Interrupt polling on the socket thread and reject subsequent calls."""
+        with self._lock:
+            self._terminal_error = error
 
     def _run_completions(self) -> None:
         while (callback := self._completion_queue.get()) is not None:
@@ -319,6 +325,8 @@ class ZmqControlClient:
         request_type, response_type = _METHOD_TYPES[method]
         if not isinstance(request, request_type):
             raise TypeError(f"{method.name} requires a {request_type.__name__}")
+        if self._terminal_error is not None:
+            raise self._terminal_error()
         if self._closed.is_set():
             raise RuntimeError("Control client is closed")
         admin_command = (
@@ -408,6 +416,8 @@ class ZmqControlClient:
         self, socket: zmq.Socket, events: int, method: ControlMethod, deadline: float
     ) -> None:
         while not self._closed.is_set():
+            if self._terminal_error is not None:
+                raise self._terminal_error()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError(f"Control RPC {method.name} timed out")

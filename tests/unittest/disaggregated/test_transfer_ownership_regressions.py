@@ -1982,7 +1982,7 @@ def test_pre_cancelled_sender_settles_saved_generation_first_request(monkeypatch
     marker = sender._send_task_queues[0].get_nowait()
     assert marker == transfer_mod._SessionQuiescence(rid, 2, "receiver")
     assert sender._send_session_quiesced(marker)
-    dealer.send.assert_called_once_with([MessageType.SESSION_QUIESCED, b"5", b"97"])
+    dealer.try_send.assert_called_once_with([MessageType.SESSION_QUIESCED, b"5", b"97"])
     assert not sender._pending_session_quiescence
     assert sender._send_task_queues[0].empty()
 
@@ -2017,9 +2017,10 @@ def test_legacy_cancel_ack_outlives_parked_adp_routes_and_stays_rank_local(faile
     def deliver(message):
         assert message == [MessageType.SESSION_QUIESCED, b"1", b"97"]
         rx.process_session_quiesced(1)
+        return True
 
     dealer = Mock()
-    dealer.send.side_effect = deliver
+    dealer.try_send.side_effect = deliver
     sender._get_or_connect_thread_dealer = Mock(return_value=dealer)
     if failed:
         rx.process_kv_agent_result(0, 0, True, AgentResult.FAILED, _KV_RESULT_REPORT_TOKEN)
@@ -2067,7 +2068,7 @@ def test_legacy_routed_cancel_drains_admitted_writes_and_fences_late_writes(aux)
         marker = sender._send_task_queues[0].get_nowait()
         assert not sender._send_session_quiesced(marker)
         assert not session.close()
-        dealer.send.assert_not_called()
+        dealer.try_send.assert_not_called()
         sender._send_task_queues[0].put(marker)
         return True
 
@@ -2075,7 +2076,7 @@ def test_legacy_routed_cancel_drains_admitted_writes_and_fences_late_writes(aux)
     sender._agent.submit_transfer_requests.return_value.wait.side_effect = wait_for_write
     assert sender._submit_transfer(task, 0, request, session=session) == (True, None)
     assert sender._send_session_quiesced(sender._send_task_queues[0].get_nowait())
-    dealer.send.assert_called_once_with([MessageType.SESSION_QUIESCED, b"0", b"107"])
+    dealer.try_send.assert_called_once_with([MessageType.SESSION_QUIESCED, b"0", b"107"])
 
     with pytest.raises(transfer_mod._TransferNotSubmittedError):
         sender._submit_transfer(task, 1, request, session=session)
@@ -2122,11 +2123,11 @@ def test_routed_cancel_acknowledges_only_after_local_drain() -> None:
     assert not sender._send_session_quiesced(marker)
     sender._unreleased_statuses.pop()
 
-    dealer.send.assert_not_called()
+    dealer.try_send.assert_not_called()
     assert sender._send_session_quiesced(marker)
     assert not sender._pending_session_quiescence
     assert rid in sender._pre_cancelled_rids
-    dealer.send.assert_called_once_with(
+    dealer.try_send.assert_called_once_with(
         [MessageType.SESSION_QUIESCED, str(sender._instance_rank).encode("ascii"), b"109"]
     )
     dealer.stop.assert_not_called()
@@ -2157,7 +2158,7 @@ def test_routed_cancel_preserves_fence_during_ack_registration(retired) -> None:
 
     assert session.has_failed()
     assert sender._send_session_quiesced(sender._send_task_queues[0].get_nowait())
-    dealer.send.assert_called_once_with([MessageType.SESSION_QUIESCED, b"0", b"111"])
+    dealer.try_send.assert_called_once_with([MessageType.SESSION_QUIESCED, b"0", b"111"])
     assert not sender._pending_session_quiescence
 
 
@@ -5951,7 +5952,14 @@ def test_interrupted_request_fan_out_stops_awaiting_only_unasked_writers(failure
                 writer.try_send = Mock(wraps=writer.try_send)
                 receiver.drain_rank_info_replies()
                 writer.try_send.assert_called_once_with(
-                    [MessageType.CANCEL_SESSION, b"152", b"gen", b"0"]
+                    [
+                        MessageType.CANCEL_SESSION,
+                        b"152",
+                        b"gen",
+                        b"0",
+                        b"ctx",
+                        session._kv_tasks[0]._kv_result_report_tokens[0],
+                    ]
                 )
                 assert not receiver._sleep_tracker.cancels.live
                 session.notify_cancel()

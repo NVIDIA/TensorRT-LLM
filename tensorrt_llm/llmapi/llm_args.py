@@ -8581,7 +8581,8 @@ class CacheTransceiverConfig(StrictBaseModel, PybindMirror):
         "(default), falls back to TRTLLM_NIXL_NUM_WORKERS (raw total UCX "
         "worker count) if set, otherwise the backend default (1 shared "
         "worker). An explicit positive integer overrides "
-        "TRTLLM_NIXL_NUM_WORKERS.")
+        "TRTLLM_NIXL_NUM_WORKERS. With enable_kv_sleep=True, the agent "
+        "uses at least two shared UCX workers even when one is requested.")
 
     enable_nixl_numa_affinity: bool = Field(
         default=False,
@@ -8608,6 +8609,14 @@ class CacheTransceiverConfig(StrictBaseModel, PybindMirror):
                 f"agent_bounce_params must be a dict of str to str, got "
                 f"{type(v).__name__}")
         return {str(k): str(val) for k, val in v.items()}
+
+    @model_validator(mode='after')
+    def validate_kv_sleep_transport(self) -> 'CacheTransceiverConfig':
+        if self.enable_kv_sleep and (self.transceiver_runtime == "CPP"
+                                     or self.backend
+                                     not in (None, "DEFAULT", "NIXL")):
+            raise ValueError("enable_kv_sleep requires Python NIXL")
+        return self
 
     @model_validator(mode='after')
     def validate_bounce_config(self) -> 'CacheTransceiverConfig':
@@ -10693,6 +10702,13 @@ class TorchLlmArgs(BaseLlmArgs):
     @extra_resource_managers.setter
     def extra_resource_managers(self, value: Dict[str, object]) -> None:
         self._extra_resource_managers = value
+
+    @model_validator(mode="after")
+    def validate_kv_sleep(self) -> 'TorchLlmArgs':
+        transfer = self.cache_transceiver_config
+        if transfer is not None and transfer.enable_kv_sleep and self.sleep_config is None:
+            raise ValueError("enable_kv_sleep requires sleep_config")
+        return self
 
     @model_validator(mode="after")
     def validate_gen_preemption(self) -> 'TorchLlmArgs':

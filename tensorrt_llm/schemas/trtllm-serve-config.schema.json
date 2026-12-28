@@ -725,6 +725,36 @@
     },
     "CacheTransceiverConfig": {
       "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "enable_kv_sleep": {
+                "const": true
+              }
+            },
+            "required": [
+              "enable_kv_sleep"
+            ]
+          },
+          "then": {
+            "properties": {
+              "backend": {
+                "enum": [
+                  null,
+                  "DEFAULT",
+                  "NIXL"
+                ]
+              },
+              "transceiver_runtime": {
+                "not": {
+                  "const": "CPP"
+                }
+              }
+            }
+          }
+        }
+      ],
       "description": "Configuration for the cache transceiver.",
       "properties": {
         "agent_bounce_buffer_enable": {
@@ -866,7 +896,7 @@
             }
           ],
           "default": null,
-          "description": "Number of shared UCX workers for the C++ NIXL transfer agent on the Python (v2) transceiver (ignored on the deprecated C++ transceiver, pure-Python NIXL agent, and non-UCX backends such as LIBFABRIC). Added on top of dedicated TRTLLM_NIXL_NUM_THREADS workers when num_threads > 0 so shared workers are never clamped to 1. When None (default), falls back to TRTLLM_NIXL_NUM_WORKERS (raw total UCX worker count) if set, otherwise the backend default (1 shared worker). An explicit positive integer overrides TRTLLM_NIXL_NUM_WORKERS.",
+          "description": "Number of shared UCX workers for the C++ NIXL transfer agent on the Python (v2) transceiver (ignored on the deprecated C++ transceiver, pure-Python NIXL agent, and non-UCX backends such as LIBFABRIC). Added on top of dedicated TRTLLM_NIXL_NUM_THREADS workers when num_threads > 0 so shared workers are never clamped to 1. When None (default), falls back to TRTLLM_NIXL_NUM_WORKERS (raw total UCX worker count) if set, otherwise the backend default (1 shared worker). An explicit positive integer overrides TRTLLM_NIXL_NUM_WORKERS. With enable_kv_sleep=True, the agent uses at least two shared UCX workers even when one is requested.",
           "title": "Nixl Num Workers"
         },
         "nixl_progress_thread_delay_us": {
@@ -10350,6 +10380,33 @@
             "not": {
               "const": true
             }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "cache_transceiver_config": {
+            "properties": {
+              "enable_kv_sleep": {
+                "const": true
+              }
+            },
+            "required": [
+              "enable_kv_sleep"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "cache_transceiver_config"
+        ]
+      },
+      "then": {
+        "properties": {
+          "sleep_config": {
+            "type": "object"
           }
         }
       }

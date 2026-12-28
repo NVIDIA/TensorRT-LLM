@@ -18,38 +18,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar, runtime_checkable
-
-if TYPE_CHECKING:
-    from torch import nn
-
-    from tensorrt_llm._torch.moe.fused_moe.communication.base import CheckpointableCommunication
-
-MemoryPhase = Literal["auxiliary", "pool", "collective"]
-
-
-@dataclass(frozen=True)
-class MemoryParticipant:
-    """One resource's callbacks, invoked only at its registered synchronization point."""
-
-    owner: Any
-    key: object
-    tag: str
-    release: Callable[[], None]
-    restore: Callable[[float | None], None]
-
-    @classmethod
-    def checkpoint(cls, tag: str, resource: CheckpointableCommunication) -> MemoryParticipant:
-        return cls(
-            resource,
-            resource.checkpoint_resource_key(),
-            tag,
-            resource.checkpoint_prepare,
-            lambda _: resource.checkpoint_restore(),
-        )
-
+from typing import Protocol, TypeVar, runtime_checkable
 
 _Record = TypeVar("_Record")
 
@@ -60,7 +29,6 @@ class MemoryRegionParticipant(Protocol[_Record]):
 
     @property
     def rebuild_timeout_s(self) -> float: ...
-    def has_pending_sleep_work(self) -> bool: ...
     def validate_sleep_ownership(self) -> None: ...
     def prepare_sleep(self) -> None: ...
     def abort_sleep(self) -> None: ...
@@ -72,106 +40,54 @@ class MemoryRegionParticipant(Protocol[_Record]):
 
 
 class MemoryRegionLifecycle:
-    """Register local, pool and collective resources without mixing their lock domains."""
+    """Coordinate KV consumers before pool release and after remapping."""
 
     def __init__(self) -> None:
-        self._providers: dict[MemoryPhase, dict[str, Callable[[], Iterator[MemoryParticipant]]]] = {
-            "auxiliary": {},
-            "pool": {},
-            "collective": {},
-        }
+        self._participants: dict[str, MemoryRegionParticipant] = {}
         self.parked = False
         self.unmapping = False
 
-    def register_provider(
-        self, phase: MemoryPhase, name: str, provider: Callable[[], Iterator[MemoryParticipant]]
-    ) -> None:
-        if name in self._providers[phase]:
-            raise ValueError(f"Duplicate memory participant: {name}")
-        self._providers[phase][name] = provider
-
     def register(self, name: str, participant: MemoryRegionParticipant[_Record]) -> None:
-        """Adapt an existing KV consumer without changing its release protocol."""
-
-        def pools() -> Iterator[MemoryParticipant]:
-            yield MemoryParticipant(
-                participant,
-                name,
-                "kv_cache",
-                participant.finish_kv_unmap,
-                lambda deadline: participant.rebuild_after_kv_map(deadline=deadline),
-            )
-
-        self.register_provider("pool", name, pools)
+        if name in self._participants:
+            raise ValueError(f"Duplicate memory participant: {name}")
+        self._participants[name] = participant
 
     def unregister(self, name: str) -> None:
-        del self._providers["pool"][name]
+        del self._participants[name]
 
     def __bool__(self) -> bool:
-        return bool(self._providers["pool"])
-
-    def register_model(self, tag: str, model: nn.Module, *, managed: bool) -> None:
-        from tensorrt_llm._torch.moe.fused_moe.communication.base import CheckpointableCommunication
-
-        # A graph can retain an older allocation while the module grows its live workspace.
-        providers = []
-        for module in model.modules():
-            provider = getattr(module, "checkpoint_workspaces", None) if managed else None
-            if provider is not None:
-                providers.append(provider)
-            elif isinstance(getattr(module, "comm", None), CheckpointableCommunication):
-                providers.append(lambda module=module: iter(((None, module.comm),)))
-
-        def workspaces() -> Iterator[MemoryParticipant]:
-            for provider in providers:
-                for allocation_tag, resource in provider():
-                    yield MemoryParticipant.checkpoint(allocation_tag or tag, resource)
-
-        self.register_provider("collective", tag, workspaces)
-
-    def select(
-        self, phase: MemoryPhase, tags: Sequence[str] | None = None
-    ) -> list[MemoryParticipant]:
-        resources = {}
-        for provider in self._providers[phase].values():
-            for participant in provider():
-                if tags is None or participant.tag in tags:
-                    resources.setdefault(participant.key, participant)
-        return list(resources.values())
+        return bool(self._participants)
 
     def owns(self, participant: object) -> bool:
-        return any(entry.owner is participant for entry in self.select("pool"))
-
-    def has_pending_sleep_work(self) -> bool:
-        return any(entry.owner.has_pending_sleep_work() for entry in self.select("pool"))
+        return any(entry is participant for entry in self._participants.values())
 
     @property
     def rebuild_timeout_s(self) -> float:
         """Local consumers rebuild serially under a single wake deadline."""
-        return sum(entry.owner.rebuild_timeout_s for entry in self.select("pool"))
+        return sum(entry.rebuild_timeout_s for entry in self._participants.values())
 
     def validate(self) -> None:
-        for entry in self.select("pool"):
-            entry.owner.validate_sleep_ownership()
+        for entry in self._participants.values():
+            entry.validate_sleep_ownership()
 
     def prepare(self) -> None:
-        for entry in self.select("pool"):
-            entry.owner.prepare_sleep()
+        for entry in self._participants.values():
+            entry.prepare_sleep()
 
     def abort(self) -> None:
         if self.unmapping or self.parked:
             return
-        for entry in reversed(self.select("pool")):
-            entry.owner.abort_sleep()
+        for entry in reversed(self._participants.values()):
+            entry.abort_sleep()
 
     def before_unmap(self) -> None:
-        for entry in self.select("pool"):
-            entry.owner.stop_before_kv_unmap()
+        for entry in self._participants.values():
+            entry.stop_before_kv_unmap()
         self.unmapping = True
 
     def after_unmap(self) -> None:
-        for entry in self.select("pool"):
-            entry.release()
+        for entry in self._participants.values():
+            entry.finish_kv_unmap()
         self.unmapping = False
         self.parked = True
 
@@ -182,17 +98,17 @@ class MemoryRegionLifecycle:
 
     def rebuild(self, deadline: float | None) -> dict[str, object]:
         records = {}
-        for entry in self.select("pool"):
+        for name, entry in self._participants.items():
             self._check_deadline(deadline)
-            entry.restore(deadline)
-            records[str(entry.key)] = entry.owner.wake_endpoints()
+            entry.rebuild_after_kv_map(deadline=deadline)
+            records[name] = entry.wake_endpoints()
         return records
 
     def publish(self, ranks: list[dict[str, object]], deadline: float | None) -> None:
-        if not ranks or any(rank.keys() != self._providers["pool"].keys() for rank in ranks):
+        if not ranks or any(rank.keys() != self._participants.keys() for rank in ranks):
             raise RuntimeError("Ranks disagree on memory region participants")
-        for entry in self.select("pool"):
+        for name, entry in self._participants.items():
             self._check_deadline(deadline)
-            entry.owner.publish_wake_endpoints([rank[str(entry.key)] for rank in ranks])
+            entry.publish_wake_endpoints([rank[name] for rank in ranks])
         self._check_deadline(deadline)
         self.parked = False

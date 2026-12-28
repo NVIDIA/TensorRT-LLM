@@ -6937,16 +6937,31 @@ class PyExecutor:
         tags: list[ExecutorMemoryType],
     ) -> list["CheckpointableCommunication"]:
         """Return unique native MNNVL MoE resources selected by engine tags."""
-        registry = MemoryRegionLifecycle()
-        for tag, name in (
-            (ExecutorMemoryType.MODEL_ENGINE_MAIN, "model_engine"),
-            (ExecutorMemoryType.MODEL_ENGINE_DRAFT, "draft_model_engine"),
-        ):
-            if tag in tags:
-                model = getattr(getattr(self, name, None), "model", None)
-                if model is not None:
-                    registry.register_model(tag, model, managed=False)
-        return [entry.owner for entry in registry.select("collective", tags)]
+        from tensorrt_llm._torch.moe.fused_moe.communication.base import \
+            CheckpointableCommunication
+
+        selected_engines = []
+        if ExecutorMemoryType.MODEL_ENGINE_MAIN in tags:
+            selected_engines.append(self.model_engine)
+        if ExecutorMemoryType.MODEL_ENGINE_DRAFT in tags and self.draft_model_engine is not None:
+            selected_engines.append(self.draft_model_engine)
+
+        resources: list[CheckpointableCommunication] = []
+        seen = set()
+        for engine in selected_engines:
+            model = getattr(engine, "model", None)
+            if model is None:
+                continue
+            for module in model.modules():
+                resource = getattr(module, "comm", None)
+                if not isinstance(resource, CheckpointableCommunication):
+                    continue
+                key = resource.checkpoint_resource_key()
+                if key in seen:
+                    continue
+                seen.add(key)
+                resources.append(resource)
+        return resources
 
     def _has_mnnvl_checkpoint_resources(
         self,

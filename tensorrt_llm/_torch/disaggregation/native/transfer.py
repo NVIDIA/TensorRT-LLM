@@ -311,6 +311,8 @@ class RecvReqInfo:
     # equals its own request's digest. Packed only when set.
     prompt_embeds_digest: Optional[bytes] = None
     kv_binding_version: int = 0
+    # Set locally only after checking the intended writer in REQUEST_DATA.
+    sleep_aware: bool = field(default=False, init=False, compare=False)
 
     def to_bytes(self) -> bytes:
         return msgpack.packb(
@@ -961,6 +963,7 @@ class _SessionQuiescence:
     unique_rid: int
     peer_rank: int
     endpoint: Optional[str]
+    token: bytes | None = None
 
 
 # Sender.shutdown with the fabric writer: how long send workers still inside a fabric job get to
@@ -993,6 +996,7 @@ class Sender(SenderBase):
     # long after the context side gave up on it (its request may wait in the generation queue
     # for minutes), so this outlives the stale-request-info TTL.
     _RETIRED_SESSION_TTL_S = 600.0
+    _MAX_DEFERRED_RESULTS = 4096
     # Fabric batch writer (native/fabric_writer.py); None = transfer agent only.
     _fabric = None
     _sleep_fenced = False
@@ -2289,14 +2293,45 @@ class Sender(SenderBase):
         finally:
             threads.discard(ident)
 
+    def _try_send_refusal(self, endpoint: str, message: list[bytes]) -> bool:
+        try:
+            return self._get_or_connect_thread_dealer(endpoint).try_send(message)
+        except zmq.ZMQError as error:
+            logger.warning(f"Cannot send KV refusal to {endpoint}: {error}")
+            return False
+
     def _process_task_queue(self, thread_idx: int):
         device_id = self._device_id
         torch.cuda.set_device(device_id)
         CUASSERT(cudart.cudaSetDevice(device_id))
 
         task_queue = self._send_task_queues[thread_idx]
+        # A sleep fence interrupts ordinary sends. Keep token-specific refusals
+        # across the barrier and let other peers make progress while one is full.
+        retries: dict[str, OrderedDict[tuple[bytes, ...], float]] = {}
+        retry_at = 0.0
+        retry_delay = 0.01
+        pending_count = 0
         try:
             while True:
+                if retries and (now := time.monotonic()) >= retry_at:
+                    progressed = False
+                    for endpoint, pending in list(retries.items()):
+                        for _ in range(min(len(pending), 32)):
+                            frames, expiry = next(iter(pending.items()))
+                            if now >= expiry:
+                                logger.error(
+                                    f"KV refusal expired for {endpoint}. Writer proof remains unconfirmed."
+                                )
+                            elif not self._try_send_refusal(endpoint, list(frames)):
+                                break
+                            pending.popitem(last=False)
+                            pending_count -= 1
+                            progressed = True
+                        if not pending:
+                            del retries[endpoint]
+                    retry_delay = 0.01 if progressed else min(retry_delay * 2, 0.25)
+                    retry_at = now + retry_delay
                 if self._pending_settlements[thread_idx]:
                     self._poll_in_doubt_transfers(thread_idx)
                     if any(
@@ -2309,6 +2344,11 @@ class Sender(SenderBase):
                         continue
                     try:
                         write_meta = task_queue.get(timeout=0.01)
+                    except queue.Empty:
+                        continue
+                elif retries:
+                    try:
+                        write_meta = task_queue.get(timeout=max(0, retry_at - time.monotonic()))
                     except queue.Empty:
                         continue
                 else:
@@ -2325,10 +2365,24 @@ class Sender(SenderBase):
                     continue
                 if isinstance(write_meta, tuple):
                     endpoint, message = write_meta
-                    try:
-                        self._get_or_connect_thread_dealer(endpoint).send(message)
-                    except Exception as e:
-                        logger.warning(f"failed to send transfer rejection: {e}")
+                    if self._enforce_physical_ownership or self._context_first_ownership:
+                        try:
+                            self._get_or_connect_thread_dealer(endpoint).send(message)
+                        except zmq.ZMQError as error:
+                            logger.warning(f"Failed to send transfer rejection: {error}")
+                    elif endpoint in retries or not self._try_send_refusal(endpoint, message):
+                        frames = tuple(message)
+                        if endpoint in retries and frames in retries[endpoint]:
+                            continue
+                        if pending_count >= self._MAX_DEFERRED_RESULTS:
+                            logger.error(
+                                f"KV refusal backlog full for {endpoint}. Writer proof remains unconfirmed."
+                            )
+                            continue
+                        retries.setdefault(endpoint, OrderedDict())[frames] = (
+                            time.monotonic() + self._RETIRED_SESSION_TTL_S
+                        )
+                        pending_count += 1
                     continue
                 if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
                     self._emit_kv_transfer_event(
@@ -3583,13 +3637,21 @@ class Sender(SenderBase):
 
     def _handle_cancel_session(self, message: list[bytes]):
         unique_rid = int(message[1])
-        routed = len(message) == 4
+        token = None
+        if len(message) == 6:
+            # Only the instance that accepted REQUEST_DATA can attest to its drain.
+            if message[4] != self._registrar.self_rank_info.instance_name.encode():
+                return
+            token = _check_kv_result_report_token(message[5])
+        elif len(message) not in (2, 4):
+            return
+        routed = len(message) in (4, 6)
         route = None
         marker = None
         if routed:
             rank = int(message[3])
             peer = self._registrar.get_peer_rank_info(message[2].decode(), rank)
-            route = _SessionQuiescence(unique_rid, rank, peer.self_endpoint)
+            route = _SessionQuiescence(unique_rid, rank, peer.self_endpoint, token)
             marker = route
         unsubmitted = []
         expired_proof = None
@@ -3700,13 +3762,15 @@ class Sender(SenderBase):
         ):
             return False
         try:
-            self._get_or_connect_thread_dealer(marker.endpoint).send(
-                [
-                    MessageType.SESSION_QUIESCED,
-                    str(self._instance_rank).encode("ascii"),
-                    str(marker.unique_rid).encode("ascii"),
-                ]
-            )
+            message = [
+                MessageType.SESSION_QUIESCED,
+                str(self._instance_rank).encode("ascii"),
+                str(marker.unique_rid).encode("ascii"),
+            ]
+            if marker.token is not None:
+                message.append(marker.token)
+            if not self._get_or_connect_thread_dealer(marker.endpoint).try_send(message):
+                return False
         except Exception as error:
             logger.warning(f"Failed to acknowledge fenced session {marker.unique_rid}: {error}")
             return False
@@ -3715,7 +3779,7 @@ class Sender(SenderBase):
         return True
 
     @nvtx_range("_respond_with_kv")
-    def _respond_with_kv(self, _send_id: bytes, message: list[bytes]):
+    def _respond_with_kv(self, send_id: bytes, message: list[bytes]):
         try:
             info: RecvReqInfo = RecvReqInfo.from_bytes(message[1])
         except OlderReleaseRequestError as error:
@@ -3736,19 +3800,32 @@ class Sender(SenderBase):
         info.kv_result_report_token = _check_kv_result_report_token(message[2])
         if len(message) == 4:
             local = self._registrar.self_rank_info
-            if message[3] != msgpack.packb((local.instance_name, local.instance_rank)):
-                self._send_failed_result_to_receiver(
-                    info, include_aux=info.aux_slot is not None and info.slice_id == 0
+            writer, rank = msgpack.unpackb(message[3], raw=False)
+            if (writer, rank) != (local.instance_name, local.instance_rank):
+                # A replacement has no reverse registration. Reply on the
+                # publication socket, using the intended rank and its token.
+                rejection = _make_kv_result_msg(
+                    rank,
+                    info.unique_rid,
+                    info.slice_id or 0,
+                    True,
+                    AgentResult.NOT_SUBMITTED,
+                    kv_result_report_token=info.kv_result_report_token,
                 )
+                self._messenger.send([send_id, *rejection])
                 return
+            info.sleep_aware = True
         agent_name = info.instance_name + str(info.instance_rank)
         bindings = getattr(self, "_peer_kv_bindings", None)
         if bindings is not None and not bindings.matches_publication(
             agent_name, info.kv_binding_version
         ):
-            self._send_failed_result_to_receiver(
-                info, include_aux=info.aux_slot is not None and info.slice_id == 0
-            )
+            if info.sleep_aware:
+                self._send_no_submission(info)
+            else:
+                self._send_failed_result_to_receiver(
+                    info, include_aux=info.aux_slot is not None and info.slice_id == 0
+                )
             return
         self._note_peer_heard(agent_name)
         # _sessions_lock prevents a race between session lookup and req_info save.
@@ -3806,7 +3883,9 @@ class Sender(SenderBase):
                     and not Sender._is_single_dp_group(self)
                 ):
                     silent_expired = True
-                if sleep_fenced and info.wants_no_submission_result:
+                if (sleep_fenced and info.wants_no_submission_result) or (
+                    refused and info.sleep_aware and not silent_expired
+                ):
                     rejected_publication = True
                 if not refused:
                     self._save_peer_req_info(info)
@@ -3865,12 +3944,15 @@ class Sender(SenderBase):
                     f"failing REQUEST_DATA for peer rid={info.unique_rid} "
                     f"rank={info.instance_rank}"
                 )
-                self._send_failed_result_to_receiver(
-                    info,
-                    include_aux=(
-                        not info.context_first and info.aux_slot is not None and info.slice_id == 0
-                    ),
+                include_aux = (
+                    not info.context_first and info.aux_slot is not None and info.slice_id == 0
                 )
+                if sleep_fenced or expired_publication:
+                    self._send_failed_result_to_receiver(
+                        info, include_aux=include_aux, defer_to_worker=True
+                    )
+                else:
+                    self._send_failed_result_to_receiver(info, include_aux=include_aux)
             return
         with session.lock:
             with self._sessions_lock:
@@ -4626,6 +4708,9 @@ class TxSession(TxSessionBase):
             getattr(self, "_enforce_physical_ownership", False)
             or self._routed_cancelled
             or getattr(getattr(self, "_sender", None), "_recover_agent", None) is not None
+            # A bounce-capable sender can still issue direct writes to a peer.
+            or any(getattr(task, "_native_inflight", 0) for task in self.kv_tasks)
+            or bool(getattr(self.aux_task, "_native_inflight", 0))
         )
 
     def _failed_wait_result(self) -> Optional[WaitResult]:
@@ -5759,12 +5844,57 @@ class Receiver(ReceiverBase):
                 cancel.endpoints,
                 nonblocking=True,
                 receiver_identity=cancel.receiver_identity,
+                writer=cancel.writer,
             )
             tracker.defer_unsent((key,), cancel.endpoints - sent)
+
+    _next_rejection_poll = 0.0
+
+    def _drain_writer_rejections(self) -> None:
+        """Process stale-writer replies on the executor-owned publication sockets."""
+        now = time.monotonic()
+        if now < self._next_rejection_poll:
+            return
+        self._next_rejection_poll = now + 0.05
+        for endpoint, dealer in list(self._dealers.items()):
+            for _ in range(32):
+                frames = dealer.try_receive()
+                if not frames or not isinstance(frames, list):
+                    break
+                if len(frames) != 3 or frames[0] != MessageType.KV_AGENT_RESULT:
+                    continue
+                try:
+                    rank, rid, slice_id, _, status, _ = _KV_RESULT_FRAME.unpack(frames[1])
+                    if status != _AGENT_RESULT_CODE[AgentResult.NOT_SUBMITTED]:
+                        continue
+                    session = self._get_session(rid)
+                    if session is not None and session._sleep_sender_info:
+                        writer, routes = session._sleep_sender_info
+                        if not (
+                            0 <= rank < len(routes)
+                            and routes[rank] == endpoint
+                            and any(
+                                task.slice_id == slice_id
+                                and task._kv_result_report_tokens.get(rank) == frames[2]
+                                for task in session._kv_tasks
+                            )
+                        ):
+                            continue
+                    else:
+                        writer = self._sleep_tracker.rejected_writer(rid, rank, frames[2], endpoint)
+                        if writer is None:
+                            continue
+                    self._process_kv_agent_result(b"", frames)
+                    with self._sessions_lock:
+                        self.invalidate_sender_locked(writer, endpoint)
+                except (ValueError, KeyError, struct.error) as error:
+                    logger.warning(f"Invalid KV writer rejection: {error}")
 
     def drain_rank_info_replies(self) -> None:
         """Progress abandoned registrations on the executor thread, without admission votes."""
         if self._sleep_tracker is not None:
+            if self._sessions or self._sleep_tracker:
+                self._drain_writer_rejections()
             self._retry_unsent_cancels(self._sleep_tracker)
             self.reap_dealers()
         if self._registrations:
@@ -5967,6 +6097,18 @@ class Receiver(ReceiverBase):
                             "to refresh its registration before retrying release."
                         )
                     sender_info.shared_ucx_progress = missing_progress is None
+                    if sender_info.shared_ucx_progress and getattr(
+                        self, "_refresh_registrations", None
+                    ):
+                        # A refused release marked these routes cold. The upgraded
+                        # group can register at a new bootstrap. Old sessions and
+                        # tracked writers keep their own routes until retirement.
+                        for bootstrap in tuple(self._refresh_registrations):
+                            peer = self._sender_ep_instance_map.get(bootstrap)
+                            if peer is not None and not peer.shared_ucx_progress:
+                                del self._sender_ep_instance_map[bootstrap]
+                                self._refresh_registrations.discard(bootstrap)
+                                self._reap_at = 0.0
                     if info_endpoint in self._sender_ep_instance_map:
                         self._reap_at = 0.0
                 self._sender_ep_instance_map[info_endpoint] = sender_info
@@ -6068,6 +6210,8 @@ class Receiver(ReceiverBase):
         *,
         nonblocking: bool = False,
         receiver_identity: tuple[str, int] | None = None,
+        writer: tuple[str, bytes] | None = None,
+        live_session: RxSession | None = None,
     ) -> set[str]:
         """Notify senders and return only successfully queued endpoints.
 
@@ -6076,14 +6220,17 @@ class Receiver(ReceiverBase):
             sender_endpoints: Writers that still need cancellation notification.
             nonblocking: Leave backpressured endpoints unsent for later progress.
             receiver_identity: Original receive rank for cancellation after session retirement.
+            writer: Original context instance and publication token after retirement.
+            live_session: Session holding the per-rank tokens during cancellation.
         """
         if not sender_endpoints:
             return set()
         message = [MessageType.CANCEL_SESSION, str(unique_rid).encode("ascii")]
-        session = self._get_session(unique_rid) if receiver_identity is None else None
-        if session is not None:
-            rank_info = self._registrar.self_rank_info
-            receiver_identity = (rank_info.instance_name, rank_info.instance_rank)
+        if receiver_identity is None:
+            live_session = self._get_session(unique_rid)
+            if live_session is not None:
+                rank_info = self._registrar.self_rank_info
+                receiver_identity = (rank_info.instance_name, rank_info.instance_rank)
         if receiver_identity is not None:
             name, rank = receiver_identity
             message.extend([name.encode(), str(rank).encode("ascii")])
@@ -6093,7 +6240,15 @@ class Receiver(ReceiverBase):
                 if self._sleep_tracker is not None:
                     # Only publication opens a route. A late cancel must never recreate it.
                     dealer = self._dealers.get(endpoint)
-                    if dealer is None or not dealer.try_send(message):
+                    proof = writer
+                    if live_session is not None and live_session._sleep_sender_info:
+                        name, routes = live_session._sleep_sender_info
+                        token = live_session.writer_token(routes.index(endpoint))
+                        if token is None:
+                            continue
+                        proof = (name, token)
+                    frames = [*message, proof[0].encode(), proof[1]] if proof else message
+                    if dealer is None or not dealer.try_send(frames):
                         continue
                 else:
                     dealer = self._get_or_connect_dealer(endpoint)
@@ -6161,11 +6316,17 @@ class Receiver(ReceiverBase):
     def _process_session_quiesced(self, message: list[bytes]) -> None:
         """Settle a routed cancellation even if the request has already retired."""
         peer_rank, unique_rid = int(message[1]), int(message[2])
+        token = message[3] if len(message) == 4 else None
         session = self._get_session(unique_rid)
         if session is not None:
-            session.process_session_quiesced(peer_rank)
+            if (
+                self._sleep_tracker is None
+                or not session._sleep_sender_info
+                or (token is not None and token == session.writer_token(peer_rank))
+            ):
+                session.process_session_quiesced(peer_rank)
         if (session is None or session._closed) and self._sleep_tracker:
-            self._sleep_tracker.quiesced(unique_rid, peer_rank)
+            self._sleep_tracker.acknowledge(unique_rid, peer_rank, token)
 
     def _handle_cancel_session(self, message: list[bytes]):
         unique_rid = int(message[1])
@@ -7246,11 +7407,25 @@ class RxSession(RxSessionBase):
         with self.lock:
             return set(self._sender_endpoints)
 
+    def writer_token(self, rank: int) -> bytes | None:
+        for task in self._kv_tasks:
+            if token := task._kv_result_report_tokens.get(rank):
+                return token
+        return None
+
     def notify_sleep_cancel_locked(self, targets: set[str], tracker: SleepWriterTracker) -> None:
         """Queue each live cancel once under the session lock, independently of drain proof."""
         if self._closed:
             return
         targets = targets - self._cancelled_sender_endpoints
+        if self._sleep_sender_info is not None:
+            # No context session exists for a refused publication. Sending a
+            # pre-cancel for it would fence a fresh retry ID indefinitely.
+            targets = targets - {
+                endpoint
+                for rank, endpoint in enumerate(self._sleep_sender_info[1])
+                if all(rank in task._unsubmitted_writers for task in self._kv_tasks)
+            }
         if not targets:
             return
         rid = self.disagg_request_id
@@ -7262,6 +7437,7 @@ class RxSession(RxSessionBase):
             targets,
             nonblocking=True,
             receiver_identity=(rank.instance_name, rank.instance_rank),
+            live_session=self,
         )
         self._cancelled_sender_endpoints.update(sent)
         tracker.cancels.update_live(rid, targets, sent)
@@ -7427,7 +7603,23 @@ class RxSession(RxSessionBase):
         else:
             timeout = self._timeout_s
             for task in self._kv_tasks:
-                done = task.wait(timeout=timeout)
+                if self._sleep_sender_info is None:
+                    done = task.wait(timeout=timeout)
+                else:
+                    deadline = None if timeout is None else time.monotonic() + timeout
+                    while True:
+                        remaining = (
+                            0.05
+                            if deadline is None
+                            else min(0.05, max(0, deadline - time.monotonic()))
+                        )
+                        done = task.wait(timeout=remaining)
+                        if done:
+                            break
+                        self._receiver._drain_writer_rejections()
+                        if deadline is not None and time.monotonic() >= deadline:
+                            done = task.is_done
+                            break
                 if not done:
                     self._logical_outcomes.timeout()
                     return self._failed_wait_result()
@@ -7492,7 +7684,12 @@ class RxSession(RxSessionBase):
                 pending = self._track_unproven_writers(tracker) if tracker is not None else ()
                 self._closed = True
             if tracker is not None and pending:
-                unsent = self._sender_endpoints - self._cancelled_sender_endpoints
+                endpoints = (
+                    {self._sleep_sender_info[1][rank] for _, rank in pending}
+                    if self._sleep_sender_info
+                    else self._sender_endpoints
+                )
+                unsent = endpoints - self._cancelled_sender_endpoints
                 if unsent:
                     sent = self._receiver.send_cancel_to_senders(
                         self.disagg_request_id, unsent, nonblocking=True
@@ -7855,6 +8052,7 @@ class TransferWorker:
     def has_pending_sleep_work(self) -> bool:
         tracker = self._receiver._sleep_tracker
         if tracker:
+            self._receiver._drain_writer_rejections()
             tracker.progress_drain(self._receiver)
         return bool(tracker)
 
@@ -7899,7 +8097,7 @@ class TransferWorker:
             single_dp_group = Sender._is_single_dp_group(sender)
             for info in retired_unused_infos:
                 terminal_unclaimed = info.context_first or single_dp_group
-                if getattr(info, "wants_no_submission_result", False):
+                if info.wants_no_submission_result or info.sleep_aware:
                     sender._send_no_submission(info, terminal=terminal_unclaimed)
                 elif terminal_unclaimed:
                     logger.warning(
@@ -8527,6 +8725,12 @@ class TransferWorker:
         if getattr(self, "_shutdown_prepared", False):
             return
         self.request_shutdown()
+        receiver = getattr(self, "_receiver", None)
+        if receiver is not None and getattr(self, "kv_sleep_enabled", False):
+            tracker = receiver._sleep_tracker
+            if tracker:
+                # Keep the listeners and pools alive until closed receives retire.
+                tracker.wait_for_retirement(receiver, time.monotonic() + _SLEEP_DRAIN_TIMEOUT_S)
         recovery_stop = getattr(self, "_agent_recovery_stop", None)
         if recovery_stop is not None:
             recovery_stop.set()
@@ -8553,7 +8757,6 @@ class TransferWorker:
         sender = getattr(self, "_sender", None)
         if sender is not None:
             sender.shutdown()
-        receiver = getattr(self, "_receiver", None)
         if receiver is not None:
             receiver.shutdown()
         if rank_info_server is not None:

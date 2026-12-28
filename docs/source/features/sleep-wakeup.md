@@ -315,7 +315,9 @@ including resident peers. The sleeping worker checks its own setting at startup
 and each known context rank's progress mode before release. If a peer fails
 this check, restart it with shared UCX progress and route a request through
 its bootstrap address before retrying release. The request refreshes the
-peer's registration even if the address stayed the same.
+peer's registration even if the address stayed the same. A successful new
+registration drops incompatible cached routes marked for refresh. Returning
+workers must register again before they can receive another request.
 
 Weights-only sleep does not require this opt-in or a change to the default
 eight UCX threads.
@@ -334,8 +336,8 @@ each rank registers the remapped hot pools, including sparse DRAM pools.
 The preserved cold host tier is outside the transfer page table. The default
 transport rebuild budget is `cache_transceiver_config.kv_transfer_timeout_ms`
 (60,000 ms by default). Set this timeout above the time needed to register the
-restored pools. An explicit wake deadline replaces this budget and also bounds
-publication. If registration overruns its deadline, the worker terminates all
+restored pools. The protobuf client separately limits a resume call to 180 seconds.
+If registration overruns its deadline, the worker terminates all
 ranks in the group because native registration cannot be cancelled safely.
 
 Ordinary registration uses the two-frame v6 handshake. After a remap, decode
@@ -348,8 +350,9 @@ PACT physical ownership, the FP4 MLA ownership bridge and exported KV fabric
 mappings cannot be parked. While serving, decode retries cancellations it could
 not queue. Preparation retries all unresolved cancellations until the five-second
 drain deadline and limits replacement probes to available file descriptors.
-A matching terminal result, quiescence acknowledgement or fresh reply proving
-that a different instance now owns the original rank endpoint retires a writer.
+A matching terminal result or a quiescence acknowledgement from the original
+writer retires a write. A new instance on the same endpoint triggers discovery
+for future requests. Earlier writes still require proof of retirement.
 Silence leaves the pools mapped. Decode tracks up to 4,096
 unresolved request and rank pairs, including live writers that have yet to
 confirm retirement. If another pair exceeds that limit, receives

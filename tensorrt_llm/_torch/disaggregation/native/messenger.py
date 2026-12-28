@@ -175,6 +175,16 @@ class ZMQMessenger(MessengerInterface):
         finally:
             self._lock.release()
 
+    def try_receive(self) -> list[bytes] | None:
+        """Read one reply without racing a concurrent cancellation send."""
+        with self._lock:
+            if self._closed:
+                return None
+            try:
+                return self._socket.recv_multipart(flags=zmq.DONTWAIT)
+            except zmq.Again:
+                return None
+
     def receive(self, timeout_ms: Optional[int] = None) -> list[bytes]:
         if timeout_ms is not None and not self._socket.poll(timeout_ms, zmq.POLLIN):
             raise TimeoutError("Timed out waiting for a peer response")

@@ -298,6 +298,13 @@ def _launch_rules() -> list[dict]:
         *_dwdp_launch_rules(),
         *_encoder_parallel_launch_rules(),
         {
+            "if": _is_set_to(
+                "cache_transceiver_config", _required_property("enable_kv_sleep", {"const": True})
+            ),
+            # An enclosing server block may supply a missing sleep config.
+            "then": {"properties": {"sleep_config": {"type": "object"}}},
+        },
+        {
             "if": _is_set_to("kv_cache_config", defer),
             "then": {
                 "properties": {
@@ -322,6 +329,17 @@ def _cross_field_rules(definitions: dict) -> None:
     def when(condition: dict, then: dict) -> dict:
         return {"if": condition, "then": then}
 
+    definitions["CacheTransceiverConfig"].setdefault("allOf", []).append(
+        when(
+            _is_set_to("enable_kv_sleep", {"const": True}),
+            {
+                "properties": {
+                    "transceiver_runtime": {"not": {"const": "CPP"}},
+                    "backend": {"enum": [None, "DEFAULT", "NIXL"]},
+                }
+            },
+        )
+    )
     # RemoteCacheConfig.validate_remote_cache() and RemoteDonorConfig._check_ranks().
     definitions["RemoteCacheConfig"]["anyOf"] = [
         {"required": ["donor"], "properties": {"donor": {"type": "object"}}},

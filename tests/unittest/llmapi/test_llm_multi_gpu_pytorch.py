@@ -458,12 +458,14 @@ def test_tp2_nixl_kv_sleep(monkeypatch: pytest.MonkeyPatch, bounce_mb: int,
             tensor_parallel_size=2,
             load_format="dummy",
             max_batch_size=1,
-            max_num_tokens=32,
+            max_num_tokens=96 if preserve else 32,
+            attn_backend="FLASHINFER" if preserve else "TRTLLM",
             dtype="bfloat16",
             max_seq_len=max_tokens,
             kv_cache_config=KvCacheConfig(
                 use_kv_cache_manager_v2=True,
-                enable_block_reuse=False,
+                enable_block_reuse=preserve and enable_sleep,
+                tokens_per_block=64,
                 host_cache_size=2 *
                 pool_bytes if preserve and enable_sleep else None,
                 max_tokens=max_tokens),
@@ -508,6 +510,14 @@ def test_tp2_nixl_kv_sleep(monkeypatch: pytest.MonkeyPatch, bounce_mb: int,
             return list(tokens)
 
         expected = handoff(1 << 40)
+
+        def cached_prefix() -> int:
+            result = llm.generate(list(range(65)),
+                                  SamplingParams(max_tokens=1, temperature=0.0))
+            return result.cached_tokens
+
+        if preserve:
+            assert cached_prefix() == 0
         old_endpoint = llm._executor.get_disaggregated_params(
         )["ctx_info_endpoint"]
         assert old_endpoint
@@ -541,6 +551,8 @@ def test_tp2_nixl_kv_sleep(monkeypatch: pytest.MonkeyPatch, bounce_mb: int,
             assert llm.get_memory_status().state == "running"
             assert llm._executor.get_disaggregated_params(
             )["ctx_info_endpoint"] == old_endpoint
+            if preserve:
+                assert cached_prefix() >= 64
             assert handoff((1 << 40) + 1 + cycle) == expected
             if preserve:
                 if cycle == 0:

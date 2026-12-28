@@ -138,19 +138,24 @@ def register_with_deadline(
     elif started >= deadline:
         raise TimeoutError("Standby wake deadline expired before transport registration")
     result: Future[None] = Future()
+    finished_at = None
 
     def register() -> None:
+        nonlocal finished_at
         try:
             # CUDA device selection is thread-local.
             torch.cuda.set_device(device_id)
             register_pools()
-            result.set_result(None)
         except BaseException as error:
+            finished_at = time.monotonic()
             result.set_exception(error)
+        else:
+            finished_at = time.monotonic()
+            result.set_result(None)
 
     threading.Thread(target=register, daemon=True, name="kv-transport-register").start()
-    completed, _ = wait((result,), timeout=max(0.0, deadline - time.monotonic()))
-    if not completed or time.monotonic() >= deadline:
+    wait((result,), timeout=max(0.0, deadline - time.monotonic()))
+    if finished_at is None or finished_at >= deadline:
         # Native registration cannot be cancelled while it owns KV memory.
         from tensorrt_llm._torch.pyexecutor.hang_detector import propagate_hard_kill
 

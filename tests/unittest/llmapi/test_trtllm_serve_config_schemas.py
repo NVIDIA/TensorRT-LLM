@@ -429,6 +429,25 @@ _COLD_PAGE_FORMAT_CASES = [
         ),
         (
             generator.SERVE_SCHEMA,
+            {"sleep_config": None, "cache_transceiver_config": {"enable_kv_sleep": True}},
+            False,
+        ),
+        (
+            generator.DISAGG_SCHEMA,
+            {
+                "generation_servers": {
+                    "cache_transceiver_config": {"enable_kv_sleep": True, "backend": "MPI"}
+                }
+            },
+            False,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {"cache_transceiver_config": {"enable_kv_sleep": True, "transceiver_runtime": "CPP"}},
+            False,
+        ),
+        (
+            generator.SERVE_SCHEMA,
             {"cache_transceiver_config": {"enable_kv_sleep": "invalid"}},
             False,
         ),

@@ -704,12 +704,17 @@ class GenerationExecutorProxy(GenerationExecutor):
         # Create RPC client after workers are started (worker starts RPC server)
         self.rpc_client = RPCClient(self.rpc_addr, hmac_key=self.hmac_key)
         try:
+            # A worker may have exited after READY but before its client was installed.
+            if self._engine_dead:
+                raise EngineDeadError(self._fatal_error)
             if self._control_addr is not None:
                 self._connect_control(self._control_addr, self.hmac_key)
+                if self._engine_dead:
+                    raise EngineDeadError(self._fatal_error)
             _validate_serve_engine_prompt_tail(prompt_tail,
                                                self._serve_engine_wire_mode,
                                                self.peer_protocol_minor)
-        except (StrictProtoWireError, ValueError):
+        except (StrictProtoWireError, ValueError, EngineDeadError):
             try:
                 self.shutdown()
             except Exception as exc:  # noqa: BLE001 - preserve the negotiation error
@@ -1051,6 +1056,11 @@ class GenerationExecutorProxy(GenerationExecutor):
                 self._results.values())
         if not already_dead:
             dead_error = EngineDeadError(error)
+            for client in (getattr(self, "rpc_client",
+                                   None), self._proto_admin_client,
+                           self._proto_control_client):
+                if client is not None:
+                    client.fail(lambda: EngineDeadError(error))
             # Snapshot to avoid mutation-during-iteration; deduplicate across
             # both concurrent mapping transitions and subsequent shutdown().
             self._fail_results_once(pending_results,
@@ -3117,6 +3127,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                 ``wakeup``), or if ``unique_reply_rank`` or ``target_ranks``
                 are provided.
         """
+        if getattr(self, "_engine_dead", False):
+            raise EngineDeadError(getattr(self, "_fatal_error", None))
         if self._proto_admin_client is not None and method in ("sleep",
                                                                "wakeup"):
             _check_collective_rpc_guard(self.model_world_size,

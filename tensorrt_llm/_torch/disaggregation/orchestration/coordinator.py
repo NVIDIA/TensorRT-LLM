@@ -995,15 +995,13 @@ class DisaggTransferCoordinator:
     def _align_sync_receive_failures(self, admitted: List[LlmRequest]) -> None:
         """Share blocking receive failures across the ranks of a generation batch.
 
-        Without attention DP, every TP and CP rank must agree before decode.
-        Attention DP groups schedule independently, so each group gathers only across CP.
-        Skip the gather if independent first-stage schedulers can admit different requests
-        across CP ranks in the pipeline loop.
+        Pipeline stages share their schedule. Independent attention-DP schedulers
+        can admit different batches, so those stages agree within each pipeline.
         """
-        if self._enable_attention_dp and self._dist.tp_size > 1 and self._dist.pp_size > 1:
-            return
-        gather = self._gen_batch_gather()
-        if gather is None:
+        pp = self._dist.pp_size > 1
+        independent = self._enable_attention_dp and self._dist.tp_size > 1 and pp
+        gather = None if independent else self._gen_batch_gather()
+        if gather is None and not pp:
             return
         local_failed_ids = [
             req.py_request_id for req in admitted if req.state == LlmRequestState.DISAGG_TRANS_ERROR
@@ -1014,7 +1012,10 @@ class DisaggTransferCoordinator:
             if req.state == LlmRequestState.DISAGG_TRANS_ERROR
             and self._has_observed_transfer_timeout(req)
         ]
-        outcomes = gather((local_failed_ids, local_timeouts), small_payload=True)
+        local = (local_failed_ids, local_timeouts)
+        outcomes = gather(local, small_payload=True) if gather is not None else [local]
+        if pp:
+            outcomes = [item for stage in self._dist.pp_allgather(outcomes) for item in stage]
         failed_ids = {rid for peer_failed, _ in outcomes for rid in peer_failed}
         timed_out_ids = {rid for _, peer_timed_out in outcomes for rid in peer_timed_out}
         for req in admitted:

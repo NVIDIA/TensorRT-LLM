@@ -67,6 +67,14 @@ def test_worker_drain_retains_registration_until_shutdown(worker: TransferWorker
 def test_worker_drain_refusal_preserves_registration_and_can_retry(worker: TransferWorker) -> None:
     agent = worker._agent
     registered = worker._registered_mem.copy()
+    worker.kv_sleep_enabled = True
+    tracker = worker._receiver._sleep_tracker
+    tracker.wait_for_retirement.side_effect = RuntimeError("writer still active")
+    with pytest.raises(RuntimeError, match="writer still active"):
+        worker.prepare_shutdown()
+    worker._receiver.shutdown.assert_not_called()
+    worker._sender.shutdown.assert_not_called()
+    tracker.wait_for_retirement.side_effect = None
     worker._retirement_watchdog.require_retired.side_effect = RuntimeError("DMA still active")
     with pytest.raises(RuntimeError, match="DMA still active"):
         worker.prepare_shutdown()
@@ -425,6 +433,29 @@ def test_sleep_preserves_nixl_progress(
             transfer.TransferWorkerConfig(manager, 0, "peer", enable_kv_sleep=True)
     else:
         assert "engine_config" not in agent.call_args.kwargs
+
+
+def test_registration_finishes_before_waiter_resumes(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.disaggregation.native import registration
+
+    clock = [1.0]
+    wait = registration.wait
+
+    def delayed_wait(
+        futures: Iterable[Future], *, timeout: float
+    ) -> tuple[set[Future], set[Future]]:
+        result = wait(futures, timeout=timeout)
+        clock[0] = 5.0
+        return result
+
+    monkeypatch.setattr("torch.cuda.set_device", Mock())
+    monkeypatch.setattr(registration, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(registration, "wait", delayed_wait)
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor.hang_detector.propagate_hard_kill",
+        Mock(side_effect=AssertionError("completed registration must not kill the group")),
+    )
+    registration.register_with_deadline(lambda: None, 0, deadline=4.0)
 
 
 @pytest.mark.parametrize("budget,expires", [(0.15, True), (120.0, False)])

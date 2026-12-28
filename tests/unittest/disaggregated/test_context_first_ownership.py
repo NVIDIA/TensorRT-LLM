@@ -356,8 +356,13 @@ def test_context_first_cancel_settles_published_destination_without_sender_sessi
     request_dealer = Mock()
     request_dealer.send.side_effect = sender._handle_cancel_session
     receiver._get_or_connect_dealer = Mock(return_value=request_dealer)
+
+    def deliver_ack(frames: list[bytes]) -> bool:
+        receiver._process_session_quiesced(frames)
+        return True
+
     result_dealer = Mock()
-    result_dealer.send.side_effect = receiver._process_session_quiesced
+    result_dealer.try_send.side_effect = deliver_ack
     sender._get_or_connect_thread_dealer = Mock(return_value=result_dealer)
 
     assert rx.cancel()

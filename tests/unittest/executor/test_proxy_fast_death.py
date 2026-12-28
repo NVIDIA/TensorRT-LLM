@@ -134,6 +134,56 @@ def test_handle_worker_death_broadcasts_event_driven():
     assert proxy._error_queue.get_nowait() is cause
 
 
+def test_worker_death_interrupts_protobuf_wakeup() -> None:
+    from tensorrt_llm.executor.rpc.rpc_common import get_unique_ipc_addr
+    from tensorrt_llm.executor.zmq_wire.control import ZmqControlClient
+
+    proxy = _bare_proxy()
+    proxy.model_world_size = 2
+    client = ZmqControlClient(get_unique_ipc_addr(), b"k" * 32)
+    proxy._proto_admin_client = client
+    try:
+        (pending,) = proxy.collective_rpc("wakeup", non_block=True)
+        proxy._fatal_error = RuntimeError("worker died")
+        proxy._mark_engine_dead(proxy._fatal_error)
+        with pytest.raises(EngineDeadError, match="worker died"):
+            pending.result(timeout=2)
+        with pytest.raises(EngineDeadError, match="worker died"):
+            proxy.collective_rpc("wakeup")
+    finally:
+        client.close()
+
+
+def test_worker_death_fails_pending_and_new_control_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    from tensorrt_llm.executor.rpc import RPCClient
+    from tensorrt_llm.executor.rpc.rpc_common import get_unique_ipc_addr
+
+    proxy = _bare_proxy()
+    proxy._error_queue = _queue.Queue()
+    sent = threading.Event()
+
+    async def send(request: object) -> None:
+        sent.set()
+
+    with RPCClient(get_unique_ipc_addr(), hmac_key=b"k" * 32) as client:
+        proxy.rpc_client = client
+        monkeypatch.setattr(client._client_socket, "put_async", send)
+        stale_loop = asyncio.new_event_loop()
+        client._pending_futures["stale"] = (stale_loop.create_future(), stale_loop)
+        stale_loop.close()
+        pending = client.wakeup().remote_future()
+        assert sent.wait(2)
+        proxy._handle_worker_death(RuntimeError("worker died"))
+        del client._pending_futures["stale"]
+        with pytest.raises(EngineDeadError, match="worker died"):
+            pending.result(timeout=2)
+        with pytest.raises(EngineDeadError, match="worker died"):
+            client.wakeup().remote()
+        assert not client._pending_futures
+
+
 def test_register_worker_processes_with_session_reuse_factory(monkeypatch):
     """Session reuse replaces proxy.MpiPoolSession with a factory function."""
     pool_session = object()

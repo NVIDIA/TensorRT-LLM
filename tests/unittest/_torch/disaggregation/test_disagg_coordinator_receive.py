@@ -261,6 +261,7 @@ def _cp_dist(
         world_size=world_size,
         gathered=[],
     )
+    dist.pp_allgather = lambda outcomes: [outcomes, [([1], [])]]
     dist.cp_allgather = cp_allgather
     dist.tp_allgather = lambda obj: [obj]
     return dist
@@ -372,9 +373,18 @@ def test_sync_receive_failure_gather_under_attention_dp_follows_pp_scheduling(
     assert dist.gathered == ([([], [])] if gathers else [])
     assert req.state == (
         LlmRequestState.DISAGG_TRANS_ERROR
-        if gathers
+        if gathers or pp_size > 1
         else LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
     )
+
+
+def test_sync_receive_pp_peer_failure_stops_decode(sync_mode: None) -> None:
+    dist = _cp_dist([], pp_size=2)
+    h = CoordinatorHarness(dist=dist)
+    req = _gen_init(h, 1)
+    h.coordinator.receive_gen_init([req])
+    assert req.state == LlmRequestState.DISAGG_TRANS_ERROR
+    assert h.effects.failed == [(_GEN_ERROR_MSG, [req], False)]
 
 
 def test_sync_receive_without_cp_does_not_gather(sync_mode) -> None:

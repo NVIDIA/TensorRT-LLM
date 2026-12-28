@@ -258,7 +258,7 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
             f"agent_buffer_size_mb={agent_buffer_size_mb} "
             f"agent_bounce_params={agent_bounce_params or {}} "
             f"progress_thread_delay_us={progress_thread_delay_us} "
-            f"num_workers={resolved_num_workers or 'default'} "
+            f"num_workers={self.num_workers} "
             f"enable_numa_affinity={enable_numa_affinity} "
             f"numa_node={self.numa_node} "
             f"UCX_TLS={os.environ.get('UCX_TLS', '<unset>')} "

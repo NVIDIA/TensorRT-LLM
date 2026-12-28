@@ -130,11 +130,17 @@ class _UnprovenWriter:
     endpoints: set[str] = field(default_factory=set)
     sender: tuple[str, str] | None = None  # Instance and endpoint at publication.
 
+    def cancel_proof(self) -> tuple[str, bytes] | None:
+        if self.sender is None:
+            return None
+        return self.sender[0], next(iter(self.tokens))[1]
+
 
 @dataclass
 class _ClosedCancel:
     endpoints: set[str]
     receiver_identity: tuple[str, int]
+    writer: tuple[str, bytes] | None
 
 
 class _CancelRetries:
@@ -239,6 +245,29 @@ class SleepWriterTracker:
             if not self.pending:
                 self._changed.notify_all()
 
+    def acknowledge(self, rid: int, rank: int, token: bytes | None) -> None:
+        with self._changed:
+            record = self.pending.get((rid, rank))
+            if record is None:
+                return
+            if record.sender is not None and not any(t == token for _, t in record.tokens):
+                return
+            self.quiesced(rid, rank)
+
+    def rejected_writer(self, rid: int, rank: int, token: bytes, endpoint: str) -> str | None:
+        from .transfer import WriteMetaType
+
+        with self._changed:
+            record = self.pending.get((rid, rank))
+            if (
+                record is not None
+                and record.sender is not None
+                and record.sender[1] == endpoint
+                and (WriteMetaType.KV, token) in record.tokens
+            ):
+                return record.sender[0]
+        return None
+
     def retire(
         self,
         unique_rid: int,
@@ -269,7 +298,9 @@ class SleepWriterTracker:
             for key in keys:
                 record = self.pending.get(key)
                 if record is not None and (missing := record.endpoints & endpoints):
-                    self.cancels.closed[key] = _ClosedCancel(missing, record.receiver_identity)
+                    self.cancels.closed[key] = _ClosedCancel(
+                        missing, record.receiver_identity, record.cancel_proof()
+                    )
 
     def exclude_writer_endpoints(self, unused: set[str]) -> None:
         """Keep routes to writers whose physical retirement is still unconfirmed."""
@@ -278,17 +309,20 @@ class SleepWriterTracker:
                 unused.difference_update(record.endpoints)
 
     def retry(self, receiver: Receiver, *, force: bool = False) -> bool:
-        targets: dict[tuple[int, tuple[str, int]], set[str]] = {}
+        targets: dict[tuple[int, tuple[str, int], tuple[str, bytes] | None], set[str]] = {}
         with self._changed:
             now = time.monotonic()
             if not force and now < self._next_retry:
                 return False
             self._next_retry = now + self._WAIT_SECONDS
             for (rid, _), record in self.pending.items():
-                targets.setdefault((rid, record.receiver_identity), set()).update(record.endpoints)
-        for (rid, identity), endpoints in targets.items():
+                writer = record.cancel_proof()
+                targets.setdefault((rid, record.receiver_identity, writer), set()).update(
+                    record.endpoints
+                )
+        for (rid, identity, writer), endpoints in targets.items():
             receiver.send_cancel_to_senders(
-                rid, endpoints, nonblocking=True, receiver_identity=identity
+                rid, endpoints, nonblocking=True, receiver_identity=identity, writer=writer
             )
 
         return True
@@ -364,8 +398,9 @@ class SleepWriterTracker:
                             or record.sender[0].encode() == name
                         ):
                             continue
+                        # The old worker may still have native writes in flight after
+                        # releasing its listener. Rediscover it only for future work.
                         receiver.invalidate_sender_locked(record.sender[0], endpoint)
-                        self.quiesced(*key)
         except (TimeoutError, zmq.ZMQError):
             # Silence is not proof of retirement.
             pass
@@ -375,6 +410,8 @@ class SleepWriterTracker:
 
     def wait_for_retirement(self, receiver: Receiver, deadline: float) -> None:
         while True:
+            if self.pending:
+                receiver._drain_writer_rejections()
             with self._changed:
                 self.check_overflow()
                 if not self.pending:

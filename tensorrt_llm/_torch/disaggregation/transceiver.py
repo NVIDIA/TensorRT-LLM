@@ -1825,7 +1825,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
 
     @cached_property
     def _prefilling_rids(self) -> set[int]:
-        """Selected destinations that do not yet have a send session."""
+        """Generation-first destinations waiting for peers or prefilling before send."""
         return set()
 
     def _get_or_create_send_session(self, req: LlmRequest) -> Optional[TxSession]:
@@ -1892,7 +1892,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         transfer session, cancelled receive (and its fence) or pending
         cancellation intent may still own pool memory or await a peer.
         """
-        return not self._has_pending_transfers()
+        return not (self._has_pending_transfers() or self._transfer_worker.has_pending_sleep_work())
 
     def _has_pending_transfers(self) -> bool:
         return bool(
@@ -3469,6 +3469,11 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             rid = get_unique_rid(req)
             if rid not in self._send_sessions:
                 self._wait_reqs[rid] = req
+                if (
+                    req.py_disaggregated_params.schedule_style
+                    == DisaggScheduleStyle.GENERATION_FIRST
+                ):
+                    self._prefilling_rids.add(rid)
                 req.state = LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER
 
         # Nothing waiting on any rank, so skip the consensus. The waiting set is the same on every
@@ -3492,8 +3497,6 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         ]
         for rid in self._ctx_consensus(local_ready):
             req = self._wait_reqs.pop(rid)
-            if req.py_disaggregated_params.schedule_style == DisaggScheduleStyle.GENERATION_FIRST:
-                self._prefilling_rids.add(rid)
             req.state = LlmRequestState.CONTEXT_INIT
 
     def _check_compatible(self) -> None:

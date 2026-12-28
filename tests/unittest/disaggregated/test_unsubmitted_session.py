@@ -116,8 +116,10 @@ def _assert_session_ack(sender: transfer_mod.Sender) -> None:
     assert sender._send_session_quiesced(marker)
     sender._get_or_connect_thread_dealer.assert_called_with("tcp://gen:1234")
     dealer = sender._get_or_connect_thread_dealer.return_value
-    dealer.send.assert_called_once_with([transfer_mod.MessageType.SESSION_QUIESCED, b"7", b"401"])
-    dealer.send.reset_mock()
+    dealer.try_send.assert_called_once_with(
+        [transfer_mod.MessageType.SESSION_QUIESCED, b"7", b"401"]
+    )
+    dealer.try_send.reset_mock()
     sender._agent.submit_transfer_requests.assert_not_called()
 
 
@@ -126,7 +128,7 @@ def _assert_no_session_ack(sender: transfer_mod.Sender) -> None:
     assert isinstance(marker, transfer_mod._SessionQuiescence)
     assert not sender._send_session_quiesced(marker)
     sender._send_task_queues[0].put(marker)
-    sender._get_or_connect_thread_dealer.return_value.send.assert_not_called()
+    sender._get_or_connect_thread_dealer.return_value.try_send.assert_not_called()
 
 
 @pytest.mark.parametrize("cancel_first", [False, True])
@@ -186,17 +188,18 @@ def test_worker_orders_session_ack_after_piece_reports(
     ack_attempts = 0
     acknowledged = threading.Event()
 
-    def send(message: list[bytes]) -> None:
+    def send(message: list[bytes]) -> bool:
         nonlocal ack_attempts
         if message == acknowledgement:
             ack_attempts += 1
             if ack_fails_once and ack_attempts == 1:
                 assert (401, 0) in sender._pending_session_quiescence
-                raise RuntimeError("ACK delivery failed")
+                return False
         sent.append(message)
         if message == acknowledgement:
             acknowledged.set()
             work_queue.put(None)
+        return True
 
     def run_worker() -> None:
         try:
@@ -205,6 +208,7 @@ def test_worker_orders_session_ack_after_piece_reports(
             errors.put(error)
 
     sender._get_or_connect_thread_dealer.return_value.send.side_effect = send
+    sender._get_or_connect_thread_dealer.return_value.try_send.side_effect = send
     monkeypatch.setattr(transfer_mod.torch.cuda, "set_device", Mock())
     monkeypatch.setattr(transfer_mod.cudart, "cudaSetDevice", Mock(return_value=0))
     monkeypatch.setattr(transfer_mod, "CUASSERT", Mock())

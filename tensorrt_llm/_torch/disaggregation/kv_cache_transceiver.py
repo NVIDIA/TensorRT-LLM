@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional
 if TYPE_CHECKING:
     import torch
 
+    from ..pyexecutor.kv_cache.memory_lifecycle import MemoryRegionParticipant
+
 import tensorrt_llm
 from tensorrt_llm import logger
 from tensorrt_llm._torch.distributed.communicator import Distributed
@@ -358,6 +360,7 @@ class KvCacheTransceiver(ABC):
     # may remain in flight indefinitely and the executor skips its
     # timeout/cancellation sweeps. Implementations must set this attribute.
     kv_transfer_timeout_ms: Optional[int]
+    sleep_participant: Optional["MemoryRegionParticipant"] = None
 
     @property
     def pipeline_transfer_enabled(self) -> bool:
