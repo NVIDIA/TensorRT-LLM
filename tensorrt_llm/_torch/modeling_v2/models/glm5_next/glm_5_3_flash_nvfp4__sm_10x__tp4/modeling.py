@@ -66,6 +66,7 @@ from tensorrt_llm._torch.attention.backends.sparse.glm_kpool import (
     Glm5NextCacheManager,
     Glm5NextMamba2Metadata,
 )
+from tensorrt_llm._torch.kernel_builder import KernelBuilder
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import step_contract_enabled
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
@@ -1114,6 +1115,9 @@ class ModelingV2Glm53FlashNvfp4Sm10xTp4(
             hidden_size=cfg.hidden_size,
             vocab_size=cfg.vocab_size,
         )
+        # The warmup tunes CuTe DSL GEMMs whose tactic kernels build on the build pool's
+        # workers: start them as the warmup's build pass begins.
+        KernelBuilder.get().prestart_workers()
         self.spec_config = getattr(model_config, "spec_config", None)
         # MTP runs in the forward, on the core's MTP layer (in the target's checkpoint and cache
         # manager): the runtime finds no speculative worker and no separate draft model

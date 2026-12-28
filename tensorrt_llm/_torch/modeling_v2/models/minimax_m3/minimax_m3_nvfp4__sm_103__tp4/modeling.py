@@ -1982,6 +1982,9 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
                         f"[M3 prebuild] {path} at {num_tokens} rows: no worker build: {err}"
                     )
         builder = KernelBuilder.get()
+        # The memory-profiling warmup builds its attention kernels on the workers too: start
+        # them as each build pass begins.
+        builder.prestart_workers()
         with builder.build_pass("minimax_m3_prebuild"):
             try:
                 builder.build_kernels(kernels)

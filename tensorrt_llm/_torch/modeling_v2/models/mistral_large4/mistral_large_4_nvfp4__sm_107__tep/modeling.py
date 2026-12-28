@@ -72,6 +72,7 @@ from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+from tensorrt_llm._torch.kernel_builder import KernelBuilder
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import step_contract_enabled
 from tensorrt_llm._torch.modeling_v2.catalog.activation.flashinfer_silu_and_mul import (
@@ -1429,6 +1430,15 @@ class ModelingV2MistralLarge4Nvfp4Sm107Tep(
             hidden_size=cfg.hidden_size,
             vocab_size=cfg.vocab_size,
         )
+        # A context step longer than the indexer's top-k selects its keys with the GVR top-k.
+        # The first such step builds the prefill kernels on the build pool's workers
+        # (gvr_warmup). With skip_indexer_for_short_seqs off, every context step selects.
+        # Start the workers as the warmup's build pass begins.
+        sparse = model_config.sparse_attention_config
+        if model_config.max_num_tokens > cfg.index_topk or not getattr(
+            sparse, "skip_indexer_for_short_seqs", True
+        ):
+            KernelBuilder.get().prestart_workers()
         self.softcap = float(cfg.softmax_tanh_gating)
         self.runtime_hooks = build_tep_runtime_hooks(
             model_config.mapping, use_cuda_graph=model_config.use_cuda_graph
