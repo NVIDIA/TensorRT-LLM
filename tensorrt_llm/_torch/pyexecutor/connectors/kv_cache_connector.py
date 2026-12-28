@@ -2380,11 +2380,12 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         if not self.enable_attention_dp and mpi_world_size() > 1:
             # Each TP rank records its own; see `handle_metadata`.
             matched = int(getattr(req, "py_num_connector_matched_tokens", 0) or 0)
-            # A replayed request's loaded prefix includes its generated tokens.
+            # A replayed request's served prefix (local reuse included) can hold
+            # generated tokens: the whole token list is compared, hashed.
             self._reported_allocations[req.request_id] = (
                 matched,
                 _grouped_pages_key(block_ids_by_layer_group or [block_ids]),
-                hash(tuple(req.get_tokens(0)[:matched])) if matched else 0,
+                hash(tuple(req.get_tokens(0))) if matched else 0,
             )
         if self.scheduler is None:
             return
