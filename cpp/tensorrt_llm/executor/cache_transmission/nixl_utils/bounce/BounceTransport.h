@@ -30,14 +30,19 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <compare>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <future>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <pthread.h>
 #include <shared_mutex>
 #include <string>
 #include <thread>
@@ -158,6 +163,120 @@ struct BounceResult
     std::shared_ptr<BounceDrain> remoteDrain{};
 };
 
+/// One verified contiguous DEVICEMAP host-memory sub-slab (strictly within a single CUDA host
+/// registration chunk) that BounceReceiver may scatter into. Adjacent cuMemHostRegister chunks
+/// remain separate entries so scatters split at every registration boundary.
+struct VerifiedDramSlab
+{
+    std::uint64_t lo{};
+    std::uint64_t hi{};
+    // Signed offset mapping a host virtual address in [lo, hi) to its GPU-accessible device alias
+    // (devPtr = hostPtr + devDelta). Zero on UVA platforms where host and device pointers match.
+    std::int64_t devDelta{};
+};
+
+/// Registered DEVICEMAP DRAM scatter destinations for BounceReceiver, complementing RegisteredVram
+/// (which exclusively owns kVRAM destinations).
+///
+/// Concurrency and lifetime contract (mirrors RegisteredVram):
+///   - Scatter workers hold ReadGuard across destination verification, DMA/kernel launch, and
+///     stream synchronization.
+///   - remove() / removeSlab() take an exclusive writer-preferring lock so deregisterMemory(kDRAM)
+///     blocks until every already-admitted DRAM scatter finishes, and no new scatter can enter while
+///     removal is waiting.
+///   - Unregistered host memory and non-DEVICEMAP host memory are never admitted.
+class VerifiedDramRegistry
+{
+public:
+    class WriterPreferringLock
+    {
+    public:
+        WriterPreferringLock();
+        ~WriterPreferringLock();
+        WriterPreferringLock(WriterPreferringLock const&) = delete;
+        WriterPreferringLock& operator=(WriterPreferringLock const&) = delete;
+
+        void lock_shared();
+        void unlock_shared() noexcept;
+        void lock();
+        void unlock() noexcept;
+
+    private:
+        pthread_rwlock_t mLock{};
+    };
+
+    class ReadGuard
+    {
+    public:
+        ReadGuard(VerifiedDramRegistry const& registry, std::shared_lock<WriterPreferringLock> lock) noexcept
+            : mRegistry(&registry)
+            , mLock(std::move(lock))
+        {
+        }
+
+        ReadGuard(ReadGuard&&) noexcept = default;
+        ReadGuard& operator=(ReadGuard&&) = delete;
+        ReadGuard(ReadGuard const&) = delete;
+        ReadGuard& operator=(ReadGuard const&) = delete;
+
+        [[nodiscard]] bool empty() const noexcept
+        {
+            return mRegistry->mSlabs.empty();
+        }
+
+        [[nodiscard]] std::vector<VerifiedDramSlab> const& slabs() const noexcept
+        {
+            return mRegistry->mSlabs;
+        }
+
+        /// Return the slab covering `addr` (`lo <= addr < hi`), or nullptr if none covers it.
+        /// Runs in O(log S) with zero allocations.
+        [[nodiscard]] VerifiedDramSlab const* findCoveringSlab(std::uint64_t addr) const noexcept;
+
+    private:
+        VerifiedDramRegistry const* mRegistry{nullptr};
+        std::shared_lock<WriterPreferringLock> mLock;
+    };
+
+    /// Verify and register every DEVICEMAP host-memory descriptor in `descs` (no-op unless
+    /// `descs.getType() == MemoryType::kDRAM`). Plain host memory is not admitted.
+    void add(RegisterDescs const& descs, int deviceId);
+
+    /// Verify and register a single host-memory range `[addr, addr + len)` as DEVICEMAP DRAM,
+    /// splitting at CUDA host registration boundaries. No-op if any sub-range is not DEVICEMAP.
+    void addSlab(std::uint64_t addr, std::size_t len, int deviceId);
+
+    /// Remove every `kDRAM` descriptor in `descs`, waiting for any in-flight scatter ReadGuard.
+    void remove(RegisterDescs const& descs);
+
+    /// Remove `[addr, addr + len)` (exact match decrements refcount; non-exact erases every
+    /// overlapping registration), waiting for any in-flight scatter ReadGuard.
+    void removeSlab(std::uint64_t addr, std::size_t len);
+
+    [[nodiscard]] ReadGuard read() const;
+
+private:
+    struct Registration
+    {
+        std::uint64_t addr{};
+        std::size_t bytes{};
+        auto operator<=>(Registration const&) const = default;
+    };
+
+    struct RegistrationEntry
+    {
+        std::size_t count{0};
+        std::vector<VerifiedDramSlab> subSlabs;
+    };
+
+    void eraseLocked(std::uint64_t addr, std::size_t len);
+    void rebuildSlabsLocked();
+
+    mutable WriterPreferringLock mLock;
+    std::map<Registration, RegistrationEntry> mRegistrations;
+    std::vector<VerifiedDramSlab> mSlabs;
+};
+
 /// Shared dependencies used by both roles. Holds the injected channel/agent/arena/exec (borrowed,
 /// not owned), the one CreditScheduler that carves the shared arena for both roles, sendGrants(), the
 /// peer registrations that gate every message carrying a receive token, and the count of messages
@@ -182,6 +301,14 @@ public:
         // Receiver drain mode must give up well before the request timeout so a silent peer cannot
         // stall every other flow for the full lease + quarantine (see CreditScheduler::mDrainTimeout).
         scheduler.setDrainTimeout(std::chrono::milliseconds(std::max(1, cfg.requestTimeoutMs / 2)));
+        // Copy-Engine DMA (cuMemcpyBatchAsync) is enabled by default for gather and scatter so KV
+        // transfers avoid occupying SMs during concurrent model execution. Set
+        // TRTLLM_BOUNCE_USE_COPY_ENGINE=0 to force the batched-copy SM kernel path.
+        if (char const* env = std::getenv("TRTLLM_BOUNCE_USE_COPY_ENGINE");
+            env != nullptr && std::strcmp(env, "0") == 0)
+        {
+            useCopyEngineDma = false;
+        }
     }
 
     BounceContext(BounceContext const&) = delete;
@@ -237,11 +364,16 @@ public:
     std::string selfName;
     BounceConfig cfg;
     int deviceId{};
-    NixlTransferAgent& agent;  // data plane (postXferRequest) + scatter-destination authority (lockRegisteredVram)
-    BounceArena* arena{};      // ONE shared data buffer: receiver grants + local gather both carve regions from it
-    ExecPool* exec{};          // gather/scatter exec contexts (streams/scratch), borrowed per kernel
-    CreditScheduler scheduler; // shared region allocator; internally synchronized
+    NixlTransferAgent& agent;    // data plane (postXferRequest) + scatter-destination authority (lockRegisteredVram)
+    BounceArena* arena{};        // ONE shared data buffer: receiver grants + local gather both carve regions from it
+    ExecPool* exec{};            // gather/scatter exec contexts (streams/scratch), borrowed per kernel
+    CreditScheduler scheduler;   // shared region allocator; internally synchronized
     std::atomic<bool> stop{false};
+    bool useCopyEngineDma{true}; // cuMemcpyBatchAsync gather/scatter (off when TRTLLM_BOUNCE_USE_COPY_ENGINE=0)
+    std::atomic<bool> loggedDmaGather{false};
+    std::atomic<bool> loggedDmaScatter{false};
+    std::atomic<bool> warnedDmaFallback{false};
+    std::atomic<std::uint64_t> dmaCopyOps{0};
 
 private:
     ControlChannel* mChannel{};
@@ -306,6 +438,25 @@ public:
     [[nodiscard]] std::uint64_t copyEngineScatterCount() const noexcept
     {
         return mCopyEngineScatters.load(std::memory_order_relaxed);
+    }
+
+    /// Verified DEVICEMAP DRAM destination registry owned by this receiver.
+    [[nodiscard]] std::shared_ptr<VerifiedDramRegistry> verifiedDramRegistry() const noexcept
+    {
+        return mDramRegistry;
+    }
+
+    /// Register a DEVICEMAP host-memory range as an authorized scatter destination.
+    void registerVerifiedDramSlab(std::uint64_t addr, std::size_t len)
+    {
+        mDramRegistry->addSlab(addr, len, mCtx.deviceId);
+    }
+
+    /// Remove a previously registered DEVICEMAP host-memory scatter destination, waiting for any
+    /// in-flight scatter to complete before returning.
+    void deregisterVerifiedDramSlab(std::uint64_t addr, std::size_t len)
+    {
+        mDramRegistry->removeSlab(addr, len);
     }
 
 private:
@@ -420,6 +571,7 @@ private:
     std::atomic<std::uint64_t> mOrderedScatters{0};
     std::atomic<std::uint64_t> mCopyEngineScatters{0};
     std::atomic<bool> mWarnedCopyEngineFallback{false};
+    std::shared_ptr<VerifiedDramRegistry> mDramRegistry{std::make_shared<VerifiedDramRegistry>()};
 };
 
 /// Sender role ([S]): submit() announces a WRITE via WANT; GRANT -> gather into a local arena region
@@ -696,7 +848,7 @@ public:
 
     /// Submit a WRITE of (src -> dst) descriptors to `peer`. Returns a future that resolves
     /// {kSUCCESS} once every chunk is scattered+ACKed, or {kFAILURE, reason} on error/shutdown.
-    /// Every dst descriptor must lie in VRAM that `peer` registered through
+    /// Every dst descriptor must lie in VRAM or DEVICEMAP DRAM that `peer` registered through
     /// NixlTransferAgent::registerMemory; otherwise the peer NACKs and the future resolves kFAILURE.
     /// Resolves kFAILURE (kPeerDropped) at once when `peer` is not registered, or was forgotten or
     /// re-registered since submit read its receive token. An empty plan resolves kSUCCESS and a plan
@@ -730,6 +882,25 @@ public:
     [[nodiscard]] std::uint64_t copyEngineScatterCount() const noexcept
     {
         return mReceiver.copyEngineScatterCount();
+    }
+
+    /// Verified DEVICEMAP DRAM destination registry owned by this transport's receiver.
+    [[nodiscard]] std::shared_ptr<VerifiedDramRegistry> verifiedDramRegistry() const noexcept
+    {
+        return mReceiver.verifiedDramRegistry();
+    }
+
+    /// Register a DEVICEMAP host-memory range as an authorized scatter destination.
+    void registerVerifiedDramSlab(std::uint64_t addr, std::size_t len)
+    {
+        mReceiver.registerVerifiedDramSlab(addr, len);
+    }
+
+    /// Remove a previously registered DEVICEMAP host-memory scatter destination, waiting for any
+    /// in-flight scatter to complete before returning.
+    void deregisterVerifiedDramSlab(std::uint64_t addr, std::size_t len)
+    {
+        mReceiver.deregisterVerifiedDramSlab(addr, len);
     }
 
     /// Stop threads, fail any in-flight requests, and join. Idempotent.

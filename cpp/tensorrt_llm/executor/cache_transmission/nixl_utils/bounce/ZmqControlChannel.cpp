@@ -25,7 +25,9 @@
 #include "tensorrt_llm/common/tllmException.h"
 
 #include <array>
+#include <cctype>
 #include <chrono>
+#include <cstdint>
 #include <string_view>
 #include <utility>
 
@@ -71,6 +73,45 @@ std::string dealerRoutingId(std::string const& selfName)
 std::string_view peerName(std::string_view routingId)
 {
     return routingId.substr(0, routingId.rfind(kRoutingIdSeparator));
+}
+
+// Validate a bracketed IPv6 TCP endpoint of the form "tcp://[<addr>]:<port>" where <addr> is
+// non-empty and free of nested brackets, and <port> is a decimal TCP port in [1, 65535].
+bool isValidBracketedTcpEndpoint(std::string_view endpoint) noexcept
+{
+    constexpr std::string_view kTcpPrefix = "tcp://[";
+    if (!endpoint.starts_with(kTcpPrefix))
+    {
+        return false;
+    }
+    auto const closeBracket = endpoint.find(']', kTcpPrefix.size());
+    if (closeBracket == std::string_view::npos || closeBracket == kTcpPrefix.size())
+    {
+        return false;
+    }
+    if (endpoint.substr(kTcpPrefix.size(), closeBracket - kTcpPrefix.size()).find('[') != std::string_view::npos)
+    {
+        return false;
+    }
+    if (closeBracket + 2 > endpoint.size() || endpoint[closeBracket + 1] != ':')
+    {
+        return false;
+    }
+    auto const port = endpoint.substr(closeBracket + 2);
+    if (port.empty() || port.size() > 5)
+    {
+        return false;
+    }
+    std::uint32_t portNum = 0;
+    for (char const c : port)
+    {
+        if (!std::isdigit(static_cast<unsigned char>(c)))
+        {
+            return false;
+        }
+        portNum = portNum * 10u + static_cast<std::uint32_t>(c - '0');
+    }
+    return portNum >= 1u && portNum <= 65535u;
 }
 } // namespace
 
@@ -125,15 +166,26 @@ bool ZmqControlChannel::addPeer(std::string const& peer, std::string const& endp
     {
         TLLM_THROW("ZmqControlChannel(%s): peer %s requires a non-empty endpoint", mSelfName.c_str(), peer.c_str());
     }
+    bool const hasBracket = endpoint.find('[') != std::string::npos || endpoint.find(']') != std::string::npos;
+    bool const isIpv6Endpoint = isValidBracketedTcpEndpoint(endpoint);
+    if (hasBracket && !isIpv6Endpoint)
+    {
+        TLLM_THROW("ZmqControlChannel(%s): peer %s has an invalid bracketed IPv6 endpoint: %s", mSelfName.c_str(),
+            peer.c_str(), endpoint.c_str());
+    }
     try
     {
         zmq::socket_t dealer(mCtx, zmq::socket_type::dealer);
         dealer.set(zmq::sockopt::routing_id, dealerRoutingId(mSelfName)); // the peer's recv() reports our name
         dealer.set(zmq::sockopt::linger, 0);
         dealer.set(zmq::sockopt::sndhwm, kSendHwm); // bound the queue; full -> sendTo drops (never blocks)
-        // Enable IPv6 unconditionally (off by default in zmq) so a DEALER can connect to an IPv6 peer
-        // endpoint; harmless when the endpoint is IPv4. Mirrors ucx_utils' connect socket.
-        dealer.set(zmq::sockopt::ipv6, 1);
+        // Enable ZMQ_IPV6 only for bracketed IPv6 TCP endpoints. On hosts where AF_INET6 is disabled
+        // or IPv4-mapped IPv6 routing is unavailable, setting ZMQ_IPV6=1 on an IPv4 DEALER prevents
+        // connecting to an IPv4 peer ROUTER.
+        if (isIpv6Endpoint)
+        {
+            dealer.set(zmq::sockopt::ipv6, 1);
+        }
         dealer.connect(endpoint);
         mDealers.emplace(peer, std::move(dealer));
         return true;
@@ -143,6 +195,17 @@ bool ZmqControlChannel::addPeer(std::string const& peer, std::string const& endp
         TLLM_THROW(
             "ZmqControlChannel(%s): peer %s has an invalid endpoint: %s", mSelfName.c_str(), peer.c_str(), e.what());
     }
+}
+
+int ZmqControlChannel::peerIpv6OptionForTest(std::string const& peer) const
+{
+    std::lock_guard<std::mutex> lk(mMu);
+    auto it = mDealers.find(peer);
+    if (it == mDealers.end())
+    {
+        return -1;
+    }
+    return it->second.get(zmq::sockopt::ipv6);
 }
 
 void ZmqControlChannel::removePeer(std::string const& peer)

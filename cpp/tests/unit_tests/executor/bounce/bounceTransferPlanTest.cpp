@@ -91,10 +91,26 @@ TEST(BounceTransferPlan, DescExactlyChunkSizeIsOneChunk)
     EXPECT_EQ(plan.chunks()[0].totalBytes, 256u);
 }
 
-TEST(BounceTransferPlan, DescLargerThanChunkThrows)
+TEST(BounceTransferPlan, DescLargerThanChunkSplitsAcrossChunks)
 {
-    EXPECT_ANY_THROW(
-        (void) b::BounceTransferPlan::build(makeDescs({{0x1000, 257, 0}}), makeDescs({{0x9000, 257, 0}}), 256, 64));
+    auto plan = b::BounceTransferPlan::build(makeDescs({{0x1000, 257, 0}}), makeDescs({{0x9000, 257, 0}}), 256, 64);
+    ASSERT_EQ(plan.numChunks(), 2u);
+    EXPECT_EQ(plan.totalBytes(), 257u);
+    EXPECT_EQ(plan.totalDescs(), 1u);
+
+    auto const& c0 = plan.chunks()[0];
+    ASSERT_EQ(c0.srcPtrs.size(), 1u);
+    EXPECT_EQ(c0.srcPtrs[0], 0x1000u);
+    EXPECT_EQ(c0.dstPtrs[0], 0x9000u);
+    EXPECT_EQ(c0.sizes[0], 256u);
+    EXPECT_EQ(c0.totalBytes, 256u);
+
+    auto const& c1 = plan.chunks()[1];
+    ASSERT_EQ(c1.srcPtrs.size(), 1u);
+    EXPECT_EQ(c1.srcPtrs[0], 0x1100u);
+    EXPECT_EQ(c1.dstPtrs[0], 0x9100u);
+    EXPECT_EQ(c1.sizes[0], 1u);
+    EXPECT_EQ(c1.totalBytes, 1u);
 }
 
 TEST(BounceTransferPlan, MaxChunkSizeBytesAboveU32Throws)

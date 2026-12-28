@@ -16,6 +16,7 @@
  */
 
 #include "tensorrt_llm/executor/cache_transmission/nixl_utils/bounce/ZmqControlChannel.h"
+#include "tensorrt_llm/common/tllmException.h"
 #include "tensorrt_llm/executor/cache_transmission/nixl_utils/bounce/BounceMessage.h"
 
 #include <gtest/gtest.h>
@@ -55,8 +56,11 @@ TEST(ZmqControlChannel, BidirectionalMessagesOverTcp)
 {
     b::ZmqControlChannel a("agentA");
     b::ZmqControlChannel bch("agentB");
+    EXPECT_EQ(a.peerIpv6OptionForTest("agentB"), -1);
     a.addPeer("agentB", bch.localEndpoint());
     bch.addPeer("agentA", a.localEndpoint());
+    EXPECT_EQ(a.peerIpv6OptionForTest("agentB"), 0);
+    EXPECT_EQ(bch.peerIpv6OptionForTest("agentA"), 0);
 
     // A -> B : WANT(rid=42, chunk sizes [4096, 8192, 1024])
     a.sendTo("agentB",
@@ -250,6 +254,7 @@ TEST(ZmqControlChannel, BidirectionalMessagesOverIPv6)
     // The bound endpoint must be IPv6 (bracketed) — proves the IPv6 bind actually took.
     ASSERT_NE(a->localEndpoint().find('['), std::string::npos) << "expected IPv6 endpoint, got " << a->localEndpoint();
     a->addPeer("v6B", bch->localEndpoint());
+    EXPECT_EQ(a->peerIpv6OptionForTest("v6B"), 1);
 
     a->sendTo(
         "v6B", b::encodeWant(7, kReceiveToken, kRequestToken, std::vector<std::uint32_t>{2048}, a->localEndpoint()));
@@ -263,4 +268,48 @@ TEST(ZmqControlChannel, BidirectionalMessagesOverIPv6)
     ASSERT_TRUE(b::decodeWant(blob, h, sizes, ep));
     EXPECT_EQ(sizes, (std::vector<std::uint32_t>{2048}));
     EXPECT_EQ(ep, a->localEndpoint());
+}
+
+TEST(ZmqControlChannel, IPv4DealerLeavesIpv6DisabledAndCommunicates)
+{
+    b::ZmqControlChannel a("v4A", "tcp://127.0.0.1:*");
+    b::ZmqControlChannel bch("v4B", "tcp://127.0.0.1:*");
+    ASSERT_EQ(bch.localEndpoint().find('['), std::string::npos)
+        << "expected IPv4 endpoint, got " << bch.localEndpoint();
+    ASSERT_TRUE(a.addPeer("v4B", bch.localEndpoint()));
+    EXPECT_EQ(a.peerIpv6OptionForTest("v4B"), 0);
+
+    a.sendTo(
+        "v4B", b::encodeWant(99, kReceiveToken, kRequestToken, std::vector<std::uint32_t>{1024}, a.localEndpoint()));
+    std::string from, blob;
+    ASSERT_TRUE(recvRetry(bch, from, blob, 4000)) << "B never received A's WANT over IPv4";
+    EXPECT_EQ(from, "v4A");
+    b::BounceMsgHeader h{};
+    ASSERT_TRUE(b::decodeHeader(blob, h));
+    EXPECT_EQ(h.msgType, static_cast<std::uint16_t>(b::BounceMsgType::kWANT));
+    EXPECT_EQ(h.requestId, 99u);
+}
+
+TEST(ZmqControlChannel, BracketedIPv6EndpointDetection)
+{
+    b::ZmqControlChannel ch("bracketA");
+    EXPECT_THROW(ch.addPeer("missingClose", "tcp://[::1"), tensorrt_llm::common::TllmException);
+    EXPECT_THROW(ch.addPeer("missingPort", "tcp://[::1]"), tensorrt_llm::common::TllmException);
+    EXPECT_THROW(ch.addPeer("emptyAddr", "tcp://[]:1234"), tensorrt_llm::common::TllmException);
+    EXPECT_THROW(ch.addPeer("emptyPort", "tcp://[::1]:"), tensorrt_llm::common::TllmException);
+    EXPECT_THROW(ch.addPeer("zeroPort", "tcp://[::1]:0"), tensorrt_llm::common::TllmException);
+    EXPECT_THROW(ch.addPeer("overflowPort", "tcp://[::1]:65536"), tensorrt_llm::common::TllmException);
+    EXPECT_THROW(ch.addPeer("alphaPort", "tcp://[::1]:abc"), tensorrt_llm::common::TllmException);
+    EXPECT_THROW(ch.addPeer("trailingJunk", "tcp://[::1]:1234x"), tensorrt_llm::common::TllmException);
+    EXPECT_THROW(ch.addPeer("strayBracket", "tcp://127.0.0.1:1234["), tensorrt_llm::common::TllmException);
+    EXPECT_EQ(ch.peerIpv6OptionForTest("missingClose"), -1);
+
+    // Valid IPv4 peer still connects cleanly with ZMQ_IPV6=0 after malformed attempts.
+    b::ZmqControlChannel v4Peer("bracketV4Peer", "tcp://127.0.0.1:*");
+    ASSERT_TRUE(ch.addPeer("bracketV4Peer", v4Peer.localEndpoint()));
+    EXPECT_EQ(ch.peerIpv6OptionForTest("bracketV4Peer"), 0);
+    ch.sendTo("bracketV4Peer", b::encodeAck(1, kRequestToken, 0, 0));
+    std::string from, blob;
+    ASSERT_TRUE(recvRetry(v4Peer, from, blob, 4000));
+    EXPECT_EQ(from, "bracketA");
 }

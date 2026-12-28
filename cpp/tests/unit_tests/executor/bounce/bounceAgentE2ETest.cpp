@@ -26,13 +26,23 @@
 
 #include "bounceTestNixlNode.h"
 
+#include "tensorrt_llm/executor/cache_transmission/nixl_utils/bounce/BounceMessage.h"
+#include "tensorrt_llm/executor/cache_transmission/nixl_utils/bounce/ZmqControlChannel.h"
 #include "tensorrt_llm/executor/cache_transmission/nixl_utils/transferAgent.h"
 
 #include <gtest/gtest.h>
 
+#include <cuda.h>
+#include <cuda_runtime.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <thread>
@@ -543,4 +553,588 @@ TEST(BounceAgentE2E, OrderStreamCallsRaceShutdown)
     }
     EXPECT_FALSE(a->setScatterOrderStream(reinterpret_cast<std::uintptr_t>(stream)));
     cudaStreamDestroy(stream);
+}
+
+// End-to-end kVRAM -> kDRAM (DEVICEMAP host memory) via Bounce v2: exercises both normal-sized
+// descriptors (8 x 20,992 B) and an oversized descriptor (131,072 B > 64 KiB max_chunk_size) split
+// across chunks by BounceTransferPlan. Source VRAM is intentionally unregistered with NIXL so
+// kSUCCESS proves the bounce path handled the transfer.
+TEST(BounceAgentE2E, VramToDeviceMappedDramBitExact)
+{
+    if (!hasCuda())
+    {
+        GTEST_SKIP() << "no CUDA device";
+    }
+    auto makeDramBounceConfig = [](std::string name)
+    {
+        kvc::BaseAgentConfig cfg{std::move(name), true, false, true};
+        cfg.agentBufferSizeMb = 4;
+        cfg.bounceParams = {
+            {"min_descriptor_count", "64"},           // deliberately above desc count; kDRAM bypasses this gate
+            {"max_chunk_size", "65536"},              // 64 KiB: forces oversized 128 KiB desc to split
+            {"arena_allocation_granularity", "4096"}, {"max_inflight_chunks_per_request", "4"},
+            {"max_average_descriptor_size", "16384"}, // deliberately below avg; kDRAM bypasses this gate
+        };
+        return cfg;
+    };
+
+    std::string skipMsg;
+    auto sender = tryMakeAgent(makeDramBounceConfig("dramBounceS"), skipMsg);
+    auto recv = sender ? tryMakeAgent(makeDramBounceConfig("dramBounceR"), skipMsg) : nullptr;
+    if (!sender || !recv)
+    {
+        GTEST_SKIP() << "NIXL agent/backend unavailable: " << skipMsg;
+    }
+
+    constexpr std::size_t kSmallCount = 8;
+    constexpr std::size_t kSmallBytes = 20992;
+    constexpr std::size_t kLargeBytes = 131072; // 128 KiB (> 64 KiB chunk cap)
+    constexpr std::size_t kTotalBytes = kSmallCount * kSmallBytes + kLargeBytes;
+
+    void* dSrc = nullptr;
+    void* hDst = nullptr;
+    ASSERT_EQ(cudaMalloc(&dSrc, kTotalBytes), cudaSuccess);
+    ASSERT_EQ(cudaHostAlloc(&hDst, kTotalBytes, cudaHostAllocMapped), cudaSuccess);
+
+    std::vector<std::uint8_t> hSrc(kTotalBytes);
+    for (std::size_t i = 0; i < kTotalBytes; ++i)
+    {
+        hSrc[i] = static_cast<std::uint8_t>((i * 41 + 17) & 0xFF);
+    }
+    ASSERT_EQ(cudaMemcpy(dSrc, hSrc.data(), kTotalBytes, cudaMemcpyHostToDevice), cudaSuccess);
+    std::memset(hDst, 0, kTotalBytes);
+
+    kvc::RegisterDescs dramReg{
+        kvc::MemoryType::kDRAM, {kvc::MemoryDesc{reinterpret_cast<std::uintptr_t>(hDst), kTotalBytes, 0}}};
+    recv->registerMemory(dramReg);
+    sender->loadRemoteAgent("dramBounceR", recv->getLocalAgentDesc());
+
+    std::vector<kvc::MemoryDesc> srcList;
+    std::vector<kvc::MemoryDesc> dstList;
+    srcList.reserve(kSmallCount + 1);
+    dstList.reserve(kSmallCount + 1);
+    std::size_t off = 0;
+    for (std::size_t i = 0; i < kSmallCount; ++i)
+    {
+        srcList.emplace_back(reinterpret_cast<std::uintptr_t>(dSrc) + off, kSmallBytes, 0);
+        dstList.emplace_back(reinterpret_cast<std::uintptr_t>(hDst) + off, kSmallBytes, 0);
+        off += kSmallBytes;
+    }
+    srcList.emplace_back(reinterpret_cast<std::uintptr_t>(dSrc) + off, kLargeBytes, 0);
+    dstList.emplace_back(reinterpret_cast<std::uintptr_t>(hDst) + off, kLargeBytes, 0);
+
+    kvc::TransferDescs srcDescs{kvc::MemoryType::kVRAM, std::move(srcList)};
+    kvc::TransferDescs dstDescs{kvc::MemoryType::kDRAM, std::move(dstList)};
+    kvc::TransferRequest req{kvc::TransferOp::kWRITE, srcDescs, dstDescs, "dramBounceR", std::nullopt};
+
+    auto status = sender->submitTransferRequests(req);
+    ASSERT_NE(status, nullptr);
+    EXPECT_EQ(waitTerminal(status, 30), kvc::TransferState::kSUCCESS) << status->getLastStatusStr();
+    EXPECT_EQ(sender->getBounceSubmitCount(), 1u);
+    EXPECT_EQ(std::memcmp(hDst, hSrc.data(), kTotalBytes), 0);
+
+    status.reset();
+    recv->deregisterMemory(dramReg);
+    sender->shutdown();
+    recv->shutdown();
+    EXPECT_EQ(cudaFreeHost(hDst), cudaSuccess);
+    EXPECT_EQ(cudaFree(dSrc), cudaSuccess);
+}
+
+// Receiver must reject and NACK scatters targeting: (a) plain unpinned host memory, (b) unregistered
+// DEVICEMAP host memory, and (c) registered non-DEVICEMAP pinned host memory (cudaHostAllocDefault),
+// leaving every destination untouched and CUDA error state clean.
+TEST(BounceAgentE2E, VramToUnregisteredDramNacksCleanly)
+{
+    if (!hasCuda())
+    {
+        GTEST_SKIP() << "no CUDA device";
+    }
+    auto makeCfg = [](std::string name)
+    {
+        kvc::BaseAgentConfig cfg{std::move(name), true, false, true};
+        cfg.agentBufferSizeMb = 2;
+        cfg.bounceParams = {
+            {"min_descriptor_count", "1"},
+            {"max_chunk_size", "65536"},
+            {"arena_allocation_granularity", "4096"},
+            {"max_inflight_chunks_per_request", "2"},
+        };
+        return cfg;
+    };
+
+    std::string skipMsg;
+    auto sender = tryMakeAgent(makeCfg("unregDramS"), skipMsg);
+    auto recv = sender ? tryMakeAgent(makeCfg("unregDramR"), skipMsg) : nullptr;
+    if (!sender || !recv)
+    {
+        GTEST_SKIP() << "NIXL agent/backend unavailable: " << skipMsg;
+    }
+    sender->loadRemoteAgent("unregDramR", recv->getLocalAgentDesc());
+
+    constexpr std::size_t kBytes = 8192;
+    constexpr std::uint8_t kSentinel = 0xD4;
+    void* dSrc = nullptr;
+    ASSERT_EQ(cudaMalloc(&dSrc, kBytes), cudaSuccess);
+    ASSERT_EQ(cudaMemset(dSrc, 0x2B, kBytes), cudaSuccess);
+
+    auto runExpectNack = [&](void* dstPtr, char const* label)
+    {
+        SCOPED_TRACE(label);
+        std::memset(dstPtr, kSentinel, kBytes);
+        kvc::TransferDescs srcDescs{
+            kvc::MemoryType::kVRAM, {kvc::MemoryDesc{reinterpret_cast<std::uintptr_t>(dSrc), kBytes, 0}}};
+        kvc::TransferDescs dstDescs{
+            kvc::MemoryType::kDRAM, {kvc::MemoryDesc{reinterpret_cast<std::uintptr_t>(dstPtr), kBytes, 0}}};
+        kvc::TransferRequest req{kvc::TransferOp::kWRITE, srcDescs, dstDescs, "unregDramR", std::nullopt};
+        auto status = sender->submitTransferRequests(req);
+        ASSERT_NE(status, nullptr);
+        EXPECT_EQ(waitTerminal(status, 30), kvc::TransferState::kFAILURE);
+        auto const* bytes = static_cast<std::uint8_t const*>(dstPtr);
+        for (std::size_t i = 0; i < kBytes; ++i)
+        {
+            ASSERT_EQ(bytes[i], kSentinel) << "rejected DRAM scatter overwrote byte " << i;
+        }
+        EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+    };
+
+    // Case A: plain malloc host memory (never registered, not DEVICEMAP).
+    void* plainHost = std::malloc(kBytes);
+    ASSERT_NE(plainHost, nullptr);
+    runExpectNack(plainHost, "plain_malloc");
+    std::free(plainHost);
+
+    // Case B: DEVICEMAP pinned host memory NOT registered with the receiver agent.
+    void* unregMappedHost = nullptr;
+    ASSERT_EQ(cudaHostAlloc(&unregMappedHost, kBytes, cudaHostAllocMapped), cudaSuccess);
+    runExpectNack(unregMappedHost, "unregistered_devicemap");
+    EXPECT_EQ(cudaFreeHost(unregMappedHost), cudaSuccess);
+
+    // Case C: Non-DEVICEMAP pinned host memory (cudaHostAllocDefault) registered with the receiver.
+    void* defaultPinnedHost = nullptr;
+    ASSERT_EQ(cudaHostAlloc(&defaultPinnedHost, kBytes, cudaHostAllocDefault), cudaSuccess);
+    kvc::RegisterDescs defaultReg{
+        kvc::MemoryType::kDRAM, {kvc::MemoryDesc{reinterpret_cast<std::uintptr_t>(defaultPinnedHost), kBytes, 0}}};
+    recv->registerMemory(defaultReg);
+    runExpectNack(defaultPinnedHost, "registered_non_devicemap_default_pinned");
+    recv->deregisterMemory(defaultReg);
+    EXPECT_EQ(cudaFreeHost(defaultPinnedHost), cudaSuccess);
+
+    sender->shutdown();
+    recv->shutdown();
+    EXPECT_EQ(cudaFree(dSrc), cudaSuccess);
+}
+
+// High-fragmentation stress test: 3 concurrent senders pushing 26,667 non-contiguous 20,992 B pages
+// each (80,001 runs, ~1.68 GB total) into a single registered DEVICEMAP host slab, verifying
+// O(log S) slab lookup throughput and bit-exact delivery.
+TEST(BounceAgentE2E, VramToFragmented80kDeviceMappedDramStress)
+{
+    if (!hasCuda())
+    {
+        GTEST_SKIP() << "no CUDA device";
+    }
+
+    constexpr int kSenders = 3;
+    constexpr std::size_t kPagesPerSender = 26667;
+    constexpr std::size_t kTotalPages = static_cast<std::size_t>(kSenders) * kPagesPerSender; // 80,001
+    constexpr std::size_t kPageBytes = 20992;
+    constexpr std::size_t kTotalHostBytes = kTotalPages * kPageBytes;                         // ~1.68 GB
+
+    void* hDst = nullptr;
+    if (cudaHostAlloc(&hDst, kTotalHostBytes, cudaHostAllocMapped) != cudaSuccess)
+    {
+        (void) cudaGetLastError();
+        GTEST_SKIP() << "insufficient pinned host memory for 80K DEVICEMAP stress test";
+    }
+    std::memset(hDst, 0, kTotalHostBytes);
+
+    // One shared source VRAM pool per sender (256 distinct page templates reused across the 26,667
+    // descriptors per sender so VRAM footprint stays small while the scatter produces 80,001 runs).
+    constexpr std::size_t kTemplatePages = 256;
+    constexpr std::size_t kSrcPoolBytes = kTemplatePages * kPageBytes;
+    std::vector<void*> dSrcs(kSenders, nullptr);
+    std::vector<std::vector<std::uint8_t>> hTemplates(kSenders);
+    bool vramOk = true;
+    for (int s = 0; s < kSenders; ++s)
+    {
+        if (cudaMalloc(&dSrcs[s], kSrcPoolBytes) != cudaSuccess)
+        {
+            (void) cudaGetLastError();
+            vramOk = false;
+            break;
+        }
+        hTemplates[s].resize(kSrcPoolBytes);
+        for (std::size_t t = 0; t < kTemplatePages; ++t)
+        {
+            auto const fill = static_cast<std::uint8_t>((s * 71 + t * 13 + 7) & 0xFF);
+            auto* pagePtr = hTemplates[s].data() + t * kPageBytes;
+            std::memset(pagePtr, fill, kPageBytes);
+            // Stamp distinct head/tail markers so page-boundary misalignments fail immediately.
+            pagePtr[0] = static_cast<std::uint8_t>(s + 1);
+            pagePtr[kPageBytes - 1] = static_cast<std::uint8_t>(t & 0xFF);
+        }
+        ASSERT_EQ(cudaMemcpy(dSrcs[s], hTemplates[s].data(), kSrcPoolBytes, cudaMemcpyHostToDevice), cudaSuccess);
+    }
+    if (!vramOk)
+    {
+        for (void* p : dSrcs)
+        {
+            if (p != nullptr)
+            {
+                (void) cudaFree(p);
+            }
+        }
+        (void) cudaFreeHost(hDst);
+        GTEST_SKIP() << "insufficient VRAM for 80K DEVICEMAP stress test";
+    }
+
+    auto makeStressConfig = [](std::string name)
+    {
+        kvc::BaseAgentConfig cfg{std::move(name), true, false, true};
+        cfg.agentBufferSizeMb = 128;
+        cfg.bounceParams = {
+            {"min_descriptor_count", "1"},
+            {"max_chunk_size", "16MB"},
+            {"arena_allocation_granularity", "4096"},
+            {"max_inflight_chunks_per_request", "4"},
+            {"scatter_worker_count", "4"},
+            {"copy_stream_count", "4"},
+        };
+        return cfg;
+    };
+
+    std::string skipMsg;
+    auto recv = tryMakeAgent(makeStressConfig("stress80kR"), skipMsg);
+    std::vector<std::unique_ptr<kvc::NixlTransferAgent>> senders;
+    for (int s = 0; recv && s < kSenders; ++s)
+    {
+        auto ag = tryMakeAgent(makeStressConfig("stress80kS" + std::to_string(s)), skipMsg);
+        if (!ag)
+        {
+            break;
+        }
+        senders.push_back(std::move(ag));
+    }
+    if (!recv || senders.size() != static_cast<std::size_t>(kSenders))
+    {
+        for (void* p : dSrcs)
+        {
+            (void) cudaFree(p);
+        }
+        (void) cudaFreeHost(hDst);
+        GTEST_SKIP() << "NIXL agent/backend unavailable: " << skipMsg;
+    }
+
+    kvc::RegisterDescs dramReg{
+        kvc::MemoryType::kDRAM, {kvc::MemoryDesc{reinterpret_cast<std::uintptr_t>(hDst), kTotalHostBytes, 0}}};
+    recv->registerMemory(dramReg);
+    auto const recvDesc = recv->getLocalAgentDesc();
+    for (auto& s : senders)
+    {
+        s->loadRemoteAgent("stress80kR", recvDesc);
+    }
+
+    // Interleave destination slots across senders (`p * kSenders + s`) so every adjacent descriptor
+    // is non-contiguous (preventing contiguous coalescing and forcing ~80K scatter entries).
+    std::vector<kvc::TransferDescs> srcDescsVec;
+    std::vector<kvc::TransferDescs> dstDescsVec;
+    srcDescsVec.reserve(kSenders);
+    dstDescsVec.reserve(kSenders);
+    for (int s = 0; s < kSenders; ++s)
+    {
+        std::vector<kvc::MemoryDesc> sList;
+        std::vector<kvc::MemoryDesc> dList;
+        sList.reserve(kPagesPerSender);
+        dList.reserve(kPagesPerSender);
+        for (std::size_t p = 0; p < kPagesPerSender; ++p)
+        {
+            std::size_t const tmpl = p % kTemplatePages;
+            std::size_t const dstSlot = p * static_cast<std::size_t>(kSenders) + static_cast<std::size_t>(s);
+            sList.emplace_back(reinterpret_cast<std::uintptr_t>(dSrcs[s]) + tmpl * kPageBytes, kPageBytes, 0);
+            dList.emplace_back(reinterpret_cast<std::uintptr_t>(hDst) + dstSlot * kPageBytes, kPageBytes, 0);
+        }
+        srcDescsVec.emplace_back(kvc::MemoryType::kVRAM, std::move(sList));
+        dstDescsVec.emplace_back(kvc::MemoryType::kDRAM, std::move(dList));
+    }
+
+    auto const t0 = std::chrono::steady_clock::now();
+    std::atomic<int> okCount{0};
+    std::vector<std::thread> threads;
+    threads.reserve(kSenders);
+    for (int s = 0; s < kSenders; ++s)
+    {
+        threads.emplace_back(
+            [&, s]
+            {
+                kvc::TransferRequest req{
+                    kvc::TransferOp::kWRITE, srcDescsVec[s], dstDescsVec[s], "stress80kR", std::nullopt};
+                auto status = senders[s]->submitTransferRequests(req);
+                if (status != nullptr && waitTerminal(status, 60) == kvc::TransferState::kSUCCESS)
+                {
+                    okCount.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+    }
+    for (auto& t : threads)
+    {
+        t.join();
+    }
+    auto const elapsedMs
+        = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    EXPECT_EQ(okCount.load(), kSenders);
+    for (int s = 0; s < kSenders; ++s)
+    {
+        EXPECT_EQ(senders[s]->getBounceSubmitCount(), 1u);
+    }
+    EXPECT_LT(elapsedMs, 30000) << "80K fragmented DEVICEMAP transfer took " << elapsedMs << " ms";
+
+    auto const* gotBase = static_cast<std::uint8_t const*>(hDst);
+    for (int s = 0; s < kSenders; ++s)
+    {
+        for (std::size_t p = 0; p < kPagesPerSender; ++p)
+        {
+            std::size_t const tmpl = p % kTemplatePages;
+            std::size_t const dstSlot = p * static_cast<std::size_t>(kSenders) + static_cast<std::size_t>(s);
+            auto const* got = gotBase + dstSlot * kPageBytes;
+            auto const* exp = hTemplates[s].data() + tmpl * kPageBytes;
+            ASSERT_EQ(std::memcmp(got, exp, kPageBytes), 0) << "mismatch sender=" << s << " page=" << p;
+        }
+    }
+
+    recv->deregisterMemory(dramReg);
+    for (auto& s : senders)
+    {
+        s->shutdown();
+    }
+    recv->shutdown();
+    for (void* p : dSrcs)
+    {
+        EXPECT_EQ(cudaFree(p), cudaSuccess);
+    }
+    EXPECT_EQ(cudaFreeHost(hDst), cudaSuccess);
+}
+
+// End-to-end multi-registration HostMemBacking boundary test:
+//   1. Positive: a single registerMemory(kDRAM) call covering two adjacent cuMemHostRegister chunks
+//      must split a coalesced boundary-crossing scatter run cleanly and deliver bit-exact bytes.
+//   2. Post-deregistration: after deregisterMemory(kDRAM), a subsequent scatter to the same range
+//      must NACK and leave host memory untouched.
+//   3. Negative gap: registering chunk 0 and chunk 2 (leaving middle chunk 1 unregistered) must
+//      reject and NACK a contiguous scatter spanning all three chunks with zero writes.
+TEST(BounceAgentE2E, VramToMultiRegistrationHostMemBoundaryBitExact)
+{
+    if (!hasCuda())
+    {
+        GTEST_SKIP() << "no CUDA device";
+    }
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+
+    auto makeBoundaryCfg = [](std::string name)
+    {
+        kvc::BaseAgentConfig cfg{std::move(name), true, false, true};
+        cfg.agentBufferSizeMb = 16;
+        cfg.bounceParams = {
+            {"min_descriptor_count", "1"},
+            {"max_chunk_size", "4MB"},
+            {"arena_allocation_granularity", "4096"},
+            {"max_inflight_chunks_per_request", "4"},
+        };
+        return cfg;
+    };
+
+    std::string skipMsg;
+    auto sender = tryMakeAgent(makeBoundaryCfg("multiRegS"), skipMsg);
+    auto recv = sender ? tryMakeAgent(makeBoundaryCfg("multiRegR"), skipMsg) : nullptr;
+    if (!sender || !recv)
+    {
+        GTEST_SKIP() << "NIXL agent/backend unavailable: " << skipMsg;
+    }
+
+    long const rawPageSize = sysconf(_SC_PAGESIZE);
+    std::size_t const pageSize = (rawPageSize > 0) ? static_cast<std::size_t>(rawPageSize) : 4096ULL;
+    constexpr std::size_t kSlotBytes = 503808;
+    // Align chunk size up to OS page size (supports both 4 KiB x86_64 and 64 KiB ARM64/Grace pages)
+    // while holding at least 4 slots per chunk.
+    std::size_t const chunkBytes = ((4 * kSlotBytes + pageSize - 1) / pageSize) * pageSize;
+
+    // --- Positive + post-deregistration test: 2 adjacent cuMemHostRegister chunks ---
+    {
+        std::size_t const totalMapBytes = 2 * chunkBytes;
+        void* raw = mmap(nullptr, totalMapBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        ASSERT_NE(raw, MAP_FAILED);
+        std::memset(raw, 0, totalMapBytes);
+        void* chunk0 = raw;
+        void* chunk1 = static_cast<std::uint8_t*>(raw) + chunkBytes;
+        ASSERT_EQ(cuMemHostRegister(chunk0, chunkBytes, CU_MEMHOSTREGISTER_DEVICEMAP), CUDA_SUCCESS);
+        ASSERT_EQ(cuMemHostRegister(chunk1, chunkBytes, CU_MEMHOSTREGISTER_DEVICEMAP), CUDA_SUCCESS);
+
+        kvc::RegisterDescs combinedDram{
+            kvc::MemoryType::kDRAM, {kvc::MemoryDesc{reinterpret_cast<std::uintptr_t>(raw), totalMapBytes, 0}}};
+        recv->registerMemory(combinedDram);
+        sender->loadRemoteAgent("multiRegR", recv->getLocalAgentDesc());
+
+        // 4 contiguous slots centered across chunk0 | chunk1 boundary.
+        constexpr std::size_t kTransferSlots = 4;
+        constexpr std::size_t kTransferBytes = kTransferSlots * kSlotBytes;
+        std::size_t const startOff = chunkBytes - 2 * kSlotBytes;
+
+        std::vector<std::uint8_t> hSrc(kTransferBytes);
+        for (std::size_t i = 0; i < kTransferBytes; ++i)
+        {
+            hSrc[i] = static_cast<std::uint8_t>((i * 61 + 23) & 0xFF);
+        }
+        void* dSrc = nullptr;
+        ASSERT_EQ(cudaMalloc(&dSrc, kTransferBytes), cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(dSrc, hSrc.data(), kTransferBytes, cudaMemcpyHostToDevice), cudaSuccess);
+
+        std::vector<kvc::MemoryDesc> srcList;
+        std::vector<kvc::MemoryDesc> dstList;
+        srcList.reserve(kTransferSlots);
+        dstList.reserve(kTransferSlots);
+        for (std::size_t s = 0; s < kTransferSlots; ++s)
+        {
+            srcList.emplace_back(reinterpret_cast<std::uintptr_t>(dSrc) + s * kSlotBytes, kSlotBytes, 0);
+            dstList.emplace_back(reinterpret_cast<std::uintptr_t>(raw) + startOff + s * kSlotBytes, kSlotBytes, 0);
+        }
+        kvc::TransferDescs srcDescs{kvc::MemoryType::kVRAM, std::move(srcList)};
+        kvc::TransferDescs dstDescs{kvc::MemoryType::kDRAM, std::move(dstList)};
+        kvc::TransferRequest req{kvc::TransferOp::kWRITE, srcDescs, dstDescs, "multiRegR", std::nullopt};
+
+        auto status = sender->submitTransferRequests(req);
+        ASSERT_NE(status, nullptr);
+        EXPECT_EQ(waitTerminal(status, 30), kvc::TransferState::kSUCCESS) << status->getLastStatusStr();
+        EXPECT_EQ(sender->getBounceSubmitCount(), 1u);
+        auto const* got = static_cast<std::uint8_t const*>(raw) + startOff;
+        EXPECT_EQ(std::memcmp(got, hSrc.data(), kTransferBytes), 0);
+        status.reset();
+
+        // Post-deregistration: deregisterMemory removes all split sub-slabs; next scatter NACKs.
+        recv->deregisterMemory(combinedDram);
+        constexpr std::uint8_t kSentinel = 0x9C;
+        std::memset(static_cast<std::uint8_t*>(raw) + startOff, kSentinel, kTransferBytes);
+        auto postStatus = sender->submitTransferRequests(req);
+        ASSERT_NE(postStatus, nullptr);
+        EXPECT_EQ(waitTerminal(postStatus, 30), kvc::TransferState::kFAILURE);
+        for (std::size_t i = 0; i < kTransferBytes; ++i)
+        {
+            ASSERT_EQ(got[i], kSentinel) << "post-deregistration scatter overwrote byte " << i;
+        }
+        postStatus.reset();
+
+        EXPECT_EQ(cudaFree(dSrc), cudaSuccess);
+        (void) cuMemHostUnregister(chunk1);
+        (void) cuMemHostUnregister(chunk0);
+        (void) munmap(raw, totalMapBytes);
+    }
+
+    // --- Negative gap test: chunk 0 and chunk 2 registered, middle chunk 1 unregistered ---
+    {
+        std::size_t const gapChunkBytes = ((kSlotBytes + pageSize - 1) / pageSize) * pageSize;
+        std::size_t const totalGapBytes = 3 * gapChunkBytes;
+        void* raw = mmap(nullptr, totalGapBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        ASSERT_NE(raw, MAP_FAILED);
+        constexpr std::uint8_t kSentinel = 0xF1;
+        std::memset(raw, kSentinel, totalGapBytes);
+
+        void* gapChunk0 = raw;
+        void* gapChunk2 = static_cast<std::uint8_t*>(raw) + 2 * gapChunkBytes;
+        ASSERT_EQ(cuMemHostRegister(gapChunk0, gapChunkBytes, CU_MEMHOSTREGISTER_DEVICEMAP), CUDA_SUCCESS);
+        ASSERT_EQ(cuMemHostRegister(gapChunk2, gapChunkBytes, CU_MEMHOSTREGISTER_DEVICEMAP), CUDA_SUCCESS);
+
+        kvc::RegisterDescs gapReg{kvc::MemoryType::kDRAM,
+            {kvc::MemoryDesc{reinterpret_cast<std::uintptr_t>(gapChunk0), gapChunkBytes, 0},
+                kvc::MemoryDesc{reinterpret_cast<std::uintptr_t>(gapChunk2), gapChunkBytes, 0}}};
+        recv->registerMemory(gapReg);
+
+        void* dSrc = nullptr;
+        ASSERT_EQ(cudaMalloc(&dSrc, totalGapBytes), cudaSuccess);
+        ASSERT_EQ(cudaMemset(dSrc, 0x4E, totalGapBytes), cudaSuccess);
+
+        kvc::TransferDescs srcDescs{
+            kvc::MemoryType::kVRAM, {kvc::MemoryDesc{reinterpret_cast<std::uintptr_t>(dSrc), totalGapBytes, 0}}};
+        kvc::TransferDescs dstDescs{
+            kvc::MemoryType::kDRAM, {kvc::MemoryDesc{reinterpret_cast<std::uintptr_t>(raw), totalGapBytes, 0}}};
+        kvc::TransferRequest gapReq{kvc::TransferOp::kWRITE, srcDescs, dstDescs, "multiRegR", std::nullopt};
+
+        auto status = sender->submitTransferRequests(gapReq);
+        ASSERT_NE(status, nullptr);
+        EXPECT_EQ(waitTerminal(status, 30), kvc::TransferState::kFAILURE);
+        auto const* dstBytes = static_cast<std::uint8_t const*>(raw);
+        for (std::size_t i = 0; i < totalGapBytes; ++i)
+        {
+            ASSERT_EQ(dstBytes[i], kSentinel) << "gap-spanning scatter modified destination at byte " << i;
+        }
+        EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+
+        status.reset();
+        recv->deregisterMemory(gapReg);
+        EXPECT_EQ(cudaFree(dSrc), cudaSuccess);
+        (void) cuMemHostUnregister(gapChunk2);
+        (void) cuMemHostUnregister(gapChunk0);
+        (void) munmap(raw, totalGapBytes);
+    }
+
+    sender->shutdown();
+    recv->shutdown();
+}
+
+// Control-channel IPv4/IPv6 DEALER ZMQ_IPV6 socket option matches the peer endpoint address family.
+TEST(BounceAgentE2E, ZmqControlChannelDealerIpv6OptionMatchesEndpointFamily)
+{
+    namespace b = kvc::bounce;
+    constexpr b::ReceiveToken kReceiveToken{};
+    constexpr b::RequestToken kRequestToken{};
+
+    // IPv4: DEALER leaves ZMQ_IPV6 == 0 and delivers WANT cleanly.
+    {
+        b::ZmqControlChannel a("e2eV4A", "tcp://127.0.0.1:*");
+        b::ZmqControlChannel bch("e2eV4B", "tcp://127.0.0.1:*");
+        ASSERT_TRUE(a.addPeer("e2eV4B", bch.localEndpoint()));
+        EXPECT_EQ(a.peerIpv6OptionForTest("e2eV4B"), 0);
+
+        a.sendTo("e2eV4B",
+            b::encodeWant(11, kReceiveToken, kRequestToken, std::vector<std::uint32_t>{4096}, a.localEndpoint()));
+        std::string from;
+        std::string blob;
+        bool received = false;
+        for (int attempt = 0; attempt < 40 && !received; ++attempt)
+        {
+            received = bch.recv(from, blob, 100);
+        }
+        ASSERT_TRUE(received);
+        EXPECT_EQ(from, "e2eV4A");
+        b::BounceMsgHeader h{};
+        ASSERT_TRUE(b::decodeHeader(blob, h));
+        std::vector<std::uint32_t> sizes;
+        std::string ep;
+        ASSERT_TRUE(b::decodeWant(blob, h, sizes, ep));
+        EXPECT_EQ(sizes, (std::vector<std::uint32_t>{4096}));
+    }
+
+    // IPv6: DEALER sets ZMQ_IPV6 == 1 for bracketed IPv6 endpoints when IPv6 is available.
+    std::unique_ptr<b::ZmqControlChannel> v6A;
+    std::unique_ptr<b::ZmqControlChannel> v6B;
+    try
+    {
+        v6A = std::make_unique<b::ZmqControlChannel>("e2eV6A", "tcp://[::1]:*");
+        v6B = std::make_unique<b::ZmqControlChannel>("e2eV6B", "tcp://[::1]:*");
+    }
+    catch (std::exception const&)
+    {
+        return; // IPv6 unavailable in this environment; IPv4 half already verified above
+    }
+    ASSERT_TRUE(v6A->addPeer("e2eV6B", v6B->localEndpoint()));
+    EXPECT_EQ(v6A->peerIpv6OptionForTest("e2eV6B"), 1);
+    v6A->sendTo("e2eV6B",
+        b::encodeWant(12, kReceiveToken, kRequestToken, std::vector<std::uint32_t>{2048}, v6A->localEndpoint()));
+    std::string from;
+    std::string blob;
+    bool received = false;
+    for (int attempt = 0; attempt < 40 && !received; ++attempt)
+    {
+        received = v6B->recv(from, blob, 100);
+    }
+    ASSERT_TRUE(received);
+    EXPECT_EQ(from, "e2eV6A");
 }

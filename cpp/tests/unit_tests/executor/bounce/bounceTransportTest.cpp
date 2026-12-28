@@ -27,16 +27,20 @@
 #include <gtest/gtest.h>
 
 #include <cuda.h>
+#include <sys/mman.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace kvc = tensorrt_llm::executor::kv_cache;
 namespace b = tensorrt_llm::executor::kv_cache::bounce;
@@ -622,3 +626,403 @@ TEST_P(BounceStreamDependencies, RoundTripSettlesWhileUnrelatedLegacyWorkIsPendi
 }
 
 INSTANTIATE_TEST_SUITE_P(AlignedAndUnaligned, BounceStreamDependencies, ::testing::Values(32U, 19U));
+
+namespace
+{
+
+class ScopedEnvVar
+{
+public:
+    ScopedEnvVar(char const* name, char const* value)
+        : mName(name)
+    {
+        if (char const* old = std::getenv(name); old != nullptr)
+        {
+            mHadOld = true;
+            mOldValue = old;
+        }
+        if (value != nullptr)
+        {
+            setenv(mName.c_str(), value, 1);
+        }
+        else
+        {
+            unsetenv(mName.c_str());
+        }
+    }
+
+    ~ScopedEnvVar()
+    {
+        if (mHadOld)
+        {
+            setenv(mName.c_str(), mOldValue.c_str(), 1);
+        }
+        else
+        {
+            unsetenv(mName.c_str());
+        }
+    }
+
+    ScopedEnvVar(ScopedEnvVar const&) = delete;
+    ScopedEnvVar& operator=(ScopedEnvVar const&) = delete;
+
+private:
+    std::string mName;
+    std::string mOldValue;
+    bool mHadOld{false};
+};
+
+// Contiguous host mmap registered in separate cuMemHostRegister(..., CU_MEMHOSTREGISTER_DEVICEMAP)
+// chunks (mirroring multi-registration HostMemBacking).
+struct ChunkedHostMmap
+{
+    void* base{nullptr};
+    std::size_t chunkBytes{0};
+    std::size_t numChunks{0};
+    std::vector<void*> registeredChunks;
+
+    bool init(std::size_t perChunkBytes, std::size_t count)
+    {
+        chunkBytes = perChunkBytes;
+        numChunks = count;
+        if (cudaSetDevice(0) != cudaSuccess)
+        {
+            return false;
+        }
+        std::size_t const total = chunkBytes * numChunks;
+        void* p = mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED)
+        {
+            return false;
+        }
+        base = p;
+        std::memset(base, 0, total);
+        for (std::size_t c = 0; c < numChunks; ++c)
+        {
+            void* chunkPtr = static_cast<std::uint8_t*>(base) + c * chunkBytes;
+            if (cuMemHostRegister(chunkPtr, chunkBytes, CU_MEMHOSTREGISTER_DEVICEMAP) != CUDA_SUCCESS)
+            {
+                reset();
+                return false;
+            }
+            registeredChunks.push_back(chunkPtr);
+        }
+        return true;
+    }
+
+    void reset()
+    {
+        for (void* chunkPtr : registeredChunks)
+        {
+            (void) cuMemHostUnregister(chunkPtr);
+        }
+        registeredChunks.clear();
+        if (base != nullptr)
+        {
+            (void) munmap(base, chunkBytes * numChunks);
+            base = nullptr;
+        }
+    }
+
+    ~ChunkedHostMmap()
+    {
+        reset();
+    }
+};
+
+} // namespace
+
+// Multi-registration DEVICEMAP host destination: coalesced scatter runs that cross 2 or 3 adjacent
+// cuMemHostRegister boundaries must split cleanly and land bit-exact under BOTH Copy-Engine DMA
+// and batched-copy kernel modes, and deregistering the outer slab must reject later scatters.
+TEST(BounceTransport, HostDstStraddlingCuMemHostRegisterBoundaryDmaAndKernel)
+{
+    if (!bounce_test::hasCuda())
+    {
+        GTEST_SKIP() << "no CUDA device";
+    }
+
+    for (bool const useDma : {true, false})
+    {
+        SCOPED_TRACE(useDma ? "mode=DMA" : "mode=Kernel");
+        ScopedEnvVar const dmaEnv("TRTLLM_BOUNCE_USE_COPY_ENGINE", useDma ? "1" : "0");
+
+        b::BounceConfig cfg;
+        cfg.arenaSizeBytes = 16ULL << 20;
+        cfg.maxChunkSizeBytes = 4ULL << 20;
+        cfg.arenaAllocationGranularityBytes = 4096;
+        cfg.maxInflightChunksPerRequest = 2;
+        cfg.scatterWorkerCount = 2;
+        std::size_t const maxDescs = std::max<std::size_t>(1024ULL, cfg.maxChunkSizeBytes / 256ULL);
+
+        auto sender = bounce_test::makeNode(useDma ? "btHostDmaS" : "btHostKernS", cfg, maxDescs);
+        auto receiver = bounce_test::makeNode(useDma ? "btHostDmaR" : "btHostKernR", cfg, maxDescs);
+        if (!sender || !receiver)
+        {
+            GTEST_SKIP() << "NIXL agent/backend unavailable";
+        }
+        ASSERT_TRUE(bounce_test::wirePair(*sender, *receiver));
+
+        constexpr std::size_t kChunkBytes = 1ULL << 20; // 1 MiB (multiple of 4 KiB and 64 KiB pages)
+        constexpr std::size_t kNumChunks = 3;
+        constexpr std::size_t kTotalHostBytes = kChunkBytes * kNumChunks;
+        ChunkedHostMmap hostDst;
+        ASSERT_TRUE(hostDst.init(kChunkBytes, kNumChunks));
+        auto const baseAddr = reinterpret_cast<std::uint64_t>(hostDst.base);
+        receiver->tx->registerVerifiedDramSlab(baseAddr, kTotalHostBytes);
+
+        // Case 1: 2-chunk straddle (64 x 4 KiB = 256 KiB centered across chunk 0 | chunk 1).
+        {
+            constexpr std::size_t kCount = 64;
+            constexpr std::size_t kPiece = 4096;
+            constexpr std::size_t kTotal = kCount * kPiece;
+            constexpr std::size_t kStartOff = kChunkBytes - (kTotal / 2);
+
+            std::vector<std::uint8_t> hSrc(kTotal);
+            for (std::size_t i = 0; i < kTotal; ++i)
+            {
+                hSrc[i] = static_cast<std::uint8_t>((i * 37 + (useDma ? 11 : 73)) & 0xFF);
+            }
+            void* dSrc = nullptr;
+            ASSERT_EQ(cudaMalloc(&dSrc, kTotal), cudaSuccess);
+            ASSERT_EQ(cudaMemcpy(dSrc, hSrc.data(), kTotal, cudaMemcpyHostToDevice), cudaSuccess);
+
+            std::vector<kvc::MemoryDesc> srcList;
+            std::vector<kvc::MemoryDesc> dstList;
+            srcList.reserve(kCount);
+            dstList.reserve(kCount);
+            for (std::size_t i = 0; i < kCount; ++i)
+            {
+                srcList.emplace_back(reinterpret_cast<std::uintptr_t>(dSrc) + i * kPiece, kPiece, 0);
+                dstList.emplace_back(static_cast<std::uintptr_t>(baseAddr + kStartOff + i * kPiece), kPiece, 0);
+            }
+            kvc::TransferDescs srcDescs{kvc::MemoryType::kVRAM, std::move(srcList)};
+            kvc::TransferDescs dstDescs{kvc::MemoryType::kDRAM, std::move(dstList)};
+
+            auto fut = sender->tx->submit(srcDescs, dstDescs, receiver->name);
+            ASSERT_EQ(fut.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+            auto const res = fut.get();
+            EXPECT_EQ(res.state, kvc::TransferState::kSUCCESS) << b::toString(res.reason);
+            auto const* got = static_cast<std::uint8_t const*>(hostDst.base) + kStartOff;
+            EXPECT_EQ(std::memcmp(got, hSrc.data(), kTotal), 0);
+            EXPECT_EQ(cudaFree(dSrc), cudaSuccess);
+        }
+
+        // Case 2: 3-chunk straddle (36 x 64 KiB = 2.25 MiB spanning chunk 0 | chunk 1 | chunk 2).
+        {
+            constexpr std::size_t kCount = 36;
+            constexpr std::size_t kPiece = 64ULL << 10;
+            constexpr std::size_t kTotal = kCount * kPiece;
+            constexpr std::size_t kStartOff = kChunkBytes / 2;
+
+            std::vector<std::uint8_t> hSrc(kTotal);
+            for (std::size_t i = 0; i < kTotal; ++i)
+            {
+                hSrc[i] = static_cast<std::uint8_t>((i * 53 + (useDma ? 29 : 97)) & 0xFF);
+            }
+            void* dSrc = nullptr;
+            ASSERT_EQ(cudaMalloc(&dSrc, kTotal), cudaSuccess);
+            ASSERT_EQ(cudaMemcpy(dSrc, hSrc.data(), kTotal, cudaMemcpyHostToDevice), cudaSuccess);
+
+            std::vector<kvc::MemoryDesc> srcList;
+            std::vector<kvc::MemoryDesc> dstList;
+            srcList.reserve(kCount);
+            dstList.reserve(kCount);
+            for (std::size_t i = 0; i < kCount; ++i)
+            {
+                srcList.emplace_back(reinterpret_cast<std::uintptr_t>(dSrc) + i * kPiece, kPiece, 0);
+                dstList.emplace_back(static_cast<std::uintptr_t>(baseAddr + kStartOff + i * kPiece), kPiece, 0);
+            }
+            kvc::TransferDescs srcDescs{kvc::MemoryType::kVRAM, std::move(srcList)};
+            kvc::TransferDescs dstDescs{kvc::MemoryType::kDRAM, std::move(dstList)};
+
+            auto fut = sender->tx->submit(srcDescs, dstDescs, receiver->name);
+            ASSERT_EQ(fut.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+            auto const res = fut.get();
+            EXPECT_EQ(res.state, kvc::TransferState::kSUCCESS) << b::toString(res.reason);
+            auto const* got = static_cast<std::uint8_t const*>(hostDst.base) + kStartOff;
+            EXPECT_EQ(std::memcmp(got, hSrc.data(), kTotal), 0);
+            EXPECT_EQ(cudaFree(dSrc), cudaSuccess);
+        }
+
+        // Case 3: Deregistering the outer slab removes all split sub-slabs and causes subsequent
+        // scatters to NACK without writing to host memory.
+        {
+            receiver->tx->deregisterVerifiedDramSlab(baseAddr, kTotalHostBytes);
+            constexpr std::size_t kBytes = 8192;
+            constexpr std::uint8_t kSentinel = 0xA5;
+            std::memset(hostDst.base, kSentinel, kBytes);
+
+            std::vector<std::uint8_t> hSrc(kBytes, 0x5A);
+            void* dSrc = nullptr;
+            ASSERT_EQ(cudaMalloc(&dSrc, kBytes), cudaSuccess);
+            ASSERT_EQ(cudaMemcpy(dSrc, hSrc.data(), kBytes, cudaMemcpyHostToDevice), cudaSuccess);
+
+            kvc::TransferDescs srcDescs{
+                kvc::MemoryType::kVRAM, {kvc::MemoryDesc{reinterpret_cast<std::uintptr_t>(dSrc), kBytes, 0}}};
+            kvc::TransferDescs dstDescs{
+                kvc::MemoryType::kDRAM, {kvc::MemoryDesc{static_cast<std::uintptr_t>(baseAddr), kBytes, 0}}};
+
+            auto fut = sender->tx->submit(srcDescs, dstDescs, receiver->name);
+            ASSERT_EQ(fut.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+            auto const res = fut.get();
+            EXPECT_EQ(res.state, kvc::TransferState::kFAILURE);
+            EXPECT_EQ(res.reason, b::BounceFailReason::kPeerNack);
+            auto const* dstBytes = static_cast<std::uint8_t const*>(hostDst.base);
+            for (std::size_t i = 0; i < kBytes; ++i)
+            {
+                ASSERT_EQ(dstBytes[i], kSentinel) << "deregistered DRAM was overwritten at byte " << i;
+            }
+            EXPECT_EQ(cudaFree(dSrc), cudaSuccess);
+        }
+
+        sender->tx->shutdown();
+        receiver->tx->shutdown();
+    }
+}
+
+// When boundary splitting turns a single coalesced run into more sub-pieces than the receiver's
+// exec plan capacity, the receiver must reject and NACK cleanly without overflowing scratch.
+TEST(BounceTransport, HostDstStraddleFallsBackCleanlyWhenSplitExceedsPlanCap)
+{
+    if (!bounce_test::hasCuda())
+    {
+        GTEST_SKIP() << "no CUDA device";
+    }
+
+    for (bool const useDma : {true, false})
+    {
+        SCOPED_TRACE(useDma ? "mode=DMA" : "mode=Kernel");
+        ScopedEnvVar const dmaEnv("TRTLLM_BOUNCE_USE_COPY_ENGINE", useDma ? "1" : "0");
+
+        b::BounceConfig cfg;
+        cfg.arenaSizeBytes = 2ULL << 20;
+        cfg.maxChunkSizeBytes = 512ULL << 10;
+        cfg.arenaAllocationGranularityBytes = 4096;
+        cfg.maxInflightChunksPerRequest = 2;
+        cfg.scatterWorkerCount = 1;
+
+        auto sender = bounce_test::makeNode(useDma ? "btCapDmaS" : "btCapKernS", cfg, /*maxDescs=*/64);
+        // Tight receiver plan cap of 2 entries: splitting a 256 KiB run across 4 chunks yields 4 > 2.
+        auto receiver = bounce_test::makeNode(useDma ? "btCapDmaR" : "btCapKernR", cfg, /*maxDescs=*/2);
+        if (!sender || !receiver)
+        {
+            GTEST_SKIP() << "NIXL agent/backend unavailable";
+        }
+        ASSERT_TRUE(bounce_test::wirePair(*sender, *receiver));
+
+        constexpr std::size_t kChunkBytes = 64ULL << 10; // 64 KiB (multiple of 4 KiB and 64 KiB pages)
+        constexpr std::size_t kNumChunks = 4;
+        constexpr std::size_t kTotalBytes = kChunkBytes * kNumChunks;
+        ChunkedHostMmap hostDst;
+        ASSERT_TRUE(hostDst.init(kChunkBytes, kNumChunks));
+        constexpr std::uint8_t kSentinel = 0xCC;
+        std::memset(hostDst.base, kSentinel, kTotalBytes);
+        auto const baseAddr = reinterpret_cast<std::uint64_t>(hostDst.base);
+        receiver->tx->registerVerifiedDramSlab(baseAddr, kTotalBytes);
+
+        std::vector<std::uint8_t> hSrc(kTotalBytes, 0x33);
+        void* dSrc = nullptr;
+        ASSERT_EQ(cudaMalloc(&dSrc, kTotalBytes), cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(dSrc, hSrc.data(), kTotalBytes, cudaMemcpyHostToDevice), cudaSuccess);
+
+        kvc::TransferDescs srcDescs{
+            kvc::MemoryType::kVRAM, {kvc::MemoryDesc{reinterpret_cast<std::uintptr_t>(dSrc), kTotalBytes, 0}}};
+        kvc::TransferDescs dstDescs{
+            kvc::MemoryType::kDRAM, {kvc::MemoryDesc{static_cast<std::uintptr_t>(baseAddr), kTotalBytes, 0}}};
+
+        auto fut = sender->tx->submit(srcDescs, dstDescs, receiver->name);
+        ASSERT_EQ(fut.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+        auto const res = fut.get();
+        EXPECT_EQ(res.state, kvc::TransferState::kFAILURE);
+        EXPECT_EQ(res.reason, b::BounceFailReason::kPeerNack);
+        auto const* dstBytes = static_cast<std::uint8_t const*>(hostDst.base);
+        for (std::size_t i = 0; i < kTotalBytes; ++i)
+        {
+            ASSERT_EQ(dstBytes[i], kSentinel) << "overflowing split modified destination at byte " << i;
+        }
+
+        EXPECT_EQ(cudaFree(dSrc), cudaSuccess);
+        sender->tx->shutdown();
+        receiver->tx->shutdown();
+    }
+}
+
+// A contiguous scatter spanning two registered DEVICEMAP chunks separated by an unregistered middle
+// chunk must NACK atomically before launch, leaving the destination untouched and CUDA clean.
+TEST(BounceTransport, HostDstMultiRegistrationUnregisteredGapNacksCleanly)
+{
+    if (!bounce_test::hasCuda())
+    {
+        GTEST_SKIP() << "no CUDA device";
+    }
+
+    for (bool const useDma : {true, false})
+    {
+        SCOPED_TRACE(useDma ? "mode=DMA" : "mode=Kernel");
+        ScopedEnvVar const dmaEnv("TRTLLM_BOUNCE_USE_COPY_ENGINE", useDma ? "1" : "0");
+
+        b::BounceConfig cfg;
+        cfg.arenaSizeBytes = 4ULL << 20;
+        cfg.maxChunkSizeBytes = 1ULL << 20;
+        cfg.arenaAllocationGranularityBytes = 4096;
+        cfg.maxInflightChunksPerRequest = 2;
+        cfg.scatterWorkerCount = 1;
+
+        auto sender = bounce_test::makeNode(useDma ? "btGapDmaS" : "btGapKernS", cfg, /*maxDescs=*/256);
+        auto receiver = bounce_test::makeNode(useDma ? "btGapDmaR" : "btGapKernR", cfg, /*maxDescs=*/256);
+        if (!sender || !receiver)
+        {
+            GTEST_SKIP() << "NIXL agent/backend unavailable";
+        }
+        ASSERT_TRUE(bounce_test::wirePair(*sender, *receiver));
+
+        constexpr std::size_t kChunkBytes = 256ULL << 10; // 256 KiB (multiple of 4 KiB and 64 KiB pages)
+        constexpr std::size_t kNumChunks = 3;
+        constexpr std::size_t kTotalBytes = kChunkBytes * kNumChunks;
+        void* raw = mmap(nullptr, kTotalBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        ASSERT_NE(raw, MAP_FAILED);
+        constexpr std::uint8_t kSentinel = 0xEE;
+        std::memset(raw, kSentinel, kTotalBytes);
+
+        // Register ONLY chunk 0 and chunk 2 with CUDA DEVICEMAP + BounceReceiver; leave chunk 1
+        // completely unregistered as a hostile gap.
+        ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+        void* chunk0 = raw;
+        void* chunk2 = static_cast<std::uint8_t*>(raw) + 2 * kChunkBytes;
+        ASSERT_EQ(cuMemHostRegister(chunk0, kChunkBytes, CU_MEMHOSTREGISTER_DEVICEMAP), CUDA_SUCCESS);
+        ASSERT_EQ(cuMemHostRegister(chunk2, kChunkBytes, CU_MEMHOSTREGISTER_DEVICEMAP), CUDA_SUCCESS);
+        receiver->tx->registerVerifiedDramSlab(reinterpret_cast<std::uint64_t>(chunk0), kChunkBytes);
+        receiver->tx->registerVerifiedDramSlab(reinterpret_cast<std::uint64_t>(chunk2), kChunkBytes);
+
+        std::vector<std::uint8_t> hSrc(kTotalBytes, 0x11);
+        void* dSrc = nullptr;
+        ASSERT_EQ(cudaMalloc(&dSrc, kTotalBytes), cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(dSrc, hSrc.data(), kTotalBytes, cudaMemcpyHostToDevice), cudaSuccess);
+
+        kvc::TransferDescs srcDescs{
+            kvc::MemoryType::kVRAM, {kvc::MemoryDesc{reinterpret_cast<std::uintptr_t>(dSrc), kTotalBytes, 0}}};
+        kvc::TransferDescs dstDescs{
+            kvc::MemoryType::kDRAM, {kvc::MemoryDesc{reinterpret_cast<std::uintptr_t>(raw), kTotalBytes, 0}}};
+
+        auto fut = sender->tx->submit(srcDescs, dstDescs, receiver->name);
+        ASSERT_EQ(fut.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+        auto const res = fut.get();
+        EXPECT_EQ(res.state, kvc::TransferState::kFAILURE);
+        EXPECT_EQ(res.reason, b::BounceFailReason::kPeerNack);
+
+        auto const* dstBytes = static_cast<std::uint8_t const*>(raw);
+        for (std::size_t i = 0; i < kTotalBytes; ++i)
+        {
+            ASSERT_EQ(dstBytes[i], kSentinel) << "gap-spanning scatter modified destination at byte " << i;
+        }
+        EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+
+        EXPECT_EQ(cudaFree(dSrc), cudaSuccess);
+        sender->tx->shutdown();
+        receiver->tx->shutdown();
+        (void) cuMemHostUnregister(chunk2);
+        (void) cuMemHostUnregister(chunk0);
+        (void) munmap(raw, kTotalBytes);
+    }
+}

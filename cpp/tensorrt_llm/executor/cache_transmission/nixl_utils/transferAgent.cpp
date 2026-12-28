@@ -80,6 +80,7 @@ struct NixlBounceState
     std::unique_ptr<ControlChannel> channel; // ZmqControlChannel
     std::unique_ptr<BounceArena> arena;      // ONE shared buffer: receiver targets + local gather staging
     std::unique_ptr<ExecPool> exec;          // gather/scatter exec contexts (streams/scratch)
+    std::atomic<bool> dramSubmitLogged{false};
     // Declared last -> destroyed first: BounceTransport::~ joins its threads (which use the
     // agent/channel/arena/exec) before those are torn down.
     std::unique_ptr<BounceTransport> transport;
@@ -297,7 +298,9 @@ std::optional<bounce::BounceRejectReason> NixlTransferAgent::bounceRejectReason(
     {
         return BounceRejectReason::kNotWrite;
     }
-    if (request.getSrcDescs().getType() != MemoryType::kVRAM || request.getDstDescs().getType() != MemoryType::kVRAM)
+    auto const dstType = request.getDstDescs().getType();
+    bool const dstIsDram = (dstType == MemoryType::kDRAM);
+    if (request.getSrcDescs().getType() != MemoryType::kVRAM || (dstType != MemoryType::kVRAM && !dstIsDram))
     {
         return BounceRejectReason::kNotVram;
     }
@@ -314,7 +317,10 @@ std::optional<bounce::BounceRejectReason> NixlTransferAgent::bounceRejectReason(
     }
     auto const& srcs = request.getSrcDescs().getDescs();
     auto const& dsts = request.getDstDescs().getDescs();
-    if (srcs.empty() || srcs.size() != dsts.size() || srcs.size() < cfg.minDescriptorCount)
+    // kVRAM -> kDRAM transfers benefit from bounce even for small descriptor counts (GPU Copy-Engine
+    // DMA scatter avoids per-descriptor UCX overhead on host DRAM), so only VRAM->VRAM enforces
+    // minDescriptorCount.
+    if (srcs.empty() || srcs.size() != dsts.size() || (!dstIsDram && srcs.size() < cfg.minDescriptorCount))
     {
         return BounceRejectReason::kDescriptorCount;
     }
@@ -326,24 +332,26 @@ std::optional<bounce::BounceRejectReason> NixlTransferAgent::bounceRejectReason(
     }
     // Screen every precondition BounceTransferPlan::build enforces with TLLM_CHECK: an admitted
     // request must never throw out of submitTransferRequests — it either runs on bounce or is
-    // routed to the standard per-descriptor NIXL path.
+    // routed to the standard per-descriptor NIXL path. For kDRAM destinations BounceTransferPlan
+    // splits descriptors larger than maxChunkSizeBytes across chunks (each still < 4 GiB).
     std::uint64_t totalBytes = 0;
     // BounceTransport may clamp the configured cap further to the buddy allocator's usable capacity.
     auto const maxChunkSizeBytes = mBounce->transport->maxChunkSizeBytes();
     for (std::size_t i = 0; i < srcs.size(); ++i)
     {
         auto const len = srcs[i].getLen();
-        if (len != dsts[i].getLen() || len > maxChunkSizeBytes || srcs[i].getDeviceId() != sourceDeviceId
-            || dsts[i].getDeviceId() != destinationDeviceId)
+        if (len != dsts[i].getLen() || len >= (1ULL << 32U) || (!dstIsDram && len > maxChunkSizeBytes)
+            || srcs[i].getDeviceId() != sourceDeviceId || dsts[i].getDeviceId() != destinationDeviceId)
         {
             return BounceRejectReason::kDescriptorShape;
         }
         totalBytes += len;
     }
-    // max_average_descriptor_size = 0 disables outbound routing (gate off): reject unconditionally (an all-zero-length
-    // request would otherwise pass "avg > 0").
+    // max_average_descriptor_size = 0 disables outbound routing (gate off): reject unconditionally
+    // (an all-zero-length request would otherwise pass "avg > 0"). kDRAM destinations bypass the
+    // average-size ceiling so large DEVICEMAP host slabs still ride the bounce DMA path.
     std::uint64_t const avg = totalBytes / srcs.size();
-    if (cfg.maxAverageDescriptorSizeBytes == 0 || avg > cfg.maxAverageDescriptorSizeBytes)
+    if (cfg.maxAverageDescriptorSizeBytes == 0 || (!dstIsDram && avg > cfg.maxAverageDescriptorSizeBytes))
     {
         return BounceRejectReason::kAverageDescriptorSize;
     }
@@ -1463,8 +1471,23 @@ void NixlTransferAgent::registerMemory(RegisterDescs const& descs)
     std::string localMD;
     status = mRawAgent->getLocalMD(localMD);
     TLLM_CHECK(status == NIXL_SUCCESS);
+#ifdef TLLM_BOUNCE_V2
+    std::shared_ptr<bounce::VerifiedDramRegistry> dramRegistry;
+    int bounceDeviceId = 0;
+    if (mBounce && mBounce->transport && descs.getType() == MemoryType::kDRAM)
+    {
+        dramRegistry = mBounce->transport->verifiedDramRegistry();
+        bounceDeviceId = mBounce->deviceId;
+    }
+#endif
     lock.unlock();
     mRegisteredVram.add(descs);
+#ifdef TLLM_BOUNCE_V2
+    if (dramRegistry)
+    {
+        dramRegistry->add(descs, bounceDeviceId);
+    }
+#endif
 }
 
 void NixlTransferAgent::deregisterMemory(RegisterDescs const& descs)
@@ -1472,6 +1495,26 @@ void NixlTransferAgent::deregisterMemory(RegisterDescs const& descs)
     TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::deregisterMemory called after shutdown");
     std::lock_guard<std::mutex> registration(mRegistrationMutex);
     mRegisteredVram.remove(descs);
+#ifdef TLLM_BOUNCE_V2
+    if (descs.getType() == MemoryType::kDRAM)
+    {
+        std::shared_ptr<bounce::VerifiedDramRegistry> dramRegistry;
+        {
+            std::shared_lock<std::shared_mutex> sharedLock(mLock);
+            TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::deregisterMemory called after shutdown");
+            if (mBounce && mBounce->transport)
+            {
+                dramRegistry = mBounce->transport->verifiedDramRegistry();
+            }
+        }
+        if (dramRegistry)
+        {
+            // Wait for any already-admitted DRAM scatter holding a ReadGuard before releasing the
+            // underlying NIXL registration, without holding mLock across the wait.
+            dramRegistry->remove(descs);
+        }
+    }
+#endif
     std::unique_lock<std::shared_mutex> lock(mLock);
     TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::deregisterMemory called after shutdown");
     // Split using per-region registry info to match what was registered
@@ -1647,6 +1690,12 @@ bool NixlTransferAgent::peerSupportsBounce(std::string const& name) const
         // Programmatic check: getBounceSubmitCount() / bounce_submit_count on the Python binding.
         TLLM_LOG_DEBUG("NixlTransferAgent(%s): bounce path engaged for write to %s (%zu descs)", mName.c_str(),
             request.getRemoteName().c_str(), request.getSrcDescs().getDescs().size());
+        if (request.getDstDescs().getType() == MemoryType::kDRAM
+            && !mBounce->dramSubmitLogged.exchange(true, std::memory_order_relaxed))
+        {
+            TLLM_LOG_INFO("NixlTransferAgent(%s): bounce v2 engaged for kVRAM->kDRAM write to %s (%zu descs)",
+                mName.c_str(), request.getRemoteName().c_str(), request.getSrcDescs().getDescs().size());
+        }
         auto fut = mBounce->transport->submit(request.getSrcDescs(), request.getDstDescs(), request.getRemoteName());
         return std::make_unique<BounceTransferStatus>(std::move(fut));
     }
@@ -1743,7 +1792,8 @@ bool NixlTransferAgent::registerRegionImpl(void* base, std::size_t bytes, int de
 {
     nixl_reg_dlist_t list{VRAM_SEG};
     list.addDesc(nixlBlobDesc{reinterpret_cast<uintptr_t>(base), bytes, static_cast<uint64_t>(deviceId)});
-    nixl_status_t const st = mRawAgent->registerMem(list);
+    // Pass &mExtraParams so NIXL binds the arena to this agent's configured backend explicitly.
+    nixl_status_t const st = mRawAgent->registerMem(list, &mExtraParams);
     if (st != NIXL_SUCCESS)
     {
         TLLM_LOG_WARNING(
@@ -1759,7 +1809,7 @@ void NixlTransferAgent::deregisterRegionImpl(void* base, std::size_t bytes, int 
     {
         nixl_reg_dlist_t list{VRAM_SEG};
         list.addDesc(nixlBlobDesc{reinterpret_cast<uintptr_t>(base), bytes, static_cast<uint64_t>(deviceId)});
-        nixl_status_t const st = mRawAgent->deregisterMem(list);
+        nixl_status_t const st = mRawAgent->deregisterMem(list, &mExtraParams);
         if (st != NIXL_SUCCESS)
         {
             TLLM_LOG_WARNING("NixlTransferAgent(%s): deregisterMem failed: %s", mName.c_str(),

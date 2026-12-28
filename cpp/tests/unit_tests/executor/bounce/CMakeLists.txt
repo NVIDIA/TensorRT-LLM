@@ -209,7 +209,7 @@ if(NIXL_ROOT)
         tllm_executor_bounce_reactor_tsan
         PUBLIC tllm::common_cuda tllm::executor_transfer_agent NIXL::nixl
                PkgConfig::TLLM_BOUNCE_ZMQ Threads::Threads
-        PRIVATE tllm::kv_cache_legacy)
+        PRIVATE tllm::kv_cache_legacy CUDA::cuda_driver)
       target_include_directories(tllm_executor_bounce_reactor_tsan SYSTEM
                                  PUBLIC ${BOUNCE_TEST_INCS})
       target_compile_features(tllm_executor_bounce_reactor_tsan
@@ -250,6 +250,8 @@ if(NIXL_ROOT)
       tensorrt_llm_nixl_wrapper
       NIXL::nixl
       ${NIXL_BUILD_LIBRARY}
+      PkgConfig::TLLM_BOUNCE_ZMQ
+      CUDA::cuda_driver
       Threads::Threads
       LABELS
       "unit;executor;bounce;integration;gpu")
