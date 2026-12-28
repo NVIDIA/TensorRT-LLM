@@ -741,7 +741,7 @@ def _read_entry(
             os.path.join(src_dir, name), limit, reg_stats[name], min_age_s, now
         )
         if status is not None:
-            return status
+            return INCOMPLETE if (status == _CHANGED and not groups) else status
         if data is None:
             return INVALID
         total_payload += len(data)
@@ -924,6 +924,8 @@ def _node_cache_bytes(
                 continue
             if not _walk_dir_inodes(triton_dir, seen_inodes, deadline, allow_missing_root=True):
                 return None
+    if deadline is not None and time.monotonic() > deadline:
+        raise _SeedDeadlineError("seed byte inventory timed out")
     return sum(seen_inodes.values())
 
 
@@ -983,6 +985,8 @@ def _sweep_pool_temps(
                         continue
                     try:
                         st = entry.stat(follow_symlinks=False)
+                        if deadline is not None and time.monotonic() > deadline:
+                            return
                         if stat.S_ISDIR(st.st_mode) and now - st.st_mtime >= STALE_TMP_AGE_S:
                             shutil.rmtree(entry.path, ignore_errors=True)
                     except OSError:
@@ -1452,6 +1456,19 @@ def _record_publish_failure(
         done.add(key)
 
 
+def _has_traversable_dotdot(path: str) -> bool:
+    """Return True when ``path`` has no ``..`` or its prefix through the last ``..`` is a dir."""
+    parts = path.split(os.sep)
+    last_dd = max((i for i, p in enumerate(parts) if p == ".."), default=-1)
+    if last_dd < 0:
+        return True
+    prefix = os.sep.join(parts[: last_dd + 1]) or os.sep
+    try:
+        return stat.S_ISDIR(os.stat(prefix).st_mode)
+    except OSError:
+        return False
+
+
 def _publish_pass(
     local_root: str,
     target_root: str,
@@ -1468,6 +1485,8 @@ def _publish_pass(
     Streams one candidate key at a time in random order.
     Raises target-wide ``OSError`` codes (``EROFS``, ``EACCES``).
     """
+    if not _has_traversable_dotdot(target_root):
+        return 0
     try:
         keys = os.listdir(local_root)
     except OSError:
@@ -1527,7 +1546,11 @@ def _publish_pass(
             entry = _read_entry(src, dst, min_age_s=settle_s, now=now)
         except OSError:
             continue
-        if entry in (YOUNG, INCOMPLETE, _CHANGED):
+        if entry in (YOUNG, INCOMPLETE):
+            continue
+        if entry == _CHANGED:
+            # Keep a group private for this launch if a referenced file changed mid-read.
+            done.add(key)
             continue
         if not isinstance(entry, dict):
             if invalid_markers is None:
@@ -1707,14 +1730,15 @@ def setup(env: MutableMapping[str, str] | None = None) -> str | None:
     if shared_root and local_triton:
         try:
             candidate = _resolve_shared_triton_dir(shared_root)
+            if not _has_traversable_dotdot(candidate):
+                raise FileNotFoundError(errno.ENOENT, "untraversable '..' prefix", candidate)
+            if os.path.realpath(candidate) != os.path.realpath(local_triton):
+                shared_triton = candidate
         except OSError as exc:
             _log(
                 f"WARNING: cannot resolve {_UNIFIED_CACHE_ROOT_ENV}={shared_root!r} ({exc!r}); "
                 "skipping shared Triton cache sync"
             )
-        else:
-            if os.path.realpath(candidate) != os.path.realpath(local_triton):
-                shared_triton = candidate
 
     if shared_triton is not None and local_triton is not None:
         stats = _seed(
