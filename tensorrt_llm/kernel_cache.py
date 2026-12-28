@@ -38,7 +38,8 @@ starts afresh only the units of its caches.
   that they compile an old mtime (:func:`settle_ninja_sources`).
 * ``store`` adds the units of the directory that the pool lacks, in a record of the job's own, and
   lists the units of the pool that the job read, which loads do not read. It does not add again a
-  unit that the load copied and that a prune or a quarantine removed since. Of the objects that
+  unit that the load copied and that a prune or a quarantine removed since, also when a library
+  moved the mtime of a file of it: the contents then tell the copy from a build. Of the objects that
   the load found missing or damaged, it writes again those that the job built with the same
   contents, and removes the other damaged ones. It removes nothing else. A unit whose origin it
   cannot tell, from the load or from the job, is not added. A type is not stored when a directory
@@ -125,6 +126,9 @@ GRACE_SECONDS = 24 * 3600
 PRUNED = ".pruned-"
 #: Marks a kernel cache directory that ``load`` made, which a later ``load`` may replace.
 MARKER = ".trtllm_kernel_cache.json"
+#: Lists, by type, the digest of each unit that ``load`` copied (:func:`_unit_digest`), in the
+#: kernel cache directory beside :data:`MARKER`.
+COPIED_UNITS = ".trtllm_kernel_cache_copied.json"
 #: Python distributions whose versions a type key can name (:attr:`Cache.pool_key`).
 VERSIONED_DISTRIBUTIONS = (
     "torch",
@@ -559,7 +563,8 @@ def _make_cache_dir(path: Path, info: dict) -> dict:
     """Make a kernel cache directory that a later ``load`` may replace.
 
     Its marker records ``info`` and when it was made, which :func:`usage` takes as the time of the
-    load: the files that a load copies keep the older mtimes of their builds.
+    load: the files that a load copies keep the older mtimes of their builds. Its list of copied
+    units (:data:`COPIED_UNITS`) is empty.
 
     Returns:
         The marker.
@@ -567,7 +572,36 @@ def _make_cache_dir(path: Path, info: dict) -> dict:
     path.mkdir(mode=0o755)
     marker = {**info, "loaded_at_ns": time.time_ns()}
     (path / MARKER).write_text(json.dumps(marker), encoding="utf-8")
+    (path / COPIED_UNITS).write_text("{}", encoding="utf-8")
     return marker
+
+
+def _unit_digest(files: dict[str, str]) -> str:
+    """A digest of the contents of a unit, from the sha256 of each of its files by path."""
+    digest = hashlib.sha256()
+    for name in sorted(files):
+        digest.update(f"{name}\0{files[name]}\0".encode())
+    return digest.hexdigest()
+
+
+def _copied_units(directory: Path) -> dict[str, dict[str, str]]:
+    """The digest of each unit that ``load`` copied to ``directory``, by type name and unit.
+
+    Raises:
+        OSError: The list cannot be read.
+        StoreError: The list is not valid.
+    """
+    path = directory / COPIED_UNITS
+    try:
+        found = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as error:
+        raise StoreError(f"{path} is not a list of copied units: {error}") from error
+    if not isinstance(found, dict) or not all(
+        isinstance(units, dict) and all(isinstance(digest, str) for digest in units.values())
+        for units in found.values()
+    ):
+        raise StoreError(f"{path} is not a list of copied units")
+    return found
 
 
 def _file_hash(path: Path) -> str:
@@ -968,7 +1002,8 @@ def load_pool(store: Path, dest: Path, timeout: float, reserve_bytes: int) -> tu
     from.
 
     The marker of ``dest`` lists, by type, the objects that were missing or damaged
-    (``bad_objects``), which :func:`publish_units` writes again or removes.
+    (``bad_objects``), which :func:`publish_units` writes again or removes. :data:`COPIED_UNITS`
+    in ``dest`` lists the digest of each unit that the load copied.
 
     Returns:
         ``"warm:<name>"``, where ``<name>`` is the newest run that added units of these types, or
@@ -994,9 +1029,9 @@ def load_pool(store: Path, dest: Path, timeout: float, reserve_bytes: int) -> tu
             raise StoreError("cannot tell which units this node can use")
         digests = source_digests()
         dirs = cache_dirs(partial, digests)
-        # Per unit: the type's objects directory, the cache directory, the unit's files and the
-        # type's name in the store.
-        plan: list[tuple[str, Path, dict[str, list], str]] = []
+        # Per unit: the type's objects directory, the cache directory, the unit's files, the
+        # type's name in the store and the unit.
+        plan: list[tuple[str, Path, dict[str, list], str, str]] = []
         records = 0
         adders = []
         ninja_labels = set()
@@ -1013,29 +1048,36 @@ def load_pool(store: Path, dest: Path, timeout: float, reserve_bytes: int) -> tu
             adders += [record for record in found if record.units and not record.quarantined]
             objects = os.path.realpath(unit_type.path / OBJECTS)
             label = _type_name(unit_type)
-            plan += [(objects, dirs[name], files, label) for files in pool_units(found).values()]
+            plan += [
+                (objects, dirs[name], files, label, unit)
+                for unit, files in pool_units(found).items()
+            ]
         if not plan:
             raise StoreError("the pool has no units for this node")
         newest = max(adders, key=lambda record: (record.data["published_at"], record.path.name))
-        total = sum(entry[0] for _, _, files, _ in plan for entry in files.values())
+        total = sum(entry[0] for _, _, files, _, _ in plan for entry in files.values())
         free = shutil.disk_usage(dest.parent).free
         if free < total + reserve_bytes:
             raise StoreError(f"{free} bytes free for units of {total} bytes")
         marker = _make_cache_dir(partial, {"store": str(store)})
-        for _, base, files, _ in plan:
+        for _, base, files, _, _ in plan:
             for name in files:
                 (base / _relative(name)).parent.mkdir(parents=True, exist_ok=True)
         with concurrent.futures.ThreadPoolExecutor(_COPY_WORKERS) as pool:
             futures = [
                 pool.submit(_load_unit, objects, base, files, deadline, marker["loaded_at_ns"] - 1)
-                for objects, base, files, _ in plan
+                for objects, base, files, _, _ in plan
             ]
             results = [future.result() for future in futures]
         loaded = []
         failed = []
-        for (_, base, files, label), result in zip(plan, results):
+        copied: dict[str, dict[str, str]] = {}
+        for (_, base, files, label, unit), result in zip(plan, results):
             if result is None:
                 loaded.append(files)
+                copied.setdefault(label, {})[unit] = _unit_digest(
+                    {name: entry[1] for name, entry in files.items()}
+                )
                 ninja_loaded |= label in ninja_labels
                 continue
             _remove_empty_dirs(base, files)
@@ -1046,6 +1088,7 @@ def load_pool(store: Path, dest: Path, timeout: float, reserve_bytes: int) -> tu
             raise StoreError(
                 f"copied none of {len(plan)} units, the first failing because {failed[0]}"
             )
+        (partial / COPIED_UNITS).write_text(json.dumps(copied), encoding="utf-8")
         if bad:
             marker["bad_objects"] = {label: sorted(shas) for label, shas in bad.items()}
             (partial / MARKER).write_text(json.dumps(marker), encoding="utf-8")
@@ -1086,7 +1129,9 @@ def _file_usage(path: Path, loaded_at: int | None) -> tuple[os.stat_result, bool
     """The status of a file of a kernel cache directory, whether load copied it, and whether read.
 
     A load gives a file the mtime of its build, as atime too, and the first read after the load
-    moves the atime on; a file that the job wrote is newer than the load.
+    moves the atime on; a file that the job wrote is newer than the load. So is a file whose mtime
+    a library moved when it read the file, as DeepGEMM does with the ``.committed`` file of each of
+    its kernels (:func:`_plan_type`).
 
     Returns:
         None when the file is gone. The other errors are raised, as the origin of the file is
@@ -1355,6 +1400,18 @@ def _try_twice(what: str, function: Callable[..., _T], *args) -> tuple[bool, _T 
     return False, None
 
 
+def _is_copy(files: dict[str, Path], digest: str | None) -> bool:
+    """Whether a unit's ``files`` have the contents of the unit that the load copied, ``digest``.
+
+    Raises:
+        OSError: A file cannot be read.
+    """
+    if digest is None:
+        return False
+    found = {name: _read_file(path, float("inf"))[0] for name, path in files.items()}
+    return _unit_digest(found) == digest
+
+
 @dataclasses.dataclass
 class _Plan:
     """What a store adds to one type of units (:func:`_plan_type`).
@@ -1381,19 +1438,25 @@ def _plan_type(
     units: dict[str, dict[str, Path]],
     loaded_at: int | None,
     bad: set[str],
+    copied: dict[str, str],
 ) -> _Plan:
     """What a store adds to ``unit_type`` from the job's ``units`` of it.
 
-    A unit that the pool lacks is new, unless the load copied all of its files: a prune or a
-    quarantine then removed it from the pool since, and the job did not build it again. A unit
-    with a file that went since the store listed it is left out.
+    A unit that the pool lacks is new, unless the job's copy of it is the one that the load
+    copied: a prune or a quarantine then removed it from the pool since, and the job did not build
+    it again. The copy is the loaded one when all of its files keep the mtimes that the load gave
+    them, or else when it has the contents of the unit that the load copied. A library can move the
+    mtime of a file that it only reads (:func:`_file_usage`). A unit with a file that went since the
+    store listed it is left out.
 
     Args:
         loaded_at: When the load made the kernel cache directory (:func:`_file_usage`).
         bad: The objects of the type that the load found missing or damaged, by sha256.
+        copied: The digest of each unit of the type that the load copied (:func:`_unit_digest`).
 
     Raises:
-        OSError: The status of a file cannot be read, so whether the load copied it is not known.
+        OSError: The status or the contents of a file cannot be read, so whether the load copied
+            it is not known.
     """
     check_pool(store, unit_type)
     present = pool_units(list_records(unit_type))
@@ -1411,7 +1474,7 @@ def _plan_type(
         if len(found) < len(usage):
             vanished += 1
             continue
-        if all(u[1] for u in found):
+        if all(u[1] for u in found) or _is_copy(files, copied.get(unit)):
             gone += 1
             continue
         new[unit] = files
@@ -1523,13 +1586,14 @@ def publish_units(
     The units of each type go into a record of their own, named after the run ``name``, ``scope``
     and ``node``, and the units of the pool that the job read into a list of that name. A unit that
     the load copied and that a prune or a quarantine removed from the pool since is not added
-    again. Of the objects that the load found missing or damaged (:func:`load_pool`), the ones that
-    the job built with the same contents are written again, and the other damaged ones are removed.
-    A job that would add more than ``max_bytes`` bytes adds nothing. Nothing else of the pool is
-    removed or replaced; :func:`prune_store` removes what no job added or read lately. When the
-    marker of ``source``, or the status of a file, cannot be read, the store does not know which
-    files the load copied, and does not store the units concerned. A type is not stored when a
-    directory of it cannot be listed, as its units could then miss files.
+    again, also when a library moved the mtime of a file of it (:func:`_plan_type`). Of the
+    objects that the load found missing or damaged (:func:`load_pool`), the ones that the job built
+    with the same contents are written again, and the other damaged ones are removed. A job that
+    would add more than ``max_bytes`` bytes adds nothing. Nothing else of the pool is removed or
+    replaced; :func:`prune_store` removes what no job added or read lately. When the marker of
+    ``source``, its list of copied units, or the status of a file, cannot be read, the store does
+    not know which files the load copied, and does not store the units concerned. A type is not
+    stored when a directory of it cannot be listed, as its units could then miss files.
 
     Each type is stored on its own, and a type that fails is tried once more (:func:`_try_twice`).
 
@@ -1551,6 +1615,13 @@ def publish_units(
     if not ok:
         return False
     loaded_at = marker["loaded_at_ns"] if marker is not None else None
+    copied: dict[str, dict[str, str]] = {}
+    if marker is not None:
+        # Without them, a unit that the load copied and whose mtime a library moved would count as
+        # built by the job.
+        ok, copied = _try_twice("not storing: cannot read the copied units", _copied_units, source)
+        if not ok:
+            return False
     bad = _bad_objects(marker)
     publisher = safe_name(
         "-".join(part for part in (name, scope, f"node{node}") if part), shorten=True
@@ -1582,6 +1653,7 @@ def publish_units(
             units,
             loaded_at,
             bad.get(label, set()),
+            copied.get(label, {}),
         )
         if plan is None:
             stored = False
