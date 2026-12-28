@@ -1445,12 +1445,16 @@ def test_llama_eagle3_dynamic_tree(
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("shared_kv_cache", [False, True],
                          ids=["separate_kv_cache", "shared_kv_cache"])
+@pytest.mark.parametrize("disagg_gen", [False, True],
+                         ids=["mixed", "disagg_gen"])
 def test_metadata_v2_draft_loop_restores_binding_and_transitions(
     monkeypatch: pytest.MonkeyPatch,
     shared_kv_cache: bool,
+    disagg_gen: bool,
 ) -> None:
     """Metadata v2 draft loop hooks, step transitions, and weakref restore."""
     import weakref
+    from dataclasses import replace
 
     from tensorrt_llm._torch.attention.backends import \
         interface as interface_module
@@ -1499,8 +1503,8 @@ def test_metadata_v2_draft_loop_restores_binding_and_transitions(
         return SimpleNamespace(
             num_pools=1,
             max_blocks_per_seq=4,
-            max_seq_len=64,
-            tokens_per_block=16,
+            max_seq_len=256,
+            tokens_per_block=64,
             host_kv_cache_block_offsets=torch.zeros((1, 4, 2, 4),
                                                     dtype=torch.int32),
             copy_batch_block_offsets=lambda *args, **kwargs: None,
@@ -1528,12 +1532,25 @@ def test_metadata_v2_draft_loop_restores_binding_and_transitions(
     draft_cls = (SharedKVCacheDenseLinearDraftMetadata
                  if shared_kv_cache else DenseLinearDraftMetadata)
 
-    num_contexts = 1
-    batch_size = 3
     runtime_draft_len = 3
-    seq_lens = torch.tensor([5, 4, 4], dtype=torch.int32)
-    cached_tokens = [0, 10, 20]
-    num_accepted = torch.tensor([1, 2, 3], dtype=torch.int32)
+    if disagg_gen:
+        # GEN pads the first row's single draft ID from CTX to three drafts.
+        # Only the continuing request has a previous batch slot.
+        num_contexts = 0
+        first_step_lens = [4, 4]
+        prompt_lens = [127, 100]
+        cached_tokens = [127, 115]
+        num_accepted = torch.tensor([1, 2], dtype=torch.int32)
+        expected_kv_lens = [[131, 117], [129, 116], [130, 117]]
+    else:
+        num_contexts = 1
+        first_step_lens = [5, 4, 4]
+        prompt_lens = [5, 10, 20]
+        cached_tokens = [0, 10, 20]
+        num_accepted = torch.tensor([1, 2, 3], dtype=torch.int32)
+        expected_kv_lens = [[5, 14, 24], [6, 13, 24], [7, 14, 25]]
+    seq_lens = torch.tensor(first_step_lens, dtype=torch.int32)
+    batch_size = len(first_step_lens)
 
     cfg = MetadataConfig(
         max_num_requests=batch_size,
@@ -1560,8 +1577,8 @@ def test_metadata_v2_draft_loop_restores_binding_and_transitions(
     step_inputs = BatchInputs(
         seq_lens=seq_lens,
         num_contexts=num_contexts,
-        request_ids=[101, 102, 103],
-        prompt_lens=[5, 10, 20],
+        request_ids=list(range(101, 101 + batch_size)),
+        prompt_lens=prompt_lens,
         kv_cache_params=KVCacheParams(
             use_cache=True,
             num_cached_tokens_per_seq=cached_tokens,
@@ -1579,6 +1596,15 @@ def test_metadata_v2_draft_loop_restores_binding_and_transitions(
     assert core.kv_cache_manager is target_mgr
     assert draft_metadata.kv_cache_manager is draft_mgr
 
+    if disagg_gen:
+        assert core.kv_lens_cuda.tolist() == [131, 119]
+        assert draft_metadata.kv_lens_cuda.tolist() == [131, 119]
+        offsets = torch.tensor([0, -2], dtype=torch.int32)
+        core.prepare_all(
+            replace(step_inputs, stage_host=False, kv_lens_offsets=offsets))
+        assert core.kv_lens_cuda.tolist() == [131, 117]
+        assert draft_metadata.kv_lens_cuda.tolist() == [131, 119]
+
     target_seq_lens_before = core.seq_lens.clone()
     target_seq_lens_cuda_before = core.seq_lens_cuda.clone()
     target_kv_lens_cuda_before = core.kv_lens_cuda.clone()
@@ -1595,6 +1621,7 @@ def test_metadata_v2_draft_loop_restores_binding_and_transitions(
         assert extra is not None
         assert extra["attention_metadata"]() is draft_metadata
         assert inputs["attn_metadata"] is draft_metadata
+        assert torch.equal(core.kv_lens_cuda, target_kv_lens_cuda_before)
         step_snapshots.append({
             "step":
             step_idx,
@@ -1659,7 +1686,7 @@ def test_metadata_v2_draft_loop_restores_binding_and_transitions(
 
     attrs = {"attention_metadata": weakref.ref(core)}
 
-    # (a) 3 normal draft steps: hooks, mixed->single width, acceptance KV endpoints, target unchanged, weakref restored.
+    # (a) Check the draft transitions and restore the target binding.
     with model_extra_attrs(attrs):
         next_draft_tokens, _ = Eagle3OneModelWorker._forward_linear_draft_loop(
             worker,
@@ -1675,7 +1702,7 @@ def test_metadata_v2_draft_loop_restores_binding_and_transitions(
         )
         assert attrs["attention_metadata"]() is core
 
-    assert len(next_draft_tokens) == runtime_draft_len
+    assert next_draft_tokens.shape == (batch_size, runtime_draft_len)
     assert hook_events == [
         ("begin_draft_loop", ),
         ("begin_draft_step", "0"),
@@ -1686,32 +1713,19 @@ def test_metadata_v2_draft_loop_restores_binding_and_transitions(
         ("end_draft_step", "2"),
         ("end_draft_loop", ),
     ]
-    expected_snapshots = [
-        {
-            "step": 0,
-            "num_contexts": 1,
-            "seq_lens": [5, 4, 4],
-            "seq_lens_cuda": [5, 4, 4],
-            "kv_lens_cuda": [5, 14, 24],
-            "host_request_types": [0, 1, 1],
-        },
-        {
-            "step": 1,
-            "num_contexts": 0,
-            "seq_lens": [1, 1, 1],
-            "seq_lens_cuda": [1, 1, 1],
-            "kv_lens_cuda": [6, 13, 24],
-            "host_request_types": [1, 1, 1],
-        },
-        {
-            "step": 2,
-            "num_contexts": 0,
-            "seq_lens": [1, 1, 1],
-            "seq_lens_cuda": [1, 1, 1],
-            "kv_lens_cuda": [7, 14, 25],
-            "host_request_types": [1, 1, 1],
-        },
-    ]
+    expected_snapshots = []
+    for step, kv_lens in enumerate(expected_kv_lens):
+        contexts = num_contexts if step == 0 else 0
+        lengths = first_step_lens if step == 0 else [1] * batch_size
+        request_types = [0] * contexts + [1] * (batch_size - contexts)
+        expected_snapshots.append({
+            "step": step,
+            "num_contexts": contexts,
+            "seq_lens": lengths,
+            "seq_lens_cuda": lengths,
+            "kv_lens_cuda": kv_lens,
+            "host_request_types": request_types,
+        })
     assert step_snapshots == expected_snapshots
     assert core.num_contexts == num_contexts
     assert torch.equal(core.seq_lens, target_seq_lens_before)
@@ -1767,7 +1781,7 @@ def test_metadata_v2_draft_loop_restores_binding_and_transitions(
         )
         assert attrs["attention_metadata"]() is core
 
-    assert len(next_draft_tokens_retry) == runtime_draft_len
+    assert next_draft_tokens_retry.shape == (batch_size, runtime_draft_len)
     assert step_snapshots == expected_snapshots
     assert hook_events[-1] == ("end_draft_loop", )
 
