@@ -694,3 +694,20 @@ def test_hold_after_steps_release_and_cancellation():
             await hanging
 
     asyncio.run(scenario())
+
+
+def test_scripted_output_propagates_cached_tokens() -> None:
+    async def scenario() -> None:
+        llm = FakeLLM(args=FakeLlmArgs(model="unused"))
+        llm.script(
+            ScriptedOutput(
+                steps=(ScriptedStep(text="ok", token_ids=(7,), finish_reason="stop"),),
+                prompt_token_ids=(1, 2, 3),
+                cached_tokens=2,
+            )
+        )
+        promise = llm.generate_async({"prompt_token_ids": [1, 2, 3]}, SamplingParams())
+        result = await promise.__anext__()
+        assert result.cached_tokens == 2
+
+    asyncio.run(scenario())

@@ -18,7 +18,7 @@ import json
 
 import pytest
 from test_common.serve.app_factory import AggConfig, isolated_serve_env
-from test_common.serve.fakes import ScriptedOutput, ScriptedStep
+from test_common.serve.fakes import FakeLLM, ScriptedOutput, ScriptedStep
 
 pytestmark = pytest.mark.cpu_only
 
@@ -51,11 +51,12 @@ def test_multi_prompt_stream_emits_single_aggregated_usage_chunk_at_end(tmp_path
             ScriptedStep(text=" hi", token_ids=(5,), finish_reason="stop"),
         )
         # Script first for streaming, then identical outputs for non-streaming parity.
+        assert isinstance(server.generator, FakeLLM)
         server.generator.script(
-            ScriptedOutput(steps=prompt_a_steps, prompt_token_ids=(1, 2, 3)),
-            ScriptedOutput(steps=prompt_b_steps, prompt_token_ids=(1, 2, 3, 4, 5)),
-            ScriptedOutput(steps=prompt_a_steps, prompt_token_ids=(1, 2, 3)),
-            ScriptedOutput(steps=prompt_b_steps, prompt_token_ids=(1, 2, 3, 4, 5)),
+            ScriptedOutput(steps=prompt_a_steps, prompt_token_ids=(1, 2, 3), cached_tokens=2),
+            ScriptedOutput(steps=prompt_b_steps, prompt_token_ids=(1, 2, 3, 4, 5), cached_tokens=3),
+            ScriptedOutput(steps=prompt_a_steps, prompt_token_ids=(1, 2, 3), cached_tokens=2),
+            ScriptedOutput(steps=prompt_b_steps, prompt_token_ids=(1, 2, 3, 4, 5), cached_tokens=3),
         )
         client = env.client(server.app)
 
@@ -93,7 +94,7 @@ def test_multi_prompt_stream_emits_single_aggregated_usage_chunk_at_end(tmp_path
         assert usage["prompt_tokens"] == 8
         assert usage["completion_tokens"] == 6
         assert usage["total_tokens"] == 14
-        assert usage["prompt_tokens_details"]["cached_tokens"] == 0
+        assert usage["prompt_tokens_details"]["cached_tokens"] == 5
 
         non_stream_resp = client.post(
             "/v1/completions",
@@ -109,11 +110,16 @@ def test_multi_prompt_stream_emits_single_aggregated_usage_chunk_at_end(tmp_path
         assert usage["prompt_tokens"] == non_stream_usage["prompt_tokens"]
         assert usage["completion_tokens"] == non_stream_usage["completion_tokens"]
         assert usage["total_tokens"] == non_stream_usage["total_tokens"]
+        assert (
+            usage["prompt_tokens_details"]["cached_tokens"]
+            == non_stream_usage["prompt_tokens_details"]["cached_tokens"]
+        )
 
 
 def test_multi_prompt_stream_keeps_continuous_usage_and_aggregates_final_usage(tmp_path) -> None:
     with isolated_serve_env(tmp_path) as env:
         server = env.build_openai_server(AggConfig(num_postprocess_workers=1))
+        assert isinstance(server.generator, FakeLLM)
         server.generator.script(
             ScriptedOutput(
                 steps=(ScriptedStep(text="ok", token_ids=(7,), finish_reason="stop"),),
@@ -147,7 +153,22 @@ def test_multi_prompt_stream_keeps_continuous_usage_and_aggregates_final_usage(t
         choice_chunks = [c for c in json_chunks if c.get("choices")]
         usage_chunks = [c for c in json_chunks if c.get("choices") == []]
         assert len(choice_chunks) == 3
-        assert all(c.get("usage") is not None for c in choice_chunks)
+        usage_by_choice_index: dict[int, list[tuple[int, int, int]]] = {}
+        for chunk in choice_chunks:
+            chunk_usage = chunk.get("usage")
+            assert isinstance(chunk_usage, dict)
+            triple = (
+                chunk_usage["prompt_tokens"],
+                chunk_usage["completion_tokens"],
+                chunk_usage["total_tokens"],
+            )
+            assert len(chunk["choices"]) == 1
+            idx = chunk["choices"][0]["index"]
+            usage_by_choice_index.setdefault(idx, []).append(triple)
+        assert usage_by_choice_index == {
+            0: [(3, 1, 4)],
+            1: [(4, 1, 5), (4, 2, 6)],
+        }
         assert len(usage_chunks) == 1
         assert json_chunks[-1] is usage_chunks[0]
         assert usage_chunks[0]["usage"]["prompt_tokens"] == 7
@@ -158,6 +179,7 @@ def test_multi_prompt_stream_keeps_continuous_usage_and_aggregates_final_usage(t
 def test_multi_prompt_stream_with_n_gt_1_aggregates_all_choices_usage(tmp_path) -> None:
     with isolated_serve_env(tmp_path) as env:
         server = env.build_openai_server(AggConfig(num_postprocess_workers=1))
+        assert isinstance(server.generator, FakeLLM)
         server.generator.script(
             ScriptedOutput(
                 steps=(
@@ -201,6 +223,7 @@ def test_multi_prompt_stream_with_n_gt_1_aggregates_all_choices_usage(tmp_path) 
 def test_single_prompt_and_no_include_usage_behavior_unchanged(tmp_path) -> None:
     with isolated_serve_env(tmp_path) as env:
         server = env.build_openai_server(AggConfig(num_postprocess_workers=1))
+        assert isinstance(server.generator, FakeLLM)
         server.generator.script(
             ScriptedOutput(
                 steps=(ScriptedStep(text="ok", token_ids=(7,), finish_reason="stop"),),
@@ -252,6 +275,7 @@ def test_single_prompt_and_no_include_usage_behavior_unchanged(tmp_path) -> None
 def test_multi_prompt_stream_error_skips_partial_aggregated_usage(tmp_path) -> None:
     with isolated_serve_env(tmp_path) as env:
         server = env.build_openai_server(AggConfig(num_postprocess_workers=1))
+        assert isinstance(server.generator, FakeLLM)
         server.generator.script(
             ScriptedOutput(
                 steps=(ScriptedStep(text="ok", token_ids=(7,), finish_reason="stop"),),
