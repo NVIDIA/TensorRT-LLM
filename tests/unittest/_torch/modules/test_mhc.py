@@ -3998,29 +3998,63 @@ def test_split_boundary_small_coefficients_exact() -> None:
 
 @skip_pre_blackwell
 @requires_cuda
+@with_multi_stream(True)
 def test_split_boundary_replicated_coefficients_one_launch() -> None:
     """Check mixer precision and coefficient reuse across a captured split boundary."""
     import tensorrt_llm._torch.modules.mhc.mhc_cuda as mhc_cuda
-    from tensorrt_llm._utils import get_sm_version
+    from tensorrt_llm._torch.modules.mhc.mhc_lowm import _sm103_mhc_supported
 
     rows = 6
     module = _build_mhc(V41_REAL_HIDDEN_SIZE, seed=5)
     module.replicated = True
-    sm = get_sm_version()
+    major, minor = torch.cuda.get_device_capability()
+    sm = major * 10 + minor
     if sm not in (100, 103, 107):
         pytest.skip("FMA coefficients require SM100, SM103 or SM107")
-    if sm != 107 and mhc_cuda._get_dg_fn() is None:
+    use_fp32 = sm == 107 or _sm103_mhc_supported()
+    if not use_fp32 and mhc_cuda._get_dg_fn() is None:
         pytest.skip("DeepGEMM is needed for the TF32 reference")
-    assert module._fma_coefficients_ready(rows)
+
+    def fp64_reference(residual: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        flat = residual.flatten(1).double()
+        rstd = torch.rsqrt(flat.square().mean(-1, keepdim=True) + module.norm_eps)
+        return module.split_sinkhorn(flat @ module.fn.double().t() * rstd)
+
     torch.manual_seed(rows)
     x, res, post, comb, pre, weight = _split_inputs(rows)
+    if _sm103_mhc_supported():
+        from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_fma as fma
+
+        # A fresh boundary must use the cluster kernel even if another module compiled FMA.
+        cold_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(cold_graph):
+            cold = module.lagged_coefficients(res)
+        cold_graph.replay()
+        assert module._fma_weight is None
+        with with_multi_stream(False):
+            eager = module.lagged_coefficients(res)
+        assert module._fma_weight is None
+        cluster = module._run_sm103_coefficients(res, False)
+        for got, inline, want, ref in zip(cold, eager, cluster, fp64_reference(res), strict=True):
+            assert torch.equal(got, want)
+            assert torch.equal(inline, want)
+            torch.testing.assert_close(got.double(), ref.reshape_as(got), rtol=1e-5, atol=1e-6)
+
+        # A failed counter allocation must leave the next warm-up free to retry.
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(fma, "fma_counter", Mock(side_effect=torch.OutOfMemoryError))
+            with pytest.raises(torch.OutOfMemoryError):
+                module.lagged_coefficients(res)
+        assert module._fma_weight is None
+
     expected = module.split_hc_lagged(x, res, post, comb, pre, weight, V41_RMS_NORM_EPS)
     residual = expected[0]
-    if sm == 107:
-        assert module._fma_weight is not None
+    assert module._fma_weight is not None
+    if use_fp32:
         assert module._fma_weight.data_ptr() == module.fn.data_ptr()
-        old_pre, old_post, old_comb = module.hc_coeffs(residual)
+        old_pre, old_post, old_comb = fp64_reference(residual)
     else:
+        assert module._fma_weight.data_ptr() != module.fn.data_ptr()
         runner = mhc_cuda._get_pre_mapping_runner(
             module.mult,
             module.hidden_size,
@@ -4037,7 +4071,10 @@ def test_split_boundary_replicated_coefficients_one_launch() -> None:
             bigfuse_residual=torch.zeros(rows, module.mult, 8, dtype=torch.bfloat16, device="cuda"),
         )
     for got, old in zip(expected[1:4], (old_pre, old_post, old_comb)):
-        torch.testing.assert_close(got, old.reshape(got.shape), rtol=1e-4, atol=1e-5)
+        if use_fp32:
+            torch.testing.assert_close(got.double(), old.reshape_as(got), rtol=1e-5, atol=1e-6)
+        else:
+            torch.testing.assert_close(got, old.reshape_as(got), rtol=1e-4, atol=1e-5)
 
     x_next = torch.randn_like(x)
     expected_next = module.split_hc_lagged(
@@ -4091,7 +4128,7 @@ def test_split_boundary_replicated_coefficients_one_launch() -> None:
     for got, want in zip(out, expected[:5] + expected_next[:5]):
         assert torch.equal(got, want)
 
-    if sm == 107:
+    if use_fp32:
         # A replacement must refresh the weight storage held by the captured mixer.
         captured_weight = module._fma_weight
         assert captured_weight is not None
@@ -4101,10 +4138,10 @@ def test_split_boundary_replicated_coefficients_one_launch() -> None:
         assert module._fma_weight is captured_weight
         graph.replay()
         torch.cuda.synchronize()
-        refreshed = module.hc_coeffs(out[0])
+        refreshed = fp64_reference(out[0])
         assert not torch.equal(out[1], expected[1])
         for got, want in zip(out[1:4], refreshed):
-            torch.testing.assert_close(got, want.reshape(got.shape), rtol=1e-4, atol=1e-5)
+            torch.testing.assert_close(got.double(), want.reshape_as(got), rtol=1e-5, atol=1e-6)
 
 
 @skip_pre_blackwell
