@@ -23,10 +23,11 @@ worker skip the collective while a peer enters it, and both ranks deadlock.
 
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import Mock
 
 import pytest
 
-from tensorrt_llm._torch.distributed import ops
+from tensorrt_llm._torch.distributed import allreduce_helper, ops, peer_buffers
 from tensorrt_llm.mapping import Mapping
 
 pytestmark = pytest.mark.cpu_only
@@ -64,6 +65,21 @@ def _run_on_new_thread(fn, *args):
 
 def _tp2_mapping() -> Mapping:
     return Mapping(world_size=2, rank=0, gpus_per_node=2, tp_size=2)
+
+
+@pytest.mark.parametrize(("local", "peer"), [(False, True), (True, False), (True, True)])
+def test_group_peer_access_requires_every_rank(
+    monkeypatch: pytest.MonkeyPatch, local: bool, peer: bool
+) -> None:
+    comm = object()
+    probe = Mock(return_value=True, side_effect=None if local else RuntimeError("probe failed"))
+    votes = Mock(return_value=[(local,), (peer,)])
+    monkeypatch.setattr(allreduce_helper, "can_access_peer", probe)
+    monkeypatch.setattr(peer_buffers, "peer_comm", lambda mapping: comm)
+    monkeypatch.setattr(peer_buffers, "peer_values", votes)
+
+    assert allreduce_helper._group_can_access_peer(_tp2_mapping()) is (local and peer)
+    votes.assert_called_once_with(comm, (local,))
 
 
 def test_workspace_is_reused_from_another_thread(allocations: list) -> None:

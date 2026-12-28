@@ -7448,7 +7448,6 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         """dep8: the workspace over `PeerBuffers` of the TP group (= the DP group): MNNVL memory
         across the nodes of one NVLink domain, IPC within a node. Every rank agrees on the
         outcome before any rank returns: a refusal or a failed build raises on every rank."""
-        from tensorrt_llm._torch.distributed.communicator import Distributed
         from tensorrt_llm._torch.distributed.peer_buffers import PeerBuffers
 
         world, rank = self.dp_size, self.dp_rank
@@ -7460,24 +7459,18 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
                 "(IPC within a node, MNNVL across the nodes of one NVLink domain); unset it to "
                 "keep NCCL"
             )
-        built, error = None, ""
-        try:
+
+        def build():
             buffers = dep_lamport_buffers_from_pointers(
                 peers.peer_ptrs, self.hidden, rows, world, torch.cuda.current_device()
             )
-            built = dep_lamport_build_on(
+            return dep_lamport_build_on(
                 self.hidden, rows, rank, world, buffers, steps=steps, keepalive=peers
             )
-            torch.cuda.synchronize()
-        except Exception as e:  # noqa: BLE001 -- every rank raises together below
-            error = f"{type(e).__name__}: {e}"
-        # Every rank holds its armed buffer and both launches before any of them exchanges a row.
-        errors = [e for e in Distributed.get(self.mapping).tp_allgather(error) if e]
-        if errors:
-            raise RuntimeError(
-                f"{DP_MOE_COMM_ENV}={_dp_moe_comm()} at dep8: the Lamport workspace failed on "
-                f"{len(errors)} rank(s): {errors[0]}"
-            )
+
+        built = peers.finish(build)
+        if built is None:
+            raise RuntimeError(f"{DP_MOE_COMM_ENV}: the Lamport workspace failed on a TP rank")
         return built
 
     def _dp_pad_rows(self, md, num_tokens: int) -> int:
@@ -19741,8 +19734,7 @@ def _dp_head_shard_build(shell, device):
     if why is not None:
         logger.warning(f"{DP_HEAD_SHARD_ENV} is set but ignored: {why}; the heads are unchanged")
         return None
-    from tensorrt_llm._torch.distributed.communicator import Distributed
-    from tensorrt_llm._torch.distributed.peer_buffers import PeerTransport
+    from tensorrt_llm._torch.distributed.peer_buffers import PeerTransport, peer_comm, peer_values
     from tensorrt_llm._torch.speculative.group_sharded_sampling import GroupShardedVerify
 
     domain = _dp_head_shard_group() == "domain"
@@ -19782,34 +19774,40 @@ def _dp_head_shard_build(shell, device):
         )
         return None
     counts = frozenset().union(*want.values())
-    group, error, bad = None, "", []
+    # Acquire the parent before any node-local group starts. A terminal subgroup error
+    # must never enter another collective. Other groups then time out on the parent.
+    parent = peer_comm(core.mapping)
+    group = GroupShardedVerify.create(
+        core.mapping, weight, size, max_rows, None if domain else PeerTransport.IPC
+    )
     try:
-        # Collective over this rank's group only. Its answer is the same on the group's members,
-        # but under `node` another group may answer otherwise (its peer buffers failed), so the
-        # whole attention-DP group agrees below before any rank returns.
-        group = GroupShardedVerify.create(
-            core.mapping, weight, size, max_rows, None if domain else PeerTransport.IPC
-        )
-        if group is None:
-            error = (
-                f"no group of {size} ranks ({DP_HEAD_SHARD_GROUP_ENV}="
-                f"{'domain' if domain else 'node'}) over this mapping"
-            )
-        else:
-            bad = _dp_head_shard_check(group, lm_head, counts)
+        bad = []
+        ready = group is not None
+        if group is not None:
+            try:
+                bad = _dp_head_shard_check(group, lm_head, counts)
+            except Exception as exc:  # noqa: BLE001 - local GEMM check
+                logger.warning(f"Head shard check failed: {exc}")
+                ready = False
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
-    except Exception as e:  # noqa: BLE001 -- every rank agrees below
-        error = f"{type(e).__name__}: {e}"
-    reports = Distributed.get(core.mapping).tp_allgather((error, bad))
-    errors = [e for e, _ in reports if e]
-    refused = frozenset().union(*(frozenset(b) for _, b in reports))
-    if errors:
-        logger.warning(
-            f"{DP_HEAD_SHARD_ENV} is set but ignored on every rank: {errors[0]}; the heads are "
-            "unchanged"
-        )
-        return None
+        ordered = sorted(counts)
+        reports = peer_values(parent, (ready, *(n if n in bad else 0 for n in ordered)))
+        refused = frozenset(n for row in reports for n in row[1:] if n)
+        if not all(row[0] for row in reports) or refused == counts:
+            if group is not None:
+                group.buffers.release()
+            if size < core.dp_size:
+                # All subgroups must finish rollback before the parent can fall back.
+                peer_values(parent, (True,))
+            logger.warning(
+                f"{DP_HEAD_SHARD_ENV} ignored: no group of {size} ranks passed on every node"
+            )
+            return None
+    except BaseException:
+        if group is not None:
+            group.buffers.retain()
+        raise
     shard = _DpHeadShard(
         group,
         core,

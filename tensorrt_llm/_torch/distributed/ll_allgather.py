@@ -171,12 +171,14 @@ class LowLatencyAllGather:
         buffers = PeerBuffers.create(mapping, cls.buffer_bytes(mapping.tp_size, _DEFAULT_MAX_BYTES))
         if buffers is None:
             return None
-        return cls(
-            mapping.tp_rank,
-            mapping.tp_size,
-            buffers.peer_ptrs,
-            _DEFAULT_MAX_BYTES,
-            keepalive=buffers,
+        return buffers.finish(
+            lambda: cls(
+                mapping.tp_rank,
+                mapping.tp_size,
+                buffers.peer_ptrs,
+                _DEFAULT_MAX_BYTES,
+                keepalive=buffers,
+            )
         )
 
     @property

@@ -2037,7 +2037,7 @@ def _alloc_symmetric(shape, world: int, rank: int, dev, mapping=None):
     import torch.distributed as dist
 
     if mapping is not None and (mapping.is_multi_node() or world > 4):
-        from tensorrt_llm._torch.distributed.mnnvl_memory import TpMnnvlMemory
+        from tensorrt_llm._torch.distributed.mnnvl_memory import PeerBufferError, TpMnnvlMemory
 
         group = dist.group.WORLD
         ok = torch.ones(1, dtype=torch.int32, device=dev)
@@ -2050,7 +2050,6 @@ def _alloc_symmetric(shape, world: int, rank: int, dev, mapping=None):
         peers = None
         err = None
         try:
-            # Mapping peer handles can still fail locally after the constructor's last exchange.
             mem = TpMnnvlMemory(mapping, nbytes)
             all_buf = mem.as_torch_strided_tensor(torch.bfloat16)
             buffer = all_buf[rank, :numel].view(shape)
@@ -2059,6 +2058,8 @@ def _alloc_symmetric(shape, world: int, rank: int, dev, mapping=None):
             peers = tuple(int(b.data_ptr()) for b in peer_buffers)
             if not all(p % 16 == 0 for p in peers):
                 raise RuntimeError(f"tep_finalize_allreduce: unaligned MNNVL peer buffers: {peers}")
+        except (PeerBufferError, TimeoutError):
+            raise
         except Exception as exc:  # noqa: BLE001 - agree across TP group before returning to build
             err = exc
             ok.zero_()

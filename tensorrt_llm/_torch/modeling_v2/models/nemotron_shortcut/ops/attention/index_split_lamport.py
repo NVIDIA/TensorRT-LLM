@@ -52,10 +52,14 @@ def build_selection_lamport(mapping, max_words: int) -> SelectionLamport | None:
     if world not in (2, 4):
         return None
     from tensorrt_llm._ipc_utils import can_access_peer, cuda
-    from tensorrt_llm._torch.distributed.communicator import Distributed
-    from tensorrt_llm._torch.distributed.peer_buffers import PeerBuffers, PeerTransport
+    from tensorrt_llm._torch.distributed.peer_buffers import (
+        PeerBuffers,
+        PeerTransport,
+        peer_comm,
+        peer_values,
+    )
 
-    dist = Distributed.get(mapping)
+    dist = peer_comm(mapping)
     # Agree on positive matching capacity and peer access before entering IPC handle exchange.
     local_ready = False
     if max_words > 0:
@@ -65,7 +69,7 @@ def build_selection_lamport(mapping, max_words: int) -> SelectionLamport | None:
             logger.warning(
                 f"Nemotron Shortcut index-split Lamport peer probe failed ({error}); disabling"
             )
-    readiness = dist.tp_allgather((local_ready, max_words))
+    readiness = peer_values(dist, (local_ready, max_words))
     if not all(flag and cap == max_words for flag, cap in readiness):
         return None
 
@@ -73,10 +77,7 @@ def build_selection_lamport(mapping, max_words: int) -> SelectionLamport | None:
     if buffers is None:
         return None
 
-    state = None
-    args = None
-    ok = False
-    try:
+    def build():
         (err,) = cuda.cuMemsetD32(buffers.local_ptr, SENTINEL & 0xFFFFFFFF, SLOTS * max_words)
         if err != cuda.CUresult.CUDA_SUCCESS:
             raise RuntimeError(f"cuMemsetD32 of selection lamport buffers failed: {err!r}")
@@ -84,27 +85,17 @@ def build_selection_lamport(mapping, max_words: int) -> SelectionLamport | None:
         state = torch.zeros(4, dtype=torch.int32, device=dev)
         peers = [int(ptr) for ptr in buffers.peer_ptrs]
         args = torch.tensor(peers + [0] * (8 - world), dtype=torch.int64, device=dev)
-        torch.cuda.synchronize(dev)
-        ok = True
-    except Exception as error:  # noqa: BLE001 (coordinated fallback to unsplit selection)
-        logger.warning(
-            f"Nemotron Shortcut index-split Lamport init disabled ({type(error).__name__}: {error})"
+        return SelectionLamport(
+            rank=rank,
+            world=world,
+            max_words=max_words,
+            buffers=buffers,
+            state=state,
+            args=args,
+            use_pdl=bool(get_env_enable_pdl()),
         )
 
-    if not all(dist.tp_allgather(ok)):
-        return None
-    # Wait until every rank's sentinel memset has completed before returning usable peer pointers.
-    dist.tp_barrier()
-    assert state is not None and args is not None
-    return SelectionLamport(
-        rank=rank,
-        world=world,
-        max_words=max_words,
-        buffers=buffers,
-        state=state,
-        args=args,
-        use_pdl=bool(get_env_enable_pdl()),
-    )
+    return buffers.finish(build)
 
 
 def _validate_selection_lamport(

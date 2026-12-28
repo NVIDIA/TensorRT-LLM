@@ -64,7 +64,7 @@ class _Group:
         self.vocab_offset, self.local_vocab, self.hidden = 0, 8, 4
         self.weight = torch.zeros(8, 4, dtype=torch.bfloat16)
         self.slice_logits = torch.zeros(size * 64, 8, dtype=torch.bfloat16)
-        self.buffers = SimpleNamespace(transport=SimpleNamespace(value="ipc"))
+        self.buffers = SimpleNamespace(transport=SimpleNamespace(value="ipc"), release=lambda: None)
         self.calls = [] if calls is None else calls
 
     def logits(self, rows, temperatures=None, seeds=None, offsets=None):
@@ -201,24 +201,31 @@ def _patch_build(monkeypatch, reports_bad=(), dp=True, no_group=False, peer_erro
 
     def create(mapping, weight, size, max_rows, transport):
         created.append((size, max_rows, transport))
-        return None if no_group else _Group(size=size)
+        if no_group:
+            return None
+        group = _Group(size=size)
+        if sent is not None:
+            group.buffers.release = lambda: sent.append("release")
+            group.buffers.retain = lambda: sent.append("retain")
+        return group
 
-    import tensorrt_llm._torch.distributed.communicator as comm
     import tensorrt_llm._torch.distributed.peer_buffers as pb
     import tensorrt_llm._torch.speculative.group_sharded_sampling as gss
 
     monkeypatch.setattr(gss, "GroupShardedVerify", SimpleNamespace(create=create), raising=False)
     monkeypatch.setattr(pb, "PeerTransport", SimpleNamespace(IPC="ipc"), raising=False)
 
-    def allgather(obj):
+    def gather(parent, obj):
         if sent is not None:
             sent.append(obj)
-        return [obj, (peer_error, list(reports_bad))]
+        if isinstance(peer_error, Exception):
+            raise peer_error
+        if len(obj) == 1:
+            return [obj, obj]
+        return [obj, (not peer_error, *reports_bad)]
 
-    gathered = SimpleNamespace(tp_allgather=allgather)
-    monkeypatch.setattr(
-        comm, "Distributed", SimpleNamespace(get=lambda mapping: gathered), raising=False
-    )
+    monkeypatch.setattr(pb, "peer_comm", lambda mapping: mapping)
+    monkeypatch.setattr(pb, "peer_values", gather)
     monkeypatch.setattr(M, "_dp_decode_rank", lambda core, device: dp)
     monkeypatch.setattr(M, "LMHead", _Head)
     monkeypatch.setattr(M, "_dp_head_shard_check", lambda group, head, counts: [])
@@ -306,9 +313,18 @@ def test_build_agrees_when_a_group_is_missing(monkeypatch, where):
     warned = []
     monkeypatch.setattr(M.logger, "warning", warned.append)
     assert M._dp_head_shard_build(shell, torch.device("cpu")) is None
-    assert len(sent) == 1
+    assert sent[1:] == ([(True,)] if where == "this rank" else ["release", (True,)])
     assert len(warned) == 1 and "no group of 4 ranks" in warned[0]
     assert shell.spec_worker.draft_head is None
+
+
+def test_build_retains_group_on_parent_failure(monkeypatch):
+    monkeypatch.setenv(M.DP_HEAD_SHARD_ENV, "1")
+    sent = []
+    _patch_build(monkeypatch, peer_error=TimeoutError("parent"), sent=sent)
+    with pytest.raises(TimeoutError, match="parent"):
+        M._dp_head_shard_build(_build_shell(), torch.device("cpu"))
+    assert sent[1:] == ["retain"]
 
 
 def test_check_runs_with_grad_on_and_a_weight_that_requires_grad():

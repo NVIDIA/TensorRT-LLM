@@ -318,23 +318,29 @@ class _Cudart:
     def __init__(self):
         self.freed = []
         self.closed = []
+        self.closed_at_free = []
+        self.votes = []
 
     def cudaMalloc(self, size):
         return 0, 0x1000
 
     def cudaMemset(self, ptr, value, size):
+        self.fill = value
         return (0,)
 
     def cudaIpcGetMemHandle(self, ptr):
         return 0, object()
 
     def cudaIpcOpenMemHandle(self, handle, flags):
+        self.handle = handle
         return 0, 0x2000
 
     def cudaGetDevice(self):
         return 0, 3
 
     def cudaFree(self, ptr):
+        self.closed_at_free = list(self.closed)
+        self.votes_at_free = list(self.votes)
         self.freed.append(ptr)
         return (0,)
 
@@ -344,41 +350,113 @@ class _Cudart:
 
 
 class _TpGroup:
-    def tp_allgather(self, value):
-        return [value, value]
+    def __init__(self, size, votes):
+        self.size = size
+        self.votes = votes
 
-    def tp_barrier(self):
-        pass
+    def allgather(self, values):
+        self.votes.append(values)
+        return [values] * self.size
 
 
 @pytest.mark.cpu_only
-def test_peer_buffers_list_the_buffer_they_allocate_themselves(monkeypatch):
+@pytest.mark.parametrize("failure", [None, "handle", "sync", "open", "close"])
+def test_peer_buffers_track_and_release_ipc_allocations(monkeypatch, failure):
     """``PeerBuffers`` allocates its local buffer itself, outside ``open_ipc_memory``."""
     from types import SimpleNamespace
+    from unittest.mock import Mock
 
     import tensorrt_llm._ipc_utils as ipc_utils
     from tensorrt_llm._ipc_utils import IpcMemory
-    from tensorrt_llm._torch.distributed import communicator
+    from tensorrt_llm._torch.distributed import communicator, peer_buffers
     from tensorrt_llm._torch.distributed.peer_buffers import PeerBuffers, PeerTransport
 
     cudart = _Cudart()
+    retained = []
+    monkeypatch.setattr(peer_buffers, "_retained_allocations", retained)
     monkeypatch.setattr(IpcMemory, "_live", {})
     monkeypatch.setattr(ipc_utils, "cudart", cudart)
     monkeypatch.setattr(ipc_utils, "_raise_if_error", lambda error: None)
-    monkeypatch.setattr(ipc_utils, "_ipc_mem_handle_to_bytes", lambda handle: b"h")
+    monkeypatch.setattr(IpcMemory, "_uncertain", [])
+    handle = bytes(range(192, 256))
+    monkeypatch.setattr(ipc_utils, "_ipc_mem_handle_to_bytes", lambda _: handle)
     monkeypatch.setattr(ipc_utils, "_ipc_mem_handle_from_bytes", lambda data: data)
-    monkeypatch.setattr(communicator.Distributed, "get", lambda mapping: _TpGroup())
+    monkeypatch.setattr(
+        communicator.Distributed,
+        "get",
+        lambda mapping: SimpleNamespace(tp_comm=_TpGroup(mapping.tp_size, cudart.votes)),
+    )
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
     mapping = SimpleNamespace(tp_size=2, gpus_per_node=8, tp_rank=0)
 
-    buffers = PeerBuffers.create(mapping, 3 * MB, PeerTransport.IPC)
+    if failure == "handle":
+        cudart.cudaIpcGetMemHandle = Mock(side_effect=RuntimeError("export failed"))
+    if failure == "sync":
+        monkeypatch.setattr(
+            torch.cuda, "synchronize", Mock(side_effect=RuntimeError("sync failed"))
+        )
+    if failure in ("open", "close"):
+        mapping.tp_size = 3
+        cudart.cudaIpcOpenMemHandle = Mock(side_effect=[(0, 0x2000), RuntimeError("open failed")])
+
+    if failure == "close":
+        cudart.cudaIpcCloseMemHandle = Mock(side_effect=RuntimeError("close failed"))
+    if failure in ("sync", "close"):
+        with pytest.raises(RuntimeError, match="synchronization|rollback"):
+            PeerBuffers.create(mapping, 3 * MB, PeerTransport.IPC)
+        assert len(retained) == 1 and retained[0].local_ptr == 0x1000
+        assert not cudart.freed
+        retained[0].open_ipc = False  # Never send the fake pointer to real CUDA at teardown.
+        return
+
+    buffers = PeerBuffers.create(mapping, 3 * MB, PeerTransport.IPC, fill=0xFF)
+    if failure:
+        assert buffers is None
+        assert cudart.freed == [0x1000]
+        if failure == "open":
+            assert cudart.closed_at_free == [0x2000]
+            assert cudart.votes_at_free[-2:] == [[False, True], [True]]
+        assert IpcMemory.live_allocations(3) == {}
+        return
 
     assert buffers.peer_ptrs == [0x1000, 0x2000]
+    assert len(cudart.votes[1]) == 8 and all(word < 0 for word in cudart.votes[1])
+    assert cudart.fill == 0xFF and cudart.handle == handle
     # Rounded up to the 2 MiB IPC alignment, on the device that allocated it.
     assert IpcMemory.live_allocations(3) == {"TP peer buffers": (1, 4 * MB)}
     del buffers
     assert IpcMemory.live_allocations(3) == {}
     assert (cudart.freed, cudart.closed) == ([0x1000], [0x2000])
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("failed", ["import", "export"])
+def test_peer_buffers_partial_close_never_retries_uncertain_pointer(monkeypatch, failed):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import tensorrt_llm._ipc_utils as ipc
+
+    cuda = _Cudart()
+    monkeypatch.setattr(ipc, "cudart", cuda)
+    monkeypatch.setattr(ipc, "_raise_if_error", lambda error: None)
+    monkeypatch.setattr(ipc.IpcMemory, "_live", {})
+    monkeypatch.setattr(ipc.IpcMemory, "_uncertain", [])
+    owner = ipc.IpcMemory(SimpleNamespace(tp_size=3, tp_rank=1), 8, False)
+    owner.adopt_local_buffer(12, 8)
+    owner.peer_ptrs[:] = [11, 12, 13]
+    cuda.cudaIpcCloseMemHandle = Mock(
+        side_effect=[RuntimeError("close") if failed == "import" else (0,), (0,)]
+    )
+    cuda.cudaFree = Mock(side_effect=RuntimeError("free"))
+    with pytest.raises(RuntimeError, match="close|free"):
+        owner.close()
+    with pytest.raises(RuntimeError, match="Previous"):
+        owner.close()
+    assert owner.peer_ptrs == [11 if failed == "import" else 0, 12, 0]
+    assert cuda.cudaIpcCloseMemHandle.call_count == 2
+    assert cuda.cudaFree.call_count == int(failed == "export")
+    assert id(owner) in ipc.IpcMemory._live
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")

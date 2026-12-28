@@ -297,7 +297,7 @@ class GroupShardedDraftHead:
         buffers = PeerBuffers.create(group, nbytes, transport=PeerTransport.IPC)
         if buffers is None:
             return None
-        return cls(group, vocab, hidden, max_rows, buffers)
+        return buffers.finish(lambda: cls(group, vocab, hidden, max_rows, buffers))
 
     def supports(self, rows: int, block: int, all_rank_tokens: Optional[Sequence[int]]) -> bool:
         """Whether every member of this rank's group drafts ``rows`` requests of ``block`` positions

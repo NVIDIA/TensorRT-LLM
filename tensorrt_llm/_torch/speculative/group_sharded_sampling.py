@@ -662,7 +662,7 @@ class GroupShardedVerify:
         buffers = PeerBuffers.create(group, nbytes, transport=transport)
         if buffers is None:
             return None
-        return cls(group, weight, max_rows, buffers)
+        return buffers.finish(lambda: cls(group, weight, max_rows, buffers))
 
     def supports(self, rows: int, all_rank_rows: Optional[List[int]]) -> bool:
         """Whether every member of this rank's group runs ``rows`` rows (``all_rank_rows``: every attention-DP

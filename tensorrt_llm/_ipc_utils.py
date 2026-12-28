@@ -117,25 +117,29 @@ class IpcMemory:
     #: ``__del__``.
     _live: dict[int, tuple[int, str, int]] = {}
     _live_lock = threading.RLock()
+    _uncertain: list["IpcMemory"] = []
 
     def __init__(
         self, mapping: Mapping, size: int, open_ipc: bool = True, label: str = "IPC peer buffers"
     ) -> None:
         """``label`` names what the buffer is for in memory reports."""
         self.mapping = mapping
-        self.open_ipc = open_ipc and mapping.tp_size <= mapping.gpus_per_node
+        self.open_ipc = False
+        self._close_failed = False
         self.peer_ptrs = [0] * mapping.tp_size
         self.local_ptr = 0
         self.label = label
         self.nbytes = 0
         self.device = -1
 
-        if self.open_ipc:
-            self.peer_ptrs, self.local_ptr = IpcMemory.open_ipc_memory(self.mapping, size, True)
-            self.nbytes = _ipc_aligned_size(size)
-            error, self.device = cudart.cudaGetDevice()
-            _raise_if_error(error)
-            self._track()
+        if open_ipc and mapping.tp_size <= mapping.gpus_per_node:
+            self._open(size, True)
+
+    def _open(self, size: int, set_to_zero: bool) -> None:
+        from ._torch.distributed.peer_buffers import PeerBuffers
+
+        if PeerBuffers._create_ipc(self.mapping, size, 0 if set_to_zero else None, self) is None:
+            raise RuntimeError("CUDA IPC allocation failed on a TP rank")
 
     @staticmethod
     def live_allocations(device: int) -> dict[str, tuple[int, int]]:
@@ -158,10 +162,11 @@ class IpcMemory:
         The buffer is listed in ``live_allocations`` and freed with this instance, like one from
         ``open_ipc_memory``. The caller opens the peer mappings into ``peer_ptrs`` itself.
         """
-        error, device = cudart.cudaGetDevice()
-        _raise_if_error(error)
+        # Take ownership before the first fallible CUDA call.
         self.open_ipc = True
         self.local_ptr = self.peer_ptrs[self.mapping.tp_rank] = ptr
+        error, device = cudart.cudaGetDevice()
+        _raise_if_error(error)
         self.nbytes = nbytes
         self.device = device
         self._track()
@@ -178,11 +183,44 @@ class IpcMemory:
         with IpcMemory._live_lock:
             IpcMemory._live[id(self)] = (self.device, self.label, self.nbytes)
 
-    def __del__(self) -> None:
+    def close_imports(self) -> None:
+        """Close each imported mapping once. Preserve any ambiguous pointers."""
+        if self._close_failed:
+            raise RuntimeError("Previous CUDA IPC close failed")
+        first_error = None
+        for rank, ptr in enumerate(self.peer_ptrs):
+            if rank == self.mapping.tp_rank or not ptr:
+                continue
+            try:
+                _raise_if_error(cudart.cudaIpcCloseMemHandle(ptr)[0])
+                self.peer_ptrs[rank] = 0
+            except BaseException as error:
+                first_error = first_error or error
+        if first_error is not None:
+            self._close_failed = True
+            self._uncertain.append(self)
+            raise first_error
+
+    def close(self) -> None:
+        """Release a quiescent holder. Never retry an ambiguous free."""
+        if self.open_ipc:
+            self.close_imports()
+            self.open_ipc = False
+            try:
+                _raise_if_error(cudart.cudaFree(self.local_ptr)[0])
+            except BaseException:
+                self._close_failed = True
+                self._uncertain.append(self)
+                raise
+            self.local_ptr = self.peer_ptrs[self.mapping.tp_rank] = 0
+        if getattr(self, "_close_failed", False):
+            raise RuntimeError("Previous CUDA IPC close failed")
         with IpcMemory._live_lock:
             IpcMemory._live.pop(id(self), None)
-        if not sys.is_finalizing() and self.open_ipc:
-            IpcMemory.close_ipc_memory(self.mapping, self.peer_ptrs)
+
+    def __del__(self) -> None:
+        if not sys.is_finalizing() and not getattr(self, "_close_failed", False):
+            self.close()
 
     def serialize(self) -> List[int]:
         buffer = bytes(0)
@@ -200,39 +238,16 @@ class IpcMemory:
         Call close_ipc_handle with the *buffer*.
         """
 
-        from tensorrt_llm._torch.distributed.communicator import Distributed
-
-        dist = Distributed.get(mapping)
-
-        aligned_size = _ipc_aligned_size(size)
-        error, local_ptr = cudart.cudaMalloc(aligned_size)
-        _raise_if_error(error)
-        if set_to_zero:
-            _raise_if_error(cudart.cudaMemset(local_ptr, 0, aligned_size)[0])
-        error, local_handle = cudart.cudaIpcGetMemHandle(local_ptr)
-        _raise_if_error(error)
-        handles_reserved = dist.tp_allgather(_ipc_mem_handle_to_bytes(local_handle))
-        handles = [_ipc_mem_handle_from_bytes(reserved) for reserved in handles_reserved]
-
-        peer_ptrs = []
-        for node, handle in enumerate(handles):
-            if node == mapping.tp_rank:
-                peer_ptrs.append(local_ptr)
-            else:
-                error, ptr = cudart.cudaIpcOpenMemHandle(
-                    handle, cudart.cudaIpcMemLazyEnablePeerAccess
-                )
-                _raise_if_error(error)
-                peer_ptrs.append(ptr)
-
-        return peer_ptrs, local_ptr
+        owner = IpcMemory(mapping, size, False)
+        owner._open(size, set_to_zero)
+        owner.open_ipc = False  # The raw-pointer caller now owns every slot.
+        return owner.peer_ptrs, owner.local_ptr
 
     @staticmethod
     def close_ipc_memory(mapping: Mapping, peer_ptrs: List[int]):
-        for node, ptr in enumerate(peer_ptrs):
-            if node == mapping.tp_rank:
-                if ptr != 0:
-                    _raise_if_error(cudart.cudaFree(ptr)[0])
-            else:
-                if ptr != 0:
-                    _raise_if_error(cudart.cudaIpcCloseMemHandle(ptr)[0])
+        owner = IpcMemory(mapping, 0, False)
+        owner.peer_ptrs = peer_ptrs
+        owner.local_ptr = peer_ptrs[mapping.tp_rank]
+        owner.open_ipc = bool(owner.local_ptr)
+        owner.close_imports()
+        owner.close()

@@ -54,6 +54,7 @@ import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.distributed.peer_buffers import peer_comm, peer_compile_ready, peer_values
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.kernels.nvfp4_quant import _e2m1x2
 from tensorrt_llm._torch.kernels.nvfp4_quant import _rcp_approx_ftz as _rcp_approx
@@ -274,6 +275,7 @@ def _run_warmup_specs(
     """Preallocate warmup tensors, compile and load CUDA modules, vote, then launch."""
     specs: list[_WarmupSpec] = []
     prep_ok = False
+    fatal = None
     try:
         prepare(specs)
         for kernel, grid, args, kwargs in specs:
@@ -287,13 +289,14 @@ def _run_warmup_specs(
         prep_ok = True
     except _WARMUP_PREP_ERRORS as error:
         logger.warning(f"{label} warmup disabled on rank {rank} ({type(error).__name__}: {error})")
-    if not all(dist.tp_allgather(prep_ok)):
+    except BaseException as error:
+        fatal = error
+    if not peer_compile_ready(dist, prep_ok, fatal):
         return False
-    dist.tp_barrier()
     for kernel, grid, args, kwargs in specs:
         kernel[grid](*args, **kwargs)
     torch.cuda.synchronize()
-    dist.tp_barrier()
+    peer_values(dist, (True,))
     return True
 
 
@@ -407,30 +410,38 @@ class _Ring:
         self.buffers = None
 
 
+@contextlib.contextmanager
+def _own_rings():
+    """Keep every earlier allocation alive if a later setup phase fails."""
+    buffers = []
+
+    def own(ring):
+        if ring is not None:
+            buffers.append(ring.buffers)
+        return ring
+
+    try:
+        yield own
+    except BaseException:
+        for buffer in buffers:
+            buffer.retain()
+        raise
+
+
 def _close_rings(rings: tuple[_Ring | None, ...], mapping: Mapping | None = None) -> None:
-    """Synchronize on the ring device, bracket drops with rank barriers, and release peer buffers.
-
-    In-process teardown uses shared `PeerBuffers` and `IpcMemory`, whose finalizer closes imports
-    and frees exports per rank until `IpcMemory` supports two-phase collective release.
-    """
-    owner_device = next((r.state.device for r in rings if r is not None), None)
-    ctx = _cuda_device_ctx(owner_device) if owner_device is not None else contextlib.nullcontext()
-    with ctx:
-        if owner_device is not None and owner_device.type == "cuda" and torch.cuda.is_available():
-            torch.cuda.synchronize(owner_device)
-        elif owner_device is None and torch.cuda.is_available():
+    """With a mapping, confirm import closure before releasing exports."""
+    active = [r for r in rings if r is not None and r.buffers is not None]
+    if not active:
+        return
+    with _own_rings() as own, _cuda_device_ctx(active[0].state.device):
+        for ring in active:
+            own(ring)
+        if mapping is None and active[0].state.device.type == "cuda":
             torch.cuda.synchronize()
-        dist = None
-        if mapping is not None:
-            from tensorrt_llm._torch.distributed.communicator import Distributed
-
-            dist = Distributed.get(mapping)
-            dist.tp_barrier()
-        for ring in rings:
-            if ring is not None:
-                ring._release()
-        if dist is not None:
-            dist.tp_barrier()
+        for ring in active:
+            if mapping is not None:
+                ring.buffers.release()
+            ring._release()
 
 
 @dataclass(frozen=True)
@@ -456,8 +467,7 @@ class DepLamport:
     def close(self, mapping: Mapping | None = None) -> None:
         """Synchronize the ring device and release `PeerBuffers` and self-clean mappings.
 
-        In-process teardown keeps `IpcMemory`'s per-rank close/free order until `IpcMemory`
-        supports two-phase collective unmap-before-free release.
+        Pass the mapping for collective release after the last launch.
         """
         sc = (self.rubin_sc.ag, self.rubin_sc.rs) if self.rubin_sc is not None else ()
         _close_rings((self.ag, self.rs, *sc), mapping=mapping)
@@ -473,46 +483,38 @@ def _build_ring(
     if max_words <= 0 or max_words > 0x7FFFFFFF:
         return None
     from tensorrt_llm._ipc_utils import can_access_peer, cuda
-    from tensorrt_llm._torch.distributed.communicator import Distributed
     from tensorrt_llm._torch.distributed.peer_buffers import PeerBuffers, PeerTransport
 
     rank, world = mapping.tp_rank, mapping.tp_size
-    dist = Distributed.get(mapping)
+    dist = peer_comm(mapping)
     p2p_ok = False
     try:
         p2p_ok = bool(can_access_peer(mapping))
     except _RING_INIT_ERRORS as exc:
         logger.warning(f"DEP Lamport P2P check failed on rank {rank}: {exc}")
-    if not all(dist.tp_allgather(p2p_ok)):
+    if not all(ok for (ok,) in peer_values(dist, (p2p_ok,))):
         return None
     buffers = PeerBuffers.create(mapping, SLOTS * max_words * 4, transport=PeerTransport.IPC)
     if buffers is None:
         return None
-    fill_ok = False
-    state: torch.Tensor | None = None
-    args: torch.Tensor | None = None
-    try:
+
+    def build():
         (err,) = cuda.cuMemsetD32(buffers.local_ptr, sentinel, SLOTS * max_words)
         if err != cuda.CUresult.CUDA_SUCCESS:
             raise RuntimeError(f"cuMemsetD32 of DEP Lamport ring failed: {err!r}")
         state = torch.zeros(_RING_STATE_WORDS, dtype=torch.int32, device=device)
         peers = [int(ptr) for ptr in buffers.peer_ptrs]
         args = torch.tensor(peers + [0] * (8 - world), dtype=torch.int64, device=device)
-        torch.cuda.synchronize()
-        fill_ok = True
-    except _RING_INIT_ERRORS as exc:
-        logger.warning(f"DEP Lamport ring init failed on rank {rank}: {exc}")
-    if not all(dist.tp_allgather(fill_ok)) or state is None or args is None:
-        return None
-    dist.tp_barrier()
-    return _Ring(
-        rank=rank,
-        world=world,
-        max_words=max_words,
-        buffers=buffers,
-        state=state,
-        args=args,
-    )
+        return _Ring(
+            rank=rank,
+            world=world,
+            max_words=max_words,
+            buffers=buffers,
+            state=state,
+            args=args,
+        )
+
+    return buffers.finish(build)
 
 
 @triton.jit(do_not_specialize=["n_lat", "n_kw", "share", "rank", "slot_words"])
@@ -1419,8 +1421,7 @@ class DepLamportRagged:
     def close(self, mapping: Mapping | None = None) -> None:
         """Synchronize the ring device and release `PeerBuffers` and self-clean mappings.
 
-        In-process teardown keeps `IpcMemory`'s per-rank close/free order until `IpcMemory`
-        supports two-phase collective unmap-before-free release.
+        Pass the mapping for collective release after the last launch.
         """
         _close_rings((self.ag, self.rs, self.rubin_ag, self.rubin_rs_bf16), mapping=mapping)
 
@@ -2499,51 +2500,28 @@ def build_dep_lamport_ragged(
 
     All TP ranks must invoke this function collectively with identical arguments before CUDA
     graph capture, and keep the handle alive past destruction of every referencing CUDA graph.
-    Returns `None` if geometry disagrees across ranks, AG ring setup fails, or consensus warmup
-    fails. If only RS ring setup fails, returns an AG-only handle (`rs=None`, `max_rs_rank_rows=0`).
+    Returns `None` for geometry mismatches or a collective refusal during AG setup or warmup.
+    If only RS setup is refused, returns an AG-only handle (`rs=None`, `max_rs_rank_rows=0`).
+    Communication failures propagate because peers cannot safely agree on a fallback.
     """
     rank, world = mapping.tp_rank, mapping.tp_size
     if world not in (2, 4):
         return None
-    from tensorrt_llm._torch.distributed.communicator import Distributed
 
-    dist = Distributed.get(mapping)
+    dist = peer_comm(mapping)
     local_valid = latent % 2 == 0 and topk > 0 and max_rank_rows > 0 and max_total_rows > 0
     geom = (world, latent, topk, max_rank_rows, max_total_rows, local_valid)
-    all_geoms = dist.tp_allgather(geom)
+    all_geoms = peer_values(dist, geom)
     if not local_valid or any(g != geom for g in all_geoms):
         return None
-    with _cuda_device_ctx(device):
-        ag = None
-        rs = None
+    with _cuda_device_ctx(device), _own_rings() as own:
         max_rs_rank = min(max_rank_rows, max_total_rows, 8192)
-        alloc_ok = False
-        try:
-            max_ag_words = max_total_rows * (latent // 2 + 2 * topk) + world
-            ag = _build_ring(mapping, max_ag_words, device)
-            if ag is not None:
-                max_rs_words = world * max_rs_rank * latent + world
-                try:
-                    rs = _build_ring(mapping, max_rs_words, device)
-                except _RING_INIT_ERRORS as rs_err:
-                    logger.warning(
-                        f"Nemotron Shortcut DEP Ragged RS ring disabled ({type(rs_err).__name__}: {rs_err})"
-                    )
-                    rs = None
-                torch.cuda.synchronize()
-                alloc_ok = True
-        except _RING_INIT_ERRORS as error:
-            logger.warning(
-                f"Nemotron Shortcut DEP Ragged Lamport init disabled ({type(error).__name__}: {error})"
-            )
-        all_ok = all(dist.tp_allgather(alloc_ok))
-        all_rs = all(dist.tp_allgather(rs is not None)) if all_ok else False
-        if not all_ok or ag is None:
-            _close_rings((ag, rs), mapping=mapping)
+        max_ag_words = max_total_rows * (latent // 2 + 2 * topk) + world
+        ag = own(_build_ring(mapping, max_ag_words, device))
+        if ag is None:
             return None
-        if not all_rs:
-            _close_rings((rs,), mapping=mapping)
-            rs = None
+        max_rs_words = world * max_rs_rank * latent + world
+        rs = own(_build_ring(mapping, max_rs_words, device))
         rubin_ag = None
         rubin_rs_bf16 = None
         rubin_cap = min(max_rank_rows, max_total_rows, 16384)
@@ -2564,12 +2542,13 @@ def build_dep_lamport_ragged(
         )
         from .rubin_dep_lamport import _SM107_RAGGED_RS_V2 as _v2_pref
 
-        prefs = dist.tp_allgather((want_ag_local, want_rs_local, bool(_v2_pref)))
+        prefs = peer_values(dist, (want_ag_local, want_rs_local, bool(_v2_pref)))
         agree_ag = all(p[0] for p in prefs)
         agree_rs = all(p[1] for p in prefs)
         agree_v2 = all(p[2] for p in prefs)
         if agree_ag:
             ag_compile_ok = False
+            fatal = None
             try:
                 seen_sb = {
                     _ag_v2_split_and_block(latent, topk, pr, max_ctas=424)
@@ -2581,18 +2560,18 @@ def build_dep_lamport_ragged(
                 ag_compile_ok = True
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"Rubin ragged self-clean AG compile disabled: {exc}")
-            if all(dist.tp_allgather(ag_compile_ok)):
-                rubin_ag = build_rubin_dep_ragged_sc_ag(mapping, latent, topk, rubin_cap, device)
-                if not all(dist.tp_allgather(rubin_ag is not None)):
-                    _close_rings((rubin_ag,), mapping=mapping)
-                    rubin_ag = None
+            except BaseException as exc:
+                fatal = exc
+            if peer_compile_ready(dist, ag_compile_ok, fatal):
+                rubin_ag = own(
+                    build_rubin_dep_ragged_sc_ag(mapping, latent, topk, rubin_cap, device)
+                )
         if agree_rs:
-            rubin_rs_bf16 = build_rubin_dep_ragged_sc_rs_bf16(
-                mapping, latent, rubin_cap, device, use_v2=agree_v2
+            rubin_rs_bf16 = own(
+                build_rubin_dep_ragged_sc_rs_bf16(
+                    mapping, latent, rubin_cap, device, use_v2=agree_v2
+                )
             )
-            if not all(dist.tp_allgather(rubin_rs_bf16 is not None)):
-                _close_rings((rubin_rs_bf16,), mapping=mapping)
-                rubin_rs_bf16 = None
         eff_rs_rows = max_rs_rank if rs is not None else 0
         lam = DepLamportRagged(
             rank=rank,
@@ -2685,46 +2664,30 @@ def build_dep_lamport(
     rank, world = mapping.tp_rank, mapping.tp_size
     if world not in (2, 4):
         return None
-    from tensorrt_llm._torch.distributed.communicator import Distributed
 
-    dist = Distributed.get(mapping)
+    dist = peer_comm(mapping)
     local_valid = latent % 2 == 0 and topk > 0 and max_rows > 0
     geom = (world, latent, topk, max_rows, local_valid)
-    all_geoms = dist.tp_allgather(geom)
+    all_geoms = peer_values(dist, geom)
     if not local_valid or any(g != geom for g in all_geoms):
         return None
-    with _cuda_device_ctx(device):
-        ag = None
-        rs = None
-        alloc_ok = False
-        try:
-            max_ag_words = world * max_rows * (latent // 2 + 2 * topk)
-            max_rs_words = world * max_rows * latent
-            ag = _build_ring(mapping, max_ag_words, device)
-            if ag is not None:
-                rs = _build_ring(mapping, max_rs_words, device)
-            if ag is not None and rs is not None:
-                torch.cuda.synchronize()
-                alloc_ok = True
-        except _RING_INIT_ERRORS as error:
-            logger.warning(
-                f"Nemotron Shortcut DEP Lamport init disabled ({type(error).__name__}: {error})"
-            )
-        if not all(dist.tp_allgather(alloc_ok)) or ag is None or rs is None:
-            _close_rings((ag, rs), mapping=mapping)
+    with _cuda_device_ctx(device), _own_rings() as own:
+        max_ag_words = world * max_rows * (latent // 2 + 2 * topk)
+        max_rs_words = world * max_rows * latent
+        ag = own(_build_ring(mapping, max_ag_words, device))
+        if ag is None:
             return None
-        rubin_sc = (
-            build_rubin_dep_sc_rings(mapping, latent, topk, max_rows, device)
-            if is_sm107(device)
-            else None
-        )
-        sc_ok = rubin_sc is not None and rubin_sc.rs is not None
-        if not all(dist.tp_allgather(sc_ok)):
-            sc_pair = (rubin_sc.ag, rubin_sc.rs) if rubin_sc is not None else (None, None)
-            _close_rings(sc_pair, mapping=mapping)
-            rubin_sc = None
+        rs = own(_build_ring(mapping, max_rs_words, device))
+        if rs is None:
+            _close_rings((ag,), mapping=mapping)
+            return None
+        rubin_sc = build_rubin_dep_sc_rings(mapping, latent, topk, max_rows, device)
+        if rubin_sc is not None:
+            own(rubin_sc.ag)
+            own(rubin_sc.rs)
         if rubin_sc is not None and rubin_sc.rs is not None:
             sc_compile_ok = False
+            fatal = None
             try:
                 rs_blk = _nvls_poll_block(latent, _RUBIN_VEC)
                 for cap in (128, 192, 212):
@@ -2733,7 +2696,9 @@ def build_dep_lamport(
                 sc_compile_ok = True
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"Rubin uniform self-clean RS compile disabled: {exc}")
-            if not all(dist.tp_allgather(sc_compile_ok)):
+            except BaseException as exc:
+                fatal = exc
+            if not peer_compile_ready(dist, sc_compile_ok, fatal):
                 _close_rings((rubin_sc.ag, rubin_sc.rs), mapping=mapping)
                 rubin_sc = None
         lam = DepLamport(
@@ -2802,8 +2767,7 @@ class DepLmHeadLamport:
     def close(self, mapping: Mapping | None = None) -> None:
         """Synchronize the ring device and release `PeerBuffers` mappings.
 
-        In-process teardown keeps `IpcMemory`'s per-rank close/free order until `IpcMemory`
-        supports two-phase collective unmap-before-free release.
+        Pass the mapping for collective release after the last launch.
         """
         _close_rings((self.ag, self.a2a, self.arg), mapping=mapping)
 
@@ -3335,9 +3299,8 @@ def build_dep_lmhead_lamport(
     rank, world = mapping.tp_rank, mapping.tp_size
     if world not in (2, 4):
         return None
-    from tensorrt_llm._torch.distributed.communicator import Distributed
 
-    dist = Distributed.get(mapping)
+    dist = peer_comm(mapping)
     local_valid = (
         hidden > 0
         and hidden % 4 == 0
@@ -3347,36 +3310,23 @@ def build_dep_lmhead_lamport(
         and max_rows > 0
     )
     geom = (world, hidden, vocab_shard, elem_bytes, max_rows, bool(include_transpose), local_valid)
-    all_geoms = dist.tp_allgather(geom)
+    all_geoms = peer_values(dist, geom)
     if not local_valid or any(g != geom for g in all_geoms):
         return None
-    with _cuda_device_ctx(device):
-        ag = a2a = arg = None
-        alloc_ok = False
-        try:
-            max_ag_words = world * max_rows * (hidden // 4)
-            max_a2a_words = (
-                (world - 1) * max_rows * ((vocab_shard * elem_bytes) // 4)
-                if include_transpose
-                else 0
-            )
-            max_arg_words = _lmhead_argmax_max_words(world, max_rows)
-            ag = _build_ring(mapping, max_ag_words, device)
-            if ag is not None and include_transpose:
-                a2a = _build_ring(mapping, max_a2a_words, device)
-            a2a_ready = (a2a is not None) if include_transpose else True
-            if ag is not None and a2a_ready:
-                arg = _build_ring(mapping, max_arg_words, device, sentinel=_ARGMAX_SENTINEL)
-            if ag is not None and a2a_ready and arg is not None:
-                torch.cuda.synchronize()
-                alloc_ok = True
-        except _RING_INIT_ERRORS as error:
-            logger.warning(
-                f"Nemotron Shortcut DEP Lamport LMHead init disabled ({type(error).__name__}: {error})"
-            )
-        a2a_ok = (a2a is not None) if include_transpose else True
-        if not all(dist.tp_allgather(alloc_ok)) or ag is None or not a2a_ok or arg is None:
-            _close_rings((ag, a2a, arg), mapping=mapping)
+    with _cuda_device_ctx(device), _own_rings() as own:
+        max_ag_words = world * max_rows * (hidden // 4)
+        max_a2a_words = (world - 1) * max_rows * ((vocab_shard * elem_bytes) // 4)
+        max_arg_words = _lmhead_argmax_max_words(world, max_rows)
+        ag = own(_build_ring(mapping, max_ag_words, device))
+        if ag is None:
+            return None
+        a2a = own(_build_ring(mapping, max_a2a_words, device)) if include_transpose else None
+        if include_transpose and a2a is None:
+            _close_rings((ag,), mapping=mapping)
+            return None
+        arg = own(_build_ring(mapping, max_arg_words, device, sentinel=_ARGMAX_SENTINEL))
+        if arg is None:
+            _close_rings((ag, a2a), mapping=mapping)
             return None
         lam = DepLmHeadLamport(
             rank=rank,

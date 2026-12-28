@@ -38,7 +38,7 @@ def test_group_sharded_verify_declines_subgroup_when_mpi_disabled(
         transport=gss.PeerTransport.MNNVL,
         ptrs=None,
         own=None,
-        close=lambda: None,
+        finish=lambda build: build(),
     )
     monkeypatch.setattr(
         gss.PeerBuffers,
@@ -93,7 +93,7 @@ def test_group_sharded_verify_node_spanning_gating(
         transport=transport,
         ptrs=None,
         own=None,
-        close=lambda: None,
+        finish=lambda build: build(),
     )
     monkeypatch.setattr(
         gss.PeerBuffers,

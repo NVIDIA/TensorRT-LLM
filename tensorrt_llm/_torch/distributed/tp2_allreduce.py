@@ -24,11 +24,14 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
 from .ll_exchange import _PeerBuffers
-from .mnnvl_memory import TpMnnvlMemory
 from .ops import MNNVLAllReduce
 
 # Fusion op -> (quantized output, normalized output): the fusions of the CuTe DSL norm kernels.
 _OUTPUTS = MNNVLAllReduce._FUSED_NORM_OUTPUTS
+
+
+class Tp2Unavailable(RuntimeError):
+    """All ranks declined the optional kernel and released its workspace."""
 
 
 class Tp2AllReduceNorm:
@@ -60,17 +63,11 @@ class Tp2AllReduceNorm:
         lbytes = half * hidden * 2
         flag_bytes = 2 * self.sms * self.warps * 4
         size = 2 * lbytes + flag_bytes + 4096
-        # The TP pair's communicator, ordered by TP rank (the one the buffers agree over).
-        comm = TpMnnvlMemory.get_comm(mapping)
-        bufs = None
-        error = None
-        try:
-            # Collective: every rank's buffer is zero (the flags too) before any rank returns; None on every rank
-            # when the pair has no peer memory or the fill failed on a rank.
-            bufs = _PeerBuffers.create(mapping, size)
-            if bufs is None:
-                raise RuntimeError("no peer memory")
-            # The rest is not collective, so it is agreed on below.
+        bufs = _PeerBuffers.create(mapping, size)
+        if bufs is None:
+            raise Tp2Unavailable("no peer memory")
+
+        def build():
             self.ctl = torch.zeros((4,), dtype=torch.int32, device=dev)  # epoch, arrival counter
             o, q = bufs.local_ptr, bufs.peer_ptrs[1 - mapping.tp_rank]
             self.table = torch.tensor(
@@ -95,20 +92,10 @@ class Tp2AllReduceNorm:
             self._table_view = None
             self._dummy_scale_view = None
             self._norm_weight_views = {}
-            torch.cuda.synchronize()
-        # Any failure on this rank only (a CUDA error, out of memory, a host allocation) enters the agreement
-        # below; an exception escaping before it would leave the peer waiting in the collective.
-        except Exception as e:  # noqa: BLE001 - re-raised on every rank below as RuntimeError
-            error = e
-        # A failure on one rank fails all of them.
-        causes = _PeerBuffers.failures(comm, error)
-        if causes:
-            if bufs is not None:
-                bufs.close()
-            raise RuntimeError(
-                f"TP2 all-reduce workspace setup failed ({'; '.join(causes)}); the library all-reduce serves these "
-                "calls"
-            ) from error
+            return self
+
+        if bufs.finish(build) is None:
+            raise Tp2Unavailable("TP2 all-reduce workspace setup failed")
         logger.info(
             f"[TP2 all-reduce] workspace {size >> 20} MiB for {max_tokens} tokens, H {hidden}"
         )

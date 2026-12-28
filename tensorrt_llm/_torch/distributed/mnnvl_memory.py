@@ -19,9 +19,10 @@ import os
 import platform
 import sys
 import time
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING, Any, List, Optional, Protocol
+from typing import TYPE_CHECKING, Any, List, Optional, Protocol, TypeVar
 
 import pynvml
 import torch
@@ -71,6 +72,7 @@ class ProcessGroupComm:
         return torch.distributed.get_rank(group=self._pg)
 
     def allgather(self, obj: Any) -> list[Any]:
+        _check_comm(self)
         gathered: list[Any] = [None] * self.Get_size()
         # MNNVL workspaces are set up while the model may be under MetaInitMode.
         # all_gather_object materializes real CPU tensors and calls
@@ -81,10 +83,20 @@ class ProcessGroupComm:
             torch.distributed.all_gather_object(gathered, obj, group=self._pg)
         return gathered
 
+    def allgather_int64(self, values) -> list[list[int]]:
+        """Gather opaque handle words and flags on the CPU backend, including under MetaInitMode."""
+        _check_comm(self)
+        with _disable_current_modes():
+            vec = torch.tensor(values, dtype=torch.int64, device="cpu")
+            rows = [torch.empty_like(vec) for _ in range(self.Get_size())]
+            torch.distributed.all_gather(rows, vec, group=self._pg)
+            return [row.tolist() for row in rows]
+
     def barrier(self) -> None:
         # Same MetaInitMode problem: the public ProcessGroup barrier is a c10d
         # operator and gets intercepted before it reaches Gloo. Call the CPU
         # backend directly, as ops.py::_mnnvl_workspace_all_succeeded does.
+        _check_comm(self)
         backend: "_CpuBackend" = self._pg._get_backend(torch.device("cpu"))
         backend.barrier().wait()
 
@@ -93,6 +105,17 @@ _MNNVL_CHECKPOINT_COLLECTIVE_TIMEOUT_S = 20.0
 _MNNVL_CHECKPOINT_COLLECTIVE_POLL_INTERVAL_S = 0.01
 _MNNVL_CHECKPOINT_REQUEST_CLEANUP_TIMEOUT_S = 0.1
 _MNNVL_CHECKPOINT_ALLGATHER_TAG = 31415
+_MNNVL_PEER_DECISION_TAG = 31416
+_MNNVL_SETUP_TAG = 31417
+_MNNVL_EXPORT_TAG = 31418
+_MNNVL_FD_TAG = 31419
+_MNNVL_MAPPING_TAG = 31420
+_MNNVL_ROLLBACK_TAG = 31421
+_MNNVL_READINESS_TAG = 31422
+_MNNVL_MAPPING_DECISION_TAG = 31423
+_MNNVL_ROLLBACK_DECISION_TAG = 31424
+_MNNVL_SETUP_DECISION_TAG = 31425
+_Result = TypeVar("_Result")
 _MNNVL_CHECKPOINT_ORPHANED_REQUESTS: list[Any] = []
 
 
@@ -122,6 +145,38 @@ class MnnvlCheckpointCommunicator(Protocol):
     def irecv(self, *, source: int, tag: int) -> Any:
         """Start a nonblocking Python-object receive."""
         ...
+
+
+class PeerBufferError(RuntimeError):
+    """Peer setup is terminal. Never start another vote or select a fallback."""
+
+
+class MnnvlCollectiveError(PeerBufferError):
+    """The communicator failed during allocation. Do not start another collective."""
+
+
+# Timed-out messages can still match the next exchange on the same communicator.
+# Keep its identity alive with the orphaned requests. A local failure cannot
+# safely initiate a new world-wide Split or free the old communicator.
+_failed_comms: dict[int, Any] = {}
+
+
+def _comm_identity(comm: Any) -> Any:
+    return comm._pg if isinstance(comm, ProcessGroupComm) else comm
+
+
+def _retire_comm(comm: Any) -> None:
+    group = _comm_identity(comm)
+    _failed_comms[id(group)] = group
+
+
+def _comm_retired(comm: MnnvlCheckpointCommunicator) -> bool:
+    return id(_comm_identity(comm)) in _failed_comms
+
+
+def _check_comm(comm: MnnvlCheckpointCommunicator) -> None:
+    if _comm_retired(comm):
+        raise MnnvlCollectiveError("Cannot reuse a failed MNNVL communicator")
 
 
 def _cancel_checkpoint_requests(requests: list[Any]) -> None:
@@ -170,30 +225,30 @@ def _checkpoint_allgather(
     value: Any,
     *,
     operation: str,
+    tag: int = _MNNVL_CHECKPOINT_ALLGATHER_TAG,
 ) -> list[Any]:
-    """Run a bounded object allgather over nonblocking point-to-point requests.
+    """Gather objects and retire the communicator if the exchange fails.
 
-    Production mpi4py communicators provide ``isend`` and ``irecv`` but no
-    nonblocking object allgather. The blocking fallback is retained only for
-    lightweight test communicators that do not implement point-to-point APIs.
+    MPI uses bounded requests. Process groups use their configured backend timeout.
     """
-    isend = getattr(comm, "isend", None)
-    irecv = getattr(comm, "irecv", None)
-    if isend is None or irecv is None:
-        return comm.allgather(value)
-
-    rank = comm.Get_rank()
-    size = comm.Get_size()
-    results: list[Any] = [None] * size
-    results[rank] = value
+    _check_comm(comm)
     receive_requests: dict[int, Any] = {}
     send_requests: list[Any] = []
     try:
+        isend = getattr(comm, "isend", None)
+        irecv = getattr(comm, "irecv", None)
+        if isend is None or irecv is None:
+            return comm.allgather(value)
+
+        rank = comm.Get_rank()
+        size = comm.Get_size()
+        results: list[Any] = [None] * size
+        results[rank] = value
         for peer in range(size):
             if peer != rank:
                 receive_requests[peer] = irecv(
                     source=peer,
-                    tag=_MNNVL_CHECKPOINT_ALLGATHER_TAG,
+                    tag=tag,
                 )
         for peer in range(size):
             if peer != rank:
@@ -201,7 +256,7 @@ def _checkpoint_allgather(
                     isend(
                         value,
                         dest=peer,
-                        tag=_MNNVL_CHECKPOINT_ALLGATHER_TAG,
+                        tag=tag,
                     )
                 )
         if not receive_requests:
@@ -220,9 +275,107 @@ def _checkpoint_allgather(
                 raise TimeoutError(f"Timed out waiting for MNNVL checkpoint {operation} allgather")
             time.sleep(_MNNVL_CHECKPOINT_COLLECTIVE_POLL_INTERVAL_S)
         return results
-    except Exception:
-        _cancel_checkpoint_requests([*receive_requests.values(), *send_requests])
+    except BaseException:
+        _retire_comm(comm)
+        if receive_requests or send_requests:
+            _cancel_checkpoint_requests([*receive_requests.values(), *send_requests])
         raise
+
+
+def _allocation_allgather(
+    comm: MnnvlCheckpointCommunicator,
+    value: Any,
+    *,
+    operation: str,
+    tag: int = _MNNVL_CHECKPOINT_ALLGATHER_TAG,
+) -> list[Any]:
+    try:
+        return _checkpoint_allgather(comm, value, operation=operation, tag=tag)
+    except (TimeoutError, PeerBufferError):
+        raise
+    except Exception as error:
+        raise MnnvlCollectiveError(f"MNNVL {operation} failed: {error}") from error
+
+
+def _exchange_decisions(comm, accepted: bool, tag: int) -> bool:
+    """Send a rejection even when a late readiness message can still reach a peer."""
+    sends = []
+    receives = []
+    try:
+        peers = [rank for rank in range(comm.Get_size()) if rank != comm.Get_rank()]
+        for peer in peers:
+            sends.append(comm.isend(accepted, dest=peer, tag=tag))
+        if not accepted:
+            # A missing rank owes no reply. Check for immediate send errors and
+            # keep any incomplete request alive without cancelling the rejection.
+            for request in sends:
+                if not request.test()[0]:
+                    _MNNVL_CHECKPOINT_ORPHANED_REQUESTS.append(request)
+            return False
+        # Acceptance is irrevocable. Every participant owes us a decision.
+        # A timer here could let one rank publish while another abandons the buffer.
+        for peer in peers:
+            receives.append(comm.irecv(source=peer, tag=tag))
+        decisions = [request.wait() for request in receives]
+        for request in sends:
+            request.wait()
+        return all(decisions)
+    except BaseException:
+        # A partial decision can strand another participant or leave it using
+        # our memory. Only an observed failure in this MPI phase warrants Abort.
+        _retire_comm(comm)
+        _MNNVL_CHECKPOINT_ORPHANED_REQUESTS.extend((*sends, *receives))
+        try:
+            comm.Abort(1)
+        except BaseException as error:
+            logger.error(f"MPI decision abort failed: {error}")
+        raise
+
+
+def _confirmed(
+    comm: Any,
+    exchange: Callable[[], _Result],
+    *,
+    operation: str,
+    decision_tag: int = _MNNVL_PEER_DECISION_TAG,
+) -> _Result:
+    """Decode the outcome before confirming it. A failed exchange retires this group."""
+    _check_comm(comm)
+    try:
+        if getattr(comm, "isend", None) is None or getattr(comm, "irecv", None) is None:
+            result = exchange()
+            if isinstance(comm, ProcessGroupComm):
+                comm.barrier()
+            return result
+
+        accepted = False
+        try:
+            result = exchange()
+            accepted = True
+        finally:
+            agreed = _exchange_decisions(comm, accepted, decision_tag)
+        if not agreed:
+            raise TimeoutError(f"A peer failed to confirm {operation}")
+        return result
+    except BaseException as error:
+        _retire_comm(comm)
+        if isinstance(error, Exception) and not isinstance(error, (TimeoutError, PeerBufferError)):
+            raise MnnvlCollectiveError(f"{operation} failed: {error}") from error
+        raise
+
+
+def _peer_buffer_readiness(
+    comm: MnnvlCheckpointCommunicator, ready: bool, synced: bool
+) -> tuple[bool, bool]:
+    """Confirm the decoded decision before publication or rollback."""
+
+    def exchange() -> tuple[bool, bool]:
+        votes = _allocation_allgather(
+            comm, (ready, synced), operation="peer buffer readiness", tag=_MNNVL_READINESS_TAG
+        )
+        return all(ok for ok, _ in votes), all(done for _, done in votes)
+
+    return _confirmed(comm, exchange, operation="peer buffer readiness")
 
 
 def _check_cu_result(cu_func_ret):
@@ -272,6 +425,9 @@ class _MnnvlAllocationRecord:
     comm_signature: tuple[int, ...] = ()
     state: _MnnvlAllocationState = _MnnvlAllocationState.MAPPED
     pending_comm: Any = None
+    # None denotes a complete mapping. Partial mappings cover a prefix of ranks.
+    mapped_count: int | None = None
+    fds: list[int] = field(default_factory=list)
 
 
 class MnnvlMemory:
@@ -294,6 +450,7 @@ class MnnvlMemory:
         "comm": None,  # MPI communicator.
         # Parallel layout "comm" was split for; see comm_layout_signature().
         "comm_signature": None,
+        "_quarantined": list,
         "allocated_map": dict,  # callable for fresh dict.
         "address_refcnt": dict,  # callable for fresh dict.
         # Derived from get_allocation_prop(), whose handle type differs per class.
@@ -307,6 +464,7 @@ class MnnvlMemory:
     current_address_comm_size: int = 0
     comm = None
     comm_signature = None
+    _quarantined: list[_MnnvlAllocationRecord] = []
     allocated_map = {}
     address_refcnt = {}
     allocation_granularity: int = 0
@@ -326,9 +484,25 @@ class MnnvlMemory:
         self.ptr, self.rank_stride = type(self).open_mnnvl_memory(self.mapping, size)
 
     def __del__(self):
-        if not sys.is_finalizing():
-            if hasattr(self, "ptr"):
-                type(self).close_mnnvl_memory(self.ptr)
+        if sys.is_finalizing() or not hasattr(self, "ptr"):
+            return
+        record = type(self).allocated_map.get(self.ptr)
+        if record is not None and record.state in (
+            _MnnvlAllocationState.MAPPED,
+            _MnnvlAllocationState.UNMAPPED,
+        ):
+            self.close()
+
+    def close(self) -> None:
+        """Release a quiescent mapping once. Failed releases remain in allocated_map."""
+        if hasattr(self, "ptr"):
+            type(self).close_mnnvl_memory(self.ptr)
+            del self.ptr
+
+    @classmethod
+    def _check_allocator(cls) -> None:
+        if cls._quarantined:
+            raise MnnvlCollectiveError(f"{cls.__name__} allocator has an uncertain mapping")
 
     @property
     def mapped(self) -> bool:
@@ -423,21 +597,30 @@ class MnnvlMemory:
         as a shape check failing inside a kernel instead of being caught at its source.
         Rebuild the communicator whenever the layout changes.
         """
+        cls._check_allocator()
         signature = cls.comm_layout_signature(mapping)
+        use_pg = mpi_disabled()
+        pg = cls.comm_process_group(mapping) if use_pg else None
+        if use_pg:
+            _check_comm(pg)
         if cls.comm is not None:
-            if cls.comm_signature == signature:
+            if cls.comm_signature == signature and (
+                _comm_identity(cls.comm) is pg
+                if use_pg
+                else not isinstance(cls.comm, ProcessGroupComm)
+            ):
+                _check_comm(cls.comm)
                 return cls.comm
             logger.warning(
                 f"[{cls.__name__}] cached communicator was created for parallel layout "
                 f"{cls.comm_signature}, but {signature} is requested; recreating it."
             )
             cls.drop_cached_comm()
-        if mpi_disabled():
+        if use_pg:
             # Under a non-MPI orchestrator (Ray) mpi_comm() is each process's
             # own singleton, so Split() would yield a size-1 communicator while
             # the workspace is sized with the caller's parallel size; route
             # through the Torch ProcessGroup for the same rank group instead.
-            pg = cls.comm_process_group(mapping)
             if pg is None:
                 raise ValueError(
                     f"{cls.__name__}: ProcessGroup not initialised; it is "
@@ -448,6 +631,7 @@ class MnnvlMemory:
             color, key = cls.comm_split_color_key(mapping)
             cls.comm = mpi_comm().Split(color, key)
         cls.comm_signature = signature
+        _check_comm(cls.comm)
         return cls.comm
 
     @classmethod
@@ -517,6 +701,7 @@ class MnnvlMemory:
 
     @classmethod
     def new_mnnvl_memory_address(cls, mapping: Mapping, size: int):
+        cls._check_allocator()
         page_count = (size + MnnvlMemory.fabric_page_size - 1) // MnnvlMemory.fabric_page_size
         current_rank_stride = page_count * MnnvlMemory.fabric_page_size
         logger.info(f"[{cls.__name__}] creating address with stride={current_rank_stride}")
@@ -526,10 +711,10 @@ class MnnvlMemory:
         ptr = _check_cu_result(
             cuda.cuMemAddressReserve(address_size, MnnvlMemory.fabric_page_size, 0, 0)
         )
-        cls.current_start_address = int(ptr)
         cls.current_rank_stride = current_rank_stride
         cls.current_mem_offset = 0
         cls.current_address_comm_size = comm_size
+        cls.current_start_address = int(ptr)
 
     @classmethod
     def _address_window_fits(cls, aligned_size: int, comm_size: int) -> bool:
@@ -550,313 +735,426 @@ class MnnvlMemory:
         )
 
     @classmethod
-    def _create_and_map_handles(
-        cls,
-        comm,
-        aligned_size: int,
-        start_address: int,
-        rank_stride: int,
-        address_offset: int,
-    ) -> List[Any]:
-        local_handle = None
-        exported_handle = None
+    def _create_and_map_handles(cls, comm, record: _MnnvlAllocationRecord) -> None:
+        """Record each acquired resource before the next fallible operation."""
+        aligned_size = record.aligned_size
+        start_address = record.start_address
+        rank_stride = record.rank_stride
+        address_offset = record.address_offset
+        record.mapped_count = 0
+        is_fabric = False
         pidfds = []
         remote_fds = []
-        mem_handles = [None] * comm.Get_size()
-        mapped_rank_ptrs = []
-        is_fabric = False
+        interruption = None
+        local_error = None
+        local_handle_data = None
+        allocation_prop = None
+        local_pid = None
         try:
-            local_error = None
-            local_handle_data = None
-            allocation_prop = None
-            local_pid = None
-            try:
-                dev_id = int(_check_cu_result(cuda.cuCtxGetDevice()))
-                assert dev_id == MnnvlMemory.dev_id, (
-                    f"Different dev_id found dev_id={dev_id} but "
-                    f"MnnvlMemory.dev_id={MnnvlMemory.dev_id}"
-                )
-                allocation_prop = MnnvlMemory.get_allocation_prop(dev_id)
-                is_fabric = (
-                    allocation_prop.requestedHandleTypes
-                    == cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
-                )
-                local_handle = _check_cu_result(
-                    cuda.cuMemCreate(aligned_size, allocation_prop, flags=0)
-                )
-                exported_handle = _check_cu_result(
-                    cuda.cuMemExportToShareableHandle(
-                        local_handle, allocation_prop.requestedHandleTypes, 0
-                    )
-                )
-                local_handle_data = exported_handle.data if is_fabric else int(exported_handle)
-                local_pid = os.getpid()
-            except Exception as error:
-                local_error = f"{type(error).__name__}: {error}"
-
-            exported_by_rank = _checkpoint_allgather(
-                comm,
-                {
-                    "error": local_error,
-                    "handle": local_handle_data,
-                    "is_fabric": is_fabric,
-                    "pid": local_pid,
-                },
-                operation="handle export",
+            if record.state is _MnnvlAllocationState.RESTORING:
+                torch.cuda.synchronize()
+            dev_id = int(_check_cu_result(cuda.cuCtxGetDevice()))
+            assert dev_id == MnnvlMemory.dev_id, (
+                f"Different dev_id found dev_id={dev_id} but "
+                f"MnnvlMemory.dev_id={MnnvlMemory.dev_id}"
             )
-            export_errors = [
-                f"rank {rank}: {payload['error']}"
-                for rank, payload in enumerate(exported_by_rank)
-                if payload["error"] is not None
-            ]
-            if export_errors:
-                raise RuntimeError(
-                    "MNNVL handle export failed before mapping:\n" + "\n".join(export_errors)
+            allocation_prop = MnnvlMemory.get_allocation_prop(dev_id)
+            is_fabric = (
+                allocation_prop.requestedHandleTypes
+                == cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
+            )
+            local_handle = _check_cu_result(
+                cuda.cuMemCreate(aligned_size, allocation_prop, flags=0)
+            )
+            record.mem_handles[record.comm_rank] = local_handle
+            exported_handle = _check_cu_result(
+                cuda.cuMemExportToShareableHandle(
+                    local_handle, allocation_prop.requestedHandleTypes, 0
                 )
-            fabric_modes = {payload["is_fabric"] for payload in exported_by_rank}
-            if len(fabric_modes) != 1:
-                raise RuntimeError("MNNVL ranks selected inconsistent shareable handle types")
-            is_fabric = fabric_modes.pop()
-            if is_fabric:
-                all_handles_data = [payload["handle"] for payload in exported_by_rank]
-            else:
-                all_exported_fds = [payload["handle"] for payload in exported_by_rank]
-                all_pids = [payload["pid"] for payload in exported_by_rank]
+            )
+            local_handle_data = exported_handle.data if is_fabric else int(exported_handle)
+            if not is_fabric:
+                record.fds.append(local_handle_data)
+            local_pid = os.getpid()
+        except BaseException as error:
+            interruption = error
+            local_error = f"{type(error).__name__}: {error}"
+
+        exported_by_rank = _allocation_allgather(
+            comm,
+            {
+                "error": local_error,
+                "handle": local_handle_data,
+                "is_fabric": is_fabric,
+                "pid": local_pid,
+            },
+            operation="handle export",
+            tag=_MNNVL_EXPORT_TAG,
+        )
+        if interruption is not None and not isinstance(interruption, Exception):
+            raise interruption
+        export_errors = [
+            f"rank {rank}: {payload['error']}"
+            for rank, payload in enumerate(exported_by_rank)
+            if payload["error"] is not None
+        ]
+        if export_errors:
+            raise RuntimeError(
+                "MNNVL handle export failed before mapping:\n" + "\n".join(export_errors)
+            )
+        fabric_modes = {payload["is_fabric"] for payload in exported_by_rank}
+        if len(fabric_modes) != 1:
+            raise RuntimeError("MNNVL ranks selected inconsistent shareable handle types")
+        is_fabric = fabric_modes.pop()
+        if is_fabric:
+            all_handles_data = [payload["handle"] for payload in exported_by_rank]
+        else:
+            all_exported_fds = [payload["handle"] for payload in exported_by_rank]
+            all_pids = [payload["pid"] for payload in exported_by_rank]
+            fd_import_error = None
+            try:
                 syscall = ctypes.CDLL(None, use_errno=True).syscall
-                fd_import_error = None
-                try:
-                    for pid in all_pids:
-                        pidfd = syscall(434, pid, 0)
-                        if pidfd < 0:
-                            err = ctypes.get_errno()
-                            raise RuntimeError(
-                                f"pidfd_open({pid}) failed with errno {err}: {os.strerror(err)}"
-                            )
-                        pidfds.append(pidfd)
-                    for pidfd, fd in zip(pidfds, all_exported_fds):
-                        remote_fd = syscall(438, pidfd, fd, 0)
-                        if remote_fd < 0:
-                            err = ctypes.get_errno()
-                            error_msg = (
-                                f"pidfd_getfd(pidfd={pidfd}, fd={fd}) failed with errno "
-                                f"{err}: {os.strerror(err)}."
-                            )
-                            if err == errno.EPERM:
-                                error_msg += (
-                                    " Permission denied. If running in a container, try adding "
-                                    "--cap-add=SYS_PTRACE to your docker run command."
-                                )
-                            elif err == errno.ENOSYS:
-                                error_msg += (
-                                    " This may be due to kernel version (requires Linux 5.6+)."
-                                )
-                            raise RuntimeError(error_msg)
-                        remote_fds.append(remote_fd)
-                except Exception as error:
-                    fd_import_error = f"{type(error).__name__}: {error}"
-
-                fd_import_errors = _checkpoint_allgather(
-                    comm,
-                    fd_import_error,
-                    operation="POSIX file descriptor import readiness",
-                )
-                failed_ranks = [
-                    f"rank {rank}: {error}"
-                    for rank, error in enumerate(fd_import_errors)
-                    if error is not None
-                ]
-                if failed_ranks:
-                    raise RuntimeError(
-                        "MNNVL POSIX file descriptor import failed on one or more ranks:\n"
-                        + "\n".join(failed_ranks)
-                    )
-                all_handles_data = remote_fds
-
-            assert allocation_prop is not None
-            access_desc = cuda.CUmemAccessDesc()
-            access_desc.location = allocation_prop.location
-            access_desc.flags = cuda.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
-            for rank, handle_data in enumerate(all_handles_data):
-                rank_ptr = start_address + rank_stride * rank + address_offset
-                handle = (
-                    local_handle
-                    if rank == comm.Get_rank()
-                    else _check_cu_result(
-                        cuda.cuMemImportFromShareableHandle(
-                            handle_data, allocation_prop.requestedHandleTypes
+                for pid in all_pids:
+                    pidfd = syscall(434, pid, 0)
+                    if pidfd < 0:
+                        err = ctypes.get_errno()
+                        raise RuntimeError(
+                            f"pidfd_open({pid}) failed with errno {err}: {os.strerror(err)}"
                         )
+                    record.fds.insert(-1, pidfd)
+                    pidfds.append(pidfd)
+                for pidfd, fd in zip(pidfds, all_exported_fds):
+                    remote_fd = syscall(438, pidfd, fd, 0)
+                    if remote_fd < 0:
+                        err = ctypes.get_errno()
+                        error_msg = (
+                            f"pidfd_getfd(pidfd={pidfd}, fd={fd}) failed with errno "
+                            f"{err}: {os.strerror(err)}."
+                        )
+                        if err == errno.EPERM:
+                            error_msg += (
+                                " Permission denied. If running in a container, try adding "
+                                "--cap-add=SYS_PTRACE to your docker run command."
+                            )
+                        elif err == errno.ENOSYS:
+                            error_msg += " This may be due to kernel version (requires Linux 5.6+)."
+                        raise RuntimeError(error_msg)
+                    record.fds.insert(-1, remote_fd)
+                    remote_fds.append(remote_fd)
+            except BaseException as error:
+                interruption = error
+                fd_import_error = f"{type(error).__name__}: {error}"
+
+            fd_import_errors = _allocation_allgather(
+                comm,
+                fd_import_error,
+                operation="POSIX file descriptor import readiness",
+                tag=_MNNVL_FD_TAG,
+            )
+            if interruption is not None and not isinstance(interruption, Exception):
+                raise interruption
+            failed_ranks = [
+                f"rank {rank}: {error}"
+                for rank, error in enumerate(fd_import_errors)
+                if error is not None
+            ]
+            if failed_ranks:
+                raise RuntimeError(
+                    "MNNVL POSIX file descriptor import failed on one or more ranks:\n"
+                    + "\n".join(failed_ranks)
+                )
+            all_handles_data = remote_fds
+
+        assert allocation_prop is not None
+        access_desc = cuda.CUmemAccessDesc()
+        access_desc.location = allocation_prop.location
+        access_desc.flags = cuda.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+        for rank, handle_data in enumerate(all_handles_data):
+            rank_ptr = start_address + rank_stride * rank + address_offset
+            handle = (
+                record.mem_handles[rank]
+                if rank == record.comm_rank
+                else _check_cu_result(
+                    cuda.cuMemImportFromShareableHandle(
+                        handle_data, allocation_prop.requestedHandleTypes
                     )
                 )
-                mem_handles[rank] = handle
-                _check_cu_result(cuda.cuMemMap(rank_ptr, aligned_size, 0, handle, 0))
-                mapped_rank_ptrs.append(rank_ptr)
-                _check_cu_result(cuda.cuMemSetAccess(rank_ptr, aligned_size, [access_desc], 1))
-            return mem_handles
-        except Exception:
-            for rank_ptr in reversed(mapped_rank_ptrs):
-                try:
-                    _check_cu_result(cuda.cuMemUnmap(rank_ptr, aligned_size))
-                except RuntimeError as error:
-                    logger.warning(f"Failed to unmap incomplete MNNVL allocation: {error}")
+            )
+            record.mem_handles[rank] = handle
+            _check_cu_result(cuda.cuMemMap(rank_ptr, aligned_size, 0, handle, 0))
+            record.mapped_count = rank + 1
+            _check_cu_result(cuda.cuMemSetAccess(rank_ptr, aligned_size, [access_desc], 1))
 
-            handles_to_release = [handle for handle in mem_handles if handle is not None]
-            if local_handle is not None and mem_handles[comm.Get_rank()] is None:
-                handles_to_release.append(local_handle)
-            for handle in handles_to_release:
-                try:
-                    _check_cu_result(cuda.cuMemRelease(handle))
-                except RuntimeError as error:
-                    logger.warning(f"Failed to release incomplete MNNVL allocation: {error}")
+    @staticmethod
+    def _close_fds(record: _MnnvlAllocationRecord) -> None:
+        first_error = None
+        for fd in record.fds.copy():
+            try:
+                os.close(fd)
+            except BaseException as error:
+                first_error = first_error or error
+            else:
+                record.fds.remove(fd)
+        if first_error is not None:
+            raise first_error
+
+    @classmethod
+    def _map_all(cls, comm, record: _MnnvlAllocationRecord) -> None:
+        """Keep exports live through import. Agree on every local mapping failure."""
+        failure = None
+        try:
+            cls._create_and_map_handles(comm, record)
+        except (PeerBufferError, TimeoutError):
             raise
-        finally:
-            for pidfd in pidfds:
-                try:
-                    os.close(pidfd)
-                except OSError as error:
-                    logger.warning(f"Failed to close MNNVL pidfd: {error}")
-            for remote_fd in remote_fds:
-                try:
-                    os.close(remote_fd)
-                except OSError as error:
-                    logger.warning(f"Failed to close imported MNNVL file descriptor: {error}")
-            if not is_fabric and exported_handle is not None:
-                try:
-                    os.close(int(exported_handle))
-                except OSError as error:
-                    logger.warning(f"Failed to close exported MNNVL file descriptor: {error}")
+        except BaseException as error:
+            # An interrupted exchange has already retired the communicator.
+            # Only a local failure can still participate in the readiness vote.
+            if _comm_retired(comm):
+                raise
+            failure = error
+        try:
+            cls._close_fds(record)
+        except BaseException as error:
+            record.state = _MnnvlAllocationState.BROKEN
+            failure = RuntimeError(
+                f"{failure or 'MNNVL mapping'}; descriptor close failed: {error}"
+            )
+
+        def exchange():
+            errors = _allocation_allgather(
+                comm,
+                None if failure is None else f"{type(failure).__name__}: {failure}",
+                operation="mapping readiness",
+                tag=_MNNVL_MAPPING_TAG,
+            )
+            return [f"rank {r}: {msg}" for r, msg in enumerate(errors) if msg is not None]
+
+        errors = _confirmed(
+            comm, exchange, operation="mapping readiness", decision_tag=_MNNVL_MAPPING_DECISION_TAG
+        )
+        if failure is not None and not isinstance(failure, Exception):
+            raise failure
+        if errors:
+            raise RuntimeError("MNNVL mapping failed: " + "; ".join(errors)) from failure
+
+    @classmethod
+    def _quarantine(cls, record: _MnnvlAllocationRecord) -> None:
+        record.state = _MnnvlAllocationState.BROKEN
+        cls._quarantined.append(record)
+
+    @classmethod
+    def _rollback(
+        cls, record: _MnnvlAllocationRecord, reserved: bool, cause: BaseException
+    ) -> None:
+        """Release only unpublished resources. Keep uncertain handles and VA until exit."""
+
+        def quarantine() -> None:
+            # A published sibling must not free a window that still contains this mapping.
+            base = record.start_address
+            if not reserved and base in cls.address_refcnt:
+                cls.address_refcnt[base] += 1
+            cls._quarantine(record)
+
+        comm = record.comm
+        failed = _comm_retired(comm)
+        if failed and any(h is not None for h in record.mem_handles):
+            # Another rank may still import our descriptor or use the mapping.
+            quarantine()
+            return
+        failure = None
+        try:
+            cls._unmap_and_release_handles(record)
+            if record.state is _MnnvlAllocationState.BROKEN:
+                raise RuntimeError("unconfirmed descriptor close")
+            if reserved:
+                cls._free_window(record)
+        except BaseException as error:
+            quarantine()
+            failure = f"{cause}; MNNVL rollback failed: {error}"
+
+        if failed or isinstance(cause, (TimeoutError, PeerBufferError)):
+            _retire_comm(comm)
+            if failure:
+                if isinstance(cause, Exception):
+                    raise MnnvlCollectiveError(failure) from cause
+                # Keep the original interruption after quarantining the reservation.
+                logger.error(failure)
+            return
+        if not isinstance(cause, Exception):
+            failure = failure or f"MNNVL allocation interrupted: {type(cause).__name__}"
+
+        def exchange():
+            return [
+                msg
+                for msg in _allocation_allgather(
+                    comm, failure, operation="allocation rollback", tag=_MNNVL_ROLLBACK_TAG
+                )
+                if msg is not None
+            ]
+
+        failures = _confirmed(
+            comm,
+            exchange,
+            operation="allocation rollback",
+            decision_tag=_MNNVL_ROLLBACK_DECISION_TAG,
+        )
+        if failures:
+            _retire_comm(comm)
+            if isinstance(cause, Exception):
+                raise MnnvlCollectiveError("; ".join(failures)) from cause
 
     @classmethod
     def open_mnnvl_memory(cls, mapping: Mapping, size: int):
-        # Ensure MnnvlMemory is initialized (for dev_id and allocation_granularity)
-        MnnvlMemory.initialize()
-
-        dev = _check_cu_result(cuda.cuCtxGetDevice())
-        dev_id = int(dev)
-        if MnnvlMemory.dev_id is None:
-            MnnvlMemory.dev_id = dev_id
-        assert dev_id == MnnvlMemory.dev_id, (
-            f"Different dev_id found dev_id={dev_id} but MnnvlMemory.dev_id={MnnvlMemory.dev_id}"
-        )
+        cls._check_allocator()
         comm = cls.get_comm(mapping)
-        comm_rank = comm.Get_rank()
+        _check_comm(comm)
         comm_size = comm.Get_size()
-        comm_membership = tuple(int(rank) for rank in comm.allgather(mapping.rank))
-        if len(comm_membership) != comm_size:
-            raise RuntimeError(
-                "MNNVL communicator membership size does not match its rank count: "
-                f"{len(comm_membership)} != {comm_size}"
-            )
-        all_rank_allocate_sizes = comm.allgather(size)
-        assert len(all_rank_allocate_sizes) == comm_size
-        assert all(x == size for x in all_rank_allocate_sizes), "Not all rank allocating same size."
-        granularity = cls.get_allocation_granularity(dev_id)
-        aligned_size = (size + granularity - 1) // granularity * granularity
-
-        previous_address_state = (
+        record = _MnnvlAllocationRecord(
+            comm,
+            comm_size,
+            comm.Get_rank(),
+            (),
+            0,
+            [None] * comm_size,
             cls.current_start_address,
             cls.current_rank_stride,
             cls.current_mem_offset,
-            cls.current_address_comm_size,
+            mapped_count=0,
         )
-        reserved_new_address = not cls._address_window_fits(aligned_size, comm_size)
-        if reserved_new_address:
-            cls.new_mnnvl_memory_address(mapping, aligned_size)
-
-        assert cls._address_window_fits(aligned_size, comm_size)
-
+        reserved = False
+        local_error = None
         try:
-            mem_handles = cls._create_and_map_handles(
-                comm,
-                aligned_size,
-                cls.current_start_address,
-                cls.current_rank_stride,
-                cls.current_mem_offset,
-            )
-        except Exception:
-            if reserved_new_address:
-                try:
-                    device_ptr = cuda.CUdeviceptr(cls.current_start_address)
-                    _check_cu_result(
-                        cuda.cuMemAddressFree(device_ptr, comm_size * cls.current_rank_stride)
-                    )
-                except RuntimeError as error:
-                    logger.warning(f"cuMemAddressFree failed during error cleanup: {error}")
-                else:
-                    (
+            try:
+                MnnvlMemory.initialize()
+                dev_id = int(_check_cu_result(cuda.cuCtxGetDevice()))
+                if MnnvlMemory.dev_id is None:
+                    MnnvlMemory.dev_id = dev_id
+                if dev_id != MnnvlMemory.dev_id:
+                    raise RuntimeError(f"Expected device {MnnvlMemory.dev_id}, got {dev_id}")
+                granularity = cls.get_allocation_granularity(dev_id)
+                record.aligned_size = (size + granularity - 1) // granularity * granularity
+                if not cls._address_window_fits(record.aligned_size, comm_size):
+                    # Subclasses can reserve a compact window. Stage it until all mappings succeed.
+                    previous = (
                         cls.current_start_address,
                         cls.current_rank_stride,
                         cls.current_mem_offset,
                         cls.current_address_comm_size,
-                    ) = previous_address_state
-            raise
-        ptr = cls.current_start_address + cls.current_mem_offset
-        stride = cls.current_rank_stride
-        cls.allocated_map[ptr] = _MnnvlAllocationRecord(
-            comm=comm,
-            comm_size=comm_size,
-            comm_rank=comm_rank,
-            comm_membership=comm_membership,
-            comm_signature=cls.comm_layout_signature(mapping),
-            aligned_size=aligned_size,
-            mem_handles=mem_handles,
-            start_address=cls.current_start_address,
-            rank_stride=cls.current_rank_stride,
-            address_offset=cls.current_mem_offset,
-        )
-        cls.address_refcnt[cls.current_start_address] = (
-            cls.address_refcnt.get(cls.current_start_address, 0) + 1
-        )
+                    )
+                    try:
+                        cls.new_mnnvl_memory_address(mapping, record.aligned_size)
+                    finally:
+                        reserved = cls.current_start_address != previous[0]
+                        record.start_address = cls.current_start_address
+                        record.rank_stride = cls.current_rank_stride
+                        record.address_offset = cls.current_mem_offset
+                        (
+                            cls.current_start_address,
+                            cls.current_rank_stride,
+                            cls.current_mem_offset,
+                            cls.current_address_comm_size,
+                        ) = previous
+                record.comm_signature = cls.comm_layout_signature(mapping)
+            except BaseException as error:
+                local_error = error
 
-        cls.current_mem_offset += aligned_size
-        return ptr, stride
+            def exchange_setup():
+                return _allocation_allgather(
+                    comm,
+                    (
+                        mapping.rank,
+                        size,
+                        record.aligned_size,
+                        None
+                        if local_error is None
+                        else f"{type(local_error).__name__}: {local_error}",
+                    ),
+                    operation="allocation setup",
+                    tag=_MNNVL_SETUP_TAG,
+                )
+
+            # A late rank can receive every setup message after another rank has timed out.
+            # Confirm participation before publishing any descriptor.
+            setup = _confirmed(
+                comm,
+                exchange_setup,
+                operation="allocation setup",
+                decision_tag=_MNNVL_SETUP_DECISION_TAG,
+            )
+            if local_error is not None and not isinstance(local_error, Exception):
+                raise local_error
+            if len(setup) != comm_size:
+                raise MnnvlCollectiveError("Incomplete MNNVL communicator membership")
+            for rank, _, _, failure in setup:
+                if failure is not None:
+                    raise RuntimeError(f"MNNVL allocation setup failed on rank {rank}: {failure}")
+            if any(
+                (requested, aligned) != (size, record.aligned_size)
+                for _, requested, aligned, _ in setup
+            ):
+                raise RuntimeError("Inconsistent MNNVL allocation sizes across ranks")
+            record.comm_membership = tuple(int(rank) for rank, *_ in setup)
+            cls._map_all(comm, record)
+        except BaseException as error:
+            cls._rollback(record, reserved, error)
+            raise
+
+        base = record.start_address
+        ptr = base + record.address_offset
+        cls.allocated_map[ptr] = record
+        cls.address_refcnt[base] = cls.address_refcnt.get(base, 0) + 1
+        cls.current_start_address = base
+        cls.current_rank_stride = record.rank_stride
+        cls.current_address_comm_size = comm_size
+        cls.current_mem_offset = record.address_offset + record.aligned_size
+        return ptr, record.rank_stride
+
+    @staticmethod
+    def _free_window(record: _MnnvlAllocationRecord) -> None:
+        ptr = cuda.CUdeviceptr(record.start_address)
+        _check_cu_result(cuda.cuMemAddressFree(ptr, record.comm_size * record.rank_stride))
 
     @classmethod
     def close_mnnvl_memory(cls, ptr: int):
         record = cls.allocated_map[ptr]
-        if record.state not in (
-            _MnnvlAllocationState.MAPPED,
-            _MnnvlAllocationState.UNMAPPED,
-        ):
-            logger.warning(
-                f"Skipping cleanup of MNNVL allocation in terminal state {record.state.value}"
+        if record.state not in (_MnnvlAllocationState.MAPPED, _MnnvlAllocationState.UNMAPPED):
+            raise MnnvlCollectiveError(
+                f"Cannot close MNNVL allocation in {record.state.value} state"
             )
-            return
-        cls.allocated_map.pop(ptr)
-        if record.state is _MnnvlAllocationState.MAPPED:
-            cls._unmap_and_release_handles(record)
-        cls.address_refcnt[record.start_address] -= 1
-
-        if cls.address_refcnt[record.start_address] == 0:
-            cls.address_refcnt.pop(record.start_address)
-            device_ptr = cuda.CUdeviceptr(record.start_address)
-            # cuMemAddressFree wants the exact length that was reserved. Taking it from this
-            # record is sound because _address_window_fits() only lets allocations share a
-            # range when their communicators agree on size.
-            _check_cu_result(
-                cuda.cuMemAddressFree(device_ptr, record.comm_size * record.rank_stride)
-            )
-            if record.start_address == cls.current_start_address:
-                cls.current_start_address = 0
-                cls.current_rank_stride = 0
-                cls.current_mem_offset = 0
-                cls.current_address_comm_size = 0
+        base = record.start_address
+        try:
+            if record.state is _MnnvlAllocationState.MAPPED:
+                cls._unmap_and_release_handles(record)
+            if cls.address_refcnt[base] == 1:
+                cls._free_window(record)
+                del cls.address_refcnt[base]
+                if base == cls.current_start_address:
+                    cls.current_start_address = 0
+                    cls.current_rank_stride = 0
+                    cls.current_mem_offset = 0
+                    cls.current_address_comm_size = 0
+            else:
+                cls.address_refcnt[base] -= 1
+            del cls.allocated_map[ptr]
+        except BaseException:
+            cls._quarantine(record)
+            raise
 
     @classmethod
     def _unmap_and_release_handles(cls, record: _MnnvlAllocationRecord) -> None:
         first_error = None
-        for rank in range(record.comm_size):
-            rank_ptr = record.start_address + rank * record.rank_stride + record.address_offset
-            try:
-                _check_cu_result(cuda.cuMemUnmap(rank_ptr, record.aligned_size))
-            except RuntimeError as error:
-                if first_error is None:
-                    first_error = error
+        for rank, handle in enumerate(record.mem_handles):
+            if handle is None:
                 continue
             try:
-                _check_cu_result(cuda.cuMemRelease(record.mem_handles[rank]))
-            except RuntimeError as error:
-                if first_error is None:
-                    first_error = error
+                if record.mapped_count is None or rank < record.mapped_count:
+                    rank_ptr = (
+                        record.start_address + rank * record.rank_stride + record.address_offset
+                    )
+                    _check_cu_result(cuda.cuMemUnmap(rank_ptr, record.aligned_size))
+                _check_cu_result(cuda.cuMemRelease(handle))
+            except BaseException as error:
+                first_error = first_error or error
             else:
                 record.mem_handles[rank] = None
         if first_error is not None:
@@ -880,8 +1178,8 @@ class MnnvlMemory:
             torch.cuda.synchronize()
             cls._unmap_and_release_handles(record)
             record.mem_handles = [None] * record.comm_size
-        except Exception:
-            record.state = _MnnvlAllocationState.BROKEN
+        except BaseException:
+            cls._quarantine(record)
             raise
         record.state = _MnnvlAllocationState.UNMAPPED
 
@@ -903,6 +1201,8 @@ class MnnvlMemory:
             return False
         if record.state is not _MnnvlAllocationState.UNMAPPED:
             raise RuntimeError(f"Cannot restore MNNVL allocation in {record.state.value} state")
+        cls._check_allocator()
+        _check_comm(comm)
         comm_size = comm.Get_size()
         comm_rank = comm.Get_rank()
         if comm_size != record.comm_size or comm_rank != record.comm_rank:
@@ -921,7 +1221,7 @@ class MnnvlMemory:
                     operation="communicator membership",
                 )
             )
-        except Exception:
+        except BaseException:
             self.checkpoint_fail_closed()
             raise
         if comm_membership != record.comm_membership:
@@ -931,41 +1231,14 @@ class MnnvlMemory:
                 f"{comm_membership} != {record.comm_membership}"
             )
         record.state = _MnnvlAllocationState.RESTORING
-        local_error = None
         try:
-            torch.cuda.synchronize()
-            record.mem_handles = cls._create_and_map_handles(
-                comm,
-                record.aligned_size,
-                record.start_address,
-                record.rank_stride,
-                record.address_offset,
-            )
-        except TimeoutError:
-            record.state = _MnnvlAllocationState.BROKEN
+            cls._map_all(comm, record)
+        except BaseException:
+            if _comm_retired(comm) or record.state is _MnnvlAllocationState.BROKEN:
+                cls._quarantine(record)
+            else:
+                self._checkpoint_restore_failed()
             raise
-        except Exception as error:
-            local_error = f"{type(error).__name__}: {error}"
-
-        try:
-            restore_errors = _checkpoint_allgather(
-                comm,
-                local_error,
-                operation="mapping readiness",
-            )
-        except Exception:
-            self._checkpoint_restore_failed()
-            raise
-        failed_ranks = [
-            f"rank {rank}: {error}"
-            for rank, error in enumerate(restore_errors)
-            if error is not None
-        ]
-        if failed_ranks:
-            self._checkpoint_restore_failed()
-            raise RuntimeError(
-                "MNNVL checkpoint restore failed on one or more ranks:\n" + "\n".join(failed_ranks)
-            )
         record.pending_comm = comm
         return True
 
@@ -976,6 +1249,8 @@ class MnnvlMemory:
             raise RuntimeError(f"Cannot complete MNNVL restore in {record.state.value} state")
         if record.pending_comm is None:
             raise RuntimeError("Cannot complete MNNVL restore without a replacement communicator")
+        type(self)._check_allocator()
+        _check_comm(record.pending_comm)
         record.comm = record.pending_comm
         # Publish the replacement communicator together with the layout it serves.
         # checkpoint_restore() validates the incoming communicator against this record
@@ -995,25 +1270,11 @@ class MnnvlMemory:
         """Make a failed frontend restore terminal and fail closed."""
         record = type(self).allocated_map[self.ptr]
         if record.state is _MnnvlAllocationState.RESTORING:
-            for rank, handle in enumerate(record.mem_handles):
-                if handle is None:
-                    continue
-                rank_ptr = record.start_address + rank * record.rank_stride + record.address_offset
-                try:
-                    _check_cu_result(cuda.cuMemUnmap(rank_ptr, record.aligned_size))
-                except RuntimeError as error:
-                    logger.warning(
-                        f"Failed to unmap unpublished MNNVL restore for rank {rank}: {error}"
-                    )
-                try:
-                    _check_cu_result(cuda.cuMemRelease(handle))
-                except RuntimeError as error:
-                    logger.warning(
-                        "Failed to release unpublished MNNVL restore handle "
-                        f"for rank {rank}: {error}"
-                    )
-                else:
-                    record.mem_handles[rank] = None
+            try:
+                type(self)._unmap_and_release_handles(record)
+            except BaseException as error:
+                type(self)._quarantine(record)
+                logger.warning(f"Failed to release unpublished MNNVL restore: {error}")
             record.state = _MnnvlAllocationState.BROKEN
             record.pending_comm = None
 

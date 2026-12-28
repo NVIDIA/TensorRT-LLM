@@ -182,10 +182,10 @@ def allocate_low_presicion_allreduce_workspace(mapping: Mapping) -> None:
                 CustomAllReduceHelper.max_workspace_size_lowprecision(
                     mapping.tp_size),
             )
-            _lowprecision_allreduce_workspaces[mapping] = (ipc_buffers,
-                                                           workspace)
             CustomAllReduceHelper.initialize_lowprecision_buffers(
                 workspace, mapping.tp_size)
+            _lowprecision_allreduce_workspaces[mapping] = (ipc_buffers,
+                                                           workspace)
 
 
 def _initialize_allreduce_mnnvl_protocol(workspace: _MnnvlWorkspace,
@@ -230,8 +230,10 @@ def _get_mnnvl_workspace_comm(mapping: Mapping):
     device mesh plays the same role.
     """
     if mpi_disabled():
+        from .mnnvl_memory import _check_comm
         pg = mapping.tp_group_pg
         assert pg is not None, "TP ProcessGroup not initialised"
+        _check_comm(pg)
         return pg
     return mpi_comm().Split(
         int(mapping.pp_rank * mapping.cp_size + mapping.cp_rank),
@@ -1554,7 +1556,7 @@ class AllReduce(nn.Module):
                     and self.mnnvl_allreduce is None
                     and dtype in (None, torch.bfloat16)
                     and hidden_size is not None and max_num_tokens is not None):
-                from .tp2_allreduce import Tp2AllReduceNorm
+                from .tp2_allreduce import Tp2AllReduceNorm, Tp2Unavailable
                 if Tp2AllReduceNorm.is_supported(self.mapping, hidden_size,
                                                  max_num_tokens):
                     key = (self.mapping, hidden_size, max_num_tokens)
@@ -1563,7 +1565,7 @@ class AllReduce(nn.Module):
                         try:
                             kernel = Tp2AllReduceNorm(self.mapping, hidden_size,
                                                       max_num_tokens)
-                        except RuntimeError as error:  # raised on every rank
+                        except Tp2Unavailable as error:
                             logger.warning(
                                 f"[TP2 all-reduce] unavailable: {error}")
                         AllReduce.tp2_fused_norm_kernels[key] = kernel

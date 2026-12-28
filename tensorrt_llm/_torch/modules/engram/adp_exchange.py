@@ -551,13 +551,11 @@ class EngramAdpExchange:
         """The exchange of the group of tensor-parallel ranks ``[group_start, group_start +
         group_size)`` that holds ``mapping``'s rank, or None where the tensor-parallel group has no
         peer memory (every rank alike). Collective over the tensor-parallel group."""
-        from ...distributed.communicator import Distributed
-        from ...distributed.peer_buffers import PeerBuffers
+        from ...distributed.peer_buffers import PeerBuffers, peer_comm, peer_values
 
         if use_sm103 is None:
             local_native = _supports_sm103_fast_exchange(group_size, dim, block_size)
-            dist = Distributed.get(mapping)
-            flags = dist.tp_allgather(bool(local_native))
+            flags = [row[0] for row in peer_values(peer_comm(mapping), (bool(local_native),))]
             if any(flags) and not all(flags):
                 logger.warning(
                     "DeepSeek-V4.1 Engram ADP exchange off: inconsistent SM103 native capability "
@@ -574,19 +572,23 @@ class EngramAdpExchange:
         buffers = PeerBuffers.create(mapping, nbytes)
         if buffers is None:
             return None
-        exchange = cls(
-            mapping.tp_rank - group_start,
-            group_size,
-            buffers.peer_ptrs[group_start : group_start + group_size],
-            capacity,
-            heads,
-            dim,
-            num_layers,
-            keepalive=buffers,
-            local_ptr=buffers.local_ptr,
-            block_size=block_size,
-            use_sm103=agreed_sm103,
+        exchange = buffers.finish(
+            lambda: cls(
+                mapping.tp_rank - group_start,
+                group_size,
+                buffers.peer_ptrs[group_start : group_start + group_size],
+                capacity,
+                heads,
+                dim,
+                num_layers,
+                keepalive=buffers,
+                local_ptr=buffers.local_ptr,
+                block_size=block_size,
+                use_sm103=agreed_sm103,
+            )
         )
+        if exchange is None:
+            return None
         logger.info(
             f"DeepSeek-V4.1 Engram ADP exchange: groups of {group_size} of {mapping.tp_size} "
             f"ranks, {capacity} rows per rank, {num_layers} layers, {nbytes / 2**20:.1f} MiB "

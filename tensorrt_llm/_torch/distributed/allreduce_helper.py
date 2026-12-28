@@ -27,6 +27,17 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
 
+def _group_can_access_peer(mapping: Mapping) -> bool:
+    from .peer_buffers import peer_comm, peer_values
+
+    try:
+        supported = can_access_peer(mapping)
+    except Exception as error:
+        logger.warning(f"All-reduce peer access probe failed: {error}")
+        supported = False
+    return all(ok for (ok,) in peer_values(peer_comm(mapping), (supported,)))
+
+
 def force_all_reduce_deterministic():
     return (
         os.getenv("FORCE_DETERMINISTIC", "0") == "1"
@@ -96,7 +107,7 @@ class CustomAllReduceHelper:
         mapping: Mapping, size: int
     ) -> Tuple[List[IpcMemory], "torch.tensor"]:
         # Force pull mode and disable lamport when force deterministic is enabled, for reducing device memory usage.
-        is_p2p_supported = can_access_peer(mapping)
+        is_p2p_supported = _group_can_access_peer(mapping)
         ipc_buffers_size = size
         label = "low-precision allreduce workspace"
         ipc_buffers_ping = IpcMemory(mapping, ipc_buffers_size, is_p2p_supported, label)
@@ -121,7 +132,7 @@ class CustomAllReduceHelper:
     def allocate_allreduce_fusion_workspace(
         mapping: Mapping, size: int
     ) -> Tuple[List[IpcMemory], "torch.tensor"]:
-        is_p2p_supported = can_access_peer(mapping)
+        is_p2p_supported = _group_can_access_peer(mapping)
         label = "custom allreduce workspace"
         ipc_buffers_size = size * mapping.tp_size
         ipc_buffers = IpcMemory(mapping, ipc_buffers_size, is_p2p_supported, label)

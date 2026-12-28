@@ -42,7 +42,7 @@ from tensorrt_llm._torch.modules.engram import functional as _engram_functional
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
-from .peer_buffers import PeerBuffers
+from .peer_buffers import PeerBuffers, peer_comm, peer_values
 
 _EP2_P2P_ENV = "TRTLLM_ENGRAM_EP2_P2P"
 _DEFAULT_DIRECT_MIN_TOKENS = 2048
@@ -163,14 +163,11 @@ def probe_ep2_p2p_capability(mapping: Optional[Mapping]) -> bool:
     else:
         hw_ok = False
 
-    from .communicator import Distributed
-
-    dist = Distributed.get(mapping)
-    rank_states = dist.tp_allgather((enabled, sm103_ok, hw_ok, config_err))
-
-    bad_configs = [state[3] for state in rank_states if state[3] is not None]
-    if bad_configs:
-        raise ValueError(bad_configs[0])
+    rank_states = peer_values(
+        peer_comm(mapping), (enabled, sm103_ok, hw_ok, config_err is not None)
+    )
+    if any(state[3] for state in rank_states):
+        raise ValueError(config_err or f"Invalid {_EP2_P2P_ENV} on a peer rank")
 
     enabled_flags = {state[0] for state in rank_states}
     if len(enabled_flags) != 1:
@@ -300,24 +297,10 @@ def get_ep2_ctx_channel(
     if buffers is None:
         store[key] = None
         return None
-    channel: Optional[Ep2CtxP2pChannel] = None
-    local_ok = False
-    try:
-        channel = Ep2CtxP2pChannel(buffers, int(mapping.tp_rank), slot_aligned, name)
-        local_ok = True
-    except Exception as exc:
-        logger.warning(
-            f"EP=2 P2P channel '{name}' local initialization failed on rank {mapping.tp_rank}: "
-            f"{exc}; falling back to NCCL across both ranks."
-        )
-    from .communicator import Distributed
-
-    dist = Distributed.get(mapping)
-    rank_ok = dist.tp_allgather(local_ok)
-    if not all(rank_ok) or channel is None:
-        # Both ranks agree to abort channel publication and fall back to NCCL cleanly.
-        channel = None
-        buffers = None
+    channel = buffers.finish(
+        lambda: Ep2CtxP2pChannel(buffers, int(mapping.tp_rank), slot_aligned, name)
+    )
+    if channel is None:
         store[key] = None
         return None
     store[key] = channel

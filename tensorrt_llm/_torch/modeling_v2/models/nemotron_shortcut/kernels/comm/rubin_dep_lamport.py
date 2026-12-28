@@ -976,80 +976,75 @@ def _build_sc_ring(
     mapping, max_rows: int, buf_bytes: int, sentinel: int, device: torch.device
 ) -> RubinDepScRing | None:
     from tensorrt_llm._ipc_utils import can_access_peer, cuda
-    from tensorrt_llm._torch.distributed.communicator import Distributed
-    from tensorrt_llm._torch.distributed.peer_buffers import PeerBuffers, PeerTransport
+    from tensorrt_llm._torch.distributed.peer_buffers import (
+        PeerBuffers,
+        PeerTransport,
+        peer_comm,
+        peer_values,
+    )
 
     rank, world = mapping.tp_rank, mapping.tp_size
-    dist = Distributed.get(mapping)
+    dist = peer_comm(mapping)
     p2p_ok = False
     try:
         p2p_ok = bool(can_access_peer(mapping))
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"Rubin DEP self-clean P2P check failed on rank {rank}: {exc}")
-    if not all(dist.tp_allgather(p2p_ok)):
+    if not all(ok for (ok,) in peer_values(dist, (p2p_ok,))):
         return None
     total_bytes = NUM_SLOTS * buf_bytes
     buffers = PeerBuffers.create(mapping, total_bytes, transport=PeerTransport.IPC)
     if buffers is None:
         return None
-    fill_ok = False
-    ring_state: torch.Tensor | None = None
-    try:
+
+    def build():
         (err,) = cuda.cuMemsetD32(buffers.local_ptr, sentinel, total_bytes // 4)
         if err != cuda.CUresult.CUDA_SUCCESS:
             raise RuntimeError(f"cuMemsetD32 of Rubin DEP self-clean ring failed: {err!r}")
         ring_state = torch.zeros(2, dtype=torch.int32, device=device)
-        torch.cuda.synchronize()
-        fill_ok = True
-    except Exception as exc:  # noqa: BLE001
-        logger.warning(f"Rubin DEP self-clean ring init failed on rank {rank}: {exc}")
-    if not all(dist.tp_allgather(fill_ok)) or ring_state is None:
-        return None
-    dist.tp_barrier()
-    ptrs = [int(p) for p in buffers.peer_ptrs] + [0] * (4 - world)
-    return RubinDepScRing(
-        rank=rank,
-        world=world,
-        max_rows=max_rows,
-        buf_bytes=buf_bytes,
-        buffers=buffers,
-        local_ptr=int(buffers.local_ptr),
-        peer_ptrs=(ptrs[0], ptrs[1], ptrs[2], ptrs[3]),
-        ring_state=ring_state,
-        ring_state_ptr=int(ring_state.data_ptr()),
-        sentinel=sentinel,
-    )
+        ptrs = [int(p) for p in buffers.peer_ptrs] + [0] * (4 - world)
+        return RubinDepScRing(
+            rank=rank,
+            world=world,
+            max_rows=max_rows,
+            buf_bytes=buf_bytes,
+            buffers=buffers,
+            local_ptr=int(buffers.local_ptr),
+            peer_ptrs=(ptrs[0], ptrs[1], ptrs[2], ptrs[3]),
+            ring_state=ring_state,
+            ring_state_ptr=int(ring_state.data_ptr()),
+            sentinel=sentinel,
+        )
+
+    return buffers.finish(build)
 
 
 def build_rubin_dep_sc_rings(
     mapping, latent: int, topk: int, max_rows: int, device: torch.device
 ) -> RubinDepScRings | None:
     """Build 4-slot self-clean IPC rings for Rubin SM107 DEP2/DEP4 RS+RMSNorm (and optional AG)."""
+    from tensorrt_llm._torch.distributed.peer_buffers import peer_comm, peer_values
+
     from ..rubin_tcgen05 import is_sm107
 
-    if not USE_RUBIN_DEP_SC_RS or not is_sm107(device):
+    enabled = USE_RUBIN_DEP_SC_RS and is_sm107(device)
+    if not all(ok for (ok,) in peer_values(peer_comm(mapping), (enabled,))):
         return None
     rank, world = mapping.tp_rank, mapping.tp_size
     if world not in (2, 4) or latent % 64 != 0 or max_rows <= 0 or topk <= 0 or topk > 32:
         return None
-    try:
-        rs_buf_bytes = world * max_rows * latent * 4
-        rs = _build_sc_ring(mapping, max_rows, rs_buf_bytes, NEG0_F32, device)
-        rs_mib = rs_buf_bytes * NUM_SLOTS / 1048576
-        ag = None
-        ag_mib = 0.0
-        if rs is None:
-            return None
-        logger.info(
-            f"Rubin SM107 1-hop self-clean DEP{world} rings active "
-            f"(rank {rank}, max_rows={max_rows}, rs={rs_mib:.1f} MiB, ag={ag_mib:.1f} MiB)"
-        )
-        return RubinDepScRings(rs=rs, ag=ag)
-    except Exception as error:  # noqa: BLE001
-        logger.warning(
-            f"Rubin SM107 self-clean DEP rings disabled ({type(error).__name__}: {error})"
-        )
+    rs_buf_bytes = world * max_rows * latent * 4
+    rs = _build_sc_ring(mapping, max_rows, rs_buf_bytes, NEG0_F32, device)
+    rs_mib = rs_buf_bytes * NUM_SLOTS / 1048576
+    ag = None
+    ag_mib = 0.0
+    if rs is None:
         return None
+    logger.info(
+        f"Rubin SM107 1-hop self-clean DEP{world} rings active "
+        f"(rank {rank}, max_rows={max_rows}, rs={rs_mib:.1f} MiB, ag={ag_mib:.1f} MiB)"
+    )
+    return RubinDepScRings(rs=rs, ag=ag)
 
 
 # ---------------------------------------------------------------------------
@@ -1874,14 +1869,15 @@ def build_rubin_dep_ragged_sc_rs_bf16(
     world = mapping.tp_size
     if world not in (2, 4) or latent % 64 != 0 or max_rank_rows <= 0 or not is_sm107(device):
         return None
-    try:
-        cap = min(max_rank_rows, 16384)
-        buf_bytes = world * cap * latent * 2
-        if NUM_SLOTS * buf_bytes > (1 << 62):
-            return None
-        ring = _build_sc_ring(mapping, cap, buf_bytes, AG_SENTINEL, device)
-        if ring is None:
-            return None
+    cap = min(max_rank_rows, 16384)
+    buf_bytes = world * cap * latent * 2
+    if NUM_SLOTS * buf_bytes > (1 << 62):
+        return None
+    ring = _build_sc_ring(mapping, cap, buf_bytes, AG_SENTINEL, device)
+    if ring is None:
+        return None
+
+    def compile_ring():
         v2_ok = (
             (_SM107_RAGGED_RS_V2 if use_v2 is None else bool(use_v2))
             and world == 4
@@ -1902,11 +1898,8 @@ def build_rubin_dep_ragged_sc_rs_bf16(
                     _compile_dep_ragged_sc_rs_bf16_v2(latent, 848, qk, 0, True, False, 2)
         ring._use_v2 = v2_ok  # type: ignore[attr-defined]
         return ring
-    except Exception as error:  # noqa: BLE001
-        logger.warning(
-            f"Rubin SM107 ragged self-clean BF16 DEP RS disabled ({type(error).__name__}: {error})"
-        )
-        return None
+
+    return ring.buffers.finish(compile_ring, after_compile=True)
 
 
 def rubin_dep_reducescatter_ragged_bf16_rmsnorm(
@@ -2592,13 +2585,7 @@ def build_rubin_dep_ragged_sc_ag(
     buf_bytes = world * cap * row_ipc_bytes
     if NUM_SLOTS * buf_bytes > (1 << 62):
         return None
-    try:
-        return _build_sc_ring(mapping, cap, buf_bytes, AG_FP4_SENTINEL, device)
-    except Exception as error:  # noqa: BLE001
-        logger.warning(
-            f"Rubin SM107 ragged self-clean DEP AG disabled ({type(error).__name__}: {error})"
-        )
-        return None
+    return _build_sc_ring(mapping, cap, buf_bytes, AG_FP4_SENTINEL, device)
 
 
 def rubin_dep_allgather_ragged_nvfp4(

@@ -972,14 +972,9 @@ class AdaptiveMoeLoadBalancer(BaseMoeLoadBalancer):
             if len({layers for _, layers, _ in votes}) == 1:
                 self._serve_home_slots(model, backends, transport)
             return
-        try:
-            copy_stream = migrate_model_weights(backends, transport, device)
-            geometry = ExpertGeometry(self.layers[0].expert_count, self.num_slots, self.ep_size)
-            copy_ms = time_layer_copy(transport, first, geometry, copy_stream)
-        except BaseException:
-            if hasattr(transport, "rollback_reservation"):
-                transport.rollback_reservation()
-            raise
+        copy_stream = migrate_model_weights(backends, transport, device)
+        geometry = ExpertGeometry(self.layers[0].expert_count, self.num_slots, self.ep_size)
+        copy_ms = time_layer_copy(transport, first, geometry, copy_stream)
         self.transport, self.copy_stream = transport, copy_stream
         logger.info(
             f"adaptive EPLB balances {len(self.layers)} MoE layers; one layer's install copy "

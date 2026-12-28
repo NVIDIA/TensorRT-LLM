@@ -146,15 +146,12 @@ def test_build_selection_lamport_uses_peer_buffers_and_coordinates_failure(monke
     class FakeDist:
         def __init__(self, responses: list[list[object]]):
             self._responses = list(responses)
-            self.barriers = 0
+            self.tp_comm = self
             self.gathered: list[object] = []
 
-        def tp_allgather(self, payload):
+        def allgather(self, payload):
             self.gathered.append(payload)
             return self._responses.pop(0)
-
-        def tp_barrier(self):
-            self.barriers += 1
 
     monkeypatch.setattr(_ipc_utils, "can_access_peer", lambda m: True)
 
@@ -181,8 +178,11 @@ def test_build_selection_lamport_uses_peer_buffers_and_coordinates_failure(monke
     assert create_calls == [(SLOTS * 64 * 4, peer_buffers.PeerTransport.IPC)]
 
     # Case 3: Single-rank cuMemsetD32 failure coordinates fallback across all ranks.
-    fake_buf = SimpleNamespace(local_ptr=0x1000, peer_ptrs=[0x1000, 0x2000])
-    dist_memset_fail = FakeDist([[(True, 64), (True, 64)], [True, False]])
+    dist_memset_fail = FakeDist([[(True, 64), (True, 64)], [(False, True), (True, True)]])
+    fake_buf = peer_buffers.PeerBuffers(
+        0x1000, [0x1000, 0x2000], 64, peer_buffers.PeerTransport.IPC, None, dist_memset_fail
+    )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
     monkeypatch.setattr(communicator.Distributed, "get", staticmethod(lambda m: dist_memset_fail))
     monkeypatch.setattr(
         peer_buffers.PeerBuffers,
@@ -195,7 +195,7 @@ def test_build_selection_lamport_uses_peer_buffers_and_coordinates_failure(monke
         lambda ptr, val, count: (_ipc_utils.cuda.CUresult.CUDA_ERROR_OUT_OF_MEMORY,),
     )
     assert build_selection_lamport(mapping, 64) is None
-    assert dist_memset_fail.barriers == 0
+    assert dist_memset_fail.gathered[-1] == [False, True]
 
     # Case 4: Single-rank can_access_peer RuntimeError still participates in readiness allgather.
     dist_probe_err = FakeDist([[(False, 64), (True, 64)]])
@@ -207,7 +207,6 @@ def test_build_selection_lamport_uses_peer_buffers_and_coordinates_failure(monke
     monkeypatch.setattr(_ipc_utils, "can_access_peer", _raise_probe)
     assert build_selection_lamport(mapping, 64) is None
     assert dist_probe_err.gathered == [(False, 64)]
-    assert dist_probe_err.barriers == 0
 
 
 def _rank_run_lamport(spec: dict) -> str:

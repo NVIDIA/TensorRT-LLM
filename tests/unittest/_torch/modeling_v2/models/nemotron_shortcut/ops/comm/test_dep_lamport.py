@@ -13,6 +13,7 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock, call
 
 import pytest
 import torch
@@ -309,6 +310,25 @@ def test_opwrapper_metadata_and_references() -> None:
     arg = dep_lmhead_argmax_exchange.reference(shards, rank=0)
     assert torch.equal(arg, a2a.argmax(dim=-1).to(torch.int32))
     assert int(arg[0].item()) == 7
+
+
+@pytest.mark.cpu_only
+def test_ring_ownership_on_failure() -> None:
+    calls = Mock()
+    state = torch.empty(0, device="cpu")
+    a = k_lam._Ring(0, 2, 1, calls.a, state, state)
+    b = k_lam._Ring(0, 2, 1, calls.b, state, state)
+    with pytest.raises(RuntimeError, match="warmup"), k_lam._own_rings() as own:
+        own(a)
+        own(b)
+        raise RuntimeError("warmup")
+    assert calls.mock_calls == [call.a.retain(), call.b.retain()]
+
+    calls.reset_mock()
+    calls.a.release.side_effect = RuntimeError("close")
+    with pytest.raises(RuntimeError, match="close"):
+        k_lam._close_rings((a, b), mapping=Mock())
+    assert calls.mock_calls == [call.a.release(), call.a.retain(), call.b.retain()]
 
 
 @pytest.mark.cpu_only

@@ -40,7 +40,7 @@ nodes of one NVLink domain. Without either, ``create`` returns None and callers 
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import torch
 import triton
@@ -50,6 +50,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
 from ..modules.fla.op import gdc_wait_with_memory_clobber
+from .peer_buffers import PeerBuffers, PeerTransport
 
 # Fewest rows (keys) per rank and launch a TPKeyExchange is built for.
 _MIN_MAX_ROWS = 512
@@ -514,110 +515,31 @@ def unpack_argmax_tokens(keys: torch.Tensor) -> torch.Tensor:
     return (0xFFFFFFFF - (keys & 0xFFFFFFFF)).to(torch.int32)
 
 
-class _PeerBuffers:
-    """``nbytes`` per rank of a TP group, writable by every rank; filled with byte ``fill`` (default 0) before
-    ``create`` returns.
+class _PeerBuffers(PeerBuffers):
+    """MPI-only peer buffers with the low-latency exchange eligibility rules."""
 
-    IPC memory inside a node; across the nodes of an NVLink domain unicast MNNVL memory (``TpMnnvlMemory``, no
-    multicast object: NVLS multicast groups are a rack-wide NVSwitch resource and these exchanges only use the
-    peer mappings). Setup is collective; a failure returns None on every rank (the caller keeps its NCCL path)."""
+    @staticmethod
+    def _probe_transport(mapping: Mapping) -> Optional[PeerTransport]:
+        from tensorrt_llm._ipc_utils import can_access_peer
 
-    def __init__(
-        self,
-        local_ptr: int,
-        peer_ptrs: Sequence[int],
-        nbytes: int,
-        transport: str,
-        keepalive: object,
-    ):
-        self.local_ptr = local_ptr
-        self.peer_ptrs = list(peer_ptrs)
-        self.nbytes = nbytes
-        self.transport = transport
-        self._keepalive = keepalive
+        from .mnnvl_memory import MnnvlMemory
 
-    def close(self) -> None:
-        """Release the memory now (every rank must be done with the buffers)."""
-        keep, self._keepalive = self._keepalive, None
-        del keep
+        if mapping.is_multi_node():
+            return PeerTransport.MNNVL if MnnvlMemory.supports_mnnvl() else None
+        return PeerTransport.IPC if can_access_peer(mapping) else None
 
     @classmethod
     def create(cls, mapping: Mapping, nbytes: int, fill: int = 0) -> Optional["_PeerBuffers"]:
-        """Collective over the TP group (every rank must call it in step); None without peer memory."""
-        from tensorrt_llm._ipc_utils import IpcMemory, can_access_peer
         from tensorrt_llm._utils import mpi_disabled
-
-        from .mnnvl_memory import MnnvlMemory, TpMnnvlMemory
 
         if mpi_disabled():
             return None
-        use_ipc = not mapping.is_multi_node() and can_access_peer(mapping)
-        if not use_ipc and not (mapping.is_multi_node() and MnnvlMemory.supports_mnnvl()):
-            return None
-        # The TP group's communicator (ordered by TP rank) for the agreement steps.
-        comm = TpMnnvlMemory.get_comm(mapping)
-        if use_ipc:
-            ipc = None
-            try:
-                # cudaMalloc + memset 0 + handle all-gather
-                ipc = IpcMemory(mapping, nbytes, True, "TP peer exchange buffers")
-                ok = ipc.open_ipc
-            except RuntimeError as e:
-                logger.warning(f"[ll_exchange] IPC peer buffers failed: {e}")
-                ok = False
-            if not all(comm.allgather(ok)):
-                del ipc
-                return None
-            error = None
-            try:
-                if fill:
-                    from cuda.bindings import runtime as cudart
+        return super().create(mapping, nbytes, fill=fill)
 
-                    (err,) = cudart.cudaMemset(ipc.local_ptr, fill, nbytes)
-                    if err != cudart.cudaError_t.cudaSuccess:
-                        raise RuntimeError(f"cudaMemset: {err}")
-                torch.cuda.synchronize()
-            except RuntimeError as e:
-                error = e
-            # Agreed before the barrier: every rank's buffer is filled before any rank writes into it.
-            if not cls._all_filled(comm, "IPC", error):
-                del ipc
-                return None
-            return cls(ipc.local_ptr, ipc.peer_ptrs, nbytes, "IPC", ipc)
-        try:
-            mem = TpMnnvlMemory(mapping, nbytes)
-        except RuntimeError as e:  # raised on every rank: the allocation agrees on failures
-            logger.warning(f"[ll_exchange] MNNVL peer buffers failed: {e}")
-            return None
-        peers = [mem.ptr + r * mem.rank_stride for r in range(mapping.tp_size)]
-        error = None
-        try:
-            mem.as_torch_strided_tensor(torch.uint8)[mapping.tp_rank].fill_(fill)
-            torch.cuda.synchronize()
-        except RuntimeError as e:
-            error = e
-        if not cls._all_filled(comm, "MNNVL", error):
-            del mem
-            return None
-        return cls(peers[mapping.tp_rank], peers, nbytes, "MNNVL", mem)
-
-    @staticmethod
-    def failures(comm: Any, error: Optional[BaseException]) -> List[str]:
-        """Collective over ``comm`` (``TpMnnvlMemory.get_comm``): "rank r: <cause>" for every rank that passed an
-        error, the same list on every rank (empty when all succeeded)."""
-        errors = comm.allgather(None if error is None else str(error))
-        return [f"rank {r}: {e}" for r, e in enumerate(errors) if e is not None]
-
-    @staticmethod
-    def _all_filled(comm: Any, transport: str, error: Optional[BaseException]) -> bool:
-        """Every rank's fill outcome, agreed over the TP group (the barrier the writes wait for); on any failure
-        every rank logs each failed rank's cause and declines the buffers."""
-        failed = _PeerBuffers.failures(comm, error)
-        if failed:
-            logger.warning(
-                f"[ll_exchange] {transport} peer buffer fill failed ({'; '.join(failed)})"
-            )
-        return not failed
+    def close(self) -> None:
+        """Release the memory after every rank finishes its last launch."""
+        if self._keepalive is not None:
+            self.release()
 
 
 class TPKeyExchange:
@@ -648,7 +570,7 @@ class TPKeyExchange:
         self.num_channels = num_channels
         self.MAX_ROWS = max_rows
         self._words = 2 * max_rows  # 32-bit words per rank: (lo, hi) per key
-        self.transport = buffers.transport
+        self.transport = buffers.transport.name
         self._buffers = buffers
         device = torch.device("cuda", torch.cuda.current_device())
         self.channel_bytes = 2 * nranks * self._words * 8
@@ -675,7 +597,6 @@ class TPKeyExchange:
     def close(self) -> None:
         """Release the peer memory (collective use only: every rank calls it after its last launch)."""
         if self._buffers is not None:
-            torch.cuda.synchronize()
             self._buffers.close()
             self._buffers = None
 
@@ -704,14 +625,16 @@ class TPKeyExchange:
         )
         if buffers is None:
             return None
-        return cls(
-            mapping.tp_rank,
-            mapping.tp_size,
-            buffers,
-            num_channels,
-            max_rows,
-            fast_gumbel,
-            argmax_row_split,
+        return buffers.finish(
+            lambda: cls(
+                mapping.tp_rank,
+                mapping.tp_size,
+                buffers,
+                num_channels,
+                max_rows,
+                fast_gumbel,
+                argmax_row_split,
+            )
         )
 
     def channel_protocol_args(self, channel: int) -> Tuple[torch.Tensor, List[int], int]:
@@ -1460,7 +1383,7 @@ class TPGroupExchange:
         self.max_words = max_words
         self.max_merge_rows = max_merge_rows
         self.num_channels = num_channels
-        self.transport = buffers.transport
+        self.transport = buffers.transport.name
         self._buffers = buffers
         device = torch.device("cuda", torch.cuda.current_device())
         self.channel_bytes = self.buffer_bytes(group_size, max_words, 1)
@@ -1536,20 +1459,21 @@ class TPGroupExchange:
         )
         if buffers is None:
             return None
-        return cls(
-            mapping,
-            buffers,
-            group_size,
-            max_words,
-            max_merge_rows,
-            num_channels,
-            gather_head_dim,
+        return buffers.finish(
+            lambda: cls(
+                mapping,
+                buffers,
+                group_size,
+                max_words,
+                max_merge_rows,
+                num_channels,
+                gather_head_dim,
+            )
         )
 
     def close(self) -> None:
         """Release the peer memory (every rank calls it after its last launch)."""
         if self._buffers is not None:
-            torch.cuda.synchronize()
             self._buffers.close()
             self._buffers = None
 
@@ -1902,13 +1826,9 @@ def get_tp_group_exchange(
     if key not in _GROUP_EXCHANGES:
         if torch.cuda.is_current_stream_capturing():
             return None
-        try:
-            ex = TPGroupExchange.create(
-                mapping, group_size, max_bytes, max_merge_rows, num_channels, gather_head_dim
-            )
-        except (RuntimeError, ValueError) as e:  # callers keep their path without the exchange
-            logger.warning(f"[TPGroupExchange] setup failed: {e}")
-            ex = None
+        ex = TPGroupExchange.create(
+            mapping, group_size, max_bytes, max_merge_rows, num_channels, gather_head_dim
+        )
         _GROUP_EXCHANGES[key] = ex
         logger.info(
             f"[TPGroupExchange] tp_size={mapping.tp_size} group_size={group_size} rank={mapping.tp_rank}: "
@@ -1918,33 +1838,6 @@ def get_tp_group_exchange(
 
 
 _EXCHANGES: Dict[tuple, Optional[TPKeyExchange]] = {}
-
-
-def _agree_on_key_exchange(mapping, ex: Optional[TPKeyExchange]) -> Optional[TPKeyExchange]:
-    """``ex`` where every rank of the TP group built its exchange, else None on every rank (collective).
-
-    A caller picks the exchange or the NCCL path per rank from whether it has one, so the ranks must agree:
-    the peer allocation is agreed inside ``_PeerBuffers.create``, but the rest of the setup can still fail
-    on one rank only. Setups that return None on every rank before any collective step (an unsupported
-    group, MPI disabled) skip the agreement."""
-    from tensorrt_llm._utils import mpi_disabled
-
-    if (
-        mapping.tp_size not in (2, 4, 8, 16)
-        or mapping.enable_attention_dp
-        or mapping.has_pp()
-        or mapping.cp_size > 1
-        or mpi_disabled()
-    ):
-        return ex
-    from .mnnvl_memory import TpMnnvlMemory
-
-    if all(TpMnnvlMemory.get_comm(mapping).allgather(ex is not None)):
-        return ex
-    if ex is not None:
-        logger.warning("[TPKeyExchange] setup failed on another rank of the TP group, keeping NCCL")
-        ex.close()
-    return None
 
 
 def create_tp_key_exchange(
@@ -1961,14 +1854,9 @@ def create_tp_key_exchange(
         argmax_row_split,
     )
     if key not in _EXCHANGES:
-        try:
-            ex = TPKeyExchange.create(
-                mapping, max_rows, fast_gumbel=fast_gumbel, argmax_row_split=argmax_row_split
-            )
-        except (RuntimeError, ValueError) as e:  # callers keep the NCCL all-gather
-            logger.warning(f"[TPKeyExchange] setup failed, keeping NCCL all-gather: {e}")
-            ex = None
-        ex = _agree_on_key_exchange(mapping, ex)
+        ex = TPKeyExchange.create(
+            mapping, max_rows, fast_gumbel=fast_gumbel, argmax_row_split=argmax_row_split
+        )
         _EXCHANGES[key] = ex
         logger.info(
             f"[TPKeyExchange] tp_size={mapping.tp_size} rank={mapping.tp_rank}: "
