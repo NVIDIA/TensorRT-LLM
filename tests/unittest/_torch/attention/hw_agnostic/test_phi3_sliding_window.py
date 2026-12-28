@@ -5,11 +5,13 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch, sentinel
 
 import pytest
+import torch
 
 from tensorrt_llm._torch.models.modeling_phi3 import (
     Attention,
     Phi3Attention,
     Phi3DecoderLayer,
+    Phi3ForCausalLM,
     RopeParams,
 )
 from tensorrt_llm._torch.pyexecutor.py_executor_creator import _validate_phi3_cache_window
@@ -66,6 +68,19 @@ def test_phi3_sliding_window(window, overrides, expected):
     assert "attention_window_size" not in layer.mlp.call_args.kwargs
 
 
+@pytest.fixture
+def phi3_model() -> Mock:
+    model = Mock(spec=Phi3ForCausalLM)
+    model.config = SimpleNamespace(
+        architectures=["Phi3ForCausalLM"],
+        sliding_window=2047,
+        max_position_embeddings=4096,
+        num_hidden_layers=2,
+    )
+    model.modules.return_value = (model,)
+    return model
+
+
 @pytest.mark.parametrize(
     "windows, max_seq_len, valid",
     [
@@ -77,16 +92,30 @@ def test_phi3_sliding_window(window, overrides, expected):
         ([2047, 1024], 1024, True),
     ],
 )
-def test_phi3_kv_cache_window(windows, max_seq_len, valid):
-    config = SimpleNamespace(
+def test_phi3_kv_cache_window(phi3_model, windows, max_seq_len, valid):
+    cache = SimpleNamespace(max_attention_window=windows)
+    if valid:
+        _validate_phi3_cache_window(phi3_model, cache, max_seq_len)
+    else:
+        with pytest.raises(ValueError, match="max_attention_window.*2047"):
+            _validate_phi3_cache_window(phi3_model, cache, max_seq_len)
+
+
+def test_phi3_kv_cache_window_in_multimodal_model(phi3_model):
+    wrapper = Mock(spec=torch.nn.Module)
+    wrapper.config = SimpleNamespace(architectures=["Phi4MMForCausalLM"])
+    wrapper.modules.return_value = (wrapper, phi3_model)
+    cache = SimpleNamespace(max_attention_window=[2047, 1024])
+    with pytest.raises(ValueError, match="max_attention_window.*2047"):
+        _validate_phi3_cache_window(wrapper, cache, 4096)
+
+
+def test_phi3_kv_cache_window_ignores_other_models():
+    model = torch.nn.Module()
+    model.config = SimpleNamespace(
         architectures=["Phi3ForCausalLM"],
         sliding_window=2047,
         max_position_embeddings=4096,
-        num_hidden_layers=2,
+        num_hidden_layers=1,
     )
-    cache = SimpleNamespace(max_attention_window=windows)
-    if valid:
-        _validate_phi3_cache_window(config, cache, max_seq_len)
-    else:
-        with pytest.raises(ValueError, match="max_attention_window.*2047"):
-            _validate_phi3_cache_window(config, cache, max_seq_len)
+    _validate_phi3_cache_window(model, SimpleNamespace(max_attention_window=[1024]), 4096)

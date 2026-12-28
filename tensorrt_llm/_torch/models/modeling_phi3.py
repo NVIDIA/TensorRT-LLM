@@ -36,6 +36,14 @@ from tensorrt_llm.functional import PositionEmbeddingType
 
 
 def phi3_attention_window(config: Phi3Config) -> Optional[int]:
+    """Return the effective attention window for a Phi-3 decoder.
+
+    Args:
+        config: The decoder's pretrained configuration.
+
+    Returns:
+        The window size in tokens, or None for full attention.
+    """
     window = getattr(config, "sliding_window", None)
     if window is not None and 0 < window < config.max_position_embeddings:
         return window

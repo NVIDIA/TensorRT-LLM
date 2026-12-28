@@ -845,14 +845,23 @@ def _get_mapping(_mapping: Mapping) -> Mapping:
     return mapping
 
 
-def _validate_phi3_cache_window(config, kv_cache_config: KvCacheConfig,
+def _validate_phi3_cache_window(model: torch.nn.Module,
+                                kv_cache_config: KvCacheConfig,
                                 max_seq_len: int) -> None:
     windows = kv_cache_config.max_attention_window
-    architectures = getattr(config, "architectures", None) or ()
-    if not windows or "Phi3ForCausalLM" not in architectures:
+    if not windows:
         return
-    from tensorrt_llm._torch.models.modeling_phi3 import phi3_attention_window
+    from tensorrt_llm._torch.models.modeling_phi3 import (Phi3ForCausalLM,
+                                                          phi3_attention_window)
 
+    # Phi4MM embeds a Phi3 decoder whose window can differ from the outer config.
+    decoder = next(
+        (module
+         for module in model.modules() if isinstance(module, Phi3ForCausalLM)),
+        None)
+    if decoder is None:
+        return
+    config = decoder.config
     window = phi3_attention_window(config)
     if window is None:
         return
@@ -1526,7 +1535,8 @@ def _create_py_executor(
             raise NotImplementedError(_AGG_HELIX_SPARSE_ERROR)
 
     config = model_engine.model.model_config.pretrained_config
-    _validate_phi3_cache_window(config, kv_cache_config, net_max_seq_len)
+    _validate_phi3_cache_window(model_engine.model, kv_cache_config,
+                                net_max_seq_len)
     max_num_seq_slots = model_engine.max_num_seq_slots
     if is_mla(config):
         fp4_mla = uses_fp4_mla_attention(model_engine.model.model_config)

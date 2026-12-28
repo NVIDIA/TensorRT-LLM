@@ -78,16 +78,21 @@ def _build_phi3(
 
 
 def _create_kv_cache_manager(
-    exit_stack: contextlib.ExitStack, config: transformers.Phi3Config, decode_steps: int = 1
+    exit_stack: contextlib.ExitStack,
+    config: transformers.Phi3Config,
+    decode_steps: int = 1,
+    prompt_len: int = len(PROMPT),
 ) -> KVCacheManagerV2:
+    seq_len = prompt_len + decode_steps
+    capacity = ((seq_len + TOKENS_PER_BLOCK - 1) // TOKENS_PER_BLOCK) * TOKENS_PER_BLOCK
     kv_cache_manager = KVCacheManagerV2(
-        KvCacheConfig(enable_block_reuse=False, max_tokens=TOKENS_PER_BLOCK),
+        KvCacheConfig(enable_block_reuse=False, max_tokens=capacity),
         tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
         num_layers=config.num_hidden_layers,
         num_kv_heads=config.num_key_value_heads,
         head_dim=config.hidden_size // config.num_attention_heads,
         tokens_per_block=TOKENS_PER_BLOCK,
-        max_seq_len=TOKENS_PER_BLOCK,
+        max_seq_len=capacity,
         max_batch_size=1,
         mapping=mapping_lib.Mapping(world_size=1, tp_size=1, rank=0),
         dtype=tensorrt_llm.bindings.DataType.BF16,
@@ -95,7 +100,7 @@ def _create_kv_cache_manager(
     exit_stack.callback(kv_cache_manager.shutdown)
     # Reserve the prompt and decode steps. Callbacks run in reverse, so
     # the dummy request is released before the pool shuts down.
-    for request in kv_cache_manager.add_dummy_requests([REQUEST_ID], [len(PROMPT) + decode_steps]):
+    for request in kv_cache_manager.add_dummy_requests([REQUEST_ID], [seq_len]):
         exit_stack.callback(kv_cache_manager.free_resources, request)
     return kv_cache_manager
 
@@ -105,6 +110,7 @@ def _attn_metadata(
     kv_cache_manager: KVCacheManagerV2,
     num_new_tokens: int,
     num_cached_tokens: int,
+    prompt_len: int = len(PROMPT),
 ) -> AttentionMetadata:
     attn_metadata = attention_utils.get_attention_backend(backend).Metadata(
         seq_lens=torch.tensor([num_new_tokens], dtype=torch.int),
@@ -114,10 +120,10 @@ def _attn_metadata(
         ),
         max_num_requests=1,
         # The prompt is the largest batch either step runs.
-        max_num_tokens=len(PROMPT),
+        max_num_tokens=prompt_len,
         kv_cache_manager=kv_cache_manager,
         request_ids=[REQUEST_ID],
-        prompt_lens=[len(PROMPT)],
+        prompt_lens=[prompt_len],
     )
     attn_metadata.prepare()
     return attn_metadata
@@ -193,21 +199,38 @@ def test_phi3_unfused_sliding_window(monkeypatch: pytest.MonkeyPatch) -> None:
     """MMHA must read the same positions that unfused prefill wrote past the window."""
     monkeypatch.setenv("TLLM_FMHA_LIBS", "unfused,mmha")
     reference = _make_hf_phi3(dict(PHI3_TINY_CONFIG, sliding_window=5))
+    # The final prefill row and all three decode windows span both KV pages.
+    prompt = list(range(100, 100 + TOKENS_PER_BLOCK + 1))
     decode_tokens = [DECODE_TOKEN, 700, 800]
+    steps = [prompt, *[[token] for token in decode_tokens]]
+
+    hf_logits = []
+    past = None
+    for tokens in steps:
+        output = reference.forward(
+            input_ids=torch.tensor([tokens], device="cuda"), past_key_values=past, use_cache=True
+        )
+        hf_logits.append(output.logits[:, -1].float())
+        past = output.past_key_values
 
     def run(backend: str) -> list[torch.Tensor]:
         model = _build_phi3(reference, backend)
         with contextlib.ExitStack() as stack:
-            cache = _create_kv_cache_manager(stack, reference.config, len(decode_tokens))
+            cache = _create_kv_cache_manager(
+                stack, reference.config, decode_steps=len(decode_tokens), prompt_len=len(prompt)
+            )
             logits = []
             cached = 0
-            for tokens in [PROMPT, *[[token] for token in decode_tokens]]:
-                metadata = _attn_metadata(backend, cache, len(tokens), cached)
+            for tokens in steps:
+                metadata = _attn_metadata(
+                    backend, cache, len(tokens), cached, prompt_len=len(prompt)
+                )
                 logits.append(_forward(model, metadata, tokens, cached).clone())
                 cached += len(tokens)
             return logits
 
-    expected = run("VANILLA")
+    vanilla = run("VANILLA")
     actual = run("TRTLLM")
-    for result, ref in zip(actual, expected, strict=True):
-        torch.testing.assert_close(result, ref, atol=0.1, rtol=0.1)
+    for result, baseline, hf in zip(actual, vanilla, hf_logits, strict=True):
+        torch.testing.assert_close(result, baseline, atol=0.1, rtol=0.1)
+        torch.testing.assert_close(result, hf, atol=0.1, rtol=0.1)
