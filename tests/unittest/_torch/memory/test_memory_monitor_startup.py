@@ -744,6 +744,66 @@ def test_memory_plan_leaves_out_the_temporary_sizing_pool():
     v2_mgr._sync_gpu_quota_across_ranks = lambda quota, _util: quota
     assert v2_mgr._resolve_gpu_quota_from_config(v2_cfg) <= 1 * gib
 
+    # An optional bounce reserve must never displace the mandatory DeepSeek-V4 indexer workspace:
+    # with 12 GiB free, fraction=0.9, 6 GiB explicit KV cap, max_num_tokens=8192, max_seq_len=131072
+    # (4 GiB real indexer workspace), bounce sizes of 0, 8 GiB, and 12 GiB must all reach a usable
+    # quota within the 6 GiB cap rather than raising ResourceError on the 8 GiB middle case.
+    for bounce_gib in (0, 8, 12):
+        ds_cfg = KvCacheConfig(
+            free_gpu_memory_fraction=0.9,
+            max_gpu_total_bytes=6 * gib,
+        )
+        with patch.object(
+            KvCacheCreator, "_get_model_kv_cache_manager_cls", return_value=KVCacheManagerV2
+        ):
+            ds_creator = KvCacheCreator(
+                model_engine=model_engine,
+                mapping=Mapping(),
+                net_max_seq_len=131072,
+                kv_connector_manager=None,
+                max_num_tokens=8192,
+                max_beam_width=1,
+                tokens_per_block=64,
+                max_seq_len=131072,
+                max_batch_size=8,
+                kv_cache_config=ds_cfg,
+                llm_args=Mock(
+                    cache_transceiver_config=CacheTransceiverConfig(
+                        backend="NIXL",
+                        transceiver_runtime="PYTHON",
+                        kv_cache_bounce_size_mb=bounce_gib * 1024,
+                    ),
+                    enable_chunked_prefill=False,
+                    cuda_graph_config=None,
+                ),
+                speculative_config=None,
+                sparse_attention_config=SimpleNamespace(
+                    algorithm="deepseek_v4", get_kv_cache_offload_config=lambda: None
+                ),
+                profiling_stage_data=None,
+                is_disagg=True,
+            )
+        ds_creator._skip_est = True
+        with (
+            patch.object(
+                ds_creator, "_get_kv_size_per_token", return_value=CacheCost(slope=61 * 1152)
+            ),
+            patch.object(torch.cuda, "mem_get_info", return_value=(12 * gib, 16 * gib)),
+            patch.object(
+                torch.cuda, "memory_stats", return_value={"allocated_bytes.all.current": 0}
+            ),
+            patch.object(ds_creator, "_get_multimodal_encoder_memory_reserve", return_value=0),
+            patch.object(ds_creator, "_get_penalty_workspace_reserve", return_value=0),
+            patch.object(ds_creator, "_get_context_kv_only_drafter_reserve", return_value=0),
+            patch.object(torch.cuda, "empty_cache"),
+            patch.object(torch.cuda, "reset_peak_memory_stats"),
+            patch(f"{util}.get_attention_workspace_fixed_bytes", return_value=0),
+            patch(f"{util}.get_attention_workspace_bytes_per_token", return_value=0),
+            patch(f"{util}.get_kv_cache_bounce_reserve_bytes", return_value=bounce_gib * gib),
+        ):
+            ds_creator.configure_kv_cache_capacity(None)
+        assert ds_cfg.max_gpu_total_bytes == 6 * gib
+
 
 @pytest.mark.cpu_only
 def test_rows_list_their_parts():

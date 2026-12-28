@@ -2471,6 +2471,34 @@ class KvCacheCreator:
                 self._kv_cache_config.max_tokens = max_tokens
         return estimating_kv_cache
 
+    def _min_usable_kv_budget_bytes(self) -> int:
+        """Minimum rank-local byte budget that still yields at least one usable KV page.
+
+        Used to guard optional reservations (such as the NIXL bounce arena) so
+        they never take the last allocatable page or leave V2's cross-rank
+        token-sync with a zero-byte quota. Falls back to 1 byte on lightweight
+        test doubles without a model engine.
+        """
+        if getattr(self, "_model_engine", None) is None:
+            return 1
+        try:
+            kv_cost = self._get_kv_size_per_token()
+        except Exception:
+            return 1
+        tokens_per_block = max(int(getattr(self, "_tokens_per_block", 1) or 1),
+                               1)
+        page_bytes = kv_cost.slope * tokens_per_block
+        target_usable = (kv_cost.intercept + page_bytes
+                         if page_bytes > 0 else max(1, kv_cost.intercept + 1))
+        resume_util = getattr(self._kv_cache_config, "max_util_for_resume",
+                              None)
+        if isinstance(resume_util, (int, float)) and 0 < resume_util <= 1:
+            min_bytes = int(math.ceil(target_usable / resume_util))
+            while int(min_bytes * resume_util) < target_usable:
+                min_bytes += 1
+            return max(1, min_bytes)
+        return max(1, target_usable)
+
     def _configure_helix_kv_cache_capacity(self) -> None:
         """Set the helix KV quota without profiling, for disaggregated helix and for
         aggregated helix when KV cache estimation is skipped.
@@ -2506,8 +2534,12 @@ class KvCacheCreator:
             self._cache_transceiver_config)
         effective_bounce_reserve = 0
         if bounce_reserve > 0:
-            if bounce_reserve < free_mem and int(
-                (free_mem - bounce_reserve) * fraction) > 0:
+            budget_without_bounce = int(free_mem * fraction)
+            min_usable_bytes = self._min_usable_kv_budget_bytes()
+            required_budget = (min_usable_bytes if budget_without_bounce
+                               >= min_usable_bytes else 1)
+            budget_with_bounce = int((free_mem - bounce_reserve) * fraction)
+            if bounce_reserve < free_mem and budget_with_bounce >= required_budget:
                 effective_bounce_reserve = bounce_reserve
                 logger.info(
                     f"Helix CP: reserving {bounce_reserve / GB:.2f} GiB for "
@@ -2516,7 +2548,8 @@ class KvCacheCreator:
                 logger.warning(
                     "Helix CP: skipping optional NIXL bounce reserve "
                     f"({bounce_reserve / GB:.2f} GiB) because it would leave "
-                    f"no KV cache budget (free_mem={free_mem / GB:.2f} GiB); "
+                    f"insufficient KV cache budget ({budget_with_bounce} B < "
+                    f"{required_budget} B, free_mem={free_mem / GB:.2f} GiB); "
                     "the transfer agent falls back to standard per-descriptor "
                     "NIXL when the bounce arena does not fit.")
         budget_bytes = int((free_mem - effective_bounce_reserve) * fraction)
@@ -2744,68 +2777,10 @@ class KvCacheCreator:
                 "the first penalized request.")
 
         drafter_reserve = self._get_context_kv_only_drafter_reserve(fraction)
-        if not profiled and bounce_reserve > 0:
-            # The bounce arena is optional (maybeInitBounce falls back to
-            # standard per-descriptor NIXL on allocation failure). Only apply
-            # the reserve when it leaves a positive KV cache budget so it never
-            # turns V2's max_gpu_total_bytes into the non-positive "unset"
-            # sentinel or blocks an otherwise viable worker.
-            remaining_with_bounce = (total_gpu_memory -
-                                     (peak_memory + bounce_reserve) +
-                                     allocated_bytes)
-            if int(remaining_with_bounce * fraction) - drafter_reserve > 0:
-                peak_memory += bounce_reserve
-                logger.info(
-                    f"Reserving {bounce_reserve / GB:.2f} GiB for the NIXL "
-                    "transfer-agent bounce buffer allocated after KV cache sizing."
-                )
-            else:
-                logger.warning(
-                    "Skipping optional NIXL bounce reserve "
-                    f"({bounce_reserve / GB:.2f} GiB) because it would leave "
-                    "no positive KV cache budget "
-                    f"({max(total_gpu_memory - peak_memory + allocated_bytes, 0) / GB:.2f} GiB "
-                    "available before fraction); the transfer agent falls back "
-                    "to standard per-descriptor NIXL when the bounce arena does "
-                    "not fit.")
-
-        # calculate max memory from peak memory and free gpu memory fraction
-        before_fraction, fraction_budget = self._cal_max_memory(
-            peak_memory, total_gpu_memory, fraction, allocated_bytes)
-        kv_cache_max_memory = fraction_budget
-        if drafter_reserve > 0:
-            budget_before = kv_cache_max_memory
-            kv_cache_max_memory = int(budget_before - drafter_reserve)
-            logger.info(
-                f"Reserving {drafter_reserve / GB:.2f} GiB of PyTorch headroom for the "
-                f"context-KV-only drafter's resident tensors: KV cache budget "
-                f"{budget_before / GB:.2f} -> {kv_cache_max_memory / GB:.2f} GiB."
-            )
-
-        # Estimation uses inferred pool sizing; the final manager uses the
-        # user-provided configuration.
-        self._kv_cache_config.pool_ratio = self._pool_ratio_in
-        self._kv_cache_config.avg_seq_len = self._avg_seq_len_in
-
-        # Memory taken out of the KV cache budget for workspaces the
-        # profiling run does not allocate.
-        indexer_reserve = 0
-        if getattr(self._sparse_attention_config, "algorithm",
-                   None) == "deepseek_v4":
-            workspace_memory = get_indexer_mqa_logits_workspace_bytes(
-                self._max_num_tokens, reserve_max_seq_len)
-            budget_before = kv_cache_max_memory
-            workspace_reserve = get_indexer_mqa_logits_workspace_reserve(
-                budget_before, workspace_memory)
-            if workspace_reserve > 0:
-                kv_cache_max_memory = int(budget_before - workspace_reserve)
-                indexer_reserve = workspace_reserve
-                logger.info(
-                    f"Reserving {workspace_reserve / (GB):.2f} GiB for the DeepSeek-V4 Indexer MQA "
-                    f"logits workspace (workspace cap {workspace_memory / (GB):.2f} GiB): KV cache "
-                    f"budget {budget_before / (GB):.2f} -> {kv_cache_max_memory / (GB):.2f} GiB."
-                )
-
+        indexer_workspace_memory = (get_indexer_mqa_logits_workspace_bytes(
+            self._max_num_tokens, reserve_max_seq_len) if getattr(
+                self._sparse_attention_config, "algorithm", None)
+                                    == "deepseek_v4" else 0)
         profiled_forward = py_executor is not None and not self._skip_est
         # Chunk-aware profiling already prices the backend's complete cached-KV staging peak.
         profiled_mla_chunks = (profiled_forward
@@ -2835,6 +2810,106 @@ class KvCacheCreator:
             require_chunked_workspace_profile=(
                 w_bytes_per_token > 0 and self._llm_args.enable_chunked_prefill
                 and get_sm_version() >= 100))
+        ctx_mla_floor = 0
+        kv_cost_for_floor: Optional[CacheCost] = None
+        min_ws_tokens = 0
+        if not profiled and bounce_reserve > 0 and w_bytes_per_token > 0 and kv_len_cap:
+            kv_cost_for_floor = self._get_kv_size_per_token()
+            model_config = self._model_engine.model.model_config
+            min_ws_tokens = get_attention_workspace_min_tokens(
+                model_config,
+                self._mapping,
+                max_num_tokens=self._max_num_tokens,
+                runtime_features=self._model_engine.attn_runtime_features)
+            ctx_mla_floor = (kv_cost_for_floor.intercept +
+                             w_bytes_per_token * max(0, min_ws_tokens))
+        if not profiled and bounce_reserve > 0:
+            # The bounce arena is optional (maybeInitBounce falls back to
+            # standard per-descriptor NIXL on allocation failure). Only apply
+            # the reserve when it still leaves room for mandatory post-fraction
+            # workspaces (drafter, DeepSeek-V4 indexer, context-MLA floor) plus
+            # at least one usable KV page, so it never displaces mandatory
+            # workspaces, turns V2's max_gpu_total_bytes into <= 0, or blocks an
+            # otherwise viable worker.
+            remaining_without_bounce = (total_gpu_memory - peak_memory +
+                                        allocated_bytes)
+            budget_without_bounce = (int(remaining_without_bounce * fraction) -
+                                     drafter_reserve - indexer_workspace_memory)
+            remaining_with_bounce = remaining_without_bounce - bounce_reserve
+            budget_after_mandatory = (int(remaining_with_bounce * fraction) -
+                                      drafter_reserve -
+                                      indexer_workspace_memory)
+            min_usable_bytes = self._min_usable_kv_budget_bytes()
+            required_budget = (min_usable_bytes if budget_without_bounce
+                               >= min_usable_bytes else 1)
+            mla_reserve_with_bounce = 0.0
+            mla_fits = budget_after_mandatory > ctx_mla_floor
+            if mla_fits and kv_cost_for_floor is not None and w_bytes_per_token > 0 and kv_len_cap:
+                try:
+                    mla_reserve_with_bounce, _ = (
+                        get_mla_context_workspace_reserve(
+                            budget_after_mandatory,
+                            kv_cost_for_floor.slope,
+                            w_bytes_per_token,
+                            kv_len_cap,
+                            fixed_bytes=kv_cost_for_floor.intercept,
+                            min_workspace_tokens=min_ws_tokens,
+                            profiled_workspace_tokens=0,
+                        ))
+                except ResourceError:
+                    mla_fits = False
+            post_mla_budget = int(budget_after_mandatory -
+                                  mla_reserve_with_bounce)
+            if mla_fits and post_mla_budget >= required_budget:
+                peak_memory += bounce_reserve
+                logger.info(
+                    f"Reserving {bounce_reserve / GB:.2f} GiB for the NIXL "
+                    "transfer-agent bounce buffer allocated after KV cache sizing."
+                )
+            else:
+                logger.warning(
+                    "Skipping optional NIXL bounce reserve "
+                    f"({bounce_reserve / GB:.2f} GiB) because it would leave "
+                    "insufficient KV cache budget after mandatory reserves "
+                    f"({max(remaining_without_bounce, 0) / GB:.2f} GiB "
+                    "available before fraction); the transfer agent falls back "
+                    "to standard per-descriptor NIXL when the bounce arena does "
+                    "not fit.")
+
+        # calculate max memory from peak memory and free gpu memory fraction
+        before_fraction, fraction_budget = self._cal_max_memory(
+            peak_memory, total_gpu_memory, fraction, allocated_bytes)
+        kv_cache_max_memory = fraction_budget
+        if drafter_reserve > 0:
+            budget_before = kv_cache_max_memory
+            kv_cache_max_memory = int(budget_before - drafter_reserve)
+            logger.info(
+                f"Reserving {drafter_reserve / GB:.2f} GiB of PyTorch headroom for the "
+                f"context-KV-only drafter's resident tensors: KV cache budget "
+                f"{budget_before / GB:.2f} -> {kv_cache_max_memory / GB:.2f} GiB."
+            )
+
+        # Estimation uses inferred pool sizing; the final manager uses the
+        # user-provided configuration.
+        self._kv_cache_config.pool_ratio = self._pool_ratio_in
+        self._kv_cache_config.avg_seq_len = self._avg_seq_len_in
+
+        # Memory taken out of the KV cache budget for workspaces the
+        # profiling run does not allocate.
+        indexer_reserve = 0
+        if indexer_workspace_memory > 0:
+            budget_before = kv_cache_max_memory
+            workspace_reserve = get_indexer_mqa_logits_workspace_reserve(
+                budget_before, indexer_workspace_memory)
+            if workspace_reserve > 0:
+                kv_cache_max_memory = int(budget_before - workspace_reserve)
+                indexer_reserve = workspace_reserve
+                logger.info(
+                    f"Reserving {workspace_reserve / (GB):.2f} GiB for the DeepSeek-V4 Indexer MQA "
+                    f"logits workspace (workspace cap {indexer_workspace_memory / (GB):.2f} GiB): KV cache "
+                    f"budget {budget_before / (GB):.2f} -> {kv_cache_max_memory / (GB):.2f} GiB."
+                )
+
         floor_error = None
         budget_before = kv_cache_max_memory
         workspace_reserve = 0

@@ -1155,6 +1155,50 @@ def test_helix_kv_cache_sizing_deducts_nixl_bounce_reserve(monkeypatch):
     creator._configure_helix_kv_cache_capacity()
     assert creator._kv_cache_config.max_gpu_total_bytes == int(tight_free_mem * 0.5)
 
+    # Even when (free_mem - bounce_reserve) * fraction > 0, skipping is required if the remaining
+    # local cap rounds down to zero whole physical pages after V2's cross-rank token sync.
+    # Reproduce TP1/CP2, PP1, 61 layers * 1152 B/token/layer, 32-token pages (2,248,704 B/page),
+    # 1 GiB + 2 MiB free, 1 GiB bounce arena, fraction=0.5.
+    from tensorrt_llm._torch.pyexecutor._util import CacheCost
+    from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as v2_mod
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm.mapping import CpType
+
+    page_slope = 61 * 1152
+    tokens_per_block = 32
+    creator._model_engine = SimpleNamespace()
+    creator._tokens_per_block = tokens_per_block
+    creator._get_kv_size_per_token = lambda: CacheCost(slope=page_slope)
+    creator._kv_cache_config = KvCacheConfig(free_gpu_memory_fraction=0.5)
+    almost_tight_free_mem = (1024 << 20) + (2 << 20)
+    monkeypatch.setattr(
+        util_module.torch.cuda, "mem_get_info", lambda: (almost_tight_free_mem, 20 << 30)
+    )
+    creator._configure_helix_kv_cache_capacity()
+    assert creator._kv_cache_config.max_gpu_total_bytes == int(almost_tight_free_mem * 0.5)
+
+    # Verify V2's post-sync allocatable quota is strictly positive (never 0) for this Helix config.
+    v2_mgr = object.__new__(KVCacheManagerV2)
+    v2_mgr.mapping = Mapping(world_size=2, rank=0, cp_size=2, cp_config={"cp_type": CpType.HELIX})
+    v2_mgr.tokens_per_block = tokens_per_block
+    v2_mgr._ledger_tokens_per_block = tokens_per_block * 2
+    v2_mgr.max_batch_size = 1
+    v2_mgr.gen_preemption_headroom = 0
+    v2_mgr.max_num_tokens = 128
+    v2_mgr.enable_swa_scratch_reuse = False
+    v2_mgr._generation_kv_capacity_headroom = 0
+    v2_mgr.layer_specs = None
+    v2_mgr._fixed_region_quota = lambda: 0
+    v2_mgr._get_runtime_cache_size_layer_components = lambda: ([1152] * 61, [None] * 61)
+    v2_mgr._get_runtime_cache_size_scratch_group_keys = lambda: None
+    monkeypatch.setattr(
+        v2_mod.Distributed,
+        "get",
+        lambda _mapping: SimpleNamespace(allreduce=lambda val, op=None: val),
+    )
+    synced_quota = v2_mgr._resolve_gpu_quota_from_config(creator._kv_cache_config)
+    assert synced_quota >= page_slope * tokens_per_block
+
 
 def test_seq_slot_turnover_reuses_slots_and_stays_in_range():
     """Full retirement/replacement turnover over a pool sized 2B.
