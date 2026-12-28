@@ -277,11 +277,15 @@ def _order_test_request(request_id):
     return req
 
 
-def _data(request_id, new_block_ids, computed_position, num_scheduled_tokens):
+def _data(request_id,
+          new_block_ids,
+          computed_position,
+          num_scheduled_tokens,
+          new_tokens=()):
     from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import \
         RequestData
     return RequestData(request_id=request_id,
-                       new_tokens=[],
+                       new_tokens=list(new_tokens),
                        new_block_ids=new_block_ids,
                        computed_position=computed_position,
                        num_scheduled_tokens=num_scheduled_tokens)
@@ -319,8 +323,8 @@ def test_a_call_out_of_step_with_the_leader_fails_at_once(
 
 @pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
 @pytest.mark.parametrize("diverge", [
-    None, "allocation", "committed", "new_block_ids", "order", "batch_order",
-    "empty_batch"
+    None, "allocation", "committed", "new_block_ids", "new_tokens", "order",
+    "batch_order", "empty_batch"
 ])
 def test_metadata_is_bound_only_onto_the_leader_s_page_slots(
         mpi_pool_executor, diverge):
@@ -350,7 +354,8 @@ def test_metadata_is_bound_only_onto_the_leader_s_page_slots(
             return
         manager.update_state_after_alloc(req, [], [[slot]])
         block = 9 if follower and diverge == "new_block_ids" else 8
-        cached = [_data(rid, [], 32, 1) for rid in (5, 6)]
+        tokens = [7] if follower and diverge == "new_tokens" else [3]
+        cached = [_data(rid, [], 32, 1, tokens) for rid in (5, 6)]
         if follower and diverge == "order":
             # The same decode requests in another order: other model rows.
             cached.reverse()
