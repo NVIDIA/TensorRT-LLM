@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 from zipfile import ZipFile
@@ -12,6 +13,9 @@ from safetensors.torch import save_file
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
 from tensorrt_llm._torch.visual_gen.executor import DiffusionRequest
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.longlive.bf16 import (
+    pipeline as longlive_pipeline,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.longlive.bf16.pipeline import (
     LongLive2Pipeline,
     _decode_chunk,
@@ -25,6 +29,8 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.longlive.checkpoint impor
     HF_ID,
     HF_REVISION,
     PIPELINE_NAME,
+    WAN_COMPONENTS_ID,
+    WAN_COMPONENTS_REVISION,
     load_denoiser_weights,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.longlive.denoiser import (
@@ -214,6 +220,48 @@ def test_load_rejects_incomplete_local_bundle(tmp_path):
     pipeline = object.__new__(LongLive2Pipeline)
     with pytest.raises(ValueError, match="missing Wan components: text_encoder, tokenizer"):
         pipeline.load_standard_components(str(tmp_path), torch.device("cpu"))
+
+
+def test_load_components_falls_back_to_pinned_wan_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from diffusers import AutoencoderKLWan
+    from transformers import AutoTokenizer, UMT5EncoderModel
+
+    checkpoint_dir = tmp_path / "generator"
+    checkpoint_dir.mkdir()
+    snapshot = tmp_path / "wan"
+    download = Mock(return_value=snapshot)
+    monkeypatch.setattr(longlive_pipeline, "download_hf_partial", download)
+    tokenizer_loader = Mock()
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", tokenizer_loader)
+    encoder_loader = Mock(return_value=torch.nn.Identity())
+    monkeypatch.setattr(UMT5EncoderModel, "from_pretrained", encoder_loader)
+
+    dtype = torch.bfloat16
+    vae_loader = Mock()
+    vae = vae_loader.return_value
+    vae.eval.return_value = vae
+    vae.requires_grad_.return_value = vae
+    vae.to.return_value = vae
+    vae.decoder = torch.nn.Identity()
+    vae.dtype = dtype
+    vae.config = SimpleNamespace(latents_mean=[0.0], latents_std=[1.0])
+    monkeypatch.setattr(AutoencoderKLWan, "from_pretrained", vae_loader)
+
+    pipeline = object.__new__(LongLive2Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    monkeypatch.setattr(LongLive2Pipeline, "dtype", dtype)
+    pipeline.load_standard_components(str(checkpoint_dir), torch.device("cpu"))
+
+    download.assert_called_once_with(
+        WAN_COMPONENTS_ID,
+        allow_patterns=["text_encoder/*", "tokenizer/*", "vae/*"],
+        revision=WAN_COMPONENTS_REVISION,
+    )
+    tokenizer_loader.assert_called_once_with(snapshot, subfolder="tokenizer")
+    encoder_loader.assert_called_once_with(snapshot, subfolder="text_encoder", dtype=dtype)
+    vae_loader.assert_called_once_with(snapshot, subfolder="vae", torch_dtype=dtype)
 
 
 def test_chunk_cache_preserves_first_block_and_commits_clean_history(
