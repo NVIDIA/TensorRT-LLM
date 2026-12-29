@@ -939,7 +939,7 @@ def test_node_budget_decides_from_one_figure_per_node(monkeypatch, own, peers, e
 
 
 def test_a_rank_whose_memory_read_fails_still_joins_the_node_exchange(monkeypatch):
-    """A failed read counts as unknown, so the peers in the allreduce are not stranded."""
+    """A failed read counts as unknown, so the peers in the allgather are not stranded."""
     import tensorrt_llm._utils as utils_module
 
     comm = _NodeComm([(300, 0)])

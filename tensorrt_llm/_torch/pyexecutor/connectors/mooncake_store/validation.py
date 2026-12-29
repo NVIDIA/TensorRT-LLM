@@ -294,9 +294,9 @@ def validate_node_budget(
             pins when its size is configured explicitly.
     Returns:
         The available host memory this decision used, taken before this
-        server pins anything, or None when nothing was measured: when the
-        figure is unknowable, or when this rank neither lends memory nor
-        transfers KV. `validate_staging_allocation` checks against the same
+        server pins anything, or None: when the figure is unknowable, or when
+        no local rank lends memory and this rank transfers no KV. The figure
+        is read in every case, since the read is a collective. `validate_staging_allocation` checks against the same
         figure.
     """
     if ranks_on_node is None:
