@@ -43,6 +43,20 @@ is outside this setting's scope; a shared pod CPU limit is not a per-rank budget
   when per-file pages are needed. Keep AI analysis parallel with artifact tasks by running
   its HTTP request on the agent through `sh`, with bounded connection and request times.
 
+## Test reuse
+
+- `TRTLLM_TEST_REUSE_MODE` defaults to `legacy`. Set it on the parent L0 job.
+  `shadow` logs the proposed splits and checks rendered lists without changing execution.
+  `residual` applies the plan after stage selection, CBTS and cadence filters.
+- Set `TRTLLM_TEST_REUSE_RESIDUAL_PERCENT` on the parent to select a percentage of PRs.
+  The other PRs use `shadow`. A test job can select `shadow` or `legacy` to limit rollout.
+- Preparation publishes `reuse_plan/plan.json` only after the waive merge succeeds.
+  All shards and retries of a resized family must use that build's plan before collection.
+  If the plan is unavailable, only a single shard can safely use the full list.
+  Leave runtime test-case reuse after this step. It must not change the split.
+- Check `[REUSE-PLAN]` for the legacy and proposed shard counts. Investigate
+  `[REUSE-PLAN-DRIFT]` before enabling `residual`.
+
 ## Stage maintenance
 
 - Edit `jenkins/config/maintenance_stages.txt`. Blank lines and `#` comments

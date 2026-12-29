@@ -2388,6 +2388,9 @@ def prefetchTestlistReads(pipeline, String stageName, String postTag, String dir
     if (cbts != null && cbts.test_db_dir_override && cbts.cbts_test_db_artifact_path) {
         prefetchBuildArtifact(pipeline, prefetched, "${cbts.cbts_test_db_artifact_path}", dir, 10)
     }
+    if (reuseActions[stageName]?.filter) {
+        prefetchBuildArtifact(pipeline, prefetched, testFilter[REUSE_PLAN].artifact, dir, 2)
+    }
     if (testFilter[(REUSE_TEST)] != false) {
         priorAttemptTags(postTag).each { priorTag ->
             prefetchBuildArtifact(pipeline, prefetched,
@@ -2581,6 +2584,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
     String llmTarfile = null
     String testListPathLocal = null
     boolean hasCbtsTestList = false
+    boolean hasReuseTestList = false
 
     try {
         // Run ssh command to start node in desired cluster via SLURM
@@ -2769,6 +2773,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     def makoOptsJson = transformMakoArgsToJson(["Mako options:"] + makoArgs)
                     testListPathLocal = renderTestDB(pipeline, testList, llmSrcLocal, stageName, makoOptsJson)
                     hasCbtsTestList = fileExists("${testListPathLocal}.cbts")
+                    hasReuseTestList = reuseActions[stageName]?.filter && fileExists("${testListPathLocal}.reuse")
 
                     if (infraDryRun) {
                         sh "mkdir -p ${llmPath} && : > ${waivesListPathLocal}"
@@ -2784,6 +2789,9 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 jobFiles += [[local: testListPathLocal, remote: testListPathNode, mode: "644", atomic: true]]
                 if (hasCbtsTestList) {
                     jobFiles += [[local: "${testListPathLocal}.cbts", remote: "${testListPathNode}.cbts", mode: "644", atomic: true]]
+                }
+                if (hasReuseTestList) {
+                    jobFiles += [[local: "${testListPathLocal}.reuse", remote: "${testListPathNode}.reuse", mode: "644", atomic: true]]
                 }
                 jobFiles += [[local: waivesListPathLocal, remote: waivesListPathNode, mode: "644"]]
 
@@ -3175,6 +3183,9 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 ]
                 if (hasCbtsTestList) {
                     filesToKeepWhenRetry += ["${testListPathNode}.cbts"]
+                }
+                if (hasReuseTestList) {
+                    filesToKeepWhenRetry += ["${testListPathNode}.reuse"]
                 }
                 if (ENABLE_UPLOAD_TEST_RESULTS) {
                     filesToKeepWhenRetry += [
@@ -3873,29 +3884,31 @@ def preserveCbtsShardScope() {
 // Keep config tuples shared with the stage closures so splits can be resized
 // after command-stage selection, without moving work outside the selected scope.
 @Field
-def cbtsStageConfigs = [:]
+def testStageConfigs = [:]
 
 // Rename narrowed stages for reuse safety; defer split sizing until scope is known.
 def cbtsResizeSplits(configs) {
     def cbts = testFilter[(CBTS_RESULT)]
     if (cbts == null || !cbts.cbts_test_db_artifact_path) {
+        testStageConfigs.putAll(configs)
         return configs
     }
     def kByStage = cbts.affected_stage_split_counts ?: [:]
     return configs.collectEntries { key, values ->
         if (!kByStage.containsKey(key) || isExtraStage(key, testFilter)) {
+            testStageConfigs[key] = values
             return [(key): values]
         }
         def stageName = key + CBTS_STAGE_SUFFIX
         def config = values.collect()
-        cbtsStageConfigs[stageName] = config
+        testStageConfigs[stageName] = config
         return [(stageName): config]
     }
 }
 
 // Groovy's native sort must not call a CPS-transformed key closure.
 @NonCPS
-def sortCbtsStageNames(List names, Map configs) {
+def sortShardNames(List names, Map configs) {
     return names.sort { configs[it][2] as int }
 }
 
@@ -3921,23 +3934,116 @@ def filterCbtsStageJobs(parallelJobsFiltered, testFilter) {
     // Full-scope runs can rebalance. Explicit stage selections keep their
     // original group IDs and split counts, then intersect after pytest-split.
     def narrowedJobs = filtered.findAll { key, _ ->
-        !preserveCbtsShardScope() && cbtsStageConfigs.containsKey(key)
+        !preserveCbtsShardScope() && key.endsWith(CBTS_STAGE_SUFFIX) && testStageConfigs.containsKey(key)
     }
     narrowedJobs.keySet().groupBy { it.replaceFirst(/-\d+-cbts$/, "") }.each { _, names ->
-        def ordered = sortCbtsStageNames(names, cbtsStageConfigs)
+        def ordered = sortShardNames(names, testStageConfigs)
         def original = ordered.first() - CBTS_STAGE_SUFFIX
         int splits = Math.min(ordered.size(), Math.max(1, cbts.affected_stage_split_counts[original] as int))
         ordered.eachWithIndex { name, index ->
             if (index >= splits) {
                 filtered.remove(name)
             } else {
-                cbtsStageConfigs[name][2] = index + 1
-                cbtsStageConfigs[name][3] = splits
+                testStageConfigs[name][2] = index + 1
+                testStageConfigs[name][3] = splits
             }
         }
     }
     echo "CBTS [${cbts.scope}]: limiting command-selected scope to ${filtered.size()} stages"
     return filtered
+}
+
+// Only these stages use the frozen plan. All other stages keep the legacy decision.
+@Field
+def reuseActions = [:]
+
+def applyReusePlan(Map jobs) {
+    reuseActions.clear()
+    def plan = testFilter[REUSE_PLAN]
+    def mode = env.TRTLLM_TEST_REUSE_MODE ?: plan?.mode
+    if (!plan?.families || !(mode in ["shadow", "residual"]) || isInfraDryRun() ||
+        testFilter[REUSE_TEST] == false || plan.artifact != "${UPLOAD_PATH}/reuse_plan/plan.json" ||
+        !(plan.sha256 ==~ /[0-9a-f]{64}/)) {
+        return
+    }
+    // A child job can opt out, but cannot promote a shadow PR to residual.
+    boolean residual = mode == "residual" && plan.mode == "residual"
+    def legacy = testFilter[REUSE_STAGE_LIST] ?: []
+    def selected = jobs.keySet().findAll { testStageConfigs.containsKey(it) }
+    // Never change the meaning of an explicit shard number or a cadence slot.
+    // These stages split the original list and use only runtime test-case reuse.
+    def fixed = selected.findAll { preserveCbtsShardScope() || it.contains("_of_") }
+    if (residual) {
+        fixed.each { reuseActions[it] = [filter: false] }
+    }
+    selected = selected - fixed
+    selected.groupBy { it.replaceFirst(/-\d+(-cbts)?$/, "") }.each { family, names ->
+        if (!plan.families.containsKey(family)) {
+            return
+        }
+        def ordered = sortShardNames(names as List, testStageConfigs)
+        int k = testStageConfigs[ordered.first()][3]
+        int splits = plan.families[family]
+        if (ordered.size() != k || splits < 0 || splits > k) {
+            if (residual) {
+                ordered.each { reuseActions[it] = [filter: false] }
+            }
+            return
+        }
+        def skipped = ordered.findAll { it in legacy }.size()
+        echo "[REUSE-PLAN] family=${family} legacy_skipped=${skipped}/${k} plan=${splits == 0 ? 'skip' : splits}"
+        def counts = plan.counts[family]
+        ordered.eachWithIndex { name, index ->
+            if (residual && index >= splits) {
+                def reason = "${counts[0] - counts[1] - counts[2]}/${counts[0]} remaining; " +
+                    "${counts[1]} done, ${counts[2]} waived; using ${splits}/${k} shards"
+                reuseActions[name] = [filter: false, skip: reason]
+            } else {
+                if (residual && splits < k) {
+                    testStageConfigs[name][2] = index + 1
+                    testStageConfigs[name][3] = splits
+                }
+                // Shadow checks every launched family. At unchanged size, keep
+                // the original list but never skip a shard by its old name.
+                reuseActions[name] = [filter: !residual || splits < k, shadow: !residual, splits: splits]
+            }
+        }
+    }
+}
+
+def reuseSkipReason(String stageName) {
+    def action = reuseActions[stageName]
+    if (action != null && !action.shadow) {
+        return action.skip
+    }
+    return stageName in testFilter[REUSE_STAGE_LIST] ? "Passed in the previous pipelines." : null
+}
+
+def filterReusePlan(pipeline, String llmSrc, String stageName, String testList, Map prefetched) {
+    def action = reuseActions[stageName]
+    if (!action?.filter) {
+        return
+    }
+    def plan = testFilter[REUSE_PLAN]
+    def localPlan = "${pipeline.pwd(tmp: true)}/reuse-${UUID.randomUUID()}.json"
+    try {
+        LocalTimeout.run(pipeline, 2, "test reuse plan") {
+            fetchOrUsePrefetched(pipeline, prefetched, plan.artifact, localPlan)
+            sh(label: "Check test reuse plan for ${stageName}", script:
+                "python3 -B '${llmSrc}/jenkins/scripts/reuse_plan.py' filter " +
+                "--plan='${localPlan}' --sha256=${plan.sha256} --stage='${stageName}' " +
+                "--list='${testList}' ${action.shadow ? '--shadow' : ''}")
+        }
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception e) {
+        if (!action.shadow && action.splits > 1) {
+            // Mixing the full and residual lists would move tests between shards.
+            throw new InfraFailure("Cannot apply the frozen test reuse plan for ${stageName}: ${e.message}",
+                e, InfraFailure.TRANSIENT, stageInfraScope[stageName], "<typed:test-reuse-plan>")
+        }
+        echo "[REUSE-PLAN] ${stageName}: keeping the rendered list: ${e.message}"
+    }
 }
 
 // True when an exception indicates the K8s dispatcher pod this SLURM stage runs
@@ -4211,6 +4317,8 @@ def REUSE_TEST = "reuse_test"
 @Field
 def REUSE_STAGE_LIST = "reuse_stage_list"
 @Field
+def REUSE_PLAN = "reuse_plan"
+@Field
 def ENABLE_SKIP_TEST = "skip_test"
 @Field
 def TEST_STAGE_LIST = "stage_list"
@@ -4263,6 +4371,7 @@ def CBTS_STAGE_SUFFIX = "-cbts"
 def testFilter = [
     (REUSE_TEST): null,
     (REUSE_STAGE_LIST): null,
+    (REUSE_PLAN): null,
     (ENABLE_SKIP_TEST): false,
     (TEST_STAGE_LIST): null,
     (GPU_TYPE_LIST): null,
@@ -5743,7 +5852,7 @@ def renderTestDB(pipeline, testContext, llmSrc, stageName, preDefinedMakoOpts=nu
         "'${makoOpts}'"
     ].join(" ")
 
-    sh "rm -f ${testList}.cbts"
+    sh "rm -f ${testList}.cbts ${testList}.reuse"
     sh(label: "Render test list from test-db", script: testDBQueryCmd)
     if (preserveCbtsShardScope() && testDBPath != "${llmSrc}/tests/integration/test_lists/test-db") {
         // The source tree can belong to the test container's UID. Jenkins
@@ -5790,6 +5899,7 @@ CBTS_PY
               "context=${testContext} test-db=${testDBLabel}. Match query: ${makoOpts}.${hint}")
     }
     recordRenderedStageAttemptEstimate(pipeline, llmSrc, testList, stageName, testCount, clusterName)
+    filterReusePlan(pipeline, llmSrc, stageName, testList, prefetched)
 
     return testList
 }
@@ -7882,7 +7992,7 @@ def infraDeferPredicate(def pipeline, Map stageScopes) {
 
 def launchTestJobs(pipeline, testFilter, globalVars)
 {
-    cbtsStageConfigs.clear()
+    testStageConfigs.clear()
     def versionOverride = globalVars[TRTLLM_VERSION_OVERRIDE] ?: ""
     def boltTriples = (globalVars[BOLT_CONSUME_TRIPLES] ?: "").toString()
         .split(",").collect { it.trim() }.findAll { it }
@@ -7900,8 +8010,8 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     // platform, testDB, splits, gpuCount, nodeCount, runWithSbatch,
     // modelExpressSidecar) must be mirrored there.
     //
-    // Other stage maps further below (e.g. multiNodesSBSAConfigs,
-    // agentFlowTestConfigs, the sanity-check configs) are still literal
+    // Other stage maps further below (e.g. agentFlowTestConfigs,
+    // the sanity-check configs) are still literal
     // "Stage-Name": ["platform", "yaml_file", splitId, split_count,
     // gpu_count, ...] entries. scripts/test_to_stage_mapping.py only reads
     // jenkins/scripts/test_stage_configs.json -- it does not parse this
@@ -8333,6 +8443,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     if (globalVars[RUN_MODE] == "nightly_release") {
         parallelJobsFiltered = docBuildJobs + sanityCheckJobs + wheelReleaseJobs
     }
+    applyReusePlan(parallelJobsFiltered)
 
     echo "Check the passed GitLab bot testFilter parameters."
     def keysStr = parallelJobsFiltered.keySet().join(",\n")
@@ -8354,9 +8465,10 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         stageInfraScope[key] = (stageOpts.slurmDispatcher || key in slurmSanityStages) ? InfraFailure.SLURM : InfraFailure.K8S
         [key, {
         stage(key) {
-            if (key in testFilter[REUSE_STAGE_LIST]) {
+            def reuseReason = reuseSkipReason(key)
+            if (reuseReason) {
                 stage("Skip - Reused") {
-                    echo "Skip - Passed in the previous pipelines."
+                    echo "Skip - ${reuseReason}"
                 }
             } else if (stageMatchesAnyPattern(key, maintenancePatterns)) {
                 stage("Skip - Maintenance") {

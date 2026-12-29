@@ -35,6 +35,9 @@ if (env.gitlabTriggerPhrase)
     gitlabParamsFromBot = readJSON text: env.gitlabTriggerPhrase, returnPojo: true
 }
 runMode = gitlabParamsFromBot.get("run_mode", "full")
+// Both bots set reuse_msg after a reuse lookup, even when no stage succeeded.
+botRequestedTestReuse = gitlabParamsFromBot.containsKey("reuse_msg") ||
+    gitlabParamsFromBot.containsKey("reuse_build") || gitlabParamsFromBot.containsKey("reuse_stage_list")
 
 // LLM repository configuration
 withCredentials([string(credentialsId: 'default-llm-repo', variable: 'DEFAULT_LLM_REPO')]) {
@@ -189,6 +192,8 @@ def REUSE_TEST = "reuse_test"   // Determine if the pipeline should reuse test r
 @Field
 def REUSE_STAGE_LIST = "reuse_stage_list"
 @Field
+def REUSE_PLAN = "reuse_plan"
+@Field
 def ENABLE_SKIP_TEST = "skip_test"
 @Field
 def TEST_STAGE_LIST = "stage_list"
@@ -273,6 +278,7 @@ def ENABLE_BOLT_POSTMERGE_VARIANT = true
 def testFilter = [
     (REUSE_TEST): gitlabParamsFromBot.get(REUSE_TEST, null),
     (REUSE_STAGE_LIST): trimForStageList(gitlabParamsFromBot.get(REUSE_STAGE_LIST, null)?.tokenize(',')),
+    (REUSE_PLAN): null,
     (ENABLE_SKIP_TEST): gitlabParamsFromBot.get((ENABLE_SKIP_TEST), false),
     (TEST_STAGE_LIST): trimForStageList(gitlabParamsFromBot.get((TEST_STAGE_LIST), null)?.tokenize(',')),
     (GPU_TYPE_LIST): trimForStageList(gitlabParamsFromBot.get((GPU_TYPE_LIST), null)?.tokenize(',')),
@@ -747,6 +753,7 @@ def mergeWaiveList(pipeline, globalVars)
         trtllm_utils.uploadArtifacts("waives*.txt", testResultsDirTarget("waive_list"), "aws")
         def waiveListUrl = trtllm_utils.llmArtifactsUrl("aws", "${UPLOAD_PATH}/waive_list/waives.txt")
         echo "New merged test waive list: ${waiveListUrl}"
+        return [targetBranch: targetBranch, targetCommit: targetBranchTOTCommit, waivesReady: true]
     } catch (InterruptedException e) {
         throw e
     } catch (Exception e) {
@@ -811,6 +818,57 @@ def getMaintenanceStageList(pipeline, globalVars, Map targetBranchInfo)
     echo "Effective maintenance entries: ${globalVars[MAINTENANCE_ENTRIES]}"
 }
 
+def reusePlanMode(testFilter, globalVars)
+{
+    def mode = env.TRTLLM_TEST_REUSE_MODE
+    if (!(mode in ["shadow", "residual"]) || !botRequestedTestReuse ||
+        testFilter[REUSE_TEST] == false || testFilter[INFRA_DRY_RUN] ||
+        runMode != "full" || env.JOB_NAME.contains("PostMerge")) {
+        return "legacy"
+    }
+    def percent = env.TRTLLM_TEST_REUSE_RESIDUAL_PERCENT
+    if (mode == "residual" && percent) {
+        def pr = _cbtsPrNumber(globalVars)
+        if (!(percent ==~ /[0-9]{1,2}|100/) || !(pr ==~ /[0-9]+/) ||
+            (pr.toLong() * 31L) % 100 >= percent.toInteger()) {
+            return "shadow"
+        }
+    }
+    return mode
+}
+
+def computeReusePlan(testFilter, String mode)
+{
+    def netrc = "${pwd(tmp: true)}/artifactory-netrc-${UUID.randomUUID()}"
+    try {
+        // Keep this optional dependency out of dynamic sizing, including in shadow mode.
+        sh(label: "Install the OpenSearch query dependency if missing",
+            script: "python3 -c 'import requests' 2>/dev/null || apt-get install -y -qq python3-requests")
+        writeJSON file: "reuse_input.json", json: [
+            commit: env.gitlabCommit,
+            (DYNAMIC_SPLIT_COUNTS): testFilter[DYNAMIC_SPLIT_COUNTS] ?: [:],
+            (CBTS_RESULT): testFilter[CBTS_RESULT],
+        ]
+        trtllm_utils.writeArtifactoryNetrc(netrc)
+        withEnv(["ARTIFACTORY_NETRC=${netrc}", "ARTIFACTORY_CREDENTIAL_ID=${LLM_ARTIFACTS_CREDENTIALS_ID}"]) {
+            sh(label: "Plan remaining tests (${mode})", script: """
+                timeout 60s python3 -B ${LLM_ROOT}/jenkins/scripts/reuse_plan.py plan --input=reuse_input.json
+            """)
+        }
+        def summary = readJSON(file: "reuse_summary.json", returnPojo: true)
+        if (summary.families) {
+            trtllm_utils.uploadArtifacts("plan.json", testResultsDirTarget("reuse_plan"), "aws")
+            testFilter[REUSE_PLAN] = summary + [mode: mode, artifact: "${UPLOAD_PATH}/reuse_plan/plan.json"]
+        }
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception e) {
+        echo "[REUSE-PLAN] Planning failed; using legacy reuse: ${e.message}"
+    } finally {
+        sh(label: "Remove Artifactory netrc", script: "rm -f '${netrc}'")
+    }
+}
+
 def preparation(pipeline, testFilter, globalVars)
 {
     def image = BUILDPACK_SCM_IMAGE
@@ -865,6 +923,12 @@ def preparation(pipeline, testFilter, globalVars)
                 echo "Skipping Merge Test Waive List for the infrastructure dry run."
             } else {
                 targetBranchInfo = mergeWaiveList(pipeline, globalVars)
+            }
+        }
+        def mode = reusePlanMode(testFilter, globalVars)
+        if (mode != "legacy" && targetBranchInfo.waivesReady) {
+            stage("Compute Test Reuse Plan") {
+                computeReusePlan(testFilter, mode)
             }
         }
         stage("Get Maintenance Stage List") {

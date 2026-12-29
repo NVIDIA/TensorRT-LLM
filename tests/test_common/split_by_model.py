@@ -1,5 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Shard a CI stage so that the tests of one model run in one shard, one after another.
 
 pytest-split's ``least_duration`` algorithm balances every test on its own, so the tests of one
@@ -22,6 +34,7 @@ from __future__ import annotations
 
 import heapq
 import json
+import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -238,6 +251,7 @@ class _SplitByModelPlugin:
         self.group = group
         self.durations_path = durations_path
         self.follower_factor = follower_factor
+        self.empty_shard = False
 
     @pytest.hookimpl(trylast=True)
     def pytest_collection_modifyitems(
@@ -247,6 +261,7 @@ class _SplitByModelPlugin:
         durations = _load_durations(self.durations_path)
         groups = split_by_model(self.splits, items, durations, follower_factor=self.follower_factor)
         chosen = groups[self.group - 1]
+        self.empty_shard = bool(chosen.deselected) and not chosen.selected
         items[:] = chosen.selected
         if chosen.deselected:
             config.hook.pytest_deselected(items=chosen.deselected)
@@ -259,6 +274,18 @@ class _SplitByModelPlugin:
             reporter.write_line(line)
         else:
             print(line, flush=True)
+
+    def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int) -> None:
+        """Accept an empty residual shard only if other shards have tests."""
+        if (
+            self.empty_shard
+            and session.config.option.collectonly
+            and os.environ.get("TRTLLM_RESIDUAL_COLLECTION") == "1"
+            and exitstatus == pytest.ExitCode.NO_TESTS_COLLECTED
+            and session.exitstatus == pytest.ExitCode.NO_TESTS_COLLECTED
+            and not session.testsfailed
+        ):
+            session.exitstatus = pytest.ExitCode.OK
 
 
 def register_if_enabled(config: pytest.Config) -> bool:

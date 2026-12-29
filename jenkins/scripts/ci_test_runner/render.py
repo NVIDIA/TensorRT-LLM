@@ -71,11 +71,14 @@ def _collect_shard_tests(
     cbts_shard_result=None,
     split_by_model=True,
     follower_factor=None,
+    residual=False,
 ):
     """Return the test ids that pytest-split assigns to this shard."""
     env = {
         k: v for k, v in os.environ.items() if not any(k.startswith(p) for p in _MPI_ENV_PREFIXES)
     }
+    if residual:
+        env["TRTLLM_RESIDUAL_COLLECTION"] = "1"
     collection_dir = Path(output_dir).resolve() / "collection"
     collect_cmd = [
         sys.executable,
@@ -145,6 +148,12 @@ def _collect_shard_tests(
             continue
         if in_shard and "::" in line:
             shard_tests.append(line.strip())
+    if (
+        residual
+        and not shard_tests
+        and "[split-by-model] Running 0 items in this shard" not in output
+    ):
+        raise SetupError("Collection did not confirm an empty residual shard")
     print(f"Filtering complete. shard_tests size: {len(shard_tests)}")
     return shard_tests
 
@@ -207,6 +216,9 @@ def render_test_list(
 
     regular_tests = []
     isolate_tests = []
+    residual = Path(f"{test_db_list}.reuse").is_file()
+    if residual and not cleaned_lines:
+        return cleaned_file, cleaned_file, 0, 0, False
     cbts_test_list = Path(f"{test_db_list}.cbts")
     collection_output_dir = output_dir or os.path.dirname(test_db_list)
     cbts_shard_result = Path(collection_output_dir).resolve() / "collection" / "cbts-result.json"
@@ -222,6 +234,7 @@ def render_test_list(
         cbts_shard_result,
         split_by_model,
         follower_factor,
+        residual=residual,
     )
     intentional_cbts_empty = False
     if cbts_test_list.is_file() and cbts_shard_result.is_file():
