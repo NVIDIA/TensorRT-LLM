@@ -58,7 +58,7 @@ class TanhSoftcap(OpWrapper):
     # written into the captured input, bitwise against an eager call on them;
     # False runs it eagerly. `windows` are (start, stop) row ranges whose output
     # must be bitwise the op run on those rows alone. A `large` cell reaches a
-    # bound past the per-cell budget and carries pytest.mark.large.
+    # bound past the per-cell budget and carries pytest.mark.post_merge.
     #
     # Rows per call: one per sequence in the step (1..16, max_batch_size 16),
     # or, when a context request asks for its context logits, every token of

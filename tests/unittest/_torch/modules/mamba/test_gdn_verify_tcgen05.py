@@ -411,7 +411,10 @@ def test_gdn_verify_tcgen05_checks_the_op_dtypes_and_alignment(bad):
         )  # fmt: skip
 
 
-def test_gdn_compiles_the_tcgen05_verify_only_for_an_fp8_out_proj(monkeypatch):
+@pytest.mark.parametrize("widths", [(7,), (2, 4, 7)])
+def test_gdn_compiles_the_tcgen05_verify_only_for_an_fp8_out_proj(
+    monkeypatch: pytest.MonkeyPatch, widths: tuple[int, ...]
+) -> None:
     """The tcgen05 verify runs only when the gated norm writes E4M3 (norm.fp8_scale, set for an FP8QDQ out_proj):
     cache_derived_state compiles it then, and a BF16 out_proj never compiles it."""
     from types import SimpleNamespace
@@ -425,14 +428,14 @@ def test_gdn_compiles_the_tcgen05_verify_only_for_an_fp8_out_proj(monkeypatch):
         gdn_verify_module, "compile_gdn_verify_tcgen05", lambda *args: compiled.append(args)
     )
 
-    def layer(quant_method):
+    def layer(quant_method: FP8QDQLinearMethod | UnquantizedLinearMethod) -> Qwen3NextGatedDeltaNet:
         m = Qwen3NextGatedDeltaNet.__new__(Qwen3NextGatedDeltaNet)
         torch.nn.Module.__init__(m)
         m.fused_verify = False
         m.norm = RMSNorm(8)
         m.num_v_heads_per_tp, m.num_k_heads_per_tp = 16, 4
-        # What __init__ sets for a supported MTP verify (rows gate, draft rows per request).
-        m.verify_tcgen05_min_rows, m.verify_tcgen05_tokens = 64, 7
+        # What __init__ sets for a supported MTP verify (row threshold, supported verification widths).
+        m.verify_tcgen05_min_rows, m.verify_tcgen05_widths = 64, widths
         m.out_proj = SimpleNamespace(
             quant_method=quant_method,
             input_scale=torch.nn.Parameter(torch.tensor(0.5), requires_grad=False),
@@ -443,4 +446,4 @@ def test_gdn_compiles_the_tcgen05_verify_only_for_an_fp8_out_proj(monkeypatch):
     layer(UnquantizedLinearMethod()).cache_derived_state()
     assert compiled == []
     layer(FP8QDQLinearMethod()).cache_derived_state()
-    assert compiled == [(7, 16, 4)]
+    assert compiled == [(width, 16, 4) for width in widths]

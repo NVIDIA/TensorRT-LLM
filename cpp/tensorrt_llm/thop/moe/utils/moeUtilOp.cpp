@@ -14,9 +14,9 @@
  * limitations under the License.
  */
 
-#include "moe_gemm_kernels.h"
 #include "tensorrt_llm/common/workspace.h"
 #include "tensorrt_llm/kernels/cutlass_kernels/fp8_blockscale_gemm/fp8_blockscale_gemm.h"
+#include "tensorrt_llm/kernels/moe/cutlass/include/moe_gemm_kernels.h"
 #include "tensorrt_llm/kernels/moe/cutlass/include/moe_kernels.h"
 #include "tensorrt_llm/kernels/moe/cutlass/include/moe_util_kernels.h"
 #include "tensorrt_llm/runtime/torchUtils.h"
@@ -40,9 +40,8 @@ namespace torch_ext
 template <typename T>
 void runPermute(void const* input_activations_void, void const* input_sf_void, int const* token_selected_experts,
     float const* token_final_scales, void const* fc1_expert_weights_void, void const* fc1_expert_biases_void,
-    tensorrt_llm::ActivationType fc1_activation_type, void const* fc2_expert_weights_void,
-    void const* fc2_expert_biases_void, cutlass_kernels::QuantParams quant_params, int64_t const num_rows,
-    int64_t const hidden_size, int const full_num_experts, int const experts_per_token,
+    void const* fc2_expert_weights_void, void const* fc2_expert_biases_void, cutlass_kernels::QuantParams quant_params,
+    int64_t const num_rows, int64_t const hidden_size, int const full_num_experts, int const experts_per_token,
     int* permuted_row_to_unpermuted_row_, int* permuted_token_selected_experts_, T* permuted_data_,
     int64_t* expert_first_token_offset_, float* permuted_token_final_scales_, int* unpermuted_row_to_permuted_row,
     int* blocked_expert_counts_, int* blocked_expert_counts_cumsum_, int* blocked_row_to_unpermuted_row_,
@@ -55,7 +54,7 @@ void runPermute(void const* input_activations_void, void const* input_sf_void, i
 
     auto const* input_activations = static_cast<T const*>(input_activations_void);
     auto const* input_sf = input_sf_void
-        ? reinterpret_cast<tensorrt_llm::TmaWarpSpecializedGroupedGemmInput::ElementSF const*>(input_sf_void)
+        ? reinterpret_cast<cutlass_kernels::TmaWarpSpecializedGroupedGemmInput::ElementSF const*>(input_sf_void)
         : nullptr;
     int const num_experts_per_node = full_num_experts / parallelism_config.ep_size;
     int start_expert = num_experts_per_node * parallelism_config.ep_rank;
@@ -128,7 +127,6 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     int64_t hidden_size = input.sizes()[1];
     auto const num_experts_total = static_cast<int>(num_experts_on_rank * ep_size);
     auto parallelism_config = cutlass_kernels::MOEParallelismConfig(tp_size, tp_rank, ep_size, ep_rank);
-    auto activation_type = tensorrt_llm::ActivationType::Swiglu;
 
     int const num_experts_per_node = num_experts_on_rank;
     auto stream = at::cuda::getCurrentCUDAStream(input.get_device());
@@ -173,7 +171,6 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
             token_final_scales.has_value() ? reinterpret_cast<float const*>(token_final_scales.value().const_data_ptr())
                                            : nullptr,
             /*fc1_expert_weights.const_data_ptr()*/ nullptr, /*fc1_expert_biases.const_data_ptr()*/ nullptr,
-            activation_type,
             /*fc2_expert_weights.const_data_ptr()*/ nullptr, /*fc2_expert_biases.const_data_ptr()*/ nullptr,
             quant_params, num_rows, hidden_size, num_experts_total, static_cast<int>(experts_per_token),
             static_cast<int*>(permuted_row_to_unpermuted_row_tensor.data_ptr()),
@@ -194,7 +191,6 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
             token_final_scales.has_value() ? reinterpret_cast<float const*>(token_final_scales.value().const_data_ptr())
                                            : nullptr,
             /*fc1_expert_weights.const_data_ptr()*/ nullptr, /*fc1_expert_biases.const_data_ptr()*/ nullptr,
-            activation_type,
             /*fc2_expert_weights.const_data_ptr()*/ nullptr, /*fc2_expert_biases.const_data_ptr()*/ nullptr,
             quant_params, num_rows, hidden_size, num_experts_total, static_cast<int>(experts_per_token),
             static_cast<int*>(permuted_row_to_unpermuted_row_tensor.data_ptr()),
@@ -214,7 +210,6 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
             token_final_scales.has_value() ? reinterpret_cast<float const*>(token_final_scales.value().const_data_ptr())
                                            : nullptr,
             /*fc1_expert_weights.const_data_ptr()*/ nullptr, /*fc1_expert_biases.const_data_ptr()*/ nullptr,
-            activation_type,
             /*fc2_expert_weights.const_data_ptr()*/ nullptr, /*fc2_expert_biases.const_data_ptr()*/ nullptr,
             quant_params, num_rows, hidden_size, num_experts_total, static_cast<int>(experts_per_token),
             static_cast<int*>(permuted_row_to_unpermuted_row_tensor.data_ptr()),

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING, Protocol
 from unittest import mock
 
 import pytest
@@ -35,6 +36,14 @@ from .render_helpers import (
     resources,
 )
 
+if TYPE_CHECKING:
+    from tensorrt_llm.serve.router import KvCacheAwareRouter
+
+
+class _Patcher(Protocol):
+    def stop(self) -> bool | None: ...
+
+
 pytestmark = pytest.mark.cpu_only
 
 MODEL_TYPE = "render-test-model"
@@ -49,12 +58,9 @@ class TestResourceGovernor:
     def _governor(self, tokenizer, chat_template=None):
         from tensorrt_llm.serve.resource_governor import ResourceGovernor
 
-        governor = object.__new__(ResourceGovernor)
-        governor.tokenizer = tokenizer
-        governor.model_config = SimpleNamespace(model_type=MODEL_TYPE)
-        governor.processor = None
-        governor.chat_template = chat_template
-        return governor
+        return ResourceGovernor(
+            None, tokenizer, SimpleNamespace(model_type=MODEL_TYPE), chat_template=chat_template
+        )
 
     async def _convert(self, governor, **overrides):
         kwargs = {
@@ -124,7 +130,7 @@ class _Router:
     """A KV-aware router whose tokenizer is the test tokenizer."""
 
     @staticmethod
-    def build(tokenizer, servers):
+    def build(tokenizer, servers: list[str]) -> tuple[KvCacheAwareRouter, _Patcher]:
         from tensorrt_llm.serve.router import KvCacheAwareRouter
 
         router = KvCacheAwareRouter(
@@ -137,8 +143,7 @@ class _Router:
         )
         patcher = mock.patch.object(router, "_get_tokenizer", return_value=tokenizer)
         patcher.start()
-        router._test_patcher = patcher
-        return router
+        return router, patcher
 
     @staticmethod
     def worker_fingerprint(tokenizer, reasoning_parser=None):
@@ -168,9 +173,11 @@ class _Router:
 
 @pytest.fixture
 def router(tokenizer):
-    built = _Router.build(tokenizer, ["server1", "server2"])
-    yield built
-    built._test_patcher.stop()
+    built, patcher = _Router.build(tokenizer, ["server1", "server2"])
+    try:
+        yield built
+    finally:
+        patcher.stop()
 
 
 class TestRouterWriteBack:
@@ -318,9 +325,9 @@ class TestRouterWriteBack:
         "{% if add_generation_prompt %}<assistant><think>{% endif %}"
     )
 
-    def _thinking_router(self, reasoning_parser):
+    def _thinking_router(self, reasoning_parser: str | None) -> tuple[KvCacheAwareRouter, _Patcher]:
         thinking_tokenizer = make_tokenizer(chat_template=self.THINKING_TEMPLATE)
-        built = _Router.build(thinking_tokenizer, ["server1"])
+        built, patcher = _Router.build(thinking_tokenizer, ["server1"])
         built._server_info = {
             "server1": {
                 "render_fingerprint": _Router.worker_fingerprint(
@@ -328,7 +335,7 @@ class TestRouterWriteBack:
                 )
             }
         }
-        return built
+        return built, patcher
 
     @pytest.mark.parametrize("parser", ["poolside_v1", "laguna"])
     def test_ids_are_not_forwarded_to_a_worker_whose_parser_reads_the_mode_off_the_prompt(
@@ -337,7 +344,7 @@ class TestRouterWriteBack:
         # A forwarded request is an ordinary chat request carrying prompt_token_ids: the
         # worker never sees the rendered text, so a reasoning mode read off the prompt (here a
         # template that prefills "<think>") would be lost. The worker must render it itself.
-        built = self._thinking_router(parser)
+        built, patcher = self._thinking_router(parser)
         try:
             request = chat_request()
 
@@ -346,11 +353,11 @@ class TestRouterWriteBack:
             assert ids  # still used for routing
             assert request.prompt_token_ids is None
         finally:
-            built._test_patcher.stop()
+            patcher.stop()
 
     @pytest.mark.parametrize("parser", [None, "qwen3", "deepseek-r1"])
     def test_ids_are_forwarded_to_a_worker_whose_parser_ignores_the_prompt(self, parser) -> None:
-        built = self._thinking_router(parser)
+        built, patcher = self._thinking_router(parser)
         try:
             request = chat_request()
 
@@ -358,10 +365,10 @@ class TestRouterWriteBack:
 
             assert request.prompt_token_ids == ids
         finally:
-            built._test_patcher.stop()
+            patcher.stop()
 
     def test_a_worker_that_does_not_say_which_parser_it_runs_is_not_given_the_ids(self) -> None:
-        built = self._thinking_router(None)
+        built, patcher = self._thinking_router(None)
         try:
             info = built._server_info["server1"]["render_fingerprint"]
             del info["info"]["reasoning_parser"]
@@ -371,7 +378,7 @@ class TestRouterWriteBack:
 
             assert request.prompt_token_ids is None
         finally:
-            built._test_patcher.stop()
+            patcher.stop()
 
     def test_qwen3_without_thinking_is_forwarded_to_a_qwen3_parser_worker(
         self, router, tokenizer
@@ -398,7 +405,7 @@ class TestRouterWriteBack:
         # the worker (which answers the request) rather than fail it itself.
         monkeypatch.setenv("TRTLLM_KIMI_PARAM_POLICY", "1")
         k3 = make_tokenizer(name=KIMI_K3)
-        built = _Router.build(k3, ["server1"])
+        built, patcher = _Router.build(k3, ["server1"])
         try:
             built._model_path = "/model"
             built._model_types["/model"] = "kimi_k3"
@@ -409,7 +416,7 @@ class TestRouterWriteBack:
             assert ids  # routed on the request's text
             assert request.prompt_token_ids is None  # and left to the worker, which answers it
         finally:
-            built._test_patcher.stop()
+            patcher.stop()
 
     def test_the_conversation_key_does_not_depend_on_whether_ids_were_forwarded(
         self, router, tokenizer
@@ -703,22 +710,25 @@ class TestCountTokens:
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
 
-        from tensorrt_llm.serve.openai_server import OpenAIServer
+        from tensorrt_llm.serve.api.anthropic.serving import AnthropicCountTokensServing
 
-        app = FastAPI()
-        server = object.__new__(OpenAIServer)
-        server.model = "m"
-        server.tokenizer = tokenizer
-        server.chat_template = chat_template
+        # What RenderResources.from_server reads off a server, as a namespace.
+        # Transitional: the resources get built directly once the server
+        # assembly stops reading them off the server per request.
+        ns = SimpleNamespace(model="m", tokenizer=tokenizer, chat_template=chat_template)
         if use_harmony:
-            server.use_harmony = True
-            server.model_config = SimpleNamespace(model_type="gpt_oss")
+            ns.use_harmony = True
+            ns.model_config = SimpleNamespace(model_type="gpt_oss")
         elif model_type is not None:
-            server.model_config = SimpleNamespace(model_type=model_type)
+            ns.model_config = SimpleNamespace(model_type=model_type)
         if input_processor is not None:
-            server.generator = SimpleNamespace(input_processor=input_processor)
+            ns.generator = SimpleNamespace(input_processor=input_processor)
+        serving = AnthropicCountTokensServing(
+            render_resources=lambda: RenderResources.from_server(ns)
+        )
+        app = FastAPI()
         app.add_api_route(
-            "/v1/messages/count_tokens", server.anthropic_count_tokens, methods=["POST"]
+            "/v1/messages/count_tokens", serving.anthropic_count_tokens, methods=["POST"]
         )
         return TestClient(app)
 
@@ -837,7 +847,7 @@ class TestCountTokens:
 
     @pytest.mark.parametrize("excluded", [2, 1000000])
     def test_the_count_leaves_out_the_tokens_the_usage_leaves_out(
-        self, tokenizer, monkeypatch, excluded
+        self, tokenizer, excluded
     ) -> None:
         from tensorrt_llm.serve import serving_extensions
         from tensorrt_llm.serve.serving_extensions import ServingExtension
@@ -846,20 +856,20 @@ class TestCountTokens:
             def prompt_tokens_excluded_from_usage(self, **facts) -> int:
                 return excluded
 
-        monkeypatch.setitem(serving_extensions._BY_MODEL_TYPE, MODEL_TYPE, ExcludingExtension())
+        with serving_extensions.SERVING_EXTENSIONS.isolated({MODEL_TYPE: ExcludingExtension()}):
 
-        def count(**server) -> int:
-            response = self._client(tokenizer, **server).post(
-                "/v1/messages/count_tokens", json=self.BODY
+            def count(**server) -> int:
+                response = self._client(tokenizer, **server).post(
+                    "/v1/messages/count_tokens", json=self.BODY
+                )
+                assert response.status_code == 200, response.text
+                return response.json()["input_tokens"]
+
+            assert count(model_type=MODEL_TYPE) == max(0, count() - excluded)
+            # A server-level chat template may end differently, so its usage is not adjusted.
+            assert count(model_type=MODEL_TYPE, chat_template=SERVER_TEMPLATE) == count(
+                chat_template=SERVER_TEMPLATE
             )
-            assert response.status_code == 200, response.text
-            return response.json()["input_tokens"]
-
-        assert count(model_type=MODEL_TYPE) == max(0, count() - excluded)
-        # A server-level chat template may end differently, so its usage is not adjusted.
-        assert count(model_type=MODEL_TYPE, chat_template=SERVER_TEMPLATE) == count(
-            chat_template=SERVER_TEMPLATE
-        )
 
 
 class TestKimiK3MessagesAndCountTokens:
@@ -895,6 +905,7 @@ class TestKimiK3MessagesAndCountTokens:
         from unittest.mock import AsyncMock
 
         from test_common.serve.app_factory import AggConfig, isolated_serve_env
+        from test_common.serve.fakes import FakeLLM
 
         from tensorrt_llm.serve import chat_utils
         from tensorrt_llm.serve.postprocess_handlers import chat_response_post_processor
@@ -909,7 +920,11 @@ class TestKimiK3MessagesAndCountTokens:
 
         def generate_async(*, inputs, **kwargs):
             # Token ids run as given; text is tokenized the way kimi_k3's input processor does.
-            executed = inputs.get("prompt_token_ids") or tokenizer(inputs["prompt"]).input_ids
+            raw_ids = inputs.get("prompt_token_ids")
+            if raw_ids is not None:
+                executed = raw_ids.tolist() if hasattr(raw_ids, "tolist") else list(raw_ids)
+            else:
+                executed = tokenizer(inputs["prompt"]).input_ids
             engine["executed"] = executed
             return SimpleNamespace(request_id=1, prompt_token_ids=executed, finished=True)
 
@@ -941,6 +956,7 @@ class TestKimiK3MessagesAndCountTokens:
             server.tool_call_id_type = "random"
             server.multimodal_server_config = None
             # kimi_k3 tokenizes text through its own multimodal input processor.
+            assert isinstance(server.generator, FakeLLM)
             server.generator.input_processor = object()
             server.generator.preprocess = None
             server.generator.generate_async = generate_async
@@ -1000,6 +1016,7 @@ class TestResponsesInputTokens:
         )
         request = mock.Mock()
         request.tools = None
+        request.instructions = None
         request.store = False
 
         async def tokens(chat_template):

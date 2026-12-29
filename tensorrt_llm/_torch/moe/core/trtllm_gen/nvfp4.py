@@ -41,7 +41,9 @@ class TrtllmGenNvfp4Weights:
 
     The weight owner computes the optional input quantization multiplier and
     GEMM scales before binding. The logical sizes can differ from the packed
-    dimensions.
+    dimensions. ``layout`` optionally carries the ``MoEWeightLayout`` contract
+    this bundle was packed against so ``OpWrapper.is_valid`` and step-contract
+    checks can verify the layout fingerprint without touching the hot path.
     """
 
     fc1_weight: torch.Tensor
@@ -56,17 +58,19 @@ class TrtllmGenNvfp4Weights:
     input_quant_scale: torch.Tensor | None = None
     fc1_bias: torch.Tensor | None = None
     fc2_bias: torch.Tensor | None = None
+    layout: object | None = None
     local_num_experts: int = field(init=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "local_num_experts", int(self.fc1_weight.shape[0]))
 
 
-def validate_trtllm_gen_nvfp4_packed_layout(weights: TrtllmGenNvfp4Weights) -> None:
-    """Check the packed operands for the Modeling V2 pre-routed contract."""
-    # The kernel silently misreads block scales at physical widths 384, 640 and 896.
-    assert weights.fc1_weight.shape[-1] * 2 % 256 == 0, (
-        "hidden size (fc1_weight.shape[-1] * 2) must be a multiple of 256"
+def validate_trtllm_gen_nvfp4_packed_layout(
+    weights: TrtllmGenNvfp4Weights, *, is_gated: bool = True
+) -> None:
+    """Check packed tensor types, contiguity, dtypes, and shapes for the pre-routed contract."""
+    assert isinstance(weights, TrtllmGenNvfp4Weights), (
+        f"weights must be TrtllmGenNvfp4Weights, got {type(weights).__name__}"
     )
     for name, tensor in (
         ("fc1_weight", weights.fc1_weight),
@@ -76,10 +80,79 @@ def validate_trtllm_gen_nvfp4_packed_layout(weights: TrtllmGenNvfp4Weights) -> N
         ("fc1_alpha", weights.fc1_alpha),
         ("fc1_scale_c", weights.fc1_scale_c),
         ("fc2_alpha", weights.fc2_alpha),
+        ("input_quant_scale", weights.input_quant_scale),
+        ("fc1_bias", weights.fc1_bias),
+        ("fc2_bias", weights.fc2_bias),
     ):
-        assert tensor.is_contiguous(), f"{name} must be contiguous"
+        if tensor is not None:
+            assert tensor.is_contiguous(), f"{name} must be contiguous"
+
+    assert weights.fc1_weight.ndim == 3, f"fc1_weight must be 3D, got {weights.fc1_weight.ndim}D"
+    # The kernel silently misreads block scales at physical widths 384, 640 and 896.
+    packed_hidden = weights.fc1_weight.shape[-1] * 2
+    assert packed_hidden > 0 and packed_hidden % 256 == 0, (
+        "hidden size (fc1_weight.shape[-1] * 2) must be a multiple of 256"
+    )
+
+    num_experts = weights.local_num_experts
+    inter = weights.intermediate_size_per_partition
+    assert num_experts > 0 and weights.hidden_size > 0 and inter > 0, (
+        "Expected positive (local_num_experts, hidden_size, intermediate_size_per_partition), "
+        f"got ({num_experts}, {weights.hidden_size}, {inter})"
+    )
+    assert weights.hidden_size <= packed_hidden, (
+        f"logical hidden_size ({weights.hidden_size}) exceeds packed width ({packed_hidden})"
+    )
+    fc1_rows = (2 if is_gated else 1) * inter
+    assert fc1_rows % _EPILOGUE_TILE_M == 0 and inter % (_SCALE_GROUP * 4) == 0, (
+        f"packed dimensions (fc1_rows={fc1_rows}, intermediate_size_per_partition={inter}) "
+        "must align to the 128x4 block-scale swizzle tile"
+    )
+
+    expected_operands = (
+        (
+            "fc1_weight",
+            weights.fc1_weight,
+            torch.uint8,
+            (num_experts, fc1_rows, packed_hidden // 2),
+        ),
+        (
+            "fc1_weight_scale",
+            weights.fc1_weight_scale,
+            torch.float8_e4m3fn,
+            (num_experts, fc1_rows, packed_hidden // _SCALE_GROUP),
+        ),
+        ("fc2_weight", weights.fc2_weight, torch.uint8, (num_experts, packed_hidden, inter // 2)),
+        (
+            "fc2_weight_scale",
+            weights.fc2_weight_scale,
+            torch.float8_e4m3fn,
+            (num_experts, packed_hidden, inter // _SCALE_GROUP),
+        ),
+        ("fc1_alpha", weights.fc1_alpha, torch.float32, (num_experts,)),
+        ("fc1_scale_c", weights.fc1_scale_c, torch.float32, (num_experts,)),
+        ("fc2_alpha", weights.fc2_alpha, torch.float32, (num_experts,)),
+    )
+    for name, actual, expected_dtype, expected_shape in expected_operands:
+        assert actual.dtype == expected_dtype and actual.shape == expected_shape, (
+            f"{name} must be {expected_dtype} with shape {expected_shape}, "
+            f"got {actual.dtype} {tuple(actual.shape)}"
+        )
+
     if weights.input_quant_scale is not None:
-        assert weights.input_quant_scale.is_contiguous(), "input_quant_scale must be contiguous"
+        assert (
+            weights.input_quant_scale.dtype == torch.float32
+            and weights.input_quant_scale.numel() == 1
+        ), "input_quant_scale must be a single-element float32 tensor"
+    for name, bias, rows in (
+        ("fc1_bias", weights.fc1_bias, fc1_rows),
+        ("fc2_bias", weights.fc2_bias, packed_hidden),
+    ):
+        if bias is not None:
+            assert bias.dtype == torch.float32 and bias.shape == (num_experts, rows), (
+                f"{name} must be torch.float32 with shape {(num_experts, rows)}, "
+                f"got {bias.dtype} {tuple(bias.shape)}"
+            )
 
 
 def _permutation(
@@ -118,10 +191,10 @@ def _pack(
 ) -> torch.Tensor:
     operand = tensor.view(torch.uint8) if is_scale else tensor
     if cache is None:
-        indices = _cpu_permutation(operand.shape, fc1, is_gated, is_scale)
+        indices = _cpu_permutation(operand.shape, fc1, is_gated, is_scale).to(operand.device)
     else:
         indices = _permutation(operand, cache, fc1=fc1, is_gated=is_gated, is_scale=is_scale)
-    packed = torch.ops.trtllm.shuffle_matrix(operand, indices.to(operand.device))
+    packed = torch.ops.trtllm.shuffle_matrix(operand, indices)
     if is_scale:
         return torch.ops.trtllm.block_scale_interleave(packed).reshape(operand.shape)
     return packed

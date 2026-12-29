@@ -10,13 +10,20 @@ from typing import List
 
 import pytest
 import torch
+from _torch.modeling.test_modeling_multimodal import (
+    MultimodalScenario,
+    TestModelingMultimodal,
+    check_multimodal_constructor_admission,
+    tiny_qwen_vision_config,
+    tiny_text_config,
+)
 from huggingface_hub.errors import StrictDataclassClassValidationError
-from test_modeling_multimodal import MultimodalScenario, TestModelingMultimodal
 from transformers import AutoProcessor
 from utils.llm_data import llm_models_root
 
 try:
     from transformers import (
+        # pyrefly: ignore [missing-module-attribute]
         Exaone4_5_ForConditionalGeneration as HFExaone4_5ForConditionalGeneration,
     )
 except ImportError:
@@ -30,6 +37,7 @@ from tensorrt_llm._torch.models.checkpoints.hf.exaone4_5_weight_mapper import (
 from tensorrt_llm._torch.models.modeling_exaone4_5 import (
     Exaone4_5_ForConditionalGeneration,
     Exaone4_5Config,
+    Exaone4_5InputProcessor,
 )
 from tensorrt_llm._utils import get_sm_version
 
@@ -224,12 +232,101 @@ def test_exaone4_construction_and_forward() -> None:
     assert not torch.allclose(logits[-1].float(), bypass_logits[-1].float(), rtol=1e-2, atol=1e-2)
 
 
+@pytest.mark.cpu_only
+def test_exaone_media_tokenization_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    from collections import UserString
+    from unittest.mock import patch
+
+    import transformers
+    from tokenizers import Tokenizer, models, pre_tokenizers, processors
+    from transformers import BatchEncoding, PreTrainedTokenizerFast, ProcessorMixin
+
+    # Older Transformers releases do not ship the EXAONE processor.
+    class Processor(ProcessorMixin):
+        def __init__(self, tokenizer: PreTrainedTokenizerFast) -> None:
+            self.tokenizer = tokenizer
+
+    class CustomProcessor(Processor):
+        pass
+
+    class CustomTokenizer(PreTrainedTokenizerFast):
+        pass
+
+    monkeypatch.setattr(transformers, "Exaone4_5_Processor", Processor, raising=False)
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "16")
+    markers = ["<|endofturn|>", "<vision>", "</vision>"]
+    alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
+    backend = Tokenizer(models.BPE(dict(zip(alphabet, range(len(alphabet)))), []))
+    backend.pre_tokenizer = pre_tokenizers.Sequence(
+        [pre_tokenizers.Split(" ", "isolated"), pre_tokenizers.ByteLevel(add_prefix_space=False)]
+    )
+    backend.post_processor = processors.ByteLevel(trim_offsets=False)
+    tokens = dict(
+        tokenizer_object=backend,
+        pad_token="[PAD]",
+        additional_special_tokens=[*markers, "<|image_pad|>"],
+    )
+    tokenizer = PreTrainedTokenizerFast(**tokens)
+    adapter = Exaone4_5InputProcessor.media_tokenizer
+    assert adapter is not None
+    for custom in (CustomProcessor(tokenizer), Processor(CustomTokenizer(**tokens))):
+        original = custom.tokenizer
+        adapter.install(custom)
+        assert custom.tokenizer is original
+
+    processor = Processor(tokenizer)
+    config = SimpleNamespace(torch_dtype=torch.float32, vision_config=SimpleNamespace())
+    with patch.object(AutoProcessor, "from_pretrained", return_value=processor):
+        off = Exaone4_5InputProcessor("unused", config, tokenizer, enable_tokenization_cache=False)
+        assert getattr(off.processor, "tokenizer") is tokenizer
+        Exaone4_5InputProcessor("unused", config, tokenizer, enable_tokenization_cache=True)
+    cached = getattr(processor, "tokenizer")
+    options = dict(padding=True, padding_side="right", return_tensors="pt")
+    image = "<vision><|image_pad|></vision>"
+    for first in (image, "omitted"):
+        prompt = [f"question {first}<|endofturn|>reply<|endofturn|>{image}"]
+        actual = cached(prompt, **options)
+        assert isinstance(actual, BatchEncoding)
+        torch.testing.assert_close(dict(actual), dict(tokenizer(prompt, **options)))
+    assert (cached._cache.requests, cached._cache.hits) == (2, 1)
+    cached(["".join(markers) + "tail"], **options)
+    assert set(markers) <= cached._cache._segments.keys()
+    with patch.object(cached, "_tokenizer") as original:
+        assert cached(["short"], **options) is original.return_value
+        for override in (
+            {"padding": False},
+            {"padding_side": "left"},
+            {"padding_side": UserString("right")},
+            {"return_tensors": "np"},
+            {"return_tensors": UserString("pt")},
+            {"truncation": True},
+        ):
+            kwargs = {**options, **override}
+            assert cached(prompt, **kwargs) is original.return_value
+            original.assert_called_with(prompt, **kwargs)
+
+
+@pytest.mark.cpu_only
+def test_multimodal_constructor_admission(monkeypatch: pytest.MonkeyPatch) -> None:
+    from _torch.pyexecutor.multimodal_utils import validate_mm_request
+
+    config = Exaone4_5Config(
+        text_config=dict(**tiny_text_config(), architectures=["Exaone4ForCausalLM"]),
+        vision_config=tiny_qwen_vision_config(monkeypatch),
+    )
+    model = check_multimodal_constructor_admission("Exaone4_5_ForConditionalGeneration", config)
+    with pytest.raises(ValueError, match="does not accept precomputed multimodal embeddings"):
+        validate_mm_request(model, {"multimodal_embedding": torch.ones(1, 2)})
+
+
 def test_exaone4_5_config_normalizes_trailing_mtp_layer_types():
     config = copy.deepcopy(EXAONE_4_5_TEST_CONFIG)
     text_config = config["text_config"]
     text_config["_num_mtp_layers"] = 1
     text_config["num_nextn_predict_layers"] = 1
-    text_config["layer_types"].append("sliding_attention")
+    layer_types = text_config["layer_types"]
+    assert isinstance(layer_types, list)
+    layer_types.append("sliding_attention")
 
     hf_config = Exaone4_5Config(**config)
 
@@ -247,7 +344,9 @@ def test_exaone4_5_config_preserves_unexpected_layer_type_mismatch():
     text_config = config["text_config"]
     text_config["_num_mtp_layers"] = 1
     text_config["num_nextn_predict_layers"] = 1
-    text_config["layer_types"].extend(["sliding_attention", "sliding_attention"])
+    layer_types = text_config["layer_types"]
+    assert isinstance(layer_types, list)
+    layer_types.extend(["sliding_attention", "sliding_attention"])
 
     with pytest.raises(StrictDataclassClassValidationError, match="number of layer types"):
         Exaone4_5Config(**config)
@@ -261,10 +360,11 @@ def test_exaone4_5_language_model_shares_attention_registry(monkeypatch) -> None
 
     built = []
     monkeypatch.setattr(modeling_exaone4_5.AutoModelForCausalLM, "from_config", built.append)
-    # Without a local vision encoder; only the language model's config matters here.
-    monkeypatch.setenv("TLLM_MULTIMODAL_DISAGGREGATED", "1")
     config = Exaone4_5Config(**copy.deepcopy(EXAONE_4_5_TEST_CONFIG))
-    model_config = ModelConfig(pretrained_config=config, attn_backend="TRTLLM")
+    # Without a local vision encoder; only the language model's config matters here.
+    model_config = ModelConfig(
+        pretrained_config=config, attn_backend="TRTLLM", disable_mm_encoder=True
+    )
 
     Exaone4_5_ForConditionalGeneration(model_config)
 

@@ -235,9 +235,9 @@ def block_config(**overrides) -> types.SimpleNamespace:
     fields = dict(BLOCK_CONFIG)
     fields["layer_types"] = list(fields["layer_types"])
     fields["mlp_layer_types"] = list(fields["mlp_layer_types"])
-    fields["rope_parameters"] = {
-        k: (dict(v) if v else v) for k, v in fields["rope_parameters"].items()
-    }
+    rope_parameters = fields["rope_parameters"]
+    assert isinstance(rope_parameters, dict)
+    fields["rope_parameters"] = {k: (dict(v) if v else v) for k, v in rope_parameters.items()}
     fields.update(overrides)
     return types.SimpleNamespace(**fields)
 
@@ -976,18 +976,17 @@ def test_causal_prefix_independence(record_property, ieee_fp32) -> None:
     out_a, captured_a = run_block(blk, x_a, positions)
     out_b, captured_b = run_block(blk, x_b, positions)
     ids_a, ids_b = captured_a["routing"]["ids"], captured_b["routing"]["ids"]
+    same_moe_input = bitwise_equal(captured_b["pre_ff"][:prefix], captured_a["pre_ff"][:prefix])
     results = [
         compare_exact("prefix_ids", ids_b[:prefix], ids_a[:prefix]),
         {
             "tensor": "prefix_moe_input",
             "rule": "bitwise",
-            "passed": bitwise_equal(captured_b["pre_ff"][:prefix], captured_a["pre_ff"][:prefix]),
-            "problems": [],
+            "passed": same_moe_input,
+            "problems": [] if same_moe_input else ["the shared rows' MoE inputs differ"],
         },
         compare("prefix_block_output", out_b[0, :prefix], out_a[0, :prefix], "block_output"),
     ]
-    if not results[1]["passed"]:
-        results[1]["problems"].append("the shared rows' MoE inputs differ")
     record_property(
         f"prefix-seed{seed}-T{length}",
         {

@@ -42,6 +42,7 @@ def test_system_serving_requires_arguments():
     # No defaults: a serving class built without its collaborators must fail at
     # construction, not fall back silently.
     with pytest.raises(TypeError):
+        # pyrefly: ignore [missing-argument]
         SystemServing()
 
 

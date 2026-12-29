@@ -14,14 +14,12 @@
 
 import asyncio
 import json
-import logging
-import threading
 from unittest.mock import MagicMock
 
 import pytest
 from starlette.responses import StreamingResponse
+from test_common.serve.logging_utils import capture_trtllm_logs
 
-from tensorrt_llm.logger import logger
 from tensorrt_llm.metrics.perf_utils import _input_processing_observer
 from tensorrt_llm.serve import perf_metrics as perf_metrics_module
 from tensorrt_llm.serve.middleware.perf_metrics import PerfMetricsMiddleware
@@ -606,26 +604,27 @@ async def test_file_middleware_intercepts_detail_headers(tmp_path):
     assert saved[0]["time_breakdown_metrics"]["ctx_chunk_metrics"]
 
 
+@pytest.fixture()
+def logged(monkeypatch):
+    """Capture warnings and errors emitted by the TRT-LLM logger."""
+    with capture_trtllm_logs(monkeypatch) as messages:
+        yield messages
+
+
 @pytest.mark.asyncio
-async def test_jsonl_writer_drops_only_malformed_record(tmp_path):
+async def test_jsonl_writer_drops_only_malformed_record(tmp_path, logged):
     writer = PerfMetricsJsonlWriter(str(tmp_path), "test")
     await writer.start()
-    writer.submit({"phases": {}})
+    writer.submit({"phases": {}})  # _jsonl_record raises KeyError('server')
     writer.submit(_record())
     await writer.close()
 
-    output_file = next(tmp_path.glob("perf_metrics-test-*.jsonl"))
-    records = [json.loads(line) for line in output_file.read_text().splitlines()]
     assert writer.dropped_records == 1
-    assert records[0]["request_id"] == 42
-
-
-async def _wait_until(predicate, timeout=5.0):
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
-    while not predicate():
-        assert loop.time() < deadline, "condition never became true"
-        await asyncio.sleep(0.01)
+    assert _written_request_ids(tmp_path) == [42]
+    assert [level for level, _ in logged] == ["WARNING"], (
+        "a record the schema cannot shape is malformed: a warning, not an error with a traceback"
+    )
+    assert "Dropped malformed performance metrics record: 'server'" in logged[0][1]
 
 
 def _written_request_ids(tmp_path):
@@ -633,34 +632,11 @@ def _written_request_ids(tmp_path):
     return [json.loads(line)["request_id"] for line in output_file.read_text().splitlines()]
 
 
-@pytest.fixture()
-def logged_errors():
-    """Capture the error messages the TRT-LLM logger emits."""
-    messages = []
-
-    class Capture(logging.Handler):
-        def emit(self, record):
-            messages.append(record.getMessage())
-
-    handler = Capture(level=logging.ERROR)
-    logger._logger.addHandler(handler)
-    try:
-        yield messages
-    finally:
-        logger._logger.removeHandler(handler)
-
-
 class TestJsonlWriterSurvival:
-    """An unexpected failure costs the record or batch it hit, never the writer task.
-
-    The task is the queue's only consumer: once it ends, every later record is queued
-    without being written until the queue fills, and then dropped.
-    """
+    """An unexpected perf-metrics serialization failure drops the record, never the writer task."""
 
     @pytest.mark.asyncio
-    async def test_a_record_failing_unexpectedly_is_dropped_not_fatal(
-        self, tmp_path, logged_errors
-    ):
+    async def test_a_record_failing_unexpectedly_is_dropped_not_fatal(self, tmp_path, logged):
         writer = PerfMetricsJsonlWriter(str(tmp_path), "test")
         await writer.start()
         # A phase that is not a mapping makes serialization raise AttributeError.
@@ -680,80 +656,31 @@ class TestJsonlWriterSurvival:
             "must still be written"
         )
         assert writer.dropped_records == 1
-        assert any("AttributeError" in message for message in logged_errors)
+        assert any(level == "ERROR" and "AttributeError" in message for level, message in logged)
+
+
+class TestPerfMetricsJsonlWriterConfiguration:
+    """PerfMetricsJsonlWriter is a configuration of the shared JSONL record writer.
+
+    These pin the queue and batch sizes it hands the shared writer.
+    """
 
     @pytest.mark.asyncio
-    async def test_an_unexpected_write_failure_drops_one_batch_not_the_writer(
-        self, tmp_path, monkeypatch, logged_errors
-    ):
+    async def test_sixty_four_records_are_appended_per_write(self, tmp_path, monkeypatch):
         writer = PerfMetricsJsonlWriter(str(tmp_path), "test")
+        assert writer._queue.maxsize == perf_metrics_module._WRITER_QUEUE_SIZE
         await writer.start()
+        appends = []
         real_write = writer._write
-        failures = [RuntimeError("cannot schedule new futures after shutdown")]
 
-        def write_failing_once(data):
-            if failures:
-                raise failures.pop()
+        def counting_write(data):
+            appends.append(data.count("\n"))
             real_write(data)
 
-        monkeypatch.setattr(writer, "_write", write_failing_once)
-        # Both records are queued before the writer task next runs, so they share one batch.
-        first = _record()
-        first["request_id"] = "41"
-        writer.submit(first)
-        writer.submit(_record())
-        await _wait_until(lambda: writer.dropped_records > 0 or writer._task.done())
-        assert not writer._task.done(), "a failed batch write must not end the writer task"
-
-        survivor = _record()
-        survivor["request_id"] = "43"
-        writer.submit(survivor)
+        monkeypatch.setattr(writer, "_write", counting_write)
+        for _ in range(65):  # all queued before the drain task first runs: 64 + 1
+            writer.submit(_record())
         await writer.close()
 
-        assert _written_request_ids(tmp_path) == [43]
-        assert writer.dropped_records == 2, "every record in the failed batch counts as dropped"
-        assert any(
-            "Dropped 2 performance metrics record(s) that failed to write (RuntimeError" in message
-            # The traceback shows where the write failed.
-            and "Traceback (most recent call last)" in message
-            and "write_failing_once" in message
-            for message in logged_errors
-        )
-
-    def test_unexpected_errors_are_logged_first_then_every_thousandth(self, logged_errors):
-        writer = PerfMetricsJsonlWriter(None, "test")
-        logged_at = []
-        for count in range(1, 2001):
-            for stage in ("serialize", "write"):
-                num_logged = len(logged_errors)
-                writer._drop_after_unexpected_error(1, stage, RuntimeError("failed"))
-                if len(logged_errors) > num_logged:
-                    logged_at.append((stage, count))
-
-        assert logged_at == [
-            (stage, count) for count in (1, 1000, 2000) for stage in ("serialize", "write")
-        ]
-        assert writer.dropped_records == 4000
-
-    @pytest.mark.asyncio
-    async def test_close_still_cancels_a_stuck_write(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(perf_metrics_module, "_WRITER_SHUTDOWN_TIMEOUT_SECONDS", 0.1)
-        writer = PerfMetricsJsonlWriter(str(tmp_path), "test")
-        await writer.start()
-        entered = threading.Event()
-        release = threading.Event()
-
-        def stuck_write(data):
-            entered.set()
-            release.wait(timeout=5)
-
-        monkeypatch.setattr(writer, "_write", stuck_write)
-        writer.submit(_record())
-        await _wait_until(entered.is_set)
-        task = writer._task
-        try:
-            await writer.close()
-        finally:
-            release.set()
-
-        assert task.cancelled(), "close() must still be able to cancel a stuck writer task"
+        assert appends == [64, 1]
+        assert _written_request_ids(tmp_path) == [42] * 65

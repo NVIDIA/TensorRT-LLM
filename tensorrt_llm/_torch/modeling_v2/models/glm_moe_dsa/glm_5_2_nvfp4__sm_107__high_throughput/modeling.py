@@ -12,12 +12,14 @@ from transformers import PretrainedConfig
 from tensorrt_llm._torch.attention.attention import maybe_allgather_for_helix_cp
 from tensorrt_llm._torch.attention.backends import AttentionMetadata
 from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
+from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph, ReturnRoutedExperts, Sleep
+from tensorrt_llm._torch.moe.core.mega_moe.workspace import SymmWorkspace
 from tensorrt_llm._torch.speculative import SpecMetadata
 from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 
 from . import weights as _weights
 from ._model import Glm52Model, setup_aliases
+from ._mtp_config import supports_sleep
 from ._speculative import Glm52SpecDecOneEngineForCausalLM
 from .ops.gemm.low_m import install_low_m_methods
 
@@ -28,6 +30,7 @@ def _breakable_prefill_cuda_graph(feature: PrefillCudaGraph) -> bool:
 
 
 @PrefillCudaGraph.supported(when=_breakable_prefill_cuda_graph)
+@Sleep.supported(when=supports_sleep)
 class PrefillTarget:
     """Run the decoder stack for context requests and mixed batches."""
 
@@ -60,6 +63,7 @@ def _decode_left_uncompiled(feature: PrefillCudaGraph) -> bool:
 
 
 @PrefillCudaGraph.supported(when=_decode_left_uncompiled)
+@Sleep.supported(when=supports_sleep)
 class DecodeTarget:
     """Run generation-only steps through the target's decoder layers."""
 
@@ -134,6 +138,10 @@ class ModelingV2Glm52Nvfp4Sm107HighThroughput(
     """A GLM-owned decoder and MTP stack with DEP4/DEP16 checkpoint and KV layouts."""
 
     supports_nvfp4_kv_cache = True
+    opt_in_feature_checks = (ReturnRoutedExperts, Sleep)
+    sleep_blocked_reason = SymmWorkspace.CHECKPOINT_BLOCKED_REASON
+    # The owner-worklist gather consumes 320-byte residual KV rows.
+    prefers_nvfp4_mla_residual_layout = True
     #: The step targets ``_select_target`` hands the steps to.
     step_targets = (PrefillTarget, DecodeTarget)
 

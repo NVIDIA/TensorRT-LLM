@@ -16,7 +16,6 @@
 import asyncio
 import errno
 import json
-import os
 import time
 import traceback
 from abc import ABC, abstractmethod
@@ -44,11 +43,13 @@ from tensorrt_llm._utils import AdjustedSteadyClock
 from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
 from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.logger import logger
+from tensorrt_llm.serve import envs
 from tensorrt_llm.serve.conversation_id import get_request_conversation_id
 from tensorrt_llm.serve.disagg_auth import (
     build_internal_disagg_auth_headers,
     build_subagent_affinity_headers,
     request_requires_internal_disagg_auth,
+    sanitize_opaque_state_text,
 )
 from tensorrt_llm.serve.multi_frontend import frontend_of_conversation
 from tensorrt_llm.serve.openai_protocol import (
@@ -64,21 +65,22 @@ from tensorrt_llm.serve.openai_protocol import (
 from tensorrt_llm.serve.perf_metrics import (
     _PERF_METRICS_HEADER_BUDGET_BYTES,
     CTX_CHUNK_METRICS_HEADER,
+    ENGINE_CLOCK_SYNC_HEADER,
     RETURN_METRICS_HEADER,
     SERVER_TIMING_HEADER,
     SSE_METRICS_EVENT,
     START_END_TIME_HEADER,
     STEP_METRICS_HEADER,
     ClientMetricsCollector,
-    adjusted_clock_from_headers,
     build_metrics_record_from_headers,
+    clock_sync_from_headers,
 )
 from tensorrt_llm.serve.responses_utils import (
     ResponseHooks,
     UCompletionResponseOrGenerator,
     get_steady_clock_now_in_seconds,
 )
-from tensorrt_llm.serve.router import ReservationNotFoundError, Router
+from tensorrt_llm.serve.router import ReservationNotFoundError, Router, UnreservedGenerationServer
 
 # yapf: enable
 
@@ -88,8 +90,81 @@ _msgpack_encoder = msgspec.msgpack.Encoder()
 MSGPACK_HEADERS = {"Content-Type": "application/json", "X-TRTLLM-Msgpack": "1"}
 _SSE_DONE_EVENT = b"data: [DONE]\n\n"
 
+
+# A whole [DONE] event, one that starts a line.
+_SSE_DONE_TAIL = b"\n" + _SSE_DONE_EVENT
+
+
 # A Responses stream opens with these events before the model emits anything.
 _RESPONSES_OPENING_EVENTS = frozenset((b"response.created", b"response.in_progress"))
+
+
+# The Responses statuses of a completed turn: incomplete is a token-limit stop.
+_COMPLETED_RESPONSES_STATUSES = frozenset(("completed", "incomplete"))
+
+
+class _TurnEndScan:
+    """How a stream's turn ended, for a router that sizes turns.
+
+    `status` is "error" once an in-band error event starts, which a chat or completions worker sends
+    before [DONE]. For a Responses stream it is the status in the terminal event's payload, once the
+    whole event has passed; a cancelled response also ends in `response.completed`. Only frames that
+    start at a frame boundary count.
+    """
+
+    # JSON payloads escape newlines, so these match only at a frame boundary.
+    _ERROR_START = b'\n\ndata: {"error": '
+    _STARTS = (
+        _ERROR_START,
+        *(
+            f"\n\nevent: response.{kind}\n".encode()
+            for kind in ("completed", "incomplete", "failed")
+        ),
+    )
+    _END = b"\n\n"
+    _START_TAIL = max(len(start) for start in _STARTS) - 1
+
+    def __init__(self) -> None:
+        # The stream start counts as a frame boundary.
+        self._tail = b"\n\n"
+        # The terminal event once it has started, from its event line's newline on.
+        self._frame: Optional[bytes] = None
+        self.status: Optional[str] = None
+
+    def feed(self, chunk: bytes) -> None:
+        if self.status is not None:
+            return
+        if self._frame is None:
+            text = self._tail + chunk
+            found = [(at, start) for start in self._STARTS if (at := text.find(start)) >= 0]
+            if not found:
+                self._tail = text[-self._START_TAIL :]
+                return
+            at, start = min(found)
+            if start == self._ERROR_START:
+                self.status = "error"
+                return
+            # The event line's newline can open the closing blank line.
+            self._frame = text[at + len(start) - 1 :]
+        else:
+            self._frame += chunk
+        end = self._frame.find(self._END)
+        if end >= 0:
+            self.status = _terminal_status(self._frame[:end])
+
+
+def _terminal_status(frame: bytes) -> str:
+    """The response status in a Responses terminal event's data, or "" if it has none."""
+    data = b"".join(
+        line[len(b"data: ") :] for line in frame.split(b"\n") if line.startswith(b"data: ")
+    )
+    try:
+        event = json.loads(data)
+    except ValueError:
+        return ""
+    response = event.get("response") if isinstance(event, dict) else None
+    status = response.get("status") if isinstance(response, dict) else None
+    return status if isinstance(status, str) else ""
 
 
 def _has_responses_output_event(chunk: bytes) -> bool:
@@ -264,11 +339,13 @@ class OpenAIClient(ABC):
         request: UCompletionRequest,
         success: bool = True,
         req_id: Optional[int] = None,
+        turn_completed: Optional[bool] = None,
     ) -> None:
         """Finish the request in the router.
 
         ``success`` lets the router distinguish completed vs failed requests
-        (e.g. for routed-block tracking).
+        (e.g. for routed-block tracking). `turn_completed`, given only to a
+        router that sizes turns, overrides it for sizing.
         """
         ...
 
@@ -444,7 +521,7 @@ class OpenAIHttpClient(OpenAIClient):
             timeout=aiohttp.ClientTimeout(total=timeout_secs),
             max_field_size=_PERF_METRICS_HEADER_BUDGET_BYTES,
         )
-        self._no_retry = os.getenv("TRTLLM_DISAGG_NO_RETRY", "0") == "1"
+        self._no_retry = envs.TRTLLM_DISAGG_NO_RETRY
         self._max_retries = 0 if self._no_retry else max_retries
         if self._no_retry:
             logger.info(
@@ -607,22 +684,28 @@ class OpenAIHttpClient(OpenAIClient):
             pinned_dp = request.disaggregated_params
             if pinned_dp is not None:
                 req_id = pinned_dp.disagg_request_id
-        if self._closing:
-            pending_renew = self._pending_renewals.pop(req_id, None) if req_id is not None else None
-            try:
-                await self._stop_reservation_renewal(pending_renew)
-            finally:
-                await self._finish_request(request, success=False, req_id=req_id)
-            raise RuntimeError("OpenAIHttpClient is shutting down")
-        url_server = self._url_server(server, request)
-        url = f"{_server_base_url(url_server)}/{endpoint}"
-        # The routed server's shared port, used if the affinity port refuses.
-        fallback_url = f"{_server_base_url(server)}/{endpoint}" if url_server != server else None
-        # disaggregated_params is None when conditional_disagg bypasses ctx.
-        _dp = request.disaggregated_params
-        _ctx_rid = _dp.ctx_request_id if _dp is not None else None
-        logger.debug(f"Sending {self._role} request {_ctx_rid} to {url}")
-        self._metrics_collector.total_requests.inc()
+        reserved = not isinstance(server, UnreservedGenerationServer)
+        try:
+            if self._closing:
+                raise RuntimeError("OpenAIHttpClient is shutting down")
+            url_server = self._url_server(server, request)
+            url = f"{_server_base_url(url_server)}/{endpoint}"
+            # The routed server's shared port, used if the affinity port refuses.
+            fallback_url = (
+                f"{_server_base_url(server)}/{endpoint}" if url_server != server else None
+            )
+            # disaggregated_params is None when conditional_disagg bypasses ctx.
+            _dp = request.disaggregated_params
+            _ctx_rid = _dp.ctx_request_id if _dp is not None else None
+            logger.debug(f"Sending {self._role} request {_ctx_rid} to {url}")
+            self._metrics_collector.total_requests.inc()
+        except BaseException:
+            if reserved:
+                try:
+                    await self.stop_reservation_renewal(req_id)
+                finally:
+                    await self._finish_request(request, success=False, req_id=req_id)
+            raise
         if request.stream:
             resp_generator = self._stream_with_cleanup(
                 server,
@@ -638,9 +721,11 @@ class OpenAIHttpClient(OpenAIClient):
             await resp_generator.__anext__()
             return resp_generator
         success = False
-        renew_task = self._pending_renewals.pop(req_id, None) if req_id is not None else None
+        response = None
+        renew_task = (
+            self._pending_renewals.pop(req_id, None) if reserved and req_id is not None else None
+        )
         try:
-            response = None
             async with aclosing(
                 self._post_with_retry(server, url, request, hooks, req_id, fallback_url)
             ) as response_generator:
@@ -655,12 +740,37 @@ class OpenAIHttpClient(OpenAIClient):
             success = True
             return response
         finally:
+            turn_completed = self._turn_completed(
+                request, response.status if isinstance(response, ResponsesResponse) else None
+            )
             try:
                 await self._stop_reservation_renewal(renew_task)
             finally:
                 if not success:
                     self._metrics_collector.error_requests.inc()
-                await self._finish_request(request, success=success, req_id=req_id)
+                await self._finish_request(
+                    request,
+                    success=success,
+                    req_id=req_id,
+                    turn_completed=turn_completed,
+                    reserved=reserved,
+                )
+
+    def _sizes_turns(self) -> bool:
+        """Whether the router sizes turns, and so takes turn_completed."""
+        return getattr(self._router, "sizes_turns", False) is True
+
+    def _turn_completed(self, request: UCompletionRequest, status: Optional[str]) -> Optional[bool]:
+        """Whether the turn completed, for a router that sizes turns; else None.
+
+        A Responses turn completes with status completed or incomplete (a token limit). Any other
+        turn does not complete after an in-band error; otherwise None leaves it to the success.
+        """
+        if not self._sizes_turns():
+            return None
+        if isinstance(request, ResponsesRequest):
+            return status in _COMPLETED_RESPONSES_STATUSES
+        return False if status == "error" else None
 
     def _reservation_renewal_interval_s(self) -> Optional[float]:
         interval = getattr(self._router, "reservation_renewal_interval_s", None)
@@ -795,21 +905,36 @@ class OpenAIHttpClient(OpenAIClient):
     ) -> AsyncGenerator[Any, None]:
         success = False
         renew_task: Optional[asyncio.Task[None]] = None
+        # The previous reads' last bytes, enough to find a [DONE] split across reads; the stream
+        # start counts as a line start.
+        tail = b"\n"
+        keep = len(_SSE_DONE_TAIL) - 1
+        # Only a router that sizes turns reads how the turn ended.
+        turn_scan = _TurnEndScan() if self._sizes_turns() else None
+        reserved = not isinstance(server, UnreservedGenerationServer)
         try:
-            renew_task = self._take_or_start_reservation_renewal(
-                request, req_id, started_at=placement_started_at
-            )
+            if reserved:
+                renew_task = self._take_or_start_reservation_renewal(
+                    request, req_id, started_at=placement_started_at
+                )
             # Consumed by _send_request, before the caller sees this generator.
             yield None
             async with aclosing(
                 self._post_with_retry(server, url, request, hooks, req_id, fallback_url)
             ) as response_generator:
                 async for chunk in response_generator:
-                    if chunk == _SSE_DONE_EVENT:
-                        success = True
+                    # A stream that has carried a whole [DONE] succeeded, whatever follows it.
+                    if not success:
+                        success = _SSE_DONE_TAIL in chunk or _SSE_DONE_TAIL in tail + chunk[:keep]
+                        tail = chunk[-keep:] if len(chunk) >= keep else (tail + chunk)[-keep:]
+                    if turn_scan is not None:
+                        turn_scan.feed(chunk)
                     yield chunk
             success = True
         finally:
+            turn_completed = self._turn_completed(
+                request, None if turn_scan is None else turn_scan.status
+            )
             try:
                 await self._stop_reservation_renewal(renew_task)
             finally:
@@ -817,7 +942,13 @@ class OpenAIHttpClient(OpenAIClient):
                 # and cancellation. Individual HTTP attempts must not release it.
                 if not success:
                     self._metrics_collector.error_requests.inc()
-                await self._finish_request(request, success=success, req_id=req_id)
+                await self._finish_request(
+                    request,
+                    success=success,
+                    req_id=req_id,
+                    turn_completed=turn_completed,
+                    reserved=reserved,
+                )
 
     async def _post_with_retry(
         self,
@@ -867,6 +998,7 @@ class OpenAIHttpClient(OpenAIClient):
         # attempt that reaches self._max_retries.
         _TRANSIENT_TCP_BUDGET = 0 if self._no_retry or is_remote_tail_handoff else 5
         loop_max = max(max_retries, _TRANSIENT_TCP_BUDGET) + 1
+        reserved = not isinstance(server, UnreservedGenerationServer)
         # A generation leg takes its prompt KV cache from the context server's
         # send session named by disagg_request_id.
         is_generation_leg = (
@@ -877,7 +1009,7 @@ class OpenAIHttpClient(OpenAIClient):
         affinity_refusals = 0
         for attempt in range(loop_max + (fallback_url is not None)):
             retry = attempt - affinity_refusals
-            if retry > 0:
+            if retry > 0 and reserved:
                 await self._router.renew_request(request, req_id=req_id)
             # A retried request gets a new disagg_request_id so it cannot collide
             # with the abandoned attempt on the worker. A generation leg keeps its
@@ -898,8 +1030,8 @@ class OpenAIHttpClient(OpenAIClient):
             headers.update(self._get_request_headers(request))
             response_started = False
             streaming_status_rejected = False
+            lines_yielded = 0
             try:
-                lines_yielded = 0
                 start_time = get_steady_clock_now_in_seconds()
                 async with self._post(
                     url,
@@ -909,9 +1041,10 @@ class OpenAIHttpClient(OpenAIClient):
                 ) as http_response:
                     response_started = True
                     response_clock = AdjustedSteadyClock()
+                    http_clock_error_bound_s: Optional[float] = None
                     if self._request_perf_metrics:
                         destination_time = get_steady_clock_now_in_seconds()
-                        response_clock = adjusted_clock_from_headers(
+                        response_clock, http_clock_error_bound_s = clock_sync_from_headers(
                             http_response.headers, start_time, destination_time
                         )
                     content_type = http_response.headers.get("Content-Type", "")
@@ -930,6 +1063,7 @@ class OpenAIHttpClient(OpenAIClient):
                             role,
                             request_id=request_id,
                             adjusted_clock=response_clock,
+                            http_error_bound_s=http_clock_error_bound_s,
                         )
                         if hooks and response_metrics:
                             hooks.on_perf_metrics(
@@ -975,6 +1109,7 @@ class OpenAIHttpClient(OpenAIClient):
                                 hooks,
                                 req_id,
                                 response_clock,
+                                http_clock_error_bound_s,
                             )
                         ) as response_generator:
                             async for line in response_generator:
@@ -1010,20 +1145,22 @@ class OpenAIHttpClient(OpenAIClient):
                 # to carry the response body up; the retry budget here is meant
                 # for transport failures, not for server-side rejections.
                 # 408 and 429 are transient, not deterministic: keep them retryable.
+                safe_error = sanitize_opaque_state_text(str(e))
+                safe_tb = sanitize_opaque_state_text(traceback.format_exc())
                 if (
                     isinstance(e, aiohttp.ClientResponseError)
                     and 400 <= e.status < 500
                     and e.status not in (408, 429)
                 ):
                     logger.error(
-                        f"Client error to {url}: {e} - not retrying, {e.status} is deterministic",
-                        traceback.format_exc(),
+                        f"Client error to {url}: {safe_error} - not retrying, {e.status} is deterministic",
+                        safe_tb,
                     )
                     raise
                 if lines_yielded > 0:
                     logger.error(
-                        f"Client error to {url}: {e} - cannot retry since {lines_yielded} lines were yielded",
-                        traceback.format_exc(),
+                        f"Client error to {url}: {safe_error} - cannot retry since {lines_yielded} lines were yielded",
+                        safe_tb,
                     )
                     raise
                 # Once the generation server may have accepted a generation leg,
@@ -1035,9 +1172,9 @@ class OpenAIHttpClient(OpenAIClient):
                     response_started or not isinstance(e, _GENERATION_LEG_RETRYABLE_ERRORS)
                 ):
                     logger.error(
-                        f"Client error to {url}: {e} - not retrying a generation request "
+                        f"Client error to {url}: {safe_error} - not retrying a generation request "
                         "the generation server may have accepted",
-                        traceback.format_exc(),
+                        safe_tb,
                     )
                     raise
                 # ServerDisconnectedError and connection resets can result from
@@ -1055,20 +1192,22 @@ class OpenAIHttpClient(OpenAIClient):
                     effective_max = max(max_retries, _TRANSIENT_TCP_BUDGET)
                 if retry >= effective_max:
                     logger.error(
-                        f"Client error to {url}: {e} - last retry {retry} of {effective_max}failed",
-                        traceback.format_exc(),
+                        f"Client error to {url}: {safe_error} - last retry {retry} of {effective_max}failed",
+                        safe_tb,
                     )
                     raise
                 logger.error(
-                    f"{self._role} client error to {url}: {e} - retry {retry} of {effective_max}",
-                    traceback.format_exc(),
+                    f"{self._role} client error to {url}: {safe_error} - retry {retry} of {effective_max}",
+                    safe_tb,
                 )
-                await self._router.renew_request(request, req_id=req_id)
+                if reserved:
+                    await self._router.renew_request(request, req_id=req_id)
                 await asyncio.sleep(self._retry_interval_sec)
                 self._metrics_collector.retry_requests.inc()
             except Exception as e:
                 logger.error(
-                    f"Unexpected error while processing {self._role} request to {url}: {e}"
+                    f"Unexpected error while processing {self._role} request to {url}: "
+                    f"{sanitize_opaque_state_text(str(e))}"
                 )
                 raise
 
@@ -1081,6 +1220,7 @@ class OpenAIHttpClient(OpenAIClient):
         hooks: Optional[ResponseHooks] = None,
         req_id: Optional[int] = None,
         response_clock: Optional[AdjustedSteadyClock] = None,
+        http_clock_error_bound_s: Optional[float] = None,
     ) -> AsyncGenerator[Any, None]:
         assert request.stream, "Request is not streaming"
         assert "text/event-stream" in http_response.headers.get("Content-Type", ""), (
@@ -1088,6 +1228,7 @@ class OpenAIHttpClient(OpenAIClient):
         )
         # Also read by the except block below.
         pending = b""
+        metrics_event = b""
         try:
             last_token_time = start_time
             chunk_count = 0
@@ -1096,7 +1237,6 @@ class OpenAIHttpClient(OpenAIClient):
             awaiting_output = isinstance(request, ResponsesRequest)
             marker = f"event: {SSE_METRICS_EVENT}\n".encode()
             event_delimiter = b"\n\n"
-            metrics_event = b""
             async for chunk in http_response.content.iter_any():
                 now_time = get_steady_clock_now_in_seconds()
                 if awaiting_output and chunk:
@@ -1138,12 +1278,13 @@ class OpenAIHttpClient(OpenAIClient):
                 await asyncio.sleep(0)
 
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            safe_error = sanitize_opaque_state_text(str(e))
             if not pending.startswith(_SSE_DONE_EVENT):
-                logger.error(f"{self._role} client {server} error: {e}")
+                logger.error(f"{self._role} client {server} error: {safe_error}")
                 raise
             # The upstream broke after [DONE], while its trailing metrics event was
             # arriving. The client has every token, so end its stream normally.
-            logger.warning(f"{self._role} client {server} error after [DONE]: {e}")
+            logger.warning(f"{self._role} client {server} error after [DONE]: {safe_error}")
             # Forward only the held [DONE]; drop any partial metrics trailer.
             pending = _SSE_DONE_EVENT
 
@@ -1161,6 +1302,7 @@ class OpenAIHttpClient(OpenAIClient):
                         START_END_TIME_HEADER,
                         STEP_METRICS_HEADER,
                         CTX_CHUNK_METRICS_HEADER,
+                        ENGINE_CLOCK_SYNC_HEADER,
                     ):
                         if header in headers and not isinstance(headers[header], str):
                             raise TypeError(f"perf metrics header {header} must be a string")
@@ -1168,6 +1310,7 @@ class OpenAIHttpClient(OpenAIClient):
                         headers,
                         _metrics_phase(self._role),
                         adjusted_clock=response_clock,
+                        http_error_bound_s=http_clock_error_bound_s,
                     )
                 except (TypeError, ValueError) as error:
                     logger.warning("Ignoring malformed perf metrics event: %s", error)
@@ -1191,13 +1334,20 @@ class OpenAIHttpClient(OpenAIClient):
         request: UCompletionRequest,
         success: bool = True,
         req_id: Optional[int] = None,
+        turn_completed: Optional[bool] = None,
+        *,
+        reserved: bool = True,
     ) -> None:
         self._metrics_collector.completed_requests.inc()
+        if not reserved:
+            return
+        # Only a router that sizes turns takes turn_completed.
+        extra = {} if turn_completed is None else {"turn_completed": turn_completed}
         if req_id is None:
-            await self._router.finish_request(request, self._session, success=success)
+            await self._router.finish_request(request, self._session, success=success, **extra)
         else:
             await self._router.finish_request(
-                request, self._session, success=success, req_id=req_id
+                request, self._session, success=success, req_id=req_id, **extra
             )
 
     async def shutdown(self) -> None:

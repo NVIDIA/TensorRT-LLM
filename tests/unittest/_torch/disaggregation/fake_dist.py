@@ -17,11 +17,14 @@ that patch ``time.monotonic``.
 
 import copy
 import threading
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
 from tensorrt_llm._torch.distributed.communicator import ReduceOp
+
+if TYPE_CHECKING:
+    from tensorrt_llm.mapping import Mapping
 
 
 class FakeDistTimeout(AssertionError):
@@ -112,13 +115,17 @@ class _Rendezvous:
 class FakeDistRank:
     """The ``dist`` object one rank hands to its coordinator.
 
-    Models only what the coordinator uses: a single pipeline / context-parallel
-    stage, TP collectives over the rank's TP group and ``allreduce`` over the
-    world. Every call is appended to ``calls`` as ``(collective, payload)``
+    Models a single pipeline / context-parallel stage. Each rank runs TP collectives
+    within its TP group and broadcasts or reduces across the world.
+    Every call is appended to ``calls`` as ``(collective, payload)``
     with the payload as the caller passed it, including calls a single-rank
     group answers locally.
     """
 
+    pp_rank: int
+    cp_rank: int
+    mapping: "Mapping"
+    has_pp = False
     pp_size = 1
 
     def __init__(self, group: "FakeDistGroup", rank: int) -> None:
@@ -129,6 +136,24 @@ class FakeDistRank:
         self.cp_size = group.cp_size
         self.tp_rank = rank % group.tp_size
         self.calls: List[Tuple[str, Any]] = []
+
+    def broadcast(self, value: object, root: int = 0, prefer_cpu: bool = False) -> object:
+        return self._gather(
+            self._group.world_rendezvous(),
+            "broadcast",
+            value,
+            label=f"broadcast(root={root}, prefer_cpu={prefer_cpu})",
+        )[root]
+
+    def broadcast_int64(
+        self, value: list[int], root: int = 0, *, prefer_cpu: bool = False
+    ) -> list[int]:
+        return self._gather(
+            self._group.world_rendezvous(),
+            "broadcast_int64",
+            value,
+            label=f"broadcast_int64(root={root}, prefer_cpu={prefer_cpu})",
+        )[root]
 
     def tp_allgather(self, obj, *, small_payload: bool = False) -> list:
         return self._gather(self._group.tp_rendezvous(self.rank), "tp_allgather", obj)

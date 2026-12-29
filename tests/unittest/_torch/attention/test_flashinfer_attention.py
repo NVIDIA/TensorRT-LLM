@@ -148,6 +148,8 @@ class TestFlashInferAttention(unittest.TestCase):
             self.skipTest("CUDA is required for FlashInfer metadata")
 
         class FakeHybridManager:
+            get_buffers: mock.Mock
+            get_batch_cache_indices_flat: mock.Mock
             blocks_in_primary_pool = 4
             max_blocks_per_seq = 4
             tokens_per_block = 32

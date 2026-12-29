@@ -2,6 +2,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Tests for MultimodalRuntimeData cumsum math and the flat-mask producer."""
 
+import sys
 from types import SimpleNamespace
 from typing import get_args
 from unittest.mock import patch
@@ -28,8 +29,156 @@ from tensorrt_llm.inputs.registry import (
     create_input_processor_with_hash,
     maybe_compute_mm_embed_cumsum,
 )
+from tensorrt_llm.inputs.video import (
+    VideoFrameSampler,
+    VideoSamplingSpec,
+    VideoSource,
+    bind_video_frame_plan,
+    plan_video_frames,
+    prepare_video_inputs,
+)
 
 pytestmark = pytest.mark.cpu_only
+
+
+class _FixedSampler(VideoFrameSampler):
+    def __init__(self, indices: list[int]) -> None:
+        super().__init__()
+        self.indices = indices
+
+    def select(self, *_: object) -> list[int]:
+        return self.indices
+
+
+def test_video_sampling_spec_reads_null_nested_options_as_omitted() -> None:
+    flat = VideoSamplingSpec.from_kwargs({"num_frames": 4})
+    assert flat == VideoSamplingSpec.from_kwargs({"num_frames": 4, "videos_kwargs": None})
+    assert flat == VideoSamplingSpec.from_kwargs({"videos_kwargs": {"num_frames": 4}})
+    with pytest.raises(ValueError, match="videos_kwargs must be a mapping"):
+        VideoSamplingSpec.from_kwargs({"num_frames": 4, "videos_kwargs": [4]})
+
+
+def test_null_video_metadata_preserves_attached_source_timing() -> None:
+    metadata = {"fps": 30, "total_num_frames": 20, "frames_indices": [0, 5, 10, 15]}
+    video = VideoData(np.zeros((4, 2, 2, 3), dtype=np.uint8), metadata=metadata)
+
+    _, omitted = prepare_video_inputs([video], {})
+    _, explicit_null = prepare_video_inputs([video], {"video_metadata": None})
+
+    assert explicit_null == omitted
+    assert omitted["video_metadata"][0]["frames_indices"] == [0, 5, 10, 15]
+    assert omitted["video_metadata"][0]["fps"] == 30
+
+
+def test_clock_only_video_metadata_keeps_source_indices() -> None:
+    indices = np.linspace(0, 299, 10, dtype=int).tolist()
+    metadata = {"total_num_frames": 300, "fps": 25.0, "duration": 12.0, "frames_indices": indices}
+    video = VideoData(np.zeros((10, 2, 2, 3), dtype=np.uint8), metadata=metadata)
+    sampling = SimpleNamespace(do_sample_frames=True)
+
+    frames, prepared = prepare_video_inputs(
+        [video], {"video_metadata": {"fps": 30}}, sampling, _FixedSampler([0, 3, 6, 9])
+    )
+
+    assert len(frames[0]) == 10
+    record = prepared["video_metadata"][0]
+    assert (record["total_num_frames"], record["fps"], record["duration"]) == (300, 30, None)
+    assert record["frames_indices"] == indices
+
+
+def test_sparse_video_metadata_without_source_count() -> None:
+    metadata = {"fps": 30.0, "frames_indices": [0, 30, 60]}
+    video = VideoData(np.zeros((3, 2, 2, 3), dtype=np.uint8), metadata=metadata)
+
+    _, prepared = prepare_video_inputs([video], {})
+
+    record = prepared["video_metadata"][0]
+    assert (record["total_num_frames"], record["frames_indices"]) == (61, [0, 30, 60])
+
+
+def test_predecoded_video_selector_rejects_negative_indices_and_allows_repeats() -> None:
+    video = VideoData(np.arange(24, dtype=np.uint8).reshape(2, 2, 2, 3), metadata={})
+    options = {"num_frames": 2}
+    component = SimpleNamespace()
+    with pytest.raises(ValueError, match="ordered integers"):
+        prepare_video_inputs([video], options, component, _FixedSampler([-1]))
+
+    frames, prepared = prepare_video_inputs([video], options, component, _FixedSampler([0, 0]))
+    np.testing.assert_array_equal(frames[0], video.frames[[0, 0]])
+    assert prepared["video_metadata"][0]["frames_indices"] == [0, 0]
+
+
+def _declared_video_rule(model: str) -> tuple[object, VideoFrameSampler]:
+    from transformers.models.gemma4.video_processing_gemma4 import Gemma4VideoProcessor
+    from transformers.models.qwen2_vl.video_processing_qwen2_vl import Qwen2VLVideoProcessor
+    from transformers.models.qwen3_vl.video_processing_qwen3_vl import Qwen3VLVideoProcessor
+
+    from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
+
+    if model == "glm5-next":
+        # The pinned Transformers has no GLM5-Next class. These are its checkpoint values.
+        component = SimpleNamespace(do_sample_frames=True, fps=2.0, max_duration=0, max_frames=2048)
+        return component, Glm5NextInputProcessor.video_frame_sampler
+    component = {
+        "qwen2.5": lambda: Qwen2VLVideoProcessor(do_sample_frames=True),
+        "qwen3": Qwen3VLVideoProcessor,
+        "gemma4": Gemma4VideoProcessor,
+    }[model]()
+    return component, VideoFrameSampler()
+
+
+@pytest.mark.parametrize("model", ["qwen2.5", "qwen3", "gemma4", "glm5-next"])
+def test_encoded_and_decoded_videos_share_one_frame_plan(model: str) -> None:
+    from transformers.video_utils import VideoMetadata
+
+    component, sampler = _declared_video_rule(model)
+    select = bind_video_frame_plan(component, sampler, VideoSamplingSpec())
+    assert select is not None
+    # A complete decoded clip delivers the frames that the loader decodes from the file,
+    # also when its record has only the FPS.
+    indices = select(90, 30.0, 90)
+    full = {"total_num_frames": 90, "fps": 30.0, "duration": 3.0, "frames_indices": [*range(90)]}
+    for record in (full, {"fps": 30.0}):
+        clip = VideoData(np.arange(90, dtype=np.uint8).reshape(90, 1, 1, 1), record)
+        frames, prepared = prepare_video_inputs([clip], {}, component, sampler)
+        assert prepared["video_metadata"][0]["frames_indices"] == indices
+        assert frames[0].reshape(-1).tolist() == indices
+    # A rate needs the source clock. A clip without one keeps its frames, unless the HF rule
+    # has a default clock (Qwen3-VL assumes 24 FPS).
+    clip = VideoData(np.zeros((90, 1, 1, 1), np.uint8), {})
+    _, prepared = prepare_video_inputs([clip], {"fps": 2}, component, sampler)
+    assert (len(prepared["video_metadata"][0]["frames_indices"]) == 90) == (model != "qwen3")
+    if model in ("qwen3", "gemma4"):
+        # The checkpoint target gives HF's own frames. Qwen2-VL's HF rule has no default target.
+        source = VideoMetadata(total_num_frames=90, fps=30.0)
+        assert indices == component.sample_frames(source).tolist()
+    # The cap bounds a forged source count, at a cost that follows the selected frames.
+    indices = select(np.iinfo(np.int32).max, 30.0, 8)
+    assert 0 < len(indices) <= 8 and indices == sorted(indices)
+    if model != "qwen3":
+        # A rate whose frame count is past the float range stops at the cap. Qwen3-VL's HF
+        # rule converts that count itself.
+        top = VideoSamplingSpec(fps=sys.float_info.max)
+        assert len(bind_video_frame_plan(component, sampler, top)(90, 30.0, 8)) == 8
+    # With sampling off, the loader keeps its uniform schedule.
+    off = VideoSamplingSpec(do_sample_frames=False)
+    assert bind_video_frame_plan(component, sampler, off) is None
+    uniform = np.linspace(0, 89, 10, dtype=int).tolist()
+    assert plan_video_frames(component, sampler, off, VideoSource(90, 30.0), 10) == uniform
+
+
+def test_float_step_rule_keeps_its_own_frame_count() -> None:
+    from transformers.models.qwen2_vl.video_processing_qwen2_vl import Qwen2VLVideoProcessor
+
+    # HF's Qwen2-VL rule steps through the source in floats and can emit the source end as
+    # one frame more than it counted: 14 frames of 230 at 30 FPS for a 2 FPS target.
+    component, sampler = Qwen2VLVideoProcessor(), VideoFrameSampler()
+    expected = [0, 16, 32, 49, 65, 82, 98, 115, 131, 147, 164, 180, 197, 213]
+    select = bind_video_frame_plan(component, sampler, VideoSamplingSpec(fps=2))
+    assert select(230, 30.0, 64) == expected
+    clip = VideoData(np.zeros((230, 1, 1, 1), np.uint8), {"fps": 30.0})
+    _, prepared = prepare_video_inputs([clip], {"fps": 2}, component, sampler)
+    assert prepared["video_metadata"][0]["frames_indices"] == expected
 
 
 @pytest.mark.parametrize("axis", [0, 1, -1])
@@ -1009,6 +1158,61 @@ def test_unserializable_mm_processor_kwargs_disable_persistent_cache_keying():
     )
 
     assert extra["multimodal_data"]["mm_processor_kwargs_hash"] is None
+
+
+def test_ignored_video_metadata_keeps_hashing_enabled() -> None:
+    class Processor(_KwargsHashFakeProcessor):
+        multimodal_hashing_supported = None
+
+        def get_num_tokens_per_video(self, **kwargs: object) -> int:
+            return 2
+
+    processor = Processor()
+    process = create_input_processor_with_hash(processor, encoder_cache_enabled=True)
+    inputs = {
+        "prompt": "unused",
+        "multi_modal_data": {"video": [VideoData(np.zeros((2, 4, 4, 3), np.uint8), {})]},
+        "mm_processor_kwargs": {"video_metadata": {"fps": object()}},
+    }
+    _, first = process(inputs, None)
+    inputs["mm_processor_kwargs"] = {"video_metadata": []}
+    _, second = process(inputs, None)
+    assert processor.multimodal_hashing_supported is True
+    assert first["multimodal_data"]["mm_processor_kwargs_hash"] is None
+    assert second["multimodal_data"]["mm_processor_kwargs_hash"] is None
+    assert (
+        first["multimodal_input"].multimodal_hashes != second["multimodal_input"].multimodal_hashes
+    )
+    inputs["mm_processor_kwargs"] = {}
+    _, valid = process(inputs, None)
+    assert valid["multimodal_data"]["mm_processor_kwargs_hash"] is not None
+
+
+def test_video_option_spellings_share_one_item_hash() -> None:
+    class Processor(_KwargsHashFakeProcessor):
+        def get_num_tokens_per_video(self, **kwargs: object) -> int:
+            return 2
+
+    process = create_input_processor_with_hash(Processor(), encoder_cache_enabled=True)
+
+    def keys(options: dict) -> tuple:
+        video = VideoData(np.zeros((2, 4, 4, 3), np.uint8), {})
+        inputs = {"prompt": "", "multi_modal_data": {"video": [video]}}
+        _, extra = process({**inputs, "mm_processor_kwargs": options}, None)
+        data = extra["multimodal_data"]
+        return extra["multimodal_input"].multimodal_hashes, data["mm_processor_kwargs_hash"]
+
+    assert keys({"num_frames": 4}) == keys({"videos_kwargs": {"num_frames": 4}})
+    assert keys({"do_sample_frames": None}) == keys({"videos_kwargs": {"do_sample_frames": False}})
+    # Null or empty options leave the item hash as it is without options.
+    assert keys({"videos_kwargs": None}) == keys({"video_metadata": None}) == keys({})
+    assert keys({"num_frames": 4}) != keys({})
+    # With a videos_kwargs mapping, HF does not apply the direct options to videos.
+    resize = {"do_resize": False}
+    assert keys({**resize, "fps": 2}) != keys({**resize, "videos_kwargs": {"fps": 2}})
+    assert keys(resize) != keys({**resize, "videos_kwargs": {}})
+    # A processor outside the video contract still reads an fps too large for a float.
+    assert keys({"fps": 10**400})[0] != keys({})[0]
 
 
 def test_disabled_encoder_cache_skips_mm_processor_kwargs_hash():

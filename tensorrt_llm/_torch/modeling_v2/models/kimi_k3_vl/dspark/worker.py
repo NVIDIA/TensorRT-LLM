@@ -1222,6 +1222,16 @@ class K3DFlashWorker(SpecWorkerBase):
     def target_vocab_parallel_head(self) -> Optional[K3VocabParallelHead]:
         return None if self._vocab_parallel is None else self._vocab_parallel.head
 
+    def target_logprobs_unsupported_reason(self) -> Optional[str]:
+        """Once the target head is bound for vocab-parallel selection the worker is handed this rank's shard in a
+        ``K3VocabShardedLogits``, which the target-logprob scorer does not read."""
+        if self.target_vocab_parallel_head is not None:
+            return (
+                "Target logprobs are not supported while this model's vocabulary-parallel target head is bound "
+                "(its target logits stay sharded in a K3VocabShardedLogits)."
+            )
+        return None
+
     def target_head_rows(self, hidden_states: torch.Tensor, attn_metadata, spec_metadata):
         """On the ``tail_v2`` path a generation-only batch gathers every token in order (gather
         ids 0..num_tokens-1), so the head reads ``hidden_states`` itself instead of an index copy

@@ -11,7 +11,6 @@ import torch
 from torch.nn import functional as F
 
 from .attention_metadata import attention_step_args
-from .decoder import rms_norm
 
 
 class DraftLayer:
@@ -59,14 +58,21 @@ class DraftLayer:
         weights = core.mtp
         if hidden_states.shape[0] == 0:
             if peer_active:
-                core.moe(weights, hidden_states, hidden_states, sizes, core.tp_reduce)
+                core.moe(
+                    weights,
+                    hidden_states,
+                    hidden_states,
+                    sizes,
+                    core.tp_reduce,
+                    release_placement=False,
+                )
             return hidden_states
         embedding = F.embedding(input_ids.long(), embed_tokens)
         x = core.mm(
             torch.cat(
                 (
-                    rms_norm(embedding, weights["enorm"], core.eps),
-                    rms_norm(hidden_states, weights["hnorm"], core.eps),
+                    core._norm(embedding, weights["enorm"]),
+                    core._norm(hidden_states, weights["hnorm"]),
                 ),
                 dim=-1,
             ),
@@ -77,7 +83,7 @@ class DraftLayer:
         x = x + core.attention(
             local_layer,
             weights,
-            rms_norm(x, weights["norm_in"], core.eps),
+            core._norm(x, weights["norm_in"]),
             step,
             md,
             core.tp_reduce,
@@ -85,9 +91,11 @@ class DraftLayer:
             layer,
         )
         # Both expert paths consume the post-attention state of this ordinary residual block.
-        moe_input = rms_norm(x, weights["pre_moe_norm"], core.eps)
-        x = x + core.moe(weights, moe_input, moe_input, sizes, core.tp_reduce)
-        return rms_norm(x, weights["final_norm"], core.eps)
+        moe_input = core._norm(x, weights["pre_moe_norm"])
+        x = x + core.moe(
+            weights, moe_input, moe_input, sizes, core.tp_reduce, release_placement=False
+        )
+        return core._norm(x, weights["final_norm"])
 
 
 class DraftModel:

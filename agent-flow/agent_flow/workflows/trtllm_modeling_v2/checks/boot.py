@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from ..spec.task_schema import BOOT_KEYS, load_prompts_file
+from ..spec.variants import base_unit, is_variant
 
 #: The image a multimodal unit's boot sends when the task declares none: a
 #: photograph shipped in the repository's own test assets (a git-lfs file),
@@ -120,9 +121,8 @@ def resolve_boot_spec(
     """The boot workload ``unit`` runs, declared in task.yaml.
 
     ``accuracy.boot`` (run-wide keys, with a per-unit entry layered over
-    them) when task.yaml declares it, else the default. A unit whose target
-    implements ``multimodal`` (and whose scope is not ``text_only``) and whose
-    spec sends no image gets the default image prompt appended.
+    them) when task.yaml declares it, else the default. Only the multimodal
+    unit and its variants get an implicit image, not later text workloads.
     """
     accuracy = task_data.get("accuracy") or {}
     block = accuracy.get("boot") if isinstance(accuracy, Mapping) else None
@@ -137,8 +137,10 @@ def resolve_boot_spec(
     else:
         spec = BootSpec()
     implemented = {str(f) for f in (features or ())}
+    own = base_unit(task_data, unit) if unit and is_variant(task_data, unit) else unit
     if (
         "multimodal" in implemented
+        and own in (None, "multimodal")
         and task_data.get("scope", "full") != "text_only"
         and not spec.has_images
     ):

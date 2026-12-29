@@ -277,6 +277,12 @@ public:
         return mUniqLock != nullptr;
     }
 
+    //! Number of pointer-chasing prefetch stages issued before releasing a block group.
+    static constexpr int kReleasePrefetchStages = 5;
+
+    //! Prefetch stage `stage` of this lock's release chain (UniqPageLock -> PageHolder -> Page -> Block).
+    void prefetchForRelease(int stage) const noexcept;
+
 private:
     // Internal helpers that update KvCache page index tables.
     void acquirePageIndex();

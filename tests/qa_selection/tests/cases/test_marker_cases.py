@@ -25,8 +25,14 @@
   places the integration suite puts them.
 """
 
+from typing import TYPE_CHECKING
+
 import pytest
-from conftest import skip_flaky_on_tuesdays, skip_pre_blackwell
+
+if TYPE_CHECKING:
+    from qa_selection.tests.cases.conftest import skip_flaky_on_tuesdays, skip_pre_blackwell
+else:
+    from conftest import skip_flaky_on_tuesdays, skip_pre_blackwell
 
 
 def test_unmarked():

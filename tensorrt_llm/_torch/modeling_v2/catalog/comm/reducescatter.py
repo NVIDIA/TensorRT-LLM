@@ -44,9 +44,10 @@ class Reducescatter(OpWrapper):
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
 
     # deepseek-r1 at dep4 and the gpt-oss default target under attention DP
-    # are the callers, and both always pass `sizes=None`: each pads to a
-    # common height first. The row counts are the full heights an
-    # attention-DP step reduces, which is the rank count times a slice.
+    # pass `sizes=None`: each pads to a common height first. The ergo default
+    # target passes the ranks' row counts when they differ; its cells are in
+    # the op matrix. The row counts are the full heights an attention-DP step
+    # reduces, which is the rank count times a slice.
     CELLS: tuple[Cell, ...] = (
         Cell(
             why="decode: one row per rank after the split, hidden 7168",
@@ -63,8 +64,9 @@ class Reducescatter(OpWrapper):
     )
 
     note = """
-    The ragged form and dtypes other than bf16 work and are exercised by the op
-    matrix, but no shipped target reaches them, so they are not cells. CUDA
+    The ragged form is a target cell of the op matrix and is exercised by its
+    own named check there. Dtypes other than bf16 work and are exercised by the
+    op matrix, but no shipped target reaches them, so they are not cells. CUDA
     graph behaviour is carried by the matrix's own named checks rather than as
     a cell axis.
     """

@@ -13,11 +13,13 @@ import pytest
 
 from tensorrt_llm._torch.attention.backends.interface import GraphVariant
 from tensorrt_llm._torch.distributed.communicator import Distributed
+from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb.balancer import AdaptiveMoeLoadBalancer
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner, KeyType
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import DecoderInputPreparer
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.sampler.sampler_common import SampleType
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
+from tensorrt_llm.llmapi.llm_args import MoeAdaptiveLoadBalancerConfig
 from tensorrt_llm.mapping import Mapping
 
 pytestmark = pytest.mark.cpu_only
@@ -227,6 +229,88 @@ def test_agreed_replay_counts_skip_one_collective_and_are_consumed(variant: str)
     for calls in dist.calls.values():
         assert len(calls) == (2 if variant in ("same", "pard") else 3)
         assert len(calls[-1]) == 5
+
+
+def _context_preparer(dist, rank, runner=None):
+    """An aggregated server's decoder input preparer whose count exchange carries the context
+    requests of every rank (adaptive EPLB, ``gathers_step_contexts``)."""
+    preparer = object.__new__(DecoderInputPreparer)
+    preparer._config = SimpleNamespace(enable_attention_dp=True)
+    preparer.mapping = Mapping(world_size=2, tp_size=2, rank=rank, enable_attention_dp=True)
+    preparer.dist = dist
+    preparer.cuda_graph_runner = runner
+    preparer.gathers_step_contexts = True
+    preparer.step_contexts = None
+    return preparer
+
+
+def _context_balancer(rank):
+    config = MoeAdaptiveLoadBalancerConfig(num_slots=16)
+    config.setup(ep_rank=rank, ep_size=2)
+    return AdaptiveMoeLoadBalancer(ep_rank=rank, ep_size=2, config=config, mapping=None)
+
+
+_SPEC_ATTENTION = SimpleNamespace(
+    get_adp_token_counts=lambda: [4], set_adp_token_counts=lambda columns: columns[0]
+)
+_SPEC = SimpleNamespace(
+    dp_num_tokens=lambda: 4,
+    seq_lens=[2, 2],
+    num_generations=2,
+    runtime_draft_len=1,
+    runtime_tokens_per_gen_step=2,
+)
+
+
+@pytest.mark.parametrize("peer", ["eager", "promoted"])
+def test_a_speculative_step_tells_every_rank_of_a_peers_context_request(peer):
+    """On an aggregated server the speculative count exchange carries one more column, each rank's
+    context requests, a final one-token context promoted into a decode graph included. When only
+    the peer runs one, both ranks leave the step uncounted; the next generation-only step counts
+    again on both. One collective per step, of the same width on both ranks."""
+    dist = _LockstepDist()
+    peer_step = (1, 0) if peer == "eager" else (0, 1)  # its forward's contexts, promoted ones
+    steps = [((0, 0), peer_step), ((0, 0), (0, 0))]
+
+    def iteration(runner, batch):
+        rank = runner.config.mapping.tp_rank
+        preparer = _context_preparer(dist.for_rank(rank), rank)
+        balancer = _context_balancer(rank)
+        seen = []
+        for step in steps:
+            contexts, promoted = step[rank]
+            balancer.observe_scheduled_batch(
+                2, not (contexts or promoted), False, lambda start, stop: (0, 0, 0)
+            )
+            preparer.step_contexts, preparer.promoted_contexts = None, promoted
+            _, spec_counts = preparer._get_all_rank_num_tokens_and_spec_counts(
+                _SPEC_ATTENTION, _SPEC, preparer._step_context_count(contexts)
+            )
+            balancer.observe_step_contexts(preparer.step_contexts, promoted=promoted)
+            seen.append((preparer.step_contexts, len(spec_counts), balancer.recording))
+        return seen
+
+    results = _run_two_ranks(dist, (None, None), ({"rank": 0}, {"rank": 1}), iteration)
+    assert results[0] == results[1] == [([0, 1], 4, False), ([0, 0], 4, True)]
+    for calls in dist.calls.values():
+        assert [len(call) for call in calls] == [6, 6]
+
+
+def test_an_agreed_speculative_replay_runs_no_context_request_on_any_rank():
+    """An agreed uniform replay skips the exchange: no rank runs a context request in it (a batch
+    with a promoted context has no replay key), so every rank's count is zero."""
+    key = SimpleNamespace(batch_size=2, draft_len=1)
+    runner = SimpleNamespace(
+        take_agreed_replay_key=lambda metadata: key, graph_num_tokens=lambda k: 4
+    )
+    dist = SimpleNamespace(tp_cp_allgather_int64=Mock())
+    preparer = _context_preparer(dist, 0, runner)
+    preparer.promoted_contexts = 0
+    _, spec_counts = preparer._get_all_rank_num_tokens_and_spec_counts(
+        _SPEC_ATTENTION, _SPEC, preparer._step_context_count(0)
+    )
+    dist.tp_cp_allgather_int64.assert_not_called()
+    assert preparer.step_contexts == [0, 0] and spec_counts == [[4, 4], [2, 2], [2, 2], [1, 1]]
 
 
 def _assert_payload_types(dist):

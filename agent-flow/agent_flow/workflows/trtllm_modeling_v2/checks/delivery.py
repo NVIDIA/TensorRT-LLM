@@ -14,7 +14,7 @@ from __future__ import annotations
 import ast
 import re
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -25,6 +25,7 @@ from ..infra.git import (
     CommitPolicy,
     CommitPolicyError,
     audit_commits,
+    git_output,
     resolve_base,
 )
 from ..operators.coverage import (
@@ -336,6 +337,47 @@ def _test_check(repo_root: Path, tests_dir: str, label: str, name: str) -> Check
     )
 
 
+#: Why a target's own ``ops/`` entry is not held to a test file named by it.
+TARGET_LOCAL_TEST_ADVISORY = (
+    "advisory for a target's own entry: every test under its target's tests directory runs "
+    "at delivery, whatever it is named"
+)
+
+
+#: Why a gap in a family or catalog entry the branch did not change does not hold delivery.
+UNCHANGED_ENTRY_ADVISORY = (
+    "advisory: the branch does not change this entry or its test; name it in the pull request"
+)
+
+
+def _advisory(check: Check, why: str = TARGET_LOCAL_TEST_ADVISORY) -> Check:
+    """``check`` reported, not owed: a failure passes and says ``why``."""
+    if check.passed:
+        return check
+    return replace(check, passed=True, waived=why)
+
+
+def changed_paths(repo_root: Path, base: str) -> frozenset[str] | None:
+    """Files the branch changed since ``base``, committed or not; ``None`` when git cannot say.
+
+    ``None`` keeps every check owed: an unknown change set never excuses a gap. Rename
+    detection is off, so a file the branch moved counts at its old path as well as its new.
+    """
+    committed = git_output(repo_root, "diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD")
+    pending = git_output(repo_root, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+    if committed is None or pending is None:
+        return None
+    paths = {p for p in committed.split("\0") if p}
+    fields = iter(pending.split("\0"))
+    for field in fields:
+        if len(field) > 3:
+            paths.add(field[3:])
+            if "R" in field[:2] or "C" in field[:2]:
+                paths.add(next(fields, ""))  # the source of a rename or copy
+    paths.discard("")
+    return frozenset(paths)
+
+
 def check_catalog_tests(repo_root: Path, entries: Iterable[tuple[str, str]]) -> list[Check]:
     """Every shared entry has its GPU test, under the name CI matches, driving its cells.
 
@@ -357,9 +399,14 @@ def check_catalog_tests(repo_root: Path, entries: Iterable[tuple[str, str]]) -> 
 def check_model_op_tests(
     repo_root: Path, target_rel: str, ops: Iterable[tuple[str, str, str]]
 ) -> list[Check]:
-    """Every own ``ops/`` entry has its GPU test under the target's mirror of the tests tree."""
+    """Every own ``ops/`` entry has its GPU test under the target's mirror of the tests tree.
+
+    A family's entries are held to it, as shared ones are. A target's own are reported
+    only (:data:`TARGET_LOCAL_TEST_ADVISORY`): their tests may be grouped by domain.
+    """
     own = Path(target_rel.rstrip("/")).name
-    return [
+    local = Path(target_rel.rstrip("/")).parent != Path(MODELING_V2_PACKAGE) / "models"
+    checks = [
         _test_check(
             repo_root,
             entry_tests_dir(category, name, repo_root, owner_rel=target_rel),
@@ -369,6 +416,7 @@ def check_model_op_tests(
         for target_dir, category, name in ops
         if target_dir == own
     ]
+    return [_advisory(check) for check in checks] if local else checks
 
 
 def _family_cache_manager(parts: tuple[str, ...], tree: ast.Module) -> bool:
@@ -396,12 +444,16 @@ def _family_cache_manager(parts: tuple[str, ...], tree: ast.Module) -> bool:
     return found
 
 
-def _dependency_checks(repo_root: Path, target_rel: str) -> list[Check]:
+def _dependency_checks(
+    repo_root: Path, target_rel: str, changed: frozenset[str] | None = None
+) -> list[Check]:
     """Audit static imports within the target, its family and catalog reexports.
 
     This is an import dependency check, not a runtime call graph: dynamic imports
     and runtime mutations of module attributes cannot be proven from this scan.
     Engine/runtime dependencies outside these scopes are deliberately not traversed.
+    With ``changed`` (:func:`changed_paths`), a family or catalog entry the branch
+    changes in neither its file nor its test is reported, not owed.
     """
     target = repo_root / target_rel
     family = target.parent
@@ -556,9 +608,7 @@ def _dependency_checks(repo_root: Path, target_rel: str) -> list[Check]:
     for entry in sorted(entries):
         problems, contract = _entry_problems(entry)
         rel = entry.relative_to(repo_root)
-        checks.append(
-            Check(f"entry:{rel}", not problems, "; ".join(problems) or _contract_detail(contract))
-        )
+        own = entry.is_relative_to(target / MODEL_OPS_DIRNAME)
         if entry.is_relative_to(catalog):
             category = entry.parent.name
             label = f"test:{category}/{entry.stem}"
@@ -573,7 +623,25 @@ def _dependency_checks(repo_root: Path, target_rel: str) -> list[Check]:
                 repo_root,
                 owner_rel=str(owner.relative_to(repo_root)),
             )
-        checks.append(_test_check(repo_root, tests_dir, label, entry.stem))
+        entry_check = Check(
+            f"entry:{rel}", not problems, "; ".join(problems) or _contract_detail(contract)
+        )
+        test = _test_check(repo_root, tests_dir, label, entry.stem)
+        # The entry's own test files, not its category directory: a change to another entry's
+        # test there leaves this entry as it was.
+        own_tests = {
+            f"{tests_dir}/{filename}"
+            for filename in (
+                *collected_test_names(entry.stem),
+                f"_{entry.stem}{OP_MATRIX_SUFFIX}.py",
+            )
+        }
+        if own:
+            checks += [entry_check, _advisory(test)]
+        elif changed is not None and not ({rel.as_posix(), *own_tests} & changed):
+            checks += [_advisory(c, UNCHANGED_ENTRY_ADVISORY) for c in (entry_check, test)]
+        else:
+            checks += [entry_check, test]
     return checks
 
 
@@ -1048,7 +1116,7 @@ def check_tree_committed(repo_root: Path, paths: Sequence[str]) -> list[Check]:
         return []
     try:
         result = subprocess.run(
-            ["git", "status", "--porcelain", "--", *paths],
+            ["git", "-c", "core.checkStat=minimal", "status", "--porcelain", "--", *paths],
             cwd=repo_root,
             capture_output=True,
             text=True,
@@ -1136,9 +1204,13 @@ def verify_delivery(
     """
     root = Path(repo_root)
     checks: list[Check] = []
+    base = ""
+    if (root / ".git").exists():
+        refs = [commit_policy.base_ref] if commit_policy and commit_policy.base_ref else []
+        base = resolve_base(root, refs or DEFAULT_BASE_REFS)
 
     checks.extend(check_target(root, target_rel))
-    checks.extend(_dependency_checks(root, target_rel))
+    checks.extend(_dependency_checks(root, target_rel, changed_paths(root, base) if base else None))
     checks.extend(check_routing(root, family, target_rel))
     checks.extend(
         check_accuracy_reference(
@@ -1174,6 +1246,7 @@ __all__ = [
     "check_ci_test_registration",
     "check_test_registration",
     "check_tree_committed",
+    "changed_paths",
     "entry_contract",
     "imported_model_ops",
     "verify_delivery",

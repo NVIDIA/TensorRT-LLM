@@ -57,15 +57,17 @@ TIMEOUT_XML_SCRIPT = SCRIPTS_DIR / "generate_timeout_xml.py"
 STAGE = "A10-PyTorch-1"
 PROGRESS_TAR = f"results-{STAGE}-progress.tar.gz"
 _RUN_PATH = f"llm-artifacts/LLM/main/L0_MergeRequest_PR/1/test-results/{PROGRESS_TAR}"
+# The one target that the pipeline gives the watcher.
 TARGETS = {
-    "urm": f"https://urm.nvidia.com/artifactory/sw-tensorrt-generic/{_RUN_PATH}",
     "aws": f"https://artifactory.nvidia.com/artifactory/sw-tensorrt-llm-generic-local/{_RUN_PATH}",
 }
-PASSWORDS = {"urm": "urm-pass-4c1d9e-never-shown", "aws": "aws-pass-8b2f60-never-shown"}
-NETRC_TEXT = (
-    f"machine urm.nvidia.com login urm-user password {PASSWORDS['urm']}\n"
-    f"machine artifactory.nvidia.com login aws-user password {PASSWORDS['aws']}\n"
-)
+# With a second target before it, for the test of a failure at one of two targets.
+TWO_TARGETS = {
+    "other": f"https://other.example.com/artifactory/generic-local/{_RUN_PATH}",
+    **TARGETS,
+}
+PASSWORDS = {"aws": "aws-pass-8b2f60-never-shown"}
+NETRC_TEXT = f"machine artifactory.nvidia.com login aws-user password {PASSWORDS['aws']}\n"
 REJECTED = {
     location: f"{location} rejected the credentials (HTTP HTTPSTATUS): renew the token."
     for location in TARGETS
@@ -121,8 +123,8 @@ else
     echo idle
 fi > "$request/checkpoint_mark"
 case $url in
-    https://urm.nvidia.com/*) location=urm ;;
     https://artifactory.nvidia.com/*) location=aws ;;
+    https://other.example.com/*) location=other ;;
     *) location=unknown ;;
 esac
 echo "$location" > "$request/location"
@@ -401,7 +403,7 @@ def test_netrc_is_read_and_removed_before_the_first_request(watcher: Watcher) ->
     assert result.returncode == 0, result.output
     assert f"[PROGRESS-UPLOAD] {STAGE}: credentials read; netrc removed" in result.output
     assert not watcher.netrc_dir.exists()
-    assert [request.location for request in result.requests] == ["urm", "aws"]
+    assert [request.location for request in result.requests] == ["aws"]
     for request in result.requests:
         assert request.netrc_dir == "gone"
         # The credentials come as a stream, not as a file the tests could read.
@@ -419,8 +421,8 @@ def test_netrc_is_read_and_removed_before_the_first_request(watcher: Watcher) ->
                 assert password.encode() not in path.read_bytes(), path
 
 
-def test_each_changed_checkpoint_reaches_each_target_once(watcher: Watcher) -> None:
-    """Changed results reach each target once, in order; unchanged results are not sent again."""
+def test_each_changed_checkpoint_is_uploaded_once(watcher: Watcher) -> None:
+    """Changed results are uploaded once; unchanged results are not sent again."""
     _write_xml(watcher.xml, tests=1, mtime=1000)
     changed = watcher.staged_results(tests=2)
     # Before the second checkpoint the results are rewritten unchanged, before the third they
@@ -434,23 +436,22 @@ def test_each_changed_checkpoint_reaches_each_target_once(watcher: Watcher) -> N
     result = watcher.run()
 
     assert result.returncode == 0, result.output
-    assert [request.location for request in result.requests] == ["urm", "aws", "urm", "aws"]
-    assert [_suite_tests(request.tarball) for request in result.requests] == ["1", "1", "2", "2"]
+    assert [request.location for request in result.requests] == ["aws", "aws"]
+    assert [_suite_tests(request.tarball) for request in result.requests] == ["1", "2"]
     lines = result.output.splitlines()
     prefix = f"[PROGRESS-UPLOAD] {STAGE}: "
-    assert f"{prefix}checkpoint (mtime=1000) uploaded to urm" in lines
+    assert f"{prefix}checkpoint (mtime=1000) uploaded to aws" in lines
     assert f"{prefix}checkpoint (mtime=2000) content unchanged, skipping upload" in lines
     assert [line for line in lines if "(mtime=3000)" in line] == [
         f"{prefix}checkpoint (mtime=3000) tarball ready",
-        f"{prefix}checkpoint (mtime=3000) uploaded to urm",
         f"{prefix}checkpoint (mtime=3000) uploaded to aws",
     ]
     assert f"{prefix}run1 final snapshot content unchanged, skipping upload" in lines
     assert lines[-1] == f"{prefix}watcher exiting"
 
 
-def test_a_failed_upload_is_sent_again_only_to_its_target(watcher: Watcher) -> None:
-    """A target that missed a checkpoint gets it on the next interval; the other one does not."""
+def test_a_failed_upload_is_sent_again_on_the_next_interval(watcher: Watcher) -> None:
+    """A target that missed a checkpoint gets it on the next interval, with unchanged results."""
     _write_xml(watcher.xml, mtime=1000)
     watcher.answer("aws", "503", "503", "503")
     # The results do not change after the first checkpoint.
@@ -462,7 +463,7 @@ def test_a_failed_upload_is_sent_again_only_to_its_target(watcher: Watcher) -> N
     assert result.returncode == 0, result.output
     # Three tries, ten seconds apart, in the first checkpoint, and one in the second, although the
     # results did not change in between.
-    assert [request.location for request in result.requests] == ["urm", "aws", "aws", "aws", "aws"]
+    assert [request.location for request in result.requests] == ["aws", "aws", "aws", "aws"]
     assert result.sleeps.count("10") == 2
     lines = result.output.splitlines()
     prefix = f"[PROGRESS-UPLOAD] {STAGE}: "
@@ -470,13 +471,46 @@ def test_a_failed_upload_is_sent_again_only_to_its_target(watcher: Watcher) -> N
     assert lines.count(f"{prefix}checkpoint (mtime=1000) uploaded to aws") == 1
     assert f"{prefix}run1 final snapshot content unchanged, skipping upload" in lines
     assert len({tuple(sorted(request.tarball.items())) for request in result.requests}) == 1
-    # The content becomes the last checkpoint's only once both targets have it.
+    # The content becomes the last checkpoint's only once the target has it.
+    assert [request.last_hash for request in result.requests] == [""] * 4
+    received = (watcher.workspace / f"{PROGRESS_TAR}.last_hash.aws").read_text()
+    assert received == watcher.hash_file.read_text()
+
+
+def test_a_failed_upload_is_sent_again_only_to_its_target(watcher: Watcher) -> None:
+    """Of two targets, the one that missed a checkpoint gets it again; the other one does not."""
+    _write_xml(watcher.xml, mtime=1000)
+    watcher.answer("aws", "503", "503", "503")
+    # The results do not change after the first checkpoint.
+    watcher.tick(2, _set_mtime(watcher.xml, 1000))
+    watcher.stop_at(3)
+
+    result = watcher.run(
+        CHECKPOINT_TARGETS=" ".join(f"{name}={url}" for name, url in TWO_TARGETS.items())
+    )
+
+    assert result.returncode == 0, result.output
+    # The first checkpoint reaches other and fails three times at aws. The second tries aws alone.
+    assert [request.location for request in result.requests] == [
+        "other",
+        "aws",
+        "aws",
+        "aws",
+        "aws",
+    ]
+    lines = result.output.splitlines()
+    prefix = f"[PROGRESS-UPLOAD] {STAGE}: "
+    assert lines.count(f"{prefix}checkpoint (mtime=1000) uploaded to other") == 1
+    assert f"{prefix}checkpoint (mtime=1000) upload to aws failed (non-fatal): HTTP 503" in lines
+    assert lines.count(f"{prefix}checkpoint (mtime=1000) uploaded to aws") == 1
+    # The content becomes the last checkpoint's only once both targets have it: it is not yet
+    # recorded when aws is tried again, although other has it by then.
     assert [request.last_hash for request in result.requests] == [""] * 5
     received = {
         location: (watcher.workspace / f"{PROGRESS_TAR}.last_hash.{location}").read_text()
-        for location in TARGETS
+        for location in TWO_TARGETS
     }
-    assert received["urm"] == received["aws"] == watcher.hash_file.read_text()
+    assert received["other"] == received["aws"] == watcher.hash_file.read_text()
 
 
 def test_an_upload_without_a_response_logs_only_the_exit_code_of_curl(watcher: Watcher) -> None:
@@ -490,7 +524,7 @@ def test_an_upload_without_a_response_logs_only_the_exit_code_of_curl(watcher: W
 
     assert result.returncode == 0, result.output
     # The final snapshot sends aws the content it lacks.
-    assert [request.location for request in result.requests] == ["urm", "aws", "aws", "aws", "aws"]
+    assert [request.location for request in result.requests] == ["aws", "aws", "aws", "aws"]
     assert result.sleeps.count("10") == 2
     lines = result.output.splitlines()
     prefix = f"[PROGRESS-UPLOAD] {STAGE}: "
@@ -506,25 +540,24 @@ def test_an_upload_without_a_response_logs_only_the_exit_code_of_curl(watcher: W
 def test_a_rejected_upload_logs_the_credential_message(watcher: Watcher, status: str) -> None:
     """A 401 or 403 logs the location's credential message with its status; the watcher goes on."""
     _write_xml(watcher.xml, mtime=1000)
-    watcher.answer("urm", status)
+    watcher.answer("aws", status)
     watcher.stop_at(2)
 
     result = watcher.run()
 
     assert result.returncode == 0, result.output
-    message = REJECTED["urm"].replace("HTTPSTATUS", status)
+    message = REJECTED["aws"].replace("HTTPSTATUS", status)
     assert (
-        f"checkpoint (mtime=1000) upload to urm failed (non-fatal): HTTP {status}. {message}"
+        f"checkpoint (mtime=1000) upload to aws failed (non-fatal): HTTP {status}. {message}"
         in result.output
     )
-    # A rejection is not tried again at once. aws still receives the checkpoint, and the final
-    # snapshot sends urm the content it lacks.
-    assert [request.location for request in result.requests] == ["urm", "aws", "urm"]
-    assert "run1 final snapshot uploaded to urm" in result.output
+    # A rejection is not tried again at once. The final snapshot sends aws the content it lacks.
+    assert [request.location for request in result.requests] == ["aws", "aws"]
+    assert "run1 final snapshot uploaded to aws" in result.output
 
 
 def test_the_done_file_brings_the_final_snapshot(watcher: Watcher) -> None:
-    """The done file brings the final snapshot, with its timeout results, to both targets."""
+    """The done file brings the final snapshot, with its timeout results, to the target."""
     _write_xml(watcher.xml, mtime=1000)
     (watcher.stage_dir / "unfinished_test.txt").write_text("unittest/llmapi/test_llm.py\n")
     watcher.stop_at(1)
@@ -534,7 +567,7 @@ def test_the_done_file_brings_the_final_snapshot(watcher: Watcher) -> None:
     )
 
     assert result.returncode == 0, result.output
-    assert [request.location for request in result.requests] == ["urm", "aws"]
+    assert [request.location for request in result.requests] == ["aws"]
     for request in result.requests:
         assert f"{STAGE}/results-timeout.xml" in request.tarball
     assert "the step signalled" not in result.output
@@ -634,8 +667,8 @@ def test_a_batch_stage_takes_no_checkpoint_before_its_job_writes_results(
     for text in ("tar failed", "not prepared", "Cannot stat", "No such file"):
         assert text not in result.output
     # The only checkpoint is the one with the job's first results.
-    assert [request.location for request in result.requests] == ["urm", "aws"]
-    assert [_suite_tests(request.tarball) for request in result.requests] == ["4", "4"]
+    assert [request.location for request in result.requests] == ["aws"]
+    assert [_suite_tests(request.tarball) for request in result.requests] == ["4"]
 
 
 def test_a_batch_stage_takes_no_checkpoint_once_its_step_asks_it_to_stop(
@@ -662,9 +695,9 @@ def test_a_batch_stage_takes_no_checkpoint_once_its_step_asks_it_to_stop(
     assert result.returncode == 0, result.output
     # Only the first checkpoint copied the results back, and it was marked while under way.
     assert stats.read_text().split() == ["stat"]
-    assert [request.location for request in result.requests] == ["urm", "aws"]
-    assert [request.checkpoint_mark for request in result.requests] == ["busy", "busy"]
-    assert [_suite_tests(request.tarball) for request in result.requests] == ["3", "3"]
+    assert [request.location for request in result.requests] == ["aws"]
+    assert [request.checkpoint_mark for request in result.requests] == ["busy"]
+    assert [_suite_tests(request.tarball) for request in result.requests] == ["3"]
     assert not Path(f"{stop}.busy").exists()
     # The final snapshot still comes with the done file.
     assert "sbatch final snapshot content unchanged, skipping upload" in result.output
@@ -686,7 +719,7 @@ def test_a_signal_brings_the_final_snapshot_as_the_done_file_does(watcher: Watch
     assert result.returncode == 0, result.output
     assert not watcher.done.exists()
     assert _ticks(watcher) == 1
-    assert [request.location for request in result.requests] == ["urm", "aws"]
+    assert [request.location for request in result.requests] == ["aws"]
     lines = result.output.splitlines()
     signalled = lines.index(
         f"[PROGRESS-UPLOAD] {STAGE}: the step signalled the end of the tests without the done file"
@@ -715,10 +748,10 @@ def test_a_signal_during_a_checkpoint_lets_it_finish(watcher: Watcher) -> None:
 
     assert result.returncode == 0, result.output
     assert _ticks(watcher) == 1
-    # That checkpoint still copied the results back and reached both targets, under its mark.
-    assert [request.location for request in result.requests] == ["urm", "aws"]
-    assert [request.checkpoint_mark for request in result.requests] == ["busy", "busy"]
-    assert [_suite_tests(request.tarball) for request in result.requests] == ["3", "3"]
+    # That checkpoint still copied the results back and reached the target, under its mark.
+    assert [request.location for request in result.requests] == ["aws"]
+    assert [request.checkpoint_mark for request in result.requests] == ["busy"]
+    assert [_suite_tests(request.tarball) for request in result.requests] == ["3"]
     assert not Path(f"{stop}.busy").exists()
     # The final snapshot follows it, with neither the stop file nor the done file.
     assert not stop.exists()
@@ -778,7 +811,7 @@ def test_a_watcher_that_cannot_remove_its_busy_mark_ends_once_the_stop_file_exis
     assert not watcher.done.exists()
     assert "the step signalled" not in result.output
     # Only the first checkpoint uploads: no second one starts, and the final snapshot is unchanged.
-    assert [request.location for request in result.requests] == ["urm", "aws"]
+    assert [request.location for request in result.requests] == ["aws"]
     # The step has seen the mark and waits, so the final snapshot still comes, before its copies.
     log = [line for line in result.output.splitlines() if line.startswith("[PROGRESS-UPLOAD]")]
     assert log[-3:] == [
@@ -831,7 +864,7 @@ def test_a_mark_left_behind_ends_the_wait_for_the_next_checkpoint_once_the_stop_
     # The watcher does not sleep out the rest of the interval.
     assert result.sleeps == ["5", "1", "5"]
     assert not watcher.done.exists()
-    assert [request.location for request in result.requests] == ["urm", "aws"]
+    assert [request.location for request in result.requests] == ["aws"]
     # The step has seen the mark and waits, so the final snapshot still comes, before its copies.
     log = [line for line in result.output.splitlines() if line.startswith("[PROGRESS-UPLOAD]")]
     assert log[-3:] == [
@@ -875,7 +908,7 @@ def test_a_mark_left_behind_is_removed_once_the_stop_file_exists(watcher: Watche
     assert _MARK_STUCK not in result.output
     # The watcher cuts the second interval short for the mark, and then waits out a whole one.
     assert result.sleeps == ["5", "1", "5", "5", "1"]
-    assert [request.location for request in result.requests] == ["urm", "aws"]
+    assert [request.location for request in result.requests] == ["aws"]
     log = [line for line in result.output.splitlines() if line.startswith("[PROGRESS-UPLOAD]")]
     assert log[-2:] == [
         f"[PROGRESS-UPLOAD] {STAGE}: sbatch final snapshot content unchanged, skipping upload",
@@ -958,12 +991,12 @@ def test_a_batch_final_snapshot_has_timeout_results_only_after_the_steps_copies(
     assert result.returncode == 0, result.output
     assert not watcher.done.exists()
     # The final snapshot is the only upload.
-    assert [request.location for request in result.requests] == ["urm", "aws"]
+    assert [request.location for request in result.requests] == ["aws"]
     assert "sbatch final snapshot uploaded to aws" in result.output
     in_the_snapshot = [
         f"{STAGE}/results-timeout.xml" in request.tarball for request in result.requests
     ]
-    assert in_the_snapshot == [after_the_copies, after_the_copies]
+    assert in_the_snapshot == [after_the_copies]
     assert (watcher.stage_dir / "results-timeout.xml").exists() == after_the_copies
 
 

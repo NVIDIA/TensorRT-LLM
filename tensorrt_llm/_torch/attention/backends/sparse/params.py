@@ -35,6 +35,20 @@ def get_indexer_mqa_logits_elem_budget() -> int:
     )
 
 
+def csa2_indexer_logits_budget(model_config) -> int:
+    """Resolve the model's tile cap after process environment overrides."""
+    attrs = getattr(model_config, "extra_attrs", {})
+    key = "csa2_indexer_logits_budget"
+    if key not in attrs:
+        return attrs.setdefault(key, get_indexer_mqa_logits_elem_budget())
+    return attrs[key]
+
+
+def mqa_logits_tile_rows(columns: int, budget: int, row_alignment: int) -> int:
+    """Fit DeepGEMM's padded FP32 rows, allowing one query for a sub-row budget."""
+    return max(1, budget // max(1, columns) // row_alignment * row_alignment)
+
+
 def get_indexer_mqa_logits_workspace_bytes(
     max_num_tokens: Optional[int] = None, max_seq_len: Optional[int] = None
 ) -> int:

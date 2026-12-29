@@ -223,6 +223,7 @@ def test_schema_guards():
     # Being able to read a number does not make it physical occupancy:
     # a page pool reports configured capacity for released pages.
     with pytest.raises(TypeError):
+        # pyrefly: ignore [missing-argument]
         Entry(
             category=Category.DWDP_PAGES,
             size_bytes=GIB,

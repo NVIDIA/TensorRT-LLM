@@ -1135,7 +1135,16 @@ class MuseSparkForConditionalGeneration(MultimodalModelMixin, PreTrainedModel):
     (`supports_mm_encoder_item_scheduling`) stay at their `False`
     defaults. The per-request, per-chunk caching in
     `get_multimodal_embeddings` applies as for any mixin model.
+
+    Breakable prefill CUDA graphs replay text and media steps through one
+    captured decoder body: the mixin's default
+    `prepare_breakable_cuda_graph_inputs` stages `inputs_embeds`, which is
+    the only per-step body input the decoder reads (no M-RoPE). The towers
+    run outside the graph with their own attention metadata, so their
+    attention layers stay out of the decoder's layer registry.
     """
+
+    supports_multimodal_breakable_cuda_graph = True
 
     # The vision tower derives its backend from the decoder's, and the audio
     # tower is plain PyTorch; neither applies encoder overrides.
@@ -1298,16 +1307,25 @@ class MuseSparkForConditionalGeneration(MultimodalModelMixin, PreTrainedModel):
         mm_inputs: Any,
         spec_metadata: Any = None,
         lora_params: Optional[Dict[str, Any]] = None,
+        resource_manager: Any = None,
         **forward_kwargs: Any,
     ) -> Dict[str, Any]:
-        """Forward `spec_metadata` and `lora_params` to the decoder.
+        """Forward what speculative decoding and LoRA need to the decoder.
 
-        The mixin's default forwards neither, and the decoder's `forward`
-        defaults both to `None`, so without this neither speculative
-        decoding nor LoRA would reach the decoder.
+        The mixin's default forwards none of these, and the decoder's
+        `forward` defaults them to `None`, so without this neither
+        speculative decoding nor LoRA would reach the decoder. A one-engine
+        drafter also needs `resource_manager`, to find the KV cache manager
+        its layers share with the target, and the prompt's token IDs as
+        `orig_input_ids`: a step with media passes the decoder
+        `inputs_embeds` instead of `input_ids`.
         """
-        del raw_input_ids, position_ids, mm_inputs, forward_kwargs
-        return {"spec_metadata": spec_metadata, "lora_params": lora_params}
+        return {
+            "spec_metadata": spec_metadata,
+            "lora_params": lora_params,
+            "resource_manager": resource_manager,
+            "orig_input_ids": raw_input_ids,
+        }
 
     def load_weights(self, weights, weight_mapper=None) -> Dict[str, int]:
         """Load the tower and the decoder from one checkpoint.

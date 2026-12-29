@@ -113,6 +113,7 @@ def test_layer_group_roundtrip():
     )
     d = lg.to_dict()
     restored = LayerGroup.from_dict(d)
+    assert isinstance(restored, AttentionLayerGroup)
     assert restored.pool_group_idx == 0
     assert restored.kv_head_num_per_rank == 8
     assert restored.sliding_window_size is None

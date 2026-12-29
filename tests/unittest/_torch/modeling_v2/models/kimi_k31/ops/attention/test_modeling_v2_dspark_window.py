@@ -133,3 +133,75 @@ def test_helix_rank_partials_merge_to_dense_attention(cp_size, window):
     got = combine_helix_partials(torch.stack(partials), torch.stack(lses))
     want = gqa_window_attention_reference(query, keys, values, ctx_len, window)
     torch.testing.assert_close(got, want.reshape(got.shape), atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "tp_size, cp_size", [(2, 2), (2, 4), (4, 2)], ids=["tp2xcp2", "tp2xcp4", "tp4xcp2"]
+)
+def test_helix_tp_ranks_merge_their_heads_over_their_cp_group(tp_size, cp_size):
+    """Helix TP x CP: every CP group holds all the pages, split over its ranks as above, and its ranks hold the
+    query heads of one TP rank, which read that TP rank's KV heads out of the whole rows. Each CP group merges its
+    ranks' partials into its TP rank's heads; the groups' heads, in TP order, are the dense decode. The rank with CP
+    rank c then keeps the c-th ``1 / cp`` of its group's heads, so the ranks' shares in rank order are every head
+    once (checked where a group's heads split over its CP ranks: TP 2 x CP 2 here)."""
+    ctx_len, keys, values, query = _inputs(seed=4)
+    rows = _rows(keys, values)
+    batch, positions = rows.shape[:2]
+    global_pages = -(-positions // _PAGE)
+    local_pages = -(-global_pages // cp_size)
+    block_rows = torch.stack(
+        [rows[b, int(ctx_len[b]) + j] for b in range(batch) for j in range(_BLOCK)]
+    )
+    kv_heads = _KV_HEADS // tp_size
+    heads = kv_heads * _GROUP
+    table = torch.arange(batch * local_pages).view(batch, local_pages)
+    merged = []
+    for tp_rank in range(tp_size):
+        rank_query = query[:, :, tp_rank * heads : (tp_rank + 1) * heads]
+        rank_query = rank_query.reshape(batch * _BLOCK, heads, _HEAD_DIM)
+        partials, lses = [], []
+        for cp_rank in range(cp_size):
+            pool = torch.full((batch * local_pages, _PAGE, _ROW), torch.nan)
+            for b in range(batch):
+                for page in range(cp_rank, global_pages, cp_size):
+                    held = rows[b, page * _PAGE : min((page + 1) * _PAGE, int(ctx_len[b]))]
+                    pool[table[b, page // cp_size], : held.shape[0]] = held
+            plan = helix_gqa_window_plan(table, ctx_len, _BLOCK, _WINDOW, _PAGE, cp_size, cp_rank)
+            partial, lse = helix_gqa_window_partial(
+                rank_query,
+                pool,
+                plan,
+                block_rows,
+                _KV_HEADS,
+                _HEAD_DIM,
+                tp_rank * kv_heads,
+                kv_heads,
+            )
+            assert partial.shape == (batch * _BLOCK, heads, _HEAD_DIM)
+            partials.append(partial)
+            lses.append(lse)
+        merged.append(combine_helix_partials(torch.stack(partials), torch.stack(lses)))
+    want = gqa_window_attention_reference(query, keys, values, ctx_len, _WINDOW)
+    want = want.reshape(batch * _BLOCK, -1, _HEAD_DIM)
+    torch.testing.assert_close(torch.cat(merged, dim=1), want, atol=1e-5, rtol=1e-5)
+    if heads % cp_size == 0:
+        share = heads // cp_size
+        shares = [
+            group[:, cp_rank * share : (cp_rank + 1) * share]
+            for group in merged
+            for cp_rank in range(cp_size)
+        ]
+        torch.testing.assert_close(torch.cat(shares, dim=1), want, atol=1e-5, rtol=1e-5)
+
+
+def test_helix_partial_refuses_heads_that_do_not_group():
+    ctx_len, keys, values, query = _inputs(seed=5)
+    table = torch.zeros(len(_CTX_LEN), 16, dtype=torch.long)
+    pool = torch.zeros(16, _PAGE, _ROW)
+    plan = helix_gqa_window_plan(table, ctx_len, _BLOCK, _WINDOW, _PAGE, 2, 0)
+    flat_query = query.reshape(len(_CTX_LEN) * _BLOCK, -1, _HEAD_DIM)
+    block_rows = torch.zeros(len(_CTX_LEN) * _BLOCK, _ROW)
+    with pytest.raises(ValueError, match="do not group"):
+        helix_gqa_window_partial(
+            flat_query[:, :5], pool, plan, block_rows, _KV_HEADS, _HEAD_DIM, 0, 2
+        )

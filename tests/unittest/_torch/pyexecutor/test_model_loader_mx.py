@@ -98,7 +98,7 @@ from tensorrt_llm._torch.weight_sharing import (
     check_weight_sharing_compatibility,
     load_weight_manifest,
 )
-from tensorrt_llm.llmapi.llm_args import LoadFormat
+from tensorrt_llm.llmapi.llm_args import CheckpointIOPolicy, LoadFormat
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
@@ -1172,7 +1172,11 @@ def _tiny_profile_registry(*, speculative_mode: str | None = None) -> PostTransf
 
 
 def _make_loader(monkeypatch, *, events, spec_config=None):
-    llm_args = SimpleNamespace(load_format=LoadFormat.AUTO, lm_head_output_dtype="auto")
+    llm_args = SimpleNamespace(
+        load_format=LoadFormat.AUTO,
+        lm_head_output_dtype="auto",
+        checkpoint_io_policy=CheckpointIOPolicy.NATIVE,
+    )
     loader = ModelLoader(
         llm_args=llm_args,
         mapping=MagicMock(name="mapping"),
@@ -1268,7 +1272,8 @@ def _format_documented_values(
     assert values is not None
     assert None not in values
     labels = labels or {}
-    return " or ".join(labels.get(value, str(value)) for value in sorted(values, key=str))
+    items = [labels.get(value, str(value)) for value in sorted(values, key=str)]
+    return items[0] if len(items) == 1 else f"{', '.join(items[:-1])} or {items[-1]}"
 
 
 # Constraint phrases of the public support table, keyed by registry values.
@@ -1458,8 +1463,11 @@ def _mx_e2e_cases() -> dict[str, dict[str, object]]:
         and [ast.unparse(target) for target in statement.targets] == ["_MX_CASES"]
     )
     rows: dict[str, dict[str, object]] = {}
+    assert isinstance(cases, ast.Tuple)
     for param in cases.elts:
+        assert isinstance(param, ast.Call)
         (case,) = param.args
+        assert isinstance(case, ast.Call)
         options = {keyword.arg: keyword.value for keyword in param.keywords}
         row = {keyword.arg: ast.literal_eval(keyword.value) for keyword in case.keywords}
         marks = options["marks"]
@@ -1485,25 +1493,49 @@ def _mx_e2e_cases() -> dict[str, dict[str, object]]:
     return rows
 
 
-def _l0_model_express_case_ids() -> dict[int, list[str]]:
-    """Map each `l0_model_express.yml` GPU count to its donor/receiver case IDs.
-
-    Blocks that share a GPU count, such as the pre-merge canary and the
-    post-merge TP=1 rows, are combined.
-    """
+def _l0_model_express_blocks() -> list[tuple[tuple[str, ...], int, list[str]]]:
+    """Return the GPU wildcards, GPU count and donor/receiver case IDs of each `l0_model_express.yml` block."""
     test_db = yaml.safe_load(
         _repository_text("tests/integration/test_lists/test-db/l0_model_express.yml")
     )
     prefix = "model_express/test_model_express.py::test_mx_donor_receiver["
-    case_ids: dict[int, list[str]] = {}
+    blocks = []
     for block in test_db["l0_model_express"]:
         gpu_count = block["condition"]["ranges"]["system_gpu_count"]
         assert gpu_count["gte"] == gpu_count["lte"]
-        case_ids.setdefault(gpu_count["gte"], []).extend(
-            test.removeprefix(prefix).removesuffix("]")
-            for test in block["tests"]
-            if test.startswith(prefix)
+        blocks.append(
+            (
+                tuple(block["condition"]["wildcards"]["gpu"]),
+                gpu_count["gte"],
+                [
+                    test.removeprefix(prefix).removesuffix("]")
+                    for test in block["tests"]
+                    if test.startswith(prefix)
+                ],
+            )
         )
+    return blocks
+
+
+# The GPU wildcards of the home `l0_model_express.yml` blocks, by GPU count. The H100
+# stages run the rows of two and four GPUs, and the 8xH200 stage runs the rows of
+# eight. Each row appears once in the home blocks, and any other block repeats home rows.
+_L0_MODEL_EXPRESS_HOME_GPUS = {2: ("*h100*",), 4: ("*h100*",), 8: ("*h200*",)}
+
+
+def _l0_model_express_case_ids() -> dict[int, list[str]]:
+    """Map each GPU count to the donor/receiver case IDs of its home blocks.
+
+    Blocks that share a GPU count, such as the pre-merge canary and the
+    post-merge TP=1 rows, are combined. Only the home blocks count
+    (`_L0_MODEL_EXPRESS_HOME_GPUS`): every other block repeats rows that a home
+    block lists, which `test_mx_e2e_rows_outside_home_blocks_repeat_home_rows`
+    checks.
+    """
+    case_ids: dict[int, list[str]] = {}
+    for gpus, gpu_count, block_case_ids in _l0_model_express_blocks():
+        if gpus == _L0_MODEL_EXPRESS_HOME_GPUS.get(gpu_count):
+            case_ids.setdefault(gpu_count, []).extend(block_case_ids)
     return case_ids
 
 
@@ -1568,10 +1600,11 @@ def _moe_ep_row_partitions(profile: PostTransformProfile) -> list[tuple[int, int
 
 
 # Donor/receiver rows of each qualified profile, as `(case-ID stem, repository
-# cache stem, model path override variable)`. The rows are `<case-ID stem>-tp1`
-# and `<case-ID stem>-tp2`, plus `<case-ID stem>-tp<N>-ep<M>` for each MoE EP
-# size above 1 that a MoE profile admits. A family can have several profiles, so
-# a profile ID does not name its rows.
+# cache stem, model path override variable)`. The rows are `<case-ID stem>-tp<N>`
+# for each TP size N that the profile admits. A MoE profile also has
+# `<case-ID stem>-tp<N>-ep<M>` for each MoE EP size M above 1 that it admits at
+# TP N. A family can have several profiles, so a profile ID does not name its
+# rows.
 _MX_E2E_ROWS = {
     "llama-for-causal-lm-target-v1": ("llama-bf16", "llama", "TRTLLM_MX_LLAMA_MODEL"),
     "qwen2-for-causal-lm-bf16-target-v1": ("qwen2-bf16", "qwen2", "TRTLLM_MX_QWEN2_MODEL"),
@@ -1616,9 +1649,47 @@ _MX_E2E_ROWS = {
 }
 
 
+# The SM version of the GPU of each `l0_model_express.yml` block outside the home blocks.
+_L0_MODEL_EXPRESS_BLOCK_SM_VERSIONS = {("*b200*",): 100}
+
+
+@pytest.mark.cpu_only
+def test_mx_e2e_rows_outside_home_blocks_repeat_home_rows() -> None:
+    """A row outside the home blocks repeats a home row on GPUs that it fits and its profile admits.
+
+    Each such row must be a known donor/receiver case in a block with the GPU
+    count of its two TP groups. It must also appear in the home block with that
+    count. Its profile must admit the block's SM version, so that the row runs on
+    that stage instead of skipping.
+    """
+    cases = _mx_e2e_cases()
+    home_case_ids = _l0_model_express_case_ids()
+    sm_versions_by_stem = {
+        _MX_E2E_ROWS[profile.profile_id][0]: profile.runtime_constraints.sm_versions
+        for profile in mx_loading_mod.MX_POST_TRANSFORM_PROFILE_REGISTRY.profiles
+    }
+    for gpus, gpu_count, case_ids in _l0_model_express_blocks():
+        if gpus == _L0_MODEL_EXPRESS_HOME_GPUS.get(gpu_count):
+            continue
+        assert gpus in _L0_MODEL_EXPRESS_BLOCK_SM_VERSIONS, f"No SM version for the {gpus} block"
+        sm_version = _L0_MODEL_EXPRESS_BLOCK_SM_VERSIONS[gpus]
+        for case_id in case_ids:
+            assert case_id in cases, f"The {gpus} block lists an unknown case {case_id}"
+            assert cases[case_id]["min_devices"] == gpu_count, (
+                f"{case_id} needs {cases[case_id]['min_devices']} GPUs, not {gpu_count}"
+            )
+            assert case_id in home_case_ids.get(gpu_count, []), (
+                f"{case_id} of the {gpus} block is not in the home block with {gpu_count} GPUs"
+            )
+            sm_versions = sm_versions_by_stem[case_id.split("-tp", 1)[0]]
+            assert sm_versions is None or sm_version in sm_versions, (
+                f"{case_id} would skip on the {gpus} block: its profile admits SMs {sm_versions}"
+            )
+
+
 @pytest.mark.cpu_only
 def test_mx_e2e_rows_and_ci_list_match_qualified_profile_registry() -> None:
-    """Every qualified profile has TP1 and TP2 donor/receiver rows that CI schedules.
+    """Every qualified profile has a donor/receiver row per admitted TP size that CI schedules.
 
     `_MX_E2E_ROWS` names the rows of each profile and needs one entry per
     qualified profile. The `_MX_CASES` rows must follow the shared naming
@@ -1639,7 +1710,7 @@ def test_mx_e2e_rows_and_ci_list_match_qualified_profile_registry() -> None:
     expected_case_ids = set()
     for profile in profiles:
         case_stem, cache_stem, model_env = _MX_E2E_ROWS[profile.profile_id]
-        for tp_size in (1, 2):
+        for tp_size in sorted(profile.runtime_constraints.tp_sizes):
             case_id = f"{case_stem}-tp{tp_size}"
             expected_case_ids.add(case_id)
             expected_row = {
@@ -1676,8 +1747,12 @@ def test_mx_e2e_rows_and_ci_list_match_qualified_profile_registry() -> None:
             assert case_id in ci_case_ids[2 * tp_size]
 
     assert set(cases) == expected_case_ids
-    assert set(ci_case_ids) == {2, 4}
-    assert sorted(ci_case_ids[2] + ci_case_ids[4]) == sorted(expected_case_ids)
+    assert set(ci_case_ids) == {
+        2 * tp_size for profile in profiles for tp_size in profile.runtime_constraints.tp_sizes
+    }
+    assert sorted(case_id for ids in ci_case_ids.values() for case_id in ids) == sorted(
+        expected_case_ids
+    )
 
 
 @pytest.mark.cpu_only
@@ -3457,17 +3532,7 @@ def _moe_profile_quant_config(quant_algorithm: str) -> QuantConfig:
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("sm", [80, 89, 90, 100, 103, 107, 120, 121])
-@pytest.mark.parametrize(
-    "mapping_kwargs",
-    [
-        pytest.param({}, id="tp1"),
-        pytest.param({"world_size": 2, "tp_size": 2}, id="moe-tp2"),
-        pytest.param({"world_size": 2, "tp_size": 2, "moe_ep_size": 2}, id="moe-ep2"),
-    ],
-)
-def test_moe_profile_backend_literals_realize_one_implementation(
-    mapping_kwargs: dict[str, int], sm: int
-) -> None:
+def test_moe_profile_backend_literals_realize_one_implementation(sm: int) -> None:
     """Each pinned MoE backend literal resolves to exactly one implementation.
 
     MoE profiles pin the configured literal and the model quantization, not the
@@ -3477,7 +3542,7 @@ def test_moe_profile_backend_literals_realize_one_implementation(
     architecture realizes a different expert layout. A family that gains a
     second implementation for that format needs a realized-implementation
     dimension first. A profile that pins its SM versions is checked on those
-    SMs only.
+    SMs only. The test checks each profile at every partition that it admits.
     """
     moe_profiles = [
         profile
@@ -3487,7 +3552,6 @@ def test_moe_profile_backend_literals_realize_one_implementation(
     assert {profile.profile_id for profile in moe_profiles} == set(_MOE_PROFILE_CANARY_CONFIGS), (
         "add the new MoE profile's canary config to `_MOE_PROFILE_CANARY_CONFIGS`"
     )
-    mapping = mapping_mod.Mapping(**mapping_kwargs)
     # Every optional dependency is present, so a candidate that only a missing
     # wheel keeps out of the running still counts.
     environment = MoEEnvironment(sm=sm, available_deps=tuple(dep.value for dep in MoEDep))
@@ -3497,24 +3561,31 @@ def test_moe_profile_backend_literals_realize_one_implementation(
             continue
         (quant_algorithm,) = constraints.quant_algorithms
         expected_implementation = _PINNED_MOE_IMPLEMENTATIONS[quant_algorithm]
-        # Each MoE profile must admit every partition parametrized here, or it goes unchecked.
-        assert mapping.tp_size in constraints.tp_sizes, (
-            f"{profile.profile_id} does not admit TP={mapping.tp_size}; "
-            "parametrize this test with the partitions it admits"
-        )
-        for moe_backend in constraints.moe_backends:
-            model_config = ModelConfig(
-                pretrained_config=_MOE_PROFILE_CANARY_CONFIGS[profile.profile_id](),
-                quant_config=_moe_profile_quant_config(quant_algorithm),
-                mapping=mapping,
-                moe_backend=moe_backend,
+        # The admitted partitions as `(TP size, MoE EP size)`: the pure MoE-TP
+        # partition of each admitted TP size, and the MoE EP partitions.
+        partitions = [
+            (tp_size, 1)
+            for tp_size in sorted(constraints.tp_sizes)
+            if tp_size in constraints.moe_tp_sizes
+        ] + _moe_ep_row_partitions(profile)
+        for tp_size, moe_ep_size in partitions:
+            mapping = mapping_mod.Mapping(
+                world_size=tp_size, tp_size=tp_size, moe_ep_size=moe_ep_size
             )
-            with override_moe_environment(environment):
-                report = resolve_moe_impl(model_config)
+            partition = f"{profile.profile_id} at TP {tp_size} and MoE EP {moe_ep_size}"
+            for moe_backend in constraints.moe_backends:
+                model_config = ModelConfig(
+                    pretrained_config=_MOE_PROFILE_CANARY_CONFIGS[profile.profile_id](),
+                    quant_config=_moe_profile_quant_config(quant_algorithm),
+                    mapping=mapping,
+                    moe_backend=moe_backend,
+                )
+                with override_moe_environment(environment):
+                    report = resolve_moe_impl(model_config)
 
-            assert report.eligible == (expected_implementation,), profile.profile_id
-            assert report.winner == expected_implementation
-            assert not report.degraded
+                assert report.eligible == (expected_implementation,), partition
+                assert report.winner == expected_implementation, partition
+                assert not report.degraded, partition
 
 
 @pytest.mark.cpu_only
@@ -3548,8 +3619,11 @@ def test_moe_profiles_pin_partition_and_one_backend_per_abi() -> None:
     A MoE profile pins exactly one MoE backend (routed-expert layouts differ per
     backend), the MoE TP and EP sizes, and `moe_cluster_size=1`, and supports
     neither EPLB nor DWDP; each transform-layout ABI belongs to one root and MoE
-    backend. Its TP stays at most 2, where independent MoE TP and EP sets admit
-    only the pure MoE-TP and MoE-EP partitions. Dense profiles leave every
+    backend. Above TP 2, independent MoE TP and EP sets also admit mixed
+    partitions, such as MoE TP 2 x MoE EP 2 at TP 4. Each admitted partition
+    needs its own donor/receiver row, and
+    `test_mx_e2e_rows_and_ci_list_match_qualified_profile_registry` checks those
+    rows through `_moe_ep_row_partitions`. Dense profiles leave every
     MoE-only dimension unconstrained. A profile counts as MoE here when it pins
     `moe_backends`; `assert_post_transform_lifecycle_equivalent` requires those
     pins for every profile whose model holds routed experts, so a MoE profile
@@ -3571,7 +3645,7 @@ def test_moe_profiles_pin_partition_and_one_backend_per_abi() -> None:
         assert constraints.moe_tp_sizes is not None
         assert constraints.moe_ep_sizes is not None
         assert constraints.moe_cluster_sizes == frozenset({1})
-        assert constraints.tp_sizes is not None and max(constraints.tp_sizes) <= 2
+        assert constraints.tp_sizes is not None
         assert PostTransformFeature.MOE_LOAD_BALANCER not in profile.supported_features
         assert PostTransformFeature.DWDP not in profile.supported_features
         owner = (profile.root_model_class.class_name, moe_backend)

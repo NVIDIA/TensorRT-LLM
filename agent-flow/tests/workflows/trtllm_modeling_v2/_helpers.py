@@ -233,9 +233,7 @@ def _target_from(prompt: str) -> str:
 def _install(monkeypatch, workflow, script):
     calls: list[tuple[str, str]] = []
 
-    def fake_make_agent(
-        self, name, system_prompt, *, requires_decision=True, session_mode="stateless"
-    ):
+    def fake_make_agent(self, name, system_prompt, activity=None):
         return FakeLayer(name, script, calls)
 
     monkeypatch.setattr(TrtllmModelingV2Workflow, "_make_agent", fake_make_agent)
@@ -364,8 +362,6 @@ def _workflow(tmp_path, **kwargs):
     # Scripted like every other outside answer: the fixture repo is not a
     # checkout. An explicit `git_runner=None` selects the real, local git.
     kwargs.setdefault("git_runner", fake_git())
-    # A primer turn per role would answer from the same scripted agents.
-    kwargs.setdefault("primers", False)
     return TrtllmModelingV2Workflow(workspace=tmp_path / "ws", **kwargs)
 
 

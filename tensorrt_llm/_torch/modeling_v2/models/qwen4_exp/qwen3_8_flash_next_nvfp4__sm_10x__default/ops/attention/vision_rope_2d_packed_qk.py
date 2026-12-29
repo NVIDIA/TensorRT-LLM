@@ -33,7 +33,7 @@
 
 The rotation half of the vision tower's 2-D axial rotary; the tower builds the angle
 table. The angle table depends only on the request's `grid_thw`, so the caller builds it
-once per tower forward -- spatial-merge `(row, col)` per token, fp64 angles rounded once
+once per grid -- spatial-merge `(row, col)` per token, fp64 angles rounded once
 to fp32, then `cos` / `sin` -- and every one of the 27 blocks hands it here with that
 block's qkv projection output.
 

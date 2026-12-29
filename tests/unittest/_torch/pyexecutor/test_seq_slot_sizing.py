@@ -7,6 +7,7 @@ Two pools are sized here, and keeping them distinct is the whole point:
 The **seat pool** (``compute_max_num_sequences``) is how many sequences the
 executor can seat at once: ``max_batch_size * pp_size`` under pipeline
 parallelism, and otherwise ``max_batch_size`` doubled by the overlap headroom.
+GEN preemption also reserves a seat for each paused resident.
 Under the overlap scheduler, requests finished in the previous iteration still
 hold their sequence slots when the next iteration's ``prepare_resources`` runs,
 while the V2 capacity scheduler has already dropped them from its budget
@@ -22,21 +23,16 @@ case that needs it most: every request retires the iteration after its prefill,
 so without the headroom only the seats the previous iteration left unused can be
 refilled and the batch alternates between partial fills (nvbug 6919819 measured a
 ``3, 1, 3, 1`` cadence at ``max_batch_size=4``). It stays off for V1 (the V1 capacity schedulers hardcode
-``GENERATION_COMPLETE``) and for hybrid models (SSM state is sized from
-``max_batch_size``). "V1" there is the manager the creator *selects*, not the
-``use_kv_cache_manager_v2`` request: the gate reads
-``resolved_kv_cache_manager_is_v2`` to follow the selected manager, including
-C++ V2 beam search. It also stays off for the Qwen-VL models that
-keep an MRoPE delta cache, which is sized ``max_num_tokens * pp_size + 1`` yet
-indexed by ``py_seq_slot``.
+``GENERATION_COMPLETE``) and for hybrids whose recurrent pools lack the extra retiring batch.
+The gate reads ``resolved_kv_cache_manager_is_v2`` to follow the
+selected manager, including C++ V2 beam search.
 
 The **index pool** (``KVCacheManagerV2.max_admissible_sequences``) is widened by
 a deliberately *broader* predicate -- ``is_disagg or (non-PP and overlap-on)`` --
 so it equals the seat pool wherever the seat gate is on and runs ahead of it
 elsewhere. The surplus is real: a request awaiting its KV transfer holds an
 index lease and no seat at all (because ``SeqSlotManager.prepare_resources``
-skips ``DISAGG_GENERATION_INIT``), and a hybrid or MRoPE-delta model keeps the
-single-micro-batch seat pool while its V2 index pool still widens.
+skips ``DISAGG_GENERATION_INIT``).
 Hence ``validate_seq_slot_pool_covers_admission`` requires the index pool to
 *cover* the seat pool rather than to equal it. Equalising them by widening the
 seat pool is the thing not to do: surplus leases cost page-table rows, surplus
@@ -55,8 +51,11 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
+import torch
+from _torch.pyexecutor.engine_test_utils import DummyModel
 from test_common.interface_checks import verify_instance
 
+from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModelMixin
 from tensorrt_llm._torch.pyexecutor import _util as util_module
 from tensorrt_llm._torch.pyexecutor import seq_slot_manager as seq_slot_manager_module
 from tensorrt_llm._torch.pyexecutor._util import (
@@ -75,13 +74,18 @@ from tensorrt_llm._torch.pyexecutor._util import (
     should_enable_scheduler_aware_adp_dummy,
     validate_seq_slot_pool_covers_admission,
 )
-from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDA_GRAPH_DUMMY_REQUEST_ID
+from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
+    CUDA_GRAPH_DUMMY_REQUEST_ID,
+    CUDAGraphRunner,
+)
+from tensorrt_llm._torch.pyexecutor.engine.multimodal import use_mrope
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-from tensorrt_llm._torch.pyexecutor.model_engine import resolve_mrope_position_deltas_cache
+from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager, ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.sampler.penalties import PenaltyStore
 from tensorrt_llm._torch.pyexecutor.seq_slot_manager import SeqSlotManager
 from tensorrt_llm.llmapi.llm_args import (
+    GenPreemptionConfig,
     KvCacheConfig,
     SchedulerConfig,
     SkipSoftmaxAttentionConfig,
@@ -171,7 +175,7 @@ def test_overlap_headroom_gate_does_not_require_attention_dp():
     headroom on attention DP left a single-rank context server refilling only
     the seats its previous iteration had not used (nvbug 6919819).
     """
-    kwargs = dict(kv_cache_manager_is_v2=True, is_hybrid=False)
+    kwargs = dict(kv_cache_manager_is_v2=True)
     with_adp = Mapping(world_size=1, tp_size=1, pp_size=1, enable_attention_dp=True)
     without_adp = Mapping(world_size=1, tp_size=1, pp_size=1, enable_attention_dp=False)
 
@@ -208,89 +212,73 @@ def test_overlap_seat_pool_is_doubled_with_or_without_attention_dp(enable_attent
     assert seats == 2 * max_batch_size
 
 
-def test_overlap_headroom_gate_excludes_mrope_delta_cache_models():
-    """Qwen-VL sizes its MRoPE delta cache from ``max_num_tokens``, not the seats.
-
-    ``modeling_qwen2vl.py`` and ``modeling_qwen3vl.py`` allocate
-    ``max_num_tokens * pp_size + 1`` deltas and then index them by
-    ``py_seq_slot``, which only stays in bounds because ``max_batch_size <=
-    max_num_tokens``. Doubling the seat pool breaks that, so these models keep the
-    single micro-batch until the cache is sized from the seat pool instead.
-    """
-    mapping = Mapping(world_size=1, tp_size=1, pp_size=1, enable_attention_dp=True)
-    kwargs = dict(kv_cache_manager_is_v2=True, is_hybrid=False)
-
-    assert should_enable_overlap_headroom(mapping, False, **kwargs) is True
-    assert (
-        should_enable_overlap_headroom(mapping, False, has_mrope_delta_cache=True, **kwargs)
-        is False
-    )
-
-
-@pytest.mark.parametrize("has_mrope_delta_cache", [False, True])
-def test_mrope_delta_cache_bounds_the_seat_pool(has_mrope_delta_cache):
-    """The arithmetic the exclusion exists for (nvbug 6704146 review).
-
-    With ``max_num_tokens == max_batch_size == 64`` and PP=1 -- the tightest
-    configuration ``max_batch_size <= max_num_tokens`` permits -- the delta cache
-    holds 65 rows and its top row, index 64, is the reserved dummy slot that
-    padded and CUDA-graph requests read. A ``2B`` pool hands out slot 64 (silently
-    overwriting the dummy's permanently-zero delta) and then slots 65..127, which
-    are past the end. Pinning the seat count against the dummy index is what
-    catches a future re-widening; asserting only on the predicate would not.
-    """
-    max_batch_size = 64
-    max_num_tokens = 64
-    pp_size = 1
-    mapping = Mapping(world_size=1, tp_size=1, pp_size=pp_size, enable_attention_dp=True)
-    seats = compute_max_num_sequences(
-        mapping,
-        max_batch_size,
-        False,
-        enable_overlap_headroom=should_enable_overlap_headroom(
-            mapping,
-            False,
-            kv_cache_manager_is_v2=True,
-            has_mrope_delta_cache=has_mrope_delta_cache,
+@pytest.fixture
+def gen_engine(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    monkeypatch.setenv("TLLM_GEN_ADMISSION_TTFT_PERCENTILE", "90")
+    return SimpleNamespace(
+        mapping=Mapping(),
+        batch_size=8,
+        max_num_tokens=8,
+        max_beam_width=1,
+        llm_args=SimpleNamespace(
+            disable_overlap_scheduler=False,
+            sleep_config=None,
+            kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2=True),
+            scheduler_config=SchedulerConfig(gen_preemption=GenPreemptionConfig(tpot_budget=0.25)),
         ),
     )
-    # model_engine._prepare_inputs and cuda_graph_runner both derive this index.
-    mrope_dummy_seq_slot = max_num_tokens * pp_size
-
-    if has_mrope_delta_cache:
-        assert seats == max_batch_size
-        # Highest slot handed out is seats - 1, so every real slot stays below
-        # the dummy and inside the max_num_tokens * pp_size + 1 rows.
-        assert seats <= mrope_dummy_seq_slot
-    else:
-        assert seats == 2 * max_batch_size
-        assert seats > mrope_dummy_seq_slot
 
 
-def test_resolve_mrope_delta_cache_finds_the_model_and_draft_buffers():
-    """The gate's input is the buffer's presence, not an architecture list.
-
-    ``_pad_batch_seed_mrope_delta_cache`` and the gate must agree on which models
-    hold the cache, so both read it through this one resolver -- including the
-    draft-model fallback, since speculation puts the multimodal weights there.
-    """
-    cache = object()
-
-    assert resolve_mrope_position_deltas_cache(SimpleNamespace()) is None
-    assert resolve_mrope_position_deltas_cache(None) is None
-    assert (
-        resolve_mrope_position_deltas_cache(SimpleNamespace(mrope_position_deltas_cache=cache))
-        is cache
-    )
-    assert (
-        resolve_mrope_position_deltas_cache(
-            SimpleNamespace(draft_model=SimpleNamespace(mrope_position_deltas_cache=cache))
+def test_hybrid_gen_preemption_reserves_only_paused_seats(gen_engine: SimpleNamespace) -> None:
+    gen_engine.model = SimpleNamespace(
+        model_config=SimpleNamespace(
+            pretrained_config=SimpleNamespace(architectures=["Qwen3NextForCausalLM"])
         )
-        is cache
     )
-    assert (
-        resolve_mrope_position_deltas_cache(SimpleNamespace(draft_model=SimpleNamespace())) is None
+    # The model class needs a full config to declare its recurrent state.
+    with patch(
+        "tensorrt_llm._torch.pyexecutor.model_engine.declares_recurrent_state", return_value=True
+    ):
+        ModelEngine._init_seq_slots(gen_engine)
+    assert gen_engine.enable_overlap_headroom is False
+    assert gen_engine.gen_preemption_headroom == 3
+    assert gen_engine.max_num_seq_slots == 11
+    assert gen_engine.mrope_deltas is None
+
+
+@pytest.mark.parametrize("target_uses_deltas", [False, True])
+def test_injected_model_and_drafter_cover_the_executor_slots(
+    gen_engine: SimpleNamespace, target_uses_deltas: bool
+) -> None:
+    class Model(MultimodalModelMixin, DummyModel):
+        pass
+
+    model = Model(torch.float16, rope_scaling={"type": "mrope"} if target_uses_deltas else None)
+    draft_model = Model(torch.float16, rope_scaling={"type": "mrope"})
+    model.draft_model = draft_model
+    ModelEngine._load_model(
+        gen_engine,
+        model_path="",
+        model=model,
+        checkpoint_loader=None,
+        model_weights_memory_tag=None,
+        model_weights_restore_mode=None,
     )
+    zeros = torch.zeros
+    with patch.object(
+        torch, "zeros", side_effect=lambda size, *, dtype, device: zeros(size, dtype=dtype)
+    ):
+        ModelEngine._init_seq_slots(gen_engine)
+
+    cache = gen_engine.mrope_deltas
+    assert use_mrope(model) is model.uses_mrope_deltas is target_uses_deltas
+    assert draft_model.uses_mrope_deltas
+    assert gen_engine.max_num_seq_slots == 19
+    if not target_uses_deltas:
+        assert cache is model._mrope_deltas is draft_model._mrope_deltas is None
+        return
+    assert model._mrope_deltas is draft_model._mrope_deltas is cache
+    assert cache is not None and cache.shape == (20,) and cache.dtype == torch.int32
 
 
 @pytest.mark.parametrize("max_beam_width", [1, 2, 4])
@@ -512,7 +500,9 @@ def test_sleep_keeps_selected_sparse_v2_manager(algorithm: str) -> None:
         sparse_attention_config=SimpleNamespace(algorithm=algorithm),
     )
 
-    manager = util_module.get_sparse_attn_kv_cache_manager(
+    from tensorrt_llm._torch.attention.backends.sparse import get_sparse_attn_kv_cache_manager
+
+    manager = get_sparse_attn_kv_cache_manager(
         model_config.sparse_attention_config, use_kv_cache_manager_v2=True
     )
     assert issubclass(manager, KVCacheManagerV2)
@@ -838,6 +828,41 @@ def test_sampler_args_require_the_resolved_pool():
     assert "max_batch_size" not in params
 
 
+@pytest.mark.parametrize(
+    "pp_size, rank, share_beam_state, is_sampling_rank",
+    [(1, 0, False, True), (2, 0, True, False), (2, 1, True, True)],
+)
+def test_instantiate_sampler_shares_beam_state_for_pp(
+    pp_size: int, rank: int, share_beam_state: bool, is_sampling_rank: bool
+) -> None:
+    engine = SimpleNamespace(
+        max_seq_len=16,
+        spec_config=None,
+        model=SimpleNamespace(model_config=SimpleNamespace(is_generation=True)),
+    )
+    llm_args = SimpleNamespace(
+        sampler_force_async_worker=False,
+        disable_overlap_scheduler=False,
+        enable_speculative_beam_history_d2h=False,
+        load_format=util_module.LoadFormat.AUTO,
+    )
+    mapping = Mapping(world_size=pp_size, rank=rank, tp_size=1, pp_size=pp_size)
+    with patch.object(util_module.TorchSampler, "__init__", return_value=None) as initialize:
+        sampler = util_module.instantiate_sampler(
+            engine,
+            llm_args,
+            mapping,
+            max_batch_size=1,
+            max_beam_width=2,
+            speculative_config=None,
+            max_num_sequences=pp_size,
+        )
+    sampler_args = initialize.call_args.args[0]
+    assert sampler_args.share_beam_search_state is share_beam_state
+    assert sampler_args.is_sampling_rank is is_sampling_rank
+    assert sampler.fail_nonfinite_logits is True
+
+
 @pytest.mark.parametrize("slot_factor", [1, 2])
 def test_sampler_uses_executor_slot_pool_capacity(slot_factor):
     max_batch_size = 8
@@ -850,6 +875,7 @@ def test_sampler_uses_executor_slot_pool_capacity(slot_factor):
         enable_async_worker=False,
         enable_speculative_beam_history_d2h=False,
         max_num_sequences=max_num_sequences,
+        share_beam_search_state=False,
     )
     assert args.max_num_sequences == max_num_sequences
 
@@ -877,7 +903,9 @@ def _make_kv_cache_creator(disable_overlap_scheduler: bool, is_v2: bool = True) 
     )
     # Short-circuit the post-construction max_seq_len fixup.
     c._skip_est = True
-    c._get_model_kv_cache_manager_cls = Mock(return_value=Mock())
+    c._get_model_kv_cache_manager_cls = Mock(
+        return_value=KVCacheManagerV2 if is_v2 else KVCacheManager
+    )
     c._should_create_separate_draft_kv_cache = Mock(return_value=False)
     c._enable_kv_cache_stats = Mock(return_value=False)
     return c
@@ -971,6 +999,31 @@ def test_seq_slot_manager_seats_the_request_once_its_transfer_completes():
     assert request.seq_slot is not None
     assert request.py_seq_slot == request.seq_slot
     assert manager.slot_manager.get_slot(7) == request.seq_slot
+
+
+def test_reseated_request_reseeds_its_mrope_delta():
+    """A recompute pause frees the slot; the request may get the same index back.
+
+    Another request can write that slot's delta in between, so a re-seated
+    request must not count its old index as already seeded.
+    """
+    manager = SeqSlotManager(max_num_sequences=1)
+    paused = _fake_req(7)
+    paused.is_dummy = False
+    paused.py_mrope_position_delta = torch.tensor([-3], dtype=torch.int32)
+    manager.prepare_resources(_batch(paused))
+    paused.py_mrope_delta_cache_slot = paused.py_seq_slot
+    assert not CUDAGraphRunner._needs_mrope_delta_cache_update(paused)
+
+    manager.free_resources(paused)
+    paused.seq_slot = None  # LlmRequest.pause() resets it.
+    other = _fake_req(8)
+    manager.prepare_resources(_batch(other))
+    manager.free_resources(other)
+    manager.prepare_resources(_batch(paused))
+
+    assert paused.py_seq_slot == other.py_seq_slot
+    assert CUDAGraphRunner._needs_mrope_delta_cache_update(paused)
 
 
 def test_seq_slot_turnover_reuses_slots_and_stays_in_range():
@@ -1124,6 +1177,86 @@ def test_kv_estimation_reserves_the_headroom_penalty_workspace(enable_overlap_he
     assert creator._get_penalty_workspace_reserve(Mock()) == 0
 
 
+def test_torch_sampler_create_store_allocates_cba_only_on_sampling_rank(monkeypatch):
+    """TorchSampler.__init__ allocates BeamSearchStore.cba only when is_sampling_rank=True."""
+    import torch
+
+    from tensorrt_llm._torch.pyexecutor.sampler import sampler as sampler_mod
+    from tensorrt_llm._torch.pyexecutor.sampler.beam_search import BeamSearchStore
+
+    orig_empty = torch.empty
+    orig_create = BeamSearchStore.create
+    orig_penalty = sampler_mod.PenaltyHandler
+
+    class _CpuFinishHandler:
+        def __init__(self, *, max_num_sequences, max_beam_width, max_tokens, max_seq_len):
+            self.store = SimpleNamespace(
+                finish_reasons_cuda=orig_empty(
+                    (max_tokens, max_num_sequences, max_beam_width), dtype=torch.int32
+                )
+            )
+
+    class _CpuSeedManager:
+        def __init__(self, **_kw):
+            pass
+
+    def _cpu_empty(*args, **kwargs):
+        kwargs["device"] = "cpu"
+        return orig_empty(*args, **kwargs)
+
+    def _cpu_int_tensor(shape, device="cuda"):
+        return orig_empty(shape, device="cpu", dtype=torch.int32)
+
+    def _cpu_beam_create(
+        *, cache_indirection_shape, max_num_sequences, max_beam_width, device="cuda"
+    ):
+        return orig_create(
+            cache_indirection_shape=cache_indirection_shape,
+            max_num_sequences=max_num_sequences,
+            max_beam_width=max_beam_width,
+            device="cpu",
+        )
+
+    monkeypatch.setattr(sampler_mod, "IS_FLASHINFER_AVAILABLE", True)
+    monkeypatch.setattr(sampler_mod.torch, "empty", _cpu_empty)
+    monkeypatch.setattr(sampler_mod, "int_tensor", _cpu_int_tensor)
+    monkeypatch.setattr(BeamSearchStore, "create", staticmethod(_cpu_beam_create))
+    monkeypatch.setattr(sampler_mod, "TopPDecayHandler", lambda n: SimpleNamespace())
+    monkeypatch.setattr(
+        sampler_mod, "SlotSamplingParams", lambda n, device="cuda": SimpleNamespace()
+    )
+    monkeypatch.setattr(sampler_mod, "FinishReasonsHandler", _CpuFinishHandler)
+    monkeypatch.setattr(
+        sampler_mod, "PenaltyHandler", lambda **kw: orig_penalty(**{**kw, "device": "cpu"})
+    )
+    monkeypatch.setattr(sampler_mod, "_SeedManager", _CpuSeedManager)
+    monkeypatch.setattr(
+        sampler_mod.TorchSampler,
+        "_async_worker_init",
+        lambda self, enable_async_worker: setattr(self, "_enable_async_worker", False),
+    )
+
+    for is_sampling_rank in (True, False):
+        sampler = sampler_mod.TorchSampler(
+            sampler_mod.TorchSampler.Args(
+                max_seq_len=16,
+                max_draft_len=0,
+                max_num_sequences=2,
+                max_beam_width=4,
+                max_total_draft_tokens=0,
+                disable_overlap_scheduler=True,
+                is_sampling_rank=is_sampling_rank,
+            )
+        )
+        assert sampler._is_sampling_rank is is_sampling_rank
+        assert sampler.store.beam_search_store is not None
+        if is_sampling_rank:
+            assert sampler.store.beam_search_store.cba is not None
+            assert sampler.store.beam_search_store.cba.cba_tokens.shape == (2, 4, 16)
+        else:
+            assert sampler.store.beam_search_store.cba is None
+
+
 def test_resource_factory_rejects_live_slots_before_rebinding(monkeypatch):
     previous = SeqSlotManager(4)
     previous.prepare_resources(_batch(_fake_req(CUDA_GRAPH_DUMMY_REQUEST_ID)))
@@ -1170,3 +1303,149 @@ def test_resource_factory_rejects_live_slots_before_rebinding(monkeypatch):
         util_module.create_py_executor_resources(**kwargs)
     assert "test_extra" not in resources
     assert manager.slot_manager.get_slot(100) is not None
+
+
+@pytest.mark.parametrize(
+    "is_disagg, role, enable_adp, expected_probe, native_admission",
+    [
+        (True, "context", False, True, False),
+        (True, "generation", False, False, True),
+        (True, "context", True, False, False),
+        (False, "context", False, False, True),
+    ],
+)
+@pytest.mark.parametrize("threshold, limit", [(None, None), (0, 0), (24_576, 24)])
+def test_v2_scheduler_wiring_context_chunk_cap_and_demotion_probe(
+    monkeypatch, is_disagg, role, enable_adp, expected_probe, native_admission, threshold, limit
+) -> None:
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
+    from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig, ContextChunkCapConfig
+
+    captured = {}
+
+    class _FakeScheduler:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    kv_mgr = object.__new__(KVCacheManagerV2)
+    kv_mgr.enable_block_reuse = False
+    kv_mgr.enable_joint_kv_cache_reuse = False
+    resources = {ResourceManagerType.KV_CACHE_MANAGER: kv_mgr}
+
+    monkeypatch.setattr(util_module, "set_low_latency_dispatch", lambda enabled: None)
+    monkeypatch.setattr(util_module, "KVCacheV2Scheduler", _FakeScheduler)
+    monkeypatch.setattr(
+        util_module,
+        "create_kv_cache_transceiver",
+        Mock(return_value=object() if is_disagg else None),
+    )
+    engine = SimpleNamespace(
+        mm_encoder_item_scheduling_enabled=False,
+        model=SimpleNamespace(
+            model_config=SimpleNamespace(
+                pretrained_config=SimpleNamespace(model_type="llama"), is_encoder_decoder=False
+            )
+        ),
+    )
+    if native_admission:
+        engine.model.runtime_hooks = RuntimeHooks(native_generation_admission=True)
+    cap = ContextChunkCapConfig(max_tokens_per_request=4096, min_waiting_requests=12)
+    scheduler_config = SchedulerConfig(
+        use_python_scheduler=True,
+        enable_prefix_aware_scheduling=True,
+        capacity_scheduler_policy=util_module.CapacitySchedulerPolicy.MAX_UTILIZATION,
+        waiting_queue_policy=util_module.WaitingQueuePolicy.FCFS,
+        context_chunk_cap=cap,
+        context_demote_uncached_tokens=threshold,
+        context_demote_max_iters=limit,
+    )
+    monkeypatch.setenv("TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS", "4096")
+    monkeypatch.setenv("TLLM_V2_CTX_DEMOTE_MAX_ITERS", "3")
+    mapping = Mapping(world_size=1, tp_size=1, pp_size=1, enable_attention_dp=enable_adp)
+    llm_args = SimpleNamespace(
+        extra_resource_managers={},
+        env_overrides={"TRTLLM_DISAGG_ROLE": role},
+        cache_transceiver_config=None,
+    )
+    util_module.create_py_executor_resources(
+        dist=SimpleNamespace(),
+        resources=resources,
+        mapping=mapping,
+        llm_args=llm_args,
+        ctx_chunk_config=(None, 64),
+        model_engine=engine,
+        max_batch_size=2,
+        max_num_tokens=128,
+        max_num_sequences=4,
+        scheduler_config=scheduler_config,
+        cache_transceiver_config=CacheTransceiverConfig(backend="NIXL") if is_disagg else None,
+    )
+    assert captured["context_chunk_cap"] == cap
+    assert captured["context_demote_uncached_tokens"] == threshold
+    assert captured["context_demote_max_iters"] == limit
+    assert captured["context_demotion_probe"] is expected_probe
+    assert captured["native_generation_admission"] is native_admission
+
+
+@pytest.mark.parametrize(
+    "connector_config",
+    [
+        None,
+        {"connector": "mooncake-store"},
+        {"connector": "mooncake-store", "admission_query": {}},
+        {"connector": "mooncake-store", "admission_query": {"max_uncharged_parks": 2}},
+    ],
+    ids=["no_connector", "unset", "booking_only", "parks"],
+)
+def test_v2_scheduler_wiring_admission_query(monkeypatch, connector_config):
+    """kv_connector_config.admission_query reaches the V2 scheduler through the resource factory."""
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm.llmapi.llm_args import KvCacheConnectorAdmissionConfig, KvCacheConnectorConfig
+
+    captured = {}
+
+    class _FakeScheduler:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    kv_mgr = object.__new__(KVCacheManagerV2)
+    kv_mgr.enable_block_reuse = False
+    kv_mgr.enable_joint_kv_cache_reuse = False
+    monkeypatch.setattr(util_module, "set_low_latency_dispatch", lambda enabled: None)
+    monkeypatch.setattr(util_module, "KVCacheV2Scheduler", _FakeScheduler)
+    monkeypatch.setattr(util_module, "create_kv_cache_transceiver", Mock(return_value=None))
+    engine = SimpleNamespace(
+        mm_encoder_item_scheduling_enabled=False,
+        model=SimpleNamespace(
+            model_config=SimpleNamespace(
+                pretrained_config=SimpleNamespace(model_type="llama"), is_encoder_decoder=False
+            )
+        ),
+    )
+    llm_args = SimpleNamespace(
+        extra_resource_managers={},
+        env_overrides={},
+        cache_transceiver_config=None,
+        # The real config class, so a renamed field fails here.
+        kv_connector_config=(
+            None if connector_config is None else KvCacheConnectorConfig(**connector_config)
+        ),
+    )
+    util_module.create_py_executor_resources(
+        dist=SimpleNamespace(),
+        resources={ResourceManagerType.KV_CACHE_MANAGER: kv_mgr},
+        mapping=Mapping(world_size=1, tp_size=1, pp_size=1),
+        llm_args=llm_args,
+        ctx_chunk_config=(None, 64),
+        model_engine=engine,
+        max_batch_size=2,
+        max_num_tokens=128,
+        max_num_sequences=4,
+        scheduler_config=SchedulerConfig(use_python_scheduler=True),
+        cache_transceiver_config=None,
+    )
+
+    admission = None if connector_config is None else connector_config.get("admission_query")
+    expected = None if admission is None else KvCacheConnectorAdmissionConfig(**admission)
+    assert captured["connector_admission"] == expected

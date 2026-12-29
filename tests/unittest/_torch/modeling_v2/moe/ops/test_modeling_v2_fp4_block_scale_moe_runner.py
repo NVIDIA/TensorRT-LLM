@@ -10,9 +10,6 @@ import torch
 
 from tensorrt_llm._torch.autotuner import AutoTuner, autotune
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
-from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner import (
-    Fp4BlockScaleMoeRunner,
-)
 from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner import (  # noqa: E501
     fp4_block_scale_moe_runner as moe,
 )
@@ -77,28 +74,8 @@ def _dsr1():
     return _DSR1
 
 
-# The last R1 layer built at a moe_tp slice of the expert intermediate. One
-# slot rather than one per width: a 256-expert layer is several GB of codes.
-_DSR1_SLICE: dict = {}
-
-
-def _dsr1_at(inter: int):
-    """The R1 layer at an expert intermediate of `inter`.
-
-    A moe_tp rank's slice is a layer of its own: the target cuts the up/gate
-    rows and down columns before the kernel layout, so the kernel sees an
-    ordinary layer of that width (the deepseek default shard test pins the
-    cut-then-layout order)."""
-    if inter == 2048:
-        return _dsr1()
-    if inter not in _DSR1_SLICE:
-        _DSR1_SLICE.clear()
-        _DSR1_SLICE[inter] = _build(256, 7168, inter, seed=256 + inter)
-    return _DSR1_SLICE[inter]
-
-
 # DeepSeek-V4.1-Flash's routed geometry: 384 experts, H = 5120, top-6, expert intermediate 2304.
-# One slot, like `_DSR1_SLICE`: a 384-expert layer is several GB of codes.
+# One slot rather than one per width: a 384-expert layer is several GB of codes.
 _DSV41_SLICE: dict = {}
 
 
@@ -111,36 +88,13 @@ def _dsv41_at(inter: int):
     return _DSV41_SLICE[inter]
 
 
-# DeepSeek-R1's routed experts in 288 slots, as static EPLB places them: every expert
-# once and 32 of them again. The kernel sees a slot as an expert, so the slot stack is
-# the 256-expert stack's own rows gathered by the placement.
-_DSR1_SLOTS = None
-
-
-def _dsr1_slots():
-    global _DSR1_SLOTS
-    if _DSR1_SLOTS is None:
-        args, ref = _dsr1()
-        g = torch.Generator().manual_seed(288)
-        held = torch.cat([torch.arange(256), torch.randperm(256, generator=g)[:32]]).to(DEV)
-        slot_args = {
-            k: (v[held].contiguous() if torch.is_tensor(v) else v) for k, v in args.items()
-        }
-        slot_ref = dict(ref, num_experts=288)
-        for k in ("up", "gate", "down"):
-            slot_ref[k] = (ref[k][0][held].contiguous(), ref[k][1][held].contiguous())
-        _DSR1_SLOTS = (slot_args, slot_ref)
-    return _DSR1_SLOTS
-
-
 @pytest.fixture(scope="module", autouse=True)
 def _release_reference_layers() -> Iterator[None]:
-    global _DSV3, _DSR1, _DSR1_SLOTS
+    global _DSV3, _DSR1
     try:
         yield
     finally:
-        _DSV3 = _DSR1 = _DSR1_SLOTS = None
-        _DSR1_SLICE.clear()
+        _DSV3 = _DSR1 = None
         _DSV41_SLICE.clear()
 
 
@@ -1966,8 +1920,7 @@ def test_strided_inputs_are_silently_wrong():
     print("  test_strided_inputs_are_silently_wrong OK")
 
 
-# The shared layer each cell's (num_experts, hidden, intermediate) names. An
-# R1 cell at a moe_tp slice of the intermediate takes `_dsr1_at` instead.
+# The shared layer each cell's (num_experts, hidden, intermediate) names.
 def _cell_layer(spec: dict, layer_factory: Callable[[], tuple[dict, dict]]) -> tuple[dict, dict]:
     """The shared layer and reference a cell's geometry names."""
     key = (spec["num_experts"], spec["hidden"], spec["intermediate"])
@@ -1975,12 +1928,8 @@ def _cell_layer(spec: dict, layer_factory: Callable[[], tuple[dict, dict]]) -> t
         return layer_factory()
     if key[:2] == (384, 5120):
         return _dsv41_at(key[2])
-    if key == (256, 7168, 2048):
-        return _dsr1()
-    if key == (288, 7168, 2048):
-        return _dsr1_slots()
-    assert key[:2] == (256, 7168), f"no shared layer for cell geometry {key}"
-    return _dsr1_at(key[2])
+    assert key == (256, 7168, 2048), f"no shared layer for cell geometry {key}"
+    return _dsr1()
 
 
 # qwen4_exp's (Qwen3.8-Flash-Next) routed geometry: many small experts, a
@@ -2004,71 +1953,6 @@ _DSV41 = dict(hidden=5120, intermediate=2304, num_experts=384, top_k=6)
 # The shapes each shipped target calls this entry with, by target directory
 # under `models/`. The entry's own `CELLS` are the op's whoever calls it.
 TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
-    "deepseek_v3/r1_0528_nvfp4__sm_10x__default": (
-        Cell(
-            why="deepseek default at tp2: all 256 experts, intermediate split 2 ways (1024)",
-            spec=dict(
-                tokens=64,
-                local_expert_offset=0,
-                local_num_experts=256,
-                **dict(Fp4BlockScaleMoeRunner.R1, intermediate=1024),
-            ),
-        ),
-        Cell(
-            why="deepseek default at tp4: all 256 experts, intermediate split 4 ways (512)",
-            spec=dict(
-                tokens=64,
-                local_expert_offset=0,
-                local_num_experts=256,
-                **dict(Fp4BlockScaleMoeRunner.R1, intermediate=512),
-            ),
-        ),
-        Cell(
-            why="deepseek default at tp8: all 256 experts, intermediate split 8 ways (256)",
-            spec=dict(
-                tokens=64,
-                local_expert_offset=0,
-                local_num_experts=256,
-                **dict(Fp4BlockScaleMoeRunner.R1, intermediate=256),
-            ),
-        ),
-        Cell(
-            why="deepseek default at ep8 (tp8 + ep8 and dep8): the last 32-wide window",
-            spec=dict(
-                tokens=64,
-                local_expert_offset=224,
-                local_num_experts=32,
-                **Fp4BlockScaleMoeRunner.R1,
-            ),
-        ),
-        Cell(
-            why="deepseek default at dep16: a 16-wide window",
-            spec=dict(
-                tokens=64,
-                local_expert_offset=112,
-                local_num_experts=16,
-                **Fp4BlockScaleMoeRunner.R1,
-            ),
-        ),
-        Cell(
-            why="deepseek default under static EPLB at dep4: the last 72 of 288 slots",
-            spec=dict(
-                tokens=64,
-                local_expert_offset=216,
-                local_num_experts=72,
-                **dict(Fp4BlockScaleMoeRunner.R1, num_experts=288),
-            ),
-        ),
-        Cell(
-            why="deepseek default under static EPLB at dep8: a 36-slot window of 288",
-            spec=dict(
-                tokens=64,
-                local_expert_offset=108,
-                local_num_experts=36,
-                **dict(Fp4BlockScaleMoeRunner.R1, num_experts=288),
-            ),
-        ),
-    ),
     "deepseek_v41/flash_nvfp4__sm_103__dep": (
         Cell(
             why="deepseek_v41 dep at 8 ranks: the last 48-wide window of 384 experts, intermediate 2304, top-6",
@@ -2188,3 +2072,89 @@ def test_certified_cells(cell, certifying, many_expert_layer):  # noqa: F811
     )[0]
     assert y.shape == (spec["tokens"], hidden), y.shape
     _compare(y, entry_ref.to(torch.bfloat16))
+
+
+# The (width, offset, total) windows a DeepSeek-R1 rank runs its gathered or received rows
+# over under attention DP: 64 and 32 of 256 experts at dep4 and dep8 (allgather), 72 and 36
+# of 288 EPLB slots there, 16 of 256 at dep16, and 9 and 8 of 288 at dep32 and dep36
+# (alltoall), the last of them dep36's last rank.
+_WIDE_WINDOWS = (
+    (64, 0, 256),
+    (32, 96, 256),
+    (72, 216, 288),
+    (36, 36, 288),
+    (16, 32, 256),
+    (9, 63, 288),
+    (8, 280, 288),
+)
+#: Rows a rank receives at dep32 from ranks that each send 8192, which the DeepSeek-R1
+#: target runs `_ALLTOALL_MAX_T` rows a call.
+WIDE_TOKENS = 32 * 8192
+
+
+def _alltoall_rows(num_tokens, num_experts, off, num_local, gen):
+    """Pre-routed rows as an alltoall delivers them to one rank: 40% hold a token with at
+    least one slot in the window, first, and seven other distinct slots, the rest are
+    padding with every slot `-1`. A gathered batch is the same with fewer padding rows; the
+    kernel sees ids either way."""
+    scores = torch.rand(num_tokens, num_experts, device=DEV, generator=gen)
+    valid = torch.rand(num_tokens, device=DEV, generator=gen) < 0.4
+    own = torch.randint(0, num_local, (num_tokens,), device=DEV, generator=gen)
+    rows = valid.nonzero().squeeze(1)
+    # Above every random score, so the top-8 takes the window's slot first and seven others.
+    scores[rows, off + own[rows]] = 2.0
+    ids = scores.topk(8, dim=1).indices.to(torch.int32)
+    ids[~valid] = -1
+    wts = torch.rand(num_tokens, 8, device=DEV, generator=gen).to(torch.bfloat16)
+    return ids, wts
+
+
+@pytest.mark.parametrize("num_tokens", [16384, WIDE_TOKENS])
+@pytest.mark.parametrize("window", _WIDE_WINDOWS, ids=lambda w: f"{w[0]}at{w[1]}")
+def test_wide_calls_match_their_chunks(window, num_tokens):
+    """Calls past 8192 rows at the R1 geometry, over every attention-DP window of the target.
+
+    Above 8192 rows the kernel takes another permutation path, so a wide call is certified
+    against the certified column itself: bitwise equal to the same rows run 8192 at a time
+    into one output, as a caller chunking at 8192 rows does. At 16384 rows it is also
+    held to the fp32 reference. Rows are independent through routing, quantization, the
+    expert GEMMs and finalize, so equality to the chunks is the whole contract.
+    """
+    num_local, off, num_experts = window
+    args, ref = _dsr1()
+    win_args, win_ref = _window_args(args, 0, num_local), _window_ref(ref, 0, num_local)
+    gen = torch.Generator(device=DEV).manual_seed(num_tokens + num_local)
+    g1 = 137.0
+    data, sf, x = _rand_activation(num_tokens, 7168, g1, gen)
+    ids, wts = _alltoall_rows(num_tokens, num_experts, off, num_local, gen)
+    g2 = _calibrate_g2(x, torch.where(ids >= 0, ids - off, ids), win_ref)
+    s1, sg, s2 = _scalars(num_local, g1, g2)
+    kw = dict(
+        topk_weights=wts,
+        local_expert_offset=off,
+        local_num_experts=num_local,
+        output1_scale_scalar=s1,
+        output1_scale_gate_scalar=sg,
+        output2_scale_scalar=s2,
+        **win_args,
+    )
+    wide = _call(data, sf, win_args, num_experts, 8, topk_ids=ids, **kw)[0]
+
+    chunked = torch.empty_like(wide)
+    sf_rows = sf.view(num_tokens, -1)
+    for s in range(0, num_tokens, 8192):
+        e = s + 8192
+        _call(
+            data[s:e].contiguous(),
+            sf_rows[s:e].reshape(-1),
+            win_args,
+            num_experts,
+            8,
+            topk_ids=ids[s:e].contiguous(),
+            output=chunked[s:e],
+            **dict(kw, topk_weights=wts[s:e].contiguous()),
+        )
+    assert torch.equal(wide, chunked), "a wide call differs from its 8192-row chunks"
+    if num_tokens <= 16384:
+        exp = _ref_moe(x, ids, wts, win_ref, g2, offset=off, num_local=num_local)
+        _assert_moe_close(wide, exp.to(torch.bfloat16))

@@ -22,6 +22,7 @@ from tensorrt_llm._torch.visual_gen.attention.backends.utils import is_quant_exc
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig, DiffusionPipelineConfig
 from tensorrt_llm._torch.visual_gen.models.glm_image import GlmImageTransformer2DModel
 from tensorrt_llm._torch.visual_gen.models.hunyuan_video1_5 import HunyuanVideo15Transformer3DModel
+from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.visual_gen import LinearQuantConfig
 from tensorrt_llm.visual_gen.args import AttentionConfig, QuantAttentionConfig, VisualGenArgs
 
@@ -68,6 +69,7 @@ def test_quant_ignore_config_yaml_roundtrip(tmp_path: Path, mode: str) -> None:
         args.quant_config
     )
     assert quant.exclude_modules == linear_ignore
+    assert isinstance(quant, LinearQuantConfig)
     assert quant.ignore_steps == linear_quant_ignore_steps
     assert dynamic and activations
     assert VisualGenArgs.model_validate(args.model_dump()).model_dump() == args.model_dump()
@@ -151,6 +153,7 @@ def test_linear_step_quant_algo_support_is_validated_by_loader(algo: str, typed:
         quant, None
     )
     assert parsed.quant_algo == algo
+    assert isinstance(parsed, LinearQuantConfig)
     assert parsed.ignore_steps == [0]
     assert dynamic
     assert not dynamic_activations
@@ -232,7 +235,9 @@ def test_attention_steps_do_not_require_linear_quantization_or_restrict_lora() -
         attention_config={"backend": "CUTEDSL", "quant_attention_config": {"ignore_steps": [0]}},
         runtime_lora_config={"path": "adapter.safetensors"},
     )
-    assert args.quant_config is None or args.quant_config.quant_algo is None
+    if args.quant_config is not None:
+        assert isinstance(args.quant_config, QuantConfig)
+        assert args.quant_config.quant_algo is None
     assert args.attention_config.quant_attention_config.ignore_steps == [0]
 
 

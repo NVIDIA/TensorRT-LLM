@@ -213,7 +213,28 @@ remains rejected during configuration validation until that combination is quali
 
 Release affects allocations captured by the TensorRT-LLM virtual-memory allocator
 and registered with a requested tag, plus native KV-cache manager V2 pools under
-the `KV_CACHE` tag. The executor releases its padding and diagnostic guard caches
+the `KV_CACHE` tag.
+
+In Modeling V1, multi-GPU MegaMoE (CuTe DSL and DeepGEMM) allocates symmetric
+communication buffers outside the tagged pools. These buffers stay on the GPU
+even when you call `release()` without tags. For CuTe DSL, keep the default
+non-KV restore modes to preserve local synchronization counters.
+
+On SM107, the Modeling V2 MegaMoE paths for GLM-5.2 high-throughput, Kimi K3
+DEP16, and MiniMax-M3.1-Flash DEP decline `sleep_config` during routing.
+`modeling_v2="auto"` falls back to the built-in model when available;
+`modeling_v2="require"` reports the incompatibility. The executor also
+checks live workspaces before serving. Their local barrier counters must stay
+in phase with peer signals, and these paths have no protocol to checkpoint
+both together. The check applies even if you plan to release only `kv_cache`.
+The separate [resident checkpoint lifecycle](checkpoint-lifecycle.md) does
+not support these models.
+
+Keep `MEGAMOE_UGPU_LAYOUT` unset or set it to `none` when using `sleep_config`.
+The model loader rejects other values because localized expert weights would
+remain outside the tagged pool.
+
+The executor releases its padding and diagnostic guard caches
 before native KV release and recreates them after the final parked tag is restored,
 or after a recovered release. Partial KV wake does not recreate padding while
 other tagged speculative buffers remain unavailable.

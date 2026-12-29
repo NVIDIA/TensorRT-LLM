@@ -25,7 +25,7 @@ import pytest
 import torch
 
 from tensorrt_llm._device_copy import DeviceCopyBuffer
-from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+from tensorrt_llm._torch.speculative.dflash import DFlashSpecMetadata, DFlashWorker
 from tensorrt_llm.llmapi import DFlashDecodingConfig
 from tensorrt_llm.mapping import CpType, Mapping
 
@@ -59,6 +59,72 @@ class _FakeDraftModel:
         # Every layer is causal and unwindowed: the lowering list carries no
         # context-attention entry, so the TRTLLM runtime check passes.
         return ["causal decode"] * 2
+
+
+def test_fp8_managed_history_keeps_fused_generation_preparation() -> None:
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_107__helix8.modeling import (
+        DFlashWorker as HelixWorker,
+    )
+
+    class LatentDraft(_FakeDraftModel):
+        _kv_factor = 1
+        _paged_ctx_cache = True
+        _uses_lilicorr = False
+        runtime_shape: tuple[int, int] | None = None
+
+        def bind_runtime(self, tokens: int, page_size: int) -> None:
+            self.runtime_shape = (tokens, page_size)
+
+    draft = LatentDraft(attention_backend="VANILLA")
+    worker = HelixWorker(DFlashDecodingConfig(max_draft_len=7), Mapping())
+    worker.set_draft_model(draft)
+    pool = torch.empty((2, 4, 1, 1, 32, 64), dtype=torch.float8_e4m3fn, device="cuda")
+    manager = SimpleNamespace(
+        has_standalone_draft_cache=True,
+        tokens_per_block=32,
+        draft_max_blocks_per_seq=3,
+        get_draft_buffers=lambda i, kv_layout: pool[i],
+    )
+    metadata = SimpleNamespace(
+        num_seq_slots=2,
+        runtime_draft_len=7,
+        captured_hidden_states=torch.empty(8, 64, device="cuda"),
+    )
+    worker._lazy_init_ctx_buffers(draft, metadata, SimpleNamespace(max_seq_len=64), manager)
+    assert draft.runtime_shape == (16, manager.tokens_per_block)
+    assert worker._fused_gen_prepare_applies(metadata)
+
+
+def test_projected_capture_and_plain_fallback_across_graph_buckets() -> None:
+    metadata = DFlashSpecMetadata(
+        max_num_requests=2,
+        max_num_tokens=8,
+        max_draft_len=3,
+        max_total_draft_tokens=3,
+        hidden_size=16,
+        layers_to_capture=[3, 1, 2],
+        project_captures=True,
+    )
+    bucket = metadata.create_cuda_graph_metadata(1)
+    assert metadata.captured_hidden_states is bucket.captured_hidden_states is None
+    hidden = torch.arange(64, dtype=torch.bfloat16, device="cuda").reshape(4, 16)
+    identity = torch.eye(16, device="cuda", dtype=torch.bfloat16)
+    for view in (bucket, metadata):
+        view.bind_capture_projection([2 * identity, identity, 3 * identity])
+        view.maybe_capture_hidden_states(1, hidden)
+        view.maybe_capture_hidden_states(2, -hidden)
+        view.maybe_capture_hidden_states(3, 2 * hidden)
+        torch.testing.assert_close(view.get_projected_captures(4), 2 * hidden.float())
+    assert metadata.projected_captures is bucket.projected_captures
+    for view in (bucket, metadata):
+        view.bind_capture_projection(None)
+        view.maybe_capture_hidden_states(1, hidden)
+        view.maybe_capture_hidden_states(2, -hidden)
+        view.maybe_capture_hidden_states(3, 2 * hidden)
+        torch.testing.assert_close(
+            view.get_hidden_states(4), torch.cat([2 * hidden, hidden, -hidden], dim=1)
+        )
+    assert metadata.captured_hidden_states is bucket.captured_hidden_states
 
 
 def test_trtllm_backend_builds_private_paged_context_cache(monkeypatch):

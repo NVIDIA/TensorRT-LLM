@@ -25,8 +25,10 @@ import pytest
 import yaml
 from defs.trt_test_alternative import check_call, check_output
 
-from .conftest import (get_sm_version, llm_models_root, skip_post_blackwell,
-                       skip_pre_blackwell, skip_pre_hopper, unittest_path)
+from .conftest import (get_sm_version, llm_models_root, skip_no_hopper,
+                       skip_post_blackwell, skip_pre_blackwell, skip_pre_hopper,
+                       unittest_path)
+from .test_unittests import _junit_all_tests_skipped
 
 _MEM_FRACTION_50 = 0.5
 _MEM_FRACTION_80 = 0.8
@@ -437,6 +439,14 @@ def test_trtllm_serve_top_logprobs(llm_root, llm_venv, backend: str):
     ])
 
 
+def test_openai_spec_dec_logprobs(llm_root, llm_venv):
+    test_root = unittest_path() / "llmapi" / "apps"
+    llm_venv.run_cmd([
+        "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
+        str(test_root / "_test_openai_spec_dec_logprobs.py")
+    ])
+
+
 @pytest.mark.parametrize("backend", ["pytorch"])
 def test_openai_misc_example(llm_root, llm_venv, backend: str):
     test_root = unittest_path() / "llmapi" / "apps"
@@ -493,35 +503,61 @@ def test_trtllm_serve_profile_example(llm_root, llm_venv):
 @pytest.mark.parametrize("backend", ["pytorch"])
 def test_openai_completions_example(llm_root, llm_venv, backend: str):
     test_root = unittest_path() / "llmapi" / "apps"
-    filter_expr = f"{backend} and not sampler"
     llm_venv.run_cmd([
         "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
-        str(test_root / "_test_openai_completions.py"), "-k", filter_expr
+        str(test_root / "_test_openai_completions.py"), "-k", backend
     ])
 
 
 @pytest.mark.parametrize("backend", ["pytorch"])
 def test_openai_chat_example(llm_root, llm_venv, backend: str):
     test_root = unittest_path() / "llmapi" / "apps"
-    filter_expr = f"{backend} and not sampler"
     llm_venv.run_cmd([
         "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
-        str(test_root / "_test_openai_chat.py"), "-k", filter_expr
+        str(test_root / "_test_openai_chat.py"), "-k", backend
     ])
 
 
-@pytest.mark.skip_less_device(4)
-@pytest.mark.parametrize("precision", ["nvfp4"])
-def test_nemotron_shortcut_serving(llm_venv, precision, tmp_path):
+@pytest.mark.timeout(5400)
+@pytest.mark.parametrize(
+    ("precision", "tp"),
+    [
+        pytest.param(
+            "nvfp4",
+            4,
+            id="nvfp4",
+            marks=[
+                skip_pre_hopper,
+                pytest.mark.skip_less_device(4),
+                pytest.mark.skip_less_device_memory(100_000),
+            ],
+        ),
+        pytest.param(
+            "nvfp4",
+            8,
+            id="nvfp4-sm90-tp8",
+            marks=[
+                skip_no_hopper,
+                pytest.mark.skip_less_device(8),
+                pytest.mark.skip_less_device_memory(80_000),
+            ],
+        ),
+    ],
+)
+def test_nemotron_shortcut_serving(llm_venv, precision: str, tp: int,
+                                   tmp_path) -> None:
     from .test_unittests import _junit_all_tests_skipped
 
     test_file = unittest_path(
     ) / "llmapi" / "apps" / "_test_nemotron_shortcut_serving.py"
     report = tmp_path / "serving.xml"
-    llm_venv.run_cmd([
-        "-m", "pytest", "-sv",
-        str(test_file), "-k", precision, f"--junitxml={report}"
-    ])
+    llm_venv.run_cmd(
+        [
+            "-m", "pytest", "-sv",
+            str(test_file), "-k", precision, f"--junitxml={report}"
+        ],
+        env={"NEMOTRON_SHORTCUT_SERVING_TP": str(tp)},
+    )
     # Propagate a missing checkpoint or unsupported device to the outer QA result.
     if _junit_all_tests_skipped(str(report)):
         pytest.skip(
@@ -550,23 +586,6 @@ def test_openai_post_processor(llm_root, llm_venv):
     llm_venv.run_cmd([
         "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
         str(test_root / "_test_openai_post_processor.py")
-    ])
-
-
-def test_openai_completions_with_logit_bias(llm_root, llm_venv):
-    test_root = unittest_path() / "llmapi" / "apps"
-    llm_venv.run_cmd([
-        "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
-        str(test_root / "_test_openai_completions.py"), "-k",
-        "logit_bias_effect"
-    ])
-
-
-def test_openai_chat_with_logit_bias(llm_root, llm_venv):
-    test_root = unittest_path() / "llmapi" / "apps"
-    llm_venv.run_cmd([
-        "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
-        str(test_root / "_test_openai_chat.py"), "-k", "logit_bias_effect"
     ])
 
 
@@ -604,11 +623,13 @@ def test_anthropic_messages(llm_root, llm_venv):
     ])
 
 
-def test_openai_responses(llm_root, llm_venv):
+@pytest.mark.parametrize("markexpr", ["not post_merge", "post_merge"],
+                         ids=["pre_merge", "post_merge"])
+def test_openai_responses(llm_root, llm_venv, markexpr: str):
     test_root = unittest_path() / "llmapi" / "apps"
     llm_venv.run_cmd([
         "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
-        str(test_root / "_test_openai_responses.py")
+        str(test_root / "_test_openai_responses.py"), "-m", markexpr
     ])
 
 
@@ -687,26 +708,44 @@ def test_openai_chat_guided_decoding(llm_root, llm_venv, model_name: str):
     ])
 
 
+def _run_pytest_propagating_skip(llm_venv, test_target: str,
+                                 skip_reason: str) -> None:
+    with tempfile.NamedTemporaryFile(suffix=".xml", delete=False) as tmp:
+        junit_xml = tmp.name
+    try:
+        llm_venv.run_cmd([
+            "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
+            f"--junitxml={junit_xml}", test_target
+        ])
+        if _junit_all_tests_skipped(junit_xml):
+            pytest.skip(skip_reason)
+    finally:
+        if os.path.exists(junit_xml):
+            os.remove(junit_xml)
+
+
 @pytest.mark.skip_less_device_memory(80000)
 @pytest.mark.parametrize(
     "model_name", [pytest.param("gpt_oss/gpt-oss-20b", marks=skip_pre_hopper)])
 def test_trtllm_benchmark_serving(llm_venv, model_name):
     test_root = unittest_path() / "llmapi" / "apps"
-    llm_venv.run_cmd([
-        "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
+    _run_pytest_propagating_skip(
+        llm_venv,
         str(test_root /
             f"_test_trtllm_serve_benchmark.py::test_trtllm_serve_benchmark[{model_name}]"
-            )
-    ])
+            ),
+        f"test_trtllm_serve_benchmark[{model_name}]: inner test skipped",
+    )
 
 
 @pytest.mark.skip_less_device_memory(80000)
 def test_trtllm_multimodal_benchmark_serving(llm_root, llm_venv):
     test_root = unittest_path() / "llmapi" / "apps"
-    llm_venv.run_cmd([
-        "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
-        str(test_root / "_test_trtllm_serve_multimodal_benchmark.py")
-    ])
+    _run_pytest_propagating_skip(
+        llm_venv,
+        str(test_root / "_test_trtllm_serve_multimodal_benchmark.py"),
+        "test_trtllm_serve_multimodal_benchmark: all inner tests skipped",
+    )
 
 
 @skip_pre_hopper
@@ -1184,6 +1223,66 @@ def test_multi_nodes_eval(model_path: str, llm_api_config: Optional[dict[str,
                                          truncate_prompt_tokens=4094)
         mmlu_accuracy = MMLU(mmlu_dataset_root).evaluate(llm, sampling_params)
     assert mmlu_accuracy > mmlu_threshold, f"MMLU accuracy {mmlu_accuracy} is less than threshold {mmlu_threshold}"
+
+
+def _run_ergo_collective_rank(script: str, port: int) -> tuple[int, str]:
+    """Use a fresh interpreter so a wedged collective cannot hold the MPI worker."""
+    import socket
+    import sys
+
+    from mpi4py import MPI
+
+    from tensorrt_llm.executor.mpi_session import split_mpi_env
+    from tensorrt_llm.executor.utils import LlmLauncherEnvs
+
+    comm = MPI.COMM_WORLD
+    host = socket.gethostname()
+    hosts = comm.allgather(host)
+    if any(hosts.count(h) != 4 for h in set(hosts)):
+        return comm.rank, f"Expected four ranks per tray, got {hosts}"
+    env, _ = split_mpi_env([*LlmLauncherEnvs, "tllm_mpi_size"])
+    env.update(TLLM_DISABLE_MPI="1",
+               MASTER_ADDR=hosts[0],
+               MASTER_PORT=str(port),
+               RANK=str(comm.rank),
+               WORLD_SIZE=str(comm.size),
+               LOCAL_RANK=str(hosts[:comm.rank].count(host)))
+    try:
+        child = subprocess.run([sys.executable, script],
+                               env=env,
+                               stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT,
+                               text=True,
+                               errors="replace",
+                               timeout=900)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return comm.rank, str(error)
+    if child.returncode:
+        return comm.rank, f"exit {child.returncode}\n{child.stdout[-4000:]}"
+    return comm.rank, ""
+
+
+@pytest.mark.parametrize("world_size", [8, 16], ids=["tp8", "tp16"])
+def test_ergo_collective_joins(world_size: int) -> None:
+    """Compare Ergo decode joins with their references on two or four GB300 trays."""
+    from defs.common import get_free_port_in_ci
+
+    from tensorrt_llm.executor.mpi_session import (RemoteMpiCommSessionClient,
+                                                   get_mpi_world_size)
+    from tensorrt_llm.executor.utils import create_mpi_comm_session
+
+    assert get_mpi_world_size() == world_size
+    session = create_mpi_comm_session(world_size)
+    assert isinstance(session, RemoteMpiCommSessionClient)
+    script = unittest_path() / ("_torch/modeling_v2/models/ergo/ops/comm/"
+                                "_ergo_collective_join_op_matrix.py")
+    results = session.submit_sync(_run_ergo_collective_rank, str(script),
+                                  get_free_port_in_ci())
+    if isinstance(results, BaseException):
+        raise results
+    assert sorted(rank for rank, _ in results) == list(range(world_size))
+    failures = [f"rank {rank}: {err}" for rank, err in results if err]
+    assert not failures, "\n".join(failures)
 
 
 @pytest.mark.skip_less_device_memory(80000)
