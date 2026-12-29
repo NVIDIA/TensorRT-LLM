@@ -28,6 +28,7 @@ import org.jenkinsci.plugins.workflow.cps.CpsThread
 import org.jenkinsci.plugins.workflow.steps.FlowInterruptedException
 import org.jsoup.Jsoup
 import org.jenkinsci.plugins.pipeline.modeldefinition.Utils as jUtils
+import trtllm.FailureClassifier
 
 def gitlabParamsFromBot = [:]
 if (env.gitlabTriggerPhrase)
@@ -390,7 +391,7 @@ def globalVars = [
     (TRTLLM_VERSION_OVERRIDE): null,
     (RUN_MODE): runMode,
     (CHANGED_FILE_LIST_FETCH_FAILED): false,
-    (MAINTENANCE_ENTRIES): [reason: "", patterns: []],
+    (MAINTENANCE_ENTRIES): [rules: []],
     (RELEASE_TARGET): runMode == "nightly_release" ?
         normalizeReleaseTargets(gitlabParamsFromBot.get(RELEASE_TARGET, null)) : [],
     (BOLT_PROFILE_REF): "",
@@ -681,15 +682,18 @@ def checkoutTargetBranchFile(String targetBranch, String targetCommit, String so
     return ""
 }
 
-def mergeWaiveList(pipeline, globalVars)
-{
-    // Get current waive list
-    sh "git config --global --add safe.directory \"*\""
-    sh "cp ${LLM_ROOT}/tests/integration/test_lists/waives.txt ./waives_CUR_${env.gitlabCommit}.txt"
-    sh "cp ${LLM_ROOT}/jenkins/scripts/mergeWaiveList.py ./"
+def getMaintenancePipeline(Map testFilter, Map globalVars) {
+    if (testFilter[INFRA_DRY_RUN]) {
+        return "dryrun"
+    }
+    if (globalVars[RUN_MODE] == "nightly_release") {
+        return "nightly_release"
+    }
+    return testFilter[IS_POST_MERGE] ? "post_merge" : "pre_merge"
+}
 
-    // Get TOT waive list
-    def LLM_TOT_ROOT = "llm-tot"
+def getTargetBranchInfo(globalVars) {
+    // Maintenance uses the target snapshot even when the release pins its waives.
     // Post-merge runs set only gitlabBranch; GitHub PR runs leave it unset and use the bot's target_branch.
     def targetBranch = env.gitlabTargetBranch ?: (env.gitlabBranch ?: globalVars[TARGET_BRANCH])
     echo "Target branch: ${targetBranch}"
@@ -710,6 +714,27 @@ def mergeWaiveList(pipeline, globalVars)
         throw e
     } catch (Exception e) {
         echo "Failed to resolve the target branch TOT commit from public GitHub. Error: ${e.toString()}"
+    }
+
+    return [targetBranch: targetBranch, targetCommit: targetBranchTOTCommit]
+}
+
+def mergeWaiveList(pipeline, globalVars, Map targetBranchInfo)
+{
+    // Get current waive list
+    sh "git config --global --add safe.directory \"*\""
+    sh "cp ${LLM_ROOT}/tests/integration/test_lists/waives.txt ./waives_CUR_${env.gitlabCommit}.txt"
+    sh "cp ${LLM_ROOT}/jenkins/scripts/mergeWaiveList.py ./"
+
+    def targetBranch = targetBranchInfo.targetBranch
+    def targetBranchTOTCommit = targetBranchInfo.targetCommit
+    if (runMode == "nightly_release") {
+        echo "Using test waives from release commit ${env.gitlabCommit}."
+        sh "cp waives_CUR_${env.gitlabCommit}.txt waives.txt"
+        catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE', catchInterruptions: false) {
+            trtllm_utils.uploadArtifacts("waives.txt", testResultsDirTarget("waive_list"), "aws")
+        }
+        return [targetBranch: targetBranch, targetCommit: targetBranchTOTCommit]
     }
 
     def waiveTot = checkoutTargetBranchFile(
@@ -759,8 +784,9 @@ def mergeWaiveList(pipeline, globalVars)
     return [targetBranch: targetBranch, targetCommit: targetBranchTOTCommit]
 }
 
-def getMaintenanceStageList(pipeline, globalVars, Map targetBranchInfo)
+def getMaintenanceStageList(pipeline, testFilter, globalVars, Map targetBranchInfo)
 {
+    sh "cp ${LLM_ROOT}/jenkins/scripts/mergeWaiveList.py ./"
     def maintenanceConfigPath = "jenkins/config/maintenance_stages.txt"
     def targetBranch = targetBranchInfo.targetBranch
     def targetBranchTOTCommit = targetBranchInfo.targetCommit
@@ -773,7 +799,7 @@ def getMaintenanceStageList(pipeline, globalVars, Map targetBranchInfo)
             stageResult: 'UNSTABLE') {
             error "Failed to get target maintenance config. No maintenance stages will be skipped."
         }
-        globalVars[MAINTENANCE_ENTRIES] = [reason: "", patterns: []]
+        globalVars[MAINTENANCE_ENTRIES] = [rules: []]
     } else {
         if (!fileExists(maintenanceSource)) {
             def changedFileList = getMRChangedFile(pipeline, globalVars, "getChangedFileList")
@@ -784,7 +810,7 @@ def getMaintenanceStageList(pipeline, globalVars, Map targetBranchInfo)
         def maintenanceDiff = ""
         try {
             def fetchedMaintenanceDiff = getMergeRequestOneFileChanges(
-                pipeline, globalVars, maintenanceConfigPath)
+                pipeline, globalVars, maintenanceConfigPath, true)
             if (fetchedMaintenanceDiff == null) {
                 echo "WARNING: Maintenance config diff is unavailable. Using target TOT entries."
             } else {
@@ -808,7 +834,31 @@ def getMaintenanceStageList(pipeline, globalVars, Map targetBranchInfo)
         globalVars[MAINTENANCE_ENTRIES] = readJSON(
             file: 'maintenance_entries.json', returnPojo: true)
     }
-    echo "Effective maintenance entries: ${globalVars[MAINTENANCE_ENTRIES]}"
+    def maintenancePipeline = getMaintenancePipeline(testFilter, globalVars)
+    def config = globalVars[MAINTENANCE_ENTRIES]
+    config.rules = (config.rules ?: []).findAll { rule ->
+        !rule.pipelines || maintenancePipeline in rule.pipelines
+    }
+    echo "Maintenance pipeline: ${maintenancePipeline}. Effective entries: ${config}"
+}
+
+// All worker packages for this commit use the same scripts and test definitions.
+def uploadSlurmDispatcherArchive()
+{
+    def archive = "slurm-dispatcher.tar.gz"
+    try {
+        sh(label: "Archive Slurm dispatcher files", script: """
+            git -C '${LLM_ROOT}' archive --format=tar.gz --prefix=TensorRT-LLM/src/ "\$gitlabCommit" -- \\
+                jenkins/scripts jenkins/config jenkins/ci_versions.properties \\
+                tests/integration/test_lists tests/integration/defs/conftest.py \\
+                'tests/integration/defs/.test_durations*' tests/integration/defs/perf/_model_paths.py \\
+                tests/scripts/perf-sanity tests/test_common > '${archive}'
+        """)
+        trtllm_utils.uploadArtifacts(archive, trtllm_utils.llmArtifactsRepoPath("aws", "${UPLOAD_PATH}/"), "aws")
+    } catch (Exception e) {
+        if (FailureClassifier.hasInterruption(e)) throw e
+        echo "WARNING: Could not publish ${archive}. Dispatchers can use the full package. ${e.message}"
+    }
 }
 
 def preparation(pipeline, testFilter, globalVars)
@@ -859,20 +909,22 @@ def preparation(pipeline, testFilter, globalVars)
             } catch (Exception e) {
                 pipeline.echo "Upload Build Info failed: ${e.toString()}"
             }
+            if (runMode != "release_check") {
+                uploadSlurmDispatcherArchive()
+            }
+        }
+        stage("Get Target Branch Snapshot") {
+            targetBranchInfo = getTargetBranchInfo(globalVars)
         }
         stage("Merge Test Waive List") {
             if (testFilter[INFRA_DRY_RUN]) {
                 echo "Skipping Merge Test Waive List for the infrastructure dry run."
             } else {
-                targetBranchInfo = mergeWaiveList(pipeline, globalVars)
+                mergeWaiveList(pipeline, globalVars, targetBranchInfo)
             }
         }
         stage("Get Maintenance Stage List") {
-            if (testFilter[INFRA_DRY_RUN]) {
-                echo "Skipping Get Maintenance Stage List for the infrastructure dry run."
-            } else {
-                getMaintenanceStageList(pipeline, globalVars, targetBranchInfo)
-            }
+            getMaintenanceStageList(pipeline, testFilter, globalVars, targetBranchInfo)
         }
     })
 }
@@ -897,7 +949,6 @@ def launchReleaseCheck(pipeline, globalVars)
                     "*/.git/*",
                     "*/3rdparty/*",
                     "*/cpp/tensorrt_llm/deep_ep/nvshmem_src_*.txz",
-                    "*/examples/scaffolding/contrib/mcp/weather/weather.py",
                     // Grafana's log datasource identifier and the config key that names it.
                     "*/examples/serve/grafana/README.md",
                     "*/examples/serve/grafana/dashboard.py",
@@ -1338,11 +1389,11 @@ def getMergeRequestChangedFileList(pipeline, globalVars) {
     }
 }
 
-def getMergeRequestOneFileChanges(pipeline, globalVars, filePath) {
+def getMergeRequestOneFileChanges(pipeline, globalVars, filePath, boolean includeDryRun = false) {
     // Note: This function intentionally propagates exceptions to the caller.
     // If there is an error to get the changed file diff, skip merging the waive list.
     def isOfficialPostMergeJob = (env.JOB_NAME ==~ /.*PostMerge.*/)
-    if ((params.InfraDryRun?.toString()?.toBoolean() ?: false) ||
+    if ((!includeDryRun && (params.InfraDryRun?.toString()?.toBoolean() ?: false)) ||
         isOfficialPostMergeJob ||
         runMode == "nightly_release") {
         pipeline.echo("Force set changed file diff to empty string.")
@@ -1940,9 +1991,15 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "cpp/tensorrt_llm/thop/reducescatterOp.cpp",
         "cpp/tests/unit_tests/multi_gpu/",
         "jenkins/L0_Test.groovy",
+        "jenkins/scripts/slurm_env_setup.sh",
+        "jenkins/scripts/slurm_install.sh",
+        "jenkins/scripts/slurm_run.sh",
         "jenkins/scripts/test_stage_configs.json",
+        "pyproject.toml",
         "requirements.txt",
+        "scripts/build_wheel.py",
         "security_scanning/pyproject.toml",
+        "setup.py",
         "tensorrt_llm/_ipc_utils.py",
         "tensorrt_llm/_torch/compilation/patterns/ar_residual_norm.py",
         "tensorrt_llm/_torch/compilation/patterns/ub_allreduce.py",
@@ -2040,6 +2097,8 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "tests/integration/test_lists/test-db/l0_gb300_multi_nodes_node4_gpu16.yml",
         "tests/integration/test_lists/test-db/l0_model_express.yml",
         "tests/integration/test_lists/test-db/l0_rtx_pro_6000.yml",
+        "tests/integration/test_lists/test-db/l0_sanity_check.yml",
+        "tests/unittest/check_pip_install.py",
         "tests/unittest/_torch/attention/multi_gpu/",
         "tests/unittest/_torch/distributed/test_nccl_profiler.py",
         "tests/unittest/_torch/multi_gpu/",
@@ -2051,7 +2110,7 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "tests/unittest/_torch/moe/features/adaptive_eplb/test_adaptive_eplb_transport_peer.py",
         "tests/unittest/_torch/moe/features/test_megamoe_online_eplb.py",
         "tests/unittest/_torch/moe/impls/trtllm_cutedsl_mega_moe/test_multi_gpu.py",
-        "tests/unittest/_torch/moe/megamoe_live_rows_test_utils.py",
+        "tests/unittest/_torch/moe/impls/trtllm_cutedsl_mega_moe/test_megamoe_live_rows_helpers.py",
         "tests/unittest/kv_cache_manager_v2_tests/",
         "tests/unittest/_torch/multi_gpu_modeling/",
         "tests/unittest/_torch/visual_gen/conftest.py",
@@ -2115,16 +2174,13 @@ def getOnlyOneGroupChanged(pipeline, testFilter, globalVars) {
         "PyTorch": [
             prefixes: [
                 "tensorrt_llm/_torch/",
-                "tensorrt_llm/scaffolding/",
                 "tests/unittest/_torch/",
-                "tests/unittest/scaffolding/",
                 "tests/unittest/llmapi/test_llm_pytorch",
                 "tests/unittest/llmapi/test_llm_multi_gpu_pytorch.py",
                 "tests/integration/defs/accuracy/test_llm_api_pytorch.py",
                 "tests/integration/defs/disaggregated/",
                 "examples/disaggregated",
                 "examples/pytorch/",
-                "examples/scaffolding/",
                 "docs/",
             ],
         ],

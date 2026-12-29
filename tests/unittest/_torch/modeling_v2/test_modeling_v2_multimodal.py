@@ -17,6 +17,7 @@ from tensorrt_llm._torch.modeling_v2.multimodal import (
     MultimodalModelForCausalLM,
 )
 from tensorrt_llm._torch.models.checkpoints.base_weight_loader import ConsumableWeightsDict
+from tensorrt_llm._torch.models.modeling_multimodal_encoder import MultimodalEncoderMixin
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModelMixin, use_mrope
 from tensorrt_llm._torch.pyexecutor.engine.multimodal import (
     _validate_multimodal_input,
@@ -606,3 +607,31 @@ def test_router_accepts_supported_encoder_features_on_direct_multimodal_mixin_ta
         multimodal_config=MultimodalConfig(**mm_config_kwargs),
     )
     _check_encoder_features(config, DirectMixinTarget)
+
+
+def test_only_declaring_towers_bind_encoder_graphs() -> None:
+    class Vision(_TinyTower, MultimodalEncoderMixin):
+        encoder_cuda_graph_modality = "vision"
+
+    class Audio(_TinyTower, MultimodalEncoderMixin):
+        modality = "audio"
+
+    class Composite(_TinyModel):
+        mm_encoder_specs = {
+            "vision": MultimodalEncoderSpec(Vision, "visual.", ("image",)),
+            "audio": MultimodalEncoderSpec(Audio, "audio.", ("audio",)),
+        }
+
+    graph = MultimodalEncoderCudaGraphConfig(max_batch_size=1)
+    config = ModelConfig(
+        pretrained_config=PretrainedConfig(
+            text_config=PretrainedConfig(hidden_size=1, torch_dtype=torch.float32),
+            vision_config=PretrainedConfig(),
+            audio_config=PretrainedConfig(),
+        ),
+        multimodal_config=MultimodalConfig(encoder_cuda_graph={"vision": graph}),
+    )
+    _check_encoder_features(config, Composite)
+    model = Composite(config)
+    assert model.mm_encoders["vision"].encoder_cuda_graph_config == graph
+    assert model.mm_encoders["audio"].encoder_cuda_graph_config is None

@@ -35,43 +35,19 @@ TriAttention is integrated into TensorRT-LLM as a KV-cache compression manager o
 
 ## Workspace lifetime
 
-TriAttention allocates its resident eviction buffers when it binds the KV cache
-manager, before profiling finishes sizing the final KV pool. This storage is
-included in the measured non-KV peak; it must not be reserved a second time.
-Initialization also launches the single-request local scoring, selection, and
-compaction kernels. Zero source lengths and move counts keep this warmup from
-reading or modifying KV data; it finishes before requests are admitted.
+TriAttention reserves score, selection and KV compaction buffers when it binds to the KV cache managers.
+It reuses this storage for every eviction round.
+During memory profiling, the measured peak includes these buffers.
 
-| Storage | Lifetime and bound |
-| --- | --- |
-| Calibration and phase outputs | Resident; phase outputs have one row per request slot. Only active positions are evaluated, without a sequence-length-sized phase table. |
-| Raw scores | Resident fallback for one request, all scored layers and heads. The token axis covers the bounded decode selection window plus one 128-token alignment tile, not the prompt. |
-| Selection scores, statistics, top-k outputs, move indices | Resident at configured batch capacity, reused across rounds. These buffers retain the parallel fast path without rebuilding its metadata. |
-| Target/draft page-table snapshots | Resident at configured batch and sequence capacity, including protected tails. Pinned host staging is reused only after its H2D copy completes. |
-| Optional batch raw scores | Requested from the PyTorch caching allocator before a multi-request round; released after submission back to the CUDA allocator. The resident fallback stays allocated throughout. |
+Each worker targets 64 MiB of FP32 scores and reserves space for at least one request.
+A single request can exceed this target.
+Calibration, selection, page-table snapshots and move buffers require additional memory.
+Initialization fails if the fixed storage does not fit.
 
-If the optional allocation raises `torch.OutOfMemoryError`, requests are scored, selected, and
-compacted individually using the resident storage. The single-request selector
-uses caller-owned outputs and the REREAD top-k implementation. Allocation failure
-before scoring also takes this fallback; errors after KV writes begin are not
-retried. Compression completion orders subsequent KV use, and each chunk stages
-its own metadata before reusing the scratch.
-
-No driver free-memory query is made: the caching allocator can reuse reserved
-blocks. Optional allocation attempts run only on multi-request eviction steps.
-The first allocation OOM logs the cohort size and requested bytes. The manager's
-`_batch_workspace_attempts` and `_batch_workspace_ooms` counters record allocation
-attempts and OOM fallbacks; TP-union serial execution is logged separately and
-excluded from those counters. Serial fallback trades eviction latency for bounded
-workspace usage. Each completed request publishes its compressed-token count and
-resizes its caches before processing the next request.
-Auxiliary buffers still scale with the configured batch size; initialization can
-fail if the configuration's resident storage itself does not fit.
-
-The allocation-free fallback contract applies to TP1. Union mode at TP greater
-than one uses fixed single-request cohorts to keep collective ordering identical
-across ranks, but its existing all-gather still allocates an output. TP remains
-outside the end-to-end validated support matrix above.
+When more requests need eviction than fit in one round, TriAttention processes them in consecutive rounds.
+Each round moves the retained tokens before KVCM releases unused pages.
+In union mode, TP ranks that share requests process one request per collective.
+The all-gather can allocate its own output.
 
 ## Calibration
 

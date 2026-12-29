@@ -977,7 +977,7 @@ def _fa4_prefix_available() -> bool:
     return _fa4_supported(128, torch.bfloat16, None)
 
 
-@pytest.mark.skipif(not _fa4_prefix_available(), reason="needs SM90 and the FA4 kernels")
+@pytest.mark.skipif(not _fa4_prefix_available(), reason="needs FA4 prefix support on this GPU")
 @pytest.mark.skipif(_qwen3_small_path() is None, reason="Qwen3-0.6B checkpoint not available")
 @pytest.mark.threadleak(enabled=False)
 def test_beam_shared_prefix_fa4_backend_matches_fallback_e2e():

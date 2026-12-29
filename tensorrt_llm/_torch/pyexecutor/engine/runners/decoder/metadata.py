@@ -11,7 +11,10 @@ from typing import TYPE_CHECKING
 import torch
 
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+from tensorrt_llm._torch.attention.metadata.base import attention_metadata_version
+from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
 from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
+from tensorrt_llm._torch.pyexecutor.config_utils import is_mla
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
     BaseResourceManager,
@@ -30,7 +33,8 @@ from tensorrt_llm._torch.speculative.interface import supports_sharded_target_sa
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
-from ...metadata import build_attention_metadata
+from ...metadata import build_attention_metadata, build_attention_metadata_v2
+from ..common import get_speculative_model
 from .config import DecoderRunnerConfig
 
 if TYPE_CHECKING:
@@ -107,6 +111,35 @@ class DecoderMetadata:
             # This assertion can be relaxed if needed: just create a new metadata
             # object if it changes.
             assert self.attn_metadata.kv_cache_manager is kv_cache_manager
+            return self.attn_metadata
+
+        if attention_metadata_version() == "v2":
+            spec_config = self._config.spec_config
+            draft_is_mla = False
+            if spec_config is not None and spec_config.spec_dec_mode.is_eagle3_one_model():
+                draft_config = getattr(get_speculative_model(self.model), "draft_config", None)
+                draft_is_mla = draft_config is not None and is_mla(draft_config.pretrained_config)
+            self.attn_metadata = build_attention_metadata_v2(
+                self.model.model_config,
+                max_batch_size=self._config.max_batch_size,
+                max_num_tokens=self._config.max_num_tokens,
+                max_beam_width=self._config.max_beam_width,
+                attention_backend=self._config.attention_backend,
+                attention_runtime_features=self._attention_runtime_features,
+                mapping=self.mapping,
+                kv_cache_manager=kv_cache_manager,
+                draft_kv_cache_manager=draft_kv_cache_manager,
+                spec_config=spec_config,
+                mamba_metadata_cls=resolve_mamba_metadata_cls(self.model, kv_cache_manager),
+                is_disagg=self._config.is_disagg,
+                draft_is_mla=draft_is_mla,
+            )
+            logger.info(
+                "Attention metadata v2 ("
+                + ", ".join(t.__name__ for t in self.attn_metadata.attached_types())
+                + ")"
+            )
+            self._arm_msa_policy(kv_cache_manager)
             return self.attn_metadata
 
         config = self.model.model_config.pretrained_config
@@ -215,15 +248,25 @@ class DecoderMetadata:
         from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.msa_backend import (
             MiniMaxM3MsaSparseAttentionMetadata,
         )
+        from tensorrt_llm._torch.attention.metadata.minimax_m3 import MiniMaxM3MsaMetadata
 
-        if not isinstance(
-            self.attn_metadata, MiniMaxM3MsaSparseAttentionMetadata
-        ) or not isinstance(kv_cache_manager, MiniMaxM3KVCacheManagerV2):
-            raise ValueError(
-                "RuntimeHooks.msa requires the MiniMax-M3 MSA sparse attention backend and KV cache, "
-                f"got {type(self.attn_metadata).__name__} and {type(kv_cache_manager).__name__}"
-            )
-        self.attn_metadata.msa_policy = msa
+        if isinstance(self.attn_metadata, TrtllmCoreMetadata):
+            msa_metadata = self.attn_metadata.get_metadata(MiniMaxM3MsaMetadata)
+            if msa_metadata is None or not isinstance(kv_cache_manager, MiniMaxM3KVCacheManagerV2):
+                raise ValueError(
+                    "RuntimeHooks.msa requires the MiniMax-M3 MSA sparse attention backend and KV cache, "
+                    f"got {type(self.attn_metadata).__name__} and {type(kv_cache_manager).__name__}"
+                )
+            msa_metadata.msa_policy = msa
+        else:
+            if not isinstance(
+                self.attn_metadata, MiniMaxM3MsaSparseAttentionMetadata
+            ) or not isinstance(kv_cache_manager, MiniMaxM3KVCacheManagerV2):
+                raise ValueError(
+                    "RuntimeHooks.msa requires the MiniMax-M3 MSA sparse attention backend and KV cache, "
+                    f"got {type(self.attn_metadata).__name__} and {type(kv_cache_manager).__name__}"
+                )
+            self.attn_metadata.msa_policy = msa
         kv_cache_manager.configure_decode_shortcuts(
             skip_unchanged_block_offsets=msa.skip_unchanged_block_offsets,
             reuse_pool_views=msa.reuse_pool_views,
@@ -470,6 +513,7 @@ def create_spec_metadata(
     )
     if metadata is not None:
         metadata.samples_from_vocab_shards = config.samples_from_vocab_shards
+        metadata.samples_greedy_from_vocab_shards = config.samples_greedy_from_vocab_shards
         listed = getattr(config.cuda_graph_config, "sampling_variants", None)
         metadata.greedy_graphs = listed is None or "greedy" in listed
         metadata.shard_temperature_only_graphs = listed is None or "temperature_only" in listed
@@ -503,6 +547,10 @@ def update_spec_metadata(
         max_draft_len = config.original_max_draft_len
         max_total_draft_tokens = config.spec_dec_max_total_draft_tokens
 
+    if isinstance(attn_metadata, TrtllmCoreMetadata):
+        # Metadata v2 reads the speculative state from the step inputs.
+        return
+
     if spec_tree_manager is not None:
         spec_tree_manager.slot_storage.fill_all_slot_ids(
             scheduled_requests.context_requests,
@@ -523,11 +571,14 @@ def update_spec_metadata(
 
 
 def samples_from_adp_head_shards(spec_metadata: SpecMetadata | None, mapping: Mapping) -> bool:
-    """Whether attention-DP ranks sample target rows from shards of a shared LM head."""
+    """Whether attention-DP ranks sample target or draft rows from shards of a shared LM head."""
     return (
         mapping.enable_attention_dp
         and spec_metadata is not None
-        and spec_metadata.samples_from_vocab_shards
+        and (
+            spec_metadata.samples_from_vocab_shards
+            or getattr(spec_metadata, "samples_greedy_from_vocab_shards", False)
+        )
     )
 
 
@@ -592,7 +643,7 @@ def sync_group_all_greedy_sample(
     # key reads the flag next -- the stored override only takes effect on
     # the NEXT rescan (populate), which is after key selection.
     spec_metadata.is_all_greedy_sample = spec_metadata.group_all_greedy_sample
-    if shard_sampling:
+    if shard_sampling and spec_metadata.samples_from_vocab_shards:
         spec_metadata.group_all_temperature_only = all(mode & 2 for mode in modes)
         spec_metadata.is_all_temperature_only = (
             spec_metadata.group_all_temperature_only and not spec_metadata.is_all_greedy_sample

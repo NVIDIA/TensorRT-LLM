@@ -14,11 +14,12 @@
 # limitations under the License.
 """Shared MoE checkpoint formats, scale handling and weight refit."""
 
+import weakref
 from types import SimpleNamespace
 
 import pytest
 import torch
-from _torch.moe import mxfp8_refit_test_utils as mxfp8
+from _torch.moe.moe_test_utils import MXFP8RefitTestUtils as mxfp8
 from _torch.moe.moe_test_utils import (
     finalize_moe_refit,
     make_nvfp4_alpha_module,
@@ -26,14 +27,23 @@ from _torch.moe.moe_test_utils import (
     refit_moe_in_buckets,
 )
 
+from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.moe.fused_moe import quantization
+from tensorrt_llm._torch.moe.fused_moe.fused_moe_cute_dsl_b12x import (
+    FlashinferCutedslNvfp4Impl,
+    FlashinferCutedslW4a16Nvfp4Impl,
+)
+from tensorrt_llm._torch.moe.fused_moe.impl_contract import MoECommPlan, MoERunContext
 from tensorrt_llm._torch.moe.fused_moe.interface import MoEWeightLoadingMode
 from tensorrt_llm._torch.moe.fused_moe.quantization import (
+    NVFP4CuteDslFusedMoEMethod,
     NVFP4CutlassFusedMoEMethod,
     NVFP4FusedMoEMethod,
     NVFP4PlusCuteDslFusedMoEMethod,
     NVFP4TRTLLMGenFusedMoEMethod,
 )
+from tensorrt_llm._torch.moe.fused_moe.routing import RenormalizeMoeRoutingMethod
+from tensorrt_llm._utils import is_sm_120f
 from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 
 # The loader must swizzle MXFP8 block scales exactly once, even when a later
@@ -64,7 +74,7 @@ def _fused(weights, leaves=("w1", "w3", "w2")):
     return fused
 
 
-@mxfp8.requires_mxfp8_moe
+@mxfp8.requires_mxfp8_moe()
 @pytest.mark.parametrize("backend", mxfp8.BACKENDS)
 @pytest.mark.parametrize(
     "bucket_order",
@@ -98,7 +108,7 @@ def test_mxfp8_bucketed_refit_matches_single_shot(bucket_order, backend):
     mxfp8.assert_matches(module, expected, bucket_order)
 
 
-@mxfp8.requires_mxfp8_moe
+@mxfp8.requires_mxfp8_moe()
 @pytest.mark.parametrize("backend", mxfp8.BACKENDS)
 def test_mxfp8_repeated_finalize_is_noop(backend):
     """The RLHF finalize walk calls process_weights_after_loading AND
@@ -120,7 +130,7 @@ def test_mxfp8_repeated_finalize_is_noop(backend):
     mxfp8.assert_matches(module, expected, "after repeated finalize")
 
 
-@mxfp8.requires_mxfp8_moe
+@mxfp8.requires_mxfp8_moe()
 @pytest.mark.parametrize("backend", mxfp8.BACKENDS)
 def test_mxfp8_pending_slots_drained_after_finalize(backend: mxfp8.Backend) -> None:
     """White-box check on the mechanism itself: staging arms the pending sets,
@@ -147,7 +157,7 @@ def test_mxfp8_pending_slots_drained_after_finalize(backend: mxfp8.Backend) -> N
     assert not impl._mxfp8_w2_sf_pending_slots
 
 
-@mxfp8.requires_mxfp8_moe
+@mxfp8.requires_mxfp8_moe()
 @pytest.mark.parametrize("backend", mxfp8.BACKENDS)
 def test_mxfp8_two_sequential_refits_match_single_shot(backend):
     """A second full update_weights cycle must land on the same bytes as a
@@ -170,7 +180,7 @@ def test_mxfp8_two_sequential_refits_match_single_shot(backend):
     mxfp8.assert_matches(module, expected_b, "second refit")
 
 
-@mxfp8.requires_mxfp8_moe
+@mxfp8.requires_mxfp8_moe()
 @pytest.mark.parametrize("backend", mxfp8.BACKENDS)
 @pytest.mark.parametrize("leaf", ["w1", "w3"])
 def test_mxfp8_single_projection_refit_after_finalize_matches_fresh_load(leaf, backend):
@@ -195,7 +205,7 @@ def test_mxfp8_single_projection_refit_after_finalize_matches_fresh_load(leaf, b
     mxfp8.assert_matches(module, expected, f"{leaf}-only refit after finalize")
 
 
-@mxfp8.requires_mxfp8_moe
+@mxfp8.requires_mxfp8_moe()
 @pytest.mark.parametrize("backend", mxfp8.BACKENDS)
 def test_mxfp8_fused_gate_up_proj_refit_matches_vanilla_load(backend):
     """A bucketed FUSED_GATE_UP_PROJ refit must produce the same weights and
@@ -543,3 +553,307 @@ def test_resolve_gate_up_weight_scale_2():
         resolved = cls()._resolve_gate_up_weight_scale_2(gate, gate)
         torch.testing.assert_close(resolved[0], gate)
         torch.testing.assert_close(resolved[1], gate)
+
+
+class _LayoutModule(torch.nn.Module):
+    """Provide the attributes that the NVFP4 CUTLASS and CuteDSL loaders read."""
+
+    NUM_EXPERTS = 3
+    HIDDEN = 32
+    INTERMEDIATE = 64
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.tp_size, self.tp_rank = 1, 0
+        self.hidden_size = self.HIDDEN
+        self.intermediate_size_per_partition = self.INTERMEDIATE
+        self.scaling_vector_size = 16
+        self.is_gated_activation = True
+
+        def param(*shape: int) -> torch.nn.Parameter:
+            return torch.nn.Parameter(
+                torch.zeros(self.NUM_EXPERTS, *shape, dtype=torch.int64), requires_grad=False
+            )
+
+        self.w3_w1_weight = param(2 * self.INTERMEDIATE, 4)
+        self.w3_w1_weight_scale = param(2 * self.INTERMEDIATE, 1)
+        self.w2_weight_scale = param(self.HIDDEN, 1)
+
+
+_LAYOUT_PARTS = {
+    "fc1_weight": "w3_w1_weight",
+    "fc1_scale": "w3_w1_weight_scale",
+    "fc2_scale": "w2_weight_scale",
+}
+
+
+def _roll_rows(*args: torch.Tensor) -> None:
+    dst = args[-1]
+    dst.copy_(dst.roll(1, dims=0))
+
+
+@pytest.fixture
+def roll_as_layout_ops(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Replace the layout ops, which need a GPU, with a row roll.
+
+    A second roll changes the result, as a second layout conversion does.
+    """
+    for name in ("_interleave_w2_weight_scale", "_interleave_w3_w1_weight_scale"):
+        monkeypatch.setattr(NVFP4CutlassFusedMoEMethod, name, _roll_rows)
+    for name in ("_interleave_w3_w1_weight", "_interleave_w3_w1_weight_scale_cute_dsl"):
+        monkeypatch.setattr(NVFP4CuteDslFusedMoEMethod, name, staticmethod(_roll_rows))
+    monkeypatch.setattr(
+        NVFP4FusedMoEMethod, "process_weights_after_loading", lambda self, module: None
+    )
+
+
+def _load_raw_layout_part(
+    method: NVFP4CutlassFusedMoEMethod,
+    module: _LayoutModule,
+    part: str,
+    dst: torch.Tensor,
+    expert: int,
+    seed: int,
+) -> torch.Tensor | None:
+    """Load random checkpoint data for one tensor of one expert into ``dst``.
+
+    Returns:
+        The raw data of an FC2 scale in the dtype of ``dst``. ``None`` for FC1.
+    """
+    gen = torch.Generator().manual_seed(seed)
+
+    def raw(rows: int, cols: int) -> torch.Tensor:
+        return torch.randint(0, 100, (rows, cols), dtype=torch.uint8, generator=gen)
+
+    inter, hidden = module.INTERMEDIATE, module.HIDDEN
+    if part == "fc1_weight":
+        method.load_expert_w3_w1_weight(
+            module, raw(inter, 32), raw(inter, 32), dst, expert_idx=expert
+        )
+    elif part == "fc1_scale":
+        method.load_expert_w3_w1_weight_scale_nvfp4(
+            module, raw(inter, 8), raw(inter, 8), dst, expert_idx=expert
+        )
+    else:
+        scale = raw(hidden, 8)
+        method.load_expert_w2_weight_scale_nvfp4(module, scale, dst)
+        return scale.view(dst.dtype)
+    return None
+
+
+@pytest.mark.cpu_only
+@pytest.mark.usefixtures("roll_as_layout_ops")
+@pytest.mark.parametrize(
+    "method_cls,target",
+    [
+        (NVFP4CutlassFusedMoEMethod, "fc2_scale"),
+        (NVFP4CuteDslFusedMoEMethod, "fc1_weight"),
+        (NVFP4CuteDslFusedMoEMethod, "fc1_scale"),
+        (NVFP4CuteDslFusedMoEMethod, "fc2_scale"),
+    ],
+)
+def test_nvfp4_partial_refit_leaves_other_tensors_unchanged(
+    method_cls: type[NVFP4CutlassFusedMoEMethod], target: str
+) -> None:
+    """Finalize converts only the tensors that a refit sends."""
+    method = method_cls()
+    method.block_scales_vec_size = 8
+    names = tuple(_LAYOUT_PARTS.values())
+
+    def load(module: _LayoutModule, expert: int, part: str, seed: int) -> torch.Tensor | None:
+        dst = getattr(module, _LAYOUT_PARTS[part]).data[expert]
+        return _load_raw_layout_part(method, module, part, dst, expert, seed)
+
+    def full_load(changed_seed: int) -> _LayoutModule:
+        module = _LayoutModule()
+        raw_fc2_scales = []
+        for expert in range(module.NUM_EXPERTS):
+            for i, part in enumerate(_LAYOUT_PARTS):
+                changed = expert == 1 and part == target
+                raw = load(module, expert, part, changed_seed if changed else 10 * expert + i)
+                if raw is not None:
+                    raw_fc2_scales.append(raw)
+        method.process_weights_after_loading(module)
+        # The load and the finalize convert the FC2 scale of each expert once.
+        expected = torch.stack(raw_fc2_scales).roll(1, dims=1)
+        assert torch.equal(module.w2_weight_scale, expected)
+        return module
+
+    refitted, fresh = full_load(changed_seed=100), full_load(changed_seed=200)
+    before = {name: getattr(refitted, name).clone() for name in names}
+    load(refitted, 1, target, 200)
+    method.process_weights_after_loading(refitted)
+    assert any(not torch.equal(before[name], getattr(refitted, name)) for name in names)
+    for name in names:
+        assert torch.equal(getattr(refitted, name), getattr(fresh, name)), name
+    # A second finalize without new tensors must not change the result.
+    method.process_weights_after_loading(refitted)
+    for name in names:
+        assert torch.equal(getattr(refitted, name), getattr(fresh, name)), name
+
+
+@pytest.mark.cpu_only
+@pytest.mark.usefixtures("roll_as_layout_ops")
+def test_nvfp4_cutedsl_finalize_of_shared_experts() -> None:
+    """A shared (EPLB) FC2 scale is converted once, and FC1 is left to the hooks.
+
+    The resident slot gets the same raw data and is the reference. The
+    ``_prepare_shared_*`` hooks do the last FC1 conversion of a shared expert.
+    """
+    method = NVFP4CuteDslFusedMoEMethod()
+    method.block_scales_vec_size = 8
+    module = _LayoutModule()
+    shared_names = {
+        "fc1_weight": "local_shared_w3_w1_tensors",
+        "fc1_scale": "local_shared_w3_w1_scale_tensors",
+        "fc2_scale": "local_shared_w2_scale_tensors",
+    }
+    shared = {}
+    for seed, (part, name) in enumerate(_LAYOUT_PARTS.items()):
+        resident = getattr(module, name).data[0]
+        host = torch.zeros_like(resident).unsqueeze(0)
+        setattr(module, shared_names[part], host)
+        shared[part] = host[0]
+        for dst in (resident, shared[part]):
+            _load_raw_layout_part(method, module, part, dst, expert=0, seed=seed)
+
+    # The second finalize has no new tensors and must not change the result.
+    for _ in range(2):
+        method.process_weights_after_loading(module)
+        assert torch.equal(shared["fc2_scale"], module.w2_weight_scale[0])
+        for part in ("fc1_weight", "fc1_scale"):
+            resident = getattr(module, _LAYOUT_PARTS[part])[0]
+            assert not torch.equal(shared[part], resident), part
+            assert torch.equal(shared[part].roll(1, dims=0), resident), part
+
+
+class _B12xRefitCase:
+    """Build small B12x layers, checkpoints and inputs for the real kernels."""
+
+    NUM_EXPERTS, HIDDEN, NUM_TOKENS = 4, 256, 8
+    # The kernel adds the expert outputs in any order. Two terms give the same bits
+    # in each order, so the test can compare the outputs exactly.
+    TOP_K = 2
+
+    def __init__(self, quant_algo: QuantAlgo, intermediate: int) -> None:
+        self.quant_algo, self.intermediate = quant_algo, intermediate
+
+    def checkpoint(self, seed: int) -> dict[str, torch.Tensor]:
+        gen = torch.Generator(device="cuda").manual_seed(seed)
+
+        def uniform(low: float, high: float, *shape: int) -> torch.Tensor:
+            return low + (high - low) * torch.rand(shape, device="cuda", generator=gen)
+
+        fc1_input_scale, fc2_input_scale = uniform(0.001, 0.002), uniform(0.02, 0.04)
+        weights = {}
+        for expert in range(self.NUM_EXPERTS):
+            fc1_scale, fc2_scale = uniform(0.08, 0.12), uniform(0.08, 0.12)
+            for name, rows, cols in (
+                ("w1", self.intermediate, self.HIDDEN),
+                ("w3", self.intermediate, self.HIDDEN),
+                ("w2", self.HIDDEN, self.intermediate),
+            ):
+                key = f"{expert}.{name}"
+                weights[f"{key}.weight"] = torch.randint(
+                    0, 256, (rows, cols // 2), dtype=torch.uint8, device="cuda", generator=gen
+                )
+                block_scale = uniform(0.25, 1.25, rows, cols // 16)
+                weights[f"{key}.weight_scale"] = block_scale.to(torch.float8_e4m3fn)
+                weights[f"{key}.weight_scale_2"] = fc2_scale if name == "w2" else fc1_scale
+                if self.quant_algo == QuantAlgo.NVFP4:
+                    weights[f"{key}.input_scale"] = (
+                        fc2_input_scale if name == "w2" else fc1_input_scale
+                    )
+        return weights
+
+    def layer(
+        self, weights: dict[str, torch.Tensor]
+    ) -> FlashinferCutedslNvfp4Impl | FlashinferCutedslW4a16Nvfp4Impl:
+        """Do a full load of ``weights`` into a new layer."""
+        w4a16 = self.quant_algo == QuantAlgo.W4A16_NVFP4
+        leaf_cls = FlashinferCutedslW4a16Nvfp4Impl if w4a16 else FlashinferCutedslNvfp4Impl
+        layer = leaf_cls(
+            routing_method=RenormalizeMoeRoutingMethod(top_k=self.TOP_K),
+            num_experts=self.NUM_EXPERTS,
+            hidden_size=self.HIDDEN,
+            intermediate_size=self.intermediate,
+            dtype=torch.bfloat16,
+            model_config=ModelConfig(
+                quant_config=QuantConfig(quant_algo=self.quant_algo),
+                max_num_tokens=self.NUM_TOKENS,
+                use_cuda_graph=True,
+            ),
+        ).cuda()
+        layer.load_weights([dict(weights)])
+        layer.post_load_weights()
+        return layer
+
+    def run_context(self) -> MoERunContext:
+        gen = torch.Generator(device="cuda").manual_seed(7)
+        shape = (self.NUM_TOKENS, self.TOP_K)
+        experts = torch.arange(self.NUM_TOKENS * self.TOP_K, device="cuda", dtype=torch.int32)
+        return MoERunContext(
+            x=torch.randn(self.NUM_TOKENS, self.HIDDEN, device="cuda", generator=gen).bfloat16(),
+            x_sf=None,
+            token_selected_experts=(experts % self.NUM_EXPERTS).view(shape),
+            token_final_scales=torch.full(shape, 0.5, device="cuda"),
+            output_dtype=torch.bfloat16,
+            comm_plan=MoECommPlan(
+                input_sf_swizzled=True,
+                enable_alltoall=False,
+                moe_output=None,
+                payload_in_workspace=False,
+            ),
+        )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not is_sm_120f(), reason="The B12x kernels need SM120 or SM121"
+)
+@pytest.mark.parametrize(
+    "quant_algo,intermediate",
+    [
+        (QuantAlgo.W4A16_NVFP4, 256),
+        # FlashInfer pads these sizes and keeps the padded copies. It makes the
+        # copies for 192 only at the first run.
+        (QuantAlgo.NVFP4, 128),
+        (QuantAlgo.NVFP4, 192),
+    ],
+)
+@torch.inference_mode()
+def test_b12x_refit_updates_captured_graph(quant_algo: QuantAlgo, intermediate: int) -> None:
+    """A graph that was captured before the refits gives the output of a new load.
+
+    Two full refits use different weights. The last refit sends only the FC2
+    weight and block scales of one expert.
+    """
+    case = _B12xRefitCase(quant_algo, intermediate)
+    ctx = case.run_context()
+    weights = case.checkpoint(seed=0)
+    layer = case.layer(weights)
+    old_output = layer.run_moe(ctx).clone()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        graph_output = layer.run_moe(ctx)
+    wrapper, live = layer.b12x_wrapper, layer._b12x_weights
+    if intermediate == 192:
+        assert wrapper._weight_views.legacy_materialized
+        assert wrapper._weight_views._padded_w13_sf_storage is not None
+
+    other = case.checkpoint(seed=3)
+    one_expert = {key: other[key] for key in ("0.w2.weight", "0.w2.weight_scale")}
+    hooks = []
+    for update in (case.checkpoint(seed=1), case.checkpoint(seed=2), one_expert):
+        weights = {**weights, **update}
+        expected = case.layer(weights).run_moe(ctx).clone()
+        assert torch.isfinite(expected).all() and not torch.equal(old_output, expected)
+
+        refit_moe_in_buckets(layer, [update])
+        graph.replay()
+        assert torch.equal(graph_output, expected)
+        assert torch.equal(layer.run_moe(ctx), expected)
+        assert layer.b12x_wrapper is wrapper and layer._b12x_weights is live
+        old_output = expected
+        # A leaked cache eviction hook is a weak reference to a live tensor.
+        hooks.append({name: weakref.getweakrefcount(t) for name, t in live.items()})
+    assert hooks[0] == hooks[1] == hooks[2]

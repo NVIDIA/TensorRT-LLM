@@ -4251,9 +4251,9 @@ def test_context_prefill_runs_fused_kernel(monkeypatch, fused_context_cache):
     op = torch.ops.trtllm.csa2_sparse_context
     calls = []
 
-    def record(*args):
+    def record(*args, **kwargs):
         calls.append(args[1].shape[0])
-        return op(*args)
+        return op(*args, **kwargs)
 
     monkeypatch.setattr(torch.ops.trtllm, "csa2_sparse_context", record)
     fused = _prefill_attention(layers, manager, requests, hidden)
@@ -4435,6 +4435,89 @@ def _prefill(layers, manager, requests, hidden):
 def _prefill_outputs(layers, manager, requests, hidden):
     """One prefill forward through every layer on fresh metadata; returns each layer's output."""
     return _prefill(layers, manager, requests, hidden)[0]
+
+
+@skip_no_fused_context
+@pytest.mark.parametrize("fused_context_cache", [(2, (4096, 2304), 8192)], indirect=True)
+@torch.inference_mode()
+def test_sm103_context_swa_dispatch(monkeypatch, fused_context_cache):
+    """Run two continuations together, then one alone. Only the single request may reuse windows."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
+    from tensorrt_llm._torch.metadata import KVCacheParams
+
+    manager, requests = fused_context_cache
+    model, _ = _native_model(
+        layout=manager.layout,
+        attention_heads=64,
+        num_groups=8,
+        grouped_block=128,
+        kv_cache_dtype="fp8_ds_mla",
+        max_positions=4096,
+        hidden_size=256,
+    )
+    op = torch.ops.trtllm.csa2_sparse_context
+    hints = []
+
+    def record(*args, **kwargs):
+        hints.append(kwargs.get("full_swa_window", False))
+        return op(*args, **kwargs)
+
+    monkeypatch.setattr(torch.ops.trtllm, "csa2_sparse_context", record)
+    metadata = CSA2TrtllmMetadata(
+        max_num_requests=2, max_num_tokens=manager.max_num_tokens, kv_cache_manager=manager
+    )
+    for cached, lengths in ((0, [128, 128]), (128, [896, 2176]), (1024, [3072])):
+        batch = requests[: len(lengths)]
+        metadata.request_ids = [request.py_request_id for request in batch]
+        metadata.num_contexts = len(batch)
+        metadata.prompt_lens = [request.prompt_len for request in batch]
+        metadata.seq_lens = torch.tensor(lengths, dtype=torch.int32)
+        metadata.kv_cache_params = KVCacheParams(
+            use_cache=True, num_cached_tokens_per_seq=[cached] * len(batch)
+        )
+        metadata.prepare()
+        metadata.reset_routing()
+        hidden = torch.randn(sum(lengths), 256, device="cuda", dtype=torch.bfloat16)
+        assert torch.isfinite(model(hidden, metadata.csa2_positions, metadata)).all()
+    assert hints == [False, False, True]
+
+
+@skip_no_fused_context
+@pytest.mark.parametrize("fused_context_cache", [(2, (3072, 1), 4096)], indirect=True)
+@torch.inference_mode()
+def test_sm103_context_native_mxfp8_projection(monkeypatch, fused_context_cache):
+    """A native block-32 O-A consumes the fused SWA buffers, preserving the original GEMMs."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import gen_fmha
+
+    if not gen_fmha.sm103_engine_supported(torch.cuda.current_device()):
+        pytest.skip("Requires the native SM103 CSA2 image")
+    manager, requests = fused_context_cache
+    model, _ = _native_model(
+        layout=manager.layout,
+        attention_heads=64,
+        num_groups=8,
+        kv_cache_dtype="fp8_ds_mla",
+        max_positions=4096,
+        hidden_size=256,
+    )
+    hidden = torch.randn(
+        sum(request.prompt_len for request in requests), 256, device="cuda", dtype=torch.bfloat16
+    )
+    calls = []
+    project = model._project_grouped_mxfp8
+
+    def record(output, prequantized=None):
+        calls.append(prequantized is not None)
+        return project(output, prequantized)
+
+    monkeypatch.setattr(model, "_project_grouped_mxfp8", record)
+    actual = _prefill_outputs([model], manager, requests, hidden)
+    monkeypatch.setattr(gen_fmha, "sm103_engine_supported", lambda _: False)
+    expected = _prefill_outputs([model], manager, requests, hidden)
+    assert calls == [True, False]
+    # Centered FP32 softmax and the legacy BF16 path can round differently before quantization.
+    error = (actual[0].float() - expected[0].float()).norm() / expected[0].float().norm()
+    assert error < 1e-3
 
 
 @skip_no_fused_context
@@ -4673,10 +4756,12 @@ def test_prims_ts_context_runs_fused_kernel(monkeypatch, fused_context_cache):
     )
     op = torch.ops.trtllm.csa2_sparse_context
     calls = []
+    swa_hints = []
 
-    def record(*args):
+    def record(*args, **kwargs):
+        swa_hints.append(kwargs.get("full_swa_window", False))
         calls.append(args[1].shape[0])
-        return op(*args)
+        return op(*args, **kwargs)
 
     monkeypatch.setattr(torch.ops.trtllm, "csa2_sparse_context", record)
     attended = []
@@ -4689,6 +4774,7 @@ def test_prims_ts_context_runs_fused_kernel(monkeypatch, fused_context_cache):
     monkeypatch.setattr(prims_ts.CSA2PrimsTS, "_forward_packed", record_prims_ts)
     expected, native_metadata = _prefill(native, manager, requests, hidden)
     assert calls == [hidden.shape[0]] * len(native)
+    assert not any(swa_hints)  # Multiple requests, each starting with an empty window.
     calls.clear()
     actual, prims_metadata = _prefill(layers, manager, requests, hidden)
     assert calls == [hidden.shape[0]] * len(layers) and not attended
@@ -4875,6 +4961,133 @@ def test_fused_query_rope_prewarm_avoids_first_use_compiles(
         query_projection._fixup_fp8_query.warmup(
             tiny_q, tiny_quant_q, unit_scale, 1 << 31, 1024, grid=(1,)
         )
+        assert "_fixup_fp8_query" not in triton_compiles, triton_compiles
+    finally:
+        for dev, entry in fixup_caches.items():
+            entry[0].clear()
+            if dev in saved_fixup_caches:
+                entry[0].update(saved_fixup_caches[dev])
+
+
+@skip_no_fused_context
+@pytest.mark.parametrize(
+    "fused_context_cache", [pytest.param((2, "fp8"), id="2-fp8")], indirect=True
+)
+@torch.inference_mode()
+def test_prims_ts_prewarm_covers_fixup_and_grouped_output_mxfp8(
+    monkeypatch: pytest.MonkeyPatch, fused_context_cache: tuple
+) -> None:
+    """DecoderWarmup prewarms _fixup_fp8_query and reachable grouped_output_mxfp8 tactics
+    for PrimTS fused-context layers so first mixed steps do not compile inline."""
+    from typing import Any
+
+    import cutlass.cute as cute
+    import triton
+    from _torch.pyexecutor.engine.runners.decoder.utils import decoder_config, decoder_warmup
+
+    from tensorrt_llm import _jit_share as jit_share
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection, query_projection
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.params import (
+        csa2_prims_ts_unsupported_reason,
+    )
+
+    reason = csa2_prims_ts_unsupported_reason()
+    if reason is not None:
+        pytest.skip(reason)
+
+    manager, _ = fused_context_cache
+    fixup_caches = query_projection._fixup_fp8_query.device_caches
+    saved_fixup_caches = {dev: dict(entry[0]) for dev, entry in fixup_caches.items()}
+    try:
+        torch.manual_seed(83)
+        layers, weights = _native_context_layers(
+            manager.layout, "fp8", sparse_options={"compute_backend": "prims_ts"}
+        )
+        assert not layers[0].backend.native_fp8
+        assert layers[0].backend.fused_context
+        bf16_layers, _ = _native_context_layers(manager.layout, "auto", weights)
+
+        cute_compiles: list[str] = []
+        triton_compiles: list[str] = []
+        orig_cute_compile = cute.compile
+        prev_triton_hook = triton.knobs.runtime.jit_post_compile_hook
+
+        def spy_cute_compile(fn: Any, *args: Any, **kwargs: Any) -> Any:
+            cute_compiles.append(getattr(fn, "__qualname__", getattr(fn, "__name__", str(fn))))
+            return orig_cute_compile(fn, *args, **kwargs)
+
+        def spy_triton_compile(*args: Any, **kwargs: Any) -> Any:
+            fn = kwargs.get("fn")
+            triton_compiles.append(
+                getattr(fn, "name", getattr(getattr(fn, "fn", fn), "__name__", str(fn)))
+            )
+            return prev_triton_hook(*args, **kwargs) if prev_triton_hook is not None else None
+
+        monkeypatch.setattr(cute, "compile", spy_cute_compile)
+        monkeypatch.setattr(triton.knobs.runtime, "jit_post_compile_hook", spy_triton_compile)
+
+        def run_decode_prewarm(module_layers: list[nn.Module], token_limit: int) -> None:
+            warmup = decoder_warmup(
+                decoder_config(max_num_tokens=token_limit),
+                model=torch.nn.ModuleList(module_layers),
+            )
+            warmup._prewarm_model_decode_kernels(None)
+
+        monkeypatch.setattr(query_projection, "_COMPILED", {})
+        monkeypatch.setattr(query_projection, "_FIXUP_PREWARMED", set())
+        fresh_grouped_cache: dict = {}
+        monkeypatch.setattr(projection, "_COMPILED", fresh_grouped_cache)
+        monkeypatch.setattr(
+            projection.GroupedOutputMXFP8Runner, "kernel_cache", fresh_grouped_cache
+        )
+        for entry in fixup_caches.values():
+            entry[0].clear()
+
+        # Control: layers without FP8/MXFP8 query or O-A fusion compile nothing.
+        for layer in bf16_layers:
+            layer._o_a_mxfp8_scale = None
+        run_decode_prewarm(bf16_layers, 4096)
+        assert not cute_compiles and "_fixup_fp8_query" not in triton_compiles
+
+        # PrimTS layers with max_num_tokens=2048 compile low-M and M-major mid-M O-A, plus fixup.
+        run_decode_prewarm(layers, 2048)
+        assert "_fixup_fp8_query" in triton_compiles, triton_compiles
+        mid_count = sum(1 for name in cute_compiles if name.endswith("wrapper_grouped"))
+        assert mid_count == 2, cute_compiles
+        cute_compiles.clear()
+        triton_compiles.clear()
+
+        # Simulate autotuning installing SharedKernelCache, then warm a larger token limit.
+        jit_share.share_kernel_caches(
+            [projection.GroupedOutputMXFP8Runner(False), projection.GroupedOutputMXFP8Runner(True)]
+        )
+        assert isinstance(
+            projection.GroupedOutputMXFP8Runner.kernel_cache, jit_share.SharedKernelCache
+        )
+
+        # Extending to 4096 compiles only the N-major high-M tactic into the shared cache.
+        run_decode_prewarm(layers, 4096)
+        high_count = sum(1 for name in cute_compiles if name.endswith("wrapper_grouped"))
+        assert high_count == 1, cute_compiles
+        assert "_fixup_fp8_query" not in triton_compiles, triton_compiles
+        assert len(projection.GroupedOutputMXFP8Runner.kernel_cache) == 3
+        cute_compiles.clear()
+        triton_compiles.clear()
+
+        # Serving-sized mixed outputs (148 and 4096 rows) and fixup run with zero recompiles.
+        layer = layers[0]
+        out_width = layer.num_heads_tp * layer.qk_head_dim
+        for rows in (148, 4096):
+            attn_out = torch.randn((rows, out_width), device="cuda", dtype=torch.bfloat16)
+            pos = torch.arange(rows, device="cuda", dtype=torch.int32)
+            projected = layer._project_output_mxfp8(attn_out, pos)
+            assert projected is not None
+        query_projection.fixup_fp8_query(
+            torch.zeros((256, 512), device="cuda", dtype=torch.bfloat16),
+            torch.zeros((256, 512), device="cuda", dtype=torch.float8_e4m3fn),
+            torch.ones((1,), device="cuda", dtype=torch.float32),
+        )
+        assert not any(name.endswith("wrapper_grouped") for name in cute_compiles), cute_compiles
         assert "_fixup_fp8_query" not in triton_compiles, triton_compiles
     finally:
         for dev, entry in fixup_caches.items():

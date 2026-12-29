@@ -112,6 +112,8 @@ def IMAGE_KEY_TO_TAG = "image_key_to_tag"
 @Field
 def TRTLLM_VERSION_OVERRIDE = "trtllm_version_override"
 @Field
+def RUN_MODE = "run_mode"
+@Field
 def MAINTENANCE_ENTRIES = "maintenance_entries"
 @Field
 def BOLT_PROFILE_REF = "bolt_profile_ref"
@@ -125,7 +127,8 @@ def globalVars = [
     (ACTION_INFO): null,
     (IMAGE_KEY_TO_TAG): [:],
     (TRTLLM_VERSION_OVERRIDE): null,
-    (MAINTENANCE_ENTRIES): [reason: "", patterns: []],
+    (RUN_MODE): null,
+    (MAINTENANCE_ENTRIES): [rules: []],
     // Pre-declared so updateMapWithJson() populates it from the parent: that
     // helper only updates keys already present here, so an absent key is
     // silently dropped -- which for this one would mean running unpinned
@@ -134,6 +137,7 @@ def globalVars = [
     (BOLT_PROFILE_BRANCH): "",
     // Release scripts repository as [url: ..., commit: ...], resolved by L0_MergeRequest.
     (TRTLLM_RELEASE_REPO): null,
+    "LLM_DOCKER_IMAGE": null,
 ]
 
 @Field
@@ -1165,6 +1169,9 @@ pipeline {
                             'enableFailFast': false,
                             'globalVars': globalVarsJson,
                         ]
+                        if (globalVars["LLM_DOCKER_IMAGE"]) {
+                            parameters['dockerImage'] = globalVars["LLM_DOCKER_IMAGE"]
+                        }
 
                         echo "Trigger BuildDockerImageSanityTest job, params: ${parameters}"
 

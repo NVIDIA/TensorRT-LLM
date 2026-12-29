@@ -20,7 +20,7 @@ from __future__ import annotations
 import functools
 import math
 from collections.abc import Callable
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
@@ -711,6 +711,7 @@ class QwenJointAttention(Attention):
         attention_mask: Optional[torch.Tensor] = None,
         timestep: Optional[torch.Tensor] = None,
         request_batch: QwenImageBatchLayout | None = None,
+        token_tags: Optional[Union[torch.Tensor, Tuple[torch.Tensor, ...]]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         seq_txt = encoder_hidden_states.shape[1]
 
@@ -729,16 +730,18 @@ class QwenJointAttention(Attention):
                 joint_v,
                 attention_mask=attention_mask,
                 timestep=timestep,
+                token_tags=token_tags if isinstance(token_tags, tuple) else None,
             )
         elif attention_mask is None or self._supports_key_padding_mask:
             attn_kwargs = {}
             if attention_mask is not None:
                 attn_kwargs["key_padding_mask"] = attention_mask
-            token_tags = modality_tags(
-                (Modality.TEXT, seq_txt),
-                (Modality.VISUAL, joint_q.shape[1] - seq_txt),
-                device=joint_q.device,
-            )
+            if not isinstance(token_tags, torch.Tensor):
+                token_tags = modality_tags(
+                    (Modality.TEXT, seq_txt),
+                    (Modality.VISUAL, joint_q.shape[1] - seq_txt),
+                    device=joint_q.device,
+                )
             out = self._attn_impl(
                 joint_q, joint_k, joint_v, timestep=timestep, token_tags=token_tags, **attn_kwargs
             )
@@ -876,6 +879,7 @@ class QwenImageTransformerBlock(nn.Module):
         attention_mask: Optional[torch.Tensor] = None,
         timestep: Optional[torch.Tensor] = None,
         request_batch: QwenImageBatchLayout | None = None,
+        token_tags: Optional[Union[torch.Tensor, Tuple[torch.Tensor, ...]]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         img_mod_params = self.img_mod(temb)
         txt_mod_params = self.txt_mod(temb)
@@ -888,7 +892,11 @@ class QwenImageTransformerBlock(nn.Module):
         txt_modulated, txt_gate1 = self._modulate(self.txt_norm1(encoder_hidden_states), txt_mod1)
 
         # Joint attention.
-        attention_kwargs = {} if request_batch is None else {"request_batch": request_batch}
+        attention_kwargs: Dict[str, Any] = {}
+        if request_batch is not None:
+            attention_kwargs["request_batch"] = request_batch
+        if token_tags is not None:
+            attention_kwargs["token_tags"] = token_tags
         img_attn_output, txt_attn_output = self.attn(
             hidden_states=img_modulated,
             encoder_hidden_states=txt_modulated,
@@ -1408,6 +1416,26 @@ class QwenImageTransformer2DModel(BaseDiffusionModel):
         ):
             fused_rotary_emb = qwen_joint_freqs_to_cos_sin(image_rotary_emb)
 
+        # Build shared modality tags once outside compiled blocks so attention caches reuse them.
+        token_tags: Optional[Union[torch.Tensor, Tuple[torch.Tensor, ...]]] = None
+        if request_batch is not None:
+            token_tags = tuple(
+                modality_tags(
+                    (Modality.TEXT, length),
+                    (Modality.VISUAL, hidden_states.shape[1]),
+                    device=hidden_states.device,
+                )
+                for length in request_batch.text_lengths
+            )
+        elif block_attention_mask is None or (
+            first_block_attn is not None and first_block_attn._supports_key_padding_mask
+        ):
+            token_tags = modality_tags(
+                (Modality.TEXT, encoder_hidden_states.shape[1]),
+                (Modality.VISUAL, hidden_states.shape[1]),
+                device=hidden_states.device,
+            )
+
         for block in self.transformer_blocks:
             encoder_hidden_states, hidden_states = block(
                 hidden_states=hidden_states,
@@ -1418,6 +1446,7 @@ class QwenImageTransformer2DModel(BaseDiffusionModel):
                 attention_mask=block_attention_mask,
                 timestep=timestep,
                 request_batch=request_batch,
+                token_tags=token_tags,
             )
 
         hidden_states = self.sharder.gather(hidden_states, dim=1, unpad_to=image_seq_len)
