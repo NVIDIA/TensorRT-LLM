@@ -8,14 +8,14 @@ import threading
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from typing import Any, Callable, Dict, List, Optional
 
 import zmq
 
 from ...llmapi.utils import logger_debug, logger_debug_enabled
 from ...logger import logger
-from ..ipc import ZeroMqQueue
+from ..ipc import IpcSendState, ZeroMqQueue
 from .rpc_common import (RPCCancelled, RPCError, RPCRequest, RPCResponse,
                          RPCStreamingError, RPCTimeout)
 
@@ -54,26 +54,13 @@ def _handler_error(error: Exception, wrapper: type[RPCError]) -> RPCError:
                    traceback=traceback.format_exc())
 
 
-@dataclass
-class _PendingReply:
-    """Track ownership locally. Only the RPC response goes on the wire."""
-
-    response: RPCResponse
-    submitted: bool = False
-
-
 class _ResponseSocket(ZeroMqQueue):
 
     def _prepare_async_data(self, obj: Any) -> bytes | None:
-        pending = isinstance(obj, _PendingReply)
         try:
-            data = super()._prepare_async_data(obj.response if pending else obj)
+            return super()._prepare_async_data(obj)
         except asyncio.CancelledError as error:
             raise RuntimeError("RPC reply serialization cancelled") from error
-        if pending:
-            # Socket submission can succeed even if the await is cancelled.
-            obj.submitted = True
-        return data
 
 
 class RPCServer:
@@ -627,10 +614,10 @@ class RPCServer:
         if response.is_streaming and response.stream_status == "data":
             discard = self._stream_disposers.get(req.method_name)
             if discard is not None:
-                pending = _PendingReply(response)
+                pending = IpcSendState()
                 try:
                     await self._client_socket.put_async(
-                        pending, routing_id=req.routing_id)
+                        response, routing_id=req.routing_id, send_state=pending)
                 finally:
                     if not pending.submitted:
                         discard(response.result)

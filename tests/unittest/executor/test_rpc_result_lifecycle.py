@@ -420,3 +420,49 @@ def test_ray_partial_initialization_still_releases_local_cluster(monkeypatch):
     monkeypatch.setattr(ray, "shutdown", stop)
     proxy.shutdown()
     stop.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("queued", [False, True])
+async def test_frontend_interrupted_send_discards_only_unsubmitted_shards(monkeypatch, queued):
+    import zmq
+
+    from tensorrt_llm.executor.ipc import ZeroMqQueue
+    from tensorrt_llm.llmapi.engine_client import postproc_worker as postproc
+
+    async def batches():
+        yield [1, 2, 3]
+
+    release = Mock()
+    monkeypatch.setattr(postproc, "release_undelivered_response", release)
+    monkeypatch.setattr(
+        postproc, "bucket_responses_by_frontend", lambda batch, n: [[x] for x in batch]
+    )
+    first = SimpleNamespace(put_async=AsyncMock())
+    last = SimpleNamespace(put_async=AsyncMock())
+    reader = ZeroMqQueue(is_async=True, is_server=True, socket_type=zmq.PULL)
+    pipe = ZeroMqQueue(reader.address, is_async=True, is_server=False, socket_type=zmq.PUSH)
+    try:
+        send = pipe._send_data_async
+
+        async def cancel_after_send(data, routing_id=None):
+            await send(data, routing_id)
+            raise asyncio.CancelledError
+
+        if queued:
+            monkeypatch.setattr(pipe, "_send_data_async", cancel_after_send)
+        else:
+            monkeypatch.setattr(pipe, "_prepare_data", Mock(side_effect=asyncio.CancelledError()))
+        worker = object.__new__(PostprocWorker)
+        monkeypatch.setattr(worker, "_mainloop", batches)
+        worker._push_pipes = [first, pipe, last]
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(worker._batched_put(), 5)
+        if queued:
+            assert await asyncio.wait_for(reader.get_async(), 5) == [2]
+        first.put_async.assert_awaited_once()
+        last.put_async.assert_not_awaited()
+        assert [c.args[0] for c in release.call_args_list] == ([3] if queued else [2, 3])
+    finally:
+        pipe.close()
+        reader.close()

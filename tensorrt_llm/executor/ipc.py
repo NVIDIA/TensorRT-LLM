@@ -21,6 +21,7 @@ import pickle  # nosec B403
 import threading
 import time
 import traceback
+from dataclasses import dataclass
 from queue import Empty, Queue
 from typing import Any, Callable, NamedTuple, Optional
 
@@ -61,6 +62,13 @@ class HmacVerificationError(RuntimeError):
 class RawServeEngineFrame(NamedTuple):
     """An authenticated serve_engine.v1 frame returned by ZeroMqQueue.get() unparsed."""
     data: bytes
+
+
+@dataclass
+class IpcSendState:
+    """One send's ownership boundary. A submitted frame may already be readable."""
+
+    submitted: bool = False
 
 
 class ZeroMqQueue:
@@ -435,8 +443,14 @@ class ZeroMqQueue:
             return self._prepare_data(obj)
         return None
 
-    async def put_async(self, obj: Any, routing_id: Optional[bytes] = None):
+    async def put_async(self,
+                        obj: Any,
+                        routing_id: Optional[bytes] = None,
+                        *,
+                        send_state: Optional[IpcSendState] = None):
         data = self._prepare_async_data(obj)
+        if send_state is not None:
+            send_state.submitted = True
         try:
             if data is not None:
                 await self._send_data_async(data, routing_id=routing_id)
@@ -446,6 +460,12 @@ class ZeroMqQueue:
             logger.error(f"Cannot pickle {obj}")
             raise e
         except Exception as e:
+            # Mandatory ROUTER rejects an unknown destination before queueing.
+            # Other failures (including cancellation) can follow a queued send.
+            if (send_state is not None and self.socket_type == zmq.ROUTER
+                    and isinstance(e, zmq.ZMQError)
+                    and e.errno == zmq.EHOSTUNREACH):
+                send_state.submitted = False
             logger.error(f"Error sending object: {e}")
             logger.error(traceback.format_exc())
             raise e

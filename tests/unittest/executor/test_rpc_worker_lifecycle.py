@@ -319,3 +319,18 @@ def test_memory_report_uses_saved_encoder_device(monkeypatch: pytest.MonkeyPatch
     worker.engine.device_id = 0
     worker.get_memory_report()
     assert report.call_args.kwargs["device_index"] == 0
+
+
+@pytest.mark.asyncio
+async def test_unroutable_stream_batch_is_discarded_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TLLM_LLMAPI_ZMQ_PAIR", "0")
+    discard = Mock()
+    app = SimpleNamespace(_rpc_stream_disposers={"fetch": discard})
+    req = RPCRequest(
+        "1", method_name="fetch", args=(), kwargs={}, routing_id=b"absent", is_streaming=True
+    )
+    response = RPCResponse("1", result=[7], is_streaming=True)
+    with RPCServer(app) as server:
+        server.bind(get_unique_ipc_addr())
+        assert await asyncio.wait_for(server._send_response(req, response), 5) is None
+    discard.assert_called_once_with(response.result)

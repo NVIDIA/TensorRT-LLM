@@ -1778,6 +1778,7 @@ def test_wait_workers_exit_bounded_by_timeout_on_live_worker():
 
 def _collect_identities(monkeypatch,
                         results,
+                        terminate=None,
                         pending=0,
                         n_workers=2,
                         observed_timeouts=None):
@@ -1800,8 +1801,8 @@ def _collect_identities(monkeypatch,
         return futs, never
 
     monkeypatch.setattr(m, "futures_wait", _fake_wait)
-    killed = []
-    monkeypatch.setattr(os, "kill", lambda pid, sig: killed.append(pid))
+    monkeypatch.setattr(m, "_terminate_pool_workers",
+                        terminate if terminate is not None else Mock())
     it = iter(futs + never)
     stand_in = MpiPoolSession.__new__(MpiPoolSession)
     stand_in.n_workers = n_workers
@@ -1809,8 +1810,7 @@ def _collect_identities(monkeypatch,
         submit=lambda *args, **kwargs: next(it),
         shutdown=lambda wait=True: None,
     )
-    result = MpiPoolSession._collect_worker_identities(stand_in)
-    return result, killed
+    return MpiPoolSession._collect_worker_identities(stand_in)
 
 
 def test_identity_collection_complete_returns_identities(monkeypatch):
@@ -1818,8 +1818,10 @@ def test_identity_collection_complete_returns_identities(monkeypatch):
 
     me = (os.getpid(), _process_start_time(os.getpid()))
     other = (1, b"1")  # pid 1: exists but start_time won't match -> unique pid
-    ids, killed = _collect_identities(monkeypatch, [me, other])
-    assert set(ids) == {me, other} and not killed
+    terminate = Mock()
+    ids = _collect_identities(monkeypatch, [me, other], terminate=terminate)
+    assert set(ids) == {me, other}
+    terminate.assert_not_called()
 
 
 def test_identity_collection_fails_closed_on_timeout(monkeypatch):
@@ -1831,8 +1833,10 @@ def test_identity_collection_fails_closed_on_timeout(monkeypatch):
     from tensorrt_llm.executor.mpi_session import _process_start_time
 
     me = (os.getpid(), _process_start_time(os.getpid()))
+    terminate = Mock()
     with _pytest.raises(RuntimeError, match="incomplete"):
-        _collect_identities(monkeypatch, [me], pending=1)
+        _collect_identities(monkeypatch, [me], pending=1, terminate=terminate)
+    terminate.assert_called_once_with((me, ))
 
 
 def test_identity_collection_fails_closed_on_duplicate_pids(monkeypatch):
@@ -1841,8 +1845,10 @@ def test_identity_collection_fails_closed_on_duplicate_pids(monkeypatch):
     from tensorrt_llm.executor.mpi_session import _process_start_time
 
     me = (os.getpid(), _process_start_time(os.getpid()))
+    terminate = Mock()
     with _pytest.raises(RuntimeError, match="incomplete"):
-        _collect_identities(monkeypatch, [me, me])  # one worker answered twice
+        _collect_identities(monkeypatch, [me, me], terminate=terminate)
+    terminate.assert_called_once_with((me, me))
 
 
 def test_identity_collection_uses_configured_timeout(monkeypatch):

@@ -13,7 +13,7 @@ import zmq
 from ..._torch.pyexecutor.llm_request import release_undelivered_response
 from ..._utils import nvtx_range_debug
 from ...bindings import executor as tllm
-from ...executor.ipc import ZeroMqQueue
+from ...executor.ipc import IpcSendState, ZeroMqQueue
 from ...executor.packed_postproc import PackedPostprocDelivery
 from ...executor.request import PostprocArgs, PostprocParams
 from ...executor.utils import (ErrorResponse, PostprocWorkerConfig,
@@ -386,11 +386,14 @@ class PostprocWorker(PostprocProcessor):
                            batch, len(self._push_pipes)))
             for frontend_id, sub_batch in enumerate(batches):
                 if sub_batch:
+                    state = IpcSendState()
                     try:
-                        await self._push_pipes[frontend_id].put_async(sub_batch)
+                        await self._push_pipes[frontend_id].put_async(
+                            sub_batch, send_state=state)
                     except BaseException:
-                        # Earlier pipes already own their batches.
-                        for unsent in batches[frontend_id:]:
+                        # A queued frame can still arrive after cancellation.
+                        first_unsent = frontend_id + int(state.submitted)
+                        for unsent in batches[first_unsent:]:
                             for output in unsent:
                                 release_undelivered_response(output)
                         raise
