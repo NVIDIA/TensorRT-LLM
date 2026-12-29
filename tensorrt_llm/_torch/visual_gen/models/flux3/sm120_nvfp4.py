@@ -58,7 +58,9 @@ def sm120_device(device: torch.device) -> bool:
 @lru_cache(maxsize=None)
 def sm120_kernels_available() -> bool:
     try:
-        from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.sm120 import flux3_sm120_nvfp4  # noqa: F401
+        from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.sm120 import (
+            flux3_sm120_nvfp4,  # noqa: F401
+        )
     except (ImportError, OSError):  # CuTe DSL unavailable
         return False
     return True
