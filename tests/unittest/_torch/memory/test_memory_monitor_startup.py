@@ -1268,7 +1268,15 @@ def test_memory_plan_leaves_out_the_temporary_sizing_pool():
     gne_sched = SchedulerConfig(
         capacity_scheduler_policy=CapacitySchedulerPolicy.GUARANTEED_NO_EVICT
     )
-    for resume_util, expected_bytes in ((0.95, int(522 * mib * 0.5)), (1.0, 5 * mib)):
+    for enable_adp, free_mib, resume_util, expected_bytes in (
+        (False, 522, 0.95, int(522 * mib * 0.5)),
+        (False, 522, 1.0, 5 * mib),
+        # With attention DP (TP2) and 530 MiB free / fraction 0.5 / 512 MiB bounce, 9 MiB yields
+        # 2 slots -> floor(0.95 * 2) - 1 ADP dummy block = 0 user blocks -> must skip bounce.
+        (True, 530, 0.95, int(530 * mib * 0.5)),
+        # Without attention DP on the same 530 MiB budget, 2 slots -> floor(0.95 * 2) = 1 user block.
+        (False, 530, 0.95, 9 * mib),
+    ):
         gne_cfg = KvCacheConfig(
             free_gpu_memory_fraction=0.5,
             max_util_for_resume=resume_util,
@@ -1276,12 +1284,17 @@ def test_memory_plan_leaves_out_the_temporary_sizing_pool():
             host_cache_size=0,
             pool_ratio=[1.0],
         )
+        gne_mapping = (
+            Mapping(world_size=2, rank=0, tp_size=2, enable_attention_dp=True)
+            if enable_adp
+            else Mapping()
+        )
         with patch.object(
             KvCacheCreator, "_get_model_kv_cache_manager_cls", return_value=KVCacheManagerV2
         ):
             gne_creator = KvCacheCreator(
                 model_engine=dense_engine,
-                mapping=Mapping(),
+                mapping=gne_mapping,
                 net_max_seq_len=4096,
                 kv_connector_manager=None,
                 max_num_tokens=256,
@@ -1312,7 +1325,7 @@ def test_memory_plan_leaves_out_the_temporary_sizing_pool():
                 "_get_kv_size_per_token",
                 return_value=CacheCost(slope=slope_4mib_page),
             ),
-            patch.object(torch.cuda, "mem_get_info", return_value=(522 * mib, 1024 * mib)),
+            patch.object(torch.cuda, "mem_get_info", return_value=(free_mib * mib, 1024 * mib)),
             patch.object(
                 torch.cuda, "memory_stats", return_value={"allocated_bytes.all.current": 0}
             ),
@@ -1336,7 +1349,6 @@ def test_memory_plan_leaves_out_the_temporary_sizing_pool():
         v2_gne._reserves_completion = True
         v2_gne._reserves_disagg_completion = False
         v2_gne._completion_capacity = admissible_blocks
-        v2_gne._completion_adp_dummy_blocks = 0
         v2_gne._completion_dummy_ids = set()
         v2_gne._completion_dummy_limits = {}
         v2_gne.kv_cache_map = {}
@@ -1348,6 +1360,9 @@ def test_memory_plan_leaves_out_the_temporary_sizing_pool():
         v2_gne._disable_overlap_scheduler = True
         v2_gne._has_cp_helix = False
         v2_gne.max_total_draft_tokens = 0
+        v2_gne._completion_adp_dummy_blocks = (
+            v2_gne._adp_dummy_completion_blocks() if enable_adp else 0
+        )
         one_block_req = SimpleNamespace(
             is_dummy=False,
             is_context_only_request=False,

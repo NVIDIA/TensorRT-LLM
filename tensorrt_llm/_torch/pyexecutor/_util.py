@@ -2884,13 +2884,43 @@ class KvCacheCreator:
             guaranteed_no_evict = False
 
         resume_util = getattr(cfg, "max_util_for_resume", None)
-        if guaranteed_no_evict and isinstance(
-                resume_util, (int, float)) and 0 < resume_util <= 1:
-            # Find the smallest integer slot count whose whole-slot watermark
-            # floor(float32(resume_util) * slots) leaves at least 1 admissible block.
-            resume_util_f32 = float(np.float32(resume_util))
-            while math.floor(resume_util_f32 * min_blocks) < 1:
-                min_blocks += 1
+        if guaranteed_no_evict:
+            # Mirror KVCacheManagerV2's completion ledger holdbacks:
+            # 1. With attention DP, reserve _adp_dummy_completion_blocks before
+            #    admitting any user request.
+            # 2. Apply max_util_for_resume to whole physical slots so
+            #    floor(float32(resume_util) * slots) - adp_dummy_blocks >= 1.
+            adp_dummy_blocks = 0
+            mapping = getattr(self, "_mapping", None)
+            if getattr(mapping, "enable_attention_dp", False):
+                try:
+                    from .kv_cache.kv_cache_manager_v2 import (
+                        _get_generation_kv_capacity, _get_kv_alloc_extra_tokens)
+
+                    spec_cfg = getattr(self, "_speculative_config", None)
+                    _, gen_headroom = _get_generation_kv_capacity(
+                        spec_cfg, is_draft=False)
+                    extra_tokens = _get_kv_alloc_extra_tokens(spec_cfg)
+                    draft_tokens = gen_headroom - extra_tokens - 1
+                    has_helix = bool(
+                        getattr(mapping, "has_cp_helix", lambda: False)())
+                    cp_size = max(int(getattr(mapping, "cp_size", 1) or 1), 1)
+                    ledger_tpb = (tokens_per_block *
+                                  cp_size if has_helix else tokens_per_block)
+                    prompt_tokens = max(1 + draft_tokens, 2 if has_helix else 0)
+                    dummy_tokens = (prompt_tokens + extra_tokens +
+                                    draft_tokens + 1 + draft_tokens)
+                    adp_dummy_blocks = ceil_div(dummy_tokens, ledger_tpb)
+                except Exception:
+                    adp_dummy_blocks = 1
+            needed_admissible = 1 + adp_dummy_blocks
+            if isinstance(resume_util, (int, float)) and 0 < resume_util <= 1:
+                resume_util_f32 = float(np.float32(resume_util))
+                while math.floor(resume_util_f32 *
+                                 min_blocks) < needed_admissible:
+                    min_blocks += 1
+            else:
+                min_blocks = max(min_blocks, needed_admissible)
 
         try:
             if (not guaranteed_no_evict and getattr(self, "_is_disagg", False)
