@@ -17,13 +17,14 @@ import grpc
 from tensorrt_llm.conversation_params import ConversationParams
 from tensorrt_llm.inputs.media_io import (
     AudioMediaIO,
+    BaseMediaIO,
     ImageMediaIO,
     MediaFetchError,
     VideoMediaIO,
     _decoded_video_bytes,
 )
 from tensorrt_llm.inputs.multimodal import _validate_media_io_kwargs
-from tensorrt_llm.inputs.multimodal_data import AudioData
+from tensorrt_llm.inputs.multimodal_data import AudioData, ImageData
 from tensorrt_llm.inputs.registry import INPUT_PROCESSOR_REGISTRY, BaseMultimodalInputProcessor
 from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
 
@@ -526,8 +527,9 @@ async def _load_media_item(
             raise ValueError(f"media[{index}].raw_bytes could not be decoded: {error}") from error
 
     value = item.url if source == "url" else item.data_uri
+    loader = media_io.with_base64_limit() if isinstance(media_io, BaseMediaIO) else media_io
     try:
-        return await media_io.async_load(value)
+        return await loader.async_load(value)
     except MediaFetchError as error:
         raise MediaUnavailableError(
             f"media[{index}].{source} is temporarily unavailable: {error}"
@@ -537,7 +539,8 @@ async def _load_media_item(
 
 
 def _image_loader_factory(llm: Any, _budget: _DecodedMediaBudget) -> _MediaLoader:
-    image_io = _media_io_for_model(llm, "image", ImageMediaIO)
+    # The image is identified by its encoded bytes, as on the HTTP chat route.
+    image_io = _media_io_for_model(llm, "image", ImageMediaIO).sourced()
 
     async def load(item: generation_pb2.MediaItem, index: int) -> Any:
         return await _load_media_item(item, image_io, index, "image")
@@ -575,6 +578,9 @@ def _decoded_image_bytes(image: Any) -> int:
     import torch
     from PIL import Image
 
+    if isinstance(image, ImageData):
+        # The loader's record: charge the decoded image inside it.
+        image = image.image
     if isinstance(image, torch.Tensor):
         return image.numel() * image.element_size()
     if isinstance(image, np.ndarray):
@@ -720,7 +726,7 @@ def _count_token_sequences(
 def _validate_media_placeholders(
     prepared: _PreparedInput, llm: Any, *, add_special_tokens: bool = False
 ) -> list[int] | None:
-    """Reject placeholder mismatches before probing the stateful MM processor."""
+    """Reject placeholder mismatches before fetching media or invoking the processor."""
     if not prepared.media or prepared.capabilities is None:
         return
     processor = llm.input_processor

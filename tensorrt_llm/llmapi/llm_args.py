@@ -2825,9 +2825,11 @@ class MoeConfig(StrictBaseModel):
         default=False,
         description=
         "Run a DeepSeek-V4 or DeepSeek-V4.1 model's single FP8 block-scale shared expert inside "
-        "the fused MoE kernel. Used only with the MEGAMOE_CUTEDSL backend on SM100/SM103, under "
-        "attention DP with moe_tensor_parallel_size 1 and BF16 combine. The setting is "
-        "ignored otherwise.",
+        "the fused MoE kernel. Fusion requires MEGAMOE_CUTEDSL on SM100 or SM103, attention DP and "
+        "moe_tensor_parallel_size 1. The built-in implementation supports BF16 and 16e2m1xbf16 "
+        "combine. DeepSeek-V4.1 Modeling V2 requires BF16 combine for fusion. Set modeling_v2 "
+        'to "off" to select the built-in implementation. Fusion can increase latency at some '
+        "batch sizes. See the MoE performance guide for other restrictions.",
         status="prototype",
     )
 
@@ -11874,15 +11876,13 @@ class TorchLlmArgs(BaseLlmArgs):
                 "checkpoint_format will be set to HF.")
             self.checkpoint_format = CheckpointFormat.HF
 
-        beam_loader = self.checkpoint_format == "beam_nvfp4"
-        if self.checkpoint_loader is not None:
-            from tensorrt_llm._torch.models.checkpoints.beam.checkpoint_loader import \
-                BeamNvfp4CheckpointLoader
-            beam_loader = isinstance(self.checkpoint_loader,
-                                     BeamNvfp4CheckpointLoader)
-        if beam_loader and self.modeling_v2 != "require":
-            raise ValueError(
-                "Beam NVFP4 checkpoint loading requires modeling_v2='require'")
+        # Older Beam recipes named the former checkpoint loader explicitly.
+        if self.checkpoint_format == "beam_nvfp4":
+            if self.modeling_v2 != "require":
+                raise ValueError(
+                    "Beam NVFP4 checkpoint loading requires modeling_v2='require'"
+                )
+            self.checkpoint_format = CheckpointFormat.HF
         return self
 
     # NOTE: `validate_checkpoint_format()` must be placed before this function, as this

@@ -7,7 +7,7 @@ Each page of ``TPB`` tokens stores a structure-of-arrays layout inside one conti
   - bytes ``[0, TPB * D // 2)``: packed E2M1 nibbles ``[TPB, D // 2]`` uint8 (even in low nibble)
   - bytes ``[TPB * D // 2, TPB * (D // 2 + D // 16))``: E4M3 scales ``[TPB, D // 16]`` uint8
 
-``IndexScoresNvfp4`` executes the SM100/SM103 ``tcgen05.mma.kind::mxf4nvf4`` CuTe DSL kernel.
+``IndexScoresNvfp4`` executes the SM100/SM103/SM107 ``tcgen05.mma.kind::mxf4nvf4`` CuTe DSL kernel.
 The kernel quantizes aligned BF16 query rows online to NVFP4 with unit global scale.
 """
 
@@ -37,13 +37,30 @@ def _device_capability(device: torch.device) -> tuple[int, int]:
 
 
 def compute_target_ctas(
-    dim: int, tile_n: int, num_tiles: int, is_decode: bool | None = None
+    dim: int,
+    tile_n: int,
+    num_tiles: int,
+    is_decode: bool | None = None,
+    *,
+    sm_count: int | None = None,
 ) -> int:
-    """Return the CTA concurrency cap for paged NVFP4 index scoring.
+    """Return the target split-K CTA budget for paged NVFP4 index scoring.
 
-    Explicit ``is_decode=True`` bounds decode at 512 CTAs for large tile counts.
-    This limit avoids contention with concurrent MoE streams regardless of ``tile_n``.
+    When ``sm_count`` is omitted, use the Blackwell op schedule. When ``sm_count`` is supplied,
+    use the automatic Rubin wave schedule (which ignores ``is_decode``).
     """
+    if sm_count is not None:
+        if dim > 128:
+            return 3 * sm_count
+        if tile_n == 64:
+            return (6 * sm_count) if num_tiles >= 32 else (4 * sm_count)
+        if tile_n == 32:
+            return (8 * sm_count) if num_tiles >= 32 else (6 * sm_count)
+        if tile_n == 8:
+            return 8 * sm_count
+        if tile_n == 16:
+            return (16 * sm_count) if num_tiles >= 64 else (8 * sm_count)
+        return (6 * sm_count) if num_tiles >= 16 else (4 * sm_count)
     if dim > 128:
         return 444
     if is_decode is True:
@@ -69,10 +86,28 @@ def compute_effective_splits(
     num_tiles: int,
     splits: int,
     is_decode: bool | None = None,
+    *,
+    sm_count: int | None = None,
+    target_ctas_override: int | None = None,
 ) -> int:
-    """Clamp split-K parallelism so ``num_tiles * eff_splits`` stays within the CTA cap."""
-    target_ctas = compute_target_ctas(dim, tile_n, num_tiles, is_decode=is_decode)
-    max_splits = max(1, target_ctas // num_tiles)
+    """Predict split-K parallelism for ``num_tiles`` row tiles (returns ``0`` when ``num_tiles <= 0``).
+
+    Blackwell op calls (``sm_count=None`` and ``target_ctas_override=None``) use floor division
+    so ``num_tiles * eff_splits`` never exceeds ``target_ctas``. Automatic Rubin tuning
+    (``sm_count`` supplied, ignoring ``is_decode``) and explicit ``target_ctas_override`` budgets
+    use ceiling division, so ``target_ctas`` acts as a soft target rather than a hard cap.
+    """
+    if num_tiles <= 0:
+        return 0
+    if target_ctas_override is not None:
+        target_ctas = int(target_ctas_override)
+        max_splits = max(1, (target_ctas + num_tiles - 1) // num_tiles)
+    elif sm_count is not None:
+        target_ctas = compute_target_ctas(dim, tile_n, num_tiles, sm_count=sm_count)
+        max_splits = max(1, (target_ctas + num_tiles - 1) // num_tiles)
+    else:
+        target_ctas = compute_target_ctas(dim, tile_n, num_tiles, is_decode=is_decode)
+        max_splits = max(1, target_ctas // num_tiles)
     return max(1, min(int(splits), max_splits))
 
 
@@ -287,7 +322,7 @@ class IndexKeyStoreNvfp4(OpWrapper):
     E4M3 scale bytes inside a single ``[num_slots, TPB, 1, D // 2 + D // 16]`` uint8 buffer.
     """
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(
@@ -380,14 +415,14 @@ class IndexKeyStoreNvfp4(OpWrapper):
 
 
 class IndexScoresNvfp4(OpWrapper):
-    """Score causal NVFP4 index keys against BF16 query rows via SM100/SM103 tcgen05.
+    """Score causal NVFP4 index keys against BF16 query rows via SM100/SM103/SM107 tcgen05.
 
     Each tile ``(tile_row0[t], tile_rows[t])`` groups 1 to ``block_m`` consecutive rows from
     one request with non-decreasing ``row_len``. Each cache page uses the single-view SoA byte
     layout written by ``IndexKeyStoreNvfp4``: packed E2M1 nibbles followed by E4M3 scales.
     """
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(
@@ -472,7 +507,7 @@ class IndexScoresNvfp4(OpWrapper):
         block_m: int = 16,
         is_decode: bool | None = None,
     ) -> torch.Tensor:
-        """Compute causal NVFP4 index-key dot products into ``logits`` on SM100/SM103.
+        """Compute causal NVFP4 index-key dot products into ``logits`` on SM100/SM103/SM107.
 
         Args:
             q: ``[N, D]`` 16-byte aligned BF16 query rows with ``D in (64, 128, 256)``.
@@ -501,15 +536,22 @@ class IndexScoresNvfp4(OpWrapper):
             splits,
             block_m,
         )
-        assert q.is_cuda and _device_capability(q.device) in ((10, 0), (10, 3)), (
-            "IndexScoresNvfp4 requires a Blackwell SM100/SM103 CUDA device"
+        assert q.is_cuda and _device_capability(q.device) in ((10, 0), (10, 3), (10, 7)), (
+            "IndexScoresNvfp4 requires a Blackwell SM100/SM103/SM107 CUDA device"
         )
         num_tiles = tile_row0.numel()
         if num_tiles == 0:
             return logits
         d = q.shape[1]
         tile_n = 8 if block_m <= 8 else (16 if block_m <= 16 else (32 if block_m <= 32 else 64))
-        eff_splits = compute_effective_splits(d, tile_n, num_tiles, splits, is_decode=is_decode)
+        sm_cnt = (
+            torch.cuda.get_device_properties(q.device).multi_processor_count
+            if _device_capability(q.device) == (10, 7)
+            else None
+        )
+        eff_splits = compute_effective_splits(
+            d, tile_n, num_tiles, splits, is_decode=is_decode, sm_count=sm_cnt
+        )
         return _tcgen05_scores_fn()(
             q,
             cache,

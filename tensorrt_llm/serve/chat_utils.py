@@ -1,14 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 import json
 import secrets
 import string
 import uuid
 from functools import lru_cache
 from pathlib import Path
-from typing import (Any, Callable, Coroutine, Dict, Iterable, List, Literal,
-                    Optional, Tuple, TypeAlias, TypedDict, Union, cast)
+from typing import (Any, Awaitable, Callable, Coroutine, Dict, Iterable, List,
+                    Literal, Optional, Tuple, TypeAlias, TypedDict, Union, cast)
 
 from openai.types.chat import ChatCompletionContentPartImageParam
 from openai.types.chat import \
@@ -22,7 +23,7 @@ from typing_extensions import Required
 from tensorrt_llm.inputs import (ContentFormat, ConversationMessage,
                                  MultimodalData, MultimodalDataTracker)
 from tensorrt_llm.inputs.media_io import (MEDIA_IO_REGISTRY, BaseMediaIO,
-                                          is_local_media_url)
+                                          ImageMediaIO, is_local_media_url)
 from tensorrt_llm.inputs.model_config import resolve_top_level_model_type
 from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.inputs.registry import MULTIMODAL_PLACEHOLDER_REGISTRY
@@ -238,7 +239,7 @@ async def _load_request_media(media_io: BaseMediaIO, url: str) -> Any:
     """
     if is_local_media_url(url):
         return await media_io.async_load_allowed_local_file(url)
-    return await media_io.async_load(url)
+    return await media_io.with_base64_limit().async_load(url)
 
 
 def _parse_chat_message_content_mm_part(
@@ -283,6 +284,9 @@ def parse_chat_message_content_part(
         image_io = _make_media_io("image",
                                   mm_data_tracker._multimodal_server_config,
                                   mm_data_tracker.request_media_io_kwargs)
+        if isinstance(image_io, ImageMediaIO):
+            # The image is identified by its encoded bytes.
+            image_io = image_io.sourced()
         return MultimodalData(modality="image",
                               data=_load_request_media(image_io, str_content),
                               is_embedding=False)
@@ -325,9 +329,10 @@ def parse_chat_message_content_part(
         audio_io = _make_media_io("audio",
                                   mm_data_tracker._multimodal_server_config,
                                   mm_data_tracker.request_media_io_kwargs)
-        return MultimodalData(modality="audio",
-                              data=audio_io.async_load(audio_url),
-                              is_embedding=False)
+        return MultimodalData(
+            modality="audio",
+            data=audio_io.with_base64_limit().async_load(audio_url),
+            is_embedding=False)
 
     raise NotImplementedError(f"Unknown part type: {part_type}")
 
@@ -710,6 +715,7 @@ def parse_chat_messages_coroutines(
             msg_placeholder_counts = {}
             # Items added from here on are this message's.
             placeholder_order_start = mm_data_tracker.num_items()
+            mm_data_tracker.next_message()
             if parsed_msg["media"]:
                 for mdata in parsed_msg["media"]:
                     placeholder = mm_data_tracker.add_data(
@@ -746,6 +752,44 @@ def parse_chat_messages_coroutines(
                     if resolve_media else mm_data_tracker.discard_all_async())
     return (conversation, mm_coroutine, mm_placeholder_counts,
             mm_data_tracker.item_order())
+
+
+def conversation_media(
+        conversation: List[ConversationMessage]) -> List[MultimodalData]:
+    """The media items of a parsed conversation, in message order."""
+    return [
+        item for message in conversation for item in message.get("media") or ()
+    ]
+
+
+def close_media_loads(conversation: List[ConversationMessage],
+                      mm_coroutine: Awaitable[Any]) -> None:
+    """Close the media loads of a parsed request before any has started.
+
+    For a caller that rejects the request without awaiting `mm_coroutine`.
+    Each item's load is a coroutine that only `mm_coroutine` starts, so
+    closing them loads and decodes nothing, and Python reports none of them
+    as never awaited.
+    """
+    if asyncio.iscoroutine(mm_coroutine):
+        mm_coroutine.close()
+    for item in conversation_media(conversation):
+        if asyncio.iscoroutine(item["data"]):
+            item["data"].close()
+
+
+def reject_mixed_media(conversation: List[ConversationMessage],
+                       mm_coroutine: Awaitable[Any]) -> None:
+    """Reject raw media mixed with embeddings before loading either."""
+    is_embedding = {
+        item["is_embedding"]
+        for item in conversation_media(conversation)
+    }
+    if is_embedding == {True, False}:
+        close_media_loads(conversation, mm_coroutine)
+        raise ValueError(
+            "Passing 'multi_modal_data' and 'multi_modal_embeddings' at the same time is not supported."
+        )
 
 
 def make_tool_call_id(id_type: str = "random", func_name=None, idx=None):

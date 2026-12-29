@@ -21,7 +21,7 @@ import struct
 import zlib
 from contextlib import aclosing
 from io import BytesIO
-from typing import Any
+from typing import Any, NamedTuple, Optional
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import aiohttp
@@ -71,6 +71,7 @@ from tensorrt_llm.serve.router import (
     LoadBalancingRouter,
     Router,
 )
+from tensorrt_llm.serve.seat_pool import ORDER_SHORTEST_PREVIOUS_TURN, SeatPool
 
 pytestmark = pytest.mark.cpu_only
 
@@ -115,6 +116,156 @@ async def test_worker_clock_calibration_uses_global_clock():
     }
     assert global_clock.call_count == 2
     delay.assert_awaited_once_with(0.2)
+
+
+_RESPONSES_DELTA = b"event: response.output_text.delta\ndata: {}\n\n"
+
+
+def _responses_event(kind: str, status: Optional[str] = None) -> bytes:
+    """A Responses terminal event; its payload carries the response status, `kind` unless given."""
+    status = kind if status is None else status
+    return (
+        f'event: response.{kind}\ndata: {{"type": "response.{kind}", "response": {{"status": "{status}"}}}}\n\n'
+    ).encode()
+
+
+class _SeatClock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+
+def _pool_with_a_turn_in_flight(router) -> SeatPool:
+    """Previous turns of 10 s (conversation a) and 5 s (b), then a 2 s turn of a whose finish the router reports."""
+    clock = _SeatClock()
+    pool = SeatPool(1, max_wait_s=600.0, clock=clock, order=ORDER_SHORTEST_PREVIOUS_TURN)
+    for rid, conversation, seconds in ((1, "a", 10.0), (2, "b", 5.0), (3, "a", 2.0)):
+        pool.add(rid, None, None, None, conversation_id=conversation)
+        pool.record_grant(pool.pick(["s"])[0])
+        clock.now += seconds
+        if rid != 3:
+            pool.record_finish(rid, success=True)
+    router.sizes_turns = True
+    router.finish_request.side_effect = (
+        lambda request, session, success, turn_completed=None: pool.record_finish(
+            3, success, turn_completed
+        )
+    )
+    return pool
+
+
+def _next_grant(pool: SeatPool) -> str:
+    """The conversation the next seat goes to, between a new turn of a and one of b."""
+    pool.add(4, None, None, None, conversation_id="a")
+    pool.add(5, None, None, None, conversation_id="b")
+    return {4: "a", 5: "b"}[pool.pick(["s"])[0].rid]
+
+
+class _StatusStandIn:
+    """Stands in for a reply model; the client reads only a Responses status.
+
+    It replaces ResponsesResponse and RelayedChatCompletionResponse.
+    """
+
+    def __init__(self, **fields):
+        self.status = fields.get("status")
+
+
+class _FinishCase(NamedTuple):
+    """One cell of the finish matrix: a response format, its outcome and how the consumer reads it.
+
+    `success` is the finish flag every router gets: the stream ended, a whole [DONE] passed, or the JSON reply
+    was read. `turn_completed` is what a router that sizes turns also gets: whether a Responses turn
+    completed, or False for a turn with an in-band error. None leaves sizing to `success`.
+    """
+
+    fmt: str
+    outcome: str
+    read: str
+    chunks: tuple
+    success: bool
+    turn_completed: Optional[bool]
+
+    @property
+    def id(self) -> str:
+        return f"{self.fmt}-{self.outcome}-{self.read}"
+
+
+_CHAT_DELTA = b'data: {"choices": [{"delta": {"content": "x"}}]}\n\n'
+_DONE = b"data: [DONE]\n\n"
+_CHAT_ERROR = b'data: {"error": {"message": "worker failed", "type": "server_error"}}\n\n'
+
+
+def _chat_end(reason: str) -> bytes:
+    return f'data: {{"choices": [{{"finish_reason": "{reason}"}}]}}\n\n'.encode() + _DONE
+
+
+def _split_in_marker(end: bytes) -> int:
+    """An offset inside the terminal marker ([DONE], or the Responses event name) of `end`."""
+    return (end.rfind(b"[DONE]") if b"[DONE]" in end else end.index(b"response.")) + 3
+
+
+def _finish_cases() -> list:
+    """The expected finish of every response format, outcome and way of reading it."""
+    cases = []
+    responses_ends = {
+        kind: _responses_event(kind) for kind in ("completed", "incomplete", "failed")
+    }
+    # A worker wraps a cancelled response in response.completed.
+    responses_ends["cancelled"] = _responses_event("completed", "cancelled")
+    sse_ends = {
+        "chat_sse": {"completed": _chat_end("stop"), "incomplete": _chat_end("length")},
+        "completions_sse": {"completed": _chat_end("stop"), "incomplete": _chat_end("length")},
+        "responses_sse": responses_ends,
+    }
+    for fmt, ends in sse_ends.items():
+        responses = fmt == "responses_sse"
+        delta = _RESPONSES_DELTA if responses else _CHAT_DELTA
+        for outcome, end in ends.items():
+            turn_completed = outcome in ("completed", "incomplete") if responses else None
+            for read in ("close_at_end", "read_to_eof", "split"):
+                split = _split_in_marker(end)
+                chunks = (delta, end) if read != "split" else (delta, end[:split], end[split:])
+                # A Responses stream has no [DONE]: closed at its terminal event, it did not end.
+                success = read == "read_to_eof" or not responses
+                cases.append(_FinishCase(fmt, outcome, read, chunks, success, turn_completed))
+        failed_turn = False if responses else None
+        cases.append(_FinishCase(fmt, "error", "read_to_eof", (delta,), False, failed_turn))
+        cases.append(_FinishCase(fmt, "disconnect", "close_at_end", (delta,), False, failed_turn))
+        if not responses:
+            # [DONE] and the start of the frame after it arrive in one read; the consumer closes there.
+            more = (delta, _chat_end("stop") + b"event: ")
+            cases.append(_FinishCase(fmt, "completed", "close_after_more", more, True, None))
+            # A worker that fails mid-stream sends an error event, then [DONE] twice. Closed one byte past the
+            # first [DONE], the stream still succeeded.
+            in_band = (delta, _CHAT_ERROR, _DONE)
+            cases.append(
+                _FinishCase(
+                    fmt, "in_band_error", "close_at_end", (*in_band, _DONE[:1]), True, False
+                )
+            )
+            cases.append(
+                _FinishCase(fmt, "in_band_error", "read_to_eof", (*in_band, _DONE), True, False)
+            )
+    cases.append(_FinishCase("chat_json", "completed", "json", (), True, None))
+    cases.append(_FinishCase("chat_json", "error", "json", (), False, None))
+    for outcome in ("completed", "incomplete", "failed", "cancelled", "error"):
+        cases.append(
+            _FinishCase(
+                "responses_json",
+                outcome,
+                "json",
+                (),
+                outcome != "error",
+                outcome in ("completed", "incomplete"),
+            )
+        )
+    return cases
+
+
+_FINISH_CASES = _finish_cases()
 
 
 @pytest.fixture
@@ -548,6 +699,92 @@ class TestOpenAIHttpClient:
         mock_router.finish_request.assert_called_once_with(
             streaming_completion_request, mock_session, success=True
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("sizes_turns", [True, False], ids=["sizing_router", "other_router"])
+    @pytest.mark.parametrize("case", _FINISH_CASES, ids=[case.id for case in _FINISH_CASES])
+    async def test_finish_semantics_matrix(
+        self, openai_client, mock_session, mock_router, monkeypatch, case, sizes_turns
+    ):
+        """Each response format, outcome and way of reading the reply gives every router the expected success.
+
+        A router that sizes turns also gets whether the turn completed, and sizes the conversation from it
+        (from success when it gets none): earlier turns of 10 s (a) and 5 s (b), then this 2 s turn of a,
+        so the next seat goes to a only if this turn sized it. Any other router gets no turn_completed.
+        """
+        import tensorrt_llm.serve.openai_client as openai_client_mod
+
+        monkeypatch.setattr(openai_client_mod, "ResponsesResponse", _StatusStandIn)
+        monkeypatch.setattr(openai_client_mod, "RelayedChatCompletionResponse", _StatusStandIn)
+        pool = _pool_with_a_turn_in_flight(mock_router)
+        mock_router.sizes_turns = sizes_turns
+        openai_client._metrics_collector = MagicMock()
+        responses = case.fmt.startswith("responses")
+        stream = case.fmt.endswith("sse")
+        if responses:
+            request = ResponsesRequest(model="test-model", input="hi", stream=stream)
+        elif case.fmt.startswith("chat"):
+            request = ChatCompletionRequest(
+                model="test-model", messages=[{"role": "user", "content": "hi"}], stream=stream
+            )
+        else:
+            request = CompletionRequest(model="test-model", prompt="hi", stream=stream)
+        mock_http_response = AsyncMock()
+        mock_http_response.status = 200
+        if stream:
+            mock_http_response.headers = {"Content-Type": "text/event-stream"}
+
+            async def mock_iter_any():
+                for data in case.chunks:
+                    yield data
+                if case.outcome == "error":
+                    raise aiohttp.ClientPayloadError("worker went away mid-stream")
+                # Never read when the consumer closes at the terminal event.
+                yield b": trailer\n\n"
+
+            mock_http_response.content = AsyncMock()
+            mock_http_response.content.iter_any = mock_iter_any
+        else:
+            mock_http_response.headers = {"Content-Type": "application/json"}
+            if case.outcome == "error":
+                mock_http_response.json = AsyncMock(side_effect=aiohttp.ClientPayloadError("cut"))
+            else:
+                mock_http_response.json = AsyncMock(return_value={"status": case.outcome})
+        mock_http_response.__aenter__ = AsyncMock(return_value=mock_http_response)
+        # A real response does not suppress the exception that leaves its context.
+        mock_http_response.__aexit__ = AsyncMock(return_value=False)
+        mock_session.post.return_value = mock_http_response
+
+        if not stream:
+            if case.outcome == "error":
+                with pytest.raises(aiohttp.ClientPayloadError):
+                    await openai_client.send_request(request)
+            else:
+                await openai_client.send_request(request)
+        else:
+            response_generator = await openai_client.send_request(request)
+            if case.read == "read_to_eof":
+                if case.outcome == "error":
+                    with pytest.raises(aiohttp.ClientPayloadError):
+                        async for _ in response_generator:
+                            pass
+                else:
+                    async for _ in response_generator:
+                        pass
+            else:
+                for _ in case.chunks:
+                    await response_generator.__anext__()
+                await response_generator.aclose()
+
+        turn_completed = case.turn_completed if sizes_turns else None
+        extra = {} if turn_completed is None else {"turn_completed": turn_completed}
+        mock_router.finish_request.assert_called_once_with(
+            request, mock_session, success=case.success, **extra
+        )
+        assert openai_client._metrics_collector.error_requests.inc.called is not case.success
+        if sizes_turns:
+            sized = case.success if turn_completed is None else turn_completed
+            assert _next_grant(pool) == ("a" if sized else "b")
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("together", [False, True], ids=["separate", "same-chunk"])

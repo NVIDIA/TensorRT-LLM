@@ -8,6 +8,7 @@ import asyncio
 from collections import deque
 from collections.abc import Callable, Mapping
 from copy import copy, deepcopy
+from dataclasses import replace
 from queue import Empty, SimpleQueue
 from threading import Event, Lock, Thread, current_thread
 from time import monotonic
@@ -17,6 +18,7 @@ from weakref import WeakKeyDictionary
 import zmq
 
 from ..._torch.pyexecutor.llm_request import release_undelivered_response
+from ...disaggregated_params import DisaggregatedParams
 from ...executor.utils import EngineDeadError, ErrorResponse, PostprocWorkerConfig, ResponseWrapper
 from ...executor.zmq_wire.codec import ZmqStepResponse
 from ...executor.zmq_wire.transport import StrictProtoWireError
@@ -651,12 +653,20 @@ class FrontendPostprocPool:
                 output = response
                 final = True
             else:
+                params = result.disaggregated_params
+                if (
+                    result._multimodal_hashes is not None
+                    and getattr(response.result, "mm_embedding_handles", None) is not None
+                ):
+                    params = replace(
+                        params or DisaggregatedParams(), multimodal_hashes=result._multimodal_hashes
+                    )
                 output = processor.process(
                     PostprocWorker.Input(
                         rsp=response,
                         sampling_params=result.sampling_params,
                         postproc_params=result.postproc_params,
-                        disaggregated_params=result.disaggregated_params,
+                        disaggregated_params=params,
                         streaming=result._streaming,
                     ),
                     client_id,

@@ -353,7 +353,7 @@ A single disaggregated server process is itself a single-threaded orchestrator a
 The two roles split as follows:
 
 - **Coordinator** — a single process that owns all cluster state: the ctx/gen routers, worker readiness, and (for the KV-cache-aware router) the single ZMQ event-ingest endpoint. It exposes an internal coordination API (`/select`, `/finish`, `/renew`, `/cluster_info`, `/health`, `/version`, and `/output_length` for [output-length prediction](#generation-admission-by-predicted-output-length)) on `hostname:port - 1` (plus an owner-only Unix socket for a co-located fleet). Set `internal_request_auth_key` to require signed requests on both listeners (see [Example: external coordinator](#example-external-coordinator)); without it, the API has no authentication, so keep the coordinator port reachable only from fleet workers (any caller reaching `/select` or `/output_length` can reserve/release servers or skew output-length predictions). A fleet's public `/cluster_info` exposes only `is_ready`. The coordinator writes per-request access log lines (for `/select`, `/finish`, `/renew`, `/health`, and its other routes on both its Unix-socket and TCP listeners) only when debug logging is enabled for the `serve` module in the process running the coordinator: set `TLLM_LOG_LEVEL_BY_MODULE=debug:serve` there, or start that process with `--log_level debug` (`TLLM_LOG_LEVEL`, when set, takes precedence over `--log_level`, and a `TLLM_LOG_LEVEL_BY_MODULE` entry for `serve` takes precedence over both; when `disagg_coordinator_url` is set, apply this to the external coordinator process).
-- **Fleet workers** — `num_workers` stateless disaggregated servers that share the public port via `SO_REUSEPORT` (each worker is its own process binding the same port, so the kernel load-balances incoming connections across them by 4-tuple hash). Each holds a lightweight delegating client: it computes the routing key locally (e.g. block hashes) and delegates the placement decision to the coordinator over HTTP. Workers own no routing state, so routing stays globally consistent no matter which worker terminates a connection. Each worker also gets a distinct `process_id` for the [global request ID](#unique-global-request-id).
+- **Fleet workers** — Each worker runs a disaggregated server and shares the public port through `SO_REUSEPORT`. The kernel distributes connections across workers. Each worker computes routing keys locally and delegates shared placement decisions to the coordinator over HTTP. Each worker also gets a distinct `process_id` for the [global request ID](#unique-global-request-id).
 
 This is controlled by two fields in the disaggregated config:
 
@@ -369,7 +369,16 @@ The three resulting topologies:
 | any | set | **No** coordinator starts here; a fleet of `num_workers` delegating servers points at the external `disagg_coordinator_url`. |
 
 ```{note}
-The fleet delegates `load_balancing`, `kv_cache_aware`, and `conversation` routing to the coordinator, so their placement and in-flight load state are globally consistent across workers. `round_robin` remains local to each worker and does not make a coordinator round-trip.
+The coordinator handles `load_balancing`, `kv_cache_aware`, and `conversation` placement across workers. Each worker handles `round_robin` locally.
+
+By default, every `load_balancing` placement goes through the coordinator.
+To skip generation reservations for context-first requests, set `TRTLLM_DISAGG_LOCAL_GENERATION=1` on the implicit fleet launcher.
+This requires the launcher's private Unix socket and one static, unweighted generation server.
+Discovery, seat limits, output length prediction, and requests that exclude the server keep delegated placement.
+TCP fleets, external coordinators, direct router calls, and generation-first requests also keep delegated placement.
+
+Local dispatch skips `/select`, `/renew`, and `/finish`, so these requests do not appear in coordinator reservation counts.
+A missing grant on refresh stops new local dispatches. Drain the old workers before retiring a generation server so that in-flight requests can finish.
 ```
 
 #### Generation admission by predicted output length
@@ -379,6 +388,31 @@ With `output_length_prediction: {}` (predictor `ridge`, the default) or `{predic
 This priority queue and main's GEN admission by original arrival (`TLLM_GEN_ADMISSION_TTFT_PERCENTILE` > 0, see [generation slot preemption](#generation-slot-preemption-prototype)) are alternatives. With `waiting_queue_max_wait_s` set, a generation server that also has `TLLM_GEN_ADMISSION_TTFT_PERCENTILE` > 0 refuses to start; without the cap, the admission by arrival replaces the priority queue and the predicted priorities are ignored (a warning says so). GEN slot preemption needs the admission by arrival in its auto mode (`0 < TLLM_GEN_ADMISSION_TTFT_PERCENTILE < 99`), so it is not available with the priority queue. Use the priority queue with output-length prediction to run short predicted replies first; use the admission by arrival, optionally with preemption, to order by arrival at the orchestrator toward a TTFT percentile.
 
 `generation_servers.router: {type: load_balancing, max_requests_per_server: 64, max_queue_wait_s: 60}` additionally holds generation requests in the orchestrator until a server has a free seat (fewer than `max_requests_per_server` active requests), in the same order, with the cap also counted from the arrival at the orchestrator. Set `max_requests_per_server` to the number of requests a generation server runs at once: its `max_batch_size` × `pipeline_parallel_size`, times `tensor_parallel_size` with `enable_attention_dp` (a seat counts requests per server URL, and an attention-DP server spreads them over its ranks). A smaller value leaves decode batch slots unused; with attention DP, `max_batch_size` alone caps the server at one rank's share. `max_queue_wait_s` requires `max_requests_per_server`. A request held there longer than the context servers' `cache_transceiver_config.kv_transfer_timeout_ms`, less a 5% margin, fails with HTTP 503. A context server with the C++ transceiver (`transceiver_runtime: CPP`) counts that timeout from its KV send, a little before the request joins the queue, and has dropped the transfer by then (the margin covers that gap); the Python transceiver (the default) holds a send that its generation peer has not asked for up to three timeouts from the send, so there the bound is conservative (with `schedule_style: generation_first` the context server waits as long for the generation side); keep `max_queue_wait_s` at or below it. The orchestrator takes the smallest value the context servers report in `/server_info` (their own `--config`), and waits without a bound when they report `null` (no timeout); until a context server reports the key, it uses `context_servers.cache_transceiver_config.kv_transfer_timeout_ms` from the disaggregated config (`null` included), default 60000, and logs a warning. A seat is released when its request finishes. In a fleet, the worker sends that release to the coordinator in the background and retries it, with backoff of up to 5 s, until the coordinator accepts it: a full release queue or an unreachable coordinator delays it but does not drop it. The coordinator reclaims a seat by itself only after 6 hours (or `TRTLLM_DISAGG_COORDINATOR_RESERVATION_TIMEOUT`, if longer; that variable cannot shorten it, since a shorter expiry would hand on the seat of a generation still streaming). A seat waits for that expiry only when its release never arrives: the orchestrator worker died or was stopped before sending it (on shutdown a worker waits 5 s for pending releases), or the coordinator rejected it as malformed. A worker that gets no reply to a `/select` sends that release too, and a `/select` still waiting for a seat when its worker's connection closes leaves the queue. The Slurm benchmark launcher (`examples/disaggregated/slurm/benchmark/submit.py`) copies its `router_config` to both roles without the generation-only keys for the context servers, and copies the context workers' `kv_transfer_timeout_ms` (`null` included) into `context_servers`.
+
+`generation_servers.router.queue_order` picks which waiting request gets a freed seat:
+
+- `priority` (the default): the order above. You can also set it explicitly, on either router.
+- `shortest_previous_turn`: the request whose conversation's previous turn held a seat for the shortest time goes first, ties in arrival order. In agentic traffic, a short tool-call turn then does not wait behind long ones.
+
+```yaml
+generation_servers:
+  router:
+    type: load_balancing
+    max_requests_per_server: 64
+    max_queue_wait_s: 30
+    queue_order: shortest_previous_turn
+```
+
+With `shortest_previous_turn`:
+
+- **Conversation.** The request's `conversation_params.conversation_id`, from the body or a session header. With `subagent_affinity_scope: both`, sub-agents share their parent's conversation. An ID generated for a single request sizes no conversation.
+- **Turn length.** The time the request held a seat, from placement to finish, streaming included. A slow client therefore makes its conversation look longer. When one conversation has several requests at once, the last to finish sets the length.
+- **Which turns count.** A turn counts when its reply ends normally, a token limit included. For chat and completions, that is the end of the stream, `data: [DONE]`, or a JSON reply. For `/v1/responses`, it is status `completed` or `incomplete`. Failed, cancelled and cut-off turns, and streams with an error event, keep the previous length.
+- **New conversations.** A request without a previous turn keeps its arrival position: no request that arrived later goes ahead of it.
+- **Wait cap.** `max_queue_wait_s` is required: requests that waited that long go first, in arrival order. They still wait for a free seat, so keep the cap at or below half of the context servers' KV transfer timeout (30 s for the default 60000 ms). The orchestrator warns about a larger cap.
+- **Limits.** It requires `max_requests_per_server`, and cannot be combined with `output_length_prediction`, since it ignores the request priority. The orchestrator keeps the lengths of the 100000 most recent conversations and does not size IDs longer than 256 characters. A custom router plugin gets `queue_order` as written.
+- **Fleets.** Give the coordinator and every worker the same `generation_servers.router` settings and release. To turn it on in a running fleet, update the workers first, then the coordinator. Until then, a worker's requests keep their arrival position, and the coordinator warns once.
+- **Untrusted clients.** A client that reuses another conversation's ID changes that conversation's length. When untrusted clients reach the server, a gateway in front of it should set or validate the ID.
 
 With prediction on, the client's conversation ID sets the generation priority. The orchestrator replaces any `priority` the client sent with the predicted one. The prediction comes from the earlier replies of the conversation named by the request's `conversation_params.conversation_id`, either sent in the body or taken from the session header (see [request headers](subagent-routing.md#request-headers)). A request without a conversation ID, or the first request of a conversation, is predicted from its prompt length and the replies of all conversations. A client that reuses another conversation's ID therefore takes that conversation's predicted priority, and its replies change that conversation's later predictions. Treat the conversation ID as untrusted input: when untrusted clients reach the server, a gateway in front of it should set or validate the ID.
 

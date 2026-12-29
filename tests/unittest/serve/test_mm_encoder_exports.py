@@ -14,12 +14,12 @@ import gc
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 import torch
 from fastapi import Request
-from test_common.serve.app_factory import AggConfig
+from test_common.serve.app_factory import AggConfig, ServeTestEnv
 
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm.disaggregated_params import DisaggregatedParams
@@ -97,3 +97,43 @@ async def test_the_route_delivers_the_embedding_exports_and_releases_the_mrope_e
     assert torch.equal(
         SharedTensorContainer.from_dict(delivered).get_local_view(), torch.ones(2, 1024)
     )
+
+
+@pytest.mark.asyncio
+async def test_the_route_rejects_embeddings_before_loading_any_media(
+    serve_env: ServeTestEnv,
+) -> None:
+    server = serve_env.build_openai_server(AggConfig(role=ServerRole.MM_ENCODER))
+    server.model = "test-model"
+    server.allow_request_chat_template = False
+    server.model_config = SimpleNamespace(model_type="qwen3_vl")
+    server.multimodal_server_config = None
+    server.generator = SimpleNamespace(generate_async=Mock())
+    image_url = {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}
+    image_embeds = {"type": "image_embeds", "image_embeds": {"data": "AAAA"}}
+    request = ChatCompletionRequest(
+        model=server.model,
+        messages=[{"role": "user", "content": [image_url, image_embeds]}],
+        prompt_token_ids=[7, 8],
+    )
+
+    with (
+        patch("tensorrt_llm.serve.chat_utils._load_request_media") as load,
+        patch("tensorrt_llm.serve.chat_utils.async_load_base64_tensor_sized") as decode,
+    ):
+        response = await server.openai_mm_encoder(
+            request,
+            Request(
+                {
+                    "type": "http",
+                    "headers": [],
+                    "state": {"no_client_connection": True, "perf_metrics_records": []},
+                }
+            ),
+        )
+
+    assert response.status_code == 400
+    assert "Cannot use multimodal embeddings as input" in bytes(response.body).decode()
+    load.assert_not_awaited()
+    decode.assert_not_awaited()
+    server.generator.generate_async.assert_not_called()
