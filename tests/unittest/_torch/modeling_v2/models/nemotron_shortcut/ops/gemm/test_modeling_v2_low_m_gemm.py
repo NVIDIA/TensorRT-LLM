@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -704,7 +705,7 @@ def test_sm107_fallback_guards_cta_cap_and_replicated_index_key_byte_parity(
     dev = torch.device("cuda")
     unit = torch.ones((1,), device=dev, dtype=torch.float32)
 
-    # 1. SM107 guard: use_fi_gemm=False or explicit enable_pdl declines before AutoTuner/FlashInfer.
+    # 1. SM107 guard: override declines before AutoTuner/FlashInfer and avoids duplicate SM107 probe.
     wq_256, wsf_256 = _make_nvfp4_weight(256, 512, seed=201)
     x_m1 = torch.randn((1, 512), device=dev, dtype=torch.bfloat16)
     xq_m1, xsf_m1 = fp4_quantize(x_m1, unit, 16)
@@ -753,6 +754,29 @@ def test_sm107_fallback_guards_cta_cap_and_replicated_index_key_byte_parity(
         )
         assert leaf_calls == 1 and out.shape == (1, 256)
 
+    with monkeypatch.context() as mp:
+        sm107_probes, fi_probes = [0], [0]
+
+        def _probe_sm107(*_a, **_kw):
+            sm107_probes[0] += 1
+            return False
+
+        def _probe_fi(*_a, **_kw):
+            fi_probes[0] += 1
+            return False
+
+        mp.setattr(nlm, "is_sm107", _probe_sm107)
+        mp.setattr(nlm, "sm107_cute_dsl_fp4_enabled", _probe_fi)
+        mp.setattr(AutoTuner, "choose_one", lambda _s, _o, runners, _c, _i: (runners[1], 0))
+        assert nlm.tuned_nvfp4_low_m(x_m1, wq_256, wsf_256, unit, unit, enable_pdl=False) is None
+        assert (
+            tuned_nvfp4_preq_low_m(xq_m1, xsf_m1, wq_256, wsf_256, unit, enable_pdl=False) is None
+        )
+        assert sm107_probes[0] == 2 and fi_probes[0] == 0
+        assert nlm.tuned_nvfp4_low_m(x_m1, wq_256, wsf_256, unit, unit) is None
+        assert tuned_nvfp4_preq_low_m(xq_m1, xsf_m1, wq_256, wsf_256, unit) is None
+        assert sm107_probes[0] == 2 and fi_probes[0] == 2
+
     # 2. Shared M=17..32 CTA cap across default_tactic, runner preparation, and cache-miss dispatch.
     with monkeypatch.context() as mp:
         mp.setattr(nlm, "_num_sms", lambda: 152)
@@ -784,7 +808,15 @@ def test_sm107_fallback_guards_cta_cap_and_replicated_index_key_byte_parity(
         assert tuned_nvfp4_preq_low_m(xq_24, xsf_24, wq_sd, wsf_sd, unit) is sentinel
         assert seen == [capped] * 4
 
-    # 3. Silicon counterexample & replicated INDEX_KEY byte parity (M=32, N=128, K=512).
+    # 3. Fixed-CUTLASS NVFP4 replicas: immune to divergent all-hit caches (eager + graph) and
+    #    stream-isolated across concurrent unjoined attention/MoE streams.
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.gemm import (
+        fp8_merged as fm,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__default import (
+        ops as nvfp4_ops,
+    )
+
     x_k = torch.zeros((32, 512), device=dev, dtype=torch.bfloat16)
     w_bf16 = torch.zeros((128, 512), device=dev, dtype=torch.bfloat16)
     x_k[:, 0], x_k[:, 1:9], x_k[:, 256], x_k[:, 257:265] = 48.0, 32.0, 48.0, 32.0
@@ -804,31 +836,169 @@ def test_sm107_fallback_guards_cta_cap_and_replicated_index_key_byte_parity(
         b2 = int(fn(*args, tactic=(32, 2, 1))[0, 0].view(torch.uint16).item())
         assert b1 == 0x3880 and b2 != b1
 
-    def _build_replicated_ik():
-        spec = Projection(
-            "l0_idx_1",
-            "model.language_model.layers.0.self_attn.indexer.k_proj.weight",
-            "NVFP4",
-            (128, 512),
-            [(None, None)],
-        )
+    def _build_replicated_nvfp4(
+        name: str, source: str, w_q: torch.Tensor, w_sf: torch.Tensor, logical_n: int
+    ):
+        k_dim = w_q.shape[1] * 2
+        spec = Projection(f"{name}_0", source, "NVFP4", (logical_n, k_dim), [(None, None)])
         dec = nvfp4_modeling.Nvfp4Decoder.__new__(nvfp4_modeling.Nvfp4Decoder)
         torch.nn.Module.__init__(dec)
         dec.tp_size, dec.heads_kv_global = 4, 1
         dec.batch_invariant, dec.nvfp4_low_m, dec.enable_pdl = False, True, False
-        dec.logical_shapes, dec.projections = {"l0_idx": (128, 512)}, {"l0_idx": [spec]}
+        dec.logical_shapes, dec.projections = {name: (logical_n, k_dim)}, {name: [spec]}
         dec.w = {
-            "l0_idx_1": torch.nn.Parameter(w_idx_q, requires_grad=False),
-            "l0_idx_1_weight_scale": torch.nn.Parameter(w_idx_sf.reshape(-1), requires_grad=False),
-            "l0_idx_1_input_scale": torch.nn.Parameter(unit.clone(), requires_grad=False),
-            "l0_idx_1_weight_scale_2": torch.nn.Parameter(unit.clone(), requires_grad=False),
+            f"{name}_0": torch.nn.Parameter(w_q, requires_grad=False),
+            f"{name}_0_weight_scale": torch.nn.Parameter(w_sf.reshape(-1), requires_grad=False),
+            f"{name}_0_input_scale": torch.nn.Parameter(unit.clone(), requires_grad=False),
+            f"{name}_0_weight_scale_2": torch.nn.Parameter(unit.clone(), requires_grad=False),
         }
-        return dec._matrix_view("l0_idx").keywords["weight"]
+        return dec._matrix_view(name).keywords["weight"]
 
-    ik_r0, ik_r2 = _build_replicated_ik(), _build_replicated_ik()
-    assert not ik_r0.low_m and ik_r0.deterministic and not ik_r2.low_m and ik_r2.deterministic
-    for quant in (None, (xk_q, xk_sf)):
-        assert torch.equal(
-            ik_r0.apply(x_k, quantized=quant).contiguous().view(torch.uint16),
-            ik_r2.apply(x_k, quantized=quant).contiguous().view(torch.uint16),
+    ik_ranks = [
+        _build_replicated_nvfp4(
+            "l0_idx",
+            "model.language_model.layers.0.self_attn.indexer.k_proj.weight",
+            w_idx_q,
+            w_idx_sf,
+            128,
         )
+        for _ in range(4)
+    ]
+    assert all(not p.low_m and p.deterministic and p.fixed_cutlass for p in ik_ranks)
+    with monkeypatch.context() as mp:
+        mp.setattr(AutoTuner, "choose_one", lambda *_a, **_kw: pytest.fail("hit AutoTuner"))
+        mp.setattr(nvfp4_ops, "nvfp4_gemm", lambda *_a, **_kw: pytest.fail("hit tunable catalog"))
+        mp.setattr(nvfp4_ops, "nvfp4_fi_gemm", lambda *_a, **_kw: pytest.fail("hit FI GEMM"))
+        for quant in (None, (xk_q, xk_sf)):
+            eager = [
+                p.apply(x_k, quantized=quant).contiguous().view(torch.uint16) for p in ik_ranks
+            ]
+            assert all(torch.equal(eager[0], eager[r]) for r in range(1, 4))
+            assert torch.equal(eager[0], eager[2])
+            graph_outs = []
+            for p in (ik_ranks[0], ik_ranks[2]):
+                p.apply(x_k, quantized=quant)
+                torch.cuda.synchronize()
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g):
+                    y = p.apply(x_k, quantized=quant)
+                g.replay()
+                torch.cuda.synchronize()
+                graph_outs.append(y.contiguous().view(torch.uint16).clone())
+            assert torch.equal(graph_outs[0], graph_outs[1]) and torch.equal(
+                graph_outs[0], eager[0]
+            )
+
+        # Preserve logical-N slice and relu2_clamp on fixed-CUTLASS replicas.
+        sliced = _build_replicated_nvfp4(
+            "l0_fc1_latent",
+            "model.language_model.layers.0.mlp.fc1_latent_proj.weight",
+            w_idx_q,
+            w_idx_sf,
+            96,
+        )
+        y_clamp, _ = sliced.apply(x_k, relu2_clamp=4.0)
+        assert y_clamp.shape == (32, 96) and float(y_clamp.min().item()) >= 0.0
+
+        # Dual-stream workspace isolation: replicated FC1 on moe_stream vs K on main_stream.
+        wq_fc1, wsf_fc1 = _make_nvfp4_weight(512, 1024, seed=205)
+        wq_k, wsf_k = _make_nvfp4_weight(512, 1024, seed=206)
+        fc1_p = _build_replicated_nvfp4(
+            "l0_fc1_latent",
+            "model.language_model.layers.0.mlp.fc1_latent_proj.weight",
+            wq_fc1,
+            wsf_fc1,
+            512,
+        )
+        k_p = _build_replicated_nvfp4(
+            "l0_k", "model.language_model.layers.0.self_attn.k_proj.weight", wq_k, wsf_k, 512
+        )
+        x_128_a = torch.randn((128, 1024), device=dev, dtype=torch.bfloat16)
+        x_128_b = torch.randn((128, 1024), device=dev, dtype=torch.bfloat16)
+        ref_fc1 = fc1_p.apply(x_128_a).contiguous().view(torch.uint16).clone()
+        ref_k = k_p.apply(x_128_b).contiguous().view(torch.uint16).clone()
+        main_s, moe_s = torch.cuda.Stream(device=dev), torch.cuda.Stream(device=dev)
+        gate_s = torch.cuda.Stream(device=dev)
+        with torch.cuda.stream(moe_s):
+            fc1_p.apply(x_128_a)
+        with torch.cuda.stream(main_s):
+            k_p.apply(x_128_b)
+        torch.cuda.synchronize()
+        s_moe, e_moe = (
+            torch.cuda.Event(enable_timing=True),
+            torch.cuda.Event(enable_timing=True),
+        )
+        s_main, e_main = (
+            torch.cuda.Event(enable_timing=True),
+            torch.cuda.Event(enable_timing=True),
+        )
+        with torch.cuda.stream(gate_s):
+            torch.cuda._sleep(8_000_000)
+            gate_ev = gate_s.record_event()
+        moe_s.wait_event(gate_ev)
+        main_s.wait_event(gate_ev)
+        fc1_outs, k_outs = [], []
+        with torch.cuda.stream(moe_s):
+            s_moe.record(moe_s)
+            for _ in range(8):
+                fc1_outs.append(fc1_p.apply(x_128_a))
+            e_moe.record(moe_s)
+        with torch.cuda.stream(main_s):
+            s_main.record(main_s)
+            for _ in range(8):
+                k_outs.append(k_p.apply(x_128_b))
+            e_main.record(main_s)
+        moe_s.synchronize()
+        main_s.synchronize()
+        if os.environ.get("CUDA_LAUNCH_BLOCKING") != "1":
+            assert s_moe.elapsed_time(e_main) > 0.0 and s_main.elapsed_time(e_moe) > 0.0
+        for got_fc1, got_k in zip(fc1_outs, k_outs, strict=True):
+            assert torch.equal(got_fc1.contiguous().view(torch.uint16), ref_fc1)
+            assert torch.equal(got_k.contiguous().view(torch.uint16), ref_k)
+
+    # 4. Equal-scale FP8 QKV+index counterexample (0x3980 vs 0x0000) & ordinary TP4 byte parity.
+    seg = (256, 128, 128, 128, 128)
+    x_fp8_in = torch.zeros((32, 512), device=dev, dtype=torch.bfloat16)
+    w_fp8_f = torch.zeros((sum(seg), 512), device=dev, dtype=torch.float32)
+    x_fp8_in[:, 0], x_fp8_in[:, 256], x_fp8_in[:, 448] = 128.0, 128.0, 2.0**-6
+    w_fp8_f[640:, 0], w_fp8_f[640:, 256], w_fp8_f[640:, 448] = 128.0, -128.0, 2.0**-6
+    w_fp8_all = w_fp8_f.to(torch.float8_e4m3fn)
+    w_fp8_scales = torch.ones((len(seg),), device=dev, dtype=torch.float32)
+    _, idx_t1 = fm.merged_fp8(x_fp8_in, w_fp8_all, w_fp8_scales, unit, 512, seg, (8, 2, 1, 0, 1))
+    _, idx_t2 = fm.merged_fp8(x_fp8_in, w_fp8_all, w_fp8_scales, unit, 512, seg, (4, 2, 2, 0, 1))
+    assert int(idx_t1[0, 128].view(torch.uint16).item()) == 0x3980
+    assert int(idx_t2[0, 128].view(torch.uint16).item()) == 0x0000
+
+    x_fp8_q, _ = torch.ops.tensorrt_llm.static_quantize_e4m3_per_tensor(x_fp8_in, unit)
+    with monkeypatch.context() as mp:
+        mp.setattr(nvfp4_ops, "fp8_merged_gemm", lambda *_a, **_kw: pytest.fail("hit fp8_merged"))
+        for quant in (None, x_fp8_q):
+            fp8_pages = []
+            for _ in range(4):
+                dec = nvfp4_modeling.Nvfp4Decoder.__new__(nvfp4_modeling.Nvfp4Decoder)
+                torch.nn.Module.__init__(dec)
+                dec.tp_size, dec.heads_kv_global, dec.merge_fp8_inputs = 4, 1, True
+                qkv_parts = [
+                    nvfp4_ops.Fp8Projection(w_fp8_all[:256], unit, unit),
+                    nvfp4_ops.Fp8Projection(w_fp8_all[256:384], unit, unit),
+                    nvfp4_ops.Fp8Projection(w_fp8_all[384:512], unit, unit),
+                ]
+                idx_parts = [
+                    nvfp4_ops.Fp8Projection(w_fp8_all[512:640], unit, unit),
+                    nvfp4_ops.Fp8Projection(w_fp8_all[640:], unit, unit),
+                ]
+                views = {
+                    "qkv": nvfp4_modeling.bind_projection(qkv_parts),
+                    "idx": nvfp4_modeling.bind_projection(idx_parts),
+                }
+                dec._merge_input_projections(views)
+                assert not isinstance(views["idx"].keywords.get("weight"), nvfp4_ops.MergedOutput)
+                ik_out = (
+                    views["idx"]
+                    .keywords["parts"][1]
+                    .keywords["weight"]
+                    .apply(x_fp8_in, quantized=quant)
+                )
+                fp8_pages.append(ik_out.contiguous().view(torch.uint16))
+            assert all(torch.equal(fp8_pages[0], fp8_pages[r]) for r in range(1, 4))
+            assert torch.equal(fp8_pages[0], fp8_pages[2])

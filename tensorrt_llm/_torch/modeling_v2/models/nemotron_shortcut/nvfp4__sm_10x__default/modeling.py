@@ -42,7 +42,7 @@ class Nvfp4Decoder(ShortcutDecoder):
         # disaggregated servers run only prefills and skip decode-row autotuning.
         ctx_only = os.getenv("TRTLLM_DISAGG_ROLE") == "context"
         self.nvfp4_low_m = not self.batch_invariant and not ctx_only and nvfp4_low_m_available()
-        self.merge_fp8_inputs = not self.batch_invariant and not ctx_only
+        self.merge_fp8_inputs = not self.batch_invariant and not ctx_only and self.tp_size <= 1
         self.enable_pdl = bool(get_env_enable_pdl())
 
     def _declare_matrix(
@@ -82,6 +82,7 @@ class Nvfp4Decoder(ShortcutDecoder):
                 part.low_m = self.nvfp4_low_m and not replicated
                 part.high_m_preq = part.low_m and ("shared" not in name)
                 part.deterministic = self.batch_invariant or replicated
+                part.fixed_cutlass = replicated
                 part.enable_pdl = self.enable_pdl
                 part.fi_gemm_eligible = nvfp4_fi_gemm_device_supported(part.weight.device)
         view = parts[0] if len(parts) == 1 else parts
@@ -115,7 +116,7 @@ class Nvfp4Decoder(ShortcutDecoder):
 
     def _merge_input_projections(self, views: dict[str, Any]) -> None:
         """Merge FP8 QKV and index projections when they share one input scale."""
-        if not self.merge_fp8_inputs:
+        if not self.merge_fp8_inputs or self.tp_size > 1:
             return
         qkv_bound, idx_bound = views.get("qkv"), views.get("idx")
         qkv_parts = self._fp8_parts(qkv_bound)

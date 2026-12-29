@@ -2011,9 +2011,14 @@ def test_replicated_nvfp4_parts_use_shared_catalog_and_preserve_fan_in_index_key
     monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
     monkeypatch.setattr(nvfp4_modeling, "nvfp4_fi_gemm_device_supported", lambda _dev: True)
 
-    def _build_views(
-        *, tp_size: int, tp_rank: int, heads_kv_global: int, attn_dp: bool
-    ) -> dict[str, Any]:
+    def _build_decoder(
+        *,
+        tp_size: int,
+        tp_rank: int,
+        heads_kv_global: int,
+        attn_dp: bool,
+        algo: str = "NVFP4",
+    ) -> tuple[Any, dict[str, Any]]:
         eff_tp = 1 if attn_dp else tp_size
         layout = WeightLayout(
             slices=dict(tp_rank=0 if attn_dp else tp_rank, moe_ep_rank=0, moe_tp_rank=0),
@@ -2043,9 +2048,10 @@ def test_replicated_nvfp4_parts_use_shared_catalog_and_preserve_fan_in_index_key
             is_last_pp=True,
         )
         manifest, shapes = build_manifest(layout), layout.matrix_shapes()
-        rule = SimpleNamespace(quant_algo="NVFP4", group_size=16)
+        rule_2d = SimpleNamespace(quant_algo=algo, group_size=16)
+        rule_3d = SimpleNamespace(quant_algo="NVFP4", group_size=16)
         recipe = {
-            e[0].rsplit(".", 1)[0]: rule
+            e[0].rsplit(".", 1)[0]: (rule_2d if len(shapes[n]) == 2 else rule_3d)
             for n, es in manifest.items()
             if n in shapes and not n.endswith("_router")
             for e in es
@@ -2059,6 +2065,7 @@ def test_replicated_nvfp4_parts_use_shared_catalog_and_preserve_fan_in_index_key
         torch.nn.Module.__init__(dec)
         dec.tp_size, dec.heads_kv_global = eff_tp, heads_kv_global
         dec.batch_invariant, dec.nvfp4_low_m, dec.enable_pdl = False, True, False
+        dec.merge_fp8_inputs = eff_tp <= 1
         dec.logical_shapes, dec.projections, dec.w = shapes, projs, {}
 
         def _param(*dims: int, dtype: torch.dtype = torch.bfloat16) -> torch.nn.Parameter:
@@ -2067,48 +2074,90 @@ def test_replicated_nvfp4_parts_use_shared_catalog_and_preserve_fan_in_index_key
         for parts in projs.values():
             for part in parts:
                 part.declare(dec.w, _param)
-        return {n: dec._matrix_view(n) for n in projs}
+        return dec, {n: dec._matrix_view(n) for n in projs}
 
-    def _unwrap(bound: Any) -> list[Nvfp4Projection]:
+    def _unwrap(bound: Any) -> list[Any]:
         kw = bound.keywords
         return [p.keywords["weight"] for p in kw["parts"]] if "parts" in kw else [kw["weight"]]
 
     # Ordinary TP4 with replicated KV vs sharded KV vs ragged attention-DP (DEP4).
-    tp4 = _build_views(tp_size=4, tp_rank=0, heads_kv_global=1, attn_dp=False)
+    _, tp4 = _build_decoder(tp_size=4, tp_rank=0, heads_kv_global=1, attn_dp=False)
     q_p, k_p, v_p = _unwrap(tp4["l0_qkv"])
-    assert (q_p.low_m, q_p.high_m_preq, q_p.deterministic) == (True, True, False)
+    assert (q_p.low_m, q_p.high_m_preq, q_p.deterministic, q_p.fixed_cutlass) == (
+        True,
+        True,
+        False,
+        False,
+    )
     for part in (k_p, v_p):
-        assert (part.low_m, part.high_m_preq, part.deterministic) == (False, False, True)
+        assert (part.low_m, part.high_m_preq, part.deterministic, part.fixed_cutlass) == (
+            False,
+            False,
+            True,
+            True,
+        )
     for name in ("l0_idx", "mtp_idx", "l0_fc1_latent", "l0_fc2_latent", "mtp_eh"):
         assert all(
-            (not p.low_m and not p.high_m_preq and p.deterministic) for p in _unwrap(tp4[name])
+            (not p.low_m and not p.high_m_preq and p.deterministic and p.fixed_cutlass)
+            for p in _unwrap(tp4[name])
         )
     for name, hi in (("l0_o", True), ("l0_shared_up", False), ("l0_shared_down", False)):
         (p,) = _unwrap(tp4[name])
-        assert (p.low_m, p.high_m_preq, p.deterministic) == (True, hi, False)
+        assert (p.low_m, p.high_m_preq, p.deterministic, p.fixed_cutlass) == (
+            True,
+            hi,
+            False,
+            False,
+        )
 
-    tp4_sharded = _build_views(tp_size=4, tp_rank=0, heads_kv_global=4, attn_dp=False)
+    _, tp4_sharded = _build_decoder(tp_size=4, tp_rank=0, heads_kv_global=4, attn_dp=False)
     assert all(
-        (p.low_m and p.high_m_preq and not p.deterministic) for p in _unwrap(tp4_sharded["l0_qkv"])
+        (p.low_m and p.high_m_preq and not p.deterministic and not p.fixed_cutlass)
+        for p in _unwrap(tp4_sharded["l0_qkv"])
     )
-    assert all((not p.low_m and p.deterministic) for p in _unwrap(tp4_sharded["l0_idx"]))
+    assert all(
+        (not p.low_m and p.deterministic and p.fixed_cutlass)
+        for p in _unwrap(tp4_sharded["l0_idx"])
+    )
 
-    dep4 = _build_views(tp_size=4, tp_rank=0, heads_kv_global=1, attn_dp=True)
+    _, dep4 = _build_decoder(tp_size=4, tp_rank=0, heads_kv_global=1, attn_dp=True)
     for name in ("l0_qkv", "l0_idx", "l0_fc1_latent", "l0_fc2_latent", "l0_shared_down", "mtp_eh"):
-        assert all((p.low_m and not p.deterministic) for p in _unwrap(dep4[name]))
+        assert all(
+            (p.low_m and not p.deterministic and not p.fixed_cutlass) for p in _unwrap(dep4[name])
+        )
 
-    # Cross-replica and TP4->TP2 fan-in BF16 INDEX_KEY byte parity under divergent local tactics.
-    counts, active_rank = {"low_m": 0, "cat": 0}, 0
+    tp4_plan = quant_plan((tp4["l0_qkv"], tp4["l0_idx"]))
+    assert tp4_plan is not None and tp4_plan.kind == "nvfp4" and tp4_plan.wants(1)
+    tp4_sharded_plan = quant_plan((tp4_sharded["l0_qkv"], tp4_sharded["l0_idx"]))
+    assert tp4_sharded_plan is not None and tp4_sharded_plan.wants(1)
+    dep4_plan = quant_plan((dep4["l0_qkv"], dep4["l0_idx"]))
+    assert dep4_plan is not None and not dep4_plan.wants(16) and dep4_plan.wants(17)
+
+    owners = [
+        [
+            cr
+            for cr in range(4)
+            if PeerRegistrar._owns_tp_fan_in(
+                SimpleNamespace(_ri=SimpleNamespace(tp_size_per_dp_group=4, tp_rank=cr, dp_rank=0)),
+                SimpleNamespace(tp_size_per_dp_group=2, tp_rank=gr, dp_rank=0),
+            )
+        ]
+        for gr in range(2)
+    ]
+    assert owners == [[0], [2]]
+
+    # NVFP4: cross-replica and TP4->TP2 fan-in byte parity bypasses low-M, FI, and tunable catalog.
+    counts, active_rank = {"low_m": 0, "fixed": 0, "fp8_det": 0}, 0
 
     def _divergent_low_m(*_a: Any, **_kw: Any) -> torch.Tensor:
         counts["low_m"] += 1
         word = 0x3880 if active_rank < 2 else 0x0000
         return torch.full((32, 128), word, dtype=torch.uint16).view(torch.bfloat16)
 
-    def _shared_catalog(
+    def _fixed_cutlass(
         packed: torch.Tensor, weight: torch.Tensor, *_a: Any, **_kw: Any
     ) -> torch.Tensor:
-        counts["cat"] += 1
+        counts["fixed"] += 1
         return torch.full((packed.shape[0], weight.shape[0]), 0x3880, dtype=torch.uint16).view(
             torch.bfloat16
         )
@@ -2116,7 +2165,10 @@ def test_replicated_nvfp4_parts_use_shared_catalog_and_preserve_fan_in_index_key
     monkeypatch.setattr(nvfp4_ops, "nvfp4_low_m_gemm", _divergent_low_m)
     monkeypatch.setattr(nvfp4_ops, "nvfp4_preq_low_m_gemm", _divergent_low_m)
     monkeypatch.setattr(nvfp4_ops, "nvfp4_fi_gemm", lambda *_a, **_kw: pytest.fail("hit FI GEMM"))
-    monkeypatch.setattr(nvfp4_ops, "nvfp4_gemm", _shared_catalog)
+    monkeypatch.setattr(
+        nvfp4_ops, "nvfp4_gemm", lambda *_a, **_kw: pytest.fail("hit tunable catalog")
+    )
+    monkeypatch.setattr(nvfp4_ops, "nvfp4_fixed_cutlass_gemm", _fixed_cutlass)
     monkeypatch.setattr(
         nvfp4_ops,
         "fp4_quantize",
@@ -2133,25 +2185,47 @@ def test_replicated_nvfp4_parts_use_shared_catalog_and_preserve_fan_in_index_key
         pages = {}
         for rank in range(4):
             active_rank = rank
-            views = _build_views(tp_size=4, tp_rank=rank, heads_kv_global=1, attn_dp=False)
+            _, views = _build_decoder(tp_size=4, tp_rank=rank, heads_kv_global=1, attn_dp=False)
             out = _unwrap(views["l0_idx"])[1].apply(x_idx, quantized=quant)
             pages[rank] = out.contiguous().view(torch.uint16)
         assert all(torch.equal(pages[0], pages[r]) for r in range(1, 4))
-
-        owners = [
-            [
-                cr
-                for cr in range(4)
-                if PeerRegistrar._owns_tp_fan_in(
-                    SimpleNamespace(
-                        _ri=SimpleNamespace(tp_size_per_dp_group=4, tp_rank=cr, dp_rank=0)
-                    ),
-                    SimpleNamespace(tp_size_per_dp_group=2, tp_rank=gr, dp_rank=0),
-                )
-            ]
-            for gr in range(2)
-        ]
-        assert owners == [[0], [2]]
         assert torch.equal(pages[owners[0][0]], pages[owners[1][0]])
 
-    assert counts == {"low_m": 0, "cat": 8}
+    # Equal-scale FP8 QKV+index: ordinary TP4 skips independent merged GEMM, DEP4 still merges.
+    def _det_fp8(x: torch.Tensor, weight: torch.Tensor, *_a: Any, **_kw: Any) -> torch.Tensor:
+        counts["fp8_det"] += 1
+        return torch.full((x.shape[0], weight.shape[0]), 0x3980, dtype=torch.uint16).view(
+            torch.bfloat16
+        )
+
+    monkeypatch.setattr(nvfp4_ops, "fp8_projection", _det_fp8)
+    monkeypatch.setattr(nvfp4_ops, "fp8_preq_projection", _det_fp8)
+    monkeypatch.setattr(
+        nvfp4_ops, "fp8_merged_gemm", lambda *_a, **_kw: pytest.fail("hit merged FP8 GEMM on TP")
+    )
+
+    x_fp8 = torch.zeros((32, 512), dtype=torch.float8_e4m3fn)
+    for quant in (None, x_fp8):
+        fp8_pages = {}
+        for rank in range(4):
+            dec, views = _build_decoder(
+                tp_size=4, tp_rank=rank, heads_kv_global=1, attn_dp=False, algo="FP8"
+            )
+            dec.merge_fp8_inputs = True
+            attn_views = {"qkv": views["l0_qkv"], "idx": views["l0_idx"]}
+            dec._merge_input_projections(attn_views)
+            assert not isinstance(attn_views["idx"].keywords.get("weight"), nvfp4_ops.MergedOutput)
+            out = _unwrap(attn_views["idx"])[1].apply(x_idx, quantized=quant)
+            fp8_pages[rank] = out.contiguous().view(torch.uint16)
+        assert all(torch.equal(fp8_pages[0], fp8_pages[r]) for r in range(1, 4))
+        assert torch.equal(fp8_pages[owners[0][0]], fp8_pages[owners[1][0]])
+
+    dep_dec, dep_views = _build_decoder(
+        tp_size=4, tp_rank=0, heads_kv_global=1, attn_dp=True, algo="FP8"
+    )
+    dep_attn = {"qkv": dep_views["l0_qkv"], "idx": dep_views["l0_idx"]}
+    dep_dec._merge_input_projections(dep_attn)
+    assert isinstance(dep_attn["qkv"].keywords["weight"], nvfp4_ops.MergedOutput)
+    assert isinstance(dep_attn["idx"].keywords["weight"], nvfp4_ops.MergedOutput)
+
+    assert counts == {"low_m": 0, "fixed": 8, "fp8_det": 8}

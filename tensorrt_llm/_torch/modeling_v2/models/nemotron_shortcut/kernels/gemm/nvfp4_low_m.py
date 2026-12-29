@@ -1811,7 +1811,8 @@ def tuned_nvfp4_low_m(
         weight, weight_scale, alpha, x.device, k, inverse_input_scale=inverse_input_scale
     )
     validate_act_table(act_table, x.device)
-    if is_sm107(x.device) and (not use_fi_gemm or enable_pdl is not None):
+    override = not use_fi_gemm or enable_pdl is not None
+    if override and is_sm107(x.device):
         return None
     op_name = _TUNED_OP
     if act:
@@ -1838,7 +1839,8 @@ def tuned_nvfp4_low_m(
             pass
         return None
     if (
-        sm107_cute_dsl_fp4_enabled(x.device)
+        not override
+        and sm107_cute_dsl_fp4_enabled(x.device)
         and not act
         and (rows > 24 or n_pad > 8192 or k > 8192 or (rows > 16 and k > 2048))
     ):
@@ -2050,14 +2052,15 @@ def tuned_nvfp4_preq_low_m(
     validate_act_table(act_table, x_q.device)
     if x_sf.numel() < padded_rows(rows) * padded_scale_cols(k):
         return None
-    if is_sm107(x_q.device) and (not use_fi_gemm or enable_pdl is not None):
+    override = not use_fi_gemm or enable_pdl is not None
+    if override and is_sm107(x_q.device):
         return None
     op_name = _TUNED_PREQ_OP
     if act:
         op_name = f"{op_name}:act:{logical_out if logical_out is not None else n_pad}"
     if not use_fi_gemm:
         op_name = f"{op_name}:cublas"
-    sm107_fi = sm107_cute_dsl_fp4_enabled(x_q.device)
+    sm107_fi = not override and sm107_cute_dsl_fp4_enabled(x_q.device)
     max_rows = 16 if sm107_fi else MAX_PREQ_ROWS
     tuner = AutoTuner.get()
     tk = tile_k_for(k)

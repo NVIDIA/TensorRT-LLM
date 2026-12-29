@@ -20,7 +20,7 @@ from ..moe import clamped_relu2_q, grouped_quantized_experts, soft_clamped_relu2
 from ..ops.gemm.fp8 import fp8_projection
 from ..ops.gemm.fp8_merged_gemm import fp8_merged_gemm
 from ..ops.gemm.fp8_preq import fp8_preq_projection
-from ..ops.gemm.nvfp4 import nvfp4_masked_gemm
+from ..ops.gemm.nvfp4 import nvfp4_fixed_cutlass_gemm, nvfp4_masked_gemm
 from ..ops.gemm.nvfp4_fi_gemm import nvfp4_fi_gemm
 from ..ops.gemm.nvfp4_low_m_gemm import build_activation_table as _build_nvfp4_activation_table
 from ..ops.gemm.nvfp4_low_m_gemm import nvfp4_low_m_gemm
@@ -109,7 +109,7 @@ def quant_plan(consumers: Sequence[Any]) -> QuantPlan | None:
     elif all(isinstance(part, Nvfp4Projection) and part.weight.dim() == 2 for part in parts):
         kind = "nvfp4"
         scales = [part.inverse_input_scale for part in parts]
-        in_gemm = any(part.low_m for part in parts)
+        in_gemm = all(part.low_m for part in parts)
         min_rows = NVFP4_IN_GEMM_ROWS + 1 if in_gemm else 1
     else:
         return None
@@ -138,9 +138,12 @@ def _nvfp4_gemm_dispatch(
     out_dtype: torch.dtype,
     *,
     deterministic: bool = False,
+    fixed_cutlass: bool = False,
     enable_pdl: bool | None = None,
     fi_gemm_eligible: bool | None = None,
 ) -> torch.Tensor:
+    if fixed_cutlass:
+        return nvfp4_fixed_cutlass_gemm(packed, weight, scales, block_scales, alpha, out_dtype)
     if not deterministic:
         return nvfp4_fi_gemm(
             packed,
@@ -309,6 +312,7 @@ class Nvfp4Projection:
     low_m: bool = False
     high_m_preq: bool = False
     deterministic: bool = False
+    fixed_cutlass: bool = False
     enable_pdl: bool | None = None
     fi_gemm_eligible: bool | None = None
 
@@ -346,6 +350,7 @@ class Nvfp4Projection:
                 self.alpha,
                 x.dtype,
                 deterministic=self.deterministic,
+                fixed_cutlass=self.fixed_cutlass,
                 enable_pdl=self.enable_pdl,
                 fi_gemm_eligible=self.fi_gemm_eligible,
             )
