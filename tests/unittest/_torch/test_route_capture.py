@@ -411,6 +411,10 @@ def _run_prefill(rc, req, route_base):
         ({"image": 1, "image_start": 4}, {"image": 2, "image_start": 4}, 4),
         # A text-only prompt keys alike with the text before an image.
         ({}, {"image": 2, "image_start": 4}, 4),
+        # Without all of hashes, positions and lengths, the image does not key any position.
+        ({}, {"image": 2, "image_start": 4, "multimodal_hashes": None}, 8),
+        ({}, {"image": 2, "image_start": 4, "multimodal_positions": None}, 8),
+        ({}, {"image": 2, "image_start": 4, "multimodal_lengths": None}, 8),
         # A LoRA task keys the whole prompt.
         ({"lora_task_id": 1}, {"lora_task_id": 2}, 0),
         # So does a cache salt.
