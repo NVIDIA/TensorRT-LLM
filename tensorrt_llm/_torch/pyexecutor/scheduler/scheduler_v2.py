@@ -1521,13 +1521,16 @@ class KVCacheV2Scheduler(RequestScheduler):
                 )
             )
 
-        seats = None
+        regular_attempts = None
         prefetch_closed = False
         if self._prefetch_batch_size:
-            # Running decodes keep their seats. A stable sort preserves arrival order.
-            received = LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE.value
-            requests_list.sort(key=lambda req: req.state_value == received)
-            seats = self._free_prefetch_seats(active_requests)
+            # Keep running decodes first. Landed requests must grow before new receives allocate KV.
+            priority = {
+                LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE.value: 1,
+                self._disagg_gen_init_state_value: 2,
+            }
+            requests_list.sort(key=lambda req: priority.get(req.state_value, 0))
+            regular_attempts = self._free_prefetch_seats(active_requests)
 
         # Resume deadlines take precedence over the first-token preference.
         if self._gen_resumed_ids:
@@ -1700,23 +1703,23 @@ class KVCacheV2Scheduler(RequestScheduler):
                     req_it += 1
                     continue
 
-                if seats is not None and seats <= 0:
+                if regular_attempts == 0:
                     if prefetch_closed:
                         req_it += 1
                         continue
                     action = self._try_prefetch(req, budget, active_requests)
-                    # Stop at the first blocked prefetch so later requests cannot repeat
-                    # the same capacity check or consume the next free seat.
-                    prefetch_closed = action is ScheduleAction.SKIP
                 else:
+                    # A failed regular attempt must not give a surplus request an unchecked seat.
+                    if regular_attempts is not None:
+                        regular_attempts -= 1
                     action, _ = self._try_schedule_disagg_gen_init(req, budget)
                 if action is ScheduleAction.STOP:
                     break
                 if action is ScheduleAction.SKIP:
+                    # Finish the regular attempts but defer all extra receives until the next pass.
+                    prefetch_closed = True
                     req_it += 1
                     continue
-                if seats is not None:
-                    seats -= 1
                 disagg_candidates.append(req)
                 if disagg_gate is not None:
                     disagg_gate.observe_candidate(req)
