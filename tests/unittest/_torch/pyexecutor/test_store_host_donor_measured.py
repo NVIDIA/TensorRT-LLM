@@ -596,6 +596,7 @@ def test_a_reused_pid_and_a_forked_child_do_not_keep_an_entry(tmp_path):
     ready_read, ready_write = os.pipe()
     child = os.fork()
     if child == 0:  # holds no copy of the owner's lock once forked
+        os.close(write_end)
         os.write(ready_write, b"1")
         os.read(read_end, 1)
         os._exit(0)

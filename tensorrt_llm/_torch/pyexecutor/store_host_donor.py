@@ -3477,12 +3477,15 @@ class StoreHostDonor:
                 segments.append({"numa_node": node, "bytes": 0, "obtainable": obtainable})
                 continue
             reg = _Registration(f"late_auto{self._auto_passes}", DonorShare(node, 0, size), size)
+            segment: Dict[str, Any] = {"numa_node": node}
             self._measured_lending = True
             try:
                 if base is not None:
                     self._mount_on_locked(base, reg)
                 else:
                     self._open_client_locked(reg)
+            except _NoRoom as error:  # refused at the final check: recorded, retried
+                segment["failures"] = [{"numa_node": node, "error": str(error)}]
             finally:
                 self._measured_lending = False
                 registered = reg in self._registrations
@@ -3490,7 +3493,7 @@ class StoreHostDonor:
                     self._auto_lent += reg.bytes
                     lent += reg.bytes
                     self._auto_put()
-            segments.append({"numa_node": node, "bytes": reg.bytes if registered else 0})
+            segments.append({**segment, "bytes": reg.bytes if registered else 0})
         return lent, segments
 
     def _auto_lend_egm_locked(self, node: int, size: int, segments: List[Dict[str, Any]]) -> int:
