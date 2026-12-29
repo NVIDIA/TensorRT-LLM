@@ -2,23 +2,20 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import threading
-import time
-from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 
 import msgpack
 import pytest
 
-from tensorrt_llm._torch.disaggregation.native.messenger import ZMQMessenger
+from tensorrt_llm._torch.disaggregation.native.messenger import CurveAuth, ZMQMessenger
 from tensorrt_llm._torch.disaggregation.native.peer import PeerRegistrar
 from tensorrt_llm._torch.disaggregation.native.rank_info import (
     NATIVE_TRANSFER_PROTOCOL_VERSION,
     RankInfo,
 )
 from tensorrt_llm._torch.disaggregation.native.transfer import (
-    _RANK_INFO_CHALLENGE_TTL_S,
     MessageType,
     PeerIncompatibleError,
     RankInfoAuthenticationError,
@@ -28,8 +25,7 @@ from tensorrt_llm._torch.disaggregation.native.transfer import (
     TransferWorker,
     TransferWorkerConfig,
     WaitResult,
-    _rank_info_auth_tag,
-    _validate_rank_info_auth_key,
+    _make_native_curve_auth,
 )
 from tensorrt_llm._torch.disaggregation.orchestration.cancellation import ReceiveCancellation
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
@@ -50,104 +46,30 @@ def _make_receiver() -> Receiver:
     # receiver shut down so its destructor can safely run during any later test.
     receiver._sessions_lock = threading.Lock()
     receiver._shutdown = True
+    receiver._curve_auth = None
     receiver._sender_ep_instance_map = {}
     receiver._registrations = {}
+    receiver._incompatible_peers = {}
     return receiver
 
 
-def _make_server(key=_AUTH_KEY) -> RankInfoServer:
-    server = RankInfoServer.__new__(RankInfoServer)
-    server._shutdown = True
-    server._rank_info = Mock(to_bytes=Mock(return_value=b"rank-info"))
-    server._rank_info_auth_key = key
-    server._rank_info_auth_challenges = OrderedDict()
-    server._messenger = Mock(endpoint=_ENDPOINT)
-    return server
-
-
-@pytest.mark.parametrize("key", [None, b"rank-info-test-secret"])
-def test_transfer_worker_config_repr_omits_auth_key(key):
+def test_transfer_worker_config_repr_omits_auth_key() -> None:
     config = TransferWorkerConfig(
-        kv_cache_manager=Mock(),
-        device_id=0,
-        instance_name="test-instance",
-        rank_info_auth_key=key,
+        kv_cache_manager=Mock(), device_id=0, instance_name="test", native_auth_key=_AUTH_KEY
     )
-
-    assert config.rank_info_auth_key == key
-    config_repr = repr(config)
-    assert "rank_info_auth_key" not in config_repr
-    if key is not None:
-        assert key.decode("ascii") not in config_repr
-    assert "test-instance" in config_repr
-
-
-def test_rank_info_server_challenges_unauthenticated_request():
-    server = _make_server()
-
-    with patch(f"{_TRANSFER_MODULE}.secrets.token_bytes", return_value=b"n" * 32):
-        server._handle_rank_info_request(b"client", [MessageType.REQUEST_INSTANCE_INFO])
-
-    server._rank_info.to_bytes.assert_not_called()
-    server._messenger.send.assert_called_once_with(
-        [b"client", MessageType.AUTHENTICATION_CHALLENGE, b"n" * 32]
-    )
-
-
-def test_rank_info_server_accepts_once_with_valid_tag():
-    server = _make_server()
-    nonce = b"n" * 32
-    server._rank_info_auth_challenges[b"client"] = (
-        nonce,
-        time.monotonic() + _RANK_INFO_CHALLENGE_TTL_S,
-    )
-    request = [
-        MessageType.REQUEST_INSTANCE_INFO,
-        nonce,
-        _rank_info_auth_tag(_AUTH_KEY, _ENDPOINT, nonce),
-    ]
-
-    server._handle_rank_info_request(b"client", request)
-    server._messenger.send.assert_called_once_with([b"client", b"rank-info"])
-
-    assert isinstance(server._messenger, Mock)
-    server._messenger.reset_mock()
-    server._handle_rank_info_request(b"client", request)
-    server._messenger.send.assert_called_once_with([b"client", MessageType.AUTHENTICATION_ERROR])
-
-
-def test_rank_info_server_rejects_wrong_key_and_consumes_challenge():
-    server = _make_server()
-    nonce = b"n" * 32
-    server._rank_info_auth_challenges[b"client"] = (
-        nonce,
-        time.monotonic() + _RANK_INFO_CHALLENGE_TTL_S,
-    )
-    request = [
-        MessageType.REQUEST_INSTANCE_INFO,
-        nonce,
-        _rank_info_auth_tag(b"wrong-key" * 4, _ENDPOINT, nonce),
-    ]
-
-    server._handle_rank_info_request(b"client", request)
-
-    server._messenger.send.assert_called_once_with([b"client", MessageType.AUTHENTICATION_ERROR])
-    assert b"client" not in server._rank_info_auth_challenges
-    server._rank_info.to_bytes.assert_not_called()
+    assert _AUTH_KEY.decode() not in repr(config)
 
 
 def test_receiver_rejects_dkv_sender_before_connecting_to_incompatible_ranks() -> None:
     receiver = _make_receiver()
     receiver._rank_info_timeout_s = 60.0
-    receiver._rank_info_auth_key = None
-    receiver._incompatible_peers = {}
     receiver._extract_info_endpoint = Mock(return_value=_ENDPOINT)
     receiver._get_or_connect_dealer = Mock()
     local = RankInfo("gen", 0, 2, 0, 1, 0, [1], [], "", b"")
     receiver._registrar = PeerRegistrar(local, SimpleNamespace(page_table=None))
     sender = RankInfo("ctx", 0, 2, 0, 1, 0, [1], [], "", b"", dkv_size=2)
     messenger = Mock()
-    messenger.receive.return_value = [sender.to_bytes()]
+    messenger.receive.return_value = [MessageType.RANK_INFO_RESPONSE, sender.to_bytes()]
     with patch(f"{_TRANSFER_MODULE}.ZMQMessenger", return_value=messenger):
         with pytest.raises(PeerIncompatibleError, match="DKV group"):
             receiver._get_sender_info(Mock())
@@ -158,13 +80,14 @@ def test_receiver_rejects_dkv_sender_before_connecting_to_incompatible_ranks() -
 def test_receiver_rejects_pre_recovery_protocol_before_registration() -> None:
     receiver = _make_receiver()
     receiver._rank_info_timeout_s = 60.0
-    receiver._rank_info_auth_key = None
-    receiver._incompatible_peers = {}
     receiver._extract_info_endpoint = Mock(return_value=_ENDPOINT)
     receiver._registrar = Mock()
     receiver._get_or_connect_dealer = Mock()
     messenger = Mock()
-    messenger.receive.return_value = [msgpack.packb({"protocol_version": 3})]
+    messenger.receive.return_value = [
+        MessageType.RANK_INFO_RESPONSE,
+        msgpack.packb({"protocol_version": 3}),
+    ]
 
     with patch(f"{_TRANSFER_MODULE}.ZMQMessenger", return_value=messenger):
         with pytest.raises(
@@ -178,48 +101,50 @@ def test_receiver_rejects_pre_recovery_protocol_before_registration() -> None:
     receiver._get_or_connect_dealer.assert_not_called()
 
 
-@pytest.mark.parametrize("key", [None, _AUTH_KEY])
-def test_receiver_rank_info_exchange(key):
+@pytest.mark.parametrize(
+    "receiver_key,server_key",
+    [(b"x" * 32, _AUTH_KEY), (None, _AUTH_KEY), (_AUTH_KEY, None)],
+    ids=["wrong_key", "receiver_plain", "server_plain"],
+)
+def test_rank_info_rejects_mismatched_credentials_and_allows_retry(
+    receiver_key: bytes | None, server_key: bytes | None
+) -> None:
+    info = RankInfo("ctx", 0, 1, 0, 1, 0, [1], [], "", b"rank-info")
     receiver = _make_receiver()
-    receiver._rank_info_timeout_s = 60.0
-    receiver._rank_info_auth_key = key
-    receiver._incompatible_peers = {}
-    receiver._extract_info_endpoint = Mock(return_value=_ENDPOINT)
+    receiver._rank_info_timeout_s = 2.0
     receiver._registrar = Mock()
-    sender_info = Mock(sender_endpoints=[], protocol_version=NATIVE_TRANSFER_PROTOCOL_VERSION)
-    messenger = Mock()
-    messenger.receive.side_effect = (
-        [[MessageType.AUTHENTICATION_CHALLENGE, b"n" * 32], [b"rank-info"]]
-        if key is not None
-        else [[b"rank-info"]]
+    receiver._curve_auth = _make_native_curve_auth(receiver_key)
+    server = RankInfoServer(
+        info, addr="127.0.0.1", port=0, curve_auth=_make_native_curve_auth(server_key)
     )
-
-    with (
-        patch(f"{_TRANSFER_MODULE}.ZMQMessenger", return_value=messenger),
-        patch(f"{_TRANSFER_MODULE}.RankInfo.from_bytes", return_value=sender_info),
-    ):
-        assert receiver._get_sender_info(Mock()) is sender_info
-
-    authenticated_request = [
-        MessageType.REQUEST_INSTANCE_INFO,
-        b"n" * 32,
-        _rank_info_auth_tag(_AUTH_KEY, _ENDPOINT, b"n" * 32),
-    ]
-    expected_calls = [call([MessageType.REQUEST_INSTANCE_INFO])]
-    if key is not None:
-        expected_calls.append(call(authenticated_request))
-    assert messenger.send.call_args_list == expected_calls
-    messenger.stop.assert_called_once_with()
+    try:
+        params = DisaggregatedParams(ctx_info_endpoint=server.endpoint)
+        with pytest.raises(RankInfoAuthenticationError, match="internal_request_auth_key"):
+            receiver._get_sender_info(params)
+        assert not receiver._incompatible_peers
+        receiver._curve_auth = _make_native_curve_auth(server_key)
+        assert receiver._get_sender_info(params) == info
+    finally:
+        server.shutdown()
 
 
-@pytest.mark.parametrize("key", [b"", "not-bytes"])
+@pytest.mark.parametrize("key", [b"", b"k" * 15, "not-bytes"])
 def test_transfer_worker_rejects_invalid_configured_key_before_native_setup(key):
     with pytest.raises(ValueError, match="internal_request_auth_key"):
         TransferWorker(
             TransferWorkerConfig(
-                kv_cache_manager=Mock(), device_id=0, instance_name="test", rank_info_auth_key=key
+                kv_cache_manager=Mock(), device_id=0, instance_name="test", native_auth_key=key
             )
         )
+
+
+def test_minimum_key_derives_separate_control_credentials() -> None:
+    key = b"k" * 16
+    auth = _make_native_curve_auth(key)
+    assert auth is not None
+    direct = CurveAuth(key)
+    assert auth.client_public_key != direct.client_public_key
+    assert auth.server_public_key != direct.server_public_key
 
 
 @pytest.mark.parametrize("ownership", [False, True])
@@ -240,88 +165,18 @@ def test_authentication_failure_fails_only_affected_task(ownership):
         session.cancel_unpublished_task.assert_not_called()
 
 
-def test_full_cache_preserves_live_challenges():
-    server = _make_server()
-    with patch(f"{_TRANSFER_MODULE}._RANK_INFO_CHALLENGE_CACHE_SIZE", 1):
-        server._handle_rank_info_request(b"client", [MessageType.REQUEST_INSTANCE_INFO])
-        pending = server._rank_info_auth_challenges[b"client"]
-        assert isinstance(server._messenger, Mock)
-        server._messenger.reset_mock()
-        server._handle_rank_info_request(b"other", [MessageType.REQUEST_INSTANCE_INFO])
-        server._messenger.send.assert_called_once_with([b"other", MessageType.AUTHENTICATION_ERROR])
-        # A retry by the original client reuses the nonce without refreshing its expiry.
-        server._handle_rank_info_request(b"client", [MessageType.REQUEST_INSTANCE_INFO])
-        assert list(server._rank_info_auth_challenges.items()) == [(b"client", pending)]
-        nonce = pending[0]
-        server._handle_rank_info_request(
-            b"client",
-            [
-                MessageType.REQUEST_INSTANCE_INFO,
-                nonce,
-                _rank_info_auth_tag(_AUTH_KEY, _ENDPOINT, nonce),
-            ],
-        )
-    server._messenger.send.assert_called_with([b"client", b"rank-info"])
-
-
-@pytest.mark.parametrize("request_new_first", [False, True])
-def test_expired_challenge_cannot_authenticate_and_frees_capacity(request_new_first):
-    server = _make_server()
-    with (
-        patch(f"{_TRANSFER_MODULE}._RANK_INFO_CHALLENGE_CACHE_SIZE", 1),
-        patch(f"{_TRANSFER_MODULE}.time.monotonic", return_value=0) as clock,
-    ):
-        server._handle_rank_info_request(b"old", [MessageType.REQUEST_INSTANCE_INFO])
-        nonce = server._rank_info_auth_challenges[b"old"][0]
-        clock.return_value = _RANK_INFO_CHALLENGE_TTL_S
-        if request_new_first:
-            server._handle_rank_info_request(b"new", [MessageType.REQUEST_INSTANCE_INFO])
-            assert list(server._rank_info_auth_challenges) == [b"new"]
-        server._handle_rank_info_request(
-            b"old",
-            [
-                MessageType.REQUEST_INSTANCE_INFO,
-                nonce,
-                _rank_info_auth_tag(_AUTH_KEY, _ENDPOINT, nonce),
-            ],
-        )
-    server._rank_info.to_bytes.assert_not_called()
-    server._messenger.send.assert_called_with([b"old", MessageType.AUTHENTICATION_ERROR])
-    if not request_new_first:
-        server._handle_rank_info_request(b"new", [MessageType.REQUEST_INSTANCE_INFO])
-        assert list(server._rank_info_auth_challenges) == [b"new"]
-
-
-@pytest.mark.parametrize("extra_frames", [[b"nonce"], [b"nonce", b"tag", b"extra"]])
-def test_malformed_followup_consumes_challenge(extra_frames):
-    server = _make_server()
-    server._handle_rank_info_request(b"client", [MessageType.REQUEST_INSTANCE_INFO])
-    nonce = server._rank_info_auth_challenges[b"client"][0]
-    server._handle_rank_info_request(b"client", [MessageType.REQUEST_INSTANCE_INFO, *extra_frames])
-    assert b"client" not in server._rank_info_auth_challenges
-    server._handle_rank_info_request(
-        b"client",
-        [
-            MessageType.REQUEST_INSTANCE_INFO,
-            nonce,
-            _rank_info_auth_tag(_AUTH_KEY, _ENDPOINT, nonce),
-        ],
-    )
-    server._rank_info.to_bytes.assert_not_called()
-    server._messenger.send.assert_called_with([b"client", MessageType.AUTHENTICATION_ERROR])
-
-
-def test_receiver_reports_full_cache_as_busy_not_version_mismatch():
+def test_receiver_reports_target_mismatch_without_poisoning_peer_cache():
     receiver = _make_receiver()
     receiver._rank_info_timeout_s = 60.0
-    receiver._incompatible_peers = {}
     receiver._extract_info_endpoint = Mock(return_value=_ENDPOINT)
     messenger = Mock()
-    messenger.receive.return_value = [MessageType.AUTHENTICATION_ERROR]
+    messenger.receive.return_value = [
+        MessageType.RANK_INFO_ERROR,
+        b"RankInfo target endpoint mismatch",
+    ]
     with patch(f"{_TRANSFER_MODULE}.ZMQMessenger", return_value=messenger):
-        with pytest.raises(RankInfoAuthenticationError, match="server is busy; retry"):
+        with pytest.raises(RankInfoAuthenticationError, match="target endpoint mismatch"):
             receiver._get_sender_info(Mock())
-    messenger.send.assert_called_once_with([MessageType.REQUEST_INSTANCE_INFO])
     messenger.stop.assert_called_once()
     assert not receiver._incompatible_peers
 
@@ -332,7 +187,9 @@ def test_server_warns_only_when_authentication_is_disabled(key):
         patch(f"{_TRANSFER_MODULE}.ZMQMessenger"),
         patch(f"{_TRANSFER_MODULE}.logger.warning") as warning,
     ):
-        server = RankInfoServer(Mock(), addr="127.0.0.1", port=1234, rank_info_auth_key=key)
+        server = RankInfoServer(
+            Mock(), addr="127.0.0.1", port=1234, curve_auth=_make_native_curve_auth(key)
+        )
         # Transfer session finalizers can log unrelated warnings on the same logger.
         auth_warnings = [
             item.args[0]
@@ -340,29 +197,19 @@ def test_server_warns_only_when_authentication_is_disabled(key):
             if "without authentication" in item.args[0]
         ]
         assert len(auth_warnings) == (1 if key is None else 0)
-        assert _validate_rank_info_auth_key(key) == key
         server.shutdown()
 
 
-def test_server_without_key_returns_rank_info_without_challenge():
-    server = _make_server(key=None)
-    server._handle_rank_info_request(b"client", [MessageType.REQUEST_INSTANCE_INFO])
-    server._messenger.send.assert_called_once_with([b"client", b"rank-info"])
-    assert not server._rank_info_auth_challenges
-
-
 @pytest.mark.parametrize(
-    "key,reply",
+    "reply",
     [
-        (None, [MessageType.AUTHENTICATION_CHALLENGE, b"n" * 32]),
-        (_AUTH_KEY, [b"unauthenticated-rank-info"]),
+        [b"AUTHENTICATION_CHALLENGE", b"legacy-nonce"],
+        [b"legacy-rank-info"],
     ],
 )
-def test_receiver_rejects_mismatched_authentication_modes(key, reply):
+def test_receiver_rejects_unsupported_rank_info_protocol(reply):
     receiver = _make_receiver()
     receiver._rank_info_timeout_s = 60.0
-    receiver._rank_info_auth_key = key
-    receiver._incompatible_peers = {}
     receiver._extract_info_endpoint = Mock(return_value=_ENDPOINT)
     messenger = Mock()
     messenger.receive.return_value = reply
@@ -370,10 +217,9 @@ def test_receiver_rejects_mismatched_authentication_modes(key, reply):
         patch(f"{_TRANSFER_MODULE}.ZMQMessenger", return_value=messenger),
         patch(f"{_TRANSFER_MODULE}.RankInfo.from_bytes") as decode,
     ):
-        with pytest.raises(RankInfoAuthenticationError, match="internal_request_auth_key"):
+        with pytest.raises(RankInfoAuthenticationError, match="response protocol"):
             receiver._get_sender_info(Mock())
         decode.assert_not_called()
-    messenger.send.assert_called_once_with([MessageType.REQUEST_INSTANCE_INFO])
     messenger.stop.assert_called_once()
 
 
@@ -614,9 +460,8 @@ def test_cancel_pending_rank_info_admission_does_not_publish():
 @pytest.mark.parametrize("last_waiter", ["cancel", "shutdown", "timeout"])
 def test_shared_rank_info_handshake_survives_one_cancellation(last_waiter: str) -> None:
     receiver = _make_receiver()
-    receiver._rank_info_auth_key = _AUTH_KEY
+    receiver._curve_auth = _make_native_curve_auth(_AUTH_KEY)
     receiver._rank_info_timeout_s = 1.0
-    receiver._incompatible_peers = {}
     tc = object.__new__(KvCacheTransceiverV2)
     tc._init_receive_cancellation_state()
     tc._pending_rank_info_admissions = {}
@@ -646,7 +491,7 @@ def test_shared_rank_info_handshake_survives_one_cancellation(last_waiter: str) 
         tc.request_and_receive_async(first)
         tc.request_and_receive_async(second)
         assert tc._poll_rank_info_admissions([]) == ([], [])
-        dealer.send.assert_called_once_with([MessageType.REQUEST_INSTANCE_INFO])
+        dealer.send.assert_called_once_with([MessageType.REQUEST_INSTANCE_INFO, _ENDPOINT.encode()])
         assert tc.cancel_request(first)
         dealer.stop.assert_not_called()
         if last_waiter == "cancel":
@@ -667,8 +512,7 @@ def test_shared_rank_info_handshake_survives_one_cancellation(last_waiter: str) 
 
 def test_agent_recovery_invalidates_local_success_before_peer_vote() -> None:
     receiver = _make_receiver()
-    receiver._incompatible_peers = {}
-    receiver._rank_info_auth_key = _AUTH_KEY
+    receiver._curve_auth = _make_native_curve_auth(_AUTH_KEY)
     receiver._rank_info_timeout_s = 10.0
     receiver._sender_ep_instance_map[_ENDPOINT] = Mock()
     tc = object.__new__(KvCacheTransceiverV2)
@@ -686,7 +530,7 @@ def test_agent_recovery_invalidates_local_success_before_peer_vote() -> None:
     receiver._sender_ep_instance_map.clear()
     remote[7] = None
     dealer = Mock()
-    dealer.receive.side_effect = [TimeoutError(), [MessageType.AUTHENTICATION_ERROR]]
+    dealer.receive.side_effect = [TimeoutError(), [MessageType.RANK_INFO_ERROR, b"rejected"]]
     with patch(f"{_TRANSFER_MODULE}.ZMQMessenger", return_value=dealer):
         assert tc._poll_rank_info_admissions([]) == ([], [])
         assert tc._poll_rank_info_admissions([]) == ([], [7])
@@ -883,38 +727,28 @@ def test_protected_cancel_preserves_rejected_rank_info_outcome(entry_point):
         tc._start_async_receive.assert_not_called()
 
 
-@pytest.mark.parametrize("after_challenge", [False, True])
-def test_rank_info_timeout_uses_one_deadline_and_closes_socket(after_challenge):
+def test_rank_info_timeout_closes_socket():
     receiver = _make_receiver()
     receiver._rank_info_timeout_s = 1.0
-    receiver._rank_info_auth_key = _AUTH_KEY
-    receiver._incompatible_peers = {}
     receiver._extract_info_endpoint = Mock(return_value=_ENDPOINT)
     messenger = Mock()
-    messenger.receive.side_effect = (
-        [[MessageType.AUTHENTICATION_CHALLENGE, b"n" * 32], TimeoutError()]
-        if after_challenge
-        else [TimeoutError()]
-    )
+    messenger.receive.side_effect = TimeoutError()
     with (
         patch(f"{_TRANSFER_MODULE}.ZMQMessenger", return_value=messenger),
-        patch(f"{_TRANSFER_MODULE}.time.monotonic", side_effect=[100.0, 100.0, 100.25]),
+        patch(f"{_TRANSFER_MODULE}.time.monotonic", side_effect=[100.0, 100.0]),
         patch(f"{_TRANSFER_MODULE}.RankInfo.from_bytes") as decode,
     ):
         with pytest.raises(RankInfoAuthenticationError, match="timed out"):
             receiver._get_sender_info(Mock())
         decode.assert_not_called()
-    expected = [call(timeout_ms=1000)]
-    if after_challenge:
-        expected.append(call(timeout_ms=750))
-    assert messenger.receive.call_args_list == expected
+    messenger.receive.assert_called_once_with(timeout_ms=1000)
     messenger.stop.assert_called_once_with()
     assert not receiver._incompatible_peers
 
 
 def test_messenger_receive_timeout_allows_subsequent_reply():
-    with ZMQMessenger("ROUTER", "tcp://127.0.0.1:*") as server:
-        with ZMQMessenger("DEALER", server.endpoint) as client:
+    with ZMQMessenger("ROUTER", "tcp://127.0.0.1:*", auth=None) as server:
+        with ZMQMessenger("DEALER", server.endpoint, auth=None) as client:
             with pytest.raises(TimeoutError):
                 client.receive(timeout_ms=10)
             client.send([b"request"])
@@ -993,6 +827,29 @@ def test_sync_rank_info_admission_rejects_all_ranks_before_publication(rejected_
             assert req.state == LlmRequestState.DISAGG_TRANS_ERROR
         assert not tc._recv_sessions
         assert not tc._recv_reqs
+
+
+@pytest.mark.parametrize(
+    "frames",
+    [
+        [MessageType.REQUEST_INSTANCE_INFO],
+        [MessageType.REQUEST_INSTANCE_INFO, b"tcp://127.0.0.1:1"],
+    ],
+    ids=["legacy", "wrong_target"],
+)
+def test_rank_info_server_rejects_invalid_target_before_serialization(frames: list[bytes]) -> None:
+    info = Mock(to_bytes=Mock(return_value=b"rank-info"))
+    auth = _make_native_curve_auth(_AUTH_KEY)
+    server = RankInfoServer(info, addr="127.0.0.1", port=0, curve_auth=auth)
+    try:
+        with ZMQMessenger("DEALER", server.endpoint, auth=auth) as client:
+            client.send(frames)
+            assert client.receive(timeout_ms=2000)[0] == MessageType.RANK_INFO_ERROR
+            info.to_bytes.assert_not_called()
+            client.send([MessageType.REQUEST_INSTANCE_INFO, server.endpoint.encode()])
+            assert client.receive(timeout_ms=2000) == [MessageType.RANK_INFO_RESPONSE, b"rank-info"]
+    finally:
+        server.shutdown()
 
 
 def test_one_rank_timeout_enrolls_unpublished_peer_without_starting_its_clock(monkeypatch):

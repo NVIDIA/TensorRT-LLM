@@ -215,7 +215,7 @@ A worker scatters bounced data only into the GPU memory it registered for KV cac
 Security notes:
 
 - Set `internal_request_auth_key` when untrusted parties can connect to the workers. The rank-0 worker of each instance serves its transfer-agent metadata, receive token included, to every peer that passes the rank-info exchange, which without the key is anyone who can connect to it.
-- Nothing is encrypted, so neither the key nor the tokens protect against a party that can observe the traffic.
+- With the key set, CURVE encrypts the Python RankInfo exchange. The C++ bounce channel sends its control messages and tokens without encryption. Protect that traffic from eavesdropping.
 - A holder of a worker's receive token can claim a request id at that worker before another sender uses it, so that sender's request is dropped as a duplicate and fails. While the worker has not registered a sender's current metadata (generation workers usually never load it), the holder can also intercept or forge the replies addressed to that sender.
 
 `agent_bounce_buffer_enable` is deprecated and ignored. Remove it from existing configs.

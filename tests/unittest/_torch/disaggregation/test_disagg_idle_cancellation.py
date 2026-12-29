@@ -4393,6 +4393,7 @@ def test_group_cancellation_backpressure_does_not_block_healthy_receive(
         healthy_session.process_aux_agent_result(0, AgentResult.SUCCESS)
         dealer = object.__new__(ZMQMessenger)
         dealer._mode = "DEALER"
+        dealer._send_lock = threading.Lock()
         dealer._socket = Mock()
         dealer._socket.send_multipart.side_effect = (
             zmq.Again() if rank == 0 and pressure == "dealer-full" else None

@@ -5,12 +5,19 @@
 import threading
 from collections.abc import Iterator
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
 from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import KvCacheTransceiver
-from tensorrt_llm._torch.disaggregation.native.transfer import Sender, TransferWorker
+from tensorrt_llm._torch.disaggregation.native.messenger import ZMQMessenger
+from tensorrt_llm._torch.disaggregation.native.transfer import (
+    MessageType,
+    RankInfoServer,
+    Receiver,
+    Sender,
+    TransferWorker,
+)
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 
 pytestmark = pytest.mark.cpu_only
@@ -69,6 +76,53 @@ def test_worker_drain_refusal_preserves_registration_and_can_retry(worker: Trans
     worker.prepare_shutdown()
     assert worker._shutdown_prepared
     agent.deregister_memory.assert_not_called()
+
+
+@pytest.mark.parametrize("component", ["receiver", "rank_info_server"])
+def test_shutdown_retries_blocked_listener_before_deregistering_memory(
+    worker: TransferWorker, component: str
+) -> None:
+    agent = worker._agent
+    registered = worker._registered_mem[0]
+    entered, release = threading.Event(), threading.Event()
+
+    def block(*_args: object) -> None:
+        entered.set()
+        release.wait(10)
+
+    if component == "receiver":
+        listener = worker._receiver = Receiver(Mock(), agent, curve_auth=None)
+        handler, message = "_handle_cancel_session", MessageType.CANCEL_SESSION
+    else:
+        listener = worker._rank_info_server = RankInfoServer(
+            Mock(), addr="127.0.0.1", port=0, curve_auth=None
+        )
+        handler, message = "_handle_rank_info_request", MessageType.REQUEST_INSTANCE_INFO
+
+    messenger = listener._messenger
+    stop = messenger.stop
+    with messenger, ZMQMessenger("DEALER", listener.endpoint, auth=None) as client:
+        try:
+            with patch.object(listener, handler, block):
+                client.send([message])
+                assert entered.wait(2)
+            for _ in range(2):
+                with (
+                    patch.object(messenger, "stop", lambda: stop(timeout=0)),
+                    pytest.raises(RuntimeError, match="Listener thread did not terminate"),
+                ):
+                    worker.shutdown()
+                agent.deregister_memory.assert_not_called()
+                agent.shutdown.assert_not_called()
+            if component == "receiver":
+                with pytest.raises(RuntimeError, match="after Receiver shutdown"):
+                    worker._receiver.setup_session(Mock(_enforce_physical_ownership=False))
+        finally:
+            release.set()
+        worker.shutdown()
+        assert messenger._closed
+    agent.deregister_memory.assert_called_once_with(registered)
+    agent.shutdown.assert_called_once_with()
 
 
 def test_transceiver_drain_refusal_preserves_sessions_and_registration(
