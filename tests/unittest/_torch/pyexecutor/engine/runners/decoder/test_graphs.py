@@ -42,6 +42,42 @@ from tensorrt_llm.mapping import Mapping
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
+    "sharded,fused,guided,listed,accepted",
+    [
+        (False, False, False, ["temperature_only"], False),
+        (False, False, False, ["greedy", "temperature_only"], False),
+        (False, True, True, ["temperature_only"], False),
+        (False, True, False, ["temperature_only"], True),
+        (True, False, False, ["temperature_only"], True),
+        (False, False, False, None, True),
+        (False, False, False, ["advanced"], True),
+    ],
+)
+def test_dspark_sampling_variants_before_warmup(sharded, fused, guided, listed, accepted):
+    spec = SimpleNamespace(
+        spec_dec_mode=SimpleNamespace(is_dspark=lambda: True),
+        max_draft_len=4,
+        tokens_per_gen_step=5,
+        use_rejection_sampling=False,
+        enable_penalty=False,
+    )
+    config = decoder_config(
+        spec_config=spec,
+        cuda_graph_config=SimpleNamespace(sampling_variants=listed),
+        enable_attention_dp=True,
+        samples_from_vocab_shards=sharded,
+        spec_samples_sharded_temperature=fused,
+        guided_decoding_enabled=guided,
+    )
+    if accepted:
+        decoder_graphs(config)
+    else:
+        with pytest.raises(ValueError, match="temperature_only"):
+            decoder_graphs(config)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
     ("model_kind", "has_ple"),
     [
         ("plain", False),

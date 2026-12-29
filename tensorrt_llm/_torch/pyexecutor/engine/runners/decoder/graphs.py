@@ -339,6 +339,16 @@ class DecoderCudaGraphs:
         self._inforward_split_warmed = False
         # The one-engine sampling variants captured when cuda_graph_config.sampling_variants lists them.
         self._sampling_variants: frozenset[str] | None = None
+        # A split attention-DP group may have kept the replicated DSpark head.
+        # Validate explicit requests against the loaded model before warmup.
+        listed = getattr(getattr(config, "cuda_graph_config", None), "sampling_variants", None)
+        if (
+            listed is not None
+            and "temperature_only" in listed
+            and config.spec_config is not None
+            and config.spec_config.spec_dec_mode.is_dspark()
+        ):
+            self._sampling_variants_to_capture(temperature_only_graphs=False)
         self._capturing_in_one_pass = False
         self._lora_cache_handoff: Callable[[], None] | None = None
         # Raises when TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS=1 is set too, before any warmup runs.

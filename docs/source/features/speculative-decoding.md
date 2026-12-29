@@ -560,8 +560,17 @@ and `temperature_only` for sampled batches whose sampled requests set only a tem
 needs target tokens sampled from vocabulary-sharded logits: MTP-Eagle one-model decode on a model with the
 spec-decode fast paths (today Qwen3.5 checkpoints on SM 10.0/10.3 GPUs) with tensor parallelism and without
 attention DP, relaxed acceptance or `watermark_config`, or a DSpark draft embedded in the target checkpoint (the
-DeepSeek-V4 family) with tensor parallelism or with attention DP and `enable_lm_head_tp_in_adp`. Neither works with
-rejection sampling or penalties; elsewhere the first CUDA graph capture rejects it.
+DeepSeek-V4 family) with a vocabulary-sharded head or a supported replicated BF16 Gumbel-Max head
+(SM100/SM103). Rejection sampling and penalties preclude this variant.
+
+With attention DP, DSpark retains a replicated head if the sampling group spans only part of the TP
+group. For example, TP8 across two four-GPU SM107 nodes loses the sharded `temperature_only` path.
+An explicit list containing `temperature_only` then fails before warmup if the loaded head, logits
+processor or guidance settings preclude the replicated path. Omit the list to keep a dedicated
+greedy graph for all-greedy batches without target logprobs, at the cost of capturing more variants.
+Selecting only `advanced` can change greedy tie-breaking. For mixed batches, the default FULL
+sampler preserves greedy ties, while other dense samplers may break them differently.
+
 `cuda_graph_config.sampling_variants` (prototype) captures only the listed variants, which shortens startup
 and saves graph memory:
 
