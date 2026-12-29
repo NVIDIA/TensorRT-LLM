@@ -63,17 +63,18 @@ def load_shared_expert_fp8(shared: SharedExpertFp8, weights: dict, prefix: str, 
         )
         for w in ("w1", "w2", "w3")
     }
-    for (wq, sq), src in (
-        (("w13", "s13"), torch.cat([sh["w1"], sh["w3"]], 0)),
-        (("w2", "s2"), sh["w2"]),
-    ):
-        q, sc = requantize_block128(src)
-        getattr(shared, wq).data.copy_(q)
-        getattr(shared, sq).data.copy_(sc)
+    # Validate both projections before modifying the live weights.
+    w13, s13 = requantize_block128(torch.cat([sh["w1"], sh["w3"]], 0))
+    w2, s2 = requantize_block128(sh["w2"])
+    with torch.inference_mode():
+        shared.w13.copy_(w13)
+        shared.s13.copy_(s13)
+        shared.w2.copy_(w2)
+        shared.s2.copy_(s2)
     # Refit refreshes any scales already referenced by a captured graph.
     for cached, q, scale in (
         (shared.sf13, shared.w13, shared.s13),
         (shared.sf2, shared.w2, shared.s2),
     ):
         if cached is not None:
-            cached.copy_(deep_gemm_weight_scale(scale, *q.shape))
+            deep_gemm_weight_scale(scale, *q.shape, out=cached)

@@ -124,6 +124,16 @@ def test_byte_floor_before_split(raw):
         assert se.w13[col, 0].float().item() == 2
         assert se.w13_s[col, 0].item() == 0
         assert se.g2_s[0, 2].item() == 2.0**-127
+        with torch.inference_mode():
+            se.post_load()
+            gate, down = se.g13_sf, se.g2_sf
+        assert not gate.any() and not down.any()
+        se.g13_s.fill_(1.0)
+        se.g2_s.fill_(0.5)
+        se.post_load()
+        assert se.g13_sf is gate and se.g2_sf is down
+        assert (gate[:, 0] == 0x7F7F7F7F).all()
+        assert (down[:, 0] == 0x7E7E7E7E).all()
 
 
 def test_bytes_match_stock(experts):

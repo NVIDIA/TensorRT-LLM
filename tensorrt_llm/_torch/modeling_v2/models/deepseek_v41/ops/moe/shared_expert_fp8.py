@@ -3,7 +3,7 @@
 """DeepSeek-V4.1's shared expert on FP8 block-scale GEMMs, as stock runs it (`FP8BlockScalesLinearMethod`).
 
 The checkpoint stores the shared expert as E4M3 with 32x32 UE8M0 scales; stock requantizes each weight to 128x128 block
-scales at load (`_requantize_block128`, copied here as `requantize_block128`: power-of-two tile scales, so E4M3 values
+scales at load (using the same power-of-two tile scales as the built-in loader, so E4M3 values
 in the normal range are kept exactly) and runs `x -> fp8 1x128 -> GEMM(gate | up) -> clamped SwiGLU -> fp8 1x128 ->
 GEMM(down)` on its SM100 DeepGEMM path (`shared_expert_fp8_deep_gemm`), instead of bf16 GEMMs over a dequantized copy.
 Few-row inputs take stock's small-M GEMMs there, as its `FP8BlockScalesLinearMethod` and `GatedMLP` pick them.
@@ -87,12 +87,21 @@ def _linear(x: torch.Tensor, w: torch.Tensor, sf: torch.Tensor, s: torch.Tensor)
     return fp8_block_scale_ue8m0_gemm(x, w, sf, _low_m_range(*w.shape))
 
 
-def deep_gemm_weight_scale(scale: torch.Tensor, n: int, k: int) -> torch.Tensor:
+def deep_gemm_weight_scale(
+    scale: torch.Tensor, n: int, k: int, *, out: torch.Tensor | None = None
+) -> torch.Tensor:
     """fp32 power-of-two `[n/128, k/128]` multipliers (`requantize_block128`) -> the packed UE8M0 int32 layout DeepGEMM
     reads (stock's `transform_sf_into_required_layout(..., recipe=(1, 128, 128))`). A setup helper, not an entry."""
     from tensorrt_llm.quantization.utils.fp8_utils import transform_sf_into_required_layout
 
-    return transform_sf_into_required_layout(scale, mn=n, k=k, recipe=(1, 128, 128), is_sfa=False)
+    packed = transform_sf_into_required_layout(scale, mn=n, k=k, recipe=(1, 128, 128), is_sfa=False)
+    if out is None:
+        return packed
+    # Graphs retain the address from warm-up, even when refitting outside inference mode.
+    if out.shape != packed.shape or out.dtype != packed.dtype or out.device != packed.device:
+        raise ValueError("Refit changed the shared expert scale layout")
+    with torch.inference_mode():
+        return out.copy_(packed)
 
 
 class SharedExpertFp8DeepGemm(OpWrapper):

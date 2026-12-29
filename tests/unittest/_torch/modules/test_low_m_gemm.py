@@ -1415,6 +1415,26 @@ def test_shared_v2_checkpoint_scales(code):
     assert (shared.w13.float() * shared.s13.repeat_interleave(128, 0) == expected).all()
     assert (shared.w2.float() * shared.s2 == expected).all()
 
+    # A warm-up pass creates inference tensors. A later reload can run outside it.
+    with torch.inference_mode():
+        gate, down = shared._deep_gemm_scales()
+    for key, value in weights.items():
+        if key.endswith(".scale"):
+            value.fill_(127 if code == 0 else 0)
+    load_shared_expert_fp8(shared, weights, "", "cpu")
+    assert shared.sf13 is gate and shared.sf2 is down
+    # Peak 2 requires 2**-7. Peak 2**-126 uses the scale floor 2**-127.
+    expected_code = 120 if code == 0 else 0
+    assert (gate == expected_code).all()
+    assert (down == expected_code).all()
+    before = [p.detach().clone() for p in shared.parameters()]
+    weights["shared_experts.w1.scale"].fill_(126)
+    weights["shared_experts.w2.weight"].view(torch.uint8).fill_(127)  # E4M3 NaN
+    with pytest.raises(ValueError, match="Nonfinite"):
+        load_shared_expert_fp8(shared, weights, "", "cpu")
+    for param, previous in zip(shared.parameters(), before):
+        assert torch.equal(param.view(torch.uint8), previous.view(torch.uint8))
+
 
 @_skip_no_cuda
 @pytest.mark.parametrize("scale_first", [False, True])
