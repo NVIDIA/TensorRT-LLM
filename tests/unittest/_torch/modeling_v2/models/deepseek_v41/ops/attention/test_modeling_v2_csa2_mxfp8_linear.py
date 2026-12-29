@@ -56,14 +56,19 @@ SM103 = pytest.mark.skipif(
 
 @pytest.mark.cpu_only
 def test_ue8m0_reserved_scale():
-    scale = torch.tensor([[127, 254]], dtype=torch.uint8)
-    assert torch.equal(mxfp8_row_scales(scale, (1, 64)), scale)
-    scale[0, 1] = 255
+    codes = torch.tensor([[0, 127, 254]], dtype=torch.uint8)
+    values = torch.tensor([[2.0**-127, 1.0, 2.0**127]], dtype=torch.float32)
+    assert torch.equal(mxfp8_row_scales(codes, (1, 96)), codes)
+    assert torch.equal(mxfp8_row_scales(values, (1, 96)), codes)
+    with pytest.raises(ValueError, match="exact UE8M0"):
+        mxfp8_row_scales(torch.tensor([[3.0]], dtype=torch.float32), (1, 32))
+
+    scales = torch.tensor([[0, 127, 254, 255]], dtype=torch.uint8)
     with pytest.raises(ValueError, match="finite"):
-        mxfp8_row_scales(scale, (1, 64))
-    out = _dequant(torch.ones(1, 64).to(torch.float8_e4m3fn), scale)
-    assert torch.all(out[:, :32] == 1)
-    assert torch.isnan(out[:, 32:]).all()
+        mxfp8_row_scales(scales, (1, 128))
+    out = _dequant(torch.ones(1, 128).to(torch.float8_e4m3fn), scales)
+    assert torch.equal(out[:, :96], values.repeat_interleave(32, dim=1))
+    assert torch.isnan(out[:, 96:]).all()
 
 
 def _ids(c):

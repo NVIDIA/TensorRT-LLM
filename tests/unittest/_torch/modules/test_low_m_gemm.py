@@ -635,6 +635,23 @@ def test_fp8_lowm_rms_norm_matches_norm_then_gemm(m):
 
 @_skip_no_lowm_fp8
 @torch.inference_mode()
+def test_fp8_lowm_ue8m0_endpoints():
+    """Use known dot products to check each scale decoder independently."""
+    k = 512
+    x = torch.ones((1, k), device="cuda", dtype=torch.bfloat16)
+    w = torch.ones((24, k), device="cuda").to(torch.float8_e4m3fn)
+    scales = torch.tensor([0, 127, 255], device="cuda", dtype=torch.uint8)
+    scales = scales.repeat_interleave(8)[:, None].expand(-1, k // 32).contiguous()
+    for options in ((False, False), (True, False)):
+        out = mxfp8_lowm_linear(x, w, scales, mma_options=options)
+        assert isinstance(out, torch.Tensor)
+        assert (out[:, :8] == k * 2.0**-127).all()
+        assert (out[:, 8:16] == k).all()
+        assert torch.isnan(out[:, 16:]).all()
+
+
+@_skip_no_lowm_fp8
+@torch.inference_mode()
 @pytest.mark.parametrize("m", [1, 5, 8])
 def test_fp8_lowm_bf16_dequant_and_swap_ab_bitwise(m, monkeypatch):
     """The BF16 weight conversion and, at <= 8 rows, two tiles per CTA with swapped MMA operands give
