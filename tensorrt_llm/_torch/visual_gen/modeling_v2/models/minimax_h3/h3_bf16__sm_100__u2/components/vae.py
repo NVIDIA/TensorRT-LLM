@@ -74,18 +74,16 @@ _FLASHINFER_BACKEND_ALIASES: dict[str, str] = {
 # SM100 CuTe-DSL D=64 attention aliases ->
 #   (two_cta, bounded_qk, legacy_2cta, persistent, poly_mode, prescaled_q).
 _CUTE_ATTN_BACKEND_ALIASES: dict[str, tuple[bool, bool, bool, bool, str, bool]] = {
-    "cute": (False, False, False, False, "v2_deg2", False),
-    "cute_1cta": (False, False, False, False, "v2_deg2", False),
-    "cute_1cta_online": (False, False, False, False, "v2_deg2", False),
-    "cute_1cta_bounded": (False, True, False, False, "v2_deg2", False),
-    "cute_1cta_pers_v2_deg2_prescaled": (False, True, False, True, "v2_deg2", True),
-    "cute_1cta_pers_v2_deg2": (False, True, False, True, "v2_deg2", False),
+    "cute": (False, False, False, False, "v2_deg3", False),
+    "cute_1cta": (False, False, False, False, "v2_deg3", False),
+    "cute_1cta_online": (False, False, False, False, "v2_deg3", False),
+    "cute_1cta_bounded": (False, True, False, False, "v2_deg3", False),
     "cute_1cta_pers_v2_deg3_prescaled": (False, True, False, True, "v2_deg3", True),
     "cute_1cta_pers_v2_deg3": (False, True, False, True, "v2_deg3", False),
-    "cute_2cta": (True, False, False, False, "v2_deg2", False),
-    "cute_2cta_online": (True, False, False, False, "v2_deg2", False),
-    "cute_2cta_bounded": (True, True, False, False, "v2_deg2", False),
-    "cute_legacy_2cta": (True, False, True, False, "v2_deg2", False),
+    "cute_2cta": (True, False, False, False, "v2_deg3", False),
+    "cute_2cta_online": (True, False, False, False, "v2_deg3", False),
+    "cute_2cta_bounded": (True, True, False, False, "v2_deg3", False),
+    "cute_legacy_2cta": (True, False, True, False, "v2_deg3", False),
 }
 
 
@@ -123,8 +121,6 @@ def _resolve_vae_attn_backend(
     raw = os.environ.get("TRTLLM_H3_VAE_ATTN_BACKEND", "").strip().lower()
     if not raw and attn_backend is not None:
         raw = str(attn_backend).strip().lower()
-    if not raw and compute_dtype == torch.bfloat16:
-        raw = os.environ.get("TRTLLM_H3_VAE_BF16_ATTN", "").strip().lower()
     if not raw:
         return "sdpa", None
     if raw in ("fa4", "cudnn", "sdpa"):
@@ -212,12 +208,10 @@ class MiniMaxH3FusedVideoAttnProcessor:
             cute_prescaled_q,
         ) = _CUTE_ATTN_BACKEND_ALIASES.get(
             self._cute_variant or "cute_1cta",
-            (False, False, False, False, "v2_deg2", False),
+            (False, False, False, False, "v2_deg3", False),
         )
         explicit_env_override = bool(
-            os.environ.get("TRTLLM_H3_VAE_ATTN_BACKEND", "").strip()
-            or os.environ.get("TRTLLM_H3_VAE_BF16_ATTN", "").strip()
-            or attn_mode is not None
+            os.environ.get("TRTLLM_H3_VAE_ATTN_BACKEND", "").strip() or attn_mode is not None
         )
         weightless_qk_ok = attn is None or _attn_has_weightless_qk_rmsnorm(attn)
         if cute_bounded_qk and not weightless_qk_ok:

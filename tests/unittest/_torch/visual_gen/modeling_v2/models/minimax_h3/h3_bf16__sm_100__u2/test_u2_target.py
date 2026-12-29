@@ -116,6 +116,23 @@ def test_u2_attention_ulysses_and_vae_contracts_and_references() -> None:
     torch.testing.assert_close(out_plain, out_pre, atol=2e-2, rtol=2e-2)
 
 
+@pytest.mark.cpu_only
+def test_u2_video_vae_defaults_to_fp16_deg3_prescaled() -> None:
+    import inspect
+
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u2.components import (
+        vae as u2_vae_comp,
+    )
+
+    assert "cute_1cta_pers_v2_deg3_prescaled" in u2_vae_comp._CUTE_ATTN_BACKEND_ALIASES
+    assert "cute_1cta_pers_v2_deg2_prescaled" not in u2_vae_comp._CUTE_ATTN_BACKEND_ALIASES
+    assert all(entry[4] == "v2_deg3" for entry in u2_vae_comp._CUTE_ATTN_BACKEND_ALIASES.values())
+    src = inspect.getsource(MiniMaxH3Bf16Sm100U2Pipeline.post_load_weights)
+    assert "compute_dtype=torch.float16" in src
+    assert 'attn_backend="cute_1cta_pers_v2_deg3_prescaled"' in src
+    assert "bfloat16" not in src
+
+
 @pytest.mark.skipif(not _is_sm100(), reason="Requires SM100 CUDA")
 def test_u2_sm100_cuda_ops_parity_against_reference() -> None:
     torch.manual_seed(1)
@@ -154,28 +171,30 @@ def test_u2_sm100_cuda_ops_parity_against_reference() -> None:
         rtol=2.5e-2,
     )
 
-    # 3. VAE QKV + persistent CuTe-DSL D=64 attention (both FP16 and BF16)
-    for dtype in (torch.float16, torch.bfloat16):
-        vx = (
-            torch.randn(1, vae.VAE_QKV_SEQ_LEN, vae.VAE_QKV_HIDDEN_DIM, device=dev, dtype=dtype)
-            * 0.1
-        )
-        vw = (
-            torch.randn(vae.VAE_QKV_QKV_DIM, vae.VAE_QKV_HIDDEN_DIM, device=dev, dtype=dtype) * 0.02
-        )
-        vb = torch.randn(vae.VAE_QKV_QKV_DIM, device=dev, dtype=dtype) * 0.01
-        vang = torch.linspace(
-            0.0, 1.0, vae.VAE_QKV_SEQ_LEN * vae.VAE_QKV_ROTARY_DIM, device=dev, dtype=torch.float32
-        ).view(1, vae.VAE_QKV_SEQ_LEN, vae.VAE_QKV_ROTARY_DIM)
-        vcos, vsin = torch.cos(vang), torch.sin(vang)
-        vae.h3_vae_qkv_qk_rope.is_valid(vx, vw, vb, vcos, vsin)
-        vq, vk, vv = vae.h3_vae_qkv_qk_rope(vx, vw, vb, vcos, vsin)
-        vqr, vkr, vvr = vae.h3_vae_qkv_qk_rope.reference(vx, vw, vb, vcos, vsin)
-        torch.testing.assert_close(vq, vqr, atol=3e-2, rtol=3e-2)
-        torch.testing.assert_close(vk, vkr, atol=3e-2, rtol=3e-2)
-        torch.testing.assert_close(vv, vvr, atol=3e-2, rtol=3e-2)
+    # 3. VAE QKV + persistent CuTe-DSL D=64 attention in stock FP16 (v2_deg3 + prescaled_q)
+    dtype = torch.float16
+    vx = torch.randn(1, vae.VAE_QKV_SEQ_LEN, vae.VAE_QKV_HIDDEN_DIM, device=dev, dtype=dtype) * 0.1
+    vw = torch.randn(vae.VAE_QKV_QKV_DIM, vae.VAE_QKV_HIDDEN_DIM, device=dev, dtype=dtype) * 0.02
+    vb = torch.randn(vae.VAE_QKV_QKV_DIM, device=dev, dtype=dtype) * 0.01
+    vang = torch.linspace(
+        0.0, 1.0, vae.VAE_QKV_SEQ_LEN * vae.VAE_QKV_ROTARY_DIM, device=dev, dtype=torch.float32
+    ).view(1, vae.VAE_QKV_SEQ_LEN, vae.VAE_QKV_ROTARY_DIM)
+    vcos, vsin = torch.cos(vang), torch.sin(vang)
+    vae.h3_vae_qkv_qk_rope.is_valid(vx, vw, vb, vcos, vsin)
+    vq, vk, vv = vae.h3_vae_qkv_qk_rope(vx, vw, vb, vcos, vsin)
+    vqr, vkr, vvr = vae.h3_vae_qkv_qk_rope.reference(vx, vw, vb, vcos, vsin)
+    torch.testing.assert_close(vq, vqr, atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(vk, vkr, atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(vv, vvr, atol=3e-2, rtol=3e-2)
 
-        vae.h3_vae_attn_cute.is_valid(vq, vk, vv, persistent=True, poly_mode="v2_deg2")
-        va = vae.h3_vae_attn_cute(vq, vk, vv, persistent=True, poly_mode="v2_deg2")
-        var = vae.h3_vae_attn_cute.reference(vq, vk, vv)
-        torch.testing.assert_close(va, var, atol=2.5e-2, rtol=2.5e-2)
+    vae.h3_vae_attn_cute.is_valid(vq, vk, vv, persistent=True, poly_mode="v2_deg3")
+    va = vae.h3_vae_attn_cute(vq, vk, vv, persistent=True, poly_mode="v2_deg3")
+    var = vae.h3_vae_attn_cute.reference(vq, vk, vv)
+    torch.testing.assert_close(va, var, atol=2.5e-2, rtol=2.5e-2)
+
+    scale = 1.0 / math.sqrt(vae.VAE_QKV_HEAD_DIM)
+    vq_pre = (vq.float() * (scale * math.log2(math.e))).to(dtype)
+    va_pre = vae.h3_vae_attn_cute(
+        vq_pre, vk, vv, persistent=True, poly_mode="v2_deg3", prescaled_q=True
+    )
+    torch.testing.assert_close(va_pre, var, atol=2.5e-2, rtol=2.5e-2)

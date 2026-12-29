@@ -33,17 +33,18 @@ from ..packing import (
     MINIMAX_H3_FPS,
     MINIMAX_H3_KEYFRAME_NOISE_AUG,
     audio_latent_num_frames,
-    build_packed_sequence,
     build_row_timestep_plan_batched,
     patchify_video_latents,
     video_latent_num_frames,
 )
+from ..packing import build_packed_sequence_cached as build_packed_sequence
 from ..pipeline import H3PipelineBase, _check_denoise_step, _component_skipped
 from ..target_utils import (
     broadcast_tensor_from_rank0,
     coordinate_text_encoder_errors,
     normalize_bf16_sm100_config,
     setup_text_encoder_tp_group,
+    single_thread_cpu_ops,
 )
 from .components.dense_attention import PADDED_ATTENTION
 from .components.tiled_vae import (
@@ -663,8 +664,8 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
         if self._is_sm100_target and self.vae is not None and self.device.type == "cuda":
             _prepare_vae_decoder(
                 self.vae,
-                compute_dtype=torch.bfloat16,
-                attn_backend="cute_1cta_pers_v2_deg2_prescaled",
+                compute_dtype=torch.float16,
+                attn_backend="cute_1cta_pers_v2_deg3_prescaled",
                 use_cute_norm=True,
             )
             prepared_vae = self.vae
@@ -845,165 +846,176 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
         latent_width = width // self.vae.spatial_compression_ratio
         num_audio_latents = audio_latent_num_frames(num_frames)
 
-        can_overlap_randn = (
-            not keyframes
-            and not references
-            and getattr(self, "workflow", "fl2va") != "ref2va"
-            and self.device.type == "cuda"
-        )
-        randn_result: list[tuple[torch.Tensor, torch.Tensor]] = []
-        randn_exc: list[BaseException] = []
-        randn_thread: Optional[threading.Thread] = None
-        if can_overlap_randn:
-            vae_latent_channels = int(self.vae.config.latent_channels)
-            audio_latent_channels = int(self.audio_vae.config.latent_channels)
-            cpu_device = torch.device("cpu")
-
-            def _draw_cpu_latents() -> None:
-                try:
-                    vid_cpu = randn_tensor(
-                        (1, vae_latent_channels, num_latent_frames, latent_height, latent_width),
-                        generator=generator,
-                        device=cpu_device,
-                        dtype=torch.float32,
-                    )
-                    audio_rows_cpu = randn_tensor(
-                        (num_audio_latents * MINIMAX_H3_AUDIO_CHANNELS, audio_latent_channels),
-                        generator=generator,
-                        device=cpu_device,
-                        dtype=torch.float32,
-                    )
-                    randn_result.append((vid_cpu, audio_rows_cpu))
-                except BaseException as exc:  # noqa: BLE001
-                    randn_exc.append(exc)
-
-            randn_thread = threading.Thread(
-                target=_draw_cpu_latents,
-                name="h3-pre-randn-overlap",
-                daemon=True,
+        with single_thread_cpu_ops(self.world_size > 1):
+            can_overlap_randn = (
+                not keyframes
+                and not references
+                and getattr(self, "workflow", "fl2va") != "ref2va"
+                and self.device.type == "cuda"
             )
-            randn_thread.start()
+            randn_result: list[tuple[torch.Tensor, torch.Tensor]] = []
+            randn_exc: list[BaseException] = []
+            randn_thread: Optional[threading.Thread] = None
+            if can_overlap_randn:
+                vae_latent_channels = int(self.vae.config.latent_channels)
+                audio_latent_channels = int(self.audio_vae.config.latent_channels)
+                cpu_device = torch.device("cpu")
 
-        try:
-            conditioning = (
-                None
-                if can_overlap_randn
-                else self._reference_conditioning(
-                    references, prompt, height, width, num_frames, keyframes, generator
+                def _draw_cpu_latents() -> None:
+                    try:
+                        vid_cpu = randn_tensor(
+                            (
+                                1,
+                                vae_latent_channels,
+                                num_latent_frames,
+                                latent_height,
+                                latent_width,
+                            ),
+                            generator=generator,
+                            device=cpu_device,
+                            dtype=torch.float32,
+                        )
+                        audio_rows_cpu = randn_tensor(
+                            (num_audio_latents * MINIMAX_H3_AUDIO_CHANNELS, audio_latent_channels),
+                            generator=generator,
+                            device=cpu_device,
+                            dtype=torch.float32,
+                        )
+                        randn_result.append((vid_cpu, audio_rows_cpu))
+                    except BaseException as exc:  # noqa: BLE001
+                        randn_exc.append(exc)
+
+                randn_thread = threading.Thread(
+                    target=_draw_cpu_latents,
+                    name="h3-pre-randn-overlap",
+                    daemon=True,
                 )
-            )
-            if conditioning is None:
-                audio_condition_latents = None
-                prompt_embeds, text_token_tags = self._encode_prompt(prompt, keyframes)
-                layout = build_packed_sequence(
-                    text_token_tags,
-                    num_latent_frames,
-                    latent_height,
-                    latent_width,
-                    num_audio_latents,
-                    self.transformer.config.patch_size,
-                    keyframe_anchors,
-                )
-                condition_latents = (
+                randn_thread.start()
+
+            try:
+                conditioning = (
                     None
                     if can_overlap_randn
-                    else self._encode_keyframes(keyframes, latent_height, latent_width, generator)
+                    else self._reference_conditioning(
+                        references, prompt, height, width, num_frames, keyframes, generator
+                    )
                 )
-            else:
-                prompt_embeds, layout, condition_latents, audio_condition_latents = conditioning
-            position_ids = layout.position_ids.to(self.device)
-            token_tags = layout.token_tags.to(self.device)
-            video_indices = layout.video_indices.to(self.device)
-            audio_indices = layout.audio_indices.to(self.device)
-            text_indices = layout.text_indices.to(self.device)
-        finally:
+                if conditioning is None:
+                    audio_condition_latents = None
+                    prompt_embeds, text_token_tags = self._encode_prompt(prompt, keyframes)
+                    layout = build_packed_sequence(
+                        text_token_tags,
+                        num_latent_frames,
+                        latent_height,
+                        latent_width,
+                        num_audio_latents,
+                        self.transformer.config.patch_size,
+                        keyframe_anchors,
+                    )
+                    condition_latents = (
+                        None
+                        if can_overlap_randn
+                        else self._encode_keyframes(
+                            keyframes, latent_height, latent_width, generator
+                        )
+                    )
+                else:
+                    prompt_embeds, layout, condition_latents, audio_condition_latents = conditioning
+                position_ids = layout.position_ids.to(self.device)
+                token_tags = layout.token_tags.to(self.device)
+                video_indices = layout.video_indices.to(self.device)
+                audio_indices = layout.audio_indices.to(self.device)
+                text_indices = layout.text_indices.to(self.device)
+            finally:
+                if randn_thread is not None:
+                    randn_thread.join()
+
             if randn_thread is not None:
-                randn_thread.join()
-
-        if randn_thread is not None:
-            if randn_exc:
-                raise randn_exc[0]
-            vid_cpu, audio_rows_cpu = randn_result[0]
-            latents = patchify_video_latents(
-                vid_cpu.to(self.device),
-                self.transformer.config.patch_size,
-            )
-            audio_latents = audio_rows_cpu.to(self.device)
-        else:
-            latents, audio_latents = self._prepare_latents(
-                num_latent_frames=num_latent_frames,
-                latent_height=latent_height,
-                latent_width=latent_width,
-                num_audio_latents=num_audio_latents,
-                generator=generator,
-                condition_latents=condition_latents,
-            )
-
-        self._set_timesteps(num_inference_steps)
-        if len(self.scheduler.timesteps) != len(self.audio_scheduler.timesteps):
-            raise RuntimeError(
-                "MiniMax-H3 video and audio schedules disagree: "
-                f"{len(self.scheduler.timesteps)} vs "
-                f"{len(self.audio_scheduler.timesteps)} steps."
-            )
-        cond_video_timesteps = [
-            max(float(video_timestep), MINIMAX_H3_KEYFRAME_NOISE_AUG)
-            for video_timestep in self.scheduler.timesteps.tolist()
-        ]
-        (
-            row_timestep_plan_cpu,
-            all_unique_cpu,
-            unique_counts,
-            pattern_table_cpu,
-            step_pattern_ids,
-        ) = build_row_timestep_plan_batched(
-            layout,
-            self.scheduler.timesteps,
-            self.audio_scheduler.timesteps,
-            cond_video_timesteps,
-            1.0,
-        )
-        all_unique_dev = self._copy_to_device_reusable_pinned("adaln_unique_ts", all_unique_cpu)
-        pattern_table_dev = self._copy_to_device_reusable_pinned(
-            "adaln_pattern_table", pattern_table_cpu
-        )
-        dev_unique_views = all_unique_dev.split(unique_counts) if unique_counts else ()
-        dev_pattern_views = [pattern_table_dev[idx] for idx in range(pattern_table_dev.shape[0])]
-        row_timestep_plan = [
-            (dev_unique_views[step], dev_pattern_views[pid])
-            for step, pid in enumerate(step_pattern_ids)
-        ]
-
-        attach_layout_info = getattr(self.transformer, "attach_layout_info", None)
-        prepare_adaln_plan = getattr(self.transformer, "prepare_adaln_plan", None)
-        adaln_plan = None
-        with self.offloader.context_if_requested("transformer"):
-            static_context = self.prepare_transformer_inputs(
-                "prepare_static_context",
-                encoder_hidden_states=prompt_embeds,
-                position_ids=position_ids,
-            )
-            resolved_static_context = self.resolve_transformer_inputs(static_context)
-            if attach_layout_info is not None and resolved_static_context is not None:
-                attach_layout_info(
-                    resolved_static_context,
-                    token_tags=token_tags,
-                    video_indices=video_indices,
-                    audio_indices=audio_indices,
-                    text_indices=text_indices,
-                    cpu_token_tags=layout.token_tags,
-                    cpu_video_indices=layout.video_indices,
-                    cpu_audio_indices=layout.audio_indices,
-                    cpu_text_indices=layout.text_indices,
-                    num_condition_video_rows=layout.num_condition_video_rows,
-                    timestep_plan=row_timestep_plan,
-                    cpu_timestep_plan=row_timestep_plan_cpu,
+                if randn_exc:
+                    raise randn_exc[0]
+                vid_cpu, audio_rows_cpu = randn_result[0]
+                latents = patchify_video_latents(
+                    vid_cpu.to(self.device),
+                    self.transformer.config.patch_size,
                 )
-            if prepare_adaln_plan is not None:
-                adaln_plan = prepare_adaln_plan(
-                    [unique_timesteps for unique_timesteps, _ in row_timestep_plan],
-                    all_unique_timesteps=all_unique_dev,
+                audio_latents = audio_rows_cpu.to(self.device)
+            else:
+                latents, audio_latents = self._prepare_latents(
+                    num_latent_frames=num_latent_frames,
+                    latent_height=latent_height,
+                    latent_width=latent_width,
+                    num_audio_latents=num_audio_latents,
+                    generator=generator,
+                    condition_latents=condition_latents,
                 )
+
+            self._set_timesteps(num_inference_steps)
+            if len(self.scheduler.timesteps) != len(self.audio_scheduler.timesteps):
+                raise RuntimeError(
+                    "MiniMax-H3 video and audio schedules disagree: "
+                    f"{len(self.scheduler.timesteps)} vs "
+                    f"{len(self.audio_scheduler.timesteps)} steps."
+                )
+            cond_video_timesteps = [
+                max(float(video_timestep), MINIMAX_H3_KEYFRAME_NOISE_AUG)
+                for video_timestep in self.scheduler.timesteps.tolist()
+            ]
+            (
+                row_timestep_plan_cpu,
+                all_unique_cpu,
+                unique_counts,
+                pattern_table_cpu,
+                step_pattern_ids,
+            ) = build_row_timestep_plan_batched(
+                layout,
+                self.scheduler.timesteps,
+                self.audio_scheduler.timesteps,
+                cond_video_timesteps,
+                1.0,
+            )
+            all_unique_dev = self._copy_to_device_reusable_pinned("adaln_unique_ts", all_unique_cpu)
+            pattern_table_dev = self._copy_to_device_reusable_pinned(
+                "adaln_pattern_table", pattern_table_cpu
+            )
+            dev_unique_views = all_unique_dev.split(unique_counts) if unique_counts else ()
+            dev_pattern_views = [
+                pattern_table_dev[idx] for idx in range(pattern_table_dev.shape[0])
+            ]
+            row_timestep_plan = [
+                (dev_unique_views[step], dev_pattern_views[pid])
+                for step, pid in enumerate(step_pattern_ids)
+            ]
+
+            attach_layout_info = getattr(self.transformer, "attach_layout_info", None)
+            prepare_adaln_plan = getattr(self.transformer, "prepare_adaln_plan", None)
+            adaln_plan = None
+            with self.offloader.context_if_requested("transformer"):
+                static_context = self.prepare_transformer_inputs(
+                    "prepare_static_context",
+                    encoder_hidden_states=prompt_embeds,
+                    position_ids=position_ids,
+                )
+                resolved_static_context = self.resolve_transformer_inputs(static_context)
+                if attach_layout_info is not None and resolved_static_context is not None:
+                    attach_layout_info(
+                        resolved_static_context,
+                        token_tags=token_tags,
+                        video_indices=video_indices,
+                        audio_indices=audio_indices,
+                        text_indices=text_indices,
+                        cpu_token_tags=layout.token_tags,
+                        cpu_video_indices=layout.video_indices,
+                        cpu_audio_indices=layout.audio_indices,
+                        cpu_text_indices=layout.text_indices,
+                        num_condition_video_rows=layout.num_condition_video_rows,
+                        timestep_plan=row_timestep_plan,
+                        cpu_timestep_plan=row_timestep_plan_cpu,
+                    )
+                if prepare_adaln_plan is not None:
+                    adaln_plan = prepare_adaln_plan(
+                        [unique_timesteps for unique_timesteps, _ in row_timestep_plan],
+                        all_unique_timesteps=all_unique_dev,
+                    )
 
         condition_rows = layout.num_condition_video_rows
         condition_prefix = latents[:condition_rows][None]

@@ -117,6 +117,35 @@ def test_u4_adaln_qkv_ulysses_and_vae_contracts_and_references() -> None:
     assert vae.h3_vae_video_to_uint8.can_use(u_out) is False  # CPU rejected
 
 
+@pytest.mark.cpu_only
+def test_u4_single_thread_cpu_ops_and_cached_packing() -> None:
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3 import packing
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u4 import (
+        pipeline as u4_pipeline,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.target_utils import (
+        single_thread_cpu_ops,
+    )
+
+    assert u4_pipeline.build_packed_sequence is packing.build_packed_sequence_cached
+
+    orig = torch.get_num_threads()
+    try:
+        torch.set_num_threads(4)
+        with single_thread_cpu_ops(False):
+            assert torch.get_num_threads() == 4
+        with single_thread_cpu_ops(True):
+            assert torch.get_num_threads() == 1
+        assert torch.get_num_threads() == 4
+        with pytest.raises(RuntimeError, match="boom"):
+            with single_thread_cpu_ops(True):
+                assert torch.get_num_threads() == 1
+                raise RuntimeError("boom")
+        assert torch.get_num_threads() == 4
+    finally:
+        torch.set_num_threads(orig)
+
+
 @pytest.mark.skipif(not _is_sm100(), reason="Requires SM100 CUDA")
 def test_u4_sm100_cuda_ops_parity_against_reference() -> None:
     torch.manual_seed(2)

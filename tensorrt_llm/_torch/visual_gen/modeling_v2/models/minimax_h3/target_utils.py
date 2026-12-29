@@ -145,3 +145,20 @@ def broadcast_tensor_from_rank0(
     assert tensor is not None
     dist.broadcast(tensor, src=0)
     return tensor
+
+
+@contextmanager
+def single_thread_cpu_ops(enabled: bool) -> Iterator[None]:
+    """Run short multi-rank host tensor setup single-threaded to avoid OpenMP oversubscription."""
+    if not enabled:
+        yield
+        return
+    prev_threads = torch.get_num_threads()
+    if prev_threads <= 1:
+        yield
+        return
+    torch.set_num_threads(1)
+    try:
+        yield
+    finally:
+        torch.set_num_threads(prev_threads)

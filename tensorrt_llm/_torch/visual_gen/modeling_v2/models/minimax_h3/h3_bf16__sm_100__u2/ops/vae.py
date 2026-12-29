@@ -818,7 +818,7 @@ class H3VaeAttnCute(OpWrapper):
         fma_pairs: int = 4,
         legacy_2cta: bool = False,
         persistent: bool = False,
-        poly_mode: str = "v2_deg2",
+        poly_mode: str = "v2_deg3",
         prescaled_q: bool = False,
     ) -> torch.Tensor:
         if persistent and not two_cta and not legacy_2cta and vae_attn_persistent_cute_available():
@@ -858,7 +858,7 @@ class H3VaeAttnCute(OpWrapper):
         fma_pairs: int = 4,
         legacy_2cta: bool = False,
         persistent: bool = False,
-        poly_mode: str = "v2_deg2",
+        poly_mode: str = "v2_deg3",
         prescaled_q: bool = False,
     ) -> torch.Tensor:
         del two_cta, bounded_qk, fma_pairs, legacy_2cta, persistent, poly_mode
@@ -886,7 +886,7 @@ class H3VaeAttnCute(OpWrapper):
         fma_pairs: int = 4,
         legacy_2cta: bool = False,
         persistent: bool = False,
-        poly_mode: str = "v2_deg2",
+        poly_mode: str = "v2_deg3",
         prescaled_q: bool = False,
     ) -> None:
         del (

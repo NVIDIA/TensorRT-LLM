@@ -34,16 +34,17 @@ from ..packing import (
     MINIMAX_H3_KEYFRAME_NOISE_AUG,
     MINIMAX_H3_TEXT_TAG,
     audio_latent_num_frames,
-    build_packed_sequence,
     build_row_timestep_plan_on_device,
     patchify_video_latents,
     video_latent_num_frames,
 )
+from ..packing import build_packed_sequence_cached as build_packed_sequence
 from ..pipeline import H3PipelineBase, _check_denoise_step, _component_skipped
 from ..target_utils import (
     broadcast_tensor_from_rank0,
     normalize_bf16_sm100_config,
     setup_text_encoder_tp_group,
+    single_thread_cpu_ops,
 )
 from .components.adaln_plan_cache import (
     build_adaln_schedule_key,
@@ -1527,315 +1528,326 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
         latent_width = width // self.vae.spatial_compression_ratio
         num_audio_latents = audio_latent_num_frames(num_frames)
 
-        # Overlap bit-exact CPU randn_tensor in a background worker thread behind
-        # text_encoder, token_refiner, RoPE, and prepare_adaln_plan on T2VA requests
-        # (where generator is untouched before _prepare_latents).
-        can_async_latents = (
-            not references
-            and not keyframes
-            and getattr(self, "workflow", "fl2va") != "ref2va"
-            and type(self)._prepare_latents is H3PipelineBase._prepare_latents
-            and isinstance(generator, torch.Generator)
-            and generator.device.type == "cpu"
-        )
-        latent_bcast_info = (
-            self._resolve_latent_bcast_group()
-            if (can_async_latents and self._bcast_cpu_latents_enabled())
-            else None
-        )
-        use_bcast_cpu_latents = latent_bcast_info is not None
-        launch_local_async_latents = can_async_latents and (
-            (not use_bcast_cpu_latents) or (latent_bcast_info[1] == 0)
-        )
-        latents_future: Optional[Future[tuple[torch.Tensor, torch.Tensor]]] = (
-            self._launch_async_cpu_latents(
-                num_latent_frames=num_latent_frames,
-                latent_height=latent_height,
-                latent_width=latent_width,
-                num_audio_latents=num_audio_latents,
-                generator=generator,
+        with single_thread_cpu_ops(self.world_size > 1):
+            # Overlap bit-exact CPU randn_tensor in a background worker thread behind
+            # text_encoder, token_refiner, RoPE, and prepare_adaln_plan on T2VA requests
+            # (where generator is untouched before _prepare_latents).
+            can_async_latents = (
+                not references
+                and not keyframes
+                and getattr(self, "workflow", "fl2va") != "ref2va"
+                and type(self)._prepare_latents is H3PipelineBase._prepare_latents
+                and isinstance(generator, torch.Generator)
+                and generator.device.type == "cpu"
             )
-            if launch_local_async_latents
-            else None
-        )
-        try:
-            conditioning = self._reference_conditioning(
-                references, prompt, height, width, num_frames, keyframes, generator
+            latent_bcast_info = (
+                self._resolve_latent_bcast_group()
+                if (can_async_latents and self._bcast_cpu_latents_enabled())
+                else None
             )
-            early_refined_text_embeds: Optional[torch.Tensor] = None
-            can_early_refine = (
-                os.environ.get("H3_EARLY_REFINER_LAUNCH", "1").strip().lower()
-                not in ("0", "false", "no", "off")
-                and self.device.type == "cuda"
-                and self.transformer is not None
-                and hasattr(self.transformer, "prepare_refined_text_embeds")
-                and not getattr(self, "_transformer_quant_dispatchers", None)
-                and not getattr(self, "_cuda_graph_runners", None)
-                and not (
-                    getattr(self, "cache_accelerator", None) and self.cache_accelerator.is_enabled()
+            use_bcast_cpu_latents = latent_bcast_info is not None
+            launch_local_async_latents = can_async_latents and (
+                (not use_bcast_cpu_latents) or (latent_bcast_info[1] == 0)
+            )
+            latents_future: Optional[Future[tuple[torch.Tensor, torch.Tensor]]] = (
+                self._launch_async_cpu_latents(
+                    num_latent_frames=num_latent_frames,
+                    latent_height=latent_height,
+                    latent_width=latent_width,
+                    num_audio_latents=num_audio_latents,
+                    generator=generator,
                 )
-                and "transformer"
-                not in (
-                    self.offloader.requested_components() if hasattr(self, "offloader") else set()
-                )
+                if launch_local_async_latents
+                else None
             )
-            prepacked_h2d = None
-            uses_base_timesteps = (
-                type(self)._set_timesteps is MiniMaxH3Bf16Sm100U4Pipeline._set_timesteps
-            )
-            timesteps_prepared_cpu = False
-            if conditioning is None:
-                audio_condition_latents = None
-                prompt_embeds, text_token_tags = self._encode_prompt(prompt, keyframes)
-                overlap_layout_prep = (
-                    self._pre_overlap_layout_prep_enabled()
-                    and can_early_refine
-                    and not keyframes
-                    and prompt_embeds.is_cuda
+            try:
+                conditioning = self._reference_conditioning(
+                    references, prompt, height, width, num_frames, keyframes, generator
                 )
-                if overlap_layout_prep:
-                    layout = build_packed_sequence(
-                        text_token_tags,
-                        num_latent_frames,
-                        latent_height,
-                        latent_width,
-                        num_audio_latents,
-                        self.transformer.config.patch_size,
-                        keyframe_anchors,
+                early_refined_text_embeds: Optional[torch.Tensor] = None
+                can_early_refine = (
+                    os.environ.get("H3_EARLY_REFINER_LAUNCH", "1").strip().lower()
+                    not in ("0", "false", "no", "off")
+                    and self.device.type == "cuda"
+                    and self.transformer is not None
+                    and hasattr(self.transformer, "prepare_refined_text_embeds")
+                    and not getattr(self, "_transformer_quant_dispatchers", None)
+                    and not getattr(self, "_cuda_graph_runners", None)
+                    and not (
+                        getattr(self, "cache_accelerator", None)
+                        and self.cache_accelerator.is_enabled()
                     )
-                    if uses_base_timesteps:
-                        self._set_timesteps_cpu(num_inference_steps)
-                        timesteps_prepared_cpu = True
-                    prepacked_h2d = self._prepack_layout_and_timesteps_cpu(
-                        layout, move_timesteps=uses_base_timesteps
+                    and "transformer"
+                    not in (
+                        self.offloader.requested_components()
+                        if hasattr(self, "offloader")
+                        else set()
                     )
-                    early_refined_text_embeds = self.transformer.prepare_refined_text_embeds(
-                        prompt_embeds
+                )
+                prepacked_h2d = None
+                uses_base_timesteps = (
+                    type(self)._set_timesteps is MiniMaxH3Bf16Sm100U4Pipeline._set_timesteps
+                )
+                timesteps_prepared_cpu = False
+                if conditioning is None:
+                    audio_condition_latents = None
+                    prompt_embeds, text_token_tags = self._encode_prompt(prompt, keyframes)
+                    overlap_layout_prep = (
+                        self._pre_overlap_layout_prep_enabled()
+                        and can_early_refine
+                        and not keyframes
+                        and prompt_embeds.is_cuda
                     )
-                    condition_latents = self._encode_keyframes(
-                        keyframes,
-                        latent_height,
-                        latent_width,
-                        generator,
-                    )
-                else:
-                    if can_early_refine and not keyframes and prompt_embeds.is_cuda:
+                    if overlap_layout_prep:
+                        layout = build_packed_sequence(
+                            text_token_tags,
+                            num_latent_frames,
+                            latent_height,
+                            latent_width,
+                            num_audio_latents,
+                            self.transformer.config.patch_size,
+                            keyframe_anchors,
+                        )
+                        if uses_base_timesteps:
+                            self._set_timesteps_cpu(num_inference_steps)
+                            timesteps_prepared_cpu = True
+                        prepacked_h2d = self._prepack_layout_and_timesteps_cpu(
+                            layout, move_timesteps=uses_base_timesteps
+                        )
                         early_refined_text_embeds = self.transformer.prepare_refined_text_embeds(
                             prompt_embeds
                         )
-                    layout = build_packed_sequence(
-                        text_token_tags,
-                        num_latent_frames,
-                        latent_height,
-                        latent_width,
-                        num_audio_latents,
-                        self.transformer.config.patch_size,
-                        keyframe_anchors,
-                    )
-                    condition_latents = self._encode_keyframes(
-                        keyframes,
-                        latent_height,
-                        latent_width,
-                        generator,
-                    )
-            else:
-                prompt_embeds, layout, condition_latents, audio_condition_latents = conditioning
-            if not timesteps_prepared_cpu:
-                if uses_base_timesteps:
-                    self._set_timesteps_cpu(num_inference_steps)
-                else:
-                    self._video_timesteps_cpu = None
-                    self._audio_timesteps_cpu = None
-                    self._set_timesteps(num_inference_steps)
-            (
-                position_ids,
-                token_tags,
-                video_indices,
-                audio_indices,
-                text_indices,
-            ) = self._move_layout_and_timesteps_to_device(
-                layout, move_timesteps=uses_base_timesteps, prepacked=prepacked_h2d
-            )
-            # The denoise loop indexes both schedules with one counter, and
-            # set_timesteps collapses float32 duplicates, so unequal lengths would
-            # silently truncate a stream instead of failing.
-            if len(self.scheduler.timesteps) != len(self.audio_scheduler.timesteps):
-                raise RuntimeError(
-                    "MiniMax-H3 video and audio schedules disagree: "
-                    f"{len(self.scheduler.timesteps)} vs "
-                    f"{len(self.audio_scheduler.timesteps)} steps."
-                )
-            video_ts_cpu = getattr(self, "_video_timesteps_cpu", None)
-            audio_ts_cpu = getattr(self, "_audio_timesteps_cpu", None)
-            if (
-                video_ts_cpu is None
-                or audio_ts_cpu is None
-                or len(video_ts_cpu) != len(self.scheduler.timesteps)
-                or len(audio_ts_cpu) != len(self.audio_scheduler.timesteps)
-            ):
-                stacked_ts = torch.stack(
-                    (self.scheduler.timesteps, self.audio_scheduler.timesteps)
-                ).cpu()
-                video_ts_cpu = stacked_ts[0].tolist()
-                audio_ts_cpu = stacked_ts[1].tolist()
-            row_timestep_plan, ts_idx_bounds = build_row_timestep_plan_on_device(
-                layout,
-                video_ts_cpu,
-                audio_ts_cpu,
-                condition_video_noise_aug=MINIMAX_H3_KEYFRAME_NOISE_AUG,
-                condition_audio_timestep=1.0,
-                device=self.device,
-            )
-            attach_layout_info = getattr(self.transformer, "attach_layout_info", None)
-            adaln_plan = None
-            sharded_plan = None
-            prepare_adaln_plan = getattr(self.transformer, "prepare_adaln_plan", None)
-            prepare_sharded_step_plan = getattr(self.transformer, "prepare_sharded_step_plan", None)
-            can_use_sharded_interstep = (
-                prepare_sharded_step_plan is not None
-                and getattr(getattr(self.transformer, "sharder", None), "size", 1) > 1
-                and isinstance(self.scheduler, MiniMaxH3Scheduler)
-                and isinstance(self.audio_scheduler, MiniMaxH3Scheduler)
-                and not getattr(self, "_transformer_quant_dispatchers", None)
-                and not getattr(self, "_cuda_graph_runners", None)
-                and not (
-                    getattr(self, "cache_accelerator", None) and self.cache_accelerator.is_enabled()
-                )
-            )
-            with self.offloader.context_if_requested("transformer"):
-                static_context_kwargs: dict[str, Any] = {
-                    "encoder_hidden_states": prompt_embeds,
-                    "position_ids": position_ids,
-                }
-                if early_refined_text_embeds is not None:
-                    static_context_kwargs["pre_refined_text_embeds"] = early_refined_text_embeds
-                static_context = self.prepare_transformer_inputs(
-                    "prepare_static_context",
-                    **static_context_kwargs,
-                )
-                resolved_static_context = self.resolve_transformer_inputs(static_context)
-                if attach_layout_info is not None and resolved_static_context is not None:
-                    attach_layout_info(
-                        resolved_static_context,
-                        token_tags=token_tags,
-                        video_indices=video_indices,
-                        audio_indices=audio_indices,
-                        text_indices=text_indices,
-                        cpu_token_tags=layout.token_tags,
-                        cpu_video_indices=layout.video_indices,
-                        cpu_audio_indices=layout.audio_indices,
-                        cpu_text_indices=layout.text_indices,
-                        num_condition_video_rows=layout.num_condition_video_rows,
-                        timestep_plan=row_timestep_plan,
-                        cpu_timestep_plan=None,
-                        timestep_index_bounds=ts_idx_bounds,
-                    )
-                if prepare_adaln_plan is not None:
-                    unique_ts_list = [unique_timesteps for unique_timesteps, _ in row_timestep_plan]
-                    adaln_schedule_key = build_adaln_schedule_key(
-                        video_timesteps=video_ts_cpu,
-                        audio_timesteps=audio_ts_cpu,
-                        present_segments=compute_present_segments(layout),
-                        condition_video_noise_aug=MINIMAX_H3_KEYFRAME_NOISE_AUG,
-                        condition_audio_timestep=1.0,
-                        unique_timesteps_per_step=unique_ts_list,
-                    )
-                    try:
-                        adaln_plan = prepare_adaln_plan(
-                            unique_ts_list, schedule_key=adaln_schedule_key
+                        condition_latents = self._encode_keyframes(
+                            keyframes,
+                            latent_height,
+                            latent_width,
+                            generator,
                         )
-                    except TypeError:
-                        adaln_plan = prepare_adaln_plan(unique_ts_list)
-                condition_rows = layout.num_condition_video_rows
-                audio_condition_rows = layout.num_condition_audio_rows
+                    else:
+                        if can_early_refine and not keyframes and prompt_embeds.is_cuda:
+                            early_refined_text_embeds = (
+                                self.transformer.prepare_refined_text_embeds(prompt_embeds)
+                            )
+                        layout = build_packed_sequence(
+                            text_token_tags,
+                            num_latent_frames,
+                            latent_height,
+                            latent_width,
+                            num_audio_latents,
+                            self.transformer.config.patch_size,
+                            keyframe_anchors,
+                        )
+                        condition_latents = self._encode_keyframes(
+                            keyframes,
+                            latent_height,
+                            latent_width,
+                            generator,
+                        )
+                else:
+                    prompt_embeds, layout, condition_latents, audio_condition_latents = conditioning
+                if not timesteps_prepared_cpu:
+                    if uses_base_timesteps:
+                        self._set_timesteps_cpu(num_inference_steps)
+                    else:
+                        self._video_timesteps_cpu = None
+                        self._audio_timesteps_cpu = None
+                        self._set_timesteps(num_inference_steps)
+                (
+                    position_ids,
+                    token_tags,
+                    video_indices,
+                    audio_indices,
+                    text_indices,
+                ) = self._move_layout_and_timesteps_to_device(
+                    layout, move_timesteps=uses_base_timesteps, prepacked=prepacked_h2d
+                )
+                # The denoise loop indexes both schedules with one counter, and
+                # set_timesteps collapses float32 duplicates, so unequal lengths would
+                # silently truncate a stream instead of failing.
+                if len(self.scheduler.timesteps) != len(self.audio_scheduler.timesteps):
+                    raise RuntimeError(
+                        "MiniMax-H3 video and audio schedules disagree: "
+                        f"{len(self.scheduler.timesteps)} vs "
+                        f"{len(self.audio_scheduler.timesteps)} steps."
+                    )
+                video_ts_cpu = getattr(self, "_video_timesteps_cpu", None)
+                audio_ts_cpu = getattr(self, "_audio_timesteps_cpu", None)
                 if (
-                    can_use_sharded_interstep
-                    and resolved_static_context is not None
-                    and condition_rows == 0
-                    and audio_condition_rows == 0
+                    video_ts_cpu is None
+                    or audio_ts_cpu is None
+                    or len(video_ts_cpu) != len(self.scheduler.timesteps)
+                    or len(audio_ts_cpu) != len(self.audio_scheduler.timesteps)
                 ):
-                    sharded_plan = prepare_sharded_step_plan(
-                        resolved_static_context,
-                        token_tags=token_tags,
-                        cpu_video_indices=layout.video_indices,
-                        cpu_audio_indices=layout.audio_indices,
-                        cpu_text_indices=layout.text_indices,
-                        num_condition_video_rows=0,
-                        num_condition_audio_rows=0,
-                        condition_video_latents=None,
-                        condition_audio_latents=None,
-                        timestep_plan=row_timestep_plan,
+                    stacked_ts = torch.stack(
+                        (self.scheduler.timesteps, self.audio_scheduler.timesteps)
+                    ).cpu()
+                    video_ts_cpu = stacked_ts[0].tolist()
+                    audio_ts_cpu = stacked_ts[1].tolist()
+                row_timestep_plan, ts_idx_bounds = build_row_timestep_plan_on_device(
+                    layout,
+                    video_ts_cpu,
+                    audio_ts_cpu,
+                    condition_video_noise_aug=MINIMAX_H3_KEYFRAME_NOISE_AUG,
+                    condition_audio_timestep=1.0,
+                    device=self.device,
+                )
+                attach_layout_info = getattr(self.transformer, "attach_layout_info", None)
+                adaln_plan = None
+                sharded_plan = None
+                prepare_adaln_plan = getattr(self.transformer, "prepare_adaln_plan", None)
+                prepare_sharded_step_plan = getattr(
+                    self.transformer, "prepare_sharded_step_plan", None
+                )
+                can_use_sharded_interstep = (
+                    prepare_sharded_step_plan is not None
+                    and getattr(getattr(self.transformer, "sharder", None), "size", 1) > 1
+                    and isinstance(self.scheduler, MiniMaxH3Scheduler)
+                    and isinstance(self.audio_scheduler, MiniMaxH3Scheduler)
+                    and not getattr(self, "_transformer_quant_dispatchers", None)
+                    and not getattr(self, "_cuda_graph_runners", None)
+                    and not (
+                        getattr(self, "cache_accelerator", None)
+                        and self.cache_accelerator.is_enabled()
+                    )
+                )
+                with self.offloader.context_if_requested("transformer"):
+                    static_context_kwargs: dict[str, Any] = {
+                        "encoder_hidden_states": prompt_embeds,
+                        "position_ids": position_ids,
+                    }
+                    if early_refined_text_embeds is not None:
+                        static_context_kwargs["pre_refined_text_embeds"] = early_refined_text_embeds
+                    static_context = self.prepare_transformer_inputs(
+                        "prepare_static_context",
+                        **static_context_kwargs,
+                    )
+                    resolved_static_context = self.resolve_transformer_inputs(static_context)
+                    if attach_layout_info is not None and resolved_static_context is not None:
+                        attach_layout_info(
+                            resolved_static_context,
+                            token_tags=token_tags,
+                            video_indices=video_indices,
+                            audio_indices=audio_indices,
+                            text_indices=text_indices,
+                            cpu_token_tags=layout.token_tags,
+                            cpu_video_indices=layout.video_indices,
+                            cpu_audio_indices=layout.audio_indices,
+                            cpu_text_indices=layout.text_indices,
+                            num_condition_video_rows=layout.num_condition_video_rows,
+                            timestep_plan=row_timestep_plan,
+                            cpu_timestep_plan=None,
+                            timestep_index_bounds=ts_idx_bounds,
+                        )
+                    if prepare_adaln_plan is not None:
+                        unique_ts_list = [
+                            unique_timesteps for unique_timesteps, _ in row_timestep_plan
+                        ]
+                        adaln_schedule_key = build_adaln_schedule_key(
+                            video_timesteps=video_ts_cpu,
+                            audio_timesteps=audio_ts_cpu,
+                            present_segments=compute_present_segments(layout),
+                            condition_video_noise_aug=MINIMAX_H3_KEYFRAME_NOISE_AUG,
+                            condition_audio_timestep=1.0,
+                            unique_timesteps_per_step=unique_ts_list,
+                        )
+                        try:
+                            adaln_plan = prepare_adaln_plan(
+                                unique_ts_list, schedule_key=adaln_schedule_key
+                            )
+                        except TypeError:
+                            adaln_plan = prepare_adaln_plan(unique_ts_list)
+                    condition_rows = layout.num_condition_video_rows
+                    audio_condition_rows = layout.num_condition_audio_rows
+                    if (
+                        can_use_sharded_interstep
+                        and resolved_static_context is not None
+                        and condition_rows == 0
+                        and audio_condition_rows == 0
+                    ):
+                        sharded_plan = prepare_sharded_step_plan(
+                            resolved_static_context,
+                            token_tags=token_tags,
+                            cpu_video_indices=layout.video_indices,
+                            cpu_audio_indices=layout.audio_indices,
+                            cpu_text_indices=layout.text_indices,
+                            num_condition_video_rows=0,
+                            num_condition_audio_rows=0,
+                            condition_video_latents=None,
+                            condition_audio_latents=None,
+                            timestep_plan=row_timestep_plan,
+                        )
+                        if (
+                            sharded_plan is not None
+                            and self.device.type == "cuda"
+                            and self.dtype == torch.bfloat16
+                        ):
+                            register_h3_to_out_tunable_tactic(
+                                sharded_plan.batch_size * sharded_plan.rows_per_rank
+                            )
+                    if use_bcast_cpu_latents:
+                        assert latent_bcast_info is not None
+                        bcast_group, bcast_group_rank, bcast_src_global_rank = latent_bcast_info
+                        latents, audio_latents = self._finish_and_bcast_cpu_latents(
+                            latents_future,
+                            num_latent_frames=num_latent_frames,
+                            latent_height=latent_height,
+                            latent_width=latent_width,
+                            num_audio_latents=num_audio_latents,
+                            bcast_group=bcast_group,
+                            bcast_group_rank=bcast_group_rank,
+                            bcast_src_global_rank=bcast_src_global_rank,
+                        )
+                        latents_future = None
+                    elif latents_future is not None:
+                        latents, audio_latents = self._finish_async_cpu_latents(latents_future)
+                        latents_future = None
+                    else:
+                        latents, audio_latents = self._prepare_latents(
+                            num_latent_frames=num_latent_frames,
+                            latent_height=latent_height,
+                            latent_width=latent_width,
+                            num_audio_latents=num_audio_latents,
+                            generator=generator,
+                            condition_latents=condition_latents,
+                        )
+                    condition_prefix = latents[:condition_rows][None]
+                    audio_condition_prefix = (
+                        audio_condition_latents[None]
+                        if audio_condition_latents is not None
+                        else audio_latents[None, :0]
                     )
                     if (
-                        sharded_plan is not None
-                        and self.device.type == "cuda"
-                        and self.dtype == torch.bfloat16
+                        can_use_sharded_interstep
+                        and resolved_static_context is not None
+                        and sharded_plan is None
                     ):
-                        register_h3_to_out_tunable_tactic(
-                            sharded_plan.batch_size * sharded_plan.rows_per_rank
+                        sharded_plan = prepare_sharded_step_plan(
+                            resolved_static_context,
+                            token_tags=token_tags,
+                            cpu_video_indices=layout.video_indices,
+                            cpu_audio_indices=layout.audio_indices,
+                            cpu_text_indices=layout.text_indices,
+                            num_condition_video_rows=condition_rows,
+                            num_condition_audio_rows=audio_condition_rows,
+                            condition_video_latents=condition_prefix
+                            if condition_rows > 0
+                            else None,
+                            condition_audio_latents=(
+                                audio_condition_prefix if audio_condition_rows > 0 else None
+                            ),
+                            timestep_plan=row_timestep_plan,
                         )
-                if use_bcast_cpu_latents:
-                    assert latent_bcast_info is not None
-                    bcast_group, bcast_group_rank, bcast_src_global_rank = latent_bcast_info
-                    latents, audio_latents = self._finish_and_bcast_cpu_latents(
-                        latents_future,
-                        num_latent_frames=num_latent_frames,
-                        latent_height=latent_height,
-                        latent_width=latent_width,
-                        num_audio_latents=num_audio_latents,
-                        bcast_group=bcast_group,
-                        bcast_group_rank=bcast_group_rank,
-                        bcast_src_global_rank=bcast_src_global_rank,
-                    )
-                    latents_future = None
-                elif latents_future is not None:
-                    latents, audio_latents = self._finish_async_cpu_latents(latents_future)
-                    latents_future = None
-                else:
-                    latents, audio_latents = self._prepare_latents(
-                        num_latent_frames=num_latent_frames,
-                        latent_height=latent_height,
-                        latent_width=latent_width,
-                        num_audio_latents=num_audio_latents,
-                        generator=generator,
-                        condition_latents=condition_latents,
-                    )
-                condition_prefix = latents[:condition_rows][None]
-                audio_condition_prefix = (
-                    audio_condition_latents[None]
-                    if audio_condition_latents is not None
-                    else audio_latents[None, :0]
-                )
-                if (
-                    can_use_sharded_interstep
-                    and resolved_static_context is not None
-                    and sharded_plan is None
-                ):
-                    sharded_plan = prepare_sharded_step_plan(
-                        resolved_static_context,
-                        token_tags=token_tags,
-                        cpu_video_indices=layout.video_indices,
-                        cpu_audio_indices=layout.audio_indices,
-                        cpu_text_indices=layout.text_indices,
-                        num_condition_video_rows=condition_rows,
-                        num_condition_audio_rows=audio_condition_rows,
-                        condition_video_latents=condition_prefix if condition_rows > 0 else None,
-                        condition_audio_latents=(
-                            audio_condition_prefix if audio_condition_rows > 0 else None
-                        ),
-                        timestep_plan=row_timestep_plan,
-                    )
-                    if (
-                        sharded_plan is not None
-                        and self.device.type == "cuda"
-                        and self.dtype == torch.bfloat16
-                    ):
-                        register_h3_to_out_tunable_tactic(
-                            sharded_plan.batch_size * sharded_plan.rows_per_rank
-                        )
-        finally:
-            if latents_future is not None:
-                latents_future.result()
+                        if (
+                            sharded_plan is not None
+                            and self.device.type == "cuda"
+                            and self.dtype == torch.bfloat16
+                        ):
+                            register_h3_to_out_tunable_tactic(
+                                sharded_plan.batch_size * sharded_plan.rows_per_rank
+                            )
+            finally:
+                if latents_future is not None:
+                    latents_future.result()
         # H3's native time increases toward clean. Attention and graph-phase
         # scheduling use descending normalized noise, protecting both streams.
         attention_timesteps = 1.0 - torch.minimum(

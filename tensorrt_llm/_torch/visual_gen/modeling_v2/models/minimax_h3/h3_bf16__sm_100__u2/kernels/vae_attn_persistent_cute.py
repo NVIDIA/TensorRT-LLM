@@ -2,14 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Target-local kernel: specialized for 2-GPU (Ulysses=2) SM100 BF16 CE/asymmetric-split path.
 
-"""Blackwell SM100+ persistent 1-CTA CuTe-DSL D=64 Video VAE attention kernel.
-
-Verified in ``group_d_vae_attn_003.json`` (252-call weighted video VAE decode):
-  - ``pers_v2_deg2_fma3_prescaled``: 100.69 ms vs 121.30 ms incumbent (-20.61 ms,
-    1.2047x speedup, 50.5 dB SNR vs FP32 SDPA, max_abs <= 0.00143).
-  - ``pers_v2_deg2_fma3`` (non-prescaled fallback): 103.57 ms (-17.73 ms, 1.1712x,
-    52.08 dB SNR).
-"""
+"""Blackwell SM100+ persistent 1-CTA CuTe-DSL D=64 Video VAE attention kernel."""
 
 from __future__ import annotations
 
@@ -39,8 +32,6 @@ _ATTN_EVICT_FIRST = 0x12F0000000000000
 _ATTN_EVICT_LAST = 0x14F0000000000000
 
 _dispatch_counts: dict[str, int] = {
-    "persistent_v2_deg2_prescaled": 0,
-    "persistent_v2_deg2": 0,
     "persistent_v2_deg3_prescaled": 0,
     "persistent_v2_deg3": 0,
     "other_cute": 0,
@@ -282,92 +273,6 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
             Float32(llvm.extractvalue(f32, result, [1], loc=loc, ip=ip)),
         )
 
-    @dsl_user_op
-    def _vae_exp2_pair_v2_deg2(
-        val_lo: Float32, val_hi: Float32, scale_log2: Float32, *, loc=None, ip=None
-    ):
-        """Remez minimax degree-2 PTX poly (5 f32x2 + 2 INT32, -36.4% ops vs v1)."""
-        f32 = Float32.mlir_type
-        result = _asm(
-            llvm.StructType.get_literal([f32, f32]),
-            [
-                Float32(val_lo).ir_value(loc=loc, ip=ip),
-                Float32(val_hi).ir_value(loc=loc, ip=ip),
-                Float32(scale_log2).ir_value(loc=loc, ip=ip),
-            ],
-            """
-            {
-                .reg .b64 input, sc, bias, rounded, neg_int, fraction, poly, c0, c1, c2;
-                .reg .b32 exp_lo, exp_hi, bits_lo, bits_hi;
-                mov.b64 input, {$2, $3};
-                mov.b64 sc, {$4, $4};
-                mov.b64 bias, 0x4b4000004b400000;
-                mov.b64 c2, 0x3e7426b73e7426b7;
-                mov.b64 c1, 0x3f34152b3f34152b;
-                mov.b64 c0, 0x3f800e853f800e85;
-                fma.rn.f32x2 rounded, input, sc, bias;
-                sub.rn.f32x2 neg_int, bias, rounded;
-                fma.rn.f32x2 fraction, input, sc, neg_int;
-                fma.rn.f32x2 poly, c2, fraction, c1;
-                fma.rn.f32x2 poly, poly, fraction, c0;
-                mov.b64 {exp_lo, exp_hi}, rounded;
-                mov.b64 {bits_lo, bits_hi}, poly;
-                mad.lo.u32 bits_lo, exp_lo, 0x00800000, bits_lo;
-                mad.lo.u32 bits_hi, exp_hi, 0x00800000, bits_hi;
-                mov.b32 $0, bits_lo;
-                mov.b32 $1, bits_hi;
-            }
-            """,
-            "=f,=f,f,f,f",
-            loc=loc,
-            ip=ip,
-        )
-        return (
-            Float32(llvm.extractvalue(f32, result, [0], loc=loc, ip=ip)),
-            Float32(llvm.extractvalue(f32, result, [1], loc=loc, ip=ip)),
-        )
-
-    @dsl_user_op
-    def _vae_exp2_pair_v2_deg2_prescaled(val_lo: Float32, val_hi: Float32, *, loc=None, ip=None):
-        """Prescaled-Q Remez degree-2 PTX poly (5 f32x2 + 2 INT32, zero scale register)."""
-        f32 = Float32.mlir_type
-        result = _asm(
-            llvm.StructType.get_literal([f32, f32]),
-            [
-                Float32(val_lo).ir_value(loc=loc, ip=ip),
-                Float32(val_hi).ir_value(loc=loc, ip=ip),
-            ],
-            """
-            {
-                .reg .b64 input, bias, rounded, neg_int, fraction, poly, c0, c1, c2;
-                .reg .b32 exp_lo, exp_hi, bits_lo, bits_hi;
-                mov.b64 input, {$2, $3};
-                mov.b64 bias, 0x4b4000004b400000;
-                mov.b64 c2, 0x3e7426b73e7426b7;
-                mov.b64 c1, 0x3f34152b3f34152b;
-                mov.b64 c0, 0x3f800e853f800e85;
-                add.rn.f32x2 rounded, input, bias;
-                sub.rn.f32x2 neg_int, bias, rounded;
-                add.rn.f32x2 fraction, input, neg_int;
-                fma.rn.f32x2 poly, c2, fraction, c1;
-                fma.rn.f32x2 poly, poly, fraction, c0;
-                mov.b64 {exp_lo, exp_hi}, rounded;
-                mov.b64 {bits_lo, bits_hi}, poly;
-                mad.lo.u32 bits_lo, exp_lo, 0x00800000, bits_lo;
-                mad.lo.u32 bits_hi, exp_hi, 0x00800000, bits_hi;
-                mov.b32 $0, bits_lo;
-                mov.b32 $1, bits_hi;
-            }
-            """,
-            "=f,=f,f,f",
-            loc=loc,
-            ip=ip,
-        )
-        return (
-            Float32(llvm.extractvalue(f32, result, [0], loc=loc, ip=ip)),
-            Float32(llvm.extractvalue(f32, result, [1], loc=loc, ip=ip)),
-        )
-
     @cute.jit
     def _attn_upload_1cta(
         atom,
@@ -430,7 +335,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
             skip_oob_warps: bool = True,
             num_sms: int = GB200_SMS,
         ) -> None:
-            if poly_mode not in ("v1_deg3", "v2_deg3", "v2_deg2"):
+            if poly_mode not in ("v1_deg3", "v2_deg3"):
                 raise ValueError(f"Unsupported poly_mode={poly_mode!r}")
             self.is_bf16 = bool(is_bf16)
             self.elem_ty = BFloat16 if is_bf16 else Float16
@@ -452,15 +357,10 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
                 col = pair * 2
                 if cutlass.const_expr(self.fma_mask[pair]):
                     if cutlass.const_expr(self.prescaled_q):
-                        if cutlass.const_expr(self.poly_mode == "v2_deg2"):
-                            lo, hi = _vae_exp2_pair_v2_deg2_prescaled(vals[col], vals[col + 1])
-                        else:
-                            lo, hi = _vae_exp2_pair_v2_deg3_prescaled(vals[col], vals[col + 1])
+                        lo, hi = _vae_exp2_pair_v2_deg3_prescaled(vals[col], vals[col + 1])
                     else:
                         if cutlass.const_expr(self.poly_mode == "v1_deg3"):
                             lo, hi = _vae_exp2_pair_v1_deg3(vals[col], vals[col + 1], scale_log2)
-                        elif cutlass.const_expr(self.poly_mode == "v2_deg2"):
-                            lo, hi = _vae_exp2_pair_v2_deg2(vals[col], vals[col + 1], scale_log2)
                         else:
                             lo, hi = _vae_exp2_pair_v2_deg3(vals[col], vals[col + 1], scale_log2)
                 else:
@@ -1536,9 +1436,7 @@ def _vae_attn_persistent_cute_op(
     )
     scale_log2 = float(softmax_scale) * math.log2(math.e)
     fn(q_c, k_c, v_c, out, scale_log2)
-    if persistent and poly_mode == "v2_deg2":
-        key = "persistent_v2_deg2_prescaled" if prescaled_q else "persistent_v2_deg2"
-    elif persistent and poly_mode == "v2_deg3":
+    if persistent and poly_mode == "v2_deg3":
         key = "persistent_v2_deg3_prescaled" if prescaled_q else "persistent_v2_deg3"
     else:
         key = "other_cute"
@@ -1569,12 +1467,12 @@ def apply_vae_attn_persistent_cute(
     *,
     softmax_scale: float | None = None,
     persistent: bool = True,
-    poly_mode: str = "v2_deg2",
+    poly_mode: str = "v2_deg3",
     fma_pairs: int = 3,
     prescaled_q: bool = False,
     skip_oob_warps: bool = True,
 ) -> torch.Tensor:
-    """Persistent 1-CTA SM100 CuTe-DSL D=64 Video VAE attention (v2_deg2/v2_deg3, prescaled Q)."""
+    """Persistent 1-CTA SM100 CuTe-DSL D=64 Video VAE attention (v2_deg3, prescaled Q)."""
     if torch.is_grad_enabled() and any(t.requires_grad for t in (q, k, v)):
         raise ValueError("MiniMax-H3 persistent CuTe-DSL VAE attention does not support autograd")
     scale = VAE_SCALE if softmax_scale is None else float(softmax_scale)
