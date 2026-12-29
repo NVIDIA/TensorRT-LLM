@@ -1612,7 +1612,6 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         if (
             isinstance(session, RxSession)
             and not session._enforce_physical_ownership
-            and time.monotonic() >= session._next_cancel_retry
             and (session._cancel_notification_started or session._bounce_writers_pending())
         ):
             session.notify_cancel(nonblocking=True)
