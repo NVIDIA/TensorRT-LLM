@@ -314,7 +314,7 @@ def _can_defer_tokenization(tokenizer: object) -> bool:
     # Python tokenizers can customize encode without changing the call path.
     return (
         isinstance(tokenizer, PreTrainedTokenizer)
-        and (cls._encode_plus, cls.prepare_for_model, cls.pad) == _PYTHON_METHODS
+        and (cls._encode_plus, type(tokenizer).prepare_for_model, cls.pad) == _PYTHON_METHODS
     )
 
 

@@ -784,11 +784,13 @@ def test_processor_defers_only_text_tensors() -> None:
     from tensorrt_llm.inputs import multimodal
     from tensorrt_llm.inputs.multimodal import _call_hf_processor
 
-    processor = LlavaNextProcessor(BaseImageProcessor(), ByT5Tokenizer(), patch_size=2)
+    image_processor = BaseImageProcessor()
+    tokenizer = ByT5Tokenizer()
+    processor = LlavaNextProcessor(image_processor, tokenizer, patch_size=2)
     pixels = torch.ones(1, 1, 3, 2, 2)
     inputs = dict(text="a", images=pixels, padding=True, return_tensors="pt")
     media = {"pixel_values": pixels, "image_sizes": torch.tensor([[2, 2]])}
-    with patch.object(processor.image_processor, "preprocess", return_value=media) as image:
+    with patch.object(image_processor, "preprocess", return_value=media) as image:
         expected = processor(**inputs)
         with patch.object(torch, "from_numpy", wraps=torch.from_numpy) as convert:
             result = _call_hf_processor(processor, inputs)
@@ -815,7 +817,7 @@ def test_processor_defers_only_text_tensors() -> None:
         torch.testing.assert_close(result.data, processor(**inputs, **options).data)
 
     inputs = dict(text="a", return_tensors="pt")
-    for obj, method in ((processor, "_merge_kwargs"), (processor.tokenizer, "_encode_plus")):
+    for obj, method in ((processor, "_merge_kwargs"), (tokenizer, "_encode_plus")):
         with (
             patch.object(obj, method, wraps=getattr(obj, method)) as override,
             patch.object(torch, "from_numpy", wraps=torch.from_numpy) as convert,
@@ -949,7 +951,6 @@ def test_overridden_calls_keep_tensor_options() -> None:
         PreTrainedTokenizerFast,
     )
     from transformers.image_processing_utils import BaseImageProcessor
-    from transformers.processing_utils import ProcessingKwargs, Unpack
 
     from tensorrt_llm.inputs.multimodal import _call_hf_processor
     from tensorrt_llm.inputs.tokenization import _tokenize_text
@@ -958,7 +959,7 @@ def test_overridden_calls_keep_tensor_options() -> None:
     calls = []
 
     class Marker:
-        def __call__(self, *args: object, **kwargs: Unpack[ProcessingKwargs]) -> BatchFeature:
+        def __call__(self, *args: object, **kwargs: object) -> BatchFeature:
             calls.append((args, kwargs))
             ids = torch.tensor([[7, 0]]) if kwargs.get("return_tensors") == "pt" else [0]
             return BatchFeature({"input_ids": ids})

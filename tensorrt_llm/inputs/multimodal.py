@@ -1761,7 +1761,8 @@ def _call_hf_processor(processor: _hf.ProcessorMixin,
 
     # The processor removes return_tensors before the media cache sees text.
     # Check its backing tokenizer but keep the adapter on the call path.
-    tokenizer = processor.tokenizer
+    verified: Any = processor
+    tokenizer = verified.tokenizer
     if isinstance(tokenizer, _MediaTokenizer):
         if ("__call__" in vars(tokenizer)
                 or type(tokenizer).__call__ is not _MEDIA_CALL):

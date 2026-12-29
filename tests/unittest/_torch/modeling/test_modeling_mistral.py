@@ -777,7 +777,8 @@ def test_hf_processor_packs_default_tensor_fields() -> None:
         result = _call_hf_processor(proc._processor, inputs)
     convert.assert_not_called()
     assert PixtralProcessorKwargs._defaults["common_kwargs"] == common
-    torch.testing.assert_close(result.data, proc._processor(**inputs).data, check_stride=True)
+    expected: Any = proc._processor(**inputs)
+    torch.testing.assert_close(result.data, expected.data, check_stride=True)
 
 
 @pytest.mark.cpu_only
