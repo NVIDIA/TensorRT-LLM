@@ -1854,9 +1854,9 @@ def fp8_grouped_lowm(
     ``n_tiles``: 8-column tiles per CTA (``group_n`` a multiple of ``8 * n_tiles``), same result.
     ``release_after_wait``: dependents are released after this launch's dependency wait.
     ``mma_options``: as :func:`mxfp8_lowm_linear`'s. ``rope_smem`` (with ``inverse_rope``): each CTA stages
-    its rows' cos/sin table rows in shared memory once (the same result). ``early_oa`` (the SM103 six-row O-A of one
-    group over an input already rotated back, with PDL): the weights of its first four K chunks convert before the
-    dependency wait; ``oa_default_occupancy`` (with it): the compiler picks the register allocation. Both give the
+    its rows' cos/sin table rows in shared memory once (the same result). ``early_oa`` (the SM103 five- or six-row O-A
+    of one group over an input already rotated back, with PDL): the weights of its first four K chunks convert before
+    the dependency wait; ``oa_default_occupancy`` (with it): the compiler picks the register allocation. Both give the
     plain launch's bits.
     """
     m = x.shape[0]
@@ -1868,7 +1868,8 @@ def fp8_grouped_lowm(
     pdl = get_env_enable_pdl()
     if early_oa and not (
         pdl
-        and (m, n, k, group_n, n_tiles) == (6, 1024, 4096, 1024, 2)
+        and m in (5, 6)
+        and (n, k, group_n, n_tiles) == (1024, 4096, 1024, 2)
         and inverse_rope is None
         and not release_after_wait
         and bf16_dequant
@@ -1879,7 +1880,9 @@ def fp8_grouped_lowm(
         and weight.is_contiguous()
         and _current_sm(weight.device) == 103
     ):
-        raise ValueError("the early weight conversion is the SM103 six-row O-A launch's, with PDL")
+        raise ValueError(
+            "the early weight conversion is the SM103 five- or six-row O-A launch's, with PDL"
+        )
     if oa_default_occupancy and not early_oa:
         raise ValueError("the default occupancy is the early six-row O-A launch's")
     fn, rows = _mma_kernel(
@@ -1902,9 +1905,9 @@ def fp8_grouped_lowm(
     )
     if early_oa and torch.cuda.is_current_stream_capturing():
         logger.info_once(
-            f"SM103 captured the six-row O-A with early weight conversion (default occupancy "
+            f"SM103 captured the {m}-row O-A with early weight conversion (default occupancy "
             f"{oa_default_occupancy})",
-            key=f"sm103_early_oa_{oa_default_occupancy}",
+            key=f"sm103_early_oa_{m}_{oa_default_occupancy}",
         )
     x, x_view = _a_operand(x, rows)
     out = torch.empty((rows, n), dtype=torch.bfloat16, device=x.device)

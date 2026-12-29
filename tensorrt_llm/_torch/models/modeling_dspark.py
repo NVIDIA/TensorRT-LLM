@@ -1142,6 +1142,14 @@ def dspark_attention_forward_batched(
 
 # Row cap of the small-M kernels the TP path uses (one row per draft position).
 _TP_ATTN_ROW_LIMIT = 64
+
+
+def _draft_early_release(rows: int) -> bool:
+    """Whether SM103's five-row TP draft attention (one request's block) releases its O-A launch at its dependency
+    wait; the O-A converts its first weight chunks meanwhile and waits before it reads the attention output."""
+    return rows == 5 and get_sm_version() == 103 and get_env_enable_pdl()
+
+
 # The stage-0 token table trades KV-cache capacity for lower batch-one draft latency: on by default on SM107 and for
 # a draft that serves one request at a time, off elsewhere; "1" / "0" override it.
 _STAGE0_TABLE_ENV = "TRTLLM_DSPARK_STAGE0_TABLE"
@@ -1567,6 +1575,7 @@ def dspark_attention_forward_tp(
         block_tables, positions, valid_lengths, capacities = ring_attention_metadata
     else:
         positions, valid_lengths = start_pos, valid_len
+    early = _draft_early_release(rows)
     o = fused_dsv4_dspark_attention(
         q.view(g, block, attn.num_heads_tp, head_dim),
         draft_block,
@@ -1579,6 +1588,7 @@ def dspark_attention_forward_tp(
         step.inverse_rope_freqs,
         softmax_scale,
         pdl=True,
+        early_release=early,
     )
     groups, o_rank, group_k = attn.o_a_proj.shape
     o_flat = o.view(rows, groups * group_k)
@@ -1600,6 +1610,7 @@ def dspark_attention_forward_tp(
             wo_a_scale,
             o_rank,
             n_tiles=o_tiles,
+            early_oa=early and groups == 1 and (o_rank, group_k, o_tiles) == (1024, 4096, 2),
         )
     if ob_allreduce is not None and ob_boundary_enabled(rows):
         # the boundary's launch runs this wo_b with the low-M GEMM's bits, then reduces and finishes

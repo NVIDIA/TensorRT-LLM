@@ -59,6 +59,8 @@ struct Params
     int pageSize;
     float scaleLog2;
     bool usePdl;
+    //! With usePdl: release dependents right after the dependency wait; every dependent must wait before reading out.
+    bool releaseEarly;
 };
 
 //! Launches one cluster per query token on the supplied stream.

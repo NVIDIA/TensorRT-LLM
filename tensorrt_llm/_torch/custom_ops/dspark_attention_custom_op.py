@@ -201,10 +201,13 @@ def fused_dsv4_dspark_attention(
     inverse_rope_freqs: torch.Tensor,
     softmax_scale: float,
     pdl: bool = False,
+    early_release: bool = False,
 ) -> torch.Tensor:
     """Attend to a 128-token context window and fuse the inverse-RoPE epilogue.
 
-    PDL takes effect on SM100 and SM103 when enabled. On SM107 a few heads of a small batch (at most
+    PDL takes effect on SM100 and SM103 when enabled. ``early_release`` (SM103 native kernel with PDL): the launch
+    releases its dependents right after its own dependency wait, so the next launch must wait before reading the
+    output. On SM107 a few heads of a small batch (at most
     ``split_kv_attention.MAX_CLUSTERS`` clusters of (request, token, 8 heads)) take the split-KV kernel: one 8-CTA
     cluster per (request, token, 8 heads), each CTA a slice of the keys; only the order of the softmax sums differs.
 
@@ -318,6 +321,7 @@ def fused_dsv4_dspark_attention(
         )
     native = _get_dspark_h8_op(q.device, heads, batch)
     if native is not None:
+        release = early_release and _attention_pdl(pdl, "sm_103")
         result = native(
             q,
             draft_block,
@@ -330,8 +334,16 @@ def fused_dsv4_dspark_attention(
             inverse_rope_freqs,
             softmax_scale,
             _attention_pdl(pdl, "sm_103"),
+            # passed only when set, so libraries without the flag keep the default call
+            *((True,) if release else ()),
         )
         if result is not None:
+            if release and torch.cuda.is_current_stream_capturing():
+                logger.info_once(
+                    f"SM103 captured the DSpark draft attention ({batch * block} rows) releasing its dependents "
+                    "at its dependency wait",
+                    key=f"dspark_h8_early_release_{batch * block}",
+                )
             return result
     arch_str = _get_dspark_arch_str()
     if arch_str is None:
@@ -378,6 +390,7 @@ def _(
     inverse_rope_freqs: torch.Tensor,
     softmax_scale: float,
     pdl: bool = False,
+    early_release: bool = False,
 ) -> torch.Tensor:
     return torch.empty_like(q)
 

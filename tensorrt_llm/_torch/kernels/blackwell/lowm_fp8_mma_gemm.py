@@ -450,15 +450,19 @@ class LowMFp8MmaGemmKernel:
         ):
             raise ValueError("the early weight conversion needs the six-row packed q_a | kv launch")
         self.early_qkv = early_qkv
+        # The prefix conversion reads only weights and scales, so five rows (the DSpark draft) keep the same bits.
         if early_oa and not (
             use_pdl
-            and (num_rows, group_n, k_extent, k_warps, n_tiles) == (6, 1024, 4096, 8, 2)
+            and num_rows in (5, 6)
+            and (group_n, k_extent, k_warps, n_tiles) == (1024, 4096, 8, 2)
             and self.swap_ab
             and self.bf16_dequant
             and not (split_n or packed_n16_k64 or scale_swizzled or a_rms_norm)
             and not (a_rope_head_dim or rope_head_dim or release_after_wait or release_at_exit)
         ):
-            raise ValueError("the early weight conversion needs the six-row grouped O-A launch")
+            raise ValueError(
+                "the early weight conversion needs the five- or six-row grouped O-A launch"
+            )
         if oa_default_occupancy and not early_oa:
             raise ValueError("the default occupancy is the early six-row O-A launch's")
         self.early_oa = early_oa
