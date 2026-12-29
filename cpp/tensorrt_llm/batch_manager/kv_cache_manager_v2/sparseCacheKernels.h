@@ -161,6 +161,7 @@ struct SparseResolveArgs
     //! Which of the life cycle's selections this call resolves: the metadata row every
     //! sparse buffer of every layer naming that selection shares.
     int32_t selectionSlot;
+    bool wideProbe = false; //!< Use the long-ordinal probe word.
 
     //! [numRows][selectionWidth] unit ordinals, negative where the selection is padded.
     //! An ordinal may repeat within a row: every position naming a unit resolves to the one
@@ -263,24 +264,20 @@ struct SparseResolveArgs
     int32_t* peakUse = nullptr;
 };
 
-//! Shared memory one CTA needs for `entriesPerSelection` entries and `selectionWidth`
-//! selections. The probe index holds all input positions and targets half load for a fitting selection;
-//! the staged entry words and their classification grow linearly with entriesPerSelection.
-[[nodiscard]] size_t sparseResolveSharedBytes(
-    int32_t entriesPerSelection, int32_t selectionWidth, int32_t maxInFlightUnits);
-
 //! Return the resolve's shared-memory requirement after checking it against the current
 //! device's opt-in limit less the kernel's static shared memory. Used when constructing
-//! a Batch and before launching the kernel; also opts the kernel in to that limit.
+//! the manager and before launching the kernel; also opts the kernel in to that limit.
+//! Prefer a half-full probe table and allow up to two-thirds load if the preferred layout exceeds the limit.
 [[nodiscard]] size_t checkedSparseResolveSharedBytes(
-    int32_t entriesPerSelection, int32_t selectionWidth, int32_t maxInFlightUnits);
+    int32_t entriesPerSelection, int32_t selectionWidth, int32_t maxInFlightUnits, bool wideProbe);
 
 //! The most entries one selection's cache may hold for its resolve to fit the current
-//! device: the largest count whose sparseResolveSharedBytes stays within the opt-in limit
-//! checkedSparseResolveSharedBytes checks against, and at most
-//! SparseCacheConfig::kMaxCacheEntries. Zero when no cache fits beside a row of
-//! `selectionWidth` selected and `maxInFlightUnits` in-flight units.
-[[nodiscard]] int32_t sparseResolveMaxCacheEntries(int32_t selectionWidth, int32_t maxInFlightUnits);
+//! device with the given probe width, and at most SparseCacheConfig::kMaxCacheEntries.
+//! Like the launch, it prefers the half-load probe table: the answer is the largest cache
+//! beside that table when one holds the row, and otherwise the largest beside the fallback
+//! table. checkedSparseResolveSharedBytes accepts every count up to it. Zero when no cache
+//! fits beside a row of `selectionWidth` selected and `maxInFlightUnits` in-flight units.
+[[nodiscard]] int32_t sparseResolveMaxCacheEntries(int32_t selectionWidth, int32_t maxInFlightUnits, bool wideProbe);
 
 //! Multiprocessors `device` has, which is the one part of the grid sizing below that costs
 //! a driver call and so the one part worth holding on to.

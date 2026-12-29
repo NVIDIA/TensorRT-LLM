@@ -555,6 +555,7 @@ class SparseOffloadCacheMixin(_OffloadBase):
             num_selected_units=self._sparse_offload_topk,
             unit_tokens=unit_tokens,
             tokens_per_block=self.tokens_per_block,
+            max_seq_len=self.max_seq_len,
             gpu_cache_factor=self._sparse_kv_offload.gpu_cache_factor,
             max_in_flight_tokens=config.sparse_max_in_flight_tokens,
             selection_id=selection_id,

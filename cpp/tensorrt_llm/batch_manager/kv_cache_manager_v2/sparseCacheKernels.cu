@@ -117,12 +117,13 @@ struct SmemLayout
 
 //! @param required Length of the virtual list the probe walks: in-flight units first,
 //! then the selection.
-__host__ __device__ inline SmemLayout smemLayout(int32_t tableSize, int32_t entries, int32_t required) noexcept
+__host__ __device__ inline SmemLayout smemLayout(
+    int32_t tableSize, int32_t entries, int32_t required, size_t probeWordBytes) noexcept
 {
     SmemLayout layout;
     size_t offset = 0;
     layout.table = offset;
-    offset = alignUp16(offset + sizeof(uint32_t) * static_cast<size_t>(tableSize));
+    offset = alignUp16(offset + probeWordBytes * static_cast<size_t>(tableSize));
     layout.entry = offset;
     offset = alignUp16(offset + sizeof(uint32_t) * static_cast<size_t>(entries));
     layout.flag = offset;
@@ -147,13 +148,6 @@ __host__ __device__ inline SmemLayout smemLayout(int32_t tableSize, int32_t entr
         result <<= 1;
     }
     return result;
-}
-
-//! Size for half load when the selection fits, with an empty slot even for a completely
-//! disjoint row. Probing must terminate before the resolve can count distinct misses.
-[[nodiscard]] constexpr int32_t resolveTableSize(int32_t entries, int32_t required) noexcept
-{
-    return nextPow2(std::max(required + 1, 2 * std::min(entries, required)));
 }
 
 //! Programmatic dependent launch, where the hardware has it.
@@ -193,17 +187,17 @@ constexpr uint32_t kTableSlotMask = (1U << kTableSlotBits) - 1U;
 //! The slot of a keyed ordinal that is not resident and whose miss one thread has taken on.
 //! The largest entry index is two below kTableSlotMask, so no entry is named by it.
 constexpr uint32_t kTableSlotClaimed = kTableSlotMask - 1U;
-constexpr uint32_t kTableEmpty = 0xFFFFFFFFU;
-constexpr int32_t kMaxTableOrdinal = SparseCacheConfig::kMaxUnitOrdinal;
+// CUDA's 64-bit atomicCAS takes an unsigned long long pointer.
+using WideProbeWord = unsigned long long;
+static_assert(SparseCacheConfig::kMaxWideUnitOrdinal < SparseEntry::kFreeOrdinal);
 constexpr int32_t kMaxTableSlot = SparseCacheConfig::kMaxCacheEntries;
 static_assert(static_cast<uint32_t>(kMaxTableSlot) <= kTableSlotClaimed,
     "An entry index must stay below the slot values the probe index reserves");
 
 //! The resolve's open-addressed probe index, one word per position.
 //!
-//! Packed rather than two arrays because every pass over it is a shared-memory round trip
-//! per probe step, and the publish pass walks the whole resident set: halving the bytes a
-//! position takes halves the traffic and leaves twice the index in one cache line.
+//! The compact word fits the ordinal and slot in one 32-bit shared-memory access.
+//! Both words keep the same slot bits; the wide word adds ordinal bits.
 //!
 //! Insert races, and so does claimMiss, which is why both are compare-and-swaps. publish,
 //! setSlot and lookup run between syncs that separate them from the inserts, and stay plain
@@ -215,12 +209,18 @@ static_assert(static_cast<uint32_t>(kMaxTableSlot) <= kTableSlotClaimed,
 //! same answer, from the old word as from the new. A position is written once by insert,
 //! and its slot at most once by publish or setSlot, each by the single thread owning the
 //! entry.
+template <typename Word>
 struct QueryTable
 {
-    uint32_t* word;
+    static constexpr Word kTableEmpty = ~Word{0};
+    static constexpr int32_t kMaxOrdinal = sizeof(Word) == sizeof(WideProbeWord)
+        ? SparseCacheConfig::kMaxWideUnitOrdinal
+        : SparseCacheConfig::kMaxUnitOrdinal;
+
+    Word* word;
 
     __device__ explicit QueryTable(unsigned char* base)
-        : word(reinterpret_cast<uint32_t*>(base))
+        : word(reinterpret_cast<Word*>(base))
     {
     }
 
@@ -229,10 +229,10 @@ struct QueryTable
         word[position] = kTableEmpty;
     }
 
-    __device__ uint32_t find(int32_t ordinal, uint32_t mask, uint32_t& position) const
+    __device__ Word find(int32_t ordinal, uint32_t mask, uint32_t& position) const
     {
         position = slotOf(ordinal, mask);
-        uint32_t current = word[position];
+        Word current = word[position];
         while (current != kTableEmpty && (current >> kTableSlotBits) != static_cast<uint32_t>(ordinal))
         {
             position = (position + 1U) & mask;
@@ -244,9 +244,9 @@ struct QueryTable
     //! Key `ordinal`, with no entry named yet.
     __device__ void insert(int32_t ordinal, uint32_t mask) const
     {
-        uint32_t const want = (static_cast<uint32_t>(ordinal) << kTableSlotBits) | kTableSlotMask;
+        Word const want = (static_cast<Word>(ordinal) << kTableSlotBits) | kTableSlotMask;
         uint32_t position = slotOf(ordinal, mask);
-        uint32_t previous = atomicCAS(&word[position], kTableEmpty, want);
+        Word previous = atomicCAS(&word[position], kTableEmpty, want);
         while (previous != kTableEmpty && (previous >> kTableSlotBits) != static_cast<uint32_t>(ordinal))
         {
             position = (position + 1U) & mask;
@@ -263,7 +263,7 @@ struct QueryTable
         {
             return false;
         }
-        word[position] = (static_cast<uint32_t>(ordinal) << kTableSlotBits) | static_cast<uint32_t>(slot);
+        word[position] = (static_cast<Word>(ordinal) << kTableSlotBits) | static_cast<uint32_t>(slot);
         return true;
     }
 
@@ -271,12 +271,12 @@ struct QueryTable
     __device__ int32_t lookup(int32_t ordinal, uint32_t mask) const
     {
         uint32_t position = 0;
-        uint32_t const current = find(ordinal, mask, position);
+        Word const current = find(ordinal, mask, position);
         if (current == kTableEmpty)
         {
             return kNoSparseSlot;
         }
-        uint32_t const slot = current & kTableSlotMask;
+        auto const slot = static_cast<uint32_t>(current & kTableSlotMask);
         return slot >= kTableSlotClaimed ? kNoSparseSlot : static_cast<int32_t>(slot);
     }
 
@@ -286,7 +286,7 @@ struct QueryTable
     //! positions of a selection name a unit, one of them resolves it.
     __device__ bool claimMiss(int32_t ordinal, uint32_t mask) const
     {
-        uint32_t const keyed = static_cast<uint32_t>(ordinal) << kTableSlotBits;
+        Word const keyed = static_cast<Word>(ordinal) << kTableSlotBits;
         uint32_t position = 0;
         if (find(ordinal, mask, position) != (keyed | kTableSlotMask))
         {
@@ -303,7 +303,7 @@ struct QueryTable
     {
         uint32_t position = 0;
         find(ordinal, mask, position);
-        word[position] = (static_cast<uint32_t>(ordinal) << kTableSlotBits) | static_cast<uint32_t>(slot);
+        word[position] = (static_cast<Word>(ordinal) << kTableSlotBits) | static_cast<uint32_t>(slot);
     }
 };
 
@@ -342,7 +342,8 @@ __global__ __launch_bounds__(kThreads) void sparsePrepareWriteKernel(SparseResol
     KVCM2_SPARSE_REQUIRE(inFlight >= 0 && inFlight <= 1);
     // The same bound the resolve's probe index imposes, since this ordinal is resolved
     // through it on every later step.
-    KVCM2_SPARSE_REQUIRE(historyUnits <= kMaxTableOrdinal);
+    KVCM2_SPARSE_REQUIRE(
+        historyUnits <= (args.wideProbe ? SparseCacheConfig::kMaxWideUnitOrdinal : SparseCacheConfig::kMaxUnitOrdinal));
     if (threadIdx.x == 0)
     {
         args.missCount[row] = 0;
@@ -423,13 +424,13 @@ __global__ __launch_bounds__(kThreads) void sparsePrepareWriteKernel(SparseResol
 //! `kResolveThreads` is chosen per shape by resolveThreads(): every pass but the probe is a
 //! stride loop over the resident set, so a wider CTA shortens the kernel wherever a
 //! multiprocessor has the room to hold more warps of it.
-template <int kResolveThreads>
+template <int kResolveThreads, typename Word>
 __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseResolveArgs args, int32_t tableSize)
 {
     // The threshold search below gives one thread to each histogram bucket.
     static_assert(kResolveThreads >= kAgeBuckets, "A resolve CTA must cover the eviction histogram");
     using Scan = cub::BlockScan<int32_t, kResolveThreads>;
-    extern __shared__ unsigned char smem[];
+    extern __shared__ __align__(16) unsigned char smem[];
     int32_t const selection = args.selectionSlot;
     int32_t const row = static_cast<int32_t>(blockIdx.x);
     SparseLeaseIndex const lease = args.leases[row];
@@ -458,8 +459,8 @@ __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseRes
     // the selection takes any victim, then the selection itself.
     int32_t const required = inFlight + width;
 
-    SmemLayout const layout = smemLayout(tableSize, entries, args.maxInFlightUnits + width);
-    QueryTable const table(smem + layout.table);
+    SmemLayout const layout = smemLayout(tableSize, entries, args.maxInFlightUnits + width, sizeof(Word));
+    QueryTable<Word> const table(smem + layout.table);
     auto* entryCache = reinterpret_cast<uint32_t*>(smem + layout.entry);
     auto* flag = reinterpret_cast<uint8_t*>(smem + layout.flag);
     auto* listed = reinterpret_cast<uint16_t*>(smem + layout.listed);
@@ -550,9 +551,9 @@ __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseRes
         {
             continue;
         }
-        // A position of the index holds the ordinal beside the entry naming it, so an
-        // ordinal past this would be truncated into a different one.
-        KVCM2_SPARSE_REQUIRE(ord <= kMaxTableOrdinal);
+        // The compact word would truncate an ordinal past its 18 bits; for the wide word this
+        // is the range startup admits (SparseCacheConfig::maxUnitOrdinal()).
+        KVCM2_SPARSE_REQUIRE(ord <= QueryTable<Word>::kMaxOrdinal);
         table.insert(ord, mask);
     }
 
@@ -1379,14 +1380,41 @@ int32_t sparseCopyGridCtas(int32_t workCapacity, int32_t smCount, bool ctaPerIte
     return std::max(1, std::min(full, needed));
 }
 
-size_t sparseResolveSharedBytes(int32_t entriesPerSelection, int32_t selectionWidth, int32_t maxInFlightUnits)
-{
-    int32_t const required = maxInFlightUnits + selectionWidth;
-    return smemLayout(resolveTableSize(entriesPerSelection, required), entriesPerSelection, required).total;
-}
-
 namespace
 {
+
+struct ResolveLaunchConfig
+{
+    int32_t tableSize;
+    size_t sharedBytes;
+};
+
+//! The probe table a row of `required` units prefers, at half load.
+[[nodiscard]] constexpr int32_t preferredTableSize(int32_t required) noexcept
+{
+    return nextPow2(2 * required);
+}
+
+//! The probe table a row falls back to, at up to two-thirds load, when the preferred layout
+//! exceeds the limit. With linear probing, this still leaves an empty position for an
+//! unsuccessful lookup.
+[[nodiscard]] constexpr int32_t fallbackTableSize(int32_t required) noexcept
+{
+    return nextPow2(required + (required + 1) / 2);
+}
+
+ResolveLaunchConfig resolveLaunchConfig(int32_t entries, int32_t required, size_t wordBytes, size_t limit)
+{
+    auto const configFor = [&](int32_t tableSize) {
+        return ResolveLaunchConfig{tableSize, smemLayout(tableSize, entries, required, wordBytes).total};
+    };
+    auto const preferred = configFor(preferredTableSize(required));
+    if (preferred.sharedBytes <= limit)
+    {
+        return preferred;
+    }
+    return configFor(fallbackTableSize(required));
+}
 
 //! Dynamic shared memory a block of the resolve kernel may take, which it is opted in to.
 //!
@@ -1396,6 +1424,7 @@ namespace
 //!
 //! The narrower allowance of the two is what a caller is told, since the shape is sized
 //! before the width that will run it is chosen.
+template <typename Word>
 int32_t sparseResolveSharedLimit()
 {
     static int32_t const limit = []
@@ -1405,8 +1434,8 @@ int32_t sparseResolveSharedLimit()
         int deviceMax = 0;
         cuCheck(cuDeviceGetAttribute(&deviceMax, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, device));
         int allowed = deviceMax;
-        for (void const* function : {reinterpret_cast<void const*>(&sparseResolveKernel<kResolveThreadsNarrow>),
-                 reinterpret_cast<void const*>(&sparseResolveKernel<kResolveThreadsWide>)})
+        for (void const* function : {reinterpret_cast<void const*>(&sparseResolveKernel<kResolveThreadsNarrow, Word>),
+                 reinterpret_cast<void const*>(&sparseResolveKernel<kResolveThreadsWide, Word>)})
         {
             // The opt-in names dynamic bytes, and what an instantiation declares statically
             // is spent from the same per-block budget, so only the rest of it can be asked
@@ -1435,6 +1464,7 @@ int32_t sparseResolveSharedLimit()
 //!
 //! The three extents are the life cycle's, so the answer never changes within one; it is
 //! held rather than asked per launch.
+template <typename Word>
 int resolveThreads(int32_t entriesPerSelection, int32_t selectionWidth, int32_t maxInFlightUnits, size_t shared)
 {
     using Shape = std::tuple<int32_t, int32_t, int32_t>;
@@ -1456,11 +1486,12 @@ int resolveThreads(int32_t entriesPerSelection, int32_t selectionWidth, int32_t 
         TLLM_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocksPerSm, kernel, threads, shared));
         return blocksPerSm;
     };
-    int const narrowWarps = residentBlocks(reinterpret_cast<void const*>(&sparseResolveKernel<kResolveThreadsNarrow>),
-                                kResolveThreadsNarrow)
+    int const narrowWarps
+        = residentBlocks(
+              reinterpret_cast<void const*>(&sparseResolveKernel<kResolveThreadsNarrow, Word>), kResolveThreadsNarrow)
         * (kResolveThreadsNarrow / static_cast<int>(kWarpSize));
-    int const wideWarps
-        = residentBlocks(reinterpret_cast<void const*>(&sparseResolveKernel<kResolveThreadsWide>), kResolveThreadsWide)
+    int const wideWarps = residentBlocks(reinterpret_cast<void const*>(&sparseResolveKernel<kResolveThreadsWide, Word>),
+                              kResolveThreadsWide)
         * (kResolveThreadsWide / static_cast<int>(kWarpSize));
 
     // A CTA's work is one row and does not grow with its width, so a wider one is worth
@@ -1478,19 +1509,32 @@ int resolveThreads(int32_t entriesPerSelection, int32_t selectionWidth, int32_t 
     return static_cast<int64_t>(maxInFlightUnits) + selectionWidth <= SparseCacheConfig::kMaxResolveRow;
 }
 
-} // namespace
-
-int32_t sparseResolveMaxCacheEntries(int32_t selectionWidth, int32_t maxInFlightUnits)
+template <typename Word>
+ResolveLaunchConfig checkedResolveLaunchConfig(int32_t entries, int32_t selectionWidth, int32_t maxInFlightUnits)
 {
-    TLLM_CHECK_WITH_INFO(selectionWidth >= 0 && maxInFlightUnits >= 0,
-        "sparseResolveMaxCacheEntries: the selection width and the in-flight span must not be negative");
-    if (!probeTableIsIndexable(selectionWidth, maxInFlightUnits))
-    {
-        return 0;
-    }
-    auto const limit = static_cast<size_t>(sparseResolveSharedLimit());
+    TLLM_CHECK_WITH_INFO(probeTableIsIndexable(selectionWidth, maxInFlightUnits),
+        "Sparse resolve: a row of " + std::to_string(selectionWidth) + " selected and "
+            + std::to_string(maxInFlightUnits)
+            + " in-flight units is wider than the resolve's probe table can index; reduce "
+              "num_selected_blocks or sparse_queries_per_request");
+    auto const limit = static_cast<size_t>(sparseResolveSharedLimit<Word>());
+    auto const config = resolveLaunchConfig(entries, selectionWidth + maxInFlightUnits, sizeof(Word), limit);
+    TLLM_CHECK_WITH_INFO(config.sharedBytes <= limit,
+        "Sparse resolve: the cache needs " + std::to_string(config.sharedBytes)
+            + " bytes of shared memory, above this device's limit of " + std::to_string(limit)
+            + "; reduce max_cached_units, num_selected_blocks or sparse_queries_per_request, or raise the "
+              "selection unit size");
+    return config;
+}
+
+//! The most entries whose resolve layout fits beside a probe table of `tableSize` positions
+//! for an indexable row of `required` units, and at most SparseCacheConfig::kMaxCacheEntries.
+template <typename Word>
+int32_t maxEntriesBesideTable(int32_t tableSize, int32_t required)
+{
+    auto const limit = static_cast<size_t>(sparseResolveSharedLimit<Word>());
     auto const fits
-        = [&](int32_t entries) { return sparseResolveSharedBytes(entries, selectionWidth, maxInFlightUnits) <= limit; };
+        = [&](int32_t entries) { return smemLayout(tableSize, entries, required, sizeof(Word)).total <= limit; };
     if (!fits(0))
     {
         return 0;
@@ -1513,21 +1557,53 @@ int32_t sparseResolveMaxCacheEntries(int32_t selectionWidth, int32_t maxInFlight
     return low;
 }
 
-size_t checkedSparseResolveSharedBytes(int32_t entriesPerSelection, int32_t selectionWidth, int32_t maxInFlightUnits)
+//! The most entries a cache may hold beside an indexable row of `required` units. Like the
+//! launch, this prefers the half-load table: a cache that holds the row beside it keeps
+//! it, and only a row no such cache holds is sized beside the fallback table.
+//! checkedResolveLaunchConfig<Word> accepts every count up to the answer.
+template <typename Word>
+int32_t resolveMaxCacheEntries(int32_t required)
 {
-    TLLM_CHECK_WITH_INFO(probeTableIsIndexable(selectionWidth, maxInFlightUnits),
-        "Sparse resolve: a row of " + std::to_string(selectionWidth) + " selected and "
-            + std::to_string(maxInFlightUnits)
-            + " in-flight units is wider than the resolve's probe table can index; reduce "
-              "num_selected_blocks or sparse_queries_per_request");
-    size_t const shared = sparseResolveSharedBytes(entriesPerSelection, selectionWidth, maxInFlightUnits);
-    int32_t const limit = sparseResolveSharedLimit();
-    TLLM_CHECK_WITH_INFO(shared <= static_cast<size_t>(limit),
-        "Sparse resolve: the cache needs " + std::to_string(shared)
-            + " bytes of shared memory, above this device's limit of " + std::to_string(limit)
-            + "; reduce max_cached_units, num_selected_blocks or sparse_queries_per_request, or raise the "
-              "selection unit size");
-    return shared;
+    int32_t const preferred = maxEntriesBesideTable<Word>(preferredTableSize(required), required);
+    return preferred >= required ? preferred : maxEntriesBesideTable<Word>(fallbackTableSize(required), required);
+}
+
+template <typename Word>
+void launchSparseResolveWithProbe(SparseResolveArgs const& args, dim3 grid, CUstream stream)
+{
+    auto const [tableSize, shared]
+        = checkedResolveLaunchConfig<Word>(args.arena.entriesPerSelection, args.selectionWidth, args.maxInFlightUnits);
+    if (resolveThreads<Word>(args.arena.entriesPerSelection, args.selectionWidth, args.maxInFlightUnits, shared)
+        == kResolveThreadsWide)
+    {
+        tensorrt_llm::common::launchWithPdlWhenEnabled("sparseResolve", sparseResolveKernel<kResolveThreadsWide, Word>,
+            grid, dim3(kResolveThreadsWide), shared, reinterpret_cast<cudaStream_t>(stream), args, tableSize);
+        return;
+    }
+    tensorrt_llm::common::launchWithPdlWhenEnabled("sparseResolve", sparseResolveKernel<kResolveThreadsNarrow, Word>,
+        grid, dim3(kResolveThreadsNarrow), shared, reinterpret_cast<cudaStream_t>(stream), args, tableSize);
+}
+
+} // namespace
+
+int32_t sparseResolveMaxCacheEntries(int32_t selectionWidth, int32_t maxInFlightUnits, bool wideProbe)
+{
+    TLLM_CHECK_WITH_INFO(selectionWidth >= 0 && maxInFlightUnits >= 0,
+        "sparseResolveMaxCacheEntries: the selection width and the in-flight span must not be negative");
+    if (!probeTableIsIndexable(selectionWidth, maxInFlightUnits))
+    {
+        return 0;
+    }
+    int32_t const required = selectionWidth + maxInFlightUnits;
+    return wideProbe ? resolveMaxCacheEntries<WideProbeWord>(required) : resolveMaxCacheEntries<uint32_t>(required);
+}
+
+size_t checkedSparseResolveSharedBytes(
+    int32_t entriesPerSelection, int32_t selectionWidth, int32_t maxInFlightUnits, bool wideProbe)
+{
+    return wideProbe
+        ? checkedResolveLaunchConfig<WideProbeWord>(entriesPerSelection, selectionWidth, maxInFlightUnits).sharedBytes
+        : checkedResolveLaunchConfig<uint32_t>(entriesPerSelection, selectionWidth, maxInFlightUnits).sharedBytes;
 }
 
 void launchSparseResolve(SparseResolveArgs const& args, CUstream stream)
@@ -1578,21 +1654,14 @@ void launchSparseResolve(SparseResolveArgs const& args, CUstream stream)
         return;
     }
 
-    // entriesPerSelection belongs to the life cycle, so one size and one grid serve every row.
-    size_t const shared
-        = checkedSparseResolveSharedBytes(args.arena.entriesPerSelection, args.selectionWidth, args.maxInFlightUnits);
-    // Sized once the check above has bounded the row, so the doubling cannot overflow.
-    int32_t const tableSize
-        = resolveTableSize(args.arena.entriesPerSelection, args.maxInFlightUnits + args.selectionWidth);
-    if (resolveThreads(args.arena.entriesPerSelection, args.selectionWidth, args.maxInFlightUnits, shared)
-        == kResolveThreadsWide)
+    if (args.wideProbe)
     {
-        tensorrt_llm::common::launchWithPdlWhenEnabled("sparseResolve", sparseResolveKernel<kResolveThreadsWide>, grid,
-            dim3(kResolveThreadsWide), shared, reinterpret_cast<cudaStream_t>(stream), args, tableSize);
-        return;
+        launchSparseResolveWithProbe<WideProbeWord>(args, grid, stream);
     }
-    tensorrt_llm::common::launchWithPdlWhenEnabled("sparseResolve", sparseResolveKernel<kResolveThreadsNarrow>, grid,
-        dim3(kResolveThreadsNarrow), shared, reinterpret_cast<cudaStream_t>(stream), args, tableSize);
+    else
+    {
+        launchSparseResolveWithProbe<uint32_t>(args, grid, stream);
+    }
 }
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

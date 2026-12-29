@@ -409,6 +409,7 @@ class MiniMaxM3SparseOffloadMixin(SparseOffloadCacheMixin):
                 num_selected_units=self._sparse_offload_topk,
                 unit_tokens=self.tokens_per_block,
                 tokens_per_block=self.tokens_per_block,
+                max_seq_len=self.max_seq_len,
                 gpu_cache_factor=offload.gpu_cache_factor,
                 max_in_flight_tokens=config.sparse_max_in_flight_tokens,
                 include_partial_units=True,

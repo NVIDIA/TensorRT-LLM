@@ -111,6 +111,7 @@ def test_deepseek_v4_cache_sizing_survives_config_round_trip(
             num_selected_units=2048,
             unit_tokens=1,
             tokens_per_block=128,
+            max_seq_len=128 * 1024,
             max_in_flight_tokens=10,
             queries_per_request=queries,
         )

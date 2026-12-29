@@ -258,6 +258,7 @@ def test_glm_cache_holds_every_query_selection(queries, in_flight_tokens, expect
         num_selected_units=2048,
         unit_tokens=1,
         tokens_per_block=128,
+        max_seq_len=128 * 1024,
         gpu_cache_factor=2.0,
         max_in_flight_tokens=in_flight_tokens,
         queries_per_request=queries,
@@ -273,6 +274,7 @@ def test_cache_rejects_queries_whose_selections_exceed_the_probe():
             num_selected_units=2048,
             unit_tokens=1,
             tokens_per_block=128,
+            max_seq_len=128 * 1024,
             gpu_cache_factor=16.0,
             max_in_flight_tokens=29,
             queries_per_request=8,
@@ -285,14 +287,15 @@ def test_cache_shrinks_to_the_resolve_the_device_holds():
     # most whole 128-unit cells below that, still above all five queries' selections.
     asked = []
 
-    def device_limit(width: int, in_flight_units: int) -> int:
-        asked.append((width, in_flight_units))
+    def device_limit(width: int, in_flight_units: int, wide_probe: bool) -> int:
+        asked.append((width, in_flight_units, wide_probe))
         return 15968
 
     shape = dict(
         num_selected_units=2048,
         unit_tokens=1,
         tokens_per_block=128,
+        max_seq_len=128 * 1024,
         max_in_flight_tokens=13,
         queries_per_request=5,
     )
@@ -301,7 +304,17 @@ def test_cache_shrinks_to_the_resolve_the_device_holds():
         max_resolvable_entries=device_limit,
         **shape,
     )
-    assert asked == [(5 * 2048, 13)]
+    assert asked == [(5 * 2048, 13, False)]
+    assert not config.wide_probe
+    assert config.max_cached_units == 124 * 128
+    # Past the compact probe's ordinals, the device is asked for the wide probe's limit.
+    config = sparse_cache_config(
+        gpu_cache_factor=2.0,
+        max_resolvable_entries=device_limit,
+        **{**shape, "max_seq_len": 1 << 20},
+    )
+    assert asked[-1] == (5 * 2048, 13, True)
+    assert config.wide_probe
     assert config.max_cached_units == 124 * 128
     # The device bounds an explicit factor the same way.
     config = sparse_cache_config(gpu_cache_factor=8.0, max_resolvable_entries=device_limit, **shape)
@@ -311,7 +324,9 @@ def test_cache_shrinks_to_the_resolve_the_device_holds():
     with pytest.raises(ValueError, match="name and hold on this device"):
         sparse_cache_config(
             gpu_cache_factor=5.0,
-            max_resolvable_entries=lambda width, in_flight_units: width + in_flight_units - 1,
+            max_resolvable_entries=lambda width, in_flight_units, wide_probe: width
+            + in_flight_units
+            - 1,
             **shape,
         )
 
@@ -331,10 +346,11 @@ def test_startup_rejects_unsafe_mtp_cache(queries, in_flight, device_limit, reas
             num_selected_units=2048,
             unit_tokens=1,
             tokens_per_block=32,
+            max_seq_len=128 * 1024,
             max_in_flight_tokens=in_flight,
             gpu_cache_factor=0.8,
             queries_per_request=queries,
-            max_resolvable_entries=lambda width, in_flight_units: device_limit,
+            max_resolvable_entries=lambda width, in_flight_units, wide_probe: device_limit,
         )
 
 
@@ -344,6 +360,7 @@ def test_fractional_cache_fits_disjoint_queries_after_page_rounding():
         num_selected_units=3,
         unit_tokens=1,
         tokens_per_block=8,
+        max_seq_len=128 * 1024,
         max_in_flight_tokens=2,
         gpu_cache_factor=0.8,
         queries_per_request=2,
@@ -358,6 +375,7 @@ def test_fractional_cache_requires_mtp():
             num_selected_units=2048,
             unit_tokens=1,
             tokens_per_block=32,
+            max_seq_len=128 * 1024,
             max_in_flight_tokens=1,
             gpu_cache_factor=0.8,
             queries_per_request=1,

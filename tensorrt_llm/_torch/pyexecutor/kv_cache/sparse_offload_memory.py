@@ -269,15 +269,16 @@ def sparse_arena_shapes(
                 layer.sparse_cache.max_cached_units,
                 sparse_units_per_page(layer.sparse_cache.unit_tokens, tokens_per_block),
                 layer.sparse_cache.include_partial_units,
+                layer.sparse_cache.wide_probe,
             )
             for layer in grouped_layers
         }
         if len(geometries) > 1:
             raise ValueError(
                 "Layers sharing a life cycle must declare the same sparse_cache; they share "
-                f"one arena. Got (selected, cached, units per page, partial units) {sorted(geometries)}."
+                f"one arena. Got (selected, cached, units per page, partial units, wide probe) {sorted(geometries)}."
             )
-        ((_, max_cached_units, units_per_page, _),) = geometries
+        ((_, max_cached_units, units_per_page, _, _),) = geometries
         # An unset selection_id reads as the layer's own, so a layer that names
         # nothing keeps a row to itself and only an explicit id merges two.
         selections = {
@@ -650,11 +651,12 @@ def sparse_cache_config(
     num_selected_units: int,
     unit_tokens: int | None,
     tokens_per_block: int,
+    max_seq_len: int,
     gpu_cache_factor: float | None,
     max_in_flight_tokens: int,
     selection_id: int | None = None,
     queries_per_request: int = 1,
-    max_resolvable_entries: Callable[[int, int], int] | None = None,
+    max_resolvable_entries: Callable[[int, int, bool], int] | None = None,
     include_partial_units: bool = False,
 ) -> SparseCacheConfig:
     """Return a layer's sparse fetch path whose cache holds ``gpu_cache_factor`` selections.
@@ -670,6 +672,8 @@ def sparse_cache_config(
         unit_tokens: Tokens one unit covers, or None when a unit is a whole page.
             Must divide ``tokens_per_block``.
         tokens_per_block: Tokens per page.
+        max_seq_len: Longest sequence in tokens, which sets the probe width the
+            resolve needs for this layer's unit ordinals.
         gpu_cache_factor: Selections retained per query token. None keeps two selections
             for single-query decode and one per query for multi-query decode.
         max_in_flight_tokens: Tokens a request may hold between its history and its
@@ -686,9 +690,10 @@ def sparse_cache_config(
             with ``max_resolvable_entries``, hold. It must fit all queries' selections
             beside the units in flight even when the selections are disjoint.
         max_resolvable_entries: Returns the most entries a cache may hold for its
-            resolve to fit the device, given the width of a request's selection row and
-            the units in flight; ``sparse_resolve_max_cache_entries`` asks the current
-            device. None caps the cache only where the resolve can name its entries.
+            resolve to fit the device, given the width of a request's selection row, the
+            units in flight and whether the probe is wide; ``sparse_resolve_max_cache_entries``
+            asks the current device. None caps the cache only where the resolve can name its
+            entries.
         include_partial_units: Restore a growing block's prefix on reservation and
             write it back after each token, rather than waiting for a complete unit.
     """
@@ -712,11 +717,21 @@ def sparse_cache_config(
     # Even complete overlap between the queries leaves one full top-k to fetch.
     selections = max(1.0, gpu_cache_factor * queries_per_request)
     cells = sparse_cache_cells(selections, num_selected_units, units_per_page, in_flight_units)
+    config = SparseCacheConfig(
+        num_selected_blocks=num_selected_units,
+        max_cached_units=cells * units_per_page,
+        unit_tokens=resolved_unit_tokens,
+        selection_id=selection_id,
+        include_partial_units=include_partial_units,
+    )
+    config.wide_probe = max_seq_len // config.unit_tokens > config.max_unit_ordinal
     if queries_per_request > 1:
         width = queries_per_request * num_selected_units
         max_entries = SPARSE_MAX_CACHE_ENTRIES
         if max_resolvable_entries is not None:
-            max_entries = min(max_entries, max_resolvable_entries(width, in_flight_units))
+            max_entries = min(
+                max_entries, max_resolvable_entries(width, in_flight_units, config.wide_probe)
+            )
         max_cells = max_entries // units_per_page
         min_cells = ceil_div(width + in_flight_units, units_per_page)
         if min_cells > max_cells:
@@ -739,14 +754,8 @@ def sparse_cache_config(
                 f"request. The device limit caps this at {max_cells * units_per_page}.",
                 key=("sparse_offload_cache_cap", cells, max_cells, units_per_page),
             )
-            cells = max_cells
-    return SparseCacheConfig(
-        num_selected_blocks=num_selected_units,
-        max_cached_units=cells * units_per_page,
-        unit_tokens=resolved_unit_tokens,
-        selection_id=selection_id,
-        include_partial_units=include_partial_units,
-    )
+            config.max_cached_units = max_cells * units_per_page
+    return config
 
 
 def sparse_history_floor_bytes(

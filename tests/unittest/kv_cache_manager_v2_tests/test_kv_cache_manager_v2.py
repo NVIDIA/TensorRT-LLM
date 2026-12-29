@@ -1056,6 +1056,7 @@ class TestSparseCacheReservation(unittest.TestCase):
         unit_tokens: int = 128,
         sparse_max_in_flight_tokens: int = 1,
         sparse_queries_per_request: int = 1,
+        wide_probe: bool = False,
     ) -> KVCacheManager:
         # sparse_cache is absent when the fetch path is unconfigured: the buffer still gets
         # sparse storage and locking, it simply has no GPU cache to read through.
@@ -1066,6 +1067,7 @@ class TestSparseCacheReservation(unittest.TestCase):
                 num_selected_blocks=num_selected_blocks,
                 max_cached_units=max_cached_units,
                 unit_tokens=unit_tokens,
+                wide_probe=wide_probe,
             )
             if max_cached_units > 0
             else None
@@ -1163,14 +1165,14 @@ class TestSparseCacheReservation(unittest.TestCase):
                 ):
                     self._manager(max_cached_units, unit_tokens=1)
 
-    def test_the_widest_resolvable_cache_is_the_widest_the_manager_accepts(self) -> None:
+    def test_the_widest_resolvable_cache_keeps_the_half_load_table(self) -> None:
         # GLM-5.2 MTP4: five selections of 2048 token units beside 13 in flight. On SM100 the
-        # widest cache the probe can name overflows the resolve's shared memory, and the
-        # query reports where the manager's own check gives way, in whole 128-unit cells.
+        # widest cache the probe can name overflows the resolve's shared memory beside the
+        # half-load table, and the query reports the widest cache that table leaves room for.
         if _shared_memory_per_block_optin() < 227 << 10:
             self.skipTest("sized for the 227 KiB of shared memory a block gets on SM90 and SM100")
         width, in_flight = 5 * 2048, 13
-        entries = sparse_resolve_max_cache_entries(width, in_flight)
+        entries = sparse_resolve_max_cache_entries(width, in_flight, False)
         self.assertGreaterEqual(entries, width + in_flight)
         self.assertLess(entries, 16256)
         config = dict(
@@ -1181,11 +1183,11 @@ class TestSparseCacheReservation(unittest.TestCase):
         )
         widest = entries // 128 * 128
         self._manager(widest, **config).shutdown()
-        with self.assertRaisesRegex(RuntimeError, "above this device's limit"):
-            self._manager(widest + 128, **config)
+        # A wider cache still starts: its resolve falls back to the smaller probe table.
+        self._manager(widest + 128, **config).shutdown()
         # Eight GLM queries cross the power-of-two boundary for the full-width table.
         # A cache budgeted for overlap can still resolve that row on this device.
-        wide = sparse_resolve_max_cache_entries(8 * 2048, 22) // 128 * 128
+        wide = sparse_resolve_max_cache_entries(8 * 2048, 22, False) // 128 * 128
         self.assertGreaterEqual(wide, 6 * 2048 + 22)
         self._manager(
             wide,
@@ -1194,7 +1196,27 @@ class TestSparseCacheReservation(unittest.TestCase):
             sparse_queries_per_request=8,
             sparse_max_in_flight_tokens=22,
         ).shutdown()
-        self.assertLess(sparse_resolve_max_cache_entries(6 * 2048, in_flight), entries)
+        self.assertLess(sparse_resolve_max_cache_entries(6 * 2048, in_flight, False), entries)
+
+    def test_the_resolvable_cache_follows_the_probe_width(self) -> None:
+        # The wide probe word doubles the table. Eight GLM queries leave no room for a cache
+        # beside either of its tables, while four (GLM-5.2 MTP3 at 1M tokens) still hold the
+        # row beside the fallback table.
+        if _shared_memory_per_block_optin() < 227 << 10:
+            self.skipTest("sized for the 227 KiB of shared memory a block gets on SM90 and SM100")
+        self.assertGreater(sparse_resolve_max_cache_entries(8 * 2048, 22, False), 0)
+        self.assertEqual(sparse_resolve_max_cache_entries(8 * 2048, 22, True), 0)
+        width, in_flight = 4 * 2048, 10
+        entries = sparse_resolve_max_cache_entries(width, in_flight, True)
+        self.assertGreaterEqual(entries, width + in_flight)
+        self._manager(
+            entries // 128 * 128,
+            num_selected_blocks=2048,
+            unit_tokens=1,
+            sparse_queries_per_request=4,
+            sparse_max_in_flight_tokens=in_flight,
+            wide_probe=True,
+        ).shutdown()
 
     def test_a_row_too_wide_to_index_fits_no_cache(self) -> None:
         """Rows past the 16-bit miss positions are refused before any arithmetic overflows."""
@@ -1205,7 +1227,10 @@ class TestSparseCacheReservation(unittest.TestCase):
             (2**31 - 1, 2**31 - 1),
         ):
             with self.subTest(width=width, in_flight=in_flight):
-                self.assertEqual(sparse_resolve_max_cache_entries(width, in_flight), 0)
+                for wide_probe in (False, True):
+                    self.assertEqual(
+                        sparse_resolve_max_cache_entries(width, in_flight, wide_probe), 0
+                    )
 
     def test_batch_accepts_resolve_shared_memory_that_fits(self) -> None:
         # Three token-sized units round up to a full 128-unit cell.
@@ -1685,6 +1710,7 @@ class TestSparseResolve(unittest.TestCase):
         max_in_flight_units: int = 0,
         num_rows: int = 1,
         inactive_rows: list[int] | None = None,
+        wide_probe: bool = False,
     ):
         entries = len(resident) // (num_layers * num_rows)
         width = len(selected) // (num_layers * num_rows)
@@ -1701,6 +1727,7 @@ class TestSparseResolve(unittest.TestCase):
             capacity,
             max_in_flight_units,
             inactive_rows,
+            wide_probe=wide_probe,
         )
 
     def test_an_empty_cache_misses_everything(self):
@@ -1913,6 +1940,65 @@ class TestSparseResolve(unittest.TestCase):
                     result.in_flight_slot,
                     [resident.index(history + i) for i in range(in_flight)],
                 )
+
+    def test_long_ordinals_preserve_hits_misses_and_the_next_write(self) -> None:
+        limit = 1 << 20
+        # These two history units have identical low 18 bits and hash to the same position.
+        low, high = 7, (1 << 18) + 7
+        result = self._resolve(
+            [low, high, limit, -1, -1, -1],
+            [high, low, limit - 1, -1],
+            history_units=limit,
+            capacity_units=limit + 1,
+            max_in_flight_units=1,
+            wide_probe=True,
+        )
+        self.assertEqual(result.out_slot[:2], [1, 0])
+        self.assertEqual(result.out_slot[3], -1)
+        self.assertEqual(result.in_flight_slot, [2])
+        self.assertEqual(result.miss_count, [1])
+        self.assertEqual(result.miss_ordinal[0], limit - 1)
+        self.assertEqual(result.resident_ordinal[result.out_slot[2]], limit - 1)
+
+        prepared = self._resolve(
+            self._free(4),
+            [],
+            history_units=limit,
+            capacity_units=limit + 1,
+            max_in_flight_units=1,
+            wide_probe=True,
+        )
+        self.assertEqual(prepared.resident_ordinal[prepared.in_flight_slot[0]], limit)
+
+    def test_wide_resolve_with_a_smaller_probe_table(self) -> None:
+        import cuda.bindings.runtime as cudart
+
+        status, device = cudart.cudaGetDevice()
+        self.assertEqual(status, cudart.cudaError_t.cudaSuccess)
+        status, props = cudart.cudaGetDeviceProperties(device)
+        self.assertEqual(status, cudart.cudaError_t.cudaSuccess)
+        if props.sharedMemPerBlockOptin < 192 * 1024:
+            self.skipTest("This resolve shape needs at least 192 KiB of shared memory per block")
+        if props.sharedMemPerBlockOptin >= 255_072:
+            self.skipTest("The preferred layout can fit, so this shape may bypass the fallback")
+
+        # With 4,097 keys the preferred wide table takes 128 KiB. The whole layout
+        # exceeds the 227 KiB block budget on Hopper and Blackwell; the 64 KiB table fits.
+        width, entries = 4096, 8192
+        history = (1 << 20) - 1
+        selected = list(range(history - width, history))
+        resident = selected[::2] + [history] + self._free(entries - width // 2 - 1)
+        result = self._resolve(
+            resident,
+            selected,
+            history_units=history,
+            capacity_units=history + 1,
+            max_in_flight_units=1,
+            wide_probe=True,
+        )
+        self.assertEqual(result.miss_count, [width // 2])
+        self.assertEqual([result.resident_ordinal[slot] for slot in result.out_slot], selected)
+        self.assertEqual(result.in_flight_slot, [width // 2])
 
     def test_hits_outrank_units_fetched_this_step(self) -> None:
         """Both entries are used this step, and the history flag is what separates them."""
@@ -3766,6 +3852,7 @@ class TestSelectionId(unittest.TestCase):
                 max_cached_units=overrides.get("max_cached_units", {}).get(layer, 4),
                 unit_tokens=overrides.get("unit_tokens", {}).get(layer, cls.TOKENS_PER_BLOCK),
                 selection_id=selection_id,
+                wide_probe=overrides.get("wide_probe", {}).get(layer, False),
             )
 
         return KVCacheManagerConfig(
@@ -3810,9 +3897,10 @@ class TestSelectionId(unittest.TestCase):
         self.assertIn("names a layer that set none of its own", str(caught.exception))
 
     def test_sharers_must_agree_on_what_they_select(self):
-        with self.assertRaises(AssertionError) as caught:
+        with self.assertRaisesRegex(AssertionError, "must agree on"):
             self._config([5, 5], max_cached_units={1: 8})
-        self.assertIn("must agree on", str(caught.exception))
+        with self.assertRaisesRegex(AssertionError, "must agree on"):
+            self._config([5, 5], wide_probe={1: True})
 
     def test_a_layer_may_name_its_own_id(self):
         """Naming yourself is not sharing, so it collides with nothing."""
@@ -4556,7 +4644,7 @@ class TestSparseDataPath(unittest.TestCase):
         """Token-group write-back needs a growing unit, and its groups must tile the unit."""
 
         def layer(
-            layer_id: int, *, grain: int, partial: bool, sparse: bool = True
+            layer_id: int, *, grain: int, partial: bool, sparse: bool = True, wide: bool = False
         ) -> AttentionLayerConfig:
             return AttentionLayerConfig(
                 layer_id,
@@ -4571,6 +4659,7 @@ class TestSparseDataPath(unittest.TestCase):
                     max_cached_units=self.CELLS,
                     unit_tokens=self.TPB,
                     include_partial_units=partial,
+                    wide_probe=wide,
                 )
                 if sparse
                 else None,
@@ -4604,6 +4693,13 @@ class TestSparseDataPath(unittest.TestCase):
             ),
             "one arena, one setting": (
                 lambda: [layer(0, grain=1, partial=True), layer(1, grain=0, partial=False)],
+                "must declare the same sparse_cache",
+            ),
+            "one arena, one probe width": (
+                lambda: [
+                    layer(0, grain=1, partial=True),
+                    layer(1, grain=1, partial=True, wide=True),
+                ],
                 "must declare the same sparse_cache",
             ),
         }
