@@ -1040,6 +1040,11 @@ class FmhaPerfTableStore:
                 sparse_algorithm=str(rec.get("sparse_algorithm") or ""),
                 phase=phase,
                 seq_len_q=0 if phase == "context" else int(rec.get("seq_len_q", 0) or 0),
+                sliding_window=max(0, int(rec.get("sliding_window", 0) or 0)),
+                has_sinks=bool(rec.get("has_sinks", False)),
+                is_cross=bool(rec.get("is_cross", False)),
+                is_chunked_prefill=bool(rec.get("is_chunked_prefill", False)),
+                kv_replicas=max(1, int(rec.get("kv_replicas", 1) or 1)),
             )
             candidates = rec.get("candidates", {})
             if isinstance(candidates, Mapping):
@@ -1050,8 +1055,10 @@ class FmhaPerfTableStore:
                         continue
                     median_us = stats.get("median_us")
                     if median_us is not None:
-                        self.record(sig, batch_size, kv_len, str(lib_name), float(median_us))
-                        added += 1
+                        lat = float(median_us)
+                        if math.isfinite(lat) and lat > 0:
+                            self.record(sig, batch_size, kv_len, str(lib_name), lat)
+                            added += 1
         return added
 
 

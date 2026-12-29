@@ -329,8 +329,10 @@ class FmhaSelectionContext:
             output_dtype=_normalize_dtype_name(getattr(output, "dtype", None)),
             output_sf_dtype=_normalize_dtype_name(getattr(output_sf, "dtype", None)),
             use_spec_decoding=bool(getattr(metadata, "use_spec_decoding", False)),
-            has_variable_window=getattr(forward_args, "variable_window_token_starts", None)
-            is not None,
+            has_variable_window=(
+                getattr(forward_args, "variable_window_token_starts", None) is not None
+                or getattr(forward_args, "variable_window_token_ends", None) is not None
+            ),
             has_block_sparse_inputs=(
                 getattr(sparse_runtime, "block_sparse_inputs", None) is not None
             ),

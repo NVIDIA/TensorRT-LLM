@@ -912,6 +912,85 @@ def test_global_selector_benchmark_ingestion_and_mixed_batch(
     assert type(selected._context_impl).__name__ == "CtxFastFmha"
     assert type(selected._generation_impl).__name__ == "GenFastFmha"
 
+    # #27/#28: Extended signature fields (e.g. is_chunked_prefill, sliding_window, kv_replicas)
+    # are preserved during ingestion, and zero/non-finite latencies are rejected without incrementing count.
+    ext_store = FmhaPerfTableStore()
+    added = ext_store.ingest_benchmark_results(
+        {
+            "metadata": {"sm_version": 103},
+            "records": [
+                {
+                    "phase": "context",
+                    "num_heads": 8,
+                    "num_kv_heads": 1,
+                    "head_dim": 128,
+                    "q_dtype": "bfloat16",
+                    "tokens_per_block": 64,
+                    "batch_size": 2,
+                    "kv_len": 4096,
+                    "is_chunked_prefill": False,
+                    "sliding_window": 1024,
+                    "has_sinks": True,
+                    "is_cross": False,
+                    "kv_replicas": 4,
+                    "candidates": {
+                        "ctx_fast": {"supported": True, "median_us": 12.5},
+                        "ctx_zero": {"supported": True, "median_us": 0.0},
+                        "ctx_nan": {"supported": True, "median_us": float("nan")},
+                    },
+                },
+                {
+                    "phase": "context",
+                    "num_heads": 8,
+                    "num_kv_heads": 1,
+                    "head_dim": 128,
+                    "q_dtype": "bfloat16",
+                    "tokens_per_block": 64,
+                    "batch_size": 2,
+                    "kv_len": 4096,
+                    "is_chunked_prefill": True,
+                    "sliding_window": 1024,
+                    "has_sinks": True,
+                    "is_cross": False,
+                    "kv_replicas": 4,
+                    "candidates": {
+                        "ctx_fast": {"supported": True, "median_us": 29.0},
+                    },
+                },
+            ],
+        }
+    )
+    assert added == 2
+    assert len(ext_store) == 2
+    plain_sig = FmhaStaticSignature(
+        sm_version=103,
+        is_mla=False,
+        num_heads=8,
+        num_kv_heads=1,
+        head_dim=128,
+        v_head_dim=128,
+        has_fp8_kv_cache=False,
+        has_fp4_kv_cache=False,
+        q_dtype="bfloat16",
+        output_dtype="bfloat16",
+        tokens_per_block=64,
+        sparse_algorithm="",
+        phase="context",
+        seq_len_q=0,
+        sliding_window=1024,
+        has_sinks=True,
+        is_cross=False,
+        is_chunked_prefill=False,
+        kv_replicas=4,
+    )
+    chunked_sig = FmhaStaticSignature(
+        **{**plain_sig.__dict__, "is_chunked_prefill": True},
+    )
+    tbl = ext_store.get_table("ctx_fast")
+    assert tbl is not None
+    assert tbl.get_exact(plain_sig, 2, 4096) == pytest.approx(12.5)
+    assert tbl.get_exact(chunked_sig, 2, 4096) == pytest.approx(29.0)
+
 
 def test_global_selector_mla_path_and_from_env(
     tmp_path: Path,
@@ -2875,34 +2954,59 @@ def test_modeling_v2_thop_attention_targets_forward_attn_metadata() -> None:
     for path in thop_targets:
         src = path.read_text(encoding="utf-8")
         tree = ast.parse(src, filename=str(path))
-        has_thop_metadata_forwarding = False
+        # Resolve the local name(s) bound to imported `thop_attention`.
+        thop_names: set[str] = set()
         for node in ast.walk(tree):
-            if isinstance(node, ast.Call):
-                func = node.func
-                func_name = (
-                    func.id
-                    if isinstance(func, ast.Name)
-                    else func.attr
-                    if isinstance(func, ast.Attribute)
-                    else None
-                )
-                kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+            if isinstance(node, ast.ImportFrom):
+                if (node.module or "").endswith("_fmha_selection"):
+                    raise AssertionError(
+                        f"Unexpected _fmha_selection import in {path}; thop_attention dispatches automatically"
+                    )
+                for alias in node.names:
+                    if alias.name == "thop_attention":
+                        thop_names.add(alias.asname or alias.name)
+        has_batch_dict_forwarding = False
+        thop_calls: list[ast.Call] = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            func_name = (
+                func.id
+                if isinstance(func, ast.Name)
+                else func.attr
+                if isinstance(func, ast.Attribute)
+                else None
+            )
+            kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+            md_val = kw_map.get("attn_metadata")
+            is_non_none = md_val is not None and not (
+                isinstance(md_val, ast.Constant) and md_val.value is None
+            )
+            if func_name in thop_names:
+                thop_calls.append(node)
+            elif (
+                func_name == "dict" and is_non_none and bool(thop_batch_kw_markers & kw_map.keys())
+            ):
+                has_batch_dict_forwarding = True
+
+        if thop_names:
+            assert thop_calls, f"No thop_attention(...) call found in {path}"
+            for call in thop_calls:
+                kw_map = {kw.arg: kw.value for kw in call.keywords if kw.arg is not None}
                 md_val = kw_map.get("attn_metadata")
-                is_non_none = md_val is not None and not (
+                direct_non_none = md_val is not None and not (
                     isinstance(md_val, ast.Constant) and md_val.value is None
                 )
-                if is_non_none and (
-                    func_name == "thop_attention"
-                    or (func_name == "dict" and bool(thop_batch_kw_markers & kw_map.keys()))
-                ):
-                    has_thop_metadata_forwarding = True
-            if isinstance(node, ast.ImportFrom) and (node.module or "").endswith("_fmha_selection"):
-                raise AssertionError(
-                    f"Unexpected _fmha_selection import in {path}; thop_attention dispatches automatically"
+                has_kwargs_unpack = any(kw.arg is None for kw in call.keywords)
+                assert direct_non_none or (has_kwargs_unpack and has_batch_dict_forwarding), (
+                    f"thop_attention call at {path}:{call.lineno} does not forward non-None attn_metadata="
                 )
-        assert has_thop_metadata_forwarding, (
-            f"Missing non-None attn_metadata= forwarding to thop_attention in {path}"
-        )
+        else:
+            # Pure kwargs-builder helper modules (e.g. nemotron_shortcut/attention_metadata.py).
+            assert has_batch_dict_forwarding, (
+                f"Missing non-None attn_metadata= forwarding in kwargs helper {path}"
+            )
 
 
 @pytest.mark.cpu_only
@@ -3160,6 +3264,16 @@ def test_selection_context_mask_enum_name_and_cache_key_selector_fields(
     )
     assert causal_ctx.attention_mask_type == "causal"
     assert full_ctx.attention_mask_type == "padding"
+    assert causal_ctx.has_variable_window is False
+    # #29: End-only variable window sets has_variable_window=True (matching Fmha.is_supported).
+    end_only_ctx = FmhaSelectionContext.from_request(
+        attn,
+        q_bf16,
+        meta_ctx,
+        AttentionForwardArgs(variable_window_token_ends=torch.tensor([1, 2], dtype=torch.int32)),
+        phase=FmhaPhase.CONTEXT,
+    )
+    assert end_only_ctx.has_variable_window is True
 
     # #4/#5/#17: Cache keys distinguish q_dtype, attention_input_type, is_chunked_prefill,
     # and generation_rows_uniform when a selector is active.
