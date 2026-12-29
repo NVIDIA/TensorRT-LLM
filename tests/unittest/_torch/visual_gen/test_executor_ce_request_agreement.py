@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CPU simulation of the CE request-completion handoff across two ranks."""
+"""CPU checks of the CE and CFG request-completion handoff across two ranks."""
 
 import queue
 import threading
@@ -32,6 +32,7 @@ from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm._torch.visual_gen import executor as executor_module
 from tensorrt_llm._torch.visual_gen.output import PipelineOutput
 from tensorrt_llm._torch.visual_gen.parallel.ce_transport import CeTransportUnrecoverableError
+from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline, CfgParallelError
 
 pytestmark = pytest.mark.cpu_only
 
@@ -49,7 +50,23 @@ def test_discarded_local_output_releases_its_handle() -> None:
         SharedTensorContainer.from_dict(handle).get_local_view()
 
 
-@pytest.mark.parametrize("failure_stage", ["none", "before_ce", "before_ce_fatal", "after_ce"])
+def _run_cfg_step(rank: int) -> None:
+    mapping = SimpleNamespace(cfg_size=2, cfg_group=dist.group.WORLD)
+    pipeline = SimpleNamespace(pipeline_config=SimpleNamespace(visual_gen_mapping=mapping))
+
+    def forward(*_: object) -> torch.Tensor:
+        if rank == 1:
+            raise torch.OutOfMemoryError("CFG branch ran out of memory")
+        return torch.zeros(1)
+
+    BasePipeline._denoise_step_cfg_parallel(
+        pipeline, None, None, 0, None, None, forward, 2.0, 0.0, 1, {}
+    )
+
+
+@pytest.mark.parametrize(
+    "failure_stage", ["none", "before_ce", "before_ce_fatal", "after_ce", "cfg"]
+)
 def test_request_waits_for_peer_completion_before_publishing(
     monkeypatch: pytest.MonkeyPatch, failure_stage: str
 ) -> None:
@@ -58,6 +75,7 @@ def test_request_waits_for_peer_completion_before_publishing(
     rank_zero_waiting = threading.Event()
     handoff_done = threading.Event()
     handoff_released = threading.Event()
+    cfg = failure_stage == "cfg"
     barrier = threading.Barrier(2)
     status_lock = threading.Lock()
     statuses: dict[str, torch.Tensor] = {}
@@ -99,8 +117,11 @@ def test_request_waits_for_peer_completion_before_publishing(
         executor._request_status_group = None
         executor.response_queue = queue.Queue()
         executor.memory_monitor = SimpleNamespace(report_error=lambda _: None)
+        executor.visual_gen_args = SimpleNamespace(
+            parallel_config=SimpleNamespace(cfg_size=2 if cfg else 1)
+        )
         pipeline = SimpleNamespace(
-            _ulysses_ce_context=SimpleNamespace(has_live_transport=True),
+            _ulysses_ce_context=SimpleNamespace(has_live_transport=not cfg),
             ulysses_ce_use_count=0,
             default_generation_params={},
             extra_param_specs={},
@@ -113,7 +134,10 @@ def test_request_waits_for_peer_completion_before_publishing(
         def run_inference(_: object) -> SimpleNamespace:
             if rank == 1:
                 assert rank_one_may_finish.wait(timeout=10)
-            if failure_stage not in ("before_ce", "before_ce_fatal"):
+            if rank == 1 and cfg:
+                # The peer has returned to the host, but its gather may still be pending.
+                _run_cfg_step(rank)
+            if failure_stage in ("none", "after_ce"):
                 pipeline.ulysses_ce_use_count += 1
             if rank == 1 and failure_stage != "none":
                 if failure_stage == "before_ce_fatal":
@@ -167,7 +191,7 @@ def test_request_waits_for_peer_completion_before_publishing(
     assert all(call["timeout"] == executor_module.default_pg_timeout for call in group_creations)
     ce_used = int(failure_stage in ("none", "after_ce"))
     assert statuses["rank0"].tolist() == [0, ce_used]
-    retire = int(ce_used or failure_stage == "before_ce_fatal")
+    retire = int(ce_used or failure_stage == "before_ce_fatal" or cfg)
     assert statuses["rank1"].tolist() == [int(failure_stage != "none"), retire]
     response = executors[0].response_queue.get_nowait()
     assert executors[0].response_queue.empty()
@@ -179,7 +203,9 @@ def test_request_waits_for_peer_completion_before_publishing(
         ]
         assert response.output is None
         assert "another rank" in response.error_msg
-        if failure_stage in ("after_ce", "before_ce_fatal"):
+        if cfg:
+            assert all(isinstance(errors[rank], CfgParallelError) for rank in (0, 1))
+        elif failure_stage in ("after_ce", "before_ce_fatal"):
             assert all(isinstance(errors[rank], CeTransportUnrecoverableError) for rank in (0, 1))
         else:
             assert errors == {}
@@ -257,11 +283,27 @@ def _run_gloo_request_recovery_rank(rank: int, rendezvous_file: str) -> None:
                 assert executor.response_queue.empty()
             else:
                 assert executor.response_queue.empty()
+
+        # A CFG-only worker fails before the model collective. It must leave the
+        # worker loop even though the peer cannot reach request completion.
+        executor.pipeline._ulysses_ce_context = None
+        executor.visual_gen_args = SimpleNamespace(parallel_config=SimpleNamespace(cfg_size=2))
+
+        executor.pipeline.run_inference = lambda _: _run_cfg_step(rank)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(executor_module, "REQUEST_FAILURE_TIMEOUT", 1.0)
+            started = time.monotonic()
+            with pytest.raises(CfgParallelError, match="agreement failed"):
+                executor.process_request(
+                    SimpleNamespace(request_id=3, batch_info=None, params=SimpleNamespace())
+                )
+            if rank == 1:
+                assert time.monotonic() - started < 15  # Well before the model group's 30s timeout.
     finally:
         dist.destroy_process_group()
 
 
-def test_real_gloo_status_group_recovers_after_pre_ce_failure(tmp_path: Path) -> None:
+def test_gloo_recovers_before_ce_and_retires_on_stalled_cfg_peer(tmp_path: Path) -> None:
     context = mp.spawn(
         _run_gloo_request_recovery_rank,
         args=(str(tmp_path / "gloo-init"),),

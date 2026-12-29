@@ -53,6 +53,7 @@ from tensorrt_llm._torch.visual_gen.batching import (
 from tensorrt_llm._torch.visual_gen.memory_monitor import MemoryReportGatherer, WorkerMemoryMonitor
 from tensorrt_llm._torch.visual_gen.output import PipelineOutput
 from tensorrt_llm._torch.visual_gen.parallel.ce_transport import CeTransportUnrecoverableError
+from tensorrt_llm._torch.visual_gen.pipeline import CfgParallelError
 from tensorrt_llm._torch.visual_gen.pipeline_loader import PipelineLoader
 from tensorrt_llm.bindings.BuildInfo import check_cuda_architecture_supported
 from tensorrt_llm.bindings.internal import start_coordinator_watchdog
@@ -87,36 +88,41 @@ _get_process_id = os.getpid
 _start_coordinator_watchdog = start_coordinator_watchdog
 
 
+_FATAL_WORKER_ERRORS = (CeTransportUnrecoverableError, CfgParallelError)
+
+
 @contextmanager
 def _request_completion_rendezvous(
     executor: "DiffusionExecutor", ce_uses_before: int
 ) -> Iterator[None]:
-    """Agree on CE request completion before rank 0 publishes an output handle."""
+    """Agree on CFG or CE request completion before rank 0 publishes an output handle."""
     world_size = getattr(executor, "world_size", 1)
     context = getattr(executor.pipeline, "_ulysses_ce_context", None)
-    if (
-        not isinstance(world_size, int)
-        or world_size < 2
-        or not getattr(context, "has_live_transport", False)
-    ):
+    has_ce = getattr(context, "has_live_transport", False)
+    args = getattr(executor, "visual_gen_args", None)
+    cfg_parallel = args is not None and args.parallel_config.cfg_size == 2
+    if not isinstance(world_size, int) or world_size < 2 or not (has_ce or cfg_parallel):
         yield
         return
 
+    # A failed CFG branch can leave its peer in the denoising all-gather. Use the
+    # bounded failure handshake once per request, outside the denoising loop.
+    group_error = CeTransportUnrecoverableError if has_ce else CfgParallelError
     group = getattr(executor, "_request_status_group", None)
     if group is None:
         try:
             group = dist.new_group(backend="gloo", timeout=default_pg_timeout)
             executor._request_status_group = group
         except Exception as e:
-            raise CeTransportUnrecoverableError(
-                "Could not create the Ulysses CE request status group; restart the process group."
+            raise group_error(
+                "Could not create the request status group. Restart the process group."
             ) from e
 
     def agree(failed: bool, *, fatal: bool = False) -> None:
         # A prepared auto plan can still take NCCL for this request. A peer
         # failure retires the group only if CE began or a rank is already fatal.
         ce_used = getattr(executor.pipeline, "ulysses_ce_use_count", 0) != ce_uses_before
-        status = torch.tensor([int(failed), int(ce_used or fatal)], dtype=torch.int32)
+        status = torch.tensor([int(failed), int(ce_used or fatal)], dtype=torch.int32, device="cpu")
         try:
             if failed:
                 dist.set_timeout(timedelta(seconds=REQUEST_FAILURE_TIMEOUT), group)
@@ -126,22 +132,22 @@ def _request_completion_rendezvous(
                 if failed:
                     dist.set_timeout(default_pg_timeout, group)
         except Exception as e:
-            raise CeTransportUnrecoverableError(
-                "Ulysses CE request completion agreement failed; restart the process group."
+            raise group_error(
+                "Request completion agreement failed. Restart the process group."
             ) from e
         failed_ranks, retire = status.tolist()
         if failed_ranks:
             if retire:
-                raise CeTransportUnrecoverableError(
-                    "Ulysses CE request failed on this or another rank; restart the process group."
+                raise group_error(
+                    "Request failed on this or another rank. Restart the process group."
                 )
             if not failed:
-                raise RuntimeError("Ulysses request failed on another rank")
+                raise RuntimeError("Request failed on another rank")
 
     try:
         yield
     except Exception as exc:
-        agree(failed=True, fatal=isinstance(exc, CeTransportUnrecoverableError))
+        agree(failed=True, fatal=isinstance(exc, _FATAL_WORKER_ERRORS))
         raise
     else:
         agree(failed=False)
@@ -1191,7 +1197,7 @@ class DiffusionExecutor:
                             error_type=self.pipeline.classify_request_failure(e),
                         )
                     )
-            if isinstance(e, CeTransportUnrecoverableError):
+            if isinstance(e, _FATAL_WORKER_ERRORS):
                 # A live rank cannot safely reuse this group. Exiting the worker
                 # makes the coordinator retire its peers before another request.
                 if e is not original_error:
@@ -1361,13 +1367,9 @@ def run_diffusion_worker(
         try:
             executor.serve_forever()
         except Exception as e:
-            if (
-                isinstance(e, CeTransportUnrecoverableError)
-                and in_client_process
-                and world_size > 1
-            ):
+            if isinstance(e, _FATAL_WORKER_ERRORS) and in_client_process and world_size > 1:
                 # This worker is a thread in external rank 0. Fail the process
-                # before monitor cleanup can mask or delay a fatal CE error.
+                # before monitor cleanup can mask or delay a fatal group error.
                 exit_process = True
                 _exit_failed_worker(e)
             raise
@@ -1379,7 +1381,7 @@ def run_diffusion_worker(
         dist.destroy_process_group()
 
     except Exception as e:
-        if isinstance(e, CeTransportUnrecoverableError) and in_client_process and world_size > 1:
+        if isinstance(e, _FATAL_WORKER_ERRORS) and in_client_process and world_size > 1:
             _exit_failed_worker(e)
         logger.error(f"Worker failed: {e}")
         traceback.print_exc()

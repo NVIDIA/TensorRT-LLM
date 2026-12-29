@@ -530,6 +530,8 @@ def test_worker_failure_propagates_to_external_launcher() -> None:
         (0, True, executor_module.CeTransportUnrecoverableError, "setup", True),
         (0, False, executor_module.CeTransportUnrecoverableError, "serve", False),
         (1, False, executor_module.CeTransportUnrecoverableError, "serve", False),
+        (0, True, executor_module.CfgParallelError, "serve", True),
+        (1, False, executor_module.CfgParallelError, "serve", False),
         (0, True, RuntimeError, "serve", False),
         (0, True, RuntimeError, "setup", False),
         (0, True, RuntimeError, "cleanup", False),
