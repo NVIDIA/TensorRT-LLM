@@ -93,3 +93,10 @@ def test_layout_covers_cbts_narrowed_stages_and_the_final_shard_count():
     assert "stageKeyForSplit(spec.name, k, splits)" in body
     assert "cbtsStageConfigs.each" in body and "config[3]" in body
     assert "launchedStages.findAll" in body
+
+
+def test_shard_keys_are_strings():
+    # stageLayoutAllowsReuse looks up a String stage name in the counts map. A GString key misses.
+    body = _between(L0_TEST, "String stageKeyForSplit(", "\n}\n")
+    assert 'return "${stageName}-${k}".toString()' in body
+    assert 'return "${stageName}-${k}"\n' not in body

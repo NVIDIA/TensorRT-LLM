@@ -7939,14 +7939,15 @@ def runKubernetesPodWithInfraRetry(Map opts = [:], pipeline, podSpec, containerN
 
 // Stage key of shard k: a {split} placeholder is replaced by k (Stage-{split}_of_8 -> Stage-3_of_8),
 // a single-shard name that already ends in -k_of_N is used as is, and any other name gets a -k suffix.
-def stageKeyForSplit(stageName, k, splitCount) {
+// The key is always a String. A GString key does not match a String key in a map or a set.
+String stageKeyForSplit(stageName, k, splitCount) {
     if (stageName.contains("{split}")) {
         return stageName.replace("{split}", "${k}")
     }
     if (splitCount == 1 && (stageName =~ /-\d+_of_\d+$/).find()) {
         return stageName
     }
-    return "${stageName}-${k}"
+    return "${stageName}-${k}".toString()
 }
 
 // Expands a compact Slurm test config spec into the shard-keyed map format
