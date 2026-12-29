@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import asyncio
 from collections.abc import AsyncGenerator, Callable
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
 from queue import Queue
@@ -29,6 +29,7 @@ from .utils import PostprocWorkerConfig, RequestError
 
 _RPC_SHUTDOWN_RETRY = "retry"
 _RPC_SHUTDOWN_COMMIT = "commit"
+_RPC_SHUTDOWN_ABORT = "abort"
 
 
 class RpcCleanupError(RuntimeError):
@@ -74,8 +75,8 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
         self._submit_local = local()
         self._rpc_shutdown_lock = Lock()
         self._rpc_shutdown_state: Literal["starting", "running", "closing",
-                                          "retryable", "ready",
-                                          "committed"] = "starting"
+                                          "retryable", "ready", "committed",
+                                          "aborting"] = "starting"
         super().__init__(
             postproc_worker_config=postproc_worker_config,
             is_llm_executor=is_llm_executor,
@@ -99,6 +100,7 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
         self._rpc_collective_shutdown = False
         self._engine_condition = Condition()
         self._active_calls = 0
+        self._stream_claimed = False
         self._submit_error: BaseException | None = None
         self._draining_engine = None
         self._rpc_failure: BaseException | None = None
@@ -110,12 +112,21 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
 
     @property
     def _rpc_control_methods(self) -> dict[str, Callable[[], object]]:
-        setup = self.setup_engine if self._setup_result is None else self._await_setup
+        setup = self._setup_rank_zero if self._setup_result is None else self._await_setup
         return {
             "setup_engine": setup,
             "shutdown": self.shutdown,
             "commit_shutdown": self.commit_shutdown,
         }
+
+    def _setup_rank_zero(self) -> None:
+        try:
+            self.setup_engine()
+        except CancelledError as error:
+            # asyncio converts this exception to task cancellation at either
+            # future bridge. A cancelled loader still needs an RPC error reply.
+            raise RuntimeError(
+                f"RPC engine setup cancelled: {error}") from error
 
     async def _await_setup(self) -> None:
         """Let the daemon rank task run the setup barrier and model load."""
@@ -243,8 +254,13 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
 
     async def fetch_responses_loop_async(self) -> AsyncGenerator[list, None]:
         """Publish rank-zero finals before the terminal stream frame."""
+        with self._engine_condition:
+            if self._stream_claimed:
+                raise RuntimeError(
+                    "The RPC response stream already has a subscriber")
+            self._stream_claimed = True
         while not self.shutdown_event.is_set():
-            batch, error, finished = await asyncio.to_thread(
+            batch, error, finished = await self._poll_responses(
                 self._fetch_stream_batch)
             if batch:
                 yield batch
@@ -281,7 +297,7 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
         with self._rpc_shutdown_lock:
             if from_submit and self._rpc_shutdown_state != "running":
                 return
-            if self._rpc_shutdown_state in ("starting", "ready"):
+            if self._rpc_shutdown_state in ("starting", "ready", "aborting"):
                 return
             if self._rpc_shutdown_state in ("closing", "committed"):
                 if not self._rpc_collective_shutdown:
@@ -378,21 +394,33 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
                 raise
             self._rpc_shutdown_state = "committed"
 
-    def _on_rpc_response(self, method: str, success: bool | None) -> None:
-        """Release rank zero after the last reply, even if the send failed."""
-        if method == "setup_engine" and not success:
-            # No collective teardown is possible without a setup acknowledgement.
+    def _on_rpc_response(self,
+                         method: str,
+                         success: bool,
+                         sent: bool | None = True) -> None:
+        """Treat only the original reply as an acknowledgement of the outcome."""
+        if method == "setup_engine" and (not success or not sent):
+            # Even a delivered failure can leave peers in setup collectives.
+            # No finalizer can safely shut down a partially loaded engine.
             self._collective_shutdown_failed = True
-            if success is None:
-                self._rpc_failure = RuntimeError(
-                    "Failed to send RPC setup_engine reply")
+            self._rpc_shutdown_state = "starting"
+            self._rpc_failure = RuntimeError(
+                "RPC setup_engine failed"
+                if sent else "Failed to send RPC setup_engine reply")
             self.shutdown_event.set()
             self._setup_requested.set()
-        elif method in ("shutdown",
-                        "commit_shutdown") and self._rpc_failure is not None:
-            self.shutdown_event.set()
-        elif method == "commit_shutdown" and self._rpc_shutdown_state == "committed":
-            self.shutdown_event.set()
+        elif method in ("shutdown", "commit_shutdown"):
+            state = self._rpc_shutdown_state
+            if (self._rpc_collective_shutdown and not sent
+                    and state in ("ready", "retryable", "committed")):
+                self._collective_shutdown_failed = True
+                self._rpc_failure = RuntimeError(
+                    f"Failed to send RPC {method} reply")
+                if state != "committed":
+                    # Only after allgather are the followers waiting for a command.
+                    self._rpc_shutdown_state = "aborting"
+            if self._rpc_failure is not None or state == "committed":
+                self.shutdown_event.set()
 
     def start(self):
         pass
@@ -451,6 +479,12 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
                     worker._rpc_shutdown_state = "committed"
                     worker.shutdown_event.set()
                     break
+                if command == _RPC_SHUTDOWN_ABORT:
+                    worker._collective_shutdown_failed = True
+                    worker._rpc_shutdown_state = "aborting"
+                    raise RuntimeError(
+                        "Rank zero failed to send the RPC shutdown reply"
+                    ) from shutdown_error
                 if command != _RPC_SHUTDOWN_RETRY:
                     raise RuntimeError(
                         f"Unexpected RPC shutdown command: {command!r}"
@@ -480,12 +514,14 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
                     worker._setup_requested.wait()
                     if not worker.shutdown_event.is_set():
                         try:
-                            worker.setup_engine()
+                            worker._setup_rank_zero()
                         except Exception as error:
                             worker._setup_result.set_exception(error)
                         else:
                             worker._setup_result.set_result(None)
                 worker.shutdown_event.wait()
+                if worker._rpc_shutdown_state == "aborting":
+                    mpi_comm().bcast(_RPC_SHUTDOWN_ABORT, root=0)
                 if worker._rpc_failure is not None:
                     raise worker._rpc_failure
             finally:

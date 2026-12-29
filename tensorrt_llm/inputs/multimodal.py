@@ -17,8 +17,9 @@ from enum import Enum, auto
 from itertools import accumulate
 from operator import itemgetter
 from types import SimpleNamespace
-from typing import (Any, Container, Dict, Hashable, Iterable, List, NamedTuple,
-                    Optional, Sequence, Tuple, Union, cast)
+from typing import (TYPE_CHECKING, Any, Callable, Container, Dict, Hashable,
+                    Iterable, List, NamedTuple, Optional, Sequence, Tuple,
+                    Union, cast)
 
 import numpy as np
 import torch
@@ -36,6 +37,9 @@ from .multimodal_data import MMHashResult as MMHashResult  # noqa: F401
 from .multimodal_data import MultimodalHasher
 from .multimodal_data import VideoData as VideoData  # noqa: F401
 from .multimodal_data import has_multimodal_input
+
+if TYPE_CHECKING:
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
 
 _INT32_MAX = 2**31 - 1
 MULTIMODAL_ENCODER_ITEM_METADATA_KEY = "multimodal_encoder_item_metadata"
@@ -1900,3 +1904,55 @@ def validate_mm_inputs(prompt_token_ids: Union[torch.Tensor, List[int],
                     f"Multimodal chunk {chunk_idx} at position {start_pos} with length {chunk_len} "
                     f"overlaps with chunk {chunk_idx + 1} at position {next_start}"
                 )
+
+
+def release_unsubmitted_exports(
+    multimodal_params: MultimodalParams | None,
+    handoff: "DisaggregatedParams | None",
+    *,
+    release: Callable[[dict[str, Any]], None] | None = None,
+) -> None:
+    """Detach one-shot exports from both views of a rejected request."""
+    if release is None:
+        from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+        release = SharedTensorContainer.release_dict
+
+    handles = []
+    if multimodal_params is not None:
+        try:
+            handles = multimodal_params._detach_handles()
+        except Exception as error:
+            logger.error(
+                f"Failed to detach unsubmitted request exports: {error}")
+    if handoff is not None:
+        handles.extend(handle for handle in (
+            *(handoff.multimodal_embedding_handles or ()),
+            handoff.mrope_position_ids_handle,
+            handoff.mrope_position_deltas_handle,
+        ) if handle is not None)
+        handoff.multimodal_embedding_handles = None
+        handoff.mrope_position_ids_handle = handoff.mrope_position_deltas_handle = None
+
+    seen = set()
+    for handle in handles:
+        try:
+            # Each CPU export has a producer ID. CUDA and local handles
+            # already identify a single reference counter or token.
+            metadata = handle.get("metadata")
+            export_id = metadata.get("trtllm_export_id") if isinstance(
+                metadata, dict) else None
+            if isinstance(export_id, str):
+                key = ("cpu", export_id)
+            elif "ref_counter_handle" in handle:
+                key = ("cuda", handle["ref_counter_handle"],
+                       handle["ref_counter_offset"])
+            elif "local_token" in handle:
+                key = ("local", handle["producer_pid"], handle["local_token"])
+            else:
+                key = ("legacy", id(handle))
+            if key not in seen:
+                seen.add(key)
+                release(handle)
+        except Exception as error:
+            logger.error(
+                f"Failed to release an unsubmitted request export: {error}")

@@ -771,13 +771,13 @@ def test_prefill_releases_each_handoff_export_it_does_not_submit(
     if entry in ("cpu_duplicate_raw", "cpu_shared_prepared_and_raw"):
         cpu_view = torch.zeros((4, 16), dtype=torch.float32)
         if entry == "cpu_duplicate_raw":
-            # Two independent dump_to_dict() calls on the same CPU view produce equal
-            # descriptors, each incrementing the shared-storage refcount once.
+            # Independent exports share storage but each owns one reference.
             exports = [
                 SharedTensorContainer.from_tensor(cpu_view).dump_to_dict(),
                 SharedTensorContainer.from_tensor(cpu_view).dump_to_dict(),
             ]
-            assert exports[0] == exports[1]
+            assert exports[0]["storage_handle"] == exports[1]["storage_handle"]
+            assert exports[0]["metadata"] != exports[1]["metadata"]
             handoff = DisaggregatedParams(
                 request_type="context_and_generation",
                 multimodal_embedding_handles=exports,

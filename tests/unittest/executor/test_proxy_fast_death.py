@@ -1098,6 +1098,19 @@ def test_mark_engine_dead_releases_exit_joins_immediately():
     proxy.mpi_session.release_exit_joins.assert_called_once_with()
 
 
+@pytest.mark.parametrize("completed", [True, False])
+def test_borrower_checks_its_own_batch_before_releasing_joins(completed):
+    proxy = _bare_proxy()
+    proxy._owns_mpi_session = False
+    proxy.mpi_session = _Mock(spec=proxy_module.MpiCommSession)
+    proxy.mpi_futures = [_Future(), _Future()]
+    proxy.mpi_futures[0].set_result(None)
+    if completed:
+        proxy.mpi_futures[1].set_result(None)
+    proxy._mark_engine_dead(RuntimeError("worker died"))
+    assert proxy.mpi_session.release_exit_joins.call_count == int(not completed)
+
+
 def test_mark_engine_dead_releases_external_sessions_too():
     """Ownership must not gate the exit-join release.
 

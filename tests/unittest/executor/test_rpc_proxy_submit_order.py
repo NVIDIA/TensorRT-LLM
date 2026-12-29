@@ -12,6 +12,7 @@ for it forever (seen as 1800 s request timeouts in disaggregated serving).
 
 import asyncio
 import atexit
+import gc
 import importlib.util
 import os
 import threading
@@ -100,6 +101,12 @@ def _make_proxy(cls, rpc_client_factory):
     proxy._results = {}
     proxy._rpc_results_lock = threading.Lock()
     proxy.doing_shutdown = False
+    proxy._fatal_error = None
+    proxy._shutdown_event = threading.Event()
+    proxy._memory_control_lock = threading.Lock()
+    proxy._memory_control_failed = False
+    proxy._memory_operation_active = None
+    proxy._memory_parked_tags = set()
     proxy._last_client_id = 0
     proxy.postproc_config = types.SimpleNamespace(num_postprocess_workers=0)
     proxy.rpc_client = rpc_client_factory(proxy)
@@ -181,9 +188,9 @@ def test_rpc_proxy_cleanup_failure_keeps_retry_gate_and_resources_live(collectiv
         attempt = proxy._shutdown_attempt
         result = attempt.result
 
-        def join():
+        def join(timeout):
             resume.set()
-            return result(timeout=5)
+            return result(timeout=timeout)
 
         attempt.result = join
         with pytest.raises(RPCError, match="cleanup failed"):
@@ -277,7 +284,8 @@ def test_shutdown_delivers_final_responses_and_unblocks_pending_requests(collect
     pending = proxy.submit(_request())
     error = ErrorResponse(request.id, "worker rejected request", request.id)
 
-    async def responses():
+    async def responses(*, stream_end):
+        assert stream_end.discard == proxy._discard_responses
         yield [error]
 
     def cleanup(**kwargs):
@@ -332,30 +340,82 @@ def test_paused_caller_receives_final_and_shutdown_error(collective_proxy):
         loop.close()
 
 
-@pytest.mark.asyncio
-async def test_stopped_caller_does_not_end_response_stream(collective_proxy, monkeypatch):
+def test_stopped_caller_can_read_synchronously(collective_proxy, monkeypatch):
     from tensorrt_llm.llmapi.engine_client import rpc_proxy_mixin
-    from tensorrt_llm.llmapi.utils import AsyncQueue, _SyncQueue
 
     proxy = collective_proxy
     release = Mock()
     monkeypatch.setattr(rpc_proxy_mixin, "release_undelivered_response", release)
-    stopped = asyncio.new_event_loop()
-    stopped.close()
-    queue = AsyncQueue()
-    proxy._results[90] = types.SimpleNamespace(queue=_SyncQueue(queue, stopped), aqueue=queue)
+
+    async def submit():
+        return proxy.submit(_request())
+
+    stopped = asyncio.run(submit())
     live = proxy.submit(_request())
-    dropped = _FinalResponse(90)
-    dropped.result.is_final = False
-    first = _FinalResponse(1)
+    first, final = _FinalResponse(1), _FinalResponse(1)
     first.result.is_final = False
-    final = _FinalResponse(1)
-    proxy.handle_responses([dropped, first])
+    proxy.handle_responses([first, _FinalResponse(2)])
+    assert live.queue.get_nowait().client_id == 2
+    assert proxy._results == {1: stopped}
     proxy.handle_responses([final])
-    release.assert_called_once_with(dropped)
-    assert queue.empty() and not proxy._results
-    assert await live.aqueue.get(timeout=1) is first
-    assert await live.aqueue.get(timeout=1) is final
+    seen = []
+
+    def consume(response):
+        seen.append(response)
+        stopped._done = response.result.is_final
+
+    stopped._handle_response = consume
+    with pytest.warns(UserWarning, match="sync API"):
+        assert stopped.result(timeout=1) is stopped
+    assert seen == [first, final] and not proxy._results
+    release.assert_not_called()
+
+
+def test_abandoned_queue_releases_unread_final_on_paused_loop(collective_proxy, monkeypatch):
+    from tensorrt_llm.llmapi.engine_client import rpc_proxy_mixin
+
+    proxy = collective_proxy
+    release = Mock()
+    monkeypatch.setattr(rpc_proxy_mixin, "release_undelivered_response", release)
+    loop = asyncio.new_event_loop()
+
+    async def submit():
+        return proxy.submit(_request())
+
+    try:
+        result = loop.run_until_complete(submit())
+        final = _FinalResponse(1)
+        proxy.handle_responses([final])
+        release.assert_not_called()
+        del result
+        gc.collect()
+        release.assert_called_once_with(final)
+    finally:
+        loop.close()
+
+
+@pytest.mark.parametrize("cls", _proxy_classes(), ids=lambda c: c.__name__)
+def test_interrupted_submit_discards_an_already_queued_final(cls, monkeypatch):
+    from tensorrt_llm.llmapi.engine_client import rpc_proxy_mixin
+
+    proxy = _make_proxy(cls, lambda _: Mock())
+    release = Mock()
+    monkeypatch.setattr(rpc_proxy_mixin, "release_undelivered_response", release)
+    request = _request()
+    final = _FinalResponse(1)
+    replacement = object()
+
+    def send(**kwargs):
+        proxy.handle_responses([final])
+        proxy._results[1] = replacement
+        raise KeyboardInterrupt
+
+    proxy.rpc_client.submit.return_value.remote.side_effect = send
+    with pytest.raises(KeyboardInterrupt):
+        proxy.submit(request)
+    assert proxy._results[1] is replacement
+    gc.collect()
+    release.assert_called_once_with(final)
 
 
 @pytest.mark.parametrize("stall", ["shutdown", "commit_shutdown", "exit"])
@@ -429,8 +489,8 @@ def test_interrupted_drain_still_commits(collective_proxy, commit_fails):
     proxy = collective_proxy
     session = proxy.mpi_session
     interruption = KeyboardInterrupt()
-    proxy._stream_end = Mock()
-    proxy._stream_end.wait.side_effect = interruption
+    proxy._stream_end = threading.Event()
+    proxy._stream_end.wait = Mock(side_effect=interruption)
     worker = Future()
     proxy.worker_futures = [worker]
     commit = proxy.rpc_client.commit_shutdown.return_value.remote
@@ -510,7 +570,7 @@ def test_rpc_startup_failure_preserves_only_healthy_sessions(monkeypatch, failur
         GenerationExecutorRpcProxy({}, mpi_session=session)
     client.close.assert_called_once()
     if failure == "response thread":
-        client.shutdown.assert_called_once()
+        client._control_future.assert_called_with("shutdown", 300.0, need_response=False)
         session.release_exit_joins.assert_not_called()
     else:
         session.release_exit_joins.assert_called_once()
@@ -540,7 +600,7 @@ def test_remote_collective_rejected_before_dispatch(monkeypatch):
 
 
 @pytest.mark.parametrize("failure", ["setup", "transport", "worker"])
-def test_remote_session_survives_only_delivered_setup_error(monkeypatch, failure):
+def test_remote_session_retires_after_any_dispatched_setup_failure(monkeypatch, failure):
     from tensorrt_llm.llmapi.engine_client import rpc_proxy, rpc_proxy_mixin
 
     monkeypatch.setattr(rpc_proxy, "get_spawn_proxy_process_env", lambda: False)
@@ -557,7 +617,7 @@ def test_remote_session_survives_only_delivered_setup_error(monkeypatch, failure
     monkeypatch.setattr(rpc_proxy_mixin, "RPCClient", lambda *args, **kwargs: client)
     with pytest.raises(RPCError):
         GenerationExecutorRpcProxy({}, mpi_session=session)
-    assert session.release_exit_joins.called == (failure != "setup")
+    session.release_exit_joins.assert_called_once()
     client.close.assert_called_once()
 
 
@@ -642,3 +702,170 @@ def test_collective_shutdown_drains_worker_stream_before_commit(
             proxy.shutdown()
     assert result.queue.get_nowait() == final
     assert committed == [True] and worker.shutdown_event.is_set()
+
+
+@pytest.mark.parametrize("sent", [False, True])
+def test_retry_distinguishes_local_timeout_from_receipt(collective_proxy, sent):
+    from tensorrt_llm.executor.rpc.rpc_client import StreamEnd
+
+    proxy = collective_proxy
+    end = proxy._stream_end = StreamEnd(Mock())
+    end.cancel_error = TimeoutError("original subscription expired")
+    end.send_started = sent
+    proxy._response_loop_finished = True
+    proxy._COLLECTIVE_SHUTDOWN_TIMEOUT_S = 0.01
+    end.wait = Mock(wraps=end.wait)
+    with pytest.raises(TimeoutError, match="original subscription expired"):
+        proxy.shutdown()
+    assert end.wait.called == sent
+    assert not end.is_set()
+    proxy.rpc_client.commit_shutdown.assert_called_once()
+
+
+def test_rank_local_send_precedes_borrowed_manager_failure(collective_proxy):
+    proxy = collective_proxy
+    proxy._uses_collective_shutdown = lambda: False
+    proxy.worker_futures = [Future()]
+    send = Future()
+    proxy.rpc_client._control_future.side_effect = None
+    proxy.rpc_client._control_future.return_value = send
+    session = proxy.mpi_session
+    checked = threading.Event()
+
+    def failed():
+        checked.set()
+        return RuntimeError("lost manager")
+
+    session.check_worker_error.side_effect = failed
+    with ThreadPoolExecutor(1) as pool:
+        close = pool.submit(proxy.shutdown)
+        assert checked.wait(5)
+        send.set_result(None)
+        with pytest.raises(RuntimeError, match="lost manager"):
+            close.result(timeout=5)
+    session.release_exit_joins.assert_called_once()
+    session.shutdown.assert_not_called()
+
+
+def test_ill_formed_rank_futures_retire_collective_session(monkeypatch):
+    from tensorrt_llm.llmapi.engine_client import rpc_proxy, rpc_proxy_mixin
+
+    monkeypatch.setattr(rpc_proxy, "get_spawn_proxy_process_env", lambda: False)
+    monkeypatch.setattr(GenerationExecutorRpcProxy, "_uses_collective_shutdown", lambda _: True)
+    client = Mock()
+    monkeypatch.setattr(rpc_proxy_mixin, "RPCClient", lambda *a, **kw: client)
+    session = Mock(n_workers=2)
+    with pytest.raises(ValueError, match="requires worker completion"):
+        GenerationExecutorRpcProxy({}, model_world_size=2, mpi_session=session)
+    session.submit.assert_not_called()
+    session.release_exit_joins.assert_not_called()
+    session.supports_rank_futures = True
+    session.submit.return_value = [Future()] * 2
+    with pytest.raises(RuntimeError, match="Do not reuse"):
+        GenerationExecutorRpcProxy({}, model_world_size=2, mpi_session=session)
+    session.release_exit_joins.assert_called_once()
+
+
+def test_disconnect_watchdog_has_one_owner(collective_proxy):
+    from tensorrt_llm.executor.mpi_session import MpiPoolSession
+
+    proxy = collective_proxy
+    proxy._owns_mpi_session = True
+    session = proxy.mpi_session = Mock(spec=MpiPoolSession)
+    session.shutdown_abort.side_effect = TimeoutError("disconnect")
+    with pytest.raises(TimeoutError, match="disconnect"):
+        proxy.shutdown()
+    proxy.shutdown()
+    session.shutdown_abort.assert_called_once_with(
+        grace=proxy._COLLECTIVE_SHUTDOWN_TIMEOUT_S, raise_on_timeout=True
+    )
+    session.shutdown.assert_not_called()
+
+
+def test_reentrant_owner_is_released_only_after_terminal_close(collective_proxy):
+    proxy = collective_proxy
+    release = Mock()
+
+    def on_close(**kwargs):
+        proxy._shutdown_with_owner(release)
+        release.assert_not_called()
+
+    proxy.rpc_client.close.side_effect = on_close
+    proxy.rpc_client._transport_closed = False
+    with pytest.raises(RuntimeError, match="deferred transport"):
+        proxy.shutdown()
+    release.assert_not_called()
+    proxy.rpc_client._transport_closed = True
+    proxy.shutdown()
+    release.assert_called_once()
+    proxy.rpc_client.commit_shutdown.assert_called_once()
+
+
+def test_terminal_stream_error_releases_owner_without_retaining_caller(collective_proxy):
+    import gc
+    import weakref
+
+    proxy = collective_proxy
+    release = Mock()
+    proxy._stream_error = RuntimeError("stream failure")
+    atexit.register(proxy.shutdown)
+
+    def close():
+        token = Future()
+        try:
+            proxy._shutdown_with_owner(release)
+        except RuntimeError as error:
+            assert str(error) == "stream failure"
+            return weakref.ref(token)
+        pytest.fail("lost stream error")
+
+    caller = close()
+    gc.collect()
+    assert caller() is None
+    release.assert_called_once()
+    assert proxy._stream_error.__traceback__ is None
+
+
+@pytest.mark.asyncio
+async def test_unprintable_stream_cause_keeps_wire_message(collective_proxy):
+    class BadMessage(Exception):
+        def __str__(self):
+            raise AttributeError("missing field")
+
+    proxy = collective_proxy
+    pending = proxy.submit(_request())
+    cause = BadMessage()
+
+    async def stream(**kwargs):
+        raise RPCError("worker diagnostic", cause=cause)
+        yield
+
+    proxy.rpc_client.fetch_responses_loop_async.return_value.remote_streaming = stream
+    await proxy._fetch_responses_loop_async()
+    with pytest.raises(EngineDeadError, match="worker diagnostic") as dead:
+        await asyncio.wait_for(pending.aresult(), timeout=1)
+    assert isinstance(dead.value.root_cause, RPCError)
+    assert dead.value.root_cause.cause is cause
+    with pytest.raises(RPCError, match="worker diagnostic"):
+        proxy.shutdown()
+
+
+def test_interrupted_shutdown_publication_can_be_retried(collective_proxy, monkeypatch):
+    proxy = collective_proxy
+
+    attempts = []
+
+    def interrupt(self, key, value):
+        object.__setattr__(self, key, value)
+        if key == "_shutdown_attempt" and value is not None and not attempts:
+            attempts.append(value)
+            raise KeyboardInterrupt()
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(type(proxy), "__setattr__", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            proxy.shutdown()
+    assert attempts[0].done() and isinstance(attempts[0].exception(), KeyboardInterrupt)
+    assert proxy._shutdown_attempt is None and proxy._shutdown_owner is None
+    proxy.shutdown()
+    proxy.rpc_client.commit_shutdown.assert_called_once()

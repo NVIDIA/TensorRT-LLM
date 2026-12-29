@@ -9,7 +9,7 @@ import socket
 import threading
 import time
 from typing import Any, Callable, Dict, Optional, Tuple
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import torch
 from torch.multiprocessing import reductions
@@ -547,6 +547,9 @@ class SharedTensorContainer:
                 storage.dtype, )
             tensor_dict = SharedTensorContainer.cpu_handle_to_dict(
                 meta_data, storage_metadata)
+            # Each increment creates a distinct export, even for the same view.
+            # Preserve its identity when a handoff copies or serializes the dict.
+            tensor_dict["metadata"] = {"trtllm_export_id": uuid4().hex}
             reductions.shared_cache[
                 storage_metadata[1]] = reductions.StorageWeakRef(storage)
             storage._shared_incref()

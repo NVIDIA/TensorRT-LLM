@@ -3,12 +3,14 @@
 import asyncio
 import traceback
 from collections import OrderedDict
+from copy import copy
 from dataclasses import dataclass
 from typing import (TYPE_CHECKING, Any, Callable, List, NamedTuple, Optional,
                     Union)
 
 import zmq
 
+from ..._torch.pyexecutor.llm_request import release_undelivered_response
 from ..._utils import nvtx_range_debug
 from ...bindings import executor as tllm
 from ...executor.ipc import ZeroMqQueue
@@ -101,8 +103,8 @@ class PostprocProcessor:
                 self._records[
                     req_id]._post_processor_hook = self._post_processor_hook
                 if input.disaggregated_params is not None:
-                    self._records[
-                        req_id]._disaggregated_params = input.disaggregated_params
+                    self._records[req_id]._disaggregated_params = copy(
+                        input.disaggregated_params)
 
             record = self._records[req_id]
             record._handle_response(input.rsp)  # inplace
@@ -171,6 +173,16 @@ class PostprocProcessor:
             response_result = inp.rsp.result if is_llm_response(
                 inp.rsp) else None
             is_final = getattr(response_result, "is_final", True)
+            # Capture output ownership before the record merges request metadata.
+            handles = tuple(handle for handle in (
+                *(getattr(response_result, "mm_embedding_handles", None) or ()),
+                getattr(response_result, "mrope_position_ids_handle", None),
+                getattr(response_result, "mrope_position_deltas_handle", None),
+            ) if handle is not None)
+            if handles and client_id in self._records:
+                # Earlier frontend chunks can still reference the previous handoff.
+                record = self._records[client_id]
+                record._disaggregated_params = copy(record.disaggregated_params)
             processed = self._handle_record(inp, client_id, request)
             if processed is None:
                 return None
@@ -199,7 +211,10 @@ class PostprocProcessor:
             context_logits = (record._context_logits if record is not None
                               and getattr(self, "_allow_logits", False) else
                               None)
+            if handles and record is not None:
+                disaggregated_params = record.disaggregated_params
             output = PostprocWorker.Output(
+                output_handles=handles,
                 client_id=client_id,
                 res=res,
                 is_final=is_final,
@@ -307,6 +322,7 @@ class PostprocWorker(PostprocProcessor):
         abort_sent: bool = False
         context_logits: Any = None
         stop_string_matched: bool = False
+        output_handles: tuple[dict, ...] = ()
 
     _MAX_LOCALLY_FINISHED_CLIENT_IDS = 1024
 
@@ -365,13 +381,19 @@ class PostprocWorker(PostprocProcessor):
                     await pipe.put_async(None)
                 break
             assert isinstance(batch, list)
-            if len(self._push_pipes) == 1:
-                await self._push_pipes[0].put_async(batch)
-                continue
-            for frontend_id, sub_batch in enumerate(
-                    bucket_responses_by_frontend(batch, len(self._push_pipes))):
+            batches = ([batch] if len(self._push_pipes) == 1
+                       else bucket_responses_by_frontend(
+                           batch, len(self._push_pipes)))
+            for frontend_id, sub_batch in enumerate(batches):
                 if sub_batch:
-                    await self._push_pipes[frontend_id].put_async(sub_batch)
+                    try:
+                        await self._push_pipes[frontend_id].put_async(sub_batch)
+                    except BaseException:
+                        # Earlier pipes already own their batches.
+                        for unsent in batches[frontend_id:]:
+                            for output in unsent:
+                                release_undelivered_response(output)
+                        raise
 
     async def _mainloop(self):
         ''' The loop for handle_response and keep producing outputs. '''
@@ -395,8 +417,17 @@ class PostprocWorker(PostprocProcessor):
                         inp.rsp) else None
                     if response_result is None or response_result.is_final:
                         locally_finished.pop(client_id, None)
+                    release_undelivered_response(inp.rsp)
                     return
-            output = self.process(inp, client_id)
+            output = None
+            try:
+                output = self.process(inp, client_id)
+            finally:
+                # The frontend owns this handoff separately when it runs process().
+                if not isinstance(output,
+                                  PostprocWorker.Output) and is_llm_response(
+                                      inp.rsp):
+                    release_undelivered_response(inp.rsp)
             if output is None:
                 return
             batch.append(output)
@@ -420,8 +451,10 @@ class PostprocWorker(PostprocProcessor):
             for inp in inputs:
                 if inp is None:
                     self._to_stop.set()
+                    if batch:
+                        yield batch
                     yield None
-                    break
+                    return
                 if isinstance(inp, PackedPostprocDelivery):
                     for response in inp.responses():
                         await handle_single_input(

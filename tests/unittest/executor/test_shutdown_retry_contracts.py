@@ -145,9 +145,11 @@ def _ray_executor(ray, per_layer_dynamic=True):
     cls = _extract_class(
         _ROOT / "tensorrt_llm/llmapi/engine_client/ray_executor.py",
         "RayExecutor",
-        {"shutdown", "_shutdown_workers_collectively"},
+        {"shutdown", "_shutdown_workers_collectively", "_shutdown_workers", "_stop_response_loop"},
         {
             "ray": ray,
+            "atexit": __import__("atexit"),
+            "threading": threading,
             "uses_collective_shutdown": _uses_collective_shutdown,
             "time": __import__("time"),
             "logger": SimpleNamespace(
@@ -157,6 +159,8 @@ def _ray_executor(ray, per_layer_dynamic=True):
         },
     )
     executor = cls()
+    executor._memory_control_lock = threading.Lock()
+    executor._results = {}
     executor.worker_kwargs = {"llm_args": _llm_args(per_layer_dynamic)}
     executor._shutdown_event = threading.Event()
     executor.main_loop = None
@@ -323,14 +327,14 @@ def test_rpc_failed_cleanup_vote_stops_rank_zero_after_reply():
     assert worker.shutdown_event.is_set()
 
 
-def test_rpc_setup_error_reply_and_delivery_failure_have_distinct_rank_outcomes():
+def test_rpc_setup_failure_retires_rank_even_if_reply_is_delivered():
     worker = _rpc_worker(_Comm([]))
     worker._rpc_shutdown_state = "starting"
     worker._on_rpc_response("setup_engine", False)
-    assert worker.shutdown_event.is_set() and worker._rpc_failure is None
+    assert worker.shutdown_event.is_set() and isinstance(worker._rpc_failure, RuntimeError)
 
     worker = _rpc_worker(_Comm([]))
-    worker._on_rpc_response("setup_engine", None)
+    worker._on_rpc_response("setup_engine", True, sent=False)
     assert worker.shutdown_event.is_set()
     assert isinstance(worker._rpc_failure, RuntimeError)
 
@@ -357,10 +361,11 @@ def test_rpc_proxy_uses_acknowledged_cleanup_only_for_collective_shutdown():
         proxy = cls()
         proxy.worker_kwargs = {"llm_args": _llm_args(collective)}
         proxy.rpc_client = Mock()
+        proxy._shutdown_rank_local = proxy.rpc_client.no_reply
         proxy._shutdown_call = proxy.rpc_client.control
         proxy._drain_stream = proxy.rpc_client.drain
         proxy.shutdown_remote()
-        expected = [call.shutdown(), call.shutdown().remote(need_response=False)]
+        expected = [call.no_reply()]
         if collective:
             expected = [call.control("shutdown"), call.drain(), call.control("commit_shutdown")]
         assert proxy.rpc_client.mock_calls == expected

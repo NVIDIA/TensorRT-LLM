@@ -285,7 +285,11 @@ class FrontendPostprocPool:
             else:
                 result.queue.put(output)
         except AsyncQueue.EventLoopShutdownError:
+            # The deque already owns this output. Synchronous readers can still consume it.
             logger.debug(f"Event loop closed for postprocessed request {result.request_id}")
+        except BaseException:
+            release_undelivered_response(output)
+            raise
 
     @staticmethod
     def _mark_stop_string_matched(result: GenerationResult) -> None:
@@ -462,12 +466,18 @@ class FrontendPostprocPool:
                 else:
                     self._pending[result] = retire
                     self._pending_counts[result] = self._pending_counts.get(result, 0) + 1
-                    shard.queue.put((response, result))
-                    return
-        if claimed_retire is not None:
-            self._abort_result_best_effort(result)
-            self._publish_terminal(result, shard_error, claimed_retire)
-        release_undelivered_response(response)
+                    try:
+                        shard.queue.put((response, result))
+                        return
+                    except Exception as error:
+                        shard_error = EngineDeadError(error)
+                        claimed_retire = self._claim_final_locked(result, retire)
+        try:
+            if claimed_retire is not None:
+                self._abort_result_best_effort(result)
+                self._publish_terminal(result, shard_error, claimed_retire)
+        finally:
+            release_undelivered_response(response)
 
     def is_shard_thread(self, thread: Thread | None = None) -> bool:
         """Whether ``thread`` (default: current thread) is one of this pool's shard threads."""
@@ -635,7 +645,11 @@ class FrontendPostprocPool:
         if retire is None:
             _clear_completion_state(shard.completion_state, client_id)
             processor.end_record(client_id, end_reason)
-        if retire is None or (isinstance(output, ErrorResponse) and output is not response):
+        if (
+            retire is None
+            or output is None
+            or (isinstance(output, ErrorResponse) and output is not response)
+        ):
             release_undelivered_response(response)
 
     def shutdown(self, timeout: float = 5.0, *, error: EngineDeadError | None = None) -> None:

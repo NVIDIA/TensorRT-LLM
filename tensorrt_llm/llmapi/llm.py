@@ -115,23 +115,8 @@ def _handoff_exports(
 def _release_unsubmitted_exports(
         multimodal_params: Optional[MultimodalParams],
         handoff: Optional[DisaggregatedParams]) -> None:
-    """Release exports when frontend setup fails before ``_executor.generate_async``.
-
-    Detaches exports owned by ``multimodal_params`` first so subsequent cleanup
-    is idempotent, then matches them one-for-one against ``handoff`` so
-    duplicate independent exports (e.g. two CPU handles for the same view) each
-    receive their own release while an export shared across both views is
-    released once.
-    """
-    detached: list[dict[str, Any]] = []
-    if multimodal_params is not None:
-        try:
-            detached = multimodal_params._detach_handles()
-        except Exception as error:
-            logger.error(
-                f"Failed to detach unsubmitted request exports: {error}")
-    _release_unused_exports(detached, [])
-    _release_unused_exports(_handoff_exports(handoff), detached)
+    from tensorrt_llm.inputs.multimodal import release_unsubmitted_exports
+    release_unsubmitted_exports(multimodal_params, handoff)
 
 
 def _release_unused_exports(handles: list[dict[str, Any]],
@@ -2444,10 +2429,23 @@ class BaseLLM:
 
     def _shutdown_resources(self) -> None:
         """Release executors and any LLM-owned MPI session."""
-        if hasattr(self, "_executor") and self._executor is not None:
-            self._executor.shutdown()
-            self._executor = None
+        executor = getattr(self, "_executor", None)
+        if executor is not None:
+            if hasattr(type(executor), "_shutdown_with_owner"):
 
+                def release_owner():
+                    if getattr(self, "_executor", None) is executor:
+                        self._release_owner_resources()
+                        self._executor = None
+
+                executor._shutdown_with_owner(
+                    release_owner, getattr(self, "mpi_session", None))
+                return
+            executor.shutdown()
+            self._executor = None
+        self._release_owner_resources()
+
+    def _release_owner_resources(self) -> None:
         if hasattr(self,
                    "_encoder_executor") and self._encoder_executor is not None:
             self._encoder_executor.shutdown()

@@ -16,10 +16,13 @@
 import asyncio
 import os
 import time
+from collections.abc import Callable
+from concurrent.futures import Future, InvalidStateError
 from queue import Empty, Queue
 from threading import Event
-from typing import TYPE_CHECKING, AsyncGenerator, Optional
+from typing import TYPE_CHECKING, AsyncGenerator, Optional, TypeVar
 
+from .._torch.pyexecutor.llm_request import release_undelivered_response
 from .._utils import nvtx_range_debug
 from ..llmapi.utils import logger_debug, logger_debug_enabled
 from ..logger import logger
@@ -31,6 +34,9 @@ if TYPE_CHECKING:
     from .base_worker import BaseWorker as _WorkerBase
 else:
     _WorkerBase = object
+
+
+_PollResult = TypeVar("_PollResult", list, tuple[list, BaseException | None, bool])
 
 
 class RpcWorkerMixin(_WorkerBase):
@@ -50,6 +56,15 @@ class RpcWorkerMixin(_WorkerBase):
     NUM_WORKERS = 6
     # IPC workers can reuse stats RPC without initializing a response stream.
     _response_queue: Optional[Queue] = None
+
+    @property
+    def _rpc_stream_disposers(self) -> dict[str, Callable[[list], None]]:
+        return {"fetch_responses_loop_async": self._discard_response_batch}
+
+    @staticmethod
+    def _discard_response_batch(batch: list) -> None:
+        for response in batch:
+            release_undelivered_response(response)
 
     def init_rpc_worker(self, rank: int, rpc_addr: Optional[str], hmac_key: bytes):
         if rpc_addr is None:
@@ -342,12 +357,30 @@ class RpcWorkerMixin(_WorkerBase):
             [ErrorResponse(client_id, error_msg, -1) for client_id in client_ids]
         )
 
+    async def _poll_responses(self, fetch: Callable[[], _PollResult]) -> _PollResult:
+        # The poll can finish after cancellation, even after the RPC loop
+        # exits. Only this fetch owns the batch it took from the shared queue.
+        handoff: Future[list] = Future()
+
+        def poll() -> _PollResult:
+            result = fetch()
+            batch = result[0] if isinstance(result, tuple) else result
+            try:
+                handoff.set_result(batch)
+            except InvalidStateError:
+                self._discard_response_batch(batch)
+            return result
+
+        try:
+            return await asyncio.to_thread(poll)
+        except asyncio.CancelledError:
+            if not handoff.cancel():
+                self._discard_response_batch(handoff.result())
+            raise
+
     async def fetch_responses_async(self, timeout: Optional[float] = None) -> list:
-        """Async version of fetch_responses using asyncio.to_thread."""
-        # Use asyncio.to_thread to avoid blocking the event loop
-        # This is similar to fetch_stats_async and fetch_kv_cache_events_async
-        responses = await asyncio.to_thread(self.fetch_responses, timeout=timeout)
-        return responses
+        """Fetch a response batch and release its exports if cancellation wins."""
+        return await self._poll_responses(lambda: self.fetch_responses(timeout=timeout))
 
     async def fetch_responses_loop_async(self) -> AsyncGenerator[list, None]:
         """Stream responses in a loop until shutdown."""

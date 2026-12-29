@@ -294,7 +294,8 @@ def _make_executor() -> RayExecutor:
     executor = object.__new__(RayExecutor)
     executor._wait_for_pending_calls = MagicMock()
     executor._wait_for_pending_calls_async = AsyncMock()
-    executor.doing_shutdown = True
+    executor.doing_shutdown = False
+    executor._rpc_results_lock = threading.Lock()
     executor._fatal_error = None
     executor._results = {}
     executor._memory_control_lock = threading.Lock()

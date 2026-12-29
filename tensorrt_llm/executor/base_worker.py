@@ -1673,10 +1673,14 @@ class BaseWorker(GenerationExecutor):
             return [unavailable_report(rank, NOT_MONITORED)]
         # Answered on an RPC thread, whose current device is not necessarily
         # the one this worker serves on; report_now selects it.
+        device = getattr(self.engine, "device_id", None)
+        if device is None:
+            # ScheduledEncoderExecutor records its device during setup.
+            device = getattr(self.engine, "_device_id", None)
         own = report_now(tag="on_demand",
                          rank=rank,
                          force=True,
-                         device_index=getattr(self.engine, "device_id", None),
+                         device_index=device,
                          save=False)
         if own is None:
             own = unavailable_report(

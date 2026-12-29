@@ -17,8 +17,10 @@ import asyncio
 import atexit
 import os
 import threading
+import weakref
+from collections import deque
 from concurrent.futures import Future
-from contextlib import aclosing
+from contextlib import AbstractContextManager, aclosing, nullcontext
 from copy import copy
 from typing import TYPE_CHECKING, Callable, List, Optional
 
@@ -26,7 +28,7 @@ from ..._torch.pyexecutor.llm_request import release_undelivered_response
 from ..._utils import nvtx_range_debug
 from ...executor.request import GenerationRequest
 from ...executor.rpc import RPCClient
-from ...executor.rpc.rpc_client import RPCNotSent
+from ...executor.rpc.rpc_client import RPCNotSent, StreamEnd
 from ...executor.rpc.rpc_common import RPCCancelled, get_unique_ipc_addr
 from ...executor.utils import EngineDeadError, ErrorResponse, RequestRejectedError, is_llm_response
 from ...logger import logger
@@ -43,31 +45,37 @@ else:
 
 def _release_rejected_inputs(request: GenerationRequest) -> None:
     """Detach one-shot exports from both request views before any send."""
-    mm, handoff = request.multimodal_params, request.disaggregated_params
-    if mm is None and handoff is None:
+    if request.multimodal_params is None and request.disaggregated_params is None:
         return
-    handles = mm._detach_handles() if mm is not None else []
-    if handoff is not None:
-        # The handoff can copy descriptors from multimodal inputs. Match them
-        # one for one, since distinct exports of a CPU view can also compare equal.
-        unmatched = handles.copy()
-        for handle in (
-            *(handoff.multimodal_embedding_handles or ()),
-            handoff.mrope_position_ids_handle,
-            handoff.mrope_position_deltas_handle,
-        ):
-            if handle is not None:
-                if handle in unmatched:
-                    unmatched.remove(handle)
-                else:
-                    handles.append(handle)
-        handoff.multimodal_embedding_handles = None
-        handoff.mrope_position_ids_handle = handoff.mrope_position_deltas_handle = None
-    if handles:
-        from ...executor.zmq_wire.tensor_handles import release_external_tensor_handle
+    from ...executor.zmq_wire.tensor_handles import release_external_tensor_handle
+    from ...inputs.multimodal import release_unsubmitted_exports
 
-        for handle in {id(h): h for h in handles}.values():
-            release_external_tensor_handle(handle)
+    release_unsubmitted_exports(
+        request.multimodal_params,
+        request.disaggregated_params,
+        release=release_external_tensor_handle,
+    )
+
+
+class _UnreadResponses:
+    """Keep disposal with the queue shared by GenerationResult and RequestOutput."""
+
+    def __init__(self, result: GenerationResult) -> None:
+        self.frames: deque = result.aqueue._q if result.aqueue is not None else result.queue.queue
+
+    def discard(self) -> None:
+        while self.frames:
+            release_undelivered_response(self.frames.popleft())
+
+    def __del__(self) -> None:
+        self.discard()
+
+
+def _notify_queues(refs: tuple[weakref.ReferenceType[_SyncQueue], ...]) -> None:
+    """A paused loop must not retain an abandoned result queue."""
+    for ref in refs:
+        if (queue := ref()) is not None:
+            queue._aq.notify()
 
 
 class RpcExecutorMixin(_ExecutorBase):
@@ -143,48 +151,79 @@ class RpcExecutorMixin(_ExecutorBase):
         atexit.register(self.shutdown)
 
     def submit(self, request: GenerationRequest) -> GenerationResult:
-        if request.prompt_adapter_request is not None:
-            _release_rejected_inputs(request)
-            raise RequestRejectedError("Prompt adapters are not supported by the PyTorch executor.")
-        request.set_id(self._get_next_client_id())
-        logprob_params = self._get_logprob_params(request)
+        return self._submit_rpc(request, nullcontext())
 
-        # Register the result BEFORE the fire-and-forget send. The response
-        # loop runs on another thread and drops responses whose client_id is
-        # not in _results, so a request that completes before this thread
-        # reaches the registration (a short generation, or the submitter
-        # stalled between the two statements) would otherwise lose its final
-        # response and the caller would wait for it forever.
-        result = GenerationResult(
-            request,
-            background_error_handler=self._handle_background_error,
-            executor=self,
-            # Output handles belong to this result, even if callers reuse settings.
-            disaggregated_params=copy(request.disaggregated_params),
-            logprob_params=logprob_params,
-        )
-        with self._rpc_results_lock:
-            fatal = getattr(self, "_fatal_error", None)
-            unavailable = self.doing_shutdown or fatal is not None
-            if not unavailable:
-                self._results[request.id] = result
-        if unavailable:
-            _release_rejected_inputs(request)
-            raise EngineDeadError(fatal or RuntimeError("RPC executor is shutting down")) from fatal
-
-        # submit is a fire-and-forget operation, don't need to wait for response
+    def _submit_rpc(
+        self,
+        request: GenerationRequest,
+        guard: AbstractContextManager,
+        *,
+        preserve_id: bool = False,
+    ) -> GenerationResult:
+        """Publish before sending and roll back through the admission guard's exit."""
+        result = None
+        frontend_inputs = request.multimodal_params
+        unread = None
+        unsent = True
         try:
-            with nvtx_range_debug("RPCExecutor.submit", color="green", category="Proxy"):
-                self.rpc_client.submit(request).remote(need_response=False)
-        except BaseException as error:
+            if request.prompt_adapter_request is not None:
+                raise RequestRejectedError(
+                    "Prompt adapters are not supported by the PyTorch executor."
+                )
+            if not preserve_id or request.id is None:
+                request.set_id(self._get_next_client_id())
+            logprob_params = self._get_logprob_params(request)
+            with guard:
+                result = GenerationResult(
+                    request,
+                    background_error_handler=self._handle_background_error,
+                    executor=self,
+                    disaggregated_params=copy(request.disaggregated_params),
+                    logprob_params=logprob_params,
+                )
+                unread = _UnreadResponses(result)
+                setattr(result.queue, "_rpc_unread", unread)
+                result._rpc_shutdown_event = getattr(self, "_shutdown_event", None)
+                with self._rpc_results_lock:
+                    fatal = getattr(self, "_fatal_error", None)
+                    if self.doing_shutdown or fatal is not None:
+                        raise EngineDeadError(
+                            fatal or RuntimeError("RPC executor is shutting down")
+                        ) from fatal
+                    if request.id in self._results:
+                        raise RequestRejectedError(f"Duplicate RPC request ID: {request.id}")
+                    self._results[request.id] = result
+                with nvtx_range_debug("RPCExecutor.submit", color="green", category="Proxy"):
+                    # On interruption the reader may still be serializing the request.
+                    # Keep its view independent of frontend abandonment.
+                    if frontend_inputs is not None:
+                        request.multimodal_params = copy(frontend_inputs)
+                    call = self.rpc_client.submit(request)
+                    unsent = False
+                    try:
+                        call.remote(need_response=False)
+                    except RPCNotSent:
+                        unsent = True
+                        raise
+            return result
+        except BaseException:
             with self._rpc_results_lock:
-                self._results.pop(request.id, None)
-            # After a possible send the worker may already own these handles.
-            if isinstance(error, RPCNotSent):
+                current = self._results.get(request.id)
+                if result is not None and current is result:
+                    del self._results[request.id]
+                elif getattr(current, "_generation_request", None) is request:
+                    # Resubmitting the live request does not create new exports.
+                    raise
+            # The pump can remove the registration before the send returns.
+            if not unsent and unread is not None:
+                unread.discard()
+            if unsent:
+                request.multimodal_params = frontend_inputs
                 _release_rejected_inputs(request)
+            elif frontend_inputs is not None:
+                # The worker may own these exports. Do not let upstream cleanup free them.
+                frontend_inputs._detach_handles()
             raise
-
-        return result
 
     def handle_responses(self, responses: list[GenerationResult]) -> None:
         by_loop = {}
@@ -204,42 +243,51 @@ class RpcExecutorMixin(_ExecutorBase):
                     queue = result.queue
                     if isinstance(queue, _SyncQueue):
                         queue.put_nowait(response)
-                        by_loop.setdefault(queue.loop, {})[queue] = (client_id, result)
+                        by_loop.setdefault(queue.loop, set()).add(queue)
                     else:
                         queue.put(response)
 
                     if (
-                        (is_llm_response(response) and response.result.is_final)
+                        (
+                            is_llm_response(response)
+                            and (response.has_error() or response.result.is_final)
+                        )
                         or isinstance(response, ErrorResponse)
                         or (isinstance(response, PostprocWorker.Output) and response.is_final)
                     ):
                         self._results.pop(client_id, None)
 
-        for loop, queues in by_loop.items():
-            try:
-                # An open loop can be paused between run_until_complete calls.
-                # Queue its wakeup for the next run. Only closure is terminal.
-                loop.call_soon_threadsafe(_SyncQueue._notify_many, tuple(queues))
-            except RuntimeError:
-                if not loop.is_closed():
-                    raise
-                # One caller can leave while the RPC or Ray pump still serves others.
-                # Detach its registrations before draining only unconsumed exports.
-                with self._rpc_results_lock:
-                    for client_id, result in queues.values():
-                        if self._results.get(client_id) is result:
-                            self._results.pop(client_id)
-                for client_id, result in queues.values():
-                    logger.warning(f"Response loop stopped for client_id: {client_id}")
-                    while True:
-                        try:
-                            response = result.aqueue.unsafe_get()
-                        except asyncio.QueueEmpty:
-                            break
-                        release_undelivered_response(response)
+        self._notify_results(by_loop)
         for response in undelivered:
             logger.warning(f"Undeliverable response for client_id: {response.client_id}")
             release_undelivered_response(response)
+
+    def _fail_rpc_results(self, cause: BaseException) -> None:
+        """Publish a terminal error after the last batch from the reader."""
+        by_loop = {}
+        with self._rpc_results_lock:
+            for result in self._results.values():
+                if result is None:
+                    continue
+                queue = result.queue
+                error = EngineDeadError(cause)
+                if isinstance(queue, _SyncQueue):
+                    queue.put_nowait(error)
+                    by_loop.setdefault(queue.loop, set()).add(queue)
+                else:
+                    queue.put(error)
+            self._results.clear()
+        self._notify_results(by_loop)
+
+    @staticmethod
+    def _notify_results(by_loop: dict[asyncio.AbstractEventLoop, set[_SyncQueue]]) -> None:
+        for loop, queues in by_loop.items():
+            try:
+                loop.call_soon_threadsafe(_notify_queues, tuple(map(weakref.ref, queues)))
+            except RuntimeError:
+                # Synchronous readers can still consume the deque after loop closure.
+                if not loop.is_closed():
+                    raise
 
     @staticmethod
     def _discard_responses(responses: list) -> None:
@@ -263,8 +311,9 @@ class RpcExecutorMixin(_ExecutorBase):
         try:
             fetch_method = getattr(self.rpc_client, fetch_method_name)
             stream_end = getattr(self, "_stream_end", None)
-            options = {"stream_end": stream_end} if stream_end is not None else {}
-            async with aclosing(fetch_method().remote_streaming(**options)) as stream:
+            if stream_end is None:
+                stream_end = StreamEnd(self._discard_responses)
+            async with aclosing(fetch_method().remote_streaming(stream_end=stream_end)) as stream:
                 async for data in stream:
                     # Dispatch a received batch even if shutdown raced with the read.
                     handler_method(data)

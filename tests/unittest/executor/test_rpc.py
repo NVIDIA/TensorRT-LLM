@@ -994,7 +994,9 @@ class TestRpcAsync:
         """Test async method execution."""
         app, client, server = self.app, self.client, self.server
 
-        # Test async call
+        # Async calls and the reader must use the same socket thread.
+        client._client_socket._zmq_debug_enabled = True
+        client._client_socket._zmq_thread_id = client._loop_thread.ident
         result = await client.async_multiply(4, 7).remote_async()
         assert result == 28
         assert app.call_count == 1
@@ -1033,6 +1035,100 @@ class TestRpcAsync:
         finally:
             consumed.set()
         assert await asyncio.to_thread(stream_end.wait, 5)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("detached", [False, True])
+    async def test_wire_terminal_owns_registration(self, monkeypatch, detached):
+        client = self.client
+        entered, release, finished = (threading.Event() for _ in range(3))
+        dispatch = client._handle_streaming_response
+
+        def gate(response):
+            if response.stream_status != "end":
+                return dispatch(response)
+            entered.set()
+            assert release.wait(5)
+            dispatch(response)
+            finished.set()
+
+        monkeypatch.setattr(client, "_handle_streaming_response", gate)
+        end = threading.Event() if detached else None
+        if end is not None:
+            end.set()  # A reused event does not describe this subscription.
+        stream = client.streaming_range(1).remote_streaming(stream_end=end)
+        try:
+            assert await asyncio.wait_for(stream.__anext__(), 5) == 0
+            assert await asyncio.to_thread(entered.wait, 5)
+            if end is not None:
+                await stream.aclose()
+                end.clear()
+        finally:
+            release.set()
+        assert await asyncio.to_thread(finished.wait, 5)
+        assert end is None or end.is_set()
+        assert not client._streaming_queues
+        await stream.aclose()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", [asyncio.CancelledError, TypeError])
+    async def test_preparation_failure_does_not_wait_for_wire(self, failure):
+        from tensorrt_llm.executor.rpc.rpc_client import RPCNotSent
+
+        class Argument:
+
+            def __getstate__(self):
+                raise failure("local failure")
+
+        end = threading.Event()
+        stream = self.client.streaming_range(
+            Argument()).remote_streaming(stream_end=end)
+        with pytest.raises(failure, match="local failure"):
+            await asyncio.wait_for(stream.__anext__(), 5)
+        assert not end.is_set()
+        assert not self.client._streaming_queues
+        with pytest.raises(RPCNotSent) as caught:
+            self.client.streaming_range(Argument()).remote(need_response=False)
+        assert isinstance(caught.value.__cause__, failure)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("started", [True, False])
+    async def test_local_cancel_is_not_a_wire_terminal(self, monkeypatch,
+                                                       started):
+        from tensorrt_llm.executor.rpc.rpc_client import StreamEnd
+        from tensorrt_llm.executor.rpc.rpc_common import RPCResponse
+
+        client = self.client
+        end = StreamEnd(lambda batch: None)
+        submitted = []
+        sending = threading.Event()
+
+        async def blocked(request):
+            submitted.append(request.request_id)
+            sending.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(client._client_socket, "put_async", blocked)
+        stream = client.streaming_range(1).remote_streaming(stream_end=end)
+        error = TimeoutError("cleanup expired")
+        if not started:
+            client._cancel_stream(end, error)
+        next_item = asyncio.create_task(stream.__anext__())
+        if started:
+            assert await asyncio.to_thread(sending.wait, 5)
+            client._cancel_stream(end, error)
+        with pytest.raises(TimeoutError, match="cleanup expired"):
+            await asyncio.wait_for(next_item, 5)
+        assert not end.is_set() and end.send_started is started
+        assert bool(submitted) is started
+        if started:
+            terminal = RPCResponse(submitted[0],
+                                   result=None,
+                                   is_streaming=True,
+                                   stream_status="end")
+            client._loop.call_soon_threadsafe(client._handle_streaming_response,
+                                              terminal)
+            assert await asyncio.to_thread(end.wait, 5)
+        assert not client._streaming_queues
 
     def test_stream_end_wakes_paused_loop(self, monkeypatch):
         loop = asyncio.new_event_loop()

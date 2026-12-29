@@ -49,6 +49,7 @@ from ..._utils import customized_gc_thresholds, mpi_rank, nvtx_range_debug
 from ...executor.ipc import FusedIpcQueue, IpcQueue, RawServeEngineFrame
 from ...executor.mpi_session import (MpiCommSession, MpiPoolSession, MpiSession,
                                      RemoteMpiCommSessionClient,
+                                     _rank_completed,
                                      validate_session_world_size)
 from ...executor.request import (PROFILE_EXPORT_FAILED, PROFILE_START_TIMEOUT,
                                  PROFILE_STOP_TIMEOUT, PROFILE_STOP_TIMEOUT_S,
@@ -1058,15 +1059,20 @@ class GenerationExecutorProxy(GenerationExecutor):
                                     use_postproc_pool=True,
                                     postproc_pool=pool,
                                     retire_on_direct=True)
-            # Release the session's exit joins here, not at teardown: interpreter
-            # exit joins non-daemon threads before any teardown code runs, so a
-            # wedged pool manager thread must be deregistered while user code is
-            # still alive. Non-destructive, hence safe for unowned sessions.
-            release = getattr(getattr(self, 'mpi_session', None),
-                              'release_exit_joins', None)
+            # Unregister stuck exit joins before interpreter shutdown. Once
+            # this proxy's batch has returned, a shared session can already
+            # be dispatching another proxy's workers.
+            session = getattr(self, 'mpi_session', None)
+            release = getattr(session, 'release_exit_joins', None)
             if release is not None:
                 try:
-                    release()
+                    futures = getattr(self, 'mpi_futures', None)
+                    if (getattr(self, '_owns_mpi_session', False)
+                            or not isinstance(session,
+                                              (MpiCommSession, MpiPoolSession))
+                            or not futures
+                            or not all(map(_rank_completed, futures))):
+                        release()
                 except Exception as e:  # noqa: BLE001 - best-effort cleanup
                     logger.debug(
                         f"MPI session exit-join release failed (ignored): {e!r}"

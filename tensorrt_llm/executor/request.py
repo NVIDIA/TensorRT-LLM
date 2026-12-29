@@ -439,6 +439,9 @@ class GenerationRequest:
 
     def __getstate__(self):
         state = self.__dict__.copy()
+        # The public Mapping can be a read-only proxy that pickle cannot encode.
+        if state.get("trace_headers") is not None:
+            state["trace_headers"] = dict(state["trace_headers"])
         buf = state.pop("_prompt_token_ids_i32", None)
         wire = state.pop("_prompt_token_ids_wire", None)
         tail = state.pop("_prompt_tail_tokens", 0)

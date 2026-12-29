@@ -463,3 +463,120 @@ def test_normal_inline_final_output_still_runs_its_hook(
     assert tokenizer.decode.call_count == (2 if prior_output else 1)
     assert hook.ended == []
     assert hook.state == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_engine_death_ends_frontend_hook_once(asynchronous: bool) -> None:
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.executor.utils import EngineDeadError
+    from tensorrt_llm.llmapi.llm import RequestOutput
+
+    hook = _InlineHook()
+    request = GenerationRequest([1], SamplingParams(), streaming=True).set_id(7)
+    result = RequestOutput._from_generation_result(
+        GenerationResult(request),
+        tokenizer=SimpleNamespace(decode=lambda *args, **kwargs: "partial"),
+        post_processor_hook=hook,
+    )
+    result._handle_response(_inline_response())
+    assert hook.state == {7: "partial"}
+    failure = EngineDeadError(RuntimeError("lost worker"))
+    result.aqueue.put(failure)
+    for _ in range(2):
+        with pytest.raises(EngineDeadError) as raised:
+            if asynchronous:
+                await asyncio.wait_for(result.aresult(), 1)
+            else:
+                result.result(timeout=0)
+        assert raised.value is failure
+    assert hook.ended == [(7, "error")] and not hook.state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("postprocessed", [False, True])
+async def test_queued_text_stop_after_terminal_shutdown(postprocessed: bool) -> None:
+    from threading import Event
+
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.executor.rpc.rpc_client import RPCNotSent
+    from tensorrt_llm.llmapi.llm import RequestOutput
+
+    executor = Mock()
+    executor.abort_request.side_effect = RPCNotSent("closed")
+    params = SamplingParams(stop="STOP")
+    params._stop_word_ids = [[99]]
+    request = GenerationRequest([1], params, streaming=True).set_id(7)
+    result = RequestOutput._from_generation_result(
+        GenerationResult(request, executor=executor),
+        tokenizer=SimpleNamespace(decode=lambda *args, **kwargs: "replySTOP"),
+    )
+    if postprocessed:
+        result.aqueue.put(PostprocWorker.Output(7, "reply", True, should_abort=True))
+    else:
+        result.aqueue.put(_inline_response())
+        result.aqueue.put(_inline_response(is_final=True))
+    result._rpc_shutdown_event = Event()
+    result._rpc_shutdown_event.set()
+    assert await asyncio.wait_for(result.aresult(), 1) is result
+    assert result.aborted()
+    if not postprocessed:
+        assert result.outputs[0].text == "reply"
+    executor.abort_request.assert_not_called()
+    with pytest.raises(RPCNotSent):
+        result.abort()
+
+
+def test_local_stop_suppresses_only_terminal_cancellation() -> None:
+    from threading import Event
+
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.executor.rpc.rpc_client import RPCNotSent
+
+    executor = Mock()
+    request = GenerationRequest([1], SamplingParams()).set_id(7)
+    result = GenerationResult(request, executor=executor)
+    result._rpc_shutdown_event = Event()
+    executor.abort_request.side_effect = RPCNotSent("retryable")
+    with pytest.raises(RPCNotSent):
+        result._abort_on_local_stop()
+
+    def close_during_abort(request_id):
+        result._rpc_shutdown_event.set()
+        raise RPCNotSent("closed")
+
+    executor.abort_request.side_effect = close_during_abort
+    result._abort_on_local_stop()
+    assert result.aborted() and executor.abort_request.call_count == 2
+
+
+def test_prefill_final_replaces_partial_metadata_without_mutating_inputs() -> None:
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+    from tensorrt_llm.llmapi.engine_client.postproc_worker import PostprocProcessor
+
+    processor = PostprocProcessor(
+        None,
+        PostprocWorker.default_record_creator,
+        tokenizer=SimpleNamespace(decode=lambda *args, **kwargs: "text"),
+    )
+    handoff = DisaggregatedParams(multimodal_embedding_handles=[{"name": "input"}])
+    partial = processor.process(
+        PostprocWorker.Input(
+            _inline_response(),
+            sampling_params=SamplingParams(),
+            streaming=True,
+            disaggregated_params=handoff,
+        ),
+        7,
+    )
+    raw = _inline_response(token_ids=(3,), is_final=True)
+    setattr(raw.result, "mrope_position_ids_handle", {"name": "ids"})
+    setattr(raw.result, "mrope_position_deltas_handle", {"name": "deltas"})
+    final = processor.process(PostprocWorker.Input(raw), 7)
+    assert isinstance(partial, PostprocWorker.Output)
+    assert isinstance(final, PostprocWorker.Output)
+    assert not partial.output_handles
+    assert handoff.mrope_position_ids_handle is None
+    assert partial.disaggregated_params.mrope_position_ids_handle is None
+    assert final.disaggregated_params.mrope_position_ids_handle == {"name": "ids"}
+    assert final.output_handles == ({"name": "ids"}, {"name": "deltas"})

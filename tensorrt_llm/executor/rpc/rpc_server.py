@@ -8,7 +8,7 @@ import threading
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, List, Optional
 
 import zmq
@@ -18,6 +18,62 @@ from ...logger import logger
 from ..ipc import ZeroMqQueue
 from .rpc_common import (RPCCancelled, RPCError, RPCRequest, RPCResponse,
                          RPCStreamingError, RPCTimeout)
+
+
+def _error_message(error: BaseException) -> str:
+    try:
+        # A custom exception can return a str subclass with unpicklable state.
+        return str.__str__(str(error))
+    except (Exception, asyncio.CancelledError):
+        return type(error).__name__
+
+
+def _wire_cause(error: Exception, message: str) -> Exception:
+    """Send only exceptions that can be reconstructed from a message."""
+    from ..rpc_worker import RpcCleanupError
+
+    kind = type(error)
+    if kind not in (RuntimeError, TimeoutError, ValueError, TypeError,
+                    AssertionError, IndexError, LookupError, AttributeError,
+                    OSError, ZeroDivisionError, NotImplementedError,
+                    RpcCleanupError):
+        kind = RuntimeError
+    return kind(message)
+
+
+def _handler_error(error: Exception, wrapper: type[RPCError]) -> RPCError:
+    message = _error_message(error)
+    if isinstance(error, RPCCancelled):
+        cause = error.cause
+        return RPCCancelled(message,
+                            cause=None if cause is None else _wire_cause(
+                                cause, _error_message(cause)),
+                            traceback=traceback.format_exc())
+    return wrapper(message,
+                   cause=_wire_cause(error, message),
+                   traceback=traceback.format_exc())
+
+
+@dataclass
+class _PendingReply:
+    """Track ownership locally. Only the RPC response goes on the wire."""
+
+    response: RPCResponse
+    submitted: bool = False
+
+
+class _ResponseSocket(ZeroMqQueue):
+
+    def _prepare_async_data(self, obj: Any) -> bytes | None:
+        pending = isinstance(obj, _PendingReply)
+        try:
+            data = super()._prepare_async_data(obj.response if pending else obj)
+        except asyncio.CancelledError as error:
+            raise RuntimeError("RPC reply serialization cancelled") from error
+        if pending:
+            # Socket submission can succeed even if the await is cancelled.
+            obj.submitted = True
+        return data
 
 
 class RPCServer:
@@ -82,6 +138,8 @@ class RPCServer:
         # and the outcome of its reply determine when the rank task can exit.
         self._control_methods = getattr(instance, "_rpc_control_methods", {})
         self._functions.update(self._control_methods)
+        self._requests: asyncio.Queue[RPCRequest] | None = None
+        self._stream_disposers = getattr(instance, "_rpc_stream_disposers", {})
 
         logger_debug(
             f"[server] RPCServer initialized with {num_workers} workers.",
@@ -119,12 +177,14 @@ class RPCServer:
             logger_debug(
                 "[server] Using zmq.PAIR socket type for RPC communication")
 
-        self._client_socket = ZeroMqQueue(address=(address, self._hmac_key),
-                                          is_server=True,
-                                          is_async=True,
-                                          use_hmac_encryption=True,
-                                          socket_type=socket_type,
-                                          name="rpc_server")
+        self._client_socket = _ResponseSocket(
+            address=(address, self._hmac_key),
+            is_server=True,
+            is_async=True,
+            use_hmac_encryption=True,
+            socket_type=socket_type,
+            socket_options=None if use_pair_mode else {zmq.ROUTER_MANDATORY: 1},
+            name="rpc_server")
         logger.info(f"RPCServer is bound to {self._address}")
 
     def shutdown(self, is_remote_call: bool = False) -> None:
@@ -242,10 +302,14 @@ class RPCServer:
 
         while loop.time() < end_time:
             try:
-                req, routing_id = await asyncio.wait_for(
-                    self._client_socket.get_async_noblock(return_identity=True),
-                    timeout=end_time - loop.time())
-                req.routing_id = routing_id
+                if self._requests is not None and not self._requests.empty():
+                    req = self._requests.get_nowait()
+                else:
+                    req, routing_id = await asyncio.wait_for(
+                        self._client_socket.get_async_noblock(
+                            return_identity=True),
+                        timeout=end_time - loop.time())
+                    req.routing_id = routing_id
                 drained_count += 1
                 if logger_debug_enabled():
                     logger_debug(
@@ -273,8 +337,14 @@ class RPCServer:
 
         logger_debug("[server] RPC Server main loop started")
 
-        # Create worker tasks
-        for i in range(self._num_workers):
+        if self._control_methods:
+            # Keep one receiver available for lifecycle operations even when
+            # all ordinary handlers are waiting for data or a writable socket.
+            self._requests = asyncio.Queue()
+            self._worker_tasks.append(
+                asyncio.create_task(self._process_requests(control_only=True)))
+
+        for _ in range(self._num_workers):
             task = asyncio.create_task(self._process_requests())
             self._worker_tasks.append(task)
 
@@ -295,41 +365,17 @@ class RPCServer:
         finally:
             logger_debug("[server] RPC Server main loop exiting")
 
-    # TODO optimization: resolve the sequential scheduling for the remote calls
-    # Suppose tons of submit remote call block the FIFO queue, and the later get_stats remote calls may be blocked
-    # There could be two dispatch modes:
-    # 1. (current) mix mode, share the same routine/pool
-    # 2. (promising) stream mode, specific remote_call -> stream -> specific routine/pool
-    #    - get_stats() - 1, remote_call -> dedicated queue -> dedicated routine/pool
-    #    - submit() - 3 -> dedicated queue -> dedicated routine/pool
-    # TODO potential optimization: for submit(), batch the ad-hoc requests in an interval like 5ms, reduce the IPC count
     async def _send_error_response(self, req: RPCRequest,
-                                   error: Exception) -> None:
-        """Send an error response for a request."""
-        if not req.need_response:
-            return
-
-        if req.is_streaming:
-            await self._client_socket.put_async(
-                RPCResponse(
-                    req.request_id,
-                    result=None,
-                    error=error,
-                    is_streaming=
-                    True,  # Important: mark as streaming so it gets routed correctly
-                    stream_status='error'),
-                routing_id=req.routing_id)
-            logger_debug(
-                f"[server] Sent error response for request {req.request_id}",
-                color="green")
-        else:
-            await self._client_socket.put_async(RPCResponse(req.request_id,
-                                                            result=None,
-                                                            error=error),
-                                                routing_id=req.routing_id)
-            logger_debug(
-                f"[server] Sent error response for request {req.request_id}",
-                color="green")
+                                   error: RPCError) -> None:
+        """Send a terminal error to one client without interrupting other requests."""
+        if req.need_response:
+            await self._send_response(
+                req,
+                RPCResponse(req.request_id,
+                            result=None,
+                            error=error,
+                            is_streaming=req.is_streaming,
+                            stream_status="error"))
 
     async def _handle_shutdown_request(self, req: RPCRequest) -> bool:
         """Handle a request during shutdown. Returns True if handled."""
@@ -349,18 +395,25 @@ class RPCServer:
         self._num_pending_requests -= 1
         return True
 
-    async def _process_requests(self) -> None:
-        """Process incoming requests directly from the socket."""
+    async def _process_requests(self, *, control_only: bool = False) -> None:
+        """Dispatch ordinary work separately when the service registers controls."""
         assert self._client_socket is not None, "Client socket is not bound"
 
         while not self._shutdown_event.is_set():
             try:
-                #logger_debug(f"[server] Worker waiting for request", color="green")
-                # Read request directly from socket with timeout
-                req, routing_id = await asyncio.wait_for(
-                    self._client_socket.get_async_noblock(return_identity=True),
-                    timeout=2)
-                req.routing_id = routing_id
+                if self._requests is not None and not control_only:
+                    req = await asyncio.wait_for(self._requests.get(),
+                                                 timeout=2)
+                else:
+                    req, routing_id = await asyncio.wait_for(
+                        self._client_socket.get_async_noblock(
+                            return_identity=True),
+                        timeout=2)
+                    req.routing_id = routing_id
+                    if control_only and req.method_name not in self._control_methods:
+                        assert self._requests is not None
+                        self._requests.put_nowait(req)
+                        continue
                 if logger_debug_enabled():
                     logger_debug(f"[server] Worker got request: {req}",
                                  color="green")
@@ -437,13 +490,12 @@ class RPCServer:
                             f"[server] RPC Server sent response for request {req}"
                         )
                 # Stopping the server earlier could cancel the reply itself.
-                if req.need_response or req.method_name in self._control_methods:
+                if req.method_name in self._control_methods:
                     on_response = getattr(self._instance, "_on_rpc_response",
                                           None)
                     if callable(on_response):
-                        # Preserve None when neither reply could be queued.
-                        success = None if sent is None else sent and response.error is None
-                        on_response(req.method_name, success)
+                        on_response(req.method_name, response.error is None,
+                                    sent)
 
             # Decrement pending count
             if req.method_name not in ["_rpc_shutdown", "shutdown"]:
@@ -499,157 +551,90 @@ class RPCServer:
             if isinstance(error, asyncio.TimeoutError) and not control:
                 failure = RPCTimeout(
                     f"Method '{req.method_name}' timed out after {req.timeout} seconds",
+                    cause=TimeoutError(_error_message(error)),
                     traceback=traceback.format_exc())
             else:
-                failure = RPCError(str(error),
-                                   cause=error,
-                                   traceback=traceback.format_exc())
+                failure = _handler_error(error, RPCError)
             return RPCResponse(req.request_id, result=None, error=failure)
 
     async def _process_streaming_request(self, req: RPCRequest) -> None:
         """Process a streaming request by sending multiple responses."""
         func = self._functions[req.method_name]
 
-        if not inspect.isasyncgenfunction(func):
-            await self._client_socket.put_async(RPCResponse(
-                req.request_id,
-                result=None,
-                error=RPCStreamingError(
-                    f"Method '{req.method_name}' is not an async generator.",
-                    traceback=traceback.format_exc()),
-                is_streaming=True,
-                stream_status='error'),
-                                                routing_id=req.routing_id)
-            return
-
         chunk_index = 0
+        adjusted_timeout = self._calculate_adjusted_timeout(req,
+                                                            is_streaming=True)
 
-        adjusted_timeout: float = self._calculate_adjusted_timeout(
-            req, is_streaming=True)
+        async def stream() -> bool:
+            nonlocal chunk_index
+            async for result in func(*req.args, **req.kwargs):
+                if result is None or result == []:
+                    continue
+                if self._shutdown_event.is_set():
+                    discard = self._stream_disposers.get(req.method_name)
+                    if discard is not None:
+                        discard(result)
+                    raise RPCCancelled(
+                        "Server is shutting down, streaming cancelled")
+                if logger_debug_enabled():
+                    logger_debug(
+                        f"[server] RPC Server got data and ready to send result {result}"
+                    )
+                response = RPCResponse(req.request_id,
+                                       result=result,
+                                       is_streaming=True,
+                                       chunk_index=chunk_index)
+                if not await self._send_response(req, response):
+                    return False
+                chunk_index += 1
+            return True
 
+        start = RPCResponse(req.request_id,
+                            result=None,
+                            is_streaming=True,
+                            stream_status="start")
+        if not await self._send_response(req, start):
+            return
+        chunk_index += 1
         try:
-            logger_debug(
-                f"[server] RPC Server running streaming task {req.method_name}")
-            # Send start signal
-            await self._client_socket.put_async(RPCResponse(
-                req.request_id,
-                result=None,
-                error=None,
-                is_streaming=True,
-                chunk_index=chunk_index,
-                stream_status='start'),
-                                                routing_id=req.routing_id)
-            logger_debug(
-                f"[server] Sent start signal for request {req.request_id}",
-                color="green")
-            chunk_index += 1
-
-            # Apply timeout to the entire streaming operation if specified
             if adjusted_timeout is not None and adjusted_timeout > 0:
-                # Create a task for the async generator with timeout
-                async def stream_with_timeout():
-                    nonlocal chunk_index
-                    async for result in func(*req.args, **req.kwargs):
-                        if result is None or result == []:
-                            # Skip None values or empty list to save bandwidth
-                            # TODO[Superjomn]: add a flag to control this behavior
-                            continue
-                        # Check if shutdown was triggered
-                        if self._shutdown_event.is_set():
-                            raise RPCCancelled(
-                                "Server is shutting down, streaming cancelled")
-
-                        if logger_debug_enabled():
-                            logger_debug(
-                                f"[server] RPC Server got data and ready to send result {result}"
-                            )
-                        response = RPCResponse(req.request_id,
-                                               result=result,
-                                               error=None,
-                                               is_streaming=True,
-                                               chunk_index=chunk_index,
-                                               stream_status='data')
-                        if not await self._send_response(req, response):
-                            # Stop streaming after a pickle error
-                            return
-                        logger_debug(
-                            f"[server] Sent response for request {req.request_id}",
-                            color="green")
-                        chunk_index += 1
-
-                # Use wait_for for timeout handling
-                await asyncio.wait_for(stream_with_timeout(),
-                                       timeout=adjusted_timeout)
+                complete = await asyncio.wait_for(stream(),
+                                                  timeout=adjusted_timeout)
             else:
-                # No timeout specified, stream normally
-                async for result in func(*req.args, **req.kwargs):
-                    if result is None or result == []:
-                        continue  # Skip None values or empty list
-                    # Check if shutdown was triggered
-                    if self._shutdown_event.is_set():
-                        raise RPCCancelled(
-                            "Server is shutting down, streaming cancelled")
-
-                    if logger_debug_enabled():
-                        logger_debug(
-                            f"[server] RPC Server got data and ready to send result {result}"
-                        )
-                    response = RPCResponse(req.request_id,
-                                           result=result,
-                                           error=None,
-                                           is_streaming=True,
-                                           chunk_index=chunk_index,
-                                           stream_status='data')
-                    if not await self._send_response(req, response):
-                        # Stop streaming after a pickle error
-                        return
-                    chunk_index += 1
-
-            # Send end signal
-            await self._client_socket.put_async(RPCResponse(
-                req.request_id,
-                result=None,
-                error=None,
-                is_streaming=True,
-                chunk_index=chunk_index,
-                stream_status='end'),
-                                                routing_id=req.routing_id)
-            logger_debug(
-                f"[server] Sent end signal for request {req.request_id}",
-                color="green")
-        except RPCCancelled as e:
-            # Server is shutting down, send cancelled error
-            await self._client_socket.put_async(RPCResponse(
-                req.request_id,
-                result=None,
-                error=e,
-                is_streaming=True,
-                chunk_index=chunk_index,
-                stream_status='error'),
-                                                routing_id=req.routing_id)
-            logger_debug(
-                f"[server] Sent error signal for request {req.request_id}",
-                color="green")
+                complete = await stream()
+            if not complete:
+                return
+            terminal = replace(start,
+                               stream_status="end",
+                               chunk_index=chunk_index)
         except Exception as error:
             if (isinstance(error, asyncio.TimeoutError)
                     and adjusted_timeout is not None and adjusted_timeout > 0):
                 failure = RPCTimeout(
                     f"Streaming method '{req.method_name}' timed out",
+                    cause=TimeoutError(_error_message(error)),
                     traceback=traceback.format_exc())
             else:
-                failure = RPCStreamingError(str(error),
-                                            cause=error,
-                                            traceback=traceback.format_exc())
-            response = RPCResponse(req.request_id,
-                                   result=None,
-                                   error=failure,
-                                   is_streaming=True,
-                                   chunk_index=chunk_index,
-                                   stream_status='error')
-            await self._send_response(req, response)
+                failure = _handler_error(error, RPCStreamingError)
+            terminal = replace(start,
+                               stream_status="error",
+                               error=failure,
+                               chunk_index=chunk_index)
+        await self._send_response(req, terminal)
 
     async def _put_response(self, req: RPCRequest,
                             response: RPCResponse) -> None:
+        if response.is_streaming and response.stream_status == "data":
+            discard = self._stream_disposers.get(req.method_name)
+            if discard is not None:
+                pending = _PendingReply(response)
+                try:
+                    await self._client_socket.put_async(
+                        pending, routing_id=req.routing_id)
+                finally:
+                    if not pending.submitted:
+                        discard(response.result)
+                return
         send = self._client_socket.put_async(response,
                                              routing_id=req.routing_id)
         if req.method_name in self._control_methods:
@@ -666,12 +651,14 @@ class RPCServer:
                          color="green")
             return True
         except Exception as e:
-            error_msg = f"Failed to pickle response: {e}"
+            error_msg = f"Failed to pickle response: {_error_message(e)}"
             if isinstance(e, (asyncio.TimeoutError, zmq.ZMQError)):
                 error_msg = f"Failed to send response: {type(e).__name__}: {e}"
             if response.error is not None:
                 error_msg = f"{response.error} ({error_msg})"
             logger.error(f"Request {req.request_id}: {error_msg}")
+            if isinstance(e, zmq.ZMQError) and e.errno == zmq.EHOSTUNREACH:
+                return None
             error_cls = RPCStreamingError if req.is_streaming else RPCError
             error = error_cls(error_msg, traceback=traceback.format_exc())
             error_response = replace(response,
