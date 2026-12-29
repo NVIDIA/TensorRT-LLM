@@ -214,12 +214,13 @@ _install_sanity_environment() {
     if [[ "${SANITY_MODE}" == "package" ]]; then
         retry_command 2 10 --timeout 1800 bash -c '
             set -euo pipefail
+            # Sanitize host UCX settings before unsetting SLURM_JOB_NUM_NODES. Preload system NVRTC.
+            source "$1/jenkins/scripts/slurm_env_setup.sh"
+            slurm_sanitize_ucx_env
+            slurm_preload_system_nvrtc
             for v in ${!PMI@} ${!PMIX@} ${!MPI@} ${!OMPI@} ${!SLURM@}; do
                 unset "$v"
             done
-            if [ "${UCX_TLS:-}" = "tcp" ]; then
-                unset UCX_TLS
-            fi
             export LLM_MODELS_ROOT=/scratch.trt_llm_data/llm-models
             export MODEL_CACHE_DIR=/scratch.trt_llm_data/llm-models
             export OMPI_ALLOW_RUN_AS_ROOT=1
@@ -227,9 +228,6 @@ _install_sanity_environment() {
             export PRTE_ALLOW_RUN_AS_ROOT=1
             export PRTE_ALLOW_RUN_AS_ROOT_CONFIRM=1
             export PMIX_HOSTNAME=mpi-node0
-            # Reuse the bare-Ubuntu NVRTC preload workaround during check_pip_install.py.
-            source "$1/jenkins/scripts/slurm_env_setup.sh"
-            slurm_preload_system_nvrtc
             cd "$1/tests/unittest"
             python3 check_pip_install.py --wheel_path "$2"
         ' _ "$llmSrcNode" "$sanityWheelFile"
@@ -265,13 +263,9 @@ slurm_install_setup() {
     : "${resourcePathNode:?resourcePathNode is required}"
     : "${stageName:?stageName is required}"
     : "${pytestCommand:?pytestCommand is required}"
-    # Both are recomputed after the install block below, because the fat sqsh path
-    # points resourcePathNode at the pre-baked tree. Setting them here as well keeps
-    # the lock file that the SLURM_LOCALID != 0 ranks wait on in one directory: the
-    # stale-lock cleanup runs before that block, so without this cd it would look in
-    # whatever directory slurm_run.sh happened to be in.
-    cd $resourcePathNode
-    llmSrcNode=$resourcePathNode/TensorRT-LLM/src
+    mkdir -p "$resourcePathNode"
+    cd "$resourcePathNode"
+    llmSrcNode="$resourcePathNode/TensorRT-LLM/src"
 
     # Use unique lock file for this job ID
     lock_file="install_lock_job_${SLURM_JOB_ID:-local}_node_${SLURM_NODEID:-0}.lock"
@@ -288,26 +282,17 @@ slurm_install_setup() {
         fi
 
         nvidia-smi && nvidia-smi -q && nvidia-smi topo -m
-        local _fat_root=""
-        local _fat_sqsh_dir="${FAT_SQSH_DIR:-/opt/trtllm-fat}"
         if [[ "${SKIP_INSTALL:-0}" == "1" ]]; then
-            if [ -f "$_fat_sqsh_dir/trtllm_installed.txt" ] && [ -d "$_fat_sqsh_dir/TensorRT-LLM/src" ]; then
-                _fat_root="$_fat_sqsh_dir"
-            elif [ -f "$resourcePathNode/trtllm_installed.txt" ] && [ -d "$resourcePathNode/TensorRT-LLM/src" ]; then
-                _fat_root="$resourcePathNode"
+            if [ -f "$resourcePathNode/trtllm_installed.txt" ] && [ -d "$resourcePathNode/TensorRT-LLM/src" ]; then
+                _fat_sqsh_hit=true
             else
-                echo "WARNING: SKIP_INSTALL=1 but pre-baked TensorRT-LLM tree was not found under $_fat_sqsh_dir or $resourcePathNode; falling back to full install."
+                echo "WARNING: SKIP_INSTALL=1 but pre-baked TensorRT-LLM tree was not found under $resourcePathNode; falling back to full install."
+                warn_fat_sqsh_fallback "$stageName" "${slurmClusterName:-unknown}" "prebaked_tree_missing" "${enrootImagePath:-$resourcePathNode}"
             fi
         fi
-        if [[ -n "$_fat_root" ]]; then
+        if [[ "$_fat_sqsh_hit" == "true" ]]; then
             # Fat sqsh: source tree and packages are already in the container.
-            echo "SKIP_INSTALL=1: using the source and wheel pre-baked in fat sqsh at ${_fat_root}/TensorRT-LLM/"
-            _fat_sqsh_hit=true
-            resourcePathNode=/tmp
-            if [[ "$_fat_root" != "$resourcePathNode" ]]; then
-                rm -rf "$resourcePathNode/TensorRT-LLM"
-                ln -sfn "$_fat_root/TensorRT-LLM" "$resourcePathNode/TensorRT-LLM"
-            fi
+            echo "SKIP_INSTALL=1: using the source and wheel pre-baked in fat sqsh at ${resourcePathNode}/TensorRT-LLM/"
             download_cpp_tests
             remove_artifactory_netrc
         else
@@ -334,7 +319,6 @@ slurm_install_setup() {
                 return 1
             fi
             tar -zxf "$archive_path"
-            llmSrcNode=$resourcePathNode/TensorRT-LLM/src
             if [[ -n "${SANITY_MODE:-}" ]]; then
                 _install_sanity_environment
             else
@@ -354,11 +338,10 @@ slurm_install_setup() {
             # The wheel goes in with --no-deps, so its `mx` extra never applies.
             retry_command --timeout 2700 pip3 install --retries 10 "modelexpress==${MODEL_EXPRESS_VERSION}"
         fi
-        llmSrcNode=$resourcePathNode/TensorRT-LLM/src
         if [[ -n "${cppTestArchive:-}" ]]; then
             tar -zxf "$cppTestArchive" -C "$llmSrcNode"
         fi
-        cd $resourcePathNode
+        cd "$resourcePathNode"
         gpuUuids=$(nvidia-smi -q | grep "GPU UUID" | awk '{print $4}' | tr '\n' ',' || true)
         hostNodeName="${HOST_NODE_NAME:-$(hostname -f || hostname)}"
         echo "HOST_NODE_NAME = $hostNodeName ; GPU_UUIDS = $gpuUuids ; STAGE_NAME = $stageName"

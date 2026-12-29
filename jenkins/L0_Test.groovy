@@ -1588,6 +1588,7 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
                         containerImageForAgent = fatCheckResult
                     } else {
                         echo "Fat sqsh not ready; falling back to base image."
+                        echo "[INFRA-WARN] FAT_SQSH_FALLBACK: stage=${stageName} cluster=${partition.clusterName} reason=fat_sqsh_not_ready fat_sqsh=${fatSqshPath}"
                     }
                 }
 
@@ -2594,7 +2595,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
             // Recheck the BOLT pin on each frontend. The upload can finish before sbatch runs.
             def llmTarArtifactPath = boltedTarArtifactPath(pipeline, config, tarName)
             def llmPath = sh (script: "realpath .", returnStdout: true).trim()
-            def resourcePathNode = "/tmp"
+            def resourcePathNode = "/opt/trtllm-fat"
             def llmSrcNode = "${resourcePathNode}/TensorRT-LLM/src"
             llmSrcLocal = "${llmPath}/TensorRT-LLM/src"
             def scriptRunLocalPath = "${llmSrcLocal}/jenkins/scripts/slurm_run.sh"
@@ -2872,6 +2873,10 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     containerImageArg = "\${enrootImagePath}"
                     def containerDir = "${cluster.scratchPath}/users/svc_tensorrt/containers"
 
+                    def fatSqshFallbackWarnCmd = useFatBuilder
+                        ? "\nsource \"${scriptBashUtilsPathNode}\" && warn_fat_sqsh_fallback \"${stageName}\" \"${partition.clusterName}\" \"fat_sqsh_not_ready\" \"${fatSqshPath}\""
+                        : ""
+
                     srunPrologue = """
                     export ENROOT_CACHE_PATH='/home/svc_tensorrt/.cache/enroot'
 
@@ -2883,7 +2888,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                         export SKIP_INSTALL=1
                         touch "${fatSqshPath}" || true
                     else
-                        # Fat sqsh not ready; use digest-cached base sqsh + full install.
+                        # Fat sqsh not ready; use digest-cached base sqsh + full install.${fatSqshFallbackWarnCmd}
                         export ENROOT_CONFIG_PATH="${enrootConfigDirNode}"
                         containerDir="$containerDir"
                         mkdir -p "\$containerDir"
@@ -3053,6 +3058,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     export llmTarfile=$llmTarfile
                     export llmSrcNode=$llmSrcNode
                     export stageName=$stageName
+                    export slurmClusterName="${partition.clusterName}"
                     ${infraDryRun ? "export infraDryRun=true" : ""}
                     ${modelExpress ? "export MODEL_EXPRESS_VERSION=${MODEL_EXPRESS_VERSION}" : ""}
                     export resourcePathNode=$resourcePathNode
@@ -6378,18 +6384,17 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
         sh "python3 --version"
 
         sh "rm -rf results-${stageName}.tar.gz ${stageName}/*"
-        // Inside a fat sqsh (SLURM agent) TRT-LLM is pre-extracted at /opt/trtllm-fat/TensorRT-LLM
-        // (or legacy /tmp/TensorRT-LLM); symlink it to skip the ~2-min download.
+        // A fat sqsh (SLURM agent) stores TRT-LLM at /opt/trtllm-fat/TensorRT-LLM.
+        // Symlink it to skip the package download.
         def tarName = BUILD_CONFIGS[config][TARNAME]
         // trtllm_installed.txt is written only by fat_build_inline.sh, distinguishing
         // a pre-baked fat sqsh from a base image that merely has a leftover tree.
-        def fatRoot = sh(
-            script: "if [ -f /opt/trtllm-fat/trtllm_installed.txt ] && [ -d /opt/trtllm-fat/TensorRT-LLM ]; then echo /opt/trtllm-fat; elif [ -f /tmp/trtllm_installed.txt ] && [ -d /tmp/TensorRT-LLM ]; then echo /tmp; fi",
-            returnStdout: true
-        ).trim()
-        def isFatSqsh = !fatRoot.isEmpty()
+        def isFatSqsh = sh(
+            script: "[ -f /opt/trtllm-fat/trtllm_installed.txt ] && [ -d /opt/trtllm-fat/TensorRT-LLM ]",
+            returnStatus: true
+        ) == 0
         if (isFatSqsh) {
-            sh "ln -sfn ${fatRoot}/TensorRT-LLM ${llmPath}/TensorRT-LLM"
+            sh "ln -sfn /opt/trtllm-fat/TensorRT-LLM ${llmPath}/TensorRT-LLM"
             // Resolve to real path so pytest --rootdir doesn't produce ../../../ node IDs.
             llmSrc = sh(script: "realpath ${llmPath}/TensorRT-LLM/src", returnStdout: true).trim()
         } else if (prefetchedPackage) {
@@ -8083,20 +8088,22 @@ def launchTestJobs(pipeline, testFilter, globalVars)
             'manylinux_2_39_x86_64',
         ],
         "PY312-UB2404": [
-            "A100X",
+            "DGX_A100",
             X86_64_TRIPLE,
             false,
             UBUNTU_24_04_IMAGE,
             true, // Extra PyTorch CUDA 13 install
             'manylinux_2_28_x86_64',
+            "auto:dgx-a100-x1",
         ],
         "PY314-UB2604": [
-            "A10",
+            "DGX_A100",
             X86_64_TRIPLE,
             false,
             UBUNTU_26_04_IMAGE,
             true, // Extra PyTorch CUDA 13 install
             'manylinux_2_28_x86_64',
+            "auto:dgx-a100-x1",
         ],
     ]
 
@@ -8405,11 +8412,13 @@ def launchTestJobsForImagesSanityCheck(pipeline, globalVars) {
             config: LINUX_AARCH64_CONFIG,
         ],
         "NGC Release Image amd64": [
-            name: "NGC-Release-Image-amd64-Sanity-Test-A10",
-            gpuType: "a10",
+            name: "NGC-Release-Image-amd64-Sanity-Test-DGX_A100",
+            gpuType: "dgx_a100",
             k8sArch: "amd64",
             wheelInstalled: true,
             config: VANILLA_CONFIG,
+            slurmPlatform: "auto:dgx-a100-x1",
+            slurmGpuCount: 1,
         ],
         "NGC Release Image arm64": [
             name: "NGC-Release-Image-arm64-Sanity-Test-GB200-4_GPUs",
