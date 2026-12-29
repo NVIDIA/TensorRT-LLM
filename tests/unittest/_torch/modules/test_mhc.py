@@ -2778,8 +2778,9 @@ def _check_delivered_boundary(
     "num_tokens,with_post", [(6, True), (150, True), (384, True), (2048, False)]
 )
 def test_stored_fp32_mixer_rounds_in_kernel_as_at_load(num_tokens: int, with_post: bool):
-    """The boundary and coefficient kernels given the stored FP32 mixer (SM107's prepared weight, a reordering of
-    ``fn``) round it to TF32 themselves: every output equals the one from the mixer rounded at load, bit for bit."""
+    """The boundary and coefficient kernels given the stored FP32 mixer (SM103's and SM107's prepared weight, a
+    reordering of ``fn``) round it to TF32 themselves: every output equals the one from the mixer rounded at load,
+    bit for bit."""
     module = _build_mhc(V41_REAL_HIDDEN_SIZE, seed=2, single_pass=True)
     if module._boundary_weight is None:
         pytest.skip("the mHC boundary kernels need SM100/SM103/SM107 and the CuTe DSL")
@@ -2787,7 +2788,7 @@ def test_stored_fp32_mixer_rounds_in_kernel_as_at_load(num_tokens: int, with_pos
     kernel = hyper_connection._boundary_kernel(torch.device("cuda"), hidden)
     stored = kernel.prepare_boundary_weight(module.fn, fp32=True)
     assert torch.equal(stored.flatten().sort().values, module.fn.detach().flatten().sort().values)
-    if torch.cuda.get_device_capability() == (10, 7):
+    if torch.cuda.get_device_capability() in ((10, 3), (10, 7)):
         assert torch.equal(module._boundary_weight, stored)
     rounded = kernel.prepare_boundary_weight(module.fn)
     residual_prev = _residual(num_tokens, hidden, seed=1)
@@ -2844,6 +2845,62 @@ def test_stored_fp32_mixer_rounds_in_kernel_as_at_load(num_tokens: int, with_pos
 
 @skip_pre_blackwell
 @requires_cuda
+@pytest.mark.parametrize("num_tokens", [1280, 4096])
+def test_tc_coefficients_on_the_exact_split_of_the_stored_mixer(
+    num_tokens: int, monkeypatch: pytest.MonkeyPatch
+):
+    """SM103's tcgen05 coefficient kernels multiply an exact three-part BF16 split of the stored
+    FP32 mixer: closer to FP32 math than the TF32 copy, and the module keeps them, so boundaries of
+    1024-4096 rows still split."""
+    from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
+    from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc_v2 as v2
+
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("the tcgen05 coefficient kernels serve SM103")
+    module = _build_mhc(V41_REAL_HIDDEN_SIZE, seed=2, single_pass=True)
+    kernel = hyper_connection._boundary_kernel(torch.device("cuda"), V41_REAL_HIDDEN_SIZE)
+    exact = kernel.prepare_coefficient_weight_exact(module.fn)
+    parts = exact[:72].double().view(3, 24, -1)
+    torch.testing.assert_close(parts.sum(0), module.fn.double(), rtol=0, atol=0)
+    assert not exact[72:].any()
+    assert module.coefficient_kernel_ready(num_tokens) and module.tc_rows(num_tokens)
+    assert torch.equal(module._tc_weight, exact)
+    residual = _residual(num_tokens, V41_REAL_HIDDEN_SIZE, seed=3)
+    counters = tc.coefficient_counters(residual.device)
+
+    def coefficients(weight, kernel_cls):
+        return tc.mhc_coefficients_tc(
+            residual,
+            weight,
+            module.scale,
+            module.base,
+            module.norm_eps,
+            module.eps,
+            module.sinkhorn_eps,
+            module.post_mult_value,
+            module.sinkhorn_iters,
+            counters,
+            kernel_cls=kernel_cls,
+        )
+
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+    reference = _reference_coeffs(
+        residual, module.fn, module.base, module.scale, mult=V41_HC_MULT, norm_eps=module.norm_eps
+    )
+    reference = [r.reshape(num_tokens, -1).double() for r in reference]
+
+    def error(got):
+        return sum((c.reshape(num_tokens, -1).double() - r).norm() for c, r in zip(got, reference))
+
+    tf32 = kernel.prepare_coefficient_weight(module.fn)
+    for kernel_cls in (tc.MhcCoefficientTcKernel, v2.MhcCoefficientTcV2Kernel):
+        assert error(coefficients(exact, kernel_cls)) < error(coefficients(tf32, kernel_cls))
+    got = module.lagged_coefficients(residual)
+    assert error(got) < error(coefficients(tf32, tc.MhcCoefficientTcKernel))
+
+
+@skip_pre_blackwell
+@requires_cuda
 def test_single_pass_boundary_weight_follows_weight_updates():
     """The single-pass boundary's prepared weight follows weight updates, in place."""
     module = _build_mhc(V41_REAL_HIDDEN_SIZE, seed=2, single_pass=True)
@@ -2879,10 +2936,9 @@ def test_single_pass_boundary_weight_follows_weight_updates():
 def _tc_reference_coefficients(
     module: mHC, residual: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    # Independently round the mixer to TF32, including the bits below the BF16 high part.
-    tf32 = ((module.fn.view(torch.int32) + 0x1000) & -0x2000).view(torch.float32)
+    # SM103's tcgen05 kernels multiply an exact split of the stored FP32 mixer.
     flat = residual.flatten(1).double()
-    mixes = (flat @ tf32.double().T) * torch.rsqrt(
+    mixes = (flat @ module.fn.double().T) * torch.rsqrt(
         flat.square().mean(1, keepdim=True) + module.norm_eps
     )
     return module.split_sinkhorn(mixes)
@@ -2908,12 +2964,14 @@ def test_sm103_tc_prefill_limit(monkeypatch: pytest.MonkeyPatch) -> None:
         with pytest.raises(torch.OutOfMemoryError):
             module.prewarm_boundary(32768)
     assert module._tc_weight is None
-    compiled = tc.compiled(module.hidden_size, module.sinkhorn_iters)
+    # SM103's tcgen05 weight is the exact split of the stored mixer.
+    compiled = tc.compiled(module.hidden_size, module.sinkhorn_iters, exact=True)
     with torch.inference_mode():
         assert module.prewarm_boundary(32768) == int(not compiled)
     assert module.prewarm_boundary(32768) == 0
+    assert module._tc_weight.shape[0] == tc.N_EXACT
     assert module._use_tc_v2(2048)
-    assert tc.compiled(module.hidden_size, module.sinkhorn_iters)
+    assert tc.compiled(module.hidden_size, module.sinkhorn_iters, exact=True)
     assert module.tc_rows(32768) and module.coefficient_kernel_ready(32768)
     assert not module.tc_rows(32769) and not module.coefficient_kernel_ready(32769)
 
@@ -2922,7 +2980,7 @@ def test_sm103_tc_prefill_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     with torch.cuda.graph(graph):
         # Long-context prewarm compiles only the variable-row kernel.
         with monkeypatch.context() as cold:
-            key = (tc.MhcCoefficientTcKernel, module.hidden_size, module.sinkhorn_iters, False)
+            key = (tc.MhcCoefficientTcKernel, module.hidden_size, module.sinkhorn_iters, True)
             cold.setattr(tc, "_COMPILED", {key})
             assert module.coefficient_kernel_ready(2048)
             small = module.lagged_coefficients(residual[:2048])
@@ -4166,7 +4224,8 @@ def test_split_boundary_replicated_coefficients_one_launch() -> None:
     sm = major * 10 + minor
     if sm not in (100, 103, 107):
         pytest.skip("FMA coefficients require SM100, SM103 or SM107")
-    use_fp32 = sm == 107 or _sm103_mhc_supported()
+    # SM103 and SM107 multiply the stored FP32 mixer; SM100 a TF32 copy, as DeepGEMM rounds it.
+    use_fp32 = sm in (103, 107)
     if not use_fp32 and mhc_cuda._get_dg_fn() is None:
         pytest.skip("DeepGEMM is needed for the TF32 reference")
 
@@ -4307,13 +4366,15 @@ def test_split_boundary_replicated_coefficients_one_launch() -> None:
 def test_split_boundary_above_low_m_matches_fused(num_tokens: int, monkeypatch) -> None:
     """Above 64 rows the split boundary's coefficient half is one CuTe DSL launch with the stream
     boundary's coefficients, up to the FP32 summation order on tcgen05 (from 512 rows on
-    SM100/SM103); the whole split boundary matches the fused one (residual bit-exact, layer_input
-    within one BF16 ulp, its MXFP8 copy the native quantizer's), and its collapse-only form matches
-    the stream boundary.
+    SM100/SM103; on SM103 also up to the TF32 rounding the stream kernel applies to the mixer);
+    the whole split boundary matches the fused one (residual bit-exact, layer_input within one BF16
+    ulp, its MXFP8 copy the native quantizer's), and its collapse-only form matches the stream
+    boundary.
 
     Check the vector width at 768 and 960 rows. At 768 rows, replicated and folded inputs
     must match the default four-vector result bit for bit.
     """
+    from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
     from tensorrt_llm._torch.modules.mhc import mhc_lowm
 
     if num_tokens == 768 and not (mhc_lowm._sm103_mhc_supported() and mhc_lowm._sm_count() == 152):
@@ -4388,8 +4449,10 @@ def test_split_boundary_above_low_m_matches_fused(num_tokens: int, monkeypatch) 
         1e-6,
         module.sinkhorn_iters,
     )
+    exact = module.tc_rows(num_tokens) and module._tc_weight.shape[0] == tc.N_EXACT
+    tolerance = dict(rtol=1e-4, atol=1e-5) if exact else dict(rtol=1e-5, atol=1e-6)
     for got, want in zip(split[1:4], stream[1:4]):
-        torch.testing.assert_close(got.reshape(want.shape), want, rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(got.reshape(want.shape), want, **tolerance)
     # The collapse-only split boundary (an entry whose residual is resolved) of the same residual.
     entry = module.split_hc_lagged(None, split[0], None, None, pre_prev, norm_w, 1e-6, mxfp8=True)
     _assert_bf16_within_one_ulp(entry[4], stream[4].view_as(entry[4]), "collapse-only layer_input")
