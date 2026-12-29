@@ -26,6 +26,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import power_probe
 from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestQueueItem
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     CompletionCapacityError,
@@ -647,6 +648,72 @@ def _real_manager(
     kwargs.update(overrides)
     torch.cuda.init()
     return KVCacheManagerV2(kv_cache_config, CacheType.SELF, **kwargs)
+
+
+def _admits(manager: KVCacheManagerV2, batch_size: int, token_num: int) -> bool:
+    requests = manager.add_dummy_requests(
+        request_ids=list(range(batch_size)), token_nums=[token_num] * batch_size, is_gen=True
+    )
+    if requests is None:
+        return False
+    for request in requests:
+        manager.free_resources(request)
+    return True
+
+
+@pytest.mark.parametrize(
+    "layout, max_tokens, batch_sizes",
+    [
+        # 64 layers coalesce into one pool, where get_num_free_blocks() counts each layer's page.
+        (
+            dict(num_layers=64, num_kv_heads=1, max_seq_len=2304, max_batch_size=2048),
+            44800,
+            [1, 960, 1344, 2048],
+        ),
+        # A sliding window with sinks shares the pool with full attention.
+        (
+            dict(
+                num_layers=2,
+                num_kv_heads=2,
+                max_seq_len=2048,
+                max_batch_size=16,
+                max_attention_window=[128, 2048],
+                sink_token_length=32,
+            ),
+            16384,
+            [16],
+        ),
+    ],
+    ids=["dense_coalesced", "windowed_with_sinks"],
+)
+def test_power_probe_context_capacity_matches_real_admission(
+    layout: dict, max_tokens: int, batch_sizes: list[int]
+) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.cuda.init()
+    manager = KVCacheManagerV2(
+        KvCacheConfig(max_tokens=max_tokens, enable_block_reuse=False),
+        CacheType.SELF,
+        head_dim=64,
+        tokens_per_block=32,
+        max_num_tokens=2048,
+        mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
+        dtype=DataType.FP8,
+        vocab_size=4096,
+        **layout,
+    )
+    try:
+        for batch_size in batch_sizes:
+            ctx = power_probe._context_capacity(manager, batch_size, 1, 0)
+            if ctx == 0:
+                assert not _admits(manager, batch_size, 1), batch_size
+                continue
+            assert _admits(manager, batch_size, ctx), (batch_size, ctx)
+            if ctx < layout["max_seq_len"]:
+                assert not _admits(manager, batch_size, ctx + 1), (batch_size, ctx)
+    finally:
+        manager.shutdown()
 
 
 def _request(request_id: int, prompt: int, output: int, state: LlmRequestState) -> LlmRequest:

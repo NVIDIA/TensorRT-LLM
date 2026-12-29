@@ -302,7 +302,7 @@ def _alloc_extra_tokens(kv_cache_manager: Any) -> int:
 
 
 def _v2_context_capacity(
-    kv_cache_manager: Any,
+    kv_cache_manager: KVCacheManagerV2,
     batch_size: int,
     beam_width: int,
     tokens_per_block: int,
@@ -322,7 +322,7 @@ def _v2_context_capacity(
         return 0
     stats = kv_cache_manager._get_storage_statistics(GPU_LEVEL)
     py_config = getattr(kv_cache_manager, "kv_cache_manager_py_config", None)
-    reserves_disagg = bool(getattr(kv_cache_manager, "_reserves_disagg_completion", False))
+    reserves_disagg = kv_cache_manager._reserves_disagg_completion
     num_domains = max(1, int(getattr(kv_cache_manager, "num_locality_domains", 1) or 1))
     domain_seqs = math.ceil(batch_size / num_domains) * beam_width
     resume_f32 = np.float32(getattr(py_config, "max_util_for_resume", 1.0))
@@ -423,11 +423,7 @@ def _manager_context_capacity(
     tokens_per_block = int(kv_cache_manager.tokens_per_block)
     if tokens_per_block <= 0 or batch_size <= 0 or beam_width <= 0:
         return 0
-    if (
-        getattr(kv_cache_manager, "impl", None) is not None
-        and hasattr(kv_cache_manager, "_get_storage_statistics")
-        and hasattr(kv_cache_manager.impl, "get_life_cycle_pool_group_indices")
-    ):
+    if isinstance(kv_cache_manager, KVCacheManagerV2):
         return _v2_context_capacity(
             kv_cache_manager,
             batch_size,

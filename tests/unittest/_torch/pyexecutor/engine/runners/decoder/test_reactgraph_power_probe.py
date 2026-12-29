@@ -56,6 +56,19 @@ class _FakeKV(KVCacheManagerV2):
         self._max_requests = max_requests
         self.enable_block_reuse = False
         self.active: list[int] = []
+        # One full-attention pool whose free pages are ``free_blocks``, so the storage-statistics
+        # capacity path gives free_blocks // batch_size blocks per request.
+        self.max_seq_len = 0
+        self._layer_ids_by_group = ((0,),)
+        buf = BufferConfig(role="key", size=1024)
+        self.kv_cache_manager_py_config = NS(
+            layers=[AttentionLayerConfig(layer_id=0, buffers=[buf])], max_util_for_resume=1.0
+        )
+        self.index_mapper = NS(num_free_slots=lambda: 1 << 20)
+        self.impl = NS(get_life_cycle_pool_group_indices=lambda _level: [0])
+
+    def _get_storage_statistics(self, _level):
+        return [NS(total=self._free_blocks, available=self._free_blocks)]
 
     def get_num_free_blocks(self) -> int:
         return self._free_blocks
@@ -299,7 +312,7 @@ def _make_decoder_warmup(cfg, graphs: _FakeGraphs, dummy_requests: _FakeDummyReq
     return warmup
 
 
-class _CoalescedV2Stub:
+class _CoalescedV2Stub(KVCacheManagerV2):
     """Minimal KVCacheManagerV2 surface for the storage-statistics capacity path."""
 
     def __init__(
@@ -325,16 +338,18 @@ class _CoalescedV2Stub:
         if pool_indices is None:
             pool_indices = [0] * len(layer_groups)
         self.tokens_per_block = tokens_per_block
-        self._kv_alloc_extra_tokens = 0
+        self.num_extra_kv_tokens = 0
         self.max_seq_len = 0
         self._reserves_disagg_completion = reserves_disagg
-        self.num_locality_domains = num_locality_domains
         self._layer_ids_by_group = layer_groups
         self.kv_cache_manager_py_config = NS(
             layers=layers, max_util_for_resume=max_util_for_resume
         )
         self.index_mapper = NS(num_free_slots=lambda: free_mapper_slots)
-        self.impl = NS(get_life_cycle_pool_group_indices=lambda _level: list(pool_indices))
+        self.impl = NS(
+            get_life_cycle_pool_group_indices=lambda _level: list(pool_indices),
+            num_locality_domains=num_locality_domains,
+        )
         self._stats = [NS(total=total_slots, available=available_slots)]
         self._inflated_free_blocks = inflated_free_blocks
 
