@@ -797,9 +797,9 @@ class RouteCapture:
         """Cumulative prefix hashes for rid's prompt, cached. out[p] = FNV-1a of
         tokens[:p+1] — two requests sharing a prefix get the same list over the
         shared region, so any hit length reads back exactly (no block alignment).
-        A prompt whose KV reuse key covers more than its token ids (see
-        ``_reuse_scope``) also hashes that, so it reads back only routes that KV
-        with the same key was computed with."""
+        A prompt whose KV reuse key covers more than its token ids also hashes
+        those extras (see ``_reuse_scope``). It then reads back only routes of
+        KV computed under the same key."""
         h = self._req_hashes.get(rid)
         if h is not None:
             return h
