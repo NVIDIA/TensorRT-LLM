@@ -233,6 +233,7 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
     FP8_MODEL_PATH = f"{llm_models_root()}/DeepSeek-V3-Lite/fp8"
     NVFP4_MODEL_PATH = f"{llm_models_root()}/DeepSeek-V3-Lite/nvfp4_moe_only"
     NVFP4_MTP_MODEL_PATH = f"{llm_models_root()}/DeepSeek-V3-Lite/nvfp4_moe_only_mtp"
+    _SMOKE_SAMPLES = 128
 
     @skip_pre_blackwell
     @pytest.mark.skip_less_device_memory(60000)
@@ -912,6 +913,16 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
     @pytest.mark.skip_less_device_memory(60000)
     @pytest.mark.prefetch_model_dir(FP8_MODEL_PATH)
     def test_fp8_block_scales_agg_helix_tp2cp2(self) -> None:
+        self._run_helix_tp2cp2(GSM8K.NUM_SAMPLES)
+
+    @skip_pre_blackwell
+    @pytest.mark.skip_less_device(4)
+    @pytest.mark.skip_less_device_memory(60000)
+    @pytest.mark.prefetch_model_dir(FP8_MODEL_PATH)
+    def test_fp8_block_scales_agg_helix_tp2cp2_smoke(self) -> None:
+        self._run_helix_tp2cp2(self._SMOKE_SAMPLES)
+
+    def _run_helix_tp2cp2(self, num_samples: int) -> None:
         """GSM8K on aggregated Helix (TP2 x CP2) with FP8 KV and chunked prefill.
 
         Aggregated because no cache transceiver is configured: one executor
@@ -947,7 +958,8 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
             assert llm.args.quant_config.quant_algo == QuantAlgo.FP8_BLOCK_SCALES
             assert llm.args.quant_config.kv_cache_quant_algo == QuantAlgo.FP8
             task = GSM8K(self.MODEL_NAME)
-            task.evaluate(llm)
+            task.evaluate(llm,
+                          extra_evaluator_kwargs={"num_samples": num_samples})
 
     @pytest.mark.skip_less_device(4)
     @skip_pre_hopper
@@ -1008,6 +1020,16 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
     @parametrize_with_ids("fp8kv", [True, False])
     @pytest.mark.prefetch_model_dir(NVFP4_MODEL_PATH)
     def test_nvfp4_4gpus_online_eplb(self, moe_tactic, fp8kv):
+        self._run_online_eplb(moe_tactic, fp8kv, GSM8K.NUM_SAMPLES)
+
+    @pytest.mark.skip_less_device(4)
+    @pytest.mark.skip_device_not_contain(["GB200"])
+    @pytest.mark.prefetch_model_dir(NVFP4_MODEL_PATH)
+    def test_nvfp4_4gpus_online_eplb_smoke(self) -> None:
+        self._run_online_eplb("trtllm_gen", True, self._SMOKE_SAMPLES)
+
+    def _run_online_eplb(self, moe_tactic: str, fp8kv: bool,
+                         num_samples: int) -> None:
         kv_cache_config = KvCacheConfig(free_gpu_memory_fraction=0.7)
         num_slots = 80
         eplb_config = MoeLoadBalancerConfig(num_slots=num_slots,
@@ -1027,7 +1049,8 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
                 enable_attention_dp=True,
         ) as llm:
             task = GSM8K(self.MODEL_NAME)
-            task.evaluate(llm)
+            task.evaluate(llm,
+                          extra_evaluator_kwargs={"num_samples": num_samples})
 
     @skip_pre_blackwell
     @parametrize_with_ids("torch_compile", [False, True])
@@ -1262,6 +1285,32 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
                          overlap_scheduler, low_precision_combine, tp_size,
                          pp_size, ep_size, torch_compile, mtp_nextn,
                          moe_tactic):
+        self._run_nvfp4_4gpus(fp8kv, attention_dp, cuda_graph,
+                              overlap_scheduler, low_precision_combine, tp_size,
+                              pp_size, ep_size, torch_compile, mtp_nextn,
+                              moe_tactic, GSM8K.NUM_SAMPLES)
+
+    @pytest.mark.skip_less_device(4)
+    @skip_pre_blackwell
+    @pytest.mark.prefetch_model_dir(NVFP4_MTP_MODEL_PATH)
+    def test_nvfp4_4gpus_cutedsl_tp2pp2_smoke(self) -> None:
+        self._run_nvfp4_4gpus(fp8kv=True,
+                              attention_dp=True,
+                              cuda_graph=True,
+                              overlap_scheduler=True,
+                              low_precision_combine=False,
+                              tp_size=2,
+                              pp_size=2,
+                              ep_size=1,
+                              torch_compile=False,
+                              mtp_nextn=0,
+                              moe_tactic="cutedsl.grouped_gemm",
+                              num_samples=self._SMOKE_SAMPLES)
+
+    def _run_nvfp4_4gpus(self, fp8kv, attention_dp, cuda_graph,
+                         overlap_scheduler, low_precision_combine, tp_size,
+                         pp_size, ep_size, torch_compile, mtp_nextn, moe_tactic,
+                         num_samples: int) -> None:
         # create_strategy passes use_low_precision_moe_combine to
         # NVLinkOneSided, NVLinkTwoSided, NcclEP, and DeepEPLowLatency. It
         # returns None or AllGatherReduceScatter, without the flag, when
@@ -1317,7 +1366,8 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
             assert llm.args.quant_config.quant_algo == QuantAlgo.NVFP4
 
             task = GSM8K(self.MODEL_NAME)
-            task.evaluate(llm)
+            task.evaluate(llm,
+                          extra_evaluator_kwargs={"num_samples": num_samples})
 
     @pytest.mark.skipif(get_sm_version() != 107,
                         reason="fine-grained sync requires SM107")
