@@ -1777,7 +1777,8 @@ class ModelingV2Core(DecoderModel):
         """At load, before any capture: an SM103 generation server whose decode graphs run six rows takes the six-row
         MoE-finalize (rsar) and deferred O-B (obar) boundary kernels on the fabric workspace of its TP8 group; in TP16,
         the low-latency decode takes them on the 16 ranks of the experts and the 8 of each attention replica. The
-        low-latency decode's MoE boundary also loads its residual and routes before its wait behind a CuTe FC2."""
+        low-latency decode's MoE boundary also loads its residual and routes before its wait behind a CuTe FC2; in
+        TP16 each replica's O-B boundary also reads its peers before it clears the retired slot."""
         if not (self.sm103 and self.generation_role and self.six_rows):
             return
         if lamport is attn_lamport:
@@ -1791,7 +1792,7 @@ class ModelingV2Core(DecoderModel):
             and attn_lamport.mnnvl
         ):
             lamport.enable_sm103_six_rows(early_routes=True)
-            attn_lamport.enable_sm103_six_rows()
+            attn_lamport.enable_sm103_six_rows(ob_early_reads=True)
 
     def serve_images(self) -> None:
         """Called by the image model (`DeepseekV41ImageModel`) before the weights load: allocate `gate_bias_vl`."""

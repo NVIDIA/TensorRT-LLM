@@ -483,12 +483,14 @@ class MnnvlLamportAllReduce:
     """
 
     mnnvl = True
-    # Whether the SM103 six-row boundary kernels (rsar, and obar on eight ranks) serve this group, and whether its rsar
+    # Whether the SM103 six-row boundary kernels (rsar, and obar on eight ranks) serve this group, whether its rsar
     # behind a captured CuTe FC2 loads the residual and routes before its wait (on 16 ranks also polling the peers
-    # before its clear): set once at load by `enable_sm103_six_rows`
+    # before its clear), and whether its obar reads the peers before its clear: set once at load by
+    # `enable_sm103_six_rows`
     sm103_six_rows = False
     sm103_early_routes = False
     sm103_early_poll = False
+    sm103_ob_early_reads = False
 
     def __init__(self, mapping):
         self.mapping = mapping
@@ -501,32 +503,41 @@ class MnnvlLamportAllReduce:
         # The SM107 fused O-B boundary's own ring (``_obar_ring``), made now: collectively, before any capture.
         self.obar_ring = _obar_ring(mapping) if _obar_capable(self.nranks) else None
 
-    def enable_sm103_six_rows(self, early_routes: bool = False) -> None:
+    def enable_sm103_six_rows(
+        self, early_routes: bool = False, ob_early_reads: bool = False
+    ) -> None:
         """Let this SM103 group of 8 or 16 ranks take the six-row MoE-finalize boundary (rsar), and a group of 8 also
-        the deferred-O-B one (obar): compiled now on every rank, collectively, before any capture. `early_routes` (with
-        PDL): also the rsar form behind a captured CuTe FC2 (`_rsar_boundary`), on 16 ranks its early-poll schedule."""
+        the deferred-O-B one (obar): compiled now on every rank, collectively, before any capture. With PDL,
+        `early_routes`: also the rsar form behind a captured CuTe FC2 (`_rsar_boundary`), on 16 ranks its early-poll
+        schedule; `ob_early_reads` (8 ranks): obar's form that reads the peers before it clears the retired slot."""
         from ...distributed.ops import _mnnvl_workspace_all_succeeded
-        from ...kernels.blackwell.mhc import rsar
+        from ...kernels.blackwell.mhc import obar_sm107, rsar
 
         if self.nranks not in (8, 16) or get_sm_version() != 103:
             raise ValueError("the six-row boundaries need SM103 and 8 or 16 ranks")
+        if ob_early_reads and self.nranks != 8:
+            raise ValueError("the early O-B reads need the eight-rank O-B boundary")
         ring = _obar_ring(self.mapping) if self.nranks == 8 else None
         comm = ring["comm"] if ring is not None else self._workspace["comm"]
         early_routes = early_routes and _ENABLE_PDL
         early_poll = early_routes and self.nranks == 16
+        ob_early_reads = ob_early_reads and _ENABLE_PDL
         error = None
         try:
             for bf16 in (True, False):
                 rsar.prime(self.nranks, 6, bf16, _ENABLE_PDL)
             if early_routes:
                 rsar.prime(self.nranks, 6, True, True, early_routes=True, early_poll=early_poll)
+            if ob_early_reads:
+                obar_sm107.prime(self.nranks, early_reads=True)
         except RuntimeError as exc:
             error = exc
         if not _mnnvl_workspace_all_succeeded(comm, error is None):
-            raise RuntimeError("a rank failed to compile the six-row MoE boundary") from error
+            raise RuntimeError("a rank failed to compile the six-row boundaries") from error
         self.obar_ring = ring
         self.sm103_early_routes = early_routes
         self.sm103_early_poll = early_poll
+        self.sm103_ob_early_reads = ob_early_reads
         self.sm103_six_rows = True
 
     def prepare(self, nbytes: int) -> torch.Tensor:
@@ -1392,18 +1403,24 @@ def _obar_boundary(
         res_flat.device.index if res_flat.device.index is not None else torch.cuda.current_device()
     )
     q_mode = 2 if quant == "nvfp4" else 0
-    if not obar.is_compiled(dev, allreduce.nranks, q_mode):
+    early_reads = allreduce.sm103_six_rows and allreduce.sm103_ob_early_reads
+    if not obar.is_compiled(dev, allreduce.nranks, q_mode, early_reads):
         return False
     obar.obar_forward(
         x_partial.o_lat, x_partial.weight.view(torch.uint8), x_partial.scale_lin, res_flat, post, comb, pre,
         weight, res_out, out, quantized[0].data_ptr() if q_mode else 0, quantized[1].data_ptr() if q_mode else 0,
         int(scale_addr), q_mode, ring["uc"].data_ptr(), ring["mc"].data_ptr(), ring["slot_bytes"], ring["state"],
-        float(norm_eps), int(allreduce.rank), int(allreduce.nranks), _ENABLE_PDL,
+        float(norm_eps), int(allreduce.rank), int(allreduce.nranks), _ENABLE_PDL, early_reads,
     )  # fmt: skip
     if allreduce.sm103_six_rows and torch.cuda.is_current_stream_capturing():
         from tensorrt_llm.logger import logger
 
         logger.info_once("SM103 mHC captured the six-row TP8 O-B boundary", key="sm103_tp8_obar")
+        if early_reads:
+            logger.info_once(
+                "SM103 mHC captured the six-row TP8 O-B boundary's peer reads before its clear",
+                key="sm103_tp8_obar_early_reads",
+            )
     key = (m, allreduce.nranks, quant)
     if key not in _OBAR_LOGGED:
         _OBAR_LOGGED.add(key)

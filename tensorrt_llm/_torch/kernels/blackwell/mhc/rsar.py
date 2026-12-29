@@ -5,8 +5,9 @@
 reads earlier grids' outputs before its PDL wait, so its primary must release dependents only after its own wait.
 SM103 runs it on the six-row workspaces (``MnnvlLamportAllReduce.enable_sm103_six_rows``) and waits before it reads
 any input, except in its `early_routes` form behind a captured CuTe FC2, which releases it after its own wait. The
-16-rank form of that schedule (`early_poll`) also issues its first peer reads before it clears the previous epoch,
-re-reads each incomplete vector within the scan, and keeps at most 176 registers per thread."""
+16-rank form of that schedule (`early_poll`) also reads the ring flags before its wait, issues its first peer reads
+before it clears the previous epoch, re-reads each incomplete vector within the scan, and keeps at most 176 registers
+per thread."""
 
 from __future__ import annotations
 
@@ -511,6 +512,11 @@ void rsar_sm107_kernel(
     const uint64_t own = (uint64_t)gTable[0];
     const uint64_t mcast = (uint64_t)gTable[1];
     const uint64_t flags = (uint64_t)gTable[2];
+#if EARLY_FLAGS
+    // The previous boundary completed before the FC2 released this grid, and only this boundary updates the flags.
+    const uint4 f0 = ld_rel_gpu_v4_u32(flags);
+    const uint4 f1 = ld_rel_gpu_v4_u32(flags + 16ULL);
+#endif
     const int64_t tot16 = (int64_t)M * K_VECS;
     const int64_t idx16 = (int64_t)tok * K_VECS + vi;
 
@@ -650,7 +656,9 @@ void rsar_sm107_kernel(
     const uint4 shv = ldg_v4_ca_post(Shared + tok_hb + col_b);
 #endif
 //@sm103
+#if !EARLY_FLAGS
     const uint4 f0 = ld_rel_gpu_v4_u32(flags);
+#endif
 //@end
 
 #if USE_PDL
@@ -695,7 +703,9 @@ void rsar_sm107_kernel(
 //@sm103
 
     // NVSwitch5 2-tray flight shadow: flags[4..7], lock-free warp-0 handover, coefs, 256-bit v8 clear.
+#if !EARLY_FLAGS
     const uint4 f1 = ld_rel_gpu_v4_u32(flags + 16ULL);
+#endif
     if (tid >= 32) bar_arrive_1(K_BLK);
     if (tid < 32) {
         bar_sync_1(K_BLK);
@@ -1039,6 +1049,7 @@ def _compile(
         if sm == 103:  # the SM103 lines' forms; SM107 compiles its options unchanged
             opts.append(f"-DEARLY_ROUTES={int(early_routes)}".encode())
             opts.append(f"-DEARLY_POLL={int(early_poll)}".encode())
+            opts.append(f"-DEARLY_FLAGS={int(early_poll)}".encode())
         if int(nranks) == 16:  # the batched pending-only poll of the 16 slices
             opts += [b"-DR16_PEND=1"]
         if early_poll:

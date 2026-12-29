@@ -4,7 +4,8 @@
 """Fused O-B + MNNVL one-shot all-reduce + mHC boundary (obar) of the tep8 decode (1..6 rows, 2, 4 or 8 ranks) on SM107,
 and on SM103 on the six-row workspaces (``MnnvlLamportAllReduce.enable_sm103_six_rows``); the O-B sums K over 4 warps
 on SM107 and 2 on SM103 and reads only weights before its PDL wait (the SM103 eight-rank NVFP4 build also converts them
-to BF16 there, the same bits)."""
+to BF16 there, the same bits); its `early_reads` form issues the first reads of the peers' current slot before it
+clears the retired one."""
 
 from __future__ import annotations
 
@@ -370,8 +371,33 @@ __device__ __forceinline__ uint32_t load_ue8m0_s2(const uint8_t* S, int b_row, i
 
 template <int NRANKS>
 __device__ __forceinline__ void lamport_poll_v4(
+//@sm103
+    uint64_t base_addr, int64_t rank_stride, uint32_t xw[4]
+#ifdef OBAR_EARLY_READS
+    , uint32_t (&g0)[NRANKS], uint32_t (&g1)[NRANKS], uint32_t (&g2)[NRANKS], uint32_t (&g3)[NRANKS]
+#endif
+    )
+{
+#ifdef OBAR_EARLY_READS
+    // The token CTA has issued one complete set of reads. Retry all ranks until every word arrives.
+    while (true) {
+        uint32_t pending = 0u;
+        #pragma unroll
+        for (int p = 0; p < NRANKS; ++p) {
+            if ((g0[p] == kNegZero) | (g1[p] == kNegZero) | (g2[p] == kNegZero) | (g3[p] == kNegZero))
+                pending |= 1u << p;
+        }
+        if (!pending) break;
+        #pragma unroll
+        for (int p = 0; p < NRANKS; ++p) {
+            ld_vol_v4(base_addr + static_cast<int64_t>(p) * rank_stride, g0[p], g1[p], g2[p], g3[p]);
+        }
+    }
+#else
+//@else
     uint64_t base_addr, int64_t rank_stride, uint32_t xw[4])
 {
+//@end
     uint32_t g0[NRANKS], g1[NRANKS], g2[NRANKS], g3[NRANKS];
     while (true) {
         uint32_t pending = 0u;
@@ -382,6 +408,9 @@ __device__ __forceinline__ void lamport_poll_v4(
         }
         if (!pending) break;
     }
+//@sm103
+#endif
+//@end
     float l0 = bf16x2_lo(g0[0]), h0 = bf16x2_hi(g0[0]);
     float l1 = bf16x2_lo(g1[0]), h1 = bf16x2_hi(g1[0]);
     float l2 = bf16x2_lo(g2[0]), h2 = bf16x2_hi(g2[0]);
@@ -742,12 +771,27 @@ __global__ void obar_ll_sm107_kernel(const __grid_constant__ ObArSm107Args a) {
     const uint4 r1 = ldg_v4_coherent(res_tok + 1LL * (kHidden * 2LL) + col_bytes);
     const uint4 r2 = ldg_v4_coherent(res_tok + 2LL * (kHidden * 2LL) + col_bytes);
     const uint4 r3 = ldg_v4_coherent(res_tok + 3LL * (kHidden * 2LL) + col_bytes);
+//@sm103
+#ifdef OBAR_EARLY_READS
+    const int64_t rank_stride = static_cast<int64_t>(M) * (kHidden * 2LL);
+    const uint64_t cur_base = a.uc_buf + static_cast<uint64_t>(cur) * a.slot_bytes + tok_h_bytes + col_bytes;
+    // The four-slot ring clears the slot two steps behind the current reads.
+    uint32_t g0[NRANKS], g1[NRANKS], g2[NRANKS], g3[NRANKS];
+    #pragma unroll
+    for (int p = 0; p < NRANKS; ++p) {
+        ld_vol_v4(cur_base + static_cast<int64_t>(p) * rank_stride, g0[p], g1[p], g2[p], g3[p]);
+    }
+#else
+//@end
     const float4 pre4  = ldg_f4(a.Pre + static_cast<int64_t>(tok) * 4LL);
     const float4 post4 = ldg_f4(a.Post + static_cast<int64_t>(tok) * 4LL);
     const float4 c0    = ldg_f4(a.Comb + static_cast<int64_t>(tok) * 16LL + 0);
     const float4 c1    = ldg_f4(a.Comb + static_cast<int64_t>(tok) * 16LL + 4);
     const float4 c2    = ldg_f4(a.Comb + static_cast<int64_t>(tok) * 16LL + 8);
     const float4 c3    = ldg_f4(a.Comb + static_cast<int64_t>(tok) * 16LL + 12);
+//@sm103
+#endif
+//@end
 
     const uint64_t dirty_slot = a.uc_buf + static_cast<uint64_t>(dirty) * a.slot_bytes;
     if (dirty_val > 0u) {
@@ -766,10 +810,28 @@ __global__ void obar_ll_sm107_kernel(const __grid_constant__ ObArSm107Args a) {
         }
     }
 
+//@sm103
+#ifdef OBAR_EARLY_READS
+    const float4 pre4  = ldg_f4(a.Pre + static_cast<int64_t>(tok) * 4LL);
+    const float4 post4 = ldg_f4(a.Post + static_cast<int64_t>(tok) * 4LL);
+    const float4 c0    = ldg_f4(a.Comb + static_cast<int64_t>(tok) * 16LL + 0);
+    const float4 c1    = ldg_f4(a.Comb + static_cast<int64_t>(tok) * 16LL + 4);
+    const float4 c2    = ldg_f4(a.Comb + static_cast<int64_t>(tok) * 16LL + 8);
+    const float4 c3    = ldg_f4(a.Comb + static_cast<int64_t>(tok) * 16LL + 12);
+    uint32_t xw[4];
+    lamport_poll_v4<NRANKS>(cur_base, rank_stride, xw, g0, g1, g2, g3);
+#else
     const int64_t rank_stride = static_cast<int64_t>(M) * (kHidden * 2LL);
     const uint64_t cur_base = a.uc_buf + static_cast<uint64_t>(cur) * a.slot_bytes + tok_h_bytes + col_bytes;
     uint32_t xw[4];
     lamport_poll_v4<NRANKS>(cur_base, rank_stride, xw);
+#endif
+//@else
+    const int64_t rank_stride = static_cast<int64_t>(M) * (kHidden * 2LL);
+    const uint64_t cur_base = a.uc_buf + static_cast<uint64_t>(cur) * a.slot_bytes + tok_h_bytes + col_bytes;
+    uint32_t xw[4];
+    lamport_poll_v4<NRANKS>(cur_base, rank_stride, xw);
+//@end
 
     const uint32_t rw0[4] = {r0.x, r0.y, r0.z, r0.w};
     const uint32_t rw1[4] = {r1.x, r1.y, r1.z, r1.w};
@@ -864,10 +926,12 @@ def _name(nranks: int, quant_mode: int) -> str:
     return f"obar_ll_sm107_kernel<{nranks}, {quant_mode}, false, {_OB_CTAS}, {_TOK_CTAS}, {_block()}, {_ROW_MODE}>"
 
 
-def _compile(dev_idx: int, nranks: int, quant_mode: int):
-    """The kernel instance for (device, ranks, quantized copy) compiled for this GPU's architecture and loaded:
-    (module, function)."""
-    key = (dev_idx, nranks, quant_mode)
+def _compile(dev_idx: int, nranks: int, quant_mode: int, early_reads: bool = False):
+    """The kernel instance for (device, ranks, quantized copy, early peer reads) compiled for this GPU's architecture
+    and loaded: (module, function)."""
+    if early_reads and not (get_sm_version() == 103 and nranks == 8 and quant_mode == 2):
+        raise ValueError("obar_sm107: the early peer reads are the SM103 eight-rank NVFP4 form")
+    key = (dev_idx, nranks, quant_mode, bool(early_reads))
     hit = _CACHE.get(key)
     if hit is not None:
         return hit
@@ -894,6 +958,8 @@ def _compile(dev_idx: int, nranks: int, quant_mode: int):
                 if nranks == 8 and quant_mode == 2:
                     # the six-row TP8 boundary: convert the O-B weights while the O-A projection produces the input
                     opts.append(b"-DOBAR_PRE_DQ=1")
+                if early_reads:
+                    opts.append(b"-DOBAR_EARLY_READS=1")
             (err,) = nvrtc.nvrtcCompileProgram(prog, len(opts), opts)
             if err != nvrtc.nvrtcResult.NVRTC_SUCCESS:
                 _, size = nvrtc.nvrtcGetProgramLogSize(prog)
@@ -945,16 +1011,19 @@ def slot_bytes(nranks: int) -> int:
     return (nranks * SLOT_ROWS * HIDDEN * 2 + 4095) // 4096 * 4096
 
 
-def is_compiled(dev_idx: int, nranks: int, quant_mode: int) -> bool:
-    return (dev_idx, nranks, quant_mode) in _CACHE
+def is_compiled(dev_idx: int, nranks: int, quant_mode: int, early_reads: bool = False) -> bool:
+    return (dev_idx, nranks, quant_mode, bool(early_reads)) in _CACHE
 
 
-def prime(nranks: int) -> None:
-    """Compile the plain and the NVFP4-copy instances now (load time: a CUDA-graph capture cannot)."""
+def prime(nranks: int, early_reads: bool = False) -> None:
+    """Compile the plain and the NVFP4-copy instances now (load time: a CUDA-graph capture cannot); `early_reads`:
+    also the NVFP4 copy's early-read form."""
     if torch.cuda.is_current_stream_capturing():
         return
     for quant_mode in (0, 2):
         _compile(torch.cuda.current_device(), nranks, quant_mode)
+    if early_reads:
+        _compile(torch.cuda.current_device(), nranks, 2, early_reads=True)
 
 
 def obar_forward(
@@ -980,14 +1049,18 @@ def obar_forward(
     rank: int,
     nranks: int,
     use_pdl: bool,
+    early_reads: bool = False,
 ) -> None:
     """One launch over the `a_lat` token rows (1..`MAX_ROWS`): the O-B shard, the split boundary's operands, the
-    optional NVFP4 copy (`quant_mode` 2) and the ring (`MnnvlLamportAllReduce.obar_ring`)."""
+    optional NVFP4 copy (`quant_mode` 2) and the ring (`MnnvlLamportAllReduce.obar_ring`); `early_reads`: the six-row
+    form that reads the peers before it clears the retired slot."""
     from cuda.bindings import driver as cu
 
     m = int(a_lat.shape[0])
+    if early_reads and m != 6:
+        raise ValueError("obar_sm107: the early peer reads take six rows")
     dev_idx = a_lat.device.index if a_lat.device.index is not None else torch.cuda.current_device()
-    _, fn = _compile(dev_idx, nranks, quant_mode)
+    _, fn = _compile(dev_idx, nranks, quant_mode, early_reads)
     args = _ObArArgs(
         a_lat.data_ptr(), b_w.data_ptr(), s_lin.data_ptr(), res.data_ptr(), post.data_ptr(), comb.data_ptr(),
         pre.data_ptr(), w.data_ptr(), res_out.data_ptr(), out.data_ptr(), int(q_ptr), int(sf_ptr), int(scale_ptr),

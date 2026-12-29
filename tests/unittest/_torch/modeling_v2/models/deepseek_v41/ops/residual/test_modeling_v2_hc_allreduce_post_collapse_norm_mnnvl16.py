@@ -188,6 +188,15 @@ def _mnnvl16_rank_body(world, n, moe, tp=None, ob_k=0, six_rows=False):
                 lib_bitwise = replays(x, 8) and lib_bitwise
         assert launches and all(a["early_routes"] for a in launches)
         assert all(a["early_poll"] == (tp == 16) for a in launches)
+    if six_rows and ob_k and mhc_lowm._ENABLE_PDL:
+        # A TP16 attention replica's O-B boundary reads its peers before it clears the retired slot: the same bits
+        from tensorrt_llm._torch.kernels.blackwell.mhc import obar_sm107
+
+        lamport.enable_sm103_six_rows(ob_early_reads=True)
+        launches = []
+        with _recorded(obar_sm107, "obar_forward", launches):
+            lib_bitwise = replays(args[0], 8) and lib_bitwise
+        assert launches and all(a["early_reads"] for a in launches)
     if rank == 0:
         print(
             f"mnnvl16 n {n} moe {moe} ob_k {ob_k}: library MNNVL sum == rank-order sum bit for bit: "
