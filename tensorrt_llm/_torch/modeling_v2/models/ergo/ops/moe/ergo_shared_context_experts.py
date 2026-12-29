@@ -62,10 +62,10 @@ class ErgoSharedContextExperts(OpWrapper):
     this rank's routed work is light or one wave holds it. Both round to BF16 as the BF16 GEMMs
     do, and the up projection takes `relu(x)^2` in fp32 as `ergo_relu2` does.
 
-    The cells run on eight ranks over two GB300 trays. No CI stage launches one process per rank
-    across trays, so `ops/moe/_ergo_shared_context_experts_rank_job.py` runs them by hand under
-    srun. It also checks both outputs bit for bit against `ergo_mxfp4_experts` on the same
-    exchange and the shared expert through `ergo_mm`, `ergo_relu2` and `ergo_mm`.
+    The cells run on eight ranks over two GB300 trays. No CI test launches these cells yet, so
+    `ops/moe/_ergo_shared_context_experts_rank_job.py` runs them by hand under srun. It also
+    checks both outputs bit for bit against `ergo_mxfp4_experts` on the same exchange and the
+    shared expert through `ergo_mm`, `ergo_relu2` and `ergo_mm`.
     """
 
     def __call__(

@@ -99,11 +99,10 @@ class ErgoPairedDecodeExperts(OpWrapper):
     partner's readiness signal, so the next kernel reads both blocks complete. The second output
     depends on the call of the partner in the same step.
 
-    No CI stage launches one process per rank across trays, so
-    `ops/moe/_ergo_paired_decode_experts_rank_job.py` runs the 16-rank cells by hand under srun.
-    It compares the op with its reference. It also compares the op bit for bit with
-    `ergo_shared_decode_experts` and `ergo_pair_exchange` on the same inputs, eagerly and in CUDA
-    graph replays.
+    No CI test launches the 16-rank cells yet, so `ops/moe/_ergo_paired_decode_experts_rank_job.py`
+    runs them by hand under srun. It compares the op with its reference. It also compares the op
+    bit for bit with `ergo_shared_decode_experts` and `ergo_pair_exchange` on the same inputs,
+    eagerly and in CUDA graph replays.
 
     The DEP32 worker runs the op on a 32-rank exchange, with or without one replica slot per rank.
     With replica slots the routes name slots and the expert weights hold every slot of this rank.

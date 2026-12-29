@@ -783,9 +783,9 @@ class ErgoMxfp4Experts(OpWrapper):
     `enable_pdl` is whether the quantize and the MoE kernel launch with programmatic dependent
     launch: the `TRTLLM_ENABLE_PDL` switch, which a ModelCore reads once at load.
 
-    The cells with `exchange_rows` run on eight ranks over two GB300 trays. No CI stage launches
-    one process per rank across trays, so `ops/moe/_ergo_packed_norm_context_experts_rank_job.py`
-    runs them by hand under srun. The single-GPU test runs the other cells.
+    The cells with `exchange_rows` run on eight ranks over two GB300 trays. No CI test launches
+    these cells yet, so `ops/moe/_ergo_packed_norm_context_experts_rank_job.py` runs them by hand
+    under srun. The single-GPU test runs the other cells.
     """
 
     def __call__(
