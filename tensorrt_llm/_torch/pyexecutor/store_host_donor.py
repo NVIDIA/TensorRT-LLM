@@ -30,8 +30,8 @@ One of its ranks per socket owns that socket's share: it opens a Mooncake
 client whose segment memory is bound to the socket (``MPOL_BIND`` on the
 registering thread, which Mooncake honours when it places the segment; in a
 container this needs ``--cap-add SYS_NICE``) and keeps it until the executor
-shuts down. Only rdma pools are joined: a tcp segment is committed only when
-the pool writes it, so no room check before registration could hold. No KV
+shuts down. Only rdma and nvlink pools are joined: a tcp segment is committed
+only when the pool writes it, so no room check before registration could hold. No KV
 cache is registered, so a connector-free server stays connector-free, and a
 server that also runs the ``mooncake-store`` connector keeps its connector
 client separate.
@@ -91,7 +91,7 @@ which a ``late_auto.job_memory_limit`` (a host-wide bound) and
 the GPUs reach through NVLink-C2C and the NVLink fabric) instead of RDMA.
 Every share, every late lend and the KV connector's own segment then
 becomes a separate Mooncake client that allocates its segment as EGM on one
-NUMA node (``enable_egm_store_pool``); the sizing above is unchanged. A
+NUMA node (``enable_egm_store_pool``), its size rounded down to whole GiB. A
 segment set up without being charged to the job cgroup
 (``STORE_EGM_UNCHARGED``) stops further lending only under
 ``late_size_per_node: auto``, whose size comes from that cgroup; a fixed late
@@ -145,6 +145,7 @@ __all__ = [
     "EGM_TAG",
     "MASTER_ENV",
     "DonorShare",
+    "EgmSetupError",
     "LateAuto",
     "MeasuredAuto",
     "StoreHostDonor",
@@ -152,6 +153,7 @@ __all__ = [
     "adopt_store_segment",
     "cgroup_memory",
     "egm_lending_stopped",
+    "egm_setup_config",
     "egm_wheel_check",
     "close_active_donor",
     "cpu_numa_nodes",
@@ -161,7 +163,9 @@ __all__ = [
     "measured_lend",
     "node_numa_disagreement",
     "plan_shares",
+    "pool_declarations",
     "PoolSettings",
+    "ProtocolDeclarationError",
     "host_used_bytes",
     "resolve_master",
     "resolve_pool_settings",
@@ -895,8 +899,9 @@ EGM_MAX_CLIENTS = 16
 #: Every EGM segment is a whole number of these, so the size asked for is the
 #: size mounted under any HOST_NUMA allocation granularity up to it.
 EGM_ALIGN = _GIB
-#: A segment whose job-cgroup growth stays below this share of its size is
-#: treated as not charged to the job (other ranks' usage can fall meanwhile).
+#: A segment counts as not charged to the job when the node lost at least this
+#: share of its size more than the job cgroup grew (other ranks' usage can fall
+#: meanwhile).
 EGM_CHARGED_FRACTION = 0.5
 #: Process environment the NVLink transport needs; Mooncake reads it when a
 #: client is set up, so it is fixed before the first one.
@@ -945,6 +950,15 @@ def latch_egm_environment(environ: Optional[Dict[str, str]] = None) -> Dict[str,
         environ.update(_EGM_ENV_SET)
         for name in popped:
             environ.pop(name, None)
+    # A value the deployment set, as opposed to one it left unset, is warned
+    # about: it applies to every Mooncake user in the process, such as a
+    # cache transceiver on the MOONCAKE backend.
+    overridden = sorted(name for name, (was, _) in changed.items() if was is not None) + popped
+    if overridden:
+        logger.warning(
+            f"{EGM_TAG}: protocol {EGM_PROTOCOL!r} overrides {overridden} for every Mooncake "
+            f"client in this process: {json.dumps({'set': changed, 'popped': popped})}"
+        )
     return {"set": changed, "popped": popped}
 
 
@@ -2426,7 +2440,8 @@ class StoreHostDonor:
         """
         if not self.egm:
             raise RuntimeError(f"{EGM_TAG}: segment adoption needs protocol {EGM_PROTOCOL!r}")
-        if (master, metadata_server) != (self.master, self.metadata_server):
+        # The same master however its host is spelled, as the pool checks compare it.
+        if not _same_master(master, self.master) or metadata_server != self.metadata_server:
             raise RuntimeError(
                 f"{EGM_TAG}: the KV connector uses pool (master={master!r}, "
                 f"metadata={metadata_server!r}) but the store host donor serves "
@@ -2440,7 +2455,10 @@ class StoreHostDonor:
         node = self.numa_nodes[self.local_rank * len(self.numa_nodes) // self.local_size]
         # Under the connector's address when it sets one, as its own mount would.
         reg = _Registration("startup_adopted", DonorShare(node, size, 0), size, hostname=hostname)
-        self._open_client(reg)
+        with self._node_serialized():
+            # The late shares' check: a peer's stop can come after startup.
+            if not self._stop_if_marked_locked(reg):
+                self._open_client_locked(reg)
         if reg not in self._registrations:
             if self._egm_stop is not None:
                 # Lending stopped: this rank's connector provides no segment.
@@ -2873,14 +2891,7 @@ class StoreHostDonor:
             )
             return False
         with self._node_serialized():
-            if self._uncharged_marked():
-                # Another rank of this job found a segment its cgroup missed,
-                # so the cgroup room this pass would read is too high.
-                self.stop_lending("egm_uncharged")
-                logger.warning(
-                    f"{EGM_TAG}: a segment on this node left the job cgroup uncharged; the "
-                    f"{reg.phase} share on NUMA node {reg.share.numa_node} is not lent"
-                )
+            if self._stop_if_marked_locked(reg):
                 return False
             # An AUTO share is clamped per node in the lend (`_egm_room`), so a
             # socket without room passes the rest to the others.
@@ -2921,6 +2932,22 @@ class StoreHostDonor:
             pass
         except OSError as error:
             logger.error(f"{EGM_TAG}: cannot write {marker}, so peers keep lending: {error}")
+
+    def _stop_if_marked_locked(self, reg: _Registration) -> bool:
+        """Stop lending if a rank of this server marked an uncharged segment on
+        the node, and say so for ``reg``. Call with the node lock held.
+
+        Another rank's uncharged segment makes the cgroup room this rank would
+        read too high, so its next setup, late or adopted, lends nothing.
+        """
+        if not self._uncharged_marked():
+            return False
+        self.stop_lending("egm_uncharged")
+        logger.warning(
+            f"{EGM_TAG}: a segment on this node left the job cgroup uncharged; the "
+            f"{reg.phase} share on NUMA node {reg.share.numa_node} is not lent"
+        )
+        return True
 
     def _uncharged_marked(self) -> bool:
         """Whether a rank of this server on the node left the marker. Call with

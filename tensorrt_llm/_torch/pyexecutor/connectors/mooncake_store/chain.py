@@ -32,7 +32,9 @@ Only prompt blocks are mapped, since the manager commits no decode page to the
 host tier, and multimodal requests are not mapped.
 
 Exclusive pool (`mooncake_store.exclusive_pool`): a block lives in one tier. A pool
-hit that landed in GPU pages has its pool copy removed after a delay, every
+hit that a synchronous load landed in GPU pages has its pool copy removed after a
+delay (an asynchronous load keeps it, since its request commits only after its
+forward pass), every
 host-tier eviction is put without an existence check, and queueing a put
 cancels the key's pending removal. A removal is also skipped once the manager
 has counted, since the load, a host-tier drop that left no record (a full ring
@@ -216,6 +218,9 @@ class HostChain:
         self._threads: List[threading.Thread] = []
         self._poller: Optional[threading.Thread] = None
         self._exclusive = exclusive
+        #: The rank's CUDA device, which the put threads select: a new thread
+        #: starts on device 0, where an NVLink copy would otherwise run.
+        self._device_index = getattr(worker, "_device_index", None)
         self._delete_delay_s = delete_delay_s
         self._delete_retry_s = self._DELETE_RETRY_S
         self._delete_max_tries = self._DELETE_TRIES
@@ -500,6 +505,10 @@ class HostChain:
                 items.append(item)
             deferred: List[tuple] = []
             try:
+                if self._device_index is not None:
+                    import torch
+
+                    torch.cuda.set_device(self._device_index)
                 if self._exclusive:
                     # Every eviction is put; a key still present comes back as an error code and costs no space.
                     present = [0] * len(items)

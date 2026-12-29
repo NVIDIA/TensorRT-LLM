@@ -34,11 +34,12 @@ import socket
 import subprocess
 import sys
 import time
+from typing import Optional
 
 ENTRY_POINTS = ("gpu_lend_mount", "gpu_lend_retire", "gpu_lend_released", "gpu_lend_endpoint")
 
 
-def store_library():
+def store_library() -> Optional[str]:
     """Path of the extension that defines MooncakeDistributedStore, found without importing it."""
     spec = importlib.util.find_spec("mooncake")
     for directory in (spec.submodule_search_locations or []) if spec else []:
@@ -50,13 +51,13 @@ def store_library():
     return None
 
 
-def free_port():
+def free_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
 
 
-def check(library):
+def check(library: str) -> None:
     from mooncake.store import MooncakeDistributedStore
 
     from tensorrt_llm._torch.pyexecutor.store_hbm_lend import load_bridge
@@ -144,7 +145,7 @@ def check(library):
             master.wait(timeout=10)
 
 
-def main():
+def main() -> None:
     args = sys.argv[1:]
     if args == ["--store-path"]:
         path = store_library()
