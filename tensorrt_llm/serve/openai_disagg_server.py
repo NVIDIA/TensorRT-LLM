@@ -983,7 +983,10 @@ class OpenAIDisaggServer:
             # coordinator port.
             return JSONResponse(
                 content={"is_ready": await self._coordinator.is_ready()})
-        return JSONResponse(content=await self._coordinator.cluster_info())
+        # Fleet negotiation is internal to the coordinator and its workers.
+        info = await self._coordinator.cluster_info()
+        info.pop("local_generation_owner_pid", None)
+        return JSONResponse(content=info)
 
     async def version(self) -> JSONResponse:
         return JSONResponse(content={"version": VERSION})

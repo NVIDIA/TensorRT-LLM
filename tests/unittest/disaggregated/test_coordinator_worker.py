@@ -34,13 +34,18 @@ conversation, kv_cache_aware) delegate to the coordinator via ``routing_key`` +
 import asyncio
 import dataclasses
 import json
+import os
 import socket
+import tempfile
 import threading
 import time
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import asynccontextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+import msgpack
 import pytest
 import uvicorn
 
@@ -48,6 +53,8 @@ from tensorrt_llm.llmapi.disagg_utils import (
     CtxGenServerConfig,
     DisaggClusterConfig,
     DisaggServerConfig,
+    MetadataServerConfig,
+    OutputLengthPredictionConfig,
     RouterConfig,
     ServerRole,
 )
@@ -63,6 +70,7 @@ from tensorrt_llm.serve.disagg_coordinator import (
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionRequest,
     CompletionRequest,
+    CompletionResponse,
     ConversationParams,
     DisaggregatedParams,
 )
@@ -180,18 +188,21 @@ def _client_factory(router, role, max_retries=1):
 class _CoordinatorThread:
     """Run a CoordinatorServer (DisaggCoordinatorService) in a background thread."""
 
-    def __init__(self, config):
+    def __init__(self, config, *, uds=None):
         self.port = _free_port()
-        self.url = f"http://127.0.0.1:{self.port}"
+        self.url = f"unix:{uds}" if uds else f"http://127.0.0.1:{self.port}"
         # The coordinator builds its own owner routers from config.
-        self._cluster = DisaggCoordinatorService(config, _client_factory)
+        self._cluster = DisaggCoordinatorService(
+            config, _client_factory, allow_local_generation=bool(uds)
+        )
+        server = CoordinatorServer(self._cluster, request_auth_key=config.internal_request_auth_key)
         self._server = uvicorn.Server(
             uvicorn.Config(
-                CoordinatorServer(
-                    self._cluster, request_auth_key=config.internal_request_auth_key
-                ).app,
+                server._uds_app if uds else server.app,
+                interface="asgi3",
                 host="127.0.0.1",
                 port=self.port,
+                uds=uds,
                 log_level="warning",
             )
         )
@@ -819,6 +830,343 @@ def test_token_weighted_router_releases_global_load(request_auth_key):
 
             large_server, released_server = asyncio.run(drive())
             assert released_server == large_server
+
+
+@pytest.mark.asyncio
+async def test_single_generation_route_keeps_token_weight_validation() -> None:
+    config = _make_config(
+        [], ["gen:8000"], "round_robin", "load_balancing", gen_router_args={"use_tokens": True}
+    )
+    owner = DisaggCoordinatorService(config, _client_factory, allow_local_generation=True)
+    config.num_workers = 2
+    client = CoordinatorClient("http://coordinator", config)
+    try:
+        info = await owner.cluster_info()
+        assert "local_generation_owner_pid" not in info
+        # Even a worker with a mismatched configuration must validate its routing key.
+        router = client.gen_router
+        assert isinstance(router, CoordinatorDelegatingRouter)
+        router.set_local_generation("gen:8000", lambda: True)
+        assert router.local_generation_server(None) is None
+        request = CompletionRequest(
+            model="m",
+            prompt="hello",
+            disaggregated_params=DisaggregatedParams(
+                request_type="generation_only", ctx_request_id=7
+            ),
+        )
+        with pytest.raises(ValueError, match="generation_only"):
+            await client.gen_router.get_next_server(request)
+    finally:
+        await client.stop()
+        await owner.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["metadata", "cluster", "seat_limit", "prediction"])
+async def test_owner_omits_static_route_for_ineligible_singleton(mode: str) -> None:
+    args = {"max_requests_per_server": 1} if mode == "seat_limit" else {}
+    config = _make_config([], ["gen:8000"], "round_robin", "load_balancing", gen_router_args=args)
+    metadata = MetadataServerConfig(server_type="etcd") if mode == "metadata" else None
+    if mode == "cluster":
+        config.disagg_cluster_config = DisaggClusterConfig(cluster_uri="http://127.0.0.1:18000")
+    if mode == "prediction":
+        config.output_length_prediction = OutputLengthPredictionConfig()
+
+    with patch.object(coordinator_module, "create_metadata_server", return_value=None):
+        owner = DisaggCoordinatorService(
+            config, _client_factory, metadata_config=metadata, allow_local_generation=True
+        )
+    try:
+        info = await owner.cluster_info()
+        assert info["server_lists"]["generation"] == ["gen:8000"]
+        assert "local_generation_owner_pid" not in info
+    finally:
+        await owner.stop()
+
+
+@pytest.fixture
+def fleet_server_env(tmp_path):
+    from test_common.serve.app_factory import isolated_serve_env
+
+    with isolated_serve_env(tmp_path):
+        yield
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fleet_server_env")
+async def test_fleet_negotiates_local_generation_on_start_and_refresh(monkeypatch):
+    from tensorrt_llm.commands import serve
+
+    with (
+        _FakeWorker() as ctx,
+        _FakeWorker() as gen,
+        tempfile.TemporaryDirectory(dir="/tmp") as root,
+    ):
+        config = _make_config([ctx.url], [gen.url], "round_robin", "load_balancing")
+        config.num_workers = 2
+        with _CoordinatorThread(config, uds=f"{root}/coord.sock") as coord:
+            monkeypatch.setenv("TRTLLM_DISAGG_CONFIG_FILE", "test.yaml")
+            monkeypatch.setenv("TRTLLM_DISAGG_COORDINATOR_URL", coord.url)
+            monkeypatch.setenv("TRTLLM_DISAGG_LOCAL_GENERATION", "1")
+            monkeypatch.setattr(serve, "parse_disagg_config_file", lambda _: config)
+            # The coordinator runs in a thread here. Model the worker's parent PID.
+            with patch.object(coordinator_module, "getppid", return_value=os.getpid()) as parent:
+                client = serve._build_disagg_server_from_env()._coordinator
+                assert isinstance(client, CoordinatorClient)
+                router = client.gen_router
+                assert isinstance(router, CoordinatorDelegatingRouter)
+                try:
+                    legacy = CoordinatorClient(coord.url, config)
+                    try:
+                        assert "local_generation_owner_pid" not in await legacy.cluster_info()
+                    finally:
+                        await legacy.stop()
+                    info = await client._await_coordinator()
+                    await client._apply_cluster_info(info)
+                    assert router.local_generation_server(ctx.url) == gen.url
+                    assert router.local_generation_server(gen.url) is None
+                    parent.return_value = os.getpid() + 1
+                    assert router.local_generation_server(ctx.url) is None
+                    parent.return_value = os.getpid()
+                    # Withdraw authorization without changing the singleton.
+                    info.pop("local_generation_owner_pid")
+                    await client._apply_cluster_info(info)
+                    assert router.local_generation_server(ctx.url) is None
+                    request = CompletionRequest(model="m", prompt="hi")
+                    with patch.object(router, "_post_select", wraps=router._post_select) as select:
+                        server, _ = await router.get_next_server(
+                            request, exclude_server=ctx.url, req_id=7
+                        )
+                        assert server == gen.url
+                        assert select.await_args.args[0]["exclude_server"] == ctx.url
+                        await router.finish_request(request, req_id=7)
+                    await client._apply_cluster_info(await client.cluster_info())
+                    assert router.local_generation_server(ctx.url) == gen.url
+                    os.unlink(f"{root}/coord.sock")
+                    assert router.local_generation_server(ctx.url) is None
+                finally:
+                    await client.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fleet_server_env")
+@pytest.mark.parametrize("mode", ["constructor", "external", "tcp", "default"])
+async def test_unowned_or_disabled_fleet_consults_replacement(monkeypatch, mode):
+    from tensorrt_llm.commands import serve
+    from tensorrt_llm.serve.openai_disagg_server import OpenAIDisaggServer
+
+    config = _make_config([], ["gen:8000"], "round_robin", "load_balancing")
+    config.num_workers = 2
+    url = "http://coordinator" if mode == "tcp" else "unix:/tmp/coordinator"
+    if mode == "external":
+        config.disagg_coordinator_url = url
+    monkeypatch.setenv("TRTLLM_DISAGG_CONFIG_FILE", "test.yaml")
+    monkeypatch.setenv("TRTLLM_DISAGG_COORDINATOR_URL", url)
+    monkeypatch.setattr(serve, "parse_disagg_config_file", lambda _: config)
+    if mode == "default":
+        monkeypatch.delenv("TRTLLM_DISAGG_LOCAL_GENERATION", raising=False)
+    else:
+        monkeypatch.setenv("TRTLLM_DISAGG_LOCAL_GENERATION", "1")
+    server = (
+        OpenAIDisaggServer(config, coordinator_url=url)
+        if mode == "constructor"
+        else serve._build_disagg_server_from_env()
+    )
+    client = server._coordinator
+    assert isinstance(client, CoordinatorClient)
+    router = client.gen_router
+    assert isinstance(router, CoordinatorDelegatingRouter)
+    owner = DisaggCoordinatorService(config, _client_factory)
+    try:
+        info = await owner.cluster_info()
+        assert "local_generation_owner_pid" not in info
+        info.update(is_ready=True, local_generation_owner_pid=os.getppid())
+        response = SimpleNamespace(status=200, read=AsyncMock(return_value=msgpack.packb(info)))
+        with patch.object(client.session, "get") as get:
+            get.return_value.__aenter__.return_value = response
+            await client._apply_cluster_info(await client._await_coordinator())
+            await client._apply_cluster_info(await client.cluster_info())
+            assert len(get.call_args_list) == 2
+            assert all(call.args[0].endswith("/cluster_info") for call in get.call_args_list)
+        assert router.local_generation_server(None) is None
+        with patch.object(router, "_post_select", new_callable=AsyncMock) as select:
+            select.return_value = {"server": "replacement:8001", "info": {}}
+            request = CompletionRequest(model="m", prompt="hi")
+            assert await router.get_next_server(request, req_id=7) == ("replacement:8001", {})
+            select.assert_awaited_once()
+    finally:
+        await client.stop()
+        await owner.stop()
+
+
+@pytest.mark.asyncio
+async def test_static_refresh_keeps_remote_stream_renewal() -> None:
+    config = _make_config([], ["gen:8000"], "round_robin", "load_balancing")
+    config.num_workers = 2
+    client = CoordinatorClient("http://coordinator", config)
+    router = client.gen_router
+    assert isinstance(router, CoordinatorDelegatingRouter)
+    http = _client_factory(router, ServerRole.GENERATION)
+    request = CompletionRequest(model="m", prompt="hello", stream=True)
+
+    renewed = asyncio.Event()
+    calls = []
+
+    @asynccontextmanager
+    async def post(url: str, *, data: bytes, **kwargs: object) -> AsyncIterator[SimpleNamespace]:
+        endpoint = url.rsplit("/", 1)[-1]
+        payload = msgpack.unpackb(data, raw=False)
+        calls.append((endpoint, payload.get("req_id")))
+        reply = {}
+        if endpoint == "select":
+            # Publish the local route while the first selection is in flight.
+            router.set_local_generation("gen:8000", lambda: True)
+            params = {"ctx_info_endpoint": f"tcp://gen-{payload['req_id']}"}
+            reply = {
+                "server": "gen:8000",
+                "info": {"server_info": {"disaggregated_params": params}},
+                "reservation_timeout_s": 0.15,
+            }
+        elif endpoint == "renew":
+            renewed.set()
+        yield SimpleNamespace(status=200, read=AsyncMock(return_value=msgpack.packb(reply)))
+
+    try:
+        with patch.object(client.session, "post", side_effect=post):
+            for rid in (1, 2):
+                _, info = await router.get_next_server(request, req_id=rid)
+                params = info["server_info"]["disaggregated_params"]
+                assert params["ctx_info_endpoint"] == f"tcp://gen-{rid}"
+            for rid in (1, 2):
+                renewed.clear()
+                task = http.start_reservation_renewal(request, rid)
+                assert task is not None
+                await asyncio.wait_for(renewed.wait(), timeout=5)
+                await http.stop_reservation_renewal(rid, task)
+                await router.finish_request(request, req_id=rid)
+                await asyncio.wait_for(router._finish_queue.join(), timeout=5)
+        for rid in (1, 2):
+            ops = [op for op, request_id in calls if request_id == rid]
+            assert ops[0] == "select" and ops[-1] == "finish"
+            assert set(ops[1:-1]) == {"renew"}
+    finally:
+        await http.shutdown()
+        await client.stop()
+
+
+@pytest.mark.asyncio
+async def test_failed_dispatch_setup_releases_existing_reservation():
+    config = _make_config([], ["gen:8000"], "round_robin", "load_balancing")
+    client = CoordinatorClient("http://coordinator", config)
+    router = client.gen_router
+    http = _client_factory(router, ServerRole.GENERATION)
+    request = CompletionRequest(model="m", prompt="hello", stream=True)
+    try:
+        task = http.start_reservation_renewal(request, 7)
+        assert task is not None
+        with (
+            patch.object(http, "_url_server", side_effect=ValueError("setup")),
+            patch.object(router, "finish_request", new_callable=AsyncMock) as finish,
+            pytest.raises(ValueError, match="setup"),
+        ):
+            await http.send_request(request, server="gen:8000", req_id=7)
+        assert task.done()
+        finish.assert_awaited_once_with(request, http._session, success=False, req_id=7)
+    finally:
+        await http.shutdown()
+        await client.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "stream_cancel", "retry", "setup_error"])
+async def test_context_first_dispatch_owns_no_local_lease(outcome):
+    from tensorrt_llm.serve.openai_disagg_service import OpenAIDisaggregatedService
+
+    config = _make_config(["ctx:8001"], ["gen:8000"], "round_robin", "load_balancing")
+    config.schedule_style = "context_first"
+    client = CoordinatorClient("http://coordinator", config)
+    router = client.gen_router
+    assert isinstance(router, CoordinatorDelegatingRouter)
+    router.set_local_generation("gen:8000", lambda: True)
+    service = OpenAIDisaggregatedService(config, client, _client_factory)
+    service._ctx_client = AsyncMock()
+    slot = SimpleNamespace(
+        finish_reason="length",
+        disaggregated_params=DisaggregatedParams(
+            request_type="context_only", ctx_request_id=5, disagg_request_id=7
+        ),
+    )
+    service._ctx_client.send_request.return_value = SimpleNamespace(
+        choices=[slot], prompt_token_ids=[1]
+    )
+    http = service._gen_client = _client_factory(router, ServerRole.GENERATION)
+    request = CompletionRequest(model="m", prompt="hi", stream=outcome == "stream_cancel")
+    try:
+        with (
+            patch.object(client.session, "post") as rpc,
+            patch.object(
+                http,
+                "_post",
+                side_effect=[ConnectionResetError("transient"), RuntimeError("terminal")],
+            ) as post,
+            patch.object(http, "_retry_interval_sec", 0),
+            patch.object(http._metrics_collector.completed_requests, "inc") as completed,
+            patch.object(http, "start_reservation_renewal") as start,
+            patch.object(http, "_take_or_start_reservation_renewal") as take,
+        ):
+            if outcome == "success":
+                reply = {
+                    "id": "cmpl-7",
+                    "model": "m",
+                    "choices": [{"index": 0, "text": "done", "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                }
+
+                @asynccontextmanager
+                async def generate(url, *, data, **kwargs):
+                    assert url == "http://gen:8000/v1/completions"
+                    body = msgpack.unpackb(data, raw=False)
+                    assert body["prompt"] == [1]
+                    handoff = body["disaggregated_params"]
+                    assert handoff["request_type"] == "generation_only"
+                    assert handoff["ctx_request_id"] == 5
+                    assert handoff["disagg_request_id"] == 7
+                    yield SimpleNamespace(
+                        status=200, headers={}, json=AsyncMock(return_value=reply)
+                    )
+
+                post.side_effect = generate
+                result = await service._send_disagg_request_ctx_first(request)
+                assert isinstance(result, CompletionResponse)
+                assert result.id == "cmpl-7"
+                assert result.choices[0].text == "done"
+                assert result.choices[0].finish_reason == "stop"
+                assert result.usage.total_tokens == 2
+                post.assert_called_once()
+            elif outcome == "stream_cancel":
+                stream = await service._send_disagg_request_ctx_first(request)
+                assert isinstance(stream, AsyncGenerator)
+                router.set_local_generation(None, lambda: False)
+                await stream.aclose()
+            elif outcome == "retry":
+                with pytest.raises(RuntimeError, match="terminal"):
+                    await service._send_disagg_request_ctx_first(request)
+                assert post.call_count == 2
+                assert post.call_args.args[0] == "http://gen:8000/v1/completions"
+            else:
+                with patch.object(http, "_url_server", side_effect=ValueError("setup")):
+                    with pytest.raises(ValueError, match="setup"):
+                        await service._send_disagg_request_ctx_first(request)
+            if outcome != "setup_error":
+                completed.assert_called_once_with()
+            start.assert_not_called()
+            take.assert_not_called()
+            await asyncio.wait_for(router._finish_queue.join(), timeout=5)
+            rpc.assert_not_called()
+    finally:
+        await http.shutdown()
+        await client.stop()
 
 
 @pytest.mark.asyncio
