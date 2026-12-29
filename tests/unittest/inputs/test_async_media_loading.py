@@ -228,14 +228,20 @@ def test_load_image_exif_orientation(
     result = utils_module.load_image(source, apply_exif_orientation=apply_exif_orientation)
 
     assert result.mode == "RGB"
-    expected_transparent = (255, 255, 255) if mode == "RGBA" else (0, 0, 255)
     if apply_exif_orientation:
+        expected_transparent = (255, 255, 255) if mode == "RGBA" else (0, 0, 255)
         assert result.size == (30, 40)
         assert result.getpixel((27, 2)) == (255, 0, 0)
         assert result.getpixel((2, 2)) == expected_transparent
         assert result.getpixel((2, 37)) == (0, 0, 255)
         assert result.getpixel((27, 37)) == (0, 0, 255)
     else:
+        if mode == "RGBA":
+            # Default PIL path preserves image.convert("RGB") (drops alpha -> black)
+            # to match async_load_image(); file/URI paths use _load_and_convert_image().
+            expected_transparent = (0, 0, 0) if source_kind == "pil" else (255, 255, 255)
+        else:
+            expected_transparent = (0, 0, 255)
         assert result.size == (40, 30)
         assert result.getpixel((2, 2)) == (255, 0, 0)
         assert result.getpixel((2, 27)) == expected_transparent
