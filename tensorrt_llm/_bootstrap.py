@@ -105,9 +105,7 @@ def _setup_kernel_cache() -> None:
     :func:`_setup_unified_cache`, so that its directories take precedence over theirs.
     With ``TRTLLM_LOCAL_CACHE_DIR`` set, the Triton and Inductor caches stay in the per-worker
     directories of :mod:`tensorrt_llm._local_cache`. A cache variable that the kernel cache of a
-    parent process set follows the directory of this process. When the FlashInfer workspace holds
-    builds that are older than the install and that no load copied, the settled ninja sources get
-    the current time again.
+    parent process set follows the directory of this process.
     """
     if os.environ.get("TRTLLM_KERNEL_CACHE_DIR"):
         from . import kernel_cache
@@ -118,7 +116,18 @@ def _setup_kernel_cache() -> None:
 
             exclude = tuple(name for name, _ in _MANAGED_VARS)
         kernel_cache.configure(os.environ, Path(__file__).resolve().parent, exclude)
-        kernel_cache.release_ninja_sources(os.environ)
+
+
+def _expire_old_flashinfer_builds() -> None:
+    """Let ninja rebuild the FlashInfer builds of this process that are older than the install.
+
+    This applies only after a load of the kernel cache settled the installed FlashInfer files, also
+    without ``TRTLLM_KERNEL_CACHE_DIR``. Runs after the cache setups, which can set the workspace.
+    See :func:`tensorrt_llm.kernel_cache.expire_old_builds`.
+    """
+    from . import kernel_cache
+
+    kernel_cache.expire_old_builds(os.environ)
 
 
 def _setup_unified_cache() -> None:
@@ -413,6 +422,7 @@ def _prepare_environment() -> None:
     _setup_kernel_cache()
     _setup_jit_share()
     _setup_unified_cache()
+    _expire_old_flashinfer_builds()
     _setup_flashinfer_ccache()
     _add_trt_llm_dll_directory()
     _preload_python_lib()

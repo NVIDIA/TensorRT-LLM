@@ -188,6 +188,16 @@ workspace = os.environ.get("FLASHINFER_WORKSPACE_BASE")
 sys.exit(not isinstance(managed, dict) or managed.get("FLASHINFER_WORKSPACE_BASE") != workspace)'
 }
 
+# Whether FLASHINFER_WORKSPACE_BASE is the workspace that TRTLLM_CACHE_DIR gives
+# (tensorrt_llm/_bootstrap.py), which a parent process with it sets.
+function is_unified_workspace {
+    [ -n "$TRTLLM_CACHE_DIR" ] || return 1
+    local unified_root
+    unified_root=$(python3 -S -c \
+        'import os, sys; print(os.path.expanduser(sys.argv[1]))' "$TRTLLM_CACHE_DIR") || return 1
+    [ "$FLASHINFER_WORKSPACE_BASE" = "${unified_root%/}/flashinfer" ]
+}
+
 # FLASHINFER_CUBIN_DIR is left unset so FlashInfer keeps downloaded artifacts,
 # which include compiler inputs, inside the per-rank workspace. A caller-set
 # value is preserved. See docs/source/llm-api/index.md.
@@ -214,11 +224,14 @@ function configure_flashinfer_workspace {
 
     if [ -n "$FLASHINFER_WORKSPACE_BASE" ] && \
         [ "$FLASHINFER_WORKSPACE_BASE" != "$workspace_root" ]; then
-        # A workspace that the kernel cache of a parent process set follows
-        # TRTLLM_KERNEL_CACHE_DIR, or holds the rank workspaces without it.
-        is_kernel_cache_workspace || return 0
-        if [ "$root_variable" != "TRTLLM_KERNEL_CACHE_DIR" ]; then
-            workspace_root="$FLASHINFER_WORKSPACE_BASE"
+        # The workspace of TRTLLM_CACHE_DIR follows TRTLLM_KERNEL_CACHE_DIR, as
+        # does a workspace that the kernel cache of a parent process set. Without
+        # TRTLLM_KERNEL_CACHE_DIR, the latter holds the rank workspaces.
+        if ! is_unified_workspace; then
+            is_kernel_cache_workspace || return 0
+            if [ "$root_variable" != "TRTLLM_KERNEL_CACHE_DIR" ]; then
+                workspace_root="$FLASHINFER_WORKSPACE_BASE"
+            fi
         fi
     fi
 

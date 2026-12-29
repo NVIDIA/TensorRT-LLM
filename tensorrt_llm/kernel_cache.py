@@ -36,9 +36,10 @@ starts afresh only the units of its caches.
   prints ``warm:<name>``, where ``<name>`` is the newest run that added units of them. Without
   units, it leaves the directory empty and prints ``cold``. Either way, the directory is then one
   that ``load`` may replace again. After it copies FlashInfer builds, it gives the installed files
-  that they compile an old mtime (:func:`settle_ninja_sources`). A process whose FlashInfer
-  workspace holds builds that are older than the install gives the files the current time again
-  (:func:`release_ninja_sources`).
+  that they compile an old mtime (:func:`settle_ninja_sources`). A process then gives the
+  FlashInfer builds of its workspace that are older than the install an older mtime still, so that
+  ninja rebuilds them, unless a load after the install made the workspace's directory
+  (:func:`expire_old_builds`).
 * ``store`` adds the units of the directory that the pool lacks, in a record of the job's own, and
   lists the units of the pool that the job read, which loads do not read. It does not add again a
   unit that the load copied and that a prune or a quarantine removed since, also when a library
@@ -146,6 +147,8 @@ VERSIONED_DISTRIBUTIONS = (
 )
 #: mtime (2000-01-01) that a warm load gives the installed files of :attr:`Cache.ninja_sources`.
 SOURCE_MTIME = 946684800
+#: Installed files per distribution that :func:`_install_state` checks for :data:`SOURCE_MTIME`.
+_SETTLED_SAMPLE = 32
 _SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}")
 #: Threads that copy the files of a load or a store, which mostly wait on the file system.
 _COPY_WORKERS = 32
@@ -695,7 +698,7 @@ def settle_ninja_sources() -> tuple[int, int]:
 
     Only files whose contents match their RECORD get it, so ninja still rebuilds from a file that
     was changed after the install. Python files keep their mtime, which their bytecode caches
-    record. :func:`release_ninja_sources` gives the files the current time again.
+    record. :func:`expire_old_builds` lets ninja rebuild the builds that are older than the install.
 
     Returns:
         How many files got it, and how many did not match their RECORD.
@@ -719,84 +722,107 @@ def settle_ninja_sources() -> tuple[int, int]:
     return settled, changed
 
 
-def _record_mtime_ns(name: str) -> int | None:
-    """The mtime of the RECORD of distribution ``name``, which the install wrote."""
+def _install_state(name: str) -> tuple[int, bool] | None:
+    """The mtime of the RECORD of distribution ``name``, and whether its files are settled.
+
+    The install writes the RECORD. Some of the files that the RECORD lists with a hash are checked
+    for :data:`SOURCE_MTIME`, which :func:`settle_ninja_sources` gives them all.
+    """
     try:
         distribution = importlib.metadata.distribution(name)
-        for file in distribution.files or ():
-            if file.name == "RECORD" and file.parent.name.endswith(".dist-info"):
-                return os.stat(distribution.locate_file(file)).st_mtime_ns
+        text = distribution.read_text("RECORD") or ""
     except (importlib.metadata.PackageNotFoundError, OSError, ValueError):
-        pass
-    return None
-
-
-def _holds_older_output(directory: Path, mtime_ns: int) -> bool:
-    """Whether ``directory`` holds a ninja output of FlashInfer older than ``mtime_ns``.
-
-    The outputs are the objects (``*.o``) and the libraries (``*.so``) of its builds.
-    """
-    for parent, _, names in os.walk(directory):
-        for name in names:
-            if not name.endswith((".o", ".so")):
-                continue
+        return None
+    record = None
+    hashed = []
+    for row in csv.reader(text.splitlines()):
+        if not row:
+            continue
+        if row[0].endswith(".dist-info/RECORD"):
+            record = row[0]
+        elif (
+            len(row) >= 2 and row[1].startswith("sha256=") and not row[0].endswith((".py", ".pyc"))
+        ):
+            hashed.append(row[0])
+    if record is None:
+        return None
+    settled = False
+    try:
+        installed = os.stat(distribution.locate_file(record)).st_mtime_ns
+        for path in hashed[:: max(1, len(hashed) // _SETTLED_SAMPLE)]:
             try:
-                info = os.lstat(os.path.join(parent, name))
-            except OSError:
+                info = os.lstat(distribution.locate_file(path))
+            except FileNotFoundError:
                 continue
-            if stat.S_ISREG(info.st_mode) and info.st_mtime_ns < mtime_ns:
-                return True
-    return False
+            if stat.S_ISREG(info.st_mode) and info.st_mtime_ns == SOURCE_MTIME * 10**9:
+                settled = True
+                break
+    except OSError:
+        return None
+    return installed, settled
 
 
-def release_ninja_sources(environ: Mapping[str, str] | None = None) -> int:
-    """Give the files that :func:`settle_ninja_sources` settled the current time again, if needed.
+def expire_old_builds(environ: Mapping[str, str] | None = None) -> int:
+    """Let ninja rebuild the FlashInfer builds in the workspace that are older than the install.
 
-    Ninja does not rebuild an output that is newer than its sources. A settled file is older than
-    each output, so an output that was built before the install, maybe from other contents of the
-    file, is then current too. This function gives the settled files the current time when the
-    FlashInfer workspace of ``environ`` holds an output that is older than the RECORD of a
-    distribution of :attr:`Cache.ninja_sources`, and is outside each directory that ``load`` made
-    (:data:`MARKER`). Ninja then rebuilds that output, as it does without settled files. The
-    workspace is ``$FLASHINFER_WORKSPACE_BASE``, or the home directory without it.
+    Ninja does not rebuild an output that is newer than its sources. A file that
+    :func:`settle_ninja_sources` settled is older than each output, so an output that was built
+    before the install, maybe from other contents of the file, is then current too. When the
+    installed files are settled, this function gives each object (``*.o``) and library (``*.so``) of
+    the FlashInfer workspace of ``environ`` that is older than the RECORD of a distribution of
+    :attr:`Cache.ninja_sources` an mtime before :data:`SOURCE_MTIME`. Ninja then rebuilds it, as it
+    does without settled files; other workspaces and the installed files do not change. The
+    workspace is ``$FLASHINFER_WORKSPACE_BASE``, or the home directory without it. A workspace in a
+    directory that a load made after the install keeps its builds: they are the load's copies, or
+    builds after it.
 
     Returns:
-        How many files got the current time.
+        How many builds got the older mtime.
     """
     environ = os.environ if environ is None else environ
     base = Path(
         os.path.abspath(os.path.expanduser(environ.get("FLASHINFER_WORKSPACE_BASE") or "~"))
     )
-    try:
-        if any(_exists(directory / MARKER) for directory in (base, *base.parents)):
-            return 0
-    except OSError:
+    builds = base / ".cache" / "flashinfer"
+    if not os.path.isdir(builds):
         return 0
     names = sorted({name for cache in CACHES for name in cache.ninja_sources})
-    installed = [mtime for mtime in map(_record_mtime_ns, names) if mtime is not None]
-    if not installed or not _holds_older_output(base / ".cache" / "flashinfer", max(installed)):
+    states = [state for state in map(_install_state, names) if state is not None]
+    if not any(settled for _, settled in states):
         return 0
-    released = 0
-    for name in names:
-        failed = []
-        for path, _ in _installed_files(name):
-            if path.suffix in (".py", ".pyc"):
+    installed = max(mtime for mtime, _ in states)
+    for directory in (base, *base.parents):
+        try:
+            if not _exists(directory / MARKER):
                 continue
+        except OSError:
+            continue
+        marker = _read_marker(directory)
+        if marker is not None and marker["loaded_at_ns"] >= installed:
+            return 0
+    settled_ns = SOURCE_MTIME * 10**9
+    expired = 0
+    failed = []
+    for parent, _, files in os.walk(builds):
+        for name in files:
+            if not name.endswith((".o", ".so")):
+                continue
+            path = os.path.join(parent, name)
             try:
                 info = os.lstat(path)
-                if stat.S_ISREG(info.st_mode) and info.st_mtime_ns == SOURCE_MTIME * 10**9:
-                    os.utime(path)
-                    released += 1
+                if stat.S_ISREG(info.st_mode) and settled_ns <= info.st_mtime_ns < installed:
+                    os.utime(path, ns=(info.st_atime_ns, settled_ns - 10**9))
+                    expired += 1
             except OSError as error:
                 failed.append(f"{path}: {error}")
-        if failed:
-            log(f"kept the old mtime of {len(failed)} files of {name}, such as {failed[0]}")
-    if released:
+    if failed:
+        log(f"kept the mtime of {len(failed)} old FlashInfer builds, such as {failed[0]}")
+    if expired:
         log(
-            f"gave {released} settled files the current time: {base} holds FlashInfer builds "
-            "older than the install"
+            f"gave {expired} FlashInfer builds in {base} an mtime before the settled sources: they "
+            "are older than the install"
         )
-    return released
+    return expired
 
 
 def _skipped(relative: PurePosixPath, cache: Cache) -> bool:
