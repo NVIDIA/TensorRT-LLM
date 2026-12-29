@@ -815,12 +815,13 @@ def test_mtp_context_kept_rows_opt_out(
 @torch.no_grad()
 def test_mtp_context_rows_preserve_next_draft_inputs(monkeypatch: pytest.MonkeyPatch) -> None:
     """Compare the next draft inputs with and without row selection in a mixed batch."""
-    from tensorrt_llm._torch.speculative.kept_rows import DraftKeptRows, kept_row_ids
+    from tensorrt_llm._torch.speculative.fused_accept import step0_epilogue
 
     monkeypatch.delenv(DISABLE_DRAFT_ROW_PICK_ENV_VAR, raising=False)
     draft, worker = _context_draft(Mapping())
     assert worker._draft_takes_context_kept_rows
     spec = SimpleNamespace(
+        runtime_draft_len=3,
         is_layer_capture=lambda _: False,
         all_rank_num_tokens=None,
         all_rank_num_seqs=None,
@@ -856,27 +857,32 @@ def test_mtp_context_rows_preserve_next_draft_inputs(monkeypatch: pytest.MonkeyP
     )
     full, _ = worker._run_draft_forward(draft, inputs, spec, 0)
     assert seen["rows"] == 16
-    kept = worker._context_draft_kept_rows(inputs, spec, md, draft)
-    assert kept is not None and not kept.compact and kept.all_rank_counts is None
-    assert kept.ids.tolist() == [4, 7, *range(8, 16)]
-    reduced, _ = worker._run_draft_forward(draft, dict(inputs, kept_rows=kept), spec, 0)
-    assert seen["rows"] == 10 and md.all_rank_num_tokens is None
-    assert torch.equal(reduced[kept.ids], full[kept.ids])
-    assert not reduced[[0, 1, 2, 3, 5, 6]].any()
-
     # The first generation request accepts two tokens, the second accepts all four.
     accepted = torch.tensor([1, 1, 2, 4], device="cuda", dtype=torch.int32)
     gather = worker._step0_gather_ids(md.seq_lens_cuda, accepted, spec, 2, 2, 3, 8)
     assert gather.tolist() == [4, 7, 13, 11]
-    ids = kept_row_ids(md.seq_lens_cuda, spec.batch_indices_cuda, accepted, 2, 2, 3, 8)
-    assert torch.equal(ids, gather)
-    assert torch.equal(reduced[gather], full[gather])
-
-    # Compact output requires one row per request in gather order.
-    compact = DraftKeptRows(ids, None, compact=True)
-    packed, _ = worker._run_draft_forward(draft, dict(inputs, kept_rows=compact), spec, 0)
-    assert seen["rows"] == 4
+    kept = worker._context_draft_kept_rows(inputs, spec, md, draft, md.seq_lens_cuda, accepted, 2)
+    assert kept is not None and kept.compact and kept.all_rank_counts is None
+    assert torch.equal(kept.ids, gather)
+    packed, _ = worker._run_draft_forward(draft, dict(inputs, kept_rows=kept), spec, 0)
+    assert seen["rows"] == 4 and md.all_rank_num_tokens is None
     assert torch.equal(packed, full[gather])
+    epilogue = step0_epilogue(
+        md.seq_lens_cuda,
+        accepted,
+        packed,
+        inputs["position_ids"],
+        md.seq_lens_cuda.clone(),
+        md.seq_lens_cuda.clone(),
+        2,
+        4,
+        3,
+        8,
+        hidden_compact=kept.compact,
+        kept_ids=kept.ids,
+    )
+    assert epilogue is not None and epilogue.hidden is packed
+    assert torch.equal(epilogue.positions(1), inputs["position_ids"][gather] + 1)
 
 
 @pytest.mark.parametrize(

@@ -948,15 +948,14 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                              compact=kept_counts is None and use_epilogue
                              and not spec_metadata.is_layer_capture(0))
 
-    def _context_draft_kept_rows(
-            self, inputs: dict, spec_metadata: SpecMetadata,
-            attn_metadata: AttentionMetadata,
-            draft_model: nn.Module) -> Optional[DraftKeptRows]:
-        """Keep each context's last row and every generation row on pass 0.
-
-        The loop indexes the full output by each generation's accepted length.
-        Keep its original offsets for the LM head and the next draft step.
-        """
+    def _context_draft_kept_rows(self, inputs: dict,
+                                 spec_metadata: SpecMetadata,
+                                 attn_metadata: AttentionMetadata,
+                                 draft_model: nn.Module,
+                                 step0_seq_lens: torch.Tensor,
+                                 num_accepted_tokens: torch.Tensor,
+                                 num_gens: int) -> Optional[DraftKeptRows]:
+        """Keep one row per request for the LM head and the next draft step."""
         if (self.guided_decoder is not None or torch.compiler.is_compiling()
                 or torch.cuda.is_current_stream_capturing()
                 or self._uses_external_shared_target_kv
@@ -979,15 +978,12 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                 or hidden.dtype != torch.bfloat16 or hidden.ndim != 2
                 or not 0 < nctx < ctx_tokens <= hidden.shape[0]):
             return None
-        rows = torch.cumsum(
-            attn_metadata.seq_lens_cuda[:nctx], dim=0, dtype=torch.int64) - 1
-        if ctx_tokens < hidden.shape[0]:
-            generation_rows = torch.arange(ctx_tokens,
-                                           hidden.shape[0],
-                                           dtype=torch.int64,
-                                           device=hidden.device)
-            rows = torch.cat((rows, generation_rows))
-        return DraftKeptRows(rows, None, compact=False)
+        rows = kept_row_ids(step0_seq_lens, spec_metadata.batch_indices_cuda,
+                            num_accepted_tokens, nctx, num_gens,
+                            spec_metadata.runtime_draft_len, ctx_tokens)
+        # Both MTP paths pass these rows directly to the head and the next
+        # step. Position IDs still refer to the original token rows.
+        return DraftKeptRows(rows, None, compact=True)
 
     def _forward_linear_draft_loop(self,
                                    inputs,
@@ -1116,6 +1112,7 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                 # A kept-rows draft layer (MTP declares it) selects its own
                 # step-0 rows; it never also takes pick_rows.
                 kept_rows = None
+                context_ids = None
                 if (i == 0 and self._draft_takes_kept_rows and pick_rows is None
                         and self.guided_decoder is None):
                     kept_rows = self._draft_kept_rows(
@@ -1128,12 +1125,15 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                         and pick_rows is None and getattr(
                             self, "_draft_takes_context_kept_rows", False)):
                     kept_rows = self._context_draft_kept_rows(
-                        inputs, spec_metadata, attn_metadata, draft_model)
+                        inputs, spec_metadata, attn_metadata, draft_model,
+                        step0_seq_lens, num_accepted_tokens, num_gens)
                     if kept_rows is not None:
+                        context_ids = kept_rows.ids
                         inputs["kept_rows"] = kept_rows
                         logger.info_once(
                             f"MTP context pass 0 keeps {kept_rows.ids.numel()} "
-                            f"of {inputs['hidden_states'].shape[0]} post-attention rows",
+                            f"of {inputs['hidden_states'].shape[0]} post-attention rows "
+                            f"(compact={kept_rows.compact}, use_epilogue={use_epilogue})",
                             key="mtp_context_kept_rows")
                 try:
                     hidden_states, hidden_states_to_save = self._run_draft_forward(
@@ -1167,13 +1167,16 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                                            token_buffer is not None else None,
                                            last_out=token_buffer[0] if
                                            token_buffer is not None else None,
-                                           hidden_compact=compact)
+                                           hidden_compact=compact,
+                                           kept_ids=context_ids)
                     if step0 is None:
                         token_buffer = None  # needs the epilogue's row 0
                 if i == 0 and step0 is not None:
                     gather_ids = step0.gather_ids
                 elif i == 0 and pick_rows is not None:
                     gather_ids = pick_rows
+                elif context_ids is not None:
+                    gather_ids = context_ids
                 elif i == 0:
                     gather_ids = self._step0_gather_ids(
                         step0_seq_lens, num_accepted_tokens, spec_metadata,

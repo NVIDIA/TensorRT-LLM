@@ -168,7 +168,7 @@ class _OverridingMtpLayer(_PickingMtpLayer):
 
 
 class _KeptRowsMtpLayer(_PlainMtpLayer):
-    """Full-shape scatter contract used by the Qwen3Next MTP layer."""
+    """Compact output contract of the Qwen3Next context path."""
 
     def forward(
         self,
@@ -186,11 +186,8 @@ class _KeptRowsMtpLayer(_PlainMtpLayer):
         attn_out, residual = self._attention(input_ids, position_ids, hidden_states)
         if kept_rows is None:
             return self._post(attn_out, residual)
-        assert not kept_rows.compact
-        reduced = self._post(attn_out[kept_rows.ids], residual[kept_rows.ids])
-        result = torch.zeros_like(attn_out)
-        result.index_copy_(0, kept_rows.ids, reduced)
-        return result
+        assert kept_rows.compact
+        return self._post(attn_out[kept_rows.ids], residual[kept_rows.ids])
 
 
 class _Eagle3Model(_DraftAttnLayer):
@@ -390,7 +387,7 @@ def _check_mtp_eagle_fused(fused_head, mxfp8_head, layer, b, k, with_out):
 
 
 @pytest.mark.parametrize("nctx,ngen,fast_paths", [(2, 3, False), (2, 3, True), (3, 0, False)])
-def test_mtp_context_kept_rows_preserve_loop_and_all_generation_rows(
+def test_mtp_context_kept_rows_preserve_loop(
     nctx: int,
     ngen: int,
     fast_paths: bool,
@@ -402,7 +399,7 @@ def test_mtp_context_kept_rows_preserve_loop_and_all_generation_rows(
     actual = _run_loop(layer, True, fast_paths, nctx, ngen, 3, 3, context_kept=True, **kwargs)
     full_rows = reference.kv_writes[0].shape[0]
     assert not _compare(reference, expected, layer, actual, nctx + ngen, full_rows)
-    assert layer.post_rows[0] == nctx + ngen * 4
+    assert layer.post_rows[0] == nctx + ngen
     assert layer.post_rows[0] < full_rows
     assert layer.post_rows[1:] == [nctx + ngen] * 2
 
@@ -430,7 +427,12 @@ def test_mtp_context_kept_rows_declines_external_consumers(
     )
     metadata = _Meta([5, 3], 1, [20, 30])
     inputs = {"hidden_states": torch.randn(8, H, device="cuda", dtype=torch.bfloat16)}
-    assert worker._context_draft_kept_rows(inputs, spec, metadata, None) is None
+    assert (
+        worker._context_draft_kept_rows(
+            inputs, spec, metadata, None, metadata.seq_lens_cuda, torch.ones(2), 1
+        )
+        is None
+    )
 
 
 # Mixed contexts and generations; contexts only with a single draft step. ``fused``: the picked

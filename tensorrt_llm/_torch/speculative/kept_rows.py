@@ -18,7 +18,7 @@ import triton.language as tl
 
 class DraftKeptRows(NamedTuple):
     """``ids`` holds int64 row indices. Compact output keeps one row per request in gather order.
-    A mixed context pass can keep all generation rows and restore their original offsets.
+    Each context contributes its last prompt row. Each generation contributes its last accepted row.
     With attention DP, ``all_rank_counts`` provides the kept-row counts for MoE collectives.
     TP attention uses None. If ``compact`` is true, the layer returns the rows in ``ids`` order."""
 
