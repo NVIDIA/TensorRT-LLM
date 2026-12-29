@@ -195,7 +195,12 @@ inline __device__ void zeroPagedVCacheTail(QKVPreprocessingParams<T, KVCacheBuff
 {
     // Context owns the last physical page exclusively. Clear unused V rows because paged FMHA loads full pages and
     // masked zero probabilities can still propagate NaNs through BMM2.
-    if constexpr (!GEN_PHASE && std::is_same_v<KVCacheBuffer, KVBlockArray> && std::is_same_v<T, TCache>)
+#ifdef ENABLE_FP8
+    constexpr bool kFp8Cache = std::is_same_v<TCache, __nv_fp8_e4m3>;
+#else
+    constexpr bool kFp8Cache = false;
+#endif
+    if constexpr (!GEN_PHASE && std::is_same_v<KVCacheBuffer, KVBlockArray> && (std::is_same_v<T, TCache> || kFp8Cache))
     {
         if (params.generation_phase || !isUniqueTokenWriter || cacheSeqLen <= 0 || tokenIdxInKvCache != cacheSeqLen - 1)
         {
@@ -210,12 +215,20 @@ inline __device__ void zeroPagedVCacheTail(QKVPreprocessingParams<T, KVCacheBuff
         }
 
         auto* vBlock = reinterpret_cast<TCache*>(params.kv_cache_buffer.getVBlockPtr(batchIdx, cacheSeqLen - 1));
-        auto* vBlockVec = reinterpret_cast<TVec*>(vBlock);
-        TVec const zero{};
         for (int tokenInBlock = validTokensInLastBlock; tokenInBlock < tokensPerBlock; ++tokenInBlock)
         {
             int const vIdx = kvHeadIdx * tokensPerBlock * vecsPerHead + tokenInBlock * vecsPerHead + channelIdx;
-            vBlockVec[vIdx] = zero;
+            if constexpr (std::is_same_v<T, TCache>)
+            {
+                reinterpret_cast<TVec*>(vBlock)[vIdx] = TVec{};
+            }
+            else
+            {
+                // Match the packed FP8 stores used for the valid V tokens.
+                using CacheVec = typename mmha::packed_type<TCache, mmha::num_elems<TVec>::value>::type;
+                static_assert(sizeof(CacheVec) == sizeof(TVec) / sizeof(T));
+                reinterpret_cast<CacheVec*>(vBlock)[vIdx] = CacheVec{};
+            }
         }
     }
 }
@@ -600,7 +613,8 @@ __global__ void applyBiasRopeUpdateKVCache(QKVPreprocessingParams<T, KVCacheBuff
 
             bool const useKVCache = !params.q_only_input && params.kv_cache_buffer.data != nullptr;
             auto token_idx_in_kv_cache = token_idx_in_seq;
-            bool valid_kv_cache_pos = useKVCache;
+            // Skip KV block lookups for inactive Helix ranks or negative cache positions.
+            bool const valid_kv_cache_pos = useKVCache && !helix_inactive && token_idx_in_kv_cache >= 0;
 
             // Make sure pairs of q or v vecs have been read before write.
             // One block will handle single head.
@@ -608,12 +622,15 @@ __global__ void applyBiasRopeUpdateKVCache(QKVPreprocessingParams<T, KVCacheBuff
 
             if (valid_head_dim_idx)
             {
-                auto kDst
-                    = reinterpret_cast<TDst*>(params.kv_cache_buffer.getKBlockPtr(batch_idx, token_idx_in_kv_cache));
-                auto vDst
-                    = reinterpret_cast<TDst*>(params.kv_cache_buffer.getVBlockPtr(batch_idx, token_idx_in_kv_cache));
-                int inBlockIdx = params.kv_cache_buffer.getKVLocalIdx(
-                    token_idx_in_kv_cache, kv_head_idx, sizePerHeadDivX, channelIdx);
+                auto kDst = valid_kv_cache_pos
+                    ? reinterpret_cast<TDst*>(params.kv_cache_buffer.getKBlockPtr(batch_idx, token_idx_in_kv_cache))
+                    : static_cast<TDst*>(nullptr);
+                auto vDst = valid_kv_cache_pos
+                    ? reinterpret_cast<TDst*>(params.kv_cache_buffer.getVBlockPtr(batch_idx, token_idx_in_kv_cache))
+                    : static_cast<TDst*>(nullptr);
+                int inBlockIdx = valid_kv_cache_pos ? params.kv_cache_buffer.getKVLocalIdx(
+                                     token_idx_in_kv_cache, kv_head_idx, sizePerHeadDivX, channelIdx)
+                                                    : 0;
                 VecType k_to_cache = params.position_shift_enabled ? k_wo_pos : k;
 
                 auto const dst_q_idx = static_cast<size_t>(global_token_idx) * params.q_hidden_size + hidden_idx;
@@ -665,7 +682,7 @@ __global__ void applyBiasRopeUpdateKVCache(QKVPreprocessingParams<T, KVCacheBuff
                         }
                     }
 
-                    if (valid_kv_cache_pos && !helix_inactive)
+                    if (valid_kv_cache_pos)
                     {
                         if constexpr (ENABLE_8BITS_CACHE)
                         {
@@ -1035,15 +1052,16 @@ __global__ void applyBiasRopeUpdateKVCacheV2(QKVPreprocessingParams<T, KVCacheBu
 
         auto const channelIdx = head_dim_vec_idx;
         bool const useKVCache = !params.q_only_input && (GEN_PHASE || params.kv_cache_buffer.data != nullptr);
-        bool valid_kv_cache_pos = useKVCache;
+        // Skip KV block lookups for inactive Helix ranks or negative cache positions.
+        bool const valid_kv_cache_pos = useKVCache && !helix_inactive && token_idx_in_kv_cache >= 0;
 
-        auto kDst = useKVCache
+        auto kDst = valid_kv_cache_pos
             ? reinterpret_cast<TCache*>(params.kv_cache_buffer.getKBlockPtr(batch_idx, token_idx_in_kv_cache))
-            : (TCache*) (nullptr);
-        auto vDst = useKVCache
+            : static_cast<TCache*>(nullptr);
+        auto vDst = valid_kv_cache_pos
             ? reinterpret_cast<TCache*>(params.kv_cache_buffer.getVBlockPtr(batch_idx, token_idx_in_kv_cache))
-            : (TCache*) (nullptr);
-        auto inBlockIdx = useKVCache
+            : static_cast<TCache*>(nullptr);
+        auto inBlockIdx = valid_kv_cache_pos
             ? params.kv_cache_buffer.getKVLocalIdx(token_idx_in_kv_cache, kv_head_idx, VECS_PER_HEAD, channelIdx)
             : int32_t(0);
 
@@ -1101,7 +1119,7 @@ __global__ void applyBiasRopeUpdateKVCacheV2(QKVPreprocessingParams<T, KVCacheBu
                     }
                 }
 
-                if (valid_kv_cache_pos && !helix_inactive)
+                if (valid_kv_cache_pos)
                 {
                     if constexpr (ENABLE_8BITS_CACHE)
                     {

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import math
 import os
-from typing import Optional, Tuple
+from typing import TYPE_CHECKING, Any, Optional, Protocol, Tuple
 
 import torch
 
@@ -18,16 +18,35 @@ from tensorrt_llm._torch.attention.backends.interface import (
     MLAParams,
     PositionalEmbeddingParams,
 )
-from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
+from tensorrt_llm._torch.attention.backends.trtllm import MlaLatentWriteTarget, TrtllmAttention
+from tensorrt_llm._torch.modules.multi_stream_utils import do_multi_stream
+from tensorrt_llm._torch.modules.top_k import TopKImplementation
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
+from ...fmha.prims_ts_dsa_sparse_mla import prims_ts_reads_nvfp4_mla_records
+from ..mixed_precision_high_rows import (
+    mixed_precision_high_row_indices,
+    overlay_mixed_precision_high_rows,
+)
+from ..offload_kernels import gather_sparse_batch_rows, merge_sparse_arena_indices
 from .indexer import (
     Indexer,
     transform_local_topk_and_prepare_pool_view,
     transform_local_topk_and_prepare_pool_view_grouped,
 )
 from .metadata import DSAtrtllmAttentionMetadata
-from .params import DSAParams
+from .params import DSABackendForwardArgs, DSAParams
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+    from .cache_manager import DSACacheManagerV2
+
+    class _PageIndexProvider(Protocol):
+        def get_primary_pool_page_index_params(
+            self, local_layer_idx: int
+        ) -> tuple[int, int] | None: ...
+
 
 ModelConfig = tensorrt_llm.bindings.ModelConfig
 
@@ -45,6 +64,14 @@ _NVFP4_MAX_BLOCK_SCALE = 448.0
 _NVFP4_MAX_VALUE = 6.0
 _NVFP4_MLA_KV_CACHE_AMAX_ENV = "TRTLLM_NVFP4_MLA_KV_CACHE_AMAX"
 _NVFP4_MLA_KV_CACHE_DEFAULT_AMAX = 100.0
+
+
+def _layer_uses_nvfp4_kv_cache(kv_cache_manager: Any, local_layer_idx: int) -> bool:
+    """Return whether ``local_layer_idx`` stores packed NVFP4 latent KV."""
+    get_primary_pool = getattr(kv_cache_manager, "get_primary_pool", None)
+    if callable(get_primary_pool):
+        return get_primary_pool(local_layer_idx).dtype == torch.int8
+    return getattr(kv_cache_manager, "dtype", None) == tensorrt_llm.bindings.DataType.NVFP4
 
 
 def _get_nvfp4_mla_kv_cache_amax() -> float:
@@ -67,6 +94,8 @@ def _get_nvfp4_mla_kv_cache_amax() -> float:
 
 class DSATrtllmAttention(TrtllmAttention):
     """TRT-LLM attention layer with DSA sparse indexer for MLA models."""
+
+    sparse_params: DSAParams
 
     Metadata = DSAtrtllmAttentionMetadata
 
@@ -120,6 +149,8 @@ class DSATrtllmAttention(TrtllmAttention):
         # quantization path in TRTLLMGen. Keep those at their default value and
         # use separate scales for the E2M1 x E4M3 KV representation: its global
         # scale contains an extra factor of six that would otherwise saturate Q.
+        # The cache ops apply it to the residual layout only: the records of the
+        # fp8rope layout keep real-valued block scales and E4M3 RoPE.
         self._nvfp4_mla_kv_scale_quant_orig = self.kv_scale_quant_orig
         self._nvfp4_mla_kv_scale_orig_quant = self.kv_scale_orig_quant
         if quant_config is not None and quant_config.layer_quant_mode.has_fp4_kv_cache():
@@ -161,33 +192,122 @@ class DSATrtllmAttention(TrtllmAttention):
     ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
         """Run the DSA indexer and convert its local TopK to paged indices."""
         is_generation = forward_args.attention_input_type == AttentionInputType.generation_only
-        sparse_backend_args = forward_args.sparse_backend_args
         phase_start = metadata.num_ctx_tokens if is_generation else 0
         phase_end = metadata.num_tokens if is_generation else metadata.num_ctx_tokens
         shared_topk_indices = metadata.shared_topk_indices
+        fused_remap = None
+        prepared_remap_args: Optional[Tuple[torch.Tensor, torch.Tensor, int, int, int]] = None
         if self.indexer is None:
             topk_indices = shared_topk_indices[phase_start:phase_end]
         else:
+            sparse_backend_args: DSABackendForwardArgs = forward_args.sparse_backend_args
             indexer_intermediates = sparse_backend_args.indexer_intermediates
-            topk_indices = self.indexer.forward_from_projected(
-                metadata,
-                q,
-                indexer_intermediates,
-                is_generation=is_generation,
-            )
+            if (
+                is_generation
+                and shared_topk_indices is None
+                and not getattr(metadata, "enable_helix", False)
+                and metadata.kv_cache_manager is not None
+                and metadata.num_generations > 0
+                and phase_end > phase_start
+                and not self.sparse_params.enable_kv_cache_offload
+                and not metadata.has_mixed_precision_high_rows
+                and not metadata.is_ragged_verify
+                and not metadata.skip_indexer_for_gen_reqs
+                and not (
+                    getattr(self.indexer, "mtp_index_share", False) and metadata.in_mtp_draft_loop
+                )
+                and getattr(self.indexer, "_use_self_sampling_topk", False)
+                and getattr(self.indexer, "top_k", None) is not None
+                and self.indexer.top_k.decode_implementation == TopKImplementation.CUTE_DSL_GVR
+                and not getattr(self.indexer.top_k, "needs_gvr_prior", True)
+            ):
+                local_layer_idx_pre = self.get_local_layer_idx(metadata)
+                metadata._ensure_pool_view_cached(local_layer_idx=local_layer_idx_pre)
+                tokens_per_block = metadata._cached_tokens_per_block
+                req_idx_gen = metadata._cached_req_idx_gen
+                block_table_gen = metadata._cached_block_table_gen
+                get_page_index_params = getattr(
+                    metadata.kv_cache_manager, "get_primary_pool_page_index_params", None
+                )
+                if (
+                    tokens_per_block > 0
+                    and callable(get_page_index_params)
+                    and req_idx_gen is not None
+                    and block_table_gen is not None
+                    and req_idx_gen.dim() == 1
+                    and req_idx_gen.shape[0] == phase_end - phase_start
+                    and req_idx_gen.dtype == torch.int32
+                    and req_idx_gen.is_contiguous()
+                    and block_table_gen.dim() == 2
+                    and block_table_gen.dtype == torch.int32
+                    and block_table_gen.is_contiguous()
+                ):
+                    page_index_scale, layer_offset = get_page_index_params(local_layer_idx_pre)
+                    stride_factor = page_index_scale * tokens_per_block
+                    fused_remap = {
+                        "req_id": req_idx_gen,
+                        "block_table": block_table_gen,
+                        "block_size": tokens_per_block,
+                        "stride_factor": stride_factor,
+                        "layer_id": layer_offset,
+                        "fused_only": True,
+                        "done": False,
+                    }
+                    prepared_remap_args = (
+                        req_idx_gen,
+                        block_table_gen,
+                        tokens_per_block,
+                        stride_factor,
+                        layer_offset,
+                    )
+            if fused_remap is not None:
+                topk_indices = self.indexer.forward_from_projected(
+                    metadata,
+                    q,
+                    indexer_intermediates,
+                    is_generation=is_generation,
+                    gvr_remap=fused_remap,
+                )
+            else:
+                topk_indices = self.indexer.forward_from_projected(
+                    metadata,
+                    q,
+                    indexer_intermediates,
+                    is_generation=is_generation,
+                )
             preserve_mtp_topk = metadata.in_mtp_draft_loop and self.indexer.mtp_index_share
-            if shared_topk_indices is not None and not preserve_mtp_topk:
+            if (
+                shared_topk_indices is not None
+                and not preserve_mtp_topk
+                and not (
+                    is_generation
+                    and metadata.skip_shared_topk_copy(
+                        self.get_local_layer_idx(metadata),
+                        topk_indices.shape,
+                        group_remap=_GROUP_REMAP,
+                    )
+                )
+            ):
                 shared_topk_indices[
                     phase_start : phase_start + topk_indices.shape[0],
                     : topk_indices.shape[1],
                 ].copy_(topk_indices)
 
+        if self.sparse_params.enable_kv_cache_offload:
+            if not is_generation:
+                raise NotImplementedError(
+                    "DSA KV cache offload runs decode batches only; context requests reach "
+                    "an offloading worker through disaggregated KV transfer"
+                )
+            return self._sparse_offload_arena_indices(topk_indices, metadata, forward_args), None
+
         local_layer_idx = self.get_local_layer_idx(metadata)
-        kv_cache_dtype = getattr(metadata.kv_cache_manager, "dtype", None)
-        if kv_cache_dtype == tensorrt_llm.bindings.DataType.NVFP4 and not is_generation:
-            metadata._ensure_pool_view_cached()
-            page_index_scale, layer_offset = (
-                metadata.kv_cache_manager.get_primary_pool_page_index_params(local_layer_idx)
+        is_nvfp4_layer = _layer_uses_nvfp4_kv_cache(metadata.kv_cache_manager, local_layer_idx)
+        if is_nvfp4_layer and not is_generation:
+            metadata._ensure_pool_view_cached(local_layer_idx=local_layer_idx)
+            pool: _PageIndexProvider = metadata.kv_cache_manager
+            page_index_scale, layer_offset = pool.get_primary_pool_page_index_params(
+                local_layer_idx
             )
             total_kv_tokens = metadata.num_ctx_mla_kv_tokens
             if total_kv_tokens <= 0:
@@ -229,13 +349,54 @@ class DSATrtllmAttention(TrtllmAttention):
                 metadata.kv_cache_manager.mla_kv_cache_residual_dim,
                 metadata._cached_num_pool_tokens,
             )
+            if metadata.has_mixed_precision_high_rows:
+                overlay_mixed_precision_high_rows(
+                    self,
+                    metadata,
+                    topk_indices,
+                    metadata._cached_req_idx_ctx,
+                    compact_indices,
+                    scratch,
+                    shared_rows=True,
+                )
             metadata.nvfp4_mla_context_fp8_scratch = scratch
             forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr = scratch.data_ptr()
             return compact_indices, None
 
-        topk_indices_global = self._remap_topk_to_global(topk_indices, metadata, is_generation)
+        if fused_remap is not None and fused_remap.get("done"):
+            topk_indices_global = topk_indices
+        elif prepared_remap_args is not None:
+            topk_indices_global = self._remap_topk_to_global(
+                topk_indices,
+                metadata,
+                is_generation,
+                prepared_remap_args=prepared_remap_args,
+            )
+        else:
+            topk_indices_global = self._remap_topk_to_global(topk_indices, metadata, is_generation)
 
-        if kv_cache_dtype == tensorrt_llm.bindings.DataType.NVFP4:
+        if metadata.has_mixed_precision_high_rows:
+            manager: KVCacheManagerV2 = metadata.kv_cache_manager
+            if manager.mixed_precision_low_dtype == manager.mixed_precision_high_dtype:
+                # Cold-page window: a selected token the high layer holds is read from its row.
+                requests = (
+                    metadata.req_idx_per_token[metadata.num_ctx_tokens : metadata.num_tokens]
+                    if is_generation
+                    else metadata._cached_req_idx_ctx
+                )
+                return (
+                    mixed_precision_high_row_indices(
+                        metadata, self, topk_indices, topk_indices_global, requests
+                    ),
+                    None,
+                )
+
+        if is_nvfp4_layer:
+            if prims_ts_reads_nvfp4_mla_records(metadata, self):
+                # PrimTS dequantizes the selected records itself; it takes the global rows.
+                return topk_indices_global, None
+            # Metadata leaves these rows out when it expects PrimTS to read the records.
+            metadata.ensure_nvfp4_mla_generation_buffers()
             scratch = metadata.nvfp4_mla_fp8_scratch
             compact_indices = metadata.nvfp4_mla_compact_indices
             if scratch is None or compact_indices is None:
@@ -259,18 +420,210 @@ class DSATrtllmAttention(TrtllmAttention):
                 metadata.kv_cache_manager.mla_kv_cache_residual_dim,
                 metadata._cached_num_pool_tokens,
             )
+            if metadata.has_mixed_precision_high_rows:
+                overlay_mixed_precision_high_rows(
+                    self,
+                    metadata,
+                    topk_indices,
+                    metadata.req_idx_per_token[metadata.num_ctx_tokens : metadata.num_tokens],
+                    compact_indices,
+                    scratch,
+                )
             # Static sparse MLA treats indices as offsets from kvPtr. Feed it
             # compact offsets and the FP8 scratch base; TRTLLMGen is unchanged.
             forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr = scratch.data_ptr()
             return compact_indices, None
 
+        if metadata.has_mixed_precision_high_rows:
+            kv_cache_dtype = getattr(metadata.kv_cache_manager, "dtype", None)
+            raise NotImplementedError(
+                f"No DSA read path for mixed-precision high rows with a {kv_cache_dtype} pool"
+            )
         return topk_indices_global, None
+
+    def _sparse_offload_arena_indices(
+        self,
+        topk_indices: torch.Tensor,
+        metadata: DSAtrtllmAttentionMetadata,
+        forward_args: AttentionForwardArgs,
+    ) -> torch.Tensor:
+        """Fetch this layer's selected history and return its latent arena rows.
+
+        The selection holds token ordinals in query order, one query per request.
+        History tokens come from the fetch, the token written this step from its
+        write row, and attention reads both through the layer's arena base. An
+        NVFP4 latent is first dequantized to FP8 scratch rows, and attention reads
+        those instead, as it does from the GPU-resident NVFP4 cache.
+        """
+        state = metadata.sparse_offload_state
+        if state is None or state.write_layer != self.layer_idx:
+            raise RuntimeError("Write this layer's latent row before sparse attention")
+        if metadata.num_contexts:
+            raise NotImplementedError("DSA KV cache offload runs decode batches only")
+        num_tokens = topk_indices.shape[0]
+        topk = metadata.sparse_mla_topk
+        topk_indices = topk_indices[:, :topk]
+        request_indices = metadata.req_idx_per_token[:num_tokens]
+        kv_lengths = metadata.kv_lens_cuda[: metadata.num_seqs]
+        manager: DSACacheManagerV2 = metadata.kv_cache_manager
+        descriptor = state.layers[self.layer_idx]
+        if getattr(metadata, "sparse_offload_fetch_pending", None) == self.layer_idx:
+            metadata.sparse_offload_fetch_event.wait()
+            fetched = state.fetched_indices[len(descriptor.buffer_ids)]
+            metadata.sparse_offload_fetch_pending = None
+        else:
+            fetched = manager.fetch_sparse_indices(
+                state, self.layer_idx, topk_indices, request_indices, kv_lengths
+            )
+        data_index = descriptor.data_buffer_index
+        # Both paths resolve buffers whose arena indices coincide once, into one slice, so
+        # the data buffer is read at its slot rather than at its own position.
+        data_slot = state.out_slots[self.layer_idx][data_index]
+        indices = merge_sparse_arena_indices(
+            topk_indices,
+            request_indices,
+            state.batch_rows,
+            state.active_request_count,
+            kv_lengths,
+            state.history_lengths,
+            fetched[:, data_slot, :],
+            state.write_indices[len(descriptor.buffer_ids)][:, data_slot],
+            metadata.sparse_offload_attn_indices[:num_tokens],
+            unit_tokens=descriptor.unit_tokens,
+            coverage=state.coverage,
+        )
+        if state.nvfp4_scratch is None:
+            forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr = (
+                descriptor.arena_base_addresses[data_index]
+            )
+            return indices
+        # The data and scale arenas share their rows, so one index reads both. The
+        # gather replaces each arena row with its FP8 scratch row, -1 staying -1.
+        data_rows, scale_rows = manager.get_sparse_latent_nvfp4_arenas(self.layer_idx)
+        scratch = state.nvfp4_scratch[:num_tokens]
+        torch.ops.trtllm.nvfp4_mla_kv_cache_gather_direct(
+            data_rows,
+            scale_rows,
+            indices,
+            scratch,
+            self._nvfp4_mla_kv_scale_quant_orig,
+            metadata.kv_cache_manager.mla_kv_cache_residual_dim,
+            data_rows.shape[0],
+        )
+        forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr = scratch.data_ptr()
+        return indices
+
+    def prepare_sparse_write(self, metadata: DSAtrtllmAttentionMetadata) -> None:
+        """Overlap this layer's write mapping with its independent projections."""
+        if not self.sparse_params.enable_kv_cache_offload or not do_multi_stream():
+            return
+        stream = metadata.sparse_offload_stream
+        if stream is None:
+            return
+        pending = metadata.sparse_offload_write_pending
+        if pending == self.layer_idx:
+            return
+        if pending is not None:
+            raise RuntimeError("The preceding sparse write mapping has not been consumed")
+        metadata.sparse_offload_start_event.record()
+        with torch.cuda.stream(stream):
+            metadata.sparse_offload_start_event.wait()
+            self._prepare_sparse_write_mapping(metadata)
+            metadata.sparse_offload_write_event.record()
+        metadata.sparse_offload_write_pending = self.layer_idx
+
+    def prefetch_next_sparse_history(self, metadata: DSAtrtllmAttentionMetadata) -> None:
+        """Fetch the next shared-indexer layer during the current layer's MLP.
+
+        Call after this layer's attention consumes the shared offload scratch.
+        A shared layer already has its top-k; its reservation protects the new
+        token's row while the history fetch runs independently of its writer.
+        The writer joins reservation, and attention joins the fetch.
+        """
+        if not self.sparse_params.enable_kv_cache_offload or not do_multi_stream():
+            return
+        layer_idx = metadata.sparse_offload_next_shared_layer.get(self.layer_idx)
+        if layer_idx is None or metadata.sparse_offload_stream is None:
+            return
+        if (
+            metadata.sparse_offload_write_pending is not None
+            or metadata.sparse_offload_fetch_pending is not None
+        ):
+            raise RuntimeError("The preceding sparse offload work has not been consumed")
+        metadata.sparse_offload_start_event.record()
+        with torch.cuda.stream(metadata.sparse_offload_stream):
+            metadata.sparse_offload_start_event.wait()
+            self._prepare_sparse_write_mapping(metadata, layer_idx)
+            metadata.sparse_offload_write_event.record()
+            manager: DSACacheManagerV2 = metadata.kv_cache_manager
+            manager.fetch_sparse_indices(
+                metadata.sparse_offload_state,
+                layer_idx,
+                metadata.shared_topk_indices[: metadata.num_tokens, : metadata.sparse_mla_topk],
+                metadata.req_idx_per_token[: metadata.num_tokens],
+                metadata.kv_lens_cuda[: metadata.num_seqs],
+            )
+            metadata.sparse_offload_fetch_event.record()
+        metadata.sparse_offload_write_pending = layer_idx
+        metadata.sparse_offload_fetch_pending = layer_idx
+
+    def _prepare_sparse_write_mapping(
+        self, metadata: DSAtrtllmAttentionMetadata, layer_idx: Optional[int] = None
+    ) -> None:
+        """Publish the reserved arena rows and the writer's one-token page table."""
+        if layer_idx is None:
+            layer_idx = self.layer_idx
+        state = metadata.sparse_offload_state
+        manager: DSACacheManagerV2 = metadata.kv_cache_manager
+        write_indices = manager.prepare_sparse_write_indices(state, layer_idx)
+        descriptor = state.layers[layer_idx]
+        # At the slot: the write resolves coinciding buffers once, as the fetch does.
+        data_slot = state.out_slots[layer_idx][descriptor.data_buffer_index]
+        write_rows = gather_sparse_batch_rows(
+            write_indices[:, data_slot],
+            state.batch_rows,
+            out=metadata.sparse_latent_block_offsets[0, :, 0, 0],
+        )
+        metadata.sparse_latent_write_slots.copy_((write_rows >= 0).to(torch.int32) - 1)
+
+    def mla_rope_generation(
+        self,
+        fused_q: Optional[torch.Tensor],
+        q_pe: Optional[torch.Tensor],
+        latent_cache: torch.Tensor,
+        metadata: DSAtrtllmAttentionMetadata,
+        *args,
+        **kwargs,
+    ) -> None:
+        """Store the new latent row in the layer's arena when the latent is offloaded."""
+        state = getattr(metadata, "sparse_offload_state", None)
+        if not self.sparse_params.enable_kv_cache_offload or state is None:
+            return super().mla_rope_generation(
+                fused_q, q_pe, latent_cache, metadata, *args, **kwargs
+            )
+        manager: DSACacheManagerV2 = metadata.kv_cache_manager
+        if getattr(metadata, "sparse_offload_write_pending", None) == self.layer_idx:
+            metadata.sparse_offload_write_event.wait()
+            metadata.sparse_offload_write_pending = None
+        else:
+            self._prepare_sparse_write_mapping(metadata)
+        num_tokens = latent_cache.shape[0]
+        write_slots = metadata.sparse_latent_write_slots[:num_tokens]
+        pool_pointers, pool_mapping = manager.get_sparse_latent_write_pool(self.layer_idx)
+        kwargs["latent_write_target"] = MlaLatentWriteTarget(
+            block_offsets=metadata.sparse_latent_block_offsets,
+            pool_pointers=pool_pointers,
+            pool_mapping=pool_mapping,
+            write_slots=write_slots,
+        )
+        return super().mla_rope_generation(fused_q, q_pe, latent_cache, metadata, *args, **kwargs)
 
     def _remap_topk_to_global(
         self,
         topk_indices: torch.Tensor,
         metadata: DSAtrtllmAttentionMetadata,
         is_generation: bool,
+        prepared_remap_args: Optional[Tuple[torch.Tensor, torch.Tensor, int, int, int]] = None,
     ) -> torch.Tensor:
         """Convert this layer's local top-k to global pool indices.
 
@@ -291,6 +644,22 @@ class DSATrtllmAttention(TrtllmAttention):
             if grouped is not None:
                 return grouped
 
+        if is_generation and self.indexer is None:
+            metadata.check_shared_topk_fallback(local_layer_idx)
+        if prepared_remap_args is not None:
+            assert topk_indices.dtype == torch.int32
+            req_idx, block_table, tokens_per_block, stride_factor, layer_offset = (
+                prepared_remap_args
+            )
+            return torch.ops.trtllm.convert_req_index_to_global(
+                req_idx,
+                block_table,
+                topk_indices,
+                tokens_per_block,
+                topk_indices.shape[1],
+                stride_factor,
+                layer_offset,
+            )
         topk_indices_global, _ = transform_local_topk_and_prepare_pool_view(
             topk_indices, metadata, local_layer_idx, is_generation
         )
@@ -331,15 +700,14 @@ class DSATrtllmAttention(TrtllmAttention):
                 struct["group_layer_ids"][leader],
                 struct["group_scale"][leader],
                 is_generation,
+                local_layer_idx=local_layer_idx,
             )
             metadata._group_remap_batched[leader] = batched
         else:
             # Shared layer: read the leader's precomputed batch. The batch is
             # cleared at every step boundary, so a present entry is from this
             # forward; still require it to match this layer's group slot and
-            # top-k shape, and otherwise fall back to the per-layer path. This
-            # makes any leader/follower ordering or shape mismatch a safe
-            # per-layer fallback rather than a stale/out-of-bounds read.
+            # top-k shape. A fallback is valid only if the leader published local TopK.
             batched = metadata._group_remap_batched.get(leader, None)
             if (
                 batched is None
@@ -347,6 +715,7 @@ class DSATrtllmAttention(TrtllmAttention):
                 or batched.shape[1:] != topk_indices.shape
             ):
                 return None
+            metadata._ensure_pool_view_cached(local_layer_idx=local_layer_idx)
 
         return batched[slot]
 
@@ -402,7 +771,7 @@ class DSATrtllmAttention(TrtllmAttention):
             metadata.kv_cache_manager.kv_cache_pool_pointers,
             metadata.kv_cache_manager.kv_cache_pool_mapping,
             self._nvfp4_mla_kv_scale_orig_quant
-            if metadata.kv_cache_manager.dtype == tensorrt_llm.bindings.DataType.NVFP4
+            if _layer_uses_nvfp4_kv_cache(metadata.kv_cache_manager, local_layer_idx)
             else None,
             metadata.kv_cache_manager.mla_kv_cache_residual_dim,
             local_layer_idx,

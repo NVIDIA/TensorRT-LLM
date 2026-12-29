@@ -98,6 +98,10 @@ MODEL_INFO = {
         "display_name": "Llama 4 Scout (FP8)",
         "url": "https://huggingface.co/nvidia/Llama-4-Scout-17B-16E-Instruct-FP8",
     },
+    "moonshotai/Kimi-K3.1-Pro": {
+        "display_name": "Kimi K3.1 Pro (MXFP4)",
+        "url": "https://huggingface.co/moonshotai/Kimi-K3.1-Pro",
+    },
     "nvidia/Kimi-K2-Thinking-NVFP4": {
         "display_name": "Kimi-K2-Thinking (NVFP4)",
         "url": "https://huggingface.co/nvidia/Kimi-K2-Thinking-NVFP4",
@@ -105,6 +109,10 @@ MODEL_INFO = {
     "MiniMaxAI/MiniMax-M3-MXFP8": {
         "display_name": "MiniMax-M3 (MXFP8)",
         "url": "https://huggingface.co/MiniMaxAI/MiniMax-M3-MXFP8",
+    },
+    "MiniMaxAI/MiniMax-M3.1-Flash": {
+        "display_name": "MiniMax-M3.1-Flash (NVFP4)",
+        "url": "https://huggingface.co/MiniMaxAI/MiniMax-M3.1-Flash",
     },
 }
 
@@ -184,9 +192,18 @@ def _serve_command(model: str, config_path: str) -> str:
 
 def build_curated_rows(yaml_path: Path) -> list[CuratedRow]:
     """Parse curated recipe YAML and return CuratedRow entries for JSON serialization."""
-    curated_list = CuratedRecipeList.from_yaml(Path(yaml_path))
+    lookup = Path(yaml_path).resolve()
+    curated_list = CuratedRecipeList.from_yaml(lookup)
+    # The checkout supplying the lookup can differ from the installed database module.
+    repo_root = lookup.parents[3] if lookup.match("examples/configs/curated/*") else REPO_ROOT
     rows: list[CuratedRow] = []
     for entry in curated_list:
+        # These recipes need setup beyond the selector's one-line command.
+        if entry.recipe_page:
+            for path in (entry.recipe_page, entry.config_path):
+                if not (repo_root / path).is_file():
+                    raise ValueError(f"Missing recipe file: {path}")
+            continue
         if entry.disagg:
             continue
         model_display_name, model_url = _model_display_and_url(entry.model)

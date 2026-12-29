@@ -24,16 +24,19 @@ import re
 import sqlite3
 import tempfile
 from collections import defaultdict
+from fnmatch import fnmatchcase
 from html import escape
 
 import click
 
 from cbts.coverage.collection.compact_db import SCHEMA_VERSION, canonicalize_path, merge_databases
+from cbts.coverage.collection.multi_node import junit_multi_node_cases, rank_completeness
+from cbts.coverage.collection.pystart import read_source_config
 
 
-def canon(path: str) -> str:
-    """Collapse an absolute install/src path to the ``tensorrt_llm/...`` product-relative form."""
-    return canonicalize_path(path)
+def canon(path: str, repository_root: str | None = None) -> str:
+    """Collapse an absolute install/src path to the repository-relative form."""
+    return canonicalize_path(path, repository_root)
 
 
 def merge_to_sqlite(pattern: str, out_path: str) -> tuple[sqlite3.Connection, int]:
@@ -45,10 +48,11 @@ def merge_to_sqlite(pattern: str, out_path: str) -> tuple[sqlite3.Connection, in
 
 
 def _collect_defs(node: ast.AST, prefix: str, rel: str, funcs: set[tuple[str, str]]) -> None:
-    """Record functions/methods reachable through class and control-flow nesting (matches PY_START co_qualname)."""
+    """Record functions/methods reachable through class, closure and control flow (matches PY_START co_qualname)."""
     for child in ast.iter_child_nodes(node):
         if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
             funcs.add((rel, prefix + child.name))
+            _collect_defs(child, f"{prefix}{child.name}.<locals>.", rel, funcs)
         elif isinstance(child, ast.ClassDef):
             _collect_defs(child, f"{prefix}{child.name}.", rel, funcs)
         else:
@@ -58,12 +62,26 @@ def _collect_defs(node: ast.AST, prefix: str, rel: str, funcs: set[tuple[str, st
 def enumerate_defs(source_root: str) -> tuple[set[str], set[tuple[str, str]]]:
     """Return (coverable_files, funcs) for the coverage-rate denominator, matching what the tracker records."""
     funcs: set[tuple[str, str]] = set()
-    for dirpath, _dirs, names in os.walk(source_root):
+    patterns = read_source_config().get("run", "include", fallback="").split()
+    source_root = os.path.realpath(source_root)
+    repository_root = source_root
+    if os.path.basename(repository_root) == "tensorrt_llm":
+        repository_root = os.path.dirname(repository_root)
+    top_levels = {pattern.split("/", 1)[0] for pattern in patterns}
+    # A wildcard before the first slash can match files in any subtree.
+    prune_top_level = bool(patterns) and not any(
+        char in top for top in top_levels for char in "*?["
+    )
+    for dirpath, dirs, names in os.walk(source_root):
+        if dirpath == repository_root and prune_top_level:
+            dirs[:] = [name for name in dirs if name in top_levels]
         for nm in names:
             if not nm.endswith(".py"):
                 continue
             full = os.path.join(dirpath, nm)
-            rel = canon(os.path.abspath(full))
+            rel = canon(os.path.abspath(full), repository_root)
+            if patterns and not any(fnmatchcase(rel, pattern) for pattern in patterns):
+                continue
             try:
                 tree = ast.parse(open(full, encoding="utf-8").read())
             except (OSError, SyntaxError):
@@ -145,6 +163,8 @@ def write_html_tree(
     h.append(
         f"<p>{n_tests} tests · {len(files)} product files touched · {n_data_files} data files merged.</p>"
     )
+    if os.path.exists(os.path.join(out_dir, "multi_node_ranks.json")):
+        h.append("<p><a href='multi_node_ranks.json'>Multi-node rank completeness</a></p>")
     if rate_line:
         h.append(f"<p><b>{escape(rate_line)}</b></p>")
     for d in sorted(by_dir):
@@ -198,7 +218,26 @@ def write_json(con: sqlite3.Connection, out_path: str) -> None:
         f.write("}")
 
 
+def write_summary_html(
+    out_dir: str, rate_line: str, n_tests: int, n_files: int, n_data_files: int
+) -> None:
+    """Keep the summary member consumed by coverage publishing and history readers."""
+    os.makedirs(out_dir, exist_ok=True)
+    parts = [
+        "<!doctype html><meta charset='utf-8'><title>CBTS coverage</title>",
+        "<h1>CBTS function-level coverage (PY_START)</h1>",
+        f"<p>{n_tests} tests · {n_files} product files touched · {n_data_files} data files merged.</p>",
+    ]
+    if rate_line:
+        parts.append(f"<p><b>{escape(rate_line)}</b></p>")
+    with open(os.path.join(out_dir, "index.html"), "w", encoding="utf-8") as output:
+        output.write("\n".join(parts))
+
+
 @click.command("pystart-report", context_settings={"help_option_names": ["-h", "--help"]})
+@click.option(
+    "--expected-junit", default=None, help="glob of JUnit XMLs to detect missing multi-node cases"
+)
 @click.option(
     "--glob",
     "glob_pattern",
@@ -209,16 +248,27 @@ def write_json(con: sqlite3.Connection, out_path: str) -> None:
 @click.option(
     "--out-dir",
     default=None,
-    help="directory for the split HTML report (index + per-file pages)",
+    help="directory for the summary HTML; add --full-html for per-file pages",
 )
+@click.option("--full-html", is_flag=True, help="also generate the full per-file HTML report")
 @click.option("--out-json", default=None, help="optional full per-test -> [file::qualname] map")
 @click.option(
     "--source-root",
     default=None,
-    help="product tree (…/tensorrt_llm); when given, compute file/function coverage rate",
+    help="source tree; when given, compute file/function coverage rate",
 )
-def main(glob_pattern, out_sqlite, out_dir, out_json, source_root):
+def main(
+    glob_pattern: str,
+    out_sqlite: str | None,
+    out_dir: str | None,
+    full_html: bool,
+    out_json: str | None,
+    source_root: str | None,
+    expected_junit: str | None,
+) -> None:
     """Merge compact CBTS coverage databases into a compact touch DB and reports."""
+    if full_html and not out_dir:
+        raise click.UsageError("--full-html requires --out-dir")
     # Merge into a SQLite DB (bounded memory): --out-sqlite directly, else a unique per-invocation temp file.
     keep = out_sqlite is not None
     if keep:
@@ -242,17 +292,30 @@ def main(glob_pattern, out_sqlite, out_dir, out_json, source_root):
         f"{n_tests} tests, {n_files} product files, {n_funcs} functions touched"
     )
 
-    # Completeness: a (test, stage) is safe to skip only if it passed and every expected
-    # process saved (saved_procs >= expected_workers + 1, the +1 being the coordinator).
+    # Completeness: a (test, stage) is safe to skip only if it passed and is untainted.
     n_meta = con.execute("SELECT COUNT(*) FROM test_case_meta WHERE test != ''").fetchone()[0]
     n_unsafe = con.execute(
         "SELECT COUNT(*) FROM test_case_meta WHERE test != '' AND "
-        "(outcome IS NULL OR outcome != 'passed' OR saved_procs < expected_workers + 1)"
+        "(outcome IS NULL OR outcome != 'passed' OR tainted != 0)"
     ).fetchone()[0]
     print(
         f"CBTS completeness: {n_meta} (test, stage) rows, "
-        f"{n_unsafe} not safe to skip (non-passed or saved_procs < expected_workers + 1)"
+        f"{n_unsafe} not safe to skip (non-passed or tainted)"
     )
+
+    expected = (
+        junit_multi_node_cases(glob.glob(expected_junit, recursive=True)) if expected_junit else ()
+    )
+    rank_audit = rank_completeness(con, expected)
+    if rank_audit:
+        complete = sum(item["complete"] for item in rank_audit)
+        print(f"CBTS multi-node ranks: {complete}/{len(rank_audit)} complete (test, stage) rows")
+        for item in rank_audit:
+            print(f"CBTS ranks: {json.dumps(item, sort_keys=True)}")
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+            with open(os.path.join(out_dir, "multi_node_ranks.json"), "w") as report:
+                json.dump(rank_audit, report, indent=2)
 
     meta = {
         "schema_version": SCHEMA_VERSION,
@@ -294,7 +357,10 @@ def main(glob_pattern, out_sqlite, out_dir, out_json, source_root):
         write_json(con, out_json)
         print(f"wrote {out_json}")
     if out_dir:
-        write_html_tree(out_dir, con, rate_line, n_tests, n_data_files)
+        if full_html:
+            write_html_tree(out_dir, con, rate_line, n_tests, n_data_files)
+        else:
+            write_summary_html(out_dir, rate_line, n_tests, n_files, n_data_files)
         print(f"wrote {out_dir}/index.html")
 
     con.close()

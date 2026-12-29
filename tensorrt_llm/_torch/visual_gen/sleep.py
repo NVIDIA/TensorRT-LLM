@@ -15,7 +15,7 @@
 
 """Process-local backing for an idle diffusion pipeline's GPU allocations."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from threading import Condition, Lock, get_ident
 from typing import Literal, TypeAlias
@@ -36,7 +36,13 @@ class PipelineSleepManager:
     not drain an external scheduler or preserve a terminated process.
     """
 
-    def __init__(self, restore_mode: SleepRestoreMode, device: torch.device) -> None:
+    def __init__(
+        self,
+        restore_mode: SleepRestoreMode,
+        device: torch.device,
+        *,
+        release_host_backup: bool = False,
+    ) -> None:
         if restore_mode not in ("CPU", "PINNED"):
             raise ValueError("Pipeline sleep requires CPU or PINNED memory backing")
         self._mode = virtual_memory.RestoreMode[restore_mode]
@@ -50,6 +56,7 @@ class PipelineSleepManager:
         self._condition = Condition()
         self._transition_lock = Lock()
         self._generation_thread: int | None = None
+        self._release_backup_on_wake = release_host_backup
 
     @contextmanager
     def loading(self) -> Iterator[None]:
@@ -99,7 +106,7 @@ class PipelineSleepManager:
             if self._generation_thread == get_ident():
                 raise RuntimeError("Cannot sleep or wake from inside an active generation call")
 
-    def sleep(self) -> None:
+    def sleep(self, *, on_drained: Callable[[], None] | None = None) -> None:
         """Stop admission, wait for generation, then back up and release GPU memory."""
         self._reject_generation_callback()
         with self._transition_lock:
@@ -108,11 +115,14 @@ class PipelineSleepManager:
                     return
                 self.ensure_awake()
                 self._state = "sleeping"
+                self._condition.notify_all()
             try:
                 with self._condition:
                     self._condition.wait_for(lambda: self._generation_thread is None)
                 with torch.cuda.device(self._device):
                     torch.cuda.synchronize(self._device)
+                    if on_drained is not None:
+                        on_drained()
                     self._released_blobs = virtual_memory.release_with_tag(self._tag)
                     if self._released_blobs == 0:
                         raise RuntimeError("No sleep-managed GPU allocations were captured")
@@ -144,6 +154,8 @@ class PipelineSleepManager:
                             f"expected {self._released_blobs}"
                         )
                     torch.cuda.synchronize(self._device)
+                    if self._release_backup_on_wake:
+                        virtual_memory.release_host_backups_with_tag(self._tag)
                 with self._condition:
                     self._state = "awake"
             finally:

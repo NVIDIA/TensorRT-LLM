@@ -157,7 +157,7 @@ def resize_cubic_u8(frames: torch.Tensor, dst_w: int, dst_h: int) -> torch.Tenso
     ytaps, ycoef = _cubic_axis(dst_h, H)
 
     f = frames.to(torch.int32)
-    h = sum(
+    h: torch.Tensor = sum(
         f.index_select(2, _dev_idx(t, dev)) * _dev_idx(a, dev)[None, None, :, None]
         for t, a in zip(xtaps, xcoef)
     )

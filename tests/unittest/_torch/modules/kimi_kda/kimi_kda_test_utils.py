@@ -24,12 +24,14 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from functools import partial
 from typing import Optional, Tuple
 
 import torch
 from einops import rearrange
 from fla.modules import FusedRMSNormGated, ShortConvolution
-from fla.ops.kda import chunk_kda, fused_recurrent_kda
+from fla.ops.kda import chunk_kda
+from test_common.fla_utils import fused_recurrent_kda_reference as kda_reference
 from torch import nn
 
 from tensorrt_llm._torch.modules.kimi_kda.kimi_kda_mixer import KimiKDALinearAttention
@@ -199,14 +201,18 @@ class KimiKDAReference(nn.Module):
         self,
         hidden_states: torch.Tensor,
         cu_seqlens: Optional[torch.Tensor] = None,
+        *,
+        use_recurrent_kda: bool = False,
     ) -> torch.Tensor:
-        """Prefill forward matching HF ``KimiDeltaAttention.forward`` in chunk mode.
+        """Prefill forward matching HF ``KimiDeltaAttention.forward``.
 
         Parameters
         ----------
         hidden_states : ``(B, T, hidden_size)`` for equal-length prefill or
             ``(1, sum(seq_lens), hidden_size)`` when ``cu_seqlens`` is given.
         cu_seqlens : optional cumulative sequence lengths for varlen inputs.
+        use_recurrent_kda : use FLA's recurrent kernel to evaluate the same
+            recurrence without autotuning the chunk kernels.
 
         Returns
         -------
@@ -248,10 +254,14 @@ class KimiKDAReference(nn.Module):
         v = rearrange(v, "... (h d) -> ... h d", d=self.head_dim)
 
         lower_bound = self.gate_lower_bound
-        safe_gate = lower_bound is not None
+        prefill = (
+            kda_reference
+            if use_recurrent_kda
+            else partial(chunk_kda, safe_gate=lower_bound is not None)
+        )
         scale = self.head_k_dim**-0.5
 
-        o, _final_state = chunk_kda(
+        o, _final_state = prefill(
             q=q,
             k=k,
             v=v,
@@ -265,7 +275,6 @@ class KimiKDAReference(nn.Module):
             use_qk_l2norm_in_kernel=True,
             use_gate_in_kernel=True,
             use_beta_sigmoid_in_kernel=True,
-            safe_gate=safe_gate,
             lower_bound=lower_bound,
             state_v_first=True,
             cu_seqlens=cu_seqlens,
@@ -320,7 +329,7 @@ class KimiKDAReference(nn.Module):
         k = rearrange(k, "... (h d) -> ... h d", d=self.head_k_dim)
         v = rearrange(v, "... (h d) -> ... h d", d=self.head_dim)
 
-        o, new_recurrent = fused_recurrent_kda(
+        o, new_recurrent = kda_reference(
             q=q,
             k=k,
             v=v,

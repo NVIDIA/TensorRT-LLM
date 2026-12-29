@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -606,6 +606,22 @@ extern "C"
     {
         TLLM_CHECK(config);
         return std::make_unique<MooncakeTransferAgent>(*config);
+    }
+
+    bool initMooncakeWrapperThreadLoggerWithoutCuda(int level, int rank) noexcept
+    {
+        try
+        {
+            common::Logger::ThreadInitConfig cfg{};
+            cfg.level = static_cast<common::Logger::Level>(level);
+            cfg.rank = rank;
+            common::Logger::ensureCurrentThreadInitializedWithoutCuda(cfg);
+            return true;
+        }
+        catch (...)
+        {
+            return false;
+        }
     }
 }
 

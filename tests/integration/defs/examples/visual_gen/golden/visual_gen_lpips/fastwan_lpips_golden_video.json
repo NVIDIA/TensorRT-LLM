@@ -1,7 +1,14 @@
 {
   "video": "fastwan_lpips_golden_video.mp4",
   "model": "FastWan2.2-TI2V-5B-FullAttn-Diffusers",
-  "source": "FastVideo VideoGenerator (trusted reference)",
+  "source": "TensorRT-LLM WanDMDPipeline",
+  "trtllm_version": "1.4.0rc9",
+  "trtllm_commit": "6e7157726a19771755c4a26a7679c0ef41e3c683",
+  "gpu": "NVIDIA B200",
+  "attention_backend": "VANILLA",
+  "torch_compile": false,
+  "torch_compiler_stance": "force_eager",
+  "sha256": "9575a0e0edbbccf13ff1b212bbc3edda98e4fbbc55d70a34499bdfc24279a43a",
   "prompt": "A red fox walking through snow",
   "negative_prompt": "",
   "height": 704,
@@ -12,5 +19,40 @@
   "seed": 42,
   "frame_rate": 24.0,
   "lpips_net": "alex",
-  "lpips_threshold": 0.05
+  "lpips_threshold": 0.05,
+  "torch_version": "2.15.0a0+fd23299d96.nv26.11",
+  "diffusers_version": "0.41.0",
+  "deterministic_algorithms": true,
+  "precision": {
+    "checkpoint_stored_dtype": "bfloat16",
+    "time_embedder": "torch.float32",
+    "output_normalization_input": "float32",
+    "float32_matmul_precision": "high",
+    "tf32_override": "1"
+  },
+  "reference_validation": {
+    "implementation": "Diffusers WanTransformer3DModel in the same DMD loop with identical seeded inputs and VAE",
+    "diffusers_version": "0.41.0",
+    "reference_source_sha256": "e435da942f759c53d0d7a1c3d48db2811b203fcbe1ac38d832dcd1e8a4cb01eb",
+    "reference_video_sha256": "5de6da3e30584eb25160432594963e799fa18af828ceb577e3b6cc8dd0a2aaf1",
+    "lpips_net": "alex",
+    "lpips_score": 0.07075748592615128,
+    "legacy_reference_lpips_score": 0.1141049712896347,
+    "dmd_timesteps": [
+      1000,
+      757,
+      522
+    ],
+    "checkpoint_tensor_count": 825,
+    "same_input_prediction_cosines": [
+      0.9999769926071167,
+      0.9987528920173645,
+      0.9990591406822205
+    ],
+    "same_input_output_norm_max_abs": [
+      0.0,
+      0.0,
+      0.0
+    ]
+  }
 }

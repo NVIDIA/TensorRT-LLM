@@ -31,12 +31,16 @@ class _Cfg:
 
 
 def _has_supported_gpu() -> bool:
-    return torch.cuda.is_available() and torch.cuda.get_device_capability(0) in {(10, 0), (10, 3)}
+    return torch.cuda.is_available() and torch.cuda.get_device_capability(0) in {
+        (10, 0),
+        (10, 3),
+        (10, 7),
+    }
 
 
 pytestmark = pytest.mark.skipif(
     not _has_supported_gpu(),
-    reason="Kimi K3 FP8 projection is supported only on SM100/SM103",
+    reason="Kimi K3 FP8 projection is supported only on SM100/SM103/SM107",
 )
 
 
@@ -116,6 +120,10 @@ def test_fp8_packed_qkv_prefill_matches_separate_path_and_updates_state(
         has_initial_states=torch.tensor(has_initial_states, device="cuda", dtype=torch.bool),
         state_indices=slot_indices.to(torch.int32),
         query_start_loc=cu_seqlens.to(torch.int32),
+        kda_max_seqlen=0,
+        kda_cu_seqlens_cpu=None,
+        kda_seq_order=None,
+        kda_cu_chunks=None,
     )
     hidden = torch.randn(num_tokens, _Cfg.hidden_size, device="cuda", dtype=torch.bfloat16) * 0.05
     hidden_pristine = hidden.clone()

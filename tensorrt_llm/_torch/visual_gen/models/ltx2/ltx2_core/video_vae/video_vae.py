@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025–2026 Lightricks Ltd.
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
-# SPDX-License-Identifier: LicenseRef-LTX-2
+# SPDX-License-Identifier: Apache-2.0
 
 import logging
 from dataclasses import replace
@@ -326,6 +326,8 @@ def _make_decoder_block(
 
 class VideoDecoder(nn.Module):
     _DEFAULT_NORM_NUM_GROUPS = 32
+    _channel_reducing_blocks = ("compress_all",)
+    _make_decoder_block = staticmethod(_make_decoder_block)
 
     def __init__(
         self,
@@ -354,7 +356,7 @@ class VideoDecoder(nn.Module):
             block_config = block_params if isinstance(block_params, dict) else {}
             if block_name == "res_x_y":
                 feature_channels = feature_channels * block_config.get("multiplier", 2)
-            if block_name == "compress_all":
+            if block_name in self._channel_reducing_blocks:
                 feature_channels = feature_channels * block_config.get("multiplier", 1)
         self.conv_in = make_conv_nd(
             dims=convolution_dimensions,
@@ -371,7 +373,7 @@ class VideoDecoder(nn.Module):
             block_config = (
                 {"num_layers": block_params} if isinstance(block_params, int) else block_params
             )
-            block, feature_channels = _make_decoder_block(
+            block, feature_channels = self._make_decoder_block(
                 block_name=block_name,
                 block_config=block_config,
                 in_channels=feature_channels,
@@ -474,12 +476,12 @@ class VideoDecoder(nn.Module):
         splitters = [DEFAULT_SPLIT_OPERATION] * len(latent.shape)
         mappers = [DEFAULT_MAPPING_OPERATION] * len(latent.shape)
         if tiling_config is not None and tiling_config.spatial_config is not None:
-            cfg = tiling_config.spatial_config
+            spatial_cfg = tiling_config.spatial_config
             long_side = max(latent.shape[3], latent.shape[4])
 
             def enable_on_axis(axis_idx: int, factor: int) -> None:
-                size = cfg.tile_size_in_pixels // factor
-                overlap = cfg.tile_overlap_in_pixels // factor
+                size = spatial_cfg.tile_size_in_pixels // factor
+                overlap = spatial_cfg.tile_overlap_in_pixels // factor
                 axis_length = latent.shape[axis_idx]
                 lower_threshold = max(2, overlap + 1)
                 tile_size = max(lower_threshold, round(size * axis_length / long_side))

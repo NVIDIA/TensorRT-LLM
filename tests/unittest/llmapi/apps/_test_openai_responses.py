@@ -6,14 +6,18 @@ from openai.types.responses import (ResponseCompletedEvent,
                                     ResponseReasoningTextDeltaEvent,
                                     ResponseTextDeltaEvent)
 
-from ..test_llm import get_model_path
+from ..model_paths import get_model_path
 from .openai_server import RemoteOpenAIServer
 
 pytestmark = pytest.mark.threadleak(enabled=False)
 
 
 @pytest.fixture(scope="module",
-                params=["gpt_oss/gpt-oss-20b", "Qwen3/Qwen3-0.6B"])
+                params=[
+                    pytest.param("gpt_oss/gpt-oss-20b",
+                                 marks=pytest.mark.post_merge),
+                    "Qwen3/Qwen3-0.6B",
+                ])
 def model(request):
     return request.param
 

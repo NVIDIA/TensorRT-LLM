@@ -38,7 +38,6 @@ generation_servers:
   enable_chunked_prefill: true
   max_num_tokens: 4096
   max_seq_len: 10240
-  max_batch_size: 128
   # Eagle3 requires the overlap scheduler off. Cache settings must match the
   # context block or disagg KV transfer rejects the cacheState handshake.
   disable_overlap_scheduler: true

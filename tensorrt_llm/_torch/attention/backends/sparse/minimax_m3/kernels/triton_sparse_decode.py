@@ -117,13 +117,26 @@ def _dequant_nvfp4_rows(
     return values * scales
 
 
+# These arguments change 16-byte alignment or divisibility across eager mixed steps.
+# Keep total_q out of do_not_specialize so single-token decode keeps equal_to_1 folding.
+_DECODE_DYNAMIC_ALIGN_ARGS = [
+    "block_table_ptr",
+    "seq_lens",
+    "total_q",
+    "stride_l_c",
+]
+
+
 @triton.heuristics(
     {
         "BLOCK_SIZE_H": lambda args: max(16, triton.next_power_of_2(args["gqa_group_size"])),
         "BLOCK_SIZE_D": lambda args: triton.next_power_of_2(args["head_dim"]),
     }
 )
-@triton.jit(do_not_specialize=["decode_query_len"])
+@triton.jit(
+    do_not_specialize=["decode_query_len"],
+    do_not_specialize_on_alignment=_DECODE_DYNAMIC_ALIGN_ARGS,
+)
 def _gqa_sparse_decode_kernel(
     q_ptr,  # [total_q, num_heads, head_dim]
     k_ptr,  # paged K: [num_pages, num_kv_heads, page_size, head_dim (or /2 packed)]
@@ -397,7 +410,10 @@ def _gqa_sparse_decode_kernel(
         "BLOCK_SIZE_D": lambda args: triton.next_power_of_2(args["head_dim"]),
     }
 )
-@triton.jit(do_not_specialize=["decode_query_len"])
+@triton.jit(
+    do_not_specialize=["decode_query_len"],
+    do_not_specialize_on_alignment=_DECODE_DYNAMIC_ALIGN_ARGS,
+)
 def _gqa_sparse_decode_pair_kernel(
     q_ptr,  # [total_q, num_heads, head_dim]
     k_ptr,  # paged K: [num_pages, num_kv_heads, page_size, head_dim (or /2 packed)]
@@ -735,7 +751,7 @@ def _gqa_sparse_decode_pair_kernel(
 
 
 @triton.heuristics({"BLOCK_SIZE_D": lambda args: triton.next_power_of_2(args["head_dim"])})
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["stride_l_c"])
 def _merge_topk_attn_out_kernel(
     o_ptr,  # partials: [NUM_TOPK_CHUNKS, total_q, num_heads, head_dim]
     lse_ptr,  # partials (log2): [NUM_TOPK_CHUNKS, total_q, num_heads]
@@ -799,8 +815,8 @@ def resolve_num_topk_chunks(total_q: int, num_kv_heads: int, max_topk: int) -> i
     return 1 << (target.bit_length() - 1)
 
 
-# NVFP4 instructions are supported on both datacenter Blackwell targets.
-_SM100F_CAPABILITIES = ((10, 0), (10, 3))
+# NVFP4 instructions are supported on the datacenter Blackwell and Rubin targets.
+_SM100F_CAPABILITIES = ((10, 0), (10, 3), (10, 7))
 # Shape-specific tuning was measured on GB300 only. SM100 uses the defaults.
 _NVFP4_TUNED_CAPABILITIES = ((10, 3),)
 
@@ -1059,11 +1075,11 @@ def minimax_m3_sparse_attn_decode(
     nvfp4_args = (k_block_scale, v_block_scale, k_global_scale, v_global_scale)
     kv_nvfp4 = any(arg is not None for arg in nvfp4_args)
     scale_cols = head_dim // NVFP4_SF_VEC_SIZE
+    capability = torch.cuda.get_device_capability(q.device) if kv_nvfp4 else None
     if kv_nvfp4:
-        capability = torch.cuda.get_device_capability(q.device)
         if capability not in _SM100F_CAPABILITIES:
             raise NotImplementedError(
-                "MiniMax-M3 NVFP4 sparse decode requires SM100/SM103; "
+                "MiniMax-M3 NVFP4 sparse decode requires SM100/SM103/SM107; "
                 f"got SM{capability[0] * 10 + capability[1]}."
             )
         _check_nvfp4_inputs(k_paged, v_paged, nvfp4_args, head_dim=head_dim, scale_cols=scale_cols)

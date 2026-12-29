@@ -32,17 +32,33 @@ Two halves:
 """
 
 import base64
+import errno
+import ipaddress
 import json
 import os
+import socket
 import sys
 import types
+from pathlib import Path
+from typing import Optional
 
 import pytest
 
 __extra_import_path__ = ["~/tests/scripts/perf-sanity/cache_transceiver_precheck"]
 import run_precheck as rp
 
+pytestmark = pytest.mark.cpu_only
+
 KEY = b"k" * 32
+
+_DEEPSEEK_V4_CONFIGS = [
+    (suite, path)
+    for suite in ("perf", "perf-sanity")
+    for path in sorted(
+        (Path(rp.__file__).parents[2] / suite / "disaggregated").glob("*deepseek-v4*.yaml")
+    )
+]
+assert _DEEPSEEK_V4_CONFIGS, "No DeepSeek V4 disaggregated configurations found"
 
 
 # --------------------------------------------------------------------------- #
@@ -258,16 +274,104 @@ def _read_status(tmp_path, name):
 
 
 def test_recorder_pass(tmp_path):
-    rec = rp.StatusRecorder(str(tmp_path), "gen", 0, is_leader=True)
+    metadata = {"model_dir_resolved": True, "synthetic_kv_shape": False}
+    rec = rp.StatusRecorder(str(tmp_path), "gen", 0, is_leader=True, metadata=metadata)
+    metadata["model_dir_resolved"] = False
     rec.record("ctx_0", 1024, "PASS")
     text, doc = _read_status(tmp_path, "gen_0")
     assert text.startswith("RUNNING")  # not final yet: a SIGKILL must not read as PASS
     assert doc["overall"] == "RUNNING"
+    assert doc["model_dir_resolved"] is True
+    assert doc["synthetic_kv_shape"] is False
     rec.finalize(extra={"transceiver_runtime": "CPP"})
     text, doc = _read_status(tmp_path, "gen_0")
     assert text.startswith("PASS gen_0")
     assert doc["overall"] == "PASS"
     assert doc["transceiver_runtime"] == "CPP"
+    assert doc["model_dir_resolved"] is True
+    assert doc["synthetic_kv_shape"] is False
+
+
+@pytest.mark.parametrize(
+    "checkpoint,case_status,model_dir_resolved,synthetic_kv_shape",
+    [
+        ("unresolved", "INIT_ERROR", False, True),
+        ("gqa", "PASS", True, False),
+        ("sparse", "TIMEOUT", True, True),
+        ("malformed", "TRANSFER_ERROR", True, True),
+    ],
+)
+def test_runner_persists_checkpoint_metadata(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    checkpoint: str,
+    case_status: str,
+    model_dir_resolved: bool,
+    synthetic_kv_shape: bool,
+) -> None:
+    """Carry actual checkpoint resolution through successful and failed status writes."""
+    models_root = tmp_path / "models"
+    model_dir = models_root / "model"
+    if checkpoint != "unresolved":
+        model_dir.mkdir(parents=True)
+        hf_config = {
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+        }
+        if checkpoint == "sparse":
+            hf_config["index_head_dim"] = 128
+        config_text = "{" if checkpoint == "malformed" else json.dumps(hf_config)
+        (model_dir / "config.json").write_text(config_text)
+    monkeypatch.setenv("LLM_MODELS_ROOT", str(models_root))
+    config_path = tmp_path / "precheck.yaml"
+    config_path.write_text(
+        json.dumps(
+            {
+                "metadata": {"model_dir_name": "model"},
+                "hardware": {"gpus_per_node": 1, "num_ctx_servers": 1, "num_gen_servers": 1},
+                "worker_config": {
+                    role: {
+                        "tensor_parallel_size": 1,
+                        "cache_transceiver_config": {"backend": "NIXL"},
+                    }
+                    for role in ("ctx", "gen")
+                },
+            }
+        )
+    )
+    args = rp.parse_args(
+        [
+            "--role",
+            "gen",
+            "--server-idx",
+            "0",
+            "--config",
+            str(config_path),
+            "--work-dir",
+            str(tmp_path),
+        ]
+    )
+    plan, side = rp.load_plan(args)
+    monkeypatch.setitem(sys.modules, "mpi4py", types.SimpleNamespace(MPI=None))
+    runner = rp.PrecheckRunner(args, plan, side, types.SimpleNamespace(Get_rank=lambda: 0))
+    runner.recorder.record("ctx_0", 64, case_status, "example outcome")
+    _, doc = _read_status(tmp_path, "gen_0")
+    assert doc["overall"] == ("RUNNING" if case_status == "PASS" else "FAIL")
+    assert doc["model_dir_resolved"] is model_dir_resolved
+    assert doc["synthetic_kv_shape"] is synthetic_kv_shape
+    runner.recorder.finalize(
+        extra={"transceiver_runtime": "PYTHON", "kv_cache_manager": "V2", "per_gpu_bw_gbps": 2.5}
+    )
+    _, doc = _read_status(tmp_path, "gen_0")
+    assert doc["overall"] == ("PASS" if case_status == "PASS" else "FAIL")
+    assert doc["cases"][0]["status"] == case_status
+    assert doc["model_dir_resolved"] is model_dir_resolved
+    assert doc["synthetic_kv_shape"] is synthetic_kv_shape
+    assert doc["transceiver_runtime"] == "PYTHON"
+    assert doc["kv_cache_manager"] == "V2"
+    assert doc["per_gpu_bw_gbps"] == 2.5
 
 
 def test_recorder_failure_summary_first_line_only(tmp_path):
@@ -1427,12 +1531,56 @@ class TestInternalApiContract:
             json.dumps({"architectures": ["DeepseekV4ForCausalLM"]})
         )
         side = {
+            "architecture": "LlamaForCausalLM",
             "use_kv_cache_manager_v2": "auto",
             "parallel": {"tp": 1, "pp": 1, "cp": 1},
         }
         cache_cfg = api.CacheTransceiverConfig(backend="NIXL", transceiver_runtime="PYTHON")
 
         assert rp.resolve_model_prefs(str(model_dir), side, cache_cfg) is True
+
+    @pytest.mark.parametrize("role", ["ctx", "gen"])
+    @pytest.mark.parametrize(
+        "config_path",
+        [pytest.param(path, id=f"{suite}/{path.stem}") for suite, path in _DEEPSEEK_V4_CONFIGS],
+    )
+    def test_deepseek_v4_declared_architecture_without_checkpoint(
+        self, api: object, tmp_path: Path, role: str, config_path: Path
+    ) -> None:
+        """All DeepSeek V4 disagg configurations resolve V2/PYTHON without weights."""
+        import yaml
+
+        cfg = yaml.safe_load(config_path.read_text())
+        assert rp.pcfg.resolve_model_dir(cfg, llm_models_root=str(tmp_path)) is None
+        side = rp.pcfg.side_plan(rp.pcfg.resolve_plan(cfg), role)
+        assert side["architecture"] == "DeepseekV4ForCausalLM"
+        cache_cfg = api.CacheTransceiverConfig(**side["cache_transceiver_config"])
+        assert rp.resolve_model_prefs(None, side, cache_cfg) is True
+        assert cache_cfg.transceiver_runtime == "PYTHON"
+
+    def test_resolved_contract_includes_pipelined_runtime_promotion(self, api: object) -> None:
+        """Record the final Python runtime when pipelining promotes an unset runtime."""
+        cfg = {
+            "hardware": {"gpus_per_node": 1, "num_ctx_servers": 1, "num_gen_servers": 1},
+            "worker_config": {
+                role: {
+                    "cache_transceiver_config": {
+                        "backend": "NIXL",
+                        "transceiver_runtime": None,
+                        "enable_pipelined_transfer": True,
+                    },
+                    "kv_cache_config": {"use_kv_cache_manager_v2": True},
+                }
+                for role in ("ctx", "gen")
+            },
+        }
+        runner = rp.PrecheckRunner.__new__(rp.PrecheckRunner)
+        runner.plan = rp.pcfg.resolve_plan(cfg)
+        runner.role, runner.is_leader = "ctx", False
+        resolved = runner._resolve_transfer_config(dict(rp.pcfg.FALLBACK_KV_SHAPE))
+        assert resolved.transceiver_runtime == "PYTHON"
+        assert runner.transfer_contract["ctx"]["runtime"] == "PYTHON"
+        assert runner.transfer_contract["gen"]["runtime"] == "PYTHON"
 
     def test_enum_members(self, api):
         for enum, members in (
@@ -1474,6 +1622,43 @@ class TestInternalApiContract:
         )
         assert hasattr(api.Distributed, "get")
 
+    def test_local_address_helpers_contract(self, api) -> None:
+        ip = api.get_local_ip()
+        assert isinstance(ip, str)
+        assert isinstance(ipaddress.ip_address(ip), ipaddress.IPv4Address)
+        local_addrs = rp._local_unicast_ipv4s()
+        assert ipaddress.IPv4Address("255.255.255.255") not in local_addrs
+        assert ipaddress.IPv4Address("127.0.0.1") not in local_addrs
+
+    def test_load_internal_apis_and_watchdog_setup_on_rc7_surface(
+        self, api, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Real loader + _install_watchdog must succeed without rc9-only init symbols."""
+        import tensorrt_llm._torch.distributed.initialization as dist_init
+
+        monkeypatch.setattr(rp, "_INTERNAL_APIS", None)
+        monkeypatch.delattr(dist_init, "_resolve_verified_local_unicast_addr", raising=False)
+        runner = types.SimpleNamespace(
+            role="gen",
+            is_leader=False,
+            server_idx=0,
+            side={"num_peers": 1},
+            recorder=types.SimpleNamespace(record=lambda *args: None, finalize=lambda: None),
+        )
+        previous_alarm_handler = rp.signal.getsignal(rp.signal.SIGALRM)
+        disarm = stop = None
+        try:
+            arm, disarm, stop, _ = rp._install_watchdog(runner, _plan(), rank=0)
+            arm("setup", seconds=600)
+            assert rp._INTERNAL_APIS is not None
+            assert callable(rp._INTERNAL_APIS.get_local_ip)
+        finally:
+            if disarm is not None:
+                disarm()
+            if stop is not None:
+                stop()
+            rp.signal.signal(rp.signal.SIGALRM, previous_alarm_handler)
+
     def test_params_wire_roundtrip_through_real_bindings(self, api):
         # opaque_state must DESERIALIZE in the ContextPhaseParams ctor
         # (arbitrary bytes -> std::bad_alloc), so use the serialized empty
@@ -1504,3 +1689,549 @@ class TestInternalApiContract:
         assert gen_req.py_request_id == 13
         py_gen = rp.make_request(False, rid=14, req_len=8, runtime="PYTHON", ctx_params=ctx_params)
         assert py_gen.py_disaggregated_params.request_type == "generation_only"
+
+
+@pytest.mark.parametrize(
+    "model_dir,declared,registered,expected",
+    [
+        (None, "Declared", True, True),
+        ("/checkpoint", "Declared", True, False),
+        (None, None, False, None),
+        (None, "Unknown", False, None),
+        ("/checkpoint", "Declared", False, None),
+    ],
+)
+def test_architecture_fallback_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+    model_dir: str | None,
+    declared: str | None,
+    registered: bool,
+    expected: bool | None,
+) -> None:
+    """Checkpoint identity wins; unknown or missing identity still fails closed."""
+    checkpoint_cls = object() if model_dir and registered else None
+    declared_cls = object() if registered or model_dir else None
+    view = object() if model_dir else None
+    registry_calls = []
+    resolver_calls = []
+
+    def get_registered_model_class(name: str) -> object | None:
+        """Record the full scalar used to select the exact declared class."""
+        registry_calls.append(name)
+        assert name == declared
+        return declared_cls
+
+    def resolve_v2(args: object, cls: object, config: object) -> bool:
+        """Capture the identity and checkpoint view passed to serving's resolver."""
+        resolver_calls.append((cls, config))
+        return cls is declared_cls
+
+    monkeypatch.setattr(rp, "_lookup_model_cls", lambda _: (checkpoint_cls, view))
+    api = types.SimpleNamespace(
+        get_registered_model_class=get_registered_model_class,
+        TorchLlmArgs=lambda **kwargs: types.SimpleNamespace(**kwargs),
+        resolve_kv_cache_manager_v2_auto=resolve_v2,
+    )
+    monkeypatch.setattr(rp, "load_internal_apis", lambda: api)
+    side = {
+        "architecture": declared,
+        "use_kv_cache_manager_v2": "auto",
+        "parallel": {"tp": 1, "pp": 1, "cp": 1},
+    }
+    cache_cfg = types.SimpleNamespace(transceiver_runtime="PYTHON")
+    if expected is None:
+        with pytest.raises(RuntimeError, match="refusing to assume V1"):
+            rp.resolve_model_prefs(model_dir, side, cache_cfg)
+        assert not resolver_calls
+    else:
+        assert rp.resolve_model_prefs(model_dir, side, cache_cfg) is expected
+        assert resolver_calls == [(checkpoint_cls if model_dir else declared_cls, view)]
+    assert registry_calls == ([declared] if model_dir is None and declared else [])
+
+
+@pytest.mark.parametrize("failure", ["resolution", "rank_contract", "api_import"])
+def test_setup_rejects_rank_divergence_before_construction(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """All ranks synchronize local errors before entering GPU constructors."""
+    runner = rp.PrecheckRunner.__new__(rp.PrecheckRunner)
+    runner.transfer_contract = {"ctx": {"use_v2": True}}
+    calls = []
+
+    def allgather(value: object) -> list:
+        """Emulate one remote rank disagreeing at the correct collective."""
+        calls.append(value)
+        if len(calls) == 1:
+            return [value, "missing architecture" if failure == "resolution" else ""]
+        return [value, {"ctx": {"use_v2": False}}]
+
+    runner.comm = types.SimpleNamespace(allgather=allgather)
+    if failure != "api_import":
+        runner._resolve_transfer_config = lambda shape: object()
+
+    def load_api() -> object:
+        """Fail the real preparation import when testing rank-local errors."""
+        if failure == "api_import":
+            raise ImportError("native binding unavailable")
+        return types.SimpleNamespace()
+
+    monkeypatch.setattr(rp, "load_internal_apis", load_api)
+    with pytest.raises(
+        RuntimeError,
+        match=(
+            "configuration resolution"
+            if failure != "rank_contract"
+            else "contract mismatch within instance"
+        ),
+    ):
+        runner.setup({}, 32)
+    assert len(calls) == (2 if failure == "rank_contract" else 1)
+
+
+@pytest.mark.parametrize("role", ["ctx", "gen"])
+def test_resolved_contract_preserves_role_asymmetry(
+    monkeypatch: pytest.MonkeyPatch, role: str
+) -> None:
+    """Both peers derive the same full contract despite role and path differences."""
+    import precheck_config as pcfg
+
+    cfg = {
+        "metadata": {"architecture": "Example"},
+        "hardware": {"gpus_per_node": 1, "num_ctx_servers": 1, "num_gen_servers": 1},
+        "worker_config": {
+            side: {
+                "cache_transceiver_config": {
+                    "backend": "DEFAULT",
+                    "transceiver_runtime": "CPP" if side == "ctx" else "PYTHON",
+                },
+                "kv_cache_config": {
+                    "use_kv_cache_manager_v2": side == "gen",
+                    "dtype": "half" if side == "ctx" else "fp16",
+                },
+            }
+            for side in ("ctx", "gen")
+        },
+    }
+
+    def make_cache_config(**kwargs: object) -> object:
+        """Stand in for external pydantic config with its backend resolver surface."""
+        return types.SimpleNamespace(**kwargs, _resolve_default_backend=lambda: ("NIXL", None))
+
+    monkeypatch.setattr(
+        rp,
+        "load_internal_apis",
+        lambda: types.SimpleNamespace(
+            CacheTransceiverConfig=make_cache_config,
+            resolve_cache_transceiver_config=lambda cfg: None,
+            get_registered_model_class=lambda name: object(),
+        ),
+    )
+    runner = rp.PrecheckRunner.__new__(rp.PrecheckRunner)
+    runner.plan = pcfg.resolve_plan(cfg)
+    runner.role, runner.is_leader = role, False
+    shape = dict(pcfg.FALLBACK_KV_SHAPE, source="different local path")
+    resolved = runner._resolve_transfer_config(shape)
+    assert runner.use_v2 is (role == "gen")
+    assert resolved.transceiver_runtime == ("CPP" if role == "ctx" else "PYTHON")
+    expected = {"backend": "NIXL", "kv_dtype": "fp16"}
+    assert runner.transfer_contract["ctx"] == dict(expected, use_v2=False, runtime="CPP")
+    assert runner.transfer_contract["gen"] == dict(expected, use_v2=True, runtime="PYTHON")
+    assert "source" not in runner.transfer_contract["kv_shape"]
+
+
+@pytest.mark.parametrize("invalid_role", ["ctx", "gen"])
+@pytest.mark.parametrize(
+    "use_v2,runtime,pipelined,error",
+    [
+        (False, "PYTHON", False, "Python transceiver requires KVCacheManagerV2"),
+        (False, None, True, "Python transceiver requires KVCacheManagerV2"),
+        (True, "CPP", False, "KVCacheManagerV2 requires"),
+    ],
+)
+def test_setup_rejects_invalid_manager_runtime_before_construction(
+    monkeypatch: pytest.MonkeyPatch,
+    invalid_role: str,
+    use_v2: bool,
+    runtime: str | None,
+    pipelined: bool,
+    error: str,
+) -> None:
+    """Reject either peer's invalid resolved pairing before GPU construction."""
+    cfg = {
+        "hardware": {"gpus_per_node": 1, "num_ctx_servers": 1, "num_gen_servers": 1},
+        "worker_config": {
+            role: {
+                "cache_transceiver_config": {
+                    "backend": "NIXL",
+                    "transceiver_runtime": runtime if role == invalid_role else "CPP",
+                    "enable_pipelined_transfer": pipelined if role == invalid_role else False,
+                },
+                "kv_cache_config": {
+                    "use_kv_cache_manager_v2": use_v2 if role == invalid_role else False,
+                },
+            }
+            for role in ("ctx", "gen")
+        },
+    }
+
+    def make_cache_config(**kwargs: object) -> types.SimpleNamespace:
+        return types.SimpleNamespace(**kwargs, _resolve_default_backend=lambda: ("NIXL", None))
+
+    def resolve_cache_config(cache_cfg: types.SimpleNamespace) -> None:
+        if cache_cfg.enable_pipelined_transfer:
+            cache_cfg.transceiver_runtime = "PYTHON"
+
+    def forbid_construction(**kwargs: object) -> None:
+        pytest.fail("Invalid configuration reached GPU/distributed resource construction")
+
+    monkeypatch.setattr(
+        rp,
+        "load_internal_apis",
+        lambda: types.SimpleNamespace(
+            CacheTransceiverConfig=make_cache_config,
+            resolve_cache_transceiver_config=resolve_cache_config,
+            Mapping=forbid_construction,
+        ),
+    )
+    runner = rp.PrecheckRunner.__new__(rp.PrecheckRunner)
+    runner.plan = rp.pcfg.resolve_plan(cfg)
+    runner.role, runner.is_leader = "ctx", False
+    errors: list[str] = []
+
+    def allgather(value: str) -> list[str]:
+        errors.append(value)
+        return [value]
+
+    runner.comm = types.SimpleNamespace(allgather=allgather)
+    with pytest.raises(RuntimeError, match=error):
+        runner.setup(dict(rp.pcfg.FALLBACK_KV_SHAPE), 32)
+    assert len(errors) == 1
+    assert error in errors[0]
+
+
+def _make_ctx_leader_runner(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    role: str = "ctx",
+    num_peers: int = 1,
+    plan: Optional[dict] = None,
+) -> rp.PrecheckRunner:
+    """Construct an initialized rank-0 PrecheckRunner with a stub MPI communicator."""
+    monkeypatch.setitem(sys.modules, "mpi4py", types.SimpleNamespace(MPI=None))
+    args = rp.parse_args(
+        [
+            "--role",
+            role,
+            "--server-idx",
+            "0",
+            "--config",
+            str(tmp_path / "precheck.yaml"),
+            "--work-dir",
+            str(tmp_path),
+        ]
+    )
+    return rp.PrecheckRunner(
+        args,
+        {} if plan is None else plan,
+        {"role": role, "num_peers": num_peers},
+        types.SimpleNamespace(Get_rank=lambda: 0, bcast=lambda val, root=0: val),
+    )
+
+
+def _patch_precheck_net(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    local_ipv4s: list[str],
+    get_local_ip_fn,
+    getaddrinfo_fn=None,
+) -> None:
+    """Stub psutil, socket.getaddrinfo, and load_internal_apis().get_local_ip."""
+    psutil_mod = types.ModuleType("psutil")
+    addrs = [types.SimpleNamespace(family=socket.AF_INET, address=a) for a in local_ipv4s]
+    psutil_mod.net_if_addrs = lambda: {"eth0": addrs}
+    monkeypatch.setitem(sys.modules, "psutil", psutil_mod)
+    if getaddrinfo_fn is None:
+
+        def _no_dns(*_args: object, **_kwargs: object) -> list:
+            raise OSError("stubbed getaddrinfo")
+
+        getaddrinfo_fn = _no_dns
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo_fn)
+    verified_set = {
+        str(ip)
+        for a in local_ipv4s
+        for ip in (ipaddress.ip_address(a),)
+        if isinstance(ip, ipaddress.IPv4Address)
+        and not (
+            ip.is_loopback
+            or ip.is_unspecified
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+        )
+    }
+    monkeypatch.setattr(
+        rp,
+        "load_internal_apis",
+        lambda: types.SimpleNamespace(
+            get_local_ip=get_local_ip_fn,
+            resolve_verified_local_unicast_addr=lambda ip: ip if ip in verified_set else None,
+        ),
+    )
+
+
+def _run_serve_gen_peers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, num_peers: int = 1
+) -> dict:
+    """Run _serve_gen_peers through ZMQ bind/publish and return the written addr JSON."""
+    pytest.importorskip("zmq")
+    monkeypatch.setenv("SLURM_JOB_ID", "4242")
+    runner = _make_ctx_leader_runner(tmp_path, monkeypatch, num_peers=num_peers)
+    bound_socks = []
+    monkeypatch.setattr(
+        rp, "ctx_serve_peer", lambda r, sock, peer_idx, arm, disarm, key: bound_socks.append(sock)
+    )
+    try:
+        rp._serve_gen_peers(
+            runner,
+            {},
+            lambda *a, **k: None,
+            lambda: None,
+            lambda peer, exc: pytest.fail(f"unexpected peer failure: {peer} {exc}"),
+        )
+    finally:
+        for sock in bound_socks:
+            if sock is not None:
+                sock.close(linger=0)
+    return json.loads(Path(rp.addr_path(str(tmp_path), 0, 0)).read_text())
+
+
+def test_serve_gen_peers_publishes_verified_routable_ip_over_slurm_nodename(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Publish the verified local IPv4 address instead of SLURMD_NODENAME."""
+    monkeypatch.setenv("SLURMD_NODENAME", "compute-node-stale")
+    _patch_precheck_net(
+        monkeypatch,
+        local_ipv4s=["10.20.30.40"],
+        get_local_ip_fn=lambda: "10.20.30.40",
+    )
+    addr = _run_serve_gen_peers(tmp_path, monkeypatch)
+    assert addr["host"] == "10.20.30.40"
+    assert isinstance(addr["port"], int) and addr["port"] > 0
+
+
+def test_serve_gen_peers_prefers_hostname_fabric_on_multi_nic(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Resolve SLURMD_NODENAME on ctx first so multi-NIC keeps the peer fabric IP."""
+    monkeypatch.setenv("SLURMD_NODENAME", "ctx01")
+    _patch_precheck_net(
+        monkeypatch,
+        local_ipv4s=["127.0.1.1", "10.200.1.23", "192.168.80.23"],
+        get_local_ip_fn=lambda: pytest.fail(
+            "get_local_ip must not run when SLURMD_NODENAME resolves to a local NIC"
+        ),
+        getaddrinfo_fn=lambda *_args, **_kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.1.1", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("198.51.100.9", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.168.80.23", 0)),
+        ],
+    )
+    addr = _run_serve_gen_peers(tmp_path, monkeypatch)
+    assert addr["host"] == "192.168.80.23"
+    assert addr["nodename"] == "ctx01"
+    assert addr["local_addrs"] == ["10.200.1.23", "192.168.80.23"]
+
+
+@pytest.mark.parametrize(
+    ("ctx_dns_ip", "probe_ip", "gen_dns_ip", "expected_host", "expected_dial_ip"),
+    [
+        ("192.0.2.7", "192.0.2.7", "198.51.100.7", "192.0.2.7", "198.51.100.7"),
+        ("192.0.2.7", "192.0.2.7", "203.0.113.90", "192.0.2.7", "192.0.2.7"),
+        ("127.0.1.1", "192.0.2.7", "198.51.100.7", "192.0.2.7", "198.51.100.7"),
+        ("127.0.1.1", "198.51.100.7", "203.0.113.90", "198.51.100.7", "198.51.100.7"),
+        ("127.0.1.1", "127.0.0.1", "198.51.100.7", "192.0.2.7", "198.51.100.7"),
+        ("127.0.1.1", "127.0.0.1", "203.0.113.90", "192.0.2.7", "192.0.2.7"),
+    ],
+    ids=[
+        "ctx_mgmt_gen_fabric",
+        "ctx_mgmt_gen_stale",
+        "ctx_loopback_probe_mgmt_gen_fabric",
+        "ctx_loopback_probe_second_nic_gen_stale",
+        "ctx_loopback_probe_loopback_gen_fabric",
+        "ctx_loopback_probe_loopback_gen_stale",
+    ],
+)
+def test_gen_open_session_multi_nic_dns_views(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ctx_dns_ip: str,
+    probe_ip: str,
+    gen_dns_ip: str,
+    expected_host: str,
+    expected_dial_ip: str,
+) -> None:
+    """Gen honors its DNS match for multi-NIC ctx iff ctx owns that address."""
+    zmq = pytest.importorskip("zmq")
+    monkeypatch.setenv("SLURM_JOB_ID", "4244")
+    monkeypatch.setenv("SLURMD_NODENAME", "ctx01")
+    _patch_precheck_net(
+        monkeypatch,
+        local_ipv4s=["192.0.2.7", "198.51.100.7"],
+        get_local_ip_fn=lambda: probe_ip,
+        getaddrinfo_fn=lambda *_args, **_kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", (ctx_dns_ip, 0)),
+        ],
+    )
+    addr = _run_serve_gen_peers(tmp_path, monkeypatch)
+    port = addr["port"]
+    key = bytes.fromhex(addr["key"])
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_args, **_kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 0, "", (gen_dns_ip, 0))],
+    )
+    dialed: list[str] = []
+
+    class _RecordingReq:
+        def setsockopt(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def connect(self, endpoint: str) -> None:
+            dialed.append(endpoint)
+
+        def send(self, data: bytes) -> None:
+            msg = rp.unpack_msg(data, key)
+            assert msg[0] == "hello"
+
+        def recv(self) -> bytes:
+            return rp.pack_msg(
+                ("welcome", {"fingerprint": "fp", "transfer_contract": {}}),
+                key,
+            )
+
+        def close(self, *args: object, **kwargs: object) -> None:
+            pass
+
+    gen_runner = _make_ctx_leader_runner(
+        tmp_path,
+        monkeypatch,
+        role="gen",
+        num_peers=1,
+        plan={"fingerprint": "fp", "rendezvous_timeout_s": 5, "peer_progress_timeout_s": 5},
+    )
+    monkeypatch.setattr(
+        zmq.Context,
+        "instance",
+        classmethod(lambda cls: types.SimpleNamespace(socket=lambda kind: _RecordingReq())),
+    )
+    sock = None
+    try:
+        sock, _ = rp._gen_open_session(
+            gen_runner,
+            0,
+            lambda *a, **k: None,
+        )
+    finally:
+        if sock is not None:
+            sock.close(linger=0)
+    assert dialed == [f"tcp://{expected_dial_ip}:{port}"]
+    assert addr["host"] == expected_host
+
+
+def test_serve_gen_peers_falls_back_when_local_ip_is_unverified(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep SLURMD_NODENAME when no local unicast IPv4 interface exists."""
+    monkeypatch.setenv("SLURMD_NODENAME", "compute-node-01")
+    _patch_precheck_net(
+        monkeypatch,
+        local_ipv4s=[],
+        get_local_ip_fn=lambda: "203.0.113.77",
+        getaddrinfo_fn=lambda *_args, **_kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("198.51.100.9", 0)),
+        ],
+    )
+    addr = _run_serve_gen_peers(tmp_path, monkeypatch)
+    assert addr["host"] == "compute-node-01"
+    assert isinstance(addr["port"], int) and addr["port"] > 0
+
+
+def test_serve_gen_peers_honors_explicit_ipv4_slurm_nodename(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Honor an IPv4 literal in SLURMD_NODENAME without calling load_internal_apis."""
+    monkeypatch.setenv("SLURMD_NODENAME", "192.0.2.9")
+    monkeypatch.setattr(
+        rp,
+        "load_internal_apis",
+        lambda: pytest.fail("load_internal_apis must not be called for an IPv4 literal"),
+    )
+    addr = _run_serve_gen_peers(tmp_path, monkeypatch)
+    assert addr["host"] == "192.0.2.9"
+
+
+def test_serve_gen_peers_propagates_unexpected_resolver_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Let unexpected discovery errors propagate instead of falling back to hostname."""
+    monkeypatch.setenv("SLURMD_NODENAME", "compute-node-stale")
+
+    def _boom() -> str:
+        raise RuntimeError("boom")
+
+    _patch_precheck_net(
+        monkeypatch,
+        local_ipv4s=["10.20.30.40"],
+        get_local_ip_fn=_boom,
+    )
+    with pytest.raises(RuntimeError, match="boom"):
+        _run_serve_gen_peers(tmp_path, monkeypatch)
+
+
+def test_serve_gen_peers_propagates_zmq_bind_error_without_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bind wildcard once and propagate ZMQ bind errors without hostname fallback."""
+    zmq = pytest.importorskip("zmq")
+    monkeypatch.setenv("SLURM_JOB_ID", "4243")
+    monkeypatch.setenv("SLURMD_NODENAME", "compute-node-01")
+    _patch_precheck_net(
+        monkeypatch,
+        local_ipv4s=["10.20.30.40"],
+        get_local_ip_fn=lambda: "10.20.30.40",
+    )
+    runner = _make_ctx_leader_runner(tmp_path, monkeypatch, num_peers=2)
+    bind_calls = []
+
+    class _FailingSocket:
+        def setsockopt(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def bind_to_random_port(self, addr: str) -> int:
+            bind_calls.append(addr)
+            raise zmq.ZMQError(errno.EADDRINUSE)
+
+    monkeypatch.setattr(
+        zmq.Context,
+        "instance",
+        classmethod(lambda cls: types.SimpleNamespace(socket=lambda kind: _FailingSocket())),
+    )
+    with pytest.raises(zmq.ZMQError) as exc_info:
+        rp._serve_gen_peers(
+            runner,
+            {},
+            lambda *a, **k: None,
+            lambda: None,
+            lambda peer, exc: pytest.fail(f"unexpected peer failure: {peer} {exc}"),
+        )
+    assert exc_info.value.errno == errno.EADDRINUSE
+    assert bind_calls == ["tcp://*"]

@@ -46,7 +46,7 @@ EOF
 TLLM_PROFILE_START_STOP=$((BATCH_SIZE + 10))-$((BATCH_SIZE + 35)) \
 NP=$NP ./mpi_launch.sh middleware/mpi_env_from_ompi \
 nsys profile \
-    -t cuda,nvtx -s none \
+    -t "${NSYS_CUDA_TRACE_MODE:-cuda-sw},nvtx" -s none \
     --cpuctxsw none --cuda-event-trace false \
     --cuda-graph-trace node \
     -o "$PROFILE_DIR/report_e2e_collect_rank%q{RANK}.nsys-rep" \
@@ -82,7 +82,7 @@ EOF
 TLLM_PROFILE_START_STOP=$((BATCH_SIZE + 10))-$((BATCH_SIZE + 35)) \
 NP=$NP ./mpi_launch.sh middleware/mpi_env_from_ompi \
 nsys profile \
-    -t cuda,nvtx -s none \
+    -t "${NSYS_CUDA_TRACE_MODE:-cuda-sw},nvtx" -s none \
     --cpuctxsw none --cuda-event-trace false \
     --cuda-graph-trace node \
     -o "$PROFILE_DIR/report_e2e_mark_rank%q{RANK}.nsys-rep" \

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2025, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2020-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -219,6 +219,7 @@ enum class EpilogueScheduleType
 enum class TileShape : int
 {
     Undefined = 0,
+    TileShape_32x128x128 = shape_tuple_to_enum(32, 128, 128),
     TileShape_64x16x128 = shape_tuple_to_enum(64, 16, 128),
     TileShape_64x32x128 = shape_tuple_to_enum(64, 32, 128),
     TileShape_64x64x128 = shape_tuple_to_enum(64, 64, 128),
@@ -449,7 +450,7 @@ struct CutlassGemmConfig
 
     int getTileConfigAsInt() const
     {
-        if (sm_version == 120 || sm_version == 121)
+        if (sm_version >= 120 && sm_version < 130)
             return (int) tile_config_sm120;
         if (sm_version >= 100 && sm_version < 120)
             return (int) tile_config_sm100;
@@ -463,7 +464,7 @@ struct CutlassGemmConfig
 
     std::string getTileConfigAsName() const
     {
-        if (sm_version == 120 || sm_version == 121)
+        if (sm_version >= 120 && sm_version < 130)
             return get_tile_shape_name(tile_config_sm120);
         if (sm_version >= 100 && sm_version < 120)
             return get_tile_shape_name(tile_config_sm100);

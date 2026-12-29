@@ -56,7 +56,7 @@ the work-dir addr file (filesystem permissions = the job's trust domain), so
 a network-only attacker can neither read it nor forge/tamper messages.
 ContextPhaseParams crosses the wire as its primitive fields (opaque_state
 base64-encoded), mirroring DisaggregatedParams <-> ContextPhaseParams in
-tensorrt_llm/disaggregated_params.py and executor/result.py.
+tensorrt_llm/disaggregated_params.py and llmapi/engine_client/result.py.
 """
 
 import argparse
@@ -64,6 +64,7 @@ import base64
 import contextlib
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import secrets
@@ -73,6 +74,7 @@ import sys
 import tempfile
 import time
 import traceback
+from typing import Optional
 
 __extra_import_path__ = ["."]
 try:
@@ -178,7 +180,7 @@ def unpack_msg(raw, key):
 
 
 def params_to_wire(p):
-    """ContextPhaseParams -> JSON-safe dict (fields per executor/result.py)."""
+    """ContextPhaseParams -> JSON-safe dict (fields per llmapi/engine_client/result.py)."""
     return {
         "first_gen_tokens": list(p.first_gen_tokens or []),
         "req_id": p.req_id,
@@ -238,12 +240,11 @@ def load_internal_apis():
     import tensorrt_llm.bindings
     import tensorrt_llm.bindings.executor as trtllm_executor
     from tensorrt_llm import DisaggregatedParams
-    from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import (
-        create_kv_cache_transceiver,
-        maybe_enable_fabric_memory_for_python_transceiver,
-    )
+    from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import create_kv_cache_transceiver
+    from tensorrt_llm._torch.disaggregation.native.utils import get_local_ip
     from tensorrt_llm._torch.distributed import Distributed
     from tensorrt_llm._torch.models.modeling_utils import get_registered_model_class
+    from tensorrt_llm._torch.pyexecutor.config_utils import resolve_cache_transceiver_config
     from tensorrt_llm._torch.pyexecutor.hang_detector import HangDetector
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
     from tensorrt_llm._torch.pyexecutor.llm_request import (
@@ -274,14 +275,12 @@ def load_internal_apis():
         KvCacheConfigCpp=trtllm_executor.KvCacheConfig,
         DisaggregatedParams=DisaggregatedParams,
         Distributed=Distributed,
+        get_local_ip=get_local_ip,
         get_registered_model_class=get_registered_model_class,
         HangDetector=HangDetector,
         KVCacheManager=KVCacheManager,
         KVCacheManagerV2=KVCacheManagerV2,
         create_kv_cache_transceiver=create_kv_cache_transceiver,
-        maybe_enable_fabric_memory_for_python_transceiver=(
-            maybe_enable_fabric_memory_for_python_transceiver
-        ),
         LlmRequest=LlmRequest,
         LlmRequestState=LlmRequestState,
         LlmRequestType=LlmRequestType,
@@ -291,6 +290,7 @@ def load_internal_apis():
         TorchLlmArgs=TorchLlmArgs,
         resolve_kv_cache_manager_v2_auto=_resolve_kv_cache_manager_v2_auto,
         resolve_transceiver_runtime_auto=_resolve_transceiver_runtime_auto,
+        resolve_cache_transceiver_config=resolve_cache_transceiver_config,
         Mapping=Mapping,
         SamplingParams=SamplingParams,
     )
@@ -393,11 +393,16 @@ def resolve_model_prefs(model_dir, side, cache_cfg):
 
     api = load_internal_apis()
     model_cls, hf_view = _lookup_model_cls(model_dir)
+    declared = side.get("architecture")
+    if model_dir is None and declared:
+        model_cls = api.get_registered_model_class(declared)
     setting = side["use_kv_cache_manager_v2"]
     if setting == "auto" and model_cls is None:
         raise RuntimeError(
             "use_kv_cache_manager_v2 is 'auto', but the precheck could not resolve "
-            f"a registered model class from model_dir={model_dir!r}; refusing to assume V1"
+            f"a registered model class from model_dir={model_dir!r} or "
+            f"metadata.architecture={declared!r}; refusing to assume V1. "
+            "Check LLM_MODELS_ROOT/checkpoint staging or declare the model architecture."
         )
 
     # Runtime BEFORE V2, like serving: the V2 resolver's disagg gating reads
@@ -416,7 +421,7 @@ def resolve_model_prefs(model_dir, side, cache_cfg):
         try:
             parallel = side["parallel"]
             llm_args_kwargs = {
-                "model": model_dir,
+                "model": model_dir or "",
                 "tensor_parallel_size": parallel["tp"],
                 "pipeline_parallel_size": parallel["pp"],
                 "context_parallel_size": parallel["cp"],
@@ -448,10 +453,9 @@ def build_kv_cache_manager(kv_shape, plan, side, mapping, max_req_len, use_v2):
         "bf16": api.DataType.BF16,
     }
     dtype_str = side["kv_dtype"].lower()
-    dtype = dtype_map.get(dtype_str)
-    if dtype is None:
+    dtype = dtype_map[pcfg.normalized_kv_dtype(dtype_str)]
+    if dtype_str not in dtype_map:
         print(f"[precheck] kv dtype {dtype_str!r} not mapped, using BF16", flush=True)
-        dtype = api.DataType.BF16
 
     spec_config = None
     if side["num_nextn_predict_layers"] > 0:
@@ -780,11 +784,12 @@ class StatusRecorder:
     successful rewrite repairs both files.
     """
 
-    def __init__(self, work_dir, role, server_idx, is_leader):
+    def __init__(self, work_dir, role, server_idx, is_leader, metadata=None):
         self.role = role
         self.server_idx = server_idx
         self.is_leader = is_leader
         self.cases = []
+        self.metadata = dict(metadata or {})
         status_dir = os.path.join(work_dir, "status")  # created on the first write
         self.json_path = os.path.join(status_dir, f"{role}_{server_idx}.json")
         self.text_path = os.path.join(status_dir, f"{role}_{server_idx}.status")
@@ -818,6 +823,7 @@ class StatusRecorder:
             "overall": overall,
             "cases": self.cases,
             "env": self.env,
+            **self.metadata,
         }
         if extra:
             doc.update(extra)
@@ -947,13 +953,30 @@ class PrecheckRunner:
         self.rank = comm.Get_rank()
         self.is_leader = self.rank == 0
         self.work_dir = args.work_dir
-        self.recorder = StatusRecorder(self.work_dir, self.role, self.server_idx, self.is_leader)
+        model_dir_resolved = plan.get("_model_dir") is not None
+        kv_shape = plan.get("_kv_shape", {})
+        self.synthetic_kv_shape = (
+            not model_dir_resolved
+            or bool(kv_shape.get("simplified"))
+            or kv_shape.get("source") == "fallback"
+        )
+        self.recorder = StatusRecorder(
+            self.work_dir,
+            self.role,
+            self.server_idx,
+            self.is_leader,
+            metadata={
+                "model_dir_resolved": model_dir_resolved,
+                "synthetic_kv_shape": self.synthetic_kv_shape,
+            },
+        )
         self.zmq_ctx = None
         self.kvm = None
         self.xcvr = None
         self.runtime = "CPP"
         # Resolved in setup(): "auto" needs the model preference hook.
         self.use_v2 = False
+        self.transfer_contract = {}
         self.mapping = None
         self.llm_request_state = None
         self.csv_dir = os.path.join(self.work_dir, "csv", f"{self.role}_{self.server_idx}")
@@ -969,9 +992,79 @@ class PrecheckRunner:
         return f"rank(s) {ranks}: {bad[0][1]}"
 
     # ---- setup -------------------------------------------------------------
-    def setup(self, kv_shape, max_req_len):
-        api = load_internal_apis()
+    def _resolve_transfer_config(self, kv_shape: dict) -> object:
+        """Resolve local settings without constructing GPU or distributed resources.
 
+        Args:
+            kv_shape: Global synthetic cache dimensions resolved on this rank.
+
+        Returns:
+            The resolved CacheTransceiverConfig consumed by setup.
+
+        Raises:
+            RuntimeError: If preferences cannot be resolved or the manager/runtime pairing is invalid.
+        """
+        api = load_internal_apis()
+        role_configs = {}
+        contracts = {}
+        # Both role resolutions are compared, preserving supported asymmetry
+        # (e.g. a V1 sender and V2 receiver) while detecting local model drift.
+        for role in ("ctx", "gen"):
+            side = pcfg.side_plan(self.plan, role)
+            cache_cfg = api.CacheTransceiverConfig(**side["cache_transceiver_config"])
+            use_v2 = resolve_model_prefs(self.plan.get("_model_dir"), side, cache_cfg)
+            api.resolve_cache_transceiver_config(cache_cfg)
+            runtime = cache_cfg.transceiver_runtime or "CPP"
+            if use_v2 and runtime != "PYTHON":
+                raise RuntimeError(
+                    "KVCacheManagerV2 requires cache_transceiver_config."
+                    f"transceiver_runtime: PYTHON, got {runtime!r}"
+                )
+            if not use_v2 and runtime == "PYTHON":
+                raise RuntimeError(
+                    "The Python transceiver requires KVCacheManagerV2; "
+                    "set use_kv_cache_manager_v2: true or transceiver_runtime: CPP."
+                )
+            role_configs[role] = cache_cfg
+            contracts[role] = {
+                "use_v2": use_v2,
+                "runtime": runtime,
+                "backend": cache_cfg._resolve_default_backend()[0],
+                "kv_dtype": pcfg.normalized_kv_dtype(side["kv_dtype"]),
+            }
+        self.use_v2 = contracts[self.role]["use_v2"]
+        self.transfer_contract = {
+            **contracts,
+            "tokens_per_block": self.plan["tokens_per_block"],
+            "kv_shape": {
+                key: kv_shape[key] for key in ("num_layers", "num_kv_heads", "head_dim", "is_mla")
+            },
+        }
+        if self.is_leader and self.synthetic_kv_shape:
+            print(
+                f"[precheck {self.role}_{self.server_idx}] synthetic KV pool; "
+                f"model_dir={self.plan.get('_model_dir')!r}, "
+                f"architecture={self.plan['architecture']!r}. "
+                "This checks cache transport; serving still requires a staged checkpoint.",
+                flush=True,
+            )
+        return role_configs[self.role]
+
+    def setup(self, kv_shape, max_req_len):
+        cache_cfg = None
+        local_err = None
+        try:
+            cache_cfg = self._resolve_transfer_config(kv_shape)
+        except Exception as exc:  # noqa: BLE001 - every rank must reach consensus
+            local_err = exc
+        reason = self._consensus_error(local_err)
+        if reason is not None:
+            raise RuntimeError(f"model/cache configuration resolution failed: {reason}")
+        contracts = self.comm.allgather(self.transfer_contract)
+        if any(contract != contracts[0] for contract in contracts[1:]):
+            raise RuntimeError(f"resolved transfer contract mismatch within instance: {contracts}")
+
+        api = load_internal_apis()
         self.llm_request_state = api.LlmRequestState
         par = self.side["parallel"]
         self.mapping = api.Mapping(
@@ -991,32 +1084,6 @@ class PrecheckRunner:
         # side).
         os.environ["TRTLLM_KVCACHE_TIME_OUTPUT_PATH"] = self.csv_dir
 
-        # Built VERBATIM from the disagg yaml's cache_transceiver_config so
-        # backend/max_tokens_in_buffer/timeouts match the real test exactly.
-        cache_cfg = api.CacheTransceiverConfig(**self.side["cache_transceiver_config"])
-        # Yaml-absent settings resolve against the model's preferences, like
-        # serving does (kv manager version + transceiver runtime) -- this holds
-        # even for the simplified stand-in pool: only the KV SHAPE is generic;
-        # the V1/V2 manager version and the transceiver runtime must still
-        # match what the real model runs (e.g. V4 -> V2 + Python).
-        self.use_v2 = resolve_model_prefs(self.plan.get("_model_dir"), self.side, cache_cfg)
-        if kv_shape.get("simplified") and self.is_leader:
-            print(
-                f"[precheck {self.role}_{self.server_idx}] SIMPLIFIED: {kv_shape['simplified']}",
-                flush=True,
-            )
-        # KVCacheManagerV2 only works with the Python transceiver (see
-        # cache_transceiver_test/report.py); reject the pairing up front with
-        # a clear INIT_ERROR instead of a C++ binding type error.
-        if self.use_v2 and cache_cfg.transceiver_runtime != "PYTHON":
-            raise RuntimeError(
-                "KVCacheManagerV2 requires cache_transceiver_config."
-                f"transceiver_runtime: PYTHON, got {cache_cfg.transceiver_runtime!r} "
-                "(the C++ transceiver only supports the V1 manager)"
-            )
-
-        manager_cls = api.KVCacheManagerV2 if self.use_v2 else api.KVCacheManager
-        api.maybe_enable_fabric_memory_for_python_transceiver(cache_cfg, manager_cls)
         self.kvm = build_kv_cache_manager(
             kv_shape, self.plan, self.side, self.mapping, max_req_len, self.use_v2
         )
@@ -1505,7 +1572,7 @@ def _recv_ctx_control(
 # test, never over ZMQ):
 #
 #   gen leader                                ctx leader
-#    | -- hello {fingerprint} --------------> |  yaml mismatch -> abort
+#    | -- hello {fingerprint, contract} ----> |  config mismatch -> abort
 #    | <---------------- welcome ------------ |
 #    | -- go {li, rep, wave} --------------> |  every rank posts its sends
 #    | <----- params {pair: ctx_phase} ------ |  (from the owning dp ranks)
@@ -1540,7 +1607,19 @@ def ctx_serve_peer(runner, sock, peer_idx, arm, disarm, key):
     if msg[0] != "hello" or msg[1].get("fingerprint") != plan["fingerprint"]:
         leader_reply(("abort", "plan fingerprint mismatch (ctx/gen yaml disagree)"))
         raise _TransferError(f"handshake with gen_{peer_idx} failed: {msg[:1]}")
-    leader_reply(("welcome", {"fingerprint": plan["fingerprint"]}))
+    if msg[1].get("transfer_contract") != runner.transfer_contract:
+        reason = (
+            "resolved transfer contract mismatch: "
+            f"ctx={runner.transfer_contract}, gen={msg[1].get('transfer_contract')}"
+        )
+        leader_reply(("abort", reason))
+        raise _TransferError(reason)
+    leader_reply(
+        (
+            "welcome",
+            {"fingerprint": plan["fingerprint"], "transfer_contract": runner.transfer_contract},
+        )
+    )
 
     for li, req_len, rep, wave in _schedule(plan):
         msg = _recv_ctx_control(
@@ -1650,7 +1729,7 @@ def _gen_open_session(runner, peer_idx, arm):
             # Poll while queued behind another gen session so ctx progress can
             # refresh the no-progress deadline.
             sock.setsockopt(zmq.RCVTIMEO, CONTROL_POLL_INTERVAL_MS)
-            sock.connect(f"tcp://{addr['host']}:{addr['port']}")
+            sock.connect(f"tcp://{_select_peer_host(addr)}:{addr['port']}")
         except Exception as e:  # noqa: BLE001 - shared via bcast below
             err = repr(e)
     err = comm.bcast(err, root=0)
@@ -1660,7 +1739,14 @@ def _gen_open_session(runner, peer_idx, arm):
     try:
         reply = runner._leader_send_recv_with_progress(
             sock,
-            ("hello", {"gen_idx": runner.server_idx, "fingerprint": plan["fingerprint"]}),
+            (
+                "hello",
+                {
+                    "gen_idx": runner.server_idx,
+                    "fingerprint": plan["fingerprint"],
+                    "transfer_contract": runner.transfer_contract,
+                },
+            ),
             key,
             peer_role="ctx",
             peer_idx=peer_idx,
@@ -1672,6 +1758,13 @@ def _gen_open_session(runner, peer_idx, arm):
             raise _TransferError(f"ctx_{peer_idx} aborted handshake: {reply[1]}")
         if reply[0] != "welcome":
             raise _TransferError(f"unexpected handshake reply from ctx_{peer_idx}: {reply[:1]}")
+        if (
+            reply[1].get("fingerprint") != plan["fingerprint"]
+            or reply[1].get("transfer_contract") != runner.transfer_contract
+        ):
+            reason = f"ctx_{peer_idx} handshake contract mismatch: {reply[1]}"
+            runner._leader_send_recv(sock, ("abort", reason), key)
+            raise _TransferError(reason)
         if runner.is_leader:
             zmq, _ = runner._zmq()
             sock.setsockopt(zmq.RCVTIMEO, hello_s * 1000)
@@ -1997,6 +2090,122 @@ def _consensus_abort_reason(runner):
     return runner.comm.bcast(reason, root=0)
 
 
+def _is_ipv4_literal(value: Optional[str]) -> bool:
+    """Return True when value is an IPv4 literal (tcp://{host}:{port} has no IPv6 brackets)."""
+    if not isinstance(value, str):
+        return False
+    try:
+        return isinstance(ipaddress.ip_address(value), ipaddress.IPv4Address)
+    except ValueError:
+        return False
+
+
+def _parse_local_unicast_ipv4(value: Optional[str]) -> Optional[ipaddress.IPv4Address]:
+    if not isinstance(value, str):
+        return None
+    try:
+        ip = ipaddress.ip_address(value)
+    except ValueError:
+        return None
+    if not isinstance(ip, ipaddress.IPv4Address):
+        return None
+    if ip.is_loopback or ip.is_unspecified or ip.is_link_local or ip.is_multicast or ip.is_reserved:
+        return None
+    return ip
+
+
+def _local_unicast_ipv4s() -> set:
+    """Return assigned local routable unicast IPv4 addresses on this host."""
+    import psutil
+
+    try:
+        if_addrs = psutil.net_if_addrs()
+    except OSError:
+        return set()
+    local_addrs = set()
+    for nic_addrs in if_addrs.values():
+        for nic_addr in nic_addrs:
+            if nic_addr.family != socket.AF_INET:
+                continue
+            ip = _parse_local_unicast_ipv4(nic_addr.address)
+            if ip is not None:
+                local_addrs.add(ip)
+    return local_addrs
+
+
+def _rendezvous_endpoint() -> tuple:
+    """Return (host, peer_nodename, local_addrs) for ctx peer rendezvous.
+
+    Preserves an explicit IPv4 literal in SLURMD_NODENAME as-is. Otherwise,
+    resolves the node name on ctx first against a psutil local-unicast IPv4
+    snapshot so multi-NIC clusters keep the Slurm hostname's peer fabric, and
+    falls back to get_local_ip() (or the first verified local unicast IPv4)
+    against that same snapshot. Whenever ctx owns multiple local unicast NICs,
+    also returns (nodename, local_addrs) so gen can select its own DNS match
+    for ctx iff ctx actually owns that address.
+    """
+    nodename = os.environ.get("SLURMD_NODENAME") or ""
+    if _is_ipv4_literal(nodename):
+        return nodename, None, []
+    lookup_name = nodename or socket.gethostname()
+    local_addrs = _local_unicast_ipv4s()
+    candidates = sorted(str(a) for a in local_addrs)
+    extra_addrs = candidates if len(candidates) > 1 else []
+    peer_nodename = lookup_name if extra_addrs else None
+    host_candidates = []
+    try:
+        infos = socket.getaddrinfo(lookup_name, None, socket.AF_INET, socket.SOCK_STREAM)
+    except (OSError, UnicodeError):
+        infos = []
+    for info in infos:
+        cand = info[4][0]
+        if _is_ipv4_literal(cand) and cand not in host_candidates:
+            host_candidates.append(cand)
+            parsed = _parse_local_unicast_ipv4(cand)
+            if parsed is not None and parsed in local_addrs:
+                return str(parsed), peer_nodename, extra_addrs
+
+    api = load_internal_apis()
+    ip = api.get_local_ip()
+    parsed_ip = _parse_local_unicast_ipv4(ip)
+    if parsed_ip is not None and parsed_ip in local_addrs:
+        return str(parsed_ip), peer_nodename, extra_addrs
+    if candidates:
+        print(
+            f"[precheck] WARNING: host lookup {host_candidates!r} and local IP {ip!r} "
+            f"failed local unicast check; using verified local IP {candidates[0]!r}",
+            flush=True,
+        )
+        return candidates[0], peer_nodename, extra_addrs
+    print(
+        f"[precheck] WARNING: host lookup {host_candidates!r} and local IP {ip!r} "
+        f"failed local unicast check; falling back to {lookup_name!r}",
+        flush=True,
+    )
+    return lookup_name, None, []
+
+
+def _select_peer_host(addr: dict) -> str:
+    """Pick the ctx IPv4 for gen to dial, honoring gen's DNS view iff ctx owns it."""
+    host = addr["host"]
+    nodename = addr.get("nodename")
+    local_addrs = addr.get("local_addrs")
+    if nodename and local_addrs:
+        allowed = {
+            str(ip) for a in local_addrs for ip in (_parse_local_unicast_ipv4(a),) if ip is not None
+        }
+        if allowed:
+            try:
+                infos = socket.getaddrinfo(nodename, None, socket.AF_INET, socket.SOCK_STREAM)
+            except (OSError, UnicodeError):
+                infos = []
+            for info in infos:
+                cand = info[4][0]
+                if cand in allowed:
+                    return cand
+    return host
+
+
 def _serve_gen_peers(runner, plan, arm, disarm, record_peer_failure):
     """Ctx role: bind per-peer REP sockets, publish addrs, serve each schedule.
 
@@ -2008,7 +2217,8 @@ def _serve_gen_peers(runner, plan, arm, disarm, record_peer_failure):
     socks, keys = {}, {}
     if runner.is_leader:
         zmq, zctx = runner._zmq()
-        host = os.environ.get("SLURMD_NODENAME") or socket.gethostname()
+        host, peer_nodename, local_addrs = _rendezvous_endpoint()
+        print(f"[precheck ctx_{runner.server_idx}] rendezvous host={host}", flush=True)
         for gj in range(num_peers):
             s = zctx.socket(zmq.REP)
             s.setsockopt(zmq.LINGER, 0)
@@ -2017,10 +2227,11 @@ def _serve_gen_peers(runner, plan, arm, disarm, record_peer_failure):
             s.setsockopt(zmq.RCVTIMEO, CONTROL_POLL_INTERVAL_MS)
             port = s.bind_to_random_port("tcp://*")
             keys[gj] = secrets.token_bytes(32)
-            write_addr(
-                addr_path(runner.work_dir, runner.server_idx, gj),
-                {"host": host, "port": port, "key": keys[gj].hex()},
-            )
+            record = {"host": host, "port": port, "key": keys[gj].hex()}
+            if peer_nodename and local_addrs:
+                record["nodename"] = peer_nodename
+                record["local_addrs"] = local_addrs
+            write_addr(addr_path(runner.work_dir, runner.server_idx, gj), record)
             socks[gj] = s
     for gj in range(num_peers):
         try:

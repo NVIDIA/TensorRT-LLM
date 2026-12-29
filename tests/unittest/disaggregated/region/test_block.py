@@ -91,6 +91,8 @@ def test_spec_region_and_spec_region_pair():
     assert isinstance(spec_dst, SpecRegion)
     pair = SpecRegionPair(src=spec_src, dst=spec_dst)
     assert isinstance(pair, SpecRegionPair)
+    assert isinstance(pair.src.memory, MemRegionGroup)
+    assert isinstance(pair.dst.memory, MemRegionGroup)
     np.testing.assert_array_equal(pair.src.memory.ptrs, [101, 202])
     np.testing.assert_array_equal(pair.dst.memory.ptrs, [303, 404])
     assert pair.src.spec == "spec_src"
@@ -106,6 +108,8 @@ def test_intact_mapper_identity_degenerate():
     mapper = IntactMapper([0, 16], [0, 16], 16, 16)
     result = mapper.map(src_spec, dst_spec)
     assert isinstance(result, SpecRegionPair)
+    assert isinstance(result.src.memory, MemRegionGroup)
+    assert isinstance(result.dst.memory, MemRegionGroup)
     np.testing.assert_array_equal(result.src.memory.ptrs, [100, 200])
     np.testing.assert_array_equal(result.dst.memory.ptrs, [300, 400])
     assert result.src.memory.bytes_per_region == 32
@@ -148,21 +152,18 @@ def test_intact_mapper_partial_layers():
 
 
 def test_head_mismatch_mapper():
-    # Self holds 2 KV heads at TP=2; the peer holds 4 KV heads at TP=4. Using
-    # peer tp_rank=1 (not 2) forces a *nonzero* source-side head offset, so an
-    # incorrect head-offset computation cannot pass silently.
-    self_ri = make_rankinfo(kv_heads_per_rank=2, tp_size=2, tp_rank=1)
-    peer_ri = make_rankinfo(kv_heads_per_rank=4, tp_size=4, tp_rank=1)
+    # Of eight global KV heads, TP2 rank 1 owns [4, 8) and TP4 rank 3 owns [6, 8).
+    self_ri = make_rankinfo(kv_heads_per_rank=4, tp_size=2, tp_rank=1)
+    peer_ri = make_rankinfo(kv_heads_per_rank=2, tp_size=4, tp_rank=3)
     buffers_per_layer = 2  # K and V
-    # buffer bytes = heads * tokens_per_block * dims_per_head * element_bytes
-    self_buffer_bytes = 2 * 4 * 2 * 1
-    peer_buffer_bytes = 4 * 4 * 2 * 1
+    bytes_per_head = 4 * 2 * 1  # tokens_per_block * dims_per_head * element_bytes
+    self_buffer_bytes = self_ri.attention.kv_heads_per_rank * bytes_per_head
+    peer_buffer_bytes = peer_ri.attention.kv_heads_per_rank * bytes_per_head
     self_bytes_per_layer = buffers_per_layer * self_buffer_bytes  # kv_factor x K-buffer bytes
     peer_bytes_per_layer = buffers_per_layer * peer_buffer_bytes
-    bytes_per_head = self_buffer_bytes // self_ri.attention.kv_heads_per_rank  # equals peer side
     src_base, dst_base = 111, 222
-    src_group = MemRegionGroup(ptrs=np.array([src_base], dtype=np.int64), bytes_per_region=32)
-    dst_group = MemRegionGroup(ptrs=np.array([dst_base], dtype=np.int64), bytes_per_region=32)
+    src_group = MemRegionGroup(ptrs=np.array([src_base]), bytes_per_region=self_bytes_per_layer)
+    dst_group = MemRegionGroup(ptrs=np.array([dst_base]), bytes_per_region=2 * peer_bytes_per_layer)
     src_spec = SpecRegion(memory=src_group, spec="srcspec")
     dst_spec = SpecRegion(memory=dst_group, spec="dstspec")
     peer_layer_off = peer_bytes_per_layer  # copy targets layer 1 on the peer side
@@ -171,6 +172,8 @@ def test_head_mismatch_mapper():
         dst_layer_offsets=[peer_layer_off],
         self_ri=self_ri,
         peer_ri=peer_ri,
+        self_kv_heads=self_ri.attention.kv_heads_per_rank,
+        peer_kv_heads=peer_ri.attention.kv_heads_per_rank,
         self_bytes_per_layer=self_bytes_per_layer,
         peer_bytes_per_layer=peer_bytes_per_layer,
         self_buffers_per_layer=buffers_per_layer,
@@ -178,13 +181,12 @@ def test_head_mismatch_mapper():
     )
     result = mapper.map(src_spec, dst_spec)
     assert isinstance(result, SpecRegionPair)
+    assert isinstance(result.src.memory, MemRegionGroup)
+    assert isinstance(result.dst.memory, MemRegionGroup)
     assert isinstance(result.src.memory.ptrs, np.ndarray)
     assert isinstance(result.dst.memory.ptrs, np.ndarray)
-    # Source head offset for self rank 1 slicing into the peer's 4-head layout:
-    #   (peer_tp_rank * self_kv_heads * self_tp) // peer_tp % self_kv_heads
-    #   = (1 * 2 * 2) // 4 % 2 = 1 head -> 1 * bytes_per_head. The peer side is
-    # the coarser layout, so its head offset is 0.
-    src_head_off = 1 * bytes_per_head
+    # Global head 6 starts at local head 2 on the source and head 0 on the peer.
+    src_head_off = 2 * bytes_per_head
     # One fragment per (layer, K/V buffer), buffers back-to-back within a layer.
     # Source layer offset is 0; the peer layer offset is nonzero.
     expected_src_ptrs = [

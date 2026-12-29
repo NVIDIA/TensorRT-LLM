@@ -7,7 +7,7 @@ from typing import NotRequired, TypedDict
 
 sys.path.append(os.path.abspath(".."))
 from utils.common import is_permissive, load_json
-from utils.es import es_post, get_triaged_deps, save_triage_records
+from utils.es import es_post, get_reported, get_triaged_deps, save_reported, save_triage_records
 from utils.report import diff_licenses, get_preapproved_deps_map, get_vulns, is_preapproved
 from utils.triage import call_triage_agent, extract_ticket_refs, format_risks_for_agent
 
@@ -23,10 +23,37 @@ class BuildMetadata(TypedDict):
     build_number: str
     ref: str
     platform: NotRequired[str]
+    scan_mode: NotRequired[str]
 
 
 def safe(value, default=None):
     return value if value else default
+
+
+def _triage_branch(build_metadata: BuildMetadata) -> str:
+    """Return the branch to use when looking up existing triage records.
+
+    Pre-merge scans run against a per-PR commit hash, which never matches a
+    previously triaged branch. Look up against "main" instead so pre-merge
+    scans can reuse tickets already triaged there.
+    """
+    if build_metadata.get("scan_mode") == "pre_merge":
+        return "main"
+    return build_metadata["ref"]
+
+
+def _reported(scan_type: str, build_metadata: BuildMetadata) -> set:
+    """Return {(name, version)} already reported; empty in release mode, which reports all."""
+    if build_metadata.get("scan_mode") == "release":
+        return set()
+    return get_reported(scan_type, _triage_branch(build_metadata))
+
+
+def mark_reported(scan_type: str, build_metadata: BuildMetadata, ts: int, docs: list):
+    """Record risks as reported so later runs skip them (monitor mode only)."""
+    if build_metadata.get("scan_mode") != "monitor":
+        return
+    save_reported(ES_POST_URL, scan_type, build_metadata["ref"], ts, docs)
 
 
 def _run_triage(risk_docs: list, scan_type: str, branch: str, ts_created: int) -> tuple[dict, dict]:
@@ -93,7 +120,8 @@ def submit_source_code_vulns(
 ) -> list:
     """Triage untriaged source-code vulnerabilities, save all docs to ES, return untriaged risks."""
     SCAN_TYPE = "source_code_vulnerability"
-    triaged_deps = get_triaged_deps(SCAN_TYPE, build_metadata["ref"])
+    triaged_deps = get_triaged_deps(SCAN_TYPE, _triage_branch(build_metadata))
+    reported = _reported(SCAN_TYPE, build_metadata)
     ts = int(start_datetime.timestamp() * 1000)
 
     bulk_documents = []
@@ -131,14 +159,14 @@ def submit_source_code_vulns(
                 "s_license_ids": "N/A",
                 "s_ticket_url": triaged_deps.get(package_name, ""),
             }
-            if package_name not in triaged_deps:
+            if (package_name, package_version) not in reported:
                 risks_to_report.append(doc)
             bulk_documents.append(doc)
-        if risks_to_report:
-            new_tickets, _ = _run_triage(risks_to_report, SCAN_TYPE, build_metadata["ref"], ts)
-            for doc in bulk_documents:
-                if doc["s_package_name"] in new_tickets:
-                    doc["s_ticket_url"] = new_tickets[doc["s_package_name"]]
+        # if risks_to_report:
+        #     new_tickets, _ = _run_triage(risks_to_report, SCAN_TYPE, build_metadata["ref"], ts)
+        #     for doc in bulk_documents:
+        #         if doc["s_package_name"] in new_tickets:
+        #             doc["s_ticket_url"] = new_tickets[doc["s_package_name"]]
 
         if bulk_documents:
             _, errors = es_post(ES_POST_URL, bulk_documents)
@@ -168,7 +196,8 @@ def submit_source_code_licenses(
     is_permissive, is_nvidia_proprietary).
     """
     SCAN_TYPE = "source_code_license"
-    triaged_deps = get_triaged_deps(SCAN_TYPE, build_metadata["ref"])
+    triaged_deps = get_triaged_deps(SCAN_TYPE, _triage_branch(build_metadata))
+    reported = _reported(SCAN_TYPE, build_metadata)
     ts = int(start_datetime.timestamp() * 1000)
 
     map_preapproved = get_preapproved_deps_map(SCAN_TYPE)
@@ -230,7 +259,9 @@ def submit_source_code_licenses(
                 "s_package_type": component.get("type"),
                 "s_ticket_url": triaged_deps.get(package_name, ""),
             }
-            if not is_preapproved(map_preapproved, package_name, component.get("type")):
+            if (package_name, package_version) not in reported and not is_preapproved(
+                map_preapproved, package_name, component.get("type")
+            ):
                 risks_to_report.append(doc)
             sbom_documents.append(doc)
 
@@ -271,7 +302,8 @@ def submit_container_vulns(
 ) -> list:
     """Triage untriaged container vulnerabilities, save all docs to ES, return untriaged risks."""
     SCAN_TYPE = "container_vulnerability"
-    triaged_deps = get_triaged_deps(SCAN_TYPE, build_metadata["ref"])
+    triaged_deps = get_triaged_deps(SCAN_TYPE, _triage_branch(build_metadata))
+    reported = _reported(SCAN_TYPE, build_metadata)
     ts = int(start_datetime.timestamp() * 1000)
 
     release_data = load_json(input_file)
@@ -306,14 +338,14 @@ def submit_container_vulns(
             "s_package_paths": ",".join(v.get("package_paths", [])),
             "s_ticket_url": triaged_deps.get(package_name, ""),
         }
-        if package_name not in triaged_deps:
+        if (package_name, package_version) not in reported:
             risks_to_report.append(doc)
         docs.append(doc)
-    if risks_to_report:
-        new_tickets, _ = _run_triage(risks_to_report, SCAN_TYPE, build_metadata["ref"], ts)
-        for doc in docs:
-            if doc["s_package_name"] in new_tickets:
-                doc["s_ticket_url"] = new_tickets[doc["s_package_name"]]
+    # if risks_to_report:
+    #     new_tickets, _ = _run_triage(risks_to_report, SCAN_TYPE, build_metadata["ref"], ts)
+    #     for doc in docs:
+    #         if doc["s_package_name"] in new_tickets:
+    #             doc["s_ticket_url"] = new_tickets[doc["s_package_name"]]
 
     if docs:
         _, errors = es_post(ES_POST_URL, docs)
@@ -345,7 +377,10 @@ def submit_container_licenses(
     base_data = load_json(base_input_file)
     release_image = release_data.get("image_tag", "")
     base_image = base_data.get("image_tag", "")
-    triaged_deps = get_triaged_deps(SCAN_TYPE, build_metadata["ref"], container=release_image)
+    triaged_deps = get_triaged_deps(
+        SCAN_TYPE, _triage_branch(build_metadata), container=release_image
+    )
+    reported = _reported(SCAN_TYPE, build_metadata)
     ts = int(start_datetime.timestamp() * 1000)
 
     trtllm_deps = diff_licenses(SCAN_TYPE, input_file, base_input_file)
@@ -394,7 +429,9 @@ def submit_container_licenses(
             "s_license_ids": ",".join(license_ids),
             "s_ticket_url": triaged_deps.get(package_name, ""),
         }
-        if not is_preapproved(map_preapproved, package_name, (v.get("type") or "unknown").lower()):
+        if (package_name, package_version) not in reported and not is_preapproved(
+            map_preapproved, package_name, (v.get("type") or "unknown").lower()
+        ):
             risks_to_report.append(doc)
         docs.append(doc)
 

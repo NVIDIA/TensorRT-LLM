@@ -21,12 +21,15 @@ module-scope import here would close a cycle.
 
 from __future__ import annotations
 
+import functools
+from types import ModuleType
 from typing import TYPE_CHECKING, Optional
 
 import torch
 
 from .interface import FmhaPhase
 from .phased import FmhaParams, PhasedFmha
+from .registry import fmha_lib
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs
@@ -34,6 +37,9 @@ if TYPE_CHECKING:
         TrtllmAttention,
         TrtllmAttentionMetadata,
     )
+
+    from ..sparse.minimax_m3.cache_manager import MiniMaxM3KVCacheManagerV2
+    from ..sparse.minimax_m3.msa_backend import MiniMaxM3MsaSparseAttention
 
 
 def run_msa_sparse_gqa(
@@ -118,7 +124,7 @@ def run_msa_sparse_gqa(
 
 
 def _aligned_nvfp4_dequant_scales(
-    attn: "TrtllmAttention", kv_scale_quant_orig: torch.Tensor, *, refresh: bool = False
+    attn: "MiniMaxM3MsaSparseAttention", kv_scale_quant_orig: torch.Tensor, *, refresh: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return stable, separately 16-byte-aligned K/V dequant scales.
 
@@ -155,6 +161,28 @@ def _aligned_nvfp4_dequant_scales(
     return k_global_scale, v_global_scale
 
 
+@functools.lru_cache(maxsize=1)
+def _msa_sparse_api() -> ModuleType:
+    """Resolve fmha_sm100's sparse API once; the package cannot change under a run."""
+    from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.msa_utils import (
+        require_msa_module,
+    )
+
+    fmha_sm100 = require_msa_module()
+    sparse = getattr(fmha_sm100, "sparse", None)
+    if sparse is None:
+        try:
+            from fmha_sm100 import sparse
+        except ImportError as exc:
+            raise RuntimeError("MiniMax-M3 NVFP4 KV cache requires the Fan MSA sparse API") from exc
+    if not hasattr(sparse, "build_k2q_csr") or not hasattr(sparse, "sparse_atten_nvfp4_kv_func"):
+        raise RuntimeError(
+            "The loaded MSA build lacks build_k2q_csr or "
+            "sparse_atten_nvfp4_kv_func; use the NVFP4-capable Fan revision"
+        )
+    return sparse
+
+
 def run_msa_nvfp4_sparse_gqa(
     q: torch.Tensor,
     k_paged: torch.Tensor,
@@ -178,22 +206,9 @@ def run_msa_nvfp4_sparse_gqa(
     """
     from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.msa_utils import (
         MSA_REQUIRED_TOPK,
-        require_msa_module,
     )
 
-    fmha_sm100 = require_msa_module()
-    sparse = getattr(fmha_sm100, "sparse", None)
-    if sparse is None:
-        try:
-            from fmha_sm100 import sparse
-        except ImportError as exc:
-            raise RuntimeError("MiniMax-M3 NVFP4 KV cache requires the Fan MSA sparse API") from exc
-    if not hasattr(sparse, "build_k2q_csr") or not hasattr(sparse, "sparse_atten_nvfp4_kv_func"):
-        raise RuntimeError(
-            "The loaded MSA build lacks build_k2q_csr or "
-            "sparse_atten_nvfp4_kv_func; use the NVFP4-capable Fan revision"
-        )
-
+    sparse = _msa_sparse_api()
     for name, scale in (("K", k_global_scale), ("V", v_global_scale)):
         if scale.dtype != torch.float32 or scale.numel() != 1:
             raise ValueError(f"MiniMax-M3 NVFP4 {name} dequantization scale must be one FP32 value")
@@ -228,24 +243,39 @@ def run_msa_nvfp4_sparse_gqa(
             )
     cu_q = metadata.msa_cu_q_lens[: batch + 1]
     cu_kv = metadata.msa_cu_kv_lens[: batch + 1]
-    q2k = kv_block_indexes.permute(1, 0, 2).contiguous()
-    topk = int(q2k.shape[-1])
+    topk = int(kv_block_indexes.shape[-1])
     page_size = int(k_paged.shape[2])
     if topk != MSA_REQUIRED_TOPK:
         raise ValueError(f"MiniMax-M3 MSA NVFP4 requires topK={MSA_REQUIRED_TOPK}, got {topk}")
 
-    k2q_row_ptr, k2q_q_indices, schedule = sparse.build_k2q_csr(
-        q2k,
-        cu_q,
-        cu_kv,
-        page_size,
-        total_k=total_k,
-        max_seqlen_k=max_kv_len,
-        max_seqlen_q=max_q_len,
-        total_rows=total_k_rows,
-        qhead_per_kv=int(q.shape[1]) // int(k_paged.shape[1]),
-        return_schedule=True,
-    )
+    # A short pure-prefill step hands every layer the same identity selection (staged once per step by the
+    # backend), so its k2q CSR worklist is layer-invariant: build it for the first layer and reuse it.
+    identity = metadata._msa_prefill_identity
+    csr_key = (batch, int(kv_block_indexes.shape[0]))
+    cached = metadata._msa_identity_csr
+    if (
+        identity is not None
+        and cached is not None
+        and cached[0] is identity
+        and cached[1] == csr_key
+    ):
+        k2q_row_ptr, k2q_q_indices, schedule = cached[2]
+    else:
+        q2k = kv_block_indexes.permute(1, 0, 2).contiguous()
+        k2q_row_ptr, k2q_q_indices, schedule = sparse.build_k2q_csr(
+            q2k,
+            cu_q,
+            cu_kv,
+            page_size,
+            total_k=total_k,
+            max_seqlen_k=max_kv_len,
+            max_seqlen_q=max_q_len,
+            total_rows=total_k_rows,
+            qhead_per_kv=int(q.shape[1]) // int(k_paged.shape[1]),
+            return_schedule=True,
+        )
+        if identity is not None:
+            metadata._msa_identity_csr = (identity, csr_key, (k2q_row_ptr, k2q_q_indices, schedule))
     result = sparse.sparse_atten_nvfp4_kv_func(
         q,
         k_paged.view(torch.uint8),
@@ -304,10 +334,11 @@ def run_msa_prefill_gqa(
         return
     q_view = q.view(num_tokens, attn.num_heads, head_dim)
     out_view = output.view(num_tokens, attn.num_heads, head_dim)
-    k_paged, v_paged = msa_paged_kv(metadata.kv_cache_manager, attn.layer_idx)
+    manager: "MiniMaxM3KVCacheManagerV2" = metadata.kv_cache_manager
+    k_paged, v_paged = msa_paged_kv(manager, attn.layer_idx)
     sm_scale = (head_dim**-0.5) / float(attn.q_scaling)
 
-    if getattr(metadata.kv_cache_manager, "is_nvfp4_layer", lambda _: False)(attn.layer_idx):
+    if getattr(manager, "is_nvfp4_layer", lambda _: False)(attn.layer_idx):
         if kv_block_indexes is None or kv_scale_quant_orig is None:
             raise RuntimeError(
                 "NVFP4 sparse prefill requires selected blocks and dequantization scales"
@@ -319,7 +350,7 @@ def run_msa_prefill_gqa(
             q_view,
             k_paged,
             v_paged,
-            metadata.kv_cache_manager.get_block_scale_buffers(attn.layer_idx, "HND"),
+            manager.get_block_scale_buffers(attn.layer_idx, "HND"),
             kv_block_indexes,
             metadata,
             sm_scale=sm_scale,
@@ -365,6 +396,7 @@ def run_msa_prefill_gqa(
     )
 
 
+@fmha_lib("msa_prefill")
 class MsaPrefillFmha(PhasedFmha):
     """SM100 paged GQA FMHA powered by MSA's fmha_sm100 kernel.
 

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Collection, List, Optional, Sequence
 
 from ..disaggregation.orchestration.interfaces import ActiveRequestRegistry, ExecutorEffects
 from .llm_request import LlmRequest, LlmResponse
+from .request_delivery import mark_shutdown
 
 if TYPE_CHECKING:
     from .py_executor import PyExecutor
@@ -35,7 +36,8 @@ class PyExecutorEffects(ExecutorEffects):
     def fail_fatal(self, error_msg: str) -> None:
         executor = self._executor
         executor._fatal_error = RuntimeError(f"Fatal error: {error_msg}")
-        executor.is_shutdown = True
+        # Wake the response waiters, after the error they will raise is set.
+        mark_shutdown(executor, getattr(executor, "_response_channel", None))
         executor._handle_errors(
             error_msg, requests=None, charge_budget=False, fatal_is_collective_aligned=True
         )

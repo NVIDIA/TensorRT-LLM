@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+name: zlib
+description: zlib compression library linked by gRPC
+source: fetched
+# Map gRPC's third_party/zlib build subdirectory to standalone FetchContent zlib.
+directory_matches:
+- _deps/grpc-build/third_party/zlib

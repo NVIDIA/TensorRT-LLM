@@ -22,20 +22,20 @@ weight transform. The backend owns SymmBuffer allocation and reuse.
 
 from __future__ import annotations
 
-import os
-import socket
 from types import ModuleType
-from typing import Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import torch
 import torch.distributed as dist
 
-from tensorrt_llm._utils import is_sm_100f
+from tensorrt_llm._utils import env_switch, is_sm_100f
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantAlgo
 
+from ....autotuner import AutoTuner
 from ....model_config import ModelConfig
 from ....utils import ActivationType, AuxStreamType
+from ...core.mega_moe.deepgemm import DeepGemmMegaMoeInputs, run_deepgemm_mega_moe
 from ..activation import (
     DEFAULT_MOE_ACTIVATION,
     ActivationParamShape,
@@ -57,6 +57,9 @@ from ..interface import MoESchedulerKind, MoEWeightLoadingMode, _reject
 from ..moe_comm_timeout_guard import register_moe_comm_timeout_proxy
 from ..quantization import W4A8MXFP4MXFP8MegaMoEDeepGemmMethod, _import_deep_gemm
 from ..routing import BaseMoeRoutingMethod
+
+if TYPE_CHECKING:
+    from tensorrt_llm.deep_gemm.mega import MegaMoEDispatchOptions
 
 __all__ = ["DeepgemmCudaW4a8Mxfp4Mxfp8Impl", "MegaMoEDeepGemm"]
 
@@ -81,6 +84,30 @@ __all__ = ["DeepgemmCudaW4a8Mxfp4Mxfp8Impl", "MegaMoEDeepGemm"]
 # into a false stale -- freeing a buffer another layer already holds.
 # ``release_symm_buffer_cache`` bounds the lifetime.
 _MEGA_MOE_SYMM_BUFFER_CACHE: Dict[tuple, Tuple[object, object]] = {}
+
+# Collective warmup must use the same model policy on every rank. Local options
+# select the JIT specialization but must never decide which ranks skip warmup.
+_MEGA_MOE_PRIMED_TILES: set = set()
+_ZERO_SKIP_ENV = "TRTLLM_DEEPGEMM_MOE_DISPATCH_OPT"
+_ZERO_SKIP_DEFAULT_EP = (8,)
+
+
+def _get_dispatch_options(
+    dg: ModuleType, *, default_on: bool = False
+) -> MegaMoEDispatchOptions | None:
+    override = env_switch(_ZERO_SKIP_ENV)
+    if override is False or (override is None and not default_on):
+        return None
+    if hasattr(dg, "MegaMoEDispatchOptions") and torch.cuda.get_device_capability() == (10, 3):
+        # B300 shares SM103, but only GB300 has default-on performance coverage.
+        if override or "GB300" in torch.cuda.get_device_name():
+            return dg.MegaMoEDispatchOptions(zero_skip=True)
+    if override:
+        logger.info_once(
+            "MegaMoE zero-skip requires SM103 and patched DeepGEMM. Using standard dispatch.",
+            key=_ZERO_SKIP_ENV,
+        )
+    return None
 
 
 class _DeepGemmTimeoutProxy:
@@ -180,36 +207,39 @@ def release_symm_buffer_cache() -> None:
     reclaims it, and a reused worker process would otherwise carry a full
     activation workspace into the next LLM's memory budget.
 
-    Only the MPI worker path (``GenerationExecutorWorker.shutdown``) calls
-    this today. The Ray and RPC worker paths do not: their worker process
-    exits with the LLM, so the driver reclaims the memory at process exit.
-    Any path that starts reusing a worker process across LLMs must call this
-    on its teardown too.
+    ``GenerationExecutorWorker.shutdown`` calls this before process-group
+    teardown. The separate Ray and RPC worker paths do not call it.
     """
     if not _MEGA_MOE_SYMM_BUFFER_CACHE:
         return
-    # Detach before freeing so a raising free cannot leave a half-destroyed
-    # buffer in the cache for a later lookup to trip over.
-    entries = list(_MEGA_MOE_SYMM_BUFFER_CACHE.values())
+    # Detach before freeing so successful entries cannot be reused while
+    # teardown is in progress. Failed entries are restored below so the worker
+    # can retry them before destroying their EP process group.
+    entries = list(_MEGA_MOE_SYMM_BUFFER_CACHE.items())
     _MEGA_MOE_SYMM_BUFFER_CACHE.clear()
-    # Free one at a time and keep going on failure: the entries are already
-    # out of the cache, so any buffer skipped by a raising predecessor would
-    # be unreclaimable for the rest of the process lifetime.
     released = 0
     total_bytes = 0
-    for buffered, _ in entries:
+    first_error = None
+    for key, (buffered, process_group) in entries:
         try:
             total_bytes += _free_symm_buffer(buffered)
             released += 1
-        except Exception as e:
+        except Exception as error:
+            _MEGA_MOE_SYMM_BUFFER_CACHE[key] = (buffered, process_group)
+            if first_error is None:
+                first_error = error
             logger.error(
                 f"[MegaMoE] failed to release a DG SymmBuffer during executor "
-                f"teardown, continuing with the remaining buffers: {e}"
+                f"teardown, retaining it for retry: {error}"
             )
     logger.info(
         f"[MegaMoE] released {released}/{len(entries)} DG SymmBuffer(s): "
         f"{total_bytes / 2**30:.2f} GiB"
     )
+    if first_error is not None:
+        raise RuntimeError(
+            f"failed to release {len(_MEGA_MOE_SYMM_BUFFER_CACHE)} MegaMoE DG SymmBuffer(s)"
+        ) from first_error
 
 
 # ---- Fused MXFP8 per-token quant backends --------------------------------
@@ -322,6 +352,7 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
 
     input_requirement = descriptor.input_requirement
 
+    _zero_skip_default = False
     _SUPPORTED_ACTIVATION_DTYPES = frozenset({torch.bfloat16})
 
     # ActivationType -> the DeepGEMM library's own ``activation`` argument. The
@@ -560,6 +591,7 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
         # paying that on every forward (``run_moe`` path) shows up in host-side
         # CPU overhead even though the underlying ``import`` is cached by Python.
         self._dg = _import_deep_gemm()
+        self._dispatch_options = _get_dispatch_options(self._dg)
         _register_timeout_proxy(self._dg)
 
         # NVLink SymmBuffer activation workspace. Allocation is a
@@ -581,6 +613,7 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
         # lockstep for ordinary and GMS RO loads.
         # See ``_alloc_symm_buffer`` for the cache contract.
         self._symm_buffer = None
+        self._kernels_primed = False
 
         # Weight tensors and DG transforms are owned by the quant method.
         self._t_l1 = None
@@ -611,102 +644,17 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
 
     @staticmethod
     def _maybe_init_dist_from_mpi() -> None:
-        """Initialize torch.distributed from mpi4py when running under TRT-LLM's MPI executor.
+        """Initialize torch.distributed under TRT-LLM's MPI executor.
 
-        Safe to call collectively: every MPI rank reaches MegaMoE's
-        ``__init__`` synchronously during model build. Rank 0 picks a
-        free port and bcasts (host, port) so single- and multi-node both
-        work; the retry on RuntimeError absorbs the close()→bind() race
-        on busy hosts. ``device_id`` uses intra-node local rank because
-        ``global_rank % device_count`` is wrong on multi-node launches.
+        Delegates to ``ensure_deepgemm_torch_distributed``: rank 0 hosts a
+        fresh OS-assigned ``TCPStore`` on port 0 and broadcasts its endpoint
+        over the configured model MPI communicator without mutating
+        ``MASTER_ADDR`` / ``MASTER_PORT``, binding NCCL to the executor's
+        selected CUDA device.
         """
-        try:
-            from mpi4py import MPI
-        except ImportError:
-            return
-        comm = MPI.COMM_WORLD
-        rank = comm.Get_rank()
-        world_size = comm.Get_size()
-        if world_size <= 1:
-            return
+        from tensorrt_llm._torch.distributed.initialization import ensure_deepgemm_torch_distributed
 
-        try:
-            local_comm = comm.Split_type(MPI.COMM_TYPE_SHARED)
-            local_rank = local_comm.Get_rank()
-        except Exception:
-            local_rank = int(
-                os.environ.get(
-                    "OMPI_COMM_WORLD_LOCAL_RANK",
-                    os.environ.get(
-                        "MV2_COMM_WORLD_LOCAL_RANK", rank % max(1, torch.cuda.device_count())
-                    ),
-                )
-            )
-
-        def _pick_rendezvous():
-            if rank == 0:
-                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-                    sock.bind(("", 0))
-                    port = sock.getsockname()[1]
-                host = socket.gethostbyname(socket.gethostname())
-                return (host, port)
-            return None
-
-        # Respect launcher env vars only when they describe this MPI world.
-        # A disaggregated launcher may export its outer context/generation
-        # world into each server's independent model MPI world.
-        launcher_env_matches_mpi = False
-        launcher_port = None
-        if all(os.environ.get(k) for k in ("MASTER_ADDR", "MASTER_PORT", "RANK", "WORLD_SIZE")):
-            try:
-                # Parse the port here too: accepting the launcher env on
-                # RANK/WORLD_SIZE alone and only converting MASTER_PORT later
-                # turns a non-numeric port into an uncaught ValueError instead
-                # of falling back to the MPI rendezvous.
-                launcher_port = int(os.environ["MASTER_PORT"])
-                launcher_env_matches_mpi = (
-                    int(os.environ["RANK"]) == rank and int(os.environ["WORLD_SIZE"]) == world_size
-                )
-            except ValueError:
-                launcher_env_matches_mpi = False
-
-        if not launcher_env_matches_mpi:
-            host, port = comm.bcast(_pick_rendezvous(), root=0)
-            os.environ["MASTER_ADDR"] = host
-            os.environ["MASTER_PORT"] = str(port)
-            os.environ["RANK"] = str(rank)
-            os.environ["WORLD_SIZE"] = str(world_size)
-        else:
-            host = os.environ["MASTER_ADDR"]
-            port = launcher_port
-
-        device_id = None
-        if torch.cuda.is_available() and torch.cuda.device_count() > 0:
-            device_id = torch.device("cuda", local_rank % torch.cuda.device_count())
-        try:
-            dist.init_process_group(
-                backend="nccl",
-                rank=rank,
-                world_size=world_size,
-                device_id=device_id,
-            )
-        except RuntimeError:
-            # close()→bind() race: redraw a port and retry once.
-            new_host, new_port = comm.bcast(_pick_rendezvous(), root=0)
-            os.environ["MASTER_ADDR"] = new_host
-            os.environ["MASTER_PORT"] = str(new_port)
-            host, port = new_host, new_port
-            dist.init_process_group(
-                backend="nccl",
-                rank=rank,
-                world_size=world_size,
-                device_id=device_id,
-            )
-        logger.info(
-            f"[MegaMoE] Initialized torch.distributed from mpi4py "
-            f"(rank={rank}, local_rank={local_rank}, "
-            f"world_size={world_size}, master={host}:{port}, backend=nccl)"
-        )
+        ensure_deepgemm_torch_distributed()
 
     # ------------------------------------------------------------------
     # EP process-group resolution (no collective at forward time)
@@ -898,6 +846,84 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
         """Whether ``run_moe`` can prepare DG SymmBuffer directly from BF16 input."""
         return hasattr(torch.ops, "trtllm") and hasattr(torch.ops.trtllm, "megamoe_prepare")
 
+    def enable_dspark_draft_zero_skip(self) -> None:
+        """Apply the model's dispatch policy before warmup and graph capture."""
+        self._zero_skip_default = self.ep_size in _ZERO_SKIP_DEFAULT_EP
+        self._dispatch_options = _get_dispatch_options(self._dg, default_on=self._zero_skip_default)
+
+    def _launch_kernel(
+        self, output: torch.Tensor, inputs: DeepGemmMegaMoeInputs | None = None
+    ) -> None:
+        run_deepgemm_mega_moe(
+            inputs,
+            output,
+            workspace=self._symm_buffer,
+            fc1=self._t_l1,
+            fc2=self._t_l2,
+            deep_gemm=self._dg,
+            dispatch_options=self._dispatch_options,
+            activation=self.dg_activation,
+            activation_clamp=self.act_clamp,
+            fast_math=self.fast_math,
+            situ_beta=self.act_alpha,
+            situ_linear_beta=self.act_beta,
+        )
+
+    def _prime_kernels(self) -> None:
+        """Compile each reachable DeepGEMM tile with all expert routes masked.
+
+        Tile selection is not monotonic in the token count. Query the bundled
+        heuristic over the supported range instead of guessing its boundaries.
+        Every EP rank follows the same ladder before staging the live inputs.
+        The first layer of each geometry and model dispatch policy runs the ladder.
+        Later layers with the same key reuse its compiled kernels.
+        """
+        if not AutoTuner.get().is_tuning_mode or torch.cuda.is_current_stream_capturing():
+            return
+        buf = self._symm_buffer
+        key = (
+            self.ep_size,
+            self.num_slots,
+            buf.num_max_tokens_per_rank,
+            self.max_num_tokens,
+            self.routing_method.experts_per_token,
+            self.hidden_size,
+            self.intermediate_size,
+            self.dg_activation,
+            self.act_clamp,
+            self.act_alpha,
+            self.act_beta,
+            self.fast_math,
+            self._zero_skip_default,
+            str(buf.x.device),
+        )
+        if key in _MEGA_MOE_PRIMED_TILES:
+            self._kernels_primed = True
+            return
+        buf.x.zero_()
+        buf.x_sf.zero_()
+        buf.topk_weights.zero_()
+        primed_block_sizes = set()
+        for num_tokens in range(self.max_num_tokens + 1):
+            block_m = self._dg.get_block_m_for_mega_moe(
+                self.ep_size,
+                self.num_slots,
+                buf.num_max_tokens_per_rank,
+                num_tokens,
+                self.routing_method.experts_per_token,
+                "fp8xfp4",
+            )
+            if block_m in primed_block_sizes:
+                continue
+            buf.topk_idx.fill_(-1)
+            output = torch.empty(
+                (num_tokens, self.hidden_size), dtype=torch.bfloat16, device=buf.x.device
+            )
+            self._launch_kernel(output)
+            primed_block_sizes.add(block_m)
+        _MEGA_MOE_PRIMED_TILES.add(key)
+        self._kernels_primed = True
+
     def run_moe(
         self,
         ctx: MoERunContext,
@@ -911,60 +937,29 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
         keeps the original ``quantize_input`` + copy contract.
         """
         del workspace  # The SymmBuffer is this backend's own workspace.
-        x = ctx.x
-        token_selected_experts = ctx.token_selected_experts
-        token_final_scales = ctx.token_final_scales
-        x_sf = ctx.x_sf
         output_dtype = ctx.output_dtype
         if output_dtype is None:
             output_dtype = self.dtype or torch.bfloat16
-        dg = self._dg
         buf = self._symm_buffer
         assert buf is not None, (
             "MegaMoE SymmBuffer not allocated — _alloc_symm_buffer runs in "
             "cache_derived_state; ensure the model loader's cache/post-load "
             "pass ran before forward (and was not skipped by _weights_removed)."
         )
-        num_tokens = x.shape[0]
+        num_tokens = ctx.x.shape[0]
         assert num_tokens <= self.max_num_tokens, (
             f"MegaMoE got {num_tokens} tokens but buffer is sized for "
             f"{self.max_num_tokens}. Raise model_config.moe_max_num_tokens."
         )
 
-        if num_tokens > 0:
-            if x_sf is None:
-                if not self.supports_fused_prepare():
-                    raise ValueError("MegaMoEDeepGemm requires x_sf from quantize_input")
-                torch.ops.trtllm.megamoe_prepare(
-                    x.to(torch.bfloat16).contiguous(),
-                    token_selected_experts.contiguous(),
-                    token_final_scales.contiguous(),
-                    buf.x,
-                    buf.x_sf,
-                    buf.topk_idx,
-                    buf.topk_weights,
-                )
-            else:
-                buf.x[:num_tokens].copy_(x)
-                buf.x_sf[:num_tokens].copy_(x_sf)
-                buf.topk_idx[:num_tokens].copy_(token_selected_experts.to(torch.int64))
-                buf.topk_weights[:num_tokens].copy_(token_final_scales.to(torch.float32))
+        if not self._kernels_primed:
+            self._prime_kernels()
 
-        y = torch.empty((num_tokens, self.hidden_size), dtype=torch.bfloat16, device=buf.x.device)
-        dg.fp8_fp4_mega_moe(
-            y,
-            self._t_l1,
-            self._t_l2,
-            buf,
-            activation=self.dg_activation,
-            # ``situ_beta`` / ``situ_linear_beta`` are the bundled DeepGEMM's own
-            # parameter names: ``_import_deep_gemm`` gates on the installed
-            # signature accepting exactly these, so do not rename them to ours.
-            activation_clamp=self.act_clamp,
-            fast_math=self.fast_math,
-            situ_beta=self.act_alpha,
-            situ_linear_beta=self.act_beta,
+        inputs = DeepGemmMegaMoeInputs(
+            ctx.x, ctx.x_sf, ctx.token_selected_experts, ctx.token_final_scales
         )
+        y = torch.empty((num_tokens, self.hidden_size), dtype=torch.bfloat16, device=buf.x.device)
+        self._launch_kernel(y, inputs)
         return y.to(output_dtype)
 
 

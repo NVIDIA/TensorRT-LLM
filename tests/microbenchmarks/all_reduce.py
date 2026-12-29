@@ -44,6 +44,10 @@ from tensorrt_llm._torch.distributed.allreduce_helper import \
     CustomAllReduceHelper
 from tensorrt_llm._torch.modules.linear import Linear, TensorParallelMode
 from tensorrt_llm._torch.modules.rms_norm import RMSNorm
+from tensorrt_llm._torch.nccl_window_graph import (
+    nccl_window_graph_capture, release_nccl_window_graph_owner)
+from tensorrt_llm._torch.nccl_window_tensor_scope import (
+    discard_nccl_window_tensor_outputs, nccl_window_tensor_scope)
 from tensorrt_llm._utils import (get_sm_version, local_mpi_rank, local_mpi_size,
                                  nvtx_range)
 from tensorrt_llm.bindings.internal.runtime import delay_kernel
@@ -138,12 +142,16 @@ def profile_allreduce(
         ).to(input.device)
         torch.nn.init.normal_(linear.weight, mean=0.0, std=0.02)
 
+    output = None
+
     def func(x, loop_num=inner_loop):
+        output = None
         for _ in range(loop_num):
-            if profile_gemm_allreduce:
-                output = linear(x, all_reduce_params=allreduce_params)
-            else:
-                output = allreduce(x, all_reduce_params=allreduce_params)
+            with discard_nccl_window_tensor_outputs((x, residual)):
+                if profile_gemm_allreduce:
+                    output = linear(x, all_reduce_params=allreduce_params)
+                else:
+                    output = allreduce(x, all_reduce_params=allreduce_params)
         return output if fusion == AllReduceFusionOp.NONE else output[0]
 
     start = [torch.cuda.Event(enable_timing=True) for _ in range(outer_loop)]
@@ -152,6 +160,7 @@ def profile_allreduce(
 
     stream = torch.cuda.Stream()
     shape_hidden = gemm_in_features if profile_gemm_allreduce else input.size(1)
+    graph_pool = torch.cuda.graph_pool_handle() if enable_cudagraph else None
     with torch.cuda.stream(stream), nvtx_range(
             f"allreudce: shape={input.size(0)}x{shape_hidden} fusion={fusion} "
             f"strategy={strategy} mode={'gemm_ar' if profile_gemm_allreduce else 'allreduce'}"
@@ -160,12 +169,10 @@ def profile_allreduce(
             func(input, loop_num=1)
 
         if enable_cudagraph:
-            # Run one multi-iteration warmup, not repeated single-iteration
-            # warmups: `output = allreduce(x)` keeps the previous output alive
-            # while the next RHS allocates its output, seeding the same two
-            # reusable output windows that graph capture will need.
+            # Register every window size used by the captured loop eagerly;
+            # NCCL registration itself is not capture-safe.
             func(input, loop_num=3)
-            with torch.cuda.graph(graph, stream=stream):
+            with nccl_window_graph_capture(graph, graph_pool, stream=stream):
                 output = func(input)
 
         dist.barrier()
@@ -190,13 +197,27 @@ def profile_allreduce(
 
     if fusion == AllReduceFusionOp.NONE and not profile_gemm_allreduce:
         allreduce_ref = (input * mapping.world_size)
-        torch.testing.assert_close(
-            output,
-            allreduce_ref,
-            atol=1e-2,
-            rtol=1e-2,
-            msg="Allreduce result mismatch",
-        )
+        # func's per-iteration scopes release eager window outputs on exit, so
+        # verify a fresh result while its lease is held. A captured output stays
+        # owned by graph_pool until release_nccl_window_graph_owner below.
+        with torch.cuda.stream(stream), \
+                discard_nccl_window_tensor_outputs((input, residual)):
+            if not enable_cudagraph:
+                output = allreduce(input, all_reduce_params=allreduce_params)
+            torch.testing.assert_close(
+                output,
+                allreduce_ref,
+                atol=1e-2,
+                rtol=1e-2,
+                msg="Allreduce result mismatch",
+            )
+    # A symmetric benchmark input may itself own a registered window.
+    with nccl_window_tensor_scope(input):
+        pass
+    if graph_pool is not None:
+        graph.reset()
+        release_nccl_window_graph_owner(graph_pool)
+
     return median_ms
 
 
@@ -383,7 +404,6 @@ _STRATEGY_MAP = {
     "AUTO": AllReduceStrategy.AUTO,
     "MNNVL": AllReduceStrategy.MNNVL,
 }
-_UB_STRATEGIES = {AllReduceStrategy.NCCL_SYMMETRIC, AllReduceStrategy.UB}
 _FUSION_MAP = {
     "NONE":
     AllReduceFusionOp.NONE,
@@ -434,6 +454,7 @@ def _profile_ub(mapping,
     ub_input = copy_to_userbuffers(input)
 
     def func(loop_num=inner_loop):
+        output = None
         for _ in range(loop_num):
             output = allreduce(ub_input, all_reduce_params=allreduce_params)
         return output
@@ -578,19 +599,24 @@ def allreduce_benchmark_all(
                 shape_list.append((total_elems // 4096, 4096))
             nbytes *= ratio
 
-    # init user-buffers
-    need_ub = bool(_UB_STRATEGIES & set(strategies))
-    if need_ub:
-        if ub.ub_supported():
-            max_elems = max(s[0] * s[1] for s in shape_list)
-            ub.initialize_userbuffers_manager(world_size, 1, 1, rank,
-                                              torch.cuda.device_count(),
-                                              max_elems * elem_size)
-        else:
+    # init user-buffers (only AllReduceStrategy.UB uses UserBuffers;
+    # NCCL_SYMMETRIC uses its own NCCL symmetric window allocator)
+    if AllReduceStrategy.UB in strategies:
+        ub_ready = False
+        if ub.ub_supported() and os.environ.get("UB_SKIPMC") is None:
+            if shape_list:
+                max_elems = max(s[0] * s[1] for s in shape_list)
+                max_bytes = max_elems * elem_size
+                ub.initialize_userbuffers_manager(world_size, 1, 1, rank,
+                                                  torch.cuda.device_count(),
+                                                  max_bytes)
+            ub_ready = ub.ub_mc_supported()
+        if not ub_ready:
             if rank == 0:
-                print("[WARN] ub not supported, skipping UB-based strategies.",
-                      flush=True)
-            strategies = [s for s in strategies if s not in _UB_STRATEGIES]
+                print(
+                    "[WARN] UserBuffers multicast not available, skipping UB strategy.",
+                    flush=True)
+            strategies = [s for s in strategies if s != AllReduceStrategy.UB]
             strategy_names = [s.name for s in strategies]
 
     # create AllReduce instances

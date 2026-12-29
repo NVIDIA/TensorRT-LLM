@@ -1,0 +1,48 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+metadata:
+  model_name: qwen3.8_flash_next_fp4
+  supported_gpus: [GB300]
+hardware:
+  gpus_per_node: 1
+server_configs:
+- name: tp1_mtp3_agentx_con1
+  model_name: qwen3.8_flash_next_fp4
+  server_env_var: >-
+    TRTLLM_QWEN4_EXP_PLE_HOST_OFFLOAD=1
+    TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=3
+  tensor_parallel_size: 1
+  pipeline_parallel_size: 1
+  moe_expert_parallel_size: 1
+  trust_remote_code: true
+  modeling_v2: require
+  max_batch_size: 1
+  max_num_tokens: 8192
+  max_seq_len: 262144
+  enable_chunked_prefill: true
+  moe_config:
+    backend: TRTLLM
+  cuda_graph_config:
+    enable_padding: true
+    max_batch_size: 1
+  kv_cache_config:
+    free_gpu_memory_fraction: 0.6
+    enable_block_reuse: true
+    mamba_ssm_cache_dtype: bfloat16
+    mamba_state_config:
+      periodic_snapshot_interval: 256
+  speculative_config:
+    decoding_type: MTP
+    max_draft_len: 3
+  client_configs:
+  - name: agentx_con1_duration900
+    concurrency: 1
+    benchmark_client: agentx
+    dataset_file: semianalysis_cc_traces_weka_062126_256k
+    client_env_var: >-
+      AGENTX_DURATION=900
+      AGENTX_MAX_CTX=262144
+      AGENTX_WARMUP_PER_LANE=10
+      AGENTX_TIMEOUT_GRACE=2400
+      AGENTX_EXTRA_ARGS=--num-dataset-entries=393

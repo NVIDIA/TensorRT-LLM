@@ -34,9 +34,8 @@ _TaintTuple: TypeAlias = tuple[Optional[str], str, str, str]
 class Hooks:
     """The points in a test's lifecycle the guest bootstrap needs to react to.
 
-    A test starting (``switch_test_context``) or finishing (``record_test_outcome``), the
-    session ending (``flush_coverage``, ``record_channel_taints``), and a pool executor
-    spawning workers for the current test (``note_expected_workers``). No-op by default;
+    A test starting (``switch_test_context``) or finishing (``record_test_outcome``), and the
+    session ending (``flush_coverage``, ``record_channel_taints``). No-op by default;
     ``sitecustomize.py`` installs the real implementations as ``active`` once CBTS coverage
     is active in this process.
     """
@@ -46,6 +45,9 @@ class Hooks:
 
     def record_test_outcome(self, nodeid: Optional[str], outcome: str) -> None:
         """Record a test's pytest outcome for the merge-side completeness signal (outer pytest only)."""
+
+    def synchronize_multi_node(self, nodeid: str, phase: str) -> Optional[bool]:
+        """Fence and save persistent MGMN ranks; no-op for single-node collection."""
 
     def flush_coverage(self) -> Optional[str]:
         """Write this process's coverage now instead of waiting for the atexit save."""
@@ -60,9 +62,6 @@ class Hooks:
         learned of some other way -- see ``ContextServer.diagnostics`` for the current
         source.
         """
-
-    def note_expected_workers(self, nodeid: Optional[str], n: int) -> None:
-        """Record that the coordinator spawned n subprocess pool workers for a test."""
 
 
 active: Hooks = Hooks()

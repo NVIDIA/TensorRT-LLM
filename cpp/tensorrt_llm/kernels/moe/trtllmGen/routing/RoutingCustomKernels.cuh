@@ -354,6 +354,7 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts <= 1024 ? KernelPa
                     mnLimit2 = mulTileN<int32_t>(ctaOffsetPerExpert[e], params.mTileTokensDim) + accExpertCount[e];
                 }
                 params.mPtrCtaIdxXyToMnLimit[ctaOffsetPerExpert[e] + cta] = min(mnLimit1, mnLimit2);
+                fillPermutedIdxPadding(params.mPtrPermutedIdxToTokenIdx, mnLimit2, mnLimit1);
             }
         }
     }
@@ -738,6 +739,7 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts <= 1024 ? KernelPa
                                 = mulTileN<int32_t>(ctaOffsetPerExpert[e], params.mTileTokensDim) + accExpertCount[e];
                         }
                         params.mPtrCtaIdxXyToMnLimit[ctaOffsetPerExpert[e] + cta] = min(mnLimit1, mnLimit2);
+                        fillPermutedIdxPadding(params.mPtrPermutedIdxToTokenIdx, mnLimit2, mnLimit1);
                     }
                 }
             }
@@ -1070,6 +1072,7 @@ __global__ void __launch_bounds__(1024) routingIndicesDynBlockKernel(KernelParam
                         mnLimit2 = mulTileN<int32_t>(ctaOffsetPerExpert[e], params.mTileTokensDim) + accExpertCount[e];
                     }
                     params.mPtrCtaIdxXyToMnLimit[ctaOffsetPerExpert[e] + cta] = min(mnLimit1, mnLimit2);
+                    fillPermutedIdxPadding(params.mPtrPermutedIdxToTokenIdx, mnLimit2, mnLimit1);
                 }
             }
         }
@@ -1393,6 +1396,7 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts <= 1024 ? KernelPa
                     mnLimit2 = mulTileN<int32_t>(ctaOffset, params.mTileTokensDim) + localCount;
                 }
                 params.mPtrCtaIdxXyToMnLimit[ctaOffset + cta] = min(mnLimit1, mnLimit2);
+                fillPermutedIdxPadding(params.mPtrPermutedIdxToTokenIdx, mnLimit2, mnLimit1);
             }
         }
 
@@ -1691,10 +1695,7 @@ void launchClusterKernelForPolicy(Data const& data, void* stream)
             launchClusterKernelForTier<ClusterBlockDim, PreProc, PostProc, decltype(eTag)::value,
                 decltype(kTag)::value>(data, stream);
         });
-    if (!dispatched)
-    {
-        TLLM_LOG_ERROR("No tier covers numExperts=%d topK=%d", data.mNumExperts, data.mTopK);
-    }
+    checkTierDispatched(dispatched, data);
 }
 
 template <int ClusterBlockDim>
@@ -1924,10 +1925,7 @@ void launchHistogramScoresKernel(Data const& data, uint32_t maxNumBlocks, uint32
                         effectiveThreads,
                         /*smemSize=*/0, stream, PreProc, PostProc, decltype(eTag)::value, decltype(kTag)::value);
                 });
-            if (!dispatched)
-            {
-                TLLM_LOG_ERROR("No tier covers numExperts=%d topK=%d", data.mNumExperts, data.mTopK);
-            }
+            checkTierDispatched(dispatched, data);
         });
 }
 #endif // defined(TRTLLM_ROUTING_CUSTOM_ENTRY)
@@ -2086,6 +2084,16 @@ bool prefersSmallTokenKernel(RoutingPreprocessType preprocessType, RoutingPostpr
         && numTokens <= getSmallTokenKernelMaxNumTokens(dispatchedMaxExperts) && !coopWinsSingleToken;
 }
 
+bool coopLaunchDisabled()
+{
+    static bool const disabled = []
+    {
+        char const* env = std::getenv("TLLM_ROUTING_DISABLE_COOP_LAUNCH");
+        return env != nullptr && env[0] == '1';
+    }();
+    return disabled;
+}
+
 void run(Data const& data, void* stream)
 {
     TLLM_CHECK_WITH_INFO(data.mPtrTopKPacked != nullptr || data.mPtrScores != nullptr || data.mPtrTopKIds != nullptr,
@@ -2190,7 +2198,8 @@ void run(Data const& data, void* stream)
 
         launchHistogramScoresKernel(data, maxNumBlocks, numThreadsHist, stream);
 
-        bool const canUseCoop = (smMajor >= 9) && (data.mNumExperts <= 1024) && (data.mPtrPermutedIdxSize != nullptr);
+        bool const canUseCoop = !coopLaunchDisabled() && (smMajor >= 9) && (data.mNumExperts <= 1024)
+            && (data.mPtrPermutedIdxSize != nullptr);
         bool useCoop = false;
         int numBlocksCoop = 0;
 

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -23,12 +23,12 @@ import pytest
 import torch
 import torch.nn as nn
 from mpi4py import MPI
-from mpi4py.futures import MPIPoolExecutor
 
 import tensorrt_llm
 from tensorrt_llm._torch.compilation.backend import Backend
 from tensorrt_llm._torch.modules.linear import Linear, TensorParallelMode
 from tensorrt_llm._torch.modules.rms_norm import RMSNorm
+from tensorrt_llm.executor.mpi_session import create_mpi_pool_executor
 from tensorrt_llm.mapping import Mapping
 
 cloudpickle.register_pickle_by_value(sys.modules[__name__])
@@ -158,7 +158,7 @@ def test_row_linear_residual_norm_fusion(seq_len, hidden_size, fused_add_norm):
     x = torch.randn((seq_len, hidden_size), dtype=dtype)
     residual = torch.randn_like(x)
     l0_weight = torch.randn((hidden_size, hidden_size), dtype=dtype)
-    with MPIPoolExecutor(max_workers=tensor_parallel_size) as executor:
+    with create_mpi_pool_executor(max_workers=tensor_parallel_size) as executor:
         results = executor.map(
             run_single_rank,
             *zip(*[(tensor_parallel_size,
@@ -167,7 +167,3 @@ def test_row_linear_residual_norm_fusion(seq_len, hidden_size, fused_add_norm):
         )
         for r in results:
             assert r is True
-
-
-if __name__ == "__main__":
-    test_row_linear_residual_norm_fusion(256, True)

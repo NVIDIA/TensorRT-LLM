@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
+from unittest.mock import Mock
 
 from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import (
     CtxTransferStatus,
@@ -45,6 +46,11 @@ class FakeKvCacheTransceiver(KvCacheTransceiver):
     ``py_request_id`` and a writable ``state`` attribute.
     """
 
+    _fp4_mla_bridge_enabled: bool
+    _describe_transfer_timeout: Mock
+
+    kv_transfer_poll_interval_ms = 1000
+
     def __init__(
         self,
         kv_transfer_timeout_ms: Optional[int] = None,
@@ -70,6 +76,8 @@ class FakeKvCacheTransceiver(KvCacheTransceiver):
         self._recv_started: set = set()
         # Chronological record of contract calls, for call-order assertions.
         self.call_log: List[str] = []
+        # Counts passed to set_gen_deferred_receives, in call order.
+        self.deferred_receive_reports: List[int] = []
         self._is_shut_down = False
 
     # -- test scripting API (not part of the contract) ----------------------
@@ -105,11 +113,20 @@ class FakeKvCacheTransceiver(KvCacheTransceiver):
 
     # -- KvCacheTransceiver contract -----------------------------------------
 
+    def status_request_id(self, req: LlmRequest) -> int:
+        return req.py_request_id
+
     @property
     def consumes_transfer_buffer(self) -> bool:
         return self._consumes_transfer_buffer
 
     def respond_and_send_async(self, req: LlmRequest) -> None:
+        profiler = self._kv_profiler
+        if profiler is None or not profiler.observation_active():
+            return self._respond_and_send_async(req)
+        return profiler.submit(req, "send", self._respond_and_send_async)
+
+    def _respond_and_send_async(self, req: LlmRequest) -> None:
         self._assert_alive("respond_and_send_async")
         rid = req.py_request_id
         self.call_log.append(f"respond_and_send_async:{rid}")
@@ -118,6 +135,12 @@ class FakeKvCacheTransceiver(KvCacheTransceiver):
         self._pending_sends[rid] = req
 
     def request_and_receive_sync(self, req: LlmRequest) -> None:
+        profiler = self._kv_profiler
+        if profiler is None or not profiler.observation_active():
+            return self._request_and_receive_sync(req)
+        return profiler.submit(req, "recv", self._request_and_receive_sync, synchronous=True)
+
+    def _request_and_receive_sync(self, req: LlmRequest) -> None:
         self._assert_alive("request_and_receive_sync")
         rid = req.py_request_id
         self.call_log.append(f"request_and_receive_sync:{rid}")
@@ -131,7 +154,16 @@ class FakeKvCacheTransceiver(KvCacheTransceiver):
         else:
             req.state = LlmRequestState.DISAGG_TRANS_ERROR
 
+    def set_gen_deferred_receives(self, count: int) -> None:
+        self.deferred_receive_reports.append(count)
+
     def request_and_receive_async(self, req: LlmRequest) -> None:
+        profiler = self._kv_profiler
+        if profiler is None or not profiler.observation_active():
+            return self._request_and_receive_async(req)
+        return profiler.submit(req, "recv", self._request_and_receive_async)
+
+    def _request_and_receive_async(self, req: LlmRequest) -> None:
         self._assert_alive("request_and_receive_async")
         rid = req.py_request_id
         self.call_log.append(f"request_and_receive_async:{rid}")
@@ -141,6 +173,14 @@ class FakeKvCacheTransceiver(KvCacheTransceiver):
         self._pending_recvs[rid] = req
 
     def check_context_transfer_status(
+        self, at_least_request_num: Optional[int], mark_complete: bool = False
+    ) -> CtxTransferStatus:
+        result = self._check_context_transfer_status(at_least_request_num, mark_complete)
+        if self._kv_profiler is not None:
+            self._kv_profiler.context_polled(result)
+        return result
+
+    def _check_context_transfer_status(
         self, at_least_request_num: Optional[int], mark_complete: bool = False
     ) -> CtxTransferStatus:
         self._assert_alive("check_context_transfer_status")
@@ -160,6 +200,17 @@ class FakeKvCacheTransceiver(KvCacheTransceiver):
         return CtxTransferStatus(completed, errors)
 
     def check_gen_transfer_status(self, at_least_request_num: Optional[int]) -> GenTransferStatus:
+        try:
+            result = self._check_gen_transfer_status(at_least_request_num)
+        except BaseException:
+            if self._kv_profiler is not None:
+                self._kv_profiler.generation_poll_failed()
+            raise
+        if self._kv_profiler is not None:
+            self._kv_profiler.generation_polled(result)
+        return result
+
+    def _check_gen_transfer_status(self, at_least_request_num: Optional[int]) -> GenTransferStatus:
         self._assert_alive("check_gen_transfer_status")
         self._assert_finite_poll("check_gen_transfer_status", at_least_request_num)
         self.call_log.append(f"check_gen_transfer_status:{at_least_request_num}")
@@ -188,6 +239,12 @@ class FakeKvCacheTransceiver(KvCacheTransceiver):
         Always succeeds immediately: the mid-write refusal (returning False)
         and the caller's retry path are not modeled.
         """
+        cancelled = self._cancel_request(req)
+        if self._kv_profiler is not None:
+            self._kv_profiler.cancellation_result(req, cancelled)
+        return cancelled
+
+    def _cancel_request(self, req: LlmRequest) -> bool:
         self._assert_alive("cancel_request")
         rid = req.py_request_id
         self.call_log.append(f"cancel_request:{rid}")
@@ -222,9 +279,20 @@ class FakeKvCacheTransceiver(KvCacheTransceiver):
         return {}
 
     def shutdown(self) -> None:
+        self._shutdown()
+        if self._kv_profiler is not None:
+            self._kv_profiler.shutdown_complete()
+
+    def _shutdown(self) -> None:
         self._is_shut_down = True
 
     # -- internal invariants --------------------------------------------------
+
+    def __enter__(self) -> "FakeKvCacheTransceiver":
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.shutdown()
 
     def _assert_alive(self, method: str) -> None:
         assert not self._is_shut_down, f"{method} called after shutdown"

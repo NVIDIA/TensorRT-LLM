@@ -18,6 +18,7 @@
 #pragma once
 
 #include "tensorrt_llm/common/logger.h"
+#include "tensorrt_llm/common/stringUtils.h"
 
 #include <algorithm>
 #include <array>
@@ -131,20 +132,19 @@ namespace tensorrt_llm::executor::kv_cache::bounce
 }
 
 /// POD config for the bounce v2 pipeline. There is no `enabled` field: the on/off switch is
-/// CacheTransceiverConfig's agent_bounce_buffer_enable + kv_cache_bounce_size_mb (which the Python
-/// frontend folds into the agent's arena size in MiB: 0 = off, >0 = arena size), and at runtime
-/// "bounce on" simply means the owning agent built its bounce state (mBounce != nullptr).
-/// `arenaSizeBytes` is NOT env-backed either — the owning agent sets it from the same knob. The
-/// expert knobs resolve as: agent_bounce_params dict > TRTLLM_NIXL_BOUNCE_* env var > built-in
-/// default (`fromEnv()` reads the env, `fromParams()` layers the dict on top). Byte-valued knobs
-/// accept an optional case-insensitive binary suffix such as "256MB", "1gb", or "512KiB"
-/// (K/M/G == KiB/MiB/GiB, powers of two).
+/// CacheTransceiverConfig's kv_cache_bounce_size_mb (which the Python frontend passes as the
+/// agent's arena size in MiB: 0 = off, >0 = arena size), and at runtime "bounce on" simply means
+/// the owning agent built its bounce state (mBounce != nullptr). `arenaSizeBytes` is NOT env-backed
+/// either — the owning agent sets it from the same knob. The expert knobs resolve as:
+/// agent_bounce_params dict > TRTLLM_NIXL_BOUNCE_* env var > built-in default (`fromEnv()` reads
+/// the env, `fromParams()` layers the dict on top). Byte-valued knobs accept an optional
+/// case-insensitive binary suffix such as "256MB", "1gb", or "512KiB" (K/M/G == KiB/MiB/GiB, powers
+/// of two).
 struct BounceConfig
 {
-    // Overwritten with the agent arena size (MiB << 20, derived from CacheTransceiverConfig's
-    // kv_cache_bounce_size_mb + agent_bounce_buffer_enable) on every production path
-    // (maybeInitBounce); the
-    // default only serves unit tests that construct a BounceConfig{} directly.
+    // Overwritten with the agent arena size (CacheTransceiverConfig's kv_cache_bounce_size_mb << 20)
+    // on every production path (maybeInitBounce); the default only serves unit tests that construct a
+    // BounceConfig{} directly.
     std::size_t arenaSizeBytes{512ULL << 20};
     std::size_t arenaAllocationGranularityBytes{1ULL << 20}; // arena_allocation_granularity
     std::size_t maxChunkSizeBytes{32ULL << 20};              // max_chunk_size
@@ -159,7 +159,7 @@ struct BounceConfig
     // min_descriptor_count lowered. max_average_descriptor_size = 0 routes EVERY write to standard
     // NIXL (an outbound gate off switch, not "no limit") — it disables OUTBOUND routing only: the arena is still
     // allocated and registered, the handshake still advertised, and inbound grants/scatter still
-    // served; to turn the feature off use agent_bounce_buffer_enable=false. min_descriptor_count = 0
+    // served; to turn the feature off set kv_cache_bounce_size_mb=0. min_descriptor_count = 0
     // means no minimum.
     std::size_t minDescriptorCount{1024};                   // min_descriptor_count
     std::size_t maxAverageDescriptorSizeBytes{16ULL << 10}; // max_average_descriptor_size
@@ -193,6 +193,35 @@ struct BounceConfig
     // memory instead of staging them in device scratch first. Faster at every plan size (same
     // bytes over the bus, but no H2D-then-kernel serialization), so on by default.
     bool useZeroCopyArguments{true};
+    // scatter_on_order_stream: once the owner hands the transport the stream its model forwards run
+    // on (BounceTransport::setScatterOrderStream), receive-side scatters are enqueued on THAT stream
+    // instead of a private copy stream. Each scatter then runs strictly between two forwards: it
+    // never shares SMs with a forward that assumes it owns the whole GPU (persistent cross-rank
+    // kernels with an SM-count grid), and it never writes KV pages while a forward reads them. The
+    // RDMA transfer itself still overlaps the forward; only the device-side copy is serialized.
+    // Without a registered stream (or with this off, the default) scatters keep the private-stream path.
+    bool scatterOnOrderStream{false};
+    // scatter_blocking_sync: with scatter_on_order_stream, a scatter worker waiting for its ordered
+    // scatter (queued behind the forward on the order stream) blocks in the driver instead of spinning
+    // a CPU core (cudaEventBlockingSync on the copy contexts' events). Off: the worker spin-waits on the event.
+    bool scatterBlockingSync{true};
+    // scatter_copy_engine: receive-side scatters with NO registered order stream run on the GPU copy
+    // engines (one cudaMemcpy3DBatchAsync per chunk, one 2D copy per coalesced run) instead of the SM copy
+    // kernel, on the private copy stream. Copy engines use no SMs, so such a scatter can never take an SM
+    // from a forward whose persistent grid needs every SM (cross-rank kernels with an SM-count grid). With
+    // a registered order stream the kernel scatter stays on it (between forwards, and faster than the copy
+    // engines on small pieces). A chunk the copy engines reject falls back to the kernel path. Off (the
+    // default): every scatter uses the kernel path.
+    bool scatterCopyEngine{false};
+    // copy_stream_priority: priority of the private gather/scatter copy streams. "greatest" (default)
+    // lets copy blocks take any SM that frees up first; "default" queues them with model work (for
+    // persistent SM-count grids, which greatest-priority copies can starve of SMs).
+    enum class StreamPriority : std::uint8_t
+    {
+        kGreatest = 0,
+        kDefault,
+    };
+    StreamPriority copyStreamPriority{StreamPriority::kGreatest};
 
     /// Re-derive the lease/quarantine values from the one user-visible timeout (see the field
     /// comments): the lease must exceed the peers' request timeout, and time is the only write
@@ -210,6 +239,22 @@ struct BounceConfig
                                     std::int64_t{2} * requestTimeoutMs, std::numeric_limits<int>::max()))
                                                      : 0;
         quarantineMs = requestTimeoutMs;
+    }
+
+    /// Case-insensitive greatest/default -> StreamPriority, anything else -> nullopt.
+    [[nodiscard]] static std::optional<StreamPriority> parseStreamPriority(std::string const& raw)
+    {
+        std::string s = raw;
+        tensorrt_llm::common::toLower(s);
+        if (s == "greatest")
+        {
+            return StreamPriority::kGreatest;
+        }
+        if (s == "default")
+        {
+            return StreamPriority::kDefault;
+        }
+        return std::nullopt;
     }
 
     /// Apply one knob given as a (key, value) string pair. Returns false when the key is unknown.
@@ -329,6 +374,29 @@ struct BounceConfig
         {
             setBool(cfg.useZeroCopyArguments);
         }
+        else if (key == "scatter_on_order_stream")
+        {
+            setBool(cfg.scatterOnOrderStream);
+        }
+        else if (key == "scatter_copy_engine")
+        {
+            setBool(cfg.scatterCopyEngine);
+        }
+        else if (key == "scatter_blocking_sync")
+        {
+            setBool(cfg.scatterBlockingSync);
+        }
+        else if (key == "copy_stream_priority")
+        {
+            if (auto p = parseStreamPriority(value))
+            {
+                cfg.copyStreamPriority = *p;
+            }
+            else
+            {
+                warnBad();
+            }
+        }
         else
         {
             return false;
@@ -338,14 +406,14 @@ struct BounceConfig
 
     /// Defaults overridden by any set TRTLLM_NIXL_BOUNCE_* env var. Each call reads the current
     /// environment. The on/off switch and the arena size are NOT read here — they only come from
-    /// CacheTransceiverConfig (agent_bounce_buffer_enable + kv_cache_bounce_size_mb).
+    /// CacheTransceiverConfig (kv_cache_bounce_size_mb).
     [[nodiscard]] static BounceConfig fromEnv()
     {
         // paramKey -> env var name. Byte-valued knobs keep the historical _BYTES env suffix.
         // KEEP IN SYNC with AGENT_BOUNCE_PARAM_KEYS in
         // tensorrt_llm/_torch/disaggregation/nixl/bounce_knobs.py, which the llm_args validator
         // uses to reject unknown agent_bounce_params keys upfront.
-        static constexpr std::array<std::pair<char const*, char const*>, 11> kEnvKnobs{{
+        static constexpr std::array<std::pair<char const*, char const*>, 15> kEnvKnobs{{
             {"max_chunk_size", "TRTLLM_NIXL_BOUNCE_MAX_CHUNK_SIZE_BYTES"},
             {"arena_allocation_granularity", "TRTLLM_NIXL_BOUNCE_ARENA_ALLOCATION_GRANULARITY_BYTES"},
             {"max_average_descriptor_size", "TRTLLM_NIXL_BOUNCE_MAX_AVERAGE_DESCRIPTOR_SIZE_BYTES"},
@@ -357,6 +425,10 @@ struct BounceConfig
             {"disable_fabric_memory", "TRTLLM_NIXL_BOUNCE_DISABLE_FABRIC_MEMORY"},
             {"enable_eager_gather", "TRTLLM_NIXL_BOUNCE_ENABLE_EAGER_GATHER"},
             {"use_zero_copy_arguments", "TRTLLM_NIXL_BOUNCE_USE_ZERO_COPY_ARGUMENTS"},
+            {"scatter_on_order_stream", "TRTLLM_NIXL_BOUNCE_SCATTER_ON_ORDER_STREAM"},
+            {"scatter_copy_engine", "TRTLLM_NIXL_BOUNCE_SCATTER_COPY_ENGINE"},
+            {"scatter_blocking_sync", "TRTLLM_NIXL_BOUNCE_SCATTER_BLOCKING_SYNC"},
+            {"copy_stream_priority", "TRTLLM_NIXL_BOUNCE_COPY_STREAM_PRIORITY"},
         }};
         BounceConfig cfg;
         for (auto const& [paramKey, envName] : kEnvKnobs)

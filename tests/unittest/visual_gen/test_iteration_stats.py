@@ -13,6 +13,8 @@ import pytest
 
 from tensorrt_llm._torch.visual_gen.executor import _IterationStatsTracker
 
+pytestmark = pytest.mark.cpu_only
+
 # Required snapshot fields per the ticket / docstring.
 _REQUIRED_FIELDS = {
     "iter",

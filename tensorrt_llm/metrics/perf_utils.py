@@ -18,9 +18,41 @@ Kept in tensorrt_llm/metrics/ so that this logic has no GPU / heavy
 dependencies and can be unit-tested without a full TensorRT-LLM install.
 """
 
+import math
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Optional
 
 from .enums import MetricNames, RequestEventTiming
+
+_input_processing_observer: ContextVar[Callable[[str, float, str | None], None] | None] = (
+    ContextVar("input_processing_observer", default=None)
+)
+
+
+def _start_input_processing() -> float | None:
+    return time.perf_counter() if _input_processing_observer.get() is not None else None
+
+
+def _record_input_processing(
+    stage: str, started: float | None, modality: str | None = None
+) -> None:
+    if started is not None:
+        observer = _input_processing_observer.get()
+        if observer is not None:
+            observer(stage, time.perf_counter() - started, modality)
+
+
+@contextmanager
+def _time_input_processing(stage: str, modality: str | None = None) -> Iterator[None]:
+    """Measure an input stage only within an opted-in request context."""
+    started = _start_input_processing()
+    try:
+        yield
+    finally:
+        _record_input_processing(stage, started, modality)
 
 
 def process_req_perf_metrics(
@@ -71,6 +103,28 @@ def process_req_perf_metrics(
     # INFERENCE_TIME = first_scheduled → last_token (total execution time).
     if last_token > 0 and first_scheduled > 0:
         stat[MetricNames.INFERENCE_TIME] = last_token - first_scheduled
+
+    transfer_start = req_perf_metrics_dict.get(RequestEventTiming.KV_CACHE_TRANSFER_START, 0)
+    transfer_end = req_perf_metrics_dict.get(RequestEventTiming.KV_CACHE_TRANSFER_END, 0)
+    transfer_duration = req_perf_metrics_dict.get(
+        RequestEventTiming.KV_CACHE_TRANSFER_LOCAL_DURATION
+    )
+    if transfer_duration is not None:
+        if transfer_duration > 0 and math.isfinite(transfer_duration):
+            stat[MetricNames.KV_CACHE_TRANSFER_TIME] = transfer_duration
+    elif (
+        transfer_start > 0
+        and transfer_end > transfer_start
+        and math.isfinite(transfer_start)
+        and math.isfinite(transfer_end)
+    ):
+        stat[MetricNames.KV_CACHE_TRANSFER_TIME] = transfer_end - transfer_start
+    transfer_bytes = req_perf_metrics_dict.get(
+        RequestEventTiming.KV_CACHE_TRANSFER_LOCAL_SIZE,
+        req_perf_metrics_dict.get(RequestEventTiming.KV_CACHE_SIZE, 0),
+    )
+    if transfer_bytes > 0 and math.isfinite(transfer_bytes):
+        stat[MetricNames.KV_CACHE_TRANSFER_BYTES] = transfer_bytes
 
     # Token counts — recorded per candidate.  When n>1 each candidate has
     # its own timestamps and token stream so metrics are valid per candidate.
