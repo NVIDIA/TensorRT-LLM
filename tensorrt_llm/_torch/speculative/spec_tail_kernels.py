@@ -810,7 +810,7 @@ def store_context_kv_paged(
         (v.stride(0), v.stride(1), v.stride(2)) if has_v else (0, 0, 0)
     )
     total_dim = num_heads * head_dim
-    block_d = min(256, triton.next_power_of_2(total_dim))
+    block_d = min(512, triton.next_power_of_2(total_dim))
     grid = (
         triton.cdiv(num_tokens, _STORE_KV_BLOCK_T),
         triton.cdiv(total_dim, block_d),
