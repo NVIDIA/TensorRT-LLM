@@ -217,9 +217,13 @@ def _check_validator(call: inspect.Signature, valid: inspect.Signature, *, keywo
     bound = valid.bind(
         *(p.name for p in pos), **{p.name: p.name for p in named if p.kind == p.KEYWORD_ONLY}
     )
+    varargs = next((p.name for p in valid.parameters.values() if p.kind == p.VAR_POSITIONAL), None)
+    vararg_values = set(bound.arguments.get(varargs, ())) if varargs is not None else set()
     for p in pos:
         target = valid.parameters.get(p.name)
         if target is None or target.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD):
+            if p.name not in vararg_values:
+                raise TypeError(f"binds positional {p.name} to a different slot")
             continue
         if target.kind == p.KEYWORD_ONLY:
             raise TypeError(f"accepts {p.name} only by keyword")
@@ -270,6 +274,7 @@ def test_is_valid_accepts_everything_call_accepts():
         ("x, y, z", "x, **kwargs", "too many positional"),
         ("x, y=1, flag=True", "x, *args, flag=True, **kwargs", "only by keyword"),
         ("x, out=None", "x, scale=None, out=None", "different slot"),
+        ("x, out=None", "x, reference_scale=None, **kwargs", "different slot"),
         ("x, y=None", "x, y", "missing a required argument"),
         ("x, *, scale=None", "x", "unexpected keyword"),
         ("x, y=1, *, flag=True", "x, *args, flag=True, **kwargs", None),
