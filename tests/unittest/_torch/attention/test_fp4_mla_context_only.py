@@ -30,6 +30,8 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import (
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.mapping import Mapping
 
+pytestmark = pytest.mark.cpu_only
+
 DISAGG_ROLE_ENV = "TRTLLM_DISAGG_ROLE"
 
 
@@ -100,12 +102,11 @@ def _dummy_requests(monkeypatch, context_only: bool):
         else None
     )
     factory = object.__new__(DummyRequestFactory)
-    factory.kv_cache_manager_key = ResourceManagerType.KV_CACHE_MANAGER
     factory._config = SimpleNamespace(spec_config=None)
     # Stop as soon as the factory starts building a batch.
     monkeypatch.setattr(
         dummy_requests,
-        "get_draft_kv_cache_manager",
+        "get_draft_request_manager",
         Mock(side_effect=RuntimeError("warmup batch reached")),
     )
     return factory, resources

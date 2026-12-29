@@ -17,7 +17,6 @@ all available backends (FMA, DeepGEMM split-K, DeepGEMM no-split) at warmup.
 Falls back to FMA when DeepGEMM is unavailable or autotuner cache misses.
 """
 
-import os
 from functools import lru_cache, partial
 from typing import Any, List
 
@@ -295,6 +294,22 @@ def _dg_only_bigfuse_widths(lagged: bool) -> tuple[int, ...]:
 #   tile_m:  FMA M-tile (only used for "fma" backend, 0 otherwise)
 #   bigfuse_bs: BigFuse block size {128, 256, 512}
 _FALLBACK_TACTIC = ("fma", 0, 0, 0)
+_PRE_MAPPING_DETERMINISTIC_BIGFUSE_BS = 256
+
+
+def _force_mhc_deterministic() -> bool:
+    from .mhc_lowm import force_mhc_deterministic
+
+    return force_mhc_deterministic()
+
+
+def _pre_mapping_deterministic_tactic(n_out: int) -> tuple[str, int, int, int]:
+    """Fixed single-split FMA + BigFuse-256 tactic with a single reduction order."""
+    tile_n = next(
+        (tn for tn in reversed(_FMA_TILE_N_OPTIONS) if tn <= 6 and n_out % tn == 0),
+        1,
+    )
+    return ("fma", tile_n, 1, _PRE_MAPPING_DETERMINISTIC_BIGFUSE_BS)
 
 
 class MhcPreMappingRunner(TunableRunner):
@@ -544,6 +559,9 @@ def mhc_pre_mapping_fused(
 
     Backend selection is handled by the autotuner at warmup.
     Falls back to FMA when DeepGEMM is unavailable or cache misses.
+    With ``FORCE_DETERMINISTIC=1`` or ``FORCE_MHC_KERNEL_DETERMINISTIC=1`` the
+    autotuner is bypassed and a fixed single-split FMA + BigFuse-256 tactic runs
+    so the reduction order does not vary across token buckets or engine replicas.
 
     Args:
         w_t: [N, K] float32 weight (row-major, pre-transposed).
@@ -558,16 +576,21 @@ def mhc_pre_mapping_fused(
         sinkhorn_repeat=sinkhorn_repeat,
     )
 
-    tuner = AutoTuner.get()
-    _, best_tactic = tuner.choose_one(
-        "trtllm::mhc_pre_mapping",
-        [runner],
-        MhcPreMappingRunner.tuning_config,
-        [x, w_t, residual, hc_scale, hc_base],
-        norm_weight=norm_weight,
-        norm_eps=norm_eps,
-        pre_mix_ext=pre_mix_ext,
-    )
+    if _force_mhc_deterministic():
+        # Fixed single-split FMA + BigFuse-256 tactic: keeps one reduction order
+        # across token counts and ranks, bypassing timing-dependent autotuning.
+        best_tactic = _pre_mapping_deterministic_tactic(w_t.shape[0])
+    else:
+        tuner = AutoTuner.get()
+        _, best_tactic = tuner.choose_one(
+            "trtllm::mhc_pre_mapping",
+            [runner],
+            MhcPreMappingRunner.tuning_config,
+            [x, w_t, residual, hc_scale, hc_base],
+            norm_weight=norm_weight,
+            norm_eps=norm_eps,
+            pre_mix_ext=pre_mix_ext,
+        )
 
     return runner(
         inputs=[x, w_t, residual, hc_scale, hc_base],
@@ -1388,11 +1411,11 @@ def mhc_fused_hc(
     instead: one launch with the same math. Its split-K count follows the token count (DeepGEMM fits
     the split tasks to whole waves of SMs), so a token's result can change in the last bits with its
     batch size; a given size repeats bitwise. It allocates per-stream split barriers on its first
-    launch, which graph capture forbids, so once ``torch.cuda.graph`` has created its default
-    capture stream, the next eager launch also runs once there. A capture on another stream takes it
-    once an eager launch ran on that stream (as a pass graph's warm runs do), else keeps the
-    backends above. The barriers carry the launch's grid id, so a captured launch re-initializes
-    them on every replay.
+    launch, which graph capture forbids, so the first eager launch also runs once on
+    ``torch.cuda.graph``'s default capture stream, creating that stream when no graph has yet. A
+    capture on another stream takes it once an eager launch ran on that stream (as a pass graph's
+    warm runs do), else keeps the backends above. The barriers carry the launch's grid id, so a
+    captured launch re-initializes them on every replay.
 
     With ``FORCE_DETERMINISTIC=1`` or ``FORCE_MHC_KERNEL_DETERMINISTIC=1`` every boundary runs one
     fixed FMA tactic instead, whose result for a token does not depend on its batch.
@@ -1411,10 +1434,7 @@ def mhc_fused_hc(
     """
     if skip_bf16 and not mxfp8:
         raise ValueError("mhc_fused_hc_cuda: skip_bf16=True requires mxfp8=True")
-    force_deterministic = (
-        os.getenv("FORCE_DETERMINISTIC", "0") == "1"
-        or os.getenv("FORCE_MHC_KERNEL_DETERMINISTIC", "0") == "1"
-    )
+    force_deterministic = _force_mhc_deterministic()
     if (
         not force_deterministic
         and pre_mix_ext is not None
@@ -1481,6 +1501,10 @@ def mhc_fused_hc(
         launch()
         if not torch.cuda.is_current_stream_capturing():
             _MEGA_MHC_CAPTURE_STREAMS.add(torch.cuda.current_stream().cuda_stream)
+            if torch.cuda.graph.default_capture_stream is None:
+                # PyTorch creates its capture stream at the first graph; create it here so
+                # the barriers are on it before any capture.
+                torch.cuda.graph.default_capture_stream = torch.cuda.Stream(device=x_prev.device)
         capture_stream = torch.cuda.graph.default_capture_stream
         if (
             capture_stream is not None

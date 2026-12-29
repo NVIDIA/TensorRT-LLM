@@ -96,13 +96,7 @@ def _creator(
         draft_len_schedule=None,
     )
     creator._draft_config = draft
-    creator._mapping = SimpleNamespace(
-        pp_size=1,
-        cp_size=1,
-        tp_size=tp_size,
-        enable_attention_dp=True,
-        pp_layers=lambda num_layers: list(range(num_layers)),
-    )
+    creator._mapping = Mapping(world_size=tp_size, tp_size=tp_size, enable_attention_dp=True)
     creator._tokens_per_block = 128
     creator._max_seq_len = 4096
     creator._unification_max_seq_len = 4096
@@ -293,12 +287,9 @@ def test_drafter_declared_kv_dtype_sets_the_draft_pool_dtype(draft_kv_dtype, exp
     its config; without a declaration the pool keeps the drafter's weights dtype."""
     creator = _declaring_creator(draft_kv_dtype)
 
-    config = creator._get_draft_kv_model_config()
-
-    assert creator._layer_spec_dtype(config, torch.bfloat16) == expected
+    specs = creator._build_unified_dflash_layer_specs(SimpleNamespace(max_attention_window=None))
     # The loaded drafter's own config is not modified.
     assert creator._draft_config.quant_config.kv_cache_quant_algo == QuantAlgo.NVFP4
-    specs = creator._build_unified_dflash_layer_specs(SimpleNamespace(max_attention_window=None))
     assert {spec.dtype for spec in specs} == {expected}
     # One MLA latent row per token and layer: 576 bytes in FP8.
     assert {(spec.num_kv_heads, spec.head_dim, tuple(spec.buffer_roles)) for spec in specs} == {
@@ -563,6 +554,7 @@ def test_base_manager_hooks_read_appended_draft_specs():
     manager.pp_layers = [0, 1, 6]
     manager.layer_offsets = {0: 0, 1: 1, 6: 2}
     manager._legacy_draft_layer_ids = set()
+    assert manager.get_draft_kv_cache_view() is None
     manager._appended_draft_layer_specs = {2: _draft_spec(6)}
 
     assert manager.get_layer_owner(6) is KVCacheLayerOwner.DRAFT
@@ -598,9 +590,7 @@ def test_fp4_mla_transfer_ids_of_appended_draft_layers():
 def test_helix_target_shares_only_with_a_helix_sharding_drafter(reads_helix_pages):
     # Kimi K3 helix8 generation: TP1 x CP8, no attention DP.
     creator = _creator(tp_size=1, is_disagg=True)
-    creator._mapping.cp_size = 8
-    creator._mapping.enable_attention_dp = False
-    creator._mapping.has_cp_helix = lambda: True
+    creator._mapping = Mapping(world_size=8, cp_size=8, cp_config={"cp_type": "HELIX"})
     creator._model_engine.model.draft_model.reads_helix_sharded_ctx_pages = reads_helix_pages
 
     blocker = creator._dflash_unify_blocker()

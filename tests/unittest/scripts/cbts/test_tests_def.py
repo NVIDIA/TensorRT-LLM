@@ -24,7 +24,7 @@ from pathlib import Path
 import pytest
 
 __extra_import_path__ = ["~/jenkins/scripts/cbts"]
-from cbts.blocks import Stage, YAMLIndex, parse_stages_from_groovy
+from cbts.blocks import Stage, YAMLIndex, parse_stages, write_filtered_test_db
 from cbts.rules._helpers import strip_noop_diff_lines
 from cbts.rules.base import PRInputs, RuleResult
 from cbts.rules.tests_def import (
@@ -800,6 +800,108 @@ def _make_cohort_rule(
     return CbtsTestsDefRule(YAMLIndex.load(test_db), stages, tmp_path)
 
 
+def test_shared_moe_helper_selects_direct_consumers(tmp_path: Path) -> None:
+    moe = "unittest/_torch/moe"
+    impl = f"{moe}/impls/trtllm_cutedsl_mega_moe"
+    helper = f"{impl}/test_megamoe_ugpu_helpers.py"
+    feature = f"{moe}/features/test_megamoe_ugpu.py"
+    cpu = f"{impl}/test_cpu.py"
+    (tmp_path / "tests" / impl).mkdir(parents=True)
+    (tmp_path / "tests" / moe / "features").mkdir()
+    (tmp_path / "tests" / helper).write_text("VALUE = 1\n", encoding="utf-8")
+    (tmp_path / "tests" / cpu).write_text(
+        "from .test_megamoe_ugpu_helpers import VALUE\n", encoding="utf-8"
+    )
+    (tmp_path / "tests" / feature).write_text(
+        "def test_feature():\n"
+        "    from _torch.moe.impls.trtllm_cutedsl_mega_moe.test_megamoe_ugpu_helpers import VALUE\n"
+        "    assert VALUE\n",
+        encoding="utf-8",
+    )
+    consumers = {feature, cpu}
+    rule = _make_cohort_rule(
+        tmp_path, {"l0_cpu": consumers, "l0_b200": {f"{impl}/test_single_gpu.py"}}
+    )
+    result = rule.apply(PRInputs(changed_files=[f"tests/{helper}"], diffs={}))
+    assert result is not None
+    assert _entries_by_stem(result) == {"l0_cpu": consumers}
+
+
+@pytest.mark.parametrize("register_shared_module", [True, False])
+def test_shared_test_module_selects_b200_tp1_importer(
+    tmp_path: Path, register_shared_module: bool
+) -> None:
+    # #23597 changes the helper in the TP2 test module. The TP1 wrapper
+    # is registered separately and calls the helper through a sibling import.
+    shared = "unittest/disaggregated/test_transfer_lifecycle_gpu.py"
+    tp1 = "unittest/disaggregated/test_transfer_lifecycle_tp1_gpu.py"
+    unrelated = "unittest/disaggregated/test_unrelated.py"
+    tests_dir = tmp_path / "tests/unittest/disaggregated"
+    tests_dir.mkdir(parents=True)
+    source = "def _run_transfer_lifecycle_gpu():\n    return {'UCX_NET_DEVICES': 'lo'}\n"
+    (tmp_path / "tests" / shared).write_text(source, encoding="utf-8")
+    (tmp_path / "tests" / tp1).write_text(
+        "import test_transfer_lifecycle_gpu as lifecycle\n\n"
+        "def test_cancel_late_kv_tp1():\n    lifecycle._run_transfer_lifecycle_gpu()\n",
+        encoding="utf-8",
+    )
+    test_db = tmp_path / "test-db"
+    test_db.mkdir()
+    yaml_path = test_db / "l0_dgx_b200.yml"
+    yaml_path.write_text(
+        "l0_dgx_b200:\n- condition:\n    terms:\n      system_gpu_count: 2\n  tests:\n"
+        f"  - {tp1}\n  - {unrelated}\n"
+        + (
+            f"- condition:\n    terms:\n      system_gpu_count: 4\n  tests:\n  - {shared}\n"
+            if register_shared_module
+            else ""
+        )
+        + "- condition:\n    terms:\n      system_gpu_count: 8\n  tests:\n"
+        f"  - {unrelated}\n",
+        encoding="utf-8",
+    )
+    stages = {}
+    for gpus in (2, 4, 8):
+        name = f"DGX_B200-{gpus}_GPUs-PyTorch-1"
+        stages[name] = Stage(name, "l0_dgx_b200", "x86_64", 1, 1, {"system_gpu_count": str(gpus)})
+    git_path = f"tests/{shared}"
+    diff = "@@ -1,2 +1,2 @@\n def _run_transfer_lifecycle_gpu():\n-    return {}\n"
+    diff += "+    return {'UCX_NET_DEVICES': 'lo'}\n"
+    result = CbtsTestsDefRule(YAMLIndex.load(test_db), stages, tmp_path).apply(
+        PRInputs(changed_files=[git_path], diffs={git_path: diff})
+    )
+    assert result is not None
+    expected = {"DGX_B200-2_GPUs-PyTorch-1"}
+    if register_shared_module:
+        expected.add("DGX_B200-4_GPUs-PyTorch-1")
+    assert result.affected_stages == expected
+    output = tmp_path / "filtered"
+    write_filtered_test_db(test_db, output, result.block_filters)
+    rendered = (output / yaml_path.name).read_text(encoding="utf-8")
+    assert tp1 in rendered
+    assert unrelated not in rendered
+    assert (shared in rendered) is register_shared_module
+
+
+def test_visual_gen_pool_keeps_distributed_and_cudnn_consumers(tmp_path: Path) -> None:
+    vg = "unittest/_torch/visual_gen"
+    components = f"{vg}/modeling_v2/models/minimax_h3/components"
+    h3 = f"{components}/test_distributed_transformer_and_vae.py"
+    consumers = {
+        f"{vg}/multi_gpu/test_ring_attention.py",
+        f'{h3} -k "test_h3_ulysses_and_parallel_vae"',
+        f"{h3}::test_h3_partial_vae_groups",
+    }
+    entries = consumers | {f"{components}/test_unrelated.py"}
+    wino = f"{vg}/test_wino_vae_kernels.py"
+    rule = _make_cohort_rule(tmp_path, {"l0_dgx_b200": entries, "l0_b200": {wino}})
+
+    result = rule.apply(PRInputs(changed_files=[f"tests/{vg}/multi_gpu/_worker_pool.py"], diffs={}))
+
+    assert result is not None
+    assert _selected_entries(result) == {("l0_dgx_b200", 0): consumers, ("l0_b200", 0): {wino}}
+
+
 def _m3_target(tp_size: int, sm: int = 107) -> str:
     return f"{_COHORT_M3}/minimax_m3_nvfp4__sm_{sm}__tp{tp_size}"
 
@@ -1052,7 +1154,9 @@ def modeling_v2_cohort_real_rule() -> CbtsTestsDefRule:
     repo_root = Path(__file__).resolve().parents[4]
     return CbtsTestsDefRule(
         YAMLIndex.load(repo_root / "tests/integration/test_lists/test-db"),
-        parse_stages_from_groovy(repo_root / "jenkins/L0_Test.groovy", include_post_merge=True),
+        parse_stages(
+            repo_root / "jenkins/scripts/test_stage_configs.json", include_post_merge=True
+        ),
         repo_root,
     )
 

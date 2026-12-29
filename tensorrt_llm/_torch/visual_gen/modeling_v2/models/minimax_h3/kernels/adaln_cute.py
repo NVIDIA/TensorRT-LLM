@@ -1,21 +1,19 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Blackwell SM100+ CuTe-DSL fused gate-residual + RMSNorm + indexed AdaLN modulation.
+"""Blackwell SM100 CuTe-DSL fused gate-residual + RMSNorm + indexed AdaLN modulation.
 
-SM100 Blackwell CuTe-DSL fused AdaLN kernel (``gate_res_norm_mod``,
-proven on GB200 at ``239.79 us``, ``6.77 TB/s`` / ``84.7%`` HBM3e SOL, ``-92.5 ms/req``,
-``parity_pass=True`` with bitwise-exact ``x1`` vs stock) in a ``torch.compile(fullgraph=True)``
-safe custom op ``trtllm::minimax_h3_v2_adaln_cute``.
+Exposed via the ``torch.compile(fullgraph=True)``-safe custom op
+``trtllm::minimax_h3_v2_adaln_cute``.
 
 Computes for ``D = 5376``, ``eps = 1e-5``, ``gate_col = 2``, ``shift_col = 3``, ``scale_col = 4``:
     x1 = bf16(x + mod[idx, 2] * a)
     m  = bf16(rmsnorm_bf16(x1, w, eps=1e-5) * (1 + mod[idx, 4]) + mod[idx, 3])
 """
 
-import torch
+from typing import cast
 
-from tensorrt_llm.logger import logger
+import torch
 
 from . import fused_adaln
 
@@ -443,12 +441,14 @@ if _CUTE_AVAILABLE and cute is not None and dsl_user_op is not None:
         off8 = Int64(tidx * 32)
         off4 = Int64(tidx * 16)
         row_off = Int64(row) * ROW_BYTES
-        x_p = mX.iterator.toint() + row_off
-        a_p = mA.iterator.toint() + row_off
-        x1_p = mX1.iterator.toint() + row_off
-        m_p = mM.iterator.toint() + row_off
-        w_p = mW.iterator.toint()
-        mod_p = mMod.iterator.toint() + Int64(k) * MOD_ROW_BYTES
+        x_ptr = cast(cute.Pointer, mX.iterator)
+        a_ptr = cast(cute.Pointer, mA.iterator)
+        x_p = x_ptr.toint() + row_off
+        a_p = a_ptr.toint() + row_off
+        x1_p = cast(cute.Pointer, mX1.iterator).toint() + row_off
+        m_p = cast(cute.Pointer, mM.iterator).toint() + row_off
+        w_p = cast(cute.Pointer, mW.iterator).toint()
+        mod_p = cast(cute.Pointer, mMod.iterator).toint() + Int64(k) * MOD_ROW_BYTES
 
         if tidx == 0:
             if row % PF_GRP == 0:
@@ -456,8 +456,8 @@ if _CUTE_AVAILABLE and cute is not None and dsl_user_op is not None:
                 nrow = cutlass.min(mX.shape[0] - rp, PF_GRP)
                 if nrow > 0:
                     pf_off = Int64(rp) * ROW_BYTES
-                    prefetch_l2(mX.iterator.toint() + pf_off, nrow * ROW_BYTES)
-                    prefetch_l2(mA.iterator.toint() + pf_off, nrow * ROW_BYTES)
+                    prefetch_l2(x_ptr.toint() + pf_off, nrow * ROW_BYTES)
+                    prefetch_l2(a_ptr.toint() + pf_off, nrow * ROW_BYTES)
         xv = _ld_row(x_p, off8, off4, STREAM)
         av = _ld_row(a_p, off8, off4, STREAM)
         gv = _ld_row(mod_p + GATE_OFF, off8, off4, KEEP)
@@ -519,51 +519,48 @@ if _CUTE_AVAILABLE and cute is not None and dsl_user_op is not None:
             stream=stream,
         )
 
-    _compiled: dict[int, object] = {}
 
-    def _get_compiled(device_idx: int):
-        fn = _compiled.get(device_idx)
-        if fn is None:
-            s = cute.sym_int()
-            bf = cutlass.BFloat16
-            fx = cute.runtime.make_fake_tensor(bf, (s, D), stride=(D, 1), assumed_align=16)
-            fa = cute.runtime.make_fake_tensor(bf, (s, D), stride=(D, 1), assumed_align=16)
-            fw = cute.runtime.make_fake_tensor(bf, (D,), stride=(1,), assumed_align=16)
-            fmod = cute.runtime.make_fake_tensor(
-                bf, (M_ROWS, MOD_D), stride=(MOD_D, 1), assumed_align=16
-            )
-            fidx = cute.runtime.make_fake_tensor(cutlass.Int32, (s,), stride=(1,), assumed_align=4)
-            fx1 = cute.runtime.make_fake_tensor(bf, (s, D), stride=(D, 1), assumed_align=16)
-            fm = cute.runtime.make_fake_tensor(bf, (s, D), stride=(D, 1), assumed_align=16)
-            fn = cute.compile(
-                _launch,
-                fx,
-                fa,
-                fw,
-                fmod,
-                fidx,
-                fx1,
-                fm,
-                cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-                options="--enable-tvm-ffi",
-            )
-            _compiled[device_idx] = fn
-        return fn
+_compiled: dict[int, object] = {}
 
 
-_FAILED_DEVICES: set[int] = set()
+def _get_compiled(device_idx: int):
+    fn = _compiled.get(device_idx)
+    if fn is None:
+        s = cute.sym_int()
+        bf = cutlass.BFloat16
+        fx = cute.runtime.make_fake_tensor(bf, (s, D), stride=(D, 1), assumed_align=16)
+        fa = cute.runtime.make_fake_tensor(bf, (s, D), stride=(D, 1), assumed_align=16)
+        fw = cute.runtime.make_fake_tensor(bf, (D,), stride=(1,), assumed_align=16)
+        fmod = cute.runtime.make_fake_tensor(
+            bf, (M_ROWS, MOD_D), stride=(MOD_D, 1), assumed_align=16
+        )
+        fidx = cute.runtime.make_fake_tensor(cutlass.Int32, (s,), stride=(1,), assumed_align=4)
+        fx1 = cute.runtime.make_fake_tensor(bf, (s, D), stride=(D, 1), assumed_align=16)
+        fm = cute.runtime.make_fake_tensor(bf, (s, D), stride=(D, 1), assumed_align=16)
+        fn = cute.compile(
+            _launch,
+            fx,
+            fa,
+            fw,
+            fmod,
+            fidx,
+            fx1,
+            fm,
+            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+            options="--enable-tvm-ffi",
+        )
+        _compiled[device_idx] = fn
+    return fn
 
 
 def adaln_cute_available(device: torch.device) -> bool:
     """Return True when SM100 Blackwell CuTe-DSL AdaLN kernel is usable on ``device``."""
-    if not (
+    return bool(
         _CUTE_AVAILABLE
         and device.type == "cuda"
+        and torch.cuda.is_available()
         and torch.cuda.get_device_capability(device) == (10, 0)
-    ):
-        return False
-    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    return dev_idx not in _FAILED_DEVICES
+    )
 
 
 def _pad_mod_rows(mod: torch.Tensor) -> torch.Tensor:
@@ -639,23 +636,12 @@ def _adaln_gate_res_norm_mod_cute_op(
             torch.empty(x.shape, dtype=torch.bfloat16, device=x.device),
         )
 
-    device_idx = x.device.index if x.device.index is not None else torch.cuda.current_device()
     if not adaln_cute_available(x.device):
         return fused_adaln.h3_gate_res_norm_mod(x, a, w, mod, idx, EPS, 2, 4, 3)
 
-    try:
-        with torch.cuda.device(x.device):
-            fn = _get_compiled(device_idx)
-    except torch.cuda.OutOfMemoryError:
-        raise
-    except Exception as exc:
-        _FAILED_DEVICES.add(device_idx)
-        logger.warning(
-            "MiniMax-H3 CuTe-DSL AdaLN compile failed on cuda:%d (%s); falling back to Triton.",
-            device_idx,
-            exc,
-        )
-        return fused_adaln.h3_gate_res_norm_mod(x, a, w, mod, idx, EPS, 2, 4, 3)
+    device_idx = x.device.index if x.device.index is not None else torch.cuda.current_device()
+    with torch.cuda.device(x.device):
+        fn = _get_compiled(device_idx)
 
     x1 = torch.empty((rows, D), dtype=torch.bfloat16, device=x2.device)
     m = torch.empty((rows, D), dtype=torch.bfloat16, device=x2.device)

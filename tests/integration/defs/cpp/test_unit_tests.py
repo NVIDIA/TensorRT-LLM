@@ -63,6 +63,11 @@ def test_unit_tests(build_google_tests, test_group, build_dir, request):
         parallel = int(parallel_override)
 
     cpp_env = {**_os.environ}
+    if test_group == "executor":
+        # Match test_multi_gpu.py: force TCP on loopback for Mooncake local unit tests so
+        # RDMA HCAs without GPUDirect peermem do not fail CUDA memory registration.
+        cpp_env.setdefault("MC_FORCE_TCP", "1")
+        cpp_env.setdefault("TLLM_MOONCAKE_IP_ADDR", "127.0.0.1")
 
     _cpp.parallel_run_ctest(ctest_command,
                             cwd=build_dir,
@@ -117,6 +122,23 @@ def test_haloq_planner_unit_tests(build_haloq_planner_tests: None,
     _cpp.run_command(
         [
             f"{build_dir}/tests/unit_tests/kernels/moe/moeRebalanceHaloQTest",
+            f"--gtest_output=xml:{build_dir}/{xml_name}",
+        ],
+        cwd=build_dir,
+        env={**_os.environ},
+        timeout=600,
+    )
+
+
+def test_modeling_v2_moe_routing_padding_unit_tests(
+        build_modeling_v2_moe_routing_padding_tests: None,
+        build_dir: _pl.Path) -> None:
+
+    xml_name = "results-unit-tests-modeling_v2_moe_routing_padding.xml"
+
+    _cpp.run_command(
+        [
+            f"{build_dir}/tests/unit_tests/kernels/moe/modelingV2MoeRoutingPaddingTest",
             f"--gtest_output=xml:{build_dir}/{xml_name}",
         ],
         cwd=build_dir,

@@ -75,10 +75,11 @@ class HcMegaBoundary(OpWrapper):
     row count, so a row's mixes may change in the last bits with the batch size; a given size repeats bitwise).
     Sinkhorn and the RMS statistics are fp32 in-kernel. The op allocates only its outputs and syncs nothing on the
     host. The first launch on a stream allocates that stream's split barriers: `available` refuses a capture on a
-    stream the kernel has not run on eagerly, and an eager launch also runs once on `torch.cuda.graph`'s default
-    capture stream (as stock does), so later captures there can take it. With `mxfp8` the same launch also writes `h`
-    in MXFP8 as `mxfp8_quantize(h, True)` gives it (E4M3 values, swizzled UE8M0 scales; the padding rows of the last
-    128-row scale tile are zeroed, as stock's fused lagged boundary leaves them), the q_a | kv GEMM's input.
+    stream the kernel has not run on eagerly, and the first eager launch also runs once on `torch.cuda.graph`'s
+    default capture stream, creating that stream when no graph has yet (as stock does), so captures there can take
+    it. With `mxfp8` the same launch also writes `h` in MXFP8 as `mxfp8_quantize(h, True)` gives it (E4M3 values,
+    swizzled UE8M0 scales; the padding rows of the last 128-row scale tile are zeroed, as stock's fused lagged
+    boundary leaves them), the q_a | kv GEMM's input.
     """
 
     @staticmethod
@@ -150,8 +151,12 @@ class HcMegaBoundary(OpWrapper):
         launch()
         if not torch.cuda.is_current_stream_capturing():
             _WARM_STREAMS.add(torch.cuda.current_stream().cuda_stream)
+            if torch.cuda.graph.default_capture_stream is None:
+                # PyTorch creates its capture stream at the first graph; create it here so the barriers are on it
+                # before any capture.
+                torch.cuda.graph.default_capture_stream = torch.cuda.Stream(device=x_prev.device)
             capture = torch.cuda.graph.default_capture_stream
-            if capture is not None and capture.cuda_stream not in _WARM_STREAMS:
+            if capture.cuda_stream not in _WARM_STREAMS:
                 # The same outputs again on the capture stream: its barriers are allocated outside any graph.
                 capture.wait_stream(torch.cuda.current_stream())
                 with torch.cuda.stream(capture):

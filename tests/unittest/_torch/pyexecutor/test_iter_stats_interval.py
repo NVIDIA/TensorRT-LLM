@@ -59,6 +59,7 @@ def _build_fake_self(interval: int, *, enabled: bool = True):
     # _get_init_iter_stats: no spec-decode resource manager / spec config.
     fake.resource_manager.resource_managers.get.return_value = None
     fake.model_engine.spec_config = None
+    fake._moe_load_balancer = None
     fake._get_new_active_requests_queue_latency.return_value = 0.0
     fake.perf_manager.try_compute_gpu_elapsed_time_ms.return_value = None
 
@@ -404,7 +405,10 @@ def _kv_update_fake(kv_interval: int):
     fake.resource_manager.resource_managers.get.return_value = kv_cache_manager
     fake._kv_iter_stats_interval = kv_interval
     fake._last_kv_iter_stats_fetch_iter = None
+    from tensorrt_llm._torch.pyexecutor.py_executor import _GpuMemUsageSampler
+
     fake._is_stats_dummy_request = PyExecutor._is_stats_dummy_request
+    fake._gpu_mem_usage_sampler = _GpuMemUsageSampler()
     return fake, kv_cache_manager
 
 

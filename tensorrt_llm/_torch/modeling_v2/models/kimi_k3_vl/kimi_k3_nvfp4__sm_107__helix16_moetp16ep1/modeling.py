@@ -131,9 +131,9 @@ from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
     KimiK3HybridCacheManager,
 )
 from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
-from tensorrt_llm._torch.pyexecutor import step_inputs
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import eager_on_graph
 from tensorrt_llm._torch.pyexecutor.config_utils import is_mla
+from tensorrt_llm._torch.pyexecutor.device_copy import CopyPlan
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManager
 from tensorrt_llm._torch.pyexecutor.llm_request import ATTENTION_DP_DUMMY_REQUEST_ID
@@ -221,7 +221,7 @@ from ..ops.chain.k3_ull_decode_chain import ull_chain_moe, ull_chained_layer, ul
 from ..ops.comm.k3_attn_res_lamport_ull import k3_attn_res_lamport
 from ..ops.common.k3_ull_features import PROFILE, K3Features
 from ..ops.common.k3_ull_features import active as _features
-from ..ops.common.k3_ull_runtime import make_runtime_hooks
+from ..ops.common.k3_ull_runtime import make_copy_plan, make_runtime_hooks
 from ..ops.common.sm107_launch import USE_PDL, log_constants
 from ..ops.gemm.k3_fp8w_lowm_gemm_push import k3_fp8w_lowm_gemm_push as k3_fp8w_lowm_gemm_push_op
 from ..ops.gemm.k3_fp8w_lowm_gemm_ull import k3_fp8w_lowm_gemm as k3_fp8w_lowm_gemm_op
@@ -2359,21 +2359,25 @@ def forward_absorption_generation(
         [layer.qk_nope_head_dim, rope], dim=-1
     )
     num_seqs = md.num_seqs
-    # The RoPE kernel writes seqQOffset[batch + 1] and scans total / per-sequence lengths over the
-    # presented rows: one per token under the ragged (token-major) verify presentation.
-    cu_rows = (
-        max(num_seqs, num_tokens) + 1 if getattr(md, "is_ragged_verify", False) else num_seqs + 1
-    )
-    cu_q_seqlens = torch.empty(cu_rows, dtype=torch.int32, device=device)
-    cu_kv_seqlens = torch.empty(cu_rows, dtype=torch.int32, device=device)
-    fmha_scheduler_counter = torch.empty(1, dtype=torch.uint32, device=device)
+    cu_q_seqlens = cu_kv_seqlens = fmha_scheduler_counter = None
     mla_bmm1_scale = mla_bmm2_scale = quant_q_buffer = None
-    if layer.quantized_kv:
-        mla_bmm1_scale = torch.empty(2, dtype=torch.float32, device=device)
-        mla_bmm2_scale = torch.empty(1, dtype=torch.float32, device=device)
-        quant_q_buffer = torch.empty(
-            num_tokens, heads, lora + rope, dtype=torch.uint8, device=device
+    if not layer.fp4_kv:
+        # The RoPE kernel writes seqQOffset[batch + 1] and scans total / per-sequence lengths over
+        # the presented rows: one per token under the ragged (token-major) verify presentation.
+        cu_rows = (
+            max(num_seqs, num_tokens) + 1
+            if getattr(md, "is_ragged_verify", False)
+            else num_seqs + 1
         )
+        cu_q_seqlens = torch.empty(cu_rows, dtype=torch.int32, device=device)
+        cu_kv_seqlens = torch.empty(cu_rows, dtype=torch.int32, device=device)
+        fmha_scheduler_counter = torch.empty(1, dtype=torch.uint32, device=device)
+        if layer.quantized_kv:
+            mla_bmm1_scale = torch.empty(2, dtype=torch.float32, device=device)
+            mla_bmm2_scale = torch.empty(1, dtype=torch.float32, device=device)
+            quant_q_buffer = torch.empty(
+                num_tokens, heads, lora + rope, dtype=torch.uint8, device=device
+            )
     # [T, H, kv_lora_rank | rope]: the W_UK output and the rotated q_pe the RoPE kernel writes.
     fused_q = torch.empty([num_tokens, heads, lora + rope], dtype=q.dtype, device=device)
 
@@ -4730,9 +4734,7 @@ class K3UllMambaMetadata(Mamba2Metadata):
         ):
             aligned = self._generation_state_indices[: indices.shape[0]]
             if self._state_indices_aliased_ptr is None:
-                # The indices came from the host (``state_indices_cpu``): upload the same values,
-                # in the step's input pack when one is open (it lands at the graph replay).
-                step_inputs.copy_(aligned, self.state_indices_cpu[lo:batch_size])
+                aligned.copy_(self.state_indices_cpu[lo:batch_size], non_blocking=True)
             else:
                 aligned.copy_(indices)
             indices = aligned
@@ -5647,8 +5649,8 @@ class K3DSparkWorker(SpecWorkerBase):
     Holds the drafter's per-request context state (slots, _ctx_len, the draft page table) and
     sequences one step (:meth:`_forward_impl`). The runtime contract is #21996's
     SpecWorkerBase / DFlashSpecMetadata.prepare() (_ctx_buf_inited, _req_to_slot,
-    _req_ctx_pos, _free_slots, _write_ctx_len, _graph_dummy_id_floor,
-    _assign_slot, _dummy_slot, _batch_to_slot_buffer).
+    _req_ctx_pos, _free_slots, _write_ctx_len, _reseed_warmup_generation_slots,
+    _graph_dummy_id_floor, _assign_slot, _dummy_slot, _batch_to_slot_buffer).
     """
 
     def __init__(
@@ -6652,6 +6654,37 @@ class K3DSparkWorker(SpecWorkerBase):
         so ``bases`` is left untouched.
         """
         updates[slot] = min(position, self._max_ctx) if self._ctx_unified_cache else 0
+
+    def _reseed_warmup_generation_slots(self, spec_metadata: DFlashSpecMetadata) -> None:
+        """Seed the slot of every generation row from this batch's positions (main's
+        ``DFlashSpecMetadata.prepare()`` calls this for a CUDA-graph warmup batch on the unified
+        cache).
+
+        The warmup's dummy requests reuse ids across graph batches, so a slot keeps the previous
+        batch's length -- which the replay after each capture advances for good -- while this
+        batch may give the same id far fewer pages. Seeded as a newly assigned slot is
+        (``_seed_generation_slot``), the slot covers only this batch's positions in its eager
+        forwards, its capture and the replay after it.
+        """
+        request_ids = spec_metadata.request_ids or []
+        num_contexts = max(0, len(request_ids) - spec_metadata.num_generations)
+        if num_contexts == len(request_ids):
+            return
+        seq_lens = spec_metadata.seq_lens
+        positions = spec_metadata.host_position_ids
+        if seq_lens is None or positions is None:
+            raise RuntimeError(
+                "DFlash: no host positions to seed the generation slots of a CUDA-graph warmup batch"
+            )
+        first_token = sum(int(seq_len) for seq_len in seq_lens[:num_contexts])
+        updates: dict[int, int] = {}
+        bases: dict[int, int] = {}
+        for row, rid in enumerate(request_ids[num_contexts:], start=num_contexts):
+            slot = self._req_to_slot.get(rid)
+            if slot is not None and rid != ATTENTION_DP_DUMMY_REQUEST_ID:
+                self._seed_generation_slot(slot, int(positions[first_token]), updates, bases)
+            first_token += int(seq_lens[row])
+        self._write_ctx_len(updates, bases)
 
     def _write_ctx_len(
         self, updates: dict[int, int], base_updates: Optional[dict[int, int]] = None
@@ -9857,14 +9890,21 @@ class KimiK3Helix16UllForCausalLM(
     mamba_metadata_cls = K3UllMambaMetadata
 
     @property
+    def copy_plan(self) -> CopyPlan:
+        """Per-step host/device copy plan declared to ``DecoderRunner``."""
+        plan = getattr(self, "_copy_plan", None)
+        if plan is None:
+            plan = make_copy_plan() if _features().pack_step_inputs else CopyPlan()
+            self._copy_plan = plan
+        return plan
+
+    @property
     def runtime_hooks(self) -> Optional[RuntimeHooks]:
         """The base hooks plus the ones the target's profile turns on: the speculative decode
-        step's head in one kernel (``embedding_gather``, ``decode_prologue``) and the served
-        decode-step shell (``pack_step_inputs``; ``runtime.make_runtime_hooks``: the input
-        commit, the folded overlap gathers, the pinned executor thread and the GIL switch
+        step's head in one kernel (``embedding_gather``, ``decode_prologue``), the step-shell
+        executor events (``runtime.make_runtime_hooks``: pinned executor thread and GIL switch
         interval), and the KV cache manager with KDA checkpoints (``kv_cache_manager_cls``:
-        ``cache.K3UllCacheManager``). Built once: the engine binds its buffers to the hooks'
-        objects."""
+        ``cache.K3UllCacheManager``)."""
         hooks = getattr(self, "_step_shell_hooks", None)
         if hooks is None:
             features = _features()
@@ -9874,8 +9914,7 @@ class KimiK3Helix16UllForCausalLM(
             )
             if features.embedding_gather:
                 hooks = replace(hooks, decode_prologue=spec_decode_head)
-            if features.pack_step_inputs:
-                hooks = make_runtime_hooks(hooks, pin_executor=self._pin_executor)
+            hooks = make_runtime_hooks(hooks, pin_executor=self._pin_executor)
             self._step_shell_hooks = hooks
         return hooks
 
@@ -10283,6 +10322,8 @@ class ModelingV2KimiK3Nvfp4Sm107Helix16Moetp16ep1(KimiK3Helix16UllWeights, PreTr
         model_config._frozen = False
         model_config.pretrained_config = self.llm.config
         model_config._frozen = True
+        # Text only, on the config the engine reads. Set last, so a refusal above falls back with the user's setting.
+        self.model_config.disable_mm_encoder = True
 
     # Forward spec-dec / weight-loading attrs to self.llm: this wrapper is not
     # itself a spec-dec model but is the outer model that those paths see.
@@ -10305,6 +10346,11 @@ class ModelingV2KimiK3Nvfp4Sm107Helix16Moetp16ep1(KimiK3Helix16UllWeights, PreTr
     @property
     def vocab_size_padded(self) -> int:
         return self.llm.vocab_size_padded
+
+    @property
+    def copy_plan(self) -> CopyPlan:
+        """The text model's per-step copy plan: the engine reads it off the outer model."""
+        return self.llm.copy_plan
 
     @property
     def runtime_hooks(self) -> Optional[RuntimeHooks]:

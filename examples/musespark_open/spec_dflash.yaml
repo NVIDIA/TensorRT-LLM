@@ -11,7 +11,13 @@
 # runs the target through a different attention path and small numeric
 # differences flip near-tied tokens (KV-cache prefix reuse and batching do
 # the same); at temperature > 0 this disappears into sampling variation.
+#
+# attention_backend: TRTLLM keeps the drafter's context in the shared KV-cache
+# pool, so the recipe's max_batch_size can stay. The default backend, VANILLA,
+# reserves a max_seq_len context buffer per request slot instead; see the
+# deployment guide's Speculative Decoding section.
 speculative_config:
   decoding_type: DFlash
   max_draft_len: 7
   speculative_model: nvidia/Muse-Spark-Open-816B-A42B-DFlash2
+  attention_backend: TRTLLM

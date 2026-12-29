@@ -622,8 +622,8 @@ class NixlEncoderCache:
                     "mrope_position_deltas_handle": exports[-1],
                 }
             params = _encoder_output_params(params, exports[:count], metadata["hashes"], positions)
+            exports.clear()  # llm.preprocess owns the worker exports on entry.
             inputs = llm.preprocess({"prompt": prompt}, sampling, params)
-            exports.clear()
             if params.request_type == "context_only":
                 _capture_encoder_decode_state(
                     llm,

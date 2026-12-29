@@ -9,12 +9,14 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tensorrt_llm._torch.memory_buffer_utils import Buffers
 from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner, KeyType
 from tensorrt_llm._torch.pyexecutor.device_copy import (
     CopyPlan,
     CopySiteEnum,
     DeviceCopier,
+    DeviceCopyBuffer,
     Direction,
     InGraph,
 )
@@ -503,14 +505,18 @@ def test_graph_window_keeps_temporary_device_sources_until_replay(early):
     assert source_ref() is None
 
 
-@pytest.mark.parametrize("early", [False, True])
-def test_replay_with_a_different_copier_issues_its_copies_eagerly(early):
-    captured, graph, (a, b, c), out = _graph_case(early)
-    _step(captured, graph, (a, b, c), (list(range(16)), list(range(16))))
-    active = _copier(parallel_scatter=True, final_flush=InGraph(early_copy=early))
+def _replay_runner(
+    captured: DeviceCopier,
+    graph: torch.cuda.CUDAGraph,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    out: torch.Tensor,
+) -> tuple[CUDAGraphRunner, KeyType, dict[str, object]]:
     key = KeyType(batch_size=16, draft_len=0)
     metadata = object()
     runner = object.__new__(CUDAGraphRunner)
+    runner.memory_pool = None
+    runner.forward_scratch_buffers = Buffers()
     runner.graph_metadata = {key: {"attn_metadata": metadata, "spec_metadata": None}}
     runner.shared_static_tensors = {"input_ids": a, "position_ids": b.view(1, 16)}
     runner.config = SimpleNamespace(use_mrope=False, stage_decode_inputs=False)
@@ -527,9 +533,109 @@ def test_replay_with_a_different_copier_issues_its_copies_eagerly(early):
         "input_ids": torch.full_like(a, 77),
         "position_ids": torch.full_like(b.view(1, 16), 88),
     }
+    return runner, key, inputs
+
+
+@pytest.mark.parametrize("early", [False, True], ids=["prologue_copy", "early_copy"])
+def test_retry_after_failed_graph_submission_uploads_identical_slots(early: bool) -> None:
+    copier, graph, (a, b, c), out = _graph_case(early)
+    runner, key, inputs = _replay_runner(copier, graph, a, b, out)
+    # An eager copy of the graph inputs would flush the pending slot upload before replay.
+    inputs.update(runner.shared_static_tensors)
+    slots = DeviceCopyBuffer(c, site=_Site.H2D)
+    values = _host(list(range(16)))
+
+    def fail_submission() -> None:
+        raise RuntimeError("graph submission failed")
+
+    with device_copy.active(copier):
+        device_copy.begin()
+        slots.update(values)
+        runner.graphs[key] = SimpleNamespace(replay=fail_submission)
+        with pytest.raises(RuntimeError, match="graph submission failed"):
+            runner.replay(key, inputs)
+        runner.graphs[key] = graph
+        device_copy.discard()
+        assert not slots.holds_last_upload(values)
+
+        # Replay directly so the runner cannot clear a stale window before the graph reads it.
+        c.fill_(-1)
+        graph.replay()
+        assert c.eq(-1).all()
+
+        device_copy.begin()
+        slots.update(values)
+        runner.replay(key, inputs)
+        assert out[32:].tolist() == values.tolist()
+        device_copy.discard()
+        assert not slots.update(values)
+
+
+@pytest.mark.parametrize("early", [False, True])
+def test_replay_with_a_different_copier_issues_its_copies_eagerly(early):
+    captured, graph, (a, b, c), out = _graph_case(early)
+    _step(captured, graph, (a, b, c), (list(range(16)), list(range(16))))
+    active = _copier(parallel_scatter=True, final_flush=InGraph(early_copy=early))
+    runner, key, inputs = _replay_runner(captured, graph, a, b, out)
     with device_copy.active(active):
         device_copy.begin()
         runner.replay(key, inputs)
     torch.cuda.synchronize()
     assert out[:16].tolist() == [77] * 16
     assert out[16:32].tolist() == [88] * 16
+
+
+@pytest.mark.parametrize("early", [False, True], ids=["prologue_copy", "early_copy"])
+def test_large_barrier_rotates_slot_lazily_for_in_graph_final_flush(early: bool) -> None:
+    """After a large barrier exhausts the current ring slot, an empty final flush stays in the
+    current slot and quiesces the replay window without advancing, while a follow-up small copy
+    lazily rotates to the next slot and still lands in the ``InGraph`` replay prologue.
+    """
+    copier, graph, (a, b, c), out = _graph_case(early)
+    pack = copier._pack
+    assert pack is not None
+    _step(copier, graph, (a, b, c), (list(range(16)), list(range(100, 116))))
+    torch.cuda.synchronize()
+    assert pack.ghost[: pack.HEADER_BYTES].any()
+
+    # Overwrite ``a`` so a stale replay window would restore the prior step's values.
+    a.fill_(-1)
+    table_dst = torch.zeros((7, 2048), dtype=torch.int32, device=_device())
+    table_src = torch.arange(7 * 2048, dtype=torch.int32).view(7, 2048)
+
+    with device_copy.active(copier):
+        device_copy.begin()
+        slot_before = pack.slot
+        _copy(table_dst, table_src)
+        device_copy.barrier()
+        assert pack.slot == slot_before
+        device_copy.flush(in_graph=True)
+
+    assert not pack.ghost[: pack.HEADER_BYTES].any()
+    graph.replay()
+    copier.on_graph_replay()
+    torch.cuda.synchronize()
+    assert torch.equal(table_dst.cpu(), table_src)
+    assert a.eq(-1).all()
+    assert out[:16].eq(-1).all()
+
+    # Follow-up small copy after the same large barrier lazily rotates to the next slot and
+    # executes through the InGraph replay prologue instead of overflowing to eager copy_.
+    next_vals = _host(list(range(200, 216)))
+    with device_copy.active(copier):
+        device_copy.begin()
+        slot_before = pack.slot
+        _copy(table_dst, table_src)
+        device_copy.barrier()
+        assert pack.slot == slot_before
+        _copy(a, next_vals)
+        assert pack.slot != slot_before
+        assert pack.seg == 0
+        device_copy.flush(in_graph=True)
+
+    assert pack.ghost[: pack.HEADER_BYTES].any()
+    graph.replay()
+    copier.on_graph_replay()
+    torch.cuda.synchronize()
+    assert torch.equal(a.cpu(), next_vals)
+    assert torch.equal(out[:16].cpu(), next_vals)

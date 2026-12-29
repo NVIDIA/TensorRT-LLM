@@ -58,12 +58,21 @@ class _Step:
             STAGE_ROWS, QKV_DIM, D_CONV - 1, device="cuda", dtype=torch.bfloat16
         )
         self.slots = {}
+        from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNVerifyMode
+
         self.manager = SimpleNamespace(
-            mamba_layer_cache=lambda layer_idx: SimpleNamespace(conv=self.conv, temporal=self.ssm),
+            mamba_layer_cache=lambda layer_idx: SimpleNamespace(
+                conv=self.conv, temporal=self.ssm, gdn_verify_mode=GDNVerifyMode.INTERMEDIATE
+            ),
             inforward_snapshot_stage_views=lambda layer_idx: (self.stage_ssm, self.stage_conv),
             # The all-layer pool views the hybrid cache managers expose (one local layer here).
             all_ssm_states=self.ssm.unsqueeze(0),
             all_conv_states=self.conv.unsqueeze(0),
+            all_layer_state_pools=lambda: (self.ssm.unsqueeze(0), self.conv.unsqueeze(0)),
+            gdn_verify_mode=GDNVerifyMode.INTERMEDIATE,
+            gdn_fused_verify=False,
+            use_gdn_cached_replay_all_layer_commit=False,
+            intermediate_state_indices=None,
             conv_state_shape=[QKV_DIM, D_CONV - 1],
             inforward_snapshot_rows=STAGE_ROWS,
             inforward_snapshot_max_tail=4,

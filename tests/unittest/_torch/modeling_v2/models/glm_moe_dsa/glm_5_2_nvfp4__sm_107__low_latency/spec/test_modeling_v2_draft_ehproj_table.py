@@ -30,6 +30,7 @@ pytestmark = pytest.mark.skipif(
 # Each run spawns its own 4 rank processes over the visible devices: under xdist several workers would fight
 # for the same GPUs.
 @pytest.mark.no_xdist
+@pytest.mark.usefixtures("require_multicast")
 def test_draft_ehproj_table_op_matrix() -> None:
     assert op.CELLS, "the entry declares no cells"
     _draft_step_rank_job.run("draft_ehproj_table", expected_cells=len(op.CELLS))

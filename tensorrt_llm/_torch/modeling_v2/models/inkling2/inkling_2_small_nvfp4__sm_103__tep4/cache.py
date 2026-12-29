@@ -20,7 +20,7 @@ import torch
 
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
-from ..config import InklingDims
+from ..config import InklingDims, text_config_of
 
 #: Slots beyond the resident requests: CUDA-graph padding and warmup requests.
 SPARE_SLOTS = 8
@@ -86,8 +86,7 @@ class Inkling2KVCacheManager(KVCacheManagerV2):
                 "comes without its short-convolution windows. Set "
                 "kv_cache_config.enable_block_reuse to false."
             )
-        text = getattr(pretrained_config, "text_config", None) or pretrained_config
-        dims = InklingDims.from_config(text)
+        dims = InklingDims.from_config(text_config_of(pretrained_config))
         tp = mapping.tp_size if mapping is not None else 1
         kv_width = dims.num_kv_heads * dims.head_dim // tp
         # Every sequence the manager admits holds its windows: a retiring request keeps its slot

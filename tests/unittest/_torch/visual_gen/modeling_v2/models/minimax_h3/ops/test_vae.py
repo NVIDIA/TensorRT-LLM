@@ -1,13 +1,25 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from collections.abc import Callable
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig, DiffusionPipelineConfig
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.vae import (
+    MiniMaxH3QuackSwiGLU,
+    MiniMaxH3TritonSwiGLU,
     _prepare_audio_vae_decoder,
+    create_fused_vae_swiglu,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline import (
+    pipeline as h3_pipeline,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline.pipeline import (
+    MiniMaxH3Pipeline,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels import (
     vae_qkv_qk_rope_cute as vae_qkv_cute_module,
@@ -30,6 +42,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.vae import
     h3_vae_swiglu,
 )
 from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm.visual_gen.args import AttentionConfig, CpuOffloadConfig
 
 
 @pytest.mark.cpu_only
@@ -42,6 +55,178 @@ def test_prepare_audio_vae_decoder_folds_weight_norm_bit_exact():
     assert not hasattr(conv, "weight_g") and not hasattr(conv, "weight_v")
     actual = conv(x).detach()
     torch.testing.assert_close(actual, expected, rtol=0.0, atol=1e-6)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("modern", [False, True], ids=["legacy", "parametrizations"])
+def test_post_load_audio_offload_preserves_cuda_weight_norm(
+    monkeypatch: pytest.MonkeyPatch, modern: bool
+) -> None:
+    torch.manual_seed(67)
+    normalize = (
+        torch.nn.utils.parametrizations.weight_norm if modern else torch.nn.utils.weight_norm
+    )
+    audio = normalize(torch.nn.Conv1d(17, 64, kernel_size=7, bias=False))
+    reference = normalize(torch.nn.Conv1d(17, 64, kernel_size=7, bias=False).cuda())
+    reference.load_state_dict(audio.state_dict())
+    inputs = torch.randn(1, 17, 16, device="cuda")
+    with torch.no_grad():
+        expected = reference(inputs)
+        expected_weight = reference.weight.detach().clone()
+    monkeypatch.setattr(
+        h3_pipeline,
+        "MiniMaxH3Transformer3DModel",
+        lambda *args, **kwargs: torch.nn.Linear(2, 2, bias=False),
+    )
+    config = DiffusionPipelineConfig(
+        model_configs={"transformer": DiffusionModelConfig(pretrained_config=SimpleNamespace())},
+        device="cuda",
+        attention=AttentionConfig(backend="VANILLA"),
+        cpu_offload_config=CpuOffloadConfig(enable=True, stages=["audio_vae"]),
+    )
+    pipeline = MiniMaxH3Pipeline(config)
+    pipeline.audio_vae = audio
+    transfer = torch.Tensor.to
+    transferred = 0
+    parameters = list(audio.parameters())
+
+    def reject_later_transfer(
+        tensor: torch.Tensor, *args: object, **kwargs: object
+    ) -> torch.Tensor:
+        nonlocal transferred
+        if (
+            any(tensor is parameter for parameter in parameters)
+            and tensor.device.type == "cpu"
+            and args
+            and isinstance(args[0], torch.device)
+            and args[0].type == "cuda"
+        ):
+            transferred += 1
+            if transferred == 2:
+                raise RuntimeError("audio transfer interrupted")
+        return transfer(tensor, *args, **kwargs)
+
+    with monkeypatch.context() as partial:
+        partial.setattr(torch.Tensor, "to", reject_later_transfer)
+        with pytest.raises(RuntimeError, match="audio transfer interrupted"):
+            pipeline.post_load_weights()
+    assert transferred == 2
+    assert all(parameter.device.type == "cpu" for parameter in audio.parameters())
+    pipeline.post_load_weights()
+    assert not torch.nn.utils.parametrize.is_parametrized(audio, "weight")
+    assert audio.weight.device.type == "cpu"
+    audio.cuda()
+    torch.testing.assert_close(audio.weight, expected_weight, rtol=0, atol=0)
+    with torch.no_grad():
+        torch.testing.assert_close(audio(inputs), expected, rtol=0, atol=0)
+
+
+@pytest.mark.cpu_only
+def test_create_fused_vae_swiglu_returns_distinct_backend_modules() -> None:
+    proj = torch.nn.Linear(16, 32, bias=True, dtype=torch.float16)
+    quack = create_fused_vae_swiglu(proj, backend="quack", tuned=False)
+    triton = create_fused_vae_swiglu(proj, backend="triton")
+    assert isinstance(quack, MiniMaxH3QuackSwiGLU)
+    assert not hasattr(quack, "proj")
+    assert quack.weight.shape == proj.weight.shape
+    assert quack.bias is not None and quack.bias.shape == proj.bias.shape
+    assert isinstance(triton, MiniMaxH3TritonSwiGLU)
+    assert triton.proj is proj
+    assert not hasattr(triton, "weight")
+    with pytest.raises(ValueError, match="Unsupported fused SwiGLU backend"):
+        create_fused_vae_swiglu(proj, backend="unknown")
+
+
+@pytest.mark.cpu_only
+def test_h3_vae_qkv_qk_rope_cute_compile_failure_propagates_and_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cuda_dev = torch.device("cuda:0")
+    batch, seq_len = 1, 2
+
+    def _fake_tensor(shape: tuple[int, ...], dtype: torch.dtype) -> SimpleNamespace:
+        ns = SimpleNamespace(
+            shape=shape,
+            ndim=len(shape),
+            dtype=dtype,
+            device=cuda_dev,
+            is_cuda=True,
+        )
+        ns.view = lambda *new_shape: SimpleNamespace(
+            shape=(batch * seq_len, new_shape[-1]),
+            ndim=2,
+            dtype=dtype,
+            device=cuda_dev,
+            is_cuda=True,
+        )
+        return ns
+
+    x = _fake_tensor((batch, seq_len, VAE_QKV_HIDDEN_DIM), torch.float16)
+    weight = _fake_tensor((VAE_QKV_QKV_DIM, VAE_QKV_HIDDEN_DIM), torch.float16)
+    bias = _fake_tensor((VAE_QKV_QKV_DIM,), torch.float16)
+    cos = _fake_tensor((batch, seq_len, VAE_QKV_ROTARY_DIM), torch.float32)
+    sin = _fake_tensor((batch, seq_len, VAE_QKV_ROTARY_DIM), torch.float32)
+
+    monkeypatch.setattr(vae_qkv_cute_module, "_CUTE_AVAILABLE", True)
+    monkeypatch.setattr(vae_qkv_cute_module.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        vae_qkv_cute_module.torch.cuda, "get_device_capability", lambda _dev=None: (10, 0)
+    )
+    monkeypatch.setattr(vae_qkv_cute_module.torch.cuda, "device", lambda _dev: nullcontext())
+    monkeypatch.setattr(vae_qkv_cute_module, "_ensure_aligned_32", lambda t: t)
+    monkeypatch.setattr(
+        vae_qkv_cute_module.torch,
+        "empty",
+        lambda shape, *, dtype, device: torch.zeros(shape, dtype=dtype),
+    )
+    monkeypatch.setattr(
+        vae_qkv_cute_module,
+        "_fallback_vae_qkv_qk_rope",
+        lambda *_a, **_kw: pytest.fail("compile failure must not silently fall back"),
+    )
+
+    def _boom(_tensors: tuple[object, ...]) -> Callable[..., None]:
+        raise RuntimeError("transient vae qkv compile error")
+
+    monkeypatch.setattr(vae_qkv_cute_module, "_get_compiled_vae_qkv_qk_rope_cute", _boom)
+    with pytest.raises(RuntimeError, match="transient vae qkv compile error"):
+        vae_qkv_cute_module._vae_qkv_qk_rope_cute_op._init_fn(x, weight, bias, cos, sin)
+    assert vae_qkv_cute_module.vae_qkv_qk_rope_cute_available(cuda_dev) is True
+
+    compile_calls = 0
+
+    def _fake_kernel(
+        _x: object,
+        _w: object,
+        _b: object,
+        _cos: object,
+        _sin: object,
+        q_out: torch.Tensor,
+        k_out: torch.Tensor,
+        v_out: torch.Tensor,
+    ) -> None:
+        q_out.fill_(1.0)
+        k_out.fill_(2.0)
+        v_out.fill_(3.0)
+
+    def _fake_get_compiled(_tensors: tuple[object, ...]) -> Callable[..., None]:
+        nonlocal compile_calls
+        compile_calls += 1
+        return _fake_kernel
+
+    monkeypatch.setattr(
+        vae_qkv_cute_module, "_get_compiled_vae_qkv_qk_rope_cute", _fake_get_compiled
+    )
+    q_out, k_out, v_out = vae_qkv_cute_module._vae_qkv_qk_rope_cute_op._init_fn(
+        x, weight, bias, cos, sin
+    )
+    assert compile_calls == 1
+    expected_shape = (batch, seq_len, VAE_QKV_NUM_HEADS, VAE_QKV_HEAD_DIM)
+    assert q_out.shape == expected_shape and k_out.shape == expected_shape
+    assert v_out.shape == expected_shape
+    assert float(q_out[0, 0, 0, 0]) == 1.0
+    assert float(k_out[0, 0, 0, 0]) == 2.0
+    assert float(v_out[0, 0, 0, 0]) == 3.0
 
 
 @pytest.mark.cpu_only

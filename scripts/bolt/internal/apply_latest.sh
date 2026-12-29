@@ -20,9 +20,8 @@
 # applies it to a BOLT-compatible artifact, producing a bolted one (no
 # recompile; apply_bolt.py swaps bolted ELFs into the wheel + tree).
 #
-# The artifact is either a release tarball or a standalone .whl -- the released
-# SBSA manylinux wheel is built and uploaded outside any tarball, so it has to
-# be BOLTed on its own. The mode is picked from the input extension.
+# The artifact is either a release tarball or a standalone .whl. The mode is
+# picked from the input extension.
 #
 # STRICT/FATAL by design. This runs only when the caller has opted into BOLT
 # consumption (premerge BOLT_CONSUME), i.e. it expects a BOLTed build. Silently
@@ -38,8 +37,9 @@
 #      failed, so whether a bundle is promoted is unknown. Trying another branch
 #      would fail the same way.
 #
-# Usage: apply_latest.sh <branch> <triple> <in_artifact> <out_bolted_artifact>
+# Usage: apply_latest.sh <branch> <triple> <in_artifact> <out_bolted_artifact> [out_wheel]
 #        <in_artifact> is a release tarball or a .whl.
+#        [out_wheel] exports the tarball's optimized release wheel unchanged.
 # Requires: llvm-bolt on PATH (staged here when it is missing); and, for
 #           artifactory.sh pull-latest, the environment that
 #           jenkins/scripts/fetch_build_artifact.sh reads: ARTIFACTORY_NETRC (a
@@ -71,6 +71,12 @@ BRANCH="${1:?apply_latest: <branch> <triple> <in_artifact> <out_bolted_artifact>
 TRIPLE="${2:?triple required}"
 IN_ARTIFACT="${3:?in_artifact required}"
 OUT_ARTIFACT="${4:?out_bolted_artifact required}"
+OUTPUT_WHEEL="${5:-}"
+
+if [[ "$IN_ARTIFACT" == *.whl && -n "$OUTPUT_WHEEL" ]]; then
+    echo "[apply_latest] FATAL: out_wheel requires a tarball input" >&2
+    exit 1
+fi
 
 if [ ! -f "$IN_ARTIFACT" ]; then
     echo "[apply_latest] FATAL: input artifact not found: $IN_ARTIFACT" >&2
@@ -128,6 +134,9 @@ case "$IN_ARTIFACT" in
     *.whl) APPLY_ARGS=(--wheel "$IN_ARTIFACT") ;;
     *)     APPLY_ARGS=(--tarball "$IN_ARTIFACT" --manifest "$DEST/manifest.json") ;;
 esac
+if [ -n "$OUTPUT_WHEEL" ]; then
+    APPLY_ARGS+=(--output-wheel "$OUTPUT_WHEEL")
+fi
 
 if ! python3 "$TOOLKIT/apply_bolt.py" \
         "${APPLY_ARGS[@]}" \

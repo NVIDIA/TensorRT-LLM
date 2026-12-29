@@ -24,14 +24,17 @@ Tests for:
 """
 
 import inspect
+import json
 import random
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
 import pytest
 
+import tensorrt_llm._torch.pyexecutor.scheduler.adp_router as adp_router_module
+from tensorrt_llm._torch.pyexecutor.adp_iter_stats import ADPIterStatsBuffer
 from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestQueueItem
 from tensorrt_llm._torch.pyexecutor.kv_cache_stats import ConversationActivityStats
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
@@ -46,6 +49,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import (
     KVCacheAwareADPRouter,
     RankIterStatsPayload,
     RankState,
+    WorkAwareADPRouter,
     _num_input_tokens,
     build_active_requests_for_overlap,
     count_retiring_requests,
@@ -59,6 +63,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler.gen_admission_queue import (
 )
 from tensorrt_llm._torch.pyexecutor.scheduler.rank_state import (
     RankKvCacheStats,
+    RankMoeLoadBalancerStats,
     RankSchedulingCounters,
     RankSpecDecodingStats,
 )
@@ -105,7 +110,12 @@ def _assert_allgathered_state(dist, expected_values):
     assert list(payload) == list(expected_values)
 
 
-def create_mock_request_with_py_schedule_params(attention_dp_rank=None, attention_dp_relax=False):
+def create_mock_request_with_py_schedule_params(
+    attention_dp_rank=None,
+    attention_dp_relax=False,
+    *,
+    input_token_ids: list[int] | None = None,
+) -> _MockRequest:
     mock_request = _MockRequest()
     if attention_dp_rank is not None:
         mock_schedule_params = Mock()
@@ -119,7 +129,7 @@ def create_mock_request_with_py_schedule_params(attention_dp_rank=None, attentio
     else:
         mock_request.py_scheduling_params = None
     mock_request.py_conversation_params = None
-    mock_request.input_token_ids = [1, 2, 3]
+    mock_request.input_token_ids = [1, 2, 3] if input_token_ids is None else input_token_ids
     return mock_request
 
 
@@ -610,12 +620,15 @@ class TestDefaultADPRouter:
         assert expected >= 0
 
     def test_balanced_distribution(self):
-        router = DefaultADPRouter(dist=_mock_dist())
+        dist = _mock_dist()
+        router = DefaultADPRouter(dist=dist)
         states = [
             RankState(rank=0, num_active_requests=0, num_active_tokens=0),
             RankState(rank=1, num_active_requests=0, num_active_tokens=0),
         ]
         reqs = [_make_request_item(i, num_tokens=10) for i in range(4)]
+        router.gather_prefix_matches(reqs)
+        dist.tp_allgather.assert_not_called()
         result, _ = router.route_requests(states, reqs, max_num_active_requests=10)
         total_assigned = sum(len(v) for v in result.values())
         assert total_assigned == 4
@@ -774,7 +787,12 @@ class TestDefaultADPRouter:
         assert params["has_seq_slot_headroom"].default is inspect.Parameter.empty
 
     def test_router_constructors_default_to_no_headroom(self):
-        for cls in (DefaultADPRouter, ConversationAwareADPRouter, KVCacheAwareADPRouter):
+        for cls in (
+            DefaultADPRouter,
+            ConversationAwareADPRouter,
+            KVCacheAwareADPRouter,
+            WorkAwareADPRouter,
+        ):
             default = inspect.signature(cls.__init__).parameters["has_seq_slot_headroom"].default
             assert default is False, cls.__name__
 
@@ -799,6 +817,11 @@ class TestDefaultADPRouter:
                 kv_cache_routing_fair_share_multiplier=2.0,
                 kv_cache_routing_new_conv_placement="round_robin",
             ),
+            Mock(
+                kv_cache_routing_conversation_affinity=False,
+                enable_kv_cache_aware_routing=False,
+                enable_work_aware_routing=True,
+            ),
         ]
         built = set()
         for attention_dp_config in configs:
@@ -807,14 +830,16 @@ class TestDefaultADPRouter:
                 has_seq_slot_headroom=has_seq_slot_headroom,
                 kv_cache_manager=mgr,
                 attention_dp_config=attention_dp_config,
+                kv_connector_manager=Mock(capacity_only=False, shares_prefixes_across_ranks=True),
             )
             built.add(type(router).__name__)
             assert router.exclude_retiring_requests is has_seq_slot_headroom
-        # Anti-vacuity: the three configs must actually reach three branches.
+        # Anti-vacuity: the four configs must actually reach four branches.
         assert built == {
             "DefaultADPRouter",
             "KVCacheAwareADPRouter",
             "ConversationAwareADPRouter",
+            "WorkAwareADPRouter",
         }
 
     def test_router_factory_uses_default_router_for_kv_cache_aware_routing_under_helix(self):
@@ -1303,14 +1328,20 @@ def test_filter_and_schedule_integration(
 ):
     req_schedulable = RequestQueueItem(
         1,
-        create_mock_request_with_py_schedule_params(attention_dp_rank=0, attention_dp_relax=False),
+        create_mock_request_with_py_schedule_params(
+            attention_dp_rank=0,
+            attention_dp_relax=False,
+            input_token_ids=[1, 2, 3, 4],
+        ),
     )
-    req_schedulable.request.input_token_ids = [1, 2, 3, 4]
     req_relax = RequestQueueItem(
         2,
-        create_mock_request_with_py_schedule_params(attention_dp_rank=0, attention_dp_relax=True),
+        create_mock_request_with_py_schedule_params(
+            attention_dp_rank=0,
+            attention_dp_relax=True,
+            input_token_ids=[1, 2],
+        ),
     )
-    req_relax.request.input_token_ids = [1, 2]
     req_no_params = RequestQueueItem(
         3,
         create_mock_request_with_py_schedule_params(attention_dp_rank=None),
@@ -1335,14 +1366,20 @@ def test_filter_and_schedule_with_capacity_limits(
     all_ranks_num_active_requests[0] = 7
     req1 = RequestQueueItem(
         1,
-        create_mock_request_with_py_schedule_params(attention_dp_rank=0, attention_dp_relax=False),
+        create_mock_request_with_py_schedule_params(
+            attention_dp_rank=0,
+            attention_dp_relax=False,
+            input_token_ids=[1, 2, 3, 4],
+        ),
     )
-    req1.request.input_token_ids = [1, 2, 3, 4]
     req2 = RequestQueueItem(
         2,
-        create_mock_request_with_py_schedule_params(attention_dp_rank=0, attention_dp_relax=False),
+        create_mock_request_with_py_schedule_params(
+            attention_dp_rank=0,
+            attention_dp_relax=False,
+            input_token_ids=[1, 2, 3],
+        ),
     )
-    req2.request.input_token_ids = [1, 2, 3]
     new_requests = [req1, req2]
 
     all_ranks_new_requests, _ = _assign(
@@ -1470,9 +1507,11 @@ def test_balance_requests_across_ranks_single_request():
     """Test balance_requests_across_ranks with a single request."""
     req = RequestQueueItem(
         1,
-        create_mock_request_with_py_schedule_params(attention_dp_rank=None),
+        create_mock_request_with_py_schedule_params(
+            attention_dp_rank=None,
+            input_token_ids=[1, 2, 3, 4, 5],  # 5 tokens
+        ),
     )
-    req.request.input_token_ids = [1, 2, 3, 4, 5]  # 5 tokens
     all_ranks_new_requests = {0: [], 1: [], 2: [], 3: []}
     all_ranks_num_active_requests = [1, 2, 0, 1]  # Rank 2 has lowest count
     all_ranks_num_active_tokens = [10, 20, 5, 15]
@@ -1499,21 +1538,27 @@ def test_balance_requests_across_ranks_multiple_requests():
     """Test balance_requests_across_ranks with multiple requests."""
     req1 = RequestQueueItem(
         1,
-        create_mock_request_with_py_schedule_params(attention_dp_rank=None),
+        create_mock_request_with_py_schedule_params(
+            attention_dp_rank=None,
+            input_token_ids=[1, 2, 3],  # 3 tokens
+        ),
     )
-    req1.request.input_token_ids = [1, 2, 3]  # 3 tokens
 
     req2 = RequestQueueItem(
         2,
-        create_mock_request_with_py_schedule_params(attention_dp_rank=None),
+        create_mock_request_with_py_schedule_params(
+            attention_dp_rank=None,
+            input_token_ids=[1, 2, 3, 4, 5, 6],  # 6 tokens
+        ),
     )
-    req2.request.input_token_ids = [1, 2, 3, 4, 5, 6]  # 6 tokens
 
     req3 = RequestQueueItem(
         3,
-        create_mock_request_with_py_schedule_params(attention_dp_rank=None),
+        create_mock_request_with_py_schedule_params(
+            attention_dp_rank=None,
+            input_token_ids=[1, 2],  # 2 tokens
+        ),
     )
-    req3.request.input_token_ids = [1, 2]  # 2 tokens
 
     all_ranks_new_requests = {0: [], 1: [], 2: [], 3: []}
     all_ranks_num_active_requests = [0, 1, 2, 1]
@@ -1549,9 +1594,11 @@ def test_balance_requests_across_ranks_capacity_limits():
     for i in range(4):
         req = RequestQueueItem(
             i,
-            create_mock_request_with_py_schedule_params(attention_dp_rank=None),
+            create_mock_request_with_py_schedule_params(
+                attention_dp_rank=None,
+                input_token_ids=[1] * (i + 1),  # Variable token counts
+            ),
         )
-        req.request.input_token_ids = [1] * (i + 1)  # Variable token counts
         requests.append(req)
 
     all_ranks_new_requests = {0: [], 1: [], 2: [], 3: []}
@@ -1580,21 +1627,27 @@ def test_balance_requests_across_ranks_heap_ordering():
     """Test that balance_requests_across_ranks uses heap ordering correctly."""
     req1 = RequestQueueItem(
         1,
-        create_mock_request_with_py_schedule_params(attention_dp_rank=None),
+        create_mock_request_with_py_schedule_params(
+            attention_dp_rank=None,
+            input_token_ids=[1, 2, 3],  # 3 tokens
+        ),
     )
-    req1.request.input_token_ids = [1, 2, 3]  # 3 tokens
 
     req2 = RequestQueueItem(
         2,
-        create_mock_request_with_py_schedule_params(attention_dp_rank=None),
+        create_mock_request_with_py_schedule_params(
+            attention_dp_rank=None,
+            input_token_ids=[1, 2, 3],  # 3 tokens
+        ),
     )
-    req2.request.input_token_ids = [1, 2, 3]  # 3 tokens
 
     req3 = RequestQueueItem(
         3,
-        create_mock_request_with_py_schedule_params(attention_dp_rank=None),
+        create_mock_request_with_py_schedule_params(
+            attention_dp_rank=None,
+            input_token_ids=[1, 2, 3],  # 3 tokens
+        ),
     )
-    req3.request.input_token_ids = [1, 2, 3]  # 3 tokens
 
     all_ranks_new_requests = {0: [], 1: [], 2: [], 3: []}
     # Rank 0 has highest active count, should get requests last
@@ -1629,21 +1682,27 @@ def test_balance_requests_across_ranks_heap_ordering():
 def test_balance_requests_across_ranks_token_count_sorting():
     req1 = RequestQueueItem(
         1,
-        create_mock_request_with_py_schedule_params(attention_dp_rank=None),
+        create_mock_request_with_py_schedule_params(
+            attention_dp_rank=None,
+            input_token_ids=[1],
+        ),
     )
-    req1.request.input_token_ids = [1]
 
     req2 = RequestQueueItem(
         2,
-        create_mock_request_with_py_schedule_params(attention_dp_rank=None),
+        create_mock_request_with_py_schedule_params(
+            attention_dp_rank=None,
+            input_token_ids=[1, 2, 3, 4, 5],
+        ),
     )
-    req2.request.input_token_ids = [1, 2, 3, 4, 5]
 
     req3 = RequestQueueItem(
         3,
-        create_mock_request_with_py_schedule_params(attention_dp_rank=None),
+        create_mock_request_with_py_schedule_params(
+            attention_dp_rank=None,
+            input_token_ids=[1, 2, 3],
+        ),
     )
-    req3.request.input_token_ids = [1, 2, 3]
 
     all_ranks_new_requests = {0: [], 1: [], 2: [], 3: []}
 
@@ -1914,6 +1973,62 @@ class TestConversationAwareADPRouter:
     def test_interface_compliance(self):
         assert isinstance(self._router(), ADPRouter)
 
+    def test_model_router_keeps_unweighted_active_load(self) -> None:
+        from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import (
+            K31ConversationPrefixADPRouter,
+        )
+
+        cfg = AttentionDpConfig(
+            kv_cache_routing_conversation_affinity=True,
+            kv_cache_routing_new_conv_placement="least_prefill",
+            kv_cache_routing_cached_token_weight=0.5,
+        )
+        router = K31ConversationPrefixADPRouter.from_config(
+            dist=_mock_dist(tp_size=2),
+            has_seq_slot_headroom=False,
+            kv_cache_manager=None,
+            attention_dp_config=cfg,
+        )
+        active = [Mock(is_context_init_state=False, prompt_len=32_768)]
+        assert router.create_rank_state(active, []).num_active_tokens == 0
+        opener = _make_conv_request_item(0, "A", target_dp_rank=0, num_tokens=32_768)
+        self._route(router, self._states(2), [opener])
+        returning = _make_conv_request_item(1, "A", num_tokens=32_776)
+        states = [RankState(rank=0), RankState(rank=1, num_active_tokens=100)]
+        assert self._route(router, states, [returning, _make_conv_request_item(2, "B")]) == {
+            1: 0,
+            2: 0,
+        }
+
+    def test_partial_prefill_weights_only_processed_tokens(self) -> None:
+        router = ConversationAwareADPRouter(
+            dist=_mock_dist(), new_conv_placement="least_prefill", cached_token_weight=0.5
+        )
+        active = Mock(
+            is_context_init_state=True,
+            prompt_len=8192,
+            context_current_position=4096,
+            context_remaining_length=4096,
+        )
+        assert router.create_rank_state([active], []).num_active_tokens == 6144
+
+    @pytest.mark.parametrize("placement", _CONV_PLACEMENTS)
+    def test_cached_weight_only_affects_opted_in_least_prefill(self, placement: str) -> None:
+        cfg = AttentionDpConfig(
+            kv_cache_routing_conversation_affinity=True,
+            kv_cache_routing_new_conv_placement=placement,
+        )
+        assert cfg.kv_cache_routing_cached_token_weight == 0
+        assert cfg.kv_cache_routing_cached_token_threshold == 0
+        active = [Mock(is_context_init_state=False, prompt_len=32_768, py_orig_prompt_len=32_768)]
+        for weight in (0.0, 0.01):
+            cfg.kv_cache_routing_cached_token_weight = weight
+            router = ADPRouter.create(
+                dist=_mock_dist(), has_seq_slot_headroom=True, attention_dp_config=cfg
+            )
+            expected = int(32_768 * weight) if placement == "least_prefill" else 32_768
+            assert router.create_rank_state(active, []).num_active_tokens == expected
+
     def test_first_turn_round_robin(self):
         """First request of each conversation spreads one-per-rank (RR)."""
         router = self._router(tp_size=4)
@@ -1948,6 +2063,62 @@ class TestConversationAwareADPRouter:
         ]
         for turn in turns:
             assert self._route(router, states, [turn])[turn.id] == 2
+
+    @pytest.mark.parametrize("stripped", [False, True])
+    @pytest.mark.parametrize(
+        "weight, threshold, length, cached_load",
+        [
+            (0.0, 0, 32_768, 0),
+            (0.01, 24_576, 32_768, 327),
+            (0.01, 24_576, 24_576, 0),
+            (0.01, 24_576, 24_577, 245),
+            (0.02, 4096, 8192, 163),
+            (0.02, 0, 8192, 163),
+        ],
+    )
+    def test_least_prefill_counts_long_cached_prompts(
+        self, weight: float, threshold: int, length: int, cached_load: int, stripped: bool
+    ) -> None:
+        dist = _mock_dist(tp_size=2)
+        cfg = AttentionDpConfig(
+            kv_cache_routing_conversation_affinity=True,
+            kv_cache_routing_new_conv_placement="least_prefill",
+            kv_cache_routing_cached_token_weight=weight,
+            kv_cache_routing_cached_token_threshold=threshold,
+        )
+        router = ADPRouter.create(
+            dist=dist,
+            has_seq_slot_headroom=True,
+            attention_dp_config=AttentionDpConfig.model_validate(cfg.model_dump()),
+        )
+        dist.tp_allgather.assert_not_called()
+        active = [
+            Mock(is_context_init_state=False, prompt_len=length),
+            Mock(
+                is_context_init_state=True,
+                prompt_len=length,
+                context_current_position=length - 8,
+                context_remaining_length=8,
+            ),
+        ]
+        assert router.create_rank_state(active, []).num_active_tokens == 8 + 2 * cached_load
+
+        # Both the root and the peer account for the prefix omitted by prompt-tail transport.
+        def turn(req_id: int, size: int, rank: int | None = None) -> MagicMock:
+            item = _make_conv_request_item(
+                req_id, "A", target_dp_rank=rank, num_tokens=1 if stripped else size - 16
+            )
+            item.request.py_prompt_trimmed_prefix = 16
+            if stripped:
+                item.num_input_tokens = size - 16
+            return item
+
+        self._route(router, self._states(2), [turn(0, length - 8, 0)])
+        returning = turn(1, length)
+        states = [RankState(rank=0), RankState(rank=1, num_active_tokens=100)]
+        placed = self._route(router, states, [returning, _make_conv_request_item(2, "B")])
+        assert placed == {1: 0, 2: int(cached_load > 0)}
+        assert returning.request.py_uncached_prefill_tokens == 8
 
     def test_uncached_prefill_estimate_published_while_demotion_is_on(self):
         """Opener: the whole prompt; a later turn on its rank: its growth since the previous turn
@@ -2228,6 +2399,7 @@ class TestConversationAwareADPRouter:
         cfg = MagicMock()
         cfg.kv_cache_routing_conversation_affinity = False
         cfg.enable_kv_cache_aware_routing = False
+        cfg.enable_work_aware_routing = False
         router = ADPRouter.create(
             dist=_mock_dist(),
             has_seq_slot_headroom=True,
@@ -2302,7 +2474,8 @@ class TestStrictConversationAffinity:
         for router, queue in ranks:
             for req_id, conv_id in arrivals:
                 request = trtllm.Request(input_token_ids=[1, 2, 3], max_tokens=1)
-                request.py_scheduling_params = None
+                request.py_scheduling_params = None  # pyrefly: ignore [missing-attribute]
+                # pyrefly: ignore [missing-attribute]
                 request.py_conversation_params = ConversationParams(conversation_id=conv_id)
                 queue.add_request(RequestQueueItem(req_id, request))
             admitted = get_from_waiting_queue(
@@ -2333,6 +2506,583 @@ class TestStrictConversationAffinity:
         assert self._iteration(ranks, [2, 0], []) == {}
         assert self._iteration(ranks, [2, 0], []) == {14: 1}
         assert self._iteration(ranks, [0, 0], [(15, "a")]) == {15: 0}
+
+
+class TestWorkAwareADPRouter:
+    """Work-aware routing: ranks balanced by estimated uncached prefill."""
+
+    @staticmethod
+    def _item(
+        req_id,
+        prompt_len,
+        conversation_id=None,
+        *,
+        target_dp_rank=None,
+        attention_dp_relax=True,
+        child_req_ids=None,
+        subagent_affinity_id=None,
+    ):
+        scheduling_params = None
+        if target_dp_rank is not None or subagent_affinity_id is not None:
+            scheduling_params = SchedulingParams(
+                attention_dp_rank=target_dp_rank,
+                attention_dp_relax=attention_dp_relax,
+                subagent_affinity_id=subagent_affinity_id,
+            )
+        request = SimpleNamespace(
+            num_input_tokens=prompt_len,
+            py_scheduling_params=scheduling_params,
+            py_conversation_params=None
+            if conversation_id is None
+            else ConversationParams(conversation_id=conversation_id),
+        )
+        return RequestQueueItem(req_id, request, child_req_ids=child_req_ids)
+
+    @staticmethod
+    def _states(*rank_loads):
+        """One RankState per (num_active_requests, num_active_tokens) pair."""
+        return [
+            RankState(rank=r, num_active_requests=a, num_active_tokens=t)
+            for r, (a, t) in enumerate(rank_loads)
+        ]
+
+    @classmethod
+    def _route(cls, router, items, states=None, max_num_active_requests=8):
+        if states is None:
+            states = cls._states((0, 0), (0, 0))
+        return router.route_requests(states, items, max_num_active_requests)
+
+    @staticmethod
+    def _ranks(assigned):
+        return {item.id: rank for rank, items in assigned.items() for item in items}
+
+    @staticmethod
+    def _enabled_config():
+        cfg = AttentionDpConfig(enable_work_aware_routing=True)
+        return AttentionDpConfig.model_validate(cfg.model_dump())
+
+    @staticmethod
+    def _create(attention_dp_config, kv_connector_manager, is_estimating_kv_cache=False):
+        return ADPRouter.create(
+            dist=_mock_dist(tp_size=2),
+            has_seq_slot_headroom=True,
+            kv_cache_manager=SimpleNamespace(
+                enable_block_reuse=True, is_estimating_kv_cache=is_estimating_kv_cache
+            ),
+            attention_dp_config=attention_dp_config,
+            kv_connector_manager=kv_connector_manager,
+        )
+
+    def test_interface_compliance(self):
+        assert isinstance(WorkAwareADPRouter(_mock_dist(tp_size=2)), ADPRouter)
+
+    @staticmethod
+    def _sharing_connector():
+        return Mock(capacity_only=False, shares_prefixes_across_ranks=True)
+
+    @pytest.mark.parametrize(
+        "kv_connector_manager",
+        [
+            None,
+            Mock(capacity_only=True, shares_prefixes_across_ranks=False),
+            # Moves KV, but this server's prompts do not come back on every
+            # rank: a mooncake-store consumer or producer, or its host-tier chain.
+            Mock(capacity_only=False, shares_prefixes_across_ranks=False),
+        ],
+        ids=["no_connector", "capacity_only", "not_shared"],
+    )
+    def test_factory_falls_back_without_a_prefix_sharing_connector(self, kv_connector_manager):
+        with patch.object(adp_router_module.logger, "warning") as warning:
+            router = self._create(self._enabled_config(), kv_connector_manager)
+        assert type(router) is DefaultADPRouter
+        warning.assert_called_once()
+        assert "enable_work_aware_routing" in warning.call_args.args[0]
+
+    def test_factory_default_when_work_aware_routing_is_off(self):
+        router = self._create(AttentionDpConfig(), self._sharing_connector())
+        assert type(router) is DefaultADPRouter
+
+    def test_estimation_executor_falls_back_silently(self):
+        """The estimation executor has no connector; the final executor decides."""
+        with patch.object(adp_router_module.logger, "warning") as warning:
+            router = self._create(self._enabled_config(), None, is_estimating_kv_cache=True)
+        assert type(router) is DefaultADPRouter
+        warning.assert_not_called()
+
+    def test_estimate_is_prompt_growth_within_a_conversation(self):
+        router = WorkAwareADPRouter(_mock_dist(tp_size=2))
+        router.set_publish_uncached_estimate(True)
+        steps = [
+            (1, 100_000, "conv", 100_000),
+            # The next turn reuses the previous prompt; only the growth is prefilled.
+            (2, 102_000, "conv", 2_000),
+            # A shrinking prompt (non-monotonic turn) has no usable predecessor.
+            (3, 50_000, "conv", 50_000),
+            # No conversation id: the whole prompt.
+            (4, 7_000, None, 7_000),
+            # An identical resubmission still counts one token.
+            (5, 50_000, "conv", 1),
+        ]
+        for req_id, prompt_len, conversation_id, expected_work in steps:
+            item = self._item(req_id, prompt_len, conversation_id)
+            self._route(router, [item])
+            assert item.request.py_uncached_prefill_tokens == expected_work, req_id
+
+    def test_a_side_request_keeps_its_conversations_history(self):
+        """Requests that share a conversation id but not a prefix (an agent's side
+        calls under one session id) do not erase the main thread's history."""
+        router = WorkAwareADPRouter(_mock_dist(tp_size=2))
+        router.set_publish_uncached_estimate(True)
+        for req_id, prompt_len, expected_work in [
+            (1, 120_000, 120_000),
+            (2, 6_000, 6_000),
+            (3, 123_000, 3_000),
+        ]:
+            item = self._item(req_id, prompt_len, "session")
+            self._route(router, [item])
+            assert item.request.py_uncached_prefill_tokens == expected_work, req_id
+
+    def test_requests_of_one_pass_use_the_history_from_before_it(self):
+        """A sibling routed in the same pass has not computed its prompt yet."""
+        router = WorkAwareADPRouter(_mock_dist(tp_size=2))
+        router.set_publish_uncached_estimate(True)
+        self._route(router, [self._item(1, 10_000, "c")])
+        second, third = self._item(2, 12_000, "c"), self._item(3, 15_000, "c")
+        self._route(router, [second, third])
+        assert second.request.py_uncached_prefill_tokens == 2_000
+        assert third.request.py_uncached_prefill_tokens == 5_000
+        assert router._conv_prompt_lens["c"] == (10_000, 12_000, 15_000)
+
+    def test_conversation_history_is_bounded(self):
+        router = WorkAwareADPRouter(_mock_dist(tp_size=2))
+        bound = WorkAwareADPRouter.CONVERSATION_HISTORY
+        for i in range(bound + 3):
+            self._route(router, [self._item(i, 1_000 * (i + 1), "c")])
+        assert router._conv_prompt_lens["c"] == tuple(1_000 * (i + 1) for i in range(3, bound + 3))
+
+    def test_large_prefill_and_small_requests_land_on_different_ranks(self):
+        router = WorkAwareADPRouter(_mock_dist(tp_size=2))
+        seeds = [
+            self._item(1000 + i, 130_000, conv) for i, conv in enumerate(("a", "b", "c", "whale"))
+        ]
+        self._route(router, seeds)
+        # Same prompt length everywhere, but "whale" brings 100K new tokens and the
+        # three others 2K each. Prompt-length balancing would split them 2/2.
+        items = [
+            self._item(10, 230_000, "whale"),
+            self._item(11, 132_000, "a"),
+            self._item(12, 132_000, "b"),
+            self._item(13, 132_000, "c"),
+        ]
+        assigned, expected = self._route(router, items)
+        ranks = self._ranks(assigned)
+        assert ranks[10] != ranks[11] == ranks[12] == ranks[13]
+        assert expected == 3
+
+    def test_new_requests_go_to_the_rank_with_less_outstanding_work(self):
+        router = WorkAwareADPRouter(_mock_dist(tp_size=2))
+        assigned, _ = self._route(
+            router, [self._item(20, 3_000)], states=self._states((0, 50_000), (0, 1_000))
+        )
+        assert [item.id for item in assigned[1]] == [20]
+        assert assigned[0] == []
+
+    def test_expected_count_covers_every_rank_and_respects_capacity(self):
+        router = WorkAwareADPRouter(_mock_dist(tp_size=2))
+        items = [self._item(30 + i, 1_000) for i in range(3)]
+        assigned, expected = self._route(
+            router, items, states=self._states((2, 0), (0, 10**9)), max_num_active_requests=3
+        )
+        # Rank 0 is least loaded but full after one more request; the rest spill over.
+        assert len(assigned[0]) == 1
+        assert len(assigned[1]) == 2
+        assert expected == 3
+
+    def test_rank_state_counts_only_requests_still_in_context(self):
+        router = WorkAwareADPRouter(_mock_dist(tp_rank=1, tp_size=2))
+        self._route(router, [self._item(1, 6_000, "x")])
+        # Request 40 is estimated at 3_000 (growth over request 1), 41 at 5_000.
+        self._route(router, [self._item(40, 9_000, "x"), self._item(41, 5_000)])
+        table_before = list(router._estimated_work.items())
+        prefilling = SimpleNamespace(
+            py_request_id=40,
+            is_context_init_state=True,
+            py_orig_prompt_len=9_000,
+            context_current_position=0,
+            context_remaining_length=9_000,
+            py_connector_allocation_reported=False,
+        )
+        # Prefilled, now handing its KV to a generation server.
+        transferring = SimpleNamespace(
+            py_request_id=41,
+            is_context_init_state=False,
+            state=LlmRequestState.DISAGG_CONTEXT_TRANS_IN_PROGRESS,
+            is_generation_only_request=False,
+            py_orig_prompt_len=5_000,
+        )
+        unknown = SimpleNamespace(
+            py_request_id=99,
+            is_context_init_state=True,
+            py_orig_prompt_len=700,
+            context_current_position=0,
+            context_remaining_length=700,
+            py_connector_allocation_reported=False,
+        )
+        state = router.create_rank_state([prefilling, transferring, unknown], [])
+        assert (state.rank, state.num_active_requests, state.num_active_tokens) == (1, 3, 3_700)
+        # Read-only: no insertion and no LRU touch.
+        assert list(router._estimated_work.items()) == table_before
+
+    def test_rank_state_counts_a_started_prefill_by_its_remaining_context(self):
+        """Once the connector answers for the allocation, the exact remaining context counts.
+
+        It counts even when it exceeds the estimate, for example when the pool serves less than the
+        earlier prompt.
+        """
+        router = WorkAwareADPRouter(_mock_dist(tp_size=2))
+        router.set_publish_uncached_estimate(True)
+        self._route(router, [self._item(1, 6_000, "x")])
+        item = self._item(2, 9_000, "x")
+        self._route(router, [item])
+        assert item.request.py_uncached_prefill_tokens == 3_000
+        large = self._item(3, 100_000, "y")
+        self._route(router, [large])
+        assert large.request.py_uncached_prefill_tokens == 100_000
+
+        def started(req_id, prompt_len, served_end):
+            return SimpleNamespace(
+                py_request_id=req_id,
+                is_context_init_state=True,
+                py_orig_prompt_len=prompt_len,
+                context_current_position=served_end,
+                context_remaining_length=prompt_len - served_end,
+                py_connector_allocation_reported=True,
+            )
+
+        # The pool served less than the earlier prompt: the remainder exceeds the estimate.
+        assert router.create_rank_state([started(2, 9_000, 3_000)], []).num_active_tokens == 6_000
+        # A remainder below the estimate counts too, not the estimate.
+        assert (
+            router.create_rank_state([started(3, 100_000, 90_000)], []).num_active_tokens == 10_000
+        )
+
+    def test_rank_state_counts_a_request_parked_for_a_connector_load(self):
+        """It prefills the rest of its prompt once the load lands."""
+        router = WorkAwareADPRouter(_mock_dist(tp_size=2))
+        router.set_publish_uncached_estimate(True)
+        self._route(router, [self._item(1, 6_000, "x")])
+        items = [self._item(2, 9_000, "x"), self._item(4, 9_000, "x")]
+        self._route(router, items)
+        assert [item.request.py_uncached_prefill_tokens for item in items] == [3_000, 3_000]
+
+        def parked(req_id, served_end):
+            return SimpleNamespace(
+                py_request_id=req_id,
+                is_context_init_state=False,
+                state=LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS,
+                is_generation_only_request=False,
+                py_orig_prompt_len=9_000,
+                context_current_position=served_end,
+                context_remaining_length=9_000 - served_end,
+                # Set before the park, once the connector answered.
+                py_connector_allocation_reported=True,
+            )
+
+        # A generation-only request in the same state receives its KV instead.
+        receiving = SimpleNamespace(
+            py_request_id=3,
+            is_context_init_state=False,
+            state=LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS,
+            is_generation_only_request=True,
+            py_orig_prompt_len=4_000,
+        )
+        # The pool serves less than the estimate assumed: the exact rest counts.
+        state = router.create_rank_state([parked(2, 4_000), receiving], [])
+        assert state.num_active_tokens == 5_000
+        # An offer honoured with nothing (the load is awaited, then discarded).
+        state = router.create_rank_state([parked(4, 0)], [])
+        assert state.num_active_tokens == 9_000
+
+    def test_rank_state_caps_an_unanswered_estimate_at_the_remaining_context(self):
+        """A first chunk dropped after scheduling keeps its cursor at the local match."""
+        router = WorkAwareADPRouter(_mock_dist(tp_size=2))
+        router.set_publish_uncached_estimate(True)
+        self._route(router, [self._item(1, 6_000, "x")])
+        items = [self._item(2, 9_000, "x"), self._item(3, 9_000, "x")]
+        self._route(router, items)
+        assert [item.request.py_uncached_prefill_tokens for item in items] == [3_000, 3_000]
+
+        def held(req_id, local_match):
+            return SimpleNamespace(
+                py_request_id=req_id,
+                is_context_init_state=True,
+                py_orig_prompt_len=9_000,
+                context_current_position=local_match,
+                context_remaining_length=9_000 - local_match,
+                py_connector_allocation_reported=False,
+            )
+
+        # The pool still serves the earlier prompt, beyond the local match.
+        assert router.create_rank_state([held(2, 2_000)], []).num_active_tokens == 3_000
+        # The local match already covers more than the estimate credits.
+        assert router.create_rank_state([held(3, 7_000)], []).num_active_tokens == 2_000
+
+    def test_explicit_rank_requests_are_charged(self):
+        router = WorkAwareADPRouter(_mock_dist(tp_size=2))
+        strict = self._item(1, 5_000, target_dp_rank=0, attention_dp_relax=False)
+        relaxed = self._item(2, 100)
+        assigned, _ = self._route(
+            router, [relaxed, strict], states=self._states((0, 0), (2, 1_000))
+        )
+        # Charged, the loads are [5_000, 1_000]; uncharged, [0, 1_000] would pull
+        # the relaxed request onto rank 0.
+        assert self._ranks(assigned) == {1: 0, 2: 1}
+
+    def test_child_ids_inherit_the_estimate(self):
+        """Each n>1 sequence counts its parent's estimate in the rank's load."""
+        router = WorkAwareADPRouter(_mock_dist(tp_size=2))
+        self._route(router, [self._item(6, 1_000, "c")])
+        self._route(router, [self._item(7, 1_300, "c", child_req_ids=[501, 502])])
+        sequences = [
+            SimpleNamespace(
+                py_request_id=req_id,
+                is_context_init_state=True,
+                py_orig_prompt_len=1_300,
+                context_current_position=0,
+                context_remaining_length=1_300,
+                py_connector_allocation_reported=False,
+            )
+            for req_id in (7, 501, 502)
+        ]
+        assert router.create_rank_state(sequences, []).num_active_tokens == 3 * 300
+
+    def test_an_n_greater_than_one_request_needs_a_slot_per_sequence(self):
+        """An n=3 request becomes three active requests, so it goes where all three fit."""
+        router = WorkAwareADPRouter(_mock_dist(tp_size=2))
+        item = self._item(7, 1_000, child_req_ids=[71, 72])
+        assigned, expected = self._route(
+            router, [item], states=self._states((3, 0), (1, 5_000)), max_num_active_requests=4
+        )
+        # Rank 0 is idle but has one slot left; rank 1 fits all three sequences.
+        assert self._ranks(assigned) == {7: 1}
+        assert expected == 4
+
+    def test_a_request_no_rank_fits_goes_where_room_is_left(self):
+        """Admission checks only the total, so no rank may fit every sequence;
+        a rank with some room still beats a full one with less load."""
+        router = WorkAwareADPRouter(_mock_dist(tp_size=3))
+        item = self._item(7, 1_000, child_req_ids=[71, 72])
+        assigned, _ = self._route(
+            router,
+            [item],
+            states=self._states((4, 0), (2, 50_000), (2, 40_000)),
+            max_num_active_requests=4,
+        )
+        assert self._ranks(assigned) == {7: 2}
+
+    def test_an_n_greater_than_one_request_adds_the_estimate_per_sequence(self):
+        """Each sequence counts its estimate at the next gather, so routing charges it now."""
+        router = WorkAwareADPRouter(_mock_dist(tp_size=2))
+        parent = self._item(1, 1_000, child_req_ids=[11, 12])
+        single = self._item(2, 500)
+        assigned, expected = self._route(
+            router, [parent, single], states=self._states((0, 0), (0, 1_500))
+        )
+        # Three sequences of 1_000 make rank 0 the busier one.
+        assert self._ranks(assigned) == {1: 0, 2: 1}
+        assert expected == 3
+
+    def test_explicit_rank_children_take_slots_too(self):
+        router = WorkAwareADPRouter(_mock_dist(tp_size=2))
+        strict = self._item(
+            1, 1_000, target_dp_rank=0, attention_dp_relax=False, child_req_ids=[11, 12]
+        )
+        relaxed = self._item(2, 100)
+        assigned, expected = self._route(
+            router,
+            [relaxed, strict],
+            states=self._states((0, 0), (0, 2_500)),
+            max_num_active_requests=3,
+        )
+        # The strict request's three sequences fill rank 0 and load it with 3_000.
+        assert self._ranks(assigned) == {1: 0, 2: 1}
+        assert expected == 3
+
+    def test_a_relaxed_explicit_request_keeps_its_rank_only_if_every_sequence_fits(self):
+        router = WorkAwareADPRouter(_mock_dist(tp_size=2))
+        first = self._item(1, 1_000, target_dp_rank=0, child_req_ids=[11, 12])
+        second = self._item(2, 1_000, target_dp_rank=0, child_req_ids=[21, 22])
+        # Rank 0 is busier, so balanced placement alone would start on rank 1.
+        assigned, expected = self._route(
+            router,
+            [first, second],
+            states=self._states((0, 5_000), (0, 0)),
+            max_num_active_requests=3,
+        )
+        # The first keeps its rank and fills it; the second would make it 6 sequences.
+        assert self._ranks(assigned) == {1: 0, 2: 1}
+        assert expected == 3
+
+    def test_a_relaxed_explicit_request_spills_when_a_strict_one_fills_its_rank(self):
+        router = WorkAwareADPRouter(_mock_dist(tp_size=2))
+        strict = self._item(
+            1, 1_000, target_dp_rank=0, attention_dp_relax=False, child_req_ids=[11, 12]
+        )
+        relaxed = self._item(2, 100, target_dp_rank=0)
+        assigned, _ = self._route(
+            router,
+            [relaxed, strict],
+            states=self._states((0, 0), (0, 0)),
+            max_num_active_requests=3,
+        )
+        assert self._ranks(assigned) == {1: 0, 2: 1}
+
+    def test_strict_requests_stay_on_their_rank(self):
+        """Admission reserves one slot per strict request, so routing must not move one."""
+        router = WorkAwareADPRouter(_mock_dist(tp_size=2))
+        first = self._item(
+            1, 1_000, target_dp_rank=0, attention_dp_relax=False, child_req_ids=[11, 12]
+        )
+        second = self._item(2, 1_000, target_dp_rank=0, attention_dp_relax=False)
+        assigned, _ = self._route(
+            router, [first, second], states=self._states((0, 0), (0, 0)), max_num_active_requests=3
+        )
+        assert self._ranks(assigned) == {1: 0, 2: 0}
+
+    def test_history_is_recorded_in_queue_order(self):
+        """Strict requests are placed first, but the history keeps the order requests came in."""
+        router = WorkAwareADPRouter(_mock_dist(tp_size=2))
+        router.set_publish_uncached_estimate(True)
+        relaxed = self._item(1, 1_000, "c")
+        strict = self._item(2, 2_000, "c", target_dp_rank=0, attention_dp_relax=False)
+        self._route(router, [relaxed, strict])
+        assert router._conv_prompt_lens["c"] == (1_000, 2_000)
+        # The next turn extends the longer prompt and is charged only its growth.
+        follow_up = self._item(3, 2_100, "c")
+        self._route(router, [follow_up])
+        assert follow_up.request.py_uncached_prefill_tokens == 100
+
+    def test_estimate_published_only_when_enabled(self):
+        router = WorkAwareADPRouter(_mock_dist(tp_size=2))
+        first = self._item(1, 1_000, "a")
+        self._route(router, [first])
+        assert not hasattr(first.request, "py_uncached_prefill_tokens")
+        router.set_publish_uncached_estimate(True)
+        second = self._item(2, 1_500, "a")
+        self._route(router, [second])
+        assert second.request.py_uncached_prefill_tokens == 500
+
+    def test_estimate_keyed_by_own_conversation_id(self):
+        """Sub-agents share their parent's affinity id but not its prompt history."""
+        router = WorkAwareADPRouter(_mock_dist(tp_size=2))
+        router.set_publish_uncached_estimate(True)
+        parent = self._item(0, 3_000, "parent")
+        self._route(router, [parent])
+        assert parent.request.py_uncached_prefill_tokens == 3_000
+        # Keyed by the affinity id, this would count as 1_000 of growth over the parent.
+        child = self._item(1, 4_000, "child", subagent_affinity_id="parent")
+        self._route(router, [child])
+        assert child.request.py_uncached_prefill_tokens == 4_000
+        child_turn2 = self._item(2, 4_500, "child", subagent_affinity_id="parent")
+        self._route(router, [child_turn2])
+        assert child_turn2.request.py_uncached_prefill_tokens == 500
+        # The parent's history is its own too: growth over its 3_000 prompt.
+        parent_turn2 = self._item(3, 3_200, "parent")
+        self._route(router, [parent_turn2])
+        assert parent_turn2.request.py_uncached_prefill_tokens == 200
+
+    def test_routing_is_deterministic_across_ranks(self):
+        """Every rank routes the same inputs, so placements and tables must agree."""
+
+        def batches():
+            return [
+                [self._item(1, 8_000, "A"), self._item(2, 3_000, "B"), self._item(3, 500)],
+                [
+                    self._item(4, 9_000, "A", child_req_ids=[40, 41]),
+                    self._item(5, 2_000, "C", target_dp_rank=1, attention_dp_relax=False),
+                    self._item(6, 3_500, "B"),
+                ],
+                [
+                    self._item(7, 12_000, "A"),
+                    self._item(8, 1_000, "C"),
+                    self._item(9, 700, target_dp_rank=0),
+                ],
+            ]
+
+        def run(tp_rank):
+            router = WorkAwareADPRouter(_mock_dist(tp_rank=tp_rank, tp_size=2))
+            results = []
+            for batch in batches():
+                assigned, expected = self._route(
+                    router, batch, states=self._states((1, 2_000), (0, 0))
+                )
+                results.append(
+                    (
+                        {rank: [item.id for item in items] for rank, items in assigned.items()},
+                        expected,
+                    )
+                )
+            return router, results
+
+        r0, results0 = run(0)
+        r1, results1 = run(1)
+        assert results0 == results1
+        assert list(r0._conv_prompt_lens.items()) == list(r1._conv_prompt_lens.items())
+        assert list(r0._estimated_work.items()) == list(r1._estimated_work.items())
+
+    def test_routing_matches_when_prompts_go_only_to_owners(self):
+        """Under prompts_to_owners, rank 0 routes the requests with their prompts.
+
+        The other ranks route copies whose request holds a one-token
+        placeholder and whose queue item carries the real length; placements
+        and tables must still agree.
+        """
+        batch = [(1, 500, "B"), (2, 8_000, "A"), (3, 400, None), (4, 3_000, "B")]
+
+        def run(tp_rank, without_prompts):
+            router = WorkAwareADPRouter(_mock_dist(tp_rank=tp_rank, tp_size=2))
+            items = []
+            for req_id, prompt_len, conversation_id in batch:
+                item = self._item(req_id, prompt_len, conversation_id)
+                if without_prompts:
+                    # As RequestBroadcaster's `_without_prompt` sends it.
+                    item.request.num_input_tokens = 1
+                    item = replace(item, num_input_tokens=prompt_len)
+                items.append(item)
+            assigned, expected = self._route(router, items)
+            return router, self._ranks(assigned), expected
+
+        r0, ranks0, expected0 = run(0, without_prompts=False)
+        r1, ranks1, expected1 = run(1, without_prompts=True)
+        assert (ranks1, expected1) == (ranks0, expected0)
+        assert ranks0 == {1: 1, 2: 0, 3: 1, 4: 1}
+        assert list(r1._conv_prompt_lens.items()) == list(r0._conv_prompt_lens.items())
+        assert list(r1._estimated_work.items()) == list(r0._estimated_work.items())
+        assert r1._estimated_work[2] == 8_000
+
+    def test_lru_tables_are_bounded(self):
+        router = WorkAwareADPRouter(_mock_dist(tp_size=2), max_entries=2)
+        for i in range(5):
+            self._route(router, [self._item(i, 1_000 + i, f"c{i}")])
+        assert list(router._conv_prompt_lens) == ["c3", "c4"]
+        assert list(router._estimated_work) == [3, 4]
+
+    @pytest.mark.parametrize(
+        "other_mode",
+        [
+            "kv_cache_routing_conversation_affinity",
+            "enable_kv_cache_aware_routing",
+            "enable_kv_balanced_admission",
+        ],
+    )
+    def test_work_aware_rejects_other_routing_modes(self, other_mode):
+        with pytest.raises(ValueError, match="enable_work_aware_routing"):
+            AttentionDpConfig(enable_work_aware_routing=True, **{other_mode: True})
+
+    def test_work_aware_config_alone_validates(self):
+        cfg = AttentionDpConfig(enable_work_aware_routing=True)
+        assert cfg.enable_work_aware_routing is True
+        assert AttentionDpConfig().enable_work_aware_routing is False
 
 
 class TestNumInputTokens:
@@ -2498,6 +3248,7 @@ class TestDefaultADPRouterKVBalance:
             candidate_groups=calls["plan"]["candidate_groups"],
         )
         assert len(calls["plan"]["candidate_groups"]) == 2
+        assert isinstance(router, DefaultADPRouter)
         assert router._kv_balance_skipped_rounds == {0: 1}
 
     def test_request_passed_over_too_often_is_admitted_next(self):
@@ -2682,8 +3433,635 @@ class TestDefaultADPRouterKVBalance:
             assert max(counts) == -(-sum(counts) // num_ranks), counts
         assert counts == [slots] * num_ranks
 
-    def test_affinity_routers_keep_fifo_admission(self):
-        router = ConversationAwareADPRouter(dist=_mock_dist(tp_size=2))
+    @pytest.mark.parametrize("router_cls", [ConversationAwareADPRouter, WorkAwareADPRouter])
+    def test_affinity_routers_keep_fifo_admission(self, router_cls):
+        router = router_cls(dist=_mock_dist(tp_size=2))
         queue = _gen_queue([8000, 300, 400])
-        chosen, placement = router.pop_requests(queue, _states([20000, 21000], [8, 7]), 1, 8)
+        states = _states([20000, 21000], [8, 7])
+        chosen, placement = router.pop_requests(queue, states, 1, 8)
         assert _ids(chosen) == [0] and placement == {}
+        # Called as PyExecutor calls it, with the (empty) planned ranks by keyword.
+        assignment, _ = router.route_requests(states, chosen, 8, placement=placement)
+        assert [item.id for items in assignment.values() for item in items] == [0]
+
+
+class TestDefaultADPRouterGraphBucket:
+    """Tests for CUDA-graph batch-size bucket ordering in DefaultADPRouter."""
+
+    def test_prefers_smaller_next_graph_bucket_over_token_load(self):
+        """A rank whose next request lands in bucket 16 wins over a lower-token rank in bucket 24."""
+        dist = _mock_dist(tp_size=3)
+        router = DefaultADPRouter(dist=dist, cuda_graph_batch_sizes=[1, 2, 4, 8, 16, 24, 32])
+        # expected_num_active_requests = max(ceil((16 + 15 + 17 + 1) / 3), 17) = 17, so rank 0 and
+        # rank 1 are eligible; rank 1's next bucket is 16 while rank 0's next bucket is 24.
+        states = [
+            RankState(rank=0, num_active_requests=16, num_active_tokens=1000),
+            RankState(rank=1, num_active_requests=15, num_active_tokens=50000),
+            RankState(rank=2, num_active_requests=17, num_active_tokens=100000),
+        ]
+        req = _gen_item(1, 2000)
+        assignment, _ = router.route_requests(states, [req], max_num_active_requests=32)
+        assert [item.id for item in assignment[0]] == []
+        assert [item.id for item in assignment[1]] == [1]
+        assert [item.id for item in assignment[2]] == []
+
+    def test_disabled_bucket_key_keeps_token_first_placement(self):
+        """Without cuda_graph_batch_sizes, routing preserves token-first placement."""
+        dist = _mock_dist(tp_size=3)
+        router = DefaultADPRouter(dist=dist, cuda_graph_batch_sizes=None)
+        states = [
+            RankState(rank=0, num_active_requests=16, num_active_tokens=1000),
+            RankState(rank=1, num_active_requests=15, num_active_tokens=50000),
+            RankState(rank=2, num_active_requests=17, num_active_tokens=100000),
+        ]
+        req = _gen_item(1, 2000)
+        assignment, _ = router.route_requests(states, [req], max_num_active_requests=32)
+        assert [item.id for item in assignment[0]] == [1]
+        assert [item.id for item in assignment[1]] == []
+        assert [item.id for item in assignment[2]] == []
+
+    def test_same_bucket_tie_breaks_by_tokens_then_requests(self):
+        """Ranks whose next request lands in the same bucket still pick the lower-token rank."""
+        dist = _mock_dist(tp_size=3)
+        router = DefaultADPRouter(dist=dist, cuda_graph_batch_sizes=[8, 16, 32])
+        # expected_num_active_requests = max(ceil((12 + 10 + 14 + 1) / 3), 14) = 14, so rank 0 and
+        # rank 1 are both eligible and both stay inside bucket 16.
+        states = [
+            RankState(rank=0, num_active_requests=12, num_active_tokens=4000),
+            RankState(rank=1, num_active_requests=10, num_active_tokens=9000),
+            RankState(rank=2, num_active_requests=14, num_active_tokens=20000),
+        ]
+        req = _gen_item(7, 1000)
+        assignment, _ = router.route_requests(states, [req], max_num_active_requests=32)
+        assert [item.id for item in assignment[0]] == [7]
+        assert [item.id for item in assignment[1]] == []
+        assert [item.id for item in assignment[2]] == []
+
+    def test_multiple_new_requests_recompute_bucket_after_each_assignment(self):
+        """After rank 1 reaches bucket 16, the next request spills to the lower-token rank."""
+        dist = _mock_dist(tp_size=2)
+        router = DefaultADPRouter(dist=dist, cuda_graph_batch_sizes=[8, 16, 24, 32])
+        states = [
+            RankState(rank=0, num_active_requests=16, num_active_tokens=1000),
+            RankState(rank=1, num_active_requests=15, num_active_tokens=50000),
+        ]
+        reqs = [_gen_item(10, 4000), _gen_item(11, 2000)]
+        assignment, _ = router.route_requests(states, reqs, max_num_active_requests=32)
+        # Largest request (id 10) fills rank 1's bucket-16 slot; id 11 then sees both ranks at
+        # bucket 24 and goes to rank 0 (fewer tokens).
+        assert [item.id for item in assignment[1]] == [10]
+        assert [item.id for item in assignment[0]] == [11]
+
+    def test_graph_bucket_helper_rounds_up_and_passes_through_above_max(self):
+        router = DefaultADPRouter(
+            dist=_mock_dist(tp_size=2), cuda_graph_batch_sizes=[8, 16, 8, -1, True]
+        )
+        assert router._cuda_graph_batch_sizes == (8, 16)
+        assert router._graph_bucket(1) == 8
+        assert router._graph_bucket(8) == 8
+        assert router._graph_bucket(9) == 16
+        assert router._graph_bucket(17) == 17
+        assert router._graph_bucket(20) == 20
+
+    def test_round_above_largest_captured_size_falls_back_to_token_order(self):
+        """Past the largest captured graph size, decode runs eagerly so token-first applies."""
+        dist = _mock_dist(tp_size=3)
+        router = DefaultADPRouter(dist=dist, cuda_graph_batch_sizes=[8, 16])
+        states = [
+            RankState(rank=0, num_active_requests=20, num_active_tokens=1000),
+            RankState(rank=1, num_active_requests=18, num_active_tokens=50000),
+            RankState(rank=2, num_active_requests=30, num_active_tokens=0),
+        ]
+        req = _gen_item(1, 500)
+        assignment, _ = router.route_requests(states, [req], max_num_active_requests=32)
+        assert [item.id for item in assignment[0]] == [1]
+        assert [item.id for item in assignment[1]] == []
+        assert [item.id for item in assignment[2]] == []
+
+    def test_context_only_round_falls_back_to_token_order(self):
+        """Disaggregated context-only rounds never join decode graphs, so token-first applies."""
+        dist = _mock_dist(tp_size=3)
+        router = DefaultADPRouter(dist=dist, cuda_graph_batch_sizes=[1, 2, 4, 8, 16, 24, 32])
+        states = [
+            RankState(rank=0, num_active_requests=1, num_active_tokens=32000),
+            RankState(rank=1, num_active_requests=2, num_active_tokens=2000),
+            RankState(rank=2, num_active_requests=3, num_active_tokens=3000),
+        ]
+        ctx_req = _MockRequest(
+            input_token_ids=[1] * 32000,
+            py_scheduling_params=None,
+            request_type=RequestType.REQUEST_TYPE_CONTEXT_ONLY,
+        )
+        item = RequestQueueItem(id=5, request=ctx_req)
+        assignment, _ = router.route_requests(states, [item], max_num_active_requests=32)
+        assert [it.id for it in assignment[0]] == []
+        assert [it.id for it in assignment[1]] == [5]
+        assert [it.id for it in assignment[2]] == []
+
+    def test_explicit_rank_context_only_triggers_token_order_for_remaining_requests(self):
+        """An explicit-rank context-only request still disables bucket ordering for the round."""
+        dist = _mock_dist(tp_size=3)
+        router = DefaultADPRouter(dist=dist, cuda_graph_batch_sizes=[8, 16, 24, 32])
+        states = [
+            RankState(rank=0, num_active_requests=16, num_active_tokens=1000),
+            RankState(rank=1, num_active_requests=14, num_active_tokens=50000),
+            RankState(rank=2, num_active_requests=17, num_active_tokens=100000),
+        ]
+        ctx_req = _MockRequest(
+            input_token_ids=[1] * 2000,
+            py_scheduling_params=SimpleNamespace(attention_dp_rank=1, attention_dp_relax=False),
+            request_type=RequestType.REQUEST_TYPE_CONTEXT_ONLY,
+        )
+        pinned_ctx = RequestQueueItem(id=5, request=ctx_req)
+        unpinned_gen = _gen_item(6, 2000)
+        assignment, _ = router.route_requests(
+            states, [pinned_ctx, unpinned_gen], max_num_active_requests=32
+        )
+        assert [it.id for it in assignment[0]] == [6]
+        assert [it.id for it in assignment[1]] == [5]
+        assert [it.id for it in assignment[2]] == []
+
+    def test_multi_return_child_requests_fall_back_to_token_order(self):
+        """Multi-return requests expand 1 + len(child_req_ids) rows on one rank; keep token order."""
+        dist = _mock_dist(tp_size=4)
+        router = DefaultADPRouter(dist=dist, cuda_graph_batch_sizes=[8, 16, 24, 32])
+        states = [
+            RankState(rank=0, num_active_requests=5, num_active_tokens=600),
+            RankState(rank=1, num_active_requests=8, num_active_tokens=1200),
+            RankState(rank=2, num_active_requests=9, num_active_tokens=1500),
+            RankState(rank=3, num_active_requests=9, num_active_tokens=1500),
+        ]
+
+        def _multi_return_item(req_id: int, prompt_len: int, num_children: int = 3):
+            req = _MockRequest(
+                input_token_ids=[1] * prompt_len,
+                py_scheduling_params=None,
+                request_type=RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION,
+            )
+            return RequestQueueItem(
+                id=req_id,
+                request=req,
+                child_req_ids=[req_id * 100 + i for i in range(num_children)],
+            )
+
+        reqs = [
+            _multi_return_item(1, 800),
+            _multi_return_item(2, 400),
+            _multi_return_item(3, 200),
+        ]
+        assignment, _ = router.route_requests(states, reqs, max_num_active_requests=32)
+        # Expanding each assigned item by 1 + len(child_req_ids) (= 4 rows) keeps the busiest rank
+        # at 13 rows (shared bucket 16) rather than placing all 3 parents on rank 0 (17 -> bucket 24).
+        decode_rows = [
+            states[r].num_active_requests
+            + sum(1 + len(item.child_req_ids or ()) for item in assignment[r])
+            for r in range(4)
+        ]
+        assert decode_rows == [13, 12, 9, 9]
+        assert router._graph_bucket(max(decode_rows)) == 16
+
+    def test_explicit_rank_child_request_triggers_token_order_for_remaining_requests(self):
+        """An explicit-rank multi-return request also disables bucket ordering for the round."""
+        dist = _mock_dist(tp_size=3)
+        router = DefaultADPRouter(dist=dist, cuda_graph_batch_sizes=[8, 16, 24, 32])
+        states = [
+            RankState(rank=0, num_active_requests=16, num_active_tokens=1000),
+            RankState(rank=1, num_active_requests=14, num_active_tokens=50000),
+            RankState(rank=2, num_active_requests=17, num_active_tokens=100000),
+        ]
+        pinned_req = _MockRequest(
+            input_token_ids=[1] * 2000,
+            py_scheduling_params=SimpleNamespace(attention_dp_rank=1, attention_dp_relax=False),
+            request_type=RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION,
+        )
+        pinned_multi = RequestQueueItem(id=5, request=pinned_req, child_req_ids=[501, 502])
+        unpinned_gen = _gen_item(6, 2000)
+        assignment, _ = router.route_requests(
+            states, [pinned_multi, unpinned_gen], max_num_active_requests=32
+        )
+        assert [it.id for it in assignment[0]] == [6]
+        assert [it.id for it in assignment[1]] == [5]
+        assert [it.id for it in assignment[2]] == []
+
+    @pytest.mark.parametrize(
+        ("config", "expected_sizes"),
+        [
+            (None, ()),
+            (AttentionDpConfig(), ()),
+            (AttentionDpConfig(enable_cuda_graph_bucket_routing=True), (8, 16, 32)),
+        ],
+        ids=["config_none", "default_off", "opt_in_enabled"],
+    )
+    def test_factory_gates_cuda_graph_batch_sizes_on_opt_in_flag(self, config, expected_sizes):
+        router = ADPRouter.create(
+            dist=_mock_dist(tp_size=2),
+            has_seq_slot_headroom=False,
+            attention_dp_config=config,
+            cuda_graph_batch_sizes=[32, 8, 16, 8],
+        )
+        assert isinstance(router, DefaultADPRouter)
+        assert router._cuda_graph_batch_sizes == expected_sizes
+
+    @pytest.mark.parametrize("enabled", [False, True], ids=["default_off", "opt_in_enabled"])
+    def test_factory_helix_fallback_respects_cuda_graph_bucket_routing_flag(self, enabled):
+        dist = _mock_dist(tp_size=2)
+        dist.has_cp_helix = True
+        kv_mgr = SimpleNamespace(enable_block_reuse=True)
+        config = AttentionDpConfig(
+            enable_kv_cache_aware_routing=True,
+            enable_cuda_graph_bucket_routing=enabled,
+        )
+        router = ADPRouter.create(
+            dist=dist,
+            has_seq_slot_headroom=False,
+            kv_cache_manager=kv_mgr,
+            attention_dp_config=config,
+            cuda_graph_batch_sizes=[32, 8, 16],
+        )
+        assert isinstance(router, DefaultADPRouter)
+        assert router._cuda_graph_batch_sizes == ((8, 16, 32) if enabled else ())
+
+    def test_default_factory_preserves_token_first_on_two_rank_gen_round(self):
+        """With default AttentionDpConfig, padded GEN routing keeps token-first ownership."""
+        dist = _mock_dist(tp_size=2)
+        router = ADPRouter.create(
+            dist=dist,
+            has_seq_slot_headroom=False,
+            attention_dp_config=AttentionDpConfig(),
+            cuda_graph_batch_sizes=[8, 16, 24, 32],
+        )
+        states = [
+            RankState(rank=0, num_active_requests=16, num_active_tokens=1000),
+            RankState(rank=1, num_active_requests=15, num_active_tokens=50000),
+        ]
+        reqs = [_gen_item(10, 32000), _gen_item(11, 1000)]
+        assignment, _ = router.route_requests(states, reqs, max_num_active_requests=32)
+        assert [item.id for item in assignment[0]] == [10]
+        assert [item.id for item in assignment[1]] == [11]
+        token_loads = [
+            states[r].num_active_tokens + sum(it.request.num_input_tokens for it in assignment[r])
+            for r in range(2)
+        ]
+        assert max(token_loads) == 51000
+        per_rank_counts = [states[r].num_active_requests + len(assignment[r]) for r in range(2)]
+        assert per_rank_counts == [17, 16]
+        assert (
+            DefaultADPRouter(dist=dist, cuda_graph_batch_sizes=[8, 16, 24, 32])._graph_bucket(
+                max(per_rank_counts)
+            )
+            == 24
+        )
+
+    def test_resolve_adp_cuda_graph_batch_sizes_gates_on_config_and_padding(self):
+        from tensorrt_llm._torch.pyexecutor.py_executor import _resolve_adp_cuda_graph_batch_sizes
+
+        active_cfg = object()
+        assert _resolve_adp_cuda_graph_batch_sizes(
+            SimpleNamespace(
+                cuda_graph_config=active_cfg,
+                cuda_graph_padding_enabled=True,
+                cuda_graph_batch_sizes=[4, 8, 16],
+            )
+        ) == (4, 8, 16)
+        assert (
+            _resolve_adp_cuda_graph_batch_sizes(
+                SimpleNamespace(
+                    cuda_graph_config=active_cfg,
+                    cuda_graph_padding_enabled=False,
+                    cuda_graph_batch_sizes=[1, 2, 4, 8],
+                )
+            )
+            is None
+        )
+        assert (
+            _resolve_adp_cuda_graph_batch_sizes(
+                SimpleNamespace(
+                    cuda_graph_config=None,
+                    cuda_graph_padding_enabled=True,
+                    cuda_graph_batch_sizes=[1, 2, 4],
+                )
+            )
+            is None
+        )
+        assert (
+            _resolve_adp_cuda_graph_batch_sizes(
+                SimpleNamespace(
+                    cuda_graph_config=active_cfg,
+                    cuda_graph_padding_enabled=True,
+                    cuda_graph_batch_sizes=[],
+                )
+            )
+            is None
+        )
+
+    @pytest.mark.parametrize(
+        ("has_config", "padding_enabled", "expected_sizes"),
+        [
+            (True, True, (4, 8, 16)),
+            (True, False, None),
+            (False, True, None),
+        ],
+        ids=["enabled_padded", "padding_off", "config_none"],
+    )
+    def test_py_executor_forwards_cuda_graph_batch_sizes_to_adp_router(
+        self, monkeypatch, has_config, padding_enabled, expected_sizes
+    ):
+        from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_mod
+
+        captured: list[object] = []
+
+        def fake_create(**kwargs):
+            captured.append(kwargs.get("cuda_graph_batch_sizes"))
+            return SimpleNamespace()
+
+        monkeypatch.setattr(py_executor_mod.ADPRouter, "create", staticmethod(fake_create))
+
+        executor_stub = SimpleNamespace(
+            dist=_mock_dist(tp_size=2),
+            kv_cache_manager=None,
+            llm_args=SimpleNamespace(attention_dp_config=None),
+            async_transfer_manager=None,
+        )
+        engine = SimpleNamespace(
+            enable_overlap_headroom=False,
+            cuda_graph_config=object() if has_config else None,
+            cuda_graph_padding_enabled=padding_enabled,
+            cuda_graph_batch_sizes=[4, 8, 16],
+            model=SimpleNamespace(),
+        )
+
+        py_executor_mod.PyExecutor._create_adp_router(executor_stub, engine)
+        assert captured == [expected_sizes]
+
+    @pytest.mark.parametrize(
+        ("config", "kv_reuse", "has_cp_helix", "batch_sizes", "expected_key"),
+        [
+            (
+                AttentionDpConfig(enable_cuda_graph_bucket_routing=True),
+                False,
+                False,
+                None,
+                "adp_router.bucket_routing.no_padded_graphs",
+            ),
+            (
+                AttentionDpConfig(enable_cuda_graph_bucket_routing=True),
+                False,
+                False,
+                [],
+                "adp_router.bucket_routing.no_padded_graphs",
+            ),
+            (
+                AttentionDpConfig(
+                    enable_cuda_graph_bucket_routing=True,
+                    kv_cache_routing_conversation_affinity=True,
+                ),
+                False,
+                False,
+                [8, 16],
+                "adp_router.bucket_routing.conversation_affinity",
+            ),
+            (
+                AttentionDpConfig(
+                    enable_cuda_graph_bucket_routing=True,
+                    enable_kv_cache_aware_routing=True,
+                ),
+                True,
+                False,
+                [8, 16],
+                "adp_router.bucket_routing.kv_cache_aware",
+            ),
+            (
+                AttentionDpConfig(
+                    enable_cuda_graph_bucket_routing=True,
+                    enable_kv_cache_aware_routing=True,
+                ),
+                True,
+                True,
+                None,
+                "adp_router.bucket_routing.no_padded_graphs",
+            ),
+            (
+                AttentionDpConfig(enable_cuda_graph_bucket_routing=True),
+                False,
+                False,
+                [8, 16],
+                None,
+            ),
+            (
+                AttentionDpConfig(enable_cuda_graph_bucket_routing=False),
+                False,
+                False,
+                None,
+                None,
+            ),
+        ],
+        ids=[
+            "no_padded_graphs_none",
+            "no_padded_graphs_empty",
+            "overridden_by_conversation_affinity",
+            "overridden_by_kv_cache_aware",
+            "helix_fallback_no_padded_graphs",
+            "active_no_warning",
+            "disabled_no_warning",
+        ],
+    )
+    def test_factory_warns_when_bucket_routing_requested_but_inactive(
+        self, monkeypatch, config, kv_reuse, has_cp_helix, batch_sizes, expected_key
+    ):
+        from tensorrt_llm._torch.pyexecutor.scheduler import adp_router as adp_router_mod
+
+        warnings: list[tuple[str, str]] = []
+
+        def fake_warning_once(msg, *, key):
+            warnings.append((msg, key))
+
+        monkeypatch.setattr(adp_router_mod.logger, "warning_once", fake_warning_once)
+
+        dist = _mock_dist(tp_size=2, has_cp_helix=has_cp_helix)
+        kv_mgr = SimpleNamespace(enable_block_reuse=True) if kv_reuse else None
+        ADPRouter.create(
+            dist=dist,
+            has_seq_slot_headroom=False,
+            kv_cache_manager=kv_mgr,
+            attention_dp_config=config,
+            cuda_graph_batch_sizes=batch_sizes,
+        )
+        if expected_key is None:
+            assert warnings == []
+        else:
+            assert len(warnings) == 1
+            assert warnings[0][1] == expected_key
+            assert "enable_cuda_graph_bucket_routing" in warnings[0][0]
+
+    def test_factory_warns_when_work_aware_routing_overrides_bucket_routing(self, monkeypatch):
+        """Work-aware routing takes precedence over bucket routing, and says so once."""
+        from tensorrt_llm._torch.pyexecutor.scheduler import adp_router as adp_router_mod
+
+        warnings: list[tuple[str, str]] = []
+
+        def fake_warning_once(msg, *, key):
+            warnings.append((msg, key))
+
+        monkeypatch.setattr(adp_router_mod.logger, "warning_once", fake_warning_once)
+
+        router = ADPRouter.create(
+            dist=_mock_dist(tp_size=2),
+            has_seq_slot_headroom=False,
+            kv_cache_manager=None,
+            attention_dp_config=AttentionDpConfig(
+                enable_cuda_graph_bucket_routing=True, enable_work_aware_routing=True
+            ),
+            cuda_graph_batch_sizes=[8, 16],
+            kv_connector_manager=SimpleNamespace(shares_prefixes_across_ranks=True),
+        )
+
+        assert isinstance(router, WorkAwareADPRouter)
+        assert [key for _, key in warnings] == ["adp_router.bucket_routing.work_aware"]
+        assert "enable_work_aware_routing" in warnings[0][0]
+
+    def test_bucket_first_returns_to_smaller_shared_bucket_after_busiest_rank_completes(self):
+        """Keeping a second rank below the boundary lets the group drop from bucket 24 to 16."""
+        buckets = [8, 16, 24, 32]
+        dist = _mock_dist(tp_size=3)
+        states = [
+            RankState(rank=0, num_active_requests=16, num_active_tokens=1000),
+            RankState(rank=1, num_active_requests=15, num_active_tokens=50000),
+            RankState(rank=2, num_active_requests=17, num_active_tokens=100000),
+        ]
+        req = _gen_item(1, 2000)
+
+        bucket_router = DefaultADPRouter(dist=dist, cuda_graph_batch_sizes=buckets)
+        token_router = DefaultADPRouter(dist=dist, cuda_graph_batch_sizes=None)
+
+        bucket_assign, _ = bucket_router.route_requests(states, [req], max_num_active_requests=32)
+        token_assign, _ = token_router.route_requests(states, [req], max_num_active_requests=32)
+
+        bucket_counts = [states[r].num_active_requests + len(bucket_assign[r]) for r in range(3)]
+        token_counts = [states[r].num_active_requests + len(token_assign[r]) for r in range(3)]
+        assert bucket_counts == [16, 16, 17]
+        assert token_counts == [17, 15, 17]
+
+        # After rank 2 finishes one request, bucket-first drops to shared bucket 16 while
+        # token-first remains pinned at bucket 24 by rank 0.
+        bucket_counts[2] -= 1
+        token_counts[2] -= 1
+        assert bucket_router._graph_bucket(max(bucket_counts)) == 16
+        assert bucket_router._graph_bucket(max(token_counts)) == 24
+
+
+def test_moe_snapshot_rank_state_roundtrip_and_legacy_frame():
+    """Transport each rank's counters, all of ``AdaptiveRuntime.counters`` (the last decision's keys
+    with a fractional gain, and their -1 sentinels before a decision), without changing messages
+    that lack MoE stats."""
+    for rank in range(4):
+        payload = RankIterStatsPayload(has_iter_stats=1, iter_stats_iter=11)
+        legacy = payload.serialize()
+        assert legacy == [1, 11, 0, 0, 0, 0, 0, 0, 0]
+        decided = rank % 2 == 1
+        counters = dict(
+            windows=rank + 1,
+            installs=rank * 2,
+            installedLayers=rank * 3,
+            copiedBytes=rank * 4096,
+            imbalance=1.25 + rank,
+            enabled=1,
+            decisions=rank + 3 if decided else 0,
+            decisionWindow=rank + 5 if decided else -1,
+            decisionReason=rank if decided else -1,
+            predictedGainMs=0.375 + rank if decided else 0.0,
+            movedLayers=rank + 2 if decided else 0,
+            replicas=rank + 7 if decided else 0,
+        )
+        payload.moe_load_balancer_stats = RankMoeLoadBalancerStats.of(counters)
+        state = RankState(
+            rank=rank, iter_stats=payload, num_context_requests=7, num_generation_requests=5
+        )
+        for include_load in (False, True):
+            encoded = state.serialize(include_load)
+            restored = RankState.deserialize(encoded)
+            assert restored == state
+            moe = restored.iter_stats.moe_load_balancer_stats
+            assert moe.as_dict() == counters
+            assert type(moe.predicted_gain_ms) is float and type(moe.decision_window) is int
+            with pytest.raises(ValueError):
+                RankState.deserialize(encoded[:-1])
+        payload.moe_load_balancer_stats = None
+        assert payload.serialize() == legacy
+
+
+def test_moe_snapshot_coexists_with_old_snapshots():
+    """The MoE counters have a wire version of their own, which extends the observations layout by
+    one flag: the earlier frames stay intact, and one frame carries the observations and the MoE
+    counters."""
+    kv = RankKvCacheStats(100, 80, 20, 16, 40, 30, 7, 5, 0.375)
+    payload = RankIterStatsPayload(
+        has_iter_stats=1, kv_cache_stats=kv, specdec_stats=RankSpecDecodingStats(3, 2, 1)
+    )
+    old = payload.serialize()
+    assert old[0] == -3
+    assert RankIterStatsPayload.deserialize(old) == payload
+    payload.moe_load_balancer_stats = RankMoeLoadBalancerStats(0, 0, 0)
+    new = payload.serialize()
+    assert new[0] == -6
+    assert RankIterStatsPayload.deserialize(new) == payload
+    bad = new.copy()
+    bad[8] = 2
+    with pytest.raises(ValueError):
+        RankIterStatsPayload.deserialize(bad)
+    # The queued counters, the pending-work flag and the observations travel with the MoE counters.
+    payload.num_queued_gen_requests = 4
+    payload.has_pending_work = True
+    payload.kv_transfer_outcomes = (5, 1, 0)
+    assert RankIterStatsPayload.deserialize(payload.serialize()) == payload
+    payload.moe_load_balancer_stats = None
+    assert payload.serialize()[0] == -5
+    assert RankIterStatsPayload.deserialize(payload.serialize()) == payload
+    payload.kv_transfer_outcomes = None
+    assert payload.serialize()[0] == -4
+    payload.num_queued_gen_requests = 0
+    payload.has_pending_work = False
+    assert payload.serialize() == old
+
+
+def test_adp_moe_rows_use_owner_snapshot_and_preserve_missing():
+    """Each ADP row carries the MoE stats of the rank that owns it, every counter of the runtime
+    through the rank-state gather (the decision keys and a fractional gain too): rank zero's counts
+    are not copied to other owners or to idle ranks."""
+    buffer = ADPIterStatsBuffer()
+    stats = SimpleNamespace(
+        to_json_str=lambda: json.dumps(
+            dict(inflightBatchingStats={}, kvCacheStats=None, specDecodingStats=None)
+        )
+    )
+    buffer._make_rank_iter_stats = lambda original, state: stats
+    counters = [  # AdaptiveRuntime.counters of ranks 0-2; rank 1 has made no decision yet
+        dict(
+            windows=rank + 1,
+            installs=rank * 2,
+            installedLayers=rank * 3,
+            copiedBytes=rank * 4096,
+            imbalance=1.5 + rank,
+            enabled=1,
+            decisions=0 if rank == 1 else rank + 3,
+            decisionWindow=-1 if rank == 1 else rank + 5,
+            decisionReason=-1 if rank == 1 else rank,
+            predictedGainMs=0.0 if rank == 1 else 0.125 + rank,
+            movedLayers=0 if rank == 1 else rank + 2,
+            replicas=0 if rank == 1 else rank + 7,
+        )
+        for rank in range(3)
+    ]
+    states = [RankState(rank=rank) for rank in range(4)]
+    for state in states[:3]:
+        snapshot = RankMoeLoadBalancerStats.of(counters[state.rank])
+        state.iter_stats.moe_load_balancer_stats = snapshot
+    states = [RankState.deserialize(state.serialize()) for state in states]
+    rows = [
+        json.loads(row)
+        for row in buffer._rank_rows(
+            SimpleNamespace(specdec_stats=None), states, None, None, {}, is_queue_snapshot=False
+        )
+    ]
+    for rank in range(3):
+        assert rows[rank]["moeLoadBalancerStats"] == counters[rank]
+    assert "moeLoadBalancerStats" not in rows[3]

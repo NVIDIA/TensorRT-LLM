@@ -74,6 +74,8 @@ requires_pending_ssm_pages = pytest.mark.skipif(
 
 def _manager_stub(local_num_mamba_layers=1, alignment=64, cls=KimiK3Sm107MidchunkCacheManager):
     mgr = object.__new__(cls)
+    mgr.tokens_per_block = 128
+    mgr._ledger_tokens_per_block = mgr.tokens_per_block
     mgr.enable_block_reuse = True
     mgr.is_draft = False
     mgr.local_num_mamba_layers = local_num_mamba_layers
@@ -317,7 +319,6 @@ def test_shutdown_drops_the_planned_snapshots_before_the_pools(monkeypatch):
 def test_waiter_point_after_scheduling_marks_the_pass_point():
     """A point requested by a waiting request is passed inside a step like a branch point."""
     mgr = _manager_stub()
-    mgr.tokens_per_block = 128
     request, _ = _context_request(7, 0, 0, 1000, [1000])
     mgr._waiter_snapshot_points = {7: {512}}
     mgr._merge_waiter_snapshot_points(request)
@@ -402,7 +403,6 @@ def test_branch_point_snapshot_is_counted():
 )
 def test_apply_branch_snapshot_point_marks_midchunk_pass_point(cur, alignment, dummy, expected):
     mgr = _manager_stub(alignment=alignment)
-    mgr.tokens_per_block = 128
     mgr._branch_snapshot_points[7] = 256
     request, _ = _context_request(7, cur, 700 - cur, 700, [640])
     request.is_dummy_request = dummy
@@ -469,7 +469,6 @@ def test_branch_point_snapshot_inside_step_then_boundary_commit():
 @pytest.mark.cpu_only
 def test_record_branch_snapshot_point_marks_the_pass_point():
     mgr = _manager_stub()
-    mgr.tokens_per_block = 128
     mgr.kv_cache_config = KvCacheConfig(
         enable_block_reuse=True,
         block_reuse_config=BlockReuseConfig(enable_branch_snapshot=True),
@@ -495,7 +494,6 @@ def test_record_branch_snapshot_point_marks_the_pass_point():
 
 def _counters_stub():
     mgr = _manager_stub()
-    mgr.tokens_per_block = 128
     mgr.kv_cache_config = KvCacheConfig(
         enable_block_reuse=True,
         block_reuse_config=BlockReuseConfig(enable_branch_snapshot=True),

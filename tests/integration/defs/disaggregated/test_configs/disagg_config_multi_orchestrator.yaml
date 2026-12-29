@@ -3,6 +3,9 @@ model: Qwen3/Qwen3-0.6B
 num_workers: 4
 free_gpu_memory_fraction: 0.25
 backend: pytorch
+# The client sends 5 concurrent requests, so larger CUDA graph batches never replay.
+cuda_graph_config:
+  max_batch_size: 8
 disable_overlap_scheduler: true
 context_servers:
   num_instances: 1

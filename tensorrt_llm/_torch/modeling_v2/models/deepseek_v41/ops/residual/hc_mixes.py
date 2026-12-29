@@ -32,7 +32,7 @@ class HcMixes(OpWrapper):
     column / row normalizations (a doubly stochastic mix).
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_120})
     CELLS = (
         Cell(
             why="decode: one token at the model's width (hc 4, d 5120)",

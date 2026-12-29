@@ -176,7 +176,7 @@ def _inputs():
 
 
 def _reference(layer, x, ck, with_shared):
-    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep.ops.moe import (
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe import (
         cute_dsl_megamoe_nvfp4 as op_mod,
     )
 
@@ -302,6 +302,7 @@ def _spawn_ranks() -> None:
     command = [
         "mpirun",
         "--oversubscribe",
+        "--allow-run-as-root",
         "-n",
         str(world_size),
         sys.executable,

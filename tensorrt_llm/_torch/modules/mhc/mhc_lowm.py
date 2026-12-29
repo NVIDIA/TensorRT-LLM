@@ -21,7 +21,7 @@ import functools
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 import torch
 
@@ -31,7 +31,64 @@ from tensorrt_llm.math_utils import pad_up
 from ...cute_dsl_utils import graph_safe_from_dlpack
 from ...flashinfer_utils import get_env_enable_pdl
 
+if TYPE_CHECKING:
+    from ...kernels.blackwell.mxfp8_streamk_gemm import StreamKLayout
+
 FoldMode = Literal["shared_add", "bf16", "bf16_two"]
+
+
+class _UnwarmedStreamKBoundary(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class Csa2ObPartials:
+    """FP32 O-B fragments [planes, rows, hidden], valid where the layout marks them."""
+
+    values: torch.Tensor
+    layout: StreamKLayout
+
+
+@dataclass(frozen=True)
+class Csa2ObMhc:
+    """The split FFN boundary that will consume this attention's O-B output."""
+
+    norm_eps: float
+    residual_after_wait: bool
+    nvfp4: bool
+
+    def project(self, inputs: list[torch.Tensor]) -> Csa2ObPartials | None:
+        from ..mxfp8_swapab import (
+            _CSA2_STREAMK_CONFIG,
+            CSA2_STREAMK_CLUSTERS,
+            _run_cutedsl_mxfp8_gemm,
+            csa2_streamk_ready,
+        )
+
+        if not get_env_enable_pdl() or not csa2_streamk_ready(inputs, defer=True):
+            return None
+        from ...kernels.blackwell.mxfp8_streamk_gemm import StreamKLayout
+
+        cfg = _CSA2_STREAMK_CONFIG
+        layout = StreamKLayout(
+            64, cfg.tile[0], cfg.tile[1], CSA2_STREAMK_CLUSTERS, cfg.stream_k_planes
+        )
+        try:
+            _compiled_streamk_boundary(
+                layout, self.norm_eps, self.residual_after_wait, "nvfp4" if self.nvfp4 else None
+            )
+        except _UnwarmedStreamKBoundary:
+            return None
+        act, act_scale, weight, weight_scale = inputs
+        values = _run_cutedsl_mxfp8_gemm(
+            act,
+            act_scale.view(torch.uint8),
+            weight,
+            weight_scale.view(torch.uint8),
+            cfg,
+            defer_streamk=True,
+        )
+        return Csa2ObPartials(values, layout)
 
 
 @functools.lru_cache(maxsize=None)
@@ -77,6 +134,14 @@ def split_max_tokens(mega_mhc: bool = True) -> int:
     return MMA_SYNC_MAX_TOKENS if mega_mhc else _SPLIT_MAX_TOKENS
 
 
+def force_mhc_deterministic() -> bool:
+    """Return True when deterministic single-tactic mHC dispatch is enabled."""
+    return (
+        os.getenv("FORCE_DETERMINISTIC", "0") == "1"
+        or os.getenv("FORCE_MHC_KERNEL_DETERMINISTIC", "0") == "1"
+    )
+
+
 def mhc_split_enabled(num_tokens: int, hidden_size: int, mult: int, mega_mhc: bool = True) -> bool:
     """Whether a boundary of ``num_tokens`` rows can take the split (critical + coefficient) path
     (``mega_mhc``: see :func:`split_max_tokens`); above ``LOWM_MAX_TOKENS`` rows its coefficients
@@ -85,11 +150,8 @@ def mhc_split_enabled(num_tokens: int, hidden_size: int, mult: int, mega_mhc: bo
         return False
     if mult != 4 or hidden_size % 256 or hidden_size // 8 > 1024:
         return False
-    # FORCE_DETERMINISTIC keeps every boundary size on mhc_fused_hc's pinned tactic.
-    return (
-        0 < num_tokens <= split_max_tokens(mega_mhc)
-        and os.getenv("FORCE_DETERMINISTIC", "0") != "1"
-    )
+    # Deterministic mHC keeps every boundary size on mhc_fused_hc's pinned tactic.
+    return 0 < num_tokens <= split_max_tokens(mega_mhc) and not force_mhc_deterministic()
 
 
 @functools.lru_cache(maxsize=None)
@@ -97,12 +159,25 @@ def _sm_count() -> int:
     return torch.cuda.get_device_properties().multi_processor_count
 
 
-def _vectors(m: int, hidden: int) -> int:
+def _vectors(m: int, hidden: int, *, allow_rms_reorder: bool = False) -> int:
     """8-wide vectors per thread of the critical half: one token per CTA fills an SM's registers,
     so batches above one wave of SMs give each thread several vectors and fit more tokens per SM."""
-    if m <= _sm_count() or hidden % (32 * 8 * 4):
+    sms = _sm_count()
+    if m <= sms or hidden % (32 * 8 * 4):
         return 1
-    return 2 if m <= 2 * _sm_count() else 4
+    # On 152-SM GB300 the plain MXFP8 kernel fits three 320-thread CTAs per SM.
+    # Past four rows per SM both widths need two waves, until v2 needs a third.
+    # Limit the change in reduction order to the measured row counts (multiples of 16).
+    if (
+        allow_rms_reorder
+        and hidden == 5120
+        and sms == 152
+        and 4 * sms < m <= 6 * sms
+        and m % 16 == 0
+        and _sm103_mhc_supported()
+    ):
+        return 2
+    return 2 if m <= 2 * sms else 4
 
 
 @functools.lru_cache(maxsize=None)
@@ -123,7 +198,10 @@ def _compiled_post_collapse_norm(
     fold_idx_i32: bool = False,
     fold_shared_live_rows: bool = False,
     l2_residual: bool = True,
+    streamk_layout: StreamKLayout | None = None,
 ):
+    if streamk_layout is not None and torch.cuda.is_current_stream_capturing():
+        raise _UnwarmedStreamKBoundary("Warm up the Stream-K mHC boundary before capture")
     import cutlass
     import cutlass.cute as cute
 
@@ -147,12 +225,15 @@ def _compiled_post_collapse_norm(
         fold_num_experts=fold_num_experts,
         fold_idx_i32=fold_idx_i32,
         fold_shared_live_rows=fold_shared_live_rows,
+        streamk_layout=streamk_layout,
     )
-    m = cute.sym_int()
+    m = streamk_layout.rows if streamk_layout else cute.sym_int()
     bf16, f32 = cutlass.BFloat16, cutlass.Float32
     return cute.compile(
         kernel,
-        _mat(bf16, m, hidden),
+        _mat(f32, streamk_layout.rows * streamk_layout.max_planes, hidden)
+        if streamk_layout
+        else _mat(bf16, m, hidden),
         _mat(bf16, m, 4 * hidden),
         _mat(f32, m, 4),
         _mat(f32, m, 16),
@@ -176,6 +257,29 @@ def _compiled_post_collapse_norm(
     )
 
 
+def _compiled_streamk_boundary(
+    layout: StreamKLayout, norm_eps: float, residual_after_wait: bool, quant: str | None
+) -> Callable:
+    return _compiled_post_collapse_norm(
+        5120,
+        float(norm_eps),
+        True,
+        get_env_enable_pdl(),
+        quant,
+        vectors=_vectors(layout.rows, 5120),
+        residual_after_wait=residual_after_wait,
+        moe_rows=0,
+        fold_mode=None,
+        fold_topk=0,
+        fold_scores=False,
+        fold_num_experts=0,
+        fold_idx_i32=False,
+        fold_shared_live_rows=False,
+        l2_residual=True,
+        streamk_layout=layout,
+    )
+
+
 def _quantized_outputs(
     m: int, hidden: int, device: torch.device, mxfp8: bool, nvfp4_scale: torch.Tensor | None
 ) -> tuple[str | None, tuple[torch.Tensor, torch.Tensor] | None, int]:
@@ -183,14 +287,12 @@ def _quantized_outputs(
     (``torch.ops.trtllm.mxfp8_quantize(x, True)`` / ``fp4_quantize(x, scale, 16, False, False)``),
     and the global-scale address."""
     if mxfp8:
-        return (
-            "mxfp8",
-            (
-                torch.empty((m, hidden), dtype=torch.float8_e4m3fn, device=device),
-                torch.empty((pad_up(m, 128) * hidden // 32,), dtype=torch.uint8, device=device),
-            ),
-            0,
-        )
+        from ..mxfp8_swapab import alloc_tma_padded
+
+        q, _ = alloc_tma_padded(m, hidden, dtype=torch.float8_e4m3fn, device=device)
+        # The kernel zeroes padding scale rows [m, pad_up(m, 128)).
+        sf = torch.empty((pad_up(m, 128) * hidden // 32,), dtype=torch.uint8, device=device)
+        return ("mxfp8", (q, sf), 0)
     if nvfp4_scale is not None:
         assert nvfp4_scale.dtype == torch.float32 and nvfp4_scale.numel() == 1
         return (
@@ -330,11 +432,12 @@ class MoeSharedAdd:
 
 @dataclass
 class MoeCombinePlane:
-    """Unreduced BF16 MoE combine plane folded into :func:`mhc_post_collapse_norm`.
+    """Borrowed expert rows for the next mHC or Engram boundary.
 
     Attributes:
         shared: ``[M, H]`` bf16 shared-expert output tensor added to the combined routed output.
-        combine_plane: ``[M, topk, H]`` bf16 unreduced per-slot expert combine plane.
+        combine_plane: BF16 rows [M, topk, H] or packed E2M1 bytes [M, topk, H/2].
+        fp4_scales: BF16 maxima [M, topk, H/16] for packed Engram inputs only.
         topk_idx: ``[M, topk]`` int32 or int64 expert indices; slots outside ``[0, num_experts)``
             are skipped when ``num_experts > 0``.
         num_experts: Total number of experts for validity masking; ``<= 0`` disables masking.
@@ -358,6 +461,7 @@ class MoeCombinePlane:
     is_live: Callable[[], bool] | None = None
     shared_live_row_word: torch.Tensor | None = None
     shared_live_rows: int | None = None
+    fp4_scales: torch.Tensor | None = None
 
     @property
     def shape(self) -> torch.Size:
@@ -369,6 +473,34 @@ class MoeCombinePlane:
                 "MoeCombinePlane workspace was overwritten by a subsequent MoE launch "
                 "before this combine plane was consumed."
             )
+
+    def engram_fp4_inputs(
+        self, rows: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int] | None:
+        """Return eligible packed inputs or None for caller fallback. Stale views raise."""
+        if (
+            self.fp4_scales is None
+            or self.topk_idx is None
+            or self.num_experts <= 0
+            or self.single_round
+            or self.topk_score is not None
+            or self.shared_live_row_word is not None
+            or self.shared.shape != (rows, 5120)
+        ):
+            return None
+        self._check_live()
+        packed = self.combine_plane[:rows]
+        scales = self.fp4_scales[:rows]
+        indices = self.topk_idx[:rows]
+        if (
+            packed.shape != (rows, 6, 2560)
+            or scales.shape != (rows, 6, 320)
+            or indices.shape != (rows, 6)
+            or indices.dtype != torch.int64
+            or any(not t.is_contiguous() or t.data_ptr() % 16 for t in (packed, scales, indices))
+        ):
+            return None
+        return packed, scales, indices, self.num_experts
 
     def fold_spec(
         self, m: int, hidden: int, device: torch.device | None = None
@@ -464,7 +596,19 @@ class MoeCombinePlane:
         else:
             valid = None
         for k in range(topk):
-            term = plane[:, k, :].float()
+            if self.fp4_scales is None:
+                term = plane[:, k, :].float()
+            else:
+                # Decode E2M1 with device operations if the next layer materializes the state.
+                raw = plane[:, k, :]
+                codes = torch.stack((raw & 15, raw >> 4), dim=-1).reshape(m, hidden)
+                mag = codes & 7
+                values = torch.where(
+                    mag < 4, mag.float() * 0.5, (2 + (mag & 1)) << (mag >= 6).byte()
+                )
+                signed = torch.where(codes < 8, values, -values)
+                scale = self.fp4_scales[:m, k].float() * (1.0 / 6.0)
+                term = (signed.view(m, -1, 16) * scale.unsqueeze(-1)).view(m, hidden)
             if valid is not None:
                 term = torch.where(valid[:, k : k + 1], term, torch.zeros_like(term))
             if self.topk_score is not None:
@@ -593,6 +737,7 @@ def _compiled_allreduce_boundary(
     own_slot: bool = False,
     handover_warp: bool = False,
     l2_prefetch: bool = False,
+    store_residual: bool = True,
 ):
     """``moe`` = (fc2 rows, top_k, scale dtype) for the MoE-finalize input, None otherwise."""
     import cuda.bindings.driver as cuda
@@ -616,6 +761,7 @@ def _compiled_allreduce_boundary(
         own_slot=own_slot,
         handover_warp=handover_warp,
         l2_prefetch=l2_prefetch,
+        store_residual=store_residual,
     )
     dev = torch.device("cuda")
     x = torch.empty((m, hidden), dtype=torch.bfloat16, device=dev)
@@ -673,6 +819,8 @@ def mhc_allreduce_post_collapse_norm(
     mxfp8: bool = False,
     nvfp4_scale: torch.Tensor | None = None,
     l2_prefetch: tuple[torch.Tensor, ...] = (),
+    *,
+    store_residual: bool = True,
 ) -> tuple[torch.Tensor, ...]:
     """:func:`mhc_post_collapse_norm` of the TP sum of ``x_partial`` (one-shot all-reduce in-kernel).
 
@@ -683,6 +831,8 @@ def mhc_allreduce_post_collapse_norm(
     normalized output as :func:`mhc_post_collapse_norm` does. Up to two contiguous
     ``l2_prefetch`` tensors (sizes multiples of 16 bytes) are read into L2 by the launch, for a
     later kernel.
+    With ``store_residual=False``, the first output has zero rows. The collapse
+    still rounds each updated residual stream to BF16 before accumulating.
     """
     import cuda.bindings.driver as cuda
     import cutlass
@@ -710,7 +860,7 @@ def mhc_allreduce_post_collapse_norm(
     comb = comb_mix_prev.reshape(m, mult * mult).to(torch.float32).contiguous()
     weight = norm_weight.to(torch.bfloat16).contiguous().view(1, hidden)
     out = torch.empty((m, hidden), dtype=torch.bfloat16, device=residual_prev.device)
-    res_out = torch.empty_like(res_flat)
+    res_out = torch.empty_like(res_flat) if store_residual else res_flat
     quant, quantized, scale_addr = _quantized_outputs(m, hidden, out.device, mxfp8, nvfp4_scale)
     table = allreduce.prepare(allreduce.nranks * m * hidden * res_flat.element_size())
     # A contiguous offset view can still violate the compiled kernel's 16-byte alignment.
@@ -739,6 +889,7 @@ def mhc_allreduce_post_collapse_norm(
         own_slot=is_blackwell_datacenter(),
         handover_warp=is_blackwell_datacenter(),
         l2_prefetch=bool(l2_prefetch),
+        store_residual=store_residual,
     )
     regions = [(t.data_ptr(), t.numel() * t.element_size()) for t in l2_prefetch] + [(0, 0)] * 2
     assert len(l2_prefetch) <= 2 and all(
@@ -769,9 +920,12 @@ def mhc_allreduce_post_collapse_norm(
         cutlass.Int64(regions[1][1]),
         stream,
     )
+    residual = res_out.view(m, mult, hidden)
+    if not store_residual:
+        residual = residual[:0]
     if quant:
-        return res_out.view(m, mult, hidden), out, quantized
-    return res_out.view(m, mult, hidden), out
+        return residual, out, quantized
+    return residual, out
 
 
 def mhc_post_update(
@@ -817,6 +971,8 @@ def mhc_post_collapse_norm(
     l2_prefetch: tuple[torch.Tensor, ...] = (),
     skip_bf16: bool = False,
     out_sq_buf: torch.Tensor | None = None,
+    streamk_layout: StreamKLayout | None = None,
+    allow_rms_reorder: bool = False,
 ) -> tuple[torch.Tensor, ...]:
     """Critical half of a lagged mHC boundary.
 
@@ -830,7 +986,8 @@ def mhc_post_collapse_norm(
     (when ``skip_bf16=True`` with ``mxfp8=True`` on the SM103 Cluster path, BF16 ``layer_input``
     is intentionally left unwritten and only the quantized MXFP8 output is valid).
     With ``mxfp8`` a third element holds ``torch.ops.trtllm.mxfp8_quantize(layer_input, True)``
-    (the scales of the swizzled layout's padding rows, which no product reads, are left unwritten);
+    (padding rows' scales in the 128x4 swizzled layout are zeroed in-kernel on the CuTe DSL path
+    and left unwritten on the SM103 C++ Cluster path);
     with an FP32 ``nvfp4_scale [1]`` it holds ``fp4_quantize(layer_input, nvfp4_scale, 16, False,
     False)``. With a post update the kernel reads ``residual_prev`` before its
     programmatic-dependency wait unless ``residual_after_wait`` (see ``mHC.split_hc_lagged``).
@@ -841,6 +998,9 @@ def mhc_post_collapse_norm(
     is supplied, the per-token sum of squares of the updated residual stream is written into
     ``out_sq_buf[:M]`` on both paths; strided ``out_sq_buf`` views route through the CuTe DSL
     fallback so stride semantics stay exact.
+
+    By default, a materialized input uses the same RMS reduction order as its folded form.
+    A plain MXFP8 boundary can set ``allow_rms_reorder`` to use a different FP32 reduction tree.
     """
     m, mult, hidden = residual_prev.shape
     assert mult == 4 and residual_prev.dtype == torch.bfloat16
@@ -947,7 +1107,12 @@ def mhc_post_collapse_norm(
     if post_update:
         assert isinstance(x_src, torch.Tensor)
         assert post_mix_prev is not None and comb_mix_prev is not None
-        x = x_src.reshape(m, hidden).contiguous()
+        if streamk_layout:
+            assert streamk_layout.rows == m and x_src.dtype == torch.float32
+            assert x_src.shape == (streamk_layout.max_planes, m, hidden)
+            x = x_src.reshape(streamk_layout.max_planes * m, hidden).contiguous()
+        else:
+            x = x_src.reshape(m, hidden).contiguous()
         if x.data_ptr() % 16:
             x = x.clone()
         post = post_mix_prev.reshape(m, mult).to(torch.float32).contiguous()
@@ -962,10 +1127,18 @@ def mhc_post_collapse_norm(
 
     quant, quantized, scale_addr = _quantized_outputs(m, hidden, out.device, mxfp8, nvfp4_scale)
 
-    # SM103 Hardware-Cluster (C=5/3/2, bit-exact with CuTe for H=5120, M<=48, post_update=True,
-    # including skip_bf16 quant mode 2 and lossless BF16 MoE folds without shared live-row bounds).
-    # Larger M, non-post-update, shared live-row folds, and other hidden widths stay on CuTe unless
-    # out_sq_buf or l2_prefetch selects SM103 v256 (within 1 BF16 ULP of CuTe).
+    # SM103 post-update uses hardware clusters at H=5120 and M<=48 or TMA for eligible M=32 folds.
+    # M=128 TMA folds materialize BF16. CuTe provides the optional FP32 sum of squares.
+    mid_tma_fold = (
+        m == 128
+        and norm_eps >= 2.0**-126
+        and quant in (None, "mxfp8")
+        and not skip_bf16
+        and out_sq_buf is None
+        and (fold_mode == "shared_add" or fold_topk == 6)
+    )
+    # Folds outside these shapes stay on CuTe. Calls without a fold can also use SM103 v256
+    # for out_sq_buf or l2_prefetch (within 1 BF16 ULP of CuTe).
     sm103_prefer = (
         (m <= 48 and hidden == 5120 and post_update)
         or (fold_mode is not None and not fold_shared_live_rows)
@@ -974,6 +1147,7 @@ def mhc_post_collapse_norm(
     )
     use_sm103 = (
         sm103_prefer
+        and not streamk_layout
         and _sm103_mhc_supported()
         and m > 0
         and hidden in (4096, 5120, 7168)
@@ -995,7 +1169,7 @@ def mhc_post_collapse_norm(
                 and fold_mode in ("bf16", "bf16_two", "shared_add")
                 and post_update
                 and hidden == 5120
-                and m <= 48
+                and (m <= 48 or (mid_tma_fold and _vectors(m, hidden) == 1))
                 and rows_addr % 16 == 0
             )
         )
@@ -1063,7 +1237,16 @@ def mhc_post_collapse_norm(
         post_update,
         get_env_enable_pdl(),
         quant,
-        vectors=_vectors(m, hidden),
+        vectors=_vectors(
+            m,
+            hidden,
+            allow_rms_reorder=(
+                allow_rms_reorder
+                and quant == "mxfp8"
+                and isinstance(x_prev, torch.Tensor)
+                and streamk_layout is None
+            ),
+        ),
         residual_after_wait=residual_after_wait,
         moe_rows=moe_rows,
         fold_mode=fold_mode,
@@ -1073,6 +1256,7 @@ def mhc_post_collapse_norm(
         fold_idx_i32=fold_idx_i32,
         fold_shared_live_rows=fold_shared_live_rows,
         l2_residual=True,
+        streamk_layout=streamk_layout,
     )
     fn(
         x,

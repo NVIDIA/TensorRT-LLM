@@ -14,12 +14,10 @@
 # limitations under the License.
 """Where the shared expert of a MegaMoE layer runs, relative to the routed launch.
 
-:class:`SharedExpertPlanMixin` gives a ``TrtllmCutedslMegaMoeNvfp4Impl`` subclass the per-step answers the MiniMax-M3.1
-DEP target's MoE forward asks (``minimax_m3_1_flash_nvfp4__sm_107__dep/tail.py``): whether the shared expert runs after
-the routed launch on the calling stream (``shared_expert_serial``), and where it runs beside it on the aux stream,
-whether its MXFP8 linears use the pinned GEMM (``shared_corun_pin``). Each answer is the ``local_plan`` policy on the
-step's launch bucket with the knobs read once, when the backend was built, so every step a captured bucket serves gets
-the same answer.
+``DepMoE.forward`` uses ``shared_expert_serial`` to decide whether the shared expert runs
+after the routed launch and ``shared_corun_pin`` to decide whether to pin its MXFP8 GEMMs
+when it runs on the aux stream. The mixin reads the knobs at construction so every step
+in a captured launch bucket follows the same ``local_plan`` policy.
 """
 
 from __future__ import annotations
@@ -31,7 +29,7 @@ from . import local_plan
 
 
 class SharedExpertPlanMixin:
-    """The shared-expert placement of a MegaMoE backend; mix in ahead of ``TrtllmCutedslMegaMoeNvfp4Impl``."""
+    """Select shared-expert placement from the MegaMoE launch bucket."""
 
     def _init_shared_expert_plan(self) -> None:
         """Read the knobs once, validating each, so the model's decisions and the backend's always agree."""

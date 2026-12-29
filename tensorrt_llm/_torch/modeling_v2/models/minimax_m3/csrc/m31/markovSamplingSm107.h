@@ -79,6 +79,8 @@ struct MarkovDrawArgs
     void* emb;
     int64_t rank;
     bool pdl;
+    //! Load the base logits and bias rows and store the biased logits evict-first (cache hints only; the same values).
+    bool evictFirst;
 };
 
 //! The proposals: q_k = softmax(biased[row, k] / T) into probs[slots[row], k, :vocab] for every row and position.
@@ -92,6 +94,8 @@ struct MarkovProposalArgs
     float* probs;
     int64_t probsSlotStride, probsPosStride, vocab, numChunks, numPos, numGens;
     bool pdl;
+    //! Load the biased logits and store q evict-first (cache hints only; the same values).
+    bool evictFirst;
 };
 
 cudaError_t invokeMarkovPick(MarkovPickArgs const& args, cudaStream_t stream);

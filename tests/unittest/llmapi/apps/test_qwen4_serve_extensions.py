@@ -24,11 +24,8 @@ from tensorrt_llm.inputs.qwen4_thinking import (
     normalize_qwen4_reasoning_effort,
 )
 from tensorrt_llm.inputs.utils import apply_chat_template
-from tensorrt_llm.llmapi.reasoning_parser import (
-    Qwen4ReasoningParser,
-    ReasoningParserFactory,
-    detect_auto_reasoning_parser,
-)
+from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory, detect_auto_reasoning_parser
+from tensorrt_llm.llmapi.reasoning.qwen4 import Qwen4ReasoningParser
 from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.serve.extensions.qwen4 import Qwen4ServingExtension
 from tensorrt_llm.serve.openai_protocol import (
@@ -40,17 +37,14 @@ from tensorrt_llm.serve.openai_protocol import (
     _response_format_to_guided_decoding_params,
 )
 from tensorrt_llm.serve.openai_server import _configure_parser_special_token_decoding
-from tensorrt_llm.serve.render import RenderResources, prepare_chat_request
-from tensorrt_llm.serve.resource_governor import _chat_route_request
-from tensorrt_llm.serve.serving_extensions import (
-    get_serving_extension,
-    structured_output_format_for,
-)
-from tensorrt_llm.serve.tool_parser.qwen3_coder_parser import Qwen3CoderToolParser, Qwen4ToolParser
-from tensorrt_llm.serve.tool_parser.tool_parser_factory import (
+from tensorrt_llm.serve.parsers.tool.qwen3_coder_parser import Qwen3CoderToolParser, Qwen4ToolParser
+from tensorrt_llm.serve.parsers.tool.tool_parser_factory import (
     ToolParserFactory,
     resolve_auto_tool_parser,
 )
+from tensorrt_llm.serve.render import RenderResources, prepare_chat_request
+from tensorrt_llm.serve.resource_governor import _chat_route_request
+from tensorrt_llm.serve.serving_extensions import get_serving_extension
 
 pytestmark = pytest.mark.cpu_only
 
@@ -166,9 +160,9 @@ def test_serving_extension_precedence_and_guards() -> None:
     for fields, expected in cases:
         req = _extended(**fields)
         assert req.chat_template_kwargs == expected
-        client_keys = {
-            k for k, v in (fields.get("chat_template_kwargs") or {}).items() if v is not None
-        }
+        template_kwargs = fields.get("chat_template_kwargs") or {}
+        assert isinstance(template_kwargs, dict)
+        client_keys = {k for k, v in template_kwargs.items() if v is not None}
         assert set(req.injected_chat_template_kwargs or ()) == set(expected) - client_keys
 
     pruned = _extended(
@@ -182,7 +176,6 @@ def test_serving_extension_precedence_and_guards() -> None:
 
     for res, extra in [
         (None, {}),
-        (_resources(_OtherTokenizer()), {}),
         (_resources(default_chat_template="{{ messages }}"), {}),
         (_resources(processor=SimpleNamespace(chat_template="{{ messages }}")), {}),
         (_resources(), {"chat_template": "{{ messages }}"}),
@@ -195,6 +188,16 @@ def test_serving_extension_precedence_and_guards() -> None:
         )
         assert req.chat_template_kwargs == {"custom_flag": 1}
         assert req.injected_chat_template_kwargs is None
+
+    # A non-Qwen4Tokenizer on qwen4_exp (e.g. Qwen3.8-Flash-Next) delegates to Qwen3.8
+    # effort forwarding without stripping custom Jinja kwargs.
+    jinja_req = _extended(
+        resources=_resources(_OtherTokenizer()),
+        reasoning_effort="medium",
+        chat_template_kwargs={"custom_flag": 1},
+    )
+    assert jinja_req.chat_template_kwargs == {"custom_flag": 1, "reasoning_effort": "medium"}
+    assert jinja_req.injected_chat_template_kwargs == ["reasoning_effort"]
 
     wrapped = _extended(
         resources=_resources(SimpleNamespace(tokenizer=Qwen4Tokenizer())),
@@ -239,10 +242,13 @@ def test_governor_and_native_apply_chat_template() -> None:
 
 
 def test_qwen4_parsers(tmp_path) -> None:
-    for model_type, expected in [("qwen4_moe", "qwen4"), ("qwen4_exp", None)]:
+    for model_type, expected_reasoning, expected_tool in [
+        ("qwen4_moe", "qwen4", "qwen4"),
+        ("qwen4_exp", "qwen3_5", "qwen3_coder"),
+    ]:
         (tmp_path / "config.json").write_text(f'{{"model_type": "{model_type}"}}')
-        assert detect_auto_reasoning_parser(str(tmp_path)).parser == expected
-        assert resolve_auto_tool_parser(str(tmp_path)) == expected
+        assert detect_auto_reasoning_parser(str(tmp_path)).parser == expected_reasoning
+        assert resolve_auto_tool_parser(str(tmp_path)) == expected_tool
 
     assert Qwen4ReasoningParser.needs_raw_special_tokens is True
     assert ReasoningParserFactory.needs_raw_special_tokens("qwen4") is True
@@ -305,11 +311,11 @@ def test_qwen4_parsers(tmp_path) -> None:
         "The answer is 391.",
     )
 
-    assert structured_output_format_for("qwen4") is not None
+    assert ReasoningParserFactory.structured_output_format("qwen4")({}, None) is not None
     for off_kwargs in (_OFF, {"thinking": False}, {"reasoning_effort": "none"}):
         params = _response_format_to_guided_decoding_params(
             ResponseFormat(type="json_object"),
-            reasoning_parser="qwen4",
+            structured_output_format=ReasoningParserFactory.structured_output_format("qwen4"),
             chat_template_kwargs=off_kwargs,
         )
         assert params.structural_tag is None
@@ -318,7 +324,7 @@ def test_qwen4_parsers(tmp_path) -> None:
     for on_kwargs in (None, {"enable_thinking": True}, {"reasoning_effort": "high"}):
         params = _response_format_to_guided_decoding_params(
             ResponseFormat(type="json_object"),
-            reasoning_parser="qwen4",
+            structured_output_format=ReasoningParserFactory.structured_output_format("qwen4"),
             chat_template_kwargs=on_kwargs,
         )
         fmt = json.loads(params.structural_tag)["format"]

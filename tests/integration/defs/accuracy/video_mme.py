@@ -35,6 +35,8 @@ from tensorrt_llm.inputs import (
     load_video,
 )
 from tensorrt_llm.inputs.content_format import ContentFormat
+from tensorrt_llm.inputs.media_io import VideoFrameSelector
+from tensorrt_llm.inputs.registry import INPUT_PROCESSOR_REGISTRY
 from tensorrt_llm.inputs.utils import _resolve_content_format, resolve_hf_chat_template
 from tensorrt_llm.inputs.utils import apply_chat_template as trtllm_apply_chat_template
 from tensorrt_llm.llmapi import RequestOutput
@@ -76,6 +78,7 @@ class _VideoInputContext(NamedTuple):
 
     model_type: str
     processor: Any
+    select_video_frames: Optional[VideoFrameSelector]
     content_format: ContentFormat
     chat_template_kwargs: dict[str, Any]
 
@@ -183,11 +186,13 @@ class VideoMME(Evaluator):
 
     def _make_input_context(self, llm: Any) -> _VideoInputContext:
         _, model_type = get_model_context(llm)
-        processor = getattr(getattr(llm, "input_processor", None), "processor", None)
+        input_processor = getattr(llm, "input_processor", None)
+        processor = getattr(input_processor, "processor", None)
         hf_chat_template = resolve_hf_chat_template(llm.tokenizer, processor, None, None)
         return _VideoInputContext(
             model_type=model_type,
             processor=processor,
+            select_video_frames=INPUT_PROCESSOR_REGISTRY.video_frame_selector(input_processor),
             content_format=_resolve_content_format(model_type, hf_chat_template),
             chat_template_kwargs=get_chat_template_kwargs(
                 processor or llm.tokenizer, self.chat_template_kwargs
@@ -204,7 +209,11 @@ class VideoMME(Evaluator):
         mm_data_tracker = MultimodalDataTracker(input_context.model_type)
         video = video_cache.get(sample.video_path)
         if video is None:
-            video = load_video(sample.video_path, num_frames=self.num_frames)
+            video = load_video(
+                sample.video_path,
+                num_frames=self.num_frames,
+                select_video_frames=input_context.select_video_frames,
+            )
             video_cache[sample.video_path] = video
 
         prompt_text = _format_video_qa_prompt(sample)

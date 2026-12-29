@@ -16,9 +16,27 @@ import pytest
 pytestmark = pytest.mark.cpu_only
 
 
-@pytest.mark.parametrize("target", ["dep2", "dep", "tep8_moe_tp4_ep2"])
-def test_no_whole_body_prefill_graph(target):
-    module = importlib.import_module(
-        f"tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__{target}.modeling"
-    )
+@pytest.mark.parametrize(
+    "mod_path",
+    [
+        "flash_nvfp4__sm_103__dep2.modeling",
+        "flash_nvfp4__sm_103__cep2.modeling",
+        "flash_nvfp4__sm_103__dep.modeling",
+        "flash_nvfp4__sm_103__tep8_moe_tp4_ep2.modeling",
+        "flash_nvfp4__sm_103__default.attention_dp.core",
+        "flash_nvfp4__sm_103__default.attention_tp.core",
+        "flash_mxfp4__sm_120__tp4_moe_tp2_ep2.modeling",
+    ],
+)
+def test_no_whole_body_prefill_graph(mod_path):
+    from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+
+    try:
+        module = importlib.import_module(
+            f"tensorrt_llm._torch.modeling_v2.models.deepseek_v41.{mod_path}"
+        )
+    except (
+        NoTarget
+    ) as error:  # a build without this target's native library; a broken one still fails
+        pytest.skip(str(error))
     assert module.ModelingV2Core.supports_prefill_cuda_graph is False

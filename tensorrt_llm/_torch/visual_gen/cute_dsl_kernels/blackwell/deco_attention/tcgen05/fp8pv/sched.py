@@ -27,7 +27,7 @@ from cutlass.cutlass_dsl import extract_mlir_values, new_from_mlir_values
 from cutlass.utils.static_persistent_tile_scheduler import WorkTileInfo
 
 from ...constants import key_tiles
-from ..valid_len import valid_len
+from ..valid_len import live_rows, query_len, valid_len
 
 # Work tile positions after (m_block, 0, (h, b)): of a split launch, and of the valid length in a main launch
 KV_BEGIN, KV_TILES, PART, NPARTS, SLOT_BASE, SPLIT_VALID_LEN = range(3, 9)
@@ -103,8 +103,10 @@ class LiveTileScheduler(TileScheduler):
     * Batch element b of n valid tokens has the live Q block pairs m < ceil(n / 256), rounded up to a multiple of
       `group` (2 where CTA pairs share K/V: both units of a pair are then live together), in every head; the launch
       holds the first n_full units of the static order, so the last head it reaches may hold fewer.
-    * lens: (the global address of the lengths, the padded sequence length, group). State: the live index of the
-      current unit, its batch element and that element's first live index (start, advance_to_next_work move it).
+    * lens: (the addresses of the lengths (constants.Lens), the padded length of k, group). The valid length of a
+      work item (VALID_LEN) is that of its keys.
+    * State: the live index of the current unit, its batch element and that element's first live index (start,
+      advance_to_next_work move it).
     """
 
     def __init__(self, params, current_work_linear_idx, grid_shape, lens, batch=None, base=None):
@@ -116,10 +118,10 @@ class LiveTileScheduler(TileScheduler):
         self._base = Int32(0) if base is None else base
 
     def _valid_len(self, b):
-        """The valid length of batch element b (the last element for a b past it)."""
-        lens_addr, seqlen, _ = self._lens
+        """The valid keys of batch element b (the last element for a b past it)."""
+        lens, seqlen, _ = self._lens
         return valid_len(
-            lens_addr,
+            lens.keys,
             cutlass.min(b, self._params.problem_shape_mhb[2] - 1),
             seqlen,
             self._invariant,
@@ -128,9 +130,20 @@ class LiveTileScheduler(TileScheduler):
     def _live(self, b):
         """Batch element b: (live Q block pairs per head, whole heads of the launch, live pairs of its partial head)."""
         m_all, h_all, _ = self._params.problem_shape_mhb
-        group = self._lens[2]
+        lens, _, group = self._lens
         n = self._valid_len(b)
-        m_live = cutlass.min((n + (256 * group - 1)) // (256 * group) * group, m_all)
+        # the Q block pairs below the valid queries, none without a valid key
+        m_live = m_all
+        if cutlass.const_expr(lens.queries is not None):
+            n_q = query_len(
+                lens,
+                cutlass.min(b, self._params.problem_shape_mhb[2] - 1),
+                m_all * 256,
+                n,
+                self._invariant,
+            )
+            m_live = cutlass.min((n_q + (256 * group - 1)) // (256 * group) * group, m_all)
+        m_live = live_rows(lens, m_live, n)
         # the static order cuts the launch after n_full units: whole heads up to row_cut, m_cut pairs of that head
         row_cut = self._params.n_full // m_all
         m_cut = self._params.n_full - row_cut * m_all
@@ -209,10 +222,10 @@ class SplitTileSchedParams(TileSchedParams):
 class SplitTileScheduler(TileScheduler):
     """The split-KV scheduler: the whole units, then the KV pieces of the tail units.
 
-    * lens: None, or (the global address of the valid prefix lengths, the padded sequence length). A unit of n valid
-      tokens then has the KV tiles below ceil(n / 128); its live pieces are those that hold one of them (they come
-      first, and take the place of the unit's piece count in the work tile), the last one ending at the last of them.
-    * The work of a piece that is not live, or of a unit without a query row below n, is not valid.
+    * lens: None, or (the addresses of the lengths (constants.Lens), the padded length of k). A unit of n valid keys
+      then has the KV tiles below ceil(n / 128); its live pieces are those that hold one of them (they come first, and
+      take the place of the unit's piece count in the work tile), the last one ending at the last of them.
+    * The work of a piece that is not live, or of a unit without a valid query row, is not valid.
     """
 
     def __init__(self, params, current_work_linear_idx, grid_shape, lens=None):
@@ -241,12 +254,15 @@ class SplitTileScheduler(TileScheduler):
         slot_base = r * n_parts
         blk_coord = self._problem_shape_mhb.get_hier_coord(unit)
         if self._lens is not None:
-            lens_addr, seqlen = self._lens
-            n = valid_len(
-                lens_addr, cutlass.min(blk_coord[2], self._params.problem_shape_mhb[2] - 1), seqlen
-            )
+            lens, seqlen = self._lens
+            b_len = cutlass.min(blk_coord[2], self._params.problem_shape_mhb[2] - 1)
+            n = valid_len(lens.keys, b_len, seqlen)
             n_kv_live = key_tiles(n)
-            is_valid = is_valid & (blk_coord[0] * 256 < n) & (kv_begin < n_kv_live)
+            # a unit with a query row below the valid queries, and a piece below n_kv_live (so a valid key)
+            if cutlass.const_expr(lens.queries is not None):
+                n_q = query_len(lens, b_len, self._params.problem_shape_mhb[0] * 256, n)
+                is_valid = is_valid & (blk_coord[0] * 256 < n_q)
+            is_valid = is_valid & (kv_begin < n_kv_live)
             kv_end = cutlass.min(kv_end, n_kv_live)
             # the pieces with kv_begin below n_kv_live
             nparts = (n_kv_live * nparts + n_kv - 1) // n_kv
@@ -263,6 +279,12 @@ class SplitTileScheduler(TileScheduler):
         if self._lens is not None:
             cur_tile_coord += (n,)
         return WorkTileInfo(cur_tile_coord, is_valid)
+
+    def tiles_done(self):
+        """Return the number of work items this CTA took before its current one (the first is at its block index
+        after the n_full whole units, and each next one is num_persistent_sm further)."""
+        first = cute.arch.block_idx()[0] + self._params.n_full
+        return (Int32(self._current_work_linear_idx) - first) // self.num_persistent_sm
 
     def __new_from_mlir_values__(self, values):
         """This scheduler at another work position."""

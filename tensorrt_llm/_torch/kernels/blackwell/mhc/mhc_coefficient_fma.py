@@ -7,14 +7,12 @@ an FP32 FMA mixer. With TF32 weights, BF16 products are exact in FP32; accumulat
 still differ from the reference backend.
 """
 
-import contextlib
 import functools
 
+import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
-from cutlass._mlir import ir
-from cutlass._mlir.dialects import cuda as cuda_dialect
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils import SmemAllocator
@@ -24,6 +22,8 @@ from ..utils import (
     TRTLLM_ENABLE_PDL,
     griddepcontrol_launch_dependents,
     griddepcontrol_wait,
+    make_ptr,
+    set_smem_carveout,
 )
 
 Int32, Int64, Uint32, Float32 = cutlass.Int32, cutlass.Int64, cutlass.Uint32, cutlass.Float32
@@ -171,8 +171,8 @@ def _ld_weight(addr, *, loc=None, ip=None):
             T.f32(),
             [Int64(addr).ir_value(loc=loc, ip=ip)],
             "ld.global.nc.f32 $0, [$1];",
-            "=f,l",
-            has_side_effects=False,
+            "=f,l,~{memory}",
+            has_side_effects=True,
             is_align_stack=False,
             asm_dialect=_ATT,
             loc=loc,
@@ -315,7 +315,6 @@ class MhcCoefficientFmaKernel:
             block=[32 * WARPS, 1, 1],
             stream=stream,
             use_pdl=self.use_pdl,
-            preferred_smem_carveout=SM107_DECODE_SMEM_CARVEOUT,
         )
 
     @cute.kernel
@@ -344,9 +343,9 @@ class MhcCoefficientFmaKernel:
         warp = tid // 32
         lane = tid % 32
         k0 = cta * COLUMNS + lane
-        res_addr = residual.iterator.toint()
-        part_addr = partials.iterator.toint()
-        counter_addr = counter.iterator.toint()
+        res_addr = residual.toint()
+        part_addr = partials.toint()
+        counter_addr = counter.toint()
 
         smem = SmemAllocator()
         s_hc = smem.allocate_tensor(Float32, cute.make_layout(MIXES + 3), 16)
@@ -356,21 +355,21 @@ class MhcCoefficientFmaKernel:
         w = cute.make_rmem_tensor(cute.make_layout((3, 8), stride=(8, 1)), Float32)
         x = cute.make_rmem_tensor(cute.make_layout((M, 8), stride=(8, 1)), Float32)
         v = cute.make_rmem_tensor(cute.make_layout(self.ctas), Float32)
-        # Weights are read after the wait: read before it, they slow the producer they overlap.
+        # Load the weights after the wait to avoid contention with the producer.
         if cutlass.const_expr(self.use_pdl):
             griddepcontrol_wait()
             if release != Int32(0):
                 # The dependents' griddepcontrol.wait covers every prerequisite grid, this one too.
                 griddepcontrol_launch_dependents()
-        w_addr = weight.iterator.toint()
+        if tid < MIXES:
+            s_hc[tid] = _ld_weight(base.toint() + Int64(4) * Int64(tid))
+        if (tid >= MIXES) & (tid < MIXES + 3):
+            s_hc[tid] = _ld_weight(scale.toint() + Int64(4) * Int64(tid - MIXES))
+
+        w_addr = weight.toint()
         for j in cutlass.range_constexpr(3):
             for i in cutlass.range_constexpr(8):
                 w[j, i] = _ld_weight(w_addr + Int64(4) * (Int64(3 * warp + j) * K + k0 + 32 * i))
-        if tid < MIXES:
-            s_hc[tid] = _ld_weight(base.iterator.toint() + Int64(4) * Int64(tid))
-        if (tid >= MIXES) & (tid < MIXES + 3):
-            s_hc[tid] = _ld_weight(scale.iterator.toint() + Int64(4) * Int64(tid - MIXES))
-
         for r in cutlass.range_constexpr(M):
             for i in cutlass.range_constexpr(8):
                 x[r, i] = _ld_bf16(res_addr + Int64(2) * (Int64(r) * K + k0 + 32 * i))
@@ -470,8 +469,8 @@ class MhcCoefficientFmaKernel:
         )
         out = Int64(4) * (tc * MULT + r)
         if valid:
-            _st_f32(pre_out.iterator.toint() + out, pre)
-            _st_f32(post_out.iterator.toint() + out, post)
+            _st_f32(pre_out.toint() + out, pre)
+            _st_f32(post_out.toint() + out, post)
         c = cute.make_rmem_tensor(cute.make_layout(MULT), Float32)
         e = cute.make_rmem_tensor(cute.make_layout(MULT), Float32)
         for k in cutlass.range_constexpr(MULT):
@@ -489,7 +488,7 @@ class MhcCoefficientFmaKernel:
                 c[k] = _mul(inv, c[k])
             self.normalize_columns(c, sinkhorn_eps)
         if valid:
-            comb = comb_out.iterator.toint() + Int64(4) * ((tc * MULT + r) * MULT)
+            comb = comb_out.toint() + Int64(4) * ((tc * MULT + r) * MULT)
             for k in cutlass.range_constexpr(MULT):
                 _st_f32(comb + Int64(4 * k), c[k])
 
@@ -517,85 +516,56 @@ def fma_counter(device) -> torch.Tensor:
     return torch.zeros(1, dtype=torch.int32, device=device)
 
 
+MhcCoefficientFmaKernel.kernel.set_name_prefix(
+    MhcCoefficientFmaKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
 _COMPILED = set()
 
 
-def _mat(dtype, *shape):
-    return cute.runtime.make_fake_compact_tensor(
-        dtype, shape, stride_order=tuple(reversed(range(len(shape)))), assumed_align=16
-    )
-
-
-@contextlib.contextmanager
-def _carveout_at_load():
-    """Scoped: a launch's ``preferred_smem_carveout`` goes into the kernel's load-time attributes,
-    which the CUDA-dialect executors of CuTe DSL 4.8 apply (they never read ``kernel_info``)."""
-    import cutlass.cutlass_dsl.cutlass as dsl
-
-    base = dsl.CutlassBaseDSL
-    generate = base._generate_kernel_attrs
-
-    def with_carveout(self, config):
-        attrs = generate(self, config)
-        if config.preferred_smem_carveout is not None:
-            i32 = ir.IntegerType.get_signless(32)
-            names = cuda_dialect.CUFunctionAttribute
-            # Replaces the kernel op's own entries, so it repeats them.
-            attrs["cu_attrs"] = ir.DictAttr.get(
-                {
-                    str(names.non_portable_cluster_size_allowed): ir.IntegerAttr.get(i32, 1),
-                    str(
-                        names.max_dynamic_shared_size_bytes
-                    ): cuda_dialect.DevMaxSharedMemoryOptinAttr.get(),
-                    str(names.preferred_shared_memory_carveout): ir.IntegerAttr.get(
-                        i32, config.preferred_smem_carveout
-                    ),
-                }
-            )
-        return attrs
-
-    base._generate_kernel_attrs = with_carveout
-    try:
-        yield
-    finally:
-        base._generate_kernel_attrs = generate
+def _ptr(dtype, address: int = 0):
+    alignment = 2 if dtype == cutlass.BFloat16 else 4
+    return make_ptr(dtype, address, cute.AddressSpace.gmem, assumed_align=alignment)
 
 
 @functools.cache
-def _compile(rows: int, hidden: int, sinkhorn_iters: int, use_pdl: bool):
-    kernel = MhcCoefficientFmaKernel(rows, hidden, sinkhorn_iters, use_pdl)
-    with _carveout_at_load():
+def _compile(rows: int, hidden: int, sinkhorn_iters: int, device: int):
+    # The driver applies the shared memory preference to the loaded kernel on one device.
+    with torch.cuda.device(device):
         fn = cute.compile(
-            kernel,
-            _mat(cutlass.BFloat16, rows, MULT * hidden),
-            _mat(Float32, MIXES, MULT * hidden),
-            _mat(Float32, 3),
-            _mat(Float32, MIXES),
-            _mat(Float32, kernel.ctas, rows, PART),
-            _mat(Int32, 1),
-            _mat(Float32, rows, MULT),
-            _mat(Float32, rows, MULT),
-            _mat(Float32, rows, MULT * MULT),
+            MhcCoefficientFmaKernel(rows, hidden, sinkhorn_iters, TRTLLM_ENABLE_PDL),
+            _ptr(cutlass.BFloat16),
+            _ptr(Float32),
+            _ptr(Float32),
+            _ptr(Float32),
+            _ptr(Float32),
+            _ptr(Int32),
+            _ptr(Float32),
+            _ptr(Float32),
+            _ptr(Float32),
             Float32(0.0),
             Float32(0.0),
             Float32(0.0),
             Float32(0.0),
             Int32(0),
-            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-            options="--opt-level 2 --enable-tvm-ffi",
+            cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+            options="--opt-level 2",
         )
-    _COMPILED.add((rows, hidden, sinkhorn_iters, use_pdl))
+        set_smem_carveout(fn, SM107_DECODE_SMEM_CARVEOUT)
+    _COMPILED.add((rows, hidden, sinkhorn_iters, device))
     return fn
 
 
 def compile_all(hidden: int, sinkhorn_iters: int) -> None:
     for rows in range(1, MAX_ROWS + 1):
-        _compile(rows, hidden, sinkhorn_iters, TRTLLM_ENABLE_PDL)
+        _compile(rows, hidden, sinkhorn_iters, torch.cuda.current_device())
 
 
 def compiled(rows: int, hidden: int, sinkhorn_iters: int) -> bool:
-    """Whether ``mhc_coefficients_fma`` is compiled for this variant (not allowed in capture)."""
-    return (rows, hidden, sinkhorn_iters, TRTLLM_ENABLE_PDL) in _COMPILED
+    """Check that the kernel is ready for graph capture on this device."""
+    return (rows, hidden, sinkhorn_iters, torch.cuda.current_device()) in _COMPILED
 
 
 def mhc_coefficients_fma(
@@ -618,24 +588,25 @@ def mhc_coefficients_fma(
     after their own wait."""
     rows, k = residual.shape
     dev = residual.device
-    kernel = _compile(rows, k // MULT, sinkhorn_iters, TRTLLM_ENABLE_PDL)
+    kernel = _compile(rows, k // MULT, sinkhorn_iters, residual.get_device())
     pre, post = torch.empty(2, rows, MULT, dtype=torch.float32, device=dev)
     comb = torch.empty(rows, MULT * MULT, dtype=torch.float32, device=dev)
     partials = torch.empty(k // COLUMNS, rows, PART, dtype=torch.float32, device=dev)
     kernel(
-        residual,
-        weight,
-        scale,
-        base,
-        partials,
-        counter,
-        pre,
-        post,
-        comb,
-        rms_eps,
-        hc_eps,
-        sinkhorn_eps,
-        post_mult,
-        int(release_after_wait),
+        _ptr(cutlass.BFloat16, residual.data_ptr()),
+        _ptr(Float32, weight.data_ptr()),
+        _ptr(Float32, scale.data_ptr()),
+        _ptr(Float32, base.data_ptr()),
+        _ptr(Float32, partials.data_ptr()),
+        _ptr(Int32, counter.data_ptr()),
+        _ptr(Float32, pre.data_ptr()),
+        _ptr(Float32, post.data_ptr()),
+        _ptr(Float32, comb.data_ptr()),
+        Float32(rms_eps),
+        Float32(hc_eps),
+        Float32(sinkhorn_eps),
+        Float32(post_mult),
+        Int32(int(release_after_wait)),
+        cuda.CUstream(torch.cuda.current_stream(dev).cuda_stream),
     )
     return pre, post, comb

@@ -595,14 +595,27 @@ def run_throttle_lockstep(world_size: int, rank: int, interval: int, iterations:
 # ---------------------------------------------------------------------------
 
 
-def _skip_if_not_enough_gpus(world_size: int) -> None:
-    """Skip the calling test unless ``world_size`` GPUs are visible.
+def _pool_sizes(prefix: str, *sizes: int) -> list:
+    """Sizes for the module-scoped ``mpi_pool_executor``, one test id per size.
+
+    Tests of one size share a pool instead of starting one per case. A size with
+    more ranks than visible GPUs is skipped at collection, so no pool starts for it.
 
     Args:
-        world_size: Number of ranks the test needs.
+        prefix: Test id prefix naming the parallel dimension, e.g. ``"tp"``.
+        sizes: Pool sizes, in ranks.
+
+    Returns:
+        One ``pytest.param`` per size.
     """
-    if torch.cuda.device_count() < world_size:
-        pytest.skip(f"need {world_size} GPUs, have {torch.cuda.device_count()}")
+    return [
+        pytest.param(
+            size,
+            id=f"{prefix}:{size}",
+            marks=pytest.mark.skipif(torch.cuda.device_count() < size, reason=f"need {size} GPUs"),
+        )
+        for size in sizes
+    ]
 
 
 def _flags_for(case: str, world_size: int) -> list[bool]:
@@ -637,55 +650,55 @@ def _flags_for(case: str, world_size: int) -> list[bool]:
     "case",
     ["all_true", "all_false", "only_rank0_true", "only_rank0_false"],
 )
-@pytest.mark.parametrize("world_size", [2, 4], ids=lambda x: f"tp:{x}")
-def test_tp_ranks_agree_on_rebalance_trigger(world_size: int, case: str) -> None:
+@pytest.mark.parametrize("mpi_pool_executor", _pool_sizes("tp", 2, 4), indirect=True)
+def test_tp_ranks_agree_on_rebalance_trigger(mpi_pool_executor: MPIPoolExecutor, case: str) -> None:
     """Rank 0's decision wins on every TP rank, whatever the local readings.
 
     Args:
-        world_size: Number of TP ranks to run on.
+        mpi_pool_executor: Shared pool with one worker per TP rank.
         case: Skew scenario name, resolved by ``_flags_for``.
     """
-    _skip_if_not_enough_gpus(world_size)
+    world_size = mpi_pool_executor.num_workers
     flags = _flags_for(case, world_size)
     expected = flags[0]
 
-    with MPIPoolExecutor(max_workers=world_size) as ex:
-        results = ex.map(
-            run_single_rank,
-            *zip(*[(world_size, run_agreement, flags, expected)] * world_size),
-        )
-        for r in results:
-            assert r is True
+    results = mpi_pool_executor.map(
+        run_single_rank,
+        *zip(*[(world_size, run_agreement, flags, expected)] * world_size),
+    )
+    for r in results:
+        assert r is True
 
 
 @pytest.mark.parametrize(
     "case",
     ["only_rank0_true", "only_rank0_false"],
 )
-@pytest.mark.parametrize("world_size", [2, 4], ids=lambda x: f"cp:{x}")
-def test_cp_ranks_agree_on_rebalance_trigger(world_size: int, case: str) -> None:
+@pytest.mark.parametrize("mpi_pool_executor", _pool_sizes("cp", 2, 4), indirect=True)
+def test_cp_ranks_agree_on_rebalance_trigger(mpi_pool_executor: MPIPoolExecutor, case: str) -> None:
     """Pure CP (``tp_size == 1``) must agree just as TP does.
 
     Args:
-        world_size: Number of CP ranks to run on.
+        mpi_pool_executor: Shared pool with one worker per CP rank.
         case: Skew scenario name, resolved by ``_flags_for``.
     """
-    _skip_if_not_enough_gpus(world_size)
+    world_size = mpi_pool_executor.num_workers
     flags = _flags_for(case, world_size)
     expected = flags[0]
 
-    with MPIPoolExecutor(max_workers=world_size) as ex:
-        results = ex.map(
-            run_single_rank,
-            *zip(*[(world_size, run_cp_agreement, flags, expected)] * world_size),
-        )
-        for r in results:
-            assert r is True
+    results = mpi_pool_executor.map(
+        run_single_rank,
+        *zip(*[(world_size, run_cp_agreement, flags, expected)] * world_size),
+    )
+    for r in results:
+        assert r is True
 
 
 @pytest.mark.parametrize("cp_size", [2], ids=lambda x: f"cp:{x}")
-@pytest.mark.parametrize("world_size", [4], ids=lambda x: f"world:{x}")
-def test_cp_and_tp_ranks_agree_on_rebalance_trigger(world_size: int, cp_size: int) -> None:
+@pytest.mark.parametrize("mpi_pool_executor", _pool_sizes("world", 4), indirect=True)
+def test_cp_and_tp_ranks_agree_on_rebalance_trigger(
+    mpi_pool_executor: MPIPoolExecutor, cp_size: int
+) -> None:
     """Both broadcasts chained: CP x TP propagates global rank 0's decision.
 
     The pure-TP and pure-CP cases each collapse one dimension to 1, so between
@@ -698,10 +711,10 @@ def test_cp_and_tp_ranks_agree_on_rebalance_trigger(world_size: int, cp_size: in
     come back ``False``.
 
     Args:
-        world_size: Total ranks; must equal ``cp_size * tp_size``.
+        mpi_pool_executor: Shared pool, one worker per rank; size ``cp_size * tp_size``.
         cp_size: Context-parallel width; TP width is ``world_size // cp_size``.
     """
-    _skip_if_not_enough_gpus(world_size)
+    world_size = mpi_pool_executor.num_workers
     flags = _flags_for("only_rank0_true", world_size)
     expected = flags[0]
     assert flags == [True, False, False, False], (
@@ -709,53 +722,53 @@ def test_cp_and_tp_ranks_agree_on_rebalance_trigger(world_size: int, cp_size: in
         f"reads True, got {flags}"
     )
 
-    with MPIPoolExecutor(max_workers=world_size) as ex:
-        results = ex.map(
-            run_single_rank,
-            *zip(*[(world_size, run_cp_tp_agreement, cp_size, flags, expected)] * world_size),
-        )
-        for r in results:
-            assert r is True
+    results = mpi_pool_executor.map(
+        run_single_rank,
+        *zip(*[(world_size, run_cp_tp_agreement, cp_size, flags, expected)] * world_size),
+    )
+    for r in results:
+        assert r is True
 
 
 @pytest.mark.parametrize(
     "case",
     ["all_true", "all_false", "only_rank0_true", "only_rank0_false"],
 )
-@pytest.mark.parametrize("world_size", [2, 4], ids=lambda x: f"pp:{x}")
-def test_pp_ranks_agree_on_rebalance_trigger(world_size: int, case: str) -> None:
+@pytest.mark.parametrize("mpi_pool_executor", _pool_sizes("pp", 2, 4), indirect=True)
+def test_pp_ranks_agree_on_rebalance_trigger(mpi_pool_executor: MPIPoolExecutor, case: str) -> None:
     """The first PP stage's decision wins on every stage of the pipeline.
 
     Args:
-        world_size: Number of PP ranks to run on.
+        mpi_pool_executor: Shared pool with one worker per PP rank.
         case: Skew scenario name, resolved by ``_flags_for``.
     """
-    _skip_if_not_enough_gpus(world_size)
+    world_size = mpi_pool_executor.num_workers
     flags = _flags_for(case, world_size)
     expected = flags[0]
 
-    with MPIPoolExecutor(max_workers=world_size) as ex:
-        results = ex.map(
-            run_single_rank,
-            *zip(*[(world_size, run_pp_agreement, flags, expected)] * world_size),
-        )
-        for r in results:
-            assert r is True
+    results = mpi_pool_executor.map(
+        run_single_rank,
+        *zip(*[(world_size, run_pp_agreement, flags, expected)] * world_size),
+    )
+    for r in results:
+        assert r is True
 
 
 @pytest.mark.parametrize("tp_size", [2], ids=lambda x: f"tp:{x}")
-@pytest.mark.parametrize("world_size", [4], ids=lambda x: f"world:{x}")
-def test_tp_and_pp_ranks_agree_on_rebalance_trigger(world_size: int, tp_size: int) -> None:
+@pytest.mark.parametrize("mpi_pool_executor", _pool_sizes("world", 4), indirect=True)
+def test_tp_and_pp_ranks_agree_on_rebalance_trigger(
+    mpi_pool_executor: MPIPoolExecutor, tp_size: int
+) -> None:
     """TP then PP chained: the pair propagates global rank 0's decision.
 
     ``only_rank0_true`` is the discriminating scenario -- see
     ``run_tp_pp_agreement`` for the rank-by-rank walk-through.
 
     Args:
-        world_size: Total ranks; must equal ``tp_size * pp_size``.
+        mpi_pool_executor: Shared pool, one worker per rank; size ``tp_size * pp_size``.
         tp_size: Tensor-parallel width; PP width is ``world_size // tp_size``.
     """
-    _skip_if_not_enough_gpus(world_size)
+    world_size = mpi_pool_executor.num_workers
     flags = _flags_for("only_rank0_true", world_size)
     expected = flags[0]
     assert flags == [True, False, False, False], (
@@ -763,18 +776,19 @@ def test_tp_and_pp_ranks_agree_on_rebalance_trigger(world_size: int, tp_size: in
         f"reads True, got {flags}"
     )
 
-    with MPIPoolExecutor(max_workers=world_size) as ex:
-        results = ex.map(
-            run_single_rank,
-            *zip(*[(world_size, run_tp_pp_agreement, tp_size, flags, expected)] * world_size),
-        )
-        for r in results:
-            assert r is True
+    results = mpi_pool_executor.map(
+        run_single_rank,
+        *zip(*[(world_size, run_tp_pp_agreement, tp_size, flags, expected)] * world_size),
+    )
+    for r in results:
+        assert r is True
 
 
 @pytest.mark.parametrize("tp_size", [2], ids=lambda x: f"tp:{x}")
-@pytest.mark.parametrize("world_size", [4], ids=lambda x: f"world:{x}")
-def test_attention_dp_still_agrees_across_pp_stages(world_size: int, tp_size: int) -> None:
+@pytest.mark.parametrize("mpi_pool_executor", _pool_sizes("world", 4), indirect=True)
+def test_attention_dp_still_agrees_across_pp_stages(
+    mpi_pool_executor: MPIPoolExecutor, tp_size: int
+) -> None:
     """ADP must never suppress the PP hop, and no longer suppresses the TP hop.
 
     Each DP replica is itself a pipeline whose stages have to drain together;
@@ -783,26 +797,25 @@ def test_attention_dp_still_agrees_across_pp_stages(world_size: int, tp_size: in
     anywhere in a stage reaches every rank in it.
 
     Args:
-        world_size: Total ranks; must equal ``tp_size * pp_size``.
+        mpi_pool_executor: Shared pool, one worker per rank; size ``tp_size * pp_size``.
         tp_size: Tensor-parallel width; PP width is ``world_size // tp_size``.
     """
-    _skip_if_not_enough_gpus(world_size)
+    world_size = mpi_pool_executor.num_workers
     flags = _flags_for("only_rank0_true", world_size)
     # rank = pp_rank * tp_size + tp_rank.  Stage 0 is {0, 1} and ORs rank 0's
     # True across itself; the PP hop then carries that to stage 1 = {2, 3}.
     expected = [True] * world_size
 
-    with MPIPoolExecutor(max_workers=world_size) as ex:
-        results = ex.map(
-            run_single_rank,
-            *zip(*[(world_size, run_adp_pp_agreement, tp_size, flags, expected)] * world_size),
-        )
-        for r in results:
-            assert r is True
+    results = mpi_pool_executor.map(
+        run_single_rank,
+        *zip(*[(world_size, run_adp_pp_agreement, tp_size, flags, expected)] * world_size),
+    )
+    for r in results:
+        assert r is True
 
 
-@pytest.mark.parametrize("world_size", [2, 4], ids=lambda x: f"tp:{x}")
-def test_attention_dp_ranks_or_couple(world_size: int) -> None:
+@pytest.mark.parametrize("mpi_pool_executor", _pool_sizes("tp", 2, 4), indirect=True)
+def test_attention_dp_ranks_or_couple(mpi_pool_executor: MPIPoolExecutor) -> None:
     """Attention DP agrees on *when*, not on *what*: the readings are OR-ed.
 
     ``only_rank0_false`` is the discriminating vector: rank 0 reads False while
@@ -811,9 +824,9 @@ def test_attention_dp_ranks_or_couple(world_size: int) -> None:
     rank 0 out of a collective its peers enter.  Only the OR gives all True.
 
     Args:
-        world_size: Number of TP ranks to run on.
+        mpi_pool_executor: Shared pool with one worker per TP rank.
     """
-    _skip_if_not_enough_gpus(world_size)
+    world_size = mpi_pool_executor.num_workers
     flags = _flags_for("only_rank0_false", world_size)
 
     # Non-vacuity: the vector must distinguish OR from broadcast-from-rank-0.
@@ -822,13 +835,12 @@ def test_attention_dp_ranks_or_couple(world_size: int) -> None:
         "an OR-reduction from a rank-0 broadcast"
     )
 
-    with MPIPoolExecutor(max_workers=world_size) as ex:
-        results = ex.map(
-            run_single_rank,
-            *zip(*[(world_size, run_attention_dp_or_coupling, flags)] * world_size),
-        )
-        for r in results:
-            assert r is True
+    results = mpi_pool_executor.map(
+        run_single_rank,
+        *zip(*[(world_size, run_attention_dp_or_coupling, flags)] * world_size),
+    )
+    for r in results:
+        assert r is True
 
 
 @pytest.mark.parametrize(
@@ -837,9 +849,9 @@ def test_attention_dp_ranks_or_couple(world_size: int) -> None:
     ids=["cp_root_wins", "or_across_replicas"],
 )
 @pytest.mark.parametrize("cp_size", [2], ids=lambda x: f"cp:{x}")
-@pytest.mark.parametrize("world_size", [4], ids=lambda x: f"world:{x}")
+@pytest.mark.parametrize("mpi_pool_executor", _pool_sizes("world", 4), indirect=True)
 def test_attention_dp_agrees_over_cp_then_ors_across_tp(
-    world_size: int, cp_size: int, flags: list[bool]
+    mpi_pool_executor: MPIPoolExecutor, cp_size: int, flags: list[bool]
 ) -> None:
     """ADP + CP: CP ranks follow their root, then the replicas OR together.
 
@@ -859,11 +871,11 @@ def test_attention_dp_agrees_over_cp_then_ors_across_tp(
       every rank ends True -- the coupling the collective rebalance path needs.
 
     Args:
-        world_size: Total ranks; must equal ``cp_size * tp_size``.
+        mpi_pool_executor: Shared pool, one worker per rank; size ``cp_size * tp_size``.
         cp_size: Context-parallel width; TP width is ``world_size // cp_size``.
         flags: Per-rank local ``need_adjustment`` readings for this case.
     """
-    _skip_if_not_enough_gpus(world_size)
+    world_size = mpi_pool_executor.num_workers
 
     # rank = tp_rank * cp_size + cp_rank, so cp_groups are consecutive ranks
     # ([[0, 1], [2, 3]]) and tp_groups stride by cp_size ([[0, 2], [1, 3]]).
@@ -885,33 +897,33 @@ def test_attention_dp_agrees_over_cp_then_ors_across_tp(
             "a True on a non-root CP rank must be discarded by the CP broadcast"
         )
 
-    with MPIPoolExecutor(max_workers=world_size) as ex:
-        results = ex.map(
-            run_single_rank,
-            *zip(*[(world_size, run_adp_cp_agreement, cp_size, flags, expected)] * world_size),
-        )
-        for r in results:
-            assert r is True
+    results = mpi_pool_executor.map(
+        run_single_rank,
+        *zip(*[(world_size, run_adp_cp_agreement, cp_size, flags, expected)] * world_size),
+    )
+    for r in results:
+        assert r is True
 
 
 @pytest.mark.parametrize("interval", [1, 8], ids=lambda x: f"interval:{x}")
-@pytest.mark.parametrize("world_size", [2, 4], ids=lambda x: f"tp:{x}")
-def test_rebalance_check_stays_in_lockstep_across_ranks(world_size: int, interval: int) -> None:
+@pytest.mark.parametrize("mpi_pool_executor", _pool_sizes("tp", 2, 4), indirect=True)
+def test_rebalance_check_stays_in_lockstep_across_ranks(
+    mpi_pool_executor: MPIPoolExecutor, interval: int
+) -> None:
     """The throttle must fire on identical iterations on every rank.
 
     A drift here would put ranks into ``tp_broadcast`` on different iterations,
     which deadlocks -- so this test hanging is itself the failure signal.
 
     Args:
-        world_size: Number of TP ranks to run on.
+        mpi_pool_executor: Shared pool with one worker per TP rank.
         interval: Throttle interval to configure on every rank.
     """
-    _skip_if_not_enough_gpus(world_size)
+    world_size = mpi_pool_executor.num_workers
 
-    with MPIPoolExecutor(max_workers=world_size) as ex:
-        results = ex.map(
-            run_single_rank,
-            *zip(*[(world_size, run_throttle_lockstep, interval, 40)] * world_size),
-        )
-        for r in results:
-            assert r is True
+    results = mpi_pool_executor.map(
+        run_single_rank,
+        *zip(*[(world_size, run_throttle_lockstep, interval, 40)] * world_size),
+    )
+    for r in results:
+        assert r is True

@@ -410,60 +410,60 @@ def install_fused_vae_norms(decoder, *, cross_block_fusion: bool = True) -> bool
     return True
 
 
-class MiniMaxH3FusedSwiGLU(torch.nn.Module):
-    """Drop-in replacement for diffusers ``SwiGLU`` in Video VAE ViT decoder blocks.
+class MiniMaxH3QuackSwiGLU(torch.nn.Module):
+    """Fused SM100 QuACK FP16 ``gemm_act`` SwiGLU for Video VAE ViT decoder blocks.
 
-    Supports two backends (selected internally by architecture and shape eligibility):
-      - ``"quack"``: SM100 QuACK FP16 ``gemm_act(activation="swiglu", bias=...)`` with
-        pre-interleaved ``[g0, u0, ...]`` weight and bias (eliminates the ``[M, 16384]``
-        pre-activation HBM round-trip completely; ``tuned=False`` uses default 256x256 c2x1 clc1,
-        which outperforms ``tuned=True`` by -121 ms/req on GB200).
-      - ``"triton"``: FP16 ``nn.Linear`` followed by custom vectorized Triton
-        ``vae_swiglu_fp16`` (``a * silu(gate)``).
+    Pre-interleaves ``[g0, u0, ...]`` weight and bias at load time to eliminate the intermediate
+    pre-activation HBM round-trip.
     """
 
-    def __init__(
-        self,
-        proj: torch.nn.Linear,
-        *,
-        backend: str = "quack",
-        tuned: bool = False,
-    ) -> None:
+    def __init__(self, proj: torch.nn.Linear, *, tuned: bool = False) -> None:
         super().__init__()
-        if backend not in ("quack", "triton"):
-            raise ValueError(f"Unsupported fused SwiGLU backend: {backend!r}")
-        self.backend = backend
         self.tuned = bool(tuned)
-
-        if backend == "quack":
-            with torch.no_grad():
-                w_interleaved, b_interleaved = pack_interleaved_swiglu_for_quack(
-                    proj.weight.data,
-                    proj.bias.data if proj.bias is not None else None,
-                    gate_first=False,
-                )
-            self.weight = torch.nn.Parameter(w_interleaved, requires_grad=False)
-            if b_interleaved is not None:
-                self.bias = torch.nn.Parameter(b_interleaved, requires_grad=False)
-            else:
-                self.register_parameter("bias", None)
-            self.proj = None
+        with torch.no_grad():
+            w_interleaved, b_interleaved = pack_interleaved_swiglu_for_quack(
+                proj.weight.data,
+                proj.bias.data if proj.bias is not None else None,
+                gate_first=False,
+            )
+        self.weight = torch.nn.Parameter(w_interleaved, requires_grad=False)
+        if b_interleaved is not None:
+            self.bias = torch.nn.Parameter(b_interleaved, requires_grad=False)
         else:
-            self.proj = proj
-            self.register_parameter("weight", None)
             self.register_parameter("bias", None)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if self.backend == "quack":
-            if hidden_states.dtype != torch.float16:
-                hidden_states = hidden_states.to(torch.float16)
-            return gate_up_swiglu_quack_fp16(
-                hidden_states, self.weight, self.bias, tuned=self.tuned
-            )
+        if hidden_states.dtype != torch.float16:
+            hidden_states = hidden_states.to(torch.float16)
+        return gate_up_swiglu_quack_fp16(hidden_states, self.weight, self.bias, tuned=self.tuned)
+
+
+class MiniMaxH3TritonSwiGLU(torch.nn.Module):
+    """FP16 ``nn.Linear`` followed by custom Triton ``vae_swiglu_fp16`` for Video VAE blocks."""
+
+    def __init__(self, proj: torch.nn.Linear) -> None:
+        super().__init__()
+        self.proj = proj
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         y = self.proj(hidden_states)
         if y.dtype != torch.float16:
             y = y.to(torch.float16)
         return h3_vae_swiglu(y)
+
+
+def create_fused_vae_swiglu(
+    proj: torch.nn.Linear,
+    *,
+    backend: str = "quack",
+    tuned: bool = False,
+) -> MiniMaxH3QuackSwiGLU | MiniMaxH3TritonSwiGLU:
+    """Construct the selected Video VAE SwiGLU module for ``backend``."""
+    if backend == "quack":
+        return MiniMaxH3QuackSwiGLU(proj, tuned=tuned)
+    if backend == "triton":
+        return MiniMaxH3TritonSwiGLU(proj)
+    raise ValueError(f"Unsupported fused SwiGLU backend: {backend!r}")
 
 
 def _is_eligible_for_fused_vae_ffn(decoder) -> bool:
@@ -522,12 +522,13 @@ def install_fused_vae_ffn(
     for block in blocks:
         orig = getattr(block, "_orig_mod", block)
         proj = orig.ff.net[0].proj
-        orig.ff.net[0] = MiniMaxH3FusedSwiGLU(proj, backend=selected, tuned=tuned)
+        orig.ff.net[0] = create_fused_vae_swiglu(proj, backend=selected, tuned=tuned)
 
     decoder._fused_vae_ffn_backend = selected
+    detail = f" (tuned={tuned})" if selected == "quack" else ""
     logger.info(
-        f"MiniMax-H3 Video VAE: installed fused FFN SwiGLU backend={selected} "
-        f"(tuned={tuned}) on {len(blocks)} blocks."
+        f"MiniMax-H3 Video VAE: installed fused FFN SwiGLU backend={selected}{detail} "
+        f"on {len(blocks)} blocks."
     )
     return selected
 
@@ -543,29 +544,49 @@ def _prepare_vae_decoder(vae: TiledAutoencoderKLMiniMaxH3, *, cache_rope: bool =
     vae.calibrate_tile_decode_memory()
 
 
-def _prepare_audio_vae_decoder(audio_vae) -> int:
+def _prepare_audio_vae_decoder(audio_vae: object, device: torch.device | None = None) -> int:
     """Fold ``weight_norm`` hooks into static weights once after loading.
 
     Eliminates per-call ``weight_norm`` forward pre-hooks and kernel launches across
     the BigVGAN Conv1d/ConvTranspose1d stack while remaining bit-exact.
+    If supplied, ``device`` selects the folding device without changing the final
+    placement of each layer.
+
+    Args:
+        audio_vae: The audio decoder; non-module values are left unchanged.
+        device: Optional execution device used while folding the weights.
+
+    Returns:
+        The number of weight-normalization parametrizations removed.
     """
     if not isinstance(audio_vae, torch.nn.Module):
         return 0
     removed = 0
     with torch.no_grad():
         for module in audio_vae.modules():
-            if hasattr(module, "weight_g") and hasattr(module, "weight_v"):
-                torch.nn.utils.remove_weight_norm(module)
-                if hasattr(module, "weight") and isinstance(module.weight, torch.nn.Parameter):
-                    module.weight.requires_grad_(False)
-                removed += 1
-            elif hasattr(module, "parametrizations") and "weight" in getattr(
+            legacy = hasattr(module, "weight_g") and hasattr(module, "weight_v")
+            parametrized = hasattr(module, "parametrizations") and "weight" in getattr(
                 module, "parametrizations", {}
-            ):
-                torch.nn.utils.parametrize.remove_parametrizations(
-                    module, "weight", leave_parametrized=True
-                )
+            )
+            if not legacy and not parametrized:
+                continue
+            original_device = None
+            try:
+                if device is not None:
+                    original_device = module.weight_v.device if legacy else module.weight.device
+                    module.to(device)
+                if legacy:
+                    torch.nn.utils.remove_weight_norm(module)
+                    if hasattr(module, "weight") and isinstance(module.weight, torch.nn.Parameter):
+                        module.weight.requires_grad_(False)
+                else:
+                    torch.nn.utils.parametrize.remove_parametrizations(
+                        module, "weight", leave_parametrized=True
+                    )
                 removed += 1
+            finally:
+                if original_device is not None:
+                    module.to(original_device)
     return removed
 
 

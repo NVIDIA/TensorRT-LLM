@@ -46,6 +46,7 @@ import torch
 from safetensors import safe_open
 from torch import nn
 
+from tensorrt_llm._torch.mmap_utils import release_file_page_cache
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization import QuantAlgo
 
@@ -941,15 +942,7 @@ def _load_expert_slices(
                     split_file_jobs.append((job, files))
 
         def drop_file_pages(file_name: str):
-            path = os.path.join(ckpt_dir, file_name)
-            try:
-                fd = os.open(path, os.O_RDONLY)
-                try:
-                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-                finally:
-                    os.close(fd)
-            except OSError:
-                pass
+            release_file_page_cache([os.path.join(ckpt_dir, file_name)])
 
         # Read this rank's byte ranges of a shard (merged across gaps under
         # 1 MiB) with large preadv calls into a per-thread pinned host buffer
