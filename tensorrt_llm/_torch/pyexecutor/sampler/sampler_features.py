@@ -780,6 +780,16 @@ class SamplerEvent:
         if self.side_stream_event is not None:
             wait_event(self.side_stream_event)
 
+    def is_ready(self) -> bool:
+        """Return whether every handle that ``synchronize`` waits on has completed, without blocking."""
+        if self.worker_futures and not all(f.done() for f in self.worker_futures):
+            return False
+        if not self.cuda_event.query():
+            return False
+        if self.side_stream_event is not None and not self.side_stream_event.query():
+            return False
+        return True
+
 
 class _SideStreamCopier:
     """Batch non-blocking D2H copies onto a private side stream.

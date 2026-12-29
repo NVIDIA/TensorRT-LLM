@@ -22,8 +22,9 @@ __extra_import_path__ = ["../../../.."]
 from _validating import certifying  # noqa: E402,F401
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
-    reason="requires Blackwell SM100/SM103 (e2m1 conversions)",
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
+    reason="requires Blackwell SM100/SM103/SM107 (e2m1 conversions)",
 )
 
 DEV = "cuda"

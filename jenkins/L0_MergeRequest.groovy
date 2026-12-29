@@ -688,8 +688,7 @@ def mergeWaiveList(pipeline, globalVars)
     sh "cp ${LLM_ROOT}/tests/integration/test_lists/waives.txt ./waives_CUR_${env.gitlabCommit}.txt"
     sh "cp ${LLM_ROOT}/jenkins/scripts/mergeWaiveList.py ./"
 
-    // Get TOT waive list
-    def LLM_TOT_ROOT = "llm-tot"
+    // Maintenance uses the target snapshot even when the release pins its waives.
     // Post-merge runs set only gitlabBranch; GitHub PR runs leave it unset and use the bot's target_branch.
     def targetBranch = env.gitlabTargetBranch ?: (env.gitlabBranch ?: globalVars[TARGET_BRANCH])
     echo "Target branch: ${targetBranch}"
@@ -710,6 +709,15 @@ def mergeWaiveList(pipeline, globalVars)
         throw e
     } catch (Exception e) {
         echo "Failed to resolve the target branch TOT commit from public GitHub. Error: ${e.toString()}"
+    }
+
+    if (runMode == "nightly_release") {
+        echo "Using test waives from release commit ${env.gitlabCommit}."
+        sh "cp waives_CUR_${env.gitlabCommit}.txt waives.txt"
+        catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE', catchInterruptions: false) {
+            trtllm_utils.uploadArtifacts("waives.txt", testResultsDirTarget("waive_list"), "aws")
+        }
+        return [targetBranch: targetBranch, targetCommit: targetBranchTOTCommit]
     }
 
     def waiveTot = checkoutTargetBranchFile(
@@ -2059,7 +2067,7 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "tests/unittest/_torch/moe/features/adaptive_eplb/test_adaptive_eplb_transport_peer.py",
         "tests/unittest/_torch/moe/features/test_megamoe_online_eplb.py",
         "tests/unittest/_torch/moe/impls/trtllm_cutedsl_mega_moe/test_multi_gpu.py",
-        "tests/unittest/_torch/moe/megamoe_live_rows_test_utils.py",
+        "tests/unittest/_torch/moe/impls/trtllm_cutedsl_mega_moe/test_megamoe_live_rows_helpers.py",
         "tests/unittest/kv_cache_manager_v2_tests/",
         "tests/unittest/_torch/multi_gpu_modeling/",
         "tests/unittest/_torch/visual_gen/conftest.py",
