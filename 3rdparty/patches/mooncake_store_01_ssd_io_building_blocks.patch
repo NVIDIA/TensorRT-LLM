@@ -1,8 +1,8 @@
 diff --git a/mooncake-store/include/config/bucket_backend_config.h b/mooncake-store/include/config/bucket_backend_config.h
-index 1007d59b..13f77cfc 100644
+index 1007d59b..4e0a0a6d 100644
 --- a/mooncake-store/include/config/bucket_backend_config.h
 +++ b/mooncake-store/include/config/bucket_backend_config.h
-@@ -71,4 +71,46 @@ struct BucketBackendConfig {
+@@ -71,4 +71,30 @@ struct BucketBackendConfig {
      static BucketBackendConfig FromEnvironment();
  };
  
@@ -11,10 +11,10 @@ index 1007d59b..13f77cfc 100644
 +// policy, IsEnableOffloading() admits on the bucket cap alone and
 +// PrepareEviction() enforces only the bucket caps, so without this clamp every
 +// owner in a process/node inherits the full env cap regardless of its share.
-+// The physical cap keeps its configured overhang ratio over a logical cap
-+// that shrinks (an explicit one is kept when the logical cap does not); a
-+// disabled one (0) becomes the owner's bytes, so retained bucket files are
-+// bounded too. Returns true when either cap changed. No-op for owner <= 0 or
++// Both caps end at most at the owner's bytes: the physical cap bounds the
++// bucket files that partly evicted buckets still hold, so the owners'
++// physical allowances together stay within the reservations (the node SSD
++// budget). Returns true when either cap changed. No-op for owner <= 0 or
 +// policy NONE (NONE admits on FileStorageConfig::total_size_limit already).
 +inline bool ClampBucketCapsToOwner(BucketBackendConfig& config,
 +                                   int64_t owner_bytes) {
@@ -23,25 +23,9 @@ index 1007d59b..13f77cfc 100644
 +        return false;
 +    }
 +    bool changed = false;
-+    const int64_t logical = config.max_total_size;
-+    const int64_t physical = config.max_physical_bytes;
-+    if (logical <= 0 || logical > owner_bytes) {
-+        config.max_total_size = owner_bytes;
-+        changed = true;
-+    }
-+    if (physical <= 0) {
-+        config.max_physical_bytes = owner_bytes;
-+        changed = true;
-+    } else {
-+        int64_t physical_cap = owner_bytes;
-+        if (logical > 0 && logical <= owner_bytes) {
-+            physical_cap = physical;
-+        } else if (logical > 0 && physical > logical) {
-+            physical_cap = static_cast<int64_t>(
-+                static_cast<long double>(physical) * owner_bytes / logical);
-+        }
-+        if (physical > physical_cap) {
-+            config.max_physical_bytes = physical_cap;
++    for (int64_t* cap : {&config.max_total_size, &config.max_physical_bytes}) {
++        if (*cap <= 0 || *cap > owner_bytes) {
++            *cap = owner_bytes;
 +            changed = true;
 +        }
 +    }
@@ -944,10 +928,10 @@ index c351956b..f2297e9a 100644
                 offset_allocator_backend_config_test.cpp)
 diff --git a/mooncake-store/tests/ssd_io_building_blocks_test.cpp b/mooncake-store/tests/ssd_io_building_blocks_test.cpp
 new file mode 100644
-index 00000000..3a145d23
+index 00000000..ebc5f7cb
 --- /dev/null
 +++ b/mooncake-store/tests/ssd_io_building_blocks_test.cpp
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,90 @@
 +#include <gtest/gtest.h>
 +
 +#include <atomic>
@@ -965,24 +949,31 @@ index 00000000..3a145d23
 +namespace mooncake {
 +namespace {
 +
-+TEST(SsdIoBuildingBlocks, OwnerBoundsADisabledPhysicalCap) {
++TEST(SsdIoBuildingBlocks, OwnerPhysicalAllowancesFitTheNodeBudget) {
++    // Two 64 GiB owners on a 128 GiB node, FIFO, 128 GiB logical cap, with
++    // and without an explicit 192 GiB physical overhang.
++    constexpr int64_t kGiB = int64_t{1} << 30;
++    for (int64_t physical : {192 * kGiB, int64_t{0}}) {
++        int64_t logical_sum = 0, physical_sum = 0;
++        for (int owner = 0; owner < 2; ++owner) {
++            BucketBackendConfig config;
++            config.eviction_policy = BucketEvictionPolicy::FIFO;
++            config.max_total_size = 128 * kGiB;
++            config.max_physical_bytes = physical;
++            EXPECT_TRUE(ClampBucketCapsToOwner(config, 64 * kGiB));
++            logical_sum += config.max_total_size;
++            physical_sum += config.max_physical_bytes;
++        }
++        EXPECT_EQ(logical_sum, 128 * kGiB) << physical;
++        EXPECT_EQ(physical_sum, 128 * kGiB) << physical;
++    }
++    // Caps already within the owner's bytes are kept.
 +    BucketBackendConfig config;
 +    config.eviction_policy = BucketEvictionPolicy::FIFO;
-+    config.max_total_size = 0;
-+    config.max_physical_bytes = 0;
-+    EXPECT_TRUE(ClampBucketCapsToOwner(config, 1000));
-+    EXPECT_EQ(config.max_total_size, 1000);
-+    EXPECT_EQ(config.max_physical_bytes, 1000);
-+    // An explicit physical cap keeps its overhang ratio.
-+    config.max_total_size = 2000;
-+    config.max_physical_bytes = 3000;
-+    EXPECT_TRUE(ClampBucketCapsToOwner(config, 1000));
-+    EXPECT_EQ(config.max_physical_bytes, 1500);
-+    // A logical cap within the owner's bytes keeps an explicit physical cap.
-+    config.max_total_size = int64_t{1} << 30;
-+    config.max_physical_bytes = INT64_MAX;
-+    EXPECT_FALSE(ClampBucketCapsToOwner(config, int64_t{2} << 30));
-+    EXPECT_EQ(config.max_physical_bytes, INT64_MAX);
++    config.max_total_size = kGiB;
++    config.max_physical_bytes = 3 * kGiB / 2;
++    EXPECT_FALSE(ClampBucketCapsToOwner(config, 2 * kGiB));
++    EXPECT_EQ(config.max_physical_bytes, 3 * kGiB / 2);
 +}
 +
 +TEST(SsdIoBuildingBlocks, WriterPoolSurvivesAFailedWorkerStart) {
