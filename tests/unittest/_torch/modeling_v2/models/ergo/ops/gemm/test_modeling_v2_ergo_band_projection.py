@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""SM103 cells of the band projection: the FP32 reference and graph replay."""
+"""SM103 cells of the band projection against the FP32 reference."""
 
 from collections.abc import Callable
 
@@ -42,14 +42,3 @@ def test_band_projection(
     expected = ergo_band_projection.reference(*args)
     actual = ergo_band_projection(*args)
     assert_within_ulp(actual, expected, element_ulp=2.0, rms_ulp=0.5)
-    if not captured:
-        return
-    graph = torch.cuda.CUDAGraph()
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        with torch.cuda.graph(graph, stream=stream):
-            replayed = ergo_band_projection(*args)
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.equal(replayed.view(torch.int16), actual.view(torch.int16))

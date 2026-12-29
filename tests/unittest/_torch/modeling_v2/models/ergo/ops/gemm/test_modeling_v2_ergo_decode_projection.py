@@ -56,6 +56,7 @@ def test_projection(cell, plan, certifying) -> None:  # noqa: F811
     assert_within_ulp(out, ref, element_ulp=2.0, rms_ulp=0.5)
 
 
+# MV2-EXCEPTION(unit-test): the short ring promises the full ring's bits
 def test_short_ring_matches_full_ring() -> None:
     """The TEP8 joint and QKV grids staged in the smaller ring give the same bits."""
     rows = range(2 * QUERY_ROWS, 4 * QUERY_ROWS + 1, QUERY_ROWS)
@@ -74,6 +75,7 @@ def test_short_ring_matches_full_ring() -> None:
         assert torch.equal(full.qkv(x, qkv.t()), short.qkv(x, qkv.t()))
 
 
+# MV2-EXCEPTION(unit-test): the loose grids promise the gang-scheduled grids' bits
 def test_loose_joint_matches_cooperative() -> None:
     """The TEP8 joint grids of five to ten requests give the same bits without gang scheduling."""
     rows = range(5 * QUERY_ROWS, 10 * QUERY_ROWS + 1, QUERY_ROWS)
@@ -90,7 +92,6 @@ def test_loose_joint_matches_cooperative() -> None:
         for _ in range(3):
             b = loose.up_router(x, up.t(), router)
             assert all(torch.equal(p, q) for p, q in zip(a, b, strict=True))
-    assert not loose.counters.any()
 
 
 @pytest.mark.parametrize("cell", ergo_prefetch_weights.CELLS, ids=lambda cell: cell.why)

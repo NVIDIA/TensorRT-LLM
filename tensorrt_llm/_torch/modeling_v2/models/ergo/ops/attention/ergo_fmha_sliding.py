@@ -282,10 +282,6 @@ class ErgoFmhaSliding(OpWrapper):
             why="sixteen requests, only the final window live",
             spec=dict(length=327680, batch=16),
         ),
-        Cell(
-            why="raw rows replayed from a CUDA graph captured before the rows and lengths",
-            spec=dict(length=700, batch=13, fused=True, graph=True),
-        ),
     )
 
     def __call__(

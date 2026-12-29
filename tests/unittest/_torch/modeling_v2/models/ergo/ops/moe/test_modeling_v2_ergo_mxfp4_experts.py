@@ -282,6 +282,7 @@ def test_certified_cells(
     _check(out[:tokens], ref[:tokens], call_args, cell.why[:48])
 
 
+# MV2-EXCEPTION(unit-test): preloading the route ids promises the same sums bit for bit
 @pytest.mark.parametrize("tokens", [9, 27, 36, 45, 72, 90])
 def test_preloaded_route_ids_match(
     tokens: int, expert_weights, expert_plans: Callable[..., DecodeExpertPlan]

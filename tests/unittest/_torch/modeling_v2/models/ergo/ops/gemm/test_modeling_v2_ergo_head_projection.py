@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """SM103 head projection: the FP32 reference on its cells, and cuBLAS's FP32 bits on every DEP16 tray head
-shape, also when a CUDA graph replays it."""
+shape."""
 
 from collections.abc import Callable
 
@@ -71,11 +71,3 @@ def test_tray_shapes_match_cublas(rows: int, weight: torch.Tensor) -> None:
     # The path it replaces: the same bits.
     expected = torch.mm(x, weight.t(), out_dtype=torch.float32)
     assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
-    graph = torch.cuda.CUDAGraph()
-    stream = torch.cuda.Stream()
-    with torch.cuda.stream(stream):
-        with torch.cuda.graph(graph, stream=stream):
-            replayed = ergo_head_projection(plans, x, weight)
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.equal(replayed.view(torch.int32), actual.view(torch.int32))

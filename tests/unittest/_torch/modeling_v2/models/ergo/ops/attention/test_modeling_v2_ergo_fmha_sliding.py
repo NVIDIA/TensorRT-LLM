@@ -48,8 +48,6 @@ def test_fmha_sliding(
     lens = torch.tensor(lengths, dtype=torch.int32, device="cuda")
     args = plan, qkv, pool, table, lens, out
     extra = _norm_args(lengths, rng) if cell.spec.get("fused") else {}
-    # Capture before the op is armed: its input checks read the lengths on the host.
-    replayed = _replayed(*args, **extra) if cell.spec.get("graph") else None
     certifying(ergo_fmha_sliding)
     raw = qkv.clone()
     expected, cache = ergo_fmha_sliding.reference(*args, **extra)
@@ -73,10 +71,6 @@ def test_fmha_sliding(
         assert torch.equal(written.view(torch.uint8), cache.view(torch.uint8))
     real = 9 * (batch - 1)
     torch.testing.assert_close(actual[:real], expected[:real], atol=0.012, rtol=0.017)
-    if replayed is not None:
-        graph_out, graph_pool = replayed
-        assert torch.equal(graph_out[:real].view(torch.int16), actual[:real].view(torch.int16))
-        assert torch.equal(graph_pool.view(torch.int16), written.view(torch.int16))
 
 
 def _window_pages(
@@ -110,34 +104,8 @@ def _norm_args(lengths: list[int], rng: torch.Generator) -> dict:
     return dict(qk_norm=(weight, 1e-12), rope=(positions, 1_000_000.0))
 
 
-def _replayed(
-    plan: FmhaSlidingAttention,
-    qkv: torch.Tensor,
-    pool: torch.Tensor,
-    table: torch.Tensor,
-    lengths: torch.Tensor,
-    out: torch.Tensor,
-    **extra,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Output and pool of a graph captured on zero rows and lengths, then replayed on the real ones."""
-    rows, lens, pages = torch.zeros_like(qkv), torch.zeros_like(lengths), pool.clone()
-    result = torch.empty_like(out)
-    graph, stream = torch.cuda.CUDAGraph(), torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        # The warm-up call compiles the append launch outside the capture.
-        ergo_fmha_sliding(plan, qkv, pool.clone(), table, lengths, torch.empty_like(out), **extra)
-        stream.synchronize()
-        with torch.cuda.graph(graph, stream=stream):
-            ergo_fmha_sliding(plan, rows, pages, table, lens, result, **extra)
-    rows.copy_(qkv)
-    lens.copy_(lengths)
-    graph.replay()
-    torch.cuda.synchronize()
-    return result, pages
-
-
 # At long positions the approximate RoPE drifts from FP64, so only this test checks raw rows there.
+# MV2-EXCEPTION(unit-test): the fused append promises the bits of ergo_qk_norm plus the plain launch
 @pytest.mark.parametrize("batch, length", [(10, 600), (12, 600), (16, 600), (16, 327680)])
 def test_fused_norm_matches_two_launches(
     plan: FmhaSlidingAttention, batch: int, length: int

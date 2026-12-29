@@ -304,6 +304,7 @@ def tep8_sliding_plans() -> tuple[SlidingAttention, SlidingAttention]:
     return plain, fused
 
 
+# MV2-EXCEPTION(unit-test): the fused plan promises the bits of ergo_qk_norm plus the plain plan
 @pytest.mark.parametrize(
     "lengths",
     [
