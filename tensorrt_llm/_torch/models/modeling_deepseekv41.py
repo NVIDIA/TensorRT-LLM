@@ -4742,6 +4742,7 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
             merge_tuned_tactics_across_ranks=True,
             decode_batch_at_graph_cap=True,
             autotune_full_generation_batch=True,
+            ctx_pass_pairing=True,
         )
 
     def __pp_init__(self) -> None:

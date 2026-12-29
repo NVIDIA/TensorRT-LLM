@@ -304,6 +304,8 @@ class KVCacheV2Scheduler(RequestScheduler):
     _ctx_decoder_held = False
     # A positive forward limit enables overlap prefetch.
     _prefetch_batch_size = 0
+    # Not-started context requests the pass pairer runs after the others this pass; empty without a pairer.
+    _ctx_pair_deferred: frozenset[int] | set[int] = frozenset()
     # Decoder-tail batching bounds (ctx_decoder_batch.py); the installed batcher sets the model's.
     _ctx_decoder_policy = ctx_decoder_batch.DEFAULT_POLICY
     # A failed context allocation closed deferred KV caches (RuntimeHooks.defer_context_only_release):
