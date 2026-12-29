@@ -499,6 +499,9 @@ class Glm5NextVisionModel(nn.Module, MultimodalEncoderMixin):
             },
             output_specs={"x": 0},
             config=config,
+            world_size=1
+            if self.model_config.mapping.enable_attention_dp
+            else self.model_config.mapping.tp_size,
         )
 
     def _encoder_graph_fn(

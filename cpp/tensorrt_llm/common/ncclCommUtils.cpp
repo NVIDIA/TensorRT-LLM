@@ -110,7 +110,7 @@ std::shared_ptr<ncclComm_t> getComm(std::set<int> const& group)
 
 std::shared_ptr<ncclComm_t> getComm(std::set<int> const& group, int minCtas)
 {
-    common::getEnvNcclGraphPolicy();
+    auto const graphPolicy = common::getEnvNcclGraphPolicy();
     auto const hostPg = useMPI() ? nullptr : pg_utils::get_world_pg();
     TLLM_CHECK_WITH_INFO(useMPI() || hostPg != nullptr, "Host process group is not initialized");
     auto const rank = useMPI() ? COMM_SESSION.getRank() : hostPg->getRank();
@@ -201,6 +201,10 @@ std::shared_ptr<ncclComm_t> getComm(std::set<int> const& group, int minCtas)
     if (minCtas > 0)
     {
         config.minCTAs = minCtas;
+    }
+    if (graphPolicy == common::NcclGraphPolicy::kSync)
+    {
+        config.graphUsageMode = 1;
     }
     NCCLCHECK_THROW(ncclCommInitRankConfig(ncclComm.get(), group.size(), id, groupRank, &config));
     // With NCCL_RUNTIME_CONNECT=0 (set above) NCCL allocates its connection buffers here and reports no size.

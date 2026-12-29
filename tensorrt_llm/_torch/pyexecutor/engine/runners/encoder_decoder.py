@@ -413,6 +413,7 @@ class EncoderStage(EncoderMixin):
     def _execute_prepared(self, prepared: EncoderPreparedInputs) -> torch.Tensor:
         key = prepared.graph_key
         if key is None:
+            self._synchronize_encoder_forward_transition(graph=False)
             return self._forward_encoder_stack(prepared.kwargs)
 
         graph_runner = self._encoder_cuda_graph_runner

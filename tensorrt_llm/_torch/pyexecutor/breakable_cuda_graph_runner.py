@@ -537,10 +537,21 @@ class BreakableCUDAGraphRunner:
         )
         return self._outputs[num_tokens]
 
-    def execute(self, num_tokens: int, outer_forward: Callable[[], Any]) -> Any:
+    def execute(
+        self,
+        num_tokens: int,
+        outer_forward: Callable[[], Any],
+        *,
+        before_eager_fallback: Optional[Callable[[], None]] = None,
+        after_graph_replay: Optional[Callable[[], None]] = None,
+    ) -> Any:
         """Patch the body with replay while preserving the outer forward.
         this function reuse DecoderRunner._forward_step to set flags.
-        and just patch the body model forward"""
+        and just patch the body model forward.
+
+        Invoke the fallback callback before mismatched inputs run eagerly.
+        Invoke the replay callback before the outer forward resumes eager work.
+        """
         if self._state != BreakableCUDAGraphRunnerState.IDLE:
             raise RuntimeError(f"Cannot execute BCG while runner is {self._state.value}")
         if num_tokens not in self._graphs:
@@ -569,6 +580,8 @@ class BreakableCUDAGraphRunner:
                         f"eagerly because {reason} (logged once per token bucket)",
                         key=f"breakable_prefill_eager_fallback_{num_tokens}",
                     )
+                    if before_eager_fallback is not None:
+                        before_eager_fallback()
                     return original_forward(**inputs)
                 _copy_inputs(static_inputs, inputs, buffer_inputs)
                 kwargs = static_inputs
@@ -576,7 +589,10 @@ class BreakableCUDAGraphRunner:
             if self._prepare_replay is not None:
                 # After the engine's in-place input corrections, as an eager body sees them.
                 self._prepare_replay(kwargs)
-            return self.replay(num_tokens)
+            output = self.replay(num_tokens)
+            if after_graph_replay is not None:
+                after_graph_replay()
+            return output
 
         self._state = BreakableCUDAGraphRunnerState.REPLAY
         self.layer_model.forward = replay_forward
