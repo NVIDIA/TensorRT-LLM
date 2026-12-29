@@ -170,7 +170,12 @@ To route to `ModelingV2Glm53FlashNvfp4Sm10xTp4`, match these requirements:
 * Set `max_batch_size` to `256` or less. Set `max_num_tokens` to a multiple of `4`. Keep `kv_cache_config.enable_kv_pool_rebalance: false` (the default).
 * Omit `speculative_config`, or enable one-model MTP with `max_draft_len: 3` and no guided decoding.
 
-Under `modeling_v2: auto`, an unsupported configuration falls back to the SM100 default targets on B200 or to built-in `Glm5NextVLM` on B300. Set `modeling_v2: require` to fail at startup instead of falling back. Keep `disable_mm_encoder: true` for text-only serving so any fallback to `Glm5NextVLM` starts with the bundled Transformers version.
+When a configuration does not satisfy the TP4 target requirements, routing behavior depends on the GPU and `modeling_v2`:
+
+* On B200 (SM100), single-stage deployments (`--pp_size 1`, `--cp_size 1`) with supported speculation route to an SM100 default Modeling V2 target when TP4 declines them. Configurations such as `--pp_size 2` or unsupported speculation raise `NoTarget` and fall back to built-in `Glm5NextVLM` under `modeling_v2: auto`.
+* On B300 (SM103), NVFP4 has only the TP4 target, so any unmet requirement raises `NoTarget` and falls back to `Glm5NextVLM` under `modeling_v2: auto`.
+* `modeling_v2: require` blocks fallback to built-in `Glm5NextVLM`, not routing between Modeling V2 targets. On B200, leaving `tokens_per_block` at `32` still starts on an SM100 default target and logs `routing to the sm100 default targets`.
+* Keep `disable_mm_encoder: true` for text-only serving so any fallback to `Glm5NextVLM` starts with the bundled Transformers version.
 
 ```bash
 cat > /tmp/config_nvfp4.yml <<EOF
