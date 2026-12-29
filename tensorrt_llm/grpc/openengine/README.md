@@ -174,15 +174,24 @@ preferences. Setting only `fps` or `num_frames` on a request resets the other
 to its loader default. Valid video options have no effect without video.
 The request can lower the server's `max_decoded_frame_bytes` limit but cannot raise it.
 
-OpenEngine always supplies a memory budget. With a byte limit or a memory
-reserver, the loader rejects selections above 32,768 frames or the applicable
-buffer limit. Without either, the loader imposes no fixed index limit.
+OpenEngine always sets a budget for decoded frames. This budget does
+not limit memory use by the model's processor.
+As on the HTTP route, a request can lift the server's `num_frames` and
+`fps` caps. Limit `extra["media_io_kwargs"]["video"]` on requests from
+untrusted clients before they reach the server.
+
+With a byte limit or a memory reserver, the loader rejects selections
+above 32,768 frames or the applicable buffer limit.
+Without either, the loader imposes no fixed index limit.
 It checks the uniform count before allocating indices. A model can select
 fewer frames than the request allows. The loader bounds that selection and
 checks the decoded dimensions again before allocating the frame buffer.
 
-For disaggregated serving, configure the same server video options on both
-workers. Prefill (`context_only`) returns `UNIMPLEMENTED` if a request
+For every schedule style, set the same video options, including
+`enable_fast_seek`, on the context and generation servers.
+Upgrade both roles together because earlier releases ignore
+`--media_io_kwargs` on the OpenEngine route.
+Prefill (`context_only`) returns `UNIMPLEMENTED` if a request
 contains video and a nonempty `video` options object. Decode with
 `kv.session` ignores `extra["media_io_kwargs"]`. It reuses the prefill
 preparation when available or reloads the media with server defaults.

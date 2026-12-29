@@ -692,8 +692,11 @@ then reuse KV from the other decode. The handoff does not compare how the two
 servers decoded a video. Leave `enable_fast_seek` off in a `generation_first`
 deployment that cannot accept this.
 
-OpenEngine servers apply `--media_io_kwargs`. For `generation_first`, set
-the same video options, including `enable_fast_seek`, on both roles.
+OpenEngine servers apply `--media_io_kwargs`.
+For every schedule style, set the same video options, including
+`enable_fast_seek`, on the context and generation servers.
+Upgrade both roles together because earlier releases ignore
+`--media_io_kwargs` on the OpenEngine route.
 
 Servers that use `--grpc-protocol smg` and servers that
 `trtllm-serve disaggregated_mpi_worker` launches ignore `--media_io_kwargs`.
