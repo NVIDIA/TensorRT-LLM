@@ -987,7 +987,7 @@ def _probe_fused_audio_activation_parity(
                     f"MiniMax-H3 audio VAE: skipping fused Activation1d (probe max_err={max_err:.3e})."
                 )
                 return False
-    except (RuntimeError, ValueError, TypeError, OSError) as exc:
+    except (RuntimeError, ValueError, OSError) as exc:
         logger.warning(
             f"MiniMax-H3 audio VAE: fused Activation1d probe failed ({exc!r}); skipping."
         )

@@ -481,7 +481,7 @@ def _calibrate_rank_phase_a_ms(
             del _run_probe
             del x, w_gu_t, w_qkv_t, x_ff, x_out, w_down_t, w_out_t, o_gu, o_qkv, o_k
             torch.cuda.empty_cache()
-    except (RuntimeError, OSError, ValueError, TypeError) as exc:
+    except (RuntimeError, OSError, ValueError) as exc:
         local_err = str(exc)
 
     steady_batches = (

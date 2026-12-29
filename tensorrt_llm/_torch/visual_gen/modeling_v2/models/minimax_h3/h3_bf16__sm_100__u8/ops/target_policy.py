@@ -35,9 +35,6 @@ class H3TargetPolicy:
     default_vae_d64_fa4_clc: bool = False
     default_vae_rank0_output_only: bool = False
     default_te_attn_replicated: bool = False
-    default_audio_vae_graph_off: bool = False
-    default_video_vae_graph_off: bool = False
-    default_te_graph_off: bool = False
     default_te_fp32_partials: bool = False
     default_asym_shard: bool = False
     default_step44_prewarm_all: bool = False

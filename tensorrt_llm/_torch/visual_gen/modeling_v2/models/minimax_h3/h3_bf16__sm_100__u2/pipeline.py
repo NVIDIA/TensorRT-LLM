@@ -548,13 +548,16 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
         transformer = getattr(self, "transformer", None)
         if transformer is not None:
             rebal = getattr(transformer, "_online_rebal", None)
-            if rebal is not None and hasattr(rebal, "current_split"):
+            current_split = getattr(rebal, "current_split", None)
+            if callable(current_split):
                 try:
-                    m0, m1 = rebal.current_split()
-                    if int(m0) > 0 and int(m1) > 0:
-                        lvl = getattr(rebal, "level", 0)
-                        return float(m0) / float(m1), f"online_rebal_L{lvl}"
-                except (AttributeError, TypeError, ValueError, RuntimeError):
+                    split = current_split()
+                    if isinstance(split, (tuple, list)) and len(split) == 2:
+                        m0, m1 = split
+                        if int(m0) > 0 and int(m1) > 0:
+                            lvl = getattr(rebal, "level", 0)
+                            return float(m0) / float(m1), f"online_rebal_L{lvl}"
+                except (ValueError, RuntimeError):
                     pass
         return None, ""
 

@@ -57,7 +57,6 @@ from ..kernels.vae_rmsnorm_cute import (
     vae_scale_res_add_cute,
     vae_scale_res_layernorm_fp16_cute,
     vae_scale_res_rmsnorm_cute,
-    vae_scale_res_rmsnorm_cute_with_mode,
     vae_unpatchify_fp16_cute,
     warmup_vae_rmsnorm_cute,
 )
@@ -330,10 +329,9 @@ class H3VaeScaleResAdd(OpWrapper):
     )
 
     def __call__(self, x: torch.Tensor, a: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-        if vae_rmsnorm_mode_name() in (
-            "cute_v8_2warp",
-            "cute_v8_1warp",
-        ) and can_use_vae_scale_res_add_cute_static(x, a, scale):
+        if vae_rmsnorm_mode_name() == "cute_v8_2warp" and can_use_vae_scale_res_add_cute_static(
+            x, a, scale
+        ):
             return vae_scale_res_add_cute(x, a, scale)
         return apply_vae_scale_resid_add(x, a, scale)
 
@@ -356,10 +354,9 @@ class H3VaeRmsNorm(OpWrapper):
     )
 
     def __call__(self, x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-        if vae_rmsnorm_mode_name() in (
-            "cute_v8_2warp",
-            "cute_v8_1warp",
-        ) and can_use_vae_rmsnorm_cute_static(x, weight, eps):
+        if vae_rmsnorm_mode_name() == "cute_v8_2warp" and can_use_vae_rmsnorm_cute_static(
+            x, weight, eps
+        ):
             return vae_rmsnorm_cute(x, weight, eps)
         return apply_vae_rmsnorm_fp16(x, weight, eps)
 
@@ -998,10 +995,6 @@ class H3VaeScaleResRmsNormFast(OpWrapper):
             x, a, scale, weight, eps
         ):
             return vae_scale_res_rmsnorm_cute(x, a, scale, weight, eps)
-        if mode == "cute_v8_1warp" and can_use_vae_scale_res_rmsnorm_cute_static(
-            x, a, scale, weight, eps
-        ):
-            return vae_scale_res_rmsnorm_cute_with_mode(x, a, scale, weight, eps, impl="1warp")
         return apply_vae_scale_resid_rmsnorm_fp16_fast(x, a, scale, weight, eps)
 
     def reference(
@@ -1258,12 +1251,8 @@ class H3VaePrologueCatRmsNorm(OpWrapper):
         reg_tokens: torch.Tensor,
         weight: torch.Tensor,
         eps: float,
-        *,
-        use_bf16_residual: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return vae_prologue_cat_rmsnorm_cute(
-            proj_in_out, reg_tokens, weight, eps, use_bf16_residual
-        )
+        return vae_prologue_cat_rmsnorm_cute(proj_in_out, reg_tokens, weight, eps)
 
     def reference(
         self,
@@ -1271,17 +1260,12 @@ class H3VaePrologueCatRmsNorm(OpWrapper):
         reg_tokens: torch.Tensor,
         weight: torch.Tensor,
         eps: float,
-        *,
-        use_bf16_residual: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         batch_size = proj_in_out.shape[0]
         reg_exp = reg_tokens.expand(batch_size, -1, -1)
         cls_zero = torch.zeros_like(proj_in_out[:, :1, :])
-        x_full = torch.cat([proj_in_out, reg_exp, cls_zero], dim=1)
-        out_res_dtype = torch.bfloat16 if use_bf16_residual else torch.float32
-        x_res = x_full.to(out_res_dtype)
-        xf = x_res.float()
-        norm = (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps) * weight.float()).to(
+        x_res = torch.cat([proj_in_out, reg_exp, cls_zero], dim=1).to(torch.float32)
+        norm = (x_res * torch.rsqrt(x_res.pow(2).mean(-1, keepdim=True) + eps) * weight.float()).to(
             torch.float16
         )
         return x_res, norm
@@ -1292,10 +1276,7 @@ class H3VaePrologueCatRmsNorm(OpWrapper):
         reg_tokens: torch.Tensor,
         weight: torch.Tensor,
         eps: float,
-        *,
-        use_bf16_residual: bool = False,
     ) -> None:
-        del use_bf16_residual
         assert proj_in_out.is_cuda and proj_in_out.ndim == 3
         assert (
             reg_tokens.is_cuda

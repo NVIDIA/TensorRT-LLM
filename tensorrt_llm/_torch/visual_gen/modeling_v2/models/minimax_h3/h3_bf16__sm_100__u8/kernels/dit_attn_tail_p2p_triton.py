@@ -670,97 +670,6 @@ def prewarm_tail_p2p(device: torch.device, *, heads: int = 7) -> bool:
     return True
 
 
-def dit_attn_tail_p2p_cpu_ref(
-    q_tasks: list[torch.Tensor],
-    k_tasks: list[torch.Tensor],
-    v_tasks: list[torch.Tensor],
-    dst_global_heads: list[int],
-    peer_out_buffers: list[torch.Tensor],
-    peer_offsets: list[int],
-    *,
-    s_main: int,
-    eff_q: int,
-    pad_end: int,
-    num_splits: int = 8,
-) -> None:
-    """Pure-CPU exact algorithmic mirror of the 2-stage Split-KV P2P tail kernel.
-
-    Used by ``test_cpu_v9.py`` to verify exact split-KV online softmax reduction, peer offset
-    routing across arbitrary asymmetric shard boundaries, and exact ``[eff_q, pad_end)`` zero-pad.
-    """
-    tail_rows = int(eff_q) - int(s_main)
-    if tail_rows <= 0:
-        return
-    assert len(peer_out_buffers) == len(peer_offsets)
-    world_size = len(peer_offsets)
-
-    def _route_row(g_row: int) -> tuple[int, int]:
-        p_idx = 0
-        p_off = peer_offsets[0]
-        for k in range(1, world_size):
-            if g_row >= peer_offsets[k]:
-                p_idx = k
-                p_off = peer_offsets[k]
-        return p_idx, g_row - p_off
-
-    for q_t, k_t, v_t, g_head in zip(q_tasks, k_tasks, v_tasks, dst_global_heads):
-        # q_t: [tail_rows, D], k_t/v_t: [eff_k, D]
-        eff_k = int(k_t.shape[0])
-        total_n_tiles = (eff_k + _BLOCK_N - 1) // _BLOCK_N
-        tiles_per_split = (total_n_tiles + num_splits - 1) // num_splits
-
-        part_m = torch.full((num_splits, tail_rows), float("-inf"), dtype=torch.float32)
-        part_l = torch.zeros((num_splits, tail_rows), dtype=torch.float32)
-        part_o = torch.zeros((num_splits, tail_rows, HEAD_DIM), dtype=torch.float32)
-
-        q_f32 = q_t.to(torch.float32)
-        for s_id in range(num_splits):
-            n_start = s_id * tiles_per_split * _BLOCK_N
-            n_end = min(eff_k, (s_id + 1) * tiles_per_split * _BLOCK_N)
-            if n_start >= n_end:
-                continue
-            m_i = torch.full((tail_rows,), float("-inf"), dtype=torch.float32)
-            l_i = torch.zeros((tail_rows,), dtype=torch.float32)
-            acc = torch.zeros((tail_rows, HEAD_DIM), dtype=torch.float32)
-            for n_pos in range(n_start, n_end, _BLOCK_N):
-                n_hi = min(n_end, n_pos + _BLOCK_N)
-                k_blk = k_t[n_pos:n_hi].to(torch.float32)
-                v_blk = v_t[n_pos:n_hi].to(torch.float32)
-                scores = (q_f32 @ k_blk.transpose(0, 1)) * SCALE_LOG2
-                m_ij = scores.max(dim=1).values
-                m_new = torch.maximum(m_i, m_ij)
-                alpha = torch.where(
-                    m_i > float("-inf"), torch.exp2(m_i - m_new), torch.zeros_like(m_i)
-                )
-                p = torch.exp2(scores - m_new.unsqueeze(1))
-                l_i = l_i * alpha + p.sum(dim=1)
-                acc = acc * alpha.unsqueeze(1) + (p.to(torch.bfloat16).to(torch.float32) @ v_blk)
-                m_i = m_new
-            part_m[s_id] = m_i
-            part_l[s_id] = l_i
-            part_o[s_id] = acc
-
-        # Stage 2: exact FP32 split reduction + P2P scatter
-        m_global = part_m.max(dim=0).values
-        w = torch.where(
-            part_m > float("-inf"),
-            torch.exp2(part_m - m_global.unsqueeze(0)),
-            torch.zeros_like(part_m),
-        )
-        l_sum = (w * part_l).sum(dim=0)
-        o_sum = (w.unsqueeze(2) * part_o).sum(dim=0)
-        inv_l = torch.where(l_sum > 0.0, 1.0 / l_sum, torch.zeros_like(l_sum))
-        out_bf16 = (o_sum * inv_l.unsqueeze(1)).to(torch.bfloat16)
-
-        for row_idx in range(tail_rows):
-            p_idx, local_r = _route_row(int(s_main) + row_idx)
-            peer_out_buffers[p_idx][local_r, g_head, :] = out_bf16[row_idx]
-
-        for g_row in range(int(eff_q), int(pad_end)):
-            p_idx, local_r = _route_row(g_row)
-            peer_out_buffers[p_idx][local_r, g_head, :].zero_()
-
-
 __all__ = [
     "CLUSTER_M",
     "DEFAULT_MAX_TAIL_ROWS",
@@ -769,7 +678,6 @@ __all__ = [
     "SCALE",
     "SCALE_LOG2",
     "TailP2PWorkspace",
-    "dit_attn_tail_p2p_cpu_ref",
     "get_tail_compile_stats",
     "get_tail_p2p_workspace",
     "launch_dit_attn_tail_p2p",

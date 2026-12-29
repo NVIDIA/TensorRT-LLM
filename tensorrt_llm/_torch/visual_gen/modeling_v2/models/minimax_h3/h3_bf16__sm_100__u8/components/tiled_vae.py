@@ -46,7 +46,6 @@ from ..ops.vae import (
 # Share of the memory available at decode time that the tiles of one decoder call may occupy.
 TILE_DECODE_MEMORY_FRACTION = 0.75
 _VAE_STITCH_LUT_CACHE_MAX = 16
-_VAE_CG_CACHE_MAX = 16
 
 
 def _env_vae_tile_rebalance_enabled() -> bool:
@@ -232,8 +231,8 @@ def _solve_silicon_aware_tile_counts(
 
     For each fixed ``(cap_s, n_audio)``, greedy increment of ``argmin_r (n_r + 1) * t_r`` is
     provably globally minimax-optimal over integer partitions. Sweeping ``cap_s`` up to
-    ``upper_slots`` (controlled by ``max_slots_cap``, ``unconstrained``, ``max_extra_slots``,
-    or ``H3_R4_VAE_MAX_EXTRA`` / ``TLLM_H3_VAE_TILE_MAX_EXTRA_SLOTS``) guarantees monotonic
+    ``upper_slots`` (controlled by ``max_slots_cap``, ``unconstrained``, and ``max_extra_slots``)
+    guarantees monotonic
     critical-path improvement (including exact ``ag_per_slot * max_r(n_r)`` slot padding cost).
 
     Every rank calls this pure deterministic function on the identical all-gathered timing
@@ -500,11 +499,6 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
 
     def cleanup(self, *, clear_compiled: bool = True) -> None:
         """Release private Video VAE CUDA graphs, pool handles, capture stream, and stitch LUTs."""
-        cg_cache = getattr(self, "_vae_cg_cache", None)
-        if cg_cache is not None:
-            cg_cache.clear()
-        self._vae_cg_pool = None
-        self._vae_cg_stream = None
         lut_cache = getattr(self, "_vae_stitch_box_lut_cache", None)
         if lut_cache is not None:
             lut_cache.clear()
@@ -660,61 +654,14 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         autocast_dtype: torch.dtype | None,
         kept_ranges: tuple[tuple[int, int], ...],
     ) -> None:
-        """Prewarm direct decoder (graph-off target) or capture CUDA graphs (default pipeline)."""
-        if get_target_policy().default_video_vae_graph_off:
-            if device.type != "cuda" or torch.is_grad_enabled() or not needed_batch_sizes:
-                return
-            warmed = getattr(self, "_vae_direct_warm_keys", None)
-            if warmed is None:
-                warmed = set()
-                self._vae_direct_warm_keys = warmed
-            ac_dtype = autocast_dtype if autocast_dtype is not None else torch.float16
-            for b_sz in needed_batch_sizes:
-                key = self._decoder_graph_key(
-                    b_sz,
-                    channels,
-                    t_clip_lat,
-                    h_lat,
-                    w_lat,
-                    dtype,
-                    device,
-                    autocast_enabled,
-                    autocast_dtype,
-                    kept_ranges,
-                )
-                if key is None or key in warmed:
-                    continue
-                # Preserve direct-body prewarming before asynchronous VAE waves.
-                torch.cuda.synchronize(device)
-                sample = torch.zeros(
-                    (b_sz, channels, t_clip_lat, h_lat, w_lat), dtype=dtype, device=device
-                )
-                with (
-                    torch.inference_mode(),
-                    torch.autocast(device_type="cuda", dtype=ac_dtype, enabled=autocast_enabled),
-                    vae_fast_decode_context(True),
-                ):
-                    for _ in range(2):
-                        _extract_kept_frames(
-                            self.decoder(self.post_quant_conv(sample)), kept_ranges
-                        )
-                torch.cuda.synchronize(device)
-                warmed.add(key)
+        """Prewarm direct Video VAE decoder waves for the graph-off u8 target."""
+        if device.type != "cuda" or torch.is_grad_enabled() or not needed_batch_sizes:
             return
-        if (
-            device.type != "cuda"
-            or torch.is_grad_enabled()
-            or torch.cuda.is_current_stream_capturing()
-            or not needed_batch_sizes
-        ):
-            return
-
-        cache = getattr(self, "_vae_cg_cache", None)
-        if cache is None:
-            cache = {}
-            self._vae_cg_cache = cache
-
-        missing: list[tuple[int, tuple]] = []
+        warmed = getattr(self, "_vae_direct_warm_keys", None)
+        if warmed is None:
+            warmed = set()
+            self._vae_direct_warm_keys = warmed
+        ac_dtype = autocast_dtype if autocast_dtype is not None else torch.float16
         for b_sz in needed_batch_sizes:
             key = self._decoder_graph_key(
                 b_sz,
@@ -728,69 +675,21 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
                 autocast_dtype,
                 kept_ranges,
             )
-            if key is not None and key not in cache:
-                missing.append((b_sz, key))
-        if not missing:
-            return
-
-        if len(cache) + len(missing) > _VAE_CG_CACHE_MAX:
-            cache.clear()
-
-        pool = getattr(self, "_vae_cg_pool", None)
-        if pool is None:
-            pool = torch.cuda.graph_pool_handle()
-            self._vae_cg_pool = pool
-
-        capture_stream = getattr(self, "_vae_cg_stream", None)
-        if capture_stream is None or capture_stream.device != device:
-            capture_stream = torch.cuda.Stream(device=device)
-            self._vae_cg_stream = capture_stream
-
-        # Ensure all streams are idle during one-time warmup graph capture.
-        torch.cuda.synchronize(device)
-
-        ac_dtype = autocast_dtype if autocast_dtype is not None else torch.float16
-        for b_sz, key in missing:
-            try:
-                static_in = torch.zeros(
-                    (b_sz, channels, t_clip_lat, h_lat, w_lat),
-                    dtype=dtype,
-                    device=device,
-                )
-                with (
-                    torch.inference_mode(),
-                    torch.cuda.stream(capture_stream),
-                    torch.autocast(device_type="cuda", dtype=ac_dtype, enabled=autocast_enabled),
-                    vae_fast_decode_context(True),
-                ):
-                    for _ in range(2):
-                        _extract_kept_frames(
-                            self.decoder(self.post_quant_conv(static_in)), kept_ranges
-                        )
-                capture_stream.synchronize()
-
-                graph = torch.cuda.CUDAGraph()
-                with (
-                    torch.inference_mode(),
-                    torch.cuda.graph(graph, pool=pool, stream=capture_stream),
-                    torch.autocast(device_type="cuda", dtype=ac_dtype, enabled=autocast_enabled),
-                    vae_fast_decode_context(True),
-                ):
-                    static_out = _extract_kept_frames(
-                        self.decoder(self.post_quant_conv(static_in)), kept_ranges
-                    )
-                capture_stream.synchronize()
-                cache[key] = (graph, static_in, static_out)
-                logger.info(
-                    f"MiniMax-H3 Video VAE: captured CUDA graph for wave batch={b_sz} "
-                    f"latent={tuple(static_in.shape)} -> kept={tuple(static_out.shape)}."
-                )
-            except (RuntimeError, OSError, ValueError, TypeError) as exc:
-                logger.warning(
-                    f"MiniMax-H3 Video VAE CUDA graph capture failed for batch={b_sz} ({exc}); "
-                    "falling back to eager/compiled wave execution."
-                )
-                cache[key] = False
+            if key is None or key in warmed:
+                continue
+            torch.cuda.synchronize(device)
+            sample = torch.zeros(
+                (b_sz, channels, t_clip_lat, h_lat, w_lat), dtype=dtype, device=device
+            )
+            with (
+                torch.inference_mode(),
+                torch.autocast(device_type="cuda", dtype=ac_dtype, enabled=autocast_enabled),
+                vae_fast_decode_context(True),
+            ):
+                for _ in range(2):
+                    _extract_kept_frames(self.decoder(self.post_quant_conv(sample)), kept_ranges)
+            torch.cuda.synchronize(device)
+            warmed.add(key)
 
     def _run_decoder_wave(
         self,
@@ -799,32 +698,8 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         autocast_enabled: bool,
         autocast_dtype: torch.dtype | None,
     ) -> torch.Tensor:
-        """Decode one wave directly (graph-off target) or via cached CUDA graph (default pipeline)."""
-        if get_target_policy().default_video_vae_graph_off:
-            with vae_fast_decode_context(True):
-                return _extract_kept_frames(
-                    self.decoder(self.post_quant_conv(batch_z)), kept_ranges
-                )
-        cache = getattr(self, "_vae_cg_cache", None)
-        if cache:
-            key = self._decoder_graph_key(
-                int(batch_z.shape[0]),
-                int(batch_z.shape[1]),
-                int(batch_z.shape[2]),
-                int(batch_z.shape[3]),
-                int(batch_z.shape[4]),
-                batch_z.dtype,
-                batch_z.device,
-                autocast_enabled,
-                autocast_dtype,
-                kept_ranges,
-            )
-            entry = cache.get(key) if key is not None else None
-            if entry and entry is not False:
-                graph, static_in, static_out = entry
-                static_in.copy_(batch_z)
-                graph.replay()
-                return static_out
+        """Decode one wave directly without CUDA graph capture."""
+        del autocast_enabled, autocast_dtype
         with vae_fast_decode_context(True):
             return _extract_kept_frames(self.decoder(self.post_quant_conv(batch_z)), kept_ranges)
 

@@ -294,12 +294,16 @@ def _peer_atomics_error(group: dist.ProcessGroup, device: torch.device) -> str:
             if dst is None:
                 return f"rank {rank} GPU not visible locally; CE requires single-node P2P"
             if src != dst:
-                err, supported = cudart.cudaDeviceGetP2PAttribute(
-                    cudart.cudaDeviceP2PAttr.cudaDevP2PAttrNativeAtomicSupported, src, dst
+                get_p2p_attr = getattr(cudart, "cudaDeviceGetP2PAttribute", None)
+                attr_enum = getattr(cudart, "cudaDeviceP2PAttr", None)
+                if get_p2p_attr is None or attr_enum is None:
+                    return "cudaDeviceGetP2PAttribute unavailable"
+                err, supported = get_p2p_attr(
+                    attr_enum.cudaDevP2PAttrNativeAtomicSupported, src, dst
                 )
                 if int(err) != 0 or not supported:
                     return f"native peer atomics unavailable to rank {rank}"
-    except (ImportError, AttributeError, RuntimeError, ValueError) as exc:
+    except (ImportError, RuntimeError, ValueError) as exc:
         return f"cannot query native peer atomics: {exc}"
     return ""
 

@@ -64,8 +64,6 @@ from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 
 from ..runtime_state import ensure_u8_runtime_state, get_u8_runtime_state
 
-_upstream_target_matches = None
-
 M = 128
 N = 128
 D = 128
@@ -124,8 +122,6 @@ _ARCH_PREFIXES_BY_CAPABILITY = {
 
 def cute_dsl_target_matches(capability: tuple[int, int]) -> bool:
     """Check whether the active CuTe-DSL compilation target matches ``capability``."""
-    if _upstream_target_matches is not None:
-        return bool(_upstream_target_matches(capability))
     if not IS_CUTLASS_DSL_AVAILABLE:
         return False
     prefixes = _ARCH_PREFIXES_BY_CAPABILITY.get(capability)
@@ -214,50 +210,6 @@ if IS_CUTLASS_DSL_AVAILABLE:
         )
 
     @dsl_user_op
-    def atomic_add_global_i32(addr: Int64, value: Int32, *, loc=None, ip=None) -> Int32:
-        out = llvm.inline_asm(
-            T.i32(),
-            [addr.ir_value(loc=loc, ip=ip), value.ir_value(loc=loc, ip=ip)],
-            "atom.global.relaxed.gpu.add.s32 $0, [$1], $2;",
-            "=r,l,r",
-            has_side_effects=True,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-        return Int32(out)
-
-    @dsl_user_op
-    def st_global_release_i32(addr: Int64, value: Int32, *, loc=None, ip=None):
-        llvm.inline_asm(
-            None,
-            [addr.ir_value(loc=loc, ip=ip), value.ir_value(loc=loc, ip=ip)],
-            "st.global.release.gpu.s32 [$0], $1;",
-            "l,r",
-            has_side_effects=True,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-
-    @dsl_user_op
-    def ld_global_acquire_i32(addr: Int64, *, loc=None, ip=None) -> Int32:
-        out = llvm.inline_asm(
-            T.i32(),
-            [addr.ir_value(loc=loc, ip=ip)],
-            "ld.global.acquire.gpu.s32 $0, [$1];",
-            "=r,l",
-            has_side_effects=True,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-        return Int32(out)
-
-    @dsl_user_op
     def _pack_bf16x2_attn(lo: Float32, hi: Float32, *, loc=None, ip=None) -> Uint32:
         out = llvm.inline_asm(
             T.i32(),
@@ -316,35 +268,6 @@ if IS_CUTLASS_DSL_AVAILABLE:
             loc=loc,
             ip=ip,
         )
-
-    @dsl_user_op
-    def exp2_poly_f32(x: Float32, *, loc=None, ip=None) -> Float32:
-        out = llvm.inline_asm(
-            T.f32(),
-            [x.ir_value(loc=loc, ip=ip)],
-            "{\n"
-            "  .reg .f32 f, d, p, s;\n"
-            "  .reg .s32 n, e;\n"
-            "  cvt.rmi.f32.f32 f, $1;\n"
-            "  sub.f32 d, $1, f;\n"
-            "  cvt.rzi.s32.f32 n, f;\n"
-            "  add.s32 e, n, 127;\n"
-            "  shl.b32 e, e, 23;\n"
-            "  mov.b32 s, e;\n"
-            "  mov.f32 p, 0f3d6490e9;\n"
-            "  fma.rn.f32 p, p, d, 0f3e75fdf1;\n"
-            "  fma.rn.f32 p, p, d, 0f3f317216;\n"
-            "  fma.rn.f32 p, p, d, 0f3f800003;\n"
-            "  mul.f32 $0, p, s;\n"
-            "}\n",
-            "=f,f",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-        return Float32(out)
 
     @dsl_user_op
     def exp2_poly_f32x2(x0: Float32, x1: Float32, *, loc=None, ip=None):
@@ -2299,13 +2222,6 @@ if IS_CUTLASS_DSL_AVAILABLE:
     # (Direct MNNVL P2P Output Epilogue) &
     # (Persistent 76-Cluster Pass-1 LPT Work-Stealing)
     # -------------------------------------------------------------------------
-
-    @cute.kernel
-    def _reset_work_ctrl_kernel(work_ctrl: cute.Tensor):
-        """1-thread CUDA-graph-safe reset of the persistent Pass-1 work-stealing counter."""
-        tid, _, _ = cute.arch.thread_idx()
-        if tid == 0:
-            work_ctrl[0] = Int32(0)
 
     @cute.jit
     def _build_mma_and_tma_p2p(q: cute.Tensor, k: cute.Tensor, v: cute.Tensor):

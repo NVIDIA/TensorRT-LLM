@@ -366,7 +366,7 @@ def _parse_route_entry(raw: Any, m: int) -> PinnedRoute:
 def _get_sm_version() -> int:
     try:
         return int(_trtllm_get_sm_version())
-    except (RuntimeError, ValueError, TypeError):
+    except (RuntimeError, ValueError):
         pass
     if not torch.cuda.is_available():
         return 0

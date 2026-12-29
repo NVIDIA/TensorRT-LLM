@@ -10,13 +10,7 @@ import torch.nn.functional as F
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
-from ..kernels.dit_attn_cute import (
-    DEFAULT_ONLINE_RESCALE_THRESHOLD,
-    SCALE,
-    D,
-    H3DitAttnCuteCache,
-    dit_attn_cute_available,
-)
+from ..kernels.dit_attn_cute import SCALE, D, H3DitAttnCuteCache, dit_attn_cute_available
 from ..kernels.dit_attn_cute import h3_dit_attn_cute_cleanup as _kernel_dit_attn_cute_cleanup
 from ..kernels.dit_attn_cute import run as run_dit_attn_cute
 
@@ -173,22 +167,7 @@ def _minimax_h3_v2_dit_attn_cute_op(
             v,
             out,
             workspace_provider=cache,
-            return_flags=False,
-            use_polynomial=(eff_poly > 0),
             poly_chunks=eff_poly,
-            runtime_weight_shift=True,
-            tail_last_sched=False,
-            skip_norm_when_no_poly=True,
-            skip_norm_with_poly=False,
-            packed_f32x2="chunk16",
-            l2_hints=False,
-            kv_stages=4,
-            self_reset_pass2=True,
-            single_pass_online=False,
-            online_rescale_threshold=DEFAULT_ONLINE_RESCALE_THRESHOLD,
-            wide_safe_bounds=1,
-            weight_shift_bias=0.0,
-            cta1_oob_skip=False,
             online_head_mask=eff_head_mask,
             precomputed_head_norm_max=eff_precomp,
         )

@@ -78,7 +78,6 @@ class U8RuntimeState:
         self.latents_norm_cache: dict[
             int, dict[tuple[Any, ...], tuple[torch.Tensor, torch.Tensor]]
         ] = {}
-        self.audio_graph_states: dict[int, Any] = {}
         self.vae_proj_dummy_bufs: dict[int, tuple[torch.Tensor, ...]] = {}
         self.dit_attn_cache: Any = None
 
@@ -107,10 +106,6 @@ class U8RuntimeState:
                     if st_obj is not None and hasattr(st_obj, "synchronize"):
                         with contextlib.suppress(RuntimeError, OSError):
                             st_obj.synchronize()
-            for st in list(self.audio_graph_states.values()):
-                stream = getattr(st, "stream", None)
-                if stream is not None:
-                    stream.synchronize()
             for dev_idx in dev_indices:
                 torch.cuda.current_stream(dev_idx).synchronize()
 
@@ -127,14 +122,6 @@ class U8RuntimeState:
             from .kernels.cublaslt_pinned_bf16 import cleanup_cublaslt_runtime_state
 
             cleanup_cublaslt_runtime_state(self)
-
-        for st in list(self.audio_graph_states.values()):
-            if hasattr(st, "cache"):
-                st.cache.clear()
-            if hasattr(st, "pool"):
-                st.pool = None
-            if hasattr(st, "stream"):
-                st.stream = None
 
         if self.dit_attn_cache is not None:
             self.dit_attn_cache.cleanup()
@@ -184,7 +171,6 @@ class U8RuntimeState:
         self.valid_seq_anchors.clear()
         self.audio_direct_warm_keys.clear()
         self.latents_norm_cache.clear()
-        self.audio_graph_states.clear()
         self.vae_proj_dummy_bufs.clear()
 
 

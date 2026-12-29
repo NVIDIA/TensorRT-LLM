@@ -16,10 +16,7 @@
 # limitations under the License.
 
 import types
-from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
-from contextvars import ContextVar
-from dataclasses import dataclass, field
+from contextlib import nullcontext
 
 import torch
 from diffusers.models.attention_dispatch import dispatch_attention_fn
@@ -280,7 +277,6 @@ def _fused_decoder_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
                 self.register_tokens,
                 b0.norm1.weight,
                 b0.norm1.eps,
-                use_bf16_residual=False,
             )
     if block0_pre_norm is None:
         register_tokens = self.register_tokens.expand(batch_size, -1, -1)
@@ -804,45 +800,6 @@ def _prepare_audio_vae_decoder(audio_vae) -> int:
     return removed
 
 
-_AUDIO_CG_CACHE_MAX = 8
-
-
-@dataclass
-class _AudioGraphState:
-    cache: dict[tuple, object] = field(default_factory=dict)
-    pool: object | None = None
-    stream: torch.cuda.Stream | None = None
-
-
-_DEFER_AUDIO_CLONE_VAE: ContextVar[object | None] = ContextVar(
-    "_h3_defer_audio_clone_vae", default=None
-)
-
-
-def _get_audio_graph_state(audio_vae, *, create: bool) -> _AudioGraphState | None:
-    from ..runtime_state import get_u4_runtime_state
-
-    rt = get_u4_runtime_state()
-    if rt is None:
-        return _AudioGraphState() if create else None
-    key = id(audio_vae)
-    state = rt.audio_graph_states.get(key)
-    if state is None and create:
-        state = _AudioGraphState()
-        rt.audio_graph_states[key] = state
-    return state
-
-
-@contextmanager
-def defer_audio_vae_clone(audio_vae) -> Iterator[None]:
-    """Defer Audio VAE CUDA-graph output cloning until caller syncs onto its primary stream."""
-    token = _DEFER_AUDIO_CLONE_VAE.set(audio_vae)
-    try:
-        yield
-    finally:
-        _DEFER_AUDIO_CLONE_VAE.reset(token)
-
-
 def cleanup_vae_caches(vae=None) -> None:
     """Release cached latent normalization tensors and pinned linear caches for ``vae`` (or all)."""
     from ..runtime_state import get_u4_runtime_state
@@ -858,35 +815,19 @@ def cleanup_vae_caches(vae=None) -> None:
 
 
 def cleanup_audio_vae_graphs(audio_vae=None) -> None:
-    """Release private CUDA graphs, static buffers, pools, and graph-off compiled decoders."""
+    """Release graph-off compiled audio decoder caches."""
     from ..runtime_state import get_u4_runtime_state
 
     _rt = get_u4_runtime_state()
     if _rt is None:
         return
     if audio_vae is None:
-        for state in list(_rt.audio_graph_states.values()):
-            state.cache.clear()
-            state.pool = None
-            state.stream = None
-        _rt.audio_graph_states.clear()
         _rt.audio_compiled_vaes.clear()
         return
-    try:
-        state = _rt.audio_graph_states.pop(id(audio_vae), None)
-    except TypeError:
-        state = None
-    if state is not None:
-        state.cache.clear()
-        state.pool = None
-        state.stream = None
     comp_cache = getattr(audio_vae, "_h3_graph_off_compiled_decoders", None)
     if isinstance(comp_cache, dict):
         comp_cache.clear()
-    try:
-        _rt.audio_compiled_vaes.discard(id(audio_vae))
-    except TypeError:
-        pass
+    _rt.audio_compiled_vaes.discard(id(audio_vae))
 
 
 def _get_cached_latents_norm(
@@ -913,100 +854,6 @@ def _get_cached_latents_norm(
     return entry
 
 
-def _has_offload_hook(module) -> bool:
-    return getattr(module, "_hf_hook", None) is not None
-
-
-def _audio_graph_key(
-    audio_vae, shape: tuple[int, ...], dtype: torch.dtype, device: torch.device
-) -> tuple | None:
-    # Graph-off control: no audio capture/replay; decode_audio_graphed takes its
-    # existing audio_vae.decode fallback. FP32 fused decoder preparation is unchanged.
-    return None
-
-
-def _ensure_audio_graph_entry(
-    audio_vae, sample_latents: torch.Tensor, capture_stream: torch.cuda.Stream | None = None
-):
-    """Return cached ``(graph, static_in, static_out)`` or ``False``, capturing once on miss."""
-    device = sample_latents.device
-    key = _audio_graph_key(audio_vae, tuple(sample_latents.shape), sample_latents.dtype, device)
-    if key is None or torch.is_grad_enabled() or torch.cuda.is_current_stream_capturing():
-        return None
-
-    state = _get_audio_graph_state(audio_vae, create=True)
-    if state is None:
-        return None
-
-    entry = state.cache.get(key)
-    if entry is not None:
-        return entry
-
-    if len(state.cache) >= _AUDIO_CG_CACHE_MAX:
-        state.cache.clear()
-    if state.pool is None:
-        state.pool = torch.cuda.graph_pool_handle()
-
-    current_stream = torch.cuda.current_stream(device)
-    default_stream = torch.cuda.default_stream(device)
-    if capture_stream is not None:
-        stream = capture_stream
-        use_side_stream = stream != current_stream
-    elif current_stream == default_stream:
-        if state.stream is None or not _same_cuda_device(state.stream.device, device):
-            state.stream = torch.cuda.Stream(device=device)
-        stream = state.stream
-        use_side_stream = True
-    else:
-        stream = current_stream
-        use_side_stream = False
-
-    if use_side_stream:
-        stream.wait_stream(current_stream)
-
-    decoder_dtype = next(audio_vae.decoder.parameters()).dtype
-
-    def _run_audio_body(inp: torch.Tensor) -> torch.Tensor:
-        out = audio_vae.decoder(audio_vae.dec_in_proj(inp.to(decoder_dtype)))
-        if out.dtype != torch.float32:
-            out = out.float()
-        return out
-
-    prev_cudnn_bench = torch.backends.cudnn.benchmark
-    prev_cudnn_tf32 = torch.backends.cudnn.allow_tf32
-    prev_matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
-
-    try:
-        static_in = torch.zeros_like(sample_latents)
-        with torch.inference_mode(), torch.cuda.stream(stream):
-            for _ in range(2):
-                _run_audio_body(static_in)
-        stream.synchronize()
-
-        graph = torch.cuda.CUDAGraph()
-        with torch.inference_mode(), torch.cuda.graph(graph, pool=state.pool, stream=stream):
-            static_out = _run_audio_body(static_in)
-        stream.synchronize()
-        if use_side_stream:
-            current_stream.wait_stream(stream)
-        entry = (graph, static_in, static_out)
-        state.cache[key] = entry
-        logger.info(
-            f"MiniMax-H3 audio VAE: captured CUDA graph for latents {tuple(sample_latents.shape)}."
-        )
-        return entry
-    except (RuntimeError, OSError, ValueError, TypeError) as exc:
-        logger.warning(
-            f"MiniMax-H3 audio VAE CUDA graph capture failed ({exc}); falling back to eager."
-        )
-        state.cache[key] = False
-        return False
-    finally:
-        torch.backends.cudnn.benchmark = prev_cudnn_bench
-        torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
-        torch.backends.cuda.matmul.allow_tf32 = prev_matmul_tf32
-
-
 _AUDIO_VAE_GRAPH_OFF_COMPILE_OPTIONS: dict[str, object] = {
     "triton.cudagraphs": False,
     "triton.cudagraph_trees": False,
@@ -1016,18 +863,6 @@ _AUDIO_VAE_GRAPH_OFF_COMPILE_OPTIONS: dict[str, object] = {
     "coordinate_descent_tuning": False,
     "cpp_wrapper": True,
 }
-
-
-def _same_cuda_device(a: torch.device | None, b: torch.device | None) -> bool:
-    if a is None or b is None:
-        return a == b
-    if a.type != b.type:
-        return False
-    if a.type != "cuda":
-        return a == b
-    idx_a = a.index if a.index is not None else torch.cuda.current_device()
-    idx_b = b.index if b.index is not None else torch.cuda.current_device()
-    return int(idx_a) == int(idx_b)
 
 
 def set_audio_vae_graph_off_compile_enabled(audio_vae, enabled: bool) -> None:
@@ -1060,14 +895,11 @@ def _get_or_compile_audio_decoder_graph_off(
     if cache is None:
         cache = {}
         setattr(audio_vae, "_h3_graph_off_compiled_decoders", cache)
-    try:
-        from ..runtime_state import get_u4_runtime_state
+    from ..runtime_state import get_u4_runtime_state
 
-        _rt_c = get_u4_runtime_state()
-        if _rt_c is not None:
-            _rt_c.audio_compiled_vaes.add(id(audio_vae))
-    except TypeError:
-        pass
+    _rt_c = get_u4_runtime_state()
+    if _rt_c is not None:
+        _rt_c.audio_compiled_vaes.add(id(audio_vae))
     dev_idx = (
         sample_latents.device.index
         if sample_latents.device.index is not None
@@ -1101,7 +933,7 @@ def _get_or_compile_audio_decoder_graph_off(
             f"MiniMax-H3 audio VAE: compiled graph-off Inductor decoder for latents {tuple(sample_latents.shape)}."
         )
         return compiled
-    except (RuntimeError, OSError, ValueError, TypeError) as exc:
+    except (RuntimeError, OSError, ValueError) as exc:
         logger.warning(
             f"MiniMax-H3 audio VAE graph-off compile failed ({exc}); falling back to eager decoder."
         )
@@ -1116,26 +948,19 @@ def ensure_audio_vae_graph_captured(
     num_audio_latents: int,
     stream: torch.cuda.Stream | None = None,
 ) -> None:
-    """Pre-capture Audio VAE CUDA graph (or warm graph-off Inductor decoder) before decode."""
+    """Warm graph-off Inductor audio decoder before decode when enabled."""
     if audio_vae is None or device.type != "cuda" or not rows.is_cuda:
         return
+    if not _audio_vae_compile_graph_off_enabled(audio_vae):
+        return
     shape = (2, int(rows.shape[-1]), int(num_audio_latents))
-    key = _audio_graph_key(audio_vae, shape, rows.dtype, device)
-    if key is None:
-        if _audio_vae_compile_graph_off_enabled(audio_vae):
-            cache = getattr(audio_vae, "_h3_graph_off_compiled_decoders", None)
-            dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-            decoder_dtype = next(audio_vae.decoder.parameters()).dtype
-            ckey = (dev_idx, decoder_dtype, shape)
-            if cache is None or ckey not in cache:
-                sample = torch.zeros(shape, dtype=rows.dtype, device=device)
-                _get_or_compile_audio_decoder_graph_off(audio_vae, sample, stream=stream)
-        return
-    state = _get_audio_graph_state(audio_vae, create=False)
-    if state is not None and key in state.cache:
-        return
-    sample = torch.zeros(shape, dtype=rows.dtype, device=device)
-    _ensure_audio_graph_entry(audio_vae, sample, capture_stream=stream)
+    cache = getattr(audio_vae, "_h3_graph_off_compiled_decoders", None)
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    decoder_dtype = next(audio_vae.decoder.parameters()).dtype
+    ckey = (dev_idx, decoder_dtype, shape)
+    if cache is None or ckey not in cache:
+        sample = torch.zeros(shape, dtype=rows.dtype, device=device)
+        _get_or_compile_audio_decoder_graph_off(audio_vae, sample, stream=stream)
 
 
 def decode_audio_graphed(
@@ -1144,35 +969,28 @@ def decode_audio_graphed(
     *,
     defer_clone: bool = False,
 ) -> torch.Tensor:
-    """Replay a captured CUDA Graph (or graph-off Inductor decoder) of the BigVGAN audio decoder."""
+    """Execute BigVGAN audio decoder via graph-off Inductor decoder or eager fallback."""
+    del defer_clone
     ac_ctx = (
         torch.autocast(device_type="cuda", enabled=False)
         if denorm_latents.is_cuda
         else nullcontext()
     )
     with ac_ctx:
-        entry = _ensure_audio_graph_entry(audio_vae, denorm_latents)
-        if not entry:
-            if _audio_vae_compile_graph_off_enabled(audio_vae) and denorm_latents.is_cuda:
-                compiled = _get_or_compile_audio_decoder_graph_off(audio_vae, denorm_latents)
-                if callable(compiled):
-                    try:
-                        decoder_dtype = next(audio_vae.decoder.parameters()).dtype
-                        out = compiled(audio_vae.dec_in_proj(denorm_latents.to(decoder_dtype)))
-                        if out.dtype != torch.float32:
-                            out = out.float()
-                        return out
-                    except (RuntimeError, OSError, ValueError, TypeError) as exc:
-                        logger.warning(
-                            f"MiniMax-H3 audio VAE graph-off compiled run failed ({exc}); falling back to eager."
-                        )
-            return audio_vae.decode(denorm_latents, return_dict=False)[0]
-        graph, static_in, static_out = entry
-        static_in.copy_(denorm_latents)
-        graph.replay()
-        if defer_clone or _DEFER_AUDIO_CLONE_VAE.get() is audio_vae:
-            return static_out
-        return static_out.clone()
+        if _audio_vae_compile_graph_off_enabled(audio_vae) and denorm_latents.is_cuda:
+            compiled = _get_or_compile_audio_decoder_graph_off(audio_vae, denorm_latents)
+            if callable(compiled):
+                try:
+                    decoder_dtype = next(audio_vae.decoder.parameters()).dtype
+                    out = compiled(audio_vae.dec_in_proj(denorm_latents.to(decoder_dtype)))
+                    if out.dtype != torch.float32:
+                        out = out.float()
+                    return out
+                except (RuntimeError, OSError, ValueError) as exc:
+                    logger.warning(
+                        f"MiniMax-H3 audio VAE graph-off compiled run failed ({exc}); falling back to eager."
+                    )
+        return audio_vae.decode(denorm_latents, return_dict=False)[0]
 
 
 def decode_video(

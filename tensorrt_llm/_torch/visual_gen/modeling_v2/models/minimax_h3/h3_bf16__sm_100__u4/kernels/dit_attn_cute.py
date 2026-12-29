@@ -2682,7 +2682,6 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
         pass2_budget: cutlass.Constexpr,
         use_polynomial: cutlass.Constexpr,
         skip_pass2: cutlass.Constexpr,
-        online_softmax: cutlass.Constexpr,
     ):
         qk = bw.make_trivial_tiled_mma(
             BFloat16,
@@ -2838,7 +2837,6 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
             pass2_budget,
             use_polynomial,
             False,
-            False,
         )
 
     @cute.jit
@@ -2867,7 +2865,6 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
             pass2_budget,
             use_polynomial,
             False,
-            False,
         )
 
     @cute.jit
@@ -2894,7 +2891,6 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
             pass2_budget,
             use_polynomial,
             True,
-            False,
         )
 
     @cute.jit
@@ -3003,7 +2999,6 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
             weight_shift,
             pass2_budget,
             use_polynomial,
-            False,
             False,
         )
 
@@ -3346,27 +3341,19 @@ def _get_compiled(
     use_polynomial: bool | None = None,
     skip_norm_check: bool = False,
     skip_pass2: bool = False,
-    online_softmax: bool = False,
     precertified: bool = False,
 ):
     device_idx = device.index if device.index is not None else torch.cuda.current_device()
     capability = torch.cuda.get_device_capability(device)
     pass2_budget = _device_pass2_clusters(device)
-    online = bool(online_softmax)
-    if online:
-        use_poly = False
-        skip_p2 = True
-        skip_norm = True
-        precert = False
-    else:
-        use_poly = (
-            _use_polynomial_for_capability(capability)
-            if use_polynomial is None
-            else bool(use_polynomial)
-        )
-        skip_p2 = bool(skip_pass2)
-        precert = bool(precertified) and not skip_p2
-        skip_norm = bool(skip_norm_check) or skip_p2 or precert
+    use_poly = (
+        _use_polynomial_for_capability(capability)
+        if use_polynomial is None
+        else bool(use_polynomial)
+    )
+    skip_p2 = bool(skip_pass2)
+    precert = bool(precertified) and not skip_p2
+    skip_norm = bool(skip_norm_check) or skip_p2 or precert
     key = (
         device_idx,
         capability,
@@ -3374,7 +3361,6 @@ def _get_compiled(
         use_poly,
         skip_norm,
         skip_p2,
-        online,
         precert,
     )
     code = _compiled.get(key)
@@ -3791,7 +3777,6 @@ def _run_core(
     use_polynomial: bool | None = None,
     skip_norm_check: bool = False,
     skip_pass2: bool = False,
-    online_softmax: bool = False,
     pre_certified: torch.Tensor | None = None,
     pre_flags: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
@@ -3815,17 +3800,6 @@ def _run_core(
     group_tiles = (q_len + CLUSTER_M - 1) // CLUSTER_M
     total_clusters = heads * group_tiles
     if total_clusters <= 0:
-        return None
-
-    if online_softmax:
-        if isinstance(workspace_provider, _DitAttnCuteWorkspaceCache):
-            workspace_provider.last_flags = None
-            workspace_provider.last_certified = _get_certified_ones(q_v.device, heads)
-        code = _get_compiled(q_v.device, online_softmax=True)
-        with torch.cuda.device(q_v.device):
-            code(q_v, k_v, v_v, o_v)
-        if o_v.data_ptr() != out.data_ptr():
-            out.copy_(o_v.unsqueeze(0))
         return None
 
     norm_tiles = (max(q_len, kv_len) + NORM_ROWS - 1) // NORM_ROWS
@@ -3930,21 +3904,10 @@ def run(
     use_polynomial: bool | None = None,
     skip_norm_check: bool = False,
     skip_pass2: bool = False,
-    online_softmax: bool = False,
-    tail_split: bool = False,
-    tail_backend: str | None = None,
-    tail_max_rows: int = PAIR_M,
     pre_certified: torch.Tensor | None = None,
     pre_flags: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
-    """Execute the SM100/SM103 2D 2-CTA CuTe-DSL BF16 attention kernel into ``out``.
-
-    Supports optional SwPowerCap-aware tail splitting (``tail_split=True``), zero-launch
-    static execution (``skip_pass2=True``), pre-certified dual-chunk execution
-    (``pre_certified`` + ``pre_flags``), and exact 1-pass online-softmax execution
-    (``online_softmax=True``).
-    """
-    del tail_split, tail_backend, tail_max_rows
+    """Execute the SM100/SM103 2D 2-CTA CuTe-DSL BF16 attention kernel into ``out``."""
     return _run_core(
         q,
         k,
@@ -3955,7 +3918,6 @@ def run(
         use_polynomial=use_polynomial,
         skip_norm_check=skip_norm_check,
         skip_pass2=skip_pass2,
-        online_softmax=online_softmax,
         pre_certified=pre_certified,
         pre_flags=pre_flags,
     )
@@ -4261,8 +4223,6 @@ def register_dit_attn_layer_norm_bounds(
     state.layer_head_norm_prod_bounds.clear()
     state.layer_cert_audit.clear()
     state.layer_force_flashinfer.clear()
-    state.layer_online_softmax.clear()
-    state.layer_force_fi_heads.clear()
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     ref_limit_sq = _compute_norm_limit_sq(int(ref_weight_shift))
     rope_coupled_enabled = rotary_dim is not None
@@ -4352,8 +4312,6 @@ def register_dit_attn_layer_norm_bounds(
         )
     else:
         state.warmup_retry_buf.pop(dev_idx, None)
-    state.warmup_head_retry_buf.pop(dev_idx, None)
-    state.warmup_num_heads.pop(dev_idx, None)
 
     summary = {
         "num_layers": len(blocks),
@@ -4361,7 +4319,6 @@ def register_dit_attn_layer_norm_bounds(
         "static_cert_layers": static_cert_layers,
         "runtime_check_layers": runtime_check_layers,
         "startup_flashinfer_layers": startup_fi_layers,
-        "startup_online_layers": [],
         "per_head_partial_layers": per_head_partial_layers,
         "rope_coupled_cert": rope_coupled_enabled,
         "rope_promoted_static_layers": rope_promoted_static_layers,
@@ -4370,9 +4327,6 @@ def register_dit_attn_layer_norm_bounds(
         "direct_p2p_scatter": True,
         "split_cert": True,
         "runtime_native": False,
-        "online_outlier": False,
-        "online_all": False,
-        "tail_split": False,
     }
     if rank == 0:
         _use_poly_log = (
@@ -4400,8 +4354,6 @@ def finalize_dit_attn_warmup_routing(
     state = ensure_u4_runtime_state()
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     buf = state.warmup_retry_buf.pop(dev_idx, None)
-    state.warmup_head_retry_buf.pop(dev_idx, None)
-    state.warmup_num_heads.pop(dev_idx, None)
     if buf is None:
         return sorted(state.layer_force_flashinfer)
     if group is not None and dist.is_available() and dist.is_initialized():
@@ -4433,16 +4385,6 @@ def is_layer_force_flashinfer(layer_idx: int) -> bool:
         return False
     state = get_u4_runtime_state()
     return state is not None and int(layer_idx) in state.layer_force_flashinfer
-
-
-def is_layer_online_softmax(layer_idx: int) -> bool:
-    del layer_idx
-    return False
-
-
-def get_layer_force_flashinfer_heads(layer_idx: int) -> frozenset[int]:
-    del layer_idx
-    return frozenset()
 
 
 def _layer_head_prod_bound(layer_idx: int, head_offset: int, local_heads: int) -> float | None:
@@ -5000,9 +4942,6 @@ def run_dit_attn_cute(
     head_offset: int = 0,
     skip_norm_check: bool | None = None,
     skip_pass2: bool | None = None,
-    online_softmax: bool | None = None,
-    tail_split: bool | None = None,
-    tail_backend: str | None = None,
     pre_certified: torch.Tensor | None = None,
     pre_flags: torch.Tensor | None = None,
 ) -> torch.Tensor:
@@ -5012,19 +4951,7 @@ def run_dit_attn_cute(
     heads = int(q.shape[2])
     kv_len = int(k.shape[1])
 
-    del tail_split, tail_backend
     ws_cache = _get_workspace_cache()
-
-    if online_softmax:
-        run(
-            q,
-            k,
-            v,
-            out,
-            workspace_provider=ws_cache,
-            online_softmax=True,
-        )
-        return out
 
     static_poly_cert = _can_skip_norm_for_layer(
         layer_idx, kv_len, head_offset=head_offset, local_heads=heads

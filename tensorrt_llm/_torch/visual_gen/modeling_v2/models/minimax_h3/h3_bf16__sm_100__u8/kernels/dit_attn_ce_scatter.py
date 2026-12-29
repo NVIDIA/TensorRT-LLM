@@ -551,9 +551,8 @@ def dit_attn_ce_scatter_forward(
 ) -> torch.Tensor | None:
     """Run ``forward_last_head_apart`` with Copy-Engine DMA + Fix #1/#2 shared certification.
 
-    Supports Round-4 Feature 1 Option B (6+1 split via ``H3_R4_CE_SPLIT_HEADS=6`` and SM local
-    self-copy via ``H3_R4_CE_SM_SELF_COPY=1``) and Feature 2 Mode A (variable ``H_r in {6,7,8}``
-    via ``global_head_offset`` / ``full_heads``).
+    Supports configurable tail-head splits (``tail_heads``), optional SM local self-copy
+    (``sm_self_copy``), and variable per-rank head counts via ``global_head_offset`` / ``full_heads``.
     """
     if not _CUDART.available or not _TRITON_AVAILABLE:
         return None

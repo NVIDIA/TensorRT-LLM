@@ -242,76 +242,6 @@ def compute_adaptive_2rank_clip_splits(
     return splits, chosen_k, k_star
 
 
-def _parse_tile_split_spec(
-    raw: str,
-    num_tiles: int,
-    num_chunks: int,
-    count: int,
-) -> list[tuple[int, int]] | None:
-    """Parse a tile-split spec into deterministic per-clip ``(n0, n1)`` pairs.
-
-    Accepted forms:
-      - ``""`` / ``"auto"`` / ``"default"`` -> returns ``None`` (fall back to ``CLIP_SHIFT``)
-      - ``"sym"`` / ``"symmetric"`` -> symmetric ``(ceil(N/2), floor(N/2))`` for all clips
-      - ``"rebalance_13_15"`` -> ``(13, 15)`` for 28 tiles (or shift +1 for other ``num_tiles``)
-      - ``"13,15"`` or ``"13/15"`` -> applied to all clips
-      - ``"13,15;14,14"`` -> per-clip list; trailing clips repeat the final entry
-    """
-    spec = raw.strip().lower()
-    if not spec or spec in ("auto", "default", "adaptive"):
-        return None
-    base_n0 = (num_tiles + 1) // 2
-    base_n1 = num_tiles - base_n0
-    if spec in ("sym", "symmetric", "b5_sym", "b5a", "b5_r0_sym"):
-        return [(base_n0, base_n1)] * num_chunks
-    if spec in ("rebalance_13_15", "13_15", "13-15"):
-        spec = "13,15"
-    elif spec in ("b0", "audio_clip0_15_13", "clip0_15_13", "15_13_clip0"):
-        spec = "15,13;14,14"
-    elif spec in ("audio_clips0_1_15_13", "clips0_1_15_13", "2clips_15_13"):
-        spec = "15,13;15,13;14,14"
-    elif spec in ("b1", "audio_clips0_2_15_13", "clips0_2_15_13", "3clips_15_13"):
-        spec = "15,13;15,13;15,13;14,14"
-    elif spec in ("b2", "audio_clips0_3_15_13", "clips0_3_15_13", "4clips_15_13"):
-        spec = "15,13;15,13;15,13;15,13;14,14"
-    elif spec in ("b3", "audio_clips0_4_15_13", "clips0_4_15_13", "5clips_15_13"):
-        spec = "15,13;15,13;15,13;15,13;15,13;14,14"
-
-    def _clamp_pair(n0_req: int, n1_req: int) -> tuple[int, int]:
-        if n0_req + n1_req == num_tiles:
-            n0_c, _ = n0_req, n1_req
-        else:
-            # Preserve requested rank asymmetry delta when num_tiles differs from 28.
-            shift = (n1_req - n0_req) // 2
-            n0_c = base_n0 - shift
-        lo = max(1, num_tiles - count)
-        hi = min(count, num_tiles - 1)
-        if lo > hi:
-            return base_n0, base_n1
-        n0_c = min(max(n0_c, lo), hi)
-        return n0_c, num_tiles - n0_c
-
-    pairs: list[tuple[int, int]] = []
-    for seg in spec.split(";"):
-        seg = seg.strip()
-        if not seg:
-            continue
-        sep = "/" if "/" in seg else ","
-        parts = [p.strip() for p in seg.split(sep) if p.strip()]
-        if len(parts) != 2:
-            raise ValueError(f"Invalid tile split token {seg!r}; expected 'n0,n1' or 'n0/n1'.")
-        n0_v, n1_v = int(parts[0]), int(parts[1])
-        if n0_v <= 0 or n1_v <= 0:
-            raise ValueError(f"Tile split counts must be positive, got ({n0_v}, {n1_v}).")
-        pairs.append(_clamp_pair(n0_v, n1_v))
-
-    if not pairs:
-        return None
-    if len(pairs) < num_chunks:
-        pairs.extend([pairs[-1]] * (num_chunks - len(pairs)))
-    return pairs[:num_chunks]
-
-
 def _async_stitch_enabled() -> bool:
     return True
 
@@ -357,7 +287,7 @@ def _try_cudart_memcpy_d2d_async(
         )
         err = res[0] if isinstance(res, tuple) else res
         return int(err) == 0
-    except (RuntimeError, OSError, TypeError, ValueError):
+    except (RuntimeError, OSError, ValueError):
         return False
 
 
@@ -408,12 +338,16 @@ def _vae_ce_peer_atomics_error(group: dist.ProcessGroup, device: torch.device) -
             if dst is None:
                 return f"rank {rank} GPU not visible locally; CE P2P requires single-node P2P"
             if src != dst:
-                err, supported = cudart.cudaDeviceGetP2PAttribute(
-                    cudart.cudaDeviceP2PAttr.cudaDevP2PAttrNativeAtomicSupported, src, dst
+                get_p2p_attr = getattr(cudart, "cudaDeviceGetP2PAttribute", None)
+                attr_enum = getattr(cudart, "cudaDeviceP2PAttr", None)
+                if get_p2p_attr is None or attr_enum is None:
+                    return "cudaDeviceGetP2PAttribute unavailable"
+                err, supported = get_p2p_attr(
+                    attr_enum.cudaDevP2PAttrNativeAtomicSupported, src, dst
                 )
                 if int(err) != 0 or not supported:
                     return f"native peer atomics unavailable to rank {rank}"
-    except (ImportError, AttributeError, RuntimeError, ValueError) as exc:
+    except (ImportError, RuntimeError, ValueError) as exc:
         return f"cannot query native peer atomics: {exc}"
     return ""
 
@@ -577,7 +511,7 @@ class _VaeCeP2pPool:
         detail = ""
         try:
             buf = symm_mem.empty(total_bytes, dtype=torch.uint8, device=self.device)
-        except (RuntimeError, OSError, ValueError, TypeError) as exc:
+        except (RuntimeError, OSError, ValueError) as exc:
             detail = f"symm_mem.empty({total_bytes}) failed: {type(exc).__name__}: {exc}"
         ok, why = _vae_ce_agree(self.group, not detail, detail)
         if not ok:
@@ -614,7 +548,7 @@ class _VaeCeP2pPool:
             else:
                 handle.get_signal_pad(self.rank, (pad_nbytes,), torch.uint8).zero_()
                 torch.cuda.synchronize(self.device)
-        except (RuntimeError, OSError, ValueError, TypeError) as exc:
+        except (RuntimeError, OSError, ValueError) as exc:
             detail = f"symm_mem.rendezvous failed: {type(exc).__name__}: {exc}"
 
         ok, why = _vae_ce_agree(
@@ -648,7 +582,7 @@ class _VaeCeP2pPool:
                 else:
                     peer_buf[:8].copy_(src_marker)
             self.ce_stream.synchronize()
-        except (RuntimeError, OSError, ValueError, TypeError) as exc:
+        except (RuntimeError, OSError, ValueError) as exc:
             detail = f"peer CE marker push failed: {type(exc).__name__}: {exc}"
 
         ok, why = _vae_ce_agree(self.group, not detail, detail)
@@ -668,7 +602,7 @@ class _VaeCeP2pPool:
             seen = int(buf[:8].view(torch.int64).item())
             if seen != marker_peer:
                 detail = f"peer marker mismatch: got {seen}, expected {marker_peer}"
-        except (RuntimeError, OSError, ValueError, TypeError) as exc:
+        except (RuntimeError, OSError, ValueError) as exc:
             detail = f"peer marker read failed: {type(exc).__name__}: {exc}"
         ok, why = _vae_ce_agree(self.group, not detail, detail)
         buf[:8].zero_()
@@ -696,7 +630,7 @@ class _VaeCeP2pPool:
                     handle.wait_signal(self.peer, 0, selftest_timeout_ms)
                     handle.put_signal(self.peer, 2, selftest_timeout_ms)
             self.ce_stream.synchronize()
-        except (RuntimeError, OSError, ValueError, TypeError) as exc:
+        except (RuntimeError, OSError, ValueError) as exc:
             sig_detail = f"put_signal/wait_signal self-test failed: {type(exc).__name__}: {exc}"
         ok, why = _vae_ce_agree(self.group, not sig_detail, sig_detail)
         dist.barrier(group=self.group)
@@ -905,7 +839,7 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
                 dtype=dtype,
                 device=dev,
             )
-        except (RuntimeError, OSError, ValueError, TypeError) as exc:
+        except (RuntimeError, OSError, ValueError) as exc:
             logger.warning(
                 f"MiniMax-H3 VAE fused stitch plan unavailable ({exc}); falling back to eager stitch."
             )
@@ -1377,16 +1311,9 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         """Deterministic per-clip ``(n0, n1)`` tile split identical on both ranks.
 
         Priority:
-          1. Explicit tile-split specification:
-             - Static presets: ``b0`` (``15,13;14,14``), ``b1`` (Clips 0..2 ``15,13``),
-               ``b2`` (Clips 0..3 ``15,13``), ``b3`` (Clips 0..4 ``15,13``), ``14,14``, etc.
-             - Adaptive binning-aware solver: ``adaptive`` / ``b4`` / ``b5`` / ``b5_adapt`` ->
-               uses bit-identical live speed ratio (env override > self-measured VAE EMA >
-               denoise ``OnlineTokenRebalancer``/``U2AsymPlan`` ratio > 1.0) and active
-               ``audio_rank`` to place ``|k|`` shifted clips strictly within ``{13, 14, 15}``.
-          2. Signed per-clip Rank0->Rank1 shifts.
-          3. Default static fallback: ``audio_clip0_15_13`` when Rank 1
-             hosts Audio VAE, else symmetric ``(14, 14)``.
+        Uses the adaptive binning-aware solver with live speed ratio
+        (self-measured VAE EMA > denoise telemetry > 1.0) and active ``audio_rank``
+        to place ``|k|`` shifted clips strictly within ``{13, 14, 15}``.
         Applies only when all tiles share shape and clamps cleanly within ``[1, count]``.
         """
         base_n0 = (num_tiles + 1) // 2
@@ -1396,80 +1323,41 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
             self.last_adaptive_meta = {"mode": "non_uniform_sym"}
             return [(base_n0, base_n1)] * num_chunks
 
-        effective_split_raw = resolve_effective_tile_split_env()
-        if is_adaptive_tile_split_spec(effective_split_raw):
-            audio_rank = self._resolve_effective_audio_rank()
-            vae_ema = getattr(self, "_w8_vae_speed_ratio_ema", None)
-            denoise_ratio = getattr(self, "_w8_denoise_speed_ratio", None)
-            if vae_ema is not None:
-                speed_ratio = float(vae_ema)
-                ratio_source = "vae_self_ema"
-            elif denoise_ratio is not None:
-                speed_ratio = float(denoise_ratio)
-                ratio_source = getattr(self, "_w8_telemetry_source", "") or "denoise_prior"
-            else:
-                speed_ratio = 1.0
-                ratio_source = "default_sym"
-
-            a_ema = getattr(self, "_w8_audio_tile_equiv_ema", None)
-            audio_equiv = float(a_ema) if a_ema is not None else DEFAULT_AUDIO_TILE_EQUIV
-            prev_k = getattr(self, "_w8_prev_shift_k", None)
-            splits, chosen_k, k_star = compute_adaptive_2rank_clip_splits(
-                num_tiles,
-                num_chunks,
-                count,
-                speed_ratio_r0_over_r1=speed_ratio,
-                audio_rank=audio_rank,
-                audio_tile_equiv=audio_equiv,
-                prev_shift_k=prev_k,
-            )
-            self._w8_prev_shift_k = chosen_k
-            self.last_adaptive_meta = {
-                "mode": "adaptive",
-                "speed_ratio_r0_over_r1": round(speed_ratio, 5),
-                "ratio_source": ratio_source,
-                "audio_rank": audio_rank,
-                "audio_tile_equiv": round(audio_equiv, 4),
-                "k_star": round(k_star, 4),
-                "chosen_k": chosen_k,
-            }
-            return splits
-
-        explicit_splits = _parse_tile_split_spec(effective_split_raw, num_tiles, num_chunks, count)
-        if explicit_splits is not None:
-            self.last_adaptive_meta = {
-                "mode": "static_explicit",
-                "spec": effective_split_raw,
-                "audio_rank": self._resolve_effective_audio_rank(),
-            }
-            return explicit_splits
-
-        # Default when Rank 1 runs Audio VAE concurrently on Clip 0: shift 1 tile
-        # from Rank 1 to Rank 0 on Clip 0 only (`15,13;14,14` -> 99/97 tiles across
-        # 7 clips), equalizing Clip 0 without unbalancing Clips 1..end.
         audio_rank = self._resolve_effective_audio_rank()
-        if audio_rank == 1 and num_chunks >= 2 and num_tiles >= 4:
-            default_splits = _parse_tile_split_spec(
-                "audio_clip0_15_13", num_tiles, num_chunks, count
-            )
-            if default_splits is not None:
-                self.last_adaptive_meta = {
-                    "mode": "default_b0_clip0_15_13",
-                    "audio_rank": audio_rank,
-                }
-                return default_splits
+        vae_ema = getattr(self, "_w8_vae_speed_ratio_ema", None)
+        denoise_ratio = getattr(self, "_w8_denoise_speed_ratio", None)
+        if vae_ema is not None:
+            speed_ratio = float(vae_ema)
+            ratio_source = "vae_self_ema"
+        elif denoise_ratio is not None:
+            speed_ratio = float(denoise_ratio)
+            ratio_source = getattr(self, "_w8_telemetry_source", "") or "denoise_prior"
+        else:
+            speed_ratio = 1.0
+            ratio_source = "default_sym"
 
-        raw_shifts = [0] * num_chunks
-        max_pos_shift = max(0, min(count - base_n1, base_n0 - 1))
-        max_neg_shift = max(0, min(count - base_n0, base_n1 - 1))
-        splits: list[tuple[int, int]] = []
-        for s in raw_shifts:
-            if s >= 0:
-                eff = min(s, max_pos_shift)
-            else:
-                eff = -min(-s, max_neg_shift)
-            splits.append((base_n0 - eff, base_n1 + eff))
-        self.last_adaptive_meta = {"mode": "clip_shift", "shifts": raw_shifts}
+        a_ema = getattr(self, "_w8_audio_tile_equiv_ema", None)
+        audio_equiv = float(a_ema) if a_ema is not None else DEFAULT_AUDIO_TILE_EQUIV
+        prev_k = getattr(self, "_w8_prev_shift_k", None)
+        splits, chosen_k, k_star = compute_adaptive_2rank_clip_splits(
+            num_tiles,
+            num_chunks,
+            count,
+            speed_ratio_r0_over_r1=speed_ratio,
+            audio_rank=audio_rank,
+            audio_tile_equiv=audio_equiv,
+            prev_shift_k=prev_k,
+        )
+        self._w8_prev_shift_k = chosen_k
+        self.last_adaptive_meta = {
+            "mode": "adaptive",
+            "speed_ratio_r0_over_r1": round(speed_ratio, 5),
+            "ratio_source": ratio_source,
+            "audio_rank": audio_rank,
+            "audio_tile_equiv": round(audio_equiv, 4),
+            "k_star": round(k_star, 4),
+            "chosen_k": chosen_k,
+        }
         return splits
 
     def _compute_pad_frames(

@@ -1206,7 +1206,7 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
                 h3_vae_attention.warmup(device, b_sz, seq=tokens_per_tile)
                 warmup_vae_rmsnorm_cute(device)
                 warmup_pinned_vae_projections(self.decoder, b_sz * tokens_per_tile, device=device)
-            except (RuntimeError, OSError, ValueError, TypeError) as exc:
+            except (RuntimeError, OSError, ValueError) as exc:
                 logger.warning(
                     f"MiniMax-H3 Video VAE native preparation failed for batch={b_sz} ({exc}); "
                     "continuing with deployed eager/compiled decoder dispatch."

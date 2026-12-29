@@ -64,11 +64,7 @@ class U4RuntimeState:
         self.layer_head_norm_prod_bounds: dict[int, tuple[float, ...]] = {}
         self.layer_cert_audit: dict[int, dict[str, Any]] = {}
         self.layer_force_flashinfer: set[int] = set()
-        self.layer_online_softmax: set[int] = set()
-        self.layer_force_fi_heads: dict[int, frozenset[int]] = {}
         self.warmup_retry_buf: dict[int, torch.Tensor] = {}
-        self.warmup_head_retry_buf: dict[int, torch.Tensor] = {}
-        self.warmup_num_heads: dict[int, int] = {}
         self.runtime_retry_counters: dict[int, Any] = {}
         self.runtime_retry_log_seq: dict[int, int] = {}
 
@@ -86,7 +82,6 @@ class U4RuntimeState:
         self.latents_norm_cache: dict[
             int, dict[tuple[Any, ...], tuple[torch.Tensor, torch.Tensor]]
         ] = {}
-        self.audio_graph_states: dict[int, Any] = {}
         self.audio_compiled_vaes: set[int] = set()
 
     def cleanup(self, *, preserve_topology: bool = False) -> None:
@@ -107,10 +102,6 @@ class U4RuntimeState:
             for ce in list(self.ce_scatter_cache.values()):
                 if hasattr(ce, "synchronize"):
                     ce.synchronize()
-            for st in list(self.audio_graph_states.values()):
-                stream = getattr(st, "stream", None)
-                if stream is not None:
-                    stream.synchronize()
             for dev_idx in dev_indices:
                 torch.cuda.current_stream(dev_idx).synchronize()
 
@@ -136,12 +127,6 @@ class U4RuntimeState:
                     if hdl and getattr(hdl, "value", None):
                         with contextlib.suppress(RuntimeError, OSError, ctypes.ArgumentError):
                             lib.cublasLtDestroy(hdl)
-
-        for st in list(self.audio_graph_states.values()):
-            if hasattr(st, "cache"):
-                st.cache.clear()
-            if hasattr(st, "pool"):
-                st.pool = None
 
         if self.prev_tunable_state is not None:
             restore_tunable_state(self.prev_tunable_state)
@@ -192,11 +177,7 @@ class U4RuntimeState:
             self.layer_head_norm_prod_bounds.clear()
             self.layer_cert_audit.clear()
             self.layer_force_flashinfer.clear()
-            self.layer_online_softmax.clear()
-            self.layer_force_fi_heads.clear()
         self.warmup_retry_buf.clear()
-        self.warmup_head_retry_buf.clear()
-        self.warmup_num_heads.clear()
         self.runtime_retry_counters.clear()
         self.runtime_retry_log_seq.clear()
         self.registered_to_out_rows.clear()
@@ -209,7 +190,6 @@ class U4RuntimeState:
             self.tracked_pinned_linears.clear()
         self.dummy_bias_by_dev.clear()
         self.latents_norm_cache.clear()
-        self.audio_graph_states.clear()
         self.audio_compiled_vaes.clear()
 
 

@@ -14,7 +14,7 @@ CUDA-graph capture invariants:
   - Compiles with ``make_fake_stream(use_tvm_ffi_env_stream=True)`` + ``--enable-tvm-ffi`` so
     launches bind to PyTorch's active CUDA stream (including CUDA-graph capture streams).
   - ``flags`` (``[B, 32, 2 * query_tiles]`` int32) is unconditionally overwritten on every replay
-    before ``_kf_vae_sdpa_d64_precise_dispatch`` reads it on the same stream.
+    before ``_kf_vae_sdpa_d64_precise_dispatch_compact`` reads it on the same stream.
   - Call ``warmup_vae_sdpa_kf_d64(device, batch, seq)`` before ``torch.cuda.graph(...)`` so
     CuTe JIT compilation happens outside capture.
   - Intentionally omits ``from __future__ import annotations`` so CuTe-DSL ``Constexpr``
@@ -677,236 +677,6 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
             smem_part = cute.local_tile(so, (LOCAL_ROWS, OUT_SUBTILE), (0, column))
             cute.autovec_copy(packed, tload.partition_D(smem_part))
         cute.arch.fence_proxy("async.shared", space="cta")
-
-    @cute.jit
-    def precise_attention_body(
-        qk,
-        pv,
-        atom_q,
-        atom_k,
-        atom_v,
-        atom_o,
-        gq,
-        gk,
-        gv,
-        go,
-        q_layout,
-        k_layout,
-        v_layout,
-        o_layout,
-        vmnk,
-        seq: cutlass.Constexpr,
-        query_tile,
-        head,
-        batch,
-    ):
-        tid, _, _ = cute.arch.thread_idx()
-        warp = cute.arch.make_warp_uniform(tid // 32)
-        rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
-        group = (head, batch)
-        qtile = query_tile
-        block_x = 2 * qtile + rank
-        trips = cute.ceil_div(seq, KEY_TILE)
-
-        if warp == 5:
-            cpasync.prefetch_descriptor(atom_q)
-            cpasync.prefetch_descriptor(atom_k)
-            cpasync.prefetch_descriptor(atom_v)
-            cpasync.prefetch_descriptor(atom_o)
-
-        smem = utils.SmemAllocator()
-        single = pipeline.CooperativeGroup(pipeline.Agent.Thread, 1)
-        paired_warps = pipeline.CooperativeGroup(pipeline.Agent.Thread, 2 * LOCAL_ROWS // 32)
-
-        barrier_count = 7 + 4 * KV_STAGES
-        barriers = smem.allocate_array(Int64, barrier_count)
-        q_put, q_get = _prec_load_pair(barriers, vmnk, q_layout, 1, single).make_participants()
-        k_put, k_get = _prec_load_pair(
-            barriers + 2, vmnk, k_layout, KV_STAGES, single
-        ).make_participants()
-        v_pipe = _prec_load_pair(barriers + 2 + 2 * KV_STAGES, vmnk, v_layout, KV_STAGES, single)
-        v_put, v_get = v_pipe.make_participants()
-        s_put, s_get = _prec_mma_to_threads(
-            barriers + 2 + 4 * KV_STAGES, vmnk, 1, single, paired_warps
-        )
-        p_put, p_get = pipeline.PipelineAsyncUmma.create(
-            num_stages=1,
-            producer_group=paired_warps,
-            consumer_group=single,
-            barrier_storage=barriers + 4 + 4 * KV_STAGES,
-            cta_layout_vmnk=vmnk,
-            defer_sync=True,
-        ).make_participants()
-
-        tmem = utils.TmemAllocator(
-            smem.allocate_array(Int32, 1),
-            barrier_for_retrieve=pipeline.NamedBarrier(1, 5 * 32),
-            allocator_warp_id=0,
-            is_two_cta=True,
-            two_cta_tmem_dealloc_mbar_ptr=barriers + 6 + 4 * KV_STAGES,
-        )
-        store_ready = pipeline.NamedBarrier(2, LOCAL_ROWS + 32)
-        release_tmem = pipeline.NamedBarrier(3, LOCAL_ROWS)
-        pipeline.pipeline_init_arrive(cluster_shape_mn=vmnk, is_relaxed=True)
-
-        sq = _prec_allocate_operand(smem, q_layout)
-        sk = _prec_allocate_operand(smem, k_layout)
-        sv = _prec_allocate_operand(smem, v_layout)
-        so = cute.make_tensor(cute.recast_ptr(sq.iterator, o_layout.inner), o_layout.outer)
-        qk_cta = qk.get_slice(rank)
-        pv_cta = pv.get_slice(rank)
-        pipeline.pipeline_init_wait(cluster_shape_mn=vmnk)
-        tmem.allocate(_PREC_TMEM_COLS)
-
-        if warp == 5:
-            q_g = cute.local_tile(gq, (QUERY_TILE, HEAD_DIM), (qtile, 0, group))
-            k_g = cute.local_tile(gk, (KEY_TILE, HEAD_DIM), (None, 0, group))
-            v_g = cute.local_tile(gv, (HEAD_DIM, KEY_TILE), (0, None, group))
-            qs_tma, qg_tma = _prec_pair_tma_partition(atom_q, sq, qk_cta.partition_A(q_g))
-            ks_tma, kg_tma = _prec_pair_tma_partition(atom_k, sk, qk_cta.partition_B(k_g))
-            vs_tma, vg_tma = _prec_pair_tma_partition(atom_v, sv, pv_cta.partition_B(v_g))
-            q_slot = q_put.acquire_and_advance()
-            cute.copy(atom_q, qg_tma, qs_tma[None, q_slot.index], tma_bar_ptr=q_slot.barrier)
-            for tile_id in cutlass.range(trips, unroll=1):
-                k_slot = k_put.acquire_and_advance()
-                cute.copy(
-                    atom_k,
-                    kg_tma[None, tile_id],
-                    ks_tma[None, k_slot.index],
-                    tma_bar_ptr=k_slot.barrier,
-                )
-                v_slot = v_put.acquire_and_advance()
-                cute.copy(
-                    atom_v,
-                    vg_tma[None, tile_id],
-                    vs_tma[None, v_slot.index],
-                    tma_bar_ptr=v_slot.barrier,
-                )
-
-            o_g = cute.local_tile(go, (LOCAL_ROWS, HEAD_DIM), (block_x, 0, group))
-            os_tma, og_tma = cpasync.tma_partition(
-                atom_o,
-                0,
-                cute.make_layout(1),
-                cute.group_modes(so, 0, 2),
-                cute.group_modes(o_g, 0, 2),
-            )
-            store_ready.wait_unaligned()
-            if block_x * LOCAL_ROWS < seq:
-                cute.copy(atom_o, os_tma, og_tma)
-                cute.arch.cp_async_bulk_commit_group()
-                cute.arch.cp_async_bulk_wait_group(0)
-            q_put.tail()
-            k_put.tail()
-            v_put.tail()
-        else:
-            tmem.wait_for_alloc()
-            pool = utils.TmemBufferPool(tmem.retrieve_ptr(), _PREC_TMEM_COLS)
-            tmem.relinquish_alloc_permit()
-            s_shape = qk.partition_shape_C((QUERY_TILE, KEY_TILE))
-            p_shape = pv.partition_shape_A((QUERY_TILE, KEY_TILE))
-            o_shape = pv.partition_shape_C((QUERY_TILE, HEAD_DIM))
-            ts = pool.allocate_tensor(qk.make_fragment_C(s_shape).layout, Float32)
-            probability_layout = pv.make_fragment_A(p_shape).layout
-            output_layout = pv.make_fragment_C(o_shape).layout
-            p_high = pool.allocate_tensor(probability_layout, Float16)
-            p_low = pool.allocate_tensor(probability_layout, Float16)
-            o_high = pool.allocate_tensor(output_layout, Float32)
-            o_low = pool.allocate_tensor(output_layout, Float32)
-            stage = (None, None, None)
-
-            if warp == 4:
-                if rank == 0:
-                    q_desc = qk_cta.make_fragment_A(sq)[stage + (0,)]
-                    k_desc = qk_cta.make_fragment_B(sk)
-                    v_desc = pv_cta.make_fragment_B(sv)
-                    q_slot = q_get.wait_and_advance()
-                    for tile_id in cutlass.range(trips, unroll=1):
-                        k_slot = k_get.wait_and_advance()
-                        if tile_id != 0:
-                            # Pace the single-slot pipeline on completion of both prior PV products.
-                            _prec_wait_for_pv(v_pipe, tile_id - 1)
-                        s_slot = s_put.acquire_and_advance()
-                        _prec_multiply(qk, ts, q_desc, k_desc[stage + (k_slot.index,)], False)
-                        k_slot.release()
-                        s_slot.commit()
-
-                        p_slot = p_get.wait_and_advance()
-                        v_slot = v_get.wait_and_advance()
-                        values = v_desc[stage + (v_slot.index,)]
-                        _prec_multiply(pv, o_high, p_high, values, tile_id != 0)
-                        _prec_multiply(pv, o_low, p_low, values, tile_id != 0)
-                        p_slot.release()
-                        v_slot.release()
-                    q_slot.release()
-                    s_put.tail()
-            else:
-                s_atom = cute.make_copy_atom(tcgen05.Ld32x32bOp(tcgen05.Repetition(16)), Float32)
-                p_atom = cute.make_copy_atom(tcgen05.St32x32bOp(tcgen05.Repetition(8)), Float16)
-                o_load_atom = cute.make_copy_atom(
-                    tcgen05.Ld32x32bOp(tcgen05.Repetition(OUT_SUBTILE)), Float32
-                )
-                o_store_atom = cute.make_copy_atom(
-                    tcgen05.St32x32bOp(tcgen05.Repetition(OUT_SUBTILE)), Float32
-                )
-                part_layout = cute.make_layout((LOCAL_ROWS, OUT_SUBTILE))
-                o_high_part = cute.composition(o_high, part_layout)
-                o_low_part = cute.composition(o_low, part_layout)
-                s_load = tcgen05.make_tmem_copy(s_atom, ts).get_slice(tid)
-                p_store = tcgen05.make_tmem_copy(p_atom, p_high).get_slice(tid)
-                o_load = tcgen05.make_tmem_copy(o_load_atom, o_high_part).get_slice(tid)
-                o_store = tcgen05.make_tmem_copy(o_store_atom, o_high_part).get_slice(tid)
-
-                anchor = -Float32.inf
-                row_sum = Float32(0.0)
-                for tile_id in cutlass.range(trips, unroll=1):
-                    s_slot = s_get.wait_and_advance()
-                    p_slot = p_put.acquire_and_advance()
-                    new_anchor, tile_sum = _prec_softmax_tile(
-                        ts,
-                        s_load,
-                        s_slot,
-                        p_high,
-                        p_low,
-                        p_store,
-                        p_store.partition_S(p_high).shape,
-                        seq - tile_id * KEY_TILE,
-                        anchor,
-                        tile_id == 0,
-                    )
-                    if tile_id != 0 and cute.arch.vote_any_sync(new_anchor != anchor):
-                        correction = Float32(1.0)
-                        if new_anchor != anchor:
-                            correction = cute.math.exp2(
-                                (anchor - new_anchor) * LOG2_SCALE,
-                                fastmath=True,
-                            )
-                        _prec_rescale_output(o_high_part, o_load, o_store, correction)
-                        _prec_rescale_output(o_low_part, o_load, o_store, correction)
-                        cute.arch.fence_view_async_tmem_store()
-                        row_sum *= correction
-
-                    cute.arch.sync_warp()
-                    with cute.arch.elect_one():
-                        p_slot.commit()
-                    row_sum += tile_sum
-                    anchor = new_anchor
-
-                p_put.tail()
-                _prec_wait_for_pv(v_pipe, trips - 1)
-                _prec_write_output(o_high_part, o_low_part, so, o_load, row_sum)
-                store_ready.arrive_unaligned()
-                release_tmem.wait_unaligned()
-                tmem.free(pool.base_ptr)
-
-        # The loop can reuse these addresses for a different query tile. Both
-        # CTAs have to retire their remote arrivals before invalidating them.
-        cute.arch.cluster_arrive()
-        cute.arch.cluster_wait()
-        if tid == 0:
-            for i in cutlass.range_constexpr(barrier_count):
-                prims.mbarrier_inval(barriers + i)
-        cute.arch.sync_threads()
 
     @dsl_user_op
     def _ld_v4_i32_nc(addr: Int64, *, loc=None, ip=None):
@@ -2277,17 +2047,8 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
         task_queue: cute.Tensor,
         seq: cutlass.Constexpr,
         worker_count: cutlass.Constexpr,
-        use_pipelined: cutlass.Constexpr,
     ):
-        """O(1)-clean-layer compact-queue persistent cluster dispatcher for Pass-2 repair.
-
-        Reads a single cached scalar `n_tasks = task_count[0]`:
-          - When `n_tasks == 0` (the ~72% clean VAE attention layers), every cluster exits
-            immediately without scanning the flag tensor at all.
-          - When `n_tasks > 0`, clusters stride `cluster_id, cluster_id + worker_count, ...`
-            across `task_queue[0..n_tasks-1]` with zero scanning overhead and exact
-            2-CTA cluster lockstep.
-        """
+        """O(1)-clean-layer compact-queue persistent cluster dispatcher for Pass-2 repair."""
         block_x, _, _ = cute.arch.block_idx()
         cluster_id = cute.arch.make_warp_uniform(Int32(block_x // 2))
         n_tasks = cute.arch.make_warp_uniform(task_count[0])
@@ -2297,232 +2058,30 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
             query_tile = packed & Int32(0xF)
             batch = head_task // HEADS
             head = head_task % HEADS
-            if cutlass.const_expr(use_pipelined):
-                precise_attention_body_pipelined(
-                    qk,
-                    pv,
-                    tq,
-                    tk,
-                    tv,
-                    to,
-                    gq,
-                    gk,
-                    gv,
-                    go,
-                    q_layout,
-                    k_layout,
-                    v_layout,
-                    o_layout,
-                    vmnk,
-                    seq,
-                    query_tile,
-                    head,
-                    batch,
-                )
-            else:
-                precise_attention_body(
-                    qk,
-                    pv,
-                    tq,
-                    tk,
-                    tv,
-                    to,
-                    gq,
-                    gk,
-                    gv,
-                    go,
-                    q_layout,
-                    k_layout,
-                    v_layout,
-                    o_layout,
-                    vmnk,
-                    seq,
-                    query_tile,
-                    head,
-                    batch,
-                )
-
-    @cute.jit
-    def _chunk8_has_any_flag(flags, head_base, head_count, lane):
-        """Scan 8 consecutive heads (8 x 16 int32 = 512 B) across 32 warp lanes."""
-        sub_head = lane >> 2  # 0..7
-        col_base = (lane & 3) * 4  # 0, 4, 8, 12
-        ht = head_base + sub_head
-        acc = Int32(0)
-        if ht < head_count:
-            b = ht // HEADS
-            h = ht % HEADS
-            acc = (
-                flags[b, h, col_base]
-                | flags[b, h, col_base + 1]
-                | flags[b, h, col_base + 2]
-                | flags[b, h, col_base + 3]
+            precise_attention_body_pipelined(
+                qk,
+                pv,
+                tq,
+                tk,
+                tv,
+                to,
+                gq,
+                gk,
+                gv,
+                go,
+                q_layout,
+                k_layout,
+                v_layout,
+                o_layout,
+                vmnk,
+                seq,
+                query_tile,
+                head,
+                batch,
             )
-        return cute.arch.warp_redux_sync(acc, "or") != 0
-
-    @cute.kernel
-    def _kf_vae_sdpa_d64_precise_dispatch(
-        qk,
-        pv,
-        tq,
-        tk,
-        tv,
-        to,
-        gq,
-        gk,
-        gv,
-        go,
-        q_layout,
-        k_layout,
-        v_layout,
-        o_layout,
-        vmnk,
-        flags: cute.Tensor,
-        seq: cutlass.Constexpr,
-        head_count: cutlass.Constexpr,
-        worker_count: cutlass.Constexpr,
-    ):
-        block_x, _, _ = cute.arch.block_idx()
-        query_tiles = cute.ceil_div(seq, QUERY_TILE)
-        for head_task in cutlass.range(block_x // 2, head_count, worker_count, unroll=1):
-            batch = head_task // HEADS
-            head = head_task % HEADS
-            large_value, bad_ranks = head_repair_flags(flags, batch, head)
-            if large_value or bad_ranks != 0:
-                for query_tile in cutlass.range(query_tiles, unroll=1):
-                    # The two bits represent the two CTAs in this query pair.
-                    bad_tile = ((bad_ranks >> (query_tile * 2)) & 3) != 0
-                    if large_value or bad_tile:
-                        precise_attention_body(
-                            qk,
-                            pv,
-                            tq,
-                            tk,
-                            tv,
-                            to,
-                            gq,
-                            gk,
-                            gv,
-                            go,
-                            q_layout,
-                            k_layout,
-                            v_layout,
-                            o_layout,
-                            vmnk,
-                            seq,
-                            query_tile,
-                            head,
-                            batch,
-                        )
-
-    @cute.kernel
-    def _kf_vae_sdpa_d64_precise_dispatch_tile_parallel(
-        qk,
-        pv,
-        tq,
-        tk,
-        tv,
-        to,
-        gq,
-        gk,
-        gv,
-        go,
-        q_layout,
-        k_layout,
-        v_layout,
-        o_layout,
-        vmnk,
-        flags: cute.Tensor,
-        seq: cutlass.Constexpr,
-        head_count: cutlass.Constexpr,
-        worker_count: cutlass.Constexpr,
-    ):
-        """Zero-atomic deterministic (head, query_tile)-parallel persistent cluster dispatcher."""
-        block_x, _, _ = cute.arch.block_idx()
-        tid, _, _ = cute.arch.thread_idx()
-        lane = tid & 31
-        cluster_id = cute.arch.make_warp_uniform(Int32(block_x // 2))
-        query_tiles = cute.ceil_div(seq, QUERY_TILE)
-        task_slot = Int32(0)
-
-        if cutlass.const_expr(query_tiles == 8):
-            chunk_count = (head_count + 7) // 8
-            for chunk_idx in cutlass.range(chunk_count, unroll=1):
-                head_base = chunk_idx * 8
-                if _chunk8_has_any_flag(flags, head_base, head_count, lane):
-                    for sub in cutlass.range(8, unroll=1):
-                        head_task = head_base + sub
-                        if head_task < head_count:
-                            batch = head_task // HEADS
-                            head = head_task % HEADS
-                            large_value, bad_ranks = head_repair_flags(flags, batch, head)
-                            if large_value or bad_ranks != 0:
-                                for query_tile in cutlass.range(query_tiles, unroll=1):
-                                    bad_tile = ((bad_ranks >> (query_tile * 2)) & 3) != 0
-                                    if large_value or bad_tile:
-                                        if task_slot == cluster_id:
-                                            precise_attention_body(
-                                                qk,
-                                                pv,
-                                                tq,
-                                                tk,
-                                                tv,
-                                                to,
-                                                gq,
-                                                gk,
-                                                gv,
-                                                go,
-                                                q_layout,
-                                                k_layout,
-                                                v_layout,
-                                                o_layout,
-                                                vmnk,
-                                                seq,
-                                                query_tile,
-                                                head,
-                                                batch,
-                                            )
-                                        task_slot = task_slot + Int32(1)
-                                        if task_slot == Int32(worker_count):
-                                            task_slot = Int32(0)
-        else:
-            for head_task in cutlass.range(head_count, unroll=1):
-                batch = head_task // HEADS
-                head = head_task % HEADS
-                large_value, bad_ranks = head_repair_flags(flags, batch, head)
-                if large_value or bad_ranks != 0:
-                    for query_tile in cutlass.range(query_tiles, unroll=1):
-                        bad_tile = ((bad_ranks >> (query_tile * 2)) & 3) != 0
-                        if large_value or bad_tile:
-                            if task_slot == cluster_id:
-                                precise_attention_body(
-                                    qk,
-                                    pv,
-                                    tq,
-                                    tk,
-                                    tv,
-                                    to,
-                                    gq,
-                                    gk,
-                                    gv,
-                                    go,
-                                    q_layout,
-                                    k_layout,
-                                    v_layout,
-                                    o_layout,
-                                    vmnk,
-                                    seq,
-                                    query_tile,
-                                    head,
-                                    batch,
-                                )
-                            task_slot = task_slot + Int32(1)
-                            if task_slot == Int32(worker_count):
-                                task_slot = Int32(0)
 
     class _KfVaeSdpaLauncher:
-        def __init__(self, precise_mode: str = "compact_pipelined", max_clusters: int = 152):
-            self.precise_mode = str(precise_mode)
+        def __init__(self, max_clusters: int = 152):
             self.max_clusters = max(1, int(max_clusters))
 
         @cute.jit
@@ -2540,10 +2099,6 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
             batch, seq, _, _ = q.shape
             tail = seq % QUERY_TILE
             query_tiles = cute.ceil_div(seq, QUERY_TILE)
-            use_compact = (
-                self.precise_mode in ("compact_pipelined", "compact") and query_tiles <= 16
-            )
-            use_pipelined = self.precise_mode == "compact_pipelined"
             main_arguments = _make_main_arguments(q, k, v, out)
             if cutlass.const_expr(seq >= QUERY_TILE and 0 < tail <= 8):
                 tail_arguments = make_tail_arguments(q, k, v, tail, 1)
@@ -2555,7 +2110,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
                     task_count,
                     seq,
                     tail,
-                    use_compact,
+                    True,
                 ).launch(
                     grid=(2 * query_tiles, HEADS, batch),
                     block=(192, 1, 1),
@@ -2570,7 +2125,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
                     flags,
                     task_count,
                     seq,
-                    use_compact,
+                    True,
                 ).launch(
                     grid=(2 * query_tiles, HEADS, batch),
                     block=(192, 1, 1),
@@ -2600,139 +2155,67 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
                 vmnk,
             ) = main_arguments
             head_count = batch * HEADS
-            if cutlass.const_expr(use_compact):
-                if cutlass.const_expr(query_tiles == 8):
-                    _kf_vae_sdpa_d64_compact_flags_q8(
-                        flags,
-                        task_count,
-                        task_queue,
-                    ).launch(
-                        grid=(batch, 1, 1),
-                        block=(128, 1, 1),
-                        stream=stream,
-                    )
-                else:
-                    _kf_vae_sdpa_d64_compact_flags_generic(
-                        flags,
-                        task_count,
-                        task_queue,
-                        query_tiles,
-                    ).launch(
-                        grid=(batch, HEADS, 1),
-                        block=(32, 1, 1),
-                        stream=stream,
-                    )
-                worker_count = min(head_count * query_tiles, self.max_clusters)
-                _kf_vae_sdpa_d64_precise_dispatch_compact(
-                    qk,
-                    pv_value,
-                    tq,
-                    tk,
-                    tv,
-                    to,
-                    gq,
-                    gk,
-                    gv,
-                    go,
-                    q_layout,
-                    k_layout,
-                    v_layout,
-                    o_layout,
-                    vmnk,
+            if cutlass.const_expr(query_tiles == 8):
+                _kf_vae_sdpa_d64_compact_flags_q8(
+                    flags,
                     task_count,
                     task_queue,
-                    seq,
-                    worker_count,
-                    use_pipelined,
                 ).launch(
-                    grid=(2 * worker_count, 1, 1),
-                    block=(192, 1, 1),
-                    cluster=(2, 1, 1),
-                    stream=stream,
-                )
-            elif cutlass.const_expr(self.precise_mode != "stock"):
-                worker_count = min(head_count * query_tiles, self.max_clusters)
-                _kf_vae_sdpa_d64_precise_dispatch_tile_parallel(
-                    qk,
-                    pv_value,
-                    tq,
-                    tk,
-                    tv,
-                    to,
-                    gq,
-                    gk,
-                    gv,
-                    go,
-                    q_layout,
-                    k_layout,
-                    v_layout,
-                    o_layout,
-                    vmnk,
-                    flags,
-                    seq,
-                    head_count,
-                    worker_count,
-                ).launch(
-                    grid=(2 * worker_count, 1, 1),
-                    block=(192, 1, 1),
-                    cluster=(2, 1, 1),
+                    grid=(batch, 1, 1),
+                    block=(128, 1, 1),
                     stream=stream,
                 )
             else:
-                worker_count = min(head_count, 296)
-                _kf_vae_sdpa_d64_precise_dispatch(
-                    qk,
-                    pv_value,
-                    tq,
-                    tk,
-                    tv,
-                    to,
-                    gq,
-                    gk,
-                    gv,
-                    go,
-                    q_layout,
-                    k_layout,
-                    v_layout,
-                    o_layout,
-                    vmnk,
+                _kf_vae_sdpa_d64_compact_flags_generic(
                     flags,
-                    seq,
-                    head_count,
-                    worker_count,
+                    task_count,
+                    task_queue,
+                    query_tiles,
                 ).launch(
-                    grid=(2 * worker_count, 1, 1),
-                    block=(192, 1, 1),
-                    cluster=(2, 1, 1),
+                    grid=(batch, HEADS, 1),
+                    block=(32, 1, 1),
                     stream=stream,
                 )
+            worker_count = min(head_count * query_tiles, self.max_clusters)
+            _kf_vae_sdpa_d64_precise_dispatch_compact(
+                qk,
+                pv_value,
+                tq,
+                tk,
+                tv,
+                to,
+                gq,
+                gk,
+                gv,
+                go,
+                q_layout,
+                k_layout,
+                v_layout,
+                o_layout,
+                vmnk,
+                task_count,
+                task_queue,
+                seq,
+                worker_count,
+            ).launch(
+                grid=(2 * worker_count, 1, 1),
+                block=(192, 1, 1),
+                cluster=(2, 1, 1),
+                stream=stream,
+            )
 
-    _launch = _KfVaeSdpaLauncher(precise_mode="compact_pipelined", max_clusters=152)
 
-_KF_VAE_SDPA_COMPILED: dict[tuple[int, int, int, str, int], Any] = {}
-
-
-def _resolve_precise_mode(precise_mode: str | None = None) -> str:
-    raw = precise_mode if precise_mode is not None else "compact_pipelined"
-    normalized = str(raw).strip().lower()
-    if normalized in ("stock", "head_serial", "serial"):
-        return "stock"
-    if normalized in ("tile_parallel", "tile-parallel", "r2"):
-        return "tile_parallel"
-    if normalized in ("compact", "compact_unpipelined"):
-        return "compact"
-    return "compact_pipelined"
+_KF_VAE_SDPA_COMPILED: dict[tuple[int, int, int, int], Any] = {}
 
 
-def _resolve_precise_max_clusters(device: torch.device, max_clusters: int | None = None) -> int:
-    if max_clusters is not None and int(max_clusters) > 0:
-        return int(max_clusters)
-    try:
-        sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)
-        if sm_count > 0:
-            return sm_count
-    except (RuntimeError, AttributeError):
-        pass
+def _resolve_precise_max_clusters(device: torch.device) -> int:
+    if torch.cuda.is_available():
+        try:
+            sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)
+            if sm_count > 0:
+                return sm_count
+        except RuntimeError:
+            pass
     return 152
 
 
@@ -2759,14 +2242,10 @@ def _get_compiled(
     device: torch.device,
     batch: int,
     seq: int,
-    *,
-    precise_mode: str | None = None,
-    max_clusters: int | None = None,
 ):
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    mode = _resolve_precise_mode(precise_mode)
-    clusters = 296 if mode == "stock" else _resolve_precise_max_clusters(device, max_clusters)
-    key = (dev_idx, int(batch), int(seq), mode, int(clusters))
+    clusters = _resolve_precise_max_clusters(device)
+    key = (dev_idx, int(batch), int(seq), int(clusters))
     fn = _KF_VAE_SDPA_COMPILED.get(key)
     if fn is None:
         with torch.cuda.device(device):
@@ -2795,10 +2274,7 @@ def _get_compiled(
                 stride_order=(0,),
                 assumed_align=16,
             )
-            launcher = _KfVaeSdpaLauncher(
-                precise_mode=mode,
-                max_clusters=clusters,
-            )
+            launcher = _KfVaeSdpaLauncher(max_clusters=clusters)
             fn = cute.compile(
                 launcher,
                 example,
@@ -2813,9 +2289,9 @@ def _get_compiled(
             )
             _KF_VAE_SDPA_COMPILED[key] = fn
             logger.info(
-                f"H3KfVaeSdpaD64[dev={dev_idx}]: compiled kf-O-VAE4-SDPA R3 "
+                f"H3KfVaeSdpaD64[dev={dev_idx}]: compiled compact_pipelined "
                 f"(batch={batch}, seq={seq}, heads={HEADS}, dim={HEAD_DIM}, "
-                f"precise_mode={mode}, max_clusters={clusters})."
+                f"max_clusters={clusters})."
             )
     return fn
 
@@ -2824,53 +2300,10 @@ def warmup_vae_sdpa_kf_d64(
     device: torch.device,
     batch: int,
     seq: int,
-    *,
-    precise_mode: str | None = None,
-    max_clusters: int | None = None,
 ) -> None:
     """Pre-compile the CuTe executable outside CUDA graph capture."""
     if vae_sdpa_kf_available():
-        _get_compiled(
-            device,
-            batch,
-            seq,
-            precise_mode=precise_mode,
-            max_clusters=max_clusters,
-        )
-
-
-def vae_sdpa_kf_d64_cute_with_mode(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    *,
-    precise_mode: str | None = None,
-    max_clusters: int | None = None,
-) -> torch.Tensor:
-    """Direct helper for A/B benchmarking compact_pipelined / compact / tile_parallel / stock modes."""
-    batch, seq, _, _ = q.shape
-    if batch == 0 or seq == 0:
-        return q.new_empty(q.shape)
-    q_c = _ensure_aligned_16(q)
-    k_c = _ensure_aligned_16(k)
-    v_c = _ensure_aligned_16(v)
-    out = torch.empty_like(q_c)
-    query_tiles = (seq + QUERY_TILE - 1) // QUERY_TILE
-    flags = torch.empty((batch, HEADS, 2 * query_tiles), dtype=torch.int32, device=q_c.device)
-    task_count = torch.empty((1,), dtype=torch.int32, device=q_c.device)
-    task_queue = torch.empty(
-        (max(1, batch * HEADS * query_tiles),), dtype=torch.int32, device=q_c.device
-    )
-    fn = _get_compiled(
-        q_c.device,
-        batch,
-        seq,
-        precise_mode=precise_mode,
-        max_clusters=max_clusters,
-    )
-    with torch.cuda.device(q_c.device):
-        fn(q_c, k_c, v_c, out, flags, task_count, task_queue)
-    return out
+        _get_compiled(device, batch, seq)
 
 
 @torch.library.custom_op(

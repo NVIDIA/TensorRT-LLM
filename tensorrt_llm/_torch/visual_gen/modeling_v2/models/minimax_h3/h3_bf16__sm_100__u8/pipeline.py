@@ -63,7 +63,6 @@ from .components.vae import (
     cleanup_vae_caches,
     decode_audio,
     decode_video,
-    defer_audio_vae_clone,
     ensure_audio_vae_graph_captured,
 )
 from .kernels.dit_attn_ce_scatter import cleanup_ce_scatter_states
@@ -524,8 +523,6 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
         if self._uses_tensor_parallel_text_encoder:
             self._text_encoder_is_fused = True
             encoder = self._load_tensor_parallel_text_encoder(checkpoint_dir, device)
-            if "text_encoder" in offloaded and hasattr(encoder, "set_cuda_graph_enabled"):
-                encoder.set_cuda_graph_enabled(False)
             return encoder
         if device.type == "cuda" and self.workflow != "ref2va" and "text_encoder" not in offloaded:
             logger.info("MiniMax-H3 loading fused 50-layer text-only encoder at tp_size=1")
@@ -1120,19 +1117,13 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
                         if pending_tile_calib:
                             ev_aud_start = torch.cuda.Event(enable_timing=True)
                             ev_aud_end = torch.cuda.Event(enable_timing=True)
-                            with (
-                                defer_audio_vae_clone(self.audio_vae),
-                                torch.cuda.stream(audio_stream),
-                            ):
+                            with torch.cuda.stream(audio_stream):
                                 ev_aud_start.record(audio_stream)
                                 audio_raw = audio_fn(audio_latents)
                                 ev_aud_end.record(audio_stream)
                             audio_calib_events = (ev_aud_start, ev_aud_end)
                         else:
-                            with (
-                                defer_audio_vae_clone(self.audio_vae),
-                                torch.cuda.stream(audio_stream),
-                            ):
+                            with torch.cuda.stream(audio_stream):
                                 audio_raw = audio_fn(audio_latents)
 
                         audio_done = torch.cuda.Event()
@@ -1181,12 +1172,7 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
             if isinstance(audio_latents, torch.Tensor) and audio_latents.is_cuda:
                 audio_latents.record_stream(audio_stream)
 
-            defer_ctx = (
-                defer_audio_vae_clone(self.audio_vae)
-                if self.audio_vae is not None
-                else nullcontext()
-            )
-            with defer_ctx, torch.cuda.stream(audio_stream):
+            with torch.cuda.stream(audio_stream):
                 audio_raw = audio_fn(audio_latents)
             audio_done = torch.cuda.Event()
             audio_done.record(audio_stream)
@@ -1917,14 +1903,9 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
                     and self.text_encoder is not None
                     and self.device.type == "cuda"
                     and "text_encoder" not in self.offloader.requested_components()
-                    and hasattr(self.text_encoder, "warmup_cuda_graphs")
+                    and hasattr(self.text_encoder, "warmup_gemm_buckets")
                 ):
-                    captured = self.text_encoder.warmup_cuda_graphs()
-                    if captured:
-                        logger.info(
-                            "MiniMax-H3 pre-captured text encoder CUDA graph buckets: %s",
-                            captured,
-                        )
+                    self.text_encoder.warmup_gemm_buckets()
                 if _pre_te_warmup_enabled() and self.world_size > 1 and dist.is_initialized():
                     dist.barrier()
                 vae_warmup_ctx = (

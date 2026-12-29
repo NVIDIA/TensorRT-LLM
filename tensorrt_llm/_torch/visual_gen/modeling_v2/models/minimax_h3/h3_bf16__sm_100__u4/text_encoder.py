@@ -30,7 +30,6 @@ from ..ops.text_qk_norm_rope import text_qk_norm_rope
 from ..packing import MINIMAX_H3_TEXT_ENCODER_LAYER
 from .components.linear import Linear, TensorParallelSubgroup, TensorParallelSum, shard_bounds
 
-_TEXT_ENCODER_GRAPH_BUCKETS = (64, 128, 256, 512)
 _TP1_COMPILE_MIN_SEQ = 2
 _TP1_COMPILE_MAX_SEQ = 4096
 _TP1_GRAPH_OFF_COMPILE_OPTIONS: dict[str, Any] = {
@@ -43,13 +42,6 @@ _TP1_GRAPH_OFF_COMPILE_OPTIONS: dict[str, Any] = {
     "cpp_wrapper": True,
     "emulate_precision_casts": True,
 }
-
-
-def _select_graph_bucket(seq_len: int) -> int | None:
-    for bucket in _TEXT_ENCODER_GRAPH_BUCKETS:
-        if seq_len <= bucket:
-            return bucket
-    return None
 
 
 def _reduce_inplace(
@@ -404,20 +396,6 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
         self.layers = nn.ModuleList(
             _TextBlock(text_config, mapping, device) for _ in range(target_layer)
         )
-        self._use_cuda_graph = False
-        self._graphs: dict[
-            int,
-            tuple[
-                torch.cuda.CUDAGraph,
-                torch.Tensor,
-                torch.Tensor,
-                torch.Tensor,
-                torch.Tensor,
-            ],
-        ] = {}
-        self._graph_pool: Any = None
-        self._graph_stream: torch.cuda.Stream | None = None
-        self._graph_weight_ptr: int | None = None
         self._compiled_tp1_enabled: bool = False
         self._compiled_tp1_mod: _CompiledExactFP32ResTextEncoder | None = None
         self._compiled_tp1_fn: Any = None
@@ -463,7 +441,7 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
             self._compiled_tp1_weight_ptr = weight_ptr
             self._compiled_tp1_warmed = False
             return compiled
-        except (RuntimeError, OSError, ValueError, TypeError) as exc:
+        except (RuntimeError, OSError, ValueError) as exc:
             logger.warning(
                 "MiniMax-H3 compiled TP=1 text encoder setup failed; falling back to eager: %s",
                 exc,
@@ -519,7 +497,7 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
                 _TP1_COMPILE_MAX_SEQ,
             )
             return True
-        except (RuntimeError, OSError, ValueError, TypeError) as exc:
+        except (RuntimeError, OSError, ValueError) as exc:
             logger.warning(
                 "MiniMax-H3 compiled TP=1 text encoder warmup failed; falling back to eager: %s",
                 exc,
@@ -531,17 +509,8 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
             self._compiled_tp1_warmed = False
             return False
 
-    def set_cuda_graph_enabled(self, enabled: bool) -> None:
-        self._use_cuda_graph = bool(enabled)
-        if not self._use_cuda_graph:
-            self.cleanup()
-
     def cleanup(self, *, clear_compiled: bool = False) -> None:
-        """Release captured bucketed text-encoder CUDA graphs, private pool, and optional compiled wrappers."""
-        self._graphs.clear()
-        self._graph_pool = None
-        self._graph_stream = None
-        self._graph_weight_ptr = None
+        """Release optional compiled text-encoder wrappers."""
         if clear_compiled:
             self._compiled_tp1_mod = None
             self._compiled_tp1_fn = None
@@ -578,10 +547,7 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
         input_ids: torch.Tensor,
         positions: torch.Tensor,
         offsets: torch.Tensor,
-        *,
-        in_graph: bool = False,
     ) -> torch.Tensor:
-        del in_graph
         if self.mapping.tp_size == 1:
             x = F.embedding(input_ids, self.embedding)
             reduce = None
@@ -598,122 +564,6 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
             x = x + residual
         return x
 
-    def _ensure_cuda_graph(
-        self,
-        bucket: int,
-        device: torch.device,
-        seed_ids: torch.Tensor | None = None,
-    ) -> tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        weight_ptr = self.embedding.data_ptr()
-        if self._graph_weight_ptr is not None and self._graph_weight_ptr != weight_ptr:
-            self.cleanup()
-
-        entry = self._graphs.get(bucket)
-        if entry is not None:
-            return entry
-
-        if self._graph_pool is None:
-            self._graph_pool = torch.cuda.graph_pool_handle()
-        if self._graph_stream is None or self._graph_stream.device != device:
-            self._graph_stream = torch.cuda.Stream(device=device)
-        static_ids = torch.zeros(bucket, dtype=torch.long, device=device)
-        if seed_ids is not None:
-            static_ids[: int(seed_ids.numel())].copy_(seed_ids)
-        offsets = torch.tensor([0, bucket], device=device, dtype=torch.int32)
-        positions = torch.arange(bucket, device=device, dtype=torch.int32)
-
-        capture_stream = self._graph_stream
-        capture_stream.wait_stream(torch.cuda.current_stream(device))
-        with torch.cuda.stream(capture_stream):
-            for _ in range(2):
-                _ = self._forward_layers(static_ids, positions, offsets, in_graph=True)
-        torch.cuda.current_stream(device).wait_stream(capture_stream)
-
-        if self.mapping.tp_size > 1 and dist.is_initialized():
-            # Drain non-captured collectives across all TP subgroup ranks before
-            # entering stream capture to avoid ProcessGroupNCCL/symm_mem capture races.
-            capture_stream.synchronize()
-            pg = getattr(self.reduce, "process_group", None) or getattr(
-                self.reduce, "_process_group", None
-            )
-            if pg is not None:
-                dist.barrier(group=pg)
-            else:
-                dist.barrier()
-
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, pool=self._graph_pool, stream=capture_stream):
-            static_out = self._forward_layers(static_ids, positions, offsets, in_graph=True)
-
-        entry = (graph, static_ids, static_out, positions, offsets)
-        self._graphs[bucket] = entry
-        self._graph_weight_ptr = weight_ptr
-        return entry
-
-    def _sync_any_failed(self, local_failed: int, device: torch.device) -> bool:
-        if self.mapping.tp_size > 1 and dist.is_initialized():
-            pg = getattr(self.reduce, "process_group", None) or getattr(
-                self.reduce, "_process_group", None
-            )
-            flag = torch.tensor([local_failed], dtype=torch.int32, device=device)
-            if pg is not None:
-                dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=pg)
-            else:
-                dist.all_reduce(flag, op=dist.ReduceOp.MAX)
-            return int(flag.item()) != 0
-        return local_failed != 0
-
-    @torch.inference_mode()
-    def warm_cuda_graphs(
-        self,
-        buckets: tuple[int, ...] = _TEXT_ENCODER_GRAPH_BUCKETS,
-    ) -> None:
-        """Pre-capture all bucketed CUDA graphs during warmup to eliminate cold capture stalls."""
-        device = self.embedding.device
-        if device.type != "cuda" or not self._use_cuda_graph or torch.is_grad_enabled():
-            return
-        torch.cuda.set_device(device)
-
-        def _capture_all() -> bool:
-            for bucket in buckets:
-                if bucket in self._graphs:
-                    continue
-                local_failed = 0
-                try:
-                    self._ensure_cuda_graph(bucket, device)
-                except (RuntimeError, OSError, ValueError, TypeError) as exc:
-                    local_failed = 1
-                    logger.warning(
-                        "MiniMax-H3 text encoder CUDA graph warmup failed (tp_size=%d, bucket=%d): %s",
-                        self.mapping.tp_size,
-                        bucket,
-                        exc,
-                    )
-                if self._sync_any_failed(local_failed, device):
-                    return False
-            return True
-
-        if _capture_all():
-            return
-
-        self.set_cuda_graph_enabled(False)
-
-    def _encode_cuda_graph(
-        self,
-        input_ids: torch.Tensor,
-        seq_len: int,
-        bucket: int,
-        device: torch.device,
-    ) -> torch.Tensor:
-        graph, static_ids, static_out, _positions, _offsets = self._ensure_cuda_graph(
-            bucket, device, seed_ids=input_ids
-        )
-        static_ids[:seq_len].copy_(input_ids, non_blocking=input_ids.is_pinned())
-        if seq_len < bucket:
-            static_ids[seq_len:].zero_()
-        graph.replay()
-        return static_out[:seq_len].clone().unsqueeze(0)
-
     @torch.inference_mode()
     def encode(self, input_ids: torch.Tensor) -> torch.Tensor:
         device = self.embedding.device
@@ -721,68 +571,11 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
             torch.cuda.set_device(device)
         flat_ids = input_ids.reshape(-1)
         seq_len = int(flat_ids.numel())
-        bucket = _select_graph_bucket(seq_len) if seq_len > 0 else None
-        if (
-            device.type == "cuda"
-            and self._use_cuda_graph
-            and bucket is not None
-            and not torch.is_grad_enabled()
-        ):
-            # When input_ids is already pinned int64 on CPU and the bucket graph is
-            # captured, _encode_cuda_graph copies directly into static_ids asynchronously
-            # with zero intermediate GPU allocation and zero cudaStreamSynchronize.
-            weight_ptr = self.embedding.data_ptr()
-            need_capture = bucket not in self._graphs or (
-                self._graph_weight_ptr is not None and self._graph_weight_ptr != weight_ptr
-            )
-            if (
-                not need_capture
-                and flat_ids.dtype == torch.long
-                and (flat_ids.device == device or flat_ids.is_pinned())
-            ):
-                ids_for_graph = flat_ids
-            else:
-                ids_for_graph = flat_ids.to(
-                    device=device, dtype=torch.long, non_blocking=flat_ids.is_pinned()
-                )
-            if self.mapping.tp_size > 1:
-                capture_ok = True
-                if need_capture:
-                    local_failed = 0
-                    try:
-                        self._ensure_cuda_graph(bucket, device, seed_ids=ids_for_graph)
-                    except (RuntimeError, OSError, ValueError, TypeError) as exc:
-                        local_failed = 1
-                        logger.warning(
-                            "MiniMax-H3 text encoder CUDA graph capture failed (tp_size=%d, bucket=%d); "
-                            "coordinating fallback to eager execution: %s",
-                            self.mapping.tp_size,
-                            bucket,
-                            exc,
-                        )
-                    if self._sync_any_failed(local_failed, device):
-                        self.set_cuda_graph_enabled(False)
-                        capture_ok = False
-                if capture_ok:
-                    return self._encode_cuda_graph(ids_for_graph, seq_len, bucket, device)
-            else:
-                try:
-                    return self._encode_cuda_graph(ids_for_graph, seq_len, bucket, device)
-                except (RuntimeError, OSError, ValueError, TypeError) as exc:
-                    logger.warning(
-                        "MiniMax-H3 text encoder CUDA graph failed (tp_size=%d, bucket=%d); "
-                        "falling back to eager execution: %s",
-                        self.mapping.tp_size,
-                        bucket,
-                        exc,
-                    )
-                    self.set_cuda_graph_enabled(False)
         input_ids_dev = flat_ids.to(
             device=device, dtype=torch.long, non_blocking=flat_ids.is_pinned()
         )
         if (
             device.type == "cuda"
-            and not self._use_cuda_graph
             and self._compiled_tp1_enabled
             and not self._compiled_tp1_failed
             and _TP1_COMPILE_MIN_SEQ <= seq_len <= _TP1_COMPILE_MAX_SEQ
@@ -801,7 +594,7 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
                             max=_TP1_COMPILE_MAX_SEQ,
                         )
                     return compiled_fn(input_ids_dev)
-                except (RuntimeError, OSError, ValueError, TypeError) as exc:
+                except (RuntimeError, OSError, ValueError) as exc:
                     logger.warning(
                         "MiniMax-H3 compiled TP=1 text encoder failed at seq_len=%d; "
                         "falling back to eager: %s",
@@ -814,4 +607,4 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
                     self._compiled_tp1_fn = None
         offsets = torch.tensor([0, seq_len], device=device, dtype=torch.int32)
         positions = torch.arange(seq_len, device=device, dtype=torch.int32)
-        return self._forward_layers(input_ids_dev, positions, offsets, in_graph=False).unsqueeze(0)
+        return self._forward_layers(input_ids_dev, positions, offsets).unsqueeze(0)

@@ -334,6 +334,9 @@ def test_u1_sm100_cuda_ops_parity_against_reference() -> None:
         ffn_swiglu_cute as ffn_mod,
     )
     from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u1.kernels import (
+        gemm_gated_res_cute as ggr_cute_mod,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u1.kernels import (
         gemm_gated_res_w5 as w5_mod,
     )
     from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u1.kernels import (
@@ -367,6 +370,23 @@ def test_u1_sm100_cuda_ops_parity_against_reference() -> None:
         ).to(torch.bfloat16)
         torch.testing.assert_close(go, gr, atol=4e-2, rtol=4e-2)
     assert len(w5_mod._COMPILED_W5) > 0
+
+    # 4b. DiT down_proj GEMM+Gated-Residual CuTe (K=14336)
+    assert ggr_cute_mod.gemm_gated_res_cute_available()
+    ggr_cute_mod._compiled.clear()
+    dx = torch.randn(256, 14336, device=dev, dtype=torch.bfloat16) * 0.1
+    dw = torch.randn(5376, 14336, device=dev, dtype=torch.bfloat16) * 0.02
+    dres = torch.randn(256, 5376, device=dev, dtype=torch.bfloat16) * 0.1
+    dgate = torch.randn(2, 5376, device=dev, dtype=torch.bfloat16) * 0.1
+    didx = torch.zeros(256, device=dev, dtype=torch.int32)
+    do_c = ggr_cute_mod.gemm_gated_res_cute(dx, dw, dres, dgate, didx)
+    assert len(ggr_cute_mod._compiled) > 0, (
+        "Expected SM100 u1 CuTe gemm_gated_res_cute dispatch at K=14336, not fallback"
+    )
+    dr_c = (
+        dres.float() + dgate[didx].float() * torch.nn.functional.linear(dx.float(), dw.float())
+    ).to(torch.bfloat16)
+    torch.testing.assert_close(do_c, dr_c, atol=4e-2, rtol=4e-2)
 
     assert vffn_mod.vae_ffn_w6_available()
     vffn_mod._compiled.clear()

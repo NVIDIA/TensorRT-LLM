@@ -68,7 +68,6 @@ from .components.vae import (
     cleanup_vae_caches,
     decode_audio,
     decode_video,
-    defer_audio_vae_clone,
     ensure_audio_vae_graph_captured,
     set_audio_vae_graph_off_compile_enabled,
 )
@@ -488,7 +487,6 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
         )
         text_encoder.load_weights(weights)
         text_encoder = text_encoder.eval()
-        text_encoder.set_cuda_graph_enabled(False)
         text_encoder.set_compiled_tp1_enabled(True)
         return text_encoder
 
@@ -1258,7 +1256,6 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
                     audio_stream.wait_event(denoise_done)
                     audio_latents.record_stream(audio_stream)
                     with (
-                        defer_audio_vae_clone(self.audio_vae),
                         torch.cuda.stream(audio_stream),
                         torch.autocast(device_type="cuda", enabled=False),
                     ):
@@ -1314,7 +1311,6 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
                 audio_latents.record_stream(audio_stream)
 
                 with (
-                    defer_audio_vae_clone(self.audio_vae),
                     torch.cuda.stream(audio_stream),
                     torch.autocast(device_type="cuda", enabled=False),
                 ):
@@ -1357,11 +1353,7 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
         if isinstance(audio_latents, torch.Tensor) and audio_latents.is_cuda:
             audio_latents.record_stream(audio_stream)
 
-        defer_ctx = (
-            defer_audio_vae_clone(self.audio_vae) if self.audio_vae is not None else nullcontext()
-        )
         with (
-            defer_ctx,
             torch.cuda.stream(audio_stream),
             torch.autocast(device_type="cuda", enabled=False),
         ):

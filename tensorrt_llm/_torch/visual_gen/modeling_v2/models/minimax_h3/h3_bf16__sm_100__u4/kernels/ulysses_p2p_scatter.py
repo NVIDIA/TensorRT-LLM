@@ -601,7 +601,7 @@ def get_registered_group(group_name: str) -> dist.ProcessGroup | None:
     ):
         try:
             return dist.distributed_c10d._resolve_process_group(group_name)
-        except (KeyError, ValueError, RuntimeError, AttributeError):
+        except (KeyError, ValueError, RuntimeError):
             return None
     return None
 
