@@ -1605,6 +1605,9 @@ def test_submit_engine_death_after_registration_preserves_engine_dead_error(
         died = False
 
         class _DieOnAdmissionExit:
+            def locked(self) -> bool:
+                return orig_lock.locked()
+
             def acquire(self, *args: object, **kwargs: object) -> bool:
                 return orig_lock.acquire(*args, **kwargs)
 

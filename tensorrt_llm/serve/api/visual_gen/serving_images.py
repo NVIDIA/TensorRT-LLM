@@ -487,7 +487,10 @@ class ImageServing(VisualGenBaseServing):
                 task.add_done_callback(
                     functools.partial(self._on_image_edit_task_done,
                                       submission=submission))
-                output = await asyncio.shield(task)
+                # Let the completion callback report failures after request
+                # cancellation without a second report from asyncio.shield().
+                await asyncio.wait((task, ))
+                output = task.result()
             except ValidationError as exc:
                 return render_visual_gen_validation_error(
                     exc, self.create_error_response)

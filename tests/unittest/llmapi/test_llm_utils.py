@@ -14,8 +14,6 @@
 # limitations under the License.
 import asyncio
 import json
-import threading
-import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -214,26 +212,13 @@ def test_LlmArgs_default_gpus_per_node():
 
 
 @pytest.mark.cpu_only
-def test_AsyncQueue():
+@pytest.mark.asyncio
+async def test_AsyncQueue():
     queue = AsyncQueue()
-
-    # put data to queue sync in a thread
-    # async get data from queue in the current event loop
-    # NOTE: the event loop in the two threads are different
-
-    def put_data_to_queue():
-        for i in range(10):
-            time.sleep(0.1)
-            queue.put(i)
-
-    async def get_data_from_queue():
-        for i in range(10):
-            print(f"get: {queue.get()}")
-
-    thread = threading.Thread(target=put_data_to_queue)
-    thread.start()
-    asyncio.run(get_data_from_queue())
-    thread.join()
+    item, _ = await asyncio.gather(queue.get(timeout=5),
+                                   asyncio.to_thread(queue.sync_q.put, "ready"))
+    assert item == "ready"
+    assert queue.empty()
 
 
 @pytest.mark.cpu_only

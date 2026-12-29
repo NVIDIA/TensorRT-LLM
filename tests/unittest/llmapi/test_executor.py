@@ -372,7 +372,8 @@ def test_result_zero_timeout_completes_with_queued_responses():
     assert len(result.outputs[0].token_ids) == 2
 
 
-def test_sync_queue_zero_timeout_checks_for_queued_item():
+@pytest.mark.asyncio
+async def test_sync_queue_zero_timeout_checks_for_queued_item():
     queue = AsyncQueue()
     queue.put("ready")
 
