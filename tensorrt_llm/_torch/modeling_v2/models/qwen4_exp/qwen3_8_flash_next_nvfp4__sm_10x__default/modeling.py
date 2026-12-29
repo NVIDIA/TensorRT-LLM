@@ -7124,9 +7124,8 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         # Collective; once a load (the post-load walk reaches this hook again).
         if self._tep_finar is None and device.type == "cuda":
             self._tep_finar = _tep_finar_build(self, device)
-        # Collective where set; once a load. The walk above rebuilds `tp_sum` / `expert_sum` at
-        # every pass, so a later pass binds the built launch again.
-        if getattr(self, "_tep_tpsum", None) is None and device.type == "cuda":
+        # Keep the initial refusal across refits. Rebind a successful launch after each walk.
+        if device.type == "cuda" and not hasattr(self, "_tep_tpsum"):
             self._tep_tpsum = _tep_tpsum_build(self, device)
         elif getattr(self, "_tep_tpsum", None) is not None:
             _tep_tpsum_bind(self, self._tep_tpsum)
@@ -11039,14 +11038,12 @@ def _tep_tpsum_build(core, device):
     op = None
     check_bufs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
     prep_err = ""
+    ensure_cutedsl_torch_distributed(world)
+    if not dist.is_initialized() or dist.get_world_size() != world:
+        raise RuntimeError(f"{TEP_TPSUM_LAMPORT_ENV} found no {world}-rank torch group")
+    if dist.get_rank() != rank:
+        raise RuntimeError(f"{TEP_TPSUM_LAMPORT_ENV}: the torch WORLD rank order differs from TP's")
     try:
-        ensure_cutedsl_torch_distributed(world)
-        if not dist.is_initialized() or dist.get_world_size() != world:
-            raise RuntimeError(f"{TEP_TPSUM_LAMPORT_ENV} found no {world}-rank torch group")
-        if dist.get_rank() != rank:
-            raise RuntimeError(
-                f"{TEP_TPSUM_LAMPORT_ENV}: the torch WORLD rank order differs from TP's"
-            )
         with torch.cuda.device(device):
             op = tep_tp_sum_build(
                 rank, get_env_enable_pdl(), early=True, world=world, mapping=core.mapping
@@ -19695,11 +19692,8 @@ def _dp_head_shard_check(group, lm_head, counts) -> list:
 def _dp_head_shard_build(shell, device):
     """`DP_HEAD_SHARD_ENV`, read once after load (the shell's `post_load_weights`): the rank's
     `_DpHeadShard` (and the worker's `draft_head` hook), or None. Collective over the attention-DP
-    group where set at a layout it serves: the group's peer buffers, then one all-gather over the
-    attention-DP group of whether each rank's group was built and the row counts whose slice
-    logits differ on a rank (a count no rank failed is served; a group missing anywhere leaves the
-    heads unchanged on every rank). Everything deciding before the collectives is the layout, the
-    deploy configuration or the env, the same on every rank."""
+    group. Each subgroup acquires its buffers. All TP ranks then exchange mismatching row counts
+    and decide whether to use the remaining counts. A missing group leaves every head unchanged."""
     heads = _dp_head_shard_heads()
     if not heads:
         return None
@@ -19746,9 +19740,11 @@ def _dp_head_shard_build(shell, device):
     if why is not None:
         logger.warning(f"{DP_HEAD_SHARD_ENV} is set but ignored: {why}; the heads are unchanged")
         return None
-    from tensorrt_llm._torch.distributed.communicator import Distributed
-    from tensorrt_llm._torch.distributed.peer_buffers import PeerTransport
-    from tensorrt_llm._torch.speculative.group_sharded_sampling import GroupShardedVerify
+    from tensorrt_llm._torch.distributed.peer_buffers import PeerTransport, _PeerVote
+    from tensorrt_llm._torch.speculative.group_sharded_sampling import (
+        GroupShardedVerify,
+        _confirm_group_setup,
+    )
 
     domain = _dp_head_shard_group() == "domain"
     _allowed_hs = (
@@ -19786,64 +19782,66 @@ def _dp_head_shard_build(shell, device):
             f"range; the heads are unchanged"
         )
         return None
-    counts = frozenset().union(*want.values())
-    from tensorrt_llm._errors import RuntimeInitError
-
-    # Only a coordinated refusal can safely enter the full TP fallback vote.
+    counts = tuple(frozenset().union(*want.values()))
+    vote = _PeerVote.for_tp(core.mapping)
     group = GroupShardedVerify.create(
         core.mapping, weight, size, max_rows, None if domain else PeerTransport.IPC
     )
-    shard = validation_error = None
-    bad = []
+    # A missing subgroup rejects every count. Zero pads shorter lists of mismatches.
+    report = counts
+    error = None
     if group is not None:
         try:
             bad = _dp_head_shard_check(group, lm_head, counts)
-            shard = _DpHeadShard(
-                group, core, want.get("verify", frozenset()), want.get("draft", frozenset())
-            )
-            if device.type == "cuda":
-                torch.cuda.synchronize(device)
+            report = tuple(bad) + (0,) * (len(counts) - len(bad))
         except BaseException as exc:
-            # None means validation failed, distinct from a list of mismatching rows.
-            bad, validation_error = None, exc
+            error = exc
     try:
-        error = "" if group is not None else f"no group of {size} ranks"
-        reports = Distributed.get(core.mapping).tp_allgather((error, bad))
-        if any(b is None for _, b in reports):
-            if validation_error is not None:
-                raise validation_error
-            raise RuntimeInitError("Sharded head validation failed on a peer")
-        errors = [e for e, _ in reports if e]
-        refused = frozenset().union(*(frozenset(b) for _, b in reports))
+        reports = vote.gather(report)
     except BaseException as exc:
         if group is not None:
             group.buffers.quarantine()
-        if not isinstance(exc, Exception):
-            raise
-        raise RuntimeInitError("Failed to validate sharded head buffers") from exc
-    if errors:
-        if group is not None:
-            group.buffers.abort()
+        if error is not None and not isinstance(error, Exception):
+            raise error from exc
+        raise
+
+    # Prepare every candidate and finish outstanding writes before the final TP decision.
+    shard = draft = None
+    details = ""
+    if group is not None and error is None:
+        try:
+            refused = frozenset(map(int, reports.flat)) - {0}
+            verify_rows = want.get("verify", frozenset()) - refused
+            draft_rows = want.get("draft", frozenset()) - refused
+            if verify_rows or draft_rows:
+                shard = _DpHeadShard(group, core, verify_rows, draft_rows)
+                if draft_rows:
+                    draft = _DpShardDraftHead(core, shard)
+                details = (
+                    f"attention-DP heads over vocabulary slices ({DP_HEAD_SHARD_ENV}): "
+                    f"rank {core.dp_rank} of {core.dp_size}, group of {size} "
+                    f"({group.buffers.transport.value}), slice [{group.vocab_offset}, "
+                    f"{group.vocab_offset + group.local_vocab}), verify rows "
+                    f"{sorted(verify_rows)}, draft rows {sorted(draft_rows)}, "
+                    f"not bitwise on some rank (full head kept): {sorted(refused)}"
+                )
+        except BaseException as exc:
+            error = exc
+    if group is not None and device.type == "cuda":
+        try:
+            torch.cuda.synchronize(device)
+        except BaseException as exc:
+            if error is None or isinstance(error, Exception):
+                error = exc
+    if not _confirm_group_setup(vote, group, shard is not None, error):
         logger.warning(
-            f"{DP_HEAD_SHARD_ENV} is set but ignored on every rank: {errors[0]}; the heads are "
-            "unchanged"
+            f"{DP_HEAD_SHARD_ENV} is set but ignored on every rank: no group of {size} ranks "
+            "or no bitwise matching rows; the heads are unchanged"
         )
         return None
-    assert shard is not None
-    shard.verify_rows -= refused
-    shard.draft_rows -= refused
-    if shard.draft_rows:
-        worker.draft_head = _DpShardDraftHead(core, shard)
-    logger.info(
-        f"attention-DP heads over vocabulary slices ({DP_HEAD_SHARD_ENV}): rank {core.dp_rank} "
-        f"of {core.dp_size}, group of {size} ({group.buffers.transport.value}), slice "
-        f"[{group.vocab_offset}, {group.vocab_offset + group.local_vocab}), verify rows "
-        f"{sorted(shard.verify_rows)}, draft rows {sorted(shard.draft_rows)}, not bitwise on some "
-        f"rank (full head kept): {sorted(refused)}"
-    )
-    if not shard.verify_rows and not shard.draft_rows:
-        group.buffers.abort()
-        return None
+    if draft is not None:
+        worker.draft_head = draft
+    logger.info(details)
     return shard
 
 
@@ -20992,6 +20990,7 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
         # `DP_HEAD_SHARD_ENV` (opt-in): the attention-DP heads over vocabulary slices, built
         # after load.
         self._dp_head_shard: _DpHeadShard | None = None
+        self._dp_head_shard_prepared = False
 
     @property
     def samples_from_vocab_shards(self) -> bool:
@@ -21173,9 +21172,10 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
         self.model.post_load_weights()
         if self.one_rank:
             self._build_heads(self.lm_head.weight.data)
-        elif self.spec_worker is not None and self._dp_head_shard is None:
-            # Collective where set (every rank of the attention-DP group builds it).
+        elif self.spec_worker is not None and not self._dp_head_shard_prepared:
+            # Refit must keep the load-time decision even when the group declined.
             self._dp_head_shard = _dp_head_shard_build(self, self.lm_head.weight.device)
+            self._dp_head_shard_prepared = True
 
     def _build_heads(self, weight: torch.Tensor) -> None:
         """The tp1 heads' copies of `weight`: the draft head's FP8 copies (per row, and packed

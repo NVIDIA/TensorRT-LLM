@@ -15,15 +15,15 @@ CUDA graph is captured. Built only under MPI (``AllReduce`` skips it with MPI di
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import Optional, Tuple
 
 import torch
 
 from tensorrt_llm.functional import AllReduceFusionOp
-from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
-from .ll_exchange import _PeerBuffers
+from .ll_exchange import _cached_workspace, _PeerBuffers
 from .ops import MNNVLAllReduce
 
 # Fusion op -> (quantized output, normalized output): the fusions of the CuTe DSL norm kernels.
@@ -32,6 +32,14 @@ _OUTPUTS = MNNVLAllReduce._FUSED_NORM_OUTPUTS
 
 class Tp2Unavailable(RuntimeError):
     """The TP pair agreed to use the library all-reduce after safe cleanup."""
+
+
+@dataclass(frozen=True, slots=True)
+class _Tp2Key:
+    # Mapping equality still distinguishes layouts. Its hash sorts cp_config.
+    mapping: Mapping = field(hash=False)
+    hidden: int
+    max_tokens: int
 
 
 class Tp2AllReduceNorm:
@@ -52,7 +60,32 @@ class Tp2AllReduceNorm:
 
         return Tp2WarpAllReduceNormKernel.supports_hidden(hidden)
 
+    @classmethod
+    def cached(
+        cls, cache: dict, mapping: Mapping, hidden: int, max_tokens: int
+    ) -> Tp2AllReduceNorm | None:
+        key = _Tp2Key(mapping, hidden, max_tokens)
+        return _cached_workspace(cache, key, cls._create, mapping, hidden, max_tokens)
+
+    @classmethod
+    def _create(
+        cls,
+        mapping: Mapping,
+        hidden: int,
+        max_tokens: int,
+        *,
+        _cache_error: BaseException | None = None,
+    ) -> Tp2AllReduceNorm | None:
+        if _cache_error is not None:
+            _PeerBuffers.create(mapping, 0, error=_cache_error)
+            return None
+        kernel = cls.__new__(cls)
+        return kernel if kernel._setup(mapping, hidden, max_tokens, required=False) else None
+
     def __init__(self, mapping: Mapping, hidden: int, max_tokens: int) -> None:
+        self._setup(mapping, hidden, max_tokens, required=True)
+
+    def _setup(self, mapping: Mapping, hidden: int, max_tokens: int, *, required: bool) -> bool:
         self.mapping = mapping
         self.hidden = hidden
         self.max_tokens = max_tokens
@@ -66,7 +99,9 @@ class Tp2AllReduceNorm:
         # A failed collective cannot carry another vote. Agree only on local setup below.
         bufs = _PeerBuffers.create(mapping, size)
         if bufs is None:
-            raise Tp2Unavailable("no peer memory")
+            if required:
+                raise Tp2Unavailable("no peer memory")
+            return False
         error = None
         try:
             self.ctl = torch.zeros((4,), dtype=torch.int32, device=dev)  # epoch, arrival counter
@@ -96,13 +131,11 @@ class Tp2AllReduceNorm:
         except BaseException as exc:
             error = exc
         refused = bufs.owner.confirm(error)
-        if refused is not None:
+        if required and refused is not None:
             raise Tp2Unavailable(
                 f"TP2 all-reduce workspace setup failed on rank {refused}"
             ) from error
-        logger.info(
-            f"[TP2 all-reduce] workspace {size >> 20} MiB for {max_tokens} tokens, H {hidden}"
-        )
+        return refused is None
 
     def supports(
         self,

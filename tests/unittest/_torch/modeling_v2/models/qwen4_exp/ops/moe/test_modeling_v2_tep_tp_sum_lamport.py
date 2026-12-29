@@ -219,12 +219,14 @@ def test_the_shared_launch_needs_both_operands(given):
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("builder", ["build", "build_tp_sum"])
-@pytest.mark.parametrize("fail_site", ["compile", "workspace"])
+@pytest.mark.parametrize("fail_site", ["compile", "workspace", "world"])
 def test_rank_local_compile_failure_raises_on_every_rank(monkeypatch, builder, fail_site):
     """If `_compile` or workspace allocation fails on one rank after symmetric-memory setup,
     every rank still enters the `ReduceOp.MIN` readiness `all_reduce` using the pre-allocated
     vote tensor and raises instead of hanging its peers."""
     import torch.distributed as dist
+
+    from tensorrt_llm._errors import RuntimeInitError
 
     votes = []
     cur_rank = {"value": 0}
@@ -258,6 +260,8 @@ def test_rank_local_compile_failure_raises_on_every_rank(monkeypatch, builder, f
     def fake_all_reduce(t, op=None, group=None):
         assert op == dist.ReduceOp.MIN
         votes.append(int(t.item()))
+        if fail_site == "world":
+            raise RuntimeError("broken WORLD")
         # Simulate rank 1 failing: MIN across the group is 0 on every rank.
         t.fill_(0)
 
@@ -283,12 +287,14 @@ def test_rank_local_compile_failure_raises_on_every_rank(monkeypatch, builder, f
         cur_rank["value"] = rank
         exc_type = ValueError if (rank == 1 and fail_site == "compile") else RuntimeError
         match = "synthetic rank-1" if rank == 1 else "failed on a peer rank"
+        if fail_site == "world":
+            exc_type, match = RuntimeInitError, "WORLD"
         with pytest.raises(exc_type, match=match):
             if builder == "build":
                 op.build(rank, False)
             else:
                 op.build_tp_sum(rank, False)
-    assert votes == [1, 0, 1, 1]
+    assert votes == ([1] * op.WORLD if fail_site == "world" else [1, 0, 1, 1])
 
 
 @pytest.mark.cpu_only
@@ -461,15 +467,20 @@ def test_mnnvl_post_export_failure_raises_on_every_rank(monkeypatch, fail_site):
 
     import tensorrt_llm._torch.distributed.mnnvl_memory as mnnvl_mod
     from tensorrt_llm._errors import RuntimeInitError
+    from tensorrt_llm._torch.distributed.communicator import Distributed
 
     votes = []
+    closed = []
+    retained = []
     cur_rank = {"value": 0}
     cpu_dev = torch.device("cpu")
 
     class _FakeTpMnnvl:
-        @staticmethod
-        def get_comm(mapping):
-            return mnnvl_mod.ProcessGroupComm(object())
+        def close(self):
+            closed.append(cur_rank["value"])
+
+        def quarantine(self):
+            retained.append(cur_rank["value"])
 
         def __init__(self, mapping, nbytes):
             if cur_rank["value"] == 1 and fail_site == "rollback":
@@ -492,17 +503,22 @@ def test_mnnvl_post_export_failure_raises_on_every_rank(monkeypatch, fail_site):
 
     def fake_all_reduce(t, op=None, group=None):
         assert op == dist.ReduceOp.MIN
-        votes.append(int(t.item()))
-        if len(votes) % 2 == 0:  # First prepare the vote, then report workspace readiness.
+        assert group is mapping.tp_group_pg
+        if int(t.item()) <= 1:  # Ignore host slot preparation and successful closes.
+            votes.append(int(t.item()))
             t.fill_(failure)
 
     monkeypatch.setattr(dist, "all_reduce", fake_all_reduce)
-    mapping = SimpleNamespace(is_multi_node=lambda: True)
+    monkeypatch.setattr(Distributed, "get", lambda mapping: SimpleNamespace())
+    mapping = SimpleNamespace(is_multi_node=lambda: True, tp_size=8, tp_group_pg=object())
 
     for rank in range(8):
-        cur_rank["value"] = rank
+        cur_rank["value"] = mapping.tp_rank = rank
         match = "synthetic rank-1" if rank == 1 else "MNNVL"
         with pytest.raises(RuntimeInitError if failure < 0 else RuntimeError, match=match) as exc:
             op._alloc_symmetric((1, 8, 16), 8, rank, cpu_dev, mapping=mapping)
         assert isinstance(exc.value, RuntimeInitError) == (failure < 0)
-    assert votes[1::2] == [1, failure, 1, 1, 1, 1, 1, 1]
+    assert votes == [1, failure, 1, 1, 1, 1, 1, 1]
+    owners = [r for r in range(8) if r != 1 or fail_site == "view"]
+    assert closed == (owners if failure == 0 else [])
+    assert retained == (owners if failure < 0 else [])

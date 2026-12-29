@@ -40,13 +40,13 @@ nodes of one NVLink domain. Without either, ``create`` returns None and callers 
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Generic, List, Optional, Sequence, Tuple, TypeVar
 
 import torch
 import triton
 import triton.language as tl
 
-from tensorrt_llm.logger import logger
+from tensorrt_llm._errors import RuntimeInitError
 from tensorrt_llm.mapping import Mapping
 
 from ..modules.fla.op import gdc_wait_with_memory_clobber
@@ -538,7 +538,9 @@ class _PeerBuffers:
         self.owner = None
 
     @classmethod
-    def create(cls, mapping: Mapping, nbytes: int, fill: int = 0) -> Optional["_PeerBuffers"]:
+    def create(
+        cls, mapping: Mapping, nbytes: int, fill: int = 0, *, error: BaseException | None = None
+    ) -> Optional["_PeerBuffers"]:
         """Collective over the TP group (every rank must call it in step); None without peer memory."""
         from tensorrt_llm._ipc_utils import can_access_peer
         from tensorrt_llm._utils import mpi_disabled
@@ -550,27 +552,39 @@ class _PeerBuffers:
         # The first communicator split includes the parent ranks, even when
         # some pipeline stages cannot use a peer transport.
         comm = TpMnnvlMemory.get_comm(mapping)
-        vote = _PeerVote(comm)
+        vote = _PeerVote.for_mnnvl(mapping, comm, probe=True)
         from pynvml import NVMLError
 
-        from tensorrt_llm._errors import RuntimeInitError
-
         multi_node = mapping.is_multi_node()
-        probe_error = None
-        try:
-            supported = MnnvlMemory.supports_mnnvl() if multi_node else can_access_peer(mapping)
-        except RuntimeInitError as error:
-            probe_error, supported = error, False
-        except (RuntimeError, NVMLError):
-            supported = False
-        except BaseException as error:
-            probe_error, supported = error, False
-        if not vote.agree((supported, multi_node, nbytes, fill), probe_error) or not supported:
+        supported = False
+        if error is None:
+            try:
+                if multi_node:
+                    supported = (
+                        comm.Get_size() == mapping.tp_size
+                        and comm.Get_rank() == mapping.tp_rank
+                        and MnnvlMemory.supports_mnnvl()
+                    )
+                else:
+                    supported = can_access_peer(mapping)
+            except RuntimeInitError as exc:
+                error = exc
+            except (RuntimeError, NVMLError):
+                pass
+            except BaseException as exc:
+                error = exc
+        if not vote.agree((supported, multi_node, nbytes, fill), error) or not supported:
             return None
         if multi_node:
             return PeerBuffers._create_mnnvl(mapping, nbytes, cls, fill=fill, vote=vote)
+        # Only the exact, ordered TP group can index the IPC handle table.
         return PeerBuffers._create_ipc(
-            mapping, nbytes, cls, fill=fill, label="TP peer exchange buffers", vote=vote
+            mapping,
+            nbytes,
+            cls,
+            fill=fill,
+            label="TP peer exchange buffers",
+            vote=None if vote.comm is comm else vote,
         )
 
     @classmethod
@@ -578,7 +592,9 @@ class _PeerBuffers:
         cls, mapping: Mapping, nbytes: int, fill: int, comm: Any
     ) -> Optional["_PeerBuffers"]:
         """Allocate peer buffers once the caller has confirmed MNNVL support on all TP ranks."""
-        return PeerBuffers._create_mnnvl(mapping, nbytes, cls, fill=fill, vote=_PeerVote(comm))
+        return PeerBuffers._create_mnnvl(
+            mapping, nbytes, cls, fill=fill, vote=_PeerVote.for_mnnvl(mapping, comm)
+        )
 
 
 class TPKeyExchange:
@@ -648,6 +664,8 @@ class TPKeyExchange:
         num_channels: int = _NUM_CHANNELS,
         fast_gumbel: bool = False,
         argmax_row_split: bool = False,
+        *,
+        _cache_error: BaseException | None = None,
     ) -> Optional["TPKeyExchange"]:
         """Collective over the TP group; None where peer memory is unavailable (caller keeps NCCL).
 
@@ -661,7 +679,7 @@ class TPKeyExchange:
             return None
         max_rows = max(_MIN_MAX_ROWS, triton.next_power_of_2(max_rows))
         buffers = _PeerBuffers.create(
-            mapping, cls.buffer_bytes(mapping.tp_size, num_channels, max_rows)
+            mapping, cls.buffer_bytes(mapping.tp_size, num_channels, max_rows), error=_cache_error
         )
         if buffers is None:
             return None
@@ -678,11 +696,7 @@ class TPKeyExchange:
             )
         except BaseException as exc:
             error = exc
-        refused = buffers.owner.confirm(error)
-        if refused is not None:
-            logger.warning(f"[TPKeyExchange] setup failed on rank {refused}")
-            return None
-        return exchange
+        return exchange if buffers.owner.confirm(error) is None else None
 
     def channel_protocol_args(self, channel: int) -> Tuple[torch.Tensor, List[int], int]:
         """What a kernel that runs this exchange's protocol itself needs for ``channel``
@@ -1493,6 +1507,8 @@ class TPGroupExchange:
         max_merge_rows: int,
         num_channels: int = 4,
         gather_head_dim: int = 0,
+        *,
+        _cache_error: BaseException | None = None,
     ) -> Optional["TPGroupExchange"]:
         """Collective over the whole TP group. ``max_bytes``: largest per-(source, destination) payload;
         ``max_merge_rows``: largest ``rows x P`` of one alltoall_merge (its LSE words share that payload);
@@ -1504,6 +1520,7 @@ class TPGroupExchange:
             mapping,
             cls.buffer_bytes(group_size, max_words, num_channels),
             fill=LAMPORT_EMPTY & 0xFF,
+            error=_cache_error,
         )
         if buffers is None:
             return None
@@ -1520,11 +1537,7 @@ class TPGroupExchange:
             )
         except BaseException as exc:
             error = exc
-        refused = buffers.owner.confirm(error)
-        if refused is not None:
-            logger.warning(f"[TPGroupExchange] setup failed on rank {refused}")
-            return None
-        return exchange
+        return exchange if buffers.owner.confirm(error) is None else None
 
     def close(self) -> None:
         """Release the peer memory (every rank calls it after its last launch)."""
@@ -1848,7 +1861,54 @@ class TPGroupExchange:
         return out_fp8 if fp8 else out
 
 
-_GROUP_EXCHANGES: Dict[tuple, Optional[TPGroupExchange]] = {}
+_Workspace = TypeVar("_Workspace")
+_Key = TypeVar("_Key")
+
+
+class _CacheEntry(Generic[_Workspace]):
+    __slots__ = ("value",)
+    value: _Workspace | None
+
+
+def _cached_workspace(
+    cache: dict[_Key, _CacheEntry[_Workspace]],
+    key: _Key,
+    create: Callable[..., _Workspace | None],
+    *args: Any,
+    check_capture: bool = False,
+) -> _Workspace | None:
+    """Reserve on a cold miss. The transport probe votes on any reservation error."""
+    entry = cache.get(key)
+    if entry is not None:
+        try:
+            return entry.value
+        except AttributeError as exc:
+            raise RuntimeInitError("Peer workspace setup is incomplete") from exc
+    if check_capture and torch.cuda.is_current_stream_capturing():
+        return None
+
+    try:
+        try:
+            entry = _CacheEntry()
+            cache[key] = entry
+        except BaseException as exc:
+            # An unsupported layout can return locally without entering the probe.
+            create(*args, _cache_error=exc)
+            if not isinstance(exc, Exception):
+                raise
+            return None
+        entry.value = create(*args)
+        return entry.value
+    except BaseException:
+        # An uncommitted slot never contains a usable workspace.
+        try:
+            cache.pop(key, None)
+        except MemoryError:
+            pass
+        raise
+
+
+_GROUP_EXCHANGES: dict[tuple, _CacheEntry[TPGroupExchange]] = {}
 
 # Payload dtypes of TPGroupExchange.allgather: those whose all-ones words are NaN.
 _ALLGATHER_DTYPES = (
@@ -1879,24 +1939,21 @@ def get_tp_group_exchange(
         gather_head_dim,
         torch.cuda.current_device(),
     )
-    if key not in _GROUP_EXCHANGES:
-        if torch.cuda.is_current_stream_capturing():
-            return None
-        ex = TPGroupExchange.create(
-            mapping, group_size, max_bytes, max_merge_rows, num_channels, gather_head_dim
-        )
-        if ex is None:
-            _GROUP_EXCHANGES[key] = None
-        else:
-            ex._buffers.owner.publish(_GROUP_EXCHANGES, key, ex)
-        logger.info(
-            f"[TPGroupExchange] tp_size={mapping.tp_size} group_size={group_size} rank={mapping.tp_rank}: "
-            f"{'LL exchange over ' + ex.transport if ex is not None else 'unavailable'}"
-        )
-    return _GROUP_EXCHANGES[key]
+    return _cached_workspace(
+        _GROUP_EXCHANGES,
+        key,
+        TPGroupExchange.create,
+        mapping,
+        group_size,
+        max_bytes,
+        max_merge_rows,
+        num_channels,
+        gather_head_dim,
+        check_capture=True,
+    )
 
 
-_EXCHANGES: Dict[tuple, Optional[TPKeyExchange]] = {}
+_EXCHANGES: dict[tuple, _CacheEntry[TPKeyExchange]] = {}
 
 
 def create_tp_key_exchange(
@@ -1912,16 +1969,13 @@ def create_tp_key_exchange(
         fast_gumbel,
         argmax_row_split,
     )
-    if key not in _EXCHANGES:
-        ex = TPKeyExchange.create(
-            mapping, max_rows, fast_gumbel=fast_gumbel, argmax_row_split=argmax_row_split
-        )
-        if ex is None:
-            _EXCHANGES[key] = None
-        else:
-            ex._buffers.owner.publish(_EXCHANGES, key, ex)
-        logger.info(
-            f"[TPKeyExchange] tp_size={mapping.tp_size} rank={mapping.tp_rank}: "
-            f"{'LL exchange over ' + ex.transport if ex is not None else 'unavailable (NCCL)'}"
-        )
-    return _EXCHANGES[key]
+    return _cached_workspace(
+        _EXCHANGES,
+        key,
+        TPKeyExchange.create,
+        mapping,
+        max_rows,
+        _NUM_CHANNELS,
+        fast_gumbel,
+        argmax_row_split,
+    )

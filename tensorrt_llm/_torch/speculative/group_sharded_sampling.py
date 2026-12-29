@@ -42,10 +42,11 @@ import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm._errors import RuntimeInitError
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
-from ..distributed.peer_buffers import PeerBuffers, PeerTransport
+from ..distributed.peer_buffers import PeerBuffers, PeerTransport, _PeerVote
 from ..pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
 from .sharded_sampling import prefer_argmax
 
@@ -512,6 +513,31 @@ def _collect_kernel(params_ptr, tokens_ptr, out_ptr, calls_ptr, count, rank, gre
         tl.store(out_ptr + own_row, got & 0xFFFFFFFF)
 
 
+def _confirm_group_setup(
+    vote: _PeerVote,
+    group: GroupShardedVerify | None,
+    ready: bool,
+    error: BaseException | None = None,
+) -> bool:
+    """Publish only after the whole TP group agrees. A missing subgroup already rolled back."""
+    try:
+        status = vote.decide(-1 if error is not None else int(ready), error)
+        if status < 0:
+            if error is not None and not isinstance(error, Exception):
+                raise error
+            raise RuntimeInitError("Failed to validate sharded head buffers") from error
+        if not status and group is not None:
+            group.buffers.abort()
+        return bool(status)
+    except BaseException as exc:
+        # The load owner must tear down the workers after a failed vote or subgroup rollback.
+        if group is not None:
+            group.buffers.quarantine()
+        if isinstance(exc, Exception) and not isinstance(exc, RuntimeInitError):
+            raise RuntimeInitError("Sharded head setup failed") from exc
+        raise
+
+
 class GroupShardedVerify:
     """The sharded verify head and sampler of one node-local group of attention-DP ranks.
 
@@ -626,7 +652,7 @@ class GroupShardedVerify:
         transport: Optional[PeerTransport] = PeerTransport.IPC,
     ) -> Optional["GroupShardedVerify"]:
         """The sampler of this rank's group of ``group_size`` consecutive attention-DP ranks, or None where the group is
-        unsupported (the same answer on every rank). Collective over the attention-DP group.
+        unsupported. Each subgroup confirms its own buffers before the caller agrees across TP.
 
         ``transport``: how the members map each other's buffers. IPC (the default) needs a node-local group; None lets
         the peer buffers pick, so a group of every attention-DP rank may also span the nodes of one NVLink domain
@@ -651,12 +677,16 @@ class GroupShardedVerify:
         ):
             return None
         # Consecutive ranks form a group: the tensor-parallel group of this mapping.
-        group = Mapping(
-            world_size=mapping.world_size,
-            rank=mapping.rank,
-            gpus_per_node=mapping.gpus_per_node,
-            tp_size=group_size,
-            pp_size=mapping.world_size // group_size,
+        group = (
+            mapping
+            if group_size == mapping.tp_size
+            else Mapping(
+                world_size=mapping.world_size,
+                rank=mapping.rank,
+                gpus_per_node=mapping.gpus_per_node,
+                tp_size=group_size,
+                pp_size=mapping.world_size // group_size,
+            )
         )
         nbytes = cls.buffer_layout(group_size, max_rows, weight.shape[1])["end"]
         buffers = PeerBuffers.create(group, nbytes, transport=transport)

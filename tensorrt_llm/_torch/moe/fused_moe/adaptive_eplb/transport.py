@@ -22,7 +22,6 @@ import torch
 from tensorrt_llm._torch.distributed.mnnvl_memory import (
     EpMnnvlMemory,
     MnnvlMemory,
-    _describe,
     _transport_failed,
 )
 from tensorrt_llm.logger import logger
@@ -452,23 +451,42 @@ def _plan_layer(layer: int, backend: AdaptiveEplbBackend) -> LayerBlockLayout:
     return LayerBlockLayout(planes, slots.pop())
 
 
+def _migration_failure(
+    error: BaseException, *, layer: int | None = None, prefix: str = ""
+) -> tuple[str, BaseException | None]:
+    """Keep a failure vote even when formatting the diagnostic raises an interrupt."""
+    failure = "MNNVL setup failed"
+    interrupt = None if isinstance(error, Exception) else error
+    try:
+        if layer is not None:
+            prefix = f"layer {layer}: "
+        failure = f"{prefix}{type(error).__name__}: {error}"
+    except BaseException as diagnostic:
+        if interrupt is None and not isinstance(diagnostic, Exception):
+            interrupt = diagnostic
+    return failure, interrupt
+
+
 def migrate_backend_weights(
     backends: Mapping[int, AdaptiveEplbBackend],
     transport: PeerSlotTransport,
     device: torch.device,
-    failure: str | None = None,
+    failure: str | BaseException | None = None,
 ) -> int:
-    """Move every layer's slot planes into a block of ``transport``; collective over EP. Unclaimed
-    MNNVL address reservations roll back on failure; returns the bytes moved on this rank."""
+    """Move each layer's slot planes into a block of ``transport`` collectively over EP.
+
+    The initial vote includes a failure message or a local copy stream exception.
+    Return the bytes moved on this rank.
+    """
     plans: dict[int, LayerBlockLayout] = {}
     interrupt = None
-    if failure is None:
+    if isinstance(failure, BaseException):
+        failure, interrupt = _migration_failure(failure, prefix="the copy stream: ")
+    elif failure is None:
         try:
             plans = {layer: _plan_layer(layer, backends[layer]) for layer in sorted(backends)}
         except BaseException as exc:
-            failure = _describe(exc)
-            if not isinstance(exc, Exception):
-                interrupt = exc
+            failure, interrupt = _migration_failure(exc)
     errors = transport.allgather(failure)
     if interrupt is not None:
         raise interrupt
@@ -481,9 +499,7 @@ def migrate_backend_weights(
         if device.type == "cuda":
             torch.cuda.synchronize(device)
     except BaseException as exc:
-        failure = _describe(exc)
-        if not isinstance(exc, Exception):
-            interrupt = exc
+        failure, interrupt = _migration_failure(exc)
     for layer, layout in plans.items():
         # The allocator now votes reservation failures. Never reserve a
         # window before the EP ranks have agreed on this layer's layout.
@@ -498,16 +514,12 @@ def migrate_backend_weights(
         except BaseException as exc:
             if _transport_failed(exc):
                 raise
-            failure = f"layer {layer}: {_describe(exc)}"
-            if not isinstance(exc, Exception):
-                interrupt = exc
+            failure, interrupt = _migration_failure(exc, layer=layer)
     try:
         if failure is None and device.type == "cuda":
             torch.cuda.synchronize(device)
     except BaseException as exc:
-        failure = _describe(exc)
-        if not isinstance(exc, Exception):
-            interrupt = exc
+        failure, interrupt = _migration_failure(exc)
     errors = transport.allgather(failure)
     if interrupt is not None:
         raise interrupt
@@ -604,8 +616,8 @@ def migrate_model_weights(
     stream, failure = None, None
     try:
         stream = dedicated_copy_stream(device)
-    except Exception as exc:  # noqa: BLE001 - voted with the plans
-        failure = f"the copy stream: {type(exc).__name__}: {exc}"
+    except BaseException as exc:
+        failure = exc  # The first planning vote also covers copy stream creation.
     moved = migrate_backend_weights(backends, transport, device, failure)
     logger.info(
         f"adaptive EPLB moved {moved / float(1 << 30):.2f} GiB of slot planes of {len(backends)} "

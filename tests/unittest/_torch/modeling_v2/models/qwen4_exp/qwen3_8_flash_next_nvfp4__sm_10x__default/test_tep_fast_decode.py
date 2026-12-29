@@ -985,10 +985,9 @@ def test_gqa_rows32_honors_explicit_splitk_max_rows(
 
 
 @pytest.mark.cpu_only
-def test_tpsum_lamport_single_rank_oom_exits_all_ranks_before_collectives(monkeypatch):
-    """If one rank OOMs allocating `gathered` during `_tep_tpsum_build`, the collective readiness
-    vote happens BEFORE any rank invokes `op(x)` or `dist.all_gather`, so all ranks take the same
-    fallback exit without deadlocking."""
+@pytest.mark.parametrize("failure", ["oom", "transport", "rollback"])
+def test_tpsum_lamport_preparation_failure(monkeypatch, failure):
+    """Vote on a local OOM. Never vote again after a terminal transport or rollback failure."""
     import contextlib
     import threading
 
@@ -996,6 +995,10 @@ def test_tpsum_lamport_single_rank_oom_exits_all_ranks_before_collectives(monkey
 
     from tensorrt_llm._torch.distributed import initialization as dist_init
     from tensorrt_llm._torch.distributed.communicator import Distributed
+    from tensorrt_llm._torch.distributed.mnnvl_memory import (
+        MnnvlCollectiveError,
+        MnnvlRollbackError,
+    )
 
     world = 4
     barrier = threading.Barrier(world)
@@ -1050,7 +1053,15 @@ def test_tpsum_lamport_single_rank_oom_exits_all_ranks_before_collectives(monkey
     monkeypatch.setattr(
         torch, "randn", lambda *a, device=None, **kw: orig_randn(*a, device="cpu", **kw)
     )
-    monkeypatch.setattr(M, "tep_tp_sum_build", lambda *a, **kw: _FakeOp())
+
+    def build(*args, **kwargs):
+        if failure == "transport":
+            raise RuntimeError("wrapped transport failure") from MnnvlCollectiveError("failed")
+        if failure == "rollback":
+            raise MnnvlRollbackError("rollback failed")
+        return _FakeOp()
+
+    monkeypatch.setattr(M, "tep_tp_sum_build", build)
     monkeypatch.setattr(M, "get_env_enable_pdl", lambda: False)
     monkeypatch.setattr(torch, "empty_like", _oom_on_rank2)
 
@@ -1080,10 +1091,15 @@ def test_tpsum_lamport_single_rank_oom_exits_all_ranks_before_collectives(monkey
         t.join(timeout=10)
         assert not t.is_alive(), "rank deadlocked during _tep_tpsum_build"
 
-    assert errors == []
-    assert results == [None] * world
-    assert len(vote_calls) == world
-    assert any(r == 2 and "CUDA out of memory" in v for r, v in vote_calls)
+    if failure == "oom":
+        assert errors == []
+        assert results == [None] * world
+        assert len(vote_calls) == world
+        assert any(r == 2 and "CUDA out of memory" in v for r, v in vote_calls)
+    else:
+        assert sorted(r for r, _ in errors) == list(range(world))
+        assert all(failure in str(exc) for _, exc in errors)
+        assert vote_calls == []
     assert op_calls == []
     assert allgather_calls == []
 

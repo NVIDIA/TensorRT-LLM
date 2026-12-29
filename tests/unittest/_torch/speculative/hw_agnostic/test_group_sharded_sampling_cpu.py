@@ -15,6 +15,7 @@
 """CPU-only unit tests for GroupShardedVerify group and transport gating."""
 
 import types
+from unittest.mock import Mock, call
 
 import pytest
 import torch
@@ -33,12 +34,7 @@ def test_group_sharded_verify_declines_subgroup_when_mpi_disabled(
     monkeypatch.setattr(tllm_utils, "mpi_disabled", lambda: True)
     called = []
     fake_buffers = types.SimpleNamespace(
-        group=None,
-        nbytes=0,
-        transport=gss.PeerTransport.MNNVL,
-        ptrs=None,
-        own=None,
-        close=lambda: None,
+        transport=gss.PeerTransport.MNNVL, confirm=Mock(return_value=None)
     )
     monkeypatch.setattr(
         gss.PeerBuffers,
@@ -55,6 +51,7 @@ def test_group_sharded_verify_declines_subgroup_when_mpi_disabled(
     )
     assert (got is not None) is expect_accept
     assert bool(called) is expect_accept
+    assert fake_buffers.confirm.call_args_list == ([call(None)] if expect_accept else [])
 
 
 @pytest.mark.parametrize(
@@ -87,14 +84,7 @@ def test_group_sharded_verify_node_spanning_gating(
     monkeypatch.setattr(tllm_utils, "mpi_disabled", lambda: False)
     transport = getattr(gss.PeerTransport, transport_name) if transport_name else None
     called = []
-    fake_buffers = types.SimpleNamespace(
-        group=None,
-        nbytes=0,
-        transport=transport,
-        ptrs=None,
-        own=None,
-        close=lambda: None,
-    )
+    fake_buffers = types.SimpleNamespace(transport=transport, confirm=Mock(return_value=None))
     monkeypatch.setattr(
         gss.PeerBuffers,
         "create",
@@ -112,7 +102,53 @@ def test_group_sharded_verify_node_spanning_gating(
     )
     weight = torch.empty((128, 64), dtype=torch.bfloat16)
     got = gss.GroupShardedVerify.create(mapping, weight, group_size, 32, transport=transport)
+    assert fake_buffers.confirm.call_args_list == ([call(None)] if expect_accept else [])
     if expect_accept:
         assert got is not None and len(called) == 1 and called[0][1] is transport
     else:
         assert got is None and not called
+
+
+@pytest.mark.parametrize("local_ready", [True, False])
+def test_dspark_keeps_replicated_head_after_subgroup_refusal(monkeypatch, local_ready):
+    from tensorrt_llm._torch.modules.embedding import LMHead
+    from tensorrt_llm._torch.speculative.dspark import DSv4DSparkWorker
+
+    mapping = Mapping(
+        world_size=8,
+        rank=0,
+        gpus_per_node=4,
+        tp_size=8,
+        enable_attention_dp=True,
+        enable_lm_head_tp_in_adp=True,
+    )
+    head = Mock(
+        spec=LMHead,
+        mapping=mapping,
+        output_dtype=None,
+        weight=torch.empty(8, 4, dtype=torch.bfloat16),
+    )
+    worker = DSv4DSparkWorker.__new__(DSv4DSparkWorker)
+    torch.nn.Module.__init__(worker)
+    worker.mapping = mapping
+    worker.spec_config = types.SimpleNamespace(
+        use_rejection_sampling=False, enable_penalty=False, acceptance_rate_window_size=None
+    )
+    worker._vocab_sharded_sampler = None
+    worker._vocab_sharded_sampling_prepared = False
+    monkeypatch.setattr(worker, "_can_capture_fused_target_gumbel", lambda head: False)
+    group = Mock(spec=gss.GroupShardedVerify, buffers=Mock())
+    create = Mock(return_value=group if local_ready else None)
+    monkeypatch.setattr(gss.GroupShardedVerify, "create", create)
+    vote = Mock()
+    vote.decide.return_value = 0
+    for_tp = Mock(return_value=vote)
+    monkeypatch.setattr(gss._PeerVote, "for_tp", for_tp)
+
+    worker.prepare_vocab_sharded_sampling(head)
+    worker.prepare_vocab_sharded_sampling(head)  # Refit keeps the first decision.
+    assert not worker.samples_from_vocab_shards
+    for_tp.assert_called_once_with(mapping)
+    vote.decide.assert_called_once_with(int(local_ready), None)
+    create.assert_called_once()
+    assert group.buffers.abort.call_args_list == ([call()] if local_ready else [])

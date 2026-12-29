@@ -41,6 +41,12 @@ from tensorrt_llm.functional import (AllReduceFusionOp, AllReduceParams,
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
+# Ray imports this package before it calls init_torch_distributed.
+if mpi_disabled():
+    from .peer_buffers import _failed_vote_tensor
+
+    _failed_vote_tensor()
+
 # Feature flag: GEMM→NCCL-window zero-copy (writes GEMM output directly into
 # the window buffer so the allreduce needs no extra copy).  On by default
 # (1); set TLLM_NCCL_SYMMETRIC_ZERO_COPY=0 to disable.
@@ -1371,7 +1377,7 @@ class AllReduce(nn.Module):
 
     # TP2 residual RMSNorm fusion kernel, when the model declares allreduce_tp2_fused_norm.
     tp2_allreduce = None
-    # (mapping, hidden, max tokens) -> the mapping's Tp2AllReduceNorm (built collectively once), or None where its
+    # Each cache entry holds the mapping's Tp2AllReduceNorm, or None where its
     # setup failed.
     tp2_fused_norm_kernels: typing.ClassVar[dict] = {}
 
@@ -1554,24 +1560,12 @@ class AllReduce(nn.Module):
                     and self.mnnvl_allreduce is None
                     and dtype in (None, torch.bfloat16)
                     and hidden_size is not None and max_num_tokens is not None):
-                from .tp2_allreduce import Tp2AllReduceNorm, Tp2Unavailable
+                from .tp2_allreduce import Tp2AllReduceNorm
                 if Tp2AllReduceNorm.is_supported(self.mapping, hidden_size,
                                                  max_num_tokens):
-                    key = (self.mapping, hidden_size, max_num_tokens)
-                    if key not in AllReduce.tp2_fused_norm_kernels:
-                        kernel = None
-                        try:
-                            kernel = Tp2AllReduceNorm(self.mapping, hidden_size,
-                                                      max_num_tokens)
-                        except Tp2Unavailable as error:
-                            logger.warning(
-                                f"[TP2 all-reduce] unavailable: {error}")
-                        if kernel is None:
-                            AllReduce.tp2_fused_norm_kernels[key] = None
-                        else:
-                            kernel._bufs.owner.publish(
-                                AllReduce.tp2_fused_norm_kernels, key, kernel)
-                    self.tp2_allreduce = AllReduce.tp2_fused_norm_kernels[key]
+                    self.tp2_allreduce = Tp2AllReduceNorm.cached(
+                        AllReduce.tp2_fused_norm_kernels, self.mapping,
+                        hidden_size, max_num_tokens)
 
     def supports_moe_fold(self, num_tokens: int, hidden_size: int) -> bool:
         """Whether ``forward`` takes MoEAllReduceParams for ``num_tokens`` tokens: the routed MoE output

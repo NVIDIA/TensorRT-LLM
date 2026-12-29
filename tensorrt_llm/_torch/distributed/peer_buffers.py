@@ -25,19 +25,23 @@ from __future__ import annotations
 import enum
 import socket
 import struct
+import sys
+from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, NoReturn, Optional, Sequence, TypeVar
 
 import numpy as np
 import torch
+from torch.utils._mode_utils import no_dispatch
 from torch.utils._python_dispatch import _disable_current_modes
 
 from tensorrt_llm._errors import RuntimeInitError
+from tensorrt_llm._ipc_utils import IpcMemory
 from tensorrt_llm.mapping import Mapping
 
-if TYPE_CHECKING:
-    from tensorrt_llm._ipc_utils import IpcMemory
+from .mnnvl_memory import MnnvlRollbackError, _transport_failed
 
+if TYPE_CHECKING:
     from .mnnvl_memory import TpMnnvlMemory
 
 # If a GPU write or peer import may still be live, do not run the owner's
@@ -47,12 +51,7 @@ _retained_allocations: list[object] = []
 
 def _retain(owner: IpcMemory | TpMnnvlMemory) -> None:
     # Safety must not depend on allocating an entry in the diagnostic list.
-    from tensorrt_llm._ipc_utils import IpcMemory
-
-    if isinstance(owner, IpcMemory):
-        owner.open_ipc = False
-    else:
-        owner._release_disabled = True
+    owner.quarantine()
     try:
         _retained_allocations.append(owner)
     except MemoryError:
@@ -62,35 +61,66 @@ def _retain(owner: IpcMemory | TpMnnvlMemory) -> None:
 # MIN selects the unsafe outcome first, then the lowest refusing rank.
 _UNSAFE = -1
 _READY = 2**31 - 1
-# Reserve both host representations before setup. A failed rank must still
-# be able to vote even if creating a tensor view persistently fails.
+_READY_BYTES = struct.pack("=i", _READY)
+_UNSAFE_BYTES = struct.pack("=i", _UNSAFE)
 _FAILED_SLOT = np.full(1, _UNSAFE, dtype=np.int32)
-with _disable_current_modes(), torch.inference_mode(False):
-    _FAILED_TENSOR = torch.tensor([_UNSAFE], dtype=torch.int32, device="cpu")
+_FAILED_BYTES = memoryview(_FAILED_SLOT).cast("B")
+
+
+@cache
+def _failed_vote_tensor() -> torch.Tensor:
+    """Reserve the Gloo view before the worker joins its process group."""
+    with _disable_current_modes(), torch.inference_mode(False):
+        return torch.frombuffer(_FAILED_SLOT, dtype=torch.int32)
+
+
+def _setup_cause(first: BaseException | None, later: BaseException | None) -> BaseException | None:
+    """Keep the initiating cancellation when cleanup also fails."""
+    if later is None:
+        return first
+    if first is not None and not isinstance(first, Exception):
+        if first is not later:
+            if first.__cause__ is not None and later.__context__ is None:
+                later.__context__ = first.__cause__
+            first.__cause__ = later
+        return first
+    return later
 
 
 class _PeerVote:
     """A single reusable host status and a fixed-width gather for TP setup."""
 
-    def __init__(self, comm: Any):
+    def __init__(self, comm: Any, mapping: Mapping | None = None, *, dist: Any = None):
         from .mnnvl_memory import ProcessGroupComm
 
         self.comm = comm
         self.pg = comm._pg if isinstance(comm, ProcessGroupComm) else None
-        self.rank = comm.Get_rank()
-        self.size = comm.Get_size()
-        self.slot = _FAILED_SLOT
+        try:
+            self.rank = comm.Get_rank()
+            self.size = comm.Get_size()
+        except Exception as exc:
+            _raise_setup_error("Cannot query TP communicator", exc)
+        backup = _failed_vote_tensor() if self.pg is not None else None
         error = None
         try:
+            if mapping is not None and (
+                self.size != mapping.tp_size or self.rank != mapping.tp_rank
+            ):
+                raise ValueError("TP communicator does not match the ordered mapping")
+            # MPIDist records the ordered ranks used to create tp_comm.
+            members = getattr(dist, "_profile_group", None)
+            if mapping is not None and members is not None and members("tp") != mapping.tp_group:
+                raise ValueError("TP communicator membership differs from the mapping")
             self.slot = np.empty(1, dtype=np.int32)
+            self._bytes = memoryview(self.slot).cast("B")
             if self.pg is not None:
                 with _disable_current_modes():
                     self.tensor = torch.from_numpy(self.slot)
         except BaseException as exc:
             error = exc
             self.slot = _FAILED_SLOT
-            if self.pg is not None:
-                self.tensor = _FAILED_TENSOR
+            self._bytes = _FAILED_BYTES
+            self.tensor = backup
         if self.decide(_UNSAFE if error is not None else _READY, error) < 0:
             _raise_setup_error("Cannot prepare TP setup vote", error)
 
@@ -99,10 +129,28 @@ class _PeerVote:
         from .communicator import Distributed
         from .mnnvl_memory import ProcessGroupComm
 
-        dist = Distributed.get(mapping)
-        return cls(
-            dist.tp_comm if hasattr(dist, "tp_comm") else ProcessGroupComm(mapping.tp_group_pg)
-        )
+        try:
+            dist = Distributed.get(mapping)
+            comm = getattr(dist, "tp_comm", None)
+            if comm is None:
+                comm = ProcessGroupComm(mapping.tp_group_pg)
+            return cls(comm, mapping, dist=dist)
+        except RuntimeInitError:
+            raise
+        except Exception as exc:
+            _raise_setup_error("Cannot initialize TP communicator", exc)
+
+    @classmethod
+    def for_mnnvl(cls, mapping: Mapping, comm: Any, *, probe: bool = False) -> "_PeerVote":
+        from .mnnvl_memory import ProcessGroupComm
+
+        # Checkpoint replacements need only implement object collectives.
+        if isinstance(comm, ProcessGroupComm) or (
+            hasattr(comm, "Allreduce") and (not probe or hasattr(comm, "Allgather"))
+        ):
+            # A PP/CP split can include multiple instances of the same topology.
+            return cls(comm, None if probe else mapping)
+        return cls.for_tp(mapping)
 
     def decide(self, status: int, cause: BaseException | None = None) -> int:
         try:
@@ -112,15 +160,26 @@ class _PeerVote:
 
                 self.comm.Allreduce(MPI.IN_PLACE, self.slot, op=MPI.MIN)
             else:
-                with _disable_current_modes():
+                # The native guard restores dispatch without rebuilding the Python mode stack.
+                with no_dispatch():
                     torch.distributed.all_reduce(
                         self.tensor, op=torch.distributed.ReduceOp.MIN, group=self.pg
                     )
-            return int(self.slot[0])
-        except Exception as error:
-            if cause is not None and not isinstance(cause, Exception):
-                raise cause from error
-            _raise_setup_error("TP setup reduction failed", error)
+        except BaseException as error:
+            _raise_setup_error("TP setup reduction failed", _setup_cause(cause, error))
+
+        # Do not box a NumPy scalar after MIN commits the group decision.
+        if self._bytes == _READY_BYTES:
+            return _READY
+        if self._bytes == _UNSAFE_BYTES:
+            return _UNSAFE
+        if self.size <= 256:
+            return self._bytes[0 if sys.byteorder == "little" else -1]
+        try:
+            return int.from_bytes(self._bytes, sys.byteorder)
+        except MemoryError:
+            # The rank is diagnostic. All nonnegative refusals require the same rollback.
+            return 0
 
     def gather(self, fields: Sequence[int]) -> np.ndarray:
         """Allocate all storage before any participant enters the gather."""
@@ -149,11 +208,16 @@ class _PeerVote:
         return dst
 
     def agree(self, fields: Sequence[int], error: BaseException | None) -> bool:
-        rows = self.gather(fields)
+        try:
+            rows = self.gather(fields)
+        except BaseException as exc:
+            if error is not None and not isinstance(error, Exception):
+                raise error from exc
+            raise
         try:
             same = bool((rows == rows[0]).all())
         except BaseException as exc:
-            same, error = False, exc
+            same, error = False, _setup_cause(error, exc)
         result = self.decide(_UNSAFE if error is not None else _READY if same else self.rank, error)
         if result < 0:
             _raise_setup_error("Peer transport probe failed on a TP rank", error)
@@ -295,7 +359,13 @@ class PeerBuffers:
         if transport is PeerTransport.IPC:
             return cls._create_ipc(mapping, nbytes, cls, vote=vote)
         if transport is PeerTransport.MNNVL:
-            return cls._create_mnnvl(mapping, nbytes, cls)
+            if vote is not None and vote.pg is None:
+                from .mnnvl_memory import TpMnnvlMemory
+
+                # The MPI split orders by TP rank but can include another instance.
+                if TpMnnvlMemory.get_comm(mapping).Get_size() != vote.size:
+                    return None
+            return cls._create_mnnvl(mapping, nbytes, cls, vote=vote)
         return None
 
     @staticmethod
@@ -309,7 +379,6 @@ class PeerBuffers:
         vote: _PeerVote | None = None,
     ) -> Optional[_Buffer]:
         from tensorrt_llm._ipc_utils import (
-            IpcMemory,
             _ipc_aligned_size,
             _ipc_mem_handle_from_bytes,
             _ipc_mem_handle_to_bytes,
@@ -340,20 +409,18 @@ class PeerBuffers:
             failure = exc
 
         sync = _synchronize() if memset_started else None
+        cause = _setup_cause(failure, sync)
         deciding = False
         try:
             rows = vote.gather(fields)
             try:
                 compatible = failure is None and bool((rows[:, 0] == nbytes).all())
             except BaseException as exc:
-                compatible, failure = False, exc
-            unsafe = sync is not None or (
-                failure is not None and not isinstance(failure, Exception)
-            )
-            cause = sync if sync is not None else failure
+                compatible, cause = False, _setup_cause(cause, exc)
+            unsafe = sync is not None or (cause is not None and not isinstance(cause, Exception))
             deciding = True
             status = vote.decide(_UNSAFE if unsafe else _READY if compatible else vote.rank, cause)
-        except BaseException:
+        except BaseException as exc:
             # A failed decision may still have completed on a peer.
             if ipc is not None:
                 if sync is not None or deciding:
@@ -363,12 +430,14 @@ class PeerBuffers:
                         ipc.release_local_buffer()
                     except BaseException:
                         _retain(ipc)
+            if cause is not None and not isinstance(cause, Exception) and cause is not exc:
+                raise cause from exc
             raise
         if status != _READY:
             if sync is not None and ipc is not None:
                 _retain(ipc)
             else:
-                PeerBuffers._release_export(vote, ipc, confirm=status >= 0)
+                PeerBuffers._release_export(vote, ipc, confirm=status >= 0, cause=cause)
             if status < 0:
                 _raise_setup_error("IPC synchronization failed on a TP rank", cause)
             return None
@@ -412,7 +481,13 @@ class PeerBuffers:
         return None
 
     @staticmethod
-    def _release_export(vote: _PeerVote, ipc: IpcMemory | None, *, confirm: bool = True) -> None:
+    def _release_export(
+        vote: _PeerVote,
+        ipc: IpcMemory | None,
+        *,
+        confirm: bool = True,
+        cause: BaseException | None = None,
+    ) -> None:
         error = None
         if ipc is not None:
             try:
@@ -424,7 +499,7 @@ class PeerBuffers:
         if confirm:
             failed = vote.decide(_UNSAFE if failed else _READY, error) < 0
         if failed:
-            _raise_setup_error("IPC release failed on a TP rank", error)
+            _raise_setup_error("IPC release failed on a TP rank", _setup_cause(cause, error))
 
     @staticmethod
     def _rollback_ipc(
@@ -435,7 +510,7 @@ class PeerBuffers:
             try:
                 ipc.close_imports()
             except BaseException as exc:
-                unsafe, error = True, exc
+                unsafe, error = True, _setup_cause(error, exc)
             if vote.decide(_UNSAFE if unsafe else _READY, error) < 0:
                 _raise_setup_error("IPC rollback failed or an import is unaccounted for", error)
         except BaseException:
@@ -452,14 +527,9 @@ class PeerBuffers:
         fill: int = 0,
         vote: _PeerVote | None = None,
     ) -> Optional[_Buffer]:
-        from .mnnvl_memory import (
-            MnnvlRollbackError,
-            TpMnnvlMemory,
-            _MnnvlCancelled,
-            _transport_failed,
-        )
+        from .mnnvl_memory import TpMnnvlMemory, _MnnvlCancelled
 
-        vote = vote or _PeerVote(TpMnnvlMemory.get_comm(mapping))
+        vote = vote or _PeerVote.for_mnnvl(mapping, TpMnnvlMemory.get_comm(mapping))
         mem = buffers = failure = None
         try:
             mem = TpMnnvlMemory(mapping, nbytes)
@@ -468,6 +538,8 @@ class PeerBuffers:
             buffers = build(peers[mapping.tp_rank], peers, nbytes, PeerTransport.MNNVL, mem, vote)
         except BaseException as exc:
             if _transport_failed(exc):
+                if mem is not None:
+                    _retain(mem)
                 raise
             failure = exc
         sync = _synchronize() if mem is not None else None
@@ -476,11 +548,13 @@ class PeerBuffers:
             or isinstance(failure, _MnnvlCancelled)
             or (failure is not None and not isinstance(failure, Exception))
         )
-        cause = sync if sync is not None else failure
+        cause = _setup_cause(failure, sync)
         try:
             ready = failure is None and buffers is not None
             status = vote.decide(_UNSAFE if unsafe else _READY if ready else vote.rank, cause)
             if status < 0:
+                if isinstance(failure, MnnvlRollbackError):
+                    raise failure
                 _raise_setup_error("MNNVL synchronization failed on a TP rank", cause)
             if status == _READY:
                 return buffers
@@ -501,33 +575,20 @@ class PeerBuffers:
             try:
                 mem.close()
             except BaseException as exc:
-                error = exc
                 _retain(mem)
+                if _transport_failed(exc):
+                    raise
+                error = exc
         if vote.decide(_UNSAFE if error is not None else _READY, error) < 0:
-            _raise_setup_error("MNNVL rollback failed on a TP rank", error)
-
-    def publish(self, cache: dict, key: tuple, value: object) -> None:
-        """A local cache insertion failure must not publish a workspace on peers."""
-        failure = None
-        try:
-            cache[key] = value
-        except BaseException as error:
-            failure = error
-        try:
-            if self._vote.decide(_UNSAFE if failure is not None else _READY, failure) < 0:
-                _raise_setup_error("Cannot publish peer workspace", failure)
-        except BaseException:
-            _retain(self._keepalive)
-            cache.pop(key, None)
-            raise
+            if error is not None and not isinstance(error, Exception):
+                raise error
+            raise MnnvlRollbackError("MNNVL rollback failed on a TP rank") from error
 
     def quarantine(self) -> None:
         _retain(self._keepalive)
 
     def abort(self) -> None:
         """Roll back an unpublished workspace on every rank after the last write completes."""
-        from tensorrt_llm._ipc_utils import IpcMemory
-
         if isinstance(self._keepalive, IpcMemory):
             self._rollback_ipc(self._vote, self._keepalive)
         else:
@@ -537,7 +598,7 @@ class PeerBuffers:
         """Return the first refusing rank only after all ranks finish rollback."""
         sync = _synchronize()
         unsafe = sync is not None or (error is not None and not isinstance(error, Exception))
-        cause = sync if sync is not None else error
+        cause = _setup_cause(error, sync)
         try:
             status = self._vote.decide(
                 _UNSAFE if unsafe else self._vote.rank if error is not None else _READY, cause

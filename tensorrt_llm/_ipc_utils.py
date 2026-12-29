@@ -111,26 +111,26 @@ class IpcMemory:
     # (Max all reduce blocks + 1) * sizeof(int)
     IPC_BARRIERS_SIZE_PER_GPU = (24 + 1) * 4
 
-    #: ``id(instance) -> (device, label, nbytes)`` for each instance whose local buffer is allocated, for
-    #: ``live_allocations``. Reports read it from other threads while buffers are created and freed, so every access
-    #: holds ``_live_lock``. The lock is reentrant because a garbage collection on the thread that holds it can run
-    #: ``__del__``.
-    _live: dict[int, tuple[int, str, int]] = {}
+    # An allocation can outlive its wrapper after quarantine. Keep a unique key
+    # until native release succeeds. The reentrant lock permits GC during reports.
+    _live: dict[object, tuple[int, str, int]] = {}
     _live_lock = threading.RLock()
 
     def __init__(
         self, mapping: Mapping, size: int, open_ipc: bool = True, label: str = "IPC peer buffers"
     ) -> None:
         """``label`` names what the buffer is for in memory reports."""
+        self.open_ipc = False
+        self._allocation_key = object()
         self.mapping = mapping
-        self.open_ipc = open_ipc and mapping.tp_size <= mapping.gpus_per_node
         self.peer_ptrs = [0] * mapping.tp_size
         self.local_ptr = 0
         self.label = label
         self.nbytes = 0
         self.device = -1
 
-        if self.open_ipc:
+        if open_ipc and mapping.tp_size <= mapping.gpus_per_node:
+            self.open_ipc = True
             self.peer_ptrs, self.local_ptr = IpcMemory.open_ipc_memory(self.mapping, size, True)
             self.nbytes = _ipc_aligned_size(size)
             error, self.device = cudart.cudaGetDevice()
@@ -179,8 +179,10 @@ class IpcMemory:
                 try:
                     _raise_if_error(cudart.cudaIpcCloseMemHandle(ptr)[0])
                     self.peer_ptrs[rank] = 0
-                except Exception as error:
-                    if first_error is None:
+                except BaseException as error:
+                    if first_error is None or (
+                        isinstance(first_error, Exception) and not isinstance(error, Exception)
+                    ):
                         first_error = error
         if first_error is not None:
             raise first_error
@@ -192,27 +194,26 @@ class IpcMemory:
             _raise_if_error(cudart.cudaFree(self.local_ptr)[0])
             self.local_ptr = self.peer_ptrs[self.mapping.tp_rank] = 0
             with IpcMemory._live_lock:
-                IpcMemory._live.pop(id(self), None)
+                IpcMemory._live.pop(self._allocation_key, None)
 
     def relabel(self, label: str) -> None:
         """Name what the buffer is for in memory reports, for a buffer created without a label."""
         with IpcMemory._live_lock:
             self.label = label
-            if id(self) in IpcMemory._live:
-                IpcMemory._live[id(self)] = (self.device, label, self.nbytes)
+            if self._allocation_key in IpcMemory._live:
+                IpcMemory._live[self._allocation_key] = (self.device, label, self.nbytes)
 
     def _track(self) -> None:
-        """List this instance's local buffer in ``live_allocations`` until the instance is deleted."""
+        """Report the local buffer until CUDA releases it."""
         with IpcMemory._live_lock:
-            IpcMemory._live[id(self)] = (self.device, self.label, self.nbytes)
+            IpcMemory._live[self._allocation_key] = (self.device, self.label, self.nbytes)
 
     def __del__(self) -> None:
         if sys is None or sys.is_finalizing():
             return
-        with IpcMemory._live_lock:
-            IpcMemory._live.pop(id(self), None)
         if self.open_ipc:
-            IpcMemory.close_ipc_memory(self.mapping, self.peer_ptrs)
+            self.close_imports()
+            self.release_local_buffer()
 
     def serialize(self) -> List[int]:
         buffer = bytes(0)

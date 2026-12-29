@@ -820,7 +820,8 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         # never handed out through ``_free_slots``.
         self._scratch_slot = 0
         # Greedy target sampling from this rank's LM-head columns, set up after load.
-        self._vocab_sharded_sampler: Optional["VocabShardedSampler"] = None
+        self._vocab_sharded_sampler: Optional["VocabShardedSampler | GroupShardedVerify"] = None
+        self._vocab_sharded_sampling_prepared = False
         # Fused target tokens cached by ``fused_target_head`` and consumed by ``_fused_accept``.
         self._fused_target_tokens: Optional[torch.Tensor] = None
         # Whether this replicated BF16 head can capture the temperature-only Gumbel-Max graph.
@@ -906,8 +907,9 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         """Exchange buffers for greedy target sampling from a column-parallel ``lm_head``, or, with
         ``enable_lm_head_tp_in_adp``, from attention DP's replicated BF16 head shared by the
         attention-DP ranks of a node (:class:`GroupShardedVerify`). Collective over the TP group."""
+        from ..distributed.peer_buffers import _PeerVote
         from ..modules.embedding import LMHead
-        from .group_sharded_sampling import GroupShardedVerify
+        from .group_sharded_sampling import GroupShardedVerify, _confirm_group_setup
         from .sharded_sampling import VocabShardedSampler
 
         # VocabShardedSampler.create (sharded_sampling.py) and GroupShardedVerify.create
@@ -916,7 +918,7 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         # samples_fused_target_temperature symmetric (False) across all PP stages.
         if self.mapping is not None and self.mapping.has_pp():
             return
-        if self._vocab_sharded_sampler is not None or not isinstance(lm_head, LMHead):
+        if self._vocab_sharded_sampling_prepared or not isinstance(lm_head, LMHead):
             return
         if lm_head.mapping.enable_attention_dp:
             spec, mapping = self.spec_config, lm_head.mapping
@@ -935,9 +937,15 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                     )
                     or lm_head.output_dtype not in (None, torch.bfloat16)
                 ):
-                    self._vocab_sharded_sampler = GroupShardedVerify.create(
+                    # The decoder exchanges sampling modes across TP, including other nodes.
+                    vote = _PeerVote.for_tp(mapping) if group_size < mapping.tp_size else None
+                    candidate = GroupShardedVerify.create(
                         mapping, lm_head.weight, group_size, _GROUP_VERIFY_MAX_ROWS
                     )
+                    if vote is None or _confirm_group_setup(vote, candidate, candidate is not None):
+                        self._vocab_sharded_sampler = candidate
+                    # Refit must keep the initial decision, including a clean refusal.
+                    self._vocab_sharded_sampling_prepared = True
                 logger.info(
                     "DSpark verify head: "
                     + (f"groups of {group_size}" if self._vocab_sharded_sampler else "replicated")
@@ -958,6 +966,7 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         self._vocab_sharded_sampler = VocabShardedSampler.create(
             lm_head.mapping, lm_head.out_features, lm_head.num_embeddings
         )
+        self._vocab_sharded_sampling_prepared = True
         self._supports_fused_target_gumbel = self._can_capture_fused_target_gumbel(lm_head)
 
     def _supports_replicated_bf16_head(self, lm_head: nn.Module) -> bool:

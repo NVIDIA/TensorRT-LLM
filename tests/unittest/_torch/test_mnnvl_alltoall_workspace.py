@@ -71,8 +71,8 @@ def _make_lifecycle() -> tuple[_MnnvlAlltoAllWorkspaceLifecycle, Mock, torch.Ten
     workspace_state = {}
     memory = Mock(mapped=True)
     memory.comm = _FakeComm()
-    workspace = torch.zeros(1, dtype=torch.uint8)
-    metainfo = torch.tensor([1])
+    workspace = torch.zeros(2, 8, dtype=torch.uint8)
+    metainfo = torch.tensor([0])
     lifecycle = _MnnvlAlltoAllWorkspaceLifecycle.get_or_create(
         workspace_state=workspace_state,
         memory=memory,
@@ -375,11 +375,13 @@ def test_checkpoint_restore_failure_before_watchdog_start_stays_unpublished(
         lifecycle.checkpoint_restore(comm, Mock(side_effect=exc("frontend restore failed")))
 
     assert comm.allgather_count == 1
-    memory._checkpoint_restore_failed.assert_called_once_with()
+    memory.checkpoint_fail_closed.assert_called_once_with()
+    memory._checkpoint_restore_failed.assert_not_called()
     memory._checkpoint_restore_complete.assert_not_called()
     assert client.reset_count == 0
 
 
+@pytest.mark.cpu_only
 def test_checkpoint_restore_rejects_changed_metainfo_and_fails_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -388,7 +390,8 @@ def test_checkpoint_restore_rejects_changed_metainfo_and_fails_closed(
     _register_without_watchdog(lifecycle, client)
     memory.mapped = False
     memory.checkpoint_restore.return_value = True
-    monkeypatch.setattr(torch.cuda, "synchronize", Mock())
+    synchronize = Mock()
+    monkeypatch.setattr(torch.cuda, "synchronize", synchronize)
 
     with pytest.raises(RuntimeError, match="metainfo changed"):
         lifecycle.checkpoint_restore(
@@ -396,16 +399,18 @@ def test_checkpoint_restore_rejects_changed_metainfo_and_fails_closed(
             Mock(return_value=torch.tensor([2])),
         )
 
+    synchronize.assert_called_once_with()
     memory._checkpoint_restore_failed.assert_called_once_with()
     memory._checkpoint_restore_complete.assert_not_called()
     assert client.reset_count == 0
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("exc", [RuntimeError, KeyboardInterrupt])
+@pytest.mark.parametrize("exc, cleanup", [(RuntimeError, "unmap"), (KeyboardInterrupt, "release")])
 def test_checkpoint_restore_failure_after_watchdog_start_stops_it(
     monkeypatch: pytest.MonkeyPatch,
     exc,
+    cleanup,
 ) -> None:
     lifecycle, memory, metainfo = _make_lifecycle()
     old_coordinator = Mock()
@@ -436,12 +441,20 @@ def test_checkpoint_restore_failure_after_watchdog_start_stops_it(
     monkeypatch.setattr(torch.cuda, "synchronize", Mock())
 
     comm = _FakeComm()
-    with pytest.raises(exc, match="frontend reset failed"):
+    if cleanup == "unmap":
+        memory._checkpoint_restore_failed.side_effect = KeyboardInterrupt("unmap")
+    else:
+        new_coordinator.release_watchdog.side_effect = RuntimeError("release")
+    with pytest.raises((RuntimeError, KeyboardInterrupt), match="frontend reset failed") as error:
         lifecycle.checkpoint_restore(comm, Mock(return_value=metainfo))
 
+    assert isinstance(error.value, exc)
     assert comm.allgather_count == 1
+    assert lifecycle.watchdog_for(client) is None
+    lifecycle.unregister(client)
     new_coordinator.release_watchdog.assert_called_once_with(new_watchdog)
-    memory._checkpoint_restore_failed.assert_called_once_with()
+    assert memory._checkpoint_restore_failed.call_count == int(cleanup == "unmap")
+    memory.checkpoint_fail_closed.assert_called_once_with()
     memory._checkpoint_restore_complete.assert_not_called()
 
 
@@ -456,30 +469,70 @@ def test_checkpoint_restore_remote_failure_fails_closed_on_every_rank(
     monkeypatch.setattr(torch.cuda, "synchronize", Mock())
     comm = _FakeComm(gathered_values=[[True, False]])
 
-    with pytest.raises(RuntimeError, match=r"restore failed on ranks \[1\]"):
+    with pytest.raises(RuntimeError, match="restore failed on rank 1"):
         lifecycle.checkpoint_restore(comm, Mock(return_value=metainfo))
 
     memory._checkpoint_restore_failed.assert_called_once_with()
     memory._checkpoint_restore_complete.assert_not_called()
 
 
+@pytest.mark.cpu_only
 def test_checkpoint_restore_reports_local_failure_to_every_rank(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    lifecycle, memory, _ = _make_lifecycle()
+    lifecycle, memory, metainfo = _make_lifecycle()
     memory.mapped = False
     memory.checkpoint_restore.return_value = True
+    monkeypatch.setattr(torch.cuda, "synchronize", Mock(side_effect=KeyboardInterrupt))
+    comm = SimpleNamespace(allgather=Mock(return_value=[False, True]))
+
+    with pytest.raises(KeyboardInterrupt):
+        lifecycle.checkpoint_restore(comm, Mock(return_value=metainfo))
+
+    comm.allgather.assert_called_once_with(False)
+    memory.checkpoint_fail_closed.assert_called_once_with()
+    memory._checkpoint_restore_failed.assert_not_called()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("two_sided", [False, True])
+def test_restore_rejects_ready_payload_without_peer_confirmation(
+    monkeypatch: pytest.MonkeyPatch, two_sided: bool
+) -> None:
     monkeypatch.setattr(torch.cuda, "synchronize", Mock())
-    comm = _FakeComm(gathered_values=[[False, True]])
-
-    with pytest.raises(RuntimeError, match="frontend restore failed"):
-        lifecycle.checkpoint_restore(
-            comm,
-            Mock(side_effect=RuntimeError("frontend restore failed")),
+    monkeypatch.setattr(mnnvl, "_MNNVL_CHECKPOINT_ORPHANED_REQUESTS", [])
+    ready = None if two_sided else True
+    comm = SimpleNamespace(
+        Get_rank=lambda: 0,
+        Get_size=lambda: 2,
+        irecv=lambda **kw: SimpleNamespace(test=lambda: (True, ready), wait=lambda: False),
+        isend=lambda *args, **kw: SimpleNamespace(test=lambda: (True, None), wait=lambda: None),
+    )
+    if two_sided:
+        memories = [Mock(), Mock()]
+        monkeypatch.setattr(MnnvlMoe, "moe_workspace", memories[0])
+        monkeypatch.setattr(MnnvlMoe, "moe_prepare_workspace", memories[1])
+        monkeypatch.setattr(MnnvlMoe, "moe_workspace_tensor", None)
+        with pytest.raises(TimeoutError):
+            MnnvlMoe.checkpoint_restore(comm)
+    else:
+        lifecycle, memory, metainfo = _make_lifecycle()
+        memory.mapped = False
+        memories = [memory]
+        client = _Client()
+        lifecycle.register(
+            client, watchdog_timeout_s=5.0, watchdog_poll_interval_s=0.1, watchdog_on_timeout=None
         )
-
-    assert comm.allgather_count == 1
-    memory._checkpoint_restore_failed.assert_called_once_with()
+        with pytest.raises(TimeoutError):
+            lifecycle.checkpoint_restore(comm, Mock(return_value=metainfo))
+        assert client.reset_count == 1
+        assert lifecycle.watchdog_for(client) is None
+        state = lifecycle.coordinator._find_shared_state()
+        assert state is not None and state.ref_count == 0 and state.watchdog is None
+    for memory in memories:
+        memory.checkpoint_fail_closed.assert_called_once_with()
+        memory._checkpoint_restore_failed.assert_not_called()
+        memory._checkpoint_restore_complete.assert_not_called()
 
 
 def test_two_sided_checkpoint_prepare_rejects_active_shared_owner(
@@ -605,66 +658,40 @@ def test_two_sided_checkpoint_prepare_timeout_fails_closed(
     prepare_workspace.checkpoint_fail_closed.assert_called_once_with()
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("restored", [False, True])
 def test_two_sided_checkpoint_restore_resets_all_shared_owners(
     monkeypatch: pytest.MonkeyPatch,
+    restored: bool,
 ) -> None:
     instances = WeakSet()
     monkeypatch.setattr(NVLinkTwoSided, "_INSTANCES", instances)
-    checkpoint_restore = Mock()
-    monkeypatch.setattr(MnnvlMoe, "checkpoint_restore", checkpoint_restore)
-    monkeypatch.setattr(
-        MnnvlMoe,
-        "moe_workspace",
-        Mock(mapped=False),
-    )
-    monkeypatch.setattr(
-        MnnvlMoe,
-        "moe_prepare_workspace",
-        Mock(mapped=False),
-    )
+    monkeypatch.setattr(torch.cuda, "synchronize", Mock())
+    monkeypatch.setattr(MnnvlMoe, "moe_workspace_tensor", None)
+    for name in ("moe_workspace", "moe_prepare_workspace"):
+        workspace = Mock(mapped=not restored)
+        workspace.checkpoint_restore.return_value = restored
+        monkeypatch.setattr(MnnvlMoe, name, workspace)
     first = NVLinkTwoSided.__new__(NVLinkTwoSided)
     first._dispatch_state = {"alltoall_info": object()}
     second = NVLinkTwoSided.__new__(NVLinkTwoSided)
     second._dispatch_state = {"alltoall_info": object()}
     instances.update((first, second))
-    comm = Mock()
+
+    def gather(value: str | None) -> list[str | None]:
+        assert first._dispatch_state == second._dispatch_state == {}
+        return [value, value]
+
+    comm = SimpleNamespace(allgather=Mock(side_effect=gather))
 
     first.checkpoint_restore(comm)
 
-    checkpoint_restore.assert_called_once_with(comm)
-    assert first._dispatch_state == {}
-    assert second._dispatch_state == {}
-
-
-def test_two_sided_checkpoint_restore_noop_preserves_shared_owner_state(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    instances = WeakSet()
-    monkeypatch.setattr(NVLinkTwoSided, "_INSTANCES", instances)
-    checkpoint_restore = Mock()
-    monkeypatch.setattr(MnnvlMoe, "checkpoint_restore", checkpoint_restore)
-    monkeypatch.setattr(
-        MnnvlMoe,
-        "moe_workspace",
-        Mock(mapped=True),
-    )
-    monkeypatch.setattr(
-        MnnvlMoe,
-        "moe_prepare_workspace",
-        Mock(mapped=True),
-    )
-    first = NVLinkTwoSided.__new__(NVLinkTwoSided)
-    first._dispatch_state = {"alltoall_info": object()}
-    second = NVLinkTwoSided.__new__(NVLinkTwoSided)
-    second._dispatch_state = {"alltoall_info": object()}
-    instances.update((first, second))
-    comm = Mock()
-
-    first.checkpoint_restore(comm)
-
-    checkpoint_restore.assert_called_once_with(comm)
-    assert first._dispatch_state
-    assert second._dispatch_state
+    if restored:
+        comm.allgather.assert_called_once_with(None)
+        assert first._dispatch_state == second._dispatch_state == {}
+    else:
+        comm.allgather.assert_not_called()
+        assert first._dispatch_state and second._dispatch_state
 
 
 def test_frontend_checkpoint_delegates_to_shared_lifecycle() -> None:

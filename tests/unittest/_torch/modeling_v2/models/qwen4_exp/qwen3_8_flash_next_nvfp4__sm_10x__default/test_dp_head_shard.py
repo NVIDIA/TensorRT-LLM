@@ -18,6 +18,7 @@ The group's kernels and the slice GEMM are upstream's `GroupShardedVerify`
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 
@@ -197,29 +198,37 @@ def _build_shell(sizes=(1, 2, 4, 8, 16, 32, 40, 64, 80)):
     return SimpleNamespace(model=core, spec_worker=worker, spec_config=spec, lm_head=_Head())
 
 
-def _patch_build(monkeypatch, reports_bad=(), dp=True, no_group=False, peer_error="", sent=None):
+def _patch_build(
+    monkeypatch, reports_bad=(), dp=True, no_group=False, peer_status=1, sent=None, buffers=None
+):
+    import tensorrt_llm._torch.distributed.peer_buffers as pb
+    import tensorrt_llm._torch.speculative.group_sharded_sampling as gss
+
     created = []
 
     def create(mapping, weight, size, max_rows, transport):
         created.append((size, max_rows, transport))
-        return None if no_group else _Group(size=size)
+        if no_group:
+            return None
+        group = _Group(size=size)
+        if buffers is not None:
+            group.buffers = buffers
+        return group
 
-    import tensorrt_llm._torch.distributed.communicator as comm
-    import tensorrt_llm._torch.distributed.peer_buffers as pb
-    import tensorrt_llm._torch.speculative.group_sharded_sampling as gss
+    monkeypatch.setattr(gss.GroupShardedVerify, "create", create)
+    monkeypatch.setattr(pb, "PeerTransport", SimpleNamespace(IPC="ipc"))
 
-    monkeypatch.setattr(gss, "GroupShardedVerify", SimpleNamespace(create=create), raising=False)
-    monkeypatch.setattr(pb, "PeerTransport", SimpleNamespace(IPC="ipc"), raising=False)
+    def gather(fields):
+        peer = list(reports_bad) + [0] * (len(fields) - len(reports_bad))
+        return np.asarray([fields, peer], dtype=np.int64)
 
-    def allgather(obj):
+    def decide(status, error):
         if sent is not None:
-            sent.append(obj)
-        return [obj, (peer_error, None if reports_bad is None else list(reports_bad))]
+            sent.append(status)
+        return min(status, peer_status)
 
-    gathered = SimpleNamespace(tp_allgather=allgather)
-    monkeypatch.setattr(
-        comm, "Distributed", SimpleNamespace(get=lambda mapping: gathered), raising=False
-    )
+    vote = SimpleNamespace(gather=gather, decide=decide)
+    monkeypatch.setattr(pb._PeerVote, "for_tp", lambda mapping: vote)
     monkeypatch.setattr(M, "_dp_decode_rank", lambda core, device: dp)
     monkeypatch.setattr(M, "LMHead", _Head)
     monkeypatch.setattr(M, "_dp_head_shard_check", lambda group, head, counts: [])
@@ -297,19 +306,36 @@ def test_build_agrees_when_a_group_is_missing(monkeypatch, where):
     returned early would leave that group's members waiting in the exchange."""
     monkeypatch.setenv(M.DP_HEAD_SHARD_ENV, "1")
     sent = []
+    buffers = Mock()
     _patch_build(
         monkeypatch,
         no_group=where == "this rank",
-        peer_error="no group of 4 ranks" if where == "a peer" else "",
+        peer_status=0 if where == "a peer" else 1,
         sent=sent,
+        buffers=buffers,
     )
     shell = _build_shell()
     warned = []
     monkeypatch.setattr(M.logger, "warning", warned.append)
     assert M._dp_head_shard_build(shell, torch.device("cpu")) is None
-    assert len(sent) == 1
+    assert sent == [int(where == "a peer")]
+    if where == "a peer":
+        buffers.abort.assert_called_once_with()
+    else:
+        buffers.abort.assert_not_called()
     assert len(warned) == 1 and "no group of 4 ranks" in warned[0]
     assert shell.spec_worker.draft_head is None
+
+
+def test_build_aborts_without_a_candidate_when_all_rows_mismatch(monkeypatch):
+    monkeypatch.setenv(M.DP_HEAD_SHARD_ENV, "verify")
+    buffers = Mock()
+    _patch_build(monkeypatch, reports_bad=[4], buffers=buffers)
+    build = Mock(side_effect=MemoryError)
+    monkeypatch.setattr(M, "_DpHeadShard", build)
+    assert M._dp_head_shard_build(_build_shell(sizes=(1,)), torch.device("cpu")) is None
+    build.assert_not_called()
+    buffers.abort.assert_called_once_with()
 
 
 def test_build_reports_validation_error_before_quarantining(monkeypatch):
@@ -318,14 +344,37 @@ def test_build_reports_validation_error_before_quarantining(monkeypatch):
     monkeypatch.setenv(M.DP_HEAD_SHARD_ENV, "1")
     sent = []
     # Replay both ends of the same vote. The healthy rank sees the failing rank's report.
-    for fault in (RuntimeError("validation failed"), None):
-        _patch_build(monkeypatch, sent=sent, reports_bad=sent[0][1] if sent else ())
+    sync = Mock()
+    monkeypatch.setattr(torch.cuda, "synchronize", sync)
+    for fault in (torch.OutOfMemoryError("validation failed"), None):
+        _patch_build(monkeypatch, sent=sent, peer_status=sent[0] if sent else 1)
         check = Mock(side_effect=fault, return_value=[])
         monkeypatch.setattr(M, "_dp_head_shard_check", check)
         with pytest.raises(RuntimeInitError, match="validate"):
-            M._dp_head_shard_build(_build_shell(), torch.device("cpu"))
+            M._dp_head_shard_build(_build_shell(), torch.device("cuda"))
         check.call_args.args[0].buffers.quarantine.assert_called_once_with()
-    assert sent == [("", None), ("", [])]
+    assert sync.call_count == 2
+    assert sent == [-1, 1]
+
+
+def test_refit_keeps_declined_head(monkeypatch):
+    cls = M.ModelingV2Qwen38FlashNextNvfp4Sm10xDefault
+    shell = cls.__new__(cls)
+    torch.nn.Module.__init__(shell)
+    shell.one_rank = False
+    shell.model = Mock()
+    shell.spec_worker = _Worker()
+    shell.lm_head = _Head()
+    shell._dp_head_shard = None
+    shell._dp_head_shard_prepared = False
+    monkeypatch.setattr(cls.__base__, "post_load_weights", lambda self: None)
+    build = Mock(return_value=None)
+    monkeypatch.setattr(M, "_dp_head_shard_build", build)
+    shell.post_load_weights()
+    shell.post_load_weights()
+    build.assert_called_once()
+    assert shell._dp_head_shard is None
+    assert shell.model.post_load_weights.call_count == 2
 
 
 def test_check_runs_with_grad_on_and_a_weight_that_requires_grad():

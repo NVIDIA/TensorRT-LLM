@@ -107,11 +107,14 @@ class MnnvlProvider:
         uncertain = 0
         va_windows: dict[tuple[int, int], int] = {}
 
+        # Exported descriptors can outlive the VA. Count each local allocation only once.
+        exports = getattr(self._memory_cls, "_pending_exports", {}).copy()
         for amap in self._maps():
             for record in list(amap.values()):
                 size = record.aligned_size  # the one local cuMemCreate
                 if record.state in resident_states:
                     resident += size
+                    exports.pop(id(record), None)
                 elif record.state is states.BROKEN and getattr(
                     record, "local_backing_uncertain", True
                 ):
@@ -119,10 +122,12 @@ class MnnvlProvider:
                     # survive; reporting 0 would assert something we do not
                     # know.
                     uncertain += size
+                    exports.pop(id(record), None)
                 # UNMAPPED is the only state that is definitely released.
 
                 va_windows[(id(amap), record.start_address)] = record.comm_size * record.rank_stride
 
+        uncertain += sum(record.aligned_size for record in exports.values())
         entries = [
             Entry(
                 category=Category.COMM_MNNVL,
@@ -144,7 +149,7 @@ class MnnvlProvider:
                     basis=Basis.PHYSICAL_BACKING,
                     owner="MnnvlMemory",
                     note=(
-                        f"{uncertain} bytes in BROKEN records; residency "
+                        f"{uncertain} bytes in BROKEN records or pending exports, residency "
                         "unknown, not asserted to be zero"
                     ),
                 )

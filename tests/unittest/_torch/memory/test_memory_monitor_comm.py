@@ -241,20 +241,29 @@ def test_nccl_window_counts_pooled_buffers_whether_or_not_checked_out(monkeypatc
     assert collect([0, 0, 0]) == [], "no buffers, no row"
 
 
-def _ipc_stand_in(label, device, nbytes):
-    from tensorrt_llm._ipc_utils import IpcMemory
+@pytest.fixture
+def _ipc_stand_in(monkeypatch):
+    from types import SimpleNamespace
 
-    ipc = object.__new__(IpcMemory)
-    ipc.label, ipc.device, ipc.nbytes, ipc.open_ipc = label, device, nbytes, False
-    return ipc
+    from tensorrt_llm import _ipc_utils as ipc
+
+    monkeypatch.setattr(ipc.IpcMemory, "_live", {})
+    monkeypatch.setattr(ipc.cudart, "cudaFree", lambda ptr: (0,))
+
+    def allocate(label, device, nbytes):
+        mapping = SimpleNamespace(tp_rank=0, tp_size=1)
+        owner = ipc.IpcMemory(mapping, nbytes, False, label)
+        owner.device, owner.nbytes, owner.local_ptr, owner.open_ipc = device, nbytes, 1, True
+        return owner
+
+    return allocate
 
 
 @pytest.mark.cpu_only
-def test_a_relabelled_ipc_buffer_is_counted_under_its_new_name(monkeypatch):
+def test_a_relabelled_ipc_buffer_is_counted_under_its_new_name(_ipc_stand_in):
     """The custom allreduce Lamport buffer is created without a label and named afterwards."""
     from tensorrt_llm._ipc_utils import IpcMemory
 
-    monkeypatch.setattr(IpcMemory, "_live", {})
     ipc = _ipc_stand_in("IPC peer buffers", 0, 6 * MB)
     ipc._track()
     ipc.relabel("custom allreduce workspace")
@@ -262,10 +271,7 @@ def test_a_relabelled_ipc_buffer_is_counted_under_its_new_name(monkeypatch):
 
 
 @pytest.mark.cpu_only
-def test_ipc_buffers_are_counted_by_purpose_on_this_device(monkeypatch):
-    from tensorrt_llm._ipc_utils import IpcMemory
-
-    monkeypatch.setattr(IpcMemory, "_live", {})
+def test_ipc_buffers_are_counted_by_purpose_on_this_device(monkeypatch, _ipc_stand_in):
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     held = [
         _ipc_stand_in("custom allreduce workspace", 0, 64 * MB),
@@ -286,11 +292,10 @@ def test_ipc_buffers_are_counted_by_purpose_on_this_device(monkeypatch):
 
 
 @pytest.mark.cpu_only
-def test_ipc_buffers_can_be_read_while_other_threads_create_and_free_them(monkeypatch):
+def test_ipc_buffers_can_be_read_while_other_threads_create_and_free_them(_ipc_stand_in):
     """Reports read the live buffers on their own threads while the executor creates and frees them."""
     from tensorrt_llm._ipc_utils import IpcMemory
 
-    monkeypatch.setattr(IpcMemory, "_live", {})
     stop = threading.Event()
 
     def churn():
@@ -309,6 +314,57 @@ def test_ipc_buffers_can_be_read_while_other_threads_create_and_free_them(monkey
     finally:
         stop.set()
         writer.join()
+
+
+@pytest.mark.cpu_only
+def test_peer_vote_reads_committed_status_without_numpy_scalars(monkeypatch):
+    import numpy as np
+
+    from tensorrt_llm._torch.distributed.peer_buffers import _READY, _UNSAFE, _PeerVote
+
+    class NoScalars(np.ndarray):
+        def __getitem__(self, key):
+            raise MemoryError("cannot box status")
+
+    slot = np.empty(1, dtype=np.int32).view(NoScalars)
+    comm = Mock()
+    comm.Get_rank.return_value, comm.Get_size.return_value = 0, 2
+    monkeypatch.setattr(np, "empty", lambda *args, **kwargs: slot)
+    vote = _PeerVote(comm)
+    for status in (_READY, _UNSAFE, 0, 1):
+        assert vote.decide(status) == status
+
+
+@pytest.mark.cpu_only
+def test_peer_cache_reservation_precedes_transport_refusal(monkeypatch):
+    from types import SimpleNamespace
+
+    from tensorrt_llm import _utils
+    from tensorrt_llm._errors import RuntimeInitError
+    from tensorrt_llm._torch.distributed import ll_exchange, mnnvl_memory
+    from tensorrt_llm.mapping import Mapping
+
+    class FullCache(dict):
+        def __setitem__(self, key, value):
+            raise MemoryError("reserve")
+
+    comm = SimpleNamespace(
+        Get_rank=lambda: 0,
+        Get_size=lambda: 2,
+        Allreduce=Mock(),
+        Allgather=lambda fields, rows: rows.fill(0),
+    )
+    monkeypatch.setattr(_utils, "mpi_disabled", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(mnnvl_memory.TpMnnvlMemory, "get_comm", lambda _: comm)
+    monkeypatch.setattr(mnnvl_memory.MnnvlMemory, "supports_mnnvl", lambda: False)
+    monkeypatch.setattr(ll_exchange, "_EXCHANGES", FullCache())
+    mapping = Mapping(world_size=2, rank=0, tp_size=2, gpus_per_node=1)
+    with pytest.raises(RuntimeInitError) as exc:
+        ll_exchange.create_tp_key_exchange(mapping, 64)
+    assert isinstance(exc.value.__cause__, MemoryError)
+    assert comm.Allreduce.call_args.args[1][0] == -1
+    assert not ll_exchange._EXCHANGES
 
 
 class _Cudart:
@@ -439,7 +495,7 @@ def test_peer_buffers_track_and_release_ipc_allocations(monkeypatch, failure):
                 raise RuntimeError("open")
 
         monkeypatch.setattr(ipc_utils, "_raise_if_error", check)
-    elif failure in ("unknown", "retain_oom"):
+    elif failure == "unknown":
         cudart.cudaIpcOpenMemHandle = Mock(side_effect=MemoryError("open"))
     elif failure == "interrupt":
         # Interrupt after the second open returns and before its pointer is recorded.
@@ -451,6 +507,12 @@ def test_peer_buffers_track_and_release_ipc_allocations(monkeypatch, failure):
                 raise KeyboardInterrupt
 
         monkeypatch.setattr(ipc_utils, "_raise_if_error", interrupt_after_open)
+
+        def failed_close(ptr):
+            cudart.closed.append(ptr)
+            raise RuntimeError("close")
+
+        cudart.cudaIpcCloseMemHandle = failed_close
     elif failure == "sync":
         monkeypatch.setattr(torch.cuda, "synchronize", Mock(side_effect=RuntimeError("sync")))
     retained = []
@@ -462,7 +524,11 @@ def test_peer_buffers_track_and_release_ipc_allocations(monkeypatch, failure):
         mapping.is_multi_node = lambda: False
         monkeypatch.setattr(_utils, "mpi_disabled", lambda: False)
         monkeypatch.setattr(ipc_utils, "can_access_peer", lambda _: True)
-        monkeypatch.setattr(mnnvl_memory.TpMnnvlMemory, "get_comm", lambda _: group)
+        # Another instance can have the same PP and CP ranks on the parent communicator.
+        parent = SimpleNamespace(
+            Get_rank=group.Get_rank, Get_size=lambda: 6, Allgather=gather, Allreduce=decide
+        )
+        monkeypatch.setattr(mnnvl_memory.TpMnnvlMemory, "get_comm", lambda _: parent)
         cudart.cudaMemset = Mock(return_value=(0,))
         cudart.handle = handle
         cudart.cudaIpcOpenMemHandle = Mock(side_effect=[(0, 0x2000), (0, 0x3000)])
@@ -480,8 +546,9 @@ def test_peer_buffers_track_and_release_ipc_allocations(monkeypatch, failure):
         assert len(retained) == (1 if failure == "sync" else 0)
         return
     if failure == "interrupt":
-        with pytest.raises(KeyboardInterrupt):
+        with pytest.raises(KeyboardInterrupt) as exc:
             PeerBuffers.create(mapping, 3 * MB, PeerTransport.IPC)
+        assert str(exc.value.__cause__) == "close"
         assert cudart.closed == [0x2000] and not cudart.freed
         assert len(retained) == 1 and not retained[0].open_ipc
         return
@@ -492,15 +559,23 @@ def test_peer_buffers_track_and_release_ipc_allocations(monkeypatch, failure):
         assert cudart.freed == [0x1000] and not hasattr(cudart, "handle")
         return
     if failure == "retain_oom":
-        monkeypatch.setattr(
-            peer_buffers, "_retained_allocations", Mock(append=Mock(side_effect=MemoryError))
-        )
-        with pytest.raises(RuntimeError, match="rollback"):
-            PeerBuffers.create(mapping, 3 * MB, PeerTransport.IPC)
         import gc
+        import weakref
 
+        def full(owner):
+            raise MemoryError
+
+        monkeypatch.setattr(peer_buffers, "_retained_allocations", SimpleNamespace(append=full))
+        buffers = PeerBuffers.create(mapping, 3 * MB, PeerTransport.IPC)
+        owner = weakref.ref(buffers._keepalive)
+        assert owner().open_ipc
+        monkeypatch.setattr(peer_buffers, "_synchronize", lambda: RuntimeError("sync"))
+        with pytest.raises(RuntimeError, match="synchronization"):
+            buffers.confirm(None)
+        del buffers
         gc.collect()
-        assert not cudart.freed
+        assert owner() is None and not cudart.freed
+        assert IpcMemory.live_allocations(3) == {"TP peer buffers": (1, 4 * MB)}
         return
     if failure in ("unknown", "peer_unknown", "rollback"):
         if failure == "rollback":

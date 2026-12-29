@@ -73,6 +73,7 @@ from cutlass import Float32, Int32, Int64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+from tensorrt_llm._errors import RuntimeInitError
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 HIDDEN = 2560
@@ -2026,6 +2027,37 @@ def _prepare_symmetric_buffer(shape, dev):
     return buffer
 
 
+def _check_world_ready(ok, dev, error: BaseException | None, message: str, owner=None) -> None:
+    """A failed WORLD reduction must bypass the plain TP sum's fallback collective."""
+    import torch.distributed as dist
+
+    try:
+        if error is not None:
+            terminal = isinstance(error, RuntimeInitError) or not isinstance(error, Exception)
+            ok.fill_(-1 if terminal else 0)
+        dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=dist.group.WORLD)
+        torch.cuda.synchronize(dev)
+        status = int(ok.item())
+        if status < 0:
+            if error is not None and not isinstance(error, Exception):
+                raise error
+            raise RuntimeInitError("Terminal TEP preparation failure") from error
+    except BaseException as exc:
+        if owner is not None:
+            owner.quarantine()
+        if not isinstance(exc, Exception) or isinstance(exc, RuntimeInitError):
+            raise
+        raise RuntimeInitError("TEP WORLD readiness reduction failed") from exc
+    if not status:
+        if owner is not None:
+            from tensorrt_llm._torch.distributed.peer_buffers import PeerBuffers, _PeerVote
+
+            PeerBuffers._rollback_mnnvl(_PeerVote.for_tp(owner.mapping), owner)
+        if error is not None:
+            raise error
+        raise RuntimeError(message)
+
+
 def _alloc_symmetric(shape, world: int, rank: int, dev, mapping=None):
     """Allocate symmetric bf16 slots initialized to -0.0: TpMnnvlMemory across nodes / world>4,
     else torch symmetric memory.
@@ -2037,21 +2069,16 @@ def _alloc_symmetric(shape, world: int, rank: int, dev, mapping=None):
     import torch.distributed as dist
 
     if mapping is not None and (mapping.is_multi_node() or world > 4):
-        from tensorrt_llm._errors import RuntimeInitError
         from tensorrt_llm._torch.distributed.mnnvl_memory import TpMnnvlMemory, _transport_failed
-        from tensorrt_llm._torch.distributed.peer_buffers import _PeerVote
+        from tensorrt_llm._torch.distributed.peer_buffers import PeerBuffers, _PeerVote
 
-        # Use the allocator's host group (TP == WORLD) so a failed CUDA sync
-        # can still be reported. Only a failed transport precludes another vote.
-        vote = _PeerVote(TpMnnvlMemory.get_comm(mapping))
-        mem = None
+        # A failed CUDA synchronization still permits a host vote on the exact TP group.
+        vote = _PeerVote.for_tp(mapping)
+        mem = prepared = None
         numel = 1
         for s in shape:
             numel *= int(s)
         nbytes = numel * 2
-        buffer = None
-        peer_buffers = None
-        peers = None
         err = None
         terminal = False
         try:
@@ -2064,8 +2091,11 @@ def _alloc_symmetric(shape, world: int, rank: int, dev, mapping=None):
             peers = tuple(int(b.data_ptr()) for b in peer_buffers)
             if not all(p % 16 == 0 for p in peers):
                 raise RuntimeError(f"tep_finalize_allreduce: unaligned MNNVL peer buffers: {peers}")
+            prepared = buffer, peer_buffers, peers, mem
         except BaseException as exc:
             if _transport_failed(exc):
+                if mem is not None:
+                    mem.quarantine()
                 raise
             err = exc
             terminal = isinstance(exc, RuntimeInitError) or not isinstance(exc, Exception)
@@ -2073,28 +2103,34 @@ def _alloc_symmetric(shape, world: int, rank: int, dev, mapping=None):
             try:
                 torch.cuda.synchronize(dev)
             except BaseException as exc:
-                mem.quarantine()
                 if err is None or isinstance(err, Exception):
                     err = exc
                 terminal = True
         # MIN orders terminal failure before ordinary refusal before success.
-        status = vote.decide(-1 if terminal else int(err is None), err)
-        if status < 0:
-            if isinstance(err, RuntimeInitError) or (
-                err is not None and not isinstance(err, Exception)
-            ):
-                raise err
-            raise RuntimeInitError(
-                "tep_finalize_allreduce: unsafe MNNVL setup on a TP rank"
-            ) from err
-        if err is not None:
-            raise err
+        try:
+            status = vote.decide(-1 if terminal else int(err is None), err)
+            if status < 0:
+                if isinstance(err, RuntimeInitError) or (
+                    err is not None and not isinstance(err, Exception)
+                ):
+                    raise err
+                raise RuntimeInitError(
+                    "tep_finalize_allreduce: unsafe MNNVL setup on a TP rank"
+                ) from err
+        except BaseException:
+            if mem is not None:
+                mem.quarantine()
+            raise
         if not status:
+            # Only a clean refusal permits release. Confirm that every close succeeded.
+            PeerBuffers._rollback_mnnvl(vote, mem)
+            if err is not None:
+                raise err
             raise RuntimeError(
                 "tep_finalize_allreduce: MNNVL symmetric buffer setup failed on a peer rank"
             )
-        assert buffer is not None and peer_buffers is not None and peers is not None
-        return buffer, peer_buffers, peers, mem
+        assert prepared is not None
+        return prepared
 
     import torch.distributed._symmetric_memory as symm_mem
 
@@ -2106,19 +2142,16 @@ def _alloc_symmetric(shape, world: int, rank: int, dev, mapping=None):
     err = None
     try:
         buffer = _prepare_symmetric_buffer(shape, dev)
-    except Exception as exc:  # noqa: BLE001 - vote on TP group before rendezvous so no peer hangs
+    except BaseException as exc:
         err = exc
-        ok.zero_()
-    dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
-    torch.cuda.synchronize(dev)
-    if err is not None:
-        raise err
-    if not int(ok.item()):
-        raise RuntimeError(
-            "tep_finalize_allreduce: symmetric buffer allocation failed on a peer rank"
-        )
+    _check_world_ready(
+        ok, dev, err, "tep_finalize_allreduce: symmetric buffer allocation failed on a peer rank"
+    )
     assert buffer is not None
-    handle = symm_mem.rendezvous(buffer, group=getattr(group, "group_name", group))
+    try:
+        handle = symm_mem.rendezvous(buffer, group=getattr(group, "group_name", group))
+    except Exception as exc:
+        raise RuntimeInitError("TEP symmetric memory rendezvous failed") from exc
     peer_buffers = None
     peers = None
     try:
@@ -2126,17 +2159,11 @@ def _alloc_symmetric(shape, world: int, rank: int, dev, mapping=None):
         peers = tuple(int(b.data_ptr()) for b in peer_buffers)
         if not all(p % 16 == 0 for p in peers):
             raise RuntimeError(f"tep_finalize_allreduce: unaligned peer buffers: {peers}")
-    except Exception as exc:  # noqa: BLE001 - vote on TP group before returning so no peer hangs
+    except BaseException as exc:
         err = exc
-        ok.zero_()
-    dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
-    torch.cuda.synchronize(dev)
-    if err is not None:
-        raise err
-    if not int(ok.item()):
-        raise RuntimeError(
-            "tep_finalize_allreduce: symmetric peer buffer mapping failed on a peer rank"
-        )
+    _check_world_ready(
+        ok, dev, err, "tep_finalize_allreduce: symmetric peer buffer mapping failed on a peer rank"
+    )
     assert peer_buffers is not None and peers is not None
     return buffer, peer_buffers, peers, None
 
@@ -2146,7 +2173,10 @@ def _check_rank_config_agreement(cfg_tuple, world: int, label: str) -> None:
     import torch.distributed as dist
 
     gathered = [None] * world
-    dist.all_gather_object(gathered, cfg_tuple)
+    try:
+        dist.all_gather_object(gathered, cfg_tuple)
+    except Exception as exc:
+        raise RuntimeInitError("TEP WORLD configuration exchange failed") from exc
     if len(set(gathered)) != 1:
         raise RuntimeError(f"{label}: rank config mismatch across TP group: {gathered}")
 
@@ -2183,7 +2213,6 @@ def build(
     ok = torch.ones(1, dtype=torch.int32, device=dev)
     shape = (SLOTS, world, _TOTAL_BUF_ROWS * HIDDEN)
     buffer, peer_buffers, peers, mnnvl_mem = _alloc_symmetric(shape, world, rank, dev, mapping)
-    group = dist.group.WORLD
     err = None
     state = None
     empty_fc2 = None
@@ -2211,15 +2240,11 @@ def build(
             else None
         )
         torch.cuda.synchronize(dev)
-    except Exception as exc:  # noqa: BLE001 - reduce ok before raising so no peer hangs
+    except BaseException as exc:
         err = exc
-        ok.zero_()
-    dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
-    torch.cuda.synchronize(dev)
-    if err is not None:
-        raise err
-    if not int(ok.item()):
-        raise RuntimeError("tep_finalize_allreduce.build failed on a peer rank")
+    _check_world_ready(
+        ok, dev, err, "tep_finalize_allreduce.build failed on a peer rank", mnnvl_mem
+    )
     assert state is not None and empty_fc2 is not None
     early = bool(use_pdl) and bool(early)
     return TepFinar(
@@ -2572,7 +2597,6 @@ def build_tp_sum(
     ok = torch.ones(1, dtype=torch.int32, device=dev)
     shape = (SLOTS, world, _TOTAL_BUF_ROWS * HIDDEN)
     buffer, peer_buffers, peers, mnnvl_mem = _alloc_symmetric(shape, world, rank, dev, mapping)
-    group = dist.group.WORLD
     err = None
     state = None
     counters = counters_mid = counters_2shot = None
@@ -2590,15 +2614,11 @@ def build_tp_sum(
         )
         fn_2shot = _compile(rank, ts_chunk, use_pdl, early, plain=True, world=world, two_shot=True)
         torch.cuda.synchronize(dev)
-    except Exception as exc:  # noqa: BLE001 - reduce ok before raising so no peer hangs
+    except BaseException as exc:
         err = exc
-        ok.zero_()
-    dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
-    torch.cuda.synchronize(dev)
-    if err is not None:
-        raise err
-    if not int(ok.item()):
-        raise RuntimeError("tep_finalize_allreduce.build_tp_sum failed on a peer rank")
+    _check_world_ready(
+        ok, dev, err, "tep_finalize_allreduce.build_tp_sum failed on a peer rank", mnnvl_mem
+    )
     assert state is not None and counters is not None
     return TepTpSum(
         rank,

@@ -31,9 +31,12 @@ import torch
 from tensorrt_llm._torch.distributed.mnnvl_memory import (
     MnnvlCheckpointCommunicator,
     MnnvlMemory,
-    _checkpoint_allgather,
+    _allocation_allgather,
 )
-from tensorrt_llm._torch.mnnvl_alltoall_workspace import _collect_active_ranks
+from tensorrt_llm._torch.mnnvl_alltoall_workspace import (
+    _collect_active_ranks,
+    _fail_workspace_restore,
+)
 from tensorrt_llm.mapping import Mapping
 
 from .base import Communication
@@ -67,8 +70,17 @@ class MnnvlMoe:
     @staticmethod
     def checkpoint_restore(comm: MnnvlCheckpointCommunicator) -> None:
         """Restore TRT-native two-sided MoE workspaces at their original virtual addresses."""
+
+        def first_failure(errors: list[str | None]) -> str | None:
+            for rank, error in enumerate(errors):
+                if error is not None:
+                    return f"rank {rank}: {error}"
+            return None
+
         workspaces = (MnnvlMoe.moe_workspace, MnnvlMoe.moe_prepare_workspace)
         restored_workspaces = []
+        initializing = None
+        can_rollback = True
         try:
             for workspace in workspaces:
                 if workspace is not None and workspace.checkpoint_restore(comm):
@@ -82,41 +94,39 @@ class MnnvlMoe:
             try:
                 if restored_main_workspace and MnnvlMoe.moe_workspace_tensor is not None:
                     assert MnnvlMoe.moe_mapping is not None
+                    initializing = MnnvlMoe.moe_workspace
                     torch.ops.trtllm.moe_initialize_workspace(
                         MnnvlMoe.moe_workspace_tensor,
                         MnnvlMoe.moe_mapping.moe_ep_rank,
                         MnnvlMoe.moe_mapping.moe_ep_size,
                     )
                 torch.cuda.synchronize()
+                initializing = None
+                for instance in NVLinkTwoSided._INSTANCES:
+                    instance._dispatch_state = {}
             except BaseException as error:
                 local_error = error
-            readiness_errors = _checkpoint_allgather(
+            # A peer may publish both workspaces once it receives our acceptance.
+            can_rollback = False
+            failure = _allocation_allgather(
                 comm,
                 None if local_error is None else type(local_error).__name__,
                 operation="two-sided frontend readiness",
+                decide=first_failure,
             )
-            failed_ranks = [
-                f"rank {rank}: {error}"
-                for rank, error in enumerate(readiness_errors)
-                if error is not None
-            ]
+            can_rollback = failure is not None
             if local_error is not None:
                 raise local_error
-            if failed_ranks:
-                raise RuntimeError(
-                    "Native two-sided MoE restore failed on one or more ranks:\n"
-                    + "\n".join(failed_ranks)
-                )
+            if failure is not None:
+                raise RuntimeError(f"Native two-sided MoE restore failed on {failure}")
+            for workspace in restored_workspaces:
+                workspace._checkpoint_restore_complete()
         except BaseException:
             for workspace in restored_workspaces:
-                try:
-                    workspace._checkpoint_restore_failed()
-                except BaseException:
-                    # Preserve the original failure and finish unwinding the other workspace.
-                    workspace.checkpoint_fail_closed()
+                _fail_workspace_restore(
+                    workspace, retain=not can_rollback or workspace is initializing
+                )
             raise
-        for workspace in restored_workspaces:
-            workspace._checkpoint_restore_complete()
 
     @staticmethod
     def require_mapped() -> None:
@@ -514,15 +524,7 @@ class NVLinkTwoSided(Communication):
             comm = workspace.comm
         if comm is None:
             raise RuntimeError("MNNVL workspace communicator is not initialized")
-        restore_required = any(
-            workspace is not None and not workspace.mapped
-            for workspace in (MnnvlMoe.moe_workspace, MnnvlMoe.moe_prepare_workspace)
-        )
         MnnvlMoe.checkpoint_restore(comm)
-        if not restore_required:
-            return
-        for instance in self._INSTANCES:
-            instance._dispatch_state = {}
 
     def prepare_dispatch(
         self,

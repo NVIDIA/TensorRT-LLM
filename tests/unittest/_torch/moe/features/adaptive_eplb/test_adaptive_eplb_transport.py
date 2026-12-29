@@ -408,19 +408,40 @@ def test_a_migration_failure_on_one_rank_raises_on_every_rank_before_the_next_co
     assert [len(v) for v in pair.votes] == [votes, votes] and pair.blocks == blocks
 
 
-@pytest.mark.parametrize("fault", [("sf", 1), ("fence", 1), ("map", 1), ("fence", 2)])
-def test_migration_reports_interrupt_before_leaving_peers(monkeypatch, fault):
-    pair = _Pair(fault, fault_type=KeyboardInterrupt)
+class _InterruptedDiagnostic(RuntimeError):
+    def __str__(self) -> str:
+        raise KeyboardInterrupt("formatting")
+
+
+@pytest.mark.parametrize(
+    "fault, fault_type, votes",
+    [
+        (("sf", 1), KeyboardInterrupt, 1),
+        (("fence", 1), KeyboardInterrupt, 2),
+        (("map", 1), KeyboardInterrupt, 3),
+        (("fence", 2), KeyboardInterrupt, 4),
+        (("stream", 1), _InterruptedDiagnostic, 1),
+        (("sf", 1), _InterruptedDiagnostic, 1),
+        (("sf", 4), _InterruptedDiagnostic, 4),
+    ],
+)
+def test_migration_reports_interrupt_before_leaving_peers(monkeypatch, fault, fault_type, votes):
+    pair = _Pair(fault, fault_type=fault_type)
+    monkeypatch.setattr(tr, "dedicated_copy_stream", lambda device: pair.check("stream") or "s")
+    monkeypatch.setattr(tr, "_free_gib", lambda device: "?")
     monkeypatch.setattr(tr.torch.cuda, "synchronize", lambda device=None: pair.check("fence"))
     monkeypatch.setattr(tr.torch.cuda, "empty_cache", lambda: None)
     monkeypatch.setattr(tr.torch.cuda, "current_device", lambda: 0)
     backends = [pair.backends(2), pair.backends(2)]
     peer, local = pair.run(
-        lambda rank: migrate_backend_weights(backends[rank], pair.transport(rank), CUDA_LIKE)
+        lambda rank: tr.migrate_model_weights(backends[rank], pair.transport(rank), CUDA_LIKE)
     )
-    assert local == f"KeyboardInterrupt: {fault[0]}"
-    assert peer.startswith("RuntimeError: adaptive EPLB weight migration failed") and local in peer
-    assert len(pair.votes[0]) == len(pair.votes[1])
+    assert peer.startswith("RuntimeError: adaptive EPLB weight migration failed")
+    if fault_type is KeyboardInterrupt:
+        assert local == f"KeyboardInterrupt: {fault[0]}" and local in peer
+    else:
+        assert local == "KeyboardInterrupt: formatting" and "rank 1:" in peer
+    assert [len(v) for v in pair.votes] == [votes, votes]
 
 
 def test_every_engine_of_a_process_copies_on_one_stream_per_device(monkeypatch):

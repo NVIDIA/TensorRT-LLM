@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Callable, Mapping, MutableMapping, Protocol, cast
 from weakref import WeakSet
@@ -28,6 +29,7 @@ from tensorrt_llm._torch.alltoall_watchdog import (
 from tensorrt_llm._torch.distributed.mnnvl_memory import (
     MnnvlCheckpointCommunicator,
     MnnvlMemory,
+    _allocation_allgather,
     _checkpoint_allgather,
 )
 
@@ -54,24 +56,35 @@ def _collect_active_ranks(
     return [rank for rank, clients_idle in enumerate(clients_idle_by_rank) if not clients_idle]
 
 
-def _collect_unready_ranks(
+def _first_unready_rank(
     comm: MnnvlCheckpointCommunicator,
     *,
     local_ready: bool,
     expected_size: int,
-) -> list[int]:
-    """Collectively return ranks that could not finish local restore work."""
-    ready_by_rank = _checkpoint_allgather(
-        comm,
-        local_ready,
-        operation="frontend restore readiness",
+) -> int | None:
+    """Check the frontend decision before confirming participation."""
+
+    def decide(ready_by_rank: list[bool]) -> int | None:
+        if len(ready_by_rank) != expected_size:
+            raise RuntimeError(
+                "MNNVL workspace communicator size does not match the MoE EP group: "
+                f"{len(ready_by_rank)} != {expected_size}"
+            )
+        return next((rank for rank, ready in enumerate(ready_by_rank) if not ready), None)
+
+    return _allocation_allgather(
+        comm, local_ready, operation="frontend restore readiness", decide=decide
     )
-    if len(ready_by_rank) != expected_size:
-        raise RuntimeError(
-            "MNNVL workspace communicator size does not match the MoE EP group: "
-            f"{len(ready_by_rank)} != {expected_size}"
-        )
-    return [rank for rank, ready in enumerate(ready_by_rank) if not ready]
+
+
+def _fail_workspace_restore(memory: MnnvlMemory, *, retain: bool) -> None:
+    """Preserve the primary error and never retry an uncertain unmap."""
+    if not retain:
+        with suppress(BaseException):
+            memory._checkpoint_restore_failed()
+            return
+    with suppress(BaseException):
+        memory.checkpoint_fail_closed()
 
 
 class _WorkspaceClient(Protocol):
@@ -258,13 +271,18 @@ class _MnnvlAlltoAllWorkspaceLifecycle:
         """Restore backing handles and publish the workspace after frontend readiness."""
         if self._memory.mapped:
             return
-        restored = self._memory.checkpoint_restore(comm)
-        if restored is False:
-            return
+        restored = False
+        fenced = False
+        failed_rank = None
         local_error: BaseException | None = None
         try:
+            restored = self._memory.checkpoint_restore(comm)
+            if not restored:
+                return
             try:
                 refreshed_metainfo = initialize_frontend()
+                torch.cuda.synchronize()
+                fenced = True
                 if not torch.equal(refreshed_metainfo, self._metainfo):
                     raise RuntimeError(
                         "MoE All-to-All metainfo changed during MNNVL restore; "
@@ -273,30 +291,33 @@ class _MnnvlAlltoAllWorkspaceLifecycle:
                 self._metainfo = refreshed_metainfo
                 self._workspace_state["metainfo"] = refreshed_metainfo
                 self._coordinator = self._create_coordinator()
-                torch.cuda.synchronize()
                 self._start_watchdog()
                 for client in list(self._clients):
                     client._mnnvl_checkpoint_reset()
             except BaseException as error:
                 local_error = error
 
-            unready_ranks = _collect_unready_ranks(
+            failed_rank = _first_unready_rank(
                 comm,
                 local_ready=local_error is None,
                 expected_size=self._ep_size,
             )
-            if unready_ranks:
-                self._stop_watchdog()
-                if local_error is not None:
-                    raise local_error
-                raise RuntimeError(
-                    "MNNVL workspace restore failed on ranks "
-                    f"{unready_ranks}; refusing to publish the restored workspace"
-                )
+            if local_error is not None:
+                raise local_error
+            if failed_rank is not None:
+                raise RuntimeError(f"MNNVL workspace restore failed on rank {failed_rank}")
             self._memory._checkpoint_restore_complete()
         except BaseException:
-            self._memory._checkpoint_restore_failed()
-            self._stop_watchdog()
+            if not restored:
+                raise
+            # Only a confirmed refusal after the CUDA fence permits unmapping.
+            retain = not fenced or failed_rank is None
+            try:
+                self._stop_watchdog()
+            except BaseException:
+                # The coordinator may still hold the registration.
+                retain = True
+            _fail_workspace_restore(self._memory, retain=retain)
             raise
 
     def _create_coordinator(self) -> AlltoAllWatchdogCoordinator:
@@ -323,8 +344,9 @@ class _MnnvlAlltoAllWorkspaceLifecycle:
     def _stop_watchdog(self) -> None:
         if self._watchdog is None:
             return
-        self._coordinator.release_watchdog(self._watchdog)
+        watchdog = self._watchdog
         self._watchdog = None
+        self._coordinator.release_watchdog(watchdog)
 
     def _validate_shared_context(
         self,
