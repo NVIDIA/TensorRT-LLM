@@ -1866,6 +1866,8 @@ class ModelingV2Core(DecoderModel):
                 )
             ),
         }
+        for layer in self.layers:
+            layer.attn.prime_index_query_pack(self.rope[1])
         self.engram_slots = EngramHistorySlots(_RING, self.engram_hash.pad_id, _MAX_REQS, dev)
         self._prev_ids = None  # a fresh buffer: the next `on_step` writes every row
         iota = torch.arange(_UNIFORM_ROWS, device=dev)

@@ -25,8 +25,8 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_stor
 )
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
-    reason="sm_107 (VR200)",
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 3), (10, 7)),
+    reason="sm_103 (GB300) or sm_107 (VR200)",
 )
 
 
@@ -34,8 +34,10 @@ pytestmark = pytest.mark.skipif(
     "cell", csa2_index_query_pack.CELLS, ids=[c.why[:48] for c in csa2_index_query_pack.CELLS]
 )
 def test_cells(cell, certifying):  # noqa: F811
-    certifying(csa2_index_query_pack)
     s, gen = cell.spec, gen_for(cell)
+    if s["ll"] and torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("the SM107 LL kernel")
+    certifying(csa2_index_query_pack)
     m, heads, k = s["m"], s["heads"], s["k"]
     n = heads * 128
     w = (torch.randn(n, k, generator=gen, device=DEV) * 0.5).to(torch.float8_e4m3fn)

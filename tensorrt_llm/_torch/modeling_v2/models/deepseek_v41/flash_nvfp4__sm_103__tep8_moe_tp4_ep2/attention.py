@@ -21,7 +21,9 @@ from typing import Dict, List, Optional, Tuple
 import torch
 from torch import nn
 
+from tensorrt_llm._torch.attention.backends.sparse.csa2.sm103_support import sm103_indexer_supported
 from tensorrt_llm._torch.attention.backends.sparse.params import get_indexer_mqa_logits_elem_budget
+from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_bf16_lowm_proj import (
     csa2_bf16_lowm_proj,
@@ -90,7 +92,7 @@ from tensorrt_llm._utils import maybe_pin_memory
 
 from ..fp8_weights import grouped_o_a_parameters
 from ..limits import replica_deterministic_select
-from ..ops.attention.csa2_index_query_pack import csa2_index_query_pack
+from ..ops.attention.csa2_index_query_pack import csa2_index_query_pack, csa2_index_query_pack_prime
 from ..ops.attention.csa2_logits_schedule import csa2_logits_schedule
 from ..ops.attention.csa2_q_norm import csa2_q_norm
 from ..ops.residual.hc_lowm import hc_ob_deferrable, hc_ob_unprojected
@@ -741,6 +743,20 @@ class _Attention(nn.Module):
         self._sm107_ll = torch.cuda.get_device_capability(self.wq_a.device) == (10, 7)
         # SM107: an index source's LL index Q-B folds the query latent's norm (`_idx_norm_folds`); fixed at load
         self._idx_fold = bool(self._sm107_ll and self.is_index_source and self.ratio)
+        # The TP16 low-latency decode on SM103: a candidate consumer of ratio 1 packs its six rows' index queries in its
+        # index Q-B as SM107's do (`_idxq_pack_applies`), on the CuTe low-M kernel; fixed at load
+        self._sm103_idxq_pack = bool(
+            self._sm103_pre_swa
+            and tp16_ll_decode
+            and not self.is_owner
+            and self.ratio == 1
+            and (self.index_heads, self.index_hd, self.q_rank, self.rd) == (32, 128, 1280, 64)
+            and (self.cand_block, self.cand_topk) == (8, 2048)
+            and tuple(self.i_wq_b.shape) == (4096, 1280)
+            and self.i_wq_b.is_contiguous()
+            and IS_CUTLASS_DSL_AVAILABLE
+            and sm103_indexer_supported(self.i_wq_b.device)
+        )
 
     # ---- helpers -----------------------------------------------------------------
     def _prep_projections(self, dev):
@@ -1012,10 +1028,20 @@ class _Attention(nn.Module):
 
     def _idxq_pack_applies(self, ctx: StepCtx, n: int) -> bool:
         """Whether this candidate consumer packs its index queries in its index Q-B (window rows on the side stream);
-        its one-launch reindex select then follows the index Q-B directly."""
+        its one-launch reindex select then follows the index Q-B directly. On SM103 (`_sm103_idxq_pack`) a one-request
+        six-row decode step does."""
+        if self._sm103_idxq_pack and not (
+            n == _SM103_FORM_ROWS
+            and ctx.nreq == 1
+            and ctx.uniform
+            and ctx.rows is None
+            and not ctx.published
+            and ctx.hist_end is None
+        ):
+            return False
         return bool(
             ctx.paged
-            and self._idxq_pack
+            and (self._idxq_pack or self._sm103_idxq_pack)
             and self.ratio
             and 0 < n <= 64
             and ctx.cands is not None
@@ -1033,6 +1059,12 @@ class _Attention(nn.Module):
         """Whether an owner's compression and cache write may read the step's plans before their dependency wait: the
         owner plan was built before this layer and joined by an earlier one on this stream (`owners_joined`)."""
         return bool(self.is_owner and owners_joined and self._positions_final(ctx))
+
+    def prime_index_query_pack(self, rope: torch.Tensor) -> None:
+        """At load, before any capture: build this layer's SM103 six-row index Q-B packing (`_sm103_idxq_pack`) for the
+        compressed-KV RoPE table `rope` the steps pass (`StepCtx.rope[1]`)."""
+        if self._sm103_idxq_pack:
+            csa2_index_query_pack_prime(_SM103_FORM_ROWS, self.i_wq_b, rope.shape[0])
 
     def _idx_norm_folds(self, n: int) -> bool:
         """Whether this index source's index Q-B of `n` rows folds the query latent's norm."""
@@ -1388,6 +1420,12 @@ class _Attention(nn.Module):
                 rope_ready=self._positions_final(ctx),
             )
             packed_early = (data.view(n, self.index_heads, 64), scales.view(n, self.index_heads, 4))
+            if self._sm103_idxq_pack and torch.cuda.is_current_stream_capturing():
+                from tensorrt_llm.logger import logger
+
+                logger.info_once(
+                    "SM103 captured six-row Reindex query packing", key="sm103_reindex_pack"
+                )
             with torch.cuda.stream(side):
                 # this layer's window rows, behind its late query on the side stream (the decode joins both below)
                 for t in (kv_raw, swa_slots):

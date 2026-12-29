@@ -1682,6 +1682,32 @@ def swiglu_out_supported(m: int, k: int, weight: torch.Tensor, limit: Optional[f
     )
 
 
+def _index_query_kernel(n: int, k: int, rope_rows: int) -> Tuple[tuple, dict]:
+    """The ``_mma_kernel`` arguments after M of ``mxfp8_lowm_index_query``'s MMA launch."""
+    bf16_dequant, swap_ab = lowm_mma_options()
+    return (n, k, get_env_enable_pdl(), 0, 0, 128, rope_rows), dict(
+        scale_swizzled=True,
+        n_tiles=4,
+        bf16_dequant=bf16_dequant,
+        swap_ab=swap_ab,
+        index_pack=True,
+    )
+
+
+def prime_lowm_index_query(m: int, weight: torch.Tensor, rope_rows: int) -> None:
+    """Build ``mxfp8_lowm_index_query``'s MMA kernel of exactly ``m`` rows over ``weight`` and a ``rope_rows``-row
+    table now (load time), so that a decode-graph capture of it launches without compiling. The signature is not
+    recorded for ``prewarm_mma_row_buckets``: no eager step runs it."""
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "the index-query kernel is built at load, not during a CUDA-graph capture"
+        )
+    args, kwargs = _index_query_kernel(weight.shape[0], weight.shape[1], rope_rows)
+    _compiled_mma(m, *args, **kwargs)
+    with _MMA_LOCK:
+        _MMA_BUILT.add((m, (args, tuple(kwargs.items()))))
+
+
 def mxfp8_lowm_index_query(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -1718,22 +1744,8 @@ def mxfp8_lowm_index_query(
     if rms_norm is not None:
         raise ValueError("the packed index queries fold the norm on the SM107 LL kernel only")
     heads = n // 128
-    bf16_dequant, swap_ab = lowm_mma_options()
-    fn, rows = _mma_kernel(
-        m,
-        n,
-        k,
-        get_env_enable_pdl(),
-        0,
-        0,
-        128,
-        cos_sin.shape[0],
-        scale_swizzled=True,
-        n_tiles=4,
-        bf16_dequant=bf16_dequant,
-        swap_ab=swap_ab,
-        index_pack=True,
-    )
+    args, kwargs = _index_query_kernel(n, k, cos_sin.shape[0])
+    fn, rows = _mma_kernel(m, *args, **kwargs)
     x, x_view = _a_operand(x, rows)
     data = torch.empty((rows, heads, 64), dtype=torch.uint8, device=x.device)
     scales = torch.empty((rows, heads, 4), dtype=torch.uint8, device=x.device)

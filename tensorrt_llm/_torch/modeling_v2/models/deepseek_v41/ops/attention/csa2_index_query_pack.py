@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """A decode-graph step's index queries projected, rotated and packed as the cache write packs them, in one low-M
-launch (`low_m_gemm.mxfp8_lowm_index_query`)."""
+launch (`low_m_gemm.mxfp8_lowm_index_query`): SM107's LL kernel (`sm107_ll`) or the CuTe low-M kernel (SM103 and
+SM107)."""
 
 from __future__ import annotations
 
@@ -17,11 +18,19 @@ from .csa2_pack_rows import csa2_pack_rows
 _HEAD = 128  # channels of an index head: 64 E2M1 data bytes and 4 UE8M0 scales per row
 
 
+def csa2_index_query_pack_prime(m: int, weight: torch.Tensor, rope_rows: int) -> None:
+    """Build the CuTe form of `m` rows over `weight` with a `rope_rows`-row RoPE table now (a setup helper, at load):
+    the kernel specializes on the table's row count, and a CUDA-graph capture cannot build it."""
+    from tensorrt_llm._torch.modules.low_m_gemm import prime_lowm_index_query
+
+    prime_lowm_index_query(m, weight, rope_rows)
+
+
 class Csa2IndexQueryPack(OpWrapper):
     """`rope(x @ dequant(W).T)` of bf16 `x` `[m, K]` and E4M3 `W` `[H * 128, K]`, each head packed as index queries
     `(int8 [m, H, 64], uint8 [m, H, 4])`; `rms_norm` (`sm107_ll`) and `rope_ready` as in `csa2_mxfp8_linear`."""
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="tep8 decode on SM107 (`sm107_ll`): one request of six rows, 32 heads over the 1280-wide latent",
