@@ -290,6 +290,40 @@ def _resolve_repo_module_path(repo: Path, module_name: str) -> Path | None:
     return None
 
 
+def _assigned_target_names(target: ast.AST) -> list[str]:
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        names: list[str] = []
+        for elt in target.elts:
+            names.extend(_assigned_target_names(elt))
+        return names
+    if isinstance(target, ast.Starred):
+        return _assigned_target_names(target.value)
+    return []
+
+
+def _invalidate_nested_bindings(node: ast.AST, consts: dict[str, str]) -> None:
+    """Drop module constants rebound inside module-level control flow."""
+    stack = list(ast.iter_child_nodes(node))
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            consts.pop(cur.name, None)
+            continue
+        if isinstance(cur, ast.Lambda):
+            continue
+        if isinstance(cur, ast.Name) and isinstance(cur.ctx, (ast.Store, ast.Del)):
+            consts.pop(cur.id, None)
+        elif isinstance(cur, ast.ExceptHandler) and cur.name:
+            consts.pop(cur.name, None)
+        elif isinstance(cur, (ast.Import, ast.ImportFrom)):
+            for alias in cur.names:
+                if alias.name != "*":
+                    consts.pop(alias.asname or alias.name.split(".")[0], None)
+        stack.extend(ast.iter_child_nodes(cur))
+
+
 def _module_string_constants(
     path: Path,
     repo: Path,
@@ -307,18 +341,39 @@ def _module_string_constants(
     pkg = _module_package(path, repo)
     for node in tree.body:
         if isinstance(node, ast.Assign):
-            if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
-                for target in node.targets:
-                    if isinstance(target, ast.Name):
-                        consts[target.id] = node.value.value
+            is_str_literal = isinstance(node.value, ast.Constant) and isinstance(
+                node.value.value, str
+            )
+            for target in node.targets:
+                if is_str_literal and isinstance(target, ast.Name):
+                    assert isinstance(node.value, ast.Constant)
+                    assert isinstance(node.value.value, str)
+                    consts[target.id] = node.value.value
+                else:
+                    for name in _assigned_target_names(target):
+                        consts.pop(name, None)
         elif isinstance(node, ast.AnnAssign):
-            if (
-                isinstance(node.target, ast.Name)
-                and isinstance(node.value, ast.Constant)
-                and isinstance(node.value.value, str)
-            ):
-                consts[node.target.id] = node.value.value
+            if isinstance(node.target, ast.Name):
+                if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                    consts[node.target.id] = node.value.value
+                elif node.value is not None:
+                    consts.pop(node.target.id, None)
+        elif isinstance(node, ast.AugAssign):
+            for name in _assigned_target_names(node.target):
+                consts.pop(name, None)
+        elif isinstance(node, ast.Delete):
+            for target in node.targets:
+                for name in _assigned_target_names(target):
+                    consts.pop(name, None)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            consts.pop(node.name, None)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                consts.pop(alias.asname or alias.name.split(".")[0], None)
         elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name != "*":
+                    consts.pop(alias.asname or alias.name, None)
             mod_name = _SOURCE.resolve(node.module or "", node.level, pkg)
             if not mod_name or not mod_name.startswith("tensorrt_llm."):
                 continue
@@ -329,9 +384,60 @@ def _module_string_constants(
             for alias in node.names:
                 if alias.name in imported_consts:
                     consts[alias.asname or alias.name] = imported_consts[alias.name]
+        else:
+            _invalidate_nested_bindings(node, consts)
     visiting.remove(resolved)
     cache[resolved] = consts
     return consts
+
+
+def _arg_names(args: ast.arguments) -> set[str]:
+    names = {a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)}
+    if args.vararg is not None:
+        names.add(args.vararg.arg)
+    if args.kwarg is not None:
+        names.add(args.kwarg.arg)
+    return names
+
+
+def _function_local_bindings(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    declared_globals: set[str] = set()
+    locals_found = _arg_names(fn.args)
+    stack = list(fn.body)
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            locals_found.add(cur.name)
+            continue
+        if isinstance(cur, ast.Lambda):
+            continue
+        if isinstance(cur, ast.Global):
+            declared_globals.update(cur.names)
+        elif isinstance(cur, ast.Name) and isinstance(cur.ctx, (ast.Store, ast.Del)):
+            locals_found.add(cur.id)
+        elif isinstance(cur, ast.ExceptHandler) and cur.name:
+            locals_found.add(cur.name)
+        elif isinstance(cur, (ast.Import, ast.ImportFrom)):
+            for alias in cur.names:
+                if alias.name != "*":
+                    locals_found.add(alias.asname or alias.name.split(".")[0])
+        stack.extend(ast.iter_child_nodes(cur))
+    return locals_found - declared_globals
+
+
+def _shadowed_names_at(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> set[str]:
+    shadowed: set[str] = set()
+    cur = parents.get(node)
+    while cur is not None:
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            shadowed.update(_function_local_bindings(cur))
+        elif isinstance(cur, ast.Lambda):
+            shadowed.update(_arg_names(cur.args))
+        elif isinstance(cur, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            for gen in cur.generators:
+                shadowed.update(_assigned_target_names(gen.target))
+        cur = parents.get(cur)
+    return shadowed
 
 
 def _extract_env_read_key_expr(
@@ -431,7 +537,11 @@ def _find_env_var_violations(
             key: str | None = None
             if isinstance(key_expr, ast.Constant) and isinstance(key_expr.value, str):
                 key = key_expr.value
-            elif isinstance(key_expr, ast.Name) and key_expr.id in consts:
+            elif (
+                isinstance(key_expr, ast.Name)
+                and key_expr.id in consts
+                and key_expr.id not in _shadowed_names_at(ref, parents)
+            ):
                 key = consts[key_expr.id]
             if key is None:
                 violations.append(
@@ -740,15 +850,19 @@ def test_reexported_sibling_target_and_private_runtime_imports_are_rejected(
     family_dir = tmp_path / _MODELS_REL / "demo"
     (family_dir / "target_a").mkdir(parents=True)
     (family_dir / "target_b").mkdir(parents=True)
+    (family_dir / "target_c").mkdir(parents=True)
     (family_dir / "__init__.py").write_text(init_reexport, encoding="utf-8")
     (family_dir / "packing.py").write_text("X = 1\n", encoding="utf-8")
     (family_dir / "pipeline_registry.py").write_text(
         "from .target_a.pipeline import PipelineA\n"
         "from .target_b.pipeline import PipelineB\n"
+        "from .target_c.pipeline import PipelineC\n"
         "def route(cfg):\n"
-        "    if cfg:\n"
+        "    if cfg == 1:\n"
         "        return PipelineA\n"
-        "    return PipelineB\n",
+        "    if cfg == 2:\n"
+        "        return PipelineB\n"
+        "    return PipelineC\n",
         encoding="utf-8",
     )
     (family_dir / "target_a" / "pipeline.py").write_text(
@@ -756,16 +870,22 @@ def test_reexported_sibling_target_and_private_runtime_imports_are_rejected(
     )
     (family_dir / "target_b" / "pipeline.py").write_text(
         "from .. import PipelineA\n"
-        f"from {_MODELS_PACKAGE} import demo as family\n"
         "from tensorrt_llm._torch.visual_gen.pipeline import _PrivateHelper\n"
         "class PipelineB: pass\n",
         encoding="utf-8",
     )
-    reach = _find_target_reach_violations(repo=tmp_path)
-    assert any("PipelineA" in msg and "target_a" in msg for msg in reach), reach
-    assert any(f"imports {_MODELS_PACKAGE}.demo" in msg and "target_a" in msg for msg in reach), (
-        reach
+    (family_dir / "target_c" / "pipeline.py").write_text(
+        f"from {_MODELS_PACKAGE} import demo as family\nclass PipelineC: pass\n",
+        encoding="utf-8",
     )
+    reach = _find_target_reach_violations(repo=tmp_path)
+    assert any("target_b/pipeline.py" in msg and "PipelineA" in msg for msg in reach), reach
+    assert any(
+        "target_c/pipeline.py" in msg
+        and f"imports {_MODELS_PACKAGE}.demo (family __init__.py re-exports sibling target(s): target_a)"
+        in msg
+        for msg in reach
+    ), reach
     assert not any("target_a/pipeline.py" in msg for msg in reach), reach
     priv = _find_private_boundary_violations(repo=tmp_path)
     assert any("_PrivateHelper" in msg for msg in priv), priv
@@ -789,7 +909,9 @@ def test_env_var_allowlist_checks_static_imported_dynamic_and_stale_entries(
         'A = os.environ.get(IMPORTED_ENV, "0")\n'
         "B = environ[LOCAL_ENV]\n"
         'C = "ALLOW_LOCAL" in os.environ\n'
-        'D = getenv("RANK", "0")\n',
+        'D = getenv("RANK", "0")\n'
+        "def read_module_const() -> str | None:\n"
+        "    return os.getenv(LOCAL_ENV)\n",
         encoding="utf-8",
     )
     violations, stale = _find_env_var_violations(
@@ -802,6 +924,15 @@ def test_env_var_allowlist_checks_static_imported_dynamic_and_stale_entries(
     (v2_root / "models/demo/bad.py").write_text(
         "import os as _os\n"
         "from os import environ as _env\n"
+        'REBOUND_KEY = "ALLOW_LOCAL"\n'
+        'REBOUND_KEY = "UN" + "LISTED"\n'
+        'SHADOWED_KEY = "ALLOW_LOCAL"\n'
+        "V_REBOUND = _os.getenv(REBOUND_KEY)\n"
+        "def read_param_shadow(SHADOWED_KEY: str) -> str | None:\n"
+        "    return _os.getenv(SHADOWED_KEY)\n"
+        "def read_local_shadow() -> str | None:\n"
+        '    SHADOWED_KEY = "UNLISTED_LOCAL"\n'
+        "    return _os.getenv(SHADOWED_KEY)\n"
         "def f(key: str) -> None:\n"
         '    _ = _os.getenv("UNLISTED_SWITCH")\n'
         '    _ = "UNLISTED_IN" in _env\n'
@@ -815,10 +946,10 @@ def test_env_var_allowlist_checks_static_imported_dynamic_and_stale_entries(
         repo=tmp_path,
         allowed=frozenset({"ALLOW_IMPORTED", "ALLOW_LOCAL"}),
     )
-    assert len(violations) == 6, violations
+    assert len(violations) == 9, violations
     assert any("UNLISTED_SWITCH" in msg for msg in violations)
     assert any("UNLISTED_IN" in msg for msg in violations)
-    assert any("dynamic environment variable key" in msg for msg in violations)
+    assert sum("dynamic environment variable key" in msg for msg in violations) == 4
     assert sum("outside an explicit static read" in msg for msg in violations) == 3
 
 
