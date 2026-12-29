@@ -405,6 +405,9 @@ class CUDAGraphRunner:
     # Set for a capture pass whose shapes were all warmed by the warmup-only
     # pass: capture() then starts without an eager forward.
     skip_capture_warmup: bool = False
+    # Smallest decode concurrency ReactGraph trimmed capture to (KV admit
+    # limit or power cutoff); None when ReactGraph did not trim.
+    reactgraph_decode_limit: Optional[int] = None
 
     def __init__(self, config: CUDAGraphRunnerConfig):
         self.config = config

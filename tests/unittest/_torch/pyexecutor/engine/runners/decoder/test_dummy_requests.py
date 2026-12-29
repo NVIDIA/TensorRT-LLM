@@ -326,6 +326,53 @@ def test_uniform_decode_warmup_request_frees_rows_when_finish_raises():
 
 
 @pytest.mark.cpu_only
+def test_uniform_decode_warmup_request_frees_rows_once_when_release_fails():
+    requests, manager, resource_manager = _uniform_decode_factory_and_manager()
+    rows = [Mock(py_draft_tokens=[], py_needs_onehot_draft_probs=False) for _ in range(3)]
+    manager.add_dummy_requests = Mock(return_value=rows)
+    manager.free_resources = Mock(side_effect=[RuntimeError("cleanup boom"), None, None, None])
+    requests._add_dummy_request_resources = Mock(return_value=False)
+    with pytest.raises(RuntimeError, match="cleanup boom"):
+        requests.create_uniform_decode_warmup_request(
+            resource_manager, batch_size=3, draft_len=0, token_num=64
+        )
+    assert [call.args[0] for call in manager.free_resources.call_args_list] == rows
+
+
+@pytest.mark.cpu_only
+def test_release_batch_context_keeps_body_error_and_attempts_every_release():
+    requests, manager, resource_manager = _uniform_decode_factory_and_manager()
+    batch = requests.create_uniform_decode_warmup_request(
+        resource_manager, batch_size=2, draft_len=0, token_num=64
+    )
+    assert batch is not None
+    requests._free_dummy_request_resources = Mock(side_effect=RuntimeError("extra release failed"))
+    with pytest.raises(RuntimeError, match="capture failure") as exc_info:
+        with requests.release_batch_context(batch, resource_manager):
+            raise RuntimeError("capture failure")
+    assert [call.args[0] for call in manager.free_resources.call_args_list] == (
+        batch.generation_requests
+    )
+    assert any("extra release failed" in note for note in getattr(exc_info.value, "__notes__", ()))
+
+
+@pytest.mark.cpu_only
+def test_release_batch_context_raises_release_error_after_clean_body():
+    requests, manager, resource_manager = _uniform_decode_factory_and_manager()
+    batch = requests.create_uniform_decode_warmup_request(
+        resource_manager, batch_size=2, draft_len=0, token_num=64
+    )
+    assert batch is not None
+    manager.free_resources = Mock(side_effect=[RuntimeError("release failed"), None])
+    with pytest.raises(RuntimeError, match="release failed"):
+        with requests.release_batch_context(batch, resource_manager):
+            pass
+    assert [call.args[0] for call in manager.free_resources.call_args_list] == (
+        batch.generation_requests
+    )
+
+
+@pytest.mark.cpu_only
 def test_uniform_decode_warmup_request_spreads_rows_across_locality_domains():
     requests, manager, resource_manager = _uniform_decode_factory_and_manager()
     manager.__class__ = KVCacheManagerV2

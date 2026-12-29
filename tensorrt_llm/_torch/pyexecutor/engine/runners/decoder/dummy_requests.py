@@ -558,16 +558,9 @@ class DummyRequestFactory:
             return None
         result = ScheduledRequests()
         result.generation_requests = requests
-        try:
-            return self.finish_cuda_graph_warmup_request(
-                result, resource_manager, batch_size, draft_len
-            )
-        except Exception as error:
-            try:
-                self._free_requests(requests, resource_manager)
-            except Exception as cleanup_error:  # noqa: BLE001
-                _note_cleanup_error(error, cleanup_error)
-            raise
+        return self.finish_cuda_graph_warmup_request(
+            result, resource_manager, batch_size, draft_len
+        )
 
     def add_longest_dummy_request(
         self,
@@ -679,21 +672,37 @@ class DummyRequestFactory:
         batch_size: int,
         draft_len: int,
     ) -> ScheduledRequests | None:
+        """Finish a dummy batch; on failure free every row once before returning or raising."""
         spec_resource_manager = resource_manager.get_resource_manager(
             ResourceManagerType.SPEC_RESOURCE_MANAGER
         )
-        if spec_resource_manager is not None:
-            spec_resource_manager.add_dummy_requests(request_ids=list(range(batch_size)))
-        if not self._add_dummy_request_resources(result.all_requests(), resource_manager):
-            self._free_requests(result.all_requests(), resource_manager)
+        requests = result.all_requests()
+        added_resources = False
+        try:
+            if spec_resource_manager is not None:
+                spec_resource_manager.add_dummy_requests(request_ids=list(range(batch_size)))
+            added_resources = self._add_dummy_request_resources(requests, resource_manager)
+            if added_resources:
+                resolve_draft_len(
+                    self._config.spec_config,
+                    result,
+                    max_draft_len=self._config.max_draft_len,
+                    static_draft_len=get_static_draft_len(self._config.spec_config),
+                    draft_len=draft_len,
+                )
+        except Exception as error:
+            _note_cleanup_error(
+                error,
+                self._free_batch_requests(
+                    requests, resource_manager, free_dummy_resources=added_resources
+                ),
+            )
+            raise
+        if not added_resources:
+            _raise_cleanup_error(
+                self._free_batch_requests(requests, resource_manager, free_dummy_resources=False)
+            )
             return None
-        resolve_draft_len(
-            self._config.spec_config,
-            result,
-            max_draft_len=self._config.max_draft_len,
-            static_draft_len=get_static_draft_len(self._config.spec_config),
-            draft_len=draft_len,
-        )
         return result
 
     @contextlib.contextmanager
@@ -701,13 +710,42 @@ class DummyRequestFactory:
         self, batch: ScheduledRequests | None, resource_manager: ResourceManager
     ) -> Iterator[ScheduledRequests | None]:
         """A context manager to automatically free resources of a dummy batch."""
+        body_error: Exception | None = None
         try:
             yield batch
+        except Exception as error:
+            body_error = error
+            raise
         finally:
             if batch is not None:
-                requests = batch.all_requests()
+                cleanup_error = self._free_batch_requests(
+                    batch.all_requests(), resource_manager, free_dummy_resources=True
+                )
+                if body_error is None:
+                    _raise_cleanup_error(cleanup_error)
+                else:
+                    _note_cleanup_error(body_error, cleanup_error)
+
+    def _free_batch_requests(
+        self,
+        requests: list[LlmRequest],
+        resource_manager: ResourceManager,
+        *,
+        free_dummy_resources: bool,
+    ) -> Exception | None:
+        """Attempt every release of ``requests``; return the first failure."""
+        first_error: Exception | None = None
+        if free_dummy_resources:
+            try:
                 self._free_dummy_request_resources(requests, resource_manager)
-                self._free_requests(requests, resource_manager)
+            except Exception as error:  # noqa: BLE001
+                first_error = error
+        try:
+            self._free_requests(requests, resource_manager)
+        except Exception as error:  # noqa: BLE001
+            if first_error is None:
+                first_error = error
+        return first_error
 
     def _free_requests(self, requests: list[LlmRequest], resource_manager: ResourceManager) -> None:
         kv_cache_manager = resource_manager.get_resource_manager(

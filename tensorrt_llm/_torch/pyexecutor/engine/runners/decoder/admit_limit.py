@@ -106,15 +106,17 @@ def _scheduler_counts_osl(
     config: DecoderRunnerConfig,
     kv_cache_manager: Any,
 ) -> bool | None:
-    """Return False for policies KVCacheV2Scheduler admits on prompt length only, or None."""
-    del kv_cache_manager
+    """Return whether KVCacheV2Scheduler reserves expected_osl on admission, or None."""
     policy = config.capacity_scheduler_policy
+    if policy == CapacitySchedulerPolicy.GUARANTEED_NO_EVICT:
+        # KVCacheV2Scheduler keeps GUARANTEED_NO_EVICT only when the manager reserves
+        # completion; otherwise it falls back to MAX_UTILIZATION.
+        return bool(getattr(kv_cache_manager, "reserves_completion", False))
     if policy in (
-        CapacitySchedulerPolicy.GUARANTEED_NO_EVICT,
         CapacitySchedulerPolicy.MAX_UTILIZATION,
         CapacitySchedulerPolicy.STATIC_BATCH,
     ):
-        # KVCacheV2Scheduler treats GUARANTEED_NO_EVICT and STATIC_BATCH as MAX_UTILIZATION
+        # KVCacheV2Scheduler treats STATIC_BATCH as MAX_UTILIZATION
         # (prompt-only reservation on admission).
         return False
     return None
@@ -145,13 +147,20 @@ def _apply_decode_top(
     config: DecoderRunnerConfig,
     cuda_graph_runner: CUDAGraphRunner,
     decode_top: int,
+    *,
+    decode_limit: int,
 ) -> list[int]:
+    """Trim capture to ``decode_top`` and record ``decode_limit``, the concurrency it serves."""
     kept = sorted(size for size in config.cuda_graph_batch_sizes if size <= decode_top)
     if not kept:
         return sorted(config.cuda_graph_batch_sizes)
     config.cuda_graph_batch_sizes[:] = kept
     cuda_graph_runner.supported_batch_sizes = config.cuda_graph_batch_sizes
     cuda_graph_runner.max_supported_batch_size = kept[-1]
+    previous = getattr(cuda_graph_runner, "reactgraph_decode_limit", None)
+    cuda_graph_runner.reactgraph_decode_limit = (
+        decode_limit if previous is None else min(previous, decode_limit)
+    )
     return kept
 
 
@@ -246,7 +255,7 @@ def _cut_estimation_admit_bound(
     sizes = sorted(config.cuda_graph_batch_sizes)
     enable_padding = bool(getattr(config.cuda_graph_config, "enable_padding", False))
     admissible_top = _cutoff_for_admissible(sizes, bound, enable_padding=enable_padding)
-    kept = _apply_decode_top(config, cuda_graph_runner, admissible_top)
+    kept = _apply_decode_top(config, cuda_graph_runner, admissible_top, decode_limit=bound)
     if mapping.rank == 0:
         lengths = "expected_isl + expected_osl" if counts_osl else "expected_isl"
         logger.info(
@@ -480,7 +489,7 @@ def apply_admit_limit(
     enable_padding = bool(getattr(cuda_graph_config, "enable_padding", False))
     admissible_top = _cutoff_for_admissible(sizes, admissible, enable_padding=enable_padding)
     kept = (
-        _apply_decode_top(config, cuda_graph_runner, admissible_top)
+        _apply_decode_top(config, cuda_graph_runner, admissible_top, decode_limit=admissible)
         if admissible_top < sizes[-1]
         else sizes
     )

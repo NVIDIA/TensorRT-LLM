@@ -93,12 +93,17 @@ class _InstantPowerSampler:
         self._period_s = period_s
         self._values: list[float] = []
         self._error = ""
+        self._armed = threading.Event()
+        self._cancelled = False
         self._stop = threading.Event()
         self._thread = threading.Thread(
             target=self._run, name="reactgraph-instant-power", daemon=True
         )
 
     def _run(self) -> None:
+        self._armed.wait()
+        if self._cancelled:
+            return
         while True:
             try:
                 self._values.append(float(self._read_w()))
@@ -109,10 +114,17 @@ class _InstantPowerSampler:
                 return
 
     def __enter__(self) -> _InstantPowerSampler:
+        """Start the polling thread paused; ``arm`` starts sampling."""
         self._thread.start()
         return self
 
+    def arm(self) -> None:
+        self._armed.set()
+
     def __exit__(self, *exc_info: Any) -> None:
+        if not self._armed.is_set():
+            self._cancelled = True
+            self._armed.set()
         self._stop.set()
         self._thread.join()
 
@@ -417,7 +429,8 @@ def _probe_batch(
         yield None
         return
 
-    batch_exc: Exception | None = None
+    body_done = False
+    release_exc: Exception | None = None
     try:
         with (
             graphs.no_cuda_graph(),
@@ -442,11 +455,16 @@ def _probe_batch(
                 )
 
             yield _one_pass, ctx
+            body_done = True
     except Exception as exc:  # noqa: BLE001
-        batch_exc = exc
-    if not _all_ranks_ok(dist, mapping, batch_exc is None):
-        if batch_exc is not None:
-            raise batch_exc
+        # Peers of a rank whose setup or body raised are inside other collectives, so only a
+        # release failure after a clean body is voted.
+        if not body_done:
+            raise
+        release_exc = exc
+    if not _all_ranks_ok(dist, mapping, release_exc is None):
+        if release_exc is not None:
+            raise release_exc
         raise RuntimeError("ReactGraph power probe batch release failed on another rank.")
 
 
@@ -507,17 +525,8 @@ def _measure_window(
     post_snap: dict[str, int | None] = {}
     t0 = e0 = power_w = limit_w = 0.0
     start_us = end_us = 0
-    try:
-        pre_snap = nvml.violation_snapshot()
-        start_us = time.time_ns() // 1000
-        if not nvml.use_instant:
-            e0 = nvml.energy_j()
-        t0 = time.monotonic()
-    except Exception:  # noqa: BLE001
-        read_ok = False
-
     sampler: _InstantPowerSampler | None = None
-    if read_ok and nvml.use_instant:
+    if nvml.use_instant:
         try:
             sampler = _InstantPowerSampler(nvml.power_instant_w)
             sampler.__enter__()
@@ -528,7 +537,19 @@ def _measure_window(
         if sampler is not None:
             sampler.__exit__(None, None, None)
         raise _NvmlProbeFailed("NVML read failed on at least one rank during power probe")
+    # The window starts after the vote so its latency stays out of the window. A failed start read
+    # still runs every pass so the forward collectives line up; the post-window vote then aborts.
     try:
+        try:
+            pre_snap = nvml.violation_snapshot()
+            start_us = time.time_ns() // 1000
+            if not nvml.use_instant:
+                e0 = nvml.energy_j()
+            t0 = time.monotonic()
+            if sampler is not None:
+                sampler.arm()
+        except Exception:  # noqa: BLE001
+            read_ok = False
         for _ in range(window_passes):
             one_pass()
         torch.cuda.synchronize()
@@ -537,18 +558,19 @@ def _measure_window(
             sampler.__exit__(None, None, None)
     elapsed = max(time.monotonic() - t0, 1e-6)
 
-    try:
-        if sampler is not None:
-            power_w = sampler.mean_w()
-        else:
-            e1 = nvml.energy_j()
-            elapsed = max(time.monotonic() - t0, 1e-6)
-            power_w = max(0.0, e1 - e0) / elapsed
-        end_us = time.time_ns() // 1000
-        post_snap = nvml.violation_snapshot()
-        limit_w = nvml.power_limit_w()
-    except Exception:  # noqa: BLE001
-        read_ok = False
+    if read_ok:
+        try:
+            if sampler is not None:
+                power_w = sampler.mean_w()
+            else:
+                e1 = nvml.energy_j()
+                elapsed = max(time.monotonic() - t0, 1e-6)
+                power_w = max(0.0, e1 - e0) / elapsed
+            end_us = time.time_ns() // 1000
+            post_snap = nvml.violation_snapshot()
+            limit_w = nvml.power_limit_w()
+        except Exception:  # noqa: BLE001
+            read_ok = False
 
     if not _all_ranks_ok(dist, mapping, read_ok):
         raise _NvmlProbeFailed("NVML read failed on at least one rank during power probe")
@@ -865,7 +887,7 @@ def apply_power_probe(
         )
         return True
 
-    kept = _apply_decode_top(config, runner, decode_top)
+    kept = _apply_decode_top(config, runner, decode_top, decode_limit=decode_top)
     logger.info(
         f"ReactGraph power probe ({'estimation' if estimating else 'final'}): "
         f"kept {len(kept)} of {len(sizes_asc)} decode CUDA graphs (up to batch {kept[-1]}); "

@@ -201,6 +201,22 @@ class TestReactGraphAdmitLimit(unittest.TestCase):
                 )
                 self.assertEqual(cfg.cuda_graph_batch_sizes, explicit)
 
+    def test_batch_sizes_assigned_after_construction_are_user_set(self) -> None:
+        cg_config = DecodeCudaGraphConfig(expected_isl=1024, expected_osl=512)
+        self.assertFalse(admit_limit._batch_sizes_set_by_user(cg_config))
+        cg_config.batch_sizes = [1, 4, 12]
+        self.assertTrue(admit_limit._batch_sizes_set_by_user(cg_config))
+        cfg = _make_config(sizes=[1, 4, 12])
+        cfg.cuda_graph_config = cg_config
+        kv = _FakeKV(is_estimating=False, max_requests=2)
+        runner = _make_runner(cfg.cuda_graph_batch_sizes)
+        self.assertIsNone(
+            admit_limit.apply_admit_limit(cfg, runner, _make_rm(kv), None, _mapping())
+        )
+        self.assertEqual(cfg.cuda_graph_batch_sizes, [1, 4, 12])
+        cg_config.batch_sizes = None
+        self.assertFalse(admit_limit._batch_sizes_set_by_user(cg_config))
+
     def test_apply_admit_limit_skips_helix_cp(self) -> None:
         kv = _FakeKV(is_estimating=False, max_requests=0)
         cfg = _make_config()
@@ -308,6 +324,38 @@ class TestReactGraphAdmitLimit(unittest.TestCase):
         self.assertEqual(kv.active, [])
         self.assertEqual(len(kv.freed), 45)
         self.assertEqual(kv.recorded_token_nums, [1024] * 45)
+
+    def test_decode_trim_records_smallest_decode_limit(self) -> None:
+        kv = _FakeKV(is_estimating=False, max_requests=45)
+        cfg = _make_config()
+        runner = _make_runner(cfg.cuda_graph_batch_sizes)
+        admit_limit.apply_admit_limit(cfg, runner, _make_rm(kv), None, _mapping())
+        self.assertEqual(runner.reactgraph_decode_limit, 45)
+        admit_limit._apply_decode_top(cfg, runner, 64, decode_limit=60)
+        self.assertEqual(runner.reactgraph_decode_limit, 45)
+        admit_limit._apply_decode_top(cfg, runner, 16, decode_limit=16)
+        self.assertEqual(runner.reactgraph_decode_limit, 16)
+
+        untrimmed = _make_runner(cfg.cuda_graph_batch_sizes)
+        admit_limit._apply_decode_top(_make_config(sizes=[8, 16]), untrimmed, 4, decode_limit=4)
+        self.assertFalse(hasattr(untrimmed, "reactgraph_decode_limit"))
+
+    def test_final_admit_limit_counts_osl_when_kv_cache_reserves_completion(self) -> None:
+        cases = (
+            (CapacitySchedulerPolicy.GUARANTEED_NO_EVICT, True, 1536),
+            (CapacitySchedulerPolicy.GUARANTEED_NO_EVICT, False, 1024),
+            (CapacitySchedulerPolicy.MAX_UTILIZATION, True, 1024),
+            (CapacitySchedulerPolicy.STATIC_BATCH, True, 1024),
+        )
+        for policy, reserves, expected_tokens in cases:
+            with self.subTest(policy=policy.name, reserves_completion=reserves):
+                kv = _FakeKV(is_estimating=False, max_requests=45)
+                kv._reserves_completion = reserves
+                cfg = _make_config(scheduler_policy=policy)
+                runner = _make_runner(cfg.cuda_graph_batch_sizes)
+                kept = admit_limit.apply_admit_limit(cfg, runner, _make_rm(kv), None, _mapping())
+                self.assertEqual(kept, [1, 2, 4, 8, 16, 32, 64])
+                self.assertEqual(kv.recorded_token_nums, [expected_tokens] * 45)
 
     def test_request_shape_clamps_oversized_expected_osl(self) -> None:
         cfg = _make_config()
@@ -941,7 +989,9 @@ class TestReactGraphAdmitLimit(unittest.TestCase):
         )
         self.assertEqual(sorted(unpruned), sorted(mapping.items()))
 
-        admit_limit._apply_decode_top(cfg, _make_runner(cfg.cuda_graph_batch_sizes), 8)
+        admit_limit._apply_decode_top(
+            cfg, _make_runner(cfg.cuda_graph_batch_sizes), 8, decode_limit=8
+        )
         pruned = DecoderCudaGraphs._get_graphs_to_capture(
             graphs, sorted(cfg.cuda_graph_batch_sizes, reverse=True)
         )

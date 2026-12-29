@@ -4381,6 +4381,16 @@ class KvCacheCreator:
                 and self._max_batch_size > 0):
             return
         admissible = self._max_batch_size
+        # ReactGraph trims capture to the concurrency the KV cache admits at
+        # the expected lengths, or to the power cutoff; decode above it is
+        # not admitted or is meant to run eager.
+        cuda_graph_runner = getattr(self._model_engine, "cuda_graph_runner",
+                                    None)
+        decode_limit = getattr(cuda_graph_runner, "reactgraph_decode_limit",
+                               None)
+        if (isinstance(decode_limit, int) and not isinstance(decode_limit, bool)
+                and decode_limit > 0):
+            admissible = min(admissible, decode_limit)
         if admissible <= self._CUDA_GRAPH_CAPTURE_WARN_FACTOR * covered:
             return
         logger.warning(

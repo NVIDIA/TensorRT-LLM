@@ -1432,7 +1432,7 @@ class TestReactGraphPowerProbe(unittest.TestCase):
                 cfg, graphs, dummies, _make_rm(_FakeKV(is_estimating=True)), dist, _mapping()
             )
         self.assertFalse(resolved)
-        self.assertGreater(fake_nvml._calls, 0)
+        self.assertEqual(fake_nvml._calls, 0)
         self.assertNotEqual(graphs.forward_sizes, [])
         self.assertEqual(dummies.active, [])
         self.assertTrue(fake_nvml.closed)
@@ -2268,6 +2268,107 @@ class TestReactGraphPowerProbe(unittest.TestCase):
                 self.assertEqual(allocations, [4])
                 self.assertEqual(dummies.active, [])
                 self.assertEqual(graphs.forward_sizes, [4] if after_measurement else [])
+
+    def test_probe_batch_body_error_raises_locally_without_vote(self) -> None:
+        cfg = _make_config(sizes=[1, 2, 4])
+        graphs = _FakeGraphs(cfg.cuda_graph_batch_sizes)
+        dummies = _FakeDummyRequests()
+        votes = [(64.0, 64.0), (1.0, 1.0), (1.0, 1.0), (64.0, 64.0)]
+
+        class _VoteDist:
+            world_size = 2
+
+            def allreduce(self, val, op=None):
+                expected, result = votes.pop(0)
+                self_test.assertEqual(val, expected)
+                return result
+
+        self_test = self
+        with self.assertRaisesRegex(RuntimeError, "forward boom"):
+            with power_probe._probe_batch(
+                4,
+                config=cfg,
+                graphs=graphs,
+                dummy_requests=dummies,
+                resource_manager=_make_rm(_FakeKV(is_estimating=False)),
+                dist=_VoteDist(),
+                mapping=_mapping(),
+                target_ctx=64,
+            ) as probe:
+                self.assertIsNotNone(probe)
+                raise RuntimeError("forward boom")
+        self.assertEqual(votes, [])
+        self.assertEqual(dummies.active, [])
+
+    def test_instant_sampler_reads_only_after_arm(self) -> None:
+        reads: list[float] = []
+
+        def _read() -> float:
+            reads.append(400.0)
+            return 400.0
+
+        with power_probe._InstantPowerSampler(_read, period_s=60.0):
+            pass
+        self.assertEqual(reads, [])
+
+        sampler = power_probe._InstantPowerSampler(_read, period_s=60.0)
+        with sampler:
+            sampler.arm()
+        self.assertEqual(reads, [400.0])
+        self.assertEqual(sampler.mean_w(), 400.0)
+
+    def test_window_start_reads_follow_pre_window_vote(self) -> None:
+        for use_instant in (False, True):
+            with self.subTest(use_instant=use_instant):
+                graphs = _FakeGraphs([16])
+                events: list[str] = []
+                t = [0.0]
+
+                def _fake_monotonic() -> float:
+                    t[0] += 0.01
+                    return t[0]
+
+                class _RecordingNvml(_FakeNvml):
+                    def violation_snapshot(self):
+                        events.append("snapshot")
+                        return super().violation_snapshot()
+
+                    def energy_j(self) -> float:
+                        events.append("energy")
+                        return super().energy_j()
+
+                class _RecordingDist:
+                    world_size = 2
+
+                    def allreduce(self, val, op=None):
+                        if op == ReduceOp.MIN:
+                            events.append("vote")
+                        if op == ReduceOp.SUM:
+                            return val * self.world_size
+                        return val
+
+                def _instant_w() -> float:
+                    events.append("instant")
+                    return 400.0
+
+                nvml = _RecordingNvml(graphs, lambda size: 400.0, lambda: t[0])
+                nvml.use_instant = use_instant
+                nvml.power_instant_w = _instant_w
+                with (
+                    patch("torch.cuda.synchronize"),
+                    patch.object(power_probe.time, "monotonic", side_effect=_fake_monotonic),
+                ):
+                    power_probe._measure_window(
+                        lambda: graphs.forward_sizes.append(16),
+                        nvml=nvml,
+                        dist=_RecordingDist(),
+                        mapping=_mapping(),
+                        window_s=0.01,
+                    )
+                first_vote = events.index("vote")
+                start_read = "instant" if use_instant else "energy"
+                self.assertGreater(events.index("snapshot"), first_vote)
+                self.assertGreater(events.index(start_read), first_vote)
 
 
 if __name__ == "__main__":

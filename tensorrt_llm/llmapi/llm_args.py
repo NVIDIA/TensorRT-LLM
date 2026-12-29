@@ -239,6 +239,11 @@ class BaseCudaGraphConfig(StrictBaseModel):
 
         return self
 
+    def __setattr__(self, name: str, value: Any) -> None:
+        super().__setattr__(name, value)
+        if name == "batch_sizes":
+            self._user_set_batch_sizes = bool(value)
+
     @staticmethod
     def _generate_cuda_graph_batch_sizes(max_batch_size: int,
                                          enable_padding: bool) -> List[int]:

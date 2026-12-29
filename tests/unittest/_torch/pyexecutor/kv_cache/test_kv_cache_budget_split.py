@@ -3041,6 +3041,20 @@ class TestGraphCaptureConcurrencyWarning:
         assert "~49" in messages[0]
         assert "up to 32" in messages[0]
 
+    def test_reactgraph_decode_limit_caps_admitted_concurrency(self, mocker):
+        # ReactGraph trimmed capture to the 40 requests the KV cache admits at
+        # the expected lengths, so the 100-request ceiling is not reachable.
+        c = self._creator(capture_sizes=list(range(1, 33)), padding=False)
+        c._model_engine.cuda_graph_runner = Mock(reactgraph_decode_limit=40)
+
+        assert self._warnings(mocker, c) == []
+
+        c._model_engine.cuda_graph_runner = Mock(reactgraph_decode_limit=60)
+        messages = self._warnings(mocker, c)
+
+        assert len(messages) == 1
+        assert "~60" in messages[0]
+
     def test_no_warning_when_graphs_disabled(self, mocker):
         # An empty capture set means no CUDA graphs: all-eager decode is a
         # deliberate posture, not an unnoticed fall-off.
