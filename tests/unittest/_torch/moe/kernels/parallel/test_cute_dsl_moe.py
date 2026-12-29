@@ -3217,7 +3217,7 @@ def test_runner_tactics_match_tile_size_unwraps_locality_domain_runner():
 @pytest.mark.cpu_only
 def test_fc1_failure_joins_output_clear() -> None:
     main, side, fork, done = Mock(), Mock(), Mock(), Mock()
-    output = Mock(is_cuda=True)
+    output = Mock(is_cuda=True, shape=(16, 64))
     with (
         patch.object(torch.cuda, "current_stream", return_value=main),
         patch.object(torch.cuda, "stream"),
@@ -3230,6 +3230,122 @@ def test_fc1_failure_joins_output_clear() -> None:
         done.wait.assert_not_called()
         raise RuntimeError("FC1 failed")
     done.wait.assert_called_once_with(main)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("num_tokens, expect_overlap", [(1024, True), (1025, False)])
+def test_clear_output_during_fc1_token_cap_boundary(
+    num_tokens: int, expect_overlap: bool
+) -> None:
+    """Clear rows on the side stream up to the token cap and synchronously above it."""
+    assert cutedsl_output.ASYNC_OUTPUT_MEMSET_MAX_TOKENS == 1024
+    main, side, fork, done = Mock(), Mock(), Mock(), Mock()
+    output = Mock(is_cuda=True, shape=(num_tokens, 64))
+    order: list[str] = []
+
+    with (
+        patch.object(torch.cuda, "current_stream", return_value=main),
+        patch.object(torch.cuda, "stream") as stream_ctx,
+        patch.object(
+            cutedsl_output,
+            "clear_expert_output",
+            side_effect=lambda *args, **kwargs: order.append("clear"),
+        ) as clear,
+    ):
+        with cutedsl_output.clear_output_during_fc1(
+            output, Mock(), 128, 1, 1, False, side, fork, done
+        ):
+            order.append("fc1")
+
+    clear.assert_called_once()
+    if expect_overlap:
+        assert order == ["clear", "fc1"]
+        output.record_stream.assert_called_once_with(side)
+        stream_ctx.assert_called_once_with(side)
+        fork.record.assert_called_once_with(main)
+        fork.wait.assert_called_once_with(side)
+        done.record.assert_called_once_with(side)
+        done.wait.assert_called_once_with(main)
+    else:
+        assert order == ["fc1", "clear"]
+        output.record_stream.assert_not_called()
+        stream_ctx.assert_not_called()
+        fork.record.assert_not_called()
+        fork.wait.assert_not_called()
+        done.record.assert_not_called()
+        done.wait.assert_not_called()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("num_tokens, expect_overlap", [(1024, True), (1025, False)])
+def test_grouped_gemm_bf16_experts_output_clear_token_cap(
+    monkeypatch: pytest.MonkeyPatch, num_tokens: int, expect_overlap: bool
+) -> None:
+    """Clear BF16 output rows synchronously above the token cap without record_stream."""
+    from tensorrt_llm._torch.moe.core.cutedsl.experts.grouped_gemm import bf16 as bf16_experts
+
+    side, fork, done = Mock(), Mock(), Mock()
+    moe_output = Mock(shape=(num_tokens, 64), dtype=torch.bfloat16)
+    tables = Mock()
+    order: list[str] = []
+
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "cute_dsl_bf16_gather_grouped_gemm_swiglu_rubin",
+        Mock(side_effect=lambda **kwargs: order.append("fc1") or Mock()),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "cute_dsl_bf16_grouped_gemm_finalize_inplace_rubin",
+        Mock(side_effect=lambda **kwargs: order.append("fc2")),
+        raising=False,
+    )
+
+    with (
+        patch.object(torch.cuda, "stream") as stream_ctx,
+        patch.object(
+            bf16_experts,
+            "clear_expert_output",
+            side_effect=lambda *args, **kwargs: order.append("clear"),
+        ) as clear,
+    ):
+        result = bf16_experts.grouped_gemm_bf16_experts(
+            Mock(),
+            Mock(),
+            Mock(),
+            Mock(),
+            tables,
+            Mock(),
+            moe_output,
+            num_experts=4,
+            top_k=2,
+            tile_size=128,
+            ep_size=1,
+            num_local_experts=4,
+            local_expert_offset=0,
+            memset_stream=side,
+            main_event=fork,
+            memset_event=done,
+        )
+
+    assert result is moe_output
+    assert order == ["fc1", "clear", "fc2"]
+    clear.assert_called_once()
+    if expect_overlap:
+        moe_output.record_stream.assert_called_once_with(side)
+        stream_ctx.assert_called_once_with(side)
+        fork.record.assert_called_once_with()
+        fork.wait.assert_called_once_with()
+        done.record.assert_called_once_with()
+        done.wait.assert_called_once_with()
+    else:
+        moe_output.record_stream.assert_not_called()
+        stream_ctx.assert_not_called()
+        fork.record.assert_not_called()
+        fork.wait.assert_not_called()
+        done.record.assert_not_called()
+        done.wait.assert_not_called()
 
 
 @pytest.mark.cpu_only

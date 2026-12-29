@@ -16,7 +16,7 @@
 
 import torch
 
-from ...output import clear_expert_output
+from ...output import clear_expert_output, should_overlap_output_clear
 from ...routing import MoeSortOutputs
 
 
@@ -40,6 +40,8 @@ def grouped_gemm_bf16_experts(
     main_event: torch.cuda.Event | None = None,
     memset_event: torch.cuda.Event | None = None,
 ) -> torch.Tensor:
+    if not should_overlap_output_clear(moe_output, memset_stream):
+        memset_stream = None
     if memset_stream is not None:
         assert main_event is not None and memset_event is not None
         main_event.record()

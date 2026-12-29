@@ -21,6 +21,20 @@ import torch
 
 from .routing import MoeSortOutputs
 
+# Maximum row count cleared on the side stream. Only small decode batches gain
+# from overlapping the row clear with FC1. On large prefill batches,
+# record_stream keeps the caching allocator from reusing those large output
+# blocks and forces synchronizing cudaFree calls.
+ASYNC_OUTPUT_MEMSET_MAX_TOKENS = 1024
+
+
+def should_overlap_output_clear(
+    output: torch.Tensor,
+    memset_stream: torch.cuda.Stream | None,
+) -> bool:
+    """Return whether to clear output rows on the side stream."""
+    return memset_stream is not None and output.shape[0] <= ASYNC_OUTPUT_MEMSET_MAX_TOKENS
+
 
 def clear_expert_output(
     output: torch.Tensor,
@@ -71,8 +85,8 @@ def clear_output_during_fc1(
     expert_counts: torch.Tensor | None = None,
     expert_capacity: int = 0,
 ) -> Iterator[None]:
-    """Overlap the row clear with FC1 when a side stream is available."""
-    if memset_stream is None:
+    """Overlap the row clear with FC1 for small batches when a side stream is available."""
+    if not should_overlap_output_clear(output, memset_stream):
         yield
         clear_expert_output(
             output,
@@ -85,7 +99,7 @@ def clear_output_during_fc1(
             expert_capacity=expert_capacity,
         )
         return
-    assert main_event is not None and memset_event is not None
+    assert memset_stream is not None and main_event is not None and memset_event is not None
     main_stream = torch.cuda.current_stream(output.device) if output.is_cuda else None
     main_event.record(main_stream)
     output.record_stream(memset_stream)
