@@ -20,6 +20,8 @@ dictionary setup charges a simulated job cgroup, as EGM does.
 
 import dataclasses
 import json
+import os
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -947,3 +949,54 @@ def test_connector_transport():
             connector_config(
                 protocol="nvlink", tenant_id="team-a", global_segment_size=segment
             ).with_store_transport(0, environ={})
+
+
+def test_an_error_after_a_measured_segment_registers_publishes_the_stop_with_it(
+    logs, tmp_path, monkeypatch
+):
+    node = Node()
+    probes = shd.MeasuredProbes(registry_path=str(tmp_path / "registry.json"), environ={})
+    donor = make_donor([], node, measured=shd.MeasuredAuto(), probes=probes)
+    monkeypatch.setattr(donor, "_log_registered", lambda *a, **k: (_ for _ in ()).throw(OSError()))
+    assert donor._auto_lend_egm_locked(0, 8 * GIB, []) == 8 * GIB
+    # Published by the lend itself, before any sample refreshes the entry.
+    (unit,) = shd.NodeRegistry(probes.registry_path, "nojob").units().values()
+    assert unit["lent"] == 8 * GIB and unit["egm_uncharged"] is True
+
+
+@pytest.mark.parametrize("failed_writes", [0, 1])
+def test_a_fixed_donors_uncharged_segment_stops_a_measured_donor_of_the_job(
+    logs, tmp_path, monkeypatch, failed_writes
+):
+    monkeypatch.delenv("SLURM_JOB_ID", raising=False)
+    # A publication the registry refuses is retried until it lands.
+    monkeypatch.setattr(shd, "FIXED_PUBLISH_RETRY_S", 0.01)
+    write, fails = shd.NodeRegistry._write, [failed_writes]
+
+    def flaky_write(registry, units):
+        if fails[0]:
+            fails[0] -= 1
+            raise OSError("no space left")
+        write(registry, units)
+
+    monkeypatch.setattr(shd.NodeRegistry, "_write", flaky_write)
+    node = Node()
+    owner_driver = Driver(node, {0: 10**15, 1: 10**15}, charge=0.25)
+    owner = make_donor(
+        [shd.DonorShare(0, 8 * GIB, 0)], node, owner_driver, node_lock=str(tmp_path / "node.lock")
+    )
+    owner.start_startup()
+    owner.wait_startup()
+    assert owner._egm_stop is None  # the fixed donor lends on
+    path = str(tmp_path / shd.REGISTRY_NAME.format(uid=os.getuid()))
+    for _ in range(500):
+        if owner._fixed_unpublished is None:
+            break
+        time.sleep(0.01)
+    (unit,) = shd.NodeRegistry(path, "nojob").units().values()
+    assert unit["egm_uncharged"] is True and unit["weight"] == unit["lent"] == 0
+    driver = Driver(node, {0: 10**15, 1: 10**15})
+    probes = shd.MeasuredProbes(registry_path=path, environ={})
+    observer = make_donor([], node, driver, measured=shd.MeasuredAuto(), probes=probes)
+    assert observer._auto_lend_egm_locked(0, 8 * GIB, []) == 0 and driver.calls == []
+    assert observer.egm_stop == "egm_uncharged"

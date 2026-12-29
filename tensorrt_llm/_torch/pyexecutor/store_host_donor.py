@@ -1051,6 +1051,8 @@ def _egm_kind(phase: str) -> str:
 #: directory. The directory is shared with other accounts and sticky, so a file
 #: of another account could be neither read nor replaced: each account has its own.
 REGISTRY_NAME = "measured-registry-{uid}.json"
+#: Pause between retries of a fixed donor's uncharged-segment publication.
+FIXED_PUBLISH_RETRY_S = 30.0
 #: Seconds between checks for a context server's first request.
 TRAFFIC_POLL_S = 5.0
 
@@ -1231,6 +1233,10 @@ def measured_lend(
         "usage_without_auto": base_usage,
     }
     amount = max(0, min(rooms)) // granularity * granularity
+    if node_room < 0 and lent_node > 0:
+        # What is lent leaves less than the buffer (usage grew, or a donor
+        # registered and raised it): lend nothing until the room is back.
+        return 0, "buffer_short", terms
     if slope is None and require_slope:
         return 0, "slope_unknown", terms
     if growth is not None and growth > 0 and growth >= node_buffer:
@@ -1263,8 +1269,14 @@ class NodeRegistry:
     Written under the node lock and replaced atomically (reads take no lock).
     `units` returns this job's live entries. A write keeps other jobs' entries
     and drops those of gone processes in this PID namespace and those not
-    rewritten for `STALE_SECONDS` past ``quiet_s`` (the owner's longest quiet).
+    rewritten for `STALE_SECONDS` past ``quiet_s`` (the owner's longest quiet),
+    unless their process still holds its liveness file's lock (``live``).
     """
+
+    #: This process's liveness files and their descriptors, locked until it exits.
+    _held: Dict[str, int] = {}
+    #: Held while a descriptor is opened and recorded, and across a fork.
+    _held_lock = threading.Lock()
 
     #: An entry not rewritten for this long past its ``quiet_s`` belongs to a job that is gone.
     STALE_SECONDS = 24 * 3600.0
@@ -1301,11 +1313,12 @@ class NodeRegistry:
         for key, unit in units.items():
             if not isinstance(unit, dict):
                 continue
-            if unit.get("ns") == namespace and isinstance(unit.get("pid"), int):
+            if namespace and unit.get("ns") == namespace and isinstance(unit.get("pid"), int):
                 # A process this namespace can see: alive or gone, whatever its age.
                 try:
                     os.kill(unit["pid"], 0)
                 except ProcessLookupError:
+                    self._owner_alive(unit.get("live"))  # removes the file
                     continue
                 except PermissionError:
                     pass
@@ -1316,7 +1329,9 @@ class NodeRegistry:
                 quiet = unit.get("quiet_s", 0)
                 if not isinstance(quiet, (int, float)) or quiet < 0:
                     quiet = 0
-                if not isinstance(stamp, (int, float)) or now - stamp > self.STALE_SECONDS + quiet:
+                if (
+                    not isinstance(stamp, (int, float)) or now - stamp > self.STALE_SECONDS + quiet
+                ) and not self._owner_alive(unit.get("live")):
                     continue
             live[key] = unit
         return live
@@ -1328,20 +1343,105 @@ class NodeRegistry:
 
     def put(self, key: str, unit: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
         everyone = self._all_live()
+        new = self._live_path(self._live_name(key)) not in self._held
         everyone[key] = {
             **unit,
             "job": self.job,
             "pid": os.getpid(),
             "ns": self._pid_namespace(),
             "ts": time.time(),
+            "live": self._hold_live(key),
         }
-        self._write(everyone)
+        try:
+            self._write(everyone)
+        except BaseException:
+            if new:  # no entry names it: release it
+                self._release(key)
+            raise
         return {k: u for k, u in everyone.items() if str(u.get("job")) == self.job}
 
     def remove(self, key: str) -> None:
-        everyone = self._all_live()
-        if everyone.pop(key, None) is not None:
-            self._write(everyone)
+        try:
+            everyone = self._all_live()
+            if everyone.pop(key, None) is not None:
+                self._write(everyone)
+        finally:  # an entry left behind then expires like an abandoned one
+            self._release(key)
+
+    def _release(self, key: str) -> None:
+        path = self._live_path(self._live_name(key))
+        with self._held_lock:
+            fd = self._held.pop(path, None)
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(path)
+                os.close(fd)
+
+    @staticmethod
+    def _live_name(key: str) -> str:
+        return ".live-" + hashlib.sha256(key.encode()).hexdigest()[:32]
+
+    def _live_path(self, name: str) -> str:
+        return os.path.join(os.path.dirname(self.path) or ".", name)
+
+    def _hold_live(self, key: str) -> str:
+        """Lock a liveness file for ``key`` until this process exits; returns its name.
+
+        A reader in another PID namespace cannot test the PID, but can test the lock.
+        """
+        import fcntl
+
+        path = self._live_path(self._live_name(key))
+        with self._held_lock:
+            if path not in self._held:
+                created = True
+                try:
+                    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+                except FileExistsError:  # e.g. a forked child's: never removed here
+                    fd, created = os.open(path, os.O_RDWR | os.O_NOFOLLOW), False
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    os.close(fd)
+                    if created:
+                        with contextlib.suppress(OSError):
+                            os.unlink(path)
+                    raise
+                self._held[path] = fd
+        return os.path.basename(path)
+
+    def _owner_alive(self, name: Any) -> bool:
+        """Whether the owner of the liveness file ``name`` still holds its lock.
+        A file whose owner is gone is removed."""
+        import fcntl
+
+        if not isinstance(name, str) or not re.fullmatch(r"\.live-[0-9a-f]{32}", name):
+            return False
+        try:
+            fd = os.open(self._live_path(name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True  # unknown: an entry that may hold a stop is kept
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError:
+            return True  # held (EWOULDBLOCK), or unknown
+        else:
+            with contextlib.suppress(OSError):
+                os.unlink(self._live_path(name))
+            return False
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _after_fork_in_child() -> None:
+        # A forked child's copies would keep the parent's locks after it exits.
+        for fd in NodeRegistry._held.values():
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        NodeRegistry._held.clear()
+        NodeRegistry._held_lock.release()
 
     def _write(self, units: Dict[str, Dict[str, Any]]) -> None:
         handle = tempfile.NamedTemporaryFile(
@@ -1355,6 +1455,13 @@ class NodeRegistry:
             with contextlib.suppress(OSError):
                 os.unlink(handle.name)
             raise
+
+
+os.register_at_fork(
+    before=NodeRegistry._held_lock.acquire,
+    after_in_parent=NodeRegistry._held_lock.release,
+    after_in_child=NodeRegistry._after_fork_in_child,
+)
 
 
 @dataclass
@@ -1696,6 +1803,9 @@ class StoreHostDonor:
         self._auto_passes = 0
         self._auto_samples: deque = deque()
         self._auto_sample_scope: Optional[tuple] = None
+        self._auto_short_logged = False
+        #: A fixed donor's uncharged segment the registry did not take yet.
+        self._fixed_unpublished: Optional[tuple] = None
         self._auto_retries = 0
         self._auto_resamples = 0
         self._auto_head: Optional[tuple] = None
@@ -2203,6 +2313,7 @@ class StoreHostDonor:
                     # memory, which does see this memory, and memory the job
                     # cgroup does not see cannot get the job OOM-killed: lend on.
                     log = logger.warning
+                    self._publish_fixed_uncharged(job_after_info.get("path"))
                 else:
                     # An AUTO or measured late share is sized from the job cgroup,
                     # which would miss this memory: stop lending rather than lend
@@ -2812,11 +2923,11 @@ class StoreHostDonor:
                         segments.append(
                             {"numa_node": node, "bytes": reg.bytes, "segment": reg.segment_name}
                         )
-                        if on_lent is not None:
-                            on_lent(reg.bytes)
                         failed = {"numa_node": node, "bytes": size, "error": str(error)}
                         if self._egm_stop is None:  # its charge is unmeasured: published
                             self._egm_stop, self._egm_held_stop = "egm_setup_failed", True
+                        if on_lent is not None:  # publishes the stop under the node lock
+                            on_lent(reg.bytes)
                         break
                     # Headroom, cgroup or client-cap refusals, or a node this
                     # rank cannot bind to: this node takes no more now.
@@ -3068,6 +3179,8 @@ class StoreHostDonor:
                     registry.remove(self._unit_key)
         except (OSError, RuntimeError, ValueError, _Stopped) as error:
             logger.warning(f"{LOG_TAG}_AUTO: cannot leave the node registry: {error}")
+            if not self._egm_held_stop:  # the entry then expires like an abandoned one
+                registry._release(self._unit_key)
 
     def _auto_seconds_left(self, now: float) -> Tuple[float, str]:
         if self._auto_job_end is None:
@@ -3092,6 +3205,34 @@ class StoreHostDonor:
                     f"{error}"
                 ) from error
             logger.error(f"{LOG_TAG}_AUTO_FAILED registry rank={self.rank}: {error}")
+
+    def _publish_fixed_uncharged(self, cgroup_path: Optional[str]) -> None:
+        """Publish a fixed-size donor's uncharged segment to the job's measured
+        donors on the node, whose cgroup reading misses it (node lock held).
+        Weight 0: it moves no budget, it only stops their lending."""
+        registry = self._auto_registry()
+        if registry is None:
+            return
+        unit = {"weight": 0, "lent": 0, "rank": self.rank, "egm_uncharged": True, "quiet_s": 0}
+        try:
+            registry.put(self._unit_key, {**unit, "cgroup": cgroup_identity(cgroup_path)})
+            self._fixed_unpublished = None
+        except (OSError, RuntimeError, ValueError) as error:
+            if self._fixed_unpublished is None:
+                logger.error(f"{LOG_TAG}_AUTO_FAILED registry rank={self.rank}: {error}")
+                self._fixed_unpublished = (cgroup_path,)
+                # Retried until it lands: the memory stays until the process exits.
+                with contextlib.suppress(RuntimeError):  # no thread: never fails the lend
+                    threading.Thread(target=self._retry_fixed_uncharged, daemon=True).start()
+
+    def _retry_fixed_uncharged(self) -> None:
+        while self._fixed_unpublished is not None:
+            time.sleep(FIXED_PUBLISH_RETRY_S)
+            with contextlib.suppress(OSError, RuntimeError, _Stopped):
+                with node_lock(self._node_lock_path, threading.Event()):
+                    pending = self._fixed_unpublished
+                    if pending is not None:
+                        self._publish_fixed_uncharged(*pending)
 
     def _uncharged_seen(self) -> bool:
         """Whether a donor of this job on the node left an uncharged EGM
@@ -3122,6 +3263,9 @@ class StoreHostDonor:
             "node_gpus": node_gpu_count(probes.gpu_proc_dir, probes.dev_dir),
             "cgroup_limit": job.get("limit"),
             "cgroup_path": job.get("path"),
+            # Who lent `lent_node`: a reading after a donor leaves or joins
+            # subtracts other lends, so it forms no slope with earlier ones.
+            "registry_members": sorted(units),
         }
         if job.get("limit") is None:
             out["usage"], out["usage_source"] = node_used, "node_meminfo_nonfile"
@@ -3175,6 +3319,7 @@ class StoreHostDonor:
             node.get("usage_source"),
             node.get("cgroup_path"),
             node.get("foreign_cgroup_donors", 0) > 0,
+            tuple(node.get("registry_members", ())),
         )
 
     def _auto_pass(self) -> Dict[str, Any]:
@@ -3248,6 +3393,13 @@ class StoreHostDonor:
                     min_segment=m.min_segment,
                 )
                 record.update(terms, budget=budget, buffer=buffer)
+                if reason == "buffer_short" and not self._auto_short_logged:
+                    logger.warning(
+                        f"{LOG_TAG}_AUTO_BUFFER_SHORT rank={self.rank}: the node is "
+                        f"{-terms['node_room']} bytes short of its {buffer}-byte buffer with "
+                        f"{node['lent_node']} bytes lent; lending holds until the room is back"
+                    )
+                self._auto_short_logged = reason == "buffer_short"
                 if amount > 0 and self.egm:
                     # An EGM segment can turn out uncharged, which the job's
                     # other servers learn only through the registry: lend only
