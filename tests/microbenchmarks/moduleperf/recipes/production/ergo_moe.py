@@ -13,37 +13,31 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Amazon Ergo MoE feed-forward through the production ``_Target._moe_feed_forward``.
+"""Amazon Ergo MoE feed-forward through the production ``LayerTarget._moe_feed_forward``.
 
-Ergo's MoE feed-forward runs inline in
-``ErgoMxfp4DefaultModelingV2._Target._moe_feed_forward`` of
-``tensorrt_llm/_torch/modeling_v2/models/ergo/ergo_mxfp4__sm_103__default/modeling.py``; the
-family has no separate MoE module or method.  ``chain()`` calls the production
-``_Target._moe_feed_forward`` of one MoE layer directly.
+Ergo runs MoE feed-forward inline in ``LayerTarget._moe_feed_forward`` of
+``tensorrt_llm/_torch/modeling_v2/models/ergo/core.py``. The family has no separate MoE
+module. ``chain()`` calls ``PlainDecodeTarget._moe_feed_forward`` on one MoE layer directly.
 
-Measurement scope: the whole production ``_Target._moe_feed_forward`` of one MoE (non-dense)
-layer.  It includes the shared expert (``ergo_mm`` up projection, ``ergo_relu2``, ``ergo_mm``
-down projection), the router (``ergo_router_logits`` then ``ergo_router``), the routed experts
-(``ergo_mxfp4_experts`` on this rank's 64 of 256 experts), the TP all-reduce that completes the
-routed partial sums and the shared expert's partial output as one ``2 T``-row message
-(``_tp_sum``), and the gated residual join (``ergo_feed_forward_join``).  It does not include
-the attention sublayer, the pre-norm that produces the MoE input ``x``, or the dense leading
-layer's feed-forward: those belong to the attention and dense modules.
+Measurement scope: the full production ``LayerTarget._moe_feed_forward`` of one MoE layer.
+It includes the shared expert (``ergo_mm`` up projection, ``ergo_relu2``, ``ergo_mm`` down
+projection) and the router (``_router_logits`` and ``ergo_router``). It also includes the
+routed experts (``ergo_mxfp4_experts`` on 64 of 256 local experts), the TP all-reduce
+(``_tp_sum``), and the residual join (``ergo_feed_forward_join``). It excludes attention,
+the input pre-norm, and the dense leading layer.
 
-The holder is the production core ``ErgoMxfp4DefaultModelingV2`` (via the shell
-``ModelingV2ErgoMxfp4Sm103Default``) built from a two-layer truncation of the checkpoint's
-``config.json`` (layer 0 dense, layer 1 the measured MoE layer), on one of four sm_103 ranks
-(attention TP4: 64 experts of 256 per rank, the shared expert split over TP4).  Synthetic
-checkpoint tensors in the checkpoint's key names, dtypes and shapes go through the production
-loader ``MODEL_WEIGHTS.load`` (the EP4 expert window, the TP4 shared-expert shard, the fp32
-norms, the router and the MXFP4 expert bytes), then ``post_load_weights`` builds the ``_Target``.
-The vocabulary is truncated (the embedding and LM head are never read by the forward).  The run
-is real TP4: four ranks, one ``Mapping`` each, the production all-reduce over the TP group.
+The holder is the production core ``ErgoDecoder`` (via ``ModelingV2ErgoMxfp4Sm103Default``)
+built from a two-layer checkpoint config on four sm_103 ranks. Layer 0 is dense and layer 1
+is the measured MoE layer. Synthetic checkpoint tensors pass through ``MODEL_WEIGHTS.load``
+in ``tensorrt_llm/_torch/modeling_v2/models/ergo/weights.py``. ``post_load_weights`` then
+builds ``PlainDecodeTarget``. The recipe truncates the vocabulary because MoE forward never
+reads the embedding or LM head. The run uses real TP4 ranks and the production TP all-reduce.
 
-``STAGE_PROBES`` instruments the production calls inside ``_moe_feed_forward``: ``shared``
-(``ergo_mm`` calls 0 and 1, ``ergo_relu2``), ``router_logits`` (``ergo_router_logits``),
-``router`` (``ergo_router``), ``experts`` (``ergo_mxfp4_experts``), ``allreduce``
-(``_tp_sum``), and ``join`` (``ergo_feed_forward_join``).
+``STAGE_PROBES`` instruments the production calls inside ``LayerTarget._moe_feed_forward``.
+The probes cover ``shared`` (``ergo_mm`` calls 0 and 1, ``ergo_relu2``), ``router_logits``
+(``target._router_logits``), ``router`` (``ergo_router``), ``experts``
+(``ergo_mxfp4_experts``), ``allreduce`` (``_tp_sum``), and ``join``
+(``ergo_feed_forward_join``).
 """
 
 from __future__ import annotations
@@ -61,6 +55,8 @@ MODEL = "ergo_mxfp4__sm_103__default"
 _PACKAGE = "tensorrt_llm._torch.modeling_v2.models.ergo"
 _TARGET = f"{_PACKAGE}.{MODEL}"
 _MODELING = f"{_TARGET}.modeling"
+_CORE = f"{_PACKAGE}.core"
+_WEIGHTS = f"{_PACKAGE}.weights"
 
 #: Attention TP4 of the target (the "one tray" layout the route admits).
 TP_SIZE = 4
@@ -77,13 +73,13 @@ HIDDEN = 8192
 
 STAGES = ("shared", "router_logits", "router", "experts", "allreduce", "join")
 STAGE_PROBES: tuple[StageProbe, ...] = (
-    StageProbe("shared", f"{_MODELING}:ergo_mm", call_indices=(0, 1)),
-    StageProbe("shared", f"{_MODELING}:ergo_relu2"),
-    StageProbe("router_logits", f"{_MODELING}:ergo_router_logits"),
-    StageProbe("router", f"{_MODELING}:ergo_router"),
-    StageProbe("experts", f"{_MODELING}:ergo_mxfp4_experts"),
+    StageProbe("shared", f"{_CORE}:ergo_mm", call_indices=(0, 1)),
+    StageProbe("shared", f"{_CORE}:ergo_relu2"),
+    StageProbe("router_logits", "handle.state.target:_router_logits"),
+    StageProbe("router", f"{_CORE}:ergo_router"),
+    StageProbe("experts", f"{_CORE}:ergo_mxfp4_experts"),
     StageProbe("allreduce", "handle.state.target:_tp_sum"),
-    StageProbe("join", f"{_MODELING}:ergo_feed_forward_join"),
+    StageProbe("join", f"{_CORE}:ergo_feed_forward_join"),
 )
 
 RECIPE = register(
@@ -94,10 +90,9 @@ RECIPE = register(
         import_path=__name__,
         stages=STAGES,
         weight_layout_source=(
-            "tensorrt_llm/_torch/modeling_v2/models/ergo/"
-            "ergo_mxfp4__sm_103__default/weights.py:MODEL_WEIGHTS.load (checkpoint keys, EP4 "
-            "expert window, TP4 shared-expert shard); "
-            "modeling.py:ErgoMxfp4DefaultModelingV2._Target._moe_feed_forward"
+            "tensorrt_llm/_torch/modeling_v2/models/ergo/weights.py:MODEL_WEIGHTS.load "
+            "(checkpoint keys, EP4 expert window, TP4 shared-expert shard); "
+            "core.py:LayerTarget._moe_feed_forward"
         ),
         weight_semantics="production_loader_synthetic",
         impl="v2_module",
@@ -118,7 +113,7 @@ def _geometry() -> SimpleNamespace:
 def chain_provenance() -> dict[str, Any]:
     """Machine-readable description of the measured production boundary."""
     return {
-        "production_method": f"{_TARGET}.modeling.ErgoMxfp4DefaultModelingV2._Target._moe_feed_forward",
+        "production_method": f"{_CORE}.LayerTarget._moe_feed_forward",
         "shared": "ergo_mm (up) -> ergo_relu2 -> ergo_mm (down), TP4-sharded",
         "router_logits": "ergo_router_logits (cuBLAS at > 15 rows)",
         "router": "ergo_router (sigmoid scores + bias, renormalized top-8)",
@@ -136,11 +131,11 @@ def weight_provenance() -> dict[str, Any]:
         "recipe": RECIPE.name,
         "weight_source": "synthetic",
         "weight_layout": "production MODEL_WEIGHTS.load (EP4 expert window, TP4 shared shard)",
-        "layout_version": f"{_TARGET}/weights.py:MODEL_WEIGHTS",
+        "layout_version": f"{_PACKAGE}/weights.py:MODEL_WEIGHTS",
         "checkpoint": None,
         "weight_semantics": RECIPE.weight_semantics,
         "weight_layout_source": RECIPE.weight_layout_source,
-        "loader": f"{_TARGET}.weights.MODEL_WEIGHTS.load",
+        "loader": f"{_WEIGHTS}.MODEL_WEIGHTS.load",
         "routed_experts": "uniform uint8 MXFP4 bytes (E2M1 packed two per byte), kernel-layout",
         "expert_scales": "uniform uint8 UE8M0 scales, kernel-layout",
         "shared_expert": "bf16 randn (TP4-sharded rows)",
@@ -182,7 +177,7 @@ def specialize(case: CaseSpec) -> CaseSpec:
     )
     provenance = dict(case.provenance)
     provenance["geometry_source"] = (
-        f"{_PACKAGE}/routing.py (_SHAPE); {_TARGET}/modeling.py; {_TARGET}/weights.py"
+        f"{_PACKAGE}/routing.py; {_PACKAGE}/core.py; {_PACKAGE}/weights.py"
     )
     provenance["chain"] = chain_provenance()
     return replace(case, config=config, workload=workload, provenance=provenance)
@@ -338,7 +333,7 @@ def synthetic_checkpoint(torch: Any, core: Any, device: Any, gen: Any) -> dict[s
 
 
 def _manifest(core: Any) -> dict[str, tuple[str, Any]]:
-    return importlib.import_module(f"{_TARGET}.weights").MODEL_WEIGHTS.manifest(core)
+    return importlib.import_module(_WEIGHTS).MODEL_WEIGHTS.manifest(core)
 
 
 def _synthetic(torch: Any, shape: tuple[int, ...], kind: str, device: Any, gen: Any) -> Any:
@@ -369,6 +364,7 @@ def build(run: RunSpec, ctx: Any) -> ModuleHandle:
     from ...adapters.attention_module import torch_device, weight_seed
 
     modeling = importlib.import_module(_MODELING)
+    core_mod = importlib.import_module(_CORE)
     device = torch_device(torch, ctx.device)
     torch.cuda.set_device(device)
     cfg = ErgoConfig(**config_fields(), torch_dtype=torch.bfloat16)
@@ -383,12 +379,16 @@ def build(run: RunSpec, ctx: Any) -> ModuleHandle:
     del checkpoint
     shell.post_load_weights()
     target = core._decode
-    if type(target).__name__ != "_Target":
-        raise RuntimeError(f"{RECIPE.name}: post_load_weights built no _Target")
+    if not isinstance(target, core_mod.PlainDecodeTarget):
+        raise RuntimeError(f"{RECIPE.name}: post_load_weights built no PlainDecodeTarget")
     layer_weights = target._layers[MOE_LAYER]
     if layer_weights.dense_up is not None:
         raise RuntimeError(f"{RECIPE.name}: holder layer {MOE_LAYER} is the dense leading layer")
-    if layer_weights.fc1_w is None or layer_weights.shared_up is None:
+    if (
+        layer_weights.owner is None
+        or layer_weights.owner.fc1_w is None
+        or layer_weights.shared_up is None
+    ):
         raise RuntimeError(f"{RECIPE.name}: holder layer {MOE_LAYER} is not a MoE layer")
     next_norm = target._next_norm[MOE_LAYER]
     torch.cuda.synchronize(device)
@@ -413,9 +413,7 @@ def build(run: RunSpec, ctx: Any) -> ModuleHandle:
             "weight_seed": weight_seed(run, ctx, RECIPE),
             "chain": chain_provenance(),
             "weight_provenance": weight_provenance(),
-            "production_module": (
-                f"{_TARGET}.modeling.ErgoMxfp4DefaultModelingV2._Target._moe_feed_forward"
-            ),
+            "production_module": f"{_CORE}.LayerTarget._moe_feed_forward",
             "layer_idx": MOE_LAYER,
             "tp_size": TP_SIZE,
             "tp_rank": int(ctx.rank),
@@ -449,7 +447,7 @@ def make_inputs(run: RunSpec, handle: ModuleHandle, ctx: Any) -> InputPack:
 
 
 def chain(handle: ModuleHandle, inputs: InputPack) -> Any:
-    """The production ``_Target._moe_feed_forward`` of layer ``MOE_LAYER`` on one step."""
+    """Run the production ``LayerTarget._moe_feed_forward`` of layer ``MOE_LAYER`` on one step."""
     s = handle.state
     target = s["target"]
     layer = s["layer_weights"]

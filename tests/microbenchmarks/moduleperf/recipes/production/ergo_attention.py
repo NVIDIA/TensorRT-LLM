@@ -13,43 +13,43 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Amazon Ergo decode layer through the production ``_Target.forward``.
+"""Amazon Ergo decode layer through the production ``PlainDecodeTarget.forward``.
 
-Ergo's attention runs inline in ``ErgoMxfp4DefaultModelingV2._Target.forward`` of
-``tensorrt_llm/_torch/modeling_v2/models/ergo/ergo_mxfp4__sm_103__default/modeling.py``; the
-family has no separate attention module or method.  ``chain()`` calls the production
-``_Target.forward`` of one layer directly.  Because the production forward fuses the attention
-and the feed-forward in one loop, the measured boundary is the whole production decode layer:
-the input pre-norm (``ergo_prenorm``), the attention sublayer (the fused qkv GEMM ``ergo_mm``,
-the per-head q/k RMSNorm ``ergo_qk_norm``, the adjacent-pair RoPE on a local layer
-``fused_qk_norm_rope``, the paged causal ``thop_attention`` over the 512-token window, the
-``o_proj`` ``ergo_mm``, the TP all-reduce ``_tp_sum`` and the gated residual join
-``ergo_gated_residual``) and the dense feed-forward (``ergo_mm`` up, ``ergo_relu2``, ``ergo_mm``
-down, ``_tp_sum``, ``ergo_gated_residual``).
+Ergo runs attention inline inside ``PlainDecodeTarget.forward`` in
+``tensorrt_llm/_torch/modeling_v2/models/ergo/core.py``.
+This model family does not define a separate attention module or method.
+``chain()`` calls ``PlainDecodeTarget.forward`` directly for one layer.
+The production forward fuses attention and feed-forward in one loop, so the
+measured boundary covers the whole decode layer.
+The layer runs pre-norm (``ergo_prenorm``), fused QKV GEMM (``ergo_mm``),
+per-head Q/K RMSNorm (``ergo_qk_norm``), and local RoPE (``fused_qk_norm_rope``).
+It then runs paged causal ``thop_attention`` (512-token window), ``o_proj``
+``ergo_mm``, TP all-reduce (``_tp_sum``), and ``ergo_gated_residual``.
+The dense feed-forward runs ``ergo_mm`` up, ``ergo_relu2``, ``ergo_mm`` down,
+``_tp_sum``, and ``ergo_gated_residual``.
 
-Measurement scope: the whole production ``_Target.forward`` of one local (sliding) dense layer,
-including both TP all-reduce collectives.  It does not include the shared expert or the routed
-experts: layer 0 is the dense leading layer, whose feed-forward is the dense block, and the MoE
-feed-forward belongs to the MoE module.
+Measurement scope covers one local (sliding) dense layer in ``PlainDecodeTarget.forward``,
+including both TP all-reduce collectives.
+It excludes the shared expert and routed experts because layer 0 is the leading dense layer.
+The MoE feed-forward belongs to the MoE module.
 
-The holder is the production core ``ErgoMxfp4DefaultModelingV2`` (via the shell
-``ModelingV2ErgoMxfp4Sm103Default``) built from a one-layer truncation of the checkpoint's
-``config.json`` (the leading dense layer, which is local), on one of four sm_103 ranks
-(attention TP4: 16 q heads / 2 kv heads of 128).  Synthetic checkpoint tensors in the
-checkpoint's key names, dtypes and shapes go through the production loader
-``MODEL_WEIGHTS.load`` (the qkv head shard, the ``wo`` column shard, the fp32 norms and the
-dense feed-forward), then ``post_load_weights`` builds the ``_Target``.  The vocabulary is
-truncated (the embedding and LM head are never read by the forward).  The KV cache is the
-engine's ``KVCacheManagerV2`` (BF16, 2 kv heads of 128 per rank, 32 tokens per block) holding
-the measured layer, filled with ``add_dummy_requests`` decode requests; the metadata is
-``TrtllmAttentionMetadata`` after its own ``prepare()``, and the step dict is the target's
-``step_args``.  The run is real TP4: four ranks, one ``Mapping`` each, the production
-all-reduce over the TP group.
+``ModelingV2ErgoMxfp4Sm103Default`` builds the production ``ErgoDecoder`` from a
+one-layer truncation of the checkpoint ``config.json``.
+Each of four sm_103 ranks holds attention TP4 (16 Q heads and 2 KV heads of dim 128).
+Synthetic checkpoint tensors use production key names, dtypes, and shapes.
+``MODEL_WEIGHTS.load`` in ``tensorrt_llm/_torch/modeling_v2/models/ergo/weights.py``
+loads the QKV, ``wo``, norm, and dense feed-forward weights.
+``post_load_weights`` then builds ``PlainDecodeTarget``.
+The recipe truncates the vocabulary because the decode layer never reads embeddings or LM head.
+``KVCacheManagerV2`` holds the BF16 KV cache (2 KV heads of 128 per rank, 32 tokens per block).
+``add_dummy_requests`` fills the cache, ``TrtllmAttentionMetadata.prepare()`` builds
+the metadata, and the target consumes its ``step_args``.
+Four ranks execute real TP4 all-reduce collectives over the TP group.
 
-Stage timing instruments the production forward via ``STAGE_PROBES``: ``prenorm``
-(``ergo_prenorm``), ``projection`` (the qkv GEMM), ``norm`` (``ergo_qk_norm``), ``rope``
-(``fused_qk_norm_rope``), ``attention`` (``thop_attention``), ``output`` (``o_proj`` and the TP
-all-reduce), ``residual`` (the attention gated residual) and ``ffn`` (the dense feed-forward).
+``STAGE_PROBES`` times ``prenorm`` (``ergo_prenorm``), ``projection`` (QKV GEMM),
+``norm`` (``ergo_qk_norm``), and ``rope`` (``fused_qk_norm_rope``).
+It also times ``attention`` (``thop_attention``), ``output`` (``o_proj`` and ``_tp_sum``),
+``residual`` (attention join), and ``ffn`` (dense feed-forward).
 """
 
 from __future__ import annotations
@@ -62,6 +62,8 @@ from ..subgraph import StageProbe, SubgraphRecipe, case_value, register
 MODEL = "ergo_mxfp4__sm_103__default"
 _PACKAGE = "tensorrt_llm._torch.modeling_v2.models.ergo"
 _TARGET = f"{_PACKAGE}.{MODEL}"
+_CORE = f"{_PACKAGE}.core"
+_WEIGHTS = f"{_PACKAGE}.weights"
 _MODELING = f"{_TARGET}.modeling"
 
 #: Attention TP4 of the target (the "one tray" layout the route admits).
@@ -78,9 +80,8 @@ RECIPE = register(
         import_path="moduleperf.recipes.production.ergo_attention",
         stages=("prenorm", "projection", "norm", "rope", "attention", "output", "residual", "ffn"),
         weight_layout_source=(
-            "tensorrt_llm/_torch/modeling_v2/models/ergo/"
-            "ergo_mxfp4__sm_103__default/weights.py:MODEL_WEIGHTS.load (checkpoint keys, TP4 "
-            "head shard); modeling.py:ErgoMxfp4DefaultModelingV2._Target.forward"
+            "tensorrt_llm/_torch/modeling_v2/models/ergo/weights.py:MODEL_WEIGHTS.load "
+            "(checkpoint keys, TP4 head shard); core.py:PlainDecodeTarget.forward"
         ),
         weight_semantics="production_loader_synthetic",
         impl="v2_module",
@@ -108,18 +109,18 @@ _EXACT = {
 }
 
 STAGE_PROBES: tuple[StageProbe, ...] = (
-    StageProbe("prenorm", f"{_MODELING}:ergo_prenorm"),
-    StageProbe("projection", f"{_MODELING}:ergo_mm", (0,)),
-    StageProbe("norm", f"{_MODELING}:ergo_qk_norm"),
-    StageProbe("rope", f"{_MODELING}:fused_qk_norm_rope"),
-    StageProbe("attention", f"{_MODELING}:thop_attention"),
-    StageProbe("output", f"{_MODELING}:ergo_mm", (1,)),
+    StageProbe("prenorm", f"{_CORE}:ergo_prenorm"),
+    StageProbe("projection", f"{_CORE}:ergo_mm", (0,)),
+    StageProbe("norm", f"{_CORE}:ergo_qk_norm"),
+    StageProbe("rope", f"{_CORE}:fused_qk_norm_rope"),
+    StageProbe("attention", f"{_CORE}:thop_attention"),
+    StageProbe("output", f"{_CORE}:ergo_mm", (1,)),
     StageProbe("output", "handle.state.target:_tp_sum", (0,)),
-    StageProbe("residual", f"{_MODELING}:ergo_gated_residual", (0,)),
-    StageProbe("ffn", f"{_MODELING}:ergo_mm", (2, 3)),
-    StageProbe("ffn", f"{_MODELING}:ergo_relu2"),
+    StageProbe("residual", f"{_CORE}:ergo_gated_residual", (0,)),
+    StageProbe("ffn", f"{_CORE}:ergo_mm", (2, 3)),
+    StageProbe("ffn", f"{_CORE}:ergo_relu2"),
     StageProbe("ffn", "handle.state.target:_tp_sum", (1,)),
-    StageProbe("ffn", f"{_MODELING}:ergo_gated_residual", (1,)),
+    StageProbe("ffn", f"{_CORE}:ergo_gated_residual", (1,)),
 )
 
 
@@ -268,7 +269,7 @@ def synthetic_checkpoint(torch: Any, core: Any, device: Any, gen: Any) -> dict[s
 
 
 def _manifest(core: Any) -> dict[str, tuple[str, Any]]:
-    return importlib.import_module(f"{_TARGET}.weights").MODEL_WEIGHTS.manifest(core)
+    return importlib.import_module(_WEIGHTS).MODEL_WEIGHTS.manifest(core)
 
 
 def _synthetic(torch: Any, shape: tuple[int, ...], kind: str, device: Any, gen: Any) -> Any:
@@ -296,6 +297,7 @@ def build(run: Any, ctx: Any) -> Any:
     from ...adapters.attention_module import torch_device, weight_seed
     from ...adapters.base import ModuleHandle
 
+    core_mod = importlib.import_module(_CORE)
     modeling = importlib.import_module(_MODELING)
     device = torch_device(torch, ctx.device)
     torch.cuda.set_device(device)
@@ -312,8 +314,8 @@ def build(run: Any, ctx: Any) -> Any:
     del checkpoint
     shell.post_load_weights()
     target = core._decode
-    if type(target).__name__ != "_Target":
-        raise RuntimeError(f"{RECIPE.name}: post_load_weights built no _Target")
+    if not isinstance(target, core_mod.PlainDecodeTarget):
+        raise RuntimeError(f"{RECIPE.name}: post_load_weights built no PlainDecodeTarget")
     layer_weights = target._layers[LAYER]
     if not layer_weights.is_local:
         raise RuntimeError(f"{RECIPE.name}: holder layer {LAYER} is not a local (sliding) layer")
@@ -340,7 +342,7 @@ def build(run: Any, ctx: Any) -> Any:
             "step": {k: v for k, v in plan.items() if k != "kv_len"},
             "weight_semantics": RECIPE.weight_semantics,
             "weight_seed": weight_seed(run, ctx, RECIPE),
-            "production_module": f"{_TARGET}.modeling.ErgoMxfp4DefaultModelingV2._Target.forward",
+            "production_module": f"{_CORE}.PlainDecodeTarget.forward",
             "layer_idx": LAYER,
             "tp_size": TP_SIZE,
             "tp_rank": int(ctx.rank),
@@ -426,7 +428,7 @@ def make_inputs(run: Any, handle: Any, ctx: Any) -> Any:
 
 
 def chain(handle: Any, inputs: Any) -> Any:
-    """The production ``_Target.forward`` of layer ``LAYER`` on one decode step."""
+    """Run production ``PlainDecodeTarget.forward`` on layer ``LAYER`` for one decode step."""
     s = handle.state
     target = s["target"]
     md = s["metadata"]

@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import ast
 import csv
 from pathlib import Path
 from types import SimpleNamespace
@@ -30,7 +31,32 @@ from moduleperf.runner.report import registered_stages
 
 pytestmark = pytest.mark.cpu_only
 
+_REPO = Path(__file__).resolve().parents[4]
 CSV_PATH = Path(__file__).resolve().parents[1] / "cases" / "smoke_moe_module.csv"
+
+
+def _module_defined_names(path: str) -> set[str]:
+    file = _REPO / path
+    if not file.is_file():
+        pytest.skip(f"{path} is not present")
+    tree = ast.parse(file.read_text(encoding="utf-8"))
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                names.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                names.add(alias.asname or alias.name)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    names.add(target.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names.add(node.target.id)
+    return names
 
 
 def _rows() -> list[dict[str, str]]:
@@ -65,9 +91,8 @@ def test_recipe_is_discovered_as_v2_module():
         "allreduce",
         "join",
     )
-    assert (
-        "ErgoMxfp4DefaultModelingV2._Target._moe_feed_forward" in recipe.RECIPE.weight_layout_source
-    )
+    assert "ergo/weights.py:MODEL_WEIGHTS.load" in recipe.RECIPE.weight_layout_source
+    assert "core.py:LayerTarget._moe_feed_forward" in recipe.RECIPE.weight_layout_source
 
 
 def test_case_row_specializes_to_the_tp4_production_core():
@@ -81,7 +106,7 @@ def test_case_row_specializes_to_the_tp4_production_core():
     assert case.timing["mode"] == "eager"
     assert registered_stages(case) == list(recipe.STAGES)
     chain = case.provenance["chain"]
-    assert chain["production_method"].endswith("_Target._moe_feed_forward")
+    assert chain["production_method"].endswith("LayerTarget._moe_feed_forward")
     assert chain["includes_shared_expert"] is True and chain["includes_tp_allreduce"] is True
     assert case.provenance["recipe"]["weight_semantics"] == "production_loader_synthetic"
 
@@ -145,13 +170,43 @@ def test_stage_probes_match_recipe_stages_and_production_symbols(production_sour
     assert not hasattr(recipe, "stages")
     assert tuple(dict.fromkeys(p.stage for p in recipe.STAGE_PROBES)) == recipe.RECIPE.stages
     assert "other" not in recipe.RECIPE.stages
-    modeling_path = recipe._MODELING.replace(".", "/") + ".py"
-    source = production_source(modeling_path, "_Target._moe_feed_forward")
+    core_path = recipe._CORE.replace(".", "/") + ".py"
+    moe_source = production_source(core_path, "LayerTarget._moe_feed_forward")
+    project_source = production_source(core_path, "LayerTarget._project")
+    activate_source = production_source(core_path, "LayerTarget._activate")
+    core_names = _module_defined_names(core_path)
+    combined_source = moe_source + project_source + activate_source
+    probes_by_stage: dict[str, list[str]] = {}
     for probe in recipe.STAGE_PROBES:
         root, sep, attr = probe.target.partition(":")
         assert sep == ":" and root and attr
-        assert attr in source
+        probes_by_stage.setdefault(probe.stage, []).append(probe.target)
+        if root == "handle.state.target":
+            assert f"self.{attr}(" in moe_source
+        else:
+            assert root == recipe._CORE
+            assert attr in combined_source
+            assert attr in core_names
+    assert probes_by_stage["router_logits"] == ["handle.state.target:_router_logits"]
+    assert "ergo_mm(" in project_source
+    assert "ergo_relu2(" in activate_source
+    for symbol in ("ergo_router", "ergo_mxfp4_experts", "ergo_feed_forward_join"):
+        assert symbol in moe_source
     assert recipe.STAGE_PROBES[0].call_indices == (0, 1)
+
+    assert production_source(core_path, "PlainDecodeTarget")
+    layer_weights_source = production_source(core_path, "LayerWeights")
+    layer_weights_cls = ast.parse(layer_weights_source).body[0]
+    layer_weights_fields = {
+        node.target.id
+        for node in getattr(layer_weights_cls, "body", [])
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
+    }
+    assert "owner" in layer_weights_fields
+    weights_path = recipe._WEIGHTS.replace(".", "/") + ".py"
+    assert "MODEL_WEIGHTS" in _module_defined_names(weights_path)
+    modeling_path = recipe._MODELING.replace(".", "/") + ".py"
+    assert production_source(modeling_path, "ModelingV2ErgoMxfp4Sm103Default")
 
 
 def _fake_modeling(torch, calls):
@@ -200,17 +255,18 @@ def _state(torch, calls):
     target = SimpleNamespace(
         _scale_ones=torch.ones(4),
         _enable_pdl=False,
+        _router_logits=modeling.ergo_router_logits,
         _tp_sum=lambda x: calls.append("tp_sum") or x,
     )
     target._moe_feed_forward = lambda L, x, h, next_norm, num_tokens, dp_sizes, captured: (
         calls.append("target._moe_feed_forward") or (h, x)
     )
+    pretrained_config = SimpleNamespace(
+        rms_norm_eps=1e-12, moe_routed_scaling_factor=2.8284271247461903
+    )
     core = SimpleNamespace(
-        model_config=SimpleNamespace(
-            pretrained_config=SimpleNamespace(
-                rms_norm_eps=1e-12, moe_routed_scaling_factor=2.8284271247461903
-            )
-        ),
+        checkpoint=pretrained_config,
+        model_config=SimpleNamespace(pretrained_config=pretrained_config),
         dims=SimpleNamespace(
             top_k=2,
             num_experts=4,
@@ -220,16 +276,20 @@ def _state(torch, calls):
             dtype=torch.float32,
         ),  # fmt: skip
     )
+    owner = SimpleNamespace(
+        fc1_w=torch.ones(4, 4, 4, dtype=torch.uint8),
+        fc1_s=torch.ones(4, 4, 1, dtype=torch.uint8),
+        fc2_w=torch.ones(4, 8, 2, dtype=torch.uint8),
+        fc2_s=torch.ones(4, 8, 1, dtype=torch.uint8),
+        norm=torch.ones(4, 8),
+    )
     layer = SimpleNamespace(
         shared_up=torch.ones(8, 4, dtype=torch.bfloat16),
         shared_down=torch.ones(4, 8, dtype=torch.bfloat16),
         router=torch.ones(4, 8),
         router_bias=torch.ones(4),
-        fc1_w=torch.ones(4, 4, 4, dtype=torch.uint8),
-        fc1_s=torch.ones(4, 4, 1, dtype=torch.uint8),
-        fc2_w=torch.ones(4, 8, 2, dtype=torch.uint8),
-        fc2_s=torch.ones(4, 8, 1, dtype=torch.uint8),
-        expert_norm=torch.ones(4, 8),
+        owner=owner,
+        slots=owner,
         shared_norm=torch.ones(8),
         post_ffn_norm=torch.ones(8),
         ffn_branch=torch.ones(8),
