@@ -361,7 +361,7 @@ def test_update_v2_context_resources_advances_unpaired_external_draft_history(
         ),
         pytest.param(
             5632,
-            16_000,
+            18_367,
             False,
             [(38210, 21920), (21922, 21920)],
             True,
@@ -369,7 +369,7 @@ def test_update_v2_context_resources_advances_unpaired_external_draft_history(
         ),
         pytest.param(
             5632,
-            18_400,
+            18_368,
             False,
             [(38210, 21920), (21922, 21920), (38210, 21920)],
             False,
@@ -703,16 +703,28 @@ def test_split_swa_draft_gpu_quota_reconciles_with_runtime_max_tokens(
         resolved = runtime_mgr._resolve_gpu_quota_from_config(draft_gpu_cfg)
         return draft_gpu_cfg.max_gpu_total_bytes, resolved
 
+    restrictive_max_tokens = 128
     split_none, quota_none = _split_and_resolve(None)
     split_nonbinding, quota_nonbinding = _split_and_resolve(4_194_304)
-    split_restrictive, quota_restrictive = _split_and_resolve(128)
+    split_restrictive, quota_restrictive = _split_and_resolve(restrictive_max_tokens)
+
+    resume_util = float(np.float32(KvCacheConfig().max_util_for_resume))
+    restrictive_context_slots = math.ceil(restrictive_max_tokens / _PAGE_SIZE)
+    restrictive_extra_slots = 1 + min(mbs, restrictive_context_slots)
+    expected_restrictive = (
+        math.ceil(
+            (2 * mbs * _DSPARK_WINDOW_SLOTS + restrictive_context_slots + restrictive_extra_slots)
+            / resume_util
+        )
+        * _DSPARK_SLOT_BYTES
+    )
 
     assert split_none == 501_202_944
     assert quota_none == split_none
     assert split_nonbinding == split_none
     assert quota_nonbinding == quota_none
     assert split_restrictive == split_none
-    assert quota_restrictive < split_none
+    assert quota_restrictive == expected_restrictive < split_none
 
 
 def test_hybrid_draft_runtime_quota_respects_restrictive_max_tokens(
@@ -755,6 +767,7 @@ def test_hybrid_draft_runtime_quota_respects_restrictive_max_tokens(
     )
 
     draft_share = 512 << 20
+    restrictive_max_tokens = 4096
     quota_none = runtime_mgr._resolve_gpu_quota_from_config(
         KvCacheConfig(max_gpu_total_bytes=draft_share, max_tokens=None)
     )
@@ -762,9 +775,20 @@ def test_hybrid_draft_runtime_quota_respects_restrictive_max_tokens(
         KvCacheConfig(max_gpu_total_bytes=draft_share, max_tokens=4_194_304)
     )
     quota_restrictive = runtime_mgr._resolve_gpu_quota_from_config(
-        KvCacheConfig(max_gpu_total_bytes=draft_share, max_tokens=4096)
+        KvCacheConfig(max_gpu_total_bytes=draft_share, max_tokens=restrictive_max_tokens)
     )
+
+    max_util_for_resume = KvCacheConfig().max_util_for_resume
+    resume_util = float(np.float32(max_util_for_resume))
+    swa_window_slots = math.ceil((256 + 1 - 2) / 64) + 1
+    swa_context_slots = math.ceil(min(restrictive_max_tokens, 256) / 64)
+    swa_extra_slots = 1 + min(8, swa_context_slots)
+    expected_fixed = math.ceil(
+        (2 * 8 * swa_window_slots + swa_context_slots + swa_extra_slots) / resume_util
+    ) * (256 * 64)
+    expected_slope = math.ceil((restrictive_max_tokens * 256) / max_util_for_resume)
+    expected_restrictive = expected_fixed + expected_slope
 
     assert quota_none == draft_share
     assert quota_nonbinding == draft_share
-    assert quota_restrictive < draft_share
+    assert quota_restrictive == expected_restrictive < draft_share
