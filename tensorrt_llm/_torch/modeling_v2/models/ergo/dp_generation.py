@@ -506,7 +506,9 @@ class _GenerationAdmission:
         if failed:
             raise RuntimeError(f"Cannot determine generation KV capacity on ranks {failed}")
         if any(not row[0] or row[1:] != limits[0][1:] for row in limits):
-            if dist.tp_rank == 0:
+            # The KV-estimation cache reports no capacity; the final cache manager logs instead.
+            estimating = isinstance(cache, ErgoKVCacheManager) and cache.is_estimating_kv_cache
+            if dist.tp_rank == 0 and not estimating:
                 reason = (
                     "KV eviction is enabled. Set kv_cache_config.host_cache_size: 0 and "
                     "disable lower cache tiers"
