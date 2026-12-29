@@ -450,6 +450,41 @@ def _cross_field_rules(definitions: dict) -> None:
             for branch in definitions[model]["properties"][name]["anyOf"]:
                 if branch.get("type") == "integer":
                     branch["minimum"] = minimum
+    # String sizes of the lent amounts, as parse_size(strict_units=True)
+    # reads them: a magnitude and a binary unit, or "auto" for the late size.
+    units = "|".join(_any_case(unit) for unit in ("b", "kib", "mib", "gib", "tib"))
+    size = rf"\s*[0-9]+(?:\.[0-9]+)?\s*(?:{units})?\s*"
+    lent = ("startup_size_per_node", "late_size_per_node", "hbm_lend_size_per_gpu")
+    for name in lent:
+        alternatives = f"auto|{size}" if name == "late_size_per_node" else size
+        for branch in donor["properties"][name]["anyOf"]:
+            if branch.get("type") == "string":
+                # Not "$", which also matches before a final newline.
+                branch["pattern"] = rf"^(?:{alternatives})(?![\s\S])"
+    # StoreHostDonorConfig._check_lends_something(): without an AUTO late size,
+    # one lent amount is nonzero. A string is nonzero, as far as a pattern can
+    # tell, when its integer part is, or its fraction is under a KiB or larger.
+    large = "|".join(_any_case(unit) for unit in ("kib", "mib", "gib", "tib"))
+    nonzero = {
+        "anyOf": [
+            {"type": "integer", "minimum": 1},
+            {
+                "type": "string",
+                "pattern": (
+                    rf"^\s*(?:0*[1-9][0-9]*(?:\.[0-9]+)?\s*(?:{units})?"
+                    rf"|[0-9]+\.0*[1-9][0-9]*\s*(?:{large}))\s*$"
+                ),
+            },
+        ]
+    }
+    donor["allOf"].append(
+        {
+            "anyOf": [
+                _is_set_to("late_size_per_node", {"const": "auto"}),
+                *(_is_set_to(name, nonzero) for name in lent),
+            ]
+        }
+    )
     # _check_head_hosts() of both late sizing models.
     for model in ("StoreHostDonorLateAutoConfig", "StoreHostDonorLateMeasuredConfig"):
         for branch in definitions[model]["properties"]["head_hosts"]["anyOf"]:
