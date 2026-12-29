@@ -4532,11 +4532,13 @@ class KVCacheManagerV2(BaseResourceManager):
                     f"is disabled: {blocker}"
                 )
 
-        has_droppable_lifecycles = _has_droppable_lifecycles(self.impl.init_config)
         per_conversation_requested = (
             self.enable_block_reuse
             and self.block_reuse_policy == BlockReusePolicy.PER_CONVERSATION
             and self._can_publish_block_reuse
+        )
+        has_droppable_lifecycles = per_conversation_requested and _has_droppable_lifecycles(
+            self.kv_cache_manager_py_config
         )
         if (
             per_conversation_requested
@@ -4548,13 +4550,12 @@ class KVCacheManagerV2(BaseResourceManager):
                 "block_reuse_config.policy=per_conversation has no effect without "
                 "sliding-window or recurrent lifecycles; skipping ConversationManager."
             )
-        enable_conversation_manager = per_conversation_requested and has_droppable_lifecycles
         self.conversation_manager = (
             ConversationManager(
                 block_reuse_config.max_num_turns,
                 drop_extended_turns=block_reuse_config.drop_extended_turns,
             )
-            if enable_conversation_manager
+            if has_droppable_lifecycles
             else None
         )
         # Commit the SWA window where a prompt leaves the radix tree; see
