@@ -1683,6 +1683,9 @@ class ModelingV2Core(DecoderModel):
             and spec.use_rejection_sampling
         )
         self.generation_role = csa2_disagg_role() == "generation"
+        # a generation server of one request per step; the engine passes it to the CSA2 cache manager it builds
+        self.single_request_generation = self.generation_role and self.single_request
+        model_config.extra_attrs["csa2_single_request_generation"] = self.single_request_generation
         self.six_rows = 6 in graph_rows
         # the low-latency generation server: one request of six verify rows per decode step on SM103
         self.ll_decode = (

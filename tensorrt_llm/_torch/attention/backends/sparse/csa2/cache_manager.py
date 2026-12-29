@@ -370,6 +370,8 @@ class CSA2CacheManager(KVCacheManagerV2):
     # Full layers on the model stream share one prewarmed workspace per cache.
     throwaway_topk: ThrowawayPrefillTopK | None = None
     _changed_uploader: HostUploader | None = None
+    _single_request_generation = False
+    _single_row_page_tables = False
 
     # Page-table conversions since take_page_table_stats, and the full builds' host time (s).
     _num_page_table_reuses = 0
@@ -406,11 +408,14 @@ class CSA2CacheManager(KVCacheManagerV2):
         indexer_logits_budget: int | None = None,
         bounded_replay_on_generation: bool = False,
         encoder_replay: bool | None = None,
+        single_request_generation: bool = False,
         num_kv_heads: int = 1,
         head_dim: int = _HEAD_DIM,
         **kwargs,
     ):
         _validate_context_swa_layer_limit(context_swa_layer_limit, num_layers)
+        # The model's load-time decision: a disaggregated generation server whose steps hold one request.
+        self._single_request_generation = single_request_generation
         # Set only after the model has actually removed its decoder weights.
         # Keep logical model-layer IDs; only the physical SWA groups are pruned.
         self.context_swa_layer_limit = context_swa_layer_limit
@@ -1614,7 +1619,26 @@ class CSA2CacheManager(KVCacheManagerV2):
         stream = current_cuda_stream()
         # The previous partial conversion may still read its buffers on another stream.
         stream.wait_event(self._changed_rows_read)
-        device_base, rows_and_bounds = self._stage_changed_rows(changed, bound, width)
+        if (
+            self._single_row_page_tables
+            and count == self._batch_rows.size == 1
+            and changed[0] == 0
+            and swa_out is not None
+            and self._batch_scratch is None
+            and self._batch_page_tables.shape[1] == swa_out.shape[1] == 1
+            and (host := self._host_block_offsets_np()) is not None
+        ):
+            # The output has one row. Its width already gives the exact conversion bound.
+            # Keep a private snapshot because the allocator can reuse the host row after staging.
+            row = int(self._batch_rows[0])
+            snapshot = host[: self._batch_page_pool_count, row : row + 1, 0, :width].copy()
+            device_base = self._upload_changed_rows(torch.from_numpy(snapshot))
+            dst_rows = row_columns = None
+            logger.info_once("CSA2 converts one page row with a scalar bound", key="csa2_row")
+        else:
+            device_base, rows_and_bounds = self._stage_changed_rows(changed, bound, width)
+            dst_rows = rows_and_bounds[:count]
+            row_columns = rows_and_bounds[count:] if _sm100_family_tables() else None
         kernel.convert_page_tables(
             device_base,
             self._device_row_iota[:count],
@@ -1622,8 +1646,8 @@ class CSA2CacheManager(KVCacheManagerV2):
             self._batch_page_tables[..., :width],
             BAD_PAGE_INDEX,
             low_out=None if swa_out is None else swa_out[..., : min(written, width)],
-            dst_rows=rows_and_bounds[:count],
-            row_columns=rows_and_bounds[count:] if _sm100_family_tables() else None,
+            dst_rows=dst_rows,
+            row_columns=row_columns,
         )
         self._changed_rows_read.record(stream)
 
@@ -2146,6 +2170,18 @@ class CSA2CacheManager(KVCacheManagerV2):
             raise ValueError("CSA2 page tables must cover max_seq_len")
         device = torch.device("cuda", torch.cuda.current_device())
         self._use_delta_tables = _delta_tables(device)
+        # A one-request generation server on SM103 converts its one live row over a scalar bound.
+        self._single_row_page_tables = (
+            self._single_request_generation
+            and sm103_support.is_sm103_device(device)
+            and self.max_beam_width == 1
+            and not self.mapping.enable_attention_dp
+        )
+        if self._single_row_page_tables:
+            logger.info_once(
+                "CSA2 single-row page conversion enabled for batches without scratch",
+                key="csa2_scalar_enabled",
+            )
         capacity = self.host_kv_cache_block_offsets.shape[1]
         self._batch_page_index = {spec: i for i, spec in enumerate(specs)}
         self._batch_page_params = params

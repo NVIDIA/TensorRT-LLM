@@ -5840,6 +5840,9 @@ def _create_kv_cache_manager(
             manager_extra_kwargs["bounded_replay_on_generation"] = (
                 _model_config.extra_attrs.get("bounded_replay_on_generation",
                                               False))
+            manager_extra_kwargs["single_request_generation"] = (
+                _model_config.extra_attrs.get("csa2_single_request_generation",
+                                              False))
         elif (getattr(sparse_attention_config, "algorithm", None) == "dsa"
               and issubclass(kv_cache_manager_cls, KVCacheManagerV2)):
             manager_extra_kwargs[

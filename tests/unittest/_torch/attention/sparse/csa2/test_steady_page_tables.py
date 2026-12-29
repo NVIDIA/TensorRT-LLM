@@ -13,7 +13,12 @@ import numpy as np
 import pytest
 import torch
 
-from tensorrt_llm._torch.attention.backends.sparse.csa2 import cache_manager, host_prep, kernel
+from tensorrt_llm._torch.attention.backends.sparse.csa2 import (
+    cache_manager,
+    host_prep,
+    kernel,
+    sm103_support,
+)
 from tensorrt_llm._torch.attention.backends.sparse.csa2.cache_manager import (
     BAD_PAGE_INDEX,
     CSA2CacheManager,
@@ -56,6 +61,11 @@ requires_delta_tables = pytest.mark.skipif(
     or not cache_manager._delta_tables(torch.device("cuda", torch.cuda.current_device())),
     reason="CSA2 incremental page-table path (SM103, SM107)",
 )
+requires_sm103 = pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or not sm103_support.is_sm103_device(torch.device("cuda", torch.cuda.current_device())),
+    reason="CSA2 one-request generation page-table forms (SM103)",
+)
 
 
 def _manager(
@@ -67,6 +77,8 @@ def _manager(
     draft_stages=0,
     swa_limit=None,
     max_cuda_graph_batch_size=None,
+    max_batch_size=MAX_BATCH,
+    single_request_generation=False,
 ):
     spec_config = DSparkDecodingConfig(max_draft_len=DRAFT_LEN)
     if draft_stages:
@@ -85,10 +97,11 @@ def _manager(
         max_cuda_graph_batch_size=max_cuda_graph_batch_size,
         tokens_per_block=block,
         max_seq_len=4096,
-        max_batch_size=MAX_BATCH,
+        max_batch_size=max_batch_size,
         max_num_tokens=4096,
         mapping=Mapping(enable_attention_dp=attention_dp),
         is_disagg=disaggregated,
+        single_request_generation=single_request_generation,
         dtype=DataType.BF16,
         vocab_size=8192,
         layout=CSA2Layout((0, 2, 2, 1), (1, 3), (1, 3), window_size=128, index_topk=4),
@@ -1409,6 +1422,48 @@ def test_row_bounded_page_tables_match_full_width(monkeypatch, attention_dp):
             assert narrowed["indexed"] > 0
     finally:
         for request in active:
+            manager.free_resources(request)
+        manager.shutdown()
+
+
+@requires_sm103
+@torch.inference_mode()
+def test_single_row_page_bounds() -> None:
+    """A single row must clear stale pages on shrink and restore them on growth (one of two batch slots live)."""
+    manager = _manager(
+        False, True, False, draft_stages=1, max_batch_size=2, single_request_generation=True
+    )
+    request = None
+    try:
+        manager.keep_growth_blocks()
+        request = _admit(manager, 1, 2 * BLOCK - 20)
+        kv = manager.kv_cache_map[1]
+        history = kv.history_length
+        starts = [history + DRAFT_LEN + 1]
+        steady = _Executor(manager, steady_entry=True)
+        full = _Executor(manager, force_full_prepare=True)
+        for step, extra in enumerate((12, 24, 12, 24)):
+            assert kv.resize(history + extra, history_length=history)
+            with (
+                patch.object(
+                    kernel, "convert_page_tables", wraps=kernel.convert_page_tables
+                ) as convert,
+                patch.object(kernel, "copy_tables_", wraps=kernel.copy_tables_) as copy_tables,
+            ):
+                tables, observed = steady.step([request], starts, True)
+            if step:
+                convert.assert_called_once()
+                copy_tables.assert_called_once()
+                assert convert.call_args.kwargs["dst_rows"] is None
+                assert convert.call_args.kwargs["row_columns"] is None
+                assert copy_tables.call_args.kwargs["row_indices"] is None
+                assert copy_tables.call_args.kwargs["row_columns"] is None
+            with _always_convert(manager):
+                expected_tables, expected = full.step([request], starts, True)
+            assert torch.equal(tables[0], expected_tables[0])
+            _assert_identical(observed, expected, step)
+    finally:
+        if request is not None:
             manager.free_resources(request)
         manager.shutdown()
 

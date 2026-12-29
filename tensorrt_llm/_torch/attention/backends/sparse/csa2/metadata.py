@@ -24,6 +24,7 @@ from tensorrt_llm._utils import (
     is_sm_100f,
     maybe_pin_memory,
 )
+from tensorrt_llm.logger import logger
 from tensorrt_llm.math_utils import ceil_div
 
 from ..params import mqa_logits_tile_rows
@@ -2424,9 +2425,9 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         from .....pyexecutor import device_copy
         from . import kernel
 
+        manager = cast("CSA2CacheManager", self.kv_cache_manager)
         writes = None
         if use_row_bounds and descriptors is not None:
-            manager = cast("CSA2CacheManager", self.kv_cache_manager)
             if all(live is lives[0] for live in lives):
                 writes = manager.batch_table_writes()
         tracked = self._csa2_buffers.get(_BANK_TABLE_LIVE)
@@ -2462,7 +2463,20 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     if bounds is not None and dirty is None:
                         columns = uploads.copy("table_copy_columns", bounds)
                     uploads._upload_pending()
-                if bounds is not None and columns is None:
+                if (
+                    bounds is not None
+                    and uploads is None
+                    and max_rows == 1
+                    and writes is not None
+                    and manager._single_row_page_tables
+                ):
+                    # A nonempty change set can contain only row zero. The bound covers any stale tail.
+                    width = min(max_columns, int(bounds[0]))
+                    dirty = None
+                    logger.info_once(
+                        "CSA2 copies one page row with a scalar bound", key="csa2_copy"
+                    )
+                elif bounds is not None and columns is None:
                     # A bucket stores either all bounds or the compact indices and bounds.
                     capacity = max(max_rows, 2 * limit)
                     if dirty is not None:

@@ -571,7 +571,10 @@ On SM103 and SM107 the cache manager updates page tables incrementally across
 batch sizes, uploads changed rows packed and off the model's stream, copies only
 the changed rows of the owner tables, and checks attention-DP batches for
 unchanged page storage. The same switch disables these on both; the cache
-manager reads it when it creates the page tables.
+manager reads it when it creates the page tables. A disaggregated generation
+server whose steps hold one request (the model publishes
+`csa2_single_request_generation` in `ModelConfig.extra_attrs`) converts and
+copies its one live row over a scalar bound on SM103.
 
 The Modeling V2 DeepSeek-V4.1 indexer keeps its existing scoring and selection.
 The built-in bucketed Top-K also checks the logits width during graph capture,
