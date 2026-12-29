@@ -1773,7 +1773,7 @@ def _build_runtime_hooks(
         and quadratic_kv_cost_budget_cls is not None
     ):
         extra_kwargs["context_chunk_cost_policy"] = (
-            quadratic_kv_cost_budget_cls(37000.0, 82100.0)
+            quadratic_kv_cost_budget_cls(c_clamp_tokens=95114.5, kv_ref_tokens=82100.0)
             if enable_attention_dp
             and not graph_worker
             and isinstance(tp_size, int)

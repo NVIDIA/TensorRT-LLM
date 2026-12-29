@@ -54,15 +54,19 @@ _REQUIRES_CTX_CHUNK_COST_POLICY = pytest.mark.skipif(
 )
 _UNSET = object()
 
-KVB850_CAP = 37000.0
+KVB850_C_CLAMP = 95114.5
 KVB850_CREF = 82100.0
+KVB850_CAP_16K = 16384.0 * (1.0 + (KVB850_C_CLAMP + 8192.0) / KVB850_CREF)
 CONTEXT_INIT = LlmRequestState.CONTEXT_INIT.value
 GEN_IN_PROGRESS = LlmRequestState.GENERATION_IN_PROGRESS.value
 
 
 def _default_policy():
     assert _QUADRATIC_KV_COST_BUDGET_CLS is not None
-    return _QUADRATIC_KV_COST_BUDGET_CLS(KVB850_CAP, KVB850_CREF)
+    return _QUADRATIC_KV_COST_BUDGET_CLS(
+        c_clamp_tokens=KVB850_C_CLAMP,
+        kv_ref_tokens=KVB850_CREF,
+    )
 
 
 class _ActiveKVCacheMap(dict):
@@ -293,25 +297,24 @@ def test_budget_tracker_quadratic_root_and_hold_release(
 ):
     policy = _default_policy()
     cost_pass = policy.begin_pass(16384)
-    budget = BudgetTracker(16384, 64, ctx_cost=cost_pass)
-    probe_req = SimpleNamespace(context_current_position=c_cur)
+    assert cost_pass is not None
+    assert cost_pass.max_effective_tokens == pytest.approx(KVB850_CAP_16K)
+    budget = BudgetTracker(16384, 64, ctx_cost_pass=cost_pass)
 
-    u = cost_pass.max_chunk_tokens(probe_req)
+    u = cost_pass.max_chunk_tokens(c_cur)
     assert expected_min_u <= u <= expected_max_u
-    assert u * (1.0 + (c_cur + 0.5 * u) / KVB850_CREF) <= KVB850_CAP + 1e-6
-    assert (u + 1) * (1.0 + (c_cur + 0.5 * (u + 1)) / KVB850_CREF) > KVB850_CAP
+    assert u * (1.0 + (c_cur + 0.5 * u) / KVB850_CREF) <= KVB850_CAP_16K + 1e-6
+    assert (u + 1) * (1.0 + (c_cur + 0.5 * (u + 1)) / KVB850_CREF) > KVB850_CAP_16K
 
     budget.hold(4096, 1)
-    assert cost_pass.kv_cost_held == pytest.approx(KVB850_CAP * 0.25)
-    assert cost_pass.remaining_kv_cost == pytest.approx(KVB850_CAP * 0.75)
+    assert cost_pass.effective_tokens_held == pytest.approx(KVB850_CAP_16K * 0.25)
+    assert cost_pass.remaining_effective_tokens == pytest.approx(KVB850_CAP_16K * 0.75)
     budget.release(4096, 1)
-    assert cost_pass.kv_cost_held == pytest.approx(0.0)
-    assert cost_pass.remaining_kv_cost == pytest.approx(KVB850_CAP)
+    assert cost_pass.effective_tokens_held == pytest.approx(0.0)
+    assert cost_pass.remaining_effective_tokens == pytest.approx(KVB850_CAP_16K)
 
-    unbounded_pass = policy.begin_pass(None)
-    unbounded_pass.hold(4096)
-    assert unbounded_pass.kv_cost_held == 0.0
-    assert unbounded_pass.max_chunk_tokens(probe_req) == u
+    assert policy.begin_pass(None) is None
+    assert policy.begin_pass(0) is None
 
 
 @_REQUIRES_CTX_CHUNK_COST_POLICY
@@ -351,7 +354,7 @@ def test_scheduler_cold_t0_unclamped_high_c_clamped_and_multi_req_packing():
         * (1.0 + (r.context_current_position + 0.5 * r.context_chunk_size) / KVB850_CREF)
         for r in (req_a, req_b)
     )
-    assert total_eff <= KVB850_CAP + 1e-6
+    assert total_eff <= KVB850_CAP_16K + 1e-6
 
 
 @_REQUIRES_CTX_CHUNK_COST_POLICY
@@ -369,7 +372,7 @@ def test_starved_pass2_protected_by_proportional_kv_cost_hold():
     starved_a.py_ctx_sched_since_iter = 0
     starved_b = _make_ctx_req(11, c_cur=400_000, remaining=16384, uncached_estimate=16384)
     starved_b.py_ctx_sched_since_iter = 1
-    # Many short high-C requests in Pass 1 that would consume all 37000 eff tokens without kv_cost_held.
+    # Many short high-C requests in Pass 1 that would consume the full 16K budget without holds.
     shorts = [
         _make_ctx_req(20 + i, c_cur=400_000, remaining=1024, uncached_estimate=1024)
         for i in range(12)
@@ -479,32 +482,30 @@ def test_pregrown_force_chunk_and_disabled_budget_bypass():
     mgr.kv_cache_map[1].capacity = 500_000 + 8192
     action, cost, _ = sched._try_schedule_context_chunked(
         pregrown_req,
-        BudgetTracker(16384, 64, ctx_cost=_default_policy().begin_pass(16384)),
+        BudgetTracker(16384, 64, ctx_cost_pass=_default_policy().begin_pass(16384)),
         preempt_for_pages=lambda _r: False,
     )
     assert action is ScheduleAction.SCHEDULED
     assert cost == 8192
     assert pregrown_req.context_chunk_size == 8192
 
-    # (b) FORCE_CHUNK bypasses KV-cost clamp.
+    # (b) FORCE_CHUNK drops the cost policy at construction and bypasses KV-cost clamp.
     mgr_fc = _make_kv_mgr(tokens_per_block=32)
     sched_fc = _make_scheduler(mgr_fc, chunk_policy=ContextChunkingPolicy.FORCE_CHUNK)
+    assert sched_fc._ctx_chunk_cost_policy is None
     fc_req = _make_ctx_req(2, c_cur=450_000, remaining=16384)
     fc_req.expect_snapshot_points = [450_000 + 12000]
-    action_fc, cost_fc, _ = sched_fc._try_schedule_context_chunked(
-        fc_req,
-        BudgetTracker(16384, 64, ctx_cost=_default_policy().begin_pass(16384)),
-        preempt_for_pages=lambda _r: False,
-    )
-    assert action_fc is ScheduleAction.SCHEDULED
-    assert cost_fc == 12000
+    out_fc = sched_fc.schedule_request([fc_req], set())
+    assert [r.py_request_id for r in out_fc.context_requests] == [2]
     assert fc_req.context_chunk_size == 12000
 
     # (c) None or no-op policy leaves high-C chunking identical to baseline; invalid params fail fast.
     assert _QUADRATIC_KV_COST_BUDGET_CLS is not None
-    for bad_cap, bad_ref in ((0.0, KVB850_CREF), (KVB850_CAP, 0.0)):
+    for bad_clamp, bad_ref in ((-1.0, KVB850_CREF), (KVB850_C_CLAMP, 0.0)):
         with pytest.raises(ValueError):
-            _QUADRATIC_KV_COST_BUDGET_CLS(bad_cap, bad_ref)
+            _QUADRATIC_KV_COST_BUDGET_CLS(c_clamp_tokens=bad_clamp, kv_ref_tokens=bad_ref)
+    with pytest.raises(TypeError):
+        _QUADRATIC_KV_COST_BUDGET_CLS(KVB850_C_CLAMP, KVB850_CREF)
 
     class _NoOpPolicy:
         def begin_pass(self, max_num_tokens: int | None):
