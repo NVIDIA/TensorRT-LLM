@@ -122,6 +122,7 @@ from tensorrt_llm._torch.moe.fused_moe.quantization import (
 from tensorrt_llm._torch.nccl_window_tensor_scope import nccl_window_tensor_scope
 from tensorrt_llm._torch.utils import ActivationType
 from tensorrt_llm._utils import get_sm_version, mpi_comm, mpi_rank
+from tensorrt_llm.executor.mpi_session import create_mpi_pool_executor
 from tensorrt_llm.llmapi.llm_args import MoeLoadBalancerConfig
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
@@ -1006,7 +1007,7 @@ def moe_multi_gpu_executor():
     mpi_pool_executor users, test_nvlink_one_sided / test_autotuner). world_size is 4.
     """
     world_size = 4
-    with MPIPoolExecutor(
+    with create_mpi_pool_executor(
         initializer=_moe_init_worker,
         initargs=(sys.path,),
         max_workers=world_size,

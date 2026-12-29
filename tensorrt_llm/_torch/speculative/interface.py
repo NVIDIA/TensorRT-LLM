@@ -458,6 +458,37 @@ def restore_attn_metadata_after_draft_replay(attn_metadata, saved_state):
         saved_state.get('saved_backend_state'))
 
 
+def advance_draft_runtime_kv_lens(attn_metadata, num_rows: int) -> None:
+    """Advance the host KV lengths of the first ``num_rows`` rows by one token.
+
+    A draft loop advances the device lengths (``kv_lens_cuda``) after each draft
+    step. The single-token decode kernels size their shared memory from the
+    largest host length (``kv_lens_runtime``) and index it with the device
+    lengths, so the host lengths have to move with them and stay an upper bound.
+
+    After the verification step a generation row's device length can also grow
+    by one, when all its draft tokens and the bonus token were accepted, so the
+    first draft step advances every row, not only the context rows.
+
+    The lengths stay within ``max_seq_len``, the longest sequence the KV cache holds, which also
+    bounds the device lengths. The host lengths are preset to that bound for the draft layers that
+    attend over a window, and advancing them past it would make a CUDA graph capture bake a bound
+    longer than the window.
+
+    This advance is in place. The attention metadata caches the host maximum for each forward as
+    ``generation_max_kv_len``. The cache key is the identity of the tensor, so the cache does not
+    see this change. Call ``attn_metadata.update_for_spec_dec()`` after this function to refresh it.
+    """
+    runtime = getattr(attn_metadata, "kv_lens_runtime", None)
+    if runtime is None:
+        return
+    rows = runtime[:num_rows]
+    rows += 1
+    max_seq_len = getattr(attn_metadata, "max_seq_len", None)
+    if isinstance(max_seq_len, int):
+        rows.clamp_(max=max_seq_len)
+
+
 def get_force_num_accepted_tokens() -> int:
     """
     Read and parse the TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS environment

@@ -349,7 +349,7 @@ target that refuses there leaves the user's setting to the built-in fallback.
 | Qwen3.8-Flash-Next (sm103, sm107) | FP8 and NVFP4 | — | — | Item scheduling (vision tower runs inline without item-level scheduling), encoder data parallelism (replicated vision tower; not wired for encoder DP) |
 | GLM-5.3-Flash | — | — | FP8 and NVFP4 TP4 on sm100/sm103, NVFP4 default and default MTP-fused on sm100 | — |
 | Kimi K3 | — | — | Both sm100 MXFP4 TP16 targets and the sm107 NVFP4 TP1, DEP16 and both Helix8 targets | — |
-| Kimi K3.1 Pro | — | MXFP4 TEP/DEP on sm103, MXFP4 and NVFP4 default on sm10x, NVFP4 DEP16/TEP8 on sm107 | NVFP4 helix8 on sm107 | — |
+| Kimi K3.1 Pro | — | MXFP4 TEP/DEP on sm103, MXFP4 and NVFP4 default on sm10x, NVFP4 DEP16/TEP8 on sm107 | MXFP4 helix8 on sm103, NVFP4 helix8 on sm107 | — |
 | MiniMax-M3 | — | — | NVFP4 TP4/TP8 on sm103 and TP2/TP4/TP8 on sm107 | — |
 | MiniMax-M3.1-Flash (sm107) | — | DEP | TP2, TP4, TP8, TP2 context and DEP2 context | — |
 | Mistral Large 4 | — | NVFP4 TP, TEP and DEP on sm103 and sm107 | — | — |
@@ -416,6 +416,11 @@ architecture name. A family can register architecture aliases with the
 Routing can query the automatic dtype before it selects a target. The loader
 validates explicit requests and checks the resulting state planes.
 [Nemotron Shortcut routing](models/nemotron_shortcut/routing.py) is an example.
+
+If MTP layers must share the target cache, call `register_shared_mtp_kv_cache`
+in `routing.py` with the checkpoint's `model_type` values. This covers configs
+that omit `architectures`. [GLM5Next routing](models/glm5_next/routing.py)
+registers both the composite and text model types.
 
 `route` reads no MoE tactic (`moe_config.tactic`, `speculative_config.moe_tactic`),
 so a ModelCore with MoE layers declares the MoE implementation ids it runs.

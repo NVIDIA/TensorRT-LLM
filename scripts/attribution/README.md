@@ -152,6 +152,7 @@ The system automatically detects dependency versions from a few sources:
 - dpkg/rpm/python package versions
 - file paths (e.g., `/usr/local/cuda-12.9/` → CUDA 12.9)
 - contents of version header files
+- the `version` key of a pattern file entry, if no other source gives a version (see `scan/metadata/README.md`)
 
 ## CI Integration
 

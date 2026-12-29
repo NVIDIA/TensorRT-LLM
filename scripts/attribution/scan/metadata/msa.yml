@@ -1,10 +1,24 @@
-name: msa
-description: MiniMax Sparse Attention (MSA) kernels (fmha_sm100, the Q8KV4/Q8KV8 index scorers, the BF16 / E4M3
-  paged sparse prefill and the MSA v1 Q8KV4 decode attention and indexer), fetched from oss-components/msa,
-  vllm-project/MSA and MiniMax-AI/MSA, MIT
-source: fetched
-directory_matches:
-- fmha_sm100
-- fmha_sm100_q8kv8
-- fmha_sm100_prefill_bf16x
-- msa_v1_q8kv4
+dependencies:
+- name: msa
+  description: MiniMax Sparse Attention (MSA) kernels (fmha_sm100, the Q8KV4/Q8KV8 index scorers, the BF16 / E4M3
+    paged sparse prefill and the MSA v1 Q8KV4 decode attention and indexer), fetched from oss-components/msa,
+    vllm-project/MSA and MiniMax-AI/MSA, MIT
+  source: fetched
+  directory_matches:
+  - fmha_sm100
+  - fmha_sm100_q8kv8
+  - fmha_sm100_prefill_bf16x
+  - msa_v1_q8kv4
+# The two entries below are for the copies of MSA code in the Modeling V2 sources of MiniMax-M3.
+# The version of each entry is the commit that the copy comes from.
+# tensorrt-llm.yml maps the Modeling V2 source directories. These deeper directories have priority.
+- name: msa-vllm
+  description: Copy of the indexer top-k of vllm-project/MSA in the shared Modeling V2 sources of MiniMax-M3
+  version: 25c144700f727b638067e98066a60507081b63ad
+  directory_matches:
+  - csrc/msa_vllm_topk
+- name: msa-v1
+  description: Copies of the indexer top-k of MSA v1 (MiniMax-AI/MSA) in the Modeling V2 targets of MiniMax-M3.1
+  version: 1e7bf76f26a5f53cfc2d4d297e1ec2e40955e431
+  directory_matches:
+  - csrc/attnMsaTopk

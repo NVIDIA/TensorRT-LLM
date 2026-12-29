@@ -159,12 +159,25 @@ def _sm_count() -> int:
     return torch.cuda.get_device_properties().multi_processor_count
 
 
-def _vectors(m: int, hidden: int) -> int:
+def _vectors(m: int, hidden: int, *, allow_rms_reorder: bool = False) -> int:
     """8-wide vectors per thread of the critical half: one token per CTA fills an SM's registers,
     so batches above one wave of SMs give each thread several vectors and fit more tokens per SM."""
-    if m <= _sm_count() or hidden % (32 * 8 * 4):
+    sms = _sm_count()
+    if m <= sms or hidden % (32 * 8 * 4):
         return 1
-    return 2 if m <= 2 * _sm_count() else 4
+    # On 152-SM GB300 the plain MXFP8 kernel fits three 320-thread CTAs per SM.
+    # Past four rows per SM both widths need two waves, until v2 needs a third.
+    # Limit the change in reduction order to the measured row counts (multiples of 16).
+    if (
+        allow_rms_reorder
+        and hidden == 5120
+        and sms == 152
+        and 4 * sms < m <= 6 * sms
+        and m % 16 == 0
+        and _sm103_mhc_supported()
+    ):
+        return 2
+    return 2 if m <= 2 * sms else 4
 
 
 @functools.lru_cache(maxsize=None)
@@ -959,6 +972,7 @@ def mhc_post_collapse_norm(
     skip_bf16: bool = False,
     out_sq_buf: torch.Tensor | None = None,
     streamk_layout: StreamKLayout | None = None,
+    allow_rms_reorder: bool = False,
 ) -> tuple[torch.Tensor, ...]:
     """Critical half of a lagged mHC boundary.
 
@@ -984,6 +998,9 @@ def mhc_post_collapse_norm(
     is supplied, the per-token sum of squares of the updated residual stream is written into
     ``out_sq_buf[:M]`` on both paths; strided ``out_sq_buf`` views route through the CuTe DSL
     fallback so stride semantics stay exact.
+
+    By default, a materialized input uses the same RMS reduction order as its folded form.
+    A plain MXFP8 boundary can set ``allow_rms_reorder`` to use a different FP32 reduction tree.
     """
     m, mult, hidden = residual_prev.shape
     assert mult == 4 and residual_prev.dtype == torch.bfloat16
@@ -1220,7 +1237,16 @@ def mhc_post_collapse_norm(
         post_update,
         get_env_enable_pdl(),
         quant,
-        vectors=_vectors(m, hidden),
+        vectors=_vectors(
+            m,
+            hidden,
+            allow_rms_reorder=(
+                allow_rms_reorder
+                and quant == "mxfp8"
+                and isinstance(x_prev, torch.Tensor)
+                and streamk_layout is None
+            ),
+        ),
         residual_after_wait=residual_after_wait,
         moe_rows=moe_rows,
         fold_mode=fold_mode,

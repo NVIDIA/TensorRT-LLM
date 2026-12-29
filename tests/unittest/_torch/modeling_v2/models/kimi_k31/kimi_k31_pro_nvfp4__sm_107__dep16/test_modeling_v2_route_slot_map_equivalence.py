@@ -31,7 +31,6 @@ pytestmark = pytest.mark.cpu_only
 
 ROOT = Path(__file__).resolve().parents[7]
 POLICY = ROOT / "tensorrt_llm/_torch/moe/fused_moe/adaptive_eplb/policy.py"
-REFERENCE = ROOT / "tests/unittest/_torch/moe/adaptive_eplb_router_reference.py"
 TAIL = ROOT / "tensorrt_llm/_torch/modeling_v2/models/kimi_k31/kernels/moe/rubin_route_tail.py"
 E, EP, LOCAL, TOPK = 896, 16, 60, 16
 S = EP * LOCAL
@@ -70,7 +69,9 @@ def _module(name, path):
 
 @pytest.fixture(scope="module")
 def modules():
-    return _module("_k31_slot_map_policy", POLICY), _module("_k31_slot_map_reference", REFERENCE)
+    from _torch.moe.features.adaptive_eplb import test_adaptive_eplb_router_reference
+
+    return _module("_k31_slot_map_policy", POLICY), test_adaptive_eplb_router_reference
 
 
 def _table(pol, rng, load):
