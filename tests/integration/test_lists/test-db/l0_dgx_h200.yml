@@ -28,6 +28,9 @@ l0_dgx_h200:
   - disaggregated/test_disaggregated.py::test_disaggregated_deepseek_v3_lite_fp8_ctxtp2ep2pp2_gentp4_one_mtp_block_reuse[DeepSeek-V3-Lite-fp8]
   - disaggregated/test_disaggregated.py::test_disaggregated_mixed_stress_test[req120-conc64-qwen3_32b_fp8_mixed_stress]
   - accuracy/test_disaggregated_serving.py::TestDeepSeekV3Lite::test_symmetric
+  # Nemotron Shortcut SM90: the 8-rank cells of the alltoallv_tokens op, in one mpirun launch.
+  # No other Hopper stage has eight GPUs. The 4-rank cells run in l0_dgx_h100.
+  - unittest/_torch/modeling_v2/models/nemotron_shortcut/ops/comm/test_alltoallv_tokens.py -m "gpu8" TIMEOUT (10)
 - condition:
     ranges:
       system_gpu_count:
