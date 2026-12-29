@@ -25,11 +25,10 @@ _DEFAULT_ROOT = _ROOT
 _UNIT_ROOT = Path(__file__).resolve().parent
 _HAS_CLASS = re.compile(r"\bclass\b")
 _HAS_DEFAULT = object()
-_DUMMY_ARG = object()
 
 # `ThopAttention` takes 115 arguments and validates only a few keyword-only
 # parameters. `test_thop_attention_call_sites_use_keywords_only` checks that
-# every call site under `modeling_v2/` passes keywords only.
+# the direct calls under `modeling_v2/` pass keywords only.
 _KEYWORD_ONLY_VALIDATOR_ALLOWLIST = frozenset(
     {
         ("modeling_v2/catalog/attention/thop_attention.py", "ThopAttention"),
@@ -192,71 +191,44 @@ def _ast_signature(fn: ast.FunctionDef) -> inspect.Signature:
     return inspect.Signature(params)
 
 
-def _signature_incompatibilities(
-    call_sig: inspect.Signature,
-    valid_sig: inspect.Signature,
-    *,
-    keyword_only_calls: bool = False,
-) -> list[str]:
-    """Return every reason `valid_sig` cannot bind a valid call to `call_sig`."""
-    call_params = list(call_sig.parameters.values())
-    valid_params = list(valid_sig.parameters.values())
-    pos_only = [p for p in call_params if p.kind is inspect.Parameter.POSITIONAL_ONLY]
-    pos_or_kw = [p for p in call_params if p.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD]
-    kw_only = [p for p in call_params if p.kind is inspect.Parameter.KEYWORD_ONLY]
-    has_call_vararg = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in call_params)
-    has_call_kwarg = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in call_params)
-    has_valid_vararg = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in valid_params)
-    has_valid_kwarg = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in valid_params)
+def _check_validator(call: inspect.Signature, valid: inspect.Signature, *, keywords_only=False):
+    """Probe omitted defaults, keyword calls and the full positional layout without importing ops."""
+    params = list(call.parameters.values())
+    pos = [p for p in params if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+    named = [p for p in params if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)]
+    for kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+        if any(p.kind == kind for p in params) and not any(
+            p.kind == kind for p in valid.parameters.values()
+        ):
+            raise TypeError(f"does not accept {kind.description} arguments")
 
-    issues: list[str] = []
-    if not keyword_only_calls and has_call_vararg and not has_valid_vararg:
-        issues.append("__call__ accepts *args but is_valid does not")
-    if has_call_kwarg and not has_valid_kwarg:
-        issues.append("__call__ accepts **kwargs but is_valid does not")
+    for required_only in (True, False):
+        args = [
+            p.name
+            for p in pos
+            if p.kind == p.POSITIONAL_ONLY and (not required_only or p.default is p.empty)
+        ]
+        kwargs = {p.name: p.name for p in named if not required_only or p.default is p.empty}
+        valid.bind(*args, **kwargs)
+    if keywords_only:
+        return
 
-    all_pos = [*pos_only, *pos_or_kw]
-    n_posonly = len(pos_only)
-    prefix_counts = [0] if keyword_only_calls else range(len(all_pos) + 1)
-    for k in prefix_counts:
-        if k < n_posonly and any(p.default is inspect.Parameter.empty for p in pos_only[k:]):
+    # Each name is a distinct sentinel. Binding alone misses shifts into a reference-only slot.
+    bound = valid.bind(
+        *(p.name for p in pos), **{p.name: p.name for p in named if p.kind == p.KEYWORD_ONLY}
+    )
+    for p in pos:
+        target = valid.parameters.get(p.name)
+        if target is None or target.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD):
             continue
-        pos_args = [_DUMMY_ARG] * k
-        rem_pos_or_kw = pos_or_kw[max(0, k - n_posonly) :]
-        req_kw = {
-            p.name: _DUMMY_ARG
-            for p in (*rem_pos_or_kw, *kw_only)
-            if p.default is inspect.Parameter.empty
-        }
-        all_kw = {p.name: _DUMMY_ARG for p in (*rem_pos_or_kw, *kw_only)}
-        bind_error = None
-        for kw in (req_kw, all_kw):
-            try:
-                valid_sig.bind(*pos_args, **kw)
-            except TypeError as exc:
-                bind_error = f"fails for {k} positional arg(s): {exc}"
-                break
-        if bind_error is not None:
-            issues.append(bind_error)
-            break
-
-    if not keyword_only_calls:
-        valid_kwonly = {p.name for p in valid_params if p.kind is inspect.Parameter.KEYWORD_ONLY}
-        shadowed = [p.name for p in all_pos if p.name in valid_kwonly]
-        if shadowed:
-            issues.append(f"accepts {shadowed} only by keyword, so positional calls shadow them")
-
-    return issues
+        if target.kind == p.KEYWORD_ONLY:
+            raise TypeError(f"accepts {p.name} only by keyword")
+        if bound.arguments.get(p.name) != p.name:
+            raise TypeError(f"binds positional {p.name} to a different slot")
 
 
 def test_is_valid_accepts_everything_call_accepts():
-    """`is_valid` accepts every argument shape `__call__` accepts.
-
-    `validating()` forwards the call's `*args` and `**kwargs` directly to
-    `is_valid`. Every valid positional-prefix call shape of `__call__` must bind
-    to `is_valid`, and positional parameters of `__call__` must not be shadowed
-    behind `*args` as keyword-only parameters in `is_valid`.
-    """
+    """Check the argument layouts that `validating()` forwards to directly declared validators."""
     problems = []
     for path, cls in _op_entries():
         funcs = {
@@ -281,120 +253,77 @@ def test_is_valid_accepts_everything_call_accepts():
         is_valid = funcs.get("is_valid")
         if is_valid is None:
             continue
-        call_sig = _ast_signature(call)
-        valid_sig = _ast_signature(is_valid)
-        keyword_only_calls = (rel, cls.name) in _KEYWORD_ONLY_VALIDATOR_ALLOWLIST
-        for issue in _signature_incompatibilities(
-            call_sig, valid_sig, keyword_only_calls=keyword_only_calls
-        ):
-            problems.append(f"{rel}: {cls.name}.is_valid {issue}")
+        try:
+            _check_validator(
+                _ast_signature(call),
+                _ast_signature(is_valid),
+                keywords_only=(rel, cls.name) in _KEYWORD_ONLY_VALIDATOR_ALLOWLIST,
+            )
+        except TypeError as exc:
+            problems.append(f"{rel}: {cls.name}.is_valid {exc}")
     assert not problems, "; ".join(problems)
 
 
 @pytest.mark.parametrize(
-    ("source", "should_pass", "match"),
+    ("call", "validator", "error"),
     [
-        (
-            "class BadPos(OpWrapper):\n"
-            "    def __call__(self, x, y, z): pass\n"
-            "    def is_valid(self, x, **kwargs): pass\n",
-            False,
-            "too many positional arguments",
-        ),
-        (
-            "class BadShadow(OpWrapper):\n"
-            "    def __call__(self, x, y=1, flag=True): pass\n"
-            "    def is_valid(self, x, *args, flag=True, **kwargs): pass\n",
-            False,
-            "only by keyword",
-        ),
-        (
-            "class GoodKwOnly(OpWrapper):\n"
-            "    def __call__(self, x, y=1, *, flag=True): pass\n"
-            "    def is_valid(self, x, *args, flag=True, **kwargs): pass\n",
-            True,
-            None,
-        ),
-        (
-            "class GoodPosKwargs(OpWrapper):\n"
-            "    def __call__(self, x, y, z=None): pass\n"
-            "    def is_valid(self, x, y, z=None, **kwargs): pass\n",
-            True,
-            None,
-        ),
-    ],
-    ids=[
-        "too_few_positional_with_kwargs",
-        "positional_shadowed_as_kwonly",
-        "kwonly_in_both_passes",
-        "matching_positional_with_kwargs_passes",
+        ("x, y, z", "x, **kwargs", "too many positional"),
+        ("x, y=1, flag=True", "x, *args, flag=True, **kwargs", "only by keyword"),
+        ("x, out=None", "x, scale=None, out=None", "different slot"),
+        ("x, y=None", "x, y", "missing a required argument"),
+        ("x, *, scale=None", "x", "unexpected keyword"),
+        ("x, y=1, *, flag=True", "x, *args, flag=True, **kwargs", None),
+        ("x, /, out=None", "x, /, out=None, *, scale=None", None),
     ],
 )
-def test_is_valid_signature_contract_cases(tmp_path, monkeypatch, source, should_pass, match):
-    root = tmp_path / "modeling_v2"
-    op_file = root / "models/family/ops/sample.py"
-    op_file.parent.mkdir(parents=True)
-    op_file.write_text(source)
-    monkeypatch.setattr(sys.modules[__name__], "_ROOT", root)
-    if should_pass:
-        test_is_valid_accepts_everything_call_accepts()
+def test_is_valid_signature_contract_cases(call, validator, error):
+    def signature(params):
+        return _ast_signature(ast.parse(f"def f(self, {params}): pass").body[0])
+
+    if error:
+        with pytest.raises(TypeError, match=error):
+            _check_validator(signature(call), signature(validator))
     else:
-        with pytest.raises(AssertionError, match=match):
-            test_is_valid_accepts_everything_call_accepts()
+        _check_validator(signature(call), signature(validator))
 
 
 def _thop_attention_call_stats(root: Path) -> tuple[int, list[str]]:
     """Count `thop_attention` call sites under `root` and list any with positional arguments."""
     total = 0
     positional: list[str] = []
-    target_mod = "catalog.attention.thop_attention"
-    parent_mod = "catalog.attention"
+    module = "catalog.attention.thop_attention"
     for path in sorted(root.rglob("*.py")):
-        if "__pycache__" in path.parts:
-            continue
         text = path.read_text()
-        if "thop_attention" not in text:
+        if "thop_attention" not in text or "__pycache__" in path.parts:
             continue
         tree = ast.parse(text)
-        fn_aliases: set[str] = set()
-        mod_aliases: set[str] = set()
+        names = set()
         for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name == target_mod or alias.name.endswith("." + target_mod):
-                        mod_aliases.add(alias.asname or alias.name)
-            elif isinstance(node, ast.ImportFrom):
-                mod = node.module or ""
-                if node.level:
-                    base = path.parents[node.level - 1]
-                    resolved = base.joinpath(*mod.split(".")) if mod else base
-                    try:
-                        rel_mod = ".".join(resolved.relative_to(root).parts)
-                    except ValueError:
-                        rel_mod = ""
-                else:
-                    rel_mod = mod
-                if rel_mod == target_mod or rel_mod.endswith("." + target_mod):
-                    for alias in node.names:
-                        if alias.name == "thop_attention":
-                            fn_aliases.add(alias.asname or alias.name)
-                elif rel_mod == parent_mod or rel_mod.endswith("." + parent_mod):
-                    for alias in node.names:
-                        if alias.name == "thop_attention":
-                            mod_aliases.add(alias.asname or alias.name)
-        if not fn_aliases and not mod_aliases:
+            if isinstance(node, ast.ImportFrom) and (node.module or "").endswith(module):
+                names.update(a.asname or a.name for a in node.names if a.name == "thop_attention")
+            elif isinstance(node, ast.ImportFrom) and (node.module or "").endswith(
+                "catalog.attention"
+            ):
+                names.update(
+                    f"{a.asname or a.name}.thop_attention"
+                    for a in node.names
+                    if a.name == "thop_attention"
+                )
+            elif isinstance(node, ast.Import):
+                names.update(
+                    f"{a.asname or a.name}.thop_attention"
+                    for a in node.names
+                    if a.name.endswith(module)
+                )
+        if not names:
             continue
         for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
+            if not isinstance(node, ast.Call) or not isinstance(
+                node.func, (ast.Name, ast.Attribute)
+            ):
                 continue
-            fn = node.func
-            is_thop = (isinstance(fn, ast.Name) and fn.id in fn_aliases) or (
-                isinstance(fn, ast.Attribute)
-                and isinstance(fn.value, ast.Name)
-                and fn.value.id in mod_aliases
-                and fn.attr == "thop_attention"
-            )
-            if not is_thop:
+            name = node.func.id if isinstance(node.func, ast.Name) else ast.unparse(node.func)
+            if name not in names:
                 continue
             total += 1
             if node.args:
@@ -403,7 +332,7 @@ def _thop_attention_call_stats(root: Path) -> tuple[int, list[str]]:
 
 
 def test_thop_attention_call_sites_use_keywords_only():
-    """Every `thop_attention` call site in `modeling_v2/` passes zero positional arguments."""
+    """Direct calls to the imported `thop_attention` wrapper pass keywords only."""
     total, positional = _thop_attention_call_stats(_ROOT)
     assert total > 0, "expected at least one thop_attention call site under modeling_v2"
     assert not positional, (

@@ -348,7 +348,7 @@ class Csa2OProjectionFp8In(OpWrapper):
         return (latent @ _dequant(wo_b, wo_b_scale).t()).to(torch.bfloat16)
 
     def is_valid(
-        self, data, scale, wo_a, wo_a_scale, wo_b, wo_b_sw, alpha, wo_b_scale=None, out=None
+        self, data, scale, wo_a, wo_a_scale, wo_b, wo_b_sw, alpha, out=None, *, wo_b_scale=None
     ) -> None:
         g, m, d = data.shape
         r = wo_a.shape[1]
