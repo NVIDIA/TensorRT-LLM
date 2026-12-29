@@ -15,6 +15,7 @@
 
 # Adapted from: https://raw.githubusercontent.com/sgl-project/sglang/d8fcbaa38da95201914a1277971044ee66837b26/python/sglang/srt/function_call/qwen3_coder_detector.py
 
+import functools
 import json
 import math
 import re
@@ -78,6 +79,8 @@ _CLOSED_PARAMETER = re.compile(r"<parameter=([^>]+)>(.*?)</parameter>", re.DOTAL
 
 # Tool names that the XML tool-call grammars accept.
 _TOOL_NAME = re.compile(r"[A-Za-z0-9_.-]+")
+# The opening of a call, up to its function name.
+_CALL_OPENING = re.compile(r"<tool_call>\s*<function=([^<>]*)>")
 # The text that closes a grammar-constrained call.
 _CALL_END = "</function>\n</tool_call>"
 # Schema keys that allow an empty argument list without parameter blocks.
@@ -92,6 +95,64 @@ _EMPTY_SCHEMA_KEYS = {
     "description",
     "$schema",
 }
+
+
+@functools.lru_cache(maxsize=256)
+def _parameter_grammar(tool_json: str) -> structural_tag.Format | ValueError:
+    """Compile the XML parameter grammar of one tool, given as JSON.
+
+    Returns the error instead of raising it, so that the cache keeps failures
+    too. The strict, forced and required paths each compile the same schemas.
+    """
+    tool_dict = json.loads(tool_json)
+    try:
+        return _compile_parameter_grammar(tool_dict)
+    except ValueError as exc:
+        return exc
+
+
+def _compile_parameter_grammar(tool_dict: dict[str, Any]) -> structural_tag.Format:
+    schema = tool_dict["function"].get("parameters") or {"type": "object"}
+    try:
+        jsonschema.validators.validator_for(schema).check_schema(schema)
+    except jsonschema.SchemaError as exc:
+        raise ValueError("Invalid tool parameter schema.") from exc
+    if schema.get("type") != "object":
+        raise ValueError("XML tool grammars need object parameter schemas.")
+    if schema.get("additionalProperties", False) is not False:
+        raise ValueError("XML tool grammars do not support additionalProperties.")
+    schema = {"properties": {}, **schema}
+    tool_dict["function"]["parameters"] = schema
+    try:
+        if not schema["properties"] and schema.keys() <= _EMPTY_SCHEMA_KEYS:
+            # Empty argument lists have no XML parameter blocks.
+            jsonschema.validate({}, schema)
+            return structural_tag.ConstStringFormat(value="")
+        # XGrammar's builtin Qwen3-Coder XML tool-call format.
+        template = xgrammar.get_builtin_structural_tag(
+            model="qwen_3_coder", tools=[tool_dict], reasoning=False
+        )
+        calls = cast(structural_tag.TriggeredTagsFormat, template.format)
+        parameters = str(
+            xgrammar.Grammar.from_structural_tag(
+                structural_tag.StructuralTag(format=calls.tags[0].content)
+            )
+        )
+    except (RuntimeError, jsonschema.ValidationError) as exc:
+        raise ValueError("Invalid or unsupported tool parameter schema.") from exc
+    # Allow spacing after XML parameter terminals while preserving
+    # the excluded delimiter in string-value dispatch rules.
+    parameters = "\n".join(
+        re.sub(
+            r'"(?:\\.|[^"\\])*"',
+            lambda match: match[0] + r" [ \t\r\n]*" if match[0] == '"</parameter>"' else match[0],
+            line,
+        )
+        if "::=" in line
+        else line
+        for line in parameters.splitlines()
+    )
+    return structural_tag.GrammarFormat(grammar=parameters)
 
 
 def _trim_wrapping_newlines(value: str) -> str:
@@ -276,49 +337,11 @@ class Qwen3CoderToolParser(BaseToolParser):
         cannot express it as XML parameter blocks.
         """
         tool_dict = tool.model_dump(exclude_none=True)
-        schema = tool_dict["function"].get("parameters") or {"type": "object"}
-        try:
-            jsonschema.validators.validator_for(schema).check_schema(schema)
-        except jsonschema.SchemaError as exc:
-            raise ValueError("Invalid tool parameter schema.") from exc
-        if schema.get("type") != "object":
-            raise ValueError("XML tool grammars need object parameter schemas.")
-        if schema.get("additionalProperties", False) is not False:
-            raise ValueError("XML tool grammars do not support additionalProperties.")
-        schema = {"properties": {}, **schema}
-        tool_dict["function"]["parameters"] = schema
-        try:
-            if not schema["properties"] and schema.keys() <= _EMPTY_SCHEMA_KEYS:
-                # Empty argument lists have no XML parameter blocks.
-                jsonschema.validate({}, schema)
-                return structural_tag.ConstStringFormat(value="")
-            # XGrammar's builtin Qwen3-Coder XML tool-call format.
-            template = xgrammar.get_builtin_structural_tag(
-                model="qwen_3_coder", tools=[tool_dict], reasoning=False
-            )
-            calls = cast(structural_tag.TriggeredTagsFormat, template.format)
-            parameters = str(
-                xgrammar.Grammar.from_structural_tag(
-                    structural_tag.StructuralTag(format=calls.tags[0].content)
-                )
-            )
-        except (RuntimeError, jsonschema.ValidationError) as exc:
-            raise ValueError("Invalid or unsupported tool parameter schema.") from exc
-        # Allow spacing after XML parameter terminals while preserving
-        # the excluded delimiter in string-value dispatch rules.
-        parameters = "\n".join(
-            re.sub(
-                r'"(?:\\.|[^"\\])*"',
-                lambda match: match[0] + r" [ \t\r\n]*"
-                if match[0] == '"</parameter>"'
-                else match[0],
-                line,
-            )
-            if "::=" in line
-            else line
-            for line in parameters.splitlines()
-        )
-        return structural_tag.GrammarFormat(grammar=parameters)
+        # Keep the key order: the grammar writes parameters in schema order.
+        result = _parameter_grammar(json.dumps(tool_dict))
+        if isinstance(result, ValueError):
+            raise ValueError(str(result))
+        return result
 
     def _lenient_parameter_format(self, tool: Tool) -> structural_tag.Format:
         """Return the parameter grammar of ``tool``, or free text if it has none."""
@@ -384,8 +407,13 @@ class Qwen3CoderToolParser(BaseToolParser):
         """
         if not tools or not any(tool.function.strict for tool in tools):
             return None
+        names = [tool.function.name for tool in tools]
         try:
-            self._check_tool_names([tool.function.name for tool in tools])
+            self._check_tool_names(names)
+            if len(set(names)) != len(names):
+                # Two tags with one name would let a call to a strict tool
+                # take the free-text branch of the other tool.
+                raise ValueError("Tool names must be unique.")
         except ValueError as exc:
             logger.warning(f"Strict tools are not constrained: {exc}")
             return None
@@ -418,6 +446,35 @@ class Qwen3CoderToolParser(BaseToolParser):
         tag = self._call_tag(tool.function.name, self._lenient_parameter_format(tool))
         body = structural_tag.TagFormat(begin="", content=tag.content, end=tag.end)
         return tag.begin, body.model_dump(mode="json", exclude_none=True)
+
+    def constrained_tool_names(self, tools: list[Tool], *, forced: bool = False) -> frozenset[str]:
+        """Return the names of the tools whose parameters the XML grammar constrains.
+
+        These are the strict tools, or every tool in ``tools`` if ``forced``
+        is set, whose schema has an XML grammar. Tools that fall back to
+        free text are not included.
+        """
+        names = set()
+        for tool in tools:
+            if not (forced or tool.function.strict):
+                continue
+            try:
+                self._parameter_format(tool)
+            except ValueError:
+                continue
+            names.add(tool.function.name)
+        return frozenset(names)
+
+    def _constrained(self, name: str | None) -> bool:
+        """Whether a grammar constrains the calls to the tool ``name``."""
+        return self.grammar_constrained or (
+            name is not None and name in self.grammar_constrained_tools
+        )
+
+    def _call_name(self, text: str, start: int) -> str | None:
+        """Return the function name of the call that opens at ``start``, if it is complete."""
+        match = _CALL_OPENING.match(text, start)
+        return match.group(1).strip() if match else None
 
     def detect_and_parse(self, text: str, tools: list[Tool]) -> StreamingParseResult:
         normal, calls = self._extract(text, tools)
@@ -473,8 +530,11 @@ class Qwen3CoderToolParser(BaseToolParser):
             if not self._function_name_sent:
                 # Look for function name pattern: <function=name>
                 function_match = re.search(r"<function=([^<>]*)>", self._buf)
+                constrained = self._constrained(
+                    function_match.group(1).strip() if function_match else None
+                )
                 end_pos = self._find_closing_tag(
-                    self._buf, self.tool_call_end_token, complete=complete
+                    self._buf, self.tool_call_end_token, complete=complete, constrained=constrained
                 )
                 if end_pos != -1 and (function_match is None or end_pos < function_match.start()):
                     # Drop malformed <tool_call>...</tool_call> without <function=...>.
@@ -490,6 +550,7 @@ class Qwen3CoderToolParser(BaseToolParser):
                             self.tool_call_end_token,
                             function_match.end(),
                             complete=complete,
+                            constrained=constrained,
                         )
                         if end_pos == -1:
                             # Keep the call buffered until all its markup can be discarded.
@@ -537,8 +598,9 @@ class Qwen3CoderToolParser(BaseToolParser):
                 # Process parameters and get any calls to emit
                 param_config = self._get_arguments_config(self._current_function_name, tools)
                 # A single increment can contain several calls. Parse only this call's body.
+                constrained = self._constrained(self._current_function_name)
                 end_pos = self._find_closing_tag(
-                    self._buf, self.tool_call_end_token, complete=complete
+                    self._buf, self.tool_call_end_token, complete=complete, constrained=constrained
                 )
                 body = self._buf if end_pos == -1 else self._buf[:end_pos]
                 if end_pos != -1:
@@ -546,6 +608,7 @@ class Qwen3CoderToolParser(BaseToolParser):
                         self._buf[: end_pos + len(self.tool_call_end_token)],
                         "</function>",
                         complete=True,
+                        constrained=constrained,
                     )
                     if function_end != -1:
                         body = self._buf[:function_end]
@@ -664,7 +727,13 @@ class Qwen3CoderToolParser(BaseToolParser):
         self.current_tool_name_sent = False
 
     def _find_closing_tag(
-        self, text: str, end_token: str, start: int = 0, *, complete: bool = False
+        self,
+        text: str,
+        end_token: str,
+        start: int = 0,
+        *,
+        complete: bool = False,
+        constrained: bool | None = None,
     ) -> int:
         """Find an outer closer, recovering unclosed parameters in unconstrained output.
 
@@ -672,8 +741,11 @@ class Qwen3CoderToolParser(BaseToolParser):
         in unconstrained output. Constrained output keeps that markup as literal
         argument text. A final call can recover only when no parameter closer remains;
         when its function also lacks ``</function>``, the unclosed parameter ends
-        at a tool-call closer that ends the text.
+        at a tool-call closer that ends the text. ``constrained`` says whether a
+        grammar constrains this call; it defaults to ``grammar_constrained``.
         """
+        if constrained is None:
+            constrained = self.grammar_constrained
         cursor = start
         while True:
             end = text.find(end_token, cursor)
@@ -681,7 +753,7 @@ class Qwen3CoderToolParser(BaseToolParser):
             if end == -1 or parameter == -1 or end < parameter:
                 return end
             parameter_end = text.find("</parameter>", parameter)
-            if not self.grammar_constrained:
+            if not constrained:
                 limit = parameter_end if parameter_end != -1 else len(text)
                 for boundary in re.finditer(r"</function>\s*</tool_call>", text[parameter:limit]):
                     boundary_start = parameter + boundary.start()
@@ -697,7 +769,7 @@ class Qwen3CoderToolParser(BaseToolParser):
                 last = text.rfind(end_token)
                 if (
                     complete
-                    and not self.grammar_constrained
+                    and not constrained
                     and end_token == self.tool_call_end_token
                     and not text[last + len(end_token) :].strip()
                 ):
@@ -717,7 +789,13 @@ class Qwen3CoderToolParser(BaseToolParser):
                 normal_parts.append(text[cursor:])
                 break
             normal_parts.append(text[cursor:s])
-            e = self._find_closing_tag(text, self.tool_call_end_token, s, complete=complete)
+            e = self._find_closing_tag(
+                text,
+                self.tool_call_end_token,
+                s,
+                complete=complete,
+                constrained=self._constrained(self._call_name(text, s)),
+            )
             if e == -1:
                 normal_parts.append(text[s:])
                 break
@@ -732,7 +810,13 @@ class Qwen3CoderToolParser(BaseToolParser):
         while match := re.search(r"<function=([^<>]*)>", block[cursor:]):
             fname = match.group(1).strip()
             body_start = cursor + match.end()
-            body_end = self._find_closing_tag(block, "</function>", body_start, complete=True)
+            body_end = self._find_closing_tag(
+                block,
+                "</function>",
+                body_start,
+                complete=True,
+                constrained=self._constrained(fname),
+            )
             if body_end == -1:
                 # Without </function>, the body ends where the tool call does.
                 body_end = len(block)
@@ -764,7 +848,7 @@ class Qwen3CoderToolParser(BaseToolParser):
         Grammar-constrained output closes every parameter, so there a value
         runs to its closing tag and may hold parameter markup as literal text.
         """
-        if self.grammar_constrained:
+        if self._constrained(func_name):
             return {
                 match.group(1).strip(): _trim_wrapping_newlines(match.group(2))
                 for match in _CLOSED_PARAMETER.finditer(body)

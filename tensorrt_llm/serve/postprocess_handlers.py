@@ -134,11 +134,18 @@ class ChatPostprocArgs(PostprocArgs):
     reasoning_parser: Optional[str] = None
     tool_parser: Optional[str] = None
     tool_parser_grammar_constrained: bool = False
+    # Tools whose calls the tool parser's own grammar constrains (strict
+    # tools, or the tool of a named tool_choice). Calls to other tools keep
+    # the parser's recovery of malformed markup.
+    tool_parser_constrained_tools: frozenset[str] = frozenset()
     # The call opening the server wrote into the prompt for a named
     # tool_choice whose grammar is the parser's own markup (see
     # ``BaseToolParser.build_forced_structural_tag``). The output continues
     # that call, so the tool parser reads the prefix before the output.
     forced_call_prefix: Optional[str] = None
+    # Outputs whose parser has read ``forced_call_prefix``. The prefix waits
+    # for the first output text, so an empty output reports no call.
+    forced_call_prefix_sent: dict[int, bool] = field(default_factory=dict)
     # Stops the server added to end generation after the first tool call
     # (parallel_tool_calls=false). The client did not ask for them, so a
     # generation they end reports no stop_reason.
@@ -349,18 +356,24 @@ def apply_tool_parser(args: ChatPostprocArgs,
                       streaming: bool,
                       finished: bool = False) -> Tuple[str, List[ToolCallItem]]:
     tool_parser = None
+    prefixed = False
     tools = args.tools
     if args.tool_parser is not None and tools is not None:
         if output_index not in args.tool_parser_dict:
             args.tool_parser_dict[
                 output_index] = ToolParserFactory.create_tool_parser(
                     args.tool_parser,
-                    grammar_constrained=args.tool_parser_grammar_constrained)
-            if args.forced_call_prefix is not None:
-                # The first text this parser reads continues the call that
-                # the prompt opened.
-                text = args.forced_call_prefix + text
+                    grammar_constrained=args.tool_parser_grammar_constrained,
+                    grammar_constrained_tools=args.tool_parser_constrained_tools
+                )
         tool_parser = args.tool_parser_dict[output_index]
+        if (args.forced_call_prefix is not None and text
+                and not args.forced_call_prefix_sent.get(output_index, False)):
+            # The first text this parser reads continues the call that the
+            # prompt opened.
+            args.forced_call_prefix_sent[output_index] = True
+            prefixed = True
+            text = args.forced_call_prefix + text
 
     if tool_parser is not None and tools is not None:
         if not streaming:
@@ -378,6 +391,11 @@ def apply_tool_parser(args: ChatPostprocArgs,
             # never surface tool calls.
             return result.normal_text, []
         normal_text, calls = result.normal_text, result.calls
+        if (prefixed and not streaming
+                and normal_text.startswith(args.forced_call_prefix)):
+            # The call did not close (truncated output). The prefix is the
+            # server's text, not the model's, so keep it out of the content.
+            normal_text = normal_text[len(args.forced_call_prefix):]
         if result.calls:
             args.has_tool_call[output_index] = True
         if not streaming:

@@ -4,7 +4,7 @@
 import json
 import re
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
 from partial_json_parser.core.exceptions import MalformedJSON, PartialJSON
 from partial_json_parser.core.options import Allow
@@ -88,6 +88,9 @@ class BaseToolParser(ABC):
 
     def __init__(self):
         self.grammar_constrained: bool = False
+        # Tools whose calls a grammar constrains, when only some are (see
+        # ``constrained_tool_names``). ``grammar_constrained`` covers all tools.
+        self.grammar_constrained_tools: FrozenSet[str] = frozenset()
         # Streaming state management
         # Buffer for accumulating incomplete patterns that arrive across multiple streaming chunks
         self._buffer = ""
@@ -597,6 +600,20 @@ class BaseToolParser(ABC):
         cannot be forced.
         """
         return None
+
+    def constrained_tool_names(self,
+                               tools: List[Tool],
+                               *,
+                               forced: bool = False) -> FrozenSet[str]:
+        """Return the names of the tools whose calls this parser's grammar constrains.
+
+        Covers the grammars of ``build_strict_structural_tag_format`` (the
+        strict tools in ``tools``) and, if ``forced`` is set, of
+        ``build_forced_structural_tag`` (every tool in ``tools``). The
+        post-processor parses calls to these tools as grammar-constrained
+        output. The default is no tools.
+        """
+        return frozenset()
 
     def forced_call_prefix(self, name: str) -> str:
         """Text that comes before `structure_info()(name).begin` in a call.

@@ -530,6 +530,16 @@ def _build_tool_strict_guided_decoding_params(
         return None
 
     parser = tool_parser_cls()
+    if guided_decoding_backend not in (None, "xgrammar"):
+        # Structural tags need xgrammar; other backends reject them in the
+        # engine.
+        logger.warning_once(
+            f"Strict tools need guided_decoding_backend='xgrammar' (got "
+            f"{guided_decoding_backend!r}); tool calls are not constrained.",
+            key=("strict_tools_non_xgrammar", tool_parser_name,
+                 guided_decoding_backend),
+        )
+        return None
     # Parsers whose wire format can't be expressed through structure_info
     # triples (kimi_k3 XTML) provide a complete format themselves.
     custom_format = parser.build_strict_structural_tag_format(
@@ -596,7 +606,11 @@ def _parser_extracts_forced_tool_calls(tool_parser_name) -> bool:
                 and getattr(parser_cls, "extracts_forced_tool_calls", False))
 
 
-def _build_forced_tool_call_decoding(tools, tool_parser_name, forced_tool_name):
+def _build_forced_tool_call_decoding(tools,
+                                     tool_parser_name,
+                                     forced_tool_name,
+                                     *,
+                                     guided_decoding_backend="xgrammar"):
     r"""Build the begin-prefix and guided-decoding params for a named tool_choice.
 
     OpenAI / Azure spec: ``tool_choice={"type":"function","function":{"name":"X"}}``
@@ -618,10 +632,16 @@ def _build_forced_tool_call_decoding(tools, tool_parser_name, forced_tool_name):
     ``tool_calls`` entry — the raw model output is the JSON arguments
     string of the forced function call.
 
+    A parser whose call bodies are not JSON (qwen3_coder) instead supplies
+    the call opening and a structural tag for the rest of the call (see
+    ``BaseToolParser.build_forced_structural_tag``). Only the xgrammar
+    backend supports structural tags.
+
     Raises:
         ValueError: if ``tools`` is empty, ``tool_parser_name`` is unset, the
             parser is not registered, the parser does not support structural
-            tags, or ``forced_tool_name`` is not in ``tools``.
+            tags, ``forced_tool_name`` is not in ``tools``, or the parser's
+            structural tag needs a backend other than ``guided_decoding_backend``.
     """
     if not tools:
         raise ValueError("tool_choice requires a named function "
@@ -651,6 +671,11 @@ def _build_forced_tool_call_decoding(tools, tool_parser_name, forced_tool_name):
     # tells these apart from the JSON path by ``guided.structural_tag``.
     forced_markup = parser.build_forced_structural_tag(forced_tool)
     if forced_markup is not None:
+        if guided_decoding_backend != "xgrammar":
+            raise ValueError(
+                f"tool_choice with a named function for tool parser "
+                f"'{tool_parser_name}' requires guided_decoding_backend="
+                f"'xgrammar' (got {guided_decoding_backend!r}).")
         begin_prefix, stag_format = forced_markup
         resp_format = ResponseFormat(type="structural_tag", format=stag_format)
         return begin_prefix, GuidedDecodingParams(
@@ -2863,6 +2888,9 @@ class OpenAIServer:
             forced_tool_name = None
             forced_tool_begin_prefix = None
             forced_call_prefix = None
+            # Tools whose calls the parser's own grammar constrains; the
+            # post-processor parses them as constrained output.
+            constrained_tools: frozenset[str] = frozenset()
             if forced_tool_decoding is None and isinstance(
                     request.tool_choice, ChatCompletionNamedToolChoiceParam):
                 if not request.tools:
@@ -2956,8 +2984,11 @@ class OpenAIServer:
                         try:
                             forced_tool_begin_prefix, forced_guided = (
                                 _build_forced_tool_call_decoding(
-                                    request.tools, self.tool_parser,
-                                    forced_tool_name))
+                                    request.tools,
+                                    self.tool_parser,
+                                    forced_tool_name,
+                                    guided_decoding_backend=self.generator.args.
+                                    guided_decoding_backend))
                         except ValueError as e:
                             raise InvalidRequestError(message=str(e)) from e
                         sampling_params.guided_decoding = forced_guided
@@ -2965,6 +2996,13 @@ class OpenAIServer:
                             # The output continues the call markup in the
                             # prefix, so the tool parser reads it.
                             forced_call_prefix = forced_tool_begin_prefix
+                            constrained_tools = ToolParserFactory.create_tool_parser(
+                                self.tool_parser).constrained_tool_names(
+                                    [
+                                        tool for tool in request.tools if
+                                        tool.function.name == forced_tool_name
+                                    ],
+                                    forced=True)
                     elif request.tool_choice != "none":
                         # Strict-tools path: structural tags with triggered_tags
                         # semantics; the parser may supply a default for omitted strict.
@@ -2995,6 +3033,9 @@ class OpenAIServer:
                                 guided_decoding_backend=guided_backend)
                         if strict_guided is not None:
                             sampling_params.guided_decoding = strict_guided
+                            constrained_tools = ToolParserFactory.create_tool_parser(
+                                self.tool_parser).constrained_tool_names(
+                                    all_tools)
             elif forced_tool_name is not None:
                 # tools were provided but the server has no tool_parser configured.
                 raise InvalidRequestError(
@@ -3028,6 +3069,7 @@ class OpenAIServer:
             postproc_args = ChatPostprocArgs.from_request(request)
             postproc_args.single_call_stops = single_call_stops
             postproc_args.forced_call_prefix = forced_call_prefix
+            postproc_args.tool_parser_constrained_tools = constrained_tools
             self._apply_spec_decode_stats_opt_in(postproc_args)
             # Some models' prompt-token accounting excludes trailing rendered
             # tokens (kimi_k3: the generation channel opener); the model still
