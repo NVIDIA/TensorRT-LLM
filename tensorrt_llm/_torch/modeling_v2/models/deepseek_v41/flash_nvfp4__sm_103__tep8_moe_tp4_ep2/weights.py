@@ -26,15 +26,16 @@ import math
 import torch
 
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_o_projection import (
-    requantize_block128,
-)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_table.table import (
     table_share_key,
 )
+from tensorrt_llm._torch.modules.shared_expert_scales import (
+    dequant_shared_block32,
+    requantize_shared_block128,
+)
 from tensorrt_llm.logger import logger
 
-from ..loaders import BLOCK, dequant_block32, load_attention, load_experts, release_consumed
+from ..loaders import BLOCK, load_attention, load_experts, release_consumed
 
 _TILE_K = 32  # the MoE runner's intermediate alignment (stock's NVFP4 TRTLLM-Gen `weight_alignment`): 576 stays 576
 
@@ -109,8 +110,8 @@ def load_shared_expert(se, weights: dict, prefix: str, device, tp: int, rank: in
                 "expert is E4M3 in the checkpoint)"
             )
         # as stock: dequantized on the GPU, requantized on the host (no load-time device temporaries left in the cache)
-        q, tiles = requantize_block128(
-            dequant_block32(t, weights[prefix + f"{w}.scale"].to(device)).cpu()
+        q, tiles = requantize_shared_block128(
+            dequant_shared_block32(t, weights[prefix + f"{w}.scale"].to(device)).cpu()
         )
         q, codes, tiles = (
             q.to(device),

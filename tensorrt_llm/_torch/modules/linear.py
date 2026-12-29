@@ -1693,6 +1693,13 @@ class FP8RowwiseLinearMethod(UnquantizedLinearMethod):
                                   shard_offset, shard_size)
 
 
+def _shared_tile_scale(module: Linear, scale: torch.Tensor) -> torch.Tensor:
+    if getattr(module, "pack_shared_ue8m0_tiles", False):
+        from .shared_expert_scales import decode_scales
+        return decode_scales(scale)
+    return scale
+
+
 class FP8BlockScalesLinearMethod(UnquantizedLinearMethod):
 
     # fp8_block_scaling_gemm does not support writing into an NCCL window buffer.
@@ -1945,7 +1952,8 @@ class FP8BlockScalesLinearMethod(UnquantizedLinearMethod):
                 full_weight_scale = full_weight_scale.squeeze(1).squeeze(-1)
 
             weight_scale = module.load_shard(full_weight_scale, scale_span=128)
-            copy_weight(module.weight_scale, weight_scale)
+            copy_weight(module.weight_scale,
+                        _shared_tile_scale(module, weight_scale))
         if "input_scale" in weights[0]:
             copy_weight(module.input_scale, weights[0]["input_scale"])
             module.inv_input_scale.data = 1.0 / module.input_scale
@@ -2027,14 +2035,25 @@ class FP8BlockScalesLinearMethod(UnquantizedLinearMethod):
         for shard_key, scale in zip(processed_mapping.keys(), scales):
             if scale is not None:
                 shard_offset, shard_size = processed_mapping[shard_key]
-                copy_weight_shard(module.weight_scale, scale, shard_offset,
-                                  shard_size)
+                copy_weight_shard(module.weight_scale,
+                                  _shared_tile_scale(module, scale),
+                                  shard_offset, shard_size)
 
     def transform_weights(self, module: Linear) -> None:
         super().transform_weights(module)
+
+        def normalized_tiles():
+            if getattr(module, "pack_shared_ue8m0_tiles", False):
+                from .shared_expert_scales import prepare_shared_tiles
+                return prepare_shared_tiles(module.weight, module.weight_scale)
+            return resmooth_to_fp8_e8m0(module.weight, module.weight_scale)
+
         if _fp8_block_scales_uses_cute_dsl_sm107(module):
-            weight, weight_scale = resmooth_to_fp8_e8m0(module.weight,
-                                                        module.weight_scale)
+            weight, weight_scale = normalized_tiles()
+            if (getattr(module, "pack_shared_ue8m0_tiles", False)
+                    and not weight.is_meta and not weight.is_cuda):
+                # The interleave op consumes CUDA scales even on a host-staged load.
+                weight, weight_scale = weight.cuda(), weight_scale.cuda()
             if _uses_fp8_small_m_gemm(module):
                 _set_weight_scale_block128(module, weight_scale)
             transformed_scale = transform_k128_scales_to_cutedsl_mxfp8_layout(
@@ -2058,8 +2077,7 @@ class FP8BlockScalesLinearMethod(UnquantizedLinearMethod):
         if not (use_deep_gemm_layout or use_indexer_q_cutedsl_layout
                 or round_to_ue8m0):
             return
-        weight, weight_scale = resmooth_to_fp8_e8m0(module.weight,
-                                                    module.weight_scale)
+        weight, weight_scale = normalized_tiles()
         if use_deep_gemm_layout and _uses_fp8_small_m_gemm(module):
             # The small-M kernel reads the power-of-two 128x128 scales as FP32.
             _set_weight_scale_block128(module, weight_scale)

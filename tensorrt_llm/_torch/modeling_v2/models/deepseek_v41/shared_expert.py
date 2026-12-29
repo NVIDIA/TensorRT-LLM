@@ -13,8 +13,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.shared_expert_f
     shared_expert_fp8_deep_gemm,
     shared_expert_fp8_deep_gemm_prequant,
 )
-
-from .loaders import dequant_block32
+from tensorrt_llm._torch.modules.shared_expert_scales import dequant_shared_block32
 
 
 class SharedExpertFp8(nn.Module):
@@ -58,7 +57,7 @@ def load_shared_expert_fp8(shared: SharedExpertFp8, weights: dict, prefix: str, 
     """Fill `shared` from `<prefix>shared_experts.{w1,w2,w3}.{weight,scale}`: block-32 FP8 dequantized, then
     requantized to 128x128 FP8 tiles (`w1 | w3` stacked as the gate-up GEMM), as stock's loader does."""
     sh = {
-        w: dequant_block32(
+        w: dequant_shared_block32(
             weights[prefix + f"shared_experts.{w}.weight"].to(device),
             weights[prefix + f"shared_experts.{w}.scale"].to(device),
         )
@@ -71,3 +70,10 @@ def load_shared_expert_fp8(shared: SharedExpertFp8, weights: dict, prefix: str, 
         q, sc = requantize_block128(src)
         getattr(shared, wq).data.copy_(q)
         getattr(shared, sq).data.copy_(sc)
+    # Refit refreshes any scales already referenced by a captured graph.
+    for cached, q, scale in (
+        (shared.sf13, shared.w13, shared.s13),
+        (shared.sf2, shared.w2, shared.s2),
+    ):
+        if cached is not None:
+            cached.copy_(deep_gemm_weight_scale(scale, *q.shape))

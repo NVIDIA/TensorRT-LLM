@@ -23,9 +23,6 @@ draft stages are loaded by the engine's draft-model loader).
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_o_projection import (
-    requantize_block128,
-)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_table.table import (
     table_share_key,
 )
@@ -36,9 +33,13 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.megamoe_pack_ex
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.megamoe_shared_expert import (
     megamoe_pack_shared_expert,
 )
+from tensorrt_llm._torch.modules.shared_expert_scales import (
+    dequant_shared_block32,
+    requantize_shared_block128,
+)
 from tensorrt_llm.logger import logger
 
-from ..loaders import SF_BLOCK, dequant_block32, load_attention, load_experts, release_consumed
+from ..loaders import SF_BLOCK, load_attention, load_experts, release_consumed
 from ..shared_expert import load_shared_expert_fp8
 
 _REQUANT_BLOCK = 128  # the engine's requantized tile edge (shared expert, grouped wo_a)
@@ -157,10 +158,10 @@ def load_megamoe_shared(moe, weights: dict, prefix: str, device) -> None:
     got = {}
     for w in ("w1", "w3", "w2"):
         scale = weights[f"{prefix}shared_experts.{w}.scale"].to(device)
-        if scale.element_size() == 1:  # UE8M0 in any 1-byte dtype: the byte `e` means 2**(e-127)
-            scale = torch.exp2(scale.view(torch.uint8).float() - 127.0)
-        dense = dequant_block32(weights[f"{prefix}shared_experts.{w}.weight"].to(device), scale)
-        q, scale = requantize_block128(dense)
+        dense = dequant_shared_block32(
+            weights[f"{prefix}shared_experts.{w}.weight"].to(device), scale
+        )
+        q, scale = requantize_shared_block128(dense)
         got[w] = (
             q,
             ((scale.view(torch.int32) >> 23) & 0xFF).to(torch.uint8),

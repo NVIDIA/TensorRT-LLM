@@ -22,28 +22,13 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from ..activation.clamped_swiglu import clamped_swiglu
 
 _BLOCK = 128
-_E4M3_MAX = 448.0
-
-
-def _pow2_tile_scale(amax: torch.Tensor) -> torch.Tensor:
-    """Per-tile multiplier `S = 2**ceil(log2(amax / 448))` (1 for an all-zero tile)."""
-    ratio = amax / _E4M3_MAX
-    return torch.where(ratio > 0, torch.exp2(torch.ceil(torch.log2(ratio))), torch.ones_like(ratio))
 
 
 def requantize_block128(weight: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-    """A dense `[M, N]` weight (any float dtype) -> `(E4M3 [M, N], fp32 [M/128, N/128] multipliers)`, `w ~= q * S`.
+    """Use the shared K128 encoding before any backend-specific packing."""
+    from tensorrt_llm._torch.modules.shared_expert_scales import requantize_shared_block128
 
-    A setup helper, not an entry (stock's `_requantize_block128`).
-    """
-    m, n = weight.shape
-    tm, tn = -(-m // _BLOCK), -(-n // _BLOCK)
-    w = torch.nn.functional.pad(weight.float(), (0, tn * _BLOCK - n, 0, tm * _BLOCK - m))
-    scale = _pow2_tile_scale(w.reshape(tm, _BLOCK, tn, _BLOCK).abs().amax(dim=(1, 3)))
-    q = (w / scale.repeat_interleave(_BLOCK, 0).repeat_interleave(_BLOCK, 1))[:m, :n].to(
-        torch.float8_e4m3fn
-    )
-    return q.contiguous(), scale.contiguous()
+    return requantize_shared_block128(weight)
 
 
 def _dequant(q: torch.Tensor, s: torch.Tensor) -> torch.Tensor:

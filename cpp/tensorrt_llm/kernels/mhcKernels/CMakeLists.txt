@@ -42,6 +42,7 @@ endif()
 # (PLACEHOLDER_KERNELS) when sm_103 is not in the build target list.
 set(SRC_SM103_CU sm103MhcKernels.cu sm103LowMRouter.cu sm103NormQuantKernels.cu)
 add_library(mhcSm103Kernels_src OBJECT ${SRC_SM103_CU})
+target_sources(mhcSm103Kernels_src PRIVATE sm103LowMGateUp.cu)
 set_cuda_architectures(mhcSm103Kernels_src 103)
 set_property(TARGET mhcSm103Kernels_src PROPERTY POSITION_INDEPENDENT_CODE ON)
 set_property(TARGET mhcSm103Kernels_src PROPERTY CUDA_RESOLVE_DEVICE_SYMBOLS ON)

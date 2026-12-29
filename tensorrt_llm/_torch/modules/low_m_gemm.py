@@ -1570,7 +1570,11 @@ def _is_bf16_value(value: float) -> bool:
     """Whether ``value`` (rounded to FP32) is exactly a BF16 value."""
     import struct
 
-    return not struct.unpack("<I", struct.pack("<f", value))[0] & 0xFFFF
+    try:
+        bits = struct.unpack("<I", struct.pack("<f", value))[0]
+    except OverflowError:
+        return False
+    return 0 < bits < 0x7F800000 and not bits & 0xFFFF
 
 
 def swiglu_out_supported(m: int, k: int, weight: torch.Tensor, limit: Optional[float]) -> bool:
@@ -1679,14 +1683,14 @@ def bf16_lowm_linear(
     return out if rows == m else out[:m]
 
 
-def mxfp8_linear_scale(module: torch.nn.Module) -> Optional[torch.Tensor]:
+def mxfp8_linear_scale(module: torch.nn.Module, *, refresh: bool = False) -> Optional[torch.Tensor]:
     """Linear [N, K/32] UE8M0 scales of an MXFP8 ``Linear`` (cached on the module).
 
     The CUTLASS path stores the scales swizzled; this undoes it once. Returns
     None while a CUDA graph is being captured and the cache is cold.
     """
     cached = getattr(module, "_lowm_scale_lin", None)
-    if cached is not None:
+    if cached is not None and not refresh:
         return cached
     if torch.cuda.is_current_stream_capturing():
         return None
@@ -1699,6 +1703,13 @@ def mxfp8_linear_scale(module: torch.nn.Module) -> Optional[torch.Tensor]:
         from ..utils import unswizzle_sf
 
         lin = unswizzle_sf(scale, n, k, 32)[:n, : k // 32].contiguous()
+    if cached is not None:
+        # Refit must preserve the address that captured projections read.
+        if cached.shape != lin.shape or cached.dtype != lin.dtype or cached.device != lin.device:
+            raise ValueError("Refit changed the layout of the cached MXFP8 scales")
+        with torch.inference_mode():
+            cached.copy_(lin)
+        return cached
     module._lowm_scale_lin = lin
     return lin
 

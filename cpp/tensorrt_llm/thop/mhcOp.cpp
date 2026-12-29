@@ -21,6 +21,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <algorithm>
 #include <c10/cuda/CUDAGuard.h>
+#include <cmath>
 #include <cstdint>
 #include <torch/extension.h>
 
@@ -281,6 +282,36 @@ torch::Tensor lowMRouterOp(torch::Tensor const& x, torch::Tensor const& weight)
 bool mhcSm103SupportedOp()
 {
     return sm103::isSupported();
+}
+
+torch::Tensor lowMGateUpOp(
+    torch::Tensor const& x, torch::Tensor const& weight, torch::Tensor const& scales, double limit)
+{
+    TORCH_CHECK(weight.dim() == 2 && (weight.size(0) == 640 || weight.size(0) == 768),
+        "Expected a gate-up weight with 640 or 768 rows");
+    int const channels = static_cast<int>(weight.size(0));
+    TORCH_CHECK(x.is_cuda() && x.dim() == 2 && (x.size(0) == 2 || x.size(0) == 6) && x.size(1) == 5120
+            && x.scalar_type() == at::kBFloat16 && x.is_contiguous()
+            && reinterpret_cast<uintptr_t>(x.data_ptr()) % 32 == 0,
+        "SM103 low-M requires 32-byte aligned contiguous CUDA BF16 [2 or 6,5120]");
+    TORCH_CHECK(weight.device() == x.device() && weight.is_contiguous() && weight.scalar_type() == at::kFloat8_e4m3fn
+            && weight.sizes() == at::IntArrayRef({channels, 5120})
+            && reinterpret_cast<uintptr_t>(weight.data_ptr()) % 16 == 0,
+        "Invalid SM103 low-M weight");
+    c10::cuda::CUDAGuard const guard(x.device());
+    TORCH_CHECK(sm103::isSupported(), "The low-M gate-up projection requires SM103");
+    TORCH_CHECK(scales.device() == x.device() && scales.is_contiguous() && scales.scalar_type() == at::kByte
+            && scales.sizes() == at::IntArrayRef({channels, 160}),
+        "Expected linear UE8M0 scales with 160 columns per weight row");
+    float const fp32Limit = static_cast<float>(limit);
+    TORCH_CHECK(fp32Limit > 0 && std::isfinite(fp32Limit) && static_cast<float>(at::BFloat16(fp32Limit)) == fp32Limit,
+        "Expected a positive BF16 SwiGLU limit");
+    auto out = torch::empty({x.size(0), channels / 2}, x.options());
+    sm103::launchGateUpSm103(static_cast<__nv_bfloat16 const*>(x.data_ptr()),
+        static_cast<uint8_t const*>(weight.data_ptr()), scales.data_ptr<uint8_t>(),
+        static_cast<__nv_bfloat16*>(out.data_ptr()), static_cast<int>(x.size(0)), channels / 2, fp32Limit,
+        at::cuda::getCurrentCUDAStream());
+    return out;
 }
 
 void mhcCoefSm103Op(torch::Tensor residual, torch::Tensor weight, torch::Tensor scale, torch::Tensor base,
@@ -613,6 +644,7 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
         "Tensor(a!) pre_out, Tensor(b!) post_out, Tensor(c!) comb_out, "
         "int sinkhorn_iters, float rms_eps, float hc_eps, float sinkhorn_eps, "
         "float post_mult, bool use_pdl=True, bool release_after_wait=False) -> ()");
+    m.def("low_m_gate_up_sm103(Tensor x, Tensor weight, Tensor scales, float limit) -> Tensor");
     m.def(
         "mhc_post_collapse_norm_sm103("
         "Tensor x, Tensor res, Tensor post, Tensor comb, Tensor pre, Tensor weight, "
@@ -647,6 +679,7 @@ TORCH_LIBRARY_IMPL(trtllm, CUDA, m)
     m.impl("mhc_fused_hc", &mhcFusedHcOp);
     m.impl("low_m_router_sm103", &lowMRouterOp);
     m.impl("mhc_coef_sm103", &mhcCoefSm103Op);
+    m.impl("low_m_gate_up_sm103", &lowMGateUpOp);
     m.impl("mhc_post_collapse_norm_sm103", &mhcPostCollapseNormSm103Op);
     m.impl("mhc_rms_norm_mxfp8_1280_sm103", &mhcRmsNormMxfp81280Sm103Op);
     m.impl("mhc_fused_qnorm_mxfp8_swa_scatter_sm103", &mhcFusedQNormMxfp8SwaScatterSm103Op);

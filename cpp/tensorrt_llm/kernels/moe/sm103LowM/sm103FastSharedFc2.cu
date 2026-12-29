@@ -116,7 +116,7 @@ __global__ void __launch_bounds__(kWarpsPerCta<kCtas> * 32, 2) fastSharedFc2AbKe
 #pragma unroll
                     for (int p = 0; p < kParts; ++p)
                     {
-                        sum += acc[p][i];
+                        sum = detail::addRn(sum, acc[p][i]);
                     }
                     out[token * kFastSharedHidden + col + 8 * (i / 2)] = __float2bfloat16_rn(sum);
                 }

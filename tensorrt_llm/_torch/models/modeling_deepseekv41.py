@@ -4064,7 +4064,11 @@ def _remap_deepseek_v41_checkpoint_keys(
     def _requant_half(stem: str, want_scale: bool) -> torch.Tensor:
         pair = requant_pairs.pop(stem, None)
         if pair is None:
-            pair = _requantize_dense_stem(weights[f"{stem}.weight"], weights[f"{stem}.scale"])
+            pair = _requantize_dense_stem(
+                weights[f"{stem}.weight"],
+                weights[f"{stem}.scale"],
+                byte_scales=".shared_experts." in stem,
+            )
             requant_pairs[stem] = pair
             census.requantized += 1
         return pair[1] if want_scale else pair[0]
@@ -4189,7 +4193,9 @@ def _pow2_tile_scale(amax: torch.Tensor) -> torch.Tensor:
     )
 
 
-def _requantize_block128(weight: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+def _requantize_block128(
+    weight: torch.Tensor, *, byte_scales: bool = False
+) -> Tuple[torch.Tensor, torch.Tensor]:
     """A bf16 dense weight -> ``(fp8_e4m3, fp32 128x128 block scales)``.
 
     Paired with ``_dequantize_block32``: that reads V4.1's on-disk 32x32 ue8m0
@@ -4204,6 +4210,10 @@ def _requantize_block128(weight: torch.Tensor) -> Tuple[torch.Tensor, torch.Tens
     if weight.ndim != 2:
         raise ValueError(f"expected a 2-D weight, got shape {tuple(weight.shape)}")
     block = _V41_REQUANT_BLOCK
+    if byte_scales:
+        from ..modules.shared_expert_scales import requantize_shared_block128
+
+        return requantize_shared_block128(weight)
     m, n = weight.shape
     tiles_m = (m + block - 1) // block
     tiles_n = (n + block - 1) // block
@@ -4221,7 +4231,7 @@ def _requantize_block128(weight: torch.Tensor) -> Tuple[torch.Tensor, torch.Tens
 
 
 def _requantize_dense_stem(
-    weight: torch.Tensor, scale: torch.Tensor
+    weight: torch.Tensor, scale: torch.Tensor, *, byte_scales: bool = False
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """V4.1's on-disk 32x32 fp8 pair -> the 128x128 fp8 pair ``Linear`` expects.
 
@@ -4231,7 +4241,11 @@ def _requantize_dense_stem(
     kernel in the middle. ``_dequantize_block32`` already runs on the GPU and returns
     to the host; the requantization runs on whatever device it is handed.
     """
-    return _requantize_block128(_dequantize_block32(weight, scale))
+    if byte_scales:
+        from ..modules.shared_expert_scales import decode_scales
+
+        scale = decode_scales(scale[:] if not isinstance(scale, torch.Tensor) else scale)
+    return _requantize_block128(_dequantize_block32(weight, scale), byte_scales=byte_scales)
 
 
 class DeepseekV41WeightLoader(DeepseekV4WeightLoader):

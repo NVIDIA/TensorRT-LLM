@@ -32,6 +32,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_bf16
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_mxfp8_linear import (  # noqa: E501
     SMALL_M_ROWS,
+    _dequant,
     csa2_mxfp8_linear,
     mxfp8_row_scales,
     mxfp8_swizzled_scales,
@@ -51,6 +52,18 @@ SM103 = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
     reason="sm_103 (GB300)",
 )
+
+
+@pytest.mark.cpu_only
+def test_ue8m0_reserved_scale():
+    scale = torch.tensor([[127, 254]], dtype=torch.uint8)
+    assert torch.equal(mxfp8_row_scales(scale, (1, 64)), scale)
+    scale[0, 1] = 255
+    with pytest.raises(ValueError, match="finite"):
+        mxfp8_row_scales(scale, (1, 64))
+    out = _dequant(torch.ones(1, 64).to(torch.float8_e4m3fn), scale)
+    assert torch.all(out[:, :32] == 1)
+    assert torch.isnan(out[:, 32:]).all()
 
 
 def _ids(c):

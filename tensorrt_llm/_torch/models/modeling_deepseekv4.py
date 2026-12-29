@@ -2402,6 +2402,16 @@ class DeepseekV4MoE(nn.Module):
             **shared_mlp_kwargs,
         )
 
+        # A mixed-precision pair can miss the full-TP tactic. Each FP8 projection
+        # still needs exactly the same tiles in its standalone GEMM.
+        if getattr(config, "model_type", None) in ("deepseek_v41", "deepseek_v41_text"):
+            for projection, quant in (
+                (self.shared_experts.gate_up_proj, gate_up_quant_config),
+                (self.shared_experts.down_proj, down_quant_config),
+            ):
+                if quant is not None and quant.layer_quant_mode.has_fp8_block_scales():
+                    projection.pack_shared_ue8m0_tiles = True
+
         self.allreduce = None
         if not self.use_dp and self.mapping.tp_size > 1:
             # The dtype lets AUTO route a multi-node TP group to MNNVL AllReduce;
@@ -2554,6 +2564,17 @@ class DeepseekV4MoE(nn.Module):
             and gate_up_quant_config.quant_algo == QuantAlgo.FP8_BLOCK_SCALES
             and gate_up_quant_config.group_size == 128
         )
+
+    @torch.no_grad()
+    def initialize_dummy_state(self, *, low: float, high: float, seed: int) -> None:
+        """Random signed multipliers are invalid for the packed shared projections."""
+        if self.shared_experts is None:
+            return
+        for projection in (self.shared_experts.gate_up_proj, self.shared_experts.down_proj):
+            if getattr(projection, "pack_shared_ue8m0_tiles", False):
+                scale = getattr(projection, "weight_scale", None)
+                if scale is not None and scale.dtype == torch.float32 and not scale.is_meta:
+                    scale.fill_(1.0)
 
     def _full_tp_shared(self, hidden_states: torch.Tensor):
         """This rank's shared-expert piece for a decode-sized BF16 input (``full_tp_shared_expert_
