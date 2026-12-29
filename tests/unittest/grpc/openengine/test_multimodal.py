@@ -17,7 +17,7 @@ from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import numpy as np
 import pytest
@@ -3106,3 +3106,30 @@ async def test_openengine_generate_accepts_kimi_media_pad_token_ids(monkeypatch)
     ]
     assert raw_responses[-1].HasField("finished")
     assert seen_texts == ["<|kimi_image_placeholder|>describe"]
+
+
+@pytest.mark.asyncio
+async def test_openengine_image_data_uri_enforces_base64_limit(monkeypatch):
+    from PIL import Image
+
+    buffer = BytesIO()
+    Image.new("RGB", (4, 3)).save(buffer, format="PNG")
+    png = buffer.getvalue()
+    uri = "data:image/png;base64," + base64.b64encode(png).decode()
+    item = generation_pb2.MediaItem(modality=generation_pb2.MODALITY_IMAGE, data_uri=uri)
+    loader = media_io.ImageMediaIO().sourced()
+
+    monkeypatch.setattr(media_io, "_MAX_RESPONSE_BYTES", len(png))
+    loaded = await request_mapping._load_media_item(item, loader, 0, "image")
+    assert isinstance(loaded, ImageData)
+    assert loaded.image.size == (4, 3)
+
+    monkeypatch.setattr(media_io, "_MAX_RESPONSE_BYTES", 8)
+    decode_spy = Mock(wraps=base64.b64decode)
+    monkeypatch.setattr(media_io.base64, "b64decode", decode_spy)
+    with pytest.raises(
+        ValueError,
+        match="Base64 media input exceeds maximum allowed size of 8 decoded bytes.",
+    ):
+        await request_mapping._load_media_item(item, loader, 0, "image")
+    decode_spy.assert_not_called()
