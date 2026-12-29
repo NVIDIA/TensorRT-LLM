@@ -590,6 +590,7 @@ class PrefixTokenCache:
         )
 
     def _encode(self, tokenizer: OffsetTokenizer, text: str) -> list[int]:
+        ids: list[int] | array
         found = self._lookup(text)
         splice = None
         if found is not None:
@@ -598,7 +599,8 @@ class PrefixTokenCache:
             if self._resynced(entry, found.split_token, tail_ids) and self._aligned(
                 found, tail_ids, tail_offsets
             ):
-                ids = entry.ids[: found.split_token].tolist() + list(tail_ids)
+                ids = entry.ids[: found.split_token]
+                ids.extend(tail_ids)
                 splice = ids, tail_offsets, found.split_token, found.split_char
         if splice is None:
             ids, tail_offsets = self._tokenize_text(tokenizer, text)
@@ -639,7 +641,7 @@ class PrefixTokenCache:
                     checkpoint_token_indices,
                     checkpoint_chars,
                 )
-        return ids
+        return ids.tolist() if isinstance(ids, array) else ids
 
     def _tokenize_text(
         self, tokenizer: OffsetTokenizer, text: str
