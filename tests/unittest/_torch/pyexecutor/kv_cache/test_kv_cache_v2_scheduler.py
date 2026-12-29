@@ -8498,7 +8498,7 @@ class TestGenerationAdmissionResumeRollback:
         self,
         has_cache_tier_below_gpu: bool,
     ) -> None:
-        """An active GEN-paused resident holds deadlock stalls only with a tier below GPU."""
+        """An active GEN-paused resident preserves deadlock stalls regardless of lower cache tiers."""
 
         def target_alloc(req: Mock) -> bool:
             mgr.kv_cache_map[req.py_request_id].is_active = True
@@ -8520,28 +8520,33 @@ class TestGenerationAdmissionResumeRollback:
         for req in blocked:
             mgr.kv_cache_map[req.py_request_id].is_active = False
         mgr.kv_cache_map[2].is_active = True
+
+        # Accumulate one stall before pausing to verify the hold preserves non-zero counts.
+        first = sched.schedule_request(blocked, set())
+        assert first.failed_requests == []
+        assert sched._stalled_schedules == 1
+
         sched.set_gen_paused_ids(frozenset({2}))
+        for _ in range(sched._DEADLOCK_STALL_ITERS + 1):
+            out = sched.schedule_request([*blocked, paused_resident], set())
+            assert out.failed_requests == []
+            assert sched._stalled_schedules == 1
 
-        if has_cache_tier_below_gpu:
-            for _ in range(sched._DEADLOCK_STALL_ITERS + 1):
-                out = sched.schedule_request([*blocked, paused_resident], set())
-                assert out.failed_requests == []
-                assert sched._stalled_schedules == 0
+        # Dropping the paused resident's active cache resumes counting even while its ID stays paused.
+        mgr.kv_cache_map[2].is_active = False
+        resumed = sched.schedule_request([*blocked, paused_resident], set())
+        assert resumed.failed_requests == []
+        assert sched._stalled_schedules == 2
 
-            sched.set_gen_paused_ids(frozenset())
-            for step in range(1, sched._DEADLOCK_STALL_ITERS):
-                out = sched.schedule_request(blocked, set())
-                assert out.failed_requests == []
-                assert sched._stalled_schedules == step
-            final = sched.schedule_request(blocked, set())
-            assert ids(final.failed_requests) == [1]
-        else:
-            for step in range(1, sched._DEADLOCK_STALL_ITERS):
-                out = sched.schedule_request([*blocked, paused_resident], set())
-                assert out.failed_requests == []
-                assert sched._stalled_schedules == step
-            final = sched.schedule_request([*blocked, paused_resident], set())
-            assert ids(final.failed_requests) == [1]
+        mgr.kv_cache_map[2].is_active = True
+        held = sched.schedule_request([*blocked, paused_resident], set())
+        assert held.failed_requests == []
+        assert sched._stalled_schedules == 2
+
+        # Clearing paused IDs allows the final stall pass to nominate a terminal failure.
+        sched.set_gen_paused_ids(frozenset())
+        final = sched.schedule_request(blocked, set())
+        assert ids(final.failed_requests) == [1]
 
     @pytest.mark.parametrize("native_prefix", [False, True], ids=["python", "native"])
     def test_native_prefix_preserves_prior_active_state_on_refusal(

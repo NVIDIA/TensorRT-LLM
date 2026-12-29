@@ -4397,9 +4397,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         ):
             # Defer terminal failure until a non-held pass tests Phase 2 admission.
             return
-        if self.kv_cache_manager.has_cache_tier_below_gpu and any(
-            self.kv_cache_manager.is_request_active(rid) for rid in self._gen_paused_ids
-        ):
+        if any(self.kv_cache_manager.is_request_active(rid) for rid in self._gen_paused_ids):
             # Paused GEN residents keep active GPU pages until their pause ends.
             return
 
