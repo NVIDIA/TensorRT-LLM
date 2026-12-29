@@ -211,4 +211,4 @@ pre-commit and fails when they drift.
 |---|---|
 | `profiles.json` | the cluster machines' [profiles](#profiles) |
 | `rules.json` | one rule per `skipif` reason: the profile values that skip it |
-| `markers.json` | each resource marker's declaration, the profile fact it bounds, and whether the conftest reads its closest mark or every level's |
+| `markers.json` | Each marker's declaration, the profile attribute or allocation limit it checks, and which marks the conftest reads. |

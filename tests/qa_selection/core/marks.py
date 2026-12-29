@@ -15,7 +15,7 @@
 """What a collected test asks for, read from its marks.
 
     CollectedTest(nodeid, marks).requirements(marker)  -> what `marker` asks of the test
-    default_markers().bounding(ResourceMarker.GPUS)    -> the markers bounding one profile fact
+    default_markers().bounding(ResourceMarker.GPUS)    -> the markers bounding one resource
     default_markers().carries_requirement(name)        -> whether `args[0]` is a requirement
     default_markers().ini_lines()                      -> the `markers =` lines declaring them
 
@@ -118,7 +118,7 @@ class ResourceMarkers(Mapping):
         return name in self._markers
 
     def bounding(self, bounds: str) -> Tuple[ResourceMarker, ...]:
-        """The markers compared with one machine fact, in file order."""
+        """Return the markers for one resource in file order."""
         return tuple(marker for marker in self._markers.values() if marker.bounds == bounds)
 
     def ini_lines(self) -> List[str]:
@@ -133,7 +133,8 @@ class ResourceMarkers(Mapping):
 class ResourceMarker:
     """One resource marker: its description, what it bounds, and how it is read.
 
-    `bounds` is the profile fact it is compared with, or None when not evaluated;
+    `bounds` identifies a profile attribute or an allocation limit, or None for an
+    unchecked marker. Selection estimates MPI capacity at one rank per GPU.
     `read` is `CLOSEST` or `EVERY_LEVEL`.
     """
 

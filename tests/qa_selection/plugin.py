@@ -272,18 +272,16 @@ class SelectionOptions:
         machine = config.getoption(cls.MACHINE)
         ladder = config.getoption(cls.LADDER)
         out_dir = config.getoption(cls.OUT_DIR)
+        nodes = config.getoption(cls.NODES)
+        gpus_per_node = config.getoption(cls.GPUS_PER_NODE)
         try:
-            profile = (
-                SelectionRequest.profile_for(machine)
-                if machine
-                else LocalProfile.of(Path(out_dir) if out_dir is not None else None)
-            )
+            if machine:
+                return SelectionRequest.of(
+                    machine, ladder, out_dir, nodes=nodes, gpus_per_node=gpus_per_node
+                )
+            profile = LocalProfile.of(Path(out_dir) if out_dir is not None else None)
             return SelectionRequest.for_profile(
-                profile,
-                ladder,
-                out_dir,
-                nodes=config.getoption(cls.NODES),
-                gpus_per_node=config.getoption(cls.GPUS_PER_NODE),
+                profile, ladder, out_dir, nodes=nodes, gpus_per_node=gpus_per_node
             )
         except (SelectionError, ProbeError, SavedProfileError) as error:
             raise pytest.UsageError(str(error)) from error
