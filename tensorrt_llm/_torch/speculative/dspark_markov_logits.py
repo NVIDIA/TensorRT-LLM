@@ -18,7 +18,8 @@ Each block position adds the Markov bias of the previous position's greedy token
 logits, as ``VanillaMarkov.sample_block_tokens`` does at temperature zero; the rejection sampler
 draws from the corrected distributions with its own Philox state. The bias is the same
 ``F.linear`` call as the unfused chain, or a row of an optional table of every anchor's bias
-built with that call, so the corrected logits and the greedy chain match it bit for bit.
+built with that call, so the corrected logits and the greedy chain match it bit for bit. On SM103
+a batch-one FP32 table chain also selects each position's token in the next position's pass.
 """
 
 from dataclasses import dataclass
@@ -30,6 +31,8 @@ import triton.language as tl
 
 # Vocabulary columns per program of the bias addition.
 _TILE = 256
+# Vocabulary columns per program of the merged table chain.
+_CHAIN_TILE = 1024
 
 
 @triton.jit
@@ -128,6 +131,98 @@ def _select(
         tl.store(embedding + row * width + cols, tl.load(weight + token * width + cols))
 
 
+@triton.jit
+def _table_winner(scores, winners, vocab: tl.constexpr, groups: tl.constexpr, padded: tl.constexpr):
+    slots = tl.arange(0, padded)
+    # The padding key sorts below negative infinity.
+    keys = tl.load(scores + slots, mask=slots < groups, other=-2147483648)
+    ids = tl.load(winners + slots, mask=slots < groups, other=vocab)
+    peak = tl.max(keys, axis=0)
+    return tl.min(tl.where(keys == peak, ids, vocab), axis=0)
+
+
+@triton.jit
+def _add_table_bias_and_merge(
+    base,
+    bias,
+    corrected,
+    previous,
+    old_scores,
+    old_winners,
+    scores,
+    winners,
+    vocab: tl.constexpr,
+    tile: tl.constexpr,
+    groups: tl.constexpr,
+    padded: tl.constexpr,
+):
+    group = tl.program_id(0)
+    ids = group * tile + tl.arange(0, tile)
+    live = ids < vocab
+    original = tl.load(base + ids, mask=live, other=-float("inf")).to(tl.float32)
+    if old_scores is None:
+        anchor = tl.load(previous).to(tl.int64)
+        row = tl.where((anchor >= 0) & (anchor < vocab), anchor, vocab)
+    else:
+        # Every program selects the previous position's token; program zero stores it.
+        selected = _table_winner(old_scores, old_winners, vocab, groups, padded)
+        tl.store(previous, selected.to(tl.int64), mask=group == 0)
+        row = selected.to(tl.int64)
+    logits = original + tl.load(bias + row * vocab + ids, mask=live, other=0.0)
+    tl.store(corrected + ids, logits, mask=live)
+    # FP32 bits as ordered integers: both zeros are equal, every NaN ranks above positive infinity.
+    bits = logits.to(tl.int32, bitcast=True)
+    magnitude = bits & 0x7FFFFFFF
+    ordered = tl.where(bits < 0, -magnitude, magnitude)
+    keys = tl.where(magnitude > 0x7F800000, 0x7FFFFFFF, ordered)
+    peak = tl.max(keys, axis=0)
+    tl.store(scores + group, peak)
+    tl.store(winners + group, tl.min(tl.where(keys == peak, ids, vocab), axis=0))
+
+
+@triton.jit
+def _finish_table_chain(
+    scores, winners, token, vocab: tl.constexpr, groups: tl.constexpr, padded: tl.constexpr
+):
+    tl.store(token, _table_winner(scores, winners, vocab, groups, padded).to(tl.int64))
+
+
+def _markov_table_chain(
+    base: torch.Tensor,
+    anchor: torch.Tensor,
+    bias: torch.Tensor,
+    tokens: torch.Tensor,
+    corrected: torch.Tensor,
+) -> None:
+    """Batch one on an FP32 table: each position's pass also selects the previous position's token."""
+    _, steps, vocab = base.shape
+    groups = triton.cdiv(vocab, _CHAIN_TILE)
+    padded = triton.next_power_of_2(groups)
+    work = torch.empty((2, steps, padded), device=base.device, dtype=torch.int32)
+    previous = anchor
+    old_scores = old_winners = None
+    for step in range(steps):
+        scores, winners = work[0, step], work[1, step]
+        _add_table_bias_and_merge[(groups,)](
+            base[:, step],
+            bias,
+            corrected[:, step],
+            previous,
+            old_scores,
+            old_winners,
+            scores,
+            winners,
+            vocab,
+            _CHAIN_TILE,
+            groups,
+            padded,
+            num_warps=8,
+        )
+        previous = tokens[:, step]
+        old_scores, old_winners = scores, winners
+    _finish_table_chain[(1,)](old_scores, old_winners, previous, vocab, groups, padded, num_warps=1)
+
+
 def _matmul_mode() -> tuple:
     """The global switches that select the reduction of an FP32 ``F.linear``."""
     return (torch.backends.cuda.matmul.allow_tf32, torch.backends.cuda.matmul.fp32_precision)
@@ -135,11 +230,12 @@ def _matmul_mode() -> tuple:
 
 @dataclass
 class MarkovTable:
-    """Every anchor's Markov bias ``[V + 1, V]`` (row ``V``: invalid anchors) and the matmul
-    switches it was built under."""
+    """Every anchor's Markov bias ``[V + 1, V]`` (row ``V``: invalid anchors), the matmul
+    switches it was built under, and whether batch one runs the merged chain (SM103, FP32 bias)."""
 
     bias: torch.Tensor
     mode: tuple
+    merged: bool = False
 
 
 @torch.no_grad()
@@ -150,7 +246,8 @@ def prepare_markov_table(
 
     Returns None when the weights do not qualify, the table would take more than half of the free
     device memory, or a new table fails its row check. ``table`` reuses earlier storage on a
-    weight reload, since captured graphs hold its address.
+    weight reload, since captured graphs hold its address. An FP32 table on SM103 selects the
+    merged chain.
 
     Args:
         w1: Markov embedding ``[V, R]``.
@@ -204,7 +301,10 @@ def prepare_markov_table(
                 raise RuntimeError(f"DSpark Markov table check failed at row {row}")
             return None
     if table is None:
-        return MarkovTable(storage, _matmul_mode())
+        merged = storage.dtype == torch.float32 and torch.cuda.get_device_capability(
+            storage.device
+        ) == (10, 3)
+        return MarkovTable(storage, _matmul_mode(), merged)
     table.mode = _matmul_mode()
     return table
 
@@ -254,7 +354,7 @@ def try_markov_logits(
     width = w1.shape[1]
     groups = triton.cdiv(vocab, _TILE)
     padded = triton.next_power_of_2(groups)
-    bias_table = None
+    bias_table = merged_bias = None
     if table is not None and batch == 1:
         bias_table = table.bias
         if not (
@@ -264,11 +364,16 @@ def try_markov_logits(
             and table.mode == _matmul_mode()
         ):
             return None
+        if table.merged:
+            merged_bias = bias_table
     device = base.device
     corrected = torch.empty(
         base.shape, device=device, dtype=torch.promote_types(base.dtype, w2.dtype)
     )
     tokens = torch.empty((batch, steps), device=device, dtype=torch.long)
+    if merged_bias is not None:
+        _markov_table_chain(base, anchor, merged_bias, tokens, corrected)
+        return tokens, corrected
     maxima = torch.empty((batch, groups), device=device, dtype=torch.float32)
     winners = torch.empty((batch, groups), device=device, dtype=torch.int32)
     embedding = None

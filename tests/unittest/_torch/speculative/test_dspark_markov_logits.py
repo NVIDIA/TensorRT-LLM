@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The fused DSpark Markov correction must reproduce the unfused chain bit for bit."""
 
+import dataclasses
+
 import pytest
 import torch
 
@@ -45,10 +47,21 @@ def _bits(t: torch.Tensor) -> torch.Tensor:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
-@pytest.mark.parametrize("batch,use_table", [(1, False), (1, True), (3, True)])
+@pytest.mark.parametrize(
+    "batch,use_table,merged",
+    [(1, False, False), (1, True, False), (1, True, True), (3, True, False)],
+)
 @torch.inference_mode()
-def test_markov_logits_match_unfused_chain(batch: int, use_table: bool, dtype) -> None:
-    """Graph replays with changing inputs; the table serves batch one, other batches run live."""
+def test_markov_logits_match_unfused_chain(
+    batch: int, use_table: bool, merged: bool, dtype
+) -> None:
+    """Graph replays with changing inputs; the table serves batch one, other batches run live.
+
+    ``merged`` runs the SM103 chain of an FP32 table on any GPU. Its integer order of the FP32
+    maxima must break NaN, signed-zero and cross-tile ties as the unfused chain does.
+    """
+    if merged and dtype != torch.float32:
+        pytest.skip("the merged chain reads an FP32 table")
     torch.manual_seed(0)
     with torch.device("cuda"):
         head = VanillaMarkov(vocab_size=VOCAB, markov_rank=RANK).to(dtype)
@@ -56,6 +69,7 @@ def test_markov_logits_match_unfused_chain(batch: int, use_table: bool, dtype) -
     table = prepare_markov_table(w1, w2) if use_table else None
     if use_table:
         assert table is not None and table.bias.shape == (VOCAB + 1, VOCAB)
+        table = dataclasses.replace(table, merged=merged)
     base, anchor = _inputs(batch, 1)
 
     stream = torch.cuda.Stream()

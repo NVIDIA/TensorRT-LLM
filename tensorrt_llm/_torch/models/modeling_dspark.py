@@ -3019,6 +3019,7 @@ class DSv4DSparkDraftModel(nn.Module):
             logger.info(
                 f"[DSpark] Markov table ready: {tuple(bias.shape)} {bias.dtype}, "
                 f"{bias.nbytes / 2**30:.2f} GiB, sample rows checked"
+                + (", merged SM103 chain" if self._markov_table.merged else "")
             )
 
     def prepare_greedy_proposals(self) -> None:
