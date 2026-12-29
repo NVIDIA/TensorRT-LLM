@@ -158,13 +158,40 @@ class IpcMemory:
         The buffer is listed in ``live_allocations`` and freed with this instance, like one from
         ``open_ipc_memory``. The caller opens the peer mappings into ``peer_ptrs`` itself.
         """
-        error, device = cudart.cudaGetDevice()
-        _raise_if_error(error)
+        # Take ownership before the device query can fail.
         self.open_ipc = True
         self.local_ptr = self.peer_ptrs[self.mapping.tp_rank] = ptr
+        error, device = cudart.cudaGetDevice()
+        _raise_if_error(error)
         self.nbytes = nbytes
         self.device = device
         self._track()
+
+    def quarantine(self) -> None:
+        """Disable destructor cleanup while keeping the allocation in memory reports."""
+        self.open_ipc = False
+
+    def close_imports(self) -> None:
+        """Close every peer mapping. Keep the export until all ranks confirm closure."""
+        first_error = None
+        for rank, ptr in enumerate(self.peer_ptrs):
+            if rank != self.mapping.tp_rank and ptr:
+                try:
+                    _raise_if_error(cudart.cudaIpcCloseMemHandle(ptr)[0])
+                    self.peer_ptrs[rank] = 0
+                except Exception as error:
+                    first_error = first_error or error
+        if first_error is not None:
+            raise first_error
+
+    def release_local_buffer(self) -> None:
+        """Free an adopted allocation after all ranks have closed their imports."""
+        self.open_ipc = False
+        if self.local_ptr:
+            _raise_if_error(cudart.cudaFree(self.local_ptr)[0])
+            self.local_ptr = self.peer_ptrs[self.mapping.tp_rank] = 0
+            with IpcMemory._live_lock:
+                IpcMemory._live.pop(id(self), None)
 
     def relabel(self, label: str) -> None:
         """Name what the buffer is for in memory reports, for a buffer created without a label."""
@@ -179,9 +206,11 @@ class IpcMemory:
             IpcMemory._live[id(self)] = (self.device, self.label, self.nbytes)
 
     def __del__(self) -> None:
+        if sys is None or sys.is_finalizing():
+            return
         with IpcMemory._live_lock:
             IpcMemory._live.pop(id(self), None)
-        if not sys.is_finalizing() and self.open_ipc:
+        if self.open_ipc:
             IpcMemory.close_ipc_memory(self.mapping, self.peer_ptrs)
 
     def serialize(self) -> List[int]:

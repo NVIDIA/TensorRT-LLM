@@ -194,6 +194,20 @@ def memory(monkeypatch):
         del obj.ptr
 
 
+@pytest.mark.cpu_only
+def test_failed_close_keeps_the_mapping_record_and_never_retries(memory) -> None:
+    obj, record = memory
+    mnnvl.cuda.cuMemUnmap.side_effect = [RuntimeError("unmap failed"), None]
+    with pytest.raises(RuntimeError, match="unmap failed"):
+        obj.close()
+    obj.close()
+    assert record.state is mnnvl.MnnvlAllocationState.BROKEN
+    assert type(obj).allocated_map[obj.ptr] is record
+    assert type(obj).address_refcnt[record.start_address] == 1
+    assert mnnvl.cuda.cuMemUnmap.call_count == 2
+    mnnvl.cuda.cuMemRelease.assert_called_once_with(22)
+
+
 def test_checkpoint_prepare_preserves_va_and_is_idempotent(memory):
     obj, record = memory
 
@@ -220,7 +234,7 @@ def test_checkpoint_restore_reuses_layout_with_fresh_handles(memory, monkeypatch
 
     assert obj.checkpoint_restore(restored_comm)
 
-    create_and_map.assert_called_once_with(restored_comm, 64, 1000, 256, 32)
+    create_and_map.assert_called_once_with(restored_comm, 64, 1000, 256, 32, checkpoint=True)
     assert obj.ptr == 1032
     assert not obj.mapped
     assert record.state is mnnvl._MnnvlAllocationState.RESTORING
@@ -518,21 +532,22 @@ def test_close_detached_memory_only_frees_va(memory, monkeypatch):
     del obj.ptr
 
 
-def test_create_and_map_handles_cleans_partial_allocation(monkeypatch):
-    comm = Mock()
-    comm.isend = None
-    comm.irecv = None
-    comm.Get_rank.return_value = 0
-    comm.Get_size.return_value = 2
-    comm.allgather.side_effect = lambda value: [
-        value,
-        {
-            "error": None,
-            "handle": b"remote",
-            "is_fabric": True,
-            "pid": 1001,
-        },
-    ]
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("window", ["clean", "shared", "new"])
+def test_create_and_map_handles_cleans_partial_allocation(memory, monkeypatch, window):
+    obj, record = memory
+    cls = type(obj)
+    comm = record.comm
+    monkeypatch.setattr(cls, "get_comm", Mock(return_value=comm))
+    monkeypatch.setattr(cls, "current_address_comm_size", 2)
+    monkeypatch.setattr(cls, "get_allocation_granularity", Mock(return_value=64))
+    monkeypatch.setattr(mnnvl.MnnvlMemory, "initialize", Mock())
+    monkeypatch.setattr(mnnvl.cuda, "cuMemAddressReserve", Mock(return_value=4096))
+    monkeypatch.setattr(mnnvl.cuda, "cuMemAddressFree", Mock())
+    monkeypatch.setattr(mnnvl.cuda, "CUdeviceptr", int)
+    if window == "new":
+        cls.current_mem_offset = 240
+    ptr = 4096 if window == "new" else record.start_address + cls.current_mem_offset
     allocation_prop = SimpleNamespace(
         requestedHandleTypes=mnnvl.cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC,
         location=object(),
@@ -563,17 +578,32 @@ def test_create_and_map_handles_cleans_partial_allocation(monkeypatch):
     monkeypatch.setattr(mnnvl.cuda, "cuMemUnmap", unmap_memory)
     monkeypatch.setattr(mnnvl.cuda, "cuMemRelease", release_memory)
 
+    if window != "clean":
+        unmap_memory.side_effect = RuntimeError("unmap failed")
     with pytest.raises(RuntimeError, match="map failed"):
-        _TestMnnvlMemory._create_and_map_handles(comm, 64, 1000, 256, 32)
+        cls.open_mnnvl_memory(_moe_mapping(0, tp_size=2, pp_size=2, moe_ep_size=2), 64)
+    unmap_memory.assert_called_once_with(ptr, 64)
+    if window == "clean":
+        assert [call.args[0] for call in release_memory.call_args_list] == [11, 22]
+        assert record.start_address + cls.current_mem_offset == ptr
+        return
 
-    unmap_memory.assert_called_once_with(1032, 64)
-    assert [call.args[0] for call in release_memory.call_args_list] == [11, 22]
+    # An uncertain mapping must never be reused or freed with a sibling allocation.
+    assert not cls._address_window_fits(64, 2)
+    mnnvl.cuda.cuMemAddressFree.assert_not_called()
+    release_memory.assert_called_once_with(22)
+    unmap_memory.side_effect = None
+    obj.close()
+    if window == "shared":
+        mnnvl.cuda.cuMemAddressFree.assert_not_called()
+    else:
+        mnnvl.cuda.cuMemAddressFree.assert_called_once_with(1000, 512)
 
 
 def test_create_and_map_handles_releases_local_handle_on_export_failure(monkeypatch):
     comm = Mock()
-    comm.isend = None
-    comm.irecv = None
+    # A rank-local timeout here could strand a peer in the blocking startup vote.
+    comm.irecv.side_effect = AssertionError("Startup used the checkpoint exchange")
     comm.Get_rank.return_value = 0
     comm.Get_size.return_value = 2
     comm.allgather.side_effect = lambda value: [
@@ -667,7 +697,8 @@ def test_create_and_map_handles_preserves_pidfd_error_hint(monkeypatch, errno_va
     assert [call.args[0] for call in close_fd.call_args_list] == [10, 11, 100]
 
 
-def test_create_and_map_handles_close_failure_does_not_mask_original_error(monkeypatch):
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_create_and_map_handles_preserves_failure_during_fd_cleanup(monkeypatch, interrupted):
     comm = Mock()
     comm.isend = None
     comm.irecv = None
@@ -706,18 +737,37 @@ def test_create_and_map_handles_close_failure_does_not_mask_original_error(monke
     monkeypatch.setattr(mnnvl.cuda, "cuMemCreate", Mock(return_value=11))
     monkeypatch.setattr(mnnvl.cuda, "cuMemExportToShareableHandle", Mock(return_value=100))
     monkeypatch.setattr(mnnvl.cuda, "CUmemAccessDesc", Mock(return_value=access_desc))
-    monkeypatch.setattr(mnnvl.cuda, "cuMemMap", Mock(side_effect=RuntimeError("map failed")))
+    monkeypatch.setattr(
+        mnnvl.cuda,
+        "cuMemMap",
+        Mock(side_effect=None if interrupted else RuntimeError("map failed")),
+    )
+    monkeypatch.setattr(mnnvl.cuda, "cuMemImportFromShareableHandle", Mock(return_value=22))
+    monkeypatch.setattr(mnnvl.cuda, "cuMemSetAccess", Mock())
+    monkeypatch.setattr(mnnvl.cuda, "cuMemUnmap", Mock())
     monkeypatch.setattr(mnnvl.cuda, "cuMemRelease", Mock(return_value=None))
     monkeypatch.setattr(mnnvl.ctypes, "CDLL", Mock(return_value=SimpleNamespace(syscall=syscall)))
-    close_fd = Mock(side_effect=[OSError("close failed"), None, None, None, None])
+    close_fd = Mock(
+        side_effect=[
+            KeyboardInterrupt() if interrupted else None,
+            OSError("close failed"),
+            None,
+            None,
+            None,
+        ]
+    )
     monkeypatch.setattr(
         mnnvl,
         "os",
         SimpleNamespace(close=close_fd, getpid=mnnvl.os.getpid, strerror=mnnvl.os.strerror),
     )
 
-    with pytest.raises(RuntimeError, match="map failed"):
+    with pytest.raises(
+        KeyboardInterrupt if interrupted else RuntimeError,
+        match=None if interrupted else "map failed",
+    ):
         _TestMnnvlMemory._create_and_map_handles(comm, 64, 1000, 256, 32)
+    assert mnnvl.cuda.cuMemUnmap.call_count == (2 if interrupted else 0)
 
     assert comm.allgather.call_count == 2
     assert [call.args[0] for call in close_fd.call_args_list] == [10, 11, 20, 21, 100]
@@ -946,6 +996,78 @@ def test_allocation_keeps_its_own_layout_after_the_comm_is_rebuilt(memory, monke
     assert obj.as_torch_strided_tensor(torch.uint64) == "tensor"
     assert seen["num_segments"] == record.comm_size == 2
     assert obj.local_mem_handle == record.mem_handles[record.comm_rank] == 11
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "failure", ["local", "peer", "timeout", "collective", "free", "record", "size"]
+)
+def test_peer_buffers_agree_on_address_setup_before_handle_exchange(
+    comm_cache_cls, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    from tensorrt_llm._torch.distributed.peer_buffers import PeerBuffers, PeerTransport
+
+    cls = comm_cache_cls
+    comm = _FakeComm()
+    if failure == "record":
+
+        class FullTable(dict):
+            def __setitem__(self, ptr, record):
+                raise MemoryError("cannot track buffer")
+
+        monkeypatch.setattr(cls, "allocated_map", FullTable())
+    mapping = _moe_mapping(0, tp_size=2, pp_size=2, moe_ep_size=2)
+    cls.current_start_address, cls.current_rank_stride = 1024, 256
+    cls.current_mem_offset, cls.current_address_comm_size = 240, 2
+    monkeypatch.setattr(mnnvl, "TpMnnvlMemory", cls)
+    monkeypatch.setattr(cls, "get_comm", Mock(return_value=comm))
+    monkeypatch.setattr(cls, "get_allocation_granularity", Mock(return_value=64))
+    monkeypatch.setattr(cls, "_create_and_map_handles", Mock())
+    monkeypatch.setattr(mnnvl.MnnvlMemory, "initialize", Mock())
+    monkeypatch.setattr(mnnvl.MnnvlMemory, "dev_id", 0)
+    monkeypatch.setattr(mnnvl, "_check_cu_result", lambda result: result)
+    monkeypatch.setattr(mnnvl.cuda, "cuCtxGetDevice", lambda: 0)
+    monkeypatch.setattr(mnnvl.cuda, "CUdeviceptr", int)
+    reserve = Mock(
+        return_value=4096, side_effect=RuntimeError("reserve") if failure == "local" else None
+    )
+    free = Mock(side_effect=RuntimeError("free") if failure == "free" else None)
+    monkeypatch.setattr(mnnvl.cuda, "cuMemAddressReserve", reserve)
+    monkeypatch.setattr(mnnvl.cuda, "cuMemAddressFree", free)
+
+    def gather(value: object) -> list[object]:
+        if isinstance(value, tuple) and len(value) == 4:
+            assert value[:3] == (0, 33, 64)
+            assert (value[3] is not None) == (failure in ("local", "record"))
+            if failure in ("record", "size"):
+                return [value, (1, 33 if failure == "record" else 34, 64, None)]
+            if failure == "timeout":
+                raise TimeoutError("setup")
+            if failure == "collective":
+                raise RuntimeError("exchange")
+            return [value, (1, 33, 64, None if failure == "local" else "reserve")]
+        return [value, value]
+
+    comm.allgather = Mock(side_effect=gather)
+    if failure in ("timeout", "collective"):
+        expected = TimeoutError if failure == "timeout" else mnnvl.MnnvlCollectiveError
+        with pytest.raises(expected, match="setup"):
+            PeerBuffers.create(mapping, 33, PeerTransport.MNNVL)
+        comm.allgather.assert_called_once()
+    elif failure == "free":
+        with pytest.raises(RuntimeError, match="rollback"):
+            PeerBuffers.create(mapping, 33, PeerTransport.MNNVL)
+    else:
+        assert PeerBuffers.create(mapping, 33, PeerTransport.MNNVL) is None
+
+    cls._create_and_map_handles.assert_not_called()
+    if failure == "local":
+        free.assert_not_called()
+    else:
+        free.assert_called_once_with(4096, 2 * cls.fabric_page_size)
+    assert (cls.current_start_address, cls.current_rank_stride) == (1024, 256)
+    assert (cls.current_mem_offset, cls.current_address_comm_size) == (240, 2)
+    assert not cls.allocated_map
 
 
 def test_reserved_address_range_is_not_shared_across_communicator_sizes(

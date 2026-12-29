@@ -19,6 +19,7 @@ the owning objects is checked against stand-ins shaped like them.
 """
 
 import threading
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -329,12 +330,14 @@ class _Cudart:
         return 0, object()
 
     def cudaIpcOpenMemHandle(self, handle, flags):
+        self.handle = handle
         return 0, 0x2000
 
     def cudaGetDevice(self):
         return 0, 3
 
     def cudaFree(self, ptr):
+        self.closed_at_free = self.closed.copy()
         self.freed.append(ptr)
         return (0,)
 
@@ -343,42 +346,107 @@ class _Cudart:
         return (0,)
 
 
-class _TpGroup:
-    def tp_allgather(self, value):
-        return [value, value]
-
-    def tp_barrier(self):
-        pass
-
-
 @pytest.mark.cpu_only
-def test_peer_buffers_list_the_buffer_they_allocate_themselves(monkeypatch):
-    """``PeerBuffers`` allocates its local buffer itself, outside ``open_ipc_memory``."""
+@pytest.mark.parametrize("failure", [None, "device", "import", "rollback"])
+def test_peer_buffers_track_and_release_ipc_allocations(monkeypatch, failure):
+    """A failed import must close all mappings before any rank frees its export."""
     from types import SimpleNamespace
 
     import tensorrt_llm._ipc_utils as ipc_utils
     from tensorrt_llm._ipc_utils import IpcMemory
-    from tensorrt_llm._torch.distributed import communicator
+    from tensorrt_llm._torch.distributed import communicator, peer_buffers
     from tensorrt_llm._torch.distributed.peer_buffers import PeerBuffers, PeerTransport
 
     cudart = _Cudart()
     monkeypatch.setattr(IpcMemory, "_live", {})
     monkeypatch.setattr(ipc_utils, "cudart", cudart)
     monkeypatch.setattr(ipc_utils, "_raise_if_error", lambda error: None)
-    monkeypatch.setattr(ipc_utils, "_ipc_mem_handle_to_bytes", lambda handle: b"h")
+    handle = bytes(range(192, 256))
+    monkeypatch.setattr(ipc_utils, "_ipc_mem_handle_to_bytes", lambda _: handle)
     monkeypatch.setattr(ipc_utils, "_ipc_mem_handle_from_bytes", lambda data: data)
-    monkeypatch.setattr(communicator.Distributed, "get", lambda mapping: _TpGroup())
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
-    mapping = SimpleNamespace(tp_size=2, gpus_per_node=8, tp_rank=0)
+    mapping = SimpleNamespace(tp_size=3 if failure else 2, gpus_per_node=8, tp_rank=0)
+
+    def gather(values, *, prefer_cpu):
+        assert prefer_cpu
+        return torch.tensor(values, dtype=torch.int64).repeat(mapping.tp_size, 1).numpy()
+
+    group = SimpleNamespace(tp_allgather_int64=gather)
+    monkeypatch.setattr(communicator.Distributed, "get", lambda mapping: group)
+    if failure == "device":
+        cudart.cudaGetDevice = Mock(side_effect=RuntimeError("device"))
+    elif failure:
+        cudart.cudaIpcOpenMemHandle = Mock(side_effect=[(0, 0x2000), RuntimeError("open")])
+    if failure == "rollback":
+        retained = []
+        monkeypatch.setattr(peer_buffers, "_retained_allocations", retained)
+        cudart.cudaIpcCloseMemHandle = Mock(side_effect=RuntimeError("close"))
+        with pytest.raises(RuntimeError, match="rollback"):
+            PeerBuffers.create(mapping, 3 * MB, PeerTransport.IPC)
+        assert not cudart.freed and retained[0].local_ptr == 0x1000
+        assert not retained[0].open_ipc
+        return
 
     buffers = PeerBuffers.create(mapping, 3 * MB, PeerTransport.IPC)
+    if failure:
+        assert buffers is None
+        assert cudart.closed_at_free == ([] if failure == "device" else [0x2000])
+        assert cudart.freed == [0x1000] and not IpcMemory.live_allocations(3)
+        return
 
-    assert buffers.peer_ptrs == [0x1000, 0x2000]
+    assert buffers is not None
+    assert buffers.peer_ptrs == [0x1000, 0x2000] and cudart.handle == handle
     # Rounded up to the 2 MiB IPC alignment, on the device that allocated it.
     assert IpcMemory.live_allocations(3) == {"TP peer buffers": (1, 4 * MB)}
     del buffers
     assert IpcMemory.live_allocations(3) == {}
     assert (cudart.freed, cudart.closed) == ([0x1000], [0x2000])
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("failure", ["sync", "peer", "close"])
+def test_peer_buffers_finish_zeroing_before_fallback(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.distributed import mnnvl_memory, peer_buffers
+    from tensorrt_llm._torch.distributed.peer_buffers import PeerBuffers, PeerTransport
+
+    retained = []
+    monkeypatch.setattr(peer_buffers, "_retained_allocations", retained)
+    owner = Mock(ptr=1024, rank_stride=8)
+    owner.as_torch_strided_tensor.return_value = torch.ones(1)
+    sync = Mock(side_effect=RuntimeError("sync") if failure == "sync" else None)
+    monkeypatch.setattr(torch.cuda, "synchronize", sync)
+    if failure == "close":
+        owner.close.side_effect = RuntimeError("close")
+
+    def gather(status: bool | tuple[bool, bool]) -> list[bool] | list[tuple[bool, bool]]:
+        sync.assert_called_once()
+        if isinstance(status, tuple):
+            owner.close.assert_not_called()
+            return [status, (True, False)]
+        owner.close.assert_called_once()
+        return [status, True]
+
+    comm = Mock()
+    comm.allgather.side_effect = gather
+    allocator = Mock(return_value=owner)
+    allocator.get_comm.return_value = comm
+    monkeypatch.setattr(mnnvl_memory, "TpMnnvlMemory", allocator)
+    mapping = SimpleNamespace(tp_size=2, tp_rank=0)
+    if failure == "peer":
+        assert PeerBuffers.create(mapping, 8, PeerTransport.MNNVL) is None
+        assert not retained
+    else:
+        with pytest.raises(
+            RuntimeError, match="synchronization" if failure == "sync" else "rollback"
+        ):
+            PeerBuffers.create(mapping, 8, PeerTransport.MNNVL)
+        assert retained == [owner]
+    assert comm.allgather.call_count == (1 if failure == "sync" else 2)
+    comm.barrier.assert_not_called()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import enum
 import socket
+import struct
 from pathlib import Path
 from typing import Optional, Sequence
 
@@ -31,6 +32,30 @@ import torch
 
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
+
+# If a GPU write or peer import may still be live, do not run the owner's
+# destructor. Only process teardown is safe in this case.
+_retained_allocations: list[object] = []
+
+
+def _retain(owner: object) -> None:
+    _retained_allocations.append(owner)
+    if hasattr(owner, "quarantine"):
+        owner.quarantine()
+
+
+def _synchronize() -> BaseException | None:
+    try:
+        torch.cuda.synchronize()
+    except BaseException as error:
+        return error
+    return None
+
+
+def _raise_setup_error(message: str, error: BaseException | None) -> None:
+    if error is not None and not isinstance(error, Exception):
+        raise error
+    raise RuntimeError(message) from error
 
 
 def peer_host_info() -> tuple[str, str]:
@@ -91,7 +116,7 @@ class PeerTransport(enum.Enum):
 class PeerBuffers:
     """``nbytes`` per rank, zero-filled on every rank before :meth:`create` returns on any rank.
 
-    The ranks agree on setup failures: then :meth:`create` returns None on every rank.
+    Recoverable setup failures return None on every rank. Unsafe cleanup raises.
     """
 
     def __init__(
@@ -160,6 +185,7 @@ class PeerBuffers:
     def _create_ipc(cls, mapping: Mapping, nbytes: int) -> Optional["PeerBuffers"]:
         from tensorrt_llm._ipc_utils import (
             IpcMemory,
+            _ipc_aligned_size,
             _ipc_mem_handle_from_bytes,
             _ipc_mem_handle_to_bytes,
             _raise_if_error,
@@ -171,66 +197,151 @@ class PeerBuffers:
         if mapping.tp_size > mapping.gpus_per_node:
             return None
         dist = Distributed.get(mapping)
-        # A holder only: when collected it frees peer_ptrs[tp_rank] and closes the other peer_ptrs.
         ipc = IpcMemory(mapping, nbytes, False, label="TP peer buffers")
-        handle = None
+        failure = None
+        words = (0,) * 8
+        memset_started = False
         try:
-            # 2 MiB-aligned like IpcMemory: smaller allocations can share an IPC handle.
-            size = (nbytes + (1 << 21) - 1) // (1 << 21) * (1 << 21)
+            size = _ipc_aligned_size(nbytes)
             error, ptr = cudart.cudaMalloc(size)
             _raise_if_error(error)
             ipc.adopt_local_buffer(ptr, size)
+            memset_started = True
             _raise_if_error(cudart.cudaMemset(ptr, 0, size)[0])
-            error, local_handle = cudart.cudaIpcGetMemHandle(ptr)
+            error, handle = cudart.cudaIpcGetMemHandle(ptr)
             _raise_if_error(error)
-            handle = _ipc_mem_handle_to_bytes(local_handle)
-        except RuntimeError as e:
-            logger.warning(f"IPC peer buffers failed: {e}")
-        # A rank whose allocation failed sends None in place of its handle: then no rank opens any.
-        handles = dist.tp_allgather(handle)
-        if None in handles:
-            return None
-        ok = True
+            words = struct.unpack("=8q", _ipc_mem_handle_to_bytes(handle))
+        except BaseException as exc:
+            failure = exc
+            logger.warning(f"IPC peer buffer setup failed: {exc}")
+
+        def release_export(*, confirm: bool = True) -> None:
+            error = None
+            try:
+                ipc.release_local_buffer()
+            except BaseException as exc:
+                error = exc
+                _retain(ipc)
+            if confirm and not dist.tp_allgather_int64([error is None], prefer_cpu=True).all():
+                _raise_setup_error("IPC release failed on a TP rank", error)
+
+        # Exchange readiness and the 64-byte handle on the host. No peer opens
+        # a handle until every rank has completed its memset.
+        sync_error = _synchronize() if memset_started else None
+        safe = sync_error is None and (failure is None or isinstance(failure, Exception))
         try:
-            for r, peer_handle in enumerate(handles):
-                if r != mapping.tp_rank:
+            votes = dist.tp_allgather_int64([safe, failure is None, *words], prefer_cpu=True)
+        except BaseException:
+            # A peer may have received this handle even if the local gather failed.
+            if sync_error is not None or failure is None:
+                _retain(ipc)
+            else:
+                release_export(confirm=False)
+            raise
+        if not votes[:, 0].all():
+            # No rank opened an import. Only a pending local write prevents release.
+            if sync_error is not None:
+                _retain(ipc)
+            else:
+                release_export(confirm=False)
+            _raise_setup_error("IPC synchronization failed on a TP rank", sync_error or failure)
+        if not votes[:, 1].all():
+            release_export()
+            return None
+
+        try:
+            buffers = None
+            try:
+                for rank, row in enumerate(votes):
+                    if rank == mapping.tp_rank:
+                        continue
+                    handle = _ipc_mem_handle_from_bytes(row[2:].tobytes())
                     error, ptr = cudart.cudaIpcOpenMemHandle(
-                        _ipc_mem_handle_from_bytes(peer_handle),
-                        cudart.cudaIpcMemLazyEnablePeerAccess,
+                        handle, cudart.cudaIpcMemLazyEnablePeerAccess
                     )
                     _raise_if_error(error)
-                    ipc.peer_ptrs[r] = ptr
-        except RuntimeError as e:
-            logger.warning(f"IPC peer buffers failed: {e}")
-            ok = False
-        # Opening a peer handle can fail on one rank only: every rank falls back together.
-        if not all(dist.tp_allgather(ok)):
-            return None
-        # No rank writes before every rank's allocation is zeroed.
-        torch.cuda.synchronize()
-        dist.tp_barrier()
-        return cls(ipc.local_ptr, ipc.peer_ptrs, nbytes, PeerTransport.IPC, ipc)
+                    ipc.peer_ptrs[rank] = ptr
+                buffers = cls(ipc.local_ptr, ipc.peer_ptrs, nbytes, PeerTransport.IPC, ipc)
+            except BaseException as exc:
+                failure = exc
+                logger.warning(f"IPC peer buffer import failed: {exc}")
+            interrupted = failure is not None and not isinstance(failure, Exception)
+            votes = dist.tp_allgather_int64([buffers is not None, interrupted], prefer_cpu=True)
+            if votes[:, 0].all():
+                return buffers
+            # An export cannot be freed until the last peer closes its import.
+            close_error = None
+            try:
+                ipc.close_imports()
+            except BaseException as exc:
+                close_error = exc
+            if not dist.tp_allgather_int64([close_error is None], prefer_cpu=True).all():
+                _raise_setup_error("IPC rollback failed on a TP rank", close_error)
+        except BaseException:
+            _retain(ipc)
+            raise
+        release_export()
+        if votes[:, 1].any():
+            _raise_setup_error("IPC setup interrupted on a TP rank", failure)
+        return None
 
     @classmethod
     def _create_mnnvl(cls, mapping: Mapping, nbytes: int) -> Optional["PeerBuffers"]:
-        from .mnnvl_memory import TpMnnvlMemory
+        from .mnnvl_memory import (
+            MnnvlCollectiveError,
+            MnnvlRollbackError,
+            ProcessGroupComm,
+            TpMnnvlMemory,
+        )
 
-        # An mpi4py communicator or, without MPI, a ProcessGroupComm: only the calls both have.
         comm = TpMnnvlMemory.get_comm(mapping)
+        mem = None
+        buffers = None
+        failure = None
         try:
             mem = TpMnnvlMemory(mapping, nbytes)
             mem.as_torch_strided_tensor(torch.uint8)[mapping.tp_rank].zero_()
-        except RuntimeError as e:
-            logger.warning(f"MNNVL peer buffers failed: {e}")
-            mem = None
-        # Importing or mapping a peer handle can fail on one rank only: every rank falls back together.
-        if not all(comm.allgather(mem is not None)):
-            return None
-        torch.cuda.synchronize()
-        # Every rank zeroed its buffer before any rank writes into it.
-        comm.barrier()
-        peers = [mem.ptr + r * mem.rank_stride for r in range(mapping.tp_size)]
-        return cls(peers[mapping.tp_rank], peers, nbytes, PeerTransport.MNNVL, mem)
+            peers = [mem.ptr + r * mem.rank_stride for r in range(mapping.tp_size)]
+            buffers = cls(peers[mapping.tp_rank], peers, nbytes, PeerTransport.MNNVL, mem)
+        except BaseException as exc:
+            # A failed or interrupted collective cannot carry the readiness vote.
+            if mem is None and (
+                isinstance(exc, (MnnvlCollectiveError, TimeoutError))
+                or isinstance(exc.__cause__, MnnvlCollectiveError)
+            ):
+                raise
+            failure = exc
+            logger.warning(f"MNNVL peer buffers failed: {exc}")
+
+        # Keep the mapping alive until the zero fill completes, even on fallback.
+        sync_error = _synchronize() if mem is not None else None
+        safe = sync_error is None and (failure is None or isinstance(failure, Exception))
+        try:
+            votes = comm.allgather((safe, buffers is not None))
+            if not all(done for done, _ in votes):
+                _raise_setup_error(
+                    "MNNVL synchronization failed on a TP rank", sync_error or failure
+                )
+            if all(ready for _, ready in votes):
+                if isinstance(comm, ProcessGroupComm):
+                    # Gloo decodes each object locally after the transport completes.
+                    comm.barrier()
+                return buffers
+        except BaseException:
+            if mem is not None:
+                _retain(mem)
+            raise
+
+        close_error = failure if isinstance(failure, MnnvlRollbackError) else None
+        if mem is not None:
+            try:
+                mem.close()
+            except BaseException as exc:
+                close_error = exc
+                _retain(mem)
+        if not all(comm.allgather(close_error is None)):
+            _raise_setup_error("MNNVL rollback failed on a TP rank", close_error)
+        return None
 
 
 __all__ = [
