@@ -76,6 +76,23 @@ _PARAMETER_TAG_START = re.compile(r"<\s*parameter\s*=")
 # writes every parameter.
 _CLOSED_PARAMETER = re.compile(r"<parameter=([^>]+)>(.*?)</parameter>", re.DOTALL)
 
+# Tool names that the XML tool-call grammars accept.
+_TOOL_NAME = re.compile(r"[A-Za-z0-9_.-]+")
+# The text that closes a grammar-constrained call.
+_CALL_END = "</function>\n</tool_call>"
+# Schema keys that allow an empty argument list without parameter blocks.
+_EMPTY_SCHEMA_KEYS = {
+    "type",
+    "properties",
+    "additionalProperties",
+    "required",
+    "minProperties",
+    "maxProperties",
+    "title",
+    "description",
+    "$schema",
+}
+
 
 def _trim_wrapping_newlines(value: str) -> str:
     """Strip the one newline the chat template puts on each side of a value."""
@@ -237,6 +254,82 @@ class Qwen3CoderToolParser(BaseToolParser):
     def has_tool_call(self, text: str) -> bool:
         return self.tool_call_start_token in text
 
+    @staticmethod
+    def _check_tool_names(names: list[str]) -> None:
+        if any(not _TOOL_NAME.fullmatch(name) for name in names):
+            raise ValueError("Tool names must contain only letters, digits, '_', '-', or '.'.")
+
+    def _call_tag(self, name: str, content: structural_tag.Format) -> structural_tag.TagFormat:
+        """Return the tag for one call to ``name`` with ``content`` as its body."""
+        return structural_tag.TagFormat(
+            begin=f"{self.tool_call_start_token}\n<function={name}>\n",
+            content=content,
+            end=_CALL_END,
+        )
+
+    @staticmethod
+    def _parameter_format(tool: Tool) -> structural_tag.Format:
+        """Return the grammar of the XML parameter blocks of one call to ``tool``.
+
+        The parameter blocks must match the tool's ``parameters`` schema.
+        Raises ``ValueError`` if the schema is not valid, or if xgrammar
+        cannot express it as XML parameter blocks.
+        """
+        tool_dict = tool.model_dump(exclude_none=True)
+        schema = tool_dict["function"].get("parameters") or {"type": "object"}
+        try:
+            jsonschema.validators.validator_for(schema).check_schema(schema)
+        except jsonschema.SchemaError as exc:
+            raise ValueError("Invalid tool parameter schema.") from exc
+        if schema.get("type") != "object":
+            raise ValueError("XML tool grammars need object parameter schemas.")
+        if schema.get("additionalProperties", False) is not False:
+            raise ValueError("XML tool grammars do not support additionalProperties.")
+        schema = {"properties": {}, **schema}
+        tool_dict["function"]["parameters"] = schema
+        try:
+            if not schema["properties"] and schema.keys() <= _EMPTY_SCHEMA_KEYS:
+                # Empty argument lists have no XML parameter blocks.
+                jsonschema.validate({}, schema)
+                return structural_tag.ConstStringFormat(value="")
+            # XGrammar's builtin Qwen3-Coder XML tool-call format.
+            template = xgrammar.get_builtin_structural_tag(
+                model="qwen_3_coder", tools=[tool_dict], reasoning=False
+            )
+            calls = cast(structural_tag.TriggeredTagsFormat, template.format)
+            parameters = str(
+                xgrammar.Grammar.from_structural_tag(
+                    structural_tag.StructuralTag(format=calls.tags[0].content)
+                )
+            )
+        except (RuntimeError, jsonschema.ValidationError) as exc:
+            raise ValueError("Invalid or unsupported tool parameter schema.") from exc
+        # Allow spacing after XML parameter terminals while preserving
+        # the excluded delimiter in string-value dispatch rules.
+        parameters = "\n".join(
+            re.sub(
+                r'"(?:\\.|[^"\\])*"',
+                lambda match: match[0] + r" [ \t\r\n]*"
+                if match[0] == '"</parameter>"'
+                else match[0],
+                line,
+            )
+            if "::=" in line
+            else line
+            for line in parameters.splitlines()
+        )
+        return structural_tag.GrammarFormat(grammar=parameters)
+
+    def _lenient_parameter_format(self, tool: Tool) -> structural_tag.Format:
+        """Return the parameter grammar of ``tool``, or free text if it has none."""
+        try:
+            return self._parameter_format(tool)
+        except ValueError as exc:
+            logger.warning(
+                f"The parameters of tool '{tool.function.name}' are not constrained: {exc}"
+            )
+            return structural_tag.AnyTextFormat()
+
     def build_required_structural_tag(
         self, tools: list[Tool], *, thinking: bool
     ) -> structural_tag.StructuralTag:
@@ -250,82 +343,81 @@ class Qwen3CoderToolParser(BaseToolParser):
         names = [tool.function.name for tool in tools]
         if not names or len(set(names)) != len(names):
             raise ValueError("Required tool calls need nonempty tools with unique names.")
-        if any(not re.fullmatch(r"[A-Za-z0-9_.-]+", name) for name in names):
-            raise ValueError("Tool names must contain only letters, digits, '_', '-', or '.'.")
-        tool_dicts = [tool.model_dump(exclude_none=True) for tool in tools]
-        for tool in tool_dicts:
-            schema = tool["function"].get("parameters") or {"type": "object"}
-            try:
-                jsonschema.validators.validator_for(schema).check_schema(schema)
-            except jsonschema.SchemaError as exc:
-                raise ValueError("Invalid required-tool parameter schema.") from exc
-            if schema.get("type") != "object":
-                raise ValueError("Required tools need object parameter schemas.")
-            if schema.get("additionalProperties", False) is not False:
-                raise ValueError("Required XML tools do not support additionalProperties.")
-            tool["function"]["parameters"] = {"properties": {}, **schema}
-        try:
-            # XGrammar's builtin Qwen3-Coder XML tool-call format.
-            template = xgrammar.get_builtin_structural_tag(
-                model="qwen_3_coder", tools=tool_dicts, reasoning=False
+        self._check_tool_names(names)
+        calls = structural_tag.TriggeredTagsFormat(
+            triggers=[self.tool_call_start_token],
+            tags=[
+                self._call_tag(tool.function.name, self._parameter_format(tool)) for tool in tools
+            ],
+            at_least_one=True,
+            excludes=["<think>", "</think>"],
+        )
+        elements = [structural_tag.RegexFormat(pattern=r"[ \t\r\n]*"), calls]
+        if thinking:
+            # The opening <think> is already in the prompt.
+            elements.insert(
+                0,
+                structural_tag.TagFormat(
+                    begin="",
+                    content=structural_tag.AnyTextFormat(excludes=[self.tool_call_start_token]),
+                    end="</think>",
+                ),
             )
-            calls = cast(structural_tag.TriggeredTagsFormat, template.format)
-            for tag, tool in zip(calls.tags, tool_dicts):
-                schema = tool["function"]["parameters"]
-                if not schema["properties"] and schema.keys() <= {
-                    "type",
-                    "properties",
-                    "additionalProperties",
-                    "required",
-                    "minProperties",
-                    "maxProperties",
-                    "title",
-                    "description",
-                    "$schema",
-                }:
-                    # Empty argument lists have no XML parameter blocks.
-                    jsonschema.validate({}, schema)
-                    tag.content = structural_tag.ConstStringFormat(value="")
-                else:
-                    parameters = str(
-                        xgrammar.Grammar.from_structural_tag(
-                            structural_tag.StructuralTag(format=tag.content)
-                        )
-                    )
-                    # Allow spacing after XML parameter terminals while preserving
-                    # the excluded delimiter in string-value dispatch rules.
-                    parameters = "\n".join(
-                        re.sub(
-                            r'"(?:\\.|[^"\\])*"',
-                            lambda match: match[0] + r" [ \t\r\n]*"
-                            if match[0] == '"</parameter>"'
-                            else match[0],
-                            line,
-                        )
-                        if "::=" in line
-                        else line
-                        for line in parameters.splitlines()
-                    )
-                    tag.content = structural_tag.GrammarFormat(grammar=parameters)
-                tag.end = "</function>\n</tool_call>"
-            calls.at_least_one = True
-            calls.triggers = [self.tool_call_start_token]
-            elements = [structural_tag.RegexFormat(pattern=r"[ \t\r\n]*"), calls]
-            if thinking:
-                # The opening <think> is already in the prompt.
-                elements.insert(
-                    0,
-                    structural_tag.TagFormat(
-                        begin="",
-                        content=structural_tag.AnyTextFormat(excludes=[self.tool_call_start_token]),
-                        end="</think>",
-                    ),
-                )
-            template.format = structural_tag.SequenceFormat(elements=elements)
+        template = structural_tag.StructuralTag(
+            format=structural_tag.SequenceFormat(elements=elements)
+        )
+        try:
             xgrammar.Grammar.from_structural_tag(template)
-        except (RuntimeError, jsonschema.ValidationError) as exc:
+        except RuntimeError as exc:
             raise ValueError("Invalid or unsupported required-tool parameter schema.") from exc
         return template
+
+    def build_strict_structural_tag_format(
+        self, tools: list[Tool], *, allow_strict_default: bool = True
+    ) -> dict[str, Any] | None:
+        """Build the XML tool-call grammar for requests with strict tools.
+
+        The arguments of a tool with ``strict=True`` must match its schema.
+        A tool without ``strict=True`` gets free text up to the end of the
+        call. Text outside tool calls stays free. Returns None if no tool is
+        strict, because this parser applies no server-side strict default.
+        """
+        if not tools or not any(tool.function.strict for tool in tools):
+            return None
+        try:
+            self._check_tool_names([tool.function.name for tool in tools])
+        except ValueError as exc:
+            logger.warning(f"Strict tools are not constrained: {exc}")
+            return None
+        tags = [
+            self._call_tag(
+                tool.function.name,
+                self._lenient_parameter_format(tool)
+                if tool.function.strict
+                else structural_tag.AnyTextFormat(),
+            )
+            for tool in tools
+        ]
+        # at_least_one and stop_after_first stay False: the model may answer
+        # in text, and may write more than one call.
+        calls = structural_tag.TriggeredTagsFormat(
+            triggers=[self.tool_call_start_token],
+            tags=tags,
+            at_least_one=False,
+            stop_after_first=False,
+        )
+        return calls.model_dump(mode="json", exclude_none=True)
+
+    def build_forced_structural_tag(self, tool: Tool) -> tuple[str, dict[str, Any]]:
+        """Build the prompt prefix and grammar for a named ``tool_choice``.
+
+        The prefix opens the call to ``tool``. The grammar continues it with
+        parameter blocks that match the tool's schema, then closes the call.
+        """
+        self._check_tool_names([tool.function.name])
+        tag = self._call_tag(tool.function.name, self._lenient_parameter_format(tool))
+        body = structural_tag.TagFormat(begin="", content=tag.content, end=tag.end)
+        return tag.begin, body.model_dump(mode="json", exclude_none=True)
 
     def detect_and_parse(self, text: str, tools: list[Tool]) -> StreamingParseResult:
         normal, calls = self._extract(text, tools)

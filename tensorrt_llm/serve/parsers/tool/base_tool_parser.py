@@ -4,7 +4,7 @@
 import json
 import re
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from partial_json_parser.core.exceptions import MalformedJSON, PartialJSON
 from partial_json_parser.core.options import Allow
@@ -581,6 +581,21 @@ class BaseToolParser(ABC):
             self, tools: List[Tool], *,
             thinking: bool) -> Optional[StructuralTag]:
         """Build a mandatory native tool-call format, or return None if unsupported."""
+        return None
+
+    def build_forced_structural_tag(
+            self, tool: Tool) -> Optional[Tuple[str, Dict[str, Any]]]:
+        """Build the prompt prefix and grammar for a named ``tool_choice``.
+
+        Override on parsers whose call bodies are not JSON (e.g.
+        qwen3_coder's XML parameter blocks). Returns ``(prefix, format)``:
+        the server writes ``prefix`` into the prompt to open the call to
+        ``tool``, and ``format`` is the xgrammar structural-tag format of the
+        rest of the call. The post-processor then reads the call with this
+        parser. Returns None to use the JSON-schema path of
+        `_build_forced_tool_call_decoding`. Raises ``ValueError`` if the call
+        cannot be forced.
+        """
         return None
 
     def forced_call_prefix(self, name: str) -> str:

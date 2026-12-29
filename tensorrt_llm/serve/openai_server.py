@@ -637,13 +637,6 @@ def _build_forced_tool_call_decoding(tools, tool_parser_name, forced_tool_name):
             f"Tool parser '{tool_parser_name}' is not registered; cannot "
             f"force tool_choice to function '{forced_tool_name}'.")
 
-    parser = tool_parser_cls()
-    if not parser.supports_structural_tag():
-        raise ValueError(
-            f"Tool parser '{tool_parser_name}' does not support structural "
-            "tags, which are required to honor tool_choice with a named "
-            "function.")
-
     forced_tool = next(
         (t for t in tools if t.function.name == forced_tool_name), None)
     if forced_tool is None:
@@ -651,6 +644,24 @@ def _build_forced_tool_call_decoding(tools, tool_parser_name, forced_tool_name):
         raise ValueError(
             f"tool_choice requested function '{forced_tool_name}' which is "
             f"not present in `tools`. Available functions: {available}.")
+
+    parser = tool_parser_cls()
+    # A parser whose call bodies are not JSON (qwen3_coder) supplies the
+    # call opening and a structural tag for the rest of the call. The caller
+    # tells these apart from the JSON path by ``guided.structural_tag``.
+    forced_markup = parser.build_forced_structural_tag(forced_tool)
+    if forced_markup is not None:
+        begin_prefix, stag_format = forced_markup
+        resp_format = ResponseFormat(type="structural_tag", format=stag_format)
+        return begin_prefix, GuidedDecodingParams(
+            structural_tag=resp_format.model_dump_json(by_alias=True,
+                                                       exclude_none=True))
+
+    if not parser.supports_structural_tag():
+        raise ValueError(
+            f"Tool parser '{tool_parser_name}' does not support structural "
+            "tags, which are required to honor tool_choice with a named "
+            "function.")
 
     info = parser.structure_info()(forced_tool.function.name)
     begin_prefix = parser.forced_call_prefix(
@@ -2851,6 +2862,7 @@ class OpenAIServer:
             # the tool call.
             forced_tool_name = None
             forced_tool_begin_prefix = None
+            forced_call_prefix = None
             if forced_tool_decoding is None and isinstance(
                     request.tool_choice, ChatCompletionNamedToolChoiceParam):
                 if not request.tools:
@@ -2949,6 +2961,10 @@ class OpenAIServer:
                         except ValueError as e:
                             raise InvalidRequestError(message=str(e)) from e
                         sampling_params.guided_decoding = forced_guided
+                        if forced_guided.structural_tag is not None:
+                            # The output continues the call markup in the
+                            # prefix, so the tool parser reads it.
+                            forced_call_prefix = forced_tool_begin_prefix
                     elif request.tool_choice != "none":
                         # Strict-tools path: structural tags with triggered_tags
                         # semantics; the parser may supply a default for omitted strict.
@@ -3011,6 +3027,7 @@ class OpenAIServer:
                         key="chat_parallel_tool_calls_unenforced")
             postproc_args = ChatPostprocArgs.from_request(request)
             postproc_args.single_call_stops = single_call_stops
+            postproc_args.forced_call_prefix = forced_call_prefix
             self._apply_spec_decode_stats_opt_in(postproc_args)
             # Some models' prompt-token accounting excludes trailing rendered
             # tokens (kimi_k3: the generation channel opener); the model still
