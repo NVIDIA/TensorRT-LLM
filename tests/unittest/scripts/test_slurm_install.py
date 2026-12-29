@@ -743,7 +743,7 @@ def test_fat_sqsh_builder_reads_the_package_through_fetch_helper() -> None:
     l0_text = "\n".join(l0_lines)
     for flow in ("runLLMTestlistWithAgent", "runLLMTestlistWithSbatch"):
         assert _groovy_function_body(l0_lines, flow).count("computeFatSqshPath(") == 1
-    assert l0_text.count("fatSqshPath: fatSqshPath,") == 4
+    assert l0_text.count("fatSqshPath: fatSqshPath,") == 5
     assert (
         'def name = "fat-commit-${commitTag}-image-${imageTag}-${packageTag}-script-${scriptHash}"'
         in compute
