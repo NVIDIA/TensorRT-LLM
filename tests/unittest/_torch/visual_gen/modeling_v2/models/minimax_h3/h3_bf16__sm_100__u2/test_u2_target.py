@@ -83,7 +83,10 @@ def test_u2_attention_ulysses_and_vae_contracts_and_references() -> None:
     v = torch.randn(1, 16, 4, 128, dtype=torch.bfloat16)
     assert dit_attn.h3_dit_attn_cute.can_use(q, k, v, enabled=False) is False
     assert dit_attn.h3_dit_attn_cute.can_use(q, k, v, causal=True) is False
-    assert dit_attn_online_sfu.h3_dit_attn_online_sfu.is_valid(q, k, v) is False  # CPU rejected
+    with pytest.raises(AssertionError):
+        dit_attn_online_sfu.h3_dit_attn_online_sfu.is_valid(q, k, v)
+    with pytest.raises(AssertionError):
+        dit_attn_online_sfu.h3_dit_attn_hybrid_poly_sfu.is_valid(q, k, v)
     ref_da = dit_attn.h3_dit_attn_cute.reference(q, k, v, valid_seq_len=12)
     ref_sfu = dit_attn_online_sfu.h3_dit_attn_online_sfu.reference(q, k, v, valid_seq_len=12)
     torch.testing.assert_close(ref_da, ref_sfu, atol=1e-2, rtol=1e-2)
@@ -180,6 +183,59 @@ def test_u2_runtime_state_isolation_lifecycle_and_cleanup() -> None:
         pipe.decode_latents(torch.zeros(1), lambda x: x)
     assert seen == [st_b, st_b]
     assert get_u2_runtime_state() is None
+
+
+@pytest.mark.cpu_only
+def test_u2_sleep_drains_before_clearing_caches_and_frees_vae_out_buf() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u2.pipeline import (
+        MiniMaxH3Bf16Sm100U2Pipeline,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u2.runtime_state import (
+        U2RuntimeState,
+    )
+
+    pipe = MiniMaxH3Bf16Sm100U2Pipeline.__new__(MiniMaxH3Bf16Sm100U2Pipeline)
+    pipe._runtime_state = U2RuntimeState()
+    pipe._runtime_state.ulysses_process_groups["g"] = object()  # type: ignore[assignment]
+    pipe._pinned_staging = {"k": torch.zeros(4)}
+    pipe.vae = SimpleNamespace(
+        _w5_out_buf=torch.zeros(4),
+        _w5_out_buf_key=("k",),
+        decoder=SimpleNamespace(_cached_rope_tables={"a": 1}, _cached_rope_tables_2d={"b": 2}),
+        reset_w8_adaptive_state=MagicMock(),
+    )
+    pipe.transformer = SimpleNamespace(reset_online_rebalancer=MagicMock())
+    pipe._sleep_manager = None
+
+    # Rejected sleep (not enabled) must NOT touch live caches or VAE buffer
+    with pytest.raises(RuntimeError):
+        pipe.sleep()
+    assert pipe.vae._w5_out_buf is not None
+    assert "k" in pipe._pinned_staging
+
+    # Valid sleep must clear caches only inside on_drained (not before)
+    observed: list[bool] = []
+
+    class _FakeSleepMgr:
+        def sleep(self, *, on_drained=None):
+            observed.append(pipe.vae._w5_out_buf is not None)
+            if on_drained is not None:
+                on_drained()
+            observed.append(pipe.vae._w5_out_buf is None)
+
+    pipe._sleep_manager = _FakeSleepMgr()
+    pipe._check_sleep_world_size = lambda: None  # type: ignore[method-assign]
+    pipe._iter_attention_runtimes = lambda: iter(())  # type: ignore[method-assign]
+    pipe.sleep()
+    assert observed == [True, True]
+    assert pipe.vae._w5_out_buf is None
+    assert pipe.vae._w5_out_buf_key is None
+    assert not pipe.vae.decoder._cached_rope_tables
+    assert not pipe.vae.decoder._cached_rope_tables_2d
+    assert "g" in pipe._runtime_state.ulysses_process_groups
 
 
 @pytest.mark.skipif(not _is_sm100(), reason="Requires SM100 CUDA")

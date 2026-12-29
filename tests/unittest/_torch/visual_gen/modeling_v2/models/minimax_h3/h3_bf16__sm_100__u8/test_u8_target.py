@@ -282,6 +282,62 @@ def test_u8_runtime_state_cleanup_handles_tuple_workspace_keys_and_tunable_resto
     assert not st.groups
 
 
+@pytest.mark.cpu_only
+def test_u8_text_encoder_cleanup_drops_cpp_runner_and_sleep_drains_first() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u8.text_encoder_tp import (
+        MiniMaxH3TensorParallelTextEncoder,
+    )
+
+    enc = MiniMaxH3TensorParallelTextEncoder.__new__(MiniMaxH3TensorParallelTextEncoder)
+    enc.embedding = torch.zeros(1)
+    enc._graphs = {}
+    enc._graph_pool = None
+    enc._graph_stream = None
+    enc._graph_weight_ptr = None
+    runner = MagicMock()
+    enc._cpp_runner = runner
+    layer = SimpleNamespace(_invalidate_fast_cache=MagicMock())
+    enc.layers = [layer]  # type: ignore[assignment]
+    enc._positions_cache = None
+    enc._offsets_cache = {}
+    enc._fast_workspaces = {}
+
+    enc.cleanup()
+    runner.reset_workspaces.assert_called_once()
+    assert enc._cpp_runner is None
+    layer._invalidate_fast_cache.assert_called_once()
+
+    pipe = H3Bf16Sm100U8Pipeline.__new__(H3Bf16Sm100U8Pipeline)
+    pipe._runtime_state = U8RuntimeState()
+    pipe._runtime_state.workspaces["g"] = object()
+    pipe.vae = None
+    pipe.audio_vae = None
+    pipe.text_encoder = None
+    pipe.transformer = None
+    pipe._sleep_manager = None
+    with pytest.raises(RuntimeError):
+        pipe.sleep()
+    assert "g" in pipe._runtime_state.workspaces
+
+    observed: list[bool] = []
+
+    class _FakeSleepMgr:
+        def sleep(self, *, on_drained=None):
+            observed.append("g" in pipe._runtime_state.workspaces)
+            if on_drained is not None:
+                on_drained()
+            observed.append(len(pipe._runtime_state.workspaces) == 0)
+
+    pipe._sleep_manager = _FakeSleepMgr()
+    pipe._check_sleep_world_size = lambda: None  # type: ignore[method-assign]
+    pipe._iter_attention_runtimes = lambda: iter(())  # type: ignore[method-assign]
+    pipe.sleep()
+    assert observed == [True, True]
+
+
 @pytest.mark.skipif(not _is_sm100(), reason="Requires SM100 CUDA")
 def test_u8_sm100_cuda_ops_parity_against_reference() -> None:
     torch.manual_seed(3)

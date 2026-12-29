@@ -348,11 +348,15 @@ class MiniMaxH3Bf16Sm100U1Pipeline(H3PipelineBase):
             if rope_2d is not None:
                 rope_2d.clear()
 
+    def _release_attention_runtimes(self) -> None:
+        rt_state = getattr(self, "_runtime_state", None)
+        with u1_runtime_state_context(rt_state) if rt_state is not None else nullcontext():
+            super()._release_attention_runtimes()
+            self._clear_runtime_caches()
+
     def sleep(self) -> None:
         rt_state = getattr(self, "_runtime_state", None)
         with u1_runtime_state_context(rt_state) if rt_state is not None else nullcontext():
-            if getattr(self, "_sleep_manager", None) is not None:
-                self._clear_runtime_caches()
             super().sleep()
 
     def wake_up(self) -> None:

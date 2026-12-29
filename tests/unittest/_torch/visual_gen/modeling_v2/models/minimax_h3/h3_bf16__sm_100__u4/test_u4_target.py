@@ -201,9 +201,21 @@ def test_u4_runtime_state_sleep_preserves_topology_and_restores_tunable() -> Non
         _can_skip_pass2_for_layer,
     )
 
+    class _FakePinnedMod:
+        def __init__(self) -> None:
+            self.cleared = 0
+
+        def clear_plans(self) -> None:
+            self.cleared += 1
+
     st = U4RuntimeState()
+    pinned_mod = _FakePinnedMod()
     st.groups["ulysses"] = object()  # type: ignore[assignment]
     st.layer_norm_prod_bounds[0] = 100.0
+    st.pinned_modules[1] = pinned_mod
+    st.tracked_pinned_linears.add(pinned_mod)
+    st.enabled_hetero_token_groups.add("ulysses")
+    st.runtime_fmha_plans["ulysses"] = {0: object()}
     st.workspaces["ulysses"] = object()
     st.prev_tunable_state = (False, False, "orig.csv")
 
@@ -212,6 +224,11 @@ def test_u4_runtime_state_sleep_preserves_topology_and_restores_tunable() -> Non
         st.cleanup(preserve_topology=True)
     assert "ulysses" in st.groups
     assert st.layer_norm_prod_bounds[0] == 100.0
+    assert pinned_mod.cleared == 1
+    assert st.pinned_modules.get(1) is pinned_mod
+    assert pinned_mod in st.tracked_pinned_linears
+    assert "ulysses" in st.enabled_hetero_token_groups
+    assert "ulysses" in st.runtime_fmha_plans
     assert not st.workspaces
     assert st.prev_tunable_state is None
     fake_tun.enable.assert_called_once_with(False)
@@ -224,8 +241,13 @@ def test_u4_runtime_state_sleep_preserves_topology_and_restores_tunable() -> Non
         assert _can_skip_pass2_for_layer(-1, 38144) is False
 
     st.cleanup(preserve_topology=False)
+    assert pinned_mod.cleared == 2
     assert not st.groups
     assert not st.layer_norm_prod_bounds
+    assert not st.pinned_modules
+    assert not st.tracked_pinned_linears
+    assert not st.enabled_hetero_token_groups
+    assert not st.runtime_fmha_plans
 
 
 @pytest.mark.skipif(not _is_sm100(), reason="Requires SM100 CUDA")

@@ -402,11 +402,9 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
         with self._execution_context():
             super().wake_up()
 
-    def sleep(self) -> None:
+    def _release_attention_runtimes(self) -> None:
         with self._execution_context():
-            if self._sleep_manager is None:
-                raise RuntimeError("Pipeline sleep was not enabled during loading")
-            self._check_sleep_world_size()
+            super()._release_attention_runtimes()
             if self.vae is not None and hasattr(self.vae, "cleanup"):
                 self.vae.cleanup()
             if self.audio_vae is not None:
@@ -424,6 +422,9 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
             if rt_state is not None:
                 rt_state.cleanup(preserve_topology=True)
             self._audio_decode_stream = None
+
+    def sleep(self) -> None:
+        with self._execution_context():
             super().sleep()
 
     def cleanup(self) -> None:
@@ -569,8 +570,6 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
         keyframes: list[Image.Image],
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Coordinate TE errors, shapes, and text-only tags in 1 AllReduce + 1 Broadcast."""
-        trace_on = False
-        t_start = time.perf_counter() if trace_on else 0.0
         use_r5_pre = r5_pre_opt_enabled()
         # Reserve the 12-int64 device error-control buffer BEFORE encoding so error
         # coordination never requires allocation inside the exception handler.
@@ -580,7 +579,6 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
         text_token_tags: torch.Tensor | None = None
         tags_cpu: torch.Tensor | None = None
         local_error: Exception | None = None
-        t_after_local = t_start
         if use_r5_pre:
             try:
                 meta, meta_host = self._get_r5_meta_buffers()
@@ -596,8 +594,6 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
         try:
             if self._loads_text_encoder_on_this_rank:
                 prompt_embeds, text_token_tags = self._encode_prompt_local(prompt, keyframes)
-                if trace_on:
-                    t_after_local = time.perf_counter()
             if self._loads_text_encoder_on_this_rank and self.rank == 0:
                 if prompt_embeds is None or text_token_tags is None:
                     raise ValueError("rank 0 prompt outputs are required for MiniMax-H3 broadcast.")
@@ -658,16 +654,6 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
             prompt_embeds = torch.empty(pe_shape, dtype=self.dtype, device=self.device)
         assert prompt_embeds is not None
         dist.broadcast(prompt_embeds, src=0)
-
-        if trace_on:
-            t_end = time.perf_counter()
-            logger.info(
-                "H3_R5_PRE_TRACE[rank=%d] encode_prompt_fused_broadcast: local=%.2fms total=%.2fms pe_shape=%s",
-                self.rank,
-                (t_after_local - t_start) * 1000.0,
-                (t_end - t_start) * 1000.0,
-                pe_shape,
-            )
 
         if all_text_tags:
             if self.rank == 0 and tags_cpu is not None:

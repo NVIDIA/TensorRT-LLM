@@ -1406,20 +1406,40 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
         self._audio_decode_stream = None
         self._adaln_overlap_stream = None
         self._warmup_audio_specs = None
+        if not preserve_topology:
+            pinned_staging = getattr(self, "_pinned_staging", None)
+            if pinned_staging is not None:
+                pinned_staging.clear()
         if getattr(self, "transformer", None) is not None and hasattr(
             self.transformer, "reset_online_rebalancer"
         ):
             self.transformer.reset_online_rebalancer()
-        if getattr(self, "vae", None) is not None and hasattr(self.vae, "reset_w8_adaptive_state"):
-            self.vae.reset_w8_adaptive_state()
+        vae = getattr(self, "vae", None)
+        if vae is not None:
+            if hasattr(vae, "reset_w8_adaptive_state"):
+                vae.reset_w8_adaptive_state()
+            vae._w5_out_buf = None
+            vae._w5_out_buf_key = None
+            decoder = getattr(vae, "decoder", None)
+            if decoder is not None:
+                rope_3d = getattr(decoder, "_cached_rope_tables", None)
+                if rope_3d is not None:
+                    rope_3d.clear()
+                rope_2d = getattr(decoder, "_cached_rope_tables_2d", None)
+                if rope_2d is not None:
+                    rope_2d.clear()
         if getattr(self, "_runtime_state", None) is not None:
             self._runtime_state.cleanup(preserve_topology=preserve_topology)
+
+    def _release_attention_runtimes(self) -> None:
+        rt_state = getattr(self, "_runtime_state", None)
+        with u2_runtime_state_context(rt_state) if rt_state is not None else nullcontext():
+            super()._release_attention_runtimes()
+            self._clear_u2_runtime_caches(preserve_topology=True)
 
     def sleep(self) -> None:
         rt_state = getattr(self, "_runtime_state", None)
         with u2_runtime_state_context(rt_state) if rt_state is not None else nullcontext():
-            if getattr(self, "_sleep_manager", None) is not None:
-                self._clear_u2_runtime_caches(preserve_topology=True)
             super().sleep()
 
     def wake_up(self) -> None:

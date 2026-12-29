@@ -1258,7 +1258,7 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         dtype = (
             autocast_dtype
             if autocast_dtype is not None
-            else getattr(self, "_vae_compute_dtype", torch.bfloat16)
+            else getattr(self, "_vae_compute_dtype", torch.float16)
         )
         warmed: list[int] = []
         max_b = max(missing)

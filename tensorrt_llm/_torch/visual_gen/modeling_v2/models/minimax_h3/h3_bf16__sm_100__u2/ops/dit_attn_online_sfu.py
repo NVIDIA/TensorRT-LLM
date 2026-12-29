@@ -191,14 +191,16 @@ class H3DitAttnOnlineSfu(OpWrapper):
         *,
         key_padding_mask: torch.Tensor | None = None,
         valid_seq_len: int | None = None,
-    ) -> bool:
-        return self.can_use(
-            q,
-            k,
-            v,
-            key_padding_mask=key_padding_mask,
-            valid_seq_len=valid_seq_len,
-        )
+    ) -> None:
+        assert q.is_cuda and q.dtype == k.dtype == v.dtype == torch.bfloat16
+        assert q.ndim == 4 and q.shape == k.shape == v.shape
+        assert q.shape[0] == 1 and is_supported_heads(q.shape[2]) and q.shape[3] == D
+        if key_padding_mask is not None:
+            assert (
+                key_padding_mask.shape == (1, q.shape[1]) and key_padding_mask.dtype == torch.bool
+            )
+        if valid_seq_len is not None:
+            assert 0 < valid_seq_len <= q.shape[1]
 
 
 class H3DitAttnHybridPolySfu(OpWrapper):
@@ -291,15 +293,17 @@ class H3DitAttnHybridPolySfu(OpWrapper):
         valid_seq_len: int | None = None,
         precomputed_qk_max: torch.Tensor | None = None,
         fma_chunks: int | None = None,
-    ) -> bool:
+    ) -> None:
         del precomputed_qk_max, fma_chunks
-        return self.can_use(
-            q,
-            k,
-            v,
-            key_padding_mask=key_padding_mask,
-            valid_seq_len=valid_seq_len,
-        )
+        assert q.is_cuda and q.dtype == k.dtype == v.dtype == torch.bfloat16
+        assert q.ndim == 4 and q.shape == k.shape == v.shape
+        assert q.shape[0] == 1 and is_supported_heads(q.shape[2]) and q.shape[3] == D
+        if key_padding_mask is not None:
+            assert (
+                key_padding_mask.shape == (1, q.shape[1]) and key_padding_mask.dtype == torch.bool
+            )
+        if valid_seq_len is not None:
+            assert 0 < valid_seq_len <= q.shape[1]
 
 
 h3_dit_attn_online_sfu = H3DitAttnOnlineSfu()

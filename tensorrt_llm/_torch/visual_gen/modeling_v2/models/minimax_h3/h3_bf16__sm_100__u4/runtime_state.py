@@ -79,7 +79,6 @@ class U4RuntimeState:
         self.cublaslt_handles: dict[int, ctypes.c_void_p] = {}
         self.cublaslt_workspaces: dict[int, torch.Tensor] = {}
         self.heuristic_tactic_cache: dict[Any, Any] = {}
-        self.registered_vae_tunable_shapes: dict[tuple[str, int, int, int], str] = {}
         self.pinned_modules: weakref.WeakValueDictionary[int, Any] = weakref.WeakValueDictionary()
         self.tracked_pinned_linears: weakref.WeakSet[Any] = weakref.WeakSet()
         self.next_pinned_module_id: int = 1
@@ -154,7 +153,8 @@ class U4RuntimeState:
         self.runtime_token_shards.clear()
         self.runtime_valid_seq_len.clear()
         self.pending_split_qkv_slots.clear()
-        self.runtime_fmha_plans.clear()
+        if not preserve_topology:
+            self.runtime_fmha_plans.clear()
         self.timing_active = False
         self.timing_recorders.clear()
         self.window_timing_recorders.clear()
@@ -170,7 +170,8 @@ class U4RuntimeState:
         self.closed_loop_phase_a_ms.clear()
         self.closed_loop_phase_a_safe_mode.clear()
         self.last_resolved_token_rows.clear()
-        self.enabled_hetero_token_groups.clear()
+        if not preserve_topology:
+            self.enabled_hetero_token_groups.clear()
         self.certified_ones_cache.clear()
         if self.dit_attn_workspace_cache is not None:
             self.dit_attn_workspace_cache.workspaces.clear()
@@ -203,9 +204,9 @@ class U4RuntimeState:
         self.cublaslt_handles.clear()
         self.cublaslt_workspaces.clear()
         self.heuristic_tactic_cache.clear()
-        self.registered_vae_tunable_shapes.clear()
-        self.pinned_modules.clear()
-        self.tracked_pinned_linears.clear()
+        if not preserve_topology:
+            self.pinned_modules.clear()
+            self.tracked_pinned_linears.clear()
         self.dummy_bias_by_dev.clear()
         self.latents_norm_cache.clear()
         self.audio_graph_states.clear()

@@ -13,16 +13,9 @@ Targets the two dominant Video VAE decoder projections (36 blocks each, FP16 + b
     (-8.5% latency, -8.0% energy, -7.43 ms/req over 36 layers).
   - Combined verified gain: ``-10.56 ms/req`` with zero custom math changes.
 
-Provides two disjoint integration entrypoints (keeping this file 100% disjoint from
-``ops/linear.py``, ``ops/vae.py``, ``components/vae.py``, and ``components/tiled_vae.py``):
-  1. ``install_pinned_vae_projections(decoder)`` — installs ``MiniMaxH3VaePinnedLinear``
-     (cached CUDA-graph-safe ``cublasLtMatmul`` with ``CUBLASLT_EPILOGUE_BIAS``) on all 36
-     decoder blocks' ``attn.to_out[0]`` and ``ff.net[2]``. Hook in
-     ``components/vae.py:_prepare_vae_decoder`` right after ``install_fused_vae_ffn(...)``.
-  2. ``register_h3_vae_gemm_tunable_tactics(m)`` — registers the resolved cuBLASLt tactics
-     via ``torch.cuda.tunable`` (``GemmAndBiasTunableOp_Half_TN``) without touching DiT BF16
-     entries in ``ops/linear.py``. Hook in ``components/tiled_vae.py:_ensure_decoder_graphs``
-     right after ``h3_vae_attention.warmup(device, b_sz)``.
+Provides ``install_pinned_vae_projections(decoder)`` to install ``MiniMaxH3VaePinnedLinear``
+(cached CUDA-graph-safe ``cublasLtMatmul`` with ``CUBLASLT_EPILOGUE_BIAS``) on all 36
+decoder blocks' ``attn.to_out[0]`` and ``ff.net[2]``.
 """
 
 from __future__ import annotations
@@ -44,7 +37,6 @@ import torch.nn.functional as F
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
 
-from ...ops.linear_tactics import register_tunable_tactic_entry
 from ..runtime_state import ensure_u4_runtime_state, get_u4_runtime_state
 
 # Video VAE decoder projection geometry (36 transformer blocks, FP16 + bias)
@@ -874,122 +866,3 @@ def warmup_pinned_vae_projections(
         if isinstance(mod, MiniMaxH3VaePinnedLinear) and mod.warmup_rows(m, device=device):
             count += 1
     return count
-
-
-# ---------------------------------------------------------------------------
-# Path B: PyTorch torch.cuda.tunable Registration (Mirrors ops/linear.py)
-# ---------------------------------------------------------------------------
-
-
-def h3_vae_gemm_params_signature(n: int, m: int, k: int) -> str:
-    """Return PyTorch TunableOp params signature for ``[m, k] @ [n, k]^T``."""
-    n_i, m_i, k_i = int(n), int(m), int(k)
-    return f"tn_{n_i}_{m_i}_{k_i}_ld_{k_i}_{k_i}_{n_i}"
-
-
-def register_h3_vae_gemm_tunable_tactic(
-    n: int,
-    m: int,
-    k: int,
-    *,
-    tactic_name: str,
-    op_cls: str = "GemmAndBiasTunableOp_Half_TN",
-    min_rows: int = H3_VAE_GEMM_MIN_ROWS,
-    max_rows: int = H3_VAE_GEMM_MAX_ROWS,
-    label: str = "H3VaeGemmTunable",
-) -> bool:
-    """Pin an SM100 cuBLASLt FP16+bias tactic via ``torch.cuda.tunable``.
-
-    Leaves DiT BF16 entries registered by ``ops/linear.py`` untouched and keeps
-    online tuning disabled (``tuning_enable(False)``).
-    """
-    n_i, rows, k_i = int(n), int(m), int(k)
-    if not tactic_name or rows < int(min_rows) or rows > int(max_rows):
-        return False
-    state = ensure_u4_runtime_state()
-    key = (op_cls, n_i, rows, k_i)
-    prev = state.registered_vae_tunable_shapes.get(key)
-    if prev is not None:
-        return prev == tactic_name
-    if not torch.cuda.is_available() or get_sm_version() < 100:
-        return False
-    ok = register_tunable_tactic_entry(
-        op_cls,
-        h3_vae_gemm_params_signature(n_i, rows, k_i),
-        tactic_name=tactic_name,
-        first_init=(not state.registered_vae_tunable_shapes and not state.registered_gemm_shapes),
-        label=label,
-        state=state,
-    )
-    if ok:
-        state.registered_vae_tunable_shapes[key] = tactic_name
-    return ok
-
-
-def register_h3_vae_gemm_tunable_tactics(
-    m: int,
-    *,
-    to_out_tactic: str | None = None,
-    ffn_down_tactic: str | None = None,
-    op_cls: str = "GemmAndBiasTunableOp_Half_TN",
-    device: int | torch.device = 0,
-) -> dict[str, bool]:
-    """Resolve and register SM100 cuBLASLt tactics for Video VAE ``to_out`` and ``ffn_down``.
-
-    When explicit tactic strings are omitted, auto-resolves the exact cuBLASLt tactic string
-    matching the GB200 verified winners (``to_out``: ``t232/c6/sk1``, ``ffn_down``: ``t513/c6/sk1``).
-    """
-    rows = int(m)
-    if rows < H3_VAE_GEMM_MIN_ROWS or rows > H3_VAE_GEMM_MAX_ROWS:
-        return {"to_out": False, "ffn_down": False}
-
-    t_out = to_out_tactic
-    if t_out is None:
-        res_out = resolve_vae_cublaslt_tactic(
-            rows,
-            H3_VAE_TO_OUT_N,
-            H3_VAE_TO_OUT_K,
-            preferred_configs=H3_VAE_TO_OUT_PREFERRED_CONFIGS,
-            has_bias=True,
-            device=device,
-        )
-        t_out = str(res_out["tactic_name"]) if res_out else None
-
-    t_ffn = ffn_down_tactic
-    if t_ffn is None:
-        res_ffn = resolve_vae_cublaslt_tactic(
-            rows,
-            H3_VAE_FFN_DOWN_N,
-            H3_VAE_FFN_DOWN_K,
-            preferred_configs=H3_VAE_FFN_DOWN_PREFERRED_CONFIGS,
-            has_bias=True,
-            device=device,
-        )
-        t_ffn = str(res_ffn["tactic_name"]) if res_ffn else None
-
-    return {
-        "to_out": (
-            register_h3_vae_gemm_tunable_tactic(
-                H3_VAE_TO_OUT_N,
-                rows,
-                H3_VAE_TO_OUT_K,
-                tactic_name=t_out,
-                op_cls=op_cls,
-                label="H3VaeToOutTunable",
-            )
-            if t_out
-            else False
-        ),
-        "ffn_down": (
-            register_h3_vae_gemm_tunable_tactic(
-                H3_VAE_FFN_DOWN_N,
-                rows,
-                H3_VAE_FFN_DOWN_K,
-                tactic_name=t_ffn,
-                op_cls=op_cls,
-                label="H3VaeFfnDownTunable",
-            )
-            if t_ffn
-            else False
-        ),
-    }

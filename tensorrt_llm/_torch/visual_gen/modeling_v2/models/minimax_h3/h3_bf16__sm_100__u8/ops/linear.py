@@ -81,7 +81,7 @@ def register_h3_to_out_tunable_tactic(
     state = ensure_u8_runtime_state()
     if rows in state.registered_to_out_rows:
         return True
-    if not torch.cuda.is_available() or get_sm_version() < 100:
+    if not torch.cuda.is_available() or get_sm_version() != 100:
         return False
     ok = register_bf16_tn_tunable_tactic(
         H3_TO_OUT_N,

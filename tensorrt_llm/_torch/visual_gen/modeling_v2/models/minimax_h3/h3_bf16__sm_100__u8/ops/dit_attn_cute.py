@@ -466,50 +466,21 @@ class H3DitAttnCuteCache:
         if out is None:
             out = torch.empty_like(q)
         ws = self.workspace(q.device)
-        use_persist = False
 
         if main_rows > 0:
-            if use_persist:
-                group_tiles = (main_rows + CLUSTER_M - 1) // CLUSTER_M
-                flags_a, _, certified, head_shifts = _kernel_certify_all_heads(
-                    q=q_real[:, :main_rows],
-                    k=k_real,
-                    kv_len=eff_k,
-                    heads=heads,
-                    workspace=ws,
-                    total_clusters_a=group_tiles * heads,
-                    fused_norm_partials=fused_norm_partials,
-                    rank_m_tiles=rank_m_tiles,
-                    use_polynomial=use_polynomial,
-                    adaptive_shift=adaptive_shift,
-                )
-                _kernel_run_precertified(
-                    q_real[:, :main_rows],
-                    k_real,
-                    v_real,
-                    out[:, :main_rows],
-                    flags=flags_a,
-                    certified=certified,
-                    head_shifts=head_shifts,
-                    use_polynomial=use_polynomial,
-                    early_exit=early_exit,
-                    persistent_pass1=True,
-                    workspace=ws,
-                )
-            else:
-                h3_dit_attn_cute(
-                    q_real[:, :main_rows],
-                    k_real,
-                    v_real,
-                    out=out[:, :main_rows],
-                    workspace=ws,
-                    use_polynomial=use_polynomial,
-                    runtime_weight_shift=runtime_weight_shift,
-                    early_exit=early_exit,
-                    adaptive_shift=adaptive_shift,
-                    fused_norm_partials=fused_norm_partials,
-                    rank_m_tiles=rank_m_tiles,
-                )
+            h3_dit_attn_cute(
+                q_real[:, :main_rows],
+                k_real,
+                v_real,
+                out=out[:, :main_rows],
+                workspace=ws,
+                use_polynomial=use_polynomial,
+                runtime_weight_shift=runtime_weight_shift,
+                early_exit=early_exit,
+                adaptive_shift=adaptive_shift,
+                fused_norm_partials=fused_norm_partials,
+                rank_m_tiles=rank_m_tiles,
+            )
             self._run_tail_fa4(
                 q_real[:, main_rows:eff_q],
                 k_real,
@@ -518,47 +489,19 @@ class H3DitAttnCuteCache:
             )
         else:
             out_slice = out[:, :eff_q] if eff_q < full_q_len else out
-            if use_persist:
-                group_tiles = (eff_q + CLUSTER_M - 1) // CLUSTER_M
-                flags_a, _, certified, head_shifts = _kernel_certify_all_heads(
-                    q=q_real,
-                    k=k_real,
-                    kv_len=eff_k,
-                    heads=heads,
-                    workspace=ws,
-                    total_clusters_a=group_tiles * heads,
-                    fused_norm_partials=fused_norm_partials,
-                    rank_m_tiles=rank_m_tiles,
-                    use_polynomial=use_polynomial,
-                    adaptive_shift=adaptive_shift,
-                )
-                _kernel_run_precertified(
-                    q_real,
-                    k_real,
-                    v_real,
-                    out_slice,
-                    flags=flags_a,
-                    certified=certified,
-                    head_shifts=head_shifts,
-                    use_polynomial=use_polynomial,
-                    early_exit=early_exit,
-                    persistent_pass1=True,
-                    workspace=ws,
-                )
-            else:
-                h3_dit_attn_cute(
-                    q_real,
-                    k_real,
-                    v_real,
-                    out=out_slice,
-                    workspace=ws,
-                    use_polynomial=use_polynomial,
-                    runtime_weight_shift=runtime_weight_shift,
-                    early_exit=early_exit,
-                    adaptive_shift=adaptive_shift,
-                    fused_norm_partials=fused_norm_partials,
-                    rank_m_tiles=rank_m_tiles,
-                )
+            h3_dit_attn_cute(
+                q_real,
+                k_real,
+                v_real,
+                out=out_slice,
+                workspace=ws,
+                use_polynomial=use_polynomial,
+                runtime_weight_shift=runtime_weight_shift,
+                early_exit=early_exit,
+                adaptive_shift=adaptive_shift,
+                fused_norm_partials=fused_norm_partials,
+                rank_m_tiles=rank_m_tiles,
+            )
 
         if eff_q < full_q_len:
             out[:, eff_q:].zero_()
@@ -740,7 +683,6 @@ class H3DitAttnCuteCache:
         last_out = q.new_empty((1, rows, tail_heads, D))
 
         if eff_shared:
-            use_persist = False
             group_tiles = (rows + CLUSTER_M - 1) // CLUSTER_M
             flags_a, flags_b, certified, head_shifts = _kernel_certify_all_heads(
                 q=q_real[:, :rows],
@@ -765,7 +707,7 @@ class H3DitAttnCuteCache:
                 head_shifts=head_shifts[:first],
                 use_polynomial=use_polynomial,
                 early_exit=early_exit,
-                persistent_pass1=use_persist,
+                persistent_pass1=False,
                 workspace=ws,
             )
             between(first_out)
@@ -779,7 +721,7 @@ class H3DitAttnCuteCache:
                 head_shifts=head_shifts[first:],
                 use_polynomial=use_polynomial,
                 early_exit=early_exit,
-                persistent_pass1=use_persist,
+                persistent_pass1=False,
                 workspace=ws,
             )
         else:
@@ -871,7 +813,6 @@ class H3DitAttnCuteCache:
             and plan.dit_2cta_call2_clusters > 0
         )
 
-        use_persist = False
         if do_split:
             flags_a, flags_b, certified, head_shifts = _kernel_certify_all_heads(
                 kv_len=s_kv,
@@ -899,7 +840,7 @@ class H3DitAttnCuteCache:
                 head_shifts=head_shifts,
                 use_polynomial=use_polynomial,
                 early_exit=early_exit,
-                persistent_pass1=use_persist,
+                persistent_pass1=False,
                 workspace=ws,
             )
             assert between is not None
@@ -916,7 +857,7 @@ class H3DitAttnCuteCache:
                 head_shifts=head_shifts,
                 use_polynomial=use_polynomial,
                 early_exit=early_exit,
-                persistent_pass1=use_persist,
+                persistent_pass1=False,
                 workspace=ws,
             )
             return out
@@ -947,7 +888,7 @@ class H3DitAttnCuteCache:
             head_shifts=head_shifts,
             use_polynomial=use_polynomial,
             early_exit=early_exit,
-            persistent_pass1=use_persist,
+            persistent_pass1=False,
             workspace=ws,
         )
 

@@ -219,6 +219,48 @@ def test_u1_runtime_state_isolation_lifecycle_and_cleanup() -> None:
     assert get_u1_runtime_state() is None
 
 
+@pytest.mark.cpu_only
+def test_u1_sleep_clears_caches_only_after_drain() -> None:
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u1.runtime_state import (
+        U1RuntimeState,
+    )
+
+    pipe = MiniMaxH3Bf16Sm100U1Pipeline.__new__(MiniMaxH3Bf16Sm100U1Pipeline)
+    pipe._runtime_state = U1RuntimeState()
+    pipe._pinned_latent_cache = {"k": torch.zeros(4)}
+    pipe._pinned_step_check_cache = {"s": torch.zeros(4)}
+    pipe.vae = SimpleNamespace(
+        decoder=SimpleNamespace(_cached_rope_tables={"a": 1}, _cached_rope_tables_2d={"b": 2})
+    )
+    pipe._sleep_manager = None
+
+    with pytest.raises(RuntimeError):
+        pipe.sleep()
+    assert "k" in pipe._pinned_latent_cache
+    assert pipe.vae.decoder._cached_rope_tables == {"a": 1}
+
+    observed: list[bool] = []
+
+    class _FakeSleepMgr:
+        def sleep(self, *, on_drained=None):
+            observed.append("k" in pipe._pinned_latent_cache)
+            if on_drained is not None:
+                on_drained()
+            observed.append(len(pipe._pinned_latent_cache) == 0)
+
+    pipe._sleep_manager = _FakeSleepMgr()
+    pipe._check_sleep_world_size = lambda: None  # type: ignore[method-assign]
+    pipe._iter_attention_runtimes = lambda: iter(())  # type: ignore[method-assign]
+    pipe.sleep()
+    assert observed == [True, True]
+    assert not pipe._pinned_latent_cache
+    assert not pipe._pinned_step_check_cache
+    assert not pipe.vae.decoder._cached_rope_tables
+    assert not pipe.vae.decoder._cached_rope_tables_2d
+
+
 @pytest.mark.skipif(not _is_sm100(), reason="Requires SM100 CUDA")
 def test_u1_sm100_cuda_ops_parity_against_reference() -> None:
     torch.manual_seed(0)

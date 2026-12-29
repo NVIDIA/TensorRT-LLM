@@ -385,11 +385,10 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
         idx_b = b.index if b.index is not None else torch.cuda.current_device()
         return int(idx_a) == int(idx_b)
 
-    def sleep(self) -> None:
-        if self._sleep_manager is None:
-            raise RuntimeError("Pipeline sleep was not enabled during loading")
-        self._check_sleep_world_size()
-        with u4_runtime_state_context(self._runtime_state):
+    def _release_attention_runtimes(self) -> None:
+        rt_state = getattr(self, "_runtime_state", None)
+        with u4_runtime_state_context(rt_state) if rt_state is not None else nullcontext():
+            super()._release_attention_runtimes()
             if self.vae is not None and hasattr(self.vae, "cleanup"):
                 self.vae.cleanup()
             if self.audio_vae is not None:
@@ -401,8 +400,13 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
             invalidate_adaln_plan_cache(getattr(self, "transformer", None))
             self._release_h2d_staging_buffers()
             self._release_randn_buffers()
-            self._runtime_state.cleanup(preserve_topology=True)
+            if rt_state is not None:
+                rt_state.cleanup(preserve_topology=True)
             self._audio_decode_stream = None
+
+    def sleep(self) -> None:
+        rt_state = getattr(self, "_runtime_state", None)
+        with u4_runtime_state_context(rt_state) if rt_state is not None else nullcontext():
             super().sleep()
 
     def wake_up(self) -> None:

@@ -411,8 +411,15 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
         self._graph_pool = None
         self._graph_stream = None
         self._graph_weight_ptr = None
+        dev = self.embedding.device
+        if dev.type == "cuda" and torch.cuda.is_available() and torch.cuda.is_initialized():
+            torch.cuda.current_stream(dev).synchronize()
         if self._cpp_runner is not None:
             self._cpp_runner.reset_workspaces()
+            self._cpp_runner = None
+        for layer in self.layers:
+            if hasattr(layer, "_invalidate_fast_cache"):
+                layer._invalidate_fast_cache()
         self._positions_cache = None
         self._offsets_cache.clear()
         self._fast_workspaces.clear()

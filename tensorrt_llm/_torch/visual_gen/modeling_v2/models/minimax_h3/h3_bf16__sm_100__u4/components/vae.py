@@ -871,10 +871,6 @@ def cleanup_audio_vae_graphs(audio_vae=None) -> None:
             state.pool = None
             state.stream = None
         _rt.audio_graph_states.clear()
-        for tracked_vae in []:
-            comp_cache = getattr(tracked_vae, "_h3_graph_off_compiled_decoders", None)
-            if isinstance(comp_cache, dict):
-                comp_cache.clear()
         _rt.audio_compiled_vaes.clear()
         return
     try:
