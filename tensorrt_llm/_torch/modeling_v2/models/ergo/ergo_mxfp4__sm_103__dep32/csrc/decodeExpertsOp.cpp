@@ -11,16 +11,25 @@ TRTLLM_MV2_LIBRARY_FRAGMENT(m)
         "paired_decode_experts(Tensor(a!)[] buffers, int rank, Tensor fc1_w, Tensor fc1_s, Tensor fc2_w, "
         "Tensor fc2_s, Tensor gamma, int rows, float eps, int timeout_seconds, Tensor x, Tensor shared_up, "
         "Tensor shared_down, Tensor(b!) partials) -> Tensor");
+    m.def("paired_replica_decode_expert_layout() -> int[]");
+    m.def(
+        "paired_replica_decode_experts(Tensor(a!)[] buffers, int rank, Tensor fc1_w, Tensor fc1_s, Tensor fc2_w, "
+        "Tensor fc2_s, Tensor gamma, int rows, float eps, int timeout_seconds, Tensor x, Tensor shared_up, "
+        "Tensor shared_down, Tensor(b!) partials) -> Tensor");
 }
 
 TRTLLM_MV2_LIBRARY_IMPL(CompositeExplicitAutograd, m)
 {
     m.impl("paired_decode_expert_layout",
         &TRTLLM_MV2_NS::ExpertBinding<TRTLLM_MV2_NS::kernels::PairedDecodeExperts>::probe);
+    m.impl("paired_replica_decode_expert_layout",
+        &TRTLLM_MV2_NS::ExpertBinding<TRTLLM_MV2_NS::kernels::PairedReplicaDecodeExperts>::probe);
 }
 
 TRTLLM_MV2_LIBRARY_IMPL(CUDA, m)
 {
     m.impl(
         "paired_decode_experts", &TRTLLM_MV2_NS::ExpertBinding<TRTLLM_MV2_NS::kernels::PairedDecodeExperts>::runPaired);
+    m.impl("paired_replica_decode_experts",
+        &TRTLLM_MV2_NS::ExpertBinding<TRTLLM_MV2_NS::kernels::PairedReplicaDecodeExperts>::runPaired);
 }
