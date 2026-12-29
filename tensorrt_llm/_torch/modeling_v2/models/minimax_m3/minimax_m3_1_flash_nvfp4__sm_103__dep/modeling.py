@@ -11,13 +11,13 @@ from typing import TYPE_CHECKING, Dict
 import torch
 
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget, disable_v2_by_default
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.copy_plan import msa_copy_plan
 from tensorrt_llm._torch.models.modeling_minimaxm3 import (
     MiniMaxM3VLForConditionalGeneration,
     get_moe_layer_ids,
     get_text_config,
 )
 from tensorrt_llm._torch.moe.fused_moe.interface import MoESchedulerKind
-from tensorrt_llm._torch.msa_copy import msa_copy_plan
 from tensorrt_llm.logger import logger
 
 from . import attention as _attention

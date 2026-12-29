@@ -12,6 +12,7 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph, ReturnRoutedExperts, Sleep
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget, disable_v2_by_default
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.copy_plan import msa_copy_plan
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.dspark import (
     dflash_merge as _dflash_merge,
 )
@@ -24,7 +25,6 @@ from tensorrt_llm._torch.models.modeling_minimaxm3 import (
 from tensorrt_llm._torch.modules import logits_processor as _logits_processor
 from tensorrt_llm._torch.moe.core.mega_moe.workspace import SymmWorkspace
 from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as _megamoe_op
-from tensorrt_llm._torch.msa_copy import msa_copy_plan
 from tensorrt_llm._torch.pyexecutor.device_copy import CopyPlan
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import MsaRuntimePolicy, RuntimeHooks
 from tensorrt_llm._torch.pyexecutor.sampler.ops import flashinfer as _sampler_flashinfer

@@ -8,7 +8,7 @@ from typing import Optional
 import pytest
 import torch
 
-from tensorrt_llm._torch.msa_copy import msa_copy_plan
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.copy_plan import msa_copy_plan
 from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.speculative.interface import OneModelSamplingParams, SpecMetadata
 

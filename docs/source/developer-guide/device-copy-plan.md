@@ -30,6 +30,12 @@ Two questions decide what happens to a per-step copy, and two different owners a
   every replay. Owners that issue their own copies use `site=None` and track them with `matches()`, `record()`
   and `invalidate()`.
 
+An engine with `private_metadata_buffers=True` owns its metadata pool and upload records across graph keys.
+Only skip a copy when the record covers every writer. Refresh buffers that a graph can overwrite on replay.
+
+A plan can use native serial scatter for eager segments and a custom `InGraph` prologue for the final segment.
+Without a graph prologue, the engine issues the final segment before replay.
+
 `TLLM_DEVICE_COPY_CHECK=1` verifies at runtime what a plan and its owners assert:
 * that nothing writes a merged destination before its flush;
 * that every skipped (`unchanged`) copy really holds its values.
@@ -46,17 +52,3 @@ The unit tests run with this check on (`tests/unittest/conftest.py`).
    * set the plan as the model's `copy_plan`.
 3. Let each buffer owner skip its unchanged uploads on its own, with a `DeviceCopyBuffer` that has the copy's site.
 4. Test the model with `TLLM_DEVICE_COPY_CHECK=1`. Compare its step time with the same workload before the change.
-
-## MiniMax and Qwen
-
-MiniMax-M3 and M3.1 declare their plans with `msa_copy_plan`. The attention backends share the `MsaCopySite` enum.
-A model can use the native serial scatter for eager segments and a custom prologue for graph replay.
-Without a custom prologue, a native-only target flushes before replay.
-
-An engine that requests `private_metadata_buffers` owns the metadata pool and the upload records for its graph keys.
-MiniMax can skip unchanged page tables and speculative slot and control uploads because only the host writes them.
-A device kernel can change the sequence lengths and cache slots. Always refresh those buffers.
-An eager subpage expansion reads the block table before replay, so it needs a barrier.
-
-Qwen uses `RuntimeHooks.stage_mtp_rng` to include Philox state in steady MTP staging.
-On other steps, the four `SPEC_RNG_*` uploads follow the active plan or run eagerly.

@@ -8,7 +8,11 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from tensorrt_llm._torch.msa_copy import MsaCopySite, copy_msa_metadata, msa_copy_plan
+from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.msa_copy import (
+    MsaCopySite,
+    copy_msa_metadata,
+)
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.copy_plan import msa_copy_plan
 from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import DecoderRunner
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import runner as decoder_runner_module

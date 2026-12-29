@@ -9,7 +9,10 @@ from typing import Optional
 
 import torch
 
-from tensorrt_llm._torch.msa_copy import MsaCopySite, copy_msa_metadata
+from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.msa_copy import (
+    MsaCopySite,
+    copy_msa_metadata,
+)
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.logger import logger
 

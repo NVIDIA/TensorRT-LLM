@@ -98,6 +98,10 @@ from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.msa_utils 
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.paged_cache import (
     fp8_e4m3_saturate,
 )
+from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.msa_copy import (
+    MsaCopySite,
+    copy_msa_metadata,
+)
 from tensorrt_llm._torch.attention.backends.utils import create_attention
 from tensorrt_llm._torch.custom_ops.torch_custom_ops import (
     FlashInferMXFP8GemmRunner,
@@ -120,6 +124,7 @@ from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner impo
 )
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.copy_plan import msa_copy_plan
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.add_rmsnorm import m31_fused_add_rmsnorm
 from tensorrt_llm._torch.models.modeling_speculative import (
@@ -140,7 +145,6 @@ from tensorrt_llm._torch.modules.linear import (
 from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
 from tensorrt_llm._torch.modules.multi_stream_utils import maybe_execute_in_parallel
 from tensorrt_llm._torch.moe.fused_moe.routing import RoutingMethodType
-from tensorrt_llm._torch.msa_copy import MsaCopySite, copy_msa_metadata, msa_copy_plan
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManager
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import MsaRuntimePolicy, RuntimeHooks

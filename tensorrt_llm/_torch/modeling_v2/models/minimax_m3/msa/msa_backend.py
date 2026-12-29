@@ -58,8 +58,11 @@ from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.msa_backend import
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.msa_backend import (
     MiniMaxM3MsaSparseAttentionMetadata as _StockMsaMetadata,
 )
+from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.msa_copy import (
+    MsaCopySite,
+    copy_msa_metadata,
+)
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
-from tensorrt_llm._torch.msa_copy import MsaCopySite, copy_msa_metadata
 from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import MsaRuntimePolicy
 from tensorrt_llm._utils import maybe_pin_memory, mpi_rank

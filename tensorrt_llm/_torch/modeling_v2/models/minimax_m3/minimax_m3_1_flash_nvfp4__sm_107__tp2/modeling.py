@@ -130,6 +130,7 @@ from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp2 import (
     native_ops,
 )
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.copy_plan import msa_copy_plan
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.kernels import (
     nvfp4_index_k as _nvfp4_index_k,
 )
@@ -153,7 +154,6 @@ from tensorrt_llm._torch.modules.linear import (
 from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
 from tensorrt_llm._torch.modules.multi_stream_utils import maybe_execute_in_parallel
 from tensorrt_llm._torch.moe.fused_moe.routing import RoutingMethodType
-from tensorrt_llm._torch.msa_copy import msa_copy_plan
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import (
     eager_on_graph,
     is_in_breakable_cuda_graph,

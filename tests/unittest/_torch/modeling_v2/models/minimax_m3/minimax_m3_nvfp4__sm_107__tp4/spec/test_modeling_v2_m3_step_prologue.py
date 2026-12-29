@@ -8,10 +8,11 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.msa_copy import MsaCopySite
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp4.ops.spec.m3_step_prologue import (  # noqa: E501
     m3_step_prologue as op,
 )
-from tensorrt_llm._torch.msa_copy import MsaCopySite, msa_copy_plan
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.copy_plan import msa_copy_plan
 from tensorrt_llm._torch.pyexecutor import device_copy
 
 __extra_import_path__ = ["../../../.."]

@@ -441,6 +441,8 @@ class _Pack:
             host_empty(self.CAPACITY, dtype=torch.uint8, pin_memory=prefer_pinned())
             for _ in range(self.RING)
         ]
+        # The same pinned slots hold int32 vectors without a per-upload byte view.
+        self.host_i32 = [slot.view(torch.int32) for slot in self.host]
         self.events: list[Optional[torch.cuda.Event]] = [None] * self.RING
         self.dev = torch.empty(self.CAPACITY, dtype=torch.uint8, device=device)
         # A segment's data starts after its header and descriptor area.
@@ -653,11 +655,12 @@ class _Pack:
         src: torch.Tensor,
         on_drop: Optional[Callable[[], None]] = None,
     ) -> bool:
-        if not dst.is_cuda or dst.numel() != src.numel():
+        count = dst.numel()
+        if not dst.is_cuda or count != src.numel():
             return False
-        if dst.numel() == 0:
+        if count == 0:
             return True
-        nbytes = dst.numel() * dst.element_size()
+        nbytes = count * dst.element_size()
         # Byte ranges are needed only against staged device copies, and in check mode.
         dst_range = _byte_range(dst) if self.d2d_ranges or self.check or src.is_cuda else None
         if not src.is_cuda:
@@ -691,14 +694,20 @@ class _Pack:
                 or len(self.h2d) + len(self.d2d) + rows > self.MAX_DESC
             ):
                 return False
-            # A dtype change converts on the host, as copy_ would on the device.
-            src = src.to(dst.dtype).contiguous()
-            self.host[self.slot][offset : offset + nbytes].copy_(src.view(-1).view(torch.uint8))
+            if src.ndim == 1 and src.dtype == dst.dtype == torch.int32:
+                first = offset // 4
+                self.host_i32[self.slot][first : first + count].copy_(src)
+            else:
+                src = src.to(dst.dtype).contiguous()
+                self.host[self.slot][offset : offset + nbytes].copy_(src.view(-1).view(torch.uint8))
             base = dst.data_ptr()
             # The scatter reads a host copy's bytes at an offset from its segment's start.
             rel = offset - self.seg
-            for row in range(rows):
-                self.h2d.append((base + row * row_stride, rel + row * row_bytes, row_bytes))
+            if rows == 1:
+                self.h2d.append((base, rel, row_bytes))
+            else:
+                for row in range(rows):
+                    self.h2d.append((base + row * row_stride, rel + row * row_bytes, row_bytes))
             self.staged.append(dst)
             self.used = offset + nbytes
         else:
@@ -1618,7 +1627,9 @@ class SharedStorageCopyCache:
             view=view,
             changed_span=changed_span,
             on_drop=on_drop,
-            before_issue=lambda: self.invalidate(dst, exclude=rec),
+            before_issue=(lambda: self.invalidate(dst, exclude=rec))
+            if len(self._entries) > 1
+            else None,
         )
 
     def forget_tensors(self, tensors: list[torch.Tensor]) -> None:

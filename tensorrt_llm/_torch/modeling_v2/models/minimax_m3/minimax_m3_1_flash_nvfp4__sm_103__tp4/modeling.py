@@ -92,6 +92,7 @@ from tensorrt_llm._torch.modeling_v2._router_index import (
 from tensorrt_llm._torch.modeling_v2.catalog._op import OpWrapper
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.copy_plan import msa_copy_plan
 from tensorrt_llm._torch.models.modeling_speculative import _slice_spec_position_ids
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
 from tensorrt_llm._torch.modules.linear import (
@@ -102,7 +103,6 @@ from tensorrt_llm._torch.modules.linear import (
 from tensorrt_llm._torch.modules.multi_stream_utils import maybe_execute_in_parallel
 from tensorrt_llm._torch.moe.fused_moe.routing import RoutingMethodType
 from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe as _decode_moe
-from tensorrt_llm._torch.msa_copy import msa_copy_plan
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import MsaRuntimePolicy, RuntimeHooks
 from tensorrt_llm._torch.pyexecutor.sampler.ops.flashinfer import (
     set_softmax_override,
