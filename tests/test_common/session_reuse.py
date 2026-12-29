@@ -293,11 +293,19 @@ def _flush_deferred(
 class _OwnershipClaim:
     """Per-operation pool ownership handoff tracker (never shared across calls)."""
 
-    __slots__ = ("claimed", "cached", "sync_done", "_needs_shutdown", "mark_shutdown")
+    __slots__ = (
+        "claimed",
+        "cached",
+        "claim_done",
+        "sync_done",
+        "_needs_shutdown",
+        "mark_shutdown",
+    )
 
     def __init__(self) -> None:
         self.claimed = False
         self.cached = False
+        self.claim_done: threading.Event | None = None
         self.sync_done: threading.Event | None = None
         self._needs_shutdown = [True]
         # Bound C list.clear so marking shutdown complete emits no Python line event.
@@ -306,6 +314,19 @@ class _OwnershipClaim:
     @property
     def needs_shutdown(self) -> bool:
         return bool(self._needs_shutdown)
+
+
+def _release_claim_done_locked(claim: _OwnershipClaim | None) -> None:
+    """Complete and deregister a claim-phase retirement event (caller holds ``_RETIRE_LOCK``)."""
+    if claim is None:
+        return
+    done = claim.claim_done
+    if done is None:
+        return
+    done.set()
+    if done in _RETIRE_EVENTS:
+        _RETIRE_EVENTS.remove(done)
+    claim.claim_done = None
 
 
 _RETIRE_THREADS: list[threading.Thread] = []
@@ -761,6 +782,8 @@ def _escalate_pool_shutdowns(
     reap_deadline = time.monotonic() + reap_window
     for _, t, d in wedged:
         _wait_thread(t, d, reap_deadline)
+    for pool, _, _ in wedged:
+        _recorded_workers_exited(pool, reap_deadline)
     for pool in lingering:
         _recorded_workers_exited(pool, reap_deadline)
 
@@ -972,7 +995,7 @@ def _run_sync_retire_fallback(
     def _stop_and_wait() -> None:
         nonlocal reap_completed
         try:
-            if broken:
+            if broken and not sys.is_finalizing():
                 _kill_recorded_workers(real)
             _release_and_shutdown_nonblocking(real, on_start=needs_shutdown.clear)
         finally:
@@ -1157,22 +1180,10 @@ class _ReusableSession:
 
     def _retire_dead(self, claim: _OwnershipClaim | None = None) -> None:
         local_claim = claim if claim is not None else _OwnershipClaim()
-
-        def _finish_dead_shutdown() -> None:
-            try:
-                _shutdown_nonblocking(self._real, on_start=local_claim.mark_shutdown)
-            finally:
-                if local_claim.needs_shutdown:
-                    with _RETIRE_LOCK:
-                        _enqueue_pending_reap_locked(self._real, needs_shutdown=True)
-                    local_claim.claimed = True
-                else:
-                    self._cache._reap_dead_workers(self._real, claim=local_claim)
-
         try:
             self._real.release_exit_joins()
         finally:
-            _finish_dead_shutdown()
+            self._cache._retire(self._real, nonblocking=True, claim=local_claim)
 
     def shutdown(self, *args, **kwargs):
         if self._is_reentrant():
@@ -1229,7 +1240,7 @@ class _ReusableSession:
                 started = True
                 if mark_exit_joins:
                     self._exit_joins_released = True
-                self._cache._forget(self._real)
+                self._cache._forget_and_register_retire_event(self._real, claim)
                 self._submitted_futures.clear()
                 self._dead = True
                 self._released = True
@@ -1239,12 +1250,15 @@ class _ReusableSession:
                 if started:
                     self._dead = True
                     self._released = True
-                    with _RETIRE_LOCK:
-                        _enqueue_pending_reap_locked(
+                    _finalize_retire_event(
+                        claim.claim_done,
+                        on_locked=lambda: _enqueue_pending_reap_locked(
                             self._real,
                             needs_shutdown=True,
                             broken=(target_action == "retire_dead"),
-                        )
+                        ),
+                    )
+                    claim.claim_done = None
                     claim.claimed = True
                 raise
 
@@ -1295,22 +1309,30 @@ class _ReusableSession:
         except BaseException:
             pending_done = sync_fallback_done or claim.sync_done
             if pending_done is not None and not pending_done.is_set():
-                with _RETIRE_LOCK:
-                    _enqueue_pending_reap_locked(self._real, needs_shutdown=True)
-                    pending_done.set()
-                    if pending_done in _RETIRE_EVENTS:
-                        _RETIRE_EVENTS.remove(pending_done)
+                _finalize_retire_event(
+                    pending_done,
+                    on_locked=lambda: (
+                        _enqueue_pending_reap_locked(self._real, needs_shutdown=True),
+                        _release_claim_done_locked(claim),
+                    ),
+                )
                 self._dead = True
                 self._released = True
             elif action in ("retire_dead", "retire_graceful") and not claim.claimed:
-                with _RETIRE_LOCK:
-                    _enqueue_pending_reap_locked(
+                _finalize_retire_event(
+                    claim.claim_done,
+                    on_locked=lambda: _enqueue_pending_reap_locked(
                         self._real,
                         needs_shutdown=claim.needs_shutdown,
                         broken=(action == "retire_dead" and claim.needs_shutdown),
-                    )
+                    ),
+                )
+                claim.claim_done = None
                 self._dead = True
                 self._released = True
+            elif claim.claim_done is not None:
+                _finalize_retire_event(claim.claim_done)
+                claim.claim_done = None
             raise
         finally:
             if not self._is_reentrant():
@@ -1348,7 +1370,7 @@ class _ReusableSession:
                 started = True
                 self._exit_joins_released = True
                 self._submitted_futures.clear()
-                self._cache._forget(self._real)
+                self._cache._forget_and_register_retire_event(self._real, claim)
                 self._dead = True
                 self._released = True
                 claimed = True
@@ -1356,8 +1378,13 @@ class _ReusableSession:
                 if started:
                     self._dead = True
                     self._released = True
-                    with _RETIRE_LOCK:
-                        _enqueue_pending_reap_locked(self._real, needs_shutdown=True, broken=True)
+                    _finalize_retire_event(
+                        claim.claim_done,
+                        on_locked=lambda: _enqueue_pending_reap_locked(
+                            self._real, needs_shutdown=True, broken=True
+                        ),
+                    )
+                    claim.claim_done = None
                     claim.claimed = True
                 raise
 
@@ -1370,14 +1397,20 @@ class _ReusableSession:
             self._retire_dead(claim=claim)
         except BaseException:
             if claimed and not claim.claimed:
-                with _RETIRE_LOCK:
-                    _enqueue_pending_reap_locked(
+                _finalize_retire_event(
+                    claim.claim_done,
+                    on_locked=lambda: _enqueue_pending_reap_locked(
                         self._real,
                         needs_shutdown=claim.needs_shutdown,
                         broken=claim.needs_shutdown,
-                    )
+                    ),
+                )
+                claim.claim_done = None
                 self._dead = True
                 self._released = True
+            elif claim.claim_done is not None:
+                _finalize_retire_event(claim.claim_done)
+                claim.claim_done = None
             raise
         finally:
             if not self._is_reentrant():
@@ -1391,6 +1424,7 @@ class _ReusableSession:
             )
             return None
         claimed = False
+        claim = _OwnershipClaim()
         abort_pending = [True]
 
         def _claim_abort_locked() -> None:
@@ -1402,17 +1436,22 @@ class _ReusableSession:
                     # teardown: never kill a recycled pool or start a duplicate abort.
                     return
                 started = True
+                self._cache._forget_and_register_retire_event(self._real, claim)
                 self._dead = True
                 self._released = True
                 self._submitted_futures.clear()
-                self._cache._forget(self._real)
                 claimed = True
             except BaseException:
                 if started:
                     self._dead = True
                     self._released = True
-                    with _RETIRE_LOCK:
-                        _enqueue_pending_reap_locked(self._real, needs_shutdown=True, broken=True)
+                    _finalize_retire_event(
+                        claim.claim_done,
+                        on_locked=lambda: _enqueue_pending_reap_locked(
+                            self._real, needs_shutdown=True, broken=True
+                        ),
+                    )
+                    claim.claim_done = None
                     abort_pending.clear()
                 raise
 
@@ -1422,14 +1461,28 @@ class _ReusableSession:
                 _claim_abort_locked()
             if not claimed:
                 return None
-            return (self._real.shutdown_abort(*args, **kwargs), abort_pending.clear())[0]
+            result = (self._real.shutdown_abort(*args, **kwargs), abort_pending.clear())[0]
+            _finalize_retire_event(claim.claim_done)
+            claim.claim_done = None
+            return result
         except BaseException:
             if claimed and abort_pending:
-                with _RETIRE_LOCK:
-                    _enqueue_pending_reap_locked(self._real, needs_shutdown=True, broken=True)
+                _finalize_retire_event(
+                    claim.claim_done,
+                    on_locked=lambda: _enqueue_pending_reap_locked(
+                        self._real, needs_shutdown=True, broken=True
+                    ),
+                )
+                claim.claim_done = None
                 self._released = True
+            elif claim.claim_done is not None:
+                _finalize_retire_event(claim.claim_done)
+                claim.claim_done = None
             raise
         finally:
+            if claim.claim_done is not None:
+                _finalize_retire_event(claim.claim_done)
+                claim.claim_done = None
             if not self._is_reentrant():
                 _flush_deferred()
 
@@ -1476,6 +1529,8 @@ class SessionReuseCache:
         real: _PoolSession,
         broken: bool = False,
         claim: _OwnershipClaim | None = None,
+        *,
+        nonblocking: bool = False,
     ) -> threading.Event | None:
         """Start and register a background retirement thread.
 
@@ -1490,7 +1545,10 @@ class SessionReuseCache:
 
         def _shutdown() -> None:
             try:
-                real.shutdown()
+                if nonblocking:
+                    _shutdown_nonblocking(real)
+                else:
+                    real.shutdown()
             except Exception:
                 pass
 
@@ -1533,16 +1591,28 @@ class SessionReuseCache:
                             assert shutdown_done is not None
                             shutdown_done.set()
                             return
+                        shutdown_ok = False
                         try:
                             _shutdown()
+                            shutdown_ok = True
                         finally:
                             try:
-                                _flush_deferred_on_thread_exit(
-                                    orphaned_deferred, lock_state=lock_state
-                                )
+                                if not shutdown_ok:
+                                    with _RETIRE_LOCK:
+                                        _enqueue_pending_reap_locked(
+                                            real,
+                                            needs_shutdown=True,
+                                            broken=broken or nonblocking,
+                                            queue=pending_queue,
+                                        )
                             finally:
-                                assert shutdown_done is not None
-                                shutdown_done.set()
+                                try:
+                                    _flush_deferred_on_thread_exit(
+                                        orphaned_deferred, lock_state=lock_state
+                                    )
+                                finally:
+                                    assert shutdown_done is not None
+                                    shutdown_done.set()
 
                     # The one shutdown runs on its own thread so that this thread can
                     # bound it; daemon for the same reason as drain()'s threads.
@@ -1555,7 +1625,10 @@ class SessionReuseCache:
                         if shutdown_handoff.try_reclaim_for_caller():
                             fallback_owns_requeue = True
                             _run_sync_retire_fallback(
-                                real, done=None, broken=False, pending_queue=pending_queue
+                                real,
+                                done=None,
+                                broken=nonblocking,
+                                pending_queue=pending_queue,
                             )
                             completed = True
                             return
@@ -1564,7 +1637,7 @@ class SessionReuseCache:
                             shutdown_started = True
                         raise
                     shutdown_started = True
-                    if _escalate_pool_shutdowns([real], [shutdown], timeout):
+                    if _escalate_pool_shutdowns([real], [shutdown], timeout, dones=[shutdown_done]):
                         _safe_log(
                             "[session-reuse] WARNING: a retired pool's shutdown thread "
                             "remains after worker termination"
@@ -1590,7 +1663,7 @@ class SessionReuseCache:
                                     _enqueue_pending_reap_locked(
                                         real,
                                         needs_shutdown=not shutdown_started,
-                                        broken=broken and not shutdown_started,
+                                        broken=(broken or nonblocking) and not shutdown_started,
                                         queue=pending_queue,
                                     )
                     finally:
@@ -1610,6 +1683,7 @@ class SessionReuseCache:
                     _RETIRE_THREADS.append(t)
                     _RETIRE_THREAD_DONE[t] = thread_done
                     t.start()
+                    _release_claim_done_locked(claim)
                     registered = True
                     if claim is not None:
                         claim.claimed = True
@@ -1619,12 +1693,20 @@ class SessionReuseCache:
                         if t in _RETIRE_THREADS:
                             _RETIRE_THREADS.remove(t)
                         _RETIRE_THREAD_DONE.pop(t, None)
-                        _RETIRE_EVENTS.append(fallback_done)
-                        registered = True
-                        if claim is not None:
-                            claim.sync_done = fallback_done
+                        if claim is not None and claim.claim_done is not None:
+                            sync_ev = claim.claim_done
+                            claim.sync_done = sync_ev
+                            claim.claim_done = None
                             claim.claimed = True
-                        return fallback_done
+                        else:
+                            sync_ev = fallback_done
+                            _RETIRE_EVENTS.append(sync_ev)
+                            if claim is not None:
+                                claim.sync_done = sync_ev
+                                claim.claimed = True
+                        registered = True
+                        return sync_ev
+                    _release_claim_done_locked(claim)
                     registered = True
                     if claim is not None:
                         claim.claimed = True
@@ -1634,7 +1716,10 @@ class SessionReuseCache:
                         if t in _RETIRE_THREADS:
                             _RETIRE_THREADS.remove(t)
                         _RETIRE_THREAD_DONE.pop(t, None)
-                        _enqueue_pending_reap_locked(real, needs_shutdown=True, broken=broken)
+                        _enqueue_pending_reap_locked(
+                            real, needs_shutdown=True, broken=broken or nonblocking
+                        )
+                    _release_claim_done_locked(claim)
                     registered = True
                     if claim is not None:
                         claim.claimed = True
@@ -1643,17 +1728,33 @@ class SessionReuseCache:
             with _RETIRE_LOCK:
                 return _start_locked()
         except BaseException:
-            if not registered or (fallback_done in _RETIRE_EVENTS and not fallback_done.is_set()):
+            pending_sync = claim.sync_done if claim is not None else None
+            if (
+                not registered
+                or (fallback_done in _RETIRE_EVENTS and not fallback_done.is_set())
+                or (
+                    pending_sync is not None
+                    and pending_sync in _RETIRE_EVENTS
+                    and not pending_sync.is_set()
+                )
+                or (claim is not None and claim.claim_done is not None)
+            ):
                 with _RETIRE_LOCK:
                     if t is None or handoff.is_reclaimed() or handoff.try_reclaim_for_caller():
                         if t is not None:
                             if t in _RETIRE_THREADS:
                                 _RETIRE_THREADS.remove(t)
                             _RETIRE_THREAD_DONE.pop(t, None)
-                        _enqueue_pending_reap_locked(real, needs_shutdown=True, broken=broken)
+                        _enqueue_pending_reap_locked(
+                            real, needs_shutdown=True, broken=broken or nonblocking
+                        )
+                    _release_claim_done_locked(claim)
                     if fallback_done in _RETIRE_EVENTS:
                         fallback_done.set()
                         _RETIRE_EVENTS.remove(fallback_done)
+                    if pending_sync is not None and pending_sync in _RETIRE_EVENTS:
+                        pending_sync.set()
+                        _RETIRE_EVENTS.remove(pending_sync)
                 if claim is not None:
                     claim.claimed = True
             raise
@@ -1663,6 +1764,8 @@ class SessionReuseCache:
         real: _PoolSession,
         broken: bool = False,
         claim: _OwnershipClaim | None = None,
+        *,
+        nonblocking: bool = False,
     ) -> None:
         """Dispose of a pool in the background without blocking the test.
 
@@ -1690,17 +1793,36 @@ class SessionReuseCache:
         local_claim = claim if claim is not None else _OwnershipClaim()
         sync_done: threading.Event | None = None
         try:
-            sync_done = SessionReuseCache._start_retire(real, broken=broken, claim=local_claim)
+            sync_done = SessionReuseCache._start_retire(
+                real, broken=broken, nonblocking=nonblocking, claim=local_claim
+            )
             if sync_done is not None:
-                _run_sync_retire_fallback(real, sync_done, broken=broken)
+                _run_sync_retire_fallback(real, sync_done, broken=broken or nonblocking)
         except BaseException:
             pending_done = sync_done or local_claim.sync_done
             if pending_done is not None and not pending_done.is_set():
-                with _RETIRE_LOCK:
-                    _enqueue_pending_reap_locked(real, needs_shutdown=True, broken=broken)
-                    pending_done.set()
-                    if pending_done in _RETIRE_EVENTS:
-                        _RETIRE_EVENTS.remove(pending_done)
+                _finalize_retire_event(
+                    pending_done,
+                    on_locked=lambda: (
+                        _enqueue_pending_reap_locked(
+                            real, needs_shutdown=True, broken=broken or nonblocking
+                        ),
+                        _release_claim_done_locked(local_claim),
+                    ),
+                )
+                local_claim.claimed = True
+            elif local_claim.claim_done is not None:
+                _finalize_retire_event(
+                    local_claim.claim_done,
+                    on_locked=(
+                        None
+                        if local_claim.claimed
+                        else lambda: _enqueue_pending_reap_locked(
+                            real, needs_shutdown=True, broken=broken or nonblocking
+                        )
+                    ),
+                )
+                local_claim.claim_done = None
                 local_claim.claimed = True
             raise
         finally:
@@ -2122,6 +2244,19 @@ class SessionReuseCache:
         with self._lock:
             if self._pools.get(real.n_workers) is real:
                 del self._pools[real.n_workers]
+
+    def _forget_and_register_retire_event(
+        self, real: Any, claim: _OwnershipClaim
+    ) -> threading.Event:
+        """Forget ``real`` and register a claim-phase retire event under ``self._lock``."""
+        done = threading.Event()
+        claim.claim_done = done
+        with self._lock:
+            if self._pools.get(real.n_workers) is real:
+                del self._pools[real.n_workers]
+            with _RETIRE_LOCK:
+                _RETIRE_EVENTS.append(done)
+        return done
 
     def suspend(self, suspended: bool) -> None:
         """Bypass the cache for the current test (private_mpi_session)."""

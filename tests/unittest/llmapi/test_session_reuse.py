@@ -435,6 +435,7 @@ def test_failed_future_retires_pool_before_done_callback_runs(reuse_cache):
     s1.shutdown()
     assert reuse_cache._pools == {}
     assert real.exit_joins_released
+    session_reuse._reap_retires()
     assert real.shut
     assert real.shutdown_waits == [False]
 
@@ -467,6 +468,7 @@ def test_failed_future_with_pending_peer_retires_immediately(reuse_cache):
     s1.shutdown()
     assert reuse_cache._pools == {}
     assert real.exit_joins_released
+    session_reuse._reap_retires()
     assert real.shut
     assert real.shutdown_waits == [False]
 
@@ -530,6 +532,7 @@ def test_cancelled_future_retires_pool_synchronously(reuse_cache):
     s1.shutdown()
     assert reuse_cache._pools == {}
     assert real.exit_joins_released
+    session_reuse._reap_retires()
     assert real.shut
     assert real.shutdown_waits == [False]
 
@@ -559,6 +562,7 @@ def test_submit_sync_partial_failure_retires_pool_never_caches(reuse_cache):
     s1.shutdown()
     assert reuse_cache._pools == {}
     assert real.exit_joins_released
+    session_reuse._reap_retires()
     assert real.shut
     assert real.shutdown_waits == [False]
 
@@ -644,23 +648,15 @@ def test_retire_dead_runs_nonblocking_shutdown_even_when_release_or_stdout_fails
     s1 = reuse_cache.acquire(_FailingReleasePool, 1)
     real = s1._real
     real._pool_dead = True
-    reaped = []
-    monkeypatch.setattr(
-        reuse_cache,
-        "_reap_dead_workers",
-        lambda pool, claim=None: (
-            reaped.append(pool),
-            setattr(claim, "claimed", True) if claim is not None else None,
-        ),
-    )
+    monkeypatch.setattr(session_reuse, "_recorded_workers_exited", lambda *a, **k: True)
 
     with pytest.raises(RuntimeError, match="release_exit_joins boom"):
         s1.shutdown()
     assert reuse_cache._pools == {}
     assert real.exit_joins_released
+    session_reuse._reap_retires()
     assert real.shut
     assert real.shutdown_waits == [False]
-    assert reaped == [real]
 
 
 def test_duplicate_slot_retirement_accepts_late_death_signal(reuse_cache):
@@ -1787,15 +1783,14 @@ def test_dead_shutdown_is_synchronous_nonblocking_and_defers_only_reaping(
         fut.set_exception(RuntimeError("worker crashed"))
         s1.shutdown()
 
-    # Nonblocking shutdown and exit-join release already completed synchronously
-    # before returning, while worker reaping is deferred to the background thread.
+    # Exit-join release completed synchronously, while nonblocking shutdown and
+    # bounded worker reaping run independently on background retirement threads.
     assert reuse_cache._pools == {}
     assert real.exit_joins_released
-    assert real.shut
-    assert real.shutdown_waits == [False]
-    assert real.shutdown_calls == 1
 
     session_reuse._reap_retires()
+    assert real.shut
+    assert real.shutdown_waits == [False]
     assert real.worker.returncode == -signal.SIGKILL
     assert real.shutdown_calls == 1
 
@@ -1886,6 +1881,7 @@ def test_concurrent_shutdown_and_death_handoff_is_atomic(reuse_cache, other_op):
             # never cached.
             assert reuse_cache._pools == {}
             assert real.exit_joins_released
+            session_reuse._reap_retires()
             assert real.shut
 
 
@@ -3874,7 +3870,8 @@ def test_shutdown_nonblocking_entry_and_return_event_interrupts(reuse_cache, mon
                 self.teardown_count += 1
 
     # Case 1: KeyboardInterrupt on the FIRST executable line inside real.shutdown()
-    # (before teardown starts). Recovery must keep needs_shutdown=True and retry on drain().
+    # during synchronous nonblocking retirement fallback (before teardown starts).
+    # Recovery must keep needs_shutdown=True and retry on drain().
     s1 = reuse_cache.acquire(_IdempotentPool, 2)
     real1 = s1._real
     real1._reuse_worker_pids = ((999999999, b"dummy-start"),)
@@ -3888,9 +3885,15 @@ def test_shutdown_nonblocking_entry_and_return_event_interrupts(reuse_cache, mon
                 raise KeyboardInterrupt("interrupt on shutdown entry")
         return _inject_on_entry
 
-    with pytest.raises(KeyboardInterrupt):
-        with _restore_trace(_inject_on_entry):
-            s1.shutdown()
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            threading.Thread,
+            "start",
+            lambda self: (_ for _ in ()).throw(RuntimeError("thread start rejected")),
+        )
+        with pytest.raises(KeyboardInterrupt):
+            with _restore_trace(_inject_on_entry):
+                s1.shutdown()
 
     assert entry_injected[0]
     assert not real1.shut
@@ -4684,3 +4687,262 @@ def test_retire_and_reaper_threads_set_thread_done_after_final_deferred_flush(
             for t in pending:
                 _join_started(t)
                 joined.add(t)
+
+
+@pytest.mark.parametrize("how", ["abandon", "shutdown"])
+def test_retire_dead_does_not_block_on_stalled_submit_lock_and_kills_workers(
+    reuse_cache, monkeypatch, stand_in_workers, how
+):
+    """abandon()/shutdown() on a dead pool must not block on a stalled submit lock."""
+    import concurrent.futures
+    import signal
+
+    monkeypatch.setattr(session_reuse, "_RETIRE_TIMEOUT_S", 0.2)
+    base_cls = _stand_in_worker_pool(stand_in_workers, "returns")
+
+    submit_lock = threading.Lock()
+    submit_entered = threading.Event()
+    release_submit = threading.Event()
+    shutdown_entered = threading.Event()
+
+    class _StalledSubmitPool(base_cls):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.shutdown_waits: list[bool] = []
+
+        def submit(self, task, *args, **kwargs):
+            with submit_lock:
+                submit_entered.set()
+                release_submit.wait(timeout=30.0)
+                return [concurrent.futures.Future()]
+
+        def shutdown(self, wait: bool = True):
+            shutdown_entered.set()
+            with submit_lock:
+                self.shutdown_waits.append(wait)
+                super().shutdown()
+
+    s1 = reuse_cache.acquire(_StalledSubmitPool, 1)
+    real = s1._real
+    submit_errors: list[BaseException] = []
+
+    def _run_stalled_submit() -> None:
+        try:
+            s1.submit(lambda: None)
+        except BaseException as exc:
+            submit_errors.append(exc)
+
+    submit_thread = threading.Thread(target=_run_stalled_submit, daemon=True)
+    retire_done = threading.Event()
+    retire_errors: list[BaseException] = []
+
+    def _run_retire() -> None:
+        try:
+            if how == "abandon":
+                s1.abandon()
+            else:
+                s1.release_exit_joins()
+                s1.shutdown()
+        except BaseException as exc:
+            retire_errors.append(exc)
+        finally:
+            retire_done.set()
+
+    retire_thread = threading.Thread(target=_run_retire, daemon=True)
+    try:
+        submit_thread.start()
+        assert submit_entered.wait(timeout=5.0)
+
+        retire_thread.start()
+        # Must return promptly even while submit() still holds submit_lock.
+        assert retire_done.wait(timeout=2.0)
+        assert not retire_errors
+        assert reuse_cache._pools == {}
+        assert real.exit_joins_released
+        assert shutdown_entered.wait(timeout=2.0)
+
+        # Even with submit_lock still held, the independent reaper escalates to
+        # SIGKILL after _RETIRE_TIMEOUT_S and releases GPU workers.
+        assert _wait(lambda: real.worker.poll() == -signal.SIGKILL, timeout=5.0)
+        assert submit_thread.is_alive()
+        assert submit_lock.locked()
+    finally:
+        release_submit.set()
+        submit_thread.join(timeout=5.0)
+        retire_thread.join(timeout=5.0)
+        session_reuse._reap_retires()
+
+    assert not submit_thread.is_alive()
+    assert not retire_thread.is_alive()
+    assert not submit_errors
+    assert real.worker.returncode == -signal.SIGKILL
+    assert real.shut
+    assert real.shutdown_waits == [False]
+
+
+@pytest.mark.parametrize("mode", ["retire_graceful", "retire_dead", "abandon", "shutdown_abort"])
+def test_claim_retire_registers_event_under_cache_lock_before_concurrent_acquire(
+    reuse_cache, monkeypatch, mode
+):
+    """Concurrent acquire() must wait across the claim-to-reaper gap and teardown."""
+    shutdown_entered = threading.Event()
+    release_shutdown = threading.Event()
+
+    class _GatedPool(_FakePool):
+        def shutdown(self, wait: bool = True):
+            shutdown_entered.set()
+            release_shutdown.wait(timeout=5.0)
+            super().shutdown()
+
+        def shutdown_abort(self, *args, **kwargs):
+            shutdown_entered.set()
+            release_shutdown.wait(timeout=5.0)
+            super().shutdown_abort(*args, **kwargs)
+
+    # Pool 1 is cached in slot 2; Pool 2 is checked out and about to retire.
+    s_cached = reuse_cache.acquire(_GatedPool, 2)
+    cached_real = s_cached._real
+    s_retiring = reuse_cache.acquire(_GatedPool, 2)
+    retiring_real = s_retiring._real
+    s_cached.shutdown()
+    assert reuse_cache._pools.get(2) is cached_real
+
+    # Pause right after claim releases cache._lock and before teardown/reaper starts.
+    gap_entered = threading.Event()
+    release_gap = threading.Event()
+
+    if mode == "retire_graceful":
+        s_retiring._submit_failed = True
+        orig_retire = reuse_cache._retire
+
+        def _gated_retire(real, *args, **kwargs):
+            if real is retiring_real:
+                gap_entered.set()
+                release_gap.wait(timeout=5.0)
+            return orig_retire(real, *args, **kwargs)
+
+        monkeypatch.setattr(reuse_cache, "_retire", _gated_retire)
+    elif mode in ("retire_dead", "abandon"):
+        if mode == "retire_dead":
+            retiring_real._pool_dead = True
+        orig_retire_dead = s_retiring._retire_dead
+
+        def _gated_retire_dead(*args, **kwargs):
+            gap_entered.set()
+            release_gap.wait(timeout=5.0)
+            return orig_retire_dead(*args, **kwargs)
+
+        monkeypatch.setattr(s_retiring, "_retire_dead", _gated_retire_dead)
+    else:
+        orig_abort = retiring_real.shutdown_abort
+
+        def _gated_abort(*args, **kwargs):
+            gap_entered.set()
+            release_gap.wait(timeout=5.0)
+            return orig_abort(*args, **kwargs)
+
+        monkeypatch.setattr(retiring_real, "shutdown_abort", _gated_abort)
+
+    retire_errors: list[BaseException] = []
+    acquire_results: list[object] = []
+    acquire_errors: list[BaseException] = []
+    acquire_done = threading.Event()
+    reap_waiting = threading.Event()
+
+    orig_reap_retires = session_reuse._reap_retires
+
+    def _tracked_reap_retires(*args, **kwargs):
+        reap_waiting.set()
+        return orig_reap_retires(*args, **kwargs)
+
+    monkeypatch.setattr(session_reuse, "_reap_retires", _tracked_reap_retires)
+
+    def _run_retire() -> None:
+        try:
+            if mode == "abandon":
+                s_retiring.abandon()
+            elif mode == "shutdown_abort":
+                s_retiring.shutdown_abort()
+            else:
+                s_retiring.shutdown()
+        except BaseException as exc:
+            retire_errors.append(exc)
+
+    def _run_acquire() -> None:
+        try:
+            acquire_results.append(reuse_cache.acquire(_GatedPool, 2))
+        except BaseException as exc:
+            acquire_errors.append(exc)
+        finally:
+            acquire_done.set()
+
+    t_retire = threading.Thread(target=_run_retire, daemon=True)
+    t_acquire = threading.Thread(target=_run_acquire, daemon=True)
+    try:
+        t_retire.start()
+        assert gap_entered.wait(timeout=5.0)
+        assert session_reuse._RETIRE_EVENTS, "claim_done event must be registered under cache lock"
+
+        t_acquire.start()
+        assert reap_waiting.wait(timeout=5.0)
+        # Must remain blocked during the claim-to-reaper gap.
+        assert not acquire_done.wait(timeout=0.1)
+
+        # Transfer from claim_done to reaper thread / synchronous abort: acquire()
+        # must still stay blocked until retiring_real's teardown finishes.
+        release_gap.set()
+        assert shutdown_entered.wait(timeout=5.0)
+        assert not acquire_done.wait(timeout=0.1)
+
+        release_shutdown.set()
+        assert acquire_done.wait(timeout=5.0)
+    finally:
+        release_gap.set()
+        release_shutdown.set()
+        t_retire.join(timeout=5.0)
+        t_acquire.join(timeout=5.0)
+        session_reuse._reap_retires()
+
+    assert not retire_errors
+    assert not acquire_errors
+    assert retiring_real.shut
+    assert len(acquire_results) == 1
+    assert acquire_results[0]._real is cached_real
+    assert not session_reuse._RETIRE_EVENTS
+    assert not session_reuse._RETIRE_THREADS
+
+
+def test_dead_retire_thread_start_interrupt_enqueues_broken_kill_before_shutdown(
+    reuse_cache, monkeypatch
+):
+    """Interrupted dead-pool thread start must enqueue broken=True so workers are killed first."""
+    order: list[str] = []
+
+    class _OrderPool(_FakePool):
+        def shutdown(self, wait: bool = True):
+            order.append(f"shutdown({wait})")
+            super().shutdown()
+
+    s1 = reuse_cache.acquire(_OrderPool, 1)
+    real = s1._real
+    monkeypatch.setattr(
+        session_reuse, "_kill_recorded_workers", lambda pool: (order.append("kill"), 1)[1]
+    )
+    monkeypatch.setattr(session_reuse, "_recorded_workers_exited", lambda *a, **k: True)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            threading.Thread,
+            "start",
+            lambda self: (_ for _ in ()).throw(KeyboardInterrupt("interrupted thread start")),
+        )
+        with pytest.raises(KeyboardInterrupt, match="interrupted thread start"):
+            s1.abandon()
+
+    assert not session_reuse._RETIRE_EVENTS
+    assert any(
+        p is real and needs_sd and brk for p, needs_sd, brk in session_reuse._PENDING_REAP_POOLS
+    )
+    session_reuse._reap_retires()
+    assert real.shut
+    assert order == ["kill", "shutdown(False)"]
