@@ -945,6 +945,58 @@ _MEGAMOE_NVFP4_COMBINE_BULK_TACTIC: Tuple = (
     (2, 1),
 )
 
+# Decode rungs above 1,024 and below the bulk tactic's 2,048 tokens per rank of the keys below: token-back on the
+# dispatch warps, per-tile completion flags.
+_SM103_NVFP4_DECODE_RUNGS_ABOVE = 1024
+_SM103_NVFP4_DECODE_TACTIC: Tuple = (
+    [256, 256, 256],
+    [2, 1, 1],
+    None,
+    ("grouped", 1024),
+    "atomic_counter",
+    "reuse_dispatch_warps",
+    False,
+    None,
+    1,
+    (1, 1),
+)
+# Runner keys without max_tokens_per_rank (index 7): SM103, EP8, 48 slots per rank, H 5120, I 2304, top-6,
+# 16e2m1xbf16 combine.
+_SM103_NVFP4_DECODE_KEYS = frozenset(
+    {
+        (
+            103,
+            8,
+            6,
+            48,
+            5120,
+            2304,
+            4608,
+            str(torch.bfloat16),
+            True,
+            10.0,
+            None,
+            None,
+            False,
+            "16e2m1xbf16",
+            None,
+            None,
+            0,
+        )
+    }
+)
+
+
+def _sm103_nvfp4_decode_tactic(problem_key: Tuple, num_tokens: int) -> Optional[Tuple]:
+    """The SM103 NVFP4-combine decode tactic of ``problem_key`` at the launch rung ``num_tokens``, or None."""
+    if (
+        _SM103_NVFP4_DECODE_RUNGS_ABOVE < num_tokens < _MEGAMOE_NVFP4_COMBINE_BULK_MIN_TOKENS
+        and problem_key[:7] + problem_key[8:] in _SM103_NVFP4_DECODE_KEYS
+    ):
+        return _unpack_tactic(_SM103_NVFP4_DECODE_TACTIC)
+    return None
+
+
 # Generation-phase kernel tactics per max_tokens_per_rank bucket. The kernel runs the decode
 # scheduler only: ("decode", L) claims FC1 tiles up to L token blocks ahead of FC2 (None: every FC1
 # tile of a stream before its FC2 tiles; 65535 keeps that order on one shared counter). Each entry
@@ -1446,6 +1498,9 @@ def _default_megamoe_tactic_for_key(
     problem_key: Tuple, *, num_tokens: int, combine_dedup: bool = True
 ) -> Tuple:
     """Default tactic for ``problem_key``; ``combine_dedup=False`` returns it without the dedup rule."""
+    decode_tactic = _sm103_nvfp4_decode_tactic(problem_key, num_tokens)
+    if decode_tactic is not None:
+        return decode_tactic
     sm, world_size, top_k = problem_key[:3]
     capacity = problem_key[7]
     shape_tactic = _shape_tuned_megamoe_tactic(problem_key)

@@ -653,6 +653,42 @@ def check_fused_shared_expert_under_nvfp4_combine():
     _all_ok(ok, "fused shared expert under the 16e2m1xbf16 combine")
 
 
+@check
+def check_nvfp4_decode_tactic_bitwise():
+    """SM103's NVFP4-combine decode tactic returns the generic quantized tactic's output bit for bit."""
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as co
+
+    generic = co._unpack_tactic(co._MEGAMOE_QUANTIZED_COMBINE_TACTIC)
+    decode = co._unpack_tactic(co._SM103_NVFP4_DECODE_TACTIC)
+    resolve = co._default_megamoe_tactic_for_key
+    x, ids, w = STATE["x"], STATE["ids"], STATE["w"]
+    a = M["slots"].megamoe_default_placement(EXPERTS, SLOTS_REPL, WORLD)
+    shared, _ = STATE["shared_ref"]
+    ok = True
+    for name, sh in (("routed", None), ("fused shared", shared)):
+        outs, ran = [], []
+        for tactic in (generic, decode):
+            # every rank pins the same tactic for one layer's sizing and launch (collective)
+            co._default_megamoe_tactic_for_key = lambda key, tactic=tactic, **kw: tactic
+            co.record_megamoe_launched_tactics(True)
+            try:
+                layer = Layer(a, sh, "16e2m1xbf16", STATE["group"])
+                outs.append(layer.forward(x, ids, w, ROWS).clone())
+                torch.cuda.synchronize()
+                ran.append(list(co._MEGAMOE_LAUNCHED_TACTICS.values()))
+            finally:
+                co.record_megamoe_launched_tactics(False)
+                co._default_megamoe_tactic_for_key = resolve
+        same = torch.equal(outs[0].view(torch.int16), outs[1].view(torch.int16))
+        pinned = ran[0] == [generic] and ran[1] == [decode]
+        print(
+            f"[rank {RANK}] {name} 16e2m1xbf16, decode vs generic tactic: bitwise {same}, pinned {pinned}",
+            flush=True,
+        )
+        ok = ok and same and pinned
+    _all_ok(ok, "16e2m1xbf16 decode tactic bit for bit with the generic tactic")
+
+
 # Graph captures go last: once a graph has captured a (local, shared) workspace pairing, the op refuses
 # any later eager first-launch (barrier-reset fence) on that shared workspace, and every variant here
 # shares the same symmetric buffers. So every eager variant is launched before the first capture.
@@ -662,6 +698,7 @@ _ORDER = [
     "check_fused_shared_expert",
     "check_low_precision_combine_formats",
     "check_fused_shared_expert_under_nvfp4_combine",
+    "check_nvfp4_decode_tactic_bitwise",
     "check_permuted_placement_and_inplace_rewrite_under_graph",
 ]
 CHECKS[:] = sorted(CHECKS, key=lambda f: _ORDER.index(f.__name__))
@@ -708,6 +745,7 @@ def _run_one_rank() -> int:
             check_fused_shared_expert,
             check_low_precision_combine_formats,
             check_fused_shared_expert_under_nvfp4_combine,
+            check_nvfp4_decode_tactic_bitwise,
         )
         checks = [check_fn for check_fn in checks if check_fn not in sm103_only]
     for check_fn in checks:
