@@ -61,15 +61,27 @@ class Nvfp4Decoder(ShortcutDecoder):
         for part in parts:
             part.declare(weights, P)
 
+    def _is_replicated_tp_part(self, spec: Any) -> bool:
+        """Return True when a 2-D projection part is duplicated across TP ranks."""
+        if self.tp_size <= 1:
+            return False
+        if bool(spec.windows) and all(window is None for window, _ in spec.windows):
+            return True
+        return spec.source.endswith((".k_proj.weight", ".v_proj.weight")) and (
+            self.heads_kv_global < self.tp_size
+        )
+
     def _matrix_view(self, name: str) -> Any:
         if name not in self.projections:
             return super()._matrix_view(name)
-        parts = [part.view(self.w) for part in self.projections[name]]
-        for part in parts:
+        specs = self.projections[name]
+        parts = [spec.view(self.w) for spec in specs]
+        for spec, part in zip(specs, parts, strict=True):
             if isinstance(part, Nvfp4Projection) and part.weight.dim() == 2:
-                part.low_m = self.nvfp4_low_m
-                part.high_m_preq = self.nvfp4_low_m and ("shared" not in name)
-                part.deterministic = self.batch_invariant
+                replicated = self._is_replicated_tp_part(spec)
+                part.low_m = self.nvfp4_low_m and not replicated
+                part.high_m_preq = part.low_m and ("shared" not in name)
+                part.deterministic = self.batch_invariant or replicated
                 part.enable_pdl = self.enable_pdl
                 part.fi_gemm_eligible = nvfp4_fi_gemm_device_supported(part.weight.device)
         view = parts[0] if len(parts) == 1 else parts
@@ -149,7 +161,12 @@ class Nvfp4Decoder(ShortcutDecoder):
     ) -> torch.Tensor:
         up_kw = getattr(up, "keywords", None)
         up_weight = up_kw.get("weight") if isinstance(up_kw, dict) else up
-        if self.nvfp4_low_m and not lora_params and isinstance(up_weight, Nvfp4Projection):
+        if (
+            self.nvfp4_low_m
+            and not lora_params
+            and isinstance(up_weight, Nvfp4Projection)
+            and up_weight.low_m
+        ):
             h, h_q = up_weight.apply(x, quantized=x_q, relu2_clamp=self.clamp, plan=plan_down)
             return tp_reduce(self._adapted_mm(h, down, "down", layer, lora_params, quantized=h_q))
         return super()._mlp(

@@ -683,3 +683,152 @@ def test_low_m_gemm_guards(monkeypatch) -> None:
     assert choose_calls == 0
     _ = tuned_nvfp4_preq_low_m(xq_4k, xsf_4k, wq_4k, wsf_4k, alpha)
     assert choose_calls == 1
+
+
+def test_sm107_fallback_guards_cta_cap_and_replicated_index_key_byte_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify SM107 switch guards, M=17..32 CTA cap, and replicated INDEX_KEY byte parity."""
+    from tensorrt_llm._torch.autotuner import AutoTuner
+    from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.gemm import (
+        nvfp4_low_m as nlm,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__default import (
+        modeling as nvfp4_modeling,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__default.weights import (
+        Projection,
+    )
+
+    dev = torch.device("cuda")
+    unit = torch.ones((1,), device=dev, dtype=torch.float32)
+
+    # 1. SM107 guard: use_fi_gemm=False or explicit enable_pdl declines before AutoTuner/FlashInfer.
+    wq_256, wsf_256 = _make_nvfp4_weight(256, 512, seed=201)
+    x_m1 = torch.randn((1, 512), device=dev, dtype=torch.bfloat16)
+    xq_m1, xsf_m1 = fp4_quantize(x_m1, unit, 16)
+    x_m64 = torch.randn((64, 512), device=dev, dtype=torch.bfloat16)
+    xq_m64, xsf_m64 = fp4_quantize(x_m64, unit, 16)
+    with monkeypatch.context() as mp:
+        mp.setattr(nlm, "is_sm107", lambda *_a, **_kw: True)
+        mp.setattr(nlm, "nvfp4_gemm_fast", lambda *_a, **_kw: pytest.fail("hit nvfp4_gemm_fast"))
+        mp.setattr(AutoTuner, "choose_one", lambda *_a, **_kw: pytest.fail("hit AutoTuner"))
+        for use_fi, pdl in ((False, False), (False, None), (True, False), (True, True)):
+            assert (
+                nlm.tuned_nvfp4_low_m(
+                    x_m1, wq_256, wsf_256, unit, unit, use_fi_gemm=use_fi, enable_pdl=pdl
+                )
+                is None
+            )
+            assert (
+                tuned_nvfp4_preq_low_m(
+                    xq_m1, xsf_m1, wq_256, wsf_256, unit, use_fi_gemm=use_fi, enable_pdl=pdl
+                )
+                is None
+            )
+        mp.setattr(AutoTuner.get(), "is_tuning_mode", True)
+        assert nlm.tuned_nvfp4_low_m(x_m64, wq_256, wsf_256, unit, unit, use_fi_gemm=False) is None
+        assert (
+            tuned_nvfp4_preq_low_m(xq_m64, xsf_m64, wq_256, wsf_256, unit, enable_pdl=False) is None
+        )
+
+        leaf_calls, orig_leaf = 0, nlm._nvfp4_local_leaf
+
+        def _spy_leaf(*args, **kwargs):
+            nonlocal leaf_calls
+            leaf_calls += 1
+            return orig_leaf(*args, **kwargs)
+
+        mp.setattr(nlm, "_nvfp4_local_leaf", _spy_leaf)
+        out = nlm._fallback_nvfp4_gemm(
+            xq_m1,
+            wq_256,
+            xsf_m1,
+            wsf_256,
+            unit,
+            torch.bfloat16,
+            use_fi_gemm=False,
+            enable_pdl=False,
+        )
+        assert leaf_calls == 1 and out.shape == (1, 256)
+
+    # 2. Shared M=17..32 CTA cap across default_tactic, runner preparation, and cache-miss dispatch.
+    with monkeypatch.context() as mp:
+        mp.setattr(nlm, "_num_sms", lambda: 152)
+        assert [nlm._dual_stream_max_ctas(m) for m in (16, 24, 32, 48)] == [0, 114, 114, 0]
+        assert nlm.default_tactic(5632, 1792, 24)[1] == 4
+        capped = nlm.default_tactic(5632, 1792, 24, max_ctas=114)
+        assert capped[1] == 2 and (5632 // nlm.TILE_M) * capped[1] == 88 <= 114
+        assert nlm.default_tactic(16384, 1792, 24, max_ctas=114)[1] == 1
+
+        wq_sd, wsf_sd = _make_nvfp4_weight(5632, 1792, seed=202)
+        x_24 = torch.randn((24, 1792), device=dev, dtype=torch.bfloat16)
+        xq_24, xsf_24 = fp4_quantize(x_24, unit, 16)
+        seen: list[tuple[int, int, int]] = []
+        sentinel = torch.empty((24, 5632), device=dev, dtype=torch.bfloat16)
+
+        def _rec(*_a, tactic=None, **_kw):
+            seen.append(tuple(tactic))
+            return sentinel
+
+        mp.setattr(nlm, "nvfp4_low_m", _rec)
+        mp.setattr(nlm, "nvfp4_preq_low_m", _rec)
+        mp.setattr(nlm, "sm107_cute_dsl_fp4_enabled", lambda *_a, **_kw: False)
+        mp.setattr(nlm, "is_sm107", lambda *_a, **_kw: False)
+        mp.setattr(AutoTuner, "choose_one", lambda _s, _o, runners, _c, _i: (runners[0], -1))
+
+        nlm._tuning()[0].forward([x_24, wq_sd, wsf_sd, unit, unit], tactic=-1)
+        nlm._preq_tuning()[0].forward([xq_24, xsf_24, wq_sd, wsf_sd, unit], tactic=-1)
+        assert nlm.tuned_nvfp4_low_m(x_24, wq_sd, wsf_sd, unit, unit) is sentinel
+        assert tuned_nvfp4_preq_low_m(xq_24, xsf_24, wq_sd, wsf_sd, unit) is sentinel
+        assert seen == [capped] * 4
+
+    # 3. Silicon counterexample & replicated INDEX_KEY byte parity (M=32, N=128, K=512).
+    x_k = torch.zeros((32, 512), device=dev, dtype=torch.bfloat16)
+    w_bf16 = torch.zeros((128, 512), device=dev, dtype=torch.bfloat16)
+    x_k[:, 0], x_k[:, 1:9], x_k[:, 256], x_k[:, 257:265] = 48.0, 32.0, 48.0, 32.0
+    w_bf16[:, 0], w_bf16[:, 1:9], w_bf16[:, 256], w_bf16[:, 257:265] = 24.0, 16.0, 24.0, -16.0
+    x_k[:, 448], x_k[:, 449] = 6.0 * (2.0**-6), 0.5 * (2.0**-6)
+    w_bf16[:, 448], w_bf16[:, 449] = 6.0 * (2.0**-6), 0.5 * (2.0**-6)
+    w_idx_q, w_idx_sf = fp4_quantize(w_bf16, unit, 16)
+    for col in (0, 128, 224):
+        w_idx_q[:, col] &= 0xF0
+    xk_q, xk_sf = fp4_quantize(x_k, unit, 16)
+
+    for fn, args in (
+        (nlm.nvfp4_low_m, (x_k, w_idx_q, w_idx_sf, unit, unit)),
+        (nlm.nvfp4_preq_low_m, (xk_q, xk_sf, w_idx_q, w_idx_sf, unit)),
+    ):
+        b1 = int(fn(*args, tactic=(32, 1, 2))[0, 0].view(torch.uint16).item())
+        b2 = int(fn(*args, tactic=(32, 2, 1))[0, 0].view(torch.uint16).item())
+        assert b1 == 0x3880 and b2 != b1
+
+    def _build_replicated_ik():
+        spec = Projection(
+            "l0_idx_1",
+            "model.language_model.layers.0.self_attn.indexer.k_proj.weight",
+            "NVFP4",
+            (128, 512),
+            [(None, None)],
+        )
+        dec = nvfp4_modeling.Nvfp4Decoder.__new__(nvfp4_modeling.Nvfp4Decoder)
+        torch.nn.Module.__init__(dec)
+        dec.tp_size, dec.heads_kv_global = 4, 1
+        dec.batch_invariant, dec.nvfp4_low_m, dec.enable_pdl = False, True, False
+        dec.logical_shapes, dec.projections = {"l0_idx": (128, 512)}, {"l0_idx": [spec]}
+        dec.w = {
+            "l0_idx_1": torch.nn.Parameter(w_idx_q, requires_grad=False),
+            "l0_idx_1_weight_scale": torch.nn.Parameter(w_idx_sf.reshape(-1), requires_grad=False),
+            "l0_idx_1_input_scale": torch.nn.Parameter(unit.clone(), requires_grad=False),
+            "l0_idx_1_weight_scale_2": torch.nn.Parameter(unit.clone(), requires_grad=False),
+        }
+        return dec._matrix_view("l0_idx").keywords["weight"]
+
+    ik_r0, ik_r2 = _build_replicated_ik(), _build_replicated_ik()
+    assert not ik_r0.low_m and ik_r0.deterministic and not ik_r2.low_m and ik_r2.deterministic
+    for quant in (None, (xk_q, xk_sf)):
+        assert torch.equal(
+            ik_r0.apply(x_k, quantized=quant).contiguous().view(torch.uint16),
+            ik_r2.apply(x_k, quantized=quant).contiguous().view(torch.uint16),
+        )

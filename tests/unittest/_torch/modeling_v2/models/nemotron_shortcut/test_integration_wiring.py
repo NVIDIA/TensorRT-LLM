@@ -1993,3 +1993,165 @@ def test_lamport_decode_split_row_map_and_batch_invariant_gdp_step(
     assert list(step_det.ctx_slots_cpu) == [0, 1]
     step_std = shortcut_gdp.prepare_gdp_step(md, 10, batch_invariant=False)
     assert step_std.ctx_cu_cpu is not None and step_std.ctx_cu_cpu.tolist() == [0, 4, 10]
+
+
+def test_replicated_nvfp4_parts_use_shared_catalog_and_preserve_fan_in_index_key_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep replicated NVFP4 parts on shared catalog tuning in ordinary TP, not attention-DP."""
+    from tensorrt_llm._torch.disaggregation.native.peer import PeerRegistrar
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.manifest import (
+        WeightLayout,
+        build_manifest,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__default.weights import (
+        projection_parts,
+    )
+
+    monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
+    monkeypatch.setattr(nvfp4_modeling, "nvfp4_fi_gemm_device_supported", lambda _dev: True)
+
+    def _build_views(
+        *, tp_size: int, tp_rank: int, heads_kv_global: int, attn_dp: bool
+    ) -> dict[str, Any]:
+        eff_tp = 1 if attn_dp else tp_size
+        layout = WeightLayout(
+            slices=dict(tp_rank=0 if attn_dp else tp_rank, moe_ep_rank=0, moe_tp_rank=0),
+            tp_size=eff_tp,
+            hidden=512,
+            kinds=("shortcut_moe_attn",),
+            heads_q=8 // eff_tp,
+            heads_kv=max(1, heads_kv_global // eff_tp),
+            heads_kv_global=heads_kv_global,
+            head_dim=128,
+            index_dim=128,
+            index_topk=64,
+            gdp_heads=4,
+            gdp_v=256,
+            gdp_conv_sections=(128, 128, 128),
+            m=2,
+            inter=512,
+            shared_inter=512 // eff_tp,
+            local_experts=2,
+            expert_inter=256,
+            num_experts=2,
+            latent=256,
+            mtp_enabled=True,
+            expert_slot_ids={"l0_": (0, 1), "mtp_": (0, 1)},
+            local_layer_ids=(0,),
+            is_first_pp=True,
+            is_last_pp=True,
+        )
+        manifest, shapes = build_manifest(layout), layout.matrix_shapes()
+        rule = SimpleNamespace(quant_algo="NVFP4", group_size=16)
+        recipe = {
+            e[0].rsplit(".", 1)[0]: rule
+            for n, es in manifest.items()
+            if n in shapes and not n.endswith("_router")
+            for e in es
+        }
+        projs = {
+            n: projection_parts(n, s, manifest[n], recipe)
+            for n, s in shapes.items()
+            if not n.endswith("_router")
+        }
+        dec = nvfp4_modeling.Nvfp4Decoder.__new__(nvfp4_modeling.Nvfp4Decoder)
+        torch.nn.Module.__init__(dec)
+        dec.tp_size, dec.heads_kv_global = eff_tp, heads_kv_global
+        dec.batch_invariant, dec.nvfp4_low_m, dec.enable_pdl = False, True, False
+        dec.logical_shapes, dec.projections, dec.w = shapes, projs, {}
+
+        def _param(*dims: int, dtype: torch.dtype = torch.bfloat16) -> torch.nn.Parameter:
+            return torch.nn.Parameter(torch.ones(dims, dtype=dtype), requires_grad=False)
+
+        for parts in projs.values():
+            for part in parts:
+                part.declare(dec.w, _param)
+        return {n: dec._matrix_view(n) for n in projs}
+
+    def _unwrap(bound: Any) -> list[Nvfp4Projection]:
+        kw = bound.keywords
+        return [p.keywords["weight"] for p in kw["parts"]] if "parts" in kw else [kw["weight"]]
+
+    # Ordinary TP4 with replicated KV vs sharded KV vs ragged attention-DP (DEP4).
+    tp4 = _build_views(tp_size=4, tp_rank=0, heads_kv_global=1, attn_dp=False)
+    q_p, k_p, v_p = _unwrap(tp4["l0_qkv"])
+    assert (q_p.low_m, q_p.high_m_preq, q_p.deterministic) == (True, True, False)
+    for part in (k_p, v_p):
+        assert (part.low_m, part.high_m_preq, part.deterministic) == (False, False, True)
+    for name in ("l0_idx", "mtp_idx", "l0_fc1_latent", "l0_fc2_latent", "mtp_eh"):
+        assert all(
+            (not p.low_m and not p.high_m_preq and p.deterministic) for p in _unwrap(tp4[name])
+        )
+    for name, hi in (("l0_o", True), ("l0_shared_up", False), ("l0_shared_down", False)):
+        (p,) = _unwrap(tp4[name])
+        assert (p.low_m, p.high_m_preq, p.deterministic) == (True, hi, False)
+
+    tp4_sharded = _build_views(tp_size=4, tp_rank=0, heads_kv_global=4, attn_dp=False)
+    assert all(
+        (p.low_m and p.high_m_preq and not p.deterministic) for p in _unwrap(tp4_sharded["l0_qkv"])
+    )
+    assert all((not p.low_m and p.deterministic) for p in _unwrap(tp4_sharded["l0_idx"]))
+
+    dep4 = _build_views(tp_size=4, tp_rank=0, heads_kv_global=1, attn_dp=True)
+    for name in ("l0_qkv", "l0_idx", "l0_fc1_latent", "l0_fc2_latent", "l0_shared_down", "mtp_eh"):
+        assert all((p.low_m and not p.deterministic) for p in _unwrap(dep4[name]))
+
+    # Cross-replica and TP4->TP2 fan-in BF16 INDEX_KEY byte parity under divergent local tactics.
+    counts, active_rank = {"low_m": 0, "cat": 0}, 0
+
+    def _divergent_low_m(*_a: Any, **_kw: Any) -> torch.Tensor:
+        counts["low_m"] += 1
+        word = 0x3880 if active_rank < 2 else 0x0000
+        return torch.full((32, 128), word, dtype=torch.uint16).view(torch.bfloat16)
+
+    def _shared_catalog(
+        packed: torch.Tensor, weight: torch.Tensor, *_a: Any, **_kw: Any
+    ) -> torch.Tensor:
+        counts["cat"] += 1
+        return torch.full((packed.shape[0], weight.shape[0]), 0x3880, dtype=torch.uint16).view(
+            torch.bfloat16
+        )
+
+    monkeypatch.setattr(nvfp4_ops, "nvfp4_low_m_gemm", _divergent_low_m)
+    monkeypatch.setattr(nvfp4_ops, "nvfp4_preq_low_m_gemm", _divergent_low_m)
+    monkeypatch.setattr(nvfp4_ops, "nvfp4_fi_gemm", lambda *_a, **_kw: pytest.fail("hit FI GEMM"))
+    monkeypatch.setattr(nvfp4_ops, "nvfp4_gemm", _shared_catalog)
+    monkeypatch.setattr(
+        nvfp4_ops,
+        "fp4_quantize",
+        lambda x, _s, _b: (
+            torch.zeros((x.shape[0], x.shape[1] // 2), dtype=torch.uint8),
+            torch.zeros((128 * (x.shape[1] // 16),), dtype=torch.uint8),
+        ),
+    )
+
+    x_idx = torch.zeros((32, 512), dtype=torch.bfloat16)
+    q_idx = (torch.zeros((32, 256), dtype=torch.uint8), torch.zeros((128 * 32,), dtype=torch.uint8))
+
+    for quant in (None, q_idx):
+        pages = {}
+        for rank in range(4):
+            active_rank = rank
+            views = _build_views(tp_size=4, tp_rank=rank, heads_kv_global=1, attn_dp=False)
+            out = _unwrap(views["l0_idx"])[1].apply(x_idx, quantized=quant)
+            pages[rank] = out.contiguous().view(torch.uint16)
+        assert all(torch.equal(pages[0], pages[r]) for r in range(1, 4))
+
+        owners = [
+            [
+                cr
+                for cr in range(4)
+                if PeerRegistrar._owns_tp_fan_in(
+                    SimpleNamespace(
+                        _ri=SimpleNamespace(tp_size_per_dp_group=4, tp_rank=cr, dp_rank=0)
+                    ),
+                    SimpleNamespace(tp_size_per_dp_group=2, tp_rank=gr, dp_rank=0),
+                )
+            ]
+            for gr in range(2)
+        ]
+        assert owners == [[0], [2]]
+        assert torch.equal(pages[owners[0][0]], pages[owners[1][0]])
+
+    assert counts == {"low_m": 0, "cat": 8}

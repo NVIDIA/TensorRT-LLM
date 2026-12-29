@@ -47,6 +47,7 @@ from tensorrt_llm.logger import logger
 
 from ..dense.act_quant import padded_rows, padded_scale_cols
 from ..rubin_tcgen05 import (
+    _nvfp4_local_leaf,
     blockscaled_gemm,
     is_sm107,
     make_blockscaled_tiled_mma,
@@ -1289,7 +1290,7 @@ def supported(n_pad, k, rows, tile_k=None):
     return _fits(tile_n, _local_tiles(k, widest, tk), 1, widest, tk)
 
 
-def default_tactic(n_pad, k, rows, tile_k=None):
+def default_tactic(n_pad, k, rows, tile_k=None, *, max_ctas=0):
     """(tile_n, ksplit, stages) before tuning: the smallest activation tile that holds the rows; a
     short K stays on one CTA per weight tile (the cluster reduction would cost more than it
     spreads); otherwise the K split whose CTAs all fit in one wave with a ring of up to
@@ -1306,6 +1307,8 @@ def default_tactic(n_pad, k, rows, tile_k=None):
     for ksplit in KSPLITS:
         if ksplit > k_tiles:
             continue
+        if max_ctas > 0 and ksplit > 1 and m_tiles * ksplit > max_ctas:
+            continue
         local = _local_tiles(k, ksplit, tk)
         stages = min(_deepest(tile_n, local, ksplit, tk), DEFAULT_STAGES)
         ctas = m_tiles * ksplit
@@ -1319,6 +1322,8 @@ def default_tactic(n_pad, k, rows, tile_k=None):
             return best[1]
         for ksplit in KSPLITS:
             if ksplit > k_tiles:
+                continue
+            if max_ctas > 0 and ksplit > 1 and m_tiles * ksplit > max_ctas:
                 continue
             local = _local_tiles(k, ksplit, tk)
             for stages in dict.fromkeys(min(s, local) for s in rings):
@@ -1340,7 +1345,7 @@ def candidate_tactics(n_pad, k, rows, max_ctas=0, tile_k=None):
     m_tiles = n_pad // TILE_M
     k_tiles = -(-k // tk)
     out = {}
-    d_t = default_tactic(n_pad, k, rows, tk)
+    d_t = default_tactic(n_pad, k, rows, tk, max_ctas=max_ctas)
     if max_ctas <= 0 or m_tiles * d_t[1] <= max_ctas or d_t[1] == 1:
         out[d_t] = None
     for ksplit in KSPLITS:
@@ -1628,6 +1633,11 @@ def _preq_act_row_bucket(rows):
     return next((b for b in _PREQ_ACT_ROW_BUCKETS if b >= rows), -1)
 
 
+def _dual_stream_max_ctas(rows: int) -> int:
+    """Return the CTA cap for M=17..32 so concurrent MoE kernels keep SM headroom."""
+    return int(_num_sms() * 0.75) if 16 < rows <= 32 else 0
+
+
 def _apply_act_lut(out: torch.Tensor, act_table: torch.Tensor) -> torch.Tensor:
     idx = out.view(torch.int16).to(torch.int32) & 0xFFFF
     return act_table[idx].view(torch.bfloat16)
@@ -1646,7 +1656,9 @@ def _fallback_nvfp4_gemm(
     do_preparation: bool = False,
 ) -> torch.Tensor:
     """Run the actual fallback backend without nested collective AutoTuner dispatch."""
-    if not is_sm107(act_fp4.device) and use_fi_gemm:
+    if not use_fi_gemm:
+        return _nvfp4_local_leaf(act_fp4, weight, act_sf, weight_scale, alpha, output_dtype)
+    if not is_sm107(act_fp4.device):
         from ...ops.gemm.nvfp4_fi_gemm import nvfp4_fi_gemm, nvfp4_fi_gemm_supported
 
         if nvfp4_fi_gemm_supported(act_fp4, weight, act_sf, weight_scale, output_dtype):
@@ -1691,19 +1703,29 @@ def _tuning(
 
         def get_valid_tactics(self, inputs, profile, **kwargs):
             x, weight = inputs[0], inputs[1]
-            cap = int(_num_sms() * 0.75) if x.shape[0] > 16 else 0
+            cap = _dual_stream_max_ctas(x.shape[0])
             return candidate_tactics(weight.shape[0], x.shape[1], x.shape[0], max_ctas=cap)
 
         def forward(self, inputs, *, tactic=-1, do_preparation=False, **kwargs):
             x, weight, weight_scale, inverse_input_scale, alpha = inputs[:5]
             act_table = inputs[5] if has_act else None
+            resolved = (
+                default_tactic(
+                    weight.shape[0],
+                    x.shape[1],
+                    x.shape[0],
+                    max_ctas=_dual_stream_max_ctas(x.shape[0]),
+                )
+                if tactic == -1
+                else tactic
+            )
             return nvfp4_low_m(
                 x,
                 weight,
                 weight_scale,
                 inverse_input_scale,
                 alpha,
-                tactic=None if tactic == -1 else tactic,
+                tactic=resolved,
                 act_table=act_table,
             )
 
@@ -1789,6 +1811,8 @@ def tuned_nvfp4_low_m(
         weight, weight_scale, alpha, x.device, k, inverse_input_scale=inverse_input_scale
     )
     validate_act_table(act_table, x.device)
+    if is_sm107(x.device) and (not use_fi_gemm or enable_pdl is not None):
+        return None
     op_name = _TUNED_OP
     if act:
         op_name = f"{op_name}:act:{logical_out if logical_out is not None else n_pad}"
@@ -1834,7 +1858,11 @@ def tuned_nvfp4_low_m(
         )
         if runner is sep_runner:
             return None
-        tactic = default_tactic(n_pad, k, rows) if tactic == -1 else tuple(tactic)
+        tactic = (
+            default_tactic(n_pad, k, rows, max_ctas=_dual_stream_max_ctas(rows))
+            if tactic == -1
+            else tuple(tactic)
+        )
         if (
             capturing
             and _key(n_pad, k, tactic, False, act, False, tile_k_for(k), x.device) not in _COMPILED
@@ -1876,19 +1904,29 @@ def _preq_tuning(
             x_q, _, weight = inputs[0], inputs[1], inputs[2]
             rows, k = x_q.shape[0], x_q.shape[1] * 2
             # Non-overlapped large-K dense_dn (K>=16384) gets full ksplit; M=17..32 caps CTAs for dual-stream.
-            cap = 0 if (rows > 32 or rows <= 16) else int(_num_sms() * 0.75)
+            cap = _dual_stream_max_ctas(rows)
             return candidate_tactics(weight.shape[0], k, rows, max_ctas=cap)
 
         def forward(self, inputs, *, tactic=-1, do_preparation=False, **kwargs):
             x_q, x_sf, weight, weight_scale, alpha = inputs[:5]
             act_table = inputs[5] if has_act else None
+            resolved = (
+                default_tactic(
+                    weight.shape[0],
+                    x_q.shape[1] * 2,
+                    x_q.shape[0],
+                    max_ctas=_dual_stream_max_ctas(x_q.shape[0]),
+                )
+                if tactic == -1
+                else tactic
+            )
             return nvfp4_preq_low_m(
                 x_q,
                 x_sf,
                 weight,
                 weight_scale,
                 alpha,
-                tactic=None if tactic == -1 else tactic,
+                tactic=resolved,
                 act_table=act_table,
             )
 
@@ -2012,6 +2050,8 @@ def tuned_nvfp4_preq_low_m(
     validate_act_table(act_table, x_q.device)
     if x_sf.numel() < padded_rows(rows) * padded_scale_cols(k):
         return None
+    if is_sm107(x_q.device) and (not use_fi_gemm or enable_pdl is not None):
+        return None
     op_name = _TUNED_PREQ_OP
     if act:
         op_name = f"{op_name}:act:{logical_out if logical_out is not None else n_pad}"
@@ -2097,7 +2137,11 @@ def tuned_nvfp4_preq_low_m(
             runner, tactic = tuner.choose_one(op_name, [preq_runner, cublas_runner], config, inputs)
             if runner is cublas_runner:
                 return None
-        tactic = default_tactic(n_pad, k, rows) if tactic == -1 else tuple(tactic)
+        tactic = (
+            default_tactic(n_pad, k, rows, max_ctas=_dual_stream_max_ctas(rows))
+            if tactic == -1
+            else tuple(tactic)
+        )
         if capturing and _key(n_pad, k, tactic, False, act, True, tk, x_q.device) not in _COMPILED:
             return None
         return nvfp4_preq_low_m(
