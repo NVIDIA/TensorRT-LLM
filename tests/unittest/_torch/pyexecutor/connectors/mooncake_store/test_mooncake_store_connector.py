@@ -3012,29 +3012,22 @@ def test_worker_async_load_failure_is_handed_to_the_executor(store_config, fake_
         assert worker._load_stats.batches == 2
 
 
-@pytest.mark.parametrize("case", ["landed", "keep_pool_copy", "missing_page", "not_exclusive"])
-def test_an_exclusive_pool_removes_what_an_async_load_landed(store_config, fake_store, case):
-    """Asynchronous loads give up their pool copies as synchronous ones do.
-
-    A request that restarts lost its pages, and one whose pages the chain
-    cannot put back keeps them, so neither schedules a removal.
-    """
+def test_an_exclusive_pool_keeps_what_an_async_load_landed(store_config, fake_store):
+    """A parked request commits its pages only after its forward, so its pool copies stay."""
     enable_async_load(store_config)
     with make_worker(fake_store, layout=make_layout()) as worker:
         removed = []
         worker._chain = SimpleNamespace(
-            exclusive=case != "not_exclusive", on_loaded=removed.extend, shutdown=lambda: True
+            exclusive=True, on_loaded=removed.extend, shutdown=lambda: True
         )
         hashes = [bytes([1]) * 16, bytes([2]) * 16]
-        stored = hashes[:1] if case == "missing_page" else hashes
-        for block_hash in stored:
+        for block_hash in hashes:
             fake_store.objects.add(worker._namespaces[0].key(block_hash))
         pages = [PageTransfer(block_hash, 0, slot) for slot, block_hash in enumerate(hashes)]
-        queue_async(worker, RequestTransfers(4, pages, keep_pool_copy=case == "keep_pool_copy"))
+        queue_async(worker, RequestTransfers(4, pages))
         wait_async_idle(worker)
-        keys = [worker._namespaces[0].key(block_hash) for block_hash in hashes]
         assert worker.get_finished([], [4]) == ([], [4])
-    assert removed == (keys if case == "landed" else [])
+    assert removed == []
 
 
 def _register_with_a_recording_chain(fake_store, monkeypatch):
@@ -4732,20 +4725,6 @@ def test_scheduler_async_load_stops_at_the_honoured_prefix(store_config):
     assert scheduler._requests[1].async_loaded_upto == 2
 
 
-@pytest.mark.parametrize("unmappable", [False, True])
-def test_scheduler_async_load_keeps_pool_copies_the_chain_cannot_write_back(
-    store_config, unmappable
-):
-    """As in the synchronous path, an exclusive pool keeps what the chain cannot put back."""
-    scheduler = make_async_scheduler(store_config, hit_blocks=2)
-    request = make_request(1, list(range(6 * TOKENS_PER_BLOCK)))
-    scheduler.get_num_new_matched_tokens(request, 0)
-    scheduler._requests[1].unmappable = unmappable
-    settle_offer(scheduler, request, 2 * TOKENS_PER_BLOCK, [20, 21])
-    (transfers,) = take_async_loads(scheduler)
-    assert transfers.keep_pool_copy is unmappable
-
-
 @pytest.mark.parametrize("pages", [[], [[20]], [[20, BAD_PAGE_INDEX]]])
 def test_scheduler_async_load_rejects_incomplete_honoured_prefix(store_config, pages):
     scheduler = make_async_scheduler(store_config, hit_blocks=2)
@@ -6356,11 +6335,12 @@ def test_worker_over_egm_counts_no_segment_once_lending_stopped(
     monkeypatch.setattr(
         worker_module,
         "adopt_store_segment",
-        lambda size, *pool, **_kw: adopted.append(size) or size,
+        lambda size, *pool, **_kw: adopted.append(size) or 0,
     )
     with make_worker(fake_store):
         pass
-    assert budgets == [0] and adopted == []
+    # Adoption still runs, so the donor reports the segment it does not lend.
+    assert budgets == [0] and len(adopted) == 1
 
 
 def test_worker_over_egm_shares_a_failed_adoption_before_raising(
