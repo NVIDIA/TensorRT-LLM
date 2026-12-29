@@ -29,6 +29,9 @@ FROM ${BASE_IMAGE}:${BASE_TAG} AS base
 
 ENV PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=upb
 
+# Keep the description on one line for Enroot importers that write labels to /etc/rc.
+LABEL org.opencontainers.image.description="TensorRT-LLM container image"
+
 # Add NVIDIA EULA and AI Terms labels
 LABEL com.nvidia.eula="https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-software-license-agreement/"
 LABEL com.nvidia.ai-terms="https://www.nvidia.com/en-us/agreements/enterprise-software/product-specific-terms-for-ai-products/"
