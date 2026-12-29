@@ -25,12 +25,15 @@ produces the same values:
   DFlash generation step whose drafter context is a paged single-latent cache.
 * :func:`store_context_latents` -- the masked store of the context latents of
   every drafter layer into its page pool.
+* :func:`store_context_kv_paged` -- the cross-layer store of native DFlash
+  context K/V (or single-latent K) into paged HND draft pools.
 
 Launch shapes depend only on host batch sizes, so all of them are CUDA-graph
 capturable.
 """
 
-from typing import NamedTuple
+from collections.abc import Sequence
+from typing import NamedTuple, Optional, Union
 
 import torch
 import triton
@@ -41,6 +44,7 @@ _BLOCK_TABLE_BLOCK = 2048
 # one compiled variant per draft length serves every batch: serving changes the request counts on every
 # iteration, and a new variant compiles and loads a module on the sampling path.
 _STRICT_ACCEPT_BLOCK_B = 128
+_STORE_KV_BLOCK_T = 4
 
 
 @triton.jit(
@@ -521,5 +525,327 @@ def store_context_latents(
         mask,
         head_dim,
         BLOCK_D=triton.next_power_of_2(head_dim),
+        num_warps=4,
+    )
+
+
+@triton.jit(
+    do_not_specialize=[
+        "num_tokens",
+        "num_table_rows",
+        "max_blocks",
+        "stride_k_tok",
+        "stride_k_layer",
+        "stride_k_head",
+        "stride_v_tok",
+        "stride_v_layer",
+        "stride_v_head",
+        "stride_table_row",
+        "stride_table_col",
+        "stride_pool_layer",
+        "stride_pool_page",
+        "stride_pool_kv",
+        "stride_pool_head",
+        "stride_pool_pos",
+    ],
+    do_not_specialize_on_alignment=[
+        "k_ptr",
+        "v_ptr",
+        "pool_base_ptr",
+        "pool_ptrs_ptr",
+        "rows_ptr",
+        "positions_ptr",
+        "table_ptr",
+    ],
+)
+def _store_context_kv_paged_kernel(
+    k_ptr,
+    v_ptr,
+    pool_base_ptr,
+    pool_ptrs_ptr,
+    rows_ptr,
+    positions_ptr,
+    table_ptr,
+    num_tokens,
+    num_table_rows,
+    max_blocks,
+    stride_k_tok: tl.int64,
+    stride_k_layer: tl.int64,
+    stride_k_head: tl.int64,
+    stride_v_tok: tl.int64,
+    stride_v_layer: tl.int64,
+    stride_v_head: tl.int64,
+    stride_table_row: tl.int64,
+    stride_table_col: tl.int64,
+    stride_pool_layer: tl.int64,
+    stride_pool_page: tl.int64,
+    stride_pool_kv: tl.int64,
+    stride_pool_head: tl.int64,
+    stride_pool_pos: tl.int64,
+    NUM_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    HAS_V: tl.constexpr,
+    USE_POOL_PTRS: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    layer = tl.program_id(2)
+    layer_i64 = layer.to(tl.int64)
+    tok = tl.program_id(0).to(tl.int64) * BLOCK_T + tl.arange(0, BLOCK_T).to(tl.int64)
+    tok_in_bounds = tok < num_tokens
+    row = tl.load(rows_ptr + tok, mask=tok_in_bounds, other=-1).to(tl.int64)
+    pos = tl.load(positions_ptr + tok, mask=tok_in_bounds, other=-1).to(tl.int64)
+    block_idx = pos // PAGE_SIZE
+    off = pos % PAGE_SIZE
+    pos_valid = (
+        tok_in_bounds & (row >= 0) & (row < num_table_rows) & (pos >= 0) & (block_idx < max_blocks)
+    )
+    page = tl.load(
+        table_ptr + row * stride_table_row + block_idx * stride_table_col,
+        mask=pos_valid,
+        other=-1,
+    ).to(tl.int64)
+    valid_tok = pos_valid & (page >= 0)
+
+    dim = tl.program_id(1) * BLOCK_D + tl.arange(0, BLOCK_D)
+    head = (dim // HEAD_DIM).to(tl.int64)
+    col = (dim % HEAD_DIM).to(tl.int64)
+    mask = valid_tok[:, None] & (dim[None, :] < NUM_HEADS * HEAD_DIM)
+
+    k_offs = (
+        tok[:, None] * stride_k_tok
+        + layer_i64 * stride_k_layer
+        + head[None, :] * stride_k_head
+        + col[None, :]
+    )
+    k_vals = tl.load(k_ptr + k_offs, mask=mask, other=0)
+
+    if USE_POOL_PTRS:
+        pool = tl.load(pool_ptrs_ptr + layer).to(tl.pointer_type(k_vals.dtype))
+    else:
+        pool = pool_base_ptr + layer_i64 * stride_pool_layer
+
+    dst_base = (
+        page[:, None] * stride_pool_page
+        + head[None, :] * stride_pool_head
+        + off[:, None] * stride_pool_pos
+        + col[None, :]
+    )
+    tl.store(pool + dst_base, k_vals, mask=mask)
+
+    if HAS_V:
+        v_offs = (
+            tok[:, None] * stride_v_tok
+            + layer_i64 * stride_v_layer
+            + head[None, :] * stride_v_head
+            + col[None, :]
+        )
+        v_vals = tl.load(v_ptr + v_offs, mask=mask, other=0)
+        tl.store(pool + dst_base + stride_pool_kv, v_vals, mask=mask)
+
+
+def can_store_context_kv_paged(
+    k: torch.Tensor,
+    v: Optional[torch.Tensor],
+    pools: Union[torch.Tensor, Sequence[torch.Tensor], None],
+    pool_ptrs: Optional[torch.Tensor],
+    rows: torch.Tensor,
+    positions: torch.Tensor,
+    table: Optional[torch.Tensor],
+    page_size: int,
+) -> bool:
+    """Whether one launch can scatter native context K/V across all draft layers.
+
+    Holds for CUDA FP16/BF16 ``k`` (and matching ``v`` when provided) writing
+    into either a 6D private arena ``[L, pages, kv_factor, Hkv, page_size, D]``
+    or a sequence of ``L`` identically-strided 5D HND page-pool views accompanied
+    by their int64 device pointer table ``pool_ptrs``.
+    """
+    if (
+        not k.is_cuda
+        or k.dtype not in (torch.float16, torch.bfloat16)
+        or k.dim() != 4
+        or k.stride(-1) != 1
+        or page_size <= 0
+    ):
+        return False
+    num_tokens, num_layers, num_heads, head_dim = k.shape
+    if num_layers <= 0 or num_heads <= 0 or head_dim <= 0:
+        return False
+    device = k.device
+    if v is not None and (
+        not v.is_cuda
+        or v.device != device
+        or v.dtype != k.dtype
+        or v.shape != k.shape
+        or v.stride(-1) != 1
+    ):
+        return False
+    if (
+        not rows.is_cuda
+        or rows.device != device
+        or rows.dim() != 1
+        or rows.shape[0] != num_tokens
+        or rows.stride(0) != 1
+        or rows.dtype not in (torch.int32, torch.int64)
+    ):
+        return False
+    if (
+        not positions.is_cuda
+        or positions.device != device
+        or positions.dim() != 1
+        or positions.shape[0] != num_tokens
+        or positions.stride(0) != 1
+        or positions.dtype not in (torch.int32, torch.int64)
+    ):
+        return False
+    if (
+        table is None
+        or not table.is_cuda
+        or table.device != device
+        or table.dim() != 2
+        or table.dtype not in (torch.int32, torch.int64)
+    ):
+        return False
+
+    min_kv_factor = 2 if v is not None else 1
+    if isinstance(pools, torch.Tensor):
+        return (
+            pools.is_cuda
+            and pools.device == device
+            and pools.dtype == k.dtype
+            and pools.dim() == 6
+            and pools.shape[0] == num_layers
+            and pools.shape[2] >= min_kv_factor
+            and pools.shape[3] == num_heads
+            and pools.shape[4] == page_size
+            and pools.shape[5] == head_dim
+            and pools.stride(-1) == 1
+        )
+    if not isinstance(pools, Sequence) or len(pools) != num_layers:
+        return False
+    if (
+        pool_ptrs is None
+        or not pool_ptrs.is_cuda
+        or pool_ptrs.device != device
+        or pool_ptrs.dtype != torch.int64
+        or pool_ptrs.shape != (num_layers,)
+        or pool_ptrs.stride(0) != 1
+    ):
+        return False
+    pool0 = pools[0]
+    if (
+        not isinstance(pool0, torch.Tensor)
+        or not pool0.is_cuda
+        or pool0.device != device
+        or pool0.dtype != k.dtype
+        or pool0.dim() != 5
+        or pool0.shape[1] < min_kv_factor
+        or pool0.shape[2] != num_heads
+        or pool0.shape[3] != page_size
+        or pool0.shape[4] != head_dim
+        or pool0.stride(-1) != 1
+    ):
+        return False
+    expected_stride = pool0.stride()
+    return all(
+        isinstance(p, torch.Tensor)
+        and p.is_cuda
+        and p.device == device
+        and p.dtype == k.dtype
+        and p.shape[1:] == pool0.shape[1:]
+        and p.stride() == expected_stride
+        for p in pools[1:]
+    )
+
+
+def store_context_kv_paged(
+    k: torch.Tensor,
+    v: Optional[torch.Tensor],
+    pools: Union[torch.Tensor, Sequence[torch.Tensor]],
+    pool_ptrs: Optional[torch.Tensor],
+    rows: torch.Tensor,
+    positions: torch.Tensor,
+    table: torch.Tensor,
+    page_size: int,
+) -> None:
+    """Scatter native context K/V (or single-latent K) across all draft layers in one launch.
+
+    For every token ``t``, layer ``l``, head ``h`` and element ``d``:
+
+    * ``page = table[rows[t], positions[t] // page_size]``
+    * ``off = positions[t] % page_size``
+    * ``pools[l][page, 0, h, off, d] = k[t, l, h, d]``
+    * ``pools[l][page, 1, h, off, d] = v[t, l, h, d]`` (when ``v`` is not None)
+
+    Requires :func:`can_store_context_kv_paged` for the same arguments.
+    """
+    assert can_store_context_kv_paged(k, v, pools, pool_ptrs, rows, positions, table, page_size)
+    num_tokens, num_layers, num_heads, head_dim = k.shape
+    if num_tokens == 0:
+        return
+    use_pool_ptrs = not isinstance(pools, torch.Tensor)
+    if use_pool_ptrs:
+        pool0 = pools[0]
+        stride_pool_layer = 0
+        stride_pool_page, stride_pool_kv, stride_pool_head, stride_pool_pos, _ = pool0.stride()
+        pool_base = pool0
+        ptrs = pool_ptrs
+    else:
+        (
+            stride_pool_layer,
+            stride_pool_page,
+            stride_pool_kv,
+            stride_pool_head,
+            stride_pool_pos,
+            _,
+        ) = pools.stride()
+        pool_base = pools
+        ptrs = rows
+
+    has_v = v is not None
+    v_tensor = v if has_v else k
+    stride_v_tok, stride_v_layer, stride_v_head = (
+        (v.stride(0), v.stride(1), v.stride(2)) if has_v else (0, 0, 0)
+    )
+    total_dim = num_heads * head_dim
+    block_d = min(256, triton.next_power_of_2(total_dim))
+    grid = (
+        triton.cdiv(num_tokens, _STORE_KV_BLOCK_T),
+        triton.cdiv(total_dim, block_d),
+        num_layers,
+    )
+    _store_context_kv_paged_kernel[grid](
+        k,
+        v_tensor,
+        pool_base,
+        ptrs,
+        rows,
+        positions,
+        table,
+        num_tokens,
+        table.shape[0],
+        table.shape[1],
+        k.stride(0),
+        k.stride(1),
+        k.stride(2),
+        stride_v_tok,
+        stride_v_layer,
+        stride_v_head,
+        table.stride(0),
+        table.stride(1),
+        stride_pool_layer,
+        stride_pool_page,
+        stride_pool_kv if has_v else 0,
+        stride_pool_head,
+        stride_pool_pos,
+        NUM_HEADS=num_heads,
+        HEAD_DIM=head_dim,
+        PAGE_SIZE=page_size,
+        HAS_V=has_v,
+        USE_POOL_PTRS=use_pool_ptrs,
+        BLOCK_T=_STORE_KV_BLOCK_T,
+        BLOCK_D=block_d,
         num_warps=4,
     )

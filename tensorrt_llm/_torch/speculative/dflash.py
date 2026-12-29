@@ -46,8 +46,10 @@ from .dflash_attention import (
 from .interface import SpecMetadata, SpecWorkerBase
 from .spec_tail_kernels import (
     DraftBlockPlacement,
+    can_store_context_kv_paged,
     decode_draft_block_table,
     dflash_paged_latent_prepare,
+    store_context_kv_paged,
     store_context_latents,
 )
 from .vocab_parallel import VocabParallelHead, VocabShardedLogits
@@ -2539,15 +2541,34 @@ class DFlashWorker(SpecWorkerBase):
         rows: torch.Tensor,
         positions: torch.Tensor,
     ) -> None:
+        table = (
+            self._ctx_block_tables if self._ctx_block_tables is not None else self._ctx_page_table
+        )
+        if can_store_context_kv_paged(
+            k,
+            v,
+            self._ctx_kv_buf,
+            self._ctx_kv_ptrs,
+            rows,
+            positions,
+            table,
+            self._ctx_page_size,
+        ):
+            store_context_kv_paged(
+                k,
+                v,
+                self._ctx_kv_buf,
+                self._ctx_kv_ptrs,
+                rows,
+                positions,
+                table,
+                self._ctx_page_size,
+            )
+            return
         if v is None:
             # Single-latent (MLA) cache: one vector per token per layer, so
             # there is no K/V interleave for append_paged_kv_cache to do and the
             # write is a plain scatter into the page the block table names.
-            table = (
-                self._ctx_block_tables
-                if self._ctx_block_tables is not None
-                else self._ctx_page_table
-            )
             page_size = self._ctx_page_size
             pages = table[rows.long(), positions.long() // page_size].long()
             offsets = positions.long() % page_size

@@ -27,8 +27,11 @@ from tensorrt_llm._torch.models.modeling_dspark import _build_mla_block_fixup
 from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 from tensorrt_llm._torch.speculative.spec_tail_kernels import (
     _paged_latent_prepare_kernel,
+    _store_context_kv_paged_kernel,
+    can_store_context_kv_paged,
     decode_draft_block_table,
     dflash_paged_latent_prepare,
+    store_context_kv_paged,
     strict_accept,
 )
 from tensorrt_llm.llmapi.llm_args import DFlashDecodingConfig
@@ -390,3 +393,275 @@ def test_paged_latent_prepare_reuses_the_compiled_kernel_across_batches():
     for batch in batches[1:]:
         prepare(*batch)
     assert triton_num_compiled(_paged_latent_prepare_kernel) == compiled
+
+
+def _eager_store_context_kv_paged(k, v, pools, rows, positions, table, page_size):
+    num_tokens = k.shape[0]
+    if num_tokens == 0:
+        return
+    num_rows, max_blocks = table.shape
+    rows_l = rows.long()
+    pos_l = positions.long()
+    blk_l = pos_l // page_size
+    off_l = pos_l % page_size
+    valid = (rows_l >= 0) & (rows_l < num_rows) & (pos_l >= 0) & (blk_l < max_blocks)
+    pages = torch.where(
+        valid,
+        table[rows_l.clamp(0, num_rows - 1), blk_l.clamp(0, max_blocks - 1)].long(),
+        torch.full_like(rows_l, -1),
+    )
+    valid = valid & (pages >= 0)
+    idx = valid.nonzero(as_tuple=False).squeeze(-1)
+    if idx.numel() == 0:
+        return
+    p = pages[idx]
+    o = off_l[idx]
+    for layer_idx in range(k.shape[1]):
+        # Non-adjacent tensor indices (dims 0 and 3) move to dim 0 -> [M, Hkv, D].
+        pools[layer_idx][p, 0, :, o, :] = k[idx, layer_idx]
+        if v is not None:
+            pools[layer_idx][p, 1, :, o, :] = v[idx, layer_idx]
+
+
+@pytest.mark.parametrize("num_tokens", [0, 1, 7, 129])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("has_v", [True, False], ids=["kv", "latent"])
+@pytest.mark.parametrize("storage_kind", ["arena", "pool"])
+def test_store_context_kv_paged_matches_reference(
+    num_tokens: int, dtype: torch.dtype, has_v: bool, storage_kind: str
+) -> None:
+    gen = torch.Generator(device="cuda").manual_seed(17)
+    layers = 4
+    kv_factor = 2 if has_v else 1
+    num_heads = 3 if has_v else 1
+    head_dim = 80
+    page_size = 16
+    num_rows = 4
+    max_blocks = 12
+    total_pages = num_rows * max_blocks
+
+    perm = torch.randperm(total_pages, device="cuda", generator=gen).to(torch.int32)
+    table = perm.view(num_rows, max_blocks).clone()
+    rows = torch.arange(num_tokens, device="cuda", dtype=torch.int64) % num_rows
+    # Unique (row, pos) per token so concurrent stores never alias.
+    positions = torch.arange(num_tokens, device="cuda", dtype=torch.int64)
+    if num_tokens >= 7:
+        # Exercise negative/out-of-bounds guards alongside valid tokens.
+        positions[2] = -1
+        table[0, 0] = -1
+
+    # Non-contiguous source slice (trailing dim still contiguous).
+    k_wide = torch.randn(
+        (num_tokens, layers + 1, num_heads, head_dim), dtype=dtype, device="cuda", generator=gen
+    )
+    k = k_wide[:, :layers]
+    v = (
+        torch.randn(
+            (num_tokens, layers + 1, num_heads, head_dim),
+            dtype=dtype,
+            device="cuda",
+            generator=gen,
+        )[:, :layers]
+        if has_v
+        else None
+    )
+
+    if storage_kind == "arena":
+        buf = torch.zeros(
+            (layers, total_pages, kv_factor, num_heads, page_size, head_dim),
+            dtype=dtype,
+            device="cuda",
+        )
+        ref = buf.clone()
+        pools = buf
+        ref_pools = ref
+        pool_ptrs = None
+    else:
+        storage = torch.zeros(
+            (total_pages, layers, kv_factor, num_heads, page_size, head_dim),
+            dtype=dtype,
+            device="cuda",
+        )
+        ref_storage = storage.clone()
+        pools = [storage[:, layer_idx] for layer_idx in range(layers)]
+        ref_pools = [ref_storage[:, layer_idx] for layer_idx in range(layers)]
+        pool_ptrs = torch.tensor([p.data_ptr() for p in pools], dtype=torch.int64, device="cuda")
+
+    assert can_store_context_kv_paged(k, v, pools, pool_ptrs, rows, positions, table, page_size)
+    store_context_kv_paged(k, v, pools, pool_ptrs, rows, positions, table, page_size)
+    _eager_store_context_kv_paged(k, v, ref_pools, rows, positions, table, page_size)
+
+    for layer_idx in range(layers):
+        torch.testing.assert_close(pools[layer_idx], ref_pools[layer_idx], rtol=0, atol=0)
+
+    # Verify CUDA graph capture and replay.
+    if num_tokens > 0:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            store_context_kv_paged(k, v, pools, pool_ptrs, rows, positions, table, page_size)
+        k.normal_()
+        if v is not None:
+            v.normal_()
+        for layer_idx in range(layers):
+            pools[layer_idx].zero_()
+            ref_pools[layer_idx].zero_()
+        graph.replay()
+        _eager_store_context_kv_paged(k, v, ref_pools, rows, positions, table, page_size)
+        for layer_idx in range(layers):
+            torch.testing.assert_close(pools[layer_idx], ref_pools[layer_idx], rtol=0, atol=0)
+
+
+def test_store_context_kv_paged_matches_worker_and_flashinfer() -> None:
+    """DFlashWorker._store_context_kv_paged matches FlashInfer append_paged_kv_cache."""
+    from tensorrt_llm._torch.speculative.dflash_attention import get_dflash_paged_append
+
+    try:
+        append_paged_kv_cache = get_dflash_paged_append()
+    except RuntimeError:
+        pytest.skip("flashinfer is unavailable")
+
+    gen = torch.Generator(device="cuda").manual_seed(23)
+    layers, num_heads, head_dim, page_size = 3, 2, 64, 16
+    num_slots, max_blocks = 3, 4
+    total_pages = num_slots * max_blocks
+
+    worker = DFlashWorker(DFlashDecodingConfig(max_draft_len=3), Mapping())
+    storage = torch.zeros(
+        (total_pages, layers, 2, num_heads, page_size, head_dim),
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    ref_storage = storage.clone()
+    worker._ctx_paged = True
+    worker._ctx_kv_buf = [storage[:, i] for i in range(layers)]
+    worker._ctx_kv_ptrs = torch.tensor(
+        [p.data_ptr() for p in worker._ctx_kv_buf], dtype=torch.int64, device="cuda"
+    )
+    worker._ctx_page_size = page_size
+    worker._ctx_block_tables = (
+        torch.randperm(total_pages, device="cuda", generator=gen)
+        .to(torch.int32)
+        .view(num_slots, max_blocks)
+    )
+    worker._ctx_block_indptr = torch.arange(
+        0, (num_slots + 1) * max_blocks, max_blocks, dtype=torch.int32, device="cuda"
+    )
+    worker._ctx_kv_last_page_len = torch.full(
+        (num_slots,), page_size, dtype=torch.int32, device="cuda"
+    )
+
+    num_tokens = 19
+    k = torch.randn(
+        (num_tokens, layers, num_heads, head_dim),
+        dtype=torch.bfloat16,
+        device="cuda",
+        generator=gen,
+    )
+    v = torch.randn_like(k)
+    rows = torch.arange(num_tokens, device="cuda", dtype=torch.int64) % num_slots
+    positions = torch.arange(num_tokens, device="cuda", dtype=torch.int64)
+
+    worker._store_context_kv_paged(k, v, rows, positions)
+
+    kv_indices, kv_indptr = worker._ctx_paged_index_args()
+    rows_i32 = rows.to(torch.int32)
+    positions_i32 = positions.to(torch.int32)
+    for layer_idx in range(layers):
+        append_paged_kv_cache(
+            append_key=k[:, layer_idx].contiguous(),
+            append_value=v[:, layer_idx].contiguous(),
+            batch_indices=rows_i32,
+            positions=positions_i32,
+            paged_kv_cache=ref_storage[:, layer_idx],
+            kv_indices=kv_indices,
+            kv_indptr=kv_indptr,
+            kv_last_page_len=worker._ctx_kv_last_page_len,
+            kv_layout="HND",
+        )
+    torch.testing.assert_close(storage, ref_storage, rtol=0, atol=0)
+
+
+def test_store_context_kv_paged_uses_64bit_page_offsets() -> None:
+    """Page strides exceeding signed 32-bit element counts must not overflow."""
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < 5 * (1 << 30):
+        pytest.skip("insufficient GPU memory for 64-bit stride test")
+
+    head_dim = 64
+    page_size = 16
+    page_elems = 2 * 1 * page_size * head_dim
+    large_stride = 1 << 31
+    storage = torch.empty(large_stride + page_elems, dtype=torch.bfloat16, device="cuda")
+    storage[:page_elems].zero_()
+    storage[large_stride:].zero_()
+    pool = storage.as_strided(
+        (2, 2, 1, page_size, head_dim),
+        (large_stride, page_size * head_dim, page_size * head_dim, head_dim, 1),
+    )
+    pool_ptrs = torch.tensor([pool.data_ptr()], dtype=torch.int64, device="cuda")
+    k = torch.ones((1, 1, 1, head_dim), dtype=torch.bfloat16, device="cuda")
+    v = torch.full_like(k, 2)
+    rows = torch.zeros(1, dtype=torch.int64, device="cuda")
+    positions = torch.tensor([page_size], dtype=torch.int64, device="cuda")
+    table = torch.tensor([[0, 1]], dtype=torch.int32, device="cuda")
+
+    assert can_store_context_kv_paged(k, v, [pool], pool_ptrs, rows, positions, table, page_size)
+    store_context_kv_paged(k, v, [pool], pool_ptrs, rows, positions, table, page_size)
+    torch.testing.assert_close(pool[1, 0, 0, 0], k[0, 0, 0], rtol=0, atol=0)
+    torch.testing.assert_close(pool[1, 1, 0, 0], v[0, 0, 0], rtol=0, atol=0)
+    torch.testing.assert_close(pool[0], torch.zeros_like(pool[0]), rtol=0, atol=0)
+
+
+def test_store_context_kv_paged_reuses_compiled_kernel() -> None:
+    """Varying token counts, strides and pointer alignments reuse one compiled variant."""
+    layers, num_heads, head_dim, page_size = 3, 2, 64, 16
+    arena = torch.zeros(
+        (layers, 16, 2, num_heads, page_size, head_dim), dtype=torch.bfloat16, device="cuda"
+    )
+    table = torch.arange(16, dtype=torch.int32, device="cuda").view(2, 8)
+
+    def run(num_tokens: int, tok_offset: int, layer_pad: int) -> None:
+        k_buf = torch.randn(
+            (num_tokens + tok_offset + 1, layers + layer_pad, num_heads, head_dim),
+            dtype=torch.bfloat16,
+            device="cuda",
+        )
+        v_buf = torch.randn_like(k_buf)
+        k = k_buf[tok_offset : tok_offset + num_tokens, :layers]
+        v = v_buf[tok_offset : tok_offset + num_tokens, :layers]
+        rows = torch.zeros(num_tokens + tok_offset, dtype=torch.int64, device="cuda")[tok_offset:]
+        positions = torch.arange(num_tokens + tok_offset, dtype=torch.int64, device="cuda")[
+            :num_tokens
+        ]
+        store_context_kv_paged(k, v, arena, None, rows, positions, table, page_size)
+
+    run(1, 0, 0)
+    compiled = triton_num_compiled(_store_context_kv_paged_kernel)
+    for num_tokens, tok_offset, layer_pad in [(4, 1, 0), (16, 0, 1), (37, 1, 2), (64, 0, 0)]:
+        run(num_tokens, tok_offset, layer_pad)
+    assert triton_num_compiled(_store_context_kv_paged_kernel) == compiled
+
+
+def test_can_store_context_kv_paged_rejects_unsupported_inputs() -> None:
+    layers, num_heads, head_dim, page_size = 2, 2, 64, 16
+    k = torch.zeros((4, layers, num_heads, head_dim), dtype=torch.bfloat16, device="cuda")
+    v = torch.zeros_like(k)
+    arena = torch.zeros(
+        (layers, 4, 2, num_heads, page_size, head_dim), dtype=torch.bfloat16, device="cuda"
+    )
+    rows = torch.zeros(4, dtype=torch.int64, device="cuda")
+    positions = torch.arange(4, dtype=torch.int64, device="cuda")
+    table = torch.arange(4, dtype=torch.int32, device="cuda").view(1, 4)
+
+    assert can_store_context_kv_paged(k, v, arena, None, rows, positions, table, page_size)
+    # Unsupported dtype (FP32 / FP8).
+    assert not can_store_context_kv_paged(
+        k.float(), v.float(), arena.float(), None, rows, positions, table, page_size
+    )
+    # List of pools without pool_ptrs.
+    pools = [arena[i] for i in range(layers)]
+    assert not can_store_context_kv_paged(k, v, pools, None, rows, positions, table, page_size)
+    # CPU tensors must fall back.
+    assert not can_store_context_kv_paged(
+        k.cpu(), v.cpu(), arena.cpu(), None, rows.cpu(), positions.cpu(), table.cpu(), page_size
+    )
