@@ -349,7 +349,18 @@ class _Cudart:
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "failure",
-    [None, "device", "size", "vote", "import", "rollback", "sync", "peer_sync", "interrupt"],
+    [
+        None,
+        "device",
+        "size",
+        "vote",
+        "import",
+        "peer_import",
+        "rollback",
+        "sync",
+        "peer_sync",
+        "interrupt",
+    ],
 )
 def test_peer_buffers_track_and_release_ipc_allocations(monkeypatch, failure):
     """A failed import must close all mappings before any rank frees its export."""
@@ -379,6 +390,8 @@ def test_peer_buffers_track_and_release_ipc_allocations(monkeypatch, failure):
             return votes
         if failure == "size" and len(values) > 2:
             rows[1, 1] = MB
+        if failure == "peer_import" and len(values) == 2:
+            rows[1, 0] = 0
         if failure == "peer_sync" and len(values) > 2:
             rows[1, 0] = 0
         return rows
@@ -403,6 +416,23 @@ def test_peer_buffers_track_and_release_ipc_allocations(monkeypatch, failure):
         monkeypatch.setattr(torch.cuda, "synchronize", Mock(side_effect=RuntimeError("sync")))
     retained = []
     monkeypatch.setattr(peer_buffers, "_retained_allocations", retained)
+    if failure == "peer_import":
+        from tensorrt_llm import _utils
+        from tensorrt_llm._torch.distributed import ll_exchange, mnnvl_memory
+
+        mapping.is_multi_node = lambda: False
+        group.allgather = lambda value: [value] * mapping.tp_size
+        monkeypatch.setattr(_utils, "mpi_disabled", lambda: False)
+        monkeypatch.setattr(ipc_utils, "can_access_peer", lambda _: True)
+        monkeypatch.setattr(mnnvl_memory.TpMnnvlMemory, "get_comm", lambda _: group)
+        cudart.cudaMemset = Mock(return_value=(0,))
+        cudart.cudaIpcOpenMemHandle = Mock(side_effect=[(0, 0x2000), (0, 0x3000)])
+        assert ll_exchange._PeerBuffers.create(mapping, 3 * MB, fill=0xFF) is None
+        assert cudart.cudaMemset.call_args.args[1] == 0xFF
+        assert sorted(cudart.closed_at_free) == [0x2000, 0x3000]
+        assert cudart.freed == [0x1000]
+        group.tp_barrier.assert_not_called()
+        return
     if failure in ("sync", "peer_sync"):
         with pytest.raises(RuntimeError, match="synchronization"):
             PeerBuffers.create(mapping, 3 * MB, PeerTransport.IPC)

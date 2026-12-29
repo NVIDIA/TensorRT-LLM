@@ -1175,23 +1175,46 @@ def test_peer_buffers_agree_on_address_setup_before_handle_exchange(
 
 
 @pytest.mark.cpu_only
-def test_tp_exchange_never_caches_a_failed_collective(monkeypatch):
+@pytest.mark.parametrize("rollback", [False, True])
+def test_tp_exchange_never_caches_a_failed_collective(monkeypatch, rollback):
     from tensorrt_llm import _utils
     from tensorrt_llm._torch.distributed import ll_exchange
+    from tensorrt_llm._torch.distributed.tp2_allreduce import Tp2AllReduceNorm, Tp2Unavailable
 
     mapping = Mapping(world_size=2, rank=0, tp_size=2, gpus_per_node=1)
     monkeypatch.setattr(_utils, "mpi_disabled", lambda: False)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    monkeypatch.setattr(mnnvl.MnnvlMemory, "supports_mnnvl", lambda: True)
     monkeypatch.setattr(
-        mnnvl, "TpMnnvlMemory", Mock(side_effect=mnnvl.MnnvlCollectiveError("export"))
+        torch.cuda, "get_device_properties", lambda _: SimpleNamespace(multi_processor_count=1)
     )
+    monkeypatch.setattr(mnnvl.MnnvlMemory, "supports_mnnvl", lambda: True)
     monkeypatch.setattr(ll_exchange, "_GROUP_EXCHANGES", {})
+    monkeypatch.setattr(ll_exchange, "_EXCHANGES", {})
 
-    with pytest.raises(mnnvl.MnnvlCollectiveError, match="export"):
-        ll_exchange.get_tp_group_exchange(mapping, 2, 4096, 1, 1)
-    assert not ll_exchange._GROUP_EXCHANGES
+    def fail_allocation(*args):
+        if rollback:
+            raise mnnvl.MnnvlRollbackError("release")
+        comm.allgather = Mock(side_effect=AssertionError("reused failed communicator"))
+        raise mnnvl.MnnvlCollectiveError("export")
+
+    allocator = Mock(side_effect=fail_allocation)
+    monkeypatch.setattr(mnnvl, "TpMnnvlMemory", allocator)
+    for create in (
+        lambda: ll_exchange.get_tp_group_exchange(mapping, 2, 4096, 1, 1),
+        lambda: ll_exchange.create_tp_key_exchange(mapping, 64),
+        lambda: Tp2AllReduceNorm(mapping, 4096, 4096),
+    ):
+        comm = _FakeComm()
+        allocator.get_comm.return_value = comm
+        if rollback:
+            with pytest.raises(RuntimeError, match="rollback") as exc:
+                create()
+            assert not isinstance(exc.value, Tp2Unavailable)
+        else:
+            with pytest.raises(mnnvl.MnnvlCollectiveError, match="export"):
+                create()
+        assert not ll_exchange._GROUP_EXCHANGES and not ll_exchange._EXCHANGES
 
 
 def test_reserved_address_range_is_not_shared_across_communicator_sizes(

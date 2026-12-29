@@ -852,33 +852,33 @@ def _tp2_setup_failure(tp, error_type=RuntimeError):
     """A failure past the peer buffers' collective setup on one rank (the pointer-table init is not collective) fails
     Tp2AllReduceNorm's construction on every rank with RuntimeError, naming the failed rank's cause, whatever
     ``error_type`` that rank raised. Returns this rank's outcome as text (exceptions stay in the worker)."""
-    from tensorrt_llm._torch.distributed.ll_exchange import _PeerBuffers
-    from tensorrt_llm._torch.distributed.tp2_allreduce import Tp2AllReduceNorm
+    from tensorrt_llm._torch.distributed.tp2_allreduce import Tp2AllReduceNorm, Tp2Unavailable
 
     rank = tensorrt_llm.mpi_rank()
     torch.cuda.set_device(rank)
     mapping = Mapping(world_size=tp, tp_size=tp, rank=rank)
-    real = _PeerBuffers.__dict__["create"]
+    real = torch.tensor
+    reached_table = False
 
-    @classmethod
-    def create(cls, *args, **kwargs):
-        bufs = real.__func__(cls, *args, **kwargs)
-        if rank == 1:
-            raise error_type("injected pointer-table failure")
-        return bufs
+    def tensor(data, *args, **kwargs):
+        nonlocal reached_table
+        if kwargs.get("dtype") == torch.int64 and isinstance(data, list) and len(data) == 8:
+            if rank == 1:
+                reached_table = True
+                raise error_type("injected pointer-table failure")
+            table = real(data, *args, **kwargs)
+            reached_table = True
+            return table
+        return real(data, *args, **kwargs)
 
-    _PeerBuffers.create = create
+    torch.tensor = tensor
     try:
         Tp2AllReduceNorm(mapping, H, 4096)
-        outcome = "constructed"
-    except RuntimeError as e:
-        outcome = str(e)
-    except BaseException as e:  # noqa: BLE001 - reported to the parent as text
-        outcome = f"unexpected {type(e).__name__}: {e}"
+        return "constructed"
+    except Tp2Unavailable as error:
+        return str(error) if reached_table else "did not reach pointer table"
     finally:
-        _PeerBuffers.create = real
-    MPI.COMM_WORLD.barrier()
-    return outcome
+        torch.tensor = real
 
 
 @pytest.mark.timeout(300)

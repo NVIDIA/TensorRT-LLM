@@ -875,18 +875,19 @@ def _group_merge(tp):
 
 
 def _peer_fill_failure(tp):
-    """A sentinel fill that fails on one rank declines the peer buffers on every rank (no rank is left waiting in
-    the barrier the fill is agreed in)."""
+    """A failed sentinel fill must prevent every rank from importing peer memory."""
     from cuda.bindings import runtime as cudart
 
     from tensorrt_llm._torch.distributed.ll_exchange import _PeerBuffers
 
     mapping, rank = _mapping(tp)
     real = cudart.cudaMemset
+    injected = False
 
     def memset(ptr, value, nbytes):
-        # Only the sentinel fill: IpcMemory's own zero fill (before its handle exchange) stays real.
+        nonlocal injected
         if rank == 1 and value == 0xFF:
+            injected = True
             return (cudart.cudaError_t.cudaErrorInvalidValue,)
         return real(ptr, value, nbytes)
 
@@ -896,6 +897,7 @@ def _peer_fill_failure(tp):
     finally:
         cudart.cudaMemset = real
     MPI.COMM_WORLD.barrier()
+    assert injected == (rank == 1), "did not exercise the IPC sentinel fill failure"
     assert buffers is None, "a rank kept peer buffers whose fill failed on another rank"
 
 

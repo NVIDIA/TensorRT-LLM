@@ -1554,7 +1554,7 @@ class AllReduce(nn.Module):
                     and self.mnnvl_allreduce is None
                     and dtype in (None, torch.bfloat16)
                     and hidden_size is not None and max_num_tokens is not None):
-                from .tp2_allreduce import Tp2AllReduceNorm
+                from .tp2_allreduce import Tp2AllReduceNorm, Tp2Unavailable
                 if Tp2AllReduceNorm.is_supported(self.mapping, hidden_size,
                                                  max_num_tokens):
                     key = (self.mapping, hidden_size, max_num_tokens)
@@ -1563,7 +1563,7 @@ class AllReduce(nn.Module):
                         try:
                             kernel = Tp2AllReduceNorm(self.mapping, hidden_size,
                                                       max_num_tokens)
-                        except RuntimeError as error:  # raised on every rank
+                        except Tp2Unavailable as error:
                             logger.warning(
                                 f"[TP2 all-reduce] unavailable: {error}")
                         AllReduce.tp2_fused_norm_kernels[key] = kernel

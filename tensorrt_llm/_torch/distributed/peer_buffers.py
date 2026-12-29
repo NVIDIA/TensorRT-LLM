@@ -26,12 +26,18 @@ import enum
 import socket
 import struct
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import TYPE_CHECKING, Callable, Optional, Sequence, TypeVar
 
 import torch
 
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
+
+if TYPE_CHECKING:
+    from tensorrt_llm._ipc_utils import IpcMemory
+
+    from .communicator import Distributed
+    from .mnnvl_memory import MnnvlCheckpointCommunicator, TpMnnvlMemory
 
 # If a GPU write or peer import may still be live, do not run the owner's
 # destructor. Only process teardown is safe in this case.
@@ -113,6 +119,10 @@ class PeerTransport(enum.Enum):
     MNNVL = "mnnvl"
 
 
+_Buffer = TypeVar("_Buffer")
+_BufferFactory = Callable[[int, Sequence[int], int, PeerTransport, object], _Buffer]
+
+
 class PeerBuffers:
     """``nbytes`` per rank, zero-filled on every rank before :meth:`create` returns on any rank.
 
@@ -176,13 +186,21 @@ class PeerBuffers:
                 return None
             transport = choices[status]
         if transport is PeerTransport.IPC:
-            return cls._create_ipc(mapping, nbytes)
+            return cls._create_ipc(mapping, nbytes, cls)
         if transport is PeerTransport.MNNVL:
-            return cls._create_mnnvl(mapping, nbytes)
+            return cls._create_mnnvl(mapping, nbytes, cls)
         return None
 
-    @classmethod
-    def _create_ipc(cls, mapping: Mapping, nbytes: int) -> Optional["PeerBuffers"]:
+    @staticmethod
+    def _create_ipc(
+        mapping: Mapping,
+        nbytes: int,
+        build: _BufferFactory[_Buffer],
+        *,
+        fill: int = 0,
+        label: str = "TP peer buffers",
+    ) -> Optional[_Buffer]:
+        """Build the caller's buffer object before any rank votes to publish its pointers."""
         from tensorrt_llm._ipc_utils import (
             IpcMemory,
             _ipc_aligned_size,
@@ -197,7 +215,7 @@ class PeerBuffers:
         if mapping.tp_size > mapping.gpus_per_node:
             return None
         dist = Distributed.get(mapping)
-        ipc = IpcMemory(mapping, nbytes, False, label="TP peer buffers")
+        ipc = IpcMemory(mapping, nbytes, False, label=label)
         failure = None
         words = (0,) * 8
         memset_started = False
@@ -207,23 +225,13 @@ class PeerBuffers:
             _raise_if_error(error)
             ipc.adopt_local_buffer(ptr, size)
             memset_started = True
-            _raise_if_error(cudart.cudaMemset(ptr, 0, size)[0])
+            _raise_if_error(cudart.cudaMemset(ptr, fill, size)[0])
             error, handle = cudart.cudaIpcGetMemHandle(ptr)
             _raise_if_error(error)
             words = struct.unpack("=8q", _ipc_mem_handle_to_bytes(handle))
         except BaseException as exc:
             failure = exc
             logger.warning(f"IPC peer buffer setup failed: {exc}")
-
-        def release_export(*, confirm: bool = True) -> None:
-            error = None
-            try:
-                ipc.release_local_buffer()
-            except BaseException as exc:
-                error = exc
-                _retain(ipc)
-            if confirm and not dist.tp_allgather_int64([error is None], prefer_cpu=True).all():
-                _raise_setup_error("IPC release failed on a TP rank", error)
 
         # A negative size reports a failed export. Agree on the requested size
         # before any rank can use its local layout to write into a peer buffer.
@@ -240,17 +248,17 @@ class PeerBuffers:
             if sync_error is not None or failure is None:
                 _retain(ipc)
             else:
-                release_export(confirm=False)
+                PeerBuffers._release_export(dist, ipc, confirm=False)
             raise
         if not all_safe:
             # No rank opened an import. Only a pending local write prevents release.
             if sync_error is not None:
                 _retain(ipc)
             else:
-                release_export(confirm=False)
+                PeerBuffers._release_export(dist, ipc, confirm=False)
             _raise_setup_error("IPC synchronization failed on a TP rank", sync_error or failure)
         if not compatible:
-            release_export()
+            PeerBuffers._release_export(dist, ipc)
             return None
 
         try:
@@ -265,7 +273,7 @@ class PeerBuffers:
                     )
                     _raise_if_error(error)
                     ipc.peer_ptrs[rank] = ptr
-                buffers = cls(ipc.local_ptr, ipc.peer_ptrs, nbytes, PeerTransport.IPC, ipc)
+                buffers = build(ipc.local_ptr, ipc.peer_ptrs, nbytes, PeerTransport.IPC, ipc)
             except BaseException as exc:
                 failure = exc
                 logger.warning(f"IPC peer buffer import failed: {exc}")
@@ -276,6 +284,32 @@ class PeerBuffers:
                 # A peer can fail to assemble its host tensor after the gather.
                 dist.tp_barrier()
                 return buffers
+            peer_interrupted = bool(votes[:, 1].any())
+        except BaseException:
+            _retain(ipc)
+            raise
+        PeerBuffers._rollback_ipc(dist, ipc, peer_interrupted, failure if interrupted else None)
+        return None
+
+    @staticmethod
+    def _release_export(dist: Distributed, ipc: IpcMemory, *, confirm: bool = True) -> None:
+        error = None
+        try:
+            ipc.release_local_buffer()
+        except BaseException as exc:
+            error = exc
+            _retain(ipc)
+        if confirm and not dist.tp_allgather_int64([error is None], prefer_cpu=True).all():
+            _raise_setup_error("IPC release failed on a TP rank", error)
+
+    @staticmethod
+    def _rollback_ipc(
+        dist: Distributed,
+        ipc: IpcMemory,
+        peer_interrupted: bool = False,
+        interrupt: BaseException | None = None,
+    ) -> None:
+        try:
             # An export cannot be freed until the last peer closes its import.
             close_error = None
             try:
@@ -284,33 +318,40 @@ class PeerBuffers:
                 close_error = exc
             # An interrupt can leave a successful import outside peer_ptrs.
             # No rank can release its export until all imports are accounted for.
-            closed = close_error is None and not interrupted
+            closed = close_error is None and interrupt is None
             if not dist.tp_allgather_int64([closed], prefer_cpu=True).all():
-                if votes[:, 1].any():
+                if peer_interrupted:
                     _raise_setup_error(
                         "IPC setup interrupted on a TP rank",
-                        failure if interrupted else close_error,
+                        interrupt or close_error,
                     )
                 _raise_setup_error("IPC rollback failed on a TP rank", close_error)
         except BaseException:
             _retain(ipc)
             raise
-        release_export()
-        return None
+        PeerBuffers._release_export(dist, ipc)
 
-    @classmethod
-    def _create_mnnvl(cls, mapping: Mapping, nbytes: int) -> Optional["PeerBuffers"]:
+    @staticmethod
+    def _create_mnnvl(
+        mapping: Mapping,
+        nbytes: int,
+        build: _BufferFactory[_Buffer],
+        *,
+        fill: int = 0,
+        comm: MnnvlCheckpointCommunicator | None = None,
+    ) -> Optional[_Buffer]:
         from .mnnvl_memory import MnnvlCollectiveError, MnnvlRollbackError, TpMnnvlMemory
 
-        comm = TpMnnvlMemory.get_comm(mapping)
+        if comm is None:
+            comm = TpMnnvlMemory.get_comm(mapping)
         mem = None
         buffers = None
         failure = None
         try:
             mem = TpMnnvlMemory(mapping, nbytes)
-            mem.as_torch_strided_tensor(torch.uint8)[mapping.tp_rank].zero_()
+            mem.as_torch_strided_tensor(torch.uint8)[mapping.tp_rank].fill_(fill)
             peers = [mem.ptr + r * mem.rank_stride for r in range(mapping.tp_size)]
-            buffers = cls(peers[mapping.tp_rank], peers, nbytes, PeerTransport.MNNVL, mem)
+            buffers = build(peers[mapping.tp_rank], peers, nbytes, PeerTransport.MNNVL, mem)
         except BaseException as exc:
             # A failed or interrupted collective cannot carry the readiness vote.
             if mem is None and (
@@ -321,7 +362,7 @@ class PeerBuffers:
             failure = exc
             logger.warning(f"MNNVL peer buffers failed: {exc}")
 
-        # Keep the mapping alive until the zero fill completes, even on fallback.
+        # Keep the mapping alive until the fill completes, even on fallback.
         sync_error = _synchronize() if mem is not None else None
         safe = sync_error is None and (failure is None or isinstance(failure, Exception))
         try:
@@ -354,7 +395,17 @@ class PeerBuffers:
                 _retain(mem)
             raise
 
-        close_error = failure if isinstance(failure, MnnvlRollbackError) else None
+        PeerBuffers._rollback_mnnvl(
+            comm, mem, failure if isinstance(failure, MnnvlRollbackError) else None
+        )
+        return None
+
+    @staticmethod
+    def _rollback_mnnvl(
+        comm: MnnvlCheckpointCommunicator,
+        mem: TpMnnvlMemory | None,
+        close_error: BaseException | None = None,
+    ) -> None:
         if mem is not None:
             try:
                 mem.close()
@@ -363,7 +414,6 @@ class PeerBuffers:
                 _retain(mem)
         if not all(comm.allgather(close_error is None)):
             _raise_setup_error("MNNVL rollback failed on a TP rank", close_error)
-        return None
 
 
 __all__ = [
