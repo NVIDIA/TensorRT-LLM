@@ -199,7 +199,9 @@ def test_phi3_unfused_sliding_window(monkeypatch: pytest.MonkeyPatch) -> None:
     """MMHA must read the same positions that unfused prefill wrote past the window."""
     monkeypatch.setenv("TLLM_FMHA_LIBS", "unfused,mmha")
     window = 5
-    reference = _make_hf_phi3(dict(PHI3_TINY_CONFIG, sliding_window=window))
+    # One layer exercises both cache pages without feeding BF16 attention
+    # differences into another layer's QKV projection.
+    reference = _make_hf_phi3(dict(PHI3_TINY_CONFIG, sliding_window=window, num_hidden_layers=1))
     # The final prefill row and all three decode windows span both KV pages.
     prompt = list(range(100, 100 + TOKENS_PER_BLOCK + 1))
     decode_tokens = [DECODE_TOKEN, 700, 800]
