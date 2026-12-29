@@ -11,7 +11,7 @@ import time
 import traceback
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, overload
 
 import torch
 
@@ -29,11 +29,12 @@ from tensorrt_llm.llmapi.utils import _reapply_current_thread_affinity_to_all_th
 from tensorrt_llm.logger import logger
 from tensorrt_llm.tools.profiler.host_profile_tools.host_profiler import host_profiler_context
 
+from ..host_completion import host_completion_event
 from ..memory.monitor import providers as monitor_providers
 from ..moe.fused_moe.moe_comm_timeout_guard import set_moe_comm_warmup
 from .engine.model_setup import build_encoder_runner, build_mm_encoder_runner
 from .engine.runners.encoder import resolve_scheduled_encoder_args
-from .engine.runners.interface import ScheduledInputs, ScheduledModelRunner
+from .engine.runners.interface import ScheduledInputs
 from .error_classification import ErrorBudget
 from .executor_request_queue import ExecutorRequestQueue, RequestQueueItem
 from .hang_detector import (
@@ -49,7 +50,7 @@ from .profiling import ProfileController
 from .request_delivery import ResponseChannel, mark_shutdown
 from .request_utils import RequestBroadcaster, drain_queued_items, merge_requests_to_llm_requests
 from .scheduler import ScheduledRequests
-from .scheduler.waiting_queue import create_waiting_queue
+from .scheduler.waiting_queue import AgingPriorityWaitingQueue, create_waiting_queue
 
 if TYPE_CHECKING:
     from ray.actor import ActorHandle
@@ -59,6 +60,8 @@ if TYPE_CHECKING:
 
     from ..distributed import Distributed
     from ..models.checkpoints.base_checkpoint_loader import BaseCheckpointLoader
+    from .engine.runners.encoder import EncoderRunner
+    from .engine.runners.mm_encoder import MultimodalEncoderRunner
     from .llm_request import ExecutorRequest
     from .model_loader import ModelLoader
 
@@ -191,12 +194,15 @@ class ScheduledEncoderExecutor:
     with ``MultimodalEmbeddingCompletion``.
     """
 
+    if TYPE_CHECKING:
+        _memory_monitor_token: monitor_providers.ExecutorToken
+
     is_generation_model = False
     kv_cache_transceiver = None
 
     def __init__(
         self,
-        runner: ScheduledModelRunner,
+        runner: EncoderRunner | MultimodalEncoderRunner,
         *,
         completion: PoolingCompletion | MultimodalEmbeddingCompletion,
         model_loader: ModelLoader,
@@ -281,6 +287,8 @@ class ScheduledEncoderExecutor:
             broadcast_start=self._request_queue.enqueue_profile_start_request,
             broadcast_stop=self._request_queue.enqueue_profile_stop_request,
             pause_hang_detector=self._hang_detector.pause,
+            extend_hang_detector=self._hang_detector.extend,
+            sync_ranks_stop=self.dist.allgather if self.dist.world_size > 1 else None,
         )
 
         if llm_args.enable_iter_perf_stats:
@@ -398,10 +406,18 @@ class ScheduledEncoderExecutor:
         Returns:
             The request id the executor answers under.
         """
-        request_id = self._request_queue.enqueue_request(request)
-        if result_wait_queue is not None:
-            self._response_channel.register([request_id], result_wait_queue)
-        return request_id
+        waiter = None if result_wait_queue is None else (self._response_channel, result_wait_queue)
+        return self._request_queue.enqueue_request(request, waiter=waiter)
+
+    @overload
+    def await_responses(
+        self, id: int | None = None, timeout: datetime.timedelta | None = None
+    ) -> list[LlmResponse]: ...
+
+    @overload
+    def await_responses(
+        self, id: list[int], timeout: datetime.timedelta | None = None
+    ) -> list[list[LlmResponse]]: ...
 
     def await_responses(
         self,
@@ -463,6 +479,11 @@ class ScheduledEncoderExecutor:
         num_steps: int | None = None,
         start_step: int = 0,
         activities: list[str] | None = None,
+        *,
+        with_stack: bool = False,
+        record_shapes: bool = True,
+        profile_memory: bool = False,
+        profile_prefix: str | None = None,
     ) -> None:
         """Profile a window of loop iterations on every rank; see ``ProfileController.start_profile``."""
         self._profiler.start_profile(
@@ -470,6 +491,10 @@ class ScheduledEncoderExecutor:
             num_steps=num_steps,
             start_step=start_step,
             activities=activities,
+            with_stack=with_stack,
+            record_shapes=record_shapes,
+            profile_memory=profile_memory,
+            profile_prefix=profile_prefix,
         )
 
     def stop_profile(self) -> None:
@@ -640,7 +665,7 @@ class ScheduledEncoderExecutor:
             with self._hang_detector.pause():
                 items = self._request_queue.get_from_request_queue(timeout)
         items = self._broadcaster.broadcast(items, prefer_cpu=idle)
-        if self._broadcaster.sync_clock:
+        if isinstance(self._waiting_queue, AgingPriorityWaitingQueue):
             self._waiting_queue.set_now(self._broadcaster.rank0_now)
 
         canceled_ids = set()
@@ -684,8 +709,13 @@ class ScheduledEncoderExecutor:
         ):
             raise ValueError(_MULTIMODAL_INPUT_ERROR)
         check_prompt_capacity(request.num_input_tokens, min(self.max_seq_len, self.max_num_tokens))
-        if mm_data and any(mm_data.get(modality) is not None for modality in MEDIA_MODALITIES):
-            validate_multimodal_output_lengths(mm_data)
+        if mm_data:
+            if self._completion.accepts_multimodal_inputs:
+                validate_mm = getattr(self._runner, "validate_multimodal_request_data", None)
+                if validate_mm is not None:
+                    validate_mm(mm_data)
+            if any(mm_data.get(modality) is not None for modality in MEDIA_MODALITIES):
+                validate_multimodal_output_lengths(mm_data)
         rows, tokens = prompt_cost(item)
         if rows > self.max_batch_size or tokens > self.max_num_tokens:
             raise ValueError(
@@ -723,7 +753,12 @@ class ScheduledEncoderExecutor:
                 request.set_first_scheduled_time()
         batch = ScheduledRequests()
         batch.context_requests_last_chunk = requests
-        staged = torch.cuda.Event()
+        # The runner records it once the staging memory is consumed: before it queues the graph
+        # replay or eager forward (EncoderRunner), or after its forward (the multimodal runner).
+        # The event completes only after all earlier work on the stream, so the next launch's wait
+        # can span a forward's tail: a result wait, which sleeps unless the waiting thread runs on
+        # cores of its own.
+        staged = host_completion_event("result")
         inputs = ScheduledInputs(
             batch=batch,
             gather_context_logits=any(request.py_return_context_logits for request in requests),
@@ -764,7 +799,7 @@ class ScheduledEncoderExecutor:
                         timing.end_time,
                     )
                 self._complete(requests, outputs)
-                done = torch.cuda.Event()
+                done = host_completion_event("background")
                 done.record()
         except Exception as error:
             self._slots.release()

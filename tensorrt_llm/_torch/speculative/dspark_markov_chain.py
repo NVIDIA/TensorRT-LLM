@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Fused DSpark Markov block chain for a vocabulary-sharded draft head (one launch per block).
+"""Fused DSpark Markov paths for full-vocabulary and vocabulary-sharded draft heads.
 
+``try_unsharded_markov_chain`` uses native per-hop selection for eligible full-vocabulary heads.
 ``markov_chain_fused`` runs ``DSparkMarkovChainKernel`` (``attention/kernels/blackwell/dspark``):
 the ``K`` sequential Markov positions of every row, each a ``W2`` shard GEMV, a local argmax and
 a cross-rank candidate exchange, in one persistent launch. The exchange runs on a one-shot
@@ -31,6 +32,14 @@ from ..cute_dsl_utils import graph_safe_from_dlpack
 # The exchange's entries hold an 18-bit vocabulary id (the vocabulary size marks "no
 # candidate").
 _MAX_VOCAB = (1 << 18) - 1
+# Match the native dispatch limits in cpp/tensorrt_llm/kernels/dsparkMarkovChain.h.
+_SM103_MIN_VOCAB = 4096
+_SM103_MAX_VOCAB = 131072
+_SM103_MAX_HOPS = 8
+_SM103_MARKOV_WIDTH = 256
+_SM103_COLUMNS_PER_VECTOR = 8
+_SM103_VECTOR_BYTES = _SM103_COLUMNS_PER_VECTOR * 2
+
 MAX_ROWS = 8
 MAX_POSITIONS = 8
 # One launch writes one 16-byte candidate per (position, row, source rank, CTA) into every rank's
@@ -278,6 +287,44 @@ def markov_chain_supported(
         and block * batch * workspace.nranks * num_ctas * _SLOT_VECTOR_BYTES <= workspace.slot_bytes
         and w1.shape[0] <= _MAX_VOCAB
     )
+
+
+def try_unsharded_markov_chain(
+    base: torch.Tensor,
+    w2: torch.Tensor,
+    w1: torch.Tensor,
+    bonus: torch.Tensor,
+    next_tokens: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+    """Propose batch-one tokens over the full vocabulary when native dispatch is available.
+
+    Base logits are BF16 [1, K, vocab], BF16 weights are both [vocab, 256],
+    and the anchor is int64 [1]. Proposals are int32 [1, K] and optional next inputs
+    are int32 [1, K + 1].
+    """
+    if base.ndim != 3 or not base.is_cuda:
+        return None
+    batch, block, vocab = base.shape
+    if (
+        batch != 1
+        or not 1 < block <= _SM103_MAX_HOPS
+        or not _SM103_MIN_VOCAB <= vocab <= _SM103_MAX_VOCAB
+        or vocab % _SM103_COLUMNS_PER_VECTOR != 0
+        or base.dtype != torch.bfloat16
+        or base.data_ptr() % _SM103_VECTOR_BYTES != 0
+        or w1.shape != (vocab, _SM103_MARKOV_WIDTH)
+        or w2.shape != w1.shape
+        or w1.dtype != base.dtype
+        or w2.dtype != base.dtype
+        or bonus.shape != (1,)
+        or bonus.dtype != torch.int64
+        or any(t.device != base.device or not t.is_contiguous() for t in (base, w1, w2, bonus))
+        or torch.is_autocast_enabled("cuda")
+        or torch.cuda.get_device_capability(base.device) != (10, 3)
+        or not hasattr(torch.ops.trtllm, "dspark_markov_chain_sm103")
+    ):
+        return None
+    return torch.ops.trtllm.dspark_markov_chain_sm103(base, w2, w1, bonus, next_tokens)
 
 
 def markov_chain_fused(

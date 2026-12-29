@@ -33,6 +33,7 @@ from tensorrt_llm._torch.modules.dwdp.setup import (
     fixup_moe_backends,
 )
 from tensorrt_llm._torch.modules.dwdp.specs import ExpertPartition
+from tensorrt_llm._torch.moe.fused_moe.cutedsl.kernel_inputs import build_local_nvfp4_weight_view
 from tensorrt_llm._torch.moe.fused_moe.quantization import NVFP4CuteDslFusedMoEMethod
 
 pytestmark = pytest.mark.cpu_only
@@ -486,19 +487,32 @@ class TestFixupConfigurableMoE(unittest.TestCase):
             block = torch.zeros(end - start, 1)
             params = dict(fc31_alpha=alpha, fc2_alpha=alpha + 0.5, w3_w1_weight_scale=block)
             params.update(w2_weight_scale=block.clone(), fc31_input_scale=torch.tensor(1.0))
-            params.update(fc2_input_scale=torch.tensor(1.0))
+            params.update(fc2_input_scale=torch.tensor(1.0), w2_weight=block.clone())
             backend = _Experts(partition.num_experts, end - start, params)
             NVFP4CuteDslFusedMoEMethod().setup_quant_scales(backend)
             models.append(_make_model(_ConfigurableMoE(backend), bias.clone()))
 
+        local_scales = models[1].layers[LAYER].mlp.experts.backend.quant_scales
         _, model = _exchange_and_fixup(models, 1, partition)
 
         wrapper = model.layers[LAYER].mlp.experts
         self.assertEqual(wrapper.expert_size_per_partition, 7)
-        self.assertEqual(wrapper.backend.expert_size_per_partition, 7)
-        scales = wrapper.backend.quant_scales
-        torch.testing.assert_close(scales.fc1_global, torch.arange(7.0))
-        torch.testing.assert_close(scales.fc2_global, torch.arange(7.0) + 0.5)
+        # wait_and_bind swaps storage without replacing the transported Parameters.
+        for name in ("w3_w1_weight", "w3_w1_weight_scale", "w2_weight", "w2_weight_scale"):
+            parameter = getattr(wrapper.backend, name)
+            parameter.data = parameter.new_empty((7, *parameter.shape[1:]))
+        view = build_local_nvfp4_weight_view(wrapper.backend)
+        self.assertEqual((view.slot_start, view.expert_size_per_partition), (0, 7))
+        self.assertIs(view.w3_w1_weight, wrapper.backend.w3_w1_weight)
+        self.assertIs(view.fc1_weight_scale, wrapper.backend.w3_w1_weight_scale)
+        self.assertIs(view.w2_weight, wrapper.backend.w2_weight)
+        self.assertIs(view.fc2_weight_scale, wrapper.backend.w2_weight_scale)
+        self.assertIsNot(view.fc1_global_scale, local_scales.fc1_global)
+        self.assertIsNot(view.fc2_global_scale, local_scales.fc2_global)
+        self.assertIs(view.fc1_global_scale, wrapper.backend.fc31_alpha)
+        self.assertIs(view.fc2_global_scale, wrapper.backend.fc2_alpha)
+        torch.testing.assert_close(view.fc1_global_scale, torch.arange(7.0))
+        torch.testing.assert_close(view.fc2_global_scale, torch.arange(7.0) + 0.5)
         torch.testing.assert_close(model.layers[LAYER].mlp.gate.e_score_correction_bias.data, bias)
 
 

@@ -101,6 +101,10 @@ def _dsl_version_supported() -> bool:
     return installed >= Version(_VALIDATED_DSL)
 
 
+def _pdl_enabled() -> bool:
+    return os.environ.get("TRTLLM_ENABLE_PDL", "1") == "1"
+
+
 try:
     import cuda.bindings.driver as cuda
     import cuda.bindings.runtime as cudart
@@ -112,17 +116,13 @@ try:
     from cutlass._mlir.dialects import llvm
     from cutlass.cute.runtime import make_ptr
     from cutlass.cutlass_dsl import T, dsl_user_op
+
+    if not _dsl_version_supported():
+        raise ImportError(f"CuTe DSL {_VALIDATED_DSL} or later is required")
 except ImportError:
     HAS_CUTEDSL = False
 else:
-    HAS_CUTEDSL = _dsl_version_supported()
-
-
-def _pdl_enabled() -> bool:
-    return os.environ.get("TRTLLM_ENABLE_PDL", "1") == "1"
-
-
-if HAS_CUTEDSL:
+    HAS_CUTEDSL = True
     _FOUR_WORDS = "!llvm.struct<(i32,i32,i32,i32)>"
 
     def _asm(result_type, operands, text, constraints, loc, ip, side_effects=True):

@@ -28,6 +28,7 @@ import pytest
 from click.testing import CliRunner
 
 from tensorrt_llm.commands import serve
+from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
 
 pytestmark = pytest.mark.cpu_only
 
@@ -466,9 +467,10 @@ def test_launch_disaggregated_server_sets_worker_role(
 def test_rank_info_key_is_carried_by_transceiver_config():
     import pickle
 
-    args = {"cache_transceiver_config": {"backend": "NIXL"}}
+    args: dict[str, object] = {"cache_transceiver_config": {"backend": "NIXL"}}
     serve._set_rank_info_auth_key(args, b"shared-key")
     config = args["cache_transceiver_config"]
+    assert isinstance(config, CacheTransceiverConfig)
     assert pickle.loads(pickle.dumps(config))._rank_info_auth_key == b"shared-key"
     assert "_rank_info_auth_key" not in args
     assert "_rank_info_auth_key" not in config.model_dump()

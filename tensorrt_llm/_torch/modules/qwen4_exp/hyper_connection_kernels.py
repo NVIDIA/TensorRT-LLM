@@ -44,7 +44,7 @@ def _hc_silu_kernel(
     block_size: tl.constexpr,
     launch_with_pdl: tl.constexpr,
 ) -> None:
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     offsets = tl.arange(0, block_size)
     mask = offsets < width
     if launch_with_pdl:
@@ -111,7 +111,7 @@ def _hc_gate_mix_kernel(
     block_size: tl.constexpr,
     launch_with_pdl: tl.constexpr,
 ) -> None:
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     tile = tl.program_id(1)
     offsets_inner = tile * block_size + tl.arange(0, block_size)
     mask = offsets_inner < hidden_size
@@ -207,7 +207,7 @@ def _hc_combine_kernel(
     block_size: tl.constexpr,
     launch_with_pdl: tl.constexpr,
 ) -> None:
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     tile = tl.program_id(1)
     offsets_inner = tile * block_size + tl.arange(0, block_size)
     mask = offsets_inner < hidden_size
@@ -319,7 +319,7 @@ def _hc_combine_norm_kernel(
     padded_tiles: tl.constexpr,
     launch_with_pdl: tl.constexpr,
 ) -> None:
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     stream = tl.program_id(1)
     tile_ids = tl.arange(0, padded_tiles)
     offsets_inner = tile_ids[:, None] * block_size + tl.arange(0, block_size)[None, :]
@@ -472,7 +472,7 @@ def _hc_moe_finalize_combine_norm_kernel(
     padded_tiles: tl.constexpr,
     launch_with_pdl: tl.constexpr,
 ) -> None:
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     stream = tl.program_id(1)
     tile_ids = tl.arange(0, padded_tiles)
     offsets_inner = tile_ids[:, None] * block_size + tl.arange(0, block_size)[None, :]

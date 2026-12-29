@@ -28,6 +28,7 @@ from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.checkpoints.base_checkpoint_loader import BaseCheckpointLoader
 from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
 from tensorrt_llm._torch.moe.expert_statistic import ExpertStatistic
+from tensorrt_llm._torch.moe.fused_moe.configurable_moe import ConfigurableMoE
 from tensorrt_llm._torch.nccl_window_tensor_scope import install_eager_nccl_window_tensor_scopes
 from tensorrt_llm._torch.pyexecutor.engine.cuda_graph import plan_cuda_graphs
 from tensorrt_llm._torch.pyexecutor.engine.model_call import ModelCaller
@@ -37,7 +38,6 @@ from tensorrt_llm._torch.pyexecutor.engine.multimodal import (
 )
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import PrefillCompiledModel
 from tensorrt_llm._torch.pyexecutor.engine.runners.encoder import EncoderRunner
-from tensorrt_llm._torch.pyexecutor.engine.runners.interface import ScheduledModelRunner
 from tensorrt_llm._torch.pyexecutor.engine.runners.mm_encoder import MultimodalEncoderRunner
 from tensorrt_llm._torch.pyexecutor.layerwise_nvtx_marker import LayerwiseNvtxMarker
 from tensorrt_llm._torch.pyexecutor.model_loader import ModelLoader
@@ -218,6 +218,12 @@ def remove_torch_compile(model: torch.nn.Module) -> torch.nn.Module:
 def _init_userbuffers(
     mapping: Mapping, llm_args: TorchLlmArgs, *, hidden_size: int, max_num_tokens: int
 ) -> bool:
+    """Initialize UserBuffers for torch.compile fusion.
+
+    Returns True when UserBuffers is initialized with multicast active. Returns
+    False otherwise; after a multicast fallback, a unicast communicator may
+    remain initialized for non-fused callers.
+    """
     if mapping.tp_size <= 1 or mapping.pp_size > 1:
         return False
 
@@ -237,19 +243,33 @@ def _init_userbuffers(
     # Disable UB for unsupported platforms
     if not ub.ub_supported():
         return False
+    if os.environ.get("UB_SKIPMC") is not None:
+        logger.info(
+            "Disabling userbuffers: UB_SKIPMC is set, and the fused "
+            "UserBuffers allreduce kernels require multicast."
+        )
+        return False
     # NCCL_SYMMETRIC strategy no longer requires UserBuffer allocator initialization.
     # It uses NCCLWindowAllocator from ncclUtils directly.
     if llm_args.allreduce_strategy == "NCCL_SYMMETRIC":
         # Skip UB initialization for NCCL_SYMMETRIC - it uses NCCLWindowAllocator directly
         return False
+    buffer_size = hidden_size * max_num_tokens * 2
     ub.initialize_userbuffers_manager(
         mapping.tp_size,
         mapping.pp_size,
         mapping.cp_size,
         mapping.rank,
         mapping.gpus_per_node,
-        hidden_size * max_num_tokens * 2,
+        buffer_size,
     )
+    if not ub.ub_mc_supported():
+        logger.warning(
+            "Disabling userbuffers: multicast is unavailable after "
+            "UserBuffers initialization; fused UserBuffers allreduce "
+            "kernels require multicast."
+        )
+        return False
 
     return True
 
@@ -307,6 +327,13 @@ def compile_model(
     backend_num_streams = None
     try:
         if torch_compile_enabled:
+            # Validate model-owned combines before changing the compile policy.
+            for module in model.modules():
+                if (
+                    isinstance(module, ConfigurableMoE)
+                    and module.unfinalized_combine_fn is not None
+                ):
+                    module.backend.validate_compiled_unfinalized_output()
             set_torch_compiling(True)
             if mpi_disabled() and mapping.world_size > 1:
                 # Resolve the device-mesh dims the compiled forward reads
@@ -535,7 +562,7 @@ def resolve_attention_backend(
 class EncoderBuild:
     """An encoder runner built from a checkpoint, with the loader that owns its weights."""
 
-    runner: ScheduledModelRunner
+    runner: EncoderRunner | MultimodalEncoderRunner
     model_loader: ModelLoader
     model_config: ModelConfig
     max_batch_size: int

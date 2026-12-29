@@ -211,6 +211,24 @@ public:
         return localIndex(slot);
     }
 
+    //! Global slot id at `localIdx` (uses the domain's SlotIdMap when localized).
+    [[nodiscard]] SlotId slotIdOf(LocalSlotIndex localIdx) const noexcept
+    {
+        return slotId(localIdx);
+    }
+
+    //! Mapping between local domain indices and global slot ids, or nullptr when unlocalized.
+    [[nodiscard]] SlotIdMap const* slotMap() const noexcept
+    {
+        return mSlotMap;
+    }
+
+    //! Whether local slot index `localIdx` is currently allocated (not free/recycled).
+    [[nodiscard]] bool isOccupiedLocal(LocalSlotIndex localIdx) const noexcept
+    {
+        return localIdx >= SlotCount{0} && localIdx < mCapacity && mOccupiedMask.get(toSizeT(localIdx));
+    }
+
     // SlotId is signed, so a bare `slot < numSlots()` admits negatives. Both ends are checked
     // here so no caller has to remember the lower one.
     [[nodiscard]] bool isValidSlotId(SlotId slot) const noexcept
@@ -358,6 +376,28 @@ public:
     //! they are built, so this does nothing for them.
     virtual void waitSlotUsable(SlotId) const {}
 
+    //! Smallest slot count >= `minNumSlots` (capped at numSlots()) that a live tail shrink
+    //! can drop to without splitting a live CUDA host registration. Pools without host
+    //! registrations return `minNumSlots` unchanged.
+    [[nodiscard]] virtual SlotCount safeLiveShrinkSlots(SlotCount minNumSlots)
+    {
+        return minNumSlots;
+    }
+
+    //! Live tail shrink that preserves surviving host registrations by decommitting directly to
+    //! the checked cutoff. Defaults to ordinary resize().
+    virtual void shrinkLive(SlotCount newNumSlots)
+    {
+        resize(newNumSlots);
+    }
+
+    //! Transactional synchronous grow for best-efforts expansion: guarantees backing is usable
+    //! before returning, and rolls back only the speculative tail on failure. Defaults to resize().
+    virtual void tryGrowSync(SlotCount newNumSlots)
+    {
+        resize(newNumSlots);
+    }
+
     virtual void destroy() = 0;
     virtual void resize(SlotCount newNumSlots) = 0;
     virtual Address slotAddress(SlotId slot) const = 0;
@@ -451,6 +491,9 @@ public:
     //! Blocks until `slot` is backed by physical memory, rethrowing the fill worker's
     //! exception if the fill failed.
     void waitSlotUsable(SlotId slot) const override;
+    SlotCount safeLiveShrinkSlots(SlotCount minNumSlots) override;
+    void shrinkLive(SlotCount newNumSlots) override;
+    void tryGrowSync(SlotCount newNumSlots) override;
 
 private:
     friend class KvCacheIntrospection;
@@ -501,7 +544,7 @@ private:
 
 // ---------------------------------------------------------------------------
 // RemoteSlotPool — slots in host memory other processes donate (remoteMem.h).
-// The GPU cannot address them: their pages move through the page-staging buffer.
+// Mapped chunks are GPU-addressable. Other remote slots require page staging.
 // ---------------------------------------------------------------------------
 class RemoteSlotPool : public SlotPoolBase
 {
@@ -612,6 +655,14 @@ public:
     virtual void resizePools(
         std::optional<SlotCount> newNumSlots = std::nullopt, LocalityDomainId localityDomainId = LocalityDomainId{0});
 
+    //! Live tail shrink of pool backing: uses direct registration-preserving shrink on host pools.
+    void shrinkPoolsLive(SlotCount newNumSlots, LocalityDomainId localityDomainId = LocalityDomainId{0});
+
+    //! Transactional best-efforts growth of pool backing: waits/confirms host fills synchronously
+    //! inside the rollback scope so a failed sparse or host grow rolls back dense GPU pools too
+    //! without poisoning existing prefix slots.
+    void tryExpandPoolsSync(SlotCount newNumSlots, LocalityDomainId localityDomainId = LocalityDomainId{0});
+
     // Usable global slot ranges [begin, end), merged and sorted, excluding unmapped holes.
     virtual std::vector<HalfOpenRange<SlotCount>> slotRanges() const;
 
@@ -628,6 +679,11 @@ public:
 
     //! Wait for all backing before publishing a completed memory restoration.
     void waitUsable() const;
+
+    //! Smallest slot count >= `minNumSlots` whose primary-medium byte size stays aligned with
+    //! every host-backed pool's existing CUDA registration boundaries (assuming the caller snaps
+    //! the shrink cutoff accordingly).
+    [[nodiscard]] SlotCount safeLiveShrinkSlots(SlotCount minNumSlots);
 
     // Addresses for all pools at a given slot id.
     TypedVec<PoolIndex, Address> slotAddress(SlotId slotId) const;

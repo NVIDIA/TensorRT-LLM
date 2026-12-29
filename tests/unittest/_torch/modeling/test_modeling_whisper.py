@@ -28,6 +28,18 @@ from transformers import WhisperConfig, WhisperFeatureExtractor
 from tensorrt_llm._torch.models.modeling_whisper import WhisperInputProcessor, WhisperLogMelFrontend
 
 
+@pytest.mark.cpu_only
+def test_whisper_admits_audio_with_local_encoder() -> None:
+    from _torch.pyexecutor.multimodal_utils import bare_mm_model, validate_mm_request
+
+    from tensorrt_llm._torch.models.modeling_whisper import WhisperForConditionalGeneration
+    from tensorrt_llm.bindings.executor import RequestType
+
+    model = bare_mm_model(WhisperForConditionalGeneration, disable_mm_encoder=False)
+    audio = {"encoder_input_features": torch.ones(1), "encoder_output_len": torch.ones(1)}
+    validate_mm_request(model, {"audio": audio}, RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION)
+
+
 def test_whisper_input_processor_declares_input_capabilities():
     assert WhisperInputProcessor.requires_encoder_features
     assert WhisperInputProcessor.supports_token_ids_input is False

@@ -38,14 +38,16 @@ pytestmark = pytest.mark.cpu_only
 
 @pytest.mark.parametrize("disaggregated", [False, True], ids=["normal_worker", "mm_epd_worker"])
 def test_nemotron_nano_multimodal_encoder_load_by_worker_role(monkeypatch, disaggregated):
-    monkeypatch.setenv("TLLM_MULTIMODAL_DISAGGREGATED", "1" if disaggregated else "0")
     construct = MagicMock()
     encoder = construct.return_value
     encoder.eval.return_value.to.return_value = encoder
     monkeypatch.setattr(modeling_nemotron_h_multimodal, "NemotronHVisionEncoder", construct)
     monkeypatch.setattr(modeling_nemotron_h_multimodal, "NemotronHHfWeightMapper", MagicMock())
     model = SimpleNamespace(
-        _mm_model_config=SimpleNamespace(pretrained_config=SimpleNamespace(sound_config=None)),
+        _mm_model_config=SimpleNamespace(
+            pretrained_config=SimpleNamespace(sound_config=None),
+            disable_mm_encoder=disaggregated,
+        ),
         vision_encoder=None,
         sound_encoder=None,
         llm=MagicMock(),
@@ -63,6 +65,18 @@ def test_nemotron_nano_multimodal_encoder_load_by_worker_role(monkeypatch, disag
         construct.assert_called_once_with(model._mm_model_config)
         assert model.vision_encoder is encoder
         encoder.load_weights.assert_called_once_with(weights)
+
+
+def test_nemotron_h_without_encoder_accepts_embeddings_and_rejects_raw_audio() -> None:
+    from _torch.pyexecutor.multimodal_utils import bare_mm_model, validate_mm_request
+
+    from tensorrt_llm.bindings.executor import RequestType
+
+    model = bare_mm_model(NemotronHMultimodalModel)
+    validate_mm_request(model, {"multimodal_embedding": torch.ones(1, 2)})
+    audio = {"audio": {"input_audio_features": torch.ones(1, 1, 1)}}
+    with pytest.raises(ValueError, match="has no local multimodal encoder for audio"):
+        validate_mm_request(model, audio, RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION)
 
 
 def _make_multimodal_params(

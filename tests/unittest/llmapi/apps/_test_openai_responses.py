@@ -13,7 +13,11 @@ pytestmark = pytest.mark.threadleak(enabled=False)
 
 
 @pytest.fixture(scope="module",
-                params=["gpt_oss/gpt-oss-20b", "Qwen3/Qwen3-0.6B"])
+                params=[
+                    pytest.param("gpt_oss/gpt-oss-20b",
+                                 marks=pytest.mark.post_merge),
+                    "Qwen3/Qwen3-0.6B",
+                ])
 def model(request):
     return request.param
 

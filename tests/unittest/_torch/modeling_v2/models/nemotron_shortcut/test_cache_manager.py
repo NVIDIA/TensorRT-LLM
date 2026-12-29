@@ -227,6 +227,33 @@ def test_gdp_and_index_page_views(mtp):
         manager.shutdown()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA-backed cache pages")
+def test_bf16_hnd_views_share_slot_indices_with_bf16_index() -> None:
+    config = _config(["linear_attention", "shortcut_moe_attn", "shortcut_moe_attn"])
+    model = ModelConfig(pretrained_config=config, mapping=Mapping())
+    cache = KvCacheConfig(max_tokens=128, enable_block_reuse=False, use_kv_cache_manager_v2=True)
+    manager = _disagg_manager(model, cache, NemotronShortcutCacheManager, None)
+    try:
+        planes = []
+        for layer in (1, 2):
+            k_view, v_view = manager.get_bf16_kv_buffers(layer)
+            index = manager.get_index_k_buffer(layer, head_dim=config.index_head_dim)
+            assert k_view.shape[1:] == (1, 32, config.head_dim)
+            assert v_view.shape == k_view.shape
+            assert k_view.dtype == v_view.dtype == torch.bfloat16
+            assert index.shape == (k_view.shape[0], 32, 1, config.index_head_dim)
+            planes.extend((k_view, v_view, index))
+
+        for plane_id, plane in enumerate(planes):
+            for slot in range(2):
+                plane[slot].fill_(float(2 * plane_id + slot + 1))
+        for plane_id, plane in enumerate(planes):
+            for slot in range(2):
+                assert (plane[slot] == float(2 * plane_id + slot + 1)).all()
+    finally:
+        manager.shutdown()
+
+
 @pytest.mark.cpu_only
 def test_disagg_rejects_cpp_transport():
     model = ModelConfig(pretrained_config=_config(), mapping=Mapping())

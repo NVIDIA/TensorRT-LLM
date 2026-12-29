@@ -7,7 +7,8 @@ manager (:class:`~.cache_manager.MiniMaxM31KVCacheManagerV2`) derive from main's
 builds its attention layers from the family backend and tells the engine to build the matching step metadata and KV
 cache manager (``RuntimeHooks.attention_backend_cls`` / ``kv_cache_manager_cls``, from ``backend_classes``) and to run
 the family's MSA warmup steps (``RuntimeHooks.sparse_attention``); with TRTLLM_M31_DISABLE_FAMILY_MSA=1 the targets
-keep main's classes, which run the same tokens without the family's MSA paths.
+keep main's classes, which run the same tokens without the family's MSA paths. Targets with an NVFP4 index-K cache,
+which main's classes do not support, refuse the switch instead.
 
 Either way the targets run the packaged fmha_sm100 (the msa dependency, patched for both MiniMax-M3 and
 MiniMax-M3.1): main's classes and the family's import the same module.
@@ -114,7 +115,6 @@ def create_msa_attention(
                 kv_cache_dtype="auto",
                 skip_correction_threshold=0.0,
                 gqa_decode=None,
-                cache_context_plan=False,
                 **kwargs,
             )
     return create_attention(backend_name, layer_idx, num_heads, head_dim, num_kv_heads, **kwargs)
@@ -152,7 +152,6 @@ def use_family_backend(module) -> bool:
         kv_cache_dtype=stock.kv_cache_dtype,
         skip_correction_threshold=0.0,
         gqa_decode=None,
-        cache_context_plan=bool(getattr(stock, "cache_context_plan", False)),
     )
     backend.update_quant_config(stock.quant_config)
     arm_target_paths()

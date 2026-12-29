@@ -88,14 +88,6 @@ FLUX_MODEL_SPECS = (
 
 FLUX_FEATURE_PROFILES = (
     FluxFeatureProfile(
-        id="fp8-blockwise",
-        features=FeatureConfigState(quantization="FP8_BLOCK_SCALES"),
-    ),
-    FluxFeatureProfile(
-        id="nvfp4",
-        features=FeatureConfigState(quantization="NVFP4"),
-    ),
-    FluxFeatureProfile(
         id="cuda-graph",
         features=FeatureConfigState(cuda_graph=True),
     ),

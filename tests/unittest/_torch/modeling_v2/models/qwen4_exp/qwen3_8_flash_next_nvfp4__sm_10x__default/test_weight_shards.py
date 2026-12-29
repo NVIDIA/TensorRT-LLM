@@ -45,6 +45,9 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__
     pool as P,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default import (  # noqa: E501
+    vision as V,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default import (  # noqa: E501
     weights as WT,
 )
 from tensorrt_llm.llmapi import MTPDecodingConfig, QSASparseAttentionConfig
@@ -131,10 +134,9 @@ def _mapping(member: str, rank: int) -> Mapping:
 
 
 def _dims(configs, member: str, rank: int, mtp: bool = True, prefill_copy: bool = False):
-    text, vision = configs
+    text, _ = configs
     return WT.rank_dims(
         text,
-        vision,
         _mapping(member, rank),
         mtp_enabled=mtp,
         trunk_moe_backend="TRTLLM",
@@ -167,6 +169,10 @@ def _rank_manifest(stored, d, member: str) -> dict[str, list[tuple]]:
     cut, pad = WT.lm_head_share(_lm_head_rows(member, d.vocab), d.vocab, d.tp_rank)
     manifest["lm_head.weight"] = [("lm_head.weight", None, cut, pad)]
     return manifest
+
+
+def _vision_dims(configs):
+    return WT.vision_dims(configs[1], torch.bfloat16)
 
 
 def _keys_and_cuts(ckpt_key, cut):
@@ -253,6 +259,11 @@ def test_every_checkpoint_tensor_is_claimed(stored, configs, member, mtp):
             f"rank {rank}: neither read nor predicted {sorted(everything - claimed - unread)[:8]}"
         )
         read_by.update(claimed)
+        # The tower's own table reads the `model.visual.` keys the language table leaves.
+        vision_claimed = _claimed(WT.VISION_WEIGHTS.manifest(_vision_dims(configs)))
+        assert vision_claimed == {k for k in everything if k.startswith("model.visual.")}
+        assert vision_claimed.isdisjoint(claimed)
+        read_by.update(vision_claimed)
 
     mtp_keys = set() if mtp else {k for k in everything if k.startswith("mtp.")}
     assert set(read_by) == everything - mtp_keys, "tensors no rank reads: " + str(
@@ -278,8 +289,11 @@ def test_rank_operands_have_their_parameter_shapes(stored, configs, member, rank
     fills its parameter exactly; the rank reads each tensor at its share, and once per
     layout it is kept in (the routed experts twice with the CuteDSL prefill copy)."""
     d = _dims(configs, member, rank, mtp=True, prefill_copy=prefill_copy)
+    vd = _vision_dims(configs)
     with torch.device("meta"):
         params = dict(WT.MODEL_WEIGHTS.declare(d))
+        # The vision tower's table, which every rank declares whole.
+        params.update(WT.VISION_WEIGHTS.declare(vd))
         # What `load` adds beside the table: the n-gram table and the shell's lm_head.
         params["ple_table"] = torch.empty(
             d.ple_shards * _rows_per_shard(stored, d), d.ple_head_dim, dtype=d.ple_table_dtype
@@ -289,6 +303,7 @@ def test_rank_operands_have_their_parameter_shapes(stored, configs, member, rank
         )
     entries = {key: _HeaderEntry(*spec) for key, spec in stored.items()}
     manifest = _rank_manifest(stored, d, member)
+    manifest.update(WT.VISION_WEIGHTS.manifest(vd))
     assert manifest.keys() == params.keys()
 
     read = collections.Counter()
@@ -508,6 +523,9 @@ def test_load_fills_every_parameter_and_covers_the_checkpoint(
     model = _stub_model(configs, member, rank, mtp)
     WT.MODEL_WEIGHTS.load(model, _meta_checkpoint(stored))
     assert tuple(model.model.w["ple_table"].shape) == (320_001_536, 160)
+    with torch.device("meta"):
+        tower = V.VisionTower(configs[1], torch.bfloat16)
+    tower.load_weights(_meta_checkpoint(stored))
 
 
 @pytest.mark.parametrize("expert_override", (None, QuantAlgo.NVFP4))
@@ -1047,6 +1065,7 @@ def test_dep2_ranks_read_the_checkpoint_in_two_256_expert_windows(stored, config
             f"rank {rank}: neither read nor predicted {sorted(everything - claimed - unread)[:8]}"
         )
         read_by.update(claimed)
+        read_by.update(_claimed(WT.VISION_WEIGHTS.manifest(_vision_dims(configs))))
 
         dep4 = _dims(configs, "dep4", rank, mtp=False)
         non_expert = {k for k in claimed if not _TRUNK_EXPERT_TENSOR.match(k)}
@@ -1098,3 +1117,164 @@ def test_dep2_load_fills_every_parameter_and_covers_the_checkpoint(stored, confi
     model = _stub_model(configs, "dep2", 1, False)
     WT.MODEL_WEIGHTS.load(model, _meta_checkpoint(stored))
     assert model.lm_head.weight.shape[0] == 248320
+
+
+@pytest.mark.cpu_only
+def test_eplb544_two_loads_at_same_path_and_rank_agreement(configs, tmp_path, monkeypatch):
+    """Two model loads in the same process with different EPLB544 placements written to the same
+    pathname resolve separate immutable placements reused across weight sources, scales,
+    `expected_unconsumed`, and routing LUTs; cross-rank disagreement raises before packing."""
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default import (  # noqa: E501
+        modeling as M,
+    )
+
+    text, _ = configs
+    num_layers = text.num_hidden_layers
+    num_experts = text.num_experts
+    num_ranks = 16
+    slots_per_rank = 34
+    phys = num_ranks * slots_per_rank
+
+    def _make_plan(swap_01: bool) -> dict:
+        s2l = list(range(num_experts)) + list(range(phys - num_experts))
+        if swap_01:
+            s2l[0], s2l[1] = s2l[1], s2l[0]
+        reps = [1] * num_experts
+        slots = [[0, 0, 0, 0] for _ in range(num_experts)]
+        for phys_slot, logical_e in enumerate(s2l):
+            if slots[logical_e][0] == 0 and logical_e != s2l[0]:
+                slots[logical_e][0] = phys_slot
+            elif phys_slot == 0:
+                slots[logical_e][0] = 0
+        # Ensure logical 0 and 1 explicitly record their swapped physical slots.
+        slots[s2l[0]][0] = 0
+        slots[s2l[1]][0] = 1
+        return {
+            "num_ranks": num_ranks,
+            "logical_experts": num_experts,
+            "physical_experts": phys,
+            "slots_per_rank": slots_per_rank,
+            "slot_to_logical": [list(s2l) for _ in range(num_layers)],
+            "logical_reps": [list(reps) for _ in range(num_layers)],
+            "logical_slots": [[list(row) for row in slots] for _ in range(num_layers)],
+        }
+
+    plan_path = tmp_path / "eplb544.json"
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_EPLB544_JSON", str(plan_path))
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE", "1")
+
+    mapping = Mapping(
+        rank=0,
+        world_size=16,
+        tp_size=16,
+        pp_size=1,
+        moe_tp_size=1,
+        moe_ep_size=16,
+        enable_attention_dp=True,
+        gpus_per_node=4,
+    )
+
+    def _new_core():
+        return SimpleNamespace(
+            model_config=SimpleNamespace(
+                pretrained_config=text,
+                mapping=mapping,
+                spec_config=None,
+                torch_dtype=torch.bfloat16,
+                quant_config=QuantConfig(),
+                quant_config_dict=None,
+            ),
+            trunk_moe_backend="CUTEDSL",
+            cutedsl_rubin_layout=False,
+            moe_prefill_copy=False,
+        )
+
+    # Load #1: identity placement (slot 0 -> logical 0, slot 1 -> logical 1).
+    plan_path.write_text(json.dumps(_make_plan(swap_01=False)))
+    core1 = _new_core()
+    d1 = WT.MODEL_WEIGHTS.dims(core1)
+    m1 = WT.MODEL_WEIGHTS.manifest(d1)
+    assert m1["l0_fc2_w"][0][0].endswith(".experts.0.down_proj.weight")
+    assert m1["l0_fc2_w"][1][0].endswith(".experts.1.down_proj.weight")
+    assert m1["l0_fc2_s"][0][0].endswith(".experts.0.down_proj.weight_scale")
+    assert core1._eplb544["logical_slots"][0][0][0] == 0
+    assert core1._eplb544["logical_slots"][0][1][0] == 1
+
+    # Replace the SAME file on disk swapping slots 0 and 1, then run Load #2.
+    plan_path.write_text(json.dumps(_make_plan(swap_01=True)))
+    core2 = _new_core()
+    d2 = WT.MODEL_WEIGHTS.dims(core2)
+    m2 = WT.MODEL_WEIGHTS.manifest(d2)
+    # Load #2's weight sources, scales, AND routing LUT all reflect the swapped placement.
+    assert m2["l0_fc2_w"][0][0].endswith(".experts.1.down_proj.weight")
+    assert m2["l0_fc2_w"][1][0].endswith(".experts.0.down_proj.weight")
+    assert m2["l0_fc2_s"][0][0].endswith(".experts.1.down_proj.weight_scale")
+    assert m2["l0_fc2_s"][1][0].endswith(".experts.0.down_proj.weight_scale")
+    assert core2._eplb544["logical_slots"][0][0][0] == 1
+    assert core2._eplb544["logical_slots"][0][1][0] == 0
+
+    # Load #1's bound placement remains untouched and immutable even after the file changed.
+    m1_again = WT.MODEL_WEIGHTS.manifest(WT.MODEL_WEIGHTS.dims(core1))
+    assert m1_again["l0_fc2_w"][0][0].endswith(".experts.0.down_proj.weight")
+    assert core1._eplb544["logical_slots"][0][0][0] == 0
+    with pytest.raises(TypeError):
+        core1._eplb544["digest"] = "mutated"
+
+    # Cross-rank agreement check passes when digests match and raises before packing on mismatch.
+    monkeypatch.setattr(WT, "_has_live_rank_group", lambda _m: True)
+    monkeypatch.setattr(
+        Distributed,
+        "get",
+        staticmethod(lambda _m: SimpleNamespace(tp_allgather=lambda d: [d, d])),
+    )
+    WT.verify_eplb544_rank_agreement(mapping, d2.eplb544)
+    monkeypatch.setattr(
+        Distributed,
+        "get",
+        staticmethod(lambda _m: SimpleNamespace(tp_allgather=lambda d: [d, d1.eplb544["digest"]])),
+    )
+    with pytest.raises(RuntimeError, match="placement mismatch across ranks"):
+        WT.verify_eplb544_rank_agreement(mapping, d2.eplb544)
+
+    # With native NVFP4 MTP enabled on rank 15, the 6 draft scalar entries stay in the 512
+    # logical-expert space (never indexing 512..543), while trunk keeps 544 slots and draft
+    # weight shards keep 32 rank-local experts.
+    from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
+
+    mapping_r15 = Mapping(
+        rank=15,
+        world_size=16,
+        tp_size=16,
+        pp_size=1,
+        moe_tp_size=1,
+        moe_ep_size=16,
+        enable_attention_dp=True,
+        gpus_per_node=4,
+    )
+    core_mtp = SimpleNamespace(
+        model_config=SimpleNamespace(
+            pretrained_config=text,
+            mapping=mapping_r15,
+            spec_config=MTPDecodingConfig(num_nextn_predict_layers=1),
+            torch_dtype=torch.bfloat16,
+            quant_config=QuantConfig(quant_algo=QuantAlgo.NVFP4),
+            quant_config_dict=None,
+        ),
+        trunk_moe_backend="CUTEDSL",
+        cutedsl_rubin_layout=False,
+        moe_prefill_copy=False,
+    )
+    d_mtp = WT.MODEL_WEIGHTS.dims(core_mtp)
+    assert d_mtp.physical_experts == 544
+    assert d_mtp.mtp_local_experts == 32
+    m_mtp = WT.MODEL_WEIGHTS.manifest(d_mtp)
+    mtp_layer = text.num_hidden_layers
+    for name, suffix in WT._EXPERT_SCALARS:
+        entries = m_mtp[f"l{mtp_layer}_mtp_{name}"]
+        assert len(entries) == num_experts == 512
+        for e, (key_name, *_) in enumerate(entries):
+            assert key_name.endswith(f".experts.{e}.{suffix}")
+    assert len(m_mtp[f"l{mtp_layer}_mtp_fc2_w"]) == 32
+    assert len(m_mtp["l0_e_isc1"]) == 544
+    assert M is not None

@@ -7,7 +7,10 @@ import pytest
 
 from tensorrt_llm import LLM
 from tensorrt_llm.executor import RequestError
+from tensorrt_llm.executor.base_worker import BaseWorker
 from tensorrt_llm.llmapi import KvCacheConfig, SADecodingConfig
+from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
+from tensorrt_llm.llmapi.engine_client.rpc_proxy_mixin import RpcExecutorMixin
 from tensorrt_llm.llmapi.llm_args import DynamicBatchConfig, SchedulerConfig
 from tensorrt_llm.sampling_params import SamplingParams
 
@@ -23,7 +26,9 @@ def test_executor_results_cleanup():
     for _ in range(20):
         llm.generate(prompts, sampling_params=sampling_params)
 
-    num_remaining_results = len(llm._executor._results)
+    executor = llm._executor
+    assert isinstance(executor, (BaseWorker, GenerationExecutorProxy, RpcExecutorMixin))
+    num_remaining_results = len(executor._results)
     print(f"result.size: {num_remaining_results}")
     assert num_remaining_results == 0
 

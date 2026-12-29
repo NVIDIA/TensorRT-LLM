@@ -256,7 +256,7 @@ class RequestState:
     def __init__(
         self,
         generator,
-        request: LlmRequest,
+        request: _Request,
         prompt: tuple,
         *,
         sample: bool,

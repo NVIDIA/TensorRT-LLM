@@ -330,7 +330,7 @@ def test_the_encoder_executor_hands_the_monitor_back_at_shutdown(monitor_state, 
     settings.configure(MemoryMonitorConfig(mode="oom"))
     token = providers.begin_executor()
     executor = object.__new__(see.ScheduledEncoderExecutor)
-    executor._memory_monitor_token = token
+    setattr(executor, "_memory_monitor_token", token)
     executor._worker_thread = mock.Mock()
     executor._request_queue = mock.Mock()
     executor.shutdown_event = threading.Event()

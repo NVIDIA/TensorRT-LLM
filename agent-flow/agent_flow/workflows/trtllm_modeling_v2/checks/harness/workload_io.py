@@ -36,6 +36,7 @@ KNOWN_DATASETS: dict[str, dict[str, Any]] = {
         "text_field": "question",
     },
 }
+KNOWN_DATASETS["gsm8k_inferencex"] = KNOWN_DATASETS["gsm8k"]
 
 
 # ------------------------------------------------------------------- records

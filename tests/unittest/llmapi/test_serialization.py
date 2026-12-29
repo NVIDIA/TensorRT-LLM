@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from typing import TYPE_CHECKING
+
 import pytest
 import torch
 
@@ -166,7 +168,21 @@ def _dumps_with_legacy_module(obj, new_module: str, old_module: str) -> bytes:
     import io
     import pickle
 
-    class _LegacyModulePickler(pickle._Pickler):
+    if TYPE_CHECKING:
+        from collections.abc import Callable
+
+        # The stdlib stubs omit these hooks on the pure-Python pickler.
+        class _PicklerBase(pickle._Pickler):
+            save: Callable[[object], None]
+            write: Callable[[bytes], object]
+            memoize: Callable[[object], None]
+
+            def save_global(self, obj: object, name: str | None = None) -> None:
+                ...
+    else:
+        _PicklerBase = pickle._Pickler
+
+    class _LegacyModulePickler(_PicklerBase):
 
         def save_global(self, obj, name=None):
             if getattr(obj, "__module__", None) == new_module:

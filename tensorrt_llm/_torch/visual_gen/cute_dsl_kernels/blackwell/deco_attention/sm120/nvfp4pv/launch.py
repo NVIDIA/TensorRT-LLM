@@ -18,7 +18,7 @@
   batch) unit, on the per-tile images of K', V' and their scales that the preparation wrote (layout.py).
 * The last units % nsm units of the grid (nsm: the SM count of the device) run as two key halves each (split_plan).
 * The kernels take the shape and the plan at run time: one compile per device and rescale threshold, and one more
-  for calls with lengths.
+  for calls with lengths and for calls with an LSE output.
 """
 
 import cuda.bindings.driver as cuda
@@ -27,6 +27,7 @@ import cutlass.cute as cute
 import torch
 from cutlass.cute.typing import Int32
 
+from ...constants import Lens
 from ...runtime import Layout, compiled, current_stream, gmem_ptr, num_sms
 from .kernel import NTHREADS, RECORD_BYTES, SMEM_BYTES, attn_kernel
 from .layout import key_tiles
@@ -42,6 +43,7 @@ def attn_launch(
     img_ptr: cute.Pointer,
     ws_ptr: cute.Pointer,
     lens_ptr,
+    lse_ptr,
     SQ: Int32,
     SK: Int32,
     H: Int32,
@@ -51,8 +53,8 @@ def attn_launch(
     stream: cuda.CUstream,
     rescale_threshold: cutlass.Constexpr,
 ):
-    # lens_ptr: None, or the valid prefix lengths, which the kernel reads in place; nfull, rsplit, kmid: split_plan;
-    # rescale_threshold: the rescale threshold of the softmax
+    # lens_ptr: None, or the valid lengths (constants.Lens), which the kernel reads in place; lse_ptr: None, or the
+    # log2 LSE output; nfull, rsplit, kmid: split_plan; rescale_threshold: the rescale threshold of the softmax
     attn_kernel(
         q_ptr,
         qsf_ptr,
@@ -68,6 +70,7 @@ def attn_launch(
         rsplit,
         kmid,
         lens_ptr,
+        lse_ptr,
         rescale_threshold=rescale_threshold,
     ).launch(
         grid=[nfull + 2 * rsplit, 1, 1], block=[NTHREADS, 1, 1], smem=SMEM_BYTES, stream=stream
@@ -108,13 +111,15 @@ def run(
     buffers: dict[str, torch.Tensor],
     o: torch.Tensor,
     SK: int,
-    lens: torch.Tensor | None,
+    lens: Lens | None,
     rescale_threshold: float,
+    lse: torch.Tensor | None = None,
 ) -> None:
     """Run the attention on the current stream: BF16 o [B, SQ, H, 128] from the operands in the buffers of the call.
-    Nothing here reads a device value or allocates. SK: the sequence length of k and v. lens: None, or the int32
-    valid prefix lengths [B], read in place by the kernel variant with lengths; the plan follows the padded SQ.
-    rescale_threshold: one of constants.RESCALE_THRESHOLDS["nvfp4"]."""
+    Nothing here reads a device value or allocates. SK: the sequence length of k and v. lens: None, or the valid
+    lengths, read in place by the kernel variant with lengths; the plan follows the padded SQ.
+    rescale_threshold: one of constants.RESCALE_THRESHOLDS["nvfp4"]. lse: None, or FP32 [B, SQ, H] for the log2 LSE
+    of every query row."""
     q4 = buffers["q4"]
     B, SQ, H, _ = q4.shape
     dev = q4.device
@@ -131,8 +136,9 @@ def run(
             (cutlass.Uint8, buffers["split"]),
         )
     ]
-    lens_ptr = gmem_ptr(cutlass.Int32, lens, 4) if lens is not None else None
+    lens_ptr = None if lens is None else lens.map(lambda t: gmem_ptr(cutlass.Int32, t, 4))
+    lse_ptr = None if lse is None else gmem_ptr(cutlass.Float32, lse, 4)
     plan = split_plan(B, SQ, SK, H, num_sms(dev))
-    args = (*ptrs, lens_ptr, *(Int32(x) for x in (SQ, SK, H, *plan)), stream)
-    key = (dev.index, lens is not None, rescale_threshold)
+    args = (*ptrs, lens_ptr, lse_ptr, *(Int32(x) for x in (SQ, SK, H, *plan)), stream)
+    key = (dev.index, lens and lens.map(lambda t: True), lse is not None, rescale_threshold)
     compiled(_compiled, key, lambda: (attn_launch, *args, rescale_threshold))(*args)

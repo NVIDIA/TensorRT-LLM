@@ -180,6 +180,11 @@ def test_model_path_case_survives_coverage_of_another_core_change(
         def tests_touching_file(self, _path: str) -> set[str]:
             return {f"l0_perf/{other}"}
 
+        def model_classes_by_family(
+            self, *_args
+        ) -> dict[tuple[str, str], frozenset[tuple[str, str]]]:
+            return {}
+
         def known_by_family(self) -> dict[str, set[str]]:
             return {"l0_perf": known}
 

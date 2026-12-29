@@ -30,7 +30,7 @@
 
 """Checkpoint loading and weight layout conversion owned by the GLM-5.2 target."""
 
-from typing import Dict, List
+from collections.abc import Iterable, Sequence
 
 import torch
 import triton
@@ -41,7 +41,22 @@ from tqdm import tqdm
 import tensorrt_llm.quantization.utils.fp4_utils as fp4_utils
 from tensorrt_llm._torch.models.checkpoints.base_weight_loader import ConsumableWeightsDict
 from tensorrt_llm._torch.models.modeling_utils import filter_weights
-from tensorrt_llm._torch.moe.fused_moe import is_moe_weight_owner
+
+CheckpointWeights = ConsumableWeightsDict | dict[str, torch.Tensor]
+
+
+def _expert_weights(prefix: str, weights: CheckpointWeights) -> dict[str, torch.Tensor]:
+    """Normalize projection names without changing global expert IDs or copying tensors."""
+    entries: Iterable[tuple[str, torch.Tensor]]
+    if isinstance(weights, ConsumableWeightsDict):
+        entries = weights.filter_prefix(prefix).items()
+    else:
+        scope = prefix + "."
+        entries = ((k[len(scope) :], v) for k, v in weights.items() if k.startswith(scope))
+    return {
+        key.replace("gate_proj", "w1").replace("up_proj", "w3").replace("down_proj", "w2"): value
+        for key, value in entries
+    }
 
 
 @triton.jit
@@ -107,7 +122,7 @@ class Glm52WeightLoader:
         self.model_config = model.model_config
         self.is_draft_model = is_draft_model
 
-    def load_weights(self, weights: ConsumableWeightsDict, skip_modules: List[str] = []):
+    def load_weights(self, weights: CheckpointWeights, skip_modules: Sequence[str] = ()) -> None:
         def requantize_weight_with_new_scale(
             weight, weight_scale, old_scale_2, new_scale_2, device
         ):
@@ -155,15 +170,6 @@ class Glm52WeightLoader:
             return weight_requant.cpu(), weight_scale_requant.reshape(original_scale_shape).view(
                 original_scale_dtype
             ).cpu()
-
-        def rename_moe_weight(weights: Dict, rename_rules: Dict):
-            result = {}
-            for key, value in weights.items():
-                new_key = key
-                for old, new in rename_rules.items():
-                    new_key = new_key.replace(old, new)
-                result[new_key] = value
-            return result
 
         ## Prepare weights for TP
         def split(v, tp_size, idx, dim=0):
@@ -290,8 +296,7 @@ class Glm52WeightLoader:
         params_map = {"gate_up_proj": ["gate_proj", "up_proj"]}
         all_named_modules = dict(self.model.named_modules())
 
-        # Check if weights supports mark_consumed (ConsumableWeightsDict)
-        can_mark_consumed = hasattr(weights, "mark_consumed")
+        consume = getattr(weights, "mark_consumed", None)
 
         # The pretrained_config's num_nextn_predict_layers may have been expanded
         # by ModelLoader._load_and_validate_config to match user max_draft_len.
@@ -329,7 +334,7 @@ class Glm52WeightLoader:
                         + self.config.num_hidden_layers
                     )
                     name = ".".join(names)
-                mark_consumed = can_mark_consumed and not is_shared_mtp_layer
+                mark_consumed = None if is_shared_mtp_layer else consume
                 if names[-1] == "kv_b_proj":
                     # TODO: remove weight_dequant after enabling fp8_bmm
                     dequant_kv_b_proj = (
@@ -391,7 +396,7 @@ class Glm52WeightLoader:
                             )
                     # Mark consumed kv_b_proj weights
                     if mark_consumed:
-                        weights.mark_consumed(name)
+                        mark_consumed(name)
                 elif names[-1] == "kv_a_proj_with_mqa":
                     nvfp4_fused_a = (
                         self.model_config.get_quant_config().layer_quant_mode.has_nvfp4()
@@ -529,9 +534,9 @@ class Glm52WeightLoader:
                     # Mark consumed kv_a_proj_with_mqa and q_a_proj weights
                     if mark_consumed:
                         parent_prefix = ".".join(names[:-1])
-                        weights.mark_consumed(f"{parent_prefix}.kv_a_proj_with_mqa")
+                        mark_consumed(f"{parent_prefix}.kv_a_proj_with_mqa")
                         if not is_lite:
-                            weights.mark_consumed(f"{parent_prefix}.q_a_proj")
+                            mark_consumed(f"{parent_prefix}.q_a_proj")
                 elif names[-1] in params_map:
                     module_weights = []
                     for new_name in params_map[names[-1]]:
@@ -542,42 +547,11 @@ class Glm52WeightLoader:
                     # Mark consumed source weights (e.g., gate_proj, up_proj)
                     if mark_consumed:
                         for src_name in params_map[names[-1]]:
-                            weights.mark_consumed(".".join(names[:-1] + [src_name]))
+                            mark_consumed(".".join(names[:-1] + [src_name]))
                 elif names[-1] == "experts":
-                    module_weights = filter_weights(name, weights)
-                    module_weights = rename_moe_weight(
-                        module_weights,
-                        {
-                            "down_proj": "w2",
-                            "up_proj": "w3",
-                            "gate_proj": "w1",
-                        },
-                    )
-                    module.load_weights(weights=[module_weights])
-                    # Mark consumed experts weights
+                    module.load_weights(weights=[_expert_weights(name, weights)])
                     if mark_consumed:
-                        weights.mark_consumed(name)
-                elif names[-1] == "backend" and is_moe_weight_owner(module):
-                    # Special case: ConfigurableMoE.backend (TRTLLMGenFusedMoE)
-                    # Currently saved MoE weights don't include 'backend' in their names.
-                    # After MoE refactoring, ConfigurableMoE now has a backend submodule,
-                    # and weights loading is done in the backend, so module name includes '.backend'.
-                    # We need to use parent module name (without .backend) to match saved weight names.
-                    # After MoE refactoring is fully complete, all paths will follow this branch.
-                    parent_name = ".".join(names[:-1])
-                    module_weights = filter_weights(parent_name, weights)
-                    module_weights = rename_moe_weight(
-                        module_weights,
-                        {
-                            "down_proj": "w2",
-                            "up_proj": "w3",
-                            "gate_proj": "w1",
-                        },
-                    )
-                    module.load_weights(weights=[module_weights])
-                    # Mark consumed MoE weights using parent name
-                    if mark_consumed:
-                        weights.mark_consumed(parent_name)
+                        mark_consumed(name)
                 elif names[-1] == "self_attn":
                     continue
                 elif names[-1] == "next_layer_layernorm":
@@ -591,4 +565,4 @@ class Glm52WeightLoader:
                             p.data.copy_(module_weights[n][:])
                     # Mark consumed weights
                     if mark_consumed:
-                        weights.mark_consumed(name)
+                        mark_consumed(name)

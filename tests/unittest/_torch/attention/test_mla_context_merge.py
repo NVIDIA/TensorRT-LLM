@@ -139,6 +139,9 @@ def test_mla_context_merge_ragged_in_place(
             merged[22:24] = torch.nan
             current_stats[23:25, :, 0] = -torch.inf
             current[23:25] = torch.nan
+            # Request 4 copies in partitions 0 and 2: a fully masked row writes zeros.
+            current_stats[31, :, 0] = -torch.inf
+            current[31] = torch.nan
         previous, previous_stats = merged.clone(), merged_stats.clone()
         current_before, current_stats_before = current.clone(), current_stats.clone()
         expected, expected_stats = _reference_merge(

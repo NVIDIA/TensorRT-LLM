@@ -87,13 +87,9 @@ class TimeModel:
     replica_us: float = 0.0
     launch_rows: tuple[tuple[float, float], ...] = ()
 
-    def at(self, rows: float) -> TimeModel:
-        """The model of the smallest bucket of at least ``rows`` rows per GPU per forward, the
-        bucket a step of that size pads to (the largest bucket beyond them)."""
-        if not self.scales:
-            return self
-        i = bisect.bisect_left([size for size, *_ in self.scales], rows)
-        _, scale, read, route, timed, *rest = self.scales[min(i, len(self.scales) - 1)]
+    def bucket_model(self, index: int) -> TimeModel:
+        """The single-bucket :class:`TimeModel` at ``index`` in ``scales``."""
+        _, scale, read, route, timed, *rest = self.scales[index]
         bucket = dict(per_active_slot_us=read, route_us=route, time_shares=timed)
         tile = rest[0] if rest else self.tile_rows
         bucket["trusted"] = rest[1] if len(rest) > 1 else True
@@ -103,14 +99,23 @@ class TimeModel:
         bucket.update(hot_slot_extra_tile_us=k * self.hot_slot_extra_tile_us)
         return replace(self, scale=scale, scales=(), launch_rows=(), **bucket)
 
-    def launch_bucket(self, rows: float) -> int | None:
+    def at(self, rows: float) -> TimeModel:
+        """The model of the smallest bucket of at least ``rows`` rows per GPU per forward, the
+        bucket a step of that size pads to (the largest bucket beyond them)."""
+        if not self.scales:
+            return self
+        i = bisect.bisect_left([size for size, *_ in self.scales], rows)
+        return self.bucket_model(min(i, len(self.scales) - 1))
+
+    def launch_bucket(self, rows: float, fit_rows: float | None = None) -> int | None:
         """The index in ``scales`` of the bucket that prices forwards whose MoE launches take ``rows``
         rows per GPU, by ``launch_rows``: among the buckets calibrated on the kernel such a launch
-        runs, the smallest of at least ``rows`` rows (the bucket its step pads to), else the largest
-        (an eager step past it, on the same kernel); None when no bucket was calibrated on that
+        runs, the smallest of at least ``fit_rows`` (default ``rows``) rows, else the largest (an
+        eager step past it, on the same kernel); None when no bucket was calibrated on that
         kernel."""
         same = [i for i, (fewest, most) in enumerate(self.launch_rows) if fewest < rows <= most]
-        return next((i for i in same if self.scales[i][0] >= rows), same[-1] if same else None)
+        target = rows if fit_rows is None else fit_rows
+        return next((i for i in same if self.scales[i][0] >= target), same[-1] if same else None)
 
     @property
     def slope_us(self) -> float:
@@ -404,6 +409,110 @@ def _one_install(
 # --- Install decisions ---
 
 
+BucketEntry = tuple[int, TimeModel, float, float]
+
+
+class BucketPricing(NamedTuple):
+    """How a window's counted forwards are priced across calibrated buckets.
+
+    ``buckets`` holds ``(index, model, weight, load_scale)`` for each calibrated bucket the
+    window's forwards ran in, where ``load_scale`` scales the window-mean expert load to that
+    bucket's mean launch rows; ``primary_bucket``, ``model``, and ``primary_scale`` are those of
+    the bucket with the most counted forwards (ties broken toward the larger bucket); ``reason``
+    names why the window decides nothing when ``buckets`` is empty.
+    """
+
+    buckets: tuple[BucketEntry, ...]
+    primary_bucket: int
+    model: TimeModel
+    reason: str | None = None
+    primary_scale: float = 1.0
+
+
+def _resolve_launch_bucket(
+    rows: float, sizes: list[float], model: TimeModel, fit_rows: float | None = None
+) -> tuple[int | None, str | None]:
+    limit = max([sizes[-1], *(most for _, most in model.launch_rows)])
+    if rows > limit:
+        return None, "beyond_calibration"
+    if not model.launch_rows:
+        target = rows if fit_rows is None else fit_rows
+        return min(bisect.bisect_left(sizes, target), len(sizes) - 1), None
+    index = model.launch_bucket(rows, fit_rows=fit_rows)
+    return (None, "no_kernel_calibration") if index is None else (index, None)
+
+
+def _range_launches(
+    launch_range: tuple[float, float],
+    sizes: list[float],
+    model: TimeModel,
+    fit_rows: float | None = None,
+) -> tuple[Sequence[tuple[float, float]], str | None]:
+    fewest, most = launch_range
+    if fewest <= 0.0 or fewest == most:
+        return ((most, 1.0),), None
+    for bound in (most, fewest):
+        _, err = _resolve_launch_bucket(bound, sizes, model, fit_rows=fit_rows)
+        if err is not None:
+            return (), err
+    low, _ = _resolve_launch_bucket(fewest, sizes, model, fit_rows=fit_rows)
+    high, _ = _resolve_launch_bucket(most, sizes, model, fit_rows=fit_rows)
+    return (((most, 1.0),), None) if low == high else ((), "mixed_buckets")
+
+
+def price_window_launches(
+    launches: Sequence[tuple[float, float]],
+    launch_range: tuple[float, float] | None,
+    fallback_rows: float,
+    model: TimeModel,
+    *,
+    unhinted: bool = False,
+) -> BucketPricing:
+    """Map a window's observed ``(launch_rows, forwards)`` counts (or ``launch_range`` when only
+    ``(fewest, most)`` bounds were recorded, else ``fallback_rows``) to calibrated bucket weights."""
+    if not model.scales:
+        reason = None if model.trusted else "untrusted_calibration"
+        return BucketPricing(() if reason else ((0, model, 1.0, 1.0),), 0, model, reason)
+    sizes = [float(size) for size, *_ in model.scales]
+    last = len(sizes) - 1
+    limit = max([sizes[-1], *(most for _, most in model.launch_rows)])
+    fit_rows = fallback_rows if unhinted and fallback_rows > 0.0 else None
+    if unhinted and (launches or launch_range is not None) and fallback_rows > limit:
+        return BucketPricing((), last, model.bucket_model(last), "beyond_calibration")
+    if not launches and launch_range is not None:
+        launches, err = _range_launches(launch_range, sizes, model, fit_rows=fit_rows)
+        if err is not None:
+            return BucketPricing((), last, model.bucket_model(last), err)
+    if not launches:
+        index = min(bisect.bisect_left(sizes, fallback_rows), last)
+        chosen = model.bucket_model(index)
+        reason = None if chosen.trusted else "untrusted_calibration"
+        return BucketPricing(() if reason else ((index, chosen, 1.0, 1.0),), index, chosen, reason)
+    counts: dict[int, float] = {}
+    row_sums: dict[int, float] = {}
+    for rows, count in launches:
+        index, err = _resolve_launch_bucket(rows, sizes, model, fit_rows=fit_rows)
+        if err is not None or index is None:
+            at = last if err == "beyond_calibration" else 0
+            return BucketPricing((), at, model.bucket_model(at), err or "no_kernel_calibration")
+        counts[index] = counts.get(index, 0.0) + count
+        row_sums[index] = row_sums.get(index, 0.0) + rows * count
+    active = sorted(counts)
+    models = {b: model.bucket_model(b) for b in active}
+    untrusted = next((b for b in active if not models[b].trusted), None)
+    if untrusted is not None:
+        return BucketPricing((), untrusted, models[untrusted], "untrusted_calibration")
+    if len(active) == 1:
+        b = active[0]
+        return BucketPricing(((b, models[b], 1.0, 1.0),), b, models[b])
+    total = sum(counts.values())
+    mean_rows = sum(row_sums.values()) / total
+    scales = {b: (row_sums[b] / counts[b]) / mean_rows if mean_rows > 0.0 else 1.0 for b in active}
+    primary = max(active, key=lambda b: (counts[b], b))
+    entries = tuple((b, models[b], counts[b] / total, scales[b]) for b in active)
+    return BucketPricing(entries, primary, models[primary], None, scales[primary])
+
+
 def evaluate_gains(
     load: np.ndarray,
     layout: np.ndarray,
@@ -424,6 +533,30 @@ def evaluate_gains(
         return moe + model.route_us * (replicas > 0) + model.replica_us * np.maximum(replicas, 0)
 
     return (time_us(layout, shares) - time_us(new_layout, new_shares)) / 1e3
+
+
+def evaluate_window_gains(
+    load: np.ndarray,
+    layout: np.ndarray,
+    shares: np.ndarray,
+    new_layout: np.ndarray,
+    new_shares: np.ndarray,
+    buckets: Sequence[BucketEntry],
+    geometry: ExpertGeometry,
+) -> np.ndarray:
+    """Expected gain (ms per decode step) across the ``(index, model, weight, load_scale)``
+    buckets a window's forwards ran in; identical to :func:`evaluate_gains` for a single bucket."""
+    if len(buckets) == 1:
+        return evaluate_gains(load, layout, shares, new_layout, new_shares, buckets[0][1], geometry)
+    if not len(load):
+        return np.zeros(0)
+    gains = np.zeros(len(load))
+    for _, bucket_model, weight, scale in buckets:
+        bucket_load = load if scale == 1.0 else load * scale
+        gains += weight * evaluate_gains(
+            bucket_load, layout, shares, new_layout, new_shares, bucket_model, geometry
+        )
+    return gains
 
 
 def choose_layers_to_install(

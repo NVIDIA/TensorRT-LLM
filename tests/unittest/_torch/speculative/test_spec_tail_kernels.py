@@ -69,14 +69,13 @@ def test_strict_accept_matches_eager(num_ctx, num_gens, draft_len):
 
 def test_strict_accept_one_variant_for_all_batches():
     """Serving changes the request counts every iteration: one compiled kernel serves them all."""
-    import triton
 
     from tensorrt_llm._torch.speculative import spec_tail_kernels
 
     caches = getattr(spec_tail_kernels._strict_accept_kernel, "device_caches", None)
     if caches is None:
         pytest.skip("this Triton has no JITFunction.device_caches")
-    device = triton.runtime.driver.active.get_current_device()
+    device = torch.cuda.current_device()
     draft_len = 5
 
     def run(num_ctx, num_gens, offset, row_stride, col_stride):

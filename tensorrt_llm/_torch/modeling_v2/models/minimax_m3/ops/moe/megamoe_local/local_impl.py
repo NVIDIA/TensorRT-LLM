@@ -42,7 +42,6 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import functools
 import os
 from typing import Dict, List, Optional, Tuple
 
@@ -56,6 +55,7 @@ from tensorrt_llm._torch.moe.fused_moe.impl_contract import (
     MoEFusedRouteQuant,
     MoEProblem,
     MoERejectReason,
+    MoERunContext,
     MoEStaticCapability,
 )
 from tensorrt_llm._torch.moe.fused_moe.impl_identity import MoEImplDescriptor, MoEImplId
@@ -72,6 +72,12 @@ from ....native import family_ops
 from . import local_runner
 from .impl_delta import SharedExpertPlanMixin
 from .local_plan import DISABLE_ENV, lever_enabled, megamoe_local_requested, vd_static_rejection
+from .route_quant import (
+    ROUTEQ_PORT_MIN_ROWS,
+    ROUTEQ_SPLIT_TAIL_MIN_CELLS,
+    _flashinfer_fp4_quantize_tail_args,
+    _flashinfer_nvfp4_quantizer,
+)
 
 __all__ = [
     "MegaMoECuteDslLocal",
@@ -81,12 +87,6 @@ __all__ = [
     "register",
 ]
 
-#: Padded (row, top-k) cells above which the route-quant launch leaves the padded tail to two fills: the launch
-#: resets the tail from a single CTA, which at prefill rows outlasts the routing and quantizing CTAs.
-ROUTEQ_SPLIT_TAIL_MIN_CELLS = 4096
-#: Rows from which the route-quant seat is the routing launch plus FlashInfer's NVFP4 quantizer writing the stage; the
-#: single fused launch is faster below it.
-ROUTEQ_PORT_MIN_ROWS = 2048
 #: Recorded launches a backend keeps for FASTLAUNCH; reaching it clears them (a key per bucket and stream).
 FASTLAUNCH_MAX_ENTRIES = 64
 #: Why no launch leaves its top-k reduce to the caller on this runtime.
@@ -160,47 +160,6 @@ def _route_quant_key(x: torch.Tensor, router_logits: torch.Tensor) -> Tuple:
     return tuple((t.data_ptr(), tuple(t.shape), t.stride(), t.dtype) for t in (x, router_logits))
 
 
-def _flashinfer_nvfp4_quantizer(device: torch.device):
-    """FlashInfer's NVFP4 quantizer module for the device, which writes into caller-owned outputs, or None.
-
-    None also while a FlashInfer NVFP4 environment knob is set: those change the quantized bits.
-    """
-    try:
-        from flashinfer.quantization import fp4_quantization
-    except ImportError:
-        return None
-    if any(os.environ.get(name) for name in getattr(fp4_quantization, "NVFP4_QUANT_ENV_VARS", ())):
-        return None
-    major, minor = torch.cuda.get_device_capability(device)
-    return _load_flashinfer_nvfp4_quantizer(f"{major}{minor}")
-
-
-@functools.cache
-def _flashinfer_fp4_quantize_tail_args() -> Tuple:
-    """The quantizer's trailing arguments after ``enable_pdl``: FlashInfer releases with the NVFP4 4over6 recipe take
-    its code, here the environment's (plain NVFP4: the quantizer is not used while a FlashInfer NVFP4 knob is set)."""
-    from flashinfer.quantization import fp4_quantization
-
-    code = getattr(fp4_quantization, "NVFP4_4OVER6_CODE_FROM_ENV", None)
-    return () if code is None else (code,)
-
-
-@functools.cache
-def _load_flashinfer_nvfp4_quantizer(arch: str):
-    from flashinfer.quantization import fp4_quantization
-
-    gen = getattr(fp4_quantization, f"gen_fp4_quantization_sm{arch}_module", None)
-    if gen is None:
-        return None
-    try:
-        return gen().build_and_load()
-    except Exception as e:
-        logger.warning(
-            f"MegaMoECuteDslLocal: FlashInfer's SM{arch} NVFP4 quantizer did not load ({e})."
-        )
-        return None
-
-
 class TrtllmCutedslMegaMoeLocalNvfp4Impl(SharedExpertPlanMixin, TrtllmCutedslMegaMoeNvfp4Impl):
     """``trtllm.cutedsl.mega_moe_local.nvfp4``; ``MegaMoECuteDslLocal`` is an alias.
 
@@ -225,6 +184,7 @@ class TrtllmCutedslMegaMoeLocalNvfp4Impl(SharedExpertPlanMixin, TrtllmCutedslMeg
     capabilities = descriptor.capabilities
 
     input_requirement = descriptor.input_requirement
+    counts_routes = False
 
     @classmethod
     def can_implement(cls, p: MoEProblem, d: MoEDeployment) -> MoEEligibility:
@@ -291,6 +251,10 @@ class TrtllmCutedslMegaMoeLocalNvfp4Impl(SharedExpertPlanMixin, TrtllmCutedslMeg
         self._fast_launches: Dict[Tuple, local_runner.RecordedLaunch] = {}
         self._in_kernel_reduce_buckets: Dict[int, bool] = {}
 
+    def takes_router_logit_partials(self) -> bool:
+        # The local route-quant producer consumes complete FP32 logits.
+        return False
+
     def _supports_load_balancer(self) -> bool:
         return False
 
@@ -350,12 +314,20 @@ class TrtllmCutedslMegaMoeLocalNvfp4Impl(SharedExpertPlanMixin, TrtllmCutedslMeg
     def cancel_deferred_topk_reduce(self) -> None:
         """Disarm the next launch: it returns the reduced tensor."""
 
-    def _run_moe(self, **kwargs):
-        try:
-            return super()._run_moe(**kwargs)
-        finally:
-            # A mask the launch did not stage must not reach the next step.
-            self._pad_mask = None
+    def run_moe(self, ctx: MoERunContext, *, workspace: dict | None = None) -> torch.Tensor:
+        # The fused route-quant seat consumes its mask itself. A separately routed
+        # or prestaged call may stage in the BF16 preparation kernel or read its
+        # routes directly; apply any pending mask before either path.
+        pad_mask = self._take_pad_mask(ctx.x.shape[0])
+        if pad_mask is not None and ctx.x.shape[0]:
+            assert ctx.token_selected_experts is not None and ctx.token_final_scales is not None
+            pad = pad_mask.bool().unsqueeze(1)
+            ctx = dataclasses.replace(
+                ctx,
+                token_selected_experts=ctx.token_selected_experts.masked_fill(pad, -1),
+                token_final_scales=ctx.token_final_scales.masked_fill(pad, 0),
+            )
+        return super().run_moe(ctx, workspace=workspace)
 
     # ------------------------------------------------------------------
     # Runner: M3.1 default tactics and gather-index fill; FASTLAUNCH
@@ -509,6 +481,9 @@ class TrtllmCutedslMegaMoeLocalNvfp4Impl(SharedExpertPlanMixin, TrtllmCutedslMeg
             launch = self._fast_launches.get(key)
             if launch is not None:
                 if local_runner.recording_live(launch):
+                    before_launch = kwargs.get("before_launch")
+                    if before_launch is not None:
+                        before_launch()
                     return self._fast_relaunch(
                         launch,
                         combine_output=kwargs["combine_output"],
@@ -625,13 +600,15 @@ class TrtllmCutedslMegaMoeLocalNvfp4Impl(SharedExpertPlanMixin, TrtllmCutedslMeg
     def try_fused_route_quant(
         self, x: torch.Tensor, router_logits: torch.Tensor
     ) -> Optional[MoEFusedRouteQuant]:
-        """The route-quant seat (``_route_quant_seat``) in the scheduler's fused route+quant contract."""
-        staged = self._route_quant_seat(x, router_logits)
-        return None if staged is None else MoEFusedRouteQuant(*staged)
+        staged = self._stage_route_quant(x, router_logits)
+        if staged is None:
+            return None
+        bufs, operands = staged
+        result = MoEFusedRouteQuant(*operands)
+        self._record_staged_route_quant(bufs.topk_idx_local, bufs.activation, result)
+        return result
 
-    def _route_quant_seat(
-        self, x: torch.Tensor, router_logits: torch.Tensor
-    ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+    def _stage_route_quant(self, x: torch.Tensor, router_logits: torch.Tensor):
         """Route, quantize and stage in one launch, straight into the bucket's kernel buffers.
 
         The launch writes what ``noaux_tc_op``, ``quantize_input`` and ``_stage_inputs``
@@ -646,9 +623,7 @@ class TrtllmCutedslMegaMoeLocalNvfp4Impl(SharedExpertPlanMixin, TrtllmCutedslMeg
         (``TRTLLM_M31_DISABLE_MEGAMOE_LOCAL_ROUTEQ_PORT=1`` keeps the fused launch).
         """
         prestaged = self._take_prestaged_route_quant(x, router_logits)
-        if prestaged is not None:
-            return prestaged
-        if self._route_quant_decline_reason(x, router_logits) is not None:
+        if prestaged is None and self._route_quant_decline_reason(x, router_logits) is not None:
             return None
         num_tokens, hidden = x.shape
         impl = self.routing_method.routing_impl
@@ -661,6 +636,12 @@ class TrtllmCutedslMegaMoeLocalNvfp4Impl(SharedExpertPlanMixin, TrtllmCutedslMeg
             output_dtype=x.dtype,
             launch_max_T=launch_max_t,
         )
+        if prestaged is not None:
+            if prestaged[0].data_ptr() != bufs.topk_idx_local.data_ptr():
+                raise RuntimeError(
+                    "MiniMax DEP route-quant seat belongs to a different launch bucket"
+                )
+            return bufs, prestaged
         if bufs.activation_sf.shape[1] != hidden // 16:
             return None
         topk_weights = bufs.topk_weights[:, :top_k]
@@ -696,7 +677,7 @@ class TrtllmCutedslMegaMoeLocalNvfp4Impl(SharedExpertPlanMixin, TrtllmCutedslMeg
                 "and FlashInfer's NVFP4 quantizer (TRTLLM_M31_DISABLE_MEGAMOE_LOCAL_ROUTEQ_PORT=1 turns it off).",
                 key="megamoe_local_routeq_port",
             )
-            return self._staged_route_quant(bufs, topk_weights, launch_max_t, num_tokens)
+            return bufs, self._staged_route_quant(bufs, topk_weights, launch_max_t, num_tokens)
         split_tail = self._route_quant_split_tail_enabled and (
             (bufs.topk_idx_local.shape[0] - num_tokens) * top_k > ROUTEQ_SPLIT_TAIL_MIN_CELLS
         )
@@ -725,7 +706,7 @@ class TrtllmCutedslMegaMoeLocalNvfp4Impl(SharedExpertPlanMixin, TrtllmCutedslMeg
                 "(TRTLLM_M31_DISABLE_MEGAMOE_LOCAL_ROUTEQ_SPLIT_TAIL=1 turns it off).",
                 key="megamoe_local_routeq_split_tail",
             )
-        return self._staged_route_quant(bufs, topk_weights, launch_max_t, num_tokens)
+        return bufs, self._staged_route_quant(bufs, topk_weights, launch_max_t, num_tokens)
 
     def _staged_route_quant(
         self, bufs, topk_weights: torch.Tensor, launch_max_t: int, num_tokens: int
@@ -773,11 +754,11 @@ class TrtllmCutedslMegaMoeLocalNvfp4Impl(SharedExpertPlanMixin, TrtllmCutedslMeg
         hint = self._active_launch_max_tokens
         self._active_launch_max_tokens = chunk_max_tokens
         try:
-            result = self._route_quant_seat(x, router_logits)
+            staged = self._stage_route_quant(x, router_logits)
         finally:
             self._active_launch_max_tokens = hint
-        if result is not None:
-            self._prestaged_route_quant = (_route_quant_key(x, router_logits), result)
+        if staged is not None:
+            self._prestaged_route_quant = (_route_quant_key(x, router_logits), staged[1])
 
     def _take_prestaged_route_quant(
         self, x: torch.Tensor, router_logits: torch.Tensor
@@ -814,52 +795,6 @@ class TrtllmCutedslMegaMoeLocalNvfp4Impl(SharedExpertPlanMixin, TrtllmCutedslMeg
                 torch.empty((0, hidden // 16), dtype=torch.uint8, device=device),
             )
         return self._route_quant_empty_stage[key]
-
-    def _stage_inputs(
-        self,
-        *,
-        bufs,
-        x,
-        x_sf,
-        topk_idx,
-        topk_weights,
-        num_tokens,
-        top_k,
-        stage_activation,
-        stage_weights=True,
-        replica_plan=None,
-        live_row_word=None,
-    ) -> None:
-        """Skips what ``try_fused_route_quant`` already wrote into these buffers."""
-        staged = (
-            num_tokens > 0
-            and topk_idx.data_ptr() == bufs.topk_idx_local.data_ptr()
-            and x.data_ptr() == bufs.activation.data_ptr()
-            and x_sf.data_ptr() == bufs.activation_sf.data_ptr()
-        )
-        if not staged:
-            super()._stage_inputs(
-                bufs=bufs,
-                x=x,
-                x_sf=x_sf,
-                topk_idx=topk_idx,
-                topk_weights=topk_weights,
-                num_tokens=num_tokens,
-                top_k=top_k,
-                stage_activation=stage_activation,
-                stage_weights=stage_weights,
-                replica_plan=replica_plan,
-                live_row_word=live_row_word,
-            )
-            pad_mask = self._take_pad_mask(num_tokens)
-            if pad_mask is not None:
-                pad = pad_mask.bool().unsqueeze(1)
-                bufs.topk_idx_local[:num_tokens, :top_k].masked_fill_(pad, -1)
-                bufs.topk_weights[:num_tokens, :top_k].masked_fill_(pad, 0.0)
-            return
-        if stage_weights and topk_weights.data_ptr() != bufs.topk_weights.data_ptr():
-            bufs.topk_weights[:num_tokens, :top_k].copy_(topk_weights, non_blocking=True)
-        self._last_staged_T[bufs.topk_idx_local.shape[0]] = num_tokens
 
 
 MegaMoECuteDslLocal = TrtllmCutedslMegaMoeLocalNvfp4Impl
