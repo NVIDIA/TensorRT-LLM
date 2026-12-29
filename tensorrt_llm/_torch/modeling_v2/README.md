@@ -352,7 +352,7 @@ target that refuses there leaves the user's setting to the built-in fallback.
 | Kimi K3.1 Pro | — | MXFP4 TEP/DEP on sm103, MXFP4 and NVFP4 default on sm10x, NVFP4 DEP16/TEP8 on sm107 | MXFP4 helix8 on sm103, NVFP4 helix8 on sm107 | — |
 | MiniMax-M3 | — | — | NVFP4 TP4/TP8 on sm103 and TP2/TP4/TP8 on sm107 | — |
 | MiniMax-M3.1-Flash (sm107) | — | DEP | TP2, TP4, TP8, TP2 context and DEP2 context | — |
-| Mistral Large 4 | — | NVFP4 TP, TEP and DEP on sm103 and sm107 | — | — |
+| Mistral Large 4 | — | NVFP4 TP, TEP and DEP on sm103 and sm107 | NVFP4 default on sm103 (TP4, TEP4 and DEP4, speculation off) | — |
 | Qwen3.8-27B (sm120) | — | — | NVFP4 TP1 | — |
 
 The Qwen processor supplies M-RoPE positions, item partitions and merged output lengths.

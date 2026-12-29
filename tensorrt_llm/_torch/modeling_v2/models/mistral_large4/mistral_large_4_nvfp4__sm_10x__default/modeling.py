@@ -65,9 +65,13 @@ from tensorrt_llm._torch.modeling_v2._router_index import step_contract_enabled
 from tensorrt_llm._torch.modeling_v2.catalog.activation.flashinfer_silu_and_mul import (
     flashinfer_silu_and_mul,
 )
-from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather as tp_allgather
+from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather
+from tensorrt_llm._torch.modeling_v2.catalog.comm.reducescatter import reducescatter
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.bmm_out import bmm_out
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
+from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner import (
+    fp4_block_scale_moe_runner,
+)
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.activation.tanh_softcap import (
@@ -180,9 +184,6 @@ from ..common import (
 )
 from ..deployment import check_deployment as _check_deployment
 from . import weights as _weights
-from .ops.comm.allgather__dep4_ml4 import allgather as dep4_allgather
-from .ops.comm.reducescatter__dep4_ml4 import reducescatter as dep4_reducescatter
-from .ops.moe.fp4_block_scale_moe_runner__ml4_moe_tp2_ep2 import fp4_block_scale_moe_runner
 
 if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
@@ -670,7 +671,7 @@ class _MistralLarge4TargetBase:
         with torch.cuda.stream(side):
             shared = self._dense_mlp(o, L)
         o_pad = o if rows == padded else nn.functional.pad(o, [0, 0, 0, padded - rows])
-        o_all = dep4_allgather(o_pad, None, core.dp_group, core.dp_pg)
+        o_all = allgather(o_pad, None, core.dp_group, core.dp_pg)
         total = o_all.shape[0]
         call = core.expert_call_tokens
         routed_all = None if total <= call else torch.empty_like(o_all)
@@ -693,7 +694,7 @@ class _MistralLarge4TargetBase:
                 routed_all = part
             else:
                 routed_all[lo:hi].copy_(part)
-        routed = dep4_reducescatter(routed_all, None, core.dp_group, core.dp_pg)[:rows]
+        routed = reducescatter(routed_all, None, core.dp_group, core.dp_pg)[:rows]
         main.wait_stream(side)
         return torch.add(routed, shared)
 
@@ -806,7 +807,7 @@ class PrefillTarget(_MistralLarge4TargetBase):
                 if q_split is not None:
                     q_begin, q_end, q_sizes = q_split
                     topk_buf[:tc].copy_(
-                        tp_allgather(topk_buf[q_begin:q_end], q_sizes, core.tp_group, core.tp_pg)
+                        allgather(topk_buf[q_begin:q_end], q_sizes, core.tp_group, core.tp_pg)
                     )
         gen = rows - tc
         if gen and not skip_gen:

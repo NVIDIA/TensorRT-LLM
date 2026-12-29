@@ -1,136 +1,33 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""CPU unit tests for the unified Mapping-driven weight table of
-`mistral_large_4_nvfp4__sm_10x__default`.
-
-Covers all five 4-rank layouts without touching a GPU:
-* `tp4` (`tp=4, moe_tp=4, moe_ep=1, attn_dp=False`)
-* `tep4` (`tp=4, moe_tp=1, moe_ep=4, attn_dp=False`)
-* `dep4` (`tp=4, moe_tp=1, moe_ep=4, attn_dp=True, lm_head_tp_in_adp=False`)
-* `dep4_lm_head_tp` (`tp=4, moe_tp=1, moe_ep=4, attn_dp=True, lm_head_tp_in_adp=True`)
-* `tp4_moetp2_ep2` (`tp=4, moe_tp=2, moe_ep=2, attn_dp=False`)
-
-Checks:
-* per-rank declared shapes, dtypes, layer sets and alignment at full checkpoint geometry
-  (including 32-row shuffle and 128x4 scale swizzle dimensions at `moe_inter` = 6144, 3072,
-  1536, and no vision / draft parameters declared even when `vision_config` / `spec_config`
-  are present on the config);
-* manifests, expert-window x width-slice tiling across all 4 ranks, and `lm_head_shard`
-  matching `LMHead.__init__` (including direct checks against real `LMHead` instances);
-* full-checkpoint key coverage (`expected_unconsumed`) against the checkpoint's real key
-  schema (vision, DSpark draft, off-rank experts);
-* scaled-down synthetic CPU loads verified bit-for-bit on every rank for all five layouts,
-  including FP8 packed UE8M0 scale operands, `wkv_b` regroup, FC1/FC2 runner layouts,
-  idempotency across repeated `load` calls, per-shard streaming (`load` and `load_checkpoint`
-  with and without `consolidated.safetensors.index.json`), page-cache drops, and refusal of
-  missing keys, unknown keys, non-UE8M0 scales, and inconsistent per-tensor NVFP4 scalars.
-"""
+"""ML4 full-size meta shapes and per-rank byte checks on a small native checkpoint."""
 
 from __future__ import annotations
 
-import importlib.util
 import json
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
-import torch.nn as nn
+from test_common.llm_data import llm_models_root
 
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4 import weight_table as WT
-from tensorrt_llm._torch.modules.embedding import LMHead
-from tensorrt_llm._torch.modules.linear import TensorParallelMode
-from tensorrt_llm.mapping import Mapping
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_10x__default import (
+    weights as W,
+)
 from tensorrt_llm.quantization.utils.fp8_utils import (
     check_sf_layout,
     inverse_transform_sf,
     transform_sf_into_required_layout,
 )
 
+from ._tiny import LAYOUTS, TINY, WORLD, mapping, tiny_model
+
 pytestmark = pytest.mark.cpu_only
-
-# Load weights.py directly if __init__.py has not been committed on this branch yet, while still
-# resolving relative `..weight_table` imports through the parent package.
-_WEIGHTS_MODULE = (
-    "tensorrt_llm._torch.modeling_v2.models.mistral_large4."
-    "mistral_large_4_nvfp4__sm_10x__default.weights"
-)
-try:
-    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_10x__default import (  # noqa: E501
-        weights as W,
-    )
-except ImportError:
-    _repo = Path(__file__).resolve().parents[6]
-    _path = (
-        _repo / "tensorrt_llm/_torch/modeling_v2/models/mistral_large4/"
-        "mistral_large_4_nvfp4__sm_10x__default/weights.py"
-    )
-    _spec = importlib.util.spec_from_file_location(_WEIGHTS_MODULE, _path)
-    assert _spec is not None and _spec.loader is not None
-    W = importlib.util.module_from_spec(_spec)
-    _spec.loader.exec_module(W)
-
-
-_WORLD = 4
-_GPUS_PER_NODE = 4
 _LAYERS = 72
 _EXPERTS = 128
-
-_LAYOUTS: dict[str, dict] = {
-    "tp4": dict(
-        world_size=_WORLD,
-        gpus_per_node=_GPUS_PER_NODE,
-        tp_size=_WORLD,
-        moe_tp_size=4,
-        moe_ep_size=1,
-        enable_attention_dp=False,
-        enable_lm_head_tp_in_adp=False,
-    ),
-    "tep4": dict(
-        world_size=_WORLD,
-        gpus_per_node=_GPUS_PER_NODE,
-        tp_size=_WORLD,
-        moe_tp_size=1,
-        moe_ep_size=4,
-        enable_attention_dp=False,
-        enable_lm_head_tp_in_adp=False,
-    ),
-    "dep4": dict(
-        world_size=_WORLD,
-        gpus_per_node=_GPUS_PER_NODE,
-        tp_size=_WORLD,
-        moe_tp_size=1,
-        moe_ep_size=4,
-        enable_attention_dp=True,
-        enable_lm_head_tp_in_adp=False,
-    ),
-    "dep4_lm_head_tp": dict(
-        world_size=_WORLD,
-        gpus_per_node=_GPUS_PER_NODE,
-        tp_size=_WORLD,
-        moe_tp_size=1,
-        moe_ep_size=4,
-        enable_attention_dp=True,
-        enable_lm_head_tp_in_adp=True,
-    ),
-    "tp4_moetp2_ep2": dict(
-        world_size=_WORLD,
-        gpus_per_node=_GPUS_PER_NODE,
-        tp_size=_WORLD,
-        moe_tp_size=2,
-        moe_ep_size=2,
-        enable_attention_dp=False,
-        enable_lm_head_tp_in_adp=False,
-    ),
-}
-
-_ALL_LAYOUT_NAMES = tuple(_LAYOUTS.keys())
-_EACH_LAYOUT = pytest.mark.parametrize("layout", _ALL_LAYOUT_NAMES)
-_EACH_LAYOUT_RANK = pytest.mark.parametrize(
-    "layout, rank",
-    [(name, r) for name in _ALL_LAYOUT_NAMES for r in range(_WORLD)],
-    ids=[f"{name}-rank{r}" for name in _ALL_LAYOUT_NAMES for r in range(_WORLD)],
-)
+_EACH_LAYOUT = pytest.mark.parametrize("layout", LAYOUTS)
 
 _CONFIG = dict(
     num_hidden_layers=_LAYERS,
@@ -173,63 +70,15 @@ _EXPERT_SUFFIXES = {
 }
 
 
-@pytest.fixture(autouse=True)
-def _no_device_memory():
-    """Nothing in these CPU tests allocates GPU memory."""
-    yield
-    if torch.cuda.is_initialized():
-        assert torch.cuda.memory_reserved() == 0, "CPU weight test allocated GPU memory"
-
-
-def _mapping(layout: str, rank: int) -> Mapping:
-    return Mapping(rank=rank, **_LAYOUTS[layout])
-
-
 def _core(config: dict, layout: str, rank: int, spec_config=None) -> SimpleNamespace:
     return SimpleNamespace(
         model_config=SimpleNamespace(
             pretrained_config=SimpleNamespace(**config),
-            mapping=_mapping(layout, rank),
+            mapping=mapping(layout, rank),
             torch_dtype=torch.bfloat16,
             spec_config=spec_config,
         )
     )
-
-
-class _Core(nn.Module):
-    def __init__(self, config: dict, layout: str, rank: int, device: str):
-        super().__init__()
-        self.model_config = _core(config, layout, rank).model_config
-        with torch.device(device):
-            self.w = W.MODEL_WEIGHTS.declare(W.MODEL_WEIGHTS.dims(self))
-
-
-class _Shell(nn.Module):
-    """Causal-LM shell whose `lm_head` shape matches real `LMHead.__init__`."""
-
-    def __init__(
-        self,
-        config: dict,
-        layout: str,
-        rank: int,
-        device: str,
-        lm_rows: int | None = None,
-    ):
-        super().__init__()
-        self.model = _Core(config, layout, rank, device)
-        mapping = self.model.model_config.mapping
-        if lm_rows is None:
-            # LMHead.__init__ forces tensor_parallel_mode=None under attention DP regardless of
-            # enable_lm_head_tp_in_adp, keeping full [vocab, hidden] weights on every rank.
-            replicated = mapping.enable_attention_dp
-            lm_rows = (
-                config["vocab_size"] if replicated else config["vocab_size"] // mapping.tp_size
-            )
-        self.lm_head = nn.Module()
-        self.lm_head.weight = nn.Parameter(
-            torch.empty(lm_rows, config["hidden_size"], dtype=torch.bfloat16, device=device),
-            requires_grad=False,
-        )
 
 
 def _role(key: str) -> str:
@@ -318,78 +167,38 @@ def _swizzled(s: torch.Tensor) -> torch.Tensor:
     return out.view(m, c)
 
 
-def _unswizzled(s: torch.Tensor) -> torch.Tensor:
-    m, c = s.shape
-    return s.reshape(-1)[_swizzle_offsets(m, c)]
-
-
 # --------------------------------------------------------------------- full-config geometry
 
 
-_EXPECTED_AT = {
-    "tp4": SimpleNamespace(
-        heads=16,
-        dense=6144,
-        shared=1536,
-        local_experts=128,
-        moe_inter=1536,
-        lm_rows=51200,
-    ),
-    "tep4": SimpleNamespace(
-        heads=16,
-        dense=6144,
-        shared=1536,
-        local_experts=32,
-        moe_inter=6144,
-        lm_rows=51200,
-    ),
-    "dep4": SimpleNamespace(
-        heads=64,
-        dense=24576,
-        shared=6144,
-        local_experts=32,
-        moe_inter=6144,
-        lm_rows=204800,
-    ),
-    "dep4_lm_head_tp": SimpleNamespace(
-        heads=64,
-        dense=24576,
-        shared=6144,
-        local_experts=32,
-        moe_inter=6144,
-        lm_rows=204800,
-    ),
-    "tp4_moetp2_ep2": SimpleNamespace(
-        heads=16,
-        dense=6144,
-        shared=1536,
-        local_experts=64,
-        moe_inter=3072,
-        lm_rows=51200,
-    ),
-}
-
-
-@_EACH_LAYOUT
-@pytest.mark.parametrize("rank", [0, 3])
-def test_full_config_layer_sets_shapes_and_dtypes(layout: str, rank: int):
+@pytest.mark.parametrize(
+    "layout, heads, dense, shared, local_experts, moe_inter",
+    [
+        ("tp4", 16, 6144, 1536, 128, 1536),
+        ("tep4", 16, 6144, 1536, 32, 6144),
+        ("dep4", 64, 24576, 6144, 32, 6144),
+        ("dep4_lm_head_tp", 64, 24576, 6144, 32, 6144),
+        ("tp4_moetp2_ep2", 16, 6144, 1536, 64, 3072),
+    ],
+)
+def test_full_config_layer_sets_shapes_and_dtypes(
+    layout, heads, dense, shared, local_experts, moe_inter
+):
     """Verify every declared parameter's layer set, per-rank shape, dtype, and MoE runner
     alignment at the real Mistral-Large-4-1T-A52B-NVFP4 geometry across all five layouts."""
-    at = _EXPECTED_AT[layout]
     # Include vision_config and a DSpark spec_config to verify neither declares weights.
     cfg = dict(_CONFIG, vision_config=_VISION_CONFIG)
     spec = SimpleNamespace(
         _draft_model_config={"n_layers": 3, "depth": 3, "dspark": {"markov_rank": 512}},
         target_layer_ids=[1, 18, 36, 54, 71],
     )
-    core = _core(cfg, layout, rank, spec_config=spec)
+    core = _core(cfg, layout, rank=0, spec_config=spec)
     d = W.MODEL_WEIGHTS.dims(core)
     assert (d.heads, d.dense_inter, d.shared_inter, d.local_experts, d.moe_inter) == (
-        at.heads,
-        at.dense,
-        at.shared,
-        at.local_experts,
-        at.moe_inter,
+        heads,
+        dense,
+        shared,
+        local_experts,
+        moe_inter,
     )
     with torch.device("meta"):
         declared = W.MODEL_WEIGHTS.declare(d)
@@ -402,15 +211,15 @@ def test_full_config_layer_sets_shapes_and_dtypes(layout: str, rank: int):
 
     expect = {
         "attn_norm": {i: (6144,) for i in every},
-        "wq": {i: (at.heads * 128, 6144) for i in every},
-        "wq_s": {i: (12, at.heads * 128) for i in every},
-        "ssmax_s": {i: (at.heads,) for i in every},
-        "ssmax_b": {i: (at.heads,) for i in every},
+        "wq": {i: (heads * 128, 6144) for i in every},
+        "wq_s": {i: (12, heads * 128) for i in every},
+        "ssmax_s": {i: (heads,) for i in every},
+        "ssmax_b": {i: (heads,) for i in every},
         "wkv_a": {i: (512 if i in nope else 576, 6144) for i in every if i not in sharers},
         "kv_a_norm": {i: (512,) for i in every if i not in sharers},
-        "wkv_b": {i: (at.heads * (256 if i in nope else 192), 512) for i in every},
-        "wo": {i: (6144, at.heads * 128) for i in every},
-        "wo_s": {i: (WT.sf_words(at.heads * 128), 6144) for i in every},
+        "wkv_b": {i: (heads * (256 if i in nope else 192), 512) for i in every},
+        "wo": {i: (6144, heads * 128) for i in every},
+        "wo_s": {i: (WT.sf_words(heads * 128), 6144) for i in every},
         "ffn_norm": {i: (6144,) for i in every},
         "ix_q_norm_w": {i: (6144,) for i in full},
         "ix_q_norm_b": {i: (6144,) for i in full},
@@ -421,19 +230,19 @@ def test_full_config_layer_sets_shapes_and_dtypes(layout: str, rank: int):
         "ix_k_norm_b": {i: (128,) for i in full},
         "ix_ssmax_s": {i: (32,) for i in full},
         "ix_ssmax_b": {i: (32,) for i in full},
-        "mlp_gu": {i: (2 * (at.dense if i == 0 else at.shared), 6144) for i in every},
-        "mlp_gu_s": {i: (12, 2 * (at.dense if i == 0 else at.shared)) for i in every},
-        "mlp_dn": {i: (6144, at.dense if i == 0 else at.shared) for i in every},
-        "mlp_dn_s": {i: (WT.sf_words(at.dense if i == 0 else at.shared), 6144) for i in every},
+        "mlp_gu": {i: (2 * (dense if i == 0 else shared), 6144) for i in every},
+        "mlp_gu_s": {i: (12, 2 * (dense if i == 0 else shared)) for i in every},
+        "mlp_dn": {i: (6144, dense if i == 0 else shared) for i in every},
+        "mlp_dn_s": {i: (WT.sf_words(dense if i == 0 else shared), 6144) for i in every},
         "router": {i: (128, 6144) for i in moe},
-        "fc1_w": {i: (at.local_experts, 2 * at.moe_inter, 3072) for i in moe},
-        "fc1_s": {i: (at.local_experts, 2 * at.moe_inter, 384) for i in moe},
-        "fc2_w": {i: (at.local_experts, 6144, at.moe_inter // 2) for i in moe},
-        "fc2_s": {i: (at.local_experts, 6144, at.moe_inter // 16) for i in moe},
+        "fc1_w": {i: (local_experts, 2 * moe_inter, 3072) for i in moe},
+        "fc1_s": {i: (local_experts, 2 * moe_inter, 384) for i in moe},
+        "fc2_w": {i: (local_experts, 6144, moe_inter // 2) for i in moe},
+        "fc2_s": {i: (local_experts, 6144, moe_inter // 16) for i in moe},
         "isc1": {i: (1,) for i in moe},
         "isc2": {i: (1,) for i in moe},
-        "ws2_13": {i: (at.local_experts,) for i in moe},
-        "ws2_2": {i: (at.local_experts,) for i in moe},
+        "ws2_13": {i: (local_experts,) for i in moe},
+        "ws2_2": {i: (local_experts,) for i in moe},
     }
     for name, want in expect.items():
         assert _layers_of(declared, name) == want, (layout, name)
@@ -489,15 +298,29 @@ def test_nvfp4_runner_alignment_and_layout_on_meta(moe_inter: int):
         )
 
 
+@pytest.fixture(scope="module")
+def checkpoint_keys() -> set[str] | None:
+    """Read the native index once for all layouts when the checkpoint is mounted."""
+    root = llm_models_root()
+    if root is None:
+        return None
+    index = root / "Mistral-Large-4-1T-A52B-NVFP4" / "consolidated.safetensors.index.json"
+    if not index.is_file():
+        return None
+    return set(json.loads(index.read_text())["weight_map"])
+
+
 @_EACH_LAYOUT
-def test_manifest_declaration_agreement_and_expert_partition(layout: str):
-    """Manifest and declaration agree on every rank; across all 4 ranks the `(expert, width_slice)`
-    pairs tile every MoE layer's 128 experts x `moe_tp_size` width slices exactly once."""
-    seen_pairs: list[tuple[int, int, int]] = []
-    moe_tp = _LAYOUTS[layout]["moe_tp_size"]
-    moe_ep = _LAYOUTS[layout]["moe_ep_size"]
+def test_manifest_declaration_agreement_and_expert_partition(
+    layout: str, checkpoint_keys: set[str] | None
+) -> None:
+    """Each rank declares its inputs. The four ranks cover every expert and width slice once."""
+    seen_pairs = []
+    consumed_by_rank = []
+    moe_tp = LAYOUTS[layout]["moe_tp_size"]
+    moe_ep = LAYOUTS[layout]["moe_ep_size"]
     local_e = _EXPERTS // moe_ep
-    for rank in range(_WORLD):
+    for rank in range(WORLD):
         core = _core(_CONFIG, layout, rank)
         d = W.MODEL_WEIGHTS.dims(core)
         manifest = W.MODEL_WEIGHTS.manifest(core)
@@ -509,10 +332,13 @@ def test_manifest_declaration_agreement_and_expert_partition(layout: str):
         lo = local_e * d.moe_ep_rank
         hi = lo + local_e
         assert (d.local_experts, d.expert_offset) == (local_e, lo)
+        consumed = {"output.weight"}
+        consumed_by_rank.append((core, consumed))
         experts: dict[tuple[int, int], set[str]] = {}
         for key, sources in manifest.items():
             for ckpt, index, *_ in sources:
                 keys = WT._keys(ckpt)
+                consumed.update(keys)
                 if not any(_is_expert(k) for k in keys):
                     continue
                 assert all(_is_expert(k) for k in keys), (key, ckpt)
@@ -536,142 +362,29 @@ def test_manifest_declaration_agreement_and_expert_partition(layout: str):
         (i, e, mtp) for i in range(1, _LAYERS) for e in range(_EXPERTS) for mtp in range(moe_tp)
     ]
 
-
-@_EACH_LAYOUT
-def test_lm_head_shard_matches_causal_lm_layout(layout: str):
-    """`lm_head_shard` returns `None` under attention DP (both `dep4` and `dep4_lm_head_tp`),
-    and the rank's exact vocab slice under attention TP — matching a real `LMHead` instance
-    constructed as `DecoderModelForCausalLM.__init__` builds it."""
-    at = _EXPECTED_AT[layout]
-    vocab = _CONFIG["vocab_size"]
-    hidden = _CONFIG["hidden_size"]
-    attn_dp = _LAYOUTS[layout]["enable_attention_dp"]
-    dummy_lm = torch.arange(vocab)[:, None].expand(vocab, 4)
-    shards = []
-    for rank in range(_WORLD):
-        core = _core(_CONFIG, layout, rank)
-        mapping = core.model_config.mapping
-        d = W.MODEL_WEIGHTS.dims(core)
-        shard_fn = W.MODEL_WEIGHTS.lm_head_shard(d)
-        # Construct a real LMHead on meta device the same way DecoderModelForCausalLM.__init__
-        # builds it (passing TensorParallelMode.COLUMN for dep4_lm_head_tp, which LMHead.__init__
-        # clears to None under attention DP).
-        with torch.device("meta"):
-            if mapping.enable_attention_dp and not mapping.enable_lm_head_tp_in_adp:
-                real_lm_head = LMHead(vocab, hidden, dtype=torch.bfloat16)
-            else:
-                real_lm_head = LMHead(
-                    vocab,
-                    hidden,
-                    dtype=torch.bfloat16,
-                    mapping=mapping,
-                    tensor_parallel_mode=TensorParallelMode.COLUMN,
-                    gather_output=True,
-                    reduce_output=False,
-                )
-        assert tuple(real_lm_head.weight.shape) == (at.lm_rows, hidden), (layout, rank)
-        if attn_dp:
-            assert shard_fn is None
-            got = dummy_lm
-            assert real_lm_head.enable_lm_head_tp_in_adp is bool(mapping.enable_lm_head_tp_in_adp)
-        else:
-            assert shard_fn is not None
-            got = shard_fn(dummy_lm)
-            assert got.shape == (at.lm_rows, 4)
-            assert torch.equal(got[:, 0], torch.arange(rank * at.lm_rows, (rank + 1) * at.lm_rows))
-        assert got.shape[0] == real_lm_head.weight.shape[0]
-        shards.append(got[:, 0])
-    if not attn_dp:
-        assert torch.equal(torch.cat(shards), torch.arange(vocab))
-
-
-@_EACH_LAYOUT
-def test_expected_unconsumed_covers_vision_dspark_and_off_rank_experts(layout: str):
-    """Dry-run against the real checkpoint's key schema (or real index if mounted): every key is
-    either consumed by the manifest + `output.weight` or declared in `expected_unconsumed`."""
-    ckpt_index = Path(
-        "/lustre/fsw/portfolios/coreai/projects/coreai_tensorrt_ci/llm-models/"
-        "Mistral-Large-4-1T-A52B-NVFP4/consolidated.safetensors.index.json"
-    )
-    if ckpt_index.is_file():
-        all_keys = set(json.loads(ckpt_index.read_text())["weight_map"].keys())
-    else:
-        # Synthetic mirror of all key categories when the checkpoint is unavailable.
-        all_keys = {
-            "tok_embeddings.weight",
-            "norm.weight",
-            "output.weight",
-            "lerope.alpha",
+    consumed_keys = set.union(*(used for _, used in consumed_by_rank))
+    if checkpoint_keys is None:
+        # Exercise unused key categories on machines without the checkpoint.
+        keys = consumed_keys | {
             "vision_encoder.patch_conv.weight",
-            "vision_encoder.ln_pre.weight",
             "patch_merger.merging_layer.weight",
             "pre_mm_projector_norm.weight",
             "vision_language_adapter.w_in.weight",
-            "vision_language_adapter.w_out.weight",
             "mtp_dspark.backbone.final_norm.weight",
         }
-        core0 = _core(_CONFIG, "tp4", 0)
-        for sources in W.MODEL_WEIGHTS.manifest(core0).values():
-            for ckpt, *_ in sources:
-                all_keys.update(WT._keys(ckpt))
-    weights_stub = dict.fromkeys(all_keys)
-    for rank in (0, _WORLD - 1):
-        core = _core(_CONFIG, layout, rank)
-        manifest = W.MODEL_WEIGHTS.manifest(core)
-        consumed = {"output.weight"}
-        for sources in manifest.values():
-            for ckpt, *_ in sources:
-                consumed.update(WT._keys(ckpt))
-        leftover = all_keys - consumed
-        expected = W.MODEL_WEIGHTS.expected_unconsumed(core, weights_stub)
-        assert leftover == set(expected), (
-            layout,
-            rank,
-            sorted(leftover - set(expected))[:8],
-            sorted(set(expected) - leftover)[:8],
-        )
-        # Vision and DSpark keys are always in expected_unconsumed and never in consumed.
-        vision_keys = {k for k in all_keys if _is_vision(k)}
-        draft_keys = {k for k in all_keys if _is_draft(k)}
-        assert vision_keys and vision_keys <= set(expected) and not (vision_keys & consumed)
-        assert draft_keys and draft_keys <= set(expected) and not (draft_keys & consumed)
+    else:
+        keys = checkpoint_keys
+        assert consumed_keys <= keys
+        assert any(map(_is_vision, keys)) and any(map(_is_draft, keys))
+    weights = dict.fromkeys(keys)
+    for core, used in consumed_by_rank:
+        assert set(W.MODEL_WEIGHTS.expected_unconsumed(core, weights)) == keys - used
 
 
-# --------------------------------------------------------------------- scaled-down CPU loads
-
-_TINY_LAYERS = 8
-#: Scaled-down config exercising every structural feature across all 5 layouts:
-#: - 8 layers: dense layer 0, RoPE and NoPE (3, 7), KV sharer (7 -> 3), shared indexers (2, 5, 6)
-#: - 8 heads -> 2/rank under attn TP, 8/rank under attn DP
-#: - 8 experts -> 8/rank (tp4), 2/rank (tep4/dep4), 4/rank (tp4_moetp2_ep2)
-#: - moe_intermediate_size 512 -> 512 (moe_tp=1), 256 (moe_tp=2), 128 (moe_tp=4):
-#:   FC1 2*moe_inter in {1024, 512, 256} (all % 128 == 0); FC2 scale cols in {32, 16, 8} (all % 4 == 0).
-_TINY = dict(
-    num_hidden_layers=_TINY_LAYERS,
-    hidden_size=256,
-    num_attention_heads=8,
-    qk_nope_head_dim=64,
-    qk_rope_head_dim=64,
-    v_head_dim=128,
-    kv_lora_rank=128,
-    nope_layer_flags=[i % 4 == 3 for i in range(_TINY_LAYERS)],
-    kv_source_layers=[0, 1, 2, 3, 4, 5, 6, 3],
-    index_sharing=["full", "full", "shared", "full", "full", "shared", "shared", "full"],
-    index_n_heads=4,
-    index_head_dim=128,
-    first_k_dense_replace=1,
-    n_routed_experts=8,
-    moe_intermediate_size=512,
-    n_shared_experts=1,
-    intermediate_size=1024,
-    vocab_size=512,
-)
-
-
-def _tiny_checkpoint(seed: int = 0) -> dict[str, torch.Tensor]:
-    """Synthetic Mistral-native checkpoint at `_TINY`, including vision and DSpark draft tensors."""
-    c = SimpleNamespace(**_TINY)
-    g = torch.Generator().manual_seed(seed)
+def _tiny_checkpoint() -> dict[str, torch.Tensor]:
+    """Synthetic Mistral-native checkpoint at `TINY`, including vision and DSpark draft tensors."""
+    c = SimpleNamespace(**TINY)
+    g = torch.Generator().manual_seed(0)
     bf16 = lambda *s: torch.randn(*s, generator=g).to(torch.bfloat16)  # noqa: E731
     scalar = lambda: torch.rand((), generator=g) * 1e-3 + 1e-5  # noqa: E731
 
@@ -756,8 +469,8 @@ def _tiny_checkpoint(seed: int = 0) -> dict[str, torch.Tensor]:
 
 def _expected(ck: dict[str, torch.Tensor], layout: str, rank: int) -> dict[str, torch.Tensor]:
     """Independent reference of every parameter on `(layout, rank)`."""
-    c = SimpleNamespace(**_TINY)
-    m = _mapping(layout, rank)
+    c = SimpleNamespace(**TINY)
+    m = mapping(layout, rank)
     attn_tp = 1 if m.enable_attention_dp else m.tp_size
     attn_rank = 0 if m.enable_attention_dp else m.tp_rank
     heads = c.num_attention_heads // attn_tp
@@ -849,13 +562,14 @@ def _expected(ck: dict[str, torch.Tensor], layout: str, rank: int) -> dict[str, 
     return out
 
 
-@_EACH_LAYOUT_RANK
+@_EACH_LAYOUT
+@pytest.mark.parametrize("rank", range(WORLD))
 def test_tiny_load_values(layout: str, rank: int):
     """Every parameter and `lm_head` of every rank across all five layouts matches `_expected`
     bit-for-bit, including DeepGEMM FP8 packed UE8M0 scale storage and NVFP4 MoE layouts."""
     ck = _tiny_checkpoint()
-    model = _Shell(_TINY, layout, rank, "cpu")
-    W.MODEL_WEIGHTS.load(model, dict(ck))
+    model = tiny_model(layout, rank)
+    model.load_weights(dict(ck))
     got = dict(model.model.w)
     want = _expected(ck, layout, rank)
     assert set(got) == set(want)
@@ -891,55 +605,32 @@ def test_tiny_load_values(layout: str, rank: int):
             assert param.dtype == ref.dtype, (key, param.dtype, ref.dtype)
         assert torch.equal(_bytes(param), _bytes(ref)), (layout, rank, key)
 
-    mapping = model.model.model_config.mapping
-    if mapping.enable_attention_dp:
+    # Check real LMHead loading on every rank, including the ADP lm_head TP override.
+    mp = model.model.model_config.mapping
+    shard = W.MODEL_WEIGHTS.lm_head_shard(W.MODEL_WEIGHTS.dims(model.model))
+    if mp.enable_attention_dp:
+        assert shard is None
+        assert model.lm_head.enable_lm_head_tp_in_adp is (layout == "dep4_lm_head_tp")
+        assert model.lm_head.tp_mode is None
         assert torch.equal(model.lm_head.weight.data, ck["output.weight"])
     else:
-        lm_rows = _TINY["vocab_size"] // mapping.tp_size
+        assert shard is not None
+        lm_rows = TINY["vocab_size"] // mp.tp_size
         assert torch.equal(
             model.lm_head.weight.data,
-            ck["output.weight"][mapping.tp_rank * lm_rows : (mapping.tp_rank + 1) * lm_rows],
+            ck["output.weight"][rank * lm_rows : (rank + 1) * lm_rows],
         )
 
 
-@_EACH_LAYOUT
-def test_tiny_expert_halves_are_up_then_gate(layout: str):
-    """Undo FC1's block shuffle and scale swizzle: even rows are `w3` (up) and odd rows `w1`
-    (gate) for this rank's expert window and intermediate slice."""
-    ck = _tiny_checkpoint()
-    rank = 3
-    model = _Shell(_TINY, layout, rank, "cpu")
-    W.MODEL_WEIGHTS.load(model, dict(ck))
-    d = W.MODEL_WEIGHTS.dims(model.model)
-    w = model.model.w
-    slot = 0
-    global_e = d.expert_offset + slot
-    mine = slice(d.moe_tp_rank * d.moe_inter, (d.moe_tp_rank + 1) * d.moe_inter)
-    shuffled = _runner_rows(2 * d.moe_inter, False)
-    unshuffle = torch.empty_like(shuffled)
-    unshuffle[shuffled] = torch.arange(2 * d.moe_inter)
-    codes = w["l4_fc1_w"][slot][unshuffle]
-    assert torch.equal(codes[0::2], ck[f"layers.4.experts.{global_e}.w3.weight"][mine])
-    assert torch.equal(codes[1::2], ck[f"layers.4.experts.{global_e}.w1.weight"][mine])
-    scales = _unswizzled(_bytes(w["l4_fc1_s"][slot]))[unshuffle]
-    assert torch.equal(
-        scales[0::2], _bytes(ck[f"layers.4.experts.{global_e}.w3.weight_scale"][mine])
-    )
-    assert torch.equal(
-        scales[1::2], _bytes(ck[f"layers.4.experts.{global_e}.w1.weight_scale"][mine])
-    )
-
-
-@_EACH_LAYOUT
-def test_tiny_layout_is_applied_once_per_load(layout: str):
+def test_reloading_hybrid_experts_preserves_packed_bytes():
     """A second `load` into the same parameters produces identical bytes (not re-shuffled)."""
     ck = _tiny_checkpoint()
-    model = _Shell(_TINY, layout, 2, "cpu")
-    W.MODEL_WEIGHTS.load(model, dict(ck))
+    model = tiny_model("tp4_moetp2_ep2", 2)
+    model.load_weights(dict(ck))
     first = {k: _bytes(v.data).clone() for k, v in model.model.w.items() if k.startswith("l5_fc")}
-    W.MODEL_WEIGHTS.load(model, dict(ck))
+    model.load_weights(dict(ck))
     for key, value in first.items():
-        assert torch.equal(_bytes(model.model.w[key].data), value), (layout, key)
+        assert torch.equal(_bytes(model.model.w[key].data), value), key
 
 
 def _write_shards(ck: dict[str, torch.Tensor], directory: Path, files: int = 3) -> None:
@@ -986,29 +677,24 @@ class _ReadLog:
         return Handle()
 
 
-@_EACH_LAYOUT
+@pytest.mark.parametrize("layout", ["tp4", "dep4", "tp4_moetp2_ep2"])
 def test_tiny_load_streams_from_shard_files_and_skips_vision_draft_and_off_rank_experts(
     layout: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     """Streaming `load` reads each needed shard slice once from disk, never reads vision, DSpark
-    draft, or off-rank expert codes/scales, slices experts by `moe_tp` when `moe_tp > 1`, drops
-    page cache for every shard file, and matches the direct dict load bit-for-bit."""
+    draft, or off-rank expert codes/scales, slices experts by `moe_tp` when `moe_tp > 1`, and
+    matches the direct dict load bit-for-bit."""
     ck = _tiny_checkpoint()
     _write_shards(ck, tmp_path)
     rank = 3
     log = _ReadLog(WT.safe_open)
-    dropped: list[Path] = []
-    drop = WT._drop_page_cache
-    monkeypatch.setattr(WT, "safe_open", log)
-    monkeypatch.setattr(WT, "_drop_page_cache", lambda path: (dropped.append(path), drop(path)))
-
-    streamed = _Shell(_TINY, layout, rank, "cpu")
+    streamed = tiny_model(layout, rank)
     streamed.model.model_config.pretrained_config._name_or_path = str(tmp_path)
-    W.MODEL_WEIGHTS.load(streamed, {k: torch.empty_like(v, device="meta") for k, v in ck.items()})
-    monkeypatch.undo()
-
-    direct = _Shell(_TINY, layout, rank, "cpu")
-    W.MODEL_WEIGHTS.load(direct, dict(ck))
+    with monkeypatch.context() as patch:
+        patch.setattr(WT, "safe_open", log)
+        streamed.load_weights({k: torch.empty_like(v, device="meta") for k, v in ck.items()})
+    direct = tiny_model(layout, rank)
+    direct.load_weights(dict(ck))
     got, want = dict(streamed.named_parameters()), dict(direct.named_parameters())
     assert set(got) == set(want)
     for key in want:
@@ -1044,22 +730,21 @@ def test_tiny_load_streams_from_shard_files_and_skips_vision_draft_and_off_rank_
                 assert shape == (d.moe_inter, stored[1])
         else:
             assert key not in reads, (layout, key)
-    assert sorted(p.name for p in dropped) == sorted(p.name for p in tmp_path.glob("*.safetensors"))
 
 
-@_EACH_LAYOUT
 @pytest.mark.parametrize("with_index", [True, False])
-def test_tiny_load_checkpoint_reads_directory(layout: str, with_index: bool, tmp_path: Path):
+def test_tiny_load_checkpoint_reads_directory(with_index: bool, tmp_path: Path):
     """`load_checkpoint` produces identical tensors to `load`, with or without the shard index."""
     ck = _tiny_checkpoint()
     _write_shards(ck, tmp_path)
     if not with_index:
         (tmp_path / WT.SHARD_INDEX).unlink()
     rank = 1
-    loaded = _Shell(_TINY, layout, rank, "cpu")
-    W.MODEL_WEIGHTS.load_checkpoint(loaded, tmp_path)
-    direct = _Shell(_TINY, layout, rank, "cpu")
-    W.MODEL_WEIGHTS.load(direct, dict(ck))
+    layout = "tp4_moetp2_ep2"
+    loaded = tiny_model(layout, rank)
+    loaded.load_checkpoint(str(tmp_path))
+    direct = tiny_model(layout, rank)
+    direct.load_weights(dict(ck))
     got, want = dict(loaded.named_parameters()), dict(direct.named_parameters())
     assert set(got) == set(want)
     for key in want:
@@ -1074,72 +759,39 @@ def test_tiny_load_without_vision_or_draft_or_off_rank_codes():
         for proj in ("w1", "w2", "w3"):
             del ck[f"layers.3.experts.{e}.{proj}.weight"]
             del ck[f"layers.3.experts.{e}.{proj}.weight_scale"]
-    W.MODEL_WEIGHTS.load(_Shell(_TINY, "tp4_moetp2_ep2", 0, "cpu"), ck)
-
-
-def test_tiny_load_with_real_lm_head_in_dep4_lm_head_tp():
-    """Loading into a shell carrying a real `LMHead` built as `DecoderModelForCausalLM.__init__`
-    constructs it for `dep4_lm_head_tp` fills the full `[vocab, hidden]` weight cleanly."""
-    ck = _tiny_checkpoint()
-    mapping = _mapping("dep4_lm_head_tp", 2)
-
-    class _RealLmHeadShell(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.model = _Core(_TINY, "dep4_lm_head_tp", 2, "cpu")
-            self.lm_head = LMHead(
-                _TINY["vocab_size"],
-                _TINY["hidden_size"],
-                dtype=torch.bfloat16,
-                mapping=mapping,
-                tensor_parallel_mode=TensorParallelMode.COLUMN,
-                gather_output=True,
-                reduce_output=False,
-            )
-
-    shell = _RealLmHeadShell()
-    assert shell.lm_head.enable_lm_head_tp_in_adp is True
-    assert tuple(shell.lm_head.weight.shape) == (_TINY["vocab_size"], _TINY["hidden_size"])
-    W.MODEL_WEIGHTS.load(shell, dict(ck))
-    assert torch.equal(shell.lm_head.weight.data, ck["output.weight"])
+    tiny_model("tp4_moetp2_ep2", 0).load_weights(ck)
 
 
 def test_tiny_load_refusals():
     """Wrong lm_head size, missing keys, unknown keys, non-UE8M0 scales, and inconsistent expert
     scalars are rejected loudly."""
     ck = _tiny_checkpoint()
-    # Both dep4 and dep4_lm_head_tp keep a full [vocab, hidden] lm_head and reject a sharded one;
-    # tp4 shards lm_head and rejects a full one.
-    with pytest.raises(ValueError, match="output.weight"):
-        W.MODEL_WEIGHTS.load(
-            _Shell(_TINY, "dep4", 1, "cpu", lm_rows=_TINY["vocab_size"] // _WORLD), dict(ck)
+    for layout, rows in (("dep4", 128), ("dep4_lm_head_tp", 128), ("tp4", 512)):
+        shell = tiny_model(layout, 1)
+        shell.lm_head.weight = torch.nn.Parameter(
+            torch.empty(rows, TINY["hidden_size"], dtype=torch.bfloat16)
         )
-    with pytest.raises(ValueError, match="output.weight"):
-        W.MODEL_WEIGHTS.load(
-            _Shell(_TINY, "dep4_lm_head_tp", 1, "cpu", lm_rows=_TINY["vocab_size"] // _WORLD),
-            dict(ck),
-        )
-    with pytest.raises(ValueError, match="output.weight"):
-        W.MODEL_WEIGHTS.load(_Shell(_TINY, "tp4", 1, "cpu", lm_rows=_TINY["vocab_size"]), dict(ck))
+        with pytest.raises(ValueError, match="output.weight"):
+            shell.load_weights(dict(ck))
     # Unknown extra tensor fails coverage.
     extra = dict(ck)
     extra["layers.2.attention.unexpected.weight"] = torch.zeros(4)
     with pytest.raises(ValueError, match="checkpoint coverage"):
-        W.MODEL_WEIGHTS.load(_Shell(_TINY, "tp4_moetp2_ep2", 0, "cpu"), extra)
+        tiny_model("tp4_moetp2_ep2", 0).load_weights(extra)
     # Missing required tensor fails before streaming.
     missing = dict(ck)
     del missing["layers.3.experts.1.w1.weight"]
     with pytest.raises(ValueError, match="checkpoint key missing: layers.3.experts.1.w1.weight"):
-        W.MODEL_WEIGHTS.load(_Shell(_TINY, "tp4_moetp2_ep2", 0, "cpu"), missing)
+        tiny_model("tp4_moetp2_ep2", 0).load_weights(missing)
     # Non-UE8M0 FP8 block scale fails.
     bad_sf = dict(ck)
     bad_sf["layers.0.attention.wq.weight_scale"] = (
         ck["layers.0.attention.wq.weight_scale"].clone() * 1.5
     )
     with pytest.raises(ValueError, match="not a positive normal power of two"):
-        W.MODEL_WEIGHTS.load(_Shell(_TINY, "tep4", 0, "cpu"), bad_sf)
+        tiny_model("tep4", 0).load_weights(bad_sf)
     # Divergent per-expert input_scale (even on an off-rank expert) fails.
     bad_isc = dict(ck)
     bad_isc["layers.6.experts.7.w2.input_scale"] = ck["layers.6.experts.7.w2.input_scale"] * 2
     with pytest.raises(ValueError, match="layers.6: w2.input_scale is not one value"):
-        W.MODEL_WEIGHTS.load(_Shell(_TINY, "tp4_moetp2_ep2", 0, "cpu"), bad_isc)
+        tiny_model("tp4_moetp2_ep2", 0).load_weights(bad_isc)

@@ -103,6 +103,13 @@ def _target_cells() -> Dict[str, Tuple[Any, ...]]:
     # over four. A run certifies the group size it is launched at.
     ergo = dict(trailing=(8192,), dtype=torch.bfloat16, sizes=None)
     return {
+        "mistral_large4/mistral_large_4_nvfp4__sm_10x__default": tuple(
+            Cell(
+                why=f"ML4 DEP4 {'decode' if rows <= 16 else 'prefill'}, {rows} padded rows per rank",
+                spec=dict(rows=rows, trailing=(6144,), dtype=torch.bfloat16, sizes=None),
+            )
+            for rows in (1, 2, 3, 4, 5, 8, 13, 16, 2048, 8192, 32768)
+        ),
         "ergo/ergo_mxfp4__sm_103__default": (
             Cell(
                 why="ergo attention DP, decode: one row per rank, hidden 8192",

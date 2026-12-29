@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Deterministic rank inputs used by the catalog and target-local collective tests."""
+"""Deterministic rank inputs used by the catalog collective tests."""
 
 from typing import Sequence, Tuple
 

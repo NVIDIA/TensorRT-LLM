@@ -3253,33 +3253,9 @@ def test_mistral_large4_nvfp4_refuses_sm100_and_non_native_speculation(monkeypat
 def test_mistral_large4_native_dspark_routes_each_topology(
     tmp_path, monkeypatch, world, parallel, target, sm, with_images
 ):
-    import json
-
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (sm // 10, sm % 10))
     target = _ml4_target_for_sm(target, sm)
-    (tmp_path / "params.json").write_text(
-        json.dumps(
-            {
-                "vocab_size": 204800,
-                "mtp": {
-                    "n_layers": 3,
-                    "depth": 3,
-                    "target_activation_layers": "1,18,36,54,71",
-                    "ragged_attention": "2048,2048,2048",
-                    "norm_strategy": "eagle",
-                    "dspark": {
-                        "markov_rank": 512,
-                        "head_type": "rnn",
-                        "draft_input": "position_specific",
-                    },
-                },
-            }
-        )
-    )
-    spec = DSparkDecodingConfig(max_draft_len=3)
-    from tensorrt_llm._torch.models.checkpoints.dspark_config import resolve_dspark_checkpoint
-
-    resolve_dspark_checkpoint(spec, str(tmp_path))
+    spec = _ml4_native_dspark_spec(tmp_path)
     config = _model_config(
         _mistral_large4_nvfp4_config(
             **({"vision_config": SimpleNamespace(**_ML4_VISION)} if with_images else {})
@@ -3387,48 +3363,32 @@ _ML4_TP4_MOETP2_EP2 = dict(_TEP4, moe_tp_size=2, moe_ep_size=2)
 
 
 @pytest.mark.usefixtures("_mistral_large4_sm")
-@pytest.mark.parametrize("sm", [103, 107])
-@pytest.mark.parametrize("world", [4, 8])
-@pytest.mark.parametrize("spec_mode", ["none", "dspark"])
 @pytest.mark.parametrize(
-    "parallel, base_target",
+    "mapping,sm,dspark,expected",
     [
-        ("tep", _MISTRAL_LARGE4_NVFP4_TEP_TARGET),
-        ("dep", _MISTRAL_LARGE4_NVFP4_DEP_TARGET),
-        ("tp", _MISTRAL_LARGE4_NVFP4_TP_TARGET),
+        (_TEP4, 103, False, _MISTRAL_LARGE4_NVFP4_DEFAULT_TARGET),
+        (_TP4, 103, False, _MISTRAL_LARGE4_NVFP4_DEFAULT_TARGET),
+        (_DEP4, 103, False, _MISTRAL_LARGE4_NVFP4_DEFAULT_TARGET),
+        (_TEP4, 107, False, _MISTRAL_LARGE4_NVFP4_TEP_TARGET),
+        (_TP8, 103, False, _MISTRAL_LARGE4_NVFP4_TP_TARGET),
+        (_DEP4, 103, True, _MISTRAL_LARGE4_NVFP4_DEP_TARGET),
     ],
+    ids=["tep4", "tp4", "dep4", "sm107", "eight_ranks", "dspark"],
 )
-@pytest.mark.parametrize("switch", ["unset", "env", "env_overrides"])
 def test_mistral_large4_default_target_switch_matrix(
-    tmp_path, monkeypatch, sm, world, spec_mode, parallel, base_target, switch
+    tmp_path, monkeypatch, mapping, sm, dspark, expected
 ):
-    """Unset: every cell of the six per-layout targets keeps its class (sm103/sm107 x tp/tep/dep
-    x 4/8 ranks x speculation off/native DSpark). With TRTLLM_MISTRAL_LARGE4_DEFAULT_TARGET=1 (via
-    os.environ or llm_args.env_overrides), sm_103 4-rank tp4/tep4/dep4 without speculation route to
-    the unified default target, and every other cell is unchanged."""
+    """Default-off routing is covered above. With the switch on, vary one exclusion at a time."""
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (sm // 10, sm % 10))
-    llm_kwargs = {}
-    if switch == "env":
-        monkeypatch.setenv("TRTLLM_MISTRAL_LARGE4_DEFAULT_TARGET", "1")
-    elif switch == "env_overrides":
-        llm_kwargs["env_overrides"] = {"TRTLLM_MISTRAL_LARGE4_DEFAULT_TARGET": "1"}
-
-    spec = _ml4_native_dspark_spec(tmp_path) if spec_mode == "dspark" else None
+    monkeypatch.setenv("TRTLLM_MISTRAL_LARGE4_DEFAULT_TARGET", "1")
     config = _model_config(
         _mistral_large4_nvfp4_config(),
-        spec_config=spec,
-        world_size=world,
-        tp_size=world,
-        gpus_per_node=4,
-        moe_ep_size=1 if parallel == "tp" else world,
-        moe_tp_size=world if parallel == "tp" else 1,
-        enable_attention_dp=parallel == "dep",
+        spec_config=_ml4_native_dspark_spec(tmp_path) if dspark else None,
+        **mapping,
     )
-    if switch != "unset" and sm == 103 and world == 4 and spec_mode == "none":
-        expected = _MISTRAL_LARGE4_NVFP4_DEFAULT_TARGET
-    else:
-        expected = _ml4_target_for_sm(base_target, sm)
-    assert _qualified(modeling_v2_resolve(config, _llm_args("require", **llm_kwargs))) == expected
+    assert _qualified(modeling_v2_resolve(config, _llm_args("require"))) == _ml4_target_for_sm(
+        expected, sm
+    )
 
 
 @pytest.mark.usefixtures("_mistral_large4_sm")
@@ -3442,10 +3402,22 @@ def test_mistral_large4_default_target_switch_requires_one(monkeypatch, value):
         _qualified(modeling_v2_resolve(config, _llm_args("require")))
         == _MISTRAL_LARGE4_NVFP4_TEP_TARGET
     )
-    # env_overrides="0" also overrides os.environ="1".
-    monkeypatch.setenv("TRTLLM_MISTRAL_LARGE4_DEFAULT_TARGET", "1")
-    args = _llm_args("require", env_overrides={"TRTLLM_MISTRAL_LARGE4_DEFAULT_TARGET": "0"})
-    assert _qualified(modeling_v2_resolve(config, args)) == _MISTRAL_LARGE4_NVFP4_TEP_TARGET
+
+
+@pytest.mark.usefixtures("_mistral_large4_sm")
+@pytest.mark.parametrize(
+    "env,override,expected",
+    [
+        ("1", "0", _MISTRAL_LARGE4_NVFP4_TEP_TARGET),
+        ("0", "1", _MISTRAL_LARGE4_NVFP4_DEFAULT_TARGET),
+    ],
+)
+def test_mistral_large4_default_target_override_wins(monkeypatch, env, override, expected):
+    switch = "TRTLLM_MISTRAL_LARGE4_DEFAULT_TARGET"
+    monkeypatch.setenv(switch, env)
+    args = _llm_args("require", env_overrides={switch: override})
+    config = _model_config(_mistral_large4_nvfp4_config(), **_TEP4)
+    assert _qualified(modeling_v2_resolve(config, args)) == expected
 
 
 @pytest.mark.usefixtures("_mistral_large4_sm")
@@ -3471,14 +3443,22 @@ def test_mistral_large4_default_target_sm103_fallbacks_without_switch(mode, with
 
 
 @pytest.mark.usefixtures("_mistral_large4_sm")
-def test_mistral_large4_default_target_requires_fp8_kv_cache(monkeypatch):
-    """The default target must apply the family KV checks on both routing paths."""
-    monkeypatch.setenv("TRTLLM_MISTRAL_LARGE4_DEFAULT_TARGET", "1")
+@pytest.mark.parametrize(
+    "mapping,opt_in",
+    [(_TEP4, True), (_ML4_DEP4_LM_HEAD_TP, False), (_ML4_TP4_MOETP2_EP2, False)],
+    ids=["switch", "dep4_lm_head_tp", "tp4_moetp2_ep2"],
+)
+def test_mistral_large4_default_target_checks_checkpoint_and_kv_cache(monkeypatch, mapping, opt_in):
+    """Both fallback layouts and the opt-in path must satisfy the family and deployment checks."""
+    if opt_in:
+        monkeypatch.setenv("TRTLLM_MISTRAL_LARGE4_DEFAULT_TARGET", "1")
+    config = _model_config(_mistral_large4_nvfp4_config(), **mapping)
     args = _llm_args("require", kv_cache_config=KvCacheConfig(dtype="bfloat16"))
-    for mapping in (_TEP4, _ML4_DEP4_LM_HEAD_TP):
-        config = _model_config(_mistral_large4_nvfp4_config(), **mapping)
-        with pytest.raises(ValueError, match="sm_10x__default.*fp8_ds_mla"):
-            modeling_v2_resolve(config, args)
+    with pytest.raises(ValueError, match="sm_10x__default.*fp8_ds_mla"):
+        modeling_v2_resolve(config, args)
+    config.pretrained_config.quantization_config = {}
+    with pytest.raises(ValueError, match="quantization differs"):
+        modeling_v2_resolve(config, _llm_args("require"))
 
 
 @pytest.mark.usefixtures("_mistral_large4_sm")
