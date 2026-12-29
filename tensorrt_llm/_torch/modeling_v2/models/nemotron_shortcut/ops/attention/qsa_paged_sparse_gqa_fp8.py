@@ -907,11 +907,12 @@ class QsaPagedSparseGqaFp8(OpWrapper):
             ),
         ),
         Cell(
-            why="E4M3 queries split over 128-key tiles, 8 query heads, 32-token pages",
+            why="E4M3 queries of 64-column heads, the narrowest of HEAD_DIMS, split over 128-key "
+            "tiles, 8 query heads, 32-token pages",
             spec=dict(
                 rows=4,
                 heads_q=8,
-                head_dim=256,
+                head_dim=64,
                 index_dim=128,
                 tokens_per_block=32,
                 pages=24,

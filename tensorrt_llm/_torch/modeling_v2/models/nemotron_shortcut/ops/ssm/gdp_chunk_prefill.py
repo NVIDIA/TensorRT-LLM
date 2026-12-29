@@ -112,6 +112,17 @@ class GdpChunkPrefill(OpWrapper):
             ),
         ),
         Cell(
+            why="258 sequences, one of them empty: the chunk tables sum the chunks of more than "
+            "256 earlier sequences in two blocks of 256 lanes",
+            spec=dict(
+                lengths=(1, 0) + (1,) * 256,
+                heads=5,
+                resumed=(False, True) * 129,
+                permuted=True,
+                **_CHECKPOINT,
+            ),
+        ),
+        Cell(
             why="one 2048-token prompt on a rank of 8-way tensor parallelism",
             spec=dict(lengths=(2048,), heads=5, resumed=(False,), large=True, **_CHECKPOINT),
         ),

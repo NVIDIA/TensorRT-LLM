@@ -5,7 +5,9 @@
 The K/V planes of several layers share one E4M3 pool, and the packed FP8 index pages are a
 view of wider rows. The test compares every byte of both buffers with the reference, so a
 stray write into another layer, another scale word or the gap shows as well as a missing one.
-A CPU test checks that the op rejects rows that race on one token and caches that overlap.
+One written row of each cell has a zero K row and another a zero V row, so each of the two
+scales takes its 1e-12 floor on its own. A CPU test checks that the op rejects rows that race
+on one token and caches that overlap.
 """
 
 from __future__ import annotations
@@ -58,8 +60,11 @@ def test_certified_cells(cell: Cell, certifying) -> None:  # noqa: F811
         req_list.extend([req_id] * count)
         pos_list.extend(range(start, start + count))
     rows = len(req_list)
-    # K and V are column slices of the fused QKV rows.
+    # K and V are column slices of the fused QKV rows. Every cell writes rows 0 and 1. Row 0
+    # has a zero K row and row 1 a zero V row, so each scale takes the 1e-12 floor on its own.
     qkv = torch.randn((rows, 4, head_dim), generator=gen, device=DEV).to(DTYPE)
+    qkv[0, 2] = 0
+    qkv[1, 3] = 0
     k, v = qkv[:, 2:3], qkv[:, 3:4]
     request_indices = torch.tensor(req_list, dtype=torch.int32, device=DEV)
     logical_positions = torch.tensor(pos_list, dtype=torch.int64, device=DEV)

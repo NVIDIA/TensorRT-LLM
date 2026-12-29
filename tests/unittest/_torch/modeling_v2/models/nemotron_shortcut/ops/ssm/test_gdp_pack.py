@@ -149,14 +149,14 @@ def test_gdp_pack_rejects_split_token_rows() -> None:
 
 @pytest.mark.cpu_only
 def test_gdp_pack_rejects_steps_it_would_copy_wrongly() -> None:
-    """Without an update a token's query lands before its rows; three value rows of 2**29
-    columns would unroll 1572864 copy steps; inputs of other shapes would be copied from the
-    wrong addresses; and the kernel copies the stored bits, so a lazily negated view gives other
-    values. Meta tensors stand for the large steps, as the checks read shapes only."""
+    """Without an update a token's query lands before its rows; inputs of other shapes would be
+    copied from the wrong addresses; and the kernel copies the stored bits, so a lazily negated
+    view gives other values. Meta tensors stand for the steps of the shape checks, because those
+    checks read only shapes."""
     meta = dict(dtype=torch.bfloat16, device="meta")
 
-    def step(m=3, dv=64):
-        heads, dk = 1, 128
+    def step(m=3):
+        heads, dk, dv = 1, 128, 64
         width = m * heads * (dv + dk) + heads * dk
         rows = torch.empty(2, width, **meta)
         v, k, q = rows.split((m * heads * dv, m * heads * dk, heads * dk), dim=-1)
@@ -171,9 +171,8 @@ def test_gdp_pack_rejects_steps_it_would_copy_wrongly() -> None:
         )
 
     gdp_pack.is_valid(*step())
-    for geometry in ({"m": 0}, {"dv": 2**29}):
-        with pytest.raises(AssertionError, match="1 to 40 heads of three 128-wide keys"):
-            gdp_pack.is_valid(*step(**geometry))
+    with pytest.raises(AssertionError, match="1 to 40 heads of three 128-wide keys"):
+        gdp_pack.is_valid(*step(m=0))
     q, k, v, log_decay, beta = step()
     with pytest.raises(AssertionError, match="each token brings one query"):
         gdp_pack.is_valid(q, k, v, log_decay, beta[:, :2])

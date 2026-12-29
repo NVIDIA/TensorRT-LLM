@@ -113,7 +113,8 @@ def _case(cell: Cell, device: str) -> tuple:
 
     q, k = randn(tokens, heads, dk).bfloat16(), randn(tokens, m, heads, dk).bfloat16()
     v = randn(tokens, m, heads, dv).bfloat16()
-    # Per-head decay rates from 1e-3 (long memory) to 10 (the clamp of the checkpoint).
+    # Per-head decay rates from 1e-3 (long memory) to 10, the largest generated rate. Each log
+    # gate is then clamped at -20, the clamp of the family's configurations (`MIN_LOG_GATE`).
     rate = torch.logspace(-3, 1, heads, device=device)
     log_decay = (-F.softplus(randn(tokens, heads)) * rate).clamp_min(-20.0)
     # The model's gate weights: the sigmoid of a BF16 projection, in BF16, which the pack widens

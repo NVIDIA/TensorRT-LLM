@@ -33,14 +33,27 @@ takes a uniform value on a grid of 2**-52. The draws come from Triton's Philox, 
 same (seed, offset) can produce a different token than the fused op. A negative top_p (rejected
 by SamplingParams) keeps the maximal tokens; the fused op keeps all.
 
-A sampled row with no finite logit, all -inf for example, has no weight. This op and its
-reference then give the one-hot of the row's argmax, the lowest index among equal maxima. The
-fused op computes such a row otherwise: its mass stays zero, and it multiplies the zero weights
-by the reciprocal of that mass.
+A sampled row whose logits are all -inf has no weight. This op and its reference then give the
+one-hot of the row's argmax, the lowest index among equal maxima. The fused op computes such a
+row otherwise: its mass stays zero, and it multiplies the zero weights by the reciprocal of that
+mass.
 
-`exact_probs` is the exponent-based FP64 reference of this op. On a row with a finite logit that
-keeps a weight, it agrees with the fused op only up to three differences: ties of exponents
-against ties of `__expf` weights, the rounding of the masses, and the top-p cut.
+This op and its reference take a NaN logit as -inf. The fused op passes a NaN logit to its
+online softmax. The total mass of the row then becomes NaN, and the argmax of a greedy row can
+differ from this op's. On a sampled row, a +inf logit is the maximum, and every exponent of the
+row is then NaN or -inf. Such a row has no weight, and this op and its reference give the
+one-hot of its argmax, the first +inf logit. If the row has no NaN, the fused op also takes +inf
+as the maximum. It then gives a +inf logit the weight `__expf(+inf - +inf)`, which is NaN.
+
+`exact_probs` is the exponent-based FP64 reference of this op, not a reference of the fused op.
+On rows whose logits are finite or -inf, with at least one finite, the known differences from
+the fused op are the following. The filters compare FP32 exponents, and min-p compares them with
+log2(min_p) rounded to FP32. The fused op compares its `__expf` weights, and min-p compares them
+with min_p itself. So one of them can keep a tied token, or a token at the min-p boundary, that
+the other drops. The masses round differently, and the top-p cut can differ. So can the argmax of
+a greedy row whose largest logit is -FLT_MAX, the lowest finite FP32 value. The fused op starts
+each running maximum at -FLT_MAX with the first index of its split. A tie keeps the earlier
+entry, so the fused op returns token 0 for such a row.
 
 At a top-p cut the kernels and the reference (`exact_probs`) can keep different tokens. The
 kernels sum FP32 weights in fixed point, and the reference sums FP64 weights. Two weights that
@@ -261,7 +274,7 @@ def exact_probs_cuts(
     greedy = float(torch.tensor(greedy_threshold, dtype=torch.float32))
     for r in range(rows):
         x = logits[r].double()
-        # A NaN logit never wins the argmax of a greedy row or of a row that keeps no weight.
+        # The argmax of a greedy row or of a row that keeps no weight takes a NaN logit as -inf.
         top = int(torch.argmax(torch.where(torch.isnan(x), torch.full_like(x, float("-inf")), x)))
         temp = float(temperatures[r])
         if temp <= greedy:
@@ -386,9 +399,14 @@ class FastTopPSm90(OpWrapper):
             spec=dict(rows=2, vocab=262272, temps=(1.0,), top_ps=(0.95,), logits="padding"),
         ),
         Cell(
-            why="banned (-inf) and NaN logits, a row of -inf only, and a greedy row with a NaN",
+            why="banned (-inf) and NaN logits, a row of -inf only, a greedy row with a NaN, and a "
+            "greedy row of -inf with a NaN at index 0",
             spec=dict(
-                rows=4, vocab=40000, temps=(1.0, 1.0, 1.0, 0.0), top_ps=(0.9,), logits="nonfinite"
+                rows=5,
+                vocab=40000,
+                temps=(1.0, 1.0, 1.0, 0.0, 0.0),
+                top_ps=(0.9,),
+                logits="nonfinite",
             ),
         ),
         Cell(

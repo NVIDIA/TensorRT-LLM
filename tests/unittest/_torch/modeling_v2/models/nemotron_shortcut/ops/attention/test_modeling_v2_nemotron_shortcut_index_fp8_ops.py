@@ -8,10 +8,12 @@ tokens it holds before the step: its rows sit at positions `past[b] + i` and eac
 over shuffled slots, `-1` past each request, and packed FP8 pages that are a view of wider
 pages, so a stray write into the gap shows.
 
-The store test compares every byte of the pages with the reference. The score test writes
-the pages itself: keys and queries are small integers and the scales are powers of two, so
-every product, sum and scale is exact and the scores are compared bitwise. An E4M3 query
-row holds one 448, which makes its per-row scale a power of two too. A request in a cell's
+The store test compares every byte of the pages with the reference. Every store cell writes
+one key row of zeros, whose scale is the 1e-12 floor. The score test writes the pages
+itself: keys and queries are small integers and the scales are powers of two, so every
+product, sum and scale is exact and the scores are compared bitwise. An E4M3 query row holds
+one 448, which makes its per-row scale a power of two too. One cell also scores a live E4M3
+query row of zeros, whose scale the floor keeps above 0, so its scores are +0. A request in a cell's
 `idle` has rows of length zero, which score nothing. An E4M3 query cell also scores a row with
 one BF16 value that E4M3 does not hold: the scores are those of the rounded query, not of the
 exact one. It also scores random keys and queries, whose FP8 dots round. Each score is then
@@ -138,8 +140,10 @@ def test_index_key_store_fp8_cells(cell: Cell, certifying) -> None:  # noqa: F81
     gen = _generator(cell)
     requests, positions, offsets, wide = _step(cell.spec, gen)
     page = _pages(wide, cell.spec["tpb"])
-    # The keys are a column slice of a wider projection.
+    # The keys are a column slice of a wider projection. Every cell writes row 0, whose key is
+    # zero: its scale is the 1e-12 floor and its E4M3 values are zero.
     projection = torch.randn(requests.numel(), DIM + 16, generator=gen, device=DEV)
+    projection[0, 16:] = 0
     keys = projection.to(DTYPE)[:, 16:]
     args = (keys, page, offsets[:, 0], SLOT_SCALE, requests, positions)
     expected = wide.clone()
@@ -228,9 +232,11 @@ def _check_noisy_scores(cell: Cell, bindings: dict, dot_units: float) -> None:
     noisy = _score_args(cell.spec, _generator(cell), integers=False)
     expected = index_scores_fp8.reference(*noisy, **bindings)
     magnitude = index_scores_fp8.reference(*_absolute(noisy), **bindings)
-    assert index_scores_fp8(*noisy, **bindings) is noisy[8]
+    # The oracles and the mask of written scores come before the call, so a call that writes
+    # into its inputs cannot move them.
     columns = torch.arange(noisy[8].shape[1], device=DEV)
     written = columns[None, :] < noisy[5][:, None]
+    assert index_scores_fp8(*noisy, **bindings) is noisy[8]
     assert torch.equal(_bits(noisy[8][~written]), _bits(expected[~written]))
     allowed = magnitude * (dot_units + (DIM + 4) * 2.0**-24)
     excess = ((noisy[8] - expected).abs() - allowed)[written]
@@ -242,6 +248,12 @@ def _check_noisy_scores(cell: Cell, bindings: dict, dot_units: float) -> None:
 def test_index_scores_fp8_cells(cell: Cell, certifying) -> None:  # noqa: F811
     certifying(index_scores_fp8)
     args = _score_args(cell.spec, _generator(cell), integers=True)
+    if cell is index_scores_fp8.CELLS[1]:
+        # A live E4M3 query row of zeros: the scale floor keeps its scale above 0, so its scores
+        # are +0. Without the floor, the kernel multiplies the row by 1/0, and SM90 clamps the NaN
+        # products to 448. Each score then takes the sign of its dot, and `_bits` tells -0 from
+        # +0. The row of 601 keys is not the longest row, which the rounding check changes.
+        args[0][1] = 0
     logits = args[8]
     bindings = _bindings(cell.spec)
     # The reference keeps the pre-fill at and past each row's length, as the op must.

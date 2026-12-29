@@ -4,7 +4,9 @@
 
 The K/V planes are strided views of a multi-layer E4M3 pool and the scales sit in packed FP8
 index pages, as `qsa_paged_kv_store_fp8` writes them. The selections mix valid tokens, -1
-padding, positions past the block table and unallocated pages; one row selects nothing.
+padding, positions past the block table and unallocated pages; one row selects nothing. In a
+cell of more than four rows, two rows that fill a prefix name request -1 and the request past
+the block table, so they select nothing either.
 
 The kernel rounds each folded weight to BF16 before the PV dot, as the BF16 op rounds its
 probabilities, and it rounds the output to BF16. A folded weight is a probability times its V
@@ -395,6 +397,12 @@ def _make_inputs(spec: Mapping[str, Any], seed: int, q_gain: float = 0.25) -> di
         selected[r, :n_valid] = torch.randint(
             0, max_pos, (n_valid,), generator=gen, dtype=torch.int32, device=DEV
         )
+    if rows > 4:
+        # Rows 2 and 3 name request -1 and the request past the block table, so they select
+        # nothing. Their first selection is position 0, in page column 0, which every request
+        # has allocated. A kernel that clamps the request index reads a live key there.
+        request_indices[2], request_indices[3] = -1, num_reqs
+        selected[2:4, 0] = 0
     return dict(
         q=q,
         k_cache=k_cache,
@@ -506,7 +514,8 @@ def _off_grid(args: dict[str, Any], seed: int) -> None:
 
 def _selected_rows(args: Mapping[str, Any]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """The page and token of each selection `[N, topk]`, 0 where it selects nothing, and
-    whether it selects a key."""
+    whether it selects a key. A row whose request does not index the block table selects
+    nothing."""
     selected, table, tpb = (
         args["selected_tokens"].long(),
         args["block_table"],
@@ -515,6 +524,7 @@ def _selected_rows(args: Mapping[str, Any]) -> tuple[torch.Tensor, torch.Tensor,
     requests = args["request_indices"].long()[:, None].expand_as(selected)
     columns = torch.div(selected, tpb, rounding_mode="floor")
     valid = (selected >= 0) & (columns < table.shape[1])
+    valid &= (requests >= 0) & (requests < table.shape[0])
     pages = torch.full_like(selected, -1)
     pages[valid] = table[requests[valid], columns[valid]].long()
     valid &= (pages >= 0) & (pages < args["v_cache"].shape[0])

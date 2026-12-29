@@ -127,9 +127,10 @@ class QsaPagedKvStoreFp8(OpWrapper):
     ARCHS = frozenset({Arch.SM_90})
     CELLS: tuple[Cell, ...] = (
         Cell(
-            why="decode rows across aligned, mid-page and unallocated (-1) positions",
+            why="decode rows of 64-column heads, the narrowest of HEAD_DIMS, across aligned, "
+            "mid-page and unallocated (-1) positions",
             spec=dict(
-                head_dim=256,
+                head_dim=64,
                 index_dim=128,
                 tokens_per_block=32,
                 pages=16,

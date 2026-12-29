@@ -468,6 +468,11 @@ class IndexScoresFp8(OpWrapper):
             spec=dict(tpb=32, rows=(4, 4, 3), past=(4500, 1023, 1), splits=2, persist=True),
         ),
         Cell(
+            why="17 persistent decode rows of 8192 and 8135 keys: on 132 SMs, 544 chunks of two "
+            "key tiles for 528 programs, so 16 programs take a second chunk",
+            spec=dict(tpb=32, rows=(1,) * 17, past=(8191,) * 16 + (8134,), splits=4, persist=True),
+        ),
+        Cell(
             why="persist asked for with 64-token pages keeps the 64-key split kernel",
             spec=dict(tpb=64, rows=(1, 1), past=(4200, 77), splits=4, persist=True),
         ),

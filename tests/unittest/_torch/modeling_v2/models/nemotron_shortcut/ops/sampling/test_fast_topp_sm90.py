@@ -29,6 +29,7 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.sampling.fast_
     fixed_point_scale,
     supports,
 )
+from tensorrt_llm._torch.pyexecutor.sampler.ops.custom import UNSEEDED_OFFSET_BASE
 
 __extra_import_path__ = ["../../../.."]
 from _validating import certifying  # noqa: E402,F401
@@ -78,6 +79,9 @@ def _inputs(cell: Cell, device) -> list:
         logits[0, ::7] = float("-inf")
         logits[1::2, 3] = float("nan")
         logits[2] = float("-inf")
+        # Greedy row 4 is -inf with a NaN at index 0. A NaN counts as -inf, so its argmax is 0.
+        logits[4] = float("-inf")
+        logits[4, 0] = float("nan")
     elif kind == "near tie":
         # FP32 rounds 2**-24 - 4 to -4, so logits 0 and 2**-24 get one exponent.
         logits = logits - 40.0
@@ -188,7 +192,8 @@ def check_tokens(tokens, probs, args, threshold=GREEDY) -> None:
     tokens, probs = tokens.cpu().long(), probs.cpu()
     logits, temps = args[0].cpu(), args[1].cpu()
     assert bool((probs.gather(1, tokens[:, None]) > 0).all()), "a token outside the kept set"
-    argmax = torch.argmax(logits.double().nan_to_num(nan=float("-inf")), -1)
+    # As in the reference, a NaN logit is -inf, and the infinities stay.
+    argmax = logits.double().masked_fill(torch.isnan(logits), float("-inf")).argmax(-1)
     greedy = temps <= threshold
     assert torch.equal(tokens[greedy], argmax[greedy])
 
@@ -289,15 +294,16 @@ def test_fast_topp_sm90_draws_follow_probs(temp: float, top_p: float) -> None:
 def test_fast_topp_sm90_draws_follow_each_rows_state() -> None:
     """Reversing the offsets of equal rows reverses their tokens, so a row's draw follows its
     (seed, offset) to any row position. Reversing distinct seeds at one offset reverses the
-    tokens too, so each row reads its own seed. The draws read the seed as well as the offset,
-    with per-row and with shared state. Under shared state the equal rows draw apart, and another
-    shared offset gives other draws."""
+    tokens too, so each row reads its own seed. A per-row offset past 32 bits gives other tokens
+    from the same probabilities. The draws read the seed as well as the offset, with per-row and
+    with shared state. Under shared state the equal rows draw apart, and another shared offset
+    gives other draws."""
     filters = _one_distribution(1.0, 0.95)
     rows = filters[0].shape[0]
     seed = torch.full((rows,), 42, dtype=torch.int64, device=DEV)
     offset = torch.arange(rows, dtype=torch.int64, device=DEV) * 7
     ws = FastTopPWorkspace(torch.device(DEV))
-    fwd, _ = fast_topp_sm90(*filters, seed, offset, GREEDY, ws, True)
+    fwd, probs = fast_topp_sm90(*filters, seed, offset, GREEDY, ws, True)
     assert fwd.unique().numel() > 1, fwd
     rev, _ = fast_topp_sm90(*filters, seed, offset.flip(0), GREEDY, ws, True)
     assert torch.equal(rev, fwd.flip(0))
@@ -309,6 +315,13 @@ def test_fast_topp_sm90_draws_follow_each_rows_state() -> None:
     assert by_seed.unique().numel() > 1, by_seed
     flipped, _ = fast_topp_sm90(*filters, seeds.flip(0), same, GREEDY, ws, True)
     assert torch.equal(flipped, by_seed.flip(0))
+    # The engine starts the offsets of unseeded draws at `UNSEEDED_OFFSET_BASE` (1 << 62). Bit 62
+    # gives other tokens from the same probabilities. A draw that read only the low 32 bits of the
+    # offset would repeat all 32 tokens. Each row repeats with at most the largest probability,
+    # 0.041, so independent draws repeat all 32 with probability below 0.041**32.
+    far, far_probs = fast_topp_sm90(*filters, seed, offset + UNSEEDED_OFFSET_BASE, GREEDY, ws, True)
+    assert torch.equal(far_probs.view(torch.int32), probs.view(torch.int32))
+    assert not torch.equal(far, fwd)
     for state_seed, state_offset in ((seed, offset), (seed[:1], offset[:1])):
         other = torch.full_like(state_seed, 43)
         first, _ = fast_topp_sm90(*filters, state_seed, state_offset, GREEDY, ws, True)
@@ -404,8 +417,9 @@ def test_fast_topp_sm90_supports_only_its_shapes() -> None:
 
     assert supports(*args(), ws, True)
     assert supports(*args(rows=4, vocab=MAX_VOCAB, dtype=torch.bfloat16, seeds=1), ws, True)
-    # The workspace holds 4 rows of 256 chunks of 2048 logits.
-    assert not supports(*args(rows=5), ws, True)
+    # The workspace holds 4 rows of 256 chunks of 2048 logits. Five rows with one Philox state
+    # exceed only that limit.
+    assert not supports(*args(rows=5, seeds=1), ws, True)
     assert not supports(*args(vocab=MAX_VOCAB + 1), ws, True)
     assert not supports(*args(seeds=3), ws, True)
     logits, temps, top_ks, top_ps, min_ps, seed, offset = args()
