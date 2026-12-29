@@ -3414,6 +3414,24 @@ std::optional<BlockKey> KvCache::committedPrefixKey(int numTokens) const
 {
     KVCM2_REJECT_IF_POISONED();
     auto const apiLock = mManager->lockShared();
+    return _committedPrefixKey(numTokens);
+}
+
+std::vector<std::optional<BlockKey>> KvCache::committedPrefixKeys(std::vector<int> const& tokenCounts) const
+{
+    KVCM2_REJECT_IF_POISONED();
+    std::vector<std::optional<BlockKey>> keys;
+    keys.reserve(tokenCounts.size());
+    auto const apiLock = mManager->lockShared();
+    for (auto const numTokens : tokenCounts)
+    {
+        keys.push_back(_committedPrefixKey(numTokens));
+    }
+    return keys;
+}
+
+std::optional<BlockKey> KvCache::_committedPrefixKey(int numTokens) const
+{
     if (mStatus == Status::CLOSED || numTokens <= 0 || numTokens % mTokensPerBlock != 0
         || numTokens > numCommittedTokens())
     {

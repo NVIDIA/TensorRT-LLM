@@ -911,17 +911,22 @@ def validate_recurrent_spec_config(
             "accepted recurrent state is not committed for this mode.")
 
 
-def get_spec_worker(spec_config,
-                    model_config,
-                    mapping,
-                    use_separate_draft_kv_cache: bool = False,
-                    key_exchange=None,
-                    spec_decode_fast_paths: bool = False):
+def get_spec_worker(
+        spec_config,
+        model_config,
+        mapping,
+        use_separate_draft_kv_cache: bool = False,
+        key_exchange=None,
+        spec_decode_fast_paths: bool = False,
+        *,
+        standalone_dspark_worker_cls: Optional[type[DSparkWorker]] = None):
     """The one-engine worker of spec_config. key_exchange: the TP key
     exchange (ll_exchange.TPKeyExchange) the linear Eagle3 / MTP-Eagle
     worker samples vocabulary-sharded logits with, or None.
     spec_decode_fast_paths: the model takes the one-engine speculative fast
-    paths (SpecDecOneEngineForCausalLM.spec_decode_fast_paths)."""
+    paths (SpecDecOneEngineForCausalLM.spec_decode_fast_paths).
+    standalone_dspark_worker_cls: the target's worker for a standalone
+    DSpark checkpoint. Other worker selections are unchanged."""
     worker_cls = resolve_spec_worker_cls(spec_config, model_config)
     if worker_cls is None:
         return None
@@ -957,6 +962,8 @@ def get_spec_worker(spec_config,
         raise ValueError(
             "use_ancestral_draft_sampling=True is not supported with a "
             "drafter embedded in the target checkpoint.")
+    if worker_cls is DSparkWorker and standalone_dspark_worker_cls is not None:
+        worker_cls = standalone_dspark_worker_cls
     return worker_cls(spec_config, mapping, use_separate_draft_kv_cache)
 
 
@@ -1016,10 +1023,9 @@ def get_draft_kv_for_metadata(spec_config, resource_manager):
         return draft
     target = resource_manager.get_resource_manager(
         ResourceManagerType.KV_CACHE_MANAGER)
-    if getattr(target, "holds_draft_layers", False) is True:
-        return None
     get_view = getattr(target, "get_draft_kv_cache_view", None)
-    return get_view() if get_view is not None else None
+    view = get_view() if get_view is not None else None
+    return None if view is target else view
 
 
 def update_spec_config_from_model_config(spec_config,

@@ -5556,12 +5556,23 @@ class GQADSparkForCausalLM(_DSparkHeadMixin, DFlashForCausalLM):
         non_causal = getattr(self.config, "sliding_window_non_causal", None)
         return non_causal is not None and not bool(non_causal)
 
+    def set_draft_projection_binder(self, binder: Callable) -> None:
+        """Shard the input projection before loading and bind the worker's kernels afterwards."""
+        if getattr(self, "fc", None) is not None:
+            raise RuntimeError("Bind the input projection before loading weights")
+        self._tp_split = True
+        self._dflash_projection_binder = binder
+
     def load_weights(self, weights: Dict, weight_mapper=None, **kwargs):
         """Take the DSpark head weights, then hand the rest to DFlash."""
         weights, _ = self._take_dspark_head_weights(weights)
         # Checked before the load so a bad row fails early; placed after it, once ``fc`` (its device) exists.
         mask_row = self._trained_mask_row(weights)
         loaded = super().load_weights(weights, weight_mapper=weight_mapper, **kwargs)
+        if self._dflash_projection_binder is not None:
+            self._dflash_ctx_kv_linear = self._dflash_projection_binder(
+                self, enable_pdl=self._dflash_attn_pdl
+            )
         if mask_row is not None:
             self.mask_token_embedding = mask_row.to(
                 device=self.fc.weight.device, dtype=self.model_config.torch_dtype

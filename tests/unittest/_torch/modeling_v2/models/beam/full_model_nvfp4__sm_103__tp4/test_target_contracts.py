@@ -51,6 +51,19 @@ def test_guided_decoder_installation() -> None:
     assert worker.guided_decoder is decoder
 
 
+@pytest.mark.parametrize("max_num_tokens", [512, 8192])
+def test_grouped_expert_token_budget(monkeypatch, max_num_tokens):
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4 import modeling
+
+    component = Mock()
+    monkeypatch.setattr(modeling, "_checkpoint_config", lambda _: ("checkpoint", {}))
+    monkeypatch.setattr(modeling, "BeamFullModelNvfp4Sm103Tp4", component)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    Target(ModelConfig(max_num_tokens=max_num_tokens))
+    assert component.call_args.kwargs["max_tokens"] == max_num_tokens
+
+
 def test_draft_position_capacity():
     from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.modeling import (
         _draft_position_capacity,
@@ -538,12 +551,15 @@ def test_rank_local_exception_reaches_agreement(layout_loader, monkeypatch, stag
         reader.close = fail
     with pytest.raises(bf16.LoadError) as exc:
         load(component, str(path))
-    assert agreements == ([False] if stage == "catalog" else [True, False])
+    preflight = stage in ("catalog", "reader")
+    assert agreements == ([False] if preflight else [True, False])
     if stage == "ordering":
         assert isinstance(exc.value.__cause__, KeyError)
     else:
         assert exc.value.__cause__ is failure
-    if stage != "catalog":
+    if preflight:
+        assert component.usable and component.load_record == {"old": True}
+    else:
         assert not component.usable and component.load_record is None
     if stage in ("ordering", "read"):
         assert reader.closed
@@ -556,6 +572,12 @@ def test_successful_load_and_peer_failure(layout_loader):
     assert component.usable and record["tensors"] == 1
     assert reader.closed and torch.equal(component.tensor("weight"), torch.ones(2))
     agreements.clear()
+
+    reader.closed = False
+    component._agree = lambda ok: False
+    with pytest.raises(bf16.LoadError, match="rejected before loading"):
+        load(component, str(path))
+    assert reader.closed and component.usable and component.load_record is record
 
     def peer_fails_completion(ok):
         agreements.append(ok)

@@ -91,9 +91,7 @@ class RankInfo:
     num_draft_layers: int = 0
     # KV dtype of those draft layers (a DataType name); None without them.
     draft_kv_dtype: Optional[str] = None
-    # The draft layers come from a manager hosting them, whose share decision
-    # compares global KV heads; their views reshard like the target's at any
-    # attention TP.
+    # Both workers must support the draft head mapping across attention TP sizes.
     draft_layers_reshard_across_tp: bool = False
     # Storage-scale exponent of a CSA2 cache's swa_fp8 SWA rows (TRTLLM_CSA2_SWA_FP8_AMAX), which
     # both peers must share; None for caches without them.
@@ -130,7 +128,7 @@ class RankInfo:
             # Preserve the wire shape for peers without shared draft layers.
             data.pop("draft_kv_dtype")
         if not self.draft_layers_reshard_across_tp:
-            # Only a hosting manager's peers need the field.
+            # Omit the capability for peers that require equal attention TP.
             data.pop("draft_layers_reshard_across_tp")
         if self.swa_fp8_scale_exponent is None:
             # Preserve the wire shape for peers without CSA2 swa_fp8 rows.
@@ -152,7 +150,7 @@ class RankInfo:
     def from_kv_cache_manager(
         cls,
         instance_name: str,
-        kv_cache_manager: KVCacheManager,
+        kv_cache_manager: "KVCacheManager | KVCacheManagerV2",
         device_id: int,
         aux_buffer_meta: Optional[AuxBufferMeta] = None,
     ) -> "RankInfo":
@@ -170,6 +168,10 @@ class RankInfo:
         # means that this rank has no local attention cache; AttentionPolicy
         # must not perform head-ratio arithmetic for such ranks.
         kv_heads_per_rank = next((h for h in kvm.num_kv_heads_per_layer if h > 0), 0)
+        # Per-layer storage can repeat one head width. The peer slices heads with a scalar width.
+        head_dim = kvm.head_dim
+        if isinstance(head_dim, (list, tuple)) and len(set(head_dim)) == 1:
+            head_dim = head_dim[0]
         # Eight is the smallest element count guaranteed to occupy whole bytes
         # for every supported sub-byte cache dtype (including NVFP4).
         bytes_for_eight_elements = get_size_in_bytes(8, kvm.dtype)
@@ -186,9 +188,10 @@ class RankInfo:
         )
         draft_layer_ids: tuple[int, ...] = ()
         draft_kv_dtype = None
-        if draft_view is kvm:
+        reshard_draft = False
+        if draft_view is not None and draft_view is kvm:
             draft_layer_ids = draft_view.draft_layer_ids
-            ignored_roles = frozenset(getattr(kvm, "get_disagg_ignored_roles", lambda: ())())
+            ignored_roles = frozenset(draft_view.get_disagg_ignored_roles())
             if ignored_roles:
                 draft_layer_ids = tuple(
                     layer
@@ -198,6 +201,9 @@ class RankInfo:
             if draft_layer_ids:
                 dtype = draft_view.get_layer_dtype(draft_layer_ids[0])
                 draft_kv_dtype = getattr(dtype, "name", str(dtype))
+                reshard_draft = draft_view.hosts_unified_draft_layers or getattr(
+                    draft_view, "draft_layers_reshard_across_tp", False
+                )
         dkv = get_dkv_layout(kvm)
         if dkv is not None and (dkv.size, dkv.rank) != (tp_size, tp_rank):
             raise ValueError(
@@ -223,7 +229,7 @@ class RankInfo:
             attention=AttentionInfo(
                 kv_heads_per_rank=kv_heads_per_rank,
                 tokens_per_block=kvm.tokens_per_block,
-                dims_per_head=kvm.head_dim,
+                dims_per_head=head_dim,
                 element_bytes=element_bytes,
                 enable_attention_dp=enable_attention_dp,
                 is_mla=kvm.kv_factor == 1,
@@ -233,8 +239,7 @@ class RankInfo:
             bounded_replay_on_generation=getattr(kvm, "bounded_replay_on_generation", False),
             num_draft_layers=len(draft_layer_ids),
             draft_kv_dtype=draft_kv_dtype,
-            draft_layers_reshard_across_tp=bool(draft_layer_ids)
-            and getattr(kvm, "hosts_unified_draft_layers", False),
+            draft_layers_reshard_across_tp=reshard_draft,
             swa_fp8_scale_exponent=getattr(kvm, "swa_fp8_scale_exponent", None),
             dkv_size=index(dkv.size) if dkv is not None else 1,
             helix_adp_local_tp=getattr(m, "helix_adp_local_tp", False) is True,
