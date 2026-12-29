@@ -267,6 +267,14 @@ def test_single_node_multi_gpu_selection(monkeypatch: pytest.MonkeyPatch, tmp_pa
     assert counts[names[1]] == counts[names[2]] == 3
     assert splits[names[1]] == splits[names[2]] == 1
     assert names[5] not in counts
+    _, splits_with_qa = tier.compute_coverage_stage_counts(
+        result.affected_stages,
+        stages,
+        index,
+        result.removed,
+        {impacted: 1000.0, "qa/stress.py::test_long": 28800.0},
+    )
+    assert splits_with_qa[names[1]] == splits_with_qa[names[2]] == 1
     src = tmp_path / "src"
     src.mkdir()
     (src / "1.yml").write_text(yaml.safe_dump({"1": [{"tests": blocks[1].tests}]}))

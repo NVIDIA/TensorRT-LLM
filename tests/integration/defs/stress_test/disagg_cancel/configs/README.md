@@ -126,6 +126,8 @@ add a new config:
    `output_length`, `injections:`, `pass_criteria:`).
 3. Add the new filename to `_MARATHON_CONFIGS` in
    `test_disagg_cancel_stress.py`.
+   Apply `pytest.mark.skip_less_device(8)` to local-launch parameters with `pytest.param`.
+   Leave external-cluster parameters without a local GPU marker.
 4. (If applicable) generate canary references for the new model and
    add the reference JSON next to this directory.
 5. Register the new test ID in

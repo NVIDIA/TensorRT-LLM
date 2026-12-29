@@ -753,8 +753,8 @@ def _avg_duration(durations: dict[str, float]) -> float:
 def _match_entry_node_ids(entry: str, durations: dict[str, float]) -> list[str]:
     """Node ids in `durations` that `entry` runs: its exact key, else its subtree; [] if unknown.
 
-    Exact node-id (with, then without, -k/-m options), else every node id under the entry's
-    target that the entry's `--ignore` options keep.
+    Match exact node ids with, then without, pytest options. Parameterized entries require an exact match.
+    Other entries include their subtree, excluding paths selected by `--ignore` options.
     """
     normalized = normalize_test_id(entry)
     # .test_durations can key an entry with its -k/-m options intact.
@@ -764,6 +764,8 @@ def _match_entry_node_ids(entry: str, durations: dict[str, float]) -> list[str]:
     if bare in durations:
         return [bare]
     target = _strip_params(bare)
+    if target != bare:
+        return []
     return [
         nid
         for nid in durations
