@@ -925,8 +925,11 @@ def run_pareto_sweep(
         "enable_chunked_prefill": spec.enable_chunked_prefill,
         "kv_cache_config": kv_cfg,
         "cuda_graph_config": {"batch_sizes": cg_batches} if spec.enable_cuda_graph else None,
-        "sparse_attention_config": _build_sparse_attention_config(spec.sparse_attention_kind),
     }
+    if spec.sparse_attention_kind is not None:
+        llm_args_kwargs["sparse_attention_config"] = _build_sparse_attention_config(
+            spec.sparse_attention_kind
+        )
     sig = inspect.signature(TorchLlmArgs)
     if "modeling_v2" in sig.parameters:
         llm_args_kwargs["modeling_v2"] = spec.modeling_v2
