@@ -85,10 +85,14 @@ A profile is what the selection rules ask about a machine:
 `ladder` is optional: the default `--ladder`, no rung above `max_gpu_per_node`. Add or edit one to
 try another allocation policy; `--ladder` overrides it for a run.
 
-**Cluster machines** are in [`core/profiles.json`](core/profiles.json). The cluster selects in a
+**Named machines** are in [`core/profiles.json`](core/profiles.json). The cluster selects in a
 CPU container before any GPU is allocated, so `--machine` names an entry there. To add one, run
 the plugin on the machine without `--machine`, and copy the `profile` of its `local.json` under the
 machine's name.
+
+Use `--machine=L40S`, `--machine=A100` or `--machine=RTX6000SE` to select for an eight-GPU node.
+Each profile uses a single rung of eight GPUs by default. The A100 profile describes the 80 GB PCIe model.
+The RTX6000SE profile describes the RTX PRO 6000 Blackwell Server Edition.
 
 Use `--machine=R100` for R100-TS2. Its driver reports `NVIDIA Graphics Device`.
 The profile uses `Graphics Device` for device name checks.
@@ -163,7 +167,7 @@ checks the selection rule directly.
 | A named machine is decided from its catalogue profile, never the collecting host: its architecture, wherever the mark sits; the SM120-family rule keeps SM121 | [`test_arch.py`](tests/test_arch.py) (13) |
 | Check device and MPI bounds on one or more nodes | [`test_gpu_count.py`](tests/test_gpu_count.py) (14) |
 | Each kept test is on its smallest rung, in the record and in exactly one list; a test above the largest rung is deselected with its reason | [`test_ladder.py`](tests/test_ladder.py) (3), [`test_largest_rung.py`](tests/test_largest_rung.py) (1) |
-| Each machine uses its default ladder and includes its profile in the record | [`test_profiles.py`](tests/test_profiles.py) (10) |
+| Each machine uses its default ladder and includes its profile in the record | [`test_profiles.py`](tests/test_profiles.py) (13) |
 | Without `--machine`, this host is the target, recorded as `local`: a saved `local.json` profile, else a probe; a bad `local.json`, or a host it cannot probe, is a usage error before collection | [`test_saved_profile.py`](tests/test_saved_profile.py) (3), [`test_local_machine.py`](tests/test_local_machine.py) (1), [`test_unprobed_host.py`](tests/test_unprobed_host.py) (1) |
 
 ## Config
