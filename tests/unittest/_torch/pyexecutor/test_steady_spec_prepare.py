@@ -29,6 +29,7 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import (
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.metadata import DecoderMetadata
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager, ResourceManagerType
+from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._torch.pyexecutor.sampler.sampler import TorchSampler
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.pyexecutor.steady_spec_prepare import (
@@ -608,8 +609,9 @@ def _same(a, b):
 
 def _step_state(preparer, inputs, attn_metadata, spec_metadata, b, t):
     """What a step hands the model: its inputs, the step buffers, every tensor and plain field of the
-    attention metadata and its KV-cache params, and the speculative metadata fields both passes set
-    (host_position_ids is read by DFlash only, which has no steady prepare)."""
+    attention metadata and its KV-cache params, and the speculative metadata fields both passes set,
+    the stored draft proposals included (host_position_ids is read by DFlash only, which has no steady
+    prepare)."""
     n = b * t
     buffers = preparer._buffers
     state = {
@@ -637,6 +639,7 @@ def _step_state(preparer, inputs, attn_metadata, spec_metadata, b, t):
         "draft_tokens",
         "real_draft_rows",
         "draft_prob_lens",
+        "draft_probs",
         "gather_ids",
     ):
         state[f"spec.{name}"] = getattr(spec_metadata, name)
@@ -719,6 +722,7 @@ def _sample_stores(sampler, stored, requests):
         ("dynamic", 1),
         ("dynamic", 8),
         ("pageable", 3),
+        ("received", 3),
     ],
 )
 def test_prepare_inputs_steady_steps_match_forced_full_passes(
@@ -726,7 +730,8 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(
 ) -> None:
     """Steady decode steps of DecoderInputPreparer on real TrtllmAttentionMetadata hand the model
     what forced full passes hand it; with steady_decode_prepare also with attention DP padding and
-    at new requests' first steps."""
+    at new requests' first steps, also where their received drafts need one-hot draft-probability
+    rows (``received``, with the model's ``steady_onehot_admission``)."""
     tokens_per_block = 16
     t = draft_len + 1
     pinned = mode != "pageable" and steady_spec_prepare.prefer_pinned()
@@ -734,9 +739,11 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(
         pytest.skip("Mixed staging requires pinned slabs")
     attention_dp = mode == "attention_dp_padded"
     opted_in = mode != "plain"
-    rejection = mode == "tp" or attention_dp or mode == "dynamic"
-    # Exercise both one-hot writes and forced acceptance on mixed batches.
-    force_accept = opted_in and draft_len > 1
+    received = mode == "received"
+    rejection = mode == "tp" or attention_dp or mode == "dynamic" or received
+    # Exercise both one-hot writes and forced acceptance on mixed batches. Received drafts verify
+    # against the one-hot rows that the join writes, which forced acceptance skips.
+    force_accept = opted_in and draft_len > 1 and not received
     first_mask = [False, True, False] if force_accept else None
     monkeypatch.setenv(FORCE_NUM_ACCEPTED_TOKENS_ENV_VAR, "2" if first_mask else "0")
 
@@ -756,6 +763,8 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(
         return np.asarray([values], dtype=np.int64)
 
     model = DummyModel(config.dtype)
+    if received:
+        model.runtime_hooks = RuntimeHooks(steady_onehot_admission=True)
     manager = KVCacheManagerV2(
         KvCacheConfig(max_tokens=2048, enable_block_reuse=False),
         tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
@@ -846,10 +855,12 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(
                 max_total_draft_tokens=draft_len,
                 runtime_draft_len=draft_len,
                 use_rejection_sampling=rejection,
-                vocab_size=16 if mode == "dynamic" else 0,
+                vocab_size=16 if mode == "dynamic" or received else 0,
             )
             if spec_metadata.vocab_size:
                 spec_metadata.prepare_rejection_sampling_buffers()
+                # Both arms start from the same proposals; the joins' one-hot rows replace them.
+                spec_metadata.draft_probs.fill_(0.5)
             arms[arm] = (preparer, attn_metadata, spec_metadata)
         # Both arms start from the same metadata buffer contents.
         steady_fields, full_fields = (vars(arms[arm][1]) for arm in ("steady", "full"))
@@ -937,6 +948,8 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(
                 if joining:
                     for request in requests:
                         request.py_batch_idx = None
+                        # A generation server receives the drafts without their distribution.
+                        request.py_needs_onehot_draft_probs = received
                 if first_mask and (step == 0 or joining):
                     # Both arms share requests. Restore the first step's mask for each arm.
                     for request, real in zip(requests, first_mask, strict=True):
@@ -1004,6 +1017,7 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(
                     copied.append(copy.called)
                     admitted.append(steady.call_args.kwargs["admit"])
                     by_row.append(stage.call_args.kwargs["rows"] is not None)
+                assert not any(request.py_needs_onehot_draft_probs for request in requests)
                 states[arm] = _step_state(
                     preparer, inputs, attn_metadata, spec_metadata, len(rows), t
                 )

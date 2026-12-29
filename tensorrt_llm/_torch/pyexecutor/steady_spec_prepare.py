@@ -1176,6 +1176,8 @@ class SteadyMtpPrepare:
         steady_decode_prepare: The model's ``steady_decode_prepare`` opt-in: the loads-first staging
             kernel, which can also read the previous step's output rows.
         numa_local_pinned_buffers: Prefer the GPU's NUMA node for the pinned input and RNG slabs.
+        admit_onehot: The model's ``steady_onehot_admission`` opt-in: admit first steps whose drafts
+            still need one-hot draft-probability rows.
     """
 
     # With stage_rng: Philox offsets between a request's consecutive rows, and the pinned ring of the step's Philox
@@ -1197,10 +1199,12 @@ class SteadyMtpPrepare:
         steady_decode_prepare: bool = False,
         graph_tokens_per_step: tuple[int, ...] = (),
         numa_local_pinned_buffers: bool = False,
+        admit_onehot: bool = False,
     ) -> None:
         self.record: SteadyMtpRecord | None = None
         self.use_mrope = use_mrope
         self.steady_decode_prepare = steady_decode_prepare
+        self.admit_onehot = admit_onehot
         max_requests = max(1, int(max_batch_size))
         # One staging-kernel BLOCK for every batch size of this engine, and its variant compiled now.
         self.block: int | None = None
@@ -1620,7 +1624,8 @@ class SteadyMtpPrepare:
             return False
         num_drafts = rec.tokens_per_step - 1
         return all(
-            self._first_step(request, num_drafts) and not request.py_needs_onehot_draft_probs
+            self._first_step(request, num_drafts)
+            and (self.admit_onehot or not request.py_needs_onehot_draft_probs)
             for request in requests[: len(rec.slots)]
         )
 

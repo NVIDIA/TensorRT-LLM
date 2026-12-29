@@ -2835,13 +2835,17 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2(
     def runtime_hooks(self) -> RuntimeHooks:
         """The built-in step-loop hooks with the latency-bound decode step's host hooks. On TP replicas the tuned
         tactics are merged across ranks: rank r and r + 8 hold the same shards and must capture the same kernels. The
-        low-latency decode also drops the sampler tail's no-op launches and writes the one-hot draft-probability rows
-        without a host sync (both bitwise the stock results)."""
+        low-latency decode also drops the sampler tail's no-op launches, writes the one-hot draft-probability rows
+        without a host sync, and stages the first decode step of a received request on the steady path (all bitwise
+        the stock results)."""
         spec_config = getattr(self, "spec_config", None)
         hooks = dataclasses.replace(step_hooks(spec_config), **decode_host_hooks(spec_config))
         if self._ll_decode:
             hooks = dataclasses.replace(
-                hooks, spec_tail_bookkeep=True, context_onehot_index_fill=True
+                hooks,
+                spec_tail_bookkeep=True,
+                context_onehot_index_fill=True,
+                steady_onehot_admission=True,
             )
         if _tp_replicas(getattr(self, "model", None)) > 1:
             hooks = dataclasses.replace(hooks, merge_tuned_tactics_across_ranks=True)

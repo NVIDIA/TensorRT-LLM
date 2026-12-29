@@ -1199,6 +1199,9 @@ class DecoderInputPreparer:
             numa_local_pinned_buffers = False
             if self.runtime_hooks.numa_local_pinned_buffers:
                 numa_local_pinned_buffers = True
+            admit_onehot = False
+            if self.runtime_hooks.steady_onehot_admission:
+                admit_onehot = True
             graph_widths = ()
             if self._config.steady_decode_prepare and spec_config.draft_len_schedule:
                 mapping = cuda_graph_runner.dynamic_draft_len_mapping or {}
@@ -1224,6 +1227,7 @@ class DecoderInputPreparer:
                 steady_decode_prepare=self._config.steady_decode_prepare,
                 stage_rng=stage_rng,
                 numa_local_pinned_buffers=numa_local_pinned_buffers,
+                admit_onehot=admit_onehot,
             )
 
     @property
@@ -1305,6 +1309,15 @@ class DecoderInputPreparer:
             steady_mtp.admit(requests)
             for request in requests:
                 request.py_batch_idx = request.py_seq_slot
+            if steady_mtp.admit_onehot:
+                # Drafts this worker did not make have no stored distribution: _build_inputs writes one-hot rows.
+                for request in requests[: len(record.slots)]:
+                    _consume_onehot_slot(request, padding_gen_slots)
+                if padding_gen_slots:
+                    logger.info_once(
+                        "Steady decode prepare admitted a first step with one-hot draft rows",
+                        key="steady_onehot_admission",
+                    )
         elif dynamic is not None:
             steady_mtp.update_dynamic(requests, dynamic)
             for request in requests[: dynamic.num_new]:

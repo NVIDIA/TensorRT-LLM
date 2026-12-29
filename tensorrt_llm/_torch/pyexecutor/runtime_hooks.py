@@ -675,6 +675,11 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine executor loop - context_onehot_index_fill: the engine's input preparation writes
     # the context one-hot draft-prob rows with index_fill_ (no host sync); model code is not on that path.
     context_onehot_index_fill: bool = False
+    # The steady decode prepare also admits a first decode step whose drafts still need one-hot draft-probability
+    # rows (drafts received from a context server), and writes those rows as a full input pass does.
+    # MV2-EXCEPTION(modelcore): engine executor loop - steady_onehot_admission: the engine's input preparation admits
+    # the step; model code is not on that path.
+    steady_onehot_admission: bool = False
     # The model's DSpark worker draws sampled Markov-head drafts through the installed ancestral block or glue
     # override even when ``use_ancestral_draft_sampling`` is unset (DSparkWorker.enable_ancestral_override, called by
     # the decoder runner on this model's spec worker only). An explicit False keeps it off.
