@@ -43,6 +43,7 @@ from tensorrt_llm.serve.coordinator_auth import CoordinatorSession
 from tensorrt_llm.serve.metadata_server import JsonDictionary
 from tensorrt_llm.serve.openai_protocol import (ChatCompletionRequest,
                                                 CompletionRequest,
+                                                DisaggScheduleStyle,
                                                 ResponsesRequest)
 from tensorrt_llm.serve.output_length_predictor import (OUTPUT_LENGTH_KEY,
                                                         has_request_priority,
@@ -542,11 +543,17 @@ class Router(ABC):
     def _ensure_url(server: str) -> str:
         return server if server.startswith("http") else f"http://{server}"
 
-    async def _fetch_server_info(self, server: str, timeout: float) -> dict:
+    async def _fetch_server_info(self,
+                                 server: str,
+                                 timeout: float | None,
+                                 *,
+                                 routing_only: bool = False) -> dict:
         try:
             url = self._ensure_url(server)
+            headers = {"X-TRTLLM-Routing-Only": "1"} if routing_only else None
             async with self.session.get(f"{url}/server_info",
-                                        timeout=timeout) as response:
+                                        timeout=timeout,
+                                        headers=headers) as response:
                 response.raise_for_status()
                 return await response.json()
         except Exception as e:
@@ -626,7 +633,9 @@ class Router(ABC):
                 server: str, token: Optional[int]
         ) -> tuple[str, Optional[int], Optional[dict]]:
             try:
-                refreshed = await self._fetch_server_info(server, timeout)
+                refreshed = await self._fetch_server_info(server,
+                                                          timeout,
+                                                          routing_only=True)
             except RuntimeError as e:
                 logger.debug(
                     f"Skipping /server_info refresh for server {server}: {e}")
@@ -651,6 +660,7 @@ class Router(ABC):
                 prior = self._server_info.get(server)
                 merged = dict(prior) if isinstance(prior, dict) else {}
                 merged.pop("supports_prompt_fallback", None)
+                merged.pop("registration_id", None)
                 fingerprint = refreshed.get("render_fingerprint")
                 if fingerprint is None:
                     merged.pop("render_fingerprint", None)
@@ -662,6 +672,9 @@ class Router(ABC):
                        or isinstance(fingerprint["compared"].get("tokenizer"),
                                      dict))):
                     merged["render_fingerprint"] = fingerprint
+                    registration_id = refreshed.get("registration_id")
+                    if isinstance(registration_id, str) and registration_id:
+                        merged["registration_id"] = registration_id
                     if refreshed.get("supports_prompt_fallback") is True:
                         merged["supports_prompt_fallback"] = True
                 new_disagg = refreshed.get("disaggregated_params")
@@ -1667,26 +1680,36 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
                 and time.monotonic() - finished_at < POOLED_FINISHED_TTL_S)
 
 
+@dataclass(slots=True)
+class _CompletionCredit:
+    ids: list[list[int]]
+    submitted: bool | None = None
+
+    def matches(self, prompt, limit: int | None) -> bool:
+        # An external engine truncates ID prompts after the HTTP handoff.
+        if limit is not None and any(len(ids) > limit for ids in self.ids):
+            return False
+        return prompt == self.ids or (len(self.ids) == 1
+                                      and prompt == self.ids[0])
+
+    def record_submission(self, payload: dict) -> None:
+        """Each retry replaces the previous attempt's verdict."""
+        self.submitted = self.matches(payload.get("prompt"),
+                                      payload.get("truncate_prompt_tokens"))
+
+    def confirmed(self, request: OpenAIRequest) -> bool:
+        if self.submitted is not None:
+            return self.submitted
+        # Direct router callers have no HTTP serialization step.
+        return isinstance(request, CompletionRequest) and self.matches(
+            request.prompt, request.truncate_prompt_tokens)
+
+
 @dataclass(frozen=True, slots=True)
 class _KvReservation:
     state: KvCacheAwareServerState
     charge: int
-    completion_ids: list[list[int]] | None
-
-
-def _matches_completion_ids(request: OpenAIRequest,
-                            expected: list[list[int]] | None) -> bool:
-    """Only credit estimated blocks when the worker received these exact IDs."""
-    if expected is None:
-        return True
-    if not isinstance(request, CompletionRequest):
-        return False
-    # An external engine truncates ID prompts after the HTTP handoff.
-    limit = request.truncate_prompt_tokens
-    if limit is not None and any(len(ids) > limit for ids in expected):
-        return False
-    prompt = request.prompt
-    return prompt == expected or (len(expected) == 1 and prompt == expected[0])
+    completion: _CompletionCredit | None
 
 
 class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
@@ -1876,6 +1899,23 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
         """Whether a successful request can publish its estimated KV blocks."""
         return self._track_routed_blocks
 
+    def can_credit_routed_blocks(self, request: OpenAIRequest) -> bool:
+        """Generation-first chat needs supplied IDs and a complete response."""
+        if (isinstance(request, ChatCompletionRequest)
+                and self._server_role == ServerRole.GENERATION
+                and request.disaggregated_params is not None
+                and request.disaggregated_params.schedule_style
+                == DisaggScheduleStyle.GENERATION_FIRST):
+            return self._track_routed_blocks and not request.stream and bool(
+                request.prompt_token_ids or request.prompt_token_ids_b64)
+        return self._track_routed_blocks
+
+    def record_completion_submission(self, request: CompletionRequest,
+                                     req_id: int | None, payload: dict) -> None:
+        reservation = self._kv_reservations.get(id(request))
+        if reservation is not None and reservation.completion is not None:
+            reservation.completion.record_submission(payload)
+
     def _routing_key_sync(self, request: OpenAIRequest) -> dict:
         return self.routing_key_with_ids(request)[0]
 
@@ -1896,10 +1936,10 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
                 "synchronize it with the coordinator before routing")
         token_lists, block_hashes_by_algo = \
             self._tokenize_and_compute_block_hashes_by_algo(
-                request, algos, cache_salt)
+                request, algos, cache_salt, snapshot_ids=self._track_routed_blocks)
         completion_ids = None
         if self._track_routed_blocks and isinstance(request, CompletionRequest):
-            completion_ids = [tokens.copy() for tokens in token_lists]
+            completion_ids = token_lists
         return {
             "block_hashes_by_algo":
             block_hashes_by_algo,
@@ -1977,6 +2017,9 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
             while len(affinity) > ROUTE_AFFINITY_CACHE_SIZE:
                 affinity.popitem(last=False)
         hash_algo, block_hashes = _hashes(server)
+        # A coordinator only sees hashes. Require explicit evidence from the frontend.
+        credit = (self.can_credit_routed_blocks(request) if request is not None
+                  else (key or {}).get("credit_routed_blocks") is True)
 
         # Same load/routing maps as the standalone path; only the key differs:
         # id(request) standalone, disagg req_id under the coordinator (the id that
@@ -1989,10 +2032,13 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
             # The handoff may replace the prompt, and the URL may acquire a new worker.
             state = server_states[server]
             charge = get_request_num_tokens(request) if self._use_tokens else 0
-            reservation = _KvReservation(state, charge, completion_ids)
+            completion = (_CompletionCredit(completion_ids)
+                          if completion_ids is not None else None)
+            reservation = _KvReservation(state, charge, completion)
             await state.increment_load_by(charge)
             try:
-                self._stash_routed_blocks(key, block_hashes, hash_algo)
+                if credit:
+                    self._stash_routed_blocks(key, block_hashes, hash_algo)
                 self._req_routing_table[key] = server
                 self._kv_reservations[key] = reservation
             except Exception:
@@ -2036,8 +2082,9 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
             await state.decrement_load_by(reservation.charge)
             if self._server_state.get(server) is not state:
                 return
-        if (success and pending is not None and _matches_completion_ids(
-                request, reservation.completion_ids)):
+        if (success and pending is not None
+                and (reservation.completion is None
+                     or reservation.completion.confirmed(request))):
             block_hashes, hash_algo = pending
             state.add_blocks(block_hashes, hash_algo=hash_algo)
         self._poll_server_on_finish(server, session)
@@ -3468,7 +3515,7 @@ class CoordinatorDelegatingRouter(Router):
         if isinstance(local_router, BlockHashMixin):
             local_router.disable_prompt_write_back()
         self._role = role  # "context" | "generation"
-        self._completion_ids: dict[int, list[list[int]]] = {}
+        self._completion_ids: dict[int, _CompletionCredit | None] = {}
         self._request_timeout_s = request_timeout_s
         # A pooled router's /select waits in the coordinator for a free seat.
         self.pooled = local_router.pooled
@@ -3621,14 +3668,30 @@ class CoordinatorDelegatingRouter(Router):
                               req_id: Optional[int] = None) -> tuple[str, dict]:
         # Offload routing_key() to a worker thread only for routers that perform
         # CPU-bound work (such as tokenization or block hashing).
-        completion_ids = None
-        if isinstance(self._local, KvCacheAwareRouter):
-            key, completion_ids = await asyncio.to_thread(
-                self._local.routing_key_with_ids, request)
-        elif self._local.routing_key_needs_thread(request):
-            key = await asyncio.to_thread(self._local.routing_key, request)
+        local = self._local
+        make_key = local.routing_key
+        stock_kv = (isinstance(local, KvCacheAwareRouter) and getattr(
+            make_key, "__func__", None) is KvCacheAwareRouter.routing_key)
+        if stock_kv:
+            make_key = local.routing_key_with_ids
+        if local.routing_key_needs_thread(request):
+            key = await asyncio.to_thread(make_key, request)
         else:
-            key = self._local.routing_key(request)
+            key = make_key(request)
+        completion_ids = None
+        credit = True
+        if isinstance(local, KvCacheAwareRouter):
+            if stock_kv:
+                key, completion_ids = key
+            # Custom keys describe placement only. A plugin may change the hashes.
+            credit = stock_kv and local.can_credit_routed_blocks(request) and (
+                not isinstance(request, CompletionRequest)
+                or completion_ids is not None)
+            if credit:
+                key["credit_routed_blocks"] = True
+            elif isinstance(key, dict) and "credit_routed_blocks" in key:
+                key = key.copy()
+                del key["credit_routed_blocks"]
         prediction_inputs = self._output_length_inputs(request)
         if prediction_inputs is not None and isinstance(key, dict):
             key[OUTPUT_LENGTH_KEY] = prediction_inputs
@@ -3709,8 +3772,19 @@ class CoordinatorDelegatingRouter(Router):
             ) and 0.0 <= priority <= 1.0 and has_request_priority(request):
                 request.priority = priority
         if completion_ids is not None:
-            self._completion_ids[payload["req_id"]] = completion_ids
+            self._completion_ids[payload["req_id"]] = _CompletionCredit(
+                completion_ids)
+        elif not credit:
+            # Older coordinators ignore the credit flag and rely on finish success.
+            self._completion_ids[payload["req_id"]] = None
         return body["server"], info
+
+    def record_completion_submission(self, request: CompletionRequest,
+                                     req_id: int | None, payload: dict) -> None:
+        if self._completion_ids:
+            credit = self._completion_ids.get(self._request_id(request, req_id))
+            if credit is not None:
+                credit.record_submission(payload)
 
     async def _post_select(self, payload: dict) -> dict:
         """POST /select, retrying connection-level failures.
@@ -3761,8 +3835,10 @@ class CoordinatorDelegatingRouter(Router):
         del session
         req_id = self._request_id(request, req_id)
         # The coordinator sees hashes only. The frontend knows the IDs sent to generation.
-        expected = self._completion_ids.pop(req_id, None)
-        success = success and _matches_completion_ids(request, expected)
+        if req_id in self._completion_ids:
+            credit = self._completion_ids.pop(req_id)
+            success = success and credit is not None and credit.confirmed(
+                request)
         self._ensure_finish_workers()
         try:
             self._finish_queue.put_nowait((req_id, success, turn_completed))

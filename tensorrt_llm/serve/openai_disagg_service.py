@@ -37,6 +37,7 @@ from tensorrt_llm.serve.api.anthropic.protocol import (
 from tensorrt_llm.serve.disagg_coordinator import CoordinatorClient, DisaggCoordinator
 from tensorrt_llm.serve.openai_client import OpenAIClient
 from tensorrt_llm.serve.openai_protocol import (
+    ChatCompletionNamedToolChoiceParam,
     ChatCompletionRequest,
     ChatCompletionResponse,
     CompletionRequest,
@@ -800,12 +801,54 @@ class OpenAIDisaggregatedService(OpenAIService):
                         )
             return ctx_response
 
+    async def _bind_chat_workers(
+        self,
+        ctx_req: ChatCompletionRequest,
+        gen_req: ChatCompletionRequest,
+        ctx_server: str,
+        gen_server: str,
+        ctx_metadata: dict,
+        gen_metadata: dict,
+    ) -> None:
+        """Check both live registrations before either worker starts the transfer."""
+
+        async def live_info(router: Router, server: str) -> dict:
+            # A delegate's own HTTP session can point to the coordinator's Unix socket.
+            local = router._local if isinstance(router, CoordinatorDelegatingRouter) else router
+            return await local._fetch_server_info(server, timeout=5.0, routing_only=True)
+
+        live_ctx, live_gen = await asyncio.gather(
+            live_info(self._ctx_router, ctx_server),
+            live_info(self._gen_router, gen_server),
+            return_exceptions=True,
+        )
+        for current in (live_ctx, live_gen):
+            if isinstance(current, asyncio.CancelledError):
+                raise current
+        if (
+            not isinstance(live_ctx, dict)
+            or not isinstance(live_gen, dict)
+            or live_ctx.get("registration_id") != ctx_metadata["registration_id"]
+            or live_gen.get("registration_id") != gen_metadata["registration_id"]
+            or live_ctx.get("disaggregated_params") != ctx_metadata.get("disaggregated_params")
+            or not handoff_fingerprints_match(
+                ctx_metadata["render_fingerprint"],
+                [live_ctx.get("render_fingerprint"), live_gen.get("render_fingerprint")],
+                completion=False,
+            )
+        ):
+            raise HTTPException(status_code=400, detail="Cannot confirm the selected chat workers.")
+        assert ctx_req.disaggregated_params is not None and gen_req.disaggregated_params is not None
+        ctx_req.disaggregated_params.registration_id = ctx_metadata["registration_id"]
+        gen_req.disaggregated_params.registration_id = gen_metadata["registration_id"]
+
     async def _reserve_matching_generation(
         self,
         request: CompletionRequest | ChatCompletionRequest | ResponsesRequest,
         req_id: int,
         ctx_server: str,
         ctx_info: dict,
+        ctx_req: Optional[UCompletionRequest] = None,
     ) -> str:
         """Verify the workers that will independently encode the same prompt."""
         completion = isinstance(request, CompletionRequest)
@@ -823,13 +866,35 @@ class OpenAIDisaggregatedService(OpenAIService):
                 context, [ctx_metadata.get("render_fingerprint")], completion=completion
             ):
                 raise rejection
-        if not handoff_fingerprints_match(
+        if isinstance(request, ChatCompletionRequest):
+            if (
+                not isinstance(ctx_req, ChatCompletionRequest)
+                or ctx_req.disaggregated_params is None
+                or not ctx_metadata.get("registration_id")
+                or not ctx_metadata.get("render_fingerprint")
+                or ctx_metadata["render_fingerprint"]["compared"].get("use_harmony")
+                or request.disaggregated_params is None
+                or not isinstance(request.disaggregated_params.ctx_info_endpoint, str)
+                or not request.disaggregated_params.ctx_info_endpoint
+            ):
+                raise rejection
+            request.disaggregated_params._chat_estimate = (
+                ctx_req.disaggregated_params._chat_estimate
+            )
+            ctx_req.disaggregated_params._chat_estimate = None
+        elif not handoff_fingerprints_match(
             context, self._gen_router.handoff_fingerprints(), completion=completion
         ):
             raise rejection
 
         # A delegate can select a new worker between two frontend membership updates.
-        server, info = await self._gen_router.get_next_server(request, req_id=req_id)
+        started = time.monotonic()
+        try:
+            server, info = await self._gen_router.get_next_server(request, req_id=req_id)
+        finally:
+            if isinstance(request, ChatCompletionRequest) and request.disaggregated_params:
+                request.disaggregated_params._chat_estimate = None
+        renewal = None
         try:
             metadata = info.get("server_info") or {}
             if "render_fingerprint" in metadata or isinstance(
@@ -844,8 +909,23 @@ class OpenAIDisaggregatedService(OpenAIService):
                 completion=completion,
             ):
                 raise rejection
+            if isinstance(request, ChatCompletionRequest):
+                assert isinstance(ctx_req, ChatCompletionRequest)
+                if not metadata.get("registration_id") or not metadata.get("render_fingerprint"):
+                    raise rejection
+                if isinstance(self._gen_router, CoordinatorDelegatingRouter):
+                    renewal = self._gen_client.start_reservation_renewal(
+                        request, req_id, started_at=started
+                    )
+                await self._bind_chat_workers(
+                    ctx_req, request, ctx_server, server, ctx_metadata, metadata
+                )
         except (Exception, asyncio.CancelledError):
-            await self._gen_router.finish_request(request, success=False, req_id=req_id)
+            try:
+                if renewal is not None:
+                    await self._gen_client.stop_reservation_renewal(req_id, renewal)
+            finally:
+                await self._gen_router.finish_request(request, success=False, req_id=req_id)
             raise
         return server
 
@@ -876,13 +956,23 @@ class OpenAIDisaggregatedService(OpenAIService):
                 and request.prompt_token_ids_b64 is not None
             ):
                 try:
-                    encoded = base64.b64decode(request.prompt_token_ids_b64, validate=True)
-                    if not encoded or len(encoded) % 4:
+                    size = len(base64.b64decode(request.prompt_token_ids_b64, validate=True))
+                    if not size or size % 4:
                         raise ValueError("Expected one or more int32 token IDs.")
                 except ValueError as error:
                     raise HTTPException(
                         status_code=400, detail="Invalid prompt_token_ids_b64."
                     ) from error
+            if (
+                isinstance(request, ChatCompletionRequest)
+                and request.prompt_token_ids is None
+                and not request.prompt_token_ids_b64
+                and isinstance(request.tool_choice, ChatCompletionNamedToolChoiceParam)
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Use context-first scheduling for a named tool choice.",
+                )
             ctx_req = self._get_ctx_request(request, disagg_request_id)
             ctx_placement_started_at = time.monotonic()
             ctx_server, ctx_server_info = await self._ctx_router.get_next_server(
@@ -921,7 +1011,7 @@ class OpenAIDisaggregatedService(OpenAIService):
                 if not ctx_server:
                     raise HTTPException(status_code=400, detail="Missing context worker.")
                 gen_server = await self._reserve_matching_generation(
-                    gen_req, disagg_request_id, ctx_server, ctx_server_info or {}
+                    gen_req, disagg_request_id, ctx_server, ctx_server_info or {}, ctx_req
                 )
             # No orig_elapsed_s before the context phase: GEN admission keeps it FCFS.
             if not need_ctx or request.stream:

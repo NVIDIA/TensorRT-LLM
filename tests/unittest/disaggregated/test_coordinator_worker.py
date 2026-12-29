@@ -503,6 +503,52 @@ def test_coordinator_client_configures_empty_delegating_kv_router():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("custom,offload", [(True, False), (True, True), (False, True)])
+async def test_delegated_kv_placement_without_credit_evidence(monkeypatch, custom, offload):
+    main_thread = threading.get_ident()
+
+    class CustomRouter(KvCacheAwareRouter):
+        def routing_key_needs_thread(self, request):
+            return offload
+
+        def routing_key(self, request):
+            assert (threading.get_ident() != main_thread) == offload
+            return {**super().routing_key(request), "conv_key": 73}
+
+    frontend = (CustomRouter if custom else KvCacheAwareRouter)(
+        server_role=ServerRole.GENERATION,
+        servers=["gen"],
+        tokens_per_block=2,
+        track_routed_blocks=custom,
+    )
+    router = CoordinatorDelegatingRouter("http://coordinator", frontend, "generation")
+    owner = KvCacheAwareRouter(
+        server_role=ServerRole.GENERATION, servers=["gen"], tokens_per_block=2
+    )
+    monkeypatch.setattr(owner, "_poll_server_on_finish", Mock())
+    monkeypatch.setattr(router, "_ensure_finish_workers", Mock())
+
+    async def select(payload):
+        key = payload["routing_key"]
+        assert key["conv_key"] == (73 if custom else None)
+        server, info, _ = await owner.get_next_server_by_key(key, req_id=payload["req_id"])
+        return {"server": server, "info": info}
+
+    monkeypatch.setattr(router, "_post_select", select)
+    request = CompletionRequest(model="m", prompt=[1, 2, 3])
+    server, info = await router.get_next_server(request, req_id=1)
+    assert info["num_tokens"] == 3 and not owner._pending_routed_blocks
+    await router.finish_request(request, req_id=1)
+    assert router._finish_queue.get_nowait()[:2] == (1, False)
+    # Even an older frontend's unconditional success cannot publish unverified hashes.
+    await owner.finish_request_by_id(1, success=True)
+    state = owner._server_state[server]
+    assert isinstance(state, KvCacheAwareServerState)
+    assert state.num_active_requests() == 0
+    assert await state.matched_tokens(info["block_hashes"]) == 0
+
+
+@pytest.mark.asyncio
 async def test_coordinator_client_readiness_is_cached():
     """Reuse ready state and keep a shared refresh alive across caller deadlines."""
     config = _make_config([], [], "round_robin", "round_robin")

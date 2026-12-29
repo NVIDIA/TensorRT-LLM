@@ -30,6 +30,7 @@ from tensorrt_llm.serve.openai_protocol import (ChatCompletionRequest,
                                                 CompletionRequest,
                                                 ConversationParams,
                                                 DisaggregatedParams,
+                                                DisaggScheduleStyle,
                                                 FunctionDefinition,
                                                 ResponsesRequest)
 from tensorrt_llm.serve.render.fingerprint import handoff_fingerprints_match
@@ -1265,18 +1266,12 @@ async def test_kv_cache_aware_router_discards_routed_blocks_on_failure(servers):
         info["block_hashes"], hash_algo=info["hash_algo"]) == 0
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("role,delegated", [(ServerRole.GENERATION, False),
-                                            (ServerRole.GENERATION, True),
-                                            (ServerRole.CONTEXT, False)])
-async def test_cache_credit_requires_matching_ids(monkeypatch, role, delegated):
-    """Routing estimates can differ from the prompt a worker receives."""
+def _credit_routers(monkeypatch, role, delegated, use_tokens=False):
     owner = KvCacheAwareRouter(server_role=role,
                                servers=["gen"],
-                               use_tokens=True,
+                               use_tokens=use_tokens,
                                tokens_per_block=2)
     monkeypatch.setattr(owner, "_poll_server_on_finish", mock.Mock())
-    state = _kv_state(owner, "gen")
     if delegated:
         frontend = KvCacheAwareRouter(server_role=ServerRole.GENERATION,
                                       servers=["gen"],
@@ -1293,6 +1288,30 @@ async def test_cache_credit_requires_matching_ids(monkeypatch, role, delegated):
         monkeypatch.setattr(router, "_ensure_finish_workers", mock.Mock())
     else:
         frontend = router = owner
+    return owner, frontend, router
+
+
+async def _finish_credit_request(owner, router, req, req_id):
+    await router.finish_request(req, req_id=req_id)
+    if isinstance(router, CoordinatorDelegatingRouter):
+        key, success = router._finish_queue.get_nowait()[:2]
+        assert key == req_id
+        await owner.finish_request_by_id(key, success=success)
+    state = _kv_state(owner, "gen")
+    assert state.num_active_tokens() == state.num_active_requests() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role,delegated", [(ServerRole.GENERATION, False),
+                                            (ServerRole.GENERATION, True),
+                                            (ServerRole.CONTEXT, False)])
+async def test_cache_credit_requires_matching_ids(monkeypatch, role, delegated):
+    """Routing estimates can differ from the prompt a worker receives."""
+    owner, frontend, router = _credit_routers(monkeypatch,
+                                              role,
+                                              delegated,
+                                              use_tokens=True)
+    state = _kv_state(owner, "gen")
     estimate = [1, 2, 3, 4, 5]
     tokenize = mock.Mock(return_value=[estimate])
     monkeypatch.setattr(frontend, "_tokenize", tokenize)
@@ -1305,15 +1324,117 @@ async def test_cache_credit_requires_matching_ids(monkeypatch, role, delegated):
         if not delegated:
             assert state.num_active_tokens() == len("raw text")
         req.prompt = prompt
-        await router.finish_request(req, req_id=req_id)
-        if isinstance(router, CoordinatorDelegatingRouter):
-            key, success = router._finish_queue.get_nowait()[:2]
-            assert key == req_id
-            await owner.finish_request_by_id(key, success=success)
-        assert state.num_active_tokens() == state.num_active_requests() == 0
+        await _finish_credit_request(owner, router, req, req_id)
         matched = await state.matched_tokens(info["block_hashes"])
         assert matched == (4 if prompt == estimate else 0)
     assert tokenize.call_count == len(prompts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delegated", [False, True])
+async def test_generation_first_chat_credits_only_nonstreaming_ids(
+        monkeypatch, delegated):
+    owner, frontend, router = _credit_routers(monkeypatch,
+                                              ServerRole.GENERATION, delegated)
+    ids = [1, 2, 3]
+    monkeypatch.setattr(frontend, "_tokenize_chat", lambda request: ids)
+    for req_id, (prompt, stream) in enumerate([(None, False), (ids, True),
+                                               (ids, False)]):
+        req = ChatCompletionRequest(
+            model="m",
+            messages=[{
+                "role": "user",
+                "content": "hi"
+            }],
+            prompt_token_ids=prompt,
+            stream=stream,
+            disaggregated_params=DisaggregatedParams(
+                request_type="generation_only",
+                schedule_style=DisaggScheduleStyle.GENERATION_FIRST))
+        _, info = await router.get_next_server(req, req_id=req_id)
+        credit = prompt is not None and not stream
+        assert info["num_tokens"] == len(ids)
+        assert info["match_length"] == 0
+        assert bool(owner._pending_routed_blocks) == credit
+        await _finish_credit_request(owner, router, req, req_id)
+        matched = await _kv_state(owner,
+                                  "gen").matched_tokens(info["block_hashes"])
+        assert matched == (2 if credit else 0)
+
+
+def test_completion_snapshot_precedes_hashing_and_reuses_private_ids(
+        monkeypatch):
+    router = KvCacheAwareRouter(server_role=ServerRole.GENERATION,
+                                servers=["gen"],
+                                tokens_per_block=2)
+    private = [1, 2, 3]
+    router._tokenizers["m"] = SimpleNamespace(encode=lambda *a, **kw: private)
+    text = CompletionRequest(model="m", prompt="hello")
+    _, ids = router.routing_key_with_ids(text)
+    assert ids is not None and ids[0] is private
+
+    request = CompletionRequest(model="m", prompt=[1, 2, 3])
+    compute = router._compute_block_hashes
+
+    def mutate_after_hashing(tokens, *args, **kwargs):
+        hashes = compute(tokens, *args, **kwargs)
+        request.prompt[0] = 42
+        return hashes
+
+    monkeypatch.setattr(router, "_compute_block_hashes", mutate_after_hashing)
+    key, ids = router.routing_key_with_ids(request)
+    assert ids == [[1, 2, 3]]
+    assert key["block_hashes_by_algo"][KV_CACHE_HASH_ALGO_V1] == compute(ids)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delegated", [False, True])
+async def test_completion_credit_uses_successful_http_attempt(
+        monkeypatch, mock_aiohttp_session, delegated):
+    from tensorrt_llm.serve.openai_client import OpenAIHttpClient
+
+    monkeypatch.delenv("TRTLLM_DISAGG_NO_RETRY", raising=False)
+    monkeypatch.setattr(
+        "tensorrt_llm.serve.openai_client.ClientMetricsCollector", mock.Mock())
+    owner, _, router = _credit_routers(monkeypatch, ServerRole.GENERATION,
+                                       delegated)
+    monkeypatch.setattr(router, "renew_request", mock.AsyncMock())
+    response = mock_aiohttp_session.post.return_value.__aenter__.return_value
+    response.json.return_value = {}
+    response.status = 200
+    response.headers = {}
+    client = OpenAIHttpClient(router,
+                              ServerRole.GENERATION,
+                              session=mock_aiohttp_session,
+                              retry_interval_sec=0)
+    ids = [1, 2, 3]
+
+    def post(url, data, **kwargs):
+        attempts.append(msgpack.unpackb(data, raw=False))
+        if len(attempts) == 1:
+            req.prompt = sent
+            req.truncate_prompt_tokens = limit
+            raise aiohttp.ClientConnectionError("retry")
+        # Mutating the request after submission cannot change the worker's input.
+        req.prompt = ids
+        req.truncate_prompt_tokens = None
+        return mock_aiohttp_session.post.return_value
+
+    monkeypatch.setattr(client, "_post", post)
+    for req_id, (sent, limit) in enumerate([([3, 2, 1], None), (ids, 2),
+                                            (ids, 3)]):
+        req = CompletionRequest(model="m", prompt=ids)
+        server, info = await router.get_next_server(req, req_id=req_id)
+        attempts = []
+        assert [
+            r async for r in client._post_with_retry(
+                server, "http://gen", req, req_id=req_id)
+        ] == [{}]
+        assert len(attempts) == 2 and attempts[-1]["prompt"] == sent
+        await _finish_credit_request(owner, router, req, req_id)
+        matched = await _kv_state(owner,
+                                  server).matched_tokens(info["block_hashes"])
+        assert matched == (2 if limit == 3 else 0)
 
 
 @pytest.mark.asyncio

@@ -80,7 +80,13 @@ from tensorrt_llm.serve.responses_utils import (
     UCompletionResponseOrGenerator,
     get_steady_clock_now_in_seconds,
 )
-from tensorrt_llm.serve.router import ReservationNotFoundError, Router, UnreservedGenerationServer
+from tensorrt_llm.serve.router import (
+    CoordinatorDelegatingRouter,
+    KvCacheAwareRouter,
+    ReservationNotFoundError,
+    Router,
+    UnreservedGenerationServer,
+)
 
 # yapf: enable
 
@@ -187,15 +193,20 @@ class _SerializableRequest(Protocol):
     ) -> dict: ...
 
 
-def _encode_request_body(request: _SerializableRequest) -> bytes:
+def _encode_request_body(
+    request: _SerializableRequest, router: Router | None = None, req_id: int | None = None
+) -> bytes:
     """Encode a request forwarded to a worker.
 
     Fields go out under their wire names, e.g. ``schema``, which the model
     holds as ``schema_``.
     """
-    return _msgpack_encoder.encode(
-        request.model_dump(mode="json", exclude_unset=True, by_alias=True)
-    )
+    payload = request.model_dump(mode="json", exclude_unset=True, by_alias=True)
+    if isinstance(request, CompletionRequest) and isinstance(
+        router, (KvCacheAwareRouter, CoordinatorDelegatingRouter)
+    ):
+        router.record_completion_submission(request, req_id, payload)
+    return _msgpack_encoder.encode(payload)
 
 
 _ResponseT = TypeVar("_ResponseT", bound=BaseModel)
@@ -1029,7 +1040,7 @@ class OpenAIHttpClient(OpenAIClient):
             # Serialize once on the orchestrator's single event-loop thread.
             # Content-Type stays application/json so FastAPI still routes the
             # body through Request.json(); the header picks the decoder.
-            body = _encode_request_body(request)
+            body = _encode_request_body(request, self._router, req_id)
             headers = dict(MSGPACK_HEADERS)
             if self._request_perf_metrics:
                 headers[RETURN_METRICS_HEADER] = "1"

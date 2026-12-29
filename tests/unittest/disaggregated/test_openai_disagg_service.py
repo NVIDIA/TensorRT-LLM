@@ -718,6 +718,7 @@ async def test_subagent_body_id_and_affinity_at_router_dispatch(
     request = ChatCompletionRequest(
         model="test-model",
         messages=[{"role": "user", "content": "hello"}],
+        prompt_token_ids=[1, 2, 3] if schedule_style == "generation_first" else None,
         conversation_params=ConversationParams(conversation_id="body-child"),
     )
     OpenAIDisaggServer._extract_conversation_id(
@@ -1728,6 +1729,135 @@ def generation_first_stream_service():
     return service
 
 
+@pytest.fixture
+def registered_chat_service(generation_first_stream_service):
+    service = generation_first_stream_service
+    for role, router, address in [
+        ("ctx", service._ctx_router, "ctx:9000"),
+        ("gen", service._gen_router, "gen:9001"),
+    ]:
+        info = {
+            "render_fingerprint": router.render_fingerprint(address),
+            "registration_id": f"{role}-reg",
+        }
+        if role == "ctx":
+            info["disaggregated_params"] = {"ctx_info_endpoint": ["tcp://a"]}
+        router.get_next_server.return_value = (address, {"server_info": info})
+        router._fetch_server_info = AsyncMock(return_value=info.copy())
+    return service
+
+
+@pytest.mark.asyncio
+async def test_gen_first_chat_uses_selected_registrations(registered_chat_service):
+    from tensorrt_llm.serve.openai_client import _encode_request_body
+
+    service = registered_chat_service
+    service._gen_router.render_fingerprints.return_value["spare"] = None
+    request = ChatCompletionRequest(model="m", messages=[{"role": "user", "content": "hi"}])
+    await service._send_disagg_request(request)
+    for router, client, address, registration in [
+        (service._ctx_router, service._ctx_client, "ctx:9000", "ctx-reg"),
+        (service._gen_router, service._gen_client, "gen:9001", "gen-reg"),
+    ]:
+        router.get_next_server.assert_awaited_once()
+        router._fetch_server_info.assert_awaited_once()
+        assert router._fetch_server_info.await_args.args[0] == address
+        client.send_request.assert_awaited_once()
+        sent = client.send_request.await_args
+        assert sent.kwargs["server"] == address
+        body = msgspec.msgpack.decode(_encode_request_body(sent.args[0]))
+        assert body["disaggregated_params"]["registration_id"] == registration
+        assert body["messages"][0]["content"] == "hi"
+        assert body.get("prompt_token_ids") is None and not body.get("prompt_token_ids_b64")
+    params = service._gen_client.send_request.await_args.args[0].disaggregated_params
+    assert params.ctx_info_endpoint == "tcp://a"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["registration", "endpoint", "template", "missing", "cancel"])
+async def test_gen_first_chat_releases_unverified_pair(registered_chat_service, change):
+    service = registered_chat_service
+    live = service._gen_router._fetch_server_info.return_value
+    if change == "registration":
+        live["registration_id"] = "replacement"
+    elif change == "endpoint":
+        service._ctx_router._fetch_server_info.return_value["disaggregated_params"] = {
+            "ctx_info_endpoint": ["tcp://b"]
+        }
+    elif change == "template":
+        live["render_fingerprint"] = dict(live["render_fingerprint"], digest="different")
+    elif change == "missing":
+        del live["registration_id"]
+    else:
+        service._gen_router._fetch_server_info.side_effect = asyncio.CancelledError
+    request = ChatCompletionRequest(model="m", messages=[{"role": "user", "content": "hi"}])
+    with pytest.raises(asyncio.CancelledError if change == "cancel" else HTTPException):
+        await service._send_disagg_request(request)
+    for router in (service._ctx_router, service._gen_router):
+        router.get_next_server.assert_awaited_once()
+        router.finish_request.assert_awaited_once_with(
+            router.get_next_server.await_args.args[0], success=False, req_id=42
+        )
+    service._ctx_client.send_request.assert_not_called()
+    service._gen_client.send_request.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["harmony", "named_tool", "cached"])
+async def test_gen_first_chat_rejects_unbound_rendering(registered_chat_service, case):
+    service = registered_chat_service
+    options = {}
+    if case == "harmony":
+        service._ctx_router.render_fingerprint("ctx:9000")["compared"]["use_harmony"] = True
+    elif case == "cached":
+        del service._ctx_router.get_next_server.return_value[1]["server_info"]["registration_id"]
+    else:
+        tool = {"type": "function", "function": {"name": "weather"}}
+        options = {"tools": [tool], "tool_choice": tool}
+    request = ChatCompletionRequest(
+        model="m", messages=[{"role": "user", "content": "hi"}], **options
+    )
+    with pytest.raises(HTTPException) as error:
+        await service._send_disagg_request(request)
+    assert error.value.status_code == 400
+    if case == "named_tool":
+        service._ctx_router.get_next_server.assert_not_called()
+    else:
+        service._ctx_router.finish_request.assert_awaited_once_with(
+            mock.ANY, success=False, req_id=42
+        )
+    service._gen_router.get_next_server.assert_not_called()
+    service._ctx_client.send_request.assert_not_called()
+    service._gen_client.send_request.assert_not_called()
+    if case == "named_tool":
+        service._check_gen_only_disagg.return_value = True
+        await service._send_disagg_request(request)
+        service._ctx_client.send_request.assert_not_called()
+        service._gen_client.send_request.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ids, encoded", [([11], None), (None, "CwAAAA==")])
+async def test_gen_first_chat_ids_skip_registration_checks(
+    generation_first_stream_service, ids, encoded
+):
+    service = generation_first_stream_service
+    request = ChatCompletionRequest(
+        model="m",
+        messages=[{"role": "user", "content": "hi"}],
+        prompt_token_ids=ids,
+        prompt_token_ids_b64=encoded,
+    )
+    await service._send_disagg_request(request)
+    for router, client in [
+        (service._ctx_router, service._ctx_client),
+        (service._gen_router, service._gen_client),
+    ]:
+        router._fetch_server_info.assert_not_called()
+        sent = client.send_request.await_args.args[0]
+        assert (sent.prompt_token_ids, sent.prompt_token_ids_b64) == (ids, encoded)
+
+
 @pytest.mark.asyncio
 async def test_gen_first_requires_matching_text_tokenizers(generation_first_stream_service):
     service = generation_first_stream_service
@@ -2560,7 +2690,9 @@ async def test_gen_first_completed_response_survives_ctx_error(
         expected.choices[0].disaggregated_params.request_type = "generation_only"
         request = (
             ChatCompletionRequest(
-                model="test-model", messages=[{"role": "user", "content": "hello"}]
+                model="test-model",
+                messages=[{"role": "user", "content": "hello"}],
+                prompt_token_ids=[1],
             )
             if protocol == "chat"
             else CompletionRequest(model="test-model", prompt="hello")

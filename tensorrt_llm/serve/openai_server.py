@@ -8,6 +8,7 @@ import base64
 import copy
 import dataclasses
 import functools
+import hashlib
 import json
 import os
 import re
@@ -234,6 +235,14 @@ def _prompt_token_count(promise: Any) -> int:
         if isinstance(num, int):
             return num
     return len(promise.prompt_token_ids)
+
+
+def _registration_id(fingerprint: dict | None, transfer: dict | None) -> str | None:
+    """Identify the renderer and transfer endpoint shared by a worker's HTTP frontends."""
+    if not fingerprint or not fingerprint.get("digest"):
+        return None
+    identity = json.dumps((fingerprint["digest"], transfer), sort_keys=True)
+    return hashlib.sha256(identity.encode()).hexdigest()
 
 
 def _restore_context_prompt(request: CompletionRequest,
@@ -1524,6 +1533,15 @@ class OpenAIServer:
             headers,
             require_key=require_key,
         )
+        if (isinstance(request, ChatCompletionRequest)
+                and disaggregated_params is not None
+                and disaggregated_params.registration_id is not None):
+            current = _registration_id(
+                getattr(self, "_render_fingerprint", None),
+                self.generator.disaggregated_params)
+            if current != disaggregated_params.registration_id:
+                raise ValueError(
+                    "The selected worker registration changed before dispatch.")
 
     def _get_scheduling_params(
             self, request: Union[ChatCompletionRequest, CompletionRequest],
@@ -2756,6 +2774,12 @@ class OpenAIServer:
             # Extension preprocessing, the required-tool check and tool dumping
             # are the first stage of the shared prompt-preparation pipeline.
             render_resources = RenderResources.from_server(self)
+            # Another HTTP frontend of the same engine can serve the registration lookup.
+            if (request.disaggregated_params is not None
+                    and request.disaggregated_params.registration_id is not None
+                    and getattr(self, "_render_fingerprint", None) is None):
+                self._render_fingerprint = await asyncio.to_thread(
+                    render_resources.fingerprint)
             extension = render_resources.extension
             tool_dicts = prepare_chat_request(request,
                                               render_resources).tool_dicts
@@ -4631,10 +4655,10 @@ class OpenAIServer:
             return None
         return capacity.get("tokensPerBlock") or None
 
-    async def get_server_info(self) -> JSONResponse:
-        # Note: calling self.generator.disaggregated_params and startup_metrics below
-        # may trigger an RPC sync call, blocking the server event loop. Since this server_info
-        # is usually called only once before accepting requests, it's not a big concern.
+    async def get_server_info(self,
+                              raw_request: Request = None) -> JSONResponse:
+        routing_only = (raw_request is not None and
+                        raw_request.headers.get("X-TRTLLM-Routing-Only") == "1")
         try:
             disaggregated_params = getattr(self.generator,
                                            "disaggregated_params", {})
@@ -4658,17 +4682,17 @@ class OpenAIServer:
         if render_fingerprint is not None:
             content["render_fingerprint"] = render_fingerprint
             content["supports_prompt_fallback"] = True
+            content["registration_id"] = _registration_id(
+                render_fingerprint, disaggregated_params)
         args = getattr(self.generator, "args", None)
-        if args is not None:
+        # A pooled generation router distinguishes a null timeout from an absent one.
+        transceiver = getattr(args, "cache_transceiver_config", None)
+        if transceiver is not None:
+            content[
+                "kv_transfer_timeout_ms"] = transceiver.kv_transfer_timeout_ms
+        if not routing_only and args is not None:
             if args.max_batch_size is not None:
                 content["max_batch_size"] = args.max_batch_size
-            # A pooled generation router bounds the seat wait by it; null (no
-            # timeout) is reported too, so the router can tell it from unset.
-            cache_transceiver_config = getattr(args, "cache_transceiver_config",
-                                               None)
-            if cache_transceiver_config is not None:
-                content[
-                    "kv_transfer_timeout_ms"] = cache_transceiver_config.kv_transfer_timeout_ms
             kv_cache_config = args.kv_cache_config
             if kv_cache_config is not None:
                 content[
@@ -4686,18 +4710,24 @@ class OpenAIServer:
             live_tokens_per_block = await self._live_tokens_per_block()
             if live_tokens_per_block is not None:
                 content["tokens_per_block"] = live_tokens_per_block
-        try:
-            content["startup_metrics"] = getattr(self.generator,
-                                                 "startup_metrics", {})
-        except NotImplementedError:
-            content["startup_metrics"] = {}
+        if not routing_only:
+            try:
+                content["startup_metrics"] = getattr(self.generator,
+                                                     "startup_metrics", {})
+            except NotImplementedError:
+                content["startup_metrics"] = {}
         if self._is_external_grpc_engine():
             executor = getattr(self.generator, "_executor", None)
             engine_server_info = getattr(executor, "engine_server_info", None)
             engine_block = getattr(executor, "engine_block", None)
             if callable(engine_server_info) and callable(engine_block):
-                content.update(engine_server_info())
-                content["engine"] = engine_block()
+                fields = engine_server_info()
+                if not routing_only:
+                    content.update(fields)
+                    content["engine"] = engine_block()
+                elif "kv_transfer_timeout_ms" in fields:
+                    content["kv_transfer_timeout_ms"] = fields[
+                        "kv_transfer_timeout_ms"]
         return JSONResponse(content=content)
 
     async def _wait_for_frontend_affinity_ports(self) -> None:

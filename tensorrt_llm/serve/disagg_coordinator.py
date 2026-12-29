@@ -488,6 +488,8 @@ class DisaggCoordinatorService(DisaggCoordinator):
         fingerprint = fingerprint_summary(server_info.get("render_fingerprint"))
         if fingerprint is not None:
             compact.setdefault("server_info", {})["render_fingerprint"] = fingerprint
+            if registration := server_info.get("registration_id"):
+                compact["server_info"]["registration_id"] = registration
         return compact
 
     async def get_disagg_request_id(self) -> int:
