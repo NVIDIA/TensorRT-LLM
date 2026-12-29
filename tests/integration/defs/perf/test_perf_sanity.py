@@ -2546,7 +2546,9 @@ class ServerConfig:
         self.extra_llm_api_config_path = server_config_data.get("extra_llm_api_config_path", "")
 
         # attention_dp_config
-        attention_dp_config = server_config_data.get("attention_dp_config", {})
+        attention_dp_config = server_config_data.get("attention_dp_config")
+        if attention_dp_config is None:
+            attention_dp_config = {}
         self.attention_dp_balance = attention_dp_config.get("enable_balance", False)
         self.batching_wait_iters = attention_dp_config.get("batching_wait_iters", 0)
         self.timeout_iters = attention_dp_config.get("timeout_iters", 60)
