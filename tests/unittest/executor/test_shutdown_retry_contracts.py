@@ -6681,6 +6681,7 @@ def test_postproc_final_abort_pending_does_not_expose_abort_sent_false_to_delive
             self.disaggregated_params = None
             self._streaming = False
             self._generation_request = None
+            self._multimodal_hashes = None
 
         def abort(self) -> None:
             self._aborted = True
@@ -6693,7 +6694,7 @@ def test_postproc_final_abort_pending_does_not_expose_abort_sent_false_to_delive
         "AsyncQueue": _AsyncQueue,
         "CompletionOutput": type("CompletionOutput", (), {}),
         "EngineDeadError": _EngineDeadError,
-        "ErrorResponse": type("ErrorResponse", (), {}),
+        "ErrorResponse": _FakeErrorResponse,
         "GenerationResult": _FakeResult,
         "PostprocWorker": SimpleNamespace(
             Input=lambda **kw: SimpleNamespace(**kw),
@@ -6744,12 +6745,16 @@ def test_postproc_final_abort_pending_does_not_expose_abort_sent_false_to_delive
         r.abort()
 
     pool._abort_result_best_effort = _paused_abort
+    process_calls: list[int] = []
+
+    def _process_ok(_inp: Any, cid: int, request: Any = None) -> _FakeOutput:
+        process_calls.append(cid)
+        return _FakeOutput(is_final=True, should_abort=True, abort_sent=False)
+
     shard = SimpleNamespace(
         completion_state={},
         processor=SimpleNamespace(
-            process=lambda _inp, _cid, request=None: _FakeOutput(
-                is_final=True, should_abort=True, abort_sent=False
-            ),
+            process=_process_ok,
             end_record=lambda *_a: None,
         ),
     )
@@ -6764,6 +6769,7 @@ def test_postproc_final_abort_pending_does_not_expose_abort_sent_false_to_delive
     release_abort.set()
     t_proc.join(timeout=2.0)
     assert not t_proc.is_alive()
+    assert process_calls == [77]
 
     items = []
     while not res.queue.empty():
@@ -6804,8 +6810,10 @@ def test_postproc_final_abort_pending_does_not_expose_abort_sent_false_to_delive
     res2.abort = _saturated_abort  # type: ignore[method-assign]
     pool2._process(shard, rsp, res2)
     assert retired2 == [88]
+    assert process_calls == [77, 88]
     assert res2._postproc_terminal_published.is_set()
     assert res2.queue.qsize() == 1
+    assert isinstance(res2.queue.get_nowait(), _FakeOutput)
 
 
 def test_llm_shutdown_resources_retains_incomplete_executors_and_clears_when_complete() -> None:
