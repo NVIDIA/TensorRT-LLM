@@ -47,6 +47,7 @@ from .selection import (
     FmhaSelectionContext,
     FmhaSelectionTrace,
     FmhaSelector,
+    _detect_chunked_prefill,
     _extract_max_kv_len,
     fmha_lib_name,
 )
@@ -196,8 +197,16 @@ class _FmhaCacheKey(NamedTuple):
     # Per-step choice of each generation library paired with a whole-batch context library
     # (PhasedFmha.serves_mixed_generation_rows) for a batch with both phases.
     mixed_generation_rows: tuple
-    # Quantized KV-length bucket; 0 unless the active selector uses KV-length bucketing.
+    # Quantized KV-length buckets (overall and per phase); 0 unless the selector uses KV bucketing.
     kv_len_bucket: int = 0
+    context_kv_len_bucket: int = 0
+    generation_kv_len_bucket: int = 0
+    # Additional selector-visible request fields (populated only when a selector is active).
+    selector_q_dtype: torch.dtype | None = None
+    selector_attention_input_type: AttentionInputType | None = None
+    selector_sliding_window: int = 0
+    selector_has_sinks: bool = False
+    selector_is_chunked_prefill: bool = False
 
 
 _FmhaCacheInputs = dict[str, str]
@@ -447,8 +456,9 @@ class FmhaManager:
         self._paired_mixed_libs_src: list[Fmha] | None = None
         self._paired_mixed_libs: tuple[PhasedFmha, ...] = ()
         self._layer_idx = getattr(attn, "layer_idx", None)
-        # Only a library that serves uniform generation rows alone makes the key check them.
-        self._keys_rows_uniform = any(
+        # Only a library that serves uniform generation rows alone, or an active selector
+        # that reads `generation_rows_uniform`, makes the key check row uniformity.
+        self._keys_rows_uniform = self._selector is not None or any(
             getattr(fmha, "requires_uniform_generation_rows", False) for fmha in self.fmha_libs
         )
         registry.INITIALIZED_FMHA_LIBS.update(available)
@@ -494,6 +504,9 @@ class FmhaManager:
             self._kv_len_grid,
             self._keys_kv_len,
         ) = self._build_cache_grids(selector)
+        self._keys_rows_uniform = self._selector is not None or any(
+            getattr(fmha, "requires_uniform_generation_rows", False) for fmha in self.fmha_libs
+        )
         self._cache.clear()
         self._cache_inputs.clear()
 
@@ -596,9 +609,42 @@ class FmhaManager:
         sparse_runtime_params = forward_args.sparse_runtime_params
         block_sparse_inputs = sparse_runtime_params.block_sparse_inputs
         kv_len_bucket = 0
+        context_kv_len_bucket = 0
+        generation_kv_len_bucket = 0
         if self._keys_kv_len:
             raw_kv_len = _extract_max_kv_len(metadata)
             kv_len_bucket = _normalize_fmha_cache_grid_value(raw_kv_len, self._kv_len_grid)
+            if metadata.num_contexts > 0:
+                raw_ctx_kv = _extract_max_kv_len(metadata, phase=FmhaPhase.CONTEXT)
+                context_kv_len_bucket = _normalize_fmha_cache_grid_value(
+                    raw_ctx_kv, self._kv_len_grid
+                )
+            if metadata.num_generations > 0:
+                raw_gen_kv = _extract_max_kv_len(metadata, phase=FmhaPhase.GENERATION)
+                generation_kv_len_bucket = _normalize_fmha_cache_grid_value(
+                    raw_gen_kv, self._kv_len_grid
+                )
+        selector_q_dtype: torch.dtype | None = None
+        selector_attention_input_type: AttentionInputType | None = None
+        selector_sliding_window = 0
+        selector_has_sinks = False
+        selector_is_chunked_prefill = False
+        if self._selector is not None:
+            selector_q_dtype = q.dtype
+            selector_attention_input_type = attention_input_type
+            raw_window = getattr(forward_args, "attention_window_size", None)
+            max_seq_len = int(getattr(metadata, "max_seq_len", 0) or 0)
+            if isinstance(raw_window, int) and not isinstance(raw_window, bool) and raw_window > 0:
+                if (max_seq_len > 0 and raw_window < max_seq_len) or (
+                    max_seq_len == 0 and kv_len_bucket > 0 and raw_window < kv_len_bucket
+                ):
+                    selector_sliding_window = raw_window
+            selector_has_sinks = getattr(forward_args, "attention_sinks", None) is not None
+            selector_is_chunked_prefill = _detect_chunked_prefill(
+                metadata,
+                metadata.num_contexts,
+                FmhaPhase.CONTEXT if metadata.num_contexts > 0 else None,
+            )
         read_only_kv_inputs: _ReadOnlyKVCacheInputs | None = None
         if not forward_args.update_kv_cache:
             read_only_kv_inputs = _ReadOnlyKVCacheInputs(
@@ -646,6 +692,13 @@ class FmhaManager:
                 else ()
             ),
             kv_len_bucket=kv_len_bucket,
+            context_kv_len_bucket=context_kv_len_bucket,
+            generation_kv_len_bucket=generation_kv_len_bucket,
+            selector_q_dtype=selector_q_dtype,
+            selector_attention_input_type=selector_attention_input_type,
+            selector_sliding_window=selector_sliding_window,
+            selector_has_sinks=selector_has_sinks,
+            selector_is_chunked_prefill=selector_is_chunked_prefill,
         )
 
     def _build_selection_context(
@@ -661,7 +714,14 @@ class FmhaManager:
         key = (
             cache_key if cache_key is not None else self._make_cache_key(q, metadata, forward_args)
         )
-        max_kv_len = key.kv_len_bucket if self._keys_kv_len else None
+        max_kv_len: int | None = None
+        if self._keys_kv_len:
+            if phase == FmhaPhase.CONTEXT and key.context_kv_len_bucket > 0:
+                max_kv_len = key.context_kv_len_bucket
+            elif phase == FmhaPhase.GENERATION and key.generation_kv_len_bucket > 0:
+                max_kv_len = key.generation_kv_len_bucket
+            else:
+                max_kv_len = key.kv_len_bucket
         return FmhaSelectionContext.from_request(
             attn,
             q,
@@ -1066,25 +1126,22 @@ class FmhaManager:
                 declined_generation,
             )
 
-        context_fmha = next(
-            (
-                fmha
-                for fmha in ctx_candidates
-                if isinstance(fmha, PhasedFmha)
-                and self._supports_candidate(
-                    fmha,
-                    q,
-                    k,
-                    v,
-                    metadata,
-                    forward_args,
-                    phase=FmhaPhase.CONTEXT,
-                )
-            ),
-            None,
-        )
-        generation_fmha = None
-        declined_fmha = None
+        supported_ctx = [
+            fmha
+            for fmha in ctx_candidates
+            if isinstance(fmha, PhasedFmha)
+            and self._supports_candidate(
+                fmha,
+                q,
+                k,
+                v,
+                metadata,
+                forward_args,
+                phase=FmhaPhase.CONTEXT,
+            )
+        ]
+        supported_gen_active: list[PhasedFmha] = []
+        supported_gen_declined: list[PhasedFmha] = []
         for fmha in gen_candidates:
             if isinstance(fmha, PhasedFmha) and self._supports_candidate(
                 fmha,
@@ -1096,14 +1153,14 @@ class FmhaManager:
                 phase=FmhaPhase.GENERATION,
             ):
                 if fmha not in declined_generation:
-                    generation_fmha = fmha
-                    break
-                if declined_fmha is None:
-                    declined_fmha = fmha
-        if generation_fmha is None:
-            generation_fmha = declined_fmha
+                    supported_gen_active.append(fmha)
+                else:
+                    supported_gen_declined.append(fmha)
+        supported_gen = supported_gen_active + supported_gen_declined
 
-        if context_fmha is not None and generation_fmha is not None:
+        if supported_ctx and supported_gen:
+            context_fmha = supported_ctx[0]
+            generation_fmha = supported_gen[0]
             if context_fmha is generation_fmha:
                 if self._supports_candidate(
                     context_fmha,
@@ -1115,11 +1172,25 @@ class FmhaManager:
                     phase=None,
                 ):
                     return context_fmha
+                # First choice serves each phase separately but not whole-batch: try next ranked pair.
+                for alt_gen in supported_gen[1:]:
+                    if alt_gen is not context_fmha:
+                        combined_fmha = CombinedFmha(attn)
+                        combined_fmha.set_fmha_impls(context_fmha, alt_gen)
+                        return combined_fmha
+                for alt_ctx in supported_ctx[1:]:
+                    if alt_ctx is not generation_fmha:
+                        combined_fmha = CombinedFmha(attn)
+                        combined_fmha.set_fmha_impls(alt_ctx, generation_fmha)
+                        return combined_fmha
             else:
                 combined_fmha = CombinedFmha(attn)
                 combined_fmha.set_fmha_impls(context_fmha, generation_fmha)
                 return combined_fmha
 
+        # Preserve phase-level exclusions when falling back to whole-batch selection.
+        admitted_both = set(ctx_candidates) & set(gen_candidates)
+        eligible_whole = [fmha for fmha in whole_candidates if fmha in admitted_both]
         return self._select_non_mla_ordered(
             attn,
             q,
@@ -1127,7 +1198,7 @@ class FmhaManager:
             v,
             metadata,
             forward_args,
-            whole_candidates,
+            eligible_whole,
             declined_generation,
         )
 
@@ -1212,6 +1283,35 @@ class FmhaManager:
             if ctx_fmha is gen_fmha:
                 if ctx_fmha.can_support(q, k, v, metadata, forward_args):
                     return ctx_fmha
+                alt_gen = self._selector.select_best(  # type: ignore[union-attr]
+                    gen_context,
+                    [fmha for fmha in phased_libs if fmha is not ctx_fmha],
+                    q,
+                    k,
+                    v,
+                    metadata,
+                    forward_args,
+                    phase=FmhaPhase.GENERATION,
+                    declined=declined_generation,
+                ).selected
+                if alt_gen is not None:
+                    combined_fmha = CombinedFmha(attn)
+                    combined_fmha.set_fmha_impls(ctx_fmha, alt_gen)
+                    return combined_fmha
+                alt_ctx = self._selector.select_best(  # type: ignore[union-attr]
+                    ctx_context,
+                    [fmha for fmha in phased_libs if fmha is not gen_fmha],
+                    q,
+                    k,
+                    v,
+                    metadata,
+                    forward_args,
+                    phase=FmhaPhase.CONTEXT,
+                ).selected
+                if alt_ctx is not None:
+                    combined_fmha = CombinedFmha(attn)
+                    combined_fmha.set_fmha_impls(alt_ctx, gen_fmha)
+                    return combined_fmha
             else:
                 combined_fmha = CombinedFmha(attn)
                 combined_fmha.set_fmha_impls(ctx_fmha, gen_fmha)

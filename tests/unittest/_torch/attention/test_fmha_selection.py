@@ -33,7 +33,7 @@ from tensorrt_llm._torch.attention.backends.fmha.global_selector import (
     FMHA_MAX_COMPILE_COST_ENV,
     GlobalFmhaSelector,
 )
-from tensorrt_llm._torch.attention.backends.fmha.interface import FmhaCompileCost, FmhaPhase
+from tensorrt_llm._torch.attention.backends.fmha.interface import Fmha, FmhaCompileCost, FmhaPhase
 from tensorrt_llm._torch.attention.backends.fmha.manager import FmhaManager
 from tensorrt_llm._torch.attention.backends.fmha.perf_table import (
     BUILTIN_FMHA_PERF_TABLES_DIR,
@@ -47,6 +47,7 @@ from tensorrt_llm._torch.attention.backends.fmha.perf_table import (
 from tensorrt_llm._torch.attention.backends.fmha.selection import (
     FmhaSelectionContext,
     FmhaSelector,
+    fmha_lib_name,
     is_fmha_perf_gate_bypassed,
 )
 from tensorrt_llm._torch.attention.backends.interface import (
@@ -87,7 +88,7 @@ def _make_named_phased_cls(
     supported_phases: set[FmhaPhase | None],
     events: list[tuple],
     support_predicate=None,
-) -> type[FakePhasedFmha]:
+) -> type[Fmha]:
     def __init__(self, attn: FakeAttention) -> None:
         FakePhasedFmha.__init__(
             self,
@@ -327,7 +328,6 @@ def test_update_quant_config_preserves_fmha_selector(monkeypatch: pytest.MonkeyP
     attn._fmha_selector = selector
     attn.is_mla_enable = False
     attn.skip_correction_threshold = 0.0
-    attn.cache_context_plan = False
 
     attn.update_quant_config(None)
     assert attn._fmha_manager is not None
@@ -342,9 +342,11 @@ def test_bypass_fmha_perf_gates_context_env_and_cache_isolation(
         FMHA_BYPASS_PERF_GATE_ENV,
         bypass_fmha_perf_gates,
         is_fmha_perf_gate_bypassed,
+        refresh_fmha_perf_gate_bypass_env,
     )
 
     monkeypatch.delenv(FMHA_BYPASS_PERF_GATE_ENV, raising=False)
+    refresh_fmha_perf_gate_bypass_env()
     assert is_fmha_perf_gate_bypassed() is False
 
     with bypass_fmha_perf_gates():
@@ -359,8 +361,13 @@ def test_bypass_fmha_perf_gates_context_env_and_cache_isolation(
         assert is_fmha_perf_gate_bypassed() is False
 
     monkeypatch.setenv(FMHA_BYPASS_PERF_GATE_ENV, "1")
-    assert is_fmha_perf_gate_bypassed() is True
-    assert fmha_manager._is_fmha_cache_enabled() is False
+    refresh_fmha_perf_gate_bypass_env()
+    try:
+        assert is_fmha_perf_gate_bypassed() is True
+        assert fmha_manager._is_fmha_cache_enabled() is False
+    finally:
+        monkeypatch.delenv(FMHA_BYPASS_PERF_GATE_ENV, raising=False)
+        refresh_fmha_perf_gate_bypass_env()
 
 
 def test_prims_ts_perf_gate_bypass_preserves_correctness_gate() -> None:
@@ -423,7 +430,7 @@ def test_cute_dsl_mla_perf_gate_bypass_skips_perf_table_but_keeps_can_implement(
     attn.has_fp8_kv_cache = True
     attn.kv_lora_rank = 512
     attn.qk_rope_head_dim = 64
-    attn.layer_idx = 0
+    setattr(attn, "layer_idx", 0)
 
     fmha = CuteDslMlaFmha.__new__(CuteDslMlaFmha)
     Fmha.__init__(fmha, attn)
@@ -532,7 +539,7 @@ def _make_perf_gated_phased_cls(
     capable: bool = True,
     perf_favorable: bool = True,
     compile_cost: FmhaCompileCost = FmhaCompileCost.PREBUILT,
-) -> type[FakePhasedFmha]:
+) -> type[Fmha]:
     def _predicate(metadata, phase):
         if not capable:
             return False
@@ -2731,7 +2738,11 @@ def test_modeling_v2_thop_attention_dispatch_and_fast_path(
             )
             forward_args.output.fill_(3.0)
 
-    out = thop_attention(**_base_call_kwargs(), attn_metadata=meta, fmha_libs=(_StubSelectedFmha,))
+    out = thop_attention(
+        **{**_base_call_kwargs(), "host_past_key_value_lengths": meta.kv_lens_runtime},
+        attn_metadata=meta,
+        fmha_libs=(_StubSelectedFmha,),
+    )
     assert len(fallback_calls) == 1
     assert dispatched == [(7, 1, True)]
     assert meta.workspace_reclaimable is False
@@ -2764,6 +2775,8 @@ def test_modeling_v2_thop_attention_dispatch_and_fast_path(
     monkeypatch.setattr(
         "tensorrt_llm._torch.modeling_v2._fmha_selection.get_sm_version", lambda: 103
     )
+    monkeypatch.setitem(fmha_registry.FMHA_LIBS, "cute_dsl_mla", _StubCuteDslMla)
+    monkeypatch.setitem(fmha_registry.FMHA_LIBS, "fallback", _StubFallback)
     selector = GlobalFmhaSelector(perf_table_path=gb300_tables)
     mla_kwargs = _base_call_kwargs(num_tokens=32, head_size=576, num_heads=128)
     mla_kwargs.update(
@@ -2803,10 +2816,15 @@ def test_modeling_v2_thop_attention_dispatch_and_fast_path(
         prompt_lens_cpu_runtime=torch.ones(32, dtype=torch.int32),
         kv_cache_manager=SimpleNamespace(layer_offsets={0: 0, 1: 1}),
     )
+    # Put _StubFallback BEFORE _StubCuteDslMla so _StubCuteDslMla can only win via perf tables.
+    mla_kwargs["host_past_key_value_lengths"] = mla_meta.kv_lens_runtime
+    mla_kwargs["max_num_requests"] = mla_meta.max_num_requests
+    mla_kwargs["max_seq_len"] = mla_meta.max_seq_len
+    mla_kwargs["attention_window_size"] = mla_meta.max_seq_len
     mla_out = thop_attention(
         **mla_kwargs,
         attn_metadata=mla_meta,
-        fmha_libs=(_StubCuteDslMla, _StubFallback),
+        fmha_libs=(_StubFallback, _StubCuteDslMla),
         fmha_selector=selector,
     )
     assert mla_picked == ["cute_dsl_mla"]
@@ -2848,15 +2866,705 @@ def test_modeling_v2_thop_attention_targets_forward_attn_metadata() -> None:
         models_root / "qwen4_exp" / "qwen4_35b_a3b_fp8__sm_103__default" / "modeling.py",
         models_root / "qwen4_exp" / "qwen4_35b_a3b_nvfp4__sm_10x__default" / "modeling.py",
     )
+    thop_batch_kw_markers = {
+        "sequence_length",
+        "kv_cache_block_offsets",
+        "host_kv_cache_pool_pointers",
+        "force_prepare_spec_dec_tree_mask",
+    }
     for path in thop_targets:
         src = path.read_text(encoding="utf-8")
         tree = ast.parse(src, filename=str(path))
-        has_attn_metadata_kw = any(
-            isinstance(node, ast.keyword) and node.arg == "attn_metadata" for node in ast.walk(tree)
-        )
-        assert has_attn_metadata_kw, f"Missing attn_metadata= forwarding in {path}"
+        has_thop_metadata_forwarding = False
         for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                func = node.func
+                func_name = (
+                    func.id
+                    if isinstance(func, ast.Name)
+                    else func.attr
+                    if isinstance(func, ast.Attribute)
+                    else None
+                )
+                kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+                md_val = kw_map.get("attn_metadata")
+                is_non_none = md_val is not None and not (
+                    isinstance(md_val, ast.Constant) and md_val.value is None
+                )
+                if is_non_none and (
+                    func_name == "thop_attention"
+                    or (func_name == "dict" and bool(thop_batch_kw_markers & kw_map.keys()))
+                ):
+                    has_thop_metadata_forwarding = True
             if isinstance(node, ast.ImportFrom) and (node.module or "").endswith("_fmha_selection"):
                 raise AssertionError(
                     f"Unexpected _fmha_selection import in {path}; thop_attention dispatches automatically"
                 )
+        assert has_thop_metadata_forwarding, (
+            f"Missing non-None attn_metadata= forwarding to thop_attention in {path}"
+        )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "qwen_target",
+    (
+        "qwen3_8_flash_next_fp8__sm_10x__default",
+        "qwen3_8_flash_next_nvfp4__sm_10x__default",
+        "qwen4_35b_a3b_bf16__sm_103__default",
+        "qwen4_35b_a3b_fp8__sm_103__default",
+        "qwen4_35b_a3b_nvfp4__sm_10x__default",
+    ),
+)
+def test_qwen4_exp_step_args_forwards_non_none_attn_metadata(qwen_target: str) -> None:
+    """#20: Verify each Qwen target's _step_args forwards the actual metadata object (not None)."""
+    path = (
+        Path(__file__).resolve().parents[4]
+        / "tensorrt_llm"
+        / "_torch"
+        / "modeling_v2"
+        / "models"
+        / "qwen4_exp"
+        / qwen_target
+        / "modeling.py"
+    )
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    step_args_fn = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_step_args"
+    )
+    param_name = step_args_fn.args.args[0].arg
+    # Compile just the pure `_step_args` helper in isolation so the test stays CPU-only and fast.
+    mod = ast.Module(body=[step_args_fn], type_ignores=[])
+    ns: dict[str, object] = {
+        "TrtllmAttentionMetadata": object,
+        "get_spec_decoding_position_offsets": lambda _md: "sentinel_pos_offsets",
+    }
+    exec(compile(mod, str(path), "exec"), ns)
+    step_args_callable = ns["_step_args"]
+
+    class _AttrEcho:
+        def __getattr__(self, name: str) -> str:
+            return f"sentinel_{name}"
+
+    md = _AttrEcho()
+    result = step_args_callable(md, 1, 8, False)  # type: ignore[operator]
+    assert result["attn_metadata"] is md, f"{qwen_target}._step_args did not forward {param_name}"
+
+
+@pytest.mark.cpu_only
+def test_perf_table_fallback_group_resolution_and_exact_spike_suppression(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default expanded native fallback libs resolve packaged 'fallback' tables and exact lookups suppress spikes."""
+    from tensorrt_llm._torch.attention.backends.fmha.fallback import NATIVE_FMHA_LIBS
+    from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen import TrtllmGenFmha
+
+    # 1) #26: Expanded native fallback candidate ('trtllm_gen') resolves SM103 'fallback' table
+    #    and beats 'cute_dsl_mla' at B=1, KV=1024 (13.376 us vs 16.272 us), then crosses over at B=32, KV=16384.
+    gb300_tables = BUILTIN_FMHA_PERF_TABLES_DIR / "sm103"
+    events: list[tuple] = []
+    stub_trtllm_gen = _make_perf_gated_phased_cls(
+        "StubTrtllmGen",
+        {FmhaPhase.GENERATION},
+        events,
+        capable=True,
+        perf_favorable=True,
+        compile_cost=FmhaCompileCost.PREBUILT,
+    )
+    stub_cute_dsl = _make_perf_gated_phased_cls(
+        "StubCuteDsl",
+        {FmhaPhase.GENERATION},
+        events,
+        capable=True,
+        perf_favorable=True,
+        compile_cost=FmhaCompileCost.FAST_JIT,
+    )
+    _patch_registry(
+        monkeypatch,
+        {"trtllm_gen": stub_trtllm_gen, "cute_dsl_mla": stub_cute_dsl},
+    )
+    monkeypatch.setattr("tensorrt_llm._utils.get_sm_version", lambda: 103)
+    assert TrtllmGenFmha in NATIVE_FMHA_LIBS
+
+    selector = GlobalFmhaSelector(perf_table_path=gb300_tables)
+    attn = FakeAttention()
+    attn.is_mla_enable = True
+    attn.num_heads = 128
+    attn.num_kv_heads = 1
+    attn.head_dim = 576
+    attn.v_head_dim = 512
+    attn.has_fp8_kv_cache = True
+    attn.kv_cache_dtype = "fp8"
+    mgr = FmhaManager(
+        attn,
+        fmha_libs=("cute_dsl_mla", "trtllm_gen"),
+        use_fmha_libs_env=False,
+        fmha_selector=selector,
+    )
+
+    # B=1, KV=1024: fallback (13.376 us) beats cute_dsl_mla (16.272 us) even when cute_dsl_mla is listed first.
+    q_small = torch.empty((1, 128 * 576), dtype=torch.bfloat16)
+    fwd_small = AttentionForwardArgs(
+        attention_input_type=AttentionInputType.generation_only,
+        output=torch.empty((1, 128 * 512), dtype=torch.bfloat16),
+    )
+    meta_small = _make_metadata(
+        num_contexts=0,
+        num_generations=1,
+        tokens_per_block=64,
+        kv_lens=torch.tensor([1024], dtype=torch.int32),
+    )
+    chosen_small = mgr.select(attn, q_small, None, None, meta_small, fwd_small)
+    assert isinstance(chosen_small, stub_trtllm_gen)
+    ctx_small = FmhaSelectionContext.from_request(
+        attn, q_small, meta_small, fwd_small, phase=FmhaPhase.GENERATION
+    )
+    dec_small = selector.select_best(
+        ctx_small,
+        mgr.fmha_libs,
+        q_small,
+        None,
+        None,
+        meta_small,
+        fwd_small,
+        phase=FmhaPhase.GENERATION,
+    )
+    assert dec_small.tier.startswith("perf_")
+
+    # B=32, KV=16384: cute_dsl_mla wins via SM103 perf tables.
+    q_large = torch.empty((32, 128 * 576), dtype=torch.bfloat16)
+    fwd_large = AttentionForwardArgs(
+        attention_input_type=AttentionInputType.generation_only,
+        output=torch.empty((32, 128 * 512), dtype=torch.bfloat16),
+    )
+    meta_large = _make_metadata(
+        num_contexts=0,
+        num_generations=32,
+        tokens_per_block=64,
+        kv_lens=torch.full((32,), 16384, dtype=torch.int32),
+    )
+    chosen_large = mgr.select(attn, q_large, None, None, meta_large, fwd_large)
+    assert isinstance(chosen_large, stub_cute_dsl)
+
+    # 2) #15: Exact-shape lookup suppresses the 129.504 us spike in SM107 gqa_split_kv at (B=4, KV=32768).
+    sm107_store = FmhaPerfTableStore.load(BUILTIN_FMHA_PERF_TABLES_DIR / "sm107")
+    sig_sm107 = FmhaStaticSignature(
+        sm_version=107,
+        is_mla=False,
+        num_heads=8,
+        num_kv_heads=1,
+        head_dim=256,
+        v_head_dim=256,
+        has_fp8_kv_cache=True,
+        has_fp4_kv_cache=False,
+        q_dtype="bfloat16",
+        output_dtype="bfloat16",
+        tokens_per_block=64,
+        sparse_algorithm="",
+        phase="generation",
+        seq_len_q=1,
+    )
+    gqa_split_table = sm107_store.get_table("gqa_split_kv")
+    assert gqa_split_table is not None
+    raw_spike = gqa_split_table.get_exact(sig_sm107, 4, 32768)
+    assert raw_spike is not None and raw_spike > 100.0
+    preds = sm107_store.predict_candidates(sig_sm107, 4, 32768, ("gqa_split_kv", "gqa_decode"))
+    assert preds["gqa_split_kv"].latency_us < 20.0
+    assert preds["gqa_split_kv"].latency_us < preds["gqa_decode"].latency_us
+
+
+@pytest.mark.cpu_only
+def test_global_selector_compile_budget_prefers_unpredicted_in_budget_over_over_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#13: An over-budget predicted kernel must not beat an unpredicted feasible in-budget kernel."""
+    events: list[tuple] = []
+    in_budget_cls = _make_perf_gated_phased_cls(
+        "InBudgetFastJit",
+        {FmhaPhase.GENERATION},
+        events,
+        capable=True,
+        perf_favorable=True,
+        compile_cost=FmhaCompileCost.FAST_JIT,
+    )
+    over_budget_cls = _make_perf_gated_phased_cls(
+        "OverBudgetSlowJit",
+        {FmhaPhase.GENERATION},
+        events,
+        capable=True,
+        perf_favorable=True,
+        compile_cost=FmhaCompileCost.SLOW_JIT,
+    )
+    _patch_registry(monkeypatch, {"in_budget": in_budget_cls, "over_budget": over_budget_cls})
+
+    attn = FakeAttention()
+    q = torch.empty((8, 128), dtype=torch.bfloat16)
+    meta = _make_metadata(
+        num_contexts=0,
+        num_generations=8,
+        kv_lens=torch.full((8,), 4096, dtype=torch.int32),
+    )
+    fwd = AttentionForwardArgs(attention_input_type=AttentionInputType.generation_only)
+    ctx = FmhaSelectionContext.from_request(attn, q, meta, fwd, phase=FmhaPhase.GENERATION)
+    sig = FmhaStaticSignature.from_context(ctx)
+
+    store = FmhaPerfTableStore()
+    store.record(sig, 8, 4096, "over_budget", 24.0)
+
+    selector = GlobalFmhaSelector(perf_tables=store, max_compile_cost=FmhaCompileCost.FAST_JIT)
+    mgr = FmhaManager(
+        attn,
+        fmha_libs=("over_budget", "in_budget"),
+        use_fmha_libs_env=False,
+        fmha_selector=selector,
+    )
+    chosen = mgr.select(attn, q, None, None, meta, fwd)
+    assert isinstance(chosen, in_budget_cls)
+    dec = selector.select_best(
+        ctx, mgr.fmha_libs, q, None, None, meta, fwd, phase=FmhaPhase.GENERATION
+    )
+    assert dec.tier == "perf_gate_default"
+
+
+@pytest.mark.cpu_only
+def test_selection_context_mask_enum_name_and_cache_key_selector_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#16/#4/#5/#14/#17: Enum mask names, selector-visible cache key fields, and per-phase KV buckets."""
+    from tensorrt_llm._torch.attention.backends.interface import PredefinedAttentionMask
+
+    attn = FakeAttention()
+    q_bf16 = torch.empty((4, 128), dtype=torch.bfloat16)
+    meta_ctx = _make_metadata(
+        num_contexts=2,
+        num_generations=0,
+        kv_lens=torch.full((2,), 2048, dtype=torch.int32),
+    )
+
+    # #16: Direct from_request() resolves integer AttentionForwardArgs.mask_type to enum names.
+    causal_ctx = FmhaSelectionContext.from_request(
+        attn,
+        q_bf16,
+        meta_ctx,
+        AttentionForwardArgs(attention_mask=PredefinedAttentionMask.CAUSAL),
+        phase=FmhaPhase.CONTEXT,
+    )
+    full_ctx = FmhaSelectionContext.from_request(
+        attn,
+        q_bf16,
+        meta_ctx,
+        AttentionForwardArgs(attention_mask=PredefinedAttentionMask.FULL),
+        phase=FmhaPhase.CONTEXT,
+    )
+    assert causal_ctx.attention_mask_type == "causal"
+    assert full_ctx.attention_mask_type == "padding"
+
+    # #4/#5/#17: Cache keys distinguish q_dtype, attention_input_type, is_chunked_prefill,
+    # and generation_rows_uniform when a selector is active.
+    events: list[tuple] = []
+    lib_a = _make_perf_gated_phased_cls(
+        "KeyLibA", {FmhaPhase.CONTEXT, FmhaPhase.GENERATION}, events
+    )
+    lib_b = _make_perf_gated_phased_cls(
+        "KeyLibB", {FmhaPhase.CONTEXT, FmhaPhase.GENERATION}, events
+    )
+    _patch_registry(monkeypatch, {"lib_a": lib_a, "lib_b": lib_b})
+
+    class _FieldSensitiveSelector:
+        def rank_candidates(self, context: FmhaSelectionContext, candidates):
+            prefer_b = (
+                context.q_dtype == "float16"
+                or context.attention_input_type == "context_only"
+                or context.is_chunked_prefill
+                or not context.generation_rows_uniform
+            )
+            return list(reversed(candidates)) if prefer_b else list(candidates)
+
+    mgr = FmhaManager(
+        attn,
+        fmha_libs=("lib_a", "lib_b"),
+        use_fmha_libs_env=False,
+        fmha_selector=_FieldSensitiveSelector(),
+    )
+
+    # q.dtype: BF16 -> lib_a, FP16 -> lib_b (same shape).
+    fwd_mixed = AttentionForwardArgs(attention_input_type=AttentionInputType.mixed)
+    assert isinstance(mgr.select(attn, q_bf16, None, None, meta_ctx, fwd_mixed), lib_a)
+    q_fp16 = torch.empty((4, 128), dtype=torch.float16)
+    assert isinstance(mgr.select(attn, q_fp16, None, None, meta_ctx, fwd_mixed), lib_b)
+
+    # attention_input_type: mixed -> lib_a, context_only -> lib_b (same context-only metadata).
+    fwd_ctx_only = AttentionForwardArgs(attention_input_type=AttentionInputType.context_only)
+    assert isinstance(mgr.select(attn, q_bf16, None, None, meta_ctx, fwd_ctx_only), lib_b)
+
+    # is_chunked_prefill: unchunked -> lib_a, cached prefix -> lib_b.
+    meta_chunked = _make_metadata(
+        num_contexts=2,
+        num_generations=0,
+        kv_lens=torch.full((2,), 2048, dtype=torch.int32),
+    )
+    meta_chunked.num_cached_tokens_per_seq = [512, 0]
+    assert isinstance(mgr.select(attn, q_bf16, None, None, meta_chunked, fwd_mixed), lib_b)
+
+    # generation_rows_uniform: [2, 2] -> lib_a, [1, 3] -> lib_b (same token count = 4).
+    meta_uniform = _make_metadata(
+        num_contexts=0,
+        num_generations=2,
+        kv_lens=torch.full((2,), 1024, dtype=torch.int32),
+    )
+    meta_uniform.seq_lens = torch.tensor([2, 2], dtype=torch.int32)
+    meta_uniform.host_seq_lens = torch.tensor([2, 2], dtype=torch.int32)
+    meta_ragged = _make_metadata(
+        num_contexts=0,
+        num_generations=2,
+        kv_lens=torch.full((2,), 1024, dtype=torch.int32),
+    )
+    meta_ragged.seq_lens = torch.tensor([1, 3], dtype=torch.int32)
+    meta_ragged.host_seq_lens = torch.tensor([1, 3], dtype=torch.int32)
+    fwd_gen = AttentionForwardArgs(attention_input_type=AttentionInputType.generation_only)
+    assert isinstance(mgr.select(attn, q_bf16, None, None, meta_uniform, fwd_gen), lib_a)
+    assert isinstance(mgr.select(attn, q_bf16, None, None, meta_ragged, fwd_gen), lib_b)
+
+    # #14: Mixed batch with context KV=65536 and generation KV=1024 passes phase-specific KV lengths.
+    observed_kv_by_phase: dict[FmhaPhase, int] = {}
+
+    class _PhaseKvGlobalSelector(GlobalFmhaSelector):
+        def select_best(
+            self, context, candidates, q, k, v, metadata, forward_args, *, phase=None, declined=()
+        ):
+            if phase is not None:
+                observed_kv_by_phase[phase] = context.max_kv_len
+            return super().select_best(
+                context, candidates, q, k, v, metadata, forward_args, phase=phase, declined=declined
+            )
+
+    mixed_meta = _make_metadata(
+        num_contexts=1,
+        num_generations=1,
+        kv_lens=torch.tensor([65536, 1024], dtype=torch.int32),
+    )
+    mixed_meta.kv_lens_runtime = torch.tensor([65536, 1024], dtype=torch.int32)
+    mixed_meta.host_past_key_value_lengths = torch.tensor([65536, 1024], dtype=torch.int32)
+    mixed_meta.prompt_lens_cpu_runtime = torch.tensor([65536, 1024], dtype=torch.int32)
+
+    q_mixed = torch.empty((2, 128), dtype=torch.bfloat16)
+    ctx_probe = FmhaSelectionContext.from_request(
+        attn, q_mixed, mixed_meta, fwd_mixed, phase=FmhaPhase.CONTEXT, max_kv_len=65536
+    )
+    gen_probe = FmhaSelectionContext.from_request(
+        attn, q_mixed, mixed_meta, fwd_mixed, phase=FmhaPhase.GENERATION, max_kv_len=1024
+    )
+    mixed_store = FmhaPerfTableStore()
+    mixed_store.record(FmhaStaticSignature.from_context(ctx_probe), 1, 65536, "lib_a", 10.0)
+    mixed_store.record(FmhaStaticSignature.from_context(ctx_probe), 1, 65536, "lib_b", 50.0)
+    mixed_store.record(FmhaStaticSignature.from_context(gen_probe), 1, 1024, "lib_a", 50.0)
+    mixed_store.record(FmhaStaticSignature.from_context(gen_probe), 1, 1024, "lib_b", 10.0)
+    # Put opposite latencies at KV=65536 for generation so leaking ctx KV=65536 would pick lib_a.
+    mixed_store.record(FmhaStaticSignature.from_context(gen_probe), 1, 65536, "lib_a", 5.0)
+    mixed_store.record(FmhaStaticSignature.from_context(gen_probe), 1, 65536, "lib_b", 80.0)
+
+    mixed_mgr = FmhaManager(
+        attn,
+        fmha_libs=("lib_a", "lib_b"),
+        use_fmha_libs_env=False,
+        fmha_selector=_PhaseKvGlobalSelector(perf_tables=mixed_store),
+    )
+    chosen_mixed = mixed_mgr.select(attn, q_mixed, None, None, mixed_meta, fwd_mixed)
+    assert observed_kv_by_phase[FmhaPhase.CONTEXT] == 65536
+    assert observed_kv_by_phase[FmhaPhase.GENERATION] == 1024
+    assert isinstance(chosen_mixed, CombinedFmha)
+    assert isinstance(chosen_mixed._context_impl, lib_a)
+    assert isinstance(chosen_mixed._generation_impl, lib_b)
+
+
+@pytest.mark.cpu_only
+def test_mixed_batch_ranked_pair_fallback_and_phase_exclusion_preservation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#6/#7: Mixed-batch tries next ranked phase pair and preserves phase exclusions on whole-batch fallback."""
+    events: list[tuple] = []
+    # #6: lib_a supports CONTEXT and GENERATION separately, but NOT phase=None; lib_b supports GENERATION.
+    lib_a = _make_perf_gated_phased_cls(
+        "PhaseOnlyA", {FmhaPhase.CONTEXT, FmhaPhase.GENERATION}, events
+    )
+    lib_b = _make_perf_gated_phased_cls("GenAltB", {FmhaPhase.GENERATION}, events)
+    _patch_registry(monkeypatch, {"lib_a": lib_a, "lib_b": lib_b})
+
+    class _PhaseDistinctSelector:
+        def rank_candidates(self, context: FmhaSelectionContext, candidates):
+            # Rank whole-batch differently from per-phase so the ranked mixed-batch pairing path runs.
+            return list(reversed(candidates)) if context.phase is None else list(candidates)
+
+    attn = FakeAttention()
+    q = torch.empty((2, 128), dtype=torch.bfloat16)
+    meta = _make_metadata(
+        num_contexts=1,
+        num_generations=1,
+        kv_lens=torch.full((2,), 2048, dtype=torch.int32),
+    )
+    fwd = AttentionForwardArgs(attention_input_type=AttentionInputType.mixed)
+
+    mgr = FmhaManager(
+        attn,
+        fmha_libs=("lib_a", "lib_b"),
+        use_fmha_libs_env=False,
+        fmha_selector=_PhaseDistinctSelector(),
+    )
+    chosen = mgr.select(attn, q, None, None, meta, fwd)
+    assert isinstance(chosen, CombinedFmha)
+    assert isinstance(chosen._context_impl, lib_a)
+    assert isinstance(chosen._generation_impl, lib_b)
+
+    # #7: Generation selector excludes whole_a, gen_bad cannot serve generation, whole_c is eligible for both.
+    whole_a = _make_perf_gated_phased_cls(
+        "WholeA", {FmhaPhase.CONTEXT, FmhaPhase.GENERATION, None}, events
+    )
+    gen_bad = _make_perf_gated_phased_cls("GenBad", {FmhaPhase.CONTEXT}, events)
+    whole_c = _make_perf_gated_phased_cls("WholeC", {None}, events)
+    _patch_registry(monkeypatch, {"whole_a": whole_a, "gen_bad": gen_bad, "whole_c": whole_c})
+
+    class _ExcludeAForGenSelector:
+        def rank_candidates(self, context: FmhaSelectionContext, candidates):
+            if context.phase == FmhaPhase.GENERATION:
+                return [c for c in candidates if fmha_lib_name(c) != "whole_a"]
+            return list(candidates)
+
+    mgr_excl = FmhaManager(
+        attn,
+        fmha_libs=("whole_a", "gen_bad", "whole_c"),
+        use_fmha_libs_env=False,
+        fmha_selector=_ExcludeAForGenSelector(),
+    )
+    chosen_excl = mgr_excl.select(attn, q, None, None, meta, fwd)
+    assert isinstance(chosen_excl, whole_c)
+
+
+@pytest.mark.cpu_only
+def test_modeling_v2_dispatch_guards_rope_table_and_no_hotpath_env_reads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#18/#19/#22/#23/#24/#25: Sparse DSA, override bypass, rope resize, and no hot-path env reads."""
+    import os
+
+    from tensorrt_llm._torch.attention.backends.fmha.fallback import FallbackFmha
+    from tensorrt_llm._torch.attention.backends.interface import RopeParams
+    from tensorrt_llm._torch.modeling_v2 import _fmha_selection as mv2_fmha
+    from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import thop_attention
+    from tensorrt_llm.quantization.mode import QuantMode
+
+    monkeypatch.delenv(FMHA_GLOBAL_SELECTOR_ENV, raising=False)
+    mv2_fmha.clear_thop_fmha_dispatcher_cache()
+
+    fallback_calls: list[dict] = []
+    monkeypatch.setattr(
+        FallbackFmha, "attention", staticmethod(lambda **kwargs: fallback_calls.append(kwargs))
+    )
+
+    dense_calls: list[str] = []
+
+    class _DenseOnlyMlaStub(Fmha):
+        compile_cost = FmhaCompileCost.FAST_JIT
+
+        def is_supported(self, q, k, v, metadata, forward_args, *, phase=None) -> bool:
+            # Mirror real dense MLA kernels (CuteDslMlaFmha / PrimsTSFmha): decline when sparse_params is set.
+            return self.attn.sparse_params is None
+
+        def forward(self, q, k, v, metadata, forward_args) -> None:
+            dense_calls.append("dense")
+
+    seq_len_t = torch.full((32,), 16384, dtype=torch.int32)
+    host_kv_t = torch.full((32,), 16384, dtype=torch.int32)
+    host_total_t = torch.tensor([0, 32 * 16384], dtype=torch.int64)
+    block_offsets_t = torch.zeros((1, 32, 2, 16), dtype=torch.int32)
+
+    base_md = SimpleNamespace(
+        num_contexts=0,
+        num_ctx_tokens=0,
+        num_generations=32,
+        max_num_requests=32,
+        max_context_length=4096,
+        max_seq_len=32768,
+        tokens_per_block=64,
+        beam_width=1,
+        effective_beam_width=1,
+        use_paged_context_fmha=False,
+        use_spec_decoding=False,
+        is_cross=False,
+        is_cuda_graph=False,
+        workspace_reclaimable=True,
+        kv_lens_cuda_runtime=seq_len_t,
+        kv_lens_runtime=host_kv_t,
+        host_total_kv_lens=host_total_t,
+        kv_cache_block_offsets=block_offsets_t,
+        host_kv_cache_pool_pointers=None,
+        host_kv_cache_pool_mapping=None,
+        kv_cache_params=None,
+        prompt_lens_cpu_runtime=torch.ones(32, dtype=torch.int32),
+        num_sparse_topk=0,
+        kv_cache_manager=SimpleNamespace(layer_offsets={0: 0}),
+    )
+
+    def _call_kwargs() -> dict:
+        q = torch.zeros((32, 64 * 576), dtype=torch.bfloat16)
+        return dict(
+            q=q,
+            k=None,
+            v=None,
+            output=torch.zeros((32, 64 * 512), dtype=torch.bfloat16),
+            output_sf=None,
+            workspace=None,
+            sequence_length=seq_len_t,
+            host_past_key_value_lengths=host_kv_t,
+            host_total_kv_lens=host_total_t,
+            context_lengths=torch.ones(32, dtype=torch.int32),
+            host_context_lengths=torch.ones(32, dtype=torch.int32),
+            host_request_types=torch.ones(32, dtype=torch.int32),
+            max_context_q_len_override=None,
+            kv_cache_block_offsets=block_offsets_t,
+            host_kv_cache_pool_pointers=None,
+            host_kv_cache_pool_mapping=None,
+            cache_indirection=None,
+            kv_scale_orig_quant=None,
+            kv_scale_quant_orig=None,
+            out_scale=None,
+            rotary_inv_freq=None,
+            rotary_cos_sin=None,
+            latent_cache=None,
+            q_pe=None,
+            block_ids_per_seq=None,
+            attention_sinks=None,
+            is_fused_qkv=False,
+            update_kv_cache=True,
+            predicted_tokens_per_seq=1,
+            local_layer_idx=0,
+            num_heads=64,
+            num_kv_heads=1,
+            head_size=576,
+            tokens_per_block=64,
+            max_num_requests=32,
+            max_context_length=4096,
+            max_seq_len=32768,
+            attention_window_size=32768,
+            beam_width=1,
+            mask_type=1,
+            quant_mode=int(QuantMode.from_description(use_fp8_kv_cache=True)),
+            q_scaling=1.0,
+            position_embedding_type=0,
+            rope_dim=64,
+            rope_base=10000.0,
+            rope_scale_type=0,
+            rope_scale=1.0,
+            rope_short_m_scale=1.0,
+            rope_long_m_scale=1.0,
+            rope_max_positions=4096,
+            rope_original_max_positions=4096,
+            use_paged_context_fmha=False,
+            attention_input_type=2,
+            is_mla_enable=True,
+            chunked_prefill_buffer_batch_size=1,
+            q_lora_rank=1536,
+            kv_lora_rank=512,
+            qk_nope_head_dim=128,
+            qk_rope_head_dim=64,
+            v_head_dim=512,
+            rope_append=True,
+            mrope_rotary_cos_sin=None,
+            mrope_position_deltas=None,
+            helix_position_offsets=None,
+            helix_is_inactive_rank=None,
+            attention_chunk_size=None,
+            softmax_stats_tensor=None,
+            is_spec_decoding_enabled=False,
+            use_spec_decoding=False,
+            is_spec_dec_tree=False,
+            spec_decoding_generation_lengths=None,
+            spec_decoding_position_offsets=None,
+            spec_decoding_packed_mask=None,
+            spec_decoding_bl_tree_mask_offset=None,
+            spec_decoding_bl_tree_mask=None,
+            spec_bl_tree_first_sparse_mask_offset_kv=None,
+            sparse_kv_indices=None,
+            sparse_kv_offsets=None,
+            sparse_attn_indices=None,
+            sparse_attn_offsets=None,
+            sparse_attn_indices_block_size=1,
+        )
+
+    # #18: Sparse DSA call without sparse_params declines dispatch -> FallbackFmha.attention; dense stub never runs.
+    dsa_kw = _call_kwargs()
+    dsa_kw["sparse_attn_indices"] = torch.zeros((32, 2048), dtype=torch.int32)
+    thop_attention(**dsa_kw, attn_metadata=base_md, fmha_libs=(_DenseOnlyMlaStub,))
+    assert dense_calls == []
+    assert len(fallback_calls) == 1
+
+    # #18b: With sparse_params tagged on metadata, real adapter propagates sparse_params so dense MLA declines.
+    dsa_md = SimpleNamespace(**vars(base_md), sparse_params=SimpleNamespace(algorithm="dsa"))
+    thop_attention(**dsa_kw, attn_metadata=dsa_md, fmha_libs=(_DenseOnlyMlaStub,))
+    assert dense_calls == []
+    assert len(fallback_calls) == 2
+
+    # #23: Per-call num_sparse_topk=2048 override vs md.num_sparse_topk=0 bypasses selection cleanly.
+    topk_kw = _call_kwargs()
+    topk_kw["num_sparse_topk"] = 2048
+    thop_attention(**topk_kw, attn_metadata=base_md, fmha_libs=(_DenseOnlyMlaStub,))
+    assert dense_calls == []
+    assert len(fallback_calls) == 3
+    assert fallback_calls[-1]["num_sparse_topk"] == 2048
+    assert base_md.num_sparse_topk == 0
+
+    # #19/#22: Per-call sequence_length / max_num_requests overrides bypass selection.
+    chunk_kw = _call_kwargs()
+    chunk_kw["sequence_length"] = torch.full((32,), 512, dtype=torch.int32)
+    thop_attention(**chunk_kw, attn_metadata=base_md, fmha_libs=(_DenseOnlyMlaStub,))
+    assert dense_calls == []
+    assert len(fallback_calls) == 4
+
+    helix_kw = _call_kwargs()
+    helix_kw["max_num_requests"] = 8
+    thop_attention(**helix_kw, attn_metadata=base_md, fmha_libs=(_DenseOnlyMlaStub,))
+    assert dense_calls == []
+    assert len(fallback_calls) == 5
+
+    # #24: _FlatLayerAdapter._ensure_rope_table_size validates caller rotary table and expands when undersized.
+    rope_params = RopeParams(dim=64, max_positions=512)
+    adapter = mv2_fmha._FlatLayerAdapter(
+        layer_idx=0,
+        local_layer_idx=0,
+        num_heads=128,
+        num_kv_heads=1,
+        head_dim=576,
+        v_head_dim=512,
+        is_mla_enable=True,
+        q_lora_rank=1536,
+        kv_lora_rank=512,
+        qk_nope_head_dim=128,
+        qk_rope_head_dim=64,
+        rope_append=True,
+        predicted_tokens_per_seq=1,
+        quant_mode=int(QuantMode.from_description(use_fp8_kv_cache=True)),
+        q_scaling=1.0,
+        attention_chunk_size=None,
+        position_embedding_type=0,
+        rope_params=rope_params,
+        skip_correction_threshold=0.0,
+        device=torch.device("cpu"),
+    )
+    caller_cos_sin = torch.ones(1024 * 64, dtype=torch.float32)
+    adapter.rotary_cos_sin = caller_cos_sin
+    adapter._ensure_rope_table_size(1024)
+    assert adapter.rotary_cos_sin is caller_cos_sin
+    adapter._ensure_rope_table_size(2048)
+    assert adapter.rotary_cos_sin is not None
+    assert adapter.rotary_cos_sin.numel() >= 2048 * 64
+
+    # #25: Hot-path should_dispatch_thop_fmha() and is_fmha_perf_gate_bypassed() never read os.environ.
+    def _forbid_env(*args, **kwargs):
+        raise AssertionError("Per-step FMHA dispatch must not read os.environ")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os.environ, "get", _forbid_env)
+        assert mv2_fmha.should_dispatch_thop_fmha(base_md) is False
+        assert is_fmha_perf_gate_bypassed() is False
+    mv2_fmha.clear_thop_fmha_dispatcher_cache()

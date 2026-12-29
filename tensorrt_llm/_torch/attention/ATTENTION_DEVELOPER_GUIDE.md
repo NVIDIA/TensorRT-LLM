@@ -758,10 +758,17 @@ In addition to a static `fmha_libs` list, callers can pass `fmha_selector` to
     `GlobalFmhaSelector.from_env()` automatically when
     `TRTLLM_FMHA_GLOBAL_SELECTOR=1`.
   - Targets calling `catalog.attention.thop_attention(...)` forward
-    `attn_metadata=md` so `thop_attention` dispatches through `FmhaManager`
-    (via `tensorrt_llm/_torch/modeling_v2/_fmha_selection.py`) whenever
-    `TRTLLM_FMHA_GLOBAL_SELECTOR=1` or an explicit `fmha_selector` / `fmha_libs`
-    is supplied.
+    `attn_metadata=md` so `thop_attention` can dispatch through `FmhaManager`
+    (via `tensorrt_llm/_torch/modeling_v2/_fmha_selection.py`) when
+    `TRTLLM_FMHA_GLOBAL_SELECTOR=1` (resolved once at module load) or an
+    explicit `fmha_selector` / `fmha_libs` is supplied. Dispatch automatically
+    falls back directly to `FallbackFmha.attention` without consulting the
+    selector when `attn_metadata` is `None`, when the call uses a mask type
+    other than causal/padding, when per-call arguments override fields on
+    `attn_metadata` (such as `use_paged_context_fmha`, `is_cross`,
+    `sequence_length`, `host_past_key_value_lengths`, `host_total_kv_lens`,
+    `kv_cache_block_offsets`, `max_num_requests`, or `num_sparse_topk`), or
+    when sparse index inputs are supplied without `attn_metadata.sparse_params`.
 
 ##### 3.2.2.2 Library contract
 

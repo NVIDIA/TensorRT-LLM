@@ -627,6 +627,7 @@ class K3DecodeMLA(nn.Module):
         cu_q_seqlens: Optional[torch.Tensor] = None,
         cu_kv_seqlens: Optional[torch.Tensor] = None,
         fmha_scheduler_counter: Optional[torch.Tensor] = None,
+        forward_metadata: bool = True,
     ) -> torch.Tensor:
         """``attention/thop_attention`` with what the built-in MLA's backends hand it: the context backend runs the
         heads as MHA over [nope | rope] = 192, the generation backend as latent MQA over 576 with v = 512."""
@@ -726,7 +727,7 @@ class K3DecodeMLA(nn.Module):
             num_ctx_tokens=md.num_ctx_tokens,
             max_num_sequences=md.max_num_sequences,
             trtllm_gen_jit_warmup=bool(getattr(md, "trtllm_gen_jit_warmup", False)),
-            attn_metadata=md,
+            attn_metadata=md if forward_metadata else None,
         )
 
     # -- context ------------------------------------------------------------------------------------------------
@@ -887,6 +888,7 @@ class K3DecodeMLA(nn.Module):
                 host_total_kv_lens=host_total,
                 softmax_stats_tensor=temp_stats,
                 chunked_prefill_buffer_batch_size=buffer_batch,
+                forward_metadata=False,
             )
             merge_chunked_attention_for_mla(
                 merged_attn=output,

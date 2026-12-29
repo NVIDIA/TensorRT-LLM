@@ -41,16 +41,30 @@ FMHA_BYPASS_PERF_GATE_ENV = "TRTLLM_FMHA_BYPASS_PERF_GATE"
 _PERF_GATE_BYPASS_STATE = threading.local()
 
 
+def _read_perf_gate_bypass_env() -> bool:
+    return os.environ.get(FMHA_BYPASS_PERF_GATE_ENV, "").strip().lower() in ("1", "true", "yes")
+
+
+# Read once at import time so per-step FMHA selection/cache checks never touch os.environ.
+_FMHA_BYPASS_PERF_GATE_FROM_ENV = _read_perf_gate_bypass_env()
+
+
+def refresh_fmha_perf_gate_bypass_env() -> bool:
+    """Re-read ``TRTLLM_FMHA_BYPASS_PERF_GATE`` from the environment (intended for tests)."""
+    global _FMHA_BYPASS_PERF_GATE_FROM_ENV
+    _FMHA_BYPASS_PERF_GATE_FROM_ENV = _read_perf_gate_bypass_env()
+    return _FMHA_BYPASS_PERF_GATE_FROM_ENV
+
+
 def is_fmha_perf_gate_bypassed() -> bool:
     """Return True when benchmark/tuning mode bypasses hardcoded FMHA perf gates.
 
     Correctness checks (such as ``_kernel_can_implement`` and metadata validation)
     always remain active; only heuristic ``_is_perf_favorable`` gates are bypassed.
     """
-    depth = getattr(_PERF_GATE_BYPASS_STATE, "depth", 0)
-    if depth > 0:
+    if getattr(_PERF_GATE_BYPASS_STATE, "depth", 0) > 0:
         return True
-    return os.environ.get(FMHA_BYPASS_PERF_GATE_ENV, "").strip().lower() in ("1", "true", "yes")
+    return _FMHA_BYPASS_PERF_GATE_FROM_ENV
 
 
 @contextlib.contextmanager
@@ -247,6 +261,13 @@ class FmhaSelectionContext:
                 attention_mask_type = "custom_mask"
             else:
                 mask_type = getattr(forward_args, "mask_type", None)
+                if isinstance(mask_type, int) and not isinstance(mask_type, bool):
+                    from tensorrt_llm.functional import AttentionMaskType
+
+                    try:
+                        mask_type = AttentionMaskType(mask_type)
+                    except ValueError:
+                        pass
                 attention_mask_type = (
                     mask_type.name if hasattr(mask_type, "name") else str(mask_type)
                 )

@@ -302,9 +302,16 @@ class GlobalFmhaSelector:
             return None
 
         if max_compile_cost is not None:
+            has_in_budget_feasible = any(
+                getattr(type(fmha), "compile_cost", FmhaCompileCost.PREBUILT).rank
+                <= max_compile_cost.rank
+                for fmha in feasible
+            )
             within_budget = [item for item in scored if item[2] <= max_compile_cost.rank]
             if within_budget:
                 scored = within_budget
+            elif has_in_budget_feasible:
+                return None
 
         in_range = [item for item in scored if item[3] != "extrapolated"]
         if in_range:

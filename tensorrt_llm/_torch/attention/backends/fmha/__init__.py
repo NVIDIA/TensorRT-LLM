@@ -70,6 +70,7 @@ from .selection import (
     bypass_fmha_perf_gates,
     fmha_lib_name,
     is_fmha_perf_gate_bypassed,
+    refresh_fmha_perf_gate_bypass_env,
 )
 from .triton_custom_mask import TritonCustomMaskFmha
 from .trtllm_gen import TrtllmGenFmha
@@ -128,6 +129,7 @@ __all__ = [
     "fmha_lib_name",
     "get_enabled_fmha_lib_classes",
     "is_fmha_perf_gate_bypassed",
+    "refresh_fmha_perf_gate_bypass_env",
     "resolve_max_compile_cost",
     "resolve_perf_table_path",
 ]

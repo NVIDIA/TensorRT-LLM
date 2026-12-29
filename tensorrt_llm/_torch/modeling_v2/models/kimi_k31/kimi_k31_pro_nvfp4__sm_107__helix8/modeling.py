@@ -816,6 +816,7 @@ def _token_major_sparse_args(md: Any) -> dict:
             max_num_requests=view.max_num_rows,
             context_lengths=view.prompt_lens_cuda,
             host_request_types=view.host_request_types,
+            attn_metadata=None,
         )
     return args
 

@@ -51,6 +51,20 @@ def _env_flag_enabled(env_name: str) -> bool:
     return os.environ.get(env_name, "").strip().lower() in ("1", "true", "yes")
 
 
+# Switch for routing Modeling V2 ``thop_attention`` calls through ``FmhaManager`` with the
+# offline global FMHA selector. Defaults to off so existing targets keep their fixed
+# ``FallbackFmha.attention`` path until opted in via ``TRTLLM_FMHA_GLOBAL_SELECTOR=1`` at
+# process startup (read once at module load, never per step).
+_THOP_GLOBAL_SELECTOR_ENABLED: bool = _env_flag_enabled(FMHA_GLOBAL_SELECTOR_ENV)
+
+
+def refresh_thop_fmha_dispatch_env() -> bool:
+    """Re-read ``TRTLLM_FMHA_GLOBAL_SELECTOR`` for ``thop_attention`` dispatch (intended for tests)."""
+    global _THOP_GLOBAL_SELECTOR_ENABLED
+    _THOP_GLOBAL_SELECTOR_ENABLED = _env_flag_enabled(FMHA_GLOBAL_SELECTOR_ENV)
+    return _THOP_GLOBAL_SELECTOR_ENABLED
+
+
 def should_dispatch_thop_fmha(
     attn_metadata: Any,
     fmha_selector: FmhaSelector | None = None,
@@ -61,7 +75,7 @@ def should_dispatch_thop_fmha(
         return False
     if fmha_selector is not None or fmha_libs is not None:
         return True
-    return _env_flag_enabled(FMHA_GLOBAL_SELECTOR_ENV)
+    return _THOP_GLOBAL_SELECTOR_ENABLED
 
 
 def _resolve_model_layer_idx(local_layer_idx: int, attn_metadata: Any) -> int:
@@ -102,6 +116,7 @@ class _FlatLayerAdapter:
         position_embedding_type: int,
         rope_params: RopeParams,
         skip_correction_threshold: float,
+        sparse_params: Any = None,
         device: torch.device,
     ) -> None:
         self.layer_idx = layer_idx
@@ -140,7 +155,7 @@ class _FlatLayerAdapter:
         else:
             self.kv_cache_dtype = "auto"
 
-        self.sparse_params = None
+        self.sparse_params = sparse_params
         self.gqa_decode = None
         self.gqa_decode_fmha = None
         self.context_fmha_head_dim_per_stage_kv = 0
@@ -194,9 +209,27 @@ class _FlatLayerAdapter:
             self._default_kv_scale = torch.ones(1, dtype=torch.float32, device=self._device)
         return self._default_kv_scale
 
+    def _ensure_rope_table_size(self, required_max_positions: int) -> None:
+        if self.rope_params.dim <= 0:
+            return
+        floats_per_position = self.rope_params.dim * (2 if self.rope_params.duplicate_data else 1)
+        table_max_positions = (
+            self.rotary_cos_sin.numel() // floats_per_position
+            if self.rotary_cos_sin is not None
+            else 0
+        )
+        self.rope_params.max_positions = max(
+            self.rope_params.max_positions,
+            table_max_positions,
+            required_max_positions,
+        )
+        if required_max_positions > table_max_positions:
+            self.rotary_inv_freq, self.rotary_cos_sin = self.rope_params.create_rope_const_params()
+
 
 def clear_thop_fmha_dispatcher_cache() -> None:
     """Clear cached ``FmhaManager`` instances created for ``thop_attention`` dispatch."""
+    refresh_thop_fmha_dispatch_env()
     with _THOP_DISPATCHER_LOCK:
         _THOP_DISPATCHER_CACHE.clear()
 
@@ -222,6 +255,7 @@ def _get_or_create_thop_dispatcher(
     position_embedding_type: int,
     rope_params: RopeParams,
     skip_correction_threshold: float,
+    sparse_params: Any,
     device: torch.device,
     fmha_libs: tuple[str | type[Fmha], ...] | None,
     fmha_selector: FmhaSelector | None,
@@ -247,6 +281,7 @@ def _get_or_create_thop_dispatcher(
         int(position_embedding_type),
         rope_params,
         float(skip_correction_threshold),
+        getattr(sparse_params, "algorithm", None),
         str(device),
         fmha_libs,
         id(fmha_selector) if fmha_selector is not None else None,
@@ -278,6 +313,7 @@ def _get_or_create_thop_dispatcher(
             position_embedding_type=position_embedding_type,
             rope_params=rope_params,
             skip_correction_threshold=skip_correction_threshold,
+            sparse_params=sparse_params,
             device=device,
         )
         manager = FmhaManager(
@@ -373,18 +409,72 @@ def dispatch_thop_attention(
     kv_norm_weight: Optional[torch.Tensor],
     kv_norm_eps: float,
     skip_correction_threshold: float,
+    sequence_length: Optional[torch.Tensor] = None,
+    host_past_key_value_lengths: Optional[torch.Tensor] = None,
+    host_total_kv_lens: Optional[torch.Tensor] = None,
+    kv_cache_block_offsets: Optional[torch.Tensor] = None,
+    max_num_requests: Optional[int] = None,
+    num_sparse_topk: Optional[int] = None,
 ) -> bool:
     """Dispatch a ``thop_attention`` call through ``FmhaManager`` when compatible.
 
     Returns ``True`` if a library handled the call, or ``False`` when the caller
     should fall back directly to ``FallbackFmha.attention``.
     """
-    # Avoid mutating engine metadata when a caller overrides metadata-level flags.
+    # Avoid mutating engine metadata when a caller overrides metadata-level flags or views.
     if bool(use_paged_context_fmha) != bool(
         getattr(attn_metadata, "use_paged_context_fmha", False)
     ):
         return False
     if bool(is_cross) != bool(getattr(attn_metadata, "is_cross", False)):
+        return False
+    md_seq_len = getattr(attn_metadata, "kv_lens_cuda_runtime", None)
+    if sequence_length is not None and md_seq_len is not None and sequence_length is not md_seq_len:
+        return False
+    md_host_kv_lens = getattr(attn_metadata, "kv_lens_runtime", None)
+    if (
+        host_past_key_value_lengths is not None
+        and md_host_kv_lens is not None
+        and host_past_key_value_lengths is not md_host_kv_lens
+    ):
+        return False
+    md_host_total_kv = getattr(attn_metadata, "host_total_kv_lens", None)
+    if (
+        host_total_kv_lens is not None
+        and md_host_total_kv is not None
+        and host_total_kv_lens is not md_host_total_kv
+    ):
+        return False
+    md_block_offsets = getattr(attn_metadata, "kv_cache_block_offsets", None)
+    if (
+        kv_cache_block_offsets is not None
+        and md_block_offsets is not None
+        and kv_cache_block_offsets is not md_block_offsets
+    ):
+        return False
+    md_max_num_requests = getattr(attn_metadata, "max_num_requests", None)
+    if (
+        max_num_requests is not None
+        and md_max_num_requests is not None
+        and int(max_num_requests) != int(md_max_num_requests)
+    ):
+        return False
+    if num_sparse_topk is not None and int(num_sparse_topk) != int(
+        getattr(attn_metadata, "num_sparse_topk", 0) or 0
+    ):
+        return False
+
+    # Sparse calls require sparse_params on the layer adapter so dense MLA kernels never accept
+    # a call carrying sparse index buffers.
+    sparse_params = getattr(attn_metadata, "sparse_params", None)
+    has_sparse_inputs = (
+        sparse_attn_indices is not None
+        or sparse_kv_indices is not None
+        or sparse_attn_offsets is not None
+        or sparse_kv_offsets is not None
+        or (num_sparse_topk is not None and int(num_sparse_topk) > 0)
+    )
+    if has_sparse_inputs and sparse_params is None:
         return False
 
     resolved_mask_type = AttentionMaskType(mask_type)
@@ -436,6 +526,7 @@ def dispatch_thop_attention(
         position_embedding_type=position_embedding_type,
         rope_params=rope_params,
         skip_correction_threshold=skip_correction_threshold,
+        sparse_params=sparse_params,
         device=q.device,
         fmha_libs=resolved_libs,
         fmha_selector=fmha_selector,
@@ -528,5 +619,6 @@ def dispatch_thop_attention(
 __all__ = [
     "clear_thop_fmha_dispatcher_cache",
     "dispatch_thop_attention",
+    "refresh_thop_fmha_dispatch_env",
     "should_dispatch_thop_fmha",
 ]

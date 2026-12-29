@@ -582,6 +582,12 @@ class ThopAttention(OpWrapper):
                 kv_norm_weight=kv_norm_weight,
                 kv_norm_eps=kv_norm_eps,
                 skip_correction_threshold=skip_correction_threshold,
+                sequence_length=sequence_length,
+                host_past_key_value_lengths=host_past_key_value_lengths,
+                host_total_kv_lens=host_total_kv_lens,
+                kv_cache_block_offsets=kv_cache_block_offsets,
+                max_num_requests=max_num_requests,
+                num_sparse_topk=num_sparse_topk,
             ):
                 return output
         FallbackFmha.attention(

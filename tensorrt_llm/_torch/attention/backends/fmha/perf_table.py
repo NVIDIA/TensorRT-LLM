@@ -516,6 +516,10 @@ class BackendPerfTable:
 
         exact = samples.get((target_b, target_kv))
         if exact is not None:
+            row_pts = [(kv, lat) for (b, kv), lat in samples.items() if b == target_b and kv > 0]
+            if len(row_pts) >= 3:
+                cleaned = dict(_suppress_kv_spikes(row_pts))
+                exact = cleaned.get(target_kv, exact)
             return LatencyPrediction(latency_us=exact, mode="exact")
 
         pos_samples = {(b, kv): lat for (b, kv), lat in samples.items() if b > 0 and kv > 0}
@@ -805,8 +809,20 @@ class FmhaPerfTableStore:
         """Independently predict each feasible backend's latency for ``(signature, B, KV)``."""
         predictions: dict[str, LatencyPrediction] = {}
         local_signature = replace(signature, kv_replicas=1) if signature.kv_replicas > 1 else None
+        fallback_names = _fallback_lib_names()
+        fallback_group_table = self._tables.get("fallback")
+        fallback_group_scored = False
         for name in feasible_names:
             table = self._tables.get(name)
+            used_fallback_group = False
+            if (
+                table is None
+                and fallback_group_table is not None
+                and not fallback_group_scored
+                and name in fallback_names
+            ):
+                table = fallback_group_table
+                used_fallback_group = True
             if table is None:
                 continue
             pred = table.predict(
@@ -828,9 +844,10 @@ class FmhaPerfTableStore:
                 )
             if pred is not None:
                 predictions[name] = pred
+                if used_fallback_group:
+                    fallback_group_scored = True
 
         if guard_fallback_extrapolation and predictions:
-            fallback_names = _fallback_lib_names()
             has_specialized = any(name not in fallback_names for name in predictions)
             if has_specialized:
                 # Do not extrapolate catch-all fallback libraries across unmeasured shapes when a
