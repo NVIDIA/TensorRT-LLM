@@ -230,13 +230,15 @@ def _create_mpi_tcp_store(
     prefer_launcher_addr: bool = False,
     check_multihost_loopback: bool = True,
     honor_use_libuv: bool = False,
-) -> tuple[dist.TCPStore, str, int]:
+    allow_store_refusal: bool = False,
+) -> tuple[dist.TCPStore, str, int] | str:
     """Host a fresh OS-assigned TCPStore on rank 0 and share its endpoint over MPI.
 
     Rank 0 binds the store directly on port 0, eliminating the bind-close-rebind
     race and ensuring each process-group lifetime gets its own store rather than
     reusing a fixed ``MASTER_PORT`` across reused MPI worker pools. The broadcast
-    is unconditional and carries rank 0's error so all ranks raise together.
+    is unconditional. Only an optional caller can receive the broadcast
+    error string in place of the store. All other failures propagate.
     """
     store = None
     payload = None
@@ -266,17 +268,27 @@ def _create_mpi_tcp_store(
                 else (addr, store.port, loopback, None)
             )
         except Exception as err:
-            payload = (
-                (None, None, False, None, repr(err))
-                if prefer_launcher_addr
-                else (None, None, False, repr(err))
-            )
+            try:
+                reason = repr(err)
+                payload = (
+                    (None, None, False, None, reason)
+                    if prefer_launcher_addr
+                    else (None, None, False, reason)
+                )
+            except Exception:  # noqa: BLE001 - the broadcast must survive a formatting failure
+                payload = (
+                    (None, None, False, None, "store setup failed")
+                    if prefer_launcher_addr
+                    else (None, None, False, "store setup failed")
+                )
     if prefer_launcher_addr:
         host, port, loopback, root_launcher_port, error = comm.bcast(payload, root=0)
     else:
         host, port, loopback, error = comm.bcast(payload, root=0)
         root_launcher_port = None
     if error is not None:
+        if allow_store_refusal:
+            return error
         raise _RootStoreRefused(
             f"[{tag}] rank 0 could not host the torch.distributed rendezvous store: {error}"
         )
@@ -443,7 +455,9 @@ def init_torch_distributed(
     )
 
 
-def ensure_cutedsl_torch_distributed(ep_size: int) -> None:
+def ensure_cutedsl_torch_distributed(
+    ep_size: int, *, allow_store_refusal: bool = False
+) -> str | None:
     """Bootstrap a torch.distributed NCCL WORLD group under the MPI orchestrator.
 
     The MPI orchestrator (trtllm-bench / mpirun) never calls
@@ -453,7 +467,9 @@ def ensure_cutedsl_torch_distributed(ep_size: int) -> None:
     ``init_process_group`` alone would never rendezvous with its peers.
 
     Args:
-        ep_size: Expert-parallel world size; must match the MPI world before bootstrap.
+        ep_size: Expert-parallel world size. It must match the MPI world before bootstrap.
+        allow_store_refusal: Return the broadcast root store error for an optional caller.
+            Return None when the group is ready or bootstrap does not apply.
     """
     if not dist.is_available() or dist.is_initialized():
         return
@@ -490,9 +506,17 @@ def ensure_cutedsl_torch_distributed(ep_size: int) -> None:
     # is unconditional and also carries rank 0's failure, so every rank
     # raises together instead of waiting for a store that never came up.
     comm = mpi_comm()
-    store, host, port = _create_mpi_tcp_store(
-        comm, rank, world, tag="MegaMoECuteDsl", resolve_host=_pick_rendezvous_host
+    result = _create_mpi_tcp_store(
+        comm,
+        rank,
+        world,
+        tag="MegaMoECuteDsl",
+        resolve_host=_pick_rendezvous_host,
+        allow_store_refusal=allow_store_refusal,
     )
+    if isinstance(result, str):
+        return result
+    store, host, port = result
     # The executor already bound this rank's device before the model was
     # built (base_worker: global_mpi_rank() % device_count). Re-deriving it
     # here could pick a different GPU (e.g. a disagg ctx/gen pair sharing a
@@ -501,11 +525,13 @@ def ensure_cutedsl_torch_distributed(ep_size: int) -> None:
     device_id = None
     if torch.cuda.is_available():
         device_id = torch.device("cuda", torch.cuda.current_device())
-    logger.info(
-        f"[MegaMoECuteDsl] torch.distributed not initialized under MPI; "
-        f"bootstrapping NCCL WORLD group (rank={rank}/{world}, "
-        f"device={device_id}, store={host}:{port}) for the EP rendezvous."
-    )
+    # An unavailable logger must not prevent one rank from joining WORLD.
+    with contextlib.suppress(Exception):
+        logger.info(
+            f"[MegaMoECuteDsl] torch.distributed not initialized under MPI; "
+            f"bootstrapping NCCL WORLD group (rank={rank}/{world}, "
+            f"device={device_id}, store={host}:{port}) for the EP rendezvous."
+        )
     init_torch_distributed(
         backend="cuda:nccl,cpu:gloo",
         store=store,

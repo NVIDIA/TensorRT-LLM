@@ -174,6 +174,8 @@ import functools
 import math
 import os
 import re
+from contextlib import suppress
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple
 
 import torch
@@ -6714,6 +6716,11 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         self._route_front: _RouteFront | None = None
         # The tep4 MoE finalize + all-reduce launch (`TEP_FINAR_ENV`), built once after it.
         self._tep_finar: _TepFinar | None = None
+        # Reserve the outcome slots before setup. A declined TP sum stays disabled on refit.
+        self._tep_tpsum: _TEP_FINAR.TepTpSum | None = None
+        self._tep_tpsum_attempted = False
+        self._tep_hc_fuse: _TepHcFuse | None = None
+        self._xlayer_pf: _XLayerPrefetch | None = None
         # Everything derived from the KV cache manager (`_bind_cache_manager`).
         self._bound: _Bound | None = None
         self._binds = 0
@@ -7006,8 +7013,8 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
             # The prefill CuteDSL MoE's output memset, beside its FC1 (`fp4_moe_renorm_cute_dsl`):
             # its own stream, so the join before FC2 does not also wait for the shared expert.
             self._moe_memset_stream = torch.cuda.Stream(device=device)
-            self.tp_sum = self._tp_sum_op()
-            self.expert_sum = self._expert_sum_op()
+            tp_sum = self._tp_sum_op()
+            self.tp_sum, self.expert_sum = tp_sum, self._expert_sum_op(tp_sum)
             self._draft_fp8_ag = None
             if (
                 os.environ.get("TRTLLM_QWEN4_EXP_DRAFT_FP8_AG", "0") != "0"
@@ -7125,13 +7132,11 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         if self._tep_finar is None and device.type == "cuda":
             self._tep_finar = _tep_finar_build(self, device)
         # Keep the initial refusal across refits. Rebind a successful launch after each walk.
-        if device.type == "cuda" and not hasattr(self, "_tep_tpsum"):
-            self._tep_tpsum = _tep_tpsum_build(self, device)
-        elif getattr(self, "_tep_tpsum", None) is not None:
-            _tep_tpsum_bind(self, self._tep_tpsum)
-        if getattr(self, "_tep_hc_fuse", None) is None and device.type == "cuda":
+        if device.type == "cuda":
+            _tep_tpsum_bind(self, device)
+        if self._tep_hc_fuse is None and device.type == "cuda":
             self._tep_hc_fuse = _tep_hc_fuse_build(self, device)
-        if getattr(self, "_xlayer_pf", None) is None and device.type == "cuda":
+        if self._xlayer_pf is None and device.type == "cuda":
             self._xlayer_pf = _xlayer_pf_build(self, device)
         if device.type == "cuda":
             _precompile_rng_v4(self, device)
@@ -7177,7 +7182,8 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
                     raise RuntimeError(f"fp8_draft_moe_fast preparation failed: {prep_err}")
                 self._draft_moe_fast_ws = ws_draft
         if device.type == "cuda" and not one_rank:
-            logger.info(_decode_forms(self))
+            with suppress(Exception):
+                logger.info(_decode_forms(self))
 
     def _build_draft_one_rank(self, device) -> None:
         """At one rank, and at a tep4 rank under `TEP_DRAFT_LAYER_ENV` (over its heads), the
@@ -7322,7 +7328,7 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
 
         return tp_sum
 
-    def _expert_sum_op(self):
+    def _expert_sum_op(self, tp_sum=None):
         """How a MoE block's routed experts become the rows this rank owns, settled once.
         The op is `expert_sum(run, x, pad_rows)`, where `run(rows)` is this rank's expert
         window over `rows` and `pad_rows` is `_dp_pad_rows`'s count.
@@ -7336,7 +7342,8 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         gathered rows makes every rank's routing of a row the same, so each of its top-k
         experts falls in exactly one window."""
         if self.dp_size == 1:
-            tp_sum = self.tp_sum
+            if tp_sum is None:
+                tp_sum = self.tp_sum
 
             def window_sum(run, x: torch.Tensor, pad_rows: int) -> torch.Tensor:
                 return tp_sum(run(x))
@@ -10281,7 +10288,8 @@ def _tep_finar_shared_served(core, rows: tuple) -> tuple | None:
         why = f"the fused all-reduce serves none of rows {list(_TEP_FINAR_SHARED_ROWS)}"
     if why is not None:
         if os.environ.get(TEP_FINAR_SHARED_ENV, "").strip():
-            logger.warning(f"{TEP_FINAR_SHARED_ENV} is set but ignored: {why}")
+            with suppress(Exception):
+                logger.warning(f"{TEP_FINAR_SHARED_ENV} is set but ignored: {why}")
         return None
     return served
 
@@ -10340,10 +10348,17 @@ def _tep_finar_quarter(core, x, L) -> tuple:
     return part, gu[:, 2 * sh.inter_q : 2 * sh.inter_q + 1]
 
 
-def _tep_finar_prepare_check(core, device, rows: int, shared: bool = False) -> tuple:
-    """Prepare one eager build-check case for `_tep_finar_build` BEFORE collective entry:
-    deterministic seeded operands for every rank, the local bitwise reference `want`, and a
-    distinct BF16 destination `out_buf` so no allocation happens inside `op(...)`."""
+@dataclass(slots=True)
+class _TepCheck:
+    """Keep the local launch operands and destination alive through the final fence."""
+
+    inputs: tuple = ()
+    out: torch.Tensor | None = None
+    want: torch.Tensor | None = None
+
+
+def _tep_finar_prepare_check(core, device, rows: int, shared: bool, check: _TepCheck) -> None:
+    """Prepare a deterministic eager check and a distinct BF16 launch destination."""
     world, rank = getattr(core, "attn_tp_size", _TEP_FINAR.WORLD), core.mapping.tp_rank
 
     def _rank_ops(r: int) -> tuple:
@@ -10369,9 +10384,9 @@ def _tep_finar_prepare_check(core, device, rows: int, shared: bool = False) -> t
         return ops
 
     everyone = [_rank_ops(r) for r in range(world)]
-    want = tep_finalize_allreduce.reference(everyone)
-    out_buf = torch.empty((rows, core.hidden), dtype=torch.bfloat16, device=device)
-    return everyone[rank], out_buf, want
+    check.inputs = everyone[rank]
+    check.out = torch.empty((rows, core.hidden), dtype=torch.bfloat16, device=device)
+    check.want = tep_finalize_allreduce.reference(everyone)
 
 
 def _tep_finar_rows(core, vote) -> tuple:
@@ -10688,17 +10703,7 @@ def _xlayer_pf_build(core, device) -> "_XLayerPrefetch | None":
     max_chunks = int(opts.get("maxc", "24"))
     chunk = int(opts.get("chunk", "16384"))
 
-    layers = core._decode._layers
-    hc_active_bytes = (core.hc_lowrank + core.hc_count) * core.stream * 2
-    inproj_rel = getattr(core, "_inproj_release", None) or {}
-    rf = getattr(core, "_router_front", None)
-    rf_mids = getattr(rf, "mids", {}) if rf is not None else {}
     fin = getattr(core, "_tep_finar", None)
-    fin_sh = getattr(fin, "shared", None) if fin is not None else None
-    quarter_rows = frozenset(fin_sh.rows) if fin_sh is not None else frozenset()
-    quarters = fin_sh.quarters if fin_sh is not None else {}
-
-    site_a, site_b, site_b_sharded = {}, {}, {}
     want_a = targets in (
         "optAB",
         "allAB",
@@ -10729,11 +10734,23 @@ def _xlayer_pf_build(core, device) -> "_XLayerPrefetch | None":
         if want_b and tpsum is None:
             want_b = False
         if not want_a and not want_b:
-            logger.warning(
-                f"{XLAYER_PF_ENV}={raw!r} ignored: TEP Site A/B prefetch requires a matching "
-                "FINAR or TP-sum operator"
-            )
+            with suppress(Exception):
+                logger.warning(
+                    f"{XLAYER_PF_ENV}={raw!r} ignored: TEP Site A/B prefetch requires a matching "
+                    "FINAR or TP-sum operator"
+                )
             return None
+
+    layers = core._decode._layers
+    hc_active_bytes = (core.hc_lowrank + core.hc_count) * core.stream * 2
+    inproj_rel = getattr(core, "_inproj_release", None) or {}
+    rf = getattr(core, "_router_front", None)
+    rf_mids = getattr(rf, "mids", {}) if rf is not None else {}
+    fin_sh = getattr(fin, "shared", None) if fin is not None else None
+    quarter_rows = frozenset(fin_sh.rows) if fin_sh is not None else frozenset()
+    quarters = fin_sh.quarters if fin_sh is not None else {}
+
+    site_a, site_b, site_b_sharded = {}, {}, {}
     site_b_min_rows = 36 if targets in ("optAB", "optAB_nohc", "up_inproj_dB") else lo
 
     for i, L in enumerate(layers):
@@ -10804,15 +10821,20 @@ def _xlayer_pf_build(core, device) -> "_XLayerPrefetch | None":
         if rsi is not None:
             rsi.rs.ensure_pf_compiled(mode)
 
-    avg_a = sum(sum(nb for _, nb in sp) for sp in site_a.values()) / max(1, len(site_a)) / 1e6
-    avg_b = sum(sum(nb for _, nb in sp) for sp in site_b.values()) / max(1, len(site_b)) / 1e6
-    rk = core.dp_rank if core.dp_size > 1 else getattr(getattr(core, "mapping", None), "tp_rank", 0)
-    logger.info(
-        f"[XLAYER_PF] enabled ({XLAYER_PF_ENV}={raw}): rank={rk}, family={family}, mode={mode}, "
-        f"targets={targets}, rows={lo}..{hi}, siteB_min_rows={site_b_min_rows}, "
-        f"siteA={len(site_a)}L (avg {avg_a:.1f} MB), siteB={len(site_b)}L (avg {avg_b:.1f} MB), "
-        f"cap_mb={cap_mb:.1f}, max_chunks={max_chunks}"
-    )
+    with suppress(Exception):
+        avg_a = sum(sum(nb for _, nb in sp) for sp in site_a.values()) / max(1, len(site_a)) / 1e6
+        avg_b = sum(sum(nb for _, nb in sp) for sp in site_b.values()) / max(1, len(site_b)) / 1e6
+        rk = (
+            core.dp_rank
+            if core.dp_size > 1
+            else getattr(getattr(core, "mapping", None), "tp_rank", 0)
+        )
+        logger.info(
+            f"[XLAYER_PF] enabled ({XLAYER_PF_ENV}={raw}): rank={rk}, family={family}, mode={mode}, "
+            f"targets={targets}, rows={lo}..{hi}, siteB_min_rows={site_b_min_rows}, "
+            f"siteA={len(site_a)}L (avg {avg_a:.1f} MB), siteB={len(site_b)}L (avg {avg_b:.1f} MB), "
+            f"cap_mb={cap_mb:.1f}, max_chunks={max_chunks}"
+        )
     return _XLayerPrefetch(
         raw,
         family,
@@ -11000,13 +11022,19 @@ def _tep_sitea_site(core, folded: _SiteBFolded, first, up, release: bool) -> tup
     return folded.hc, mixed, inject
 
 
-def _tep_tpsum_bind(core, op) -> None:
-    """`core.tp_sum` on the plain launch `op` (over the stock sum the core holds now), and the
-    window sum rebuilt from it; a no-op when it is bound already."""
-    if isinstance(core.tp_sum, _TepTpSumOp):
-        return
-    core.tp_sum = _TepTpSumOp(op, core.tp_sum)
-    core.expert_sum = core._expert_sum_op()
+def _tep_tpsum_bindings(core, op) -> tuple:
+    """Construct both closures without changing either active binding."""
+    tp_sum = _TepTpSumOp(op, core.tp_sum)
+    return tp_sum, core._expert_sum_op(tp_sum)
+
+
+def _tep_tpsum_bind(core, device) -> None:
+    """Cache a common refusal. Refit a successful launch over the rebuilt stock sum."""
+    if not core._tep_tpsum_attempted:
+        core._tep_tpsum = _tep_tpsum_build(core, device)
+        core._tep_tpsum_attempted = True
+    elif core._tep_tpsum is not None and not isinstance(core.tp_sum, _TepTpSumOp):
+        core.tp_sum, core.expert_sum = _tep_tpsum_bindings(core, core._tep_tpsum)
 
 
 def _tep_supports_mnnvl(mapping) -> bool:
@@ -11050,81 +11078,89 @@ def _tep_tpsum_build(core, device):
         why = f"hidden {core.hidden}"
     if why is not None:
         if os.environ.get(TEP_TPSUM_LAMPORT_ENV, "").strip():
-            logger.warning(f"{TEP_TPSUM_LAMPORT_ENV} is set but ignored: {why}")
+            with suppress(Exception):
+                logger.warning(f"{TEP_TPSUM_LAMPORT_ENV} is set but ignored: {why}")
         return None
-    from tensorrt_llm._torch.distributed.initialization import (
-        _RootStoreRefused,
-        ensure_cutedsl_torch_distributed,
-    )
+    from tensorrt_llm._torch.distributed.initialization import ensure_cutedsl_torch_distributed
     from tensorrt_llm._torch.distributed.peer_buffers import _PeerVote
 
     rank = core.mapping.tp_rank
-    try:
-        ensure_cutedsl_torch_distributed(world)
-    except _RootStoreRefused as exc:
-        logger.warning(f"{TEP_TPSUM_LAMPORT_ENV}: falling back to stock tp_sum ({exc})")
+    refusal = ensure_cutedsl_torch_distributed(world, allow_store_refusal=True)
+    if refusal is not None:
+        with suppress(Exception):
+            logger.warning(f"{TEP_TPSUM_LAMPORT_ENV}: falling back to stock tp_sum ({refusal})")
         return None
     vote = _PeerVote.for_tp(core.mapping)
-    # Prepare all reference inputs before acquiring a workspace.
-    check_bufs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
-    error = None
+    # Reserve the worker reference and all check destinations before acquiring a workspace.
+    error = setup = diffs = None
     use_pdl = False
     try:
+        setup = _TEP_FINAR._TepSetup(optional=True)
+        diffs = [0] * len(_TEP_TPSUM_CHECK_ROWS)
         with torch.cuda.device(device):
             use_pdl = get_env_enable_pdl()
             gens = [torch.Generator(device=device).manual_seed(4242 + r) for r in range(world)]
             for rows in _TEP_TPSUM_CHECK_ROWS:
+                check = _TepCheck()
+                setup.checks.append(check)
                 all_x = []
                 for r in range(world):
                     xr = torch.randn(rows, core.hidden, generator=gens[r], device=device).to(
                         torch.bfloat16
                     )
+                    if r == rank:
+                        check.inputs = (xr,)
                     xr[:, r::37] = -0.0
                     all_x.append(xr)
-                x = all_x[rank]
-                out_buf = torch.empty_like(x)
-                want = _TEP_FINAR.tp_sum_reference(all_x)
-                check_bufs.append((x, out_buf, want))
+                check.out = torch.empty_like(all_x[rank])
+                check.want = _TEP_FINAR.tp_sum_reference(all_x)
     except BaseException as exc:
+        error = exc
+    try:
+        if not _TEP_FINAR._check_ready(
+            vote, device, error, "TP sum input preparation failed", setup=setup
+        ):
+            return None
+    finally:
+        del error
+
+    # A build transport failure is terminal. Never re-enter a collective after one.
+    assert setup is not None and diffs is not None
+    op = error = bindings = None
+    try:
+        with torch.cuda.device(device):
+            op = tep_tp_sum_build(
+                rank, use_pdl, early=True, world=world, mapping=core.mapping, setup=setup
+            )
+            if op is None:
+                return None
+            for check in setup.checks:
+                op(*check.inputs, out=check.out)
+            for i, check in enumerate(setup.checks):
+                diffs[i] = int((check.out.view(torch.int16) != check.want.view(torch.int16)).sum())
+            if any(diffs):
+                raise RuntimeError(f"TP sum mismatch at rows {_TEP_TPSUM_CHECK_ROWS}: {diffs}")
+            bindings = _tep_tpsum_bindings(core, op)
+    except BaseException as exc:
+        if op is None:
+            raise
         error = exc
     try:
         _TEP_FINAR._check_ready(
-            vote, device, error, "TP sum input preparation failed", targets=check_bufs
+            vote, device, error, "TP sum post-launch build check failed", setup=setup, required=True
         )
-        with torch.cuda.device(device):
-            op = tep_tp_sum_build(rank, use_pdl, early=True, world=world, mapping=core.mapping)
-    except _TEP_FINAR._TepRefused as exc:
-        logger.warning(f"{TEP_TPSUM_LAMPORT_ENV}: falling back to stock tp_sum ({exc})")
-        return None
-
-    # Every failure after the first launch is terminal, including a failed comparison.
-    diffs: list[int] = []
-    try:
-        with torch.cuda.device(device):
-            for x, out_buf, _ in check_bufs:
-                op(x, out=out_buf)
-            for _, out_buf, want in check_bufs:
-                diffs.append(int((out_buf.view(torch.int16) != want.view(torch.int16)).sum()))
-            if any(diffs):
-                raise RuntimeError(f"TP sum mismatch at rows {_TEP_TPSUM_CHECK_ROWS}: {diffs}")
-    except BaseException as exc:
-        error = exc
-    _TEP_FINAR._check_ready(
-        vote,
-        device,
-        error,
-        "TP sum post-launch build check failed",
-        owner=op.mnnvl_mem,
-        targets=(op, check_bufs),
-        required=True,
-    )
-    _tep_tpsum_bind(core, op)
-    logger.info(
-        f"TP sum on the plain Lamport launch ({TEP_TPSUM_LAMPORT_ENV}=1): rank {rank} of "
-        f"{world}, 1..{_TEP_FINAR.TP_SUM_MAX_ROWS} rows of {core.hidden}, "
-        f"{op.workspace_bytes / (1 << 20):.2f} MiB, lanes that differ from reference at the "
-        f"build check {diffs}"
-    )
+    finally:
+        del error
+    assert bindings is not None
+    core.tp_sum, core.expert_sum = bindings
+    setup.release()
+    with suppress(Exception):
+        logger.info(
+            f"TP sum on the plain Lamport launch ({TEP_TPSUM_LAMPORT_ENV}=1): rank {rank} of "
+            f"{world}, 1..{_TEP_FINAR.TP_SUM_MAX_ROWS} rows of {core.hidden}, "
+            f"{op.workspace_bytes / (1 << 20):.2f} MiB, lanes that differ from reference at the "
+            f"build check {diffs}"
+        )
     return op
 
 
@@ -11139,9 +11175,10 @@ def _tep_finar_build(core, device) -> "_TepFinar | None":
     if not mode:
         if _switch(TEP_FINAR_SHARED_ENV, default=True):
             if os.environ.get(TEP_FINAR_SHARED_ENV, "").strip():
-                logger.warning(
-                    f"{TEP_FINAR_SHARED_ENV} is set but ignored: it needs {TEP_FINAR_ENV}"
-                )
+                with suppress(Exception):
+                    logger.warning(
+                        f"{TEP_FINAR_SHARED_ENV} is set but ignored: it needs {TEP_FINAR_ENV}"
+                    )
         return None
     # Host values every rank of the group shares: the ranks decline together.
     why = None
@@ -11152,6 +11189,7 @@ def _tep_finar_build(core, device) -> "_TepFinar | None":
         why = "the TP group spans nodes without MNNVL"
     if why is None and (core.hidden, core.topk) != (_TEP_FINAR.HIDDEN, _TEP_FINAR.TOP_K):
         why = f"hidden {core.hidden}, top-{core.topk}"
+    vote, rows = None, ()
     if why is None:
         from tensorrt_llm._torch.distributed.peer_buffers import _PeerVote
 
@@ -11165,13 +11203,15 @@ def _tep_finar_build(core, device) -> "_TepFinar | None":
             )
     if why is not None:
         if os.environ.get(TEP_FINAR_ENV, "").strip():
-            logger.warning(f"{TEP_FINAR_ENV} is set but ignored: {why}")
+            with suppress(Exception):
+                logger.warning(f"{TEP_FINAR_ENV} is set but ignored: {why}")
         return None
     from tensorrt_llm._torch.distributed.initialization import ensure_cutedsl_torch_distributed
 
     rank = core.mapping.tp_rank
     # Agree on shared-expert eligibility before the transport build.
-    error = served_sh = None
+    assert vote is not None
+    error = served_sh = setup = None
     use_pdl, max_rows = False, 0
     fields = (0,) * len(_TEP_FINAR_SHARED_ROWS)
     try:
@@ -11179,77 +11219,96 @@ def _tep_finar_build(core, device) -> "_TepFinar | None":
         fields = tuple(int(r in (served_sh or ())) for r in _TEP_FINAR_SHARED_ROWS)
         use_pdl = get_env_enable_pdl()
         max_rows = _tep_finar_max_rows(core)
+        setup = _TEP_FINAR._TepSetup()
     except BaseException as exc:
         error = exc
-    if not vote.agree(fields, error):
-        raise RuntimeError(f"{TEP_FINAR_SHARED_ENV}: rank disagreement on served rows")
-    ensure_cutedsl_torch_distributed(world)
-    with torch.cuda.device(device):
-        op = tep_finar_build(
-            rank,
-            use_pdl,
-            early=mode == "early",
-            with_shared=served_sh is not None,
-            max_rows=max_rows,
-            world=world,
-            mapping=core.mapping,
-        )
+    try:
+        if not vote.agree(fields, error):
+            raise RuntimeError(f"{TEP_FINAR_SHARED_ENV}: rank disagreement on served rows")
+        ensure_cutedsl_torch_distributed(world)
+    except BaseException:
+        if setup is not None:
+            setup.release()
+        raise
+    finally:
+        del error
 
-    shared = None
-    prepared_checks: list[tuple[int, int, tuple, torch.Tensor, torch.Tensor]] = []
+    assert setup is not None
+    shared = op = error = None
     try:
         with torch.cuda.device(device):
+            op = tep_finar_build(
+                rank,
+                use_pdl,
+                early=mode == "early",
+                with_shared=served_sh is not None,
+                max_rows=max_rows,
+                world=world,
+                mapping=core.mapping,
+                setup=setup,
+            )
             if served_sh is not None:
                 shared = _tep_finar_shared_build(core, rows, device)
             checks = [(r, False) for r in rows] + [
                 (r, True) for r in (shared.rows if shared else ())
             ]
             for i, (r, quarter) in enumerate(checks):
-                mine_ops, out_buf, want = _tep_finar_prepare_check(core, device, r, quarter)
-                prepared_checks.append((r, i % _TEP_FINAR.SLOTS, mine_ops, out_buf, want))
+                check = _TepCheck()
+                setup.checks.append((r, check))
+                _tep_finar_prepare_check(core, device, r, quarter, check)
+                args = check.inputs
+                check.inputs = (*args[:3], r, i % _TEP_FINAR.SLOTS, *args[3:])
     except BaseException as exc:
+        if op is None:
+            raise
         error = exc
-    _TEP_FINAR._check_ready(
-        vote,
-        device,
-        error,
-        "TEP finalize input preparation failed",
-        owner=op.mnnvl_mem,
-        targets=(op, prepared_checks),
-        required=True,
-    )
+    try:
+        _TEP_FINAR._check_ready(
+            vote, device, error, "TEP finalize input preparation failed", setup=setup, required=True
+        )
+    finally:
+        del error
 
-    result = None
+    result = error = None
     try:
         with torch.cuda.device(device):
-            for r, slot, mine_ops, out_buf, _ in prepared_checks:
-                op(*mine_ops[:3], r, slot, *mine_ops[3:], out=out_buf)
-            for r, _, _, out_buf, want in prepared_checks:
-                if tuple(out_buf.shape) != (r, core.hidden) or not torch.equal(out_buf, want):
+            for _, check in setup.checks:
+                op(*check.inputs, out=check.out)
+            for r, check in setup.checks:
+                if tuple(check.out.shape) != (r, core.hidden) or not torch.equal(
+                    check.out, check.want
+                ):
                     raise RuntimeError(f"TEP finalize mismatch at {r} rows")
             result = _TepFinar(op, rows, len(core._route_front.layers), shared)
     except BaseException as exc:
         error = exc
-    _TEP_FINAR._check_ready(
-        vote,
-        device,
-        error,
-        "TEP finalize post-launch build check failed",
-        owner=op.mnnvl_mem,
-        targets=(op, prepared_checks),
-        required=True,
-    )
-    logger.info(
-        f"MoE finalize all-reduce ({TEP_FINAR_ENV}={mode}): rank {rank} of {world}, "
-        f"rows {list(rows)}, max_grid_rows={op.max_grid_rows}, "
-        f"{op.workspace_bytes / (1 << 20):.2f} MiB, bitwise checks passed ({len(prepared_checks)})"
-        + (
-            f"; shared-expert quarter ({TEP_FINAR_SHARED_ENV}=1) {shared.inter_q} of "
-            f"{core.shared_inter} at rows {list(shared.rows)}, {len(shared.quarters)} layers"
-            if shared is not None
-            else ""
+    try:
+        _TEP_FINAR._check_ready(
+            vote,
+            device,
+            error,
+            "TEP finalize post-launch build check failed",
+            setup=setup,
+            required=True,
         )
-    )
+    finally:
+        del error
+
+    assert result is not None
+    core._tep_finar = result
+    setup.release()
+    with suppress(Exception):
+        logger.info(
+            f"MoE finalize all-reduce ({TEP_FINAR_ENV}={mode}): rank {rank} of {world}, "
+            f"rows {list(rows)}, max_grid_rows={op.max_grid_rows}, "
+            f"{op.workspace_bytes / (1 << 20):.2f} MiB, bitwise checks passed ({len(setup.checks)})"
+            + (
+                f"; shared-expert quarter ({TEP_FINAR_SHARED_ENV}=1) {shared.inter_q} of "
+                f"{core.shared_inter} at rows {list(shared.rows)}, {len(shared.quarters)} layers"
+                if shared is not None
+                else ""
+            )
+        )
     return result
 
 
@@ -12301,31 +12360,23 @@ def _dp_a2a_fold_check(core, a2a: _DpA2a, fold, rows: int, want, gen, device, di
     return got
 
 
-def _dp_dispatch_ready(vote, error, memory=None):
+def _dp_dispatch_ready(vote, error, *, supported=True):
     """Confirm a local build phase before allocation or use of the dispatch buffer."""
-    from tensorrt_llm._torch.distributed.peer_buffers import (
-        _READY,
-        _UNSAFE,
-        PeerBuffers,
-        _raise_setup_error,
-    )
+    from tensorrt_llm._torch.distributed.peer_buffers import _READY, _UNSAFE, _raise_setup_error
 
-    status = _READY if error is None else vote.rank if isinstance(error, Exception) else _UNSAFE
+    status = _READY if supported else vote.rank
+    if error is not None:
+        status = vote.rank if isinstance(error, Exception) else _UNSAFE
     outcome = vote.decide(status, error)
     if outcome < 0:
         _raise_setup_error("Fused dispatch cancelled on a peer", error)
-    if outcome == _READY:
-        return True
-    if memory is not None:
-        PeerBuffers._rollback_mnnvl(vote, memory)
-    return False
+    return outcome == _READY
 
 
 def _dp_prepare_dispatch(core, comm, vote):
-    from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory, _MnnvlRefused
-
+    # The optional zero-copy allocation would outlive validation and tuning.
+    # Use stock dispatch if any rank requested it, before acquiring any mappings.
     error = disp = layout = None
-    nbytes = 0
     try:
         from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
             dep_a2a_dispatch_fused as op,
@@ -12343,7 +12394,6 @@ def _dp_prepare_dispatch(core, comm, vote):
             invalid_id=-1,
             prepare_only=True,
         )
-        nbytes = 2 * disp.zc_set
         layout = (
             disp.world,
             disp.hidden,
@@ -12357,26 +12407,36 @@ def _dp_prepare_dispatch(core, comm, vote):
             disp.ids_set,
             disp.state_off,
             disp.tgt_off,
-            disp.zc_pay_sz,
-            disp.zc_sf_sz,
-            disp.zc_wt_sz,
-            nbytes,
-            int(op._DISP2K_ZC),
         )
+        if disp.zc_set or op._DISP2K_ZC:
+            disp = None
     except BaseException as exc:
         error = exc
-    if not _dp_dispatch_ready(vote, error):
+    if not _dp_dispatch_ready(vote, error, supported=disp is not None):
         return None
-    assert disp is not None and layout is not None
-    if not vote.agree(layout, None):
-        return None
-    if nbytes:
-        try:
-            disp.zc_mem = MnnvlMemory(comm.mapping, nbytes, defer_release=True)
-        except _MnnvlRefused:
-            # The allocator confirms rollback on all participants before it refuses.
-            return None
-    return disp
+    assert layout is not None
+    return disp if vote.agree(layout, None) else None
+
+
+def _dp_install_folds(a2a, fold, rows_list, want, every, notes):
+    """Keep all certified folds. Only a certified fin row can use fused dispatch."""
+    has_fin = False
+    rows = {}
+    for i, r in enumerate(rows_list):
+        ok = set()
+        for form in sorted({"fin", "inject"} & want):
+            bad = [x[i].get(form, "not checked") for x, _ in every if x[i].get(form, "not checked")]
+            if bad:
+                notes.append(f"{form} at {r} own rows: {bad[0]}")
+            else:
+                ok.add(form)
+                if form == "fin":
+                    has_fin = True
+        if ok:
+            rows[r] = frozenset(ok)
+    a2a.fold = fold if rows else None
+    a2a.fold_rows = rows
+    return has_fin and all(enabled for _, enabled in every)
 
 
 def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> None:
@@ -12470,32 +12530,22 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
         notes.append(f"fin / inject not compiled: {errors[0]}")
         return
     mine = [_dp_a2a_fold_check(core, a2a, fold, r, want, gen, device, dist) for r in rows_list]
-    every = dist.tp_allgather(mine)
-    rows = {}
-    for i, r in enumerate(rows_list):
-        ok = set()
-        for form in sorted({"fin", "inject"} & want):
-            bad = [x[i].get(form, "not checked") for x in every if x[i].get(form, "not checked")]
-            if bad:
-                notes.append(f"{form} at {r} own rows: {bad[0]}")
-            else:
-                ok.add(form)
-        if ok:
-            rows[r] = frozenset(ok)
+    every = dist.tp_allgather((mine, "fused_disp" in want and "fin" in want))
+    dispatch = _dp_install_folds(a2a, fold, rows_list, want, every, notes)
     skipped = sorted(set(own) - set(rows_list))
     if skipped:
         notes.append(
             f"fin / inject not at own rows {skipped}: the fold grid is not one resident wave"
         )
-    a2a.fold = fold if rows else None
-    a2a.fold_rows = rows
-    if "fused_disp" in want and a2a.fold is not None and core.dp_size in (4, 8, 16, 32):
-        from tensorrt_llm._torch.distributed.peer_buffers import PeerBuffers, _PeerVote
+    if dispatch and core.dp_size in (4, 8, 16, 32):
+        from tensorrt_llm._torch.distributed.peer_buffers import _PeerVote
 
         vote = _PeerVote.for_tp(core.mapping)
         disp = _dp_prepare_dispatch(core, a2a.comm, vote)
         if disp is None:
-            notes.append("fused_disp not built: unavailable workspace or inconsistent layout")
+            notes.append(
+                "fused_disp not built: zero-copy requested, unavailable workspace or inconsistent layout"
+            )
             return
         derr = None
         try:
@@ -12503,11 +12553,6 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
                 dep_a2a_dispatch_fused as _disp_op,
             )
 
-            if disp.zc_mem is not None:
-                ws = disp.zc_mem.as_torch_strided_tensor(torch.uint8)
-                disp.zc_ws = ws
-                disp.zc_base = ws.data_ptr()
-                disp.zc_stride = ws.stride(0) * ws.element_size()
             if disp.world <= 16:
                 disp.compiled(True, 2)
             _dev_chk = device.index if device.index is not None else torch.cuda.current_device()
@@ -12519,71 +12564,42 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
                 _cpush_i = _disp_op._DISP2K_CPUSH
                 _cpoll_i = _disp_op._DISP2K_CPOLL
                 for _inl in _inl_opts:
-                    if _disp_op._DISP2K_ZC and disp.zc_ws is not None:
-                        _disp_op._compile_dpush_zc(
+                    _disp_op._compile_dpush(
+                        (
+                            disp.rank,
+                            disp.world,
+                            _dev_chk,
+                            disp.hidden,
+                            disp.num_experts,
+                            disp.topk,
+                            True,
+                            disp.pdl,
+                            _inl,
+                            _use_lut,
+                            _cpush_i,
+                        )
+                    )
+                    for _pfl in _pf_opts:
+                        _disp_op._compile_dpoll(
                             (
                                 disp.rank,
                                 disp.world,
                                 _dev_chk,
                                 disp.hidden,
-                                disp.num_experts,
                                 disp.topk,
+                                _cpoll_i,
                                 disp.pdl,
+                                _epr,
                                 _inl,
-                                _use_lut,
+                                _pfl,
                             )
                         )
-                        for _pfl in _pf_opts:
-                            _disp_op._compile_dpoll_zc(
-                                (
-                                    disp.rank,
-                                    disp.world,
-                                    _dev_chk,
-                                    disp.hidden,
-                                    disp.topk,
-                                    disp.pdl,
-                                    _epr,
-                                    _inl,
-                                    _pfl,
-                                )
-                            )
-                    else:
-                        _disp_op._compile_dpush(
-                            (
-                                disp.rank,
-                                disp.world,
-                                _dev_chk,
-                                disp.hidden,
-                                disp.num_experts,
-                                disp.topk,
-                                True,
-                                disp.pdl,
-                                _inl,
-                                _use_lut,
-                                _cpush_i,
-                            )
-                        )
-                        for _pfl in _pf_opts:
-                            _disp_op._compile_dpoll(
-                                (
-                                    disp.rank,
-                                    disp.world,
-                                    _dev_chk,
-                                    disp.hidden,
-                                    disp.topk,
-                                    _cpoll_i,
-                                    disp.pdl,
-                                    _epr,
-                                    _inl,
-                                    _pfl,
-                                )
-                            )
         except BaseException as exc:
             derr = exc
-        if not _dp_dispatch_ready(vote, derr, disp.zc_mem):
-            notes.append("fused_disp not built: a rank could not create the view or compile")
+        if not _dp_dispatch_ready(vote, derr):
+            notes.append("fused_disp not built: a rank could not compile")
         else:
-            fd_rows = [r for r in rows if "fin" in rows[r]]
+            fd_rows = [r for r, forms in a2a.fold_rows.items() if "fin" in forms]
             bufs = {}
             ok_rows = []
             for r in fd_rows:
@@ -12745,10 +12761,6 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
                     if core.mapping.rank == 0:
                         logger.info(f"FI_MM_384 engaged shapes: {sorted(_FI_MM_SHAPES)}")
                 a2a.fused_disp_bufs = bufs
-                if disp.zc_mem is not None:
-                    disp.zc_mem.publish()
-            elif disp.zc_mem is not None:
-                PeerBuffers._rollback_mnnvl(vote, disp.zc_mem)
 
 
 def _dp_a2a_routed_front(

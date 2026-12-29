@@ -520,20 +520,34 @@ def test_tpsum_lamport_op_routes():
 def test_tpsum_lamport_bind_survives_a_rebuilt_stock_sum():
     """`post_load_weights` rebuilds `tp_sum` / `expert_sum` at every pass: the built launch is
     bound again over the new stock sum, and binding twice wraps once."""
-    rebuilt = []
 
     def stock(x):
         return x
 
-    core = SimpleNamespace(tp_sum=stock, _expert_sum_op=lambda: rebuilt.append(1) or "window")
-    M._tep_tpsum_bind(core, object())
+    op = SimpleNamespace(takes=lambda x: False)
+    core = SimpleNamespace(
+        tp_sum=stock, _tep_tpsum=op, _tep_tpsum_attempted=True, dp_size=1, expert_sum=None
+    )
+    core._expert_sum_op = M.Qwen4ExpDefaultModelingV2._expert_sum_op.__get__(core)
+    M._tep_tpsum_bind(core, None)
     assert isinstance(core.tp_sum, M._TepTpSumOp) and core.tp_sum.stock is stock
-    assert core.expert_sum == "window"
-    M._tep_tpsum_bind(core, object())
-    assert core.tp_sum.stock is stock and len(rebuilt) == 1
-    core.tp_sum = stock  # the next pass's stock sum
-    M._tep_tpsum_bind(core, object())
-    assert isinstance(core.tp_sum, M._TepTpSumOp) and len(rebuilt) == 2
+    assert core.expert_sum(lambda x: x + 1, 1, 0) == 2
+    bound = core.tp_sum
+    M._tep_tpsum_bind(core, None)
+    assert core.tp_sum is bound
+    core.tp_sum = lambda x: x + 2
+    M._tep_tpsum_bind(core, None)
+    assert core.expert_sum(lambda x: x, 1, 0) == 3
+
+    def fail(candidate):
+        raise MemoryError("expert binding")
+
+    core.tp_sum = stock
+    core._expert_sum_op = fail
+    previous = core.expert_sum
+    with pytest.raises(MemoryError, match="expert binding"):
+        M._tep_tpsum_bind(core, None)
+    assert core.tp_sum is stock and core.expert_sum is previous
 
 
 @_GPU
@@ -985,11 +999,14 @@ def test_gqa_rows32_honors_explicit_splitk_max_rows(
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("failure", ["oom", "transport", "rollback", "vote", "post-launch"])
+@pytest.mark.parametrize(
+    "failure", ["oom", "transport", "rollback", "vote", "post-launch", "bind", "log"]
+)
 def test_tpsum_lamport_preparation_failure(monkeypatch, failure):
     """Vote on a local OOM. Never vote again after a terminal transport or rollback failure."""
     import contextlib
     import threading
+    import weakref
 
     import torch.distributed as dist
 
@@ -1003,10 +1020,12 @@ def test_tpsum_lamport_preparation_failure(monkeypatch, failure):
     )
     from tensorrt_llm._torch.distributed.peer_buffers import _READY, _UNSAFE
 
+    launched = failure in ("post-launch", "bind", "log")
     world = 4
     barrier = threading.Barrier(world, timeout=5)
     pg = object()
     builds = []
+    outputs = []
     retained = []
     monkeypatch.setattr(M._TEP_FINAR, "_retained_targets", retained)
     shared_slots: list = [None] * world
@@ -1033,8 +1052,9 @@ def test_tpsum_lamport_preparation_failure(monkeypatch, failure):
 
         def __call__(self, x, out=None):
             op_calls.append(tl.rank)
-            if tl.rank == 2:
+            if tl.rank == 2 and failure == "post-launch":
                 raise RuntimeError("launch failed")
+            assert out is not None
             return out.zero_()
 
     orig_empty_like = torch.empty_like
@@ -1043,16 +1063,20 @@ def test_tpsum_lamport_preparation_failure(monkeypatch, failure):
 
     def _oom_on_rank2(tensor, *a, **kw):
         if failure == "oom" and getattr(tl, "rank", None) == 2:
-            raise torch.OutOfMemoryError("CUDA out of memory")
+            if outputs:
+                raise torch.OutOfMemoryError("CUDA out of memory")
+            out = orig_empty_like(tensor, *a, **kw)
+            outputs.append(weakref.ref(out))
+            return out
         return orig_empty_like(tensor, *a, **kw)
 
     monkeypatch.setenv(M.TEP_TPSUM_LAMPORT_ENV, "1")
-    monkeypatch.setattr(M, "_TEP_TPSUM_CHECK_ROWS", (4,))
-    if failure == "post-launch":
+    monkeypatch.setattr(M, "_TEP_TPSUM_CHECK_ROWS", (1, 4) if failure == "oom" else (4,))
+    if launched:
         monkeypatch.setattr(M._TEP_FINAR, "tp_sum_reference", lambda xs: torch.zeros_like(xs[0]))
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d=None: (10, 3))
     monkeypatch.setattr(Distributed, "get", staticmethod(lambda mapping: SimpleNamespace()))
-    monkeypatch.setattr(dist_init, "ensure_cutedsl_torch_distributed", lambda w: None)
+    monkeypatch.setattr(dist_init, "ensure_cutedsl_torch_distributed", lambda w, **kw: None)
     monkeypatch.setattr(dist, "get_world_size", lambda group: world)
     monkeypatch.setattr(dist, "get_rank", lambda group: tl.rank)
     monkeypatch.setattr(dist, "all_reduce", all_reduce)
@@ -1079,10 +1103,24 @@ def test_tpsum_lamport_preparation_failure(monkeypatch, failure):
     results = [object()] * world
     errors = []
 
+    def expert_sum(candidate):
+        if tl.rank == 2 and failure == "bind":
+            raise MemoryError("expert binding")
+        return candidate
+
+    def fail_info(message: str) -> None:
+        raise MemoryError("logger")
+
+    if failure == "log":
+        monkeypatch.setattr(M.logger, "info", fail_info)
+
     def _worker(r: int):
         tl.rank = r
         try:
             core = SimpleNamespace(
+                tp_sum=None,
+                expert_sum=None,
+                _expert_sum_op=expert_sum,
                 tep_fast=True,
                 one_rank=False,
                 attn_tp_size=world,
@@ -1091,7 +1129,11 @@ def test_tpsum_lamport_preparation_failure(monkeypatch, failure):
                     tp_size=world, tp_rank=r, rank=r, is_multi_node=lambda: False, tp_group_pg=pg
                 ),
             )
-            results[r] = M._tep_tpsum_build(core, SimpleNamespace(type="cuda"))
+            try:
+                results[r] = M._tep_tpsum_build(core, SimpleNamespace(type="cuda"))
+            finally:
+                assert core.tp_sum is core.expert_sum
+                assert (core.tp_sum is not None) == (failure == "log")
         except BaseException as exc:  # noqa: BLE001
             errors.append((r, exc))
 
@@ -1103,12 +1145,17 @@ def test_tpsum_lamport_preparation_failure(monkeypatch, failure):
         assert not t.is_alive(), "rank deadlocked during _tep_tpsum_build"
 
     # Each rank reserves a host slot, then votes on its reference inputs.
-    assert len(vote_calls) == (3 if failure == "post-launch" else 2) * world
+    assert len(vote_calls) == (3 if launched else 2) * world
     assert sorted(builds) == ([] if failure in ("oom", "vote") else list(range(world)))
-    if failure == "oom":
+    if failure == "log":
+        assert errors == [] and not retained
+        assert all(isinstance(result, _FakeOp) for result in results)
+    elif failure == "oom":
         assert errors == []
         assert results == [None] * world
         assert (2, 0) in vote_calls
+        assert not retained
+        assert len(outputs) == 1 and outputs[0]() is None
     else:
         assert sorted(r for r, _ in errors) == list(range(world))
         if failure == "transport":
@@ -1118,54 +1165,73 @@ def test_tpsum_lamport_preparation_failure(monkeypatch, failure):
         else:
             assert all(isinstance(exc, RuntimeInitError) for _, exc in errors)
             assert len(retained) == world
-    if failure == "post-launch":
-        assert sorted(op_calls) == list(range(world))
+    assert sorted(op_calls) == (list(range(world)) if launched else [])
+    if failure in ("post-launch", "bind"):
         assert [(r, v) for r, v in vote_calls if v == _UNSAFE] == [(2, _UNSAFE)]
-    else:
-        assert op_calls == []
     assert all(status in (_READY, 0, _UNSAFE) for _, status in vote_calls)
     assert allgather_calls == []
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("fault", ["root", "broadcast", "client"])
-def test_tpsum_lamport_store_refusal(monkeypatch, fault):
+@pytest.mark.parametrize("fault", ["root", "empty", "broadcast", "client", "world"])
+def test_tpsum_lamport_store_refusal(monkeypatch, fault: str) -> None:
     """Only the broadcast root refusal permits fallback without further communication."""
     from unittest.mock import Mock
 
+    import tensorrt_llm._utils as utils
     from tensorrt_llm._torch.distributed import initialization as init
     from tensorrt_llm._torch.distributed.peer_buffers import _PeerVote
 
+    class BadRepr(RuntimeError):
+        def __repr__(self) -> str:
+            raise MemoryError("formatting")
+
     monkeypatch.setenv(M.TEP_TPSUM_LAMPORT_ENV, "1")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev: (10, 3))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(init.dist, "is_initialized", lambda: False)
+    monkeypatch.setattr(init, "_pick_rendezvous_host", lambda: "localhost")
     comm = Mock()
+    rank = int(fault in ("client", "empty"))
+    monkeypatch.setattr(utils, "mpi_rank", lambda: rank)
+    monkeypatch.setattr(utils, "mpi_world_size", lambda: 4)
+    monkeypatch.setattr(utils, "mpi_comm", lambda: comm)
+    monkeypatch.setattr(init, "init_torch_distributed", Mock(side_effect=RuntimeError("world")))
     if fault == "broadcast":
         comm.bcast.side_effect = RuntimeError("broadcast")
     elif fault == "client":
         comm.bcast.return_value = ("localhost", 1, False, None)
+    elif fault == "empty":
+        comm.bcast.return_value = (None, None, False, "")
     else:
         comm.bcast.side_effect = lambda payload, root: payload
-    monkeypatch.setattr(init.dist, "TCPStore", Mock(side_effect=RuntimeError(fault)))
-
-    def bootstrap(world):
-        init._create_mpi_tcp_store(
-            comm, int(fault == "client"), world, tag="test", resolve_host=lambda: "localhost"
-        )
-
-    monkeypatch.setattr(init, "ensure_cutedsl_torch_distributed", bootstrap)
+        comm.allgather.return_value = ["host"] * 4
+    store = Mock(side_effect=BadRepr(fault) if fault == "root" else RuntimeError(fault))
+    if fault == "world":
+        store = Mock(return_value=SimpleNamespace(port=1))
+    monkeypatch.setattr(init.dist, "TCPStore", store)
+    monkeypatch.setattr(init, "_RootStoreRefused", Mock(side_effect=MemoryError("exception")))
+    monkeypatch.setattr(M.logger, "warning", Mock(side_effect=MemoryError("warning")))
     vote = Mock()
     monkeypatch.setattr(_PeerVote, "for_tp", vote)
     core = SimpleNamespace(
         tep_fast=True,
         one_rank=False,
         hidden=M._TEP_FINAR.HIDDEN,
-        mapping=SimpleNamespace(tp_rank=0, is_multi_node=lambda: False),
+        mapping=SimpleNamespace(tp_rank=rank, is_multi_node=lambda: False),
+        _tep_tpsum=None,
+        _tep_tpsum_attempted=False,
     )
-    if fault == "root":
-        assert M._tep_tpsum_build(core, torch.device("cuda")) is None
+    if fault in ("root", "empty"):
+        M._tep_tpsum_bind(core, torch.device("cuda"))
+        M._tep_tpsum_bind(core, torch.device("cuda"))
+        assert core._tep_tpsum is None and core._tep_tpsum_attempted
+        monkeypatch.setenv(M.XLAYER_PF_ENV, "a1_pf:denseB")
+        assert M._xlayer_pf_build(core, torch.device("cuda")) is None
     else:
         with pytest.raises(RuntimeError, match=fault):
-            M._tep_tpsum_build(core, torch.device("cuda"))
+            M._tep_tpsum_bind(core, torch.device("cuda"))
+        assert not core._tep_tpsum_attempted
     comm.bcast.assert_called_once()
     vote.assert_not_called()
 

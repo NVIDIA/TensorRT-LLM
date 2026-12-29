@@ -64,7 +64,9 @@ first (the kernel reads them in 32-bit pairs); the copy is rank-local, every ran
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from contextlib import suppress
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 import cutlass
 import cutlass.cute as cute
@@ -76,6 +78,10 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from tensorrt_llm._errors import RuntimeInitError
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm.logger import logger
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.distributed.mnnvl_memory import TpMnnvlMemory
 
 HIDDEN = 2560
 TOP_K = 10
@@ -105,27 +111,27 @@ _SENTINEL_WORD = -2147450880  # 0x80008000
 _NEG_ZERO_BF16_I16 = -32768  # 0x8000
 
 
-def _resolve_regimes(chunk: int, sms: int, world: int) -> tuple[int, int, int, int]:
-    """Compute hardware-safe <= 1 CTA/SM row thresholds for `(small_max, mid_max, ts_min, ts_chunk)`.
-    Guarantees every launch has CTAs <= safe_ctas (= max(5, sms - 4) < sms), making collective
-    co-residency deadlock mathematically impossible even at 255 regs/thread."""
-    import os as _os_gr
-
+def _resolve_regimes(
+    chunk: int, sms: int, world: int, *, optional: bool = False
+) -> tuple[int, int, int, int] | None:
+    """Keep every launch within one resident wave. Invalid settings always fail."""
+    raw_ts = os.environ.get("TRTLLM_QWEN4_EXP_TEP_FINAR_TWOSHOT_MIN_ROWS", "").strip()
+    ts_min = int(raw_ts) if raw_ts else None
     safe_ctas = int(sms) - 4
     ctas_small = HIDDEN // int(chunk)
     ctas_mid = HIDDEN // CHUNK_MID
     ts_chunk = CHUNK if (world == 8 and (16 * (HIDDEN // CHUNK)) <= safe_ctas) else CHUNK_MID
     max_ts_ctas = ((MAX_ROWS + world - 1) // world) * (HIDDEN // ts_chunk)
     if safe_ctas < ctas_small or max_ts_ctas > safe_ctas:
+        if optional:
+            return None
         raise RuntimeError(
             f"tep_finalize_allreduce: insufficient SMs ({sms}) for <=1 CTA/SM residency "
-            f"(need > {max(ctas_small, max_ts_ctas) + 4} for world={world}, chunk={chunk})"
+            f"(need >= {max(ctas_small, max_ts_ctas) + 4} for world={world}, chunk={chunk})"
         )
     small_max = min(_SMALL_MAX_ROWS, safe_ctas // ctas_small)
     mid_max = min(_MID_MAX_ROWS, max(small_max, safe_ctas // ctas_mid))
-    raw_ts = _os_gr.environ.get("TRTLLM_QWEN4_EXP_TEP_FINAR_TWOSHOT_MIN_ROWS", "").strip()
-    ts_min = int(raw_ts) if raw_ts else (mid_max + 1)
-    ts_min = max(1, min(ts_min, mid_max + 1))
+    ts_min = mid_max + 1 if ts_min is None else max(1, min(ts_min, mid_max + 1))
     return small_max, mid_max, ts_min, ts_chunk
 
 
@@ -2019,21 +2025,37 @@ class TepFinar:
         return out
 
 
-def _prepare_symmetric_buffer(shape, dev):
-    """Allocate and initialize this rank's local symmetric bf16 slot buffer to -0.0."""
-    import torch.distributed._symmetric_memory as symm_mem
-
-    buffer = symm_mem.empty(shape, dtype=torch.bfloat16, device=dev)
-    buffer.view(torch.int16).fill_(_NEG_ZERO_BF16_I16)
-    return buffer
-
-
 class _TepRefused(RuntimeError):
     """All TP ranks declined setup and completed cleanup."""
 
 
 # A failed fence or collective can leave peer writes in flight until worker teardown.
-_retained_targets: list[object] = []
+_retained_targets: list[_TepSetup] = []
+
+
+@dataclass(eq=False, slots=True)
+class _TepSetup:
+    """Keep allocations alive across setup, including failures before a producer returns."""
+
+    optional: bool = False
+    owner: TpMnnvlMemory | None = None
+    buffer: torch.Tensor | None = None
+    handle: object | None = None
+    op: TepFinar | TepTpSum | None = None
+    state: torch.Tensor | None = None
+    empty_fc2: torch.Tensor | None = None
+    counters: torch.Tensor | None = None
+    counters_mid: torch.Tensor | None = None
+    counters_2shot: torch.Tensor | None = None
+    checks: list = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        # Reserve the worker's reference before any allocation can have outstanding writes.
+        _retained_targets.append(self)
+
+    def release(self) -> None:
+        """Drop the worker's reference only after checked rollback or handoff."""
+        _retained_targets.remove(self)
 
 
 def _check_ready(
@@ -2042,15 +2064,15 @@ def _check_ready(
     error: BaseException | None,
     message: str,
     *,
-    owner=None,
-    targets=None,
+    setup: _TepSetup | None,
     required: bool = False,
     rollback: bool = False,
-) -> None:
+) -> bool:
     """Fence local work before the TP decision. Only a confirmed refusal permits fallback."""
     if isinstance(ok, torch.Tensor):
-        _check_world_ready(ok, dev, error, message)
-        return
+        assert setup is not None
+        _check_world_ready(ok, dev, error, message, setup)
+        return True
 
     from tensorrt_llm._torch.distributed.mnnvl_memory import _transport_failed
     from tensorrt_llm._torch.distributed.peer_buffers import (
@@ -2060,6 +2082,7 @@ def _check_ready(
         _setup_cause,
     )
 
+    owner = setup.owner if setup is not None else None
     try:
         if error is not None and _transport_failed(error):
             raise error
@@ -2083,16 +2106,25 @@ def _check_ready(
     except BaseException:
         if owner is not None:
             owner.quarantine()
-        if targets is not None:
-            _retained_targets.append(targets)
         raise
-    if status != _READY:
-        if rollback or owner is not None:
-            PeerBuffers._rollback_mnnvl(ok, owner)
-        raise _TepRefused(message) from error
+    if status == _READY:
+        return True
+    if rollback or owner is not None:
+        PeerBuffers._rollback_mnnvl(ok, owner)
+    # Only the optional input phase can fail to reserve a holder.
+    if setup is not None:
+        setup.release()
+        if not setup.optional:
+            raise _TepRefused(message) from error
+    with suppress(Exception):
+        reason = f" ({error!r})" if error is not None else ""
+        logger.warning(f"{message}. Falling back to stock tp_sum{reason}")
+    return False
 
 
-def _check_world_ready(ok, dev, error: BaseException | None, message: str) -> None:
+def _check_world_ready(
+    ok, dev, error: BaseException | None, message: str, setup: _TepSetup
+) -> None:
     """Mapping-free launchers can have an NCCL-only WORLD group."""
     import torch.distributed as dist
 
@@ -2112,33 +2144,31 @@ def _check_world_ready(ok, dev, error: BaseException | None, message: str) -> No
             raise
         raise RuntimeInitError("TEP WORLD readiness reduction failed") from exc
     if not status:
+        setup.release()
         if error is not None:
             raise error
         raise RuntimeError(message)
 
 
-def _alloc_symmetric(shape, world: int, rank: int, dev, mapping=None, vote=None):
+def _alloc_symmetric(shape, world: int, rank: int, dev, mapping, vote, setup: "_TepSetup"):
     """Initialize symmetric bf16 slots and confirm readiness before exposing peer pointers."""
     import torch.distributed as dist
 
-    if mapping is not None and vote is None:
-        from tensorrt_llm._torch.distributed.peer_buffers import _PeerVote
-
-        vote = _PeerVote.for_tp(mapping)
+    prepared = err = None
     if mapping is not None and (mapping.is_multi_node() or world > 4):
         from tensorrt_llm._torch.distributed.mnnvl_memory import TpMnnvlMemory
 
-        mem = prepared = None
         numel = 1
         for s in shape:
             numel *= int(s)
-        nbytes = numel * 2
-        err = None
         try:
-            # Mapping peer handles can still fail locally after the constructor's last exchange.
-            mem = TpMnnvlMemory(mapping, nbytes)
+            # Reuse the agreed Gloo group and scalar. MPI allocation has its own TP split.
+            if vote.pg is not None:
+                setup.owner = mem = TpMnnvlMemory(mapping, numel * 2, vote=vote)
+            else:
+                setup.owner = mem = TpMnnvlMemory(mapping, numel * 2)
             all_buf = mem.as_torch_strided_tensor(torch.bfloat16)
-            buffer = all_buf[rank, :numel].view(shape)
+            setup.buffer = buffer = all_buf[rank, :numel].view(shape)
             buffer.view(torch.int16).fill_(_NEG_ZERO_BF16_I16)
             peer_buffers = [all_buf[p, :numel].view(shape) for p in range(world)]
             peers = tuple(int(b.data_ptr()) for b in peer_buffers)
@@ -2147,15 +2177,18 @@ def _alloc_symmetric(shape, world: int, rank: int, dev, mapping=None, vote=None)
             prepared = buffer, peer_buffers, peers, mem
         except BaseException as exc:
             err = exc
-        _check_ready(
-            vote,
-            dev,
-            err,
-            "TEP MNNVL symmetric buffer setup failed on a TP rank",
-            owner=mem,
-            targets=prepared,
-            rollback=True,
-        )
+        try:
+            if not _check_ready(
+                vote,
+                dev,
+                err,
+                "TEP MNNVL symmetric buffer setup failed on a TP rank",
+                setup=setup,
+                rollback=True,
+            ):
+                return None
+        finally:
+            del err
         assert prepared is not None
         return prepared
 
@@ -2163,29 +2196,30 @@ def _alloc_symmetric(shape, world: int, rank: int, dev, mapping=None, vote=None)
 
     group = dist.group.WORLD
     ok = vote if vote is not None else torch.ones(1, dtype=torch.int32, device=dev)
-    buffer = None
-    err = None
     try:
-        buffer = _prepare_symmetric_buffer(shape, dev)
+        setup.buffer = buffer = symm_mem.empty(shape, dtype=torch.bfloat16, device=dev)
+        buffer.view(torch.int16).fill_(_NEG_ZERO_BF16_I16)
     except BaseException as exc:
         err = exc
-    _check_ready(
-        ok,
-        dev,
-        err,
-        "tep_finalize_allreduce: symmetric buffer allocation failed on a peer rank",
-        targets=buffer,
-    )
-    assert buffer is not None
     try:
-        handle = symm_mem.rendezvous(buffer, group=getattr(group, "group_name", group))
-    except BaseException as exc:
-        if vote is not None:
-            _retained_targets.append(buffer)
-        if not isinstance(exc, Exception):
-            raise
+        if not _check_ready(
+            ok,
+            dev,
+            err,
+            "tep_finalize_allreduce: symmetric buffer allocation failed on a peer rank",
+            setup=setup,
+        ):
+            return None
+    finally:
+        del err
+    try:
+        setup.handle = handle = symm_mem.rendezvous(
+            buffer, group=getattr(group, "group_name", group)
+        )
+    except Exception as exc:
+        # Peers may still be inside rendezvous. Only worker-set teardown is safe here.
         raise RuntimeInitError("TEP symmetric memory rendezvous failed") from exc
-    prepared = None
+    err = None
     try:
         peer_buffers = [handle.get_buffer(p, buffer.shape, buffer.dtype) for p in range(world)]
         peers = tuple(int(b.data_ptr()) for b in peer_buffers)
@@ -2194,13 +2228,17 @@ def _alloc_symmetric(shape, world: int, rank: int, dev, mapping=None, vote=None)
         prepared = buffer, peer_buffers, peers, None
     except BaseException as exc:
         err = exc
-    _check_ready(
-        ok,
-        dev,
-        err,
-        "tep_finalize_allreduce: symmetric peer buffer mapping failed on a peer rank",
-        targets=(buffer, handle, prepared),
-    )
+    try:
+        if not _check_ready(
+            ok,
+            dev,
+            err,
+            "tep_finalize_allreduce: symmetric peer buffer mapping failed on a peer rank",
+            setup=setup,
+        ):
+            return None
+    finally:
+        del err
     assert prepared is not None
     return prepared
 
@@ -2219,8 +2257,8 @@ def _check_rank_config_agreement(cfg_tuple, world: int, label: str) -> None:
 
 
 def _build_config(
-    rank, world, mapping, chunk, max_rows, use_pdl, early, with_shared, label
-) -> tuple:
+    rank, world, mapping, chunk, max_rows, use_pdl, early, with_shared, label, setup
+) -> tuple | None:
     """Guard local parsing and compare a fixed-width configuration before allocation."""
     import torch.distributed as dist
 
@@ -2231,6 +2269,7 @@ def _build_config(
         vote = _PeerVote.for_tp(mapping)
     error = config = None
     fields = (0,) * 10
+    optional = setup is not None and setup.optional
     try:
         assert world in (4, 8), world
         if not dist.is_initialized() or dist.get_world_size() != world or dist.get_rank() != rank:
@@ -2241,19 +2280,38 @@ def _build_config(
         assert 1 <= max_rows <= WIDE_MAX_ROWS, max_rows
         dev = torch.device("cuda", torch.cuda.current_device())
         sms = torch.cuda.get_device_properties(dev).multi_processor_count
-        regimes = _resolve_regimes(chunk, sms, world)
-        fields = (chunk, *regimes, sms, max_rows, use_pdl, early, with_shared)
-        config = (vote, dev, chunk, *regimes)
+        regimes = _resolve_regimes(chunk, sms, world, optional=optional)
+        if regimes is not None:
+            fields = (chunk, *regimes, sms, max_rows, use_pdl, early, with_shared)
+            shape = (SLOTS, world, _TOTAL_BUF_ROWS * HIDDEN)
+            if setup is None:
+                setup = _TepSetup()
+            config = (vote, dev, chunk, *regimes, shape, setup)
     except BaseException as exc:
         if vote is None:
+            if setup is not None:
+                setup.release()
             raise
         error = exc
-    if vote is None:
-        _check_rank_config_agreement(fields[:6], world, label)
-    elif not vote.agree(fields, error):
-        raise _TepRefused(f"{label}: rank config mismatch across TP group")
-    assert config is not None
-    return config
+    agreed = False
+    try:
+        if vote is None:
+            _check_rank_config_agreement(fields[:6], world, label)
+        elif not vote.agree(fields, error) or config is None:
+            if not optional:
+                raise _TepRefused(f"{label}: rank config mismatch across TP group")
+            with suppress(Exception):
+                logger.warning(
+                    "TP sum needs matching settings and sufficient resident CTAs. "
+                    "Falling back to stock tp_sum."
+                )
+            return None
+        agreed = True
+        return config
+    finally:
+        del error
+        if setup is not None and not agreed:
+            setup.release()
 
 
 def build(
@@ -2265,21 +2323,25 @@ def build(
     max_rows: int = MAX_ROWS,
     world: int = WORLD,
     mapping=None,
+    *,
+    setup: _TepSetup | None = None,
 ) -> TepFinar:
     """Pin the three disjoint-regime slots over the torch/MNNVL TP group (4 or 8 ranks of one
     NVLink domain) and compile strictly <= 1 CTA/SM launches. Collective."""
-    vote, dev, chunk, small_max, mid_max, ts_min, ts_chunk = _build_config(
-        rank, world, mapping, chunk, max_rows, use_pdl, early, with_shared, "tep_finar"
+    direct = setup is None
+    config = _build_config(
+        rank, world, mapping, chunk, max_rows, use_pdl, early, with_shared, "tep_finar", setup
     )
+    assert config is not None
+    vote, dev, chunk, small_max, mid_max, ts_min, ts_chunk, shape, setup = config
     ok = vote if vote is not None else torch.ones(1, dtype=torch.int32, device=dev)
-    shape = (SLOTS, world, _TOTAL_BUF_ROWS * HIDDEN)
-    buffer, peer_buffers, peers, mnnvl_mem = _alloc_symmetric(
-        shape, world, rank, dev, mapping, vote
-    )
+    buffers = _alloc_symmetric(shape, world, rank, dev, mapping, vote, setup)
+    assert buffers is not None
+    buffer, peer_buffers, peers, mnnvl_mem = buffers
     result = err = None
     try:
-        state = torch.zeros(4, dtype=torch.int32, device=dev)
-        empty_fc2 = torch.zeros((1, HIDDEN), dtype=torch.bfloat16, device=dev)
+        setup.state = state = torch.zeros(4, dtype=torch.int32, device=dev)
+        setup.empty_fc2 = empty_fc2 = torch.zeros((1, HIDDEN), dtype=torch.bfloat16, device=dev)
         fn = _compile(rank, chunk, use_pdl, early, world=world, row_base=0)
         fn_mid = _compile(rank, CHUNK_MID, use_pdl, early, world=world, row_base=_MID_ROW_BASE)
         fn_2shot = _compile(rank, ts_chunk, use_pdl, early, world=world, two_shot=True)
@@ -2298,7 +2360,7 @@ def build(
             if with_shared
             else None
         )
-        result = TepFinar(
+        setup.op = result = TepFinar(
             rank,
             int(chunk),
             bool(use_pdl),
@@ -2326,15 +2388,20 @@ def build(
             torch.cuda.synchronize(dev)
     except BaseException as exc:
         err = exc
-    _check_ready(
-        ok,
-        dev,
-        err,
-        "tep_finalize_allreduce.build failed on a peer rank",
-        owner=mnnvl_mem,
-        targets=(buffer, peer_buffers, result),
-    )
+    try:
+        ready = _check_ready(
+            ok,
+            dev,
+            err,
+            "tep_finalize_allreduce.build failed on a peer rank",
+            setup=setup,
+        )
+    finally:
+        del err
+    assert ready
     assert result is not None
+    if direct:
+        setup.release()
     return result
 
 
@@ -2641,31 +2708,45 @@ class TepTpSum:
 
 
 def build_tp_sum(
-    rank: int, use_pdl: bool, early: bool = False, world: int = WORLD, mapping=None
-) -> TepTpSum:
+    rank: int,
+    use_pdl: bool,
+    early: bool = False,
+    world: int = WORLD,
+    mapping=None,
+    *,
+    setup: _TepSetup | None = None,
+) -> TepTpSum | None:
     """The plain TP sum (`TepTpSum`) over the 4- or 8-rank TP group of one NVLink domain."""
-    vote, dev, chunk, small_max, mid_max, ts_min, ts_chunk = _build_config(
-        rank, world, mapping, TP_SUM_CHUNK, MAX_ROWS, use_pdl, early, False, "tep_tpsum"
+    direct = setup is None
+    config = _build_config(
+        rank, world, mapping, TP_SUM_CHUNK, MAX_ROWS, use_pdl, early, False, "tep_tpsum", setup
     )
+    if config is None:
+        return None
+    vote, dev, chunk, small_max, mid_max, ts_min, ts_chunk, shape, setup = config
     ok = vote if vote is not None else torch.ones(1, dtype=torch.int32, device=dev)
-    shape = (SLOTS, world, _TOTAL_BUF_ROWS * HIDDEN)
-    buffer, peer_buffers, peers, mnnvl_mem = _alloc_symmetric(
-        shape, world, rank, dev, mapping, vote
-    )
+    buffers = _alloc_symmetric(shape, world, rank, dev, mapping, vote, setup)
+    if buffers is None:
+        return None
+    buffer, peer_buffers, peers, mnnvl_mem = buffers
     result = err = None
     try:
-        state = torch.zeros(4, dtype=torch.int32, device=dev)
-        counters = torch.zeros((_SMALL_MAX_ROWS, HIDDEN // chunk), dtype=torch.int32, device=dev)
-        counters_mid = torch.zeros(
+        setup.state = state = torch.zeros(4, dtype=torch.int32, device=dev)
+        setup.counters = counters = torch.zeros(
+            (_SMALL_MAX_ROWS, HIDDEN // chunk), dtype=torch.int32, device=dev
+        )
+        setup.counters_mid = counters_mid = torch.zeros(
             (_MID_MAX_ROWS, HIDDEN // CHUNK_MID), dtype=torch.int32, device=dev
         )
-        counters_2shot = torch.zeros((32, HIDDEN // ts_chunk), dtype=torch.int32, device=dev)
+        setup.counters_2shot = counters_2shot = torch.zeros(
+            (32, HIDDEN // ts_chunk), dtype=torch.int32, device=dev
+        )
         fn = _compile(rank, chunk, use_pdl, early, plain=True, world=world, row_base=0)
         fn_mid = _compile(
             rank, CHUNK_MID, use_pdl, early, plain=True, world=world, row_base=_MID_ROW_BASE
         )
         fn_2shot = _compile(rank, ts_chunk, use_pdl, early, plain=True, world=world, two_shot=True)
-        result = TepTpSum(
+        setup.op = result = TepTpSum(
             rank,
             bool(use_pdl),
             bool(use_pdl) and bool(early),
@@ -2691,15 +2772,21 @@ def build_tp_sum(
             torch.cuda.synchronize(dev)
     except BaseException as exc:
         err = exc
-    _check_ready(
-        ok,
-        dev,
-        err,
-        "tep_finalize_allreduce.build_tp_sum failed on a peer rank",
-        owner=mnnvl_mem,
-        targets=(buffer, peer_buffers, result),
-    )
+    try:
+        ready = _check_ready(
+            ok,
+            dev,
+            err,
+            "tep_finalize_allreduce.build_tp_sum failed on a peer rank",
+            setup=setup,
+        )
+    finally:
+        del err
+    if not ready:
+        return None
     assert result is not None
+    if direct:
+        setup.release()
     return result
 
 

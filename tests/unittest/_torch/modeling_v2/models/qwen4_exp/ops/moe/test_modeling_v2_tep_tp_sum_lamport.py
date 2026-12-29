@@ -229,6 +229,7 @@ def test_rank_local_compile_failure_raises_on_every_rank(monkeypatch, builder, f
     from tensorrt_llm._errors import RuntimeInitError
 
     votes = []
+    monkeypatch.setattr(op, "_retained_targets", [])
     cur_rank = {"value": 0}
 
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
@@ -249,7 +250,7 @@ def test_rank_local_compile_failure_raises_on_every_rank(monkeypatch, builder, f
     monkeypatch.setattr(
         op,
         "_alloc_symmetric",
-        lambda shape, world, rank, dev, mapping=None, vote=None: (
+        lambda shape, world, rank, dev, mapping, vote, setup: (
             torch.empty(1, dtype=torch.bfloat16),
             [torch.empty(1, dtype=torch.bfloat16) for _ in range(world)],
             [0] * world,
@@ -483,7 +484,9 @@ def test_mnnvl_post_export_failure_raises_on_every_rank(monkeypatch, fail_site):
         def quarantine(self):
             retained.append(cur_rank["value"])
 
-        def __init__(self, mapping, nbytes):
+        def __init__(self, mapping, nbytes, *, vote):
+            assert vote is expected_vote
+            assert vote.pg is mapping.tp_group_pg
             if cur_rank["value"] == 1 and fail_site == "rollback":
                 raise mnnvl_mod.MnnvlRollbackError("synthetic rank-1 rollback failure")
             if cur_rank["value"] == 1 and fail_site == "map":
@@ -502,7 +505,7 @@ def test_mnnvl_post_export_failure_raises_on_every_rank(monkeypatch, fail_site):
     monkeypatch.setattr(dist, "get_world_size", lambda group: 8)
     failure = -1 if fail_site == "rollback" else 0
 
-    from tensorrt_llm._torch.distributed.peer_buffers import _READY
+    from tensorrt_llm._torch.distributed.peer_buffers import _READY, _PeerVote
 
     def fake_all_reduce(t, op=None, group=None):
         assert op == dist.ReduceOp.MIN
@@ -520,8 +523,11 @@ def test_mnnvl_post_export_failure_raises_on_every_rank(monkeypatch, fail_site):
         cur_rank["value"] = mapping.tp_rank = rank
         cur_rank["votes"] = 0
         match = "synthetic rank-1" if rank == 1 and failure < 0 else "MNNVL"
+        expected_vote = _PeerVote.for_tp(mapping)
         with pytest.raises(RuntimeInitError if failure < 0 else op._TepRefused, match=match) as exc:
-            op._alloc_symmetric((1, 8, 16), 8, rank, cpu_dev, mapping=mapping)
+            op._alloc_symmetric(
+                (1, 8, 16), 8, rank, cpu_dev, mapping, expected_vote, op._TepSetup()
+            )
         assert isinstance(exc.value, RuntimeInitError) == (failure < 0)
         if rank == 1 and failure == 0:
             assert "synthetic rank-1" in str(exc.value.__cause__)
@@ -604,4 +610,112 @@ def test_mapped_build_confirms_complete_workspace(monkeypatch, builder, result_t
         assert not retained
     else:
         assert "failed final fence" in str(exc.value.__cause__)
-        assert retained[0][0] is buffer
+        assert retained[0].buffer is buffer
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("fault", ["fill", "rendezvous"])
+def test_tep_setup_retains_partial_buffer_on_interrupt(monkeypatch, fault: str) -> None:
+    """Keep the first allocation even when filling or rendezvous never returns."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import torch.distributed._symmetric_memory as symm_mem
+
+    class Holders(list):
+        def append(self, item) -> None:
+            if self:
+                raise MemoryError("no new holder during teardown")
+            super().append(item)
+
+    retained = Holders()
+    monkeypatch.setattr(op, "_retained_targets", retained)
+    buffer = Mock()
+    interrupt = KeyboardInterrupt()
+    fence = Mock()
+    if fault == "fill":
+        buffer.view.return_value.fill_.side_effect = interrupt
+        fence.side_effect = RuntimeError("fence failed")
+    monkeypatch.setattr(torch.cuda, "synchronize", fence)
+    monkeypatch.setattr(symm_mem, "empty", lambda *a, **kw: buffer)
+    rendezvous = Mock(side_effect=interrupt)
+    monkeypatch.setattr(symm_mem, "rendezvous", rendezvous)
+    vote = Mock()
+    vote.decide.side_effect = lambda status, cause: status
+    mapping = SimpleNamespace(is_multi_node=lambda: False)
+    with pytest.raises(KeyboardInterrupt) as raised:
+        op._alloc_symmetric((1, 4, 16), 4, 0, torch.device("cpu"), mapping, vote, op._TepSetup())
+    assert raised.value is interrupt
+    assert retained[0].buffer is buffer
+    assert vote.decide.call_count == 1
+    if fault == "fill":
+        assert isinstance(interrupt.__cause__, RuntimeError)
+        rendezvous.assert_not_called()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("fault", ["residency", "mismatch", "malformed", "compile"])
+def test_tep_setup_optional_refusal(monkeypatch, fault: str) -> None:
+    """Only a clean mapped refusal can bypass the required builder's exception."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import torch.distributed as dist
+    import torch.distributed._symmetric_memory as symm_mem
+
+    from tensorrt_llm._errors import RuntimeInitError
+    from tensorrt_llm._torch.distributed.peer_buffers import _PeerVote
+
+    cpu = torch.device("cpu")
+    mapping = SimpleNamespace(is_multi_node=lambda: False)
+    sm_count = 64 if fault in ("residency", "malformed") else 148
+    vote = Mock()
+
+    def agree(fields, error):
+        if error is not None:
+            raise RuntimeInitError("configuration") from error
+        return fault != "mismatch"
+
+    vote.agree.side_effect = agree
+    vote.decide.side_effect = lambda status, error: status
+    monkeypatch.setattr(_PeerVote, "for_tp", lambda mapping: vote)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 4)
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda dev: None)
+    monkeypatch.setattr(torch, "device", lambda *a: cpu)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda dev: SimpleNamespace(multi_processor_count=sm_count),
+    )
+    monkeypatch.setenv(
+        "TRTLLM_QWEN4_EXP_TEP_FINAR_TWOSHOT_MIN_ROWS", "invalid" if fault == "malformed" else "4"
+    )
+    buffer = torch.empty(8, dtype=torch.bfloat16)
+    empty = Mock(return_value=buffer)
+    monkeypatch.setattr(symm_mem, "empty", empty)
+    handle = SimpleNamespace(get_buffer=lambda *a: buffer)
+    monkeypatch.setattr(symm_mem, "rendezvous", lambda *a, **kw: handle)
+    monkeypatch.setattr(op, "_compile", Mock(side_effect=MemoryError("compile")))
+    monkeypatch.setattr(op, "_retained_targets", [])
+    monkeypatch.setattr(op, "_TepRefused", Mock(side_effect=MemoryError("exception allocation")))
+    monkeypatch.setattr(op.logger, "warning", Mock(side_effect=MemoryError("log")))
+    setup = op._TepSetup(optional=True)
+    if fault == "malformed":
+        with pytest.raises(RuntimeInitError) as raised:
+            op.build_tp_sum(0, False, mapping=mapping, setup=setup)
+        assert isinstance(raised.value.__cause__, ValueError)
+    else:
+        assert op.build_tp_sum(0, False, mapping=mapping, setup=setup) is None
+    vote.agree.assert_called_once()
+    assert not op._retained_targets
+    if fault == "compile":
+        assert vote.decide.call_count == 3
+    else:
+        empty.assert_not_called()
+    if fault == "residency":
+        with pytest.raises(RuntimeInitError) as raised:
+            op.build(0, False, mapping=mapping)
+        assert "insufficient SMs" in str(raised.value.__cause__)
