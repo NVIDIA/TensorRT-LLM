@@ -29,8 +29,8 @@ namespace kernels
 namespace minimaxM3Sm107
 {
 
-//! The decode graph's step-input prologue in one launch (step_inputs.StepInputPack with early_copy): the work of the
-//! two parallel scatter launches and the header clear that follow them, in that order.
+//! The decode graph uses this prologue for InGraph with early_copy.
+//! One launch scatters the host copies, scatters the device copies, then clears the header.
 //!
 //! The window is the pack's staging layout (kernels/stepInputsScatter.h): an int64 header `[numHostCopies,
 //! numDeviceCopies]`, then one `(dst, src, bytes)` int64 triple per copy, host copies first; a host copy's `src` is a

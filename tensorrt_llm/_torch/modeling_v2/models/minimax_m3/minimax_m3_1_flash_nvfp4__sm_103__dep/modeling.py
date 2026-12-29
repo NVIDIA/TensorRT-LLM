@@ -17,6 +17,7 @@ from tensorrt_llm._torch.models.modeling_minimaxm3 import (
     get_text_config,
 )
 from tensorrt_llm._torch.moe.fused_moe.interface import MoESchedulerKind
+from tensorrt_llm._torch.msa_copy import msa_copy_plan
 from tensorrt_llm.logger import logger
 
 from . import attention as _attention
@@ -67,6 +68,13 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm103Dep(MiniMaxM3VLForConditionalGeneration
     # Read from the class before any instance exists (the DFlash policy); each instance replaces it with its own, so
     # the step fold and the admission planner it binds belong to one engine.
     runtime_hooks = dep_runtime_hooks()
+    copy_plan = msa_copy_plan(
+        parallel_scatter=True,
+        in_graph=True,
+        early_copy=True,
+        changed_span=True,
+        merge_rng=True,
+    )
 
     def __init__(self, model_config: "ModelConfig[PretrainedConfig]"):
         mismatch = deployment_mismatch(

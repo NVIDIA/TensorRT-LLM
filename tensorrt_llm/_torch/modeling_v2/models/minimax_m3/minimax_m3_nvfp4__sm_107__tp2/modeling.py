@@ -231,11 +231,11 @@ from tensorrt_llm._torch.modules.linear import (
 from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
 from tensorrt_llm._torch.modules.multi_stream_utils import maybe_execute_in_parallel
 from tensorrt_llm._torch.moe.fused_moe.routing import RoutingMethodType
+from tensorrt_llm._torch.msa_copy import MsaCopySite, copy_msa_metadata, msa_copy_plan
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import (
     eager_on_graph,
     is_in_breakable_cuda_graph,
 )
-from tensorrt_llm._torch.pyexecutor.h2d_cache import copy_h2d_if_changed
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManager
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import MsaRuntimePolicy, RuntimeHooks
 from tensorrt_llm._torch.speculative import SpecMetadata
@@ -4303,14 +4303,14 @@ class M3SpecStepFold:
         staged = rows is not None and rows == self._staged_for
         self._staged_for = None
         armed = rows if rows is not None and 0 < len(rows) <= self._slots.numel() else None
-        # Read only by this step's forward, so both uploads may wait for the step-input pack's flush.
+        # Read only by this step's forward, so both uploads may wait for the copy plan's flush.
         if armed is not None:
             slots = torch.tensor(armed, dtype=torch.long, pin_memory=prefer_pinned())
-            copy_h2d_if_changed(self._slots[: len(armed)], slots, pack=True)
+            copy_msa_metadata(MsaCopySite.FOLD_SLOTS, self._slots, slots)
         ctrl = torch.tensor(
             [len(armed) if armed is not None else 0], dtype=torch.int32, pin_memory=prefer_pinned()
         )
-        copy_h2d_if_changed(self._ctrl, ctrl, pack=True)
+        copy_msa_metadata(MsaCopySite.FOLD_CONTROL, self._ctrl, ctrl)
         self._armed = armed
         return staged
 
@@ -6043,14 +6043,6 @@ def _build_speculation(shell, model_config: ModelConfig):
 def _runtime_hooks(spec_fold: Optional[M3SpecStepFold]) -> RuntimeHooks:
     """The step-loop hooks this target opts into.
 
-    * ``pack_step_inputs``: a decode step's small input copies go out as one upload and one scatter at the graph
-      replay instead of a chain of copies the next graph waits on; the scatter is parallel (a program per copy), issued
-      by the decode graph's own prologue (this target's one-launch C++ op, ``m3_step_prologue``) from a window copied
-      on a side stream while the previous graph runs, so no operation is left between the step graphs and the replay
-      does not start with a host copy (its copy-engine -> compute turnaround was 10.3 us at c1). Sampled speculative
-      batches stage their Philox seed/offset uploads, and the accepted-draft counts, into the same pack; the sampler's
-      slot ids stay in a device buffer re-uploaded only when they change.
-    * ``skip_unchanged_h2d``: steady decode re-uploads slot indices, query lengths and page tables that rarely change.
     * ``kv_lens_update_once``: a speculative overlap step re-derives the MSA KV-length metadata once, after the
       forward's KV-length correction (the first pass is rewritten in full by the second).
     * ``spec_offsets_op``: the overlap scheduler's speculative step correction (position_ids += offsets, kv_lens +=
@@ -6076,18 +6068,11 @@ def _runtime_hooks(spec_fold: Optional[M3SpecStepFold]) -> RuntimeHooks:
         first_content_emit_iters=FIRST_CONTENT_EMIT_ITERS,
         mxfp8_pinned_tactics=True,
         late_compile_detect=True,
-        pack_step_inputs=True,
-        pack_parallel_scatter=True,
-        pack_in_graph=True,
-        pack_early_copy=True,
-        pack_prologue_op=m3_step_prologue,
-        skip_unchanged_h2d=True,
         kv_lens_update_once=True,
         spec_offsets_op=m3_spec_offsets,
         loop_on_execution_stream=True,
         merge_tuned_tactics_across_ranks=True,
         skip_greedy_rng_upload=True,
-        pack_spec_rng_uploads=True,
         spec_small_h2d=True,
         spec_step_fold=spec_fold,
         sampler_d2h_side_stream=True,
@@ -6159,6 +6144,13 @@ class ModelingV2MiniMaxM3Nvfp4Sm107Tp2(
                 self.use_separate_draft_kv_cache,
             ) = _build_speculation(self, model_config)
             self._spec_fold = M3SpecStepFold()
+        self.copy_plan = msa_copy_plan(
+            parallel_scatter=True,
+            in_graph=True,
+            early_copy=True,
+            prologue_op=m3_step_prologue,
+            merge_rng=True,
+        )
         self.runtime_hooks = _runtime_hooks(self._spec_fold)
         if mpi_rank() == 0:
             logger.info(

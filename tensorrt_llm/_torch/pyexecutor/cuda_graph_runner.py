@@ -40,7 +40,7 @@ from ..speculative.interface import SpecMetadata
 from ..speculative.spec_sampler_base import SampleStateTensorsSpec
 from ..speculative.utils import get_draft_request_manager
 from ..utils import decode_stream_priority, make_weak_ref, piecewise_cuda_graph
-from . import device_copy, step_inputs
+from . import device_copy
 from .device_copy import CopySite
 from .llm_request import LlmRequest, get_draft_token_length
 from .replay_inputs import stage_replay_inputs
@@ -482,8 +482,6 @@ class CUDAGraphRunner:
 
         self.steady_graphs = SteadyGraphs()
         self.graphs: Dict[KeyType, torch.cuda.CUDAGraph] = {}
-        # Graphs captured with a step-input pack's prologue, and that pack (step_inputs.capture_prologue).
-        self._step_input_prologue_keys: Dict[KeyType, Any] = {}
         # Graphs captured with a copier's in-graph final flush prologue, and that copier
         # (device_copy.capture_prologue).
         self._prologue_copiers: Dict[KeyType, Any] = {}
@@ -1699,10 +1697,6 @@ class CUDAGraphRunner:
                     stream=capture_stream if capture_stream is not None else
                     self._priority_capture_stream()), qsa_scope:
                 # A pre-replay hook reads the static inputs before the replay, so their copies must land before it.
-                prologue_pack = (None if self._pre_replay_hooks else
-                                 step_inputs.capture_prologue())
-                if prologue_pack is not None:
-                    self._step_input_prologue_keys[key] = prologue_pack
                 prologue_copier = (None if self._pre_replay_hooks else
                                    device_copy.capture_prologue())
                 if prologue_copier is not None:
@@ -1722,7 +1716,6 @@ class CUDAGraphRunner:
             except BaseException:
                 graph.reset()
                 self._hostfunc_graph_keys.discard(key)
-                self._step_input_prologue_keys.pop(key, None)
                 self._prologue_copiers.pop(key, None)
                 if created_pool and not self.graphs:
                     abandon_nccl_window_graph_owner(graph_pool)
@@ -1740,12 +1733,8 @@ class CUDAGraphRunner:
     @staticmethod
     def _copy_static_input(site: CopySite, dst: torch.Tensor,
                            src: torch.Tensor) -> None:
-        """Copy a step input into a graph's static input: through ``site`` when the model
-        declares a copy plan (an active copier), else through the step-input pack."""
-        if device_copy.current() is not None:
-            device_copy.copy(site, dst, src)
-        else:
-            step_inputs.copy_(dst, src)
+        """Copy a step input into the graph's static buffer through its named site."""
+        device_copy.copy(site, dst, src)
 
     def on_engine_memory_change(self) -> None:
         """Forget cached buffer contents when the backing memory can change at the same address."""
@@ -1841,11 +1830,10 @@ class CUDAGraphRunner:
                     static_tensors["position_ids"])
             hook_positions = self._pre_replay_position_ids[..., :seqlen]
         # One launch copies the ids and positions and writes the hooks' positions,
-        # unless an open step-input pack or copy-plan pack still defers copies into
+        # unless the active copy plan still defers copies into
         # their sources.
         staged = (self.config.stage_decode_inputs and copy_input_ids
-                  and not self.config.use_mrope and not step_inputs.is_open()
-                  and not device_copy.is_open()
+                  and not self.config.use_mrope and not device_copy.is_open()
                   and tuple(position_ids.shape) == (1, seqlen)
                   and stage_replay_inputs(
                       static_input_ids, input_ids,
@@ -1933,14 +1921,6 @@ class CUDAGraphRunner:
         # Issue the step's packed input copies (no-op without an open pack) before
         # anything below reads the static inputs on the device; a graph captured
         # with the pack's prologue issues them itself at the start of the replay.
-        prologue_pack = self._step_input_prologue_keys.get(key)
-        captured_pack_active = (prologue_pack is not None
-                                and step_inputs.is_active(prologue_pack))
-        step_inputs.flush(in_graph=captured_pack_active)
-        if prologue_pack is not None and not captured_pack_active:
-            # Replayed outside the pack's context: nothing filled its window.
-            prologue_pack.quiesce_graph_window()
-        # The same for the copy plan's merged copies (a model that declares a plan).
         prologue_copier = self._prologue_copiers.get(key)
         captured_copier_active = (prologue_copier is not None
                                   and device_copy.is_active(prologue_copier))
@@ -1958,14 +1938,10 @@ class CUDAGraphRunner:
             for hook in self._pre_replay_hooks:
                 hook(key, seqlen, hook_tensors, current_inputs)
 
-        try:
-            if stage is None:
-                self.graphs[key].replay()
-            else:
-                self.steady_graphs.replay(self.graphs[key], stage)
-        finally:
-            if prologue_pack is not None:
-                prologue_pack.on_graph_replay()
+        if stage is None:
+            self.graphs[key].replay()
+        else:
+            self.steady_graphs.replay(self.graphs[key], stage)
         if prologue_copier is not None:
             prologue_copier.on_graph_replay()
         if key in self._hostfunc_graph_keys:
@@ -1993,7 +1969,6 @@ class CUDAGraphRunner:
         key = self.last_multistep_replay_key
         if (key is None or key not in self.graphs or self._pre_replay_hooks
                 or key in self._hostfunc_graph_keys
-                or key in self._step_input_prologue_keys
                 or key in self._prologue_copiers):
             logger.info_once(
                 "Multi-step graph requires a child without host callbacks or input copies",
@@ -2688,7 +2663,6 @@ class CUDAGraphRunner:
             metadata = None
             with release_guard():
                 self.graph_metadata.pop(key, None)
-            self._step_input_prologue_keys.pop(key, None)
             self._prologue_copiers.pop(key, None)
             self._hostfunc_graph_keys.discard(key)
             if self._adp_replay_key == key:
@@ -2748,7 +2722,6 @@ class CUDAGraphRunner:
         self._hostfunc_graph_keys.clear()
         self._pre_replay_position_ids = None
         self._mrope_dummy_rows = None
-        self._step_input_prologue_keys.clear()
         self._prologue_copiers.clear()
         self.reset_padding_dummies()
         del self.memory_pool

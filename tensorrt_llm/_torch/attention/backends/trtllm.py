@@ -54,10 +54,9 @@ from ...distributed import cp_allgather
 from ...kimi_k3_cache_policy import get_kimi_k3_fp8_kv_layer_ids, is_kimi_k3
 from ...locality_domain.runtime import LocalityDomainRuntime
 from ...memory_buffer_utils import Buffers
-from ...pyexecutor import device_copy, h2d_cache, step_inputs
+from ...pyexecutor import device_copy
 from ...pyexecutor.config_utils import is_mla
 from ...pyexecutor.device_copy import CopySite
-from ...pyexecutor.h2d_cache import copy_h2d_pool_shared
 from ...pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from ...utils import (compute_swizzled_sf_shape, get_global_attrs,
                       get_model_extra_attrs, helix_local_len_tensor)
@@ -2051,40 +2050,22 @@ class TrtllmAttentionMetadata(AttentionMetadata):
              self.host_request_types_runtime, self._num_generations,
              self.max_num_sequences) = saved
 
-    def _upload_to_device(self, key: str, destination: torch.Tensor,
-                          value: torch.Tensor, engine_staging: bool) -> bool:
-        """Copy host ``value`` into ``destination`` through the runner's uploader, unless the
-        engine stages this copy itself (``engine_staging``) or no uploader is set: then False."""
-        if self.host_uploader is None or engine_staging:
-            return False
-        self.host_uploader.upload(key, value, destination)
-        return True
-
     def _upload_prompt_lens_h2d(self) -> None:
-        if device_copy.current() is not None:
-            # The model declares a copy plan, which owns the engine's copies. Never
-            # skipped: CUDA graph metadata of every graph key takes this buffer from
-            # one pool, so no host record proves its device contents.
-            device_copy.copy(CopySite.ATTN_PROMPT_LENS,
-                             self.prompt_lens_cuda[:self.num_seqs],
-                             self.prompt_lens_cpu[:self.num_seqs])
-        elif not self._upload_to_device(
-                "prompt_lens", self.prompt_lens_cuda[:self.num_seqs],
-                self.prompt_lens_cpu[:self.num_seqs], h2d_cache.enabled()):
-            copy_h2d_pool_shared(self.prompt_lens_cuda[:self.num_seqs],
-                                 self.prompt_lens_cpu[:self.num_seqs],
-                                 pack=True)
+        dst = self.prompt_lens_cuda[:self.num_seqs]
+        src = self.prompt_lens_cpu[:self.num_seqs]
+        if self.host_uploader is not None and device_copy.current() is None:
+            self.host_uploader.upload("prompt_lens", src, dst)
+        else:
+            # Graph keys share this storage. Always refresh the live rows.
+            device_copy.copy(CopySite.ATTN_PROMPT_LENS, dst, src)
 
     def _upload_kv_lens_h2d(self, kv_lens: torch.Tensor) -> None:
-        if device_copy.current() is not None:
-            device_copy.copy(CopySite.ATTN_KV_LENS,
-                             self.kv_lens_cuda[:self.num_seqs],
-                             maybe_pin_memory(kv_lens[:self.num_seqs]))
-        elif not self._upload_to_device(
-                "kv_lens", self.kv_lens_cuda[:self.num_seqs],
-                kv_lens[:self.num_seqs], step_inputs.is_open()):
-            step_inputs.copy_(self.kv_lens_cuda[:self.num_seqs],
-                              maybe_pin_memory(kv_lens[:self.num_seqs]))
+        dst = self.kv_lens_cuda[:self.num_seqs]
+        src = kv_lens[:self.num_seqs]
+        if self.host_uploader is not None and device_copy.current() is None:
+            self.host_uploader.upload("kv_lens", src, dst)
+        else:
+            device_copy.copy(CopySite.ATTN_KV_LENS, dst, maybe_pin_memory(src))
 
     def _get_native_host_views(
         self,
@@ -2651,11 +2632,8 @@ class TrtllmAttentionMetadata(AttentionMetadata):
             f"({self.kv_cache_manager.max_seq_len}).")
 
         num_seqs = self.num_seqs
-        if device_copy.current() is not None:
-            device_copy.copy(CopySite.ATTN_PROMPT_LENS,
-                             self.prompt_lens_cuda[:num_seqs], prompt_lens)
-        else:
-            copy_h2d_pool_shared(self.prompt_lens_cuda[:num_seqs], prompt_lens)
+        device_copy.copy(CopySite.ATTN_PROMPT_LENS,
+                         self.prompt_lens_cuda[:num_seqs], prompt_lens)
         self.kv_lens_cuda[:num_seqs].copy_(kv_lens, non_blocking=True)
         self.host_total_kv_lens[0] = context_kv_tokens
         self.host_total_kv_lens[1] = generation_kv_tokens
@@ -2747,7 +2725,6 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         if prompt_lens is not None:
             self.prompt_lens_cpu[:num_seqs].copy_(
                 torch.as_tensor(prompt_lens, dtype=torch.int, device='cpu'))
-            h2d_cache.forget(self.prompt_lens_cuda)
         num_extra_kv_tokens = self.kv_cache_params.num_extra_kv_tokens
         host_kv_lens = torch.tensor(kv_lens, dtype=torch.int)
         self.kv_lens[:num_seqs].copy_(host_kv_lens + num_extra_kv_tokens)

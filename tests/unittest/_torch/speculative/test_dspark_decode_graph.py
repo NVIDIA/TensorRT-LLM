@@ -537,7 +537,6 @@ def graph_runner():
         _adp_replay_key=None,
         _pre_replay_hooks=[],
         _hostfunc_graph_keys=set(),
-        _step_input_prologue_keys={},
         _prologue_copiers={},
         _multistep_chain_key=None,
         _multistep_chain_signature=None,

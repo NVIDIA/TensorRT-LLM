@@ -256,15 +256,12 @@ def make_runtime_hooks(
     """``base`` (the defaults when None) plus the step-shell executor events.
 
     Per-step copies are declared separately on the model via :func:`make_copy_plan`
-    (``device_copy.CopyPlan``), leaving all legacy step-input pack switches off.
+    (``device_copy.CopyPlan``).
     """
     events = StepShellEvents(pin_executor=pin_executor)
     return replace(
         base or DEFAULT_RUNTIME_HOOKS,
-        pack_step_inputs=False,
-        pack_spec_rng_uploads=False,
-        skip_unchanged_h2d=False,
-        step_input_pack_factory=None,
+        stage_mtp_rng=False,
         spec_step_fold=None,
         executor_events=events,
     )

@@ -22,7 +22,7 @@ slabs and does not support MRoPE. New requests precede the requests that verify 
 The slab carries the new tokens and updated prompt lengths. Context rows, attention-DP dummies and
 incompatible layouts take the full pass. A mixed batch leaves the Engram refresh to the replay hook.
 
-With ``stage_rng`` (``RuntimeHooks.pack_spec_rng_uploads``) and zero-copy slabs the same kernel also writes the
+With ``stage_rng`` (``RuntimeHooks.stage_mtp_rng``) and zero-copy slabs the same kernel also writes the
 step's Philox state for sampling (``SpecMetadata.request_seeds`` / ``request_offsets`` / ``seeds`` /
 ``offsets``) from a second pinned ring, instead of four host-to-device copies on the critical stream. The host
 computes the same values and advances the same offset windows (``SpecMetadata._populate_request_rng_state``); only

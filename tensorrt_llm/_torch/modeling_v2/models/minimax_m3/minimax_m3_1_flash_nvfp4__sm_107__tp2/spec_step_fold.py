@@ -9,7 +9,7 @@ from typing import Optional
 
 import torch
 
-from tensorrt_llm._torch.pyexecutor.h2d_cache import copy_h2d_if_changed
+from tensorrt_llm._torch.msa_copy import MsaCopySite, copy_msa_metadata
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.logger import logger
 
@@ -97,14 +97,14 @@ class M3SpecStepFold:
         staged = rows is not None and rows == self._staged_for
         self._staged_for = None
         armed = rows if rows is not None and 0 < len(rows) <= self._slots.numel() else None
-        # Read only by this step's forward, so both uploads may wait for the step-input pack's flush.
+        # The forward reads these buffers after the final flush.
         if armed is not None:
             slots = torch.tensor(armed, dtype=torch.long, pin_memory=prefer_pinned())
-            copy_h2d_if_changed(self._slots[: len(armed)], slots, pack=True)
+            copy_msa_metadata(MsaCopySite.FOLD_SLOTS, self._slots, slots)
         ctrl = torch.tensor(
             [len(armed) if armed is not None else 0], dtype=torch.int32, pin_memory=prefer_pinned()
         )
-        copy_h2d_if_changed(self._ctrl, ctrl, pack=True)
+        copy_msa_metadata(MsaCopySite.FOLD_CONTROL, self._ctrl, ctrl)
         self._armed = armed
         return staged
 

@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.memory_buffer_utils import Buffers
+from tensorrt_llm._torch.msa_copy import msa_copy_plan
 from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner, KeyType
 from tensorrt_llm._torch.pyexecutor.device_copy import (
@@ -385,7 +386,25 @@ def test_prologue_op_needs_early_copy_and_is_off_by_default():
         InGraph(prologue_op=op)
 
 
-def test_in_graph_needs_parallel_scatter_and_is_off_by_default():
+def test_native_scatter_does_not_compile_triton_without_a_prologue(monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail("Native scatter must not launch a Triton kernel")
+
+    monkeypatch.setattr(device_copy._parallel_scatter_kernel, "run", unexpected)
+    monkeypatch.setattr(device_copy._graph_scatter_kernel, "run", unexpected)
+    plan = msa_copy_plan(parallel_scatter=True, in_graph=True, cpp_scatter=True)
+    copier = DeviceCopier(plan, _device())
+    dst = _zeros(4)
+    with device_copy.active(copier):
+        device_copy.begin()
+        device_copy.copy(device_copy.CopySite.INPUT_POSITION_IDS, dst, _host([4, 3, 2, 1]))
+        assert dst.tolist() == [0, 0, 0, 0]
+        device_copy.flush()
+    assert plan.final_flush is None
+    assert dst.tolist() == [4, 3, 2, 1]
+
+
+def test_in_graph_needs_parallel_scatter_or_a_custom_prologue():
     assert CopyPlan().final_flush is None
     assert _copier()._pack.in_graph is None
     with pytest.raises(ValueError, match="needs parallel_scatter"):
@@ -523,7 +542,6 @@ def _replay_runner(
     runner._check_strict_buffer_stability = lambda meta: None
     runner._get_num_tokens_for_key = lambda key: 16
     runner._prologue_copiers = {key: captured}
-    runner._step_input_prologue_keys = {}
     runner._pre_replay_hooks = []
     runner._hostfunc_graph_keys = set()
     runner.graphs = {key: graph}

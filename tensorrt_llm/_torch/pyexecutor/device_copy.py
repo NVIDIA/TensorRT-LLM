@@ -47,13 +47,7 @@ the readers of each destination (merge what no device work touches before the re
 copy that has an eager reader), set it as the model's ``copy_plan``, and let each buffer owner decide on its own whether
 its uploads may be skipped (a ``DeviceCopyBuffer`` with the copy's site).
 
-This is the runtime's mechanism for per-step device copies going forward; it is opt-in and coexists with the older one.
-An engine whose model declares no plan has no copier, and its copies run exactly as before: the shared call sites that
-route through a ``CopySite`` take their original path whenever no copier is active (``current()`` is None), including
-the step-input pack and skip cache that ``RuntimeHooks`` turns on (``step_inputs`` / ``h2d_cache``). A model moves to
-the copy plan as a whole: an engine refuses a model that declares a plan and also turns on those ``RuntimeHooks``
-switches (``pack_step_inputs``, ``skip_unchanged_h2d``). New copy paths go through this module; the older modules stay
-until every model has moved.
+A model without a copy plan has no copier. Its copies run eagerly. Buffer owners can still skip unchanged uploads.
 
 ``CHECK_MODE`` verifies the assertions at runtime, at the cost of a device synchronization per check: a write of a
 merged destination before its flush, and an ``unchanged`` copy or fill (including every copy a ``DeviceCopyBuffer``
@@ -224,8 +218,9 @@ class CopyPlan:
     not flush. ``changed_span`` (a subset of ``merge``): sites whose ``DeviceCopyBuffer.update(..., changed_span=True)``
     uploads may stage only each row's changed span (see there). ``parallel_scatter``: a segment whose copies are
     order-free is scattered with one program per copy instead of the serial one-CTA scatter. ``final_flush``: ``None``
-    issues the step's last segment eagerly before the replay; ``InGraph(...)`` lets the replayed graph issue it (needs
-    ``parallel_scatter``).
+    issues the final segment before replay. ``InGraph(...)`` lets the graph issue it. A custom prologue can scatter
+    the graph window even when eager segments use the native serial scatter. ``private_metadata_buffers`` gives this
+    engine its own metadata pool and upload records across graph keys.
     """
 
     merge: frozenset[CopySiteEnum] = frozenset()
@@ -233,6 +228,7 @@ class CopyPlan:
     changed_span: frozenset[CopySiteEnum] = frozenset()
     parallel_scatter: bool = False
     final_flush: Optional[InGraph] = None
+    private_metadata_buffers: bool = False
 
     def __post_init__(self) -> None:
         for name in ("merge", "flush_after", "changed_span"):
@@ -260,9 +256,9 @@ class CopyPlan:
                 raise TypeError(
                     f"CopyPlan.final_flush must be None or InGraph, got {self.final_flush!r}"
                 )
-            if not self.parallel_scatter:
+            if not self.parallel_scatter and self.final_flush.prologue_op is None:
                 raise ValueError(
-                    "an InGraph final flush scatters in parallel, so it needs parallel_scatter=True"
+                    "an InGraph final flush needs parallel_scatter=True or a custom prologue"
                 )
             if not self.merge:
                 raise ValueError(
@@ -502,8 +498,8 @@ class _Pack:
             self.ghost_free = _fence_event(external=True)
         if parallel_scatter:
             self._warm_up(device)
-            if in_graph is not None:
-                self._warm_up_graph_kernel()
+        if in_graph is not None:
+            self._warm_up_graph_kernel()
 
     def _warm_up(self, device: torch.device) -> None:
         """Compile the parallel scatter now, not on a serving step's flush."""
@@ -859,6 +855,7 @@ class DeviceCopier:
                 pinned host buffers. Defaults to False.
         """
         self.plan = plan
+        self.metadata_copies = SharedStorageCopyCache() if plan.private_metadata_buffers else None
         self.check = CHECK_MODE
         self._pack = (
             _Pack(
@@ -947,7 +944,9 @@ class DeviceCopier:
             self._pack.on_graph_replay()
 
     def discard(self) -> None:
-        """Drop the open pack: the step failed, so its staged copies never land (their on_drop callbacks run)."""
+        """Drop staged copies and forget metadata from the failed step."""
+        if self.metadata_copies is not None:
+            self.metadata_copies.clear()
         if self._pack is not None:
             self._pack.discard()
 

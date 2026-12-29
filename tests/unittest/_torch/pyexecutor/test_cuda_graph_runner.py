@@ -60,7 +60,6 @@ def _empty_runner() -> CUDAGraphRunner:
     runner.graphs = {}
     runner.graph_outputs = {}
     runner.graph_metadata = {}
-    runner._step_input_prologue_keys = {}
     runner._prologue_copiers = {}
     runner._hostfunc_graph_keys = set()
     runner.forward_scratch_buffers = Buffers()
@@ -1356,8 +1355,7 @@ def test_replay_defers_copies_only_to_its_captured_pack(monkeypatch, same_pack, 
     runner.config = SimpleNamespace(use_mrope=False, stage_decode_inputs=False)
     runner._check_strict_buffer_stability = lambda meta: None
     runner._get_num_tokens_for_key = lambda key: 1
-    runner._step_input_prologue_keys = {key: captured}
-    runner._prologue_copiers = {}
+    runner._prologue_copiers = {key: captured}
     runner._pre_replay_hooks = []
     runner._hostfunc_graph_keys = set()
 
@@ -1370,17 +1368,18 @@ def test_replay_defers_copies_only_to_its_captured_pack(monkeypatch, same_pack, 
     runner.graph_outputs = {key: None}
     captured.on_graph_replay.side_effect = lambda: queued.append("release")
     monkeypatch.setattr(
-        cuda_graph_runner_module.step_inputs, "is_active", lambda pack: pack is active
+        cuda_graph_runner_module.device_copy, "is_active", lambda pack: pack is active
     )
     monkeypatch.setattr(
-        cuda_graph_runner_module.step_inputs, "flush", lambda *, in_graph: queued.append(in_graph)
+        cuda_graph_runner_module.device_copy, "flush", lambda *, in_graph: queued.append(in_graph)
     )
     if replay_fails:
         with pytest.raises(RuntimeError, match="replay failed"):
             runner.replay(key, inputs)
     else:
         runner.replay(key, inputs)
-    assert queued == [same_pack, "replay", "release"]
+    # A rejected submission keeps its callbacks until discard invalidates the uploads.
+    assert queued == ([same_pack, "replay"] if replay_fails else [same_pack, "replay", "release"])
     if same_pack:
         captured.quiesce_graph_window.assert_not_called()
     else:
@@ -1395,7 +1394,6 @@ def test_forward_scratch_is_released_with_runner(monkeypatch: pytest.MonkeyPatch
     runner.memory_pool = (77, 1)
     runner.graphs = {}
     runner.graph_outputs = {}
-    runner._step_input_prologue_keys = {}
     runner._prologue_copiers = {}
     runner._hostfunc_graph_keys = set()
     runner.forward_scratch_buffers = Buffers()
@@ -1641,7 +1639,6 @@ def test_runner_clear_forgets_minimax_m3_block_offsets(monkeypatch: pytest.Monke
     runner.memory_pool = None
     runner.graphs = {}
     runner.graph_outputs = {}
-    runner._step_input_prologue_keys = {}
     runner._prologue_copiers = {}
     runner._hostfunc_graph_keys = set()
     runner.forward_scratch_buffers = Buffers()

@@ -23,7 +23,7 @@ import tensorrt_llm._torch.pyexecutor.engine.model_call as model_call_module
 import tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner as decoder_runner_module
 from tensorrt_llm._torch.models.checkpoints.hf.weight_mapper import HfWeightMapper
 from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
-from tensorrt_llm._torch.pyexecutor import device_copy, numa_pinned, step_inputs
+from tensorrt_llm._torch.pyexecutor import device_copy, numa_pinned
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import KeyType
 from tensorrt_llm._torch.pyexecutor.engine.model_call import ModelCaller
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import DecoderRunner
@@ -135,40 +135,28 @@ def _make_decoder_runner(
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("mode", ["disabled", "stock", "factory"])
-def test_step_pack_is_issued_at_the_declared_point(mode: str) -> None:
-    custom = mode == "factory"
-    pack = Mock(
-        parallel_scatter=False,
-        in_graph=False,
-        early_copy=False,
-        epoch=None,
-        prologue_op=None,
+@pytest.mark.parametrize("enabled", [False, True])
+def test_step_copies_wait_for_replay(enabled: bool) -> None:
+    plan = device_copy.CopyPlan(
+        merge=frozenset({device_copy.CopySite.INPUT_POSITION_IDS}) if enabled else frozenset()
     )
-    factory = Mock(return_value=pack)
-    hooks = RuntimeHooks(
-        pack_step_inputs=mode != "disabled",
-        step_input_pack_factory=factory if custom else None,
-        numa_local_pinned_buffers=custom,
-    )
+    pack = Mock(merges=True)
     with (
+        patch.object(decoder_runner_module, "copy_plan_of", return_value=plan),
         patch.object(torch.cuda, "current_device", return_value=0) as current_device,
-        patch.object(decoder_runner_module, "StepInputPack", return_value=pack) as stock,
+        patch.object(decoder_runner_module, "DeviceCopier", return_value=pack) as factory,
     ):
         engine, graph, resources, _, outputs = _make_decoder_runner(
-            KeyType(batch_size=1, draft_len=0), runtime_hooks=hooks
+            KeyType(batch_size=1, draft_len=0)
         )
-    assert current_device.call_count == int(mode != "disabled")
-    assert factory.call_count == int(custom)
-    if custom:
-        factory.assert_called_once_with(torch.device("cuda", 0))
-    assert stock.call_count == int(mode == "stock")
-    assert engine._step_pack is (None if mode == "disabled" else pack)
+    assert current_device.call_count == int(enabled)
+    assert factory.call_count == int(enabled)
+    assert engine._copier is (pack if enabled else None)
 
     prepared = engine._inputs.prepare_inputs.return_value
 
     def prepare(*args: object, **kwargs: object) -> PreparedInputs:
-        assert pack.begin.call_count == int(mode != "disabled")
+        assert pack.begin.call_count == int(enabled)
         pack.flush.assert_not_called()
         return prepared
 
@@ -192,24 +180,16 @@ def test_step_pack_is_issued_at_the_declared_point(mode: str) -> None:
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("use_plan", [False, True], ids=["step-pack", "copy-plan"])
 @pytest.mark.parametrize("enabled", [False, True])
-def test_numa_hook_only_affects_host_buffers_in_copy_packs(use_plan: bool, enabled: bool) -> None:
-    module = device_copy if use_plan else step_inputs
-    pack = device_copy._Pack if use_plan else step_inputs.StepInputPack
-    hooks = RuntimeHooks(
-        pack_step_inputs=not use_plan,
-        pack_parallel_scatter=not use_plan,
-        pack_in_graph=not use_plan,
-        numa_local_pinned_buffers=enabled,
+def test_numa_hook_only_affects_host_buffers_in_copy_packs(enabled: bool) -> None:
+    module = device_copy
+    pack = device_copy._Pack
+    hooks = RuntimeHooks(numa_local_pinned_buffers=enabled)
+    plan = device_copy.CopyPlan(
+        merge=frozenset({device_copy.CopySite.INPUT_POSITION_IDS}),
+        parallel_scatter=True,
+        final_flush=device_copy.InGraph(),
     )
-    plan = device_copy.CopyPlan()
-    if use_plan:
-        plan = device_copy.CopyPlan(
-            merge=frozenset({device_copy.CopySite.INPUT_POSITION_IDS}),
-            parallel_scatter=True,
-            final_flush=device_copy.InGraph(),
-        )
     device = torch.device("cuda", 2)
     with (
         patch.object(decoder_runner_module, "copy_plan_of", return_value=plan),
@@ -1517,7 +1497,6 @@ def test_release_graphs_clears_retired_primts_arenas_after_cuda_sync(monkeypatch
 
     runner = object.__new__(DecoderRunner)
     runner._host_uploader = None
-    runner._h2d_cache = None
     graphs = object.__new__(DecoderCudaGraphs)
     graphs.cuda_graph_runner = SimpleNamespace(
         clear=lambda *, release_nccl_window_owners=True: events.append(

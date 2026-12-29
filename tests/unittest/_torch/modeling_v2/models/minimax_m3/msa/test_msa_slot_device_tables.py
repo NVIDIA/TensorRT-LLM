@@ -32,7 +32,8 @@ def _device_tables(monkeypatch, cls, h2d_active: bool) -> bool:
         raise _Stop
 
     monkeypatch.setattr(msa_backend, "build_paged_kv_slot_mapping", mapping)
-    monkeypatch.setattr(msa_backend.h2d_cache, "enabled", lambda: h2d_active)
+    copier = SimpleNamespace(metadata_copies=object()) if h2d_active else None
+    monkeypatch.setattr(msa_backend.device_copy, "current", lambda: copier)
     md = cls.__new__(cls)
     md._msa_buffers_ready = True
     md._msa_cache_device = None

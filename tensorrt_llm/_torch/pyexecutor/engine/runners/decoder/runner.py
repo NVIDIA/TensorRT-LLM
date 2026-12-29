@@ -38,7 +38,7 @@ from tensorrt_llm._torch.moe.live_rows import ALL_ROWS, engine_word, forward_wor
 from tensorrt_llm._torch.moe.workspace import CutlassWorkspaceReclaimer
 from tensorrt_llm._torch.peft.lora.config import LoraConfig
 from tensorrt_llm._torch.peft.lora.manager import LoraModelConfig
-from tensorrt_llm._torch.pyexecutor import device_copy, h2d_cache, step_inputs
+from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph_runner import BreakableCUDAGraphRunner
 from tensorrt_llm._torch.pyexecutor.context_logits_plan import (
     FULL_CONTEXT_LOGITS_KEY,
@@ -54,7 +54,6 @@ from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
 )
 from tensorrt_llm._torch.pyexecutor.device_copy import CopyPlan, DeviceCopier, copy_plan_of
 from tensorrt_llm._torch.pyexecutor.guided_decoder import CapturableGuidedDecoder
-from tensorrt_llm._torch.pyexecutor.h2d_cache import H2DSkipCache
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
@@ -75,7 +74,6 @@ from tensorrt_llm._torch.pyexecutor.sampler.sampler import (
 )
 from tensorrt_llm._torch.pyexecutor.sampler.sampler_common import SampleType
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
-from tensorrt_llm._torch.pyexecutor.step_inputs import StepInputPack
 from tensorrt_llm._torch.pyexecutor.warmup_timer import _WarmupTimer
 from tensorrt_llm._torch.pyexecutor.workspace import EagerWorkspaceReclaimer
 from tensorrt_llm._torch.speculative import SpecMetadata, get_draft_kv_for_metadata
@@ -186,19 +184,6 @@ class PrefillCompiledModel(torch.nn.Module):
             return getattr(super().__getattr__("eager_model"), name)
 
 
-def check_one_copy_path(model: object, plan: CopyPlan, hooks: RuntimeHooks) -> None:
-    """Refuse a model that declares a copy plan and also turns on the step-input pack or the skip cache.
-
-    The two paths coexist across models, not within one: a model moves its step's copies to the copy plan as a whole.
-    """
-    if plan and (hooks.pack_step_inputs or hooks.skip_unchanged_h2d):
-        raise ValueError(
-            f"{type(model).__name__} declares a copy plan and also turns on the step-input pack or the skip cache "
-            "(RuntimeHooks.pack_step_inputs / skip_unchanged_h2d); a model moves its step's copies to the copy plan "
-            "as a whole"
-        )
-
-
 def _holds_token_rows(logits: object) -> bool:
     """Whether ``logits`` is a plain ``[tokens, vocab]`` tensor.
 
@@ -231,9 +216,6 @@ class DecoderRunner(ScheduledModelRunner):
 
     # Step-loop behaviour the model opted into (RuntimeHooks); all off unless it declares otherwise.
     runtime_hooks: RuntimeHooks = DEFAULT_RUNTIME_HOOKS
-    # This engine's skip cache and step-input pack (None: the hook is off), active only during its own forward.
-    _h2d_cache: H2DSkipCache | None = None
-    _step_pack: StepInputPack | None = None
     # The copy plan the model declares (device_copy); empty by default, and then the engine has no copier.
     copy_plan: CopyPlan = CopyPlan()
     # This engine's copier (None: an empty plan), active only during its own forward.
@@ -289,48 +271,7 @@ class DecoderRunner(ScheduledModelRunner):
 
         self._config = config
         self.runtime_hooks = runtime_hooks_of(model)
-        self._h2d_cache = (
-            H2DSkipCache(changed_span=self.runtime_hooks.h2d_changed_span)
-            if self.runtime_hooks.skip_unchanged_h2d
-            else None
-        )
-        if not self.runtime_hooks.pack_step_inputs:
-            self._step_pack = None
-        else:
-            pack_device = torch.device("cuda", torch.cuda.current_device())
-            pack_factory = self.runtime_hooks.step_input_pack_factory
-            if pack_factory is not None:
-                self._step_pack = pack_factory(pack_device)
-            else:
-                self._step_pack = StepInputPack(
-                    pack_device,
-                    parallel_scatter=self.runtime_hooks.pack_parallel_scatter,
-                    in_graph=self.runtime_hooks.pack_in_graph,
-                    early_copy=self.runtime_hooks.pack_early_copy,
-                    step_epoch=self.runtime_hooks.pack_step_epoch,
-                    prologue_op=self.runtime_hooks.pack_prologue_op,
-                    numa_local_pinned_buffers=self.runtime_hooks.numa_local_pinned_buffers,
-                )
-        if self._step_pack is not None and self._step_pack.parallel_scatter:
-            logger.info("[M3 host] step-input pack: parallel scatter for non-overlapping copies")
-        if self._step_pack is not None and self._step_pack.in_graph:
-            logger.info("[M3 host] step-input pack issued by the decode graph's prologue")
-        if self._step_pack is not None and self._step_pack.early_copy:
-            logger.info(
-                "[M3 host] step-input pack: window uploaded ahead of the replay on a side copy stream"
-            )
-        if self._step_pack is not None and self._step_pack.epoch is not None:
-            logger.info(
-                "[M3 host] step epoch: one device counter bumped by the decode graph's prologue"
-            )
-        if self._step_pack is not None and self._step_pack.prologue_op is not None:
-            logger.info(
-                "[M3 host] step-input pack: the decode graph's prologue is one launch (scatter, header, epoch)"
-            )
-        if self._h2d_cache is not None and self._h2d_cache.changed_span:
-            logger.info("[M3 host] changed metadata uploads stage only each row's changed span")
         self.copy_plan = copy_plan_of(model)
-        check_one_copy_path(model, self.copy_plan, self.runtime_hooks)
         self._copier = (
             DeviceCopier(
                 self.copy_plan,
@@ -505,7 +446,7 @@ class DecoderRunner(ScheduledModelRunner):
             context_promotion_supported=self._context_graph_promotion_supported,
             warmup_inputs=self._buffers.input_ids_cuda,
             moe_load_balancer=self._moe_load_balancer,
-            on_discard_graphs=self._h2d_cache.clear if self._h2d_cache is not None else None,
+            on_discard_graphs=self._clear_metadata_copies,
         )
 
     @property
@@ -549,22 +490,17 @@ class DecoderRunner(ScheduledModelRunner):
         resource_manager: ResourceManager,
         is_dummy: bool = False,
     ) -> Any:
-        with (
-            h2d_cache.active(self._h2d_cache),
-            step_inputs.active(self._step_pack),
-            device_copy.active(self._copier),
-        ):
+        with device_copy.active(self._copier):
             try:
                 return self._forward_decoder(inputs, resource_manager, is_dummy=is_dummy)
             except BaseException:
-                # A failed step issues none of its packed copies, so forget the shadows recorded for them too.
-                step_inputs.discard()
-                if self._h2d_cache is not None:
-                    self._h2d_cache.clear()
-                # The copy plan's pack likewise: discarding it runs the staged copies' on_drop callbacks, so the
-                # buffer owners forget the records they made for them.
                 device_copy.discard()
                 raise
+
+    def _clear_metadata_copies(self) -> None:
+        """Release records that retain the private graph pool's storage."""
+        if self._copier is not None and self._copier.metadata_copies is not None:
+            self._copier.metadata_copies.clear()
 
     def _initialize_moe_workspace_reclaimer(self) -> None:
         """Create the native workspace owner for this runner's lifetime."""
@@ -582,18 +518,12 @@ class DecoderRunner(ScheduledModelRunner):
     def warmup(self, resource_manager: ResourceManager) -> None:
         self._eager_workspace_reclaimer = None
         self._eager_workspace_reclaimer = self._warmup.run(resource_manager)
-        if self._h2d_cache is not None:
-            # Drop warmup shadows (including any from a discarded single-pass retry)
-            # so they do not pin cleared private metadata buffers.
-            self._h2d_cache.clear()
+        self._clear_metadata_copies()
 
     def release_graphs(self, *, release_nccl_window_owners: bool = True) -> None:
         if self._host_uploader is not None:
             self._host_uploader.clear()
-        if self._h2d_cache is not None:
-            # Its shadows keep destinations' storages alive; clear before the
-            # graphs' private metadata buffers are released below.
-            self._h2d_cache.clear()
+        self._clear_metadata_copies()
         self._graphs.release(release_nccl_window_owners=release_nccl_window_owners)
 
     def wait_for_input_copy(self) -> None:
@@ -675,7 +605,10 @@ class DecoderRunner(ScheduledModelRunner):
             dist=self._dist,
             sparse_attention_config=self._sparse_attention_config,
             short_long_seq_len_threshold=self._short_long_seq_len_threshold(),
-            private_metadata_buffers=self.runtime_hooks.skips_unchanged_metadata_uploads,
+            private_metadata_buffers=(
+                self.copy_plan.private_metadata_buffers
+                or self.runtime_hooks.skips_unchanged_metadata_uploads
+            ),
             prioritize_decode_graphs=self.runtime_hooks.prioritize_decode_graphs,
             stage_decode_inputs=self.runtime_hooks.stage_decode_inputs,
             skip_adp_count_gather=self.runtime_hooks.skip_adp_count_gather,
@@ -992,16 +925,7 @@ class DecoderRunner(ScheduledModelRunner):
                     execution_requests.generation_requests,
                 )
 
-            # Open the pack only for an already captured graph. It is issued
-            # after input preparation or on the replay path.
-            if (
-                self.runtime_hooks.pack_step_inputs
-                and can_run_graph
-                and not self.cuda_graph_runner.is_warmup_only
-                and not self.cuda_graph_runner.needs_capture(key)
-            ):
-                step_inputs.begin()
-            # The copy plan's pack, under the same condition, for a model that declares a plan.
+            # Open a pack only for a step that will replay an existing graph.
             if (
                 self._copier is not None
                 and self._copier.merges
@@ -1143,7 +1067,6 @@ class DecoderRunner(ScheduledModelRunner):
                     is_dummy=is_dummy,
                 )
             # No-op unless a pack was opened above and the replay did not issue it.
-            step_inputs.flush()
             device_copy.flush()
             if context_plan is not None and context_plan.handled:
                 outputs = dict(outputs) if isinstance(outputs, dict) else {"logits": outputs}

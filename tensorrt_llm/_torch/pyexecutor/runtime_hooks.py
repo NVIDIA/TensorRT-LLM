@@ -29,7 +29,6 @@ if TYPE_CHECKING:
     from tensorrt_llm.mapping import Mapping
 
     from .resource_manager import KVCacheCompressionManager
-    from .step_inputs import StepInputPack
 
 
 class SpecStepFold(Protocol):
@@ -494,39 +493,10 @@ class OverlapPrefetch:
 class RuntimeHooks:
     """The step-loop hooks a model opts into. All off by default."""
 
-    # Pack eligible host-to-device copies on decode graph replays. The stock pack
-    # issues before or inside replay. A model pack can issue after input preparation.
-    pack_step_inputs: bool = False
-    # Issue the step-input pack's host copies with one parallel scatter (a program per copy) instead of the
-    # serial one-CTA scatter, when their destinations do not overlap (pack_step_inputs).
-    pack_parallel_scatter: bool = False
-    # Issue the step-input pack inside the replayed graph (a prologue copies a pinned window and scatters it), so no
-    # operation is left between the decode graphs (needs pack_parallel_scatter).
-    pack_in_graph: bool = False
-    # With pack_in_graph: a side copy stream uploads the pinned window into the prologue's own device buffer while the
-    # previous graph still runs, so the prologue only waits on that copy and scatters device to device (no host copy
-    # at the head of the replay).
-    pack_early_copy: bool = False
-    # With pack_in_graph: the pack keeps a step epoch, one int64 device counter the graph's prologue increments once per
-    # replay and never resets, so in-graph per-step flags can be tagged with it instead of cleared between steps.
-    pack_step_epoch: bool = False
-    # With pack_early_copy: the model's one-launch prologue, called inside the capture as
-    # ``op(window, epoch_or_None, max_desc)``. It writes the window's host copies, then its device copies, zeroes the
-    # window's header and increments the epoch, which the default prologue does with two scatter launches and a fill.
-    pack_prologue_op: Optional[Callable[[torch.Tensor, Optional[torch.Tensor], int], None]] = None
-    # With pack_step_inputs, factory(device) supplies a StepInputPack once per engine.
-    # The factory owns its pack options. A subclass that skips the stock initializer
-    # must implement begin, stage, flush(in_graph=...) and discard. The runner also
-    # reads open, parallel_scatter, in_graph, early_copy, epoch
-    # and prologue_op, and can call capture_prologue, quiesce_graph_window and on_graph_replay.
-    step_input_pack_factory: Optional[Callable[[torch.device], StepInputPack]] = field(
-        default=None, kw_only=True
-    )
     # Off by default. When enabled, pinned host buffers prefer the GPU's NUMA node.
-    # This covers stock copy packs, steady MTP staging and standard V2 KV block tables
-    # for the target and separate draft. Custom packs and cross-attention tables keep
-    # their own allocators. DeepSeek V4, CSA2 and the FP4 MLA layout allocate their
-    # own block tables.
+    # This covers copy plans, steady MTP staging and standard V2 KV block tables
+    # for the target and separate draft. Cross-attention tables keep their own allocators.
+    # DeepSeek V4, CSA2 and the FP4 MLA layout allocate their own block tables.
     # Placement requires managed worker affinity and a compatible launcher memory policy.
     # Small buffers share up to 32 MiB of retained VMM mappings per device and NUMA node.
     # Larger buffers and VMM misses use registered host pages. If placement fails,
@@ -534,11 +504,6 @@ class RuntimeHooks:
     numa_local_pinned_buffers: bool = field(default=False, kw_only=True)
     decode_prologue: Optional[DecodePrologue] = None
     executor_events: Optional[ExecutorEvents] = None
-    # Skip host-to-device metadata copies whose values the destination already holds.
-    skip_unchanged_h2d: bool = False
-    # With skip_unchanged_h2d: a changed packed 2-D upload stages only each row's changed column span (a page table that
-    # gained a page re-sends a few bytes, not every padded row), so the pack keeps fitting the in-graph window.
-    h2d_changed_span: bool = False
     # A speculative step under the overlap scheduler re-derives its KV-length metadata (on_update_kv_lens) once,
     # after the forward's KV-length correction, instead of also before it: the first pass's device writes are all
     # rewritten by the second.
@@ -582,12 +547,10 @@ class RuntimeHooks:
     # Skip the per-step Philox seed and offset uploads on all-greedy
     # one-model speculative batches (the argmax path never reads them).
     skip_greedy_rng_upload: bool = False
-    # Stage the one-model speculative sampler's per-step Philox seed and offset
-    # uploads into the step-input pack (pack_step_inputs), or into the steady MTP
-    # stager's slab on the steps it prepares, instead of four separate copies.
-    pack_spec_rng_uploads: bool = False
+    # Let the steady MTP staging kernel also write the Philox seeds and offsets.
+    stage_mtp_rng: bool = False
     # The one-model speculative step's small per-step uploads: the accepted-draft
-    # counts join the step-input pack, and the spec sampler keeps its slot ids in
+    # counts can join the merged copies, and the spec sampler keeps its slot ids in
     # a device buffer it re-uploads only when they change.
     spec_small_h2d: bool = False
     # Stage a decode step's inputs in fewer launches: attention metadata through a
@@ -845,8 +808,7 @@ class RuntimeHooks:
         then gives its CUDA graph metadata a buffer pool of its own.
         """
         return (
-            self.skip_unchanged_h2d
-            or self.msa.skip_unchanged_block_offsets
+            self.msa.skip_unchanged_block_offsets
             or self.qsa.steady_decode
             or self.skip_unchanged_draft_block_offsets
         )

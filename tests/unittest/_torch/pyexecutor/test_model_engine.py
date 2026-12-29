@@ -1152,10 +1152,10 @@ class ModelEngineTestCase(unittest.TestCase):
         decoder._metadata = SimpleNamespace(attn_metadata=Mock(), spec_metadata=spec_metadata)
         from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 
-        h2d_cache = Mock()
+        metadata_copies = Mock()
         host_uploader = Mock()
         spec_worker = Mock(spec=DFlashWorker)
-        decoder._h2d_cache = h2d_cache
+        decoder._copier = SimpleNamespace(metadata_copies=metadata_copies)
         decoder._host_uploader = host_uploader
         decoder._model = SimpleNamespace(spec_worker=spec_worker)
         engine.model = SimpleNamespace(modules=lambda: ())
@@ -1169,7 +1169,7 @@ class ModelEngineTestCase(unittest.TestCase):
             release_nccl_window_owners=True
         )
         host_uploader.clear.assert_called_once_with()
-        h2d_cache.clear.assert_called_once_with()
+        metadata_copies.clear.assert_called_once_with()
         self.assertIsNone(decoder.attn_metadata)
         self.assertIs(decoder.spec_metadata, spec_metadata)
         spec_worker.release_ctx_buffers.assert_not_called()

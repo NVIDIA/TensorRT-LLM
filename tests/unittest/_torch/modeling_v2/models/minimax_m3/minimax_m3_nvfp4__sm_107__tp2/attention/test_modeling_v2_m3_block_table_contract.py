@@ -37,8 +37,8 @@ _MUTATORS = {
     "add_",
     "sub_",
 }
-# Helpers whose first argument is the destination they write.
-_COPY_HELPERS = {"copy_h2d_if_changed", "copy_h2d_pool_shared"}
+# Named copies take the site first and the destination second.
+_COPY_HELPERS = {"copy", "copy_msa_metadata"}
 # (file relative to tensorrt_llm/_torch, enclosing function) -> what it may do
 _ALLOWED = {
     (
@@ -89,7 +89,7 @@ def _write_sites(tree: ast.AST):
                 if isinstance(f, ast.Name)
                 else (f.attr if isinstance(f, ast.Attribute) else "")
             )
-            if name in _COPY_HELPERS and node.args and _mentions(node.args[0]):
+            if name in _COPY_HELPERS and len(node.args) >= 2 and _mentions(node.args[1]):
                 sites.append((func, node.lineno))
         for child in ast.iter_child_nodes(node):
             visit(child, func)

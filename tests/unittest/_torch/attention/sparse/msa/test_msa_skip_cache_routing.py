@@ -1,16 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""No buffer a captured graph writes on the device is routed through the H2D skip cache (K3 audit #150, check #6).
-
-The skip cache (``pyexecutor/h2d_cache.py``) skips an upload when its host shadow says the destination already holds
-the values. That is sound only while nothing else writes the destination: a graph replay that rewrites it on the device
-(``on_update_kv_lens`` / ``msa.kv_update`` for the MSA lengths, slots and valid-block counts, ``_preprocess_inputs`` for
-``kv_lens_cuda``) leaves the shadow describing values the device no longer holds. This test scans
-``tensorrt_llm/_torch`` and fails if any of those buffers is the destination of a skipping helper; they have to go
-through ``step_inputs.copy_`` or the never-skipping ``copy_h2d_pool_shared`` / ``fill_tail_pool_shared``.
-
-CPU only: it parses the sources.
-"""
+"""Check that a captured forward cannot invalidate an MSA upload record."""
 
 import ast
 from pathlib import Path
@@ -31,8 +21,8 @@ _DEVICE_WRITTEN = {
     "_msa_prefill_n_valid_blocks",
     "kv_lens_cuda",
 }
-# Helpers that may skip the write; their first argument is the destination.
-_SKIPPING = {"copy_h2d_if_changed", "fill_tail_if_changed"}
+# Both backends may skip writes only to single-writer buffers.
+_SKIPPING = {"copy_msa_metadata"}
 
 
 def _receiver_names(node) -> set:
@@ -54,8 +44,8 @@ def _skipped_device_buffers(tree: ast.AST):
             continue
         f = node.func
         name = f.id if isinstance(f, ast.Name) else (f.attr if isinstance(f, ast.Attribute) else "")
-        if name in _SKIPPING:
-            bad = _receiver_names(node.args[0]) & _DEVICE_WRITTEN
+        if name in _SKIPPING and len(node.args) >= 2:
+            bad = _receiver_names(node.args[1]) & _DEVICE_WRITTEN
             if bad:
                 hits.append((node.lineno, name, sorted(bad)))
     return hits
@@ -76,14 +66,9 @@ def test_no_device_written_buffer_goes_through_the_skip_cache() -> None:
 
 def test_the_scan_sees_a_skipped_device_buffer() -> None:
     """The scan itself: a skipping helper writing a device-written buffer is reported, a never-skipping one is not."""
-    bad = ast.parse(
-        "copy_h2d_if_changed(self.msa_seq_lens_cuda[:b], host)\nfill_tail_if_changed(m.msa_out_cache_loc, n, -1)"
-    )
+    bad = ast.parse("copy_msa_metadata(site, self.msa_seq_lens_cuda, host)")
     ok = ast.parse(
-        "copy_h2d_pool_shared(self.msa_seq_lens_cuda[:b], host)\ncopy_h2d_if_changed(self.msa_block_table[:b], h)"
+        "device_copy.copy(site, self.msa_seq_lens_cuda, host)\ncopy_msa_metadata(site, self.msa_block_table, host)"
     )
-    assert [h[1] for h in _skipped_device_buffers(bad)] == [
-        "copy_h2d_if_changed",
-        "fill_tail_if_changed",
-    ]
+    assert [h[1] for h in _skipped_device_buffers(bad)] == ["copy_msa_metadata"]
     assert _skipped_device_buffers(ok) == []

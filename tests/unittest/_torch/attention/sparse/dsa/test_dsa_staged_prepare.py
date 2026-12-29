@@ -1142,7 +1142,6 @@ def test_pool_copy_buffers_evicted_deterministically_without_cyclic_gc(monkeypat
         runner.graphs = {"k": SimpleNamespace(reset=lambda: None)}
         runner.graph_outputs = {"k": None}
         runner.graph_metadata = {"k": {"attn_metadata": SimpleNamespace(), "s": _GuardSentinel()}}
-        runner._step_input_prologue_keys = {}
         runner._prologue_copiers = {}
         runner._hostfunc_graph_keys = set()
         runner._adp_replay_key = None

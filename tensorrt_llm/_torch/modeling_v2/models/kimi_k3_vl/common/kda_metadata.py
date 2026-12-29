@@ -9,8 +9,7 @@ int64 offsets) with what the KDA layers read once per step instead of once per l
   ``kda_cu_chunks``) and the 16-byte aligned ``generation_state_indices``;
 * the CuTe DSL prefill's metadata: the FLA-style ``kda_chunk_indices`` (filled on the device),
   ``kda_varlen_is_aligned`` / ``kda_single_sequence_length``, chunk alignment 64 for the warmup,
-  and the int64 ``state_indices_long`` mirror (packed into the step's input upload while the
-  engine packs them, ``pyexecutor.step_inputs``);
+  and the int64 ``state_indices_long`` mirror;
 * ``kda_snapshot``, the recurrent-state snapshots the prefill takes inside this step's chunk of a
   context request (:class:`KDASnapshotPlan`), from one of two producers of the cache manager:
 
@@ -47,7 +46,7 @@ from tensorrt_llm._torch.kda_prefill_schedule import (
 )
 from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
 from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
-from tensorrt_llm._torch.pyexecutor import device_copy, step_inputs
+from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, expect_landed, upload
 
 __all__ = [
@@ -138,15 +137,7 @@ class K3MambaMetadata(Mamba2Metadata):
         batch_size = attn_metadata.seq_lens.shape[0]
         if device_copy.CHECK_MODE:
             expect_landed(CopySite.RECURRENT_METADATA_INDICES, self.state_indices)
-        if step_inputs.is_open() and self._state_indices_aliased_ptr is None:
-            # ``Mamba2Metadata.prepare`` wrote the int32 indices from ``state_indices_cpu`` (it
-            # did not alias a cache manager buffer): the pack uploads the same values, widened on
-            # the host, at the graph replay.
-            step_inputs.copy_(
-                self._state_indices_long[:batch_size], self.state_indices_cpu[:batch_size]
-            )
-        else:
-            self._state_indices_long[:batch_size].copy_(self.state_indices[:batch_size])
+        self._state_indices_long[:batch_size].copy_(self.state_indices[:batch_size])
         self.state_indices_long = self._state_indices_long[:batch_size]
 
         generation_state_indices = self.state_indices[attn_metadata.num_contexts : batch_size]

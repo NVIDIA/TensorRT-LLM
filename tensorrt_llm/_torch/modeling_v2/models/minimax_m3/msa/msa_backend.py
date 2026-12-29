@@ -59,8 +59,8 @@ from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.msa_backend import
     MiniMaxM3MsaSparseAttentionMetadata as _StockMsaMetadata,
 )
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
-from tensorrt_llm._torch.pyexecutor import h2d_cache, step_inputs
-from tensorrt_llm._torch.pyexecutor.h2d_cache import copy_h2d_if_changed, copy_h2d_pool_shared
+from tensorrt_llm._torch.msa_copy import MsaCopySite, copy_msa_metadata
+from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import MsaRuntimePolicy
 from tensorrt_llm._utils import maybe_pin_memory, mpi_rank
 from tensorrt_llm.bindings import DataType
@@ -192,12 +192,9 @@ def _host_prefix_sum(lens_cpu: torch.Tensor, dtype: torch.dtype) -> torch.Tensor
 
 
 # Kill switches.
-# SUBPAGE_IN_GRAPH: the sub-page block table is expanded from msa_block_table on the device inside the forward, once,
-# by the first dense layer that reads it (msa_subpage_rows), so the block table can join the step-input pack and the
-# step boundary issues no expansion; False expands it in prepare() after an unpacked block-table upload, as before.
+# The first dense layer can expand the block table during replay. Otherwise prepare() expands it after a barrier.
 SUBPAGE_IN_GRAPH = True
-# SKIP_UNCHANGED_BLOCK_TABLE: msa_block_table takes the H2D skip cache. Its only writer is prepare() through that cache
-# (the device and every captured graph only read it), so the shadow describes the device rows; False always uploads it.
+# Only prepare() writes this table. Captured forwards read the recorded rows without changing them.
 SKIP_UNCHANGED_BLOCK_TABLE = True
 # TAIL_FILL_IN_FORWARD: prepare() records where msa_out_cache_loc's live slots end and the forward invalidates the rest
 # (on_update_kv_lens, which opens every forward, so a captured forward fills its own tail at each replay) instead of an
@@ -206,8 +203,8 @@ TAIL_FILL_IN_FORWARD = True
 
 
 def _fill_unused_slots(buf: torch.Tensor, start: int) -> None:
-    """buf[start:] = -1 after a write of the live slots buf[:start] (see h2d_cache.fill_tail_pool_shared)."""
-    h2d_cache.fill_tail_pool_shared(buf, start, -1)
+    """Always invalidate padded slots because graph replays can write this buffer."""
+    device_copy.fill_tail(MsaCopySite.SLOT_TAIL, buf, start, -1)
 
 
 class MsaDecodeSpan(NamedTuple):
@@ -274,7 +271,7 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
     # proxy pass.
     prefill_proxy_rule: ClassVar[Optional[PrefillProxyRule]] = None
     # Whether prepare()'s slot mapping builds the device req_to_token / slot_ids tables, which this metadata never
-    # reads. None builds them only while no H2D cache is active; a target's subclass may fix the choice.
+    # reads. None builds them only when the engine uses device tables; a target's subclass may fix the choice.
     msa_slot_device_tables: ClassVar[Optional[bool]] = None
     # Short-sequence steps (MsaRuntimePolicy.short_sequence_identity): every query token has at most topk valid
     # blocks, so the selection is the identity table [kv_heads, tokens, topk] = (i < n_valid ? i : -1), staged here
@@ -908,7 +905,11 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
         table = table.unsqueeze(0).expand(num_kv_heads, total_q, topk).contiguous()
         # Uploaded every step, never skipped: the buffer is shared through the CUDA graph buffer pool, so the skip
         # cache's host shadow is not proof of its device contents, and a stale table selects too few blocks.
-        step_inputs.copy_(self.msa_short_table[: table.numel()], maybe_pin_memory(table.flatten()))
+        device_copy.copy(
+            MsaCopySite.SHORT_TABLE,
+            self.msa_short_table[: table.numel()],
+            maybe_pin_memory(table.flatten()),
+        )
         self._msa_short_ok = True
 
     def prepare(self) -> None:
@@ -1282,7 +1283,9 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
             )
             total_q = int(n_valid.shape[0])
             # Packed but never skipped: on_update_kv_lens rewrites this buffer on the device.
-            step_inputs.copy_(self.msa_n_valid_blocks[:total_q], n_valid.to(torch.int32))
+            device_copy.copy(
+                MsaCopySite.VALID_BLOCKS, self.msa_n_valid_blocks[:total_q], n_valid.to(torch.int32)
+            )
             self._stage_msa_short_table(n_valid, params)
             return
 
@@ -1438,6 +1441,8 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
         # fine: forwards read only the persistent buffers filled below.
         # qo_offset is the prefix length, so one build covers prefill
         # (num_cached) and decode (kv_len - qo_len).
+        copier = device_copy.current()
+        host_tables = copier is not None and copier.metadata_copies is not None
         mapping = build_paged_kv_slot_mapping(
             kv_cache_manager=kv_cache_manager,
             request_ids=request_ids,
@@ -1446,7 +1451,7 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
             device=cache_device,
             # Only out_cache_loc and the host block ids are read here; stage the slots straight from the host.
             device_tables=(
-                not h2d_cache.enabled()
+                not host_tables
                 if self.msa_slot_device_tables is None
                 else self.msa_slot_device_tables
             ),
@@ -1491,7 +1496,11 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
                 f"smaller than the step's per-request page count ({block_table_cols})."
             )
 
-        step_inputs.copy_(self.msa_out_cache_loc[:total_new_tokens], out_cache_loc)
+        device_copy.copy(
+            MsaCopySite.DEVICE_CACHE_SLOTS if out_cache_loc.is_cuda else MsaCopySite.CACHE_SLOTS,
+            self.msa_out_cache_loc[:total_new_tokens],
+            out_cache_loc,
+        )
         # Captured producers also execute padded rows: the fused index producer
         # sits inside the captured region, so trimming it to a host-side count
         # would make its shape dynamic, and a negative slot is what makes those
@@ -1503,47 +1512,36 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
             self._msa_tail_start = None
             _fill_unused_slots(self.msa_out_cache_loc, total_new_tokens)
         if kv_indices is not None:
-            step_inputs.copy_(self.msa_kv_indices[: int(kv_indices.shape[0])], kv_indices)
+            device_copy.copy(
+                MsaCopySite.KV_INDICES, self.msa_kv_indices[: int(kv_indices.shape[0])], kv_indices
+            )
 
         # 2-D page table and per-request length for the decode kernels,
         # from the same host block ids the flat page table was built from.
         # Columns past a request's page count are left stale rather than
         # cleared: every consumer bounds its walk by seq_lens.
-        # With SUBPAGE_IN_GRAPH nothing reads the table on the device before the replay, so it can join the pack;
-        # the prepare-time expansion below reads it first.
-        block_table_host = maybe_pin_memory(block_ids_cpu.to(torch.int32))
-        pack_block_table = self.msa_subpage_block_table is None or SUBPAGE_IN_GRAPH
-        if SKIP_UNCHANGED_BLOCK_TABLE:
-            block_table_changed = copy_h2d_if_changed(
-                self.msa_block_table[:batch_size, :block_table_cols],
-                block_table_host,
-                pack=pack_block_table,
-            )
-        else:
-            block_table_changed = copy_h2d_pool_shared(
-                self.msa_block_table[:batch_size, :block_table_cols],
-                block_table_host,
-                pack=pack_block_table,
-            )
-        # Packed only when the device scan below (h2d_cache off) does not read it before the replay.
-        if h2d_cache.enabled():
-            step_inputs.copy_(self.msa_seq_lens_cuda[:batch_size], kv_lens_cpu)
-        else:
-            self.msa_seq_lens_cuda[:batch_size].copy_(kv_lens_cpu, non_blocking=True)
+        block_table_changed = copy_msa_metadata(
+            MsaCopySite.BLOCK_TABLE,
+            self.msa_block_table,
+            maybe_pin_memory(block_ids_cpu.to(torch.int32)),
+            force=not SKIP_UNCHANGED_BLOCK_TABLE,
+        )
+        device_copy.copy(MsaCopySite.SEQ_LENS, self.msa_seq_lens_cuda[:batch_size], kv_lens_cpu)
         if self.msa_cu_q_lens is not None:
             self._msa_live_batch = batch_size
             qo_lens_cuda = self.msa_qo_lens_cuda[:batch_size]
-            if h2d_cache.enabled():
+            if host_tables:
                 # Both prefix sums from the host lengths (the values the device scans would give), staged with
                 # their leading zero: copies instead of zero / scan kernels between the decode graphs.
-                copy_h2d_pool_shared(qo_lens_cuda, qo_lens_cpu, pack=True)
-                copy_h2d_pool_shared(
+                device_copy.copy(MsaCopySite.QO_LENS, qo_lens_cuda, qo_lens_cpu)
+                device_copy.copy(
+                    MsaCopySite.CU_Q_LENS,
                     self.msa_cu_q_lens[: batch_size + 1],
                     _host_prefix_sum(qo_lens_cpu, self.msa_cu_q_lens.dtype),
-                    pack=True,
                 )
-                # Not through the skip cache: on_update_kv_lens rewrites this buffer on the device.
-                step_inputs.copy_(
+                # on_update_kv_lens rewrites this buffer on the device.
+                device_copy.copy(
+                    MsaCopySite.CU_KV_LENS,
                     self.msa_cu_kv_lens[: batch_size + 1],
                     _host_prefix_sum(kv_lens_cpu, self.msa_cu_kv_lens.dtype),
                 )
@@ -1603,6 +1601,9 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
             and self.msa_subpage_block_table is not None
             and block_table_changed
         ):
+            # The eager expansion reads the table before graph replay.
+            if device_copy.merges_now(MsaCopySite.BLOCK_TABLE):
+                device_copy.barrier()
             write_subpage_block_table(
                 self.msa_block_table[:batch_size],
                 self._msa_subpages_per_slot,
@@ -1626,20 +1627,22 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
         intra_np = (
             np.arange(total_new_tokens, dtype=np.int64) - np.repeat(starts_np, qo_np)
         ).astype(np.int32)
-        copy_h2d_pool_shared(
+        device_copy.copy(
+            MsaCopySite.BATCH_ROW,
             self.msa_q_batch_row[:total_new_tokens],
             maybe_pin_memory(torch.from_numpy(batch_row_np)),
-            pack=True,
         )
-        copy_h2d_pool_shared(
+        device_copy.copy(
+            MsaCopySite.INTRA_ROW,
             self.msa_q_intra[:total_new_tokens],
             maybe_pin_memory(torch.from_numpy(intra_np)),
-            pack=True,
         )
         # The staged lens are the upper bound on_update_kv_lens clamps to: the
         # same attended lengths msa_seq_lens_cuda was just filled from, kept
         # apart so the clamp stays fixed however often the hook runs.
-        step_inputs.copy_(self.msa_kv_lens_staged[:batch_size], kv_lens_cpu)
+        device_copy.copy(
+            MsaCopySite.STAGED_KV_LENS, self.msa_kv_lens_staged[:batch_size], kv_lens_cpu
+        )
         self._msa_fields_ready = True
 
     def msa_idx_k_cache(self, layer_idx: int) -> torch.Tensor:

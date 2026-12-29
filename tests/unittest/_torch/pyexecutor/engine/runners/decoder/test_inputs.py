@@ -273,7 +273,7 @@ def test_numa_hook_covers_steady_mtp_inputs_and_rng(enabled: bool) -> None:
         steady_decode_prepare=True,
         enable_attention_dp=True,
     )
-    hooks = RuntimeHooks(numa_local_pinned_buffers=enabled, pack_spec_rng_uploads=True)
+    hooks = RuntimeHooks(numa_local_pinned_buffers=enabled, stage_mtp_rng=True)
     inputs = input_preparer(
         config,
         model=SimpleNamespace(runtime_hooks=hooks),

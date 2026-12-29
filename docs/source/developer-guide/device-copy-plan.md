@@ -45,36 +45,18 @@ The unit tests run with this check on (`tests/unittest/conftest.py`).
    * anchor a `flush_after` barrier on each copy that an eager reader consumes;
    * set the plan as the model's `copy_plan`.
 3. Let each buffer owner skip its unchanged uploads on its own, with a `DeviceCopyBuffer` that has the copy's site.
-4. Turn off the model's `RuntimeHooks` step-input pack switches (`pack_step_inputs`, `skip_unchanged_h2d` and the
-   `pack_*` options). The engine refuses a model that declares a plan and also turns these on (`check_one_copy_path`).
-5. Run the model's tests with `TLLM_DEVICE_COPY_CHECK=1`, and compare its step time with the step-input pack it
-   replaces.
+4. Test the model with `TLLM_DEVICE_COPY_CHECK=1`. Compare its step time with the same workload before the change.
 
-## Coexistence with the step-input pack
+## MiniMax and Qwen
 
-The copy plan replaces an older mechanism:
-* the step-input pack, `pyexecutor/step_inputs.py`;
-* the skip cache, `pyexecutor/h2d_cache.py`;
-* the `RuntimeHooks` switches that turn them on.
+MiniMax-M3 and M3.1 declare their plans with `msa_copy_plan`. The attention backends share the `MsaCopySite` enum.
+A model can use the native serial scatter for eager segments and a custom prologue for graph replay.
+Without a custom prologue, a native-only target flushes before replay.
 
-Both mechanisms are supported while models move over:
+An engine that requests `private_metadata_buffers` owns the metadata pool and the upload records for its graph keys.
+MiniMax can skip unchanged page tables and speculative slot and control uploads because only the host writes them.
+A device kernel can change the sequence lengths and cache slots. Always refresh those buffers.
+An eager subpage expansion reads the block table before replay, so it needs a barrier.
 
-* A model that declares no copy plan has no copier (`device_copy.current()` is `None`). It can still use
-  `DeviceCopyBuffer` to skip unchanged uploads. Existing step-input pack sites keep their `RuntimeHooks` behavior.
-* A model that declares a plan has a copier. The shared sites route through it, and the step-input pack stays off.
-* A model uses one mechanism for all of its step's copies, never both.
-
-The rules while both exist:
-
-* New per-step copies in runtime code go through `device_copy` with a named site.
-* Do not add new users of `step_inputs`, `h2d_cache` or the `RuntimeHooks` step-input
-  pack switches. Existing users keep working until their model moves to a copy plan.
-* When a shared call site gains a `CopySite`, keep its original path for engines without a copier, so that models
-  without a plan see no behavior or performance change.
-* Once every model has moved, a follow-up change removes the step-input pack, the skip cache and their `RuntimeHooks`
-  switches.
-
-The same approach applies to any shared runtime mechanism that a new one replaces:
-1. Add the new mechanism beside the old one, opt in and off by default.
-2. Move the models in follow-up changes.
-3. Remove the old mechanism last.
+Qwen uses `RuntimeHooks.stage_mtp_rng` to include Philox state in steady MTP staging.
+On other steps, the four `SPEC_RNG_*` uploads follow the active plan or run eagerly.

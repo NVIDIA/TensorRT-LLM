@@ -124,7 +124,7 @@ def test_check_deployment_matrix(core_key, sm, mapping_spec, llm_kw, spec_cfg, m
 
 def test_runtime_hooks_builders_preserve_cache_manager() -> None:
     """Family runtime-hooks builders wire `MistralLarge4CacheManager`, fused spec-offset op,
-    and orthogonal non-legacy switches while leaving legacy step-input packing disabled."""
+    and keep steady MTP staging disabled."""
     mapping = SimpleNamespace(local_rank=1, enable_attention_dp=True)
 
     for hooks in (
@@ -142,14 +142,8 @@ def test_runtime_hooks_builders_preserve_cache_manager() -> None:
         assert hooks.loop_on_execution_stream is True
         assert hooks.iteration_timing_one_event is True
         assert hooks.perf_metrics_timing_side_stream is True
-        assert hooks.pack_step_inputs is False
-        assert hooks.pack_parallel_scatter is False
-        assert hooks.pack_in_graph is False
-        assert hooks.pack_early_copy is False
-        assert hooks.skip_unchanged_h2d is False
-        assert hooks.h2d_changed_span is False
         assert hooks.steady_decode_prepare is False
-        assert hooks.pack_spec_rng_uploads is False
+        assert hooks.stage_mtp_rng is False
         assert not hasattr(hooks.executor_events, "disable_gc")
         assert not hasattr(hooks.executor_events, "pin")
 

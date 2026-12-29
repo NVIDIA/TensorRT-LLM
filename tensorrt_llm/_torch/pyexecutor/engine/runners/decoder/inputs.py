@@ -33,7 +33,7 @@ from tensorrt_llm._torch.models.modeling_multimodal_mixin import (
     _build_request_multimodal_input,
 )
 from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
-from tensorrt_llm._torch.pyexecutor import device_copy, numa_pinned, step_inputs
+from tensorrt_llm._torch.pyexecutor import device_copy, numa_pinned
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import enable_breakable_cuda_graph
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph_runner import BreakableCUDAGraphRunner
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner, DSparkCUDAGraphRunner
@@ -1227,7 +1227,7 @@ class DecoderInputPreparer:
             and not self._dspark_trims_submitted_tokens
         ):
             stage_rng = False
-            if self.runtime_hooks.pack_spec_rng_uploads:
+            if self.runtime_hooks.stage_mtp_rng:
                 stage_rng = True
             numa_local_pinned_buffers = False
             if self.runtime_hooks.numa_local_pinned_buffers:
@@ -3505,10 +3505,7 @@ class DecoderInputPreparer:
                 )
         else:
             position_ids_cuda = self._buffers.position_ids_cuda[:total_num_tokens]
-            if device_copy.current() is not None:
-                device_copy.copy(CopySite.INPUT_POSITION_IDS, position_ids_cuda, host_position_ids)
-            else:
-                step_inputs.copy_(position_ids_cuda, host_position_ids)
+            device_copy.copy(CopySite.INPUT_POSITION_IDS, position_ids_cuda, host_position_ids)
             if host.ctx_slot is not None:
                 host.ctx_slot.record(position_ids_cuda)
 

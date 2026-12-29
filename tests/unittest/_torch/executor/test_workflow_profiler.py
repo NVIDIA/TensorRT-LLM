@@ -537,7 +537,6 @@ def test_decoder_capture_and_replay_named_capacity(
         graph_outputs={},
         memory_pool=object(),
         _hostfunc_graph_keys=set(),
-        _step_input_prologue_keys={},
         _prologue_copiers={},
         _pre_replay_hooks=[],
     )
@@ -1104,7 +1103,6 @@ def test_graph_metadata_failure_keeps_replay_body_exception(
         graphs={key: SimpleNamespace(replay=replay, reset=lambda: None)},
         graph_outputs={},
         memory_pool=None,
-        _step_input_prologue_keys={},
         _prologue_copiers={},
         _pre_replay_hooks=[],
     )

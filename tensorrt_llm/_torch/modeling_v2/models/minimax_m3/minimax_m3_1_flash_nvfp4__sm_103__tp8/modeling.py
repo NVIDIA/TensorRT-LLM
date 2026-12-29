@@ -62,6 +62,7 @@ from tensorrt_llm._torch.modules.linear import (
 )
 from tensorrt_llm._torch.modules.multi_stream_utils import maybe_execute_in_parallel
 from tensorrt_llm._torch.moe.fused_moe.routing import RoutingMethodType
+from tensorrt_llm._torch.msa_copy import msa_copy_plan
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import (
     MsaRuntimePolicy,
@@ -3469,19 +3470,13 @@ def _runtime_hooks(spec_fold: M3DSparkStepFold) -> RuntimeHooks:
     * The family MSA classes: the engine builds the family backend's step metadata and KV cache manager (its pools
       zeroed at allocation: the sparse decode and the index-K scorer read whole pages) and runs the family's MSA
       warmup steps.
-    * `pack_step_inputs` with `pack_parallel_scatter` / `pack_in_graph` / `pack_early_copy`: a decode step's
-      small input copies go out as one upload and one scatter, issued by the decode graph's own prologue
-      (`pack_prologue_op`, one launch) from a window uploaded on a side copy stream while the previous graph runs;
-      `step_input_pack_factory` builds the pack without Triton launches; `h2d_changed_span`: page-crossing steps
-      stage only the changed page-table entries, so their pack still fits the prologue's window.
-    * `skip_unchanged_h2d`: steady decode re-uploads slot indices, query lengths and page tables that rarely change.
     * `loop_on_execution_stream`: the overlap loop's own stream work and the forward on one stream, so step N+1's
       inputs wait on graph N in program order rather than through two cross-stream event hops.
     * `merge_tuned_tactics_across_ranks`: tensor-parallel peers capture the same GEMM tactics.
     * `skip_greedy_rng_upload`: all-greedy speculative batches never read the Philox seeds.
     * `spec_step_fold`: the spec sampler's slot stores and the engine's next-step input gathers, inside a batch-1
       decode graph's tail.
-    * `sampler_d2h_side_stream`, `spec_small_h2d`, `pack_spec_rng_uploads` and `kv_lens_update_once`: the
+    * `sampler_d2h_side_stream`, `spec_small_h2d`, `merge_rng` and `kv_lens_update_once`: the
       sampler's store copies on its D2H side stream, static slot ids and packed accepted counts, the Philox uploads in
       the pack, and one MSA KV-length re-derivation per speculative overlap step.
     * `skip_unchanged_draft_block_offsets`: the drafter's block-offset copy skipped when its rows are unchanged.
@@ -3499,28 +3494,12 @@ def _runtime_hooks(spec_fold: M3DSparkStepFold) -> RuntimeHooks:
         ),
         attention_backend_cls=MiniMaxM31MsaSparseAttention,
         kv_cache_manager_cls=MiniMaxM31ZeroedKVCacheManagerV2,
-        pack_step_inputs=True,
-        pack_parallel_scatter=True,
-        pack_in_graph=True,
-        pack_early_copy=True,
-        pack_step_epoch=True,
-        pack_prologue_op=_step_hooks.step_prologue,
-        step_input_pack_factory=_step_hooks.cpp_step_pack(
-            parallel_scatter=True,
-            in_graph=True,
-            early_copy=True,
-            step_epoch=True,
-            prologue_op=_step_hooks.step_prologue,
-        ),
         spec_offsets_op=_step_hooks.spec_offsets,
-        skip_unchanged_h2d=True,
-        h2d_changed_span=True,
         loop_on_execution_stream=True,
         merge_tuned_tactics_across_ranks=True,
         skip_greedy_rng_upload=True,
         spec_step_fold=spec_fold,
         kv_lens_update_once=True,
-        pack_spec_rng_uploads=True,
         spec_small_h2d=True,
         sampler_d2h_side_stream=True,
         skip_unchanged_draft_block_offsets=True,
@@ -3655,6 +3634,16 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm103Tp8(
             tokens_per_step=_static_tokens_per_step(spec_config)
         )
         self.spec_worker.arm_step_tail_fold(self.boundary_pack_fold)
+        self.copy_plan = msa_copy_plan(
+            parallel_scatter=True,
+            in_graph=True,
+            early_copy=True,
+            step_epoch=True,
+            prologue_op=_step_hooks.step_prologue,
+            cpp_scatter=True,
+            changed_span=True,
+            merge_rng=True,
+        )
         self.runtime_hooks = _runtime_hooks(self.boundary_pack_fold)
         _log_tailbk(self.spec_worker)
         _install_sampler_overrides()

@@ -30,8 +30,8 @@ from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.msa_backend import
     MiniMaxM3MsaSparseAttentionMetadata,
     _fill_unused_slots,
 )
-from tensorrt_llm._torch.pyexecutor import h2d_cache
-from tensorrt_llm._torch.pyexecutor.h2d_cache import H2DSkipCache
+from tensorrt_llm._torch.msa_copy import msa_copy_plan
+from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import MsaRuntimePolicy
 from tensorrt_llm._utils import prefer_pinned
@@ -152,10 +152,14 @@ def test_ineligible_steps_do_not_use_the_identity_table(manager, n_valid, num_co
 @requires_cuda
 @pytest.mark.parametrize("skip_cache", [False, True], ids=["plain", "skip_cache"])
 def test_the_identity_table_follows_each_step(manager, skip_cache):
-    """Also with the engine's skip cache active, which skips the repeated [2, 4] upload."""
+    """The identity table must follow the batch with or without a copy plan."""
     metadata = _short_table_metadata(MsaRuntimePolicy(short_sequence_identity=True), manager)
 
-    with h2d_cache.active(H2DSkipCache() if skip_cache else None):
+    with device_copy.active(
+        device_copy.DeviceCopier(msa_copy_plan(), torch.device("cuda", torch.cuda.current_device()))
+        if skip_cache
+        else None
+    ):
         for n_valid in ([2, 3], [2, 4], [2, 4], [16], [2, 3]):
             metadata._stage_msa_short_table(torch.tensor(n_valid, dtype=torch.int32), PARAMS)
             assert torch.equal(_staged(metadata, len(n_valid)), _identity(n_valid))
@@ -398,7 +402,7 @@ def test_reused_pool_views_are_kept_per_inference_mode(manager, pools):
 @requires_cuda
 def test_unused_slots_are_filled_after_a_full_buffer_step():
     buf = torch.full((8,), 7, dtype=torch.int32, device="cuda")
-    with h2d_cache.active(H2DSkipCache()):
+    with device_copy.active(device_copy.DeviceCopier(msa_copy_plan(), buf.device)):
         _fill_unused_slots(buf, 3)
         # A step whose live rows cover the whole buffer overwrites the filled tail.
         buf.copy_(torch.arange(8, dtype=torch.int32, device="cuda"))

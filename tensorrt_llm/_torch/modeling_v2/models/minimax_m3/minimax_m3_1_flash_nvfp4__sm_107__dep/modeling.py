@@ -24,6 +24,8 @@ from tensorrt_llm._torch.models.modeling_minimaxm3 import (
 from tensorrt_llm._torch.modules import logits_processor as _logits_processor
 from tensorrt_llm._torch.moe.core.mega_moe.workspace import SymmWorkspace
 from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as _megamoe_op
+from tensorrt_llm._torch.msa_copy import msa_copy_plan
+from tensorrt_llm._torch.pyexecutor.device_copy import CopyPlan
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import MsaRuntimePolicy, RuntimeHooks
 from tensorrt_llm._torch.pyexecutor.sampler.ops import flashinfer as _sampler_flashinfer
 from tensorrt_llm._torch.speculative import dspark as _spec_dspark
@@ -77,10 +79,8 @@ _KERNEL = (
 )
 
 
-def dep_runtime_hooks() -> RuntimeHooks:
-    """The target's step-loop hooks: the sm_107 TP targets' hooks wherever this target's path takes them, each under
-    the TP targets' kill switch, in four groups, plus the late-compile detector (it only logs), the cross-rank
-    tactic merge and the tactic bundle.
+def _dep_runtime() -> tuple[RuntimeHooks, CopyPlan]:
+    """Build the DEP runtime hooks and copy plan from the target switches.
 
     * Tactic merge (``TRTLLM_M31_DISABLE_DEP_TACTIC_PIN=1`` keeps the per-rank choice): every attention-DP rank tunes
       its GEMMs on its own, and rank-local profiling noise otherwise leaves the ranks serving different tactics for
@@ -114,8 +114,8 @@ def dep_runtime_hooks() -> RuntimeHooks:
       the decode graph's step-input prologue in one launch (``DEP_STEP_PROLOGUE``; with PACK_EARLY_COPY, and the step
       epoch), the speculative step correction in one launch (``DEP_SPEC_OFFSETS``), the MSA KV-length correction in one
       launch instead of ~23 (``DEP_MSA_KV_UPDATE``) and the engine's previous-batch input gathers in one launch
-      (``STEP_GATHER_FUSED``). With the input path the step-input pack never launches a Triton kernel
-      (``step_hooks.cpp_step_pack``, no switch): without the one-launch prologue the pack is issued before the replay by
+      (``STEP_GATHER_FUSED``). With the input path the copy plan never launches a Triton kernel
+      (``msa_copy_plan``, no switch): without the one-launch prologue the pack is issued before the replay by
       the native serial scatter.
     * MSA metadata (``DEP_MSA_POLICY``, inside the step loop's input path): block-table copies with unchanged inputs
       skipped and pool views built once. The tables a forward reads are the same.
@@ -129,7 +129,7 @@ def dep_runtime_hooks() -> RuntimeHooks:
     ``TRTLLM_M31_DISABLE_<GROUP>=1`` turns a group off; ``TRTLLM_M31_DISABLE_DEP_HOOKS=1`` keeps the built-in model's
     hooks except the draft pool's sizing / resize fixes."""
     if m31_disabled("DEP_HOOKS"):
-        return RuntimeHooks(draft_pool_fixes=True)
+        return RuntimeHooks(draft_pool_fixes=True), CopyPlan()
     step = not m31_disabled("DEP_STEP_HOOKS")
     inputs = step and not m31_disabled("DEP_STEP_INPUTS")
     host_tail = step and not m31_disabled("HOSTTAIL")
@@ -147,41 +147,23 @@ def dep_runtime_hooks() -> RuntimeHooks:
     state = {True: "on", False: "off"}
     logger.info(
         f"[M3.1 DEP] native step launches: prologue {state[prologue]}, spec offsets {state[offsets]}, "
-        f"MSA kv update {state[kv_update]}, STEP_GATHER_FUSED {state[fold]}; step-input pack without Triton "
+        f"MSA kv update {state[kv_update]}, STEP_GATHER_FUSED {state[fold]}; copy plan without Triton "
         f"{state[inputs] if inputs else 'off (no pack)'}"
     )
     kernels = not m31_disabled("DEP_KERNEL_HOOKS")
     fixes = not m31_disabled("DEP_FIX_HOOKS")
     bundle = not m31_disabled("DEP_TACTIC_BUNDLE")
     attention_backend_cls, kv_cache_manager_cls = _msa_engine.backend_classes()
-    return RuntimeHooks(
+    hooks = RuntimeHooks(
         sparse_attention=_msa_engine.sparse_attention_classes(),
         attention_backend_cls=attention_backend_cls,
         kv_cache_manager_cls=kv_cache_manager_cls,
         late_compile_detect=True,
         merge_tuned_tactics_across_ranks=not m31_disabled("DEP_TACTIC_PIN"),
-        pack_step_inputs=inputs,
-        pack_parallel_scatter=parallel_scatter,
-        pack_in_graph=in_graph,
-        pack_early_copy=early_copy,
-        pack_step_epoch=prologue,
-        pack_prologue_op=_step_hooks.step_prologue if prologue else None,
-        step_input_pack_factory=_step_hooks.cpp_step_pack(
-            parallel_scatter=parallel_scatter,
-            in_graph=in_graph,
-            early_copy=early_copy,
-            step_epoch=prologue,
-            prologue_op=_step_hooks.step_prologue if prologue else None,
-        )
-        if inputs
-        else None,
-        skip_unchanged_h2d=inputs,
-        h2d_changed_span=inputs and not m31_disabled("H2D_CHANGED_SPAN"),
         kv_lens_update_once=spec_inputs and not m31_disabled("KV_LENS_ONCE"),
         spec_offsets_op=_step_hooks.spec_offsets if offsets else None,
         spec_step_fold=_step_hooks.M3DSparkStepFold() if fold else None,
         loop_on_execution_stream=step,
-        pack_spec_rng_uploads=spec_inputs and not m31_disabled("PHILOX_PACK"),
         spec_small_h2d=spec_inputs and not m31_disabled("SMALL_H2D"),
         sampler_d2h_side_stream=host_tail and not m31_disabled("HOST_D2H_SIDE"),
         skip_unchanged_draft_block_offsets=draft_offsets,
@@ -208,6 +190,19 @@ def dep_runtime_hooks() -> RuntimeHooks:
             reuse_pool_views=msa,
             kv_update=_step_hooks.msa_kv_update if kv_update else None,
         ),
+    )
+
+    return hooks, msa_copy_plan(
+        enabled=inputs,
+        parallel_scatter=parallel_scatter,
+        in_graph=in_graph,
+        early_copy=early_copy,
+        step_epoch=prologue,
+        prologue_op=_step_hooks.step_prologue if prologue else None,
+        cpp_scatter=inputs,
+        cache_metadata=inputs,
+        changed_span=inputs and (not m31_disabled("H2D_CHANGED_SPAN")),
+        merge_rng=spec_inputs and (not m31_disabled("PHILOX_PACK")),
     )
 
 
@@ -294,7 +289,7 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep(MiniMaxM3VLForConditionalGeneration
     Built only for a deployment that sets ``modeling_v2`` itself (``@disable_v2_by_default``).
     """
 
-    runtime_hooks = dep_runtime_hooks()
+    runtime_hooks, copy_plan = _dep_runtime()
     opt_in_feature_checks = (ReturnRoutedExperts, Sleep)
     sleep_blocked_reason = SymmWorkspace.CHECKPOINT_BLOCKED_REASON
     _moe_factory = DepMoE
@@ -559,7 +554,7 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep(MiniMaxM3VLForConditionalGeneration
                     )
                 )
         logger.info(f"[M3.1 DEP] rank {self._rank}: PAD_MASK {pad}")
-        # The load-time features of dep_runtime_hooks' groups, under the same switches.
+        # The load-time features of the DEP runtime groups, under the same switches.
         if not m31_disabled("DEP_HOOKS"):
             bundle = not m31_disabled("DEP_TACTIC_BUNDLE")
             arm_at_load(self, f"dep{mpi_world_size()}" if bundle else None)

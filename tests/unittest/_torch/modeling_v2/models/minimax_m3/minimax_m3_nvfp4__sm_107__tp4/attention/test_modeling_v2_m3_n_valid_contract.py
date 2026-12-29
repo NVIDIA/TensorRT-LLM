@@ -42,8 +42,8 @@ _MUTATORS = {
     "add_",
     "sub_",
 }
-# Calls whose first argument is the destination they write: ``step_inputs.copy_(dst, src)`` and the H2D helpers.
-_COPY_HELPERS = {"copy_", "copy_h2d_if_changed", "copy_h2d_pool_shared"}
+# Named copies take the site first and the destination second.
+_COPY_HELPERS = {"copy", "copy_msa_metadata"}
 _BACKEND = "attention/backends/sparse/minimax_m3/msa_backend.py"
 _FAMILY_BACKEND = "modeling_v2/models/minimax_m3/msa/msa_backend.py"
 _METADATA_V2 = "attention/metadata/minimax_m3.py"
@@ -123,7 +123,7 @@ def _write_sites(tree: ast.AST):
                 else (f.attr if isinstance(f, ast.Attribute) else "")
             )
             if name == _UPDATE_MSA or (
-                name in _COPY_HELPERS and node.args and _mentions(node.args[0], aliases)
+                name in _COPY_HELPERS and len(node.args) >= 2 and _mentions(node.args[1], aliases)
             ):
                 sites.append((func, node.lineno))
         for child in ast.iter_child_nodes(node):

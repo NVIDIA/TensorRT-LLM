@@ -2383,7 +2383,7 @@ class Qwen3NextForCausalLM(SpecDecOneEngineForCausalLM[Qwen3NextModel,
     # stream.
     spec_decode_fast_path_runtime_hooks = RuntimeHooks(
         loop_on_execution_stream=True,
-        pack_spec_rng_uploads=True,
+        stage_mtp_rng=True,
         iteration_timing_one_event=True,
         perf_metrics_timing_side_stream=True)
     # Construction-time declarations of its decode kernels in extra_attrs, kept out of a drafter built from another

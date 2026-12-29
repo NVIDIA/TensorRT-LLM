@@ -102,6 +102,7 @@ from tensorrt_llm._torch.modules.linear import (
 from tensorrt_llm._torch.modules.multi_stream_utils import maybe_execute_in_parallel
 from tensorrt_llm._torch.moe.fused_moe.routing import RoutingMethodType
 from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe as _decode_moe
+from tensorrt_llm._torch.msa_copy import msa_copy_plan
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import MsaRuntimePolicy, RuntimeHooks
 from tensorrt_llm._torch.pyexecutor.sampler.ops.flashinfer import (
     set_softmax_override,
@@ -2838,27 +2839,11 @@ def _runtime_hooks(spec_fold: Optional[M3BoundaryPackStepFold]) -> RuntimeHooks:
         kv_cache_manager_cls=kv_cache_manager_cls,
         **M31_ENGINE_FEATURES,
         **M31_GEN_WORKER,
-        pack_step_inputs=True,
-        pack_parallel_scatter=True,
-        pack_in_graph=True,
-        pack_early_copy=True,
-        pack_step_epoch=True,
-        pack_prologue_op=_step_hooks.step_prologue,
-        step_input_pack_factory=_step_hooks.cpp_step_pack(
-            parallel_scatter=True,
-            in_graph=True,
-            early_copy=True,
-            step_epoch=True,
-            prologue_op=_step_hooks.step_prologue,
-        ),
-        skip_unchanged_h2d=True,
-        h2d_changed_span=True,
         kv_lens_update_once=True,
         spec_offsets_op=_step_hooks.spec_offsets,
         loop_on_execution_stream=True,
         merge_tuned_tactics_across_ranks=True,
         skip_greedy_rng_upload=True,
-        pack_spec_rng_uploads=True,
         spec_small_h2d=True,
         sampler_d2h_side_stream=True,
         spec_step_fold=spec_fold,
@@ -2913,6 +2898,16 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm103Tp4(
             self.use_separate_draft_kv_cache,
         ) = _build_speculation(self, model_config)
         self._spec_fold = M3BoundaryPackStepFold(tokens_per_step=DRAFT_LEN + 1)
+        self.copy_plan = msa_copy_plan(
+            parallel_scatter=True,
+            in_graph=True,
+            early_copy=True,
+            step_epoch=True,
+            prologue_op=_step_hooks.step_prologue,
+            cpp_scatter=True,
+            changed_span=True,
+            merge_rng=True,
+        )
         self.runtime_hooks = _runtime_hooks(self._spec_fold)
         # The drafter's windowed non-causal block merge in one launch (the family's CUDA merge on the engine's hook).
         _dflash_merge.install(self.draft_model)

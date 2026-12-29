@@ -1,22 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""DecoderRunner.forward scopes its own step-input pack and H2D skip cache to the step."""
+"""DecoderRunner.forward scopes the model's copier and upload records to its own step."""
 
-from typing import Callable, Optional
+from typing import Callable
 from unittest.mock import Mock
 
 import pytest
 import torch
 
-from tensorrt_llm._torch.pyexecutor import h2d_cache, step_inputs
+from tensorrt_llm._torch.msa_copy import MsaCopySite, copy_msa_metadata, msa_copy_plan
+from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import DecoderRunner
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import runner as decoder_runner_module
-from tensorrt_llm._torch.pyexecutor.h2d_cache import H2DSkipCache, copy_h2d_if_changed
 from tensorrt_llm._torch.pyexecutor.sampler.sampler import (
     GREEDY_HIDDEN_STATES_KEY,
     GREEDY_TOKENS_KEY,
 )
-from tensorrt_llm._torch.pyexecutor.step_inputs import StepInputPack
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
@@ -31,125 +30,81 @@ class _StepFailed(RuntimeError):
     pass
 
 
-def _runner(
-    step: Callable[..., object],
-    skip_cache: Optional[H2DSkipCache],
-    pack: Optional[StepInputPack],
-) -> DecoderRunner:
-    # forward reads only the model's extra attributes, the two per-engine objects and the step.
+def _runner(step: Callable[..., object], copier: device_copy.DeviceCopier | None) -> DecoderRunner:
     runner = object.__new__(DecoderRunner)
     runner._model = _ModelWithoutWeights()
-    runner._h2d_cache = skip_cache
-    runner._step_pack = pack
+    runner._copier = copier
     runner._forward_decoder = step
     return runner
 
 
-def _host(values):
-    return torch.tensor(values, dtype=torch.int32).pin_memory()
+def _copier() -> device_copy.DeviceCopier:
+    return device_copy.DeviceCopier(
+        msa_copy_plan(changed_span=True), torch.device("cuda", torch.cuda.current_device())
+    )
 
 
-def test_forward_activates_the_runner_cache_and_pack_for_the_step_only():
-    skip_cache = H2DSkipCache()
-    pack = StepInputPack(torch.device("cuda", torch.cuda.current_device()))
-    dst = torch.zeros(3, dtype=torch.int32, device="cuda")
-    values = _host([1, 2, 3])
-    seen = {}
+def test_forward_scopes_metadata_records_to_one_engine():
+    dst = torch.zeros(2, 4, dtype=torch.int32, device="cuda")
+    host = torch.arange(6, dtype=torch.int32).view(2, 3)
+    site = MsaCopySite.BLOCK_TABLE
+    copier = _copier()
 
     def step(inputs, resource_manager, is_dummy=False):
-        seen["skip_enabled"] = h2d_cache.enabled()
-        step_inputs.begin()
-        seen["pack_open"] = pack.open
-        seen["copies"] = [copy_h2d_if_changed(dst, values) for _ in range(2)]
-        step_inputs.flush()
+        device_copy.begin()
+        assert copy_msa_metadata(site, dst, host)
+        assert copier.pending_sites(dst) == [site]
+        assert not copy_msa_metadata(site, dst, host)
+        device_copy.flush()
         return "outputs"
 
-    runner = _runner(step, skip_cache, pack)
-
-    assert runner.forward(object(), resource_manager=None) == "outputs"
-
-    assert seen == {"skip_enabled": True, "pack_open": True, "copies": [True, False]}
-    # Outside the step neither is active any more.
-    assert not h2d_cache.enabled()
-    assert not step_inputs.is_open()
-    # The shadow the step recorded belongs to the runner's own cache.
-    with h2d_cache.active(skip_cache):
-        assert copy_h2d_if_changed(dst, values) is False
-    torch.cuda.synchronize()
-    assert dst.tolist() == [1, 2, 3]
+    assert _runner(step, copier).forward(object(), resource_manager=None) == "outputs"
+    assert device_copy.current() is None
+    assert torch.equal(dst[:, :3].cpu(), host)
+    with device_copy.active(copier):
+        assert not copy_msa_metadata(site, dst, host)
+    with device_copy.active(_copier()):
+        assert copy_msa_metadata(site, dst, host)
 
 
-def test_forward_without_armed_hooks_activates_nothing():
-    seen = {}
-
+def test_forward_without_a_plan_hides_the_outer_copier():
     def step(inputs, resource_manager, is_dummy=False):
-        step_inputs.begin()
-        seen["skip_enabled"] = h2d_cache.enabled()
-        seen["pack_open"] = step_inputs.is_open()
+        device_copy.begin()
+        assert device_copy.current() is None
+        assert not device_copy.is_open()
 
-    _runner(step, None, None).forward(object(), resource_manager=None)
-
-    assert seen == {"skip_enabled": False, "pack_open": False}
-
-
-def test_forward_hides_an_outer_context_cache_and_pack():
-    """Another engine's objects, active around this call, are not used by this runner's step."""
-    outer_cache = H2DSkipCache()
-    outer_pack = StepInputPack(torch.device("cuda", torch.cuda.current_device()))
-    seen = {}
-
-    def step(inputs, resource_manager, is_dummy=False):
-        seen["skip_enabled"] = h2d_cache.enabled()
-        seen["pack_open"] = step_inputs.is_open()
-
-    with h2d_cache.active(outer_cache), step_inputs.active(outer_pack):
-        outer_pack.begin()
-        _runner(step, None, None).forward(object(), resource_manager=None)
-        assert step_inputs.is_open()
-        outer_pack.discard()
-
-    assert seen == {"skip_enabled": False, "pack_open": False}
+    outer = _copier()
+    with device_copy.active(outer):
+        outer.begin()
+        _runner(step, None).forward(object(), resource_manager=None)
+        assert device_copy.is_active(outer) and device_copy.is_open()
+        outer.discard()
 
 
-def test_a_failed_step_discards_its_pack_and_clears_its_cache():
-    skip_cache = H2DSkipCache()
-    pack = StepInputPack(torch.device("cuda", torch.cuda.current_device()))
+def test_a_failed_step_discards_its_pack_and_clears_its_cache(monkeypatch):
+    # Inspect an unissued destination without check-mode poisoning.
+    monkeypatch.setattr(device_copy, "CHECK_MODE", False)
+    copier = _copier()
     dst = torch.zeros(3, dtype=torch.int32, device="cuda")
-    values = _host([7, 8, 9])
+    values = torch.tensor([7, 8, 9], dtype=torch.int32)
+    site = MsaCopySite.FOLD_SLOTS
 
-    def failing_step(inputs, resource_manager, is_dummy=False):
-        step_inputs.begin()
-        assert copy_h2d_if_changed(dst, values, pack=True) is True
-        assert pack.staged
-        raise _StepFailed("forward failed after staging its inputs")
+    def step(inputs, resource_manager, is_dummy=False):
+        device_copy.begin()
+        assert copy_msa_metadata(site, dst, values)
+        if is_dummy:
+            assert dst.tolist() == [0, 0, 0]
+            raise _StepFailed("forward failed after staging its inputs")
+        device_copy.flush()
 
-    runner = _runner(failing_step, skip_cache, pack)
-
+    runner = _runner(step, copier)
     with pytest.raises(_StepFailed):
-        runner.forward(object(), resource_manager=None)
-
-    assert not pack.open
-    assert pack.staged == [] and pack.h2d == [] and pack.d2d == []
-    assert not h2d_cache.enabled() and not step_inputs.is_open()
-    torch.cuda.synchronize()
+        runner.forward(object(), resource_manager=None, is_dummy=True)
+    assert not copier.is_open and len(copier.metadata_copies) == 0
+    assert device_copy.current() is None
     assert dst.tolist() == [0, 0, 0]
-
-    # The next step re-sends the values the failed one never delivered.
-    def next_step(inputs, resource_manager, is_dummy=False):
-        step_inputs.begin()
-        sent = copy_h2d_if_changed(dst, values, pack=True)
-        step_inputs.flush()
-        return sent
-
-    runner._forward_decoder = next_step
-    if hasattr(torch.ops.trtllm, "step_inputs_scatter"):
-        assert runner.forward(object(), resource_manager=None) is True
-        torch.cuda.synchronize()
-        assert dst.tolist() == [7, 8, 9]
-    else:
-        # Without the scatter op the pack cannot be issued; the cache decision is what matters.
-        with h2d_cache.active(skip_cache):
-            assert copy_h2d_if_changed(dst, values) is True
+    runner.forward(object(), resource_manager=None)
+    assert dst.tolist() == [7, 8, 9]
 
 
 class _LogitsProcessor:

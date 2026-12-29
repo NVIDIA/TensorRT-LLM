@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The Philox seed/offset uploads of a sampled one-model step, staged into the step-input pack."""
+"""The Philox seed/offset uploads of a sampled one-model step, merged by the copy plan."""
 
 import types
 from typing import Optional
@@ -8,8 +8,8 @@ from typing import Optional
 import pytest
 import torch
 
-from tensorrt_llm._torch.pyexecutor import step_inputs
-from tensorrt_llm._torch.pyexecutor.step_inputs import StepInputPack
+from tensorrt_llm._torch.msa_copy import msa_copy_plan
+from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.speculative.interface import OneModelSamplingParams, SpecMetadata
 
 pytestmark = [
@@ -24,11 +24,10 @@ MAX_DRAFT_LEN = 3
 ROWS_PER_REQUEST = MAX_DRAFT_LEN + 1
 
 
-def _meta(pack_rng_uploads: bool) -> SpecMetadata:
+def _meta() -> SpecMetadata:
     meta = SpecMetadata(
         max_num_requests=4, max_draft_len=MAX_DRAFT_LEN, max_total_draft_tokens=MAX_DRAFT_LEN
     )
-    meta.pack_rng_uploads = pack_rng_uploads
     # A sampled batch: an all-greedy one uploads nothing.
     meta.is_all_greedy_sample = False
     return meta
@@ -69,18 +68,20 @@ def _rng_state(meta: SpecMetadata) -> dict[str, torch.Tensor]:
 
 
 def test_packed_uploads_land_at_the_flush_with_the_plain_values():
-    plain = _meta(pack_rng_uploads=False)
+    plain = _meta()
     _populate(plain)
     expected = _rng_state(plain)
     assert expected["seeds"].any()
 
-    packed = _meta(pack_rng_uploads=True)
-    pack = StepInputPack(torch.device("cuda", torch.cuda.current_device()))
-    with step_inputs.active(pack):
-        step_inputs.begin()
+    packed = _meta()
+    pack = device_copy.DeviceCopier(
+        msa_copy_plan(merge_rng=True), torch.device("cuda", torch.cuda.current_device())
+    )
+    with device_copy.active(pack):
+        device_copy.begin()
         _populate(packed)
         before_flush = _rng_state(packed)
-        step_inputs.flush()
+        device_copy.flush()
     after_flush = _rng_state(packed)
 
     for name, tensor in expected.items():
@@ -90,22 +91,20 @@ def test_packed_uploads_land_at_the_flush_with_the_plain_values():
 
 
 def test_without_an_open_pack_the_uploads_are_plain_copies():
-    plain = _meta(pack_rng_uploads=False)
+    plain = _meta()
     _populate(plain)
     expected = _rng_state(plain)
     assert expected["seeds"].any()
 
-    packed = _meta(pack_rng_uploads=True)
-    _populate(packed)
+    packed = _meta()
+    copier = device_copy.DeviceCopier(
+        msa_copy_plan(merge_rng=True), torch.device("cuda", torch.cuda.current_device())
+    )
+    with device_copy.active(copier):
+        _populate(packed)
 
     actual = _rng_state(packed)
     # The seeded request is batch row 0.
     assert actual["request_seeds"][0].item() == 1234
     for name, tensor in actual.items():
         assert torch.equal(tensor, expected[name]), name
-
-
-def test_packing_is_off_by_default():
-    assert not SpecMetadata(
-        max_num_requests=1, max_draft_len=MAX_DRAFT_LEN, max_total_draft_tokens=MAX_DRAFT_LEN
-    ).pack_rng_uploads
