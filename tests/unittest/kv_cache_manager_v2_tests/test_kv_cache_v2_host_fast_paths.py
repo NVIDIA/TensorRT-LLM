@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import sys
 import types
+from collections import deque
 from typing import Any, Optional
 
 import pytest
@@ -30,9 +31,11 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     _count_unstarted_local_donors,
 )
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
+from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.internal.batch_manager import CacheType
 from tensorrt_llm.llmapi.llm_args import (
+    CapacitySchedulerPolicy,
     KvCacheConfig,
     MTPDecodingConfig,
     RemoteCacheConfig,
@@ -44,6 +47,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     AttnLifeCycle,
     BufferConfig,
     CacheLevel,
+    CacheTier,
     DataRole,
     GpuCacheTierConfig,
     HostCacheTierConfig,
@@ -323,6 +327,145 @@ def test_swa_lazy_sync_reduces_resizes_and_preserves_invariants() -> None:
     assert mgr.try_allocate_generation(done)
     mgr.update_resources(types.SimpleNamespace(generation_requests=[done]))
     assert kv.history_length == cur_tokens and 1 not in mgr._logical_cap
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "failure_mode",
+    ["resize", "beam_width", "retained_extra", "deferred", "already_active", "resume_refused"],
+)
+def test_try_allocate_generation_records_prior_active_state_without_premature_suspend(
+    failure_mode: str,
+) -> None:
+    """Post-resume refusals stay active for retries and record the prior active state."""
+    is_deferred = failure_mode == "deferred"
+    mgr = _make_stub_manager(
+        tpb=32,
+        max_seq_len=512,
+        max_draft_len=3 if failure_mode == "retained_extra" else 0,
+        windows=[64] if is_deferred else None,
+        defer_decode_resize=is_deferred,
+    )
+    kv = _FakeKvCache(capacity=32, history_length=32, fail_above=32)
+    kv.is_active = failure_mode == "already_active"
+    kv.suspended = not kv.is_active
+    if failure_mode == "resume_refused":
+        kv.resume = lambda _stream: False
+    if failure_mode == "beam_width":
+        mgr._ensure_generation_beam_width = lambda _req, _kv: False
+    if failure_mode == "retained_extra":
+        mgr._retained_generation_allocations[7] = 1
+    mgr.kv_cache_map[7] = kv
+
+    req = _make_req(
+        7,
+        prompt_len=32,
+        num_tokens=32,
+        draft_len=3 if failure_mode == "retained_extra" else 0,
+    )
+    assert not mgr.try_allocate_generation(req)
+    assert mgr._last_gen_alloc_was_active is (failure_mode == "already_active")
+    assert kv.is_active is (failure_mode != "resume_refused")
+    assert kv.suspended is (failure_mode == "resume_refused")
+    if failure_mode == "retained_extra":
+        assert mgr._retained_generation_allocations[7] == 1
+
+    # Missing cache also records an inactive prior state on refusal.
+    assert not mgr.try_allocate_generation(_make_req(99, prompt_len=32, num_tokens=32))
+    assert mgr._last_gen_alloc_was_active is False
+
+
+@pytest.mark.cpu_only
+def test_scheduler_rollback_with_real_manager_preserves_host_decodes_and_detects_deadlock() -> None:
+    """Real manager+scheduler rollback avoids false recompute-pause and trips deadlock detection."""
+    mgr = _make_stub_manager(tpb=32, max_seq_len=512)
+    kv0 = _FakeKvCache(capacity=32, history_length=32, fail_above=32)
+    kv0.is_active, kv0.suspended = False, True
+    kv1 = _FakeKvCache(capacity=32, history_length=32, fail_above=32)
+    kv1.is_active, kv1.suspended = False, True
+    mgr.kv_cache_map[0] = kv0
+    mgr.kv_cache_map[1] = kv1
+    mgr.__dict__.update(
+        dkv=None,
+        enable_joint_kv_cache_reuse=False,
+        can_share_inflight_prefix=False,
+        _reserves_completion=False,
+        _reserves_disagg_completion=False,
+        _can_evict=True,
+        _only_remote_below_gpu=False,
+        _pending_preemption={},
+        _deferred_closes=deque(),
+        inforward_snapshot_rows=0,
+        index_mapper=None,
+        impl=types.SimpleNamespace(
+            cache_tier_list=[CacheTier.GPU_MEM, CacheTier.HOST_MEM],
+            any_remote_level_failed=False,
+        ),
+        # Only req 0 has HELD GPU pages when suspended; req 1's pages are on host.
+        _get_storage_statistics=lambda _lvl: [
+            types.SimpleNamespace(evictable=0 if kv0.is_active else kv0.num_blocks)
+        ],
+        free_resources=lambda req, pin_on_release=False: mgr.kv_cache_map.pop(
+            req.py_request_id, None
+        ),
+    )
+
+    def _make_sched_gen_req(req_id: int) -> types.SimpleNamespace:
+        req = _make_req(req_id, prompt_len=32, num_tokens=32)
+        req.__dict__.update(
+            request_id=req_id,
+            state_value=LlmRequestState.GENERATION_IN_PROGRESS.value,
+            is_finished=False,
+            is_context_init_state=False,
+            is_generation_in_progress_state=True,
+            is_generation_to_complete_state=False,
+            is_context_only_request=False,
+            is_first_context_chunk=False,
+            is_generation_only_request=False,
+            context_current_position=32,
+            prepopulated_prompt_len=0,
+            num_draft_tokens=0,
+            has_draft_tokens=False,
+            lora_task_id=None,
+            py_batch_idx=5,
+            py_csa2_remote_tail_mode=None,
+            py_encoder_output_ready_event=None,
+            py_multimodal_data=None,
+            py_prompt_embeds=None,
+            py_connector_prefix_start=None,
+            kv_cache_retention_config=None,
+            py_lora_ckpt_source=None,
+            get_beam_width_by_iter=lambda for_next_iteration=False: 1,
+            get_num_tokens=lambda beam=0: 32,
+        )
+        return req
+
+    sched = KVCacheV2Scheduler(
+        max_batch_size=4,
+        max_num_tokens=1000,
+        kv_cache_manager=mgr,
+        scheduler_policy=CapacitySchedulerPolicy.MAX_UTILIZATION,
+        enable_prefix_aware_scheduling=False,
+        enable_recompute_pause=True,
+        native_generation_admission=False,
+    )
+    sched._DEADLOCK_STALL_ITERS = 3
+    reqs = [_make_sched_gen_req(0), _make_sched_gen_req(1)]
+
+    for step in range(1, sched._DEADLOCK_STALL_ITERS):
+        out = sched.schedule_request(reqs, set())
+        assert out.generation_requests == []
+        assert out.paused_requests == []
+        assert out.recompute_paused_requests == []
+        assert out.failed_requests == []
+        assert not kv0.is_active and kv0.suspended
+        assert reqs[0].py_batch_idx is None
+        assert 1 in mgr.kv_cache_map
+        assert sched._stalled_schedules == step
+
+    final = sched.schedule_request(reqs, set())
+    assert final.recompute_paused_requests == []
+    assert [req.py_request_id for req in final.failed_requests] == [1]
 
 
 @pytest.mark.cpu_only
@@ -1276,8 +1419,6 @@ def test_disagg_prealloc_reclaims_across_multi_receiver_lazy_floor_and_resume_th
     assert mgr4_gne.kv_cache_map[2].capacity == 60 * tpb and pool4_gne["used"] == 60
 
     # 5) Pending deferred closes are flushed before stripping live requests' preallocated blocks.
-    from collections import deque
-
     mgr5, pool5, cache5 = _make_pool_mgr(defer_decode_resize=False)
     dead_cache = cache5(capacity=10 * tpb, history_length=10 * tpb)
 

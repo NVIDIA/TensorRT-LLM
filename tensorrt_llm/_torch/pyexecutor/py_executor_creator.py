@@ -93,6 +93,7 @@ from .model_engine import ModelEngine
 from .model_loader import ModelLoader, construct_checkpoint_loader
 from .py_executor import PyExecutor
 from .runtime_hooks import runtime_hooks_of
+from .sampler.ops.flashinfer import start_sampling_module_build
 from .scheduled_encoder_executor import ScheduledEncoderExecutor
 from .scheduler import gen_preemption
 from .store_host_donor import (DISABLE_ENV, StoreHostDonor, active_donor,
@@ -1419,6 +1420,10 @@ def _create_py_executor(
 
     _startup_timer.mark_initialization("configuration_and_distributed_init")
     mem_monitor = _ExecutorMemoryMonitor()
+
+    # The first step of the decoder warmup needs flashinfer's sampling kernels.
+    # Their nvcc build does not use the model, so it runs while the model loads.
+    start_sampling_module_build()
 
     @contextmanager
     def allocation_scope(current_stage: ExecutorMemoryType):

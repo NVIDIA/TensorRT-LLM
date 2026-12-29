@@ -149,6 +149,7 @@ class _KVCacheManagerConfigFieldSpec:
     host_mem_backing: object = None
     cold_typical_step: object = None
     reuse_match_alignment: int = 1
+    _batch_host_restores: bool = False
     sparse_max_in_flight_tokens: int = 1
     sparse_queries_per_request: int = 1
 

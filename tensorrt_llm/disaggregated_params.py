@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 import threading
 import time
 from dataclasses import dataclass, field
@@ -184,13 +185,11 @@ class DisaggregatedParams:
                     assert len(mm_hash) == 8, "mm_hash must be a list of 8 integers"
                     assert all(isinstance(x, int) for x in mm_hash), "mm_hash must contain integers"
             else:
-                # if user did not provide mm embedding handles, kvcache reuse will be disabled
                 assert len(self.multimodal_embedding_handles) > 0, (
                     "multimodal_embedding_handles must be provided"
                 )
-                vals = np.random.randint(
-                    np.iinfo(np.int32).min, np.iinfo(np.int32).max, size=8, dtype=np.int32
-                ).tolist()
+                # A seeded NumPy generator can repeat a digest for unrelated encoder outputs.
+                vals = np.frombuffer(os.urandom(32), dtype=np.int32).tolist()
                 self.multimodal_hashes = [vals] * len(self.multimodal_embedding_handles)
 
 

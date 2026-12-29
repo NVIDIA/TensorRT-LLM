@@ -680,6 +680,7 @@ class KVCacheManagerConfig:
     # Rounds each match candidate down to a multiple of this; must divide
     # tokens_per_block. 1 keeps token-granular reuse.
     reuse_match_alignment: int = 1
+    _batch_host_restores: bool = False
     # Tokens a request with a sparse fetch path may hold between ``history_length`` and
     # ``capacity``. Those tokens are in flight: a unit they complete has no host copy until
     # history passes it, so its GPU cache cell is pinned until then, and every layer's
@@ -1048,6 +1049,7 @@ class _KVCache:
     @property
     def committed_tokens(self) -> list[TokenIdExt]: ...
     def _get_committed_prefix_key(self, num_tokens: int, /) -> bytes | None: ...
+    def _get_committed_prefix_keys(self, token_counts: Sequence[int], /) -> list[bytes | None]: ...
     @property
     def reuse_scope(self) -> ReuseScope: ...
     @property

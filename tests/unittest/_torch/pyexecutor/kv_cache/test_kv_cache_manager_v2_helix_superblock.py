@@ -565,6 +565,7 @@ def _failing_gen_scheduler(
         kv_cache_manager=SimpleNamespace(
             defers_generation_resume=lambda req: False,
             try_allocate_generation=lambda req: False,
+            _last_gen_alloc_was_active=True,
             is_request_active=lambda request_id: True,
             has_cache_tier_below_gpu=has_cache_tier_below_gpu,
             flush_deferred_closes=lambda: False,

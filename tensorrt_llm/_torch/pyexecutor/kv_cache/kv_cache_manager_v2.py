@@ -851,7 +851,7 @@ def _kept_generation_capacity(
 
 
 def _swa_endpoint_priority(
-    prompt_length: int, tokens_per_block: int, rewind_tokens: int
+    prompt_length: int, tokens_per_block: int, rewind_tokens: int, *, rewind_priority: int = 70
 ) -> Callable[[int, object], int]:
     """Assign page priorities around a fixed reusable prompt endpoint.
 
@@ -865,13 +865,102 @@ def _swa_endpoint_priority(
             return 35
         first_protected_token = max(0, prompt_length - rewind_tokens - life_cycle.window_size)
         block_start = ordinal * tokens_per_block
-        if ordinal < life_cycle.num_sink_blocks or (
-            block_start < prompt_length and block_start + tokens_per_block > first_protected_token
-        ):
+        if ordinal < life_cycle.num_sink_blocks:
+            return 70
+        if block_start < prompt_length and block_start + tokens_per_block > first_protected_token:
+            # The committed window's drop plan excludes the extra pages for rewind.
+            if ordinal < (prompt_length + 1 - life_cycle.window_size) // tokens_per_block:
+                return rewind_priority
             return 70
         return 0
 
     return priority
+
+
+@dataclass(slots=True)
+class _PrefixWindow:
+    handle: PlannedDropHandle
+    keys: tuple[bytes, ...]
+    parent: int | None
+    extensions: int = 0
+
+
+class _PrefixWindowRetention:
+    """Keep the last two committed windows on each continuing prefix.
+
+    Radix keys already include the reuse scope. Index the complete blocks in the
+    rewind margin so a short edit at a turn boundary can still find its parent.
+    Keep shared branch points until the metadata limit evicts them.
+    """
+
+    # Bound metadata for idle branches even when their pages have been evicted.
+    _MAX_WINDOWS = 4096
+
+    def __init__(self, block_size: int, rewind_tokens: int) -> None:
+        self._block_size = block_size
+        # Bound the number of native key lookups even for a large rewind margin.
+        self._rewind_blocks = min(math.ceil(rewind_tokens / block_size), 32)
+        self._windows: OrderedDict[int, _PrefixWindow] = OrderedDict()
+        self._index: dict[bytes, dict[int, int]] = {}
+        self._sequence = 0
+
+    def retain(self, cache: _KVCache, reused: int) -> None:
+        block = self._block_size
+        end = cache.num_committed_tokens
+        last = end // block
+        matched = reused // block
+        # A retry or a different partial tail does not advance the committed window.
+        if last < 2 or matched >= last:
+            return
+        handle = cache.plan_committed_block_drop()
+        if handle is None:
+            return
+
+        first = max(2, last - self._rewind_blocks)
+        counts = [n * block for n in range(last, first - 1, -1)]
+        if 2 <= matched < first:
+            counts.append(matched * block)
+        digests = cache._get_committed_prefix_keys(counts)
+        parent = None
+        if matched >= 2:
+            key = digests.pop() if matched < first else digests[last - matched]
+            if key is not None and (matches := self._index.get(key)):
+                # Prefer the nearest endpoint, then the newest one for identical retries.
+                parent = min(matches, key=lambda i: (abs(matches[i] - reused), -i))
+
+        keys = tuple(k for k in digests if k is not None)
+        self._sequence += 1
+        for key in keys:
+            self._index.setdefault(key, {})[self._sequence] = end
+        self._windows[self._sequence] = _PrefixWindow(handle, keys, parent)
+
+        # Register the new plan before releasing any pages shared with the old one.
+        if parent is not None:
+            anchor = self._windows[parent]
+            anchor.extensions += 1
+            previous = anchor.parent
+            # Only a linear extension can retire its grandparent. A fork protects it on every branch.
+            if previous is not None:
+                window = self._windows.get(previous)
+                if window is not None and window.extensions == 1:
+                    self._drop(previous)
+        if len(self._windows) > self._MAX_WINDOWS:
+            self._drop(next(iter(self._windows)))
+
+    def _drop(self, seq: int) -> None:
+        window = self._windows.pop(seq)
+        for key in window.keys:
+            matches = self._index[key]
+            del matches[seq]
+            if not matches:
+                del self._index[key]
+        window.handle.drop()
+
+    def clear(self) -> None:
+        for window in self._windows.values():
+            window.handle.drop()
+        self._windows.clear()
+        self._index.clear()
 
 
 _TOKEN_WORD_BYTES = 8
@@ -903,6 +992,25 @@ def _prefix_digests(words: bytes, prefix_lengths: Iterable[int]) -> Dict[int, by
         position = length
         digests[length] = hasher.copy().digest()
     return digests
+
+
+def _has_droppable_lifecycles(init_config: KVCacheManagerConfigPy) -> bool:
+    """Return True if native planCommittedBlockDrop can plan a page drop.
+
+    Mirrors native ``KvCache::planCommittedBlockDrop``, which skips private
+    and full-attention lifecycles. Request regions are always ``PRIVATE``.
+    """
+    for layer in init_config.layers:
+        is_full_attn = isinstance(layer, AttentionLayerConfig) and layer.sliding_window_size is None
+        for buf in layer.buffers:
+            effective_policy = (
+                buf.reuse_policy if buf.reuse_policy is not None else layer.reuse_policy
+            )
+            if effective_policy == ReusePolicy.PRIVATE:
+                continue
+            if not is_full_attn:
+                return True
+    return False
 
 
 @dataclass(slots=True)
@@ -2993,6 +3101,8 @@ class KVCacheManagerV2(BaseResourceManager):
     # Whether the manager lays out its target layers itself, so that
     # ``layer_specs`` carries only a drafter's layers appended after them.
     describes_own_target_layers: bool = False
+    # A manager that owns a custom combined layout must see both target and draft layers.
+    requires_unified_layer_specs: bool = False
     # Whether a drafter's appended layers are paged with the target's
     # ``kv_factor`` instead of the one in their own layer spec.
     appended_draft_layers_use_target_kv_factor: bool = False
@@ -3111,6 +3221,8 @@ class KVCacheManagerV2(BaseResourceManager):
     layer_specs: Optional[Tuple["KVCacheLayerSpec", ...]] = None
     # A subclass whose extra buffers may join explicit layer specs (draft layers then get their own lifecycle).
     hosts_unified_draft_layers: bool = False
+    # A plain manager can transfer appended draft layers across TP after layout validation.
+    draft_layers_reshard_across_tp: bool = False
     # Layer specs coalesce NVFP4 data and scales apart; a subclass addressing its pools by size opts out.
     _separate_nvfp4_coalescing: bool = True
     # Declared regions and, once laid out, the ownership of their buffers; see region_layout.
@@ -3170,6 +3282,9 @@ class KVCacheManagerV2(BaseResourceManager):
     # destination (see _block_offsets_unchanged). On the class so it exists without running __init__. Named apart
     # from the MiniMax-M3 MSA manager's own skip_unchanged_block_offsets, which this guard does not follow.
     skip_unchanged_draft_block_offsets: bool = False
+    # A model can request native conversion of ordinary per-layer page tables.
+    native_per_layer_copy: bool = False
+    limit_per_layer_block_offsets: bool = False
     _block_offset_guard: Optional[dict] = None
     _block_offset_host: Optional[np.ndarray] = None
     # With skip_unchanged_draft_block_offsets, opt-in (RuntimeHooks.patch_unchanged_draft_block_offsets): a
@@ -3191,6 +3306,23 @@ class KVCacheManagerV2(BaseResourceManager):
     # manager's pools in place, so FMHA libraries that cache get_buffers()
     # views per manager invalidate estimation-sized views.
     pool_generation: int = 0
+
+    _prefix_windows: _PrefixWindowRetention | None = None
+
+    def enable_prefix_window_retention(self) -> None:
+        """Limit stale windows on a context worker that publishes its prompt."""
+        if (
+            self.enable_block_reuse
+            and self._can_publish_block_reuse
+            and self.block_reuse_policy == BlockReusePolicy.ALL_REUSABLE
+            and self._swa_endpoint_rewind > 0
+            and not self.is_draft
+            and not self._has_cp_helix
+            and self._prefix_windows is None
+        ):
+            self._prefix_windows = _PrefixWindowRetention(
+                self.tokens_per_block, self._swa_endpoint_rewind
+            )
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -4561,17 +4693,30 @@ class KVCacheManagerV2(BaseResourceManager):
                     f"is disabled: {blocker}"
                 )
 
-        enable_conversation_manager = (
+        per_conversation_requested = (
             self.enable_block_reuse
             and self.block_reuse_policy == BlockReusePolicy.PER_CONVERSATION
             and self._can_publish_block_reuse
         )
+        has_droppable_lifecycles = per_conversation_requested and _has_droppable_lifecycles(
+            self.kv_cache_manager_py_config
+        )
+        if (
+            per_conversation_requested
+            and not has_droppable_lifecycles
+            and not self.is_draft
+            and not self.is_estimating_kv_cache
+        ):
+            logger.info(
+                "block_reuse_config.policy=per_conversation has no effect without "
+                "sliding-window or recurrent lifecycles; skipping ConversationManager."
+            )
         self.conversation_manager = (
             ConversationManager(
                 block_reuse_config.max_num_turns,
                 drop_extended_turns=block_reuse_config.drop_extended_turns,
             )
-            if enable_conversation_manager
+            if has_droppable_lifecycles
             else None
         )
         # Commit the SWA window where a prompt leaves the radix tree; see
@@ -5765,7 +5910,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 converter = self.impl.get_page_index_converter(layer_id, role)
                 if converter.expansion != 1:
                     raise NotImplementedError(
-                        "SWA scratch block-table conversion does not support "
+                        "Per-layer block-table conversion does not support "
                         f"expanded page indices yet: layer={layer_id}, role={role}, "
                         f"expansion={converter.expansion}"
                     )
@@ -5776,23 +5921,12 @@ class KVCacheManagerV2(BaseResourceManager):
 
         staging_capacity = index_mapper_capacity * self.max_copy_beam_width
         device = torch.device("cuda", torch.cuda.current_device())
-        self._device_kv_cache_block_offsets_input = torch.empty_like(
-            self.host_kv_cache_block_offsets,
-            device=device,
-        )
-        self._device_attention_op_block_offsets_staging = torch.empty(
-            self.num_attention_op_pools,
-            staging_capacity,
-            2,
-            self.max_blocks_per_seq,
-            dtype=torch.int32,
-            device=device,
-        )
-        self._device_num_contexts = torch.empty((), dtype=torch.int32, device=device)
-        self._device_attention_op_pool_ids = pool_ids.to(device=device)
-        self._device_attention_op_scales = scales.to(device=device)
-        self._device_attention_op_layer_offsets = layer_offsets.to(device=device)
-        if self.enable_swa_scratch_reuse:
+        native_only = self.native_per_layer_copy and not self.enable_swa_scratch_reuse
+        if not native_only or self._page_table_materializer.uses_device_staging:
+            self._device_kv_cache_block_offsets_input = torch.empty_like(
+                self.host_kv_cache_block_offsets, device=device
+            )
+        if self.enable_swa_scratch_reuse or self.native_per_layer_copy:
             # Lane ``layer * 2 + role`` is relative to the full per-layer output.
             lane_pools = pool_ids.reshape(-1)
             pool_lanes = torch.argsort(lane_pools, stable=True).to(dtype=torch.int32)
@@ -5812,6 +5946,20 @@ class KVCacheManagerV2(BaseResourceManager):
             self._device_copy_idx_staging = torch.zeros(
                 staging_capacity, dtype=torch.long, device=device
             )
+        if native_only:
+            return
+        self._device_attention_op_block_offsets_staging = torch.empty(
+            self.num_attention_op_pools,
+            staging_capacity,
+            2,
+            self.max_blocks_per_seq,
+            dtype=torch.int32,
+            device=device,
+        )
+        self._device_num_contexts = torch.empty((), dtype=torch.int32, device=device)
+        self._device_attention_op_pool_ids = pool_ids.to(device=device)
+        self._device_attention_op_scales = scales.to(device=device)
+        self._device_attention_op_layer_offsets = layer_offsets.to(device=device)
         self._device_attention_op_scratch_pages = scratch_pages.to(device=device)
         self._device_block_positions = torch.arange(
             self.max_blocks_per_seq,
@@ -5935,6 +6083,16 @@ class KVCacheManagerV2(BaseResourceManager):
             # Both the table and IndexMapper's int32 row map are pinned host buffers.
             source = self.host_kv_cache_block_offsets
             rows = copy_idx
+        self._write_per_layer_block_offsets(source, rows, dst_tensor, num_blocks, stream)
+
+    def _write_per_layer_block_offsets(
+        self,
+        source: torch.Tensor,
+        rows: torch.Tensor,
+        dst_tensor: torch.Tensor,
+        num_blocks: int,
+        stream: torch.cuda.Stream,
+    ) -> None:
         copy_per_layer_block_offsets_to_device(
             source,
             dst_tensor[: self.num_attention_op_pools],
@@ -5955,7 +6113,7 @@ class KVCacheManagerV2(BaseResourceManager):
         num_seqs: int,
         max_blocks: Optional[int],
     ) -> None:
-        if not self.enable_swa_scratch_reuse:
+        if not self.enable_swa_scratch_reuse and not self.native_per_layer_copy:
             self._device_kv_cache_block_offsets_input.copy_(
                 self.host_kv_cache_block_offsets, non_blocking=True
             )
@@ -5974,9 +6132,13 @@ class KVCacheManagerV2(BaseResourceManager):
                 non_blocking=True,
             )
             return
-        has_scratch = num_contexts > 0 and any(
-            self.kv_cache_map[request_id].has_scratch_slots
-            for request_id in request_ids[:num_contexts]
+        has_scratch = (
+            self.enable_swa_scratch_reuse
+            and num_contexts > 0
+            and any(
+                self.kv_cache_map[request_id].has_scratch_slots
+                for request_id in request_ids[:num_contexts]
+            )
         )
         uses_device_staging = self._page_table_materializer.uses_device_staging
         if not has_scratch:
@@ -7775,6 +7937,16 @@ class KVCacheManagerV2(BaseResourceManager):
             raise RuntimeError(f"global layer {global_layer_id} has no explicit layer spec")
         return layer
 
+    @classmethod
+    def resolve_unified_layer_specs(
+        cls, model_config: ModelConfigPython, layers: tuple[KVCacheLayerSpec, ...]
+    ) -> tuple[KVCacheLayerSpec, ...]:
+        """Select the rank-local storage used by both cost estimation and allocation."""
+        return layers
+
+    def bind_unified_layer_specs(self) -> None:
+        """Bind the combined target and draft layout after native pool allocation."""
+
     def get_layer_owner(self, global_layer_id: int) -> KVCacheLayerOwner:
         if self.layer_specs is not None:
             return self.get_layer_cache_spec(global_layer_id).owner
@@ -7786,6 +7958,15 @@ class KVCacheManagerV2(BaseResourceManager):
         if local_layer_id is None:
             raise KeyError(f"global layer {global_layer_id} is not local to this rank")
         return KVCacheLayerOwner.TARGET
+
+    def get_attention_page_extent(self, local_layer_id: int) -> int:
+        """Exclusive bound for the layer's K/V page indices relative to its attention pool pointer."""
+        upper = self.impl.get_page_index_upper_bound(local_layer_id, Role.KEY)
+        if self._use_per_layer_page_tables:
+            # Per-layer tables count from the pool root rather than the first page of this layer.
+            converter = self.impl.get_page_index_converter(local_layer_id, Role.KEY)
+            upper += converter.layer_offset * converter.expansion
+        return int(upper)
 
     def get_layer_dtype(self, global_layer_id: int) -> DataType:
         if self.layer_specs is None:
@@ -7822,14 +8003,13 @@ class KVCacheManagerV2(BaseResourceManager):
             if self.get_layer_owner(layer_id) is KVCacheLayerOwner.DRAFT
         )
 
-    @cached_property
-    def holds_draft_layers(self) -> bool:
-        """Whether explicit draft layers share this manager's request timeline."""
-        return bool(self._appended_draft_layer_specs) or _has_draft_layers(self.layer_specs)
-
     def get_draft_kv_cache_view(self) -> Optional["KVCacheManagerV2"]:
-        """Cache access for the draft forward, which may be a backend-specific view."""
-        return self if self.holds_draft_layers else None
+        """Return this manager when explicit draft layers share its request timeline."""
+        if self._appended_draft_layer_specs:
+            return self
+        if self.layer_specs is None or not self.draft_layer_ids:
+            return None
+        return self
 
     @property
     def draft_prompt_lookahead(self) -> int:
@@ -8937,16 +9117,26 @@ class KVCacheManagerV2(BaseResourceManager):
         self._allocated_draft_lens[request_id] = draft_slots
         self._inflight_draft_lens.setdefault(request_id, []).append(draft_slots)
 
+    # Active state of the cache before the last refused try_allocate_generation.
+    # Refusal paths update this flag so admitted steps add no overhead.
+    _last_gen_alloc_was_active: bool = True
+
     def try_allocate_generation(self, req: LlmRequest) -> bool:
         """Try to allocate KV cache capacity for a generation step (1 + draft tokens).
 
         Resumes from suspended state if needed, then grows capacity (consuming
         disaggregated preallocation credit or rounding to block boundaries when
         SWA lazy sync is active). Returns True on success, False if allocation failed.
+
+        On a post-resume failure, this method leaves the cache active for the
+        scheduler retry ladder and records the prior active state in
+        ``_last_gen_alloc_was_active``. The scheduler suspends the cache once it
+        gives up on the request.
         """
         request_id = req.py_request_id
         kv_cache = self.kv_cache_map.get(request_id)
         if kv_cache is None:
+            self._last_gen_alloc_was_active = False
             return False
 
         if self._can_defer_decode_resize():
@@ -8958,17 +9148,21 @@ class KVCacheManagerV2(BaseResourceManager):
                 if new_logical > pre_cpp:
                     target_cpp = self._round_up_lazy_cap(new_logical)
                     if not self._resize_lazy_cap(request_id, kv_cache, target_cpp):
+                        self._last_gen_alloc_was_active = True
                         return False
                     self._log_window_crossing(req, kv_cache, pre_cpp, target_cpp, "generation")
                 self._logical_cap[request_id] = new_logical
                 self._record_gen_draft_slots(request_id, draft_slots)
                 return True
             if kv_cache.batch_row is None:
+                resumed = False
                 if not kv_cache.is_active:
                     if not KVCacheManagerV2._resume_with_prealloc_reclaim(
                         self, request_id, kv_cache, self._stream.cuda_stream
                     ):
+                        self._last_gen_alloc_was_active = False
                         return False
+                    resumed = True
                     self._restore_page_index_bufs(request_id, kv_cache)
                 pre_capacity = kv_cache.capacity
                 credit = self._disagg_prealloc_credit.pop(request_id, 0)
@@ -8980,6 +9174,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     ):
                         if credit > 0:
                             self._disagg_prealloc_credit[request_id] = credit
+                        self._last_gen_alloc_was_active = not resumed
                         return False
                     self._log_window_crossing(req, kv_cache, pre_capacity, target_cpp, "generation")
                 if credit > 0:
@@ -8992,14 +9187,18 @@ class KVCacheManagerV2(BaseResourceManager):
                 self._record_gen_draft_slots(request_id, draft_slots)
                 return True
 
+        resumed = False
         if not kv_cache.is_active:
             if not KVCacheManagerV2._resume_with_prealloc_reclaim(
                 self, request_id, kv_cache, self._stream.cuda_stream
             ):
+                self._last_gen_alloc_was_active = False
                 return False
+            resumed = True
             self._restore_page_index_bufs(request_id, kv_cache)
 
         if not self._ensure_generation_beam_width(req, kv_cache):
+            self._last_gen_alloc_was_active = not resumed
             return False
 
         retained = self._retained_generation_allocations.pop(request_id, None)
@@ -9013,6 +9212,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     self, request_id, kv_cache, kv_cache.capacity + extra_slots
                 ):
                     self._retained_generation_allocations[request_id] = retained
+                    self._last_gen_alloc_was_active = not resumed
                     return False
                 self._fill_fresh_kv_pages(request_id)
             self._record_gen_draft_slots(request_id, draft_slots)
@@ -9045,6 +9245,7 @@ class KVCacheManagerV2(BaseResourceManager):
         if delta > 0 and not KVCacheManagerV2._resize_with_prealloc_reclaim(
             self, request_id, kv_cache, new_capacity
         ):
+            self._last_gen_alloc_was_active = not resumed
             return False
         if used > 0 or self._disagg_prealloc_inflight_used:
             self._commit_disagg_credit_usage(request_id, used, append_step=True)
@@ -14232,6 +14433,8 @@ class KVCacheManagerV2(BaseResourceManager):
         # its plan, which mutates manager state.
         if self.conversation_manager is not None:
             self.conversation_manager.clear()
+        if self._prefix_windows is not None:
+            self._prefix_windows.clear()
         if self._waiter_snapshot_points is not None:
             self._waiter_snapshot_points.clear()
         self.impl.shutdown()
@@ -14823,6 +15026,13 @@ class KVCacheManagerV2(BaseResourceManager):
             if req.context_remaining_length == 0:
                 if self.conversation_manager is not None:
                     self.conversation_manager.save_drop_plan(req, kv_cache)
+                if (
+                    self._prefix_windows is not None
+                    and not self.is_estimating_kv_cache
+                    and should_block_reuse
+                    and req.is_context_only_request
+                ):
+                    self._prefix_windows.retain(kv_cache, req.prepopulated_prompt_len)
                 # Scratch blocks are only for prefill chunks. Disable them at
                 # the context/generation boundary so generation uses normal KV
                 # pages before the first generation allocation.
@@ -15461,7 +15671,10 @@ class KVCacheManagerV2(BaseResourceManager):
             and expected_prompt_length is not None
         ):
             priority_kwargs["custom_priority_callback"] = _swa_endpoint_priority(
-                expected_prompt_length, self.tokens_per_block, self._swa_endpoint_rewind
+                expected_prompt_length,
+                self.tokens_per_block,
+                self._swa_endpoint_rewind,
+                rewind_priority=50 if self._prefix_windows is not None else 70,
             )
         if custom_priority_callback is not None and not is_dummy:
             swa_priority = priority_kwargs.get("custom_priority_callback")
@@ -15825,6 +16038,8 @@ class KVCacheManagerV2(BaseResourceManager):
             on_cleared()
         if self.conversation_manager is not None:
             self.conversation_manager.clear()
+        if self._prefix_windows is not None:
+            self._prefix_windows.clear()
 
     def forward_hot_reload_keep_cache_support(self) -> Optional[str]:
         """Return None when a hot reload can keep this manager's prefix cache, else why not."""

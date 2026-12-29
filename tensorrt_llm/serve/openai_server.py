@@ -2857,6 +2857,17 @@ class OpenAIServer:
                     raise InvalidRequestError(
                         message=("tool_choice with a named function requires "
                                  "`tools` to be set."))
+                forced_tool_name = request.tool_choice.function.name
+                if not any(t.function.name == forced_tool_name
+                           for t in request.tools):
+                    available = sorted({
+                        t.function.name
+                        for t in request.tools if t.function.name
+                    })
+                    raise InvalidRequestError(message=(
+                        f"tool_choice requested function "
+                        f"'{forced_tool_name}' which is not present in "
+                        f"`tools`. Available functions: {available}."))
                 if (request.prompt_token_ids is not None
                         or request.prompt_token_ids_b64):
                     # Tokenizing and concatenating the ``begin_prefix`` onto a
@@ -2909,7 +2920,6 @@ class OpenAIServer:
                         "server to be started with a guided decoding "
                         "backend (set `guided_decoding_backend` to "
                         "'xgrammar' or 'llguidance')."))
-                forced_tool_name = request.tool_choice.function.name
 
             reasoning_parser_name = self.generator.args.reasoning_parser
             sampling_params._omit_chat_eos = extension.omit_chat_eos
@@ -4721,6 +4731,12 @@ class OpenAIServer:
                 and self._multi_frontend.is_launcher
                 and self._frontend_affinity_ready_path is not None):
             self._frontend_affinity_ready_path.unlink(missing_ok=True)
+        keep_alive_timeout = envs.TRTLLM_SERVER_KEEP_ALIVE_TIMEOUT
+        if keep_alive_timeout is None:
+            keep_alive_timeout = TIMEOUT_KEEP_ALIVE
+        elif keep_alive_timeout < 1:
+            raise ValueError(
+                "TRTLLM_SERVER_KEEP_ALIVE_TIMEOUT must be positive")
         # Without graceful_shutdown_timeout, uvicorn keeps its default and
         # waits for every request handler during graceful shutdown.
         shutdown_timeout = self.graceful_shutdown_timeout
@@ -4735,7 +4751,7 @@ class OpenAIServer:
                 port=port,
                 sockets=sockets,
                 log_level="info",
-                timeout_keep_alive=TIMEOUT_KEEP_ALIVE,
+                timeout_keep_alive=keep_alive_timeout,
                 timeout_graceful_shutdown=shutdown_timeout,
                 before_start=self._wait_for_launcher,
                 after_start=self._register_after_serving,

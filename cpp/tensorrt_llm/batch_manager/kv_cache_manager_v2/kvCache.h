@@ -547,6 +547,9 @@ public:
     // Return the existing key at a complete committed block boundary.
     std::optional<BlockKey> committedPrefixKey(int numTokens) const;
 
+    //! Look up committed block boundaries in input order under one shared API lock.
+    std::vector<std::optional<BlockKey>> committedPrefixKeys(std::vector<int> const& tokenCounts) const;
+
     ReuseScope const& reuseScope() const noexcept
     {
         return mReuseScope;
@@ -744,6 +747,8 @@ private:
     void activate();
 
     // Internal helpers.
+    // The caller holds the manager's API lock.
+    std::optional<BlockKey> _committedPrefixKey(int numTokens) const;
     // Turn the per-block cache levels observed while holding the matched pages into logical token
     // counts. Called at the end of _setupForReuse, which collects them in the same walk.
     void _finalizeCachedTokensByLevel(
