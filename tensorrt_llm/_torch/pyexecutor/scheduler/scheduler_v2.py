@@ -2849,7 +2849,13 @@ class KVCacheV2Scheduler(RequestScheduler):
         return ScheduleAction.SCHEDULED, 0
 
     def _snapshot_gpu_can_resume(self) -> bool:
-        """Return cached Phase-2 fresh-cache resume availability across target and draft pools."""
+        """Return cached Phase-2 fresh-cache resume availability across target and draft pools.
+
+        Keeps the cached answer within the current Phase-2 pass across skipped fresh first
+        chunks and consecutive failed fresh first-chunk prepares; cleared when the pressure
+        latch drops, on any other scheduling attempt, on ``RemoteMemError``, and at pass
+        boundaries.
+        """
         cached = self._phase2_gpu_can_resume
         if cached is not None:
             return cached
@@ -2931,7 +2937,11 @@ class KVCacheV2Scheduler(RequestScheduler):
         else:
             result = self._try_schedule_context_full(req, budget, preempt_for_pages)
 
-        self._phase2_gpu_can_resume = None
+        # A failed fresh first chunk frees its caches below, so GPU utilization is no
+        # higher after it: keep the answer read after the previous such failure, and
+        # drop it after any other attempt.
+        if not (fresh_first_chunk and self._ctx_prepare_failed):
+            self._phase2_gpu_can_resume = None
         if first_chunk and result[0] is not ScheduleAction.SCHEDULED:
             # Failed admission must not retain prefix-reuse holds. Suspension
             # alone cannot release them when the last cache tier is full.
@@ -2939,8 +2949,6 @@ class KVCacheV2Scheduler(RequestScheduler):
             if fresh_first_chunk and self._ctx_prepare_failed:
                 if not self._snapshot_gpu_can_resume():
                     self._gpu_resume_pressure = True
-                else:
-                    self._phase2_gpu_can_resume = None
 
         if gate:
             # After the release: the recorded page counts include what it gave back.

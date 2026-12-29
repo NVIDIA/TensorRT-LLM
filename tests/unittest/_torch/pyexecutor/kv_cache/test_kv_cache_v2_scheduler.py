@@ -8691,6 +8691,55 @@ class TestGpuResumePressureGate:
         assert sched._gpu_resume_pressure is False
         assert mgr.can_resume_fresh_cache.call_count == 2
 
+    def test_consecutive_below_threshold_prepare_failures_query_once_per_pass(self) -> None:
+        """Consecutive failed fresh first chunks below threshold reuse one resume-check snapshot."""
+        mgr = make_kv_cache_manager(
+            has_cache_tier_below_gpu=True,
+            prepare_context_fn=lambda req, reuse_limit=None: False,
+        )
+        mgr.can_resume_fresh_cache.return_value = True
+        sched = make_scheduler(mgr, max_num_tokens=1024, ctx_chunk_config=(None, 64))
+
+        fresh0 = make_ctx_request(0, 128)
+        fresh1 = make_ctx_request(1, 128)
+        out = sched.schedule_request([fresh0, fresh1], set())
+
+        assert out.context_requests == []
+        assert sched._gpu_resume_pressure is False
+        assert mgr.prepare_context.call_count == 2
+        assert mgr.can_resume_fresh_cache.call_count == 1
+
+    def test_admitted_fresh_chunk_invalidates_cached_true_snapshot_before_later_failure(
+        self,
+    ) -> None:
+        """An admitted fresh chunk clears a cached True snapshot so a later failure latches pressure."""
+        can_resume = True
+
+        def prepare_fn(req: Mock, reuse_limit: int | None = None) -> bool:
+            return req.py_request_id == 1
+
+        def resize_fn(req: Mock, num_tokens: int) -> bool:
+            nonlocal can_resume
+            if req.py_request_id == 1:
+                can_resume = False
+            return True
+
+        mgr = make_kv_cache_manager(
+            has_cache_tier_below_gpu=True,
+            prepare_context_fn=prepare_fn,
+            resize_context_fn=resize_fn,
+        )
+        mgr.can_resume_fresh_cache.side_effect = lambda: can_resume
+        sched = make_scheduler(mgr, max_num_tokens=1024, ctx_chunk_config=(None, 64))
+
+        reqs = [make_ctx_request(i, 128) for i in range(4)]
+        out = sched.schedule_request(reqs, set())
+
+        assert ids(out.context_requests) == [1]
+        assert sched._gpu_resume_pressure is True
+        assert mgr.can_resume_fresh_cache.call_count == 2
+        assert mgr.prepare_context.call_count == 3
+
     def test_pipeline_parallel_below_threshold_failure_retries_every_pass(self) -> None:
         """Under pipeline parallelism, below-threshold failures retry on the next pass without backoff."""
         mgr = make_kv_cache_manager(
