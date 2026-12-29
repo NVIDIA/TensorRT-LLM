@@ -1034,6 +1034,36 @@ class TestRpcAsync:
             consumed.set()
         assert await asyncio.to_thread(stream_end.wait, 5)
 
+    def test_concurrent_close_stops_reader_before_join(self, monkeypatch):
+        # Suspend the first closer as soon as it releases the admission lock.
+        client = self.client
+        admission = client._call_lock
+        closed, resume = threading.Event(), threading.Event()
+
+        class Admission:
+
+            def __enter__(self):
+                admission.acquire()
+
+            def __exit__(self, *args):
+                pause = client._closed and not closed.is_set()
+                if pause:
+                    closed.set()
+                admission.release()
+                if pause:
+                    assert resume.wait(8)
+
+        monkeypatch.setattr(client, "_call_lock", Admission())
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            first = pool.submit(client.close)
+            try:
+                assert closed.wait(5)
+                client.close()
+                assert not client._loop_thread.is_alive()
+            finally:
+                resume.set()
+            first.result(timeout=5)
+
     @pytest.mark.asyncio
     async def test_close_preserves_frame_being_published(self, monkeypatch):
         entered, resume = threading.Event(), threading.Event()

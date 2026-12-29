@@ -18,12 +18,15 @@ import atexit
 import os
 import threading
 from concurrent.futures import Future
+from contextlib import aclosing
+from copy import copy
 from typing import TYPE_CHECKING, Callable, List, Optional
 
 from ..._torch.pyexecutor.llm_request import release_undelivered_response
 from ..._utils import nvtx_range_debug
 from ...executor.request import GenerationRequest
 from ...executor.rpc import RPCClient
+from ...executor.rpc.rpc_client import RPCNotSent
 from ...executor.rpc.rpc_common import RPCCancelled, get_unique_ipc_addr
 from ...executor.utils import EngineDeadError, ErrorResponse, RequestRejectedError, is_llm_response
 from ...logger import logger
@@ -45,16 +48,25 @@ def _release_rejected_inputs(request: GenerationRequest) -> None:
         return
     handles = mm._detach_handles() if mm is not None else []
     if handoff is not None:
-        handles.extend(handoff.multimodal_embedding_handles or ())
-        handles.extend((handoff.mrope_position_ids_handle, handoff.mrope_position_deltas_handle))
+        # The handoff can copy descriptors from multimodal inputs. Match them
+        # one for one, since distinct exports of a CPU view can also compare equal.
+        unmatched = handles.copy()
+        for handle in (
+            *(handoff.multimodal_embedding_handles or ()),
+            handoff.mrope_position_ids_handle,
+            handoff.mrope_position_deltas_handle,
+        ):
+            if handle is not None:
+                if handle in unmatched:
+                    unmatched.remove(handle)
+                else:
+                    handles.append(handle)
         handoff.multimodal_embedding_handles = None
         handoff.mrope_position_ids_handle = handoff.mrope_position_deltas_handle = None
     if handles:
         from ...executor.zmq_wire.tensor_handles import release_external_tensor_handle
 
-        # References to the same descriptor share an export. Equal descriptors
-        # can also come from independent exports of the same CPU tensor.
-        for handle in {id(h): h for h in handles if h is not None}.values():
+        for handle in {id(h): h for h in handles}.values():
             release_external_tensor_handle(handle)
 
 
@@ -147,7 +159,8 @@ class RpcExecutorMixin(_ExecutorBase):
             request,
             background_error_handler=self._handle_background_error,
             executor=self,
-            disaggregated_params=request.disaggregated_params,
+            # Output handles belong to this result, even if callers reuse settings.
+            disaggregated_params=copy(request.disaggregated_params),
             logprob_params=logprob_params,
         )
         with self._rpc_results_lock:
@@ -163,11 +176,12 @@ class RpcExecutorMixin(_ExecutorBase):
         try:
             with nvtx_range_debug("RPCExecutor.submit", color="green", category="Proxy"):
                 self.rpc_client.submit(request).remote(need_response=False)
-        except Exception:
-            # Delivery is uncertain. Drop the registration without reclaiming
-            # handles that may already belong to the worker.
+        except BaseException as error:
             with self._rpc_results_lock:
                 self._results.pop(request.id, None)
+            # After a possible send the worker may already own these handles.
+            if isinstance(error, RPCNotSent):
+                _release_rejected_inputs(request)
             raise
 
         return result
@@ -227,6 +241,15 @@ class RpcExecutorMixin(_ExecutorBase):
             logger.warning(f"Undeliverable response for client_id: {response.client_id}")
             release_undelivered_response(response)
 
+    @staticmethod
+    def _discard_responses(responses: list) -> None:
+        for batch in responses:
+            if isinstance(batch, list):
+                for response in batch:
+                    release_undelivered_response(response)
+            else:
+                release_undelivered_response(batch)
+
     async def _generic_fetch_loop_async(
         self, fetch_method_name: str, handler_method: Callable, method_name: str
     ):
@@ -241,10 +264,10 @@ class RpcExecutorMixin(_ExecutorBase):
             fetch_method = getattr(self.rpc_client, fetch_method_name)
             stream_end = getattr(self, "_stream_end", None)
             options = {"stream_end": stream_end} if stream_end is not None else {}
-            async for data in fetch_method().remote_streaming(**options):
-                # Dispatch a received batch even if shutdown raced with the read.
-                # The handler releases exports for requests that already ended.
-                handler_method(data)
+            async with aclosing(fetch_method().remote_streaming(**options)) as stream:
+                async for data in stream:
+                    # Dispatch a received batch even if shutdown raced with the read.
+                    handler_method(data)
         except RPCCancelled:
             if not self.doing_shutdown and not self._shutdown_event.is_set():
                 raise

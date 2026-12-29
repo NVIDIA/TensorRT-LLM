@@ -22,6 +22,7 @@ from ...executor import mpi_session as mpi
 from ...executor._load_balance_env import uses_collective_shutdown
 from ...executor.mpi_session import (MpiPoolSession, MpiSession,
                                      validate_session_world_size)
+from ...executor.rpc.rpc_client import StreamEnd
 from ...executor.rpc.rpc_common import RPCError, RPCTimeout
 from ...executor.rpc_worker import RpcCleanupError, RpcWorker
 from ...executor.utils import (EngineDeadError, PostprocWorkerConfig,
@@ -145,7 +146,7 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
         (get_stats, aget_stats, get_kv_events, aget_kv_events), not via streaming loops.
         """
         if self._uses_collective_shutdown():
-            self._stream_end = threading.Event()
+            self._stream_end = StreamEnd(self._discard_responses)
         tasks = [
             self._fetch_responses_loop_async,
         ]
@@ -543,11 +544,9 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
                     return
                 error = TimeoutError(
                     "Timed out draining RPC responses after cleanup failure")
-                self._stream_error = self._stream_error or error
+            # The reader may already hold a final that has no queue entry yet.
+            # Only the consumer can fail unmatched requests after that final.
             self.rpc_client._cancel_stream(end, error)
-            if not end.is_set(
-            ) and not self.rpc_client._has_pending_stream_data(end):
-                self._fail_pending_results()
 
         timer = threading.Timer(self._COLLECTIVE_SHUTDOWN_TIMEOUT_S, expire)
         timer.daemon = True
@@ -660,9 +659,8 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
             end = self._stream_end
             if end is None:
                 return failure
-            if self.rpc_client._has_pending_stream_data(end) or (
-                    self._stream_drain_error is None
-                    and not self._close_failed):
+            if (self._close_failed or self._stream_drain_error is None
+                    or self.rpc_client._has_pending_stream_data(end)):
                 # Cancellation follows real finals. Keep the consumer in
                 # charge of delivery, but never claim it finished dispatch.
                 return failure or TimeoutError(

@@ -11,7 +11,9 @@ for it forever (seen as 1800 s request timeouts in disaggregated serving).
 """
 
 import asyncio
+import atexit
 import importlib.util
+import os
 import threading
 import types
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -202,30 +204,68 @@ def test_rpc_proxy_cleanup_failure_keeps_retry_gate_and_resources_live(collectiv
     proxy.rpc_client.commit_shutdown.assert_called_once()
 
 
-def test_retryable_cleanup_bounds_missing_stream_end(collective_proxy):
-    proxy = collective_proxy
-    pending = proxy.submit(_request())
-    proxy.main_loop_thread = Mock()
-    proxy._stream_end = threading.Event()
-    proxy._COLLECTIVE_SHUTDOWN_TIMEOUT_S = 0.01
-    proxy.rpc_client._has_pending_stream_data.return_value = False
-    proxy.rpc_client.shutdown.return_value.remote.side_effect = [
-        RPCError("cleanup failed", cause=RpcCleanupError()),
-        None,
-    ]
-    with pytest.raises(RPCError, match="cleanup failed"):
-        proxy.shutdown()
-    with pytest.raises(EngineDeadError, match="Timed out"):
-        pending.result(timeout=5)
-    proxy.rpc_client.close.assert_not_called()
-    proxy.rpc_client.commit_shutdown.assert_not_called()
-    assert not proxy._stream_end.is_set()
+def test_retryable_cleanup_bounds_missing_stream_end(collective_proxy, monkeypatch):
+    from tensorrt_llm.executor.rpc import RPCClient
+    from tensorrt_llm.executor.rpc.rpc_common import RPCResponse, get_unique_ipc_addr
+    from tensorrt_llm.llmapi.engine_client import rpc_proxy_mixin
 
-    proxy.main_loop_thread.is_alive.return_value = False
-    proxy._response_loop_finished = True
-    with pytest.raises(TimeoutError, match="after cleanup failure"):
-        proxy.shutdown()
-    proxy.rpc_client.commit_shutdown.assert_called_once()
+    proxy = collective_proxy
+    first, pending = proxy.submit(_request()), proxy.submit(_request())
+    final = ErrorResponse(1, "engine stopped", 1)
+    late = ErrorResponse(2, "late", 2)
+    dispose = Mock()
+    monkeypatch.setattr(rpc_proxy_mixin, "release_undelivered_response", dispose)
+    entered, resume = threading.Event(), threading.Event()
+    shutdown = Mock(side_effect=[RPCError("cleanup failed", cause=RpcCleanupError()), None, None])
+    monkeypatch.setattr(proxy, "_shutdown_call", shutdown)
+    with RPCClient(get_unique_ipc_addr(), hmac_key=os.urandom(32)) as client:
+        proxy.rpc_client = client
+        publish = client._handle_streaming_response
+
+        async def send(request):
+            def deliver(response):
+                publish(
+                    RPCResponse(
+                        request.request_id,
+                        result=[response],
+                        is_streaming=True,
+                        stream_status="data",
+                    )
+                )
+
+            # The reader received a final. Delay publication until the timer returns.
+            entered.set()
+            assert resume.wait(8)
+            deliver(final)
+            client._loop.call_soon(deliver, late)
+
+        monkeypatch.setattr(client._client_socket, "put_async", send)
+        proxy._setup_mainloop_with_tasks()
+        atexit.unregister(proxy.shutdown)
+        try:
+            assert entered.wait(5)
+            proxy._COLLECTIVE_SHUTDOWN_TIMEOUT_S = 0.01
+            with pytest.raises(RPCError, match="cleanup failed"):
+                proxy.shutdown()
+            proxy._retry_timer.join(5)
+            assert not proxy._retry_timer.is_alive()
+        finally:
+            resume.set()
+        assert first.queue.get(timeout=5) == final
+        with pytest.raises(EngineDeadError, match="Timed out"):
+            pending.result(timeout=5)
+        proxy.main_loop_thread.join(5)
+        assert not proxy.main_loop_thread.is_alive()
+        assert not proxy._stream_end.is_set()
+        assert not client._closed
+        with pytest.raises(TimeoutError, match="after cleanup failure"):
+            proxy.shutdown()
+        assert [call.args[0] for call in shutdown.call_args_list] == [
+            "shutdown",
+            "shutdown",
+            "commit_shutdown",
+        ]
+    dispose.assert_called_once_with(late)
 
 
 @pytest.mark.parametrize("outcome", ["success", "timeout", "disconnect"])
@@ -330,8 +370,8 @@ def test_collective_deadline_retires_session(collective_proxy, stall, monkeypatc
     monkeypatch.setattr(rpc_proxy, "wait", Mock(side_effect=AssertionError("expired deadline")))
     proxy._COLLECTIVE_SHUTDOWN_TIMEOUT_S = 0
     complete = proxy.rpc_client._control_future.side_effect
-    proxy.rpc_client._control_future.side_effect = (
-        lambda method, timeout: control if method == stall else complete(method, timeout)
+    proxy.rpc_client._control_future.side_effect = lambda method, timeout: (
+        control if method == stall else complete(method, timeout)
     )
     with pytest.raises(TimeoutError if stall == "exit" else RPCTimeout, match=stall):
         proxy.shutdown()
@@ -541,8 +581,8 @@ def test_collective_shutdown_drains_worker_stream_before_commit(
             worker._response_queue.put(batch)
         return batch
 
-    engine.await_responses.side_effect = (
-        lambda **kw: [final] if engine.shutdown_event.wait(0.01) else []
+    engine.await_responses.side_effect = lambda **kw: (
+        [final] if engine.shutdown_event.wait(0.01) else []
     )
     worker._await_response_helper.process_and_handle_responses.side_effect = dispatch
 
