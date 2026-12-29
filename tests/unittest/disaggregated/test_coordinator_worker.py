@@ -896,7 +896,7 @@ def fleet_server_env(tmp_path):
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("fleet_server_env")
 async def test_fleet_negotiates_local_generation_on_start_and_refresh(monkeypatch):
-    from tensorrt_llm.commands import serve
+    from tensorrt_llm.commands.serve_cli import _disagg_fleet as fleet
 
     with (
         _FakeWorker() as ctx,
@@ -909,10 +909,10 @@ async def test_fleet_negotiates_local_generation_on_start_and_refresh(monkeypatc
             monkeypatch.setenv("TRTLLM_DISAGG_CONFIG_FILE", "test.yaml")
             monkeypatch.setenv("TRTLLM_DISAGG_COORDINATOR_URL", coord.url)
             monkeypatch.setenv("TRTLLM_DISAGG_LOCAL_GENERATION", "1")
-            monkeypatch.setattr(serve, "parse_disagg_config_file", lambda _: config)
+            monkeypatch.setattr(fleet, "parse_disagg_config_file", lambda _: config)
             # The coordinator runs in a thread here. Model the worker's parent PID.
             with patch.object(coordinator_module, "getppid", return_value=os.getpid()) as parent:
-                client = serve._build_disagg_server_from_env()._coordinator
+                client = fleet._build_disagg_server_from_env()._coordinator
                 assert isinstance(client, CoordinatorClient)
                 router = client.gen_router
                 assert isinstance(router, CoordinatorDelegatingRouter)
@@ -953,7 +953,7 @@ async def test_fleet_negotiates_local_generation_on_start_and_refresh(monkeypatc
 @pytest.mark.usefixtures("fleet_server_env")
 @pytest.mark.parametrize("mode", ["constructor", "external", "tcp", "default"])
 async def test_unowned_or_disabled_fleet_consults_replacement(monkeypatch, mode):
-    from tensorrt_llm.commands import serve
+    from tensorrt_llm.commands.serve_cli import _disagg_fleet as fleet
     from tensorrt_llm.serve.openai_disagg_server import OpenAIDisaggServer
 
     config = _make_config([], ["gen:8000"], "round_robin", "load_balancing")
@@ -963,7 +963,8 @@ async def test_unowned_or_disabled_fleet_consults_replacement(monkeypatch, mode)
         config.disagg_coordinator_url = url
     monkeypatch.setenv("TRTLLM_DISAGG_CONFIG_FILE", "test.yaml")
     monkeypatch.setenv("TRTLLM_DISAGG_COORDINATOR_URL", url)
-    monkeypatch.setattr(serve, "parse_disagg_config_file", lambda _: config)
+    if mode != "constructor":
+        monkeypatch.setattr(fleet, "parse_disagg_config_file", lambda _: config)
     if mode == "default":
         monkeypatch.delenv("TRTLLM_DISAGG_LOCAL_GENERATION", raising=False)
     else:
@@ -971,7 +972,7 @@ async def test_unowned_or_disabled_fleet_consults_replacement(monkeypatch, mode)
     server = (
         OpenAIDisaggServer(config, coordinator_url=url)
         if mode == "constructor"
-        else serve._build_disagg_server_from_env()
+        else fleet._build_disagg_server_from_env()
     )
     client = server._coordinator
     assert isinstance(client, CoordinatorClient)
