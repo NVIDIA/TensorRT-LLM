@@ -298,7 +298,7 @@ class ZmqControlClient:
         self._timed_out_start_profile_ids: set[int] = set()
         self._late_stop_profile_error: str | None = None
 
-    def fail(self, error: Callable[[], Exception]) -> None:
+    def _on_worker_error(self, error: Callable[[], Exception]) -> None:
         """Interrupt polling on the socket thread and reject subsequent calls."""
         with self._lock:
             self._terminal_error = error

@@ -123,7 +123,7 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
                                 break
                 return EngineDeadError(error) if error is not None else None
 
-        self.rpc_client.call_error = control_error
+        self.rpc_client._call_error = control_error
 
     def _setup_mainloop_with_tasks(self):
         """Setup mainloop with tasks needed for RpcProxy.

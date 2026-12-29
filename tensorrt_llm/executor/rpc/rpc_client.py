@@ -89,7 +89,7 @@ class RPCClient:
     """
 
     _terminal_error: Callable[[], Exception] | None = None
-    call_error: Callable[[str], Exception | None] | None = None
+    _call_error: Callable[[str], Exception | None] | None = None
 
     def __init__(self,
                  address: str,
@@ -153,7 +153,7 @@ class RPCClient:
         logger_debug(
             f"[client] RPC Client initialized. Connected to {self._address}")
 
-    def fail(self, error: Callable[[], Exception]) -> None:
+    def _on_worker_error(self, error: Callable[[], Exception]) -> None:
         """Reject new RPCs and wake callers when the remote worker exits."""
         with self._call_lock:
             if self._terminal_error is not None or self._closed:
@@ -610,7 +610,7 @@ class RPCClient:
         nvtx_mark_debug(f"RPC.sync.{method_name}",
                         color="green",
                         category="RPC")
-        check_error = self.call_error
+        check_error = self._call_error
         if check_error and (error := check_error(method_name)):
             raise error
         with self._call_lock:

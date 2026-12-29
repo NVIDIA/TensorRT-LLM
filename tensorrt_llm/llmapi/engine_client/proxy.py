@@ -1060,7 +1060,7 @@ class GenerationExecutorProxy(GenerationExecutor):
                                    None), self._proto_admin_client,
                            self._proto_control_client):
                 if client is not None:
-                    client.fail(lambda: EngineDeadError(error))
+                    client._on_worker_error(lambda: EngineDeadError(error))
             # Snapshot to avoid mutation-during-iteration; deduplicate across
             # both concurrent mapping transitions and subsequent shutdown().
             self._fail_results_once(pending_results,
