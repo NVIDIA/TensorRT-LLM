@@ -1,5 +1,5 @@
 diff --git a/mooncake-store/include/local_ssd/manager.h b/mooncake-store/include/local_ssd/manager.h
-index df6a5576..a24c9b5e 100644
+index df6a5576..dd9bf391 100644
 --- a/mooncake-store/include/local_ssd/manager.h
 +++ b/mooncake-store/include/local_ssd/manager.h
 @@ -11,6 +11,7 @@
@@ -10,7 +10,19 @@ index df6a5576..a24c9b5e 100644
  #include "mutex.h"
  #include "tenant_id.h"
  #include "types.h"
-@@ -35,6 +36,11 @@ class LocalSsdTaskMailbox {
+@@ -21,7 +22,10 @@ class LocalSsdTaskMailbox {
+    public:
+     explicit LocalSsdTaskMailbox(bool enable_offloading);
+ 
+-    ErrorCode EnqueueOffload(OffloadTaskItem task, size_t limit);
++    // `accepted`, when given, is incremented under the mailbox lock once the
++    // task is queued, so a removal that takes the task finds it counted.
++    ErrorCode EnqueueOffload(OffloadTaskItem task, size_t limit,
++                             std::atomic<int64_t>* accepted = nullptr);
+     std::vector<OffloadTaskItem> SetOffloadingAndTakePending(bool enabled);
+     bool RemoveOffload(const TenantId& tenant_id, std::string_view key);
+ 
+@@ -35,6 +39,11 @@ class LocalSsdTaskMailbox {
      void RequestRemoveAll();
      bool ConsumeRemoveAll();
  
@@ -22,7 +34,7 @@ index df6a5576..a24c9b5e 100644
     private:
      mutable Mutex mutex_;
      bool enable_offloading_ GUARDED_BY(mutex_);
-@@ -107,6 +113,65 @@ class LocalSsdManager {
+@@ -107,6 +116,68 @@ class LocalSsdManager {
  
      void Clear();
  
@@ -35,7 +47,8 @@ index df6a5576..a24c9b5e 100644
 +    // capacity, picked with probability proportional to its free bytes
 +    // (seed in [0, 2^64) selects the point), so hot owners fill at an equal
 +    // pace. nullopt when every hot client is full or refusing.
-+    // [ColdPlace] page_bytes > 0: room also subtracts outstanding x page_bytes.
++    // [ColdPlace] page_bytes > 0: room also subtracts the queued pages and this
++    // one, (outstanding + 1) x page_bytes.
 +    std::optional<UUID> PickHotTarget(uint64_t seed, double max_ratio,
 +                                      int64_t page_bytes = 0) const;
 +    // [FullRedir] the cold client that accepts offloads with the most room
@@ -67,13 +80,15 @@ index df6a5576..a24c9b5e 100644
 +    std::string QueueSummary() const;
 +
 +    // [ColdPlace] cold clients that accept offloads, have room below
-+    // max_ratio after their outstanding pages (outstanding x page_bytes) and
++    // max_ratio after their queued pages and this one ((outstanding + 1) x
++    // page_bytes) and
 +    // mailbox pending below max_pending. `prefer` first when it qualifies,
 +    // then fewest outstanding, then most room.
 +    std::vector<UUID> ColdCandidates(const std::optional<UUID>& prefer,
 +                                     double max_ratio, size_t max_pending,
 +                                     int64_t page_bytes) const;
-+    // [ColdPlace] (used + outstanding x page_bytes) / capacity (0 unknown).
++    // [ColdPlace] (used + (outstanding + 1) x page_bytes) / capacity: the
++    // fill once the queued pages and this one land (0 unknown).
 +    double ProjectedFillRatio(const UUID& client_id, int64_t page_bytes) const;
 +    // [ColdPlace] hot fleet fill = sum used / sum (max_ratio x capacity) over
 +    // hot clients that report a capacity (0 when none).
@@ -88,7 +103,7 @@ index df6a5576..a24c9b5e 100644
     private:
      struct ClientRecord {
          explicit ClientRecord(bool enable_offloading)
-@@ -118,8 +183,20 @@ class LocalSsdManager {
+@@ -118,8 +189,20 @@ class LocalSsdManager {
          mutable Mutex stats_mutex;
          int64_t total_capacity_bytes GUARDED_BY(stats_mutex){0};
          std::atomic<int64_t> used_bytes{0};
@@ -127,7 +142,7 @@ index 4fc7e6f5..c71a2557 100644
                             int64_t ssd_total_capacity_bytes)
          -> tl::expected<void, ErrorCode>;
 diff --git a/mooncake-store/src/local_ssd/manager.cpp b/mooncake-store/src/local_ssd/manager.cpp
-index add47977..f03ea39c 100644
+index add47977..91241452 100644
 --- a/mooncake-store/src/local_ssd/manager.cpp
 +++ b/mooncake-store/src/local_ssd/manager.cpp
 @@ -1,6 +1,10 @@
@@ -141,7 +156,25 @@ index add47977..f03ea39c 100644
  #include <iterator>
  #include <mutex>
  #include <utility>
-@@ -217,13 +221,378 @@ bool LocalSsdManager::AdjustUsedBytes(const UUID& client_id, int64_t delta) {
+@@ -11,7 +15,8 @@ LocalSsdTaskMailbox::LocalSsdTaskMailbox(bool enable_offloading)
+     : enable_offloading_(enable_offloading) {}
+ 
+ ErrorCode LocalSsdTaskMailbox::EnqueueOffload(OffloadTaskItem task,
+-                                              size_t limit) {
++                                              size_t limit,
++                                              std::atomic<int64_t>* accepted) {
+     MutexLocker lock(&mutex_);
+     if (!enable_offloading_) {
+         return ErrorCode::UNABLE_OFFLOADING;
+@@ -23,6 +28,7 @@ ErrorCode LocalSsdTaskMailbox::EnqueueOffload(OffloadTaskItem task,
+     if (!pending_offloads_.emplace(std::move(index), std::move(task)).second) {
+         return ErrorCode::OBJECT_ALREADY_EXISTS;
+     }
++    if (accepted) accepted->fetch_add(1, std::memory_order_relaxed);
+     return ErrorCode::OK;
+ }
+ 
+@@ -217,13 +223,385 @@ bool LocalSsdManager::AdjustUsedBytes(const UUID& client_id, int64_t delta) {
      return true;
  }
  
@@ -183,6 +216,17 @@ index add47977..f03ea39c 100644
 +    while (!v.compare_exchange_weak(cur, cur > n ? cur - n : 0,
 +                                    std::memory_order_relaxed)) {
 +    }
++}
++
++// [ColdPlace] fill once the queued pages and the incoming one land. The
++// projected-fill gate and the target selectors share it, so an owner the gate
++// sends away is never picked as a target for the same page.
++double FillAfter(int64_t used, int64_t outstanding, int64_t page_bytes,
++                 int64_t capacity) {
++    return (static_cast<double>(used) +
++            static_cast<double>(std::max<int64_t>(0, outstanding) + 1) *
++                static_cast<double>(std::max<int64_t>(0, page_bytes))) /
++           static_cast<double>(capacity);
 +}
 +}  // namespace
 +
@@ -320,14 +364,17 @@ index add47977..f03ea39c 100644
 +            !Serving(record)) {
 +            continue;
 +        }
-+        double room =
-+            max_ratio * static_cast<double>(capacity) -
-+            static_cast<double>(record.used_bytes.load(std::memory_order_relaxed));
++        const int64_t used = record.used_bytes.load(std::memory_order_relaxed);
++        double room = max_ratio * static_cast<double>(capacity) -
++                      static_cast<double>(used);
 +        if (page_bytes > 0) {
-+            // [ColdPlace] queued pages land too: count them against the room.
-+            room -= static_cast<double>(std::max<int64_t>(
-+                        0, record.outstanding.load(std::memory_order_relaxed))) *
-+                    static_cast<double>(page_bytes);
++            // [ColdPlace] queued pages and this one land too.
++            const double after =
++                FillAfter(used, record.outstanding.load(std::memory_order_relaxed),
++                          page_bytes, capacity);
++            room = after < max_ratio
++                       ? (max_ratio - after) * static_cast<double>(capacity)
++                       : 0.0;
 +        }
 +        if (room > 0.0) {
 +            free_bytes[i] = room;
@@ -411,11 +458,11 @@ index add47977..f03ea39c 100644
 +        }
 +        const int64_t out =
 +            std::max<int64_t>(0, r.outstanding.load(std::memory_order_relaxed));
-+        const double room =
-+            max_ratio * static_cast<double>(capacity) -
-+            static_cast<double>(r.used_bytes.load(std::memory_order_relaxed)) -
-+            static_cast<double>(out) * static_cast<double>(std::max<int64_t>(0, page_bytes));
-+        if (room <= 0.0) continue;
++        const double after = FillAfter(
++            r.used_bytes.load(std::memory_order_relaxed), out, page_bytes,
++            capacity);
++        if (after >= max_ratio) continue;
++        const double room = (max_ratio - after) * static_cast<double>(capacity);
 +        if (r.mailbox.PendingOffloadCount() >= max_pending) continue;
 +        cands.push_back({client.client_id,
 +                         prefer.has_value() && client.client_id == *prefer, out,
@@ -444,12 +491,9 @@ index add47977..f03ea39c 100644
 +        capacity = r.total_capacity_bytes;
 +    }
 +    if (capacity <= 0) return 0.0;
-+    const double used =
-+        static_cast<double>(r.used_bytes.load(std::memory_order_relaxed)) +
-+        static_cast<double>(std::max<int64_t>(
-+            0, r.outstanding.load(std::memory_order_relaxed))) *
-+            static_cast<double>(std::max<int64_t>(0, page_bytes));
-+    return used / static_cast<double>(capacity);
++    return FillAfter(r.used_bytes.load(std::memory_order_relaxed),
++                     r.outstanding.load(std::memory_order_relaxed), page_bytes,
++                     capacity);
 +}
 +
 +double LocalSsdManager::HotFleetFill(double max_ratio) const {
@@ -512,16 +556,12 @@ index add47977..f03ea39c 100644
          return ErrorCode::SEGMENT_NOT_FOUND;
      }
 -    return client->record->mailbox.EnqueueOffload(std::move(task), limit);
-+    const ErrorCode err =
-+        client->record->mailbox.EnqueueOffload(std::move(task), limit);
-+    if (err == ErrorCode::OK) {
-+        client->record->outstanding.fetch_add(1, std::memory_order_relaxed);
-+    }
-+    return err;
++    return client->record->mailbox.EnqueueOffload(std::move(task), limit,
++                                                   &client->record->outstanding);
  }
  
  tl::expected<std::vector<OffloadTaskItem>, ErrorCode>
-@@ -233,14 +602,26 @@ LocalSsdManager::SetOffloadingAndTakePending(const UUID& client_id,
+@@ -233,14 +611,26 @@ LocalSsdManager::SetOffloadingAndTakePending(const UUID& client_id,
      if (!client) {
          return tl::unexpected(ErrorCode::SEGMENT_NOT_FOUND);
      }
@@ -550,7 +590,7 @@ index add47977..f03ea39c 100644
  }
  
  size_t LocalSsdManager::RemoveOffloadFromAll(const TenantId& tenant_id,
-@@ -248,7 +629,10 @@ size_t LocalSsdManager::RemoveOffloadFromAll(const TenantId& tenant_id,
+@@ -248,7 +638,10 @@ size_t LocalSsdManager::RemoveOffloadFromAll(const TenantId& tenant_id,
      auto clients = SnapshotClients();
      size_t removed = 0;
      for (auto& client : clients) {
@@ -562,7 +602,7 @@ index add47977..f03ea39c 100644
      }
      return removed;
  }
-@@ -292,6 +676,7 @@ bool LocalSsdManager::CancelOffloadsIfAllPending(
+@@ -292,6 +685,7 @@ bool LocalSsdManager::CancelOffloadsIfAllPending(
      }
      for (auto& client : clients) {
          client.record->mailbox.pending_offloads_.erase(index);
@@ -1374,3 +1414,47 @@ index e3b5960e..fe56a0f3 100644
      const bool made_progress = report.MadeProgress() || released_discarded > 0;
      if (allocation_pressure && !report.stopped && !made_progress &&
          report.filed > 0) {
+diff --git a/mooncake-store/tests/local_ssd/local_ssd_test.cpp b/mooncake-store/tests/local_ssd/local_ssd_test.cpp
+index afb496df..ded29fc7 100644
+--- a/mooncake-store/tests/local_ssd/local_ssd_test.cpp
++++ b/mooncake-store/tests/local_ssd/local_ssd_test.cpp
+@@ -163,6 +163,39 @@ TEST(LocalSsdManagerTest, ManagesRegistrationCapacityAndUsage) {
+     EXPECT_FALSE(manager.AdjustUsedBytes(client, 1));
+ }
+ 
++TEST(LocalSsdManagerTest, ProjectedFillCountsQueuedAndIncomingPages) {
++    constexpr int64_t kMiB = 1 << 20;
++    LocalSsdManager manager;
++    UUID client{5, 6};
++    ASSERT_TRUE(manager.RegisterClient(client, true) == ErrorCode::OK);
++    ASSERT_TRUE(manager.ReportCapacity(client, 1000 * kMiB).has_value());
++    ASSERT_TRUE(manager.AdjustUsedBytes(client, 960 * kMiB));
++    // The incoming page counts: 990 / 1000 passes a 0.97 mark, 965 does not.
++    EXPECT_DOUBLE_EQ(manager.ProjectedFillRatio(client, 30 * kMiB), 0.99);
++    EXPECT_DOUBLE_EQ(manager.ProjectedFillRatio(client, 5 * kMiB), 0.965);
++    // A queued page counts once; a refused duplicate does not count.
++    ASSERT_TRUE(manager.EnqueueOffload(client, Offload("t", "k", 1), 10) ==
++                ErrorCode::OK);
++    ASSERT_TRUE(manager.EnqueueOffload(client, Offload("t", "k", 1), 10) ==
++                ErrorCode::OBJECT_ALREADY_EXISTS);
++    EXPECT_DOUBLE_EQ(manager.ProjectedFillRatio(client, 5 * kMiB), 0.97);
++    ASSERT_TRUE(manager.RemoveOffload(client, TenantId("t"), "k"));
++    EXPECT_DOUBLE_EQ(manager.ProjectedFillRatio(client, 5 * kMiB), 0.965);
++    // Placement asks for room for the incoming page too.
++    EXPECT_TRUE(manager.PickHotTarget(0, 0.97, 5 * kMiB).has_value());
++    EXPECT_FALSE(manager.PickHotTarget(0, 0.97, 30 * kMiB).has_value());
++    manager.SetCold(client, true);
++    EXPECT_EQ(manager.ColdCandidates(std::nullopt, 0.97, 10, 5 * kMiB).size(), 1u);
++    EXPECT_TRUE(manager.ColdCandidates(std::nullopt, 0.97, 10, 30 * kMiB).empty());
++    // At the exact cutoff the gate fires and no selector takes the owner.
++    UUID edge{7, 8};
++    ASSERT_TRUE(manager.RegisterClient(edge, true) == ErrorCode::OK);
++    ASSERT_TRUE(manager.ReportCapacity(edge, 17000 * kMiB).has_value());
++    ASSERT_TRUE(manager.AdjustUsedBytes(edge, 15904 * kMiB));
++    EXPECT_GE(manager.ProjectedFillRatio(edge, 8 * kMiB), 0.936);
++    EXPECT_FALSE(manager.PickHotTarget(0, 0.936, 8 * kMiB).has_value());
++}
++
+ TEST(LocalSsdManagerTest, UnregisterSerializesWithConcurrentOperations) {
+     LocalSsdManager manager;
+     UUID client{3, 4};

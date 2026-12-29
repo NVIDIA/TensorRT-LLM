@@ -1,5 +1,5 @@
 diff --git a/mooncake-store/include/offset_allocator/offset_allocator.h b/mooncake-store/include/offset_allocator/offset_allocator.h
-index 268de752..156a0945 100644
+index 268de752..f2002249 100644
 --- a/mooncake-store/include/offset_allocator/offset_allocator.h
 +++ b/mooncake-store/include/offset_allocator/offset_allocator.h
 @@ -24,10 +24,13 @@ using NodeIndex = uint32;
@@ -19,6 +19,15 @@ index 268de752..156a0945 100644
  static constexpr uint32 NUM_LEAF_BINS = NUM_TOP_BINS * BINS_PER_LEAF;
  
  struct OffsetAllocation {
+@@ -126,7 +129,7 @@ std::ostream& operator<<(std::ostream& os,
+ 
+ // Wrapper class for __Allocator, it 1) supports thread-safe allocation and
+ // deallocation, 2) supports creating a buffer or allocating a memory region
+-// that is larger than the largest bin size (3.75GB). The __allocator class is
++// that is larger than the largest bin size (3.875 GiB). The __allocator class is
+ // also optimized to:
+ // 1) round up the allocated size to a bin size. This will a) slightly decrease
+ // the memory utilization ratio in general cases, b) makes no difference when
 @@ -282,7 +285,7 @@ class __Allocator {
      uint32 m_freeStorage;
  
@@ -82,3 +91,98 @@ index cfe526e3..ab8aaf34 100644
  
              // All leaf bins empty?
              if (m_usedBins[topBinIndex] == 0) {
+diff --git a/mooncake-store/tests/offset_allocator_test.cpp b/mooncake-store/tests/offset_allocator_test.cpp
+index 6bb6cabe..94a192a5 100644
+--- a/mooncake-store/tests/offset_allocator_test.cpp
++++ b/mooncake-store/tests/offset_allocator_test.cpp
+@@ -11,53 +11,26 @@
+ #include <map>
+ #include <memory>
+ #include <random>
++#include <vector>
+ 
+ namespace mooncake::offset_allocator {
+ 
+-// 240 bins, according to https://github.com/sebbbi/OffsetAllocator
+-constexpr uint32 NUM_BINS = 240;
+-const uint32 bin_sizes[] = {
+-    0,          1,          2,          3,          4,          5,
+-    6,          7,          8,          9,          10,         11,
+-    12,         13,         14,         15,         16,         18,
+-    20,         22,         24,         26,         28,         30,
+-    32,         36,         40,         44,         48,         52,
+-    56,         60,         64,         72,         80,         88,
+-    96,         104,        112,        120,        128,        144,
+-    160,        176,        192,        208,        224,        240,
+-    256,        288,        320,        352,        384,        416,
+-    448,        480,        512,        576,        640,        704,
+-    768,        832,        896,        960,        1024,       1152,
+-    1280,       1408,       1536,       1664,       1792,       1920,
+-    2048,       2304,       2560,       2816,       3072,       3328,
+-    3584,       3840,       4096,       4608,       5120,       5632,
+-    6144,       6656,       7168,       7680,       8192,       9216,
+-    10240,      11264,      12288,      13312,      14336,      15360,
+-    16384,      18432,      20480,      22528,      24576,      26624,
+-    28672,      30720,      32768,      36864,      40960,      45056,
+-    49152,      53248,      57344,      61440,      65536,      73728,
+-    81920,      90112,      98304,      106496,     114688,     122880,
+-    131072,     147456,     163840,     180224,     196608,     212992,
+-    229376,     245760,     262144,     294912,     327680,     360448,
+-    393216,     425984,     458752,     491520,     524288,     589824,
+-    655360,     720896,     786432,     851968,     917504,     983040,
+-    1048576,    1179648,    1310720,    1441792,    1572864,    1703936,
+-    1835008,    1966080,    2097152,    2359296,    2621440,    2883584,
+-    3145728,    3407872,    3670016,    3932160,    4194304,    4718592,
+-    5242880,    5767168,    6291456,    6815744,    7340032,    7864320,
+-    8388608,    9437184,    10485760,   11534336,   12582912,   13631488,
+-    14680064,   15728640,   16777216,   18874368,   20971520,   23068672,
+-    25165824,   27262976,   29360128,   31457280,   33554432,   37748736,
+-    41943040,   46137344,   50331648,   54525952,   58720256,   62914560,
+-    67108864,   75497472,   83886080,   92274688,   100663296,  109051904,
+-    117440512,  125829120,  134217728,  150994944,  167772160,  184549376,
+-    201326592,  218103808,  234881024,  251658240,  268435456,  301989888,
+-    335544320,  369098752,  402653184,  436207616,  469762048,  503316480,
+-    536870912,  603979776,  671088640,  738197504,  805306368,  872415232,
+-    939524096,  1006632960, 1073741824, 1207959552, 1342177280, 1476395008,
+-    1610612736, 1744830464, 1879048192, 2013265920, 2147483648, 2415919104,
+-    2684354560, 2952790016, 3221225472, 3489660928, 3758096384, 4026531840,
+-};
++// Bin sizes of the SmallFloat size classes for MANTISSA_BITS (240 bins for 3
++// bits, 464 for 4), as in https://github.com/sebbbi/OffsetAllocator: every
++// size class whose value fits uint32.
++const std::vector<uint32> bin_sizes = [] {
++    std::vector<uint32> sizes;
++    for (uint64_t i = 0;; ++i) {
++        const uint64_t exp = i >> MANTISSA_BITS;
++        const uint64_t mantissa = i & ((1u << MANTISSA_BITS) - 1);
++        const uint64_t value =
++            exp == 0 ? mantissa
++                     : (mantissa | (1u << MANTISSA_BITS)) << (exp - 1);
++        if (value > std::numeric_limits<uint32>::max()) return sizes;
++        sizes.push_back(static_cast<uint32>(value));
++    }
++}();
++const uint32 NUM_BINS = static_cast<uint32>(bin_sizes.size());
+ 
+ // Forward declaration
+ class AllocatorWrapper;
+@@ -724,9 +697,18 @@ TEST_F(OffsetAllocatorTest, FastFailMatchesAllocatorAcrossBinBoundaries) {
+     }
+ }
+ 
++TEST_F(OffsetAllocatorTest, FourMantissaBitsMakeSeventeenASizeClass) {
++    ASSERT_EQ(NUM_BINS, 464u);
++    EXPECT_EQ(bin_sizes[17], 17u);  // 18 with three mantissa bits
++    EXPECT_EQ(bin_sizes[NUM_BINS - 1], 4160749568u);  // 0b11111 << 27
++    auto allocator = OffsetAllocator::create(0, 17, 8, 8);
++    EXPECT_EQ(allocator->getLargestFreeRegion(), 17u);
++    EXPECT_TRUE(allocator->allocate(17).has_value());
++}
++
+ TEST_F(OffsetAllocatorTest, FastFailMatchesAllocatorWithMultipliers) {
+     constexpr uint32 MAX_ALLOCS = 8;
+-    constexpr uint32 PREVIOUS_BIN_INDEX = NUM_BINS - 2;
++    const uint32 PREVIOUS_BIN_INDEX = NUM_BINS - 2;
+     const uint64_t INTERNAL_CAPACITY =
+         static_cast<uint64_t>(bin_sizes[NUM_BINS - 1]) - 1;
+ 
