@@ -22,6 +22,8 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionRuntimeFeatures,
 )
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+from tensorrt_llm._torch.attention.metadata.batch_inputs import BatchInputs, SpecStepInputs
+from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
 from tensorrt_llm._torch.distributed import Distributed, allgather
 from tensorrt_llm._torch.host_completion import host_completion_event
 from tensorrt_llm._torch.host_staging import HostUploader
@@ -65,9 +67,11 @@ from tensorrt_llm._torch.pyexecutor.steady_spec_prepare import (
     steady_glue_enabled,
 )
 from tensorrt_llm._torch.speculative import SpecMetadata, get_num_extra_kv_tokens
+from tensorrt_llm._torch.speculative.dflash import ContextDraft, DFlashSpecMetadata
 from tensorrt_llm._torch.speculative.dspark import DSparkSpecMetadata
 from tensorrt_llm._torch.speculative.interface import (
     INVALID_PROMPT_LOOKAHEAD_TOKEN,
+    SpecWorkerBase,
     get_force_num_accepted_tokens_float,
 )
 from tensorrt_llm._torch.speculative.ragged_helpers import ragged_gather_index_lists
@@ -100,6 +104,7 @@ from ...lora import LoraParamBuilder
 from ...multimodal import MultimodalItemScheduler, slice_attached_embedding
 from ..common import (
     apply_position_id_offset,
+    get_adp_token_counts,
     get_all_rank_num_tokens,
     get_all_rank_num_tokens_and_contexts,
     get_position_id_offset,
@@ -107,6 +112,7 @@ from ..common import (
     get_top_level_model,
     pad_input_tokens,
     prepare_multimodal_indices,
+    set_adp_token_counts,
     ship_multimodal_indices,
     token_model_inputs,
 )
@@ -486,6 +492,7 @@ class DecoderInputPreparer:
     step_contexts: list[int] | None = None
     # The final one-token context requests the step prepared last runs as decode-graph rows.
     promoted_contexts = 0
+    _context_draft: ContextDraft | None = None
 
     def __init__(
         self,
@@ -794,7 +801,7 @@ class DecoderInputPreparer:
                 ),
                 cols,
             )
-        counts = attn_metadata.get_adp_token_counts()
+        counts = get_adp_token_counts(attn_metadata)
         if self.mapping.has_cp_helix():
             counts = [math.ceil(count / self.mapping.cp_size) for count in counts]
         runner = self.cuda_graph_runner
@@ -823,7 +830,7 @@ class DecoderInputPreparer:
             cols = [[value] * self.mapping.tp_size for value in (*counts, *spec_counts, *extra)]
         if extra:
             self.step_contexts = cols.pop()
-        return (attn_metadata.set_adp_token_counts(cols[: len(counts)]), cols[len(counts) :])
+        return (set_adp_token_counts(attn_metadata, cols[: len(counts)]), cols[len(counts) :])
 
     def record_cached_kv_tokens_per_req(
         self,
@@ -1476,6 +1483,7 @@ class DecoderInputPreparer:
         enable_spec_decode: bool,
         runtime_draft_len: int,
         is_dummy: bool,
+        trtllm_gen_jit_warmup: bool = False,
         gather_context_logits: bool = False,
     ) -> PreparedInputs:
         """Prepare decoder model inputs for one step.
@@ -1538,28 +1546,43 @@ class DecoderInputPreparer:
         spec_config = self._config.spec_config if enable_spec_decode else None
         runtime_draft_len = resolve_runtime_draft_len(spec_config, runtime_draft_len)
 
-        steady_mtp = self._steady_mtp if enable_spec_decode else None
+        # The fast paths below advance the previous step's metadata in place.
+        # Metadata v2 runs prepare() on every step.
+        uses_metadata_v2 = isinstance(attn_metadata, TrtllmCoreMetadata)
+        steady_mtp = self._steady_mtp if enable_spec_decode and not uses_metadata_v2 else None
         if not enable_spec_decode and self._steady_mtp is not None:
             # A non-speculative step can overwrite the record's shared graph buffers.
             self._steady_mtp.invalidate()
 
-        fast_inputs = self._prepare_inputs_fast_path(
-            scheduled_requests,
-            kv_cache_manager,
-            attn_metadata,
-            new_tokens_device,
-            next_draft_tokens_device,
-            resource_manager,
-            promoted_context_request_ids=promoted_context_request_ids,
-            enable_spec_decode=enable_spec_decode,
+        fast_inputs = (
+            None
+            if uses_metadata_v2
+            else self._prepare_inputs_fast_path(
+                scheduled_requests,
+                kv_cache_manager,
+                attn_metadata,
+                new_tokens_device,
+                next_draft_tokens_device,
+                resource_manager,
+                promoted_context_request_ids=promoted_context_request_ids,
+                enable_spec_decode=enable_spec_decode,
+            )
         )
         if fast_inputs is not None:
             return self._finish_prepared(
                 fast_inputs, scheduled_requests, kv_cache_manager, runtime_draft_len
             )
 
-        if not promoted_context_request_ids and self._can_use_steady_gen_fast_prepare(
-            scheduled_requests, new_tokens_device, next_draft_tokens_device, spec_metadata, is_dummy
+        if (
+            not uses_metadata_v2
+            and not promoted_context_request_ids
+            and self._can_use_steady_gen_fast_prepare(
+                scheduled_requests,
+                new_tokens_device,
+                next_draft_tokens_device,
+                spec_metadata,
+                is_dummy,
+            )
         ):
             return self._finish_prepared(
                 self._apply_steady_gen_fast_prepare(
@@ -1683,6 +1706,7 @@ class DecoderInputPreparer:
             spec_config,
             enable_spec_decode=enable_spec_decode,
             is_dummy=is_dummy,
+            trtllm_gen_jit_warmup=trtllm_gen_jit_warmup,
         )
         extra_model_inputs = host.extra_inputs.build(attn_metadata, resource_manager)
 
@@ -1726,6 +1750,7 @@ class DecoderInputPreparer:
                     for request in scheduled_requests.generation_requests
                 ]
             self.has_previous_device_draft = next_draft_tokens_device is not None
+        if not is_dummy and not uses_metadata_v2:
             self._record_steady_gen_cache(
                 host,
                 scheduled_requests,
@@ -3207,12 +3232,16 @@ class DecoderInputPreparer:
         if (
             not self._config.disable_overlap_scheduler
             and next_draft_tokens_device is None
-            and len(extend_requests) > 0
+            and (
+                len(extend_requests) > 0
+                or (enable_spec_decode and len(host.lists.generation_requests) > 0)
+            )
         ):
-            # During warmup, for those generation requests, we don't have previous tensors,
-            # so we need to set the previous_pos_id_offsets and previous_kv_lens_offsets to zeros
-            # to skip the value changes in preprocess_inputs. Otherwise, there will be illegal memory access
-            # when writing key/values to the KV cache.
+            # When no previous speculative device tensors are carried into this
+            # step (warmup, or after retiring previous_batch before a context
+            # step), host position_ids and kv_lens are already exact. Zero both
+            # offset buffers so preprocess_inputs does not reapply stale
+            # speculative offsets from an earlier step.
             self._buffers.previous_pos_id_offsets_cuda.zero_()
             self._buffers.previous_kv_lens_offsets_cuda.zero_()
 
@@ -3237,7 +3266,14 @@ class DecoderInputPreparer:
             return
         total_num_tokens = host.total_num_tokens
         position_ids = apply_position_id_offset(host.lists.position_ids, model=self.model)
-        host_position_ids = torch.tensor(position_ids, dtype=torch.int, pin_memory=prefer_pinned())
+        host_position_ids = torch.tensor(
+            position_ids,
+            dtype=torch.int,
+            pin_memory=prefer_pinned()
+            and not (
+                not self._config.use_mrope and device_copy.merges_now(CopySite.INPUT_POSITION_IDS)
+            ),
+        )
         # Use the (3,1,N) MRoPE layout whenever the model declares MRoPE, even
         # for text-only batches: keeping position_ids rank-consistent between
         # warmup and serving keeps torch.compile guards stable, so piecewise
@@ -3308,7 +3344,19 @@ class DecoderInputPreparer:
         *,
         enable_spec_decode: bool,
         is_dummy: bool,
+        trtllm_gen_jit_warmup: bool,
     ) -> None:
+        if isinstance(attn_metadata, TrtllmCoreMetadata):
+            self._prepare_metadata_v2(
+                host,
+                scheduled_requests,
+                attn_metadata,
+                spec_config,
+                enable_spec_decode=enable_spec_decode,
+                trtllm_gen_jit_warmup=trtllm_gen_jit_warmup,
+            )
+            return
+
         num_cached_tokens_per_seq = host.lists.num_cached_tokens_per_seq
         gen_request_seq_slots = host.lists.gen_request_seq_slots
         extend_requests = host.lists.extend_requests
@@ -3509,6 +3557,95 @@ class DecoderInputPreparer:
         attn_metadata.locality_domain_num_ctx_tokens = per_locality_domain_ctx_tokens
         attn_metadata.locality_domain_num_gen_tokens = per_locality_domain_gen_tokens
 
+    def _backend_step_inputs(
+        self, attn_metadata: TrtllmCoreMetadata, scheduled_requests: ScheduledRequests
+    ) -> Any:
+        """The step inputs that only the attention backend of this metadata reads, or None."""
+        from tensorrt_llm._torch.attention.metadata.csa2 import CSA2Metadata, CSA2StepInputs
+
+        if attn_metadata.get_metadata(CSA2Metadata) is None:
+            return None
+        assert not any(
+            getattr(request, "py_csa2_remote_tail_mode", None) is not None
+            for request in scheduled_requests.context_requests
+        ), "CSA2 remote-tail replay is not supported with TRTLLM_ATTENTION_METADATA_VERSION=v2"
+        return CSA2StepInputs(
+            context_requests=tuple(scheduled_requests.context_requests),
+            allow_final_window=self.replays_final_windows_only(),
+        )
+
+    def _prepare_metadata_v2(
+        self,
+        host: HostInputs,
+        scheduled_requests: ScheduledRequests,
+        attn_metadata: TrtllmCoreMetadata,
+        spec_config: DecodingBaseConfig | None,
+        *,
+        enable_spec_decode: bool,
+        trtllm_gen_jit_warmup: bool,
+    ) -> None:
+        """Prepare attention metadata v2 from the step inputs."""
+        num_contexts = scheduled_requests.num_context_requests
+        spec = None
+        if enable_spec_decode:
+            spec_dec_mode = spec_config.spec_dec_mode
+            num_extend_ctx_requests = 0
+            if (
+                spec_dec_mode.extend_ctx(self._config.attention_backend)
+                and spec_config.is_linear_tree
+            ):
+                # Verify rows that run as the step's trailing context rows.
+                num_extend_ctx_requests = len(host.lists.extend_requests)
+                num_contexts += num_extend_ctx_requests
+            # A parallel-draft mode states its width as a total of draft tokens.
+            max_total_draft_tokens = (
+                self._config.original_max_total_draft_tokens
+                if spec_dec_mode.is_parallel_draft()
+                else self._config.spec_dec_max_total_draft_tokens
+            )
+            spec = SpecStepInputs(
+                spec_dec_mode=spec_dec_mode,
+                runtime_draft_len=host.runtime_draft_len,
+                max_total_draft_tokens=max_total_draft_tokens,
+                is_spec_dec_tree=not spec_config.is_linear_tree,
+                is_spec_dec_dynamic_tree=bool(getattr(spec_config, "use_dynamic_tree", False)),
+                tokens_per_gen_step=self.get_runtime_tokens_per_gen_step(host.runtime_draft_len),
+                num_extend_ctx_requests=num_extend_ctx_requests,
+            )
+        num_cached_tokens_per_seq = host.lists.num_cached_tokens_per_seq
+        inputs = BatchInputs(
+            seq_lens=torch.tensor(
+                host.lists.sequence_lengths, dtype=torch.int, pin_memory=prefer_pinned()
+            ),
+            num_contexts=num_contexts,
+            request_ids=host.lists.request_ids,
+            prompt_lens=host.lists.prompt_lengths,
+            kv_cache_params=KVCacheParams(
+                use_cache=True,
+                num_cached_tokens_per_seq=num_cached_tokens_per_seq,
+                num_extra_kv_tokens=get_num_extra_kv_tokens(spec_config),
+            ),
+            spec=spec,
+            trtllm_gen_jit_warmup=trtllm_gen_jit_warmup,
+            backend_inputs=self._backend_step_inputs(attn_metadata, scheduled_requests),
+        )
+        attn_metadata.padded_num_tokens = None
+        attn_metadata.prepare_all(inputs)
+        # Refresh FMHA per-step plans on the target core (never the draft set).
+        from tensorrt_llm._torch.attention.backends.fmha.registry import (
+            step_planning_fmha_lib_classes,
+        )
+
+        for fmha_cls in step_planning_fmha_lib_classes():
+            fmha_cls.plan_step(attn_metadata)
+        # The draft layers of a linear chain read a second set of metadata.
+        if spec is not None and spec.runtime_draft_len > 0:
+            draft_metadata = getattr(attn_metadata, "draft_metadata", None)
+            if draft_metadata is not None:
+                draft_metadata.prepare_all(inputs)
+        host.num_cached_tokens_snapshot = list(num_cached_tokens_per_seq)
+        host.remote_tail_modes = set()
+
     def _pad_inputs(
         self,
         host: HostInputs,
@@ -3657,6 +3794,48 @@ class DecoderInputPreparer:
         host.virtual_num_tokens = virtual_num_tokens
         self._publish_moe_graph_padding(total_num_tokens, virtual_num_tokens)
 
+    def _prepare_context_draft(
+        self,
+        host: HostInputs,
+        scheduled: ScheduledRequests,
+        metadata: DFlashSpecMetadata,
+        width: int,
+    ) -> None:
+        """Publish the final context row and consume its proposal once on the same slot."""
+        pending, self._context_draft = self._context_draft, None
+        metadata.context_draft = None
+        if len(host.lists.request_ids) != 1 or self._config.disable_overlap_scheduler:
+            return
+        if scheduled.num_context_requests:
+            request = scheduled.context_requests[0]
+            if (
+                request.is_dummy
+                or not request.is_last_context_chunk
+                or request.py_seq_slot is None
+                or request.py_request_id != host.lists.request_ids[0]
+                or not metadata.use_rejection_sampling
+                or not width
+            ):
+                return
+            worker = self._get_spec_worker()
+            if isinstance(worker, SpecWorkerBase) and worker.supports_context_draft:
+                self._context_draft = ContextDraft(request.py_request_id, request.py_seq_slot)
+                metadata.context_draft = self._context_draft
+        elif (
+            pending is not None
+            and pending.width == width > 0
+            and host.lists.request_ids[0] == pending.request_id
+            and host.lists.previous_batch_indices == [pending.slot]
+            and len(scheduled.generation_requests) == 1
+            and scheduled.generation_requests[0].py_seq_slot == pending.slot
+        ):
+            # The first verification uses its saved proposal and keeps its natural acceptance.
+            if self._mark_real_drafts:
+                if host.lists.draft_prob_lens:
+                    host.lists.draft_prob_lens[0] = width
+            elif pending.slot in host.lists.padding_gen_slots:
+                host.lists.padding_gen_slots.remove(pending.slot)
+
     def _build_inputs(
         self,
         host: HostInputs,
@@ -3706,6 +3885,12 @@ class DecoderInputPreparer:
             total_draft_lens = sum(host.lists.draft_lens)
             spec_metadata.draft_tokens = self._buffers.draft_tokens_cuda[:total_draft_lens]
             spec_metadata.request_ids = host.lists.request_ids
+            if isinstance(spec_metadata, DFlashSpecMetadata) and (
+                scheduled_requests.num_context_requests or self._context_draft is not None
+            ):
+                self._prepare_context_draft(
+                    host, scheduled_requests, spec_metadata, runtime_draft_len
+                )
             spec_metadata.paused_in_place_ids = getattr(
                 scheduled_requests, "paused_in_place_ids", frozenset()
             )
@@ -4121,6 +4306,13 @@ class DecoderInputPreparer:
         # Overlap scheduling corrects kv_lens_cuda below from the runtime
         # accepted-token counts and calls on_update_kv_lens() again after it.
         has_kv_lens_correction = self._kv_lens_corrected_in_preprocess(inputs, enable_spec_decode)
+        if isinstance(attn_meta, TrtllmCoreMetadata):
+            self._preprocess_metadata_v2(inputs, attn_meta, has_kv_lens_correction)
+            if self.guided_decoder is not None:
+                self.guided_decoder.token_event.record()
+            if mark_prologue_start is not None:
+                mark_prologue_start(attn_meta)
+            return inputs
         # Invalidate per-forward-pass caches so they are recomputed (and captured) on every _forward_step.
         # With a correction, the call after it does this: every on_update_kv_lens rebuilds
         # from the current lengths and nothing reads its outputs in between.
@@ -4232,6 +4424,38 @@ class DecoderInputPreparer:
             mark_prologue_start(attn_meta)
 
         return inputs
+
+    def _preprocess_metadata_v2(
+        self,
+        inputs: dict[str, Any],
+        attn_metadata: TrtllmCoreMetadata,
+        has_kv_lens_correction: bool,
+    ) -> None:
+        """Derive the step's device metadata inside the forward.
+
+        The derivation binds device tensors that the layers read, so it has to
+        run where a CUDA graph captures it; replay would otherwise read the
+        tensors of the captured step. The host values were staged by
+        ``prepare_inputs``.
+
+        A speculative step under the overlap scheduler also applies its
+        corrections here: the KV cache of the draft tokens was reserved for
+        the largest draft, so the accepted-token counts of the previous step,
+        still on the device, correct the position ids and the KV lengths.
+        """
+        kv_lens_offsets = None
+        if has_kv_lens_correction:
+            num_ctx_tokens = attn_metadata.num_ctx_tokens
+            previous_batch_tokens = inputs["input_ids"].shape[0] - num_ctx_tokens
+            position_offsets = self._buffers.previous_pos_id_offsets_cuda[:previous_batch_tokens]
+            if inputs["position_ids"].ndim == 3:  # mrope: [3, 1, N]
+                inputs["position_ids"][:, :, num_ctx_tokens:] += position_offsets
+            else:
+                inputs["position_ids"][0, num_ctx_tokens:] += position_offsets
+            kv_lens_offsets = self._buffers.previous_kv_lens_offsets_cuda
+        attn_metadata.prepare_all(
+            replace(attn_metadata.inputs, kv_lens_offsets=kv_lens_offsets, stage_host=False)
+        )
 
     def postprocess_inputs(
         self, inputs: dict[str, Any], *, enable_spec_decode: bool, runtime_draft_len: int
@@ -4581,6 +4805,11 @@ class DecoderInputPreparer:
             return False
         if int(attn_metadata.num_contexts) != 0:
             return False
+
+        # Land any staged input / metadata copies (position_ids, kv_lens, input_ids,
+        # draft_tokens, DSA tables) before reading or overwriting them on device.
+        if device_copy.is_open():
+            device_copy.barrier()
 
         bucket = int(runner.agreed_ragged_bucket)
         padded_bs = int(self._dspark_last_padded_bs)

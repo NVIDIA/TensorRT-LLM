@@ -103,8 +103,11 @@ from tensorrt_llm.serve.api.anthropic.serving import (
 from tensorrt_llm.serve.api.ops.system.serving import SystemServing
 from tensorrt_llm.serve.chat_tokenization import tokenize_harmony_chat_request
 from tensorrt_llm.serve.chat_utils import (MM_EMBEDS_MAX_BYTES_ENV,
+                                           close_media_loads,
+                                           conversation_media,
                                            load_chat_template,
                                            parse_chat_messages_coroutines,
+                                           reject_mixed_media,
                                            resolve_top_level_model_type)
 from tensorrt_llm.serve.cluster_storage import create_cluster_storage_client
 from tensorrt_llm.serve.conversation_id import (get_request_conversation_id,
@@ -3069,6 +3072,9 @@ class OpenAIServer:
                     prompt_embeds_parts=prompt_embeds_parts,
                 )
 
+            if resolve_media:
+                reject_mixed_media(conversation, mm_coroutines)
+
             prompt_embeds_rows = None
             if prompt_embeds_parts:
                 try:
@@ -3173,10 +3179,6 @@ class OpenAIServer:
                                              mm_item_order)
             if mm_embeddings:
                 prompt["multi_modal_embeddings"] = mm_embeddings
-            if mm_data and mm_embeddings:
-                raise ValueError(
-                    "Passing 'multi_modal_data' and 'multi_modal_embeddings' at the same time is not supported."
-                )
 
             if request.mm_processor_kwargs:
                 prompt["mm_processor_kwargs"] = request.mm_processor_kwargs
@@ -3450,6 +3452,12 @@ class OpenAIServer:
                     mm_processor_kwargs=request.mm_processor_kwargs,
                 )
 
+            # Reject embeddings before any media is loaded or decoded.
+            if any(item["is_embedding"]
+                   for item in conversation_media(conversation)):
+                close_media_loads(conversation, mm_coroutines)
+                raise ValueError("Cannot use multimodal embeddings as input")
+
             mm_data = mm_embeddings = None
             if request.prompt_token_ids is not None:
                 prompt = request.prompt_token_ids
@@ -3477,8 +3485,6 @@ class OpenAIServer:
 
             if request.prompt_token_ids is not None:
                 mm_data, mm_embeddings = await mm_coroutines
-            if mm_embeddings:
-                raise ValueError("Cannot use multimodal embeddings as input")
             if mm_data is not None:
                 self._attach_multimodal_data(prompt, request, mm_data,
                                              mm_item_order)
@@ -4715,6 +4721,12 @@ class OpenAIServer:
                 and self._multi_frontend.is_launcher
                 and self._frontend_affinity_ready_path is not None):
             self._frontend_affinity_ready_path.unlink(missing_ok=True)
+        keep_alive_timeout = envs.TRTLLM_SERVER_KEEP_ALIVE_TIMEOUT
+        if keep_alive_timeout is None:
+            keep_alive_timeout = TIMEOUT_KEEP_ALIVE
+        elif keep_alive_timeout < 1:
+            raise ValueError(
+                "TRTLLM_SERVER_KEEP_ALIVE_TIMEOUT must be positive")
         # Without graceful_shutdown_timeout, uvicorn keeps its default and
         # waits for every request handler during graceful shutdown.
         shutdown_timeout = self.graceful_shutdown_timeout
@@ -4729,7 +4741,7 @@ class OpenAIServer:
                 port=port,
                 sockets=sockets,
                 log_level="info",
-                timeout_keep_alive=TIMEOUT_KEEP_ALIVE,
+                timeout_keep_alive=keep_alive_timeout,
                 timeout_graceful_shutdown=shutdown_timeout,
                 before_start=self._wait_for_launcher,
                 after_start=self._register_after_serving,
