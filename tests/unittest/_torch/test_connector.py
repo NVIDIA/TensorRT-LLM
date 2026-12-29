@@ -359,12 +359,18 @@ def test_metadata_is_bound_only_onto_the_leader_s_page_slots(
         if follower and diverge == "order":
             # The same decode requests in another order: other model rows.
             cached.reverse()
-        manager.set_scheduler_output(
+        manager.scheduler_output_manager = MagicMock()
+        manager.scheduler_output_manager.build_scheduler_output.return_value = (
             SchedulerOutput(new_requests=[_data(1, [block], 0, 16)],
                             cached_requests=cached))
         # The model's row order across new and continuing requests.
-        manager._scheduled_order = ((5, 1, 6) if follower
-                                    and diverge == "batch_order" else (1, 5, 6))
+        context = [req, _order_test_request(5)]
+        if follower and diverge == "batch_order":
+            context.reverse()
+        manager.build_scheduler_output(
+            MagicMock(context_requests=context,
+                      generation_requests=[_order_test_request(6)]),
+            MagicMock())
 
         if diverge is None or not follower:
             manager.handle_metadata()

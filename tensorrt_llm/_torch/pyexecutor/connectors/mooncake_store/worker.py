@@ -2204,31 +2204,39 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         """One store get, then new reads of the pages refused for full owner staging.
 
         An SSD-tier owner refuses a page with `_OWNER_STAGING_FULL` before it
-        submits a transfer. Such pages are read again after each pause of
-        `OWNER_STAGING_RETRY_DELAYS_S`. Pages that are still refused stay
-        refused, which is a clean miss. Returns the results and the store calls made.
+        submits a transfer, and it refuses every page of a get at once when they
+        do not fit its staging together. Such pages are read again after each
+        pause of `OWNER_STAGING_RETRY_DELAYS_S`, in gets of half the previous
+        size, the last one page by page, so a load whose pages each fit an idle
+        owner completes. Pages that are still refused stay refused, which is a
+        clean miss. Returns the results and the store calls made.
         """
         keys, addresses, sizes, *flags = get_args
         results, calls = list(self._store.batch_get_into_multi_buffers(*get_args)), 1
         if len(results) != len(keys):
             return results, calls
-        for delay in OWNER_STAGING_RETRY_DELAYS_S:
+        chunk = len(keys)
+        for attempt, delay in enumerate(OWNER_STAGING_RETRY_DELAYS_S, 1):
             redo = [i for i, result in enumerate(results) if result == _OWNER_STAGING_FULL]
             if not redo:
                 return results, calls
             time.sleep(delay)
-            calls += 1
-            again = self._store.batch_get_into_multi_buffers(
-                [keys[i] for i in redo],
-                [addresses[i] for i in redo],
-                [sizes[i] for i in redo],
-                *flags,
-            )
-            if len(again) != len(redo):
-                # Which pages landed is unknowable, so none of them counts.
-                return [-1] * len(keys), calls
-            for i, result in zip(redo, again):
-                results[i] = result
+            last = attempt == len(OWNER_STAGING_RETRY_DELAYS_S)
+            chunk = 1 if last else max(1, (chunk + 1) // 2)
+            for start in range(0, len(redo), chunk):
+                part = redo[start : start + chunk]
+                calls += 1
+                again = self._store.batch_get_into_multi_buffers(
+                    [keys[i] for i in part],
+                    [addresses[i] for i in part],
+                    [sizes[i] for i in part],
+                    *flags,
+                )
+                if len(again) != len(part):
+                    # Which pages landed is unknowable, so none of them counts.
+                    return [-1] * len(keys), calls
+                for i, result in zip(part, again):
+                    results[i] = result
         refused = results.count(_OWNER_STAGING_FULL)
         if refused:
             logger.warning(

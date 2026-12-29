@@ -3557,27 +3557,31 @@ def test_shutdown_of_a_partly_constructed_worker_is_a_no_op() -> None:
 
 
 def test_pages_refused_for_full_owner_staging_are_read_again(monkeypatch) -> None:
-    """An SSD-tier owner refuses a page with -10 before any transfer: it is read
-    again after a pause, and a page still refused is a clean miss."""
-    monkeypatch.setattr(worker_module, "OWNER_STAGING_RETRY_DELAYS_S", (0.0, 0.0))
-    answers = iter([[16, -10, -10], [16, -10], [-10]])
-    calls = []
+    """An SSD-tier owner refuses every page of a get that does not fit its staging
+    (-10, before any transfer): the pages are read again in smaller gets, the last
+    page by page, and land as single-page reads would; a page still refused is a
+    clean miss."""
+    monkeypatch.setattr(worker_module, "OWNER_STAGING_RETRY_DELAYS_S", (0.0, 0.0, 0.0))
+    pages = {key: f"kv-{key}" for key in "abcde"}  # "x" never fits
+    memory, calls = {}, []
 
-    def get(keys, addresses, sizes, *flags):
-        calls.append((list(keys), [a[0] for a in addresses], flags))
-        return next(answers)
+    def get(keys, addresses, sizes, *flags):  # the owner stages two pages at most
+        calls.append(len(keys))
+        assert flags == (True,)
+        if len(keys) > 2 or "x" in keys:
+            return [-10] * len(keys)
+        memory.update((address[0], pages[key]) for key, address in zip(keys, addresses))
+        return [16] * len(keys)
 
     worker = object.__new__(MooncakeStoreConnectorWorker)
     worker._store = SimpleNamespace(batch_get_into_multi_buffers=get)
+    keys = list("abcdex")
     results, store_calls = worker._get_with_staging_retry(
-        (["a", "b", "c"], [[1], [2], [3]], [[16]] * 3, True)
+        (keys, [[i] for i in range(6)], [[16]] * 6, True)
     )
-    assert results == [16, 16, -10] and store_calls == 3
-    assert calls == [
-        (["a", "b", "c"], [1, 2, 3], (True,)),
-        (["b", "c"], [2, 3], (True,)),
-        (["c"], [3], (True,)),
-    ]
+    assert results == [16] * 5 + [-10] and store_calls == len(calls)
+    assert memory == {i: pages[key] for i, key in enumerate("abcde")}
+    assert calls[0] == 6 and calls[-1] == 1
     assert worker_module._OWNER_STAGING_FULL in worker_module._QUIESCENT_GET_FAILURES
 
 
