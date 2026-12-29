@@ -471,33 +471,31 @@ def test_a_failed_late_setup_ends_the_ranks_lending(logs):
     assert donor.close() and donor._registrations == []
 
 
-def test_a_late_share_skips_a_node_it_cannot_bind_to(logs):
-    # The share spills past node 0's room, but node 1 is outside the rank's
-    # cpuset: that node is refused, and the lend keeps what node 0 took.
+def test_a_late_share_skips_a_node_it_cannot_bind_to(ssd_root, logs):
+    # Home node 1 is outside the rank's cpuset: it is refused before any
+    # setup, so the one SSD share left still goes to node 0's owner.
     import errno
 
+    with open(f"{ssd_root.root}/{shd.SSD_LEDGER_NAME}", "w") as ledger:
+        ledger.write(f"{6392 * GIB} earlier\n")
     node = Node(numa_free=40 * GIB)
     driver = Driver(node, {0: 300 * GIB, 1: 300 * GIB})
-    donor = make_donor([], node, driver)
-    donor._meminfo = (
-        lambda numa: node.numa(numa)
-        if numa == 0
-        else {
-            "MemFree": 100 * GIB,
-            "FilePages": 0,
-            "SReclaimable": 0,
-        }
-    )
+    donor = make_donor([], node, driver, ssd_tier=ssd_root)
+    free = {"MemFree": 100 * GIB, "FilePages": 0, "SReclaimable": 0}
+    donor._meminfo = lambda numa: node.numa(numa) if numa == 0 else free
 
     def bind(numa):
         if numa == 1:
             raise OSError(errno.EINVAL, "Invalid argument")
 
     donor._bind_thread = bind
-    summary = donor._lend_egm_locked("late", 0, 50 * GIB)
-    assert summary["lent"] == 39 * GIB and summary["failed"] is None
+    summary = donor._lend_egm_locked("late", 1, 50 * GIB)
+    assert summary["lent"] == 35 * GIB and summary["failed"] is None
     assert [r["numa_node"] for r in summary["refused"]] == [1]
     assert donor._egm_stop is None
+    assert driver.stores[-1].config["ssd_egm_capacity_bytes"] == str(8 * GIB)
+    lines = open(f"{ssd_root.root}/{shd.SSD_LEDGER_NAME}").read().splitlines()
+    assert [line.split()[0] for line in lines] == [str(6392 * GIB), str(8 * GIB)]
 
 
 def test_a_late_share_lends_what_its_node_has_room_for(logs):

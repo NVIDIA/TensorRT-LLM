@@ -2349,7 +2349,13 @@ class StoreHostDonor:
             numa_node=node,
             metadata_server=self.metadata_server,
         )
-        if self.ssd_tier is not None:
+        started = time.monotonic()
+
+        def reserve() -> bool:
+            # Reserved on the bound thread with the store built: a refused
+            # bind or a failed constructor leaves the SSD room to the next owner.
+            if self.ssd_tier is None:
+                return True
             tier, record = reserve_ssd_capacity(self.ssd_tier, reg.bytes)
             record.update(rank=self.rank, phase=reg.phase, numa_node=node, staging=staging)
             if not tier:
@@ -2363,13 +2369,22 @@ class StoreHostDonor:
                         f"tier: the ledger under {self.ssd_tier.root} has "
                         f"{record['available']} bytes of room"
                     )
-                return
+                return False
             config.update(tier)
             logger.info(f"{EGM_TAG}_SSD_OWNER {json.dumps(record, sort_keys=True)}")
-        started = time.monotonic()
+            return True
 
         def work():
             store = self._store_factory()
+            reserved = False
+            try:
+                reserved = reserve()
+            finally:
+                if not reserved:
+                    with contextlib.suppress(Exception):
+                        store.close()
+            if not reserved:
+                return None
             with _EGM_STATE_LOCK:
                 _EGM_STATE["clients"] += 1
             try:
@@ -2395,6 +2410,8 @@ class StoreHostDonor:
             return store
 
         reg.store = self._run_bound(node, work, f"store-host-donor-{reg.phase}-n{node}")
+        if reg.store is None:
+            return
         reg.segment_name = _segment_name(reg.store, hostname)
         with self._lock:
             self._registrations.append(reg)
