@@ -13348,8 +13348,10 @@ class KVCacheManagerV2(BaseResourceManager):
         """Whether a generation-only request's received prompt is not verified as written.
 
         KvCacheTransceiverV2.commit_blocks_for_reuse admits a received prompt to the
-        reuse tree only on a verified receive (py_kv_transfer_verified). No other
-        commit path may publish it.
+        reuse tree only on a verified receive (py_kv_transfer_verified). Two later
+        commits check this too: try_commit_generation_blocks and
+        MambaHybridCacheManagerV2.free_resources. The context-phase try_commit_blocks
+        does not.
         """
         return getattr(request, "is_generation_only_request", False) and not getattr(
             request, "py_kv_transfer_verified", False
