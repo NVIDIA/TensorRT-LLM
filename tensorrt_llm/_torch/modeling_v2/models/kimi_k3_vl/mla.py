@@ -176,13 +176,9 @@ def release_identity_rope_tables(*, include_active: bool = False) -> None:
 
 
 def _register_identity_rope_teardown_hook() -> None:
-    from tensorrt_llm._torch.pyexecutor.py_executor import (
-        register_process_cache_release_hook,
-    )
+    from tensorrt_llm._torch.pyexecutor.py_executor import register_process_cache_release_hook
 
-    register_process_cache_release_hook(
-        lambda: release_identity_rope_tables(include_active=True)
-    )
+    register_process_cache_release_hook(lambda: release_identity_rope_tables(include_active=True))
 
 
 _register_identity_rope_teardown_hook()

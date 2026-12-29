@@ -860,10 +860,10 @@ def test_executor_terminal_cleanup_is_three_phase_and_stream_scoped(monkeypatch)
     executor.release_rank_local_caches()
     assert events == [("cache", 3, 99), ("o_a", 3, None)]
 
-    # Absent K3 MLA module is ignored cleanly when no executors remain live.
+    # Empty process-cache release hooks are ignored cleanly when no executors remain live.
     events.clear()
     live_executors[0] = False
-    monkeypatch.delitem(sys.modules, k3_mla_module, raising=False)
+    process_hooks.clear()
     executor.release_rank_local_caches()
     assert events == [("cache", 3, 99), ("o_a", 3, None), ("shared_act",)]
 
