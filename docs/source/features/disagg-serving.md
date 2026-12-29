@@ -851,6 +851,13 @@ serve_graceful_shutdown_timeout_s: 30
 
 ### Generation server options
 
+On GPU-only V2 generation workers that schedule in lockstep without a completion
+reservation, a failed decode allocation limits which requests can run behind it.
+Later decodes can still use their current KV blocks. A request that needs more
+blocks or a wider beam may have to wait even if it fits on the local GPU.
+If no request frees pages, stall recovery can fail a request. Allow headroom
+for beam expansion or reduce concurrency.
+
 Generation servers support these prototype options.
 
 * `scheduler_config.max_gen_init_admissions_per_pass` bounds how many

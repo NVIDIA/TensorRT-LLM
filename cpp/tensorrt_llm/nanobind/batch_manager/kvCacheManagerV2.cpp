@@ -4239,6 +4239,11 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def("get_and_reset_iteration_suspend_resume_stats",
             &kv::KvCacheManager::getAndResetIterationSuspendResumeStats, nb::call_guard<nb::gil_scoped_release>())
         .def(
+            "compute_slots_for_batch",
+            [](kv::KvCacheManager const& self, kv::BatchDesc const& batch)
+            { return self.computeSlotsForBatch(batch).raw(); },
+            nb::arg("batch"), nb::call_guard<nb::gil_scoped_release>())
+        .def(
             "get_storage_statistics",
             [](kv::KvCacheManager const& self, int cacheLevel) {
                 return callWithGilFastPath(

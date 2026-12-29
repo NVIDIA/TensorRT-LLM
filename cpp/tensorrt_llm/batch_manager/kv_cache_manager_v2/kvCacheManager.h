@@ -424,6 +424,11 @@ public:
 
     // ---- Statistics -------------------------------------------------------
 
+    //! GPU slots per pool group for this batch without scratch reuse. Reads only the fixed
+    //! layout, so concurrent cache operations are safe. Keep the manager alive and batch
+    //! unchanged throughout the call. The returned counts do not reserve any slots.
+    TypedVec<PoolGroupIndex, SlotCount> computeSlotsForBatch(BatchDesc const& batch) const;
+
     // Independent per-pool values sampled together under the shared API lock.
     TypedVec<PoolGroupIndex, StorageStatistics> getStorageStatistics(CacheLevel cacheLevel = kHotLevel) const;
     // Pool-group numbering is level-specific; cold grouping can differ from the hot layout.

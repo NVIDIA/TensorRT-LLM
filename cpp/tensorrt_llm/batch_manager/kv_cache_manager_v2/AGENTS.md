@@ -668,7 +668,7 @@ Two exposed accessors look like they might leak shared state and do not:
   state, the eviction lists, or the stats aggregates. Accessors that read only
   state fixed at construction are lock-free: `num_layers`, `layer_ids`,
   `tokens_per_block`, `cache_tier_list`, `all_buffer_ids`, `get_layer_group_id`,
-  `get_life_cycle_pool_group_indices`,
+  `get_life_cycle_pool_group_indices`, `compute_slots_for_batch`,
   `get_page_stride`, `get_page_index_scale`, `get_page_index_converter`,
   `get_mem_pool_base_address`, `supports_index_mode`, `init_config`, and the
   config flags. `any_remote_level_failed` is lock-free too but reads runtime

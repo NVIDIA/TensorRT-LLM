@@ -6770,8 +6770,9 @@ class SchedulerConfig(StrictBaseModel, PybindMirror):
             "seat only takes the next request's KV transfer, which then runs "
             "beside the decoding requests instead of holding one of their "
             "places. Decoding requests are scheduled ahead of received ones. "
-            "Set it on generation servers only: a context server would lose a "
-            "forward place. Changes batch composition only."),
+            "Requires a host or disk KV tier or an active generation completion "
+            "reservation. Context servers and workers without an explicit "
+            "generation role ignore this option and keep all forward slots."),
         status="prototype")
 
     gen_init_pause_after_release: bool = Field(
@@ -8140,8 +8141,8 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         "Bring the reusable prefix of waiting first context chunks to the GPU "
         "tier on a background thread, inside the forward call of a context-only batch, while "
         "at most this many prefetched blocks wait for their request's KV cache. Prefetched "
-        "pages stay droppable at the tail of the GPU eviction queue, so running requests can "
-        "always reclaim them without blocking. 0 disables it. Requires KV cache manager v2 "
+        "pages enter the tail of the GPU eviction queue. A suspended cache can still hold "
+        "a page, so reclaiming it may require migration. 0 disables it. Requires KV cache manager v2 "
         "with block reuse, a lower tier and the overlap scheduler without pipeline parallelism. "
         "torch.compile and ranks scheduling in lock step disable prefetch and context_prefetch_hold."
     )

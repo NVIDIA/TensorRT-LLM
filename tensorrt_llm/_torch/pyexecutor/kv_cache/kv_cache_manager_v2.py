@@ -9479,6 +9479,24 @@ class KVCacheManagerV2(BaseResourceManager):
         self._allocated_draft_lens[request_id] = draft_slots
         self._inflight_draft_lens.setdefault(request_id, []).append(draft_slots)
 
+    def can_decode_in_place(self, req: LlmRequest) -> bool:
+        """Can this step use only the active cache, without a resume or another block?"""
+        rid = req.py_request_id
+        cache = self.kv_cache_map.get(rid)
+        if cache is None or not cache.is_active or cache.beam_width != req.py_beam_width:
+            return False
+        draft = self._generation_draft_slots(req)
+        retained = self._retained_generation_allocations.get(rid)
+        if retained is not None:
+            return draft <= retained
+        # Optional preallocation can succeed on just one peer or be reclaimed
+        # locally. Only the block containing the logical end is common to all.
+        logical = self._logical_cap.get(rid)
+        if logical is None:
+            logical = cache.capacity - self._disagg_prealloc_credit.get(rid, 0)
+        block = self.tokens_per_block
+        return logical + 1 + draft <= ceil_div(logical, block) * block
+
     # Active state of the cache before the last refused try_allocate_generation.
     # Refusal paths update this flag so admitted steps add no overhead.
     _last_gen_alloc_was_active: bool = True
@@ -11326,9 +11344,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     end -= resident // self.tokens_per_block * self.tokens_per_block
             history = max(0, prompt_len - lookahead) if lookahead is not None else 0
             descs.append(KVCacheDesc(capacity=end, history_length=history))
-        required = _introspection.compute_slots_for_batch(
-            self.impl, BatchDesc(kv_caches=descs), self.tokens_per_block
-        )
+        required = self.impl.compute_slots_for_batch(BatchDesc(kv_caches=descs))
         # Native sizing charges a working slot even for a prepared candidate.
         # Credit only active slots in this group. Future snapshots still need room.
         if groups := self._context_state_groups:

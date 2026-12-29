@@ -1647,6 +1647,11 @@ SsmSnapshotIterationStatsByLifeCycle KvCacheManager::getAndResetSsmSnapshotItera
     return stats;
 }
 
+TypedVec<PoolGroupIndex, SlotCount> KvCacheManager::computeSlotsForBatch(BatchDesc const& batch) const
+{
+    return mStorage->computePoolGroupSlotsForBatch(batch, tokensPerBlock(), std::nullopt);
+}
+
 TypedVec<PoolGroupIndex, StorageStatistics> KvCacheManager::getStorageStatistics(CacheLevel cacheLevel) const
 {
     auto const apiLock = lockShared();

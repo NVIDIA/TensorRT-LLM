@@ -12323,7 +12323,11 @@ class TestInitRatioConfig(unittest.TestCase):
                 KVCacheDesc(capacity=0, history_length=0),
             ]
         )
-        slots = _introspection.compute_slots_for_batch(manager, batch, self.TOKENS_PER_BLOCK, None)
+        slots = manager.compute_slots_for_batch(batch)
+        self.assertEqual(
+            slots,
+            _introspection.compute_slots_for_batch(manager, batch, self.TOKENS_PER_BLOCK, None),
+        )
         self.assertEqual(slots[ssm_pg], 2)
         self.assertEqual(slots[attn_pg], 2)
         manager.shutdown()

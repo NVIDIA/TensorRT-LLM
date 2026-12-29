@@ -108,7 +108,7 @@ class PrefixWaitPlanner:
             waiting[request_id] = None if owner_id in self._owners else owner_id
         for req in deferred:
             request_id = req.py_request_id
-            if request_id in self._wait_passes:
+            if request_id in self._wait_passes and self._is_candidate(req):
                 wait_passes[request_id] = self._wait_passes[request_id]
         self._wait_passes = wait_passes
         for request_id in [

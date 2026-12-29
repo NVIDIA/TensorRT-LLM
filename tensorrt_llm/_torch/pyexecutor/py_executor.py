@@ -14507,9 +14507,8 @@ class PyExecutor:
             # Filtered requests can still pin an adapter in the previous batch
             # or until a queued terminal response is flushed. Keep LoRA admission
             # closed until normal cleanup; non-PEFT work can still progress.
-            if self._is_kv_manager_v2:
-                scheduler = cast(KVCacheV2Scheduler,
-                                 get_llm_scheduler(self.scheduler))
+            scheduler = self._find_kv_cache_v2_scheduler()
+            if scheduler is not None:
                 scheduling_requests = scheduler.filter_lora_cleanup(
                     scheduling_requests, set(self.canceled_req_ids))
             else:
