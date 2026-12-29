@@ -127,12 +127,13 @@ def _route_launch(
     tiles,
     hidden=None,
     dynamic_rank=None,
+    one_cluster_ep4=False,
 ):
     """The engine's routing launch with tables (`dsv4_route_nvfp4_quant` with `x`, else `dsv4_route`: each first tries
     the one-cluster `dsv4_route_one`, then the CuTe DSL route kernel), bit for bit the same arguments to the same
     kernels,
     on the 16-byte aligned tables buffer of `_tables`. `dynamic_rank`: the dynamic split over every expert
-    (`dynamic_ep_of`)."""
+    (`dynamic_ep_of`); `one_cluster_ep4`: route-only rows of the four-rank split may take the one-cluster kernel."""
     from tensorrt_llm._torch.moe.kernels.blackwell import dsv4_route_one as route_one
     from tensorrt_llm._torch.moe.kernels.blackwell import dsv4_route_quant as rq
 
@@ -164,6 +165,7 @@ def _route_launch(
             num_local,
             pdl=rq.TRTLLM_ENABLE_PDL,
             dynamic_ep=dynamic_ep,
+            one_cluster_ep4=one_cluster_ep4,
         ):
             return ids, weights, tables
         if n > 0:
@@ -335,7 +337,10 @@ class Dsv4RouteTables(OpWrapper):
     `TrtllmTrtllmGenNvfp4Impl.try_fused_route` -> `dsv4_route`). The routing and the tables are bit for bit that
     entry's; up to 8 rows of 384 experts at top-6 it is the one-cluster kernel launched as a programmatic dependent
     of the router GEMM, whose CTAs release their dependents right after their own wait: the TRTLLM-Gen FC1, which
-    reads nothing before its dependency wait, launches while the routing runs."""
+    reads nothing before its dependency wait, launches while the routing runs. Six rows of the four-rank dynamic split
+    take that kernel only with `one_cluster_ep4` (fixed at load) on SM103, where two warps build the tables while it
+    normalizes the weights: the ids and weights are the CuTe DSL route kernel's bit for bit, and a pick may take any
+    row of its expert's block. Otherwise the CuTe DSL route kernel serves that split."""
 
     ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
@@ -375,6 +380,30 @@ class Dsv4RouteTables(OpWrapper):
             why="eight rows: the launch's table limit, dynamic EP rank 2 of 4",
             spec=dict(n=8, experts=384, first=0, count=384, dynamic_rank=(2, 4)),
         ),
+        Cell(
+            why="SM103 TP16 LL decode: six rows, dynamic EP rank 0 of 4 on the one-cluster kernel",
+            spec=dict(
+                n=6,
+                experts=384,
+                first=0,
+                count=384,
+                dynamic_rank=(0, 4),
+                one_cluster_ep4=True,
+                arch=Arch.SM_103,
+            ),
+        ),
+        Cell(
+            why="SM103 TP16 LL decode: six rows, dynamic EP rank 3 of 4 on the one-cluster kernel",
+            spec=dict(
+                n=6,
+                experts=384,
+                first=0,
+                count=384,
+                dynamic_rank=(3, 4),
+                one_cluster_ep4=True,
+                arch=Arch.SM_103,
+            ),
+        ),
     )
     note = "The runner entry's test proves the tables (static and dynamic) by running the experts on them."
 
@@ -389,6 +418,7 @@ class Dsv4RouteTables(OpWrapper):
         local_count: int,
         tiles: Sequence[int],
         dynamic_rank=None,
+        one_cluster_ep4: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return _route_launch(
             logits,
@@ -402,6 +432,7 @@ class Dsv4RouteTables(OpWrapper):
             tiles,
             hidden_size,
             dynamic_rank=dynamic_rank,
+            one_cluster_ep4=one_cluster_ep4,
         )
 
     def reference(
@@ -415,6 +446,7 @@ class Dsv4RouteTables(OpWrapper):
         local_count: int,
         tiles: Sequence[int],
         dynamic_rank=None,
+        one_cluster_ep4: bool = False,
     ) -> tuple:
         """The family entry's routing (ids, weights); the tables have no plain-torch form (None)."""
         x = torch.zeros(logits.shape[0], hidden_size, dtype=torch.bfloat16, device=logits.device)
@@ -435,6 +467,7 @@ class Dsv4RouteTables(OpWrapper):
         local_count: int,
         tiles: Sequence[int],
         dynamic_rank=None,
+        one_cluster_ep4: bool = False,
     ) -> None:
         assert logits.dtype == torch.float32 and logits.is_contiguous() and logits.dim() == 2
         assert selection_bias.dtype == torch.float32 and selection_bias.shape == (logits.shape[1],)

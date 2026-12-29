@@ -315,6 +315,55 @@ def _assert_same_tables(got, want, ids, top_k, local_start, routing_tiles):
                 assert pad.numel() == 0 or torch.all(pad == -1)
 
 
+@torch.inference_mode()
+def test_sm103_dynamic_route_preserves_subnormal_scores():
+    """Keep distinct very small scores when assigning overflow experts across EP ranks."""
+    from tensorrt_llm._torch.moe.kernels.blackwell.dsv4_route_one import route_one
+    from tensorrt_llm._torch.moe.kernels.blackwell.dsv4_route_quant import dsv4_route
+
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("Six-row dynamic routing requires SM103")
+    logits = torch.full((6, NUM_EXPERTS), -110.0, device="cuda")
+    logits[:, 1::2] = -100.0
+    bias = torch.zeros(NUM_EXPERTS, device="cuda")
+    # The V2 runner rounds each table row to a multiple of four words.
+    tiles = (8,)
+    tables = torch.empty((1, 5, 6 * TOP_K * tiles[0] + 4), dtype=torch.int32, device="cuda")
+    for ep in (2, 4):
+        split = (1, ep)
+        ids, weights, reference = dsv4_route(
+            logits,
+            bias,
+            TOP_K,
+            SCALING,
+            torch.bfloat16,
+            HIDDEN,
+            with_routing_tables=True,
+            routing_tiles=tiles,
+            dynamic_ep=split,
+        )
+        got_ids = torch.empty_like(ids)
+        got_weights = torch.empty_like(weights)
+        assert route_one(
+            logits,
+            bias,
+            SCALING,
+            got_ids,
+            got_weights,
+            tables,
+            tiles,
+            0,
+            NUM_EXPERTS,
+            pdl=True,
+            dynamic_ep=split,
+            one_cluster_ep4=ep == 4,
+        )
+        assert ids[0].tolist() == [1, 3, 5, 7, 9, 11]
+        assert torch.equal(got_ids, ids)
+        assert torch.equal(got_weights.view(torch.int16), weights.view(torch.int16))
+        _assert_same_tables(tables, reference, ids, TOP_K, 0, tiles)
+
+
 @pytest.mark.parametrize("scope,num_tokens", [("ep_rank1", 6)])
 @torch.inference_mode()
 def test_one_cluster_route_matches_the_cute_kernel(scope, num_tokens, monkeypatch):

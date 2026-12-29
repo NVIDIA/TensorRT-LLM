@@ -680,13 +680,17 @@ class _Moe(nn.Module):
         # Six-row runner calls of the dynamic split take the SM103 CuTe FC1 and FC2 pair (the runner's
         # `sm103_decode_pair`): fixed at load (`post_load`).
         self.sm103_pair = False
+        # Six route-only rows of the EP4 split route in one cluster (`dsv4_route_tables`): fixed at load (`post_load`).
+        self.one_cluster_ep4 = False
 
     def post_load(self, sm103: bool = False, tp16_ll_decode: bool = False) -> None:
-        """Declare the SM103 pair (`sm103`: the GPU is SM103; `tp16_ll_decode`: the low-latency TP16 decode, whose EP4
-        split takes it), fix the folded rows and compile the SM107 CuTe pair's kernels now (a CUDA-graph capture
-        cannot), on tables that assign no work and, for the fold, on a flag of their own."""
+        """Declare the SM103 pair and the EP4 one-cluster routing (`sm103`: the GPU is SM103; `tp16_ll_decode`: the
+        low-latency TP16 decode, whose EP4 split takes both), fix the folded rows and compile the SM107 CuTe pair's
+        kernels now (a CUDA-graph capture cannot), on tables that assign no work and, for the fold, on a flag of their
+        own."""
         size = self.dynamic_rank[1] if self.dynamic_rank is not None else 0
         self.sm103_pair = (size == 2 and sm103) or (size == 4 and tp16_ll_decode)
+        self.one_cluster_ep4 = size == 4 and tp16_ll_decode
         if not self.lowm_rows:
             return
         dev = self.gate_bias.device
@@ -782,6 +786,7 @@ class _Moe(nn.Module):
                 self.local,
                 tiles,
                 self.dynamic_rank,
+                self.one_cluster_ep4,
             )
             xq, xsf = xq
         else:

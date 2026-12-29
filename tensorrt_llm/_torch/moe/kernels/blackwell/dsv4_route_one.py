@@ -12,6 +12,7 @@ from typing import Optional
 
 import torch
 
+from tensorrt_llm._torch.kernels.blackwell.arch_source import arch_source
 from tensorrt_llm._utils import get_sm_version
 
 MAX_TOKENS = 8  # a block per token in the 8-block cluster
@@ -21,6 +22,7 @@ MAX_TILES = 3
 _CLUSTER = 8
 _THREADS = 384
 
+# SM103 compiles its `//@sm103` lines (the six-row dynamic-split builds), other GPUs the rest (`arch_source`).
 _SRC = r"""
 #include <cuda_bf16.h>
 
@@ -74,8 +76,20 @@ __device__ __forceinline__ float max_f32(float a, float b) {
   return r;
 }
 
+//@sm103
+// sqrt(softplus(l)), threshold 20: libdevice's expf / log1pf instruction sequences (no contraction), branch-free, then
+// sqrt.rn. They flush subnormals to zero, except with ROUTE_EXACT (six rows of a dynamic split), which keeps the CuTe
+// DSL route kernel's subnormal arithmetic; ex2.approx flushes in both.
+#ifdef ROUTE_EXACT
+#define SCORE_FTZ ""
+#else
+#define SCORE_FTZ ".ftz"
+#endif
+
+//@else
 // sqrt(softplus(l)), threshold 20: libdevice's expf / log1pf instruction sequences (flush to zero, no contraction),
 // branch-free, then sqrt.rn.
+//@end
 __device__ __forceinline__ float route_score(float l) {
   float s;
   asm("{\n\t"
@@ -84,6 +98,64 @@ __device__ __forceinline__ float route_score(float l) {
       ".reg .b32 t27, t28, t29, t32, t34, t36, t38, t40, t42, t44, t46, t47, t48, lp, t51, t52, t53, sp;\n\t"
       "mov.b32 c1, 0f3F000000;\n\t"
       "mov.b32 c2, 0f3BBB989D;\n\t"
+//@sm103
+      "fma.rn" SCORE_FTZ ".f32 t5, %1, c2, c1;\n\t"
+      "cvt" SCORE_FTZ ".sat.f32.f32 t6, t5;\n\t"
+      "mov.b32 c3, 0f4B400001;\n\t"
+      "mov.b32 c4, 0f437C0000;\n\t"
+      "fma.rm" SCORE_FTZ ".f32 t9, t6, c4, c3;\n\t"
+      "add.rn" SCORE_FTZ ".f32 t10, t9, 0fCB40007F;\n\t"
+      "neg" SCORE_FTZ ".f32 t11, t10;\n\t"
+      "mov.b32 c5, 0f3FB8AA3B;\n\t"
+      "fma.rn" SCORE_FTZ ".f32 t13, %1, c5, t11;\n\t"
+      "mov.b32 c6, 0f32A57060;\n\t"
+      "fma.rn" SCORE_FTZ ".f32 t15, %1, c6, t13;\n\t"
+      "shl.b32 t16, t9, 23;\n\t"
+      "ex2.approx.ftz.f32 t17, t15;\n\t"
+      "mul.rn" SCORE_FTZ ".f32 e, t17, t16;\n\t"
+      "mov.b32 c1, 0f3F800000;\n\t"
+      "add.rz" SCORE_FTZ ".f32 t19, e, c1;\n\t"
+      "add.s32 t20, t19, -1061158912;\n\t"
+      "and.b32 t21, t20, -8388608;\n\t"
+      "sub.s32 t22, e, t21;\n\t"
+      "sub.s32 t23, 1082130432, t21;\n\t"
+      "mov.b32 c1, 0fBF800000;\n\t"
+      "mov.b32 c2, 0f3E800000;\n\t"
+      "fma.rn" SCORE_FTZ ".f32 t26, c2, t23, c1;\n\t"
+      "add.rn" SCORE_FTZ ".f32 t27, t26, t22;\n\t"
+      "cvt.rn.f32.s32 t28, t21;\n\t"
+      "mul.rn" SCORE_FTZ ".f32 t29, t28, 0f34000000;\n\t"
+      "mov.b32 c1, 0f3DD80012;\n\t"
+      "mov.b32 c2, 0fBD39BF78;\n\t"
+      "fma.rn" SCORE_FTZ ".f32 t32, c2, t27, c1;\n\t"
+      "mov.b32 c1, 0fBE0778E0;\n\t"
+      "fma.rn" SCORE_FTZ ".f32 t34, t32, t27, c1;\n\t"
+      "mov.b32 c1, 0f3E146475;\n\t"
+      "fma.rn" SCORE_FTZ ".f32 t36, t34, t27, c1;\n\t"
+      "mov.b32 c1, 0fBE2A68DD;\n\t"
+      "fma.rn" SCORE_FTZ ".f32 t38, t36, t27, c1;\n\t"
+      "mov.b32 c1, 0f3E4CAF9E;\n\t"
+      "fma.rn" SCORE_FTZ ".f32 t40, t38, t27, c1;\n\t"
+      "mov.b32 c1, 0fBE800042;\n\t"
+      "fma.rn" SCORE_FTZ ".f32 t42, t40, t27, c1;\n\t"
+      "mov.b32 c1, 0f3EAAAAE6;\n\t"
+      "fma.rn" SCORE_FTZ ".f32 t44, t42, t27, c1;\n\t"
+      "mov.b32 c1, 0fBF000000;\n\t"
+      "fma.rn" SCORE_FTZ ".f32 t46, t44, t27, c1;\n\t"
+      "mul.rn" SCORE_FTZ ".f32 t47, t27, t46;\n\t"
+      "fma.rn" SCORE_FTZ ".f32 t48, t47, t27, t27;\n\t"
+      "mov.b32 c1, 0f3F317218;\n\t"
+      "fma.rn" SCORE_FTZ ".f32 lp, t29, c1, t48;\n\t"
+      "setp.lt.u32 p2, e, 2139095040;\n\t"
+      "setp.gt.s32 p3, e, -1082130432;\n\t"
+      "mov.b32 c1, 0f7F800000;\n\t"
+      "fma.rn" SCORE_FTZ ".f32 t51, e, c1, c1;\n\t"
+      "selp.f32 t52, t51, lp, p3;\n\t"
+      "setp.eq" SCORE_FTZ ".f32 p4, e, 0f00000000;\n\t"
+      "selp.f32 t53, 0f80000000, t52, p4;\n\t"
+      "selp.f32 lp, lp, t53, p2;\n\t"
+      "setp.gt" SCORE_FTZ ".f32 p1, %1, 0f41A00000;\n\t"
+//@else
       "fma.rn.ftz.f32 t5, %1, c2, c1;\n\t"
       "cvt.ftz.sat.f32.f32 t6, t5;\n\t"
       "mov.b32 c3, 0f4B400001;\n\t"
@@ -140,6 +212,7 @@ __device__ __forceinline__ float route_score(float l) {
       "selp.f32 t53, 0f80000000, t52, p4;\n\t"
       "selp.f32 lp, lp, t53, p2;\n\t"
       "setp.gt.ftz.f32 p1, %1, 0f41A00000;\n\t"
+//@end
       "selp.f32 sp, %1, lp, p1;\n\t"
       "sqrt.rn.f32 %0, sp;\n\t"
       "}"
@@ -147,6 +220,10 @@ __device__ __forceinline__ float route_score(float l) {
       : "f"(l));
   return s;
 }
+//@sm103
+
+#undef SCORE_FTZ
+//@end
 
 // Float bits in signed-integer order (NaN above +inf, as the route kernel's keys).
 __device__ __forceinline__ int ordered_bits(float v) {
@@ -215,6 +292,22 @@ __device__ __forceinline__ unsigned cluster_addr(unsigned local, unsigned rank) 
   return r;
 }
 
+//@sm103
+__device__ __forceinline__ void publish_pick(int* pick, int expert, unsigned long long* barrier) {
+  asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.s32 [%0], %1, [%2];"
+               :: "r"(cluster_addr(smem_u32(pick), 0)), "r"(expert), "r"(cluster_addr(smem_u32(barrier), 0))
+               : "memory");
+}
+
+// The four-rank split (six rows): every row publishes its picks before it normalizes the weights, and warps one and two
+// build the tables from them, one pick per thread.
+#ifdef ROUTE_EP4
+#define EP4_TABLES true
+#else
+#define EP4_TABLES false
+#endif
+
+//@end
 // The largest of the warp's keys (selection bits, then the lower expert), in every lane.
 __device__ __forceinline__ long long warp_max_key(long long key) {
   const int hi = (int)(key >> 32);
@@ -223,6 +316,81 @@ __device__ __forceinline__ long long warp_max_key(long long key) {
   return ((long long)top << 32) | low;
 }
 
+//@sm103
+#ifdef ROUTE_EP4
+#define dsv4_route_one dsv4_route_one_ep4
+
+// This rank's CTA of `expert` in expert order, or -1 for another rank's pick (the CuTe kernel's home_first_owner for
+// four ranks); b1, b2 and b3 count the experts in use below the three home boundaries.
+__device__ __forceinline__ int ep4_slot(int rank, int b1, int b2, int b3, int total,
+                                       int expert, int below, int& ctas) {
+  constexpr int span = NEXP / 4;
+  const int cap = (total + 3) >> 2;
+  const int k0 = min(cap, b1), k1 = min(cap, b2 - b1);
+  const int k2 = min(cap, b3 - b2), k3 = min(cap, total - b3);
+  const int first = rank == 0 ? 0 : rank == 1 ? b1 : rank == 2 ? b2 : b3;
+  const int kept = rank == 0 ? k0 : rank == 1 ? k1 : rank == 2 ? k2 : k3;
+  const int prior = rank == 0 ? 0 : rank == 1 ? k0 : rank == 2 ? k0 + k1 : k0 + k1 + k2;
+  // Overflow fills spare slots in rank order. This rank starts after the earlier ranks' spare slots.
+  const int spare_begin = rank * cap - prior;
+  const int received = min(cap - kept, max(0, total - (k0 + k1 + k2 + k3) - spare_begin));
+  ctas = kept + received;
+
+  const bool h1 = expert >= span, h2 = expert >= 2 * span, h3 = expert >= 3 * span;
+  const int home_first = h3 ? b3 : h2 ? b2 : h1 ? b1 : 0;
+  const int home_prior = h3 ? k0 + k1 + k2 : h2 ? k0 + k1 : h1 ? k0 : 0;
+  const int moved = below - home_prior - cap - spare_begin;
+  const int local = below - first;
+  // Place overflow from earlier homes before the kept experts and overflow from later homes after them.
+  const int earlier = min(received, max(0, first - rank * cap));
+  const int home_slot = (unsigned)(expert - rank * span) < span ? earlier + local : -1;
+  const int overflow_slot = (unsigned)moved < (unsigned)received
+                                ? moved + (expert >= (rank + 1) * span ? kept : 0) : -1;
+  return below - home_first < cap ? home_slot : overflow_slot;
+}
+#endif
+
+// The routing tables (an expert's picks fit one CTA: m <= every tile) by one warp, a pick per lane and pass, or with
+// EP4_TABLES by two warps, a pick per thread; s_cnt [NEXP] and s_bits [NEXP / 32] zeroed. A pick's row is its expert's
+// pick count before it (any order is valid); this rank's experts in use get CTAs in expert order.
+__device__ __forceinline__ void tables_warp(const int* s_pick, int* s_cnt, unsigned* s_bits, int m, int* tables,
+                                            int width, int num_tiles, int tile0, int tile1, int tile2,
+                                            int local_start, int num_local, int dyn_rank, int dyn_size) {
+  const int lane = threadIdx.x & 31, n = m * TOPK;
+  constexpr int passes = EP4_TABLES ? 1 : 2;
+  auto pick = [&](int h) { return EP4_TABLES ? (int)threadIdx.x - 32 : lane + 32 * h; };
+  int e[2], rank[2] = {0, 0};
+#pragma unroll
+  for (int h = 0; h < passes; ++h) {
+    e[h] = pick(h) < n ? s_pick[pick(h)] : -1;
+    if (e[h] >= 0) {
+      rank[h] = atomicAdd(&s_cnt[e[h]], 1);
+      atomicOr(&s_bits[e[h] >> 5], 1u << (e[h] & 31));
+    }
+  }
+  __syncwarp();
+  if constexpr (EP4_TABLES) {
+    // Both warps must finish the counts and presence bits before either warp reads them.
+    asm volatile("barrier.cta.sync 1, 64;" ::: "memory");
+  }
+  // Lane w holds used-expert bits w; excl: experts in use below them.
+  const unsigned bits = lane < NEXP / 32 ? s_bits[lane] : 0u;
+#ifdef ROUTE_EP4
+  const unsigned count = __popc(bits);
+  const unsigned prev = __shfl_up_sync(FULL, count, 1);
+  const unsigned prev2 = __shfl_up_sync(FULL, count, 2);
+  const unsigned home = (lane >= 3) + (lane >= 6) + (lane >= 9);
+  const unsigned slot = lane - 3 * home;
+  const unsigned shift = home * 8;
+  // Three 32-bit presence masks cover each 96-expert home; at most 36 experts are in use, so each inclusive prefix of
+  // the homes fits one byte.
+  const unsigned homes = __reduce_add_sync(FULL, count << shift);
+  const unsigned sums = homes * 0x01010101u;
+  const int total = (int)(sums >> 24);
+  const unsigned less = ((sums << 8) >> shift) & 255u;
+  const int excl = (int)(less + (slot > 0 ? prev : 0u) + (slot == 2 ? prev2 : 0u));
+#else
+//@else
 // The routing tables by one warp (an expert's picks fit one CTA: m <= every tile): a pick per lane and pass, s_cnt
 // [NEXP] and s_bits [NEXP / 32] zeroed. A pick's row is its expert's pick count before it (any order is valid); this
 // rank's experts in use get CTAs in expert order.
@@ -242,6 +410,7 @@ __device__ __forceinline__ void tables_warp(const int* s_pick, int* s_cnt, unsig
   __syncwarp();
   // Lane w holds used-expert bits w; excl: experts in use below them.
   const unsigned bits = lane < NEXP / 32 ? s_bits[lane] : 0u;
+//@end
   int incl = __popc(bits);
 #pragma unroll
   for (int o = 1; o < 32; o <<= 1) {
@@ -250,6 +419,37 @@ __device__ __forceinline__ void tables_warp(const int* s_pick, int* s_cnt, unsig
   }
   const int excl = incl - __popc(bits);
   const int total = __shfl_sync(FULL, incl, 31);
+//@sm103
+#endif
+  // Experts in use below x, for any x in [0, NEXP]; every lane shuffles.
+  auto used_before = [&](int x) {
+    const int w = x >> 5;
+    const unsigned below = __shfl_sync(FULL, bits, w) & ((1u << (x & 31)) - 1u);
+    return __shfl_sync(FULL, excl, w) + __popc(below);
+  };
+#ifdef ROUTE_EP4
+  const int b1 = (int)(sums & 255u);
+  const int b2 = (int)((sums >> 8) & 255u);
+  const int b3 = (int)((sums >> 16) & 255u);
+  int ctas;
+#else
+  // As the CuTe kernel's home_first_owner for two ranks: a rank keeps its range's first ceil(total / 2) experts in use.
+  const int lower = used_before(NEXP / 2), cap = (total + 1) >> 1;
+  const int mine_lower = dyn_rank == 0 ? min(lower, cap) : max(lower - cap, 0);
+  const int mine_upper = dyn_rank == 1 ? min(total - lower, cap) : max(total - lower - cap, 0);
+  const int first = used_before(local_start);
+  const int ctas = dyn_size == 2 ? mine_lower + mine_upper : used_before(local_start + num_local) - first;
+#endif
+  bool mine[2];
+  int cta[2], cnt[2];
+#pragma unroll
+  for (int h = 0; h < passes; ++h) {
+    const int below = used_before(max(e[h], 0));
+#ifdef ROUTE_EP4
+    cta[h] = ep4_slot(dyn_rank, b1, b2, b3, total, e[h], below, ctas);
+    mine[h] = cta[h] >= 0;
+#else
+//@else
   // Experts in use below x, for any x in [0, NEXP]; every lane shuffles.
   auto used_before = [&](int x) {
     const int w = x >> 5;
@@ -267,6 +467,7 @@ __device__ __forceinline__ void tables_warp(const int* s_pick, int* s_cnt, unsig
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
     const int below = used_before(max(e[h], 0));
+//@end
     if (dyn_size == 2) {
       const int home = e[h] >= NEXP / 2, idx = below - (home ? lower : 0), moved = idx >= cap;
       mine[h] = e[h] >= 0 && (moved ? 1 - home : home) == dyn_rank;
@@ -275,8 +476,17 @@ __device__ __forceinline__ void tables_warp(const int* s_pick, int* s_cnt, unsig
       mine[h] = e[h] >= local_start && e[h] < local_start + num_local;
       cta[h] = below - first;
     }
+//@sm103
+#endif
     cnt[h] = mine[h] ? s_cnt[e[h]] : 0;
   }
+#ifdef ROUTE_EP4
+#pragma unroll 1
+#endif
+//@else
+    cnt[h] = mine[h] ? s_cnt[e[h]] : 0;
+  }
+//@end
   for (int t = 0; t < num_tiles; ++t) {
     const int tile = t == 0 ? tile0 : (t == 1 ? tile1 : tile2);
     int* const e2p = tables + (long long)t * 5 * width;
@@ -285,8 +495,13 @@ __device__ __forceinline__ void tables_warp(const int* s_pick, int* s_cnt, unsig
     int* const cta_limit = e2p + 3 * width;
     int* const totals = e2p + 4 * width;
 #pragma unroll
+//@sm103
+    for (int h = 0; h < passes; ++h) {
+      const int i = pick(h);
+//@else
     for (int h = 0; h < 2; ++h) {
       const int i = lane + 32 * h;
+//@end
       if (i < n) {
         if (mine[h]) {
           const int permuted = cta[h] * tile + rank[h];
@@ -302,7 +517,11 @@ __device__ __forceinline__ void tables_warp(const int* s_pick, int* s_cnt, unsig
         }
       }
     }
+//@sm103
+    if (EP4_TABLES ? threadIdx.x == 32 : lane == 0) {
+//@else
     if (lane == 0) {
+//@end
       totals[0] = ctas;
       totals[1] = ctas * tile;
     }
@@ -310,9 +529,16 @@ __device__ __forceinline__ void tables_warp(const int* s_pick, int* s_cnt, unsig
 }
 
 // tables: [num_tiles, 5, width] (expanded -> permuted, permuted -> token, CTA -> expert, CTA -> row limit,
+//@sm103
+// (CTAs, padded rows)), experts numbered from local_start; null routes (and quantizes) only. With dyn_size == 2 (or the
+// ROUTE_EP4 build's four ranks) every rank holds every expert and the tables cover rank dyn_rank's share of the used
+// ones (the CuTe kernel's home_first_owner). Static inputs (bias, global scale) are read before the dependency wait,
+// the logits and x after it.
+//@else
 // (CTAs, padded rows)), experts numbered from local_start; null routes (and quantizes) only. With dyn_size == 2 both
 // ranks hold every expert and the tables cover rank dyn_rank's share of the used ones (the CuTe kernel's
 // home_first_owner). Static inputs (bias, global scale) are read before the dependency wait, the logits and x after it.
+//@end
 extern "C" __global__ void __cluster_dims__(CLUSTER, 1, 1) __launch_bounds__(THREADS, 1) dsv4_route_one(
     const float* logits, const float* __restrict__ bias, const __nv_bfloat16* x,
     const float* __restrict__ global_scale, int* ids, void* weights_out, unsigned char* xq, unsigned char* xsf,
@@ -386,6 +612,24 @@ extern "C" __global__ void __cluster_dims__(CLUSTER, 1, 1) __launch_bounds__(THR
           c3[2] = KEY_NONE;
         }
       }
+//@sm103
+      int e = ek[0];
+      if constexpr (EP4_TABLES) {
+#pragma unroll
+        for (int k = 1; k < TOPK; ++k) {
+          if (lane == k) e = ek[k];
+        }
+        if (lane < TOPK && with_tables) publish_pick(&s_pick[row * TOPK + lane], e, &s_bar);
+      }
+      float p[TOPK];
+#pragma unroll
+      for (int k = 0; k < TOPK; ++k) p[k] = s_sc[ek[k]];
+      float sk = p[0];
+#pragma unroll
+      for (int k = 1; k < TOPK; ++k) {
+        if (lane == k) {
+          if constexpr (!EP4_TABLES) e = ek[k];
+//@else
       float p[TOPK];
 #pragma unroll
       for (int k = 0; k < TOPK; ++k) p[k] = s_sc[ek[k]];
@@ -395,6 +639,7 @@ extern "C" __global__ void __cluster_dims__(CLUSTER, 1, 1) __launch_bounds__(THR
       for (int k = 1; k < TOPK; ++k) {
         if (lane == k) {
           e = ek[k];
+//@end
           sk = p[k];
         }
       }
@@ -403,12 +648,16 @@ extern "C" __global__ void __cluster_dims__(CLUSTER, 1, 1) __launch_bounds__(THR
         const float total = route::add_rn(route::add_rn(route::add_rn(p[0], p[4]), route::add_rn(p[2], 0.0f)),
                                           route::add_rn(route::add_rn(p[1], p[5]), route::add_rn(p[3], 0.0f)));
         const float w = route::mul_rn(route::div_rn(sk, route::add_rn(total, 1e-20f)), rsf);
+//@sm103
+        if (!EP4_TABLES && with_tables) publish_pick(&s_pick[row * TOPK + lane], e, &s_bar);
+//@else
         if (with_tables) {
           asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.s32 [%0], %1, [%2];" ::"r"(
                            cluster_addr(smem_u32(&s_pick[row * TOPK + lane]), 0)),
                        "r"(e), "r"(cluster_addr(smem_u32(&s_bar), 0))
                        : "memory");
         }
+//@end
         ids[row * TOPK + lane] = e;
         if (weights_bf16) {
           reinterpret_cast<unsigned short*>(weights_out)[row * TOPK + lane] = route::to_bf16_rn(w);
@@ -440,7 +689,12 @@ extern "C" __global__ void __cluster_dims__(CLUSTER, 1, 1) __launch_bounds__(THR
       "{\n\t.reg .pred p;\n\tW_%=:\n\tmbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], 0;\n\t"
       "@!p bra W_%=;\n\t}" ::"r"(smem_u32(&s_bar))
       : "memory");
+//@sm103
+  // With EP4_TABLES, all 64 lanes of warps one and two enter together, including lanes without a pick.
+  if (EP4_TABLES ? (warp == 1 || warp == 2) : warp == 0) {
+//@else
   if (warp == 0) {
+//@end
     tables_warp(s_pick, s_cnt, s_bits, m, tables, width, num_tiles, tile0, tile1, tile2, local_start, num_local,
                 dyn_rank, dyn_size);
   }
@@ -449,7 +703,8 @@ extern "C" __global__ void __cluster_dims__(CLUSTER, 1, 1) __launch_bounds__(THR
 
 
 class _Kernel:
-    def __init__(self, device_index: int, pdl: bool):
+    def __init__(self, device_index: int, pdl: bool, six_row_ep: int = 0):
+        """``six_row_ep``: the build for six route-only rows of the dynamic split over that many ranks (2 or 4)."""
         from cuda.bindings import driver as cu
         from cuda.bindings import nvrtc
 
@@ -465,8 +720,9 @@ class _Kernel:
             return res[1] if len(res) == 2 else res[1:]
 
         self._cu, self._check = cu, check
-        prog = check(nvrtc.nvrtcCreateProgram(_SRC.encode(), b"dsv4_route_one.cu", 0, [], []))
         major, minor = torch.cuda.get_device_capability(device_index)
+        src = arch_source(_SRC, major * 10 + minor)
+        prog = check(nvrtc.nvrtcCreateProgram(src.encode(), b"dsv4_route_one.cu", 0, [], []))
         cuda_home = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH") or "/usr/local/cuda"
         # The architecture-specific target has the E2M1 / E4M3 conversions.
         opts = [
@@ -476,6 +732,10 @@ class _Kernel:
         ]
         if pdl:
             opts.append(b"-DUSE_PDL")
+        if six_row_ep:
+            opts.append(b"-DROUTE_EXACT")
+        if six_row_ep == 4:
+            opts.append(b"-DROUTE_EP4")
         if nvrtc.nvrtcCompileProgram(prog, len(opts), opts)[0] != nvrtc.nvrtcResult.NVRTC_SUCCESS:
             size = check(nvrtc.nvrtcGetProgramLogSize(prog))
             log = b" " * size
@@ -487,7 +747,8 @@ class _Kernel:
         # cuModuleLoadData needs the device's primary context current.
         torch.zeros(1, device=torch.device("cuda", device_index))
         self.module = check(cu.cuModuleLoadData(cubin))
-        self.fn = check(cu.cuModuleGetFunction(self.module, b"dsv4_route_one"))
+        name = b"dsv4_route_one_ep4" if six_row_ep == 4 else b"dsv4_route_one"
+        self.fn = check(cu.cuModuleGetFunction(self.module, name))
         self.pdl = pdl
 
     def launch(self, args) -> None:
@@ -535,6 +796,27 @@ def _kernel(device_index: int, pdl: bool) -> Optional[_Kernel]:
     return kernel
 
 
+_six_row_kernels: dict[tuple[int, int], Optional[_Kernel]] = {}
+
+
+def _six_row_kernel(device_index: int, ep: int) -> Optional[_Kernel]:
+    """The device's build for six route-only rows of the dynamic split over ``ep`` ranks, compiled at the first eager
+    call (never inside a graph capture); None where it does not compile."""
+    key = (device_index, ep)
+    if key in _six_row_kernels or torch.cuda.is_current_stream_capturing():
+        return _six_row_kernels.get(key)
+    with _lock:
+        if key not in _six_row_kernels:
+            try:
+                _six_row_kernels[key] = _Kernel(device_index, True, six_row_ep=ep)
+            except (RuntimeError, ImportError) as exc:
+                from tensorrt_llm.logger import logger
+
+                _six_row_kernels[key] = None
+                logger.warning(f"DeepSeek-V4 six-row EP{ep} route kernel unavailable ({exc})")
+    return _six_row_kernels[key]
+
+
 def applies(num_tokens: int, num_experts: int, top_k: int, routing_tiles: tuple[int, ...]) -> bool:
     """Whether a routing-table launch of this shape takes the one-cluster kernel."""
     return (
@@ -562,12 +844,46 @@ def route_one(
     global_scale: Optional[torch.Tensor] = None,
     x_fp4: Optional[torch.Tensor] = None,
     x_sf: Optional[torch.Tensor] = None,
+    one_cluster_ep4: bool = False,
 ) -> bool:
     """Route (and with ``x`` quantize) as ``dsv4_route`` / ``dsv4_route_nvfp4_quant`` with tables;
     False leaves the call to them (an input layout it does not take, or no compiled kernel)."""
     num_tokens = logits.shape[0]
-    if dynamic_ep is not None and int(dynamic_ep[1]) != 2:
-        # The kernel's dynamic split is the two-rank rule; the CuTe DSL launch serves the others.
+    ep = int(dynamic_ep[1]) if dynamic_ep is not None else 0
+    if dynamic_ep is not None and ep not in (2, 4):
+        # The kernel's dynamic splits are the two- and four-rank rules; the CuTe DSL launch serves the others.
+        return False
+    # Six route-only rows of a dynamic split on SM103 take the build with the CuTe DSL kernel's subnormal scores.
+    exact_scores = (
+        dynamic_ep is not None
+        and pdl
+        and x is None
+        and global_scale is None
+        and x_fp4 is None
+        and x_sf is None
+        and 0 <= int(dynamic_ep[0]) < ep
+        and local_start == 0
+        and num_local == NUM_EXPERTS
+        and logits.shape == (6, NUM_EXPERTS)
+        and logits.is_cuda
+        and bias.shape == (NUM_EXPERTS,)
+        and ids.shape == weights.shape == (6, TOP_K)
+        and ids.dtype == torch.int32
+        and weights.dtype == torch.bfloat16
+        and ids.is_contiguous()
+        and weights.is_contiguous()
+        and routing_tiles in ((8,), (8, 16, 32))
+        and tables.ndim == 3
+        and tables.shape[:2] == (len(routing_tiles), 5)
+        and tables.shape[2] >= (6 * TOP_K // ep) * routing_tiles[-1] + 1
+        and tables.shape[2] % 4 == 0
+        and tables.dtype == torch.int32
+        and tables.data_ptr() % 16 == 0
+        and logits.device == bias.device == ids.device == weights.device == tables.device
+        and get_sm_version() == 103
+    )
+    # The four-rank split takes that build only where the caller fixed ``one_cluster_ep4`` at load.
+    if ep == 4 and not (one_cluster_ep4 and exact_scores):
         return False
     if (
         logits.dtype != torch.float32
@@ -587,7 +903,11 @@ def route_one(
         or global_scale.dtype != torch.float32
     ):
         return False
-    kernel = _kernel(logits.device.index, pdl)
+    kernel = (
+        _six_row_kernel(logits.device.index, ep)
+        if exact_scores
+        else _kernel(logits.device.index, pdl)
+    )
     if kernel is None:
         return False
 
@@ -605,4 +925,12 @@ def route_one(
         *(ctypes.c_int32(v) for v in (dynamic_ep or (0, 0))),
     ]  # fmt: skip
     kernel.launch(args)
+    if exact_scores and torch.cuda.is_current_stream_capturing():
+        from tensorrt_llm.logger import logger
+
+        logger.info_once(
+            f"SM103 captured six-row EP{ep} one-cluster routing"
+            + (", tables built by two warps during the weight normalization" if ep == 4 else ""),
+            key=f"sm103_route_one_ep{ep}",
+        )
     return True

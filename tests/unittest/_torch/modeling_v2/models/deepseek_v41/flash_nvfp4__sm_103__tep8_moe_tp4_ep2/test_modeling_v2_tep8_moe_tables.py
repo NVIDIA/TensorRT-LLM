@@ -86,12 +86,13 @@ def test_route_tables_cells(cell, certifying):  # noqa: F811
 )
 def test_route_only_cells(cell, certifying):  # noqa: F811
     """The route-only launch routes as the quantizing one (same scope), and as the family reference."""
+    skip_off_arch(cell)
     certifying(dsv4_route_tables)
     s = cell.spec
     logits, bias, x, g = _route_inputs(s["n"], s["experts"], gen_for(cell))
-    dyn = s.get("dynamic_rank")
+    dyn, one_cluster_ep4 = s.get("dynamic_rank"), s.get("one_cluster_ep4", False)
     ids, w, tables = dsv4_route_tables(
-        logits, bias, TOPK, SCALE, H, s["first"], s["count"], TILES, dyn
+        logits, bias, TOPK, SCALE, H, s["first"], s["count"], TILES, dyn, one_cluster_ep4
     )
     ids0, w0, _, _, tables0 = dsv4_route_nvfp4_quant_tables(
         logits, bias, x, g, TOPK, SCALE, s["first"], s["count"], TILES, dyn
