@@ -613,7 +613,8 @@ __global__ void applyBiasRopeUpdateKVCache(QKVPreprocessingParams<T, KVCacheBuff
 
             bool const useKVCache = !params.q_only_input && params.kv_cache_buffer.data != nullptr;
             auto token_idx_in_kv_cache = token_idx_in_seq;
-            bool valid_kv_cache_pos = useKVCache;
+            // Skip KV block lookups for inactive Helix ranks or negative cache positions.
+            bool const valid_kv_cache_pos = useKVCache && !helix_inactive && token_idx_in_kv_cache >= 0;
 
             // Make sure pairs of q or v vecs have been read before write.
             // One block will handle single head.
@@ -621,12 +622,15 @@ __global__ void applyBiasRopeUpdateKVCache(QKVPreprocessingParams<T, KVCacheBuff
 
             if (valid_head_dim_idx)
             {
-                auto kDst
-                    = reinterpret_cast<TDst*>(params.kv_cache_buffer.getKBlockPtr(batch_idx, token_idx_in_kv_cache));
-                auto vDst
-                    = reinterpret_cast<TDst*>(params.kv_cache_buffer.getVBlockPtr(batch_idx, token_idx_in_kv_cache));
-                int inBlockIdx = params.kv_cache_buffer.getKVLocalIdx(
-                    token_idx_in_kv_cache, kv_head_idx, sizePerHeadDivX, channelIdx);
+                auto kDst = valid_kv_cache_pos
+                    ? reinterpret_cast<TDst*>(params.kv_cache_buffer.getKBlockPtr(batch_idx, token_idx_in_kv_cache))
+                    : static_cast<TDst*>(nullptr);
+                auto vDst = valid_kv_cache_pos
+                    ? reinterpret_cast<TDst*>(params.kv_cache_buffer.getVBlockPtr(batch_idx, token_idx_in_kv_cache))
+                    : static_cast<TDst*>(nullptr);
+                int inBlockIdx = valid_kv_cache_pos ? params.kv_cache_buffer.getKVLocalIdx(
+                                     token_idx_in_kv_cache, kv_head_idx, sizePerHeadDivX, channelIdx)
+                                                    : 0;
                 VecType k_to_cache = params.position_shift_enabled ? k_wo_pos : k;
 
                 auto const dst_q_idx = static_cast<size_t>(global_token_idx) * params.q_hidden_size + hidden_idx;
@@ -678,7 +682,7 @@ __global__ void applyBiasRopeUpdateKVCache(QKVPreprocessingParams<T, KVCacheBuff
                         }
                     }
 
-                    if (valid_kv_cache_pos && !helix_inactive)
+                    if (valid_kv_cache_pos)
                     {
                         if constexpr (ENABLE_8BITS_CACHE)
                         {
@@ -1048,15 +1052,16 @@ __global__ void applyBiasRopeUpdateKVCacheV2(QKVPreprocessingParams<T, KVCacheBu
 
         auto const channelIdx = head_dim_vec_idx;
         bool const useKVCache = !params.q_only_input && (GEN_PHASE || params.kv_cache_buffer.data != nullptr);
-        bool valid_kv_cache_pos = useKVCache;
+        // Skip KV block lookups for inactive Helix ranks or negative cache positions.
+        bool const valid_kv_cache_pos = useKVCache && !helix_inactive && token_idx_in_kv_cache >= 0;
 
-        auto kDst = useKVCache
+        auto kDst = valid_kv_cache_pos
             ? reinterpret_cast<TCache*>(params.kv_cache_buffer.getKBlockPtr(batch_idx, token_idx_in_kv_cache))
-            : (TCache*) (nullptr);
-        auto vDst = useKVCache
+            : static_cast<TCache*>(nullptr);
+        auto vDst = valid_kv_cache_pos
             ? reinterpret_cast<TCache*>(params.kv_cache_buffer.getVBlockPtr(batch_idx, token_idx_in_kv_cache))
-            : (TCache*) (nullptr);
-        auto inBlockIdx = useKVCache
+            : static_cast<TCache*>(nullptr);
+        auto inBlockIdx = valid_kv_cache_pos
             ? params.kv_cache_buffer.getKVLocalIdx(token_idx_in_kv_cache, kv_head_idx, VECS_PER_HEAD, channelIdx)
             : int32_t(0);
 
@@ -1114,7 +1119,7 @@ __global__ void applyBiasRopeUpdateKVCacheV2(QKVPreprocessingParams<T, KVCacheBu
                     }
                 }
 
-                if (valid_kv_cache_pos && !helix_inactive)
+                if (valid_kv_cache_pos)
                 {
                     if constexpr (ENABLE_8BITS_CACHE)
                     {

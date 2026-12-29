@@ -54,7 +54,10 @@ import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
+from cutlass.experimental import primitives as prims
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
+
+from tensorrt_llm._torch.cute_dsl_barrier import SubsetNamedBarrier, cluster_pipeline
 
 from ..utils import wait_for_tmem_alloc
 
@@ -258,16 +261,16 @@ class Sm100BlockwiseGemmKernel:
         self.num_regs_acc_update_warps = 216
 
         # Set barrier for epilogue sync and tmem ptr sync
-        self.epilog_sync_barrier = pipeline.NamedBarrier(
+        self.epilog_sync_barrier = SubsetNamedBarrier(
             barrier_id=1,
             num_threads=32 * len(self.epilog_warp_id),
         )
-        self.tmem_alloc_barrier = pipeline.NamedBarrier(
+        self.tmem_alloc_barrier = SubsetNamedBarrier(
             barrier_id=2,
             num_threads=32
             * len((self.mma_warp_id, *self.epilog_warp_id, *self.acc_update_warp_id)),
         )
-        self.sched_sync_barrier = pipeline.NamedBarrier(
+        self.sched_sync_barrier = SubsetNamedBarrier(
             barrier_id=3,
             num_threads=self.threads_per_warp,
         )
@@ -762,6 +765,8 @@ class Sm100BlockwiseGemmKernel:
             cta_layout_vmnk=cluster_layout_vmnk,
             defer_sync=True,
         )
+        if cutlass.const_expr(use_2cta_instrs):
+            ab_pipeline = cluster_pipeline(ab_pipeline)
 
         # Initialize mainloop scale_pipeline (barrier) and states
         scale_pipeline_producer_group = pipeline.CooperativeGroup(
@@ -794,6 +799,8 @@ class Sm100BlockwiseGemmKernel:
             cta_layout_vmnk=cluster_layout_vmnk,
             defer_sync=True,
         )
+        if cutlass.const_expr(use_2cta_instrs):
+            acc_pipeline = cluster_pipeline(acc_pipeline)
 
         # Initialize epilogue pipeline (barrier) and states
         epi_pipeline_producer_group = pipeline.CooperativeGroup(
@@ -1450,6 +1457,9 @@ class Sm100BlockwiseGemmKernel:
                     if is_leader_cta:
                         # Conditionally wait for AB buffer full
                         ab_pipeline.consumer_wait(ab_consumer_state, peek_ab_full_status)
+                        if cutlass.const_expr(self.use_2cta_instrs):
+                            # Order both the accumulator and the input stages after successful probes.
+                            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
                         # tCtAcc += tCrA * tCrB
                         num_kblocks = cute.size(tCrA, mode=[2])
@@ -1652,6 +1662,9 @@ class Sm100BlockwiseGemmKernel:
                     #
 
                     acc_pipeline.consumer_wait(acc_consumer_state, peek_acc_full_status)
+                    if cutlass.const_expr(self.use_2cta_instrs):
+                        # A successful probe skips the blocking wait and its TMEM fence.
+                        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
                     tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
 

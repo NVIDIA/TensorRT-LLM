@@ -9,8 +9,9 @@ import ctypes
 import functools
 import os
 import weakref
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, ClassVar, FrozenSet, List, Optional, Protocol, Tuple
+from typing import TYPE_CHECKING, Callable, ClassVar, FrozenSet, List, Optional, Protocol, Tuple
 
 import numpy as np
 import torch
@@ -20,6 +21,7 @@ import tensorrt_llm.bindings
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._torch.pyexecutor import device_copy
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, SharedStorageCopyCache
 from tensorrt_llm._torch.utils import maybe_compile
 from tensorrt_llm._utils import get_sm_version, prefer_pinned
 from tensorrt_llm.deep_gemm import get_paged_mqa_logits_metadata
@@ -149,6 +151,72 @@ def _async_h2d_copy(
             dst[row].copy_(src[row], non_blocking=True)
         return
     dst.copy_(src, non_blocking=True)
+
+
+class _DSACopyState:
+    """Owner-bound copy cache and clamp watermark state for DSA staged uploads.
+
+    Attached lazily to ``cuda_graph_buffers`` (when pooled) or to ``DSAtrtllmAttentionMetadata``
+    (when unpooled) only on steps where a DSA ``CopySite`` merges into an open pack.
+    """
+
+    def __init__(self) -> None:
+        self.copies = SharedStorageCopyCache()
+        # (storage_ptr, dtype) -> clamped prefix byte length starting at storage offset 0.
+        self._clamped_prefixes: dict[tuple[int, torch.dtype], int] = {}
+
+    @staticmethod
+    def _dense_prefix_key(buf: torch.Tensor) -> Optional[tuple[tuple[int, torch.dtype], int]]:
+        if not buf.is_contiguous() or buf.storage_offset() != 0:
+            return None
+        return (
+            (buf.untyped_storage().data_ptr(), buf.dtype),
+            buf.numel() * buf.element_size(),
+        )
+
+    def clamp_once(self, buf: torch.Tensor) -> None:
+        """Clamp ``buf`` non-negative, skipping already-clamped dense storage prefixes."""
+        prefix = self._dense_prefix_key(buf)
+        if prefix is None:
+            buf.clamp_(min=0)
+            return
+        key, end_bytes = prefix
+        if self._clamped_prefixes.get(key, 0) < end_bytes:
+            buf.clamp_(min=0)
+            self._clamped_prefixes[key] = end_bytes
+
+    def record_clamped(self, buf: torch.Tensor) -> None:
+        """Record that ``buf`` was just clamped non-negative."""
+        prefix = self._dense_prefix_key(buf)
+        if prefix is None:
+            return
+        key, end_bytes = prefix
+        if self._clamped_prefixes.get(key, 0) < end_bytes:
+            self._clamped_prefixes[key] = end_bytes
+
+    def unclamp_callback(self, buf: torch.Tensor) -> Callable[[], None]:
+        """Return a zero-tensor callback clearing clamp marks for ``buf``'s backing storage."""
+        clamped_prefixes = self._clamped_prefixes
+        storage_ptr = buf.untyped_storage().data_ptr()
+
+        def _clear() -> None:
+            for key in [k for k in clamped_prefixes if k[0] == storage_ptr]:
+                clamped_prefixes.pop(key, None)
+
+        return _clear
+
+    def forget_storages(self, storage_ptrs: Optional[set[int]]) -> None:
+        """Release cached copy records and clamp marks for freed pool storages."""
+        self.copies.forget_storages(storage_ptrs)
+        if storage_ptrs is None:
+            self._clamped_prefixes.clear()
+            return
+        for key in [k for k in self._clamped_prefixes if k[0] in storage_ptrs]:
+            self._clamped_prefixes.pop(key, None)
+
+    def clear(self) -> None:
+        self.copies.clear()
+        self._clamped_prefixes.clear()
 
 
 if TYPE_CHECKING:
@@ -298,6 +366,8 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
     # falls back to the static draft-token ceiling.
     runtime_tokens_per_gen_step: int = 0
     _preserve_ix_bt_shadow: bool = field(default=False, init=False)
+    _dsa_defer_decode_outputs: bool = field(default=False, init=False, repr=False)
+    supports_helix_deferred_decode_outputs: ClassVar[bool] = True
 
     @property
     def has_mixed_precision_high_rows(self) -> bool:
@@ -376,6 +446,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         self.num_ctx_mla_kv_tokens = 0
         self.nvfp4_mla_context_fp8_scratch = None
         self._radix_rows_per_sequence = 1
+        self._dsa_defer_decode_outputs = False
         super().__init__(*args, **kwargs)
         sparse_metadata_params = self.sparse_metadata_params
         if not isinstance(sparse_metadata_params, DSAMetadataParams):
@@ -547,6 +618,110 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
     def _has_mixed_precision_staging(self) -> bool:
         # No staging: attention reads the gather's FP8 scratch.
         return False
+
+    @contextmanager
+    def defer_cuda_graph_decode_outputs(self):
+        """Engine-only scope for pure-decode CUDA graph preparation.
+
+        Allows ``Indexer.prepare_scheduler_metadata`` to defer schedule builds to
+        ``on_update_kv_lens`` during graph replay. Direct ``prepare`` callers stay eager.
+        """
+        previous = self._dsa_defer_decode_outputs
+        self._dsa_defer_decode_outputs = True
+        try:
+            yield
+        finally:
+            self._dsa_defer_decode_outputs = previous
+
+    def _defers_scheduler_metadata_to_refresh(self) -> bool:
+        """Whether ``Indexer.prepare_scheduler_metadata`` may defer DeepGEMM schedules to
+        ``on_update_kv_lens`` while staged ``kv_lens`` uploads remain in an open pack.
+
+        Requires the runner's ``defer_cuda_graph_decode_outputs`` scope and
+        ``_indexer_compress_ratio <= 1`` so ``get_indexer_kv_lens`` reads no staged
+        device lengths before the pack flushes.
+        """
+        return (
+            self._dsa_defer_decode_outputs
+            and self.is_cuda_graph
+            and self.num_contexts == 0
+            and not self.is_ragged_verify
+            and self._indexer_compress_ratio <= 1
+            and (not self.enable_helix or self._helix_spec_tokens_valid)
+        )
+
+    def _get_copy_state(self, *, create: bool = False) -> Optional[_DSACopyState]:
+        owner = self.cuda_graph_buffers if self.cuda_graph_buffers is not None else self
+        state: Optional[_DSACopyState] = getattr(owner, "_dsa_copy_state", None)
+        if state is None and create:
+            state = _DSACopyState()
+            setattr(owner, "_dsa_copy_state", state)
+            register_hook = getattr(owner, "register_release_hook", None)
+            if callable(register_hook):
+                register_hook(state.forget_storages)
+        return state
+
+    def forget_copy_records(self) -> None:
+        """Drop host-side upload records pinning this metadata's retired graph buffers."""
+        pool = self.cuda_graph_buffers
+        if pool is not None:
+            pool_state: Optional[_DSACopyState] = getattr(pool, "_dsa_copy_state", None)
+            if pool_state is not None:
+                views = [
+                    buf
+                    for buf in (
+                        getattr(self, "block_table", None),
+                        getattr(self, "indexer_k_cache_block_offsets", None),
+                        getattr(self, "block_table_expanded", None),
+                        getattr(self, "draft_block_table", None),
+                        getattr(self, "draft_indexer_k_cache_block_offsets", None),
+                        getattr(self, "draft_block_table_expanded", None),
+                    )
+                    if buf is not None
+                ]
+                pool_state.copies.forget_tensors(views)
+        local_state: Optional[_DSACopyState] = getattr(self, "_dsa_copy_state", None)
+        if local_state is not None:
+            local_state.clear()
+            delattr(self, "_dsa_copy_state")
+        self._invalidate_ix_bt_shadow()
+
+    def _copy_clamped_rows(
+        self, site: CopySite, dst_buf: torch.Tensor, src_rows: torch.Tensor, num_rows: int
+    ) -> None:
+        """Upload ``src_rows`` into ``dst_buf[:num_rows]`` and keep ``dst_buf >= 0``.
+
+        When ``site`` merges into an open pack, clamp the device buffer once and clamp staged
+        host rows thereafter. No device ``clamp_`` runs between staging and flush.
+        """
+        if device_copy.merges_now(site):
+            clamped = src_rows.clamp(min=0)
+            state = self._get_copy_state(create=True)
+            assert state is not None
+            state.clamp_once(dst_buf)
+            on_drop = state.unclamp_callback(dst_buf) if device_copy.CHECK_MODE else None
+            if site is CopySite.DSA_INDEXER_BLOCK_OFFSETS:
+                # DeviceCopyBuffer owns its pinned snapshot on eager fallback, so keep
+                # host rows pageable on unchanged and changed_span decode steps.
+                state.copies.update(
+                    dst_buf,
+                    site,
+                    clamped,
+                    view=dst_buf[:num_rows],
+                    changed_span=True,
+                    pin_memory=prefer_pinned(),
+                    on_drop=on_drop,
+                )
+            else:
+                device_copy.copy(site, dst_buf[:num_rows], clamped, on_drop=on_drop)
+        else:
+            state = self._get_copy_state(create=False)
+            if state is not None and site is CopySite.DSA_INDEXER_BLOCK_OFFSETS:
+                state.copies.invalidate(dst_buf)
+            device_copy.copy(site, dst_buf[:num_rows], src_rows)
+            dst_buf.clamp_(min=0)
+            if state is not None:
+                state.record_clamped(dst_buf)
 
     def prepare(self):
         self._validate_ragged_verification()
@@ -1640,14 +1815,23 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         offsets_dst = dev_ix[: self.num_seqs]
         offsets_src = self.host_indexer_k_cache_block_offsets[: self.num_seqs]
         if getattr(self, "_snapshot_draft_host_copies", False):
+            state = self._get_copy_state(create=False)
+            if state is not None:
+                state.copies.invalidate(dev_ix)
             device_copy.copy(
                 DSACopySite.DRAFT_INDEXER_BLOCK_OFFSETS,
                 offsets_dst,
                 offsets_src,
                 snapshot=device_copy.snapshot_host,
             )
+            if device_copy.merges_now(DSACopySite.DRAFT_INDEXER_BLOCK_OFFSETS):
+                device_copy.barrier()
+            dev_ix.clamp_(min=0)
+            if state is not None:
+                state.record_clamped(dev_ix)
         elif (
-            dev_ix.is_cuda
+            not device_copy.merges_now(CopySite.DSA_INDEXER_BLOCK_OFFSETS)
+            and dev_ix.is_cuda
             and self.num_seqs > 0
             and not (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
             and not self.host_indexer_k_cache_block_offsets.is_pinned()
@@ -1655,6 +1839,9 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             and self.block_table.ndim == 2
             and dev_ix.ndim == 2
         ):
+            state = self._get_copy_state(create=False)
+            if state is not None:
+                state.copies.invalidate(dev_ix)
             n_elems = int(self.num_seqs) * int(dev_ix.shape[1])
             ring = self._get_pinned_staging_ring(
                 self.block_table,
@@ -1665,15 +1852,24 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             r_idx, _buf_bt, buf_ix, ev = self._acquire_staging_slot(ring)
             stage_ix = buf_ix[:n_elems].view(self.num_seqs, dev_ix.shape[1])
             stage_ix.copy_(offsets_src)
-            _async_h2d_copy(offsets_dst, stage_ix)
+            device_copy.copy(CopySite.DSA_INDEXER_BLOCK_OFFSETS, offsets_dst, stage_ix)
             if ev is not None:
                 ev.record(torch.cuda.current_stream(dev_ix.device))
                 ring["ring_used"][r_idx] = True
+            # Sanitize graph-padding entries that may be stale after cache
+            # eviction or host-cache onboarding.
+            dev_ix.clamp_(min=0)
+            if state is not None:
+                state.record_clamped(dev_ix)
         else:
-            offsets_dst.copy_(offsets_src, non_blocking=True)
-        # Sanitize graph-padding entries that may be stale after cache
-        # eviction or host-cache onboarding.
-        dev_ix.clamp_(min=0)
+            # Sanitize graph-padding entries that may be stale after cache
+            # eviction or host-cache onboarding.
+            self._copy_clamped_rows(
+                CopySite.DSA_INDEXER_BLOCK_OFFSETS,
+                dev_ix,
+                offsets_src,
+                self.num_seqs,
+            )
         return pool_indices
 
     def set_skip_topk(self, skip: bool) -> None:
@@ -2023,8 +2219,10 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             gen_kv_lens = self.get_indexer_kv_lens(kv_lens[self.num_contexts : self.num_seqs])
             gen_kv_lens_expanded, num_tokens = self.expand_per_gen_token(gen_kv_lens)
             self.kv_lens_expanded_host[:num_tokens].copy_(gen_kv_lens_expanded)
-            self.kv_lens_expanded_cuda[:num_tokens].copy_(
-                self.kv_lens_expanded_host[:num_tokens], non_blocking=True
+            device_copy.copy(
+                CopySite.DSA_KV_LENS_EXPANDED,
+                self.kv_lens_expanded_cuda[:num_tokens],
+                self.kv_lens_expanded_host[:num_tokens],
             )
 
             if self.kv_cache_manager is not None and self.num_generations > 0:
@@ -2034,10 +2232,12 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 ]
                 expanded_blocks, _ = self.expand_per_gen_token(gen_blocks, dim=0)
                 self.host_block_table_expanded[:num_tokens, :max_len].copy_(expanded_blocks)
-                self.block_table_expanded[:num_tokens].copy_(
-                    self.host_block_table_expanded[:num_tokens], non_blocking=True
+                self._copy_clamped_rows(
+                    CopySite.DSA_BLOCK_TABLE_EXPANDED,
+                    self.block_table_expanded,
+                    self.host_block_table_expanded[:num_tokens],
+                    num_tokens,
                 )
-                self.block_table_expanded.clamp_(min=0)
 
             if self.is_ragged_verify:
                 self._prepare_ragged_row_kv_lens(kv_lens)
@@ -2077,15 +2277,19 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 )
                 atom_lens = atom_lens.reshape(-1)
                 self.kv_lens_expanded_host[:num_rows].copy_(atom_lens)
-                self.kv_lens_expanded_cuda[:num_rows].copy_(
-                    self.kv_lens_expanded_host[:num_rows], non_blocking=True
+                device_copy.copy(
+                    CopySite.DSA_KV_LENS_EXPANDED,
+                    self.kv_lens_expanded_cuda[:num_rows],
+                    self.kv_lens_expanded_host[:num_rows],
                 )
             if expand_factor > 1:
                 num_tokens = self.num_generations * expand_factor
                 gen_kv_lens_expanded = gen_kv_lens.repeat_interleave(expand_factor)
                 self.kv_lens_expanded_host[:num_tokens].copy_(gen_kv_lens_expanded)
-                self.kv_lens_expanded_cuda[:num_tokens].copy_(
-                    self.kv_lens_expanded_host[:num_tokens], non_blocking=True
+                device_copy.copy(
+                    CopySite.DSA_KV_LENS_EXPANDED,
+                    self.kv_lens_expanded_cuda[:num_tokens],
+                    self.kv_lens_expanded_host[:num_tokens],
                 )
                 self._refresh_expanded_block_table(expand_factor)
         else:
@@ -2142,20 +2346,30 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             num_tokens = self.num_generations * repeat_factor
             expanded_blocks = gen_block_tensor.repeat_interleave(repeat_factor, dim=0)
         if getattr(self, "_snapshot_draft_host_copies", False):
+            state = self._get_copy_state(create=False)
+            if state is not None:
+                state.copies.invalidate(self.block_table_expanded)
             device_copy.copy(
                 DSACopySite.DRAFT_EXPANDED_BLOCK_TABLE,
                 self.block_table_expanded[:num_tokens, :max_len],
                 expanded_blocks,
                 snapshot=device_copy.snapshot_host,
             )
+            if device_copy.merges_now(DSACopySite.DRAFT_EXPANDED_BLOCK_TABLE):
+                device_copy.barrier()
+            self.block_table_expanded.clamp_(min=0)
+            if state is not None:
+                state.record_clamped(self.block_table_expanded)
         else:
             self.host_block_table_expanded[:num_tokens, :max_len].copy_(
                 expanded_blocks, non_blocking=True
             )
-            self.block_table_expanded[:num_tokens].copy_(
-                self.host_block_table_expanded[:num_tokens], non_blocking=True
+            self._copy_clamped_rows(
+                CopySite.DSA_BLOCK_TABLE_EXPANDED,
+                self.block_table_expanded,
+                self.host_block_table_expanded[:num_tokens],
+                num_tokens,
             )
-        self.block_table_expanded.clamp_(min=0)
 
     # Process-global shadow keyed by
     # (id(cache_manager), id(cuda_graph_buffers), dev_bt.data_ptr(), dev_ix.data_ptr())
@@ -2404,6 +2618,10 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             return False
         if getattr(self, "_snapshot_draft_host_copies", False):
             return False
+        if device_copy.merges_now(CopySite.DSA_BLOCK_TABLE) or device_copy.merges_now(
+            CopySite.DSA_INDEXER_BLOCK_OFFSETS
+        ):
+            return False
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             return False
         cuda_graph_buffers = getattr(self, "cuda_graph_buffers", None)
@@ -2495,6 +2713,12 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             num_seqs,
             int(dev_bt.shape[0]),
         )
+        if device_copy.is_open():
+            device_copy.barrier()
+        copy_state = self._get_copy_state(create=False)
+        if copy_state is not None:
+            copy_state.copies.invalidate(dev_bt)
+            copy_state.copies.invalidate(dev_ix)
         shadow = self._get_or_create_ix_bt_shadow(
             cache_manager,
             cuda_graph_buffers,
@@ -2504,6 +2728,8 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             num_blocks_total=num_blocks_i,
             page_scale=scale_i,
         )
+        if copy_state is not None:
+            copy_state.record_clamped(dev_ix)
         min_elems = min_cap * int(dev_bt.shape[1])
         ring: Optional[dict] = None
         r_idx = 0
@@ -2786,6 +3012,36 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         pool_indices = self._update_indexer_k_cache_block_offsets()
         if self.num_seqs <= 0 or max_blocks_used <= 0:
             return
+        is_draft_snapshot = getattr(self, "_snapshot_draft_host_copies", False)
+        use_pool_buffer = not is_draft_snapshot and device_copy.merges_now(CopySite.DSA_BLOCK_TABLE)
+        dst = self.block_table[: self.num_seqs, :max_blocks_used]
+        pad_cols = torch.arange(max_blocks_used, dtype=num_blocks_per_seq.dtype)
+        pad_mask = pad_cols.unsqueeze(0) >= num_blocks_per_seq[: self.num_seqs].unsqueeze(1)
+        if use_pool_buffer:
+            # CopyPlan tracks unchanged/changed-span uploads through DeviceCopyBuffer
+            # when DSA_BLOCK_TABLE merges into an open pack.
+            host_block_table = torch.empty(
+                (pool_indices.shape[0], max_blocks_used),
+                dtype=pool_indices.dtype,
+                pin_memory=False,
+            )
+            host_block_table.copy_(pool_indices[:, :max_blocks_used])
+            host_block_table.masked_fill_(pad_mask, -1)
+            state = self._get_copy_state(create=True)
+            assert state is not None
+            state.copies.update(
+                self.block_table,
+                CopySite.DSA_BLOCK_TABLE,
+                host_block_table,
+                view=dst,
+                changed_span=True,
+                pin_memory=prefer_pinned(),
+            )
+            return
+
+        state = self._get_copy_state(create=False)
+        if state is not None:
+            state.copies.invalidate(self.block_table)
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             # Stage full-width contiguous rows into the dedicated pinned capture buffer
             # so CUDA-graph capture never aliases the rotating eager ring.
@@ -2809,10 +3065,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             host_bt_rows = host_bt_full[: self.num_seqs]
             host_bt = host_bt_rows[:, :max_blocks_used]
             host_bt.copy_(pool_indices[: self.num_seqs, :max_blocks_used])
-            pad_cols = torch.arange(max_blocks_used, dtype=num_blocks_per_seq.dtype)
-            host_bt.masked_fill_(
-                pad_cols.unsqueeze(0) >= num_blocks_per_seq[: self.num_seqs].unsqueeze(1), -1
-            )
+            host_bt.masked_fill_(pad_mask, -1)
             if max_blocks_used < max_cols:
                 host_bt_rows[:, max_blocks_used:].fill_(-1)
             self.block_table[: self.num_seqs].copy_(host_bt_rows, non_blocking=True)
@@ -2830,11 +3083,10 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         r_idx, buf_bt, _, ev = self._acquire_staging_slot(ring)
         host_bt = buf_bt[:n_elems].view(self.num_seqs, max_blocks_used)
         host_bt.copy_(pool_indices[: self.num_seqs, :max_blocks_used])
-        pad_cols = torch.arange(max_blocks_used, dtype=num_blocks_per_seq.dtype)
-        host_bt.masked_fill_(
-            pad_cols.unsqueeze(0) >= num_blocks_per_seq[: self.num_seqs].unsqueeze(1), -1
-        )
-        _async_h2d_copy(self.block_table[: self.num_seqs, :max_blocks_used], host_bt)
+        host_bt.masked_fill_(pad_mask, -1)
+        if device_copy.is_open():
+            device_copy.barrier()
+        _async_h2d_copy(dst, host_bt)
         if ev is not None:
             ev.record(torch.cuda.current_stream(self.block_table.device))
             ring["ring_used"][r_idx] = True
@@ -2908,8 +3160,10 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 dtype=torch.int64,
                 out=self.host_gen_cached_token_indptr[1 : self.num_generations + 1],
             )
-            self.gen_cached_token_indptr[: self.num_generations + 1].copy_(
-                self.host_gen_cached_token_indptr[: self.num_generations + 1], non_blocking=True
+            device_copy.copy(
+                CopySite.DSA_GEN_CACHED_TOKEN_INDPTR,
+                self.gen_cached_token_indptr[: self.num_generations + 1],
+                self.host_gen_cached_token_indptr[: self.num_generations + 1],
             )
             # generation kv indptr
             torch.cumsum(
@@ -2918,8 +3172,10 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 dtype=torch.int64,
                 out=self.host_gen_kv_indptr[1 : self.num_generations + 1],
             )
-            self.gen_kv_indptr[: self.num_generations + 1].copy_(
-                self.host_gen_kv_indptr[: self.num_generations + 1], non_blocking=True
+            device_copy.copy(
+                CopySite.DSA_GEN_KV_INDPTR,
+                self.gen_kv_indptr[: self.num_generations + 1],
+                self.host_gen_kv_indptr[: self.num_generations + 1],
             )
         else:
             self.max_gen_seq_len = 0
@@ -2930,7 +3186,8 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         self.host_req_idx_per_token.numpy()[: self.num_tokens] = np.repeat(
             np.arange(self.num_seqs, dtype=np.int32), self.seq_lens.numpy()
         )
-        self.req_idx_per_token[: self.num_tokens].copy_(
+        device_copy.copy(
+            CopySite.DSA_REQ_IDX_PER_TOKEN,
+            self.req_idx_per_token[: self.num_tokens],
             self.host_req_idx_per_token[: self.num_tokens],
-            non_blocking=True,
         )

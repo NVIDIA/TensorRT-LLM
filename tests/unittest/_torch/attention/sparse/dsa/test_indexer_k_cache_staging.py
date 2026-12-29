@@ -38,6 +38,7 @@ import torch
 
 from tensorrt_llm._torch.attention.backends.sparse.dsa import metadata as dsa_metadata
 from tensorrt_llm._torch.attention.backends.sparse.dsa.metadata import (
+    CopySite,
     DSACopySite,
     DSAtrtllmAttentionMetadata,
     _async_h2d_copy,
@@ -716,3 +717,58 @@ def test_incremental_handles_tensor_copy_idx_bad_page_tail_and_beam_stride():
     exp_bt, exp_ix = _reference_tables(cm_beam, [50], [64], [1], 4)
     assert torch.equal(md_beam.block_table, exp_bt)
     assert torch.equal(md_beam.indexer_k_cache_block_offsets, exp_ix)
+
+
+def test_copy_plan_interop_and_forget_copy_records():
+    cm = _DummyCacheManager(max_requests=8, max_cols=8, tokens_per_block=64, page_scale=2)
+    pool = _DummyPool()
+    cm.set_request_blocks(1, 0, [3, 4])
+    md = _make_metadata(cm, pool, max_num_sequences=4, max_cols=8)
+    _set_batch(md, [1], [64], [1])
+
+    # Step 1 (non-merged): incremental shadow runs and allocates no _DSACopyState.
+    md.prepare_for_indexer_k_cache()
+    assert cm.get_pool_calls == 0
+    assert len(DSAtrtllmAttentionMetadata._GLOBAL_IX_BT_SHADOWS) == 1
+    assert getattr(pool, "_dsa_copy_state", None) is None
+
+    # Step 2 (merged CopyPlan): incremental shadow yields and invalidates itself;
+    # CopyPlan owns _DSACopyState copy records.
+    cm.set_request_blocks(1, 0, [3, 4, 9])
+    _set_batch(md, [1], [128], [1])
+    merged_sites = {CopySite.DSA_BLOCK_TABLE, CopySite.DSA_INDEXER_BLOCK_OFFSETS}
+    with (
+        patch.object(device_copy, "merges_now", side_effect=lambda site: site in merged_sites),
+        patch.object(dsa_metadata, "prefer_pinned", return_value=False),
+    ):
+        md.prepare_for_indexer_k_cache()
+
+    assert cm.get_pool_calls == 1
+    assert DSAtrtllmAttentionMetadata._GLOBAL_IX_BT_SHADOWS == {}
+    state = md._get_copy_state(create=False)
+    assert state is not None
+    assert state.copies.has_valid_record(md.block_table, CopySite.DSA_BLOCK_TABLE)
+    assert state.copies.has_valid_record(
+        md.indexer_k_cache_block_offsets, CopySite.DSA_INDEXER_BLOCK_OFFSETS
+    )
+    exp_bt, exp_ix = _reference_tables(cm, [1], [128], [1], 4)
+    assert torch.equal(md.block_table[:1, :3], exp_bt[:1, :3])
+    assert torch.equal(md.indexer_k_cache_block_offsets[:1], exp_ix[:1])
+
+    # Step 3 (back to non-merged): incremental shadow invalidates stale CopyPlan
+    # records and updates device buffers cleanly; forget_copy_records clears both.
+    cm.set_request_blocks(1, 0, [3, 4, 9, 15])
+    _set_batch(md, [1], [192], [1])
+    md.prepare_for_indexer_k_cache()
+    assert cm.get_pool_calls == 1
+    assert len(DSAtrtllmAttentionMetadata._GLOBAL_IX_BT_SHADOWS) == 1
+    assert not state.copies.has_valid_record(md.block_table, CopySite.DSA_BLOCK_TABLE)
+    assert not state.copies.has_valid_record(
+        md.indexer_k_cache_block_offsets, CopySite.DSA_INDEXER_BLOCK_OFFSETS
+    )
+    exp_bt, exp_ix = _reference_tables(cm, [1], [192], [1], 4)
+    assert torch.equal(md.block_table, exp_bt)
+    assert torch.equal(md.indexer_k_cache_block_offsets, exp_ix)
+
+    md.forget_copy_records()
+    assert DSAtrtllmAttentionMetadata._GLOBAL_IX_BT_SHADOWS == {}

@@ -30,7 +30,7 @@ from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.mapping import Mapping
 
 from ..attention.backends import AttentionMetadata
-from .interface import SpecMetadata, SpecWorkerBase
+from .interface import SpecMetadata, SpecWorkerBase, advance_draft_runtime_kv_lens
 
 if TYPE_CHECKING:
     from ...llmapi.llm_args import DraftTargetDecodingConfig
@@ -130,6 +130,7 @@ class DraftTargetOneModelWorker(SpecWorkerBase):
                 runtime_draft_len - num_accepted_tokens[num_contexts:batch_size]
             )
             attn_metadata.kv_lens_cuda[:num_contexts] += 1
+            advance_draft_runtime_kv_lens(attn_metadata, batch_size)
 
         # Some attention backends keep extra indexing state derived from
         # seq_lens / kv_lens that must be refreshed for chained drafting.
@@ -142,6 +143,7 @@ class DraftTargetOneModelWorker(SpecWorkerBase):
     ):
         if hasattr(attn_metadata, "kv_lens_cuda"):
             attn_metadata.kv_lens_cuda[:batch_size] += 1
+            advance_draft_runtime_kv_lens(attn_metadata, batch_size)
 
         attn_metadata.update_for_spec_dec()
 

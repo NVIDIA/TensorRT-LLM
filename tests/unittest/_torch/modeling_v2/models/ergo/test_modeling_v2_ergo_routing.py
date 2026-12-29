@@ -2,10 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Ergo ModelCore routing, driven by synthetic configs on CPU.
 
-The family has one ModelCore, ``ergo_mxfp4__sm_103__default``, and no built-in model. The
-layouts it admits resolve to its class. Every other deployment is refused with a message
-that names the fact that ruled it out: ``auto`` raises ``NoTarget`` because nothing else
-can build the architecture, and ``require`` raises ``ValueError``.
+Ergo has no Modeling V1 fallback. A refused deployment raises NoTarget in auto mode
+and ValueError in require mode. Multi-tray deployments select their own ModelCore.
 """
 
 from types import SimpleNamespace
@@ -38,6 +36,9 @@ pytestmark = pytest.mark.cpu_only
 _SM103 = (10, 3)
 _DUMMY_MODEL = "/tmp/dummy_model"
 _TARGET = "models.ergo.ergo_mxfp4__sm_103__default.modeling.ModelingV2ErgoMxfp4Sm103Default"
+_TEP8_TARGET = "models.ergo.ergo_mxfp4__sm_103__tep8.modeling.ModelingV2ErgoTep8"
+_DEP8_TARGET = "models.ergo.ergo_mxfp4__sm_103__dep8.modeling.ModelingV2ErgoDep8"
+_DEP16_TARGET = "models.ergo.ergo_mxfp4__sm_103__dep16.modeling.ModelingV2ErgoDep16"
 # Four ranks of one node: attention TP 4, the experts split over EP 4.
 _TEP4 = dict(world_size=4, tp_size=4, moe_ep_size=4, moe_tp_size=1)
 # Eight ranks over two four-GPU nodes: attention TP 8, the experts split over EP 8.
@@ -226,14 +227,14 @@ def test_another_layout_does_not_match(monkeypatch, mapping_kwargs, missed):
 def test_tep8_over_two_nodes_of_one_nvlink_domain_matches(monkeypatch):
     monkeypatch.setattr(MNNVLAllReduce, "is_mnnvl", staticmethod(lambda *a, **k: True))
     config = _model_config(_ergo_config(), **_TEP8)
-    assert _qualified(modeling_v2_resolve(config, _llm_args("require"))) == _TARGET
+    assert _qualified(modeling_v2_resolve(config, _llm_args("require"))) == _TEP8_TARGET
 
 
 def test_tep8_over_two_nodes_takes_the_largest_step_its_nvlink_workspace_holds(monkeypatch):
     """A MoE layer sums 2 x max_num_tokens rows, and the workspace states its size in a uint32."""
     monkeypatch.setattr(MNNVLAllReduce, "is_mnnvl", staticmethod(lambda *a, **k: True))
     config = _model_config(_ergo_config(), max_num_tokens=65408, **_TEP8)
-    assert _qualified(modeling_v2_resolve(config, _llm_args("require"))) == _TARGET
+    assert _qualified(modeling_v2_resolve(config, _llm_args("require"))) == _TEP8_TARGET
 
 
 def test_tep8_over_two_nodes_with_a_step_past_its_nvlink_workspace_does_not_match(monkeypatch):
@@ -253,7 +254,9 @@ def test_a_step_past_the_nvlink_workspace_matches_without_a_sum_across_nodes(mon
     """Inside one node and under attention DP no sum crosses the multi-node NVLink workspace."""
     monkeypatch.setattr(MNNVLAllReduce, "is_mnnvl", staticmethod(lambda *a, **k: True))
     config = _model_config(_ergo_config(), max_num_tokens=65409, **layout)
-    assert _qualified(modeling_v2_resolve(config, _llm_args("require"))) == _TARGET
+    assert _qualified(modeling_v2_resolve(config, _llm_args("require"))) == (
+        _DEP8_TARGET if layout == _DEP8 else _DEP16_TARGET if layout == _DEP16 else _TARGET
+    )
 
 
 def test_dep4_matches():
@@ -265,7 +268,9 @@ def test_dep4_matches():
 def test_attention_dp_over_several_nodes_matches(monkeypatch, layout):
     monkeypatch.setattr(MNNVLAllReduce, "is_mnnvl", staticmethod(lambda *a, **k: True))
     config = _model_config(_ergo_config(), **layout)
-    assert _qualified(modeling_v2_resolve(config, _llm_args("require"))) == _TARGET
+    assert _qualified(modeling_v2_resolve(config, _llm_args("require"))) == (
+        _DEP8_TARGET if layout == _DEP8 else _DEP16_TARGET
+    )
 
 
 @pytest.mark.parametrize("layout", [_TEP8_ONE_NODE, _DEP8_ONE_NODE], ids=["tep8", "dep8"])

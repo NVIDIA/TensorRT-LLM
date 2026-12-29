@@ -208,6 +208,8 @@ def test_py_result_mm_embedding_handles_use_shared_tensor_handles():
     assert [handle["method_key"] for handle in handles] == [2, 2]
     restored = [SharedTensorContainer.from_dict(handle).get_local_view() for handle in handles]
     assert torch.equal(torch.cat(restored, dim=0), source)
+    # Each handle maps only its own item, not the rest of the source.
+    assert all(tensor.untyped_storage().nbytes() == tensor.nbytes for tensor in restored)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
