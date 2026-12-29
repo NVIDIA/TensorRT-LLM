@@ -89,7 +89,7 @@ def load_image(image: Union[str, Image.Image],
     if isinstance(image, Image.Image):
         if apply_exif_orientation:
             image = ImageOps.exif_transpose(image)
-        return image.convert('RGB')
+        return convert_image_mode(image, "RGB")
 
     if isinstance(image, str) and urlparse(image).scheme in ("", "file"):
         image = _load_and_convert_image(

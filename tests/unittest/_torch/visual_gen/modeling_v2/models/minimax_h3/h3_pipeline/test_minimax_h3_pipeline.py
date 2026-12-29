@@ -2393,6 +2393,32 @@ def test_prepare_request_applies_exif_orientation_for_implicit_canvas(
         ),
         prepared_inputs={},
     )
+    pil_rgba_request = SimpleNamespace(
+        params=SimpleNamespace(
+            image_reference=[
+                SimpleNamespace(
+                    content=Image.open(BytesIO(rgba_transparent_png_bytes)),
+                    format="pil",
+                    role="first_frame",
+                )
+            ],
+            height=None,
+            width=None,
+            extra_params=None,
+        ),
+        prepared_inputs={},
+    )
+    rgba_file_uri_request = SimpleNamespace(
+        params=SimpleNamespace(
+            image_reference=[
+                SimpleNamespace(content=rgba_png_path.as_uri(), format="url", role="first_frame")
+            ],
+            height=None,
+            width=None,
+            extra_params=None,
+        ),
+        prepared_inputs={},
+    )
     rgba_path_request = SimpleNamespace(
         params=SimpleNamespace(
             image_reference=[
@@ -2420,6 +2446,8 @@ def test_prepare_request_applies_exif_orientation_for_implicit_canvas(
     pipeline.prepare_request(implicit_ordinary_request)
     pipeline.prepare_request(explicit_exif_request)
     pipeline.prepare_request(pil_exif_request)
+    pipeline.prepare_request(pil_rgba_request)
+    pipeline.prepare_request(rgba_file_uri_request)
     pipeline.prepare_request(rgba_path_request)
     pipeline.prepare_request(rgba_data_url_request)
 
@@ -2477,6 +2505,21 @@ def test_prepare_request_applies_exif_orientation_for_implicit_canvas(
     assert data_url_frame.getpixel((2, 2)) == (255, 255, 255)
     assert data_url_frame.getpixel((2, 37)) == (0, 0, 255)
     assert data_url_frame.getpixel((27, 37)) == (0, 0, 255)
+
+    # EXIF-oriented transparent RGBA PNG PIL.Image input composites alpha onto white
+    pil_rgba_frame = pil_rgba_request.prepared_inputs["keyframes"][0]
+    assert pil_rgba_frame.size == (30, 40)
+    assert (pil_rgba_request.params.height, pil_rgba_request.params.width) == portrait_canvas
+    assert pil_rgba_frame.tobytes() == data_url_frame.tobytes()
+
+    # EXIF-oriented RGBA PNG file:// URI preserves EXIF before RGB conversion
+    file_uri_frame = rgba_file_uri_request.prepared_inputs["keyframes"][0]
+    assert file_uri_frame.size == (30, 40)
+    _assert_top_right_red_only(file_uri_frame)
+    assert (
+        rgba_file_uri_request.params.height,
+        rgba_file_uri_request.params.width,
+    ) == portrait_canvas
 
     # Exercise real HTTP image decoding, including alpha compositing.
     http_images = {

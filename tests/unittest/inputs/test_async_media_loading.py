@@ -14,6 +14,7 @@ import base64
 import tempfile
 import threading
 from io import BytesIO
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -181,36 +182,65 @@ class TestLoadImageLocalFile:
         assert np.array_equal(np.asarray(async_image), expected)
 
 
-@pytest.mark.parametrize("source_kind", ["pil", "local_path", "file_uri", "data_url"])
+@pytest.mark.parametrize("source_kind", ["pil", "local_path", "file_uri", "data_url", "http_url"])
+@pytest.mark.parametrize("mode", ["RGB", "RGBA"])
 @pytest.mark.parametrize("apply_exif_orientation", [False, True])
-def test_load_image_exif_orientation(tmp_path, source_kind, apply_exif_orientation):
-    image = Image.new("RGB", (6, 4), color=(10, 20, 30))
-    marker = (220, 30, 40)
-    image.putpixel((1, 0), marker)
-    image.getexif()[274] = 6  # Rotate 90 degrees clockwise.
+def test_load_image_exif_orientation(
+    tmp_path, monkeypatch, source_kind, mode, apply_exif_orientation
+):
+    bg = (0, 0, 255, 255) if mode == "RGBA" else (0, 0, 255)
+    marker = (255, 0, 0, 255) if mode == "RGBA" else (255, 0, 0)
+    image = Image.new(mode, (40, 30), color=bg)
+    for y in range(12):
+        for x in range(12):
+            image.putpixel((x, y), marker)
+    if mode == "RGBA":
+        for y in range(18, 30):
+            for x in range(12):
+                image.putpixel((x, y), (0, 0, 0, 0))
+
+    exif = image.getexif()
+    exif[0x0112] = 6  # Rotate 90 degrees clockwise.
+    buffer = BytesIO()
+    image.save(buffer, format="PNG", exif=exif)
+    encoded = buffer.getvalue()
 
     if source_kind == "pil":
-        source = image
+        source = Image.open(BytesIO(encoded))
+        source.load()
     elif source_kind == "data_url":
-        buffer = BytesIO()
-        image.save(buffer, format="PNG", exif=image.getexif())
-        source = f"data:image/png;base64,{base64.b64encode(buffer.getvalue()).decode()}"
+        source = f"data:image/png;base64,{base64.b64encode(encoded).decode()}"
+    elif source_kind == "http_url":
+        source = f"https://example.com/exif_{mode.lower()}.png"
+
+        def _fake_safe_request_get(url, *, stream=False, **kwargs):
+            assert url == source
+            assert stream is True
+            del kwargs
+            return SimpleNamespace(raw=BytesIO(encoded))
+
+        monkeypatch.setattr(utils_module, "_safe_request_get", _fake_safe_request_get)
     else:
-        path = tmp_path / "exif orientation.png"
-        image.save(path, exif=image.getexif())
+        path = tmp_path / f"exif orientation {mode.lower()}.png"
+        path.write_bytes(encoded)
         source = path.as_uri() if source_kind == "file_uri" else str(path)
 
     result = utils_module.load_image(source, apply_exif_orientation=apply_exif_orientation)
 
     assert result.mode == "RGB"
+    expected_transparent = (255, 255, 255) if mode == "RGBA" else (0, 0, 255)
     if apply_exif_orientation:
-        assert result.size == (4, 6)
-        assert result.getpixel((3, 1)) == marker
-        assert result.getpixel((1, 0)) != marker
+        assert result.size == (30, 40)
+        assert result.getpixel((27, 2)) == (255, 0, 0)
+        assert result.getpixel((2, 2)) == expected_transparent
+        assert result.getpixel((2, 37)) == (0, 0, 255)
+        assert result.getpixel((27, 37)) == (0, 0, 255)
     else:
-        assert result.size == (6, 4)
-        assert result.getpixel((1, 0)) == marker
-        assert result.getpixel((3, 1)) != marker
+        assert result.size == (40, 30)
+        assert result.getpixel((2, 2)) == (255, 0, 0)
+        assert result.getpixel((2, 27)) == expected_transparent
+        assert result.getpixel((37, 2)) == (0, 0, 255)
+        assert result.getpixel((37, 27)) == (0, 0, 255)
 
 
 # ──────────────────────────────────────────────────────────────
