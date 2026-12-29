@@ -17,8 +17,12 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
 
+__extra_import_path__ = [".."]
+from _m31_dep_fmha import check_default_fmha  # noqa: E402
+
 try:
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_103__dep.attention import (  # noqa: E501
+        backend,
         cost_partition,
         cost_plan,
         indexer,
@@ -36,6 +40,11 @@ def _sm103() -> bool:
 
 
 needs_sm103 = pytest.mark.skipif(not _sm103(), reason="needs an sm_103 GPU")
+
+
+@needs_sm103
+def test_dep_default_fmha(monkeypatch: pytest.MonkeyPatch) -> None:
+    check_default_fmha(monkeypatch, backend.DepMsaSparseAttention, decode=backend.DepMsaDecodeFmha)
 
 
 def _expected_scheduler(lengths, workers, cost, query_length, heads):
