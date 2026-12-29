@@ -120,10 +120,12 @@ def test_fp8_in_cells(cell, certifying):  # noqa: F811
 
 def test_sm103_o_projection_tuning(monkeypatch):
     """Only a tuned decode pair may select two tiles. Capture reuses the winner."""
-    from tensorrt_llm._torch.autotuner import AutoTuner, autotune
+    from _torch.helpers import isolate_autotuner_cache
+
+    from tensorrt_llm._torch.autotuner import autotune
     from tensorrt_llm._torch.modules import low_m_gemm
 
-    if not low_m_gemm.sm103_dense_available(torch.device("cuda", torch.cuda.current_device())):
+    if not low_m_gemm.sm103_mhc_build_available(torch.device("cuda", torch.cuda.current_device())):
         pytest.skip("requires an SM103 build and device")
     monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
     gen = torch.Generator(device=DEV).manual_seed(45)
@@ -139,7 +141,7 @@ def test_sm103_o_projection_tuning(monkeypatch):
         return csa2_o_projection(*args, wo_b_scale=scales)
 
     monkeypatch.setattr(low_m_gemm, "fp8_grouped_lowm", record)
-    AutoTuner.get().clear_cache()
+    tuner = isolate_autotuner_cache(monkeypatch)
     with flashinfer_mxfp8_decode_graph_capture():
         ref = run()
         assert tiles == [1]
@@ -150,7 +152,14 @@ def test_sm103_o_projection_tuning(monkeypatch):
     monkeypatch.setattr(tune_module, "_tune_rows", (6,))
     monkeypatch.setattr(tune_module, "_tuned", set())
     tiles.clear()
-    tuner = AutoTuner.get()
+    # Tuning can still be active during a cold graph capture. No profiling is safe there.
+    cold_graph = torch.cuda.CUDAGraph()
+    with flashinfer_mxfp8_decode_graph_capture(), autotune(), torch.cuda.graph(cold_graph):
+        cold = run()
+    cold_graph.replay()
+    assert torch.equal(cold, ref)
+    assert tiles == [1]
+    tiles.clear()
     choose = tuner.choose_one
     choices = []
 

@@ -109,23 +109,33 @@ _LOW_M_PAIR = _LowMProjectionRunner()
 _PAIR_OP = "trtllm::dsv41_sm103_o_projection"
 
 
-def _tune_decode_pair(pos, cos_sin, wo_a, wo_a_scale, wo_b, wo_b_scale):
+def _tune_decode_pair(
+    pos: torch.Tensor,
+    cos_sin: torch.Tensor,
+    wo_a: torch.Tensor,
+    wo_a_scale: torch.Tensor,
+    wo_b: torch.Tensor,
+    wo_b_scale: torch.Tensor,
+) -> None:
     """Profile the registered decode shape during the engine's separate eager tuning pass."""
-    from tensorrt_llm._torch.modules.low_m_gemm import sm103_o_a_two_tiles_supported
+    from tensorrt_llm._torch.modules.linear import flashinfer_mxfp8_decode_graph_capture
+    from tensorrt_llm._torch.modules.low_m_gemm import sm103_o_a_tiles_tunable
 
     from .csa2_mxfp8_linear import _tune_rows
 
     if (
         6 not in _tune_rows
         or wo_b.shape != (5120, 1024)
-        or not sm103_o_a_two_tiles_supported(6, wo_a)
+        or not sm103_o_a_tiles_tunable(6, wo_a)
         or torch.cuda.is_current_stream_capturing()
     ):
         return
     # Prefill can have fewer than six rows. Use valid RoPE indices for all synthetic rows.
     att = wo_a.new_zeros((6, 4096), dtype=torch.bfloat16)
     inputs = [att, pos.new_zeros((6,)), cos_sin, wo_a, wo_a_scale, wo_b, wo_b_scale]
-    AutoTuner.get().choose_one(_PAIR_OP, [_LOW_M_PAIR], _LOW_M_PAIR.tuning_config, inputs)
+    # Profile exactly six rows without registering decode-only GEMMs for eager row-bucket prewarm.
+    with flashinfer_mxfp8_decode_graph_capture():
+        AutoTuner.get().choose_one(_PAIR_OP, [_LOW_M_PAIR], _LOW_M_PAIR.tuning_config, inputs)
 
 
 class Csa2OProjection(OpWrapper):
@@ -256,12 +266,12 @@ class Csa2OProjection(OpWrapper):
             and _lowm_fits(m, g * r, d, wo_a)
             and _lowm_fits(m, wo_b.shape[0], g * r, wo_b)
         ):
-            from tensorrt_llm._torch.modules.low_m_gemm import sm103_o_a_two_tiles_supported
+            from tensorrt_llm._torch.modules.low_m_gemm import sm103_o_a_tiles_tunable
 
             inputs = [att.contiguous(), pos, cos_sin, wo_a, wo_a_scale, wo_b, wo_b_scale]
             runner = _LOW_M_PAIR
             tactic = -1
-            if wo_b.shape == (5120, 1024) and sm103_o_a_two_tiles_supported(m, wo_a):
+            if wo_b.shape == (5120, 1024) and sm103_o_a_tiles_tunable(m, wo_a):
                 _, tactic = AutoTuner.get().choose_one(
                     _PAIR_OP,
                     [runner],

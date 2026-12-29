@@ -43,7 +43,8 @@ from ..cublaslt_utils import IS_CUBLASLT_AVAILABLE
 from ..cute_dsl_utils import (IS_CUTLASS_DSL_AVAILABLE,
                               IS_CUTLASS_DSL_RUBIN_AVAILABLE)
 from ..flashinfer_utils import IS_FLASHINFER_AVAILABLE, get_env_enable_pdl
-from ..modules.low_m_gemm import LOWM_FP8_MMA_MAX_M
+from ..modules.low_m_gemm import (LOWM_FP8_MMA_MAX_M, sm103_mhc_build_available,
+                                  sm103_router_supported)
 from . import mxfp8_cute_pinned_tactics as _mxfp8_cute_pinned
 from .fast_custom_op import fast_custom_op
 from .mxfp8_gemm import MXFP8_DEFAULT_BACKENDS, MXFP8GemmUnifiedRunner
@@ -2680,7 +2681,6 @@ class Sm103RouterGemmRunner(RouterGemmRunner):
 
     @staticmethod
     def _native_applies(inputs: List[torch.Tensor]) -> bool:
-        from ..modules.low_m_gemm import sm103_router_supported
         x, weight = inputs
         return (weight.shape == (384, 5120) and weight.dtype == torch.bfloat16
                 and sm103_router_supported(x, weight))
@@ -2724,7 +2724,11 @@ def router_gemm_autotuned(input: torch.Tensor,
                           weight: torch.Tensor,
                           *,
                           use_sm103_low_m: bool = False) -> torch.Tensor:
-    """FP32 ``input @ weight.T`` for an MoE router on this bucket's faster kernel."""
+    """FP32 ``input @ weight.T`` for an MoE router on this bucket's faster kernel.
+
+    ``use_sm103_low_m`` opts DeepSeek V4.1 into the PDL-only SM103 candidate
+    and its separate tuning buckets. Other models keep their existing cache keys.
+    """
     if is_torch_compiling() or (use_sm103_low_m
                                 and torch.compiler.is_compiling()):
         return torch.ops.trtllm.dsv3_router_gemm_op(input,
@@ -2741,9 +2745,7 @@ def router_gemm_autotuned(input: torch.Tensor,
     op = _ROUTER_GEMM_AUTOTUNED_OP
     runner = RouterGemmRunner()
     if use_sm103_low_m and weight.shape == (384, 5120):
-        from ..flashinfer_utils import get_env_enable_pdl
-        from ..modules.low_m_gemm import sm103_dense_available
-        if sm103_dense_available(input.device) and get_env_enable_pdl():
+        if sm103_mhc_build_available(input.device) and get_env_enable_pdl():
             runner = Sm103RouterGemmRunner()
             op += "::sm103"
     inputs = [input, weight]

@@ -19,8 +19,9 @@ if TYPE_CHECKING:
 class Dsv4RouterLogits(OpWrapper):
     """fp32 `[M, E]` logits of bf16 rows `x` `[M, H]` against the bf16 gate `weight` `[E, H]`, accumulated in fp32:
     stock's gate itself (`DeepseekV4Gate.forward` -> `router_gemm_autotuned`). Both paths share
-    a tuner for the stock router GEMM and the low-M warp-MMA kernel. On SM103 the Flash gate also profiles
-    a native kernel at exactly two and six rows. A cache miss uses the stock GEMM.
+    a tuner for the stock router GEMM (tactic -1, also the cache miss fallback) and the low-M warp-MMA
+    kernel (tactic 0, up to 64 rows). On SM103 with PDL, tactic 1 also profiles the native kernel for two
+    or six rows with 32-byte aligned inputs and a 16-byte aligned [384, 5120] weight.
     Sharing the same tactic matters because even a small change in accumulation order can change routing.
     With `partials` and 12..1280 rows on sm_100 / sm_103 (65..1280 elsewhere) the result is the engine's
     `RouterLogitPartials` instead: fp32 K-chunk partials `[S, M, E]` from one strided-batched GEMM, which
