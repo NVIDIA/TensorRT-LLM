@@ -2755,13 +2755,27 @@
           "if": {
             "properties": {
               "kv_cache_config": {
-                "properties": {
-                  "defer_generation_only_release": {
-                    "const": true
+                "anyOf": [
+                  {
+                    "properties": {
+                      "defer_generation_only_release": {
+                        "const": true
+                      }
+                    },
+                    "required": [
+                      "defer_generation_only_release"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "defer_context_only_release": {
+                        "const": true
+                      }
+                    },
+                    "required": [
+                      "defer_context_only_release"
+                    ]
                   }
-                },
-                "required": [
-                  "defer_generation_only_release"
                 ],
                 "type": "object"
               }
@@ -6547,13 +6561,27 @@
         },
         {
           "if": {
-            "properties": {
-              "defer_generation_only_release": {
-                "const": true
+            "anyOf": [
+              {
+                "properties": {
+                  "defer_generation_only_release": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "defer_generation_only_release"
+                ]
+              },
+              {
+                "properties": {
+                  "defer_context_only_release": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "defer_context_only_release"
+                ]
               }
-            },
-            "required": [
-              "defer_generation_only_release"
             ]
           },
           "then": {
@@ -6714,6 +6742,13 @@
           "default": null,
           "description": "The fraction of the KV Cache memory should be reserved for cross attention. If set to p, self attention will use 1-p of KV Cache memory and cross attention will use p of KV Cache memory. Defaults to None (unset); must be set when using an encoder-decoder model and must not be set otherwise.",
           "title": "Cross Kv Cache Fraction"
+        },
+        "defer_context_only_release": {
+          "default": false,
+          "description": "On SM103 context servers, release KV pages after the next forward starts when the transfer succeeds. Idle workers and workers under memory pressure release pages earlier. Requires KV cache manager v2, overlap scheduling, one pipeline stage, one beam and no KV connector.",
+          "status": "prototype",
+          "title": "Defer Context Only Release",
+          "type": "boolean"
         },
         "defer_generation_only_release": {
           "default": false,
@@ -12923,13 +12958,27 @@
       "if": {
         "properties": {
           "kv_cache_config": {
-            "properties": {
-              "defer_generation_only_release": {
-                "const": true
+            "anyOf": [
+              {
+                "properties": {
+                  "defer_generation_only_release": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "defer_generation_only_release"
+                ]
+              },
+              {
+                "properties": {
+                  "defer_context_only_release": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "defer_context_only_release"
+                ]
               }
-            },
-            "required": [
-              "defer_generation_only_release"
             ],
             "type": "object"
           }

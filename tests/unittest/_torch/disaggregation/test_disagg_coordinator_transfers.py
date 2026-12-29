@@ -185,6 +185,7 @@ def test_settled_send_releases_blocks_and_terminates_a_departed_request(outcome)
 
     h.coordinator.reap_context_sends(0)
 
+    assert req.py_kv_send_succeeded is (outcome == "success")
     assert h.coordinator.transfer_outcomes == (
         int(outcome == "success"),
         int(outcome in ("backend_error", "peer_cancel_with_backend_failure")),
@@ -208,6 +209,7 @@ def test_native_send_completion_preserves_observed_deadline(polled_before_comple
     h.transceiver.finish_send(req)
     h.coordinator.reap_context_sends()
 
+    assert not req.py_kv_send_succeeded
     assert h.coordinator.transfer_outcomes == (0, 0, 1)
     assert not h.in_transfer(req)
     assert h.effects.terminated == [req]

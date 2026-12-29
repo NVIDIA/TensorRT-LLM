@@ -7938,6 +7938,15 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         "The maximum utilization of the KV cache for resume. Default is 95%. Only used when using KV cache manager v2 (experimental)."
     )
 
+    defer_context_only_release: bool = Field(
+        default=False,
+        status="prototype",
+        description=
+        "On SM103 context servers, release KV pages after the next forward starts "
+        "when the transfer succeeds. Idle workers and workers under memory "
+        "pressure release pages earlier. Requires KV cache manager v2, overlap "
+        "scheduling, one pipeline stage, one beam and no KV connector.")
+
     # This is a pure python field, not a pybind field. It is only for the Pytorch backend.
     defer_generation_only_release: bool = Field(
         default=False,
@@ -8328,11 +8337,13 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
 
     @model_validator(mode='after')
     def validate_defer_generation_only_release(self) -> 'KvCacheConfig':
-        if (self.defer_generation_only_release
-                and self.use_kv_cache_manager_v2 is False):
-            raise ValueError(
-                "kv_cache_config.defer_generation_only_release requires "
-                "kv_cache_config.use_kv_cache_manager_v2=True.")
+        if self.use_kv_cache_manager_v2 is False:
+            for field in ("defer_generation_only_release",
+                          "defer_context_only_release"):
+                if getattr(self, field):
+                    raise ValueError(
+                        f"kv_cache_config.{field} requires "
+                        "kv_cache_config.use_kv_cache_manager_v2=True.")
         return self
 
     @model_validator(mode='after')
@@ -10790,13 +10801,14 @@ class TorchLlmArgs(BaseLlmArgs):
 
     @model_validator(mode="after")
     def validate_defer_generation_only_release(self) -> 'TorchLlmArgs':
-        if self.kv_cache_config.defer_generation_only_release and (
-                self.disable_overlap_scheduler
-                or self.pipeline_parallel_size > 1):
-            raise ValueError(
-                "kv_cache_config.defer_generation_only_release is used only "
-                "by the overlap scheduler loop, which needs "
-                "disable_overlap_scheduler=False and pipeline_parallel_size=1.")
+        if self.disable_overlap_scheduler or self.pipeline_parallel_size > 1:
+            for field in ("defer_generation_only_release",
+                          "defer_context_only_release"):
+                if getattr(self.kv_cache_config, field):
+                    raise ValueError(
+                        f"kv_cache_config.{field} is used only by the overlap "
+                        "scheduler loop, which needs disable_overlap_scheduler=False "
+                        "and pipeline_parallel_size=1.")
         return self
 
     @model_validator(mode="after")
