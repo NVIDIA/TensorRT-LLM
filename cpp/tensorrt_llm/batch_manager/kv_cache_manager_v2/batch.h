@@ -220,9 +220,10 @@ public:
     //! Batch neither creates nor destroys it, and it must outlive the Batch.
     //!
     //! @param maxTotalInputTokens tokens one step may ingest across every row, as the
-    //! runtime's own batching bound gives it. It sizes the write-back's work list: a row
-    //! advancing `t` tokens crosses at most `t / unitTokens + 1` units, so the batch
-    //! crosses at most `maxTotalInputTokens / unitTokens + maxBatchSize` of them.
+    //! runtime's own batching bound gives it. It sizes the write-back work list: a row
+    //! advancing `t` tokens crosses at most `t / unitTokens + 1` whole units, or
+    //! `t / unitTokens + 2` with `includePartialUnits`. Across the batch, the list reserves
+    //! `maxTotalInputTokens / unitTokens + (includePartialUnits ? 2 : 1) * maxBatchSize` entries.
     //!
     //! Left unset it reserves maxBatchSize * maxInFlightUnits for each life cycle.
     explicit Batch(KvCacheManager& manager, CUstream stream, std::vector<IndexTableSpec> indexTables,

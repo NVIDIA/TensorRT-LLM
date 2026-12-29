@@ -898,8 +898,10 @@ static std::vector<std::pair<kv::MemAddress, size_t>> castSparseRegistrationRang
         {
             throw std::invalid_argument("wait_for_sparse_registration: each range must contain exactly 2 elements");
         }
-        PyObject* const baseObj = PyTuple_Check(itemPtr) ? PyTuple_GET_ITEM(itemPtr, 0) : PyList_GET_ITEM(itemPtr, 0);
-        PyObject* const sizeObj = PyTuple_Check(itemPtr) ? PyTuple_GET_ITEM(itemPtr, 1) : PyList_GET_ITEM(itemPtr, 1);
+        nb::object const baseObj = nb::borrow<nb::object>(
+            PyTuple_Check(itemPtr) ? PyTuple_GET_ITEM(itemPtr, 0) : PyList_GET_ITEM(itemPtr, 0));
+        nb::object const sizeObj = nb::borrow<nb::object>(
+            PyTuple_Check(itemPtr) ? PyTuple_GET_ITEM(itemPtr, 1) : PyList_GET_ITEM(itemPtr, 1));
         auto const base = static_cast<kv::MemAddress>(castPositiveRegistrationUint(baseObj, "base_address"));
         size_t const size = castPositiveRegistrationUint(sizeObj, "size_bytes");
         if (size > std::numeric_limits<kv::MemAddress>::max() - base)

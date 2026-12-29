@@ -315,17 +315,18 @@ void Batch::_allocateCopyDesc()
 
 int32_t Batch::_flushCapacity(LifeCycleId lifeCycle) const
 {
-    // A row advancing `t` tokens crosses at most `t / unitTokens + 1` units -- the `+1` for
-    // the partial unit its watermark starts inside -- so the batch crosses at most
-    // `maxTotalInputTokens / unitTokens + maxBatchSize`. The bound is an aggregate one, and
-    // usable only because the list is compacted: indexed by row, every row's slice would
-    // have to allow for that row taking the whole budget.
+    // For whole-unit flushes, a row advancing `t` tokens crosses at most `t / unitTokens + 1`
+    // units. With `includePartialUnits`, it can also touch a trailing partial unit, for at most
+    // `t / unitTokens + 2` units (`ceil((t + unitTokens - 1) / unitTokens) <= t / unitTokens + 2`).
+    // Across the batch, this gives `maxTotalInputTokens / unitTokens + extraPerRow * maxBatchSize`.
+    // This aggregate bound works because the list is compacted across rows.
     int const unitTokens = mManager->sparseCacheUnitTokens(lifeCycle);
     if (mMaxTotalInputTokens.has_value() && unitTokens > 0)
     {
-        int const units = *mMaxTotalInputTokens / unitTokens;
-        TLLM_CHECK_WITH_INFO(units <= INT32_MAX - mMaxBatchSize, "Sparse flush capacity exceeds int32");
-        return units + mMaxBatchSize;
+        int64_t const extraPerRow = mManager->sparseCacheIncludesPartialUnits(lifeCycle) ? 2 : 1;
+        int64_t const cap = static_cast<int64_t>(*mMaxTotalInputTokens / unitTokens) + extraPerRow * mMaxBatchSize;
+        TLLM_CHECK_WITH_INFO(cap <= INT32_MAX, "Sparse flush capacity exceeds int32");
+        return static_cast<int32_t>(cap);
     }
     // Without a budget, a step is assumed to advance capacity by the in-flight headroom in
     // every row at once, which is what a decode step does.

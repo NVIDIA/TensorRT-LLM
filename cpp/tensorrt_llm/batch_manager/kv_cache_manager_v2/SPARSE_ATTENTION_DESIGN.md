@@ -174,12 +174,13 @@ flush deadline.
 ### How much a step may cross
 
 The write-back's work list is sized by `maxTotalInputTokens`, the tokens one step may ingest
-across every row, which the runtime already bounds for its own batching. A row advancing `t`
-tokens crosses at most `t / unitTokens + 1` units -- the `+1` for the partial unit its
-watermark starts inside -- so one layer's list needs
+across every row, which the runtime already bounds for its own batching. For whole-unit
+flushes, a row advancing `t` tokens crosses at most `t / unitTokens + 1` units. With
+`includePartialUnits`, a row can also touch a trailing partial unit, crossing at most
+`t / unitTokens + 2` units. One layer's list therefore needs
 
 ```
-maxTotalInputTokens / unitTokens + maxBatchSize
+maxTotalInputTokens / unitTokens + (includePartialUnits ? 2 : 1) * maxBatchSize
 ```
 
 entries, and `flushSparseUnits` rejects a move whose units exceed that, summed over rows.

@@ -561,7 +561,9 @@ struct MergeVerifySelectionsArgs
 //! Current context's dynamic shared-memory allowance for mergeVerifySelectionsKernel.
 [[nodiscard]] size_t mergeVerifySelectionsSmemLimitBytes();
 
-//! Launch mergeVerifySelectionsKernel (one CTA per request; PDL-enabled, CUDA-graph capture safe).
+//! Launch mergeVerifySelectionsKernel (one CTA per request; PDL-enabled).
+//! For shapes needing extended (>48 KiB) dynamic SMEM inside CUDA graph capture, initialize
+//! opt-in first outside capture via `mergeVerifySelectionsSmemLimitBytes()` or an eager launch.
 void launchMergeVerifySelections(MergeVerifySelectionsArgs const& args, CUstream stream);
 
 //! Fused speculative verify deduplication and Batch-row history-unit scatter.
@@ -605,7 +607,9 @@ struct MergeAndSelectVerifyHistoryArgs
 //! Current context's dynamic shared-memory allowance for mergeAndSelectVerifyHistoryKernel.
 [[nodiscard]] size_t mergeAndSelectVerifyHistorySmemLimitBytes();
 
-//! Launch mergeAndSelectVerifyHistoryKernel (one CTA per Batch row; PDL-enabled, CUDA-graph safe).
+//! Launch mergeAndSelectVerifyHistoryKernel (one CTA per Batch row; PDL-enabled).
+//! For shapes needing extended (>48 KiB) dynamic SMEM inside CUDA graph capture, initialize
+//! opt-in first outside capture via `mergeAndSelectVerifyHistorySmemLimitBytes()` or an eager launch.
 void launchMergeAndSelectVerifyHistory(MergeAndSelectVerifyHistoryArgs const& args, CUstream stream);
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

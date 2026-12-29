@@ -31,7 +31,6 @@
 #include <limits>
 #include <map>
 #include <mutex>
-#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -1596,25 +1595,44 @@ int querySparseResolveDynamicSharedMax(CUdevice device, void const* function)
     return std::max(0, deviceMax - static_cast<int>(attr.sharedSizeBytes));
 }
 
-//! Opt a resolve kernel instantiation into maximum dynamic shared memory at most once per device.
-//! Must be called with the target runtime device already aligned (under RuntimeDeviceScope).
-void ensureSparseResolveSharedOptIn(CUdevice device, void const* function)
+size_t queryKernelConfiguredDynamicSharedMax(void const* function)
 {
-    static std::mutex mutex;
-    static std::set<std::pair<CUdevice, void const*>> optedIn;
+    cudaFuncAttributes attr{};
+    TLLM_CUDA_CHECK(cudaFuncGetAttributes(&attr, function));
+    return static_cast<size_t>(std::max(0, attr.maxDynamicSharedSizeBytes));
+}
 
+struct SharedOptInRegistry
+{
+    std::mutex mutex;
+    std::map<std::pair<CUdevice, void const*>, size_t> limits;
+};
+
+SharedOptInRegistry& sharedOptInRegistry()
+{
+    static SharedOptInRegistry* const registry = new SharedOptInRegistry();
+    return *registry;
+}
+
+//! Opt a kernel instantiation into maximum dynamic shared memory at most once per device.
+//! Must be called with the target runtime device already aligned (under RuntimeDeviceScope).
+size_t ensureSparseResolveSharedOptIn(CUdevice device, void const* function)
+{
+    auto& registry = sharedOptInRegistry();
     std::pair<CUdevice, void const*> const key{device, function};
     {
-        std::lock_guard<std::mutex> const lock(mutex);
-        if (optedIn.find(key) != optedIn.end())
+        std::lock_guard<std::mutex> const lock(registry.mutex);
+        if (auto const it = registry.limits.find(key); it != registry.limits.end())
         {
-            return;
+            return it->second;
         }
     }
     int const maxDynamic = querySparseResolveDynamicSharedMax(device, function);
     TLLM_CUDA_CHECK(cudaFuncSetAttribute(function, cudaFuncAttributeMaxDynamicSharedMemorySize, maxDynamic));
-    std::lock_guard<std::mutex> const lock(mutex);
-    optedIn.insert(key);
+    auto const limit = static_cast<size_t>(maxDynamic);
+    std::lock_guard<std::mutex> const lock(registry.mutex);
+    registry.limits[key] = limit;
+    return limit;
 }
 
 //! Return whether `stream` is currently capturing a CUDA graph.
@@ -1626,43 +1644,26 @@ bool isStreamCapturing(CUstream stream) noexcept
 }
 
 //! Per-device dynamic SMEM limit query and one-time opt-in cache for a kernel function.
-//! Performing opt-in during the SMEM limit query (when not capturing) guarantees that a
-//! cold-device CUDA-graph capture never calls `cudaFuncSetAttribute` inside the launcher,
-//! while warm launches reuse the cached limit without repeated `cudaFuncGetAttributes` calls.
+//! When `allowOptIn` is true, configures extended SMEM opt-in once per `(device, fn)` and caches
+//! the configured limit. When `allowOptIn` is false (during CUDA graph capture), returns the
+//! cached opted-in limit if already initialized, or the kernel's currently configured allowance
+//! without mutating kernel attributes or caching the unconfigured hardware opt-in ceiling.
 size_t getKernelDynamicSharedLimit(CUdevice device, void const* fn, bool allowOptIn)
 {
-    struct KernelDeviceCache
-    {
-        size_t limit = 0;
-        bool optedIn = false;
-    };
-
-    static std::mutex mutex;
-    static std::map<std::pair<CUdevice, void const*>, KernelDeviceCache> cache;
-
+    auto& registry = sharedOptInRegistry();
     std::pair<CUdevice, void const*> const key{device, fn};
     {
-        std::lock_guard<std::mutex> const lock(mutex);
-        auto const it = cache.find(key);
-        if (it != cache.end() && (it->second.optedIn || !allowOptIn))
+        std::lock_guard<std::mutex> const lock(registry.mutex);
+        if (auto const it = registry.limits.find(key); it != registry.limits.end())
         {
-            return it->second.limit;
+            return it->second;
         }
     }
-
-    size_t const limit = static_cast<size_t>(querySparseResolveDynamicSharedMax(device, fn));
-    bool optedIn = false;
     if (allowOptIn)
     {
-        ensureSparseResolveSharedOptIn(device, fn);
-        optedIn = true;
+        return ensureSparseResolveSharedOptIn(device, fn);
     }
-
-    std::lock_guard<std::mutex> const lock(mutex);
-    auto& entry = cache[key];
-    entry.limit = limit;
-    entry.optedIn = entry.optedIn || optedIn;
-    return entry.limit;
+    return queryKernelConfiguredDynamicSharedMax(fn);
 }
 
 size_t getMergeVerifyDynamicSharedLimit(CUdevice device, bool allowOptIn)
@@ -1864,11 +1865,14 @@ void launchMergeVerifySelections(MergeVerifySelectionsArgs const& args, CUstream
     int32_t const tableSize = probeCapacity(width);
     size_t const shared = mergeVerifySelectionsSmemBytes(width);
     RuntimeDeviceScope const runtimeScope;
-    bool const allowOptIn = shared > 0 && !isStreamCapturing(stream);
+    bool const capturing = isStreamCapturing(stream);
+    bool const allowOptIn = shared > 0 && !capturing;
     size_t const limit = getMergeVerifyDynamicSharedLimit(runtimeScope.device(), allowOptIn);
     TLLM_CHECK_WITH_INFO(shared <= limit,
-        "launchMergeVerifySelections: needs " + std::to_string(shared) + " bytes SMEM (above device limit "
-            + std::to_string(limit) + ")");
+        "launchMergeVerifySelections: needs " + std::to_string(shared) + " bytes SMEM (above "
+            + (capturing ? "configured pre-capture " : "device ") + "limit " + std::to_string(limit)
+            + (capturing ? "; call mergeVerifySelectionsSmemLimitBytes() or run outside CUDA graph capture first)"
+                         : ")"));
     dim3 const grid(static_cast<unsigned>(args.batch));
     tensorrt_llm::common::launchWithPdlWhenEnabled("mergeVerifySelections", mergeVerifySelectionsKernel, grid,
         dim3(kThreads), shared, reinterpret_cast<cudaStream_t>(stream), args, tableSize);
@@ -1901,11 +1905,14 @@ void launchMergeAndSelectVerifyHistory(MergeAndSelectVerifyHistoryArgs const& ar
     int32_t const tableSize = probeCapacity(width);
     size_t const shared = mergeVerifySelectionsSmemBytes(width);
     RuntimeDeviceScope const runtimeScope;
-    bool const allowOptIn = shared > 0 && !isStreamCapturing(stream);
+    bool const capturing = isStreamCapturing(stream);
+    bool const allowOptIn = shared > 0 && !capturing;
     size_t const limit = getMergeAndSelectVerifyHistoryDynamicSharedLimit(runtimeScope.device(), allowOptIn);
     TLLM_CHECK_WITH_INFO(shared <= limit,
-        "launchMergeAndSelectVerifyHistory: needs " + std::to_string(shared) + " bytes SMEM (above device limit "
-            + std::to_string(limit) + ")");
+        "launchMergeAndSelectVerifyHistory: needs " + std::to_string(shared) + " bytes SMEM (above "
+            + (capturing ? "configured pre-capture " : "device ") + "limit " + std::to_string(limit)
+            + (capturing ? "; call mergeAndSelectVerifyHistorySmemLimitBytes() or run outside CUDA graph capture first)"
+                         : ")"));
     int32_t const gridBlocks = std::max(args.numRows, args.batch);
     dim3 const grid(static_cast<unsigned>(gridBlocks));
     tensorrt_llm::common::launchWithPdlWhenEnabled("mergeAndSelectVerifyHistory", mergeAndSelectVerifyHistoryKernel,
