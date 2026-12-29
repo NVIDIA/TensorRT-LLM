@@ -162,6 +162,38 @@ def test_swa_endpoint_priority(
 
 
 @pytest.mark.cpu_only
+def test_prefix_window_retention() -> None:
+    windows = kv_cache_v2_module._PrefixWindowRetention(block_size=2, rewind_tokens=2)
+    windows._MAX_WINDOWS = 5
+    dropped = []
+
+    def retain(prompt: bytes, reused: int) -> None:
+        cache = Mock(num_committed_tokens=len(prompt))
+        cache.plan_committed_block_drop.return_value = Mock(drop=lambda: dropped.append(prompt))
+        cache._get_committed_prefix_keys.side_effect = lambda counts: [prompt[:n] for n in counts]
+        windows.retain(cache, reused)
+        assert cache._get_committed_prefix_keys.call_count == int(reused // 2 < len(prompt) // 2)
+
+    retain(b"aabb", 0)
+    retain(b"aabbcc", 4)
+    retain(b"aabbcc", 6)
+    retain(b"aabbccx", 6)
+    assert not dropped
+    retain(b"aabbccdd", 6)
+    assert dropped == [b"aabb"]
+
+    # Extend both children of a fork. Only the metadata limit can retire the shared window.
+    retain(b"aabbccee", 6)
+    retain(b"aabbcceeff", 8)
+    retain(b"aabbccddff", 8)
+    assert dropped == [b"aabb"]
+    retain(b"zzzz", 0)
+    assert dropped == [b"aabb", b"aabbcc"]
+    retain(b"aabbccddffgghh", 10)
+    assert dropped == [b"aabb", b"aabbcc", b"aabbccdd"]
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "rewind,is_dummy,is_draft,prompt,enabled",
     [
