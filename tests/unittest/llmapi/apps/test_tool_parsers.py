@@ -9741,9 +9741,12 @@ def _glm_parity(parser_cls, text, tools, chunkings=None):
     """
     whole = parser_cls().detect_and_parse(text, tools)
     expected = [(c.name, json.loads(c.parameters)) for c in whole.calls]
+    # JSON distinguishes booleans from integers even when True == 1.
+    expected_json = json.dumps(expected, sort_keys=True)
     for label, chunks in chunkings or _chunkings(text):
         normal, calls = _glm_stream(parser_cls, chunks, tools)
-        assert [(n, json.loads(a)) for n, a in calls] == expected, label
+        streamed = [(n, json.loads(a)) for n, a in calls]
+        assert json.dumps(streamed, sort_keys=True) == expected_json, label
         assert normal.strip() == whole.normal_text, label
     return whole.normal_text, expected
 
@@ -9938,26 +9941,37 @@ _GLM_TYPED_VALUES += [
 
 _GLM_VALUES = sorted({row[0] for row in _GLM_TYPED_VALUES})
 
+
+def _glm_enum_case(values, raw, expected):
+    tool = _glm_tool("f", {"v": {"enum": values}})
+    return tool, "f", "v", raw, expected
+
+
 # (declared tool, call name, key, raw value, delivered value). Only a type the
 # schema gives the key decodes its value; without one the value is the text the
 # model wrote.
 _UNTYPED_PROPERTY = {"description": "free-form"}
-_NULLABLE_COUNT = {"enum": [None, 1, 2]}
-_NULLABLE_CODE = {"enum": ["1", None]}
 _GLM_TYPING_CASES = [
     (_glm_typed_tool("f", n="integer"), "no_such_tool", "n", "42", "42"),
     (_glm_typed_tool("f", n="integer"), "f", "extra", '{"a":1}', '{"a":1}'),
     (_glm_tool("f", {"v": _UNTYPED_PROPERTY}), "f", "v", "true", "true"),
     (_glm_typed_tool("f", n="integer"), "f", "n", "42", 42),
     (_glm_typed_tool("f", flag="boolean"), "f", "flag", "true", True),
-    (_glm_tool("f", {"v": _NULLABLE_COUNT}), "f", "v", "1", 1),
-    (_glm_tool("f", {"v": _NULLABLE_COUNT}), "f", "v", "null", None),
-    (_glm_tool("f", {"v": _NULLABLE_CODE}), "f", "v", "1", "1"),
+    _glm_enum_case([None, 1, 2], "1", 1),
+    _glm_enum_case([None, 1, 2], "null", None),
+    _glm_enum_case(["1", None], "1", "1"),
+    _glm_enum_case([None, True], "true", True),
+    _glm_enum_case([1.25, None], "1.25", 1.25),
+    _glm_enum_case([None, [1]], "[1]", [1]),
+    _glm_enum_case([{
+        "x": 1
+    }, None], '{"x":1}', {"x": 1}),
 ]
 _GLM_TYPING_CASE_IDS = [
     "undeclared tool", "undeclared key", "property without a type",
     "declared integer", "declared boolean", "nullable integer enum",
-    "null in integer enum", "nullable string enum"
+    "null in integer enum", "nullable string enum", "nullable boolean enum",
+    "nullable number enum", "nullable array enum", "nullable object enum"
 ]
 
 _GLM_TOOLS = [_glm_typed_tool("f", code="string", n="integer", opts="object")]
@@ -10074,7 +10088,7 @@ class TestGlmStreamingMatchesWholeParse:
 
         _, calls = _glm_parity(parser_cls, text, [tool])
 
-        assert calls == [(name, {key: expected})]
+        assert json.dumps(calls) == json.dumps([(name, {key: expected})])
 
     @pytest.mark.parametrize("argument_text,expected", _GLM_ARGUMENT_TEXTS)
     def test_argument_text(self, parser_cls, argument_text, expected):
