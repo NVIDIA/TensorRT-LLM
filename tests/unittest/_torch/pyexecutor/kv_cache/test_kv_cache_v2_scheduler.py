@@ -587,7 +587,16 @@ def make_kv_cache_manager(
     mgr.resize_context.side_effect = resize_context_fn or (lambda req, n: True)
     mgr.try_allocate_draft_context.side_effect = lambda req, n: True
     mgr.prepare_disagg_gen_init.side_effect = prepare_disagg_gen_init_fn or (lambda req: True)
-    mgr.try_allocate_generation.side_effect = try_allocate_generation_fn or (lambda req: True)
+    mgr._last_gen_alloc_was_active = True
+
+    def _try_alloc_gen(req):
+        was_active = mgr.kv_cache_map[req.py_request_id].is_active
+        ok = (try_allocate_generation_fn or (lambda _req: True))(req)
+        if not ok:
+            mgr._last_gen_alloc_was_active = was_active
+        return ok
+
+    mgr.try_allocate_generation.side_effect = _try_alloc_gen
     # An unpaired draft pool is created-and-resumed through this during
     # admission; a real manager answers False when either step fails.
     mgr.admit_mirror.side_effect = lambda req: True
@@ -3736,11 +3745,15 @@ class TestDeadlockDetection:
         mgr = make_kv_cache_manager(try_allocate_generation_fn=lambda req: False, can_evict=True)
         sched = make_scheduler(mgr, max_num_tokens=100)
         sched._DEADLOCK_STALL_ITERS = 3
+        sched._stalled_schedules = 2
         # Self-eviction suspends it on the first pass, which counts as
         # progress. Afterwards it is inactive and nothing can be reclaimed.
         reqs = [make_gen_request(0)]
 
-        for _ in range(3):
+        first = sched.schedule_request(reqs, set())
+        assert ids(first.paused_requests) == [0]
+        assert sched._stalled_schedules == 0
+        for _ in range(2):
             sched.schedule_request(reqs, set())
         out = sched.schedule_request(reqs, set())
         assert ids(out.failed_requests) == [req.py_request_id for req in reqs]
@@ -8281,144 +8294,19 @@ class TestConnectorAdmission:
 # ===========================================================================
 
 
-class _FakeGenKVCache:
-    """Minimal KV cache stub for generation resume rollback tests."""
-
-    def __init__(self, *, is_active: bool, capacity: int = 64, history_length: int = 64) -> None:
-        self.is_active = is_active
-        self.capacity = capacity
-        self.history_length = history_length
-        self.batch_row = None
-        self.beam_width = 1
-        self.resume_calls = 0
-        self.suspend_calls = 0
-        self.resize_calls: list[int] = []
-
-    def resume(self, _stream: int) -> bool:
-        self.resume_calls += 1
-        self.is_active = True
-        return True
-
-    def resize(self, new_capacity: int, _history_length: int | None = None) -> bool:
-        self.resize_calls.append(new_capacity)
-        if new_capacity <= self.capacity:
-            self.capacity = new_capacity
-            return True
-        return False
-
-    def suspend(self) -> None:
-        self.suspend_calls += 1
-        self.is_active = False
-
-
 class TestGenerationAdmissionResumeRollback:
     """Failed generation admission restores caches that were suspended before the attempt."""
 
-    @staticmethod
-    def _make_gen_alloc_manager(
-        request_id: int,
-        *,
-        is_active: bool,
-        beam_width_ok: bool = True,
-        retained_draft_slots: int | None = None,
-        defer_decode_resize: bool = False,
-        has_pending_load: bool = False,
-    ) -> tuple[KVCacheManagerV2, _FakeGenKVCache]:
-        manager = object.__new__(KVCacheManagerV2)
-        cache = _FakeGenKVCache(is_active=is_active)
-        manager.kv_cache_map = {request_id: cache}
-        connector = Mock() if has_pending_load else None
-        if connector is not None:
-            connector.has_pending_load.return_value = True
-        manager.kv_connector_manager = connector
-        manager._stream = SimpleNamespace(cuda_stream=0)
-        manager._set_page_index_bufs = Mock()
-        manager._ensure_generation_beam_width = Mock(return_value=beam_width_ok)
-        manager._retained_generation_allocations = (
-            {request_id: retained_draft_slots} if retained_draft_slots is not None else {}
-        )
-        manager._allocated_draft_lens = {}
-        manager._inflight_draft_lens = {}
-        manager._has_cp_helix = False
-        manager.is_draft = False
-        manager._kv_reserve_draft_tokens = 0
-        manager._defer_decode_resize_flag = defer_decode_resize
-        manager.tokens_per_block = 64
-        manager.max_seq_len = 1024
-        manager._kv_alloc_extra_tokens = 0
-        manager._lazy_max_cap = None
-        manager._logical_cap = {}
-        manager._cpp_cap = {}
-        manager._deferred_hist_len = {}
-        manager._next_swa_sync_hist = {}
-        manager._disagg_prealloc_credit = {}
-        manager._disagg_prealloc_inflight_used = {}
-        manager._prealloc_floor_cpp = {}
-        return manager, cache
-
-    @pytest.mark.parametrize("failure_mode", ["resize", "beam_width", "retained_extra", "deferred"])
-    def test_manager_rolls_back_resume_on_post_resume_failure(self, failure_mode: str) -> None:
-        """A post-resume failure suspends a cache that started suspended."""
-        req = make_gen_request(7, num_draft_tokens=3 if failure_mode == "retained_extra" else 0)
-        req.is_disagg_generation_transmission_complete = False
-        manager, cache = self._make_gen_alloc_manager(
-            7,
-            is_active=False,
-            beam_width_ok=failure_mode != "beam_width",
-            retained_draft_slots=1 if failure_mode == "retained_extra" else None,
-            defer_decode_resize=failure_mode == "deferred",
-        )
-
-        assert not manager.try_allocate_generation(req)
-        assert cache.resume_calls == 1
-        assert cache.suspend_calls == 1
-        assert not cache.is_active
-        if failure_mode == "retained_extra":
-            assert manager._retained_generation_allocations[7] == 1
-
     @pytest.mark.parametrize(
-        ("was_active", "has_pending_load"),
-        [(True, False), (False, True)],
-        ids=["already_active", "pending_connector_load"],
+        "joint_draft",
+        [True, False],
+        ids=["joint_suspended", "unpaired_suspended"],
     )
-    def test_manager_preserves_active_or_loading_cache_on_failure(
-        self, was_active: bool, has_pending_load: bool
-    ) -> None:
-        """Rollback keeps already-active caches and pending connector loads active."""
-        req = make_gen_request(7)
-        req.is_disagg_generation_transmission_complete = False
-        manager, cache = self._make_gen_alloc_manager(
-            7, is_active=was_active, has_pending_load=has_pending_load
-        )
-
-        assert not manager.try_allocate_generation(req)
-        assert cache.resume_calls == (0 if was_active else 1)
-        assert cache.suspend_calls == 0
-        assert cache.is_active
-
-    @pytest.mark.parametrize(
-        ("joint_draft", "target_was_active", "has_pending_load", "expected_events"),
-        [
-            (True, False, False, ["revert", "suspend"]),
-            (False, False, False, ["revert", "suspend"]),
-            (True, True, False, ["revert"]),
-            (True, False, True, ["revert"]),
-        ],
-        ids=[
-            "joint_suspended",
-            "unpaired_suspended",
-            "joint_already_active",
-            "joint_pending_load",
-        ],
-    )
-    def test_scheduler_reverts_and_restores_target_on_draft_refusal(
+    def test_scheduler_reverts_target_without_premature_suspend_on_draft_refusal(
         self,
         joint_draft: bool,
-        target_was_active: bool,
-        has_pending_load: bool,
-        expected_events: list[str],
     ) -> None:
-        """Draft refusal reverts target growth before suspending a resumed target cache."""
+        """Draft refusal reverts target growth and keeps target active for retries."""
         events: list[str] = []
 
         def target_alloc(req: Mock) -> bool:
@@ -8430,11 +8318,7 @@ class TestGenerationAdmissionResumeRollback:
             enable_joint_kv_cache_reuse=joint_draft,
             try_allocate_generation_fn=target_alloc,
         )
-        target.kv_cache_map[0].is_active = target_was_active
-        if has_pending_load:
-            connector = Mock()
-            connector.has_pending_load.return_value = True
-            target.kv_connector_manager = connector
+        target.kv_cache_map[0].is_active = False
 
         def revert(req: Mock) -> None:
             assert target.kv_cache_map[req.py_request_id].is_active
@@ -8456,12 +8340,30 @@ class TestGenerationAdmissionResumeRollback:
         req = make_gen_request(0)
 
         assert not sched._try_allocate_generation(req)
-        assert events == expected_events
-        assert sched._failed_gen_was_active is target_was_active
-        assert target.is_request_active(0) is ("suspend" not in expected_events)
+        assert events == ["revert"]
+        assert sched._failed_gen_was_active is False
+        assert target.is_request_active(0)
 
-    def test_scheduler_draft_remote_mem_error_routes_to_lost_kv_without_suspend(self) -> None:
-        """A draft RemoteMemError reverts target growth and keeps lost-KV recovery intact."""
+    @pytest.mark.parametrize(
+        ("enable_recompute_pause", "has_pending_load", "expect_suspend"),
+        [
+            (True, False, False),
+            (False, False, True),
+            (False, True, False),
+        ],
+        ids=[
+            "recompute_pause",
+            "fail_alone_restores_resume",
+            "fail_alone_pending_load",
+        ],
+    )
+    def test_scheduler_draft_remote_mem_error_recovery(
+        self,
+        enable_recompute_pause: bool,
+        has_pending_load: bool,
+        expect_suspend: bool,
+    ) -> None:
+        """Draft RemoteMemError reverts target growth and restores resume on fail-alone."""
 
         def target_alloc(req: Mock) -> bool:
             target.kv_cache_map[req.py_request_id].is_active = True
@@ -8476,33 +8378,63 @@ class TestGenerationAdmissionResumeRollback:
             try_allocate_generation_fn=target_alloc,
         )
         target.kv_cache_map[0].is_active = False
+        if has_pending_load:
+            connector = Mock()
+            connector.has_pending_load.return_value = True
+            target.kv_connector_manager = connector
         draft = make_kv_cache_manager(can_evict=True, try_allocate_generation_fn=draft_alloc)
-        sched = make_scheduler(target, draft_kv_cache_manager=draft, enable_recompute_pause=True)
+        sched = make_scheduler(
+            target,
+            draft_kv_cache_manager=draft,
+            enable_recompute_pause=enable_recompute_pause,
+        )
         req = make_gen_request(0)
+        req.py_batch_idx = 5
 
         out = sched.schedule_request([req], set())
 
         target.revert_allocate_generation.assert_called_once_with(req)
-        target.suspend_request.assert_not_called()
-        assert ids(out.recompute_paused_requests) == [0]
         assert out.paused_requests == []
+        if enable_recompute_pause:
+            target.suspend_request.assert_not_called()
+            assert ids(out.recompute_paused_requests) == [0]
+            assert sched.take_lost_kv_requests() == []
+        else:
+            assert out.recompute_paused_requests == []
+            assert req.py_batch_idx is None
+            lost = sched.take_lost_kv_requests()
+            assert [lost_req.py_request_id for lost_req, _ in lost] == [0]
+            if expect_suspend:
+                target.suspend_request.assert_called_once_with(req)
+                draft.suspend_request.assert_called_once_with(req)
+                assert not target.is_request_active(0)
+            else:
+                target.suspend_request.assert_not_called()
+                assert target.is_request_active(0)
 
     def test_temporary_resume_cleanup_does_not_clear_stall_or_self_evict(self) -> None:
-        """Undoing a temporary resume counts as no progress and trips deadlock detection."""
+        """Undoing a temporary resume suspends both pools and trips deadlock detection."""
 
-        def leaky_alloc(req: Mock) -> bool:
+        def target_alloc(req: Mock) -> bool:
             mgr.kv_cache_map[req.py_request_id].is_active = True
             return False
 
         mgr = make_kv_cache_manager(
             can_evict=True,
-            try_allocate_generation_fn=leaky_alloc,
+            try_allocate_generation_fn=target_alloc,
         )
-        sched = make_scheduler(mgr, max_num_tokens=1000, enable_recompute_pause=False)
+        draft = make_kv_cache_manager(can_evict=True)
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=1000,
+            draft_kv_cache_manager=draft,
+            enable_recompute_pause=False,
+        )
         sched._DEADLOCK_STALL_ITERS = 3
         reqs = [make_gen_request(0), make_gen_request(1)]
         for req in reqs:
             mgr.kv_cache_map[req.py_request_id].is_active = False
+            draft.kv_cache_map[req.py_request_id].is_active = True
             req.py_batch_idx = 5
 
         for step in range(1, sched._DEADLOCK_STALL_ITERS):
@@ -8511,31 +8443,69 @@ class TestGenerationAdmissionResumeRollback:
             assert out.paused_requests == []
             assert out.failed_requests == []
             assert not mgr.is_request_active(0)
+            assert not draft.is_request_active(0)
+            assert draft.suspend_request.call_count == step
             assert reqs[0].py_batch_idx is None
             assert sched._stalled_schedules == step
 
         final = sched.schedule_request(reqs, set())
         assert ids(final.failed_requests) == [1]
 
-    def test_initially_active_request_still_self_evicts_and_resets_stall(self) -> None:
-        """An initially active generation request still self-evicts and records progress."""
+    @pytest.mark.parametrize(
+        "has_cache_tier_below_gpu",
+        [True, False],
+        ids=["with_lower_tier", "gpu_only"],
+    )
+    def test_deadlock_detector_holds_stall_while_gen_paused_resident_is_active(
+        self,
+        has_cache_tier_below_gpu: bool,
+    ) -> None:
+        """An active GEN-paused resident holds deadlock stalls only with a tier below GPU."""
+
+        def target_alloc(req: Mock) -> bool:
+            mgr.kv_cache_map[req.py_request_id].is_active = True
+            return False
+
         mgr = make_kv_cache_manager(
-            can_evict=True,
-            try_allocate_generation_fn=lambda _req: False,
+            can_evict=has_cache_tier_below_gpu,
+            has_cache_tier_below_gpu=has_cache_tier_below_gpu,
+            try_allocate_generation_fn=target_alloc,
+        )
+        # Real KVCacheManagerV2.suspend_request always clears is_active even on GPU-only pools.
+        mgr.suspend_request.side_effect = lambda req: setattr(
+            mgr.kv_cache_map[req.py_request_id], "is_active", False
         )
         sched = make_scheduler(mgr, max_num_tokens=1000, enable_recompute_pause=False)
         sched._DEADLOCK_STALL_ITERS = 3
-        sched._stalled_schedules = 2
-        req = make_gen_request(0)
+        blocked = [make_gen_request(0), make_gen_request(1)]
+        paused_resident = make_gen_request(2)
+        for req in blocked:
+            mgr.kv_cache_map[req.py_request_id].is_active = False
+        mgr.kv_cache_map[2].is_active = True
+        sched.set_gen_paused_ids(frozenset({2}))
 
-        out = sched.schedule_request([req], set())
+        if has_cache_tier_below_gpu:
+            for _ in range(sched._DEADLOCK_STALL_ITERS + 1):
+                out = sched.schedule_request([*blocked, paused_resident], set())
+                assert out.failed_requests == []
+                assert sched._stalled_schedules == 0
 
-        assert out.generation_requests == []
-        assert ids(out.paused_requests) == [0]
-        assert not mgr.is_request_active(0)
-        assert sched._stalled_schedules == 0
+            sched.set_gen_paused_ids(frozenset())
+            for step in range(1, sched._DEADLOCK_STALL_ITERS):
+                out = sched.schedule_request(blocked, set())
+                assert out.failed_requests == []
+                assert sched._stalled_schedules == step
+            final = sched.schedule_request(blocked, set())
+            assert ids(final.failed_requests) == [1]
+        else:
+            for step in range(1, sched._DEADLOCK_STALL_ITERS):
+                out = sched.schedule_request([*blocked, paused_resident], set())
+                assert out.failed_requests == []
+                assert sched._stalled_schedules == step
+            final = sched.schedule_request([*blocked, paused_resident], set())
+            assert ids(final.failed_requests) == [1]
 
-    @pytest.mark.parametrize("native_prefix", [False, True])
+    @pytest.mark.parametrize("native_prefix", [False, True], ids=["python", "native"])
     def test_native_prefix_preserves_prior_active_state_on_refusal(
         self, monkeypatch: pytest.MonkeyPatch, native_prefix: bool
     ) -> None:
