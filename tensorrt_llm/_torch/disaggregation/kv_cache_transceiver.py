@@ -419,7 +419,8 @@ class KvCacheTransceiver(ABC):
         """Make the write verdicts of blocking receives the same on every rank.
 
         Call it once after the ``request_and_receive_sync`` calls for
-        ``admitted``, before a reuse commit reads the verdicts. No-op by default.
+        ``admitted``, before a reuse commit reads the verdicts. Only reuse commits
+        read them, so this matters only with block reuse on. No-op by default.
         """
 
     @abstractmethod

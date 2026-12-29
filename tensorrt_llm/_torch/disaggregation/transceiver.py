@@ -2087,8 +2087,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             result = session.wait_complete(blocking=True)
 
             if result == WaitResult.COMPLETED:
-                # Verified-range reuse admission. This verdict is rank-local;
-                # align_sync_receive_verdicts makes it the same on every rank.
+                # Verified-range reuse admission. This verdict is rank-local; with block
+                # reuse on, align_sync_receive_verdicts makes it the same on every rank.
                 req.py_kv_transfer_verified = session.kv_write_verified()
                 # KV-transfer timing setters deferred to #15871 (clock-source consistency); size only.
                 req.set_kv_cache_transfer_local_size(session.kv_cache_size_bytes)
@@ -2170,8 +2170,10 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
 
         Per-rank reuse trees stay consistent only if every rank admits the same tokens.
         So, as in _consensus_outcome, a receive is verified only if every rank verified it.
+        This applies with block reuse on, the only case in which a commit reads the verdict.
         """
-        if not self._gen_need_sync:
+        # Only reuse commits read the verdict, and enable_block_reuse is the same on every rank.
+        if not self._gen_need_sync or not self._reuse_adapter.enable_block_reuse:
             return
         local_verified = [
             req.py_request_id

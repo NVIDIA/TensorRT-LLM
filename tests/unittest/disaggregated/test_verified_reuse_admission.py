@@ -366,6 +366,7 @@ def _align_sync_verdicts_on_ranks(admitted_by_rank):
 
         stub = SimpleNamespace(
             _gen_need_sync=True,
+            _reuse_adapter=SimpleNamespace(enable_block_reuse=True),
             _gen_allgather=allgather,
             _union=KvCacheTransceiverV2._union,
             _intersection=KvCacheTransceiverV2._intersection,
@@ -379,7 +380,10 @@ def _align_sync_verdicts_on_ranks(admitted_by_rank):
 
 
 class TestSyncReceiveVerdictAlignment:
-    """The blocking receive path stamps a rank-local verdict; every rank must see the same one."""
+    """The blocking receive path stamps a rank-local verdict.
+
+    With block reuse on, every rank must see the same one.
+    """
 
     def test_verdict_requires_every_rank(self):
         # rid 1: rank 1 lacks coverage; rid 2: both verified; rid 3: neither verified;
@@ -399,6 +403,20 @@ class TestSyncReceiveVerdictAlignment:
     def test_no_sync_keeps_local_verdict_without_a_gather(self):
         stub = SimpleNamespace(
             _gen_need_sync=False,
+            _reuse_adapter=SimpleNamespace(enable_block_reuse=True),
+            _gen_allgather=lambda local: (_ for _ in ()).throw(AssertionError("must not gather")),
+            _union=KvCacheTransceiverV2._union,
+            _intersection=KvCacheTransceiverV2._intersection,
+        )
+        admitted = [_sync_receive(1, True), _sync_receive(2, False)]
+        KvCacheTransceiverV2.align_sync_receive_verdicts(stub, admitted)
+        assert [req.py_kv_transfer_verified for req in admitted] == [True, False]
+
+    def test_reuse_off_keeps_local_verdict_without_a_gather(self):
+        # No commit reads the verdict without block reuse, so the gather is skipped.
+        stub = SimpleNamespace(
+            _gen_need_sync=True,
+            _reuse_adapter=SimpleNamespace(enable_block_reuse=False),
             _gen_allgather=lambda local: (_ for _ in ()).throw(AssertionError("must not gather")),
             _union=KvCacheTransceiverV2._union,
             _intersection=KvCacheTransceiverV2._intersection,
