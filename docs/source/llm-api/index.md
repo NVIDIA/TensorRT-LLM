@@ -627,8 +627,8 @@ the slots are then under the `flashinfer` directory of `TRTLLM_KERNEL_CACHE_DIR`
 or in that workspace without it. The value that `TRTLLM_CACHE_DIR` gives,
 `$TRTLLM_CACHE_DIR/flashinfer`, is not explicit either: with
 `TRTLLM_KERNEL_CACHE_DIR` set, the slots are under its `flashinfer` directory.
-Without slots (`TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS=0`), the processes then
-use that directory. A cache variable in the environment overrides of an MPI pool is explicit, also
+Without slots (`TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS=0`), the kernel cache of
+each process then sets `FLASHINFER_WORKSPACE_BASE` to that directory. A cache variable in the environment overrides of an MPI pool is explicit, also
 when it has that value. An explicitly configured `FLASHINFER_CUBIN_DIR` is propagated
 unchanged to every rank and is the way to share downloaded artifacts between
 ranks; populate it before the multi-rank launch, either by installing the
