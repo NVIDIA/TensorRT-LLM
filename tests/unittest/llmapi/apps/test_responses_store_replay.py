@@ -860,15 +860,34 @@ def test_streamed_response_is_stored_and_can_be_continued(tmp_path) -> None:
         )
         assert first.status_code == 200
         events = _parse_sse_events(first.text)
+        emitted_messages = [
+            e["item"]
+            for e in events
+            if e.get("type") == "response.output_item.done"
+            and e.get("item", {}).get("type") == "message"
+        ]
+        assert len(emitted_messages) == 1
         completed = [e for e in events if e.get("type") == "response.completed"]
         assert len(completed) == 1
         terminal_snapshot = completed[0]["response"]
         resp_id = terminal_snapshot["id"]
+        terminal_messages = [
+            item for item in terminal_snapshot["output"] if item["type"] == "message"
+        ]
+        assert len(terminal_messages) == 1
 
         fetched = client.get(f"/v1/responses/{resp_id}")
         assert fetched.status_code == 200, fetched.text
         fetched_body = fetched.json()
         assert fetched_body
+        fetched_messages = [item for item in fetched_body["output"] if item["type"] == "message"]
+        assert len(fetched_messages) == 1
+        for field in ("id", "content"):
+            assert (
+                emitted_messages[0][field]
+                == terminal_messages[0][field]
+                == fetched_messages[0][field]
+            )
 
         def _normalize_usage(usage):
             if not isinstance(usage, dict):
