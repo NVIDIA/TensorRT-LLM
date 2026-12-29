@@ -146,10 +146,7 @@ def _dep32_unmet(config: ModelConfig, args: TorchLlmArgs) -> list[str]:
     deployment lacks: each would leave it on the standard expert exchange or the plain launch."""
     cfg, moe = config.pretrained_config, args.moe_config
     protocol = _worker_env(args, "TRTLLM_NVLINK_ONE_SIDED_A2A_SYNC_PROTOCOL")
-    widths = (
-        getattr(cfg, "shared_intermediate_size", None),
-        getattr(cfg, "moe_intermediate_size", None),
-    )
+    widths = (cfg.shared_intermediate_size, cfg.moe_intermediate_size)
     requirements = [
         (
             "programmatic dependent launch (TRTLLM_ENABLE_PDL unset or 1)",
