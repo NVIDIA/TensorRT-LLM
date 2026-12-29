@@ -64,6 +64,7 @@ class _FakeKvCache:
         self.capacity, self.history_length = capacity, history_length
         self.tokens_per_block = tokens_per_block
         self.is_active, self.has_scratch_slots, self.suspended = True, False, False
+        self.beam_width = 1
         self.batch_row: Optional[int] = None
         self.fail_above = fail_above
         self.resize_calls: list[tuple[Optional[int], Optional[int]]] = []
