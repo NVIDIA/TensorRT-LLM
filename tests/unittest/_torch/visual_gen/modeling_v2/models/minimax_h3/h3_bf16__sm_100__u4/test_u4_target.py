@@ -506,3 +506,19 @@ def test_u4_sm100_cuda_ops_parity_against_reference() -> None:
         torch.testing.assert_close(vk_o, vk_r, atol=3e-2, rtol=3e-2)
         torch.testing.assert_close(vv_o, vv_r, atol=3e-2, rtol=3e-2)
     st_u4.cleanup()
+
+
+@pytest.mark.cpu_only
+def test_u4_text_encoder_graph_off_paths_have_no_removed_graph_attrs() -> None:
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u4.text_encoder import (
+        MiniMaxH3TensorParallelTextEncoder,
+    )
+
+    enc = MiniMaxH3TensorParallelTextEncoder.__new__(MiniMaxH3TensorParallelTextEncoder)
+    enc._compiled_tp1_enabled = True
+    enc._compiled_tp1_failed = False
+    enc.mapping = SimpleNamespace(tp_size=1)
+    enc.device = torch.device("cpu")
+    assert enc._ensure_compiled_tp1() is None

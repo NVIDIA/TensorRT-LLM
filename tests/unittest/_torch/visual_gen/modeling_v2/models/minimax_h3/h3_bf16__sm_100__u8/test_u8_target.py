@@ -613,3 +613,27 @@ def test_u8_sm100_cuda_ops_parity_against_reference() -> None:
         lr = torch.nn.functional.linear(lx.float(), lw.float()).to(torch.bfloat16)
         torch.testing.assert_close(lo, lr, atol=3e-2, rtol=3e-2)
     st_u8.cleanup()
+
+
+@pytest.mark.cpu_only
+def test_u8_text_encoder_graph_off_forward_no_removed_graph_attrs() -> None:
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u8.text_encoder_tp import (
+        MiniMaxH3TensorParallelTextEncoder,
+    )
+
+    enc = MiniMaxH3TensorParallelTextEncoder.__new__(MiniMaxH3TensorParallelTextEncoder)
+    torch.nn.Module.__init__(enc)
+    enc.mapping = SimpleNamespace(tp_size=1, tp_rank=0)
+    enc.embedding = torch.nn.Parameter(
+        torch.zeros((8, 4), dtype=torch.bfloat16), requires_grad=False
+    )
+    enc.layers = torch.nn.ModuleList()
+    enc._active_dispatch_mode = "incumbent"
+    enc._positions_cache = None
+    enc._offsets_cache = {}
+    enc._offsets_pinned_pool = None
+    enc._offsets_pinned_slot = 0
+    out = enc.encode(torch.tensor([[1, 2]], dtype=torch.long))
+    assert out.shape == (1, 2, 4)

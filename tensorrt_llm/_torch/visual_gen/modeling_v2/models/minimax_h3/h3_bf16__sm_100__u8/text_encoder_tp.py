@@ -467,10 +467,6 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
         if seq_len <= cap and workspaces.get("device") == device:
             return workspaces
         new_cap = max(seq_len, 256)
-        if getattr(self, "_graphs", None):
-            self._graphs.clear()
-            self._graph_pool = None
-            self._graph_weight_ptr = None
         workspaces.clear()
         workspaces["capacity"] = new_cap
         workspaces["device"] = device
@@ -751,9 +747,7 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
 
         strided_qkv = True
         seq_len = int(x.shape[0])
-        in_cuda_graph_mode = (not self._te_graph_off and self._use_cuda_graph) or (
-            x.is_cuda and torch.cuda.is_current_stream_capturing()
-        )
+        in_cuda_graph_mode = x.is_cuda and torch.cuda.is_current_stream_capturing()
         can_consolidate = (
             not in_cuda_graph_mode
             and x.is_cuda

@@ -419,7 +419,6 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
         if (
             not self._compiled_tp1_enabled
             or self._compiled_tp1_failed
-            or self._use_cuda_graph
             or self.mapping.tp_size != 1
             or self.device.type != "cuda"
         ):
