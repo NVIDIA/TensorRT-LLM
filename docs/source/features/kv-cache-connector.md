@@ -935,12 +935,14 @@ back from an inherited `MOONCAKE_CONFIG_PATH`. Servers sharing a pool should agr
 `host_tier_chain` puts keep the store's defaults, so neither `soft_pin_ttl_ms` nor the eviction
 groups apply to them.
 
-With `host_tier_chain`, `exclusive_pool: true` removes the pool copy of a block that a load brought
-back into GPU pages, so each block lives in one tier. The removal starts `exclusive_delete_delay_s`
-(default 12) seconds after the load. That delay must exceed the master's `--default_kv_lease_ttl`,
-because the master refuses to remove a block whose read lease is still running. A request that the
-chain cannot write back, such as one with multimodal inputs, keeps its pool copies. These settings
-are read from the `mooncake_store` block or from an inherited client config.
+With `host_tier_chain`, `exclusive_pool: true` removes the pool copy of a block that a synchronous
+load brought back into GPU pages, so each block lives in one tier. The removal starts
+`exclusive_delete_delay_s` (default 12) seconds after the load. That delay must exceed the master's
+`--default_kv_lease_ttl`, which is in milliseconds: the master refuses to remove a block whose read
+lease is still running. An asynchronous load keeps its pool copies. A parked request commits its
+pages only after its forward pass, so a request cancelled before then would lose the block. A request
+that the chain cannot write back, such as one with multimodal inputs, also keeps its pool copies.
+These settings are read from the `mooncake_store` block or from an inherited client config.
 
 ### Settings this connector overrides
 
@@ -1230,7 +1232,8 @@ does not wait for the forward pass in flight.
 The standalone donor (`trtllm-serve mooncake_donor`) lends RDMA segments only, so it refuses a pool
 whose manifest names `nvlink`. A donor in a server with `protocol: nvlink` refuses a pool whose
 manifest or config file declares another protocol (for example, a master started without
-`--protocol nvlink`). A bare `host:port` declares no protocol. The donor lends each share as whole 1 GiB EGM segments, each its own Mooncake client, and sets the
+`--protocol nvlink`). A bare `host:port` declares no protocol. The donor lends each share as one EGM
+segment on its own Mooncake client, rounded down to whole GiB. It sets the
 `MC_*` variables EGM needs for the whole process before its first client. A late share that does not
 fit in one piece is lent as smaller segments, also on the node's other NUMA nodes that the rank can
 bind to. A late setup that fails ends all EGM lending on that rank for the run: its shares stay short
@@ -1238,8 +1241,9 @@ and nothing is retried. The memory that the failed setup took, at most its size,
 job and is not lent. Under `late_size_per_node: auto`, whose size comes from the cgroup, a segment the
 job's memory cgroup does not account for also stops further lending on that rank. With a fixed late
 size such a segment is only logged and lending goes on: the room checks read the NUMA node's free
-memory, which does see it. A segment set up without a node reading or a cgroup reading, or while its
-binding cgroup appeared or changed, stops further lending on that rank whatever the late size. The
+memory, which does see it. A segment set up without a node reading, without a cgroup reading under
+a cgroup memory limit, or while its binding cgroup appeared or changed, stops further lending on
+that rank whatever the late size. The
 server keeps the capacity it already lent. An uncharged segment that stops lending also stops the
 server's other ranks on the node. The ranks share a stop found at startup after startup. A stop
 found later leaves a marker file beside the node lock, under a name that the server's ranks on the node agree on at startup. Each rank checks
@@ -1253,12 +1257,16 @@ through the Mooncake client instead: build it once per runtime image with
 `examples/disaggregated/mooncake_gpu_lend/build_bridge.sh`, check it with `check_bridge.py` next to
 it, and point `store_host_donor.hbm_lend_bridge_path` at it. The bridge is bound to the exact
 Mooncake store library it was built against: the lend refuses it unless the record its build wrote
-next to it (`<path>.mooncake_store.sha256`) names the library the server loaded. Without either,
-startup refuses the setting. The KV cache does not plan for the lend: lower
-`kv_cache_config.free_gpu_memory_fraction` to leave it free.
+next to it (`<path>.mooncake_store.sha256`) names the library the server loaded. Every rank loads
+the bridge, so keep it and its record where only trusted accounts can write. Without a binding or a
+bridge, startup refuses the setting. The lend works for RDMA and NVLink pools. The KV cache does not
+plan for the lend: lower `kv_cache_config.free_gpu_memory_fraction` so that the lend and an 8 GiB
+reserve stay free; the mount checks both.
 
 ```bash
-# Once per runtime image: the Mooncake commit and store library the image ships.
+# Once per runtime image. <store sha256> is the sha256 of the file that
+# `check_bridge.py --store-path` prints; <mooncake commit> is the commit of that release's tag.
+# The build needs a C++ compiler, git, curl and nm.
 THIRD_PARTY_SOURCE_DIR=/third-party-source \
     examples/disaggregated/mooncake_gpu_lend/build_bridge.sh <mooncake commit> <store sha256> <out dir>
 python3 examples/disaggregated/mooncake_gpu_lend/check_bridge.py <out dir>/mooncake_gpu_lend_bridge.so
@@ -1274,8 +1282,8 @@ the segment removed, at least 20 s after the retirement. The server waits for th
 then keeps the buffer, unused, until it exits. A peer read that started before the removal and
 ends before the deregistration finishes first, and a lookup after the removal finds nothing and
 recomputes. A read still running at the deregistration can fail, and so can a load whose lookup
-found the page before the removal. If the release does not come within a minute, the
-server keeps the client too. Without the bridge, the
+found the page before the removal. Each lending rank's shutdown waits 20 to 60 s for the release.
+If the release does not come within a minute, the server keeps the client too. Without the bridge, the
 binding refuses a grace period for caller memory, so the segment goes at once. A peer read in
 flight at that moment then fails, and the KV connector treats the failure as fatal. Use the
 bridge when other servers keep reading the pool while a server that lends GPU memory restarts.

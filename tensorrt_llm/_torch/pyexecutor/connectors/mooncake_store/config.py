@@ -399,8 +399,9 @@ class MooncakeStoreConnectorConfig:
     #: to the pool only what it drops; see `chain.py`. Ignored unless the role
     #: writes.
     host_tier_chain: bool = False
-    #: With `host_tier_chain`, remove the pool copy of a block a load brought
-    #: into GPU pages, so each block lives in one tier; see `chain.py`.
+    #: With `host_tier_chain`, remove the pool copy of a block a synchronous
+    #: load brought into GPU pages, so each block lives in one tier; see
+    #: `chain.py`. An asynchronous load keeps its pool copies.
     exclusive_pool: bool = False
     #: Seconds from such a load to the first try at removing the pool copy. A
     #: removal the master's read lease still covers is refused and retried, so
