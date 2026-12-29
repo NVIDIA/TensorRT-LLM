@@ -19,10 +19,13 @@
 #include "tensorrt_llm/common/cudaUtils.h"
 #include "tensorrt_llm/kernels/fusedSampling/fusedSamplingKernels.h"
 
+#include <cooperative_groups.h>
 #include <cub/cub.cuh>
 #include <curand_kernel.h>
 
 #include <cstdint>
+#include <mutex>
+#include <unordered_map>
 
 TRTLLM_NAMESPACE_BEGIN
 
@@ -33,6 +36,18 @@ namespace
 {
 
 constexpr int32_t kBlockSize = 1024;
+
+//! The request shape the cluster kernel serves: one request, five draft tokens, the DeepSeek-V3/V4 vocabulary.
+constexpr int32_t kClusterDraftTokens = 5;
+constexpr int32_t kClusterVocabSize = 129280;
+constexpr int32_t kClusterSize = 8;
+constexpr int32_t kClusterVecSize = 4;
+constexpr int32_t kClusterTileSize = kBlockSize * kClusterVecSize;
+constexpr int32_t kClusterTiles = (kClusterVocabSize + kClusterTileSize - 1) / kClusterTileSize;
+//! Each cluster CTA repeats the sums of this many single-CTA threads.
+constexpr int32_t kClusterChains = kBlockSize / kClusterSize;
+//! The target and residual float4 of each of a CTA's chains in every tile.
+constexpr int32_t kClusterStripeBytes = 2 * kClusterTiles * kClusterChains * static_cast<int32_t>(sizeof(float4));
 
 struct Float2SumOp
 {
@@ -254,6 +269,298 @@ __global__ void __launch_bounds__(BLOCK_SIZE) chainSpeculativeSamplingKernel(Cha
     }
 }
 
+//! chainSpeculativeSamplingKernel<kBlockSize, 4> for one request, spread over the CTAs of one cluster. Each CTA
+//! reduces whole tiles, and each chain repeats one single-CTA thread's sums in order, so the tokens are identical.
+__global__ void __launch_bounds__(kBlockSize, 1)
+    chainSpeculativeSamplingClusterKernel(ChainSpeculativeSamplingParams params)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1100
+    using BlockReduce = cub::BlockReduce<float, kBlockSize>;
+    using BlockReducePair = cub::BlockReduce<float2, kBlockSize>;
+    using BlockReduceInt = cub::BlockReduce<int32_t, kBlockSize>;
+    using BlockScan = cub::BlockScan<float, kBlockSize>;
+
+    __shared__ union
+    {
+        typename BlockReduce::TempStorage reduce;
+        typename BlockReducePair::TempStorage reducePair;
+        typename BlockReduceInt::TempStorage reduceInt;
+        typename BlockScan::TempStorage scan;
+    } tempStorage;
+
+    __shared__ int32_t sPos;
+    __shared__ float sU;
+    __shared__ float2 sChainSums[kBlockSize];
+    __shared__ float2 sTileSums[kClusterTiles];
+    __shared__ bool sTargetOnly;
+    __shared__ float sThreshold;
+    __shared__ float sPrefix;
+    __shared__ int32_t sTile;
+    __shared__ int32_t sWinner;
+    extern __shared__ __align__(16) unsigned char sStripe[];
+
+    auto const cluster = cooperative_groups::this_cluster();
+    int32_t const rank = static_cast<int32_t>(blockIdx.x);
+    int32_t const tid = static_cast<int32_t>(threadIdx.x);
+    int32_t* const outTokens = params.outputTokenIds;
+
+    if (rank == 0 && tid == 0)
+    {
+        curandStatePhilox4_32_10_t state;
+        curand_init(static_cast<uint64_t>(params.seed[0]),
+            kPerRowSubsequenceBase | static_cast<uint64_t>(params.offset[0]), 0, &state);
+        int32_t pos = kClusterDraftTokens;
+#pragma unroll
+        for (int32_t i = 0; i < kClusterDraftTokens; ++i)
+        {
+            int32_t const token = params.draftTokenIds[i];
+            float const pTarget = params.targetProbs[i * kClusterVocabSize + token];
+            float const pDraft = params.draftProbs[i * kClusterVocabSize + token];
+            // The acceptance test and draws of chainSpeculativeSamplingKernel.
+            float const u = curand_uniform(&state);
+            if ((pDraft > 0.0F && pTarget >= pDraft) || u * pDraft < pTarget)
+            {
+                outTokens[i] = token;
+            }
+            else
+            {
+                pos = i;
+                break;
+            }
+        }
+        sU = 1.0F - curand_uniform(&state);
+        sPos = pos;
+        sWinner = kClusterVocabSize;
+    }
+    // Every CTA of the cluster is resident before any distributed shared memory access.
+    cluster.sync();
+    int32_t const pos = *cluster.map_shared_rank(&sPos, 0);
+    float const* target = params.targetProbs + pos * kClusterVocabSize;
+    float const* draft = pos < kClusterDraftTokens ? params.draftProbs + pos * kClusterVocabSize : nullptr;
+
+    // The tile sums go to CTA 0. Each thread's values go to the CTA that owns its chain.
+    float2* const rootTileSums = cluster.map_shared_rank(sTileSums, 0);
+    float4* const localStripe = reinterpret_cast<float4*>(sStripe);
+    float4* const ownerStripe = cluster.map_shared_rank(localStripe, tid / kClusterChains);
+    int32_t const lane = tid % kClusterChains;
+#pragma unroll 1
+    for (int32_t tile = rank; tile < kClusterTiles; tile += kClusterSize)
+    {
+        uint32_t const base = tile * kClusterTileSize + tid * kClusterVecSize;
+        float t[kClusterVecSize];
+        float d[kClusterVecSize] = {};
+        float r[kClusterVecSize];
+        loadProbs<kClusterVecSize>(target, base, kClusterVocabSize, t);
+        if (draft != nullptr)
+        {
+            loadProbs<kClusterVecSize>(draft, base, kClusterVocabSize, d);
+        }
+#pragma unroll
+        for (int32_t j = 0; j < kClusterVecSize; ++j)
+        {
+            r[j] = fmaxf(t[j] - d[j], 0.0F);
+        }
+        int32_t const slot = tile * kClusterChains + lane;
+        ownerStripe[slot] = make_float4(t[0], t[1], t[2], t[3]);
+        ownerStripe[slot + kClusterTiles * kClusterChains] = make_float4(r[0], r[1], r[2], r[3]);
+        float const targetSum = BlockReduce(tempStorage.reduce).Sum(t);
+        __syncthreads();
+        float residualSum = 0.0F;
+        if (draft != nullptr)
+        {
+            residualSum = BlockReduce(tempStorage.reduce).Sum(r);
+            __syncthreads();
+        }
+        if (tid == 0)
+        {
+            rootTileSums[tile] = make_float2(targetSum, residualSum);
+        }
+    }
+    cluster.sync();
+
+    // Chain c adds single-CTA thread c's target (x) and residual (y) values in that thread's order.
+    if (tid < kClusterChains)
+    {
+        int32_t const chain = rank * kClusterChains + tid;
+        float2 sums = make_float2(0.0F, 0.0F);
+#pragma unroll 4
+        for (int32_t tile = 0; tile < kClusterTiles; ++tile)
+        {
+            if (tile * kClusterTileSize + chain * kClusterVecSize < kClusterVocabSize)
+            {
+                int32_t const slot = tile * kClusterChains + tid;
+                float4 const t = localStripe[slot];
+                float4 const r = localStripe[slot + kClusterTiles * kClusterChains];
+                sums.x += t.x;
+                sums.y += r.x;
+                sums.x += t.y;
+                sums.y += r.y;
+                sums.x += t.z;
+                sums.y += r.z;
+                sums.x += t.w;
+                sums.y += r.w;
+            }
+        }
+        cluster.map_shared_rank(sChainSums, 0)[chain] = sums;
+    }
+    // CTA 0 holds every sum before the other CTAs exit.
+    cluster.sync();
+    if (rank != 0)
+    {
+        return;
+    }
+
+    float2 const blockSums = BlockReducePair(tempStorage.reducePair).Reduce(sChainSums[tid], Float2SumOp{});
+    if (tid == 0)
+    {
+        bool const targetOnly = draft == nullptr || !(blockSums.y > 0.0F);
+        sTargetOnly = targetOnly;
+        sThreshold = sU * (targetOnly ? blockSums.x : blockSums.y);
+        // The tile search of chainSpeculativeSamplingKernel, over the tile sums.
+        float prefix = 0.0F;
+        int32_t hit = -1;
+#pragma unroll
+        for (int32_t tile = 0; tile < kClusterTiles; ++tile)
+        {
+            float const tileSum = targetOnly ? sTileSums[tile].x : sTileSums[tile].y;
+            if (prefix + tileSum > sThreshold)
+            {
+                hit = tile;
+                break;
+            }
+            prefix += tileSum;
+        }
+        sTile = hit;
+        sPrefix = prefix;
+    }
+    __syncthreads();
+
+    if (sTile >= 0)
+    {
+        uint32_t const base = sTile * kClusterTileSize + tid * kClusterVecSize;
+        float value[kClusterVecSize];
+        float inclusive[kClusterVecSize];
+        loadResidual<kClusterVecSize>(target, draft, sTargetOnly, base, kClusterVocabSize, value);
+        BlockScan(tempStorage.scan).InclusiveSum(value, inclusive);
+#pragma unroll
+        for (int32_t j = 0; j < kClusterVecSize; ++j)
+        {
+            if (value[j] > 0.0F && sPrefix + inclusive[j] > sThreshold)
+            {
+                atomicMin(&sWinner, static_cast<int32_t>(base + j));
+                break;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (sWinner == kClusterVocabSize)
+    {
+        // Float rounding can leave the threshold past the summed prefix; the last token with mass in a visited
+        // tile is then the one the threshold falls on.
+        int32_t localLastValid = -1;
+        int32_t const visited = sTile < 0 ? kClusterTiles : sTile + 1;
+        for (int32_t tile = 0; tile < visited; ++tile)
+        {
+            uint32_t const base = tile * kClusterTileSize + tid * kClusterVecSize;
+            float value[kClusterVecSize];
+            loadResidual<kClusterVecSize>(target, draft, sTargetOnly, base, kClusterVocabSize, value);
+#pragma unroll
+            for (int32_t j = 0; j < kClusterVecSize; ++j)
+            {
+                if (value[j] > 0.0F)
+                {
+                    localLastValid = static_cast<int32_t>(base + j);
+                }
+            }
+        }
+        int32_t const lastValid = BlockReduceInt(tempStorage.reduceInt).Reduce(localLastValid, MaxOp{});
+        if (tid == 0)
+        {
+            sWinner = max(lastValid, 0);
+        }
+    }
+
+    if (tid == 0)
+    {
+        outTokens[pos] = sWinner;
+        for (int32_t i = pos + 1; i <= kClusterDraftTokens; ++i)
+        {
+            outTokens[i] = -1;
+        }
+        params.outputNumTokens[0] = pos + 1;
+    }
+#endif
+}
+
+//! Sets up the cluster kernel on the current device. Returns whether one cluster fits there.
+bool configureClusterKernel(cudaLaunchConfig_t const& config)
+{
+    if (common::getSMVersion() != 103)
+    {
+        return false;
+    }
+    cudaFuncAttributes attributes{};
+    TLLM_CUDA_CHECK(cudaFuncGetAttributes(&attributes, chainSpeculativeSamplingClusterKernel));
+    if (static_cast<int32_t>(attributes.sharedSizeBytes) + kClusterStripeBytes
+        > common::getMaxSharedMemoryPerBlockOptin())
+    {
+        return false;
+    }
+    TLLM_CUDA_CHECK(cudaFuncSetAttribute(
+        chainSpeculativeSamplingClusterKernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kClusterStripeBytes));
+    int numClusters = 0;
+    TLLM_CUDA_CHECK(cudaOccupancyMaxActiveClusters(&numClusters, chainSpeculativeSamplingClusterKernel, &config));
+    return numClusters > 0;
+}
+
+//! Whether the cluster kernel runs on the current device. The first call outside a stream capture decides it for
+//! the device; a capture before that call keeps the single-CTA kernel.
+bool clusterKernelFits(cudaLaunchConfig_t const& config)
+{
+    static std::mutex mutex;
+    static std::unordered_map<int, bool> fitsByDevice;
+    std::lock_guard<std::mutex> const lock(mutex);
+    int const device = common::getDevice();
+    auto it = fitsByDevice.find(device);
+    if (it == fitsByDevice.end())
+    {
+        if (common::isCapturing(config.stream))
+        {
+            return false;
+        }
+        it = fitsByDevice.emplace(device, configureClusterKernel(config)).first;
+    }
+    return it->second;
+}
+
+//! Launches the cluster kernel for a request of its shape when it fits the device. Returns whether it launched.
+bool tryLaunchClusterKernel(ChainSpeculativeSamplingParams const& params, cudaStream_t stream)
+{
+    if (params.batchSize != 1 || params.numDraftTokens != kClusterDraftTokens || params.vocabSize != kClusterVocabSize)
+    {
+        return false;
+    }
+    cudaLaunchAttribute attribute{};
+    attribute.id = cudaLaunchAttributeClusterDimension;
+    attribute.val.clusterDim.x = kClusterSize;
+    attribute.val.clusterDim.y = 1;
+    attribute.val.clusterDim.z = 1;
+    cudaLaunchConfig_t config{};
+    config.gridDim = dim3(kClusterSize);
+    config.blockDim = dim3(kBlockSize);
+    config.dynamicSmemBytes = kClusterStripeBytes;
+    config.stream = stream;
+    config.attrs = &attribute;
+    config.numAttrs = 1;
+    if (!clusterKernelFits(config))
+    {
+        return false;
+    }
+    TLLM_CUDA_CHECK(cudaLaunchKernelEx(&config, chainSpeculativeSamplingClusterKernel, params));
+    return true;
+}
+
 bool isAligned(void const* ptr, uintptr_t alignment)
 {
     return reinterpret_cast<uintptr_t>(ptr) % alignment == 0;
@@ -271,6 +578,11 @@ void invokeChainSpeculativeSampling(ChainSpeculativeSamplingParams const& params
     dim3 const block(kBlockSize);
     bool const vectorized = params.vocabSize % 4 == 0 && isAligned(params.targetProbs, sizeof(float4))
         && isAligned(params.draftProbs, sizeof(float4));
+    if (vectorized && tryLaunchClusterKernel(params, stream))
+    {
+        sync_check_cuda_error(stream);
+        return;
+    }
     if (vectorized)
     {
         chainSpeculativeSamplingKernel<kBlockSize, 4><<<grid, block, 0, stream>>>(params);
