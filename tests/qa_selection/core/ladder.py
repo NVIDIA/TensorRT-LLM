@@ -16,9 +16,10 @@
 
     GpuDemand.of(test).assign_rung(ladder)       -> smallest rung >= demand, or None
     GpuDemand.of(test).blocker_against(ladder)   -> why no rung holds it, or None
+    GpuDemand.of(test).topology_blockers(gpus_per_node, total_gpus) -> unmet fixed bounds
     Ladder.parse("1,4,8"), Ladder.of([8])        -> a validated ladder
 
-On one node, the larger of the device and MPI bounds determines the rung.
+In ladder mode, the larger of the device and MPI bounds determines the rung.
 For a fixed topology, check each bound against its own capacity.
 """
 
@@ -72,7 +73,7 @@ class GpuDemand:
 
     @classmethod
     def bounds_of(cls, test: CollectedTest) -> Tuple[Tuple[str, int], ...]:
-        """Every GPU lower bound `test` states, as (marker name, value) pairs."""
+        """Return the device and MPI lower bounds as (marker name, value) pairs."""
         return tuple(
             (marker.name, int(required))
             for marker in default_markers().values()

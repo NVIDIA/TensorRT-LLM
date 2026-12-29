@@ -134,8 +134,15 @@ class TerminalSummary:
     def lines(cls, output: SelectionOutput, verbose: bool) -> List[str]:
         """The block's lines, in order."""
         report = output.report
+        target = f"{report.machine}, ladder {report.ladder}"
+        if report.topology is not None:
+            nodes = report.topology["nodes"]
+            per_node = report.topology["gpus_per_node"]
+            node_unit = "node" if nodes == 1 else "nodes"
+            gpu_unit = "GPU" if per_node == 1 else "GPUs"
+            target += f", {nodes} {node_unit} x {per_node} {gpu_unit}"
         lines = [
-            cls.line("target", f"{report.machine}, ladder {report.ladder}"),
+            cls.line("target", target),
             cls.line("candidates", len(report.outcomes)),
             cls.line("selected", len(report.selected)),
         ]
@@ -221,31 +228,28 @@ class SelectionOptions:
             type=int,
             default=1,
             metavar="N",
-            help="number of identical nodes (default 1). Multiple nodes use a fixed "
-            "allocation with one MPI rank per GPU. Omit --ladder for this allocation.",
+            help="number of identical nodes (default 1). Multiple nodes require a fixed "
+            "allocation and cannot use --ladder. Selection assumes one MPI rank per GPU. "
+            "If the launcher starts fewer ranks, selected tests can skip at run time.",
         )
         group.addoption(
             "--gpus-per-node",
             dest=cls.GPUS_PER_NODE,
             type=int,
             metavar="N",
-            help="fix the GPU count on each node. Omit --ladder with this option. "
-            "Multiple nodes use the profile maximum by default.",
+            help="fix the GPU count per node, even on one node. The count must be between "
+            "1 and the profile maximum. Multiple nodes default to that maximum. "
+            "This option cannot be combined with --ladder.",
         )
         group.addoption(
             "--ladder",
             dest=cls.LADDER,
             metavar="RUNGS",
             default=None,
-            help="ascending allocation sizes, comma separated, e.g. 1,4,8. "
-            "Defaults to the machine profile's ladder, or to one rung of its "
-            "GPUs per node when the profile has none. One rung "
-            "asks what a single allocation of that size can run; several "
-            "divide the machine by an allocation policy, each test landing "
-            "on the smallest rung that holds it. A test needing more GPUs "
-            "than the largest rung is deselected. No rung may exceed the "
-            "machine's GPUs per node. The record's profile keeps the ladder used, "
-            "so for this host it becomes local.json's",
+            help="ascending GPU counts for one node without --gpus-per-node, e.g. 1,4,8. "
+            "Each test goes to the smallest rung that fits. No rung can exceed the node size. "
+            "The default is the profile ladder or one full node. An explicit ladder overrides "
+            "the profile ladder in the record, including local.json.",
         )
         group.addoption(
             "--selection-out-dir",
@@ -254,9 +258,8 @@ class SelectionOptions:
             default=None,
             help="write <machine>.json and one <machine>-<rung>gpu.ids per "
             "rung here, creating the directory if needed. Absent writes "
-            "nothing. The directory is written into and never emptied, so a "
-            "leftover list of this machine's from a different ladder is a "
-            "usage error",
+            "nothing. Use a separate directory for each topology. Selection rejects "
+            "a different recorded topology or any list for this machine that would remain stale.",
         )
 
     @classmethod

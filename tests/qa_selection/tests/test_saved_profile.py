@@ -60,7 +60,6 @@ def test_saved_profile_is_used_instead_of_probing(selection):
     assert run.written == ["local-4gpu.ids", "local.json"]
 
 
-# A saved local profile is read before the host is probed / A bad saved profile is a usage error
 def test_fixed_topology_preserves_saved_profile(selection: SelectionHarness) -> None:
     """A fixed allocation applies only to this run."""
     selection.seed(Saved.NAME, Saved.of(Saved.H20))
@@ -71,7 +70,15 @@ def test_fixed_topology_preserves_saved_profile(selection: SelectionHarness) -> 
     assert run.record["profile"] == Saved.H20
     assert run.ids(2) == [DeviceCases.UNMARKED, DeviceCases.TWO_GPUS, DeviceCases.EIGHT_RANKS]
 
+    previous = run.record
+    refused = selection.refuse(
+        DeviceCases.MODULE, "--nodes=2", "--gpus-per-node=2", "--selection-out-dir={out}"
+    )
+    refused.result.stderr.fnmatch_lines(["*local.json*different topology*"])
+    assert refused.record == previous
 
+
+# A saved local profile is read before the host is probed / A bad saved profile is a usage error
 def test_bad_saved_profile_is_a_usage_error(selection):
     """The error names `local.json` and its fault, never a probe, and leaves the file alone."""
     content = json.dumps({"machine": "local"})
