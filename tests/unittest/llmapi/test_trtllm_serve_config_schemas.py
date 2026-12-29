@@ -3121,8 +3121,14 @@ def test_null_layouts_preserve_strict_graph_modes(
     ("section", "role"), [("context_servers", "ctx"), ("generation_servers", "gen")]
 )
 @pytest.mark.parametrize("encode_only", [True, False])
+@pytest.mark.parametrize("graph_at_root", [True, False])
 def test_disagg_inherited_graph_mode(
-    schemas: dict[str, dict], tmp_path: Path, section: str, role: str, encode_only: bool
+    schemas: dict[str, dict],
+    tmp_path: Path,
+    section: str,
+    role: str,
+    encode_only: bool,
+    graph_at_root: bool,
 ) -> None:
     from pydantic import ValidationError
 
@@ -3130,7 +3136,10 @@ def test_disagg_inherited_graph_mode(
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
     graph = {"multi_item_seq_lens": None, "sampling_variants": None}
-    values = {"encode_only": encode_only, section: {"cuda_graph_config": graph}}
+    if graph_at_root:
+        values = {"cuda_graph_config": graph, section: {"encode_only": encode_only}}
+    else:
+        values = {"encode_only": encode_only, section: {"cuda_graph_config": graph}}
     validator = Draft202012Validator(schemas[generator.DISAGG_SCHEMA])
     assert validator.is_valid(values) is not encode_only
 
@@ -3144,13 +3153,26 @@ def test_disagg_inherited_graph_mode(
         assert config is not None and config.mode == "decode"
 
 
-def test_disagg_conflicting_encode_only(schemas: dict[str, dict]) -> None:
+@pytest.mark.parametrize("root", [True, False])
+def test_disagg_conflicting_encode_only(schemas: dict[str, dict], root: bool) -> None:
     from tensorrt_llm.llmapi.disagg_utils import extract_disagg_cfg
 
-    values = {"encode_only": True, "context_servers": {"encode_only": False}}
+    values = {"encode_only": root, "context_servers": {"encode_only": not root}}
     assert not Draft202012Validator(schemas[generator.DISAGG_SCHEMA]).is_valid(values)
     with pytest.raises(ValueError, match="Parameter encode_only"):
         extract_disagg_cfg(**values)
+
+
+def test_disagg_encoder_graph_scope(schemas: dict[str, dict]) -> None:
+    validator = Draft202012Validator(schemas[generator.DISAGG_SCHEMA])
+    graph = {"multi_item_seq_lens": None, "sampling_variants": None}
+    validator.validate({"cuda_graph_config": graph, "context_servers": None})
+    validator.validate(
+        {
+            "context_servers": {"encode_only": True},
+            "generation_servers": {"cuda_graph_config": graph},
+        }
+    )
 
 
 @pytest.mark.parametrize(

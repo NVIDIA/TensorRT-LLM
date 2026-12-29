@@ -13619,6 +13619,51 @@
     },
     {
       "if": {
+        "anyOf": [
+          {
+            "properties": {
+              "context_servers": {
+                "properties": {
+                  "encode_only": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "encode_only"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "context_servers"
+            ]
+          },
+          {
+            "properties": {
+              "generation_servers": {
+                "properties": {
+                  "encode_only": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "encode_only"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "generation_servers"
+            ]
+          }
+        ]
+      },
+      "then": {
+        "$ref": "#/$defs/DisaggEncoderOptions"
+      }
+    },
+    {
+      "if": {
         "properties": {
           "output_length_prediction": {
             "type": "object"

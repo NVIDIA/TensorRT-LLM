@@ -1143,6 +1143,14 @@ def generate_disagg_schema() -> dict:
             "then": {"properties": {role: encoder_options for role in roles}},
         }
     )
+    # A role can also inherit the graph. Its flag must not affect its sibling's local graph.
+    role_encoder = _required_property("encode_only", {"const": True})
+    schema["allOf"].append(
+        {
+            "if": {"anyOf": [_is_set_to(role, role_encoder) for role in roles]},
+            "then": encoder_options,
+        }
+    )
     # Mirror extract_disagg_cfg(): output-length prediction needs the context-first schedule.
     schema.setdefault("allOf", []).append(
         {
