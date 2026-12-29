@@ -78,6 +78,7 @@ def test_every_linear_opts_in(target, monkeypatch):
         core.ll_decode = False
         core.sm103 = False
         core.single_request_generation = False
+        core.tp16_replicas = False
         return core
 
     if target == "flash_nvfp4__sm_103__default":

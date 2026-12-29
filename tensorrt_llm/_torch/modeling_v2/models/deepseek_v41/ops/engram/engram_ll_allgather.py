@@ -3,7 +3,8 @@
 """All-gather of a small `[rows, width]` shard along the last dimension in one launch (peer memory, no NCCL).
 
 The engine's `LowLatencyAllGather` (`tensorrt_llm/_torch/distributed/ll_allgather.py`), which stock DeepSeek-V4.1 uses
-for the Engram head shards and the WKV column shards at decode sizes."""
+for the Engram head shards and the WKV column shards at decode sizes. The tep8 target also gathers its LM head's
+vocabulary shards of the low-latency decode with it."""
 
 from __future__ import annotations
 
@@ -58,6 +59,14 @@ class EngramLlAllgather(OpWrapper):
         Cell(
             why="TP16 LL decode: one Engram layer's WKV shard of six rows on the Engram stream, grid capped at 16",
             spec=dict(rows=6, width=3200, nranks=1, max_programs=ENGRAM_SIDE_MAX_PROGRAMS),
+        ),
+        Cell(
+            why="tep8 LM head: the verify rows' vocabulary shard (129280 / 8) of six rows",
+            spec=dict(rows=6, width=16160, nranks=1),
+        ),
+        Cell(
+            why="tep8 LM head: the draft block's vocabulary shard (129280 / 8) of five rows",
+            spec=dict(rows=5, width=16160, nranks=1),
         ),
     )
     note = """

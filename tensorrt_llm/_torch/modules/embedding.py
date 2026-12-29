@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import math
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -22,6 +22,9 @@ from ..utils import is_torch_compiling
 from .context_logits import ContextLogitsWorkspace
 from .fla.op import gdc_wait_with_memory_clobber
 from .linear import Linear, TensorParallelMode
+
+# A model's gather of an LMHead's vocabulary shards (enable_logits_gather_op).
+LogitsGatherOp = Callable[[torch.Tensor], Optional[torch.Tensor]]
 
 
 def _matmul_with_output_dtype(input: torch.Tensor, weight: torch.Tensor,
@@ -224,6 +227,7 @@ class LMHead(Linear):
                     "LMHead output_dtype does not support ROW tensor-parallel "
                     "mode")
         self.output_dtype = output_dtype
+        self._logits_gather_op: Optional[LogitsGatherOp] = None
         self.context_logits_workspace: ContextLogitsWorkspace | None = None
 
     @property
@@ -238,6 +242,15 @@ class LMHead(Linear):
                 and self._locality_domain_weight_shards is None
                 and self.weight.device.type == "cuda" and self.weight.dtype
                 in (torch.float16, torch.bfloat16, torch.float32))
+
+    def enable_logits_gather_op(self, op: Optional[LogitsGatherOp]) -> None:
+        """Gather the vocabulary shards with ``op`` (None: the TP all-gather);
+        it returns the all-gather's output, or None on every rank to keep it."""
+        if op is not None and not (self.tp_mode == TensorParallelMode.COLUMN
+                                   and self.gather_output):
+            raise ValueError("a logits gather op replaces the vocabulary "
+                             "all-gather of a column-parallel LMHead")
+        self._logits_gather_op = op
 
     def prepare_context_logits_workspace(self) -> None:
         """Reserve and warm projection, vocabulary-gather and conversion buffers."""
@@ -278,6 +291,13 @@ class LMHead(Linear):
             slice_end = min((tp_rank + 1) * slice_width, self.out_features)
             weight = self.weight[slice_start:slice_end, :]
             output = _matmul_with_output_dtype(input, weight, self.output_dtype)
+        elif self._logits_gather_op is not None:
+            shard = self.local_logits(input)
+            output = self._logits_gather_op(shard)
+            if output is None:
+                output = allgather(shard,
+                                   self.mapping,
+                                   sizes=self.gather_output_sizes)
         else:
             output = super().forward(input, all_reduce_params=all_reduce_params)
         if (self.tp_mode == TensorParallelMode.COLUMN and self.gather_output

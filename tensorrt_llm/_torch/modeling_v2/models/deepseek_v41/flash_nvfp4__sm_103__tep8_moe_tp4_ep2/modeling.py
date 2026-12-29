@@ -58,7 +58,8 @@ Engram look-back and speculative decoding:
   seeds it for requests new to the engine;
 * the speculative (DSpark) draft model and worker are the engine's (`SpecDecOneEngineForCausalLM` builds them
   from `speculative_config`; the draft stages live in the same checkpoint, `mtp.*`); this target only captures
-  the residual stream the draft reads.
+  the residual stream the draft reads. In the low-latency decode the LM head gathers the vocabulary shards of the
+  verify rows and of the draft block over peer memory.
 """
 
 import contextlib
@@ -206,6 +207,7 @@ from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph.context import is_in_br
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._torch.speculative.dspark import DSparkSpecMetadata
 from tensorrt_llm._torch.speculative.dspark_v41 import DSv41DSparkWorker
+from tensorrt_llm._torch.speculative.vocab_parallel import is_vocab_sharded_lm_head
 from tensorrt_llm._torch.utils import AuxStreamType, decode_stream_priority
 from tensorrt_llm._utils import get_sm_version, maybe_pin_memory
 from tensorrt_llm.logger import logger
@@ -2833,6 +2835,58 @@ def _nonfinite_flags_any_rank(gather, flags: torch.Tensor) -> Optional[torch.Ten
     return engram_ll_allgather(gather, words).view(gather.nranks, -1).any(dim=0)
 
 
+class _PeerLogits:
+    """The LM head's vocabulary shards of a step's verify rows and of the draft block, gathered on the head's own
+    peer-memory gather (its launches stay apart from the Engram gathers' on side streams); other shards return None
+    (the all-gather)."""
+
+    def __init__(self, gather, shapes: tuple[tuple[int, ...], ...]) -> None:
+        self.gather, self.shapes = gather, shapes
+
+    def __call__(self, shard: torch.Tensor) -> Optional[torch.Tensor]:
+        if shard.shape not in self.shapes:
+            return None
+        rows = shard.reshape(-1, shard.shape[-1]).contiguous()
+        if torch.cuda.is_current_stream_capturing():
+            logger.info_once(
+                f"DeepSeek-V4.1 tep8: captured the peer-memory LM head gather of {rows.shape[0]} rows",
+                key=f"v41_tep8_peer_logits_{rows.shape[0]}",
+            )
+        return engram_ll_allgather(self.gather, rows).view(*shard.shape[:-1], -1)
+
+
+def _configure_peer_logits(
+    config: ModelConfig, head: nn.Module, replicas: bool
+) -> Optional[_PeerLogits]:
+    """At load, for the low-latency decode: the BF16 vocabulary-sharded head's gather of the verify rows' and the draft
+    block's shards over the peer memory of its TP group (`replicas`: each TP16 attention replica's), or None. Collective
+    over the target's TP group."""
+    spec = config.spec_config
+    if not (
+        is_vocab_sharded_lm_head(head)
+        and head.weight.dtype == torch.bfloat16
+        and head.output_dtype in (None, torch.bfloat16)
+    ):
+        return None
+    cols = head.out_features
+    gather = ll_allgather_workspace(head.mapping)
+    ready = ll_allgather_takes(gather, spec.tokens_per_gen_step, cols, torch.bfloat16)
+    if replicas:
+        from tensorrt_llm._torch.distributed.communicator import Distributed
+
+        # Both replicas run the head on the same rows, so they take the gather together.
+        ready = all(Distributed.get(config.mapping).tp_allgather(ready, small_payload=True))
+    if not ready:
+        return None
+    peer = _PeerLogits(gather, ((spec.tokens_per_gen_step, cols), (1, spec.block_size, cols)))
+    # Both shapes compile before any capture; every rank advances the same two epochs.
+    for shape in peer.shapes:
+        peer(head.weight.new_zeros(shape))
+    torch.cuda.synchronize()
+    logger.info("DeepSeek-V4.1 tep8: the LM head gathers its vocabulary shards over peer memory")
+    return peer
+
+
 def _tp_replicas(core) -> int:
     """The attention replicas of `core` (a `ModelingV2Core`, or None before it is built): its attention mapping's PP
     coordinate counts them when it is not the layer mapping itself (`Mapping.split_tp_replicas`)."""
@@ -2865,6 +2919,10 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2(
     _sm103: bool = False
     #: The core's single_request_generation fact, fixed at construction.
     _single_request_generation: bool = False
+    #: The core's tp16_replicas fact, fixed at construction.
+    _tp16_replicas: bool = False
+    #: The LM head's peer-memory gather, made at the first load; captured graphs keep using it.
+    _peer_logits: Optional[_PeerLogits] = None
 
     @property
     def runtime_hooks(self) -> RuntimeHooks:
@@ -2912,6 +2970,7 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2(
         self._ll_decode = core.ll_decode
         self._sm103 = core.sm103
         self._single_request_generation = core.single_request_generation
+        self._tp16_replicas = core.tp16_replicas
 
     def forward(self, *args, return_context_logits: bool = False, **kwargs) -> torch.Tensor:
         """Tell the core whether anything downstream reads non-final rows (stock's `DeepseekV41ForCausalLM.forward`):
@@ -2976,6 +3035,11 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2(
             )
         if self._ll_decode:
             _configure_sampler_rows(self.spec_config, self.spec_worker)
+        if self._ll_decode and self._peer_logits is None:
+            self._peer_logits = _configure_peer_logits(
+                self.model_config, self.lm_head, self._tp16_replicas
+            )
+            self.lm_head.enable_logits_gather_op(self._peer_logits)
 
 
 class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2Images(DeepseekV41ImageModel):
