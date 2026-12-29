@@ -36,17 +36,12 @@ from cbts.coverage.selection.touch_db import TouchDB
 pytestmark = pytest.mark.cpu_only
 
 
-def test_file_fallback_protects_imports_and_class_bodies_in_mixed_files(tmp_path: Path) -> None:
-    path = "tensorrt_llm/kernel.py"
-    source = "class Kernel:\n    def run(self):\n        return 2\n"
-    diff = "@@ -3 +3 @@\n-        return 1\n+        return 2\n"
-    touches = {
-        "import_only": {(path, "<module>")},
-        "class_only": {(path, "Kernel")},
-        "mixed": {(path, "Kernel"), (path, "Kernel.__init__")},
-        "compiled": {(path, "run")},
-    }
-    leaf = tmp_path / "leaf.sqlite"
+def _report_kernel(
+    root: Path, source: str, touches: dict[str, set[tuple[str, str]]]
+) -> tuple[Path, str]:
+    (root / "tensorrt_llm").mkdir()
+    (root / "tensorrt_llm/kernel.py").write_text(source)
+    leaf = root / "leaf.sqlite"
     write_leaf_database(
         leaf,
         stage="H100-1",
@@ -54,9 +49,88 @@ def test_file_fallback_protects_imports_and_class_bodies_in_mixed_files(tmp_path
         touches=touches,
         outcomes={test: "passed" for test in touches},
     )
-    merged = tmp_path / "merged.sqlite"
-    merge_databases([leaf], merged).close()
+    merged = root / "merged.sqlite"
+    result = CliRunner().invoke(
+        pystart_report.main,
+        ["--glob", str(leaf), "--out-sqlite", str(merged), "--source-root", str(root)],
+    )
+    assert result.exit_code == 0, result.output
+    return merged, result.output
+
+
+@pytest.mark.parametrize(
+    ("cute_import", "decorator"),
+    [("import cutlass.cute as cute", "@cute.jit"), ("from cutlass import cute", "@cute.kernel()")],
+)
+def test_cute_methods_match_in_report_and_selection(
+    tmp_path: Path, cute_import: str, decorator: str
+) -> None:
+    path = "tensorrt_llm/kernel.py"
+    source = f"""{cute_import}
+class Kernel:
+    {decorator}
+    def run(self):
+        return 2
+    @cute.jit
+    def launch(self):
+        pass
+"""
+    touches = {
+        "compiled": {(path, "run"), (path, "launch")},
+        "qualified": {(path, "Kernel.launch")},
+        "both": {(path, "launch"), (path, "Kernel.launch")},
+        "import_only": {(path, "<module>")},
+    }
+    merged, output = _report_kernel(tmp_path, source, touches)
+    assert "functions 2/2 (100.0%)" in output
     with TouchDB.open(merged) as db:
+        assert db.tests_touching_func(path, "Kernel.launch") == {
+            "H100-1/compiled",
+            "H100-1/qualified",
+            "H100-1/both",
+        }
+        assert not db.tests_touching_func(path, "launch")
+        assert db.tests_touching_file(path) == {f"H100-1/{test}" for test in touches}
+        selector = CoverageSelector(db, tmp_path, min_funcs=1)
+        decision = selector.decide(
+            [path], {path: "@@ -5 +5 @@\n-        return 1\n+        return 2\n"}
+        )
+        assert decision.ok, decision.reason
+        assert decision.impacted == {"H100": {"compiled"}}
+        assert not decision.no_data_funcs
+
+
+@pytest.mark.parametrize(
+    ("header", "decorator"),
+    [
+        ("import cutlass.cute as cute", ""),
+        ("import cutlass.cute as cute", "@cute.other"),
+        ("import unrelated as cute", "@cute.jit"),
+        ("import cutlass.cute as cute\ncute = other", "@cute.jit"),
+        ("import cutlass.cute as cute\nimport another as cute", "@cute.jit"),
+        ("import cutlass.cute as cute\nfrom other import *", "@cute.kernel"),
+        ("import cutlass.cute as cute\ndef run(): pass", "@cute.jit"),
+        ("import cutlass.cute as cute\nif flag:\n    async def run(): pass", "@cute.jit"),
+        ("import cutlass.cute as cute\nclass run: pass", "@cute.jit"),
+        ("import cutlass.cute as cute\nclass Other:\n    def run(self): pass", "@cute.jit"),
+    ],
+)
+def test_file_fallback_protects_imports_and_class_bodies_in_mixed_files(
+    tmp_path: Path, header: str, decorator: str
+) -> None:
+    path = "tensorrt_llm/kernel.py"
+    source = f"{header}\nclass Kernel:\n    {decorator}\n    def run(self):\n        return 2\n"
+    line = len(source.splitlines())
+    diff = f"@@ -{line} +{line} @@\n-        return 1\n+        return 2\n"
+    touches = {
+        "import_only": {(path, "<module>")},
+        "class_only": {(path, "Kernel")},
+        "mixed": {(path, "Kernel"), (path, "Kernel.__init__")},
+        "compiled": {(path, "run")},
+    }
+    merged, _ = _report_kernel(tmp_path, source, touches)
+    with TouchDB.open(merged) as db:
+        assert not db.tests_touching_func(path, "Kernel.run")
         assert db.tests_touching_file(path) == {f"H100-1/{test}" for test in touches}
         for policy, expected in [
             ("file", set(touches)),

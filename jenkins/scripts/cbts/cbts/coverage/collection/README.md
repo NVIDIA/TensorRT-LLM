@@ -295,9 +295,16 @@ through `pystart_report.py` and uploads
 `meta` table carrying the coverage rate) and `cbts_report/index.html` (the summary). Add
 `--full-html` to also generate the split HTML report.
 
-For a coverage-rate report, pass the checkout as `--source-root`. The report reads include patterns
+Pass the checkout **at the collected revision** as `--source-root`. The report reads include patterns
 from the same template as the collector, so its denominator covers the same library, examples,
 scripts, test_common and conftest scope.
+
+CuTe can recompile a method with a bare `co_qualname`. During the final merge, the reporter uses
+that checkout to restore `Class.method` for unambiguous `@cute.jit` and `@cute.kernel` methods of
+top-level classes. It unions tests recorded under either spelling before writing the selector DB
+and computing the coverage rate. Ambiguous names and merges without source retain the recorded
+names and the usual missing-function fallback. A recorded entry shows that Python entered the
+method. Reuse of a compiled kernel may produce no further Python entry.
 
 Every database uses schema version 5. `case_stage` stores a bare test ID beside its stage ID, and
 logical views reconstruct the selector's `<stage>/<test>` key. Integer IDs are local to a database,
