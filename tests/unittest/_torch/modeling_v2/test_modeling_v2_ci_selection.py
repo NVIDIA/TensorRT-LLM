@@ -494,6 +494,10 @@ _NO_CI_STAGE = {
         "16 ranks over four nodes on sm_107 (TP16 all-reduce); CI has only the single-GPU GR100 "
         "stage (auto:gr100-x1)"
     ),
+    (
+        "unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__tep8_moe_tp4_ep2/"
+        "ops/comm/test_modeling_v2_tep8_tp16_logit_gather.py"
+    ): "16 ranks over four trays on sm_103 (MNNVL multicast gather); no CI stage runs 16 ranks",
 }
 
 
