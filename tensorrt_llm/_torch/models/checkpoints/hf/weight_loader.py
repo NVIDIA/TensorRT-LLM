@@ -1778,7 +1778,12 @@ class HfWeightLoader(BaseWeightLoader):
         max_workers = min(multiprocessing.cpu_count() * 2, 16,
                           len(local_file_names))
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            list(
-                executor.map(
-                    lambda file_name: self._prefetch_one_file(
-                        file_name, report_progress), local_file_names))
+            reads = [
+                executor.submit(self._prefetch_one_file, file_name,
+                                report_progress)
+                for file_name in local_file_names
+            ]
+        # The with block waits for all the reads. Thus a failed read does not
+        # cancel the reads of the other files.
+        for read in reads:
+            read.result()

@@ -18,6 +18,7 @@ import json
 import mmap
 import os
 import threading
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -754,7 +755,7 @@ def test_prefetch_status_is_native_when_the_thread_pool_cannot_start(tmp_path, m
         def __exit__(self, *exc_info):
             return False
 
-        def map(self, fn, *iterables):
+        def submit(self, fn, *args):
             raise RuntimeError("can't start new thread")
 
     node = _TwoRankNode(lambda observation: observation, lambda _reason: None)
@@ -795,6 +796,32 @@ def test_prefetch_files_reads_every_file_without_mpi(tmp_path, monkeypatch):
         loader.prefetch_files([str(shard)])
 
     assert [call.args[0] for call in prefetch_one_file.call_args_list] == [str(shard)]
+
+
+def test_prefetch_files_reads_every_file_after_a_failed_read(tmp_path, monkeypatch):
+    # The rank has more files than threads. A failed read must not cancel
+    # the queued reads of its other files.
+    monkeypatch.setattr(wl, "mpi_disabled", lambda: True)
+    monkeypatch.setattr(wl.multiprocessing, "cpu_count", lambda: 1)
+    files = [str(tmp_path / f"model-{index:05d}.safetensors") for index in range(8)]
+    read_files = []
+    read_lock = threading.Lock()
+
+    def read(file_name, _report_progress=None):
+        with read_lock:
+            read_files.append(file_name)
+        if file_name == files[0]:
+            raise OSError(errno.EIO, "cannot read the file", file_name)
+        # The other reads take time, so that most of them are still queued
+        # when the first read fails.
+        time.sleep(0.05)
+
+    loader = HfWeightLoader()
+    with mock.patch.object(loader, "_prefetch_one_file", side_effect=read):
+        with pytest.raises(OSError, match="cannot read the file"):
+            loader.prefetch_files(files)
+
+    assert sorted(read_files) == files
 
 
 def test_prefetch_one_file_logs_partial_populate_once(tmp_path, monkeypatch):
