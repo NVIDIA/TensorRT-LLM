@@ -2087,8 +2087,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             result = session.wait_complete(blocking=True)
 
             if result == WaitResult.COMPLETED:
-                # Verified-range reuse admission (local verdict; this
-                # blocking path has no cross-rank outcome consensus).
+                # Verified-range reuse admission. This verdict is rank-local;
+                # align_sync_receive_verdicts makes it the same on every rank.
                 req.py_kv_transfer_verified = session.kv_write_verified()
                 # KV-transfer timing setters deferred to #15871 (clock-source consistency); size only.
                 req.set_kv_cache_transfer_local_size(session.kv_cache_size_bytes)
@@ -2164,6 +2164,26 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
                 self._emit_transfer_settled("gen", rid, req, session, "failed")
         return retired
+
+    def align_sync_receive_verdicts(self, admitted: List[LlmRequest]) -> None:
+        """Intersect the blocking receives' write verdicts over the receive group.
+
+        Per-rank reuse trees stay consistent only if every rank admits the same tokens.
+        So, as in _consensus_outcome, a receive is verified only if every rank verified it.
+        """
+        if not self._gen_need_sync:
+            return
+        local_verified = [
+            req.py_request_id
+            for req in admitted
+            if req.state == LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
+            and getattr(req, "py_kv_transfer_verified", False)
+        ]
+        all_verified = list(self._gen_allgather(local_verified))
+        verified = self._intersection(all_verified, len(all_verified))
+        for req in admitted:
+            if getattr(req, "py_kv_transfer_verified", False) and req.py_request_id not in verified:
+                req.py_kv_transfer_verified = False
 
     def _open_peer_source(self, req: LlmRequest) -> PeerFetch:
         """The paired backend: pull this request's cache from the worker that ran its context."""

@@ -210,6 +210,21 @@ def test_sync_receive_drains_every_request_before_the_rank_local_error_check(syn
     assert h.effects.failed == [(_GEN_ERROR_MSG, [failing], False)]
 
 
+def test_sync_receive_aligns_write_verdicts_once_after_every_receive(sync_mode) -> None:
+    """Blocking receives stamp rank-local write verdicts. The coordinator aligns them once per
+    batch, after the last receive and before any reuse commit reads them."""
+    h = CoordinatorHarness()
+    first, second = _gen_init(h, 1), _gen_init(h, 2)
+    aligned = []
+    h.transceiver.align_sync_receive_verdicts = lambda admitted: aligned.append(
+        (list(h.transceiver.call_log), [req.py_request_id for req in admitted])
+    )
+
+    h.coordinator.receive_gen_init([first, second])
+
+    assert aligned == [(["request_and_receive_sync:1", "request_and_receive_sync:2"], [1, 2])]
+
+
 def test_sync_receive_failure_under_multi_rank_adp_waits_for_the_synced_vote(sync_mode) -> None:
     """A synchronous receive enters no collective and, under multi-rank ADP,
     reports nothing rank-locally; the failed receive is applied by the next

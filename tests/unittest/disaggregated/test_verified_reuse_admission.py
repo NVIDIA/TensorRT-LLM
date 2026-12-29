@@ -27,6 +27,7 @@ These tests cover the admission contract:
 """
 
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
@@ -64,6 +65,7 @@ from tensorrt_llm._torch.disaggregation.transceiver import (
     KvCacheTransceiverV2,
     _chunk_bytes_by_kind,
 )
+from tensorrt_llm.bindings import LlmRequestState
 
 pytestmark = pytest.mark.cpu_only
 
@@ -342,6 +344,68 @@ class TestVerifiedConsensus:
             locally_quiesced=[5],
         )
         assert len(result) == 4
+
+
+def _sync_receive(rid: int, verified: bool, state=LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE):
+    return SimpleNamespace(py_request_id=rid, state=state, py_kv_transfer_verified=verified)
+
+
+def _align_sync_verdicts_on_ranks(admitted_by_rank):
+    """Run align_sync_receive_verdicts on one thread per rank over one shared allgather."""
+    n_ranks = len(admitted_by_rank)
+    barrier = threading.Barrier(n_ranks, timeout=30)
+    slots = [None] * n_ranks
+
+    def run(rank):
+        def allgather(local):
+            slots[rank] = local
+            barrier.wait()
+            gathered = list(slots)
+            barrier.wait()
+            return gathered
+
+        stub = SimpleNamespace(
+            _gen_need_sync=True,
+            _gen_allgather=allgather,
+            _union=KvCacheTransceiverV2._union,
+            _intersection=KvCacheTransceiverV2._intersection,
+        )
+        admitted = admitted_by_rank[rank]
+        KvCacheTransceiverV2.align_sync_receive_verdicts(stub, admitted)
+        return {req.py_request_id: req.py_kv_transfer_verified for req in admitted}
+
+    with ThreadPoolExecutor(n_ranks) as pool:
+        return list(pool.map(run, range(n_ranks)))
+
+
+class TestSyncReceiveVerdictAlignment:
+    """The blocking receive path stamps a rank-local verdict; every rank must see the same one."""
+
+    def test_verdict_requires_every_rank(self):
+        # rid 1: rank 1 lacks coverage; rid 2: both verified; rid 3: neither verified;
+        # rid 4: rank 1's receive failed, so it attested nothing.
+        error = LlmRequestState.DISAGG_TRANS_ERROR
+        verdicts = _align_sync_verdicts_on_ranks(
+            [
+                [_sync_receive(1, True), _sync_receive(2, True), _sync_receive(3, False)]
+                + [_sync_receive(4, True)],
+                [_sync_receive(1, False), _sync_receive(2, True), _sync_receive(3, False)]
+                + [_sync_receive(4, False, state=error)],
+            ]
+        )
+        assert verdicts[0] == {1: False, 2: True, 3: False, 4: False}
+        assert verdicts[1] == {1: False, 2: True, 3: False, 4: False}
+
+    def test_no_sync_keeps_local_verdict_without_a_gather(self):
+        stub = SimpleNamespace(
+            _gen_need_sync=False,
+            _gen_allgather=lambda local: (_ for _ in ()).throw(AssertionError("must not gather")),
+            _union=KvCacheTransceiverV2._union,
+            _intersection=KvCacheTransceiverV2._intersection,
+        )
+        admitted = [_sync_receive(1, True), _sync_receive(2, False)]
+        KvCacheTransceiverV2.align_sync_receive_verdicts(stub, admitted)
+        assert [req.py_kv_transfer_verified for req in admitted] == [True, False]
 
 
 # ---------------------------------------------------------------------------
