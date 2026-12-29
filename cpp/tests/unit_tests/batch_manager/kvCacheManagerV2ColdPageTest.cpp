@@ -18,10 +18,12 @@
 #include "kvCacheManagerV2TestUtils.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/blockRadixTree.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/config.h"
+#include "tensorrt_llm/batch_manager/kv_cache_manager_v2/eventSink.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/introspection.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/kvCache.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/kvCacheManager.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/storageManager.h"
+#include "tensorrt_llm/batch_manager/kv_cache_manager_v2/utils/copyUtils.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/utils/funcGuard.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/utils/hostMem.h"
 #include "tensorrt_llm/common/tllmException.h"
@@ -31,11 +33,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <limits>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <thread>
 #include <tuple>
@@ -112,6 +117,7 @@ public:
         LayerGroupId id, void* cold, PageIndexPair const* indices, size_t count, cudaStream_t stream) noexcept override
     {
         ++encodeCalls;
+        encodedPages += count;
         return copy(id, cold, indices, count, stream, true);
     }
 
@@ -123,6 +129,7 @@ public:
     }
 
     int encodeCalls = 0;
+    size_t encodedPages = 0;
     int decodeCalls = 0;
 
 private:
@@ -2219,6 +2226,1130 @@ TEST(KvCacheManagerV2ColdPageTest, BestEffortsExpandClampsToMaxQuota)
         EXPECT_FALSE(manager->resize(kHotLevel, size_t{256} << 20, /*bestEfforts=*/true));
         EXPECT_EQ(storage.getStatistics(kHotLevel, hotPg).total, expandedSlots);
     }
+}
+
+KVCacheManagerConfig makeHostDiskTierConfig(DiskCacheTierConfig disk)
+{
+    auto config = makeConfig();
+    config.cacheTiers.emplace_back(HostCacheTierConfig{4 << 20});
+    config.cacheTiers.emplace_back(std::move(disk));
+    return config;
+}
+
+class KvCacheManagerV2DiskIoTest : public ::testing::Test
+{
+protected:
+    static constexpr uint8_t kPattern = 0x5A;
+    static constexpr CacheLevel kHostLevel{1};
+    static constexpr CacheLevel kDiskLevel{2};
+
+    void SetUp() override
+    {
+        ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+        ASSERT_EQ(cudaStreamCreate(&mStream), cudaSuccess);
+        setDiskIoPausedForTesting(false);
+        injectDiskIoFaultsForTesting(0, 0);
+        delayBackgroundDiskWritesForTesting(0.0);
+    }
+
+    void TearDown() override
+    {
+        setDiskIoPausedForTesting(false);
+        injectDiskIoFaultsForTesting(0, 0);
+        delayBackgroundDiskWritesForTesting(0.0);
+        if (mManager)
+        {
+            mManager->shutdown();
+        }
+        cudaStreamDestroy(mStream);
+    }
+
+    static DiskCacheTierConfig defaultAsyncDiskConfig()
+    {
+        DiskCacheTierConfig disk{4 << 20, "/tmp"};
+        disk.numIoThreads = 4;
+        disk.directIo = true;
+        return disk;
+    }
+
+    void makeManager(DiskCacheTierConfig disk = defaultAsyncDiskConfig())
+    {
+        mManager = std::make_shared<KvCacheManager>(makeHostDiskTierConfig(std::move(disk)));
+        mLifeCycle = mManager->getLayerGroupId(LayerId{0});
+        static_cast<void>(mManager->getAndResetDiskIoStats());
+    }
+
+    StorageManager& storage()
+    {
+        return mManager->storage();
+    }
+
+    static TokenSpan makeTokenSpan(std::vector<TokenIdExt>& tokens, int numTokens, int firstToken = 0)
+    {
+        tokens.clear();
+        for (int i = 0; i < numTokens; ++i)
+        {
+            tokens.emplace_back(TokenId{firstToken + i});
+        }
+        return TokenSpan{tokens.data(), numTokens};
+    }
+
+    std::vector<CommittedPage*> commitPrefix(TokenSpan tokens, int numTokens)
+    {
+        auto source = mManager->createKvCache({}, {}, mNextCacheId++);
+        if (!source->resume(reinterpret_cast<CUstream>(mStream)) || !source->resize(numTokens))
+        {
+            ADD_FAILURE() << "commitPrefix failed to resume or resize source cache";
+            source->close();
+            return {};
+        }
+        auto const group = storage().getPoolGroupIndex(kHotLevel, mLifeCycle);
+        auto const pageBytes = storage().slotSize(group)[PoolIndex{0}];
+        auto const pageIndices = source->getBasePageIndices(mLifeCycle);
+        for (int i = 0; i < numTokens / 4; ++i)
+        {
+            auto const address
+                = std::get<MemAddress>(storage().slotAddress(kHotLevel, group, SlotId{pageIndices[i]}, PoolIndex{0}));
+            uint8_t const expected = static_cast<uint8_t>(kPattern + (i & 0x3F));
+            EXPECT_EQ(cudaMemsetAsync(reinterpret_cast<void*>(address), expected, pageBytes, mStream), cudaSuccess);
+        }
+        source->commit(tokens);
+        std::vector<CommittedPage*> pages;
+        for (auto const& block : source->blocks())
+        {
+            if (block.treeBlock && block.treeBlock->getPage(mLifeCycle) != nullptr)
+            {
+                pages.push_back(block.treeBlock->getPage(mLifeCycle));
+            }
+        }
+        source->close();
+        return pages;
+    }
+
+    void pressure(CacheLevel level)
+    {
+        auto const group = storage().getPoolGroupIndex(level, mLifeCycle);
+        TypedVec<PoolGroupIndex, SlotCount> goals(storage().numPoolGroups(level), SlotCount{0});
+        goals[group] = storage().getStatistics(level, group).total;
+        storage().prepareFreeSlots(level, goals);
+    }
+
+    cudaStream_t mStream{};
+    std::shared_ptr<KvCacheManager> mManager;
+    LifeCycleId mLifeCycle{0};
+    int mNextCacheId{1};
+};
+
+TEST_F(KvCacheManagerV2DiskIoTest, DiskTierAlignsDefaultColdPagesToDirectIoBoundary)
+{
+    auto config = makeHostDiskTierConfig(defaultAsyncDiskConfig());
+    // 4096 + 1024 = 5120 bytes on GPU -> aligned up to 8192 bytes on cold tiers for O_DIRECT.
+    std::get<AttentionLayerConfig>(config.layers.front()).buffers.push_back(BufferConfig{"score", 1024, std::nullopt});
+    mManager = std::make_shared<KvCacheManager>(std::move(config));
+    mLifeCycle = mManager->getLayerGroupId(LayerId{0});
+
+    auto const hostGroup = storage().getPoolGroupIndex(kHostLevel, mLifeCycle);
+    auto const diskGroup = storage().getPoolGroupIndex(kDiskLevel, mLifeCycle);
+    auto const hostSlotBytes = storage().slotSize(kHostLevel, hostGroup).at(PoolIndex{0});
+    auto const diskSlotBytes = storage().slotSize(kDiskLevel, diskGroup).at(PoolIndex{0});
+    EXPECT_EQ(hostSlotBytes, 8192U);
+    EXPECT_EQ(diskSlotBytes, 8192U);
+    EXPECT_EQ(diskSlotBytes % kDirectIoAlignment, 0U);
+    mManager->shutdown();
+    mManager.reset();
+
+    // Default (directIo = false) keeps compact unaligned cold pages.
+    auto bufferedDisk = defaultAsyncDiskConfig();
+    bufferedDisk.directIo = false;
+    auto bufferedConfig = makeHostDiskTierConfig(std::move(bufferedDisk));
+    std::get<AttentionLayerConfig>(bufferedConfig.layers.front())
+        .buffers.push_back(BufferConfig{"score", 1024, std::nullopt});
+    mManager = std::make_shared<KvCacheManager>(std::move(bufferedConfig));
+    mLifeCycle = mManager->getLayerGroupId(LayerId{0});
+    EXPECT_EQ(
+        storage().slotSize(kHostLevel, storage().getPoolGroupIndex(kHostLevel, mLifeCycle)).at(PoolIndex{0}), 5120U);
+    EXPECT_EQ(
+        storage().slotSize(kDiskLevel, storage().getPoolGroupIndex(kDiskLevel, mLifeCycle)).at(PoolIndex{0}), 5120U);
+}
+
+TEST_F(KvCacheManagerV2DiskIoTest, UnfencedPrefetchHoldsNoGpuStreamAndRestoresData)
+{
+    makeManager();
+    auto const apiLock = mManager->lockExclusive();
+    std::vector<TokenIdExt> tokens;
+    auto const tokenSpan = makeTokenSpan(tokens, 8);
+    auto const pages = commitPrefix(tokenSpan, 8);
+    ASSERT_EQ(pages.size(), 2U);
+    pressure(kHotLevel);
+    pressure(kHostLevel);
+    storage().flushDiskIo();
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    // Poison freed GPU slots before restore so a skipped host->GPU copy cannot pass with stale bytes.
+    {
+        auto const hotGroup = storage().getPoolGroupIndex(kHotLevel, mLifeCycle);
+        auto const hotFree = storage().getStatistics(kHotLevel, hotGroup).free;
+        auto const hotPageBytes = storage().slotSize(hotGroup)[PoolIndex{0}];
+        auto poisonSlots = storage().newGpuSlots(TypedVec<LifeCycleId, SlotCount>(LifeCycleId{1}, hotFree));
+        for (auto& slot : poisonSlots[mLifeCycle])
+        {
+            slot.readyEvent.synchronize();
+            auto const address
+                = std::get<MemAddress>(storage().slotAddress(kHotLevel, hotGroup, slot.slotId(), PoolIndex{0}));
+            ASSERT_EQ(cudaMemsetAsync(reinterpret_cast<void*>(address), 0xDD, hotPageBytes, mStream), cudaSuccess);
+        }
+        ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+        for (auto& slot : poisonSlots[mLifeCycle])
+        {
+            storage().releaseSlot(mLifeCycle, kHotLevel, std::move(slot));
+        }
+    }
+
+    EXPECT_TRUE(mManager->hasDiskResidentPrefix({}, tokenSpan));
+
+    setDiskIoPausedForTesting(true);
+    auto reader = mManager->createKvCache({}, tokenSpan, mNextCacheId++);
+    ASSERT_TRUE(reader->prefetch(kHostLevel));
+    // Prefix still reports disk-resident while the unfenced read ticket is pending.
+    EXPECT_TRUE(mManager->hasDiskResidentPrefix({}, tokenSpan));
+
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (auto* page : pages)
+    {
+        EXPECT_NE(page->diskIoTicket, nullptr);
+        bool complete = false;
+        while (!(complete = page->readyEvent.queryComplete()) && std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        EXPECT_TRUE(complete) << "a GPU stream must not wait for an unfenced host<-disk read";
+    }
+    EXPECT_EQ(reader->pollDiskReads(), DiskReadStatus::kPending);
+
+    setDiskIoPausedForTesting(false);
+    EXPECT_EQ(reader->pollDiskReads(/*wait=*/true), DiskReadStatus::kOk);
+    EXPECT_FALSE(mManager->hasDiskResidentPrefix({}, tokenSpan));
+
+    auto const diskGroup = storage().getPoolGroupIndex(kDiskLevel, mLifeCycle);
+    auto const diskStats = storage().getStatistics(kDiskLevel, diskGroup);
+    EXPECT_EQ(diskStats.free, diskStats.total);
+
+    ASSERT_TRUE(reader->resume(reinterpret_cast<CUstream>(mStream)));
+    ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+    auto const group = storage().getPoolGroupIndex(kHotLevel, mLifeCycle);
+    auto const pageBytes = storage().slotSize(group)[PoolIndex{0}];
+    auto const pageIndices = reader->getBasePageIndices(mLifeCycle);
+    for (int i = 0; i < 2; ++i)
+    {
+        auto const address
+            = std::get<MemAddress>(storage().slotAddress(kHotLevel, group, SlotId{pageIndices[i]}, PoolIndex{0}));
+        std::vector<uint8_t> bytes(pageBytes);
+        ASSERT_EQ(cudaMemcpy(bytes.data(), reinterpret_cast<void const*>(address), pageBytes, cudaMemcpyDeviceToHost),
+            cudaSuccess);
+        uint8_t const expected = static_cast<uint8_t>(kPattern + (i & 0x3F));
+        EXPECT_TRUE(std::all_of(bytes.begin(), bytes.end(), [expected](uint8_t value) { return value == expected; }));
+    }
+    reader->close();
+
+    auto const stats = mManager->getAndResetDiskIoStats();
+    EXPECT_GE(stats.writeBytes, 2 * pageBytes);
+    EXPECT_GE(stats.readBytes, 2 * pageBytes);
+    EXPECT_EQ(stats.readErrors + stats.writeErrors, 0U);
+    EXPECT_EQ(stats.failedPages, 0U);
+}
+
+TEST_F(KvCacheManagerV2DiskIoTest, FailedReadDetachesPagesReportsFailedAndBlocksResume)
+{
+    makeManager();
+    auto const apiLock = mManager->lockExclusive();
+    std::vector<TokenIdExt> tokens;
+    auto const tokenSpan = makeTokenSpan(tokens, 8);
+    ASSERT_EQ(commitPrefix(tokenSpan, 8).size(), 2U);
+    pressure(kHotLevel);
+    pressure(kHostLevel);
+    storage().flushDiskIo();
+
+    injectDiskIoFaultsForTesting(/*readFailures=*/1ULL << 20, /*writeFailures=*/0);
+    auto reader = mManager->createKvCache({}, tokenSpan, mNextCacheId++);
+    EXPECT_EQ(reader->numCommittedTokens(), 8);
+    ASSERT_TRUE(reader->prefetch(kHostLevel));
+    EXPECT_EQ(reader->pollDiskReads(/*wait=*/true), DiskReadStatus::kFailed);
+    EXPECT_THROW(static_cast<void>(reader->resume(reinterpret_cast<CUstream>(mStream))), DiskIoError);
+    EXPECT_FALSE(reader->isActive());
+    reader->close();
+    injectDiskIoFaultsForTesting(0, 0);
+
+    // Failed pages were unlinked from the radix tree, so a new request recomputes them.
+    auto fresh = mManager->createKvCache({}, tokenSpan, mNextCacheId++);
+    EXPECT_EQ(fresh->numCommittedTokens(), 0);
+    fresh->close();
+
+    auto const failureCountBeforeDrain = mManager->diskFailureCount();
+    EXPECT_GE(failureCountBeforeDrain, 1U);
+    auto const stats = mManager->getAndResetDiskIoStats();
+    EXPECT_EQ(stats.failedPages, 2U);
+    EXPECT_GE(stats.readErrors, 1U);
+    EXPECT_EQ(mManager->diskFailureCount(), failureCountBeforeDrain);
+}
+
+TEST_F(KvCacheManagerV2DiskIoTest, FailedDirectDiskResumeRejectsFullAndPartialReuse)
+{
+    auto config = makeHostDiskTierConfig(defaultAsyncDiskConfig());
+    config.enablePartialCommit = true;
+    mManager = std::make_shared<KvCacheManager>(std::move(config));
+    mLifeCycle = mManager->getLayerGroupId(LayerId{0});
+    static_cast<void>(mManager->getAndResetDiskIoStats());
+    auto const apiLock = mManager->lockExclusive();
+
+    // Direct DISK -> GPU full-block resume rejects failed reads without prefetch().
+    std::vector<TokenIdExt> fullTokens;
+    auto const fullSpan = makeTokenSpan(fullTokens, 8, /*firstToken=*/0);
+    ASSERT_EQ(commitPrefix(fullSpan, 8).size(), 2U);
+    pressure(kHotLevel);
+    pressure(kHostLevel);
+    storage().flushDiskIo();
+
+    injectDiskIoFaultsForTesting(/*readFailures=*/1ULL << 20, /*writeFailures=*/0);
+    auto fullReader = mManager->createKvCache({}, fullSpan, mNextCacheId++);
+    ASSERT_EQ(fullReader->numCommittedTokens(), 8);
+    EXPECT_THROW(static_cast<void>(fullReader->resume(reinterpret_cast<CUstream>(mStream))), DiskIoError);
+    EXPECT_FALSE(fullReader->isActive());
+    fullReader->close();
+    injectDiskIoFaultsForTesting(0, 0);
+    auto fullCheck = mManager->createKvCache({}, fullSpan, mNextCacheId++);
+    EXPECT_EQ(fullCheck->numCommittedTokens(), 0);
+    fullCheck->close();
+
+    // Direct DISK -> GPU partial-reuse resume also rejects failed reads and never publishes partial blocks on close().
+    std::vector<TokenIdExt> partialTokens;
+    auto const partialSpan = makeTokenSpan(partialTokens, 8, /*firstToken=*/100);
+    ASSERT_EQ(commitPrefix(partialSpan, 8).size(), 2U);
+    pressure(kHotLevel);
+    pressure(kHostLevel);
+    storage().flushDiskIo();
+
+    injectDiskIoFaultsForTesting(/*readFailures=*/1ULL << 20, /*writeFailures=*/0);
+    auto reader = mManager->createKvCache({}, TokenSpan{partialTokens.data(), 2}, mNextCacheId++);
+    ASSERT_EQ(reader->historyLength(), 2);
+    EXPECT_THROW(static_cast<void>(reader->resume(reinterpret_cast<CUstream>(mStream))), DiskIoError);
+    EXPECT_FALSE(reader->isActive());
+    reader->close();
+    injectDiskIoFaultsForTesting(0, 0);
+
+    auto partialCheck = mManager->createKvCache({}, TokenSpan{partialTokens.data(), 2}, mNextCacheId++);
+    EXPECT_EQ(partialCheck->historyLength(), 0);
+    partialCheck->close();
+    EXPECT_GE(mManager->getAndResetDiskIoStats().failedPages, 2U);
+}
+
+TEST_F(KvCacheManagerV2DiskIoTest, FailedFencedWriteRejectsRestore)
+{
+    makeManager();
+    auto const apiLock = mManager->lockExclusive();
+    std::vector<TokenIdExt> tokens;
+    auto const tokenSpan = makeTokenSpan(tokens, 8);
+    auto const pages = commitPrefix(tokenSpan, 8);
+    ASSERT_EQ(pages.size(), 2U);
+    pressure(kHotLevel);
+    static_cast<void>(mManager->getAndResetDiskIoStats());
+
+    // Keep the fenced host->disk write pending until resume() begins waiting on its producer ticket.
+    setDiskIoPausedForTesting(true);
+    injectDiskIoFaultsForTesting(/*readFailures=*/0, /*writeFailures=*/1ULL << 20);
+    pressure(kHostLevel);
+    ASSERT_NE(pages[0]->diskIoTicket, nullptr);
+    EXPECT_EQ(pages[0]->diskIoTicket->query(), DiskReadStatus::kPending);
+
+    auto reader = mManager->createKvCache({}, tokenSpan, mNextCacheId++);
+    ASSERT_EQ(reader->numCommittedTokens(), 8);
+    std::thread unpauseThread(
+        []()
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            setDiskIoPausedForTesting(false);
+        });
+    auto joinThread = FuncGuard([&]() { unpauseThread.join(); });
+    EXPECT_THROW(static_cast<void>(reader->resume(reinterpret_cast<CUstream>(mStream))), DiskIoError);
+    joinThread.run();
+    injectDiskIoFaultsForTesting(0, 0);
+    EXPECT_FALSE(reader->isActive());
+    reader->close();
+
+    auto fresh = mManager->createKvCache({}, tokenSpan, mNextCacheId++);
+    EXPECT_EQ(fresh->numCommittedTokens(), 0);
+    fresh->close();
+    auto const stats = mManager->getAndResetDiskIoStats();
+    EXPECT_GE(stats.writeErrors, 1U);
+    EXPECT_EQ(stats.readOps, 0U);
+    EXPECT_GE(stats.failedPages, 1U);
+    EXPECT_GE(mManager->diskFailureCount(), 1U);
+}
+
+TEST_F(KvCacheManagerV2DiskIoTest, FailedTailWriteNotPublishedOnClose)
+{
+    auto config = makeHostDiskTierConfig(defaultAsyncDiskConfig());
+    config.enablePartialCommit = true;
+    mManager = std::make_shared<KvCacheManager>(std::move(config));
+    mLifeCycle = mManager->getLayerGroupId(LayerId{0});
+    static_cast<void>(mManager->getAndResetDiskIoStats());
+    auto const apiLock = mManager->lockExclusive();
+
+    // Commit 1 full block (4 tokens) plus a 2-token uncommitted tail (total 6 tokens).
+    std::vector<TokenIdExt> tokens;
+    auto const tokenSpan = makeTokenSpan(tokens, 6, /*firstToken=*/500);
+    auto cache = mManager->createKvCache({}, {}, mNextCacheId++);
+    ASSERT_TRUE(cache->resume(reinterpret_cast<CUstream>(mStream)));
+    ASSERT_TRUE(cache->resize(6));
+    cache->commit(tokenSpan);
+    cache->suspend();
+
+    // Evict full block + uncommitted tail from GPU -> host, then inject a write failure only when evicting to disk.
+    pressure(kHotLevel);
+    storage().flushDiskIo();
+    injectDiskIoFaultsForTesting(/*readFailures=*/0, /*writeFailures=*/1ULL << 20);
+    pressure(kHostLevel);
+    storage().flushDiskIo();
+    injectDiskIoFaultsForTesting(0, 0);
+
+    // Closing the suspended cache must NOT publish the failed tail block into the radix tree.
+    cache->close();
+    auto probe = mManager->createKvCache({}, tokenSpan, mNextCacheId++);
+    EXPECT_EQ(probe->numCommittedTokens(), 0);
+    probe->close();
+}
+
+TEST_F(KvCacheManagerV2DiskIoTest, CommitSupersedesDiskTreePageWithoutReading)
+{
+    makeManager();
+    auto const apiLock = mManager->lockExclusive();
+    std::vector<TokenIdExt> tokens;
+    auto const tokenSpan = makeTokenSpan(tokens, 8, /*firstToken=*/700);
+    ASSERT_EQ(commitPrefix(tokenSpan, 8).size(), 2U);
+    pressure(kHotLevel);
+    pressure(kHostLevel);
+    storage().flushDiskIo();
+    static_cast<void>(mManager->getAndResetDiskIoStats());
+
+    // With read failures injected, committing a fresh cache that computed identical tokens on GPU must supersede
+    // the cold disk tree pages instead of reading them from disk.
+    injectDiskIoFaultsForTesting(/*readFailures=*/1ULL << 20, /*writeFailures=*/0);
+    auto fresh = mManager->createKvCache({}, {}, mNextCacheId++);
+    ASSERT_TRUE(fresh->resume(reinterpret_cast<CUstream>(mStream)));
+    ASSERT_TRUE(fresh->resize(8));
+    EXPECT_NO_THROW(fresh->commit(tokenSpan));
+    fresh->close();
+    injectDiskIoFaultsForTesting(0, 0);
+
+    auto const stats = mManager->getAndResetDiskIoStats();
+    EXPECT_EQ(stats.readOps, 0U);
+    EXPECT_EQ(stats.readErrors, 0U);
+}
+
+TEST_F(KvCacheManagerV2DiskIoTest, LockStepModeReturnsFreedSlotsImmediately)
+{
+    DiskCacheTierConfig disk = defaultAsyncDiskConfig();
+    disk.lockStepDiskIo = true;
+    makeManager(disk);
+    auto const apiLock = mManager->lockExclusive();
+    std::vector<TokenIdExt> tokens;
+    auto const tokenSpan = makeTokenSpan(tokens, 8, /*firstToken=*/900);
+    auto const pages = commitPrefix(tokenSpan, 8);
+    ASSERT_EQ(pages.size(), 2U);
+    pressure(kHotLevel);
+
+    auto const diskGroup = storage().getPoolGroupIndex(kDiskLevel, mLifeCycle);
+    auto const freeBefore = storage().getStatistics(kDiskLevel, diskGroup).free;
+    setDiskIoPausedForTesting(true);
+    pressure(kHostLevel);
+    EXPECT_LT(storage().getStatistics(kDiskLevel, diskGroup).free, freeBefore);
+
+    // Clear reusable blocks while the fenced write is still paused: in lock-step mode, destroyed pages must
+    // return their disk slots immediately (ordered by readyEvent) rather than deferring on the ticket.
+    std::thread unpauseThread(
+        []()
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            setDiskIoPausedForTesting(false);
+        });
+    auto joinThread = FuncGuard([&]() { unpauseThread.join(); });
+    mManager->clearReusableBlocks();
+    EXPECT_EQ(storage().getStatistics(kDiskLevel, diskGroup).free, freeBefore);
+    joinThread.run();
+    storage().flushDiskIo();
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+}
+
+TEST_F(KvCacheManagerV2DiskIoTest, MaintainHostReserveCapAndKeepOnReadZeroWriteEviction)
+{
+    makeManager();
+    auto const& sizes = storage().slotSize(kHostLevel, storage().getPoolGroupIndex(kHostLevel, mLifeCycle));
+    uint64_t const pageBytes = std::accumulate(sizes.begin(), sizes.end(), uint64_t{0});
+    mManager->shutdown();
+    mManager.reset();
+
+    DiskCacheTierConfig disk = defaultAsyncDiskConfig();
+    disk.hostReserveFraction = 0.5F;
+    disk.maxPendingWriteBytes = 2 * pageBytes;
+    disk.keepCopyAfterRestore = true;
+    makeManager(disk);
+    auto const apiLock = mManager->lockExclusive();
+    auto const hostGroup = storage().getPoolGroupIndex(kHostLevel, mLifeCycle);
+    auto const hostSlots = storage().getStatistics(kHostLevel, hostGroup).total;
+    auto const reserve = static_cast<SlotCount>(std::ceil(static_cast<double>(hostSlots) * 0.5));
+
+    int const numBlocks = static_cast<int>(hostSlots * 3 / 4);
+    std::vector<TokenIdExt> tokens;
+    auto const tokenSpan = makeTokenSpan(tokens, numBlocks * 4);
+    ASSERT_EQ(commitPrefix(tokenSpan, numBlocks * 4).size(), static_cast<size_t>(numBlocks));
+    pressure(kHotLevel);
+    SlotCount const shortfall = reserve - storage().getStatistics(kHostLevel, hostGroup).free;
+    ASSERT_GT(shortfall, 2);
+
+    // Pause workers so reserve writes stay queued and verify the pending-write cap is respected.
+    setDiskIoPausedForTesting(true);
+    EXPECT_EQ(mManager->maintainHostReserve(), 2U);
+    auto stats = mManager->getAndResetDiskIoStats();
+    EXPECT_EQ(stats.reserveEvictedPages, 2U);
+    EXPECT_EQ(stats.reserveDeferredPages, static_cast<uint64_t>(shortfall - 2));
+    EXPECT_EQ(stats.pendingWriteBytes, disk.maxPendingWriteBytes);
+    EXPECT_EQ(mManager->maintainHostReserve(), 0U);
+
+    // Unpause and finish refilling the host reserve.
+    setDiskIoPausedForTesting(false);
+    for (SlotCount i = 0; i < hostSlots && storage().getStatistics(kHostLevel, hostGroup).free < reserve; ++i)
+    {
+        storage().flushDiskIo();
+        static_cast<void>(mManager->maintainHostReserve());
+    }
+    storage().flushDiskIo();
+    EXPECT_GE(storage().getStatistics(kHostLevel, hostGroup).free, reserve);
+    EXPECT_EQ(mManager->radixTree().match({}, tokenSpan).numTokens, numBlocks * 4);
+
+    // Push all pages to disk, restore them to host with keepCopyAfterRestore=true, then verify maintainHostReserve
+    // evicts zero-write retained copies immediately even while disk workers are paused.
+    pressure(kHostLevel);
+    storage().flushDiskIo();
+    auto reader = mManager->createKvCache({}, tokenSpan, mNextCacheId++);
+    ASSERT_TRUE(reader->prefetch(kHostLevel));
+    EXPECT_EQ(reader->pollDiskReads(/*wait=*/true), DiskReadStatus::kOk);
+    reader->close();
+    ASSERT_LT(storage().getStatistics(kHostLevel, hostGroup).free, reserve);
+    static_cast<void>(mManager->getAndResetDiskIoStats());
+
+    setDiskIoPausedForTesting(true);
+    size_t const zeroWriteMoved = mManager->maintainHostReserve();
+    EXPECT_GT(zeroWriteMoved, 0U);
+    EXPECT_GE(storage().getStatistics(kHostLevel, hostGroup).free, reserve);
+    auto const zeroWriteStats = mManager->getAndResetDiskIoStats();
+    EXPECT_EQ(zeroWriteStats.reserveEvictedPages, zeroWriteMoved);
+    EXPECT_EQ(zeroWriteStats.reserveDeferredPages, 0U);
+    EXPECT_EQ(zeroWriteStats.pendingWriteBytes, 0U);
+    setDiskIoPausedForTesting(false);
+}
+
+TEST_F(KvCacheManagerV2DiskIoTest, AdjustFlushesDiskIoThrowsOnHeldFailedPageAndStampsCooldown)
+{
+    auto config = makeConfig();
+    config.cacheTiers[0] = GpuCacheTierConfig{16 << 20};
+    config.cacheTiers.emplace_back(HostCacheTierConfig{16 << 20});
+    DiskCacheTierConfig disk{16 << 20, "/tmp"};
+    disk.numIoThreads = 4;
+    config.cacheTiers.emplace_back(std::move(disk));
+    auto swaLayer = std::get<AttentionLayerConfig>(config.layers.front());
+    swaLayer.layerId = 1;
+    swaLayer.slidingWindowSize = 4;
+    swaLayer.buffers.front().size = 8192;
+    config.layers.emplace_back(std::move(swaLayer));
+    config.initialPoolRatio = std::vector<float>{0.8F, 0.2F};
+    config.poolRebalance.minSampledKvCaches = 2;
+    config.poolRebalance.cooldownSecs = 60.0;
+    config.poolRebalance.targetRatioUpdateInterval = 100;
+
+    mManager = std::make_shared<KvCacheManager>(config);
+    mLifeCycle = mManager->getLayerGroupId(LayerId{0});
+    ASSERT_EQ(storage().numPoolGroups(kHotLevel), PoolGroupIndex{2});
+
+    auto captureTotals = [&](CacheLevel level)
+    {
+        std::vector<SlotCount> totals;
+        auto const numGroups = storage().numPoolGroups(level);
+        totals.reserve(static_cast<size_t>(numGroups.value()));
+        for (PoolGroupIndex pg{0}; pg < numGroups; ++pg)
+        {
+            totals.push_back(storage().getStatistics(level, pg).total);
+        }
+        return totals;
+    };
+    auto const hotBefore = captureTotals(kHotLevel);
+    auto const hostBefore = captureTotals(kHostLevel);
+
+    // Commit a block and evict all pool groups from GPU -> Host -> Disk.
+    std::vector<TokenIdExt> tokens;
+    auto const tokenSpan = makeTokenSpan(tokens, 4, /*firstToken=*/1100);
+    auto src = mManager->createKvCache({}, {}, mNextCacheId++);
+    ASSERT_TRUE(src->resume(reinterpret_cast<CUstream>(mStream)));
+    ASSERT_TRUE(src->resize(4));
+    src->commit(tokenSpan);
+    src->close();
+    {
+        auto const apiLock = mManager->lockExclusive();
+        for (CacheLevel lvl : {kHotLevel, kHostLevel})
+        {
+            auto const numGroups = storage().numPoolGroups(lvl);
+            TypedVec<PoolGroupIndex, SlotCount> goals(numGroups, SlotCount{0});
+            for (PoolGroupIndex pg{0}; pg < numGroups; ++pg)
+            {
+                goals[pg] = storage().getStatistics(lvl, pg).total;
+            }
+            storage().prepareFreeSlots(lvl, goals);
+        }
+        storage().flushDiskIo();
+    }
+
+    // Skew the target GPU pool ratio and expire the constructor cooldown so adjust() wants to rebalance.
+    KvCacheIntrospection::setNumSampledKvCaches(*mManager, 4);
+    KvCacheIntrospection::setTargetRatioListGpu(
+        *mManager, TypedVec<PoolGroupIndex, float>{std::vector<float>{0.2F, 0.8F}});
+    KvCacheIntrospection::setLastAdjustmentTime(*mManager, 0.0);
+    ASSERT_TRUE(mManager->needAdjustment());
+
+    // Hold the committed disk page in a suspended cache, then start an async onboarding read that fails only when
+    // adjust() calls flushDiskIo().
+    auto holder = mManager->createKvCache({}, tokenSpan, mNextCacheId++);
+    ASSERT_EQ(holder->status(), KvCache::Status::SUSPENDED);
+    setDiskIoPausedForTesting(true);
+    injectDiskIoFaultsForTesting(/*readFailures=*/1ULL << 20, /*writeFailures=*/0);
+    auto [onboard, migrated] = mManager->startPrefetchReuse({}, tokenSpan, kHostLevel);
+    ASSERT_NE(onboard, nullptr);
+    EXPECT_GT(migrated, 0);
+    onboard->close();
+
+    std::thread unpauseThread(
+        []()
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            setDiskIoPausedForTesting(false);
+        });
+    auto joinThread = FuncGuard([&]() { unpauseThread.join(); });
+    EXPECT_THROW(mManager->adjust(), DiskIoError);
+    joinThread.run();
+    injectDiskIoFaultsForTesting(0, 0);
+
+    // Pool sizes must remain unchanged and mLastAdjustmentTime must be stamped so needAdjustment() backs off.
+    EXPECT_EQ(captureTotals(kHotLevel), hotBefore);
+    EXPECT_EQ(captureTotals(kHostLevel), hostBefore);
+    EXPECT_FALSE(mManager->needAdjustment());
+    holder->close();
+}
+
+class RecordingLevelEventSink final : public EventSink
+{
+public:
+    void addStoredBlock(Block const&) override {}
+
+    void addStoredLifeCycle(Block const&, LifeCycleId) override {}
+
+    void addRemovedBlock(Digest const&) override {}
+
+    void addRemovedLifeCycle(Digest const&, LifeCycleId) override {}
+
+    void addCacheLevelUpdated(Digest const&, CacheLevel oldLevel, CacheLevel newLevel, LifeCycleId) override
+    {
+        levelUpdates.emplace_back(oldLevel, newLevel);
+    }
+
+    std::vector<std::pair<CacheLevel, CacheLevel>> levelUpdates;
+};
+
+TEST_F(KvCacheManagerV2DiskIoTest, BypassHostForCompletedRetainedDiskCopy)
+{
+    DiskCacheTierConfig disk{4 << 20, "/tmp"};
+    disk.numIoThreads = 4;
+    disk.keepCopyAfterRestore = true;
+    disk.directIo = false;
+
+    auto eventSink = std::make_shared<RecordingLevelEventSink>();
+    auto codec = std::make_unique<OptionalTestColdPageCodec>();
+    auto* codecObserver = codec.get();
+    mManager = std::make_shared<KvCacheManager>(makeHostDiskTierConfig(std::move(disk)), eventSink, std::move(codec));
+    mLifeCycle = mManager->getLayerGroupId(LayerId{0});
+    static_cast<void>(mManager->getAndResetDiskIoStats());
+
+    std::vector<TokenIdExt> tokens;
+    auto const span = makeTokenSpan(tokens, 16, /*firstToken=*/2000);
+    auto pages = commitPrefix(span, 16);
+    ASSERT_EQ(pages.size(), 4U);
+    ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+
+    // Move pages GPU -> Host -> Disk so Disk owns the committed copies.
+    {
+        auto const apiLock = mManager->lockExclusive();
+        pressure(kHotLevel);
+        pressure(kHostLevel);
+        storage().flushDiskIo();
+    }
+    for (auto const* page : pages)
+    {
+        EXPECT_EQ(page->cacheLevel, kDiskLevel);
+    }
+
+    // Restore back to GPU while keeping retained copies on Disk.
+    {
+        auto reader = mManager->createKvCache({}, span, mNextCacheId++);
+        ASSERT_TRUE(reader->resume(reinterpret_cast<CUstream>(mStream)));
+        ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+        reader->close();
+    }
+    EXPECT_EQ(storage().diskCopyCounters().retained, 4U);
+
+    // Evict GPU pages: all 4 droppable pages have completed retained Disk copies and must bypass Host.
+    auto const hostGroup = storage().getPoolGroupIndex(kHostLevel, mLifeCycle);
+    auto const hostFreeBefore = storage().getStatistics(kHostLevel, hostGroup).free;
+    auto const encodeBefore = codecObserver->encodeCalls;
+    auto const reusedBefore = storage().diskCopyCounters().reused;
+    static_cast<void>(mManager->getAndResetDiskIoStats());
+    eventSink->levelUpdates.clear();
+
+    {
+        auto const apiLock = mManager->lockExclusive();
+        pressure(kHotLevel);
+        storage().flushDiskIo();
+    }
+
+    EXPECT_EQ(codecObserver->encodeCalls, encodeBefore);
+    EXPECT_EQ(storage().getStatistics(kHostLevel, hostGroup).free, hostFreeBefore);
+    EXPECT_EQ(storage().diskCopyCounters().reused, reusedBefore + 4U);
+    auto const ioStats = mManager->getAndResetDiskIoStats();
+    EXPECT_EQ(ioStats.writeBytes, 0U);
+    EXPECT_EQ(ioStats.writeOps, 0U);
+    for (auto const* page : pages)
+    {
+        EXPECT_EQ(page->cacheLevel, kDiskLevel);
+    }
+    size_t directTransitions = 0;
+    for (auto const& [oldLvl, newLvl] : eventSink->levelUpdates)
+    {
+        if (oldLvl == kHotLevel && newLvl == kDiskLevel)
+        {
+            ++directTransitions;
+        }
+    }
+    EXPECT_EQ(directTransitions, 4U);
+
+    // Verify bit-exact restore from the reused Disk slots after poisoning GPU storage.
+    auto const hotGroup = storage().getPoolGroupIndex(kHotLevel, mLifeCycle);
+    auto const pageBytes = storage().slotSize(hotGroup)[PoolIndex{0}];
+    auto const totalHotSlots = storage().getStatistics(kHotLevel, hotGroup).total;
+    auto const hotBase = std::get<MemAddress>(storage().slotAddress(kHotLevel, hotGroup, SlotId{0}, PoolIndex{0}));
+    ASSERT_EQ(cudaMemsetAsync(reinterpret_cast<void*>(hotBase), 0xCC, pageBytes * totalHotSlots, mStream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+
+    auto verifier = mManager->createKvCache({}, span, mNextCacheId++);
+    ASSERT_TRUE(verifier->resume(reinterpret_cast<CUstream>(mStream)));
+    ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+    auto const pageIndices = verifier->getBasePageIndices(mLifeCycle);
+    std::vector<uint8_t> hostBuf(pageBytes);
+    for (size_t i = 0; i < 4U; ++i)
+    {
+        auto const addr
+            = std::get<MemAddress>(storage().slotAddress(kHotLevel, hotGroup, SlotId{pageIndices[i]}, PoolIndex{0}));
+        ASSERT_EQ(cudaMemcpy(hostBuf.data(), reinterpret_cast<void const*>(addr), pageBytes, cudaMemcpyDeviceToHost),
+            cudaSuccess);
+        uint8_t const expected = static_cast<uint8_t>(kPattern + (i & 0x3F));
+        EXPECT_TRUE(std::all_of(hostBuf.begin(), hostBuf.end(), [expected](uint8_t b) { return b == expected; }));
+    }
+    verifier->close();
+}
+
+TEST_F(KvCacheManagerV2DiskIoTest, DoesNotBypassHostForPendingWriteThroughOrHeldPages)
+{
+    DiskCacheTierConfig disk{4 << 20, "/tmp"};
+    disk.numIoThreads = 4;
+    disk.keepCopyAfterRestore = true;
+    disk.writeThrough = true;
+    disk.directIo = false;
+
+    auto codec = std::make_unique<OptionalTestColdPageCodec>();
+    auto* codecObserver = codec.get();
+    mManager = std::make_shared<KvCacheManager>(makeHostDiskTierConfig(std::move(disk)), nullptr, std::move(codec));
+    mLifeCycle = mManager->getLayerGroupId(LayerId{0});
+    static_cast<void>(mManager->getAndResetDiskIoStats());
+
+    std::vector<TokenIdExt> tokens;
+    auto const span = makeTokenSpan(tokens, 16, /*firstToken=*/3000);
+    auto pages = commitPrefix(span, 16);
+    ASSERT_EQ(pages.size(), 4U);
+    ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+
+    // Sub-case A: pending write-through copy (kPending) must fall back to GPU -> Host without blocking.
+    setDiskIoPausedForTesting(true);
+    auto unpauseGuard = FuncGuard([]() { setDiskIoPausedForTesting(false); });
+    {
+        auto const apiLock = mManager->lockExclusive();
+        pressure(kHotLevel);
+    }
+    EXPECT_EQ(storage().diskCopyCounters().retained, 4U);
+
+    {
+        auto reader = mManager->createKvCache({}, span, mNextCacheId++);
+        ASSERT_TRUE(reader->resume(reinterpret_cast<CUstream>(mStream)));
+        ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+        reader->close();
+    }
+    auto const encodeBeforePending = codecObserver->encodeCalls;
+    {
+        auto const apiLock = mManager->lockExclusive();
+        pressure(kHotLevel);
+    }
+    EXPECT_GT(codecObserver->encodeCalls, encodeBeforePending);
+    for (auto const* page : pages)
+    {
+        EXPECT_EQ(page->cacheLevel, kHostLevel);
+    }
+    unpauseGuard.run();
+    {
+        auto const apiLock = mManager->lockExclusive();
+        storage().flushDiskIo();
+        pressure(kHostLevel);
+        storage().flushDiskIo();
+    }
+
+    // Sub-case B: HELD suspended pages with completed retained Disk copies must still migrate GPU -> Host.
+    auto holder = mManager->createKvCache({}, span, mNextCacheId++);
+    ASSERT_TRUE(holder->resume(reinterpret_cast<CUstream>(mStream)));
+    ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+    holder->suspend();
+    EXPECT_EQ(storage().diskCopyCounters().retained, 4U);
+
+    auto const encodeBeforeHeld = codecObserver->encodeCalls;
+    {
+        auto const apiLock = mManager->lockExclusive();
+        pressure(kHotLevel);
+    }
+    EXPECT_GT(codecObserver->encodeCalls, encodeBeforeHeld);
+    for (auto const* page : pages)
+    {
+        EXPECT_EQ(page->cacheLevel, kHostLevel);
+    }
+    ASSERT_TRUE(holder->resume(reinterpret_cast<CUstream>(mStream)));
+    ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+    holder->close();
+}
+
+TEST_F(KvCacheManagerV2DiskIoTest, FullDiskHeldPressureReclaimsBypassedPagesWithoutGpuToDiskCopy)
+{
+    KVCacheManagerConfig config;
+    config.tokensPerBlock = 4;
+    constexpr size_t kSlotBytes = 512ULL << 10;
+    constexpr size_t kColdBytes = kSlotBytes + 64;
+    config.cacheTiers.emplace_back(GpuCacheTierConfig{16 * kSlotBytes});
+    config.cacheTiers.emplace_back(HostCacheTierConfig{2 * kColdBytes});
+    DiskCacheTierConfig disk{4 * kColdBytes, "/tmp"};
+    disk.numIoThreads = 4;
+    disk.keepCopyAfterRestore = true;
+    disk.directIo = false;
+    config.cacheTiers.emplace_back(std::move(disk));
+    AttentionLayerConfig layer;
+    layer.layerId = 0;
+    layer.buffers.push_back(BufferConfig{"key", kSlotBytes, std::nullopt});
+    config.layers.emplace_back(std::move(layer));
+    config.enableStats = true;
+
+    auto codec = std::make_unique<OptionalTestColdPageCodec>();
+    auto* codecObserver = codec.get();
+    mManager = std::make_shared<KvCacheManager>(config, nullptr, std::move(codec));
+    mLifeCycle = mManager->getLayerGroupId(LayerId{0});
+
+    auto const hotGroup = storage().getPoolGroupIndex(kHotLevel, mLifeCycle);
+    auto const hostGroup = storage().getPoolGroupIndex(kHostLevel, mLifeCycle);
+    auto const diskGroup = storage().getPoolGroupIndex(kDiskLevel, mLifeCycle);
+    auto const gpuTotal = storage().getStatistics(kHotLevel, hotGroup).total;
+    auto const hostTotal = storage().getStatistics(kHostLevel, hostGroup).total;
+    auto const diskTotal = storage().getStatistics(kDiskLevel, diskGroup).total;
+    ASSERT_GE(hostTotal, 1);
+    ASSERT_GE(diskTotal, 2);
+    ASSERT_GE(gpuTotal, hostTotal + 2 * diskTotal);
+
+    // Fill Disk with diskTotal committed blocks, then restore them to GPU so every Disk slot is a retained copy.
+    std::vector<TokenIdExt> reuseTokens;
+    auto const reuseSpan = makeTokenSpan(reuseTokens, diskTotal * 4, /*firstToken=*/4000);
+    auto reusePages = commitPrefix(reuseSpan, diskTotal * 4);
+    ASSERT_EQ(reusePages.size(), static_cast<size_t>(diskTotal));
+    ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+    {
+        auto const apiLock = mManager->lockExclusive();
+        pressure(kHotLevel);
+        pressure(kHostLevel);
+        storage().flushDiskIo();
+    }
+    {
+        auto reader = mManager->createKvCache({}, reuseSpan, mNextCacheId++);
+        ASSERT_TRUE(reader->resume(reinterpret_cast<CUstream>(mStream)));
+        ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+        reader->close();
+    }
+    ASSERT_EQ(storage().diskCopyCounters().retained, static_cast<uint64_t>(diskTotal));
+
+    // Hold (hostTotal + diskTotal) GPU pages in a suspended request so hostTotal fit on Host and diskTotal must
+    // displace all retained Disk copies.
+    auto const heldBlocks = hostTotal + diskTotal;
+    auto held = mManager->createKvCache({}, {}, mNextCacheId++);
+    ASSERT_TRUE(held->resume(reinterpret_cast<CUstream>(mStream)));
+    ASSERT_TRUE(held->resize(heldBlocks * 4));
+    auto const pageBytes = storage().slotSize(hotGroup)[PoolIndex{0}];
+    auto const heldIndices = held->getBasePageIndices(mLifeCycle);
+    for (int i = 0; i < heldBlocks; ++i)
+    {
+        auto const addr
+            = std::get<MemAddress>(storage().slotAddress(kHotLevel, hotGroup, SlotId{heldIndices[i]}, PoolIndex{0}));
+        ASSERT_EQ(cudaMemsetAsync(reinterpret_cast<void*>(addr), static_cast<uint8_t>(0xA0 + i), pageBytes, mStream),
+            cudaSuccess);
+    }
+    ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+    held->suspend();
+
+    size_t droppedAtHot = 0;
+    DropRecorder dropRecorder = [&](std::vector<SharedPtr<Page>> const& dropped, CacheLevel level)
+    {
+        if (level == kHotLevel)
+        {
+            droppedAtHot += dropped.size();
+        }
+    };
+    auto const encodedPagesBefore = codecObserver->encodedPages;
+    {
+        auto const apiLock = mManager->lockExclusive();
+        TypedVec<PoolGroupIndex, SlotCount> goals(storage().numPoolGroups(kHotLevel), SlotCount{0});
+        goals[hotGroup] = storage().getStatistics(kHotLevel, hotGroup).total;
+        storage().prepareFreeSlots(kHotLevel, goals, {}, dropRecorder);
+        storage().flushDiskIo();
+    }
+
+    // All bypassed droppable pages are dropped directly without GPU->DISK CopyEngine encoding;
+    // only the HELD pages are encoded (hostTotal to Host, diskTotal to Disk).
+    EXPECT_EQ(droppedAtHot, static_cast<size_t>(diskTotal));
+    EXPECT_EQ(codecObserver->encodedPages - encodedPagesBefore, static_cast<size_t>(heldBlocks));
+    EXPECT_EQ(storage().diskCopyCounters().retained, 0U);
+    EXPECT_EQ(storage().getStatistics(kHotLevel, hotGroup).free, storage().getStatistics(kHotLevel, hotGroup).total);
+
+    // Held pages must resume cleanly with bit-exact contents.
+    ASSERT_TRUE(held->resume(reinterpret_cast<CUstream>(mStream)));
+    ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+    auto const resumedIndices = held->getBasePageIndices(mLifeCycle);
+    std::vector<uint8_t> hostBuf(pageBytes);
+    for (int i = 0; i < heldBlocks; ++i)
+    {
+        auto const addr
+            = std::get<MemAddress>(storage().slotAddress(kHotLevel, hotGroup, SlotId{resumedIndices[i]}, PoolIndex{0}));
+        ASSERT_EQ(cudaMemcpy(hostBuf.data(), reinterpret_cast<void const*>(addr), pageBytes, cudaMemcpyDeviceToHost),
+            cudaSuccess);
+        uint8_t const expected = static_cast<uint8_t>(0xA0 + i);
+        EXPECT_TRUE(std::all_of(hostBuf.begin(), hostBuf.end(), [expected](uint8_t b) { return b == expected; }));
+    }
+    held->close();
+}
+
+TEST_F(KvCacheManagerV2DiskIoTest, DiskOffloadMinPriorityValidation)
+{
+    for (int valid : {0, 1, 35, 45, 50, 100})
+    {
+        auto disk = defaultAsyncDiskConfig();
+        disk.offloadMinPriority = valid;
+        auto config = makeHostDiskTierConfig(std::move(disk));
+        EXPECT_NO_THROW(config.validate());
+    }
+    for (int invalid : {-1, -42, 101, 200})
+    {
+        auto disk = defaultAsyncDiskConfig();
+        disk.offloadMinPriority = invalid;
+        auto config = makeHostDiskTierConfig(std::move(disk));
+        EXPECT_THROW(config.validate(), std::invalid_argument);
+    }
+}
+
+TEST_F(KvCacheManagerV2DiskIoTest, DiskOffloadMinPrioritySkipsWriteThroughAndDropsAtHostEviction)
+{
+    DiskCacheTierConfig disk{4 << 20, "/tmp"};
+    disk.numIoThreads = 4;
+    disk.directIo = false;
+    disk.writeThrough = true;
+    disk.offloadMinPriority = 45;
+
+    auto config = makeHostDiskTierConfig(std::move(disk));
+    config.coldTierOffloadMinPriority = 35;
+    mManager = std::make_shared<KvCacheManager>(std::move(config));
+    mLifeCycle = mManager->getLayerGroupId(LayerId{0});
+    static_cast<void>(mManager->getAndResetDiskIoStats());
+
+    std::vector<TokenIdExt> tokens;
+    auto const span = makeTokenSpan(tokens, 16, /*firstToken=*/3100);
+    auto source
+        = mManager->createKvCache({}, {}, mNextCacheId++, [](BlockOrdinal, LifeCycleId) { return Priority{40}; });
+    ASSERT_TRUE(source->resume(reinterpret_cast<CUstream>(mStream)));
+    ASSERT_TRUE(source->resize(16));
+    source->commit(span);
+    std::vector<CommittedPage*> pages;
+    for (auto const& block : source->blocks())
+    {
+        if (block.treeBlock && block.treeBlock->getPage(mLifeCycle) != nullptr)
+        {
+            pages.push_back(block.treeBlock->getPage(mLifeCycle));
+        }
+    }
+    ASSERT_EQ(pages.size(), 4U);
+    for (auto const* p : pages)
+    {
+        EXPECT_EQ(p->priority(), Priority{40});
+    }
+    source->close();
+
+    // GPU -> Host eviction: priority 40 >= 35 enters Host, but < 45 skips Disk write-through.
+    {
+        auto const apiLock = mManager->lockExclusive();
+        pressure(kHotLevel);
+        storage().flushDiskIo();
+    }
+    EXPECT_EQ(storage().diskCopyCounters().writeThroughPages, 0U);
+    for (auto const* p : pages)
+    {
+        EXPECT_EQ(p->cacheLevel, kHostLevel);
+    }
+
+    // Host eviction: priority 40 < 45 is dropped directly at Host with 0 Disk writes.
+    size_t droppedAtHost = 0;
+    DropRecorder dropRecorder = [&](std::vector<SharedPtr<Page>> const& dropped, CacheLevel level)
+    {
+        if (level == kHostLevel)
+        {
+            droppedAtHost += dropped.size();
+        }
+    };
+    {
+        auto const apiLock = mManager->lockExclusive();
+        auto const hostGroup = storage().getPoolGroupIndex(kHostLevel, mLifeCycle);
+        TypedVec<PoolGroupIndex, SlotCount> goals(storage().numPoolGroups(kHostLevel), SlotCount{0});
+        goals[hostGroup] = storage().getStatistics(kHostLevel, hostGroup).total;
+        storage().prepareFreeSlots(kHostLevel, goals, {}, dropRecorder);
+        storage().flushDiskIo();
+    }
+    EXPECT_EQ(droppedAtHost, 4U);
+    auto const ioStats = mManager->getAndResetDiskIoStats();
+    EXPECT_EQ(ioStats.writeOps, 0U);
+    EXPECT_EQ(ioStats.writeBytes, 0U);
+    auto const diskGroup = storage().getPoolGroupIndex(kDiskLevel, mLifeCycle);
+    EXPECT_EQ(storage().getStatistics(kDiskLevel, diskGroup).evictable, 0);
+}
+
+TEST_F(KvCacheManagerV2DiskIoTest, DiskOffloadMinPriorityFlatLruOrderingAndPromoteOnReuseLock)
+{
+    DiskCacheTierConfig disk{4 << 20, "/tmp"};
+    disk.numIoThreads = 4;
+    disk.directIo = false;
+    disk.writeThrough = true;
+    disk.offloadMinPriority = 45;
+
+    auto config = makeHostDiskTierConfig(std::move(disk));
+    config.coldTierOffloadMinPriority = 35;
+    mManager = std::make_shared<KvCacheManager>(std::move(config));
+    mLifeCycle = mManager->getLayerGroupId(LayerId{0});
+    static_cast<void>(mManager->getAndResetDiskIoStats());
+
+    // Commit one priority-50 block first (older), then one priority-40 block second (newer).
+    std::vector<TokenIdExt> tokens50;
+    auto const span50 = makeTokenSpan(tokens50, 4, /*firstToken=*/4100);
+    auto c50 = mManager->createKvCache({}, {}, mNextCacheId++, [](BlockOrdinal, LifeCycleId) { return Priority{50}; });
+    ASSERT_TRUE(c50->resume(reinterpret_cast<CUstream>(mStream)));
+    ASSERT_TRUE(c50->resize(4));
+    c50->commit(span50);
+    auto* page50 = c50->blocks().front().treeBlock->getPage(mLifeCycle);
+    ASSERT_NE(page50, nullptr);
+    c50->close();
+
+    // Evict page50 to Host first so it enters Host LRU ahead of page40.
+    {
+        auto const apiLock = mManager->lockExclusive();
+        pressure(kHotLevel);
+        storage().flushDiskIo();
+    }
+    EXPECT_EQ(page50->cacheLevel, kHostLevel);
+
+    std::vector<TokenIdExt> tokens40;
+    auto const span40 = makeTokenSpan(tokens40, 4, /*firstToken=*/4200);
+    auto c40 = mManager->createKvCache({}, {}, mNextCacheId++, [](BlockOrdinal, LifeCycleId) { return Priority{40}; });
+    ASSERT_TRUE(c40->resume(reinterpret_cast<CUstream>(mStream)));
+    ASSERT_TRUE(c40->resize(4));
+    c40->commit(span40);
+    auto* page40 = c40->blocks().front().treeBlock->getPage(mLifeCycle);
+    ASSERT_NE(page40, nullptr);
+    c40->close();
+
+    {
+        auto const apiLock = mManager->lockExclusive();
+        pressure(kHotLevel);
+        storage().flushDiskIo();
+    }
+    EXPECT_EQ(page40->cacheLevel, kHostLevel);
+    EXPECT_EQ(page40->priority(), Priority{40});
+
+    // Evict 1 slot from Host: flat-LRU bucket [35, 50) -> 50 evicts older page50 first, not newer page40.
+    {
+        auto const apiLock = mManager->lockExclusive();
+        auto const hostGroup = storage().getPoolGroupIndex(kHostLevel, mLifeCycle);
+        auto const hostStats = storage().getStatistics(kHostLevel, hostGroup);
+        TypedVec<PoolGroupIndex, SlotCount> goals(storage().numPoolGroups(kHostLevel), SlotCount{0});
+        goals[hostGroup] = hostStats.free + SlotCount{1};
+        storage().prepareFreeSlots(kHostLevel, goals);
+        storage().flushDiskIo();
+    }
+    EXPECT_EQ(page50->cacheLevel, kDiskLevel);
+    EXPECT_EQ(page40->cacheLevel, kHostLevel);
+
+    // Reuse page40 via resume(): batchedLockPages() promotes committed priority 40 -> 50 while LOCKED.
+    auto const wtBefore = storage().diskCopyCounters().writeThroughPages;
+    {
+        auto reader = mManager->createKvCache({}, span40, mNextCacheId++);
+        ASSERT_TRUE(reader->resume(reinterpret_cast<CUstream>(mStream)));
+        ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+        EXPECT_EQ(page40->priority(), Priority{50});
+        reader->close();
+    }
+    EXPECT_EQ(page40->priority(), Priority{50});
+
+    // Evicting promoted page40 from GPU -> Host now triggers Disk write-through.
+    {
+        auto const apiLock = mManager->lockExclusive();
+        pressure(kHotLevel);
+        storage().flushDiskIo();
+    }
+    EXPECT_GT(storage().diskCopyCounters().writeThroughPages, wtBefore);
+    EXPECT_EQ(page40->cacheLevel, kHostLevel);
+}
+
+TEST_F(KvCacheManagerV2DiskIoTest, DiskOffloadMinPriorityUncommittedPageNotPromotedOnPreemption)
+{
+    DiskCacheTierConfig disk{4 << 20, "/tmp"};
+    disk.numIoThreads = 4;
+    disk.directIo = false;
+    disk.writeThrough = true;
+    disk.offloadMinPriority = 45;
+
+    auto config = makeHostDiskTierConfig(std::move(disk));
+    config.coldTierOffloadMinPriority = 35;
+    mManager = std::make_shared<KvCacheManager>(std::move(config));
+    mLifeCycle = mManager->getLayerGroupId(LayerId{0});
+
+    auto cache
+        = mManager->createKvCache({}, {}, mNextCacheId++, [](BlockOrdinal, LifeCycleId) { return Priority{40}; });
+    ASSERT_TRUE(cache->resume(reinterpret_cast<CUstream>(mStream)));
+    ASSERT_TRUE(cache->resize(4));
+    EXPECT_EQ(cache->getPagePriorities(mLifeCycle), (std::vector<Priority>{Priority{40}}));
+
+    // Preempt (suspend) and resume uncommitted page: priority must remain 40 (not promoted to 50).
+    cache->suspend();
+    ASSERT_TRUE(cache->resume(reinterpret_cast<CUstream>(mStream)));
+    ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+    EXPECT_EQ(cache->getPagePriorities(mLifeCycle), (std::vector<Priority>{Priority{40}}));
+    cache->close();
 }
 
 } // namespace

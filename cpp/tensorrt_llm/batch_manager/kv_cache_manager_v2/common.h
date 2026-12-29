@@ -211,6 +211,10 @@ struct DiskAddress
     }
 };
 
+//! Address, offset, and transfer-size alignment required for O_DIRECT disk I/O (4 KiB covers both 512 B and 4 KiB
+//! logical block sizes).
+inline constexpr size_t kDirectIoAlignment = 4096;
+
 // Unified address: either a host/device memory pointer or a disk address.
 using Address = std::variant<MemAddress, DiskAddress>;
 

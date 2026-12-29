@@ -100,6 +100,8 @@ private:
 class PrioritizedEvictionPolicy
 {
 public:
+    void setFlatPriorityRange(Priority minPriority, Priority bucketPriority) noexcept;
+
     NodeRef push(SharedPtr<Page> page, bool evictFirst = false);
     SharedPtr<Page> pop();
     SharedPtr<Page> remove(NodeRef node);
@@ -146,9 +148,14 @@ public:
     }
 
 private:
+    [[nodiscard]] Priority bucketKey(Priority p) const noexcept;
     LRUEvictionPolicy& getOrCreate(Priority p);
     void count(Page const& page, SlotCount delta) noexcept;
 
+    // Immutable after construction: maps priorities in [mFlatMinPriority, mFlatBucketPriority) into
+    // mFlatBucketPriority so host-only pages share a single flat LRU queue with keep-priority pages.
+    Priority mFlatMinPriority{0};
+    Priority mFlatBucketPriority{0};
     // std::map keeps keys sorted. We evict from the lowest-priority key first.
     std::map<Priority, LRUEvictionPolicy> mPolicies;
     // Indexed by locality domain id so a domain-filtered count never walks the queues.
@@ -168,6 +175,8 @@ public:
     PerLevelEvictionController(TypedVec<LifeCycleId, PoolGroupIndex> const& lifeCycleGrouping, CacheLevel cacheLevel);
 
     ~PerLevelEvictionController();
+
+    void setFlatPriorityRange(Priority minPriority, Priority bucketPriority) noexcept;
 
     void scheduleForEviction(Page& page, bool evictFirst = false);
 
