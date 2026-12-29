@@ -337,6 +337,26 @@ def _decode_llm() -> BaseLLM:
     return llm
 
 
+def test_prepared_text_requires_token_ids() -> None:
+    llm = _decode_llm()
+    with pytest.raises(TypeError, match="object of type 'NoneType' has no len"):
+        llm.generate_async(PreprocessedInputs(None))
+
+
+def test_preprocess_rejects_prepared_text() -> None:
+    with pytest.raises(TypeError,
+                       match="Invalid type of inputs for llm.generate"):
+        _decode_llm().preprocess(PreprocessedInputs([1]))
+
+
+def test_explicit_null_token_ids_take_precedence_over_text() -> None:
+    llm = _decode_llm()
+    llm.input_processor = Mock(return_value=([7], None))
+    prepared = llm.preprocess({"prompt": "text", "prompt_token_ids": None})
+    assert prepared.prompt_token_ids is None
+    llm.input_processor.assert_not_called()
+
+
 def test_prepared_context_keeps_array_and_checks_layout() -> None:
     from tensorrt_llm.inputs.multimodal import MultimodalInputLayout
 

@@ -91,6 +91,14 @@ from .utils import (append_docstring, exception_handler, logger_debug,
                     set_api_status)
 
 
+def _has_mm_handoff(handoff: Optional[DisaggregatedParams]) -> bool:
+    return handoff is not None and (
+        handoff.multimodal_embedding_handles is not None
+        or handoff.multimodal_input_layout is not None
+        or handoff.mrope_position_ids_handle is not None
+        or handoff.mrope_position_deltas_handle is not None)
+
+
 def _handoff_exports(
         handoff: Optional[DisaggregatedParams]) -> list[dict[str, Any]]:
     """Return the non-null IPC handle dicts carried by a handoff."""
@@ -1355,11 +1363,7 @@ class BaseLLM:
         Returns:
             `(prompt_token_ids, prompt, multimodal_params, encoder_input_token_ids)`
         """
-        has_mm_handoff = disaggregated_params is not None and (
-            disaggregated_params.multimodal_embedding_handles is not None
-            or disaggregated_params.multimodal_input_layout is not None
-            or disaggregated_params.mrope_position_ids_handle is not None
-            or disaggregated_params.mrope_position_deltas_handle is not None)
+        has_mm_handoff = _has_mm_handoff(disaggregated_params)
         prepared = None
         if isinstance(inputs, PreprocessedInputs):
             prepared = inputs
@@ -1400,7 +1404,8 @@ class BaseLLM:
                 f"The inputs must be type str or list of int, but got {type(inputs)}"
             )
 
-        inputs = prompt_inputs(inputs)
+        if prepared is None or not isinstance(inputs, dict):
+            inputs = prompt_inputs(inputs)
 
         if "multi_item_part_lens" in inputs:
             raise ValueError(
@@ -1513,8 +1518,9 @@ class BaseLLM:
                 cast(BaseMultimodalInputProcessor, self.input_processor))
         # This condition is to ensure that this branch is not hit for models that expand
         # placeholder token IDs with MM data.
-        elif ((inputs.get("prompt_token_ids") is not None or
-               (is_gen_only and "prompt_token_ids" in inputs))
+        elif ("prompt_token_ids" in inputs
+              and (not has_mm_handoff or is_gen_only
+                   or inputs["prompt_token_ids"] is not None)
               and inputs.get("multi_modal_data") is None
               and inputs.get("multi_modal_embeddings") is None):
             prompt_token_ids = inputs['prompt_token_ids']
@@ -1711,6 +1717,11 @@ class BaseLLM:
         multimodal_params = None
         try:
             sampling_params = self._prepare_sampling_params(sampling_params)
+            if (isinstance(inputs, PreprocessedInputs)
+                    and inputs.multimodal_params is None
+                    and not _has_mm_handoff(disaggregated_params)):
+                # Only generate_async accepts prepared text prompts.
+                prompt_inputs(inputs)
             prompt_embeds = None
             submitted_ids: Tuple[int, ...] = ()
             if _carries_prompt_embeds(inputs):
