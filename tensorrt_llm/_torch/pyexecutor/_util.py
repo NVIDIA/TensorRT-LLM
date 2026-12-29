@@ -2900,7 +2900,7 @@ class KvCacheCreator:
                     spec_cfg = getattr(self, "_speculative_config", None)
                     _, gen_headroom = _get_generation_kv_capacity(
                         spec_cfg, is_draft=False)
-                    extra_tokens = _get_kv_alloc_extra_tokens(spec_cfg)
+                    extra_tokens = _get_kv_alloc_extra_tokens(spec_cfg, None)
                     draft_tokens = gen_headroom - extra_tokens - 1
                     has_helix = bool(
                         getattr(mapping, "has_cp_helix", lambda: False)())
