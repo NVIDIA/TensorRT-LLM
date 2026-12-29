@@ -452,6 +452,25 @@ def test_an_uncharged_segment_stops_the_late_shares_of_the_servers_other_ranks(l
     assert other_driver.calls == [(0, 4 * GIB)] and other._egm_stop is None
 
 
+def test_an_uncharged_adoption_stops_the_adoption_of_the_servers_other_ranks(logs, tmp_path):
+    # Under an AUTO late size, rank 0's adopted segment is found uncharged and
+    # marks the node; rank 1's adoption then makes no setup and lends nothing.
+    lock = str(tmp_path / "node.lock")
+    node = Node()
+    auto = _late_auto()
+    uncharged = Driver(node, {0: 10**15, 1: 10**15}, charge=0.25)
+    first = make_donor([], node, uncharged, node_lock=lock, late_auto=auto, local_size=2)
+    first.set_egm_scope("server")
+    assert first.adopt_store_segment(8 * GIB, *POOL) == 8 * GIB
+    assert first._egm_stop == "egm_uncharged"
+    driver = Driver(node, {0: 10**15, 1: 10**15})
+    peer = make_donor([], node, driver, node_lock=lock, late_auto=auto, local_rank=1, local_size=2)
+    peer.set_egm_scope("server")
+    assert peer.adopt_store_segment(8 * GIB, *POOL) == 0
+    assert driver.calls == [] and peer._egm_stop == "egm_uncharged"
+    assert any("startup_adopted share" in line and "is not lent" in line for line in logs)
+
+
 def test_client_cap_stops_late_lends(monkeypatch):
     monkeypatch.setattr(shd, "EGM_MAX_CLIENTS", 1)
     node = Node()
@@ -480,6 +499,14 @@ def test_adoption_lands_on_the_ranks_socket(logs):
         donor.adopt_store_segment(GIB - 1, *POOL)
     with pytest.raises(RuntimeError, match="donor serves"):
         donor.adopt_store_segment(GIB, "10.0.0.9:50051", POOL[1])
+    # The master's host compares without case; the port and the metadata
+    # server must still match.
+    donor.master = "pool.example:8700"
+    assert donor.adopt_store_segment(GIB, "POOL.example:8700", POOL[1]) == GIB
+    with pytest.raises(RuntimeError, match="donor serves"):
+        donor.adopt_store_segment(GIB, "POOL.example:8701", POOL[1])
+    with pytest.raises(RuntimeError, match="donor serves"):
+        donor.adopt_store_segment(GIB, "POOL.example:8700", "etcd://other:2379")
 
 
 def test_start_from_config_over_nvlink(logs):

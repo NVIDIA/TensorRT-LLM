@@ -1858,7 +1858,8 @@ class StoreHostDonor:
         """
         if not self.egm:
             raise RuntimeError(f"{EGM_TAG}: segment adoption needs protocol {EGM_PROTOCOL!r}")
-        if (master, metadata_server) != (self.master, self.metadata_server):
+        # The same master however its host is spelled, as the pool checks compare it.
+        if not _same_master(master, self.master) or metadata_server != self.metadata_server:
             raise RuntimeError(
                 f"{EGM_TAG}: the KV connector uses pool (master={master!r}, "
                 f"metadata={metadata_server!r}) but the store host donor serves "
@@ -1872,7 +1873,10 @@ class StoreHostDonor:
         node = self.numa_nodes[self.local_rank * len(self.numa_nodes) // self.local_size]
         # Under the connector's address when it sets one, as its own mount would.
         reg = _Registration("startup_adopted", DonorShare(node, size, 0), size, hostname=hostname)
-        self._open_client(reg)
+        with self._node_serialized():
+            # The late shares' check: a peer's stop can come after startup.
+            if not self._stop_if_marked_locked(reg):
+                self._open_client_locked(reg)
         if reg not in self._registrations:
             if self._egm_stop is not None:
                 # Lending stopped: this rank's connector provides no segment.
@@ -2295,14 +2299,7 @@ class StoreHostDonor:
             )
             return False
         with self._node_serialized():
-            if self._uncharged_marked():
-                # Another rank of this job found a segment its cgroup missed,
-                # so the cgroup room this pass would read is too high.
-                self.stop_lending("egm_uncharged")
-                logger.warning(
-                    f"{EGM_TAG}: a segment on this node left the job cgroup uncharged; the "
-                    f"{reg.phase} share on NUMA node {reg.share.numa_node} is not lent"
-                )
+            if self._stop_if_marked_locked(reg):
                 return False
             # An AUTO share is clamped per node in the lend (`_egm_room`), so a
             # socket without room passes the rest to the others.
@@ -2343,6 +2340,22 @@ class StoreHostDonor:
             pass
         except OSError as error:
             logger.error(f"{EGM_TAG}: cannot write {marker}, so peers keep lending: {error}")
+
+    def _stop_if_marked_locked(self, reg: _Registration) -> bool:
+        """Stop lending if a rank of this server marked an uncharged segment on
+        the node, and say so for ``reg``. Call with the node lock held.
+
+        Another rank's uncharged segment makes the cgroup room this rank would
+        read too high, so its next setup, late or adopted, lends nothing.
+        """
+        if not self._uncharged_marked():
+            return False
+        self.stop_lending("egm_uncharged")
+        logger.warning(
+            f"{EGM_TAG}: a segment on this node left the job cgroup uncharged; the "
+            f"{reg.phase} share on NUMA node {reg.share.numa_node} is not lent"
+        )
+        return True
 
     def _uncharged_marked(self) -> bool:
         """Whether a rank of this server on the node left the marker. Call with
