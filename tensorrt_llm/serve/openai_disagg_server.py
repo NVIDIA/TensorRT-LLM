@@ -79,8 +79,7 @@ from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionRequest, ChatCompletionResponse, CompletionRequest,
     ConversationParams, ErrorResponse, ResponsesRequest, UCompletionRequest,
     UCompletionResponse, ensure_request_chat_template_allowed)
-from tensorrt_llm.serve.perf_metrics import (RETURN_METRICS_HEADER,
-                                             DisaggPerfMetricsCollector,
+from tensorrt_llm.serve.perf_metrics import (DisaggPerfMetricsCollector,
                                              PerfMetricsJsonlWriter,
                                              combine_disagg_metrics)
 from tensorrt_llm.serve.prompt_embeds import (has_prompt_embeds_parts,
@@ -785,8 +784,7 @@ class OpenAIDisaggServer:
         # A record is kept for the JSONL writer or for a client that asks for it.
         keep_record = self._collect_perf_metrics and (
             self._config.perf_metrics_output_dir is not None or
-            (self._expose_perf_metrics and raw_req.headers.get(
-                RETURN_METRICS_HEADER, "").strip() == "1"))
+            (self._expose_perf_metrics and raw_req.state.perf_metrics_return))
         return self.response_hooks_cls(
             raw_req, self._perf_metrics_collector.queue_latency_seconds,
             keep_record)

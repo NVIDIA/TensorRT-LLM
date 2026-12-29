@@ -71,12 +71,16 @@ class RequestContext:
         """A request without headers or a client, whose raw JSON is ``raw_json``.
 
         The state carries what the middleware would have seeded on a real
-        connection: an empty ``perf_metrics_records`` list, and
-        ``no_client_connection`` so that the disconnect watcher does not poll a
-        connection that can never drop.
+        connection: an empty ``perf_metrics_records`` list, ``perf_metrics_return``
+        False (no client asks for metrics), and ``no_client_connection`` so that
+        the disconnect watcher does not poll a connection that can never drop.
         """
         return cls(
-            state={"perf_metrics_records": [], "no_client_connection": True},
+            state={
+                "perf_metrics_records": [],
+                "perf_metrics_return": False,
+                "no_client_connection": True,
+            },
             raw_json=raw_json,
         )
 

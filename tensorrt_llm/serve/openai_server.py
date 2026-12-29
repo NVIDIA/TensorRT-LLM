@@ -150,8 +150,7 @@ from tensorrt_llm.serve.openai_protocol import (
     to_llm_disaggregated_params)
 from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
     ToolParserFactory
-from tensorrt_llm.serve.perf_metrics import (RETURN_METRICS_HEADER,
-                                             PerfMetricsJsonlWriter,
+from tensorrt_llm.serve.perf_metrics import (PerfMetricsJsonlWriter,
                                              _input_processing_context,
                                              build_request_metrics_record)
 from tensorrt_llm.serve.postprocess_handlers import (
@@ -2547,15 +2546,18 @@ class OpenAIServer:
         If the record goes neither to the JSONL file nor back to the client,
         this happens after the stream ends.
         """
-        if not self._stream_metrics_after_end or (
-                self._expose_perf_metrics
-                and ctx.headers.get(RETURN_METRICS_HEADER, "").strip() == "1"):
+        if self._keeps_metrics_record(ctx):
             await self._extract_metrics(res, ctx)
             return
         task = asyncio.create_task(self._extract_metrics(res, ctx))
         # The event loop keeps only weak references to tasks.
         self._stream_metrics_tasks.add(task)
         task.add_done_callback(self._stream_metrics_done)
+
+    def _keeps_metrics_record(self, request: RequestContext) -> bool:
+        """Whether the metrics record goes to the JSONL file or to the client."""
+        return not self._stream_metrics_after_end or (
+            self._expose_perf_metrics and request.state.perf_metrics_return)
 
     def _stream_metrics_done(self, task: asyncio.Task[None]) -> None:
         self._stream_metrics_tasks.discard(task)
@@ -2566,7 +2568,8 @@ class OpenAIServer:
     async def _extract_metrics(self, res: RequestOutput, raw_request: Request):
         if not res.finished:
             return
-        if self._collect_perf_metrics:
+        if (self._collect_perf_metrics and raw_request is not None
+                and self._keeps_metrics_record(raw_request)):
             if raw_request and not getattr(raw_request.state,
                                            "server_first_token_time", None):
                 raw_request.state.server_first_token_time = (
