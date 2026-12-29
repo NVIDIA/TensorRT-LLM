@@ -57,7 +57,12 @@ from .components.transformer import (
     takes_key_padding_mask,
     trunk_attention_for,
 )
-from .components.vae import _install_audio_vae_fast_path, _prepare_vae_decoder, decode_video
+from .components.vae import (
+    _install_audio_vae_fast_path,
+    _prepare_vae_decoder,
+    decode_audio,
+    decode_video,
+)
 from .ops.graph_off_policy import (
     compile_graph_off,
     compile_transformers_graph_off,
@@ -754,6 +759,16 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
                 )
             finally:
                 self._pending_on_allreduce_done = None
+
+    def _decode_audio(
+        self,
+        rows: torch.Tensor,
+        num_audio_latents: int,
+    ) -> torch.Tensor:
+        with u2_runtime_state_context(self._runtime_state):
+            return decode_audio(
+                self.audio_vae, self.offloader, self.device, rows, num_audio_latents
+            )
 
     def _forward(
         self,

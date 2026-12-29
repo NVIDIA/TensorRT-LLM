@@ -304,6 +304,21 @@ def test_u2_tiled_vae_and_text_encoder_cleanup_clears_caches() -> None:
     assert not enc._offsets_cache
     assert not enc._prewarmed_modes
 
+    from unittest.mock import patch
+
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u2 import (
+        pipeline as u2_pipe_mod,
+    )
+
+    pipe._device = torch.device("cpu")
+    pipe.audio_vae = object()  # type: ignore[assignment]
+    pipe.offloader = object()  # type: ignore[assignment]
+    sentinel_audio = torch.zeros(1)
+    with patch.object(u2_pipe_mod, "decode_audio", return_value=sentinel_audio) as mock_da:
+        out_audio = pipe._decode_audio(torch.zeros(2, 4), 2)
+    assert out_audio is sentinel_audio
+    mock_da.assert_called_once()
+
 
 @pytest.mark.skipif(not _is_sm100(), reason="Requires SM100 CUDA")
 def test_u2_sm100_cuda_ops_parity_against_reference() -> None:

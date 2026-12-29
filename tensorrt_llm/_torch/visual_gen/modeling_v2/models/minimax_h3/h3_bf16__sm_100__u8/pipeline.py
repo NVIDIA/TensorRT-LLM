@@ -61,6 +61,8 @@ from .components.vae import (
     _prepare_vae_decoder,
     cleanup_audio_vae_graphs,
     cleanup_vae_caches,
+    decode_audio,
+    decode_video,
     defer_audio_vae_clone,
     ensure_audio_vae_graph_captured,
 )
@@ -980,6 +982,33 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
             self.transformer.config.patch_size,
         )
         return video_rows, audio_rows
+
+    def _decode_video(
+        self,
+        rows: torch.Tensor,
+        num_condition_rows: int,
+        num_latent_frames: int,
+        latent_height: int,
+        latent_width: int,
+    ) -> torch.Tensor | None:
+        return decode_video(
+            self.vae,
+            self.offloader,
+            self.device,
+            self.transformer.config.patch_size,
+            rows,
+            num_condition_rows,
+            num_latent_frames,
+            latent_height,
+            latent_width,
+        )
+
+    def _decode_audio(
+        self,
+        rows: torch.Tensor,
+        num_audio_latents: int,
+    ) -> torch.Tensor:
+        return decode_audio(self.audio_vae, self.offloader, self.device, rows, num_audio_latents)
 
     def _get_audio_decode_stream(self, device: torch.device | None = None) -> torch.cuda.Stream:
         target_dev = self.device if device is None else device

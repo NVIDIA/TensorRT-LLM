@@ -347,6 +347,28 @@ def test_u4_pipeline_cleanup_barriers_before_workspace_clear_and_sleep_keeps_com
     assert not st.workspaces
     assert not st.groups
 
+    from contextlib import nullcontext
+
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u4 import (
+        pipeline as u4_pipe_mod,
+    )
+
+    fake_non_rank0_vae = SimpleNamespace(
+        config=SimpleNamespace(latents_mean=[0.0], latents_std=[1.0], latent_channels=1),
+        decode=lambda latents, return_dict=False: (None,),
+    )
+    pipe.vae = fake_non_rank0_vae
+    pipe.offloader = SimpleNamespace(context_if_requested=lambda _name: nullcontext())
+    pipe.transformer = SimpleNamespace(config=SimpleNamespace(patch_size=(1, 1, 1)))
+    with u4_runtime_state_context(st):
+        assert pipe._decode_video(torch.zeros(1, 1), 0, 1, 1, 1) is None
+
+    sentinel_audio = torch.zeros(1)
+    pipe.audio_vae = object()
+    with patch.object(u4_pipe_mod, "decode_audio", return_value=sentinel_audio) as mock_da:
+        assert pipe._decode_audio(torch.zeros(2, 4), 2) is sentinel_audio
+    mock_da.assert_called_once()
+
 
 @pytest.mark.skipif(not _is_sm100(), reason="Requires SM100 CUDA")
 def test_u4_sm100_cuda_ops_parity_against_reference() -> None:

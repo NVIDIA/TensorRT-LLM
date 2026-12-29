@@ -1186,7 +1186,7 @@ def decode_video(
     num_latent_frames: int,
     latent_height: int,
     latent_width: int,
-) -> torch.Tensor:
+) -> torch.Tensor | None:
     latents = unpatchify_video_tokens(
         rows[num_condition_rows:],
         num_latent_frames,
@@ -1212,6 +1212,8 @@ def decode_video(
         uint8_ctx,
     ):
         video = vae.decode(latents, return_dict=False)[0]
+    if video is None:
+        return None
     if video.dtype == torch.uint8 and video.ndim == 5 and video.shape[-1] == 3:
         return video
     if h3_vae_video_to_uint8.can_use(video):
