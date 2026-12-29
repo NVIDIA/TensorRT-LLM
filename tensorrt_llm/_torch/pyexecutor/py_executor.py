@@ -12142,11 +12142,13 @@ class PyExecutor:
             transfer_manager.has_any_inflight_requests()) or (getattr(
                 transceiver, "has_pending_agent_recovery", False) is True)
         tp_size = getattr(self.dist, "tp_size", 1)
-        if getattr(self, "enable_attention_dp", False) and tp_size > 1:
+        if not getattr(self, "enable_attention_dp", False):
+            any_inflight = local_inflight or self._context_sends_pending
+        elif tp_size > 1:
             any_inflight = bool(
                 self.dist.tp_allreduce(int(local_inflight), op=ReduceOp.MAX))
         else:
-            any_inflight = local_inflight or self._context_sends_pending
+            any_inflight = local_inflight
         if not any_inflight:
             return None
         poll_interval_ms = getattr(transceiver, "kv_transfer_poll_interval_ms",
