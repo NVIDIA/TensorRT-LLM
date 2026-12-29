@@ -40,19 +40,20 @@ void encodeMap(cute::TmaDescriptor& output, void const* pointer, CUtensorMapData
         elementStrides, CU_TENSOR_MAP_INTERLEAVE_NONE, swizzle, CU_TENSOR_MAP_L2_PROMOTION_NONE,
         CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
 }
-} // namespace
 
-void invokeFp8BlockGateUp(void const* input, void const* weight, uint32_t const* inputScale,
+template <int NumSms>
+void launchFp8BlockGateUp(void const* input, void const* weight, uint32_t const* inputScale,
     uint32_t const* weightScale, void* output, uint32_t* outputScale, uint32_t rows, uint32_t scaleLeadingDimension,
     cudaStream_t stream)
 {
     using namespace deep_gemm;
     using Epilogue = epilogue::transform::EpilogueIdentity;
     // A 128x256 accumulator tile produces 128 SwiGLU channels per row.
-    // The two-CTA cluster and the persistent grid must match the kernel specialization.
+    // Each two-CTA cluster advances by the persistent grid size.
+    static_assert(NumSms % 2 == 0);
     auto const kernel = sm103_fp8_block_gate_up_swiglu_impl<cute::UMMA::Major::K, cute::UMMA::Major::K, 128, 128, 128,
-        0, 34816, 5120, 128, 256, 128, 1, 128, 128, 128, 5, 2, 128, 128, 2, false, 148, false, true, GemmType::Normal,
-        false, cutlass::float_e4m3_t, cutlass::float_e4m3_t, cutlass::bfloat16_t, Epilogue>;
+        0, 34816, 5120, 128, 256, 128, 1, 128, 128, 128, 5, 2, 128, 128, 2, false, NumSms, false, true,
+        GemmType::Normal, false, cutlass::float_e4m3_t, cutlass::float_e4m3_t, cutlass::bfloat16_t, Epilogue>;
     constexpr uint32_t kN = 34816;
     constexpr uint32_t kK = 5120;
     constexpr uint32_t kSharedMemory = 223232;
@@ -83,7 +84,7 @@ void invokeFp8BlockGateUp(void const* input, void const* weight, uint32_t const*
     attribute.id = cudaLaunchAttributeClusterDimension;
     attribute.val.clusterDim = {2, 1, 1};
     cudaLaunchConfig_t config{};
-    config.gridDim = {148, 1, 1};
+    config.gridDim = {NumSms, 1, 1};
     config.blockDim = {256, 1, 1};
     config.dynamicSmemBytes = kSharedMemory;
     config.stream = stream;
@@ -91,6 +92,23 @@ void invokeFp8BlockGateUp(void const* input, void const* weight, uint32_t const*
     config.numAttrs = 1;
     TLLM_CUDA_CHECK(cudaLaunchKernelEx(&config, kernel, static_cast<int*>(nullptr), (rows + 255) / 256 * 256, kN, kK,
         rows, static_cast<uint8_t*>(output), outputScale, scaleLeadingDimension, epilogue, a, b, sfa, sfb, result));
+}
+} // namespace
+
+void invokeFp8BlockGateUp(void const* input, void const* weight, uint32_t const* inputScale,
+    uint32_t const* weightScale, void* output, uint32_t* outputScale, uint32_t rows, uint32_t scaleLeadingDimension,
+    int numSms, cudaStream_t stream)
+{
+    switch (numSms)
+    {
+    case kB300SmCount:
+        return launchFp8BlockGateUp<kB300SmCount>(
+            input, weight, inputScale, weightScale, output, outputScale, rows, scaleLeadingDimension, stream);
+    case kGB300SmCount:
+        return launchFp8BlockGateUp<kGB300SmCount>(
+            input, weight, inputScale, weightScale, output, outputScale, rows, scaleLeadingDimension, stream);
+    default: TLLM_THROW("Unsupported SM count for FP8 block Gate/Up: %d", numSms);
+    }
 }
 } // namespace kernels
 

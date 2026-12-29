@@ -62,6 +62,7 @@ l0_gb300:
   - unittest/_torch/memory/test_memory_monitor_native.py::test_eplb_host_accessible_memory_is_recorded
   # MLA context head slices, including FP8 scale-block boundaries.
   - unittest/_torch/modules/test_linear_output_slice.py
+  - unittest/_torch/modules/test_fp8_block_gate_up.py
   # ------------- DeepSeek-V4.1 Engram and mHC ---------------
   - unittest/_torch/modules/test_engram_decode_hash.py
   - unittest/_torch/modules/test_engram_history_uploads.py

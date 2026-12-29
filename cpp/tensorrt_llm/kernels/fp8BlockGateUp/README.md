@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# B300 block-FP8 Gate/Up epilogue
+# B300 and GB300 block-FP8 Gate/Up epilogue
 
 This eager prefill specialization combines the dense Gate/Up GEMM, BF16 SwiGLU
 and the existing 1x128 activation quantization. It consumes E4M3 weights with
@@ -37,8 +37,8 @@ weight-loading hooks does not refresh derived buffers.
 
 ## Supported path and fallback
 
-- B300 SM103 with 148 SMs. Include architecture `103` in the source build and
-  keep `BUILD_DEEP_GEMM=ON`.
+- SM103 with 148 SMs (B300) or 152 SMs (GB300). Include architecture `103`
+  in the source build and keep `BUILD_DEEP_GEMM=ON`.
 - TP1/CP1/PP1 without attention data parallelism, no active LoRA, plain unclamped
   SwiGLU and the DeepGEMM block-FP8 backend.
 - Gate/Up weights `[34816, 5120]` produce `[M, 17408]`. The input needs at least
@@ -51,8 +51,12 @@ weight-loading hooks does not refresh derived buffers.
   with auxiliary small-M scales also retains its original path.
 
 `torch.ops.trtllm.fp8_block_gate_up_available()` reports whether the build
-includes the kernel. It does not inspect the GPU. Without the kernel, the model
-skips the interleaved copy and uses the original MLP.
+includes the kernel. Pass the device's SM count to check a specific specialization.
+Neither query inspects the GPU. The model checks the weight device before
+interleaving weights and uses the original MLP if the library cannot confirm
+support. The native operator selects the specialization on the input device.
+Its persistent grid and scheduler stride use the same SM count, with two CTAs
+per cluster.
 
 The native operator checks the device and rejects graph capture before it
 allocates temporary storage. On the current CUDA stream, it copies scales with

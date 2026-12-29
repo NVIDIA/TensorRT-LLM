@@ -24,13 +24,16 @@ TRTLLM_NAMESPACE_BEGIN
 
 namespace kernels
 {
+constexpr int kB300SmCount = 148;
+constexpr int kGB300SmCount = 152;
+
 //! Multiply FP8 input [M,5120] by interleaved Gate/Up weights [34816,5120] on SM103.
 //! Each 256-row weight tile pairs 128 gate rows with the corresponding 128 up rows.
 //! The epilogue writes E4M3 [M,17408] and four UE8M0 scales per column-major uint32_t.
 //! Both activation scale arrays use M rounded up to four as the leading dimension.
 void invokeFp8BlockGateUp(void const* input, void const* weight, uint32_t const* inputScale,
     uint32_t const* weightScale, void* output, uint32_t* outputScale, uint32_t rows, uint32_t scaleLeadingDimension,
-    cudaStream_t stream);
+    int numSms, cudaStream_t stream);
 } // namespace kernels
 
 TRTLLM_NAMESPACE_END

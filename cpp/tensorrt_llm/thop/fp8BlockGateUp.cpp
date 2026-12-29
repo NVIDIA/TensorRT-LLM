@@ -23,6 +23,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <tuple>
 
 TRTLLM_NAMESPACE_BEGIN
@@ -30,11 +31,12 @@ TRTLLM_NAMESPACE_BEGIN
 namespace torch_ext
 {
 //! Report build support without creating a CUDA context or allocating tensors.
-bool fp8BlockGateUpAvailable()
+bool fp8BlockGateUpAvailable(std::optional<int64_t> numSms = std::nullopt)
 {
 #if defined(TLLM_ENABLE_FP8_BLOCK_GATE_UP)
-    return true;
+    return !numSms || *numSms == kernels::kB300SmCount || *numSms == kernels::kGB300SmCount;
 #else
+    (void) numSms;
     return false;
 #endif
 }
@@ -67,8 +69,10 @@ std::tuple<at::Tensor, at::Tensor> fp8BlockGateUp(
             && weightScale.stride(0) == 1 && weightScale.stride(1) == 34816,
         "weight scales must be packed column-major UE8M0 [34816,10]");
     auto const* properties = at::cuda::getDeviceProperties(input.get_device());
-    TORCH_CHECK(properties->major == 10 && properties->minor == 3 && properties->multiProcessorCount == 148,
-        "FP8 block Gate/Up requires a 148-SM B300");
+    int const numSms = properties->multiProcessorCount;
+    TORCH_CHECK(properties->major == 10 && properties->minor == 3 && fp8BlockGateUpAvailable(numSms),
+        "FP8 block Gate/Up requires a supported SM103 GPU. Got SM", properties->major, properties->minor, " with ",
+        numSms, " SMs");
     auto const stream = at::cuda::getCurrentCUDAStream(input.get_device());
     cudaStreamCaptureStatus capture;
     TORCH_CHECK(cudaStreamIsCapturing(stream, &capture) == cudaSuccess && capture == cudaStreamCaptureStatusNone,
@@ -92,7 +96,7 @@ std::tuple<at::Tensor, at::Tensor> fp8BlockGateUp(
             reinterpret_cast<uint32_t const*>(scaleStorage.data_ptr<int32_t>()),
             reinterpret_cast<uint32_t const*>(weightScale.data_ptr<int32_t>()), output.data_ptr(),
             reinterpret_cast<uint32_t*>(scales.data_ptr<int32_t>()), static_cast<uint32_t>(rows),
-            static_cast<uint32_t>(ld), stream);
+            static_cast<uint32_t>(ld), numSms, stream);
     }
 #endif
     return {output, scales};
@@ -103,7 +107,7 @@ TRTLLM_NAMESPACE_END
 
 TORCH_LIBRARY_FRAGMENT(trtllm, m)
 {
-    m.def("fp8_block_gate_up_available() -> bool", &tensorrt_llm::torch_ext::fp8BlockGateUpAvailable);
+    m.def("fp8_block_gate_up_available(int? num_sms=None) -> bool", &tensorrt_llm::torch_ext::fp8BlockGateUpAvailable);
     m.def(
         "fp8_block_gate_up_swiglu(Tensor input, Tensor input_scale, Tensor weight, Tensor weight_scale) -> (Tensor, "
         "Tensor)");

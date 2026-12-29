@@ -19,7 +19,7 @@ or numerical parity on that GPU.
 | Output gate and activation quantization | SM 10.x, at least 1024 rows, 24 heads of 256 channels | Automatic. Set `TRTLLM_QWEN3_EAGER_FUSION_DISABLED=1` to disable. |
 | Gemma residual RMSNorm and activation quantization | SM 10.x, at least 1024 rows, dense Gate/Up input width 5120 | Automatic. Same eager fusion switch. |
 | Gated DeltaNet (GDN) gated RMSNorm and activation quantization | SM 10.x, at least 768 rows, 48 heads of 128 channels, gate row stride 16384 | Automatic. Same eager fusion switch. A stride of 16480 uses the standard path. |
-| Gate/Up GEMM, SwiGLU and activation quantization | SM103 with 148 SMs, at least 1024 rows, weights `[34816, 5120]`, native specialization built | Off. Enable `use_fp8_block_gate_up` independently of the eager fusion switch. |
+| Gate/Up GEMM, SwiGLU and activation quantization | SM103 with 148 SMs (B300) or 152 SMs (GB300), at least 1024 rows, weights `[34816, 5120]`, native specialization built | Off. Enable `use_fp8_block_gate_up` independently of the eager fusion switch. |
 | GDN fused convolution with 32-token tiles | SM103, at least 1024 BF16 tokens, 128-channel heads and convolution width 4 | Off. Set `TRTLLM_GDN_FUSED_CONV=1` for fused convolution. Other eligible inputs use 16-token tiles. |
 
 The block-FP8 fusions require eager execution and compatible projections.

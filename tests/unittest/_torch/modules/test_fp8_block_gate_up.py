@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""B300 Gate/Up epilogue values, packed scales, reload and dispatch ownership."""
+"""SM103 Gate/Up epilogue values, packed scales, reload and dispatch ownership."""
 
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -32,15 +32,23 @@ from tensorrt_llm._torch.modules.linear import (
 )
 
 
+@pytest.mark.cpu_only
+def test_sm103_gate_up_build_support() -> None:
+    available = torch.ops.trtllm.fp8_block_gate_up_available
+    assert available(148) == available(152) == available()
+    assert not available(150)
+
+
 @pytest.fixture
 def sm103_gate_up() -> None:
     if not torch.cuda.is_available():
         pytest.skip("Requires CUDA")
     device = torch.cuda.get_device_properties(torch.cuda.current_device())
-    if (device.major, device.minor, device.multi_processor_count) != (10, 3, 148):
-        pytest.skip("Requires an SM103 GPU with 148 SMs")
+    if (device.major, device.minor) != (10, 3) or device.multi_processor_count not in (148, 152):
+        pytest.skip("Requires an SM103 GPU with 148 or 152 SMs")
     if not torch.ops.trtllm.fp8_block_gate_up_available():
         pytest.skip("Requires the SM103 specialization")
+    assert torch.ops.trtllm.fp8_block_gate_up_available(device.multi_processor_count)
     torch.manual_seed(42)
 
 
@@ -86,11 +94,13 @@ class _RecordedDownProjection(nn.Module):
         return value
 
 
+@pytest.mark.parametrize("rows", [1024, 1025, 4096])
 @torch.inference_mode()
-def test_native_epilogue_against_gemm_swiglu_block_quant(projection: Linear) -> None:
+def test_native_epilogue_against_gemm_swiglu_block_quant(projection: Linear, rows: int) -> None:
     component = Fp8BlockGateUp()
     component.refresh(projection)
-    x = torch.randn((1025, 5120), device="cuda", dtype=torch.bfloat16)
+    x = torch.randn((rows, 5120), device="cuda", dtype=torch.bfloat16)
+    ld = (rows + 3) // 4 * 4
     amplitude = torch.exp2(torch.arange(40, device="cuda").remainder(3).float() - 1)
     x *= amplitude.repeat_interleave(128).to(torch.bfloat16)
     qa, sfa = torch.ops.trtllm.fp8_quantize_1x128_packed_ue8m0(x, False)
@@ -101,8 +111,8 @@ def test_native_epilogue_against_gemm_swiglu_block_quant(projection: Linear) -> 
         h1, None, False
     )
     actual, actual_sf = component(projection, x)
-    assert actual.shape == (1025, 17408) and actual.dtype == torch.float8_e4m3fn
-    assert actual_sf.shape == (1025, 34) and actual_sf.stride() == (1, 1028)
+    assert actual.shape == (rows, 17408) and actual.dtype == torch.float8_e4m3fn
+    assert actual_sf.shape == (rows, 34) and actual_sf.stride() == (1, ld)
     actual_dequant, expected_dequant = _dequant(actual, actual_sf), _dequant(expected, expected_sf)
     # The two GEMM schedules may round BF16 ties differently before the same
     # BF16 SwiGLU and block quantization. Check both local and aggregate error.
@@ -121,19 +131,19 @@ def test_native_epilogue_against_gemm_swiglu_block_quant(projection: Linear) -> 
     mlp.layer_idx = 0
     mlp._fp8_block_gate_up = component
     marker = object()
-    padded_sfa = torch.zeros((10, 1028), device="cuda", dtype=torch.int32).T
-    padded_sfa[:1025].copy_(sfa)
+    padded_sfa = torch.zeros((10, ld), device="cuda", dtype=torch.int32).T
+    padded_sfa[:rows].copy_(sfa)
     direct, direct_sf = GatedMLP.forward(
-        mlp, (qa, padded_sfa[:1025]), final_all_reduce_params=marker
+        mlp, (qa, padded_sfa[:rows]), final_all_reduce_params=marker
     )
     assert mlp.down_proj.received == (marker, 0)
     assert torch.equal(direct.view(torch.uint8), actual.view(torch.uint8))
     assert torch.equal(direct_sf, actual_sf)
 
-    offset_scale = torch.empty(1028 * 10 + 1, device=sfa.device, dtype=sfa.dtype)
-    offset_scale = offset_scale[1:].view(10, 1028).T[:1025]
+    offset_scale = torch.empty(ld * 10 + 1, device=sfa.device, dtype=sfa.dtype)
+    offset_scale = offset_scale[1:].view(10, ld).T[:rows]
     offset_scale.copy_(sfa)
-    assert offset_scale.stride() == (1, 1028) and offset_scale.data_ptr() % 16 == 4
+    assert offset_scale.stride() == (1, ld) and offset_scale.data_ptr() % 16 == 4
     assert component(projection, (qa, offset_scale)) is None
 
     # A slice with unit stride can be contiguous without satisfying TMA alignment.
@@ -142,7 +152,7 @@ def test_native_epilogue_against_gemm_swiglu_block_quant(projection: Linear) -> 
     offset_qa.copy_(qa)
     assert offset_qa.is_contiguous() and offset_qa.data_ptr() % 16 == 1
     offset_out, offset_sf = torch.ops.trtllm.fp8_block_gate_up_swiglu(
-        offset_qa, padded_sfa[:1025], component.weight, component.scales
+        offset_qa, padded_sfa[:rows], component.weight, component.scales
     )
     assert torch.equal(offset_out.view(torch.uint8), direct.view(torch.uint8))
     assert torch.equal(offset_sf, direct_sf)
@@ -238,7 +248,7 @@ def test_missing_specialization_preserves_standard_mlp(
 
 
 @torch.inference_mode()
-def test_missing_specialization_on_b300_uses_standard_mlp(
+def test_missing_specialization_on_sm103_uses_standard_mlp(
     sm103_gate_up: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A missing build specialization must keep the standard CUDA MLP for eligible prefill rows."""
@@ -285,10 +295,20 @@ def test_missing_specialization_on_b300_uses_standard_mlp(
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("sms", [132, 152])
-def test_other_sm103_devices_decline_layout(monkeypatch: pytest.MonkeyPatch, sms: int) -> None:
-    monkeypatch.setattr(torch.ops.trtllm, "fp8_block_gate_up_available", lambda: True)
-    device = SimpleNamespace(major=10, minor=3, multi_processor_count=sms)
+@pytest.mark.parametrize(
+    "minor,sms,legacy", [(3, 132, False), (3, 150, False), (0, 148, False), (3, 152, True)]
+)
+def test_unsupported_grid_declines_layout(
+    monkeypatch: pytest.MonkeyPatch, minor: int, sms: int, legacy: bool
+) -> None:
+    def available(num_sms: int | None = None) -> bool:
+        return num_sms is None or num_sms in (148, 152)
+
+    # Legacy libraries report a kernel but only implement the 148-SM grid.
+    monkeypatch.setattr(
+        torch.ops.trtllm, "fp8_block_gate_up_available", (lambda: True) if legacy else available
+    )
+    device = SimpleNamespace(major=10, minor=minor, multi_processor_count=sms)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: device)
     projection = object.__new__(Linear)
     nn.Module.__init__(projection)

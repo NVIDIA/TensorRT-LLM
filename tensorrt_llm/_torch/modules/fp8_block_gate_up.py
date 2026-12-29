@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Owned interleaved weights for the B300 block-FP8 Gate/Up epilogue."""
+"""Owned interleaved weights for the SM103 block-FP8 Gate/Up epilogue."""
 
 import torch
 from torch import nn
@@ -69,9 +69,17 @@ class Fp8BlockGateUp(nn.Module):
             log_gate_up_fallback(f"the weight has shape {tuple(weight.shape)} on {weight.device}")
             return
         properties = torch.cuda.get_device_properties(weight.device)
-        if (properties.major, properties.minor, properties.multi_processor_count) != (10, 3, 148):
+        try:
+            supported = (properties.major, properties.minor) == (10, 3) and available(
+                properties.multi_processor_count
+            )
+        except (RuntimeError, TypeError):
+            # Older builds only accept the no-argument query and cannot confirm the grid size.
+            log_gate_up_fallback("the library lacks the per-SM-count capability query")
+            return
+        if not supported:
             log_gate_up_fallback(
-                f"the device has SM{properties.major}{properties.minor} "
+                f"the build does not support SM{properties.major}{properties.minor} "
                 f"and {properties.multi_processor_count} SMs"
             )
             return
@@ -99,10 +107,10 @@ class Fp8BlockGateUp(nn.Module):
         self.scales.copy_(scales[permutation])
         self._weight_pointer, self._scale_pointer = weight.data_ptr(), scales.data_ptr()
         logger.debug(
-            f"B300 block-FP8 Gate/Up layout buffers: {self.weight.nbytes + self.scales.nbytes} bytes"
+            f"SM103 block-FP8 Gate/Up layout buffers: {self.weight.nbytes + self.scales.nbytes} bytes"
         )
         logger.info_once(
-            "B300 block-FP8 Gate/Up layout cache enabled. "
+            f"SM103 block-FP8 Gate/Up layout cache enabled for {properties.multi_processor_count} SMs. "
             f"{self.weight.nbytes + self.scales.nbytes} extra bytes per eligible projection",
             key="fp8_block_gate_up_cache",
         )
@@ -165,7 +173,7 @@ class Fp8BlockGateUp(nn.Module):
             return None
         output = torch.ops.trtllm.fp8_block_gate_up_swiglu(quant, scales, self.weight, self.scales)
         logger.info_once(
-            "B300 block-FP8 Gate/Up SwiGLU epilogue selected for eager prefill",
+            "SM103 block-FP8 Gate/Up SwiGLU epilogue selected for eager prefill",
             key="fp8_block_gate_up_runtime",
         )
         return output
