@@ -238,6 +238,73 @@ def test_u2_sleep_drains_before_clearing_caches_and_frees_vae_out_buf() -> None:
     assert "g" in pipe._runtime_state.ulysses_process_groups
 
 
+@pytest.mark.cpu_only
+def test_u2_tiled_vae_and_text_encoder_cleanup_clears_caches() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u2.components.tiled_vae import (
+        TiledAutoencoderKLMiniMaxH3,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u2.pipeline import (
+        MiniMaxH3Bf16Sm100U2Pipeline,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u2.runtime_state import (
+        U2RuntimeState,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u2.text_encoder_tp import (
+        MiniMaxH3TensorParallelTextEncoder,
+    )
+
+    vae = TiledAutoencoderKLMiniMaxH3.__new__(TiledAutoencoderKLMiniMaxH3)
+    vae._w5_stitch_streams = {torch.device("cpu"): MagicMock()}
+    vae._w5_blend_weight_cache = {("k",): (torch.zeros(1), torch.zeros(1))}
+    vae._w5_stitch_plan_cache = {("k",): object()}
+    vae._w5_tile_map_cache = {("k",): torch.zeros(1)}
+    vae._w5_recv_ring_cache = {("k",): (torch.zeros(1), torch.zeros(1))}
+    vae._w5_overlap_ring_cache = {("k",): (torch.zeros(1), torch.zeros(1))}
+    vae._w5_out_buf = torch.zeros(4)
+    vae._w5_out_buf_key = ("k",)
+    vae._w8_telem_bufs = (torch.zeros(4), torch.zeros(2, 4))
+    vae._w6_last_clip_events = [(object(), object())]
+    vae._w6_last_decode_events = (object(), object())
+    vae._w8_last_r0_wait_events = [object()]
+    vae._modules = {
+        "decoder": SimpleNamespace(_cached_rope_tables={"a": 1}, _cached_rope_tables_2d={"b": 2})
+    }
+
+    enc = MiniMaxH3TensorParallelTextEncoder.__new__(MiniMaxH3TensorParallelTextEncoder)
+    enc._positions_buf = torch.zeros(8, dtype=torch.int32)
+    enc._offsets_cache = {8: torch.zeros(2, dtype=torch.int32)}
+    enc._prewarmed_modes = {"eager"}
+
+    pipe = MiniMaxH3Bf16Sm100U2Pipeline.__new__(MiniMaxH3Bf16Sm100U2Pipeline)
+    torch.nn.Module.__init__(pipe)
+    pipe._runtime_state = U2RuntimeState()
+    pipe.vae = vae
+    pipe.text_encoder = enc
+    pipe.transformer = None
+    pipe._clear_u2_runtime_caches(preserve_topology=True)
+
+    assert not vae._w5_stitch_streams
+    assert not vae._w5_blend_weight_cache
+    assert not vae._w5_stitch_plan_cache
+    assert not vae._w5_tile_map_cache
+    assert not vae._w5_recv_ring_cache
+    assert not vae._w5_overlap_ring_cache
+    assert vae._w5_out_buf is None
+    assert vae._w5_out_buf_key is None
+    assert vae._w8_telem_bufs is None
+    assert vae._w6_last_clip_events is None
+    assert vae._w6_last_decode_events is None
+    assert vae._w8_last_r0_wait_events is None
+    assert not vae.decoder._cached_rope_tables
+    assert not vae.decoder._cached_rope_tables_2d
+    assert enc._positions_buf is None
+    assert not enc._offsets_cache
+    assert not enc._prewarmed_modes
+
+
 @pytest.mark.skipif(not _is_sm100(), reason="Requires SM100 CUDA")
 def test_u2_sm100_cuda_ops_parity_against_reference() -> None:
     torch.manual_seed(1)

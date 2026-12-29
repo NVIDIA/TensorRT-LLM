@@ -1286,7 +1286,7 @@ _compiled_rstd: dict[tuple[Any, ...], object] = {}
 
 
 def vae_gemm_res_w6_available() -> bool:
-    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() >= 100
+    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() in (100, 103)
 
 
 def vae_gemm_res_w6_shape_ok(in_features: int, out_features: int) -> bool:
@@ -1553,7 +1553,7 @@ def _static_supports_vae_gemm_res_ss_w6(
         and (bias is None or (bias.is_cuda and bias.device == inp.device))
         and _CUTE_DSL_AVAILABLE
         and torch.cuda.is_available()
-        and get_sm_version() >= 100
+        and get_sm_version() in (100, 103)
         and inp.dtype == torch.float16
         and weight.dtype == torch.float16
         and residual.dtype == torch.float32

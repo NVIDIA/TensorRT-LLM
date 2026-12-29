@@ -395,7 +395,7 @@ def resolve_vae_cublaslt_tactic(
     verified GB200 winning ``(tile, cluster, splitk)`` tuple, returning both the exact
     ``algo_data`` (8x uint64) and PyTorch ``Gemm_Cublaslt_*`` tactic string.
     """
-    if not torch.cuda.is_available() or get_sm_version() < 100:
+    if not torch.cuda.is_available() or get_sm_version() != 100:
         return None
     dev_idx = device.index if isinstance(device, torch.device) else int(device)
     if dev_idx is None:
@@ -800,7 +800,7 @@ def install_pinned_vae_projections(
     """
     if getattr(decoder, "_pinned_vae_projections_installed", False):
         return 0
-    if not torch.cuda.is_available() or get_sm_version() < 100:
+    if not torch.cuda.is_available() or get_sm_version() != 100:
         return 0
     if _load_cublaslt() is None:
         return 0

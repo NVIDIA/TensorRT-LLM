@@ -385,12 +385,26 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
         idx_b = b.index if b.index is not None else torch.cuda.current_device()
         return int(idx_a) == int(idx_b)
 
+    @staticmethod
+    def _clear_vae_decoder_rope_caches(vae: Any) -> None:
+        decoder = getattr(vae, "decoder", None) if vae is not None else None
+        if decoder is None:
+            return
+        for attr in ("_cached_rope_tables", "_cached_rope_tables_2d"):
+            cache = getattr(decoder, attr, None)
+            if isinstance(cache, dict):
+                cache.clear()
+
     def _release_attention_runtimes(self) -> None:
         rt_state = getattr(self, "_runtime_state", None)
         with u4_runtime_state_context(rt_state) if rt_state is not None else nullcontext():
             super()._release_attention_runtimes()
-            if self.vae is not None and hasattr(self.vae, "cleanup"):
-                self.vae.cleanup()
+            if rt_state is not None:
+                rt_state.cleanup(preserve_topology=True)
+            if self.vae is not None:
+                if hasattr(self.vae, "cleanup"):
+                    self.vae.cleanup(clear_compiled=False)
+                self._clear_vae_decoder_rope_caches(self.vae)
             if self.audio_vae is not None:
                 cleanup_audio_vae_graphs(self.audio_vae)
             if getattr(self, "text_encoder", None) is not None and hasattr(
@@ -400,8 +414,6 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
             invalidate_adaln_plan_cache(getattr(self, "transformer", None))
             self._release_h2d_staging_buffers()
             self._release_randn_buffers()
-            if rt_state is not None:
-                rt_state.cleanup(preserve_topology=True)
             self._audio_decode_stream = None
 
     def sleep(self) -> None:
@@ -417,9 +429,22 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
     def cleanup(self) -> None:
         rt_state = getattr(self, "_runtime_state", None)
         with u4_runtime_state_context(rt_state) if rt_state is not None else nullcontext():
+            if (
+                self.device.type == "cuda"
+                and torch.cuda.is_available()
+                and torch.cuda.is_initialized()
+            ):
+                torch.cuda.synchronize(self.device)
+            executor = getattr(self, "_rng_executor", None)
+            if executor is not None:
+                executor.shutdown(wait=True)
+                self._rng_executor = None
+            if rt_state is not None:
+                rt_state.cleanup(preserve_topology=False)
             if self.vae is not None:
                 if hasattr(self.vae, "cleanup"):
-                    self.vae.cleanup()
+                    self.vae.cleanup(clear_compiled=True)
+                self._clear_vae_decoder_rope_caches(self.vae)
                 cleanup_vae_caches(self.vae)
             if self.audio_vae is not None:
                 cleanup_audio_vae_graphs(self.audio_vae)
@@ -431,14 +456,8 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
             invalidate_adaln_plan_cache(getattr(self, "transformer", None))
             self._release_h2d_staging_buffers()
             self._release_randn_buffers()
-            executor = getattr(self, "_rng_executor", None)
-            if executor is not None:
-                executor.shutdown(wait=True)
-                self._rng_executor = None
             cleanup_ulysses_p2p_workspaces()
             cleanup_flashinfer_cute_sdpa_caches()
-            if rt_state is not None:
-                rt_state.cleanup()
             self._audio_decode_stream = None
             super().cleanup()
 

@@ -1100,6 +1100,39 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         self._w8_prev_decode_was_warm = False
         self._w8_decode_calls = 0
 
+    def cleanup(self) -> None:
+        """Synchronize stitch streams and release cached Video VAE GPU buffers, events, and tables."""
+        streams = getattr(self, "_w5_stitch_streams", None)
+        if isinstance(streams, dict):
+            if torch.cuda.is_available() and torch.cuda.is_initialized():
+                for stream in list(streams.values()):
+                    if stream is not None and hasattr(stream, "synchronize"):
+                        stream.synchronize()
+            streams.clear()
+        for attr in (
+            "_w5_blend_weight_cache",
+            "_w5_stitch_plan_cache",
+            "_w5_tile_map_cache",
+            "_w5_recv_ring_cache",
+            "_w5_overlap_ring_cache",
+        ):
+            cache = getattr(self, attr, None)
+            if isinstance(cache, dict):
+                cache.clear()
+        self._w5_out_buf = None
+        self._w5_out_buf_key = None
+        self._w8_telem_bufs = None
+        self._w6_last_clip_events = None
+        self._w6_last_decode_events = None
+        self._w8_last_r0_wait_events = None
+        decoder = getattr(self, "decoder", None)
+        if decoder is not None:
+            for attr in ("_cached_rope_tables", "_cached_rope_tables_2d"):
+                cache = getattr(decoder, attr, None)
+                if isinstance(cache, dict):
+                    cache.clear()
+        self.reset_w8_adaptive_state()
+
     def _collect_local_prev_vae_telemetry(self, rank: int) -> tuple[int, int, int]:
         """Extract ``(clean_tile_us, audio_extra_us, audio_flag)`` from completed previous decode events.
 
@@ -1425,18 +1458,17 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         # Default when Rank 1 runs Audio VAE concurrently on Clip 0: shift 1 tile
         # from Rank 1 to Rank 0 on Clip 0 only (`15,13;14,14` -> 99/97 tiles across
         # 7 clips), equalizing Clip 0 without unbalancing Clips 1..end.
-        if True:
-            audio_rank = self._resolve_effective_audio_rank()
-            if audio_rank == 1 and num_chunks >= 2 and num_tiles >= 4:
-                default_splits = _parse_tile_split_spec(
-                    "audio_clip0_15_13", num_tiles, num_chunks, count
-                )
-                if default_splits is not None:
-                    self.last_adaptive_meta = {
-                        "mode": "default_b0_clip0_15_13",
-                        "audio_rank": audio_rank,
-                    }
-                    return default_splits
+        audio_rank = self._resolve_effective_audio_rank()
+        if audio_rank == 1 and num_chunks >= 2 and num_tiles >= 4:
+            default_splits = _parse_tile_split_spec(
+                "audio_clip0_15_13", num_tiles, num_chunks, count
+            )
+            if default_splits is not None:
+                self.last_adaptive_meta = {
+                    "mode": "default_b0_clip0_15_13",
+                    "audio_rank": audio_rank,
+                }
+                return default_splits
 
         raw_shifts = [0] * num_chunks
         max_pos_shift = max(0, min(count - base_n1, base_n0 - 1))

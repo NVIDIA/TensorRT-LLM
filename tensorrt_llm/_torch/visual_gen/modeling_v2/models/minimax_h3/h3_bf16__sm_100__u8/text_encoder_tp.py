@@ -422,6 +422,7 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
                 layer._invalidate_fast_cache()
         self._positions_cache = None
         self._offsets_cache.clear()
+        self._offsets_pinned_pool = None
         self._fast_workspaces.clear()
 
     @classmethod

@@ -810,7 +810,7 @@ def get_cublaslt_lib() -> _CublasLtLib | None:
 def cublaslt_pinned_bf16_available() -> bool:
     """Return True when SM100+ CUDA and ``libcublasLt.so`` are ready."""
     return bool(
-        torch.cuda.is_available() and _get_sm_version() >= 100 and get_cublaslt_lib() is not None
+        torch.cuda.is_available() and _get_sm_version() == 100 and get_cublaslt_lib() is not None
     )
 
 

@@ -498,7 +498,7 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
             self._audio_wave_done_event = prev_event
             self._audio_overlap_state = prev_state
 
-    def cleanup(self) -> None:
+    def cleanup(self, *, clear_compiled: bool = True) -> None:
         """Release private Video VAE CUDA graphs, pool handles, capture stream, and stitch LUTs."""
         cg_cache = getattr(self, "_vae_cg_cache", None)
         if cg_cache is not None:
@@ -512,7 +512,8 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         if plans is not None:
             plans.clear()
         self._pending_tile_calib = None
-        cleanup_vae_attention_caches()
+        if clear_compiled:
+            cleanup_vae_attention_caches()
 
     def configure_parallel(self, group: dist.ProcessGroup | None = None) -> None:
         """Enable tile parallelism using the loaded VAE's spatial geometry."""

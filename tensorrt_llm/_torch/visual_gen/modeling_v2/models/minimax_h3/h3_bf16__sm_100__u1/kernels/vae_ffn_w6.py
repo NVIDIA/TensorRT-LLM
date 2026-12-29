@@ -1257,7 +1257,7 @@ _compiled: dict[tuple[Any, ...], object] = {}
 
 
 def vae_ffn_w6_available() -> bool:
-    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() >= 100
+    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() in (100, 103)
 
 
 def vae_ffn_w6_shape_ok(

@@ -47,7 +47,6 @@ from ..kernels.fmha_delegation import (
     mark_fmha_warmup_calibrated_skipped,
     prewarm_fmha_delegation_for_locked_group,
     summarize_warmup_fmha_ms,
-    update_hot_calibrated_fmha_times,
 )
 from ..kernels.ulysses_p2p_scatter import set_hot_timing_recorder
 from ..ops.dit_attn_cute import pr24441_2cta_attn_enabled
@@ -2494,18 +2493,6 @@ class H3SequenceSharder:
                 and all(t > 0.0 and math.isfinite(t) for t in seg2_all)
                 and (max(seg2_all) / min(seg2_all)) <= 2.0
             )
-            hot_fmha_ms = (
-                update_hot_calibrated_fmha_times(
-                    group_name=cache_key,
-                    world_size=self.size,
-                    rank=self.rank,
-                    seg2_ms=seg2_all,
-                    includes_out_scatter=True,
-                )
-                if valid_s2
-                else None
-            )
-
             valid_s1 = (
                 rec.shard_rows is not None
                 and len(rec.shard_rows) == self.size
@@ -2525,7 +2512,7 @@ class H3SequenceSharder:
             hot_rates = infer_hot_rank_rates_from_timings(
                 rec.shard_rows,
                 seg1_all,
-                hot_fmha_ms if hot_fmha_ms is not None else (seg2_all if valid_s2 else None),
+                seg2_all if valid_s2 else None,
             )
 
             ema_alpha = max(

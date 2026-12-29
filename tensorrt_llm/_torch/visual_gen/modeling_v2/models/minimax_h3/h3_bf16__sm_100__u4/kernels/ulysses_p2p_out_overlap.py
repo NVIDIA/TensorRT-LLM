@@ -1096,7 +1096,7 @@ def prewarm_p2p_output_overlap_kernels(
         not _CUTE_DSL_AVAILABLE
         or device.type != "cuda"
         or not torch.cuda.is_available()
-        or get_sm_version() < 100
+        or get_sm_version() not in (100, 103)
     ):
         return get_compiled_cute_kernel_counts()
 
@@ -1228,7 +1228,7 @@ def _launch_tail_v8_or_fallback(
         and head_dim == OVERLAP_HEAD_DIM
         and out.is_cuda
         and out.dtype == torch.bfloat16
-        and get_sm_version() >= 100
+        and get_sm_version() in (100, 103)
     ):
         if (
             out.data_ptr() % 32 != 0

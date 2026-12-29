@@ -13,23 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Target-local kernel: u8 8-rank ragged-delegation CE/P2P attention scatter coordinator.
 # Target-local kernel: specialized for 8-GPU (Ulysses=8) SM100 BF16 ragged-delegation / direct-P2P path.
 
-"""Copy-Engine overlapped Ulysses P2P scatter and QKV->2-CTA-Attn->Out op.
-
-Default configuration :
-  - Fix #1 (default ON): Safe cluster-uniform Pass-1 early-exit + adaptive per-head MUFU.EX2 shift.
-  - Fix #2 shared-only (default ON): Single-pass 7-head certification shared across the 5+2 CE
-            overlap split; fused QKV norm trailer disabled by default so stock H3QkvP2PCute runs
-            bit-for-bit identical to baseline with zero QKV epilogue tax (-9.9 us/L).
-  - Fix #3 (default OFF): Opt-in 2-CTA ragged delegation via H3_PR24441_DELEG_ENABLE=1.
-  - Coexists cleanly with H3AsymShard SwPowerCap alpha=0.60 warmup calibration (Steps 10..44).
-"""
+"""Copy-Engine overlapped Ulysses P2P scatter and QKV->2-CTA-Attn->Out op."""
 
 from __future__ import annotations
 
-import array
+import contextlib
 import ctypes
 import math
 from dataclasses import dataclass
@@ -37,7 +27,6 @@ from typing import Optional
 
 import torch
 
-from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.logger import logger
 
 from ..ops.dit_attn_cute import (
@@ -62,7 +51,6 @@ from .dit_attn_cute import (
     r5_ragged_inline_exact_enabled,
 )
 from .fmha_delegation import (
-    dit_attn_2cta_deleg_ce_overlap_enabled,
     get_active_fmha_delegation_plan,
     hot_fmha_record_end,
     hot_fmha_record_start,
@@ -383,72 +371,6 @@ def _get_ce_state(device: torch.device) -> _CeScatterState:
     return state
 
 
-_CE_INT32_ARRAY_CODE = "i" if array.array("i").itemsize == 4 else "l"
-_CE_REM_PINNED_RING_SLOTS = 4
-
-
-def _stage_int32_vector(values: list[int], device: torch.device) -> torch.Tensor:
-    total_len = len(values)
-    if total_len == 0:
-        return torch.empty(0, dtype=torch.int32, device=device)
-    packed_values = array.array(_CE_INT32_ARRAY_CODE, values)
-    src_view = torch.frombuffer(packed_values, dtype=torch.int32)
-    if device.type == "cuda" and torch.cuda.is_available():
-        rt = ensure_u8_runtime_state()
-        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-        ring_entry = rt.ce_rem_pinned_rings.get(int(dev_idx))
-        if ring_entry is None:
-            ring_slots: list[torch.Tensor | None] = [None] * _CE_REM_PINNED_RING_SLOTS
-            ring_cursor = 0
-        else:
-            ring_slots, ring_cursor = ring_entry
-        slot_idx = ring_cursor % _CE_REM_PINNED_RING_SLOTS
-        host_slot = ring_slots[slot_idx]
-        if host_slot is None or int(host_slot.numel()) < total_len:
-            host_slot = torch.empty(
-                max(512, total_len), dtype=torch.int32, pin_memory=prefer_pinned()
-            )
-            ring_slots[slot_idx] = host_slot
-        rt.ce_rem_pinned_rings[int(dev_idx)] = (ring_slots, ring_cursor + 1)
-        host_slice = host_slot.narrow(0, 0, total_len)
-        host_slice.copy_(src_view)
-        out_dev = torch.empty(total_len, dtype=torch.int32, device=device)
-        out_dev.copy_(host_slice, non_blocking=True)
-        return out_dev
-    return src_view.clone().to(device=device)
-
-
-def _get_cached_deleg_rem_meta(
-    rem_tasks,
-    *,
-    eff_valid_seq: int,
-    device: torch.device,
-) -> tuple[torch.Tensor, int]:
-    """Return cached ``(rem_meta_dev, max_rows)`` for tail slice scatter."""
-    rt = ensure_u8_runtime_state()
-    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    sig = tuple(
-        (int(t.global_head), int(t.q_lo), int(t.q_hi), int(t.q_base_tok)) for t in rem_tasks
-    )
-    key = (dev_idx, int(eff_valid_seq), sig)
-    cached = rt.deleg_rem_meta_cache.get(key)
-    if cached is not None:
-        return cached
-    rem_meta: list[int] = []
-    max_rows = 0
-    for gh, q_lo, q_hi, q_base_tok in sig:
-        is_tail = 1 if q_hi == eff_valid_seq else 0
-        rem_meta.extend([gh, q_lo, q_hi, q_base_tok, is_tail])
-        rows = q_hi - q_lo
-        if rows > max_rows:
-            max_rows = rows
-    with torch.inference_mode(False):
-        rem_meta_dev = _stage_int32_vector(rem_meta, device)
-    entry = (rem_meta_dev, max_rows)
-    rt.deleg_rem_meta_cache[key] = entry
-    return entry
-
-
 _MAX_TRACKED_WEIGHT_BLOCKS = 64
 
 
@@ -477,10 +399,18 @@ def cleanup_ce_scatter_states() -> None:
     rt = get_u8_runtime_state()
     if rt is None:
         return
+    if torch.cuda.is_available() and torch.cuda.is_initialized():
+        for ce in list(rt.ce_states.values()):
+            if hasattr(ce, "synchronize"):
+                with contextlib.suppress(RuntimeError, OSError):
+                    ce.synchronize()
+            for s_attr in ("ce_stream", "stream", "aux_stream"):
+                st_obj = getattr(ce, s_attr, None)
+                if st_obj is not None and hasattr(st_obj, "synchronize"):
+                    with contextlib.suppress(RuntimeError, OSError):
+                        st_obj.synchronize()
     rt.ce_states.clear()
-    rt.deleg_rem_meta_cache.clear()
     rt.r4_ws_preflight_cache.clear()
-    rt.ce_rem_pinned_rings.clear()
     rt.weight_ptr_to_block_idx.clear()
 
 
@@ -978,153 +908,6 @@ def dit_attn_ce_scatter_forward(
     return ws.local_bf16[elem_offset : elem_offset + n_elems].view(1, local_rows, eff_full_heads, D)
 
 
-def _dit_attn_deleg_ce_scatter_forward(
-    q_rag: torch.Tensor,
-    k_rag: torch.Tensor,
-    v_rag: torch.Tensor,
-    *,
-    ws,
-    plan,
-    shard_rows: tuple[int, ...],
-    local_rows: int,
-    fused_norm_partials: torch.Tensor | None = None,
-    rank_m_tiles: torch.Tensor | None = None,
-    on_before_barrier: object = None,
-) -> torch.Tensor | None:
-    """Option-Z: 5+2 Copy-Engine overlap inside delegated 2-CTA ragged mode (H3_PR24441_DELEG_CE_OVERLAP=1).
-
-    Prefix tasks ``0..ce_prefix-1`` (full native heads) DMA over Copy Engine during Call 2;
-    remaining tasks ``ce_prefix..B_r-1`` scatter via Triton deleg-slices kernel. 100% write-once.
-    """
-    if not _CUDART.available or not _TRITON_AVAILABLE:
-        return None
-    eff_tail = pr24441_ce_tail_heads()
-    ce_prefix = HEADS_PER_RANK - eff_tail
-    if (
-        ce_prefix <= 0
-        or len(plan.local_tasks) < ce_prefix
-        or plan.dit_2cta_table_call1_dev is None
-        or plan.dit_2cta_table_call2_dev is None
-        or plan.dit_2cta_call1_clusters <= 0
-        or plan.dit_2cta_call2_clusters <= 0
-    ):
-        return None
-    eff_valid_seq = plan.valid_seq_len
-    for idx in range(ce_prefix):
-        t = plan.local_tasks[idx]
-        if (
-            t.global_head != ws.rank * HEADS_PER_RANK + idx
-            or t.q_lo != 0
-            or t.q_hi != eff_valid_seq
-        ):
-            return None
-
-    from .ulysses_p2p_scatter import _ulysses_p2p_out_deleg_slices_kernel
-
-    ce_state = _get_ce_state(q_rag.device)
-    compute_stream = torch.cuda.current_stream(q_rag.device)
-    slot_holder: list[tuple[int, torch.Tensor, int]] = []
-    ce_error: list[Exception] = []
-
-    def _between_deleg(o_rag_buf: torch.Tensor) -> None:
-        slot, peer_ptrs, elem_offset = ws.next_out_slot()
-        slot_holder.append((slot, peer_ptrs, elem_offset))
-        plans = plan_peer_row_slices(shard_rows, eff_valid_seq, eff_valid_seq)
-        dpitch = NUM_HEADS * D * 2
-        spitch = D * 2
-        width = D * 2
-        out_slot_byte_off = 2 * ws.qkv_slot_bytes + slot * ws.out_slot_bytes
-        o_base = o_rag_buf.data_ptr()
-        ce_stream = ce_state.ce_stream
-        ce_stream_ptr = int(ce_stream.cuda_stream)
-        ce_state.first_ready_event.record(compute_stream)
-        ce_stream.wait_event(ce_state.first_ready_event)
-        o_rag_buf.record_stream(ce_stream)
-        try:
-            for peer in ring_peer_order(ws.rank, WORLD_SIZE):
-                p_plan = plans[peer]
-                peer_slot_base = ws.peer_bufs[peer].data_ptr() + out_slot_byte_off
-                for idx in range(ce_prefix):
-                    t = plan.local_tasks[idx]
-                    dst_h_off = t.global_head * D * 2
-                    if p_plan.main_rows > 0:
-                        _CUDART.memcpy2d_async(
-                            peer_slot_base + p_plan.main_dst_row * dpitch + dst_h_off,
-                            dpitch,
-                            o_base + (t.q_base_tok + p_plan.main_src_row) * spitch,
-                            spitch,
-                            width,
-                            p_plan.main_rows,
-                            ce_stream_ptr,
-                        )
-                    if p_plan.pad_rows > 0:
-                        _CUDART.memset2d_async(
-                            peer_slot_base + p_plan.pad_dst_row * dpitch + dst_h_off,
-                            dpitch,
-                            0,
-                            width,
-                            p_plan.pad_rows,
-                            ce_stream_ptr,
-                        )
-        except (RuntimeError, OSError, ctypes.ArgumentError) as exc:
-            ce_error.append(exc)
-        finally:
-            ce_state.ce_done_event.record(ce_stream)
-
-    cache = get_default_dit_attn_cute_cache()
-    o_rag = cache.forward_ragged(
-        q_rag,
-        k_rag,
-        v_rag,
-        plan=plan,
-        fused_norm_partials=fused_norm_partials,
-        rank_m_tiles=rank_m_tiles,
-        between=_between_deleg,
-        use_ce_split=True,
-    )
-    slot, peer_ptrs, elem_offset = slot_holder[0]
-    peer_rows_dev, peer_offsets_dev, cached_max = ws.get_peer_shard_meta(shard_rows)
-    out_rag_2d = o_rag.view(plan.local_total_q, D)
-    s_padded = sum(shard_rows)
-
-    if ce_error:
-        compute_stream.wait_event(ce_state.ce_done_event)
-    rem_start = 0 if ce_error else ce_prefix
-    rem_tasks = plan.local_tasks[rem_start:]
-    if rem_tasks:
-        rem_meta_dev, max_rows = _get_cached_deleg_rem_meta(
-            rem_tasks, eff_valid_seq=eff_valid_seq, device=q_rag.device
-        )
-        block_m = 16
-        tail_pad = max(0, s_padded - eff_valid_seq)
-        max_ov = min(cached_max, max_rows + tail_pad)
-        if max_ov > 0:
-            grid = (WORLD_SIZE, len(rem_tasks), (max_ov + block_m - 1) // block_m)
-            _ulysses_p2p_out_deleg_slices_kernel[grid](
-                out_rag_2d,
-                peer_ptrs,
-                peer_rows_dev,
-                peer_offsets_dev,
-                rem_meta_dev,
-                ws.rank,
-                s_padded,
-                WORLD=WORLD_SIZE,
-                H_FULL=NUM_HEADS,
-                D=D,
-                BLOCK_M=block_m,
-                num_warps=4,
-            )
-
-    compute_stream.wait_event(ce_state.ce_done_event)
-    if callable(on_before_barrier):
-        on_before_barrier()
-    _hot_timing_out_pre_barrier(q_rag.device)
-    ws.handle.barrier(channel=2 + slot, timeout_ms=_DEFAULT_TIMEOUT_MS)
-    _hot_timing_out_post_barrier(q_rag.device)
-    n_elems = local_rows * NUM_HEADS * D
-    return ws.local_bf16[elem_offset : elem_offset + n_elems].view(1, local_rows, NUM_HEADS, D)
-
-
 @torch.library.custom_op(
     "trtllm::minimax_h3_v2_ulysses_qkv_dit_attn_out_p2p_u8",
     mutates_args=(),
@@ -1314,31 +1097,6 @@ def h3_ulysses_qkv_dit_attn_out_p2p(
             )
             fused_partials = None
             rank_m_tiles = None
-            if dit_attn_2cta_deleg_ce_overlap_enabled():
-                hot_fmha_record_start(x.device)
-                rec_end = [False]
-
-                def _end_deleg_timer() -> None:
-                    if not rec_end[0]:
-                        rec_end[0] = True
-                        hot_fmha_record_end(x.device, exec_ctx)
-
-                ce_deleg_out = _dit_attn_deleg_ce_scatter_forward(
-                    q_rag,
-                    k_rag,
-                    v_rag,
-                    ws=ws,
-                    plan=deleg_plan,
-                    shard_rows=shard_rows,
-                    local_rows=local_rows,
-                    fused_norm_partials=fused_partials,
-                    rank_m_tiles=rank_m_tiles,
-                    on_before_barrier=_end_deleg_timer,
-                )
-                if ce_deleg_out is not None:
-                    _end_deleg_timer()
-                    return ce_deleg_out
-
             hot_fmha_record_start(x.device)
             o_rag = cache.forward_ragged(
                 q_rag,
@@ -1768,7 +1526,6 @@ __all__ = [
     "PeerRowSlicePlan",
     "cleanup_ce_scatter_states",
     "dit_attn_ce_scatter_forward",
-    "dit_attn_2cta_deleg_ce_overlap_enabled",
     "h3_dit_attn_ce_out_p2p",
     "h3_ulysses_qkv_dit_attn_out_p2p",
     "plan_peer_row_slices",

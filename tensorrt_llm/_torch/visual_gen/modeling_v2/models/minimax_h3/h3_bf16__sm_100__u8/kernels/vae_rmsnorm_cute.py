@@ -74,7 +74,7 @@ def vae_extra_fusions_enabled() -> bool:
 
 @lru_cache(maxsize=8)
 def _is_sm100_device(idx: int) -> bool:
-    return torch.cuda.get_device_capability(idx)[0] >= 10
+    return tuple(torch.cuda.get_device_capability(idx)) in ((10, 0), (10, 3))
 
 
 def vae_rmsnorm_cute_available(device: torch.device | None = None) -> bool:

@@ -72,9 +72,8 @@ def gemm_gated_res_w5_available(device: torch.device | None = None) -> bool:
     if device is not None:
         if device.type != "cuda":
             return False
-        major, minor = torch.cuda.get_device_capability(device)
-        return major * 10 + minor >= 100
-    return get_sm_version() >= 100
+        return tuple(torch.cuda.get_device_capability(device)) in ((10, 0), (10, 3))
+    return get_sm_version() in (100, 103)
 
 
 _CUTE_DSL_AVAILABLE = False

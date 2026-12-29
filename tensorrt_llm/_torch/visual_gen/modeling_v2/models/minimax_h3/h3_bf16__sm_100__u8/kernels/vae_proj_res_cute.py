@@ -1200,7 +1200,7 @@ _compiled_norm = {}
 
 def vae_proj_res_cute_available() -> bool:
     """Return True when SM100+ Video VAE CuTe-DSL projection+residual+partial_sq kernels can run."""
-    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() >= 100
+    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() in (100, 103)
 
 
 def vae_proj_res_cute_shape_ok(weight_shape: tuple[int, ...], in_features: int) -> bool:
@@ -1471,7 +1471,7 @@ def vae_proj_res_sumsq_cute(
         and scale.shape[0] == N_DIM
         and vae_proj_res_cute_shape_ok(tuple(weight.shape), int(a_2d.shape[1]))
         and bias_ok
-        and torch.cuda.get_device_capability(a.device)[0] >= 10
+        and tuple(torch.cuda.get_device_capability(a.device)) in ((10, 0), (10, 3))
     ):
         a_c = _ensure_aligned_contiguous(a_2d, align=256)
         w_c = _ensure_aligned_contiguous(weight, align=256)
@@ -1536,7 +1536,7 @@ def vae_rmsnorm_from_partial_sq_cute(
         and sum_sq.shape == (rows, N_PARTIALS)
         and weight.ndim == 1
         and weight.shape[0] == N_DIM
-        and torch.cuda.get_device_capability(x1.device)[0] >= 10
+        and tuple(torch.cuda.get_device_capability(x1.device)) in ((10, 0), (10, 3))
     ):
         x1_c = _ensure_aligned_contiguous(x1_2d, align=32)
         ss_c = _ensure_aligned_contiguous(sum_sq, align=32)

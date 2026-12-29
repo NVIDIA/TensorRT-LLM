@@ -1573,9 +1573,8 @@ def gemm_gated_res_cute_available(device: torch.device | None = None) -> bool:
     if device is not None:
         if device.type != "cuda":
             return False
-        major, _ = torch.cuda.get_device_capability(device)
-        return major >= 10
-    return get_sm_version() >= 100
+        return tuple(torch.cuda.get_device_capability(device)) in ((10, 0), (10, 3))
+    return get_sm_version() in (100, 103)
 
 
 def gemm_gated_res_cute_shape_ok(weight_shape: tuple[int, ...], in_features: int) -> bool:
@@ -1927,7 +1926,7 @@ def _exec_gated_res_2d(
         and gate.dtype == torch.bfloat16
         and idx.dtype in (torch.int32, torch.int64)
         and gemm_gated_res_cute_shape_ok(weight.shape, x.shape[1])
-        and torch.cuda.get_device_capability(x.device)[0] >= 10
+        and tuple(torch.cuda.get_device_capability(x.device)) in ((10, 0), (10, 3))
     ):
         if x.shape[1] == TO_OUT_K_DIM:
             from .gemm_gated_res_w5 import gemm_gated_res_w5_available, h3_gemm_gated_res_w5

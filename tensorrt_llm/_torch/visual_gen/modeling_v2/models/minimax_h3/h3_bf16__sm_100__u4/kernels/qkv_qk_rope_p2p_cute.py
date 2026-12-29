@@ -1278,7 +1278,7 @@ def _coordinate_qkv_p2p_compile(
 
 def qkv_qk_rope_p2p_cute_available() -> bool:
     """Return True when the SM100+ CuTe-DSL fused QKV+QK-Norm+RoPE+P2P kernel can run."""
-    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() >= 100
+    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() in (100, 103)
 
 
 def _get_compiled(
@@ -1405,7 +1405,7 @@ def prewarm_qkv_qk_rope_p2p_cute(
         not _CUTE_DSL_AVAILABLE
         or device.type != "cuda"
         or not torch.cuda.is_available()
-        or torch.cuda.get_device_capability(device)[0] < 10
+        or tuple(torch.cuda.get_device_capability(device)) not in ((10, 0), (10, 3))
     ):
         return len(_cache)
     ws_int = int(world_size)
@@ -1530,7 +1530,7 @@ def qkv_qk_rope_p2p_cute(
         and weight_k.shape == (HEAD_DIM,)
         and cos.shape == (seq_len, ROT)
         and sin.shape == (seq_len, ROT)
-        and torch.cuda.get_device_capability(x.device)[0] >= 10
+        and tuple(torch.cuda.get_device_capability(x.device)) in ((10, 0), (10, 3))
     ):
         eff_row_offset = int(row_offset) if row_offset >= 0 else ws.rank * seq_len
         if eff_row_offset < 0 or eff_row_offset + seq_len > eff_s_total:
@@ -1712,7 +1712,7 @@ def _run_qkv_qk_rope_p2p_split_impl(
         and weight_k.shape == (HEAD_DIM,)
         and cos.shape == (seq_len, ROT)
         and sin.shape == (seq_len, ROT)
-        and torch.cuda.get_device_capability(x.device)[0] >= 10
+        and tuple(torch.cuda.get_device_capability(x.device)) in ((10, 0), (10, 3))
     ):
         eff_row_offset = int(row_offset) if row_offset >= 0 else ws.rank * seq_len
         if eff_row_offset < 0 or eff_row_offset + seq_len > eff_s_total:

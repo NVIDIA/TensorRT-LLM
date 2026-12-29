@@ -274,10 +274,6 @@ def deamplify_powercap_uniform_times(
     return tuple(t * scale for t in raw_eq)
 
 
-def fmha_delegation_hot_cal_enabled() -> bool:
-    return False
-
-
 def fmha_delegation_exec_mode() -> str:
     return "ragged"
 
@@ -2192,10 +2188,6 @@ def lock_warmup_calibrated_fmha_times(
         return None
     if not force and not fmha_delegation_warmup_cal_enabled():
         return None
-    if None is not None:
-        return None
-    if None is not None:
-        return None
 
     key_name = group_name or "default"
     cache_key = (key_name, int(world_size))
@@ -2455,123 +2447,6 @@ def mark_fmha_warmup_calibrated_skipped(group_name: str, world_size: int) -> Non
     )
 
 
-def update_hot_calibrated_fmha_times(
-    *,
-    group_name: str,
-    world_size: int,
-    seg2_ms: Sequence[float],
-    rank: int = 0,
-    includes_out_scatter: bool = True,
-    cta_allocation: Sequence[int] | None = None,
-    valid_seq_len: int | None = None,
-    num_heads: int | None = None,
-    num_sms: int | None = None,
-    alloc_mode: str | None = None,
-    wave_beta: float | None = None,
-    force: bool = False,
-) -> tuple[float, ...] | None:
-    """Update cached FMHA calibration times ONCE from Request-0 hot steady-state timings.
-
-    Designed for zero-overhead invocation from ``H3SequenceSharder.finalize_hot_calibration_request``
-    (reusing its existing Request-0 Segment-2 all-gather with zero extra CUDA events or syncs)
-    as well as from standalone ``finalize_hot_fmha_calibration_request``.
-
-    Evicts stale cold-calibrated plans for ``group_name`` from ``fmha_plan_cache`` so subsequent
-    timed requests (``V00..V19``) immediately resolve optimal hot steady-state CTA plans with
-    zero Dynamo recompiles. Returns the uniform-CTA-equivalent hot FMHA times (ms), or ``None``
-    when hot calibration is disabled/overridden or input timings fail sanity checks.
-    """
-    if not fmha_delegation_enabled() or not fmha_delegation_hot_cal_enabled():
-        return None
-    if None is not None:
-        return None
-    if None is not None:
-        return None
-
-    key_name = group_name or "default"
-    cache_key = (key_name, int(world_size))
-    if not force and cache_key in ensure_u8_runtime_state().hot_calibrated_fmha_groups:
-        return ensure_u8_runtime_state().calibrated_fmha_times.get(cache_key)
-
-    valid = (
-        len(seg2_ms) == world_size
-        and world_size >= 2
-        and all(math.isfinite(float(t)) and float(t) > 0.0 for t in seg2_ms)
-        and (max(float(t) for t in seg2_ms) / min(float(t) for t in seg2_ms)) <= 2.0
-    )
-    # Lock collectively across all ranks so measured requests never oscillate or re-trigger.
-    ensure_u8_runtime_state().hot_calibrated_fmha_groups.add(cache_key)
-    clear_fmha_request_scope_cache()
-    if not valid:
-        if rank == 0:
-            logger.warning(
-                f"H3FmhaDelegation[{key_name}]: hot steady-state calibration skipped "
-                f"(invalid seg2_ms={list(seg2_ms)}); retaining cold startup times."
-            )
-        return ensure_u8_runtime_state().calibrated_fmha_times.get(cache_key)
-
-    ctx = ensure_u8_runtime_state().fmha_last_exec_ctx.get(cache_key)
-    eff_ctas = (
-        tuple(int(c) for c in cta_allocation)
-        if cta_allocation is not None
-        else (ctx.cta_allocation if ctx is not None else None)
-    )
-    eff_seq = (
-        int(valid_seq_len)
-        if valid_seq_len is not None
-        else (ctx.valid_seq_len if ctx is not None else None)
-    )
-    eff_heads = (
-        int(num_heads)
-        if num_heads is not None
-        else (ctx.num_heads if ctx is not None else _DEFAULT_NUM_HEADS)
-    )
-    eff_sms = int(num_sms) if num_sms is not None else (ctx.num_sms if ctx is not None else 152)
-    eff_mode = (
-        str(alloc_mode)
-        if alloc_mode is not None
-        else (ctx.alloc_mode if ctx is not None else fmha_delegation_alloc_mode())
-    )
-    eff_beta = (
-        float(wave_beta)
-        if wave_beta is not None
-        else (ctx.wave_beta if ctx is not None else _policy_wave_beta())
-    )
-
-    hot_times = invert_hot_fmha_times_ms(
-        seg2_ms,
-        cta_allocation=eff_ctas,
-        valid_seq_len=eff_seq,
-        num_heads=eff_heads,
-        num_sms=eff_sms,
-        tile_m=ctx.tile_m if ctx is not None else FMHA_TILE_M,
-        wave_beta=eff_beta,
-        alloc_mode=eff_mode,
-        includes_out_scatter=includes_out_scatter,
-        per_rank_ce_heads=ctx.per_rank_ce_heads if ctx is not None else None,
-    )
-
-    prior = ensure_u8_runtime_state().calibrated_fmha_times.get(cache_key)
-    ensure_u8_runtime_state().calibrated_fmha_times[cache_key] = hot_times
-
-    evicted_plans = _evict_group_plan_cache(key_name, int(world_size))
-
-    if rank == 0:
-        t_min, t_max = min(hot_times), max(hot_times)
-        spread_pct = 100.0 * (t_max - t_min) / max(t_min, 1e-6)
-        raw_fmt = [round(float(t), 4) for t in seg2_ms]
-        hot_fmt = [round(t, 4) for t in hot_times]
-        prior_fmt = [round(t, 4) for t in prior] if prior is not None else []
-        cta_fmt = list(eff_ctas) if eff_ctas is not None else "uniform"
-        logger.info(
-            f"H3FmhaDelegation[{key_name}]: hot steady-state calibrated "
-            f"(req0_S={eff_seq}, req0_CTAs={cta_fmt}, out_sub={includes_out_scatter}, "
-            f"raw_ms={raw_fmt}, cold_ms={prior_fmt} -> hot_ms={hot_fmt}, "
-            f"spread={spread_pct:.2f}%, evicted_plans={evicted_plans})."
-        )
-    return hot_times
-
-
 def _evict_group_plan_cache(key_name: str, world_size: int) -> int:
     """Evict both legacy 1-CTA and R5 2-CTA delegation plans for ``(key_name, world_size)``."""
     eff_ws = int(world_size)
@@ -2731,72 +2606,6 @@ def is_warmup_fmha_step_recording(device: torch.device) -> bool:
     return rec is not None and rec.is_warmup and rec._step_active and rec._matches_device(device)
 
 
-def begin_hot_fmha_calibration_request(
-    group: dist.ProcessGroup | None,
-    device: torch.device,
-    *,
-    num_steps: int,
-    valid_seq_len: int | None = None,
-    group_name: str = "",
-    in_startup_warmup: bool = False,
-    force: bool = False,
-) -> bool:
-    """Arm standalone direct-FMHA hot calibration for Request 0 (skipped if already calibrated).
-
-    Only activates on full requests (``num_steps >= 20`` by default) outside startup warmup and
-    never on timed requests ``V00..V19``. When ``H3SequenceSharder`` hot calibration is active,
-    prefer its zero-extra-event ``update_hot_calibrated_fmha_times`` hook instead.
-    """
-    abort_hot_fmha_calibration_request()
-    if (
-        group is None
-        or not fmha_delegation_enabled()
-        or not fmha_delegation_hot_cal_enabled()
-        or device.type != "cuda"
-        or not torch.cuda.is_available()
-        or torch.cuda.is_current_stream_capturing()
-    ):
-        return False
-
-    world_size = dist.get_world_size(group)
-    if world_size != _DEFAULT_WORLD_SIZE:
-        return False
-    if None is not None:
-        return False
-    if None is not None:
-        return False
-
-    key_name = group_name or f"pg_{id(group)}"
-    if not force and (in_startup_warmup or is_fmha_hot_calibrated(group, group_name=key_name)):
-        return False
-    min_seq = _DEFAULT_MIN_SEQ_LEN
-    if not force and valid_seq_len is not None and int(valid_seq_len) < min_seq:
-        return False
-    min_steps = max(1, _DEFAULT_HOT_MIN_STEPS)
-    if not force and int(num_steps) < min_steps:
-        return False
-    if int(num_steps) <= 0:
-        return False
-
-    start_cfg = max(0, _DEFAULT_HOT_START_STEP)
-    end_cfg = max(1, _DEFAULT_HOT_END_STEP)
-    if int(num_steps) == 1:
-        start_step, end_step = 0, 1
-    else:
-        start_step = min(start_cfg, max(0, int(num_steps) // 2))
-        end_step = min(max(start_step + 1, end_cfg), int(num_steps))
-
-    ensure_u8_runtime_state().hot_fmha_recorder = _HotFmhaRecorder(
-        group_name=key_name,
-        world_size=world_size,
-        device=device,
-        start_step=start_step,
-        end_step=end_step,
-        is_warmup=False,
-    )
-    return True
-
-
 def begin_hot_fmha_calibration_step(step_idx: int) -> None:
     _rt = get_u8_runtime_state()
     rec = _rt.hot_fmha_recorder if _rt is not None else None
@@ -2840,10 +2649,6 @@ def arm_warmup_fmha_recorder(
     world_size = dist.get_world_size(group)
     if world_size != _DEFAULT_WORLD_SIZE:
         return False
-    if None is not None:
-        return False
-    if None is not None:
-        return False
     key_name = group_name or f"pg_{id(group)}"
     if is_fmha_warmup_calibrated(group, group_name=key_name):
         return False
@@ -2885,66 +2690,6 @@ def summarize_warmup_fmha_ms(trim_frac: float) -> tuple[float, int]:
         return 0.0, 0
     rec.end_step()
     return rec.summarize_ms(trim_frac)
-
-
-def finalize_hot_fmha_calibration_request(
-    group: dist.ProcessGroup | None,
-    device: torch.device,
-    *,
-    group_name: str = "",
-    min_samples: int | None = None,
-) -> tuple[float, ...] | None:
-    """All-gather standalone Request-0 FMHA times once, invert CTAs, and lock hot cache."""
-    _rt = get_u8_runtime_state()
-    rec = _rt.hot_fmha_recorder if _rt is not None else None
-    if _rt is not None:
-        _rt.hot_fmha_recorder = None
-    if rec is None or group is None:
-        return None
-    rec.end_step()
-
-    world_size = dist.get_world_size(group)
-    rank = dist.get_rank(group)
-    key_name = group_name or rec.group_name or f"pg_{id(group)}"
-
-    torch.cuda.current_stream(device).synchronize()
-    trim_frac = _DEFAULT_HOT_TRIM_FRAC
-    fmha_ms, n_samples = rec.summarize_ms(trim_frac)
-
-    local_stats = torch.tensor([fmha_ms, float(n_samples)], dtype=torch.float64, device=device)
-    gathered = torch.empty((world_size, 2), dtype=torch.float64, device=device)
-    all_gather_single = getattr(dist, "all_gather_single", dist.all_gather_into_tensor)
-    all_gather_single(gathered.reshape(-1), local_stats, group=group)
-    stats_cpu = gathered.cpu().tolist()
-
-    fmha_all = [float(row[0]) for row in stats_cpu]
-    n_all = [int(round(float(row[1]))) for row in stats_cpu]
-    eff_min_samples = (
-        max(1, _DEFAULT_HOT_MIN_SAMPLES) if min_samples is None else max(1, int(min_samples))
-    )
-    if not all(n >= eff_min_samples for n in n_all):
-        ensure_u8_runtime_state().hot_calibrated_fmha_groups.add((key_name, world_size))
-        if rank == 0:
-            logger.info(
-                f"H3FmhaDelegation[{key_name}]: standalone hot calibration skipped "
-                f"(samples={n_all}, min_samples={eff_min_samples}); retaining startup times."
-            )
-        return ensure_u8_runtime_state().calibrated_fmha_times.get((key_name, world_size))
-
-    ctx = rec.exec_ctx or ensure_u8_runtime_state().fmha_last_exec_ctx.get((key_name, world_size))
-    return update_hot_calibrated_fmha_times(
-        group_name=key_name,
-        world_size=world_size,
-        rank=rank,
-        seg2_ms=fmha_all,
-        includes_out_scatter=False,
-        cta_allocation=ctx.cta_allocation if ctx is not None else None,
-        valid_seq_len=ctx.valid_seq_len if ctx is not None else None,
-        num_heads=ctx.num_heads if ctx is not None else _DEFAULT_NUM_HEADS,
-        num_sms=ctx.num_sms if ctx is not None else 152,
-        alloc_mode=ctx.alloc_mode if ctx is not None else None,
-        wave_beta=ctx.wave_beta if ctx is not None else None,
-    )
 
 
 def resolve_fmha_delegation_plan(
@@ -3438,17 +3183,8 @@ def compute_r5_wave_bounded_cluster_allocation(
 
 
 def dit_attn_2cta_delegation_enabled() -> bool:
-    """Return True when 2-CTA ragged delegation or R5 direct-P2P delegation/perm is opted in."""
-    if r5_ragged_p2p_deleg_enabled():
-        return True
-    if not fmha_delegation_enabled():
-        return False
-    return False
-
-
-def dit_attn_2cta_deleg_ce_overlap_enabled() -> bool:
-    """Return True to use Option-Z 5+2 CE overlap inside delegated 2-CTA (default False)."""
-    return False
+    """Return True when R5 direct-P2P 2-CTA ragged delegation is active."""
+    return bool(r5_ragged_p2p_deleg_enabled())
 
 
 def resolve_dit_attn_2cta_delegation_plan(
@@ -3642,20 +3378,6 @@ def resolve_dit_attn_2cta_delegation_plan(
             extra_donor_penalty=r5_extra_donor_pen,
             min_donor_ctas=r5_min_donor_ctas,
             min_helper_ctas=r5_min_helper_ctas,
-        )
-    elif False:
-        cluster_alloc = compute_optimal_cta_allocation(
-            times_ms,
-            valid_seq_len=plan_q_len,
-            num_heads=num_heads,
-            num_sms=num_clusters,
-            tile_m=tile_m_2cta,
-            wave_beta=wave_beta,
-            alloc_mode=alloc_mode,
-            wave_cap=wave_cap,
-            max_donors=max_donors,
-            min_gain_frac=min_gain,
-            ce_heads=0,
         )
     else:
         cluster_alloc = None

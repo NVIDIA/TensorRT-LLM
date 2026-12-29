@@ -86,10 +86,6 @@ def r5_tail_split_mode() -> str:
     return "auto"
 
 
-def r5_tail_split_enabled() -> bool:
-    return False
-
-
 def r5_tail_split_max_rows() -> int:
     return DEFAULT_MAX_TAIL_ROWS
 
@@ -786,7 +782,6 @@ __all__ = [
     "launch_dit_attn_tail_p2p_uniform",
     "prewarm_tail_p2p",
     "r5_tail_kv_splits",
-    "r5_tail_split_enabled",
     "r5_tail_split_mode",
     "r5_tail_split_main_rows",
     "r5_tail_split_max_rows",

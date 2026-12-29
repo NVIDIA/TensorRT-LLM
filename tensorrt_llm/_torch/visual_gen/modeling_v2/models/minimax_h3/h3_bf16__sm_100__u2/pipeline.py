@@ -518,7 +518,9 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
             return cached
         with torch.inference_mode(False), torch.no_grad():
             meta_cpu = torch.empty(
-                (8,), dtype=torch.int64, pin_memory=(target_device.type == "cuda")
+                (8,),
+                dtype=torch.int64,
+                pin_memory=(target_device.type == "cuda" and prefer_pinned()),
             )
             meta_gpu = torch.empty((8,), dtype=torch.int64, device=target_device)
         cached = (meta_cpu, meta_gpu)
@@ -1414,22 +1416,28 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
             self.transformer, "reset_online_rebalancer"
         ):
             self.transformer.reset_online_rebalancer()
-        vae = getattr(self, "vae", None)
-        if vae is not None:
-            if hasattr(vae, "reset_w8_adaptive_state"):
-                vae.reset_w8_adaptive_state()
-            vae._w5_out_buf = None
-            vae._w5_out_buf_key = None
-            decoder = getattr(vae, "decoder", None)
-            if decoder is not None:
-                rope_3d = getattr(decoder, "_cached_rope_tables", None)
-                if rope_3d is not None:
-                    rope_3d.clear()
-                rope_2d = getattr(decoder, "_cached_rope_tables_2d", None)
-                if rope_2d is not None:
-                    rope_2d.clear()
         if getattr(self, "_runtime_state", None) is not None:
             self._runtime_state.cleanup(preserve_topology=preserve_topology)
+        vae = getattr(self, "vae", None)
+        if vae is not None:
+            if hasattr(vae, "cleanup"):
+                vae.cleanup()
+            else:
+                if hasattr(vae, "reset_w8_adaptive_state"):
+                    vae.reset_w8_adaptive_state()
+                vae._w5_out_buf = None
+                vae._w5_out_buf_key = None
+                decoder = getattr(vae, "decoder", None)
+                if decoder is not None:
+                    rope_3d = getattr(decoder, "_cached_rope_tables", None)
+                    if rope_3d is not None:
+                        rope_3d.clear()
+                    rope_2d = getattr(decoder, "_cached_rope_tables_2d", None)
+                    if rope_2d is not None:
+                        rope_2d.clear()
+        text_encoder = getattr(self, "text_encoder", None)
+        if text_encoder is not None and hasattr(text_encoder, "cleanup"):
+            text_encoder.cleanup()
 
     def _release_attention_runtimes(self) -> None:
         rt_state = getattr(self, "_runtime_state", None)
@@ -1450,5 +1458,11 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
     def cleanup(self) -> None:
         rt_state = getattr(self, "_runtime_state", None)
         with u2_runtime_state_context(rt_state) if rt_state is not None else nullcontext():
+            if (
+                self.device.type == "cuda"
+                and torch.cuda.is_available()
+                and torch.cuda.is_initialized()
+            ):
+                torch.cuda.synchronize(self.device)
             self._clear_u2_runtime_caches()
             super().cleanup()

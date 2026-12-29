@@ -250,6 +250,94 @@ def test_u4_runtime_state_sleep_preserves_topology_and_restores_tunable() -> Non
     assert not st.runtime_fmha_plans
 
 
+@pytest.mark.cpu_only
+def test_u4_pipeline_cleanup_barriers_before_workspace_clear_and_sleep_keeps_compiled() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+
+    import torch.distributed as dist
+
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u4.kernels import (
+        ulysses_p2p_scatter,
+    )
+
+    cleanup_ulysses_workspaces = ulysses_p2p_scatter.cleanup_ulysses_workspaces
+
+    grp = object()
+    st = U4RuntimeState()
+    st.groups["ulysses"] = grp  # type: ignore[assignment]
+    st.workspaces["ulysses"] = SimpleNamespace(device=torch.device("cpu"), ce_stream=None)
+
+    vae_cleanup_calls: list[bool] = []
+    fake_vae = SimpleNamespace(
+        cleanup=lambda *, clear_compiled=True: vae_cleanup_calls.append(bool(clear_compiled)),
+        decoder=SimpleNamespace(_cached_rope_tables={"a": 1}, _cached_rope_tables_2d={"b": 2}),
+    )
+
+    pipe = MiniMaxH3Bf16Sm100U4Pipeline.__new__(MiniMaxH3Bf16Sm100U4Pipeline)
+    pipe._runtime_state = st
+    pipe._device = torch.device("cpu")
+    pipe.vae = fake_vae
+    pipe.audio_vae = None
+    pipe.text_encoder = None
+    pipe.transformer = None
+    pipe._iter_attention_runtimes = lambda: iter(())  # type: ignore[method-assign]
+    pipe._release_h2d_staging_buffers = MagicMock()  # type: ignore[method-assign]
+    pipe._release_randn_buffers = MagicMock()  # type: ignore[method-assign]
+
+    barrier_events: list[tuple[object, bool]] = []
+
+    def _record_barrier(*, group=None):
+        barrier_events.append((group, "ulysses" in st.workspaces))
+
+    with (
+        patch.object(dist, "is_available", return_value=True),
+        patch.object(dist, "is_initialized", return_value=True),
+        patch.object(dist, "barrier", side_effect=_record_barrier),
+    ):
+        pipe._release_attention_runtimes()
+
+    assert barrier_events == [(grp, True)]
+    assert vae_cleanup_calls == [False]
+    assert not fake_vae.decoder._cached_rope_tables
+    assert not fake_vae.decoder._cached_rope_tables_2d
+    assert "ulysses" in st.groups
+    assert not st.workspaces
+
+    # Full cleanup must barrier while workspaces and groups are still populated
+    st.workspaces["ulysses"] = SimpleNamespace(device=torch.device("cpu"), ce_stream=None)
+    fake_vae.decoder._cached_rope_tables["a"] = 1
+    barrier_events.clear()
+    with (
+        patch.object(dist, "is_available", return_value=True),
+        patch.object(dist, "is_initialized", return_value=True),
+        patch.object(dist, "barrier", side_effect=_record_barrier),
+        patch.object(MiniMaxH3Bf16Sm100U4Pipeline.__mro__[1], "cleanup", return_value=None),
+    ):
+        pipe.cleanup()
+
+    assert barrier_events == [(grp, True)]
+    assert vae_cleanup_calls == [False, True]
+    assert not st.workspaces
+    assert not st.groups
+    assert not fake_vae.decoder._cached_rope_tables
+
+    # Standalone cleanup_ulysses_workspaces also barriers before clearing workspaces
+    st.groups["ulysses"] = grp  # type: ignore[assignment]
+    st.workspaces["ulysses"] = SimpleNamespace(device=torch.device("cpu"), ce_stream=None)
+    barrier_events.clear()
+    with (
+        u4_runtime_state_context(st),
+        patch.object(dist, "is_available", return_value=True),
+        patch.object(dist, "is_initialized", return_value=True),
+        patch.object(dist, "barrier", side_effect=_record_barrier),
+    ):
+        cleanup_ulysses_workspaces()
+    assert barrier_events == [(grp, True)]
+    assert not st.workspaces
+    assert not st.groups
+
+
 @pytest.mark.skipif(not _is_sm100(), reason="Requires SM100 CUDA")
 def test_u4_sm100_cuda_ops_parity_against_reference() -> None:
     torch.manual_seed(2)

@@ -326,6 +326,12 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
         self._prewarmed_modes: set[str] = set()
         self.eval()
 
+    def cleanup(self) -> None:
+        """Release cached GPU position and offset buffers."""
+        self._positions_buf = None
+        self._offsets_cache.clear()
+        self._prewarmed_modes.clear()
+
     @classmethod
     def from_pretrained_config(
         cls,

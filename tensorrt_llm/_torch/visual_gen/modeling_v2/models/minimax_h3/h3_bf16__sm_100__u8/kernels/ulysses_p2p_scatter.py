@@ -26,6 +26,7 @@ Triton scatter for their delegated output slices before the single Barrier 2.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 from dataclasses import dataclass
 from functools import lru_cache
@@ -175,7 +176,7 @@ def get_active_ulysses_shard_rows(group_name: str | None) -> tuple[int, ...] | N
 
 def ulysses_p2p_out_cute_available() -> bool:
     """Return True when the SM100+ CuTe-DSL 7 KB SMEM-transpose v8 P2P out-scatter can run."""
-    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() >= 100
+    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() in (100, 103)
 
 
 def _align_up(n: int, align: int = _ALIGN_BYTES) -> int:
@@ -231,9 +232,29 @@ def cleanup_ulysses_workspaces(group_name: str | None = None) -> None:
         synced_devices: set[torch.device] = set()
         for name in names:
             ws = state.workspaces.get(name)
-            if isinstance(ws, _UlyssesP2PWorkspace) and ws.device not in synced_devices:
-                torch.cuda.current_stream(ws.device).synchronize()
-                synced_devices.add(ws.device)
+            if ws is None:
+                continue
+            ce_stream = getattr(ws, "ce_stream", None)
+            if ce_stream is not None:
+                ce_stream.synchronize()
+            dev = getattr(ws, "device", None)
+            if (
+                dev is not None
+                and getattr(dev, "type", None) == "cuda"
+                and dev not in synced_devices
+            ):
+                torch.cuda.current_stream(dev).synchronize()
+                synced_devices.add(dev)
+    if dist.is_available() and dist.is_initialized():
+        seen_groups: set[int] = set()
+        for name in names:
+            if name not in state.workspaces:
+                continue
+            grp = state.groups.get(name)
+            if grp is not None and id(grp) not in seen_groups:
+                seen_groups.add(id(grp))
+                with contextlib.suppress(RuntimeError, ValueError):
+                    dist.barrier(group=grp)
     if group_name is None:
         state.workspaces.clear()
         state.groups.clear()
@@ -1503,7 +1524,7 @@ def prewarm_out_scatter_cute_variant(
     ):
         return False
     try:
-        if torch.cuda.get_device_capability(device)[0] < 10:
+        if tuple(torch.cuda.get_device_capability(device)) not in ((10, 0), (10, 3)):
             return False
         if masked:
             _get_compiled_out_deleg_native_cute(device, h_start=eff_start, h_count=eff_count)
@@ -1809,7 +1830,7 @@ def _launch_out_scatter_kernel(
         and (out_bhsd.stride(1) % 16 == 0)
         and (out_bhsd.stride(2) % 16 == 0)
         and (out_bhsd.data_ptr() % 32 == 0)
-        and torch.cuda.get_device_capability(out_bhsd.device)[0] >= 10
+        and tuple(torch.cuda.get_device_capability(out_bhsd.device)) in ((10, 0), (10, 3))
     ):
         fn = _get_compiled_out_cute(out_bhsd.device, h_count=h_count)
         with torch.cuda.device(out_bhsd.device):
@@ -1918,7 +1939,7 @@ def _launch_out_scatter_deleg_native(
         and out_rag_2d.dtype == torch.bfloat16
         and out_rag_2d.is_contiguous()
         and (out_rag_2d.data_ptr() % 32 == 0)
-        and torch.cuda.get_device_capability(out_rag_2d.device)[0] >= 10
+        and tuple(torch.cuda.get_device_capability(out_rag_2d.device)) in ((10, 0), (10, 3))
     ):
         fn = _get_compiled_out_deleg_native_cute(
             out_rag_2d.device, h_start=eff_h_start, h_count=eff_h_count

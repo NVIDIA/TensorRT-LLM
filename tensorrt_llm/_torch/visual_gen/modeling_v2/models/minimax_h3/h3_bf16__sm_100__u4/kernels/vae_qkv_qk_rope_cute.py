@@ -927,7 +927,7 @@ if _CUTE_AVAILABLE and cute is not None and cutlass is not None:
 
 def vae_qkv_qk_rope_cute_available() -> bool:
     """Return True when Blackwell SM100+ CuTe-DSL fused Video VAE QKV+QK-Norm+RoPE is usable."""
-    return _CUTE_AVAILABLE and torch.cuda.is_available() and get_sm_version() >= 100
+    return _CUTE_AVAILABLE and torch.cuda.is_available() and get_sm_version() in (100, 103)
 
 
 def _ensure_aligned_32(t: torch.Tensor) -> torch.Tensor:

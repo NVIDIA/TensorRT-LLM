@@ -1414,7 +1414,9 @@ def _resolve_rmsnorm_impl(impl: str | None = None) -> str:
 @lru_cache(maxsize=1)
 def vae_rmsnorm_cute_available() -> bool:
     """Return whether the SM100+ CuTe-DSL 256-bit Video VAE RMSNorm/Epilogue kernels are available."""
-    return bool(_CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() >= 100)
+    return bool(
+        _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() in (100, 103)
+    )
 
 
 def cleanup_vae_rmsnorm_cute_caches() -> None:
@@ -1944,7 +1946,7 @@ def vae_scale_res_rmsnorm_cute(
         and a.dtype == torch.float16
         and scale.dtype == torch.float32
         and weight.dtype == torch.float32
-        and get_sm_version() >= 100
+        and get_sm_version() in (100, 103)
         and (key in _COMPILED_SCALE_RES_RMSNORM or not torch.cuda.is_current_stream_capturing())
     ):
         m_rows = x.numel() // VAE_RMSNORM_CUTE_DIM
@@ -2000,7 +2002,7 @@ def vae_rmsnorm_cute(
         and x.shape[-1] == VAE_RMSNORM_CUTE_DIM
         and x.dtype in (torch.float32, torch.bfloat16, torch.float16)
         and weight.dtype == torch.float32
-        and get_sm_version() >= 100
+        and get_sm_version() in (100, 103)
         and (key in _COMPILED_RMSNORM or not torch.cuda.is_current_stream_capturing())
     ):
         m_rows = x.numel() // VAE_RMSNORM_CUTE_DIM
@@ -2049,7 +2051,7 @@ def vae_scale_res_add_cute(
         and x.dtype == torch.float32
         and a.dtype == torch.float16
         and scale.dtype == torch.float32
-        and get_sm_version() >= 100
+        and get_sm_version() in (100, 103)
         and (
             int(dev_idx) in _COMPILED_SCALE_RES_ADD or not torch.cuda.is_current_stream_capturing()
         )
@@ -2131,7 +2133,7 @@ def vae_prologue_cat_rmsnorm_cute(
         and proj_in_out.dtype in (torch.float16, torch.float32)
         and reg_tokens.dtype == torch.float32
         and weight.dtype == torch.float32
-        and get_sm_version() >= 100
+        and get_sm_version() in (100, 103)
         and (ckey in _COMPILED_PROLOGUE or not torch.cuda.is_current_stream_capturing())
     ):
         in_2d = _ensure_aligned_32(proj_in_out.reshape(batch_size * num_patches, dim))
@@ -2232,7 +2234,7 @@ def vae_scale_res_layernorm_fp16_cute(
         and a.dtype == torch.float16
         and scale.dtype == torch.float32
         and ((weight is None and bias is None) or (weight is not None and bias is not None))
-        and get_sm_version() >= 100
+        and get_sm_version() in (100, 103)
         and (ckey in _COMPILED_EPILOGUE_LN or not torch.cuda.is_current_stream_capturing())
     ):
         in_rows = batch_size * total_tokens
@@ -2350,7 +2352,7 @@ def vae_unpatchify_fp16_cute(
         _CUTE_DSL_AVAILABLE
         and x.dtype == torch.float16
         and int(patch_size_w) == 16
-        and get_sm_version() >= 100
+        and get_sm_version() in (100, 103)
         and (int(dev_idx) in _COMPILED_UNPATCHIFY or not torch.cuda.is_current_stream_capturing())
     ):
         n_src_vec = (

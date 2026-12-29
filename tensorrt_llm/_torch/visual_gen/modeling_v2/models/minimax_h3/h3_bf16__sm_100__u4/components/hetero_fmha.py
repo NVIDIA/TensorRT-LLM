@@ -2533,7 +2533,7 @@ def prewarm_hetero_fmha(
 
 def _can_calibrate_transformer(transformer: Any) -> tuple[bool, str]:
     """Validate all static preconditions before running 4-GPU FMHA calibration."""
-    if not torch.cuda.is_available() or get_sm_version() < 100:
+    if not torch.cuda.is_available() or get_sm_version() != 100:
         return False, "requires SM100+ CUDA GPU"
     if not flashinfer_cute_dsl_sdpa_available():
         return False, "FlashInfer CuTe-DSL SDPA unavailable"

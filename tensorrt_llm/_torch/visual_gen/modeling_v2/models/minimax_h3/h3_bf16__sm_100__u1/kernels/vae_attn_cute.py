@@ -70,7 +70,7 @@ def _run_sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor
 
 def vae_attn_cute_available() -> bool:
     """Return True when CUDA SM100+ zero-transpose Video VAE attention path is usable."""
-    return torch.cuda.is_available() and get_sm_version() >= 100
+    return torch.cuda.is_available() and get_sm_version() in (100, 103)
 
 
 @torch.library.custom_op(
@@ -98,7 +98,7 @@ def _vae_attn_cute_op(
         )
     if q.shape[0] == 0 or q.shape[1] == 0:
         return torch.empty_like(q, memory_format=torch.contiguous_format)
-    if q.is_cuda and get_sm_version() >= 100:
+    if q.is_cuda and get_sm_version() in (100, 103):
         return _run_fa4(q, k, v)
     return _run_sdpa(q, k, v)
 

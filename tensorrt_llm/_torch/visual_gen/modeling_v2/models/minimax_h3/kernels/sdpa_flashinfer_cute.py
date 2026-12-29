@@ -78,7 +78,7 @@ def get_active_flashinfer_cute_state() -> FlashInferCuteState | None:
 
 @lru_cache(maxsize=1)
 def _is_sm100_plus() -> bool:
-    return bool(torch.cuda.is_available() and get_sm_version() >= 100)
+    return bool(torch.cuda.is_available() and get_sm_version() in (100, 103))
 
 
 def flashinfer_cute_dsl_sdpa_available() -> bool:

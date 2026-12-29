@@ -1296,7 +1296,7 @@ def get_compile_count() -> int:
 
 def qkv_qk_rope_cute_available() -> bool:
     """Return True when the SM100+ CuTe-DSL fused QKV+QK-Norm+RoPE kernel can run."""
-    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() >= 100
+    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() in (100, 103)
 
 
 def _ensure_aligned_contiguous(tensor: torch.Tensor) -> torch.Tensor:
@@ -1515,7 +1515,7 @@ def qkv_qk_rope_with_norm_cute(
         and weight_k.shape == (HEAD_DIM,)
         and cos.shape == (seq_len, ROT)
         and sin.shape == (seq_len, ROT)
-        and torch.cuda.get_device_capability(x.device)[0] >= 10
+        and tuple(torch.cuda.get_device_capability(x.device)) in ((10, 0), (10, 3))
     ):
         x_c = _ensure_aligned_contiguous(x)
         w_c = _ensure_aligned_contiguous(weight)

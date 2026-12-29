@@ -1124,7 +1124,7 @@ _compiled = {}
 
 def ffn_swiglu_cute_available() -> bool:
     """Return True when the SM100+ CuTe-DSL FFN Gate+Up+SwiGLU kernel can run."""
-    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() >= 100
+    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() in (100, 103)
 
 
 def ffn_swiglu_cute_shape_ok(weight_shape: tuple[int, ...], in_features: int) -> bool:
@@ -1244,7 +1244,7 @@ def _run_ffn_swiglu_cute(
         and weight.dtype == torch.bfloat16
         and weight.shape == (N_DIM, K_DIM)
         and x.shape[1] == K_DIM
-        and torch.cuda.get_device_capability(x.device)[0] >= 10
+        and tuple(torch.cuda.get_device_capability(x.device)) in ((10, 0), (10, 3))
         and (cache_key in _compiled or not torch.cuda.is_current_stream_capturing())
     ):
         x_c = _ensure_aligned_contiguous(x)

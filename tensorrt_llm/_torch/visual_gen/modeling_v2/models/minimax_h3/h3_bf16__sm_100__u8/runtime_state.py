@@ -30,9 +30,7 @@ class U8RuntimeState:
         self.active_shard_rows: dict[str, Any] = {}
         self.hot_timing_recorder: Any = None
         self.ce_states: dict[Any, Any] = {}
-        self.deleg_rem_meta_cache: dict[Any, Any] = {}
         self.r4_ws_preflight_cache: dict[Any, Any] = {}
-        self.ce_rem_pinned_rings: dict[Any, Any] = {}
         self.weight_ptr_to_block_idx: dict[int, dict[int, int]] = {}
         self.head_route_dev_cache: dict[Any, torch.Tensor] = {}
 
@@ -102,6 +100,9 @@ class U8RuntimeState:
                     dev_indices.add(
                         dev.index if dev.index is not None else torch.cuda.current_device()
                     )
+                ce_stream = getattr(ws, "ce_stream", None)
+                if ce_stream is not None:
+                    ce_stream.synchronize()
             for ce in list(self.ce_states.values()):
                 if hasattr(ce, "synchronize"):
                     with contextlib.suppress(RuntimeError, OSError):
@@ -153,9 +154,7 @@ class U8RuntimeState:
         self.active_shard_rows.clear()
         self.hot_timing_recorder = None
         self.ce_states.clear()
-        self.deleg_rem_meta_cache.clear()
         self.r4_ws_preflight_cache.clear()
-        self.ce_rem_pinned_rings.clear()
         self.weight_ptr_to_block_idx.clear()
         self.head_route_dev_cache.clear()
         self.warmup_pass2_block_hits.clear()

@@ -777,7 +777,7 @@ def adaln_cute_available(device: torch.device) -> bool:
     return (
         _CUTE_AVAILABLE
         and device.type == "cuda"
-        and torch.cuda.get_device_capability(device)[0] >= 10
+        and tuple(torch.cuda.get_device_capability(device)) in ((10, 0), (10, 3))
     )
 
 

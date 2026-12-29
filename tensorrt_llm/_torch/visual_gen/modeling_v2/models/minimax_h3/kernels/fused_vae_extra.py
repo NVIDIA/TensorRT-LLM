@@ -1288,7 +1288,7 @@ def apply_vae_attention_fp16(
         and q_c.dtype in (torch.float16, torch.bfloat16)
         and q_c.shape == k_c.shape == v_c.shape
         and min(q_c.shape) > 0
-        and torch.cuda.get_device_capability(q_c.device)[0] == 10
+        and tuple(torch.cuda.get_device_capability(q_c.device)) in ((10, 0), (10, 3))
     ):
         runner = _get_fa4_d64_clc_runner(
             q_c.dtype,

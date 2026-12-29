@@ -2231,7 +2231,7 @@ def qkv_qk_rope_p2p_cute_r4(
 
 def qkv_qk_rope_p2p_cute_available() -> bool:
     """Return True when the SM100+ CuTe-DSL fused QKV+QK-Norm+RoPE+P2P kernel can run."""
-    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() >= 100
+    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() in (100, 103)
 
 
 def _get_compiled(device: torch.device, me_rank: int, heads_first: bool = True):
@@ -2676,7 +2676,7 @@ def qkv_qk_rope_p2p_cute(
         and weight_k.shape == (HEAD_DIM,)
         and cos.shape == (seq_len, ROT)
         and sin.shape == (seq_len, ROT)
-        and torch.cuda.get_device_capability(x.device)[0] >= 10
+        and tuple(torch.cuda.get_device_capability(x.device)) in ((10, 0), (10, 3))
     ):
         eff_row_offset = sum(shard_rows[: ws.rank]) if row_offset < 0 else row_offset
         slot, peer_ptrs, elem_offset = ws.next_qkv_slot()
@@ -2820,7 +2820,7 @@ def h3_ulysses_qkv_fmha_out_p2p(
         and weight_k.shape == (HEAD_DIM,)
         and cos.shape == (local_rows, ROT)
         and sin.shape == (local_rows, ROT)
-        and torch.cuda.get_device_capability(x.device)[0] >= 10
+        and tuple(torch.cuda.get_device_capability(x.device)) in ((10, 0), (10, 3))
     ):
         max_peer_rows = max(shard_rows) if shard_rows else 0
         max_out_bytes = max_peer_rows * NUM_HEADS * HEAD_DIM * 2
@@ -2837,30 +2837,29 @@ def h3_ulysses_qkv_fmha_out_p2p(
             and max_out_bytes <= ws.out_slot_bytes
         ):
             _get_compiled_deleg(x.device, ws.rank)
-            if True:
-                eff_row_offset = sum(shard_rows[: ws.rank]) if row_offset < 0 else row_offset
-                exec_ctx = record_fmha_execution(
-                    group_name=group_name,
-                    world_size=WORLD_SIZE,
-                    valid_seq_len=eff_valid_seq,
-                    num_heads=NUM_HEADS,
-                    num_sms=deleg_plan.num_sms,
-                    plan=deleg_plan,
-                )
-                w0_views, (q_rag, k_rag, v_rag) = launch_qkv_qk_rope_p2p_deleg_hybrid(
-                    x, weight, weight_q, weight_k, cos, sin, ws, deleg_plan, eff_row_offset
-                )
-                hot_fmha_record_start(x.device)
-                ce_ctx = None
-                if w0_views is not None and deleg_plan.local_ce_heads > 0:
-                    q_w0, k_w0, v_w0 = w0_views
-                    out_w0 = run_flashinfer_cute_dsl_sdpa(q_w0, k_w0, v_w0, scale)
-                    ce_ctx = launch_ce_w0_scatter(out_w0, ws, deleg_plan, shard_rows)
-                out_rag = run_flashinfer_cute_dsl_sdpa_deleg(q_rag, k_rag, v_rag, deleg_plan, scale)
-                hot_fmha_record_end(x.device, exec_ctx)
-                return h3_ulysses_p2p_out_deleg(
-                    out_rag, ws, deleg_plan, shard_rows, local_rows, ce_ctx=ce_ctx
-                )
+            eff_row_offset = sum(shard_rows[: ws.rank]) if row_offset < 0 else row_offset
+            exec_ctx = record_fmha_execution(
+                group_name=group_name,
+                world_size=WORLD_SIZE,
+                valid_seq_len=eff_valid_seq,
+                num_heads=NUM_HEADS,
+                num_sms=deleg_plan.num_sms,
+                plan=deleg_plan,
+            )
+            w0_views, (q_rag, k_rag, v_rag) = launch_qkv_qk_rope_p2p_deleg_hybrid(
+                x, weight, weight_q, weight_k, cos, sin, ws, deleg_plan, eff_row_offset
+            )
+            hot_fmha_record_start(x.device)
+            ce_ctx = None
+            if w0_views is not None and deleg_plan.local_ce_heads > 0:
+                q_w0, k_w0, v_w0 = w0_views
+                out_w0 = run_flashinfer_cute_dsl_sdpa(q_w0, k_w0, v_w0, scale)
+                ce_ctx = launch_ce_w0_scatter(out_w0, ws, deleg_plan, shard_rows)
+            out_rag = run_flashinfer_cute_dsl_sdpa_deleg(q_rag, k_rag, v_rag, deleg_plan, scale)
+            hot_fmha_record_end(x.device, exec_ctx)
+            return h3_ulysses_p2p_out_deleg(
+                out_rag, ws, deleg_plan, shard_rows, local_rows, ce_ctx=ce_ctx
+            )
 
     # Exact baseline uniform-head FlashInfer NHD P2P fast path.
     exec_ctx = record_fmha_execution(

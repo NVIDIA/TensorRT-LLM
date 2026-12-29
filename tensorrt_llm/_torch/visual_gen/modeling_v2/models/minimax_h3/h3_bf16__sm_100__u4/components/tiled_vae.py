@@ -22,10 +22,8 @@ compute/AllGather execution with direct compiled ViT decoder batches and single-
 tile-box-major vectorized Triton spatial+temporal stitching. This target does not construct
 or replay CUDA Graphs for the video VAE.
 
-Supports heterogeneous rank-tile balancing (env-configurable static counts, post-warmup
-thermal closed-loop video-decode timing + exact integer minimax solver locked after warmup
-request 0) with an
-immediate env kill-switch (``H3_VAE_TILE_BALANCE=off``) that restores the stock schedule.
+Supports heterogeneous rank-tile balancing with post-warmup thermal closed-loop
+video-decode timing and an exact integer minimax solver locked after warmup request 0.
 """
 
 import math
@@ -606,7 +604,7 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
             self._pre_audio_events = prev_pre_audio_events
             self._audio_launch_cb = prev_audio_launch_cb
 
-    def cleanup(self) -> None:
+    def cleanup(self, *, clear_compiled: bool = True) -> None:
         lut_cache = getattr(self, "_vae_stitch_box_lut_cache", None)
         if lut_cache is not None:
             lut_cache.clear()
@@ -621,8 +619,9 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         self._vae_thermal_locked = False
         self._vae_thermal_decode_calls = 0
         self._vae_measured_pre_audio_ms = None
-        cleanup_vae_attention_caches()
-        cleanup_vae_rmsnorm_cute_caches()
+        if clear_compiled:
+            cleanup_vae_attention_caches()
+            cleanup_vae_rmsnorm_cute_caches()
 
     def _get_or_calibrate_rank_speeds(
         self, group: dist.ProcessGroup, device: torch.device

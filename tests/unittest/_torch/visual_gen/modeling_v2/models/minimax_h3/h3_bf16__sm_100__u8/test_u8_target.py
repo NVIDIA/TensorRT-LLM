@@ -303,11 +303,13 @@ def test_u8_text_encoder_cleanup_drops_cpp_runner_and_sleep_drains_first() -> No
     enc.layers = [layer]  # type: ignore[assignment]
     enc._positions_cache = None
     enc._offsets_cache = {}
+    enc._offsets_pinned_pool = torch.zeros((4, 2), dtype=torch.int32)
     enc._fast_workspaces = {}
 
     enc.cleanup()
     runner.reset_workspaces.assert_called_once()
     assert enc._cpp_runner is None
+    assert enc._offsets_pinned_pool is None
     layer._invalidate_fast_cache.assert_called_once()
 
     pipe = H3Bf16Sm100U8Pipeline.__new__(H3Bf16Sm100U8Pipeline)
@@ -336,6 +338,85 @@ def test_u8_text_encoder_cleanup_drops_cpp_runner_and_sleep_drains_first() -> No
     pipe._iter_attention_runtimes = lambda: iter(())  # type: ignore[method-assign]
     pipe.sleep()
     assert observed == [True, True]
+
+
+@pytest.mark.cpu_only
+def test_u8_pipeline_cleanup_barriers_before_workspace_clear_and_clears_r5_buffers() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+
+    import torch.distributed as dist
+
+    grp = object()
+    st = U8RuntimeState()
+    st.groups["ulysses"] = grp  # type: ignore[assignment]
+    st.workspaces["ulysses"] = SimpleNamespace(device=torch.device("cpu"), ce_stream=None)
+    st.ce_states[0] = SimpleNamespace(synchronize=MagicMock())
+
+    vae_cleanup_calls: list[bool] = []
+    fake_vae = SimpleNamespace(
+        cleanup=lambda *, clear_compiled=True: vae_cleanup_calls.append(bool(clear_compiled)),
+        decoder=SimpleNamespace(_cached_rope_tables={"a": 1}, _cached_rope_tables_2d={"b": 2}),
+    )
+
+    pipe = H3Bf16Sm100U8Pipeline.__new__(H3Bf16Sm100U8Pipeline)
+    pipe._runtime_state = st
+    pipe._device = torch.device("cpu")
+    pipe.vae = fake_vae
+    pipe.audio_vae = None
+    pipe.text_encoder = None
+    pipe.transformer = None
+    pipe._r5_meta_dev = torch.zeros(12, dtype=torch.int64)
+    pipe._r5_meta_host = torch.zeros(12, dtype=torch.int64)
+    pipe._r5_token_ids_host = torch.zeros(16, dtype=torch.int64)
+    pipe._r5_token_ids_ring = [torch.zeros(16, dtype=torch.int64)]
+    pipe._iter_attention_runtimes = lambda: iter(())  # type: ignore[method-assign]
+    pipe._release_randn_buffers = MagicMock()  # type: ignore[method-assign]
+
+    barrier_events: list[tuple[object, bool, bool]] = []
+
+    def _record_barrier(*, group=None):
+        barrier_events.append((group, "ulysses" in st.workspaces, 0 in st.ce_states))
+
+    with (
+        patch.object(dist, "is_available", return_value=True),
+        patch.object(dist, "is_initialized", return_value=True),
+        patch.object(dist, "barrier", side_effect=_record_barrier),
+    ):
+        pipe._release_attention_runtimes()
+
+    assert barrier_events == [(grp, True, True)]
+    assert vae_cleanup_calls == [False]
+    assert not fake_vae.decoder._cached_rope_tables
+    assert not fake_vae.decoder._cached_rope_tables_2d
+    assert pipe._r5_meta_dev is None
+    assert pipe._r5_meta_host is None
+    assert pipe._r5_token_ids_host is None
+    assert pipe._r5_token_ids_ring is None
+    assert "ulysses" in st.groups
+    assert not st.workspaces
+
+    # Full cleanup must barrier while workspaces and ce_states are still populated
+    st.workspaces["ulysses"] = SimpleNamespace(device=torch.device("cpu"), ce_stream=None)
+    st.ce_states[0] = SimpleNamespace(synchronize=MagicMock())
+    pipe._r5_meta_dev = torch.zeros(12, dtype=torch.int64)
+    fake_vae.decoder._cached_rope_tables["a"] = 1
+    barrier_events.clear()
+    with (
+        patch.object(dist, "is_available", return_value=True),
+        patch.object(dist, "is_initialized", return_value=True),
+        patch.object(dist, "barrier", side_effect=_record_barrier),
+        patch.object(H3Bf16Sm100U8Pipeline.__mro__[1], "cleanup", return_value=None),
+    ):
+        pipe.cleanup()
+
+    assert barrier_events == [(grp, True, True)]
+    assert vae_cleanup_calls == [False, True]
+    assert not st.workspaces
+    assert not st.groups
+    assert not st.ce_states
+    assert pipe._r5_meta_dev is None
+    assert not fake_vae.decoder._cached_rope_tables
 
 
 @pytest.mark.skipif(not _is_sm100(), reason="Requires SM100 CUDA")

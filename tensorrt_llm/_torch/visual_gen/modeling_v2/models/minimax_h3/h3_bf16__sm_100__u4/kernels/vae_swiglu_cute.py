@@ -88,7 +88,7 @@ def _resolve_act_mode() -> str:
 
 def vae_swiglu_cute_available() -> bool:
     """Return True when SM100+ CuTe-DSL fused Video VAE SwiGLU is available on this device."""
-    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() >= 100
+    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() in (100, 103)
 
 
 def vae_swiglu_cute_shape_ok(in_features: int, out_features: int) -> bool:
@@ -1395,7 +1395,7 @@ def _vae_swiglu_cute_op(
             bias is None
             or (bias.is_cuda and bias.device == x.device and bias.dtype == torch.float16)
         )
-        and torch.cuda.get_device_capability(x.device)[0] >= 10
+        and tuple(torch.cuda.get_device_capability(x.device)) in ((10, 0), (10, 3))
     ):
         x_c = _ensure_aligned_32(x.reshape(m, VAE_SWIGLU_K_DIM))
         w_c = _ensure_aligned_32(weight)

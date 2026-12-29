@@ -2738,7 +2738,7 @@ def _resolve_precise_max_clusters(device: torch.device, max_clusters: int | None
 
 def vae_sdpa_kf_available() -> bool:
     """Return whether the SM100+ CuTe-DSL Video VAE D=64 attention kernel is available."""
-    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() >= 100
+    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() in (100, 103)
 
 
 def cleanup_vae_sdpa_kf_caches() -> None:
@@ -2900,7 +2900,7 @@ def vae_sdpa_kf_d64_cute(
         and num_heads == KF_VAE_SDPA_HEADS
         and head_dim == KF_VAE_SDPA_HEAD_DIM
         and seq <= KF_VAE_SDPA_MAX_SEQ_LEN
-        and get_sm_version() >= 100
+        and get_sm_version() in (100, 103)
     ):
         q_c = _ensure_aligned_16(q)
         k_c = _ensure_aligned_16(k)

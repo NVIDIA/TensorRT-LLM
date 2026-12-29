@@ -16,6 +16,7 @@ contiguous NHD and 0-bank-conflict SMEM-transpose HND (``_UlyssesP2POutCute``) o
 with peer-first Triton fallback for non-Ulysses-4/8 or non-SM100 shapes.
 """
 
+import contextlib
 import ctypes
 import statistics
 from dataclasses import dataclass
@@ -576,7 +577,7 @@ def pop_pending_split_qkv_slot(
 
 def ulysses_p2p_out_cute_available() -> bool:
     """Return True when the SM100+ CuTe-DSL 256-bit v8 P2P out-scatter kernels can run."""
-    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() >= 100
+    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() in (100, 103)
 
 
 def _align_up(n: int, align: int = _ALIGN_BYTES) -> int:
@@ -627,9 +628,29 @@ def cleanup_ulysses_workspaces(group_name: str | None = None) -> None:
         synced_devices: set[torch.device] = set()
         for name in names:
             ws = state.workspaces.get(name)
-            if isinstance(ws, _UlyssesP2PWorkspace) and ws.device not in synced_devices:
-                torch.cuda.current_stream(ws.device).synchronize()
-                synced_devices.add(ws.device)
+            if ws is None:
+                continue
+            ce_stream = getattr(ws, "ce_stream", None)
+            if ce_stream is not None:
+                ce_stream.synchronize()
+            dev = getattr(ws, "device", None)
+            if (
+                dev is not None
+                and getattr(dev, "type", None) == "cuda"
+                and dev not in synced_devices
+            ):
+                torch.cuda.current_stream(dev).synchronize()
+                synced_devices.add(dev)
+    if dist.is_available() and dist.is_initialized():
+        seen_groups: set[int] = set()
+        for name in names:
+            if name not in state.workspaces:
+                continue
+            grp = state.groups.get(name)
+            if grp is not None and id(grp) not in seen_groups:
+                seen_groups.add(id(grp))
+                with contextlib.suppress(RuntimeError, ValueError):
+                    dist.barrier(group=grp)
     if group_name is None:
         state.timing_active = False
         state.workspaces.clear()
@@ -2763,7 +2784,7 @@ def _launch_out_scatter_kernel(
         and out.is_cuda
         and out.dtype == torch.bfloat16
         and (out.data_ptr() % 32 == 0)
-        and torch.cuda.get_device_capability(out.device)[0] >= 10
+        and tuple(torch.cuda.get_device_capability(out.device)) in ((10, 0), (10, 3))
     ):
         use_nhd_direct = (
             not heads_first

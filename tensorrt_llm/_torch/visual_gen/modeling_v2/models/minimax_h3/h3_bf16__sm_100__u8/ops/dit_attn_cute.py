@@ -47,7 +47,6 @@ from ..kernels.dit_attn_tail_p2p_triton import (
     launch_dit_attn_tail_p2p,
     launch_dit_attn_tail_p2p_uniform,
     prewarm_tail_p2p,
-    r5_tail_split_enabled,
     r5_tail_split_main_rows,
     tail_p2p_triton_available,
 )
@@ -1082,7 +1081,6 @@ __all__ = [
     "pr24441_tail_split_mode",
     "r4_attn_p2p_epilogue_enabled",
     "r4_fused_qk_norm_v2_enabled",
-    "r5_tail_split_enabled",
     "r5_tail_split_main_rows",
     "reset_compile_stats",
     "resolve_ce_tail_heads",

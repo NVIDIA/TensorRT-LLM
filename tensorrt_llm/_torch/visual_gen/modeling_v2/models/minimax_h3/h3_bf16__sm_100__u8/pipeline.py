@@ -402,11 +402,33 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
         with self._execution_context():
             super().wake_up()
 
+    @staticmethod
+    def _clear_vae_decoder_rope_caches(vae: Any) -> None:
+        decoder = getattr(vae, "decoder", None) if vae is not None else None
+        if decoder is None:
+            return
+        for attr in ("_cached_rope_tables", "_cached_rope_tables_2d"):
+            cache = getattr(decoder, attr, None)
+            if isinstance(cache, dict):
+                cache.clear()
+
+    def _clear_r5_prompt_buffers(self) -> None:
+        self._r5_meta_dev = None
+        self._r5_meta_host = None
+        self._r5_token_ids_host = None
+        self._r5_token_ids_ring = None
+        self._r5_token_ids_ring_idx = 0
+
     def _release_attention_runtimes(self) -> None:
         with self._execution_context():
             super()._release_attention_runtimes()
-            if self.vae is not None and hasattr(self.vae, "cleanup"):
-                self.vae.cleanup()
+            rt_state = getattr(self, "_runtime_state", None)
+            if rt_state is not None:
+                rt_state.cleanup(preserve_topology=True)
+            if self.vae is not None:
+                if hasattr(self.vae, "cleanup"):
+                    self.vae.cleanup(clear_compiled=False)
+                self._clear_vae_decoder_rope_caches(self.vae)
             if self.audio_vae is not None:
                 cleanup_audio_vae_graphs(self.audio_vae)
             if getattr(self, "text_encoder", None) is not None and hasattr(
@@ -418,9 +440,7 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
             ):
                 self.transformer.clear_adaln_cache()
             self._release_randn_buffers()
-            rt_state = getattr(self, "_runtime_state", None)
-            if rt_state is not None:
-                rt_state.cleanup(preserve_topology=True)
+            self._clear_r5_prompt_buffers()
             self._audio_decode_stream = None
 
     def sleep(self) -> None:
@@ -429,9 +449,23 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
 
     def cleanup(self) -> None:
         with self._execution_context():
+            if (
+                self.device.type == "cuda"
+                and torch.cuda.is_available()
+                and torch.cuda.is_initialized()
+            ):
+                torch.cuda.synchronize(self.device)
+            executor = getattr(self, "_rng_executor", None)
+            if executor is not None:
+                executor.shutdown(wait=True)
+                self._rng_executor = None
+            rt_state = getattr(self, "_runtime_state", None)
+            if rt_state is not None:
+                rt_state.cleanup(preserve_topology=False)
             if self.vae is not None:
                 if hasattr(self.vae, "cleanup"):
-                    self.vae.cleanup()
+                    self.vae.cleanup(clear_compiled=True)
+                self._clear_vae_decoder_rope_caches(self.vae)
                 cleanup_vae_caches(self.vae)
             if self.audio_vae is not None:
                 cleanup_audio_vae_graphs(self.audio_vae)
@@ -445,17 +479,11 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
             ):
                 self.transformer.clear_adaln_cache()
             self._release_randn_buffers()
-            executor = getattr(self, "_rng_executor", None)
-            if executor is not None:
-                executor.shutdown(wait=True)
-                self._rng_executor = None
+            self._clear_r5_prompt_buffers()
             cleanup_ulysses_p2p_workspaces()
             cleanup_flashinfer_cute_sdpa_caches()
             cleanup_dit_attn_cute_caches()
             cleanup_ce_scatter_states()
-            rt_state = getattr(self, "_runtime_state", None)
-            if rt_state is not None:
-                rt_state.cleanup()
             self._audio_decode_stream = None
             super().cleanup()
 
