@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+#include "tensorrt_llm/common/envUtils.h"
 #include "tensorrt_llm/common/nativeMemory.h"
 #include "tensorrt_llm/common/ncclUtils.h"
 #include "tensorrt_llm/common/opUtils.h"
@@ -109,6 +110,7 @@ std::shared_ptr<ncclComm_t> getComm(std::set<int> const& group)
 
 std::shared_ptr<ncclComm_t> getComm(std::set<int> const& group, int minCtas)
 {
+    common::getEnvNcclGraphPolicy();
     auto const hostPg = useMPI() ? nullptr : pg_utils::get_world_pg();
     TLLM_CHECK_WITH_INFO(useMPI() || hostPg != nullptr, "Host process group is not initialized");
     auto const rank = useMPI() ? COMM_SESSION.getRank() : hostPg->getRank();

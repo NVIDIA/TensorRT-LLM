@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2022-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,11 +14,6 @@
 # limitations under the License.
 
 import os
-
-# For benchmarks, we disable the CUDA graph support overhead.
-# TRT-LLM production and profiling runs should do the same.
-os.environ["NCCL_GRAPH_MIXING_SUPPORT"] = "0"
-
 from argparse import ArgumentParser
 from itertools import product
 

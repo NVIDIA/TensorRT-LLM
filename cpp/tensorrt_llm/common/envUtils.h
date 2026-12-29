@@ -36,6 +36,21 @@ std::optional<float> getFloatEnv(char const* name);
 
 bool getBoolEnv(char const* name);
 
+//! Process-wide NCCL graph policy, selected before communicator creation.
+enum class NcclGraphPolicy
+{
+    kSync,
+    kAuto,
+    kSplit,
+};
+
+inline constexpr bool kNcclGraphSyncSupported = false;
+inline constexpr bool kNcclGraphSplitSupported = false;
+inline constexpr char kDefaultNcclGraphPolicy[] = "auto";
+
+//! Read TRTLLM_NCCL_GRAPH_POLICY once; reject unsupported or conflicting values.
+NcclGraphPolicy getEnvNcclGraphPolicy();
+
 // XQA kernels (optimized kernels for generation phase).
 bool forceXQAKernels();
 
