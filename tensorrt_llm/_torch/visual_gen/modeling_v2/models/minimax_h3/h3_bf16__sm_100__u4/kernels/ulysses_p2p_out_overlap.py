@@ -2158,7 +2158,9 @@ def _run_flashinfer_chunk(
         and head_dim == FLASHINFER_CUTE_HEAD_DIM
         and s_run >= FLASHINFER_CUTE_MIN_SEQ_LEN
     ):
-        wrapper, _, _ = _get_fi_wrapper(q.device, batch, s_run, num_heads, head_dim, q.dtype, scale)
+        wrapper, _, _, _transient_ws = _get_fi_wrapper(
+            q.device, batch, s_run, num_heads, head_dim, q.dtype, scale
+        )
         q_rag = (
             q.view(batch * s_run, num_heads, head_dim)
             if q.is_contiguous()
