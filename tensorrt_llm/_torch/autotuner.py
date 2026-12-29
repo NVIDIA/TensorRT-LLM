@@ -3005,13 +3005,13 @@ class AutoTuner:
                 "The given dynamic dimension must provide a opt value generation function or a list of opt values"
             if not _spec_in_bounds(spec, base_profile.shapes):
                 continue
+            actual_val = base_profile.shapes[spec.input_idx][
+                spec.dim_idx]._opt()
             if self.skip_dynamic_tuning_buckets:
                 if spec.map_to_tuning_buckets is not None:
                     # Still include the bucketed value of the actual shape so the
                     # cache key used during profiling (raw) aligns with the key
                     # used during inference (bucketed via map_to_tuning_buckets).
-                    actual_val = base_profile.shapes[spec.input_idx][
-                        spec.dim_idx].val
                     mapped_val = spec.map_to_tuning_buckets(actual_val)
                     if mapped_val < 0:
                         # Lookup cannot use a measured winner for this input.
@@ -3023,8 +3023,7 @@ class AutoTuner:
             elif callable(spec.gen_tuning_buckets):
                 if tuning_config.tune_max_num_tokens is None:
                     # Use the current input size as the opt value
-                    opt_shapes = spec.gen_tuning_buckets(
-                        base_profile.shapes[spec.input_idx][spec.dim_idx].val)
+                    opt_shapes = spec.gen_tuning_buckets(actual_val)
                 else:
                     # Use the tune_max_num_tokens as the opt value
                     opt_shapes = spec.gen_tuning_buckets(
@@ -3038,11 +3037,10 @@ class AutoTuner:
                 opt_shapes.add(
                     min(
                         tuning_config.tune_max_num_tokens,
-                        base_profile.shapes[spec.input_idx][spec.dim_idx].val,
+                        actual_val,
                     ))
             else:
-                opt_shapes.add(
-                    base_profile.shapes[spec.input_idx][spec.dim_idx].val)
+                opt_shapes.add(actual_val)
             opt_shapes = sorted(list(opt_shapes))
             opt_shapes_max = tuple(opt_shapes[1:]) + (float('inf'), )
             opt_shapes_max = {

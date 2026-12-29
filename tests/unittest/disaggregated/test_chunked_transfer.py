@@ -202,7 +202,7 @@ def _make_projection_sender() -> Sender:
     )
 
     registrar = MagicMock()
-    registrar.self_rank_info = SimpleNamespace(cp_size=1, cp_rank=0)
+    registrar.self_rank_info = SimpleNamespace(cp_size=1, cp_rank=0, dkv_size=1)
     registrar.self_extractor = extractor
     registrar.get_peer_rank_info.return_value = peer_ri
     registrar.get_peer_overlap.return_value = SimpleNamespace(ranks=[0])
@@ -330,7 +330,7 @@ def _projection_task_for(start_block: int, end_block: int) -> KVSendTask:
 def test_context_parallelism_is_refused_only_for_a_piece_short_of_the_prompt():
     """The guard only fires for a piece short of the whole prompt; a sole whole-prompt piece passes."""
     sender = _make_projection_sender()
-    sender._registrar.self_rank_info = SimpleNamespace(cp_size=2, cp_rank=0)
+    sender._registrar.self_rank_info = SimpleNamespace(cp_size=2, cp_rank=0, dkv_size=1)
 
     sender._build_kv_write_meta(_projection_task_for(0, 8), _make_projection_req_info())
     with pytest.raises(ValueError, match="context parallelism"):

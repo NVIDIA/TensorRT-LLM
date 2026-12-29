@@ -80,6 +80,23 @@ _COLD_PAGE_FORMAT_CASES = [
     ("filename", "config", "valid"),
     [
         (generator.SERVE_SCHEMA, {}, True),
+        (generator.SERVE_SCHEMA, {"executor_runtime_config": {"rank0_io_gate_ms": 12}}, True),
+        (
+            generator.DISAGG_SCHEMA,
+            {
+                "generation_servers": {
+                    "executor_runtime_config": {
+                        "stagger_stream_interval": True,
+                        "stage_responses": True,
+                        "rank0_io_gate_ms": 12,
+                        "packed_postproc": True,
+                    }
+                }
+            },
+            True,
+        ),
+        (generator.SERVE_SCHEMA, {"executor_runtime_config": {"rank0_io_gate_ms": 31}}, False),
+        (generator.SERVE_SCHEMA, {"executor_runtime_config": {"packed_postproc": "on"}}, False),
         (generator.SERVE_SCHEMA, {"max_batch_size": 8}, True),
         (generator.SERVE_SCHEMA, {"max_batch_szie": 8}, False),
         (generator.SERVE_SCHEMA, {"max_batch_size": "eight"}, False),
@@ -937,6 +954,7 @@ _DECO_FIELD_CASES = [
     ({"qk_dtype": "mxfp8", "q_channels": 16, "k_channels": 16}, True),
     ({"qk_dtype": "mxfp8", "q_channels": 32, "k_channels": 32}, True),
     ({"basis": "separate", "qk_smoothing": True}, True),
+    ({"qk_smoothing": False}, True),
     ({"basis": "unknown"}, False),
     ({"qk_smoothing": "yes"}, False),
     ({"qk_dtype": "mxfp8", "v_dtype": "nvfp4"}, False),
@@ -1554,6 +1572,7 @@ _WARMUP_PLACEMENT = {"start_step": 0, "interval_steps": 4000}
                     "min_rows": 1 << 20,
                     "min_pos": 2,
                     "planner": "cost",
+                    "cost_min_batch_size_per_rank": 512,
                     "decay": 0.5,
                     "min_round_gain": 0.5,
                     "count_every_steps": 4,
@@ -1565,6 +1584,30 @@ _WARMUP_PLACEMENT = {"start_step": 0, "interval_steps": 4000}
         ),
         ({"num_slots": 288, "warmup_placement": {"interval_steps": 4000}}, False),
         ({"num_slots": 288, "warmup_placement": {**_WARMUP_PLACEMENT, "interval_steps": 0}}, False),
+        *[
+            (
+                {
+                    "num_slots": 288,
+                    "warmup_placement": {**_WARMUP_PLACEMENT, **options},
+                },
+                valid,
+            )
+            for options, valid in [
+                ({"cost_min_batch_size_per_rank": None}, True),
+                ({"cost_min_batch_size_per_rank": 512}, False),
+                ({"planner": "lpt", "cost_min_batch_size_per_rank": 512}, False),
+                ({"planner": "cost", "cost_min_batch_size_per_rank": True}, False),
+                ({"planner": "cost", "cost_min_batch_size_per_rank": False}, False),
+                ({"planner": "cost", "cost_min_batch_size_per_rank": "512"}, False),
+                ({"planner": "cost", "cost_min_batch_size_per_rank": 512.5}, False),
+                ({"planner": "cost", "cost_min_batch_size_per_rank": -1}, False),
+                ({"planner": "cost", "cost_min_batch_size_per_rank": 1}, True),
+                ({"planner": "cost", "cost_min_batch_size_per_rank": 0}, False),
+                ({"planner": "cost", "cost_min_batch_size_per_rank": 2**31 - 1}, True),
+                ({"planner": "cost", "cost_min_batch_size_per_rank": 2**31}, False),
+                ({"planner": "cost", "cost_min_batch_size_per_rank": 10**400}, False),
+            ]
+        ],
         ({"num_slots": 288, "warmup_placement": {**_WARMUP_PLACEMENT, "decay": 0}}, False),
         ({"num_slots": 288, "warmup_placement": {**_WARMUP_PLACEMENT, "step_ema": 1.0}}, False),
         ({"num_slots": 288, "warmup_placement": {**_WARMUP_PLACEMENT, "step_ema": -0.1}}, False),
@@ -1613,6 +1656,16 @@ def test_load_balancer_schema_matches_runtime(
     else:
         with pytest.raises(ValueError):
             MoeConfig(load_balancer=load_balancer)
+
+
+def test_warmup_cost_minimum_rejects_integral_float() -> None:
+    from tensorrt_llm.llmapi.llm_args import MoeWarmupPlacementConfig
+
+    # JSON Schema treats 512.0 as an integer. The runtime requires an integer input.
+    with pytest.raises(ValueError, match="cost_min_batch_size_per_rank"):
+        MoeWarmupPlacementConfig.model_validate(
+            {**_WARMUP_PLACEMENT, "planner": "cost", "cost_min_batch_size_per_rank": 512.0}
+        )
 
 
 @pytest.mark.parametrize(
@@ -1674,6 +1727,33 @@ def test_load_balancer_schema_defaults_match_runtime(
         ({"output_length_prediction": {"predictor": "ema"}}, False),
         ({"output_length_prediction": {"unknown": 1}}, False),
         ({"output_length_prediction": {}, "schedule_style": "generation_first"}, False),
+        (
+            {
+                "output_length_prediction": {},
+                "generation_servers": {
+                    "router": {
+                        "type": "load_balancing",
+                        "max_requests_per_server": 1,
+                        "queue_order": "priority",
+                    }
+                },
+            },
+            True,
+        ),
+        (
+            {
+                "output_length_prediction": {},
+                "generation_servers": {
+                    "router": {
+                        "type": "load_balancing",
+                        "max_requests_per_server": 1,
+                        "max_queue_wait_s": 30,
+                        "queue_order": "shortest_previous_turn",
+                    }
+                },
+            },
+            False,
+        ),
     ],
 )
 def test_output_length_prediction_schema_matches_runtime(
@@ -1808,6 +1888,12 @@ _GIB = 1 << 30
             for remote, valid in (
                 ({"level": {"size": _GIB}}, True),
                 ({"donor": {"size": _GIB}}, True),
+                ({"donor": {"size": _GIB, "ranks": None}}, True),
+                ({"donor": {"size": _GIB, "ranks": [0, 2, 4, 6]}}, True),
+                ({"donor": {"size": _GIB, "ranks": []}}, False),
+                ({"donor": {"size": _GIB, "ranks": [1, 1]}}, False),
+                ({"donor": {"size": _GIB, "ranks": [-1]}}, False),
+                ({"donor": {"size": _GIB, "ranks": [True]}}, False),
                 ({}, False),
                 ({"donor": {"size": 1}}, False),
                 ({"level": {"size": 0}}, False),
@@ -1918,6 +2004,15 @@ _GIB = 1 << 30
             {"defer_generation_only_release": True, "use_kv_cache_manager_v2": False},
             False,
         ),
+        ("kv_cache_config", {"disagg_gen_prealloc_tokens": 0}, True),
+        ("kv_cache_config", {"disagg_gen_prealloc_tokens": 96}, True),
+        ("kv_cache_config", {"disagg_gen_prealloc_tokens": -1}, False),
+        ("kv_cache_config", {"disagg_gen_prealloc_tokens": True}, False),
+        (
+            "kv_cache_config",
+            {"disagg_gen_prealloc_tokens": 96, "use_kv_cache_manager_v2": False},
+            False,
+        ),
         # BlockReuseConfig
         (
             "kv_cache_config",
@@ -1941,6 +2036,19 @@ _GIB = 1 << 30
             "attention_dp_config",
             {
                 "kv_cache_routing_conversation_affinity": True,
+                "kv_cache_routing_new_conv_placement": "least_prefill",
+                "kv_cache_routing_cached_token_weight": 0.01,
+                "kv_cache_routing_cached_token_threshold": 24576,
+            },
+            True,
+        ),
+        ("attention_dp_config", {"kv_cache_routing_cached_token_weight": -0.1}, False),
+        ("attention_dp_config", {"kv_cache_routing_cached_token_weight": 1.01}, False),
+        ("attention_dp_config", {"kv_cache_routing_cached_token_threshold": -1}, False),
+        (
+            "attention_dp_config",
+            {
+                "kv_cache_routing_conversation_affinity": True,
                 "kv_cache_routing_home_wait_rounds": 4,
             },
             True,
@@ -1955,7 +2063,39 @@ _GIB = 1 << 30
             },
             False,
         ),
+        ("attention_dp_config", {"enable_work_aware_routing": True}, True),
+        (
+            "attention_dp_config",
+            {"enable_work_aware_routing": True, "enable_kv_cache_aware_routing": False},
+            True,
+        ),
+        (
+            "attention_dp_config",
+            {"enable_work_aware_routing": False, "kv_cache_routing_conversation_affinity": True},
+            True,
+        ),
+        *(
+            ("attention_dp_config", {"enable_work_aware_routing": True, other: True}, False)
+            for other in (
+                "enable_kv_cache_aware_routing",
+                "kv_cache_routing_conversation_affinity",
+                "enable_kv_balanced_admission",
+            )
+        ),
         # SchedulerConfig
+        ("scheduler_config", {"context_demote_uncached_tokens": None}, True),
+        (
+            "scheduler_config",
+            {"context_demote_uncached_tokens": 0, "context_demote_max_iters": 0},
+            True,
+        ),
+        (
+            "scheduler_config",
+            {"context_demote_uncached_tokens": 24576, "context_demote_max_iters": 24},
+            True,
+        ),
+        ("scheduler_config", {"context_demote_uncached_tokens": -1}, False),
+        ("scheduler_config", {"context_demote_max_iters": -1}, False),
         (
             "scheduler_config",
             {"waiting_queue_policy": "priority", "waiting_queue_max_wait_s": 30},
@@ -2024,7 +2164,7 @@ _GIB = 1 << 30
 def test_cross_field_rules_match_runtime(
     schemas: dict[str, dict], section: str, config: dict, valid: bool
 ) -> None:
-    """Both schemas accept the remote cache, home-wait and waiting-queue options exactly when the models do."""
+    """Both schemas accept remote cache, attention-DP routing and waiting-queue options exactly when the models do."""
     from tensorrt_llm.llmapi.llm_args import AttentionDpConfig, KvCacheConfig, SchedulerConfig
 
     model = {
@@ -3132,6 +3272,104 @@ _LB = "load_balancing"
         ("context_servers", {"type": "conversation", "active_kv_ttl_s": True}, False),
         ("generation_servers", {"type": "conversation", "active_kv_inflight_weight": -1}, False),
         ("context_servers", {"type": "conversation", "args": {"active_kv_ttl_s": 60}}, False),
+        (
+            "generation_servers",
+            {
+                "type": _LB,
+                "max_requests_per_server": 1,
+                "max_queue_wait_s": 30,
+                "queue_order": "shortest_previous_turn",
+            },
+            True,
+        ),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 2, "queue_order": "priority"},
+            True,
+        ),
+        ("generation_servers", {"type": "round_robin", "queue_order": None}, True),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 2, "queue_order": "fifo"},
+            False,
+        ),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 2, "queue_order": "SHORTEST_PREVIOUS_TURN"},
+            False,
+        ),
+        ("generation_servers", {"type": _LB, "queue_order": "shortest_previous_turn"}, False),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 1, "queue_order": "shortest_previous_turn"},
+            False,
+        ),
+        (
+            "generation_servers",
+            {
+                "type": _LB,
+                "max_requests_per_server": 2,
+                "max_queue_wait_s": 30,
+                "queue_order": "Shortest_Previous_Turn",
+            },
+            True,
+        ),
+        (
+            "generation_servers",
+            {
+                "type": _LB,
+                "max_requests_per_server": 2,
+                "max_queue_wait_s": True,
+                "queue_order": "shortest_previous_turn",
+            },
+            False,
+        ),
+        ("generation_servers", {"type": _LB, "queue_order": "PRIORITY"}, True),
+        ("generation_servers", {"type": "round_robin", "queue_order": "priority"}, True),
+        (
+            "generation_servers",
+            {
+                "type": "round_robin",
+                "max_requests_per_server": 1,
+                "max_queue_wait_s": 30,
+                "queue_order": "shortest_previous_turn",
+            },
+            False,
+        ),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 1, "queue_order": 5},
+            False,
+        ),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 1, "queue_order": ""},
+            False,
+        ),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 1, "queue_order": ["priority"]},
+            False,
+        ),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 1, "queue_order": "priority\n"},
+            False,
+        ),
+        ("context_servers", {"type": _LB, "queue_order": "priority"}, True),
+        ("context_servers", {"type": _LB, "queue_order": None}, True),
+        ("context_servers", {"type": _LB, "queue_order": "shortest_previous_turn"}, False),
+        # A null option is unset, also for a router that takes neither option.
+        (
+            "context_servers",
+            {"type": "conversation", "queue_order": None, "max_queue_wait_s": None},
+            True,
+        ),
+        (
+            "generation_servers",
+            {"type": "conversation", "queue_order": None, "max_queue_wait_s": None},
+            True,
+        ),
     ],
 )
 def test_pooled_router_keys_match_runtime(
@@ -3153,6 +3391,20 @@ def test_pooled_router_keys_match_runtime(
             start()
     validator = Draft202012Validator(schemas[generator.DISAGG_SCHEMA])
     assert validator.is_valid({section: {"router": router}}) == valid
+
+
+@pytest.mark.parametrize("section", ["context_servers", "generation_servers"])
+def test_a_router_plugin_keeps_its_queue_options(schemas: dict[str, dict], section: str) -> None:
+    """A custom router plugin gets queue_order and a null option as written, and the schema accepts them."""
+    from tensorrt_llm.llmapi.disagg_utils import extract_disagg_cfg
+
+    router = {"type": "my_pkg.mod:MyRouter", "queue_order": "fifo", "max_queue_wait_s": None}
+    config = extract_disagg_cfg(**{section: {"router": copy.deepcopy(router)}})
+    role = config.ctx_router_config if section == "context_servers" else config.gen_router_config
+    assert role.args == {"queue_order": "fifo", "max_queue_wait_s": None}
+    assert Draft202012Validator(schemas[generator.DISAGG_SCHEMA]).is_valid(
+        {section: {"router": router}}
+    )
 
 
 def test_disagg_node_id_matches_runtime(schemas: dict[str, dict]) -> None:
@@ -3703,3 +3955,54 @@ def test_disagg_dwdp_accepts_inherited_ulysses_cp_layout(schemas: dict[str, dict
             },
         }
     )
+
+
+@pytest.mark.parametrize("filename", [generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA])
+def test_engram_fabric_sharing(schemas: dict[str, dict], filename: str) -> None:
+    from pydantic import ValidationError
+
+    from tensorrt_llm.llmapi.llm_args import EngramRuntimeConfig
+
+    validator = Draft202012Validator(schemas[filename])
+    base = {"directory": "/shared/run"}
+    assert not validator.is_valid({"engram_config": base})
+    with pytest.raises(ValidationError):
+        EngramRuntimeConfig.model_validate(base)
+    for overrides, valid in [
+        ({"role": "gen_export"}, True),
+        ({}, True),
+        ({"discovery_timeout_s": 0}, True),
+        ({"role": "ctx_import"}, True),
+        ({"role": "both"}, False),
+        ({"directory": "relative"}, False),
+        ({"directory": "/shared/../run"}, False),
+        ({"directory": "/shared//run"}, False),
+        ({"directory": "/shared/$USER"}, False),
+        ({"directory": "/shared/.private/run-42/"}, True),
+        ({"discovery_timeout_s": -1}, False),
+        ({"discovery_timeout_s": float("inf")}, False),
+        ({"discovery_timeout_s": 3600}, True),
+        ({"discovery_timeout_s": 3601}, False),
+        ({"replicas": 0}, False),
+        ({"num_export_shards": 4}, True),
+        ({"export_tp": 2}, False),
+        ({"num_export_shards": False}, False),
+        ({"num_export_shards": 0}, False),
+        ({"typo": True}, False),
+    ]:
+        value = {**base, **overrides}
+        settings = {"fabric_sharing": value}
+        config = {"engram_config": settings}
+        if filename == generator.DISAGG_SCHEMA:
+            section = (
+                "generation_servers" if value.get("role") == "gen_export" else "context_servers"
+            )
+            config = {section: config}
+        assert validator.is_valid(config) == valid, value
+        if valid:
+            runtime = EngramRuntimeConfig.model_validate(settings)
+            assert runtime.fabric_sharing is not None
+            assert runtime.fabric_sharing.role == value.get("role")
+        else:
+            with pytest.raises(ValidationError):
+                EngramRuntimeConfig.model_validate(settings)

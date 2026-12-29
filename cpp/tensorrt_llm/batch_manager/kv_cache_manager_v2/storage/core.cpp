@@ -70,7 +70,9 @@ size_t tierAllocationGranularity(CacheTier tier, size_t quota)
 void SlotIdMap::append(size_t chunk)
 {
     TLLM_CHECK_DEBUG(mChunkIndices.count(chunk) == 0);
-    mChunkIndices[chunk] = mChunks.size();
+    // Reserve vector space before mutating mChunkIndices so append is strongly exception-safe.
+    mChunks.reserve(mChunks.size() + 1);
+    mChunkIndices.emplace(chunk, mChunks.size());
     mChunks.push_back(chunk);
 }
 
@@ -259,6 +261,14 @@ void SlotAllocator::prepareForShrink(SlotCount newNumSlots)
     TLLM_CHECK_DEBUG(check());
     TLLM_CHECK_DEBUG(mTargetCapacity == mCapacity);
     TLLM_CHECK_DEBUG(newNumSlots < mCapacity);
+    // When no issued slot lies in [newNumSlots, mCapacity), every recycled slot is already in
+    // [0, newNumSlots), so we can lower mTargetCapacity without rebuilding mRecycledSlots.
+    if (mNumActiveSlots <= newNumSlots)
+    {
+        mTargetCapacity = newNumSlots;
+        TLLM_CHECK_DEBUG(check());
+        return;
+    }
     decltype(mRecycledSlots) newRecycled;
     SlotCount newNumReady = 0;
     SlotCount const oldNumReady = mNumReadyRecycledSlots;
@@ -517,6 +527,27 @@ void HostSlotPool::waitSlotUsable(SlotId slot) const
     mHostMem.waitUsable(mSlotSize * (toSizeT(slot) + 1));
 }
 
+SlotCount HostSlotPool::safeLiveShrinkSlots(SlotCount minNumSlots)
+{
+    size_t const minBytes = alignedSize(minNumSlots);
+    size_t const safeBytes = mHostMem.safeShrinkSize(minBytes);
+    if (safeBytes <= minBytes)
+    {
+        return minNumSlots;
+    }
+    return std::max(minNumSlots, slotCountValueFromSize(safeBytes / mSlotSize));
+}
+
+void HostSlotPool::shrinkLive(SlotCount newNumSlots)
+{
+    mHostMem.shrinkLive(alignedSize(newNumSlots));
+}
+
+void HostSlotPool::tryGrowSync(SlotCount newNumSlots)
+{
+    mHostMem.tryGrowSync(alignedSize(newNumSlots));
+}
+
 size_t HostSlotPool::alignedSize(SlotCount numSlots) const noexcept
 {
     // Rounded to the unit memory is allocated and released in, which is what
@@ -722,6 +753,16 @@ void PoolGroupBase::waitUsable() const
     }
 }
 
+SlotCount PoolGroupBase::safeLiveShrinkSlots(SlotCount minNumSlots)
+{
+    SlotCount safe = minNumSlots;
+    for (auto& pool : mPools)
+    {
+        safe = std::max(safe, pool->safeLiveShrinkSlots(safe));
+    }
+    return safe;
+}
+
 std::vector<Slot> PoolGroupBase::allocateMultiple(SlotCount numSlots, LocalityDomainId localityDomainId)
 {
     if (numSlots == SlotCount{0})
@@ -761,12 +802,82 @@ void PoolGroupBase::destroy()
     mDestroyed = true;
 }
 
+void PoolGroupBase::shrinkPoolsLive(SlotCount newNumSlots, LocalityDomainId localityDomainId)
+{
+    if (numLocalityDomains() > 1)
+    {
+        resizePools(newNumSlots, localityDomainId);
+        return;
+    }
+    TLLM_CHECK_DEBUG(localityDomainId == LocalityDomainId{0});
+    for (auto& p : mPools)
+    {
+        p->shrinkLive(newNumSlots);
+    }
+    TLLM_CHECK_DEBUG_WITH_INFO(mSlotAllocators[LocalityDomainId{0}]->numSlots() <= getNumSlotsFromPools(),
+        "After shrinkPoolsLive: allocator capacity exceeds pool capacity");
+}
+
+void PoolGroupBase::tryExpandPoolsSync(SlotCount newNumSlots, LocalityDomainId localityDomainId)
+{
+    if (numLocalityDomains() > 1)
+    {
+        resizePools(newNumSlots, localityDomainId);
+        return;
+    }
+    TLLM_CHECK_DEBUG(localityDomainId == LocalityDomainId{0});
+    std::vector<SlotCount> oldCounts;
+    oldCounts.reserve(mPools.stdSize());
+    for (auto const& p : mPools)
+    {
+        oldCounts.push_back(p->numSlots());
+    }
+    PoolIndex resized{0};
+    try
+    {
+        for (; resized < mPools.size(); ++resized)
+        {
+            mPools[resized]->tryGrowSync(newNumSlots);
+        }
+    }
+    catch (...)
+    {
+        for (PoolIndex poolIdx{0}; poolIdx < resized; ++poolIdx)
+        {
+            mPools[poolIdx]->shrinkLive(oldCounts[toSizeT(poolIdx)]);
+        }
+        throw;
+    }
+    TLLM_CHECK_DEBUG_WITH_INFO(mSlotAllocators[LocalityDomainId{0}]->numSlots() <= getNumSlotsFromPools(),
+        "After tryExpandPoolsSync: allocator capacity exceeds pool capacity");
+}
+
 void PoolGroupBase::resizePools(std::optional<SlotCount> newNumSlots, LocalityDomainId localityDomainId)
 {
     TLLM_CHECK_DEBUG(localityDomainId == LocalityDomainId{0});
-    SlotCount n = newNumSlots.value_or(mSlotAllocators[LocalityDomainId{0}]->numSlots());
-    for (auto& p : mPools)
-        p->resize(n);
+    SlotCount const n = newNumSlots.value_or(mSlotAllocators[LocalityDomainId{0}]->numSlots());
+    std::vector<SlotCount> oldCounts;
+    oldCounts.reserve(mPools.stdSize());
+    for (auto const& p : mPools)
+    {
+        oldCounts.push_back(p->numSlots());
+    }
+    PoolIndex resized{0};
+    try
+    {
+        for (; resized < mPools.size(); ++resized)
+        {
+            mPools[resized]->resize(n);
+        }
+    }
+    catch (...)
+    {
+        for (PoolIndex poolIdx{0}; poolIdx < resized; ++poolIdx)
+        {
+            mPools[poolIdx]->resize(oldCounts[toSizeT(poolIdx)]);
+        }
+        throw;
+    }
     // Mirrors Python PoolGroupBase.resize_pools: assert NDEBUG or self._check(True)
     // After resize, allocator capacity must not exceed pool capacity (allow mismatch).
     TLLM_CHECK_DEBUG_WITH_INFO(mSlotAllocators[LocalityDomainId{0}]->numSlots() <= getNumSlotsFromPools(),
@@ -978,19 +1089,41 @@ void GpuPoolGroup::resizeSlotMap(SlotCount numSlots, LocalityDomainId localityDo
     {
         throw OutOfPagesError("GpuPoolGroup: slot ranges exceed the virtual memory reservation");
     }
+    size_t const oldNumChunks = slotMap.chunks().size();
     while (slotMap.chunks().size() < numChunks)
     {
-        size_t chunk;
-        if (!mFreeChunks.empty())
+        bool const fromFreeList = !mFreeChunks.empty();
+        size_t const chunk = fromFreeList ? mFreeChunks.top() : mNumChunks;
+        try
         {
-            chunk = mFreeChunks.top();
+            slotMap.append(chunk);
+        }
+        catch (...)
+        {
+            // Roll back any chunks already acquired in this call without losing chunk IDs.
+            while (slotMap.chunks().size() > oldNumChunks)
+            {
+                size_t const added = slotMap.pop();
+                mChunkOwner[added] = -1;
+                if (added + 1 == mNumChunks)
+                {
+                    --mNumChunks;
+                }
+                else
+                {
+                    mFreeChunks.push(added);
+                }
+            }
+            throw;
+        }
+        if (fromFreeList)
+        {
             mFreeChunks.pop();
         }
         else
         {
-            chunk = mNumChunks++;
+            ++mNumChunks;
         }
-        slotMap.append(chunk);
         mChunkOwner[chunk] = static_cast<int8_t>(localityDomainId.value());
     }
     while (slotMap.chunks().size() > numChunks)
@@ -1019,12 +1152,12 @@ void GpuPoolGroup::resizePools(std::optional<SlotCount> newNumSlots, LocalityDom
         oldCounts.push_back(count);
         oldNumSlots = std::max(oldNumSlots, count);
     }
-    if (target > oldNumSlots)
-    {
-        resizeSlotMap(target, localityDomainId);
-    }
     try
     {
+        if (target > oldNumSlots)
+        {
+            resizeSlotMap(target, localityDomainId);
+        }
         for (auto& pool : mPools)
         {
             static_cast<GpuSlotPool&>(*pool).resize(target, localityDomainId);

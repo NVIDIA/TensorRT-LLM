@@ -1352,13 +1352,19 @@ def sparse_gqa_decode(
     return out
 
 
-def serves(q: torch.Tensor, k_cache: torch.Tensor, selected_tokens: torch.Tensor) -> bool:
+def serves(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    selected_tokens: torch.Tensor,
+    max_rows: Optional[int] = None,
+) -> bool:
     """Whether the target sends this decode call (no prefill pair) here: a certified head
-    geometry and pool dtype, at most `MAX_ROWS` rows of it."""
+    geometry and pool dtype, at most `MAX_ROWS` rows of it, or at most `max_rows` rows where
+    the caller routes a geometry the table leaves out (the reach it passes to the call)."""
     if q.dim() != 3 or k_cache.dim() != 4 or q.dtype != torch.bfloat16:
         return False
     rows, num_q_heads, head_dim = q.shape
-    cap = MAX_ROWS.get((num_q_heads, k_cache.shape[1], k_cache.dtype), 0)
+    cap = max(MAX_ROWS.get((num_q_heads, k_cache.shape[1], k_cache.dtype), 0), max_rows or 0)
     return (
         0 < rows <= cap
         and head_dim == HEAD_DIM
@@ -1370,7 +1376,8 @@ def serves(q: torch.Tensor, k_cache: torch.Tensor, selected_tokens: torch.Tensor
 #: Rows the target sends here per (q heads, KV heads, pool dtype), up to the row counts measured
 #: faster than the composition: a tp4 / tep4 rank over bf16, a dep4 rank and a tp2 / tep2 rank
 #: under kv_fp8. Anything else keeps `qsa_paged_sparse_gqa` (24 / 2 over bf16 measured slower:
-#: a bf16 tile slot holds 70 KB, one CTA an SM).
+#: a bf16 tile slot holds 70 KB, one CTA an SM) unless the caller names a reach (`max_rows`), as
+#: the target's opt-in switch does for a Qwen4-35B-A3B tp4 / tep4 rank (4 q / 1 KV head, bf16).
 MAX_ROWS = {
     (6, 1, torch.bfloat16): 16,
     (24, 2, torch.float8_e4m3fn): 128,
@@ -1388,6 +1395,12 @@ _DEP4 = dict(
 _TEP2 = dict(
     _QSA, q_heads=12, kv_heads=1, slots=128, slot_pages=24, layer=11, kv=torch.float8_e4m3fn
 )
+#: A Qwen4-35B-A3B tp4 / tep4 rank: 16 q and 2 KV heads over four ranks (the KV heads replicated)
+#: is 4 q heads on 1 KV head over the bf16 trunk, whose slot holds the 10 attention layers' K and
+#: V role pages (the calls read layer 9's); the target routes it with a reach of 16 rows.
+_Q4_TP4 = dict(
+    _QSA, q_heads=4, kv_heads=1, slots=4, slot_pages=20, layer=9, kv=torch.bfloat16, max_rows=16
+)
 #: The element offset the cells' pools straddle in the layer's K and V planes.
 _OFFSET_EDGE = 2**31
 
@@ -1403,6 +1416,7 @@ def _verify(member: dict, requests: int, rows: int = 4, last=196607, step=4099, 
 _TEP4_ROW = dict(gate="row", row_heads=17)
 _DEP4_ROW = dict(gate="row", row_heads=55)
 _TEP2_ROW = dict(gate="row", row_heads=29)
+_Q4_TP4_ROW = dict(gate="row", row_heads=13)
 #: The draft layer's site: the gate half of its interleaved `[T, Hq, 2 x 256]` q projection.
 _DRAFT = dict(gate="interleaved")
 
@@ -1433,6 +1447,30 @@ class QsaSparseGqaSplitkCute(OpWrapper):
             "slice), short sequences, holes, one foreign row, ungated",
             spec=dict(
                 _TEP4,
+                segments=((77, 1), (2047, 1), (9000, 1)),
+                row_offset=1,
+                holes=True,
+                foreign=True,
+            ),
+        ),
+        Cell(
+            why="q4 tp4 MTP3 verify: 1 request x 4 rows at position 131071, 4 q / 1 KV head "
+            "over the bf16 trunk, 33 splits + gated merge, captured",
+            spec=_verify(_Q4_TP4, 1, last=131071, splits=33, capture=True, **_Q4_TP4_ROW),
+        ),
+        Cell(
+            why="q4 tp4 draft step: 1 row at position 131071, gated (33 splits)",
+            spec=_verify(_Q4_TP4, 1, rows=1, last=131071, splits=33, **_Q4_TP4_ROW),
+        ),
+        Cell(
+            why="q4 tp4 reach: 4 requests x 4 rows = 16, 9 splits, gated, captured",
+            spec=_verify(_Q4_TP4, 4, splits=9, capture=True, **_Q4_TP4_ROW),
+        ),
+        Cell(
+            why="q4 tp4 mixed step's generation rows: 3 rows off a wider selection, short "
+            "sequences, holes, one foreign row, ungated",
+            spec=dict(
+                _Q4_TP4,
                 segments=((77, 1), (2047, 1), (9000, 1)),
                 row_offset=1,
                 holes=True,
@@ -1495,7 +1533,9 @@ class QsaSparseGqaSplitkCute(OpWrapper):
     or not); the engine's warmup runs each captured batch eagerly, so no compile lands inside a
     capture. Routed by `serves` / `MAX_ROWS` from the target's `_sparse_gqa`: the decode
     step's trunk layers and the MTP draft layer (gated), and a mixed step's generation rows
-    (ungated).
+    (ungated). A geometry the table leaves out is routed only by a caller that names its reach
+    (`max_rows`, which `serves` and the call both take): the Qwen4-35B-A3B FP8 target routes its
+    tp4 / tep4 rank (4 q heads on 1 KV head over bf16) up to 16 rows.
 
     Preconditions:
       - PDL: the split pass reads q, and the merge the gate, before their grid-dependency

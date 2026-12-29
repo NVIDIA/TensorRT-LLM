@@ -763,6 +763,34 @@ def test_output_projection_uses_fused_fp8_path(monkeypatch):
     assert packed_scale.dtype == torch.uint8
 
 
+@pytest.mark.parametrize("pdl", [False, True])
+def test_cold_k64_capture_preserves_eager_compilation(
+    monkeypatch: pytest.MonkeyPatch, pdl: bool
+) -> None:
+    from tensorrt_llm._torch.custom_ops import dspark_attention_custom_op as attention
+
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    ordinary = {(*attention._K64_SHAPE, mode): Mock() for mode in (False, True)}
+    monkeypatch.setattr(attention, "_dspark_attention_kernel_cache", ordinary)
+    monkeypatch.setattr(attention, "_dspark_k64_cache", {})
+    compile_kernel = Mock()
+    monkeypatch.setattr(attention, "_compile_dspark_attention", compile_kernel)
+    capturing = Mock(return_value=True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", capturing)
+
+    ctas = 148
+    fallback = attention._get_dspark_k64_kernel(ctas=ctas, pdl=pdl)
+    assert fallback is ordinary[(*attention._K64_SHAPE, pdl)]
+    compile_kernel.assert_not_called()
+    assert not attention._dspark_k64_cache
+
+    capturing.return_value = False
+    compiled = attention._get_dspark_k64_kernel(ctas=ctas, pdl=pdl)
+    compile_kernel.assert_called_once_with(1, "sm_103", 128, 64, pdl, k64_ctas=ctas)
+    assert compiled is compile_kernel.return_value
+    assert attention._dspark_k64_cache[ctas, pdl] is compiled
+
+
 def test_context_wkv_autotune_bucket_contract():
     from tensorrt_llm._torch.custom_ops.dspark_attention_custom_op import (
         _gen_dspark_context_wkv_m_profiles,
@@ -1434,6 +1462,7 @@ def test_forward_batched_reuses_ring_attention_metadata(monkeypatch, with_valid_
         _dspark_freqs_table=Mock(return_value=precompute_dspark_freqs_cis(2, 256)),
         _tp_attention_ready=False,
         _fuses_moe_boundary=Mock(return_value=False),
+        _fuses_local_moe_boundary=Mock(return_value=False),
         _initial_pre_mix=Mock(return_value=None),
         _forward_stage=stage_call,
         uses_lagged_pre=False,

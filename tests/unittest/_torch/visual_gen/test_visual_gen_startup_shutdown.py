@@ -22,6 +22,7 @@ import pytest
 from tensorrt_llm import visual_gen
 from tensorrt_llm._torch.visual_gen import executor as executor_module
 from tensorrt_llm.commands import serve
+from tensorrt_llm.serve.api.visual_gen import server as visual_gen_server
 
 pytestmark = pytest.mark.cpu_only
 
@@ -66,7 +67,7 @@ def test_sigterm_after_visual_gen_startup_shuts_down_model(
         handler(signal.SIGTERM, None)
 
     monkeypatch.setattr(visual_gen, "VisualGen", lambda **_: model)
-    monkeypatch.setattr(serve, "OpenAIServer", interrupt_server_setup)
+    monkeypatch.setattr(visual_gen_server, "VisualGenServer", interrupt_server_setup)
 
     with pytest.raises(SystemExit) as exc_info:
         serve.launch_visual_gen_server("127.0.0.1", 0, "test-model")
@@ -133,6 +134,20 @@ def test_a_bad_x264_preset_variable_is_refused_before_the_model_loads(
         serve.launch_visual_gen_server("127.0.0.1", 0, "test-model")
 
 
+def test_metadata_server_config_is_refused_before_the_model_loads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def load_model(*args, **kwargs) -> None:
+        raise AssertionError("the model was loaded")
+
+    monkeypatch.setattr(visual_gen, "VisualGen", load_model)
+
+    with pytest.raises(ValueError, match="metadata_server_config_file"):
+        serve.launch_visual_gen_server(
+            "127.0.0.1", 0, "test-model", metadata_server_cfg=SimpleNamespace()
+        )
+
+
 def test_the_media_load_pool_size_reaches_the_server(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -149,7 +164,7 @@ def test_the_media_load_pool_size_reaches_the_server(
     # The startup record reads the real settings model.
     model.args = visual_gen.VisualGenArgs()
     monkeypatch.setattr(visual_gen, "VisualGen", lambda **_: model)
-    monkeypatch.setattr(serve, "OpenAIServer", build_server)
+    monkeypatch.setattr(visual_gen_server, "VisualGenServer", build_server)
     info_lines = []
     monkeypatch.setattr(serve.logger, "info", lambda msg, *a, **k: info_lines.append(str(msg)))
 

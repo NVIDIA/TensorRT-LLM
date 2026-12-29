@@ -11,8 +11,8 @@ import queue
 import threading
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
-from types import SimpleNamespace
-from typing import cast
+from types import ModuleType, SimpleNamespace
+from typing import Literal, cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -31,6 +31,7 @@ from tensorrt_llm.executor.utils import (
     ErrorResponse,
     PostprocWorkerConfig,
     RequestError,
+    RequestRejectedError,
     ResponseWrapper,
 )
 from tensorrt_llm.executor.zmq_wire import control as zmq_control_mod
@@ -419,7 +420,11 @@ def test_close_notifies_live_entries_aborts_drains_and_put_error_pops() -> None:
         a.close()
         assert {i.handle for i in sa.items} == {0, 1}
         assert all(
-            i.is_error and i.is_final and i.error_message == "adapter closed" for i in sa.items
+            i.is_error
+            and i.is_final
+            and i.error_message == "adapter closed"
+            and i.error_cause == "generic"
+            for i in sa.items
         )
         assert c_live in w.aborted and c_q not in w._results and not a._queued
         late_rsp, files = _exporting_rsp(c_live, [5], final=True)
@@ -456,7 +461,9 @@ def test_event_loop_error_broadcast_keeps_kill_gate_clear(reject_sink: bool) -> 
         if not reject_sink:
             assert {i.handle for i in sink.items} == {0, 1}
             assert all(
-                i.is_error and "Event loop terminated with error: kv oom" in (i.error_message or "")
+                i.is_error
+                and i.error_cause == "engine_dead"
+                and "Event loop terminated with error: kv oom" in (i.error_message or "")
                 for i in sink.items
             )
         else:
@@ -468,7 +475,11 @@ def test_event_loop_error_broadcast_keeps_kill_gate_clear(reject_sink: bool) -> 
         setattr(wq.engine, "_event_loop_error", RuntimeError("kv oom"))
         assert wq._await_response_helper(timeout=0.01) is False and not wq._delivered.is_set()
         assert aq.flush_queued() == 0 and len(sink_q.items) == 1
-        assert sink_q.items[0].is_error and "kv oom" in (sink_q.items[0].error_message or "")
+        assert (
+            sink_q.items[0].is_error
+            and sink_q.items[0].error_cause == "engine_dead"
+            and "kv oom" in (sink_q.items[0].error_message or "")
+        )
 
 
 def test_start_thread_concurrent_first_submit_starts_once() -> None:
@@ -650,7 +661,10 @@ def test_mid_submit_crash_before_results_store_delivers_single_error(
         c1 = a.submit_request("s", 1, _req())
         expected = {0, 1} if with_existing else {1}
         assert {i.handle for i in sink.items} == expected and len(sink.items) == len(expected)
-        assert all(i.is_error and "kv oom" in (i.error_message or "") for i in sink.items)
+        assert all(
+            i.is_error and i.error_cause == "engine_dead" and "kv oom" in (i.error_message or "")
+            for i in sink.items
+        )
         assert c1 not in w._results and (c0 is None or c0 not in w._results)
     finally:
         a.close()
@@ -666,12 +680,16 @@ def test_mid_submit_crash_before_results_store_delivers_single_error(
         orig_finish = ad._finish
         finish_entered = 0
 
-        def _paused_finish(entry: da_mod._Entry, err_msg: str | None = None) -> None:
+        def _paused_finish(
+            entry: da_mod._Entry,
+            err_msg: str | None = None,
+            error_cause: Literal["generic", "engine_dead", "rejected"] = "generic",
+        ) -> None:
             nonlocal finish_entered
             finish_entered += 1
             popped.set()
             wait_ok.append(delivered.wait(5.0))
-            orig_finish(entry, err_msg)
+            orig_finish(entry, err_msg, error_cause=error_cause)
 
         def _broadcast_worker() -> None:
             cids = list(wd._results.keys())
@@ -701,7 +719,11 @@ def test_mid_submit_crash_before_results_store_delivers_single_error(
             for t in bcast_thread:
                 t.join(5.0)
         assert all(wait_ok) and len(wait_ok) == 3 and finish_entered == 1
-        assert len(sink_dup.items) == 1 and sink_dup.items[0].is_error
+        assert (
+            len(sink_dup.items) == 1
+            and sink_dup.items[0].is_error
+            and sink_dup.items[0].error_cause == "engine_dead"
+        )
         assert cid not in wd._results
 
 
@@ -737,16 +759,32 @@ def test_unsubmitted_request_multimodal_handles_released() -> None:
 
     def _fail_submit(req: GenerationRequest, _w: _FakeWorker) -> None:
         if req.id == 1:
+            raise RequestRejectedError("rejected client input")
+        if req.id == 2:
             raise RequestError("bad request")
         raise RuntimeError("unexpected submit error")
 
-    with _open({"s": _Sink()}, _fail_submit) as (_w, a):
+    sink_fail = _Sink()
+    with _open({"s": sink_fail}, _fail_submit) as (_w, a):
+        r_rej, rel_rej = _mm_req()
+        a.submit_request("s", 0, r_rej)
+        assert rel_rej.call_count == 1
+        assert (
+            len(sink_fail.items) == 1
+            and sink_fail.items[0].is_error
+            and sink_fail.items[0].error_cause == "rejected"
+        )
         r_req_err, rel_req_err = _mm_req()
-        a.submit_request("s", 0, r_req_err)
+        a.submit_request("s", 1, r_req_err)
         assert rel_req_err.call_count == 1
+        assert (
+            len(sink_fail.items) == 2
+            and sink_fail.items[1].is_error
+            and sink_fail.items[1].error_cause == "generic"
+        )
         r_exc, rel_exc = _mm_req()
         with pytest.raises(RuntimeError, match="unexpected submit error"):
-            a.submit_request("s", 1, r_exc)
+            a.submit_request("s", 2, r_exc)
         assert rel_exc.call_count == 1
 
     with _open({"s": _Sink(), "u": _Sink()}) as (w, a):
@@ -866,7 +904,7 @@ def test_close_ordering_after_in_flight_pushes_and_rejecting_close_sink() -> Non
 
     class _QueuedCrashSink:
         def try_push_batch(self, items: Sequence[dg.DirectResponseItem]) -> bool:
-            if {i.handle for i in items} == {1, 2}:
+            if {i.handle for i in items} == {0, 1, 2}:
                 q_entered.set()
                 q_wait_ok.append(q_release.wait(5.0))
             q_items.extend(items)
@@ -893,7 +931,10 @@ def test_close_ordering_after_in_flight_pushes_and_rejecting_close_sink() -> Non
         t2.join(5.0)
     assert not t2.is_alive() and q_wait_ok == [True] and s2.pushing == 0
     assert {i.handle for i in q_items} == {0, 1, 2} and len(q_items) == 3
-    assert all(i.is_error and "kv oom" in (i.error_message or "") for i in q_items)
+    assert all(
+        i.is_error and i.error_cause == "engine_dead" and "kv oom" in (i.error_message or "")
+        for i in q_items
+    )
 
     # 3. Rejecting or raising sink during close() still receives disconnect notice and aborts work.
     for boom in (False, True):
@@ -960,3 +1001,639 @@ def test_release_failure_does_not_abort_healthy_stream_delivery(
         a.unregister_stream("a")
         w.deliver([_rsp(ca, [1], final=True), _rsp(cb, [42], final=True)])
         assert [i.token_ids for i in healthy.items] == [((42,),)] and healthy.items[0].is_final
+
+
+def test_release_disagg_handles_and_dedup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Queued and cancelled requests release disaggregated tensor handles exactly once."""
+    import tensorrt_llm.executor.zmq_wire.tensor_handles as th_mod
+
+    released: list[object] = []
+
+    def _fake_collect(*containers: object) -> list[object]:
+        out: list[object] = []
+        for c in containers:
+            if isinstance(c, list):
+                out.extend(c)
+            elif c is not None:
+                out.append(c)
+        return out
+
+    monkeypatch.setattr(th_mod, "_collect_external_tensor_handles", _fake_collect)
+    monkeypatch.setattr(th_mod, "release_external_tensor_handle", released.append)
+
+    shared_h = object()
+    only_dp_h = object()
+    pos_h = object()
+    deltas_h = object()
+    mm_released: list[bool] = []
+
+    class _FakeMM:
+        multimodal_data = [shared_h]
+
+        def release_handles(self) -> None:
+            mm_released.append(True)
+
+    class _FakeDP:
+        multimodal_embedding_handles = [shared_h, only_dp_h]
+        mrope_position_ids_handle = pos_h
+        mrope_position_deltas_handle = deltas_h
+
+    req = _req()
+    setattr(req, "multimodal_params", _FakeMM())
+    setattr(req, "disaggregated_params", _FakeDP())
+
+    with _open({"s": _Sink()}) as (_w, a):
+        a.submit_request("s", 1, req, queued=True)
+        a.cancel("s", 1)
+
+    assert mm_released == [True]
+    assert released == [only_dp_h, pos_h, deltas_h]
+    assert req.disaggregated_params.multimodal_embedding_handles is None
+    assert req.disaggregated_params.mrope_position_ids_handle is None
+    assert req.disaggregated_params.mrope_position_deltas_handle is None
+
+
+def test_corrupt_final_response_skips_abort() -> None:
+    """Corrupt ResponseWrapper with is_final=True must not call abort_request."""
+    from tensorrt_llm.executor.utils import ResponseWrapper
+
+    class _BadResult:
+        is_final = True
+        sequence_index = 0
+        finish_reasons: list[object] = []
+
+        @property
+        def output_token_ids(self) -> object:
+            raise RuntimeError("corrupt tokens")
+
+    class _BadResp(da_mod.LlmResponse):
+        def __init__(self, cid: int, final: bool) -> None:
+            self.client_id = cid
+            self._err = False
+            self.result = _BadResult()
+            self.result.is_final = final
+
+        def has_error(self) -> bool:
+            return False
+
+    sink = _Sink()
+    with _open({"s": sink}) as (w, a):
+        c_final = a.submit_request("s", 1, _req())
+        c_mid = a.submit_request("s", 2, _req())
+        w.deliver(
+            [
+                ResponseWrapper(_BadResp(c_final, True)),
+                ResponseWrapper(_BadResp(c_mid, False)),
+            ]
+        )
+        assert c_final not in w.aborted
+        assert c_mid in w.aborted
+        assert len(sink.items) == 2
+        assert all(item.is_error and item.is_final for item in sink.items)
+
+
+def test_close_fences_submit_and_flush_queued_isolates_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify close() fences concurrent _exec_submit and flush_queued isolates bad requests."""
+    sink_bad = _Sink()
+    sink_good = _Sink()
+    with _open({"bad": sink_bad, "good": sink_good}) as (w, a):
+        orig_submit = w.submit
+
+        def _flaky_submit(req: object) -> None:
+            cid = getattr(req, "id", None)
+            if cid == bad_cid:
+                w._client_id_to_request_id[cid] = cid
+                raise RuntimeError("unexpected submit boom")
+            orig_submit(req)
+
+        bad_cid = a.submit_request("bad", 1, _req(), queued=True)
+        good_cid = a.submit_request("good", 1, _req(), queued=True)
+        setattr(w, "submit", _flaky_submit)
+        flushed = a.flush_queued()
+        assert flushed == 1
+        assert bad_cid in w.aborted
+        assert len(sink_bad.items) == 1 and sink_bad.items[0].is_error
+        w.deliver([_rsp(good_cid, [99], final=True)])
+        assert [i.token_ids for i in sink_good.items] == [((99,),)]
+
+    # Verify close() waits until a concurrent _exec_submit exits and aborts the late submission.
+    entered = threading.Event()
+    release = threading.Event()
+    close_waiting = threading.Event()
+    close_done = threading.Event()
+    sub_cids: list[int] = []
+    with _open({"s": _Sink()}) as (w, a):
+        orig_sub = w.submit
+        orig_wait = a._submit_cond.wait
+
+        def _slow_submit(req: GenerationRequest) -> GenerationResult:
+            entered.set()
+            release.wait(timeout=5.0)
+            return orig_sub(req)
+
+        def _instrumented_wait(timeout: float | None = None) -> bool:
+            close_waiting.set()
+            return orig_wait(timeout)
+
+        setattr(w, "submit", _slow_submit)
+        monkeypatch.setattr(a._submit_cond, "wait", _instrumented_wait)
+        t_sub = threading.Thread(
+            target=lambda: sub_cids.append(a.submit_request("s", 1, _req())),
+            daemon=True,
+        )
+        t_close = threading.Thread(target=lambda: (a.close(), close_done.set()), daemon=True)
+        t_sub.start()
+        try:
+            assert entered.wait(timeout=5.0)
+            t_close.start()
+            assert close_waiting.wait(timeout=5.0)
+            assert not close_done.is_set()
+        finally:
+            release.set()
+            t_sub.join(timeout=5.0)
+            t_close.join(timeout=5.0)
+        assert not t_sub.is_alive() and not t_close.is_alive()
+        assert close_done.is_set()
+        assert len(sub_cids) == 1 and sub_cids[0] in w.aborted
+
+
+def test_real_base_worker_submit_error_no_double_release(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify BaseWorker.submit finally handle release is not doubled even under RpcWorkerMixin MRO."""
+    import tensorrt_llm.executor.zmq_wire.tensor_handles as th_mod
+    from tensorrt_llm.executor.utils import RequestError
+
+    released: list[object] = []
+
+    def _fake_collect(*objs: object) -> list[object]:
+        out: list[object] = []
+        for obj in objs:
+            if isinstance(obj, list):
+                out.extend(obj)
+            elif obj is not None:
+                out.append(obj)
+        return out
+
+    monkeypatch.setattr(th_mod, "_collect_external_tensor_handles", _fake_collect)
+    monkeypatch.setattr(th_mod, "release_external_tensor_handle", released.append)
+
+    class _MixinWrapper(BaseWorker):
+        def submit(self, request: GenerationRequest) -> object:
+            return super().submit(request)
+
+    class _RealSubmitWorker(_MixinWrapper):
+        def __init__(self) -> None:
+            self.rank = 0
+            self.result_queue = None
+            self.postproc_queues = None
+            self.frontend_result_queues = None
+            self.proxy_holds_results = True
+            self._results: dict[int, object] = {}
+            self._client_id_to_request_id: dict[int, int] = {}
+            self._next_cid = 0
+            self.engine = SimpleNamespace(_event_loop_error=None)
+
+        @property
+        def enable_postprocess_parallel(self) -> bool:
+            return False
+
+        def start(self) -> None:
+            return None
+
+        def _get_next_client_id(self) -> int:
+            self._next_cid += 1
+            return self._next_cid
+
+        def _get_logprob_params(self, request: object) -> None:
+            return None
+
+        def _handle_background_error(self) -> None:
+            return None
+
+        def set_result_queue(self, q: object) -> None:
+            self.result_queue = q
+
+        def _enqueue_request(self, request: object) -> int:
+            raise RequestError("simulated enqueue failure")
+
+    w = _RealSubmitWorker()
+    a = dg.DirectWorkerAdapter(w)
+    sink = _Sink()
+    a.register_stream("s", sink)
+    dp_handle = object()
+
+    class _FakeDP:
+        request_type = "context_only"
+        multimodal_embedding_handles = [dp_handle]
+        mrope_position_ids_handle = None
+        mrope_position_deltas_handle = None
+
+    req = GenerationRequest([1, 2], SamplingParams(max_tokens=1))
+    setattr(req, "disaggregated_params", _FakeDP())
+    a.submit_request("s", 1, req)
+    assert released == [dp_handle]
+    assert req.disaggregated_params.multimodal_embedding_handles is None
+    a.close()
+
+
+def test_multisession_crash_retires_all_streams_before_on_fatal_error() -> None:
+    """Verify multi-session crash emits terminal ERROR rows for all active streams before DEAD."""
+    events: list[tuple[str, object]] = []
+
+    class _RecordingSink(_Sink):
+        def __init__(self, sid: str) -> None:
+            super().__init__()
+            self._sid = sid
+
+        def try_push_batch(self, items: Sequence[dg.DirectResponseItem]) -> bool:
+            for it in items:
+                events.append((self._sid, it.handle))
+            return super().try_push_batch(items)
+
+    w = _FakeWorker()
+    a = dg.DirectWorkerAdapter(w, on_fatal_error=lambda msg: events.append(("DEAD", msg)))
+    s1, s2 = _RecordingSink("s1"), _RecordingSink("s2")
+    a.register_stream("s1", s1)
+    a.register_stream("s2", s2)
+    cid1 = a.submit_request("s1", 10, _req())
+    cid2 = a.submit_request("s2", 20, _req())
+    # Worker broadcasts one ErrorResponse per pending client_id sequentially.
+    a._on_crash_item(ErrorResponse(cid1, "CUDA OOM", cid1))
+    a._on_crash_item(ErrorResponse(cid2, "CUDA OOM", cid2))
+    assert events == [("s1", 10), ("s2", 20), ("DEAD", "CUDA OOM")]
+    assert (
+        len(s1.items) == 1
+        and s1.items[0].is_error
+        and s1.items[0].is_final
+        and s1.items[0].error_cause == "engine_dead"
+    )
+    assert (
+        len(s2.items) == 1
+        and s2.items[0].is_error
+        and s2.items[0].is_final
+        and s2.items[0].error_cause == "engine_dead"
+    )
+    a.close()
+
+    # When a sink is holding an in-flight push, crash errors still emit with engine_dead cause
+    # while on_fatal_error waits until the held push completes.
+    push_entered = threading.Event()
+    push_release = threading.Event()
+    held_events: list[tuple[str, object]] = []
+    dead_msgs: list[str] = []
+
+    class _HeldPushSink(_Sink):
+        def __init__(self, sid: str, *, hold_non_error: bool = False) -> None:
+            super().__init__()
+            self._sid = sid
+            self._hold_non_error = hold_non_error
+
+        def try_push_batch(self, items: Sequence[dg.DirectResponseItem]) -> bool:
+            if self._hold_non_error and any(not it.is_error for it in items):
+                push_entered.set()
+                push_release.wait(timeout=5.0)
+            for it in items:
+                held_events.append((self._sid, (it.handle, it.is_error, it.error_cause)))
+            return super().try_push_batch(items)
+
+    w2 = _FakeWorker()
+    a2 = dg.DirectWorkerAdapter(
+        w2,
+        on_fatal_error=lambda msg: (held_events.append(("DEAD", msg)), dead_msgs.append(msg)),
+    )
+    hs1, hs2 = _HeldPushSink("s1", hold_non_error=True), _HeldPushSink("s2")
+    a2.register_stream("s1", hs1)
+    a2.register_stream("s2", hs2)
+    hcid1 = a2.submit_request("s1", 10, _req())
+    hcid2 = a2.submit_request("s2", 20, _req())
+    t_push = threading.Thread(
+        target=lambda: w2.deliver([_rsp(hcid1, [7], final=False)]),
+        daemon=True,
+    )
+    t_push.start()
+    try:
+        assert push_entered.wait(timeout=5.0)
+        assert a2.has_inflight_push() is True
+        a2._on_crash_item(ErrorResponse(hcid2, "CUDA OOM", hcid2))
+        assert dead_msgs == []
+    finally:
+        push_release.set()
+        t_push.join(timeout=5.0)
+    assert not t_push.is_alive()
+    assert a2.has_inflight_push() is False
+    assert a2.has_live_entries() is False
+    assert dead_msgs == ["CUDA OOM"]
+    assert held_events[-1] == ("DEAD", "CUDA OOM")
+    for sink in (hs1, hs2):
+        for handle in {it.handle for it in sink.items}:
+            per_handle = [it for it in sink.items if it.handle == handle]
+            assert not any(it.is_final or it.is_error for it in per_handle[:-1])
+    a2.notify_fatal_error("CUDA OOM")
+    a2.notify_fatal_error("CUDA OOM")
+    assert dead_msgs == ["CUDA OOM"]
+    assert any(it.is_error and it.error_cause == "engine_dead" for it in hs1.items)
+    assert any(it.is_error and it.error_cause == "engine_dead" for it in hs2.items)
+    a2.close()
+
+
+def test_fatal_error_promotes_generic_errors_without_runtime_thread() -> None:
+    """Adapter promotes generic errors to engine_dead once fatal error is recorded, keeping rejected."""
+    sink = _Sink()
+    with _open({"s": sink}) as (w, a):
+        c_ok_generic = a.submit_request("s", 1, _req())
+        w.deliver(
+            [LlmResponse(c_ok_generic, error_msg="transient failure", client_id=c_ok_generic)]
+        )
+        assert len(sink.items) == 1
+        assert sink.items[0].is_error and sink.items[0].error_cause == "generic"
+
+        c_dead_rsp = a.submit_request("s", 2, _req())
+        c_rejected = a.submit_request("s", 3, _req())
+        c_close = a.submit_request("s", 4, _req())
+        setattr(w.engine, "_fatal_error", RuntimeError("error budget exhausted"))
+
+        w.deliver([LlmResponse(c_dead_rsp, error_msg="step aborted", client_id=c_dead_rsp)])
+        assert len(sink.items) == 2
+        assert sink.items[1].is_error and sink.items[1].error_cause == "engine_dead"
+
+        assert w.result_queue is not None
+        w.result_queue.put(
+            [ErrorResponse(c_rejected, RequestRejectedError("prompt too long"), c_rejected)]
+        )
+        assert len(sink.items) == 3
+        assert sink.items[2].is_error and sink.items[2].error_cause == "rejected"
+
+        a.close()
+        assert len(sink.items) == 4
+        assert sink.items[3].handle == 4 and sink.items[3].is_error
+        assert sink.items[3].error_cause == "engine_dead"
+        assert c_close in w.aborted
+
+    # Submit that sets _fatal_error and raises RequestError must emit one engine_dead row.
+    def _fatal_request_error(_req_obj: GenerationRequest, worker_obj: _FakeWorker) -> None:
+        setattr(worker_obj.engine, "_fatal_error", RuntimeError("engine crashed on submit"))
+        raise RequestError("submit rejected after crash")
+
+    sink_sub = _Sink()
+    with _open({"s": sink_sub}, _fatal_request_error) as (_w_sub, a_sub):
+        a_sub.submit_request("s", 10, _req())
+        assert len(sink_sub.items) == 1
+        assert sink_sub.items[0].is_error and sink_sub.items[0].error_cause == "engine_dead"
+
+
+def test_direct_runtime_config_validation_and_stop_timeout_keeps_thread(
+    native_mods: tuple[ModuleType, ModuleType],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DirectRuntimeConfig rejects invalid values; stop timeout retains live thread ref."""
+    for bad_batch in (0, -1):
+        with pytest.raises(ValueError):
+            dg.DirectRuntimeConfig(drain_batch_size=bad_batch)
+    for bad_cap in (-0.1, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError):
+            dg.DirectRuntimeConfig(fatal_drain_timeout_s=bad_cap)
+    assert dg.DirectRuntimeConfig(fatal_drain_timeout_s=0.0).fatal_drain_timeout_s == 0.0
+
+    ring_mod, svc_mod = native_mods
+    cfg = svc_mod.DirectServerConfig()
+    cfg.bind_address = "127.0.0.1:0"
+    native_srv = svc_mod.DirectGrpcServer(cfg)
+    worker = _FakeWorker()
+    runtime = dg.DirectRuntime(
+        worker=worker,
+        native_server=native_srv,
+        ring_mod=ring_mod,
+        service_mod=svc_mod,
+    )
+    in_drain = threading.Event()
+    release_drain = threading.Event()
+    orig_drain = runtime.drain_once
+
+    def _blocking_drain() -> int:
+        in_drain.set()
+        release_drain.wait(timeout=5.0)
+        return orig_drain()
+
+    monkeypatch.setattr(runtime, "drain_once", _blocking_drain)
+    runtime.start(timeout_s=5.0)
+    try:
+        assert in_drain.wait(timeout=5.0)
+        with pytest.raises((TimeoutError, RuntimeError)):
+            runtime.stop(timeout_s=0.05)
+        assert runtime.is_alive is True
+        assert runtime._thread is not None
+        with pytest.raises(RuntimeError):
+            runtime.start(timeout_s=1.0)
+    finally:
+        release_drain.set()
+        runtime.stop(timeout_s=5.0)
+        assert not runtime.is_alive
+        native_srv.stop(500)
+
+
+def test_runtime_crash_fences_deferred_close_before_enter_dead(
+    native_mods: tuple[ModuleType, ModuleType],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Runtime loop crash must wait for in-flight pushes and deferred_close before enter_dead()."""
+    ring_mod, svc_mod = native_mods
+    cfg = svc_mod.DirectServerConfig()
+    cfg.bind_address = "127.0.0.1:0"
+    native_srv = svc_mod.DirectGrpcServer(cfg)
+    worker = _FakeWorker()
+    runtime = dg.DirectRuntime(
+        worker=worker,
+        native_server=native_srv,
+        ring_mod=ring_mod,
+        service_mod=svc_mod,
+    )
+
+    push_entered = threading.Event()
+    push_release = threading.Event()
+    close_entered = threading.Event()
+    close_release = threading.Event()
+    dead_called = threading.Event()
+    events: list[str] = []
+
+    class _TwoPhaseSink(_Sink):
+        def try_push_batch(self, items: Sequence[dg.DirectResponseItem]) -> bool:
+            if any(not it.is_error for it in items):
+                events.append("normal_start")
+                push_entered.set()
+                push_release.wait(timeout=5.0)
+                events.append("normal_end")
+            else:
+                events.append("close_start")
+                close_entered.set()
+                close_release.wait(timeout=5.0)
+                events.append("close_end")
+            return super().try_push_batch(items)
+
+    sink = _TwoPhaseSink()
+    runtime.adapter.register_stream("s1", sink)
+    cid = runtime.adapter.submit_request("s1", 1, _req())
+
+    orig_enter_dead = native_srv.enter_dead
+
+    def _recording_enter_dead(msg: str = "engine dead") -> None:
+        events.append("enter_dead")
+        dead_called.set()
+        orig_enter_dead(msg)
+
+    monkeypatch.setattr(
+        runtime,
+        "_server",
+        SimpleNamespace(
+            ring_bridge=native_srv.ring_bridge,
+            poll_session_events=native_srv.poll_session_events,
+            poll_cancel_events=native_srv.poll_cancel_events,
+            get_session_outbox=native_srv.get_session_outbox,
+            notify_session_egress=native_srv.notify_session_egress,
+            close_session_slow_consumer=native_srv.close_session_slow_consumer,
+            enter_draining=native_srv.enter_draining,
+            enter_dead=_recording_enter_dead,
+            update_kv_capacity_bytes=native_srv.update_kv_capacity_bytes,
+            update_load_info_bytes=native_srv.update_load_info_bytes,
+            ingress_event_fd=native_srv.ingress_event_fd,
+            ack_ingress_event=native_srv.ack_ingress_event,
+        ),
+    )
+
+    crash_now = threading.Event()
+    close_done = threading.Event()
+    orig_drain = runtime.drain_once
+    orig_close = runtime.adapter.close
+
+    def _crashing_drain() -> int:
+        if crash_now.is_set():
+            raise RuntimeError("injected runtime crash")
+        return orig_drain()
+
+    def _recording_close(
+        *, error_cause: Literal["generic", "engine_dead", "rejected"] = "generic"
+    ) -> None:
+        orig_close(error_cause=error_cause)
+        close_done.set()
+
+    monkeypatch.setattr(runtime, "drain_once", _crashing_drain)
+    monkeypatch.setattr(runtime.adapter, "close", _recording_close)
+    runtime.start(timeout_s=5.0)
+    t_push = threading.Thread(
+        target=lambda: worker.deliver([_rsp(cid, [7], final=False)]), daemon=True
+    )
+    t_push.start()
+    try:
+        assert push_entered.wait(timeout=5.0)
+        crash_now.set()
+        assert close_done.wait(timeout=5.0)
+        # While normal push is held, enter_dead must not fire.
+        assert not dead_called.wait(timeout=0.05)
+        push_release.set()
+        # Deferred close flush starts; enter_dead must STILL wait until close_end.
+        assert close_entered.wait(timeout=5.0)
+        assert not dead_called.wait(timeout=0.05)
+        close_release.set()
+        assert dead_called.wait(timeout=5.0)
+    finally:
+        push_release.set()
+        close_release.set()
+        t_push.join(timeout=5.0)
+        runtime.stop(timeout_s=5.0)
+        native_srv.stop(500)
+
+    assert events == ["normal_start", "normal_end", "close_start", "close_end", "enter_dead"]
+    assert any(it.is_error and it.error_cause == "engine_dead" for it in sink.items)
+
+
+def test_fatal_drain_timeout_deterministic_clock(
+    native_mods: tuple[ModuleType, ModuleType],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify DirectRuntimeConfig.fatal_drain_timeout_s deterministically controls sweep timing."""
+    from tensorrt_llm.executor.grpc import direct_runtime as dr_mod
+
+    ring_mod, svc_mod = native_mods
+    now_box = [100.0]
+    monkeypatch.setattr(dr_mod.time, "monotonic", lambda: now_box[0])
+
+    def _make_rt(timeout_s: float) -> tuple[dg.DirectRuntime, list[str], list[str], _FakeWorker]:
+        cfg = svc_mod.DirectServerConfig()
+        cfg.bind_address = "127.0.0.1:0"
+        native_srv = svc_mod.DirectGrpcServer(cfg)
+        drains: list[str] = []
+        sweeps: list[str] = []
+        w = _FakeWorker()
+        rt = dg.DirectRuntime(
+            worker=w,
+            native_server=native_srv,
+            ring_mod=ring_mod,
+            service_mod=svc_mod,
+            config=dg.DirectRuntimeConfig(fatal_drain_timeout_s=timeout_s),
+        )
+        rt.adapter.register_stream("s1", _Sink())
+        rt.adapter.submit_request("s1", 1, _req())
+        monkeypatch.setattr(
+            rt,
+            "_server",
+            SimpleNamespace(enter_draining=lambda msg: drains.append(msg)),
+        )
+        monkeypatch.setattr(rt.adapter, "handle_fatal_error", lambda msg: sweeps.append(msg))
+        return rt, drains, sweeps, w
+
+    rt, drains, sweeps, w = _make_rt(0.25)
+    setattr(w.engine, "execution_error", RuntimeError("boom"))
+    rt._check_fatal_error()
+    assert drains == ["boom"] and sweeps == []
+    now_box[0] = 100.24
+    rt._check_fatal_error()
+    assert drains == ["boom"] and sweeps == []
+    now_box[0] = 100.25
+    rt._check_fatal_error()
+    assert drains == ["boom"] and sweeps == ["boom"]
+
+    # Zero cap sweeps immediately on first observation.
+    rt0, drains0, sweeps0, w0 = _make_rt(0.0)
+    setattr(w0.engine, "execution_error", RuntimeError("instant"))
+    rt0._check_fatal_error()
+    assert sweeps0 == ["instant"] and drains0 == ["instant"]
+
+
+def test_close_sync_push_drains_concurrent_pending_fatal() -> None:
+    """Adapter.close() must fire deferred on_fatal_error once its synchronous close push exits."""
+    w = _FakeWorker()
+    fatal_msgs: list[str] = []
+    close_entered = threading.Event()
+    close_release = threading.Event()
+
+    class _BlockingCloseSink(_Sink):
+        def try_push_batch(self, items: Sequence[dg.DirectResponseItem]) -> bool:
+            close_entered.set()
+            close_release.wait(timeout=5.0)
+            return super().try_push_batch(items)
+
+    adapter = dg.DirectWorkerAdapter(w, on_fatal_error=fatal_msgs.append)
+    sink = _BlockingCloseSink()
+    adapter.register_stream("s1", sink)
+    adapter.submit_request("s1", 1, _req())
+
+    t_close = threading.Thread(target=lambda: adapter.close(error_cause="generic"), daemon=True)
+    t_close.start()
+    try:
+        assert close_entered.wait(timeout=5.0)
+        assert adapter.has_inflight_push() is True
+        adapter.handle_fatal_error("CUDA OOM")
+        assert fatal_msgs == []
+        assert adapter.pending_fatal_message == "CUDA OOM"
+        close_release.set()
+        t_close.join(timeout=5.0)
+        assert not t_close.is_alive()
+    finally:
+        close_release.set()
+        t_close.join(timeout=5.0)
+
+    assert adapter.has_inflight_push() is False
+    assert adapter.pending_fatal_message is None
+    assert fatal_msgs == ["CUDA OOM"]

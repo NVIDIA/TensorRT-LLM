@@ -53,6 +53,7 @@ def _component(diagnostics: bool, agreements: list) -> SimpleNamespace:
     component.all_reduce = lambda t: t
     component._bank = lambda layer, which: torch.zeros(EXPERTS, HIDDEN, HIDDEN)
     component.expert_bank = lambda layer: {}
+    component._grouped_layers = set()
     component._shared_fc1 = {LAYER: [True] * EXPERTS}
 
     def digests_agree(tensors: Sequence[torch.Tensor]) -> list[str]:
@@ -215,8 +216,8 @@ def test_full_model_validates_once_and_marks_every_block_call_checked(
         schedule=SimpleNamespace(is_sliding=lambda layer: True, is_sparse=lambda layer: True),
         window=512,
         _check_usable=lambda layer=None: None,
-        _select_rows=lambda logit_rows, spans: [T - 1],
-        embed=lambda ids: torch.zeros(T, HIDDEN),
+        _select_rows=lambda logit_rows, spans, num_contexts: [T - 1],
+        embed=lambda ids, *, ids_admitted=False: torch.zeros(T, HIDDEN),
         final_norm=lambda x: x,
         head=lambda x: x,
     )

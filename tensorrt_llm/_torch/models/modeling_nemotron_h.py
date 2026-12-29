@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, Literal, Optional
 import torch
 
 if TYPE_CHECKING:
-    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+    from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig, TorchLlmArgs
     from tensorrt_llm.models.modeling_utils import QuantConfig
 
 from torch import nn
@@ -28,7 +28,7 @@ from transformers import AutoConfig, NemotronHConfig, PretrainedConfig
 from tensorrt_llm._torch.models.checkpoints.base_weight_mapper import \
     BaseWeightMapper
 from tensorrt_llm._torch.peft.lora.config import LoraConfig
-from tensorrt_llm._torch.utils import ActivationType, relu2
+from tensorrt_llm._torch.utils import relu2
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantAlgo  # noqa: E402
@@ -46,7 +46,7 @@ from ..modules.mamba.replay_metadata import ReplayMamba2Metadata
 from ..modules.mlp import MLP
 from ..modules.multi_stream_utils import maybe_execute_in_parallel
 from ..modules.rms_norm import RMSNorm
-from ..moe.fused_moe import MoEWeightLoadingMode, SimpleActivation, create_moe
+from ..moe.fused_moe import MoEWeightLoadingMode, Relu2Activation, create_moe
 from ..peft.lora.layer import LoraLayer, LoraModuleType
 from ..recurrent_state_spec import (RecurrentStateSpec,
                                     recurrent_state_spec_from_mamba_params)
@@ -191,7 +191,7 @@ class NemotronHMOE(nn.Module):
         if module_prefix is None:
             module_prefix = f"model.layers.{layer_idx}"
 
-        self.moe_activation = SimpleActivation(kind=ActivationType.Relu2)
+        self.moe_activation = Relu2Activation()
         self.reduce_results = False
 
         config = model_config.pretrained_config
@@ -813,7 +813,7 @@ class NemotronHForCausalLM(SpecDecOneEngineForCausalLM[NemotronHModel,
             rms_epsilon = model_config.pretrained_config.layer_norm_epsilon
         else:
             raise ValueError("layer_norm_epsilon or rms_norm_eps is not set")
-        model_config.pretrained_config.rms_norm_eps = rms_epsilon
+        setattr(model_config.pretrained_config, "rms_norm_eps", rms_epsilon)
 
         self._normalize_puzzle_config(model_config.pretrained_config)
 
@@ -863,7 +863,8 @@ class NemotronHForCausalLM(SpecDecOneEngineForCausalLM[NemotronHModel,
                 "Set speculative_config.speculative_model to a separate MTP "
                 "head replacement checkpoint, or use a target checkpoint that "
                 "embeds MTP.")
-            if ckpt_nextn == 1 and not model_config.spec_config.use_mtp_vanilla:
+            mtp_config: "MTPDecodingConfig" = model_config.spec_config
+            if ckpt_nextn == 1 and not mtp_config.use_mtp_vanilla:
                 pass
             else:
                 # modify the QuantConfig to support duplicated mtp layers
@@ -1053,7 +1054,8 @@ class NemotronHMTPDecoderLayer(NemotronHLayer):
             ckpt_nextn = self.config.num_nextn_predict_layers
             self.num_hidden_layers = self.config.num_hidden_layers
             assert ckpt_nextn > 0, "There is not MTP modules in the checkpoint."
-            if ckpt_nextn == 1 and not model_config.spec_config.use_mtp_vanilla:
+            mtp_config: "MTPDecodingConfig" = model_config.spec_config
+            if ckpt_nextn == 1 and not mtp_config.use_mtp_vanilla:
                 pass
             else:
                 # modify the QuantConfig to support duplicated mtp layers

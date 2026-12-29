@@ -21,7 +21,7 @@
 namespace
 {
 
-// Both device modes register the three async Ulysses schemas. Multi-device
+// Both device modes register the four async Ulysses schemas. Multi-device
 // builds also register their CompositeExplicitAutograd kernels.
 #if ENABLE_MULTI_DEVICE
 constexpr bool kHasAsyncUlyssesKernels = true;
@@ -88,6 +88,7 @@ constexpr TorchRegistration kRegistrations[] = {{"trtllm::allgather", c10::Dispa
     {"trtllm::ulysses_a2a_async_barrier", c10::DispatchKey::CompositeExplicitAutograd, true, kHasAsyncUlyssesKernels},
     {"trtllm::ulysses_a2a_async_prepare", c10::DispatchKey::CompositeExplicitAutograd, true, kHasAsyncUlyssesKernels},
     {"trtllm::ulysses_a2a_async_push", c10::DispatchKey::CompositeExplicitAutograd, true, kHasAsyncUlyssesKernels},
+    {"trtllm::ulysses_a2a_async_release", c10::DispatchKey::CompositeExplicitAutograd, true, kHasAsyncUlyssesKernels},
     {"trtllm::ulysses_packed_qkv_post_unscatter", c10::DispatchKey::CUDA, true},
     {"trtllm::ulysses_permute_scatter", c10::DispatchKey::CUDA, true},
     {"trtllm::ulysses_post_unscatter_qkv", c10::DispatchKey::CUDA, true},

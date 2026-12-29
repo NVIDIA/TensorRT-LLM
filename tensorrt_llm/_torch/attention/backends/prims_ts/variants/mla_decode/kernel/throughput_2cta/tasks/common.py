@@ -18,6 +18,7 @@ import cutlass.cute as cute
 import cutlass
 from collections.abc import Callable
 from contextlib import contextmanager
+from cutlass.experimental import primitives as prims
 from cutlass.experimental.task_scheduling.memory import ResourceContext
 from cutlass.experimental.task_scheduling.resources import StageInfo
 from cutlass.experimental.task_scheduling.schedule_builder import work_tile_loop
@@ -161,6 +162,27 @@ class MlaTask(TaskCacheStageInfoMixin, Task):
 class MlaInterleavedTask(MlaTask):
     """Persistent task that carries its interleave lane across work tiles."""
 
+    @cute.jit
+    def end_work_tile(self, skip, work_tile) -> None:
+        """Finish the softmax exchange and carry K parity into the next tile."""
+        work_queue = (
+            self._find_work_tile_loop().work_queue
+            if TS_TREE_WALKING_TASK
+            else self.work_queue
+        )
+        cfg = work_queue.cfg
+        if cutlass.const_expr(cfg.is_persistent):
+            # The group that signals the last handoff also starts the next tile
+            # without a peer wait. Let both groups finish before that group
+            # reuses the same order barrier and correction state.
+            prims.barrier_cta_sync(
+                cfg.softmax_tile_bar_id,
+                thread_count=2 * cfg.num_compute_warps * cfg.threads_per_warp,
+            )
+        self.cumulative_k_parity = (
+            self.cumulative_k_parity + work_tile.k_tile_count
+        ) % cutlass.Int32(2)
+
     if TS_TREE_WALKING_TASK:
 
         def __init__(self, *args, **kwargs) -> None:
@@ -193,14 +215,6 @@ class MlaInterleavedTask(MlaTask):
             ) // cutlass.Int32(2)
             self.fixed_loop_end = fixed_lane + lane_iterations * cutlass.Int32(2)
             return self.fixed_loop_end
-
-        @cute.jit
-        def end_work_tile(self, skip, work_tile) -> None:
-            """Carry the lane's parity into the next tile (zero for skipped tiles)."""
-
-            self.cumulative_k_parity = (
-                self.cumulative_k_parity + work_tile.k_tile_count
-            ) % cutlass.Int32(2)
 
         def _create_stage_info(self, step, ctx) -> StageInfo:
             """Return base pipeline state with the work tile's actual K offset."""
@@ -288,9 +302,7 @@ class MlaInterleavedTask(MlaTask):
             self.fixed_loop_end = fixed_lane + lane_iterations * cutlass.Int32(2)
             self.domain = self.fixed_loop_end
             self._run_task_body_impl(work_tile, **task_context_kwargs(context))
-            self.cumulative_k_parity = (
-                self.cumulative_k_parity + self.actual_domain
-            ) % cutlass.Int32(2)
+            self.end_work_tile(None, work_tile)
 
 
 def capture_clc_work_tile_body(

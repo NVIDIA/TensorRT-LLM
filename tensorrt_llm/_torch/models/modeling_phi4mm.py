@@ -18,7 +18,8 @@ import os
 import sys
 from pathlib import Path
 from types import MethodType
-from typing import Dict, List, Optional, Tuple, Union
+from typing import (TYPE_CHECKING, Callable, Dict, List, Optional, Protocol,
+                    Tuple, Union)
 
 import torch
 import torchvision
@@ -50,6 +51,28 @@ from .modeling_multimodal_utils import (_is_mm_disagg, find_input_mm_embeds,
                                         fuse_input_embeds,
                                         get_multimodal_embeddings)
 from .modeling_utils import register_auto_model
+
+if TYPE_CHECKING:
+    from PIL.Image import Image
+
+    class _Phi4ImageProcessor(Protocol):
+        dynamic_hd: int
+        dynamic_preprocess: MethodType
+        preprocess: MethodType
+
+        def __call__(self, images: ImageInput, *,
+                     return_tensors: str) -> BatchFeature:
+            ...
+
+    class _Phi4Processor(Protocol):
+        image_processor: _Phi4ImageProcessor
+        audio_processor: Callable[..., BatchFeature]
+
+        def _convert_images_audios_text_to_inputs(
+                self, image_inputs: BatchFeature, audio_inputs: BatchFeature,
+                texts: List[str]) -> BatchFeature:
+            ...
+
 
 # Special token ids from the original Phi-4-multimodal-instruct implementation
 # Hardcoded in https://huggingface.co/microsoft/Phi-4-multimodal-instruct/blob/main/processing_phi4mm.py#L44.
@@ -458,7 +481,8 @@ def image_preprocess(
     ]
     base_resolution = _BASE_RESOLUTION
     if is_pil_image(images[0]):
-        images = [image.convert('RGB') for image in images]
+        pil_images: list['Image'] = images
+        images = [image.convert('RGB') for image in pil_images]
     mask_resolution = _MASK_RESOLUTION
     elems, image_attention_masks = [], []
     for im in images:
@@ -767,7 +791,7 @@ class Phi4MMInputProcessor(BaseMultimodalInputProcessor,
     def __init__(self,
                  model_path: str,
                  config: transformers.PretrainedConfig,
-                 tokenizer: transformers.AutoTokenizer,
+                 tokenizer: transformers.PreTrainedTokenizerBase | None,
                  trust_remote_code: bool = True,
                  **kwargs):
         super().__init__(model_path=model_path,
@@ -805,7 +829,7 @@ class Phi4MMInputProcessor(BaseMultimodalInputProcessor,
         return self._config
 
     @property
-    def tokenizer(self) -> transformers.AutoTokenizer:
+    def tokenizer(self) -> transformers.PreTrainedTokenizerBase:
         return self._tokenizer
 
     @property
@@ -813,7 +837,7 @@ class Phi4MMInputProcessor(BaseMultimodalInputProcessor,
         return self._model_path
 
     @property
-    def processor(self) -> transformers.AutoProcessor:
+    def processor(self) -> "_Phi4Processor":
         return self._processor
 
     @property
@@ -916,9 +940,11 @@ class Phi4MMInputProcessor(BaseMultimodalInputProcessor,
 
         # Processing for multimodal data.
         image_inputs = self.processor.image_processor(
-            images, return_tensors='pt') if images is not None else {}
+            images,
+            return_tensors='pt') if images is not None else BatchFeature()
         audio_inputs = self.processor.audio_processor(
-            audios, return_tensors='pt') if audios is not None else {}
+            audios,
+            return_tensors='pt') if audios is not None else BatchFeature()
 
         # Postprocessing for multimodal data.
         inputs = self._post_process(image_inputs, audio_inputs, text_prompt)

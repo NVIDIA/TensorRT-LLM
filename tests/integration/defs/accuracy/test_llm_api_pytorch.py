@@ -15,7 +15,6 @@
 import json
 import os
 import re
-import sys
 from pathlib import Path
 from typing import Optional
 from unittest import mock
@@ -25,7 +24,6 @@ import torch
 import torch._inductor.config as inductor_config
 from datasets import load_dataset
 from defs.conftest import get_sm_version, is_sm_100f
-from mpi4py.futures import MPIPoolExecutor
 from pytest_mock import MockerFixture
 from test_common.moe_tactics import (fp8_block_scales_moe_config,
                                      fp8_block_scales_moe_tactic,
@@ -79,11 +77,11 @@ def patch_mpi_pool_session_for_env(mocker, env_vars: dict):
     """
     from tensorrt_llm.executor.mpi_session import MpiPoolSession
 
+    orig_start_mpi_pool = MpiPoolSession._start_mpi_pool
+
     def patched_start_mpi_pool(self):
-        assert not self.mpi_pool, 'MPI session already started'
-        self.mpi_pool = MPIPoolExecutor(max_workers=self.n_workers,
-                                        path=sys.path,
-                                        env=env_vars)
+        self._env_overrides = {**self._env_overrides, **env_vars}
+        return orig_start_mpi_pool(self)
 
     mocker.patch.object(MpiPoolSession, '_start_mpi_pool',
                         patched_start_mpi_pool)

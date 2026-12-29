@@ -565,6 +565,120 @@ def test_float_workspace_is_owned_per_kv_cache_manager_and_released_with_it():
     assert first in _float_workspace
 
 
+@pytest.mark.cpu_only
+@needs_flashinfer
+def test_eager_wrapper_drops_stale_workspace_when_float_workspace_grows(monkeypatch):
+    """Growing the per-manager float workspace drops eager wrappers bound to the old buffer."""
+    import tensorrt_llm._torch.attention.backends.fmha.beam_shared_prefix as bsp
+
+    class Manager:
+        max_blocks_per_seq = 8
+        max_batch_size = 1
+        max_beam_width = 1
+
+    class _FakeWrapper:
+        def __init__(self, workspace, layout, **kwargs):
+            self._float_workspace_buffer = workspace
+
+        def plan(self, *args, **kwargs):
+            pass
+
+    monkeypatch.setattr(bsp, "_FLOAT_WORKSPACE_BYTES", 1024)
+    monkeypatch.setattr(
+        bsp,
+        "flashinfer",
+        SimpleNamespace(BatchPrefillWithPagedKVCacheWrapper=_FakeWrapper),
+    )
+
+    mgr = Manager()
+    cpu = torch.device("cpu")
+    metadata = SimpleNamespace(
+        kv_cache_block_offsets=torch.zeros(1, device=cpu),
+        kv_cache_manager=mgr,
+        tokens_per_block=16,
+    )
+    key_small = _PlanKey(4, 1, 64, torch.bfloat16, 0.125)
+    key_large = _PlanKey(32, 1, 64, torch.bfloat16, 0.125)
+    plan = _HostPlan(
+        step=1,
+        num_requests=1,
+        beam_width=1,
+        qo_indptr=torch.tensor([0, 1], dtype=torch.int32),
+        paged_kv_indptr=torch.tensor([0, 1], dtype=torch.int32),
+        paged_kv_indices=torch.tensor([0], dtype=torch.int32),
+        paged_kv_last_page_len=torch.tensor([1], dtype=torch.int32),
+        tail_len=0,
+    )
+    state = SimpleNamespace(
+        is_cuda_graph=False,
+        plan=plan,
+        wrappers={},
+        planned_step={},
+        config=_Config(backend="fa2", fused_tail=True, check=False, max_tail=8),
+    )
+
+    w_small = _create_wrapper(state, key_small, metadata)
+    state.wrappers[key_small] = w_small
+    state.planned_step[key_small] = 1
+    old_ws_ref = weakref.ref(w_small._float_workspace_buffer)
+    del w_small
+
+    # Verify the superseded workspace is released BEFORE the replacement allocation runs.
+    orig_empty = torch.empty
+    old_alive_at_alloc = []
+
+    def _checked_empty(*args, **kwargs):
+        gc.collect()
+        old_alive_at_alloc.append(old_ws_ref() is not None)
+        return orig_empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", _checked_empty)
+
+    # Creating a wrapper with a larger workspace drops the eager wrapper pinning the old workspace.
+    w_large = _create_wrapper(state, key_large, metadata)
+    state.wrappers[key_large] = w_large
+    gc.collect()
+    assert old_alive_at_alloc == [False]
+    assert key_small not in state.wrappers
+    assert key_small not in state.planned_step
+    assert old_ws_ref() is None
+    assert w_large._float_workspace_buffer is _float_workspace[mgr]
+
+    # Cross-metadata rebinding in plan_step: an eager metadata holding a wrapper bound to an older
+    # workspace rebuilds it on the next step, while CUDA-graph metadata preserves its wrapper.
+    monkeypatch.setattr(torch, "empty", orig_empty)
+    monkeypatch.setattr(registry, "INITIALIZED_FMHA_LIBS", {BeamSharedPrefixFmha})
+    mgr_step = _ManagerV2({7: [40, 41, 42, 43], 9: [50, 51, 52]}, max_blocks_per_seq=8)
+    meta_a = _beam_meta(mgr_step)
+    plan_step(meta_a)
+    state_a = meta_a.fmha_plan_caches[LIB_NAME]
+    w_a_small = _create_wrapper(state_a, key_small, meta_a)
+    state_a.wrappers[key_small] = w_a_small
+    state_a.planned_step[key_small] = state_a.plan.step
+
+    meta_graph = _beam_meta(mgr_step)
+    meta_graph.is_cuda_graph = True
+    plan_step(meta_graph)
+    state_graph = meta_graph.fmha_plan_caches[LIB_NAME]
+    w_graph = _create_wrapper(state_graph, key_small, meta_graph)
+    state_graph.wrappers[key_small] = w_graph
+
+    meta_b = _beam_meta(mgr_step)
+    plan_step(meta_b)
+    state_b = meta_b.fmha_plan_caches[LIB_NAME]
+    _create_wrapper(state_b, key_large, meta_b)
+    latest_ws = _float_workspace[mgr_step]
+    assert w_a_small._float_workspace_buffer is not latest_ws
+
+    plan_step(meta_a)
+    assert state_a.wrappers[key_small] is not w_a_small
+    assert state_a.wrappers[key_small]._float_workspace_buffer is latest_ws
+    assert state_a.planned_step[key_small] == state_a.plan.step
+
+    plan_step(meta_graph)
+    assert state_graph.wrappers[key_small] is w_graph
+
+
 @needs_flashinfer
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 def test_replanning_a_cuda_graph_wrapper_does_not_wait_for_the_gpu():

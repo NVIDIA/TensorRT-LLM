@@ -238,3 +238,192 @@ def test_a_barrier_site_stages_the_whole_view_with_one_barrier():
         device_copy.flush()
     torch.cuda.synchronize()
     assert torch.equal(dst.cpu(), changed)
+
+
+def test_shrunk_width_with_matching_values_issues_nothing(pack, monkeypatch):
+    """When dst narrows and every retained column matches the shadow, no copy is issued."""
+    buf = torch.zeros((ROWS, WIDTH), dtype=torch.int32, device="cuda")
+    cache = _record(buf)
+    src = _table(12)
+    _upload(pack, cache, buf, src)
+
+    narrow_src = src[:, : WIDTH // 2].contiguous().pin_memory()
+    monkeypatch.setattr(device_copy, "CHECK_MODE", True)
+    issued, staged = _upload(pack, cache, buf[:, : WIDTH // 2], narrow_src)
+    assert issued is False
+    assert staged == []
+    assert torch.equal(buf[:, : WIDTH // 2].cpu(), narrow_src)
+
+
+def test_force_update_skips_changed_span_diff(pack):
+    """``force=True`` issues a full view copy even when ``changed_span=True`` and values match."""
+    buf = torch.zeros((ROWS, WIDTH), dtype=torch.int32, device="cuda")
+    cache = _record(buf)
+    src = _table(13)
+    _upload(pack, cache, buf, src)
+
+    # Mutate device out of band; force=True must rewrite the entire view in one copy.
+    buf.fill_(-1)
+    with device_copy.active(pack):
+        device_copy.begin()
+        issued = cache.update(src, force=True, view=buf, changed_span=True)
+        staged = list(pack._pack.h2d)
+        device_copy.flush()
+    torch.cuda.synchronize()
+    assert issued is True
+    assert len(staged) == 1
+    assert staged[0][2] == buf.numel() * buf.element_size()
+    assert torch.equal(buf.cpu(), src)
+
+
+def test_device_copy_buffer_releases_without_cyclic_gc():
+    """``DeviceCopyBuffer`` has no reference cycle and frees its tensor by refcount alone."""
+    import gc
+    import weakref
+
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        buf = torch.empty((4, 8), dtype=torch.int32, device="cuda")
+        rec = DeviceCopyBuffer(buf, site=_Site.TABLE, snapshot=True)
+        buf_ref = weakref.ref(buf)
+        rec_ref = weakref.ref(rec)
+        del buf, rec
+        assert rec_ref() is None
+        assert buf_ref() is None
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
+def test_shared_storage_copy_cache_invalidates_overlapping_views_before_copy_failure(
+    pack, monkeypatch
+):
+    """``SharedStorageCopyCache.update`` invalidates overlapping views before issuing a write."""
+    from tensorrt_llm._torch.pyexecutor.device_copy import SharedStorageCopyCache
+
+    backing = torch.zeros((4, WIDTH), dtype=torch.int32, device="cuda")
+    cache = SharedStorageCopyCache()
+    wide = backing
+    narrow = backing[:2, :]
+    src_wide = _table(14)[:4]
+    with device_copy.active(pack):
+        device_copy.begin()
+        assert cache.update(wide, _Site.TABLE, src_wide, view=wide) is True
+        device_copy.flush()
+    torch.cuda.synchronize()
+    assert cache.has_valid_record(wide, _Site.TABLE)
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("injected copy failure")
+
+    monkeypatch.setattr(device_copy, "copy", _boom)
+    with pytest.raises(RuntimeError, match="injected copy failure"):
+        cache.update(narrow, _Site.TABLE, torch.full((2, WIDTH), 7, dtype=torch.int32), view=narrow)
+    assert not cache.has_valid_record(wide, _Site.TABLE)
+
+
+def test_device_copy_buffer_invalidates_own_shadow_when_post_write_record_fails(pack, monkeypatch):
+    """If ``record()`` fails after a copy landed on device, retrying the prior values re-uploads."""
+    dst = torch.zeros((4, WIDTH), dtype=torch.int32, device="cuda")
+    buf = DeviceCopyBuffer(dst, site=_Site.TABLE)
+    src_a = _table(21)[:4]
+    src_b = _table(22)[:4]
+    with device_copy.active(pack):
+        device_copy.begin()
+        assert buf.update(src_a, view=dst) is True
+        device_copy.flush()
+    torch.cuda.synchronize()
+    assert torch.equal(dst.cpu(), src_a)
+
+    # Simulate an eager/submitted write of src_b followed by a failure in record() (e.g. OOM
+    # during host clone). The device now holds src_b, so the shadow must not keep claiming src_a.
+    orig_record = buf.record
+
+    def _fail_record(*args, **kwargs):
+        raise RuntimeError("injected record failure")
+
+    monkeypatch.setattr(buf, "record", _fail_record)
+    with pytest.raises(RuntimeError, match="injected record failure"):
+        buf.update(src_b, view=dst)
+    torch.cuda.synchronize()
+    assert torch.equal(dst.cpu(), src_b)
+    assert buf.host_values is None
+
+    monkeypatch.setattr(buf, "record", orig_record)
+    with device_copy.active(pack):
+        device_copy.begin()
+        assert buf.update(src_a, view=dst) is True
+        device_copy.flush()
+    torch.cuda.synchronize()
+    assert torch.equal(dst.cpu(), src_a)
+
+
+def test_shared_storage_copy_cache_unchanged_hit_compares_once_and_preserves_aliases(
+    pack, monkeypatch
+):
+    """Cache hits compare values once and skip invalidating overlapping alias records."""
+    from tensorrt_llm._torch.pyexecutor.device_copy import SharedStorageCopyCache
+
+    backing = torch.zeros((4, WIDTH), dtype=torch.int32, device="cuda")
+    cache = SharedStorageCopyCache()
+    wide = backing
+    alias = backing[:2, :]
+    src_wide = _table(23)[:4]
+    with device_copy.active(pack):
+        device_copy.begin()
+        assert cache.update(wide, _Site.TABLE, src_wide, view=wide) is True
+        device_copy.flush()
+    torch.cuda.synchronize()
+    # Seed an overlapping alias record pointing at the same bytes without overwriting device.
+    cache._get(alias, _Site.TABLE).record(src_wide[:2], key=device_copy._view_key(alias))
+    assert cache.has_valid_record(alias, _Site.TABLE)
+
+    rec = cache._get(wide, _Site.TABLE)
+    match_calls = [0]
+    orig_matches = rec.matches
+
+    def _count_matches(*args, **kwargs):
+        match_calls[0] += 1
+        return orig_matches(*args, **kwargs)
+
+    monkeypatch.setattr(rec, "matches", _count_matches)
+    with device_copy.active(pack):
+        device_copy.begin()
+        assert cache.update(wide, _Site.TABLE, src_wide, view=wide, changed_span=True) is False
+        device_copy.flush()
+    assert match_calls == [1]
+    assert cache.has_valid_record(alias, _Site.TABLE)
+
+
+def test_shared_storage_copy_cache_empty_span_shrink_preserves_aliases(pack, monkeypatch):
+    """Shrinking ``view`` width with matching values issues no copy and keeps overlapping records."""
+    from tensorrt_llm._torch.pyexecutor.device_copy import SharedStorageCopyCache
+
+    backing = torch.zeros((4, WIDTH), dtype=torch.int32, device="cuda")
+    cache = SharedStorageCopyCache()
+    wide = backing
+    alias = backing[:2, : WIDTH // 2]
+    src_wide = _table(24)[:4]
+    with device_copy.active(pack):
+        device_copy.begin()
+        assert cache.update(wide, _Site.TABLE, src_wide, view=wide, changed_span=True) is True
+        device_copy.flush()
+    torch.cuda.synchronize()
+    cache._get(alias, _Site.TABLE).record(
+        src_wide[:2, : WIDTH // 2].contiguous(), key=device_copy._view_key(alias)
+    )
+    assert cache.has_valid_record(alias, _Site.TABLE)
+
+    monkeypatch.setattr(device_copy, "CHECK_MODE", True)
+    narrow_src = src_wide[:, : WIDTH // 2].contiguous().pin_memory()
+    with device_copy.active(pack):
+        device_copy.begin()
+        issued = cache.update(
+            wide, _Site.TABLE, narrow_src, view=wide[:, : WIDTH // 2], changed_span=True
+        )
+        staged = list(pack._pack.h2d)
+        device_copy.flush()
+    assert issued is False
+    assert staged == []
+    assert cache.has_valid_record(alias, _Site.TABLE)

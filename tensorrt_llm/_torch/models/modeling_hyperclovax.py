@@ -13,7 +13,7 @@ from einops import rearrange
 from PIL import Image
 from torchvision.transforms.functional import to_pil_image as _to_pil_image
 from transformers import (AutoProcessor, AutoTokenizer, PretrainedConfig,
-                          PreTrainedModel)
+                          PreTrainedModel, PreTrainedTokenizerBase)
 from transformers.models.auto import CONFIG_MAPPING
 
 from tensorrt_llm.inputs.multimodal import MultimodalParams
@@ -572,7 +572,7 @@ class HCXVisionInputProcessor(BaseMultimodalDummyInputsBuilder,
     def __init__(self,
                  model_path: str,
                  config: PretrainedConfig,
-                 tokenizer: AutoTokenizer,
+                 tokenizer: PreTrainedTokenizerBase | None,
                  trust_remote_code: bool = True,
                  **kwargs):
         super().__init__(model_path=model_path,
@@ -602,7 +602,7 @@ class HCXVisionInputProcessor(BaseMultimodalDummyInputsBuilder,
         return self._config
 
     @property
-    def tokenizer(self) -> AutoTokenizer:
+    def tokenizer(self) -> PreTrainedTokenizerBase:
         return self._tokenizer
 
     @property

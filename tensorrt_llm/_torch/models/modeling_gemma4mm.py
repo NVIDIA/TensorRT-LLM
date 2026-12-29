@@ -53,6 +53,7 @@ from ...inputs.multimodal import (
     MultimodalParams,
     validate_multimodal_output_lengths,
 )
+from ...inputs.tokenization import MediaTokenizer
 from ...inputs.video import VideoFrameSampler, prepare_video_inputs
 from ...logger import logger
 from ...sampling_params import SamplingParams
@@ -79,6 +80,11 @@ from .modeling_multimodal_utils import (
 from .modeling_utils import ModelConfig, filter_weights, register_auto_model
 
 if TYPE_CHECKING:
+    from transformers.models.gemma4.configuration_gemma4 import (
+        Gemma4AudioConfig,
+        Gemma4VisionConfig,
+    )
+
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
 _MIN_TRANSFORMERS_FOR_GEMMA4 = "5.5.0"
@@ -272,6 +278,61 @@ def _gemma4_input_partitions(
     return partitions
 
 
+class _Gemma4MediaTokenizer(MediaTokenizer):
+    # A model turn can contain multiple tool calls and responses.
+    _markers = (
+        "<|turn>",
+        "<|tool_call>",
+        "<|tool_response>",
+        "<|image>",
+        "<image|>",
+        "<|audio>",
+        "<audio|>",
+    )
+    _media_markers = _markers[3:]
+
+    @staticmethod
+    def _supports(processor: "transformers.ProcessorMixin") -> bool:
+        return (
+            type(processor) is transformers.Gemma4Processor
+            and type(getattr(processor, "tokenizer", None)) is transformers.GemmaTokenizer
+        )
+
+    @staticmethod
+    def _supports_backend(tokenizer: "transformers.PreTrainedTokenizerFast") -> bool:
+        from tokenizers.normalizers import Replace
+        from tokenizers.pre_tokenizers import Split
+
+        # Both operations act on the text between isolated markers.
+        backend = tokenizer.backend_tokenizer
+        return isinstance(backend.normalizer, Replace) and isinstance(backend.pre_tokenizer, Split)
+
+    @staticmethod
+    def _supports_output(tokenizer: "transformers.PreTrainedTokenizerFast") -> bool:
+        from tokenizers.processors import TemplateProcessing
+
+        # A template can repeat the input even if it adds no special tokens.
+        post = tokenizer.backend_tokenizer.post_processor
+        identity = TemplateProcessing(single="$A", pair="$A:0 $B:1")
+        return tokenizer.pad_token_id is not None and (
+            post is None or post.__getstate__() == identity.__getstate__()
+        )
+
+    def _try_encode(
+        self, prompt: str, kwargs: dict[str, Any]
+    ) -> "transformers.BatchEncoding | None":
+        side = kwargs.get("padding_side", "left")
+        if (
+            len(prompt) >= self._min_chars
+            and kwargs.get("padding") is True
+            and isinstance(side, str)
+            and side in ("left", "right")
+            and kwargs.keys() <= {"text", "padding", "padding_side"}
+        ):
+            return transformers.BatchEncoding(self._encode(prompt))
+        return None
+
+
 class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInputsBuilder):
     """Preprocesses image inputs for Gemma4.
 
@@ -279,6 +340,9 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
     transformers; otherwise falls back to manual tokenization + image
     processing using the image processor saved in the model directory.
     """
+
+    supports_tokenization_cache = True
+    media_tokenizer = _Gemma4MediaTokenizer
 
     # Default class-level fallback. Real value computed per-instance below
     # from text_config.use_bidirectional_attention. Only 26B/31B set
@@ -306,6 +370,7 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
         config: PretrainedConfig,
         tokenizer: AutoTokenizer,
         trust_remote_code: bool = True,
+        enable_tokenization_cache: bool = False,
         **kwargs,
     ):
         super().__init__(
@@ -313,6 +378,7 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
             config=config,
             tokenizer=tokenizer,
             trust_remote_code=trust_remote_code,
+            enable_tokenization_cache=enable_tokenization_cache,
             **kwargs,
         )
         self._config = config
@@ -344,6 +410,9 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
                 "Could not load AutoProcessor for Gemma4. "
                 "Image preprocessing will use manual fallback."
             )
+
+        if self._processor is not None:
+            self._init_media_tokenization_cache(self._processor)
 
         self._image_processor = None
         if self._processor is not None and hasattr(self._processor, "image_processor"):
@@ -1493,9 +1562,10 @@ class Gemma4ForConditionalGeneration(Gemma4MultimodalModelBase):
         if config.vision_config is not None:
             vision_model_config = self.get_sub_model_config(encoder_model_config, "vision_config")
             self.vision_tower = Gemma4VisionModel(vision_model_config).eval().to(self._device)
-            vision_hidden = config.vision_config.hidden_size
+            vision_config: Gemma4VisionConfig = config.vision_config
+            vision_hidden = vision_config.hidden_size
             text_hidden = config.text_config.hidden_size
-            vision_eps = config.vision_config.rms_norm_eps
+            vision_eps = vision_config.rms_norm_eps
             self.embed_vision = (
                 Gemma4MultimodalEmbedder(
                     mm_hidden_size=vision_hidden,
@@ -1515,11 +1585,10 @@ class Gemma4ForConditionalGeneration(Gemma4MultimodalModelBase):
         if config.audio_config is not None:
             audio_model_config = self.get_sub_model_config(encoder_model_config, "audio_config")
             self.audio_tower = Gemma4AudioModel(audio_model_config).eval().to(self._device)
-            audio_hidden = getattr(
-                config.audio_config, "output_proj_dims", config.audio_config.hidden_size
-            )
+            audio_config: Gemma4AudioConfig = config.audio_config
+            audio_hidden = getattr(audio_config, "output_proj_dims", audio_config.hidden_size)
             text_hidden = config.text_config.hidden_size
-            audio_eps = config.audio_config.rms_norm_eps
+            audio_eps = audio_config.rms_norm_eps
             self.embed_audio = (
                 Gemma4MultimodalEmbedder(
                     mm_hidden_size=audio_hidden,

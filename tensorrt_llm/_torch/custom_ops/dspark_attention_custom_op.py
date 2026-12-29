@@ -11,13 +11,14 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.utils as cutlass_utils
 import torch
+from cutlass.base_dsl.common import DSLBaseError
 from cutlass.cute.typing import Numeric, Pointer, Type
 
 from ..._utils import env_switch, get_sm_version
 from ...logger import logger
 from ..attention.kernels.blackwell.dspark.attention import DSparkAttention
 from ..autotuner import AutoTuner, DynamicTensorSpec
-from ..cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
+from ..cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE, sm_reserve
 from ..kernels.blackwell.utils import make_ptr
 from ..utils import next_positive_power_of_2
 from .dspark_rmsnorm_rope_custom_op import (
@@ -58,6 +59,8 @@ _DSV4_DSPARK_SUPPORTED_NUM_HEADS = (8, 16, 32, 64, 128)
 _DSV4_DSPARK_PAGE_SIZES = (16, 32, 64, 128, 256)
 
 
+_K64_SHAPE = (1, 64, 128, "sm_103")
+_dspark_k64_cache: dict[tuple[int, bool], Callable[..., None] | None] = {}
 _dspark_attention_kernel_cache: dict[tuple[int, int, int, str, bool], Callable[..., None]] = {}
 
 
@@ -96,6 +99,8 @@ def _compile_dspark_attention(
     page_size: int,
     num_heads: int,
     use_pdl: bool = False,
+    *,
+    k64_ctas: int = 0,
 ) -> Callable[..., None]:
     """Compile the pointer host wrapper without runtime tensor specimens."""
     head_dim = _DSV4_DSPARK_HEAD_DIM
@@ -112,29 +117,36 @@ def _compile_dspark_attention(
     # implicitly. Fake-only compilation must do so before querying occupancy;
     # the returned stream is not part of the compiled TVM-FFI launch ABI.
     torch.cuda.current_stream()
-    hardware_info = cutlass_utils.HardwareInfo()
-    max_active_clusters = hardware_info.get_max_active_clusters(2)
-    kernel = DSparkAttention(
-        cutlass.Float32,
-        (128, 128),
-        (128, 256),
-        max_active_clusters,
-        _DSV4_DSPARK_DRAFT_BLOCK_STORAGE_SIZE,
-        _DSV4_DSPARK_WINDOW_SIZE,
-        0.0,
-        seq_len_q=block_size,
-        mma_qk_tiler_k=128,
-        inverse_rope_dim=_DSV4_DSPARK_ROPE_DIM,
-        arch_str=arch_str,
-        history_page_size=page_size,
-        num_heads=num_heads,
-        use_pdl=use_pdl,
-    )
+    if k64_ctas:
+        assert (block_size, num_heads, page_size, arch_str) == _K64_SHAPE
+        from ..attention.kernels.blackwell.dspark.attention_sm103_k64 import DSparkAttentionSM103K64
+
+        wrapper = DSparkAttentionSM103K64(use_pdl, k64_ctas)
+    else:
+        hardware_info = cutlass_utils.HardwareInfo()
+        max_active_clusters = hardware_info.get_max_active_clusters(2)
+        kernel = DSparkAttention(
+            cutlass.Float32,
+            (128, 128),
+            (128, 256),
+            max_active_clusters,
+            _DSV4_DSPARK_DRAFT_BLOCK_STORAGE_SIZE,
+            _DSV4_DSPARK_WINDOW_SIZE,
+            0.0,
+            seq_len_q=block_size,
+            mma_qk_tiler_k=128,
+            inverse_rope_dim=_DSV4_DSPARK_ROPE_DIM,
+            arch_str=arch_str,
+            history_page_size=page_size,
+            num_heads=num_heads,
+            use_pdl=use_pdl,
+        )
+        wrapper = kernel.wrapper
     # Scalars and typed, aligned compile-only pointers define the runtime ABI.
     # ``output_fake`` keeps one tensor argument for TVM-FFI environment-stream
     # detection without tying compilation to a real worker buffer.
     compiled = cute.compile(
-        kernel.wrapper,
+        wrapper,
         1,
         1,
         page_size * head_dim,
@@ -155,7 +167,7 @@ def _compile_dspark_attention(
         options="--opt-level 2 --enable-tvm-ffi",
     )
     logger.info(
-        "DSpark Attention enabled: implementation=dspark_attn, "
+        f"DSpark Attention enabled: k64_ctas={k64_ctas}, "
         f"block={block_size}, heads={num_heads}, head_dim={head_dim}, pdl={use_pdl}"
     )
     return compiled
@@ -295,7 +307,13 @@ def fused_dsv4_dspark_attention(
     arch_str = _get_dspark_arch_str()
     if arch_str is None:
         raise RuntimeError("Embedded DSpark attention requires SM100, SM103, or SM107")
-    compiled = _get_dspark_attention_kernel(block, heads, page_size, arch_str, pdl=pdl)
+    # The ordinary kernel uses two CTAs per request. Switch past one wave.
+    if (block, heads, page_size, arch_str) == _K64_SHAPE and batch > (
+        ctas := _k64_grid_size(q.device)
+    ) // 2:
+        compiled = _get_dspark_k64_kernel(ctas=ctas, pdl=pdl)
+    else:
+        compiled = _get_dspark_attention_kernel(block, heads, page_size, arch_str, pdl=pdl)
     output = torch.empty_like(q)
     compiled(
         batch,
@@ -528,6 +546,32 @@ def is_fused_dsv4_dspark_attention_supported(
     return True
 
 
+def _k64_grid_size(device: torch.device) -> int:
+    """Assign one persistent CTA to each available SM."""
+    return max(1, torch.cuda.get_device_properties(device).multi_processor_count - sm_reserve())
+
+
+def _get_dspark_k64_kernel(*, ctas: int, pdl: bool = False) -> Callable[..., None]:
+    block, heads, page, arch = _K64_SHAPE
+    use_pdl = _attention_pdl(pdl, arch)
+    key = (ctas, use_pdl)
+    # Cache failed specializations per PDL mode. A cold graph capture must
+    # leave the entry absent so the next eager call can still compile it.
+    if key not in _dspark_k64_cache and not torch.cuda.is_current_stream_capturing():
+        try:
+            compiled = _compile_dspark_attention(block, arch, page, heads, use_pdl, k64_ctas=ctas)
+        except (DSLBaseError, OSError, RuntimeError, ValueError) as error:
+            logger.warning(
+                f"DSpark K64 compilation failed (PDL={use_pdl}), using ordinary attention: {error}"
+            )
+            compiled = None
+        _dspark_k64_cache[key] = compiled
+    compiled = _dspark_k64_cache.get(key)
+    if compiled is None:
+        return _get_dspark_attention_kernel(*_K64_SHAPE, pdl=use_pdl)
+    return compiled
+
+
 def _get_dspark_attention_kernel(
     block: int, heads: int, page_size: int, arch_str: str, *, pdl: bool = False
 ) -> Callable[..., None]:
@@ -570,6 +614,11 @@ def warmup_paged_dspark(
                     _get_dspark_attention_kernel(block_size, num_heads, page_size, arch)
                 for num_heads in sorted(supported_heads.intersection(tp_heads or ())):
                     _get_dspark_attention_kernel(block_size, num_heads, page_size, arch, pdl=True)
+                # Capture can use the matching ordinary kernel if K64 compilation fails.
+                if (block_size, 64, page_size, arch) == _K64_SHAPE and 64 in supported_heads:
+                    _get_dspark_k64_kernel(ctas=_k64_grid_size(device))
+                    if tp_heads and 64 in tp_heads:
+                        _get_dspark_k64_kernel(ctas=_k64_grid_size(device), pdl=True)
         except RuntimeError as e:
             logger.warning(
                 "DSpark paged CuTe DSL prewarm failed. The operators will self-JIT on "
@@ -578,7 +627,7 @@ def warmup_paged_dspark(
 
 
 def warmup_fused_dsv4_dspark_attention(block_size: int, eps: float, num_heads: int) -> None:
-    """Prewarm the fused-op path, allowing CuTe compilation to retry on eager use."""
+    """Prewarm fused attention. Failed K64 specializations reuse ordinary attention."""
     if not torch.cuda.is_available():
         return
     arch = _get_dspark_arch_str()
@@ -660,6 +709,9 @@ def warmup_fused_dsv4_dspark_attention(block_size: int, eps: float, num_heads: i
             )
             if native is None:
                 fused_dsv4_dspark_attention(*args)
+                # The one-request warmup only exercises the ordinary kernel.
+                if (block_size, num_heads, _DSV4_DSPARK_WINDOW_SIZE, arch) == _K64_SHAPE:
+                    _get_dspark_k64_kernel(ctas=_k64_grid_size(device))
                 torch.cuda.synchronize(device)
             elif arch is not None:
                 # Batch five still needs CuTe DSL during graph capture.

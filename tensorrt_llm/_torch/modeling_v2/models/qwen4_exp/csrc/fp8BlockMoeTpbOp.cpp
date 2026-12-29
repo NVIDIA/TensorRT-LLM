@@ -42,15 +42,18 @@ void checkAligned(at::Tensor const& t, char const* name)
     TORCH_CHECK(reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0, name, " must be 16-byte aligned");
 }
 
-// Returns this rank's [T, H] bf16 partial of the routed experts for T <= 8 rows, for one of the geometries
-// fp8BlockMoeTpb.h lists (H = xq's columns, E = logits' columns, `top_k`). `xsf` holds the transposed 1x128 scales of
-// `xq`; `w1`..`s2` are this `rank`'s blocks (layouts in fp8BlockMoeTpb.h). `workspace` is a zeroed uint8 buffer of at
-// least `fp8_block_moe_tpb_workspace_bytes()`, one per device. The optional `sh_*` operands (3..8 rows) fold in this
-// rank's TP slice of the bf16 shared expert (see TpbParams).
+// Returns this rank's [T, H] bf16 partial (or the 4-rank TP sum when `lamport_counters` and `lamport_p0`..`lamport_p3`
+// are given) of the routed experts for T <= 8 rows, for one of the geometries fp8BlockMoeTpb.h lists (H = xq's
+// columns, E = logits' columns, `top_k`). `xsf` holds the transposed 1x128 scales of `xq`; `w1`..`s2` are this `rank`'s
+// blocks (layouts in fp8BlockMoeTpb.h). `workspace` is a zeroed uint8 buffer of at least
+// `fp8_block_moe_tpb_workspace_bytes()`, one per device. The optional `sh_*` operands (3..8 rows) fold in this rank's
+// TP slice of the bf16 shared expert (see TpbParams).
 at::Tensor fp8BlockMoeTpb(at::Tensor const& logits, at::Tensor const& xq, at::Tensor const& xsf, at::Tensor const& w1,
     at::Tensor const& s1, at::Tensor const& w2, at::Tensor const& s2, int64_t rank, at::Tensor& workspace,
     bool enablePdl, std::optional<at::Tensor> const& shX, std::optional<at::Tensor> const& shGu,
-    std::optional<at::Tensor> const& shGl, std::optional<at::Tensor> const& shDn, int64_t topK)
+    std::optional<at::Tensor> const& shGl, std::optional<at::Tensor> const& shDn, int64_t topK,
+    std::optional<at::Tensor> const& lamportCounters, int64_t lamportP0, int64_t lamportP1, int64_t lamportP2,
+    int64_t lamportP3)
 {
     int64_t const rows = logits.size(0);
     TORCH_CHECK(
@@ -138,6 +141,30 @@ at::Tensor fp8BlockMoeTpb(at::Tensor const& logits, at::Tensor const& xq, at::Te
         p.shDn = shDn->data_ptr();
         p.shBlocks = geo->shItems;
     }
+    int64_t const peerPtrs[kd::kTpbRanks] = {lamportP0, lamportP1, lamportP2, lamportP3};
+    if (lamportCounters.has_value())
+    {
+        TORCH_CHECK(lamportCounters->is_cuda() && lamportCounters->device() == logits.device(),
+            "lamport_counters must be on the logits' CUDA device");
+        TORCH_CHECK(lamportCounters->scalar_type() == at::kInt && lamportCounters->is_contiguous()
+                && lamportCounters->numel() >= kd::kMaxRows * (hidden / 4),
+            "lamport_counters must be contiguous int32 of at least [8 * (hidden / 4)]");
+        checkAligned(*lamportCounters, "lamport_counters");
+        for (int r = 0; r < kd::kTpbRanks; ++r)
+        {
+            uintptr_t const ptr = static_cast<uintptr_t>(peerPtrs[r]);
+            TORCH_CHECK(ptr != 0 && ptr % 16 == 0, "lamport peer pointer must be non-null and 16-byte aligned");
+            p.lamportPeers[r] = reinterpret_cast<void*>(ptr);
+        }
+        p.lamportCounters = lamportCounters->data_ptr<int32_t>();
+    }
+    else
+    {
+        for (int r = 0; r < kd::kTpbRanks; ++r)
+        {
+            TORCH_CHECK(peerPtrs[r] == 0, "lamport peer pointers require lamport_counters");
+        }
+    }
     p.out = out.data_ptr();
     p.workspace = workspace.data_ptr();
     kd::launchTpb(p, enablePdl, c10::cuda::getCurrentCUDAStream(device).stream());
@@ -160,7 +187,8 @@ TRTLLM_MV2_LIBRARY_FRAGMENT(m)
     m.def(
         "fp8_block_moe_tpb(Tensor logits, Tensor xq, Tensor xsf, Tensor w1, Tensor s1, Tensor w2, Tensor s2, int rank, "
         "Tensor(a!) workspace, bool enable_pdl=False, Tensor? sh_x=None, Tensor? sh_gu=None, Tensor? sh_gl=None, "
-        "Tensor? sh_dn=None, int top_k=10) -> Tensor");
+        "Tensor? sh_dn=None, int top_k=10, Tensor(b!)? lamport_counters=None, int lamport_p0=0, int lamport_p1=0, "
+        "int lamport_p2=0, int lamport_p3=0) -> Tensor");
     m.def("fp8_block_moe_tpb_workspace_bytes() -> int");
 }
 

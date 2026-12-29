@@ -21,12 +21,13 @@ import threading
 import traceback
 import uuid
 from abc import ABC, abstractmethod
+from collections.abc import Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import (TYPE_CHECKING, Any, Callable, ClassVar, Dict, Iterator,
                     List, Mapping, Optional, Protocol, Tuple, Type, TypeVar,
-                    Union)
+                    Union, cast)
 
 import numpy as np
 import torch
@@ -53,18 +54,20 @@ from .multimodal import (MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalInput,
                          _find_mm_token_start_pos_from_masks, apply_mm_hashes,
                          attached_embedding_hasher, default_hasher,
                          find_mm_token_lengths, get_multimodal_item_metadata,
-                         hexdigest_to_int32, split_multimodal_embedding_items,
-                         validate_mm_inputs)
+                         hexdigest_to_int32, own_storage,
+                         split_multimodal_embedding_items, validate_mm_inputs)
 # yapf: enable
 from .multimodal_data import (MEDIA_MODALITIES, _to_host,
                               _update_serialized_item, serialize_item)
 from .prefix_token_cache import (OffsetTokenizer, PrefixTokenCache,
                                  create_prefix_token_cache)
-from .tokenization import tokenize_prompt
+from .tokenization import MediaTokenizer, tokenize_prompt
 from .video import (VideoFrameSampler, VideoSamplingSpec, bind_video_frame_plan,
                     video_metadata_records, video_processor_options)
 
 if TYPE_CHECKING:
+    from transformers import ProcessorMixin
+
     from ..llmapi.llm_args import PromptTokenCacheConfig
     from .media_io import VideoFrameSelector
 
@@ -75,6 +78,66 @@ ExtraProcessedInputs = Dict[str, Any]
 # Serializes the first-time hashing probes, which run on preprocessing thread
 # pools and share an input processor's multimodal_hashing_supported latch.
 _HASHING_PROBE_LOCK = threading.Lock()
+
+# Sampled Qwen2.5-VL and Qwen3-VL projector outputs, including deepstack,
+# peaked at 38. This allows over 26x that value while leaving headroom for
+# FP16 residual additions (max 65504) and FP32 RMSNorm squares.
+_MAX_EMBEDDING_MAGNITUDE = 1024
+# A processor may concatenate items before casting them to the model dtype,
+# and float8 does not promote with other dtypes.
+_ATTACHED_EMBEDDING_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
+
+def _validate_embedding_items(
+    modality: str, items: object
+) -> Union[torch.Tensor, List[Union[torch.Tensor, Dict[str, Any]]]]:
+    """Validate each tensor while preserving metadata and packed inputs."""
+    name = f"multi_modal_embeddings[{modality!r}]"
+    # A string, such as an undecoded payload, would be split per character.
+    is_text = isinstance(items, (str, bytes, bytearray))
+    if is_text or not isinstance(items, Iterable):
+        raise ValueError(
+            f"{name} must be an embedding tensor or a sequence of items")
+    tensors, metadata = split_multimodal_embedding_items(items, name=name)
+    validated = []
+    for index, (tensor, extra) in enumerate(zip(tensors, metadata)):
+        item = f"{name} item {index}"
+        if not isinstance(tensor, torch.Tensor):
+            raise ValueError(
+                f"{item} must be a dense tensor, got {type(tensor).__name__}")
+        if tensor.layout != torch.strided or tensor.is_nested:
+            got = ("a nested tensor"
+                   if tensor.is_nested else f"layout {tensor.layout}")
+            raise ValueError(f"{item} must be a dense tensor, got {got}")
+        if tensor.device.type not in ("cpu", "cuda"):
+            raise ValueError(
+                f"{item} must be on cpu or cuda, got {tensor.device.type}")
+        if tensor.dtype not in _ATTACHED_EMBEDDING_DTYPES:
+            raise ValueError(f"{item} must have dtype float16, bfloat16 or "
+                             f"float32, got {tensor.dtype}")
+        # A model that concatenates items allocates the view's logical size,
+        # which can exceed its backing storage after expand().
+        if tensor.untyped_storage().nbytes() < tensor.nbytes:
+            raise ValueError(f"{item} has a logical size larger than its "
+                             "backing storage. Pass a contiguous copy.")
+        tensor = tensor.detach()
+        # A value within the bound stays within it when the model later
+        # casts it to FP16, BF16 or FP32.
+        if tensor.numel():
+            minimum, maximum = torch.aminmax(tensor)
+            if not ((minimum >= -_MAX_EMBEDDING_MAGNITUDE)
+                    & (maximum <= _MAX_EMBEDDING_MAGNITUDE)):
+                raise ValueError(
+                    f"{item} values must be finite and have magnitude at most "
+                    f"{_MAX_EMBEDDING_MAGNITUDE}, got minimum "
+                    f"{minimum.item()} and maximum {maximum.item()}")
+        # A request retaining a slice needs only the slice's storage.
+        tensor = own_storage(tensor)
+        validated.append({
+            "mm_embeddings": tensor,
+            **extra
+        } if extra else tensor)
+    return validated[0] if isinstance(items, torch.Tensor) else validated
 
 
 def _hash_mm_processor_kwargs(mm_processor_kwargs: Mapping[str, Any],
@@ -245,6 +308,9 @@ class BaseMultimodalInputProcessor(ABC):
     # the loader's uniform schedule and the delivered frames.
     video_frame_sampler: ClassVar[Optional[VideoFrameSampler]] = None
 
+    # None keeps the checkpoint tokenizer for requests with media.
+    media_tokenizer: ClassVar[Optional[type[MediaTokenizer]]] = None
+
     @property
     def supported_modalities(self) -> frozenset[str]:
         """Registered modalities, narrowed by checkpoint-specific overrides."""
@@ -274,12 +340,15 @@ class BaseMultimodalInputProcessor(ABC):
     # native chat renderer emits string placeholders (e.g. Kimi-K3/K3.1).
     prefers_native_mm_token_ids: ClassVar[bool] = False
 
-    # Whether the subclass takes `enable_tokenization_cache` in `__init__` and
-    # uses `_init_tokenization_cache` and `_encode_with_tokenization_cache`.
+    # The subclass accepts `enable_tokenization_cache` for text, media or both.
     supports_tokenization_cache: ClassVar[bool] = False
 
     # Whether the subclass takes `prompt_token_cache_config` in `__init__`.
     supports_prompt_token_cache: ClassVar[bool] = False
+
+    # Whether the subclass accepts `vision_gpu_normalize` when no registered
+    # model class exists.
+    supports_vision_gpu_normalize: ClassVar[bool] = False
 
     # Whether the processor never needs a GPU, so attached serving frontends
     # (num_serve_frontends > 1) start with no visible GPU.
@@ -364,7 +433,11 @@ class BaseMultimodalInputProcessor(ABC):
                  tokenizer,
                  trust_remote_code: bool = True,
                  vision_gpu_normalize: bool = False,
+                 mm_encoder_only: bool = False,
                  **kwargs) -> None:
+        # The processor can use a different tokenizer from the text path.
+        self._tokenization_cache_requested = kwargs.pop(
+            "enable_tokenization_cache", False)
         super().__init__(**kwargs)
         self._config = config
         self._model_path = model_path
@@ -372,6 +445,7 @@ class BaseMultimodalInputProcessor(ABC):
         self._use_fast: bool = kwargs.get('use_fast', True)
         self._trust_remote_code = trust_remote_code
         self._vision_gpu_normalize = vision_gpu_normalize
+        self._mm_encoder_only = mm_encoder_only
         self._multimodal_hashing_supported: Optional[bool] = None
 
     def _init_tokenization_cache(self, enable_tokenization_cache: bool,
@@ -384,6 +458,18 @@ class BaseMultimodalInputProcessor(ABC):
         self._prefix_token_cache_tokenizer = tokenizer
         self._prefix_token_cache = (create_prefix_token_cache(tokenizer)
                                     if enable_tokenization_cache else None)
+
+    def _init_media_tokenization_cache(self,
+                                       processor: "ProcessorMixin") -> None:
+        """Cache expanded media text with the processor's own tokenizer."""
+        if (not self._tokenization_cache_requested
+                or self.media_tokenizer is None):
+            return
+        reason = self.media_tokenizer.install(processor)
+        if reason:
+            logger.warning_once(
+                f"Cannot cache media tokenization for {self._model_path}: {reason}.",
+                key=("media_tokenization_cache", self._model_path))
 
     def get_prefix_token_cache(
             self) -> Optional[Tuple[PrefixTokenCache, OffsetTokenizer]]:
@@ -430,6 +516,12 @@ class BaseMultimodalInputProcessor(ABC):
         `apply_mm_hashes` keys media items, so KV-cache reuse matches only
         identical embeddings.
         """
+        if not isinstance(multimodal_embedding, dict):
+            raise ValueError("multimodal_embedding must be a dictionary")
+        multimodal_embedding = {
+            modality: _validate_embedding_items(modality, items)
+            for modality, items in multimodal_embedding.items()
+        }
         if (inputs.get("prompt_token_ids") is not None
                 and inputs.get("prompt") is None
                 and not self.supports_token_id_mm_expansion):
@@ -490,6 +582,35 @@ class BaseMultimodalInputProcessor(ABC):
         if isinstance(embeddings, torch.Tensor):
             # Copy packed rows to the host once rather than once per item.
             embeddings = torch.split(_to_host(embeddings), item_lengths)
+        # Each model checks the input shapes it takes, such as LLaVA-NeXT's
+        # frames; fusion needs each item as [length, width] at one width.
+        widths = set()
+        for (modality, index), embedding, length in zip(item_refs,
+                                                        embeddings,
+                                                        item_lengths,
+                                                        strict=True):
+            if embedding.dim() != 2 or embedding.shape[0] != length:
+                raise ValueError(
+                    f"multi_modal_embeddings[{modality!r}] item {index} must "
+                    f"have shape [{length}, width], got "
+                    f"{tuple(embedding.shape)}")
+            widths.add(embedding.shape[1])
+        if len(widths) > 1:
+            raise ValueError("multi_modal_embeddings items must have one "
+                             f"width, got {sorted(widths)}")
+
+        _, embed_mask, _ = _compute_mm_masks(
+            _as_cpu_tensor(prompt_token_ids),
+            vocab_size=self.get_vocab_size(),
+            mm_token_ids=self.get_mm_token_ids(),
+            mm_special_token_ids=self.get_mm_special_token_ids(),
+        )
+        # Raise rather than assert, so that `python -O` keeps the check.
+        num_slots = int(embed_mask.sum())
+        if num_slots != sum(item_lengths):
+            raise ValueError(f"Prompt has {num_slots} embedding slots, but "
+                             f"multi_modal_embeddings items {item_refs} hold "
+                             f"{item_lengths} embedding vectors")
 
         item_extras = {
             modality: split_multimodal_embedding_items(items)[1]
@@ -513,12 +634,6 @@ class BaseMultimodalInputProcessor(ABC):
         uuids = (None if mm_hashes.uuids is None else
                  [mm_hashes.uuids[m][i] for m, i in item_refs])
 
-        _, embed_mask, _ = _compute_mm_masks(
-            _as_cpu_tensor(prompt_token_ids),
-            vocab_size=self.get_vocab_size(),
-            mm_token_ids=self.get_mm_token_ids(),
-            mm_special_token_ids=self.get_mm_special_token_ids(),
-        )
         _cache_mm_embed_cumsum(multimodal_data, embed_mask)
         start_positions, _ = _find_mm_token_start_pos_from_masks(
             embed_mask, None, item_lengths)
@@ -548,7 +663,14 @@ class BaseMultimodalInputProcessor(ABC):
         rather than the wrapper `attach_multimodal_embeddings` itself. The
         returned `multimodal_data` holds `multimodal_embedding` and a
         `MultimodalItemMetadata` record whose `output_embedding_lengths` give
-        each item's embedding rows in prompt order.
+        each item's embedding vectors in prompt order. The wrapper has already
+        validated each modality's items. Each tensor is dense, on CPU or CUDA,
+        and holds bounded finite FP16, BF16 or FP32 values. Its logical size
+        in bytes fits in its backing storage. The tensor is detached and
+        holds only its own storage. After this hook, the wrapper rejects the
+        request unless each item's `multimodal_embedding` is 2-D with its
+        output length as the first dimension, all items have one width, and
+        the prompt has one embedding slot per embedding vector.
         Default raises NotImplementedError.
         """
         raise NotImplementedError(
@@ -703,8 +825,9 @@ class BaseMultimodalInputProcessor(ABC):
         # prompt to populate `extra_processed_inputs["multimodal_data"]`. Some
         # auxiliary streams (e.g. video evs_ids) computed against this dummy
         # text are stale w.r.t. the real prompt and get overwritten below.
+        processor = cast(_PlaceholderProcessor, self)
         extra_processed_inputs = _process_multimodal_with_dummy_placeholders(
-            self,
+            processor,
             mm_data,
             mm_counts,
             inputs.get("mm_processor_kwargs"),
@@ -722,7 +845,7 @@ class BaseMultimodalInputProcessor(ABC):
                 "call_with_token_ids: find_mm_token_lengths returned no token "
                 "lengths for the provided multi_modal_data.")
 
-        expanded_ids, mm_data_updates = self.expand_prompt_token_ids_for_mm(
+        expanded_ids, mm_data_updates = processor.expand_prompt_token_ids_for_mm(
             prompt_token_ids,
             num_mm_tokens,
             hf_processor_mm_kwargs=inputs.get("mm_processor_kwargs"),
@@ -1518,9 +1641,13 @@ def create_input_processor(
             config)
         if input_processor_cls is not None:
             if "vision_gpu_normalize" in kwargs:
-                kwargs["vision_gpu_normalize"] = kwargs[
-                    "vision_gpu_normalize"] and getattr(
-                        model_cls, "supports_vision_gpu_normalize", False)
+                supports_gpu_norm = getattr(
+                    model_cls or input_processor_cls,
+                    "supports_vision_gpu_normalize",
+                    False,
+                )
+                kwargs["vision_gpu_normalize"] = (kwargs["vision_gpu_normalize"]
+                                                  and supports_gpu_norm)
             if getattr(input_processor_cls, "supports_tokenization_cache",
                        False):
                 kwargs["enable_tokenization_cache"] = enable_tokenization_cache
@@ -1573,7 +1700,7 @@ def _mm_data_to_counts(mm_data: Dict[str, Any]) -> Dict[str, int]:
 
 
 def _process_multimodal_with_dummy_placeholders(
-    input_processor: BaseMultimodalInputProcessor,
+    input_processor: "_PlaceholderProcessor",
     mm_data: Dict[str, Any],
     mm_counts: Dict[str, int],
     mm_processor_kwargs: Optional[Dict[str, Any]],
@@ -1682,6 +1809,23 @@ class _InputProcessorCallable(Protocol):
     def __call__(
         self, inputs: TextPrompt, sampling_params: SamplingParams
     ) -> tuple[list[int], ExtraProcessedInputs | None]:
+        ...
+
+
+class _PlaceholderProcessor(_InputProcessorCallable, Protocol):
+    """Hooks for the generic token ID expansion path."""
+
+    def get_text_with_mm_placeholders(self, mm_counts: dict[str, int]) -> str:
+        ...
+
+    def expand_prompt_token_ids_for_mm(
+        self,
+        prompt_token_ids: list[int],
+        num_mm_tokens_per_placeholder: list[int],
+        *,
+        hf_processor_mm_kwargs: dict[str, Any] | None = None,
+        mm_data: dict[str, Any] | None = None,
+    ) -> tuple[list[int], dict[str, dict[str, Any]] | None]:
         ...
 
 
