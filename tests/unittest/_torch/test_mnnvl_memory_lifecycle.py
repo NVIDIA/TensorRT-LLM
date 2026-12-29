@@ -533,7 +533,7 @@ def test_close_detached_memory_only_frees_va(memory, monkeypatch):
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("window", ["clean", "shared", "new"])
+@pytest.mark.parametrize("window", ["clean", "shared", "new", "recycled"])
 def test_create_and_map_handles_cleans_partial_allocation(memory, monkeypatch, window):
     obj, record = memory
     cls = type(obj)
@@ -548,6 +548,17 @@ def test_create_and_map_handles_cleans_partial_allocation(memory, monkeypatch, w
     if window == "new":
         cls.current_mem_offset = 240
     ptr = 4096 if window == "new" else record.start_address + cls.current_mem_offset
+    size = 64
+    if window == "recycled":
+        # Finalization can release the old reservation just before CUDA reuses its base.
+        def recycle(*args):
+            record.state = mnnvl.MnnvlAllocationState.UNMAPPED
+            obj.close()
+            return record.start_address
+
+        monkeypatch.setattr(mnnvl.cuda, "cuMemAddressReserve", recycle)
+        ptr = record.start_address
+        size = record.rank_stride
     allocation_prop = SimpleNamespace(
         requestedHandleTypes=mnnvl.cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC,
         location=object(),
@@ -581,8 +592,8 @@ def test_create_and_map_handles_cleans_partial_allocation(memory, monkeypatch, w
     if window != "clean":
         unmap_memory.side_effect = RuntimeError("unmap failed")
     with pytest.raises(RuntimeError, match="map failed"):
-        cls.open_mnnvl_memory(_moe_mapping(0, tp_size=2, pp_size=2, moe_ep_size=2), 64)
-    unmap_memory.assert_called_once_with(ptr, 64)
+        cls.open_mnnvl_memory(_moe_mapping(0, tp_size=2, pp_size=2, moe_ep_size=2), size)
+    unmap_memory.assert_called_once_with(ptr, size)
     if window == "clean":
         assert [call.args[0] for call in release_memory.call_args_list] == [11, 22]
         assert record.start_address + cls.current_mem_offset == ptr
@@ -590,6 +601,11 @@ def test_create_and_map_handles_cleans_partial_allocation(memory, monkeypatch, w
 
     # An uncertain mapping must never be reused or freed with a sibling allocation.
     assert not cls._address_window_fits(64, 2)
+    if window == "recycled":
+        assert cls.address_refcnt == {record.start_address: 1}
+        assert not cls.allocated_map
+        mnnvl.cuda.cuMemAddressFree.assert_called_once_with(1000, 512)
+        return
     mnnvl.cuda.cuMemAddressFree.assert_not_called()
     release_memory.assert_called_once_with(22)
     unmap_memory.side_effect = None

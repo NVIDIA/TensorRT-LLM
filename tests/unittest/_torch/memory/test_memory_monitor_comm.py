@@ -19,7 +19,7 @@ the owning objects is checked against stand-ins shaped like them.
 """
 
 import threading
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
@@ -347,7 +347,7 @@ class _Cudart:
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("failure", [None, "device", "size", "import", "rollback"])
+@pytest.mark.parametrize("failure", [None, "device", "size", "vote", "import", "rollback"])
 def test_peer_buffers_track_and_release_ipc_allocations(monkeypatch, failure):
     """A failed import must close all mappings before any rank frees its export."""
     from types import SimpleNamespace
@@ -370,6 +370,10 @@ def test_peer_buffers_track_and_release_ipc_allocations(monkeypatch, failure):
     def gather(values, *, prefer_cpu):
         assert prefer_cpu
         rows = torch.tensor(values, dtype=torch.int64).repeat(mapping.tp_size, 1).numpy()
+        if failure == "vote":
+            votes = MagicMock()
+            votes.__getitem__.side_effect = MemoryError("vote")
+            return votes
         if failure == "size" and len(values) > 2:
             rows[1, 1] = MB
         return rows
@@ -380,11 +384,12 @@ def test_peer_buffers_track_and_release_ipc_allocations(monkeypatch, failure):
         cudart.cudaGetDevice = Mock(side_effect=RuntimeError("device"))
     elif failure in ("import", "rollback"):
         cudart.cudaIpcOpenMemHandle = Mock(side_effect=[(0, 0x2000), RuntimeError("open")])
-    if failure == "rollback":
+    if failure in ("vote", "rollback"):
         retained = []
         monkeypatch.setattr(peer_buffers, "_retained_allocations", retained)
-        cudart.cudaIpcCloseMemHandle = Mock(side_effect=RuntimeError("close"))
-        with pytest.raises(RuntimeError, match="rollback"):
+        if failure == "rollback":
+            cudart.cudaIpcCloseMemHandle = Mock(side_effect=RuntimeError("close"))
+        with pytest.raises(MemoryError if failure == "vote" else RuntimeError, match=failure):
             PeerBuffers.create(mapping, 3 * MB, PeerTransport.IPC)
         assert not cudart.freed and retained[0].local_ptr == 0x1000
         assert not retained[0].open_ipc

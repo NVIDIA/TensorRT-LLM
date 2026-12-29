@@ -924,8 +924,10 @@ class MnnvlMemory:
             if last:
                 cls.address_refcnt.pop(base, None)
             if reserved_new_address or (last and cls.current_start_address == base):
-                # A previous owner can also disappear while we try a new window.
-                if previous_address_state[0] not in cls.address_refcnt:
+                # CUDA can reuse a released window's base. Any pin at that
+                # address now belongs to the new reservation, not the old layout.
+                previous_base = previous_address_state[0]
+                if previous_base == base or previous_base not in cls.address_refcnt:
                     previous_address_state = (0, 0, 0, 0)
                 (
                     cls.current_start_address,

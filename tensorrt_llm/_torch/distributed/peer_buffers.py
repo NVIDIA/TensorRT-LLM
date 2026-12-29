@@ -233,22 +233,24 @@ class PeerBuffers:
             votes = dist.tp_allgather_int64(
                 [safe, nbytes if failure is None else -1, *words], prefer_cpu=True
             )
+            # A peer may already be using our handle while we decode the vote.
+            all_safe = bool(votes[:, 0].all())
+            sizes = votes[:, 1]
+            compatible = bool(sizes[0] >= 0 and (sizes == sizes[0]).all())
         except BaseException:
-            # A peer may have received this handle even if the local gather failed.
             if sync_error is not None or failure is None:
                 _retain(ipc)
             else:
                 release_export(confirm=False)
             raise
-        if not votes[:, 0].all():
+        if not all_safe:
             # No rank opened an import. Only a pending local write prevents release.
             if sync_error is not None:
                 _retain(ipc)
             else:
                 release_export(confirm=False)
             _raise_setup_error("IPC synchronization failed on a TP rank", sync_error or failure)
-        sizes = votes[:, 1]
-        if sizes[0] < 0 or (sizes != sizes[0]).any():
+        if not compatible:
             release_export()
             return None
 
