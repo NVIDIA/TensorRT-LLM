@@ -1141,6 +1141,10 @@ class SpecMetadata:
     # advanced-index put (RuntimeHooks.context_onehot_index_fill, set by the
     # decoder runner).
     context_onehot_index_fill: bool = False
+    # With context_onehot_index_fill: write each padding slot's one-hot rows
+    # with fills of a basic-indexed view instead of a slot upload
+    # (RuntimeHooks.padding_onehot_fills, set by the decoder runner).
+    padding_onehot_fills: bool = False
     # Verify a generation-only step's hidden states without the row gather
     # (deploy-time; RuntimeHooks.skip_verify_row_gather).
     skip_verify_row_gather: bool = False
@@ -1827,6 +1831,13 @@ class SpecMetadata:
                 f"max_num_requests={self.max_num_requests}, "
                 f"is_cuda_graph={self.is_cuda_graph})")
         if getattr(self, "context_onehot_index_fill", False):
+            if self.padding_onehot_fills:
+                # Fills of a basic-indexed row take the value as a kernel argument.
+                for slot in padding_slot_ids:
+                    rows = self.draft_probs[slot, :draft_len]
+                    rows[:, :onehot_vocab].fill_(0.0)
+                    rows[:, 0].fill_(1.0)
+                return
             # A device tensor built from a list blocks the host until the
             # stream drains; a pinned upload does not.
             slots = torch.tensor(padding_slot_ids,

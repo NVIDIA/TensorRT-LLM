@@ -17,8 +17,10 @@ needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires 
 
 
 @needs_cuda
-def test_onehot_writes_match_an_indexed_write_without_sync():
-    """Padding rows (a slot may repeat) and context rows (ahead of generation rows, up to the generation vocab)."""
+@pytest.mark.parametrize("padding_fills", [False, True])
+def test_onehot_writes_match_an_indexed_write_without_sync(padding_fills):
+    """Padding rows (a slot may repeat) and context rows (ahead of generation rows, up to the generation vocab), also
+    with the padding rows written by basic-indexed fills (padding_onehot_fills)."""
     torch.manual_seed(0)
     num_slots, draft_len, vocab, gen_vocab = 9, 4, 96, 64
     draft_probs = torch.rand((num_slots, draft_len + 1, vocab), device="cuda")
@@ -35,6 +37,7 @@ def test_onehot_writes_match_an_indexed_write_without_sync():
         max_num_requests=num_slots - 1,
         is_cuda_graph=False,
         context_onehot_index_fill=True,
+        padding_onehot_fills=padding_fills,
     )
     padding = [6, 3, 6]
     expected = draft_probs.clone()

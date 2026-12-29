@@ -2863,6 +2863,8 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2(
     _ll_decode: bool = False
     #: Fixed at construction from the core's load-time facts: the GPU is SM103.
     _sm103: bool = False
+    #: The core's single_request_generation fact, fixed at construction.
+    _single_request_generation: bool = False
 
     @property
     def runtime_hooks(self) -> RuntimeHooks:
@@ -2870,7 +2872,8 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2(
         tactics are merged across ranks: rank r and r + 8 hold the same shards and must capture the same kernels. The
         low-latency decode also drops the sampler tail's no-op launches, writes the one-hot draft-probability rows
         without a host sync, and stages the first decode step of a received request on the steady path (all bitwise
-        the stock results)."""
+        the stock results). An SM103 generation server of one request per step writes the padding one-hot draft rows
+        of a joining request by fills (`padding_onehot_fills`, the same rows)."""
         spec_config = getattr(self, "spec_config", None)
         hooks = dataclasses.replace(step_hooks(spec_config), **decode_host_hooks(spec_config))
         if self._ll_decode:
@@ -2880,6 +2883,8 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2(
                 context_onehot_index_fill=True,
                 steady_onehot_admission=True,
             )
+        if self._sm103 and self._single_request_generation:
+            hooks = dataclasses.replace(hooks, padding_onehot_fills=True)
         if _tp_replicas(getattr(self, "model", None)) > 1:
             hooks = dataclasses.replace(hooks, merge_tuned_tactics_across_ranks=True)
         return dataclasses.replace(hooks, disagg_gen_compact_votes=self._sm103)
@@ -2906,6 +2911,7 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2(
         opt_into_small_m_gemm(self)
         self._ll_decode = core.ll_decode
         self._sm103 = core.sm103
+        self._single_request_generation = core.single_request_generation
 
     def forward(self, *args, return_context_logits: bool = False, **kwargs) -> torch.Tensor:
         """Tell the core whether anything downstream reads non-final rows (stock's `DeepseekV41ForCausalLM.forward`):

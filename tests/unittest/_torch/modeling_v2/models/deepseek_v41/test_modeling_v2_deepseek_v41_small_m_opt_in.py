@@ -77,6 +77,7 @@ def test_every_linear_opts_in(target, monkeypatch):
         # the deployment facts the tep8 target reads from its core: none holds here
         core.ll_decode = False
         core.sm103 = False
+        core.single_request_generation = False
         return core
 
     if target == "flash_nvfp4__sm_103__default":

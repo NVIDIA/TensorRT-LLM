@@ -669,6 +669,13 @@ class RuntimeHooks:
     # SpecMetadata.tail_bookkeep, which the shared one-model speculative sampler reads to drop its no-op tail launches;
     # those sampler methods have no protected seam a model-owned worker could override.
     spec_tail_bookkeep: bool = False
+    # With context_onehot_index_fill: write each padding slot's one-hot draft-probability rows with two fills of a
+    # basic-indexed view, which take the slot and the value as kernel arguments, instead of a pinned upload of the
+    # slot list for two index_fill_ launches (SpecMetadata.padding_onehot_fills, set by the decoder runner on this
+    # model's spec metadata only).
+    # MV2-EXCEPTION(modelcore): engine executor loop - padding_onehot_fills: the engine's input preparation writes the
+    # padding one-hot draft-prob rows; model code is not on that path.
+    padding_onehot_fills: bool = False
     # Write the context one-hot draft-probability rows with index_fill_ instead of an advanced-index put that
     # synchronizes the host with the GPU (SpecMetadata.context_onehot_index_fill, set by the decoder runner on this
     # model's spec metadata only).

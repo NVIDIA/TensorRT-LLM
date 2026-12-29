@@ -286,6 +286,7 @@ class DecoderMetadata:
         self.spec_metadata.tail_bookkeep = self.runtime_hooks.spec_tail_bookkeep
         # Per-model opt-ins: set on this model's metadata and spec worker, never process-wide.
         self.spec_metadata.context_onehot_index_fill = self.runtime_hooks.context_onehot_index_fill
+        self.spec_metadata.padding_onehot_fills = self.runtime_hooks.padding_onehot_fills
         if self.runtime_hooks.dspark_ancestral_override:
             enable = getattr(
                 getattr(self.model, "spec_worker", None), "enable_ancestral_override", None
