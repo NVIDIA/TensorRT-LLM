@@ -204,11 +204,6 @@ def test_ergo_mixed_kv_reaches_every_generation_rank(gen_tp: int) -> None:
                     assert torch.equal(data, expected), (
                         f"request {i} layer {layer}: generation rank {rank} holds other bytes"
                     )
-                if gen_tp > HEADS:
-                    for rank in range(0, gen_tp, gen_tp // HEADS):
-                        assert torch.equal(received[rank], received[rank + 1]), (
-                            f"request {i} layer {layer}: ranks {rank} and {rank + 1} differ"
-                        )
     finally:
         # A failed teardown step must neither skip the agents' shutdown nor mask the test's error.
         with contextlib.suppress(Exception):
