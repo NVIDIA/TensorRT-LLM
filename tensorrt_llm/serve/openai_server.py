@@ -100,20 +100,28 @@ from tensorrt_llm.serve._perf_metrics_config import resolve_perf_metrics_config
 from tensorrt_llm.serve.api.anthropic.serving import (
     AnthropicBatchesServing, AnthropicCountTokensServing,
     AnthropicMessagesServing)
+from tensorrt_llm.serve.api.ops.context_cancellation.serving import \
+    ContextCancellationServing
 from tensorrt_llm.serve.api.ops.system.serving import SystemServing
 from tensorrt_llm.serve.chat_tokenization import tokenize_harmony_chat_request
 from tensorrt_llm.serve.chat_utils import (MM_EMBEDS_MAX_BYTES_ENV,
+                                           close_media_loads,
+                                           conversation_media,
                                            load_chat_template,
                                            parse_chat_messages_coroutines,
+                                           reject_mixed_media,
                                            resolve_top_level_model_type)
 from tensorrt_llm.serve.cluster_storage import create_cluster_storage_client
 from tensorrt_llm.serve.conversation_id import (get_request_conversation_id,
                                                 resolve_request_conversation_id)
 from tensorrt_llm.serve.decision.routes import mount_decision_endpoints
 from tensorrt_llm.serve.disagg_auth import (
-    is_context_only_disagg_params, redact_response_opaque_state,
-    request_requires_internal_disagg_auth, sanitize_opaque_state_text,
-    validate_internal_disagg_request, validate_subagent_affinity)
+    CONTEXT_PROBE_HEADER, build_context_cancellation_headers,
+    context_cancellation_submission_payload, is_context_only_disagg_params,
+    redact_response_opaque_state, request_requires_internal_disagg_auth,
+    sanitize_opaque_state_text, validate_context_cancellation_auth,
+    validate_context_probe, validate_internal_disagg_request,
+    validate_subagent_affinity)
 from tensorrt_llm.serve.disagg_auto_scaling import DisaggClusterWorker
 from tensorrt_llm.serve.encode_batcher import (EncodeBatcher, InputTooLongError,
                                                QueueFullError)
@@ -1366,6 +1374,11 @@ class OpenAIServer:
             model_metadata=self._get_model_metadata)
         caps = ServerCapabilities.for_role(self.server_role)
         if caps.role_group is RoleGroup.LLM:
+            app.state.ops_serving_context_cancellation = ContextCancellationServing(
+                get_auth_key=lambda: self._internal_disagg_auth_key,
+                get_executor=lambda: getattr(self.generator, "_executor", None),
+                accepts_context_controls=self._accepts_context_controls,
+            )
             # Forwarded batches must win over the local router on attached frontends.
             self._register_launcher_forwarding_routes()
             caps = dataclasses.replace(caps, harmony_model=self.use_harmony)
@@ -1584,6 +1597,22 @@ class OpenAIServer:
             headers,
             require_key=require_key,
         )
+        cancellation_payload = context_cancellation_submission_payload(request)
+        if cancellation_payload is not None:
+            if (self._is_external_grpc_engine()
+                    or not self._has_local_cache_transceiver_config()):
+                raise ValueError(
+                    "Context cancellation requires a local cache transceiver")
+            validate_context_cancellation_auth(self._internal_disagg_auth_key,
+                                               "submit", cancellation_payload,
+                                               headers)
+            if isinstance(request, CompletionRequest) and isinstance(
+                    request.prompt, list):
+                if not request.prompt or isinstance(request.prompt[0],
+                                                    (str, list)):
+                    raise ValueError(
+                        "A context cancellation reservation requires one prompt"
+                    )
 
     def _get_scheduling_params(
             self, request: Union[ChatCompletionRequest, CompletionRequest],
@@ -1610,6 +1639,13 @@ class OpenAIServer:
             remote_backend = getattr(getattr(generator, "_executor", None),
                                      "disagg_transfer_backend", None)
         return isinstance(remote_backend, str) and bool(remote_backend.strip())
+
+    def _accepts_context_controls(self) -> bool:
+        """Whether this HTTP worker can accept authenticated CTX inputs."""
+        return (getattr(self, "server_role", None) in (None, ServerRole.CONTEXT)
+                and bool(getattr(self, "_internal_disagg_auth_key", None))
+                and not self._is_external_grpc_engine()
+                and self._has_local_cache_transceiver_config())
 
     def _has_cache_transceiver_config(self) -> bool:
         return (self._has_local_cache_transceiver_config()
@@ -1846,7 +1882,8 @@ class OpenAIServer:
         self._register_memory_report_route()
         self._register_rl_control_routes()
         self.app.add_api_route("/server_info",
-                               self.get_server_info,
+                               self._get_server_info_http,
+                               name="get_server_info",
                                methods=["GET"])
         # The render and generate routes are a separate exposed surface: off
         # unless TRTLLM_ENABLE_RENDER_ENDPOINTS=1.
@@ -2558,7 +2595,10 @@ class OpenAIServer:
                 executor = getattr(self.generator, "_executor", None)
                 cal_getter = getattr(executor, "clock_calibration_info", None)
                 if callable(cal_getter):
-                    engine_clock_cal = cal_getter()
+                    try:
+                        engine_clock_cal = cal_getter(res)
+                    except TypeError:
+                        engine_clock_cal = cal_getter()
             record = build_request_metrics_record(
                 res,
                 raw_request,
@@ -2935,6 +2975,17 @@ class OpenAIServer:
                     raise InvalidRequestError(
                         message=("tool_choice with a named function requires "
                                  "`tools` to be set."))
+                forced_tool_name = request.tool_choice.function.name
+                if not any(t.function.name == forced_tool_name
+                           for t in request.tools):
+                    available = sorted({
+                        t.function.name
+                        for t in request.tools if t.function.name
+                    })
+                    raise InvalidRequestError(message=(
+                        f"tool_choice requested function "
+                        f"'{forced_tool_name}' which is not present in "
+                        f"`tools`. Available functions: {available}."))
                 if (request.prompt_token_ids is not None
                         or request.prompt_token_ids_b64):
                     # Tokenizing and concatenating the ``begin_prefix`` onto a
@@ -2987,7 +3038,6 @@ class OpenAIServer:
                         "server to be started with a guided decoding "
                         "backend (set `guided_decoding_backend` to "
                         "'xgrammar' or 'llguidance')."))
-                forced_tool_name = request.tool_choice.function.name
 
             reasoning_parser_name = self.generator.args.reasoning_parser
             sampling_params._omit_chat_eos = extension.omit_chat_eos
@@ -3150,6 +3200,9 @@ class OpenAIServer:
                     prompt_embeds_parts=prompt_embeds_parts,
                 )
 
+            if resolve_media:
+                reject_mixed_media(conversation, mm_coroutines)
+
             prompt_embeds_rows = None
             if prompt_embeds_parts:
                 try:
@@ -3254,10 +3307,6 @@ class OpenAIServer:
                                              mm_item_order)
             if mm_embeddings:
                 prompt["multi_modal_embeddings"] = mm_embeddings
-            if mm_data and mm_embeddings:
-                raise ValueError(
-                    "Passing 'multi_modal_data' and 'multi_modal_embeddings' at the same time is not supported."
-                )
 
             if request.mm_processor_kwargs:
                 prompt["mm_processor_kwargs"] = request.mm_processor_kwargs
@@ -3538,6 +3587,12 @@ class OpenAIServer:
                     mm_processor_kwargs=request.mm_processor_kwargs,
                 )
 
+            # Reject embeddings before any media is loaded or decoded.
+            if any(item["is_embedding"]
+                   for item in conversation_media(conversation)):
+                close_media_loads(conversation, mm_coroutines)
+                raise ValueError("Cannot use multimodal embeddings as input")
+
             mm_data = mm_embeddings = None
             if request.prompt_token_ids is not None:
                 prompt = request.prompt_token_ids
@@ -3565,8 +3620,6 @@ class OpenAIServer:
 
             if request.prompt_token_ids is not None:
                 mm_data, mm_embeddings = await mm_coroutines
-            if mm_embeddings:
-                raise ValueError("Cannot use multimodal embeddings as input")
             if mm_data is not None:
                 self._attach_multimodal_data(prompt, request, mm_data,
                                              mm_item_order)
@@ -4703,7 +4756,21 @@ class OpenAIServer:
             return None
         return capacity.get("tokensPerBlock") or None
 
-    async def get_server_info(self) -> JSONResponse:
+    async def _get_server_info_http(self, raw_request: Request) -> JSONResponse:
+        """Serve ordinary metadata or answer the caller's authenticated challenge."""
+        return await self.get_server_info(raw_request)
+
+    async def get_server_info(self,
+                              raw_request: Optional[Request] = None
+                              ) -> JSONResponse:
+        challenge = None
+        if raw_request is not None and CONTEXT_PROBE_HEADER in raw_request.headers:
+            try:
+                challenge = validate_context_probe(
+                    self._internal_disagg_auth_key, raw_request.headers)
+            except ValueError as error:
+                raise HTTPException(status_code=403,
+                                    detail=str(error)) from error
         # Note: calling self.generator.disaggregated_params and startup_metrics below
         # may trigger an RPC sync call, blocking the server event loop. Since this server_info
         # is usually called only once before accepting requests, it's not a big concern.
@@ -4715,6 +4782,22 @@ class OpenAIServer:
                 raise
             disaggregated_params = {}
         content = {"disaggregated_params": disaggregated_params}
+        executor = getattr(self.generator, "_executor", None)
+        capability = getattr(executor, "supports_logical_context_cancellation",
+                             None)
+        content["supports_logical_context_cancellation"] = False
+        if (self._accepts_context_controls() and callable(capability)
+                and callable(
+                    getattr(executor, "reserve_context_cancellation", None))
+                and callable(
+                    getattr(executor, "cancel_context_cancellation", None))):
+            try:
+                content["supports_logical_context_cancellation"] = (
+                    await asyncio.to_thread(capability) is True)
+            except RPCError:
+                # Unavailable is retryable; only a completed probe can reject support.
+                content["supports_logical_context_cancellation"] = None
+                logger.warning("Context cancellation capability is unavailable")
         # A router or caller checks this before trusting prompt token ids that
         # another process rendered; it is computed once, then reused.
         render_fingerprint = getattr(self, "_render_fingerprint", None)
@@ -4769,7 +4852,16 @@ class OpenAIServer:
             if callable(engine_server_info) and callable(engine_block):
                 content.update(engine_server_info())
                 content["engine"] = engine_block()
-        return JSONResponse(content=content)
+        reply_headers = None
+        if challenge is not None:
+            reply_headers = build_context_cancellation_headers(
+                self._internal_disagg_auth_key, "probe-result", {
+                    "challenge": challenge,
+                    "supported":
+                    content["supports_logical_context_cancellation"]
+                })
+            reply_headers["Cache-Control"] = "no-store"
+        return JSONResponse(content=content, headers=reply_headers)
 
     async def _wait_for_frontend_affinity_ports(self) -> None:
         """Wait for attached affinity listeners before advertising this worker.
@@ -4823,6 +4915,12 @@ class OpenAIServer:
                 and self._multi_frontend.is_launcher
                 and self._frontend_affinity_ready_path is not None):
             self._frontend_affinity_ready_path.unlink(missing_ok=True)
+        keep_alive_timeout = envs.TRTLLM_SERVER_KEEP_ALIVE_TIMEOUT
+        if keep_alive_timeout is None:
+            keep_alive_timeout = TIMEOUT_KEEP_ALIVE
+        elif keep_alive_timeout < 1:
+            raise ValueError(
+                "TRTLLM_SERVER_KEEP_ALIVE_TIMEOUT must be positive")
         # Without graceful_shutdown_timeout, uvicorn keeps its default and
         # waits for every request handler during graceful shutdown.
         shutdown_timeout = self.graceful_shutdown_timeout
@@ -4837,7 +4935,7 @@ class OpenAIServer:
                 port=port,
                 sockets=sockets,
                 log_level="info",
-                timeout_keep_alive=TIMEOUT_KEEP_ALIVE,
+                timeout_keep_alive=keep_alive_timeout,
                 timeout_graceful_shutdown=shutdown_timeout,
                 before_start=self._wait_for_launcher,
                 after_start=self._register_after_serving,

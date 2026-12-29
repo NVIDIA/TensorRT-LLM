@@ -44,6 +44,12 @@ def workspace_bytes(layout: Layout) -> int:
     return sum(_aligned_bytes(dtype, shape) for dtype, shape in layout.values())
 
 
+def k_mean_buffer(b: int, h: int, qk_smoothing: bool) -> Layout:
+    """Return the buffer of the K centers (m_safe) that Q/K smoothing subtracts, FP32 [B, H, 128], or no buffer
+    without smoothing."""
+    return {"k_mean": (torch.float32, (b, h, 128))} if qk_smoothing else {}
+
+
 def carve(workspace: torch.Tensor, layout: Layout) -> dict[str, torch.Tensor]:
     """Return the buffers of a layout as views of a workspace: name -> tensor of the buffer's dtype and shape.
 

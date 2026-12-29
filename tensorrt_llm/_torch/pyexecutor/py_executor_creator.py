@@ -60,6 +60,7 @@ from ..attention.backends.interface import AttentionRuntimeFeatures
 from ..attention.backends.utils import get_attention_backend
 from ..distributed import Distributed
 from ..distributed.communicator import ReduceOp
+from ..host_completion import host_completion_policy
 from ..memory.monitor import pools as monitor_pools
 from ..memory.monitor import providers as monitor_providers
 from ..memory.monitor import schema as monitor_schema
@@ -92,6 +93,7 @@ from .model_engine import ModelEngine
 from .model_loader import ModelLoader, construct_checkpoint_loader
 from .py_executor import PyExecutor
 from .runtime_hooks import runtime_hooks_of
+from .sampler.ops.flashinfer import start_sampling_module_build
 from .scheduled_encoder_executor import ScheduledEncoderExecutor
 from .scheduler import gen_preemption
 from .store_host_donor import (DISABLE_ENV, StoreHostDonor, active_donor,
@@ -802,6 +804,17 @@ def _check_scheduled_encoder_support(llm_args: TorchLlmArgs,
         raise ValueError(message)
 
 
+def _executor_dist(mapping: Mapping) -> Distributed:
+    """The executor's communicator, after this rank reads its host-completion setting.
+
+    Each rank reads TLLM_HOST_COMPLETION_EVENTS (host_completion.py) before
+    the communicator's first collective, so a bad value set on every rank
+    stops them all here, not one rank inside a collective its peers entered.
+    """
+    host_completion_policy()
+    return Distributed.get(mapping)
+
+
 def _create_scheduled_encoder_executor(
         llm_args: TorchLlmArgs,
         checkpoint_dir: Optional[str],
@@ -811,7 +824,7 @@ def _create_scheduled_encoder_executor(
         start_worker: bool = True) -> ScheduledEncoderExecutor:
     mapping = _get_mapping(llm_args.parallel_config.to_mapping())
     _check_scheduled_encoder_support(llm_args, mapping)
-    dist = Distributed.get(mapping)
+    dist = _executor_dist(mapping)
     startup_timer.mark_initialization("configuration_and_distributed_init")
     with startup_timer.phase("scheduled_encoder_creation",
                              metrics=creation_metrics,
@@ -1010,7 +1023,7 @@ def create_encoder_executor(
         llm_args, checkpoint_dir)
 
     mapping = _get_mapping(llm_args.parallel_config.to_mapping())
-    dist = Distributed.get(mapping)
+    dist = _executor_dist(mapping)
 
     return EncoderExecutor.create(
         llm_args,
@@ -1279,7 +1292,7 @@ def _create_py_executor(
             "dwdp_rank": dwdp_rank
         })
 
-    dist = Distributed.get(mapping)
+    dist = _executor_dist(mapping)
 
     # Registers on background threads while the model loads.
     store_host_donor = _start_store_host_donor(llm_args.store_host_donor, dist,
@@ -1408,6 +1421,10 @@ def _create_py_executor(
 
     _startup_timer.mark_initialization("configuration_and_distributed_init")
     mem_monitor = _ExecutorMemoryMonitor()
+
+    # The first step of the decoder warmup needs flashinfer's sampling kernels.
+    # Their nvcc build does not use the model, so it runs while the model loads.
+    start_sampling_module_build()
 
     @contextmanager
     def allocation_scope(current_stage: ExecutorMemoryType):

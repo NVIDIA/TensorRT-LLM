@@ -1669,6 +1669,7 @@ class KeepPrefixCacheTests(unittest.TestCase):
             "PyExecutor",
             "_initialize_remote_tail_adp",
             KVCacheV2Scheduler=FakeScheduler,
+            get_llm_scheduler=lambda scheduler: scheduler,
             DSparkDecodingConfig=object,
             cast=lambda _typ, val: val,
             get_static_draft_len=lambda spec_cfg: int(getattr(spec_cfg, "max_draft_len", 0)),

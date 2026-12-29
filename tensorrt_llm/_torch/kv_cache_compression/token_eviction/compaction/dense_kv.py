@@ -30,6 +30,7 @@ from tensorrt_llm.bindings.internal.batch_manager.kv_cache_manager_v2_utils impo
     copy_batch_block_offsets_to_device,
 )
 
+from ....host_completion import host_completion_event
 from ....pyexecutor.config_utils import get_layer_attention_window
 from ....pyexecutor.kv_cache.kv_cache_manager_v2 import Role, _check_page_table_is_gpu_addressable
 from .dense_kv_kernels import build_compaction_params, compact
@@ -272,7 +273,7 @@ class DenseKVCompaction:
             )
         self._params = tuple(params)
         self.last_use = torch.cuda.current_stream(device).record_event()
-        self.host_copy_done = torch.cuda.Event()
+        self.host_copy_done = host_completion_event("fence")
 
     def prepare_inputs(
         self,

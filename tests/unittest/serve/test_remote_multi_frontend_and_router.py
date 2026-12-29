@@ -58,6 +58,13 @@ def test_init_multi_frontend_mode_detects_remote_attached(
     assert launcher_mode.is_attached_frontend is False
     assert launcher_mode.is_launcher is True
 
+    # Explicit "0" or empty string must NOT enable remote attached mode.
+    for falsy_val in ("0", "", "false"):
+        monkeypatch.setenv("TLLM_REMOTE_FRONTEND_ATTACHED", falsy_val)
+        non_attached = _init_multi_frontend_mode({"num_serve_frontends": 4}, enabled=True)
+        assert non_attached.is_attached_frontend is False
+        assert non_attached.is_launcher is True
+
     monkeypatch.setenv("TLLM_REMOTE_FRONTEND_ATTACHED", "1")
     attached_mode = _init_multi_frontend_mode({"num_serve_frontends": 4}, enabled=True)
     assert attached_mode.num_frontends == 4
@@ -671,3 +678,277 @@ async def test_router_overlapping_prepare_preserves_success_when_later_attempt_f
     assert router2._server_info["http://ctx1:8000"] == {
         "disaggregated_params": {"ctx_info_endpoint": "nvlink://r1", "ticket": "fresh"}
     }
+
+
+def test_router_plugin_rejects_builtin_module_and_handles_explicit_init(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    from tensorrt_llm.llmapi.disagg_utils import BUILTIN_ROUTER_TYPES
+    from tensorrt_llm.serve.router import (
+        _BUILTIN_ROUTERS,
+        CoordinatorDelegatingRouter,
+        PooledLoadBalancingRouter,
+        Router,
+    )
+
+    # Single source of truth between disagg_utils and router registry.
+    assert frozenset(_BUILTIN_ROUTERS) == BUILTIN_ROUTER_TYPES
+
+    # Internal tensorrt_llm.serve.router classes cannot bypass create_router guards via plugin spec.
+    for spec in (
+        "tensorrt_llm.serve.router:PooledLoadBalancingRouter",
+        "tensorrt_llm.serve.router:CoordinatorDelegatingRouter",
+        "tensorrt_llm.serve.router:LoadBalancingRouter",
+    ):
+        with pytest.raises(ValueError, match="Built-in router module"):
+            create_router(RouterConfig(type=spec), ["http://ctx0:8000"])
+
+    # Re-exported built-in classes in another module are also rejected.
+    reexport_mod = types.ModuleType("_fake_reexport_router_mod")
+    reexport_mod.Pooled = PooledLoadBalancingRouter  # type: ignore[attr-defined]
+    reexport_mod.Coord = CoordinatorDelegatingRouter  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "_fake_reexport_router_mod", reexport_mod)
+    for spec in ("_fake_reexport_router_mod:Pooled", "_fake_reexport_router_mod:Coord"):
+        with pytest.raises(ValueError, match="Built-in router class"):
+            create_router(RouterConfig(type=spec), ["http://ctx0:8000"])
+
+    # register_router enforces the same built-in class guard.
+    with pytest.raises(ValueError, match="Built-in router class"):
+        register_router("alias_pooled_unit_test", PooledLoadBalancingRouter)
+
+    # Custom router plugin with explicit __init__ (no **kwargs and no disagg_node_id) works cleanly.
+    class _StrictInitRouter(Router):
+        def __init__(
+            self,
+            server_role: ServerRole,
+            servers: list[str],
+            metadata_server_cfg: object = None,
+            metadata_server: object = None,
+            server_preparation_func: object = None,
+            *,
+            custom_tag: str = "default",
+        ) -> None:
+            super().__init__(
+                server_role,
+                servers,
+                metadata_server_cfg,  # type: ignore[arg-type]
+                metadata_server,  # type: ignore[arg-type]
+                server_preparation_func=server_preparation_func,  # type: ignore[arg-type]
+            )
+            self.custom_tag = custom_tag
+
+        def _on_servers_updated(self, old_servers: list[str], new_servers: list[str]) -> None:
+            del old_servers, new_servers
+
+        async def get_next_server(
+            self,
+            request: object,
+            exclude_server: str | None = None,
+            req_id: int | None = None,
+        ) -> tuple[str, dict[str, object]]:
+            del request, exclude_server, req_id
+            return self._servers[0], {}
+
+        async def finish_request(
+            self,
+            request: object,
+            session: object = None,
+            success: bool = True,
+            req_id: int | None = None,
+        ) -> None:
+            del request, session, success, req_id
+
+    strict_mod = types.ModuleType("_fake_strict_init_router_mod")
+    _StrictInitRouter.__module__ = "_fake_strict_init_router_mod"
+    strict_mod.StrictInitRouter = _StrictInitRouter  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "_fake_strict_init_router_mod", strict_mod)
+
+    created = create_router(
+        RouterConfig(
+            type="_fake_strict_init_router_mod:StrictInitRouter",
+            args={"custom_tag": "strict-ok"},
+            server_role=ServerRole.CONTEXT,
+        ),
+        ["http://ctx0:8000"],
+        disagg_node_id=3,
+    )
+    assert isinstance(created, _StrictInitRouter)
+    assert created.custom_tag == "strict-ok"
+
+
+@pytest.mark.asyncio
+async def test_router_add_server_failure_cleans_reg_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    router = RoundRobinRouter(ServerRole.CONTEXT, [])
+
+    async def _always_fail(server: str, timeout: float | None = None) -> dict[str, object]:
+        del timeout
+        raise RuntimeError(f"unreachable {server}")
+
+    monkeypatch.setattr(router, "_fetch_server_info", _always_fail)
+    for idx in range(5):
+        added = await router.add_server(f"http://bad-{idx}:8000")
+        assert added is False
+    assert router._server_reg_tokens == {}
+    assert router._active_prepares == {}
+
+    # Cross-generation remove/re-add overlap: a slow prepare from generation 1 must not prevent
+    # a failing generation-2 add_server() from cleaning up its own registration token.
+    router2 = RoundRobinRouter(ServerRole.CONTEXT, ["http://ctx0:8000"])
+    gen1_started = asyncio.Event()
+    release_gen1 = asyncio.Event()
+    attempt = 0
+
+    async def _gen_overlap_fetch(server: str, timeout: float | None = None) -> dict[str, object]:
+        nonlocal attempt
+        del timeout
+        attempt += 1
+        if attempt == 1:
+            gen1_started.set()
+            await release_gen1.wait()
+            return {"disaggregated_params": {}}
+        raise RuntimeError(f"gen2 unreachable {server}")
+
+    monkeypatch.setattr(router2, "_fetch_server_info", _gen_overlap_fetch)
+    gen1_task = asyncio.create_task(router2._prepare_server("http://ctx0:8000"))
+    try:
+        await asyncio.wait_for(gen1_started.wait(), timeout=2.0)
+        await router2.remove_server("http://ctx0:8000")
+        assert await router2.add_server("http://ctx0:8000") is False
+        assert router2._server_reg_tokens == {}
+    finally:
+        release_gen1.set()
+        try:
+            await asyncio.wait_for(gen1_task, timeout=2.0)
+        except asyncio.TimeoutError:
+            gen1_task.cancel()
+            await asyncio.gather(gen1_task, return_exceptions=True)
+            raise
+    assert router2._server_reg_tokens == {}
+    assert router2._active_prepares == {}
+    assert "http://ctx0:8000" not in router2.prepared_servers
+    assert "http://ctx0:8000" not in router2.server_infos()
+    assert "http://ctx0:8000" not in router2.servers
+
+    # KvCacheAwareRouter config mismatch rejection must clean up _server_reg_tokens even when an
+    # earlier generation's prepare for the same server URL is still suspended.
+    from tensorrt_llm.serve.router import KvCacheAwareRouter
+
+    kv_router = KvCacheAwareRouter(ServerRole.CONTEXT, ["http://kv-bad:8000"], tokens_per_block=32)
+    kv_gen1_started = asyncio.Event()
+    kv_release_gen1 = asyncio.Event()
+    kv_attempt = 0
+
+    async def _mismatch_fetch(server: str, timeout: float | None = None) -> dict[str, object]:
+        nonlocal kv_attempt
+        del server, timeout
+        kv_attempt += 1
+        if kv_attempt == 1:
+            kv_gen1_started.set()
+            await kv_release_gen1.wait()
+            return {"tokens_per_block": 32}
+        return {"tokens_per_block": 48}
+
+    monkeypatch.setattr(kv_router, "_fetch_server_info", _mismatch_fetch)
+    kv_gen1_task = asyncio.create_task(kv_router._prepare_server("http://kv-bad:8000"))
+    try:
+        await asyncio.wait_for(kv_gen1_started.wait(), timeout=2.0)
+        await kv_router.remove_server("http://kv-bad:8000")
+        with pytest.raises(RuntimeError, match="tokens_per_block mismatch"):
+            await kv_router.add_server("http://kv-bad:8000")
+        assert kv_router._server_reg_tokens == {}
+    finally:
+        kv_release_gen1.set()
+        try:
+            await asyncio.wait_for(kv_gen1_task, timeout=2.0)
+        except asyncio.TimeoutError:
+            kv_gen1_task.cancel()
+            await asyncio.gather(kv_gen1_task, return_exceptions=True)
+            raise
+    assert kv_router._server_reg_tokens == {}
+    assert kv_router._active_prepares == {}
+    assert kv_router._server_state == {}
+    assert "http://kv-bad:8000" not in kv_router.prepared_servers
+    assert "http://kv-bad:8000" not in kv_router.server_infos()
+    assert "http://kv-bad:8000" not in kv_router.servers
+
+    # Unknown kv_cache_hash_algo rejection must also clean up via _accept_server_info.
+    kv_algo_router = KvCacheAwareRouter(ServerRole.CONTEXT, [], tokens_per_block=32)
+
+    async def _unknown_algo_fetch(server: str, timeout: float | None = None) -> dict[str, object]:
+        del server, timeout
+        return {"tokens_per_block": 32, "kv_cache_hash_algo": "unsupported_algo_v99"}
+
+    monkeypatch.setattr(kv_algo_router, "_fetch_server_info", _unknown_algo_fetch)
+    with pytest.raises(RuntimeError, match="Unknown kv_cache_hash_algo"):
+        await kv_algo_router.add_server("http://kv-algo:8000")
+    assert kv_algo_router._prepared_ready_servers == set()
+    assert kv_algo_router._server_info == {}
+    assert kv_algo_router._server_reg_tokens == {}
+    assert kv_algo_router._active_prepares == {}
+    assert kv_algo_router._server_state == {}
+
+    # Cancelling an in-flight add_server must also unstage _server_state.
+    kv_cancel_router = KvCacheAwareRouter(ServerRole.CONTEXT, [], tokens_per_block=32)
+    cancel_started = asyncio.Event()
+
+    async def _cancel_fetch(server: str, timeout: float | None = None) -> dict[str, object]:
+        del server, timeout
+        cancel_started.set()
+        await asyncio.Event().wait()
+        return {}
+
+    monkeypatch.setattr(kv_cancel_router, "_fetch_server_info", _cancel_fetch)
+    cancel_task = asyncio.create_task(kv_cancel_router.add_server("http://kv-cancel:8000"))
+    await asyncio.wait_for(cancel_started.wait(), timeout=2.0)
+    cancel_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancel_task
+    assert kv_cancel_router._server_reg_tokens == {}
+    assert kv_cancel_router._active_prepares == {}
+    assert kv_cancel_router._server_state == {}
+
+    # Same-generation overlapping add_server on KvCacheAwareRouter: a failing second attempt must
+    # preserve both the shared registration token and staged _server_state for the in-flight first.
+    router_same = KvCacheAwareRouter(ServerRole.CONTEXT, [], tokens_per_block=32)
+    same_started = asyncio.Event()
+    release_same = asyncio.Event()
+    same_attempt = 0
+
+    async def _same_gen_fetch(server: str, timeout: float | None = None) -> dict[str, object]:
+        nonlocal same_attempt
+        del timeout
+        same_attempt += 1
+        if same_attempt == 1:
+            same_started.set()
+            await release_same.wait()
+            return {
+                "tokens_per_block": 32,
+                "kv_cache_hash_algo": "v2_sha256",
+                "disaggregated_params": {"ticket": "ok"},
+            }
+        raise RuntimeError(f"transient failure for {server}")
+
+    monkeypatch.setattr(router_same, "_fetch_server_info", _same_gen_fetch)
+    first_add = asyncio.create_task(router_same.add_server("http://ctx-same:8000"))
+    try:
+        await asyncio.wait_for(same_started.wait(), timeout=2.0)
+        assert await router_same.add_server("http://ctx-same:8000") is False
+        assert "http://ctx-same:8000" in router_same._server_reg_tokens
+        assert "http://ctx-same:8000" in router_same._server_state
+    finally:
+        release_same.set()
+        try:
+            first_result = await asyncio.wait_for(first_add, timeout=2.0)
+        except asyncio.TimeoutError:
+            first_add.cancel()
+            await asyncio.gather(first_add, return_exceptions=True)
+            raise
+    assert first_result is True
+    assert "http://ctx-same:8000" in router_same.servers
+    assert "http://ctx-same:8000" in router_same.prepared_servers
+    assert await router_same._server_state["http://ctx-same:8000"].get_hash_algo() == "v2_sha256"
+    assert router_same._active_prepares == {}

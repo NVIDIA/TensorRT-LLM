@@ -153,6 +153,49 @@ number of requests admitted before decoding (default: 4, per frontend process).
 Cancellation retains admission until outstanding worker threads finish. This
 does not bound encoded requests waiting for admission or engine KV-cache memory.
 
+For aggregated requests, `Inference.Generate` accepts the TensorRT LLM extension
+`extra["media_io_kwargs"]`, for example `{"video": {"num_frames": 8}}`.
+Use the same modality objects in the server's `--media_io_kwargs`.
+
+- `video` accepts an integer `num_frames`, a finite number `fps`, a boolean
+  `extract_audio` and a positive integer `max_decoded_frame_bytes`. Only the
+  server can set the boolean `enable_fast_seek`. Request integers must have
+  an absolute value below 2^53 because the protocol stores them as doubles.
+- `image` and `audio` options have no effect without the corresponding media.
+  The image loader accepts only an empty object. The audio loader warns
+  about extra options and ignores them.
+- Each section must be an object. Do not set `format`, `device`,
+  `select_video_frames` or `decoded_memory_reserver` in any section.
+  OpenEngine returns `INVALID_ARGUMENT` for unknown modalities or invalid
+  request options, even on text-only requests.
+
+Request sampling options override server settings, which override model
+preferences. Setting only `fps` or `num_frames` on a request resets the other
+to its loader default. Valid video options have no effect without video.
+The request can lower the server's `max_decoded_frame_bytes` limit but cannot raise it.
+
+OpenEngine always sets a budget for decoded frames. This budget does
+not limit memory use by the model's processor.
+As on the HTTP route, a request can lift the server's `num_frames` and
+`fps` caps. Limit `extra["media_io_kwargs"]["video"]` on requests from
+untrusted clients before they reach the server.
+
+With a byte limit or a memory reserver, the loader rejects selections
+above 32,768 frames or the applicable buffer limit.
+Without either, the loader imposes no fixed index limit.
+It checks the uniform count before allocating indices. A model can select
+fewer frames than the request allows. The loader bounds that selection and
+checks the decoded dimensions again before allocating the frame buffer.
+
+For every schedule style, set the same video options, including
+`enable_fast_seek`, on the context and generation servers.
+Upgrade both roles together because earlier releases ignore
+`--media_io_kwargs` on the OpenEngine route.
+Prefill (`context_only`) returns `UNIMPLEMENTED` if a request
+contains video and a nonempty `video` options object. Decode with
+`kv.session` ignores `extra["media_io_kwargs"]`. It reuses the prefill
+preparation when available or reloads the media with server defaults.
+
 Compatible token-ID processors reuse prompt-validation tokens. Other processors
 retain their text-prompt path. For Qwen vision models, context workers also attach
 versioned prepared prompt, position, and multimodal cache-identity metadata to
@@ -338,7 +381,7 @@ not protect this connection.
 
 ## Multiple frontend processes
 
-On Linux, the classic IPC PyTorch executor supports multiple OpenEngine frontend processes sharing one model instance:
+On Linux, the classic IPC PyTorch executor and external gRPC engines (`TLLM_ENGINE_ENDPOINT`) support multiple OpenEngine frontend processes sharing one model instance:
 
 ```bash
 trtllm-serve Qwen/Qwen3-0.6B \
@@ -348,7 +391,7 @@ trtllm-serve Qwen/Qwen3-0.6B \
 
 Every frontend binds the same fixed port with `SO_REUSEPORT`. The kernel distributes TCP connections, not individual RPCs within an HTTP/2 connection. Configure the client or router to open multiple independent connections; one multiplexed connection uses only one frontend, and connection distribution is not guaranteed to be even. Python `grpcio` channels with the same target and arguments share a connection; set the `grpc.use_local_subchannel_pool` channel argument to 1 on each channel to give them independent connections.
 
-The launcher owns the executor and a private local coordinator. Other frontends attach to that executor; model weights and GPU execution are shared. Token streams go directly through each frontend's executor result lane. The coordinator reserves request IDs across all frontends and routes control operations to the owning process. `Abort(request_id)` works from any connection, `Abort(all_requests)` targets a snapshot of active requests, and `GetLoad` reports the aggregate active reservation count, including pending submissions and health probes. All frontends advertise the same engine instance ID.
+On the classic IPC path, the launcher owns the executor and a private local coordinator, and other frontends attach to that executor; with `TLLM_ENGINE_ENDPOINT`, each frontend connects directly to the external gRPC engine while sharing the private local coordinator. In both modes, model weights and GPU execution are shared. Token streams go directly through each frontend's executor result lane. The coordinator reserves request IDs across all frontends and routes control operations to the owning process. `Abort(request_id)` works from any connection, `Abort(all_requests)` targets a snapshot of active requests, and `GetLoad` reports the aggregate active reservation count, including pending submissions and health probes. All frontends advertise the same engine instance ID.
 
 Readiness requires the whole frontend group. Failure of a frontend, coordinator connection, or engine stops the group; individual frontends are not automatically restarted. Shutdown stops admission and drains or cancels streams before releasing the engine. A signal received during synchronous model initialization is handled at the next initialization cleanup boundary.
 

@@ -708,9 +708,10 @@ def test_a_mixed_batch_counts_the_generation_rows_of_every_chunk(chunks):
 
 
 # ---------------------------------------------------------------------------------------------------------------------
-# The adaptive route of the one-round dispatch router (adaptive_eplb_router_reference.py): the router's own device code
-# (_OneRoundRouter._adaptive_counted_rows / _adaptive_pick), launched one warp per token row as the router launches it,
-# against the module's plain-integer definition, bit for bit; and the kernels a build without the route compiles.
+# Exercise _OneRoundRouter._adaptive_counted_rows and _adaptive_pick.
+# Check slots against test_adaptive_eplb_router_reference.py.
+# Check counts against adaptive_eplb_reference.py.
+# Each warp handles one token row. Also check which kernels compile without adaptive routing.
 # ---------------------------------------------------------------------------------------------------------------------
 
 _requires_cute_gpu = pytest.mark.skipif(
@@ -720,17 +721,6 @@ _requires_cute_gpu = pytest.mark.skipif(
     reason="needs a Blackwell GPU and the CuTe DSL (cutlass) package",
 )
 _AR_WORLD, _AR_SLOTS, _AR_EXPERTS, _AR_TOP_K = 32, 512, 384, 6
-
-
-def _router_route_module():
-    import importlib.util
-    import pathlib
-
-    path = pathlib.Path(__file__).resolve().parents[2] / "adaptive_eplb_router_reference.py"
-    spec = importlib.util.spec_from_file_location("router_route", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 def _route_table(rng, zero_one):
@@ -897,8 +887,8 @@ def test_router_adaptive_route_is_bitwise_its_definition(rows, staged):
     import random
 
     from _torch.moe.features.adaptive_eplb import adaptive_eplb_reference as reference
+    from _torch.moe.features.adaptive_eplb import test_adaptive_eplb_router_reference as rr
 
-    rr = _router_route_module()
     rng = random.Random(rows)
     compiled = _compile_router_probe(rows, staged)
     device = torch.device("cuda")

@@ -40,6 +40,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.att
     H3ScheduledSparseAttention,
     H3SkipSoftmax,
     H3SolAttention,
+    H3SolSdpaDenseAttention,
     H3StepContext,
     H3TrtllmContextAttention,
     H3TrtllmWorkspaceCache,
@@ -650,8 +651,43 @@ def test_trtllm_sol_skips_unreachable_child_when_not_needed(monkeypatch):
 
 
 @pytest.mark.cpu_only
-def test_h3_cutedsl_sol_forward_switches_across_cutoff(monkeypatch):
+@pytest.mark.parametrize(
+    ("cute_fmha_supported", "dense_cls"),
+    [
+        pytest.param(True, H3CuteFMHAAttention, id="sm100"),
+        # SM120: the dense CuTe FMHA kernel rejects the device, so the scheduled
+        # dense steps must run SDPA or the schedule cannot run at all.
+        pytest.param(False, H3SolSdpaDenseAttention, id="sm120"),
+    ],
+)
+def test_h3_cutedsl_sol_forward_switches_across_cutoff(monkeypatch, cute_fmha_supported, dense_cls):
+    from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention import cute_fmha
+
+    monkeypatch.setattr(cute_fmha, "is_cute_fmha_supported", lambda: cute_fmha_supported)
     sol = SolAttentionConfig(tau=0.5, thresh_type="exact", disabled_until_timestep=0.6)
+    dense_layer = create_h3_attention(
+        _cpu_model_config(
+            AttentionConfig.model_construct(
+                backend="CUTEDSL",
+                sparse_attention_config=SolAttentionConfig(
+                    tau=0.5, thresh_type="exact", dense_layers=[0]
+                ),
+            )
+        ),
+        num_heads=2,
+        head_dim=128,
+        layer_idx=0,
+        module_name="attn",
+    )
+    assert isinstance(dense_layer, dense_cls)
+    if dense_cls is H3SolSdpaDenseAttention:
+        # Same [B, S, H, D] layout as the SOL child, not VANILLA's heads-first one.
+        assert dense_layer.heads_first is False
+        q_in, k_in, v_in = (torch.randn(1, 8, 2, 128) for _ in range(3))
+        expected = F.scaled_dot_product_attention(
+            q_in.transpose(1, 2), k_in.transpose(1, 2), v_in.transpose(1, 2)
+        ).transpose(1, 2)
+        torch.testing.assert_close(dense_layer.forward(q_in, k_in, v_in), expected)
     attn = create_h3_attention(
         _cpu_model_config(
             AttentionConfig.model_construct(backend="CUTEDSL", sparse_attention_config=sol)
@@ -662,7 +698,7 @@ def test_h3_cutedsl_sol_forward_switches_across_cutoff(monkeypatch):
         module_name="attn",
     )
     assert isinstance(attn, H3ScheduledSparseAttention)
-    assert isinstance(attn.dense, H3CuteFMHAAttention)
+    assert isinstance(attn.dense, dense_cls)
     assert isinstance(attn.sparse, H3SolAttention)
     calls: list[str] = []
     q = torch.randn(1, 8, 2, 128, dtype=torch.bfloat16)
@@ -1026,6 +1062,8 @@ def test_h3_deco_unpadded_ignore_steps_cuda(
     v = torch.randn((1, DECO_MIN_SEQ_LEN, 2, 128), device=device, generator=gen).bfloat16()
     ref = deco_attention.reference(q, k, v, recipe=recipe)
 
+    from tensorrt_llm._torch.visual_gen.utils import Modality
+
     # Excluded step runs BF16 attention (CuTe FMHA on SM100/SM103, SDPA on SM120).
     with patch.object(kernels, "prepare", wraps=kernels.prepare) as prepare_ignored:
         ignored_out = layer.forward(
@@ -1034,6 +1072,7 @@ def test_h3_deco_unpadded_ignore_steps_cuda(
             v,
             batch_size=1,
             seq_len=DECO_MIN_SEQ_LEN,
+            token_tags=Modality.VISUAL,
             step_context=H3StepContext(denoise_step=(0, 2), attention_quant_ignored=True),
         )
     assert prepare_ignored.call_count == 0
@@ -1048,6 +1087,7 @@ def test_h3_deco_unpadded_ignore_steps_cuda(
             v,
             batch_size=1,
             seq_len=DECO_MIN_SEQ_LEN,
+            token_tags=Modality.VISUAL,
             step_context=H3StepContext(denoise_step=(1, 2), attention_quant_ignored=False),
         )
     assert prepare_active.call_count == 1
@@ -1091,6 +1131,8 @@ def test_h3_deco_padded_ignore_steps_cuda(
     v[:, valid:] = float("nan")
     ref = deco_attention.reference(q, k, v, recipe=recipe, key_padding_mask=mask)
 
+    from tensorrt_llm._torch.visual_gen.utils import Modality
+
     with (
         patch.object(layer.unquantized, "forward", wraps=layer.unquantized.forward) as unquant_spy,
         patch.object(layer.quantized, "forward", wraps=layer.quantized.forward) as quant_spy,
@@ -1102,6 +1144,7 @@ def test_h3_deco_padded_ignore_steps_cuda(
             batch_size=1,
             seq_len=seq_len,
             key_padding_mask=mask,
+            token_tags=Modality.VISUAL,
             step_context=H3StepContext(denoise_step=(0, 2), attention_quant_ignored=True),
         )
         assert (unquant_spy.call_count, quant_spy.call_count) == (1, 0)
@@ -1118,6 +1161,7 @@ def test_h3_deco_padded_ignore_steps_cuda(
             batch_size=1,
             seq_len=seq_len,
             key_padding_mask=mask,
+            token_tags=Modality.VISUAL,
             step_context=H3StepContext(denoise_step=(1, 2), attention_quant_ignored=False),
         )
         assert (unquant_spy.call_count, quant_spy.call_count) == (1, 1)
