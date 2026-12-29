@@ -180,7 +180,8 @@ class IpcMemory:
                     _raise_if_error(cudart.cudaIpcCloseMemHandle(ptr)[0])
                     self.peer_ptrs[rank] = 0
                 except Exception as error:
-                    first_error = first_error or error
+                    if first_error is None:
+                        first_error = error
         if first_error is not None:
             raise first_error
 

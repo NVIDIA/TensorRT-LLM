@@ -356,6 +356,7 @@ class _Cudart:
         "size",
         "vote",
         "import",
+        "build",
         "peer_import",
         "unknown",
         "peer_unknown",
@@ -422,6 +423,14 @@ def test_peer_buffers_track_and_release_ipc_allocations(monkeypatch, failure):
     )
     if failure == "device":
         cudart.cudaGetDevice = Mock(side_effect=RuntimeError("device"))
+    elif failure == "build":
+
+        class BuildError(RuntimeError):
+            def __bool__(self):
+                return False
+
+        monkeypatch.setattr(PeerBuffers, "__init__", Mock(side_effect=BuildError()))
+        cudart.cudaIpcOpenMemHandle = Mock(side_effect=[(0, 0x2000), (0, 0x3000)])
     elif failure in ("import", "rollback"):
         cudart.cudaIpcOpenMemHandle = Mock(side_effect=[(0, 0x2000), (1, 0)])
 
@@ -505,7 +514,8 @@ def test_peer_buffers_track_and_release_ipc_allocations(monkeypatch, failure):
     buffers = PeerBuffers.create(mapping, 3 * MB, PeerTransport.IPC)
     if failure:
         assert buffers is None
-        assert cudart.closed_at_free == ([0x2000] if failure == "import" else [])
+        expected = {"import": [0x2000], "build": [0x2000, 0x3000]}
+        assert sorted(cudart.closed_at_free) == expected.get(failure, [])
         if failure == "size":
             assert not hasattr(cudart, "handle")
         assert cudart.freed == [0x1000] and not IpcMemory.live_allocations(3)

@@ -88,7 +88,7 @@ class _PeerVote:
             if self.pg is not None:
                 with _disable_current_modes():
                     self.tensor = torch.from_numpy(self.slot)
-        if self.decide(_UNSAFE if error else _READY, error) < 0:
+        if self.decide(_UNSAFE if error is not None else _READY, error) < 0:
             _raise_setup_error("Cannot prepare TP setup vote", error)
 
     @classmethod
@@ -131,7 +131,7 @@ class _PeerVote:
                     recv = torch.from_numpy(dst.reshape(-1))
         except BaseException as exc:
             error = exc
-        if self.decide(_UNSAFE if error else _READY, error) < 0:
+        if self.decide(_UNSAFE if error is not None else _READY, error) < 0:
             _raise_setup_error("Cannot prepare TP host buffers", error)
         assert src is not None and dst is not None
         try:
@@ -151,7 +151,7 @@ class _PeerVote:
             same = bool((rows == rows[0]).all())
         except BaseException as exc:
             same, error = False, exc
-        result = self.decide(_UNSAFE if error else _READY if same else self.rank, error)
+        result = self.decide(_UNSAFE if error is not None else _READY if same else self.rank, error)
         if result < 0:
             _raise_setup_error("Peer transport probe failed on a TP rank", error)
         return result == _READY
@@ -341,16 +341,15 @@ class PeerBuffers:
         try:
             rows = vote.gather(fields)
             try:
-                compatible = bool((rows[:, 0] == nbytes).all())
+                compatible = failure is None and bool((rows[:, 0] == nbytes).all())
             except BaseException as exc:
                 compatible, failure = False, exc
             unsafe = sync is not None or (
                 failure is not None and not isinstance(failure, Exception)
             )
+            cause = sync if sync is not None else failure
             deciding = True
-            status = vote.decide(
-                _UNSAFE if unsafe else _READY if compatible else vote.rank, sync or failure
-            )
+            status = vote.decide(_UNSAFE if unsafe else _READY if compatible else vote.rank, cause)
         except BaseException:
             # A failed decision may still have completed on a peer.
             if ipc is not None:
@@ -368,10 +367,11 @@ class PeerBuffers:
             else:
                 PeerBuffers._release_export(vote, ipc, confirm=status >= 0)
             if status < 0:
-                _raise_setup_error("IPC synchronization failed on a TP rank", sync or failure)
+                _raise_setup_error("IPC synchronization failed on a TP rank", cause)
             return None
 
         assert ipc is not None
+        buffers = None
         unknown = False
         try:
             try:
@@ -395,8 +395,9 @@ class PeerBuffers:
             except BaseException as exc:
                 failure = exc
             interrupted = failure is not None and not isinstance(failure, Exception)
+            ready = failure is None and buffers is not None
             status = vote.decide(
-                _UNSAFE if unknown or interrupted else vote.rank if failure else _READY, failure
+                _UNSAFE if unknown or interrupted else _READY if ready else vote.rank, failure
             )
             if status == _READY:
                 ipc.open_ipc = True
@@ -472,12 +473,12 @@ class PeerBuffers:
             or isinstance(failure, _MnnvlCancelled)
             or (failure is not None and not isinstance(failure, Exception))
         )
+        cause = sync if sync is not None else failure
         try:
-            status = vote.decide(
-                _UNSAFE if unsafe else vote.rank if failure else _READY, failure or sync
-            )
+            ready = failure is None and buffers is not None
+            status = vote.decide(_UNSAFE if unsafe else _READY if ready else vote.rank, cause)
             if status < 0:
-                _raise_setup_error("MNNVL synchronization failed on a TP rank", sync or failure)
+                _raise_setup_error("MNNVL synchronization failed on a TP rank", cause)
             if status == _READY:
                 return buffers
         except BaseException:
@@ -499,7 +500,7 @@ class PeerBuffers:
             except BaseException as exc:
                 error = exc
                 _retain(mem)
-        if vote.decide(_UNSAFE if error else _READY, error) < 0:
+        if vote.decide(_UNSAFE if error is not None else _READY, error) < 0:
             _raise_setup_error("MNNVL rollback failed on a TP rank", error)
 
     def publish(self, cache: dict, key: tuple, value: object) -> None:
@@ -510,7 +511,7 @@ class PeerBuffers:
         except BaseException as error:
             failure = error
         try:
-            if self._vote.decide(_UNSAFE if failure else _READY, failure) < 0:
+            if self._vote.decide(_UNSAFE if failure is not None else _READY, failure) < 0:
                 _raise_setup_error("Cannot publish peer workspace", failure)
         except BaseException:
             _retain(self._keepalive)
@@ -533,12 +534,13 @@ class PeerBuffers:
         """Return the first refusing rank only after all ranks finish rollback."""
         sync = _synchronize()
         unsafe = sync is not None or (error is not None and not isinstance(error, Exception))
+        cause = sync if sync is not None else error
         try:
             status = self._vote.decide(
-                _UNSAFE if unsafe else self._vote.rank if error else _READY, sync or error
+                _UNSAFE if unsafe else self._vote.rank if error is not None else _READY, cause
             )
             if status < 0:
-                _raise_setup_error("Peer workspace synchronization failed", sync or error)
+                _raise_setup_error("Peer workspace synchronization failed", cause)
         except BaseException:
             _retain(self._keepalive)
             raise

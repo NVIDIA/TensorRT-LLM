@@ -736,7 +736,8 @@ class MnnvlMemory:
                     except OSError:
                         pass  # close may already have consumed the descriptor
                     except BaseException as exc:
-                        interrupted = interrupted or exc
+                        if interrupted is None:
+                            interrupted = exc
             if export_fd is not None and not export_pending:
                 fd, export_fd = export_fd, None
                 try:
@@ -744,7 +745,8 @@ class MnnvlMemory:
                 except OSError:
                     pass
                 except BaseException as exc:
-                    interrupted = interrupted or exc
+                    if interrupted is None:
+                        interrupted = exc
             return interrupted
 
         try:
