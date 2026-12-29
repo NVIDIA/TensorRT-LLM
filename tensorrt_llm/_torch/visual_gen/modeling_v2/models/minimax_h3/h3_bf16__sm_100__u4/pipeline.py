@@ -275,7 +275,7 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
         gloo_pg = None
         local_ok = 0
         try:
-            gloo_pg = dist.new_group(backend="gloo", timeout=timedelta(seconds=30))
+            gloo_pg = dist.new_group(backend="gloo", timeout=timedelta(seconds=300))
             local_ok = 1 if gloo_pg is not None else 0
         except Exception as exc:
             logger.info(
@@ -1528,70 +1528,71 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
         latent_width = width // self.vae.spatial_compression_ratio
         num_audio_latents = audio_latent_num_frames(num_frames)
 
-        with single_thread_cpu_ops(self.world_size > 1):
-            # Overlap bit-exact CPU randn_tensor in a background worker thread behind
-            # text_encoder, token_refiner, RoPE, and prepare_adaln_plan on T2VA requests
-            # (where generator is untouched before _prepare_latents).
-            can_async_latents = (
-                not references
-                and not keyframes
-                and getattr(self, "workflow", "fl2va") != "ref2va"
-                and type(self)._prepare_latents is H3PipelineBase._prepare_latents
-                and isinstance(generator, torch.Generator)
-                and generator.device.type == "cpu"
+        # Overlap bit-exact CPU randn_tensor in a background worker thread behind
+        # text_encoder, token_refiner, RoPE, and prepare_adaln_plan on T2VA requests
+        # (where generator is untouched before _prepare_latents).
+        can_async_latents = (
+            not references
+            and not keyframes
+            and getattr(self, "workflow", "fl2va") != "ref2va"
+            and type(self)._prepare_latents is H3PipelineBase._prepare_latents
+            and isinstance(generator, torch.Generator)
+            and generator.device.type == "cpu"
+        )
+        latent_bcast_info = (
+            self._resolve_latent_bcast_group()
+            if (can_async_latents and self._bcast_cpu_latents_enabled())
+            else None
+        )
+        use_bcast_cpu_latents = latent_bcast_info is not None
+        launch_local_async_latents = can_async_latents and (
+            (not use_bcast_cpu_latents) or (latent_bcast_info[1] == 0)
+        )
+        latents_future: Optional[Future[tuple[torch.Tensor, torch.Tensor]]] = (
+            self._launch_async_cpu_latents(
+                num_latent_frames=num_latent_frames,
+                latent_height=latent_height,
+                latent_width=latent_width,
+                num_audio_latents=num_audio_latents,
+                generator=generator,
             )
-            latent_bcast_info = (
-                self._resolve_latent_bcast_group()
-                if (can_async_latents and self._bcast_cpu_latents_enabled())
-                else None
+            if launch_local_async_latents
+            else None
+        )
+        try:
+            conditioning = self._reference_conditioning(
+                references, prompt, height, width, num_frames, keyframes, generator
             )
-            use_bcast_cpu_latents = latent_bcast_info is not None
-            launch_local_async_latents = can_async_latents and (
-                (not use_bcast_cpu_latents) or (latent_bcast_info[1] == 0)
+            early_refined_text_embeds: Optional[torch.Tensor] = None
+            can_early_refine = (
+                os.environ.get("H3_EARLY_REFINER_LAUNCH", "1").strip().lower()
+                not in ("0", "false", "no", "off")
+                and self.device.type == "cuda"
+                and self.transformer is not None
+                and hasattr(self.transformer, "prepare_refined_text_embeds")
+                and not getattr(self, "_transformer_quant_dispatchers", None)
+                and not getattr(self, "_cuda_graph_runners", None)
+                and not (
+                    getattr(self, "cache_accelerator", None) and self.cache_accelerator.is_enabled()
+                )
+                and "transformer"
+                not in (
+                    self.offloader.requested_components() if hasattr(self, "offloader") else set()
+                )
             )
-            latents_future: Optional[Future[tuple[torch.Tensor, torch.Tensor]]] = (
-                self._launch_async_cpu_latents(
-                    num_latent_frames=num_latent_frames,
-                    latent_height=latent_height,
-                    latent_width=latent_width,
-                    num_audio_latents=num_audio_latents,
-                    generator=generator,
-                )
-                if launch_local_async_latents
-                else None
+            prepacked_h2d = None
+            uses_base_timesteps = (
+                type(self)._set_timesteps is MiniMaxH3Bf16Sm100U4Pipeline._set_timesteps
             )
-            try:
-                conditioning = self._reference_conditioning(
-                    references, prompt, height, width, num_frames, keyframes, generator
-                )
-                early_refined_text_embeds: Optional[torch.Tensor] = None
-                can_early_refine = (
-                    os.environ.get("H3_EARLY_REFINER_LAUNCH", "1").strip().lower()
-                    not in ("0", "false", "no", "off")
-                    and self.device.type == "cuda"
-                    and self.transformer is not None
-                    and hasattr(self.transformer, "prepare_refined_text_embeds")
-                    and not getattr(self, "_transformer_quant_dispatchers", None)
-                    and not getattr(self, "_cuda_graph_runners", None)
-                    and not (
-                        getattr(self, "cache_accelerator", None)
-                        and self.cache_accelerator.is_enabled()
-                    )
-                    and "transformer"
-                    not in (
-                        self.offloader.requested_components()
-                        if hasattr(self, "offloader")
-                        else set()
-                    )
-                )
-                prepacked_h2d = None
-                uses_base_timesteps = (
-                    type(self)._set_timesteps is MiniMaxH3Bf16Sm100U4Pipeline._set_timesteps
-                )
-                timesteps_prepared_cpu = False
+            timesteps_prepared_cpu = False
+            prompt_embeds: Optional[torch.Tensor] = None
+            text_token_tags: Optional[torch.Tensor] = None
+            if conditioning is None:
+                prompt_embeds, text_token_tags = self._encode_prompt(prompt, keyframes)
+            with single_thread_cpu_ops(self.world_size > 1):
                 if conditioning is None:
                     audio_condition_latents = None
-                    prompt_embeds, text_token_tags = self._encode_prompt(prompt, keyframes)
+                    assert prompt_embeds is not None and text_token_tags is not None
                     overlap_layout_prep = (
                         self._pre_overlap_layout_prep_enabled()
                         and can_early_refine
@@ -1845,9 +1846,9 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
                             register_h3_to_out_tunable_tactic(
                                 sharded_plan.batch_size * sharded_plan.rows_per_rank
                             )
-            finally:
-                if latents_future is not None:
-                    latents_future.result()
+        finally:
+            if latents_future is not None:
+                latents_future.result()
         # H3's native time increases toward clean. Attention and graph-phase
         # scheduling use descending normalized noise, protecting both streams.
         attention_timesteps = 1.0 - torch.minimum(
