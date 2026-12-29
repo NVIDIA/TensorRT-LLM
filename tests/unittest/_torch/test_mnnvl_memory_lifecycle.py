@@ -1396,6 +1396,52 @@ def test_peer_buffers_agree_on_address_setup_before_handle_exchange(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "case", ["status", "layout", "handle", "oversize", "bad_length", "peer_decode"]
+)
+def test_mnnvl_process_group_exchange(monkeypatch, case):
+    comm = mnnvl.ProcessGroupComm(Mock())
+    monkeypatch.setattr(comm, "Get_rank", lambda: 0)
+    monkeypatch.setattr(comm, "Get_size", lambda: 2)
+    value = {
+        "status": -1,
+        "layout": (0, 64, 4096, None),
+        "oversize": bytes(4096),
+    }.get(case, {"handle": bytes(range(64)), "is_fabric": True, "pid": 12})
+    gathered = False
+    confirmations = []
+
+    def gather(dst, src, *, group):
+        nonlocal gathered
+        dst.view(2, -1).copy_(src)
+        if case == "bad_length":
+            dst.view(2, -1)[1, 0] = dst.numel() * dst.element_size()
+        gathered = True
+
+    def reduce(status, *, op, group):
+        if gathered:
+            confirmations.append(status.item())
+        if gathered and case == "peer_decode":
+            status.fill_(-1)
+
+    monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", gather)
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
+    if case == "oversize":
+        with pytest.raises(ValueError, match="too large"):
+            mnnvl._process_group_exchange(comm, value, None)
+        assert not gathered
+    elif case == "bad_length":
+        with pytest.raises(ValueError, match="Invalid MNNVL setup payload length"):
+            mnnvl._process_group_exchange(comm, value, None)
+        assert confirmations == [-1]
+    elif case == "peer_decode":
+        with pytest.raises(RuntimeError, match="peer could not decode"):
+            mnnvl._process_group_exchange(comm, value, None)
+    else:
+        assert mnnvl._process_group_exchange(comm, value, None) == [value, value]
+
+
+@pytest.mark.cpu_only
 def test_failed_process_group_vote_storage_still_reports_failure(monkeypatch):
     from tensorrt_llm._torch.distributed import peer_buffers
 

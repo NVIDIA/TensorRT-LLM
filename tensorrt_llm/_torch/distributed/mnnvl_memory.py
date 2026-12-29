@@ -16,7 +16,6 @@ import ctypes
 import errno
 import functools
 import os
-import pickle
 import platform
 import sys
 import time
@@ -24,6 +23,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any, List, Optional, Protocol
 
+import msgpack
 import numpy as np
 import pynvml
 import torch
@@ -280,11 +280,17 @@ def _process_group_exchange(comm: ProcessGroupComm, value: Any, decide):
         # The same typed gather carries small status fields, bounded diagnostics
         # and CUDA handles. It avoids all_gather_object's local resize after phase one.
         packet = np.zeros(512, dtype=np.int64)
+        # Zero length denotes a scalar. MessagePack preserves binary handles
+        # without loading Python objects from a peer.
         if isinstance(value, int):
-            packet[0], packet[1] = 1, value
+            packet[1] = value
         else:
-            data = pickle.dumps(value)
-            packet[1:].view(np.uint8)[: len(data)] = np.frombuffer(data, dtype=np.uint8)
+            data = msgpack.packb(value, use_bin_type=True)
+            payload = packet[1:].view(np.uint8)
+            if len(data) > payload.size:
+                raise ValueError("MNNVL setup payload is too large")
+            packet[0] = len(data)
+            payload[: len(data)] = np.frombuffer(data, dtype=np.uint8)
     except BaseException as exc:
         error = exc
     if vote.decide(1 if error is None else -1, error) < 0:
@@ -295,7 +301,16 @@ def _process_group_exchange(comm: ProcessGroupComm, value: Any, decide):
     rows = vote.gather(packet)
     result = None
     try:
-        decoded = [int(row[1]) if row[0] else pickle.loads(row[1:].data) for row in rows]
+        decoded = []
+        for row in rows:
+            length = int(row[0])
+            if length == 0:
+                decoded.append(int(row[1]))
+                continue
+            payload = row[1:].view(np.uint8)
+            if not 0 < length <= payload.size:
+                raise ValueError("Invalid MNNVL setup payload length")
+            decoded.append(msgpack.unpackb(payload[:length], raw=False, use_list=False))
         result = decoded if decide is None else decide(decoded)
     except BaseException as exc:
         error = exc

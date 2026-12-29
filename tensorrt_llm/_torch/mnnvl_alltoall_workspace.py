@@ -254,7 +254,8 @@ class _MnnvlAlltoAllWorkspaceLifecycle:
             )
         except TimeoutError:
             self._memory.checkpoint_fail_closed()
-            self._stop_watchdog()
+            with suppress(BaseException):
+                self._stop_watchdog()
             raise
         if active_ranks:
             raise RuntimeError(
@@ -312,12 +313,9 @@ class _MnnvlAlltoAllWorkspaceLifecycle:
                 raise
             # Only a confirmed refusal after the CUDA fence permits unmapping.
             retain = not fenced or failed_rank is None
-            try:
+            with suppress(BaseException):
                 self._stop_watchdog()
-            except BaseException:
-                # The coordinator may still hold the registration.
-                retain = True
-            _fail_workspace_restore(self._memory, retain=retain)
+                _fail_workspace_restore(self._memory, retain=retain)
             raise
 
     def _create_coordinator(self) -> AlltoAllWatchdogCoordinator:
@@ -345,8 +343,14 @@ class _MnnvlAlltoAllWorkspaceLifecycle:
         if self._watchdog is None:
             return
         watchdog = self._watchdog
-        self._watchdog = None
-        self._coordinator.release_watchdog(watchdog)
+        try:
+            # Release can fail before or after the coordinator decrements its count.
+            self._watchdog = None
+            self._coordinator.release_watchdog(watchdog)
+        except BaseException:
+            # A reader may still use the mapping. Never retry the decrement or unmap.
+            self._memory.checkpoint_fail_closed()
+            raise
 
     def _validate_shared_context(
         self,

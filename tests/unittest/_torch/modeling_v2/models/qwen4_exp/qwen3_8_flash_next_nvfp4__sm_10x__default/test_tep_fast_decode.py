@@ -998,6 +998,7 @@ def test_tpsum_lamport_preparation_failure(monkeypatch, failure):
     from tensorrt_llm._torch.distributed.mnnvl_memory import (
         MnnvlCollectiveError,
         MnnvlRollbackError,
+        _transport_failed,
     )
 
     world = 4
@@ -1099,6 +1100,10 @@ def test_tpsum_lamport_preparation_failure(monkeypatch, failure):
     else:
         assert sorted(r for r, _ in errors) == list(range(world))
         assert all(failure in str(exc) for _, exc in errors)
+        if failure == "transport":
+            assert all(_transport_failed(exc) for _, exc in errors)
+        else:
+            assert all(isinstance(exc, MnnvlRollbackError) for _, exc in errors)
         assert vote_calls == []
     assert op_calls == []
     assert allgather_calls == []

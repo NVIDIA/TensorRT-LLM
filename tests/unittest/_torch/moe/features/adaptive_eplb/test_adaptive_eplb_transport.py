@@ -420,6 +420,7 @@ class _InterruptedDiagnostic(RuntimeError):
         (("fence", 1), KeyboardInterrupt, 2),
         (("map", 1), KeyboardInterrupt, 3),
         (("fence", 2), KeyboardInterrupt, 4),
+        (("stream", 1), KeyboardInterrupt, 1),
         (("stream", 1), _InterruptedDiagnostic, 1),
         (("sf", 1), _InterruptedDiagnostic, 1),
         (("sf", 4), _InterruptedDiagnostic, 4),

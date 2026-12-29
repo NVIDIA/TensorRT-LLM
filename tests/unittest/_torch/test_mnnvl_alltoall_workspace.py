@@ -296,6 +296,38 @@ def test_unregister_stops_watchdog_after_last_enabled_client() -> None:
     coordinator.release_watchdog.assert_called_once_with(watchdog)
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("action", ["unregister", "prepare"])
+def test_failed_watchdog_release_prevents_later_unmap(monkeypatch, action):
+    lifecycle, _, _ = _make_lifecycle()
+    memory = mnnvl.MnnvlMemory.__new__(mnnvl.MnnvlMemory)
+    memory.ptr = 1
+    memory.quarantine()
+    memory.comm = _FakeComm()
+    record = SimpleNamespace(state=mnnvl.MnnvlAllocationState.MAPPED, comm_size=2)
+    monkeypatch.setattr(type(memory), "allocated_map", {memory.ptr: record})
+    unmap = Mock()
+    monkeypatch.setattr(type(memory), "_unmap_and_release_handles", unmap)
+    monkeypatch.setattr(torch.cuda, "synchronize", Mock())
+    lifecycle._memory = memory
+    coordinator = Mock()
+    coordinator.release_watchdog.side_effect = RuntimeError("uncertain release")
+    lifecycle._coordinator = coordinator
+    client = _Client()
+    lifecycle.register(
+        client, watchdog_timeout_s=5.0, watchdog_poll_interval_s=0.1, watchdog_on_timeout=None
+    )
+    with pytest.raises(RuntimeError, match="uncertain release"):
+        if action == "unregister":
+            lifecycle.unregister(client)
+        else:
+            lifecycle.checkpoint_prepare()
+    with pytest.raises(RuntimeError, match="broken state"):
+        lifecycle.checkpoint_prepare()
+    coordinator.release_watchdog.assert_called_once()
+    unmap.assert_not_called()
+
+
 def test_shared_watchdog_configuration_mismatch_rejects_new_client() -> None:
     lifecycle, _, _ = _make_lifecycle()
     coordinator = Mock()

@@ -418,6 +418,7 @@ class _Cudart:
         "peer_unknown",
         "retain_oom",
         "rollback",
+        "free",
         "sync",
         "peer_sync",
         "interrupt",
@@ -487,7 +488,7 @@ def test_peer_buffers_track_and_release_ipc_allocations(monkeypatch, failure):
 
         monkeypatch.setattr(PeerBuffers, "__init__", Mock(side_effect=BuildError()))
         cudart.cudaIpcOpenMemHandle = Mock(side_effect=[(0, 0x2000), (0, 0x3000)])
-    elif failure in ("import", "rollback"):
+    elif failure in ("import", "rollback", "free"):
         cudart.cudaIpcOpenMemHandle = Mock(side_effect=[(0, 0x2000), (1, 0)])
 
         def check(status):
@@ -575,6 +576,25 @@ def test_peer_buffers_track_and_release_ipc_allocations(monkeypatch, failure):
         del buffers
         gc.collect()
         assert owner() is None and not cudart.freed
+        assert IpcMemory.live_allocations(3) == {"TP peer buffers": (1, 4 * MB)}
+        return
+    if failure == "free":
+        import gc
+        import weakref
+
+        def failed_free(ptr):
+            cudart.freed.append(ptr)
+            raise RuntimeError("uncertain free")
+
+        cudart.cudaFree = failed_free
+        with pytest.raises(RuntimeError, match="IPC release failed"):
+            PeerBuffers.create(mapping, 3 * MB, PeerTransport.IPC)
+        assert cudart.closed == [0x2000]
+        assert len(retained) == 1 and retained[0].local_ptr == 0x1000
+        assert not retained[0].open_ipc
+        owner = weakref.ref(retained.pop())
+        gc.collect()
+        assert owner() is None and cudart.freed == [0x1000]
         assert IpcMemory.live_allocations(3) == {"TP peer buffers": (1, 4 * MB)}
         return
     if failure in ("unknown", "peer_unknown", "rollback"):

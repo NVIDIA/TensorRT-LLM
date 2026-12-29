@@ -109,8 +109,30 @@ def test_group_sharded_verify_node_spanning_gating(
         assert got is None and not called
 
 
-@pytest.mark.parametrize("local_ready", [True, False])
-def test_dspark_keeps_replicated_head_after_subgroup_refusal(monkeypatch, local_ready):
+@pytest.mark.parametrize("outcome", ["constructor", "refused", "terminal"])
+def test_group_sharded_verify_requires_confirmation(monkeypatch, outcome):
+    error = RuntimeError("construction failed") if outcome == "constructor" else None
+    confirm = Mock(return_value=0)
+    if outcome == "terminal":
+        confirm.side_effect = gss.RuntimeInitError("failed vote")
+    monkeypatch.setattr(
+        gss.PeerBuffers, "create", Mock(return_value=types.SimpleNamespace(confirm=confirm))
+    )
+    monkeypatch.setattr(
+        gss.GroupShardedVerify, "__init__", Mock(side_effect=error, return_value=None)
+    )
+    mapping = Mapping(world_size=2, rank=0, tp_size=2, gpus_per_node=2)
+    weight = torch.empty((8, 4), dtype=torch.bfloat16)
+    if outcome == "terminal":
+        with pytest.raises(gss.RuntimeInitError, match="failed vote"):
+            gss.GroupShardedVerify.create(mapping, weight, 2, 1)
+    else:
+        assert gss.GroupShardedVerify.create(mapping, weight, 2, 1) is None
+    confirm.assert_called_once_with(error)
+
+
+@pytest.mark.parametrize("local_ready, accepted", [(True, True), (True, False), (False, False)])
+def test_dspark_keeps_initial_subgroup_decision_on_refit(monkeypatch, local_ready, accepted):
     from tensorrt_llm._torch.modules.embedding import LMHead
     from tensorrt_llm._torch.speculative.dspark import DSv4DSparkWorker
 
@@ -141,14 +163,15 @@ def test_dspark_keeps_replicated_head_after_subgroup_refusal(monkeypatch, local_
     create = Mock(return_value=group if local_ready else None)
     monkeypatch.setattr(gss.GroupShardedVerify, "create", create)
     vote = Mock()
-    vote.decide.return_value = 0
+    vote.decide.return_value = int(accepted)
     for_tp = Mock(return_value=vote)
     monkeypatch.setattr(gss._PeerVote, "for_tp", for_tp)
 
     worker.prepare_vocab_sharded_sampling(head)
     worker.prepare_vocab_sharded_sampling(head)  # Refit keeps the first decision.
-    assert not worker.samples_from_vocab_shards
+    assert worker.samples_from_vocab_shards is accepted
+    assert worker._vocab_sharded_sampler is (group if accepted else None)
     for_tp.assert_called_once_with(mapping)
     vote.decide.assert_called_once_with(int(local_ready), None)
     create.assert_called_once()
-    assert group.buffers.abort.call_args_list == ([call()] if local_ready else [])
+    assert group.buffers.abort.call_args_list == ([call()] if local_ready and not accepted else [])
