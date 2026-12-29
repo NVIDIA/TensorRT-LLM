@@ -205,6 +205,7 @@ from tensorrt_llm._torch.modules.multi_stream_utils import do_multi_stream
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph.context import is_in_breakable_cuda_graph
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._torch.speculative.dspark import DSparkSpecMetadata
+from tensorrt_llm._torch.speculative.dspark_v41 import DSv41DSparkWorker
 from tensorrt_llm._torch.utils import AuxStreamType, decode_stream_priority
 from tensorrt_llm._utils import get_sm_version, maybe_pin_memory
 from tensorrt_llm.logger import logger
@@ -2810,6 +2811,16 @@ def _tp_replicas(core) -> int:
     return attn.pp_size
 
 
+def _configure_sampler_rows(spec_config, worker: nn.Module | None) -> None:
+    """Turn on the DSpark worker's single-request sampler rows where the fused sampler samples every row."""
+    if (
+        isinstance(worker, DSv41DSparkWorker)
+        and spec_config.advanced_sampling_mode.is_fused
+        and not spec_config.enable_confidence_scheduling
+    ):
+        worker.enable_single_request_rows()
+
+
 class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2(
     SpecDecOneEngineForCausalLM[ModelingV2Core, PretrainedConfig]
 ):
@@ -2817,13 +2828,21 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2(
     step_targets = (PrefillTarget, DecodeTarget)
     #: The decode step's per-step copies (``device_copy``).
     copy_plan = DECODE_COPY_PLAN
+    #: Fixed at construction from the core's load-time facts: the low-latency generation decode.
+    _ll_decode: bool = False
 
     @property
     def runtime_hooks(self) -> RuntimeHooks:
         """The built-in step-loop hooks with the latency-bound decode step's host hooks. On TP replicas the tuned
-        tactics are merged across ranks: rank r and r + 8 hold the same shards and must capture the same kernels."""
+        tactics are merged across ranks: rank r and r + 8 hold the same shards and must capture the same kernels. The
+        low-latency decode also drops the sampler tail's no-op launches and writes the one-hot draft-probability rows
+        without a host sync (both bitwise the stock results)."""
         spec_config = getattr(self, "spec_config", None)
         hooks = dataclasses.replace(step_hooks(spec_config), **decode_host_hooks(spec_config))
+        if self._ll_decode:
+            hooks = dataclasses.replace(
+                hooks, spec_tail_bookkeep=True, context_onehot_index_fill=True
+            )
         if _tp_replicas(getattr(self, "model", None)) > 1:
             hooks = dataclasses.replace(hooks, merge_tuned_tactics_across_ranks=True)
         return hooks
@@ -2848,6 +2867,7 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2(
             shell_mapping=core.attn_mapping if core.attn_mapping is not core.mapping else None,
         )
         opt_into_small_m_gemm(self)
+        self._ll_decode = core.ll_decode
 
     def forward(self, *args, return_context_logits: bool = False, **kwargs) -> torch.Tensor:
         """Tell the core whether anything downstream reads non-final rows (stock's `DeepseekV41ForCausalLM.forward`):
@@ -2910,6 +2930,8 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2(
             worker.enable_nonfinite_flags_op(
                 functools.partial(_nonfinite_flags_any_rank, gather), beside_passes=True
             )
+        if self._ll_decode:
+            _configure_sampler_rows(self.spec_config, self.spec_worker)
 
 
 class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2Images(DeepseekV41ImageModel):

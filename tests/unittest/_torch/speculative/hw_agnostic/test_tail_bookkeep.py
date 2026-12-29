@@ -197,3 +197,32 @@ def test_on_matches_off(monkeypatch: pytest.MonkeyPatch, real: bool) -> None:
         outs[on] = (tokens, seen, accepted, sampler.rejections[-1])
     _assert_same(outs[False], outs[True])
     assert outs[True][0].dtype == torch.int32
+
+
+@pytest.mark.cpu_only
+def test_dspark_v41_draft_rng_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The V4.1 worker's draft block reads its Philox state from the per-token rows: the stock expansion's values,
+    full 64-bit offsets included; other slots and batches keep the stock path."""
+    from tensorrt_llm._torch.speculative.dspark_v41 import DSv41DSparkWorker
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    meta = _meta(5, on=True)
+    meta.is_cuda_graph = True
+    meta.advanced_sampling_mode = AdvancedSamplingMode.FULL
+    worker = object.__new__(DSv41DSparkWorker)
+    worker.enable_single_request_rows()
+    slot = meta.rng_draft_slot(0)
+    for offset in (96, (1 << 48) + 32):
+        _fill_like_populate(meta, PARAMS, offset)
+        expected = _worker()._rng_state_per_request(meta, 0, 1, 5, slot=slot)
+        actual = worker._rng_state_per_request(meta, 0, 1, 5, slot=slot)
+        assert actual[0].data_ptr() == meta.seeds.data_ptr()
+        _assert_same(expected, actual)
+
+    # Only the draft slot of one request reads the token rows; the junk rows would show any other read.
+    meta.seeds.fill_(0)
+    meta.offsets.fill_(-1)
+    for end, index in ((1, meta.rng_accept_slot), (2, slot)):
+        expected = _worker()._rng_state_per_request(meta, 0, end, 5, slot=index)
+        actual = worker._rng_state_per_request(meta, 0, end, 5, slot=index)
+        _assert_same(expected, actual)

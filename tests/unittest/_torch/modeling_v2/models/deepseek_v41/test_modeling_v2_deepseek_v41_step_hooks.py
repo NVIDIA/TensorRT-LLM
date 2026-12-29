@@ -136,9 +136,10 @@ def test_target_declares_the_builtin_hooks(name, spec, sm_100f):
         except NoTarget as error:
             pytest.skip(str(error))
     cls = getattr(importlib.import_module(f"{_PKG}.{module}.modeling"), cls_name)
-    # The property reads only `spec_config`; a bare stand-in avoids building the model.
-    stub = SimpleNamespace(spec_config=object() if spec else None)
-    hooks = cls.runtime_hooks.fget(stub)
+    # The property reads `spec_config` and the class's defaults; an unconstructed instance avoids building the model.
+    stub = object.__new__(cls)
+    stub.spec_config = object() if spec else None
+    hooks = stub.runtime_hooks
     assert hooks == _expected(name, spec)
     assert not hooks.native_generation_admission
     assert runtime_hooks_of(SimpleNamespace(runtime_hooks=hooks)) is hooks
