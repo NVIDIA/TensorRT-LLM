@@ -20,6 +20,7 @@ from tensorrt_llm._torch.kernels.blackwell.utils import (
     griddepcontrol_launch_dependents,
     griddepcontrol_wait,
 )
+from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.math_utils import ceil_div
 
 try:
@@ -149,6 +150,7 @@ class DSparkStrictAcceptKernel:
         counter_stride: int,
         slot_stride: int,
         pool_mask: int,
+        decode_keys: bool = False,
     ):
         self.draft_len = draft_len
         self.chunks = chunks
@@ -157,6 +159,7 @@ class DSparkStrictAcceptKernel:
         self.counter_stride = counter_stride
         self.slot_stride = slot_stride
         self.pool_mask = pool_mask
+        self.decode_keys = decode_keys
 
     @cute.jit
     def __call__(
@@ -211,7 +214,11 @@ class DSparkStrictAcceptKernel:
         token = Int64(0)
         if lane < width:
             row = g * width + lane
-            if cutlass.const_expr(self.chunks > 0):
+            if cutlass.const_expr(self.decode_keys):
+                # Each verify row has one owner. Clear the key for the next head launch.
+                token = Int64(0xFFFFFFFF) - (Int64(target[row]) & Int64(0xFFFFFFFF))
+                target[row] = Int64(0)
+            elif cutlass.const_expr(self.chunks > 0):
                 best = Int64(_INT64_MIN)
                 for chunk in cutlass.range_constexpr(self.chunks):
                     value = Int64(target[row, chunk])
@@ -1061,6 +1068,8 @@ def _compile_accept_prepare(
     positions_dtype: torch.dtype,
     multi_cta: bool = False,
     use_pdl: bool = False,
+    *,
+    decode_keys: bool = False,
 ):
     gens = cute.sym_int()
     num_slots = cute.sym_int()
@@ -1069,12 +1078,13 @@ def _compile_accept_prepare(
         if chunks
         else _compact(_INDEX_DTYPES[target_dtype], (cute.sym_int(),))
     )
-    strict = DSparkStrictAcceptKernel(draft_len, chunks, force, force_base, *rng)
-    kernel = (
-        DSparkAcceptPrepareMultiCTAKernel(strict, window, position_cap, use_pdl)
-        if multi_cta
-        else DSparkAcceptPrepareKernel(strict, window, position_cap)
+    strict = DSparkStrictAcceptKernel(
+        draft_len, chunks, force, force_base, *rng, decode_keys=decode_keys
     )
+    if multi_cta:
+        kernel = DSparkAcceptPrepareMultiCTAKernel(strict, window, position_cap, use_pdl)
+    else:
+        kernel = DSparkAcceptPrepareKernel(strict, window, position_cap)
     return cute.compile(
         kernel,
         target,
@@ -1126,9 +1136,11 @@ def dspark_accept_prepare(
     rng_counter: Optional[torch.Tensor] = None,
     rng: tuple = (0, 0, 0),
     warmup_force: bool = False,
+    decode_keys: bool = False,
 ) -> tuple[torch.Tensor, ...]:
     """Fuse ``dspark_strict_accept`` and ``dspark_generation_prepare`` for real requests.
 
+    With ``decode_keys``, consume and clear one packed INT64 argmax key per verify row.
     Accepted tokens and counts come first. With ``warmup_force=True``, compile
     the requested forced specialization but run natural acceptance without
     advancing the RNG counter. Padding rows sharing the scratch slot
@@ -1142,6 +1154,20 @@ def dspark_accept_prepare(
         and draft_len in (1, 3)
         and torch.cuda.get_device_capability(draft.device) == (10, 3)
     )
+    if decode_keys and (
+        target.ndim != 1
+        or target.dtype != torch.int64
+        or target.numel() != num_gens * (draft_len + 1)
+        or not target.is_contiguous()
+    ):
+        raise ValueError("Expected one contiguous INT64 key per verify row")
+    if decode_keys and (
+        get_sm_version() != 103 or (not multi_cta and num_gens > DSparkAcceptPrepareKernel.threads)
+    ):
+        from tensorrt_llm._torch.kernels.blackwell.argmax_epilogue import argmax_tokens_from_keys
+
+        target = argmax_tokens_from_keys(target)
+        decode_keys = False
     if not multi_cta and num_gens > DSparkAcceptPrepareKernel.threads:
         accepted = dspark_strict_accept(
             target,
@@ -1194,10 +1220,14 @@ def dspark_accept_prepare(
         multi_cta,
         multi_cta and get_env_enable_pdl(),
     )
-    compiled = _compile_accept_prepare(draft_len, chunks, force, force_base or 0, *signature)
+    compiled = _compile_accept_prepare(
+        draft_len, chunks, force, force_base or 0, *signature, decode_keys=decode_keys
+    )
     if warmup_force:
         force = 0
-        compiled = _compile_accept_prepare(draft_len, chunks, 0, 0, *signature)
+        compiled = _compile_accept_prepare(
+            draft_len, chunks, 0, 0, *signature, decode_keys=decode_keys
+        )
     compiled(
         target,
         draft,

@@ -31,7 +31,7 @@ import torch
 from torch import nn
 from typing_extensions import NotRequired, TypedDict
 
-from tensorrt_llm._utils import env_switch, is_blackwell_datacenter, prefer_pinned
+from tensorrt_llm._utils import env_switch, get_sm_version, is_blackwell_datacenter, prefer_pinned
 from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
@@ -823,6 +823,7 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         self._vocab_sharded_sampler: Optional["VocabShardedSampler"] = None
         # Fused target tokens cached by ``fused_target_head`` and consumed by ``_fused_accept``.
         self._fused_target_tokens: Optional[torch.Tensor] = None
+        self._pending_argmax_keys: torch.Tensor | None = None
         # Whether this replicated BF16 head can capture the temperature-only Gumbel-Max graph.
         self._supports_fused_target_gumbel: bool = False
         # Instance-owned key workspace for fused target verification (isolated from other streams).
@@ -861,6 +862,7 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         """
         self._prep_fork = None
         self._fused_target_tokens = None
+        self._clear_pending_argmax_keys()
         draft_ref = getattr(self, "_draft_model_ref", None)
         draft_model = draft_ref() if draft_ref is not None else None
         take_next = getattr(draft_model, "take_next_new_tokens", None)
@@ -1177,6 +1179,13 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                     logger.warning(f"DSpark fused {mode_name} prewarm skipped: {e}")
         return compiled
 
+    def _clear_pending_argmax_keys(self) -> None:
+        """Release the workspace if the previous step skipped acceptance."""
+        keys = getattr(self, "_pending_argmax_keys", None)
+        if keys is not None:
+            keys.zero_()
+            self._pending_argmax_keys = None
+
     def _ensure_fused_target_keys(self, rows: int, device: torch.device) -> torch.Tensor:
         keys = self._fused_target_keys
         if keys is None or keys.device != device or keys.numel() < rows:
@@ -1213,10 +1222,12 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         def _head_fn(normalized: torch.Tensor) -> torch.Tensor:
             from ..kernels.blackwell.argmax_epilogue import (
                 bf16_head_argmax,
+                bf16_head_argmax_keys,
                 bf16_head_gumbel,
                 supports_bf16_argmax_head,
             )
 
+            self._clear_pending_argmax_keys()
             valid_n = lm_head.num_embeddings
             if (
                 normalized.dim() != 2
@@ -1228,6 +1239,11 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                 self._fused_target_tokens = None
                 return lm_head(normalized)
             key_buf = self._ensure_fused_target_keys(rows, lm_head.weight.device)
+            fuse_keys = (
+                spec_metadata.runtime_draft_len in (3, 5)
+                and get_sm_version() == 103
+                and torch.cuda.get_device_capability(normalized.device) == (10, 3)
+            )
             if is_temp_only:
                 tokens = bf16_head_gumbel(
                     normalized,
@@ -1247,7 +1263,15 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                 torch.ops.trtllm.bf16_head_argmax_keys_sm103(
                     _ensure_bf16_aligned(normalized), lm_head.weight, valid_n, 0, key_buf
                 )
+                if fuse_keys:
+                    self._pending_argmax_keys = key_buf[:rows]
+                    return normalized.new_empty((rows, 0))
                 tokens = argmax_tokens_from_keys(key_buf[:rows])
+            elif fuse_keys:
+                self._pending_argmax_keys = bf16_head_argmax_keys(
+                    normalized, lm_head.weight, key_buf, valid_n=valid_n
+                )
+                return normalized.new_empty((rows, 0))
             else:
                 tokens = bf16_head_argmax(normalized, lm_head.weight, valid_n=valid_n, keys=key_buf)
             self._fused_target_tokens = tokens
@@ -1641,7 +1665,20 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
 
         device = logits.device
         draft_tokens = self._reshape_draft_tokens_for_accept(spec_metadata, num_gens, device)
-        if fused_tokens is not None and logits.shape[1] == 0 and not vocab_sharded:
+        keys = getattr(self, "_pending_argmax_keys", None)
+        decode_keys = False
+        if keys is not None and logits.shape[1] == 0 and not vocab_sharded:
+            # Keep the workspace pending until the consumer submits its reset. If allocation
+            # or compilation fails, the next head invocation must clear the old maxima.
+            if prepare is None:
+                from ..kernels.blackwell.argmax_epilogue import argmax_tokens_from_keys
+
+                target_tokens = argmax_tokens_from_keys(keys)
+                self._pending_argmax_keys = None
+            else:
+                target_tokens = keys
+                decode_keys = True
+        elif fused_tokens is not None and logits.shape[1] == 0 and not vocab_sharded:
             target_tokens = fused_tokens
         elif group is not None:
             target_tokens = group.sample(logits)
@@ -1667,6 +1704,7 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             warmup_force = (
                 spec_metadata.is_cuda_graph and not torch.cuda.is_current_stream_capturing()
             )
+            # Advance before acceptance. Markov proposals can bypass next-token preparation.
             if force_frac > 0.0 and not warmup_force:
                 self._force_accept_rng_counter += 1
         force = dict(
@@ -1685,7 +1723,7 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         if prepare is None:
             return dspark_strict_accept(target_tokens, draft_tokens, **force)
         position_ids, num_rows = prepare
-        return dspark_accept_prepare(
+        result = dspark_accept_prepare(
             target_tokens,
             draft_tokens,
             position_ids.reshape(-1),
@@ -1698,8 +1736,12 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             scratch_slot=self._scratch_slot,
             window=self._win,
             position_cap=self._position_cap,
+            decode_keys=decode_keys,
             **force,
         )
+        if decode_keys:
+            self._pending_argmax_keys = None
+        return result
 
     def _prepare_next_new_tokens(
         self,

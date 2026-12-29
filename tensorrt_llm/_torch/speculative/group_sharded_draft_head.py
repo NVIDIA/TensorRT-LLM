@@ -24,8 +24,10 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.mapping import Mapping
 
+from ..distributed.communicator import Distributed
 from ..distributed.peer_buffers import PeerBuffers, PeerTransport
 from .group_sharded_sampling import _FIRST_MAX, _wait_kernel, _wrap
 from .sharded_sampling import prefer_argmax
@@ -58,6 +60,7 @@ def _push_rows_kernel(
     NRANKS: tl.constexpr,
     BLOCK: tl.constexpr,
     COUNT_PAD: tl.constexpr,
+    ENTRIES_OFFSET: tl.constexpr = 0,
 ):
     """After every member released the previous call (no overwrite mid-read), push this rank's rows
     and bonus tokens to every member; program 0 first releases this rank's finished calls."""
@@ -82,6 +85,16 @@ def _push_rows_kernel(
             scope="sys",
         )
         pending = tl.sum((others & (got < done)).to(tl.int32))
+    # Invalidate idle slots before the 31-bit tag repeats. All prior reads have finished,
+    # and no peer can publish until this rank signals arrival.
+    if ENTRIES_OFFSET:
+        if (done & 0x7FFFFFFF) == 0x7FFFFFFF:
+            local = tl.load(peers_ptr + rank).to(tl.uint64)
+            entries = (local + ENTRIES_OFFSET).to(tl.pointer_type(tl.int64))
+            size = (flags_offset - ENTRIES_OFFSET) // 8
+            for start in range(pid * BLOCK, size, tl.num_programs(0) * BLOCK):
+                offsets = start + tl.arange(0, BLOCK)
+                tl.store(entries + offsets, -1, mask=offsets < size)
     words = pid * BLOCK + tl.arange(0, BLOCK)
     live = words < total_words
     data = tl.load(rows_ptr + words, mask=live)
@@ -130,6 +143,30 @@ def _add_rn(a, b):
 
 
 @triton.jit
+def _publish(
+    best,
+    token,
+    peers_ptr,
+    calls_ptr,
+    slot_offset,
+    rank,
+    rows,
+    row,
+    part,
+    PARTS: tl.constexpr,
+    NRANKS: tl.constexpr,
+):
+    tag = (tl.load(calls_ptr) & 0x7FFFFFFF) << 32
+    word0 = tag | (best.to(tl.int32, bitcast=True).to(tl.int64) & 0xFFFFFFFF)
+    word1 = tag | token.to(tl.int64)
+    member = tl.arange(0, NRANKS)
+    dst = (tl.load(peers_ptr + member).to(tl.uint64) + slot_offset).to(tl.pointer_type(tl.int64))
+    dst += 2 * ((rank * rows + row) * PARTS + part)
+    tl.store(dst, tl.zeros([NRANKS], tl.int64) + word0)
+    tl.store(dst + 1, tl.zeros([NRANKS], tl.int64) + word1)
+
+
+@triton.jit
 def _candidates_kernel(
     base_ptr,
     base_row_stride,
@@ -159,14 +196,48 @@ def _candidates_kernel(
     key = tl.where(x != x, cols, tl.where(valid & (x == top), cols + _FIRST_MAX, 2 * _FIRST_MAX))
     first = tl.min(key, 0)
     best = tl.where(first < _FIRST_MAX, float("nan"), top)
-    tag = (tl.load(calls_ptr) & 0x7FFFFFFF) << 32
-    word0 = tag | (best.to(tl.int32, bitcast=True).to(tl.int64) & 0xFFFFFFFF)
-    word1 = tag | ((first % _FIRST_MAX) + vocab_offset).to(tl.int64)
-    member = tl.arange(0, NRANKS)
-    dst = (tl.load(peers_ptr + member).to(tl.uint64) + slot_offset).to(tl.pointer_type(tl.int64))
-    dst += 2 * ((rank * rows + row) * PARTS + part)
-    tl.store(dst, tl.zeros([NRANKS], tl.int64) + word0)
-    tl.store(dst + 1, tl.zeros([NRANKS], tl.int64) + word1)
+    _publish(
+        best,
+        (first % _FIRST_MAX) + vocab_offset,
+        peers_ptr,
+        calls_ptr,
+        slot_offset,
+        rank,
+        rows,
+        row,
+        part,
+        PARTS,
+        NRANKS,
+    )
+
+
+@triton.jit
+def _publish_tiles_kernel(
+    packet,
+    peers_ptr,
+    calls_ptr,
+    slot_offset,
+    rank,
+    rows,
+    TILES: tl.constexpr,
+    NRANKS: tl.constexpr,
+    PARTS: tl.constexpr = 1,
+):
+    """Publish one tagged winner per row before any CTA waits for its peers."""
+    row = tl.program_id(0)
+    tile = tl.arange(0, 256)
+    entry = packet + 2 * (row * TILES + tile)
+    value = tl.load(entry, tile < TILES, other=float("-inf"))
+    token = tl.load(entry + 1, tile < TILES, other=_FIRST_MAX).to(tl.int32)
+    # Match _candidates_kernel: a NaN beats every number, then prefer the smaller ID.
+    top = tl.max(value, 0)
+    key = tl.where(
+        value != value, token, tl.where(value == top, token + _FIRST_MAX, 2 * _FIRST_MAX)
+    )
+    first = tl.min(key, 0)
+    best = tl.where(first < _FIRST_MAX, float("nan"), top)
+    index = first % _FIRST_MAX
+    _publish(best, index, peers_ptr, calls_ptr, slot_offset, rank, rows, row, 0, PARTS, NRANKS)
 
 
 @triton.jit
@@ -184,6 +255,7 @@ def _select_kernel(
     PARTS: tl.constexpr,
     DIM: tl.constexpr,
     EMBED: tl.constexpr,
+    MIXED: tl.constexpr = False,
 ):
     """Per row: wait for every member's candidates of the position in this member's slot, take the
     ``torch.argmax``-order winner and (``EMBED``) copy its Markov embedding row to ``latent``."""
@@ -192,7 +264,14 @@ def _select_kernel(
     member = tl.arange(0, NRANKS)
     part = tl.arange(0, PARTS)
     own = (tl.load(peers_ptr + rank).to(tl.uint64) + slot_offset).to(tl.pointer_type(tl.int64))
-    entries = own + 2 * ((member[:, None] * rows + row) * PARTS + part[None, :])
+    if MIXED:
+        # The 129280-token split assigns 252 tiles to even ranks and 253 to odd ranks.
+        # Even ranks post one winner at part zero. Alias that entry instead of polling
+        # unused slots. The slot stride and member map are identical on every rank.
+        part_index = tl.where((member[:, None] & 1) == 0, 0, part[None, :])
+    else:
+        part_index = part[None, :]
+    entries = own + 2 * ((member[:, None] * rows + row) * PARTS + part_index)
     word0 = tl.load(entries, volatile=True)
     word1 = tl.load(entries + 1, volatile=True)
     stale = ((word0 >> 32) != call) | ((word1 >> 32) != call)
@@ -223,6 +302,7 @@ class GroupShardedDraftHead:
     ):
         g = group.tp_size
         self.group_size = g
+        self._fused_w2_argmax_supported = self._group_supports_fused_w2_argmax(group, vocab)
         self.rank = group.tp_rank
         self.first_dp_rank = group.rank - group.tp_rank
         self.vocab, self.hidden, self.max_rows = vocab, hidden, max_rows
@@ -309,6 +389,21 @@ class GroupShardedDraftHead:
         members = all_rank_tokens[self.first_dp_rank : self.first_dp_rank + self.group_size]
         return len(members) == self.group_size and all(t == rows * block for t in members)
 
+    @staticmethod
+    def _group_supports_fused_w2_argmax(group: Mapping, vocab: int) -> bool:
+        # Both the one-part layout and the mixed layout require agreement before capture.
+        if group.tp_size != 4 or vocab != 129280:
+            return False
+        local = get_sm_version() == 103 and torch.cuda.get_device_capability() == (10, 3)
+        return all(Distributed.get(group).tp_allgather(local))
+
+    def _use_fused_w2_argmax(self, rows: int, block: int, markov_rank: int) -> bool:
+        return (
+            self._fused_w2_argmax_supported
+            and markov_rank == 256
+            and ((block == 5 and rows in (16, 25, 32)) or (block == 3 and rows in (48, 64)))
+        )
+
     def propose(
         self,
         normalized: torch.Tensor,
@@ -345,6 +440,7 @@ class GroupShardedDraftHead:
             NRANKS=g,
             BLOCK=_PUSH_WORDS,
             COUNT_PAD=triton.next_power_of_2(self.max_rows),
+            ENTRIES_OFFSET=layout["entries"],
         )
         _wait_kernel[(1,)](self.arrival, self.calls, NRANKS=g)
         act, act_scale = torch.ops.trtllm.mxfp8_quantize(self.rows[: g * count], True)
@@ -361,25 +457,50 @@ class GroupShardedDraftHead:
         latent = torch.empty((g * rows, w1.shape[1]), dtype=torch.bfloat16, device=act.device)
         tp_argmax.masked_embedding(self.bonus[: g * rows], w1, latent)
         w2 = w2[start:stop]
+        packet = None
+        enabled = self._use_fused_w2_argmax(rows, block, w1.shape[1])
+        # At M=192 the wide shard runs faster with F.linear and the original eight parts.
+        mixed = enabled and rows == 48
+        parts = 1 if enabled and not mixed else self.parts
+        if enabled and (not mixed or self.rank % 2 == 0):
+            tiles = (stop - start) // 128
+            packet = torch.empty((g * rows, tiles, 2), dtype=torch.float32, device=act.device)
         sampled = []
         for step in range(block):
-            bias = F.linear(latent, w2)
             slot = layout["entries"] + step * layout["slot"]
-            _candidates_kernel[(g * rows, self.parts)](
-                base[:, step],
-                base.stride(0),
-                bias,
-                self.peers,
-                self.calls,
-                slot,
-                g * rows,
-                stop - start,
-                start,
-                self.rank,
-                NRANKS=g,
-                PARTS=self.parts,
-                BLOCK=_CANDIDATE_COLUMNS,
-            )
+            if packet is not None:
+                from ..attention.kernels.blackwell.dspark.fused_w2_argmax import w2_argmax
+
+                w2_argmax(latent, w2, base[:, step], start, packet)
+                _publish_tiles_kernel[(g * rows,)](
+                    packet,
+                    self.peers,
+                    self.calls,
+                    slot,
+                    self.rank,
+                    g * rows,
+                    TILES=packet.shape[1],
+                    PARTS=parts,
+                    NRANKS=g,
+                    num_warps=1,
+                )
+            else:
+                bias = F.linear(latent, w2)
+                _candidates_kernel[(g * rows, self.parts)](
+                    base[:, step],
+                    base.stride(0),
+                    bias,
+                    self.peers,
+                    self.calls,
+                    slot,
+                    g * rows,
+                    stop - start,
+                    start,
+                    self.rank,
+                    NRANKS=g,
+                    PARTS=self.parts,
+                    BLOCK=_CANDIDATE_COLUMNS,
+                )
             tokens = torch.empty((g * rows,), dtype=torch.int64, device=act.device)
             # The bias GEMM consumed this step's latent before the next embedding overwrites it.
             _select_kernel[(g * rows,)](
@@ -393,7 +514,8 @@ class GroupShardedDraftHead:
                 self.rank,
                 self.vocab,
                 NRANKS=g,
-                PARTS=self.parts,
+                PARTS=parts,
+                MIXED=mixed,
                 DIM=w1.shape[1],
                 EMBED=step + 1 < block,
                 num_warps=2,

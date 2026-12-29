@@ -29,7 +29,7 @@ from tensorrt_llm._torch.moe.kernels.blackwell.dsv4_route_quant import (
     _rcp_approx_ftz,
     _to_e4m3x4,
 )
-from tensorrt_llm._utils import is_blackwell_datacenter
+from tensorrt_llm._utils import get_sm_version, is_blackwell_datacenter
 
 try:
     from cuda.bindings import driver as cuda
@@ -473,6 +473,12 @@ def dspark_draft_routing(
         logits.dtype,
         input_ids.dtype if hashed else None,
         tid2eid.dtype if hashed else None,
+        use_pdl=(
+            TRTLLM_ENABLE_PDL
+            and not hashed
+            and get_sm_version() == 103
+            and torch.cuda.get_device_capability(logits.device) == (10, 3)
+        ),
     )
     compiled(logits, bias, input_ids, tid2eid, indices, weights, None, None, None, None, 0)
     return indices, weights

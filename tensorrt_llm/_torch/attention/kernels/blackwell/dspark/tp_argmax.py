@@ -234,6 +234,11 @@ class DSparkGlobalArgmaxKernel:
                 _copy_embedding_row(best_id, weight, embedding, row, lane)
 
 
+DSparkGlobalArgmaxKernel.kernel.set_name_prefix(
+    DSparkGlobalArgmaxKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
 class DSparkMaskedEmbeddingKernel:
     """Gather weight rows for INT64 tokens, zeroing out-of-range tokens."""
 
@@ -288,7 +293,7 @@ def _compile_local_candidates(bias_dtype: torch.dtype, local_vocab: int, vocab: 
 
 
 @functools.cache
-def _compile_global_argmax(ranks: int, parts: int, vocab: int, width: int):
+def _compile_global_argmax(ranks: int, parts: int, vocab: int, width: int, stride: int = 1):
     rows = cute.sym_int()
     gather = width > 0
     return cute.compile(
@@ -296,7 +301,7 @@ def _compile_global_argmax(ranks: int, parts: int, vocab: int, width: int):
         cute.runtime.make_fake_compact_tensor(
             cutlass.Float32, (cute.sym_int(), parts, 2), stride_order=(2, 1, 0)
         ),
-        cute.runtime.make_fake_compact_tensor(cutlass.Int64, (rows,), stride_order=(0,)),
+        cute.runtime.make_fake_tensor(cutlass.Int64, (rows,), stride=(stride,)),
         _fake_rows(cutlass.BFloat16, vocab, width, width) if gather else None,
         _fake_rows(cutlass.BFloat16, rows, width, width) if gather else None,
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
@@ -354,7 +359,7 @@ def global_argmax(
 ) -> None:
     """Reduce [ranks * B, parts, 2] packets into B global INT64 token IDs.
 
-    Caller provides distinct contiguous packet/output storage. NaNs precede
+    The caller provides a contiguous packet and a separate output column. NaNs precede
     other values and ties choose the smallest global ID. A row without any
     valid candidate produces -1.
 
@@ -365,6 +370,6 @@ def global_argmax(
     """
     rows, parts = output.numel(), packet.shape[1]
     width = 0 if embedding_weight is None else embedding_weight.shape[1]
-    _compile_global_argmax(packet.shape[0] // rows, parts, vocab, width)(
+    _compile_global_argmax(packet.shape[0] // rows, parts, vocab, width, output.stride(0))(
         packet, output, embedding_weight, embedding_output
     )

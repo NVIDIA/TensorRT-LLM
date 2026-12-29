@@ -610,6 +610,8 @@ def warmup_paged_dspark(
             if supported_heads and block_size in _DSV4_DSPARK_BLOCK_SIZES:
                 _compile_dspark_rmsnorm_rope_page_write(page_size, eps, device.index)
                 _compile_dspark_rmsnorm_rope_draft_block(block_size, eps)
+                if get_sm_version() == 103 and block_size in (3, 5):
+                    _compile_dspark_rmsnorm_rope_draft_block(block_size, eps, True)
                 for num_heads in sorted(supported_heads):
                     _get_dspark_attention_kernel(block_size, num_heads, page_size, arch)
                 for num_heads in sorted(supported_heads.intersection(tp_heads or ())):
@@ -684,6 +686,8 @@ def warmup_fused_dsv4_dspark_attention(block_size: int, eps: float, num_heads: i
                 start_pos,
                 eps,
             )
+            if get_sm_version() == 103 and block_size in (3, 5):
+                _compile_dspark_rmsnorm_rope_draft_block(block_size, eps, True)
             draft_block = cute_dsl_dspark_rmsnorm_rope_draft_block(
                 block_x,
                 weight,

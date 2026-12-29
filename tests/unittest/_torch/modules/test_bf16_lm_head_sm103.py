@@ -108,6 +108,7 @@ def test_sm103_bf16_lm_head_verify_graph(monkeypatch: pytest.MonkeyPatch) -> Non
     attn = SimpleNamespace(num_seqs=1, num_contexts=0)
     spec = SimpleNamespace(
         runtime_draft_len=5,
+        draft_tokens=None,
         gather_ids=torch.arange(6, device="cuda"),
         is_ragged_verify=False,
         is_cuda_graph=True,
@@ -134,9 +135,14 @@ def test_sm103_bf16_lm_head_verify_graph(monkeypatch: pytest.MonkeyPatch) -> Non
     def verify() -> torch.Tensor:
         logits, sharded = SpecDecOneEngineForCausalLM._verify_logits(model, x, attn, spec)
         assert not sharded and logits.shape == (6, 0)
-        tokens = worker._fused_target_tokens
-        assert tokens is not None
-        return tokens
+        if spec.is_all_greedy_sample:
+            assert worker._pending_argmax_keys is not None
+        else:
+            assert worker._fused_target_tokens is not None
+        accepted, _ = worker._fused_accept(logits, attn, spec)
+        assert worker._pending_argmax_keys is None
+        assert worker._fused_target_tokens is None
+        return accepted.flatten().long()
 
     verify()
     graph = torch.cuda.CUDAGraph()
@@ -145,9 +151,12 @@ def test_sm103_bf16_lm_head_verify_graph(monkeypatch: pytest.MonkeyPatch) -> Non
         with torch.cuda.graph(graph):
             tokens = verify()
     assert len(calls) == 2
-    x.random_(-3, 4, generator=rng)
-    graph.replay()
-    assert torch.equal(tokens, (x @ head.weight.T).argmax(-1))
+    for _ in range(2):
+        x.random_(-3, 4, generator=rng)
+        graph.replay()
+        assert torch.equal(tokens, (x @ head.weight.T).argmax(-1))
+        assert worker._fused_target_keys is not None
+        assert not worker._fused_target_keys[:6].any()
     spec.is_all_greedy_sample = False
     spec.is_all_temperature_only = True
     verify()

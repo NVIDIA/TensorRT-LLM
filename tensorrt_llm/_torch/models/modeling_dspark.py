@@ -797,9 +797,11 @@ def dspark_attention_forward_batched(
     block_tables: Optional[torch.Tensor] = None,
     capacities: Optional[torch.Tensor] = None,
     mxfp8: "DSparkMXFP8Projections | None" = None,
+    wqkv: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Batched, CUDA-graph-safe captured-context DSpark draft attention.
 
+    The optional BF16 weight ``wqkv [1792, 5120]`` concatenates the query and KV projections.
     This path belongs to the embedded DeepSeek-V4-Pro draft. Standalone DSpark
     drafters (including Kimi-K3-DSpark) use the DFlash paged-KV decode instead.
 
@@ -870,6 +872,7 @@ def dspark_attention_forward_batched(
     main = torch.cuda.current_stream() if on_gpu else None
     side = private_stream(x.device.index, "dspark_attn_kv") if on_gpu else None
     rows = g * block
+    joint_qkv = False
     if mxfp8 is not None:
         from ..attention.backends.sparse.csa2.projection import mxfp8_quantize_rows, rms_norm_mxfp8
 
@@ -889,13 +892,29 @@ def dspark_attention_forward_batched(
         q = _mxfp8_gemm(q_act, mxfp8.wq_b).view(g, block, n_heads, head_dim)
     else:
         if qkv_proj is None:
+            # Other row counts can select different split-K reductions for the two projections.
+            joint_qkv = (
+                wqkv is not None
+                and on_gpu
+                and get_sm_version() == 103
+                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and block in (3, 5)
+                and rows in (3, 5, 48, 384, 768, 1536)
+                and x.is_contiguous()
+                and x.dtype == torch.bfloat16
+            )
             if side is not None:
                 side.wait_stream(main)
             with torch.cuda.stream(side) if on_gpu else nullcontext():
                 # Keep these GEMM outputs live for the RMSNorm/RoPE kernels.
                 main_kv_input = F.linear(main_x, wkv)
-                block_kv_input = F.linear(x, wkv)
-            q_latent = F.linear(x, wq_a)
+                if not joint_qkv:
+                    block_kv_input = F.linear(x, wkv)
+            if joint_qkv and wqkv is not None:
+                q_latent, block_kv_input = F.linear(x, wqkv).split((1280, 512), dim=-1)
+                side.wait_stream(main)
+            else:
+                q_latent = F.linear(x, wq_a)
         else:
             # One fused q_a + wkv projection; the K/V half reads its output.
             q_latent, block_kv_input, main_kv_input = _qkv_projections(
@@ -963,8 +982,7 @@ def dspark_attention_forward_batched(
                 slots, start_pos, valid_len, window_size
             )
         with torch.cuda.stream(side) if on_gpu else nullcontext():
-            # The preparation kernels consume compact rows; fused QKV projections
-            # return strided views into the shared projection output.
+            # The draft kernel can read the KV slice of a fused projection on SM103.
             if block_tables is None:
                 cute_dsl_dspark_rmsnorm_rope_cache_write(
                     main_kv_input.contiguous(),
@@ -987,7 +1005,7 @@ def dspark_attention_forward_batched(
                     eps,
                 )
             draft_block = cute_dsl_dspark_rmsnorm_rope_draft_block(
-                block_kv_input.contiguous(),
+                block_kv_input if joint_qkv else block_kv_input.contiguous(),
                 kv_norm_w,
                 block_rope_freqs,
                 eps,
@@ -1962,6 +1980,13 @@ class CompactTPArgmax:
                 (batch, markov.markov_rank), device=base.device, dtype=torch.bfloat16
             )
             tp_argmax.masked_embedding(previous, self._w1, latent)
+            # Write each proposal directly to its column and omit the final stack.
+            direct = (
+                block_size > 1
+                and get_sm_version() == 103
+                and torch.cuda.get_device_capability(base.device) == (10, 3)
+            )
+            output = base.new_empty((batch, block_size), dtype=torch.int64) if direct else None
             sampled = []
             for step in range(block_size):
                 bias = F.linear(latent, self._w2)
@@ -1969,7 +1994,11 @@ class CompactTPArgmax:
                 tp_argmax.local_candidates(base[:, step], bias, offset, vocab, packet)
                 # Rank-major output avoids a post-collective column concatenation.
                 gathered = packet if ranks == 1 else allgather(packet, head.mapping, dim=0)
-                previous = torch.empty((batch,), device=base.device, dtype=torch.int64)
+                previous = (
+                    output[:, step]
+                    if output is not None
+                    else torch.empty((batch,), device=base.device, dtype=torch.int64)
+                )
                 # The current-stream GEMM has consumed latent before the next
                 # selected embedding overwrites it. The last step only needs IDs.
                 tp_argmax.global_argmax(
@@ -1979,8 +2008,9 @@ class CompactTPArgmax:
                     embedding_weight=self._w1 if step + 1 < block_size else None,
                     embedding_output=latent if step + 1 < block_size else None,
                 )
-                sampled.append(previous)
-            tokens = torch.stack(sampled, dim=1)
+                if output is None:
+                    sampled.append(previous)
+            tokens = output if output is not None else torch.stack(sampled, dim=1)
             if not capturing:
                 self._warmed_shapes.add(warmup_key)
             return tokens
@@ -2218,6 +2248,7 @@ class DSv4DSparkBlock(DeepseekV4DecoderLayer):
     """
 
     _dspark_attn: _DSparkAttentionWeights
+    _dspark_wqkv: torch.Tensor | None = None
     uses_hc_head = True
 
     @staticmethod
@@ -3819,6 +3850,7 @@ class DSv4DSparkDraftModel(nn.Module):
                 capacities=page_capacities,
                 rope_metadata=rope_metadata,
                 mxfp8=getattr(stage, "_dspark_attn_mxfp8", None),
+                wqkv=getattr(stage, "_dspark_wqkv", None),
                 **stage._dspark_attn,
                 **self._attn_params,
             )
@@ -4510,6 +4542,24 @@ class DSv4DSparkDraftModel(nn.Module):
                 use_fused_qkv_input_projection=False,
                 use_fused_q_input_projection=False,
             )
+            stage._dspark_wqkv = None
+            query = stage._dspark_attn["wq_a"]
+            kv = stage._dspark_attn["wkv"]
+            if (
+                query is not None
+                and query.is_cuda
+                and query.shape == (1280, 5120)
+                and kv is not None
+                and kv.shape == (512, 5120)
+                and query.dtype == kv.dtype == torch.bfloat16
+                and get_sm_version() == 103
+                and torch.cuda.get_device_capability(query.device) == (10, 3)
+                and self.block_size in (3, 5)
+                and not self._tp_attention_ready
+                and stage._dspark_attn_mxfp8 is None
+            ):
+                stage._dspark_wqkv = torch.cat((query, kv))
+                stage._dspark_attn["wq_a"] = stage._dspark_wqkv[:1280]
         self._context_wkv_fp8 = None
         self._pack_backfill_wkv_weights()
         self._cache_fp8_prep_weights(weights)
