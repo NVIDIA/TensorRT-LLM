@@ -660,6 +660,7 @@ def test_rejection_retains_request_local_bonus_distribution(
         metadata.use_rejection_sampling = True
         metadata.is_all_greedy_sample = False
         metadata.draft_probs = slot_probs
+        metadata.draft_prob_lens = None
         metadata.draft_probs_vocab_size = metadata.draft_probs_last_dim = stored_vocab
         metadata.full_draft_probs = scratch
         metadata.d2t_target_indices = None

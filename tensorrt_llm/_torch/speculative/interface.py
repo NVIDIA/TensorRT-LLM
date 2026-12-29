@@ -75,6 +75,8 @@ from .fused_accept import (MAX_DRAFT_LEN, fused_strict_accept,
                            sample_and_strict_accept)
 from .greedy_argmax import greedy_argmax
 from .received_proposals import fixed_rows_onehot
+from .sampler_rows import (fill_padding_rows_, gather_slot_rows,
+                           scatter_slot_rows_)
 from .spec_tail_kernels import strict_accept
 from .target_logprobs import publish_target_logprobs
 from .vocab_parallel import (VocabParallelHead, VocabShardedLogits,
@@ -250,9 +252,9 @@ def set_chain_speculative_sampling_override(
 # ``col0_value`` when that is not None), leaves the other rows untouched, and
 # returns ``rows``, or None (the stock masked fills then run). The padding rows
 # get exactly the stock fills' values. _zero_padding_rows hands it a copy of
-# the logits, so the caller's logits stay unchanged as with the stock
-# out-of-place fill; _uniform_padding_probs hands it the probs it fills in
-# place. None (the default) keeps the stock fills.
+# the logits, so the caller's logits stay unchanged; _uniform_padding_probs
+# hands it the probs it fills in place. None (the default) keeps the stock
+# fills.
 _PaddingFillOverride = Callable[
     [torch.Tensor, torch.Tensor, float, Optional[float]],
     Optional[torch.Tensor]]
@@ -3809,10 +3811,12 @@ class SpecWorkerBase(nn.Module, ABC):
                     draft_probs = None
                     slot_rows = (spec_metadata.draft_probs, gen_slot_ids,
                                  draft_len, stored_vocab)
+                    probs_fixed = False
                 else:
-                    draft_probs = spec_metadata.draft_probs[
-                        gen_slot_ids, :draft_len, :stored_vocab]
                     slot_rows = None
+                    draft_probs, probs_fixed = self._gather_draft_prob_rows(
+                        spec_metadata, gen_slot_ids, draft_tokens, stored_vocab,
+                        logits.shape[-1])
                 accepted = self._sample_and_accept_draft_tokens_rejection(
                     logits,
                     draft_tokens,
@@ -3820,12 +3824,38 @@ class SpecWorkerBase(nn.Module, ABC):
                     num_contexts,
                     batch_size,
                     spec_metadata,
-                    draft_probs_slot_rows=slot_rows)
+                    draft_probs_slot_rows=slot_rows,
+                    draft_probs_fixed=probs_fixed)
                 return self._commit_accepted_tokens(accepted, batch_size,
                                                     spec_metadata)
         accepted = self._sample_and_accept_draft_tokens_base(
             logits, draft_tokens, num_contexts, batch_size, spec_metadata)
         return self._commit_accepted_tokens(accepted, batch_size, spec_metadata)
+
+    @staticmethod
+    def _gather_draft_prob_rows(spec_metadata: "SpecMetadata",
+                                gen_slot_ids: torch.Tensor,
+                                draft_tokens: torch.Tensor, stored_vocab: int,
+                                target_vocab: int) -> tuple[torch.Tensor, bool]:
+        """The gen requests' stored proposals ``draft_probs[slots, :K, :V]``,
+        and whether their fixed positions already hold the point masses."""
+        draft_len = draft_tokens.shape[1]
+        prob_lens = spec_metadata.draft_prob_lens
+        # Only without vocabulary expansion or a ragged layout does the
+        # rejection step fix these same rows.
+        fix = (prob_lens is not None and stored_vocab == target_vocab
+               and not spec_metadata.is_ragged_verify)
+        gathered = gather_slot_rows(
+            spec_metadata.draft_probs,
+            gen_slot_ids,
+            draft_len,
+            stored_vocab,
+            tokens=draft_tokens.to(torch.int32).contiguous() if fix else None,
+            prob_lens=prob_lens if fix else None)
+        if gathered is not None:
+            return gathered, fix
+        return spec_metadata.draft_probs[
+            gen_slot_ids, :draft_len, :stored_vocab], False
 
     def _commit_accepted_tokens(
             self, accepted: tuple[torch.Tensor, torch.Tensor], batch_size: int,
@@ -4092,7 +4122,9 @@ class SpecWorkerBase(nn.Module, ABC):
             packed_verify: use the ragged verification lengths for target logits;
                 draft-step logits retain their uniform layout.
         Returns:
-            ``logits`` with the padding requests' rows zeroed.
+            ``logits`` with the padding requests' rows zeroed: the caller's
+            tensor where the row kernel takes it (no consumer reads a padding
+            row), else a copy.
         """
         is_padding = SpecWorkerBase._padding_row_mask(
             spec_metadata,
@@ -4109,6 +4141,10 @@ class SpecWorkerBase(nn.Module, ABC):
                 _PADDING_ONEHOT_LOGIT if _CHEAP_PADDING_ROWS else None)
             if filled is not None:
                 return filled
+        elif fill_padding_rows_(
+                logits, is_padding, 0.0,
+                _PADDING_ONEHOT_LOGIT if _CHEAP_PADDING_ROWS else None):
+            return logits
         logits = logits.masked_fill(is_padding.unsqueeze(-1), 0.0)
         if _CHEAP_PADDING_ROWS:
             logits[:, 0].masked_fill_(is_padding, _PADDING_ONEHOT_LOGIT)
@@ -4139,8 +4175,12 @@ class SpecWorkerBase(nn.Module, ABC):
             packed_verify=packed_verify)
         if is_padding is not None:
             value = 1.0 / probs.shape[-1]
-            if (_PADDING_FILL_OVERRIDE is None or _PADDING_FILL_OVERRIDE(
-                    probs, is_padding, value, None) is None):
+            if _PADDING_FILL_OVERRIDE is not None:
+                filled = _PADDING_FILL_OVERRIDE(probs, is_padding, value,
+                                                None) is not None
+            else:
+                filled = fill_padding_rows_(probs, is_padding, value)
+            if not filled:
                 probs.masked_fill_(is_padding.unsqueeze(-1), value)
         return probs
 
@@ -4372,6 +4412,7 @@ class SpecWorkerBase(nn.Module, ABC):
         batch_size: int,
         spec_metadata,
         draft_probs_slot_rows: Optional[tuple] = None,
+        draft_probs_fixed: bool = False,
     ):
         """
         Rejection-sampling acceptance for one-model speculative decoding.
@@ -4385,6 +4426,8 @@ class SpecWorkerBase(nn.Module, ABC):
         Per-token sampling-parameter tensors (`temperatures / top_ks / top_ps / min_ps`)
         are laid out as `[ctx (1 each), gen (draft_len+1 each)]`, matching the
         logits layout, so slicing is symmetric for both subsets.
+        ``draft_probs_fixed`` says the gathered ``draft_probs`` already carry the
+        point masses of the positions past each request's proposal length.
         """
         device = logits.device
         vocab_size = logits.shape[-1]
@@ -4553,7 +4596,7 @@ class SpecWorkerBase(nn.Module, ABC):
                                         verify_lens=draft_lens)
 
             full_draft_tokens = draft_tokens.to(torch.int32).contiguous()
-            if prob_lens is not None:
+            if prob_lens is not None and not draft_probs_fixed:
                 # Received IDs and unwritten suffixes are fixed proposals. Select
                 # them after vocabulary expansion because a submitted target ID
                 # can be absent from the draft vocabulary. Keep reusable rows intact.
@@ -4968,7 +5011,8 @@ class SpecWorkerBase(nn.Module, ABC):
     def _store_block_draft_probs(draft_probs, slot_ids, probs) -> None:
         """Store each request's block proposal at its stable slot."""
         _, K, vocab = probs.shape
-        draft_probs[slot_ids, :K, :vocab] = probs
+        if not scatter_slot_rows_(draft_probs, slot_ids, probs):
+            draft_probs[slot_ids, :K, :vocab] = probs
 
     def _block_sampling_params(self, spec_metadata: "SpecMetadata",
                                num_contexts: int, batch_size: int, K: int):

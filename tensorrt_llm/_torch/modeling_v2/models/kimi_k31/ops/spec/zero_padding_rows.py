@@ -31,8 +31,8 @@ class K31ZeroPaddingRows(OpWrapper):
     in place: the rows of every request whose slot is the dummy slot row (a CUDA-graph padding request) set to zero,
     every other row untouched; returns ``logits``.
 
-    The engine method returns ``logits.masked_fill(mask, 0.0)``, a new tensor (a copy of every row, then a pass
-    over every element); this writes the padding requests' rows only, so the readers of the result (the target
+    The engine method zeroes these rows in the caller's tensor where its row kernel takes it, else it returns a
+    ``masked_fill`` copy; this writes the padding requests' rows only, so the readers of the result (the target
     probabilities, the greedy verification) see the same values. The caller's ``logits`` tensor itself changes in
     those rows: zeros instead of what the padding requests' uninitialized state produced.
 
