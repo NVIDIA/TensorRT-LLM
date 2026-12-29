@@ -1762,6 +1762,7 @@ def test_late_registration_waits_for_traffic_only_on_a_disaggregated_context_ser
     monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
     for backend, role, measured, waits in (
         ("NIXL", "context", object(), True),
+        ("NIXL", None, object(), True),  # a context server without a role hint
         ("NIXL", "generation", object(), False),
         (None, "context", object(), False),
         ("NIXL", "context", None, None),  # a fixed or AUTO donor: no gate

@@ -74,12 +74,12 @@ from ..speculative import (get_num_extra_kv_tokens, get_spec_drafter,
                            get_spec_resource_manager,
                            should_use_separate_draft_kv_cache)
 from ..virtual_memory import scope as virtual_memory_scope
-from ._util import (KvCacheCreator, _adjust_torch_mem_fraction, _disagg_role,
+from ._util import (KvCacheCreator, _adjust_torch_mem_fraction,
                     create_py_executor_instance, create_py_executor_resources,
                     instantiate_sampler, is_agg_helix, is_disagg_enabled,
                     is_mla, kv_cache_manager_v2_incompatible_features)
-from .config_utils import (is_decode_only, is_minimax_m3,
-                           resolve_cache_transceiver_config,
+from .config_utils import (configured_disagg_role, is_decode_only,
+                           is_minimax_m3, resolve_cache_transceiver_config,
                            uses_fp4_mla_attention, uses_vswa_kv_cache_layout)
 from .connectors.kv_cache_connector import (KvCacheConnectorManager,
                                             KvCacheConnectorScheduler)
@@ -2390,11 +2390,12 @@ def _register_store_host_donor_late(py_executor: PyExecutor,
     """
     py_executor.store_host_donor = donor
     if getattr(donor, "measured", None) is not None:
-        # A disaggregated context server lends once serving began.
+        # A disaggregated server lends once serving began, unless it is known
+        # to generate: a context server may start without a role hint.
         llm_args = py_executor.llm_args
         donor.wait_traffic = (is_disagg_enabled(
-            getattr(llm_args, "cache_transceiver_config", None))
-                              and _disagg_role(llm_args) == "context")
+            getattr(llm_args, "cache_transceiver_config", None)) and
+                              configured_disagg_role(llm_args) != "generation")
         donor.traffic_probe = lambda: py_executor.num_fetch_requests > 0
     _fleet_vote(dist, donor.wait_startup)
     _share_egm_stop(donor, dist)
