@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # ruff: noqa: E501  (long lines in the kernel source below)
 """SM107 5-CTA NVRTC MoE-finalize MNNVL one-shot Lamport all-reduce + mHC boundary of the TP16 decode; it
-reads earlier grids' outputs before its PDL wait, so its primary must release dependents only after its own wait."""
+reads earlier grids' outputs before its PDL wait, so its primary must release dependents only after its own wait.
+SM103 runs it on the six-row workspaces (``MnnvlLamportAllReduce.enable_sm103_six_rows``) and waits before it reads
+any input."""
 
 from __future__ import annotations
 
@@ -16,6 +18,8 @@ import torch
 
 from tensorrt_llm._utils import get_sm_version
 
+from ..arch_source import arch_source
+
 #: 5 CTAs per token row (one cluster)
 K_CTAS = 5
 #: the most token rows one launch takes (the routing tables' decode rows)
@@ -28,6 +32,7 @@ def _cuda_home() -> str:
     return os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH") or "/usr/local/cuda"
 
 
+# SM103 compiles its `//@sm103` lines (no hand-over warp), other GPUs the rest (`arch_source`).
 _KERNEL_SRC = r"""
 typedef unsigned char uint8_t;
 typedef unsigned short uint16_t;
@@ -39,10 +44,15 @@ typedef long long int64_t;
 #define K_VECS 640
 #define K_BLK (K_VECS / K_CTAS)
 #define K_WARPS (K_BLK / 32)
+//@sm103
+// 16 ranks: 3 CTAs per SM (a 170-register cap) for the 16 slices in flight at once (R16_INFLIGHT).
+#define K_LB_MIN ((NRANKS == 16) ? 3 : ((K_CTAS == 5) ? 4 : 3))
+//@else
 // the K_BLK token threads and the hand-over warp
 #define K_THREADS (K_BLK + 32)
 // 16 ranks: 2 CTAs per SM (a 204-register cap) for the 16 slices in flight at once (R16_INFLIGHT).
 #define K_LB_MIN ((NRANKS == 16) ? 2 : 3)
+//@end
 #ifndef R16_INFLIGHT
 #define R16_INFLIGHT 16
 #endif
@@ -441,7 +451,11 @@ __device__ __forceinline__ void do_clear_dirty(
     }
 }
 
+//@sm103
+extern "C" __global__ __launch_bounds__(K_BLK, K_LB_MIN)
+//@else
 extern "C" __global__ __launch_bounds__(K_THREADS, K_LB_MIN)
+//@end
 __cluster_dims__(K_CTAS, 1, 1)
 void rsar_sm107_kernel(
     const uint8_t* __restrict__ Fc2,
@@ -482,6 +496,19 @@ void rsar_sm107_kernel(
     // Split non-blocking cluster arrive at top; cluster wait deferred until DSMEM st.async.
     cluster_arrive_relaxed();
 
+//@sm103
+#if K_TOP_WAIT && __CUDA_ARCH__ == 1030
+    // SM103: the FC2 forms in front of this launch do not promise that earlier grids completed; wait first.
+    pdl_wait();
+#endif
+    const uint64_t own = (uint64_t)gTable[0];
+    const uint64_t mcast = (uint64_t)gTable[1];
+    const uint64_t flags = (uint64_t)gTable[2];
+    const int64_t tot16 = (int64_t)M * K_VECS;
+    const int64_t idx16 = (int64_t)tok * K_VECS + vi;
+
+    // Loads of immutable norm weight and already-completed residual streams (L2::evict_first), pre-PDL on SM107.
+//@else
     const uint64_t own = (uint64_t)gTable[0];
     const uint64_t mcast = (uint64_t)gTable[1];
     const uint64_t flags = (uint64_t)gTable[2];
@@ -511,6 +538,7 @@ void rsar_sm107_kernel(
     const int64_t idx16 = (int64_t)tok * K_VECS + vi;
 
     // Pre-PDL loads of immutable norm weight and already-completed residual streams (L2::evict_first).
+//@end
     const uint4 w_bf = ldg_v4_nc(W + col_b);
     const uint64_t pol_first = evict_first_pol();
     const uint4 r0 = ldg_v4_l2(res_tok + 0LL * (K_HIDDEN * 2LL) + col_b, pol_first);
@@ -518,7 +546,11 @@ void rsar_sm107_kernel(
     const uint4 r2 = ldg_v4_l2(res_tok + 2LL * (K_HIDDEN * 2LL) + col_b, pol_first);
     const uint4 r3 = ldg_v4_l2(res_tok + 3LL * (K_HIDDEN * 2LL) + col_b, pol_first);
 
+//@sm103
+    // L2-coherent routing loads, pre-PDL on SM107 (identical to live C9 c9_early_route: Router completes before FC1->FC2).
+//@else
     // Pre-PDL L2-coherent routing loads (identical to live C9 c9_early_route: Router completes before FC1->FC2).
+//@end
     const int ik = tok * TOPK;
 #if SCALE_BF16
     const int p0 = ld_rel_gpu_s32(Perm + ik + 0); const float w0 = ld_rel_gpu_bf16_scale(Scales, ik + 0);
@@ -531,6 +563,12 @@ void rsar_sm107_kernel(
 #endif
 #endif
 
+//@sm103
+#if K_TOP_WAIT && __CUDA_ARCH__ != 1030
+    pdl_wait();
+#endif
+    asm volatile("" : "+l"(Fc2), "+l"(Scales), "+l"(Perm), "+l"(Shared), "+l"(Post), "+l"(Comb), "+l"(Pre) :: "memory");
+//@else
 #if K_TOP_WAIT
     pdl_wait();
 #endif
@@ -540,6 +578,7 @@ void rsar_sm107_kernel(
     const uint4 f0 = ld_rel_gpu_v4_u32(flags);
     const uint4 f1 = ld_rel_gpu_v4_u32(flags + 16ULL);
     bar_arrive_1(K_THREADS);
+//@end
 
 #if !SCALE_BF16
     const int p0 = ld_ca_s32_post(Perm + ik + 0); const float w0 = ld_ca_scale_post(Scales, ik + 0);
@@ -602,6 +641,9 @@ void rsar_sm107_kernel(
 #else
     const uint4 shv = ldg_v4_ca_post(Shared + tok_hb + col_b);
 #endif
+//@sm103
+    const uint4 f0 = ld_rel_gpu_v4_u32(flags);
+//@end
 
 #if USE_PDL
     // Pre-push launch_dependents lets QKV-A & TC_V3=1 start pre-PDL weight preloads immediately.
@@ -642,6 +684,26 @@ void rsar_sm107_kernel(
     if (p5 >= 0) stg_v4_na(fa5, K_FC2_SENT);
 #endif
 #endif
+//@sm103
+
+    // NVSwitch5 2-tray flight shadow: flags[4..7], lock-free warp-0 handover, coefs, 256-bit v8 clear.
+    const uint4 f1 = ld_rel_gpu_v4_u32(flags + 16ULL);
+    if (tid >= 32) bar_arrive_1(K_BLK);
+    if (tid < 32) {
+        bar_sync_1(K_BLK);
+        if (tid == 0) {
+            const uint32_t prior = atom_acq_rel_add(flags + 32ULL, 1u);
+            if (prior == (uint32_t)(M * K_CTAS - 1)) {
+                const uint32_t nxt = (cur == 2u) ? 0u : (cur + 1u);
+                st_u32(flags + 12ULL, 1u);
+                stg_v4(flags + 16ULL, (uint32_t)(M * K_HIDDEN * NRANKS * 2), 0u, 0u, 0u);
+                st_u32(flags + 32ULL, 0u);
+                fence_acq_rel_gpu();
+                st_v2_u32(flags + 0ULL, nxt, cur);
+            }
+        }
+    }
+//@end
 
 #if K_LATE_WAIT
     // the Lamport form waits after the publish: coefficients, ring clear and stores to allocator memory follow it
@@ -892,9 +954,11 @@ def _compile(
                 raise RuntimeError(f"rsar CUDA/NVRTC error: {err}")
             return res[1] if len(res) == 2 else res[1:]
 
-        prog = _ck(nvrtc.nvrtcCreateProgram(_KERNEL_SRC.encode(), b"rsar.cu", 0, [], []))
+        sm = get_sm_version()
+        src = arch_source(_KERNEL_SRC, sm)
+        prog = _ck(nvrtc.nvrtcCreateProgram(src.encode(), b"rsar.cu", 0, [], []))
         opts = [
-            b"--gpu-architecture=sm_107a",
+            f"--gpu-architecture=sm_{sm}a".encode(),
             b"--std=c++17",
             f"--include-path={_cuda_home()}/include".encode(),
             f"-DK_CTAS={K_CTAS}".encode(),
@@ -927,7 +991,8 @@ def _compile(
 
 def rsar_fits(nranks: int, hidden: int, topk: int) -> bool:
     """Whether the kernel serves a group of `nranks` ranks at `hidden` with `topk` routed slots (setup-free, shapes and
-    device only): SM107, 8 or 16 ranks, hidden 5120, top-3 (the draft) or top-6 (the target)."""
+    device only): SM107, 8 or 16 ranks, hidden 5120, top-3 (the draft) or top-6 (the target). SM103 takes it on the
+    six-row workspaces only."""
     return (
         get_sm_version() == 107
         and int(nranks) in (8, 16)
@@ -1005,7 +1070,9 @@ def rsar_forward(
     ]
     cfg = cu.CUlaunchConfig()
     cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = int(m) * K_CTAS, 1, 1
-    cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = 640 // K_CTAS + 32, 1, 1
+    # the token threads, then (except on SM103) the hand-over warp
+    threads = 640 // K_CTAS if get_sm_version() == 103 else 640 // K_CTAS + 32
+    cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = threads, 1, 1
     cfg.sharedMemBytes = 0
     cfg.hStream = cu.CUstream(torch.cuda.current_stream().cuda_stream)
     if use_pdl:

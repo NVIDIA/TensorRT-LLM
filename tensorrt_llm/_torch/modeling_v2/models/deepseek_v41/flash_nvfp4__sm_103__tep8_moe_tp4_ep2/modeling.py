@@ -1768,6 +1768,14 @@ class ModelingV2Core(DecoderModel):
             model_config.max_num_tokens, self.decoder_replay_window, self.ced_kv_precompute
         )
 
+    def _configure_mhc_boundaries(self, lamport, attn_lamport) -> None:
+        """At load, before any capture: an SM103 generation server whose decode graphs run six rows takes the six-row
+        MoE-finalize (rsar) and deferred O-B (obar) boundary kernels on the fabric workspace of its TP8 group."""
+        if not (self.sm103 and self.generation_role and self.six_rows):
+            return
+        if lamport is attn_lamport and lamport.mnnvl and lamport.nranks == 8:
+            lamport.enable_sm103_six_rows()
+
     def serve_images(self) -> None:
         """Called by the image model (`DeepseekV41ImageModel`) before the weights load: allocate `gate_bias_vl`."""
         self.serves_images = True
@@ -1812,6 +1820,7 @@ class ModelingV2Core(DecoderModel):
                 f"{'missing' if self.ll_gather is None else 'set up'}; the split boundaries and the Engram gathers run "
                 "on IPC or MNNVL peer memory)"
             )
+        self._configure_mhc_boundaries(lamport, attn_lamport)
         moe = self.layers[0].moe
         dim = self.layers[0].dim
         # One Lamport FC2 buffer for all layers (they run one at a time), made before any capture where rsar polls it

@@ -73,7 +73,7 @@ def _ob_projected(ob: ObUnprojected) -> torch.Tensor:
 
 
 def _fused_ob(x, lamport) -> bool:
-    """Whether the boundary projects `x` in SM107's fused O-B launch (O-B K over 4 warps)."""
+    """Whether the boundary projects `x` in the fused O-B launch (obar: SM107, or an SM103 six-row workspace)."""
     from tensorrt_llm._torch.kernels.blackwell.mhc import obar_sm107
 
     return (

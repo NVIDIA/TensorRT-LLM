@@ -1,8 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # ruff: noqa: E501  (long lines in the kernel source below)
-"""SM107 fused O-B + MNNVL one-shot all-reduce + mHC boundary (obar) of the tep8 decode (1..6 rows, 2, 4 or 8 ranks);
-the O-B sums K over 4 warps and reads only weights before its PDL wait."""
+"""Fused O-B + MNNVL one-shot all-reduce + mHC boundary (obar) of the tep8 decode (1..6 rows, 2, 4 or 8 ranks) on SM107,
+and on SM103 on the six-row workspaces (``MnnvlLamportAllReduce.enable_sm103_six_rows``); the O-B sums K over 4 warps
+on SM107 and 2 on SM103 and reads only weights before its PDL wait (the SM103 eight-rank NVFP4 build also converts them
+to BF16 there, the same bits)."""
 
 from __future__ import annotations
 
@@ -13,6 +15,7 @@ import torch
 
 from tensorrt_llm._utils import get_sm_version
 
+from ..arch_source import arch_source
 from ..lowm_decode_sm107 import DECODE_CHAIN_SMEM_CARVEOUT
 
 #: rows of one launch; 7 and 8 rows keep the CuTe DSL boundary
@@ -31,15 +34,30 @@ typedef long long int64_t;
 typedef unsigned long long uint64_t;
 """
 
+# SM103 compiles its `//@sm103` lines (one 8-column group per warp), other GPUs the rest (`arch_source`).
 _OBAR_SRC = (
     _TYPES
     + r"""
 
 constexpr int kHidden = 5120;
 constexpr int kK = 1024;
+//@sm103
+// The O-B role's K split: OBAR_K_WARPS warps (NVRTC -D; default 4) of 64-wide chunks per 8-column group.
+#ifndef OBAR_K_WARPS
+#define OBAR_K_WARPS 4
+#endif
+constexpr int kObKWarps = OBAR_K_WARPS;
+constexpr int kObKChunks = kK / (64 * kObKWarps);
+// OBAR_PRE_DQ=1 (NVRTC -D; default 0): the O-B role converts its weight fragments (E4M3 x UE8M0 -> BF16) before the
+// dependency wait instead of after it.
+#ifndef OBAR_PRE_DQ
+#define OBAR_PRE_DQ 0
+#endif
+//@else
 // The O-B role's K split: 4 warps of 4 chunks of 64 per 8-column group.
 constexpr int kObKWarps = 4;
 constexpr int kObKChunks = kK / (64 * kObKWarps);
+//@end
 constexpr int kVecsPerRow = kHidden / 8;     // 640
 static_assert((kVecsPerRow & 1) == 0, "kVecsPerRow must be even for 256-bit v8 dirty clear");
 constexpr int kSfKTiles = (kK / 32 + 3) / 4; // 8 for K=1024
@@ -423,6 +441,13 @@ __device__ __forceinline__ void run_ob_role_sm107(
     const ObArSm107Args& a, int bid, int tid, int warp, int lane,
     uint32_t& s_step, float* s_red_raw)
 {
+//@sm103
+    constexpr int kColsG = 8;
+    constexpr int kRowTiles = (ROW_MODE == 2) ? 2 : 1;
+    constexpr bool kNeedHi = (ROW_MODE >= 1);
+    constexpr int kRowsPad = (ROW_MODE == 0) ? 8 : (ROW_MODE == 1 ? 16 : 24);
+    constexpr int kGroups = (OB_CTAS == 128) ? 5 : 4;
+//@else
     static_assert(ROW_MODE == 0, "the latent's rows are one 8-token MMA tile");
     static_assert(OB_CTAS == 160, "four 8-column groups per CTA");
     constexpr int kColsG = 8;
@@ -430,6 +455,7 @@ __device__ __forceinline__ void run_ob_role_sm107(
     // Each of warps 0-7 runs one MMA chain over its K quarter for a pair of 8-column groups: the weights are the
     // m16n8k16 A operand (rows r and r + 8: column r of either group), the latent rows the B operand (column n: token n).
     constexpr int kGroups = 4;
+//@end
     const int tile0 = bid * kGroups;
 
     auto s_red = [&](int g, int kw_i, int r_i, int c_i) -> float& {
@@ -438,6 +464,117 @@ __device__ __forceinline__ void run_ob_role_sm107(
 
     const int r = lane >> 2;
     const int q = lane & 3;
+//@sm103
+    const int group = warp / kObKWarps;
+    const int kw = warp % kObKWarps;
+    const int k_warp0 = kw * (kK / kObKWarps);
+    const int M = a.M;
+    const bool ob_active = (group < kGroups);
+
+    uint4 b[kObKChunks];
+    uint32_t s2[kObKChunks];
+    if (ob_active) {
+        const int b_row = (tile0 + group) * 8 + r;
+        #pragma unroll
+        for (int c = 0; c < kObKChunks; ++c) {
+            const int k0 = k_warp0 + c * 64 + 16 * q;
+            b[c] = ldg_v4_cs(a.B + static_cast<int64_t>(b_row) * kK + k0);
+            s2[c] = load_ue8m0_s2<SCALE_SWIZZLED>(a.S, b_row, k0);
+        }
+    }
+#if OBAR_PRE_DQ
+    // The weights and their scales are load-time constants (already loaded above): convert them while the
+    // predecessor (O-A) still runs. The same fp8x4_to_bf16x4_s2 on the same values as below, so the MMA operands
+    // and everything after them are the same bits; only when the conversions run moves.
+    uint32_t wq0[kObKChunks][4], wq1[kObKChunks][4];
+    // ptxas sinks the conversions to their MMAs (after the wait) unless the wait depends on them: `pin` folds every
+    // converted word into bit 0, which is ORed with `a.flags` bit 0 -- always 1 (the reserved bit `obar_forward` sets)
+    // -- so the wait runs exactly when `use_pdl` asks for it.
+    uint32_t pin = 0u;
+    if (ob_active) {
+        #pragma unroll
+        for (int c = 0; c < kObKChunks; ++c) {
+            const uint32_t raw[4] = {b[c].x, b[c].y, b[c].z, b[c].w};
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                fp8x4_to_bf16x4_s2(raw[j], s2[c], wq0[c][j], wq1[c][j]);
+                pin ^= wq0[c][j] ^ wq1[c][j];
+            }
+        }
+    }
+    if (a.use_pdl && (((pin | static_cast<uint32_t>(a.flags)) & 1u) != 0u)) pdl_wait();
+#else
+    if (a.use_pdl) pdl_wait();
+#endif
+    if (tid == 0) s_step = ld_vol_u32(&a.state[0]);
+
+    if (ob_active) {
+        float acc0[kRowTiles], acc1[kRowTiles], acc2[kRowTiles], acc3[kRowTiles];
+        #pragma unroll
+        for (int t = 0; t < kRowTiles; ++t) {
+            acc0[t] = 0.0f; acc1[t] = 0.0f; acc2[t] = 0.0f; acc3[t] = 0.0f;
+        }
+        #pragma unroll
+        for (int c = 0; c < kObKChunks; ++c) {
+            const int k0 = k_warp0 + c * 64 + 16 * q;
+            uint32_t w0[4], w1[4];
+#if OBAR_PRE_DQ
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                w0[j] = wq0[c][j];
+                w1[j] = wq1[c][j];
+            }
+#else
+            const uint32_t raw[4] = {b[c].x, b[c].y, b[c].z, b[c].w};
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                fp8x4_to_bf16x4_s2(raw[j], s2[c], w0[j], w1[j]);
+            }
+#endif
+            #pragma unroll
+            for (int t = 0; t < kRowTiles; ++t) {
+                const int r_lo = 16 * t + r;
+                const int r_hi = 16 * t + r + 8;
+                uint4 al0{0, 0, 0, 0}, al1{0, 0, 0, 0};
+                uint4 ah0{0, 0, 0, 0}, ah1{0, 0, 0, 0};
+                if (r_lo < M) {
+                    const uint8_t* ap = a.A + (static_cast<int64_t>(r_lo) * kK + k0) * 2LL;
+                    ldg_v8_coherent(ap, al0, al1);
+                }
+                if constexpr (kNeedHi) {
+                    if (t == 0 && r_hi < M) {
+                        const uint8_t* ap = a.A + (static_cast<int64_t>(r_hi) * kK + k0) * 2LL;
+                        ldg_v8_coherent(ap, ah0, ah1);
+                    }
+                }
+                const uint32_t al[8] = {al0.x, al0.y, al0.z, al0.w, al1.x, al1.y, al1.z, al1.w};
+                const uint32_t ah[8] = {ah0.x, ah0.y, ah0.z, ah0.w, ah1.x, ah1.y, ah1.z, ah1.w};
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    mma_m16n8k16_bf16(
+                        acc0[t], acc1[t], acc2[t], acc3[t],
+                        al[2 * j], (kNeedHi && t == 0) ? ah[2 * j] : 0u,
+                        al[2 * j + 1], (kNeedHi && t == 0) ? ah[2 * j + 1] : 0u,
+                        w0[j], w1[j]);
+                }
+            }
+        }
+        #pragma unroll
+        for (int t = 0; t < kRowTiles; ++t) {
+            const int r_lo = 16 * t + r;
+            const int r_hi = 16 * t + r + 8;
+            if (r_lo < kRowsPad) {
+                s_red(group, kw, r_lo, 2 * q)     = acc0[t];
+                s_red(group, kw, r_lo, 2 * q + 1) = acc1[t];
+            }
+            if constexpr (kNeedHi) {
+                if (t == 0 && r_hi < kRowsPad) {
+                    s_red(group, kw, r_hi, 2 * q)     = acc2[t];
+                    s_red(group, kw, r_hi, 2 * q + 1) = acc3[t];
+                }
+            }
+        }
+//@else
     const int pair = warp / kObKWarps;
     const int kw = warp % kObKWarps;
     const int k_warp0 = kw * (kK / kObKWarps);
@@ -490,6 +627,7 @@ __device__ __forceinline__ void run_ob_role_sm107(
         s_red(2 * pair, kw, 2 * q + 1, r) = d1;
         s_red(2 * pair + 1, kw, 2 * q, r) = d2;
         s_red(2 * pair + 1, kw, 2 * q + 1, r) = d3;
+//@end
     }
 
     __syncthreads();
@@ -539,7 +677,11 @@ __cluster_dims__(CTAS, 1, 1)
 __global__ void obar_ll_sm107_kernel(const __grid_constant__ ObArSm107Args a) {
     constexpr int kTokThreads = 640 / CTAS;
     constexpr int kTokWarps = kTokThreads / 32;
+//@sm103
+    constexpr int kMaxGroups = (OB_CTAS == 128) ? 5 : 4;
+//@else
     constexpr int kMaxGroups = 4;
+//@end
     constexpr int kRowsPad = (ROW_MODE == 0) ? 8 : (ROW_MODE == 1 ? 16 : 24);
 
     const int tid = threadIdx.x;
@@ -704,6 +846,8 @@ assert ctypes.sizeof(_ObArArgs) == 160
 
 #: (O-B CTAs, CTAs per token, threads per CTA (the O-B chains use 8 of its 16 warps), row mode)
 _OB_CTAS, _TOK_CTAS, _BLOCK, _ROW_MODE = 160, 4, 512, 0
+#: SM103's O-B K warps per 8-column group: its SMs then hold the 160 O-B CTAs beside the token clusters in one wave
+_SM103_K_WARPS = 2
 #: launch flags: bit 0 reserved (always set), multimem stores (bit 3 clear)
 _FLAGS = 1
 
@@ -711,12 +855,18 @@ _CACHE: dict = {}
 _LOCK = threading.Lock()
 
 
+def _block() -> int:
+    """Threads per CTA: SM103's 4 column groups x `_SM103_K_WARPS` K warps, else `_BLOCK`."""
+    return 4 * 32 * _SM103_K_WARPS if get_sm_version() == 103 else _BLOCK
+
+
 def _name(nranks: int, quant_mode: int) -> str:
-    return f"obar_ll_sm107_kernel<{nranks}, {quant_mode}, false, {_OB_CTAS}, {_TOK_CTAS}, {_BLOCK}, {_ROW_MODE}>"
+    return f"obar_ll_sm107_kernel<{nranks}, {quant_mode}, false, {_OB_CTAS}, {_TOK_CTAS}, {_block()}, {_ROW_MODE}>"
 
 
 def _compile(dev_idx: int, nranks: int, quant_mode: int):
-    """The kernel instance for (device, ranks, quantized copy) compiled for sm_107a and loaded: (module, function)."""
+    """The kernel instance for (device, ranks, quantized copy) compiled for this GPU's architecture and loaded:
+    (module, function)."""
     key = (dev_idx, nranks, quant_mode)
     hit = _CACHE.get(key)
     if hit is not None:
@@ -729,14 +879,21 @@ def _compile(dev_idx: int, nranks: int, quant_mode: int):
         from cuda.bindings import nvrtc
 
         name = _name(nranks, quant_mode).encode()
-        err, prog = nvrtc.nvrtcCreateProgram(_OBAR_SRC.encode(), b"obar_sm107.cu", 0, [], [])
+        sm = get_sm_version()
+        src = arch_source(_OBAR_SRC, sm)
+        err, prog = nvrtc.nvrtcCreateProgram(src.encode(), b"obar_sm107.cu", 0, [], [])
         if err != nvrtc.nvrtcResult.NVRTC_SUCCESS:
             raise RuntimeError(f"obar_sm107: nvrtcCreateProgram failed: {err}")
         try:
             (err,) = nvrtc.nvrtcAddNameExpression(prog, name)
             if err != nvrtc.nvrtcResult.NVRTC_SUCCESS:
                 raise RuntimeError(f"obar_sm107: nvrtcAddNameExpression failed: {err}")
-            opts = [b"--gpu-architecture=sm_107a", b"--std=c++17", b"-lineinfo"]
+            opts = [f"--gpu-architecture=sm_{sm}a".encode(), b"--std=c++17", b"-lineinfo"]
+            if sm == 103:
+                opts.append(f"-DOBAR_K_WARPS={_SM103_K_WARPS}".encode())
+                if nranks == 8 and quant_mode == 2:
+                    # the six-row TP8 boundary: convert the O-B weights while the O-A projection produces the input
+                    opts.append(b"-DOBAR_PRE_DQ=1")
             (err,) = nvrtc.nvrtcCompileProgram(prog, len(opts), opts)
             if err != nvrtc.nvrtcResult.NVRTC_SUCCESS:
                 _, size = nvrtc.nvrtcGetProgramLogSize(prog)
@@ -759,20 +916,22 @@ def _compile(dev_idx: int, nranks: int, quant_mode: int):
             err, fn = cu.cuModuleGetFunction(mod, lowered)
             if err != cu.CUresult.CUDA_SUCCESS:
                 raise RuntimeError(f"obar_sm107: cuModuleGetFunction failed: {err}")
-            (err,) = cu.cuFuncSetAttribute(
-                fn,
-                cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
-                DECODE_CHAIN_SMEM_CARVEOUT,
-            )
-            if err != cu.CUresult.CUDA_SUCCESS:
-                raise RuntimeError(f"obar_sm107: cuFuncSetAttribute failed: {err}")
+            # SM107's decode chain shares one carveout; SM103's kernels keep the default
+            if sm != 103:
+                (err,) = cu.cuFuncSetAttribute(
+                    fn,
+                    cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                    DECODE_CHAIN_SMEM_CARVEOUT,
+                )
+                if err != cu.CUresult.CUDA_SUCCESS:
+                    raise RuntimeError(f"obar_sm107: cuFuncSetAttribute failed: {err}")
         _CACHE[key] = (mod, fn)
         return _CACHE[key]
 
 
 def obar_fits(nranks: int, hidden: int, k: int) -> bool:
     """Whether the kernel serves a fabric group of `nranks` ranks with an O-B of `hidden` x `k` (setup-free, shapes and
-    device only): SM107, 2, 4 or 8 ranks, the 5120 x 1024 O-B shard."""
+    device only): SM107, 2, 4 or 8 ranks, the 5120 x 1024 O-B shard. SM103 takes it on the six-row workspaces only."""
     return (
         get_sm_version() == 107
         and int(nranks) in (2, 4, 8)
@@ -838,7 +997,7 @@ def obar_forward(
     ptrs = (ctypes.c_void_p * 1)(ctypes.addressof(args))
     cfg = cu.CUlaunchConfig()
     cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = _OB_CTAS + _TOK_CTAS * m, 1, 1
-    cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = _BLOCK, 1, 1
+    cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = _block(), 1, 1
     cfg.sharedMemBytes = 0
     cfg.hStream = cu.CUstream(torch.cuda.current_stream(a_lat.device).cuda_stream)
     attrs = []

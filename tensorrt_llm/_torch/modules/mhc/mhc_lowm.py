@@ -355,6 +355,7 @@ class LamportAllReduce:
     """
 
     mnnvl = False
+    sm103_six_rows = False
 
     def __init__(self, workspace: torch.Tensor, rank: int, nranks: int):
         if workspace.dtype != torch.int64 or workspace.numel() != 3 * nranks + 2:
@@ -468,7 +469,8 @@ def _obar_ring(mapping) -> dict:
         from tensorrt_llm.logger import logger
 
         logger.info(
-            f"mHC fused O-B boundary (SM107): MNNVL ring for {mapping.tp_size} ranks, 4 x {slot_bytes} B"
+            f"mHC fused O-B boundary (SM{get_sm_version()}): MNNVL ring for {mapping.tp_size} ranks, "
+            f"4 x {slot_bytes} B"
         )
         return ring
 
@@ -481,6 +483,9 @@ class MnnvlLamportAllReduce:
     """
 
     mnnvl = True
+    # Whether the SM103 six-row boundary kernels (rsar, and obar on eight ranks) serve this group: set once at load by
+    # `enable_sm103_six_rows`
+    sm103_six_rows = False
 
     def __init__(self, mapping):
         self.mapping = mapping
@@ -492,6 +497,26 @@ class MnnvlLamportAllReduce:
         self.prepare(0)
         # The SM107 fused O-B boundary's own ring (``_obar_ring``), made now: collectively, before any capture.
         self.obar_ring = _obar_ring(mapping) if _obar_capable(self.nranks) else None
+
+    def enable_sm103_six_rows(self) -> None:
+        """Let this SM103 group of eight ranks take the six-row MoE-finalize (rsar) and deferred-O-B (obar) boundaries:
+        compiled now on every rank, collectively, before any capture."""
+        from ...distributed.ops import _mnnvl_workspace_all_succeeded
+        from ...kernels.blackwell.mhc import rsar
+
+        if self.nranks != 8 or get_sm_version() != 103:
+            raise ValueError("the six-row boundaries need SM103 and eight ranks")
+        ring = _obar_ring(self.mapping)
+        error = None
+        try:
+            for bf16 in (True, False):
+                rsar.prime(self.nranks, 6, bf16, _ENABLE_PDL)
+        except RuntimeError as exc:
+            error = exc
+        if not _mnnvl_workspace_all_succeeded(ring["comm"], error is None):
+            raise RuntimeError("a rank failed to compile the six-row MoE boundary") from error
+        self.obar_ring = ring
+        self.sm103_six_rows = True
 
     def prepare(self, nbytes: int) -> torch.Tensor:
         """The table for a launch writing ``nbytes`` per rank buffer (grows the workspace)."""
@@ -993,14 +1018,18 @@ def _rsar_boundary(
     fc2, scales, perm, shared, res_flat, post, comb, pre, weight, res_out, out, table, norm_eps, m, hidden,
     allreduce, quant, l2_prefetch, use_pdl, fc2_lamport=False,
 ) -> bool:  # fmt: skip
-    """The SM107 MoE-finalize boundary (rsar v5, 1..12 rows, 8 or 16 ranks), within one BF16 ulp of the
-    CuTe DSL boundary; False: not taken."""
+    """The MoE-finalize boundary (rsar): SM107 (1..12 rows, 8 or 16 ranks), or six rows on an SM103 workspace with
+    `sm103_six_rows`, within one BF16 ulp of the CuTe DSL boundary; False: not taken."""
     from ...kernels.blackwell.mhc import rsar
 
     topk = perm.shape[1]
     if not (
         allreduce.mnnvl
-        and rsar.rsar_fits(allreduce.nranks, hidden, topk)
+        and (
+            m == 6 and hidden == rsar.HIDDEN and topk == 6
+            if allreduce.sm103_six_rows
+            else rsar.rsar_fits(allreduce.nranks, hidden, topk)
+        )
         and 0 < m <= rsar.MAX_ROWS
         and quant is None
         and not l2_prefetch
@@ -1019,6 +1048,13 @@ def _rsar_boundary(
         fc2, scales, perm, shared, res_flat, post, comb, pre, weight, res_out, out, table, float(norm_eps), m,
         allreduce.rank, allreduce.nranks, topk, scale_bf16, use_pdl, fc2_lamport,
     )  # fmt: skip
+    if allreduce.sm103_six_rows and torch.cuda.is_current_stream_capturing():
+        from tensorrt_llm.logger import logger
+
+        logger.info_once(
+            f"SM103 mHC captured the six-row TP8 MoE boundary with {scales.dtype} scales",
+            key="sm103_tp8_rsar",
+        )
     return True
 
 
@@ -1290,14 +1326,19 @@ def _obar_boundary(
     x_partial, m, hidden, k, res_flat, post, comb, pre, weight, res_out, out, quant, quantized, scale_addr,
     norm_eps, allreduce,
 ) -> bool:  # fmt: skip
-    """The SM107 deferred-O-B boundary (1..6 rows, 2, 4 or 8 ranks) on ``obar_ring``, else False; its O-B splits K
-    over 4 warps (another FP32 order than the low-M GEMM)."""
+    """The deferred-O-B boundary (obar) on ``obar_ring``: SM107 (1..6 rows, 2, 4 or 8 ranks), or six rows with the NVFP4
+    copy on an SM103 workspace with `sm103_six_rows`, else False; its O-B splits K over 4 warps on SM107 and 2 on SM103
+    (another FP32 order than the low-M GEMM)."""
     from ...kernels.blackwell.mhc import obar_sm107 as obar
 
     ring = allreduce.obar_ring if allreduce.mnnvl else None
     if not (
         ring is not None
-        and obar.obar_fits(allreduce.nranks, hidden, k)
+        and (
+            m == 6 and hidden == obar.HIDDEN and k == obar.K and quant == "nvfp4"
+            if allreduce.sm103_six_rows
+            else obar.obar_fits(allreduce.nranks, hidden, k)
+        )
         and 1 <= m <= obar.MAX_ROWS
         and res_flat.shape[1] == 4 * hidden
         and quant in (None, "nvfp4")
@@ -1325,13 +1366,18 @@ def _obar_boundary(
         int(scale_addr), q_mode, ring["uc"].data_ptr(), ring["mc"].data_ptr(), ring["slot_bytes"], ring["state"],
         float(norm_eps), int(allreduce.rank), int(allreduce.nranks), _ENABLE_PDL,
     )  # fmt: skip
+    if allreduce.sm103_six_rows and torch.cuda.is_current_stream_capturing():
+        from tensorrt_llm.logger import logger
+
+        logger.info_once("SM103 mHC captured the six-row TP8 O-B boundary", key="sm103_tp8_obar")
     key = (m, allreduce.nranks, quant)
     if key not in _OBAR_LOGGED:
         _OBAR_LOGGED.add(key)
         from tensorrt_llm.logger import logger
 
         logger.info(
-            f"mHC fused O-B boundary (SM107): {m} rows, {allreduce.nranks} ranks, quant {quant}: engaged"
+            f"mHC fused O-B boundary (SM{get_sm_version()}): {m} rows, {allreduce.nranks} ranks, "
+            f"quant {quant}: engaged"
         )
     return True
 

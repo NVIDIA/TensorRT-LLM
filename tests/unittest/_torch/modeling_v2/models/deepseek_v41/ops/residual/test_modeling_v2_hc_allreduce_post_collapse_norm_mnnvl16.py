@@ -19,6 +19,7 @@ from test_modeling_v2_hc_allreduce_post_collapse_norm import (
     _rank_order_sum,
     _refresh,
     _same_on_every_rank,
+    _trtllm,
 )
 
 from tensorrt_llm._torch.distributed import AllReduce, AllReduceStrategy
@@ -59,7 +60,7 @@ def _poison_unnamed(x: MoeUnfinalized) -> MoeUnfinalized:
     return MoeUnfinalized(shared=x.shared, fc2=fc2, scales=scales, perm=x.perm)
 
 
-def _mnnvl16_rank_body(world, n, moe, tp=None, ob_k=0):
+def _mnnvl16_rank_body(world, n, moe, tp=None, ob_k=0, six_rows=False):
     from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_post_collapse_norm import (  # noqa: E501
         hc_post_collapse_norm,
     )
@@ -75,11 +76,14 @@ def _mnnvl16_rank_body(world, n, moe, tp=None, ob_k=0):
     assert mapping.is_multi_node(), "a group over trays"
     lamport = mhc_lamport_allreduce(mapping, AllReduceStrategy.MNNVL)
     assert isinstance(lamport, MnnvlLamportAllReduce) and lamport.nranks == tp
+    if six_rows:
+        lamport.enable_sm103_six_rows()
     lamport.reference_sum = lambda t: _rank_order_sum(comm, t)
     library = AllReduce(mapping=mapping, strategy=AllReduceStrategy.MNNVL, dtype=torch.bfloat16)
+    scale = None  # the NVFP4 copy's global scale where the cell's launch writes one
 
     def fused(*a, **k):
-        return hc_allreduce_post_collapse_norm(*a, lamport, **k)
+        return hc_allreduce_post_collapse_norm(*a, lamport, nvfp4_scale=scale, **k)[:2]
 
     def ref(x, *a):
         return hc_post_collapse_norm(_rank_order_sum(comm, _partial(x, moe)), *a)
@@ -96,6 +100,13 @@ def _mnnvl16_rank_body(world, n, moe, tp=None, ob_k=0):
     args = _operands(n, 5, rank, moe, ob_k)
     hc_allreduce_post_collapse_norm.is_valid(*args, lamport)
     fused_ob = _fused_ob(args[0], lamport)
+    if six_rows and ob_k:
+        # the six-row O-B launch is the FFN entry's: it also writes the routed experts' NVFP4 input, as fp4_quantize
+        scale = (448.0 * 6.0 / ref(*args)[1].float().abs().max()).reshape(1).float()
+        _, h, (fp4, sf) = hc_allreduce_post_collapse_norm(*args, lamport, nvfp4_scale=scale)
+        want_q, want_sf = _trtllm().fp4_quantize(h, scale, 16, False, False)
+        assert torch.equal(fp4.view(torch.uint8), want_q.view(torch.uint8))
+        assert torch.equal(sf.view(torch.uint8), want_sf.reshape(-1).view(torch.uint8))
     agree(fused(*args), ref(*args))
     assert _same_on_every_rank(comm, fused(*args))
     # SM107 takes the SM100-family schedule of the boundary kernel (cluster mbarrier exchange, hand-over warp, early
@@ -152,10 +163,14 @@ def test_mnnvl16_cells(cell):
     ranks."""
     s = cell.spec
     assert s["world"] == MPI.COMM_WORLD.Get_size() and s["d"] == D
+    six_rows = s.get("sm103_six_rows", False)
+    if six_rows and torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("the SM103 six-row boundaries")
     try:
-        assert (
-            _mnnvl16_rank_body(s["world"], s["n"], s["moe"], s.get("tp"), s.get("ob_k", 0)) is True
+        body = _mnnvl16_rank_body(
+            s["world"], s["n"], s["moe"], s.get("tp"), s.get("ob_k", 0), six_rows
         )
+        assert body is True
     except Exception:
         traceback.print_exc()
         raise
