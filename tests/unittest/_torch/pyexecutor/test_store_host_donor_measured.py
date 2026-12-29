@@ -427,6 +427,29 @@ def test_an_uncharged_egm_segment_of_another_server_stops_measured_lending(tmp_p
     donor.close()
 
 
+def test_a_measured_pass_holds_until_a_fixed_donors_failed_stop_lands(tmp_path, logs, monkeypatch):
+    clock = FakeClock()
+    node = FakeNode(tmp_path / "node", usage=600 * GIB)
+    source = donor_on(node, tmp_path, clock, rank=2, start=False)
+    source.measured = None  # a fixed donor of the job, on the same lock and registry
+    source._retry_fixed_uncharged = lambda: None  # the test runs the retry below
+    write = shd.NodeRegistry._write
+    monkeypatch.setattr(shd.NodeRegistry, "_write", lambda *a: (_ for _ in ()).throw(OSError()))
+    with source._node_serialized():
+        assert source._hold_pending_stop()  # before its EGM setup
+        source._publish_fixed_uncharged(None)  # the segment is uncharged; the write fails
+    monkeypatch.setattr(shd.NodeRegistry, "_write", write)  # writes recover before the retry
+    peer, lends = donor_on(node, tmp_path, clock, local_size=2, numa_nodes=(0,)), []
+    peer.egm = True  # an EGM peer, whose registry write check passes again
+    monkeypatch.setattr(peer, "_auto_lend_locked", lambda amount: lends.append(amount))
+    record = peer._auto_pass()
+    assert record["reason"] == "egm_uncharged" and record["amount"] == 0 and lends == []
+    source._publish_fixed_uncharged(None)  # the retry lands: the registry entry holds
+    assert not os.path.exists(shd._pending_stop_path(source._auto_registry()))
+    peer.egm = False
+    peer.close()
+
+
 def test_close_leaves_the_registry_while_another_donor_holds_the_lock(tmp_path, logs, monkeypatch):
     clock = FakeClock()
     node = FakeNode(tmp_path / "node", usage=600 * GIB)

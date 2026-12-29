@@ -1057,6 +1057,36 @@ FIXED_PUBLISH_RETRY_S = 30.0
 TRAFFIC_POLL_S = 5.0
 
 
+def _pending_stop_path(registry: "NodeRegistry") -> str:
+    """The file beside ``registry`` whose shared lock a fixed or AUTO EGM donor of
+    the job holds from a setup until the segment proves charged or its uncharged
+    stop is in the registry."""
+    return f"{registry.path}.{hashlib.sha256(registry.job.encode()).hexdigest()[:16]}.pending"
+
+
+def _stop_pending(registry: "NodeRegistry") -> bool:
+    """Whether a donor holds the job's pending-stop file (node lock held); an
+    unreadable one counts as held, an unheld one is removed."""
+    import fcntl
+
+    path = _pending_stop_path(registry)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+    return False
+
+
 @dataclass(frozen=True)
 class MeasuredAuto:
     """Parameters of the measured late donation, in bytes and seconds."""
@@ -1823,6 +1853,8 @@ class StoreHostDonor:
         self._auto_short_logged = False
         #: A fixed donor's uncharged segment the registry did not take yet.
         self._fixed_unpublished: Optional[tuple] = None
+        #: The pending-stop file this donor holds (see `_hold_pending_stop`), or None.
+        self._pending_path: Optional[str] = None
         self._auto_retries = 0
         self._auto_resamples = 0
         self._auto_head: Optional[tuple] = None
@@ -2257,6 +2289,12 @@ class StoreHostDonor:
             numa_node=node,
             metadata_server=self.metadata_server,
         )
+        if not self._hold_pending_stop():
+            # Like a node lock that cannot be taken: refuse rather than lend unseen.
+            raise RuntimeError(
+                f"{EGM_TAG}: the job's pending-stop file cannot be held; the {reg.phase} "
+                f"share on NUMA node {node} is not lent"
+            )
         started = time.monotonic()
 
         def work():
@@ -2285,7 +2323,11 @@ class StoreHostDonor:
                 raise
             return store
 
-        reg.store = self._run_bound(node, work, f"store-host-donor-{reg.phase}-n{node}")
+        try:
+            reg.store = self._run_bound(node, work, f"store-host-donor-{reg.phase}-n{node}")
+        except Exception:  # an interrupt may leave the setup running: kept
+            self._release_pending_stop()  # e.g. a bind refusal; a failed setup keeps it
+            raise
         reg.segment_name = _segment_name(reg.store, hostname)
         with self._lock:
             self._registrations.append(reg)
@@ -2364,6 +2406,7 @@ class StoreHostDonor:
                 # A startup segment the job's other servers cannot learn of fails
                 # startup; a late one has stopped this donor's lending already.
                 self._publish_uncharged(required=_egm_kind(reg.phase) != "late")
+            self._release_pending_stop()
 
     def adopt_store_segment(
         self, size: int, master: str, metadata_server: str, hostname: Optional[str] = None
@@ -3177,9 +3220,11 @@ class StoreHostDonor:
             with self._node_serialized():
                 units = self._auto_put()
                 # A stop the job already published holds before the connector
-                # budgets its segment, not only at the allocation.
+                # budgets its segment, not only at the allocation. No second
+                # registry read: one that failed would leave this entry counted.
                 if self.egm and (
                     self._uncharged_marked()
+                    or _stop_pending(registry)
                     or any(unit.get("egm_uncharged") is True for unit in units.values())
                 ):
                     self.stop_lending("egm_uncharged")
@@ -3237,16 +3282,61 @@ class StoreHostDonor:
         if registry is None:
             return
         unit = {"weight": 0, "lent": 0, "rank": self.rank, "egm_uncharged": True, "quiet_s": 0}
+        first = self._fixed_unpublished is None
+        self._fixed_unpublished = (cgroup_path,)  # set first: it keeps the pending-stop file
         try:
             registry.put(self._unit_key, {**unit, "cgroup": cgroup_identity(cgroup_path)})
             self._fixed_unpublished = None
+            self._release_pending_stop()  # the registry entry holds the peers from now on
         except (OSError, RuntimeError, ValueError) as error:
-            if self._fixed_unpublished is None:
+            if first:
                 logger.error(f"{LOG_TAG}_AUTO_FAILED registry rank={self.rank}: {error}")
-                self._fixed_unpublished = (cgroup_path,)
                 # Retried until it lands: the memory stays until the process exits.
                 with contextlib.suppress(RuntimeError):  # no thread: never fails the lend
                     threading.Thread(target=self._retry_fixed_uncharged, daemon=True).start()
+
+    def _hold_pending_stop(self) -> bool:
+        """Before a fixed or AUTO EGM setup (node lock held): hold the job's
+        pending-stop file, so that the job's measured donors hold until the
+        segment proves charged or its stop lands in the registry, even if the
+        first registry write fails. False when it cannot be held."""
+        import fcntl
+
+        registry = self._auto_registry()
+        if self.measured is not None or registry is None:
+            return True
+        path = _pending_stop_path(registry)
+        with NodeRegistry._held_lock:  # a forked child closes what `_held` lists
+            if path in NodeRegistry._held:
+                return True
+            try:
+                flags = os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+                fd = os.open(path, flags, 0o644)
+            except OSError:
+                return False
+            try:
+                if os.fstat(fd).st_uid != os.getuid():  # its owner could remove it
+                    raise PermissionError(path)
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except OSError:
+                os.close(fd)
+                return False
+            NodeRegistry._held[path] = fd
+        self._pending_path = path
+        return True
+
+    def _release_pending_stop(self) -> None:
+        """Release the pending-stop file, unless a stop of this donor is not in the
+        registry yet or its memory stays uncharged, unmeasured or after a failed setup."""
+        path = self._pending_path
+        if path is None or self._fixed_unpublished is not None or self._egm_held_stop:
+            return
+        with NodeRegistry._held_lock:
+            fd = NodeRegistry._held.pop(path, None)
+            if fd is not None:
+                os.close(fd)
+        self._pending_path = None
+        _stop_pending(self._auto_registry())  # removes the file once no donor holds it
 
     def _retry_fixed_uncharged(self) -> None:
         while self._fixed_unpublished is not None:
@@ -3259,11 +3349,13 @@ class StoreHostDonor:
 
     def _uncharged_seen(self) -> bool:
         """Whether a donor of this job on the node left an uncharged EGM
-        segment: this server's marker, or any measured donor's registry entry.
-        Call with the node lock held."""
+        segment: this server's marker, a held pending-stop file, or a registry
+        entry. Call with the node lock held."""
         if self._uncharged_marked():
             return True
         registry = self._auto_registry()
+        if registry is not None and _stop_pending(registry):
+            return True
         return registry is not None and any(
             unit.get("egm_uncharged") is True for unit in registry.units().values()
         )
