@@ -16,6 +16,7 @@ The group's kernels and the slice GEMM are upstream's `GroupShardedVerify`
 """
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -64,7 +65,7 @@ class _Group:
         self.vocab_offset, self.local_vocab, self.hidden = 0, 8, 4
         self.weight = torch.zeros(8, 4, dtype=torch.bfloat16)
         self.slice_logits = torch.zeros(size * 64, 8, dtype=torch.bfloat16)
-        self.buffers = SimpleNamespace(transport=SimpleNamespace(value="ipc"))
+        self.buffers = Mock(transport=SimpleNamespace(value="ipc"))
         self.calls = [] if calls is None else calls
 
     def logits(self, rows, temperatures=None, seeds=None, offsets=None):
@@ -213,7 +214,7 @@ def _patch_build(monkeypatch, reports_bad=(), dp=True, no_group=False, peer_erro
     def allgather(obj):
         if sent is not None:
             sent.append(obj)
-        return [obj, (peer_error, list(reports_bad))]
+        return [obj, (peer_error, None if reports_bad is None else list(reports_bad))]
 
     gathered = SimpleNamespace(tp_allgather=allgather)
     monkeypatch.setattr(
@@ -309,6 +310,22 @@ def test_build_agrees_when_a_group_is_missing(monkeypatch, where):
     assert len(sent) == 1
     assert len(warned) == 1 and "no group of 4 ranks" in warned[0]
     assert shell.spec_worker.draft_head is None
+
+
+def test_build_reports_validation_error_before_quarantining(monkeypatch):
+    from tensorrt_llm._errors import RuntimeInitError
+
+    monkeypatch.setenv(M.DP_HEAD_SHARD_ENV, "1")
+    sent = []
+    # Replay both ends of the same vote. The healthy rank sees the failing rank's report.
+    for fault in (RuntimeError("validation failed"), None):
+        _patch_build(monkeypatch, sent=sent, reports_bad=sent[0][1] if sent else ())
+        check = Mock(side_effect=fault, return_value=[])
+        monkeypatch.setattr(M, "_dp_head_shard_check", check)
+        with pytest.raises(RuntimeInitError, match="validate"):
+            M._dp_head_shard_build(_build_shell(), torch.device("cpu"))
+        check.call_args.args[0].buffers.quarantine.assert_called_once_with()
+    assert sent == [("", None), ("", [])]
 
 
 def test_check_runs_with_grad_on_and_a_weight_that_requires_grad():

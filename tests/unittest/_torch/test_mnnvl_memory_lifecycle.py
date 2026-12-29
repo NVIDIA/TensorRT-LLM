@@ -541,6 +541,27 @@ def test_mnnvl_moe_restore_prepare_only_skips_main_workspace_initialization(monk
     prepare_workspace._checkpoint_restore_complete.assert_called_once_with()
 
 
+@pytest.mark.cpu_only
+def test_mnnvl_moe_restore_continues_if_rollback_fails(monkeypatch):
+    first, second = Mock(), Mock()
+    first.checkpoint_restore.return_value = second.checkpoint_restore.return_value = True
+    first._checkpoint_restore_failed.side_effect = RuntimeError("rollback failed")
+    monkeypatch.setattr(MnnvlMoe, "moe_workspace", first)
+    monkeypatch.setattr(MnnvlMoe, "moe_prepare_workspace", second)
+    monkeypatch.setattr(MnnvlMoe, "moe_workspace_tensor", None)
+    monkeypatch.setattr(
+        torch.cuda, "synchronize", Mock(side_effect=RuntimeError("frontend failed"))
+    )
+
+    with pytest.raises(RuntimeError, match="frontend failed"):
+        MnnvlMoe.checkpoint_restore(_FakeComm())
+
+    first.checkpoint_fail_closed.assert_called_once_with()
+    second._checkpoint_restore_failed.assert_called_once_with()
+    for workspace in (first, second):
+        workspace._checkpoint_restore_complete.assert_not_called()
+
+
 @pytest.mark.parametrize("exc", [RuntimeError, KeyboardInterrupt])
 def test_mnnvl_moe_restore_failure_marks_earlier_workspace_broken(monkeypatch, exc):
     first = Mock()
@@ -1249,6 +1270,25 @@ def test_peer_buffers_agree_on_address_setup_before_handle_exchange(
         warn.assert_called_once()
     else:
         warn.assert_not_called()
+
+
+@pytest.mark.cpu_only
+def test_failed_process_group_vote_storage_still_reports_failure(monkeypatch):
+    from tensorrt_llm._torch.distributed import peer_buffers
+
+    comm = mnnvl.ProcessGroupComm(Mock())
+    monkeypatch.setattr(comm, "Get_rank", lambda: 0)
+    monkeypatch.setattr(comm, "Get_size", lambda: 2)
+    monkeypatch.setattr(torch, "from_numpy", Mock(side_effect=MemoryError))
+    reduce = Mock()
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
+
+    with pytest.raises(RuntimeError, match="prepare TP setup vote") as exc:
+        peer_buffers._PeerVote(comm)
+
+    assert isinstance(exc.value.__cause__, MemoryError)
+    reduce.assert_called_once()
+    assert reduce.call_args.args[0].item() == peer_buffers._UNSAFE
 
 
 @pytest.mark.cpu_only

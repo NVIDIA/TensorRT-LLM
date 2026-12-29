@@ -11027,14 +11027,15 @@ def _tep_tpsum_build(core, device):
         return None
     import torch.distributed as dist
 
+    from tensorrt_llm._errors import RuntimeInitError
     from tensorrt_llm._torch.distributed.communicator import Distributed
     from tensorrt_llm._torch.distributed.initialization import ensure_cutedsl_torch_distributed
+    from tensorrt_llm._torch.distributed.mnnvl_memory import _transport_failed
 
     rank = core.mapping.tp_rank
     dist_comm = Distributed.get(core.mapping)
     # Phase 1: transport setup, deterministic inputs/references, distinct BF16 destinations, and
-    # synchronize BEFORE the collective readiness vote. Any failure here falls back cleanly on
-    # every rank together.
+    # synchronize BEFORE the collective readiness vote. Only recoverable failures can fall back.
     op = None
     check_bufs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
     prep_err = ""
@@ -11066,6 +11067,10 @@ def _tep_tpsum_build(core, device):
             if isinstance(device, torch.device) and device.type == "cuda":
                 torch.cuda.synchronize(device)
     except Exception as exc:  # noqa: BLE001 - collective readiness vote exits every rank together
+        # The allocator already coordinated terminal failures or lost the transport.
+        # In either case issuing another TP collective is unsafe.
+        if op is None and (isinstance(exc, RuntimeInitError) or _transport_failed(exc)):
+            raise
         check_bufs.clear()
         prep_err = f"{type(exc).__name__}: {exc}"
     prep_errs = [e for e in dist_comm.tp_allgather(prep_err) if e]
@@ -19788,12 +19793,26 @@ def _dp_head_shard_build(shell, device):
     group = GroupShardedVerify.create(
         core.mapping, weight, size, max_rows, None if domain else PeerTransport.IPC
     )
+    shard = validation_error = None
+    bad = []
+    if group is not None:
+        try:
+            bad = _dp_head_shard_check(group, lm_head, counts)
+            shard = _DpHeadShard(
+                group, core, want.get("verify", frozenset()), want.get("draft", frozenset())
+            )
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+        except BaseException as exc:
+            # None means validation failed, distinct from a list of mismatching rows.
+            bad, validation_error = None, exc
     try:
-        bad = _dp_head_shard_check(group, lm_head, counts) if group is not None else []
-        if group is not None and device.type == "cuda":
-            torch.cuda.synchronize(device)
         error = "" if group is not None else f"no group of {size} ranks"
         reports = Distributed.get(core.mapping).tp_allgather((error, bad))
+        if any(b is None for _, b in reports):
+            if validation_error is not None:
+                raise validation_error
+            raise RuntimeInitError("Sharded head validation failed on a peer")
         errors = [e for e, _ in reports if e]
         refused = frozenset().union(*(frozenset(b) for _, b in reports))
     except BaseException as exc:
@@ -19810,12 +19829,9 @@ def _dp_head_shard_build(shell, device):
             "unchanged"
         )
         return None
-    shard = _DpHeadShard(
-        group,
-        core,
-        want.get("verify", frozenset()) - refused,
-        want.get("draft", frozenset()) - refused,
-    )
+    assert shard is not None
+    shard.verify_rows -= refused
+    shard.draft_rows -= refused
     if shard.draft_rows:
         worker.draft_head = _DpShardDraftHead(core, shard)
     logger.info(

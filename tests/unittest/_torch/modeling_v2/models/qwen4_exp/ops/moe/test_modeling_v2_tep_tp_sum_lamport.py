@@ -452,7 +452,7 @@ def test_rank_local_symmetric_peer_map_failure_raises_on_every_rank(monkeypatch,
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("fail_site", ["map", "view"])
+@pytest.mark.parametrize("fail_site", ["map", "view", "rollback"])
 def test_mnnvl_post_export_failure_raises_on_every_rank(monkeypatch, fail_site):
     """Every rank votes after handle exchange, including a rank that fails to map a peer."""
     from types import SimpleNamespace
@@ -460,13 +460,20 @@ def test_mnnvl_post_export_failure_raises_on_every_rank(monkeypatch, fail_site):
     import torch.distributed as dist
 
     import tensorrt_llm._torch.distributed.mnnvl_memory as mnnvl_mod
+    from tensorrt_llm._errors import RuntimeInitError
 
     votes = []
     cur_rank = {"value": 0}
     cpu_dev = torch.device("cpu")
 
     class _FakeTpMnnvl:
+        @staticmethod
+        def get_comm(mapping):
+            return mnnvl_mod.ProcessGroupComm(object())
+
         def __init__(self, mapping, nbytes):
+            if cur_rank["value"] == 1 and fail_site == "rollback":
+                raise mnnvl_mod.MnnvlRollbackError("synthetic rank-1 rollback failure")
             if cur_rank["value"] == 1 and fail_site == "map":
                 raise RuntimeError("synthetic rank-1 cuMemMap failure")
             self._nbytes = nbytes
@@ -479,17 +486,23 @@ def test_mnnvl_post_export_failure_raises_on_every_rank(monkeypatch, fail_site):
     monkeypatch.setattr(mnnvl_mod, "TpMnnvlMemory", _FakeTpMnnvl)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **kw: None)
 
+    monkeypatch.setattr(dist, "get_rank", lambda group: cur_rank["value"])
+    monkeypatch.setattr(dist, "get_world_size", lambda group: 8)
+    failure = -1 if fail_site == "rollback" else 0
+
     def fake_all_reduce(t, op=None, group=None):
         assert op == dist.ReduceOp.MIN
         votes.append(int(t.item()))
-        t.fill_(0)
+        if len(votes) % 2 == 0:  # First prepare the vote, then report workspace readiness.
+            t.fill_(failure)
 
     monkeypatch.setattr(dist, "all_reduce", fake_all_reduce)
     mapping = SimpleNamespace(is_multi_node=lambda: True)
 
     for rank in range(8):
         cur_rank["value"] = rank
-        match = "synthetic rank-1" if rank == 1 else "failed on a peer rank"
-        with pytest.raises(RuntimeError, match=match):
+        match = "synthetic rank-1" if rank == 1 else "MNNVL"
+        with pytest.raises(RuntimeInitError if failure < 0 else RuntimeError, match=match) as exc:
             op._alloc_symmetric((1, 8, 16), 8, rank, cpu_dev, mapping=mapping)
-    assert votes == [1, 0, 1, 1, 1, 1, 1, 1]
+        assert isinstance(exc.value, RuntimeInitError) == (failure < 0)
+    assert votes[1::2] == [1, failure, 1, 1, 1, 1, 1, 1]

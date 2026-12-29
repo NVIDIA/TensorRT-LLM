@@ -306,7 +306,8 @@ def test_the_copies_need_the_ep_ranks_in_one_nvlink_domain(monkeypatch):
 class _Pair:
     """Two EP ranks in threads with barrier-checked allgather and stage fault injection."""
 
-    def __init__(self, fault=None, rank_of_fault=1) -> None:
+    def __init__(self, fault=None, rank_of_fault=1, fault_type=RuntimeError) -> None:
+        self.fault_type = fault_type
         self.barrier, self.votes, self.blocks = threading.Barrier(2, timeout=5), [[], []], [0, 0]
         self.reached, self.fault, self.rank_of_fault = [{}, {}], fault, rank_of_fault
         self.local = threading.local()
@@ -316,7 +317,7 @@ class _Pair:
         seen = self.reached[rank]
         seen[stage] = seen.get(stage, 0) + 1
         if rank == self.rank_of_fault and self.fault == (stage, seen[stage]):
-            raise RuntimeError(stage)
+            raise self.fault_type(stage)
 
     def comm(self, rank: int):
         def allgather(value):
@@ -365,7 +366,7 @@ class _Pair:
             self.local.rank = rank
             try:
                 migrate(rank)
-            except Exception as error:  # noqa: BLE001
+            except (Exception, KeyboardInterrupt) as error:
                 return f"{type(error).__name__}: {error}"
             return "ok"
 
@@ -405,6 +406,21 @@ def test_a_migration_failure_on_one_rank_raises_on_every_rank_before_the_next_co
         assert results[0] == results[1] and where in results[0], results
         assert results[0].startswith("RuntimeError: adaptive EPLB weight migration failed")
     assert [len(v) for v in pair.votes] == [votes, votes] and pair.blocks == blocks
+
+
+@pytest.mark.parametrize("fault", [("sf", 1), ("fence", 1), ("map", 1), ("fence", 2)])
+def test_migration_reports_interrupt_before_leaving_peers(monkeypatch, fault):
+    pair = _Pair(fault, fault_type=KeyboardInterrupt)
+    monkeypatch.setattr(tr.torch.cuda, "synchronize", lambda device=None: pair.check("fence"))
+    monkeypatch.setattr(tr.torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(tr.torch.cuda, "current_device", lambda: 0)
+    backends = [pair.backends(2), pair.backends(2)]
+    peer, local = pair.run(
+        lambda rank: migrate_backend_weights(backends[rank], pair.transport(rank), CUDA_LIKE)
+    )
+    assert local == f"KeyboardInterrupt: {fault[0]}"
+    assert peer.startswith("RuntimeError: adaptive EPLB weight migration failed") and local in peer
+    assert len(pair.votes[0]) == len(pair.votes[1])
 
 
 def test_every_engine_of_a_process_copies_on_one_stream_per_device(monkeypatch):

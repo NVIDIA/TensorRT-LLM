@@ -23,6 +23,7 @@ import pytest
 import torch
 from packaging.version import Version
 
+from tensorrt_llm._errors import RuntimeInitError
 from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
 from tensorrt_llm._torch.moe.fused_moe import moe_comm_timeout_guard, nccl_ep_utils
 from tensorrt_llm._torch.moe.fused_moe.communication import communication_factory
@@ -493,6 +494,39 @@ def test_forced_nccl_ep_forwards_low_precision_combine(
 
     assert isinstance(strategy, _FakeNcclEP)
     assert strategy.use_low_precision_combine
+
+
+@pytest.mark.parametrize(
+    "backend,error",
+    [
+        ("NVLinkOneSided", RuntimeInitError),
+        ("NVLinkOneSided", communication_factory.NVLinkOneSidedConfigError),
+        ("NVLinkTwoSided", RuntimeInitError),
+    ],
+)
+def test_auto_selection_stops_on_terminal_nvlink_failure(monkeypatch, backend, error):
+    failure = error("setup failed")
+    one = Mock(side_effect=_strategy_unavailable)
+    two = Mock()
+    nccl = Mock()
+    monkeypatch.setattr(communication_factory, "NVLinkOneSided", one)
+    monkeypatch.setattr(communication_factory, "NVLinkTwoSided", two)
+    monkeypatch.setattr(communication_factory, "NcclEP", nccl)
+    getattr(communication_factory, backend).side_effect = failure
+
+    with pytest.raises(error) as caught:
+        communication_factory.CommunicationFactory.create_strategy(
+            _make_model_config(),
+            num_experts=32,
+            num_slots=32,
+            top_k=8,
+            expert_size_per_partition=16,
+        )
+
+    assert caught.value is failure
+    if backend == "NVLinkOneSided":
+        two.assert_not_called()
+    nccl.assert_not_called()
 
 
 def test_auto_selection_uses_nccl_ep_with_missing_moe_max_num_tokens(

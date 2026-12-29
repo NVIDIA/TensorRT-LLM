@@ -44,11 +44,6 @@ class _Client:
         self.reset_count += 1
 
 
-class _FailingResetClient(_Client):
-    def _mnnvl_checkpoint_reset(self) -> None:
-        raise RuntimeError("frontend reset failed")
-
-
 class _FakeComm:
     def __init__(
         self,
@@ -362,8 +357,11 @@ def test_watchdog_registration_is_deferred_while_workspace_is_unmapped(
     assert lifecycle.watchdog_for(client) is new_watchdog
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("exc", [RuntimeError, KeyboardInterrupt])
 def test_checkpoint_restore_failure_before_watchdog_start_stays_unpublished(
     monkeypatch: pytest.MonkeyPatch,
+    exc,
 ) -> None:
     lifecycle, memory, _ = _make_lifecycle()
     client = _Client()
@@ -372,12 +370,11 @@ def test_checkpoint_restore_failure_before_watchdog_start_stays_unpublished(
     memory.checkpoint_restore.return_value = True
     monkeypatch.setattr(torch.cuda, "synchronize", Mock())
 
-    with pytest.raises(RuntimeError, match="frontend restore failed"):
-        lifecycle.checkpoint_restore(
-            _FakeComm(),
-            Mock(side_effect=RuntimeError("frontend restore failed")),
-        )
+    comm = _FakeComm()
+    with pytest.raises(exc, match="frontend restore failed"):
+        lifecycle.checkpoint_restore(comm, Mock(side_effect=exc("frontend restore failed")))
 
+    assert comm.allgather_count == 1
     memory._checkpoint_restore_failed.assert_called_once_with()
     memory._checkpoint_restore_complete.assert_not_called()
     assert client.reset_count == 0
@@ -404,15 +401,21 @@ def test_checkpoint_restore_rejects_changed_metainfo_and_fails_closed(
     assert client.reset_count == 0
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("exc", [RuntimeError, KeyboardInterrupt])
 def test_checkpoint_restore_failure_after_watchdog_start_stops_it(
     monkeypatch: pytest.MonkeyPatch,
+    exc,
 ) -> None:
     lifecycle, memory, metainfo = _make_lifecycle()
     old_coordinator = Mock()
     old_watchdog = Mock()
     old_coordinator.acquire_watchdog.return_value = old_watchdog
     lifecycle._coordinator = old_coordinator
-    client = _FailingResetClient()
+    client = _Client()
+    monkeypatch.setattr(
+        client, "_mnnvl_checkpoint_reset", Mock(side_effect=exc("frontend reset failed"))
+    )
     lifecycle.register(
         client,
         watchdog_timeout_s=5.0,
@@ -432,9 +435,11 @@ def test_checkpoint_restore_failure_after_watchdog_start_stops_it(
     )
     monkeypatch.setattr(torch.cuda, "synchronize", Mock())
 
-    with pytest.raises(RuntimeError, match="frontend reset failed"):
-        lifecycle.checkpoint_restore(_FakeComm(), Mock(return_value=metainfo))
+    comm = _FakeComm()
+    with pytest.raises(exc, match="frontend reset failed"):
+        lifecycle.checkpoint_restore(comm, Mock(return_value=metainfo))
 
+    assert comm.allgather_count == 1
     new_coordinator.release_watchdog.assert_called_once_with(new_watchdog)
     memory._checkpoint_restore_failed.assert_called_once_with()
     memory._checkpoint_restore_complete.assert_not_called()

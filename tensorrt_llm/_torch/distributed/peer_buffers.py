@@ -62,7 +62,11 @@ def _retain(owner: IpcMemory | TpMnnvlMemory) -> None:
 # MIN selects the unsafe outcome first, then the lowest refusing rank.
 _UNSAFE = -1
 _READY = 2**31 - 1
+# Reserve both host representations before setup. A failed rank must still
+# be able to vote even if creating a tensor view persistently fails.
 _FAILED_SLOT = np.full(1, _UNSAFE, dtype=np.int32)
+with _disable_current_modes(), torch.inference_mode(False):
+    _FAILED_TENSOR = torch.tensor([_UNSAFE], dtype=torch.int32, device="cpu")
 
 
 class _PeerVote:
@@ -86,8 +90,7 @@ class _PeerVote:
             error = exc
             self.slot = _FAILED_SLOT
             if self.pg is not None:
-                with _disable_current_modes():
-                    self.tensor = torch.from_numpy(self.slot)
+                self.tensor = _FAILED_TENSOR
         if self.decide(_UNSAFE if error is not None else _READY, error) < 0:
             _raise_setup_error("Cannot prepare TP setup vote", error)
 

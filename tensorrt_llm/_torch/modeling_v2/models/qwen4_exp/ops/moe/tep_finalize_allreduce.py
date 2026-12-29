@@ -2038,10 +2038,13 @@ def _alloc_symmetric(shape, world: int, rank: int, dev, mapping=None):
 
     if mapping is not None and (mapping.is_multi_node() or world > 4):
         from tensorrt_llm._errors import RuntimeInitError
-        from tensorrt_llm._torch.distributed.mnnvl_memory import TpMnnvlMemory
+        from tensorrt_llm._torch.distributed.mnnvl_memory import TpMnnvlMemory, _transport_failed
+        from tensorrt_llm._torch.distributed.peer_buffers import _PeerVote
 
-        group = dist.group.WORLD
-        ok = torch.ones(1, dtype=torch.int32, device=dev)
+        # Use the allocator's host group (TP == WORLD) so a failed CUDA sync
+        # can still be reported. Only a failed transport precludes another vote.
+        vote = _PeerVote(TpMnnvlMemory.get_comm(mapping))
+        mem = None
         numel = 1
         for s in shape:
             numel *= int(s)
@@ -2050,6 +2053,7 @@ def _alloc_symmetric(shape, world: int, rank: int, dev, mapping=None):
         peer_buffers = None
         peers = None
         err = None
+        terminal = False
         try:
             # Mapping peer handles can still fail locally after the constructor's last exchange.
             mem = TpMnnvlMemory(mapping, nbytes)
@@ -2060,16 +2064,32 @@ def _alloc_symmetric(shape, world: int, rank: int, dev, mapping=None):
             peers = tuple(int(b.data_ptr()) for b in peer_buffers)
             if not all(p % 16 == 0 for p in peers):
                 raise RuntimeError(f"tep_finalize_allreduce: unaligned MNNVL peer buffers: {peers}")
-        except RuntimeInitError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - agree across TP group before returning to build
+        except BaseException as exc:
+            if _transport_failed(exc):
+                raise
             err = exc
-            ok.zero_()
-        dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
-        torch.cuda.synchronize(dev)
+            terminal = isinstance(exc, RuntimeInitError) or not isinstance(exc, Exception)
+        if mem is not None:
+            try:
+                torch.cuda.synchronize(dev)
+            except BaseException as exc:
+                mem.quarantine()
+                if err is None or isinstance(err, Exception):
+                    err = exc
+                terminal = True
+        # MIN orders terminal failure before ordinary refusal before success.
+        status = vote.decide(-1 if terminal else int(err is None), err)
+        if status < 0:
+            if isinstance(err, RuntimeInitError) or (
+                err is not None and not isinstance(err, Exception)
+            ):
+                raise err
+            raise RuntimeInitError(
+                "tep_finalize_allreduce: unsafe MNNVL setup on a TP rank"
+            ) from err
         if err is not None:
             raise err
-        if not int(ok.item()):
+        if not status:
             raise RuntimeError(
                 "tep_finalize_allreduce: MNNVL symmetric buffer setup failed on a peer rank"
             )
