@@ -435,7 +435,8 @@ void initBindings(nb::module_& m)
             nb::arg("agent_hierarchy") = std::nullopt, nb::arg("multimodal_item_run_cu_offsets") = std::nullopt,
             nb::arg("multimodal_run_positions") = std::nullopt, nb::arg("multimodal_run_lengths") = std::nullopt,
             nb::arg("cache_salt") = std::nullopt, nb::arg("track_unique_tokens") = true)
-        .def("check_token_id_range", &tb::LlmRequest::checkTokenIdRange, nb::arg("vocab_size"))
+        .def("check_token_id_range", &tb::LlmRequest::checkTokenIdRange, nb::arg("vocab_size"),
+            nb::arg("single_pass") = false)
         .def(nb::init<tb::LlmRequest const&>())
         .def(nb::init<tb::LlmRequest const&, tb::LlmRequest::RequestIdType>(), nb::arg("parent_request"),
             nb::arg("child_id"))

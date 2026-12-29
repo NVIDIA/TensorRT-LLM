@@ -1366,6 +1366,9 @@ class KvCacheCreator:
     # The model's standalone-drafter KV-cache opt-ins (``_draft_kv_opt_ins``);
     # none without a drafter.
     _draft_kv_opt_ins: types.MappingProxyType = types.MappingProxyType({})
+    # RuntimeHooks.kv_estimation_without_host_tier, passed by the executor
+    # creator.
+    _kv_estimation_without_host_tier: bool = False
 
     # This rank's donation (remote_cache_config.donor), started before the
     # estimation so that clients do not wait out the warmup; the final target
@@ -1396,8 +1399,10 @@ class KvCacheCreator:
         draft_config: Optional[ModelConfig] = None,
         skip_est: bool = False,
         gen_preemption_headroom: int = 0,
+        kv_estimation_without_host_tier: bool = False,
     ):
         self._model_engine = model_engine
+        self._kv_estimation_without_host_tier = kv_estimation_without_host_tier
         # Per-creator, applied to the draft manager it builds only; only a
         # speculative engine builds one.
         if speculative_config is not None:
@@ -1730,6 +1735,8 @@ class KvCacheCreator:
                     cost = dataclasses.replace(
                         cost, bytes_per_request=bytes_per_request)
             if cost.quota_per_request is None:
+                piece_cap = runtime_hooks_of(
+                    self._model_engine.model).kv_gpu_phys_piece_max_mib
                 quota_per_request = self._per_manager_request_estimate(
                     manager_cls,
                     "get_cache_quota_per_request",
@@ -1738,7 +1745,10 @@ class KvCacheCreator:
                     mapping=mapping,
                     tokens_per_block=tokens_per_block,
                     is_draft=is_draft,
-                    **extra_kwargs)
+                    **extra_kwargs,
+                    **({
+                        "gpu_phys_piece_max_mib": piece_cap
+                    } if piece_cap is not None else {}))
                 if quota_per_request is not None:
                     cost = dataclasses.replace(
                         cost, quota_per_request=quota_per_request)
@@ -2946,6 +2956,7 @@ class KvCacheCreator:
             gen_preemption_headroom=self._gen_preemption_headroom,
             gen_completion_reservation=hooks.disagg_gen_completion_reservation,
             numa_local_pinned_buffers=hooks.numa_local_pinned_buffers,
+            gpu_phys_piece_max_mib=hooks.kv_gpu_phys_piece_max_mib,
             spec_config=self._speculative_config,
             sparse_attention_config=self._sparse_attention_config,
             max_num_tokens=self._max_num_tokens,
@@ -4181,6 +4192,8 @@ class KvCacheCreator:
             model_engine=None,
             numa_local_pinned_buffers=runtime_hooks_of(
                 self._model_engine.model).numa_local_pinned_buffers,
+            gpu_phys_piece_max_mib=runtime_hooks_of(
+                self._model_engine.model).kv_gpu_phys_piece_max_mib,
             max_cuda_graph_batch_size=self._model_engine.
             max_cuda_graph_batch_size,
             kv_cache_manager_cls=draft_kv_cache_manager_cls,
@@ -5023,6 +5036,15 @@ class KvCacheCreator:
                         budget_attr, self_kv_cache_config,
                         draft_kv_cache_config))
 
+        # RuntimeHooks.kv_estimation_without_host_tier: the probes get no host
+        # tier.
+        if estimating_kv_cache and self._kv_estimation_without_host_tier:
+            self_kv_cache_config = self_kv_cache_config.model_copy(
+                update={"host_cache_size": 0})
+            if draft_kv_cache_config is not None:
+                draft_kv_cache_config = draft_kv_cache_config.model_copy(
+                    update={"host_cache_size": 0})
+
         # Estimation managers are throwaway probes; the real build or in-place
         # expansion that follows runs the check against the same engine and
         # scheduler settings.
@@ -5231,6 +5253,13 @@ class KvCacheCreator:
                 "avg_seq_len": self._avg_seq_len_in,
                 "max_tokens": self._max_kv_tokens_in,
             })
+        if self._kv_estimation_without_host_tier and (
+                final_cfg.host_cache_size is None
+                or final_cfg.host_cache_size < 0):
+            # The probe has no host tier and the final manager gets the
+            # automatic one (None or a negative size), which an in-place resize
+            # cannot add.
+            return False
         model_config = self._model_engine.model.model_config
         if _derive_v2_layer_type_attention_windows(
                 final_cfg, type(kv_cache_manager), model_config,
@@ -5444,6 +5473,7 @@ def _create_kv_cache_manager(
         gen_completion_reservation: bool = False,
         guaranteed_no_evict: bool = False,
         numa_local_pinned_buffers: bool = False,
+        gpu_phys_piece_max_mib: Optional[int] = None,
         **draft_cache_kwargs) -> KVCacheManager:
     """
     Args:
@@ -5623,6 +5653,10 @@ def _create_kv_cache_manager(
         manager_extra_kwargs["guaranteed_no_evict"] = guaranteed_no_evict
         if numa_local_pinned_buffers:
             manager_extra_kwargs["numa_local_pinned_buffers"] = True
+        if gpu_phys_piece_max_mib is not None:
+            # The model's GPU piece cap (RuntimeHooks.kv_gpu_phys_piece_max_mib).
+            manager_extra_kwargs[
+                "gpu_phys_piece_max_mib"] = gpu_phys_piece_max_mib
         manager_extra_kwargs.update(draft_cache_kwargs)
         # Vocab size also enables multimodal event decoding and its per-block
         # digest scan. Leave it unset for text-only engines. Without an engine

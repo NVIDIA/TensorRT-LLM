@@ -39,7 +39,7 @@
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 {
 
-size_t tierAllocationGranularity(CacheTier tier, size_t quota)
+size_t tierAllocationGranularity(CacheTier tier, size_t quota, int gpuMaxPieceExponent)
 {
     switch (tier)
     {
@@ -50,7 +50,7 @@ size_t tierAllocationGranularity(CacheTier tier, size_t quota)
         // bigger quota would otherwise multiply.
         constexpr size_t kPageSize = 2ULL << 20;
         size_t const ratio = quota / (kPageSize * 512);
-        int const exponent = ratio == 0 ? 0 : std::min(4, static_cast<int>(std::log2(ratio)));
+        int const exponent = ratio == 0 ? 0 : std::min(gpuMaxPieceExponent, static_cast<int>(std::log2(ratio)));
         return kPageSize << exponent;
     }
     // Host memory has no such constraint: madvise and mprotect take any page-aligned range,

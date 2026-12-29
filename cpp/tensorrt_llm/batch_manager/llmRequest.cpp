@@ -189,7 +189,7 @@ std::optional<executor::Result> LlmRequest::createResult()
     return result;
 }
 
-bool LlmRequest::checkTokenIdRange(SizeType32 vocabSize)
+bool LlmRequest::checkTokenIdRange(SizeType32 vocabSize, bool singlePass)
 {
     TLLM_CHECK_WITH_INFO(!isContextFinished(), "not supported after prefill");
 
@@ -200,6 +200,16 @@ bool LlmRequest::checkTokenIdRange(SizeType32 vocabSize)
 
     // Before generation, all beams contain the same tokens
     auto const& tokens = getTokens(0);
+    if (singlePass && vocabSize > 0)
+    {
+        // 0 <= token < vocabSize for every token, as one unsigned maximum: a negative token wraps above vocabSize.
+        std::uint32_t maxToken = 0;
+        for (auto const token : tokens)
+        {
+            maxToken = std::max(maxToken, static_cast<std::uint32_t>(token));
+        }
+        return maxToken < static_cast<std::uint32_t>(vocabSize);
+    }
     return std::all_of(
         tokens.begin(), tokens.end(), [&vocabSize](auto const& token) { return token >= 0 && token < vocabSize; });
 }
