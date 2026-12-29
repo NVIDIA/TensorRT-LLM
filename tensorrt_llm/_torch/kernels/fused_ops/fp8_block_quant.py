@@ -183,7 +183,7 @@ def gdn_norm_fp8_block_quant(
     assert weight.shape == (128,) and weight.is_contiguous()
     quant, scales = allocate_packed_fp8(z, 6144)
     if m:
-        rows = 4 if m >= 1024 else 1
+        rows = 4
         ld = triton.cdiv(m, 4) * 4
         _gdn_norm_quant_kernel[(triton.cdiv(ld, rows), 12)](
             x,
