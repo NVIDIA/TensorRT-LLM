@@ -4734,11 +4734,13 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
 
     @property
     def runtime_hooks(self) -> RuntimeHooks:
-        """Enable steady staging on SM100/SM103 and share tuned tactics across ranks."""
+        """Enable steady staging on SM100/SM103, share tuned tactics across ranks and opt into the serving fields
+        below; `RuntimeHooks` documents each field."""
         return replace(
             super().runtime_hooks,
             steady_decode_prepare=is_blackwell_datacenter(),
             merge_tuned_tactics_across_ranks=True,
+            decode_batch_at_graph_cap=True,
         )
 
     def __pp_init__(self) -> None:

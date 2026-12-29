@@ -6505,17 +6505,27 @@ def create_py_executor_resources(
     # filtering, so its budget should be based on max_batch_size, not
     # max_num_sequences (which includes the pp_size multiplier).
     v2_scheduler_capacity = max_batch_size
-    # RuntimeHooks.decode_batch_at_graph_cap: a disaggregated generation server decodes at most
-    # its largest CUDA graph's batch per step; max_batch_size then bounds only the residency.
+    # RuntimeHooks.decode_batch_at_graph_cap: an attention-DP disaggregated generation server decodes at most its
+    # largest CUDA graph's batch per step when its step tokens fit max_num_tokens; max_batch_size then bounds only the
+    # residency.
     if (isinstance(kv_cache_manager, KVCacheManagerV2) and is_disagg
+            and mapping.enable_attention_dp
             and _disagg_role(llm_args) == "generation"
             and runtime_hooks_of(model_engine.model).decode_batch_at_graph_cap
             and mapping.pp_size == 1
             and not (scheduler_config is not None
                      and scheduler_config.gen_preemption.enabled)):
-        v2_scheduler_capacity = resolve_v2_decode_batch(
+        decode_batch = resolve_v2_decode_batch(
             max_batch_size, model_engine.cuda_graph_batch_sizes)
-        if v2_scheduler_capacity < max_batch_size:
+        spec_config = model_engine.spec_config
+        step_tokens = (spec_config.tokens_per_gen_step
+                       if spec_config is not None else 1)
+        # The executor keeps max_batch_size resident only while the decode
+        # batch's step tokens fit max_num_tokens (PyExecutor's ADP request cap).
+        fits = (llm_args.max_num_tokens is None
+                or decode_batch * step_tokens <= llm_args.max_num_tokens)
+        if decode_batch < max_batch_size and fits:
+            v2_scheduler_capacity = decode_batch
             logger.info(
                 f"Decode batch of at most {v2_scheduler_capacity} requests "
                 f"(the largest decode CUDA graph) with up to {max_batch_size} "

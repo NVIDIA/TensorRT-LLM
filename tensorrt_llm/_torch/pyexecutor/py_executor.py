@@ -1969,8 +1969,16 @@ class PyExecutor:
                 max_num_tokens=self.max_num_tokens,
                 max_total_draft_tokens=self.max_total_draft_tokens,
             )
+            step_tokens_per_req = 1 + max(self.max_total_draft_tokens, 0)
+            # A decode batch below the residency already bounds a step's tokens
+            # (RuntimeHooks.decode_batch_at_graph_cap).
+            if (isinstance(self.scheduler, KVCacheV2Scheduler)
+                    and self.scheduler.decode_batch_below_residency
+                    and self.max_num_tokens is not None
+                    and self.scheduler.max_num_requests * step_tokens_per_req
+                    <= self.max_num_tokens):
+                derived_cap = self.max_num_active_requests
             if derived_cap < self.max_num_active_requests:
-                step_tokens_per_req = 1 + max(self.max_total_draft_tokens, 0)
                 required_max_num_tokens = (self.max_num_active_requests *
                                            step_tokens_per_req)
                 logger.warning(

@@ -1421,6 +1421,11 @@ class KVCacheV2Scheduler(RequestScheduler):
         return self._ctx_demote_uncached_tokens
 
     @property
+    def decode_batch_below_residency(self) -> bool:
+        """Whether a pass decodes fewer requests than the executor holds (RuntimeHooks.decode_batch_at_graph_cap)."""
+        return self._decode_batch_below_residency
+
+    @property
     def uncharged_park_ids(self) -> frozenset[int]:
         """Request ids that the last pass admitted with a 0-token charge.
 
