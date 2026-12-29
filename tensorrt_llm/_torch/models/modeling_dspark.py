@@ -160,6 +160,7 @@ from .modeling_utils import (
 )
 
 if TYPE_CHECKING:
+    from ..speculative.dspark_markov_logits import MarkovTable
     from ..speculative.group_sharded_draft_head import GroupShardedDraftHead
     from .dspark_stage0_table import Stage0Table, Stage0Weights
 
@@ -2771,6 +2772,12 @@ class DSv4DSparkDraftModel(nn.Module):
     _tp_attention_ready = False
     # Set from the target's generation capture plan when the draft is built.
     captures_batch_one_graph = False
+    # Set when the draft is built: a batch-one graph and an executor batch of one request.
+    serves_batch_one_only = False
+    # The batch-one Markov bias table (prepare_markov_table).
+    _markov_table: "MarkovTable | None" = None
+    # Whether the deployment builds that table: the same on every rank, also where it does not fit.
+    _markov_table_requested = False
     # Native FP8 copies for the captured-row projections (set by _cache_fp8_prep_weights).
     _backfill_wkv_fp8: Optional[tuple] = None
     _main_proj_shard: Optional[tuple] = None
@@ -2985,6 +2992,35 @@ class DSv4DSparkDraftModel(nn.Module):
         else:
             self._bind_attn_projections()
 
+    def prepare_markov_table(self) -> None:
+        """Build the Markov bias table of a batch-one deployment after load, so that KV-cache
+        sizing sees it; a second call rebuilds it in place."""
+        # The table spends KV-cache capacity, which only a batch-one deployment can spare.
+        if (
+            self._stage0_disabled_for_refit
+            or not self.uses_lagged_pre
+            or not self.serves_batch_one_only
+            or self.model_config.mapping.enable_attention_dp
+        ):
+            return
+        head = self.mtp_layers[-1].markov_head
+        if type(head) is not VanillaMarkov:
+            return
+        from ..speculative.dspark_markov_logits import prepare_markov_table
+
+        self._markov_table_requested = True
+        self._markov_table = prepare_markov_table(
+            head.markov_w1.weight, head.markov_w2.weight, self._markov_table
+        )
+        if self._markov_table is None:
+            logger.warning("[DSpark] Markov table unavailable; computing the biases live.")
+        else:
+            bias = self._markov_table.bias
+            logger.info(
+                f"[DSpark] Markov table ready: {tuple(bias.shape)} {bias.dtype}, "
+                f"{bias.nbytes / 2**30:.2f} GiB, sample rows checked"
+            )
+
     def prepare_greedy_proposals(self) -> None:
         """Build the greedy proposal path's weights from the shared target head, the MXFP8 head copy
         among them, so that they exist before KV-cache sizing."""
@@ -3136,13 +3172,15 @@ class DSv4DSparkDraftModel(nn.Module):
             )
 
     def disable_stage0_table_for_refit(self, retire_graphs: Callable[[], None] | None) -> None:
-        """Disable the token table before refit can overwrite its source weights.
+        """Disable the token and Markov tables before refit can overwrite their source weights.
 
         Graphs that captured the gather must be retired. Check for a table that
         was allocated even if validation then rejected it on this TP rank.
         """
         if self._stage0_disabled_for_refit or (
-            self._stage0_table is None and self._stage0_ready is None
+            self._stage0_table is None
+            and self._stage0_ready is None
+            and not self._markov_table_requested
         ):
             return
         torch.cuda.synchronize()
@@ -3150,6 +3188,7 @@ class DSv4DSparkDraftModel(nn.Module):
             retire_graphs()
         self._stage0_disabled_for_refit = True
         self._stage0_table, self._stage0_ready = None, False
+        self._markov_table = None
 
     def _tp_attention_step(
         self,
@@ -4889,6 +4928,32 @@ class DSv4DSparkDraftModel(nn.Module):
                 return compact, None
         confidence_hidden = h if return_confidence and last.confidence_head is not None else None
         base_logits = self.lm_head(normalized)
+        if (
+            self.uses_lagged_pre
+            and return_logits
+            and not return_confidence
+            and temperature <= 0.0
+            and type(last.markov_head) is VanillaMarkov
+            and not torch.is_grad_enabled()
+        ):
+            from ..speculative.dspark_markov_logits import try_markov_logits
+
+            fused = try_markov_logits(
+                base_logits,
+                bonus_token_ids,
+                last.markov_head.markov_w1.weight,
+                last.markov_head.markov_w2.weight,
+                table=self._markov_table,
+            )
+            if fused is not None:
+                tokens, corrected = fused
+                logger.info_once(
+                    f"[DSpark] fused Markov logits for {tuple(base_logits.shape)}: "
+                    f"{base_logits.dtype} base, {corrected.dtype} output, "
+                    f"table={self._markov_table is not None and base_logits.shape[0] == 1}",
+                    key=f"dspark_markov_logits_{base_logits.shape[0]}",
+                )
+                return tokens, None, corrected
         proposal_hidden = normalized if self.confidence_uses_normalized_hidden else h
         return dspark_propose(
             base_logits,
@@ -5165,6 +5230,9 @@ class DSv4DSparkForCausalLM(nn.Module):
 
     def prepare_greedy_proposals(self):
         return self.dspark_model.prepare_greedy_proposals()
+
+    def prepare_markov_table(self) -> None:
+        return self.dspark_model.prepare_markov_table()
 
     def prewarm_greedy_proposals(self, max_rows: int) -> int:
         return self.dspark_model.prewarm_greedy_proposals(max_rows)
@@ -7140,6 +7208,9 @@ def _build_dspark_draft(model_config, draft_config, lm_head, model):
         draft.dspark_model.captures_batch_one_graph = (
             not draft_kwargs.get("is_context_worker", False)
             and 1 in model_config.cuda_graph_batch_sizes
+        )
+        draft.dspark_model.serves_batch_one_only = (
+            draft.dspark_model.captures_batch_one_graph and model_config.max_batch_size == 1
         )
         return draft
 

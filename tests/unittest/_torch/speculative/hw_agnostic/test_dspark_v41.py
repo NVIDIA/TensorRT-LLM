@@ -167,6 +167,7 @@ def test_stage0_table_allocation_requires_eligible_capture(
     target = SimpleNamespace(
         use_cuda_graph=True,
         cuda_graph_batch_sizes=batch_sizes,
+        max_batch_size=max(batch_sizes),
         moe_load_balancer=None,
         spec_config=SimpleNamespace(
             spec_dec_mode=SpeculativeDecodingMode.DSPARK,
@@ -1403,6 +1404,7 @@ def test_v41_context_draft_uses_target_spec_when_draft_config_clears_it(
     target = SimpleNamespace(
         use_cuda_graph=True,
         cuda_graph_batch_sizes=(1, 4),
+        max_batch_size=4,
         moe_load_balancer=None,
         spec_config=SimpleNamespace(
             spec_dec_mode=SpeculativeDecodingMode.DSPARK,

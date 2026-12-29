@@ -69,6 +69,7 @@ def _model_config(lb_config=None, num_hidden_layers=NUM_HIDDEN_LAYERS):
         mapping=Mapping(),
         max_num_tokens=8192,
         moe_max_num_tokens=8192,
+        max_batch_size=4,
         cuda_graph_batch_sizes=(),
         use_cute_dsl_blockscaling_mm=False,
         # Forwarded to the drafter so its position table is sized by what the
