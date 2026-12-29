@@ -28,7 +28,6 @@ import inspect
 import io
 import os
 import re
-import stat
 import threading
 import time
 import uuid
@@ -243,27 +242,10 @@ def _close_lock(fd: int) -> None:
         )
 
 
-def _create_group_lock(lock: str, directory: str, gid: int) -> None:
-    """Publish a fully initialized lock without replacing a concurrent writer's inode."""
-    tmp = os.path.join(directory, f".tmp.{os.getpid()}.{uuid.uuid4().hex}")
-    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_CLOEXEC, 0o600)
-    try:
-        # chmod can widen an inherited ACL mask. Respect the directory's policy instead.
-        if "system.posix_acl_default" in os.listxattr(directory) or (
-            "system.posix_acl_access" in os.listxattr(fd)
-        ):
-            raise PermissionError("cannot set group lock permissions under a default ACL")
-        if os.fstat(fd).st_gid != gid:
-            os.fchown(fd, -1, gid)
-        os.fchmod(fd, 0o660)
-        info = os.fstat(fd)
-        if info.st_gid != gid or stat.S_IMODE(info.st_mode) != 0o660:
-            raise PermissionError("cannot set group lock ownership or permissions")
-        with contextlib.suppress(FileExistsError):
-            os.link(tmp, lock)
-    finally:
-        _close_lock(fd)
-        os.unlink(tmp)
+class _Lock(enum.Enum):
+    HELD = enum.auto()
+    TIMEOUT = enum.auto()
+    UNAVAILABLE = enum.auto()
 
 
 def _open_entry_lock(path: str, shared: bool) -> int:
@@ -275,13 +257,8 @@ def _open_entry_lock(path: str, shared: bool) -> int:
     try:
         return os.open(lock, flags)
     except FileNotFoundError:
-        pass
-    if path.endswith(".mlir"):
-        info = os.stat(directory)
-        if info.st_mode & stat.S_IWGRP:
-            _create_group_lock(lock, directory, info.st_gid)
-            return os.open(lock, flags)
-    return os.open(lock, flags | os.O_CREAT, 0o600)
+        # Never widen permissions inherited from the cache directory.
+        return os.open(lock, flags | os.O_CREAT, 0o600)
 
 
 def _acquire_entry_lock(fd: int, shared: bool) -> bool:
@@ -306,26 +283,26 @@ def _acquire_entry_lock(fd: int, shared: bool) -> bool:
 
 
 @contextlib.contextmanager
-def _entry_lock(path: str, *, shared: bool = False) -> Iterator[bool]:
+def _entry_lock(path: str, *, shared: bool = False) -> Iterator[_Lock]:
     """Keep the lock inode for all processes. Release even a late lock before fallback."""
     fd = None
     try:
         try:
             fd = _open_entry_lock(path, shared)
-            acquired = _acquire_entry_lock(fd, shared)
+            result = _Lock.HELD if _acquire_entry_lock(fd, shared) else _Lock.TIMEOUT
         except OSError as exc:
             logger.warning_once(
                 f"[cute_dsl_file_cache] cannot lock {path}: {exc}",
                 key=f"cute_dsl_file_cache.lock.{os.path.dirname(path)}",
             )
-            acquired = False
-        if acquired:
-            yield True
+            result = _Lock.UNAVAILABLE
+        if result is _Lock.HELD:
+            yield result
             return
     finally:
         if fd is not None:
             _close_lock(fd)
-    yield False
+    yield result
 
 
 class _Compiled(Protocol):
@@ -338,7 +315,7 @@ def _compile_with_cache(
     compile_fn: Callable[[], _Compiled],
     steps: list[str],
 ) -> tuple[str, _Compiled]:
-    """Keep warm reads lock-free and serialize the recheck, compilation and publication."""
+    """Deduplicate cold compiles when possible. Publish MLIR with one atomic rename."""
     if path is not None:
         start = time.perf_counter()
         fn = load_hit(path)
@@ -346,12 +323,12 @@ def _compile_with_cache(
         if fn is not None:
             return "hit", fn
 
-    lock = _entry_lock(path) if path is not None else contextlib.nullcontext(False)
+    lock = _entry_lock(path) if path is not None else contextlib.nullcontext(_Lock.UNAVAILABLE)
     start = time.perf_counter()
-    with lock as locked:
+    with lock as status:
         if path is not None:
             steps.append(f"lock {time.perf_counter() - start:.3f}s")
-        if locked and path is not None:
+        if status is _Lock.HELD and path is not None:
             start = time.perf_counter()
             fn = load_hit(path)
             steps.append(f"reload {time.perf_counter() - start:.3f}s")
@@ -360,7 +337,9 @@ def _compile_with_cache(
         start = time.perf_counter()
         fn = compile_fn()
         steps.append(f"compile {time.perf_counter() - start:.3f}s")
-        if locked and path is not None and fn.ir_module is not None:
+        # On timeout, leave publication to the holder. If locking is unavailable
+        # (e.g. another account owns the lock), an atomic MLIR replacement is still safe.
+        if status is not _Lock.TIMEOUT and path is not None and fn.ir_module is not None:
             try:
                 write, rename = _store(path, fn.ir_module)
                 steps.append(f"write {write:.3f}s, rename {rename:.3f}s")
@@ -600,8 +579,8 @@ class KernelCache(dict):
                 key=f"cute_dsl_file_cache.untrusted.{os.path.dirname(obj)}",
             )
             raise KeyError(key)
-        with _entry_lock(obj, shared=True) as locked:
-            if not locked:
+        with _entry_lock(obj, shared=True) as status:
+            if status is not _Lock.HELD:
                 raise KeyError(key)
             try:
                 kernel = _load_kernel(obj, name, meta)
@@ -638,8 +617,8 @@ class KernelCache(dict):
             os.makedirs(os.path.dirname(obj), exist_ok=True)
             if not _trusted_dir(os.path.dirname(obj)):
                 raise PermissionError("other users can write to its directory")
-            with _entry_lock(obj) as locked:
-                if not locked or (os.path.exists(obj) and obj not in self._unusable):
+            with _entry_lock(obj) as status:
+                if status is not _Lock.HELD or (os.path.exists(obj) and obj not in self._unusable):
                     return
                 _export_kernel(kernel, obj, name, meta)
         except Exception as e:  # noqa: BLE001 - the kernel works here; later processes compile it

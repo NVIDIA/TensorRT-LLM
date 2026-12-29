@@ -299,18 +299,17 @@ architecture and the call's TVM-FFI signature, so a changed kernel or toolchain 
 Entries run as compiled code, so only trusted users may write to the directory.
 
 Use a file system that supports `flock` across all processes that share `TRTLLM_CUTE_DSL_CACHE_DIR`.
-After an MLIR miss, a process locks the entry and checks again before it compiles.
-One lock protects both files of each exported kernel (`.json` and `.o`).
-Each lock file sits beside its entry as `.<filename>.lock`. Exported kernels use the `.o` filename.
-If a lock is unavailable after five seconds, the process uses a local result and skips that cache write.
-MLIR reads do not require a lock.
-On read-only storage, processes can load exported kernels if their lock files exist and permit read access.
-Otherwise, they skip the exported kernel.
+Each new lock file uses mode `0600` and sits beside its entry as `.<filename>.lock`.
+After five seconds of lock contention, the process uses a local result and skips that cache write.
 
-For a group-writable MLIR cache, new lock files use the directory's group and mode `0660`.
-The process compiles locally if it cannot assign the group, grant group access, or create a hard link.
-If the directory has a default ACL, the process skips group lock creation to preserve the ACL.
-These rules do not grant access to the compiled artifacts.
+MLIR reads do not require a lock. After a miss, a process locks the entry and checks again before it compiles.
+If another account owns the lock file or the file system lacks `flock`, multiple processes can compile
+the same entry. Each process can still replace the single MLIR file atomically.
+
+One lock protects both files of each exported kernel (`.json` and `.o`).
+Without that lock, the process skips both loading and exporting the pair.
+When you copy a cache to read-only storage, include the hidden `.<name>.o.lock` files.
+You can also create empty, readable lock files before you mount the copy read-only.
 
 Use separate cache directories for versions that follow different locking rules.
 If you use `fork` without `exec`, start long-lived child processes before any thread uses the cache.
