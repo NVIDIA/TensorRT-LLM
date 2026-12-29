@@ -86,7 +86,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_swa_
     csa2_swa_slots,
 )
 from tensorrt_llm._torch.modules.multi_stream_utils import do_multi_stream
-from tensorrt_llm._utils import get_sm_version, maybe_pin_memory
+from tensorrt_llm._utils import maybe_pin_memory
 
 from ..fp8_weights import grouped_o_a_parameters
 from ..limits import replica_deterministic_select
@@ -602,8 +602,9 @@ class _Attention(nn.Module):
         )
         self._sm103_early_qkv = False
         od = self.n_heads * self.hd // self.o_groups
+        # The checkpoint's E4M3 bytes and its 32x32 scales as per-row K32 codes, on SM103 and SM107 alike.
         self.wo_a, self.wo_a_scale = grouped_o_a_parameters(
-            self.gl * self.o_rank, od, native_k32=get_sm_version() == 107
+            self.gl * self.o_rank, od, native_k32=True
         )
         self.wo_b, self.wo_b_s = (
             buf(self.dim, self.gl * self.o_rank, dtype=fp8),

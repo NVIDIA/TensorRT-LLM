@@ -98,10 +98,10 @@ def _pre_mapping_args(n, d, cell):
             NORM_EPS, HC_EPS, POST_MULT)  # fmt: skip
 
 
-def _boundary_args(n, d, post, cell):
+def _boundary_args(n, d, post, cell, fp32=None):
     o = _operands(n, d, cell, post)
     return (o["x_prev"], o["res"], o["post_p"], o["comb_p"], o["pre_mix"], o["fn"],
-            hc_boundary.prepare_weight(o["fn"]), o["scale"], o["base"], o["norm_w"], HC, ITERS, RMS_EPS,
+            hc_boundary.prepare_weight(o["fn"], fp32=fp32), o["scale"], o["base"], o["norm_w"], HC, ITERS, RMS_EPS,
             NORM_EPS, HC_EPS, POST_MULT)  # fmt: skip
 
 
@@ -169,10 +169,18 @@ def test_pre_mapping_tf32_splitk_tactic_is_within_the_engines_band():
 @_SM10X
 @pytest.mark.parametrize("cell", hc_boundary.CELLS, ids=[c.why[:44] for c in hc_boundary.CELLS])
 def test_boundary_cells(cell, certifying):  # noqa: F811
-    certifying(hc_boundary)
     s = cell.spec
-    args = _boundary_args(s["n"], s["d"], s["post"], cell)
-    _check_boundary(hc_boundary(*args), hc_boundary.reference(*args), args[4], args[9])
+    if s.get("fp32") and _CAPABILITY not in ((10, 3), (10, 7)):
+        pytest.skip("the stored FP32 mixer form runs on SM103 and SM107")
+    certifying(hc_boundary)
+    args = _boundary_args(s["n"], s["d"], s["post"], cell, s.get("fp32"))
+    got = hc_boundary(*args)
+    _check_boundary(got, hc_boundary.reference(*args), args[4], args[9])
+    if s.get("fp32"):
+        # the kernel rounds the stored FP32 mixer as the TF32 copy holds it: the same bits
+        tf32 = _boundary_args(s["n"], s["d"], s["post"], cell, False)
+        for a, b in zip(got, hc_boundary(*tf32)):
+            assert torch.equal(a, b)
 
 
 @_SM10X

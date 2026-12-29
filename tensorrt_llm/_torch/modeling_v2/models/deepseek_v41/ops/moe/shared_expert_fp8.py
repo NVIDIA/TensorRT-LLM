@@ -47,7 +47,7 @@ class SharedExpertK32(OpWrapper):
     shared expert: the CuTe DSL K64 gate/up GEMM with the clamped SwiGLU and 1x128 quantization in its epilogue, then
     the prefill-tile down GEMM."""
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(why="Decode with the replicated expert", spec=dict(m=255, inter=2304, fp8=False)),
         Cell(why="Prompt with the replicated expert", spec=dict(m=1024, inter=2304, fp8=True)),

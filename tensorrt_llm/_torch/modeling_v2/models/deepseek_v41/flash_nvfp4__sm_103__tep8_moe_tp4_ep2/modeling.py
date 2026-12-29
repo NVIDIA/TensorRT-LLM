@@ -17,9 +17,10 @@ reference does.
 `tep8_moe_tp4_ep2` is `tensor_parallel_size: 8`, `moe_expert_parallel_size: 2` (so the
 experts are 4-way tensor x 2-way expert parallel) and `enable_attention_dp: false`: every rank sees
 the same tokens, attention heads and output groups are split 8 ways inside the CSA2 module, the
-experts and the engram tables are sharded, and each rank runs its share of the shared expert (`_SharedExpert`: a
-TP piece of its intermediate width, or a shard scaled by `shards / tp`) and adds it to its routed partial sum before
-the layer's one all-reduce, which sums both.
+experts and the engram tables are sharded, and each rank runs its share of the shared expert (`K32SharedExpert` on the
+checkpoint's bytes and 32x32 scales: a TP piece of its intermediate width, or a shard scaled by `shards / tp`) and adds
+it to its routed partial sum before the layer's one all-reduce, which sums both. Dense weights and the mHC mixer keep
+their stored values on both GPUs.
 
 The same ModelCore serves TP16 on SM103 and SM107 (`tensor_parallel_size: 16`, `moe_expert_parallel_size: 4`): two
 identical TP8 attention replicas (`ModelingV2Core.attn_mapping`), each with its own attention, head and draft, over
@@ -28,7 +29,7 @@ the experts split 4-way tensor x 4-way expert parallel, whose MoE-finalize bound
 Composition. Attention (`attention.py`), the routed experts, the shared expert, the Hyper-Connection mixes,
 the clamped SwiGLU and the engram gate are built from entries: the family's own (`models/deepseek_v41/ops/
 {attention,residual,moe,engram}`: `csa2_*`, `hc_*`, `dsv4_router_logits`, `dsv4_route_nvfp4_quant`,
-`nvfp4_fp8_quantize`, `shared_expert_fp8_deep_gemm(_prequant)`, `engram_gate_fused` (stock's Engram gate),
+`nvfp4_fp8_quantize`, `shared_expert_k32`, `engram_gate_fused` (stock's Engram gate),
 `engram_lookback_hash`), the target's (`ops/`: `shared_expert_lowm`, `engram_ll_allgather`, `dsv4_route_tables`,
 `csa2_q_norm`, `csa2_logits_schedule`) and the shared catalog's (`gemm/cublas_mm`, `norm/flashinfer_rmsnorm`,
 `moe/fp4_block_scale_moe_runner`), with the engine's `CSA2CacheManager` as the
@@ -63,7 +64,6 @@ Engram look-back and speculative decoding:
 import contextlib
 import dataclasses
 import functools
-import math
 from dataclasses import dataclass
 from typing import Callable, Optional, Sequence
 
@@ -157,11 +157,6 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.nvfp4_fp8_quant
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.nvfp4_fp8_quantize import (
     nvfp4_fp8_quantize,
 )
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.shared_expert_fp8 import (
-    deep_gemm_weight_scale,
-    shared_expert_fp8_deep_gemm,
-    shared_expert_fp8_deep_gemm_prequant,
-)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_allreduce_post_collapse_norm import (
     hc_allreduce_post_collapse_norm,
 )
@@ -241,7 +236,7 @@ from ..ops.moe.dsv4_route_tables import (
     table_permutation,
 )
 from ..ops.moe.shared_expert_lowm import MAX_ROWS as SHARED_LOWM_MAX_ROWS
-from ..ops.moe.shared_expert_lowm import shared_expert_lowm, shared_expert_lowm_serves
+from ..ops.moe.shared_expert_lowm import shared_expert_lowm_serves
 from ..shared_expert import K32SharedExpert
 from ..swa_tables import engine_swa_tables
 from . import weights as _weights
@@ -290,9 +285,6 @@ from .ops.residual.hc_embed_collapse_norm import (
 )
 
 _BLOCK = 32  # FP8 block edge of the checkpoint's dense weights
-_SHARED_TILE = (
-    128  # the shared expert's per-rank width is padded to this (the MXFP8 GEMMs' tile edge)
-)
 _HC_POST_MULT = 2.0  # post-mix scale of the Hyper-Connections (`post = 2 * sigmoid(.)`)
 # Shared-memory carveout (%) of the one-launch mHC coefficients where the decode shared expert is split.
 _SPLIT_FMA_SMEM_CARVEOUT = 0
@@ -605,70 +597,6 @@ class _Engram(nn.Module):
         return engram_gate_fused(
             x.contiguous(), kv, self.q_weight, self.k_weight, self.gate_w, self.eps
         )
-
-
-class _SharedExpert(nn.Module):
-    """One SwiGLU FFN every token goes through, as stock's `DeepseekV4MoE` runs its shared expert, on stock's bytes (the
-    checkpoint's E4M3 requantized to 128x128 tiles, `weights.load_shared_expert`):
-
-    * bf16 steps of at most 64 rows: stock's piece path (`full_tp_shared_expert_forward`, `shared_expert_lowm`): this
-      rank's `inter / tp` rows of the intermediate width (`w13` = gate rows then up rows, `w2` by columns) with per-row
-      1x32 UE8M0 scales, zero-padded to `part_p` (a multiple of 128: 288 -> 384 at tp 8; a padded gate and up give
-      `silu(0) * 0 = 0`, which the zero `w2` columns ignore). Its output is this rank's share of the all-reduce's sum.
-    * every other step: stock's `GatedMLP` on this rank's shard of `shards = gcd(inter / 128, tp)` (stock's
-      `_compute_shared_expert_tp_size`: 2 at tp 8, so `inter / 2` rows, rank `% shards`) with 128x128 FP32 block
-      scales, on its SM100 DeepGEMM path (`shared_expert_fp8_deep_gemm`; from 1024 rows on the FFN boundary's FP8
-      1x128 copy, `shared_expert_fp8_deep_gemm_prequant`), scaled by `shards / tp` (stock's `shared_output_scale`)
-      before the all-reduce sums the `tp / shards` replicas.
-    """
-
-    def __init__(self, dim: int, inter: int, limit: float, tp: int = 1):
-        super().__init__()
-        self.limit = limit
-        self.part = inter // tp  # `tp` divides `inter` (`limits.tep8_refused`)
-        self.part_p = -(-self.part // _SHARED_TILE) * _SHARED_TILE
-        f8, u8, f32, pp = torch.float8_e4m3fn, torch.uint8, torch.float32, self.part_p
-        self.w13 = nn.Parameter(torch.empty(2 * pp, dim, dtype=f8), requires_grad=False)
-        self.w13_s = nn.Parameter(torch.empty(2 * pp, dim // _BLOCK, dtype=u8), requires_grad=False)
-        self.w2 = nn.Parameter(torch.empty(dim, pp, dtype=f8), requires_grad=False)
-        self.w2_s = nn.Parameter(torch.empty(dim, pp // _BLOCK, dtype=u8), requires_grad=False)
-        self.shards = math.gcd(inter // _SHARED_TILE, tp)
-        self.shard_scale = self.shards / tp
-        si, t = inter // self.shards, _SHARED_TILE
-        self.g13 = nn.Parameter(torch.empty(2 * si, dim, dtype=f8), requires_grad=False)
-        self.g13_s = nn.Parameter(
-            torch.empty(2 * si // t, dim // t, dtype=f32), requires_grad=False
-        )
-        self.g2 = nn.Parameter(torch.empty(dim, si, dtype=f8), requires_grad=False)
-        self.g2_s = nn.Parameter(torch.empty(dim // t, si // t, dtype=f32), requires_grad=False)
-        self.g13_sf = self.g2_sf = (
-            None  # the shard's scales in DeepGEMM's layout, built by `post_load`
-        )
-
-    def post_load(self) -> None:
-        self.g13_sf = deep_gemm_weight_scale(self.g13_s, *self.g13.shape)
-        self.g2_sf = deep_gemm_weight_scale(self.g2_s, *self.g2.shape)
-
-    def forward(self, x: torch.Tensor, fp8_1x128=None) -> torch.Tensor:
-        """`fp8_1x128`: `x` as stock's FFN boundary quantized it for the shared expert from `FP8_1X128_MIN_ROWS` rows
-        (`(E4M3 [n, H], packed UE8M0)`, `nvfp4_fp8_quantize`), which stock's `GatedMLP` then takes instead of `x`."""
-        if fp8_1x128 is not None:
-            y = shared_expert_fp8_deep_gemm_prequant(
-                *fp8_1x128, self.g13, self.g13_sf, self.g2, self.g2_sf, self.limit
-            )
-        elif shared_expert_lowm_serves(x):
-            # stock's piece path (`full_tp_shared_expert_forward`) for every
-            # bf16 step of at most 64 rows, eager or graph
-            return shared_expert_lowm(x, self.w13, self.w13_s, self.w2, self.w2_s, self.limit)
-        else:
-            y = shared_expert_fp8_deep_gemm(
-                x, self.g13, self.g13_sf, self.g13_s, self.g2, self.g2_sf, self.g2_s, self.limit
-            )
-        if (
-            self.shard_scale != 1
-        ):  # stock: `shared_output *= self.shared_output_scale` (a power of two: exact)
-            y *= self.shard_scale
-        return y
 
 
 _SF_VEC = 16
@@ -1053,8 +981,10 @@ class _Layer(nn.Module):
         )
         self.tp = attn_mapping.tp_size
         self.count_shared = attn_mapping.pp_rank == 0
-        expert = K32SharedExpert if get_sm_version() == 107 else _SharedExpert
-        self.shared = expert(self.dim, cfg.moe_intermediate_size, cfg.swiglu_limit, self.tp)
+        # The checkpoint's E4M3 bytes and 32x32 scales (as per-row K32 codes) on SM103 and SM107 alike.
+        self.shared = K32SharedExpert(
+            self.dim, cfg.moe_intermediate_size, cfg.swiglu_limit, self.tp
+        )
         # A replica that adds no shared expert to the group's sum (`count_shared` False) skips it on its decode piece
         # path (no tuner there): its partial is this zero buffer, made in `post_load`; None: it runs.
         self._zero_shared: Optional[torch.Tensor] = None
@@ -1118,12 +1048,7 @@ class _Layer(nn.Module):
         (`ModelingV2Core.sm103`). `tp16_ll_decode`: the low-latency decode of the TP16 layout on SM103
         (`ModelingV2Core.tp16_replicas` and `ll_decode`). `sm103_decode`: an SM103 generation server whose decode graphs
         run six rows (`ModelingV2Core.sm103`, `generation_role` and `six_rows`)."""
-        if isinstance(self.shared, _SharedExpert):
-            self.shared.post_load()
-        if not self.count_shared and (
-            (isinstance(self.shared, K32SharedExpert) and self.shared.piece is not None)
-            or (isinstance(self.shared, _SharedExpert) and tp16_ll_decode)
-        ):
+        if not self.count_shared and self.shared.piece is not None:
             self._zero_shared = torch.zeros(
                 SHARED_LOWM_MAX_ROWS,
                 self.dim,
@@ -1131,10 +1056,11 @@ class _Layer(nn.Module):
                 device=self.moe.gate_bias.device,
             )
         self._shared_range = None
+        # The split kernels are SM107's; SM103 keeps the whole decode piece.
         if (
-            isinstance(self.shared, K32SharedExpert)
-            and self.shared.piece is not None
+            self.shared.piece is not None
             and self.mapping.tp_size == 2 * self.tp
+            and get_sm_version() == 107
         ):
             ranges = shared_split_ranges(self.shared.w2.shape[1] // self.shared.replicas)
             if all(
@@ -1160,8 +1086,9 @@ class _Layer(nn.Module):
             dd_cluster16, sm103, sm103_decode=sm103_decode, tp16_ll_decode=tp16_ll_decode
         )
         if hc_boundary.supported(self.dim):
-            for n in ("attn", "ffn"):
-                setattr(self, f"hc_{n}_bw", hc_boundary.prepare_weight(getattr(self, f"hc_{n}_fn")))
+            # The single-pass boundary's fragments keep the stored FP32 mixer, which its kernel rounds itself.
+            self.hc_attn_bw = hc_boundary.prepare_weight(self.hc_attn_fn, fp32=True)
+            self.hc_ffn_bw = hc_boundary.prepare_weight(self.hc_ffn_fn, fp32=True)
             torch.cuda.current_stream().synchronize()
         # the split boundaries' one-shot all-reduce (`ModelingV2Core.post_load`)
         self.lamport = lamport
@@ -1178,19 +1105,17 @@ class _Layer(nn.Module):
             self.moe.lamport_fc2 = lamport_fc2
             self._se_fence = torch.zeros(1, dtype=torch.int32, device=lamport_fc2.device)
             rsar_prime(lamport, self.moe.topk, True, fc2_lamport=True)
-        # Each TP rank has the same residual. Prepare the mixer weight and an arrival ticket per boundary for the
-        # single-launch mixer (TF32 MMA or FMA).
+        # Each TP rank has the same residual. Prepare the checkpoint's FP32 mixer weight and an arrival ticket per
+        # boundary for the single-launch FMA mixer.
         self._fma = None
         self._fma_carveout = None if self._shared_range is None else _SPLIT_FMA_SMEM_CARVEOUT
         if hc_fma_fits(1, self.dim, self.hc):
             self._fma = {
-                # SM107 keeps the checkpoint's FP32 mixer weight (the FP32 mixer's accuracy); the others
-                # round it to TF32 as their DeepGEMM TF32 mixer does
                 n: hc_fma_state(
                     getattr(self, f"hc_{n}_fn"),
                     self.dim,
                     self.sinkhorn,
-                    tf32_weight=get_sm_version() != 107,
+                    tf32_weight=False,
                     smem_carveout=self._fma_carveout,
                 )
                 for n in ("attn", "ffn")
@@ -1299,7 +1224,7 @@ class _Layer(nn.Module):
 
     def _coefficients(self, which: str, residual: torch.Tensor, release_after_wait: bool = False):
         """The boundary's own (pre, post, comb) on the side stream -> (pre, post, comb, event to wait on). Up to 8 rows
-        use a single MMA or FMA launch. With release_after_wait, dependents can launch after
+        use a single FMA launch on the FP32 mixer. With release_after_wait, dependents can launch after
         the dependency wait. Larger batches use the mixer GEMM and bigfuse."""
         scale, base = getattr(self, f"hc_{which}_scale"), getattr(self, f"hc_{which}_base")
         tail = (self.hc, self.sinkhorn, self.norm_eps, self.hc_eps, _HC_POST_MULT)
@@ -1319,6 +1244,7 @@ class _Layer(nn.Module):
                     *tail,
                     release_after_wait=release_after_wait,
                     smem_carveout=self._fma_carveout,
+                    tf32_weight=False,
                 )
             else:
                 fn = getattr(self, f"hc_{which}_fn")
@@ -1354,7 +1280,7 @@ class _Layer(nn.Module):
             and self._coeff_stream is not None
             and do_multi_stream()
             and hc_boundary.available(
-                n, self.dim, with_post, self.sinkhorn, deferred=True, mxfp8=mx
+                n, self.dim, with_post, self.sinkhorn, deferred=True, mxfp8=mx, fp32=True
             )
         )
         if with_post and hc_mega_boundary.available(n, self.dim):
@@ -1376,7 +1302,8 @@ class _Layer(nn.Module):
             )
             return out + ((None,) if mxfp8 is False else ()) + (None,)
         if bw is not None and (
-            defer or hc_boundary.available(n, self.dim, with_post, self.sinkhorn, mxfp8=mx)
+            defer
+            or hc_boundary.available(n, self.dim, with_post, self.sinkhorn, mxfp8=mx, fp32=True)
         ):
             side = (self._coeff_stream, *self._events[which]) if defer else None
             out = hc_boundary(
@@ -1898,18 +1825,12 @@ class ModelingV2Core(DecoderModel):
                 )
             )  # fmt: skip
         )
-        fma = self.layers[0]._fma
         logger.info(
             f"modeling_v2 deepseek_v41 tep8 mHC coefficients: rank {self.mapping.rank}, "
             + (
                 "the mixer GEMM and bigfuse at every row count"
-                if fma is None
-                else "1..8 rows in one launch on the "
-                + (
-                    "FP32 mixer weight"
-                    if fma["attn"][0].data_ptr() == self.layers[0].hc_attn_fn.data_ptr()
-                    else "TF32-rounded mixer weight"
-                )
+                if self.layers[0]._fma is None
+                else "1..8 rows in one launch on the FP32 mixer weight"
             )
         )
         self.engram_hash = EngramHash(self.cfg, self.checkpoint_dir, torch.device("cuda"))

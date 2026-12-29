@@ -87,8 +87,8 @@ def test_shared_expert_fp8_cells(op, cell, certifying):  # noqa: F811
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
-    reason="SM107 K32 shared expert",
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 3), (10, 7)),
+    reason="SM103 / SM107 K32 shared expert",
 )
 @pytest.mark.parametrize(
     "cell", shared_expert_k32.CELLS, ids=[c.why for c in shared_expert_k32.CELLS]

@@ -95,8 +95,8 @@ def _inputs(s, gen):
     "cell", csa2_o_projection.CELLS, ids=[c.why[:48] for c in csa2_o_projection.CELLS]
 )
 def test_certified_cells(cell, certifying):  # noqa: F811
-    if cell.spec.get("k32") and torch.cuda.get_device_capability() != (10, 7):
-        pytest.skip("SM107 K32 projection")
+    if cell.spec.get("k32") and torch.cuda.get_device_capability() not in ((10, 3), (10, 7)):
+        pytest.skip("SM103 / SM107 K32 projection")
     certifying(csa2_o_projection)
     args, wo_b_scale = _inputs(cell.spec, gen_for(cell))
     lowm, graph = cell.spec.get("lowm", False), cell.spec.get("graph", False)
@@ -222,8 +222,8 @@ def test_sm103_o_projection_tuning(monkeypatch):
 
 @pytest.mark.parametrize("cell", csa2_o_a_lowm.CELLS, ids=[c.why[:48] for c in csa2_o_a_lowm.CELLS])
 def test_o_a_lowm_cells(cell, certifying):  # noqa: F811
-    if cell.spec.get("k32") and torch.cuda.get_device_capability() != (10, 7):
-        pytest.skip("SM107 K32 projection")
+    if cell.spec.get("k32") and torch.cuda.get_device_capability() not in ((10, 3), (10, 7)):
+        pytest.skip("SM103 / SM107 K32 projection")
     certifying(csa2_o_a_lowm)
     s = dict(cell.spec, n=5120)
     args, wo_b_scale = _inputs(s, gen_for(cell))

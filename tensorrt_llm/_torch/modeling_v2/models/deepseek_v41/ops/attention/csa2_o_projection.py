@@ -19,7 +19,8 @@ forward). The engine's decode path (`csa2/projection.py`) is reproduced here:
   `native_eager` (tep8): outside decode graphs O-B is stock's native autotuned projection GEMM at every row count
   (`native_mxfp8_gemm`), as `csa2_mxfp8_linear(native_eager=True)`.
 
-SM107 uses the checkpoint's E4M3 bytes and K32 codes. SM103 uses block-128 scales.
+SM107 and the tep8 target on SM103 use the checkpoint's E4M3 bytes and K32 codes; other SM103 targets use
+block-128 scales.
 """
 
 from __future__ import annotations
