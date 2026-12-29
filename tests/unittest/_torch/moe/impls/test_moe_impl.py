@@ -575,7 +575,7 @@ def test_rubin_routing_profiles_local_rows_once(
     select_regions(monkeypatch, "moe")
     # Importing the Rubin target loads SM107 native ops. Run its real chunk method on CPU.
     source = (
-        Path(__file__).resolve().parents[4]
+        Path(__file__).resolve().parents[5]
         / "tensorrt_llm/_torch/modeling_v2/models/glm_moe_dsa"
         / "glm_5_2_nvfp4__sm_107__high_throughput/_experts.py"
     )
@@ -591,7 +591,7 @@ def test_rubin_routing_profiles_local_rows_once(
     ids = torch.zeros((4 if direct else 2, 1), dtype=torch.int32)
     routes = ids, torch.ones_like(ids, dtype=torch.float32)
     launch = Mock(return_value=x)
-    namespace = {
+    namespace: dict[str, Any] = {
         "torch": torch,
         "MegaMoeBuffers": SimpleNamespace,
         "MegaMoeLaunchBucket": SimpleNamespace,
