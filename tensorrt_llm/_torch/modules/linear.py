@@ -5115,7 +5115,7 @@ class Linear(nn.Module):
         method_type = type(quant_method)
         if (method_type is FP8BlockScalesLinearMethod
                 and quant_config is not None and quant_config.group_size == 32
-                and get_sm_version() == 107):
+                and get_sm_version() in (103, 107)):
             return FP8BlockScalesK32LinearMethod()
         if method_type is W4A16NVFP4LinearMethod:
             # Marlin by default on SM120/121, explicit opt-in elsewhere.

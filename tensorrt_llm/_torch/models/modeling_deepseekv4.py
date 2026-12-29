@@ -2352,12 +2352,13 @@ class DeepseekV4MoE(nn.Module):
             )
         ]
         block_size = max(quantized_block_sizes, default=1)
-        # The down projection still quantizes activations in groups of 128.
-        if (
+        k32_shared = (
             down_quant_config is not None
             and down_quant_config.quant_algo == QuantAlgo.FP8_BLOCK_SCALES
             and down_quant_config.group_size == 32
-        ):
+        )
+        # The down projection still quantizes activations in groups of 128.
+        if k32_shared:
             block_size = max(block_size, 128)
         shared_tp_size, self.shared_output_scale = self._compute_shared_expert_tp_size(
             shared_expert_intermediate_size, block_size
@@ -2425,7 +2426,9 @@ class DeepseekV4MoE(nn.Module):
             config=shared_model_config,
             overridden_tp_size=shared_tp_size,
             reduce_output=False,
-            use_cute_dsl_blockscaling_mm=model_config.use_cute_dsl_blockscaling_mm,
+            # The CuTe DSL GEMM has no K32 kernel off SM107; there K32 shared experts run DeepGEMM.
+            use_cute_dsl_blockscaling_mm=model_config.use_cute_dsl_blockscaling_mm
+            and not (k32_shared and get_sm_version() != 107),
             swiglu_limit=swiglu_limit,
             **shared_mlp_kwargs,
         )
