@@ -18,8 +18,7 @@ weight before quantizing it, so the output is already the MHA operand).
 The GEMM is the CuTe DSL ``Sm100BlockScaledPersistentDenseGemmKernel`` (vendored as
 ``_deps/dense_blockscaled_gemm_persistent.py``), wrapped so it takes tensors and runs through
 TVM-FFI (``GlmMxf8Gemm``); the problem shape is a runtime argument, so one compiled
-instance per (op, tile) serves every row count.  Each op compiles its own instance
-named ``glm52_ctx_proj_mxf8_<op>`` so a census can tell them apart.
+instance per (op, tile) serves every row count.
 
 The FP8 context MHA's K / V expansion GEMMs (``kv_b_expand_k_mxf8`` K = 576,
 ``kv_b_expand_v512_mxf8`` K = 512, both E4M3 out) take an A operand that is already
@@ -210,8 +209,8 @@ def compile_gemm(
         gemm = GlmMxf8Gemm(_SF_VEC, tiler, cluster)
         gemm.n_split_k = abi.n_split_k
         gemm.pdl_weights_first = pdl
-        gemm.kernel.set_name_prefix(
-            f"glm52_ctx_proj_mxf8_{op}" + ("_pdl" if pdl else ""), remove_cutlass_symbol=True
+        GlmMxf8Gemm.kernel.set_name_prefix(
+            GlmMxf8Gemm.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
         )
         mac = cutlass.utils.HardwareInfo().get_max_active_clusters(cluster[0] * cluster[1])
         c_dtype = cutlass.Uint8 if abi.out_e4m3 else cutlass.BFloat16

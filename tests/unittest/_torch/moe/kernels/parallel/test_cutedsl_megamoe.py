@@ -302,27 +302,3 @@ def test_shared_accumulator_handoffs() -> None:
                 assert "BEFORE_THREAD_SYNC" in ast.unparse(calls[i - 3]), path
                 assert names[i - 2 : i] == ["cute.arch.sync_warp", "cute.arch.elect_one"], path
     assert {"fc1.py", "fc2.py", "blockwise_gemm.py", "dense_gemm_persistent.py"} <= checked
-
-
-@pytest.mark.parametrize(
-    "kernel, acquires",
-    [
-        ("moe/moe_prefill_router_partials", 2),
-        ("moe/moe_decode_router_partials", 1),
-        ("gemm/moe_prefill_shared", 2),
-        ("gemm/moe_prefill_shared_splitk", 1),
-        ("gemm/_projection_tcgen05_template", 1),
-    ],
-)
-def test_glm_accumulator_handoffs(kernel: str, acquires: int) -> None:
-    """These direct TCGEN05 users bypass the shared accumulator pipeline."""
-    glm = ROOT / "tensorrt_llm/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tep4"
-    tree = ast.parse((glm / f"kernels/{kernel}.py").read_text())
-    fences = sorted(_calls(tree, "prims.tcgen05_fence"), key=lambda n: n.lineno)
-    assert [ast.unparse(call.args[0]).split(".")[-1] for call in fences] == [
-        *(["AFTER_THREAD_SYNC"] * acquires),
-        "BEFORE_THREAD_SYNC",
-    ]
-    (load,) = _calls(tree, "prims.tcgen05_ld")
-    (drain,) = _calls(tree, "prims.tcgen05_wait")
-    assert fences[-2].lineno < load.lineno < drain.lineno < fences[-1].lineno

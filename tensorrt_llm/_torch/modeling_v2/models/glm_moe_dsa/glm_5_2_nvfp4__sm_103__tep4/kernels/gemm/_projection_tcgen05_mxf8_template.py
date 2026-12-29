@@ -627,6 +627,7 @@ def kernel(
     prims.barrier_cta_sync(0)
     while not prims.mbarrier_try_wait_parity(acc_mbar, 0, time_limit=10_000_000):
         pass
+    prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
     sp = warp_idx % cutlass.Int32(4)
     owner_id = sp * cutlass.Int32(WARP_THREADS) + lane
