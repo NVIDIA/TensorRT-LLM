@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""FlashAttention-4 (CuTe DSL) loading and SM90/SM100 generation kernels for FA4 FMHA libraries.
+"""FlashAttention-4 (CuTe DSL) generation kernels on SM90 and SM100, shared by the FA4 FMHA libraries.
 
 ``flash_attn4_generation`` (decode and linear speculative verification) and the shared-prefix
 attention of ``shared_prefix_fa4`` / ``sampling_shared_prefix`` both use:
@@ -51,6 +51,7 @@ if TYPE_CHECKING:
 
 
 FA4_TILE_MN = (64, 128)
+FA4_NUM_THREADS = 256
 """FA4 SM90 tile for generation rows. With GQA packing a row holds ``q_len * heads_per_kv_head``
 query rows, usually far fewer than 128, so a 64-row tile pads less than the default 128-row one."""
 
@@ -82,15 +83,14 @@ def fa4_arch_supported(
 
 
 def fa4_generation_options(device=None) -> dict:
-    """Tile options for FA4 calls over generation rows.
+    """Tile and thread options of the FA4 calls over generation rows.
 
-    FA4 derives the SM90 thread layout from the 64-row tile of ``FA4_TILE_MN``.
-    SM100 takes FA4's own defaults (128-row tile,
+    SM90 uses the 64-row tile of ``FA4_TILE_MN``. SM100 takes FA4's own defaults (128-row tile,
     two Q stages, a warp-specialized kernel that sets its own thread count).
     """
     index = torch.device(device).index if device is not None else None
     if _fa4_sm(index) == 90:
-        return dict(tile_mn=FA4_TILE_MN)
+        return dict(tile_mn=FA4_TILE_MN, num_threads=FA4_NUM_THREADS)
     return {}
 
 
