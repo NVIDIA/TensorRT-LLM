@@ -631,8 +631,10 @@ def test_mnnvl_moe_restore_continues_if_rollback_fails(monkeypatch):
     with pytest.raises(RuntimeError, match="frontend failed"):
         MnnvlMoe.checkpoint_restore(_FakeComm())
 
+    first._checkpoint_restore_failed.assert_called_once_with()
     first.checkpoint_fail_closed.assert_called_once_with()
     second._checkpoint_restore_failed.assert_called_once_with()
+    second.checkpoint_fail_closed.assert_not_called()
     for workspace in (first, second):
         workspace._checkpoint_restore_complete.assert_not_called()
 
