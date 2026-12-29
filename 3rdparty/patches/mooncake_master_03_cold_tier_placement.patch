@@ -10,19 +10,26 @@ index df6a5576..dd9bf391 100644
  #include "mutex.h"
  #include "tenant_id.h"
  #include "types.h"
-@@ -21,7 +22,10 @@ class LocalSsdTaskMailbox {
+@@ -21,9 +22,16 @@ class LocalSsdTaskMailbox {
     public:
      explicit LocalSsdTaskMailbox(bool enable_offloading);
  
 -    ErrorCode EnqueueOffload(OffloadTaskItem task, size_t limit);
-+    // `accepted`, when given, is incremented under the mailbox lock once the
-+    // task is queued, so a removal that takes the task finds it counted.
++    // `accepted` / `accepted_bytes`, when given, grow by one task and its size
++    // under the mailbox lock once the task is queued, so a removal that takes
++    // the task finds it counted.
 +    ErrorCode EnqueueOffload(OffloadTaskItem task, size_t limit,
-+                             std::atomic<int64_t>* accepted = nullptr);
++                             std::atomic<int64_t>* accepted = nullptr,
++                             std::atomic<int64_t>* accepted_bytes = nullptr);
      std::vector<OffloadTaskItem> SetOffloadingAndTakePending(bool enabled);
-     bool RemoveOffload(const TenantId& tenant_id, std::string_view key);
+-    bool RemoveOffload(const TenantId& tenant_id, std::string_view key);
++    // `removed_bytes`, when given, receives the removed task's size.
++    bool RemoveOffload(const TenantId& tenant_id, std::string_view key,
++                       int64_t* removed_bytes = nullptr);
  
-@@ -35,6 +39,11 @@ class LocalSsdTaskMailbox {
+     ErrorCode EnqueuePromotion(PromotionTaskItem task);
+     std::vector<PromotionTaskItem> TakePromotions(size_t max_items);
+@@ -35,6 +43,11 @@ class LocalSsdTaskMailbox {
      void RequestRemoveAll();
      bool ConsumeRemoveAll();
  
@@ -34,7 +41,17 @@ index df6a5576..dd9bf391 100644
     private:
      mutable Mutex mutex_;
      bool enable_offloading_ GUARDED_BY(mutex_);
-@@ -107,6 +116,68 @@ class LocalSsdManager {
+@@ -84,7 +97,8 @@ class LocalSsdManager {
+     ErrorCode EnqueueOffload(const UUID& client_id, OffloadTaskItem task,
+                              size_t limit);
+     tl::expected<std::vector<OffloadTaskItem>, ErrorCode>
+-    SetOffloadingAndTakePending(const UUID& client_id, bool enabled);
++    SetOffloadingAndTakePending(const UUID& client_id, bool enabled,
++                                int64_t in_flight_ttl_ms = 600000);
+     bool RemoveOffload(const UUID& client_id, const TenantId& tenant_id,
+                        std::string_view key);
+     size_t RemoveOffloadFromAll(const TenantId& tenant_id,
+@@ -107,6 +121,77 @@ class LocalSsdManager {
  
      void Clear();
  
@@ -48,7 +65,7 @@ index df6a5576..dd9bf391 100644
 +    // (seed in [0, 2^64) selects the point), so hot owners fill at an equal
 +    // pace. nullopt when every hot client is full or refusing.
 +    // [ColdPlace] page_bytes > 0: room also subtracts the queued pages and this
-+    // one, (outstanding + 1) x page_bytes.
++    // one (queued bytes + page_bytes).
 +    std::optional<UUID> PickHotTarget(uint64_t seed, double max_ratio,
 +                                      int64_t page_bytes = 0) const;
 +    // [FullRedir] the cold client that accepts offloads with the most room
@@ -61,33 +78,42 @@ index df6a5576..dd9bf391 100644
 +
 +    // [HotAlt] offload health of a client, for the alternate hot owner try.
 +    static int64_t NowMs();
-+    // A notify batch from the client: ok = persisted, total = ok + NACK.
-+    void RecordOffloadResult(const UUID& client_id, uint64_t ok,
-+                             uint64_t total);
++    // A notify batch from the client: ok = persisted entries.
++    void RecordOffloadResult(const UUID& client_id, uint64_t ok);
++    // [ColdPlace] ends one task the client drained, matched by tenant, key
++    // and size (size <= 0 matches any size): adds
++    // `used_delta` to used_bytes and releases the task's queued bytes in one
++    // step under stats_mutex, so placement sees its bytes in exactly one of
++    // the two. A notification that matches no drained task (a rescan, a
++    // repeat) only adds used_delta. Returns the released size, -1 if none.
++    int64_t CompleteOffload(const UUID& client_id, const TenantId& tenant_id,
++                            std::string_view key, int64_t size,
++                            int64_t used_delta);
 +    struct AltHotGuards {
 +        double max_ratio;          // SSD fill mark (hot_max_ratio)
 +        size_t max_pending;        // mailbox pending must be below this
 +        int64_t max_queue_age_ms;  // last heartbeat drain within this
 +        int64_t max_ok_age_ms;     // last successful persist within this
 +    };
-+    // Hot clients other than `exclude` that pass every guard, fewest
-+    // outstanding first, then most SSD room. *skipped counts hot clients
-+    // with room that failed a health guard (pending / drain / success).
++    // Hot clients other than `exclude` that pass every guard and stay below
++    // max_ratio after their queued bytes and this page, fewest outstanding
++    // first, then most SSD room. *skipped counts hot clients with room that
++    // failed a health guard (pending / drain / success).
 +    std::vector<UUID> AltHotCandidates(const UUID& exclude,
 +                                       const AltHotGuards& guards,
-+                                       uint64_t* skipped) const;
++                                       uint64_t* skipped,
++                                       int64_t page_bytes) const;
 +    // " q: <uuid-tail>[h|c]:pending/outstanding ..." for the [SsdFill] line.
 +    std::string QueueSummary() const;
 +
 +    // [ColdPlace] cold clients that accept offloads, have room below
-+    // max_ratio after their queued pages and this one ((outstanding + 1) x
-+    // page_bytes) and
++    // max_ratio after their queued bytes and this page and
 +    // mailbox pending below max_pending. `prefer` first when it qualifies,
 +    // then fewest outstanding, then most room.
 +    std::vector<UUID> ColdCandidates(const std::optional<UUID>& prefer,
 +                                     double max_ratio, size_t max_pending,
 +                                     int64_t page_bytes) const;
-+    // [ColdPlace] (used + (outstanding + 1) x page_bytes) / capacity: the
++    // [ColdPlace] (used + queued bytes + page_bytes) / capacity: the
 +    // fill once the queued pages and this one land (0 unknown).
 +    double ProjectedFillRatio(const UUID& client_id, int64_t page_bytes) const;
 +    // [ColdPlace] hot fleet fill = sum used / sum (max_ratio x capacity) over
@@ -103,7 +129,7 @@ index df6a5576..dd9bf391 100644
     private:
      struct ClientRecord {
          explicit ClientRecord(bool enable_offloading)
-@@ -118,8 +189,20 @@ class LocalSsdManager {
+@@ -118,8 +203,29 @@ class LocalSsdManager {
          mutable Mutex stats_mutex;
          int64_t total_capacity_bytes GUARDED_BY(stats_mutex){0};
          std::atomic<int64_t> used_bytes{0};
@@ -114,6 +140,15 @@ index df6a5576..dd9bf391 100644
 +        std::atomic<int64_t> last_ok_ms{0};
 +        std::atomic<uint64_t> ok_puts{0};
 +        std::atomic<int64_t> outstanding{0};
++        // [ColdPlace] sizes of the outstanding tasks: queued in the mailbox
++        // or drained and not yet notified. A move from queued to used holds
++        // stats_mutex; placement reads used and queued under it.
++        std::atomic<int64_t> queued_bytes{0};
++        // [ColdPlace] drained, not yet notified tasks: scoped key -> (size,
++        // deadline ms). A task never notified (a lost reply, a dropped or
++        // superseded task) is released at the first drain past its deadline.
++        std::unordered_multimap<std::string, std::pair<int64_t, int64_t>>
++            in_flight GUARDED_BY(stats_mutex);
 +        std::shared_ptr<const ClientLivenessRecord> liveness
 +            GUARDED_BY(stats_mutex);
          LocalSsdTaskMailbox mailbox;
@@ -156,25 +191,51 @@ index add47977..91241452 100644
  #include <iterator>
  #include <mutex>
  #include <utility>
-@@ -11,7 +15,8 @@ LocalSsdTaskMailbox::LocalSsdTaskMailbox(bool enable_offloading)
+@@ -11,7 +15,9 @@ LocalSsdTaskMailbox::LocalSsdTaskMailbox(bool enable_offloading)
      : enable_offloading_(enable_offloading) {}
  
  ErrorCode LocalSsdTaskMailbox::EnqueueOffload(OffloadTaskItem task,
 -                                              size_t limit) {
 +                                              size_t limit,
-+                                              std::atomic<int64_t>* accepted) {
++                                              std::atomic<int64_t>* accepted,
++                                              std::atomic<int64_t>* accepted_bytes) {
      MutexLocker lock(&mutex_);
      if (!enable_offloading_) {
          return ErrorCode::UNABLE_OFFLOADING;
-@@ -23,6 +28,7 @@ ErrorCode LocalSsdTaskMailbox::EnqueueOffload(OffloadTaskItem task,
+@@ -20,9 +26,15 @@ ErrorCode LocalSsdTaskMailbox::EnqueueOffload(OffloadTaskItem task,
+         return ErrorCode::KEYS_ULTRA_LIMIT;
+     }
+     auto index = TenantId(task.tenant_id).MakeScopedKey(task.key);
++    const int64_t size = task.size;
      if (!pending_offloads_.emplace(std::move(index), std::move(task)).second) {
          return ErrorCode::OBJECT_ALREADY_EXISTS;
      }
 +    if (accepted) accepted->fetch_add(1, std::memory_order_relaxed);
++    if (accepted_bytes) {
++        accepted_bytes->fetch_add(std::max<int64_t>(0, size),
++                                  std::memory_order_relaxed);
++    }
      return ErrorCode::OK;
  }
  
-@@ -217,13 +223,385 @@ bool LocalSsdManager::AdjustUsedBytes(const UUID& client_id, int64_t delta) {
+@@ -40,9 +52,14 @@ std::vector<OffloadTaskItem> LocalSsdTaskMailbox::SetOffloadingAndTakePending(
+ }
+ 
+ bool LocalSsdTaskMailbox::RemoveOffload(const TenantId& tenant_id,
+-                                        std::string_view key) {
++                                        std::string_view key,
++                                        int64_t* removed_bytes) {
+     MutexLocker lock(&mutex_);
+-    return pending_offloads_.erase(tenant_id.MakeScopedKey(key)) != 0;
++    auto it = pending_offloads_.find(tenant_id.MakeScopedKey(key));
++    if (it == pending_offloads_.end()) return false;
++    if (removed_bytes) *removed_bytes = std::max<int64_t>(0, it->second.size);
++    pending_offloads_.erase(it);
++    return true;
+ }
+ 
+ ErrorCode LocalSsdTaskMailbox::EnqueuePromotion(PromotionTaskItem task) {
+@@ -217,30 +234,462 @@ bool LocalSsdManager::AdjustUsedBytes(const UUID& client_id, int64_t delta) {
      return true;
  }
  
@@ -218,14 +279,14 @@ index add47977..91241452 100644
 +    }
 +}
 +
-+// [ColdPlace] fill once the queued pages and the incoming one land. The
-+// projected-fill gate and the target selectors share it, so an owner the gate
-+// sends away is never picked as a target for the same page.
-+double FillAfter(int64_t used, int64_t outstanding, int64_t page_bytes,
++// [ColdPlace] fill once the queued pages (their own sizes) and the incoming
++// one land. The projected-fill gate and every target selector share it, so
++// an owner the gate sends away is never picked as a target for the same page.
++double FillAfter(int64_t used, int64_t queued_bytes, int64_t page_bytes,
 +                 int64_t capacity) {
 +    return (static_cast<double>(used) +
-+            static_cast<double>(std::max<int64_t>(0, outstanding) + 1) *
-+                static_cast<double>(std::max<int64_t>(0, page_bytes))) /
++            static_cast<double>(std::max<int64_t>(0, queued_bytes)) +
++            static_cast<double>(std::max<int64_t>(0, page_bytes))) /
 +           static_cast<double>(capacity);
 +}
 +}  // namespace
@@ -236,8 +297,8 @@ index add47977..91241452 100644
 +        .count();
 +}
 +
-+void LocalSsdManager::RecordOffloadResult(const UUID& client_id, uint64_t ok,
-+                                          uint64_t total) {
++void LocalSsdManager::RecordOffloadResult(const UUID& client_id,
++                                          uint64_t ok) {
 +    auto client = FindClient(client_id);
 +    if (!client) return;
 +    auto& r = *client->record;
@@ -245,11 +306,32 @@ index add47977..91241452 100644
 +        r.ok_puts.fetch_add(ok, std::memory_order_relaxed);
 +        r.last_ok_ms.store(NowMs(), std::memory_order_relaxed);
 +    }
-+    SubOutstanding(r.outstanding, static_cast<int64_t>(total));
++}
++
++int64_t LocalSsdManager::CompleteOffload(const UUID& client_id,
++                                         const TenantId& tenant_id,
++                                         std::string_view key, int64_t size,
++                                         int64_t used_delta) {
++    auto client = FindClient(client_id);
++    if (!client) return -1;
++    auto& r = *client->record;
++    MutexLocker stats_lock(&r.stats_mutex);
++    if (used_delta != 0) {
++        r.used_bytes.fetch_add(used_delta, std::memory_order_relaxed);
++    }
++    auto [it, end] = r.in_flight.equal_range(tenant_id.MakeScopedKey(key));
++    while (it != end && size > 0 && it->second.first != size) ++it;
++    if (it == end) return -1;
++    const int64_t released = it->second.first;
++    SubOutstanding(r.outstanding, 1);
++    SubOutstanding(r.queued_bytes, released);
++    r.in_flight.erase(it);
++    return released;
 +}
 +
 +std::vector<UUID> LocalSsdManager::AltHotCandidates(
-+    const UUID& exclude, const AltHotGuards& g, uint64_t* skipped) const {
++    const UUID& exclude, const AltHotGuards& g, uint64_t* skipped,
++    int64_t page_bytes) const {
 +    struct Cand {
 +        UUID id;
 +        int64_t outstanding;
@@ -263,18 +345,19 @@ index add47977..91241452 100644
 +            r.cold.load(std::memory_order_relaxed)) {
 +            continue;
 +        }
-+        int64_t capacity;
++        int64_t capacity, used, queued;
 +        {
 +            MutexLocker stats_lock(&r.stats_mutex);
 +            capacity = r.total_capacity_bytes;
++            used = r.used_bytes.load(std::memory_order_relaxed);
++            queued = r.queued_bytes.load(std::memory_order_relaxed);
 +        }
 +        if (capacity <= 0 || !r.mailbox.OffloadingEnabled() || !Serving(r)) {
 +            continue;
 +        }
-+        const double room =
-+            g.max_ratio * static_cast<double>(capacity) -
-+            static_cast<double>(r.used_bytes.load(std::memory_order_relaxed));
-+        if (room <= 0.0) continue;
++        const double after = FillAfter(used, queued, page_bytes, capacity);
++        if (after >= g.max_ratio) continue;
++        const double room = (g.max_ratio - after) * static_cast<double>(capacity);
 +        const bool healthy =
 +            r.mailbox.PendingOffloadCount() < g.max_pending &&
 +            r.ok_puts.load(std::memory_order_relaxed) > 0 &&
@@ -355,23 +438,22 @@ index add47977..91241452 100644
 +    double total = 0.0;
 +    for (size_t i = 0; i < hot.size(); ++i) {
 +        auto& record = *hot[i].second;
-+        int64_t capacity;
++        int64_t capacity, used, queued;
 +        {
 +            MutexLocker stats_lock(&record.stats_mutex);
 +            capacity = record.total_capacity_bytes;
++            used = record.used_bytes.load(std::memory_order_relaxed);
++            queued = record.queued_bytes.load(std::memory_order_relaxed);
 +        }
 +        if (capacity <= 0 || !record.mailbox.OffloadingEnabled() ||
 +            !Serving(record)) {
 +            continue;
 +        }
-+        const int64_t used = record.used_bytes.load(std::memory_order_relaxed);
 +        double room = max_ratio * static_cast<double>(capacity) -
 +                      static_cast<double>(used);
 +        if (page_bytes > 0) {
 +            // [ColdPlace] queued pages and this one land too.
-+            const double after =
-+                FillAfter(used, record.outstanding.load(std::memory_order_relaxed),
-+                          page_bytes, capacity);
++            const double after = FillAfter(used, queued, page_bytes, capacity);
 +            room = after < max_ratio
 +                       ? (max_ratio - after) * static_cast<double>(capacity)
 +                       : 0.0;
@@ -448,19 +530,19 @@ index add47977..91241452 100644
 +    for (auto& client : SnapshotClients()) {
 +        auto& r = *client.record;
 +        if (!r.cold.load(std::memory_order_relaxed)) continue;
-+        int64_t capacity;
++        int64_t capacity, used, queued;
 +        {
 +            MutexLocker stats_lock(&r.stats_mutex);
 +            capacity = r.total_capacity_bytes;
++            used = r.used_bytes.load(std::memory_order_relaxed);
++            queued = r.queued_bytes.load(std::memory_order_relaxed);
 +        }
 +        if (capacity <= 0 || !r.mailbox.OffloadingEnabled() || !Serving(r)) {
 +            continue;
 +        }
 +        const int64_t out =
 +            std::max<int64_t>(0, r.outstanding.load(std::memory_order_relaxed));
-+        const double after = FillAfter(
-+            r.used_bytes.load(std::memory_order_relaxed), out, page_bytes,
-+            capacity);
++        const double after = FillAfter(used, queued, page_bytes, capacity);
 +        if (after >= max_ratio) continue;
 +        const double room = (max_ratio - after) * static_cast<double>(capacity);
 +        if (r.mailbox.PendingOffloadCount() >= max_pending) continue;
@@ -485,15 +567,15 @@ index add47977..91241452 100644
 +    auto client = FindClient(client_id);
 +    if (!client) return 0.0;
 +    auto& r = *client->record;
-+    int64_t capacity;
++    int64_t capacity, used, queued;
 +    {
 +        MutexLocker stats_lock(&r.stats_mutex);
 +        capacity = r.total_capacity_bytes;
++        used = r.used_bytes.load(std::memory_order_relaxed);
++        queued = r.queued_bytes.load(std::memory_order_relaxed);
 +    }
 +    if (capacity <= 0) return 0.0;
-+    return FillAfter(r.used_bytes.load(std::memory_order_relaxed),
-+                     r.outstanding.load(std::memory_order_relaxed), page_bytes,
-+                     capacity);
++    return FillAfter(used, queued, page_bytes, capacity);
 +}
 +
 +double LocalSsdManager::HotFleetFill(double max_ratio) const {
@@ -556,23 +638,51 @@ index add47977..91241452 100644
          return ErrorCode::SEGMENT_NOT_FOUND;
      }
 -    return client->record->mailbox.EnqueueOffload(std::move(task), limit);
-+    return client->record->mailbox.EnqueueOffload(std::move(task), limit,
-+                                                   &client->record->outstanding);
++    return client->record->mailbox.EnqueueOffload(
++        std::move(task), limit, &client->record->outstanding,
++        &client->record->queued_bytes);
  }
  
  tl::expected<std::vector<OffloadTaskItem>, ErrorCode>
-@@ -233,14 +611,26 @@ LocalSsdManager::SetOffloadingAndTakePending(const UUID& client_id,
+ LocalSsdManager::SetOffloadingAndTakePending(const UUID& client_id,
+-                                             bool enabled) {
++                                             bool enabled,
++                                             int64_t in_flight_ttl_ms) {
+     auto client = FindClient(client_id);
      if (!client) {
          return tl::unexpected(ErrorCode::SEGMENT_NOT_FOUND);
      }
 -    return client->record->mailbox.SetOffloadingAndTakePending(enabled);
 +    auto& r = *client->record;
 +    auto tasks = r.mailbox.SetOffloadingAndTakePending(enabled);
++    const int64_t now = NowMs();
++    MutexLocker stats_lock(&r.stats_mutex);
++    // Drained tasks are queued until the client notifies them
++    // (CompleteOffload) or until their deadline (past the master's offload
++    // task expiry, after which it no longer waits for them either).
++    for (auto it = r.in_flight.begin(); it != r.in_flight.end();) {
++        if (it->second.second > now) {
++            ++it;
++            continue;
++        }
++        SubOutstanding(r.outstanding, 1);
++        SubOutstanding(r.queued_bytes, it->second.first);
++        it = r.in_flight.erase(it);
++    }
 +    if (enabled) {
-+        r.last_drain_ms.store(NowMs(), std::memory_order_relaxed);
++        r.last_drain_ms.store(now, std::memory_order_relaxed);
++        for (const auto& t : tasks) {
++            r.in_flight.emplace(
++                TenantId(t.tenant_id).MakeScopedKey(t.key),
++                std::make_pair(std::max<int64_t>(0, t.size),
++                               now + in_flight_ttl_ms));
++        }
 +    } else {
 +        // the master drops these tasks (offloading disabled)
++        int64_t bytes = 0;
++        for (const auto& t : tasks) bytes += std::max<int64_t>(0, t.size);
 +        SubOutstanding(r.outstanding, static_cast<int64_t>(tasks.size()));
++        SubOutstanding(r.queued_bytes, bytes);
 +    }
 +    return tasks;
  }
@@ -582,30 +692,40 @@ index add47977..91241452 100644
                                      std::string_view key) {
      auto client = FindClient(client_id);
 -    return client && client->record->mailbox.RemoveOffload(tenant_id, key);
-+    if (client && client->record->mailbox.RemoveOffload(tenant_id, key)) {
++    int64_t bytes = 0;
++    if (client && client->record->mailbox.RemoveOffload(tenant_id, key, &bytes)) {
 +        SubOutstanding(client->record->outstanding, 1);
++        SubOutstanding(client->record->queued_bytes, bytes);
 +        return true;
 +    }
 +    return false;
  }
  
  size_t LocalSsdManager::RemoveOffloadFromAll(const TenantId& tenant_id,
-@@ -248,7 +638,10 @@ size_t LocalSsdManager::RemoveOffloadFromAll(const TenantId& tenant_id,
+@@ -248,7 +697,12 @@ size_t LocalSsdManager::RemoveOffloadFromAll(const TenantId& tenant_id,
      auto clients = SnapshotClients();
      size_t removed = 0;
      for (auto& client : clients) {
 -        removed += client.record->mailbox.RemoveOffload(tenant_id, key);
-+        if (client.record->mailbox.RemoveOffload(tenant_id, key)) {
++        int64_t bytes = 0;
++        if (client.record->mailbox.RemoveOffload(tenant_id, key, &bytes)) {
 +            ++removed;
 +            SubOutstanding(client.record->outstanding, 1);
++            SubOutstanding(client.record->queued_bytes, bytes);
 +        }
      }
      return removed;
  }
-@@ -292,6 +685,7 @@ bool LocalSsdManager::CancelOffloadsIfAllPending(
+@@ -291,7 +745,12 @@ bool LocalSsdManager::CancelOffloadsIfAllPending(
+         }
      }
      for (auto& client : clients) {
-         client.record->mailbox.pending_offloads_.erase(index);
+-        client.record->mailbox.pending_offloads_.erase(index);
++        auto& pending = client.record->mailbox.pending_offloads_;
++        auto it = pending.find(index);
++        SubOutstanding(client.record->queued_bytes,
++                       std::max<int64_t>(0, it->second.size));
++        pending.erase(it);
 +        SubOutstanding(client.record->outstanding, 1);
      }
      return true;
@@ -682,7 +802,20 @@ index e3b5960e..fe56a0f3 100644
      if (err != ErrorCode::OK && err != ErrorCode::SEGMENT_ALREADY_EXISTS) {
          if (inserted) {
              client_liveness_records_.erase(client_id);
-@@ -8142,6 +8173,10 @@ auto MasterService::ReportSsdCapacity(const UUID& client_id,
+@@ -8097,7 +8128,11 @@ auto MasterService::OffloadObjectHeartbeat(const UUID& client_id,
+     }
+     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+     auto pending = local_ssd_manager_.SetOffloadingAndTakePending(
+-        client_id, enable_offloading);
++        client_id, enable_offloading,
++        // twice the task TTL: the expiry sweep itself runs once per TTL
++        std::chrono::duration_cast<std::chrono::milliseconds>(
++            2 * put_start_release_timeout_sec_)
++            .count());
+     if (!pending) {
+         LOG(ERROR) << "Local disk segment not found with client id = "
+                    << client_id;
+@@ -8142,6 +8177,10 @@ auto MasterService::ReportSsdCapacity(const UUID& client_id,
      if (ssd_total_capacity_bytes < 0) {
          return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
      }
@@ -693,7 +826,7 @@ index e3b5960e..fe56a0f3 100644
      const auto record = FindClientRecord(client_id);
      auto retaining_guard =
          record ? record->TryAcquireRetainingGuard() : std::nullopt;
-@@ -8158,6 +8193,14 @@ auto MasterService::ReportSsdCapacity(const UUID& client_id,
+@@ -8158,6 +8197,14 @@ auto MasterService::ReportSsdCapacity(const UUID& client_id,
          }
          return tl::make_unexpected(capacity.error());
      }
@@ -708,7 +841,7 @@ index e3b5960e..fe56a0f3 100644
      int64_t old_capacity = capacity->previous_bytes;
      if (ssd_total_capacity_bytes != old_capacity) {
          if (old_capacity > 0) {
-@@ -8172,6 +8215,27 @@ auto MasterService::ReportSsdCapacity(const UUID& client_id,
+@@ -8172,6 +8219,27 @@ auto MasterService::ReportSsdCapacity(const UUID& client_id,
      return {};
  }
  
@@ -736,20 +869,64 @@ index e3b5960e..fe56a0f3 100644
  auto MasterService::NotifyOffloadSuccess(
      const UUID& client_id, const std::vector<OffloadTaskItem>& tasks,
      const std::vector<StorageObjectMetadata>& metadatas)
-@@ -8190,6 +8254,12 @@ auto MasterService::NotifyOffloadSuccess(
+@@ -8190,24 +8258,123 @@ auto MasterService::NotifyOffloadSuccess(
      // below). NACK cleanups still run for the rest of the batch; the caller
      // gets SEGMENT_NOT_FOUND so a rescan stops re-registering.
      bool refused_unmounted = false;
 +    {
-+        // [HotAlt] persist history + outstanding for the alternate hot try.
++        // [HotAlt] persist history for the alternate hot try.
 +        uint64_t ok = 0;
 +        for (const auto& md : metadatas) ok += md.data_size >= 0 ? 1 : 0;
-+        local_ssd_manager_.RecordOffloadResult(client_id, ok, tasks.size());
++        local_ssd_manager_.RecordOffloadResult(client_id, ok);
 +    }
++    // [ColdPlace] a drained task stays queued until its bytes are in
++    // used_bytes (CompleteOffload below) or, for a NACK, until it is handed
++    // on; missing objects, existing replicas and early returns release
++    // theirs when this scope ends. Each task releases at most once.
++    std::vector<TenantId> tenants;
++    for (const auto& t : tasks) {
++        tenants.push_back(enable_multi_tenants_ ? TenantId(t.tenant_id)
++                                                : TenantId::Default());
++    }
++    std::vector<char> released(tasks.size(), 0);
++    struct ReleaseOnExit {
++        LocalSsdManager& manager;
++        const UUID& client_id;
++        const std::vector<OffloadTaskItem>& tasks;
++        const std::vector<TenantId>& tenants;
++        const std::vector<StorageObjectMetadata>& metadatas;
++        const std::vector<char>& released;
++        ~ReleaseOnExit() {
++            for (size_t i = 0; i < tasks.size(); ++i) {
++                if (released[i]) continue;
++                manager.CompleteOffload(
++                    client_id, tenants[i], tasks[i].key,
++                    tasks[i].size > 0 ? tasks[i].size : metadatas[i].data_size,
++                    0);
++            }
++        }
++    } release_on_exit{local_ssd_manager_, client_id, tasks, tenants, metadatas,
++                      released};
  
      for (size_t i = 0; i < tasks.size(); ++i) {
          const auto& task = tasks[i];
-@@ -8208,6 +8278,66 @@ auto MasterService::NotifyOffloadSuccess(
+         const auto& metadata = metadatas[i];
+-        const TenantId task_tenant = enable_multi_tenants_
+-                                         ? TenantId(task.tenant_id)
+-                                         : TenantId::Default();
++        const TenantId& task_tenant = tenants[i];
+         const auto request_object_id =
+             MakeObjectIdentityForRequest(task.key, task_tenant);
+ 
+         // NACK sentinel: offload failed on worker. Clean up the
+         // offloading_task + dec_refcnt but skip AddReplica.
+         if (metadata.data_size < 0) {
++            // The drained size, for a key-only NACK handed on below.
++            const int64_t drained = local_ssd_manager_.CompleteOffload(
++                client_id, task_tenant, task.key, task.size, 0);
++            released[i] = 1;
+             std::shared_lock<std::shared_mutex> shared_lock(
+                 master_state_mutex_);
              MetadataAccessorRW accessor(this, request_object_id);
              if (accessor.Exists()) {
                  auto& offloading_task = accessor.GetState().offloading_task;
@@ -798,9 +975,12 @@ index e3b5960e..fe56a0f3 100644
 +                        local_ssd_manager_.IsServing(*owner) &&
 +                        local_ssd_manager_.EnqueueOffload(
 +                            *owner,
-+                            OffloadTaskItem{.tenant_id = task.tenant_id,
-+                                            .key = task.key,
-+                                            .size = task.size},
++                            OffloadTaskItem{
++                                .tenant_id = task_tenant.value(),
++                                .key = task.key,
++                                .size = task.size > 0
++                                            ? task.size
++                                            : std::max<int64_t>(0, drained)},
 +                            offloading_queue_limit_) == ErrorCode::OK) {
 +                        // The failed destination hands its part to the
 +                        // owner; the other destinations keep theirs.
@@ -816,7 +996,21 @@ index e3b5960e..fe56a0f3 100644
                  if (offloading_task) {
                      auto source = accessor.Get().GetReplicaByID(
                          offloading_task->source_id);
-@@ -8359,6 +8489,199 @@ auto MasterService::NotifyOffloadSuccess(
+@@ -8346,7 +8513,12 @@ auto MasterService::NotifyOffloadSuccess(
+             added_new_local_disk_replica = res.value();
+         }
+         if (metadata.data_size > 0 && added_new_local_disk_replica) {
+-            local_ssd_manager_.AdjustUsedBytes(client_id, metadata.data_size);
++            // A key-only success (size 0) matches on the persisted size.
++            local_ssd_manager_.CompleteOffload(
++                client_id, task_tenant, task.key,
++                task.size > 0 ? task.size : metadata.data_size,
++                metadata.data_size);
++            released[i] = 1;
+         }
+     }
+ 
+@@ -8359,6 +8531,199 @@ auto MasterService::NotifyOffloadSuccess(
      return {};
  }
  
@@ -1016,7 +1210,7 @@ index e3b5960e..fe56a0f3 100644
  tl::expected<void, ErrorCode> MasterService::PushOffloadingQueue(
      const ObjectIdentity& object_id, Replica& replica,
      std::vector<UUID>* mirror_clients) {
-@@ -8414,12 +8737,320 @@ tl::expected<void, ErrorCode> MasterService::PushOffloadingQueue(
+@@ -8414,12 +8779,321 @@ tl::expected<void, ErrorCode> MasterService::PushOffloadingQueue(
          }
          const int64_t size =
              source_descriptor.get_memory_descriptor().buffer_descriptor.size_;
@@ -1160,7 +1354,8 @@ index e3b5960e..fe56a0f3 100644
 +                        int64_t{1} << 40)};
 +                uint64_t skipped = 0;
 +                const auto cands =
-+                    local_ssd_manager_.AltHotCandidates(*hot, guards, &skipped);
++                    local_ssd_manager_.AltHotCandidates(*hot, guards, &skipped,
++                                                       size);
 +                if (skipped > 0) {
 +                    g_alt_hot_skipped.fetch_add(skipped,
 +                                                std::memory_order_relaxed);
@@ -1343,7 +1538,7 @@ index e3b5960e..fe56a0f3 100644
          if (err == ErrorCode::SEGMENT_NOT_FOUND) {
              return tl::make_unexpected(ErrorCode::UNABLE_OFFLOADING);
          }
-@@ -8431,9 +9062,9 @@ tl::expected<void, ErrorCode> MasterService::PushOffloadingQueue(
+@@ -8431,9 +9105,9 @@ tl::expected<void, ErrorCode> MasterService::PushOffloadingQueue(
              return tl::make_unexpected(err);
          }
          if (mirror_clients != nullptr) {
@@ -1355,7 +1550,7 @@ index e3b5960e..fe56a0f3 100644
          any_enqueued = true;
      }
      // Every segment name was nullopt (or EnqueueOffload found no usable
-@@ -8816,7 +9447,22 @@ PromotionQueueResult MasterService::TryPushPromotionQueue(
+@@ -8816,7 +9490,22 @@ PromotionQueueResult MasterService::TryPushPromotionQueue(
      // pressure. The check is best-effort (state can change between this
      // sample and the actual allocation in PromotionAllocStart).
      const double used_ratio = segment_manager_.GetMemoryUsage().used_ratio();
@@ -1379,7 +1574,7 @@ index e3b5960e..fe56a0f3 100644
          MasterMetricManager::instance().inc_promotion_rejected_watermark();
          if (record_candidate && !force) {
              MetadataAccessorRW accessor(this, object_id);
-@@ -9149,6 +9795,13 @@ auto MasterService::PromotionAllocStart(
+@@ -9149,6 +9838,13 @@ auto MasterService::PromotionAllocStart(
      auto allocation_result = allocation_strategy_->Allocate(
          allocator_snapshot, size, config.replica_num, preferred_segments);
      if (!allocation_result) {
@@ -1393,7 +1588,19 @@ index e3b5960e..fe56a0f3 100644
          return tl::make_unexpected(allocation_result.error());
      }
      staged_replicas = std::move(allocation_result.value());
-@@ -9789,6 +10442,20 @@ void MasterService::BatchEvict(double evict_ratio_target,
+@@ -9699,6 +10395,11 @@ void MasterService::DiscardExpiredProcessingReplicas(
+         }
+         LOG(WARNING) << "Offloading task expired for key: " << key
+                      << " tenant=" << tenant_id;
++        // [ColdPlace] a mirror not drained yet would reserve and persist a
++        // page the master no longer waits for.
++        for (const auto& mirror : task->mirror_clients) {
++            local_ssd_manager_.RemoveOffload(mirror, tenant_id, key);
++        }
+         task.reset();
+     }
+ 
+@@ -9789,6 +10490,20 @@ void MasterService::BatchEvict(double evict_ratio_target,
          eviction::Scope::All(),
          eviction::ObjectGoal{.target_ratio = evict_ratio_target,
                               .min_ratio = evict_ratio_lowerbound});
@@ -1418,7 +1625,15 @@ diff --git a/mooncake-store/tests/local_ssd/local_ssd_test.cpp b/mooncake-store/
 index afb496df..ded29fc7 100644
 --- a/mooncake-store/tests/local_ssd/local_ssd_test.cpp
 +++ b/mooncake-store/tests/local_ssd/local_ssd_test.cpp
-@@ -163,6 +163,39 @@ TEST(LocalSsdManagerTest, ManagesRegistrationCapacityAndUsage) {
+@@ -1,6 +1,7 @@
+ #include <gtest/gtest.h>
+ 
+ #include <atomic>
++#include <chrono>
+ #include <thread>
+ 
+ #include "local_ssd/manager.h"
+@@ -163,6 +164,98 @@ TEST(LocalSsdManagerTest, ManagesRegistrationCapacityAndUsage) {
      EXPECT_FALSE(manager.AdjustUsedBytes(client, 1));
  }
  
@@ -1433,10 +1648,10 @@ index afb496df..ded29fc7 100644
 +    EXPECT_DOUBLE_EQ(manager.ProjectedFillRatio(client, 30 * kMiB), 0.99);
 +    EXPECT_DOUBLE_EQ(manager.ProjectedFillRatio(client, 5 * kMiB), 0.965);
 +    // A queued page counts once; a refused duplicate does not count.
-+    ASSERT_TRUE(manager.EnqueueOffload(client, Offload("t", "k", 1), 10) ==
-+                ErrorCode::OK);
-+    ASSERT_TRUE(manager.EnqueueOffload(client, Offload("t", "k", 1), 10) ==
-+                ErrorCode::OBJECT_ALREADY_EXISTS);
++    ASSERT_TRUE(manager.EnqueueOffload(client, Offload("t", "k", 5 * kMiB),
++                                       10) == ErrorCode::OK);
++    ASSERT_TRUE(manager.EnqueueOffload(client, Offload("t", "k", 5 * kMiB),
++                                       10) == ErrorCode::OBJECT_ALREADY_EXISTS);
 +    EXPECT_DOUBLE_EQ(manager.ProjectedFillRatio(client, 5 * kMiB), 0.97);
 +    ASSERT_TRUE(manager.RemoveOffload(client, TenantId("t"), "k"));
 +    EXPECT_DOUBLE_EQ(manager.ProjectedFillRatio(client, 5 * kMiB), 0.965);
@@ -1453,6 +1668,65 @@ index afb496df..ded29fc7 100644
 +    ASSERT_TRUE(manager.AdjustUsedBytes(edge, 15904 * kMiB));
 +    EXPECT_GE(manager.ProjectedFillRatio(edge, 8 * kMiB), 0.936);
 +    EXPECT_FALSE(manager.PickHotTarget(0, 0.936, 8 * kMiB).has_value());
++}
++
++TEST(LocalSsdManagerTest, ProjectedFillUsesQueuedTaskSizes) {
++    constexpr int64_t kMiB = 1 << 20;
++    LocalSsdManager manager;
++    UUID owner{9, 1}, alt{9, 2};
++    for (const UUID& c : {owner, alt}) {
++        ASSERT_TRUE(manager.RegisterClient(c, true) == ErrorCode::OK);
++        ASSERT_TRUE(manager.ReportCapacity(c, 1000 * kMiB).has_value());
++        ASSERT_TRUE(manager.AdjustUsedBytes(c, 930 * kMiB));
++    }
++    // A queued 60 MiB task counts at its own size, not the incoming one's.
++    ASSERT_TRUE(manager.EnqueueOffload(owner, Offload("t", "big", 60 * kMiB),
++                                       10) == ErrorCode::OK);
++    EXPECT_DOUBLE_EQ(manager.ProjectedFillRatio(owner, 5 * kMiB), 0.995);
++    EXPECT_TRUE(manager.PickHotTarget(0, 0.97, 5 * kMiB) == alt);
++    // The alternate hot selector counts the alternate's queued bytes too.
++    manager.RecordOffloadResult(alt, 1);
++    ASSERT_TRUE(manager.SetOffloadingAndTakePending(alt, true).has_value());
++    ASSERT_TRUE(manager.EnqueueOffload(alt, Offload("t", "q", 15 * kMiB),
++                                       10) == ErrorCode::OK);
++    const LocalSsdManager::AltHotGuards guards{.max_ratio = 0.95,
++                                               .max_pending = 10,
++                                               .max_queue_age_ms = 60000,
++                                               .max_ok_age_ms = 60000};
++    uint64_t skipped = 0;
++    EXPECT_EQ(manager.AltHotCandidates(owner, guards, &skipped, 4 * kMiB),
++              std::vector<UUID>{alt});
++    EXPECT_TRUE(
++        manager.AltHotCandidates(owner, guards, &skipped, 10 * kMiB).empty());
++    // A drained task stays queued until its notification moves its bytes
++    // to used in one step; a key-only notification (size 0) releases the
++    // drained size, and a repeat releases nothing.
++    auto drained = manager.SetOffloadingAndTakePending(owner, true);
++    ASSERT_TRUE(drained.has_value());
++    ASSERT_EQ(drained->size(), 1u);
++    EXPECT_DOUBLE_EQ(manager.ProjectedFillRatio(owner, 5 * kMiB), 0.995);
++    // A rescan of an older copy (other size) does not release it.
++    EXPECT_EQ(manager.CompleteOffload(owner, TenantId("t"), "big", 7, 7), -1);
++    EXPECT_EQ(manager.CompleteOffload(owner, TenantId("t"), "big", 0,
++                                      60 * kMiB - 7),
++              60 * kMiB);
++    EXPECT_DOUBLE_EQ(manager.ProjectedFillRatio(owner, 5 * kMiB), 0.995);
++    EXPECT_EQ(manager.CompleteOffload(owner, TenantId("t"), "big", 0, 0), -1);
++    EXPECT_DOUBLE_EQ(manager.ProjectedFillRatio(owner, 5 * kMiB), 0.995);
++    // A drained task never notified is released at a drain past its TTL.
++    ASSERT_TRUE(manager.EnqueueOffload(owner, Offload("t", "lost", 40 * kMiB),
++                                       10) == ErrorCode::OK);
++    ASSERT_TRUE(manager.SetOffloadingAndTakePending(owner, true, 0).has_value());
++    EXPECT_DOUBLE_EQ(manager.ProjectedFillRatio(owner, 5 * kMiB), 1.035);
++    std::this_thread::sleep_for(std::chrono::milliseconds(2));
++    ASSERT_TRUE(manager.SetOffloadingAndTakePending(owner, true).has_value());
++    EXPECT_DOUBLE_EQ(manager.ProjectedFillRatio(owner, 5 * kMiB), 0.995);
++    // A removed queued task releases its own size.
++    ASSERT_TRUE(manager.EnqueueOffload(owner, Offload("t", "k2", 40 * kMiB),
++                                       10) == ErrorCode::OK);
++    EXPECT_DOUBLE_EQ(manager.ProjectedFillRatio(owner, 5 * kMiB), 1.035);
++    ASSERT_TRUE(manager.RemoveOffload(owner, TenantId("t"), "k2"));
++    EXPECT_DOUBLE_EQ(manager.ProjectedFillRatio(owner, 5 * kMiB), 0.995);
 +}
 +
  TEST(LocalSsdManagerTest, UnregisterSerializesWithConcurrentOperations) {
