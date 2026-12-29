@@ -2586,6 +2586,7 @@ class KVCacheManagerV2(BaseResourceManager):
     _steps_past_final_token: int = 1
     # GUARANTEED_NO_EVICT ledger state, declared on the class for the same reason.
     _reserves_completion: bool = False
+    _expects_completion_reservation: bool = False
     _completion_capacity: int | None = None
     _completion_waiter_seq: int | None = None
     # Ledger blocks kept free for the attention DP pad dummy; 0 without attention DP.
@@ -3900,9 +3901,17 @@ class KVCacheManagerV2(BaseResourceManager):
         self._kv_pool_rebalance = bool(kv_cache_config.enable_kv_pool_rebalance)
         # Only the serving target cache keeps the ledger; the estimation pass admits no requests.
         self._reserves_completion = False
-        if self._guaranteed_no_evict and not self.is_draft and not self.is_estimating_kv_cache:
+        self._expects_completion_reservation = False
+        if self._guaranteed_no_evict and not self.is_draft:
             blocker = self._completion_reservation_blocker()
-            if blocker is None:
+            if self.is_estimating_kv_cache:
+                # The serving build may raise max_seq_len past a window this build's
+                # max_seq_len hides, so any windowed layer counts as a blocker here.
+                self._expects_completion_reservation = blocker is None and all(
+                    getattr(layer, "sliding_window_size", None) is None
+                    for layer in self.kv_cache_manager_py_config.layers
+                )
+            elif blocker is None:
                 self._reserves_completion = True
                 self._completion_pool_counts = self._gpu_slots_per_block()
             else:
@@ -9373,6 +9382,11 @@ class KVCacheManagerV2(BaseResourceManager):
     def reserves_completion(self) -> bool:
         """Whether this manager admits under GUARANTEED_NO_EVICT."""
         return self._reserves_completion
+
+    @property
+    def expects_completion_reservation(self) -> bool:
+        """In an estimation build, whether the serving build will reserve completion."""
+        return self._expects_completion_reservation
 
     def _completion_reservation_blocker(self) -> str | None:
         """Why this layout cannot reserve completion capacity, or None when it can."""

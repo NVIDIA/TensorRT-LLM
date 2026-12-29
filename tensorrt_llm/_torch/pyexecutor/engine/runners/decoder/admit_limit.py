@@ -110,7 +110,10 @@ def _scheduler_counts_osl(
     policy = config.capacity_scheduler_policy
     if policy == CapacitySchedulerPolicy.GUARANTEED_NO_EVICT:
         # KVCacheV2Scheduler keeps GUARANTEED_NO_EVICT only when the manager reserves
-        # completion; otherwise it falls back to MAX_UTILIZATION.
+        # completion; otherwise it falls back to MAX_UTILIZATION. An estimation build
+        # never reserves, so it reports whether the serving build will.
+        if getattr(kv_cache_manager, "is_estimating_kv_cache", False):
+            return bool(getattr(kv_cache_manager, "expects_completion_reservation", False))
         return bool(getattr(kv_cache_manager, "reserves_completion", False))
     if policy in (
         CapacitySchedulerPolicy.MAX_UTILIZATION,

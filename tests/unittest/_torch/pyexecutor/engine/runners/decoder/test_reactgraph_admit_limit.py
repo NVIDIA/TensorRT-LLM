@@ -510,6 +510,40 @@ class TestReactGraphAdmitLimit(unittest.TestCase):
                 assert kept is not None
                 self.assertEqual(kept[-1], 256)
 
+    def test_estimation_admit_bound_counts_osl_when_serving_build_reserves_completion(
+        self,
+    ) -> None:
+        cases = (
+            (CapacitySchedulerPolicy.GUARANTEED_NO_EVICT, True, 64),
+            (CapacitySchedulerPolicy.GUARANTEED_NO_EVICT, False, 256),
+            (CapacitySchedulerPolicy.MAX_UTILIZATION, True, 256),
+            (CapacitySchedulerPolicy.STATIC_BATCH, True, 256),
+        )
+        for policy, expects, expected_top in cases:
+            with self.subTest(policy=policy.name, expects_completion_reservation=expects):
+                kv = _FakeKV(is_estimating=True, allocated_bytes=2 << 30, bytes_per_token=1 << 20)
+                kv._expects_completion_reservation = expects
+                cfg = _make_config(
+                    expected_isl=512,
+                    expected_osl=1536,
+                    free_gpu_memory_fraction=1.0,
+                    scheduler_policy=policy,
+                )
+                with (
+                    patch("torch.cuda.empty_cache"),
+                    patch("torch.cuda.mem_get_info", return_value=(98 << 30, 180 << 30)),
+                ):
+                    kept = admit_limit.apply_admit_limit(
+                        cfg,
+                        _make_runner(cfg.cuda_graph_batch_sizes),
+                        _make_rm(kv),
+                        None,
+                        _mapping(),
+                    )
+                self.assertIsNotNone(kept)
+                assert kept is not None
+                self.assertEqual(kept[-1], expected_top)
+
     def test_estimation_admit_bound_skips_sliding_window_attention(self) -> None:
         kv = _FakeKV(
             is_estimating=True,

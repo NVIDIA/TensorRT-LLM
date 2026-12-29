@@ -697,6 +697,33 @@ def test_policy_keeps_the_host_tier(
         manager.shutdown()
 
 
+@pytest.mark.parametrize(
+    "policy, max_attention_window, expects",
+    [
+        (True, None, True),
+        # The serving build may lift a window this build's max_seq_len hides.
+        (True, [16], False),
+        (False, None, False),
+    ],
+    ids=["policy", "windowed", "max_utilization"],
+)
+def test_estimation_build_reports_but_does_not_reserve(
+    policy: bool, max_attention_window: list[int] | None, expects: bool
+) -> None:
+    """The estimation build keeps no ledger but tells sizing whether serving will."""
+    manager = _real_manager(
+        KvCacheConfig(**_SMALL_POOL, max_attention_window=max_attention_window),
+        guaranteed_no_evict=policy,
+        is_estimating_kv_cache=True,
+    )
+    try:
+        assert manager.reserves_completion is False
+        assert manager.completion_capacity() is None
+        assert manager.expects_completion_reservation is expects
+    finally:
+        manager.shutdown()
+
+
 def test_aggregated_admission_waits_instead_of_evicting() -> None:
     """A second long request waits while the first holds what it needs to finish."""
     manager = _real_manager()

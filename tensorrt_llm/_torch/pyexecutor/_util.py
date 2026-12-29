@@ -2928,7 +2928,6 @@ class KvCacheCreator:
             remote_donor=remote_donor,
             guaranteed_no_evict=(issubclass(kv_cache_manager_cls,
                                             KVCacheManagerV2)
-                                 and not estimating_kv_cache
                                  and self._target_guarantees_no_evict()),
             **managed_kwargs,
         )
@@ -2997,9 +2996,10 @@ class KvCacheCreator:
             unsupported = "a cross-attention KV cache pool"
         else:
             return True
-        logger.warning(
+        logger.warning_once(
             f"GUARANTEED_NO_EVICT is not supported with {unsupported}; "
-            "KV cache manager v2 schedules with MAX_UTILIZATION instead.")
+            "KV cache manager v2 schedules with MAX_UTILIZATION instead.",
+            key="kv_cache_v2_gne_unsupported_pool")
         return False
 
     def _standalone_draft_placement(
