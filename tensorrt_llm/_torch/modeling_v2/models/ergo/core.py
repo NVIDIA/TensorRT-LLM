@@ -851,6 +851,13 @@ class LayerTarget:
             and (d.heads_kv, cfg.head_dim, core.theta) == (1, 128, 1_000_000.0)
             and d.dtype == torch.bfloat16
         )
+        # Fixed here: every prefill step of the context worker carries context rows only.
+        self._context_qk_groups = (
+            self._group_context_qk
+            and core.attention_dp
+            and (d.heads_q, d.heads_kv, cfg.head_dim, d.dtype) == (64, 8, 128, torch.bfloat16)
+            and core.theta == 1_000_000.0
+        )
         self._decode_expert_plan = None
         self._dp_verify_experts: Callable[..., torch.Tensor] | None = None
         self._replica_plan = None
@@ -1257,19 +1264,11 @@ class LayerTarget:
         projected = self._projected_attention(attn_metadata, x, pos)
         attention = projected or self._body_attention(attn_metadata, spec_metadata)
         # Full-head context and verification batches share Q/K weights and RoPE frequencies.
-        group_qk_rows = (
+        group_qk_rows = self._context_qk_groups or (
             core.attention_dp
             and (d.heads_q, d.heads_kv, head_dim, d.dtype) == (64, 8, 128, torch.bfloat16)
             and core.theta == 1_000_000.0
-            and (
-                uniform_verify
-                or (
-                    self._group_context_qk
-                    and not captured
-                    and 0 < attn_metadata.num_contexts == attn_metadata.num_seqs
-                    and num_tokens == attn_metadata.num_ctx_tokens
-                )
-            )
+            and uniform_verify
         )
         fuse_local_rope = self._fuse_local_rope or group_qk_rows
         fold_qk_norm = self._fold_global_qk_norm or (
@@ -1315,7 +1314,7 @@ class LayerTarget:
                             base=core.theta,
                             group_rows=group_qk_rows,
                             enable_pdl=captured and pdl and self._pdl_qk_norm,
-                            head_groups=group_qk_rows and self._group_context_qk,
+                            head_groups=self._context_qk_groups,
                         )
                     if L.is_local and not fuse_local_rope:
                         qkv = fused_qk_norm_rope(
