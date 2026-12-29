@@ -436,9 +436,11 @@ class CeAllGather(CeWorkspace):
             payload_dst, span_dst = self._peer_region(slot, peer)
             payload_dst.copy_(payload_src)
             span_dst.copy_(span)
-            # Contiguous conversions can own temporary storage on the producer stream.
-            x_fp8.record_stream(torch.cuda.current_stream())
-            x_sf.record_stream(torch.cuda.current_stream())
+            # Boundary exit joins the copies before the capture stream can reuse the inputs.
+            if not self._capturing:
+                stream = torch.cuda.current_stream()
+                x_fp8.record_stream(stream)
+                x_sf.record_stream(stream)
 
         self.ce.push(ready, copy_to, destinations=self.push_order)
 

@@ -19,7 +19,7 @@ by the token-sharded collective GPU tests. These CPU checks protect workspace ow
 and the allocation addresses held by captured graphs.
 """
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
@@ -59,6 +59,9 @@ class _Pool:
     def release(self):
         self.released = True
 
+    def peer_region(self, peer: int, slot: int, offset: int, nbytes: int) -> torch.Tensor:
+        return torch.empty(nbytes, dtype=torch.uint8)
+
     def reserve(self, slot_nbytes, slots, min_channels):
         assert min_channels <= self.channels
         want = PoolLayout.for_request(slot_nbytes, slots, self.world_size, self.align)
@@ -88,6 +91,12 @@ class _Transport:
     def ready(self, *, control_group=None):
         self.events.append("recover")
         return self.recoverable
+
+    def push(
+        self, channel: int, copy_to: Callable[[int], None], *, destinations: tuple[int, ...]
+    ) -> None:
+        for peer in destinations:
+            copy_to(peer)
 
     def close(self):
         self.pool.release()
@@ -126,6 +135,52 @@ def test_workspace_completion_precedes_slot_reuse():
     ]
     workspace.close()
     assert ce.pool.released
+
+
+@pytest.mark.parametrize("capturing", [False, True], ids=["eager", "capture"])
+@pytest.mark.parametrize("collective", ["gather", "reduce_scatter"])
+def test_workspace_copy_source_stream_recording(
+    monkeypatch: pytest.MonkeyPatch, capturing: bool, collective: str
+) -> None:
+    from tensorrt_llm._torch.visual_gen.parallel.token_sharded_ce_gather import (
+        CeAllGather,
+        RegionLayout,
+    )
+    from tensorrt_llm._torch.visual_gen.parallel.token_sharded_ce_reduce_scatter import (
+        Bf16RowsRegionLayout,
+        CeReduceScatter,
+    )
+
+    stream = object()
+    recorded: list[torch.dtype] = []
+
+    def record_stream(tensor: torch.Tensor, copy_stream: object) -> None:
+        assert copy_stream is stream
+        recorded.append(tensor.dtype)
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
+    monkeypatch.setattr(torch.Tensor, "record_stream", record_stream)
+    ce = _Transport()
+    device = torch.device("cpu")
+    if collective == "gather":
+        gather = CeAllGather(ce, 2, 0, device)
+        gather.reserve(RegionLayout(1, 128))
+        with patch.object(ws, "_is_capturing", return_value=capturing), gather.boundary(0):
+            fp8 = torch.zeros((1, 128), dtype=torch.float8_e4m3fn)
+            scales = torch.zeros((1, 1), dtype=torch.int32)
+            gather.issue(fp8, scales, 0)
+        expected = [torch.float8_e4m3fn, torch.int32]
+    else:
+        reduce_scatter = CeReduceScatter(ce, 2, 0, device)
+        layout = Bf16RowsRegionLayout(1, 8)
+        reduce_scatter.reserve(layout)
+        with patch.object(ws, "_is_capturing", return_value=capturing), reduce_scatter.boundary(0):
+            reduce_scatter.begin(0, layout)
+            reduce_scatter.push(1, 0, torch.zeros((1, 8), dtype=torch.bfloat16))
+        expected = [torch.bfloat16]
+
+    assert recorded == ([] if capturing else expected)
+    assert ce.events[-1] == "completion fence"
 
 
 @pytest.mark.parametrize("recoverable", [False, True])

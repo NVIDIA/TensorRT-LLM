@@ -529,7 +529,9 @@ class CeReduceScatter(CeWorkspace):
 
         def copy_to(peer: int) -> None:
             view.copy_(payload)
-            block.record_stream(torch.cuda.current_stream())
+            # The boundary joins the copy streams before captured staging can be reused.
+            if not self._capturing:
+                block.record_stream(torch.cuda.current_stream())
 
         self.ce.push(ready, copy_to, destinations=(dst,))
         self._pushed[slot].add(dst)
