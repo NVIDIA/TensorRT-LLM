@@ -122,10 +122,11 @@ def test_context_only_preemption_never_frees_pages_still_in_use(monkeypatch, pro
         mgr.preempt_request.assert_not_called()
 
 
-@pytest.mark.parametrize("opted_in", [True, False])
-def test_a_failed_prepare_preempts_on_a_context_worker(monkeypatch, opted_in):
+@pytest.mark.parametrize(("opted_in", "held"), [(True, False), (False, False), (True, True)])
+def test_a_failed_prepare_preempts_on_a_context_worker(monkeypatch, opted_in, held):
     """A context-only first chunk whose prepare fails frees pages, or every slot can wait. The
-    retry gate replays the failure without a prepare call, and the replay preempts too."""
+    retry gate replays the failure without a prepare call, and the replay preempts too, unless
+    completion admission holds the request back, as an attempt would."""
     if opted_in:
         _set_env(monkeypatch, TLLM_V2_CTX_ONLY_PREEMPTION=1)
     mgr = make_kv_cache_manager(
@@ -154,12 +155,14 @@ def test_a_failed_prepare_preempts_on_a_context_worker(monkeypatch, opted_in):
 
     sched.set_transfer_probe(lambda req: False)  # pass 2: same page counts, a victim is free
     sched._ctx_scheduled_last = frozenset()
+    mgr.completion_admission_blocked.side_effect = lambda req: held and req is requester
     out = sched.schedule_request(reqs, set())
+    preempts = opted_in and not held
     assert prepares() == 1  # a replay
-    assert _victims(mgr) == ([1] if opted_in else [])
-    # Opted in, the replay preempts and ends the pass (STOP); otherwise it skips the request.
-    assert ids(out.context_requests) == ([] if opted_in else [1])
-    assert (0 in sched._oop_gate_fail) is not opted_in
+    assert _victims(mgr) == ([1] if preempts else [])
+    # A replay that preempts ends the pass (STOP); otherwise it skips the request.
+    assert ids(out.context_requests) == ([] if preempts else [1])
+    assert (0 in sched._oop_gate_fail) is not preempts
 
 
 @pytest.mark.parametrize(("configured", "expected"), [(None, 120.0), (30.0, 30.0)])
