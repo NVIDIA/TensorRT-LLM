@@ -1365,8 +1365,11 @@ def _dealloc_tmem_cluster(
         prims.tcgen05_relinquish_alloc_permit(group=prims.CTAGroup.CTA_2)
         peer_cta_rank = cta_rank ^ 1
         peer_mbar = _mapa_shared_cluster(tmem_dealloc_mbar, peer_cta_rank)
-        prims.mbarrier_arrive(peer_mbar, scope=prims.MemScope.CLUSTER)
+        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
+        prims.fence_sync_restrict(prims.MemOrder.RELEASE)
+        prims.mbarrier_arrive(peer_mbar, scope=prims.MemScope.CLUSTER, relaxed=True)
         _ds_wait_cluster(tmem_dealloc_mbar, ctm.Int32(0))
+        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
         prims.tcgen05_dealloc(
             acc_tmem_ptr,
             num_tmem_alloc_cols,

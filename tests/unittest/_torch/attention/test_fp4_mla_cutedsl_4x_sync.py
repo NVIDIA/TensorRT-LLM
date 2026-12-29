@@ -207,10 +207,20 @@ def test_remote_releases(module: ast.Module) -> None:
         fn = _function(module, name)
         (arrive,) = [c for c in _calls(fn) if _callee(c) == "prims.mbarrier_arrive"]
         assert _keywords(arrive)["scope"] == "prims.MemScope.CLUSTER"
+        assert _keywords(arrive)["relaxed"] == "True"
         if target == "tmem_dealloc_mbar":
-            assert _keywords(arrive).get("relaxed", "False") == "False"
+            (dealloc_warp,) = fn.body
+            assert isinstance(dealloc_warp, ast.If)
+            before, release, signal, wait_stmt, after, dealloc = dealloc_warp.body[-6:]
+            _check_tmem_fence(before, "BEFORE")
+            _check_fence(release, "RELEASE")
+            assert _statement_call(signal) is arrive
+            wait = _statement_call(wait_stmt)
+            assert _callee(wait) == "_ds_wait_cluster" and _arg(wait, 0) == target
+            assert _arg(wait, 1) == "ctm.Int32(0)"
+            _check_tmem_fence(after, "AFTER")
+            assert _callee(_statement_call(dealloc)) == "prims.tcgen05_dealloc"
         else:
-            assert _keywords(arrive)["relaxed"] == "True"
             (election,) = [
                 stmt
                 for stmt in ast.walk(fn)
