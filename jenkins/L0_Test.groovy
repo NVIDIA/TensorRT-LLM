@@ -1474,10 +1474,11 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
                 }
 
                 if (cluster.fatBuilderArgs != null) {
+                    def archive = "${llmPath}/slurm-dispatcher.tar.gz"
                     LocalTimeout.run(pipeline, 30, "package download") {
-                        fetchBuildArtifact(pipeline, llmTarArtifactPath, "${llmPath}/${tarName}")
+                        fetchBuildArtifact(pipeline, llmTarArtifactPath, archive, "dispatcher")
                     }
-                    sh "cd ${llmPath} && tar -zxf ${tarName}"
+                    sh "tar -zxf '${archive}' -C '${llmPath}'"
                     fatSqshPath = computeFatSqshPath("${cluster.scratchPath}/users/svc_tensorrt/fat_sqsh", llmTarArtifactPath, scriptFatBuildLocalPath).path
 
                     Utils.exec(pipeline, script: "echo 'Script to build fat sqsh inline:' && cat ${scriptFatBuildLocalPath}")
@@ -2216,8 +2217,9 @@ def readHelperPath(pipeline)
 // checks each download against the SHA-1 that the location reports. The helper's netrc lives in
 // the node's temporary directory beside the helper, and is removed before this returns.
 //
-// "download" writes dest and returns null. "exists" writes nothing and returns "<url> <sha1>" of
-// the file. Both fail the step at once on a final failure of the helper,
+// "download" writes dest and returns null. "dispatcher" writes the shared archive (or the full
+// package) to dest and returns the worker package's "<url> <sha1>" for older slurm_install.sh.
+// Both fail the step at once on a final failure of the helper,
 // such as FETCH_ABSENT or a rejected credential, and on FETCH_TRANSFER_FAILED once the helper's
 // and llmExecStepWithRetry's retries are spent. "download-status" downloads like "download" but
 // returns the helper's final exit status instead of failing: 0 when dest is written, otherwise one
@@ -2229,12 +2231,12 @@ def readHelperPath(pipeline)
 // "list" returns the files directly in artifactPath, one name per line.
 def fetchBuildArtifact(pipeline, String artifactPath, String dest, String mode = "download")
 {
-    if (!(mode in ["download", "download-status", "exists", "properties", "list"])) {
+    if (!(mode in ["download", "download-status", "dispatcher", "properties", "list"])) {
         pipeline.error("fetchBuildArtifact: unknown mode '${mode}'")
     }
     def helper = readHelperPath(pipeline)
-    def helperOption = mode in ["exists", "properties", "list"] ? " --${mode}" : ""
-    def command = "bash '${helper}'${helperOption} '${artifactPath}'" + (mode in ["exists", "list"] ? "" : " '${dest}'")
+    def helperOption = mode in ["dispatcher", "properties", "list"] ? " --${mode}" : ""
+    def command = "bash '${helper}'${helperOption} '${artifactPath}'" + (mode == "list" ? "" : " '${dest}'")
     def netrcPath = "${pipeline.pwd(tmp: true)}/artifactory-netrc-${UUID.randomUUID().toString()}"
     def statusPath = "${pipeline.pwd(tmp: true)}/fetch-status-${UUID.randomUUID().toString()}"
     try {
@@ -2264,7 +2266,7 @@ def fetchBuildArtifact(pipeline, String artifactPath, String dest, String mode =
                 return pipeline.readFile(statusPath).trim().toInteger()
             }
             def stdout = trtllm_utils.llmExecStepWithRetry(pipeline, label: "Fetch ${artifactPath}", script: script,
-                returnStdout: mode in ["exists", "list"])
+                returnStdout: mode in ["dispatcher", "list"])
             def status = pipeline.readFile(statusPath).trim()
             if (status != "0") {
                 pipeline.error("fetch_build_artifact.sh could not read ${artifactPath} (exit status ${status}); " +
@@ -2663,13 +2665,13 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
 
                 // Do not unpack the package over the rendered lists and merged waives on failover.
                 if (!uploadedBatches.job) {
+                    def archive = "${llmPath}/slurm-dispatcher.tar.gz"
                     LocalTimeout.run(pipeline, 30, "package download") {
                         // Older packages download from the URL instead of using the read helper.
-                        def location = fetchBuildArtifact(pipeline, llmTarArtifactPath, null, "exists")
+                        def location = fetchBuildArtifact(pipeline, llmTarArtifactPath, archive, "dispatcher")
                         llmTarfile = location.tokenize(" ")[0]
-                        fetchBuildArtifact(pipeline, llmTarArtifactPath, "${llmPath}/${tarName}")
                     }
-                    sh "cd ${llmPath} && tar -zxf ${tarName}"
+                    sh "tar -zxf '${archive}' -C '${llmPath}'"
                 }
                 // One name for the builder, Prepare Container and the srun prologue.
                 def fatSqshPath = ""

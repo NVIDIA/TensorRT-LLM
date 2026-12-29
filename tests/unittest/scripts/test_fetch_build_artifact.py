@@ -599,6 +599,46 @@ def test_verified_download_replaces_the_destination(helper: Helper) -> None:
     assert not helper.part.exists()
 
 
+@pytest.mark.parametrize("archive", ["present", "absent", "deleted", "corrupt", "rejected"])
+def test_dispatcher_keeps_the_selected_worker_package(helper: Helper, archive: str) -> None:
+    store = helper.artifactory
+    worker = f"{BUILD_DIR}/bolted-TensorRT-LLM.tar.gz"
+    shared = f"{BUILD_DIR}/slurm-dispatcher.tar.gz"
+    store.publish("aws", b"worker", worker)
+    if archive != "absent":
+        store.publish("aws", b"scripts", shared)
+    download = ("aws", store.file_path("aws", shared))
+    if archive == "deleted":
+        lookup = ("aws", store.storage_path("aws", shared))
+        first = store.routes[lookup]
+        assert isinstance(first, Reply)
+        store.routes[lookup] = _in_turn(first, Reply(404))
+        store.routes[download] = Reply(404)
+    elif archive == "corrupt":
+        store.routes[download] = Reply(200, b"partial")
+    elif archive == "rejected":
+        store.routes[download] = Reply(403)
+
+    result = helper.run("--dispatcher", worker, str(helper.dest))
+
+    fetched_worker = store.file_path("aws", worker) in store.paths("aws")
+    if archive == "rejected":
+        assert result.returncode == 3
+        assert not fetched_worker and not helper.dest.exists()
+        return
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"{store.base_url('aws')}/{worker} {_sha1(b'worker')}\n"
+    assert fetched_worker == (archive != "present")
+    assert helper.dest.read_bytes() == (b"scripts" if archive == "present" else b"worker")
+
+
+def test_dispatcher_requires_the_worker_even_with_a_shared_archive(helper: Helper) -> None:
+    helper.artifactory.publish("aws", b"scripts", f"{BUILD_DIR}/slurm-dispatcher.tar.gz")
+    result = helper.run("--dispatcher", LEGACY_PATH, str(helper.dest))
+    assert result.returncode == 2
+    assert not helper.dest.exists()
+
+
 # ---------------------------------------------------------------------------
 # A file that the location does not have
 # ---------------------------------------------------------------------------
