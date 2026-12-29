@@ -181,6 +181,38 @@ class TestLoadImageLocalFile:
         assert np.array_equal(np.asarray(async_image), expected)
 
 
+@pytest.mark.parametrize("source_kind", ["pil", "local_path", "file_uri", "data_url"])
+@pytest.mark.parametrize("apply_exif_orientation", [False, True])
+def test_load_image_exif_orientation(tmp_path, source_kind, apply_exif_orientation):
+    image = Image.new("RGB", (6, 4), color=(10, 20, 30))
+    marker = (220, 30, 40)
+    image.putpixel((1, 0), marker)
+    image.getexif()[274] = 6  # Rotate 90 degrees clockwise.
+
+    if source_kind == "pil":
+        source = image
+    elif source_kind == "data_url":
+        buffer = BytesIO()
+        image.save(buffer, format="PNG", exif=image.getexif())
+        source = f"data:image/png;base64,{base64.b64encode(buffer.getvalue()).decode()}"
+    else:
+        path = tmp_path / "exif orientation.png"
+        image.save(path, exif=image.getexif())
+        source = path.as_uri() if source_kind == "file_uri" else str(path)
+
+    result = utils_module.load_image(source, apply_exif_orientation=apply_exif_orientation)
+
+    assert result.mode == "RGB"
+    if apply_exif_orientation:
+        assert result.size == (4, 6)
+        assert result.getpixel((3, 1)) == marker
+        assert result.getpixel((1, 0)) != marker
+    else:
+        assert result.size == (6, 4)
+        assert result.getpixel((1, 0)) == marker
+        assert result.getpixel((3, 1)) != marker
+
+
 # ──────────────────────────────────────────────────────────────
 # async_load_audio
 # ──────────────────────────────────────────────────────────────
