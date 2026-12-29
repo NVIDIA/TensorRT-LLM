@@ -241,9 +241,14 @@ softmax. VisualGen serves it on two backends behind one `SolAttentionConfig`:
   an error instead of silently falling back to dense attention.
 - **CUTEDSL** runs the fused kernel vendored from the reference implementation
   (`SOLCuTeDSLAttention`), which folds routing, sparse computation and the
-  approximation correction into one online-softmax pass. It runs on datacenter
-  Blackwell, sm100 (B200/GB200) and sm103 (B300/GB300), and requires
-  `head_dim=128`, bfloat16 and MHA (`num_kv_heads == num_heads`). On an input
+  approximation correction into one online-softmax pass. It runs on sm100
+  (B200/GB200), sm103 (B300/GB300) and sm120 (RTX PRO 6000 Blackwell), and
+  requires `head_dim=128`, bfloat16 and MHA (`num_kv_heads == num_heads`). On
+  sm120 the dense CuTe DSL FMHA is not available, so every dense step (the
+  `disabled_until_timestep` prefix, `dense_layers`, and masked or
+  cross-attention calls) runs torch SDPA; use `backend: VANILLA` as the dense
+  baseline there, since a `backend: CUTEDSL` dense run raises on sm120. On an
+  input
   the kernel is known not to serve, such as an unsupported architecture, a
   `head_dim` other than 128 or a non-bfloat16 dtype, it runs dense attention
   instead (the CuTe DSL FMHA where available, torch SDPA otherwise), logs the
