@@ -981,6 +981,25 @@ def _prefix_digests(words: bytes, prefix_lengths: Iterable[int]) -> Dict[int, by
     return digests
 
 
+def _has_droppable_lifecycles(init_config: KVCacheManagerConfigPy) -> bool:
+    """Return True if native planCommittedBlockDrop can plan a page drop.
+
+    Mirrors native ``KvCache::planCommittedBlockDrop``, which skips private
+    and full-attention lifecycles. Request regions are always ``PRIVATE``.
+    """
+    for layer in init_config.layers:
+        is_full_attn = isinstance(layer, AttentionLayerConfig) and layer.sliding_window_size is None
+        for buf in layer.buffers:
+            effective_policy = (
+                buf.reuse_policy if buf.reuse_policy is not None else layer.reuse_policy
+            )
+            if effective_policy == ReusePolicy.PRIVATE:
+                continue
+            if not is_full_attn:
+                return True
+    return False
+
+
 @dataclass(slots=True)
 class _RetainedTurn:
     """A completed conversation turn whose committed state is still retained."""
@@ -4628,17 +4647,30 @@ class KVCacheManagerV2(BaseResourceManager):
                     f"is disabled: {blocker}"
                 )
 
-        enable_conversation_manager = (
+        per_conversation_requested = (
             self.enable_block_reuse
             and self.block_reuse_policy == BlockReusePolicy.PER_CONVERSATION
             and self._can_publish_block_reuse
         )
+        has_droppable_lifecycles = per_conversation_requested and _has_droppable_lifecycles(
+            self.kv_cache_manager_py_config
+        )
+        if (
+            per_conversation_requested
+            and not has_droppable_lifecycles
+            and not self.is_draft
+            and not self.is_estimating_kv_cache
+        ):
+            logger.info(
+                "block_reuse_config.policy=per_conversation has no effect without "
+                "sliding-window or recurrent lifecycles; skipping ConversationManager."
+            )
         self.conversation_manager = (
             ConversationManager(
                 block_reuse_config.max_num_turns,
                 drop_extended_turns=block_reuse_config.drop_extended_turns,
             )
-            if enable_conversation_manager
+            if has_droppable_lifecycles
             else None
         )
         # Commit the SWA window where a prompt leaves the radix tree; see
@@ -9015,16 +9047,26 @@ class KVCacheManagerV2(BaseResourceManager):
         self._allocated_draft_lens[request_id] = draft_slots
         self._inflight_draft_lens.setdefault(request_id, []).append(draft_slots)
 
+    # Active state of the cache before the last refused try_allocate_generation.
+    # Refusal paths update this flag so admitted steps add no overhead.
+    _last_gen_alloc_was_active: bool = True
+
     def try_allocate_generation(self, req: LlmRequest) -> bool:
         """Try to allocate KV cache capacity for a generation step (1 + draft tokens).
 
         Resumes from suspended state if needed, then grows capacity (consuming
         disaggregated preallocation credit or rounding to block boundaries when
         SWA lazy sync is active). Returns True on success, False if allocation failed.
+
+        On a post-resume failure, this method leaves the cache active for the
+        scheduler retry ladder and records the prior active state in
+        ``_last_gen_alloc_was_active``. The scheduler suspends the cache once it
+        gives up on the request.
         """
         request_id = req.py_request_id
         kv_cache = self.kv_cache_map.get(request_id)
         if kv_cache is None:
+            self._last_gen_alloc_was_active = False
             return False
 
         if self._can_defer_decode_resize():
@@ -9036,17 +9078,21 @@ class KVCacheManagerV2(BaseResourceManager):
                 if new_logical > pre_cpp:
                     target_cpp = self._round_up_lazy_cap(new_logical)
                     if not self._resize_lazy_cap(request_id, kv_cache, target_cpp):
+                        self._last_gen_alloc_was_active = True
                         return False
                     self._log_window_crossing(req, kv_cache, pre_cpp, target_cpp, "generation")
                 self._logical_cap[request_id] = new_logical
                 self._record_gen_draft_slots(request_id, draft_slots)
                 return True
             if kv_cache.batch_row is None:
+                resumed = False
                 if not kv_cache.is_active:
                     if not KVCacheManagerV2._resume_with_prealloc_reclaim(
                         self, request_id, kv_cache, self._stream.cuda_stream
                     ):
+                        self._last_gen_alloc_was_active = False
                         return False
+                    resumed = True
                     self._restore_page_index_bufs(request_id, kv_cache)
                 pre_capacity = kv_cache.capacity
                 credit = self._disagg_prealloc_credit.pop(request_id, 0)
@@ -9058,6 +9104,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     ):
                         if credit > 0:
                             self._disagg_prealloc_credit[request_id] = credit
+                        self._last_gen_alloc_was_active = not resumed
                         return False
                     self._log_window_crossing(req, kv_cache, pre_capacity, target_cpp, "generation")
                 if credit > 0:
@@ -9070,14 +9117,18 @@ class KVCacheManagerV2(BaseResourceManager):
                 self._record_gen_draft_slots(request_id, draft_slots)
                 return True
 
+        resumed = False
         if not kv_cache.is_active:
             if not KVCacheManagerV2._resume_with_prealloc_reclaim(
                 self, request_id, kv_cache, self._stream.cuda_stream
             ):
+                self._last_gen_alloc_was_active = False
                 return False
+            resumed = True
             self._restore_page_index_bufs(request_id, kv_cache)
 
         if not self._ensure_generation_beam_width(req, kv_cache):
+            self._last_gen_alloc_was_active = not resumed
             return False
 
         retained = self._retained_generation_allocations.pop(request_id, None)
@@ -9091,6 +9142,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     self, request_id, kv_cache, kv_cache.capacity + extra_slots
                 ):
                     self._retained_generation_allocations[request_id] = retained
+                    self._last_gen_alloc_was_active = not resumed
                     return False
                 self._fill_fresh_kv_pages(request_id)
             self._record_gen_draft_slots(request_id, draft_slots)
@@ -9123,6 +9175,7 @@ class KVCacheManagerV2(BaseResourceManager):
         if delta > 0 and not KVCacheManagerV2._resize_with_prealloc_reclaim(
             self, request_id, kv_cache, new_capacity
         ):
+            self._last_gen_alloc_was_active = not resumed
             return False
         if used > 0 or self._disagg_prealloc_inflight_used:
             self._commit_disagg_credit_usage(request_id, used, append_step=True)
