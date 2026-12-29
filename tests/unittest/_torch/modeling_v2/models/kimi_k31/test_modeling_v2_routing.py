@@ -1066,6 +1066,22 @@ _DSPARK_CONTEXT_ROWS = {
         ),
         _DEP_TARGET,
     ),
+    # The context-rows drafter builds no MLP. Its width need not split over the 16 ranks, for every spelling of the
+    # context role.
+    **{
+        f"tep16-context-mlp-width-role-{role}": (
+            dict(
+                env={"TRTLLM_DISAGG_ROLE": role, _ROWS_ENV: "1"},
+                config_kwargs=dict(
+                    mapping=_LAYOUTS["tep16-moetp4ep4"],
+                    spec_config=_dspark(layer=dict(intermediate_size=14344)),
+                ),
+                cache_transceiver_config=_DISAGG,
+            ),
+            _TEP_TARGET,
+        )
+        for role in ("context", "CONTEXT", "ctx0")
+    },
     # A context server on the general target builds the family's drafter with or without it.
     "general-context": (
         dict(
@@ -1146,6 +1162,30 @@ _DSPARK_CONTEXT_ROWS_REFUSED = {
             "decodes its block with its own attention (VANILLA)",
         )
         for role in ("CONTEXT", "ctx0")
+    },
+    # A value other than 0 or 1 is refused, with the variable's name.
+    **{
+        f"switch-value-{value}": (
+            dict(
+                env={**_CONTEXT, _ROWS_ENV: value},
+                config_kwargs=dict(spec_config=_DSPARK),
+                cache_transceiver_config=_DISAGG,
+            ),
+            f"{_ROWS_ENV} must be 0 or 1, got {value!r}",
+        )
+        for value in ("true", "yes", "2")
+    },
+    # Every spelling of the context role without a cache transceiver is refused at admission, before a drafter
+    # with no destination for its rows is built.
+    **{
+        f"no-transceiver-role-{role}": (
+            dict(
+                env={"TRTLLM_DISAGG_ROLE": role, _ROWS_ENV: "1"},
+                config_kwargs=dict(spec_config=_DSPARK),
+            ),
+            "cache_transceiver_config",
+        )
+        for role in ("context", "CONTEXT", "ctx0")
     },
 }
 
@@ -2549,17 +2589,54 @@ def test_modelopt_nvfp4_sm103_refuses_explicit_bf16_kv_cache(rubin, monkeypatch,
 
 @pytest.mark.parametrize(
     "environ, role",
-    [("context", "context"), (None, "generation")],
-    ids=["context", "aggregated"],
+    [
+        ("context", "context"),
+        ("CONTEXT", "context"),
+        ("ctx0", "context"),
+        ("gen0", "generation"),
+        (None, "generation"),
+    ],
+    ids=["context", "CONTEXT", "ctx0", "gen0", "aggregated"],
 )
 def test_server_role_is_the_role_the_runtime_published(monkeypatch, environ, role):
     """``trtllm-serve --server_role`` publishes the role to every rank; an aggregated server, which
-    publishes none, takes the generation role."""
+    publishes none, takes the generation role. Every spelling the runtime accepts gives the same role."""
     if environ is None:
         monkeypatch.delenv(_ROLE_ENV, raising=False)
     else:
         monkeypatch.setenv(_ROLE_ENV, environ)
     assert _SERVER_ROLE() == role
+
+
+@pytest.mark.parametrize("server_type, rows", [("ctx", True), ("gen", False)])
+def test_the_mpi_launch_forwards_the_role_to_the_model_ranks(monkeypatch, server_type, rows):
+    """``trtllm-serve disaggregated_mpi_worker`` takes the role from the topology entry. The model ranks run under
+    the existing MPI communicator with a clean environment: they get the role, and so select the context-rows
+    drafter, only through the forwarded environment overrides."""
+    from types import SimpleNamespace
+    from unittest import mock
+
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dspark_config import (
+        dspark_context_rows_server,
+    )
+    from tensorrt_llm.commands import serve
+
+    monkeypatch.setenv(serve.DisaggLauncherEnvs.TLLM_DISAGG_INSTANCE_IDX, "0")
+    entry = SimpleNamespace(type=server_type, hostname="127.0.0.1", port=8000)
+    config = SimpleNamespace(server_configs=[entry], allow_request_chat_template=False)
+    llm_args = {"model": "dummy", "env_overrides": {_ROWS_ENV: "1"}}
+    with (
+        mock.patch.object(serve, "parse_disagg_config_file", return_value=config),
+        mock.patch.object(serve, "mpi_rank", return_value=0),
+        mock.patch.object(serve, "launch_server") as launch,
+    ):
+        serve._launch_disaggregated_server("disagg.yaml", llm_args)
+    forwarded = launch.call_args.kwargs["llm_args"]
+    # A model rank: none of the frontend's environment.
+    monkeypatch.delenv(_ROLE_ENV, raising=False)
+    monkeypatch.delenv(_ROWS_ENV, raising=False)
+    rank_args = SimpleNamespace(env_overrides=forwarded["env_overrides"])
+    assert dspark_context_rows_server(rank_args) is rows
 
 
 def test_the_published_role_reaches_routing(rubin, monkeypatch, tmp_path):

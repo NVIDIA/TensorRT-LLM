@@ -77,9 +77,12 @@ def disagg_role() -> Optional[str]:
 
     ``trtllm-serve --server_role`` and the disaggregated MPI launch export ``TRTLLM_DISAGG_ROLE`` (``context`` or
     ``generation``) to every rank, and the workers apply it before the model is built. The family's one reader of
-    that variable: the targets and routing take the role from here.
+    that variable: the targets and routing take the role from here. The value is normalized as the runtime
+    normalizes it (``normalize_disagg_role``), so ``CONTEXT`` and ``ctx0`` also give ``context``.
     """
-    return os.environ.get(_DISAGG_ROLE_ENV)
+    from tensorrt_llm._utils import normalize_disagg_role
+
+    return normalize_disagg_role(os.environ.get(_DISAGG_ROLE_ENV))
 
 
 _ALIGN = 256

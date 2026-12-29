@@ -327,6 +327,7 @@ class PeerRegistrar:
             peer_ri.page_table,
             getattr(self._ri.attention, "tokens_per_block", None),
             getattr(peer_ri.attention, "tokens_per_block", None),
+            role_mismatch_hint=self._pool_role_mismatch_hint,
         )
         self.validate_draft_layers_compatible(peer_ri)
         # Only single-stage peers expose the complete set of draft layers on each rank.

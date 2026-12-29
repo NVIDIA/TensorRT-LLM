@@ -528,7 +528,7 @@ def _dflash2_settings_mismatch(spec_config) -> Optional[str]:
     return None
 
 
-def _dspark_mismatch(spec_config, mapping) -> Optional[str]:
+def _dspark_mismatch(spec_config, mapping, *, context_only: bool) -> Optional[str]:
     """Why ``spec_config`` is not DSpark as the general target and the Helix perf target run it (the family's
     drafter, which a ``tep`` perf context server asked for its rows also builds), or None: the first check that
     fails.
@@ -543,7 +543,8 @@ def _dspark_mismatch(spec_config, mapping) -> Optional[str]:
     config, once it is a local file, must be the GQA drafter the target builds
     (``ops/spec/dspark_config.dspark_drafter_mismatch``), name a mask token, and have heads and an MLP width that
     split over the layout's ranks; a ``markov_rank`` or ``markov_head_type`` the arguments set must be the
-    checkpoint's.
+    checkpoint's. ``context_only`` names a drafter that builds no MLP (a context server's), so its MLP width is
+    not checked.
     :func:`route` also refuses rejection sampling on a disaggregated server, whose generation requests arrive
     with a block it did not draft.
     """
@@ -627,9 +628,9 @@ def _dspark_mismatch(spec_config, mapping) -> Optional[str]:
             f"over the {mapping.tp_size} attention TP ranks, which must divide both"
         )
     # The MLP is split over the TP group (the TP x CP group under Helix) and replicated under attention DP; a
-    # context server's drafter builds none.
+    # context-only drafter builds none.
     mlp_ranks = 1 if mapping.enable_attention_dp else mapping.tp_size * mapping.cp_size
-    if server_role() != "context":
+    if not context_only:
         width = backbone.get("intermediate_size")
         if type(width) is not int or width <= 0:
             return "the DSpark drafter's config declares no intermediate_size"
@@ -2088,7 +2089,14 @@ def route(
                     "(speculative_model); the Kimi K3.1 checkpoint embeds no DSpark draft"
                 )
             if not sm103_perf_route or context_rows:
-                if (mismatch := _dspark_mismatch(spec_config, model_config.mapping)) is not None:
+                # The tep context-rows build is always context only. The other targets build a context-only drafter
+                # on a server whose raw role is "context" (dflash2_context_kv_only).
+                context_only = context_rows or server_role() == "context"
+                if (
+                    mismatch := _dspark_mismatch(
+                        spec_config, model_config.mapping, context_only=context_only
+                    )
+                ) is not None:
                     raise NoTarget(mismatch)
                 if (
                     mismatch := _dspark_ring_mismatch(llm_args, spec_config, model_config.mapping)

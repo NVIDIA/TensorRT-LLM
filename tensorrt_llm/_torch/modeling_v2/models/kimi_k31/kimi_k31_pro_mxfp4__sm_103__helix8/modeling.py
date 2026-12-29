@@ -64,7 +64,8 @@ the result. The KDA and shared-expert heads are split over the eight ranks as un
 * DFlash2: the drafter (`DraftModel`), its context latents page-sharded over the CP ranks in the KV cache manager's
   unified draft cache, and the worker that manages them (`K31HelixDFlashWorker` over `K31DFlashWorker`);
 * DSpark: the family's GQA drafter (`ops/spec/dspark_drafter`) with its context rows page-sharded over the CP ranks in
-  the same cache (`dspark_helix_mapping`), under that worker with the DSpark head policies (`K31HelixDSparkWorker`).
+  the same cache (`helix8_dspark_helix_mapping`), under that worker with the DSpark head policies
+  (`K31HelixDSparkWorker`).
 
 **On this target:** the packed MLA input projection (`weights.py` packs each MLA layer's projections into one GEMM
 weight at load) and the MLA `o_proj` push chain (`ops/comm/oproj_allreduce_push`) where it serves.
@@ -219,9 +220,6 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_params im
     K31DSAParams,
     k31_dsa_params,
 )
-from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_prefill_share import (
-    disagg_role,
-)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.helix import (
     K31HelixDSABackend,
     setup_helix_mappings,
@@ -358,14 +356,13 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dflash2_window_att
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dflash2_window_rows import (
     dflash2_window_rows as k31_dflash2_window_rows,
 )
-from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dspark_config import (
-    DSPARK_GENERATION_CONTEXT_NOTE,
-    dspark_checkpoint_config,
-    dspark_sliding_window,
-    is_standalone_dspark,
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dspark_build import (
+    build_dspark_drafter,
+    dspark_helix_mapping,
+    log_dspark_drafter_build,
 )
-from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dspark_drafter import (
-    K31DSparkDraftModel,
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dspark_config import (
+    is_standalone_dspark,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dspark_worker import (
     K31DSparkWorkerMixin,
@@ -4856,55 +4853,16 @@ class K31ForCausalLM(DecoderModelForCausalLM[K31TextModel, Any]):
         The drafter's config is its checkpoint under the target's execution layout and KV dtype. The drafted block
         is ``max_draft_len`` wide under the ``shift_label`` convention of the drafter, else one wider. The
         ``block_size`` of the checkpoint does not change it."""
-        raw = dspark_checkpoint_config(spec_config.speculative_model)
-        if raw is None:
-            raise ValueError(
-                f"The Kimi K3.1 DSpark drafter {spec_config.speculative_model!r} has no readable config.json."
-            )
-        # The drafter's context lives in the unified draft cache of the KV cache manager, as the DFlash2 drafter's
-        # does. Thus the engine must build no separate draft KV cache manager for it. The model loader turns the flag
-        # off before the KV caches are built (runtime hook ``standalone_dspark_owns_context``). This line covers a
-        # config that did not come through the loader.
-        spec_config._allow_separate_draft_kv_cache = False
-        draft_config = dflash2_draft_config(model_config, spec_config)
-        self.draft_config = draft_config
-        self.use_separate_draft_kv_cache = should_use_separate_draft_kv_cache(spec_config)
-        draft_model = K31DSparkDraftModel(
-            draft_config,
-            max_draft_len=spec_config.max_draft_len,
-            window=dspark_sliding_window(raw),
-            mask_token_id=spec_config.mask_token_id,
-            context_kv_only=dflash2_context_kv_only(spec_config),
-            helix_mapping=dspark_helix_mapping(draft_config),
-        )
-        vocab_size = text_config_of(model_config.pretrained_config).vocab_size
-        if not draft_model.context_kv_only and not 0 <= draft_model.mask_token_id < vocab_size:
-            # The block's masked slots are looked up in the target's embedding, which has no row past its
-            # vocabulary.
-            raise ValueError(
-                f"The DSpark drafter's mask token {draft_model.mask_token_id} is not a row of the Kimi K3.1 "
-                f"embedding ({vocab_size} rows); set speculative_config.mask_token_id."
-            )
-        draft_model.logits_processor = self.logits_processor
-        self.draft_model = draft_model
-        self.epilogue.append(draft_model)
-        # The Helix-sharded drafter context lives in the engine's unified draft cache (K31HelixDSparkWorker).
-        spec_worker = K31HelixDSparkWorker(
+        draft_model, spec_worker = build_dspark_drafter(
+            self,
+            model_config,
             spec_config,
-            model_config.mapping.mapping_for_full_rows(),
-            self.use_separate_draft_kv_cache,
+            make_draft_config=dflash2_draft_config,
+            worker_cls=K31HelixDSparkWorker,
+            context_kv_only=dflash2_context_kv_only(spec_config),
+            helix_mapping=helix8_dspark_helix_mapping,
         )
-        spec_worker.set_draft_model(draft_model)
-        spec_worker.set_target_model(self)
-        self.spec_worker = spec_worker
-        self.epilogue.append(spec_worker)
-        logger.info(
-            f"K3.1 DSpark: drafter {type(draft_model).__name__} (block {draft_model.block_size}) and worker "
-            f"{type(spec_worker).__name__}"
-        )
-        if disagg_role() == "generation":
-            # A context server that keeps the engine's GQA drafter's K / V planes is refused at registration.
-            logger.info(DSPARK_GENERATION_CONTEXT_NOTE)
+        log_dspark_drafter_build(draft_model, spec_worker)
 
     def forward(
         self,
@@ -5121,27 +5079,28 @@ def helix_mapping_for_kv_heads(mapping: Mapping, num_kv_heads: int) -> Mapping:
     )
 
 
-def dspark_helix_mapping(draft_config: ModelConfig) -> Mapping:
-    """The DSpark drafter's Helix mapping, which shards its context rows by page over the CP ranks.
+def helix8_dspark_helix_mapping(draft_config: ModelConfig) -> Mapping:
+    """The DSpark drafter's Helix mapping on this target (the family's :func:`dspark_helix_mapping`).
 
-    As the DFlash2 drafter's (``DraftModelBase._shard_context_kv_by_helix``): rank ``r`` of the CP group keeps the
-    global pages ``g % cp_size == r`` of the one context row per token, and ``draft_config.mapping`` (shared with
-    the KV cache creator) becomes that mapping. This target serves Helix only, so there is always one.
+    This target serves Helix TP 1 only, so the mapping is always there and has TP 1. Rank ``r`` of the CP group
+    keeps the global pages ``g % cp_size == r`` of the one context row per token.
+
+    Raises:
+        ValueError: when the target's layout is not TP 1 x CP with CP > 1, without attention DP or pipeline
+            parallelism.
     """
     mapping = draft_config.mapping
     if mapping.has_cp_helix():
         mapping = mapping.repurpose_helix_cp_to_tp()
-    sharded = helix_mapping_for_kv_heads(mapping, 1)
-    if sharded is mapping:
+    cp_size = mapping.helix_repurposed_cp_size
+    if (
+        cp_size <= 1
+        or mapping.tp_size != cp_size
+        or mapping.enable_attention_dp
+        or mapping.pp_size != 1
+    ):
         raise ValueError("DSpark Helix requires target TP1 without attention DP.")
-    frozen, draft_config._frozen = draft_config._frozen, False
-    draft_config.mapping = sharded
-    draft_config._frozen = frozen
-    logger.info(
-        f"DSpark context rows are page-sharded over Helix CP{sharded.cp_size}; "
-        f"rank {sharded.cp_rank} owns global pages g % {sharded.cp_size} == {sharded.cp_rank}"
-    )
-    return sharded
+    return dspark_helix_mapping(draft_config)
 
 
 class DraftMLA(nn.Module):

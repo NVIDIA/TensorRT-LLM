@@ -440,7 +440,7 @@ def test_launch_disaggregated_server_sets_worker_role(
     monkeypatch.setenv(serve.DisaggLauncherEnvs.TLLM_DISAGG_INSTANCE_IDX, "0")
     monkeypatch.delenv(serve.DisaggLauncherEnvs.TLLM_DISAGG_ROLE, raising=False)
 
-    llm_args = {"model": "dummy/model"}
+    llm_args = {"model": "dummy/model", "env_overrides": {"OTHER": "1"}}
     server_config = SimpleNamespace(type=server_type, hostname="127.0.0.1", port=8000)
     disagg_config = SimpleNamespace(
         server_configs=[server_config],
@@ -455,12 +455,23 @@ def test_launch_disaggregated_server_sets_worker_role(
         serve._launch_disaggregated_server("disagg.yaml", llm_args)
 
     assert os.environ[serve.DisaggLauncherEnvs.TLLM_DISAGG_ROLE] == expected_role
+    # The model ranks get the role through their environment overrides, not this process's environment.
+    forwarded = {
+        **llm_args,
+        "env_overrides": {
+            "OTHER": "1",
+            serve.DisaggLauncherEnvs.TLLM_DISAGG_ROLE.value: expected_role,
+        },
+    }
     mock_launch_server.assert_called_once_with(
         host="127.0.0.1",
         port=8000,
-        llm_args=llm_args,
+        llm_args=forwarded,
         allow_request_chat_template=False,
         multi_frontend_enabled=False,
+    )
+    assert llm_args == {"model": "dummy/model", "env_overrides": {"OTHER": "1"}}, (
+        "the caller's arguments stay"
     )
 
 

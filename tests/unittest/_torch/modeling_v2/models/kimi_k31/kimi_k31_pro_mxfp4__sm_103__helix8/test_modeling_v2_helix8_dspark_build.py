@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """The helix8 target's DSpark build (``K31ForCausalLM._build_dspark``), on a model built without its constructor.
 
-The drafter and the worker are stand-ins that keep what they were built with. The drafter's Helix mapping is the
-real ``dspark_helix_mapping`` on a real Helix TP 1 x CP 8 mapping. The test checks that the drafter gets the
+The build is the family's ``build_dspark_drafter``. The drafter and the worker are stand-ins that keep what they
+were built with. The drafter's Helix mapping is the real ``helix8_dspark_helix_mapping`` on a real Helix TP 1 x CP 8
+mapping. The test checks that the drafter gets the
 page-sharded CP mapping, that the worker gets the full-row mapping, and that the engine builds no separate draft KV
 cache.
 """
@@ -24,6 +25,7 @@ if not IS_CUTLASS_DSL_AVAILABLE:
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_mxfp4__sm_103__helix8 import (  # noqa: E402, E501
     modeling,
 )
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec import dspark_build  # noqa: E402
 
 _ROLE_ENV = "TRTLLM_DISAGG_ROLE"
 _WINDOW = 2048
@@ -85,14 +87,18 @@ def _build(monkeypatch, target: Mapping, role=None, spec_config=None):
         monkeypatch.delenv(_ROLE_ENV, raising=False)
     else:
         monkeypatch.setenv(_ROLE_ENV, role)
-    for name in ("K31DSparkDraftModel", "K31HelixDSparkWorker"):
-        monkeypatch.setattr(modeling, name, type(name, (_Built,), {}))
+    monkeypatch.setattr(
+        dspark_build, "K31DSparkDraftModel", type("K31DSparkDraftModel", (_Built,), {})
+    )
+    monkeypatch.setattr(
+        modeling, "K31HelixDSparkWorker", type("K31HelixDSparkWorker", (_Built,), {})
+    )
     draft_config = types.SimpleNamespace(mapping=target.repurpose_helix_cp_to_tp(), _frozen=True)
     monkeypatch.setattr(modeling, "dflash2_draft_config", lambda model_config, spec: draft_config)
     monkeypatch.setattr(
-        modeling, "dspark_checkpoint_config", lambda checkpoint: {"sliding_window": _WINDOW}
+        dspark_build, "dspark_checkpoint_config", lambda checkpoint: {"sliding_window": _WINDOW}
     )
-    monkeypatch.setattr(modeling, "dspark_sliding_window", lambda raw: raw["sliding_window"])
+    monkeypatch.setattr(dspark_build, "dspark_sliding_window", lambda raw: raw["sliding_window"])
     model = modeling.K31ForCausalLM.__new__(modeling.K31ForCausalLM)
     model.epilogue = []
     model.logits_processor = object()

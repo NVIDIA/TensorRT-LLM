@@ -44,6 +44,7 @@ _HEAD_KEY_ALIASES = {"use_confidence_head": ("use_confidence_head", "enable_conf
 #: reads them. Set it to 1 when the generation server runs the general or the Helix target. The server then builds
 #: the family's drafter, context only, and stores the rows that those targets read. The switch exists because each
 #: server routes on its own and cannot see the target of its peer. Generation and aggregated servers ignore it.
+#: A context server refuses a value other than 0 or 1.
 #: Routing refuses it on a context server of another perf target.
 ENV_DSPARK_CONTEXT_ROWS = "TRTLLM_K31_DSPARK_CONTEXT_ROWS"
 
@@ -83,11 +84,17 @@ def dspark_context_rows_requested(env_overrides: Optional[Mapping[str, str]] = N
 
     The caller checks the server's role, because only a context server honors the switch
     (:func:`dspark_context_rows_server`).
+
+    Raises:
+        ValueError: when the value is not empty, 0 or 1.
     """
     value = (env_overrides or {}).get(
         ENV_DSPARK_CONTEXT_ROWS, os.environ.get(ENV_DSPARK_CONTEXT_ROWS, "0")
     )
-    return str(value).strip() == "1"
+    value = str(value).strip()
+    if value not in ("", "0", "1"):
+        raise ValueError(f"{ENV_DSPARK_CONTEXT_ROWS} must be 0 or 1, got {value!r}")
+    return value == "1"
 
 
 def dspark_context_rows_server(llm_args: Optional["TorchLlmArgs"] = None) -> bool:

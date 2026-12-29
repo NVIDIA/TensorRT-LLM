@@ -7,21 +7,28 @@ context only, and ``K31DSparkContextRowsWorker``. Its context is then one ``[K |
 generation server on the general or the Helix target reads. Every other server, and a context server without the
 setting, builds the engine's GQA drafter and ``K31DSparkWorker``.
 
-The drafters and workers are stand-ins that keep what they were built with. The test checks which ones the target
-builds, with which arguments, and what it leaves on the speculative config.
+The build tests use stand-in drafters and workers that keep what they were built with. They check which ones the
+target builds, with which arguments, and what it leaves on the speculative config. They run on CPU.
+
+The store test runs the real ``K31DSparkContextRowsWorker`` on one GPU, built without its constructor, over a tiny
+family drafter with fixed weights. It stores two prompts and compares the draft pages with the drafter's own rows.
 """
 
 import types
 
+import numpy as np
 import pytest
+import torch
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dspark_config import (
     ENV_DSPARK_CONTEXT_ROWS,
 )
 
-# Stand-in drafters and workers on CPU: no GPU runs it.
-pytestmark = pytest.mark.cpu_only
+#: The build tests: stand-in drafters and workers on CPU.
+_CPU = pytest.mark.cpu_only
+#: The store test: the real worker and drafter on one GPU.
+_GPU = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
 if not IS_CUTLASS_DSL_AVAILABLE:
     pytest.skip("the tep target imports the CuTe DSL kernels", allow_module_level=True)
@@ -29,11 +36,11 @@ if not IS_CUTLASS_DSL_AVAILABLE:
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_mxfp4__sm_103__tep import (  # noqa: E402
     modeling,
 )
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec import dspark_build  # noqa: E402
 
 _ROLE_ENV = "TRTLLM_DISAGG_ROLE"
 _WINDOW = 2048
 _BUILT = (
-    "K31DSparkDraftModel",
     "K31GqaDSparkForCausalLM",
     "K31DSparkWorker",
     "K31DSparkContextRowsWorker",
@@ -84,16 +91,20 @@ def _build(monkeypatch, role, setting):
             monkeypatch.setenv(name, value)
     for name in _BUILT:
         monkeypatch.setattr(modeling, name, type(name, (_Built,), {}))
+    # The family's drafter is built in the shared build (``build_dspark_drafter``).
+    monkeypatch.setattr(
+        dspark_build, "K31DSparkDraftModel", type("K31DSparkDraftModel", (_Built,), {})
+    )
     draft_config = types.SimpleNamespace(
         quant_config=types.SimpleNamespace(kv_cache_quant_algo="FP8")
     )
     monkeypatch.setattr(modeling, "dflash2_draft_config", lambda model_config, spec: draft_config)
     monkeypatch.setattr(
-        modeling,
+        dspark_build,
         "dspark_checkpoint_config",
         lambda checkpoint: {"sliding_window": _WINDOW, "checkpoint": checkpoint},
     )
-    monkeypatch.setattr(modeling, "dspark_sliding_window", lambda raw: raw["sliding_window"])
+    monkeypatch.setattr(dspark_build, "dspark_sliding_window", lambda raw: raw["sliding_window"])
     model = modeling.K31ForCausalLM.__new__(modeling.K31ForCausalLM)
     model.epilogue = []
     model.logits_processor = object()
@@ -110,6 +121,7 @@ def _names(model):
 
 
 # Every spelling of the context role that the runtime accepts (``normalize_disagg_role``).
+@_CPU
 @pytest.mark.parametrize("role", ["context", "CONTEXT", "ctx0"])
 def test_a_context_server_with_the_setting_builds_the_family_drafter(monkeypatch, role):
     model, spec_config, draft_config = _build(monkeypatch, role, "1")
@@ -135,6 +147,7 @@ def test_a_context_server_with_the_setting_builds_the_family_drafter(monkeypatch
     assert model.epilogue == [drafter, worker]
 
 
+@_CPU
 @pytest.mark.parametrize(
     "role, setting",
     [
@@ -166,10 +179,170 @@ def test_every_other_server_builds_the_gqa_drafter(monkeypatch, role, setting):
     assert model.epilogue == [drafter, worker]
 
 
+@_CPU
 def test_a_drafter_without_a_config_is_refused(monkeypatch):
     monkeypatch.setenv(_ROLE_ENV, "context")
     monkeypatch.setenv(ENV_DSPARK_CONTEXT_ROWS, "1")
-    monkeypatch.setattr(modeling, "dspark_checkpoint_config", lambda checkpoint: None)
+    monkeypatch.setattr(dspark_build, "dspark_checkpoint_config", lambda checkpoint: None)
     model = modeling.K31ForCausalLM.__new__(modeling.K31ForCausalLM)
     with pytest.raises(ValueError, match="'/models/DSpark' has no readable config.json"):
         model._build_dspark(types.SimpleNamespace(), _spec_config())
+
+
+# The store test: a tiny family drafter (2 layers, 2 KV heads of 16 lanes) with a 16-token window, on 8-token pages.
+_HIDDEN, _CAPTURES, _LAYERS, _HEADS, _KV_HEADS, _HEAD_DIM = 64, 3, 2, 4, 2, 16
+_STORE_WINDOW, _PAGE = 16, 8
+_ROW = 2 * _KV_HEADS * _HEAD_DIM
+_NUM_PAGES = 8
+# Request id -> (prompt length, the draft page of each of its token pages; -1: none).
+_PROMPTS = {7: (40, [-1, -1, -1, 5, 2]), 9: (10, [0, 6])}
+
+
+class _DraftPages:
+    """The KV cache manager's draft pages, as the context store reads them."""
+
+    has_standalone_draft_cache = True
+    tokens_per_block = _PAGE
+
+    def __init__(self):
+        self.kv_cache_map = {rid: types.SimpleNamespace(is_active=True) for rid in _PROMPTS}
+        self.pools = torch.zeros(
+            _LAYERS, _NUM_PAGES, 1, 1, _PAGE, _ROW, dtype=torch.bfloat16, device="cuda"
+        )
+
+    def get_draft_history(self, request_id):
+        return None
+
+    def get_draft_block_indices(self, request_ids, histories):
+        return [_PROMPTS[rid][1] for rid in request_ids]
+
+    def get_draft_buffers(self, layer_idx, kv_layout):
+        assert kv_layout == "HND"
+        return self.pools[layer_idx]
+
+
+def _family_drafter():
+    """The family's drafter, context only, with fixed weights on the GPU."""
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dspark_drafter import (
+        K31DSparkDraftModel,
+    )
+
+    config = types.SimpleNamespace(
+        hidden_size=_HIDDEN,
+        num_attention_heads=_HEADS,
+        num_key_value_heads=_KV_HEADS,
+        head_dim=_HEAD_DIM,
+        num_hidden_layers=_LAYERS,
+        intermediate_size=128,
+        vocab_size=1000,
+        rms_norm_eps=1e-6,
+        torch_dtype=torch.bfloat16,
+        rope_theta=10000.0,
+        max_position_embeddings=4096,
+    )
+    with torch.device("cuda"):
+        drafter = K31DSparkDraftModel(
+            ModelConfig(pretrained_config=config),
+            max_draft_len=5,
+            window=_STORE_WINDOW,
+            mask_token_id=999,
+            context_kv_only=True,
+            helix_mapping=None,
+        )
+    g = torch.Generator().manual_seed(0)
+
+    def weight(*shape):
+        return (torch.randn(*shape, generator=g) * 0.1).bfloat16()
+
+    weights = {
+        "fc.weight": weight(_HIDDEN, _CAPTURES * _HIDDEN),
+        "hidden_norm.weight": 1 + weight(_HIDDEN),
+    }
+    for i in range(_LAYERS):
+        weights[f"layers.{i}.self_attn.k_proj.weight"] = weight(_KV_HEADS * _HEAD_DIM, _HIDDEN)
+        weights[f"layers.{i}.self_attn.v_proj.weight"] = weight(_KV_HEADS * _HEAD_DIM, _HIDDEN)
+        weights[f"layers.{i}.self_attn.k_norm.weight"] = 1 + weight(_HEAD_DIM)
+    drafter.load_weights(weights)
+    return drafter, weights
+
+
+@_GPU
+@torch.no_grad()  # As the model forward runs.
+def test_the_context_rows_worker_stores_the_family_rows():
+    """The real worker stores the last window positions of each prompt as one ``[K | V]`` row per token and layer.
+
+    Each row is the drafter's own row at that absolute position. Its V half is ``v_proj`` of the projected capture.
+    No other page slot is written, and the draft histories end at the prompt ends.
+    """
+    drafter, weights = _family_drafter()
+    # The context-only drafter has no query projection, MLP or final norm, so it cannot draft.
+    for layer in drafter.model.layers:
+        assert layer.self_attn.q_proj is None and layer.self_attn.o_proj is None
+        assert layer.mlp is None
+    assert drafter.model.norm is None
+
+    worker = object.__new__(modeling.K31DSparkContextRowsWorker)
+    worker._draft_page_histories = {}
+    worker._draft_page_views = None
+    worker._draft_page_update = None
+    manager = _DraftPages()
+    lengths = [length for length, _ in _PROMPTS.values()]
+    total = sum(lengths)
+    g = torch.Generator(device="cuda").manual_seed(1)
+    captured = torch.randn(
+        total, _CAPTURES * _HIDDEN, generator=g, device="cuda", dtype=torch.bfloat16
+    )
+    positions = np.concatenate([np.arange(length) for length in lengths])
+    spec_metadata = types.SimpleNamespace(
+        request_ids=list(_PROMPTS),
+        host_position_ids=positions,
+        get_hidden_states=lambda n: captured[:n],
+    )
+    attn_metadata = types.SimpleNamespace(
+        num_ctx_tokens=total,
+        num_contexts=len(_PROMPTS),
+        _seq_lens=torch.tensor(lengths),
+        kv_cache_manager=manager,
+        kv_cache_params=None,
+    )
+    assert worker._context_only_server(drafter, attn_metadata)
+
+    worker._store_prefill_context(
+        drafter, spec_metadata, attn_metadata, torch.from_numpy(positions).cuda(), total
+    )
+    torch.cuda.synchronize()
+
+    # The drafter's own rows of every stored position, computed in one batch as the store computes them.
+    stored, rows, page, offset = [], [], [], []
+    row_base = 0
+    for length, pages in _PROMPTS.values():
+        tail = np.arange(max(0, length - _STORE_WINDOW), length)
+        stored.append(tail)
+        rows.append(row_base + tail)
+        page.extend(pages[p // _PAGE] for p in tail)
+        row_base += length
+    stored = torch.from_numpy(np.concatenate(stored)).cuda()
+    rows = torch.from_numpy(np.concatenate(rows)).cuda()
+    page = torch.tensor(page)
+    offset = stored.cpu() % _PAGE
+    projected = drafter.project_target_hidden(captured.index_select(0, rows))
+    expected, _ = drafter.precompute_context_kv(projected, stored)
+    for layer in range(_LAYERS):
+        got = manager.pools[layer, page, 0, 0, offset]
+        assert torch.equal(got, expected[:, layer, 0])
+        v_proj = weights[f"layers.{layer}.self_attn.v_proj.weight"].cuda()
+        torch.testing.assert_close(
+            got[:, _KV_HEADS * _HEAD_DIM :].float(),
+            (projected @ v_proj.T).float(),
+            atol=2e-2,
+            rtol=2e-2,
+        )
+    written = torch.zeros(_NUM_PAGES, _PAGE, dtype=torch.bool)
+    written[page, offset] = True
+    assert not manager.pools[:, :, 0, 0][:, written.logical_not().cuda()].any()
+    update = worker._draft_page_update
+    assert update.request_ids == tuple(_PROMPTS)
+    assert update.values_host.tolist() == [
+        [min(_STORE_WINDOW, length), length] for length in lengths
+    ]
