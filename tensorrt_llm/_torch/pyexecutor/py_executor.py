@@ -1109,6 +1109,7 @@ class PyExecutor:
     _ctx_batch_wait_skip = False
     _early_host_work = False
     _overlap_ctx_finish_first = False
+    _context_sends_pending = False
     # Post-launch admission on an attention-DP disaggregated generation
     # server; see _init_postlaunch_admit. ``_postlaunch_build`` stages the
     # LlmRequest build of fetched generation-only requests,
@@ -4922,6 +4923,42 @@ class PyExecutor:
             not self.disagg.has_retiring_gen_receives and \
             not self._has_pending_context_retirement()
 
+    def _sync_context_intake(self) -> Optional[int]:
+        """Agree on shutdown before rank zero can block on an empty queue.
+
+        Return a queue hint so this vote replaces the busy-path count probe.
+        """
+        fatal = self._fatal_error is not None
+        sends = self.async_transfer_manager.requests_in_transfer()
+        expired = self.is_shutdown and any(req.py_kv_transfer_timed_out
+                                           for req in sends.values())
+        queue = self.executor_request_queue
+        queued = self.dist.rank == 0 and bool(self.request_accumulated
+                                              or queue.get_request_queue_size())
+        can_hint = (queue.batch_wait_timeout_ms == 0
+                    and not self.request_broadcaster.sync_clock)
+        votes = self._context_votes(fatal, bool(sends), expired, queued,
+                                    can_hint)
+        self._context_sends_pending = any(row[1] for row in votes)
+        if any(row[2] for row in votes):
+            # A session that failed to start on a peer cannot win the
+            # transceiver's retirement vote. Escalate through the executor's
+            # crash path without unpinning potentially live source blocks.
+            owners = self.dist.tp_cp_allgather(sorted(sends))
+            if any(ids != owners[0] for ids in owners):
+                raise RuntimeError(
+                    "Timed-out context sends differ across ranks at shutdown")
+        if any(row[0] for row in votes):
+            if not fatal:
+                message = "Fatal error on another context rank"
+                self._fatal_error = RuntimeError(message)
+                self._handle_errors(message, charge_budget=False)
+            # The drain can replace the snapshotted queue with a sentinel.
+            return None
+        if not all(row[4] for row in votes):
+            return None
+        return int(any(row[3] for row in votes))
+
     def _has_pending_context_retirement(self) -> bool:
         """Keep qualified source retirement live after the logical result leaves.
 
@@ -4949,10 +4986,12 @@ class PyExecutor:
                     and transfers.has_any_inflight_requests()))
 
     def _has_pending_native_sends(self) -> bool:
-        # Native-only idle polling currently requires a single-rank worker.
-        if (getattr(self, "kv_connector_manager", None) is not None
-                or self.dist.world_size != 1):
+        # An optimized context worker can publish a handoff before the next
+        # forward fails. Its idle batches still poll TP/CP send progress.
+        if getattr(self, "kv_connector_manager", None) is not None:
             return False
+        if self.dist.world_size != 1:
+            return self._context_sends_pending
         transfers = getattr(self, "async_transfer_manager", None)
         return transfers is not None and transfers.has_any_inflight_requests()
 
@@ -12169,16 +12208,15 @@ class PyExecutor:
             waiting_queue: Queue of fetched-but-unscheduled requests.
             total_num_live_requests: Active plus retiring requests across all
                 DP ranks (or on this rank when attention DP is off).
-            new_requests_hint: Rank 0's pending-request count, snapshotted
-                before the ADP rank-state allgather and shared through it so
-                all ranks hold the same value. On the busy path, 0 skips the
+            new_requests_hint: Rank 0's pending-request count or nonempty
+                flag shared in the ADP rank-state or context intake vote.
+                On the busy path, 0 skips the
                 fetch entirely and > 0 skips the request-count probe broadcast
                 (both save one host collective per iteration); the idle path
                 ignores the hint and keeps the blocking probe as the wake
                 mechanism. A request enqueued after the snapshot is picked up
                 one iteration later — the same timing window the probe has.
-                None (attention DP off, PP/CP, or non-ADP callers) keeps the
-                probe path unchanged.
+                None keeps the probe path unchanged.
         """
         if (not self.enable_attention_dp
                 and getattr(self, "enable_iter_perf_stats", False)
@@ -13093,6 +13131,9 @@ class PyExecutor:
                     LlmRequestType.LLMREQUEST_TYPE_CONTEXT_AND_GENERATION)
             all_rank_states = None
             new_requests_hint = None
+            if ((self._early_host_work or self._overlap_ctx_finish_first)
+                    and self.dist.world_size > 1):
+                new_requests_hint = self._sync_context_intake()
 
         if self.kv_cache_transceiver is not None:
             self._maybe_advance_benchmark_stage(total_num_live_requests)
@@ -16158,11 +16199,12 @@ class PyExecutor:
             # gather-all modes use collective gathers internally).
             waiting_responses: List[Tuple[int, LlmResponse]] = []
             if self._early_host_work or self._overlap_ctx_finish_first:
-                # Close admission under the queue lock before the last drain.
-                self.executor_request_queue.enqueue_shutdown_request()
+                # The drain consumes control items too. Close admission now,
+                # but leave the shutdown marker for the next rank broadcast.
+                self.executor_request_queue.close_admission()
             queued = drain_queued_items(self.waiting_queue,
                                         self.executor_request_queue)
-            if self._early_host_work:
+            if self._early_host_work or self._overlap_ctx_finish_first:
                 queued = itertools.chain(queued, self.request_accumulated)
                 self.request_accumulated = []
             for item in queued:
@@ -16353,8 +16395,7 @@ class PyExecutor:
                 self._terminate_request(request)
 
         if self._fatal_error is not None:
-            if not (self._early_host_work or self._overlap_ctx_finish_first):
-                self.executor_request_queue.enqueue_shutdown_request()
+            self.executor_request_queue.enqueue_shutdown_request()
             if multi_rank_adp and not fatal_is_collective_aligned:
                 # Only a novel rank-local fatal raises to force local teardown;
                 # a synchronized fatal has already published in lockstep and

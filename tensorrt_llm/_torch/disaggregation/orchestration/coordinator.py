@@ -1278,10 +1278,19 @@ class DisaggTransferCoordinator:
         cancelled_ids = set(getattr(ctx_status, "cancelled_request_ids", ()))
         backend_failed_ids = set(getattr(ctx_status, "backend_failed_request_ids", ()))
         completed_req_ids = succeeded_ids | failed_req_ids | cancelled_ids
-        failed_req_ids -= self._context_cancellation_drains
-
         requests_in_transfer = self._transfers.requests_in_transfer()
-        untracked_cancelled = cancelled_ids - requests_in_transfer.keys()
+        # A direct request can carry disagg_request_id=0 while the queue
+        # assigns a nonzero executor ID. Resolve the status to its local
+        # claim without changing the ID published to the generation peer.
+        missing = completed_req_ids - requests_in_transfer.keys()
+        aliases = {}
+        if missing:
+            for local_id, req in requests_in_transfer.items():
+                if req.is_context_only_request and local_id not in self._released_ctx_send_ids:
+                    status_id = self._transceiver.status_request_id(req)
+                    if status_id in missing:
+                        aliases[status_id] = local_id
+        untracked_cancelled = cancelled_ids.intersection(missing) - aliases.keys()
         if self._transfer_outcomes is not None and untracked_cancelled:
             # A send cancelled before the transfer manager holds its request,
             # for example by the generation peer, may never reach a local
@@ -1289,25 +1298,26 @@ class DisaggTransferCoordinator:
             for request in self._registry.active_requests():
                 if get_unique_rid(request) in untracked_cancelled:
                     self.record_cancelled_transfer_outcome(request)
-        for request_id in completed_req_ids:
+        for status_id in completed_req_ids:
+            request_id = aliases.get(status_id, status_id)
             if request_id not in requests_in_transfer:
-                if request_id in failed_req_ids and request_id not in cancelled_ids:
-                    self._pending_ctx_transfer_failures.add(request_id)
-                elif request_id not in cancelled_ids:
-                    logger.warning(f"Request {request_id} not found in transfer manager")
+                if status_id in failed_req_ids and status_id not in cancelled_ids:
+                    self._pending_ctx_transfer_failures.add(status_id)
+                elif status_id not in cancelled_ids:
+                    logger.warning(f"Request {status_id} not found in transfer manager")
                 continue
             request = requests_in_transfer[request_id]
             if has_observed_transfer_timeout(request):
                 self._record_transfer_outcome(request, "timeout")
-            elif request_id in backend_failed_ids:
+            elif status_id in backend_failed_ids:
                 self._record_transfer_outcome(request, "error", backend_failure=True)
-            if request_id in cancelled_ids and not request.py_kv_transfer_timed_out:
+            if status_id in cancelled_ids and not request.py_kv_transfer_timed_out:
                 # Preserve the terminal cancellation across the later error
                 # sweep, which also visits owned sends retired as errors.
                 if self._transfer_outcomes is not None:
-                    self._settled_transfer_ids.add(request_id)
+                    self._settled_transfer_ids.add(status_id)
                 request.py_kv_transfer_start_time = None
-            if request_id in failed_req_ids:
+            if status_id in failed_req_ids and request_id not in self._context_cancellation_drains:
                 self._record_transfer_outcome(
                     request,
                     "error",
@@ -1316,7 +1326,7 @@ class DisaggTransferCoordinator:
                 )
                 # Past the context phase: writing the error state here is safe.
                 request.state = LlmRequestState.DISAGG_TRANS_ERROR
-            elif request_id in succeeded_ids:
+            elif status_id in succeeded_ids:
                 self._record_transfer_outcome(request, "success")
             self._released_ctx_send_ids.add(request_id)
             self.release_transfer(request)
@@ -1330,7 +1340,6 @@ class DisaggTransferCoordinator:
                 not request.py_kv_transfer_timed_out
                 # A KV connector save can hold a request without a context send.
                 or getattr(request, "is_context_only_request", True) is False
-                or request_id in completed_req_ids
                 or request_id in self._timed_out_ctx_cancelled_ids
                 # Only the send's own claim is released here; another owner
                 # releases its claim when its work completes.

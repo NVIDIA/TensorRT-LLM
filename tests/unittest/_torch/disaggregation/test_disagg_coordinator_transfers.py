@@ -305,6 +305,85 @@ def test_failed_send_releases_its_claim_but_leaves_the_request_to_the_error_path
     assert h.effects.failed == [("Error in kv cache transfer for context requests", [req], False)]
 
 
+@pytest.mark.parametrize("failed", [True, False])
+def test_zero_status_id_retires_the_local_send(failed: bool) -> None:
+    h = _Harness(kv_transfer_timeout_ms=60_000)
+    req = _Request(128, py_disaggregated_params=SimpleNamespace(disagg_request_id=0))
+    other = _Request(129)
+    if failed:
+        h.active.append(req)
+    h.transceiver.status_request_id = MethodType(
+        KvCacheTransceiverV2.status_request_id, h.transceiver
+    )
+    h.transceiver.respond_and_send_async = Mock()
+    h.send(req, other)
+    status_id = h.transceiver.status_request_id(req)
+    assert status_id == 0
+    status = CtxTransferStatus([], [status_id]) if failed else CtxTransferStatus([status_id], [])
+    h.transceiver.check_context_transfer_status = Mock(return_value=status)
+
+    h.coordinator.reap_context_sends(0)
+
+    assert not h.in_transfer(req) and h.in_transfer(other)
+    h.kv_cache_manager.unpin_blocks_by_id.assert_called_once_with(128)
+    assert h.coordinator.take_pending_context_failures() == set()
+    if failed:
+        assert h.effects.failed == [
+            ("Error in kv cache transfer for context requests", [req], False)
+        ]
+    else:
+        assert h.effects.terminated == [req]
+
+
+@pytest.mark.parametrize("outcome", ["complete", "error", "missing_peer"])
+def test_context_first_shutdown_waits_for_published_send(outcome: str) -> None:
+    group = FakeDistGroup(world_size=2, tp_size=2)
+
+    def run(rank):
+        h = _Harness(dist=group.rank(rank), kv_transfer_timeout_ms=60_000)
+        req = _Request(1)
+        if outcome != "missing_peer" or rank == 0:
+            h.send(req)
+        assert not h.coordinator.supports_logical_context_cancellation(req)
+        ex = object.__new__(PyExecutor)
+        ex.dist = h.dist
+        ex.executor_request_queue = Mock(batch_wait_timeout_ms=0)
+        ex.request_broadcaster = RequestBroadcaster(ex.dist, Mock())
+        ex.request_accumulated = []
+        ex.kv_cache_transceiver = h.transceiver
+        ex.async_transfer_manager = h.transfers
+        ex._disagg_coordinator = h.coordinator
+        ex.active_requests = h.active
+        ex.waiting_queue = []
+        ex.is_shutdown = True
+        ex._fatal_error = RuntimeError("next forward failed")
+        ex._overlap_ctx_finish_first = True
+
+        # The response is already public but GEN has not registered yet.
+        h.coordinator.poll_progress_when_idle(batch_is_empty=True)
+        ex._sync_context_intake()
+        assert not ex.should_stop_processing
+        h.kv_cache_manager.unpin_blocks_by_id.assert_not_called()
+        if outcome == "missing_peer":
+            req.py_kv_transfer_timed_out = True
+            with pytest.raises(RuntimeError, match="Timed-out context sends differ"):
+                ex._sync_context_intake()
+            h.kv_cache_manager.unpin_blocks_by_id.assert_not_called()
+            return True
+        # A peer that releases first must still join the next status poll.
+        for owner in (0, 1):
+            if rank == owner:
+                h.transceiver.finish_send(req, outcome=outcome)
+            h.coordinator.poll_progress_when_idle(batch_is_empty=True)
+            ex._sync_context_intake()
+            assert ex.should_stop_processing == (owner == 1)
+        h.kv_cache_manager.unpin_blocks_by_id.assert_called_once_with(1)
+        assert h.effects.terminated == [req]
+        return ex.should_stop_processing
+
+    assert group.run(run) == [True, True]
+
+
 def test_failure_reported_after_release_is_kept_for_the_synced_error_pass() -> None:
     """An error id the manager no longer knows cannot be applied locally; it is
     handed to the next synchronized error pass exactly once."""

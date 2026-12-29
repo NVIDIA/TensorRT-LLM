@@ -31,7 +31,13 @@ import torch
 from _torch.disaggregation.fake_dist import FakeDistGroup
 
 from tensorrt_llm._torch.pyexecutor.error_classification import ErrorBudget
+from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
+    ExecutorRequestQueue,
+    RequestQueueItem,
+)
 from tensorrt_llm._torch.pyexecutor.py_executor import BatchState, PyExecutor
+from tensorrt_llm._torch.pyexecutor.request_utils import RequestBroadcaster
+from tensorrt_llm._torch.pyexecutor.scheduler import FCFSWaitingQueue
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import ScheduledRequests
 from tensorrt_llm.mapping import Mapping
 
@@ -128,6 +134,7 @@ def _executor(
     executor.previous_batch = previous
     executor.active_requests = [r for r in batch.all_requests()]
     executor.waiting_queue = []
+    executor.request_accumulated = []
     executor.canceled_req_ids = []
     executor.is_shutdown = False
     executor._pending_transfer_responses = []
@@ -464,12 +471,13 @@ def test_context_sampler_wait_failure_stops_before_update() -> None:
 
 
 def test_fatal_closes_admission_before_publishing(monkeypatch):
-    from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
-
     ex = _executor(monkeypatch, [], finish_first=True, previous=None, batch=_batch())
     ex._fatal_error = RuntimeError("fatal")
     ex.executor_request_queue = ExecutorRequestQueue(ex.dist, 8, False, 0)
     ex._response_channel = None
+    # A submission behind a control item has already left the raw queue.
+    ex.request_accumulated = [RequestQueueItem(7, request=SimpleNamespace(client_id=None))]
+    ex._enqueue_responses = Mock()
     attempts = []
 
     def publish(*args):
@@ -480,6 +488,10 @@ def test_fatal_closes_admission_before_publishing(monkeypatch):
     ex._publish_responses_and_terminate = publish
     ex._handle_errors("fatal", charge_budget=False)
     assert attempts == [False]
+    assert ex.request_accumulated == []
+    ((request_id, response),) = ex._enqueue_responses.call_args.args[0]
+    assert request_id == 7 and response.error_msg == "fatal"
+    assert ex.executor_request_queue.get_request_queue().get_nowait().is_shutdown_request
     assert ex.executor_request_queue.get_request_queue_size() == 0
     ex._disagg_coordinator.has_retiring_gen_receives = False
     ex._has_pending_native_sends = Mock(return_value=True)
@@ -491,3 +503,39 @@ def test_fatal_closes_admission_before_publishing(monkeypatch):
     ex._disagg_coordinator.pace_idle.assert_called_once()
     ex._has_pending_native_sends.return_value = False
     assert ex.should_stop_processing
+
+
+@pytest.mark.parametrize("fatal_rank", [0, 1])
+def test_early_host_fatal_broadcasts_shutdown_after_drain(monkeypatch, fatal_rank):
+    """A health request can exhaust one rank's error budget outside the CTX fast path."""
+    group = FakeDistGroup(world_size=2, tp_size=2)
+    executors = [
+        _executor(monkeypatch, [], finish_first=False, previous=None, batch=_batch())
+        for _ in range(2)
+    ]
+
+    def run(rank):
+        ex = executors[rank]
+        ex.dist = group.rank(rank)
+        ex._early_host_work = True
+        ex._response_channel = None
+        ex._disagg_coordinator.has_retiring_gen_receives = False
+        ex.waiting_queue = FCFSWaitingQueue()
+        ex.control_requests = []
+        ex.async_transfer_manager = Mock()
+        ex.async_transfer_manager.requests_in_transfer.return_value = {}
+        ex.executor_request_queue = ExecutorRequestQueue(ex.dist, 8, False, 0)
+        ex.request_broadcaster = RequestBroadcaster(ex.dist, ex.hang_detector)
+        ex._handle_special_queue_items = Mock(wraps=ex._handle_special_queue_items)
+        assert ex._sync_context_intake() == 0
+        if rank == fatal_rank:
+            ex._fatal_error = RuntimeError("fatal")
+            ex._handle_errors("fatal", charge_budget=False)
+        hint = ex._sync_context_intake()
+        ex._fetch_and_enqueue_requests(ex.waiting_queue, 0, hint)
+        (marker,) = ex._handle_special_queue_items.call_args.args[0]
+        assert marker.is_shutdown_request
+        assert not ex.executor_request_queue.can_enqueue_request()
+        return ex.should_stop_processing
+
+    assert group.run(run) == [True, True]
