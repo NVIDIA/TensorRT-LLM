@@ -393,7 +393,7 @@ def test_stop_passes_remaining_deadline_to_final_shutdown(monkeypatch):
     server._shutdown_session.assert_called_once_with(7)
 
 
-@pytest.mark.parametrize("failure", ["session", "executor", None])
+@pytest.mark.parametrize("failure", ["session", "executor", "abandoned", None])
 def test_final_owner_shutdown_closes_shared_executor(monkeypatch, failure):
     class TestSession(mpi.MpiCommSession):
         def __del__(self):
@@ -401,6 +401,7 @@ def test_final_owner_shutdown_closes_shared_executor(monkeypatch, failure):
 
     session = object.__new__(TestSession)
     session.mpi_pool = object()
+    session._abandoned = failure == "abandoned"
     session.shutdown = Mock(side_effect=RuntimeError("shutdown") if failure == "session" else None)
     session.abort = Mock()
     executor = Mock()

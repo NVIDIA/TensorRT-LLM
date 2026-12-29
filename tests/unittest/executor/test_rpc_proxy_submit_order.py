@@ -270,6 +270,28 @@ def test_shutdown_delivers_final_responses_and_unblocks_pending_requests(collect
     assert not proxy._results
 
 
+def test_paused_caller_receives_final_and_shutdown_error(collective_proxy):
+    proxy = collective_proxy
+    loop = asyncio.new_event_loop()
+
+    async def submit():
+        return [proxy.submit(_request()).aqueue for _ in range(2)]
+
+    try:
+        queues = loop.run_until_complete(submit())
+        # Both consumers are waiting when the caller temporarily stops its loop.
+        readers = [loop.create_task(queue.get()) for queue in queues]
+        loop.run_until_complete(asyncio.sleep(0))
+        final = _FinalResponse(1)
+        proxy.handle_responses([final])
+        proxy._fail_pending_results()
+        delivered, failed = loop.run_until_complete(asyncio.wait_for(asyncio.gather(*readers), 1))
+        assert delivered is final
+        assert isinstance(failed, EngineDeadError)
+    finally:
+        loop.close()
+
+
 @pytest.mark.asyncio
 async def test_stopped_caller_does_not_end_response_stream(collective_proxy, monkeypatch):
     from tensorrt_llm.llmapi.engine_client import rpc_proxy_mixin

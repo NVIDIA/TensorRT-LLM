@@ -28,7 +28,7 @@ from ...executor.rpc.rpc_common import RPCCancelled, get_unique_ipc_addr
 from ...executor.utils import EngineDeadError, ErrorResponse, RequestRejectedError, is_llm_response
 from ...logger import logger
 from ..tracer import global_tracer
-from ..utils import AsyncQueue, _SyncQueue
+from ..utils import _SyncQueue
 from .postproc_worker import PostprocWorker
 from .result import GenerationResult
 
@@ -203,8 +203,12 @@ class RpcExecutorMixin(_ExecutorBase):
 
         for loop, queues in by_loop.items():
             try:
-                _SyncQueue.notify_many(loop, list(queues))
-            except AsyncQueue.EventLoopShutdownError:
+                # An open loop can be paused between run_until_complete calls.
+                # Queue its wakeup for the next run. Only closure is terminal.
+                loop.call_soon_threadsafe(_SyncQueue._notify_many, tuple(queues))
+            except RuntimeError:
+                if not loop.is_closed():
+                    raise
                 # One caller can leave while the RPC or Ray pump still serves others.
                 # Detach its registrations before draining only unconsumed exports.
                 with self._rpc_results_lock:

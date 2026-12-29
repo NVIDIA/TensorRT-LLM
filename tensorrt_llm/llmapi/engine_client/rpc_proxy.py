@@ -29,7 +29,7 @@ from ...executor.utils import (EngineDeadError, PostprocWorkerConfig,
                                create_mpi_comm_session,
                                get_spawn_proxy_process_env)
 from ...logger import logger
-from ..utils import logger_debug, print_colored
+from ..utils import _SyncQueue, logger_debug, print_colored
 from .executor import GenerationExecutor
 from .result import IterationResult
 from .rpc_proxy_mixin import RpcExecutorMixin
@@ -631,7 +631,13 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
             if result is None:
                 continue
             try:
-                result.queue.put(EngineDeadError(cause))
+                error = EngineDeadError(cause)
+                queue = result.queue
+                if isinstance(queue, _SyncQueue):
+                    queue.put_nowait(error)
+                    queue.loop.call_soon_threadsafe(result.aqueue.notify)
+                else:
+                    queue.put(error)
             except Exception as error:
                 logger.warning(f"Cannot notify pending RPC request: {error}")
 

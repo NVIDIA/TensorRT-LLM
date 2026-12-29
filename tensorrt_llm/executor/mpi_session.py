@@ -2300,7 +2300,14 @@ class RemoteMpiCommSessionServer():
             self.session.abort()
         else:
             thread.join()
-            if uses_global_pool:
+            # An interrupted join can return while ranks are still running.
+            # This dedicated server owns the world and cannot leave it behind.
+            if isinstance(self.session,
+                          MpiCommSession) and self.session._is_abandoned():
+                logger.error(
+                    "Remote MPI world abandoned during shutdown; aborting")
+                self.session.abort()
+            elif uses_global_pool:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     self.session.abort()
