@@ -8,8 +8,9 @@ forward). The engine's decode path (`csa2/projection.py`) is reproduced here:
 * at most 16 rows of a decode-graph step (`flashinfer_mxfp8_decode_graph_capture`, the engine's `_lowm_o_a` gate),
   given O-B's per-row scales (`wo_b_scale`) and weights the low-M kernel streams well (a target with one or two groups
   per rank), run two low-M warp-MMA launches: the grouped O-A rotating the tails back as it loads
-  (`fp8_grouped_lowm`, bf16 latent) and O-B (`mxfp8_lowm_linear`); exact FP8 weights, no quantized latent. On SM107
-  both take `csa2_lowm_launch`'s form, the O-A with its rows' inverse-RoPE table staged in shared memory;
+  (`fp8_grouped_lowm`, bf16 latent) and O-B (`mxfp8_lowm_linear`); exact FP8 weights, no quantized latent. On SM107,
+  and on SM103 up to 8 rows, both take `csa2_lowm_launch`'s form, the O-A with its rows' inverse-RoPE table staged in
+  shared memory;
 * other small steps use the low-M O-A with K32 codes or the block-128 Triton kernel.
   Both paths quantize the latent to MXFP8 for O-B;
 * more rows quantize the rotated output to MXFP8 in one launch (`inverse_rope_mxfp8`) and run the grouped CuTe-DSL MXFP8
@@ -197,8 +198,9 @@ def _o_a_lowm(
     rotated_back: bool = False,
     sm107_ll: bool = False,
 ) -> torch.Tensor:
-    """Grouped low-M O-A (`fp8_grouped_lowm`, inverse RoPE on load) -> bf16 latent `[M, G * R]`; `pair`: SM107 two-tile;
-    `rotated_back`: `att` already carries the inverse RoPE, so one K32 group runs as the plain low-M GEMM."""
+    """Grouped low-M O-A (`fp8_grouped_lowm`, inverse RoPE on load) -> bf16 latent `[M, G * R]`; `pair`: in
+    `csa2_lowm_launch`'s form (SM107, and SM103 up to 8 rows); `rotated_back`: `att` already carries the inverse RoPE,
+    so one K32 group runs as the plain low-M GEMM."""
     from tensorrt_llm._torch.modules.low_m_gemm import fp8_grouped_lowm, mxfp8_lowm_linear
 
     g, r, d = wo_a.shape

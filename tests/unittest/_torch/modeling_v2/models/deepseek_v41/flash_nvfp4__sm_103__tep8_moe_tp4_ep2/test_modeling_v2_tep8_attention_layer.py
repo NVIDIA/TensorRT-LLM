@@ -5,12 +5,11 @@ every head on this rank and no output all-reduce, the same kernels a TP8 rank ru
 and pools as the dep target's attention test. A uniform generation step of the candidate source and its consumer is
 warmed up eagerly, captured, and replayed on new inputs: outputs and picks bit for bit the eager layers'.
 
-On SM107, one TP8 rank of the TEP16 layout (8 heads, one of two attention replicas) runs a decode step (one request of
-six rows) through an owner, its Reuse layer, the candidate source, a consumer and its Reuse layer on the side streams of
-the multi-stream graph: replayed, it gives the eager step's outputs and picks bit for bit, and the direct decode's
-keys-as-M forms (the main-row image, the ready window rows behind a late query released at exit) give the plain decode's
-outputs and picks bit for bit. The target's decode copy plan lands a DSpark step's copies under
-``TLLM_DEVICE_COPY_CHECK=1``."""
+On SM103 and SM107, one TP8 rank of the TEP16 layout (8 heads, one of two attention replicas) runs a decode step (one
+request of six rows) through an owner, its Reuse layer, the candidate source, a consumer and its Reuse layer on the side
+streams of the multi-stream graph: replayed, it gives the eager step's outputs and picks bit for bit, and the direct
+decode's keys-as-M forms (the main-row image, the ready window rows) give the plain decode's outputs and picks bit for
+bit. The target's decode copy plan lands a DSpark step's copies under ``TLLM_DEVICE_COPY_CHECK=1``."""
 
 import contextlib
 import dataclasses
@@ -33,6 +32,11 @@ SM103 = pytest.mark.skipif(
 SM107 = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
     reason="sm_107 (VR200)",
+)
+IS_SM103 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 3)
+SM103_OR_SM107 = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 3), (10, 7)),
+    reason="sm_103 (GB300) or sm_107 (VR200)",
 )
 att = importlib.import_module(f"{TARGET}.attention")
 rope_mod = importlib.import_module(
@@ -166,7 +170,8 @@ def _layer(L, tp=1, replicas=1):
     for nm in ("q_norm", "kv_norm", "c_norm", "i_knorm"):
         if hasattr(m, nm):
             getattr(m, nm).data.fill_(1.0)
-    m.post_load()  # the target's load-time weight preparation (fused q_a | kv, swizzled scales)
+    # the target's load-time weight preparation (fused q_a | kv, swizzled scales)
+    m.post_load(sm103=IS_SM103)
     return m
 
 
@@ -269,10 +274,10 @@ def test_generation_step_cuda_graph_replays_the_eager_layers(ll):
                 assert torch.equal(got, ref)
 
 
-@SM107
+@SM103_OR_SM107
 def test_ll_step_keys_as_m_forms_match_the_plain_decode(monkeypatch):
-    """One TP8 rank of the TEP16 layout, six-row step through layers 0, 2, 3, 20, 24, 25: the SM107 forms give the plain
-    path's outputs and picks bit for bit, on one stream and on the multi-stream graph's side streams."""
+    """One TP8 rank of the TEP16 layout, six-row step through layers 0, 2, 3, 20, 24, 25: the SM103 or SM107 forms give
+    the plain path's outputs and picks bit for bit, on one stream and on the multi-stream graph's side streams."""
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import reindex_select as rs
     from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention import (
         csa2_indexer_decode as dec,
@@ -290,8 +295,8 @@ def test_ll_step_keys_as_m_forms_match_the_plain_decode(monkeypatch):
             m.side_stream, m.weights_stream = side, weights
             if not forms:
                 # the plain path: no row image, no ready rows, no early store releases, no packed index queries
-                m._direct_decode_forms = m._fl_early = m._fl_holes = False
-                m._reindex_early = m._idxq_pack = False
+                m._direct_decode_forms = m._sm103_image = m._sm103_pre_swa = False
+                m._fl_early = m._fl_holes = m._reindex_early = m._idxq_pack = False
         return layers
 
     plans = torch.cuda.Stream()
@@ -320,7 +325,7 @@ def test_ll_step_keys_as_m_forms_match_the_plain_decode(monkeypatch):
         )
         monkeypatch.setattr(rs, "_sm107_applies", fast if forms else (lambda *a: False))
         layers = build(forms)
-        assert all(m._direct_decode_forms == forms for m in layers)
+        assert all((m._direct_decode_forms or m._sm103_image) == forms for m in layers)
         ctx = _gen_ctx(nreq, qlen, uniform=True)
         inputs(3)
         # on one stream, then on the multi-stream graph's side streams, where the late queries and their forms run

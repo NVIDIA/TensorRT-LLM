@@ -106,6 +106,8 @@ SWA, GLOBAL, INDEX, COMP_KV, COMP_SCORE = (
 
 _WINDOW_ROWS = 128
 _DIRECT_MAX_ROWS = 16  # rows the engine's direct decode serves in one launch
+# rows of the SM103 direct decode forms: one request's token and its five drafts
+_SM103_FORM_ROWS = 6
 # rows of a decode step whose Reuse layers run their Q-B and SWA cache write as one launch
 _QB_SWA_MAX_ROWS = 16
 # decode steps of up to this many rows resolve their window slots one row per CTA (where the op has that form)
@@ -526,6 +528,16 @@ class _Attention(nn.Module):
         # (`_forward_fused`), so the owners' launches find it final; None: the first owner's compression joins it.
         self._owner_join = srcs[0] - 1 if srcs and srcs[0] >= 2 else None
         self.is_index_source = layer_idx in cfg.index_source_layer_ids
+        # Whether a later Reuse layer of this index source's ratio reads its selections; a new owner or index source
+        # ends them.
+        self._has_image_reader = False
+        if self.is_index_source and self.ratio:
+            for i in range(layer_idx + 1, len(self.ratios)):
+                if i in srcs or i in cfg.index_source_layer_ids:
+                    break
+                if self.ratios[i] == self.ratio:
+                    self._has_image_reader = True
+                    break
         cand = cfg.candidate_source_layer_id
         self.is_cand_source = layer_idx == cand
         self.uses_cands = 0 <= cand < layer_idx and self.is_index_source
@@ -609,9 +621,10 @@ class _Attention(nn.Module):
             )
             self.i_wproj = buf(self.index_heads, self.dim)
 
-    def post_load(self, cluster16: bool = False) -> None:
+    def post_load(self, cluster16: bool = False, sm103: bool = False) -> None:
         """After the weights are loaded: the fused q_a | kv weight, the swizzled scales and the compressor's weights;
-        `cluster16`: every rank of the group can place the direct decode's 16-CTA clusters."""
+        `cluster16`: every rank of the group can place the direct decode's 16-CTA clusters; `sm103`: the GPU is SM103
+        (`ModelingV2Core.sm103`)."""
         self._prep_projections(self.wq_a.device)
         if self.is_owner and self.ratio == 2:
             self.c_wkvg_bf16 = torch.cat([self.c_wkv, self.c_wgate], 0).to(torch.bfloat16)
@@ -624,6 +637,20 @@ class _Attention(nn.Module):
         tp16_decode = bool(self._direct_decode_forms and self.deterministic_select)
         self._direct_decode_carveout = 0 if tp16_decode else None
         self._direct_decode_cluster16 = tp16_decode and cluster16
+        # SM103's eight-head keys-as-M decode of a six-row step: an index source exports its decoded main rows for
+        # the Reuse layers of its owner and ratio, and a candidate consumer under PDL decodes its final window rows
+        # before its dependency wait (its query and selections follow the wait); fixed at load
+        sm103_h8 = sm103 and self.hl == 8 and self.window == 128
+        self._sm103_image = sm103_h8
+        self._sm103_pre_swa = bool(
+            sm103_h8
+            and self.tp == 8
+            and self.uses_cands
+            and self.index_topk == 512
+            and get_env_enable_pdl()
+        )
+        # SM103: an owner's index weights join this stream at its indexer, their one reader, not at its cache store
+        self._weights_at_indexer = sm103
         # an index source's store may release the full-logits indexer early (`_store_releases_logits`), under PDL
         self._fl_early = bool(
             self.is_index_source
@@ -881,10 +908,19 @@ class _Attention(nn.Module):
         ctx.topk = idx
 
     # ---- forward -----------------------------------------------------------------
+    def _main_image_step(self, n: int) -> bool:
+        """Whether a decode step of `n` rows can share decoded main rows across layers: one launch of the SM107
+        keys-as-M forms, or the SM103 six-row step."""
+        if self._direct_decode_forms:
+            return 0 < n <= _DIRECT_MAX_ROWS
+        return self._sm103_image and n == _SM103_FORM_ROWS
+
     def _main_image_bytes(self, n: int, main_width: int, dev) -> int:
         """Bytes per row of an index source's main-row image (the engine's `main_rows_bytes`), 0 where it does not
-        apply (a one-launch generation step of the SM107 keys-as-M forms only)."""
-        if not (self._direct_decode_forms and 0 < n <= _DIRECT_MAX_ROWS):
+        apply (`_main_image_step`; on SM103 also 512 selections and a Reuse layer that reads them)."""
+        if not self._main_image_step(n):
+            return 0
+        if self._sm103_image and (main_width != 512 or not self._has_image_reader):
             return 0
         from tensorrt_llm._torch.attention.backends.sparse.csa2.direct_decode import main_rows_bytes
 
@@ -958,12 +994,7 @@ class _Attention(nn.Module):
     def _main_image_in(self, ctx: StepCtx, n: int):
         """The image a Reuse layer copies its main rows from (its source's: same owner and ratio, same rows), or
         None."""
-        if not (
-            self.ratio
-            and not self.is_index_source
-            and self._direct_decode_forms
-            and 0 < n <= _DIRECT_MAX_ROWS
-        ):
+        if not (self.ratio and not self.is_index_source and self._main_image_step(n)):
             return None
         owner, ratio, image = ctx.cache.get("rows", (None, None, None))
         s_owner, s_ratio, slots = ctx.cache.get("slots", (None, None, None))
@@ -1221,6 +1252,19 @@ class _Attention(nn.Module):
         # A candidate consumer's index Q-B packs its index queries and its window-row cache write runs on the side
         # stream behind its late query (joined with it before the decode): a completed store then orders the query.
         idxq_pack = late_q and (idx_norm is None or idx_fold) and self._idxq_pack_applies(ctx, n)
+        # SM103: a candidate consumer's six-row decode of one request decodes its window rows before its dependency
+        # wait (`swa_ready`): the one-launch reindex select in front of it releases it only after its own wait, which
+        # follows this layer's cache write. The late query joins by a programmatic edge: the decode reads it after
+        # the wait.
+        ready_swa_only = bool(
+            late_q
+            and self._sm103_pre_swa
+            and not idxq_pack
+            and n == _SM103_FORM_ROWS
+            and ctx.nreq == 1
+            and ctx.cands is not None
+            and consumer_select_fused(n, ctx.cands, self.index_topk)
+        )
         if side_q:
             fork, done = self._side_events
             fork.record()
@@ -1304,7 +1348,7 @@ class _Attention(nn.Module):
             ).view(n, self.index_heads, self.index_hd)
         if side is not None and full:
             torch.cuda.current_stream().wait_event(self._side_events[1])
-            if wstream is not None:
+            if wstream is not None and not self._weights_at_indexer:
                 torch.cuda.current_stream().wait_event(self._weights_done)
             for t in (side_w, *(comp or ())):
                 if t is not None:
@@ -1347,6 +1391,10 @@ class _Attention(nn.Module):
         main_pool = main_table = topk = None
         if self.ratio:
             if self.is_index_source:
+                # MV2-EXCEPTION(target): where the index weights join this stream is fixed at load; on SM103 the store
+                # ahead waits for the compressed rows alone (the same kernels and bits either way)
+                if wstream is not None and self._weights_at_indexer:
+                    torch.cuda.current_stream().wait_event(self._weights_done)
                 # multi-stream steps built the descriptors, hole flags and head weights ahead of the store
                 self._index_topk(
                     ctx, x, packed_q, pos, side_w, full_logits_required=logits_early,
@@ -1432,7 +1480,7 @@ class _Attention(nn.Module):
                 main_slots=main_slots,
                 rows_out=rows_out,
                 rows_in=image_in,
-                swa_ready=ready_rows,
+                swa_ready=ready_rows or ready_swa_only,
                 o_rope=o_rope,
                 smem_carveout=self._direct_decode_carveout,
                 cluster16=self._direct_decode_cluster16,
@@ -1441,6 +1489,7 @@ class _Attention(nn.Module):
             ("+image-out", rows_out is not None),
             ("+image-in", image_in is not None),
             ("+ready-rows", ready_rows),
+            ("+ready-swa", ready_swa_only),
             ("+o-rope", o_rope),
             ("+carveout0", self._direct_decode_carveout == 0),
         )

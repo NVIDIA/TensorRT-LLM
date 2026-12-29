@@ -37,7 +37,9 @@ when ``main_ready`` promises they are final when this launch starts. With both, 
 variant computes the whole main part before the wait and leaves only the SWA rows the preceding
 cache write may have produced for after it. With ``main_ready`` alone (SM100/SM103, and SM107's
 keys-as-M) the main rows are loaded before the wait and decoded after it, and the launch
-releases its own dependents only after the wait. ``swa_ready`` also decodes the SWA rows before it.
+releases its own dependents only after the wait. ``swa_ready`` also decodes the SWA rows before it: SM107 keys-as-M
+launches with ``inputs_ready``, and SM103 keys-as-M launches of six mapped rows over 512 main keys, which read the
+query only after the wait.
 
 At 8 query heads per rank (``_uses_keys_as_m``: SM100/SM103 geometries of 16 to 128 keys per
 CTA, and SM107 with a 128-token SWA window and zero or 512 main keys), the key rows form the
@@ -66,6 +68,8 @@ EARLY_TRIGGER_MAX_ROWS = 16
 H8_MAX_ROWS = 64
 #: Most query rows of a ``cluster16`` launch: the 16-CTA clusters a 212-SM SM107 GPU runs at once.
 SM107_CLUSTER16_MAX_ROWS = 8
+#: Query rows of the SM103 keys-as-M launches that take ``swa_ready``: one request's token and five drafts.
+_SM103_SWA_READY_ROWS = 6
 HEAD_DIM = 512
 SWA_ROW_BYTES = 528
 SWA_FP8_ROW_BYTES = 512
@@ -1616,14 +1620,9 @@ def _kernel_type():
             self.main_prewait = main_prewait and use_pdl and self.main_ready and not self.pre_main
             # Keys-as-M: dependents launch after this launch's dependency wait, not at its start.
             self.trigger_wait = trigger_wait and keys_as_m and use_pdl and not self.main_prewait
-            # Keys-as-M with ``inputs_ready``: SWA rows decode before the dependency wait, main rows after it.
-            self.pre_swa = (
-                bool(swa_ready)
-                and keys_as_m
-                and inputs_ready
-                and swa_width > 0
-                and not self.main_ready
-            )
+            # Keys-as-M with ``swa_ready``: SWA rows decode before the dependency wait; main rows, and the query unless
+            # ``inputs_ready``, after it.
+            self.pre_swa = bool(swa_ready) and keys_as_m and swa_width > 0 and not self.main_ready
             # Keys-as-M BF16 key rows decoded with BF16x2 products and stored without bank conflicts.
             self.bf16x2_rows = bool(bf16x2_rows) and keys_as_m and not saturate and swa_scaled
             self.use_pdl = use_pdl
@@ -2509,8 +2508,9 @@ def _kernel_type():
                 oacc1.fill(0.0)
 
             # ---- before the dependent wait: inputs final before the preceding launch ----
-            # The SWA slots are final whenever the main rows are promised before the query.
-            swa_first: cutlass.Constexpr = self.inputs_ready or self.main_prewait
+            # The SWA slots are final whenever the main rows are promised before the query, or the SWA
+            # rows themselves are (``pre_swa``).
+            swa_first: cutlass.Constexpr = self.inputs_ready or self.main_prewait or self.pre_swa
             if const_expr(self.inputs_ready):
                 for i in cutlass.range_constexpr(q_chunks // _THREADS):
                     c = tidx + _THREADS * i
@@ -3596,7 +3596,8 @@ def direct_sparse_decode(
     FP32 logits, ``scale`` the softmax scale. Returns BF16 ``[T, H, 512]`` (``output`` if given),
     or E4M3 ``[1, T, 4096]`` (``out_mxfp8[0]``) when ``out_mxfp8`` is provided.
     ``inputs_ready`` means the query and SWA slots were final before the preceding launch started.
-    ``swa_ready`` (with ``inputs_ready``): the SWA rows were final then too; keys-as-M decodes them before its wait.
+    ``swa_ready``: the SWA slots and rows were final when this launch started; keys-as-M decodes them before its wait
+    (SM107 with ``inputs_ready``; SM103 six mapped rows over 512 main keys with ``slots_out``, query after the wait).
     ``main_ready`` means the main selections, their mapping metadata and the main KV rows are final
     when this launch starts (the preceding launch releases it only after its own dependency wait);
     on SM100/SM103 (and SM107's keys-as-M) it also promises the SWA slots, which the launch then
@@ -3806,7 +3807,26 @@ def direct_sparse_decode(
     trigger_wait = (
         sm107_keys_as_m and use_pdl and not main_prewait and rows <= EARLY_TRIGGER_MAX_ROWS
     )
-    swa_ready = bool(swa_ready) and bool(inputs_ready) and sm107_keys_as_m and not main_ready
+    swa_ready = (
+        bool(swa_ready)
+        and not main_ready
+        and (
+            (bool(inputs_ready) and sm107_keys_as_m)
+            or (
+                not inputs_ready
+                and use_pdl
+                and keys_as_m
+                and h8_geo
+                and rows == _SM103_SWA_READY_ROWS
+                and main_width == 512
+                and swa_scaled
+                and not saturate
+                and mapped
+                and slots_out is not None
+                and torch.cuda.get_device_capability(dev_idx) == (10, 3)
+            )
+        )
+    )
     bf16x2_rows = sm107_keys_as_m and swa_scaled
     if (
         cluster16

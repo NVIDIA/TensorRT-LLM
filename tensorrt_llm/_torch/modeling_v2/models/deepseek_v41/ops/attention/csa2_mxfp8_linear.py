@@ -7,9 +7,9 @@
 `flashinfer_mxfp8_decode_graph_capture`, as the engine gates its small-M projections) run the engine's
 low-M warp-MMA kernel (`low_m_gemm.mxfp8_lowm_linear`: BF16 activations times the FP8 weights dequantized exactly in
 registers, FP32 accumulation; it can also split the output, rotate the RoPE channels of every head in its epilogue and
-RMS-normalise its input rows; on SM107 in `csa2_lowm_launch`'s form). Larger steps, context chunks and eager steps
-quantize the activation to MXFP8 (`trtllm::mxfp8_quantize`) and run the CUTLASS MXFP8 GEMM
-(`trtllm::mxfp8_mxfp8_gemm`) on the CUTLASS-swizzled weight scales `scale_sw`.
+RMS-normalise its input rows; on SM107, and on SM103 up to 8 rows, in `csa2_lowm_launch`'s form). Larger steps,
+context chunks and eager steps quantize the activation to MXFP8 (`trtllm::mxfp8_quantize`) and run the CUTLASS MXFP8
+GEMM (`trtllm::mxfp8_mxfp8_gemm`) on the CUTLASS-swizzled weight scales `scale_sw`.
 """
 
 from __future__ import annotations
@@ -91,6 +91,11 @@ _SM107_SWAP_MAX_ROWS = 8  # the kernel swaps operands up to 8 rows (with an even
 
 
 @functools.lru_cache(maxsize=None)
+def _sm103(device_index: int) -> bool:
+    return torch.cuda.get_device_capability(device_index) == (10, 3)
+
+
+@functools.lru_cache(maxsize=None)
 def _sm107(device_index: int) -> bool:
     return torch.cuda.get_device_capability(device_index) == (10, 7)
 
@@ -99,11 +104,14 @@ def csa2_lowm_launch(
     m: int, n: int, device: torch.device, group_n: int = 0, epilogue_rope: bool = False
 ) -> Tuple[int, Optional[Tuple[bool, bool]]]:
     """`(n_tiles, mma_options)` of a low-M launch of `m` rows over `n` columns (`group_n`: the grouped O-A's group
-    width): on SM107 up to `SMALL_M_ROWS` rows the form above, else `(1, None)` (the engine's own launch)."""
+    width): on SM107 up to `SMALL_M_ROWS` rows the form above, on SM103 its swapped two-tile form up to 8 rows, else
+    `(1, None)` (the engine's own launch)."""
     index = device.index if device.index is not None else torch.cuda.current_device()
-    if not (0 < m <= SMALL_M_ROWS and n % 16 == 0 and group_n % 16 == 0 and _sm107(index)):
+    if not (0 < m <= SMALL_M_ROWS and n % 16 == 0 and group_n % 16 == 0):
         return 1, None
     swap = m <= _SM107_SWAP_MAX_ROWS
+    if not (_sm107(index) or (swap and _sm103(index))):
+        return 1, None
     return (1 if epilogue_rope and not swap else 2), (True, swap)
 
 
@@ -419,11 +427,11 @@ class Csa2Mxfp8Linear(OpWrapper):
             spec=dict(m=6, n=1792, k=5120, split_n=1280, graph=True),
         ),
         Cell(
-            why="tep8 decode, one row: q_a | kv, split output (SM107: the swapped two-tile launch at its first row)",
+            why="tep8 decode, one row: q_a | kv, split output (SM103/SM107: the swapped two-tile launch, first row)",
             spec=dict(m=1, n=1792, k=5120, split_n=1280, graph=True),
         ),
         Cell(
-            why="tep8 decode, eight rows: q_b with the norm folded in (SM107: the last swapped row count)",
+            why="tep8 decode, eight rows: q_b with the norm folded in (SM103/SM107: the last swapped row count)",
             spec=dict(m=8, n=4096, k=1280, rms=True, graph=True),
         ),
         Cell(

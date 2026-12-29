@@ -215,6 +215,9 @@ def routing_tables_fit(num_tokens: int, local_experts: int, total_experts: int) 
 # DeepseekV41ForCausalLM's `MoEDecodeOptions.cute_fc2_rows` (`_MOE_CUTE_FC2_ROWS`), which the engine's op takes as
 # `cute_fc2_rows` (it decides per call; the bring-up's op took a flag).
 _CUTE_FC2_ROWS = 16
+# The rows up to which an un-finalized call on dynamic EP2 tables runs the runner's native SM103 FC1 and FC2 (its
+# `sm103_lowm_moe_rows`, bit for bit the cubins they replace): one request's decode rows.
+_SM103_LOWM_ROWS = 8
 
 
 class Dsv4RouteNvfp4QuantTables(OpWrapper):
@@ -456,7 +459,8 @@ class Fp4MoeRunnerTables(OpWrapper):
     dimension (`run_moe_bounded*`: the most the tables assign, `routing_table_max_ctas`) instead of the worst case;
     `dynamic_experts` > 0 (dynamic expert parallelism): the per-expert operands hold all that many experts and the
     tables assign this call's share of them, while the tuner and runs without the tables see the static window
-    `[local_expert_offset, local_expert_offset + local_num_experts)` of them."""
+    `[local_expert_offset, local_expert_offset + local_num_experts)` of them. An unfinalized call of the dynamic EP2
+    split takes the runner's native SM103 FC1 and FC2 up to `_SM103_LOWM_ROWS` rows (the same bits)."""
 
     ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
@@ -528,6 +532,11 @@ class Fp4MoeRunnerTables(OpWrapper):
             topk_weights=topk_weights,
             topk_ids=topk_ids, routing_tables=routing_tables, routing_tiles=list(routing_tiles),
             cute_fc2_rows=_CUTE_FC2_ROWS if cute_fc2 else 0, dynamic_experts=dynamic_experts,
+            sm103_lowm_moe_rows=(
+                _SM103_LOWM_ROWS
+                if cute_fc2 and not do_finalize and dynamic_experts == 2 * local_num_experts
+                else 0
+            ),
             routing_max_ctas=routing_max_ctas,
         )  # fmt: skip
 

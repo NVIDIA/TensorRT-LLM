@@ -237,9 +237,13 @@ def test_direct_decode_certified_cells(cell, certifying):  # noqa: F811
     certifying(csa2_direct_decode)
     c = _build(s["reqs"], s["ratio"], s["topk"], gen=True, heads=s["heads"])
     args = _args(c, s["ratio"], None)[1:]
-    kw = {k: s[k] for k in ("cluster16", "smem_carveout") if k in s}
+    kw = {k: s[k] for k in ("cluster16", "smem_carveout", "swa_ready") if k in s}
     if s.get("o_rope"):
         kw.update(q_rope=(c["pos"], _rope_table(8192)), o_rope=True)
+    if s.get("swa_ready"):
+        # an index source's launch: it exports the slots its selections resolve to
+        k64 = -(-s["topk"] // 64) * 64
+        kw.update(slots_out=torch.empty(c["q"].shape[0], k64, dtype=torch.int64, device=DEV))
     got = csa2_direct_decode(*args, **kw)
     ref = csa2_direct_decode.reference(*args, **kw)
     assert got.dtype == torch.bfloat16 and got.shape == c["q"].shape

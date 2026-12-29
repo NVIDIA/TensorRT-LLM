@@ -899,21 +899,21 @@ def _kernel_class():
 _APPLIES: dict = {}
 
 
-# ReindexSelectSm107Kernel (SM107 steps passing `_sm107_applies`) selects as ReindexSelectKernel, bit for bit: the
-# round-0 histogram built in the logits epilogue, the later rounds on each thread's contiguous register keys.
+# ReindexSelectSm107Kernel (SM107 steps passing `_sm107_applies`, and SM103 steps where its CSA2 fast paths are
+# enabled) selects as ReindexSelectKernel, bit for bit: the round-0 histogram built in the logits epilogue, the later
+# rounds on each thread's contiguous register keys.
 _SM107_MAX_ROWS = 8
 _SM107_COMPILED: dict = {}
 _SM107_LOGGED: set = set()
 
 
 def _sm107_applies(rows: int, cluster: int, num_sms: int, device: torch.device) -> bool:
-    """An SM107 launch of at most `_SM107_MAX_ROWS` rows whose clusters leave room for the dependent decode's 8-CTA
-    clusters."""
-    return (
-        torch.cuda.get_device_capability(device) == (10, 7)
-        and 0 < rows <= _SM107_MAX_ROWS
-        and rows * (cluster + 8) <= num_sms
-    )
+    """An SM107 launch, or an SM103 one where its CSA2 fast paths are enabled, of at most `_SM107_MAX_ROWS` rows whose
+    clusters leave room for the dependent decode's 8-CTA clusters."""
+    if not 0 < rows <= _SM107_MAX_ROWS or rows * (cluster + 8) > num_sms:
+        return False
+    capability = torch.cuda.get_device_capability(device)
+    return capability == (10, 7) or (capability == (10, 3) and _sm103_reindex_available(device))
 
 
 def _sm107_kernel_class():

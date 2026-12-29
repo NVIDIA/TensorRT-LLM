@@ -1106,8 +1106,10 @@ class _Layer(nn.Module):
         attn_lamport,
         lamport_fc2: Optional[torch.Tensor] = None,
         dd_cluster16: bool = False,
+        sm103: bool = False,
     ) -> None:
-        """`lamport_fc2`: the model's Lamport FC2 buffer (`lowm_lamport_buffer`), or None."""
+        """`lamport_fc2`: the model's Lamport FC2 buffer (`lowm_lamport_buffer`), or None. `sm103`: the GPU is SM103
+        (`ModelingV2Core.sm103`)."""
         if isinstance(self.shared, _SharedExpert):
             self.shared.post_load()
         if (
@@ -1147,7 +1149,7 @@ class _Layer(nn.Module):
         if self._engram_entry:
             engram_gate_collapse_norm.prepare(self.moe.gate_bias.device)
         self.moe.post_load()
-        self.attn.post_load(dd_cluster16)
+        self.attn.post_load(dd_cluster16, sm103)
         if hc_boundary.supported(self.dim):
             for n in ("attn", "ffn"):
                 setattr(self, f"hc_{n}_bw", hc_boundary.prepare_weight(getattr(self, f"hc_{n}_fn")))
@@ -1819,7 +1821,7 @@ class ModelingV2Core(DecoderModel):
             else None
         )
         for layer in self.layers:
-            layer.post_load(lamport, attn_lamport, lamport_fc2, dd_cluster16)
+            layer.post_load(lamport, attn_lamport, lamport_fc2, dd_cluster16, self.sm103)
             if layer.engram is not None:
                 layer.engram.table.post_load_weights()  # an importer of a node-shared table waits for its owner
         logger.info(
