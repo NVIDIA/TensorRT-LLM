@@ -429,6 +429,7 @@ async def test_router_refresh_server_infos_updates_ticket_and_retains_on_error()
             return {
                 "disaggregated_params": {"encoded_opaque_state": "ticket-v2"},
                 "render_fingerprint": new,
+                "supports_prompt_fallback": True,
             }
         raise RuntimeError("transient error")
 
@@ -439,8 +440,10 @@ async def test_router_refresh_server_infos_updates_ticket_and_retains_on_error()
         "encoded_opaque_state": "ticket-v2"
     }
     assert router.render_fingerprints() == {"http://ctx0:8000": new, "http://ctx1:8000": old}
+    assert router.server_infos()["http://ctx0:8000"]["supports_prompt_fallback"] is True
     router._fetch_server_info = AsyncMock(return_value={"render_fingerprint": "malformed"})
     await router.refresh_server_infos()
+    assert "supports_prompt_fallback" not in router.server_infos()["http://ctx0:8000"]
     assert router.render_fingerprints() == {"http://ctx0:8000": new, "http://ctx1:8000": old}
     # Missing kv_transfer_timeout_ms preserves the cached timeout.
     assert router.server_infos()["http://ctx0:8000"]["kv_transfer_timeout_ms"] == 30000

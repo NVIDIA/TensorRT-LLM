@@ -173,6 +173,7 @@ from tensorrt_llm.serve.render import (RenderResources, mount_render_endpoints,
                                        resource_continuation,
                                        resource_tokenizer,
                                        splice_chat_prompt_embeds)
+from tensorrt_llm.serve.render.fingerprint import verified_text_digest
 from tensorrt_llm.serve.reranker import (Qwen3RerankInputBuilder,
                                          rerank_probability)
 from tensorrt_llm.serve.responses_utils import (ClosingStreamingResponse,
@@ -233,6 +234,22 @@ def _prompt_token_count(promise: Any) -> int:
         if isinstance(num, int):
             return num
     return len(promise.prompt_token_ids)
+
+
+def _restore_context_prompt(request: CompletionRequest,
+                            fingerprint: Optional[dict]) -> None:
+    """Use the original text when this worker cannot verify the router's tokenization."""
+    params = request.disaggregated_params
+    if (params is None or params.request_type != "context_only"
+            or params.prompt_fallback is None):
+        return
+    text, digest = params.prompt_fallback
+    if (isinstance(request.prompt, list) and request.prompt
+            and isinstance(request.prompt[0], int)
+            and (request.echo or not request.add_special_tokens
+                 or request.truncate_prompt_tokens is not None
+                 or digest != verified_text_digest(fingerprint))):
+        request.prompt = text
 
 
 def _relays_prompt_token_ids_b64(
@@ -3624,6 +3641,8 @@ class OpenAIServer:
         http_response: Response | None = None
         input_started = _start_input_processing()
         try:
+            _restore_context_prompt(request,
+                                    getattr(self, "_render_fingerprint", None))
             if isinstance(request.prompt, list) and not request.prompt:
                 return self.create_error_response("'prompt' must not be empty.")
             if request.prompt is None or (request.prompt == "" and
@@ -4638,6 +4657,7 @@ class OpenAIServer:
                                f"{traceback.format_exc()}")
         if render_fingerprint is not None:
             content["render_fingerprint"] = render_fingerprint
+            content["supports_prompt_fallback"] = True
         args = getattr(self.generator, "args", None)
         if args is not None:
             if args.max_batch_size is not None:

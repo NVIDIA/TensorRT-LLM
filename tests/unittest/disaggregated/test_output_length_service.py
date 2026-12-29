@@ -387,7 +387,7 @@ async def test_request_without_a_context_phase_gets_the_prior_priority(monkeypat
     coordinator._ctx_router = AsyncMock(spec=Router)
     coordinator._gen_router = AsyncMock(spec=Router)
     service = OpenAIDisaggregatedService(config, coordinator, client_factory=_client_factory)
-    service._check_conditional_disagg = AsyncMock(return_value=("gen:1", False))
+    service._check_conditional_disagg = AsyncMock(return_value=("gen:1", False, None))
     service._ctx_client = AsyncMock()
     service._gen_client = AsyncMock()
     service._gen_client.send_request.return_value = "response"

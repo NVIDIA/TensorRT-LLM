@@ -405,7 +405,7 @@ def _gen_first_service(ctx_response, gen_response):
         _gen_router=SimpleNamespace(
             get_next_server=gen_server,
             render_fingerprint=lambda server: fingerprint,
-            render_fingerprints=lambda: {"gen0": fingerprint},
+            handoff_fingerprints=lambda: [fingerprint],
         ),
         _ctx_client=_RecordingClient(ctx_response),
         _gen_client=_RecordingClient(gen_response),

@@ -99,6 +99,9 @@ def _make_service(schedule_style: str) -> OpenAIDisaggregatedService:
     fingerprint = {"digest": "shared", "compared": {"tokenizer": {"complete": True}}}
     ctx_router.render_fingerprints.return_value = {"ctx:9000": fingerprint}
     gen_router.render_fingerprints.return_value = {"gen:9001": fingerprint}
+    gen_router.handoff_fingerprints.side_effect = lambda: list(
+        gen_router.render_fingerprints.return_value.values()
+    )
     ctx_router.render_fingerprint.side_effect = ctx_router.render_fingerprints.return_value.get
     gen_router.render_fingerprint.side_effect = gen_router.render_fingerprints.return_value.get
     gen_router.get_next_server.return_value = ("gen:9001", {"server_info": {}})
@@ -138,12 +141,12 @@ async def test_truncated_engine_prompt_does_not_credit_the_http_prefix(monkeypat
     await router.get_next_server(first)
     await router.finish_request(first)
     truncated = CompletionRequest(model="m", prompt=[1, 2, 3, 4, 5], truncate_prompt_tokens=2)
-    _, need_context = await service._check_conditional_disagg(truncated, 1)
+    _, need_context, _ = await service._check_conditional_disagg(truncated, 1)
     assert not need_context
     await router.finish_request(truncated)
 
     later = CompletionRequest(model="m", prompt=[1, 2, 3, 4, 5, 6, 7])
-    _, need_context = await service._check_conditional_disagg(later, 2)
+    _, need_context, _ = await service._check_conditional_disagg(later, 2)
     assert need_context
     await router.finish_request(later, success=False)
 
@@ -184,6 +187,75 @@ async def test_delegated_context_keeps_text_for_selected_worker(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_conditional_disagg_reuses_ids_only_for_verified_context(monkeypatch):
+    from tensorrt_llm.serve.router import RoundRobinRouter
+
+    monkeypatch.delenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY", raising=False)
+    monkeypatch.setattr("tensorrt_llm.serve.openai_client.ClientMetricsCollector", mock.Mock())
+    service = _make_service("context_first")
+    service._config.conditional_disagg_config = ConditionalDisaggConfig(max_local_prefill_length=1)
+    ctx = RoundRobinRouter(server_role=ServerRole.CONTEXT, servers=["ctx:9000"])
+    gen = KvCacheAwareRouter(
+        server_role=ServerRole.GENERATION, servers=["gen:9001"], tokens_per_block=2, use_tokens=True
+    )
+    fingerprint = {
+        "digest": "shared",
+        "text_digest": "text",
+        "compared": {"tokenizer": {"complete": True}, "input_processor": "default"},
+    }
+    gen._server_info["gen:9001"] = {"render_fingerprint": fingerprint}
+    resources = SimpleNamespace(fingerprint=lambda: fingerprint)
+    monkeypatch.setattr(gen, "_render_resources", lambda model: resources)
+    monkeypatch.setattr(gen, "_poll_server_on_finish", mock.Mock())
+    gen._tokenizers["m"] = SimpleNamespace(encode=lambda text, **kwargs: [11, 12, 13])
+    service._ctx_router = ctx
+    service._gen_router = gen
+    service._ctx_client = AsyncMock()
+    service._gen_client = OpenAIHttpClient(gen, ServerRole.GENERATION, session=mock.Mock())
+    select = ctx.get_next_server
+
+    async def select_context(request, **kwargs):
+        assert request.prompt == "hello"
+        assert request.disaggregated_params.prompt_fallback is None
+        return await select(request, **kwargs)
+
+    async def context(request, *, req_id, **kwargs):
+        assert request.prompt == ([11, 12, 13] if reuse else "hello")
+        fallback = ("hello", "text") if reuse else None
+        assert request.disaggregated_params.prompt_fallback == fallback
+        return _make_completion_response("", "length", req_id, prompt_token_ids=[22])
+
+    async def generate(server, url, request, *args):
+        assert gen._get_server_load(server) > 0
+        assert request.prompt == [22]
+        assert request.disaggregated_params.prompt_fallback is None
+        yield _make_completion_response("ok", "stop", context_only=False).model_dump()
+
+    monkeypatch.setattr(ctx, "get_next_server", select_context)
+    service._ctx_client.send_request.side_effect = context
+    monkeypatch.setattr(service._gen_client, "_post_with_retry", generate)
+    ready = {"supports_prompt_fallback": True, "render_fingerprint": fingerprint}
+    different = {**fingerprint, "digest": "other", "text_digest": "other"}
+    for info, options, reuse in [
+        (ready, {}, True),
+        ({"supports_prompt_fallback": True}, {}, False),
+        ({**ready, "render_fingerprint": "malformed"}, {}, False),
+        ({**ready, "render_fingerprint": different}, {}, False),
+        ({"render_fingerprint": fingerprint}, {}, False),
+        (ready, {"echo": True}, False),
+        (ready, {"truncate_prompt_tokens": 2}, False),
+        (ready, {"add_special_tokens": False}, False),
+    ]:
+        ctx._server_info["ctx:9000"] = info
+        request = CompletionRequest(model="m", prompt="hello", **options)
+        response = await service._send_disagg_request(request)
+        assert isinstance(response, CompletionResponse)
+        assert response.choices[0].text == "ok"
+        assert gen._get_server_load("gen:9001") == 0
+        assert not gen._kv_reservations
+
+
+@pytest.mark.asyncio
 async def test_conditional_disagg_uses_effective_text_encoding(monkeypatch):
     service = _make_service("context_first")
     service._config.conditional_disagg_config = ConditionalDisaggConfig(max_local_prefill_length=1)
@@ -211,7 +283,7 @@ async def test_conditional_disagg_uses_effective_text_encoding(monkeypatch):
         ({"truncate_prompt_tokens": 3}, True),
     ]:
         request = CompletionRequest(model="m", prompt="hello", **options)
-        _, need_context = await service._check_conditional_disagg(request, 1)
+        _, need_context, _ = await service._check_conditional_disagg(request, 1)
         assert need_context is expected
         await router.finish_request(request, success=False)
 
@@ -233,7 +305,7 @@ async def test_conditional_disagg_uses_selected_server_match_length():
     service._gen_router = router
     request = CompletionRequest(model="model", prompt=[1] * 96)
 
-    server, need_context = await service._check_conditional_disagg(request, 123)
+    server, need_context, _ = await service._check_conditional_disagg(request, 123)
 
     assert server == "gen:8000"
     assert need_context is False
@@ -265,7 +337,7 @@ async def test_conditional_disagg_remote_tail_allows_cold_local_prefill(
     service._gen_router = router
     request = CompletionRequest(model="model", prompt="hello")
 
-    server, need_context = await service._check_conditional_disagg(request, 123)
+    server, need_context, _ = await service._check_conditional_disagg(request, 123)
 
     assert server == "gen:8000"
     assert need_context is expected_need_context
@@ -1116,7 +1188,7 @@ async def test_context_only_response_finishes_hooks(stream):
     service._ctx_client = AsyncMock()
     service._gen_client = AsyncMock()
     service._coordinator.get_disagg_request_id = AsyncMock(return_value=42)
-    service._check_conditional_disagg = AsyncMock(return_value=(None, True))
+    service._check_conditional_disagg = AsyncMock(return_value=(None, True, None))
     service._check_gen_only_disagg = AsyncMock(return_value=False)
     service._ctx_router.get_next_server = AsyncMock(return_value=("ctx:9000", {"server_info": {}}))
     ctx_response = _make_completion_response("done", finish_reason="stop", context_only=True)
@@ -1221,7 +1293,7 @@ async def test_context_retry_preserves_generation_reservation_id():
     service._ctx_client = AsyncMock()
     service._gen_client = AsyncMock()
     service._coordinator.get_disagg_request_id = AsyncMock(return_value=101)
-    service._check_conditional_disagg = AsyncMock(return_value=("gen:9001", True))
+    service._check_conditional_disagg = AsyncMock(return_value=("gen:9001", True, None))
     service._check_gen_only_disagg = AsyncMock(return_value=False)
     service._ctx_router.get_next_server = AsyncMock(return_value=("ctx:9000", {"server_info": {}}))
 
@@ -1738,7 +1810,7 @@ async def test_gen_first_rechecks_delegated_selection(generation_first_stream_se
         {"server_info": {"render_fingerprint": None if missing else changed}}
     )
     delegated = AsyncMock(spec=CoordinatorDelegatingRouter)
-    delegated.render_fingerprints = service._gen_router.render_fingerprints
+    delegated.handoff_fingerprints = service._gen_router.handoff_fingerprints
     delegated.get_next_server.return_value = ("gen:9001" if missing else "new-gen:9002", info)
     service._gen_router = delegated
     request = CompletionRequest(model="m", prompt="hello")

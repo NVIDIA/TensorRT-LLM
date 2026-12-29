@@ -20,7 +20,7 @@ import pytest
 
 from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig, KvCacheConfig
 from tensorrt_llm.runtime.kv_cache_hash import KV_CACHE_HASH_ALGO_V1, KV_CACHE_HASH_ALGO_V2
-from tensorrt_llm.serve.openai_server import OpenAIServer
+from tensorrt_llm.serve.openai_server import OpenAIServer, _restore_context_prompt
 
 pytestmark = pytest.mark.cpu_only
 
@@ -36,6 +36,41 @@ def _make_server(*, max_batch_size=None, kv_cache_config=None, cache_transceiver
         ),
     )
     return server
+
+
+@pytest.mark.asyncio
+async def test_context_worker_verifies_routed_ids_on_each_attempt():
+    import msgspec
+
+    from tensorrt_llm.serve.openai_client import _encode_request_body
+    from tensorrt_llm.serve.openai_protocol import CompletionRequest, DisaggregatedParams
+
+    server = _make_server()
+    fingerprint = {
+        "digest": "full",
+        "text_digest": "text",
+        "compared": {"tokenizer": {"complete": True}, "input_processor": "default"},
+    }
+    server._render_fingerprint = fingerprint
+    info = json.loads((await server.get_server_info()).body)
+    assert info["supports_prompt_fallback"] is True
+    params = DisaggregatedParams(request_type="context_only", prompt_fallback=("hello", "text"))
+    request = CompletionRequest(model="m", prompt=[11, 12], disaggregated_params=params)
+    body = _encode_request_body(request)
+    for local, expected in [
+        (fingerprint, [11, 12]),
+        (dict(fingerprint, text_digest="changed"), "hello"),
+        (dict(fingerprint, compared={"tokenizer": {"complete": False}}), "hello"),
+        (None, "hello"),
+    ]:
+        attempt = CompletionRequest.model_validate(msgspec.msgpack.decode(body))
+        _restore_context_prompt(attempt, local)
+        assert attempt.prompt == expected
+
+    params.request_type = "generation_only"
+    _restore_context_prompt(request, None)
+    assert request.prompt == [11, 12]
+    assert "prompt_fallback" not in DisaggregatedParams(request_type="context_only").model_dump()
 
 
 @pytest.mark.asyncio

@@ -209,12 +209,18 @@ class DisaggregatedParams(OpenAIBaseModel):
     orig_elapsed_s: Optional[float] = None
     # The generation worker echoes this text and uses the context worker's IDs for inference.
     echo_prompt: SkipJsonSchema[Optional[str]] = Field(default=None, repr=False)
+    # Context workers re-encode the original text if the router's tokenizer digest differs.
+    prompt_fallback: SkipJsonSchema[Optional[tuple[str,
+                                                   str]]] = Field(default=None,
+                                                                  repr=False)
 
     @model_serializer(mode="wrap")
-    def _omit_absent_echo_prompt(self, handler: Any):
+    def _omit_absent_prompts(self, handler: Any):
         data = handler(self)
         if self.echo_prompt is None:
             data.pop("echo_prompt", None)
+        if self.prompt_fallback is None:
+            data.pop("prompt_fallback", None)
         return data
 
     @field_validator("request_type")

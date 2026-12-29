@@ -509,6 +509,20 @@ class Router(ABC):
             return self._published_render_fingerprints.get(server)
         return self._server_info.get(server, {}).get("render_fingerprint")
 
+    def handoff_fingerprints(self) -> list[dict | None]:
+        """Read all active worker fingerprints without copying the server map."""
+        published = self._published_render_fingerprints
+        if published is not None:
+            return list(map(published.get, self.servers))
+        info = self._server_info
+        try:
+            return [
+                info[server]["render_fingerprint"] for server in self.servers
+            ]
+        except (KeyError, TypeError):
+            # An active worker lacks metadata. Reject the entire pool.
+            return []
+
     def render_fingerprints(self) -> dict[str, Optional[dict]]:
         """Include every active worker, even when its server info is missing."""
         published = getattr(self, "_published_render_fingerprints", None)
@@ -636,6 +650,7 @@ class Router(ABC):
                     continue
                 prior = self._server_info.get(server)
                 merged = dict(prior) if isinstance(prior, dict) else {}
+                merged.pop("supports_prompt_fallback", None)
                 fingerprint = refreshed.get("render_fingerprint")
                 if fingerprint is None:
                     merged.pop("render_fingerprint", None)
@@ -647,6 +662,8 @@ class Router(ABC):
                        or isinstance(fingerprint["compared"].get("tokenizer"),
                                      dict))):
                     merged["render_fingerprint"] = fingerprint
+                    if refreshed.get("supports_prompt_fallback") is True:
+                        merged["supports_prompt_fallback"] = True
                 new_disagg = refreshed.get("disaggregated_params")
                 if isinstance(new_disagg, dict) and new_disagg:
                     merged["disaggregated_params"] = new_disagg

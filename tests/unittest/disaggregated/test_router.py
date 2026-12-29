@@ -32,6 +32,7 @@ from tensorrt_llm.serve.openai_protocol import (ChatCompletionRequest,
                                                 DisaggregatedParams,
                                                 FunctionDefinition,
                                                 ResponsesRequest)
+from tensorrt_llm.serve.render.fingerprint import handoff_fingerprints_match
 from tensorrt_llm.serve.responses_utils import request_preprocess
 from tensorrt_llm.serve.router import (CONVERSATION_CONTENT_STRIDE,
                                        COORDINATOR_SELECT_MAX_ATTEMPTS,
@@ -589,6 +590,39 @@ def chat_gen_requests():
                                   draft_tokens=None))
         for index, length in enumerate(prompt_lengths)
     ]
+
+
+def test_generation_handoff_checks_live_workers() -> None:
+    router = RoundRobinRouter(server_role=ServerRole.GENERATION,
+                              servers=["gen-a", "gen-b"])
+    compared = {"tokenizer": {"complete": True}}
+    context: dict = {"digest": "shared", "compared": compared}
+
+    def matches() -> bool:
+        return handoff_fingerprints_match(context,
+                                          router.handoff_fingerprints(),
+                                          completion=True)
+
+    router._server_info["gen-a"] = {"render_fingerprint": context}
+    assert not matches()
+    other = copy.deepcopy(context)
+    router._server_info["gen-b"] = {"render_fingerprint": other}
+    assert matches()
+    other["compared"]["tokenizer"]["complete"] = False
+    assert not matches()
+    router._server_info["gen-b"] = {"render_fingerprint": context}
+    assert matches()
+    router._server_info["gen-b"].clear()
+    assert not matches()
+
+    published = dict.fromkeys(router.servers, context)
+    router.set_published_render_fingerprints(published)
+    assert matches()
+    router.servers.append("gen-c")
+    assert not matches()
+    published["gen-c"] = dict(context, digest="different")
+    router.set_published_render_fingerprints(published)
+    assert not matches()
 
 
 @pytest.mark.asyncio

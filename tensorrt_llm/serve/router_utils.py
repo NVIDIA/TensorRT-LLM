@@ -61,6 +61,7 @@ from tensorrt_llm.serve.render import (
     render_chat_for_length,
     worker_resolves_thinking,
 )
+from tensorrt_llm.serve.render.fingerprint import verified_text_digest
 
 KV_CACHE_HASH_ALGO_DEFAULT = kv_cache_hash.KV_CACHE_HASH_ALGO_DEFAULT
 KV_CACHE_HASH_ALGO_V1 = kv_cache_hash.KV_CACHE_HASH_ALGO_V1
@@ -503,6 +504,11 @@ class BlockHashMixin:
             if worker_resolves_thinking(fingerprint, resolved_thinking or {})
         ]
         return WriteBackDecision(allowed=not needs_prompt_text, needs_prompt_text=needs_prompt_text)
+
+    def cached_text_digest(self, model: str) -> Optional[str]:
+        """Return the identity that authorized the router's text-to-ID conversion."""
+        cache = getattr(self, "_render_fingerprint_cache", {})
+        return verified_text_digest(cache.get(self._render_key(model)))
 
     def _may_write_back_token_ids(
         self, model: str, resolved_thinking: Optional[dict[str, bool]] = None

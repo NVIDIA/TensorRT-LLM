@@ -53,14 +53,19 @@ from tensorrt_llm.serve.openai_protocol import (
 )
 from tensorrt_llm.serve.openai_service import OpenAIService
 from tensorrt_llm.serve.output_length_predictor import RECORD_FLUSH_S, OutputLengthPriority
-from tensorrt_llm.serve.render.fingerprint import handoff_fingerprints_match
+from tensorrt_llm.serve.render.fingerprint import handoff_fingerprints_match, verified_text_digest
 from tensorrt_llm.serve.responses_utils import (
     ResponseHooks,
     UCompletionResponseOrGenerator,
     done_generator,
     responses_done_generator,
 )
-from tensorrt_llm.serve.router import CoordinatorDelegatingRouter, KvCacheAwareRouter, Router
+from tensorrt_llm.serve.router import (
+    CoordinatorDelegatingRouter,
+    KvCacheAwareRouter,
+    RoundRobinRouter,
+    Router,
+)
 
 # Finish reasons for which a GEN handoff is still pending; any other reason means
 # the CTX request already completed and the disagg KV-cache handoff was never set up.
@@ -361,7 +366,9 @@ class OpenAIDisaggregatedService(OpenAIService):
             hooks.on_disagg_request_id(disagg_request_id)
         # reserve a gen_server if conditional disagg is needed
         gen_placement_started_at = time.monotonic()
-        gen_server, need_ctx = await self._check_conditional_disagg(request, disagg_request_id)
+        gen_server, need_ctx, routed_ids = await self._check_conditional_disagg(
+            request, disagg_request_id
+        )
         # Context retries may replace disagg_request_id for the KV-transfer
         # handshake. Keep the ID used to reserve the generation server separate
         # so its coordinator-side load is released under the original key.
@@ -389,9 +396,11 @@ class OpenAIDisaggregatedService(OpenAIService):
                         hooks.on_ctx_dispatch(request)
                     ctx_req = self._get_ctx_request(request, disagg_request_id)
                     # ctx generator is empty
-                    ctx_server, _ = await self._ctx_router.get_next_server(
+                    ctx_server, ctx_info = await self._ctx_router.get_next_server(
                         ctx_req, exclude_server=gen_server, req_id=disagg_request_id
                     )
+                    if routed_ids and isinstance(ctx_req, CompletionRequest):
+                        self._reuse_context_ids(ctx_req, routed_ids, ctx_info)
                     ctx_response = await self._ctx_client.send_request(
                         ctx_req, server=ctx_server, hooks=hooks, req_id=disagg_request_id
                     )
@@ -587,6 +596,7 @@ class OpenAIDisaggregatedService(OpenAIService):
             request.disaggregated_params.schedule_style = self._schedule_style
             request.disaggregated_params.ctx_usage = _ctx_usage_info(ctx_response)
             if isinstance(request, CompletionRequest):
+                request.disaggregated_params.prompt_fallback = None
                 if request.echo and isinstance(request.prompt, str):
                     request.disaggregated_params.echo_prompt = request.prompt
                 request.prompt = ctx_response.prompt_token_ids
@@ -644,9 +654,32 @@ class OpenAIDisaggregatedService(OpenAIService):
         request.disaggregated_params.disagg_request_id = disagg_request_id
         return request
 
+    def _reuse_context_ids(
+        self, request: CompletionRequest, ids: list[int], ctx_info: dict
+    ) -> None:
+        # Weighted routers can recompute the charge from the prompt at release.
+        if (
+            type(self._ctx_router) is not RoundRobinRouter
+            or type(self._gen_router) is not KvCacheAwareRouter
+        ):
+            return
+        worker = ctx_info.get("server_info") or {}
+        if worker.get("supports_prompt_fallback") is not True:
+            return
+        digest = self._gen_router.cached_text_digest(request.model)
+        if (
+            digest
+            and digest == verified_text_digest(worker.get("render_fingerprint"))
+            and isinstance(request.prompt, str)
+            and request.disaggregated_params is not None
+        ):
+            # The worker can change at the same address, including during a retry.
+            request.disaggregated_params.prompt_fallback = (request.prompt, digest)
+            request.prompt = ids
+
     async def _check_conditional_disagg(
         self, request: UCompletionRequest, req_id: int
-    ) -> tuple[Optional[str], bool]:
+    ) -> tuple[Optional[str], bool, Optional[list[int]]]:
         if self.conditional_disagg_config:
             local_gen_router = (
                 self._gen_router._local
@@ -673,12 +706,18 @@ class OpenAIDisaggregatedService(OpenAIService):
                 or total_length - match_length
                 > self.conditional_disagg_config.max_local_prefill_length
             )
+            routed_ids = None
             if (
                 need_ctx_decision
                 and isinstance(request, CompletionRequest)
                 and isinstance(prompt, str)
             ):
-                # The context worker must choose the IDs for both phases.
+                if (
+                    isinstance(request.prompt, list)
+                    and request.prompt
+                    and isinstance(request.prompt[0], int)
+                ):
+                    routed_ids = request.prompt
                 request.prompt = prompt
             # Visibility hook for verifying bypass triggers in disagg deployments.
             logger.debug(
@@ -688,8 +727,8 @@ class OpenAIDisaggregatedService(OpenAIService):
                 f"{self.conditional_disagg_config.max_local_prefill_length} "
                 f"→ need_ctx={need_ctx_decision}"
             )
-            return gen_server, need_ctx_decision
-        return None, True
+            return gen_server, need_ctx_decision, routed_ids
+        return None, True, None
 
     async def _check_gen_only_disagg(self, request: UCompletionRequest) -> bool:
         if envs.TRTLLM_DISAGG_BENCHMARK_GEN_ONLY:
@@ -784,9 +823,8 @@ class OpenAIDisaggregatedService(OpenAIService):
                 context, [ctx_metadata.get("render_fingerprint")], completion=completion
             ):
                 raise rejection
-        targets = self._gen_router.render_fingerprints()
-        if not targets or not handoff_fingerprints_match(
-            context, targets.values(), completion=completion
+        if not handoff_fingerprints_match(
+            context, self._gen_router.handoff_fingerprints(), completion=completion
         ):
             raise rejection
 

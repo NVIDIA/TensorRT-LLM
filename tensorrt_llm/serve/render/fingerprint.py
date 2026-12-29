@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterable
+from collections.abc import Collection
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
 from tensorrt_llm._tokenizer_metadata import tokenizer_backend
@@ -280,11 +280,29 @@ def fingerprints_match(local: Optional[Dict[str, Any]], remote: Optional[Dict[st
     return fingerprint_mismatch(local, remote) is None
 
 
+def verified_text_digest(fingerprint: dict | None) -> str | None:
+    """Identify a complete plain-text tokenizer that uses the default processor."""
+    if not isinstance(fingerprint, dict) or not fingerprint.get("digest"):
+        return None
+    compared = fingerprint.get("compared")
+    if (
+        not isinstance(compared, dict)
+        or compared.get("use_harmony")
+        or compared.get("input_processor") != "default"
+    ):
+        return None
+    tokenizer = compared.get("tokenizer")
+    if not isinstance(tokenizer, dict) or tokenizer.get("complete") is not True:
+        return None
+    digest = fingerprint.get("text_digest")
+    return digest if isinstance(digest, str) and digest else None
+
+
 def handoff_fingerprints_match(
-    context: dict | None, workers: Iterable[dict | None], *, completion: bool
+    context: dict | None, workers: Collection[dict | None], *, completion: bool
 ) -> bool:
     """Verify every worker that can encode a generation-first request."""
-    if not context or not _identity_complete(context):
+    if not workers or not context or not _identity_complete(context):
         return False
     digest = context.get("digest")
     if not digest or (completion and context["compared"].get("use_harmony")):
@@ -293,14 +311,17 @@ def handoff_fingerprints_match(
     for worker in workers:
         if not worker:
             return False
-        compared = worker.get("compared") or {}
-        if compared.get("use_harmony"):
-            if completion:
+        try:
+            compared = worker["compared"] or {}
+            if compared.get("use_harmony"):
+                if completion:
+                    return False
+            elif compared["tokenizer"]["complete"] is not True:
                 return False
-        elif (compared.get("tokenizer") or {}).get("complete") is not True:
+            worker_digest = worker["digest"]
+        except (KeyError, TypeError):
             return False
         # Older workers publish only the full digest. Require an exact match in that case.
-        worker_digest = worker.get("digest")
         if not worker_digest or (
             worker_digest != digest
             and (not text_digest or worker.get("text_digest") != text_digest)
