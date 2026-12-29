@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import os
 import weakref
 from collections import deque
@@ -30,6 +31,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
 from ..attention.backends import AttentionMetadata
+from ..attention.metadata.core import TrtllmCoreMetadata
 from ..modules.logits_processor import LogitsProcessor
 from ..pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from ..pyexecutor.llm_request import ATTENTION_DP_DUMMY_REQUEST_ID
@@ -41,7 +43,7 @@ from .dflash_attention import (
     validate_dflash_fa4_runtime,
     validate_dflash_trtllm_gen_runtime,
 )
-from .interface import SpecMetadata, SpecWorkerBase, draft_uses_target_offsets
+from .interface import SpecMetadata, SpecWorkerBase
 from .spec_tail_kernels import (
     DraftBlockPlacement,
     decode_draft_block_table,
@@ -1681,7 +1683,9 @@ class DFlashWorker(SpecWorkerBase):
         addressed through its block offsets (``kv_cache_block_offsets``): the draft KV cache manager
         is the target's. A subclass whose drafter keeps its own block tables there says no.
         """
-        return draft_uses_target_offsets(attn_metadata, draft_kv_cache_manager)
+        return draft_kv_cache_manager is not None and draft_kv_cache_manager is getattr(
+            attn_metadata, "kv_cache_manager", None
+        )
 
     def _uses_fused_paged_latent_prepare(self, draft_model, kv_factor: int) -> bool:
         """Whether the fused paged-latent preparation prepares this drafter's steps.
@@ -3077,10 +3081,14 @@ class DFlashWorker(SpecWorkerBase):
             )
         )
 
-        self._prepare_attn_metadata_for_dflash(attn_metadata, spec_metadata)
-        self._prepare_kv_for_draft_forward(
-            attn_metadata, num_accepted_tokens, num_contexts, batch_size
-        )
+        # With metadata v2 the drafter reads positions and lengths from this
+        # worker's state and leaves the target metadata unchanged.
+        rewrites_attn_metadata = not isinstance(attn_metadata, TrtllmCoreMetadata)
+        if rewrites_attn_metadata:
+            self._prepare_attn_metadata_for_dflash(attn_metadata, spec_metadata)
+            self._prepare_kv_for_draft_forward(
+                attn_metadata, num_accepted_tokens, num_contexts, batch_size
+            )
 
         # Collapse mrope [3, 1, N] to 1D by taking the first (temporal) dimension.
         # The draft model uses standard 1D RoPE, so only scalar positions are needed.
@@ -3115,7 +3123,11 @@ class DFlashWorker(SpecWorkerBase):
         )
 
         if num_gens > 0:
-            with self.draft_kv_cache_context(attn_metadata, draft_kv_cache_manager):
+            with (
+                self.draft_kv_cache_context(attn_metadata, draft_kv_cache_manager)
+                if rewrites_attn_metadata
+                else contextlib.nullcontext()
+            ):
                 if hasattr(draft_model, "_dflash_cache_rows"):
                     # Lean glue: in bound mode the cache rows are the contiguous
                     # gen rows, so the block table is a slice.
@@ -3258,8 +3270,9 @@ class DFlashWorker(SpecWorkerBase):
         else:
             next_draft_tokens = gen_draft_tokens
 
-        self._restore_attn_metadata_from_spec_dec(attn_metadata)
-        self._apply_kv_rewind_after_draft(attn_metadata, spec_metadata)
+        if rewrites_attn_metadata:
+            self._restore_attn_metadata_from_spec_dec(attn_metadata)
+            self._apply_kv_rewind_after_draft(attn_metadata, spec_metadata)
 
         self._rollback_guided_decoder_after_verify(num_accepted_tokens)
 
@@ -3901,10 +3914,13 @@ class DFlashWorker(SpecWorkerBase):
 
             # Update seq_lens for gen requests to K+1 (the number of tokens
             # the target forward actually processed).
-            attn_metadata._seq_lens_cuda[num_contexts : num_contexts + num_gens] = (
-                total_tokens_per_req
-            )
-            attn_metadata._seq_lens[num_contexts : num_contexts + num_gens] = total_tokens_per_req
+            if not isinstance(attn_metadata, TrtllmCoreMetadata):
+                attn_metadata._seq_lens_cuda[num_contexts : num_contexts + num_gens] = (
+                    total_tokens_per_req
+                )
+                attn_metadata._seq_lens[num_contexts : num_contexts + num_gens] = (
+                    total_tokens_per_req
+                )
         else:
             noise_embedding = hidden_states.new_empty(0, 0, hidden_dim)
             query_positions = torch.empty(0, 0, dtype=torch.long, device="cuda")
@@ -3990,7 +4006,8 @@ class DFlashWorker(SpecWorkerBase):
             block_size,
             width,
         )
-        attn_metadata._seq_lens[num_contexts : num_contexts + num_gens] = width
+        if not isinstance(attn_metadata, TrtllmCoreMetadata):
+            attn_metadata._seq_lens[num_contexts : num_contexts + num_gens] = width
 
         noise_embedding = dflash_noise_block_embedding(
             draft_model.draft_model_full.model.embed_tokens,

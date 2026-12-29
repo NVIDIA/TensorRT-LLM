@@ -22,6 +22,7 @@ from tensorrt_llm.mapping import Mapping
 
 from ..attention.backends.interface import GraphVariant
 from ..attention.backends.trtllm import TrtllmAttentionMetadata
+from ..attention.metadata.core import TrtllmCoreMetadata
 from ..distributed import Distributed
 from ..host_completion import host_completion_event
 from ..hostfunc import HOSTFUNC_USER_DATA_HANDLES, record_hostfunc_graph_replay
@@ -283,6 +284,9 @@ def _decoder_replay_workflow_metadata(
 def _save_spec_decode_capture_state(
         attn_metadata: Any, enable_spec_decode: bool) -> Optional[torch.Tensor]:
     if not enable_spec_decode or not hasattr(attn_metadata, 'kv_lens_cuda'):
+        return None
+    if isinstance(attn_metadata, TrtllmCoreMetadata):
+        # Every forward derives kv_lens_cuda from the staged lengths; nothing accumulates.
         return None
     return attn_metadata.kv_lens_cuda[:attn_metadata.num_seqs].clone()
 
@@ -2490,6 +2494,10 @@ class CUDAGraphRunner:
             self.graphs[key].reset()
             del self.graphs[key]
             self.graph_outputs.pop(key, None)
+            metadata = self.graph_metadata.get(key)
+            if metadata is not None:
+                self._drop_retired_block_offset_copies({key: metadata})
+            metadata = None
             with release_guard():
                 self.graph_metadata.pop(key, None)
             self._step_input_prologue_keys.pop(key, None)
@@ -2501,11 +2509,14 @@ class CUDAGraphRunner:
     @staticmethod
     def _drop_retired_block_offset_copies(
             graph_metadata: Dict[Any, Dict[str, Any]]) -> None:
-        """Drop unchanged-copy entries pinning retired graph block-offset buffers."""
+        """Drop unchanged-copy entries pinning retired graph buffers."""
         for metadata in graph_metadata.values():
             attn_metadata = metadata.get("attn_metadata")
             if attn_metadata is None:
                 continue
+            forget_records = getattr(attn_metadata, "forget_copy_records", None)
+            if callable(forget_records):
+                forget_records()
             for manager_attr, offsets_attr in (
                 ("kv_cache_manager", "kv_cache_block_offsets"),
                 ("draft_kv_cache_manager", "draft_kv_cache_block_offsets"),
@@ -4106,6 +4117,7 @@ class EncoderCUDAGraphRunner:
 
     def clear(self, *, release_nccl_window_owners: bool = True):
         graph_pool = self.memory_pool
+        CUDAGraphRunner._drop_retired_block_offset_copies(self.graph_metadata)
         for graph in self.graphs.values():
             graph.reset()
         self.graphs.clear()

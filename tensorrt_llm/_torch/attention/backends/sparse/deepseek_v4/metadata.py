@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Dict, Optional, Set, Tuple
 import torch
 
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite
 from tensorrt_llm._torch.utils import maybe_compile
 from tensorrt_llm._utils import prefer_pinned
 
@@ -459,14 +460,12 @@ class DeepseekV4TrtllmAttentionMetadata(DSAtrtllmAttentionMetadata):
             num_contexts=self.num_contexts,
             num_seqs=self.num_seqs,
         )
-        self.indexer_k_cache_block_offsets[: self.num_seqs].copy_(
+        self._copy_clamped_rows(
+            CopySite.DSA_INDEXER_BLOCK_OFFSETS,
+            self.indexer_k_cache_block_offsets,
             self.host_indexer_k_cache_block_offsets[: self.num_seqs],
-            non_blocking=True,
+            self.num_seqs,
         )
-        # Columns beyond each sequence's allocated indexer blocks contain BAD_PAGE_INDEX (-1).
-        # CUDA-graph padded token slots may still compute scatter addresses from those columns
-        # before being ignored, so map them to block 0, matching the base DSA metadata path.
-        self.indexer_k_cache_block_offsets.clamp_(min=0)
 
     def prepare_for_block_tables(self):
         """Prepare block tables for sliding-window and compressed attention."""

@@ -26,6 +26,8 @@ import importlib
 
 import pytest
 
+pytestmark = pytest.mark.cpu_only
+
 FMHA_MODULES = [
     "tensorrt_llm._torch.attention.backends.fmha.phased",
     "tensorrt_llm._torch.attention.backends.fmha.prims_ts",

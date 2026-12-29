@@ -406,7 +406,7 @@ metadata and cache behavior.
 
 ### 3.1 Metadata families
 
-All backend metadata types inherit from `AttentionMetadata`. The base contract
+In v1, backend metadata types inherit from `AttentionMetadata`. The base contract
 includes sequence-length and request-level state, KV-cache manager and
 parameters, runtime feature flags, and optional CUDA-graph buffer management.
 A backend may declare graph variants (`GraphVariant`), further dimensions its
@@ -490,6 +490,33 @@ Uniform indexer scheduling uses the runtime query width, not the persistent
 draft-cap allocation width. Ragged generation is not supported with FlashMLA:
 its tile schedule uses a request-major scalar query width, so the backend
 rejects that combination before scheduling or dispatch.
+
+#### 3.1.2 Attention metadata v2
+
+Set `TRTLLM_ATTENTION_METADATA_VERSION=v2` before engine construction to use
+the [v2 metadata package](metadata/). The default is `v1`.
+[The engine builder](../pyexecutor/engine/metadata.py) selects one metadata
+class per feature and returns `TrtllmCoreMetadata` to the decoder.
+
+- Put engine settings in `MetadataConfig` and step inputs in `BatchInputs`.
+  Declare dependencies in the feature class's `requires` tuple.
+  [The registry](metadata/base.py) constructs dependencies first.
+  Each step, `prepare_all(inputs)` calls each feature's `prepare(inputs)`
+  in dependency order.
+- Give each public field one owner. The registry routes reads and writes
+  by field name to that owner. Use `get_metadata(FeatureClass)` to access
+  an attached instance. It returns `None` for an absent feature.
+- Declare draft dependencies on each [draft subclass](metadata/draft/).
+  The worker calls the `_all` dispatchers for the draft loop and each step.
+  They call the `begin_*` hooks in dependency order and the `end_*` hooks
+  in reverse order.
+
+The builder supports dense TRTLLM attention, MLA, DeepSeek-V4, CSA2 and
+MiniMax-M3. Supported draft modes include one-model MTP-Eagle and Eagle3,
+DFlash, DSpark and suffix automata. The builder raises
+`UnsupportedMetadataConfiguration` for unsupported combinations, including
+CSA2 with MTP-Eagle, tree drafting, ragged verification, beam search and Helix.
+Multi-query speculative attention requires an SM100-family GPU.
 
 ### 3.2 KV-cache and decode-time semantics
 
