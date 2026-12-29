@@ -861,6 +861,14 @@ class RuntimeHooks:
     # N > 1: an attention-DP disagg generation server joins received requests on every N-th pass, the same on all ranks.
     # MV2-EXCEPTION(modelcore): engine scheduler - disagg_gen_join_every: scheduling is the executor's.
     disagg_gen_join_every: int = 0
+    # A disaggregated generation server whose MPI TP group shares every request (no attention DP, PP or CP; KV cache
+    # manager V2) agrees through int64 votes. A cancellation round that has nothing to cancel, and an admission that one
+    # rank leaves empty, skip their exchanges of request IDs. When a pass only continues its one running request on an
+    # idle receive group, the cancellation vote also agrees that the pass admits no receive. A candidate that comes
+    # later waits for the next pass. Read once, when the executor is built.
+    # MV2-EXCEPTION(modelcore): engine executor loop - disagg_gen_compact_votes: the collectives of the TP group's
+    # cancellation and admission agreements; the agreements are the executor's.
+    disagg_gen_compact_votes: bool = False
     # A disaggregated generation worker's KV cache manager V2 with no tier below GPU reserves each admitted
     # generation-only request's completion headroom (and frees a failed admission's matched pages). The KV cache
     # creator passes it to the target manager; TRTLLM_DISAGG_GEN_COMPLETION_RESERVATION=1 / 0 overrides it either way.

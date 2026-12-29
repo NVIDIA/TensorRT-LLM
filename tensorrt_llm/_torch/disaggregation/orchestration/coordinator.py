@@ -11,6 +11,7 @@ reached through the ``interfaces`` Protocols.
 import os
 import time
 import traceback
+from dataclasses import dataclass
 from itertools import chain
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Set, Tuple
 
@@ -116,6 +117,14 @@ def transfer_window_bypass_eligible(transceiver, dist, is_kv_manager_v2: bool) -
     )
 
 
+@dataclass(slots=True)
+class GenAdmissionVote:
+    """A scheduling pass's offer to admit no receive, from its cancellation vote to its admission."""
+
+    # Every TP rank agreed in the cancellation vote of this pass that it admits no receive.
+    defer: bool = False
+
+
 class DisaggTransferCoordinator:
     """Disagg transfer entry points used by every executor loop variant.
 
@@ -131,6 +140,8 @@ class DisaggTransferCoordinator:
     _defer_unready_gen_receives = False
     # Class-level default: generation-receive collectives run unless explicitly skipped.
     _skip_gen_sync = False
+    # Class-level default: the TP group's cancellation and admission agreements exchange request IDs.
+    _compact_tp_votes = False
     # Since take_gen_receive_counters: most deferred receives pending at once, and the wait (s).
     _max_deferred_gen_receives = 0
     _gen_receive_ready_wait_s = 0.0
@@ -155,6 +166,7 @@ class DisaggTransferCoordinator:
         defer_unready_gen_receives: bool = False,
         enable_transfer_metrics: bool = False,
         skip_gen_sync: bool = False,
+        compact_tp_votes: bool = False,
     ) -> None:
         self._transfer_outcomes = [0, 0, 0] if enable_transfer_metrics else None
         self._settled_transfer_ids: set[int] = set()
@@ -196,6 +208,9 @@ class DisaggTransferCoordinator:
         # the executor thread on that event.
         self._defer_unready_gen_receives = defer_unready_gen_receives
         self._skip_gen_sync = bool(skip_gen_sync)
+        # The TP group opens its cancellation and admission agreements with an int64 vote
+        # (RuntimeHooks.disagg_gen_compact_votes; the executor decides).
+        self._compact_tp_votes = compact_tp_votes
         # Prepared generation requests awaiting publication, in admission
         # order, each with the readiness event its cache admission recorded.
         self._unpublished_gen_receives: Dict[
@@ -655,6 +670,9 @@ class DisaggTransferCoordinator:
     def _align_gen_requests(self, requests: List[LlmRequest]) -> List[LlmRequest]:
         """Intersect request IDs over the ranks sharing a generation batch."""
         if not self._enable_attention_dp and self._dist.tp_size > 1:
+            # One empty list empties the intersection. The caller returns every excluded allocation.
+            if self._compact_tp_votes and self._dist.tp_allgather_int64([int(not requests)]).any():
+                return []
             gather = (
                 self._dist.tp_cp_allgather if self._dist.cp_size > 1 else self._dist.tp_allgather
             )
@@ -701,6 +719,18 @@ class DisaggTransferCoordinator:
         self.revert_deferred_gen_init(admitted, aligned, reason=reason)
         return aligned
 
+    def defer_empty_admission(self, admitted: List[LlmRequest]) -> List[LlmRequest]:
+        """Replace ``align_gen_admission_across_cp``, without its collective, in a pass whose TP group
+        agreed to admit no receive (``GenAdmissionVote.defer``)."""
+        if admitted:
+            # A late candidate keeps its request state and can try again on the next pass.
+            self.revert_deferred_gen_init(admitted, [], reason="tp_reconciliation")
+            logger.warning_once(
+                "A generation admission candidate arrived after the empty receive vote",
+                key="late_gen_admission",
+            )
+        return []
+
     def _check_no_gen_receives(self) -> None:
         """Fail closed if a context-only server skipping gen consensus has a receive."""
         if self._unpublished_gen_receives:
@@ -732,17 +762,53 @@ class DisaggTransferCoordinator:
             and self._transceiver.supports_idle_request_cancellation() is not True
         )
 
+    def _settle_by_compact_vote(
+        self,
+        ready: List[LlmRequest],
+        cancel_ids: List[int],
+        admission_vote: Optional[GenAdmissionVote],
+    ) -> bool:
+        """Settle by one int64 vote a round with nothing to cancel on any rank; False runs the exchange.
+
+        1: something to agree on; 2: admission offer, receive group agreed idle; 0: none."""
+        pending = bool(cancel_ids or ready) or (
+            self.supports_group_receive_cancellation
+            and self._transceiver.has_pending_gen_cancellation_vote()
+        )
+        offer = admission_vote is not None and self._transceiver.gen_receives_idle_agreed()
+        code = 1 if pending else (2 if offer else 0)
+        votes = self._dist.tp_allgather_int64([code])
+        if votes.any() and not (code == 2 and (votes == 2).all()):
+            return False
+        if admission_vote is not None:
+            admission_vote.defer = code == 2
+        # No rank can propagate a cancel ID, settle a transfer or wake a retirement poll.
+        self._any_rank_requested_cancel = False
+        return True
+
     def align_gen_cancellation(
-        self, ready: List[LlmRequest], active: List[LlmRequest], cancel_ids: List[int]
+        self,
+        ready: List[LlmRequest],
+        active: List[LlmRequest],
+        cancel_ids: List[int],
+        *,
+        admission_vote: Optional[GenAdmissionVote] = None,
     ) -> Tuple[List[LlmRequest], Set[int], Set[int]]:
         """Keep GEN cancellations only after every batch rank can retire them.
 
         Call at a shared cancellation boundary, even when this rank has no
         locally ready request. Physical cancellation may finish before peers;
         retaining the request and cancel ID keeps idle retries reachable.
+        ``admission_vote.defer`` tells whether every rank agreed that this pass admits no receive.
         """
+        if admission_vote is not None:
+            admission_vote.defer = False
         if not self.requires_gen_cancellation_consensus:
             return ready, cancel_ids, set()
+        if self._compact_tp_votes and self._settle_by_compact_vote(
+            ready, cancel_ids, admission_vote
+        ):
+            return [], set(), set()
         gen_active = {
             request.py_request_id: (
                 request.parent_request_id if request.is_child else request.py_request_id
@@ -2174,13 +2240,23 @@ class NoopDisaggCoordinator(DisaggTransferCoordinator):
     def align_gen_admission_across_cp(self, admitted: List[LlmRequest]) -> List[LlmRequest]:
         return admitted
 
+    def defer_empty_admission(self, admitted: List[LlmRequest]) -> List[LlmRequest]:
+        return admitted
+
     @property
     def requires_gen_cancellation_consensus(self) -> bool:
         return False
 
     def align_gen_cancellation(
-        self, ready: List[LlmRequest], active: List[LlmRequest], cancel_ids: List[int]
+        self,
+        ready: List[LlmRequest],
+        active: List[LlmRequest],
+        cancel_ids: List[int],
+        *,
+        admission_vote: Optional[GenAdmissionVote] = None,
     ) -> Tuple[List[LlmRequest], Set[int], Set[int]]:
+        if admission_vote is not None:
+            admission_vote.defer = False
         # Return the caller's object untouched: no consensus means nothing to
         # propagate, and loop-call tests pass non-iterable placeholders.
         return ready, cancel_ids, set()

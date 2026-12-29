@@ -103,6 +103,7 @@ class CoordinatorHarness:
         admission_controller=None,
         is_kv_manager_v2=False,
         defer_unready_gen_receives=False,
+        compact_tp_votes=False,
         dist=None,
     ) -> None:
         self.transceiver = FakeKvCacheTransceiver(
@@ -138,6 +139,7 @@ class CoordinatorHarness:
             is_kv_manager_v2=is_kv_manager_v2,
             defer_unready_gen_receives=defer_unready_gen_receives,
             enable_transfer_metrics=True,
+            compact_tp_votes=compact_tp_votes,
         )
 
     def send(self, *requests: TransferRequest) -> None:

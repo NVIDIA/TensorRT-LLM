@@ -20,6 +20,7 @@ from tensorrt_llm._torch.disaggregation.orchestration.admission import (
     DisaggTransferAdmissionController,
 )
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import (
+    GenAdmissionVote,
     transfer_window_bypass_eligible,
 )
 from tensorrt_llm.bindings import LlmRequestState
@@ -386,13 +387,16 @@ def test_admission_gate_matches_select(seed) -> None:
     assert len(candidates) - len(observed) == max(reference.deferred_request_count - 1, 0)
 
 
-@pytest.mark.parametrize("tp_size", [2, 8])
+@pytest.mark.parametrize("tp_size, compact", [(2, False), (8, False), (8, True)])
 @pytest.mark.parametrize("peer_admits", [False, True])
-def test_tp_admission_waits_for_every_non_adp_rank(tp_size: int, peer_admits: bool) -> None:
+def test_tp_admission_waits_for_every_non_adp_rank(
+    tp_size: int, compact: bool, peer_admits: bool
+) -> None:
     """A TP peer with no candidate must still join the admission vote."""
     group = FakeDistGroup(world_size=tp_size, tp_size=tp_size)
     ranks = [
-        CoordinatorHarness(dist=group.rank(rank), is_kv_manager_v2=True) for rank in range(tp_size)
+        CoordinatorHarness(dist=group.rank(rank), is_kv_manager_v2=True, compact_tp_votes=compact)
+        for rank in range(tp_size)
     ]
     candidates = [[_candidate(1), _candidate(2)] for _ in ranks]
     candidates[-1] = [_candidate(1)] if peer_admits else []
@@ -406,9 +410,51 @@ def test_tp_admission_waits_for_every_non_adp_rank(tp_size: int, peer_admits: bo
         expected for _ in ranks
     ]
     for rank, h in enumerate(ranks):
-        assert h.dist.calls == [("tp_allgather", [r.py_request_id for r in candidates[rank]])]
+        # The compact vote skips the ID exchange when one rank admits nothing.
+        calls = [("tp_allgather_int64", [int(not candidates[rank])])] if compact else []
+        if not compact or peer_admits:
+            calls.append(("tp_allgather", [r.py_request_id for r in candidates[rank]]))
+        assert h.dist.calls == calls
         dropped = [r for r in candidates[rank] if r.py_request_id not in expected]
         assert h.effects.reverted == ([dropped] if dropped else [])
+
+
+def test_generation_admission_vote_requires_unanimity() -> None:
+    """Reuse one TP group across a unanimous pass and a mixed pass."""
+    group = FakeDistGroup(world_size=8, tp_size=8)
+    peers = [
+        CoordinatorHarness(
+            dist=group.rank(i),
+            is_kv_manager_v2=True,
+            consumes_transfer_buffer=False,
+            compact_tp_votes=True,
+        )
+        for i in range(8)
+    ]
+    for peer in peers:
+        # Every rank agreed that the receive group is idle.
+        peer.transceiver.gen_receives_idle_agreed = lambda: True
+    votes = [GenAdmissionVote() for _ in peers]
+
+    def run(rank: int, offer: bool):
+        return peers[rank].coordinator.align_gen_cancellation(
+            [], [], [], admission_vote=votes[rank] if offer else None
+        )
+
+    group.run(lambda rank: run(rank, True))
+    assert all(vote.defer for vote in votes)
+    for peer in peers:
+        assert peer.dist.calls == [("tp_allgather_int64", [2])]
+        candidate = _candidate(9)
+        assert peer.coordinator.defer_empty_admission([candidate]) == []
+        assert peer.effects.reverted == [[candidate]]
+
+    group.run(lambda rank: run(rank, rank != 0))
+    for rank, peer in enumerate(peers):
+        if rank != 0:
+            assert not votes[rank].defer
+        assert peer.dist.calls[-2] == ("tp_allgather_int64", [2 if rank else 0])
+        assert peer.dist.calls[-1][0] == "tp_allgather"
 
 
 def test_non_adp_admission_spans_both_tp_and_cp() -> None:

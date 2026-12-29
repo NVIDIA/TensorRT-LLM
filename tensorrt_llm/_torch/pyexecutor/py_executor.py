@@ -89,14 +89,14 @@ from ..disaggregation.orchestration.admission import \
     DisaggTransferAdmissionController
 from ..disaggregation.orchestration.cancellation import ReceiveCancellation
 from ..disaggregation.orchestration.coordinator import (
-    CTX_ONLY_SKIP_GEN_SYNC_ENV, DisaggTransferCoordinator,
+    CTX_ONLY_SKIP_GEN_SYNC_ENV, DisaggTransferCoordinator, GenAdmissionVote,
     NoopDisaggCoordinator, ctx_only_skip_gen_sync_enabled,
     is_gen_only_no_context_benchmark, transfer_window_bypass_eligible,
     uses_async_gen_transfer)
 from ..disaggregation.orchestration.pp_termination import \
     DisaggPPTerminationHandler
 from ..disaggregation.orchestration.transfer_manager import AsyncTransferManager
-from ..distributed import Distributed
+from ..distributed import Distributed, MPIDist
 from ..distributed.communicator import ReduceOp
 from ..distributed.mpi_polling import recv_until, try_recv
 from ..host_completion import host_completion_event, synchronize_stream
@@ -1263,6 +1263,11 @@ class PyExecutor:
     _join_every = 1
     _join_pass = 0
     _gen_row_layout: Optional[_GenerationRowLayout] = None
+    # RuntimeHooks.disagg_gen_compact_votes, set when resources are bound: the
+    # coordinator's int64 votes, and whether a pass that continues its one
+    # request offers its admission to the cancellation vote (read as `is True`).
+    _compact_tp_votes = False
+    _joint_gen_admission_vote = False
     # Post-launch admission on an attention-DP disaggregated generation
     # server; see _init_postlaunch_admit. ``_postlaunch_build`` stages the
     # LlmRequest build of fetched generation-only requests,
@@ -1883,6 +1888,8 @@ class PyExecutor:
             self._defer_context_only_release = (self._is_kv_manager_v2
                                                 and self.kv_cache_transceiver
                                                 is not None)
+        if model_hooks.disagg_gen_compact_votes:
+            self._arm_disagg_gen_compact_votes()
         # The KV cache manager takes Mamba snapshots inside the forward and
         # finishes them on the execution stream right after it (_forward_step).
         self._finish_inforward_snapshots = (
@@ -3413,6 +3420,27 @@ class PyExecutor:
         logger.info(f"Generation joins every {every} scheduling passes, "
                     "KV admissions on the pass before "
                     "(RuntimeHooks.disagg_gen_join_every)")
+
+    def _arm_disagg_gen_compact_votes(self) -> None:
+        """Arm RuntimeHooks.disagg_gen_compact_votes on a disagg generation
+        server whose MPI TP group shares every request (KV cache manager V2)."""
+        dist = self.dist
+        self._compact_tp_votes = (self.kv_cache_transceiver is not None
+                                  and disagg_role(self.llm_args) == "generation"
+                                  and not self.enable_attention_dp
+                                  and self._is_kv_manager_v2
+                                  and isinstance(dist, MPIDist)
+                                  and dist.pp_size == 1 and dist.cp_size == 1
+                                  and 1 < dist.tp_size == dist.world_size)
+        # Only a plain V2 scheduling pass offers its admission to the vote.
+        plain_pass = (isinstance(self.scheduler, KVCacheV2Scheduler)
+                      and self.kv_connector_manager is None
+                      and self.ctx_decoder_batcher is None
+                      and self.drafter is None)
+        self._joint_gen_admission_vote = self._compact_tp_votes and plain_pass
+        if self._compact_tp_votes:
+            logger.info("Generation cancellation and admission use compact "
+                        "TP votes (RuntimeHooks.disagg_gen_compact_votes)")
 
     def _join_cadence_requests(self,
                                requests: List[LlmRequest]) -> List[LlmRequest]:
@@ -8267,7 +8295,8 @@ class PyExecutor:
                 configured_disagg_role(getattr(self, "llm_args", None))),
             defer_unready_gen_receives=defer_unready_gen_receives,
             enable_transfer_metrics=getattr(self, "enable_iter_perf_stats",
-                                            False))
+                                            False),
+            compact_tp_votes=self._compact_tp_votes)
 
     @staticmethod
     def _dist_size(dist, name: str) -> int:
@@ -8364,6 +8393,23 @@ class PyExecutor:
         return all(status[0] for status in all_rank_status) and any(
             status[1] for status in all_rank_status)
 
+    def _continues_one_generation(self, arrivals: List[LlmRequest]) -> bool:
+        """Whether this pass only continues the one generation request of the
+        previous batch, with nothing else to schedule, cancel or admit."""
+        if (arrivals or self.control_requests or self.canceled_req_ids
+                or self.is_shutdown or self._postlaunch_items
+                or self._postlaunch_gen_init or self._held_transfer_failures()
+                or len(self.active_requests) != 1
+                or self.previous_batch is None):
+            return False
+        request = self.active_requests[0]
+        previous = self.previous_batch.scheduled_requests.generation_requests
+        return (len(previous) == 1 and previous[0] is request
+                and request.is_generation_only_request
+                and not request.is_finished and request.state_value
+                == LlmRequestState.GENERATION_IN_PROGRESS.value
+                and request.py_decoding_iter > 0)
+
     @record_workflow_scope("trtllm::prepare_batch")
     def _prepare_and_schedule_batch(
         self,
@@ -8391,7 +8437,13 @@ class PyExecutor:
         # again.
         self.disagg.start_deferred_gen_receives()
         new_requests = self._progress_context_cancellations(new_requests)
-        new_requests = self._cancel_waiting_disagg_requests(new_requests)
+        # The vote of this pass only; no pass reads the vote of another.
+        admission_vote = None
+        if (self._joint_gen_admission_vote is True
+                and self._continues_one_generation(new_requests)):
+            admission_vote = GenAdmissionVote()
+        new_requests = self._cancel_waiting_disagg_requests(
+            new_requests, admission_vote=admission_vote)
         self.disagg.prepare_context_schedulable(new_requests)
         self.disagg.poll_gen_transfers(batch_full=self._gen_transfer_batch_full
                                        if self._prefetch_in_headroom else None)
@@ -8518,9 +8570,17 @@ class PyExecutor:
             # receive_gen_init enters the gen transfer status collective only
             # on ranks that admitted something. All CP peers, and TP peers
             # without attention DP, must start the same receives.
-            admitted_disagg_gen_init_requests = (
-                self.disagg.align_gen_admission_across_cp(
-                    admitted_disagg_gen_init_requests))
+            if admission_vote is not None and admission_vote.defer:
+                logger.info_once(
+                    "Generation admission shares the cancellation vote",
+                    key="disagg_gen_joint_admission_vote")
+                admitted_disagg_gen_init_requests = (
+                    self.disagg.defer_empty_admission(
+                        admitted_disagg_gen_init_requests))
+            else:
+                admitted_disagg_gen_init_requests = (
+                    self.disagg.align_gen_admission_across_cp(
+                        admitted_disagg_gen_init_requests))
             # Prepare KV cache manager resources only for requests admitted
             # into the transfer window this iteration.
             if self._postlaunch_genprep and self._postlaunch_in_loop:
@@ -17269,7 +17329,11 @@ class PyExecutor:
         return model_ids
 
     def _cancel_waiting_disagg_requests(
-            self, new_requests: List[LlmRequest]) -> List[LlmRequest]:
+            self,
+            new_requests: List[LlmRequest],
+            *,
+            admission_vote: Optional[GenAdmissionVote] = None
+    ) -> List[LlmRequest]:
         """Progress qualified cancellations without submitting another batch.
 
         Requests in the previous batch remain at its post-sampler boundary,
@@ -17281,6 +17345,8 @@ class PyExecutor:
 
         Args:
             new_requests: Requests activated in this scheduling iteration.
+            admission_vote: This pass's offer to admit no receive, decided by
+                the replicated cancellation vote.
 
         Returns:
             Newly activated requests that were not retired by cancellation.
@@ -17368,9 +17434,11 @@ class PyExecutor:
 
         if replicated_gen_cancel:
             ready_to_cancel, propagated_ids, completed_ids = (
-                self.disagg.align_gen_cancellation(ready_to_cancel,
-                                                   self.active_requests,
-                                                   self.canceled_req_ids))
+                self.disagg.align_gen_cancellation(
+                    ready_to_cancel,
+                    self.active_requests,
+                    self.canceled_req_ids,
+                    admission_vote=admission_vote))
             self.canceled_req_ids[:] = sorted(propagated_ids)
         else:
             completed_ids = set()

@@ -2965,6 +2965,9 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
     def has_pending_gen_cancellation_vote(self) -> bool:
         return bool(self._cancelled_gen_receives)
 
+    def gen_receives_idle_agreed(self) -> bool:
+        return self._gen_idle_agreed
+
     def closed_gen_admission_ids(self) -> frozenset[int]:
         return self._closed_gen_admissions
 

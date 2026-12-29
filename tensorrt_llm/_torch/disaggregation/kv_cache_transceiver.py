@@ -645,6 +645,12 @@ class KvCacheTransceiver(ABC):
         """Whether this rank must enter the shared receive poll, even without a client abort."""
         return False
 
+    def gen_receives_idle_agreed(self) -> bool:
+        """Whether every generation rank agreed that none of them holds a receive.
+
+        Until a receive starts, the receive-status poll skips its collectives."""
+        return False
+
     def closed_gen_admission_ids(self) -> frozenset[int]:
         """Wire IDs whose cancellation the GEN ranks saw in their latest progress vote."""
         return frozenset()

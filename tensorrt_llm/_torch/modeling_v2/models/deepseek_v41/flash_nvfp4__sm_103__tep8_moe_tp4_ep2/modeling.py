@@ -2830,6 +2830,8 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2(
     copy_plan = DECODE_COPY_PLAN
     #: Fixed at construction from the core's load-time facts: the low-latency generation decode.
     _ll_decode: bool = False
+    #: Fixed at construction from the core's load-time facts: the GPU is SM103.
+    _sm103: bool = False
 
     @property
     def runtime_hooks(self) -> RuntimeHooks:
@@ -2849,7 +2851,7 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2(
             )
         if _tp_replicas(getattr(self, "model", None)) > 1:
             hooks = dataclasses.replace(hooks, merge_tuned_tactics_across_ranks=True)
-        return hooks
+        return dataclasses.replace(hooks, disagg_gen_compact_votes=self._sm103)
 
     def __init__(self, model_config: ModelConfig):
         # what routing declines (`limits.tep8_refused`), for a construction routing did not see: `auto` then falls back
@@ -2872,6 +2874,7 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2(
         )
         opt_into_small_m_gemm(self)
         self._ll_decode = core.ll_decode
+        self._sm103 = core.sm103
 
     def forward(self, *args, return_context_logits: bool = False, **kwargs) -> torch.Tensor:
         """Tell the core whether anything downstream reads non-final rows (stock's `DeepseekV41ForCausalLM.forward`):
