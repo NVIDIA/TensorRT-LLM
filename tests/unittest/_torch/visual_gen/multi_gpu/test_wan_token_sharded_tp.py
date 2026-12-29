@@ -991,9 +991,11 @@ def _logic_fp8_block_scales_block(
         scattered.append(type(partial))
         return scatter(partial)
 
-    def spy_ce_rs(consumer, act):
+    def spy_ce_rs(
+        consumer: Linear, act: torch.Tensor, *, input_is_padded: bool = False
+    ) -> torch.Tensor:
         fused_rs.append(type(act))
-        return ce_rs(consumer, act)
+        return ce_rs(consumer, act, input_is_padded=input_is_padded)
 
     with torch.no_grad():
         ref = ar_block(*block_inputs)

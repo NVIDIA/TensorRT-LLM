@@ -1212,12 +1212,12 @@ def _logic_ce_transport(rank, world_size, device):
             )
             _check(layout_ok, f"chunk views are not in DeepGEMM's layout at m={m}", device)
             _check(equal, f"CE gather != NCCL all_gather at m={m}, boundary {i}", device)
-        # A rank-symmetric failure after issue(): reset() releases the slot on every rank and the
-        # protocol continues in step.
+        # All ranks mark the interrupted boundary and recover before reusing the slots.
         _, _, _, loc = boundary(m, 7)
         transport.issue(loc.fp8, loc.scale, state.next_slot())
         transport.reset()
-        state.begin_forward()  # must not raise
+        transport.drain()
+        state.begin_forward()
         for i in range(2):
             _, _, equal, _ = boundary(m, 100 + i)
             _check(
@@ -1449,7 +1449,7 @@ def _logic_cuda_graph_ce(rank, world_size, device):
         del graph
     # The pool holds the captured graphs' buffers: a shape that needs a larger pool must now
     # be refused (rank-symmetrically, before any collective) instead of reallocating.
-    with pytest.raises(RuntimeError, match="would grow after a CUDA graph"):
+    with pytest.raises(RuntimeError, match="shape exceeds captured CE gather capacity"):
         tp.begin(2, 512)
     tp.close()
 
@@ -1598,8 +1598,7 @@ def _logic_ce_reduce_scatter_op(rank, world_size, device):
     with the bias entering as rank 0's bf16 partial carries it (A), within design 5.2's bound of
     NCCL's reduce-scatter of PR #9's partials and bitwise at tp = 2 (C), deterministic over 24
     boundaries with a rotating source's push to a rotating destination delayed on its side
-    stream (B); a rank-symmetric raise inside the op (an injected GEMM failure before, between
-    and after the pushes) resets the transport and the next boundary is right; the pool grows
+    stream (B); after a rank-symmetric GEMM failure, collective recovery allows reuse; the pool grows
     across shapes and never shrinks; close() unregisters the state and the op refuses to run
     without one."""
     rs = _rs_module()
@@ -1743,9 +1742,8 @@ def _logic_ce_reduce_scatter_op(rank, world_size, device):
             print(f"CE_RS_DETERMINISM tp={world_size} K_local={k_local} 24 boundaries equal")
 
     # A rank-symmetric raise inside the op -- a GEMM failing before the first push, between two
-    # pushes (tp >= 3) and after the last one -- resets the transport: the pending ready waits
-    # are trimmed to the sources that pushed, so the release does not spin to the deadline, and
-    # the next boundary is the reference chain again.
+    # pushes (tp >= 3) and after the last one -- interrupts the transport. Drain collectively
+    # before starting the next boundary.
     row, _ = rows[1280]
     real_gemm = rs.fp8_block_gemm_out
     for fail_at in sorted({0, 1, world_size - 1}):
@@ -1764,6 +1762,7 @@ def _logic_ce_reduce_scatter_op(rank, world_size, device):
         finally:
             rs.fp8_block_gemm_out = real_gemm
         _check(len(gemms) == fail_at + 1, f"the injected failure did not fire at {fail_at}", device)
+        transport.drain()
         _, _, raw, _, c5 = boundary(row, 1280, plan, 800 + fail_at + 31 * rank, True)
         ref = rs.reference_fixed_order_reduce(
             list(_rs_partials(raw, plan, tp.group).unbind(0)), row.bias
@@ -2155,7 +2154,6 @@ def _logic_compile_fullgraph_ce_rs(rank, world_size, device):
     tp.close()
 
 
-@patch("tensorrt_llm._torch.visual_gen.parallel.token_sharded_tp.MIN_CE_REDUCE_SCATTER_ROWS", 0)
 def _logic_cuda_graph_ce_rs(rank, world_size, device):
     """CUDA-graph capture + replay of a gather + reduce-scatter chain with both copy-engine
     modes on: begin() reserves both pools eagerly, two eager boundaries precede the capture (the
@@ -2163,8 +2161,8 @@ def _logic_cuda_graph_ce_rs(rank, world_size, device):
     which is itself bitwise the fixed-order chain over the row Linear's partials (the smaller
     shapes run at the pool's region stride of the first, larger one), or, on the rows the stock
     Linear runs main's low-M GEMM (``fp8_low_m_gemm.serves`` on the row adapter's padded
-    input), bitwise the module's GEMM + NCCL reduce-scatter the adapter keeps there -- and a
-    larger shape after the captures is refused rather than growing a pool under the graphs."""
+    input), bitwise the module's GEMM + NCCL reduce-scatter the adapter keeps there. A larger
+    shape uses NCCL gather in auto mode and reuses the chunked copy-engine reduce-scatter pool."""
     rs = _rs_module()
     d = 256
     tp, col, row = _fp8_rs_chain_parts(rank, world_size, device, d)
@@ -2221,8 +2219,26 @@ def _logic_cuda_graph_ce_rs(rank, world_size, device):
         ok = all(torch.equal(got_t, ref_t) for got_t, ref_t in zip(static_out, ref))
         _check(ok, f"CE RS CUDA graph second replay vs eager {(b, s)}", device)
         del graph
-    with pytest.raises(RuntimeError, match="CUDA graph"):
-        tp.begin(1, (rs.CHUNK_ROWS + 2) * world_size)
+    gather_state = _ce_module().get_state(tp.group_name)
+    rs_state = rs.get_rs_state(tp.group_name)
+    gather_pool, rs_pool = gather_state.pool, rs_state.pool
+    assert gather_pool is not None and rs_pool is not None
+    pool_sizes = (gather_pool.nbytes, rs_pool.nbytes)
+    tp.gather_mode = "auto"
+    tp.begin(1, 2 * (rs.CHUNK_ROWS + 1) * world_size)
+    _check(tp.effective_gather_mode == "nccl", "oversized gather did not use NCCL", device)
+    _check(
+        tp.effective_reduce_scatter_mode == "copy_engine",
+        "oversized shape did not reuse the chunked reduce-scatter pool",
+        device,
+    )
+    _check(
+        gather_state.pool is gather_pool
+        and rs_state.pool is rs_pool
+        and (gather_pool.nbytes, rs_pool.nbytes) == pool_sizes,
+        "a captured copy-engine pool was replaced or resized",
+        device,
+    )
     tp.close()
 
 
