@@ -4,12 +4,12 @@
     "",
     "'description' the line `defs/pytest.ini` declares the marker with, copied byte",
     "              for byte.",
-    "'bounds'      the machine fact the requirement is compared with: gpus,",
+    "'bounds'      the machine fact the requirement is compared with: gpus, mpi_world_size,",
     "              device_memory_mib or device_name. null: not evaluated.",
     "'read'        how `defs/conftest.py` looks the marker up: closest",
     "              (get_closest_marker) or every_level (iter_markers).",
     "",
-    "`skip_less_mpi_world_size` bounds gpus: one rank per GPU."
+    "Selection assumes one MPI rank per GPU across all nodes."
   ],
 
   "markers": {
@@ -20,7 +20,7 @@
     },
     "skip_less_mpi_world_size": {
       "description": "skip when less mpi world size detected than the declared",
-      "bounds": "gpus",
+      "bounds": "mpi_world_size",
       "read": "closest"
     },
     "skip_less_device_memory": {

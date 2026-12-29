@@ -30,10 +30,18 @@
     "max_gpu_per_node": 4,
     "cpu_arch": "aarch64"
   },
+  "R100": {
+    "sm": 107,
+    "device_name": "Graphics Device",
+    "device_memory_mib": 254688,
+    "max_gpu_per_node": 8,
+    "cpu_arch": "x86_64",
+    "ladder": [1, 4, 8]
+  },
   "VR200": {
     "sm": 107,
-    "device_name": "VR NVL72 ES",
-    "device_memory_mib": 168896,
+    "device_name": "VR NVL72",
+    "device_memory_mib": 286524,
     "max_gpu_per_node": 4,
     "cpu_arch": "aarch64",
     "ladder": [1, 4]

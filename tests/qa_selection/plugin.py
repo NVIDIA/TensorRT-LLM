@@ -116,7 +116,9 @@ class TerminalSummary:
         For this host, the card's name leads, since `local` does not say it.
         """
         profile = request.profile
-        card = f"sm {profile.sm}, {profile.max_gpu_per_node} GPUs/node"
+        card = f"sm {profile.sm}, {request.effective_gpus_per_node} GPUs/node"
+        if request.fixed_topology:
+            card += f", {request.nodes} nodes, {request.total_gpus} GPUs total"
         if request.machine == LocalProfile.NAME:
             card = f"{profile.device_name}, {card}"
         return f"{cls.TITLE}: {request.machine} ({card}), ladder {request.ladder}"
@@ -188,15 +190,13 @@ class MarkerDeclaration:
 
 
 class SelectionOptions:
-    """The plugin's three command-line options; `--help` states each one.
-
-    `--machine` names what the rules are asked about, and `--ladder` the
-    allocations its GPUs are divided into. One machine per invocation.
-    """
+    """Select for one machine and either a ladder or a fixed allocation."""
 
     GROUP = "qa selection"
 
     MACHINE = "qa_selection_machine"
+    NODES = "qa_selection_nodes"
+    GPUS_PER_NODE = "qa_selection_gpus_per_node"
     LADDER = "qa_selection_ladder"
     OUT_DIR = "qa_selection_out_dir"
 
@@ -214,6 +214,23 @@ class SelectionOptions:
             "profile without touching hardware. Absent: select for this host, "
             "recorded as local, its profile read from the output directory's "
             "local.json when there is one, else generated with nvidia-smi",
+        )
+        group.addoption(
+            "--nodes",
+            dest=cls.NODES,
+            type=int,
+            default=1,
+            metavar="N",
+            help="number of identical nodes (default 1). Multiple nodes use a fixed "
+            "allocation with one MPI rank per GPU. Omit --ladder for this allocation.",
+        )
+        group.addoption(
+            "--gpus-per-node",
+            dest=cls.GPUS_PER_NODE,
+            type=int,
+            metavar="N",
+            help="fix the GPU count on each node. Omit --ladder with this option. "
+            "Multiple nodes use the profile maximum by default.",
         )
         group.addoption(
             "--ladder",
@@ -253,10 +270,18 @@ class SelectionOptions:
         ladder = config.getoption(cls.LADDER)
         out_dir = config.getoption(cls.OUT_DIR)
         try:
-            if machine:
-                return SelectionRequest.of(machine, ladder, out_dir)
-            local = LocalProfile.of(Path(out_dir) if out_dir is not None else None)
-            return SelectionRequest.for_profile(local, ladder, out_dir)
+            profile = (
+                SelectionRequest.profile_for(machine)
+                if machine
+                else LocalProfile.of(Path(out_dir) if out_dir is not None else None)
+            )
+            return SelectionRequest.for_profile(
+                profile,
+                ladder,
+                out_dir,
+                nodes=config.getoption(cls.NODES),
+                gpus_per_node=config.getoption(cls.GPUS_PER_NODE),
+            )
         except (SelectionError, ProbeError, SavedProfileError) as error:
             raise pytest.UsageError(str(error)) from error
 

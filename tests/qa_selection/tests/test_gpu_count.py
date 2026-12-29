@@ -26,6 +26,8 @@ The count a machine offers is the largest rung of the run's ladder, which
 defaults to the machine's profile.
 """
 
+import pytest
+from framework import SelectionHarness
 from mocks import DeviceCases, MarkerCases
 
 
@@ -70,3 +72,79 @@ def test_parameter_level_gpu_bound(selection):
     assert MarkerCases.PARAM_EIGHT_GPUS in b200.selected
     assert MarkerCases.PARAM_EIGHT_GPUS not in gb200.selected
     assert MarkerCases.PARAM_SKIP in gb200.selected
+
+
+def test_fixed_allocation(selection: SelectionHarness) -> None:
+    """Two four-GPU nodes support eight MPI ranks and four local devices."""
+    run = selection.run(
+        DeviceCases.MODULE, "--machine=VR200", "--nodes=2", "--selection-out-dir={out}"
+    )
+    assert run.record["topology"] == {"nodes": 2, "gpus_per_node": 4, "total_gpus": 8}
+    assert run.record["profile"]["ladder"] == [1, 4]
+    assert run.record["ladder"] == [4]
+    assert (
+        run.ids(4)
+        == run.selected
+        == [
+            DeviceCases.UNMARKED,
+            DeviceCases.TWO_GPUS,
+            DeviceCases.EIGHT_RANKS,
+        ]
+    )
+    assert run.outcome(DeviceCases.UNMARKED)["required_gpus"] is None
+    assert run.outcome(DeviceCases.EIGHT_RANKS)["required_gpus"] == 8
+    assert run.outcome(DeviceCases.EIGHT_GPUS)["rung"] is None
+
+
+@pytest.mark.parametrize(
+    "nodes, per_node, blocker",
+    [(4, 4, None), (8, 2, "skip_less_device(4)"), (2, 4, "skip_less_mpi_world_size(16)")],
+)
+def test_device_and_rank_bounds(
+    selection: SelectionHarness, nodes: int, per_node: int, blocker: str | None
+) -> None:
+    """Check both bounds even when the MPI bound exceeds the device bound."""
+    run = selection.run(
+        MarkerCases.MODULE,
+        "--machine=VR200",
+        f"--nodes={nodes}",
+        f"--gpus-per-node={per_node}",
+        "--selection-out-dir={out}",
+    )
+    outcome = run.outcome(MarkerCases.DISTRIBUTED)
+    assert outcome["requirements"] == {"min_gpus_per_node": 4, "min_mpi_world_size": 16}
+    assert outcome["selected"] is (blocker is None)
+    assert (MarkerCases.DISTRIBUTED in run.ids(per_node)) is (blocker is None)
+    if blocker:
+        (reason,) = outcome["blockers"]
+        assert reason.startswith(blocker)
+    assert MarkerCases.EVERY_LEVEL_MEMORY not in run.selected
+
+
+def test_explicit_single_node_size(selection: SelectionHarness) -> None:
+    """A smaller allocation limits both markers and leaves the profile intact."""
+    run = selection.run(
+        DeviceCases.MODULE, "--machine=B200", "--gpus-per-node=4", "--selection-out-dir={out}"
+    )
+    assert run.record["max_gpu_per_node"] == 8
+    assert run.record["topology"] == {"nodes": 1, "gpus_per_node": 4, "total_gpus": 4}
+    assert run.ids(4) == run.selected == [DeviceCases.UNMARKED, DeviceCases.TWO_GPUS]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        ("--nodes=0",),
+        ("--gpus-per-node=0",),
+        ("--gpus-per-node=5",),
+        ("--nodes=2", "--ladder=1,4"),
+        ("--gpus-per-node=2", "--ladder=2"),
+    ],
+)
+def test_invalid_allocation(selection: SelectionHarness, options: tuple[str, ...]) -> None:
+    """Reject invalid or conflicting options before collection."""
+    run = selection.refuse(
+        DeviceCases.MODULE, "--machine=VR200", *options, "--selection-out-dir={out}"
+    )
+    assert not (run.path / DeviceCases.IMPORT_SENTINEL).exists()
+    assert not run.written

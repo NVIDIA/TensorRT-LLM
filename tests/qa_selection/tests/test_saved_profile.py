@@ -24,6 +24,7 @@ Run without a GPU, where a probe would fail: a selection, or an error naming
 
 import json
 
+from framework import SelectionHarness
 from mocks import DeviceCases
 
 
@@ -60,6 +61,17 @@ def test_saved_profile_is_used_instead_of_probing(selection):
 
 
 # A saved local profile is read before the host is probed / A bad saved profile is a usage error
+def test_fixed_topology_preserves_saved_profile(selection: SelectionHarness) -> None:
+    """A fixed allocation applies only to this run."""
+    selection.seed(Saved.NAME, Saved.of(Saved.H20))
+    run = selection.run(
+        DeviceCases.MODULE, "--nodes=4", "--gpus-per-node=2", "--selection-out-dir={out}"
+    )
+
+    assert run.record["profile"] == Saved.H20
+    assert run.ids(2) == [DeviceCases.UNMARKED, DeviceCases.TWO_GPUS, DeviceCases.EIGHT_RANKS]
+
+
 def test_bad_saved_profile_is_a_usage_error(selection):
     """The error names `local.json` and its fault, never a probe, and leaves the file alone."""
     content = json.dumps({"machine": "local"})

@@ -138,9 +138,10 @@ class ResourceMarker:
     """
 
     GPUS = "gpus"
+    MPI_WORLD_SIZE = "mpi_world_size"
     DEVICE_MEMORY_MIB = "device_memory_mib"
     DEVICE_NAME = "device_name"
-    BOUNDS = (GPUS, DEVICE_MEMORY_MIB, DEVICE_NAME)
+    BOUNDS = (GPUS, MPI_WORLD_SIZE, DEVICE_MEMORY_MIB, DEVICE_NAME)
 
     CLOSEST = "closest"
     EVERY_LEVEL = "every_level"

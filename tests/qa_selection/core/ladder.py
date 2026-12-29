@@ -18,9 +18,8 @@
     GpuDemand.of(test).blocker_against(ladder)   -> why no rung holds it, or None
     Ladder.parse("1,4,8"), Ladder.of([8])        -> a validated ladder
 
-GPU count is decided here only. A test's demand is the largest bound among the
-markers `markers.json` declares as bounding `gpus`, each read as it declares; a
-test stating none needs one GPU. Demand reads marks, never a machine profile.
+On one node, the larger of the device and MPI bounds determines the rung.
+For a fixed topology, check each bound against its own capacity.
 """
 
 from __future__ import annotations
@@ -41,6 +40,8 @@ class GpuDemand:
 
     required_gpus: int
     required_gpus_from: Tuple[str, ...]
+    min_gpus_per_node: int | None = None
+    min_mpi_world_size: int | None = None
 
     @classmethod
     def of(cls, test: CollectedTest) -> GpuDemand:
@@ -51,9 +52,19 @@ class GpuDemand:
         bounds = cls.bounds_of(test)
         if not bounds:
             return cls(required_gpus=cls.ASSUMED_GPUS, required_gpus_from=())
+        markers = default_markers()
+
+        def minimum(resource: str) -> int | None:
+            return max(
+                (value for name, value in bounds if markers[name].bounds == resource),
+                default=None,
+            )
+
         demand = max(gpus for _, gpus in bounds)
         return cls(
             required_gpus=demand,
+            min_gpus_per_node=minimum(ResourceMarker.GPUS),
+            min_mpi_world_size=minimum(ResourceMarker.MPI_WORLD_SIZE),
             required_gpus_from=tuple(
                 f"{marker}({gpus})" for marker, gpus in bounds if gpus == demand
             ),
@@ -64,7 +75,8 @@ class GpuDemand:
         """Every GPU lower bound `test` states, as (marker name, value) pairs."""
         return tuple(
             (marker.name, int(required))
-            for marker in default_markers().bounding(ResourceMarker.GPUS)
+            for marker in default_markers().values()
+            if marker.bounds in (ResourceMarker.GPUS, ResourceMarker.MPI_WORLD_SIZE)
             for required in test.requirements(marker)
         )
 
@@ -72,6 +84,21 @@ class GpuDemand:
     def assumed(self) -> bool:
         """True when no marker stated a bound, so `required_gpus` is `ASSUMED_GPUS`."""
         return not self.required_gpus_from
+
+    def topology_blockers(self, gpus_per_node: int, total_gpus: int) -> tuple[str, ...]:
+        """Check local devices and MPI capacity at one rank per GPU."""
+        blockers = []
+        if self.min_gpus_per_node is not None and self.min_gpus_per_node > gpus_per_node:
+            blockers.append(
+                f"skip_less_device({self.min_gpus_per_node}): "
+                f"target has {gpus_per_node} GPUs per node"
+            )
+        if self.min_mpi_world_size is not None and self.min_mpi_world_size > total_gpus:
+            blockers.append(
+                f"skip_less_mpi_world_size({self.min_mpi_world_size}): "
+                f"target supports {total_gpus} ranks"
+            )
+        return tuple(blockers)
 
     def assign_rung(self, ladder: Sequence[int]) -> Optional[int]:
         """The smallest rung of `ladder` that fits, or None when none does.

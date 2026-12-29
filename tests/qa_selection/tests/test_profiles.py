@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The machine catalogue: the five cluster machines, and the ladder each runs by default.
+"""The machine catalogue and the default ladder for each machine.
 
     pytest --collect-only -p qa_selection.plugin --machine=GB200 --selection-out-dir=out/
     -> out/GB200.json: "machine", "profile" (its catalogue entry), "ladder"
@@ -37,6 +37,7 @@ DEFAULT_LADDERS = {
     "B200": [1, 4, 8],
     "B300": [1, 4, 8],
     "GB200": [4],
+    "R100": [1, 4, 8],
     "VR200": [1, 4],
     "GB300": [4],
 }
