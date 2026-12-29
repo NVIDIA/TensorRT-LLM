@@ -324,6 +324,65 @@ def test_validate_recurrent_spec_config_accepts_supported(spec_config) -> None:
     validate_recurrent_spec_config(spec_config)
 
 
+def test_get_spec_worker_validates_standalone_dspark_override_on_recurrent_target() -> None:
+    from tensorrt_llm._torch.speculative.utils import get_spec_worker
+
+    class _CommittingDSpark(DSparkWorker):
+        commits_recurrent_base_state = True
+
+    class _NonCommittingDSpark(DSparkWorker):
+        commits_recurrent_base_state = False
+
+    spec_config = DSparkDecodingConfig(max_draft_len=4, speculative_model="draft")
+    recurrent_cfg = ModelConfig(pretrained_config=_qwen3_next_config(), spec_config=spec_config)
+    dense_cfg = ModelConfig(pretrained_config=_llama_config(), spec_config=spec_config)
+    mapping = Mapping()
+
+    with pytest.raises(
+        UnsupportedError,
+        match="_NonCommittingDSpark does not commit accepted recurrent state",
+    ):
+        get_spec_worker(
+            spec_config,
+            recurrent_cfg,
+            mapping,
+            standalone_dspark_worker_cls=_NonCommittingDSpark,
+        )
+
+    assert (
+        type(
+            get_spec_worker(
+                spec_config,
+                recurrent_cfg,
+                mapping,
+                standalone_dspark_worker_cls=_CommittingDSpark,
+            )
+        )
+        is _CommittingDSpark
+    )
+    assert (
+        type(
+            get_spec_worker(
+                spec_config,
+                dense_cfg,
+                mapping,
+                standalone_dspark_worker_cls=_NonCommittingDSpark,
+            )
+        )
+        is _NonCommittingDSpark
+    )
+
+    embedded_spec = _embedded_dspark_config(max_draft_len=4)
+    embedded_spec.use_ancestral_draft_sampling = True
+    with pytest.raises(ValueError, match="use_ancestral_draft_sampling"):
+        get_spec_worker(
+            embedded_spec,
+            recurrent_cfg,
+            mapping,
+            standalone_dspark_worker_cls=_CommittingDSpark,
+        )
+
+
 @pytest.mark.parametrize(
     "pretrained_cfg,spec_config,use_v2,expected_match",
     [

@@ -806,6 +806,8 @@ _OneEngineWorkerCls = Union[
 def resolve_spec_worker_cls(
     spec_config: "DecodingBaseConfig",
     model_config: Optional["ModelConfig"] = None,
+    *,
+    standalone_dspark_worker_cls: Optional[type[DSparkWorker]] = None,
 ) -> Optional[_OneEngineWorkerCls]:
     """Return the one-engine worker class for ``spec_config``, or ``None``.
 
@@ -813,6 +815,8 @@ def resolve_spec_worker_cls(
         spec_config: Speculative decoding configuration.
         model_config: Optional target model configuration used to distinguish
             embedded DSpark variants.
+        standalone_dspark_worker_cls: Optional target-declared worker class
+            overriding ``DSparkWorker`` for standalone DSpark checkpoints.
     """
     spec_dec_mode = spec_config.spec_dec_mode
     if spec_dec_mode.is_mtp_vanilla():
@@ -838,7 +842,7 @@ def resolve_spec_worker_cls(
 
                 return DSv41DSparkWorker
             return DSv4DSparkWorker
-        return DSparkWorker
+        return standalone_dspark_worker_cls or DSparkWorker
     if spec_dec_mode.is_sa():
         return SAWorker
     if spec_dec_mode.is_draft_target_one_model():
@@ -853,6 +857,7 @@ def validate_recurrent_spec_config(
     supported_host_drafter_modes: Collection[SpeculativeDecodingMode] = (),
     supports_tree_spec_acceptance: Optional[bool] = None,
     context: Optional[str] = None,
+    standalone_dspark_worker_cls: Optional[type[DSparkWorker]] = None,
 ) -> None:
     """Reject speculative decoding modes incompatible with recurrent-state targets.
 
@@ -865,6 +870,8 @@ def validate_recurrent_spec_config(
             branching tree verification. ``None`` skips the tree check.
         context: Optional singular component name (such as a cache manager class
             name) to include in error messages.
+        standalone_dspark_worker_cls: Optional target-declared worker class
+            overriding ``DSparkWorker`` for standalone DSpark checkpoints.
     """
     if spec_config is None:
         return
@@ -879,7 +886,11 @@ def validate_recurrent_spec_config(
     subject = (f"{context} does not support"
                if context else "Recurrent-state models do not support")
     if spec_dec_mode.use_one_engine():
-        worker_cls = resolve_spec_worker_cls(spec_config, model_config)
+        worker_cls = resolve_spec_worker_cls(
+            spec_config,
+            model_config,
+            standalone_dspark_worker_cls=standalone_dspark_worker_cls,
+        )
         if worker_cls is None or not worker_cls.commits_recurrent_base_state:
             worker_desc = (worker_cls.__name__
                            if worker_cls is not None else "this mode")
@@ -927,9 +938,20 @@ def get_spec_worker(
     paths (SpecDecOneEngineForCausalLM.spec_decode_fast_paths).
     standalone_dspark_worker_cls: the target's worker for a standalone
     DSpark checkpoint. Other worker selections are unchanged."""
-    worker_cls = resolve_spec_worker_cls(spec_config, model_config)
+    worker_cls = resolve_spec_worker_cls(
+        spec_config,
+        model_config,
+        standalone_dspark_worker_cls=standalone_dspark_worker_cls,
+    )
     if worker_cls is None:
         return None
+    if (worker_cls is standalone_dspark_worker_cls and model_config is not None
+            and getattr(model_config, "get_num_mamba_layers", lambda: 0)() > 0):
+        validate_recurrent_spec_config(
+            spec_config,
+            model_config=model_config,
+            standalone_dspark_worker_cls=standalone_dspark_worker_cls,
+        )
     if worker_cls is MTPWorker:
         return MTPWorker(spec_config,
                          model_config,
@@ -962,8 +984,6 @@ def get_spec_worker(
         raise ValueError(
             "use_ancestral_draft_sampling=True is not supported with a "
             "drafter embedded in the target checkpoint.")
-    if worker_cls is DSparkWorker and standalone_dspark_worker_cls is not None:
-        worker_cls = standalone_dspark_worker_cls
     return worker_cls(spec_config, mapping, use_separate_draft_kv_cache)
 
 
