@@ -1,7 +1,11 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-License-Identifier: Apache-2.0
+
 import asyncio
 import json
 import multiprocessing
 import time
+from contextlib import asynccontextmanager
 from typing import Optional
 
 import pytest
@@ -12,6 +16,8 @@ from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from tensorrt_llm.scaffolding.contrib.mcp import MCPWorker as ContribMCPWorker
+from tensorrt_llm.scaffolding.contrib.mcp import mcp_utils
 from tensorrt_llm.scaffolding.controller import ChatWithMCPController, NativeGenerationController
 from tensorrt_llm.scaffolding.scaffolding_llm import ScaffoldingLlm
 from tensorrt_llm.scaffolding.task import (
@@ -24,6 +30,28 @@ from tensorrt_llm.scaffolding.task import (
 from tensorrt_llm.scaffolding.worker import MCPWorker, Worker
 
 pytestmark = pytest.mark.cpu_only
+
+
+def test_contrib_worker_shutdown_uses_session_task_without_current_loop(monkeypatch):
+    closed = []
+
+    @asynccontextmanager
+    async def open_session(url):
+        owner = asyncio.current_task()
+        try:
+            yield object()
+        finally:
+            assert asyncio.current_task() is owner
+            closed.append(url)
+
+    monkeypatch.setattr(mcp_utils, "open_mcp_session", open_session)
+    url = "http://localhost/mcp"
+    with asyncio.Runner() as runner:
+        worker = runner.run(ContribMCPWorker.init_with_urls([url]))
+        asyncio.set_event_loop(None)
+        worker.shutdown()
+        worker.shutdown()
+        assert closed == [url]
 
 
 # ============================================================

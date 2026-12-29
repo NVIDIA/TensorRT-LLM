@@ -57,7 +57,7 @@ async def main():
     llm.shutdown()
     print("worker shutting down...")
     qwen_worker.shutdown()
-    await mcp_worker.shutdown()
+    await mcp_worker.async_shutdown()
 
     print("main shut down done")
     return

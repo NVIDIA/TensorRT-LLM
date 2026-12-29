@@ -21,10 +21,15 @@ class MCPWorker(Worker):
     @classmethod
     async def init_with_urls(cls, urls):
         clients = []
-        for url in urls:
-            client = MCPClient()
-            await client.connect_to_streamable_http_server(server_url=url)
-            clients.append(client)
+        try:
+            for url in urls:
+                client = MCPClient()
+                await client.connect_to_streamable_http_server(server_url=url)
+                clients.append(client)
+        except BaseException:
+            await asyncio.gather(*(client.cleanup() for client in clients),
+                                 return_exceptions=True)
+            raise
         return cls(clients)
 
     async def call_handler(self, task: MCPCallTask) -> TaskStatus:
@@ -48,12 +53,24 @@ class MCPWorker(Worker):
         task.result_tools = result_tools
         return TaskStatus.SUCCESS
 
-    def shutdown(self):
-        loop = asyncio.get_event_loop()
-        for mcp_client in self.mcp_clients:
-            if loop.is_running():
-                asyncio.run_coroutine_threadsafe(mcp_client.cleanup(), loop)
-            else:
-                loop.run_until_complete(mcp_client.cleanup())
+    async def async_shutdown(self) -> None:
+        await asyncio.gather(*(client.cleanup() for client in self.mcp_clients))
+
+    def shutdown(self) -> None:
+        loop = next((client.loop
+                     for client in self.mcp_clients if client.loop is not None),
+                    None)
+        if loop is None:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                asyncio.run(self.async_shutdown())
+                return
+        if loop.is_closed():
+            return
+        if loop.is_running():
+            asyncio.run_coroutine_threadsafe(self.async_shutdown(), loop)
+        else:
+            loop.run_until_complete(self.async_shutdown())
 
     task_handlers = {MCPListTask: list_handler, MCPCallTask: call_handler}

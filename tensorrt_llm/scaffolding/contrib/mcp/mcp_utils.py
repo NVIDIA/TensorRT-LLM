@@ -1,10 +1,13 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-License-Identifier: Apache-2.0
+
 import asyncio
-from contextlib import AsyncExitStack
 from typing import Optional
 
 from dotenv import load_dotenv
 from mcp import ClientSession
-from mcp.client.streamable_http import streamablehttp_client
+
+from tensorrt_llm.scaffolding.mcp_client import open_mcp_session
 
 load_dotenv()  # load environment variables from .env
 
@@ -12,9 +15,15 @@ load_dotenv()  # load environment variables from .env
 class MCPClient:
 
     def __init__(self):
-        # Initialize session and client objects
         self.session: Optional[ClientSession] = None
-        self.exit_stack = AsyncExitStack()
+        self._session_task: asyncio.Task[None] | None = None
+        self._close = asyncio.Event()
+
+    @property
+    def loop(self) -> asyncio.AbstractEventLoop | None:
+        if self._session_task is None:
+            return None
+        return self._session_task.get_loop()
 
     async def list_tools(self):
         response = await self.session.list_tools()
@@ -26,20 +35,47 @@ class MCPClient:
 
     async def connect_to_streamable_http_server(self, server_url: str) -> None:
         """Connect to an MCP server using Streamable HTTP transport."""
-        streams_context = streamablehttp_client(url=server_url)
-        read_stream, write_stream, _ = await self.exit_stack.enter_async_context(
-            streams_context)
+        if self._session_task is not None and not self._session_task.done():
+            raise RuntimeError("MCP client already has an active session")
+        self._close = asyncio.Event()
+        ready = asyncio.get_running_loop().create_future()
 
-        session_context = ClientSession(read_stream, write_stream)
-        self.session = await self.exit_stack.enter_async_context(session_context
-                                                                 )
+        async def run_session() -> None:
+            # Enter and exit the MCP transport's cancel scopes in the same task.
+            async with open_mcp_session(server_url) as session:
+                self.session = session
+                ready.set_result(None)
+                try:
+                    await self._close.wait()
+                finally:
+                    self.session = None
 
-        # Initialize session
-        await self.session.initialize()
+        task = asyncio.create_task(run_session())
+        self._session_task = task
+        try:
+            await asyncio.wait((ready, task),
+                               return_when=asyncio.FIRST_COMPLETED)
+            if task.done():
+                task.result()
+        except BaseException:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self._session_task = None
+            raise
 
-    async def cleanup(self):
-        """Properly clean up all registered async resources."""
-        await self.exit_stack.aclose()
+    async def cleanup(self) -> None:
+        """Close the MCP session on its owning event loop."""
+        task = self._session_task
+        if task is None or task.cancelled():
+            return
+        if task.done():
+            task.result()
+            return
+        if task.get_loop() is not asyncio.get_running_loop():
+            raise RuntimeError("MCP cleanup must run on the session event loop")
+        self._close.set()
+        await asyncio.wait((task, ))
+        task.result()
 
 
 async def main():
