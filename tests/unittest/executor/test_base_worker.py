@@ -2151,3 +2151,37 @@ def test_enqueue_wraps_invalid_disaggregated_params_as_request_error() -> None:
     assert gen_item.request.request_type == RequestType.REQUEST_TYPE_GENERATION_ONLY
     assert gen_item.request.context_phase_params is not None
     assert gen_item.request.context_phase_params.req_id == 7
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("disagg_id", "num_sequences", "source_id"),
+    [(0, 1, 101), (None, 1, 101), (0, 2, 0)],
+    ids=["zero_single", "unset_single", "zero_family"],
+)
+def test_generation_phase_source_uses_ctx_for_single_zero(
+        disagg_id: int | None, num_sequences: int, source_id: int) -> None:
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    worker, queue = _make_disagg_worker(kv_cache_transceiver=object())
+    params = DisaggregatedParams(
+        request_type="generation_only",
+        disagg_request_id=disagg_id,
+        ctx_request_id=101,
+        schedule_style=base_worker.DisaggScheduleStyle.CONTEXT_FIRST,
+    )
+    request = GenerationRequest(
+        prompt_token_ids=[1, 2],
+        sampling_params=SamplingParams(max_tokens=4,
+                                       end_id=2,
+                                       n=num_sequences,
+                                       top_k=2),
+        disaggregated_params=params,
+    )
+
+    assert worker.submit(request) is not None
+    item = queue.request_queue.get_nowait()
+    assert item.request.context_phase_params.req_id == source_id
+    assert item.request.disagg_request_id == disagg_id
+    assert params.disagg_request_id == disagg_id
+    assert len(item.child_req_ids or ()) == num_sequences - 1

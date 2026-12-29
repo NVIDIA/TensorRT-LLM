@@ -813,7 +813,20 @@ class BaseWorker(GenerationExecutor):
                     raise RequestError(
                         "disagg_request_id must be a non-negative integer")
                 if request_type == tllm.RequestType.REQUEST_TYPE_GENERATION_ONLY:
-                    context_phase_params = request.disaggregated_params.get_context_phase_params(
+                    phase_params = request.disaggregated_params
+                    if (disagg_request_id == 0
+                            and phase_params.ctx_request_id is not None
+                            and max([
+                                request.sampling_params.n,
+                                request.sampling_params.best_of or 1,
+                                *(request.sampling_params.beam_width_array or
+                                  ())
+                            ]) == 1):
+                        # Keep zero for admission; the single receive reads its
+                        # context source from the phase parameters.
+                        phase_params = dataclasses.replace(
+                            phase_params, disagg_request_id=None)
+                    context_phase_params = phase_params.get_context_phase_params(
                     )
                     if (request.prompt_embeds is not None
                             and request.prompt_embeds.embeds is not None):
