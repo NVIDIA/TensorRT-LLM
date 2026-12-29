@@ -52,6 +52,17 @@ class _ResponseStream:
     terminal: bool = False
 
 
+def _put_stream_response(queue: AsyncQueue, response: RPCResponse) -> None:
+    try:
+        queue.sync_q.put(response)
+    except AsyncQueue.EventLoopShutdownError:
+        # put() already appended the frame. An open loop can be paused
+        # between run_until_complete calls, so only retry the notification.
+        loop = queue.sync_q.loop
+        if not loop.is_closed():
+            loop.call_soon_threadsafe(queue.notify)
+
+
 class RemoteCall:
     """Helper class to enable chained remote call syntax like client.method().remote()"""
 
@@ -275,7 +286,7 @@ class RPCClient:
                 if response.stream_status == 'data':
                     # Transfer ownership before the consumer can detach.
                     stream.received += 1
-                    queue.sync_q.put(response)
+                    _put_stream_response(queue, response)
                     return
                 stream.terminal = terminal
             else:
@@ -288,7 +299,7 @@ class RPCClient:
             return
         try:
             if queue is not None:
-                queue.sync_q.put(response)
+                _put_stream_response(queue, response)
         finally:
             if terminal and end is not None:
                 end.set()
@@ -829,7 +840,8 @@ class RPCClient:
             return
         stream.terminal = True
         try:
-            queue.sync_q.put(
+            _put_stream_response(
+                queue,
                 RPCResponse(request_id,
                             result=None,
                             error=error,

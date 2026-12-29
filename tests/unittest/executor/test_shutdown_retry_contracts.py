@@ -252,6 +252,10 @@ class _Comm:
         return value
 
 
+class _RpcCleanupError(RuntimeError):
+    pass
+
+
 def _rpc_worker(comm):
     cls = _extract_class(
         _ROOT / "tensorrt_llm/executor/rpc_worker.py",
@@ -259,7 +263,7 @@ def _rpc_worker(comm):
         {"shutdown", "_shutdown", "_cleanup_collectively", "commit_shutdown", "_on_rpc_response"},
         {
             "Base": _BaseWorker,
-            "RpcCleanupError": RuntimeError,
+            "RpcCleanupError": _RpcCleanupError,
             "mpi_rank": lambda: 0,
             "mpi_comm": lambda: comm,
             "logger_debug": lambda *args, **kwargs: None,
@@ -287,8 +291,10 @@ def test_rpc_cleanup_retry_and_commit_are_rank_aligned_and_idempotent():
     worker = _rpc_worker(comm)
     worker.base_outcomes = [RuntimeError("local failure"), None]
 
-    with pytest.raises(RuntimeError, match="local failure"):
+    with pytest.raises(_RpcCleanupError, match="local failure"):
         worker.shutdown()
+    worker._on_rpc_response("shutdown", False)
+    assert worker._rpc_failure is None and not worker.shutdown_event.is_set()
     assert worker._rpc_shutdown_state == "retryable"
     assert comm.broadcasts == []
 
@@ -303,6 +309,17 @@ def test_rpc_cleanup_retry_and_commit_are_rank_aligned_and_idempotent():
     assert not worker.shutdown_event.is_set()
 
     worker._on_rpc_response("commit_shutdown", True)
+    assert worker.shutdown_event.is_set()
+
+
+def test_rpc_failed_cleanup_vote_stops_rank_zero_after_reply():
+    failure = RuntimeError("lost collective")
+    worker = _rpc_worker(Mock(allgather=Mock(side_effect=failure)))
+    worker.base_outcomes = [None]
+    with pytest.raises(RuntimeError, match="lost collective"):
+        worker.shutdown()
+    assert worker._rpc_failure is failure and not worker.shutdown_event.is_set()
+    worker._on_rpc_response("shutdown", False)
     assert worker.shutdown_event.is_set()
 
 

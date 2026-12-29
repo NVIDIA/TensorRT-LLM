@@ -1034,6 +1034,31 @@ class TestRpcAsync:
             consumed.set()
         assert await asyncio.to_thread(stream_end.wait, 5)
 
+    def test_stream_end_wakes_paused_loop(self, monkeypatch):
+        loop = asyncio.new_event_loop()
+        resume, end = threading.Event(), threading.Event()
+        send = self.client._client_socket.put_async
+
+        async def delayed_send(request):
+            assert resume.wait(5)
+            await send(request)
+
+        monkeypatch.setattr(self.client._client_socket, "put_async",
+                            delayed_send)
+        stream = self.client.streaming_range(0).remote_streaming(stream_end=end)
+        try:
+            # Run until the consumer is waiting. Deliver the entire stream
+            # while its event loop is stopped but still open.
+            pending = loop.create_task(anext(stream, None))
+            loop.call_soon(loop.stop)
+            loop.run_forever()
+            resume.set()
+            assert end.wait(5)
+            assert loop.run_until_complete(asyncio.wait_for(pending, 2)) is None
+        finally:
+            resume.set()
+            loop.close()
+
     def test_concurrent_close_stops_reader_before_join(self, monkeypatch):
         # Suspend the first closer as soon as it releases the admission lock.
         client = self.client

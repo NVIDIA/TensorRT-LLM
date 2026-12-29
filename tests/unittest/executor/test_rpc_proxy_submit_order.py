@@ -516,6 +516,29 @@ def test_rpc_startup_failure_preserves_only_healthy_sessions(monkeypatch, failur
         session.release_exit_joins.assert_called_once()
 
 
+def test_remote_collective_rejected_before_dispatch(monkeypatch):
+    from tensorrt_llm._torch.pyexecutor import forward_hot_reload
+    from tensorrt_llm.llmapi.engine_client import rpc_proxy, rpc_proxy_mixin
+
+    monkeypatch.setattr(rpc_proxy, "get_spawn_proxy_process_env", lambda: False)
+    monkeypatch.setattr(
+        forward_hot_reload, "propagate_startup_environment", lambda args, **kw: args
+    )
+    client = Mock()
+    monkeypatch.setattr(rpc_proxy_mixin, "RPCClient", lambda *args, **kw: client)
+    session = Mock(spec=rpc_proxy.mpi.RemoteMpiCommSessionClient, n_workers=1)
+    args = types.SimpleNamespace(
+        moe_config=types.SimpleNamespace(load_balancer=types.SimpleNamespace(mode="adaptive"))
+    )
+    with pytest.raises(ValueError, match="Collective RPC shutdown requires"):
+        GenerationExecutorRpcProxy({"llm_args": args}, mpi_session=session)
+    client._control_future.assert_not_called()
+    client.close.assert_called_once()
+    session.submit.assert_not_called()
+    session.shutdown.assert_not_called()
+    session.release_exit_joins.assert_not_called()
+
+
 @pytest.mark.parametrize("failure", ["setup", "transport", "worker"])
 def test_remote_session_survives_only_delivered_setup_error(monkeypatch, failure):
     from tensorrt_llm.llmapi.engine_client import rpc_proxy, rpc_proxy_mixin

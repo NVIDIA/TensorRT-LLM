@@ -92,6 +92,22 @@ def test_response_metrics_are_deserialized_only_when_requested(
 
 
 @pytest.mark.cpu_only
+def test_abort_request_keeps_engine_during_cancellation():
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker._client_id_to_request_id = {1: 7}
+    engine = worker.engine = MagicMock()
+
+    def detach():
+        worker.engine = None
+        return True
+
+    engine._can_enqueue_cancellation.side_effect = detach
+    worker.abort_request(1)
+    engine.cancel_request.assert_called_once_with(7)
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("collective", [False, True])
 def test_shutdown_stops_response_thread_with_admission_closed(collective):
     """Checkpoint admission does not control ownership of the response thread."""
@@ -1396,6 +1412,7 @@ def test_rpc_submit_rejects_prompt_adapters_before_dispatch(
             sampling_params=SamplingParams(max_tokens=1))
     peer_result = object()
     proxy = MagicMock(_results={8: peer_result},
+                      _fatal_error=None,
                       _handle_background_error=None,
                       doing_shutdown=False)
     proxy._get_next_client_id.return_value = 7
