@@ -1287,6 +1287,7 @@ class BaseWorker(GenerationExecutor):
             prepared_ranks = []
             errors = []
             local_error = None
+            interrupted = False
             abort_sent = False
             commit_ranks = []
             commit_sent_early = False
@@ -1499,6 +1500,12 @@ class BaseWorker(GenerationExecutor):
                 local_error = (f"rank 0 '{action}' failed: {exc}\n"
                                f"{traceback.format_exc()}")
                 logger.error(f"_multi_rank_sleep_wakeup: {local_error}")
+            except BaseException:
+                # Peers can acknowledge COMMIT even if rank zero lost confirmation.
+                if commit_sent_early or local_commit_started:
+                    interrupted = True
+                    local_error = f"rank 0 '{action}' interrupted"
+                raise
             finally:
                 if local_error:
                     errors.append(local_error)
@@ -1520,7 +1527,8 @@ class BaseWorker(GenerationExecutor):
                         "\n".join(errors))
                     if commit_sent_early or local_commit_started or abort_incomplete:
                         self._fail_stop_divergent_sleep_wakeup(operation_error)
-                    raise operation_error
+                    if not interrupted:
+                        raise operation_error
 
     def _fail_stop_divergent_sleep_wakeup(self, error: RuntimeError) -> None:
         """Stop every rank after a sleep/wakeup operation may have diverged."""

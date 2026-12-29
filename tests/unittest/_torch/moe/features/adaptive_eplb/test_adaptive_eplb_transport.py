@@ -9,6 +9,7 @@ import threading
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -443,6 +444,29 @@ def test_migration_reports_interrupt_before_leaving_peers(monkeypatch, fault, fa
     else:
         assert local == "KeyboardInterrupt: formatting" and "rank 1:" in peer
     assert [len(v) for v in pair.votes] == [votes, votes]
+
+
+@pytest.mark.parametrize("report", [1, 3], ids=["planning", "final"])
+@pytest.mark.parametrize(
+    "pending, error_type", [(True, OSError), (False, OSError), (True, KeyboardInterrupt)]
+)
+def test_migration_report_failure_preserves_cancellation(
+    report: int, pending: bool, error_type: type[BaseException]
+) -> None:
+    error = error_type("report")
+    interrupt = KeyboardInterrupt("local") if pending else None
+    comm = _Comm({report: Mock(side_effect=error)})
+    transport, _ = _transport(comm)
+    if report == 3 and interrupt is not None:
+        transport.map_layer = Mock(side_effect=interrupt)
+    failure = interrupt if report == 1 else None
+    expected = interrupt if interrupt is not None and isinstance(error, Exception) else error
+    with pytest.raises(type(expected)) as caught:
+        migrate_backend_weights(_backends([0]), transport, CPU, failure)
+    assert caught.value is expected
+    if expected is interrupt:
+        assert caught.value.__cause__ is error
+    assert comm.calls == report
 
 
 def test_every_engine_of_a_process_copies_on_one_stream_per_device(monkeypatch):

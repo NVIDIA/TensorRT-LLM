@@ -131,16 +131,20 @@ def test_group_sharded_verify_requires_confirmation(monkeypatch, outcome):
     confirm.assert_called_once_with(error)
 
 
-@pytest.mark.parametrize("local_ready, accepted", [(True, True), (True, False), (False, False)])
-def test_dspark_keeps_initial_subgroup_decision_on_refit(monkeypatch, local_ready, accepted):
+@pytest.mark.parametrize(
+    "tp_size, mpi_disabled, accepted",
+    [(8, False, False), (8, True, False), (4, False, False), (4, False, True)],
+)
+def test_dspark_keeps_initial_head_on_refit(monkeypatch, tp_size, mpi_disabled, accepted):
     from tensorrt_llm._torch.modules.embedding import LMHead
     from tensorrt_llm._torch.speculative.dspark import DSv4DSparkWorker
 
+    monkeypatch.setattr(tllm_utils, "mpi_disabled", lambda: mpi_disabled)
     mapping = Mapping(
-        world_size=8,
+        world_size=tp_size,
         rank=0,
         gpus_per_node=4,
-        tp_size=8,
+        tp_size=tp_size,
         enable_attention_dp=True,
         enable_lm_head_tp_in_adp=True,
     )
@@ -160,18 +164,57 @@ def test_dspark_keeps_initial_subgroup_decision_on_refit(monkeypatch, local_read
     worker._vocab_sharded_sampling_prepared = False
     monkeypatch.setattr(worker, "_can_capture_fused_target_gumbel", lambda head: False)
     group = Mock(spec=gss.GroupShardedVerify, buffers=Mock())
-    create = Mock(return_value=group if local_ready else None)
+    create = Mock(return_value=group if accepted or tp_size == 8 else None)
     monkeypatch.setattr(gss.GroupShardedVerify, "create", create)
-    vote = Mock()
-    vote.decide.return_value = int(accepted)
-    for_tp = Mock(return_value=vote)
+    for_tp = Mock()
     monkeypatch.setattr(gss._PeerVote, "for_tp", for_tp)
 
     worker.prepare_vocab_sharded_sampling(head)
     worker.prepare_vocab_sharded_sampling(head)  # Refit keeps the first decision.
     assert worker.samples_from_vocab_shards is accepted
     assert worker._vocab_sharded_sampler is (group if accepted else None)
-    for_tp.assert_called_once_with(mapping)
-    vote.decide.assert_called_once_with(int(local_ready), None)
-    create.assert_called_once()
-    assert group.buffers.abort.call_args_list == ([call()] if local_ready and not accepted else [])
+    assert worker._vocab_sharded_sampling_prepared
+    for_tp.assert_not_called()
+    assert create.call_count == int(tp_size == 4)
+
+
+def test_dspark_draft_declines_split_on_load_and_refit(monkeypatch):
+    from tensorrt_llm._torch.speculative.group_sharded_draft_head import GroupShardedDraftHead
+
+    mapping = Mapping(
+        world_size=8,
+        rank=4,
+        gpus_per_node=4,
+        tp_size=8,
+        enable_attention_dp=True,
+        enable_lm_head_tp_in_adp=True,
+    )
+    create = Mock()
+    monkeypatch.setattr(gss.PeerBuffers, "create", create)
+    for _ in range(2):
+        assert GroupShardedDraftHead.create(mapping, 16384, 64, 8) is None
+    create.assert_not_called()
+
+
+def test_group_counts_use_logical_tp_ranks(monkeypatch):
+    import tensorrt_llm.mapping as mapping_module
+    from tensorrt_llm._torch import cute_dsl_utils
+
+    monkeypatch.setattr(mapping_module, "mpi_disabled", lambda: False)
+    mapping = mapping_module.MpiTopology(
+        world_size=4, rank=5, mpi_rank_offset=4, tp_size=4, gpus_per_node=4
+    )
+    weight = torch.empty((8, 4), dtype=torch.bfloat16)
+    buffers = Mock(local_ptr=0, peer_ptrs=[0] * 4)
+    buffers.confirm.return_value = None
+    create = Mock(return_value=buffers)
+    monkeypatch.setattr(gss.PeerBuffers, "create", create)
+    monkeypatch.setattr(cute_dsl_utils, "IS_CUTLASS_DSL_AVAILABLE", False)
+    monkeypatch.setattr(gss, "_wrap", lambda *args: [None])
+    monkeypatch.setattr(gss, "torch", Mock(bfloat16=torch.bfloat16))
+    group = gss.GroupShardedVerify.create(mapping, weight, 4, 2)
+    assert create.call_args.args[0] is mapping
+    assert group is not None and group.first_dp_rank == 0
+    assert group.supports(2, [2] * 4)
+    assert not group.supports(2, [2, 2, 1, 2])
+    assert not group.supports(2, [2] * 3)

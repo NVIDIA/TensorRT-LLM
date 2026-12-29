@@ -985,7 +985,7 @@ def test_gqa_rows32_honors_explicit_splitk_max_rows(
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("failure", ["oom", "transport", "rollback"])
+@pytest.mark.parametrize("failure", ["oom", "transport", "rollback", "vote", "post-launch"])
 def test_tpsum_lamport_preparation_failure(monkeypatch, failure):
     """Vote on a local OOM. Never vote again after a terminal transport or rollback failure."""
     import contextlib
@@ -993,6 +993,7 @@ def test_tpsum_lamport_preparation_failure(monkeypatch, failure):
 
     import torch.distributed as dist
 
+    from tensorrt_llm._errors import RuntimeInitError
     from tensorrt_llm._torch.distributed import initialization as dist_init
     from tensorrt_llm._torch.distributed.communicator import Distributed
     from tensorrt_llm._torch.distributed.mnnvl_memory import (
@@ -1000,54 +1001,62 @@ def test_tpsum_lamport_preparation_failure(monkeypatch, failure):
         MnnvlRollbackError,
         _transport_failed,
     )
+    from tensorrt_llm._torch.distributed.peer_buffers import _READY, _UNSAFE
 
     world = 4
-    barrier = threading.Barrier(world)
+    barrier = threading.Barrier(world, timeout=5)
+    pg = object()
+    builds = []
+    retained = []
+    monkeypatch.setattr(M._TEP_FINAR, "_retained_targets", retained)
     shared_slots: list = [None] * world
     vote_calls = []
     op_calls = []
     allgather_calls = []
 
-    class _FakeDistComm:
-        def __init__(self, rank: int):
-            self._rank = rank
-
-        def tp_allgather(self, val):
-            vote_calls.append((self._rank, val))
-            shared_slots[self._rank] = val
-            barrier.wait()
-            snap = list(shared_slots)
-            barrier.wait()
-            return snap
+    def all_reduce(t, op, group):
+        assert group is pg and op == dist.ReduceOp.MIN and t.device.type == "cpu"
+        shared_slots[tl.rank] = t.item()
+        vote_calls.append((tl.rank, t.item()))
+        barrier.wait()
+        result = min(shared_slots)
+        barrier.wait()
+        if failure == "vote" and len(vote_calls) == 2 * world:
+            raise RuntimeError("host transport failure")
+        t.fill_(result)
 
     tl = threading.local()
 
     class _FakeOp:
         workspace_bytes = 1024
+        mnnvl_mem = None
 
         def __call__(self, x, out=None):
             op_calls.append(tl.rank)
-            return x if out is None else out
+            if tl.rank == 2:
+                raise RuntimeError("launch failed")
+            return out.zero_()
 
     orig_empty_like = torch.empty_like
     orig_randn = torch.randn
     orig_generator = torch.Generator
 
     def _oom_on_rank2(tensor, *a, **kw):
-        if getattr(tl, "rank", None) == 2:
-            raise RuntimeError("CUDA out of memory")
+        if failure == "oom" and getattr(tl, "rank", None) == 2:
+            raise torch.OutOfMemoryError("CUDA out of memory")
         return orig_empty_like(tensor, *a, **kw)
 
     monkeypatch.setenv(M.TEP_TPSUM_LAMPORT_ENV, "1")
     monkeypatch.setattr(M, "_TEP_TPSUM_CHECK_ROWS", (4,))
+    if failure == "post-launch":
+        monkeypatch.setattr(M._TEP_FINAR, "tp_sum_reference", lambda xs: torch.zeros_like(xs[0]))
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d=None: (10, 3))
-    monkeypatch.setattr(
-        Distributed, "get", staticmethod(lambda mapping: _FakeDistComm(mapping.tp_rank))
-    )
+    monkeypatch.setattr(Distributed, "get", staticmethod(lambda mapping: SimpleNamespace()))
     monkeypatch.setattr(dist_init, "ensure_cutedsl_torch_distributed", lambda w: None)
-    monkeypatch.setattr(dist, "is_initialized", lambda: True)
-    monkeypatch.setattr(dist, "get_world_size", lambda: world)
-    monkeypatch.setattr(dist, "get_rank", lambda: tl.rank)
+    monkeypatch.setattr(dist, "get_world_size", lambda group: world)
+    monkeypatch.setattr(dist, "get_rank", lambda group: tl.rank)
+    monkeypatch.setattr(dist, "all_reduce", all_reduce)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda dev: None)
     monkeypatch.setattr(dist, "all_gather", lambda out, x: allgather_calls.append(tl.rank))
     monkeypatch.setattr(torch.cuda, "device", lambda _d: contextlib.nullcontext())
     monkeypatch.setattr(torch, "Generator", lambda device=None: orig_generator(device="cpu"))
@@ -1056,6 +1065,7 @@ def test_tpsum_lamport_preparation_failure(monkeypatch, failure):
     )
 
     def build(*args, **kwargs):
+        builds.append(tl.rank)
         if failure == "transport":
             raise RuntimeError("wrapped transport failure") from MnnvlCollectiveError("failed")
         if failure == "rollback":
@@ -1078,7 +1088,7 @@ def test_tpsum_lamport_preparation_failure(monkeypatch, failure):
                 attn_tp_size=world,
                 hidden=M._TEP_FINAR.HIDDEN,
                 mapping=SimpleNamespace(
-                    tp_size=world, tp_rank=r, rank=r, is_multi_node=lambda: False
+                    tp_size=world, tp_rank=r, rank=r, is_multi_node=lambda: False, tp_group_pg=pg
                 ),
             )
             results[r] = M._tep_tpsum_build(core, SimpleNamespace(type="cuda"))
@@ -1092,21 +1102,72 @@ def test_tpsum_lamport_preparation_failure(monkeypatch, failure):
         t.join(timeout=10)
         assert not t.is_alive(), "rank deadlocked during _tep_tpsum_build"
 
+    # Each rank reserves a host slot, then votes on its reference inputs.
+    assert len(vote_calls) == (3 if failure == "post-launch" else 2) * world
+    assert sorted(builds) == ([] if failure in ("oom", "vote") else list(range(world)))
     if failure == "oom":
         assert errors == []
         assert results == [None] * world
-        assert len(vote_calls) == world
-        assert any(r == 2 and "CUDA out of memory" in v for r, v in vote_calls)
+        assert (2, 0) in vote_calls
     else:
         assert sorted(r for r, _ in errors) == list(range(world))
-        assert all(failure in str(exc) for _, exc in errors)
         if failure == "transport":
             assert all(_transport_failed(exc) for _, exc in errors)
-        else:
+        elif failure == "rollback":
             assert all(isinstance(exc, MnnvlRollbackError) for _, exc in errors)
-        assert vote_calls == []
-    assert op_calls == []
+        else:
+            assert all(isinstance(exc, RuntimeInitError) for _, exc in errors)
+            assert len(retained) == world
+    if failure == "post-launch":
+        assert sorted(op_calls) == list(range(world))
+        assert [(r, v) for r, v in vote_calls if v == _UNSAFE] == [(2, _UNSAFE)]
+    else:
+        assert op_calls == []
+    assert all(status in (_READY, 0, _UNSAFE) for _, status in vote_calls)
     assert allgather_calls == []
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("fault", ["root", "broadcast", "client"])
+def test_tpsum_lamport_store_refusal(monkeypatch, fault):
+    """Only the broadcast root refusal permits fallback without further communication."""
+    from unittest.mock import Mock
+
+    from tensorrt_llm._torch.distributed import initialization as init
+    from tensorrt_llm._torch.distributed.peer_buffers import _PeerVote
+
+    monkeypatch.setenv(M.TEP_TPSUM_LAMPORT_ENV, "1")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev: (10, 3))
+    comm = Mock()
+    if fault == "broadcast":
+        comm.bcast.side_effect = RuntimeError("broadcast")
+    elif fault == "client":
+        comm.bcast.return_value = ("localhost", 1, False, None)
+    else:
+        comm.bcast.side_effect = lambda payload, root: payload
+    monkeypatch.setattr(init.dist, "TCPStore", Mock(side_effect=RuntimeError(fault)))
+
+    def bootstrap(world):
+        init._create_mpi_tcp_store(
+            comm, int(fault == "client"), world, tag="test", resolve_host=lambda: "localhost"
+        )
+
+    monkeypatch.setattr(init, "ensure_cutedsl_torch_distributed", bootstrap)
+    vote = Mock()
+    monkeypatch.setattr(_PeerVote, "for_tp", vote)
+    core = SimpleNamespace(
+        tep_fast=True,
+        one_rank=False,
+        hidden=M._TEP_FINAR.HIDDEN,
+        mapping=SimpleNamespace(tp_rank=0, is_multi_node=lambda: False),
+    )
+    if fault == "root":
+        assert M._tep_tpsum_build(core, torch.device("cuda")) is None
+    else:
+        with pytest.raises(RuntimeError, match=fault):
+            M._tep_tpsum_build(core, torch.device("cuda"))
+    comm.bcast.assert_called_once()
+    vote.assert_not_called()
 
 
 @pytest.mark.cpu_only

@@ -646,6 +646,18 @@ class TPKeyExchange:
         self._pdl = get_env_enable_pdl()
 
     @staticmethod
+    def is_supported(mapping: Mapping) -> bool:
+        from tensorrt_llm._utils import mpi_disabled
+
+        return (
+            mapping.tp_size in (2, 4, 8, 16)
+            and not mapping.enable_attention_dp
+            and not mapping.has_pp()
+            and mapping.cp_size == 1
+            and not mpi_disabled()
+        )
+
+    @staticmethod
     def buffer_bytes(nranks: int, num_channels: int, max_rows: int) -> int:
         return num_channels * 2 * nranks * 2 * max_rows * 8
 
@@ -670,16 +682,14 @@ class TPKeyExchange:
         """Collective over the TP group; None where peer memory is unavailable (caller keeps NCCL).
 
         ``max_rows``: the most keys one launch takes, rounded up to a power of two (at least 512)."""
-        if (
-            mapping.tp_size not in (2, 4, 8, 16)
-            or mapping.enable_attention_dp
-            or mapping.has_pp()
-            or mapping.cp_size > 1
-        ):
+        if not cls.is_supported(mapping):
+            return None
+        if _cache_error is not None:
+            _PeerBuffers.create(mapping, 0, error=_cache_error)
             return None
         max_rows = max(_MIN_MAX_ROWS, triton.next_power_of_2(max_rows))
         buffers = _PeerBuffers.create(
-            mapping, cls.buffer_bytes(mapping.tp_size, num_channels, max_rows), error=_cache_error
+            mapping, cls.buffer_bytes(mapping.tp_size, num_channels, max_rows)
         )
         if buffers is None:
             return None
@@ -1484,8 +1494,8 @@ class TPGroupExchange:
         from tensorrt_llm._utils import mpi_disabled
 
         return (
-            mapping.tp_size % group_size == 0
-            and group_size in (2, 4, 8)
+            group_size in (2, 4, 8)
+            and mapping.tp_size % group_size == 0
             and not mapping.enable_attention_dp
             and not mapping.has_pp()
             and mapping.cp_size == 1
@@ -1515,12 +1525,13 @@ class TPGroupExchange:
         ``gather_head_dim``: head dim (bytes) of the in-kernel all-gathers (rope_gather_args), 0 without them."""
         if not cls.is_supported(mapping, group_size):
             return None
+        fill = LAMPORT_EMPTY & 0xFF
+        if _cache_error is not None:
+            _PeerBuffers.create(mapping, 0, fill=fill, error=_cache_error)
+            return None
         max_words = max_bytes // 4
         buffers = _PeerBuffers.create(
-            mapping,
-            cls.buffer_bytes(group_size, max_words, num_channels),
-            fill=LAMPORT_EMPTY & 0xFF,
-            error=_cache_error,
+            mapping, cls.buffer_bytes(group_size, max_words, num_channels), fill=fill
         )
         if buffers is None:
             return None
@@ -1892,13 +1903,11 @@ def _cached_workspace(
             entry = _CacheEntry()
             cache[key] = entry
         except BaseException as exc:
-            # An unsupported layout can return locally without entering the probe.
             create(*args, _cache_error=exc)
             if not isinstance(exc, Exception):
                 raise
             return None
         entry.value = create(*args)
-        return entry.value
     except BaseException:
         # An uncommitted slot never contains a usable workspace.
         try:
@@ -1906,6 +1915,7 @@ def _cached_workspace(
         except MemoryError:
             pass
         raise
+    return entry.value
 
 
 _GROUP_EXCHANGES: dict[tuple, _CacheEntry[TPGroupExchange]] = {}
@@ -1931,6 +1941,8 @@ def get_tp_group_exchange(
     """The TP subgroup exchange, created by the first call (collective over the TP group, not during graph capture)
     with these sizes and channels; later calls with the same group, channel count and in-kernel gather head dim
     return it as created (each call checks its payload against the sizes it was created with)."""
+    if not TPGroupExchange.is_supported(mapping, group_size):
+        return None
     key = (
         tuple(mapping.tp_group),
         mapping.tp_rank,
@@ -1962,6 +1974,8 @@ def create_tp_key_exchange(
     """Build the TP group's exchange for launches of up to ``max_rows`` keys (collective: every rank of the group
     calls it in step, outside CUDA-graph capture); None where unsupported, then on every rank of the group. A
     second call returns the first one's. ``fast_gumbel``, ``argmax_row_split``: see TPKeyExchange."""
+    if not TPKeyExchange.is_supported(mapping):
+        return None
     key = (
         tuple(mapping.tp_group),
         mapping.tp_rank,

@@ -46,7 +46,7 @@ from tensorrt_llm._errors import RuntimeInitError
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
-from ..distributed.peer_buffers import PeerBuffers, PeerTransport, _PeerVote
+from ..distributed.peer_buffers import _READY, _UNSAFE, PeerBuffers, PeerTransport, _PeerVote
 from ..pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
 from .sharded_sampling import prefer_argmax
 
@@ -519,18 +519,18 @@ def _confirm_group_setup(
     ready: bool,
     error: BaseException | None = None,
 ) -> bool:
-    """Publish only after the whole TP group agrees. A missing subgroup already rolled back."""
+    """Confirm a full TP candidate. Its buffers use the same TP group for rollback."""
     try:
-        status = vote.decide(-1 if error is not None else int(ready), error)
+        status = vote.decide(_UNSAFE if error is not None else _READY if ready else 0, error)
         if status < 0:
             if error is not None and not isinstance(error, Exception):
                 raise error
             raise RuntimeInitError("Failed to validate sharded head buffers") from error
-        if not status and group is not None:
+        if status != _READY and group is not None:
             group.buffers.abort()
-        return bool(status)
+        return status == _READY
     except BaseException as exc:
-        # The load owner must tear down the workers after a failed vote or subgroup rollback.
+        # The load owner must tear down the workers after a failed vote or rollback.
         if group is not None:
             group.buffers.quarantine()
         if isinstance(exc, Exception) and not isinstance(exc, RuntimeInitError):
@@ -552,7 +552,7 @@ class GroupShardedVerify:
         self.sm103_argmax_rows = 0
         self.group_size = group.tp_size
         self.rank = group.tp_rank
-        self.first_dp_rank = group.rank - group.tp_rank
+        self.first_dp_rank = group.pp_rank * group.tp_size
         self.vocab, self.hidden = weight.shape
         self.max_rows = max_rows
         self.local_vocab = self.vocab // self.group_size
@@ -707,7 +707,7 @@ class GroupShardedVerify:
         if not 0 < rows <= self.max_rows or all_rank_rows is None:
             return False
         members = all_rank_rows[self.first_dp_rank : self.first_dp_rank + self.group_size]
-        return all(count == rows for count in members)
+        return len(members) == self.group_size and all(count == rows for count in members)
 
     def logits(
         self,

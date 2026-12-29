@@ -42,7 +42,7 @@ from tensorrt_llm.mapping import Mapping
 from .mnnvl_memory import MnnvlRollbackError, _transport_failed
 
 if TYPE_CHECKING:
-    from .mnnvl_memory import TpMnnvlMemory
+    from .mnnvl_memory import MnnvlMemory, TpMnnvlMemory
 
 # If a GPU write or peer import may still be live, do not run the owner's
 # destructor. Only process teardown is safe in this case.
@@ -63,6 +63,7 @@ _UNSAFE = -1
 _READY = 2**31 - 1
 _READY_BYTES = struct.pack("=i", _READY)
 _UNSAFE_BYTES = struct.pack("=i", _UNSAFE)
+_ONE_BYTES = struct.pack("=i", 1)
 _FAILED_SLOT = np.full(1, _UNSAFE, dtype=np.int32)
 _FAILED_BYTES = memoryview(_FAILED_SLOT).cast("B")
 
@@ -175,6 +176,9 @@ class _PeerVote:
             return _UNSAFE
         if self.size <= 256:
             return self._bytes[0 if sys.byteorder == "little" else -1]
+        # Some callers use 1 for success, even when refusal ranks span multiple bytes.
+        if self._bytes == _ONE_BYTES:
+            return 1
         try:
             return int.from_bytes(self._bytes, sys.byteorder)
         except MemoryError:
@@ -182,6 +186,11 @@ class _PeerVote:
             return 0
 
     def gather(self, fields: Sequence[int]) -> np.ndarray:
+        rows = self._gather(fields)
+        assert rows is not None
+        return rows
+
+    def _gather(self, fields: Sequence[int], *, allow_refusal: bool = False) -> np.ndarray | None:
         """Allocate all storage before any participant enters the gather."""
         error = src = dst = send = recv = None
         try:
@@ -193,14 +202,18 @@ class _PeerVote:
                     recv = torch.from_numpy(dst.reshape(-1))
         except BaseException as exc:
             error = exc
-        if self.decide(_UNSAFE if error is not None else _READY, error) < 0:
+        refused = 0 if allow_refusal and isinstance(error, Exception) else _UNSAFE
+        status = self.decide(refused if error is not None else _READY, error)
+        if status < 0:
             _raise_setup_error("Cannot prepare TP host buffers", error)
+        if status != _READY:
+            return None
         assert src is not None and dst is not None
         try:
             if self.pg is None:
                 self.comm.Allgather(src, dst)
             else:
-                with _disable_current_modes():
+                with no_dispatch():
                     assert recv is not None and send is not None
                     torch.distributed.all_gather_into_tensor(recv, send, group=self.pg)
         except Exception as exc:
@@ -569,7 +582,7 @@ class PeerBuffers:
 
     @staticmethod
     def _rollback_mnnvl(
-        vote: _PeerVote, mem: TpMnnvlMemory | None, error: BaseException | None = None
+        vote: _PeerVote, mem: MnnvlMemory | None, error: BaseException | None = None
     ) -> None:
         if mem is not None:
             try:

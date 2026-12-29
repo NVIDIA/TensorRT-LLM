@@ -22,6 +22,7 @@ The ops are recorders; no kernel runs.
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -57,7 +58,7 @@ def test_build_is_off_without_the_switch(monkeypatch):
 
 
 def _agree_core(route_front, peers_rows=None, layers=48):
-    """A tep4 core whose `tp_sum` adds three peers' flags to this rank's: each peer serves
+    """A tep4 core whose host gather includes three peers. Each peer serves
     `peers_rows` (default: what this rank's route front serves), or with a list of three, peer
     i serves `peers_rows[i]`."""
     st = None
@@ -72,12 +73,10 @@ def _agree_core(route_front, peers_rows=None, layers=48):
     if isinstance(peers_rows, list):
         each = peers_rows
 
-    def tp_sum(flags):
-        total = flags.clone()
-        for rows in each:
-            for r in rows:
-                total[0, r - 1] += 1.0
-        return total
+    def gather(flags):
+        return np.asarray(
+            [flags] + [[r in rows for r in range(1, len(flags) + 1)] for rows in each]
+        )
 
     return SimpleNamespace(
         tep_fast=True,
@@ -85,7 +84,7 @@ def _agree_core(route_front, peers_rows=None, layers=48):
         mapping=SimpleNamespace(is_multi_node=lambda: False, tp_rank=0),
         hidden=M._TEP_FINAR.HIDDEN,
         topk=M._TEP_FINAR.TOP_K,
-        tp_sum=tp_sum,
+        vote=SimpleNamespace(gather=gather, decide=lambda status, error: status),
     )
 
 
@@ -93,7 +92,10 @@ def test_build_needs_the_tep4_route_front(monkeypatch):
     warned = []
     monkeypatch.setenv(M.TEP_FINAR_ENV, "1")
     monkeypatch.setattr(M.logger, "warning", warned.append)
+    from tensorrt_llm._torch.distributed.peer_buffers import _PeerVote
+
     core = _agree_core(None, peers_rows=())
+    monkeypatch.setattr(_PeerVote, "for_tp", lambda mapping: core.vote)
     assert M._tep_finar_build(core, torch.device("cpu")) is None
     assert len(warned) == 1 and "route front" in warned[0]
 
@@ -121,7 +123,7 @@ def test_ranks_agree_on_the_rows(mine, peers, layers, agreed):
     """The fused launch serves only the row counts every rank's route front serves: a block that
     took it on some ranks and `core.tp_sum` on another would leave both waiting."""
     core = _agree_core(mine, peers, layers)
-    assert M._tep_finar_rows(core, torch.device("cpu")) == agreed
+    assert M._tep_finar_rows(core, core.vote) == agreed
 
 
 def _setup(monkeypatch, capturing: bool, layers=6):

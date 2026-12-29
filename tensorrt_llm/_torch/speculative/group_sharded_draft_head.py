@@ -224,7 +224,7 @@ class GroupShardedDraftHead:
         g = group.tp_size
         self.group_size = g
         self.rank = group.tp_rank
-        self.first_dp_rank = group.rank - group.tp_rank
+        self.first_dp_rank = 0
         self.vocab, self.hidden, self.max_rows = vocab, hidden, max_rows
         self.start, self.stop = self.vocab_range(vocab, g, self.rank)
         self.parts = triton.cdiv(self.stop - self.start, _CANDIDATE_COLUMNS)
@@ -264,14 +264,12 @@ class GroupShardedDraftHead:
     def create(
         cls, mapping: Mapping, vocab: int, hidden: int, max_rows: int
     ) -> Optional["GroupShardedDraftHead"]:
-        """This rank's group head (``min(gpus_per_node, tp_size)`` consecutive attention-DP ranks),
-        or None where unsupported (alike on every rank); collective over the group."""
-        group_size = min(mapping.gpus_per_node, mapping.tp_size)
+        """Use a single node-local TP group so a failed allocation reaches all workers."""
+        group_size = mapping.tp_size
         if (
             not mapping.enable_attention_dp
             or not getattr(mapping, "enable_lm_head_tp_in_adp", False)
             or group_size not in (2, 4, 8)
-            or mapping.tp_size % group_size
             or mapping.gpus_per_node % group_size
             or mapping.world_size != mapping.tp_size
             or vocab % 8
@@ -286,18 +284,16 @@ class GroupShardedDraftHead:
             return None
         if triton.next_power_of_2(min(parts)) != min(parts):
             return None
-        group = Mapping(
-            world_size=mapping.world_size,
-            rank=mapping.rank,
-            gpus_per_node=mapping.gpus_per_node,
-            tp_size=group_size,
-            pp_size=mapping.world_size // group_size,
-        )
         nbytes = cls.buffer_layout(group_size, max_rows, hidden, parts.pop())["end"]
-        buffers = PeerBuffers.create(group, nbytes, transport=PeerTransport.IPC)
+        buffers = PeerBuffers.create(mapping, nbytes, transport=PeerTransport.IPC)
         if buffers is None:
             return None
-        return cls(group, vocab, hidden, max_rows, buffers)
+        head = error = None
+        try:
+            head = cls(mapping, vocab, hidden, max_rows, buffers)
+        except BaseException as exc:
+            error = exc
+        return head if buffers.confirm(error) is None else None
 
     def supports(self, rows: int, block: int, all_rank_tokens: Optional[Sequence[int]]) -> bool:
         """Whether every member of this rank's group drafts ``rows`` requests of ``block`` positions

@@ -249,7 +249,7 @@ def test_rank_local_compile_failure_raises_on_every_rank(monkeypatch, builder, f
     monkeypatch.setattr(
         op,
         "_alloc_symmetric",
-        lambda shape, world, rank, dev, mapping=None: (
+        lambda shape, world, rank, dev, mapping=None, vote=None: (
             torch.empty(1, dtype=torch.bfloat16),
             [torch.empty(1, dtype=torch.bfloat16) for _ in range(world)],
             [0] * world,
@@ -472,6 +472,7 @@ def test_mnnvl_post_export_failure_raises_on_every_rank(monkeypatch, fail_site):
     votes = []
     closed = []
     retained = []
+    monkeypatch.setattr(op, "_retained_targets", [])
     cur_rank = {"value": 0}
     cpu_dev = torch.device("cpu")
 
@@ -501,11 +502,14 @@ def test_mnnvl_post_export_failure_raises_on_every_rank(monkeypatch, fail_site):
     monkeypatch.setattr(dist, "get_world_size", lambda group: 8)
     failure = -1 if fail_site == "rollback" else 0
 
+    from tensorrt_llm._torch.distributed.peer_buffers import _READY
+
     def fake_all_reduce(t, op=None, group=None):
         assert op == dist.ReduceOp.MIN
         assert group is mapping.tp_group_pg
-        if int(t.item()) <= 1:  # Ignore host slot preparation and successful closes.
-            votes.append(int(t.item()))
+        cur_rank["votes"] += 1
+        if cur_rank["votes"] == 2:  # Between slot preparation and rollback.
+            votes.append(t.item())
             t.fill_(failure)
 
     monkeypatch.setattr(dist, "all_reduce", fake_all_reduce)
@@ -514,11 +518,90 @@ def test_mnnvl_post_export_failure_raises_on_every_rank(monkeypatch, fail_site):
 
     for rank in range(8):
         cur_rank["value"] = mapping.tp_rank = rank
-        match = "synthetic rank-1" if rank == 1 else "MNNVL"
-        with pytest.raises(RuntimeInitError if failure < 0 else RuntimeError, match=match) as exc:
+        cur_rank["votes"] = 0
+        match = "synthetic rank-1" if rank == 1 and failure < 0 else "MNNVL"
+        with pytest.raises(RuntimeInitError if failure < 0 else op._TepRefused, match=match) as exc:
             op._alloc_symmetric((1, 8, 16), 8, rank, cpu_dev, mapping=mapping)
         assert isinstance(exc.value, RuntimeInitError) == (failure < 0)
-    assert votes == [1, failure, 1, 1, 1, 1, 1, 1]
+        if rank == 1 and failure == 0:
+            assert "synthetic rank-1" in str(exc.value.__cause__)
+    assert votes == [_READY, failure] + [_READY] * 6
     owners = [r for r in range(8) if r != 1 or fail_site == "view"]
     assert closed == (owners if failure == 0 else [])
     assert retained == (owners if failure < 0 else [])
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "builder, result_type", [("build", "TepFinar"), ("build_tp_sum", "TepTpSum")]
+)
+@pytest.mark.parametrize("fault", ["config", "constructor", "fence"])
+def test_mapped_build_confirms_complete_workspace(monkeypatch, builder, result_type, fault):
+    """Use the TP host group through the last fence, even on a single node."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import torch.distributed as dist
+    import torch.distributed._symmetric_memory as symm_mem
+
+    from tensorrt_llm._errors import RuntimeInitError
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+    from tensorrt_llm._torch.distributed.peer_buffers import _UNSAFE
+
+    pg = object()
+    mapping = SimpleNamespace(tp_size=WORLD, tp_rank=0, tp_group_pg=pg, is_multi_node=lambda: False)
+    monkeypatch.setattr(Distributed, "get", lambda mapping: SimpleNamespace())
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: WORLD)
+    votes = []
+
+    def reduce(t, op, group):
+        assert t.device.type == "cpu" and group is pg and op == dist.ReduceOp.MIN
+        votes.append(t.item())
+
+    def gather(dst, src, group):
+        assert src.device.type == "cpu" and group is pg
+        dst.copy_(src.repeat(WORLD))
+
+    monkeypatch.setattr(dist, "all_reduce", reduce)
+    monkeypatch.setattr(dist, "all_gather_into_tensor", gather)
+    cpu = torch.device("cpu")
+    buffer = torch.empty(8, dtype=torch.bfloat16)
+    monkeypatch.setattr(torch, "device", lambda *args: cpu)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda dev: SimpleNamespace(multi_processor_count=148)
+    )
+    empty = Mock(return_value=buffer)
+    monkeypatch.setattr(symm_mem, "empty", empty)
+    handle = Mock()
+    handle.get_buffer.return_value = buffer
+    monkeypatch.setattr(symm_mem, "rendezvous", Mock(return_value=handle))
+    monkeypatch.setattr(op, "_compile", Mock())
+    retained = []
+    monkeypatch.setattr(op, "_retained_targets", retained)
+    constructor = Mock(wraps=getattr(op, result_type))
+    monkeypatch.setattr(op, result_type, constructor)
+    if fault == "constructor":
+        constructor.side_effect = torch.OutOfMemoryError
+    if fault == "config":
+        monkeypatch.setenv("TRTLLM_QWEN4_EXP_TEP_FINAR_CHUNK", "invalid")
+
+    def sync(dev):
+        if fault == "fence" and constructor.called:
+            raise RuntimeError("failed final fence")
+
+    monkeypatch.setattr(torch.cuda, "synchronize", sync)
+    with pytest.raises(op._TepRefused if fault == "constructor" else RuntimeInitError) as exc:
+        getattr(op, builder)(0, False, mapping=mapping)
+    assert votes[-1] == (0 if fault == "constructor" else _UNSAFE)
+    if fault == "config":
+        assert isinstance(exc.value.__cause__, ValueError)
+        empty.assert_not_called()
+    elif fault == "constructor":
+        assert isinstance(exc.value.__cause__, torch.OutOfMemoryError)
+        assert not retained
+    else:
+        assert "failed final fence" in str(exc.value.__cause__)
+        assert retained[0][0] is buffer

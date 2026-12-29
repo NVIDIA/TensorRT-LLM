@@ -450,6 +450,87 @@ def _run_two_ranks(run):
             rank.result()
 
 
+@pytest.mark.parametrize("fault", ["prepare", "layout", "refused", "terminal", "view", "cancel"])
+def test_fused_dispatch_agrees_before_allocation_and_fallback(monkeypatch, fault):
+    from unittest.mock import Mock
+
+    from tensorrt_llm._torch.distributed import mnnvl_memory as mm
+    from tensorrt_llm._torch.distributed.peer_buffers import _PeerVote
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
+        dep_a2a_dispatch_fused as op,
+    )
+
+    def build(comm, rank, *args, prepare_only, **kwargs):
+        assert prepare_only
+        if fault == "prepare" and rank:
+            raise MemoryError
+        return SimpleNamespace(
+            world=2,
+            hidden=128,
+            num_experts=4,
+            topk=2,
+            ws_stride=128,
+            pay_off=0,
+            sf_off=16,
+            wt_off=32,
+            ids_off=48,
+            ids_set=16,
+            state_off=64,
+            tgt_off=80,
+            zc_pay_sz=32,
+            zc_sf_sz=16,
+            zc_wt_sz=16,
+            zc_set=0 if fault == "layout" and rank else 64,
+        )
+
+    monkeypatch.setattr(op, "build", build)
+    monkeypatch.setattr(M, "get_env_enable_pdl", lambda: False)
+    owners = [Mock(), Mock()]
+
+    def allocate(rank, size, *, defer_release):
+        assert defer_release and size == 128
+        if fault == "refused":
+            raise mm._MnnvlRefused("clean")
+        if fault == "terminal":
+            raise mm.MnnvlRollbackError("uncertain")
+        return owners[rank]
+
+    allocations = Mock(side_effect=allocate)
+    monkeypatch.setattr(mm, "MnnvlMemory", allocations)
+
+    def run(dist):
+        def reduce(send, recv, *, op):
+            recv[0] = min(dist.tp_allgather(recv[0]))
+
+        def gather(send, recv):
+            recv[:] = dist.tp_allgather(send)
+
+        vote = _PeerVote(
+            SimpleNamespace(
+                Get_rank=lambda: dist.rank, Get_size=lambda: 2, Allreduce=reduce, Allgather=gather
+            )
+        )
+        core = SimpleNamespace(dp_rank=dist.rank, dp_size=2, hidden=128, num_experts=4, topk=2)
+        comm = SimpleNamespace(mapping=dist.rank)
+        if fault == "terminal":
+            with pytest.raises(mm.MnnvlRollbackError):
+                M._dp_prepare_dispatch(core, comm, vote)
+            return
+        disp = M._dp_prepare_dispatch(core, comm, vote)
+        if fault == "cancel":
+            with pytest.raises(KeyboardInterrupt if dist.rank else mm.RuntimeInitError):
+                M._dp_dispatch_ready(vote, KeyboardInterrupt() if dist.rank else None, disp.zc_mem)
+        elif fault == "view":
+            assert not M._dp_dispatch_ready(vote, MemoryError() if dist.rank else None, disp.zc_mem)
+        else:
+            assert disp is None
+
+    _run_two_ranks(run)
+    assert allocations.call_count == (0 if fault in ("prepare", "layout") else 2)
+    for owner in owners:
+        assert owner.close.call_count == int(fault == "view")
+
+
 def test_fold_preparation_failure_skips_dispatch_on_both_ranks(monkeypatch):
     def quantize(x, rank, *args):
         if rank == 1:

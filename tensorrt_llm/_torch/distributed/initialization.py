@@ -216,6 +216,10 @@ def _is_loopback_address(addr: str) -> bool:
         return False
 
 
+class _RootStoreRefused(RuntimeError):
+    """MPI broadcast the root store refusal before process group initialization."""
+
+
 def _create_mpi_tcp_store(
     comm: MPI.Comm,
     rank: int,
@@ -273,7 +277,7 @@ def _create_mpi_tcp_store(
         host, port, loopback, error = comm.bcast(payload, root=0)
         root_launcher_port = None
     if error is not None:
-        raise RuntimeError(
+        raise _RootStoreRefused(
             f"[{tag}] rank 0 could not host the torch.distributed rendezvous store: {error}"
         )
     # Every rank receives the same loopback flag from the broadcast above, so

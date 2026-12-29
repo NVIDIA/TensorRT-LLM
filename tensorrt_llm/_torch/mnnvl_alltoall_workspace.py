@@ -56,25 +56,14 @@ def _collect_active_ranks(
     return [rank for rank, clients_idle in enumerate(clients_idle_by_rank) if not clients_idle]
 
 
-def _first_unready_rank(
-    comm: MnnvlCheckpointCommunicator,
-    *,
-    local_ready: bool,
-    expected_size: int,
-) -> int | None:
+def _first_unready_rank(ready_by_rank: list[bool], expected_size: int) -> int | None:
     """Check the frontend decision before confirming participation."""
-
-    def decide(ready_by_rank: list[bool]) -> int | None:
-        if len(ready_by_rank) != expected_size:
-            raise RuntimeError(
-                "MNNVL workspace communicator size does not match the MoE EP group: "
-                f"{len(ready_by_rank)} != {expected_size}"
-            )
-        return next((rank for rank, ready in enumerate(ready_by_rank) if not ready), None)
-
-    return _allocation_allgather(
-        comm, local_ready, operation="frontend restore readiness", decide=decide
-    )
+    if len(ready_by_rank) != expected_size:
+        raise RuntimeError(
+            "MNNVL workspace communicator size does not match the MoE EP group: "
+            f"{len(ready_by_rank)} != {expected_size}"
+        )
+    return next((rank for rank, ready in enumerate(ready_by_rank) if not ready), None)
 
 
 def _fail_workspace_restore(memory: MnnvlMemory, *, retain: bool) -> None:
@@ -85,6 +74,16 @@ def _fail_workspace_restore(memory: MnnvlMemory, *, retain: bool) -> None:
             return
     with suppress(BaseException):
         memory.checkpoint_fail_closed()
+
+
+def _raise_restore_interrupt(local_error: BaseException | None, failure: BaseException) -> None:
+    """Preserve a local cancellation when the readiness exchange also fails."""
+    if (
+        local_error is not None
+        and not isinstance(local_error, Exception)
+        and isinstance(failure, Exception)
+    ):
+        raise local_error from failure
 
 
 class _WorkspaceClient(Protocol):
@@ -274,6 +273,7 @@ class _MnnvlAlltoAllWorkspaceLifecycle:
             return
         restored = False
         fenced = False
+        acquiring_watchdog = False
         failed_rank = None
         local_error: BaseException | None = None
         try:
@@ -292,30 +292,36 @@ class _MnnvlAlltoAllWorkspaceLifecycle:
                 self._metainfo = refreshed_metainfo
                 self._workspace_state["metainfo"] = refreshed_metainfo
                 self._coordinator = self._create_coordinator()
+                # The coordinator can register a reader before we receive its handle.
+                acquiring_watchdog = bool(self._watchdog_clients)
                 self._start_watchdog()
+                acquiring_watchdog = False
                 for client in list(self._clients):
                     client._mnnvl_checkpoint_reset()
             except BaseException as error:
                 local_error = error
 
-            failed_rank = _first_unready_rank(
+            failed_rank = _allocation_allgather(
                 comm,
-                local_ready=local_error is None,
-                expected_size=self._ep_size,
+                local_error is None,
+                operation="frontend restore readiness",
+                decide=_first_unready_rank,
+                context=self._ep_size,
+                bounded=True,
             )
             if local_error is not None:
                 raise local_error
             if failed_rank is not None:
                 raise RuntimeError(f"MNNVL workspace restore failed on rank {failed_rank}")
             self._memory._checkpoint_restore_complete()
-        except BaseException:
+        except BaseException as failure:
             if not restored:
                 raise
-            # Only a confirmed refusal after the CUDA fence permits unmapping.
-            retain = not fenced or failed_rank is None
+            retain = not fenced or acquiring_watchdog or failed_rank is None
             with suppress(BaseException):
                 self._stop_watchdog()
                 _fail_workspace_restore(self._memory, retain=retain)
+            _raise_restore_interrupt(local_error, failure)
             raise
 
     def _create_coordinator(self) -> AlltoAllWatchdogCoordinator:

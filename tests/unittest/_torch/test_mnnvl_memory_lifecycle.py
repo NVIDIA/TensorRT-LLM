@@ -61,7 +61,7 @@ class _TestMnnvlMemory(mnnvl.MnnvlMemory):
 
 
 def test_checkpoint_allgather_timeout_is_bounded(monkeypatch):
-    orphaned_requests = []
+    orphaned_requests = {}
     monkeypatch.setattr(mnnvl, "_MNNVL_CHECKPOINT_ORPHANED_REQUESTS", orphaned_requests)
     receive_request = SimpleNamespace(
         test=lambda: (False, None),
@@ -92,11 +92,11 @@ def test_checkpoint_allgather_timeout_is_bounded(monkeypatch):
     receive_request.Free.assert_not_called()
     send_request.Cancel.assert_called_once_with()
     send_request.Free.assert_not_called()
-    assert orphaned_requests == [receive_request, send_request]
+    assert list(orphaned_requests.values()) == [[receive_request, send_request]]
 
 
 def test_checkpoint_request_cleanup_retains_request_when_cancel_fails(monkeypatch):
-    orphaned_requests = []
+    orphaned_requests = {}
     monkeypatch.setattr(mnnvl, "_MNNVL_CHECKPOINT_ORPHANED_REQUESTS", orphaned_requests)
     request = SimpleNamespace(
         test=Mock(return_value=(False, None)),
@@ -110,7 +110,7 @@ def test_checkpoint_request_cleanup_retains_request_when_cancel_fails(monkeypatc
     request.Cancel.assert_called_once_with()
     request.test.assert_called_once_with()
     request.Free.assert_not_called()
-    assert orphaned_requests == [request]
+    assert list(orphaned_requests.values()) == [[request]]
 
 
 def test_checkpoint_allgather_uses_bounded_object_requests():
@@ -168,7 +168,7 @@ def test_checkpoint_allgather_post_failure_retires_partial_requests():
 
 @pytest.mark.cpu_only
 def test_late_rank_rejects_payload_from_timed_out_peer(monkeypatch):
-    monkeypatch.setattr(mnnvl, "_MNNVL_CHECKPOINT_ORPHANED_REQUESTS", [])
+    monkeypatch.setattr(mnnvl, "_MNNVL_CHECKPOINT_ORPHANED_REQUESTS", {})
     comm = Mock()
     comm.Get_rank.return_value, comm.Get_size.return_value = 0, 2
     payload, decision = Mock(), Mock()
@@ -180,6 +180,32 @@ def test_late_rank_rejects_payload_from_timed_out_peer(monkeypatch):
     comm.isend.return_value.test.return_value = (True, None)
     with pytest.raises(TimeoutError, match="peer timed out"):
         mnnvl._allocation_allgather(comm, True, operation="mapping readiness")
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("fault", ["before_send", "receive", "send"])
+def test_mnnvl_decision_retains_incomplete_requests(monkeypatch, fault):
+    slots = {}
+    monkeypatch.setattr(mnnvl, "_MNNVL_CHECKPOINT_ORPHANED_REQUESTS", slots)
+    monkeypatch.setattr(mnnvl, "_MNNVL_CHECKPOINT_COLLECTIVE_TIMEOUT_S", 0.0)
+    monkeypatch.setattr(mnnvl, "_checkpoint_allgather", lambda *args, **kwargs: [1, 1, 1])
+    comm = Mock()
+    comm.Get_rank.return_value, comm.Get_size.return_value = 1, 3
+    comm.irecv.return_value.test.return_value = (fault != "receive", True)
+    comm.isend.return_value.test.return_value = (False, None)
+    before = fault == "before_send"
+    decide = Mock(side_effect=KeyboardInterrupt) if before else min
+    with pytest.raises(KeyboardInterrupt if before else mnnvl._UnconfirmedDecision) as exc:
+        mnnvl._allocation_allgather(comm, 1, operation="restore", decide=decide, bounded=True)
+    assert mnnvl._unconfirmed(exc.value) == (not before)
+    assert [(c.kwargs["dest"], c.args[0]) for c in comm.isend.call_args_list] == [
+        (0, not before),
+        (2, not before),
+    ]
+    (pending,) = slots.values()
+    assert pending[2:] == [comm.isend.return_value] * 2
+    assert pending[:2] == [None if fault == "send" else comm.irecv.return_value] * 2
+    comm.isend.return_value.Cancel.assert_not_called()
 
 
 @pytest.mark.cpu_only
@@ -371,7 +397,7 @@ def test_checkpoint_restore_membership_timeout_is_terminal(memory, monkeypatch):
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("accepted", [False, True])
 def test_checkpoint_restore_retains_only_possibly_accepted_mappings(memory, monkeypatch, accepted):
-    monkeypatch.setattr(mnnvl, "_MNNVL_CHECKPOINT_ORPHANED_REQUESTS", [])
+    monkeypatch.setattr(mnnvl, "_MNNVL_CHECKPOINT_ORPHANED_REQUESTS", {})
     obj, record = memory
     obj.checkpoint_prepare()
     monkeypatch.setattr(
@@ -675,7 +701,21 @@ def test_failed_address_free_retires_window_before_release(memory, monkeypatch):
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("window", ["clean", "shared", "new", "recycled", "unknown", "import"])
+@pytest.mark.parametrize(
+    "window",
+    [
+        "clean",
+        "shared",
+        "new",
+        "recycled",
+        "unknown",
+        "import",
+        "import_free",
+        "import_cancel",
+        "mapping_cancel",
+        "publish",
+    ],
+)
 def test_create_and_map_handles_cleans_partial_allocation(memory, monkeypatch, window):
     obj, record = memory
     cls = type(obj)
@@ -687,9 +727,10 @@ def test_create_and_map_handles_cleans_partial_allocation(memory, monkeypatch, w
     monkeypatch.setattr(mnnvl.cuda, "cuMemAddressReserve", Mock(return_value=4096))
     monkeypatch.setattr(mnnvl.cuda, "cuMemAddressFree", Mock())
     monkeypatch.setattr(mnnvl.cuda, "CUdeviceptr", int)
-    if window == "new":
+    fresh = window in ("new", "import_free", "import_cancel")
+    if fresh:
         cls.current_mem_offset = 240
-    ptr = 4096 if window == "new" else record.start_address + cls.current_mem_offset
+    ptr = 4096 if fresh else record.start_address + cls.current_mem_offset
     size = 64
     if window == "recycled":
         # Finalization can release the old reservation just before CUDA reuses its base.
@@ -743,6 +784,54 @@ def test_create_and_map_handles_cleans_partial_allocation(memory, monkeypatch, w
     monkeypatch.setattr(mnnvl.cuda, "cuMemUnmap", unmap_memory)
     monkeypatch.setattr(mnnvl.cuda, "cuMemRelease", release_memory)
 
+    mapping = _moe_mapping(0, tp_size=2, pp_size=2, moe_ep_size=2)
+    if window == "publish":
+        assign = mnnvl._MnnvlAllocationRecord.__setattr__
+
+        def interrupt(self, attr, value):
+            if attr == "state" and value is mnnvl.MnnvlAllocationState.MAPPED:
+                raise KeyboardInterrupt
+            assign(self, attr, value)
+
+        monkeypatch.setattr(mnnvl._MnnvlAllocationRecord, "__setattr__", interrupt)
+        map_memory.side_effect = None
+        with pytest.raises(KeyboardInterrupt) as exc:
+            cls.open_mnnvl_memory(mapping, size)
+        assert mnnvl._unconfirmed(exc.value)
+        assert cls.allocated_map[ptr].state is mnnvl.MnnvlAllocationState.BROKEN
+        assert cls.allocated_map[ptr].mem_handles == [11, 22]
+        unmap_memory.assert_not_called()
+        release_memory.assert_not_called()
+        return
+    if window == "mapping_cancel":
+        original = mnnvl._allocation_allgather
+
+        def fail_mapping(*args, operation, **kwargs):
+            if operation == "mapping readiness":
+                raise mnnvl.MnnvlCollectiveError("mapping vote")
+            assert operation != "allocation rollback"
+            return original(*args, operation=operation, **kwargs)
+
+        monkeypatch.setattr(mnnvl, "_allocation_allgather", fail_mapping)
+        mnnvl.cuda.cuMemImportFromShareableHandle.side_effect = KeyboardInterrupt
+        with pytest.raises(KeyboardInterrupt) as exc:
+            cls.open_mnnvl_memory(mapping, size)
+        assert isinstance(exc.value.__cause__, mnnvl.MnnvlCollectiveError)
+        return
+    if window in ("import_free", "import_cancel"):
+        cancelled = window == "import_cancel"
+        monkeypatch.setattr(mnnvl, "_describe", Mock(side_effect=MemoryError))
+        mnnvl.cuda.cuMemAddressFree.side_effect = KeyboardInterrupt if cancelled else RuntimeError
+        mnnvl.cuda.cuMemImportFromShareableHandle.side_effect = MemoryError("unknown import")
+        with pytest.raises(KeyboardInterrupt if cancelled else mnnvl.MnnvlRollbackError) as exc:
+            cls.open_mnnvl_memory(mapping, size)
+        terminal = exc.value.__cause__ if cancelled else exc.value
+        assert isinstance(terminal, mnnvl.MnnvlRollbackError)
+        assert isinstance(terminal.__cause__, MemoryError)
+        assert str(terminal.__cause__) == "unknown import"
+        mnnvl.cuda.cuMemAddressFree.assert_called_once()
+        release_memory.assert_called_once_with(11)
+        return
     if window == "import":
         mnnvl.cuda.cuMemImportFromShareableHandle.side_effect = MemoryError("import failed")
         with pytest.raises(mnnvl.MnnvlRollbackError, match="import failed"):
@@ -859,7 +948,7 @@ def test_create_and_map_handles_preserves_pidfd_error_hint(monkeypatch, errno_va
         ),
         location=object(),
     )
-    syscall = Mock(side_effect=[10, 11, -1])
+    syscall = Mock(side_effect=[11, -1])
 
     monkeypatch.setattr(mnnvl.MnnvlMemory, "dev_id", 0)
     monkeypatch.setattr(
@@ -889,13 +978,13 @@ def test_create_and_map_handles_preserves_pidfd_error_hint(monkeypatch, errno_va
         _TestMnnvlMemory._create_and_map_handles(comm, _test_record(comm))
 
     assert comm.allgather.call_count == 2
-    expected_fds = [100] if errno_value is None else [10, 11, 100]
+    expected_fds = [100] if errno_value is None else [11, 100]
     assert [call.args[0] for call in close_fd.call_args_list] == expected_fds
 
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "phase", ["none", "success", "rollback", "export", "import", "unpublished", "drain"]
+    "phase", ["none", "success", "rollback", "export", "import", "unpublished", "drain", "close"]
 )
 def test_create_and_map_handles_preserves_failure_during_fd_cleanup(monkeypatch, phase):
     interrupted = phase in ("success", "rollback")
@@ -925,7 +1014,7 @@ def test_create_and_map_handles_preserves_failure_during_fd_cleanup(monkeypatch,
         location=object(),
     )
     access_desc = SimpleNamespace(location=None, flags=None)
-    syscall = Mock(side_effect=[10, 11, 20, 21])
+    syscall = Mock(side_effect=[11, 21])
 
     monkeypatch.setattr(mnnvl.MnnvlMemory, "dev_id", 0)
     monkeypatch.setattr(
@@ -947,7 +1036,7 @@ def test_create_and_map_handles_preserves_failure_during_fd_cleanup(monkeypatch,
     monkeypatch.setattr(
         mnnvl.cuda,
         "cuMemMap",
-        Mock(side_effect=None if phase == "success" else RuntimeError("map failed")),
+        Mock(side_effect=None if phase in ("success", "close") else RuntimeError("map failed")),
     )
     monkeypatch.setattr(mnnvl.cuda, "cuMemImportFromShareableHandle", Mock(return_value=22))
     monkeypatch.setattr(mnnvl.cuda, "cuMemSetAccess", Mock())
@@ -958,9 +1047,7 @@ def test_create_and_map_handles_preserves_failure_during_fd_cleanup(monkeypatch,
         side_effect=[
             KeyboardInterrupt() if interrupted else None,
             OSError("close failed"),
-            None,
-            None,
-            None,
+            OSError("export close") if phase == "close" else None,
         ]
     )
     monkeypatch.setattr(
@@ -1016,15 +1103,18 @@ def test_create_and_map_handles_preserves_failure_during_fd_cleanup(monkeypatch,
             assert entries[1].size_bytes is None and entries[1].note.startswith("64 bytes")
         return
 
+    expected = mnnvl.MnnvlRollbackError if phase == "close" else RuntimeError
     with pytest.raises(
-        KeyboardInterrupt if interrupted else RuntimeError,
-        match=None if interrupted else "map failed",
+        KeyboardInterrupt if interrupted else expected,
+        match=None if interrupted else "export close" if phase == "close" else "map failed",
     ):
         _TestMnnvlMemory._create_and_map_handles(comm, record)
-    assert mnnvl.cuda.cuMemUnmap.call_count == (2 if phase == "success" else 0)
+    assert bool(mnnvl.MnnvlMemory._pending_exports) == (phase == "close")
+    assert mnnvl.cuda.cuMemUnmap.call_count == (2 if phase in ("success", "close") else 0)
+    assert [c.args for c in syscall.call_args_list] == [(434, 1001, 0), (438, 11, 101, 0)]
 
     assert comm.allgather.call_count == 2
-    assert [call.args[0] for call in close_fd.call_args_list] == [10, 11, 20, 21, 100]
+    assert [call.args[0] for call in close_fd.call_args_list] == [11, 21, 100]
 
 
 def _make_moe_alltoall_for_lifecycle():
@@ -1367,8 +1457,13 @@ def test_peer_buffers_agree_on_address_setup_before_handle_exchange(
     comm.allgather = Mock(side_effect=gather)
     if failure in ("timeout", "collective", "collective_interrupt"):
         expected = TimeoutError if failure == "timeout" else mnnvl.MnnvlCollectiveError
-        with pytest.raises(expected, match="setup"):
-            PeerBuffers.create(mapping, 33, PeerTransport.MNNVL)
+        if failure == "collective_interrupt":
+            with pytest.raises(KeyboardInterrupt) as interrupted:
+                PeerBuffers.create(mapping, 33, PeerTransport.MNNVL)
+            assert mnnvl._transport_failed(interrupted.value)
+        else:
+            with pytest.raises(expected, match="setup"):
+                PeerBuffers.create(mapping, 33, PeerTransport.MNNVL)
         comm.allgather.assert_called_once()
     elif failure == "free":
         with pytest.raises(RuntimeError, match="rollback"):
@@ -1408,12 +1503,24 @@ def test_mnnvl_process_group_exchange(monkeypatch, case):
         "layout": (0, 64, 4096, None),
         "oversize": bytes(4096),
     }.get(case, {"handle": bytes(range(64)), "is_fabric": True, "pid": 12})
+    peer = {
+        "status": 1,
+        "layout": (1, 128, 8192, None),
+    }.get(case, {"handle": bytes(reversed(range(64))), "is_fabric": True, "pid": 34})
     gathered = False
     confirmations = []
 
     def gather(dst, src, *, group):
         nonlocal gathered
-        dst.view(2, -1).copy_(src)
+        local, remote = dst.view(2, -1)
+        local.copy_(src)
+        remote.zero_()
+        if isinstance(peer, int):
+            remote[1] = peer
+        else:
+            data = mnnvl.msgpack.packb(peer, use_bin_type=True)
+            remote[0] = len(data)
+            remote[1:].view(torch.uint8)[: len(data)] = torch.tensor(list(data), dtype=torch.uint8)
         if case == "bad_length":
             dst.view(2, -1)[1, 0] = dst.numel() * dst.element_size()
         gathered = True
@@ -1438,7 +1545,31 @@ def test_mnnvl_process_group_exchange(monkeypatch, case):
         with pytest.raises(RuntimeError, match="peer could not decode"):
             mnnvl._process_group_exchange(comm, value, None)
     else:
-        assert mnnvl._process_group_exchange(comm, value, None) == [value, value]
+        assert mnnvl._process_group_exchange(comm, value, None) == [value, peer]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("local", [False, True])
+def test_mnnvl_layout_storage_refusal_skips_gloo_gather(monkeypatch, local):
+    from tensorrt_llm._torch.distributed import peer_buffers
+
+    comm = mnnvl.ProcessGroupComm(Mock())
+    monkeypatch.setattr(comm, "Get_rank", lambda: 0)
+    monkeypatch.setattr(comm, "Get_size", lambda: 2)
+    monkeypatch.setattr(torch.distributed, "all_reduce", Mock())
+    vote = peer_buffers._PeerVote(comm)
+
+    def reduce(status, **kwargs):
+        assert status.item() == (0 if local else peer_buffers._READY)
+        status.fill_(0)
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
+    gather = Mock()
+    monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", gather)
+    if local:
+        monkeypatch.setattr(torch, "from_numpy", Mock(side_effect=MemoryError))
+    assert vote._gather((0, 4096, 4096, 0), allow_refusal=True) is None
+    gather.assert_not_called()
 
 
 @pytest.mark.cpu_only

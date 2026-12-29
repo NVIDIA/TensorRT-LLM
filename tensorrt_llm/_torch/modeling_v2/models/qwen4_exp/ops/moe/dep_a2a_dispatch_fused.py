@@ -1162,7 +1162,10 @@ def build(
     pdl: bool = True,
     c_disp: int = 2,
     invalid_id: int = -1,
+    *,
+    prepare_only: bool = False,
 ) -> A2aDispatchFused:
+    """Set prepare_only to validate the local layout before collective allocation."""
     if not _dep_a2a_config.supports_fusion(world):
         raise ValueError(f"Fused dispatch with {world} ranks requires TRTLLM_QWEN4_EXP_COMM_2K=1")
     from tensorrt_llm._torch.moe.fused_moe.communication import nvlink_one_sided as _nos
@@ -1198,10 +1201,11 @@ def build(
         zc_sf_sz = _al(rows * hidden // 16)
         zc_wt_sz = _al(rows * topk * 2)
         zc_set = zc_pay_sz + zc_sf_sz + zc_wt_sz
-        zc_mem = MnnvlMemory(comm.mapping, 2 * zc_set)
-        zc_ws = zc_mem.as_torch_strided_tensor(torch.uint8)
-        zc_base = zc_ws.data_ptr()
-        zc_stride = zc_ws.stride(0) * zc_ws.element_size()
+        if not prepare_only:
+            zc_mem = MnnvlMemory(comm.mapping, 2 * zc_set)
+            zc_ws = zc_mem.as_torch_strided_tensor(torch.uint8)
+            zc_base = zc_ws.data_ptr()
+            zc_stride = zc_ws.stride(0) * zc_ws.element_size()
     return A2aDispatchFused(
         comm=comm,
         rank=rank,

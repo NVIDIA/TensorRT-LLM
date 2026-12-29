@@ -764,18 +764,39 @@ class HelixAllToAllNative:
             workspace_size_per_rank = _tllm_internal.thop.get_helix_workspace_size_per_rank(
                 mapping.cp_size)
 
-            # Allocate MNNVL memory using CP communicator for Helix
-            workspace = HelixCpMnnvlMemory(mapping, workspace_size_per_rank)
-            workspace_tensor = workspace.as_torch_strided_tensor(torch.uint64)
+            from .mnnvl_memory import (MnnvlCollectiveError,
+                                       _allocation_allgather)
 
-            torch.ops.trtllm.initialize_helix_workspace(workspace_tensor,
-                                                        mapping.cp_rank,
-                                                        mapping.cp_size)
-            torch.cuda.synchronize()
-            HelixCpMnnvlMemory.get_comm(mapping).barrier()
-
-            HelixAllToAllNative._cache[mapping] = HelixAllToAllNative(
-                mapping, workspace, workspace_tensor)
+            # Peers may use the mapping before this rank installs its cache entry.
+            workspace = HelixCpMnnvlMemory(mapping,
+                                           workspace_size_per_rank,
+                                           defer_release=True)
+            instance = error = None
+            try:
+                workspace_tensor = workspace.as_torch_strided_tensor(
+                    torch.uint64)
+                torch.ops.trtllm.initialize_helix_workspace(
+                    workspace_tensor, mapping.cp_rank, mapping.cp_size)
+                torch.cuda.synchronize()
+                instance = HelixAllToAllNative(mapping, workspace,
+                                               workspace_tensor)
+            except BaseException as exc:
+                error = exc
+            ready = _allocation_allgather(HelixCpMnnvlMemory.get_comm(mapping),
+                                          error is None,
+                                          operation="Helix workspace readiness",
+                                          decide=all)
+            if error is not None and not isinstance(error, Exception):
+                raise error
+            if not ready or instance is None:
+                raise MnnvlCollectiveError(
+                    "Helix workspace setup failed") from error
+            try:
+                HelixAllToAllNative._cache[mapping] = instance
+                workspace.publish()
+            except Exception as exc:
+                raise MnnvlCollectiveError(
+                    "Helix workspace publication failed") from exc
 
         return HelixAllToAllNative._cache[mapping]
 

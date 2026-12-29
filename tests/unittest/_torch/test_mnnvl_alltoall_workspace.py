@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import gc
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 from weakref import WeakSet
@@ -438,6 +439,49 @@ def test_checkpoint_restore_rejects_changed_metainfo_and_fails_closed(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("report_fails", [False, True])
+def test_interrupted_watchdog_handoff_retains_workspace(
+    monkeypatch: pytest.MonkeyPatch, report_fails: bool
+) -> None:
+    lifecycle, memory, metainfo = _make_lifecycle()
+    memory.mapped = False
+    client = _Client()
+    lifecycle.register(
+        client, watchdog_timeout_s=5.0, watchdog_poll_interval_s=0.1, watchdog_on_timeout=None
+    )
+    coordinator = lifecycle.coordinator
+    acquire = coordinator.acquire_watchdog
+    interrupt = KeyboardInterrupt("watchdog handoff")
+
+    def interrupted_acquire(**kwargs) -> None:
+        acquire(**kwargs)
+        raise interrupt
+
+    monkeypatch.setattr(torch.cuda, "synchronize", Mock())
+    monkeypatch.setattr(lifecycle, "_create_coordinator", Mock(return_value=coordinator))
+    monkeypatch.setattr(coordinator, "acquire_watchdog", interrupted_acquire)
+    release = Mock()
+    monkeypatch.setattr(coordinator, "release_watchdog", release)
+    comm = SimpleNamespace(allgather=Mock(return_value=[False, True]))
+    if report_fails:
+        comm.allgather.side_effect = TimeoutError("readiness")
+    with pytest.raises(KeyboardInterrupt) as caught:
+        lifecycle.checkpoint_restore(comm, Mock(return_value=metainfo))
+
+    assert caught.value is interrupt
+    if report_fails:
+        assert isinstance(interrupt.__cause__, mnnvl.MnnvlCollectiveError)
+    comm.allgather.assert_called_once_with(False)
+    lifecycle.unregister(client)
+    state = coordinator._find_shared_state()
+    assert state is not None and state.ref_count == 1
+    release.assert_not_called()
+    memory.checkpoint_fail_closed.assert_called_once_with()
+    memory._checkpoint_restore_failed.assert_not_called()
+    memory._checkpoint_restore_complete.assert_not_called()
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("exc, cleanup", [(RuntimeError, "unmap"), (KeyboardInterrupt, "release")])
 def test_checkpoint_restore_failure_after_watchdog_start_stops_it(
     monkeypatch: pytest.MonkeyPatch,
@@ -528,24 +572,28 @@ def test_checkpoint_restore_reports_local_failure_to_every_rank(
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("two_sided", [False, True])
+@pytest.mark.parametrize("veto", [False, True])
 def test_restore_rejects_ready_payload_without_peer_confirmation(
-    monkeypatch: pytest.MonkeyPatch, two_sided: bool
+    monkeypatch: pytest.MonkeyPatch, two_sided: bool, veto: bool
 ) -> None:
     monkeypatch.setattr(torch.cuda, "synchronize", Mock())
-    monkeypatch.setattr(mnnvl, "_MNNVL_CHECKPOINT_ORPHANED_REQUESTS", [])
-    ready = None if two_sided else True
+    monkeypatch.setattr(mnnvl, "_MNNVL_CHECKPOINT_ORPHANED_REQUESTS", {})
+    monkeypatch.setattr(mnnvl, "_MNNVL_CHECKPOINT_COLLECTIVE_TIMEOUT_S", 0.0)
+    payload = SimpleNamespace(test=lambda: (True, None if two_sided else True))
+    decision = SimpleNamespace(test=lambda: (veto, False))
+    expected = TimeoutError if veto else mnnvl._UnconfirmedDecision
     comm = SimpleNamespace(
         Get_rank=lambda: 0,
         Get_size=lambda: 2,
-        irecv=lambda **kw: SimpleNamespace(test=lambda: (True, ready), wait=lambda: False),
-        isend=lambda *args, **kw: SimpleNamespace(test=lambda: (True, None), wait=lambda: None),
+        irecv=lambda source, tag: decision if tag == mnnvl._MNNVL_DECISION_TAG else payload,
+        isend=lambda *args, **kw: SimpleNamespace(test=lambda: (True, None)),
     )
     if two_sided:
         memories = [Mock(), Mock()]
         monkeypatch.setattr(MnnvlMoe, "moe_workspace", memories[0])
         monkeypatch.setattr(MnnvlMoe, "moe_prepare_workspace", memories[1])
         monkeypatch.setattr(MnnvlMoe, "moe_workspace_tensor", None)
-        with pytest.raises(TimeoutError):
+        with pytest.raises(expected) as caught:
             MnnvlMoe.checkpoint_restore(comm)
     else:
         lifecycle, memory, metainfo = _make_lifecycle()
@@ -555,16 +603,57 @@ def test_restore_rejects_ready_payload_without_peer_confirmation(
         lifecycle.register(
             client, watchdog_timeout_s=5.0, watchdog_poll_interval_s=0.1, watchdog_on_timeout=None
         )
-        with pytest.raises(TimeoutError):
+        with pytest.raises(expected) as caught:
             lifecycle.checkpoint_restore(comm, Mock(return_value=metainfo))
         assert client.reset_count == 1
         assert lifecycle.watchdog_for(client) is None
         state = lifecycle.coordinator._find_shared_state()
         assert state is not None and state.ref_count == 0 and state.watchdog is None
+    if not veto:
+        assert isinstance(caught.value.__cause__, TimeoutError)
     for memory in memories:
         memory.checkpoint_fail_closed.assert_called_once_with()
         memory._checkpoint_restore_failed.assert_not_called()
         memory._checkpoint_restore_complete.assert_not_called()
+
+
+@pytest.mark.cpu_only
+def test_interrupted_mnnvl_wakeup_stops_workers_after_peer_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch import virtual_memory
+    from tensorrt_llm.executor.base_worker import BaseWorker
+
+    worker = Mock(rank=0)
+    worker.llm_args.parallel_config.world_size = 2
+    engine = worker.engine
+    engine._sleep_wakeup_lock = nullcontext()
+    engine.control_action.return_value = nullcontext()
+    engine._has_mnnvl_checkpoint_resources.return_value = True
+    comm = engine._sleep_wakeup_comm
+    comm.iprobe.return_value = True
+
+    def acknowledge(payload: dict, **kwargs) -> None:
+        comm.recv.return_value = {
+            "status": "ok",
+            "op_id": payload["op_id"],
+            "phase": payload["action"],
+        }
+
+    comm.send.side_effect = acknowledge
+    cause = mnnvl._UnconfirmedDecision("peer accepted")
+    interrupt = KeyboardInterrupt()
+    interrupt.__cause__ = cause
+    engine._run_mnnvl_checkpoint_resources.side_effect = interrupt
+    monkeypatch.setattr(torch.cuda, "synchronize", Mock())
+    monkeypatch.setattr(virtual_memory, "materialize_with_tag", Mock())
+
+    with pytest.raises(KeyboardInterrupt) as caught:
+        BaseWorker._multi_rank_sleep_wakeup(worker, "wakeup", [])
+
+    assert caught.value is interrupt and caught.value.__cause__ is cause
+    assert comm.recv.return_value["phase"] == "commit"
+    worker._fail_stop_divergent_sleep_wakeup.assert_called_once()
 
 
 def test_two_sided_checkpoint_prepare_rejects_active_shared_owner(

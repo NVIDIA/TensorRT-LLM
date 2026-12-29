@@ -467,6 +467,21 @@ def _migration_failure(
     return failure, interrupt
 
 
+def _migration_errors(
+    transport: PeerSlotTransport, failure: str | None, interrupt: BaseException | None
+) -> list[str]:
+    """Report once and preserve a pending cancellation if reporting fails."""
+    try:
+        errors = transport.allgather(failure)
+    except Exception as error:
+        if interrupt is not None:
+            raise interrupt from error
+        raise
+    if interrupt is not None:
+        raise interrupt
+    return [f"rank {rank}: {message}" for rank, message in enumerate(errors) if message]
+
+
 def migrate_backend_weights(
     backends: Mapping[int, AdaptiveEplbBackend],
     transport: PeerSlotTransport,
@@ -487,10 +502,7 @@ def migrate_backend_weights(
             plans = {layer: _plan_layer(layer, backends[layer]) for layer in sorted(backends)}
         except BaseException as exc:
             failure, interrupt = _migration_failure(exc)
-    errors = transport.allgather(failure)
-    if interrupt is not None:
-        raise interrupt
-    failed = [f"rank {rank}: {message}" for rank, message in enumerate(errors) if message]
+    failed = _migration_errors(transport, failure, interrupt)
     if failed:
         what = "adaptive EPLB weight migration failed checking the backend planes"
         raise RuntimeError(f"{what}: {'; '.join(failed)}")
@@ -505,7 +517,7 @@ def migrate_backend_weights(
         # window before the EP ranks have agreed on this layer's layout.
         try:
             transport.agree_layout(layer, layout, failure)
-        except RuntimeError as error:
+        except Exception as error:
             if interrupt is not None:
                 raise interrupt from error
             raise
@@ -520,10 +532,7 @@ def migrate_backend_weights(
             torch.cuda.synchronize(device)
     except BaseException as exc:
         failure, interrupt = _migration_failure(exc)
-    errors = transport.allgather(failure)
-    if interrupt is not None:
-        raise interrupt
-    failed = [f"rank {rank}: {message}" for rank, message in enumerate(errors) if message]
+    failed = _migration_errors(transport, failure, interrupt)
     if failed:
         raise RuntimeError(f"adaptive EPLB weight migration failed: {'; '.join(failed)}")
     return moved

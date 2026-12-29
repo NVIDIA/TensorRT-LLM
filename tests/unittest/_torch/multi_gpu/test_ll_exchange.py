@@ -990,7 +990,6 @@ def test_group_exchange_is_cached_per_gather_head_dim(monkeypatch):
     def create(cls, mapping, group_size, max_bytes, max_merge_rows, num_channels, gather_head_dim):
         created.append(gather_head_dim)
         return SimpleNamespace(
-            _buffers=SimpleNamespace(owner=SimpleNamespace(publish=dict.__setitem__)),
             transport="ipc",
             gather_head_dim=gather_head_dim,
             num_channels=num_channels,
@@ -1002,8 +1001,12 @@ def test_group_exchange_is_cached_per_gather_head_dim(monkeypatch):
         (classmethod(create)),
     )
     monkeypatch.setattr(ll_exchange, "_GROUP_EXCHANGES", {})
-    mapping = SimpleNamespace(tp_group=[0, 1], tp_rank=0, tp_size=2)
+    monkeypatch.delenv("TLLM_DISABLE_MPI", raising=False)
+    mapping = Mapping(world_size=2, tp_size=2)
+    assert ll_exchange.get_tp_group_exchange(mapping, 0, 1 << 20, 64, 3) is None
     a = ll_exchange.get_tp_group_exchange(mapping, 2, 1 << 20, 64, 3, gather_head_dim=256)
+    dp = Mapping(world_size=2, tp_size=2, enable_attention_dp=True)
+    assert ll_exchange.get_tp_group_exchange(dp, 2, 1 << 20, 64, 3, gather_head_dim=256) is None
     b = ll_exchange.get_tp_group_exchange(mapping, 2, 1 << 20, 64, 3, gather_head_dim=128)
     assert ll_exchange.get_tp_group_exchange(mapping, 2, 1 << 20, 64, 3, gather_head_dim=256) is a
     assert b.gather_head_dim == 128 and created == [256, 128]

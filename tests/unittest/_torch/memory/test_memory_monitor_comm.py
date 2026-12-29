@@ -317,10 +317,11 @@ def test_ipc_buffers_can_be_read_while_other_threads_create_and_free_them(_ipc_s
 
 
 @pytest.mark.cpu_only
-def test_peer_vote_reads_committed_status_without_numpy_scalars(monkeypatch):
+@pytest.mark.parametrize("size", [256, 512])
+def test_peer_vote_reads_committed_status_without_numpy_scalars(monkeypatch, size):
     import numpy as np
 
-    from tensorrt_llm._torch.distributed.peer_buffers import _READY, _UNSAFE, _PeerVote
+    from tensorrt_llm._torch.distributed import peer_buffers
 
     class NoScalars(np.ndarray):
         def __getitem__(self, key):
@@ -328,15 +329,59 @@ def test_peer_vote_reads_committed_status_without_numpy_scalars(monkeypatch):
 
     slot = np.empty(1, dtype=np.int32).view(NoScalars)
     comm = Mock()
-    comm.Get_rank.return_value, comm.Get_size.return_value = 0, 2
+    comm.Get_rank.return_value, comm.Get_size.return_value = 0, size
     monkeypatch.setattr(np, "empty", lambda *args, **kwargs: slot)
-    vote = _PeerVote(comm)
-    for status in (_READY, _UNSAFE, 0, 1):
+    vote = peer_buffers._PeerVote(comm)
+    if size > 256:
+        assert vote.decide(257) == 257
+    decoder = Mock()
+    decoder.from_bytes.side_effect = MemoryError
+    monkeypatch.setattr(peer_buffers, "int", decoder, raising=False)
+    for status in (peer_buffers._READY, peer_buffers._UNSAFE, 1):
         assert vote.decide(status) == status
+    decoder.from_bytes.assert_not_called()
+    assert vote.decide(0) == 0
 
 
 @pytest.mark.cpu_only
-def test_peer_cache_reservation_precedes_transport_refusal(monkeypatch):
+def test_peer_vote_gather_needs_no_python_mode_restore_after_collective(monkeypatch):
+    from contextlib import contextmanager
+
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    from tensorrt_llm._torch.distributed import mnnvl_memory, peer_buffers
+
+    class RejectDispatch(TorchDispatchMode):
+        def __torch_dispatch__(self, *args, **kwargs):
+            raise AssertionError("host gather reached a dispatch mode")
+
+    gather = Mock(side_effect=lambda dst, src, group: dst.copy_(src.expand_as(dst)))
+    reduce = Mock()
+    disable = peer_buffers._disable_current_modes
+
+    @contextmanager
+    def fail_restore_after_gather():
+        with disable():
+            yield
+        if gather.called:
+            raise MemoryError("restore")
+
+    comm = mnnvl_memory.ProcessGroupComm(Mock())
+    monkeypatch.setattr(comm, "Get_rank", lambda: 0)
+    monkeypatch.setattr(comm, "Get_size", lambda: 2)
+    monkeypatch.setattr(peer_buffers, "_disable_current_modes", fail_restore_after_gather)
+    monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", gather)
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
+    with RejectDispatch():
+        assert peer_buffers._PeerVote(comm).agree((1,), None)
+    gather.assert_called_once()
+    assert reduce.call_count == 3  # Vote storage, gather storage and final agreement.
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("group", [False, True], ids=["key", "group"])
+@pytest.mark.parametrize("rank", [0, 1])
+def test_peer_cache_reservation_precedes_transport_refusal(monkeypatch, group, rank):
     from types import SimpleNamespace
 
     from tensorrt_llm import _utils
@@ -344,27 +389,77 @@ def test_peer_cache_reservation_precedes_transport_refusal(monkeypatch):
     from tensorrt_llm._torch.distributed import ll_exchange, mnnvl_memory
     from tensorrt_llm.mapping import Mapping
 
+    error = MemoryError("reserve")
+
     class FullCache(dict):
         def __setitem__(self, key, value):
-            raise MemoryError("reserve")
+            raise error
+
+    def lookup(mapping):
+        if group:
+            return ll_exchange.get_tp_group_exchange(mapping, 2, 4096, 1, 1)
+        return ll_exchange.create_tp_key_exchange(mapping, 64)
+
+    def reduce(send, status, *, op):
+        if comm.Allgather.called and rank == 0:
+            status[0] = -1  # Rank one could not reserve its entry.
 
     comm = SimpleNamespace(
-        Get_rank=lambda: 0,
+        Get_rank=lambda: rank,
         Get_size=lambda: 2,
-        Allreduce=Mock(),
-        Allgather=lambda fields, rows: rows.fill(0),
+        Allreduce=Mock(side_effect=reduce),
+        Allgather=Mock(side_effect=lambda fields, rows: rows.fill(0)),
     )
     monkeypatch.setattr(_utils, "mpi_disabled", lambda: False)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    device = Mock(return_value=0)
+    monkeypatch.setattr(torch.cuda, "current_device", device)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(mnnvl_memory.TpMnnvlMemory, "get_comm", lambda _: comm)
     monkeypatch.setattr(mnnvl_memory.MnnvlMemory, "supports_mnnvl", lambda: False)
-    monkeypatch.setattr(ll_exchange, "_EXCHANGES", FullCache())
-    mapping = Mapping(world_size=2, rank=0, tp_size=2, gpus_per_node=1)
+    cache = FullCache() if rank else {}
+    monkeypatch.setattr(ll_exchange, "_GROUP_EXCHANGES" if group else "_EXCHANGES", cache)
+    args = dict(world_size=2, rank=rank, tp_size=2, moe_ep_size=2, gpus_per_node=1)
+    assert lookup(Mapping(**args, enable_attention_dp=True)) is None
+    device.assert_not_called()
+    assert not cache
+
+    mapping = Mapping(**args)
+    if rank:
+        exchange = ll_exchange.TPGroupExchange if group else ll_exchange.TPKeyExchange
+        monkeypatch.setattr(exchange, "buffer_bytes", Mock(side_effect=MemoryError("size")))
+        monkeypatch.setattr(ll_exchange.triton, "next_power_of_2", Mock(side_effect=MemoryError))
     with pytest.raises(RuntimeInitError) as exc:
-        ll_exchange.create_tp_key_exchange(mapping, 64)
-    assert isinstance(exc.value.__cause__, MemoryError)
+        lookup(mapping)
+    comm.Allgather.assert_called_once()
+    if rank:
+        assert exc.value.__cause__ is error
+        assert tuple(comm.Allgather.call_args.args[0]) == (0, 1, 0, 255 if group else 0)
     assert comm.Allreduce.call_args.args[1][0] == -1
-    assert not ll_exchange._EXCHANGES
+    assert not cache
+
+
+@pytest.mark.cpu_only
+def test_peer_cache_keeps_workspace_on_return_interrupt(monkeypatch):
+    import gc
+    import weakref
+
+    from tensorrt_llm._torch.distributed import ll_exchange
+
+    def interrupt_read(self, name):
+        assert name == "value"
+        raise KeyboardInterrupt
+
+    cache = {}
+    workspace = Mock()
+    ref = weakref.ref(workspace)
+    with monkeypatch.context() as patch:
+        patch.setattr(ll_exchange._CacheEntry, "__getattribute__", interrupt_read)
+        with pytest.raises(KeyboardInterrupt):
+            ll_exchange._cached_workspace(cache, 0, ref)
+    del workspace
+    gc.collect()
+    assert ref() is not None
+    assert ll_exchange._cached_workspace(cache, 0, lambda: pytest.fail("cold miss")) is ref()
 
 
 class _Cudart:

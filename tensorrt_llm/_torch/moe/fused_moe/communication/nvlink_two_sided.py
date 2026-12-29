@@ -36,6 +36,7 @@ from tensorrt_llm._torch.distributed.mnnvl_memory import (
 from tensorrt_llm._torch.mnnvl_alltoall_workspace import (
     _collect_active_ranks,
     _fail_workspace_restore,
+    _raise_restore_interrupt,
 )
 from tensorrt_llm.mapping import Mapping
 
@@ -51,6 +52,13 @@ class MoEAlltoallInfo:
     recv_rank_local_indices: torch.Tensor
     backward_recv_rank_local_indices: torch.Tensor
     local_token_allocation_count: int
+
+
+def _first_failure(errors: list[str | None]) -> str | None:
+    for rank, error in enumerate(errors):
+        if error is not None:
+            return f"rank {rank}: {error}"
+    return None
 
 
 class MnnvlMoe:
@@ -71,16 +79,11 @@ class MnnvlMoe:
     def checkpoint_restore(comm: MnnvlCheckpointCommunicator) -> None:
         """Restore TRT-native two-sided MoE workspaces at their original virtual addresses."""
 
-        def first_failure(errors: list[str | None]) -> str | None:
-            for rank, error in enumerate(errors):
-                if error is not None:
-                    return f"rank {rank}: {error}"
-            return None
-
         workspaces = (MnnvlMoe.moe_workspace, MnnvlMoe.moe_prepare_workspace)
         restored_workspaces = []
         initializing = None
         can_rollback = True
+        local_error = None
         try:
             for workspace in workspaces:
                 if workspace is not None and workspace.checkpoint_restore(comm):
@@ -90,7 +93,6 @@ class MnnvlMoe:
             restored_main_workspace = any(
                 workspace is MnnvlMoe.moe_workspace for workspace in restored_workspaces
             )
-            local_error = None
             try:
                 if restored_main_workspace and MnnvlMoe.moe_workspace_tensor is not None:
                     assert MnnvlMoe.moe_mapping is not None
@@ -112,7 +114,8 @@ class MnnvlMoe:
                 comm,
                 None if local_error is None else type(local_error).__name__,
                 operation="two-sided frontend readiness",
-                decide=first_failure,
+                decide=_first_failure,
+                bounded=True,
             )
             can_rollback = failure is not None
             if local_error is not None:
@@ -121,11 +124,12 @@ class MnnvlMoe:
                 raise RuntimeError(f"Native two-sided MoE restore failed on {failure}")
             for workspace in restored_workspaces:
                 workspace._checkpoint_restore_complete()
-        except BaseException:
+        except BaseException as error:
             for workspace in restored_workspaces:
                 _fail_workspace_restore(
                     workspace, retain=not can_rollback or workspace is initializing
                 )
+            _raise_restore_interrupt(local_error, error)
             raise
 
     @staticmethod

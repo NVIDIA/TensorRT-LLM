@@ -22,6 +22,7 @@ import numpy as np
 import pytest
 import torch
 
+from tensorrt_llm._torch.distributed.peer_buffers import _READY, _UNSAFE
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default import (  # noqa: E501
     modeling as M,
 )
@@ -100,6 +101,8 @@ def test_draft_engages_only_on_a_served_uniform_graph_step():
     shard = _shard()
     shard.begin_step(_spec_md((2, 2, 2, 2)))
     assert shard.draft_engages(2)
+    shard.begin_step(_spec_md((2, 2, 2)))
+    assert not shard.draft_engages(2)
     shard.begin_step(_spec_md((2, 2, 3, 2)))  # unequal counts in the group
     assert not shard.draft_engages(2)
     shard.begin_step(_spec_md((3, 3, 3, 3)))  # not a served count
@@ -182,11 +185,11 @@ class _Head:
         return torch.zeros(x.shape[0], self.weight.shape[0], dtype=torch.bfloat16)
 
 
-def _build_shell(sizes=(1, 2, 4, 8, 16, 32, 40, 64, 80)):
+def _build_shell(sizes=(1, 2, 4, 8, 16, 32, 40, 64, 80), tp_size=4):
     core = SimpleNamespace(
         mtp_enabled=True,
-        mapping=SimpleNamespace(enable_lm_head_tp_in_adp=False, gpus_per_node=4),
-        dp_size=8,
+        mapping=SimpleNamespace(enable_lm_head_tp_in_adp=False, gpus_per_node=4, tp_size=tp_size),
+        dp_size=tp_size,
         dp_rank=1,
         vocab=8,
         hidden=4,
@@ -199,7 +202,13 @@ def _build_shell(sizes=(1, 2, 4, 8, 16, 32, 40, 64, 80)):
 
 
 def _patch_build(
-    monkeypatch, reports_bad=(), dp=True, no_group=False, peer_status=1, sent=None, buffers=None
+    monkeypatch,
+    reports_bad=(),
+    dp=True,
+    no_group=False,
+    peer_status=_READY,
+    sent=None,
+    buffers=None,
 ):
     import tensorrt_llm._torch.distributed.peer_buffers as pb
     import tensorrt_llm._torch.speculative.group_sharded_sampling as gss
@@ -242,7 +251,7 @@ def test_build(monkeypatch, group, size, transport):
     created = _patch_build(monkeypatch, reports_bad=[8])
     monkeypatch.setattr(M, "_DP_HEAD_SHARD_REQUESTS", {"verify": (1, 32), "draft": (1, 64)})
     monkeypatch.setattr(M, "_DP_HEAD_SHARD_REQUESTS", {"verify": (1, 32), "draft": (1, 64)})
-    shell = _build_shell()
+    shell = _build_shell(tp_size=size)
     shard = M._dp_head_shard_build(shell, torch.device("cpu"))
     # verify: 4 rows a request at 1..32 requests; draft: 1..64 requests; 8 failed on a peer.
     assert shard.verify_rows == {4, 16, 32, 64, 128}
@@ -299,18 +308,30 @@ def test_build_declines(monkeypatch, case):
     assert not created and not sent
 
 
+@pytest.mark.parametrize("mpi_disabled", [True, False])
+def test_build_skips_split_before_parent_vote(monkeypatch, mpi_disabled):
+    from tensorrt_llm import _utils
+    from tensorrt_llm._torch.distributed.peer_buffers import _PeerVote
+
+    monkeypatch.setenv(M.DP_HEAD_SHARD_ENV, "1")
+    monkeypatch.setenv(M.DP_HEAD_SHARD_GROUP_ENV, "node")
+    monkeypatch.setattr(_utils, "mpi_disabled", lambda: mpi_disabled)
+    created = _patch_build(monkeypatch)
+    monkeypatch.setattr(_PeerVote, "for_tp", lambda mapping: pytest.fail("unexpected TP vote"))
+    shell = _build_shell(tp_size=8)
+    assert M._dp_head_shard_build(shell, torch.device("cpu")) is None
+    assert not created and shell.spec_worker.draft_head is None
+
+
 @pytest.mark.parametrize("where", ["this rank", "a peer"])
-def test_build_agrees_when_a_group_is_missing(monkeypatch, where):
-    """A rank whose group could not be built still joins the attention-DP exchange, and every
-    rank then declines: under `node` the other group may have built its own, and a rank that
-    returned early would leave that group's members waiting in the exchange."""
+def test_build_agrees_on_refusal(monkeypatch, where):
     monkeypatch.setenv(M.DP_HEAD_SHARD_ENV, "1")
     sent = []
     buffers = Mock()
     _patch_build(
         monkeypatch,
         no_group=where == "this rank",
-        peer_status=0 if where == "a peer" else 1,
+        peer_status=0 if where == "a peer" else _READY,
         sent=sent,
         buffers=buffers,
     )
@@ -318,7 +339,7 @@ def test_build_agrees_when_a_group_is_missing(monkeypatch, where):
     warned = []
     monkeypatch.setattr(M.logger, "warning", warned.append)
     assert M._dp_head_shard_build(shell, torch.device("cpu")) is None
-    assert sent == [int(where == "a peer")]
+    assert sent == ([_READY] if where == "a peer" else [0])
     if where == "a peer":
         buffers.abort.assert_called_once_with()
     else:
@@ -347,14 +368,54 @@ def test_build_reports_validation_error_before_quarantining(monkeypatch):
     sync = Mock()
     monkeypatch.setattr(torch.cuda, "synchronize", sync)
     for fault in (torch.OutOfMemoryError("validation failed"), None):
-        _patch_build(monkeypatch, sent=sent, peer_status=sent[0] if sent else 1)
+        _patch_build(monkeypatch, sent=sent, peer_status=sent[0] if sent else _READY)
         check = Mock(side_effect=fault, return_value=[])
         monkeypatch.setattr(M, "_dp_head_shard_check", check)
         with pytest.raises(RuntimeInitError, match="validate"):
             M._dp_head_shard_build(_build_shell(), torch.device("cuda"))
         check.call_args.args[0].buffers.quarantine.assert_called_once_with()
     assert sync.call_count == 2
-    assert sent == [-1, 1]
+    assert sent == [_UNSAFE, _READY]
+
+
+@pytest.mark.parametrize("fault", ["first-input", "after-write", "fence", "cleanup"])
+def test_build_first_input_oom_requires_confirmed_cleanup(monkeypatch, fault):
+    from tensorrt_llm._errors import RuntimeInitError
+
+    monkeypatch.setenv(M.DP_HEAD_SHARD_ENV, "verify")
+    monkeypatch.setenv(M.DP_HEAD_SHARD_GROUP_ENV, "node")
+    check = M._dp_head_shard_check
+    buffers = Mock()
+    sent = []
+    _patch_build(monkeypatch, buffers=buffers, sent=sent)
+    monkeypatch.setattr(M, "_dp_head_shard_check", check)
+    candidate = Mock()
+    monkeypatch.setattr(M, "_DpHeadShard", candidate)
+    sync = Mock(side_effect=RuntimeError("fence") if fault == "fence" else None)
+    monkeypatch.setattr(torch.cuda, "synchronize", sync)
+    if fault == "after-write":
+        monkeypatch.setattr(_Head, "__call__", Mock(side_effect=torch.OutOfMemoryError))
+    else:
+        monkeypatch.setattr(torch, "randn", Mock(side_effect=torch.OutOfMemoryError))
+    if fault == "cleanup":
+        buffers.abort.side_effect = RuntimeInitError("cleanup")
+    shell = _build_shell(sizes=(1, 2))
+    if fault == "first-input":
+        assert M._dp_head_shard_build(shell, torch.device("cuda")) is None
+        buffers.quarantine.assert_not_called()
+    else:
+        with pytest.raises(RuntimeInitError):
+            M._dp_head_shard_build(shell, torch.device("cuda"))
+        buffers.quarantine.assert_called_once()
+    sync.assert_called_once()
+    candidate.assert_not_called()
+    assert shell.spec_worker.draft_head is None
+    if fault in ("first-input", "cleanup"):
+        assert sent == [0]
+        buffers.abort.assert_called_once()
+    else:
+        assert sent == [_UNSAFE]
+        buffers.abort.assert_not_called()
 
 
 def test_refit_keeps_declined_head(monkeypatch):
