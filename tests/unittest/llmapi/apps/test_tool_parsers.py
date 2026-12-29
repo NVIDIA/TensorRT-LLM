@@ -9942,16 +9942,22 @@ _GLM_VALUES = sorted({row[0] for row in _GLM_TYPED_VALUES})
 # schema gives the key decodes its value; without one the value is the text the
 # model wrote.
 _UNTYPED_PROPERTY = {"description": "free-form"}
+_NULLABLE_COUNT = {"enum": [None, 1, 2]}
+_NULLABLE_CODE = {"enum": ["1", None]}
 _GLM_TYPING_CASES = [
     (_glm_typed_tool("f", n="integer"), "no_such_tool", "n", "42", "42"),
     (_glm_typed_tool("f", n="integer"), "f", "extra", '{"a":1}', '{"a":1}'),
     (_glm_tool("f", {"v": _UNTYPED_PROPERTY}), "f", "v", "true", "true"),
     (_glm_typed_tool("f", n="integer"), "f", "n", "42", 42),
     (_glm_typed_tool("f", flag="boolean"), "f", "flag", "true", True),
+    (_glm_tool("f", {"v": _NULLABLE_COUNT}), "f", "v", "1", 1),
+    (_glm_tool("f", {"v": _NULLABLE_COUNT}), "f", "v", "null", None),
+    (_glm_tool("f", {"v": _NULLABLE_CODE}), "f", "v", "1", "1"),
 ]
 _GLM_TYPING_CASE_IDS = [
     "undeclared tool", "undeclared key", "property without a type",
-    "declared integer", "declared boolean"
+    "declared integer", "declared boolean", "nullable integer enum",
+    "null in integer enum", "nullable string enum"
 ]
 
 _GLM_TOOLS = [_glm_typed_tool("f", code="string", n="integer", opts="object")]
