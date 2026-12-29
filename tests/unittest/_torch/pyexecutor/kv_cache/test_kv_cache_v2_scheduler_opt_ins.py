@@ -138,12 +138,14 @@ def test_a_failed_prepare_preempts_on_the_first_attempt(monkeypatch, opted_in, c
     requester = make_ctx_request(0, 100)
     requester.is_context_only_request = True
 
-    out = sched.schedule_request([requester, _started(1, 128, context_only=True)], set())
+    reqs = [requester, _started(1, 128, context_only=True), make_ctx_request(2, 100)]
+    out = sched.schedule_request(reqs, set())
 
     assert _victims(mgr) == ([1] if opted_in else [])
     assert ids(out.recompute_paused_requests) == ([1] if opted_in else [])
-    # A preempting failure stops the pass; a chunked one that does not preempt skips the request.
-    assert ids(out.context_requests) == ([1] if chunked and not opted_in else [])
+    # A preempting failure stops the pass, so request 2 does not take the freed pages; a chunked
+    # failure that does not preempt skips only the failed request.
+    assert sorted(ids(out.context_requests)) == ([1, 2] if chunked and not opted_in else [])
 
 
 @pytest.mark.parametrize(("opted_in", "held"), [(True, False), (False, False), (True, True)])

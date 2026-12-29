@@ -268,7 +268,7 @@ def test_release_waits_for_the_device_before_it_frees_the_request(monkeypatch, e
     executor.disable_overlap_scheduler = False
     executor.kv_connector_manager = executor.model_engine = executor.draft_model_engine = None
     executor._prefetched_request_ids = set()
-    executor.disagg = Mock()
+    executor._disagg_coordinator = Mock()
     order = []
     executor.sampler = Mock(release_request=lambda req: order.append("sampler"))
     executor.resource_manager = Mock(free_resources=lambda req: order.append("resources"))
