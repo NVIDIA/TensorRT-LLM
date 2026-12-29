@@ -1110,3 +1110,49 @@ def test_sm103_pdl_waits_for_positions(monkeypatch: pytest.MonkeyPatch) -> None:
             assert torch.equal(_bits(ctrl_b), _bits(ref_b))
             assert torch.equal(ctrl_q.view(torch.uint8), ref_lq.view(torch.uint8))
             assert torch.equal(ctrl_s, ref_ls)
+
+
+@torch.inference_mode()
+def test_sm103_paired_cache_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The paired decode reuses the same row images as the default one, eagerly and under graph replay."""
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("SM103 paired cache rows required")
+    rows = 6
+    case = _case(rows, 8, 128, 512, mapped=True, seed=219)
+    q, swa, si, main, _, sink, _ = case
+    image_bytes = direct_decode.main_rows_bytes(8, 128, 512, q.device)
+    positions = torch.arange(rows, dtype=torch.int32, device=q.device)
+    angles = torch.arange(rows * 32, device=q.device, dtype=torch.float32).reshape(rows, 32)
+    rope = (positions, torch.stack((angles.cos(), angles.sin()), dim=1))
+    slots = torch.empty((rows, 512), dtype=torch.int64, device=q.device)
+    image = torch.empty((rows, image_bytes), dtype=torch.uint8, device=q.device)
+    reuse = (q, swa, si, main, slots, sink, None)
+    monkeypatch.setattr(direct_decode, "_COMPILED", {})
+    monkeypatch.setattr(direct_decode, "get_env_enable_pdl", lambda: True)
+
+    def run(paired):
+        first = _run(case, query_rope=rope, slots_out=slots, rows_out=image, paired_rows=paired)
+        slots.add_(0)
+        last = _run(
+            reuse,
+            query_rope=rope,
+            main_ready=True,
+            rows_in=image,
+            output_rope=True,
+            paired_rows=paired,
+        )
+        return first, last
+
+    first, last = run(False)
+    expected = (first, last, slots.clone(), image.clone())
+    assert len(direct_decode._COMPILED) == 2
+    run(True)
+    assert len(direct_decode._COMPILED) == 4
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        first, last = run(True)
+    image.fill_(255)
+    slots.fill_(-1)
+    graph.replay()
+    for actual, reference in zip((first, last, slots, image), expected, strict=True):
+        assert torch.equal(_bits(actual), _bits(reference))

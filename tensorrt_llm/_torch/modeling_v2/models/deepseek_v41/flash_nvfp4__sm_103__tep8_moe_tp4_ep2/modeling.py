@@ -1104,12 +1104,15 @@ class _Layer(nn.Module):
         tp16_ll_decode: bool = False,
         sm103_decode: bool = False,
         ll_decode: bool = False,
+        *,
+        single_request_generation: bool = False,
     ) -> None:
         """`lamport_fc2`: the model's Lamport FC2 buffer (`lowm_lamport_buffer`), or None. `sm103`: the GPU is SM103
         (`ModelingV2Core.sm103`). `tp16_ll_decode`: the low-latency decode of the TP16 layout on SM103
         (`ModelingV2Core.tp16_replicas` and `ll_decode`). `sm103_decode`: an SM103 generation server whose decode graphs
         run six rows (`ModelingV2Core.sm103`, `generation_role` and `six_rows`). `ll_decode`: the low-latency decode
-        (`ModelingV2Core.ll_decode`)."""
+        (`ModelingV2Core.ll_decode`). `single_request_generation`: a generation server of one request per step
+        (`ModelingV2Core.single_request_generation`)."""
         self._router_first_rows = (
             _LL_ROWS if ll_decode and self.count_shared and self._shared_stream is not None else 0
         )
@@ -1148,7 +1151,11 @@ class _Layer(nn.Module):
             engram_gate_collapse_norm.prepare(self.moe.gate_bias.device)
         self.moe.post_load(sm103, tp16_ll_decode)
         self.attn.post_load(
-            dd_cluster16, sm103, sm103_decode=sm103_decode, tp16_ll_decode=tp16_ll_decode
+            dd_cluster16,
+            sm103,
+            sm103_decode=sm103_decode,
+            tp16_ll_decode=tp16_ll_decode,
+            single_request_generation=single_request_generation,
         )
         if hc_boundary.supported(self.dim):
             # The single-pass boundary's fragments keep the stored FP32 mixer, which its kernel rounds itself.
@@ -1898,6 +1905,7 @@ class ModelingV2Core(DecoderModel):
                 self.tp16_replicas and self.ll_decode,
                 self.sm103 and self.generation_role and self.six_rows,
                 self.ll_decode,
+                single_request_generation=self.single_request_generation,
             )
             if layer.engram is not None:
                 layer.engram.table.post_load_weights()  # an importer of a node-shared table waits for its owner

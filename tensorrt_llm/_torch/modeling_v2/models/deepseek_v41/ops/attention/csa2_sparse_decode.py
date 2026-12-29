@@ -475,7 +475,9 @@ class Csa2DirectDecode(OpWrapper):
     Keys-as-M launches (8 heads, a 128-row window, <= 16 rows; on SM103 six mapped rows over 512 selections): `rows_out`
     also stores the decoded main rows and `rows_in` copies them in (final when the launch starts); `swa_ready`: the
     window rows were final when the launch started (on SM107 the query too, before the preceding launch; SM103 reads it
-    after the wait; same bits). `cluster16`: SM107 16-CTA rows, another FP32 sum, deterministic.
+    after the wait; same bits). `cluster16`: SM107 16-CTA rows, another FP32 sum, deterministic. `paired_rows` (the
+    caller's load-time choice): an SM103 launch of six rows over 512 selections under PDL that writes or reads the
+    main-row image decodes its cache rows with BF16x2 products; same bits.
     """
 
     ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
@@ -524,6 +526,22 @@ class Csa2DirectDecode(OpWrapper):
             spec=dict(heads=8, reqs=[(3000, 6)], ratio=2, topk=512, swa_ready=True),
         ),
         Cell(
+            why=(
+                "tep8 SM103 LL index source and Reuse layer: six rows over 512 selections export, then read "
+                "back, the decoded main rows (`rows_out` / `rows_in`) with paired BF16 cache rows (`paired_rows`) "
+                "under the query and output RoPE (`o_rope`)"
+            ),
+            spec=dict(
+                heads=8,
+                reqs=[(3000, 6)],
+                ratio=2,
+                topk=512,
+                o_rope=True,
+                rows_image=True,
+                paired_rows=True,
+            ),
+        ),
+        Cell(
             why="the TP16 LL call: six rows, 512 selections, 16-CTA clusters, 0% carveout, `o_rope`",
             spec=dict(
                 heads=8,
@@ -563,6 +581,7 @@ class Csa2DirectDecode(OpWrapper):
         o_rope: bool = False,
         smem_carveout: Optional[int] = None,
         cluster16: bool = False,
+        paired_rows: bool = False,
     ) -> torch.Tensor:
         from tensorrt_llm._torch.attention.backends.sparse.csa2.direct_decode import (
             MAX_ROWS,
@@ -601,6 +620,7 @@ class Csa2DirectDecode(OpWrapper):
                 query_rope=None if rope is None else (q_rope[0], rope), slots_out=slots_out,
                 output_rope=o_rope, main_ready=rows_in is not None, rows_out=rows_out, rows_in=rows_in,
                 inputs_ready=inputs_ready, swa_ready=swa_ready, smem_carveout=smem_carveout, cluster16=cluster16,
+                paired_rows=paired_rows,
             )  # fmt: skip
         assert rows_out is None and rows_in is None and not swa_ready, (
             "the main-row image and the ready window rows are one-launch forms"
@@ -655,6 +675,7 @@ class Csa2DirectDecode(OpWrapper):
         o_rope: bool = False,
         smem_carveout: Optional[int] = None,
         cluster16: bool = False,
+        paired_rows: bool = False,
     ) -> torch.Tensor:
         """`csa2_sparse_attn` over pool rows; `q_rope` / `o_rope` rotate by `csa2_rope_inplace.reference`; supplied
         `swa_rows` / `visible` must be the derived ones; the launch-only arguments are ignored here."""
@@ -694,6 +715,7 @@ class Csa2DirectDecode(OpWrapper):
         o_rope: bool = False,
         smem_carveout: Optional[int] = None,
         cluster16: bool = False,
+        paired_rows: bool = False,
     ) -> None:
         assert q.dim() == 3 and q.shape[2] == HEAD_DIM and q.dtype == torch.bfloat16
         assert window == 128, "the direct kernel reads a 128-row window"

@@ -636,12 +636,15 @@ class _Attention(nn.Module):
         sm103: bool = False,
         sm103_decode: bool = False,
         tp16_ll_decode: bool = False,
+        *,
+        single_request_generation: bool = False,
     ) -> None:
         """After the weights are loaded: the fused q_a | kv weight, the swizzled scales and the compressor's weights;
         `cluster16`: every rank of the group can place the direct decode's 16-CTA clusters; `sm103`: the GPU is SM103
         (`ModelingV2Core.sm103`); `sm103_decode`: an SM103 generation server whose decode graphs run six rows (its
         `sm103`, `generation_role` and `six_rows`); `tp16_ll_decode`: the low-latency decode of the TP16 layout (its
-        `tp16_replicas` and `ll_decode`)."""
+        `tp16_replicas` and `ll_decode`); `single_request_generation`: a generation server of one request per step
+        (`ModelingV2Core.single_request_generation`)."""
         self._prep_projections(self.wq_a.device)
         if self.is_owner and self.ratio == 2:
             self.c_wkvg_bf16 = torch.cat([self.c_wkv, self.c_wgate], 0).to(torch.bfloat16)
@@ -714,6 +717,8 @@ class _Attention(nn.Module):
         )
         # SM103: an owner's index weights join this stream at its indexer, their one reader, not at its cache store
         self._weights_at_indexer = sm103
+        # SM103's six-row decode kernel forms of a generation server of one request per step; fixed at load
+        self._sm103_single_request = sm103 and single_request_generation
         # an index source's store may release the full-logits indexer early (`_store_releases_logits`), under PDL
         self._fl_early = bool(
             self.is_index_source
@@ -1596,6 +1601,7 @@ class _Attention(nn.Module):
                 o_rope=o_rope,
                 smem_carveout=self._direct_decode_carveout,
                 cluster16=self._direct_decode_cluster16,
+                paired_rows=self._sm103_single_request,
             )
         forms = (
             ("+image-out", rows_out is not None),

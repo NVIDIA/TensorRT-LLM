@@ -3585,6 +3585,7 @@ def direct_sparse_decode(
     swa_ready: bool = False,
     smem_carveout: int | None = None,
     cluster16: bool = False,
+    paired_rows: bool = False,
 ) -> torch.Tensor:
     """Sparse attention of ``q [T, H, 512]`` (BF16) over its selected packed cache rows.
 
@@ -3631,6 +3632,10 @@ def direct_sparse_decode(
     in the epilogue, matching both saturation and underflow.
 
     ``smem_carveout``: a keys-as-M launch's preferred shared-memory carveout (%); the same bits.
+
+    ``paired_rows`` (the caller's load-time choice): an SM103 keys-as-M launch of six rows over 512 main
+    keys under PDL that writes or reads the main-row image decodes its cache rows with BF16x2 products; the
+    same bits.
 
     ``cluster16``: split rows over 16 CTAs where ``cluster16_fits`` (deterministic; not bitwise to 8 CTAs).
     """
@@ -3827,7 +3832,24 @@ def direct_sparse_decode(
             )
         )
     )
-    bf16x2_rows = sm107_keys_as_m and swa_scaled
+    # The producer and its consumers can decode pairs without changing the shared row image.
+    packed_cache_rows = (
+        paired_rows
+        and rows == 6
+        and h8_geo
+        and main_width == 512
+        and keys_as_m
+        and swa_scaled
+        and not saturate
+        and use_pdl
+        and q_rope
+        and torch.cuda.get_device_capability(dev_idx) == (10, 3)
+        and (
+            (rows_in is not None and main_ready and output_rope and not mapped)
+            or (rows_out is not None and slots_out is not None and mapped and not main_ready)
+        )
+    )
+    bf16x2_rows = (sm107_keys_as_m and swa_scaled) or packed_cache_rows
     if (
         cluster16
         and sm107_keys_as_m
@@ -3931,6 +3953,17 @@ def direct_sparse_decode(
                 carveout = _ROOM_CARVEOUT if datacenter else SM107_DECODE_SMEM_CARVEOUT
                 set_smem_carveout(compiled, carveout if smem_carveout is None else smem_carveout)
         _COMPILED[key] = compiled
+    if packed_cache_rows and torch.cuda.is_current_stream_capturing():
+        from tensorrt_llm.logger import logger
+
+        if rows_in is not None:
+            logger.info_once(
+                "CSA2 captured paired Reuse cache rows on SM103", key="sm103_packed_reuse_rows"
+            )
+        else:
+            logger.info_once(
+                "CSA2 captured paired source cache rows on SM103", key="sm103_packed_source_rows"
+            )
     compiled(*args)
     return output
 

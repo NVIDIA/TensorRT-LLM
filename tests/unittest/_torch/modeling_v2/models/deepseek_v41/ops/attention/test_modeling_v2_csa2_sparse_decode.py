@@ -244,6 +244,20 @@ def test_direct_decode_certified_cells(cell, certifying):  # noqa: F811
         # an index source's launch: it exports the slots its selections resolve to
         k64 = -(-s["topk"] // 64) * 64
         kw.update(slots_out=torch.empty(c["q"].shape[0], k64, dtype=torch.int64, device=DEV))
+    if s.get("rows_image"):
+        # an index source exports its slots and decoded main rows; a later layer of its ratio reads both back
+        from tensorrt_llm._torch.attention.backends.sparse.csa2.direct_decode import main_rows_bytes
+
+        n, k64 = c["q"].shape[0], -(-s["topk"] // 64) * 64
+        slots = torch.empty(n, k64, dtype=torch.int64, device=DEV)
+        image = torch.empty(
+            n, main_rows_bytes(s["heads"], WIN, k64, DEV), dtype=torch.uint8, device=DEV
+        )
+        form = dict(paired_rows=s.get("paired_rows", False), **kw)
+        ref = csa2_direct_decode.reference(*args, **kw)
+        _check(csa2_direct_decode(*args, slots_out=slots, rows_out=image, **form), ref)
+        _check(csa2_direct_decode(*args, main_slots=slots, rows_in=image, **form), ref)
+        return
     got = csa2_direct_decode(*args, **kw)
     ref = csa2_direct_decode.reference(*args, **kw)
     assert got.dtype == torch.bfloat16 and got.shape == c["q"].shape
