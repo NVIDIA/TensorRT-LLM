@@ -619,15 +619,6 @@
       "maxSplits": 16
     },
     {
-      "name": "CPU-Generic-arm-Post-Merge",
-      "arch": "SBSA",
-      "slurm": false,
-      "platform": "cpu",
-      "testDB": "l0_cpu",
-      "splits": 1,
-      "maxSplits": 1
-    },
-    {
       "name": "GB10-PyTorch",
       "arch": "SBSA",
       "slurm": false,

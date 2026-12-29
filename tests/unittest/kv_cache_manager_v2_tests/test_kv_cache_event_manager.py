@@ -1542,15 +1542,15 @@ def test_v2_kv_cache_event_manager_v1_hash_events_match_cpp_hasher(real_block_fa
 def test_v2_stored_events_preserve_block_key_payload() -> None:
     init_cuda_once()
     gc.collect()
-    gc.disable()
-
-    event_manager = KVCacheEventManager(
-        max_kv_event_entries=16,
-        window_size=128,
-        hash_algo=KV_CACHE_HASH_ALGO_V1,
-    )
+    gc_was_enabled = gc.isenabled()
     manager = None
+    gc.disable()
     try:
+        event_manager = KVCacheEventManager(
+            max_kv_event_entries=16,
+            window_size=128,
+            hash_algo=KV_CACHE_HASH_ALGO_V1,
+        )
         manager = _create_test_manager(event_manager, tokens_per_block=4)
         stream_holder = CachedCudaStream()
         stream = cast(CudaStream, stream_holder.handle)
@@ -1579,7 +1579,8 @@ def test_v2_stored_events_preserve_block_key_payload() -> None:
             }
             parent_hash = block_hash
     finally:
-        gc.enable()
+        if gc_was_enabled:
+            gc.enable()
         if manager is not None:
             manager.shutdown()
 

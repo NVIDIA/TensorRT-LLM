@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import itertools as _itertools
 import os as _os
 import pathlib as _pl
 
@@ -24,16 +23,39 @@ _TEST_GROUP_DIRS = {
     "executor_bounce": "executor/bounce",
 }
 
-_TEST_GROUPS = [
-    "batch_manager", "common", "executor", "executor_bounce", "kernels",
-    "runtime", "thop"
-]
 
-
+# The test-list validator reads literal pairs to check pytest IDs.
 @pytest.mark.parametrize(
     "test_group,build_google_tests",
     [
-        *_itertools.product(_TEST_GROUPS, ("80", "86", "89", "90")),
+        ("batch_manager", "80"),
+        ("batch_manager", "86"),
+        ("batch_manager", "89"),
+        ("batch_manager", "90"),
+        ("common", "80"),
+        ("common", "86"),
+        ("common", "89"),
+        ("common", "90"),
+        ("executor", "80"),
+        ("executor", "86"),
+        ("executor", "89"),
+        ("executor", "90"),
+        ("executor_bounce", "80"),
+        ("executor_bounce", "86"),
+        ("executor_bounce", "89"),
+        ("executor_bounce", "90"),
+        ("kernels", "80"),
+        ("kernels", "86"),
+        ("kernels", "89"),
+        ("kernels", "90"),
+        ("runtime", "80"),
+        ("runtime", "86"),
+        ("runtime", "89"),
+        ("runtime", "90"),
+        ("thop", "80"),
+        ("thop", "86"),
+        ("thop", "89"),
+        ("thop", "90"),
         ("kvcm_v1", "80"),
         ("kvcm_v1_fabric", "103"),
     ],
