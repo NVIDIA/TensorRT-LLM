@@ -29,12 +29,15 @@ import time
 from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import torch
 
 from tensorrt_llm._torch.distributed.communicator import ReduceOp
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
+from tensorrt_llm._torch.speculative import get_draft_kv_cache_manager
 from tensorrt_llm.logger import logger
+from tensorrt_llm.runtime.kv_cache_manager_v2 import GPU_LEVEL, AttentionLayerConfig, AttnLifeCycle
 
 from . import power_search
 from .admit_limit import (
@@ -294,23 +297,180 @@ def _window_util(
     return _util_fraction(post)
 
 
+def _alloc_extra_tokens(kv_cache_manager: Any) -> int:
+    extra = getattr(kv_cache_manager, "_kv_alloc_extra_tokens", None)
+    if extra is None:
+        extra = getattr(kv_cache_manager, "num_extra_kv_tokens", 0)
+    return int(extra or 0)
+
+
+def _v2_context_capacity(
+    kv_cache_manager: Any,
+    batch_size: int,
+    beam_width: int,
+    tokens_per_block: int,
+    extra_tokens: int,
+    *,
+    use_history_hint: bool = True,
+) -> int:
+    index_mapper = getattr(kv_cache_manager, "index_mapper", None)
+    if index_mapper is not None and hasattr(index_mapper, "num_free_slots"):
+        if int(index_mapper.num_free_slots()) < batch_size:
+            return 0
+    pool_indices = [
+        int(pool_id)
+        for pool_id in kv_cache_manager.impl.get_life_cycle_pool_group_indices(GPU_LEVEL)
+    ]
+    if not pool_indices:
+        return 0
+    stats = kv_cache_manager._get_storage_statistics(GPU_LEVEL)
+    py_config = getattr(kv_cache_manager, "kv_cache_manager_py_config", None)
+    reserves_disagg = bool(getattr(kv_cache_manager, "_reserves_disagg_completion", False))
+    num_domains = max(1, int(getattr(kv_cache_manager, "num_locality_domains", 1) or 1))
+    domain_seqs = math.ceil(batch_size / num_domains) * beam_width
+    resume_f32 = np.float32(getattr(py_config, "max_util_for_resume", 1.0))
+    pool_budget: dict[int, int] = {}
+    for pool_id in set(pool_indices):
+        total = int(stats[pool_id].total)
+        avail = int(stats[pool_id].available)
+        if total <= 0 or avail <= 0:
+            pool_budget[pool_id] = 0
+            continue
+        domain_avail_cap = (avail // num_domains) // domain_seqs
+        total_f32 = np.float32(total)
+        max_unavail = min(total, int(math.floor(float(resume_f32) * total)))
+        while max_unavail > 0 and np.float32(max_unavail) / total_f32 > resume_f32:
+            max_unavail -= 1
+        while max_unavail < total and np.float32(max_unavail + 1) / total_f32 <= resume_f32:
+            max_unavail += 1
+        usable = avail - (total - max_unavail)
+        if usable < 0:
+            pool_budget[pool_id] = 0
+        elif reserves_disagg:
+            pool_budget[pool_id] = min(domain_avail_cap, usable // (batch_size * beam_width))
+        elif batch_size == 1:
+            pool_budget[pool_id] = domain_avail_cap
+        else:
+            pool_budget[pool_id] = min(
+                domain_avail_cap,
+                usable // ((batch_size - 1) * beam_width),
+            )
+
+    layers = getattr(py_config, "layers", ())
+    layer_groups = getattr(kv_cache_manager, "_layer_ids_by_group", ())
+    life_cycles: list[tuple[int, AttnLifeCycle | None]] = []
+    for lc_id, pool_id in enumerate(pool_indices):
+        attn_lc: AttnLifeCycle | None = None
+        if lc_id < len(layer_groups) and layer_groups[lc_id]:
+            layer = layers[int(layer_groups[lc_id][0])]
+            if isinstance(layer, AttentionLayerConfig):
+                attn_lc = AttnLifeCycle.make(
+                    layer.sliding_window_size, layer.num_sink_tokens, tokens_per_block
+                )
+        life_cycles.append((pool_id, attn_lc))
+
+    def _fits_tokens(token_num: int) -> bool:
+        history_len = max(0, token_num - 1) if use_history_hint else 0
+        num_blocks = math.ceil((token_num + extra_tokens) / tokens_per_block)
+        needed: dict[int, int] = {}
+        for pool_id, attn_lc in life_cycles:
+            if attn_lc is None:
+                stale_blocks = history_len // tokens_per_block
+            else:
+                stale = attn_lc.get_stale_range(history_len, tokens_per_block)
+                stale_blocks = int(stale.end) - int(stale.beg)
+            total_needed = needed.get(pool_id, 0) + (num_blocks - stale_blocks)
+            if total_needed > pool_budget[pool_id]:
+                return False
+            needed[pool_id] = total_needed
+        return True
+
+    if not _fits_tokens(1):
+        return 0
+    min_blocks = math.ceil((1 + extra_tokens) / tokens_per_block)
+    max_seq_len = int(getattr(kv_cache_manager, "max_seq_len", 0) or 0)
+    max_blocks = (
+        max(min_blocks, math.ceil(max_seq_len / tokens_per_block))
+        if max_seq_len > 0
+        else max(min_blocks, max(pool_budget.values(), default=0))
+    )
+    lo = min_blocks
+    if not _fits_tokens(lo * tokens_per_block - extra_tokens):
+        best = 1
+        for tok in range(2, lo * tokens_per_block - extra_tokens + 1):
+            if _fits_tokens(tok):
+                best = tok
+        return best
+    hi = max_blocks
+    if _fits_tokens(hi * tokens_per_block - extra_tokens):
+        return hi * tokens_per_block - extra_tokens
+    while lo < hi - 1:
+        mid = (lo + hi) // 2
+        if _fits_tokens(mid * tokens_per_block - extra_tokens):
+            lo = mid
+        else:
+            hi = mid
+    return lo * tokens_per_block - extra_tokens
+
+
+def _manager_context_capacity(
+    kv_cache_manager: Any,
+    batch_size: int,
+    beam_width: int,
+    extra_tokens: int,
+    *,
+    use_history_hint: bool = True,
+) -> int:
+    if not hasattr(kv_cache_manager, "tokens_per_block"):
+        return 0
+    tokens_per_block = int(kv_cache_manager.tokens_per_block)
+    if tokens_per_block <= 0 or batch_size <= 0 or beam_width <= 0:
+        return 0
+    if (
+        getattr(kv_cache_manager, "impl", None) is not None
+        and hasattr(kv_cache_manager, "_get_storage_statistics")
+        and hasattr(kv_cache_manager.impl, "get_life_cycle_pool_group_indices")
+    ):
+        return _v2_context_capacity(
+            kv_cache_manager,
+            batch_size,
+            beam_width,
+            tokens_per_block,
+            extra_tokens,
+            use_history_hint=use_history_hint,
+        )
+    if not hasattr(kv_cache_manager, "get_num_free_blocks"):
+        return 0
+    free_blocks = int(kv_cache_manager.get_num_free_blocks())
+    if free_blocks <= 0:
+        return 0
+    blocks_per_req = free_blocks // (batch_size * beam_width)
+    return max(0, blocks_per_req * tokens_per_block - extra_tokens)
+
+
 def _context_capacity(
     kv_cache_manager: Any,
     batch_size: int,
     beam_width: int,
     kv_reserve: int,
+    draft_kv_cache_manager: Any = None,
 ) -> int:
     """Max per-request context tokens that fit in current free KV blocks for ``batch_size`` requests."""
-    if not hasattr(kv_cache_manager, "get_num_free_blocks") or not hasattr(
-        kv_cache_manager, "tokens_per_block"
-    ):
-        return 0
-    free_blocks = int(kv_cache_manager.get_num_free_blocks())
-    tokens_per_block = int(kv_cache_manager.tokens_per_block)
-    if free_blocks <= 0 or tokens_per_block <= 0 or batch_size <= 0 or beam_width <= 0:
-        return 0
-    blocks_per_req = free_blocks // (batch_size * beam_width)
-    return max(0, blocks_per_req * tokens_per_block - kv_reserve)
+    extra_tokens = _alloc_extra_tokens(kv_cache_manager) + kv_reserve
+    capacity = _manager_context_capacity(kv_cache_manager, batch_size, beam_width, extra_tokens)
+    if draft_kv_cache_manager is not None and draft_kv_cache_manager is not kv_cache_manager:
+        use_hint = bool(getattr(draft_kv_cache_manager, "_draft_pool_fixes", True)) or kv_reserve == 0
+        capacity = min(
+            capacity,
+            _manager_context_capacity(
+                draft_kv_cache_manager,
+                batch_size,
+                beam_width,
+                extra_tokens,
+                use_history_hint=use_hint,
+            ),
+        )
+    return capacity
 
 
 def _feasible_top(
@@ -320,11 +480,17 @@ def _feasible_top(
     kv_reserve: int,
     dist: Distributed | None,
     mapping: Mapping,
+    draft_kv_cache_manager: Any = None,
 ) -> int | None:
     """Largest candidate batch size that fits at least 1 context token in KV cache on every rank."""
     local_top = 0
     for size in sizes_asc:
-        if _context_capacity(kv_cache_manager, size, beam_width, kv_reserve) >= 1:
+        if (
+            _context_capacity(
+                kv_cache_manager, size, beam_width, kv_reserve, draft_kv_cache_manager
+            )
+            >= 1
+        ):
             local_top = size
     agreed = _allreduce_min(dist, mapping, local_top)
     return agreed if agreed > 0 else None
@@ -383,11 +549,13 @@ def _probe_batch(
     )
 
     kv_cache_manager = resource_manager.get_resource_manager(ResourceManagerType.KV_CACHE_MANAGER)
+    draft_kv_cache_manager = get_draft_kv_cache_manager(config.spec_config, resource_manager)
     capacity = _context_capacity(
         kv_cache_manager,
         size,
         int(config.max_beam_width),
         0 if draft is None else draft.kv_reserve,
+        draft_kv_cache_manager,
     )
     ctx = max(1, _allreduce_min(dist, mapping, max(1, min(target_ctx, capacity))))
     warmup_request = None
@@ -780,6 +948,7 @@ def apply_power_probe(
     if draft is None:
         return False
 
+    draft_kv_cache_manager = get_draft_kv_cache_manager(config.spec_config, resource_manager)
     feasible_top = _feasible_top(
         sizes_asc,
         kv_cache_manager,
@@ -787,6 +956,7 @@ def apply_power_probe(
         draft.kv_reserve,
         dist,
         mapping,
+        draft_kv_cache_manager,
     )
     if feasible_top is None:
         if estimating:

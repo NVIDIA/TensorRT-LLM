@@ -145,6 +145,33 @@ class TestReactGraphPowerSearch(unittest.TestCase):
         self.assertEqual(power_search.veto(relative_hot, device_bound, THRESHOLDS), "hot")
         self.assertEqual(power_search.veto(relative_hot, [], THRESHOLDS), "hot")
 
+    def test_boundedness_veto_resolves_host_bound_ambiguous_with_cold_wall(self) -> None:
+        # Power straddles the relative mark while staying below the absolute wall on a
+        # host-bound size; every resolution of the relative mark would be vetoed cold.
+        pcts = [0.8916, 0.8647, 0.9460, 0.9623, 0.9450, 0.9131, 0.8906]
+        caps = [0.0, 0.1478, 0.4473, 0.1567, 0.1927, 0.3979, 0.0]
+        utils = [0.922, 0.896, 0.924, 0.898, 0.944, 0.930, 0.912]
+        cls = power_search.classify_physical(
+            pcts, caps, utils, tgp_cutoff=0.95, relative_cutoff=0.9041
+        )
+        self.assertEqual(cls["state"], "ambiguous")
+        self.assertEqual(cls["power"], "cold")
+        self.assertEqual(cls["cap"], "cold")
+        groups = [
+            {"u_res": u, "p_wall": p, "power_capped_frac": c, "starved_p_wall": p}
+            for p, c, u in zip(pcts, caps, utils)
+        ]
+        self.assertEqual(power_search.veto(cls, groups, THRESHOLDS), "cold")
+
+        ambiguous_power = {"state": "ambiguous", "power": "ambiguous", "cap": "cold"}
+        ambiguous_cap = {"state": "ambiguous", "power": "cold", "cap": "ambiguous"}
+        self.assertEqual(power_search.veto(ambiguous_power, groups, THRESHOLDS), "ambiguous")
+        self.assertEqual(power_search.veto(ambiguous_cap, groups, THRESHOLDS), "ambiguous")
+
+        device_bound = [{"u_res": 0.99, "p_wall": 0.91}] * 7
+        self.assertEqual(power_search.veto(cls, device_bound, THRESHOLDS), "ambiguous")
+        self.assertEqual(power_search.veto(cls, [], THRESHOLDS), "ambiguous")
+
     def test_search_cold_or_ambiguous_top_reports_top_state(self) -> None:
         for top_state in ("cold", "ambiguous"):
             with self.subTest(top_state=top_state):

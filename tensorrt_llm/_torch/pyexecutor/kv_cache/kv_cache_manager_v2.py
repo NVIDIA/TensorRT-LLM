@@ -9386,7 +9386,9 @@ class KVCacheManagerV2(BaseResourceManager):
     @property
     def expects_completion_reservation(self) -> bool:
         """In an estimation build, whether the serving build will reserve completion."""
-        return self._expects_completion_reservation
+        return self._expects_completion_reservation and not getattr(
+            self, "final_derives_attention_windows", False
+        )
 
     def _completion_reservation_blocker(self) -> str | None:
         """Why this layout cannot reserve completion capacity, or None when it can."""

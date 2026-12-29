@@ -24,6 +24,11 @@ from tensorrt_llm.llmapi.llm_args import (
     DecodeCudaGraphConfig,
     EncodeCudaGraphConfig,
 )
+from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+    AttentionLayerConfig,
+    BufferConfig,
+    SsmLayerConfig,
+)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -292,6 +297,52 @@ def _make_decoder_warmup(cfg, graphs: _FakeGraphs, dummy_requests: _FakeDummyReq
     warmup._warmup_dg_paged_mqa_logits_metadata = lambda: None
     warmup._warmup_cute_dsl_radix_topk = lambda: None
     return warmup
+
+
+class _CoalescedV2Stub:
+    """Minimal KVCacheManagerV2 surface for the storage-statistics capacity path."""
+
+    def __init__(
+        self,
+        *,
+        total_slots: int,
+        available_slots: int,
+        tokens_per_block: int = 32,
+        layers: list | None = None,
+        layer_groups: tuple[tuple[int, ...], ...] | None = None,
+        pool_indices: list[int] | None = None,
+        max_util_for_resume: float = 0.95,
+        reserves_disagg: bool = False,
+        num_locality_domains: int = 1,
+        free_mapper_slots: int = 4096,
+        inflated_free_blocks: int = 100_000,
+    ) -> None:
+        if layers is None:
+            buf = BufferConfig(role="key", size=1024)
+            layers = [AttentionLayerConfig(layer_id=i, buffers=[buf]) for i in range(64)]
+        if layer_groups is None:
+            layer_groups = (tuple(range(len(layers))),)
+        if pool_indices is None:
+            pool_indices = [0] * len(layer_groups)
+        self.tokens_per_block = tokens_per_block
+        self._kv_alloc_extra_tokens = 0
+        self.max_seq_len = 0
+        self._reserves_disagg_completion = reserves_disagg
+        self.num_locality_domains = num_locality_domains
+        self._layer_ids_by_group = layer_groups
+        self.kv_cache_manager_py_config = NS(
+            layers=layers, max_util_for_resume=max_util_for_resume
+        )
+        self.index_mapper = NS(num_free_slots=lambda: free_mapper_slots)
+        self.impl = NS(get_life_cycle_pool_group_indices=lambda _level: list(pool_indices))
+        self._stats = [NS(total=total_slots, available=available_slots)]
+        self._inflated_free_blocks = inflated_free_blocks
+
+    def _get_storage_statistics(self, _level):
+        return self._stats
+
+    def get_num_free_blocks(self) -> int:
+        return self._inflated_free_blocks
 
 
 class TestReactGraphPowerProbe(unittest.TestCase):
@@ -2369,6 +2420,82 @@ class TestReactGraphPowerProbe(unittest.TestCase):
                 start_read = "instant" if use_instant else "energy"
                 self.assertGreater(events.index("snapshot"), first_vote)
                 self.assertGreater(events.index(start_read), first_vote)
+
+    def test_context_capacity_v2_uses_storage_statistics_not_inflated_free_blocks(
+        self,
+    ) -> None:
+        # A 64-layer dense model coalesces into one life cycle, so get_num_free_blocks()
+        # reports 64x the slots a sequence can actually claim.
+        kv = _CoalescedV2Stub(
+            total_slots=1387,
+            available_slots=1386,
+            max_util_for_resume=0.95,
+            inflated_free_blocks=1387 * 64,
+        )
+        # max_unavail=1317, usable=1316; the last request resumes with batch-1 already placed.
+        self.assertEqual(power_probe._context_capacity(kv, 2048, 1, 0), 0)
+        self.assertEqual(power_probe._context_capacity(kv, 1344, 1, 0), 0)
+        self.assertEqual(power_probe._context_capacity(kv, 1317, 1, 0), 32)
+        self.assertEqual(power_probe._context_capacity(kv, 1318, 1, 0), 0)
+        sizes = [512, 1024, 1317, 1344, 2048]
+        self.assertEqual(power_probe._feasible_top(sizes, kv, 1, 0, None, _mapping()), 1317)
+
+        # max_unavail=95, usable=94. Disagg completion reserves the whole batch up front.
+        kv_normal = _CoalescedV2Stub(total_slots=100, available_slots=99)
+        kv_disagg = _CoalescedV2Stub(total_slots=100, available_slots=99, reserves_disagg=True)
+        self.assertEqual(power_probe._context_capacity(kv_normal, 95, 1, 0), 32)
+        self.assertEqual(power_probe._context_capacity(kv_normal, 96, 1, 0), 0)
+        self.assertEqual(power_probe._context_capacity(kv_disagg, 95, 1, 0), 0)
+        self.assertEqual(power_probe._context_capacity(kv_disagg, 94, 1, 0), 32)
+
+        kv_mapper = _CoalescedV2Stub(
+            total_slots=1000, available_slots=1000, max_util_for_resume=1.0, free_mapper_slots=12
+        )
+        self.assertEqual(power_probe._context_capacity(kv_mapper, 16, 1, 0), 0)
+        self.assertEqual(power_probe._context_capacity(kv_mapper, 12, 1, 0), 83 * 32)
+
+        # 10 slots per domain; batch=11 places ceil(11/2)=6 sequences on domain 0.
+        kv_domains = _CoalescedV2Stub(
+            total_slots=20, available_slots=20, max_util_for_resume=1.0, num_locality_domains=2
+        )
+        self.assertEqual(power_probe._context_capacity(kv_domains, 11, 1, 0), 32)
+        self.assertEqual(power_probe._context_capacity(kv_domains, 21, 1, 0), 0)
+
+    def test_context_capacity_v2_counts_windowed_recurrent_and_draft_life_cycles(self) -> None:
+        buf = BufferConfig(role="key", size=1024)
+        layers = [
+            AttentionLayerConfig(
+                layer_id=0, buffers=[buf], sliding_window_size=128, num_sink_tokens=32
+            ),
+            AttentionLayerConfig(layer_id=1, buffers=[buf]),
+            SsmLayerConfig(layer_id=2, buffers=[buf]),
+        ]
+        # The fourth life cycle has no layer group, like a trailing request region.
+        kv = _CoalescedV2Stub(
+            total_slots=200,
+            available_slots=200,
+            layers=layers,
+            layer_groups=((0,), (1,), (2,)),
+            pool_indices=[0, 0, 0, 0],
+            max_util_for_resume=1.0,
+        )
+        # 20 slots per sequence. At 416 tokens: full 13 + window 5 + recurrent 1 + region 1.
+        self.assertEqual(power_probe._context_capacity(kv, 10, 1, 0), 416)
+
+        draft_kv = _CoalescedV2Stub(total_slots=20, available_slots=20, max_util_for_resume=1.0)
+        self.assertEqual(power_probe._context_capacity(kv, 10, 1, 0, draft_kv), 64)
+        sizes = [16, 20, 32]
+        self.assertEqual(power_probe._feasible_top(sizes, kv, 1, 0, None, _mapping()), 32)
+        self.assertEqual(
+            power_probe._feasible_top(sizes, kv, 1, 0, None, _mapping(), draft_kv), 20
+        )
+
+    def test_expects_completion_reservation_cleared_when_final_derives_windows(self) -> None:
+        prop = KVCacheManagerV2.expects_completion_reservation.fget
+        stub = NS(_expects_completion_reservation=True)
+        self.assertTrue(prop(stub))
+        stub.final_derives_attention_windows = True
+        self.assertFalse(prop(stub))
 
 
 if __name__ == "__main__":

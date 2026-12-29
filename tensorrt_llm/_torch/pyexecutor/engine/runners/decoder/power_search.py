@@ -288,15 +288,25 @@ def veto(
     groups: Sequence[Mapping[str, Any]],
     thresholds: Thresholds,
 ) -> str:
-    """Final state of a size: a host-bound size that is hot only by the relative mark stays cold.
+    """Final state of a size: a host-bound size without a physical wall stays cold.
 
     A confident physical wall (power or clock cap) bypasses the veto, but only
-    when the least-resident rank reads that wall too.
+    when the least-resident rank reads that wall too. When physical wall
+    signals are confidently cold, an ambiguous relative or residency mark on a
+    host-bound summary also resolves cold because every resolution is cold.
     """
     state = str(classification["state"])
-    if state != "hot" or not groups:
+    if state not in ("hot", "ambiguous") or not groups:
         return state
     summary = mean_signals(groups)
+    if state == "ambiguous":
+        wall_cold = classification.get("power") == "cold" and classification.get("cap") in (
+            None,
+            "cold",
+        )
+        if wall_cold and classify_window(summary, thresholds) == "host_bound":
+            return "cold"
+        return state
     wall_hot = "hot" in (classification.get("power"), classification.get("cap"))
     at_physical_wall = wall_hot and starved_at_wall(summary, thresholds) is not False
     if not at_physical_wall and classify_window(summary, thresholds) == "host_bound":
