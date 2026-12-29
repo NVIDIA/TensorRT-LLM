@@ -328,6 +328,16 @@ def test_measured_ssd_lend_across_sockets_pays_staging_per_segment(ssd_root, tmp
     assert [seg["bytes"] for seg in summary["segments"]] == [10 * GIB, 6 * GIB]
 
 
+def test_a_charged_ssd_staging_buffer_does_not_hide_an_uncharged_segment(ssd_root, logs):
+    node = Node()
+    driver = Driver(node, {0: 10**15}, charge=0.0)
+    allocate = driver.allocate  # setup also takes the 4 GiB staging, charged to the job
+    driver.allocate = lambda numa, size: node.grow(4 * GIB) or allocate(numa, size)
+    donor = make_donor([], node, driver, ssd_tier=ssd_root, late_auto=_late_auto())
+    donor._open_egm_client_locked(shd._Registration("late", shd.DonorShare(0, 0, 0), 2 * GIB))
+    assert donor._egm_stop == "egm_uncharged"
+
+
 def test_ssd_staging_defaults_to_mooncake_s_buffer(monkeypatch):
     monkeypatch.delenv(shd.SSD_STAGING_ENV, raising=False)
     assert shd.ssd_staging_bytes() == 1280 * 1024**2

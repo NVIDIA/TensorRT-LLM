@@ -1953,9 +1953,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 _wait_event(self._load_half_ready[which])
                 keys = [batch.keys[offset] for offset in wanted]
                 sizes = [batch.sizes[offset] for offset in wanted]
-                store_calls += 1
                 try:
-                    results = self._get_with_staging_retry(
+                    results, calls = self._get_with_staging_retry(
                         (
                             keys,
                             [[host_base + batch.addresses[offset]] for offset in wanted],
@@ -1967,6 +1966,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     # unknown, so it may still write into this half.
                     self._mark_unsettled_write()
                     raise
+                store_calls += calls
                 if len(results) != len(keys):
                     # Which pages landed is unknowable, so none of them counts.
                     self._mark_unsettled_write()
@@ -2132,12 +2132,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 get_args += (True,)
             with _timed_phase(phases, "get"):
                 try:
-                    results = self._get_with_staging_retry(get_args)
+                    results, calls = self._get_with_staging_retry(get_args)
                 except BaseException:
                     # A raise gives no result that rules out an in-flight write.
                     self._mark_unsettled_write()
                     raise
-            store_calls += 1
+            store_calls += calls
             quiescent = len(results) == len(batch_keys)
             if not quiescent:
                 # Which pages landed is unknowable, so none of them counts.
@@ -2200,23 +2200,24 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     raise
         return failed_requests, num_failed_pages, first_failure, loaded_bytes, store_calls
 
-    def _get_with_staging_retry(self, get_args: tuple) -> List[Any]:
+    def _get_with_staging_retry(self, get_args: tuple) -> Tuple[List[Any], int]:
         """One store get, then new reads of the pages refused for full owner staging.
 
         An SSD-tier owner refuses a page with `_OWNER_STAGING_FULL` before it
         submits a transfer. Such pages are read again after each pause of
         `OWNER_STAGING_RETRY_DELAYS_S`. Pages that are still refused stay
-        refused, which is a clean miss.
+        refused, which is a clean miss. Returns the results and the store calls made.
         """
         keys, addresses, sizes, *flags = get_args
-        results = list(self._store.batch_get_into_multi_buffers(*get_args))
+        results, calls = list(self._store.batch_get_into_multi_buffers(*get_args)), 1
         if len(results) != len(keys):
-            return results
+            return results, calls
         for delay in OWNER_STAGING_RETRY_DELAYS_S:
             redo = [i for i, result in enumerate(results) if result == _OWNER_STAGING_FULL]
             if not redo:
-                return results
+                return results, calls
             time.sleep(delay)
+            calls += 1
             again = self._store.batch_get_into_multi_buffers(
                 [keys[i] for i in redo],
                 [addresses[i] for i in redo],
@@ -2225,7 +2226,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             )
             if len(again) != len(redo):
                 # Which pages landed is unknowable, so none of them counts.
-                return [-1] * len(keys)
+                return [-1] * len(keys), calls
             for i, result in zip(redo, again):
                 results[i] = result
         refused = results.count(_OWNER_STAGING_FULL)
@@ -2234,7 +2235,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 f"mooncake-store: {refused} page(s) still refused for full owner staging "
                 f"after {len(OWNER_STAGING_RETRY_DELAYS_S)} retries; they are recomputed"
             )
-        return results
+        return results, calls
 
     def _fanout_load_pages(
         self,

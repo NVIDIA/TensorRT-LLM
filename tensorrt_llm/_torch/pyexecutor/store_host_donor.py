@@ -2328,7 +2328,7 @@ class StoreHostDonor:
             if (
                 cgroup_delta is not None
                 and node_taken is not None
-                and min(node_taken, reg.bytes) - max(0, cgroup_delta) >= threshold
+                and min(node_taken, reg.bytes + staging) - max(0, cgroup_delta) >= threshold
             ):
                 if self.late_auto is None and self.measured is None:
                     # A fixed late share is checked against its NUMA node's free

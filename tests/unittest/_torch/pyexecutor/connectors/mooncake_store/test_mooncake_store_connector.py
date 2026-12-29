@@ -3569,8 +3569,10 @@ def test_pages_refused_for_full_owner_staging_are_read_again(monkeypatch) -> Non
 
     worker = object.__new__(MooncakeStoreConnectorWorker)
     worker._store = SimpleNamespace(batch_get_into_multi_buffers=get)
-    results = worker._get_with_staging_retry((["a", "b", "c"], [[1], [2], [3]], [[16]] * 3, True))
-    assert results == [16, 16, -10]
+    results, store_calls = worker._get_with_staging_retry(
+        (["a", "b", "c"], [[1], [2], [3]], [[16]] * 3, True)
+    )
+    assert results == [16, 16, -10] and store_calls == 3
     assert calls == [
         (["a", "b", "c"], [1, 2, 3], (True,)),
         (["b", "c"], [2, 3], (True,)),
