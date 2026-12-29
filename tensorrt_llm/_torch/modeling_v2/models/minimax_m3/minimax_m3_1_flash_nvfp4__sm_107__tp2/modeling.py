@@ -56,11 +56,13 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import functools
 import os
 import sys
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from types import MappingProxyType
 from typing import (
     Any,
@@ -113,7 +115,7 @@ from tensorrt_llm._torch.distributed.ops import (
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
-from tensorrt_llm._torch.modeling_v2._fmha_selection import load_target_fmha_kwargs
+from tensorrt_llm._torch.modeling_v2._fmha_selection import load_target_fmha_config
 from tensorrt_llm._torch.modeling_v2._router_index import (
     ANY_MOE_IMPL,
     ModelingV2Mode,
@@ -301,6 +303,15 @@ _SET_CHAIN_SPEC_OVERRIDE = _spec_interface.set_chain_speculative_sampling_overri
 _SET_CHAIN_SPEC_SLOT_OVERRIDE = _spec_interface.set_chain_speculative_sampling_slot_override
 
 _SM = (10, 7)  # capacity: fixed: the device capability, not a size
+
+
+@functools.lru_cache(maxsize=1)
+def _target_fmha_kwargs() -> Dict[str, Any]:
+    return load_target_fmha_config(
+        Path(__file__).resolve().parent, missing_ok=True
+    ).attention_kwargs()
+
+
 # PROXYPB: compile the MSA indexer proxy's fmha_sm100 variants before warmup (``_prebuild_msa_proxy``). Compile and
 # load only, no numerics change. TRTLLM_M31_DISABLE_MSA_PROXY_PREBUILD=1: each variant compiles on its first call
 # instead (which can be after the server is ready).
@@ -4478,7 +4489,7 @@ class MiniMaxM3Tp2ModelingV2(DecoderModel):
                 sparse_params=model_config.sparse_attention_config.to_sparse_params(
                     pretrained_config=cfg, layer_idx=i
                 ),
-                **load_target_fmha_kwargs(__file__),
+                **_target_fmha_kwargs(),
             )
             backend.update_quant_config(quant_config)
             if not isinstance(backend, MiniMaxM3MsaSparseAttention):
@@ -7686,7 +7697,7 @@ class M3Eagle3Draft(nn.Module):
             q_scaling=1.0,
             attention_chunk_size=None,
             sparse_params=None,
-            **load_target_fmha_kwargs(__file__),
+            **_target_fmha_kwargs(),
         )
         if not self.attn.support_fused_rope() or not self.attn.support_fused_qkv():
             raise ValueError(

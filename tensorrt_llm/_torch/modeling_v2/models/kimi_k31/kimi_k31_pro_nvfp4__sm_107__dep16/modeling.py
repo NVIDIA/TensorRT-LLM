@@ -31,6 +31,7 @@ import copy
 import math
 import time
 import weakref
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, NamedTuple, Optional
 
@@ -855,7 +856,9 @@ _TARGET_FMHA_CONFIG: Optional[ModelingV2FmhaConfig] = None
 def _target_fmha_config() -> ModelingV2FmhaConfig:
     global _TARGET_FMHA_CONFIG
     if _TARGET_FMHA_CONFIG is None:
-        _TARGET_FMHA_CONFIG = load_target_fmha_config(__file__)
+        _TARGET_FMHA_CONFIG = load_target_fmha_config(
+            Path(__file__).resolve().parent, missing_ok=True
+        )
     return _TARGET_FMHA_CONFIG
 
 

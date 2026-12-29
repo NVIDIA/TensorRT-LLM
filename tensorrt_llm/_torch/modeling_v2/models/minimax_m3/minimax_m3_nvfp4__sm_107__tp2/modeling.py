@@ -67,11 +67,13 @@ from __future__ import annotations
 
 import atexit
 import dataclasses
+import functools
 import os
 import sys
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from types import MappingProxyType
 from typing import (
     Any,
@@ -113,7 +115,7 @@ from tensorrt_llm._torch.distributed import AllReduce, AllReduceFusionOp, AllRed
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
-from tensorrt_llm._torch.modeling_v2._fmha_selection import load_target_fmha_kwargs
+from tensorrt_llm._torch.modeling_v2._fmha_selection import load_target_fmha_config
 from tensorrt_llm._torch.modeling_v2._router_index import (
     ANY_MOE_IMPL,
     ModelingV2Mode,
@@ -311,6 +313,15 @@ from .ops.spec.m3_spec_offsets import m3_spec_offsets
 from .ops.spec.m3_step_prologue import m3_step_prologue
 
 _SM = (10, 7)
+
+
+@functools.lru_cache(maxsize=1)
+def _target_fmha_kwargs() -> Dict[str, Any]:
+    return load_target_fmha_config(
+        Path(__file__).resolve().parent, missing_ok=True
+    ).attention_kwargs()
+
+
 # --------------------------------------------------------------------------------------------------------------------
 # Row ranges
 # --------------------------------------------------------------------------------------------------------------------
@@ -2316,7 +2327,7 @@ class MiniMaxM3Tp2ModelingV2(DecoderModel):
 
         # One MSA attention backend per layer (dense and sparse; the step metadata is the backend's).
         quant_config = model_config.get_quant_config()
-        fmha_kwargs = load_target_fmha_kwargs(__file__)
+        fmha_kwargs = _target_fmha_kwargs()
         self.attn: List[MiniMaxM3MsaSparseAttention] = []
         for i in range(self.num_layers):
             backend = create_attention(
@@ -4575,7 +4586,7 @@ class M3Eagle3Draft(nn.Module):
             q_scaling=1.0,
             attention_chunk_size=None,
             sparse_params=None,
-            **load_target_fmha_kwargs(__file__),
+            **_target_fmha_kwargs(),
         )
         if not self.attn.support_fused_rope() or not self.attn.support_fused_qkv():
             raise ValueError(

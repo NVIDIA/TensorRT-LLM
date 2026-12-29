@@ -50,9 +50,11 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import functools
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import (
     Any,
     Callable,
@@ -83,7 +85,7 @@ from tensorrt_llm._torch.distributed import AllReduce, AllReduceFusionOp, AllRed
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.kernels.blackwell.moe_persistent_engine import new_state as _engine_state
 from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm._torch.modeling_v2._fmha_selection import load_target_fmha_kwargs
+from tensorrt_llm._torch.modeling_v2._fmha_selection import load_target_fmha_config
 from tensorrt_llm._torch.modeling_v2._router_index import (
     ModelingV2Mode,
     disable_v2_by_default,
@@ -169,6 +171,14 @@ from .ops.sampling import m31_softmax_mc as _softmax_mc
 from .ops.sampling import m31_topp_det as _topp_det
 
 _SM = (10, 3)
+
+
+@functools.lru_cache(maxsize=1)
+def _target_fmha_kwargs() -> Dict[str, Any]:
+    return load_target_fmha_config(
+        Path(__file__).resolve().parent, missing_ok=True
+    ).attention_kwargs()
+
 
 # --------------------------------------------------------------------------------------------------------------------
 # The decode steps of this deployment and the row ranges of their fast paths
@@ -1452,7 +1462,7 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
                 sparse_params=model_config.sparse_attention_config.to_sparse_params(
                     pretrained_config=cfg, layer_idx=i
                 ),
-                **load_target_fmha_kwargs(__file__),
+                **_target_fmha_kwargs(),
             )
             backend.update_quant_config(quant_config)
             if not isinstance(backend, MiniMaxM3MsaSparseAttention):

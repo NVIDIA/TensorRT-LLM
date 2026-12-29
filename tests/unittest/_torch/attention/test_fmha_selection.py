@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -3289,11 +3290,48 @@ def test_modeling_v2_sm10x_targets_wire_fmha_selection() -> None:
         models_root / "minimax_m3" / "minimax_m3_1_flash_nvfp4__sm_107__tp4" / "modeling.py",
         models_root / "minimax_m3" / "minimax_m3_1_flash_nvfp4__sm_107__tp8" / "modeling.py",
     )
+    from tensorrt_llm._torch.modeling_v2 import _fmha_selection as fmha_selection_mod
+
     for path in wired_targets:
         src = path.read_text(encoding="utf-8")
-        assert "load_target_fmha_config" in src or "load_target_fmha_kwargs" in src, (
-            f"Missing FMHA selection wiring in {path}"
+        tree = ast.parse(src, filename=str(path))
+        imported_from_fmha_selection: list[str] = []
+        load_calls: list[ast.Call] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and (node.module or "").endswith("_fmha_selection"):
+                for alias in node.names:
+                    assert hasattr(fmha_selection_mod, alias.name), (
+                        f"{path} imports nonexistent symbol {alias.name!r} from _fmha_selection"
+                    )
+                    imported_from_fmha_selection.append(alias.name)
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "load_target_fmha_config"
+            ):
+                load_calls.append(node)
+        assert "load_target_fmha_config" in imported_from_fmha_selection, (
+            f"Missing load_target_fmha_config import in {path}"
         )
+        assert load_calls, f"Missing load_target_fmha_config() call in {path}"
+        has_local_rules = (path.parent / "fmha_rules.json").is_file()
+        for call in load_calls:
+            assert call.args, f"load_target_fmha_config() missing path argument in {path}"
+            first_arg = call.args[0]
+            assert not (isinstance(first_arg, ast.Name) and first_arg.id == "__file__"), (
+                f"{path} passes __file__ directly to load_target_fmha_config(); "
+                "pass Path(__file__).resolve().parent instead"
+            )
+            if not has_local_rules:
+                missing_ok_kw = next(
+                    (kw for kw in call.keywords if kw.arg == "missing_ok"),
+                    None,
+                )
+                assert (
+                    missing_ok_kw is not None
+                    and isinstance(missing_ok_kw.value, ast.Constant)
+                    and missing_ok_kw.value.value is True
+                ), f"{path} lacks fmha_rules.json and must pass missing_ok=True"
         if "thop_attention(" in src or "thop_attention_kwargs()" in src:
             assert "attn_metadata=" in src, f"Missing attn_metadata forwarding in {path}"
         cfg = load_target_fmha_config(path.parent, missing_ok=True)
