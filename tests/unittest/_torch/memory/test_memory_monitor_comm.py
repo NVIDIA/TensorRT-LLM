@@ -749,7 +749,15 @@ def test_peer_buffers_finish_zeroing_before_fallback(
     sync = Mock(side_effect=RuntimeError("sync") if failure == "sync" else None)
     monkeypatch.setattr(torch.cuda, "synchronize", sync)
     if failure == "close":
-        owner.close.side_effect = RuntimeError("close")
+
+        def fail_close() -> None:
+            # The terminal result must outlive a second allocation failure.
+            monkeypatch.setattr(
+                mnnvl_memory.MnnvlRollbackError, "__init__", Mock(side_effect=MemoryError)
+            )
+            raise RuntimeError("close")
+
+        owner.close.side_effect = fail_close
 
     def reduce_status(flags):
         if not sync.called:

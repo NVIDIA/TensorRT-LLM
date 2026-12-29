@@ -112,6 +112,7 @@ class _PeerVote:
             members = getattr(dist, "_profile_group", None)
             if mapping is not None and members is not None and members("tp") != mapping.tp_group:
                 raise ValueError("TP communicator membership differs from the mapping")
+            self.rollback_error = MnnvlRollbackError("MNNVL rollback failed on a TP rank")
             self.slot = np.empty(1, dtype=np.int32)
             self._bytes = memoryview(self.slot).cast("B")
             if self.pg is not None:
@@ -203,9 +204,12 @@ class _PeerVote:
         except BaseException as exc:
             error = exc
         refused = 0 if allow_refusal and isinstance(error, Exception) else _UNSAFE
-        status = self.decide(refused if error is not None else _READY, error)
-        if status < 0:
-            _raise_setup_error("Cannot prepare TP host buffers", error)
+        try:
+            status = self.decide(refused if error is not None else _READY, error)
+            if status < 0:
+                _raise_setup_error("Cannot prepare TP host buffers", error)
+        finally:
+            del error
         if status != _READY:
             return None
         assert src is not None and dst is not None
@@ -540,12 +544,15 @@ class PeerBuffers:
         fill: int = 0,
         vote: _PeerVote | None = None,
     ) -> Optional[_Buffer]:
-        from .mnnvl_memory import TpMnnvlMemory, _MnnvlCancelled
+        from .mnnvl_memory import TpMnnvlMemory
 
         vote = vote or _PeerVote.for_mnnvl(mapping, TpMnnvlMemory.get_comm(mapping))
         mem = buffers = failure = None
         try:
-            mem = TpMnnvlMemory(mapping, nbytes)
+            if vote.pg is not None:
+                mem = TpMnnvlMemory(mapping, nbytes, vote=vote)
+            else:
+                mem = TpMnnvlMemory(mapping, nbytes)
             mem.as_torch_strided_tensor(torch.uint8)[mapping.tp_rank].fill_(fill)
             peers = [mem.ptr + r * mem.rank_stride for r in range(mapping.tp_size)]
             buffers = build(peers[mapping.tp_rank], peers, nbytes, PeerTransport.MNNVL, mem, vote)
@@ -558,27 +565,35 @@ class PeerBuffers:
         sync = _synchronize() if mem is not None else None
         unsafe = (
             sync is not None
-            or isinstance(failure, _MnnvlCancelled)
+            or (
+                isinstance(failure, RuntimeInitError)
+                and not isinstance(failure, MnnvlRollbackError)
+            )
             or (failure is not None and not isinstance(failure, Exception))
         )
         cause = _setup_cause(failure, sync)
         try:
-            ready = failure is None and buffers is not None
-            status = vote.decide(_UNSAFE if unsafe else _READY if ready else vote.rank, cause)
-            if status < 0:
-                if isinstance(failure, MnnvlRollbackError):
-                    raise failure
-                _raise_setup_error("MNNVL synchronization failed on a TP rank", cause)
-            if status == _READY:
-                return buffers
-        except BaseException:
-            if mem is not None:
-                _retain(mem)
-            raise
-        PeerBuffers._rollback_mnnvl(
-            vote, mem, failure if isinstance(failure, MnnvlRollbackError) else None
-        )
-        return None
+            try:
+                ready = failure is None and buffers is not None
+                status = vote.decide(_UNSAFE if unsafe else _READY if ready else vote.rank, cause)
+                if status < 0:
+                    if isinstance(failure, MnnvlRollbackError):
+                        raise failure
+                    _raise_setup_error("MNNVL synchronization failed on a TP rank", cause)
+                if status == _READY:
+                    return buffers
+            except BaseException:
+                if mem is not None:
+                    _retain(mem)
+                raise
+            # A rollback error is terminal. Fenced siblings can still close
+            # their own mappings before reporting the failed cleanup.
+            PeerBuffers._rollback_mnnvl(
+                vote, mem, failure if isinstance(failure, MnnvlRollbackError) else None
+            )
+            return None
+        finally:
+            del cause, sync, failure
 
     @staticmethod
     def _rollback_mnnvl(
@@ -592,10 +607,18 @@ class PeerBuffers:
                 if _transport_failed(exc):
                     raise
                 error = exc
-        if vote.decide(_UNSAFE if error is not None else _READY, error) < 0:
-            if error is not None and not isinstance(error, Exception):
-                raise error
-            raise MnnvlRollbackError("MNNVL rollback failed on a TP rank") from error
+        try:
+            if vote.decide(_UNSAFE if error is not None else _READY, error) < 0:
+                if error is not None and not isinstance(error, Exception):
+                    raise error
+                # This terminal vote cannot be reused. Drop its exception
+                # reference so the traceback does not own the caller's buffers.
+                try:
+                    raise vote.rollback_error from error
+                finally:
+                    del vote.rollback_error
+        finally:
+            del error
 
     def quarantine(self) -> None:
         _retain(self._keepalive)

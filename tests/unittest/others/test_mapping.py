@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -96,8 +97,21 @@ def test_helix_workspace_reused_across_attention_dp_modes() -> None:
               "tensorrt_llm._torch.distributed.ops.torch.ops.trtllm.initialize_helix_workspace"
           ),
           patch("tensorrt_llm._torch.distributed.ops.torch.cuda.synchronize")):
+        # Both CP ranks accept every stage. No point-to-point checkpoint API.
+        votes = []
+
+        def reduce(send, status, *, op):
+            votes.append(int(status[0]))
+            status[0] = min(status[0], 2**31 - 1)
+
+        memory_type.get_comm.return_value = SimpleNamespace(Get_size=lambda: 2,
+                                                            Get_rank=lambda: 0,
+                                                            Allreduce=reduce)
         workspace = HelixAllToAllNative.get(without_adp)
+        assert votes and all(value > 0 for value in votes)
+        cold_votes = len(votes)
         assert workspace is HelixAllToAllNative.get(with_adp)
+        assert len(votes) == cold_votes
         memory_type.assert_called_once()
 
 

@@ -723,6 +723,21 @@ def alltoall_helix(
     return torch.ops.trtllm.alltoall_helix(inputs, group, num_lists)
 
 
+class _HelixSlot:
+    """Reserve the equality-keyed cache entry before CP setup."""
+
+    __slots__ = ("value", "pending")
+
+    def __init__(self):
+        self.value: Optional["HelixAllToAllNative"] = None
+        self.pending = False
+
+
+def _stop_helix_workers():
+    from ..pyexecutor.hang_detector import propagate_hard_kill
+    propagate_hard_kill(diagnostics=False)
+
+
 class HelixAllToAllNative:
     """
     Manager for Helix All-to-All operations with MNNVL workspace management.
@@ -733,8 +748,7 @@ class HelixAllToAllNative:
       pairs or compact base-2 LSE (one float per head)
     """
 
-    # Global cache: mapping -> instance
-    _cache: Dict[Mapping, "HelixAllToAllNative"] = {}
+    _cache: Dict[Mapping, _HelixSlot] = {}
 
     def __init__(self, mapping: Mapping, workspace: HelixCpMnnvlMemory,
                  workspace_tensor: torch.Tensor):
@@ -754,51 +768,106 @@ class HelixAllToAllNative:
         Returns:
             Cached or newly-created HelixAllToAllNative instance
         """
-        if mapping not in HelixAllToAllNative._cache:
-            logger.info(
-                f"Rank {mapping.cp_rank} initializing HelixCpMnnvlMemory for Helix"
-            )
-            MnnvlMemory.initialize()
+        from .mnnvl_memory import (MnnvlCollectiveError, _allocation_allgather,
+                                   _MnnvlRefused)
+        from .peer_buffers import _READY, _UNSAFE, _PeerVote, _setup_cause
 
-            # Get workspace size (in bytes)
-            workspace_size_per_rank = _tllm_internal.thop.get_helix_workspace_size_per_rank(
-                mapping.cp_size)
+        cache = HelixAllToAllNative._cache
+        try:
+            slot = cache.get(mapping)
+        except BaseException:
+            # A failed lookup cannot tell a cold miss from a warm peer.
+            # Joining a cold vote here could leave a warm FIFO user stranded.
+            _stop_helix_workers()
+            raise
+        if slot is not None:
+            if slot.pending:
+                raise MnnvlCollectiveError("Incomplete Helix workspace handoff")
+            if slot.value is not None:
+                return slot.value
 
-            from .mnnvl_memory import (MnnvlCollectiveError,
-                                       _allocation_allgather)
-
-            # Peers may use the mapping before this rank installs its cache entry.
-            workspace = HelixCpMnnvlMemory(mapping,
-                                           workspace_size_per_rank,
-                                           defer_release=True)
-            instance = error = None
+        # Only the cold path communicates. A worker lost before a decision
+        # can strand its peers in startup or in the first FIFO operation.
+        error = None
+        stop = True
+        try:
+            comm = HelixCpMnnvlMemory.get_comm(mapping)
+            vote = _PeerVote(comm)
+            size = 0
             try:
-                workspace_tensor = workspace.as_torch_strided_tensor(
-                    torch.uint64)
-                torch.ops.trtllm.initialize_helix_workspace(
-                    workspace_tensor, mapping.cp_rank, mapping.cp_size)
-                torch.cuda.synchronize()
-                instance = HelixAllToAllNative(mapping, workspace,
-                                               workspace_tensor)
+                if slot is None:
+                    slot = _HelixSlot()
+                    cache[mapping] = slot
+                MnnvlMemory.initialize()
+                size = _tllm_internal.thop.get_helix_workspace_size_per_rank(
+                    mapping.cp_size)
             except BaseException as exc:
                 error = exc
-            ready = _allocation_allgather(HelixCpMnnvlMemory.get_comm(mapping),
-                                          error is None,
-                                          operation="Helix workspace readiness",
-                                          decide=all)
+            if vote.decide(_READY if error is None else 0, error) != _READY:
+                stop = False
+                if error is not None and not isinstance(error, Exception):
+                    raise error
+                raise MnnvlCollectiveError(
+                    "Helix preparation failed") from error
+            assert slot is not None
+            try:
+                workspace = HelixCpMnnvlMemory(mapping,
+                                               size,
+                                               defer_release=True,
+                                               vote=vote)
+            except _MnnvlRefused:
+                stop = False
+                raise
+            slot.pending = True
+            instance = None
+            try:
+                tensor = workspace.as_torch_strided_tensor(torch.uint64)
+                instance = HelixAllToAllNative(mapping, workspace, tensor)
+                torch.ops.trtllm.initialize_helix_workspace(
+                    tensor, mapping.cp_rank, mapping.cp_size)
+            except BaseException as exc:
+                error = exc
+
+            # An initializer may have submitted writes before raising.
+            status = _READY if error is None else 0
+            try:
+                torch.cuda.synchronize()
+            except BaseException as exc:
+                error = _setup_cause(error, exc)
+                status = _UNSAFE
+            outcome = vote.decide(status, error)
+            if outcome == _READY:
+                assert instance is not None
+                slot.value = instance
+                workspace.publish()
+                slot.pending = False
+                return instance
+
+            if outcome != _UNSAFE:
+                closed = False
+                try:
+                    workspace.close()
+                    closed = True
+                except BaseException as exc:
+                    error = _setup_cause(error, exc)
+                if _allocation_allgather(comm,
+                                         closed,
+                                         operation="Helix rollback",
+                                         decide=all,
+                                         bounded=True):
+                    slot.pending = False
+                    stop = False
             if error is not None and not isinstance(error, Exception):
                 raise error
-            if not ready or instance is None:
-                raise MnnvlCollectiveError(
-                    "Helix workspace setup failed") from error
-            try:
-                HelixAllToAllNative._cache[mapping] = instance
-                workspace.publish()
-            except Exception as exc:
-                raise MnnvlCollectiveError(
-                    "Helix workspace publication failed") from exc
-
-        return HelixAllToAllNative._cache[mapping]
+            raise MnnvlCollectiveError(
+                "Helix workspace setup failed") from error
+        except BaseException as failure:
+            if stop:
+                _stop_helix_workers()
+            if (isinstance(failure, Exception) and error is not None
+                    and not isinstance(error, Exception)):
+                raise error from failure
+            raise
 
     def alltoall_native(self,
                         partial_o: torch.Tensor,
