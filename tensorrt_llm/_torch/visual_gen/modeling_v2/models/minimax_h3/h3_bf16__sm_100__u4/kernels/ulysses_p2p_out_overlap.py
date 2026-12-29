@@ -19,24 +19,12 @@ Jointly supports:
     host ``(r0, r1, r2, r3, r4)`` offsets for Copy-Engine 2D DMA and device ``rank_offsets``
     for SM100 ``_PersistentV8P2POutCuteUneven`` tail scatter.
 
-Env-selectable via ``H3_ULYSSES_OUT_OVERLAP``:
-  * unset / ``"12_2"`` / ``"12_2_ce4_tailv8"`` / ``"tail2"`` / ``"1"`` / ``"on"`` -> ``(tail=2, "ce4_tailv8")``
-  * ``"13_1"`` / ``"13_1_ce4_tailv8"`` / ``"tail1"`` -> ``(tail=1, "ce4_tailv8")``
-  * ``"13_1_ce4"`` -> ``(tail=1, "ce4")``
-  * ``"12_2_ce4"`` -> ``(tail=2, "ce4")``
-  * ``"11_3"`` / ``"11_3_ce4_tailv8"`` / ``"tail3"`` -> ``(tail=3, "ce4_tailv8")``
-  * ``"11_3_ce4"`` -> ``(tail=3, "ce4")``
-  * ``"10_4"`` / ``"10_4_ce4_tailv8"`` / ``"tail4"`` -> ``(tail=4, "ce4_tailv8")``
-  * ``"10_4_ce4"`` -> ``(tail=4, "ce4")``
-  * ``"7_7"`` / ``"7_7_ce4"`` -> ``(tail=7, "ce4")``
-  * ``"7_7_ce4_tailv8"`` -> ``(tail=7, "ce4_tailv8")``
-  * ``"0"`` / ``"off"`` / ``"false"`` / ``"none"`` -> disabled (baseline path)
+Runs the deployed 2-tail Copy-Engine + SM100 CuTe-DSL overlap path (``tail=2, "ce4_tailv8"``).
 """
 
 from __future__ import annotations
 
 import ctypes
-import inspect
 import math
 from functools import lru_cache
 from typing import Any, Optional, Sequence
@@ -1285,16 +1273,6 @@ def _launch_tail_v8_or_fallback(
     )
 
 
-@lru_cache(maxsize=1)
-def _dit_attn_supports_last_head_q_bounds() -> bool:
-    """Return True if ``run_dit_attn_cute`` exposes ``last_head_q_tile_start/end`` runtime bounds."""
-    try:
-        params = inspect.signature(run_dit_attn_cute).parameters
-        return "last_head_q_tile_start" in params and "last_head_q_tile_end" in params
-    except (TypeError, ValueError):
-        return False
-
-
 def _resolve_four_peer_boundaries(
     rank_offsets_host: Optional[tuple[int, ...]],
     local_rows: int,
@@ -1312,14 +1290,6 @@ def _resolve_four_peer_boundaries(
 
 
 _SPLITKV_MAX_SLOTS = 512
-
-
-def _splitkv_tail_attn_enabled() -> bool:
-    return True
-
-
-def _splitkv_tail_dual_enabled() -> bool:
-    return True
 
 
 @lru_cache(maxsize=8)
@@ -2103,8 +2073,7 @@ def _run_ulysses_fmha_p2p_out_overlap_impl(
     # when 1 <= s_run % 256 <= 32 (S in {37893, 37898, 37912}; S=37886 has remainder 254 -> passthrough).
     s_main = (int(s_run) // 256) * 256
     if (
-        _splitkv_tail_attn_enabled()
-        and mode != "ce4"
+        mode != "ce4"
         and can_ce
         and batch == 1
         and world_size == 4
@@ -2185,8 +2154,7 @@ def _run_ulysses_fmha_p2p_out_overlap_impl(
                 k1_3d = k1_sl[0]
                 v1_3d = v1_sl[0]
                 if (
-                    _splitkv_tail_dual_enabled()
-                    and dst_head_off1 == eff_head_offset + h0
+                    dst_head_off1 == eff_head_offset + h0
                     and h0 > 0
                     and h1 > 0
                     and (q0_tail_3d.stride(0) % 128 == 0)

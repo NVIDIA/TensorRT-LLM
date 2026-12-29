@@ -180,7 +180,7 @@ def _try_cudart_memset_zero_async(tensor: torch.Tensor, stream: torch.cuda.Strea
         )
         err = res[0] if isinstance(res, tuple) else res
         return int(err) == 0
-    except (RuntimeError, OSError, ValueError, TypeError, AttributeError, ctypes.ArgumentError):
+    except (OSError, RuntimeError, ctypes.ArgumentError):
         return False
 
 
@@ -518,15 +518,7 @@ class _Ulysses2CePool:
         detail = ""
         try:
             norm_buf = symm_mem.empty(_NORM_SYMM_BYTES, dtype=torch.uint8, device=self.device)
-        except (
-            ImportError,
-            RuntimeError,
-            OSError,
-            ValueError,
-            TypeError,
-            AttributeError,
-            ctypes.ArgumentError,
-        ) as exc:
+        except (ImportError, OSError, RuntimeError) as exc:
             detail = f"norm symm_mem.empty({_NORM_SYMM_BYTES}) failed: {type(exc).__name__}: {exc}"
         ok, why = _agree(self.group, not detail, detail)
         if not ok:
@@ -552,15 +544,7 @@ class _Ulysses2CePool:
                     f"norm symm_mem buffer_size {norm_hdl.buffer_size} < "
                     f"{norm_offset + _NORM_SYMM_BYTES}"
                 )
-        except (
-            ImportError,
-            RuntimeError,
-            OSError,
-            ValueError,
-            TypeError,
-            AttributeError,
-            ctypes.ArgumentError,
-        ) as exc:
+        except (ImportError, OSError, RuntimeError) as exc:
             detail = f"norm symm_mem.rendezvous failed: {type(exc).__name__}: {exc}"
 
         ok, why = _agree(self.group, not detail, detail)
@@ -587,15 +571,7 @@ class _Ulysses2CePool:
             )
             norm_peer_buf[:8].copy_(src_marker)
             torch.cuda.synchronize(self.device)
-        except (
-            ImportError,
-            RuntimeError,
-            OSError,
-            ValueError,
-            TypeError,
-            AttributeError,
-            ctypes.ArgumentError,
-        ) as exc:
+        except (ImportError, OSError, RuntimeError) as exc:
             detail = f"norm peer CE marker push failed: {type(exc).__name__}: {exc}"
         ok, why = _agree(self.group, not detail, detail)
         if not ok:
@@ -613,15 +589,7 @@ class _Ulysses2CePool:
             seen = int(norm_buf[:8].view(torch.int64).item())
             if seen != marker_peer:
                 detail = f"norm peer marker mismatch: got {seen}, expected {marker_peer}"
-        except (
-            ImportError,
-            RuntimeError,
-            OSError,
-            ValueError,
-            TypeError,
-            AttributeError,
-            ctypes.ArgumentError,
-        ) as exc:
+        except (ImportError, OSError, RuntimeError) as exc:
             detail = f"norm peer marker read failed: {type(exc).__name__}: {exc}"
         ok, why = _agree(self.group, not detail, detail)
         norm_buf.zero_()
@@ -655,15 +623,7 @@ class _Ulysses2CePool:
                     and int(local_probe.sum().item()) == 0
                 )
                 del local_probe
-            except (
-                ImportError,
-                RuntimeError,
-                OSError,
-                ValueError,
-                TypeError,
-                AttributeError,
-                ctypes.ArgumentError,
-            ):
+            except (OSError, RuntimeError, ctypes.ArgumentError):
                 memset_ok = False
         norm_buf.zero_()
         torch.cuda.synchronize(self.device)
@@ -694,15 +654,7 @@ class _Ulysses2CePool:
         detail = ""
         try:
             buf = symm_mem.empty(total_symm_bytes, dtype=torch.uint8, device=self.device)
-        except (
-            ImportError,
-            RuntimeError,
-            OSError,
-            ValueError,
-            TypeError,
-            AttributeError,
-            ctypes.ArgumentError,
-        ) as exc:
+        except (ImportError, OSError, RuntimeError) as exc:
             detail = f"symm_mem.empty({total_symm_bytes}) failed: {type(exc).__name__}: {exc}"
         ok, why = _agree(self.group, not detail, detail)
         if not ok:
@@ -740,15 +692,7 @@ class _Ulysses2CePool:
             else:
                 handle.get_signal_pad(self.rank, (pad_nbytes,), torch.uint8).zero_()
                 torch.cuda.synchronize(self.device)
-        except (
-            ImportError,
-            RuntimeError,
-            OSError,
-            ValueError,
-            TypeError,
-            AttributeError,
-            ctypes.ArgumentError,
-        ) as exc:
+        except (ImportError, OSError, RuntimeError) as exc:
             detail = f"symm_mem.rendezvous failed: {type(exc).__name__}: {exc}"
 
         ok, why = _agree(self.group, not detail, detail, same=("signal_pad_size", pad_nbytes))
@@ -774,15 +718,7 @@ class _Ulysses2CePool:
             )
             peer_buf[:8].copy_(src_marker)
             torch.cuda.synchronize(self.device)
-        except (
-            ImportError,
-            RuntimeError,
-            OSError,
-            ValueError,
-            TypeError,
-            AttributeError,
-            ctypes.ArgumentError,
-        ) as exc:
+        except (ImportError, OSError, RuntimeError) as exc:
             detail = f"peer CE marker push failed: {type(exc).__name__}: {exc}"
         ok, why = _agree(self.group, not detail, detail)
         if not ok:
@@ -800,15 +736,7 @@ class _Ulysses2CePool:
             seen = int(buf[:8].view(torch.int64).item())
             if seen != marker_peer:
                 detail = f"peer marker mismatch: got {seen}, expected {marker_peer}"
-        except (
-            ImportError,
-            RuntimeError,
-            OSError,
-            ValueError,
-            TypeError,
-            AttributeError,
-            ctypes.ArgumentError,
-        ) as exc:
+        except (ImportError, OSError, RuntimeError) as exc:
             detail = f"peer marker read failed: {type(exc).__name__}: {exc}"
         ok, why = _agree(self.group, not detail, detail)
         buf[:8].zero_()
@@ -835,15 +763,7 @@ class _Ulysses2CePool:
             assert self._norm_symm_buf is not None
             self._norm_symm_buf.zero_()
             torch.cuda.synchronize(self.device)
-        except (
-            ImportError,
-            RuntimeError,
-            OSError,
-            ValueError,
-            TypeError,
-            AttributeError,
-            ctypes.ArgumentError,
-        ) as exc:
+        except (ImportError, OSError, RuntimeError) as exc:
             detail = f"local send buffer alloc failed: {type(exc).__name__}: {exc}"
         ok, why = _agree(self.group, not detail, detail)
         if not ok:

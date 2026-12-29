@@ -310,124 +310,6 @@ def _invalidate_group_partition_cache(group_name: str) -> None:
         ensure_u8_runtime_state().logged_partitions.discard(k)
 
 
-def set_joint_seg2_skew_us(
-    group_name: str,
-    offsets_us: Sequence[float] | None,
-) -> None:
-    """Register per-rank residual Segment-2 skew offsets (us) for joint Seg1+Seg2 sharding.
-
-    When non-None, ``_solve_tile_aware_minimax_units`` minimizes the joint makespan
-    ``max_r (T_seg1_r(M_r) + offsets_us[r]) + scatter_us(max_r M_r)``. Passing ``None`` clears
-    the hook. Automatically invalidates cached partitions for ``group_name``.
-    """
-    key = group_name or "default"
-    if offsets_us is None:
-        ensure_u8_runtime_state().joint_seg2_skew_us.pop(key, None)
-    else:
-        vals = tuple(float(v) for v in offsets_us)
-        if not vals or any(not math.isfinite(v) for v in vals):
-            raise ValueError(f"offsets_us must be non-empty finite floats, got {vals!r}.")
-        ensure_u8_runtime_state().joint_seg2_skew_us[key] = vals
-    _invalidate_group_partition_cache(key)
-
-
-def get_joint_seg2_skew_us(group_name: str, world_size: int) -> tuple[float, ...] | None:
-    """Return active per-rank Segment-2 skew offsets (us) from runtime hook or env var."""
-    key = group_name or "default"
-    reg = ensure_u8_runtime_state().joint_seg2_skew_us.get(key)
-    if reg is not None and len(reg) == world_size:
-        return reg
-    return None
-
-
-def compute_seg2_duty_scale_from_heads(
-    heads_per_rank: Sequence[int],
-    *,
-    ref_heads: float | None = None,
-    powercap_coupling: float = 0.0,
-    min_scale: float = 0.90,
-    max_scale: float = 1.10,
-) -> tuple[float, ...]:
-    """Derive normalized Seg1 effective-rate multipliers from asymmetric Seg2 head counts ``H_r``.
-
-    Under tray ``SwPowerCap``, reallocating an FMHA head from a slow rank to a fast rank slightly
-    reduces the slow rank's Seg2 duty cycle (increasing its Seg1 thermal/power headroom) and
-    increases the fast rank's Seg2 duty cycle:
-      ``scale_r ~ (ref_heads / H_r) ** powercap_coupling`` (normalized to unit mean).
-    With ``powercap_coupling == 0.0`` (default) returns exact all-ones ``(1.0, ...)``.
-    """
-    if not heads_per_rank:
-        raise ValueError("heads_per_rank must be non-empty.")
-    h_vals = [int(h) for h in heads_per_rank]
-    if any(h <= 0 for h in h_vals):
-        raise ValueError(f"heads_per_rank must all be positive, got {tuple(h_vals)}.")
-    coupling = max(0.0, min(1.0, float(powercap_coupling)))
-    if coupling == 0.0 or len(set(h_vals)) <= 1:
-        return (1.0,) * len(h_vals)
-    ref = float(ref_heads) if ref_heads is not None else (sum(h_vals) / float(len(h_vals)))
-    raw = [(ref / float(h)) ** coupling for h in h_vals]
-    mean_raw = sum(raw) / float(len(raw))
-    clamped = [max(min_scale, min(max_scale, v / mean_raw)) for v in raw]
-    mean_c = sum(clamped) / float(len(clamped))
-    return tuple(v / mean_c for v in clamped)
-
-
-def set_seg2_head_counts(
-    group_name: str,
-    heads_per_rank: Sequence[int] | None,
-    *,
-    powercap_coupling: float | None = None,
-) -> tuple[float, ...] | None:
-    """Register per-rank Seg2 attention head counts ``H_r`` for Seg1/Seg2 power-cap co-design.
-
-    Computes and caches the corresponding Seg1 duty-cycle scale vector (using
-    default duty coupling if ``powercap_coupling is None``) and invalidates cached
-    partitions for ``group_name``.
-    """
-    key = group_name or "default"
-    if heads_per_rank is None:
-        ensure_u8_runtime_state().seg2_head_counts.pop(key, None)
-        ensure_u8_runtime_state().seg2_duty_scale.pop(key, None)
-        _invalidate_group_partition_cache(key)
-        return None
-    eff_coupling = (
-        _DEFAULT_SEG2_DUTY_COUPLING if powercap_coupling is None else float(powercap_coupling)
-    )
-    h_tuple = tuple(int(h) for h in heads_per_rank)
-    scales = compute_seg2_duty_scale_from_heads(h_tuple, powercap_coupling=eff_coupling)
-    ensure_u8_runtime_state().seg2_head_counts[key] = h_tuple
-    ensure_u8_runtime_state().seg2_duty_scale[key] = scales
-    _invalidate_group_partition_cache(key)
-    return scales
-
-
-def get_seg2_duty_scale(group_name: str, world_size: int) -> tuple[float, ...] | None:
-    """Return active per-rank Seg2 duty-cycle rate scale multipliers from hook or env var."""
-    key = group_name or "default"
-    reg = ensure_u8_runtime_state().seg2_duty_scale.get(key)
-    if reg is not None and len(reg) == world_size:
-        return reg
-    return None
-
-
-def clear_calibration_cache() -> None:
-    """Clear cached steady-state power-cap calibration rates, joint hooks, and solved partitions."""
-    ensure_u8_runtime_state().calibrated_rates.clear()
-    ensure_u8_runtime_state().warmup_calibrated_groups.clear()
-    ensure_u8_runtime_state().hot_calibrated_groups.clear()
-    ensure_u8_runtime_state().logged_partitions.clear()
-    ensure_u8_runtime_state().shard_row_cache.clear()
-    _load_external_seg1_lut_and_gaps.cache_clear()
-    ensure_u8_runtime_state().pinned_cublaslt_min_m_cache.clear()
-    ensure_u8_runtime_state().joint_seg2_skew_us.clear()
-    ensure_u8_runtime_state().seg2_duty_scale.clear()
-    ensure_u8_runtime_state().seg2_head_counts.clear()
-    ensure_u8_runtime_state().closed_loop_locked_groups.clear()
-    ensure_u8_runtime_state().closed_loop_iters_done.clear()
-    ensure_u8_runtime_state().closed_loop_fmha_locked_groups.clear()
-    ensure_u8_runtime_state().closed_loop_fmha_iters_done.clear()
-
-
 def _parse_lut_row(row: Mapping[str, object]) -> _Seg1LutEntry:
     """Parse one row from either a v8 (`h3.seg1_lut/2`) or legacy (`micro_m_sweep.json`) LUT."""
     if "compute_us" in row and "hbm_us" in row:
@@ -616,24 +498,6 @@ def get_measured_seg1_components_table(
     }
 
 
-def get_measured_seg1_cost_table(
-    *,
-    to_out_tile511_min_m: int | None = None,
-    to_out_tile511_max_m: int | None = None,
-    ffn_down_time_lut: Mapping[int, float] | None = None,
-    include_hbm: bool = True,
-    json_path: str | None = None,
-) -> dict[int, float]:
-    """Return ``{M: total_us}`` (or compute-only us) from the steady-state GB200 Segment-1 LUT."""
-    comps = get_measured_seg1_components_table(
-        to_out_tile511_min_m=to_out_tile511_min_m,
-        to_out_tile511_max_m=to_out_tile511_max_m,
-        ffn_down_time_lut=ffn_down_time_lut,
-        json_path=json_path,
-    )
-    return {m: (c + h if include_hbm else c) for m, (c, h) in comps.items()}
-
-
 def _resolve_ffn_down_cliff_config(
     *,
     ffn_down_cliff_penalty: float | None = None,
@@ -815,36 +679,6 @@ def segment1_work_components_us(
 
     compute_us = qkv_us + swiglu_us + ffn_down_us + to_out_us
     return compute_us, hbm_us
-
-
-def segment1_rank_cost_us(
-    m: int,
-    weight: float,
-    *,
-    ffn_down_cliff_penalty: float | None = None,
-    ffn_down_cliff_min_m: int | None = None,
-    ffn_down_cliff_max_m: int | None = None,
-    ffn_down_cliff_m: Sequence[int] | set[int] | frozenset[int] | None = None,
-    ffn_down_time_lut: Mapping[int, float] | None = None,
-    to_out_tile511_min_m: int | None = None,
-    to_out_tile511_max_m: int | None = None,
-    use_measured_lut: bool | None = None,
-    seg1_cost_table: Mapping[int, float | tuple[float, float]] | None = None,
-) -> float:
-    """Return predicted Segment-1 block latency (us) for a rank with relative compute weight."""
-    compute_us, hbm_us = segment1_work_components_us(
-        m,
-        ffn_down_cliff_penalty=ffn_down_cliff_penalty,
-        ffn_down_cliff_min_m=ffn_down_cliff_min_m,
-        ffn_down_cliff_max_m=ffn_down_cliff_max_m,
-        ffn_down_cliff_m=ffn_down_cliff_m,
-        ffn_down_time_lut=ffn_down_time_lut,
-        to_out_tile511_min_m=to_out_tile511_min_m,
-        to_out_tile511_max_m=to_out_tile511_max_m,
-        use_measured_lut=use_measured_lut,
-        seg1_cost_table=seg1_cost_table,
-    )
-    return (compute_us / max(0.1, float(weight))) + hbm_us
 
 
 def infer_hot_rank_rates_from_timings(
@@ -1254,78 +1088,6 @@ def _solve_tile_aware_minimax_units(
         du_sol[r] = du
         cur_s -= du
     return [u_min + du for du in du_sol]
-
-
-def solve_discrete_tile_shards(
-    S_pad: int,
-    rank_rates: Sequence[float],
-    cost_table: Mapping[int, float | tuple[float, float]] | None = None,
-    *,
-    min_m: int = _SEG1_MEASURED_LUT_MIN_M,
-    max_m: int = _ASYM_SWIGLU_BANDED_THRESHOLD,
-    align: int = _ASYM_ALIGN_ROWS,
-    damping: float | None = None,
-    scatter_us_per_row: float | None = None,
-    to_out_tile511_min_m: int | None = None,
-    to_out_tile511_max_m: int | None = None,
-    rank_offset_us: Sequence[float] | None = None,
-    seg2_duty_scale: Sequence[float] | None = None,
-    forbidden_m: Sequence[int] | set[int] | frozenset[int] | None = None,
-) -> tuple[int, ...]:
-    """Solve exact discrete minimax + scatter-aware token sharding for padded length ``S_pad``.
-
-    Optimizes ``max_r (T_r(M_r) + rank_offset_us[r]) + scatter_grid_us(max_r M_r)`` over
-    ``M_r % align == 0``, ``min_m <= M_r <= max_m``, ``sum(M_r) == S_pad`` in ``< 1 ms`` on CPU
-    using the active GB200 Segment-1 cost LUT (or a caller-supplied ``cost_table`` mapping
-    ``M -> us`` or ``M -> (compute_us, hbm_us)``).
-    """
-    world_size = len(rank_rates)
-    if world_size <= 0:
-        raise ValueError("rank_rates must be non-empty.")
-    if any(float(r) <= 0.0 or not math.isfinite(float(r)) for r in rank_rates):
-        raise ValueError(f"All rank_rates must be positive and finite, got {tuple(rank_rates)}.")
-    eff_align = max(1, int(align))
-    if int(S_pad) % eff_align != 0:
-        raise ValueError(f"S_pad={S_pad} must be divisible by align={eff_align}.")
-    if world_size == 1:
-        return (int(S_pad),)
-
-    eff_damping = _ASYM_DEFAULT_DAMPING if damping is None else float(damping)
-    eff_damping = max(0.0, min(1.0, eff_damping))
-    eff_duty = seg2_duty_scale if seg2_duty_scale is not None else None
-    scaled_rates = [
-        float(r) * (float(eff_duty[idx]) if eff_duty is not None else 1.0)
-        for idx, r in enumerate(rank_rates)
-    ]
-    mean_rate = sum(scaled_rates) / float(world_size)
-    weights = [max(0.1, 1.0 + eff_damping * ((r / mean_rate) - 1.0)) for r in scaled_rates]
-
-    eff_offsets = rank_offset_us if rank_offset_us is not None else None
-
-    total_units = int(S_pad) // eff_align
-    u_min = max(1, (int(min_m) + eff_align - 1) // eff_align)
-    u_max = max(u_min, int(max_m) // eff_align)
-    if world_size * u_min > total_units:
-        u_min = max(1, total_units // world_size)
-    if world_size * u_max < total_units:
-        u_max = (total_units + world_size - 1) // world_size
-
-    units = _solve_tile_aware_minimax_units(
-        world_size=world_size,
-        total_units=total_units,
-        u_min=u_min,
-        u_max=u_max,
-        eff_align=eff_align,
-        weights=weights,
-        to_out_tile511_min_m=to_out_tile511_min_m,
-        to_out_tile511_max_m=to_out_tile511_max_m,
-        use_measured_lut=True if cost_table is None else None,
-        seg1_cost_table=cost_table,
-        scatter_us_per_row=scatter_us_per_row,
-        rank_offset_us=eff_offsets,
-        forbidden_m=forbidden_m,
-    )
-    return tuple(u * eff_align for u in units)
 
 
 def compute_asymmetric_shard_rows(
@@ -2265,8 +2027,8 @@ class H3SequenceSharder:
         if device is not None and device.type == "cuda" and sequence_length is not None:
             try:
                 base_seq = int(sequence_length)
-                joint_offsets = get_joint_seg2_skew_us(cache_key, self.size)
-                duty_scale = get_seg2_duty_scale(cache_key, self.size)
+                joint_offsets = None
+                duty_scale = None
                 all_future_rows: list[int] = []
                 local_m_vals: list[int] = []
                 for delta in range(-160, 48, 16):
@@ -2409,8 +2171,8 @@ class H3SequenceSharder:
         else:
             cache_key = self._cache_key()
             rates = calibrate_powercap_gemm_rates(self.group, device, group_name=self.group_name)
-            joint_offsets = get_joint_seg2_skew_us(cache_key, self.size)
-            duty_scale = get_seg2_duty_scale(cache_key, self.size)
+            joint_offsets = None
+            duty_scale = None
             part_key = (
                 cache_key,
                 sequence_length,

@@ -848,7 +848,7 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         """Extract and cache exact 1D ``(w_a, w_b)`` blend weights directly from ``self._blend``.
 
         Guarantees 100% agreement with the installed Diffusers ``AutoencoderKLMiniMaxH3._blend``
-        formula across FP16 and BF16 without hardcoding weight conventions.
+        formula in FP16 without hardcoding weight conventions.
         """
         cache = getattr(self, "_w5_blend_weight_cache", None)
         if cache is None:
@@ -883,7 +883,7 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         device: torch.device,
     ) -> VaeStitchPlan | None:
         """Build and cache a ``VaeStitchPlan`` for ``(rows, cols, tile_h, tile_w, overlaps, dtype)``."""
-        if dtype not in (torch.float16, torch.bfloat16) or device.type != "cuda":
+        if dtype != torch.float16 or device.type != "cuda":
             return None
         cache = getattr(self, "_w5_stitch_plan_cache", None)
         if cache is None:
@@ -1547,9 +1547,7 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         tile_h = int(tiles[0][1]) * int(self.spatial_compression_ratio)
         tile_w = int(tiles[0][3]) * int(self.spatial_compression_ratio)
         vae_dtype = getattr(self, "_vae_compute_dtype", None)
-        if z.device.type == "cuda" and (
-            torch.is_autocast_enabled() or vae_dtype in (torch.float16, torch.bfloat16)
-        ):
+        if z.device.type == "cuda" and (torch.is_autocast_enabled() or vae_dtype == torch.float16):
             dtype_bytes = 2
         else:
             dtype_bytes = int(z.element_size())

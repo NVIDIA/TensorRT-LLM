@@ -5,23 +5,9 @@
 
 """Blackwell SM100+ CuTe-DSL fused gate-residual + RMSNorm + indexed AdaLN modulation.
 
-Implements SM100 CuTe-DSL ``gate_res_norm_mod`` (``D = 5376, eps = 1e-5,
-gate_col = 2, shift_col = 3, scale_col = 4``) with configurable launch modes:
-- AdaLN kernel mode:
-  * ``v1`` (default): pre-barrier ``w/scale/shift`` load hoisting.
-  * ``stock``: 1-row/CTA 224-thread SM100 kernel.
-  * ``v2``: 4-row CTA register-pinned ``w``.
-  * ``persist_w``: 3-warp (96-thread/CTA) persistent grid-strided kernel with
-    256-bit vector loads and register-pinned ``w`` across rows.
-  * ``persist_smem``: 7-warp (224-thread/CTA) persistent grid-strided kernel
-    caching ``w`` once per CTA in 10.5 KB bank-conflict-free shared memory.
-- Prefetch mode: ``off`` (default).
-  (``304`` for ``M <= 12288``, ``925`` for ``M > 12288``), or ``short`` (``304``).
-- Minimum batch threshold (default ``5``) and M-policy
-  (``first`` default | ``normal``).
-- Shared PTX helpers ``st_shared_v4``, ``pack_bf16x2_from_f32_bits``, and
-  ``_ld_row_f32_as_bf16x2`` exported for ``adaln_sharded_cute.py`` (including bit-exact
-  ``adaln_norm_mod_fp32_in_cute``).
+Implements the deployed SM100 CuTe-DSL ``gate_res_norm_mod`` kernel (``D = 5376, eps = 1e-5,
+gate_col = 2, shift_col = 3, scale_col = 4``, pre-barrier ``w/scale/shift`` load hoisting,
+``min_blocks_per_mp = 5``) and shared PTX row helpers used by ``adaln_sharded_cute.py``.
 """
 
 # Intentionally omit ``from __future__ import annotations`` so CuTe-DSL resolves
@@ -47,8 +33,7 @@ D = 5376
 M_ROWS = 6
 MOD_D = 6 * D
 EPS = 1e-5
-MINB = 6
-CARVE = 0
+MINB = 5
 VEC = 8  # bf16 elements per 16-byte vector
 NVEC = D // VEC  # 672 vectors per row
 THREADS = 224  # 7 warps per CTA, all consumers
@@ -62,30 +47,9 @@ GATE_OFF = 2 * D * 2
 SHIFT_OFF = 3 * D * 2
 SCALE_OFF = 4 * D * 2
 
-# 3-warp persistent_w geometry: 96 threads * (3*32 + 16) = 96 * 112 = 10,752 B exact (85.7% v8)
-THREADS_P96 = 96
-NWARPS_P96 = 3
-P96_V8_STRIDE_B = THREADS_P96 * 32  # 3,072 B per v8 stripe (3 stripes = 9,216 B)
-P96_TAIL_OFF_B = 3 * P96_V8_STRIDE_B  # 9,216 B (+ 96 * 16 = 1,536 B -> 10,752 B)
-P96_DEFAULT_CTAS = 152 * 8  # 1,216 persistent CTAs on 152-SM GB200
-
-# 7-warp persist_smem geometry: 3 SOA 16B chunks * 224 threads * 16B = 10,752 B (0 bank conflicts)
-SMEM_W_CHUNK_BYTES = THREADS * 16  # 3,584 B per chunk
-SMEM_W_WORDS = D // 2  # 2,688 u32 words = 10,752 B
-PSMEM_DEFAULT_CTAS = 152 * 6  # 912 persistent CTAs on 152-SM GB200
-
-PF_GRP = 8
-PF_DIST = 925  # stock: ~1 generation of resident CTAs for M=37757
-PF_DIST_SHORT = 304  # R3 tuned for Ulysses-4 M=9216..9728 (~2 waves on 152 SMs)
-PF_SHORT_M_THRESHOLD = 12288
 STREAM = ".L1::no_allocate"
 KEEP = ".L1::evict_last"
 PART2 = THREADS * 32  # 7,168 B: byte offset of the 16B-per-thread tail segment
-
-
-def _resolve_adaln_runtime_cfg() -> tuple[str, int, bool, str]:
-    """Return deployed AdaLN runtime configuration (``mode='v1'``, ``minb=5``, ``pf_mode='off'``)."""
-    return "v1", 5, False, "off"
 
 
 if _CUTE_AVAILABLE and cute is not None and dsl_user_op is not None:
@@ -105,44 +69,6 @@ if _CUTE_AVAILABLE and cute is not None and dsl_user_op is not None:
 
     def _ext(res, ty, n, cls, loc=None, ip=None):
         return [cls(llvm.extractvalue(ty, res, [i], loc=loc, ip=ip)) for i in range(n)]
-
-    @dsl_user_op
-    def ld_cached_v4(addr: Int64, *, loc=None, ip=None):
-        res = _asm(
-            llvm.StructType.get_literal([T.i32()] * 4),
-            [Int64(addr).ir_value(loc=loc, ip=ip)],
-            "ld.global.nc.v4.u32 {$0, $1, $2, $3}, [$4];",
-            "=r,=r,=r,=r,l",
-            loc=loc,
-            ip=ip,
-        )
-        return _ext(res, T.i32(), 4, Uint32, loc=loc, ip=ip)
-
-    @dsl_user_op
-    def ld_shared_v4(addr: Int32, *, loc=None, ip=None):
-        res = _asm(
-            llvm.StructType.get_literal([T.i32()] * 4),
-            [Int32(addr).ir_value(loc=loc, ip=ip)],
-            "ld.shared.v4.u32 {$0, $1, $2, $3}, [$4];",
-            "=r,=r,=r,=r,r",
-            side=True,
-            loc=loc,
-            ip=ip,
-        )
-        return _ext(res, T.i32(), 4, Uint32, loc=loc, ip=ip)
-
-    @dsl_user_op
-    def st_shared_v4(addr: Int32, v, *, loc=None, ip=None):
-        _asm(
-            None,
-            [Int32(addr).ir_value(loc=loc, ip=ip)]
-            + [Uint32(t).ir_value(loc=loc, ip=ip) for t in v],
-            "st.shared.v4.u32 [$0], {$1, $2, $3, $4};",
-            "r,r,r,r,r",
-            side=True,
-            loc=loc,
-            ip=ip,
-        )
 
     @dsl_user_op
     def ld_shared_v4f(addr: Int32, *, loc=None, ip=None):
@@ -385,45 +311,6 @@ if _CUTE_AVAILABLE and cute is not None and dsl_user_op is not None:
         )
 
     @dsl_user_op
-    def prefetch_l2(addr: Int64, nbytes: Int32, *, loc=None, ip=None):
-        _asm(
-            None,
-            [Int64(addr).ir_value(loc=loc, ip=ip), Int32(nbytes).ir_value(loc=loc, ip=ip)],
-            "{\n.reg .b64 pol;\ncreatepolicy.fractional.L2::evict_last.b64 pol, 1.0;\n"
-            "cp.async.bulk.prefetch.L2.global.L2::cache_hint [$0], $1, pol;\n}",
-            "l,r",
-            side=True,
-            loc=loc,
-            ip=ip,
-        )
-
-    @dsl_user_op
-    def st_v4_normal(addr: Int64, v, *, loc=None, ip=None):
-        _asm(
-            None,
-            [Int64(addr).ir_value(loc=loc, ip=ip)]
-            + [Uint32(t).ir_value(loc=loc, ip=ip) for t in v],
-            "st.global.L1::no_allocate.v4.u32 [$0], {$1, $2, $3, $4};",
-            "l,r,r,r,r",
-            side=True,
-            loc=loc,
-            ip=ip,
-        )
-
-    @dsl_user_op
-    def st_v8_normal(addr: Int64, v, *, loc=None, ip=None):
-        _asm(
-            None,
-            [Int64(addr).ir_value(loc=loc, ip=ip)]
-            + [Uint32(t).ir_value(loc=loc, ip=ip) for t in v],
-            "st.global.L1::no_allocate.v8.u32 [$0], {$1, $2, $3, $4, $5, $6, $7, $8};",
-            "l,r,r,r,r,r,r,r,r",
-            side=True,
-            loc=loc,
-            ip=ip,
-        )
-
-    @dsl_user_op
     def unpack_bf16x2_to_f32_bits(v: Uint32, *, loc=None, ip=None):
         res = _asm(
             llvm.StructType.get_literal([T.i32(), T.i32()]),
@@ -471,12 +358,7 @@ if _CUTE_AVAILABLE and cute is not None and dsl_user_op is not None:
         st_v4_ef(base + PART2 + off4, [w[8 + i] for i in range(4)])
 
     @cute.jit
-    def _st_row_normal(base: Int64, off8: Int64, off4: Int64, w):
-        st_v8_normal(base + off8, [w[i] for i in range(8)])
-        st_v4_normal(base + PART2 + off4, [w[8 + i] for i in range(4)])
-
-    @cute.jit
-    def _st_row_f32_from_bf16x2(base: Int64, tidx: Int32, w, m_normal: cutlass.Constexpr):
+    def _st_row_f32_from_bf16x2(base: Int64, tidx: Int32, w):
         off64 = Int64(tidx * 64)
         off32 = Int64(tidx * 32)
         p0 = []
@@ -494,14 +376,9 @@ if _CUTE_AVAILABLE and cute is not None and dsl_user_op is not None:
             lo, hi = unpack_bf16x2_to_f32_bits(w[8 + q])
             p2.append(lo)
             p2.append(hi)
-        if cutlass.const_expr(m_normal):
-            st_v8_normal(base + off64, p0)
-            st_v8_normal(base + off64 + Int64(32), p1)
-            st_v8_normal(base + Int64(PART2 * 2) + off32, p2)
-        else:
-            st_v8(base + off64, p0)
-            st_v8(base + off64 + Int64(32), p1)
-            st_v8(base + Int64(PART2 * 2) + off32, p2)
+        st_v8(base + off64, p0)
+        st_v8(base + off64 + Int64(32), p1)
+        st_v8(base + Int64(PART2 * 2) + off32, p2)
 
     @dsl_user_op
     def sumsq_bf16x2(v: Uint32, acc0: Float32, acc1: Float32, *, loc=None, ip=None):
@@ -580,36 +457,9 @@ if _CUTE_AVAILABLE and cute is not None and dsl_user_op is not None:
             out.append(pack_bf16x2(mm[0], mm[1]))
         return tuple(out)
 
-    @cute.jit
-    def _ld_row_p96(base: Int64, off32: Int64, off16: Int64, hint: cutlass.Constexpr):
-        """96-thread/CTA row load: 3x 256-bit v8 (9,216 B) + 1x 128-bit v4 (1,536 B) = 10,752 B."""
-        v8_hint = hint + (".L2::evict_first" if hint == STREAM else "")
-        a0 = ld_v8(base + off32, v8_hint)
-        a1 = ld_v8(base + Int64(P96_V8_STRIDE_B) + off32, v8_hint)
-        a2 = ld_v8(base + Int64(2 * P96_V8_STRIDE_B) + off32, v8_hint)
-        a3 = ld_v4h(base + Int64(P96_TAIL_OFF_B) + off16, hint)
-        return tuple(a0) + tuple(a1) + tuple(a2) + tuple(a3)
-
-    @cute.jit
-    def _st_row_p96(base: Int64, off32: Int64, off16: Int64, w, m_normal: cutlass.Constexpr):
-        if cutlass.const_expr(m_normal):
-            st_v8_normal(base + off32, [w[i] for i in range(8)])
-            st_v8_normal(base + Int64(P96_V8_STRIDE_B) + off32, [w[8 + i] for i in range(8)])
-            st_v8_normal(base + Int64(2 * P96_V8_STRIDE_B) + off32, [w[16 + i] for i in range(8)])
-            st_v4_normal(base + Int64(P96_TAIL_OFF_B) + off16, [w[24 + i] for i in range(4)])
-        else:
-            st_v8(base + off32, [w[i] for i in range(8)])
-            st_v8(base + Int64(P96_V8_STRIDE_B) + off32, [w[8 + i] for i in range(8)])
-            st_v8(base + Int64(2 * P96_V8_STRIDE_B) + off32, [w[16 + i] for i in range(8)])
-            st_v4_ef(base + Int64(P96_TAIL_OFF_B) + off16, [w[24 + i] for i in range(4)])
-
-    ROWS_PER_CTA_V2 = 4
-
-    def _make_launcher(mode: str, minb: int, m_normal: bool, pf_mode: str = "off"):
-        use_pf = pf_mode != "off"
-
+    def _make_launcher():
         @cute.kernel
-        def _stock_or_v1_kernel(
+        def _adaln_v1_kernel(
             mX: cute.Tensor,
             mA: cute.Tensor,
             mW: cute.Tensor,
@@ -617,7 +467,6 @@ if _CUTE_AVAILABLE and cute is not None and dsl_user_op is not None:
             mIdx: cute.Tensor,
             mX1: cute.Tensor,
             mM: cute.Tensor,
-            pf_dist: Int32,
         ):
             tidx, _, _ = cute.arch.thread_idx()
             row, _, _ = cute.arch.block_idx()
@@ -645,24 +494,6 @@ if _CUTE_AVAILABLE and cute is not None and dsl_user_op is not None:
                 + Int64(k) * MOD_ROW_BYTES
             )
 
-            if cutlass.const_expr(use_pf):
-                if tidx == 0:
-                    if row % PF_GRP == 0:
-                        rp = row + pf_dist
-                        nrow = cutlass.min(mX.shape[0] - rp, PF_GRP)
-                        if nrow > 0:
-                            pf_off = Int64(rp) * ROW_BYTES
-
-                            prefetch_l2(
-                                mX.iterator.toint() + pf_off,  # pyrefly: ignore[missing-attribute]
-                                nrow * ROW_BYTES,
-                            )  # pyrefly: ignore[missing-attribute]
-
-                            prefetch_l2(
-                                mA.iterator.toint() + pf_off,  # pyrefly: ignore[missing-attribute]
-                                nrow * ROW_BYTES,
-                            )  # pyrefly: ignore[missing-attribute]
-
             xv = _ld_row(x_p, off8, off4, STREAM)
             av = _ld_row(a_p, off8, off4, STREAM)
             gv = _ld_row(mod_p + GATE_OFF, off8, off4, KEEP)
@@ -672,10 +503,9 @@ if _CUTE_AVAILABLE and cute is not None and dsl_user_op is not None:
             x1w = [fma_bf16x2(gv[q], av[q], xv[q]) for q in range(WPT)]
             _st_row(x1_p, off8, off4, x1w)
 
-            if cutlass.const_expr(mode == "v1"):
-                wv = _ld_row(w_p, off8, off4, KEEP)
-                sv = _ld_row(mod_p + SCALE_OFF, off8, off4, KEEP)
-                hv = _ld_row(mod_p + SHIFT_OFF, off8, off4, KEEP)
+            wv = _ld_row(w_p, off8, off4, KEEP)
+            sv = _ld_row(mod_p + SCALE_OFF, off8, off4, KEEP)
+            hv = _ld_row(mod_p + SHIFT_OFF, off8, off4, KEEP)
 
             for q in cutlass.range_constexpr(WPT):
                 if q % 2 == 0:
@@ -695,16 +525,8 @@ if _CUTE_AVAILABLE and cute is not None and dsl_user_op is not None:
             rstd = cute.math.rsqrt(tot * (1.0 / D) + EPS, fastmath=True)
             rs2 = (rstd, rstd)
 
-            if cutlass.const_expr(mode != "v1"):
-                wv = _ld_row(w_p, off8, off4, KEEP)
-                sv = _ld_row(mod_p + SCALE_OFF, off8, off4, KEEP)
-                hv = _ld_row(mod_p + SHIFT_OFF, off8, off4, KEEP)
-
             o2 = _mod_words(x1w, wv, sv, hv, rs2, WPT)
-            if cutlass.const_expr(m_normal):
-                _st_row_normal(m_p, off8, off4, o2)
-            else:
-                _st_row(m_p, off8, off4, o2)
+            _st_row(m_p, off8, off4, o2)
 
         @cute.jit
         def _launch(
@@ -718,31 +540,20 @@ if _CUTE_AVAILABLE and cute is not None and dsl_user_op is not None:
             stream: cuda.CUstream,
         ):
             S = mX.shape[0]
-            pf_dist = Int32(PF_DIST)
-            if cutlass.const_expr(pf_mode == "off"):
-                pf_dist = Int32(0)
-            elif cutlass.const_expr(pf_mode == "short"):
-                pf_dist = Int32(PF_DIST_SHORT)
-            elif cutlass.const_expr(pf_mode == "auto"):
-                if S <= Int32(PF_SHORT_M_THRESHOLD):
-                    pf_dist = Int32(PF_DIST_SHORT)
-
-            _stock_or_v1_kernel(mX, mA, mW, mMod, mIdx, mX1, mM, pf_dist).launch(
+            _adaln_v1_kernel(mX, mA, mW, mMod, mIdx, mX1, mM).launch(
                 grid=[S, 1, 1],
                 block=[THREADS, 1, 1],
-                min_blocks_per_mp=minb,
+                min_blocks_per_mp=MINB,
                 preferred_smem_carveout=0,
                 stream=stream,
             )
 
         return _launch
 
-    _compiled: dict[tuple[int, str, int, bool, str], object] = {}
+    _compiled: dict[int, object] = {}
 
     def _get_compiled(device_idx: int):
-        mode, minb, m_normal, pf_mode = _resolve_adaln_runtime_cfg()
-        key = (device_idx, mode, minb, m_normal, pf_mode)
-        fn = _compiled.get(key)
+        fn = _compiled.get(device_idx)
         if fn is None:
             s = cute.sym_int()
             bf = cutlass.BFloat16
@@ -755,7 +566,7 @@ if _CUTE_AVAILABLE and cute is not None and dsl_user_op is not None:
             fidx = cute.runtime.make_fake_tensor(cutlass.Int32, (s,), stride=(1,), assumed_align=4)
             fx1 = cute.runtime.make_fake_tensor(bf, (s, D), stride=(D, 1), assumed_align=16)
             fm = cute.runtime.make_fake_tensor(bf, (s, D), stride=(D, 1), assumed_align=16)
-            launcher = _make_launcher(mode, minb, m_normal, pf_mode)
+            launcher = _make_launcher()
             fn = cute.compile(
                 launcher,
                 fx,
@@ -768,7 +579,7 @@ if _CUTE_AVAILABLE and cute is not None and dsl_user_op is not None:
                 cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
                 options="--enable-tvm-ffi",
             )
-            _compiled[key] = fn
+            _compiled[device_idx] = fn
         return fn
 
 

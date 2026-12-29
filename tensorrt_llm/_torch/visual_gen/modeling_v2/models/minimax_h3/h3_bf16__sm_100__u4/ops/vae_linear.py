@@ -494,14 +494,7 @@ def resolve_vae_cublaslt_tactic(
 
         state.heuristic_tactic_cache[cache_key] = matched
         return matched
-    except (
-        RuntimeError,
-        OSError,
-        ValueError,
-        TypeError,
-        AttributeError,
-        ctypes.ArgumentError,
-    ) as exc:
+    except (OSError, RuntimeError, ctypes.ArgumentError) as exc:
         logger.warning(f"H3VaeLinear: heuristic resolution failed for ({m},{n},{k}): {exc}")
         state.heuristic_tactic_cache[cache_key] = None
         return None
@@ -626,14 +619,7 @@ class MiniMaxH3VaePinnedLinear(nn.Module):
             )
             self._plans[key] = plan
             return plan
-        except (
-            RuntimeError,
-            OSError,
-            ValueError,
-            TypeError,
-            AttributeError,
-            ctypes.ArgumentError,
-        ) as exc:
+        except (OSError, RuntimeError, ctypes.ArgumentError) as exc:
             logger.warning(f"H3VaeLinear({self._label}): plan build failed for M={m}: {exc}")
             self._plans[key] = None
             return None

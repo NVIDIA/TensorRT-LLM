@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""MiniMax-H3 Video VAE op wrappers (FP16 & native BF16; FA4, cuDNN, FlashInfer, CuTe-DSL)."""
+"""MiniMax-H3 Video VAE op wrappers (FP16; FA4, cuDNN, CuTe-DSL)."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ from tensorrt_llm._utils import get_sm_version
 
 from ..kernels.fused_vae import (
     apply_vae_cudnn_sdpa,
-    apply_vae_qk_norm_rope,
     apply_vae_qk_norm_rope_fp16,
     apply_vae_rmsnorm_fp16,
     apply_vae_scale_resid_add,
@@ -78,7 +77,7 @@ def _apply_vae_qk_norm_rope_ref(
 
 
 class H3VaeQkvQkRope(OpWrapper):
-    """Fused FP16/BF16 Video VAE QKV projection + bias + QK RMSNorm + partial 48/64 RoPE (SM100+)."""
+    """Fused FP16 Video VAE QKV projection + bias + QK RMSNorm + partial 48/64 RoPE (SM100+)."""
 
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
     CELLS = (Cell("Video VAE tile batch B=4, S=1797, D=2048", dict(batch=4)),)
@@ -95,7 +94,7 @@ class H3VaeQkvQkRope(OpWrapper):
         return (
             attn.heads == VAE_QKV_NUM_HEADS
             and attn.dim_head == VAE_QKV_HEAD_DIM
-            and w_dtype in (torch.float16, torch.bfloat16)
+            and w_dtype == torch.float16
             and to_qkv.bias.dtype == w_dtype
             and to_qkv.weight.shape == (VAE_QKV_QKV_DIM, VAE_QKV_HIDDEN_DIM)
             and to_qkv.bias.shape == (VAE_QKV_QKV_DIM,)
@@ -117,7 +116,7 @@ class H3VaeQkvQkRope(OpWrapper):
             or rotary_emb is None
             or not hidden_states.is_cuda
             or hidden_states.device != weight_device
-            or hidden_states.dtype not in (torch.float16, torch.bfloat16)
+            or hidden_states.dtype != torch.float16
             or hidden_states.ndim != 3
             or hidden_states.shape[1] != VAE_QKV_SEQ_LEN
             or hidden_states.shape[2] != VAE_QKV_HIDDEN_DIM
@@ -185,7 +184,7 @@ class H3VaeQkvQkRope(OpWrapper):
         prescale_q_log2: bool = False,
     ) -> None:
         del prescale_q_log2
-        assert x.is_cuda and x.dtype in (torch.float16, torch.bfloat16) and x.ndim == 3
+        assert x.is_cuda and x.dtype == torch.float16 and x.ndim == 3
         assert x.shape[1] == VAE_QKV_SEQ_LEN and x.shape[2] == VAE_QKV_HIDDEN_DIM
         assert weight.shape == (VAE_QKV_QKV_DIM, VAE_QKV_HIDDEN_DIM) and weight.dtype == x.dtype
         assert bias.shape == (VAE_QKV_QKV_DIM,) and bias.dtype == x.dtype
@@ -194,7 +193,7 @@ class H3VaeQkvQkRope(OpWrapper):
 
 
 class H3VaeQkNormRope(OpWrapper):
-    """Per-head weightless QK RMSNorm + partial 48/64 split-half RoPE from packed FP16/BF16 QKV."""
+    """Per-head weightless QK RMSNorm + partial 48/64 split-half RoPE from packed FP16 QKV."""
 
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
     CELLS = (
@@ -217,8 +216,6 @@ class H3VaeQkNormRope(OpWrapper):
         num_heads: int,
         head_dim: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if qkv.dtype == torch.bfloat16:
-            return apply_vae_qk_norm_rope(qkv, cos, sin, eps, num_heads, head_dim)
         return apply_vae_qk_norm_rope_fp16(qkv, cos, sin, eps, num_heads, head_dim)
 
     def reference(
@@ -247,7 +244,7 @@ class H3VaeQkNormRope(OpWrapper):
         num_heads: int,
         head_dim: int,
     ) -> None:
-        assert qkv.is_cuda and qkv.dtype in (torch.float16, torch.bfloat16) and qkv.ndim == 3
+        assert qkv.is_cuda and qkv.dtype == torch.float16 and qkv.ndim == 3
         assert head_dim == VAE_QKV_HEAD_DIM and num_heads >= 1
         assert qkv.shape[2] >= 2 * num_heads * head_dim and eps > 0
         assert cos.device == qkv.device and sin.device == qkv.device
@@ -255,7 +252,7 @@ class H3VaeQkNormRope(OpWrapper):
 
 
 class H3VaeScaleResRmsNorm(OpWrapper):
-    """Fused FP32 residual ``x + a * scale`` + FP16/BF16-output RMSNorm for Video VAE ViT blocks."""
+    """Fused FP32 residual ``x + a * scale`` + FP16-output RMSNorm for Video VAE ViT blocks."""
 
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
     CELLS = (
@@ -310,7 +307,7 @@ class H3VaeScaleResRmsNorm(OpWrapper):
         use_cute_norm: bool = False,
     ) -> None:
         del use_cute_norm
-        assert out_dtype in (torch.float16, torch.bfloat16)
+        assert out_dtype == torch.float16
         assert x.is_cuda and a.device == x.device and a.shape == x.shape
         assert weight.ndim == 1 and weight.shape[0] == x.shape[-1]
         assert scale.ndim == 1 and scale.shape[0] == x.shape[-1]
@@ -333,13 +330,13 @@ class H3VaeScaleResAdd(OpWrapper):
         return (x.float() + a.float() * scale.float()).to(x.dtype)
 
     def is_valid(self, x: torch.Tensor, a: torch.Tensor, scale: torch.Tensor) -> None:
-        assert x.is_cuda and x.dtype in (torch.float32, torch.float16, torch.bfloat16)
+        assert x.is_cuda and x.dtype in (torch.float32, torch.float16)
         assert a.device == x.device and a.shape == x.shape
         assert scale.device == x.device and scale.ndim == 1 and scale.shape[0] == x.shape[-1]
 
 
 class H3VaeRmsNorm(OpWrapper):
-    """FP16/BF16-output RMSNorm for Video VAE ViT blocks."""
+    """FP16-output RMSNorm for Video VAE ViT blocks."""
 
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
     CELLS = (
@@ -380,12 +377,12 @@ class H3VaeRmsNorm(OpWrapper):
         *,
         out_dtype: torch.dtype = torch.float16,
     ) -> None:
-        assert out_dtype in (torch.float16, torch.bfloat16)
+        assert out_dtype == torch.float16
         assert x.is_cuda and weight.ndim == 1 and weight.shape[0] == x.shape[-1] and eps > 0
 
 
 class H3VaeSwiGLU(OpWrapper):
-    """Vectorized FP16/BF16 diffusers SwiGLU ``a * silu(gate)`` where ``a, gate = y.chunk(2, -1)``."""
+    """Vectorized FP16 diffusers SwiGLU ``a * silu(gate)`` where ``a, gate = y.chunk(2, -1)``."""
 
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
     CELLS = (
@@ -403,12 +400,7 @@ class H3VaeSwiGLU(OpWrapper):
         return (a * F.silu(gate)).to(y.dtype)
 
     def is_valid(self, y: torch.Tensor) -> None:
-        assert (
-            y.is_cuda
-            and y.dtype in (torch.float16, torch.bfloat16)
-            and y.shape[-1] % 2 == 0
-            and y.shape[-1] > 0
-        )
+        assert y.is_cuda and y.dtype == torch.float16 and y.shape[-1] % 2 == 0 and y.shape[-1] > 0
 
 
 @torch.library.custom_op(
@@ -455,7 +447,7 @@ def _(
 
 
 class H3VaeCudnnSdpa(OpWrapper):
-    """cuDNN SDPA dense BSHD attention wrapper (FP16 & BF16)."""
+    """cuDNN SDPA dense BSHD attention wrapper (FP16)."""
 
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
     CELLS = ()
@@ -487,7 +479,7 @@ class H3VaeCudnnSdpa(OpWrapper):
             and k.is_cuda
             and v.is_cuda
             and q.device == k.device == v.device
-            and q.dtype in (torch.float16, torch.bfloat16)
+            and q.dtype == torch.float16
             and q.dtype == k.dtype == v.dtype
             and q.ndim == 4
             and k.ndim == 4
@@ -534,7 +526,7 @@ class H3VaeCudnnSdpa(OpWrapper):
     ) -> None:
         del softmax_scale
         assert q.is_cuda and k.device == q.device and v.device == q.device
-        assert q.dtype in (torch.float16, torch.bfloat16) and q.dtype == k.dtype == v.dtype
+        assert q.dtype == torch.float16 and q.dtype == k.dtype == v.dtype
         assert q.ndim == 4 and k.ndim == 4 and v.ndim == 4
         assert q.shape[0] == k.shape[0] == v.shape[0] and k.shape[1] == v.shape[1]
         assert q.shape[3] == k.shape[3] == v.shape[3] and q.shape[3] in (64, 128)
@@ -593,11 +585,7 @@ class H3VaeFlashAttention4(OpWrapper):
             return False
         if not (q.device == k.device == v.device):
             return False
-        if (
-            q.dtype not in (torch.float16, torch.bfloat16)
-            or q.dtype != k.dtype
-            or q.dtype != v.dtype
-        ):
+        if q.dtype != torch.float16 or q.dtype != k.dtype or q.dtype != v.dtype:
             return False
         if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
             return False
@@ -649,7 +637,7 @@ class H3VaeFlashAttention4(OpWrapper):
     ) -> None:
         del softmax_scale
         assert q.is_cuda and k.device == q.device and v.device == q.device
-        assert q.dtype in (torch.float16, torch.bfloat16) and q.dtype == k.dtype == v.dtype
+        assert q.dtype == torch.float16 and q.dtype == k.dtype == v.dtype
         assert q.ndim == 4 and k.ndim == 4 and v.ndim == 4
         assert q.shape[0] == k.shape[0] == v.shape[0] and k.shape[1] == v.shape[1]
         assert q.shape[3] == k.shape[3] == v.shape[3] and q.shape[3] in (64, 128)
@@ -661,7 +649,7 @@ class H3VaeAttnCute(OpWrapper):
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
     CELLS = (
         Cell(
-            "Video VAE tile batch B=14, S=1797, H=32, D=64 BF16",
+            "Video VAE tile batch B=14, S=1797, H=32, D=64 FP16",
             dict(
                 batch=14,
                 seq_len=VAE_QKV_SEQ_LEN,
@@ -700,11 +688,7 @@ class H3VaeAttnCute(OpWrapper):
             return False
         if not (q.device == k.device == v.device):
             return False
-        if (
-            q.dtype not in (torch.float16, torch.bfloat16)
-            or q.dtype != k.dtype
-            or q.dtype != v.dtype
-        ):
+        if q.dtype != torch.float16 or q.dtype != k.dtype or q.dtype != v.dtype:
             return False
         if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
             return False
@@ -796,7 +780,7 @@ class H3VaeAttnCute(OpWrapper):
             prescaled_q,
         )
         assert q.is_cuda and k.device == q.device and v.device == q.device
-        assert q.dtype in (torch.float16, torch.bfloat16) and q.dtype == k.dtype == v.dtype
+        assert q.dtype == torch.float16 and q.dtype == k.dtype == v.dtype
         assert q.ndim == 4 and q.shape == k.shape == v.shape
         assert q.shape[3] == VAE_QKV_HEAD_DIM
 

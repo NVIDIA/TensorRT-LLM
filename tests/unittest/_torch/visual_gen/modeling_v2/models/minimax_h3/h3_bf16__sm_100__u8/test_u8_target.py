@@ -552,47 +552,64 @@ def test_u8_sm100_cuda_ops_parity_against_reference() -> None:
     from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u8.kernels import (
         cublaslt_pinned_bf16 as pinned_mod,
     )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u8.kernels import (
+        vae_proj_res_cute as vae_proj_k,
+    )
 
     st_u8 = U8RuntimeState()
-    with u8_runtime_state_context(st_u8):
-        pa = torch.randn(1, 256, 2048, device=dev, dtype=torch.float16) * 0.1
-        pw = torch.randn(2048, 2048, device=dev, dtype=torch.float16) * 0.02
+    with target_policy_context(TARGET_POLICY), u8_runtime_state_context(st_u8):
+        pa = torch.randn(1, 256, 8192, device=dev, dtype=torch.float16) * 0.1
+        pw = torch.randn(2048, 8192, device=dev, dtype=torch.float16) * 0.02
         pb = torch.randn(2048, device=dev, dtype=torch.float16) * 0.01
         px_res = torch.randn(1, 256, 2048, device=dev, dtype=torch.float32) * 0.1
         pscale = torch.ones(2048, device=dev, dtype=torch.float32) * 0.5
         pnorm_w = torch.ones(2048, device=dev, dtype=torch.float32)
-        proj_lin = torch.nn.Linear(2048, 2048, bias=True, device=dev, dtype=torch.float16)
+        proj_lin = torch.nn.Linear(8192, 2048, bias=True, device=dev, dtype=torch.float16)
         proj_lin.weight.data.copy_(pw)
         proj_lin.bias.data.copy_(pb)
-        if vae.h3_vae_proj_res_sumsq.can_use(pa, proj_lin, px_res, pscale, min_rows=1):
-            vae.h3_vae_proj_res_sumsq.is_valid(pa, pw, pb, px_res, pscale)
-            x1_o, ss_o = vae.h3_vae_proj_res_sumsq(pa, pw, pb, px_res, pscale)
-            x1_r, ss_r = vae.h3_vae_proj_res_sumsq.reference(pa, pw, pb, px_res, pscale)
-            torch.testing.assert_close(x1_o, x1_r, atol=3e-2, rtol=3e-2)
-            torch.testing.assert_close(ss_o, ss_r, atol=1e-1, rtol=3e-2)
-            if vae.h3_vae_rmsnorm_from_partial_sq.can_use(x1_o, ss_o, pnorm_w):
-                m_o = vae.h3_vae_rmsnorm_from_partial_sq(x1_o, ss_o, pnorm_w, 1e-6)
-                m_r = vae.h3_vae_rmsnorm_from_partial_sq.reference(x1_o, ss_o, pnorm_w, 1e-6)
-                torch.testing.assert_close(m_o, m_r, atol=2e-2, rtol=2e-2)
+        assert vae.h3_vae_proj_res_sumsq.can_use(pa, proj_lin, px_res, pscale, min_rows=1)
+        vae_proj_k._compiled_proj.clear()
+        vae.h3_vae_proj_res_sumsq.is_valid(pa, pw, pb, px_res, pscale)
+        x1_o, ss_o = vae.h3_vae_proj_res_sumsq(pa, pw, pb, px_res, pscale)
+        assert len(vae_proj_k._compiled_proj) > 0
+        x1_r, ss_r = vae.h3_vae_proj_res_sumsq.reference(pa, pw, pb, px_res, pscale)
+        torch.testing.assert_close(x1_o, x1_r, atol=3e-2, rtol=3e-2)
+        torch.testing.assert_close(ss_o, ss_r, atol=1e-1, rtol=3e-2)
+        assert vae.h3_vae_rmsnorm_from_partial_sq.can_use(x1_o, ss_o, pnorm_w)
+        vae_proj_k._compiled_norm.clear()
+        m_o = vae.h3_vae_rmsnorm_from_partial_sq(x1_o, ss_o, pnorm_w, 1e-6)
+        assert len(vae_proj_k._compiled_norm) > 0
+        m_r = vae.h3_vae_rmsnorm_from_partial_sq.reference(x1_o, ss_o, pnorm_w, 1e-6)
+        torch.testing.assert_close(m_o, m_r, atol=2e-2, rtol=2e-2)
 
-        vae.h3_vae_scale_res_rmsnorm.is_valid(px_res, pa, pscale, pnorm_w, 1e-6)
-        sx1_o, sm_o = vae.h3_vae_scale_res_rmsnorm(px_res, pa, pscale, pnorm_w, 1e-6)
-        sx1_r, sm_r = vae.h3_vae_scale_res_rmsnorm.reference(px_res, pa, pscale, pnorm_w, 1e-6)
+        pa_2048 = torch.randn(1, 256, 2048, device=dev, dtype=torch.float16) * 0.1
+        vae.h3_vae_scale_res_rmsnorm.is_valid(px_res, pa_2048, pscale, pnorm_w, 1e-6)
+        sx1_o, sm_o = vae.h3_vae_scale_res_rmsnorm(px_res, pa_2048, pscale, pnorm_w, 1e-6)
+        sx1_r, sm_r = vae.h3_vae_scale_res_rmsnorm.reference(px_res, pa_2048, pscale, pnorm_w, 1e-6)
         torch.testing.assert_close(sx1_o, sx1_r, atol=1e-3, rtol=1e-3)
         torch.testing.assert_close(sm_o, sm_r, atol=2e-2, rtol=2e-2)
 
-        if pinned_mod.cublaslt_pinned_bf16_available():
-            lx = torch.randn(256, pinned_mod.H3_OUT_PROJ_K, device=dev, dtype=torch.bfloat16) * 0.1
-            lw = (
-                torch.randn(
-                    pinned_mod.H3_OUT_PROJ_N,
-                    pinned_mod.H3_OUT_PROJ_K,
-                    device=dev,
-                    dtype=torch.bfloat16,
-                )
-                * 0.02
+        assert pinned_mod.cublaslt_pinned_bf16_available()
+        assert pinned_mod.h3_cublaslt_pin_active(pinned_mod.H3_OUT_PROJ_K, pinned_mod.H3_OUT_PROJ_N)
+        pinned_m = 4480
+        lx = torch.randn(pinned_m, pinned_mod.H3_OUT_PROJ_K, device=dev, dtype=torch.bfloat16) * 0.1
+        lw = (
+            torch.randn(
+                pinned_mod.H3_OUT_PROJ_N,
+                pinned_mod.H3_OUT_PROJ_K,
+                device=dev,
+                dtype=torch.bfloat16,
             )
-            lo = pinned_mod.cublaslt_pinned_bf16_linear(lx, lw)
-            lr = torch.nn.functional.linear(lx.float(), lw.float()).to(torch.bfloat16)
-            torch.testing.assert_close(lo, lr, atol=3e-2, rtol=3e-2)
+            * 0.02
+        )
+        lo = pinned_mod.cublaslt_pinned_bf16_linear(lx, lw)
+        dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+        plan = st_u8.cublaslt_plan_cache.get(
+            (dev_idx, pinned_m, pinned_mod.H3_OUT_PROJ_N, pinned_mod.H3_OUT_PROJ_K)
+        )
+        assert plan is not None and not plan.fallback_to_stock, (
+            "Expected active pinned cuBLASLt plan for M=4480 out_proj, not F.linear fallback"
+        )
+        lr = torch.nn.functional.linear(lx.float(), lw.float()).to(torch.bfloat16)
+        torch.testing.assert_close(lo, lr, atol=3e-2, rtol=3e-2)
     st_u8.cleanup()

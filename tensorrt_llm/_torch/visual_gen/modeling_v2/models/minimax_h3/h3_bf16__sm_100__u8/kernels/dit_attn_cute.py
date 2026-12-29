@@ -5376,22 +5376,6 @@ def reset_compile_stats(*, clear_cache: bool = False) -> None:
         _compiled.clear()
 
 
-def _env_runtime_weight_shift() -> bool:
-    return True
-
-
-def _env_early_exit_enabled() -> bool:
-    return True
-
-
-def _env_adaptive_shift_enabled() -> bool:
-    return True
-
-
-def _env_cert_exp_bound_override() -> Optional[float]:
-    return None
-
-
 def _is_supported_device(device: torch.device | None = None) -> bool:
     if not torch.cuda.is_available():
         return False
@@ -5428,15 +5412,6 @@ def _weight_shift(kv_len: int) -> int:
     return (max(2, int(kv_len)) - 1).bit_length() + 3
 
 
-def _norm_limit_sq(weight_shift: int) -> float:
-    """Legacy poly certification norm_limit_sq (preserved for compatibility & A/B)."""
-    headroom = _CERT_EXP_BOUND - weight_shift
-    if headroom <= 0:
-        return 0.0
-    limit = headroom / (_CERT_MARGIN * SCALE_LOG2)
-    return limit * limit
-
-
 def compute_cert_params(
     kv_len: int,
     *,
@@ -5451,19 +5426,15 @@ def compute_cert_params(
       - ``e_hi = 109.0 - w_base`` (90.0 at S=37,912): guarantees ``total_i <= S_k * 2^e_hi < 1e32``.
       - ``w_max = max(w_base, 82.0)`` when ``adaptive_shift=True``, else ``w_base``.
       - ``b_cert = w_max + e_hi`` (172.0 adaptive -> ``sqrt((Q_max+1)*(K_max+1)) <= 1348.8``;
-        109.0 fixed -> ``<= 854.8``), overridable via ``H3_PR24441_CERT_EXP_BOUND``.
+        109.0 fixed -> ``<= 854.8``).
 
     For ``use_polynomial=True`` (legacy 2-of-8 cubic FMA):
       - Preserves the ``(_CERT_EXP_BOUND - w_base) / _CERT_MARGIN`` bound with
         fixed ``w_max = w_base``.
     """
     ws = float(_weight_shift(kv_len))
-    eff_adaptive = _env_adaptive_shift_enabled() if adaptive_shift is None else bool(adaptive_shift)
-    eff_override = (
-        _env_cert_exp_bound_override()
-        if cert_exp_bound_override is None
-        else float(cert_exp_bound_override)
-    )
+    eff_adaptive = True if adaptive_shift is None else bool(adaptive_shift)
+    eff_override = None if cert_exp_bound_override is None else float(cert_exp_bound_override)
     del use_polynomial
     e_hi = max(1.0, _EX2_TOTAL_EXP_CAP - ws)
     w_max = max(ws, _EX2_ADAPTIVE_W_MAX) if eff_adaptive else ws
@@ -5471,31 +5442,6 @@ def compute_cert_params(
     if eff_override is not None:
         b_cert = max(0.0, eff_override)
     return ws, e_hi, w_max, b_cert
-
-
-def certify_head_cpu(
-    q_max_sq: float,
-    k_max_sq: float,
-    kv_len: int,
-    *,
-    use_polynomial: bool = False,
-    adaptive_shift: bool = True,
-    cert_exp_bound_override: float | None = None,
-) -> tuple[bool, float, float]:
-    """Pure-CPU exact replica of device ``_write_cert_and_shift`` -> ``(certified, neg_shift, B_h)``."""
-    w_base, e_hi, w_max, b_cert = compute_cert_params(
-        kv_len,
-        use_polynomial=use_polynomial,
-        adaptive_shift=adaptive_shift,
-        cert_exp_bound_override=cert_exp_bound_override,
-    )
-    b_h = (
-        math.sqrt((max(0.0, float(q_max_sq)) + 1.0) * (max(0.0, float(k_max_sq)) + 1.0))
-        * SCALE_LOG2
-    )
-    certified = b_h <= b_cert
-    w_h = max(w_base, min(w_max, b_h - e_hi))
-    return certified, -w_h, b_h
 
 
 def _use_polynomial_for_capability(
@@ -5632,7 +5578,7 @@ def build_ragged_p2p_cluster_table(
     Within each task, ``pair_idx`` is ring-swizzled by ``(me_rank * n_c) // world_size`` so all
     ranks drain MNNVL writes to distinct peers concurrently without NVLink incast.
 
-    When ``s_main > 0`` (stacked with ``H3_R5_TAIL_SPLIT``), 2-CTA clusters cover ``[0, s_main)``
+    When ``s_main > 0`` (stacked with tail split), 2-CTA clusters cover ``[0, s_main)``
     with ``do_zero_pad_flag == 0``, and ``tail_meta_rows`` collects
     ``[q_tok_off, 0, task_id, global_head]`` for every task owning ``q_hi == eff_valid_seq``.
     """
@@ -5683,16 +5629,6 @@ def build_ragged_p2p_cluster_table(
 
 
 _WARMUP_PASS2_MAX_BLOCKS = 64
-
-
-def r5_ragged_inline_exact_enabled() -> bool:
-    """Execute uncertified tasks inline with exact online-max inside ragged Pass-1."""
-    return True
-
-
-def r5_bypass_pass2_blocks_enabled() -> bool:
-    """Bypass R5 ragged delegation on warmup-detected Pass-2-active blocks."""
-    return True
 
 
 def _canonical_warmup_pass2_device(device: torch.device) -> tuple[int, torch.device]:
@@ -6363,11 +6299,6 @@ def _get_compiled_ragged(
     return compiled, use_poly
 
 
-def _env_inline_exact_retry_enabled() -> bool:
-    """Enable inline exact retry for the deployed 7-head U8 path."""
-    return True
-
-
 def _get_compiled_precertified_p2p(
     device: torch.device,
     heads: int,
@@ -6381,7 +6312,7 @@ def _get_compiled_precertified_p2p(
     capability = torch.cuda.get_device_capability(device)
     pass2_budget = _device_pass2_clusters(device)
     use_poly = _use_polynomial_for_capability(capability, override=use_polynomial)
-    inline_exact = _env_inline_exact_retry_enabled() and heads == 7
+    inline_exact = heads == 7
     key = make_compile_key(
         device_idx=device_idx,
         capability=capability,
@@ -6479,7 +6410,7 @@ def _get_compiled_ragged_p2p(
         use_poly=use_poly,
         runtime_weight_shift=True,
         variant="ragged_p2p_inline_exact_v10"
-        if (r5_ragged_inline_exact_enabled() if inline_exact is None else bool(inline_exact))
+        if (True if inline_exact is None else bool(inline_exact))
         else "ragged_p2p_v9",
     )
     compiled = _compiled.get(key)
@@ -6512,9 +6443,7 @@ def _get_compiled_ragged_p2p(
     stream_fake = make_fake_stream(use_tvm_ffi_env_stream=True)
 
     with torch.cuda.device(device):
-        eff_inline = (
-            r5_ragged_inline_exact_enabled() if inline_exact is None else bool(inline_exact)
-        )
+        eff_inline = True if inline_exact is None else bool(inline_exact)
         compiled = cute.compile(
             _launch_ragged_inline_exact_pass1_pass2_p2p
             if eff_inline
@@ -6673,7 +6602,7 @@ def run_precertified(
     v_v, v_rs = _normalize_shd_view(v, "v")
     o_v, o_rs = _normalize_shd_view(out, "out")
     heads = int(q_v.shape[1])
-    eff_ee = _env_early_exit_enabled() if early_exit is None else bool(early_exit)
+    eff_ee = True if early_exit is None else bool(early_exit)
     del persistent_pass1, workspace
     compiled, _ = _get_compiled_precertified(
         q.device, heads, q_rs, k_rs, v_rs, o_rs, use_polynomial=use_polynomial
@@ -6720,7 +6649,7 @@ def run_precertified_p2p(
     k_v, k_rs = _normalize_shd_view(k, "k")
     v_v, v_rs = _normalize_shd_view(v, "v")
     heads = int(q_v.shape[1])
-    eff_ee = _env_early_exit_enabled() if early_exit is None else bool(early_exit)
+    eff_ee = True if early_exit is None else bool(early_exit)
     del persistent_pass1, workspace
     compiled, _ = _get_compiled_precertified_p2p(
         q.device, heads, q_rs, k_rs, v_rs, use_polynomial=use_polynomial
@@ -6778,7 +6707,7 @@ def run_ragged_p2p(
     if total_clusters <= 0:
         return
     q_in = q_rag.view(-1, 1, D) if q_rag.ndim == 2 else q_rag
-    eff_ee = _env_early_exit_enabled() if early_exit is None else bool(early_exit)
+    eff_ee = True if early_exit is None else bool(early_exit)
     compiled, _ = _get_compiled_ragged_p2p(
         q_in.device, use_polynomial=use_polynomial, inline_exact=inline_exact
     )
@@ -6825,7 +6754,7 @@ def run_ragged(
     """
     if total_clusters <= 0:
         return o_rag
-    eff_ee = _env_early_exit_enabled() if early_exit is None else bool(early_exit)
+    eff_ee = True if early_exit is None else bool(early_exit)
     del persistent_pass1, workspace
     compiled, _ = _get_compiled_ragged(q_rag.device, use_polynomial=use_polynomial)
     compiled(
@@ -6966,9 +6895,8 @@ def prewarm(
     if include_ragged_p2p:
         _get_compiled_ragged_p2p(device, use_polynomial=use_polynomial, inline_exact=False)
         keys.append(("ragged_p2p_v9",))
-        if r5_ragged_inline_exact_enabled():
-            _get_compiled_ragged_p2p(device, use_polynomial=use_polynomial, inline_exact=True)
-            keys.append(("ragged_p2p_inline_exact_v10",))
+        _get_compiled_ragged_p2p(device, use_polynomial=use_polynomial, inline_exact=True)
+        keys.append(("ragged_p2p_inline_exact_v10",))
         _get_compiled_certify_fused(device)
         keys.append(("certify_fused_v7b",))
         _get_compiled_norm_cert_ragged(device)
@@ -7061,7 +6989,7 @@ def run(
     w_base, e_hi, w_max, b_cert = compute_cert_params(
         kv_len, use_polynomial=use_poly, adaptive_shift=adaptive_shift
     )
-    eff_ee = _env_early_exit_enabled() if early_exit is None else bool(early_exit)
+    eff_ee = True if early_exit is None else bool(early_exit)
     compiled(
         q_v,
         k_v,

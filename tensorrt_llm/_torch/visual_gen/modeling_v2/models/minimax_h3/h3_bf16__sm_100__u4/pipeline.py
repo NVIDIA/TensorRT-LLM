@@ -499,7 +499,7 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
             te_cfg = AutoConfig.from_pretrained(checkpoint_dir, subfolder="text_encoder")
             if hasattr(te_cfg, "text_config") and hasattr(te_cfg.text_config, "hidden_size"):
                 self._text_encoder_hidden_size = int(te_cfg.text_config.hidden_size)
-        except (OSError, ValueError, KeyError, AttributeError, TypeError) as exc:
+        except (OSError, ValueError) as exc:
             logger.warning("Could not read text_encoder hidden_size from config: %s", exc)
             self._text_encoder_hidden_size = None
         if not self._loads_text_encoder_on_this_rank:
@@ -548,7 +548,7 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
                 try:
                     prompt_ids = self.tokenizer(prompt, add_special_tokens=False)["input_ids"]
                     local_seq_len = len(prompt_ids)
-                except (ValueError, TypeError, KeyError, RuntimeError):
+                except (ValueError, RuntimeError):
                     prompt_ids = None
                     local_seq_len = 0
             use_fast = False

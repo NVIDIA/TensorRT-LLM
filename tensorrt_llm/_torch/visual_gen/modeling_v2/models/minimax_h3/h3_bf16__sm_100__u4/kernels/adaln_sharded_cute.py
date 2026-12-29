@@ -12,8 +12,7 @@ Provides five dynamic-M, dynamic-mod-rows/cols SM100 CuTe-DSL kernels for ``D = 
    ``(x_bf16, m_bf16)`` bit-exact to ``x_bf16 = x_f32.to(bf16); m = norm_mod(x_bf16, ...)``,
    eliminating the intermediate ``pack_local`` BF16 write + Block-0 BF16 read round-trip
    (203 MB/step on Ranks 1-3 where ``full_rank_video_only=True``).
-3. ``adaln_gate_res_norm_mod_ext_cute``: SM100 CuTe-DSL cross-block ``gate_res_norm_mod_ext``
-   (2,401 calls/req), upgraded in R3 with ``persist_w``, ``persist_smem``, and ``pf_mode``.
+3. ``adaln_gate_res_norm_mod_ext_cute``: SM100 CuTe-DSL cross-block ``gate_res_norm_mod_ext``.
 4. ``adaln_gate_res_norm_mod_final_cute``: SM100 CuTe-DSL end-of-step ``gate_res_norm_mod_final``
    (BF16 output, zero ``x1`` HBM traffic).
 5. ``adaln_gate_res_norm_mod_final_fp32_cute``: SM100 CuTe-DSL end-of-step
@@ -29,10 +28,7 @@ import torch
 from .adaln_cute import (
     _CUTE_AVAILABLE,
     KEEP,
-    PF_DIST,
-    PF_DIST_SHORT,
-    PF_GRP,
-    PF_SHORT_M_THRESHOLD,
+    MINB,
     ROW_BYTES,
     ROW_BYTES_F32,
     STREAM,
@@ -57,33 +53,14 @@ if _CUTE_AVAILABLE:
         _ld_row,
         _ld_row_f32_as_bf16x2,
         _mod_words,
-        _resolve_adaln_runtime_cfg,
         _st_row,
         _st_row_f32_from_bf16x2,
-        _st_row_normal,
         fma_bf16x2,
         ld_shared_v4f,
-        prefetch_l2,
         sumsq_bf16x2,
     )
 
-    @cute.jit
-    def _resolve_pf_dist_device(rows: Int32, pf_mode: cutlass.Constexpr) -> Int32:
-        pf_dist = Int32(PF_DIST)
-        if cutlass.const_expr(pf_mode == "off"):
-            pf_dist = Int32(0)
-        elif cutlass.const_expr(pf_mode == "short"):
-            pf_dist = Int32(PF_DIST_SHORT)
-        elif cutlass.const_expr(pf_mode == "auto"):
-            if rows <= Int32(PF_SHORT_M_THRESHOLD):
-                pf_dist = Int32(PF_DIST_SHORT)
-        return pf_dist
-
-    def _make_norm_mod_launcher(
-        hide_latency: bool, minb: int, m_normal: bool, pf_mode: str = "off"
-    ):
-        use_pf = pf_mode != "off"
-
+    def _make_norm_mod_launcher():
         @cute.kernel
         def _norm_mod_kernel(
             mX: cute.Tensor,
@@ -95,7 +72,6 @@ if _CUTE_AVAILABLE:
             scale_off_bytes: Int64,
             shift_off_bytes: Int64,
             eps: Float32,
-            pf_dist: Int32,
         ):
             tidx, _, _ = cute.arch.thread_idx()
             row, _, _ = cute.arch.block_idx()
@@ -118,25 +94,11 @@ if _CUTE_AVAILABLE:
                 + Int64(k) * mod_row_bytes
             )
 
-            if cutlass.const_expr(use_pf):
-                if tidx == 0:
-                    if row % PF_GRP == 0:
-                        rp = row + pf_dist
-                        nrow = cutlass.min(mX.shape[0] - rp, PF_GRP)
-                        if nrow > 0:
-                            prefetch_l2(
-                                mX.iterator.toint()  # pyrefly: ignore[missing-attribute]
-                                + Int64(rp)
-                                * Int64(ROW_BYTES),  # pyrefly: ignore[missing-attribute]
-                                nrow * ROW_BYTES,
-                            )
-
             xv = _ld_row(x_p, off8, off4, STREAM)
 
-            if cutlass.const_expr(hide_latency):
-                wv = _ld_row(w_p, off8, off4, KEEP)
-                sv = _ld_row(mod_p + scale_off_bytes, off8, off4, KEEP)
-                hv = _ld_row(mod_p + shift_off_bytes, off8, off4, KEEP)
+            wv = _ld_row(w_p, off8, off4, KEEP)
+            sv = _ld_row(mod_p + scale_off_bytes, off8, off4, KEEP)
+            hv = _ld_row(mod_p + shift_off_bytes, off8, off4, KEEP)
 
             acc0 = (Float32(0.0), Float32(0.0))
             acc1 = (Float32(0.0), Float32(0.0))
@@ -157,16 +119,8 @@ if _CUTE_AVAILABLE:
             rstd = cute.math.rsqrt(tot * Float32(1.0 / D) + eps, fastmath=True)
             rs2 = (rstd, rstd)
 
-            if cutlass.const_expr(not hide_latency):
-                wv = _ld_row(w_p, off8, off4, KEEP)
-                sv = _ld_row(mod_p + scale_off_bytes, off8, off4, KEEP)
-                hv = _ld_row(mod_p + shift_off_bytes, off8, off4, KEEP)
-
             o2 = _mod_words(xv, wv, sv, hv, rs2, WPT)
-            if cutlass.const_expr(m_normal):
-                _st_row_normal(m_p, off8, off4, o2)
-            else:
-                _st_row(m_p, off8, off4, o2)
+            _st_row(m_p, off8, off4, o2)
 
         @cute.jit
         def _launch_norm_mod(
@@ -184,7 +138,6 @@ if _CUTE_AVAILABLE:
             mod_row_bytes = Int64(mMod.shape[1]) * Int64(2)
             scale_off_bytes = Int64(scale_col) * Int64(ROW_BYTES)
             shift_off_bytes = Int64(shift_col) * Int64(ROW_BYTES)
-            pf_dist = _resolve_pf_dist_device(rows, pf_mode)
             _norm_mod_kernel(
                 mX,
                 mW,
@@ -195,22 +148,17 @@ if _CUTE_AVAILABLE:
                 scale_off_bytes,
                 shift_off_bytes,
                 eps,
-                pf_dist,
             ).launch(
                 grid=[rows, 1, 1],
                 block=[THREADS, 1, 1],
-                min_blocks_per_mp=minb,
+                min_blocks_per_mp=MINB,
                 preferred_smem_carveout=0,
                 stream=stream,
             )
 
         return _launch_norm_mod
 
-    def _make_norm_mod_fp32_in_launcher(
-        hide_latency: bool, minb: int, m_normal: bool, pf_mode: str = "off"
-    ):
-        use_pf = pf_mode != "off"
-
+    def _make_norm_mod_fp32_in_launcher():
         @cute.kernel
         def _norm_mod_fp32_in_kernel(
             mXf32: cute.Tensor,
@@ -223,7 +171,6 @@ if _CUTE_AVAILABLE:
             scale_off_bytes: Int64,
             shift_off_bytes: Int64,
             eps: Float32,
-            pf_dist: Int32,
         ):
             """Bit-exact fused FP32->BF16 cast + RMSNorm + AdaLN for Block 0 entry."""
             tidx, _, _ = cute.arch.thread_idx()
@@ -249,28 +196,14 @@ if _CUTE_AVAILABLE:
                 + Int64(k) * mod_row_bytes
             )
 
-            if cutlass.const_expr(use_pf):
-                if tidx == 0:
-                    if row % PF_GRP == 0:
-                        rp = row + pf_dist
-                        nrow = cutlass.min(mXf32.shape[0] - rp, PF_GRP)
-                        if nrow > 0:
-                            prefetch_l2(
-                                mXf32.iterator.toint()  # pyrefly: ignore[missing-attribute]
-                                + Int64(rp)
-                                * Int64(ROW_BYTES_F32),  # pyrefly: ignore[missing-attribute]
-                                nrow * ROW_BYTES_F32,
-                            )
-
             # Read 24 FP32 elements via 3x 256-bit v8 loads and round exact RNE -> 12 bf16x2 words.
             xv = _ld_row_f32_as_bf16x2(xf_p, tidx)
             # Emit bit-exact BF16 residual tensor x_bf16 = x_f32.to(bf16) for Block 0 residual add.
             _st_row(xb_p, off8, off4, xv)
 
-            if cutlass.const_expr(hide_latency):
-                wv = _ld_row(w_p, off8, off4, KEEP)
-                sv = _ld_row(mod_p + scale_off_bytes, off8, off4, KEEP)
-                hv = _ld_row(mod_p + shift_off_bytes, off8, off4, KEEP)
+            wv = _ld_row(w_p, off8, off4, KEEP)
+            sv = _ld_row(mod_p + scale_off_bytes, off8, off4, KEEP)
+            hv = _ld_row(mod_p + shift_off_bytes, off8, off4, KEEP)
 
             acc0 = (Float32(0.0), Float32(0.0))
             acc1 = (Float32(0.0), Float32(0.0))
@@ -291,16 +224,8 @@ if _CUTE_AVAILABLE:
             rstd = cute.math.rsqrt(tot * Float32(1.0 / D) + eps, fastmath=True)
             rs2 = (rstd, rstd)
 
-            if cutlass.const_expr(not hide_latency):
-                wv = _ld_row(w_p, off8, off4, KEEP)
-                sv = _ld_row(mod_p + scale_off_bytes, off8, off4, KEEP)
-                hv = _ld_row(mod_p + shift_off_bytes, off8, off4, KEEP)
-
             o2 = _mod_words(xv, wv, sv, hv, rs2, WPT)
-            if cutlass.const_expr(m_normal):
-                _st_row_normal(m_p, off8, off4, o2)
-            else:
-                _st_row(m_p, off8, off4, o2)
+            _st_row(m_p, off8, off4, o2)
 
         @cute.jit
         def _launch_norm_mod_fp32_in(
@@ -319,7 +244,6 @@ if _CUTE_AVAILABLE:
             mod_row_bytes = Int64(mMod.shape[1]) * Int64(2)
             scale_off_bytes = Int64(scale_col) * Int64(ROW_BYTES)
             shift_off_bytes = Int64(shift_col) * Int64(ROW_BYTES)
-            pf_dist = _resolve_pf_dist_device(rows, pf_mode)
             _norm_mod_fp32_in_kernel(
                 mXf32,
                 mW,
@@ -331,22 +255,17 @@ if _CUTE_AVAILABLE:
                 scale_off_bytes,
                 shift_off_bytes,
                 eps,
-                pf_dist,
             ).launch(
                 grid=[rows, 1, 1],
                 block=[THREADS, 1, 1],
-                min_blocks_per_mp=minb,
+                min_blocks_per_mp=MINB,
                 preferred_smem_carveout=0,
                 stream=stream,
             )
 
         return _launch_norm_mod_fp32_in
 
-    def _make_norm_mod_pack_fp32_launcher(
-        hide_latency: bool, minb: int, m_normal: bool, pf_mode: str = "off"
-    ):
-        del pf_mode
-
+    def _make_norm_mod_pack_fp32_launcher():
         @cute.kernel
         def _norm_mod_pack_fp32_kernel(
             mStatic: cute.Tensor,
@@ -474,10 +393,9 @@ if _CUTE_AVAILABLE:
             # Emit bit-exact packed BF16 residual for Block 0 attention residual add.
             _st_row(xb_p, off8, off4, xv)
 
-            if cutlass.const_expr(hide_latency):
-                wv = _ld_row(w_p, off8, off4, KEEP)
-                sv = _ld_row(mod_p + scale_off_bytes, off8, off4, KEEP)
-                hv = _ld_row(mod_p + shift_off_bytes, off8, off4, KEEP)
+            wv = _ld_row(w_p, off8, off4, KEEP)
+            sv = _ld_row(mod_p + scale_off_bytes, off8, off4, KEEP)
+            hv = _ld_row(mod_p + shift_off_bytes, off8, off4, KEEP)
 
             acc0 = (Float32(0.0), Float32(0.0))
             acc1 = (Float32(0.0), Float32(0.0))
@@ -498,16 +416,8 @@ if _CUTE_AVAILABLE:
             rstd = cute.math.rsqrt(tot * Float32(1.0 / D) + eps, fastmath=True)
             rs2 = (rstd, rstd)
 
-            if cutlass.const_expr(not hide_latency):
-                wv = _ld_row(w_p, off8, off4, KEEP)
-                sv = _ld_row(mod_p + scale_off_bytes, off8, off4, KEEP)
-                hv = _ld_row(mod_p + shift_off_bytes, off8, off4, KEEP)
-
             o2 = _mod_words(xv, wv, sv, hv, rs2, WPT)
-            if cutlass.const_expr(m_normal):
-                _st_row_normal(m_p, off8, off4, o2)
-            else:
-                _st_row(m_p, off8, off4, o2)
+            _st_row(m_p, off8, off4, o2)
 
         @cute.jit
         def _launch_norm_mod_pack_fp32(
@@ -552,17 +462,14 @@ if _CUTE_AVAILABLE:
             ).launch(
                 grid=[rows, 1, 1],
                 block=[THREADS, 1, 1],
-                min_blocks_per_mp=minb,
+                min_blocks_per_mp=MINB,
                 preferred_smem_carveout=0,
                 stream=stream,
             )
 
         return _launch_norm_mod_pack_fp32
 
-    def _make_ext_launcher(mode: str, minb: int, m_normal: bool, pf_mode: str = "off"):
-        hide_latency = mode == "v1"
-        use_pf = pf_mode != "off"
-
+    def _make_ext_launcher():
         @cute.kernel
         def _gate_res_norm_mod_ext_kernel(
             mX: cute.Tensor,
@@ -578,7 +485,6 @@ if _CUTE_AVAILABLE:
             scale_off_bytes: Int64,
             shift_off_bytes: Int64,
             eps: Float32,
-            pf_dist: Int32,
         ):
             tidx, _, _ = cute.arch.thread_idx()
             row, _, _ = cute.arch.block_idx()
@@ -607,24 +513,6 @@ if _CUTE_AVAILABLE:
                 + Int64(k) * mod_row_bytes
             )
 
-            if cutlass.const_expr(use_pf):
-                if tidx == 0:
-                    if row % PF_GRP == 0:
-                        rp = row + pf_dist
-                        nrow = cutlass.min(mX.shape[0] - rp, PF_GRP)
-                        if nrow > 0:
-                            pf_off = Int64(rp) * Int64(ROW_BYTES)
-
-                            prefetch_l2(
-                                mX.iterator.toint() + pf_off,  # pyrefly: ignore[missing-attribute]
-                                nrow * ROW_BYTES,
-                            )  # pyrefly: ignore[missing-attribute]
-
-                            prefetch_l2(
-                                mA.iterator.toint() + pf_off,  # pyrefly: ignore[missing-attribute]
-                                nrow * ROW_BYTES,
-                            )  # pyrefly: ignore[missing-attribute]
-
             xv = _ld_row(x_p, off8, off4, STREAM)
             av = _ld_row(a_p, off8, off4, STREAM)
             gv = _ld_row(gate_p, off8, off4, KEEP)
@@ -634,10 +522,9 @@ if _CUTE_AVAILABLE:
             x1w = [fma_bf16x2(gv[q], av[q], xv[q]) for q in range(WPT)]
             _st_row(x1_p, off8, off4, x1w)
 
-            if cutlass.const_expr(hide_latency):
-                wv = _ld_row(w_p, off8, off4, KEEP)
-                sv = _ld_row(mod_p + scale_off_bytes, off8, off4, KEEP)
-                hv = _ld_row(mod_p + shift_off_bytes, off8, off4, KEEP)
+            wv = _ld_row(w_p, off8, off4, KEEP)
+            sv = _ld_row(mod_p + scale_off_bytes, off8, off4, KEEP)
+            hv = _ld_row(mod_p + shift_off_bytes, off8, off4, KEEP)
 
             for q in cutlass.range_constexpr(WPT):
                 if q % 2 == 0:
@@ -656,16 +543,8 @@ if _CUTE_AVAILABLE:
             rstd = cute.math.rsqrt(tot * Float32(1.0 / D) + eps, fastmath=True)
             rs2 = (rstd, rstd)
 
-            if cutlass.const_expr(not hide_latency):
-                wv = _ld_row(w_p, off8, off4, KEEP)
-                sv = _ld_row(mod_p + scale_off_bytes, off8, off4, KEEP)
-                hv = _ld_row(mod_p + shift_off_bytes, off8, off4, KEEP)
-
             o2 = _mod_words(x1w, wv, sv, hv, rs2, WPT)
-            if cutlass.const_expr(m_normal):
-                _st_row_normal(m_p, off8, off4, o2)
-            else:
-                _st_row(m_p, off8, off4, o2)
+            _st_row(m_p, off8, off4, o2)
 
         @cute.jit
         def _launch_gate_res_norm_mod_ext(
@@ -687,7 +566,6 @@ if _CUTE_AVAILABLE:
             mod_row_bytes = Int64(mMod.shape[1]) * Int64(2)
             scale_off_bytes = Int64(scale_col) * Int64(ROW_BYTES)
             shift_off_bytes = Int64(shift_col) * Int64(ROW_BYTES)
-            pf_dist = _resolve_pf_dist_device(rows, pf_mode)
             _gate_res_norm_mod_ext_kernel(
                 mX,
                 mA,
@@ -702,22 +580,17 @@ if _CUTE_AVAILABLE:
                 scale_off_bytes,
                 shift_off_bytes,
                 eps,
-                pf_dist,
             ).launch(
                 grid=[rows, 1, 1],
                 block=[THREADS, 1, 1],
-                min_blocks_per_mp=minb,
+                min_blocks_per_mp=MINB,
                 preferred_smem_carveout=0,
                 stream=stream,
             )
 
         return _launch_gate_res_norm_mod_ext
 
-    def _make_final_launcher(
-        hide_latency: bool, minb: int, m_normal: bool, fp32_out: bool, pf_mode: str = "off"
-    ):
-        use_pf = pf_mode != "off"
-
+    def _make_final_launcher(fp32_out: bool):
         @cute.kernel
         def _gate_res_norm_mod_final_kernel(
             mX: cute.Tensor,
@@ -733,7 +606,6 @@ if _CUTE_AVAILABLE:
             scale_off_bytes: Int64,
             shift_off_bytes: Int64,
             eps: Float32,
-            pf_dist: Int32,
         ):
             """SM100 CuTe-DSL gate_res_norm_mod_final (no x1 write; BF16 or bit-exact FP32 out)."""
             tidx, _, _ = cute.arch.thread_idx()
@@ -768,24 +640,6 @@ if _CUTE_AVAILABLE:
                 + Int64(km) * mod_row_bytes
             )
 
-            if cutlass.const_expr(use_pf):
-                if tidx == 0:
-                    if row % PF_GRP == 0:
-                        rp = row + pf_dist
-                        nrow = cutlass.min(mX.shape[0] - rp, PF_GRP)
-                        if nrow > 0:
-                            pf_off = Int64(rp) * Int64(ROW_BYTES)
-
-                            prefetch_l2(
-                                mX.iterator.toint() + pf_off,  # pyrefly: ignore[missing-attribute]
-                                nrow * ROW_BYTES,
-                            )  # pyrefly: ignore[missing-attribute]
-
-                            prefetch_l2(
-                                mA.iterator.toint() + pf_off,  # pyrefly: ignore[missing-attribute]
-                                nrow * ROW_BYTES,
-                            )  # pyrefly: ignore[missing-attribute]
-
             xv = _ld_row(x_p, off8, off4, STREAM)
             av = _ld_row(a_p, off8, off4, STREAM)
             gv = _ld_row(gate_p, off8, off4, KEEP)
@@ -794,10 +648,9 @@ if _CUTE_AVAILABLE:
             acc1 = (Float32(0.0), Float32(0.0))
             x1w = [fma_bf16x2(gv[q], av[q], xv[q]) for q in range(WPT)]
 
-            if cutlass.const_expr(hide_latency):
-                wv = _ld_row(w_p, off8, off4, KEEP)
-                sv = _ld_row(mod_p + scale_off_bytes, off8, off4, KEEP)
-                hv = _ld_row(mod_p + shift_off_bytes, off8, off4, KEEP)
+            wv = _ld_row(w_p, off8, off4, KEEP)
+            sv = _ld_row(mod_p + scale_off_bytes, off8, off4, KEEP)
+            hv = _ld_row(mod_p + shift_off_bytes, off8, off4, KEEP)
 
             for q in cutlass.range_constexpr(WPT):
                 if q % 2 == 0:
@@ -816,16 +669,9 @@ if _CUTE_AVAILABLE:
             rstd = cute.math.rsqrt(tot * Float32(1.0 / D) + eps, fastmath=True)
             rs2 = (rstd, rstd)
 
-            if cutlass.const_expr(not hide_latency):
-                wv = _ld_row(w_p, off8, off4, KEEP)
-                sv = _ld_row(mod_p + scale_off_bytes, off8, off4, KEEP)
-                hv = _ld_row(mod_p + shift_off_bytes, off8, off4, KEEP)
-
             o2 = _mod_words(x1w, wv, sv, hv, rs2, WPT)
             if cutlass.const_expr(fp32_out):
-                _st_row_f32_from_bf16x2(m_p, tidx, o2, m_normal)
-            elif cutlass.const_expr(m_normal):
-                _st_row_normal(m_p, off8, off4, o2)
+                _st_row_f32_from_bf16x2(m_p, tidx, o2)
             else:
                 _st_row(m_p, off8, off4, o2)
 
@@ -849,7 +695,6 @@ if _CUTE_AVAILABLE:
             mod_row_bytes = Int64(mMod.shape[1]) * Int64(2)
             scale_off_bytes = Int64(scale_col) * Int64(ROW_BYTES)
             shift_off_bytes = Int64(shift_col) * Int64(ROW_BYTES)
-            pf_dist = _resolve_pf_dist_device(rows, pf_mode)
             _gate_res_norm_mod_final_kernel(
                 mX,
                 mA,
@@ -864,31 +709,24 @@ if _CUTE_AVAILABLE:
                 scale_off_bytes,
                 shift_off_bytes,
                 eps,
-                pf_dist,
             ).launch(
                 grid=[rows, 1, 1],
                 block=[THREADS, 1, 1],
-                min_blocks_per_mp=minb,
+                min_blocks_per_mp=MINB,
                 preferred_smem_carveout=0,
                 stream=stream,
             )
 
         return _launch_gate_res_norm_mod_final
 
-    _compiled_norm_mod: dict[tuple[int, bool, int, bool, str], object] = {}
-    _compiled_norm_mod_fp32_in: dict[tuple[int, bool, int, bool, str], object] = {}
-    _compiled_norm_mod_pack_fp32: dict[tuple[int, bool, int, bool, str], object] = {}
-    _compiled_ext: dict[tuple[int, str, int, bool, str], object] = {}
-    _compiled_final: dict[tuple[int, bool, int, bool, bool, str], object] = {}
-
-    def _get_u8_cfg() -> tuple[str, bool, int, bool, str]:
-        mode, minb, m_normal, pf_mode = _resolve_adaln_runtime_cfg()
-        return mode, (mode == "v1"), minb, m_normal, pf_mode
+    _compiled_norm_mod: dict[int, object] = {}
+    _compiled_norm_mod_fp32_in: dict[int, object] = {}
+    _compiled_norm_mod_pack_fp32: dict[int, object] = {}
+    _compiled_ext: dict[int, object] = {}
+    _compiled_final: dict[tuple[int, bool], object] = {}
 
     def _get_compiled_norm_mod(device_idx: int):
-        _, hide_latency, minb, m_normal, pf_mode = _get_u8_cfg()
-        key = (device_idx, hide_latency, minb, m_normal, pf_mode)
-        fn = _compiled_norm_mod.get(key)
+        fn = _compiled_norm_mod.get(device_idx)
         if fn is None:
             s = cute.sym_int()
             m_rows = cute.sym_int()
@@ -901,7 +739,7 @@ if _CUTE_AVAILABLE:
             )
             fidx = make_fake_compact_tensor(Int32, (s,), stride_order=(0,), assumed_align=4)
             fm = make_fake_compact_tensor(bf, (s, D), stride_order=(1, 0), assumed_align=32)
-            launcher = _make_norm_mod_launcher(hide_latency, minb, m_normal, pf_mode)
+            launcher = _make_norm_mod_launcher()
             fn = cute.compile(
                 launcher,
                 fx,
@@ -915,13 +753,11 @@ if _CUTE_AVAILABLE:
                 make_fake_stream(use_tvm_ffi_env_stream=True),
                 options="--enable-tvm-ffi",
             )
-            _compiled_norm_mod[key] = fn
+            _compiled_norm_mod[device_idx] = fn
         return fn
 
     def _get_compiled_norm_mod_fp32_in(device_idx: int):
-        _, hide_latency, minb, m_normal, pf_mode = _get_u8_cfg()
-        key = (device_idx, hide_latency, minb, m_normal, pf_mode)
-        fn = _compiled_norm_mod_fp32_in.get(key)
+        fn = _compiled_norm_mod_fp32_in.get(device_idx)
         if fn is None:
             s = cute.sym_int()
             m_rows = cute.sym_int()
@@ -935,7 +771,7 @@ if _CUTE_AVAILABLE:
             fidx = make_fake_compact_tensor(Int32, (s,), stride_order=(0,), assumed_align=4)
             fxb = make_fake_compact_tensor(bf, (s, D), stride_order=(1, 0), assumed_align=32)
             fm = make_fake_compact_tensor(bf, (s, D), stride_order=(1, 0), assumed_align=32)
-            launcher = _make_norm_mod_fp32_in_launcher(hide_latency, minb, m_normal, pf_mode)
+            launcher = _make_norm_mod_fp32_in_launcher()
             fn = cute.compile(
                 launcher,
                 fxf,
@@ -950,13 +786,11 @@ if _CUTE_AVAILABLE:
                 make_fake_stream(use_tvm_ffi_env_stream=True),
                 options="--enable-tvm-ffi",
             )
-            _compiled_norm_mod_fp32_in[key] = fn
+            _compiled_norm_mod_fp32_in[device_idx] = fn
         return fn
 
     def _get_compiled_norm_mod_pack_fp32(device_idx: int):
-        _, hide_latency, minb, m_normal, pf_mode = _get_u8_cfg()
-        key = (device_idx, hide_latency, minb, m_normal, pf_mode)
-        fn = _compiled_norm_mod_pack_fp32.get(key)
+        fn = _compiled_norm_mod_pack_fp32.get(device_idx)
         if fn is None:
             s = cute.sym_int()
             vs = cute.sym_int()
@@ -976,7 +810,7 @@ if _CUTE_AVAILABLE:
             fidx = make_fake_compact_tensor(Int32, (s,), stride_order=(0,), assumed_align=4)
             fxb = make_fake_compact_tensor(bf, (s, D), stride_order=(1, 0), assumed_align=32)
             fm = make_fake_compact_tensor(bf, (s, D), stride_order=(1, 0), assumed_align=32)
-            launcher = _make_norm_mod_pack_fp32_launcher(hide_latency, minb, m_normal, pf_mode)
+            launcher = _make_norm_mod_pack_fp32_launcher()
             fn = cute.compile(
                 launcher,
                 fstat,
@@ -997,14 +831,11 @@ if _CUTE_AVAILABLE:
                 make_fake_stream(use_tvm_ffi_env_stream=True),
                 options="--enable-tvm-ffi",
             )
-            _compiled_norm_mod_pack_fp32[key] = fn
+            _compiled_norm_mod_pack_fp32[device_idx] = fn
         return fn
 
     def _get_compiled_ext(device_idx: int):
-        mode, _, minb, m_normal, pf_mode = _get_u8_cfg()
-        ext_mode = "v1"
-        key = (device_idx, ext_mode, minb, m_normal, pf_mode)
-        fn = _compiled_ext.get(key)
+        fn = _compiled_ext.get(device_idx)
         if fn is None:
             s = cute.sym_int()
             g_rows = cute.sym_int()
@@ -1024,7 +855,7 @@ if _CUTE_AVAILABLE:
             fidx = make_fake_compact_tensor(Int32, (s,), stride_order=(0,), assumed_align=4)
             fx1 = make_fake_compact_tensor(bf, (s, D), stride_order=(1, 0), assumed_align=32)
             fm = make_fake_compact_tensor(bf, (s, D), stride_order=(1, 0), assumed_align=32)
-            launcher = _make_ext_launcher(ext_mode, minb, m_normal, pf_mode)
+            launcher = _make_ext_launcher()
             fn = cute.compile(
                 launcher,
                 fx,
@@ -1041,12 +872,11 @@ if _CUTE_AVAILABLE:
                 make_fake_stream(use_tvm_ffi_env_stream=True),
                 options="--enable-tvm-ffi",
             )
-            _compiled_ext[key] = fn
+            _compiled_ext[device_idx] = fn
         return fn
 
     def _get_compiled_final(device_idx: int, fp32_out: bool):
-        _, hide_latency, minb, m_normal, pf_mode = _get_u8_cfg()
-        key = (device_idx, hide_latency, minb, m_normal, fp32_out, pf_mode)
+        key = (device_idx, fp32_out)
         fn = _compiled_final.get(key)
         if fn is None:
             s = cute.sym_int()
@@ -1068,7 +898,7 @@ if _CUTE_AVAILABLE:
             fmidx = make_fake_compact_tensor(Int32, (s,), stride_order=(0,), assumed_align=4)
             out_dt = Float32 if fp32_out else bf
             fm = make_fake_compact_tensor(out_dt, (s, D), stride_order=(1, 0), assumed_align=32)
-            launcher = _make_final_launcher(hide_latency, minb, m_normal, fp32_out, pf_mode)
+            launcher = _make_final_launcher(fp32_out)
             fn = cute.compile(
                 launcher,
                 fx,

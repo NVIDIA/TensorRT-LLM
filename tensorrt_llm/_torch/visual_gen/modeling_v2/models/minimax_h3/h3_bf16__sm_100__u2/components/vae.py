@@ -15,7 +15,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""MiniMax-H3 Video & Audio VAE fused decoder wiring (FP16 & BF16; FA4/cuDNN/FlashInfer)."""
+"""MiniMax-H3 Video & Audio VAE fused decoder wiring (FP16; FA4/cuDNN/CuTe-DSL)."""
 
 import types
 
@@ -26,7 +26,6 @@ from tensorrt_llm.logger import logger
 
 from .....catalog.gemm.gate_up_swiglu_quack import (
     gate_up_swiglu_quack_available,
-    gate_up_swiglu_quack_bf16_bias,
     gate_up_swiglu_quack_fp16,
     gate_up_swiglu_quack_shape_ok,
     pack_interleaved_swiglu_for_quack,
@@ -157,7 +156,6 @@ class MiniMaxH3FusedVideoAttnProcessor:
             self._cute_variant or "cute_1cta",
             (False, False, False, False, "v2_deg3", False),
         )
-        explicit_env_override = attn_mode is not None
         weightless_qk_ok = attn is None or _attn_has_weightless_qk_rmsnorm(attn)
         if cute_bounded_qk and not weightless_qk_ok:
             logger.warning(
@@ -167,10 +165,6 @@ class MiniMaxH3FusedVideoAttnProcessor:
             cute_bounded_qk = False
             cute_persistent = False
             cute_prescaled_q = False
-            if not explicit_env_override and compute_dtype == torch.bfloat16:
-                resolved_mode = "cudnn"
-                self._attn_mode = "cudnn"
-                self._cute_variant = None
         self._cute_two_cta = cute_two_cta
         self._cute_bounded_qk = cute_bounded_qk
         self._cute_legacy_2cta = cute_legacy_2cta
@@ -181,12 +175,7 @@ class MiniMaxH3FusedVideoAttnProcessor:
             default=3 if self._cute_persistent else 4
         )
         self._use_cute_attn = resolved_mode == "cute" and h3_vae_attn_cute.available()
-        fallback_to_cudnn = (
-            resolved_mode == "cute" and not self._use_cute_attn and compute_dtype == torch.bfloat16
-        )
-        self._use_cudnn_sdpa = (
-            resolved_mode == "cudnn" or fallback_to_cudnn
-        ) and h3_vae_cudnn_sdpa.available()
+        self._use_cudnn_sdpa = resolved_mode == "cudnn" and h3_vae_cudnn_sdpa.available()
         self._use_fa4 = (
             resolved_mode == "fa4"
             and not self._use_cute_attn
@@ -219,7 +208,7 @@ class MiniMaxH3FusedVideoAttnProcessor:
             and self._attention_backend is None
             and self._parallel_config is None
             and hidden_states.is_cuda
-            and hidden_states.dtype in (torch.float16, torch.bfloat16)
+            and hidden_states.dtype == torch.float16
             and hidden_states.ndim == 3
             and hidden_states.shape[0] > 0
             and hidden_states.shape[1] > 0
@@ -318,7 +307,7 @@ class MiniMaxH3FusedVideoAttnProcessor:
 class MiniMaxH3FusedVideoTransformerBlock(torch.nn.Module):
     """Fused wrapper around MiniMaxH3VideoTransformerBlock preserving its parameter hierarchy.
 
-    Uses custom FP16/BF16-output Triton RMSNorm and fused scaled-residual+RMSNorm ops (R1_w4) and
+    Uses custom FP16-output Triton RMSNorm and fused scaled-residual+RMSNorm ops (R1_w4) and
     optionally defers the block-exit ``hidden_states + ff_out * scale2`` so block ``i+1`` fuses it
     with ``norm1`` in a single pass while preserving the FP32 residual stream.
     """
@@ -563,9 +552,7 @@ def install_fused_vae_norms(
     blocks = decoder.transformer_blocks
     num_blocks = len(blocks)
     if compute_dtype is None:
-        compute_dtype = blocks[0].attn.to_q.weight.dtype
-        if compute_dtype not in (torch.float16, torch.bfloat16):
-            compute_dtype = torch.float16
+        compute_dtype = torch.float16
     attn_mode, attn_variant = _resolve_vae_attn_backend(compute_dtype, attn_backend=attn_backend)
     fused_blocks = []
 
@@ -631,7 +618,7 @@ def install_fused_vae_norms(
 
 
 class MiniMaxH3FusedSwiGLU(torch.nn.Module):
-    """Drop-in replacement for diffusers ``SwiGLU`` in Video VAE ViT decoder blocks (FP16 or BF16)."""
+    """Drop-in replacement for diffusers ``SwiGLU`` in Video VAE ViT decoder blocks (FP16)."""
 
     def __init__(
         self,
@@ -669,10 +656,6 @@ class MiniMaxH3FusedSwiGLU(torch.nn.Module):
         if self.backend == "quack":
             if hidden_states.dtype != self._compute_dtype:
                 hidden_states = hidden_states.to(self._compute_dtype)
-            if self._compute_dtype == torch.bfloat16:
-                return gate_up_swiglu_quack_bf16_bias(
-                    hidden_states, self.weight, self.bias, tuned=self.tuned
-                )
             return gate_up_swiglu_quack_fp16(
                 hidden_states, self.weight, self.bias, tuned=self.tuned
             )
@@ -700,7 +683,7 @@ def _is_eligible_for_fused_vae_ffn(decoder) -> bool:
     activation = getattr(act_mod, "activation", None)
     if not isinstance(proj, torch.nn.Linear) or not isinstance(activation, torch.nn.SiLU):
         return False
-    if proj.weight.dtype not in (torch.float16, torch.bfloat16):
+    if proj.weight.dtype != torch.float16:
         return False
     if proj.out_features % 2 != 0:
         return False
@@ -717,7 +700,7 @@ def install_fused_vae_ffn(
     backend: str = "auto",
     tuned: bool = False,
 ) -> str | None:
-    """Install fused Video VAE FFN SwiGLU (QuACK FP16/BF16 or Triton fallback) on decoder blocks."""
+    """Install fused Video VAE FFN SwiGLU (QuACK FP16 or Triton fallback) on decoder blocks."""
     if getattr(decoder, "_fused_vae_ffn_backend", None) is not None:
         return decoder._fused_vae_ffn_backend
     if not _is_eligible_for_fused_vae_ffn(decoder):
@@ -1186,7 +1169,7 @@ def decode_video(
         decode_kwargs["on_allreduce_done"] = on_allreduce_done
     if isinstance(vae, TiledAutoencoderKLMiniMaxH3) and _reuse_out_buffer_enabled():
         # Safe: decode_video always converts `video` into a freshly allocated uint8 NHWC tensor
-        # before returning, so the persistent FP16/BF16 stitched buffer never escapes to callers.
+        # before returning, so the persistent FP16 stitched buffer never escapes to callers.
         decode_kwargs["reuse_out_buffer"] = True
     compute_dtype = getattr(vae, "_vae_compute_dtype", torch.float16)
     with (
@@ -1204,7 +1187,7 @@ def decode_video(
         video.is_cuda
         and video.ndim == 5
         and video.shape[1] == 3
-        and video.dtype in (torch.float16, torch.bfloat16)
+        and video.dtype == torch.float16
         and len(MINIMAX_H3_PIXEL_MEAN) == 3
         and len(MINIMAX_H3_PIXEL_STD) == 3
     ):

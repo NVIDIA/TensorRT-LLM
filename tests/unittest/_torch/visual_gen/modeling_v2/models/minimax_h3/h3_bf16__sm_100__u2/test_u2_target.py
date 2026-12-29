@@ -102,16 +102,16 @@ def test_u2_attention_ulysses_and_vae_contracts_and_references() -> None:
     assert torch.equal(s0, r0_qkv[0]) and torch.equal(s1, r1_qkv[0])
 
     # VAE attention prescaled_q equivalence
-    vq = torch.randn(1, 16, 4, vae.VAE_QKV_HEAD_DIM, dtype=torch.bfloat16) * 0.2
-    vk = torch.randn(1, 16, 4, vae.VAE_QKV_HEAD_DIM, dtype=torch.bfloat16) * 0.2
-    vv = torch.randn(1, 16, 4, vae.VAE_QKV_HEAD_DIM, dtype=torch.bfloat16) * 0.2
+    vq = torch.randn(1, 16, 4, vae.VAE_QKV_HEAD_DIM, dtype=torch.float16) * 0.2
+    vk = torch.randn(1, 16, 4, vae.VAE_QKV_HEAD_DIM, dtype=torch.float16) * 0.2
+    vv = torch.randn(1, 16, 4, vae.VAE_QKV_HEAD_DIM, dtype=torch.float16) * 0.2
     assert vae.h3_vae_attn_cute.can_use(vq, vk, vv, enabled=False) is False
     with pytest.raises(AssertionError):
         vae.h3_vae_attn_cute.is_valid(vq, vk, vv)
     scale = 1.0 / math.sqrt(vae.VAE_QKV_HEAD_DIM)
     out_plain = vae.h3_vae_attn_cute.reference(vq, vk, vv, softmax_scale=scale, prescaled_q=False)
     out_pre = vae.h3_vae_attn_cute.reference(
-        (vq.float() * (scale * math.log2(math.e))).to(torch.bfloat16),
+        (vq.float() * (scale * math.log2(math.e))).to(torch.float16),
         vk,
         vv,
         prescaled_q=True,

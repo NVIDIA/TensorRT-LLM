@@ -107,22 +107,9 @@ _DEFAULT_CE_SM_SCATTER_MS = 0.095  # Full 7-head SM P2P out-scatter cost baselin
 _DEFAULT_CE_VF_BONUS_MS = 0.015  # Empirical V/f headroom bonus at k=4 under 1200W SwPowerCap
 _DEFAULT_CE_LAUNCH_OVERHEAD_MS = 0.008  # Second FlashInfer launch + CE event overhead
 
-# Zero-Feedback Uniform-Work Real-Denoise Warmup Calibration defaults (baseline).
-# Default ON (opt-out via H3_WARMUP_CAL_ENABLE=0): skips biased synthetic startup burn, holds
-# strictly uniform work on server _run_warmup and Request-0 WARMUP steps 0..44, times pure
-# real-denoise FMHA over steady-state steps 15..44, applies exact SwPowerCap barrier-rest
-# duty-cycle de-amplification (f_i = f_i* * d_i^(-alpha), alpha=0.60, empirically verified
-# to <0.71% RMS across 4 independent 8xGB200 runs), locks once at end of step 44, pre-warms
-# T_head+-1 CTA caches and SM100 CuTe-DSL out-scatter variants, and runs delegated+CE kernels
-# on steps 45..49 so measured requests V00..V19 run with zero calibration overhead and zero stalls.
+# Zero-feedback uniform-work real-denoise warmup calibration defaults.
 _DEFAULT_WARMUP_CAL_ENABLE = True
-# Empirical 2-CTA GB200 1200W SwPowerCap duty-cycle exponent (d^-alpha; calibrated on baseline 8-rank
-# traces)
 _DEFAULT_WARMUP_CAL_POWERCAP_ALPHA = 0.40
-
-# Legacy One-shot Hot Steady-State (55C SwPowerCap) Request-0 FMHA calibration defaults.
-# Default OFF (opt-in via H3_FMHA_DELEG_HOT_CAL=1 when H3_WARMUP_CAL_ENABLE=0).
-_DEFAULT_HOT_CAL_ENABLE = False
 _DEFAULT_HOT_OUT_SCATTER_MS = (
     0.095  # Empirical Stage-3 pure out-scatter on straggler (0.094..0.100 ms)
 )
@@ -303,37 +290,6 @@ def _rank_cost(
     return t_base * (numerator / denom)
 
 
-def _max_ctas_for_target(
-    t_base: float,
-    t_target: float,
-    c_base: int,
-    num_sms: int,
-    beta: float,
-) -> int:
-    """Exact O(1) inverse of ``_rank_cost``: largest integer ``c >= 0`` with cost <= t_target."""
-    if t_target <= 0.0 or t_base <= 0.0:
-        return 0
-    w_base = (c_base + num_sms - 1) // num_sms
-    denom = (1.0 - beta) * float(c_base) + beta * float(w_base * num_sms)
-    rhs = (t_target / t_base) * denom
-    if rhs <= 0.0:
-        return 0
-    if beta >= 1.0 - 1e-12:
-        return int(math.floor(rhs / float(num_sms) + 1e-12)) * num_sms
-    if beta <= 1e-12:
-        return int(math.floor(rhs + 1e-12))
-
-    w_full = int(math.floor(rhs / float(num_sms) + 1e-12))
-    c_full = w_full * num_sms
-    next_wave_ctas = (w_full + 1) * num_sms
-    rem = rhs - beta * float(next_wave_ctas)
-    if rem > 0.0:
-        c_part = int(math.floor(rem / (1.0 - beta) + 1e-12))
-        if c_part > c_full:
-            return min(next_wave_ctas, c_part)
-    return c_full
-
-
 def _effective_ce_waves(
     cta_count: int,
     k_ce: int,
@@ -505,52 +461,6 @@ def _rank_total_cost_ce(
     return _rank_cost_with_waves(t_base, c, w_eff, c_base, num_sms, beta) + _ce_scatter_cost_ms(
         kr, heads_per_rank, sm_full_ms=sm_full_ms, vf_bonus_ms=vf_bonus_ms
     )
-
-
-def _max_ctas_for_target_ce(
-    t_base: float,
-    t_target: float,
-    c_lo: int,
-    c_hi: int,
-    *,
-    c_base: int,
-    t_head: int,
-    heads_per_rank: int,
-    num_sms: int,
-    beta: float,
-    req_k: int,
-    adaptive: bool,
-    min_ce_heads: int,
-    enforce_wave_cap: bool,
-    sm_full_ms: float,
-    vf_bonus_ms: float,
-) -> int:
-    """Exact largest ``c in [c_lo, c_hi]`` with ``_rank_total_cost_ce(..., c) <= t_target``.
-
-    Uses exact downward scan over ``[c_lo, c_hi]`` (bounded by ``<= 180`` integer points per rank)
-    so it remains 100% exact across wave-drop / adaptive-``k_r`` boundaries even when ``beta == 0``.
-    """
-    if c_hi <= c_lo:
-        return c_lo
-    for c in range(c_hi, c_lo - 1, -1):
-        cost = _rank_total_cost_ce(
-            t_base,
-            c,
-            c_base=c_base,
-            t_head=t_head,
-            heads_per_rank=heads_per_rank,
-            num_sms=num_sms,
-            beta=beta,
-            req_k=req_k,
-            adaptive=adaptive,
-            min_ce_heads=min_ce_heads,
-            enforce_wave_cap=enforce_wave_cap,
-            sm_full_ms=sm_full_ms,
-            vf_bonus_ms=vf_bonus_ms,
-        )
-        if cost <= t_target:
-            return c
-    return c_lo
 
 
 def compute_optimal_cta_allocation(
@@ -921,96 +831,6 @@ def compute_optimal_cta_allocation(
         _rt.fmha_cta_alloc_cache.clear()
     _rt.fmha_cta_alloc_cache[alloc_cache_key] = result
     return result
-
-
-@dataclass(frozen=True)
-class DelegCeWave0Transfer:
-    """Exact pitched 2D Copy-Engine DMA + zero-pad descriptor for one peer rank."""
-
-    peer: int
-    global_row_start: int
-    peer_rows: int
-    src_row_start: int
-    dst_row_start: int
-    active_rows: int
-    pad_dst_row_start: int
-    pad_rows: int
-    width_bytes: int
-    spitch_bytes: int
-    dpitch_bytes: int
-    dst_head_byte_offset: int
-
-
-def plan_deleg_ce_wave0_transfers(
-    *,
-    rank: int,
-    shard_rows: tuple[int, ...],
-    valid_seq_len: int,
-    ce_heads: int,
-    heads_per_rank: int = 7,
-    num_heads: int = _DEFAULT_NUM_HEADS,
-    head_dim: int = _DEFAULT_HEAD_DIM,
-    elem_bytes: int = 2,
-) -> tuple[DelegCeWave0Transfer, ...]:
-    """Build exact ring-swizzled Copy-Engine 2D DMA descriptors for Wave-0 NHD heads ``0..ce_heads-1``.
-
-    Pure-CPU single source of truth shared between CUDA execution and CPU unit/simulation tests.
-    Supports arbitrary asymmetric ``shard_rows`` (e.g. ``Seg1 C4`` ``max_m=5056``) and multi-peer
-    trailing zero-padding when ``sum(shard_rows) > valid_seq_len``.
-    """
-    world_size = len(shard_rows)
-    if ce_heads <= 0 or world_size <= 0:
-        return ()
-    if ce_heads > heads_per_rank:
-        raise ValueError(f"ce_heads={ce_heads} exceeds heads_per_rank={heads_per_rank}.")
-
-    bytes_per_head = head_dim * elem_bytes  # 256 B for BF16 D=128
-    width_bytes = ce_heads * bytes_per_head  # 768 B (k=3), 1024 B (k=4), 1280 B (k=5)
-    dpitch_bytes = num_heads * bytes_per_head  # 14,336 B for H=56, D=128 BF16
-    dst_head_byte_offset = rank * heads_per_rank * bytes_per_head
-
-    # Precompute peer global starts.
-    offsets: list[int] = []
-    cur = 0
-    for m_p in shard_rows:
-        offsets.append(cur)
-        cur += int(m_p)
-
-    # Ring-swizzled peer order avoids NVLink5 incast when all 8 ranks issue CE DMAs concurrently.
-    ring_order = tuple((rank + 1 + step) % world_size for step in range(world_size))
-    transfers: list[DelegCeWave0Transfer] = []
-    for peer in ring_order:
-        m_p = int(shard_rows[peer])
-        g_lo = offsets[peer]
-        g_hi = g_lo + m_p
-
-        a_lo = max(g_lo, 0)
-        a_hi = min(g_hi, int(valid_seq_len))
-        n_active = max(0, a_hi - a_lo)
-        dst_r0 = a_lo - g_lo if n_active > 0 else 0
-        src_r0 = a_lo if n_active > 0 else 0
-
-        p_lo = max(g_lo, int(valid_seq_len))
-        n_pad = max(0, g_hi - p_lo)
-        pad_dst_r0 = p_lo - g_lo if n_pad > 0 else n_active
-
-        transfers.append(
-            DelegCeWave0Transfer(
-                peer=peer,
-                global_row_start=g_lo,
-                peer_rows=m_p,
-                src_row_start=src_r0,
-                dst_row_start=dst_r0,
-                active_rows=n_active,
-                pad_dst_row_start=pad_dst_r0,
-                pad_rows=n_pad,
-                width_bytes=width_bytes,
-                spitch_bytes=width_bytes,
-                dpitch_bytes=dpitch_bytes,
-                dst_head_byte_offset=dst_head_byte_offset,
-            )
-        )
-    return tuple(transfers)
 
 
 @dataclass(frozen=True)
@@ -1825,17 +1645,6 @@ def is_fmha_calibrated(
     return cache_key in ensure_u8_runtime_state().calibrated_fmha_times
 
 
-def get_calibrated_fmha_times(
-    group: dist.ProcessGroup,
-    *,
-    group_name: str = "",
-) -> tuple[float, ...] | None:
-    """Return cached per-rank sustained FMHA times (ms/call), or None if uncalibrated."""
-    world_size = dist.get_world_size(group)
-    cache_key = (group_name or f"pg_{id(group)}", world_size)
-    return ensure_u8_runtime_state().calibrated_fmha_times.get(cache_key)
-
-
 def calibrate_powercap_fmha_rates(
     group: dist.ProcessGroup,
     device: torch.device,
@@ -1968,22 +1777,6 @@ def is_fmha_warmup_calibrated(
     return (key_name, int(eff_ws)) in ensure_u8_runtime_state().warmup_calibrated_fmha_groups
 
 
-def is_fmha_hot_calibrated(
-    group: dist.ProcessGroup | None = None,
-    *,
-    group_name: str = "",
-    world_size: int | None = None,
-) -> bool:
-    """Return True when one-shot Request-0 hot steady-state FMHA calibration has locked."""
-    eff_ws = (
-        world_size
-        if world_size is not None
-        else (dist.get_world_size(group) if group is not None else _DEFAULT_WORLD_SIZE)
-    )
-    key_name = group_name or (f"pg_{id(group)}" if group is not None else "default")
-    return (key_name, int(eff_ws)) in ensure_u8_runtime_state().hot_calibrated_fmha_groups
-
-
 def record_fmha_execution(
     *,
     group_name: str,
@@ -2032,17 +1825,6 @@ def record_fmha_execution(
     if ensure_u8_runtime_state().fmha_last_exec_ctx.get(cache_key) != ctx:
         ensure_u8_runtime_state().fmha_last_exec_ctx[cache_key] = ctx
     return ctx
-
-
-def get_last_fmha_execution_context(
-    *,
-    group_name: str,
-    world_size: int = _DEFAULT_WORLD_SIZE,
-) -> _FmhaExecutionContext | None:
-    """Return the most recently recorded FMHA CTA execution context for ``group_name``."""
-    return ensure_u8_runtime_state().fmha_last_exec_ctx.get(
-        (group_name or "default", int(world_size))
-    )
 
 
 def invert_hot_fmha_times_ms(
@@ -2182,7 +1964,6 @@ def lock_warmup_calibrated_fmha_times(
         and (max(float(t) for t in fmha_ms) / min(float(t) for t in fmha_ms)) <= 2.0
     )
     ensure_u8_runtime_state().warmup_calibrated_fmha_groups.add(cache_key)
-    ensure_u8_runtime_state().hot_calibrated_fmha_groups.add(cache_key)
     clear_fmha_request_scope_cache()
     if not valid:
         if rank == 0:
@@ -2420,7 +2201,6 @@ def mark_fmha_warmup_calibrated_skipped(group_name: str, world_size: int) -> Non
     ws = max(1, int(world_size))
     cache_key = (key_name, ws)
     ensure_u8_runtime_state().warmup_calibrated_fmha_groups.add(cache_key)
-    ensure_u8_runtime_state().hot_calibrated_fmha_groups.add(cache_key)
     clear_fmha_request_scope_cache()
     # Seed safe uniform fallback times so timed V00..V19 never invoke the synthetic startup FMHA burn.
     ensure_u8_runtime_state().calibrated_fmha_times.setdefault(
@@ -2682,23 +2462,7 @@ def resolve_fmha_delegation_plan(
     head_dim: int = _DEFAULT_HEAD_DIM,
     group_name: str = "",
 ) -> H3FmhaDelegationPlan | None:
-    """Resolve (and cache) the active FMHA Q-row delegation / CE hybrid plan for ``valid_seq_len``.
-
-    Supports all four control combinations cleanly:
-    - ``H3_FMHA_DELEG_ENABLE=0, H3_FMHA_DELEG_CE_HEADS=0``: returns ``None`` (uniform SM).
-    - ``H3_FMHA_DELEG_ENABLE=0, H3_FMHA_DELEG_CE_HEADS=k``: uniform-CTA packed-head ``(k, 7-k)``
-      Copy-Engine/SM hybrid with zero extra HBM copies and zero calibration overhead.
-    - ``H3_FMHA_DELEG_ENABLE=1, H3_FMHA_DELEG_CE_HEADS=0`` (Mode 0): Wave-7 Q-row delegated
-      FlashInfer + SM scatter (exact ``baseline`` attention).
-    - ``H3_FMHA_DELEG_ENABLE=1, H3_FMHA_DELEG_CE_HEADS=k`` (Mode 1): Wave-7 Q-row delegated
-      FlashInfer + packed-head ``(k_r, 7-k_r)`` Copy-Engine/SM hybrid (falls back smoothly to
-      uniform ``(k, 7-k)`` CE hybrid on balanced silicon nodes).
-
-    When invoked on short warmup sequences (``valid_seq_len < min_seq``, e.g. WARMUP
-    ``S=1428``) before calibration has run, pre-triggers the one-time VGX-shape
-    ``SwPowerCap`` FMHA calibration (``S=37912, H=7, D=128``) once during untimed WARMUP
-    and returns ``None``, ensuring 0.0 ms calibration overhead on timed prompts ``V00..V19``.
-    """
+    """Resolve and cache the active FMHA Q-row delegation and CE hybrid plan for ``valid_seq_len``."""
     deleg_on = fmha_delegation_enabled()
     if group is None or not device.type == "cuda":
         return None
@@ -2830,11 +2594,7 @@ def resolve_fmha_delegation_plan(
             ce_adaptive=ce_adaptive,
             ce_min_heads=ce_min_heads,
         )
-        cal_src = (
-            "warmup_unif"
-            if is_fmha_warmup_calibrated(group, group_name=key_name)
-            else ("hot" if is_fmha_hot_calibrated(group, group_name=key_name) else "cold")
-        )
+        cal_src = "warmup_unif" if is_fmha_warmup_calibrated(group, group_name=key_name) else "cold"
     else:
         fmha_times_ms = tuple(1.0 for _ in range(world_size))
         cta_alloc = None
@@ -2909,21 +2669,6 @@ def resolve_fmha_delegation_plan(
     return plan
 
 
-def set_active_fmha_delegation_plan(
-    group_name: str | None,
-    plan: H3FmhaDelegationPlan | None,
-) -> H3FmhaDelegationPlan | None:
-    """Publish active FMHA delegation plan out-of-band (zero Dynamo guard impact)."""
-    if not group_name:
-        return None
-    prev = ensure_u8_runtime_state().fmha_active_plans.get(group_name)
-    if plan is None:
-        ensure_u8_runtime_state().fmha_active_plans.pop(group_name, None)
-    else:
-        ensure_u8_runtime_state().fmha_active_plans[group_name] = plan
-    return prev
-
-
 def get_active_fmha_delegation_plan(
     group_name: str | None,
 ) -> H3FmhaDelegationPlan | None:
@@ -2955,7 +2700,7 @@ def r5_deleg_cost_exp() -> float:
     ``T_eq[r] * (C_r / C_base)^p_h`` (``p_h = 1 + gamma = 1.45``). Protects tight helpers
     (e.g. R5/R7 and V11 ``T_head=74``) from SwPowerCap clock droop while unlocking unused Wave-7
     headroom on fast helpers (R0/R1/R2/R3/R6) without fabricating fake superlinear speedup on
-    donors (``C_r < C_base``). Set ``H3_R5_DELEG_COST_EXP=1.0`` for linear.
+    donors (``C_r < C_base``). Value ``1.0`` is linear.
     """
     pol = get_target_policy().fmha_r5_cost_exp
     default = float(pol) if pol is not None else _DEFAULT_R5_COST_EXP
@@ -2967,7 +2712,7 @@ def r5_deleg_donor_cost_exp() -> float:
 
     Keeps donor relief strictly linear in donated clusters (no phantom superlinear relief from
     raising ``(C_r / C_base) < 1`` to the helper droop exponent). Override via
-    ``H3_R5_DELEG_DONOR_COST_EXP``.
+    target policy.
     """
     pol = get_target_policy().fmha_r5_donor_cost_exp
     default = float(pol) if pol is not None else _DEFAULT_R5_DONOR_COST_EXP
@@ -2981,8 +2726,7 @@ def r5_deleg_extra_donor_penalty() -> float:
     ``d >= 2`` donors against ``d = 1`` so secondary non-pacing ranks do not steal helper cluster
     slots from the primary pacer or add extra QKV multicast heads when a single straggler paces
     the tray (eliminating the ``baseline`` two-donor outlier), while still selecting
-    ``d = 2`` or ``d = 3`` whenever multiple ranks are genuinely pacing. Override via
-    ``H3_FMHA_DELEG_EXTRA_DONOR_PENALTY``.
+    ``d = 2`` or ``d = 3`` whenever multiple ranks are genuinely pacing.
     """
     pol = get_target_policy().fmha_extra_donor_penalty_frac
     default = float(pol) if pol is not None else _DEFAULT_EXTRA_DONOR_PENALTY_FRAC
@@ -3023,16 +2767,10 @@ def compute_r5_wave_bounded_cluster_allocation(
     min_donor_ctas: int | None = None,
     min_helper_ctas: int | None = None,
 ) -> tuple[int, ...] | None:
-    """Rank-agnostic Wave-7-bounded 2-CTA cluster allocator for ``H3_R5_RAGGED_P2P_DELEG``.
+    """Rank-agnostic Wave-7-bounded 2-CTA cluster allocator for ragged P2P delegation.
 
-    When ``wave_cap=True`` (default), guarantees ZERO Wave-8 spill on every helper rank
-    (``alloc[r] <= w_base * num_clusters``):
-      - Without tail split on V00/V03/V19 (``t_head=75, c_base=525``): ``free_slots = 532 - 525 = 7``.
-      - With ``H3_R5_TAIL_SPLIT=1`` or on V11 (``t_head=74, c_base=518``): ``free_slots = 532 - 518 = 14``.
-
-    Set ``wave_cap=False`` (via ``H3_FMHA_DELEG_WAVE_CAP=0``) to permit fast helper ranks to spill
-    into Wave 8 when the pacing rank's clock skew exceeds 1 wave quantization penalty.
-    Never hardcodes donor/helper ranks — always sorts strictly by calibrated ``fmha_times_ms``.
+    When ``wave_cap=True``, keeps helper allocations within ``w_base * num_clusters``.
+    Sorts ranks strictly by calibrated ``fmha_times_ms``.
     """
     world_size = len(fmha_times_ms)
     if world_size < 2 or num_heads % world_size != 0 or valid_seq_len <= 0 or num_clusters <= 0:
@@ -3355,7 +3093,6 @@ def clear_fmha_delegation_cache() -> None:
     ensure_u8_runtime_state().fmha_cta_alloc_cache.clear()
     ensure_u8_runtime_state().calibrated_fmha_times.clear()
     ensure_u8_runtime_state().warmup_calibrated_fmha_groups.clear()
-    ensure_u8_runtime_state().hot_calibrated_fmha_groups.clear()
     ensure_u8_runtime_state().fmha_last_exec_ctx.clear()
     ensure_u8_runtime_state().fmha_group_agreed_sm_count.clear()
     clear_fmha_request_scope_cache()

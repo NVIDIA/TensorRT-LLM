@@ -3,27 +3,13 @@
 
 # Target-local kernel: specialized for 2-GPU (Ulysses=2) SM100 BF16 CE/asymmetric-split path.
 
-"""Fused CuTe-DSL, Triton, FlashInfer, and QuACK FP16/BF16 kernels for MiniMax-H3 Video ViT VAE.
+"""Fused CuTe-DSL and Triton FP16 kernels for MiniMax-H3 Video and Audio VAE.
 
-Blackwell SM100 Video/Audio VAE Kernels:
-  A. **256-bit SM100 CuTe-DSL ``scale_resid_rmsnorm`` (``D=2048``, FP16/BF16):**
-     Vectorized 256-bit ``ld.global.nc...v8.u32`` / ``st.global...v8.u32`` with L2 prefetch,
-     4-warp shared reduction, packed ``fma.rn.f32x2``/``mul.rn.f32x2``, and symbolic ``M``
-     (zero cold-shape recompiles across ``B=1, 12..16``). Supports mixed ``a_dtype -> out_dtype``
-     (e.g. BF16 ``attn_out`` -> FP16 FFN input, FP16 ``ff_out`` -> BF16 attention input) in
-     registers with zero intermediate cast kernels.
-  B. **SM100 2-CTA CuTe-DSL ``D=64`` Lossless Dense Attention + FlashInfer + cuDNN SDPA:**
-     Fullgraph-safe custom ops for all dense ``D=64`` attention backends in both FP16 and BF16:
-     ``apply_vae_attn_cute_2cta``, ``apply_vae_cudnn_sdpa``, and ``apply_vae_flashinfer``.
-  C. **Single-Pass Bit-Exact Triton Fused 2D Spatial Stitch + Temporal Blend:**
-     ``build_vae_stitch_plan`` + ``launch_vae_fused_stitch_clip`` replace ~2,877 small PyTorch
-     ``_stitch_tiles`` / ``_blend`` / ``torch.cat`` kernels + final video ``torch.cat`` (and
-     associated ``cudaMalloc`` stalls) with 1 coalesced segmented Triton kernel per clip (7 total)
-     writing directly into the final contiguous ``[B, C, T_final, H_out, W_out]`` buffer with
-     exact two-step FP16/BF16 rounding matching ``diffusers.AutoencoderKLMiniMaxH3``.
-  D. **Native BF16 & FP16 VAE QK-Norm+RoPE, RMSNorm, SwiGLU, and Zero-Copy Strided Pixel Tail:**
-     Fullgraph ``torch.compile``-safe custom ops enabling a 100% native BF16 Video VAE
-     attention path (zero FP16 cast wrappers) alongside all existing FP16 exports.
+Components:
+  A. Persistent 256-bit SM100 CuTe-DSL ``scale_resid_rmsnorm`` (``D=2048``, FP16).
+  B. Fullgraph-safe FP16 cuDNN SDPA custom op (``apply_vae_cudnn_sdpa``).
+  C. Single-pass Triton fused 2D spatial stitch and temporal blend (FP16).
+  D. Fullgraph-safe FP16 QK-Norm+RoPE, RMSNorm, SwiGLU, and pixel-to-uint8 ops.
 """
 
 from __future__ import annotations
@@ -69,7 +55,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         import cutlass
         import cutlass.cute as cute
         import tvm_ffi  # noqa: F401
-        from cutlass import BFloat16, Float16, Float32, Int32, Int64, Uint32
+        from cutlass import Float16, Float32, Int32, Int64, Uint32
         from cutlass._mlir.dialects import llvm
         from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
         from cutlass.cutlass_dsl import T, dsl_user_op
@@ -192,19 +178,6 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
         return _ext(res, T.f32(), 4, Float32, loc=loc, ip=ip)
 
     @dsl_user_op
-    def _unpack_bf16x2(v: Uint32, *, loc=None, ip=None):
-        res = _asm(
-            llvm.StructType.get_literal([T.f32(), T.f32()]),
-            [Uint32(v).ir_value(loc=loc, ip=ip)],
-            "{\n.reg .b32 t0, t1;\nshl.b32 t0, $2, 16;\nand.b32 t1, $2, 0xFFFF0000;\n"
-            "mov.b32 $0, t0;\nmov.b32 $1, t1;\n}",
-            "=f,=f,r",
-            loc=loc,
-            ip=ip,
-        )
-        return tuple(_ext(res, T.f32(), 2, Float32, loc=loc, ip=ip))
-
-    @dsl_user_op
     def _unpack_fp16x2(v: Uint32, *, loc=None, ip=None):
         res = _asm(
             llvm.StructType.get_literal([T.f32(), T.f32()]),
@@ -215,19 +188,6 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
             ip=ip,
         )
         return tuple(_ext(res, T.f32(), 2, Float32, loc=loc, ip=ip))
-
-    @dsl_user_op
-    def _pack_bf16x2(lo: Float32, hi: Float32, *, loc=None, ip=None) -> Uint32:
-        return Uint32(
-            _asm(
-                T.i32(),
-                [Float32(lo).ir_value(loc=loc, ip=ip), Float32(hi).ir_value(loc=loc, ip=ip)],
-                "cvt.rn.bf16x2.f32 $0, $2, $1;",
-                "=r,f,f",
-                loc=loc,
-                ip=ip,
-            )
-        )
 
     @dsl_user_op
     def _pack_fp16x2(lo: Float32, hi: Float32, *, loc=None, ip=None) -> Uint32:
@@ -273,9 +233,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
     class _VaeScaleResRmsNormV2P256Runner:
         """L2-aware persistent 256-thread 256-bit CuTe-DSL ``scale_resid_rmsnorm`` (``D=2048``)."""
 
-        def __init__(self, a_is_bf16: bool, out_is_bf16: bool, grid_cap: int) -> None:
-            self.a_is_bf16 = a_is_bf16
-            self.out_is_bf16 = out_is_bf16
+        def __init__(self, grid_cap: int) -> None:
             self.grid_cap = int(grid_cap)
 
         @cute.kernel
@@ -332,10 +290,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
                 acc0 = (Float32(0.0), Float32(0.0))
                 acc1 = (Float32(0.0), Float32(0.0))
                 for q in cutlass.range_constexpr(4):
-                    if cutlass.const_expr(self.a_is_bf16):
-                        ap = _unpack_bf16x2(av_u32[q])
-                    else:
-                        ap = _unpack_fp16x2(av_u32[q])
+                    ap = _unpack_fp16x2(av_u32[q])
                     xp = (xv[2 * q], xv[2 * q + 1])
                     sp = (sv[2 * q], sv[2 * q + 1])
                     x1p = _fma2_f32(ap, sp, xp)
@@ -367,10 +322,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
                     x1p = (x1_vals[2 * q], x1_vals[2 * q + 1])
                     wp = (wv[2 * q], wv[2 * q + 1])
                     mp = _mul2_f32(_mul2_f32(x1p, rs2), wp)
-                    if cutlass.const_expr(self.out_is_bf16):
-                        out_u32.append(_pack_bf16x2(mp[0], mp[1]))
-                    else:
-                        out_u32.append(_pack_fp16x2(mp[0], mp[1]))
+                    out_u32.append(_pack_fp16x2(mp[0], mp[1]))
 
                 _st_v4_u32_l2normal(m_p + off_16, out_u32)
 
@@ -405,20 +357,18 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
         keep_mangled_name=False,
     )
 
-    def _get_compiled_cute_norm(device: torch.device, a_is_bf16: bool, out_is_bf16: bool):
+    def _get_compiled_cute_norm(device: torch.device):
         dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-        key = (dev_idx, a_is_bf16, out_is_bf16)
+        key = (dev_idx,)
         fn = _compiled_cute_norm.get(key)
         if fn is None:
             with torch.cuda.device(device), torch.inference_mode(False), torch.no_grad():
                 m_sym = cute.sym_int()
-                a_ty = BFloat16 if a_is_bf16 else Float16
-                o_ty = BFloat16 if out_is_bf16 else Float16
                 fx = make_fake_tensor(
                     Float32, (m_sym, _CUTE_NORM_D), stride=(_CUTE_NORM_D, 1), assumed_align=32
                 )
                 fa = make_fake_tensor(
-                    a_ty, (m_sym, _CUTE_NORM_D), stride=(_CUTE_NORM_D, 1), assumed_align=32
+                    Float16, (m_sym, _CUTE_NORM_D), stride=(_CUTE_NORM_D, 1), assumed_align=32
                 )
                 fs = make_fake_tensor(Float32, (_CUTE_NORM_D,), stride=(1,), assumed_align=32)
                 fw = make_fake_tensor(Float32, (_CUTE_NORM_D,), stride=(1,), assumed_align=32)
@@ -426,14 +376,10 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
                     Float32, (m_sym, _CUTE_NORM_D), stride=(_CUTE_NORM_D, 1), assumed_align=32
                 )
                 fm = make_fake_tensor(
-                    o_ty, (m_sym, _CUTE_NORM_D), stride=(_CUTE_NORM_D, 1), assumed_align=32
+                    Float16, (m_sym, _CUTE_NORM_D), stride=(_CUTE_NORM_D, 1), assumed_align=32
                 )
                 num_sms = int(torch.cuda.get_device_properties(dev_idx).multi_processor_count)
-                runner = _VaeScaleResRmsNormV2P256Runner(
-                    a_is_bf16=a_is_bf16,
-                    out_is_bf16=out_is_bf16,
-                    grid_cap=max(1, num_sms * 4),
-                )
+                runner = _VaeScaleResRmsNormV2P256Runner(grid_cap=max(1, num_sms * 4))
                 fn = cute.compile(
                     runner,
                     fx,
@@ -456,19 +402,10 @@ def _validate_vae_scale_resid_rmsnorm_inputs(
     scale: torch.Tensor,
     weight: torch.Tensor,
 ) -> None:
-    if not x.is_cuda or x.dtype not in (torch.float32, torch.float16, torch.bfloat16):
-        raise ValueError("x must be a CUDA FP32, FP16, or BF16 tensor")
-    if (
-        a.shape != x.shape
-        or a.device != x.device
-        or a.dtype
-        not in (
-            torch.float32,
-            torch.float16,
-            torch.bfloat16,
-        )
-    ):
-        raise ValueError("a must match x.shape and device with FP32, FP16, or BF16 dtype")
+    if not x.is_cuda or x.dtype not in (torch.float32, torch.float16):
+        raise ValueError("x must be a CUDA FP32 or FP16 tensor")
+    if a.shape != x.shape or a.device != x.device or a.dtype not in (torch.float32, torch.float16):
+        raise ValueError("a must match x.shape and device with FP32 or FP16 dtype")
     dim = x.shape[-1]
     for vec, name in ((scale, "scale"), (weight, "weight")):
         if vec.device != x.device or vec.ndim != 1 or vec.shape[0] != dim:
@@ -521,14 +458,9 @@ def apply_vae_cudnn_sdpa(
     *,
     softmax_scale: float | None = None,
 ) -> torch.Tensor:
-    """Fullgraph ``torch.compile``-safe cuDNN SDPA dense BSHD attention (BF16 & FP16)."""
+    """Fullgraph ``torch.compile``-safe cuDNN SDPA dense BSHD attention (FP16)."""
     scale = (1.0 / math.sqrt(q.shape[-1])) if softmax_scale is None else float(softmax_scale)
     return torch.ops.trtllm.minimax_h3_v2_vae_cudnn_sdpa_u2(q, k, v, scale)
-
-
-# -----------------------------------------------------------------------------
-# 0D. Fullgraph-safe FlashInfer Dense BSHD Attention (D=64, BF16 & FP16)
-# -----------------------------------------------------------------------------
 
 
 # =============================================================================
@@ -557,7 +489,7 @@ def _minimax_h3_vae_qk_norm_rope_kernel(
 ):
     """Single-pass per-head RMSNorm (affine=False, D=64) + partial 48/64 split-half RoPE.
 
-    Supports both FP16 and BF16 natively via ``out_ptr.dtype.element_ty``.
+    Emits contiguous FP16 outputs via ``out_ptr.dtype.element_ty``.
     """
     pid_t = tl.program_id(0)
     pid_h = tl.program_id(1)
@@ -699,7 +631,7 @@ def launch_vae_qk_norm_rope_fp16(
     heads_per_program: Optional[int] = None,
     num_warps: int = _DEFAULT_QK_NUM_WARPS,
 ) -> None:
-    """Launch single-pass Video VAE QK-RMSNorm + partial 48/64 RoPE kernel (FP16 or BF16)."""
+    """Launch single-pass Video VAE QK-RMSNorm + partial 48/64 RoPE kernel (FP16)."""
     if head_dim != _VAE_HEAD_DIM:
         raise ValueError(f"Expected head_dim={_VAE_HEAD_DIM}, got {head_dim}")
     if cos.shape[-1] != _VAE_ROTARY_DIM or sin.shape[-1] != _VAE_ROTARY_DIM:
@@ -753,8 +685,8 @@ def _validate_vae_qk_norm_rope_inputs(
     num_heads: int,
     head_dim: int,
 ) -> None:
-    if not qkv.is_cuda or qkv.dtype not in (torch.float16, torch.bfloat16) or qkv.ndim != 3:
-        raise ValueError("qkv must be a CUDA FP16/BF16 3D tensor [B, T, >= 2*H*D]")
+    if not qkv.is_cuda or qkv.dtype != torch.float16 or qkv.ndim != 3:
+        raise ValueError("qkv must be a CUDA FP16 3D tensor [B, T, >= 2*H*D]")
     if head_dim != _VAE_HEAD_DIM or num_heads < 1:
         raise ValueError(f"Expected head_dim={_VAE_HEAD_DIM} and num_heads>=1")
     if qkv.shape[2] < 2 * num_heads * head_dim:
@@ -766,12 +698,8 @@ def _validate_vae_qk_norm_rope_inputs(
             f"cos/sin must have shape [T={qkv.shape[1]}, {_VAE_ROTARY_DIM}], got {tuple(cos.shape)}"
         )
     for table in (cos, sin):
-        if table.device != qkv.device or table.dtype not in (
-            torch.float32,
-            torch.float16,
-            torch.bfloat16,
-        ):
-            raise ValueError("cos and sin must be FP32/FP16/BF16 tensors on the qkv device")
+        if table.device != qkv.device or table.dtype not in (torch.float32, torch.float16):
+            raise ValueError("cos and sin must be FP32/FP16 tensors on the qkv device")
 
 
 @torch.library.custom_op(
@@ -820,7 +748,7 @@ def apply_vae_qk_norm_rope_fp16(
     num_heads: int,
     head_dim: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Per-head QK RMSNorm (affine=False) + partial 48/64 split-half RoPE (FP16 or BF16)."""
+    """Per-head QK RMSNorm (affine=False) + partial 48/64 split-half RoPE (FP16)."""
     if torch.is_grad_enabled() and any(t.requires_grad for t in (qkv, cos, sin)):
         raise ValueError("MiniMax-H3 fused Video VAE QK-norm RoPE does not support autograd")
     if cos.ndim == 4:
@@ -836,11 +764,8 @@ def apply_vae_qk_norm_rope_fp16(
     )
 
 
-apply_vae_qk_norm_rope = apply_vae_qk_norm_rope_fp16
-
-
 # =============================================================================
-# 2. Fused Video VAE RMSNorm -> FP16 / BF16 (D=2048)
+# 2. Fused Video VAE RMSNorm -> FP16 (D=2048)
 # =============================================================================
 
 
@@ -856,7 +781,7 @@ def _minimax_h3_vae_rmsnorm_kernel(
     ROWS_PER_PROG: tl.constexpr,
     eps,
 ):
-    """Single-pass FP32 RMSNorm reading FP32/FP16/BF16 residual and storing ``out_ptr`` dtype."""
+    """Single-pass FP32 RMSNorm reading FP32/FP16 residual and storing ``out_ptr`` dtype."""
     pid = tl.program_id(0)
     cols = tl.arange(0, BLOCK_D)
     inv_D = 1.0 / D
@@ -892,7 +817,7 @@ def launch_vae_rmsnorm_fp16(
     rows_per_program: int = _DEFAULT_NORM_ROWS_PER_PROG,
     num_warps: int = _DEFAULT_NORM_NUM_WARPS,
 ) -> None:
-    """Launch vectorized RMSNorm converting ``x`` into ``out`` (FP16 or BF16)."""
+    """Launch vectorized RMSNorm converting ``x`` into ``out`` (FP16)."""
     x_c = x.contiguous()
     w_c = weight.contiguous()
     dim = x_c.shape[-1]
@@ -926,8 +851,8 @@ def _vae_rmsnorm_fp16_op(
     weight: torch.Tensor,
     eps: float,
 ) -> torch.Tensor:
-    if not x.is_cuda or x.dtype not in (torch.float32, torch.float16, torch.bfloat16):
-        raise ValueError("x must be a CUDA FP32, FP16, or BF16 tensor")
+    if not x.is_cuda or x.dtype not in (torch.float32, torch.float16):
+        raise ValueError("x must be a CUDA FP32 or FP16 tensor")
     if weight.device != x.device or weight.ndim != 1 or weight.shape[0] != x.shape[-1]:
         raise ValueError("weight must be a 1D tensor matching x.shape[-1] on x.device")
     out = torch.empty(x.shape, dtype=torch.float16, device=x.device)
@@ -945,7 +870,7 @@ def apply_vae_rmsnorm_fp16(
     weight: torch.Tensor,
     eps: float,
 ) -> torch.Tensor:
-    """Compute FP32 RMSNorm of FP32/FP16/BF16 ``x`` and emit contiguous FP16 output."""
+    """Compute FP32 RMSNorm of FP32/FP16 ``x`` and emit contiguous FP16 output."""
     if torch.is_grad_enabled() and (x.requires_grad or weight.requires_grad):
         raise ValueError("MiniMax-H3 fused Video VAE RMSNorm does not support autograd")
     return torch.ops.trtllm.minimax_h3_v2_vae_rmsnorm_fp16_u2(x, weight, float(eps))
@@ -1100,8 +1025,8 @@ def _can_use_cute_norm(
         vae_scale_resid_rmsnorm_cute_available()
         and x.is_cuda
         and x.dtype == torch.float32
-        and a.dtype in (torch.float16, torch.bfloat16)
-        and out_dtype in (torch.float16, torch.bfloat16)
+        and a.dtype == torch.float16
+        and out_dtype == torch.float16
         and scale.dtype == torch.float32
         and weight.dtype == torch.float32
         and x.shape[-1] == _CUTE_NORM_D
@@ -1125,11 +1050,7 @@ def launch_vae_scale_resid_rmsnorm_cute(
     w_c = _ensure_aligned_32(weight).view(_CUTE_NORM_D)
     x1_c = x1_out.view(-1, _CUTE_NORM_D)
     m_c = m_out.view(-1, _CUTE_NORM_D)
-    fn = _get_compiled_cute_norm(
-        x_c.device,
-        a_c.dtype == torch.bfloat16,
-        m_c.dtype == torch.bfloat16,
-    )
+    fn = _get_compiled_cute_norm(x_c.device)
     fn(x_c, a_c, s_c, w_c, x1_c, m_c, float(eps))
 
 
@@ -1145,13 +1066,11 @@ def _vae_scale_resid_rmsnorm_cute_op(
     scale: torch.Tensor,
     weight: torch.Tensor,
     eps: float,
-    out_is_bf16: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     _validate_vae_scale_resid_rmsnorm_inputs(x, a, scale, weight)
-    out_dtype = torch.bfloat16 if out_is_bf16 else torch.float16
     x1 = torch.empty(x.shape, dtype=x.dtype, device=x.device)
-    m = torch.empty(x.shape, dtype=out_dtype, device=x.device)
-    if _can_use_cute_norm(x, a, scale, weight, out_dtype):
+    m = torch.empty(x.shape, dtype=torch.float16, device=x.device)
+    if _can_use_cute_norm(x, a, scale, weight, torch.float16):
         launch_vae_scale_resid_rmsnorm_cute(x, a, scale, weight, x1, m, eps)
     else:
         launch_vae_scale_resid_rmsnorm_triton(x, a, scale, weight, x1, m, eps)
@@ -1165,10 +1084,8 @@ def _(
     scale: torch.Tensor,
     weight: torch.Tensor,
     eps: float,
-    out_is_bf16: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    out_dtype = torch.bfloat16 if out_is_bf16 else torch.float16
-    return x.new_empty(x.shape), x.new_empty(x.shape, dtype=out_dtype)
+    return x.new_empty(x.shape), x.new_empty(x.shape, dtype=torch.float16)
 
 
 def apply_vae_scale_resid_rmsnorm_cute(
@@ -1180,16 +1097,16 @@ def apply_vae_scale_resid_rmsnorm_cute(
     *,
     out_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute ``x1 = x + a * scale`` and ``out_dtype`` ``rmsnorm(x1, w, eps)`` via 256-bit CuTe-DSL."""
+    """Compute ``x1 = x + a * scale`` and FP16 ``rmsnorm(x1, w, eps)`` via 256-bit CuTe-DSL."""
     if torch.is_grad_enabled() and any(t.requires_grad for t in (x, a, scale, weight)):
         raise ValueError(
             "MiniMax-H3 fused Video VAE scaled-residual RMSNorm does not support autograd"
         )
     target_dtype = a.dtype if out_dtype is None else out_dtype
-    if target_dtype not in (torch.float16, torch.bfloat16):
-        raise ValueError(f"Unsupported out_dtype={target_dtype}; expected fp16 or bf16")
+    if target_dtype != torch.float16:
+        raise ValueError(f"Unsupported out_dtype={target_dtype}; expected fp16")
     return torch.ops.trtllm.minimax_h3_v2_vae_scale_resid_rmsnorm_cute_u2(
-        x, a, scale, weight, float(eps), target_dtype == torch.bfloat16
+        x, a, scale, weight, float(eps)
     )
 
 
@@ -1299,19 +1216,10 @@ def _vae_scale_resid_add_op(
     a: torch.Tensor,
     scale: torch.Tensor,
 ) -> torch.Tensor:
-    if not x.is_cuda or x.dtype not in (torch.float32, torch.float16, torch.bfloat16):
-        raise ValueError("x must be a CUDA FP32, FP16, or BF16 tensor")
-    if (
-        a.shape != x.shape
-        or a.device != x.device
-        or a.dtype
-        not in (
-            torch.float32,
-            torch.float16,
-            torch.bfloat16,
-        )
-    ):
-        raise ValueError("a must match x.shape and device with FP32, FP16, or BF16 dtype")
+    if not x.is_cuda or x.dtype not in (torch.float32, torch.float16):
+        raise ValueError("x must be a CUDA FP32 or FP16 tensor")
+    if a.shape != x.shape or a.device != x.device or a.dtype not in (torch.float32, torch.float16):
+        raise ValueError("a must match x.shape and device with FP32 or FP16 dtype")
     if scale.device != x.device or scale.ndim != 1 or scale.shape[0] != x.shape[-1]:
         raise ValueError("scale must be a 1D tensor matching x.shape[-1] on x.device")
     out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
@@ -1336,7 +1244,7 @@ def apply_vae_scale_resid_add(
 
 
 # =============================================================================
-# 5. Vectorized FP16/BF16 Triton SwiGLU (diffusers convention: second half is gate)
+# 5. Vectorized FP16 Triton SwiGLU (diffusers convention: second half is gate)
 # =============================================================================
 
 
@@ -1389,7 +1297,7 @@ def launch_vae_swiglu_fp16(
     rows_per_program: int = _DEFAULT_SWIGLU_ROWS_PER_PROG,
     num_warps: int = _DEFAULT_SWIGLU_NUM_WARPS,
 ) -> None:
-    """Launch vectorized FP16/BF16 Triton diffusers SwiGLU kernel."""
+    """Launch vectorized FP16 Triton diffusers SwiGLU kernel."""
     y_c = y.contiguous()
     two_n = y_c.shape[-1]
     half_n = two_n // 2
@@ -1421,8 +1329,8 @@ def launch_vae_swiglu_fp16(
     tags=(torch.Tag.needs_fixed_stride_order,),
 )
 def _vae_swiglu_fp16_op(y: torch.Tensor) -> torch.Tensor:
-    if not y.is_cuda or y.dtype not in (torch.float16, torch.bfloat16) or y.shape[-1] % 2 != 0:
-        raise ValueError("y must be a CUDA FP16/BF16 tensor with even last dimension")
+    if not y.is_cuda or y.dtype != torch.float16 or y.shape[-1] % 2 != 0:
+        raise ValueError("y must be a CUDA FP16 tensor with even last dimension")
     out_shape = (*y.shape[:-1], y.shape[-1] // 2)
     out = torch.empty(out_shape, dtype=y.dtype, device=y.device)
     launch_vae_swiglu_fp16(y, out)
@@ -1435,14 +1343,14 @@ def _(y: torch.Tensor) -> torch.Tensor:
 
 
 def apply_vae_swiglu_fp16(y: torch.Tensor) -> torch.Tensor:
-    """Apply vectorized FP16/BF16 diffusers SwiGLU ``a * silu(gate)`` to ``y`` ``[..., 2*I]``."""
+    """Apply vectorized FP16 diffusers SwiGLU ``a * silu(gate)`` to ``y`` ``[..., 2*I]``."""
     if torch.is_grad_enabled() and y.requires_grad:
         raise ValueError("MiniMax-H3 fused Video VAE SwiGLU does not support autograd")
     return torch.ops.trtllm.minimax_h3_v2_vae_swiglu_fp16_u2(y)
 
 
 # =============================================================================
-# 6. Fused Single-Pass Bit-Exact FP16/BF16 [B, 3, T, H, W] -> uint8 [B, T, H, W, 3]
+# 6. Fused Single-Pass Bit-Exact FP16 [B, 3, T, H, W] -> uint8 [B, T, H, W, 3]
 # =============================================================================
 
 _DEFAULT_PIXEL_UINT8_BLOCK_P = 1024
@@ -1492,7 +1400,7 @@ def _minimax_h3_vae_pixel_denorm_to_uint8_nhwc_kernel(
     s2,
     BLOCK_P: tl.constexpr,
 ):
-    """Single-pass bit-exact FP16/BF16 [B, 3, T, H, W] -> uint8 [B, T, H, W, 3]."""
+    """Single-pass bit-exact FP16 [B, 3, T, H, W] -> uint8 [B, T, H, W, 3]."""
     pid_p = tl.program_id(0).to(tl.int64)
     pid_b = tl.program_id(1).to(tl.int64)
     offs = pid_p * BLOCK_P + tl.arange(0, BLOCK_P).to(tl.int64)
@@ -1526,7 +1434,7 @@ def launch_vae_pixel_denorm_to_uint8_nhwc(
     block_p: int = _DEFAULT_PIXEL_UINT8_BLOCK_P,
     num_warps: int = _DEFAULT_PIXEL_UINT8_NUM_WARPS,
 ) -> None:
-    """Launch fused single-pass FP16/BF16 [B, 3, T, H, W] -> uint8 [B, T, H, W, 3] kernel.
+    """Launch fused single-pass FP16 [B, 3, T, H, W] -> uint8 [B, T, H, W, 3] kernel.
 
     Zero-copy fast path accepts both contiguous tensors and ``T``-sliced views (e.g.
     ``dec[:, :, :-pad_frames]``) where ``(T, H, W)`` remain densely packed per channel plane.
@@ -1580,13 +1488,8 @@ def _vae_pixel_denorm_to_uint8_nhwc_op(
     s1: float,
     s2: float,
 ) -> torch.Tensor:
-    if (
-        not video.is_cuda
-        or video.dtype not in (torch.float16, torch.bfloat16)
-        or video.ndim != 5
-        or video.shape[1] != 3
-    ):
-        raise ValueError("video must be a CUDA FP16/BF16 tensor of shape [B, 3, T, H, W]")
+    if not video.is_cuda or video.dtype != torch.float16 or video.ndim != 5 or video.shape[1] != 3:
+        raise ValueError("video must be a CUDA FP16 tensor of shape [B, 3, T, H, W]")
     bsz, _, frames, h, w = video.shape
     out = torch.empty((bsz, frames, h, w, 3), dtype=torch.uint8, device=video.device)
     launch_vae_pixel_denorm_to_uint8_nhwc(video, out, m0, m1, m2, s0, s1, s2)
@@ -1612,7 +1515,7 @@ def apply_vae_pixel_denorm_to_uint8_nhwc(
     pixel_mean: tuple[float, float, float],
     pixel_std: tuple[float, float, float],
 ) -> torch.Tensor:
-    """Single-pass bit-exact FP16/BF16 [B, 3, T, H, W] -> uint8 [B, T, H, W, 3] denorm+quantize."""
+    """Single-pass bit-exact FP16 [B, 3, T, H, W] -> uint8 [B, T, H, W, 3] denorm+quantize."""
     if torch.is_grad_enabled() and video.requires_grad:
         raise ValueError("MiniMax-H3 fused Video VAE pixel denorm does not support autograd")
     return torch.ops.trtllm.minimax_h3_v2_vae_pixel_denorm_to_uint8_nhwc_u2(
@@ -2150,12 +2053,9 @@ def launch_vae_fused_stitch_clip(
         tw_a_c = t_w_a.contiguous()
         tw_b_c = t_w_b.contiguous()
 
-    if local_c.dtype == torch.bfloat16:
-        out_tl_dtype = tl.bfloat16
-    elif local_c.dtype == torch.float16:
-        out_tl_dtype = tl.float16
-    else:
-        raise ValueError(f"Unsupported stitch tile dtype {local_c.dtype}; expected fp16 or bf16")
+    if local_c.dtype != torch.float16:
+        raise ValueError(f"Unsupported stitch tile dtype {local_c.dtype}; expected fp16")
+    out_tl_dtype = tl.float16
 
     grid = (plan.num_x_blocks, plan.num_y_blocks, batch * n_active)
     _minimax_h3_vae_fused_stitch_clip_kernel[grid](

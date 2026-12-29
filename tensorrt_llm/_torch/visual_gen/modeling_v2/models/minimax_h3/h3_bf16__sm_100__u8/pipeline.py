@@ -549,7 +549,7 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
         return broadcast_tensor_from_rank0(tensor, rank=self.rank, device=self.device, dtype=dtype)
 
     def _get_r5_meta_buffers(self) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return reusable (device, pinned-host) 12-int64 metadata tensors for H3_R5_PRE_OPT."""
+        """Return reusable (device, pinned-host) 12-int64 pre-denoise metadata tensors."""
         if self._r5_meta_dev is None or self._r5_meta_dev.device != self.device:
             self._r5_meta_dev = torch.zeros(12, dtype=torch.int64, device=self.device)
         else:

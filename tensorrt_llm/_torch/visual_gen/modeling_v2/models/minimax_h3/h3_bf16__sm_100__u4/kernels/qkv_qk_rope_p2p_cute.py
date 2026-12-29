@@ -22,8 +22,6 @@ Epilogue and tile-scheduler design:
      drain each 32 KB head contiguously to one peer with zero straddling and zero prepack bloat.
 """
 
-import ctypes
-
 import torch
 import torch.distributed as dist
 
@@ -1244,17 +1242,7 @@ def _coordinate_qkv_p2p_compile(
     try:
         fn = compile_fn()
         local_ok = 1 if fn is not None else 0
-    except (
-        RuntimeError,
-        OSError,
-        ValueError,
-        TypeError,
-        AttributeError,
-        ImportError,
-        KeyError,
-        AssertionError,
-        ctypes.ArgumentError,
-    ) as exc:
+    except (ImportError, OSError, RuntimeError) as exc:
         logger.warning(
             f"H3QkvP2PCute compile failed locally (group={group_name!r}, key={shared_key}): {exc}"
         )

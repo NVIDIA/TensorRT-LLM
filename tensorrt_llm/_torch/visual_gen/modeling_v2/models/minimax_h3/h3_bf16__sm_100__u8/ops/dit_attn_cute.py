@@ -65,50 +65,10 @@ def pr24441_2cta_attn_enabled() -> bool:
     return bool(get_target_policy().default_pr24441_2cta_attn)
 
 
-def pr24441_ce_overlap_enabled() -> bool:
-    return True
-
-
-def pr24441_shared_certify_enabled() -> bool:
-    return True
-
-
-def pr24441_early_exit_enabled() -> bool:
-    return True
-
-
-def pr24441_adaptive_shift_enabled() -> bool:
-    return True
-
-
-def pr24441_ce_tail_heads() -> int:
-    return 2
-
-
-def r4_attn_p2p_epilogue_enabled() -> bool:
-    return True
-
-
-def r4_fused_qk_norm_v2_enabled() -> bool:
-    return True
-
-
 def resolve_ce_tail_heads(heads: int, *, tail_heads: int | None = None) -> int:
     if tail_heads is not None:
         return max(1, min(int(tail_heads), max(1, heads - 1)))
     return min(2, max(1, heads - 1))
-
-
-def pr24441_tail_split_mode() -> str:
-    return "auto"
-
-
-def pr24441_prewarm_enabled() -> bool:
-    return True
-
-
-def pr24441_runtime_weight_shift_enabled() -> bool:
-    return True
 
 
 def tail_split_rows(
@@ -120,7 +80,7 @@ def tail_split_rows(
     mode: str | None = None,
 ) -> int:
     """Return main-prefix row count to hand to 2-CTA ``dit_attn_cute``, or 0 for no split."""
-    eff_mode = pr24441_tail_split_mode() if mode is None else mode.strip().lower()
+    eff_mode = "auto" if mode is None else mode.strip().lower()
     if eff_mode in ("0", "false", "no", "off"):
         return 0
     tail = seq_q % CLUSTER_M
@@ -343,13 +303,9 @@ class H3DitAttnCuteCache:
         use_polynomial: bool | None = None,
         runtime_weight_shift: bool | None = None,
     ) -> None:
-        if not pr24441_prewarm_enabled():
-            return
         dev_idx = device.index if device.index is not None else torch.cuda.current_device()
         eff_legacy_apart = (
-            (ce_overlap and not pr24441_shared_certify_enabled())
-            if include_legacy_full_apart is None
-            else bool(include_legacy_full_apart)
+            False if include_legacy_full_apart is None else bool(include_legacy_full_apart)
         )
         eff_include_ragged = False if include_ragged is None else bool(include_ragged)
         eff_include_ragged_p2p = False if include_ragged_p2p is None else bool(include_ragged_p2p)
@@ -358,14 +314,8 @@ class H3DitAttnCuteCache:
             if include_r5_tail_p2p is None
             else bool(include_r5_tail_p2p)
         )
-        eff_include_fused = (
-            r4_fused_qk_norm_v2_enabled()
-            if include_fused_cert is None
-            else bool(include_fused_cert)
-        )
-        eff_include_p2p = (
-            r4_attn_p2p_epilogue_enabled() if include_p2p is None else bool(include_p2p)
-        )
+        eff_include_fused = True if include_fused_cert is None else bool(include_fused_cert)
+        eff_include_p2p = True if include_p2p is None else bool(include_p2p)
         eff_include_persist = (
             False if include_persistent_pass1 is None else bool(include_persistent_pass1)
         )
@@ -565,7 +515,7 @@ class H3DitAttnCuteCache:
     ) -> None:
         """Feature 1 Option A + Round-5 Symbolic Tail-Row Split writing directly to MNNVL P2P.
 
-        When ``H3_R5_TAIL_SPLIT=1`` and ``0 < eff_q % 512 <= 64`` (e.g. bike_repair=6, V00=24,
+        When tail split is active and ``0 < eff_q % 512 <= 64`` (e.g. bike_repair=6, V00=24,
         V03=5, V19=10; skipped on V11 where tail=510), the main 2-CTA CuTe-DSL P2P kernel covers
         ``[0, S_main)`` with ``pad_end = S_main`` (0 recompiles, saves 7 wasted clusters/rank) and
         the unified symbolic Triton split-KV P2P tail kernel writes exact FP32-reduced rows
@@ -696,9 +646,7 @@ class H3DitAttnCuteCache:
         ):
             return None
 
-        eff_shared = (
-            pr24441_shared_certify_enabled() if shared_certify is None else bool(shared_certify)
-        )
+        eff_shared = True if shared_certify is None else bool(shared_certify)
         self.maybe_prewarm(
             device=q.device,
             heads=heads,
@@ -947,7 +895,7 @@ class H3DitAttnCuteCache:
         """Round-5 Wave-Bounded Ragged 2-CTA attention with Direct-MNNVL P2P output epilogue.
 
         Preserves fused QK-norm v2 certification, exact Pass-2 online-max fallback, zero local
-        HBM O buffer, and clean stacking with ``H3_R5_TAIL_SPLIT`` (when ``plan.dit_2cta_tail_s_main > 0``).
+        HBM O buffer, and clean stacking with tail splitting (when ``plan.dit_2cta_tail_s_main > 0``).
         """
         b_r = plan.local_num_tasks
         s_kv = plan.valid_seq_len
@@ -1106,16 +1054,6 @@ __all__ = [
     "get_default_dit_attn_cute_cache",
     "h3_dit_attn_cute",
     "pr24441_2cta_attn_enabled",
-    "pr24441_adaptive_shift_enabled",
-    "pr24441_ce_overlap_enabled",
-    "pr24441_ce_tail_heads",
-    "pr24441_early_exit_enabled",
-    "pr24441_prewarm_enabled",
-    "pr24441_runtime_weight_shift_enabled",
-    "pr24441_shared_certify_enabled",
-    "pr24441_tail_split_mode",
-    "r4_attn_p2p_epilogue_enabled",
-    "r4_fused_qk_norm_v2_enabled",
     "r5_tail_split_main_rows",
     "reset_compile_stats",
     "resolve_ce_tail_heads",

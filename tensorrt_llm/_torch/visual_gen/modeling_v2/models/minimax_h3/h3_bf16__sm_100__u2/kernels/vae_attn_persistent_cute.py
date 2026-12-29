@@ -57,7 +57,7 @@ try:
     import cutlass
     import cutlass.cute as cute
     import tvm_ffi  # noqa: F401
-    from cutlass import BFloat16, Float16, Float32, Int32, Int64
+    from cutlass import Float16, Float32, Int32, Int64
     from cutlass._mlir.dialects import llvm
     from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
     from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
@@ -258,7 +258,6 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
 
         def __init__(
             self,
-            is_bf16: bool,
             *,
             persistent: bool = True,
             poly_mode: str = "v2_deg3",
@@ -269,8 +268,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
         ) -> None:
             if poly_mode != "v2_deg3":
                 raise ValueError(f"Unsupported poly_mode={poly_mode!r}")
-            self.is_bf16 = bool(is_bf16)
-            self.elem_ty = BFloat16 if is_bf16 else Float16
+            self.elem_ty = Float16
             self.persistent = bool(persistent)
             self.poly_mode = poly_mode
             self.fma_pairs = max(0, min(8, int(fma_pairs)))
@@ -1218,7 +1216,6 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
     def _get_compiled_persistent_attn(
         device: "torch.device",
         *,
-        is_bf16: bool,
         seq_len: int,
         heads: int,
         persistent: bool,
@@ -1232,7 +1229,6 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
         key = (
             dev_idx,
             num_sms,
-            bool(is_bf16),
             int(seq_len),
             int(heads),
             bool(persistent),
@@ -1245,22 +1241,20 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
         if fn is None:
             with torch.cuda.device(device), torch.inference_mode(False), torch.no_grad():
                 b_sym = cute.sym_int()
-                elem_ty = BFloat16 if is_bf16 else Float16
                 strides = (seq_len * heads * _ATTN_D, heads * _ATTN_D, _ATTN_D, 1)
                 q_f = make_fake_tensor(
-                    elem_ty, (b_sym, seq_len, heads, _ATTN_D), stride=strides, assumed_align=32
+                    Float16, (b_sym, seq_len, heads, _ATTN_D), stride=strides, assumed_align=32
                 )
                 k_f = make_fake_tensor(
-                    elem_ty, (b_sym, seq_len, heads, _ATTN_D), stride=strides, assumed_align=32
+                    Float16, (b_sym, seq_len, heads, _ATTN_D), stride=strides, assumed_align=32
                 )
                 v_f = make_fake_tensor(
-                    elem_ty, (b_sym, seq_len, heads, _ATTN_D), stride=strides, assumed_align=32
+                    Float16, (b_sym, seq_len, heads, _ATTN_D), stride=strides, assumed_align=32
                 )
                 o_f = make_fake_tensor(
-                    elem_ty, (b_sym, seq_len, heads, _ATTN_D), stride=strides, assumed_align=32
+                    Float16, (b_sym, seq_len, heads, _ATTN_D), stride=strides, assumed_align=32
                 )
                 runner = _VaeAttnPersistent1CtaRunner(
-                    is_bf16=is_bf16,
                     persistent=persistent,
                     poly_mode=poly_mode,
                     fma_pairs=fma_pairs,
@@ -1334,12 +1328,12 @@ def _vae_attn_persistent_cute_op(
         or q.shape != k.shape
         or q.shape != v.shape
         or q.shape[-1] != _ATTN_D
-        or q.dtype not in (torch.float16, torch.bfloat16)
+        or q.dtype != torch.float16
         or q.dtype != k.dtype
         or q.dtype != v.dtype
     ):
         raise ValueError(
-            "vae_attn_persistent_cute requires matching CUDA BSHD [B, S, H, 64] fp16/bf16 Q/K/V"
+            "vae_attn_persistent_cute requires matching CUDA BSHD [B, S, H, 64] fp16 Q/K/V"
         )
     _, seq_len, heads, _ = q.shape
     if seq_len <= 0 or not vae_attn_persistent_cute_available():
@@ -1353,7 +1347,6 @@ def _vae_attn_persistent_cute_op(
         out = torch.empty_like(q_c).clone()
     fn = _get_compiled_persistent_attn(
         q_c.device,
-        is_bf16=(q_c.dtype == torch.bfloat16),
         seq_len=seq_len,
         heads=heads,
         persistent=bool(persistent),

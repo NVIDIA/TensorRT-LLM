@@ -90,16 +90,9 @@ _DEFAULT_WORLD_SIZE = 4
 _DEFAULT_MIN_SPREAD = 0.015  # 1.5% minimum speed spread before shifting integer heads
 _DEFAULT_NEAR_MINIMAX_TOL = 0.025  # 2.5% near-minimax candidate band around c_min
 _DEFAULT_COST_PENALTY_ALPHA = 1.5  # head^2 weight per unit relative cost excess over c_min
-# disabled by default (falsified +496..+723 ms VF_BUBBLE_TRAP on 4xGB200); override via
-# Multi-rank hetero FMHA head balancing.
-_DEFAULT_MULTIRANK_POWER_WINDOW = False
-# 3.5% max 1-layer un-breathed cost excursion for multi-rank sibling tuples (strictly inside ~5-6% transient
-# SwPowerCap breather boost)
-_DEFAULT_MULTIRANK_TOL = 0.035
 # ~37 ms sliding window matching GB200 SwPowerCap averaging horizon for multi-rank barrier cost
 _DEFAULT_POWER_WINDOW_LAYERS = 3
 _DEFAULT_GEMM_BLEND_WEIGHT = 0.0  # Pure-FMHA speed ordering by default.
-# fraction of layers interleaved as uniform (14,14,14,14) via Bresenham; configurable via
 # Fraction of layers kept uniform.
 _DEFAULT_UNIFORM_LAYER_FRACTION = 0.0
 _DEFAULT_MAX_LOCAL_HEADS = 32  # upper bound supported by _UlyssesP2POutCute / QKV P2P scatter
@@ -259,30 +252,6 @@ def blend_fmha_gemm_times(
     ]
 
 
-def _bresenham_uniform_mask(num_layers: int, n_uniform: int) -> list[bool]:
-    """Return a deterministic boolean mask placing ``n_uniform`` uniform layers evenly across ``num_layers``.
-
-    Uses centered integer Bresenham error accumulation (initial error ``num_layers // 2``),
-    which guarantees ``sum(mask) == n_uniform`` for every ``0 <= n_uniform <= num_layers``
-    with maximally even spacing and zero endpoint clustering.
-    """
-    if num_layers <= 0:
-        return []
-    n_u = max(0, min(int(num_layers), int(n_uniform)))
-    if n_u == 0:
-        return [False] * num_layers
-    if n_u == num_layers:
-        return [True] * num_layers
-    mask = [False] * num_layers
-    err = num_layers // 2
-    for i in range(num_layers):
-        err += n_u
-        if err >= num_layers:
-            err -= num_layers
-            mask[i] = True
-    return mask
-
-
 def compute_hetero_fmha_schedule(
     per_rank_times_ms: Sequence[float],
     *,
@@ -296,8 +265,6 @@ def compute_hetero_fmha_schedule(
     cost_penalty_alpha: float = _DEFAULT_COST_PENALTY_ALPHA,
     min_heads: int = 1,
     max_heads: int = _DEFAULT_MAX_LOCAL_HEADS,
-    multirank_power_window: bool | None = None,
-    multirank_tol: float | None = None,
     deadband: float | None = None,  # kept for backward signature compatibility
 ) -> list[tuple[int, int, int, int]] | None:
     """Choose one feasible integer minimax tuple and repeat it on every layer.
@@ -369,74 +336,6 @@ def compute_hetero_fmha_schedule(
     # repeat it; no previous-node timing or physical-rank assignment is stored.
     best_h = min(tuples, key=lambda h: (_tuple_cost(h), _tuple_sorted_loads(h), h))
     return [best_h] * num_layers
-
-
-def compute_hetero_fmha_schedule_from_speeds(
-    per_rank_speeds: Sequence[float],
-    *,
-    uniform_layer_fraction: float = _DEFAULT_UNIFORM_LAYER_FRACTION,
-    num_layers: int = 50,
-    total_heads: int = NUM_HEADS,
-    min_spread: float = _DEFAULT_MIN_SPREAD,
-    near_minimax_tol: float = _DEFAULT_NEAR_MINIMAX_TOL,
-    cost_penalty_alpha: float = _DEFAULT_COST_PENALTY_ALPHA,
-    min_heads: int = 1,
-    multirank_power_window: bool | None = None,
-    multirank_tol: float | None = None,
-) -> list[tuple[int, int, int, int]] | None:
-    """Convenience wrapper accepting per-rank relative speeds (e.g., steady-state MHz)."""
-    if any(not math.isfinite(s) or s <= 0.0 for s in per_rank_speeds):
-        return None
-    times = [1.0 / float(s) for s in per_rank_speeds]
-    return compute_hetero_fmha_schedule(
-        times,
-        uniform_layer_fraction=uniform_layer_fraction,
-        num_layers=num_layers,
-        total_heads=total_heads,
-        min_spread=min_spread,
-        near_minimax_tol=near_minimax_tol,
-        cost_penalty_alpha=cost_penalty_alpha,
-        min_heads=min_heads,
-        multirank_power_window=multirank_power_window,
-        multirank_tol=multirank_tol,
-    )
-
-
-def _largest_remainder_apportion(
-    targets: Sequence[float],
-    total: int,
-    *,
-    min_val: int = 1,
-    max_val: int = _DEFAULT_MAX_LOCAL_HEADS,
-) -> tuple[int, int, int, int]:
-    """Apportion integer ``total`` across 4 ranks minimizing ``max_r |h_r - targets[r]|``."""
-    floors = [max(min_val, min(max_val, int(math.floor(t)))) for t in targets]
-    rem = int(total) - sum(floors)
-    if rem > 0:
-        order = sorted(
-            range(len(targets)),
-            key=lambda r: (targets[r] - floors[r], targets[r], -r),
-            reverse=True,
-        )
-        for r in order:
-            if rem <= 0:
-                break
-            if floors[r] < max_val:
-                floors[r] += 1
-                rem -= 1
-    elif rem < 0:
-        order = sorted(
-            range(len(targets)),
-            key=lambda r: (floors[r] - targets[r], -targets[r], r),
-            reverse=True,
-        )
-        for r in order:
-            if rem >= 0:
-                break
-            if floors[r] > min_val:
-                floors[r] -= 1
-                rem += 1
-    return (floors[0], floors[1], floors[2], floors[3])
 
 
 def build_runtime_fmha_plans_from_times(

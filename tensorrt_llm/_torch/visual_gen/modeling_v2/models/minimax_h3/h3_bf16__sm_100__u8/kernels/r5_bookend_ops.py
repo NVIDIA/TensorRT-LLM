@@ -101,5 +101,5 @@ def prewarm_r5_pre_pools(device: torch.device) -> dict[str, int]:
                 stats["fi_workspace_warmed"] = 0
             torch.cuda.synchronize(device)
     except (RuntimeError, OSError) as exc:
-        _TLLM_LOGGER.warning("H3_R5_PRE_OPT warmup pool pre-reservation skipped: %s", exc)
+        _TLLM_LOGGER.warning("Pre-denoise warmup pool pre-reservation skipped: %s", exc)
     return stats

@@ -43,7 +43,6 @@ class U8RuntimeState:
         # FMHA delegation runtime state
         self.calibrated_fmha_times: dict[Any, Any] = {}
         self.warmup_calibrated_fmha_groups: set[Any] = set()
-        self.hot_calibrated_fmha_groups: set[Any] = set()
         self.hot_fmha_recorder: Any = None
         self.fmha_last_exec_ctx: dict[Any, Any] = {}
         self.fmha_plan_cache: dict[Any, Any] = {}
@@ -65,9 +64,6 @@ class U8RuntimeState:
         self.pinned_cublaslt_min_m_cache: dict[Any, Any] = {}
         self.prewarmed_swiglu_banded_devices: set[Any] = set()
         self.prewarmed_asym_gemm_shapes: set[Any] = set()
-        self.joint_seg2_skew_us: dict[Any, Any] = {}
-        self.seg2_duty_scale: dict[Any, Any] = {}
-        self.seg2_head_counts: dict[Any, Any] = {}
 
         # cuBLASLt & linear runtime state
         self.cublaslt_handles: dict[int, ctypes.c_void_p] = {}
@@ -162,7 +158,6 @@ class U8RuntimeState:
         self.tail_prewarmed_devices.clear()
         self.calibrated_fmha_times.clear()
         self.warmup_calibrated_fmha_groups.clear()
-        self.hot_calibrated_fmha_groups.clear()
         self.hot_fmha_recorder = None
         self.fmha_last_exec_ctx.clear()
         self.fmha_plan_cache.clear()
@@ -182,9 +177,6 @@ class U8RuntimeState:
         self.pinned_cublaslt_min_m_cache.clear()
         self.prewarmed_swiglu_banded_devices.clear()
         self.prewarmed_asym_gemm_shapes.clear()
-        self.joint_seg2_skew_us.clear()
-        self.seg2_duty_scale.clear()
-        self.seg2_head_counts.clear()
         self.cublaslt_handles.clear()
         self.cublaslt_workspaces.clear()
         self.cublaslt_plan_cache.clear()

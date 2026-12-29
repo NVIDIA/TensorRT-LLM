@@ -1529,7 +1529,7 @@ def prewarm_out_scatter_cute_variant(
         else:
             _get_compiled_out_cute(device, h_start=eff_start, h_count=eff_count)
         return True
-    except (RuntimeError, OSError, ValueError, TypeError, AttributeError):
+    except (OSError, RuntimeError):
         return False
 
 

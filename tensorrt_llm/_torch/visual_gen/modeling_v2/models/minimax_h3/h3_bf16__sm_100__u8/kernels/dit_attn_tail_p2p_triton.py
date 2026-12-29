@@ -37,12 +37,6 @@ Architecture:
     ``forward_ragged_p2p`` (HND) with ZERO recompiles across all 5 locked sequence lengths,
     ZERO local HBM output buffer, and ZERO extra inter-GPU barriers.
 
-Env gates:
-  H3_R5_TAIL_SPLIT=0|1            Enable symbolic tail-row splitting inside forward_p2p /
-                                  forward_ragged_p2p (default 0).
-  H3_R5_TAIL_SPLIT_MAX_ROWS=64    Maximum tail rows ``eff_q % 512`` to split (default 64).
-  H3_R5_TAIL_KV_SPLITS=auto|<int> Number of KV splits per tail head/task (default auto =
-                                  ``min(32, max(1, num_sms // max(1, num_tasks)))``).
 """
 
 from __future__ import annotations

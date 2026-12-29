@@ -7,18 +7,15 @@
 
 SM100 Blackwell persistent warp-specialized 2-CTA CuTe-DSL FFN SwiGLU
 tcgen05 GEMM + fused SwiGLU epilogue in an opaque
-``torch.library.custom_op("trtllm::minimax_h3_v2_ffn_swiglu_cute_u1")`` safe for
+``torch.library.custom_op("trtllm::minimax_h3_v2_ffn_swiglu_cute_fast_u1")`` safe for
 ``torch.compile(fullgraph=True)``.
 
 Uses the certified single-kernel schedule ``w5_packed_tail_clc3``:
   - Preferred ``(4, 1)`` cluster with ``(2, 1)`` hardware fallback, ``nsub=2``,
     ``a_collector=True``, ``group_n=8``, ``clc_stages=3``.
   - Overlapped TMA C-store (``overlap_c=True``).
-  - Default ``ffn_swiglu_cute`` preserves stock BF16 pre-activation rounding and
-    3-iteration Newton-Raphson reciprocal (``round_preact_bf16=True, newton_iters=3``).
-  - Opt-in ``ffn_swiglu_cute_fast`` (used only by the SM100 BF16 u1 target) skips
-    redundant BF16 pre-rounding and uses 1 Newton-Raphson iteration
-    (``round_preact_bf16=False, newton_iters=1``).
+  - ``ffn_swiglu_cute_fast`` (SM100 BF16 u1 target) uses 1 Newton-Raphson iteration
+    without redundant BF16 pre-rounding (``round_preact_bf16=False, newton_iters=1``).
   - In-kernel packed dual-N L2-hot tail when ``0 < M % 512 <= 256`` (zero extra
     tail kernel launches, zero cold weight re-reads).
 
@@ -1262,22 +1259,6 @@ def _run_ffn_swiglu_cute(
 
 
 @torch.library.custom_op(
-    "trtllm::minimax_h3_v2_ffn_swiglu_cute_u1",
-    mutates_args=(),
-    device_types="cuda",
-    tags=(torch.Tag.needs_fixed_stride_order,),
-)
-def ffn_swiglu_cute(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    """Opaque custom op for H3 BF16 FFN Gate+Up+SwiGLU with stock epilogue arithmetic."""
-    return _run_ffn_swiglu_cute(x, weight, round_preact_bf16=True, newton_iters=3)
-
-
-@ffn_swiglu_cute.register_fake
-def _(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    return torch.empty((x.shape[0], weight.shape[0] // 2), dtype=x.dtype, device=x.device)
-
-
-@torch.library.custom_op(
     "trtllm::minimax_h3_v2_ffn_swiglu_cute_fast_u1",
     mutates_args=(),
     device_types="cuda",
@@ -1299,7 +1280,6 @@ __all__ = [
     "I_DIM",
     "K_DIM",
     "N_DIM",
-    "ffn_swiglu_cute",
     "ffn_swiglu_cute_available",
     "ffn_swiglu_cute_fast",
     "ffn_swiglu_cute_shape_ok",

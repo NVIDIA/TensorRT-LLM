@@ -426,9 +426,14 @@ def test_u4_sm100_cuda_ops_parity_against_reference() -> None:
     assert (u8_o.int() - u8_r.int()).abs().max().item() <= 1
 
     # 4. U4 DiT attention (14 heads per rank), VAE RMSNorm, KF D=64 SDPA, and VAE QKV+QK-Norm+RoPE
-    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u4.kernels.dit_attn_cute import (
-        can_use_dit_attn_cute,
-        run_dit_attn_cute,
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u4.kernels import (
+        dit_attn_cute as u4_dit_attn_k,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u4.kernels import (
+        vae_qkv_qk_rope_cute as u4_vae_qkv_k,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u4.kernels import (
+        vae_sdpa_kf_d64_cute as u4_vae_kf_k,
     )
 
     st_u4 = U4RuntimeState()
@@ -436,18 +441,20 @@ def test_u4_sm100_cuda_ops_parity_against_reference() -> None:
         dq = torch.randn(1, 2048, 14, 128, device=dev, dtype=torch.bfloat16) * 0.2
         dk = torch.randn(1, 2048, 14, 128, device=dev, dtype=torch.bfloat16) * 0.2
         dv = torch.randn(1, 2048, 14, 128, device=dev, dtype=torch.bfloat16) * 0.2
-        if can_use_dit_attn_cute(dq, dk, dv):
-            do = run_dit_attn_cute(dq, dk, dv)
-            dr = (
-                torch.nn.functional.scaled_dot_product_attention(
-                    dq.transpose(1, 2).float(),
-                    dk.transpose(1, 2).float(),
-                    dv.transpose(1, 2).float(),
-                )
-                .transpose(1, 2)
-                .to(torch.bfloat16)
+        assert u4_dit_attn_k.can_use_dit_attn_cute(dq, dk, dv)
+        u4_dit_attn_k._compiled.clear()
+        do = u4_dit_attn_k.run_dit_attn_cute(dq, dk, dv)
+        assert len(u4_dit_attn_k._compiled) > 0
+        dr = (
+            torch.nn.functional.scaled_dot_product_attention(
+                dq.transpose(1, 2).float(),
+                dk.transpose(1, 2).float(),
+                dv.transpose(1, 2).float(),
             )
-            torch.testing.assert_close(do, dr, atol=2.5e-2, rtol=2.5e-2)
+            .transpose(1, 2)
+            .to(torch.bfloat16)
+        )
+        torch.testing.assert_close(do, dr, atol=2.5e-2, rtol=2.5e-2)
 
         rx = torch.randn(1, 256, 2048, device=dev, dtype=torch.float32) * 0.2
         ra = torch.randn(1, 256, 2048, device=dev, dtype=torch.float16) * 0.2
@@ -459,27 +466,43 @@ def test_u4_sm100_cuda_ops_parity_against_reference() -> None:
         torch.testing.assert_close(x1_o, x1_r, atol=1e-3, rtol=1e-3)
         torch.testing.assert_close(m_o, m_r, atol=2e-2, rtol=2e-2)
 
-        if vae.h3_vae_attention_kf_d64.can_use(aq, ak, av):
-            vae.h3_vae_attention_kf_d64.is_valid(aq, ak, av)
-            torch.testing.assert_close(
-                vae.h3_vae_attention_kf_d64(aq, ak, av),
-                vae.h3_vae_attention_kf_d64.reference(aq, ak, av),
-                atol=2e-2,
-                rtol=2e-2,
-            )
+        assert vae.h3_vae_attention_kf_d64.can_use(aq, ak, av)
+        u4_vae_kf_k._KF_VAE_SDPA_COMPILED.clear()
+        vae.h3_vae_attention_kf_d64.is_valid(aq, ak, av)
+        torch.testing.assert_close(
+            vae.h3_vae_attention_kf_d64(aq, ak, av),
+            vae.h3_vae_attention_kf_d64.reference(aq, ak, av),
+            atol=2e-2,
+            rtol=2e-2,
+        )
+        assert len(u4_vae_kf_k._KF_VAE_SDPA_COMPILED) > 0
 
-        vqx = torch.randn(1, 256, 2048, device=dev, dtype=torch.float16) * 0.1
-        vqw = torch.randn(6144, 2048, device=dev, dtype=torch.float16) * 0.02
-        vqb = torch.randn(6144, device=dev, dtype=torch.float16) * 0.01
-        vang = torch.linspace(0.0, 1.0, 256 * 48, device=dev, dtype=torch.float32).view(1, 256, 48)
+        vqx = (
+            torch.randn(
+                1, vae.VAE_QKV_SEQ_LEN, vae.VAE_QKV_HIDDEN_DIM, device=dev, dtype=torch.float16
+            )
+            * 0.1
+        )
+        vqw = (
+            torch.randn(
+                vae.VAE_QKV_QKV_DIM, vae.VAE_QKV_HIDDEN_DIM, device=dev, dtype=torch.float16
+            )
+            * 0.02
+        )
+        vqb = torch.randn(vae.VAE_QKV_QKV_DIM, device=dev, dtype=torch.float16) * 0.01
+        vang = torch.linspace(
+            0.0, 1.0, vae.VAE_QKV_SEQ_LEN * vae.VAE_QKV_ROTARY_DIM, device=dev, dtype=torch.float32
+        ).view(1, vae.VAE_QKV_SEQ_LEN, vae.VAE_QKV_ROTARY_DIM)
         vcos, vsin = torch.cos(vang), torch.sin(vang)
-        if vae.h3_vae_qkv_qk_rope.can_use(
+        assert vae.h3_vae_qkv_qk_rope.can_use(
             enabled=True, weight_device=dev, hidden_states=vqx, rotary_emb=(vcos, vsin)
-        ):
-            vae.h3_vae_qkv_qk_rope.is_valid(vqx, vqw, vqb, vcos, vsin)
-            vq_o, vk_o, vv_o = vae.h3_vae_qkv_qk_rope(vqx, vqw, vqb, vcos, vsin)
-            vq_r, vk_r, vv_r = vae.h3_vae_qkv_qk_rope.reference(vqx, vqw, vqb, vcos, vsin)
-            torch.testing.assert_close(vq_o, vq_r, atol=3e-2, rtol=3e-2)
-            torch.testing.assert_close(vk_o, vk_r, atol=3e-2, rtol=3e-2)
-            torch.testing.assert_close(vv_o, vv_r, atol=3e-2, rtol=3e-2)
+        )
+        u4_vae_qkv_k._compiled.clear()
+        vae.h3_vae_qkv_qk_rope.is_valid(vqx, vqw, vqb, vcos, vsin)
+        vq_o, vk_o, vv_o = vae.h3_vae_qkv_qk_rope(vqx, vqw, vqb, vcos, vsin)
+        assert len(u4_vae_qkv_k._compiled) > 0
+        vq_r, vk_r, vv_r = vae.h3_vae_qkv_qk_rope.reference(vqx, vqw, vqb, vcos, vsin)
+        torch.testing.assert_close(vq_o, vq_r, atol=3e-2, rtol=3e-2)
+        torch.testing.assert_close(vk_o, vk_r, atol=3e-2, rtol=3e-2)
+        torch.testing.assert_close(vv_o, vv_r, atol=3e-2, rtol=3e-2)
     st_u4.cleanup()

@@ -756,7 +756,7 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
             self._cpp_runner_failed = False
             self._cpp_runner_error = None
             return runner
-        except (ImportError, RuntimeError, OSError, ValueError, TypeError) as exc:
+        except (ImportError, OSError, RuntimeError) as exc:
             self._cpp_runner_failed = True
             self._cpp_runner_error = f"{type(exc).__name__}: {exc}"
             if strict:

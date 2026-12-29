@@ -37,19 +37,10 @@ from ..ops.dit_attn_cute import (
     can_dispatch,
     dit_attn_cute_available,
     get_default_dit_attn_cute_cache,
-    pr24441_ce_overlap_enabled,
-    pr24441_ce_tail_heads,
-    r4_attn_p2p_epilogue_enabled,
-    r4_fused_qk_norm_v2_enabled,
     resolve_ce_tail_heads,
 )
 from ..runtime_state import ensure_u8_runtime_state, get_u8_runtime_state
-from .dit_attn_cute import (
-    get_warmup_pass2_active_blocks,
-    is_warmup_pass2_locked,
-    r5_bypass_pass2_blocks_enabled,
-    r5_ragged_inline_exact_enabled,
-)
+from .dit_attn_cute import get_warmup_pass2_active_blocks, is_warmup_pass2_locked
 from .fmha_delegation import (
     get_active_fmha_delegation_plan,
     hot_fmha_record_end,
@@ -462,99 +453,6 @@ def _launch_head_slice_scatter(
     )
 
 
-def simulate_ce_split_and_self_copy_cpu(
-    attn_out_per_rank: list[torch.Tensor],
-    shard_rows: tuple[int, ...],
-    head_counts: tuple[int, ...],
-    *,
-    ce_split_heads: int = 0,
-    tail_heads_default: int = 2,
-    sm_self_copy: bool = False,
-) -> tuple[list[torch.Tensor], dict[str, object]]:
-    """Bit-exact pure-CPU simulator for Feature 1 Option B (5+2 / 6+1 CE split + SM local self-copy).
-
-    Verifies that every peer's ``[M_p, 56, 128]`` output tensor (including tail zero-padding)
-    matches the monolithic reference regardless of split boundary, ``sm_self_copy``, or whole-head
-    counts ``H_r in {6, 7, 8}``, and reports exact CE DMA vs SM byte transfers.
-    """
-    world = len(shard_rows)
-    full_heads = sum(head_counts)
-    s_valid = int(attn_out_per_rank[0].shape[0])
-    peer_bufs = [
-        torch.full((int(m), full_heads, D), -99.0, dtype=torch.bfloat16) for m in shard_rows
-    ]
-    ce_bytes = 0
-    sm_self_bytes = 0
-    sm_tail_bytes = 0
-    head_offset = 0
-    for r in range(world):
-        h_r = int(head_counts[r])
-        src_r = attn_out_per_rank[r]
-        assert src_r.shape == (s_valid, h_r, D)
-        if ce_split_heads > 0 and h_r > 1:
-            first_h = min(int(ce_split_heads), h_r - 1)
-            tail_h = h_r - first_h
-        else:
-            tail_h = min(int(tail_heads_default), max(1, h_r - 1))
-            first_h = h_r - tail_h
-        plans = plan_peer_row_slices(shard_rows, s_valid, s_valid)
-        # Leading first_h heads: CE DMA for remote peers (and self iff not sm_self_copy).
-        for peer in ring_peer_order(r, world):
-            p = plans[peer]
-            if sm_self_copy and peer == r:
-                if p.main_rows > 0:
-                    peer_bufs[peer][
-                        p.main_dst_row : p.main_dst_row + p.main_rows,
-                        head_offset : head_offset + first_h,
-                        :,
-                    ] = src_r[p.main_src_row : p.main_src_row + p.main_rows, :first_h, :]
-                    sm_self_bytes += p.main_rows * first_h * D * 2
-                if p.pad_rows > 0:
-                    peer_bufs[peer][
-                        p.pad_dst_row : p.pad_dst_row + p.pad_rows,
-                        head_offset : head_offset + first_h,
-                        :,
-                    ] = 0
-            else:
-                if p.main_rows > 0:
-                    peer_bufs[peer][
-                        p.main_dst_row : p.main_dst_row + p.main_rows,
-                        head_offset : head_offset + first_h,
-                        :,
-                    ] = src_r[p.main_src_row : p.main_src_row + p.main_rows, :first_h, :]
-                    ce_bytes += p.main_rows * first_h * D * 2
-                if p.pad_rows > 0:
-                    peer_bufs[peer][
-                        p.pad_dst_row : p.pad_dst_row + p.pad_rows,
-                        head_offset : head_offset + first_h,
-                        :,
-                    ] = 0
-        # Trailing tail_h heads: SM scatter to all peers.
-        for peer in range(world):
-            p = plans[peer]
-            if p.main_rows > 0:
-                peer_bufs[peer][
-                    p.main_dst_row : p.main_dst_row + p.main_rows,
-                    head_offset + first_h : head_offset + h_r,
-                    :,
-                ] = src_r[p.main_src_row : p.main_src_row + p.main_rows, first_h:, :]
-                sm_tail_bytes += p.main_rows * tail_h * D * 2
-            if p.pad_rows > 0:
-                peer_bufs[peer][
-                    p.pad_dst_row : p.pad_dst_row + p.pad_rows,
-                    head_offset + first_h : head_offset + h_r,
-                    :,
-                ] = 0
-        head_offset += h_r
-    stats: dict[str, object] = {
-        "ce_bytes": ce_bytes,
-        "sm_self_bytes": sm_self_bytes,
-        "sm_tail_bytes": sm_tail_bytes,
-        "sm_self_copy": sm_self_copy,
-    }
-    return peer_bufs, stats
-
-
 def dit_attn_p2p_epilogue_forward(
     qt: torch.Tensor,
     kt: torch.Tensor,
@@ -931,13 +829,11 @@ def h3_ulysses_qkv_dit_attn_out_p2p(
     """Zero-recompile Ulysses-8 BF16 attention core .
 
     Dispatches cleanly to:
-      1. Round-5 Wave-Bounded Ragged Direct-MNNVL P2P Delegation (``H3_R5_RAGGED_P2P_DELEG=1``)
-         and/or static head-to-rank permutation (``H3_R5_HEAD_PERM``): keeps fused QK-norm v2,
-         direct-MNNVL P2P epilogue (zero local O buffer, zero extra barrier), Pass-2 certification,
-         and clean stacking with ``H3_R5_TAIL_SPLIT``.
-      2. Legacy Fix #3 delegated 2-CTA ragged attention (``H3_PR24441_DELEG_ENABLE=1``).
-      3. uniform 2-CTA attention with direct-MNNVL P2P epilogue + fused QK-norm v2 +
-         optional ``H3_R5_TAIL_SPLIT=1`` symbolic split-KV P2P tail kernel (0 recompiles).
+      1. Wave-bounded ragged direct-MNNVL P2P delegation and/or head permutation with fused
+         QK-norm v2, direct-MNNVL P2P epilogue, Pass-2 certification, and tail splitting.
+      2. Delegated 2-CTA ragged attention.
+      3. Uniform 2-CTA attention with direct-MNNVL P2P epilogue, fused QK-norm v2, and
+         symbolic split-KV P2P tail kernel.
       4. Automatic fallback to stock FlashInfer / SDPA for short sequences or non-SM100/103.
     """
     local_rows = x.shape[0]
@@ -954,20 +850,16 @@ def h3_ulysses_qkv_dit_attn_out_p2p(
         else _resolve_block_idx_from_weight(weight, eff_valid_seq)
     )
     r5_p2p_on = r5_ragged_p2p_deleg_enabled()
-    is_pass2_active_block = (
+    use_ragged_inline_exact = (
         r5_p2p_on
         and eff_block_idx >= 0
         and eff_block_idx in get_warmup_pass2_active_blocks(group_name, WORLD_SIZE)
-        and r5_bypass_pass2_blocks_enabled()
     )
-    use_ragged_inline_exact = is_pass2_active_block and r5_ragged_inline_exact_enabled()
-    bypass_deleg_for_pass2 = is_pass2_active_block and not use_ragged_inline_exact
 
     # --- Round-5 Ragged Direct-P2P Delegation / Head-Perm / Legacy Fix #3 Delegation ---
-    deleg_plan = None if bypass_deleg_for_pass2 else get_active_fmha_delegation_plan(group_name)
+    deleg_plan = get_active_fmha_delegation_plan(group_name)
     if (
-        not bypass_deleg_for_pass2
-        and (deleg_plan is None or deleg_plan.dit_2cta_table_all_dev is None)
+        (deleg_plan is None or deleg_plan.dit_2cta_table_all_dev is None)
         and eff_valid_seq >= MIN_DISPATCH_SEQ_LEN
         and scale_ok
         and dit_attn_cute_available(x.device)
@@ -981,7 +873,7 @@ def h3_ulysses_qkv_dit_attn_out_p2p(
                 num_heads=NUM_HEADS,
                 head_dim=HEAD_DIM,
                 group_name=group_name,
-                ce_tail_heads=pr24441_ce_tail_heads(),
+                ce_tail_heads=2,
             )
 
     if (
@@ -1013,7 +905,7 @@ def h3_ulysses_qkv_dit_attn_out_p2p(
             and deleg_plan.dit_2cta_p2p_table_dev is not None
             and deleg_plan.dit_2cta_p2p_total_clusters > 0
         )
-        use_r5_norm_v2 = use_r5_p2p and r4_fused_qk_norm_v2_enabled()
+        use_r5_norm_v2 = use_r5_p2p
         max_peer_rows = max(shard_rows) if shard_rows else 0
         max_out_bytes = max_peer_rows * NUM_HEADS * HEAD_DIM * 2
         req_qkv_bytes = deleg_plan.max_slot_bytes + (NORM_TRAILER_BYTES if use_r5_norm_v2 else 0)
@@ -1117,7 +1009,7 @@ def h3_ulysses_qkv_dit_attn_out_p2p(
         num_heads=NUM_HEADS,
         plan=None,
     )
-    use_fused_norm_v2 = r4_fused_qk_norm_v2_enabled()
+    use_fused_norm_v2 = True
     fused_partials = None
     rank_m_tiles = None
     r4_eligible = use_fused_norm_v2 and _QKV_CUTE_AVAILABLE
@@ -1209,68 +1101,65 @@ def h3_ulysses_qkv_dit_attn_out_p2p(
     vt = qkv[2][:, :eff_valid_seq, :, :]
 
     if can_dispatch(qt, kt, vt, scale=scale):
-        if r4_attn_p2p_epilogue_enabled():
-            hot_fmha_record_start(x.device)
-            recorded_p2p_end = [False]
+        hot_fmha_record_start(x.device)
+        recorded_p2p_end = [False]
 
-            def _end_p2p_timer() -> None:
-                if not recorded_p2p_end[0]:
-                    recorded_p2p_end[0] = True
-                    hot_fmha_record_end(x.device, exec_ctx)
+        def _end_p2p_timer() -> None:
+            if not recorded_p2p_end[0]:
+                recorded_p2p_end[0] = True
+                hot_fmha_record_end(x.device, exec_ctx)
 
-            record_pass2_warmup = (
-                r5_ragged_p2p_deleg_enabled()
-                and r5_bypass_pass2_blocks_enabled()
-                and eff_block_idx >= 0
-                and not is_warmup_pass2_locked(group_name, WORLD_SIZE)
-                and is_warmup_fmha_step_recording(x.device)
-            )
-            p2p_out = dit_attn_p2p_epilogue_forward(
-                qt,
-                kt,
-                vt,
-                group_name=group_name,
-                local_rows=local_rows,
-                world_size=WORLD_SIZE,
-                shard_rows=shard_rows,
-                global_head_offset=None,
-                full_heads=NUM_HEADS,
-                fused_norm_partials=fused_partials,
-                rank_m_tiles=rank_m_tiles,
-                on_before_barrier=_end_p2p_timer,
-                block_idx=eff_block_idx,
-                record_warmup_pass2=record_pass2_warmup,
-            )
-            if p2p_out is not None:
-                _end_p2p_timer()
-                return p2p_out
+        record_pass2_warmup = (
+            r5_ragged_p2p_deleg_enabled()
+            and eff_block_idx >= 0
+            and not is_warmup_pass2_locked(group_name, WORLD_SIZE)
+            and is_warmup_fmha_step_recording(x.device)
+        )
+        p2p_out = dit_attn_p2p_epilogue_forward(
+            qt,
+            kt,
+            vt,
+            group_name=group_name,
+            local_rows=local_rows,
+            world_size=WORLD_SIZE,
+            shard_rows=shard_rows,
+            global_head_offset=None,
+            full_heads=NUM_HEADS,
+            fused_norm_partials=fused_partials,
+            rank_m_tiles=rank_m_tiles,
+            on_before_barrier=_end_p2p_timer,
+            block_idx=eff_block_idx,
+            record_warmup_pass2=record_pass2_warmup,
+        )
+        if p2p_out is not None:
+            _end_p2p_timer()
+            return p2p_out
 
-        if pr24441_ce_overlap_enabled():
-            hot_fmha_record_start(x.device)
-            recorded_end = [False]
+        hot_fmha_record_start(x.device)
+        recorded_end = [False]
 
-            def _end_fmha_timer() -> None:
-                if not recorded_end[0]:
-                    recorded_end[0] = True
-                    hot_fmha_record_end(x.device, exec_ctx)
+        def _end_fmha_timer() -> None:
+            if not recorded_end[0]:
+                recorded_end[0] = True
+                hot_fmha_record_end(x.device, exec_ctx)
 
-            ce_out = dit_attn_ce_scatter_forward(
-                qt,
-                kt,
-                vt,
-                group_name=group_name,
-                local_rows=local_rows,
-                world_size=WORLD_SIZE,
-                shard_rows=shard_rows,
-                global_head_offset=None,
-                full_heads=NUM_HEADS,
-                fused_norm_partials=fused_partials,
-                rank_m_tiles=rank_m_tiles,
-                on_before_barrier=_end_fmha_timer,
-            )
-            if ce_out is not None:
-                _end_fmha_timer()
-                return ce_out
+        ce_out = dit_attn_ce_scatter_forward(
+            qt,
+            kt,
+            vt,
+            group_name=group_name,
+            local_rows=local_rows,
+            world_size=WORLD_SIZE,
+            shard_rows=shard_rows,
+            global_head_offset=None,
+            full_heads=NUM_HEADS,
+            fused_norm_partials=fused_partials,
+            rank_m_tiles=rank_m_tiles,
+            on_before_barrier=_end_fmha_timer,
+        )
+        if ce_out is not None:
+            _end_fmha_timer()
+            return ce_out
 
         cache = get_default_dit_attn_cute_cache()
         hot_fmha_record_start(x.device)
@@ -1389,30 +1278,28 @@ def h3_dit_attn_ce_out_p2p(
     kt = k[:, :eff_valid, :, :]
     vt = v[:, :eff_valid, :, :]
     if can_dispatch(qt, kt, vt, scale=scale):
-        if r4_attn_p2p_epilogue_enabled():
-            p2p_out = dit_attn_p2p_epilogue_forward(
-                qt,
-                kt,
-                vt,
-                group_name=group_name,
-                local_rows=local_rows,
-                world_size=world_size,
-                shard_rows=shard_rows,
-            )
-            if p2p_out is not None:
-                return _ensure_non_aliasing_out(p2p_out, q, k, v)
-        if pr24441_ce_overlap_enabled():
-            ce_out = dit_attn_ce_scatter_forward(
-                qt,
-                kt,
-                vt,
-                group_name=group_name,
-                local_rows=local_rows,
-                world_size=world_size,
-                shard_rows=shard_rows,
-            )
-            if ce_out is not None:
-                return _ensure_non_aliasing_out(ce_out, q, k, v)
+        p2p_out = dit_attn_p2p_epilogue_forward(
+            qt,
+            kt,
+            vt,
+            group_name=group_name,
+            local_rows=local_rows,
+            world_size=world_size,
+            shard_rows=shard_rows,
+        )
+        if p2p_out is not None:
+            return _ensure_non_aliasing_out(p2p_out, q, k, v)
+        ce_out = dit_attn_ce_scatter_forward(
+            qt,
+            kt,
+            vt,
+            group_name=group_name,
+            local_rows=local_rows,
+            world_size=world_size,
+            shard_rows=shard_rows,
+        )
+        if ce_out is not None:
+            return _ensure_non_aliasing_out(ce_out, q, k, v)
         out = get_default_dit_attn_cute_cache().forward(qt, kt, vt)
         return _ensure_non_aliasing_out(
             h3_ulysses_p2p_out(

@@ -38,7 +38,6 @@ N_QKV = 3 * HD  # 21504
 ROT = 96
 HALF_ROT = ROT // 2
 EPS = 1e-5
-DEBUG = False
 AB_STAGES = 6
 C_STAGES = 4  # output staging ring of (128, 32) subtiles
 
