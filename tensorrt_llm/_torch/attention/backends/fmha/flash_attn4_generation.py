@@ -111,6 +111,16 @@ def _mixed_min_kv(value: Optional[str]) -> int:
     return int(value) if value else 2048
 
 
+def _prefer_fa4_generation(metadata: TrtllmAttentionMetadata) -> bool:
+    if metadata.num_contexts == 0 or metadata.num_generations == 0:
+        return True
+    min_kv = _mixed_min_kv(os.environ.get(MIXED_MIN_KV_ENV))
+    if min_kv <= 0:
+        return True
+    total_kv = getattr(metadata, "host_total_kv_lens", None)
+    return total_kv is not None and int(total_kv[1]) >= min_kv * metadata.num_generations
+
+
 def _draft_enabled() -> bool:
     return os.environ.get(DRAFT_ENV, "1") != "0"
 
@@ -330,14 +340,23 @@ class FlashAttn4GenerationFmha(PhasedFmha):
                 return False
         return True
 
-    def serves_mixed_generation_rows(self, metadata: "TrtllmAttentionMetadata") -> bool:
-        min_kv = _mixed_min_kv(os.environ.get(MIXED_MIN_KV_ENV))
-        if min_kv <= 0:
+    @classmethod
+    def selection_cache_key(cls, metadata: "TrtllmAttentionMetadata") -> bool:
+        return _prefer_fa4_generation(metadata)
+
+    def _is_perf_favorable(
+        self,
+        q: torch.Tensor,
+        k: Optional[torch.Tensor],
+        v: Optional[torch.Tensor],
+        metadata: "TrtllmAttentionMetadata",
+        forward_args: AttentionForwardArgs,
+        *,
+        phase: Optional[FmhaPhase] = None,
+    ) -> bool:
+        if forward_args.attention_input_type != AttentionInputType.mixed:
             return True
-        total_kv = getattr(metadata, "host_total_kv_lens", None)
-        if total_kv is None or metadata.num_generations <= 0:
-            return False
-        return int(total_kv[1]) >= min_kv * metadata.num_generations
+        return _prefer_fa4_generation(metadata)
 
     def _pool_view(self, metadata: "TrtllmAttentionMetadata") -> torch.Tensor:
         manager = metadata.kv_cache_manager

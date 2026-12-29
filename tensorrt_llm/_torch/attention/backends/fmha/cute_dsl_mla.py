@@ -41,6 +41,19 @@ if TYPE_CHECKING:
     )
 
 
+# Minimum batch size per rank for faster FP8 KV decode with CuTe DSL.
+# Each entry uses (num_heads, seq_len_q) as its key.
+_PERF_MIN_BATCH_FP8 = {
+    (6, 1): 1,
+    (12, 1): 1,
+    (16, 2): 64,
+    (16, 4): 32,
+    (16, 8): 16,
+    (96, 1): 8,
+    (128, 1): 64,
+    (128, 2): 32,
+}
+
 # Per-request split-KV plan for the CuTe DSL MLA decode kernels. The kernel grid
 # carries the tactic's split_kv slots per request; the plan decides how many a
 # request uses this step from the batch's KV lengths (the kernel clamps it to
@@ -408,63 +421,44 @@ class CuteDslMlaFmha(PhasedFmha):
             logger.debug(f"CuTe DSL MLA FMHA does not support request: {reason}")
         return supported
 
-    @staticmethod
     def _is_perf_favorable(
-        num_heads: int,
-        batch_size: Optional[int],
-        seq_len_q: int,
-        kernel_dtype: Optional[torch.dtype],
-    ) -> tuple[bool, str]:
-        """Perf-only gate, separate from the correctness checks, split by the
-        kernel input dtype because the measured win regions differ.
+        self,
+        q: torch.Tensor,
+        k: Optional[torch.Tensor],
+        v: Optional[torch.Tensor],
+        metadata: "TrtllmAttentionMetadata",
+        forward_args: AttentionForwardArgs,
+        *,
+        phase: Optional[FmhaPhase] = None,
+    ) -> bool:
+        from tensorrt_llm._torch.autotuner import AutoTuner
 
-        fp8 KV: admit a (num_heads, seq_len_q) shape only above its measured
-        critical batch size (``_PERF_MIN_BATCH_FP8``); everything else falls
-        back to the next FMHA library.
-
-        bf16/fp16 KV: admit the measured Kimi K3 DEP/TEP head counts and the
-        existing 16-head path.
-
-        ``batch_size=None`` evaluates only the batch-size-independent
-        conditions (dtype, num_heads, seq_len_q) and skips the batch floor."""
-        _BF16_FP16_PERF_FAVORABLE_HEAD_COUNTS = (6, 12, 16, 96)
-        if kernel_dtype != torch.float8_e4m3fn:
-            if num_heads in _BF16_FP16_PERF_FAVORABLE_HEAD_COUNTS:
-                return True, ""
-            return False, (
-                f"CuTe DSL MLA decode on {kernel_dtype} KV is only enabled "
-                "for num_heads in "
-                f"{list(_BF16_FP16_PERF_FAVORABLE_HEAD_COUNTS)}, "
-                f"got num_heads={num_heads}."
+        num_heads = self.attn.num_heads
+        seq_len_q = q.shape[0] // metadata.num_generations
+        # Prefer CuTe DSL for exclusive pages and Helix shapes with limited kernel coverage.
+        if self._page_size_exclusive_to_cute_dsl(metadata):
+            return True
+        if metadata.helix_position_offsets is not None and (
+            seq_len_q > 1
+            or (
+                32 < num_heads < 64
+                and metadata.tokens_per_block != _FALLBACK_MLA_GENERATION_TOKENS_PER_BLOCK
             )
-        # Minimum per-rank decode batch size at which the CuteDSL kernel beats
-        # the default TRTLLM path on the FP8-KV path, keyed by
-        # (num_heads, seq_len_q).
-        _PERF_MIN_BATCH_FP8 = {
-            (6, 1): 1,
-            (12, 1): 1,
-            (16, 2): 64,
-            (16, 4): 32,
-            (16, 8): 16,
-            (96, 1): 8,
-            (128, 1): 64,
-            (128, 2): 32,
-        }
+        ):
+            return True
+        if metadata.num_contexts:
+            return False
+
+        if self._get_kernel_dtype(self.attn, q) != torch.float8_e4m3fn:
+            return num_heads in (6, 12, 16, 96)
+        # Wide FP8 verification groups pack multiple query tokens into 128-row tiles.
+        if 64 < num_heads < 128 and seq_len_q > 1:
+            return True
+
         min_batch = _PERF_MIN_BATCH_FP8.get((num_heads, seq_len_q))
-        if min_batch is None:
-            return False, (
-                f"CuTe DSL MLA decode is not a perf win for "
-                f"num_heads={num_heads}, seq_len_q={seq_len_q}; allowed "
-                f"(num_heads, seq_len_q): "
-                f"{sorted(_PERF_MIN_BATCH_FP8)}."
-            )
-        if batch_size is not None and batch_size < min_batch:
-            return False, (
-                f"CuTe DSL MLA decode wins for num_heads={num_heads}, "
-                f"seq_len_q={seq_len_q} only at batch_size >= {min_batch}; "
-                f"got batch_size={batch_size}."
-            )
-        return True, ""
+        return min_batch is not None and (
+            AutoTuner.get().is_tuning_mode or metadata.num_generations >= min_batch
+        )
 
     def _is_supported_with_reason(
         self,
@@ -478,25 +472,6 @@ class CuteDslMlaFmha(PhasedFmha):
         if meta.num_generations <= 0:
             return False, "CuTe DSL MLA FMHA only supports decode-only batches."
         seq_len_q = q.shape[0] // meta.num_generations
-        batch_size = meta.num_generations
-        helix_verify_group = seq_len_q > 1 and meta.helix_position_offsets is not None
-        # After earlier providers decline Helix, the remaining alternative is
-        # the fallback thop op; FlashInfer TRTLLM-Gen does not support Helix.
-        # Its TRTLLM-Gen generation pads 33 to 63 heads to a 64-row Q tile whose
-        # kernels exist only precompiled, for 32-token pages.
-        helix_decode_without_fallback_kernel = (
-            meta.helix_position_offsets is not None
-            and 32 < attn.num_heads < 64
-            and meta.tokens_per_block != _FALLBACK_MLA_GENERATION_TOKENS_PER_BLOCK
-        )
-        # Keep the mixed-batch performance restriction unless the generation
-        # sub-batch has no supported fallback. PhasedFmha slices generation
-        # lengths, and _run_mla_decode offsets the page table past contexts.
-        exclusive_page_size = self._page_size_exclusive_to_cute_dsl(meta)
-        if meta.num_contexts != 0 and not (
-            exclusive_page_size or helix_verify_group or helix_decode_without_fallback_kernel
-        ):
-            return False, "CuTe DSL MLA FMHA only supports decode-only batches."
         if meta.beam_width != 1:
             return False, f"Beam search is not supported, got beam_width={meta.beam_width}."
         # Linear-chain MTP / spec-decode (seq_len_q > 1) IS supported: the
@@ -531,46 +506,6 @@ class CuteDslMlaFmha(PhasedFmha):
                     f"got dtype={softmax_stats.dtype}, contiguous={softmax_stats.is_contiguous()}."
                 )
 
-        from tensorrt_llm._torch.autotuner import AutoTuner
-
-        # No later library supports a multi-token Helix verify group.
-        # Keep its correctness admission separate from the measured-win table;
-        # the metadata checks above and kernel can_implement below still apply.
-        # Other single-token Helix shapes retain the performance gate unless
-        # the fallback has no kernel for them.
-        # The same failure without Helix: an FP8-KV multi-token verify group
-        # (e.g. DSpark under attention DP, where every rank keeps all 96 heads)
-        # is not in the FP8 perf table, and on SM100/SM103 the next library is
-        # FlashInfer TRTLLM-Gen, which rejects these head counts. SM107 has no
-        # TRTLLM-Gen FMHA, so there the next library is the generic fallback,
-        # which is several times slower on these groups. The kernel packs
-        # (token, head) rows into 128-row M tiles, so any H <= 128 with a
-        # linear-chain causal verify is valid (can_implement below still has the
-        # final say).
-        fp8_wide_head_verify_group = (
-            64 < attn.num_heads < 128
-            and seq_len_q > 1
-            and meta.helix_position_offsets is None
-            and self._get_kernel_dtype(attn, q) == torch.float8_e4m3fn
-        )
-        # Single-token Helix decode without a fallback kernel is another
-        # coverage case kept out of the measured-win table; can_implement
-        # remains authoritative.
-        if not (
-            helix_verify_group
-            or fp8_wide_head_verify_group
-            or helix_decode_without_fallback_kernel
-            or exclusive_page_size
-        ):
-            # Perf gate (NOT a correctness limit).
-            favorable, reason = self._is_perf_favorable(
-                attn.num_heads,
-                None if AutoTuner.get().is_tuning_mode else batch_size,
-                seq_len_q,
-                self._get_kernel_dtype(attn, q),
-            )
-            if not favorable:
-                return False, reason
         if meta.kv_cache_manager is None:
             return False, "KV cache manager is required."
         if fwd.output is None:

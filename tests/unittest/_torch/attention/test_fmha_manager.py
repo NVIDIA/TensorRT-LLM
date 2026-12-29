@@ -339,6 +339,17 @@ def test_select_non_mla_fmha_uses_context_only_phased_implementation() -> None:
     ]
 
 
+def test_first_supported_library_wins_when_all_are_backups(monkeypatch: pytest.MonkeyPatch) -> None:
+    attn, manager = _make_manager()
+    first = FakePhasedFmha(attn, {FmhaPhase.CONTEXT}, "first", [])
+    second = FakeFmha(attn, "second", [])
+    manager.fmha_libs = [first, second]
+    monkeypatch.setattr(first, "_is_perf_favorable", lambda *args, phase: False)
+    monkeypatch.setattr(second, "_is_perf_favorable", lambda *args, phase: False)
+
+    assert _select_mixed(manager, attn, num_contexts=1, num_generations=0) is first
+
+
 def test_select_non_mla_fmha_preserves_registry_order() -> None:
     events: list[tuple] = []
     attn, manager = _make_manager()
@@ -421,6 +432,27 @@ def test_select_non_mla_fmha_requires_support_for_the_remaining_phase(phased: bo
     assert _select_mixed(manager, attn) is fallback
 
 
+@pytest.mark.parametrize("deferred", [FmhaPhase.CONTEXT, FmhaPhase.GENERATION])
+def test_mixed_batch_prefers_another_library_for_one_phase(
+    deferred: FmhaPhase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A whole-batch library can yield one phase and keep the other."""
+    attn, manager = _make_manager()
+    events: list[tuple] = []
+    first = _whole_batch_fake(attn, events)
+    second = _whole_batch_fake(attn, events)
+    monkeypatch.setattr(first, "_is_perf_favorable", lambda *args, phase: phase != deferred)
+    manager.fmha_libs = [first, second]
+
+    selected = _select_mixed(manager, attn)
+
+    assert isinstance(selected, CombinedFmha)
+    assert selected._get_context_impl() is (second if deferred == FmhaPhase.CONTEXT else first)
+    assert selected._get_generation_impl() is (
+        second if deferred == FmhaPhase.GENERATION else first
+    )
+
+
 @pytest.mark.parametrize("with_xqa", [True, False], ids=["xqa", "fa4-only"])
 def test_select_non_mla_fmha_follows_the_fa4_mixed_kv_threshold(
     with_xqa: bool, monkeypatch: pytest.MonkeyPatch
@@ -430,23 +462,14 @@ def test_select_non_mla_fmha_follows_the_fa4_mixed_kv_threshold(
         FlashAttn4GenerationFmha,
     )
 
-    class Fa4(FakePhasedFmha):
-        serves_mixed_generation_rows = FlashAttn4GenerationFmha.serves_mixed_generation_rows
-
-        def __init__(self, attn: FakeAttention) -> None:
-            super().__init__(attn, {FmhaPhase.GENERATION}, "fa4", events)
-
     monkeypatch.delenv(MIXED_MIN_KV_ENV, raising=False)
-    monkeypatch.setattr(fmha_registry, "INITIALIZED_FMHA_LIBS", set())
     events: list[tuple] = []
-    attn = FakeAttention()
-    manager = FmhaManager(attn, fmha_libs=[Fa4], use_fmha_libs_env=False)
-    fa4 = manager.fmha_libs[0]
+    attn, manager = _make_manager()
+    fa4 = FlashAttn4GenerationFmha(attn)
+    monkeypatch.setattr(fa4, "_is_supported", lambda *args, phase: phase == FmhaPhase.GENERATION)
     fmha_v2 = FakePhasedFmha(attn, {FmhaPhase.CONTEXT}, "fmha_v2", events)
     xqa = FakePhasedFmha(attn, {FmhaPhase.GENERATION}, "xqa", events)
-    manager.fmha_libs.append(fmha_v2)
-    if with_xqa:
-        manager.fmha_libs.append(xqa)
+    manager.fmha_libs = [fa4, fmha_v2, *([xqa] if with_xqa else [])]
 
     selected = []
     with patch.object(fmha_manager, "_is_fmha_cache_enabled", return_value=True):

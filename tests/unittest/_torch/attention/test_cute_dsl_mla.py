@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from fmha_test_utils import FakeAttention, FakeFmha
 
 from tensorrt_llm._torch.attention.backends.fmha.cute_dsl_mla import CuteDslMlaFmha
 from tensorrt_llm._torch.attention.backends.interface import (
@@ -122,13 +123,6 @@ def test_mla_decode_split_kv_workspace_rows_cover_every_bucket(num_heads: int) -
     )
 
 
-class _TrtllmGenStub:
-    """Stands in for FlashInfer TRTLLM-Gen, the next MLA library on SM100/SM103."""
-
-    def is_supported(self, *args, **kwargs) -> bool:
-        return True
-
-
 def _select_mla_generation_fmha(
     monkeypatch,
     *,
@@ -141,14 +135,11 @@ def _select_mla_generation_fmha(
     tokens_per_block: int = 64,
     kernel_supported: bool = True,
     num_contexts: int = 0,
-):
-    """Run FmhaManager._select_mla over [CuteDslMlaFmha, TRTLLM-Gen stub] on CPU."""
+    with_alternative: bool = True,
+) -> str | None:
+    """Select an MLA generation library on the CPU."""
     from tensorrt_llm._torch.attention.backends.fmha import cute_dsl_mla
     from tensorrt_llm._torch.attention.backends.fmha.manager import FmhaManager
-    from tensorrt_llm._torch.attention.backends.interface import (
-        AttentionForwardArgs,
-        AttentionInputType,
-    )
     from tensorrt_llm._torch.autotuner import AutoTuner
 
     monkeypatch.setattr(cute_dsl_mla, "get_sm_version", lambda: sm)
@@ -164,14 +155,16 @@ def _select_mla_generation_fmha(
         staticmethod(lambda *args, **kwargs: (kernel_supported, "")),
     )
 
+    class MlaAttention(FakeAttention):
+        layer_idx = 0
+
     num_tokens = batch_size * seq_len_q
-    attn = SimpleNamespace(
-        num_heads=num_heads,
-        has_fp8_kv_cache=fp8_kv,
-        kv_lora_rank=512,
-        qk_rope_head_dim=64,
-        layer_idx=0,
-    )
+    attn = MlaAttention()
+    attn.is_mla_enable = True
+    attn.num_heads = num_heads
+    attn.has_fp8_kv_cache = fp8_kv
+    attn.kv_lora_rank = 512
+    attn.qk_rope_head_dim = 64
     meta = SimpleNamespace(
         num_contexts=num_contexts,
         num_generations=batch_size,
@@ -195,12 +188,14 @@ def _select_mla_generation_fmha(
     )
     q = torch.empty(num_tokens, num_heads, 576, dtype=torch.bfloat16)
 
-    cute = CuteDslMlaFmha.__new__(CuteDslMlaFmha)
-    cute._attn_ref = lambda: attn
-    trtllm_gen = _TrtllmGenStub()
-    manager = FmhaManager.__new__(FmhaManager)
-    manager.fmha_libs = [cute, trtllm_gen]
-    selected = manager._select_mla(q, None, None, meta, fwd)
+    cute = CuteDslMlaFmha(attn)
+    manager = FmhaManager(attn, fmha_libs=[], use_fmha_libs_env=False)
+    manager.fmha_libs = [cute]
+    if with_alternative:
+        manager.fmha_libs.append(FakeFmha(attn, "trtllm_gen", []))
+    selected = manager._select_uncached(attn, q, None, None, meta, fwd)
+    if selected is None:
+        return None
     return "cute_dsl_mla" if selected is cute else "trtllm_gen"
 
 
@@ -266,11 +261,17 @@ def test_mla_generation_routes_verify_groups_to_supported_fmha(
     )
 
 
-def test_mla_generation_single_token_wide_head_fp8_below_perf_floor_falls_through(
-    monkeypatch,
+@pytest.mark.parametrize(
+    "with_alternative,kernel_supported,expected",
+    [(True, True, "trtllm_gen"), (False, True, "cute_dsl_mla"), (False, False, None)],
+)
+def test_mla_generation_below_perf_floor(
+    monkeypatch: pytest.MonkeyPatch,
+    with_alternative: bool,
+    kernel_supported: bool,
+    expected: str | None,
 ) -> None:
-    """Below its measured batch floor, single-token H=96 FP8 decode is not a
-    CuTe DSL perf win, so selection falls through to the next MLA library."""
+    """Below its batch floor, CuTe DSL remains a backup only if the kernel supports the call."""
     assert (
         _select_mla_generation_fmha(
             monkeypatch,
@@ -280,8 +281,10 @@ def test_mla_generation_single_token_wide_head_fp8_below_perf_floor_falls_throug
             fp8_kv=True,
             helix=False,
             batch_size=4,
+            with_alternative=with_alternative,
+            kernel_supported=kernel_supported,
         )
-        == "trtllm_gen"
+        == expected
     )
 
 
@@ -508,39 +511,37 @@ def test_decode_kv_lengths_keep_one_pointer_per_step(num_contexts: int) -> None:
 
 
 @pytest.mark.parametrize(
-    "num_contexts, num_generations, exclusive_page_size, admitted",
+    "page_size,batch_size,with_alternative,expected",
     [
-        (2, 4, True, True),
-        (2, 4, False, False),
-        (2, 0, True, False),
+        (128, 1, True, "cute_dsl_mla"),
+        (32, 1, True, "trtllm_gen"),
+        (32, 1, False, "cute_dsl_mla"),
+        (128, 0, False, None),
     ],
-    ids=["mixed_exclusive_page_size", "mixed_shared_page_size", "no_generations"],
 )
-def test_mixed_batch_gate_admits_only_page_sizes_exclusive_to_cute_dsl(
-    num_contexts: int, num_generations: int, exclusive_page_size: bool, admitted: bool
+def test_mixed_mla_generation_preference(
+    monkeypatch: pytest.MonkeyPatch,
+    page_size: int,
+    batch_size: int,
+    with_alternative: bool,
+    expected: str | None,
 ) -> None:
-    fmha = SimpleNamespace(_page_size_exclusive_to_cute_dsl=lambda meta: exclusive_page_size)
-    meta = SimpleNamespace(
-        num_contexts=num_contexts,
-        num_generations=num_generations,
-        beam_width=1,
-        helix_position_offsets=None,
-        # Stops the check right after the batch-shape gates.
-        kv_cache_manager=None,
+    """Shared page sizes let another library take generation in a mixed batch."""
+    assert (
+        _select_mla_generation_fmha(
+            monkeypatch,
+            sm=100,
+            num_heads=16,
+            seq_len_q=1,
+            fp8_kv=False,
+            helix=False,
+            batch_size=batch_size,
+            tokens_per_block=page_size,
+            num_contexts=1,
+            with_alternative=with_alternative,
+        )
+        == expected
     )
-    fwd = AttentionForwardArgs(attention_input_type=AttentionInputType.generation_only)
-    # 128 heads stay off the wide-head verify carve-outs; an exclusive page
-    # size also skips the perf gate.
-    attn = SimpleNamespace(num_heads=128)
-    q = torch.empty(max(num_generations, 1), 8)
-
-    supported, reason = CuteDslMlaFmha._is_supported_with_reason(fmha, q, attn, meta, fwd)
-
-    assert not supported
-    if admitted:
-        assert reason == "KV cache manager is required."
-    else:
-        assert reason == "CuTe DSL MLA FMHA only supports decode-only batches."
 
 
 @pytest.mark.parametrize(
@@ -555,7 +556,7 @@ def test_mixed_batch_gate_admits_only_page_sizes_exclusive_to_cute_dsl(
         (107, 64, DataType.NVFP4, (), False),
         (100, 256, DataType.FP8, (), False),
         (107, 256, DataType.NVFP4, (), False),
-        # FlashInfer TRTLLM-Gen reads the manager's extra page sizes.
+        # Native TRTLLM-Gen reads the manager's extra page sizes.
         (107, 128, DataType.FP8, (128,), False),
         (100, 128, DataType.NVFP4, (128,), False),
         # Earlier providers cannot supply a fallback after dispatch reaches CuTe DSL.
