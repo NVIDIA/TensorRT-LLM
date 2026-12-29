@@ -1668,7 +1668,10 @@ protected:
 private:
     void initializeUniqueTokens(VecTokens const& inputTokens)
     {
-        VecUniqueTokens uniqueTokens{inputTokens.size()};
+        auto const capacity = beamTokensCapacity(inputTokens.size(), mMaxNewTokens);
+        auto& uniqueTokens = mUniqueTokens.front();
+        uniqueTokens.reserve(capacity);
+        uniqueTokens.resize(inputTokens.size());
         if (mInputTokenExtraIds.has_value() && mInputTokenExtraIds.value())
         {
             if (mInputTokenExtraIds.value()->size() != inputTokens.size())
@@ -1690,7 +1693,13 @@ private:
                     return UniqueToken{inputToken, 0};
                 });
         }
-        mUniqueTokens = BeamUniqueTokens(mSamplingConfig.getBeamWidth(), uniqueTokens);
+
+        for (std::size_t beam = 1; beam < mUniqueTokens.size(); ++beam)
+        {
+            auto& beamUniqueTokens = mUniqueTokens[beam];
+            beamUniqueTokens.reserve(capacity);
+            beamUniqueTokens.assign(uniqueTokens.cbegin(), uniqueTokens.cend());
+        }
     }
 
     void adoptContextPhaseDraftTokens()
@@ -1747,13 +1756,10 @@ private:
         mLastTokens = inputTokens.empty() ? VecTokens(mSamplingConfig.getBeamWidth())
                                           : VecTokens(mSamplingConfig.getBeamWidth(), inputTokens.back());
 
+        mUniqueTokens.resize(mTokens.size());
         if (mTrackUniqueTokens)
         {
             initializeUniqueTokens(inputTokens);
-        }
-        else
-        {
-            mUniqueTokens = BeamUniqueTokens(mSamplingConfig.getBeamWidth());
         }
 
         // Init mEncoderUniqueTokens
