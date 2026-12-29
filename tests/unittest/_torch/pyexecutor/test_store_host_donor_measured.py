@@ -570,6 +570,9 @@ def test_a_measured_lend_needs_its_sockets_memory(tmp_path, logs):
     held = donor._auto_pass()  # a node budget is no room on the socket: retried
     assert held["amount"] == 0 and held["lend_failed"] and donor._auto_lent == 0
     donor._meminfo = meminfo
+    for _ in range(9):  # the first pass is over: a lend needs a slope again
+        donor._auto_sample()
+        clock.now += 30
     assert donor._auto_pass()["amount"] > 0
     donor.close()
 
@@ -590,16 +593,19 @@ def test_a_reused_pid_and_a_forked_child_do_not_keep_an_entry(tmp_path):
     # Seen from another PID namespace past its lifetime: kept while the lock is held.
     rewrite(ns="another-namespace", ts=0)
     read_end, write_end = os.pipe()
+    ready_read, ready_write = os.pipe()
     child = os.fork()
-    if child == 0:  # holds no copy of the owner's lock
-        os.close(write_end)
+    if child == 0:  # holds no copy of the owner's lock once forked
+        os.write(ready_write, b"1")
         os.read(read_end, 1)
         os._exit(0)
     try:
         os.close(read_end)
+        assert os.read(ready_read, 1) == b"1"
         assert "owner" in registry.units()
         os.close(shd.NodeRegistry._held.pop(registry._live_path(unit["live"])))
         assert "owner" not in registry.units()  # while the child still runs
     finally:
-        os.close(write_end)
+        for fd in (write_end, ready_read, ready_write):
+            os.close(fd)
         os.waitpid(child, 0)

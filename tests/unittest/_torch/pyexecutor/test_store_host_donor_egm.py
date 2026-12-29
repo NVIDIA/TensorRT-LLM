@@ -263,7 +263,7 @@ def test_measured_lend_counts_each_egm_segment(tmp_path):
     segments = []
     donor._meminfo, meminfo = (lambda _node: {}), donor._meminfo
     assert donor._auto_lend_egm_locked(0, 10 * GIB, segments) == 0  # no socket room: no setup
-    assert segments[0]["failures"][0]["error"] == "NUMA memory unreadable"
+    assert "memory is unreadable" in segments[0]["failures"][0]["error"]
     assert not donor._registrations
     donor._meminfo, segments = meminfo, []
     assert donor._auto_lend_egm_locked(0, 10 * GIB, segments) == 10 * GIB

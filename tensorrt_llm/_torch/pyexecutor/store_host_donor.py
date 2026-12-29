@@ -1298,9 +1298,9 @@ class NodeRegistry:
         """The process's start time (``/proc/<pid>/stat`` field 22), which tells a
         reused PID apart; None when unreadable."""
         try:
-            with open(f"/proc/{pid}/stat") as handle:
-                return handle.read().rsplit(")", 1)[1].split()[19]
-        except (OSError, IndexError):
+            with open(f"/proc/{pid}/stat", "rb") as handle:
+                return handle.read().rsplit(b")", 1)[1].split()[19].decode()
+        except (OSError, IndexError, UnicodeDecodeError):
             return None
 
     def _all_live(self) -> Dict[str, Dict[str, Any]]:
@@ -1802,6 +1802,7 @@ class StoreHostDonor:
         self._job_memory = job_memory if job_memory is not None else _default_job_memory
         self._node_lock_path = "" if node_lock is _DEFAULT_LOCK else node_lock
         self.measured = measured
+        self._measured_lending = False  # set while a measured pass allocates
         self._probes = replace(probes) if probes is not None else MeasuredProbes()
         if self._probes.registry_path == "":
             lock = node_lock_path()[0] if self._node_lock_path == "" else self._node_lock_path
@@ -1922,6 +1923,10 @@ class StoreHostDonor:
         kept = NODE_HEADROOM_BYTES + (self._socket_margin() + spare if auto else 0)
         info = self._meminfo(node)
         obtainable = node_obtainable_bytes(info)
+        if self._measured_lending and obtainable is None:  # a node budget is no socket room
+            raise _NoRoom(
+                f"{LOG_TAG}: NUMA node {node} memory is unreadable; holding a measured lend"
+            )
         if auto and obtainable is None:
             # An optional AUTO allocation needs the socket's room established.
             raise _NoRoom(
@@ -2881,7 +2886,6 @@ class StoreHostDonor:
         planned: int,
         auto: bool = False,
         on_lent: Optional[Callable[[int], None]] = None,
-        need_room: bool = False,
     ) -> Dict[str, Any]:
         """Lend ``planned`` bytes of EGM, starting on NUMA node ``home``, as one
         or more segments. Call with the node lock held.
@@ -2896,7 +2900,6 @@ class StoreHostDonor:
         by at most ``planned``.
 
         ``on_lent`` gets the bytes of each segment once it is registered.
-        ``need_room`` (measured lends) refuses a node whose memory is unreadable.
         Returns the summary that is also logged.
         """
         align = EGM_ALIGN
@@ -2920,9 +2923,6 @@ class StoreHostDonor:
                     break
                 size = planned - lent
                 room = self._egm_room(node, auto)
-                if room is None and need_room:
-                    refused.append({"numa_node": node, "error": "NUMA memory unreadable"})
-                    break
                 if room is not None:
                     size = min(size, room)
                 # `_resolve_late_auto` already split an AUTO share in whole
@@ -3477,12 +3477,14 @@ class StoreHostDonor:
                 segments.append({"numa_node": node, "bytes": 0, "obtainable": obtainable})
                 continue
             reg = _Registration(f"late_auto{self._auto_passes}", DonorShare(node, 0, size), size)
+            self._measured_lending = True
             try:
                 if base is not None:
                     self._mount_on_locked(base, reg)
                 else:
                     self._open_client_locked(reg)
             finally:
+                self._measured_lending = False
                 registered = reg in self._registrations
                 if registered:
                     self._auto_lent += reg.bytes
@@ -3503,9 +3505,13 @@ class StoreHostDonor:
             self._auto_lent += nbytes
             self._auto_put()
 
-        summary = self._lend_egm_locked(
-            f"late_auto{self._auto_passes}", node, size, on_lent=count, need_room=True
-        )
+        self._measured_lending = True
+        try:
+            summary = self._lend_egm_locked(
+                f"late_auto{self._auto_passes}", node, size, on_lent=count
+            )
+        finally:
+            self._measured_lending = False
         segments.extend(summary["segments"])
         if summary["lent"] < summary["planned"]:
             short = summary["planned"] - summary["lent"]

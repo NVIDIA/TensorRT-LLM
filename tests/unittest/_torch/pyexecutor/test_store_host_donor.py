@@ -1760,13 +1760,14 @@ def _creator():
 
 def test_late_registration_waits_for_traffic_only_on_a_disaggregated_context_server(monkeypatch):
     monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
-    for backend, role, waits in (
-        ("NIXL", "context", True),
-        ("NIXL", "generation", False),
-        (None, "context", False),
+    for backend, role, measured, waits in (
+        ("NIXL", "context", object(), True),
+        ("NIXL", "generation", object(), False),
+        (None, "context", object(), False),
+        ("NIXL", "context", None, None),  # a fixed or AUTO donor: no gate
     ):
         donor = SimpleNamespace(
-            measured=object(), wait_startup=lambda: None, late_delay_seconds=5.0
+            measured=measured, wait_startup=lambda: None, late_delay_seconds=5.0
         )
         llm_args = SimpleNamespace(
             cache_transceiver_config=SimpleNamespace(backend=backend),
@@ -1774,6 +1775,9 @@ def test_late_registration_waits_for_traffic_only_on_a_disaggregated_context_ser
         )
         executor = SimpleNamespace(llm_args=llm_args, num_fetch_requests=0)
         _creator()._register_store_host_donor_late(executor, donor, FakeDist(0, [None]))
+        if waits is None:
+            assert not hasattr(donor, "wait_traffic") and not hasattr(donor, "traffic_probe")
+            continue
         assert donor.wait_traffic is waits and donor.traffic_probe() is False
         executor.num_fetch_requests = 1
         assert donor.traffic_probe() is True
