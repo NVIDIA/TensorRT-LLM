@@ -1027,6 +1027,7 @@ def test_tpsum_lamport_preparation_failure(monkeypatch, failure):
     builds = []
     outputs = []
     retained = []
+    handles = [object() for _ in range(world)]
     monkeypatch.setattr(M._TEP_FINAR, "_retained_targets", retained)
     shared_slots: list = [None] * world
     vote_calls = []
@@ -1094,6 +1095,7 @@ def test_tpsum_lamport_preparation_failure(monkeypatch, failure):
             raise RuntimeError("wrapped transport failure") from MnnvlCollectiveError("failed")
         if failure == "rollback":
             raise MnnvlRollbackError("rollback failed")
+        kwargs["setup"].handle = handles[tl.rank]
         return _FakeOp()
 
     monkeypatch.setattr(M, "tep_tp_sum_build", build)
@@ -1165,6 +1167,8 @@ def test_tpsum_lamport_preparation_failure(monkeypatch, failure):
         else:
             assert all(isinstance(exc, RuntimeInitError) for _, exc in errors)
             assert len(retained) == world
+            if launched:
+                assert {setup.handle for setup in retained} == set(handles)
     assert sorted(op_calls) == (list(range(world)) if launched else [])
     if failure in ("post-launch", "bind"):
         assert [(r, v) for r, v in vote_calls if v == _UNSAFE] == [(2, _UNSAFE)]
