@@ -36,6 +36,7 @@ l0_b300:
   - unittest/_torch/speculative/test_dspark_tp1_argmax.py
   - unittest/_torch/speculative/test_dspark_markov_chain.py::test_sm103_markov_hop_replay
   - unittest/_torch/speculative/test_dspark_markov_chain.py::test_sm103_markov_hop_compact_proposal
+  - unittest/_torch/speculative/test_received_proposals.py
   - unittest/_torch/speculative/hw_agnostic/test_dspark_wkv_projection.py
   - unittest/_torch/moe/kernels/serial/decode/test_sm103_shared_fc2.py
   - unittest/_torch/moe/kernels/serial/decode/test_sm103_draft_moe.py

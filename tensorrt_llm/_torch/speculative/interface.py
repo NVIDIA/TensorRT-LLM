@@ -74,6 +74,7 @@ from .block_verification import block_verify, counter_uniforms
 from .fused_accept import (MAX_DRAFT_LEN, fused_strict_accept,
                            sample_and_strict_accept)
 from .greedy_argmax import greedy_argmax
+from .received_proposals import fixed_rows_onehot
 from .spec_tail_kernels import strict_accept
 from .target_logprobs import publish_target_logprobs
 from .vocab_parallel import (VocabParallelHead, VocabShardedLogits,
@@ -4556,14 +4557,9 @@ class SpecWorkerBase(nn.Module, ABC):
                 # Received IDs and unwritten suffixes are fixed proposals. Select
                 # them after vocabulary expansion because a submitted target ID
                 # can be absent from the draft vocabulary. Keep reusable rows intact.
-                positions = torch.arange(runtime_draft_len, device=device)
-                fixed = positions[None, :] >= prob_lens[:num_gens, None]
-                vocab = torch.arange(vocab_size,
-                                     dtype=torch.int32,
-                                     device=device)
-                full_draft_probs = torch.where(
-                    fixed.unsqueeze(-1),
-                    full_draft_tokens.unsqueeze(-1) == vocab, full_draft_probs)
+                full_draft_probs = fixed_rows_onehot(full_draft_probs,
+                                                     full_draft_tokens,
+                                                     prob_lens)
 
             # One entry per gen request.
             seed, offset = self._rng_state_per_request(
