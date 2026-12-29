@@ -175,6 +175,19 @@ def release_identity_rope_tables(*, include_active: bool = False) -> None:
     _IdentityRope.clear(include_active=include_active)
 
 
+def _register_identity_rope_teardown_hook() -> None:
+    from tensorrt_llm._torch.pyexecutor.py_executor import (
+        register_process_cache_release_hook,
+    )
+
+    register_process_cache_release_hook(
+        lambda: release_identity_rope_tables(include_active=True)
+    )
+
+
+_register_identity_rope_teardown_hook()
+
+
 def resolve_attention_quant_config(
     config: ModelConfig | None, layer_idx: int, projection: str
 ) -> QuantConfig:

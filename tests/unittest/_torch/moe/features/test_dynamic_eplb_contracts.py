@@ -794,16 +794,7 @@ def test_executor_terminal_cleanup_is_three_phase_and_stream_scoped(monkeypatch)
         shared_expert_module,
         SimpleNamespace(release_shared_activation_buffers=lambda: events.append(("shared_act",))),
     )
-    k3_mla_module = "tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.mla"
-    monkeypatch.setitem(
-        sys.modules,
-        k3_mla_module,
-        SimpleNamespace(
-            release_identity_rope_tables=lambda *, include_active=False: events.append(
-                ("k3_rope", include_active)
-            )
-        ),
-    )
+    process_hooks = [lambda: events.append(("k3_rope", True))]
     live_executors = [False]
     csa2_module_name = "tensorrt_llm._torch.attention.backends.sparse.csa2.module"
     monkeypatch.setitem(
@@ -824,6 +815,7 @@ def test_executor_terminal_cleanup_is_three_phase_and_stream_scoped(monkeypatch)
             "__package__": "tensorrt_llm._torch.pyexecutor",
             "sys": sys,
             "has_live_py_executors": lambda: live_executors[0],
+            "_PROCESS_CACHE_RELEASE_HOOKS": process_hooks,
         },
     )
 
