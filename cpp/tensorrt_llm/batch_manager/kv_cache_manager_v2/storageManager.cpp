@@ -509,9 +509,9 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     auto gpuSlotCounts = computeSlotCountForLevel(config.cacheTiers[kHotLevel], slotSizeLists, hotRatio, mHotMinSlots,
         gpuGranularity, _secondaryBudget(sparsePools, hostMemSizeGranularity(), mHostSparsePoolQuota), mFixedSlots,
         mNumLocalityDomains);
-    HostMemBackingOptions sparseHostOptions;
-    sparseHostOptions.allowRemoteNumaFallback = config.hostMemBacking.allowRemoteNumaFallback;
-    sparseHostOptions.numaNode = config.hostMemBacking.numaNode;
+    HostMemBackingOptions const sparseHostOptions{
+        .allowRemoteNumaFallback = config.hostMemBacking.allowRemoteNumaFallback,
+        .numaNode = config.hostMemBacking.numaNode};
     mLevels.emplace_back(lifeCycleGrouping(kHotLevel), kHotLevel, config.cacheTiers[kHotLevel], slotDescList(kHotLevel),
         gpuSlotCounts, mGpuPhysMemAllocator.get(), sparseHostOptions, mHostSparsePoolQuota);
     for (PoolGroupIndex pgIdx{0}; pgIdx < numPoolGroups(); ++pgIdx)

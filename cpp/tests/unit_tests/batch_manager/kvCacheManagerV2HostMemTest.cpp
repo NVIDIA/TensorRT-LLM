@@ -572,9 +572,7 @@ TEST(KvCacheManagerV2HostMemTest, StorageManagerPropagatesHostMemBackingToHotSpa
     // Multi-NUMA containers without CAP_SYS_NICE throw LogicError.
     bool strictSupported = false;
     {
-        HostMemBackingOptions probeOptions;
-        probeOptions.allowRemoteNumaFallback = false;
-        probeOptions.numaNode = 0;
+        HostMemBackingOptions const probeOptions{.allowRemoteNumaFallback = false, .numaNode = 0};
         try
         {
             HostMemBacking probe(HostMem::sizeGranularity(), probeOptions);

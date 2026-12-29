@@ -310,6 +310,24 @@ HostMemBacking::HostMemBacking(size_t vmSize, HostMemBackingOptions const& optio
     mAddr = hostMmap(mMapped);
     mSize = vmSize;
 
+    struct ReservationGuard
+    {
+        HostMemBacking* backing;
+
+        ~ReservationGuard() noexcept
+        {
+            if (backing != nullptr)
+            {
+                hostMunmap(backing->mAddr, backing->mMapped);
+                backing->mAddr = 0;
+                backing->mSize = 0;
+                backing->mMapped = 0;
+            }
+        }
+    };
+
+    ReservationGuard reservationGuard{this};
+
     //! Applied once over the whole mapping. Per-chunk page-mode advice would
     //! change VMA flags and split the mapping into one VMA per chunk.
     hostMadvisePageMode(mAddr, mSize, hostUseThp(options.useThp));
@@ -322,12 +340,10 @@ HostMemBacking::HostMemBacking(size_t vmSize, HostMemBackingOptions const& optio
     auto const [guardAddr, guardSize] = pagesCovering(mAddr, mSize);
     if (::mprotect(reinterpret_cast<void*>(guardAddr), guardSize, PROT_NONE) != 0)
     {
-        hostMunmap(mAddr, mMapped);
-        mAddr = 0;
-        mSize = 0;
-        mMapped = 0;
-        throw HostOOMError(std::string("mprotect(PROT_NONE) failed: ") + std::strerror(errno));
+        int const err = errno;
+        throw HostOOMError(std::string("mprotect(PROT_NONE) failed: ") + std::strerror(err));
     }
+    reservationGuard.backing = nullptr;
 }
 
 HostMemBacking::~HostMemBacking()

@@ -12,27 +12,46 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU-only unit tests for KVCM2 sparse host pool NUMA placement and auto-probe."""
+"""CPU-only unit tests for KVCM2 sparse host pool NUMA binding and init sync."""
 
 from __future__ import annotations
 
-import ctypes
-import errno
-import io
+import os
 import sys
 import types
-from dataclasses import dataclass, field
+from contextlib import ExitStack
 from typing import Any
 from unittest.mock import Mock, patch
 
 import pytest
+from test_common.interface_checks import mock_target
 
+from tensorrt_llm._torch.distributed.communicator import Distributed, ReduceOp
 from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kvcm2_mod
-from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+    KVCacheManagerV2,
+    Role,
+    _KVCacheManagerInitStatus,
+)
+from tensorrt_llm.bindings import DataType
+from tensorrt_llm.bindings.internal.batch_manager import CacheType
+from tensorrt_llm.llmapi.llm_args import KvCacheConfig, SparseKvCacheOffloadConfig
 from tensorrt_llm.mapping import Mapping
-from tensorrt_llm.runtime.kv_cache_manager_v2 import HostMemBackingConfig
+from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+    AttentionLayerConfig,
+    BufferConfig,
+    BufferId,
+    CacheTierConfig,
+    HostMemBackingConfig,
+    KVCacheManagerConfig,
+    LayerId,
+)
 
 pytestmark = pytest.mark.cpu_only
+
+_KVCM2_MODULE = "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2"
+_TOKENS_PER_BLOCK = 32
+_MAX_SEQ_LEN = 128
 
 
 def _patch_cuda_driver(
@@ -43,15 +62,15 @@ def _patch_cuda_driver(
     current_device: int = 0,
 ) -> None:
     """Install a lightweight ``cuda.bindings.driver`` stub without requiring a GPU."""
-    fake_driver = types.ModuleType("cuda.bindings.driver")
+    fake_driver: Any = types.ModuleType("cuda.bindings.driver")
     fake_driver.CUdevice_attribute = types.SimpleNamespace(CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID=123)
     fake_driver.CUresult = types.SimpleNamespace(CUDA_SUCCESS=0)
     fake_driver.cuDeviceGetAttribute = lambda attr, dev: (result, node)
 
-    fake_bindings = types.ModuleType("cuda.bindings")
+    fake_bindings: Any = types.ModuleType("cuda.bindings")
     fake_bindings.driver = fake_driver
 
-    fake_cuda = types.ModuleType("cuda")
+    fake_cuda: Any = types.ModuleType("cuda")
     fake_cuda.bindings = fake_bindings
 
     monkeypatch.setitem(sys.modules, "cuda", fake_cuda)
@@ -62,172 +81,264 @@ def _patch_cuda_driver(
 
 def _make_stub_manager(
     *,
-    sparse_offload: object | None,
     host_history_budget: int,
     any_rank_offloads_sparse_history: bool,
-    is_estimating_kv_cache: bool = False,
-) -> kvcm2_mod.KVCacheManagerV2:
+) -> KVCacheManagerV2:
     """Create an uninitialized ``KVCacheManagerV2`` with NUMA-resolution attributes set."""
-    manager = object.__new__(kvcm2_mod.KVCacheManagerV2)
-    manager._sparse_kv_offload = sparse_offload
+    manager = object.__new__(KVCacheManagerV2)
     manager._host_history_budget = host_history_budget
     manager._any_rank_offloads_sparse_history = any_rank_offloads_sparse_history
-    manager.is_estimating_kv_cache = is_estimating_kv_cache
     return manager
 
 
-@pytest.mark.parametrize(
-    ("content", "expected"),
-    [
-        ("0\n", False),
-        ("0-1\n", True),
-        ("0,2\n", True),
-        ("0-3\n", True),
-    ],
-)
-def test_host_has_multiple_numa_nodes_parses_sysfs(
-    monkeypatch: pytest.MonkeyPatch, content: str, expected: bool
-) -> None:
-    monkeypatch.setattr("builtins.open", lambda *_args, **_kwargs: io.StringIO(content))
-    assert kvcm2_mod._host_has_multiple_numa_nodes() is expected
+def _make_fake_impl() -> Mock:
+    fake_impl = Mock()
+    fake_impl.buffer_grouping = [[BufferId(LayerId(0), Role.KEY)]]
+    fake_impl.pool_group_descs = []
+    fake_impl.get_layer_group_id.side_effect = lambda _: 0
+    return fake_impl
 
 
-def test_host_has_multiple_numa_nodes_handles_missing_sysfs(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def _raise_oserror(*_args: Any, **_kwargs: Any) -> Any:
-        raise OSError("missing sysfs")
+def _construct_sparse_manager(
+    *,
+    kv_cache_config: KvCacheConfig,
+    mapping: Mapping,
+    host_history_budget: int,
+    create_impl_side_effect: Any = None,
+    fake_impl: Mock | None = None,
+    dist: Mock | None = None,
+    resolved_numa_node: int | None = None,
+    patch_numa_helper: bool = False,
+) -> tuple[KVCacheManagerV2, Mock, Mock | None]:
+    """Construct a real ``KVCacheManagerV2`` through ``__init__`` with CPU-only seams."""
+    layers = [
+        AttentionLayerConfig(layer_id=LayerId(0), buffers=[BufferConfig(role=Role.KEY, size=128)])
+    ]
+    impl = fake_impl if fake_impl is not None else _make_fake_impl()
 
-    monkeypatch.setattr("builtins.open", _raise_oserror)
-    assert kvcm2_mod._host_has_multiple_numa_nodes() is False
-
-
-def test_probe_mbind_mpol_bind_rejects_invalid_and_single_numa(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    ok, reason = kvcm2_mod._probe_mbind_mpol_bind(-1)
-    assert ok is False
-    assert reason is not None and "invalid NUMA node" in reason
-
-    monkeypatch.setattr(kvcm2_mod, "_host_has_multiple_numa_nodes", lambda: False)
-    ok, reason = kvcm2_mod._probe_mbind_mpol_bind(0)
-    assert ok is False
-    assert reason == "single-NUMA host"
-
-
-def test_probe_mbind_mpol_bind_handles_syscall_success_eperm_and_libnuma_bounds(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(kvcm2_mod, "_host_has_multiple_numa_nodes", lambda: True)
-
-    class _FakeLibc:
-        def __init__(self, rc: int, err: int) -> None:
-            self.calls = 0
-
-            def _syscall(*_args: Any) -> int:
-                self.calls += 1
-                ctypes.set_errno(err)
-                return rc
-
-            self.syscall = Mock(side_effect=_syscall)
-
-    class _FakeLibnuma:
-        def __init__(self, available: int = 0, max_node: int = 1) -> None:
-            self._available = available
-            self._max_node = max_node
-            self.numa_available = Mock(return_value=available)
-            self.numa_max_node = Mock(return_value=max_node)
-
-    # Multi-NUMA with permitted mbind succeeds.
-    ok_libc = _FakeLibc(rc=0, err=0)
-    ok_libnuma = _FakeLibnuma(available=0, max_node=1)
-    monkeypatch.setattr(
-        ctypes,
-        "CDLL",
-        lambda name, **_kw: ok_libc if name == "libc.so.6" else ok_libnuma,
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2._build_base_config"
     )
-    ok, reason = kvcm2_mod._probe_mbind_mpol_bind(1)
-    assert (ok, reason) == (True, None)
-    assert ok_libc.calls == 1
+    def build_base_config(
+        self: KVCacheManagerV2,
+        kv_cache_config: KvCacheConfig,
+        *,
+        tokens_per_block: int,
+        cache_tiers: list[CacheTierConfig],
+    ) -> KVCacheManagerConfig:
+        del self, kv_cache_config
+        return KVCacheManagerConfig(
+            tokens_per_block=tokens_per_block, cache_tiers=cache_tiers, layers=layers
+        )
 
-    # Missing CAP_SYS_NICE surfaces EPERM cleanly without raising.
-    eperm_libc = _FakeLibc(rc=-1, err=errno.EPERM)
-    monkeypatch.setattr(
-        ctypes,
-        "CDLL",
-        lambda name, **_kw: eperm_libc if name == "libc.so.6" else ok_libnuma,
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2._plan_host_history_budget"
     )
-    ok, reason = kvcm2_mod._probe_mbind_mpol_bind(0)
-    assert ok is False
-    assert reason is not None and f"errno {errno.EPERM}" in reason
-    assert eperm_libc.calls == 1
+    def plan_host_history_budget(
+        self: KVCacheManagerV2, kv_cache_config: KvCacheConfig, *, tokens_per_block: int
+    ) -> None:
+        del kv_cache_config, tokens_per_block
+        self._host_history_budget = host_history_budget
+        self._host_pinnable_bytes = float("inf")
 
-    # Node exceeding libnuma max_node is rejected before invoking mbind.
-    small_libnuma = _FakeLibnuma(available=0, max_node=1)
-    never_libc = _FakeLibc(rc=0, err=0)
-    monkeypatch.setattr(
-        ctypes,
-        "CDLL",
-        lambda name, **_kw: never_libc if name == "libc.so.6" else small_libnuma,
-    )
-    ok, reason = kvcm2_mod._probe_mbind_mpol_bind(3)
-    assert ok is False
-    assert reason is not None and "exceeds libnuma max node 1" in reason
-    assert never_libc.calls == 0
+    with ExitStack() as stack:
+        stack.enter_context(
+            patch.dict(os.environ, {"TRTLLM_KV_GUARD_PAGE": "", "TRTLLM_KV_FRESH_PAGE_FILL": ""})
+        )
+        stack.enter_context(patch(f"{_KVCM2_MODULE}.IndexMapper"))
+        if create_impl_side_effect is not None:
+            create_impl = stack.enter_context(
+                patch(f"{_KVCM2_MODULE}.KVCacheManagerPy", side_effect=create_impl_side_effect)
+            )
+        else:
+            create_impl = stack.enter_context(
+                patch(f"{_KVCM2_MODULE}.KVCacheManagerPy", return_value=impl)
+            )
+        stack.enter_context(patch.object(KVCacheManagerV2, "_build_base_config", build_base_config))
+        stack.enter_context(
+            patch.object(
+                KVCacheManagerV2,
+                "_build_cache_config",
+                mock_target(
+                    "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2._build_cache_config"
+                )(lambda self, config: config),
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                KVCacheManagerV2,
+                "get_num_available_tokens",
+                mock_target(
+                    "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2.get_num_available_tokens"
+                )(
+                    lambda self,
+                    *,
+                    token_num_upper_bound,
+                    batch_size=1,
+                    max_num_draft_tokens=0: _MAX_SEQ_LEN
+                ),
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                KVCacheManagerV2,
+                "_prepare_page_table_tensor",
+                mock_target(
+                    "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2._prepare_page_table_tensor"
+                )(lambda self, index_mapper_capacity: None),
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                KVCacheManagerV2,
+                "_log_kv_cache_pool_lifecycle_mapping",
+                mock_target(
+                    "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2._log_kv_cache_pool_lifecycle_mapping"
+                )(lambda self: None),
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                KVCacheManagerV2,
+                "_reserve_guard_page",
+                mock_target(
+                    "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2._reserve_guard_page"
+                )(lambda self: None),
+            )
+        )
+        stack.enter_context(
+            mock_target(
+                "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2._get_sparse_arena_bytes"
+            )(
+                patch.object(
+                    KVCacheManagerV2, "_get_sparse_arena_bytes", return_value=0, autospec=True
+                )
+            )
+        )
+        stack.enter_context(
+            mock_target(
+                "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2._get_sparse_batch_buffer_bytes"
+            )(
+                patch.object(
+                    KVCacheManagerV2,
+                    "_get_sparse_batch_buffer_bytes",
+                    return_value=(0, 0),
+                    autospec=True,
+                )
+            )
+        )
+        stack.enter_context(
+            patch.object(KVCacheManagerV2, "_plan_host_history_budget", plan_host_history_budget)
+        )
+        if dist is not None:
+            stack.enter_context(
+                patch.object(
+                    Distributed,
+                    "get",
+                    mock_target("tensorrt_llm._torch.distributed.communicator:Distributed.get")(
+                        staticmethod(lambda mapping: dist)
+                    ),
+                )
+            )
+        mock_numa: Mock | None = None
+        if patch_numa_helper:
+            mock_numa = stack.enter_context(
+                mock_target(
+                    "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:_host_tier_numa_node"
+                )(
+                    patch(
+                        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2._host_tier_numa_node",
+                        return_value=resolved_numa_node,
+                        autospec=True,
+                    )
+                )
+            )
+        manager = KVCacheManagerV2(
+            kv_cache_config,
+            CacheType.SELFKONLY,
+            num_layers=1,
+            num_kv_heads=1,
+            head_dim=1,
+            tokens_per_block=_TOKENS_PER_BLOCK,
+            max_seq_len=_MAX_SEQ_LEN,
+            max_batch_size=2,
+            mapping=mapping,
+            dtype=DataType.HALF,
+            vocab_size=16,
+            execution_stream=Mock(),
+            is_disagg=True,
+            sparse_kv_offload_config=SparseKvCacheOffloadConfig(),
+        )
+    return manager, create_impl, mock_numa
 
 
-def test_host_tier_numa_node_runs_pre_read_barrier_and_sums_heterogeneous_quotas(
+def test_host_tier_numa_node_sums_heterogeneous_quotas_and_zero_quota_peer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _patch_cuda_driver(monkeypatch, result=0, node=1)
-    monkeypatch.setattr(kvcm2_mod, "_local_host_identity", lambda: ("host-a", "boot-1"))
-
-    events: list[str] = []
-
-    def _fake_available(_node: int) -> int:
-        events.append("meminfo")
-        return 160 << 30
-
-    monkeypatch.setattr(kvcm2_mod, "_numa_node_available_bytes", _fake_available)
+    monkeypatch.setattr(
+        kvcm2_mod,
+        "_local_host_identity",
+        mock_target(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:_local_host_identity"
+        )(lambda: "boot-host-a"),
+    )
+    monkeypatch.setattr(
+        kvcm2_mod,
+        "_numa_node_available_bytes",
+        mock_target(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:_numa_node_available_bytes"
+        )(lambda node: 160 << 30),
+    )
 
     dist = Mock()
-
-    def _fake_allgather(val: Any) -> list[Any]:
-        if val == 0:
-            events.append("barrier")
-            return [0, 0]
-        events.append("gather_placements")
-        return [
-            (("host-a", "boot-1"), 1, 112 << 30),
-            (("host-a", "boot-1"), 1, 48 << 30),
-        ]
-
-    dist.allgather.side_effect = _fake_allgather
+    dist.allgather.side_effect = lambda _val: [
+        ("boot-host-a", 1, 112 << 30),
+        ("boot-host-a", 1, 48 << 30),
+    ]
     dist.allreduce.side_effect = lambda val, op: val
-    monkeypatch.setattr(kvcm2_mod.Distributed, "get", staticmethod(lambda _m: dist))
+    monkeypatch.setattr(
+        Distributed,
+        "get",
+        mock_target("tensorrt_llm._torch.distributed.communicator:Distributed.get")(
+            staticmethod(lambda mapping: dist)
+        ),
+    )
 
     mapping = Mapping(world_size=2, rank=1, tp_size=1, pp_size=2)
 
-    # 112 GiB + 48 GiB == 160 GiB fits exactly; barrier runs before meminfo read.
+    # 112 GiB + 48 GiB == 160 GiB fits exactly with a single placement allgather.
     assert kvcm2_mod._host_tier_numa_node(48 << 30, mapping) == 1
-    assert events == ["barrier", "meminfo", "gather_placements"]
+    assert dist.allgather.call_count == 1
+    assert dist.allreduce.call_count == 1
 
     # Heterogeneous failure: available (159 GiB) >= 48 GiB * 2, but < 112 GiB + 48 GiB.
-    monkeypatch.setattr(kvcm2_mod, "_numa_node_available_bytes", lambda _n: 159 << 30)
-    with pytest.raises(RuntimeError, match=str(159 << 30)):
+    monkeypatch.setattr(
+        kvcm2_mod,
+        "_numa_node_available_bytes",
+        mock_target(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:_numa_node_available_bytes"
+        )(lambda node: 159 << 30),
+    )
+    with pytest.raises(RuntimeError) as exc_info:
         kvcm2_mod._host_tier_numa_node(48 << 30, mapping)
+    err_msg = str(exc_info.value)
+    assert str(159 << 30) in err_msg
+    assert str(160 << 30) in err_msg
+    assert str(48 << 30) in err_msg
+    assert "host_cache_size" in err_msg
+    assert "host_history_size" in err_msg
 
     # Dense PP rank with quota == 0 still joins all collectives and returns None when peers pass.
     dist.allgather.reset_mock()
     dist.allreduce.reset_mock()
-    dist.allgather.side_effect = lambda val: (
-        [0, 0]
-        if val == 0
-        else [(("host-a", "boot-1"), 1, 112 << 30), (("host-a", "boot-1"), -1, 0)]
-    )
+    dist.allgather.side_effect = lambda _val: [
+        ("boot-host-a", 1, 112 << 30),
+        ("boot-host-a", -1, 0),
+    ]
     dist.allreduce.side_effect = lambda val, op: 0
     assert kvcm2_mod._host_tier_numa_node(0, mapping) is None
-    assert dist.allgather.call_count == 2
+    assert dist.allgather.call_count == 1
     assert dist.allreduce.call_count == 1
 
     # Dense PP rank with quota == 0 raises if a peer failed validation.
@@ -236,204 +347,252 @@ def test_host_tier_numa_node_runs_pre_read_barrier_and_sums_heterogeneous_quotas
         kvcm2_mod._host_tier_numa_node(0, mapping)
 
 
-def test_auto_sparse_host_numa_node_success_and_all_rank_fallbacks(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _patch_cuda_driver(monkeypatch, result=0, node=2)
-    monkeypatch.setattr(kvcm2_mod, "_local_host_identity", lambda: ("host-a", "boot-1"))
-    monkeypatch.setattr(kvcm2_mod, "_probe_mbind_mpol_bind", lambda _n: (True, None))
-
-    events: list[str] = []
-
-    def _fake_available(_node: int) -> int:
-        events.append("meminfo")
-        return 256 << 30
-
-    monkeypatch.setattr(kvcm2_mod, "_numa_node_available_bytes", _fake_available)
-
-    dist = Mock()
-
-    def _fake_allgather(val: Any) -> list[Any]:
-        if val == 0:
-            events.append("barrier")
-            return [0, 0]
-        events.append("gather_placements")
-        return [
-            (("host-a", "boot-1"), 2, 112 << 30),
-            (("host-a", "boot-1"), 2, 112 << 30),
-        ]
-
-    dist.allgather.side_effect = _fake_allgather
-    dist.allreduce.side_effect = lambda val, op: val
-    monkeypatch.setattr(kvcm2_mod.Distributed, "get", staticmethod(lambda _m: dist))
-
-    mapping = Mapping(world_size=2, rank=0, tp_size=2, pp_size=1)
-
-    # All checks pass: strict MPOL_BIND node is returned and barrier precedes meminfo.
-    assert kvcm2_mod._auto_sparse_host_numa_node(112 << 30, mapping) == 2
-    assert events == ["barrier", "meminfo", "gather_placements"]
-
-    # Peer fails (allreduce MAX returns 1): local rank falls back to None without raising.
-    dist.allreduce.side_effect = lambda _val, op: 1
-    assert kvcm2_mod._auto_sparse_host_numa_node(112 << 30, mapping) is None
-
-    # Insufficient NUMA memory: falls back to None without raising.
-    dist.allreduce.side_effect = lambda val, op: val
-    monkeypatch.setattr(kvcm2_mod, "_numa_node_available_bytes", lambda _n: 200 << 30)
-    assert kvcm2_mod._auto_sparse_host_numa_node(112 << 30, mapping) is None
-
-    # mbind(MPOL_BIND) probe failure (e.g. missing CAP_SYS_NICE): falls back to None.
-    monkeypatch.setattr(kvcm2_mod, "_numa_node_available_bytes", lambda _n: 256 << 30)
-    monkeypatch.setattr(
-        kvcm2_mod, "_probe_mbind_mpol_bind", lambda _n: (False, "mbind(MPOL_BIND) failed")
-    )
-    assert kvcm2_mod._auto_sparse_host_numa_node(112 << 30, mapping) is None
-
-    # GPU reports no host NUMA node: falls back to None.
-    monkeypatch.setattr(kvcm2_mod, "_probe_mbind_mpol_bind", lambda _n: (True, None))
-    _patch_cuda_driver(monkeypatch, result=0, node=-1)
-    assert kvcm2_mod._auto_sparse_host_numa_node(112 << 30, mapping) is None
-
-    # Heterogeneous PP dense rank (quota == 0): joins all collectives and does not fail peers.
-    dist.allgather.reset_mock()
-    dist.allreduce.reset_mock()
-    dist.allgather.side_effect = lambda val: (
-        [0, 0]
-        if val == 0
-        else [(("host-a", "boot-1"), 2, 112 << 30), (("host-a", "boot-1"), -1, 0)]
-    )
-    reduced_inputs: list[int] = []
-
-    def _record_reduce(val: int, op: Any) -> int:
-        reduced_inputs.append(val)
-        return val
-
-    dist.allreduce.side_effect = _record_reduce
-    assert kvcm2_mod._auto_sparse_host_numa_node(0, mapping) is None
-    assert dist.allgather.call_count == 2
-    assert reduced_inputs == [0]
-
-
 def test_resolve_host_tier_numa_node_explicit_bind_accounts_for_sparse_history() -> None:
-    mapping = Mapping(world_size=2, rank=0, tp_size=1, pp_size=2)
-    kv_cfg = KvCacheConfig(host_cache_bind_to_gpu_numa_node=True)
+    mapping = Mapping(world_size=2, rank=0, tp_size=2, pp_size=1)
+    kv_cfg_on = KvCacheConfig(host_cache_bind_to_gpu_numa_node=True)
+    kv_cfg_off = KvCacheConfig(host_cache_bind_to_gpu_numa_node=False)
 
     # Sparse-only (host_quota=0, sparse_hist=112 GiB).
     manager = _make_stub_manager(
-        sparse_offload=object(),
         host_history_budget=112 << 30,
         any_rank_offloads_sparse_history=True,
     )
-    with patch.object(kvcm2_mod, "_host_tier_numa_node", return_value=1) as mock_explicit:
-        assert manager._resolve_host_tier_numa_node(kv_cfg, host_quota=0, mapping=mapping) == 1
+    with mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:_host_tier_numa_node"
+    )(
+        patch(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2._host_tier_numa_node",
+            return_value=1,
+            autospec=True,
+        )
+    ) as mock_explicit:
+        assert manager._resolve_host_tier_numa_node(kv_cfg_on, host_quota=0, mapping=mapping) == 1
     mock_explicit.assert_called_once_with(112 << 30, mapping)
 
     # Cold host tier + sparse history combined (32 GiB + 112 GiB).
-    with patch.object(kvcm2_mod, "_host_tier_numa_node", return_value=0) as mock_explicit:
+    with mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:_host_tier_numa_node"
+    )(
+        patch(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2._host_tier_numa_node",
+            return_value=0,
+            autospec=True,
+        )
+    ) as mock_explicit:
         assert (
-            manager._resolve_host_tier_numa_node(kv_cfg, host_quota=32 << 30, mapping=mapping) == 0
+            manager._resolve_host_tier_numa_node(kv_cfg_on, host_quota=32 << 30, mapping=mapping)
+            == 0
         )
     mock_explicit.assert_called_once_with(144 << 30, mapping)
 
-    # Heterogeneous PP dense stage (local budget 0, peer has sparse history): still joins collective.
-    dense_stage = _make_stub_manager(
-        sparse_offload=object(),
+    # Rank with zero local sparse history still joins the collective when a peer offloads sparse.
+    zero_local = _make_stub_manager(
         host_history_budget=0,
         any_rank_offloads_sparse_history=True,
     )
-    with patch.object(kvcm2_mod, "_host_tier_numa_node", return_value=None) as mock_explicit:
+    with mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:_host_tier_numa_node"
+    )(
+        patch(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2._host_tier_numa_node",
+            return_value=None,
+            autospec=True,
+        )
+    ) as mock_explicit:
         assert (
-            dense_stage._resolve_host_tier_numa_node(kv_cfg, host_quota=0, mapping=mapping) is None
+            zero_local._resolve_host_tier_numa_node(kv_cfg_on, host_quota=0, mapping=mapping)
+            is None
         )
     mock_explicit.assert_called_once_with(0, mapping)
 
-
-def test_resolve_host_tier_numa_node_auto_probe_conditions_and_config_immutability() -> None:
-    mapping = Mapping(world_size=2, rank=0, tp_size=2, pp_size=1)
-    kv_cfg = KvCacheConfig(host_cache_bind_to_gpu_numa_node=False)
-
-    # Active sparse offload outside estimation triggers auto-probe without mutating kv_cfg.
-    manager = _make_stub_manager(
-        sparse_offload=object(),
-        host_history_budget=112 << 30,
-        any_rank_offloads_sparse_history=True,
-        is_estimating_kv_cache=False,
-    )
-    with (
-        patch.object(kvcm2_mod, "_host_tier_numa_node") as mock_explicit,
-        patch.object(kvcm2_mod, "_auto_sparse_host_numa_node", return_value=3) as mock_auto,
-    ):
-        assert (
-            manager._resolve_host_tier_numa_node(kv_cfg, host_quota=16 << 30, mapping=mapping) == 3
+    # Default flag (False) never binds strictly even when sparse offload is active.
+    with mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:_host_tier_numa_node"
+    )(
+        patch(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2._host_tier_numa_node",
+            return_value=1,
+            autospec=True,
         )
-    mock_explicit.assert_not_called()
-    mock_auto.assert_called_once_with(128 << 30, mapping)
-    assert kv_cfg.host_cache_bind_to_gpu_numa_node is False
-
-    # Estimation skips auto-probe.
-    estimating = _make_stub_manager(
-        sparse_offload=object(),
-        host_history_budget=112 << 30,
-        any_rank_offloads_sparse_history=True,
-        is_estimating_kv_cache=True,
-    )
-    with patch.object(kvcm2_mod, "_auto_sparse_host_numa_node") as mock_auto:
+    ) as mock_explicit:
         assert (
-            estimating._resolve_host_tier_numa_node(kv_cfg, host_quota=0, mapping=mapping) is None
-        )
-    mock_auto.assert_not_called()
-
-    # Dense mode (no sparse offload) with host_cache_bind_to_gpu_numa_node=False skips both paths.
-    dense = _make_stub_manager(
-        sparse_offload=None,
-        host_history_budget=0,
-        any_rank_offloads_sparse_history=False,
-        is_estimating_kv_cache=False,
-    )
-    with (
-        patch.object(kvcm2_mod, "_host_tier_numa_node") as mock_explicit,
-        patch.object(kvcm2_mod, "_auto_sparse_host_numa_node") as mock_auto,
-    ):
-        assert (
-            dense._resolve_host_tier_numa_node(kv_cfg, host_quota=64 << 30, mapping=mapping) is None
-        )
-    mock_explicit.assert_not_called()
-    mock_auto.assert_not_called()
-
-    # Heterogeneous PP dense stage still enters auto-probe collective when a peer offloads sparse.
-    pp_dense_stage = _make_stub_manager(
-        sparse_offload=object(),
-        host_history_budget=0,
-        any_rank_offloads_sparse_history=True,
-        is_estimating_kv_cache=False,
-    )
-    with patch.object(kvcm2_mod, "_auto_sparse_host_numa_node", return_value=None) as mock_auto:
-        assert (
-            pp_dense_stage._resolve_host_tier_numa_node(kv_cfg, host_quota=0, mapping=mapping)
+            manager._resolve_host_tier_numa_node(kv_cfg_off, host_quota=32 << 30, mapping=mapping)
             is None
         )
-    mock_auto.assert_called_once_with(0, mapping)
+    mock_explicit.assert_not_called()
+
+    # Explicit flag with neither host tier nor sparse history skips NUMA validation.
+    no_host = _make_stub_manager(
+        host_history_budget=0,
+        any_rank_offloads_sparse_history=False,
+    )
+    with mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:_host_tier_numa_node"
+    )(
+        patch(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2._host_tier_numa_node",
+            return_value=1,
+            autospec=True,
+        )
+    ) as mock_explicit:
+        assert (
+            no_host._resolve_host_tier_numa_node(kv_cfg_on, host_quota=0, mapping=mapping) is None
+        )
+    mock_explicit.assert_not_called()
 
 
 def test_apply_host_mem_backing_sets_strict_policy_only_when_resolved() -> None:
-    @dataclass(frozen=True)
-    class _DummyConfig:
-        host_mem_backing: HostMemBackingConfig = field(default_factory=HostMemBackingConfig)
-
     manager = _make_stub_manager(
-        sparse_offload=object(),
         host_history_budget=112 << 30,
         any_rank_offloads_sparse_history=True,
     )
-    base = _DummyConfig()
+    base = KVCacheManagerConfig(
+        tokens_per_block=_TOKENS_PER_BLOCK,
+        cache_tiers=[],
+        layers=[],
+        host_mem_backing=HostMemBackingConfig(),
+    )
 
     # Fallback (None) preserves default allow_remote_numa_fallback=True (MPOL_PREFERRED).
-    unchanged = manager._apply_host_mem_backing(base, None)  # type: ignore[arg-type]
+    unchanged = manager._apply_host_mem_backing(base, None)
     assert unchanged is base
     assert unchanged.host_mem_backing.numa_node is None
     assert unchanged.host_mem_backing.allow_remote_numa_fallback is True
 
     # Resolved node enforces strict MPOL_BIND on that node.
-    strict = manager._apply_host_mem_backing(base, 2)  # type: ignore[arg-type]
+    strict = manager._apply_host_mem_backing(base, 2)
     assert strict.host_mem_backing.numa_node == 2
     assert strict.host_mem_backing.allow_remote_numa_fallback is False
+
+
+@pytest.mark.parametrize(
+    ("host_cache_size", "expected_log"),
+    [
+        (0, "KV cache manager v2 sparse KV offload history bound to NUMA node 2"),
+        (
+            32 << 20,
+            "KV cache manager v2 host tier and sparse KV offload history bound to NUMA node 2",
+        ),
+    ],
+)
+def test_init_wires_explicit_numa_binding_for_sparse_offload(
+    host_cache_size: int,
+    expected_log: str,
+) -> None:
+    """Real ``__init__`` wires summed explicit NUMA binding and sparse-only init sync."""
+    mapping = Mapping(world_size=1, rank=0, tp_size=1, pp_size=1)
+    host_history_budget = 64 << 20
+    kv_cfg = KvCacheConfig(
+        max_gpu_total_bytes=16 << 20,
+        host_cache_size=host_cache_size,
+        host_cache_bind_to_gpu_numa_node=True,
+        enable_block_reuse=False,
+    )
+
+    with (
+        mock_target(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:_sync_kv_cache_manager_init_status"
+        )(
+            patch(
+                "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2._sync_kv_cache_manager_init_status",
+                side_effect=lambda local_status, mapping: local_status,
+                autospec=True,
+            )
+        ) as sync_init,
+        patch.object(kvcm2_mod.logger, "info") as info_log,
+    ):
+        manager, create_impl, mock_numa = _construct_sparse_manager(
+            kv_cache_config=kv_cfg,
+            mapping=mapping,
+            host_history_budget=host_history_budget,
+            resolved_numa_node=2,
+            patch_numa_helper=True,
+        )
+
+    assert mock_numa is not None
+    mock_numa.assert_called_once_with(host_cache_size + host_history_budget, mapping)
+    assert manager._any_rank_offloads_sparse_history is True
+    assert manager._donation_prefers_gpu_node is False
+
+    native_config: KVCacheManagerConfig = create_impl.call_args.args[0]
+    assert native_config.host_mem_backing.numa_node == 2
+    assert native_config.host_mem_backing.allow_remote_numa_fallback is False
+    sync_init.assert_called_once_with(_KVCacheManagerInitStatus.OK, mapping)
+    assert any(expected_log in str(call.args[0]) for call in info_log.call_args_list)
+
+
+def test_sparse_only_init_failure_aborts_all_ranks_and_shuts_down_peer() -> None:
+    """With host_cache_size=0 and sparse history, one rank's allocation error aborts peers."""
+    kv_cfg = KvCacheConfig(
+        max_gpu_total_bytes=16 << 20,
+        host_cache_size=0,
+        host_cache_bind_to_gpu_numa_node=False,
+        enable_block_reuse=False,
+    )
+    sparse_budget = 64 << 20
+
+    # Rank 0 has positive sparse history and fails native pool allocation.
+    rank0_mapping = Mapping(world_size=2, rank=0, tp_size=2, pp_size=1)
+    rank0_max_inputs: list[int] = []
+    rank0_dist = Mock()
+
+    def _rank0_allreduce(val: Any, op: Any) -> Any:
+        if op == ReduceOp.MAX:
+            rank0_max_inputs.append(int(val))
+            return int(val)
+        return val
+
+    rank0_dist.allreduce.side_effect = _rank0_allreduce
+
+    with pytest.raises(RuntimeError, match="sparse host alloc failed"):
+        _construct_sparse_manager(
+            kv_cache_config=kv_cfg,
+            mapping=rank0_mapping,
+            host_history_budget=sparse_budget,
+            create_impl_side_effect=RuntimeError("sparse host alloc failed"),
+            dist=rank0_dist,
+        )
+    # MAX calls: (1) offload config check (OK), (2) offload sizing (OK), (3) sync_init_status (ABORT).
+    assert rank0_max_inputs == [
+        int(_KVCacheManagerInitStatus.OK),
+        int(_KVCacheManagerInitStatus.OK),
+        int(_KVCacheManagerInitStatus.ABORT),
+    ]
+
+    # Rank 1 has zero local sparse history, succeeds locally, and must abort + shut down.
+    rank1_mapping = Mapping(world_size=2, rank=1, tp_size=2, pp_size=1)
+    rank1_max_inputs: list[int] = []
+    rank1_dist = Mock()
+
+    def _rank1_allreduce(val: Any, op: Any) -> Any:
+        if op == ReduceOp.MIN:
+            return sparse_budget if val == sys.maxsize else val
+        if op == ReduceOp.MAX:
+            rank1_max_inputs.append(int(val))
+            # Config check and sizing pass on all ranks (calls 1-2 -> OK);
+            # native pool allocation fails on rank 0 (call 3 -> ABORT).
+            return (
+                int(_KVCacheManagerInitStatus.OK)
+                if len(rank1_max_inputs) < 3
+                else int(_KVCacheManagerInitStatus.ABORT)
+            )
+        return val
+
+    rank1_dist.allreduce.side_effect = _rank1_allreduce
+    peer_impl = _make_fake_impl()
+
+    with pytest.raises(RuntimeError, match="failed on another rank"):
+        _construct_sparse_manager(
+            kv_cache_config=kv_cfg,
+            mapping=rank1_mapping,
+            host_history_budget=0,
+            fake_impl=peer_impl,
+            dist=rank1_dist,
+        )
+
+    assert rank1_max_inputs == [
+        int(_KVCacheManagerInitStatus.OK),
+        int(_KVCacheManagerInitStatus.OK),
+        int(_KVCacheManagerInitStatus.OK),
+    ]
+    peer_impl.shutdown.assert_called_once_with()

@@ -6644,6 +6644,8 @@ def test_automatic_host_tier_gets_what_offload_leaves(monkeypatch) -> None:
     _, host_tier = config.cache_tiers
     assert isinstance(host_tier, HostCacheTierConfig)
     assert host_tier.quota == int((10 << 20) * 0.8)
+    assert config.host_mem_backing.numa_node is None
+    assert config.host_mem_backing.allow_remote_numa_fallback is True
     assert not any("cache tier" in c.args[0] for c in warning.call_args_list)
 
 

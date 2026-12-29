@@ -1299,98 +1299,6 @@ def _numa_node_available_bytes(node: int) -> int:
     return fields["MemFree"] + fields["FilePages"] - fields["Shmem"]
 
 
-def _host_has_multiple_numa_nodes() -> bool:
-    """Return True when Linux sysfs reports more than one online NUMA node."""
-    try:
-        with open("/sys/devices/system/node/online", encoding="ascii") as online:
-            nodes = online.read().strip()
-    except OSError:
-        return False
-    return ("," in nodes) or ("-" in nodes)
-
-
-def _probe_mbind_mpol_bind(node: int) -> tuple[bool, Optional[str]]:
-    """Probe whether ``mbind(..., MPOL_BIND)`` on ``node`` succeeds in this process.
-
-    Allocates a temporary 1-page anonymous mapping without faulting physical pages.
-    Calls ``mbind(..., MPOL_BIND)`` to detect missing ``CAP_SYS_NICE``, libnuma,
-    or syscall support before ``HostMemBacking`` runs.
-    """
-    import ctypes
-    import mmap
-    import platform
-
-    if node < 0:
-        return False, f"invalid NUMA node {node}"
-    if not _host_has_multiple_numa_nodes():
-        return False, "single-NUMA host"
-
-    syscall_nr = {"aarch64": 235, "x86_64": 237}.get(platform.machine())
-    if syscall_nr is None:
-        return False, f"unsupported architecture {platform.machine()!r} for mbind syscall"
-
-    ulong_bits = ctypes.sizeof(ctypes.c_ulong) * 8
-    mask_words = max(16, (node // ulong_bits) + 1)
-    maxnode = mask_words * ulong_bits + 1
-    nodemask = (ctypes.c_ulong * mask_words)()
-    nodemask[node // ulong_bits] = 1 << (node % ulong_bits)
-    mpol_bind = 2
-
-    try:
-        libc = ctypes.CDLL("libc.so.6", use_errno=True)
-    except OSError as error:
-        return False, f"cannot load libc.so.6: {error}"
-
-    # HostMemBacking checks libnuma availability and node bounds before calling ::mbind().
-    # Probe libnuma too so strict binding is not requested when libnuma rejects it.
-    try:
-        libnuma = ctypes.CDLL("libnuma.so.1")
-    except OSError:
-        libnuma = None
-    if libnuma is not None:
-        libnuma.numa_available.restype = ctypes.c_int
-        libnuma.numa_max_node.restype = ctypes.c_int
-        if libnuma.numa_available() < 0:
-            return False, "libnuma reports NUMA unavailable"
-        max_node = libnuma.numa_max_node()
-        if max_node < 1:
-            return False, "libnuma reports single NUMA node"
-        if node > max_node:
-            return False, f"NUMA node {node} exceeds libnuma max node {max_node}"
-
-    libc.syscall.restype = ctypes.c_long
-    page_size = os.sysconf("SC_PAGE_SIZE")
-    try:
-        mapping = mmap.mmap(-1, page_size, prot=mmap.PROT_READ | mmap.PROT_WRITE)
-    except OSError as error:
-        return False, f"anonymous mmap probe failed: {error}"
-    buf = None
-    try:
-        buf = (ctypes.c_char * page_size).from_buffer(mapping)
-        addr = ctypes.addressof(buf)
-        ctypes.set_errno(0)
-        rc = libc.syscall(
-            ctypes.c_long(syscall_nr),
-            ctypes.c_void_p(addr),
-            ctypes.c_ulong(page_size),
-            ctypes.c_ulong(mpol_bind),
-            ctypes.byref(nodemask),
-            ctypes.c_ulong(maxnode),
-            ctypes.c_ulong(0),
-        )
-        err = ctypes.get_errno()
-    finally:
-        # Release the ctypes buffer view before closing the mmap.
-        # Python raises BufferError if an exported pointer still references the mapping.
-        if buf is not None:
-            del buf
-        mapping.close()
-
-    if rc != 0:
-        return False, f"mbind(MPOL_BIND) failed with errno {err} ({os.strerror(err)})"
-    return True, None
-
-
 def _donor_ranks(remote_config: Optional[RemoteCacheConfig]) -> Optional[frozenset[int]]:
     if remote_config is None or remote_config.donor is None or remote_config.donor.ranks is None:
         return None
@@ -1441,19 +1349,17 @@ def _count_unstarted_local_donors(
 
 
 def _host_tier_numa_node(quota: int, mapping: Mapping) -> Optional[int]:
-    """Return the GPU's host NUMA node once all ranks verify NUMA capacity.
+    """The GPU's host NUMA node, once every rank knows it can hold all host KV pools bound to it.
 
-    Synchronizes ranks before reading per-NUMA meminfo, gathers per-rank quotas,
-    and checks available memory against the total bytes bound to each node.
-    Returns ``None`` on a rank whose ``quota <= 0`` after participating in all
-    collectives so heterogeneous pipeline stages stay synchronized.
+    Readings precede the collective and allocations follow it, so no reading
+    includes a peer's allocation. Gathers per-rank quotas so co-located ranks
+    with heterogeneous budgets are summed accurately, and returns ``None`` on a
+    rank whose ``quota <= 0`` after participating in all collectives.
     """
     import socket
 
     from cuda.bindings import driver as cuda
 
-    if mapping.world_size > 1:
-        Distributed.get(mapping).allgather(0)
     node = -1
     problem = None
     available = 0
@@ -1496,9 +1402,11 @@ def _host_tier_numa_node(quota: int, mapping: Mapping) -> Optional[int]:
                 f"kv_cache_config.host_cache_bind_to_gpu_numa_node: NUMA node {node} of "
                 f"{socket.gethostname()} has {available} bytes available (after any memory already "
                 "taken on the node, such as a remote cache donation via "
-                f"remote_cache_config.donor.size), but {ranks_on_node} rank(s) bind "
-                f"{quota}-byte host cache tiers to it ({needed} bytes). "
-                "Lower kv_cache_config.host_cache_size or turn the field off."
+                f"remote_cache_config.donor.size), but {ranks_on_node} rank(s) bind {needed} "
+                f"bytes of host cache tiers and sparse KV offload history to it ({quota} on this "
+                "rank). Lower kv_cache_config.host_cache_size or "
+                "sparse_attention_config.kv_cache_offload_config.host_history_size, or turn the "
+                "field off."
             )
     failed = int(problem is not None)
     if mapping.world_size > 1:
@@ -1508,94 +1416,9 @@ def _host_tier_numa_node(quota: int, mapping: Mapping) -> Optional[int]:
     if failed:
         raise RuntimeError(
             "kv_cache_config.host_cache_bind_to_gpu_numa_node: another rank cannot bind its "
-            "host cache tier"
+            "host KV cache memory"
         )
     return int(node) if quota > 0 else None
-
-
-def _auto_sparse_host_numa_node(quota: int, mapping: Mapping) -> Optional[int]:
-    """Resolve the local GPU NUMA node for best-effort strict ``MPOL_BIND`` sparse offload.
-
-    Every rank runs the same collectives (``allgather(0)``, ``allgather(placement)``,
-    and ``allreduce(MAX)``). All ranks either enable strict ``MPOL_BIND`` together or
-    fall back to ``allow_remote_numa_fallback=True`` without raising or deadlocking.
-    """
-    import socket
-
-    from cuda.bindings import driver as cuda
-
-    if mapping.world_size > 1:
-        Distributed.get(mapping).allgather(0)
-    node = -1
-    reason: Optional[str] = None
-    available = 0
-    if quota > 0:
-        attribute = cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID
-        result, node = cuda.cuDeviceGetAttribute(attribute, torch.cuda.current_device())
-        if result != cuda.CUresult.CUDA_SUCCESS or node < 0:
-            reason = "GPU reports no host NUMA node"
-        else:
-            try:
-                available = _numa_node_available_bytes(node)
-            except (OSError, KeyError, ValueError, IndexError) as error:
-                reason = f"cannot read memory of NUMA node {node}: {error!r}"
-    host_id = _local_host_identity()
-    placement = (
-        host_id,
-        int(node) if (quota > 0 and reason is None) else -1,
-        max(0, int(quota)),
-    )
-    placements = (
-        Distributed.get(mapping).allgather(placement) if mapping.world_size > 1 else [placement]
-    )
-    ranks_on_node = 0
-    if quota > 0 and reason is None:
-        node_key = (placement[0], placement[1])
-        same_node_quotas = [
-            peer_quota
-            for peer_host, peer_node, peer_quota in placements
-            if (peer_host, peer_node) == node_key and peer_quota > 0
-        ]
-        ranks_on_node = len(same_node_quotas)
-        needed = sum(same_node_quotas)
-        if available < needed:
-            reason = (
-                f"NUMA node {node} of {socket.gethostname()} has {available / (1 << 30):.2f}GiB "
-                f"available, less than {needed / (1 << 30):.2f}GiB needed by "
-                f"{ranks_on_node} rank(s) ({quota / (1 << 30):.2f}GiB on this rank)"
-            )
-    if quota > 0 and reason is None:
-        mbind_ok, mbind_reason = _probe_mbind_mpol_bind(int(node))
-        if not mbind_ok:
-            reason = mbind_reason or "mbind(MPOL_BIND) probe failed"
-    failed = int(reason is not None)
-    if mapping.world_size > 1:
-        failed = Distributed.get(mapping).allreduce(failed, op=ReduceOp.MAX)
-    if failed:
-        if reason is not None:
-            logger.warning(
-                "KVCM2 sparse offload auto strict local-NUMA MPOL_BIND unavailable (%s); "
-                "falling back to allow_remote_numa_fallback=True (MPOL_PREFERRED).",
-                reason,
-            )
-        elif quota > 0:
-            logger.warning(
-                "KVCM2 sparse offload auto strict local-NUMA MPOL_BIND disabled because "
-                "another rank could not satisfy local-NUMA binding; falling back to "
-                "allow_remote_numa_fallback=True (MPOL_PREFERRED)."
-            )
-        return None
-    if quota <= 0:
-        return None
-    logger.info(
-        "KVCM2 sparse offload auto-enabled strict local-NUMA MPOL_BIND on NUMA node %d "
-        "(%.2fGiB/rank, %d rank(s) on node, %.2fGiB available).",
-        int(node),
-        quota / (1 << 30),
-        ranks_on_node,
-        available / (1 << 30),
-    )
-    return int(node)
 
 
 def _disk_tier_init_error(cache_tiers: Sequence[object], error: Exception) -> RuntimeError:
@@ -4415,7 +4238,7 @@ class KVCacheManagerV2(BaseResourceManager):
         # may have independent draft layers to validate.
         sync_init_status = (
             has_host_cache_tier
-            or (self._sparse_kv_offload is not None and self._any_rank_offloads_sparse_history)
+            or self._any_rank_offloads_sparse_history
             or kv_cache_config.remote_cache_config is not None
             or self.dkv is not None
             or self._has_cp_helix
@@ -4478,7 +4301,15 @@ class KVCacheManagerV2(BaseResourceManager):
 
         assert candidate is not None
         if host_tier_numa_node is not None:
-            logger.info(f"KV cache manager v2 host tier bound to NUMA node {host_tier_numa_node}")
+            if has_host_cache_tier and self._host_history_budget > 0:
+                bound_desc = "host tier and sparse KV offload history"
+            elif has_host_cache_tier:
+                bound_desc = "host tier"
+            else:
+                bound_desc = "sparse KV offload history"
+            logger.info(
+                f"KV cache manager v2 {bound_desc} bound to NUMA node {host_tier_numa_node}"
+            )
         if self._get_external_cache_bytes(candidate):
             config = replace(
                 config,
@@ -7003,28 +6834,16 @@ class KVCacheManagerV2(BaseResourceManager):
     ) -> Optional[int]:
         """Resolve the local GPU NUMA node for strict ``MPOL_BIND`` host backing.
 
-        When ``kv_cache_config.host_cache_bind_to_gpu_numa_node`` is ``True``, validates
-        ``max(0, int(host_quota)) + sparse_hist`` and raises on failure.
-        When it is ``False`` and active sparse offload is enabled outside estimation,
-        probes rank-synchronized strict ``MPOL_BIND`` via ``_auto_sparse_host_numa_node``
-        without mutating ``kv_cache_config``, falling back to ``None`` on failure.
+        When ``kv_cache_config.host_cache_bind_to_gpu_numa_node`` is ``True`` and
+        either a cold host cache tier or sparse KV offload history is active,
+        validates ``int(host_quota) + self._host_history_budget`` across ranks
+        and raises on failure.
         """
-        sparse_hist = int(getattr(self, "_host_history_budget", 0) or 0)
-        any_sparse_hist = bool(
-            getattr(self, "_any_rank_offloads_sparse_history", False) or sparse_hist > 0
-        )
-        total_host_bytes = max(0, int(host_quota)) + sparse_hist
+        total_host_bytes = int(host_quota) + self._host_history_budget
         if kv_cache_config.host_cache_bind_to_gpu_numa_node and (
-            int(host_quota) > 0 or any_sparse_hist
+            int(host_quota) > 0 or self._any_rank_offloads_sparse_history
         ):
             return _host_tier_numa_node(total_host_bytes, mapping)
-        if (
-            not kv_cache_config.host_cache_bind_to_gpu_numa_node
-            and self._sparse_kv_offload is not None
-            and any_sparse_hist
-            and not self.is_estimating_kv_cache
-        ):
-            return _auto_sparse_host_numa_node(total_host_bytes, mapping)
         return None
 
     def _apply_host_mem_backing(
