@@ -312,7 +312,7 @@ onboarding priority. Check each target's actual support before enabling a featur
 | Tier | Feature | What the target supplies | Performance impact |
 | --- | --- | --- | --- |
 | P0 | Grouped encoding | Tower `build_batched_input(params)` packs in spec modality order, then request order. Tower `forward(**packed)` preserves that order. Processor `get_mm_item_metadata` supplies prompt-ordered `item_refs` and exact `output_embedding_lengths` for real and dummy inputs. A tower whose calls can exceed the encoder token budget declares its largest call in `max_call_tokens`; unless `encoder_max_num_tokens` is set, the KV profiler profiles that call. | Compatible requests share a tower call. |
-| P0 | Chunked prefill | The processor identifies placeholders through `get_mm_token_ids` or the out-of-vocabulary range, framing through `get_mm_special_token_ids`, and item spans through token counts such as `get_num_tokens_per_image` and `get_num_tokens_per_video`. The default fusion uses the decoder's `model.embed_tokens`. | A chunk boundary inside an item reuses its encoded embeddings and selects only the active positions. |
+| P0 | Chunked prefill | The processor identifies placeholders through `get_mm_token_ids` or the out-of-vocabulary range. It declares framing tokens through `get_mm_special_token_ids`. `find_mm_item_positions` locates item spans in the expanded prompt with metadata from `get_mm_item_metadata`. The default fusion uses the decoder's `model.embed_tokens`. | A chunk boundary inside an item reuses its encoded embeddings and selects only the active positions. |
 | P0 | Text-only and generation-only execution | Inherit `select_multimodal_params` and the shared forward. Honor `disable_mm_encoder` at construction and weight loading. | Text and decode steps skip tower work. Text-only workers also save tower memory. |
 | P0 | Encoder cache reuse across requests | All towers declare `supports_encoder_cache`. The processor must support stable media and preprocessing-argument hashes and supply exact per-item output lengths. For partial hits, declare `input_partitions` in `get_mm_item_metadata` or implement `build_multimodal_encoder_input` on the model. A local encoder and positive `encoder_cache_max_bytes` enable reuse. | A repeated item bypasses the tower. Partial hits encode only missing items. |
 | P0 | Item scheduling | All towers declare `supports_mm_encoder_item_scheduling` for independently encodable items. Processor hooks are `get_mm_item_metadata` (costs and partitions), `get_mm_max_tokens_per_item`, `get_max_mm_encoder_output_embeddings` and `get_dummy_mm_data`. A tower with tighter limits can override the sizing and dummy hooks together. Supply `embedding_dim` and `embedding_dtype` if cached outputs differ from text embeddings. | The scheduler batches items within the encoder budget so one large request need not monopolize a step. |
@@ -349,7 +349,7 @@ target that refuses there leaves the user's setting to the built-in fallback.
 | Qwen3.8-Flash-Next (sm103, sm107) | FP8 and NVFP4 | — | — | Item scheduling (vision tower runs inline without item-level scheduling), encoder data parallelism (replicated vision tower; not wired for encoder DP) |
 | GLM-5.3-Flash | — | — | FP8 and NVFP4 TP4 on sm100/sm103, NVFP4 default and default MTP-fused on sm100 | — |
 | Kimi K3 | — | — | Both sm100 MXFP4 TP16 targets and the sm107 NVFP4 TP1, DEP16 and both Helix8 targets | — |
-| Kimi K3.1 Pro | — | MXFP4 TEP/DEP on sm103, MXFP4 and NVFP4 default on sm10x, NVFP4 DEP16/TEP8 on sm107 | NVFP4 helix8 on sm107 | — |
+| Kimi K3.1 Pro | — | MXFP4 TEP/DEP on sm103, MXFP4 and NVFP4 default on sm10x, NVFP4 DEP16/TEP8 on sm107 | MXFP4 helix8 on sm103, NVFP4 helix8 on sm107 | — |
 | MiniMax-M3 | — | — | NVFP4 TP4/TP8 on sm103 and TP2/TP4/TP8 on sm107 | — |
 | MiniMax-M3.1-Flash (sm107) | — | DEP | TP2, TP4, TP8, TP2 context and DEP2 context | — |
 | Mistral Large 4 | — | NVFP4 TP, TEP and DEP on sm103 and sm107 | — | — |
@@ -416,6 +416,11 @@ architecture name. A family can register architecture aliases with the
 Routing can query the automatic dtype before it selects a target. The loader
 validates explicit requests and checks the resulting state planes.
 [Nemotron Shortcut routing](models/nemotron_shortcut/routing.py) is an example.
+
+If MTP layers must share the target cache, call `register_shared_mtp_kv_cache`
+in `routing.py` with the checkpoint's `model_type` values. This covers configs
+that omit `architectures`. [GLM5Next routing](models/glm5_next/routing.py)
+registers both the composite and text model types.
 
 `route` reads no MoE tactic (`moe_config.tactic`, `speculative_config.moe_tactic`),
 so a ModelCore with MoE layers declares the MoE implementation ids it runs.

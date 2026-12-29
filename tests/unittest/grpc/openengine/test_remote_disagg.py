@@ -824,3 +824,142 @@ def test_openengine_disagg_extra_schedule_style_and_early_stop_metrics() -> None
     missing_ho_result = SimpleNamespace(outputs=[SimpleNamespace(finish_reason="length")])
     rm_err.complete(missing_ho_result, handoff_ready=False)
     assert rm_err._outcome.value == "engine_error"
+
+
+@pytest.mark.asyncio
+async def test_openengine_generation_only_strict_attr_validation_and_dp_unavailable() -> None:
+    from google.protobuf import struct_pb2
+
+    from tensorrt_llm.grpc.openengine.control import _remote_snapshot_count
+    from tensorrt_llm.grpc.openengine.disagg import disaggregated_params_from_request
+
+    # 1. generation_only attributes_struct accepts lossless 63-bit string IDs and small ints.
+    ok_req = generation_pb2.GenerateRequest(request_id="gen-ok", model="m", prompt="hi")
+    ok_req.kv.session.session_id = "12"
+    large_id = (1 << 62) + 77
+    ok_req.kv.session.attributes_struct.update(
+        {
+            "opaque_state": "AQ==",
+            "disagg_request_id": str(large_id),
+            "ctx_dp_rank": 0,
+            "schedule_style": int(DisaggScheduleStyle.CONTEXT_FIRST),
+        }
+    )
+    decoded_ok = disaggregated_params_from_request(ok_req)
+    assert decoded_ok is not None
+    assert decoded_ok.disagg_request_id == large_id
+    assert decoded_ok.ctx_dp_rank == 0
+    assert decoded_ok.schedule_style == DisaggScheduleStyle.CONTEXT_FIRST
+
+    # 2. Reject lossy float64 (>= 2^53), bool, negative, and null/non-scalar Struct values with
+    # ValueError (mapped to INVALID_ARGUMENT rather than uncaught TypeError -> UNKNOWN).
+    for field_name, bad_val in (
+        ("disagg_request_id", 12.5),
+        ("disagg_request_id", float(1 << 54)),
+        ("disagg_request_id", True),
+        ("disagg_request_id", -1),
+        ("disagg_request_id", "9" * 30),
+        ("ctx_dp_rank", 0.5),
+        ("ctx_dp_rank", None),
+        ("ctx_dp_rank", True),
+        ("ctx_dp_rank", -1),
+        ("ctx_dp_rank", 1 << 31),
+        ("ctx_dp_rank", float(1 << 54)),
+        ("ctx_dp_rank", 1e308),
+        ("ctx_dp_rank", [0]),
+        ("schedule_style", 0.5),
+        ("schedule_style", True),
+        ("schedule_style", "context_first"),
+    ):
+        bad_req = generation_pb2.GenerateRequest(request_id="gen-bad", model="m", prompt="hi")
+        bad_req.kv.session.session_id = "12"
+        struct_val = struct_pb2.Struct()
+        struct_val.update({"opaque_state": "AQ==", field_name: bad_val})
+        bad_req.kv.session.attributes_struct.CopyFrom(struct_val)
+        with pytest.raises(ValueError, match=field_name):
+            disaggregated_params_from_request(bad_req)
+
+    # Float disagg_request_id error retains the decimal-string encoding hint.
+    float_id_req = generation_pb2.GenerateRequest(request_id="gen-float-id", model="m", prompt="hi")
+    float_id_req.kv.session.session_id = "12"
+    float_id_req.kv.session.attributes_struct.update(
+        {"opaque_state": "AQ==", "disagg_request_id": float(1 << 54)}
+    )
+    with pytest.raises(ValueError, match="decimal string"):
+        disaggregated_params_from_request(float_id_req)
+
+    # Huge invalid strings and containers are summarized in O(1) without reflecting payload bytes.
+    for huge_val, expected_fragment in (
+        ("x" * 4096, "len=4096"),
+        (["\x00" * 4096], "list(len=1)"),
+        ({"blob": "\x00" * 4096}, "dict(len=1)"),
+    ):
+        huge_req = generation_pb2.GenerateRequest(request_id="gen-huge", model="m", prompt="hi")
+        huge_req.kv.session.session_id = "12"
+        huge_req.kv.session.attributes_struct.update(
+            {"opaque_state": "AQ==", "ctx_dp_rank": huge_val}
+        )
+        with pytest.raises(ValueError, match="ctx_dp_rank") as huge_exc:
+            disaggregated_params_from_request(huge_req)
+        err_text = str(huge_exc.value)
+        assert len(err_text) < 256
+        assert expected_fragment in err_text
+
+    # Native uint32 kv.session.dp_rank fallback also enforces signed int32 upper bound.
+    bad_dp_req = generation_pb2.GenerateRequest(request_id="gen-bad-dp", model="m", prompt="hi")
+    bad_dp_req.kv.session.session_id = "12"
+    bad_dp_req.kv.session.dp_rank = 1 << 31
+    bad_dp_req.kv.session.attributes_struct.update({"opaque_state": "AQ=="})
+    with pytest.raises(ValueError, match="kv.session.dp_rank"):
+        disaggregated_params_from_request(bad_dp_req)
+
+    # 3. _remote_snapshot_count prefers top-level, falls back to rank sum, clamps uint32, and
+    # returns None when any rank omits the field.
+    assert (
+        _remote_snapshot_count({"runningRequests": 5}, [{"runningRequests": 2}], "runningRequests")
+        == 5
+    )
+    assert (
+        _remote_snapshot_count(
+            {}, [{"runningRequests": 2}, {"runningRequests": 3}], "runningRequests"
+        )
+        == 5
+    )
+    assert _remote_snapshot_count({}, [{"runningRequests": 2}, {}], "runningRequests") is None
+
+    # 4. GetServerInfo returns UNAVAILABLE when multi-DP remote engine reports empty ranks=[].
+    caps = _remote_caps(
+        phases=[_C.PHASE_GENERATION_ONLY],
+        transfer_backend="nixl",
+        dp_size=2,
+        dp_targeting=True,
+    )
+    remote_llm = _FakeRemoteLlm(
+        caps,
+        kv_load={
+            "timestampUnixNanos": time.time_ns(),
+            "usedKvBlocks": 10,
+            "totalKvBlocks": 64,
+            "runningRequests": 1,
+            "queuedRequests": 0,
+            "ranks": [],
+        },
+        enable_routing_load=True,
+    )
+    inference = OpenEngineInferenceServicer(remote_llm, model="m")
+    control = OpenEngineControlServicer(
+        remote_llm,
+        "m",
+        inference,
+        kv_transfer_backend=_kv_transfer_backend(remote_llm),
+    )
+    ctx = FakeServicerContext()
+    with pytest.raises(AbortError) as exc_info:
+        await control.GetServerInfo(server_pb2.GetServerInfoRequest(), ctx)
+    assert exc_info.value.code == grpc.StatusCode.UNAVAILABLE
+    assert "Per-rank KV capacity is unavailable" in exc_info.value.details
+
+    with pytest.raises(AbortError) as load_exc_info:
+        await control.GetLoad(server_pb2.GetLoadRequest(), FakeServicerContext())
+    assert load_exc_info.value.code == grpc.StatusCode.UNAVAILABLE
+    assert "per-rank load rows are unavailable" in load_exc_info.value.details

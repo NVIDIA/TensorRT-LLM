@@ -17,8 +17,10 @@
 import gc
 import json
 import os
+import socket
 import stat
 import threading
+import uuid
 from collections.abc import Callable
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
@@ -30,7 +32,7 @@ import torch
 from cuda.bindings import driver as cuda
 from utils.util import skip_single_gpu
 
-from tensorrt_llm._torch.modules.engram import _fabric, _host_memory
+from tensorrt_llm._torch.modules.engram import _fabric, _host_memory, _node_share
 from tensorrt_llm._torch.modules.engram import engram as module
 from tensorrt_llm.llmapi.llm_args import EngramFabricConfig, EngramRuntimeConfig
 
@@ -420,6 +422,78 @@ def test_export_group_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 
 
 @pytest.mark.cpu_only
+def test_node_share_close_joins_server_thread(monkeypatch: pytest.MonkeyPatch) -> None:
+    bound = 60.0
+    monkeypatch.setattr(_node_share, "_CLOSE_JOIN_TIMEOUT_S", bound)
+    entered_exit = threading.Event()
+    allow_exit = threading.Event()
+    join_entered = threading.Event()
+    join_timeouts: list[float | None] = []
+    original_serve = _node_share._serve
+
+    def delayed_serve(listener: socket.socket, served: _node_share._Served) -> None:
+        try:
+            original_serve(listener, served)
+        finally:
+            entered_exit.set()
+            allow_exit.wait(timeout=bound)
+
+    monkeypatch.setattr(_node_share, "_serve", delayed_serve)
+    name = f"trtllm-test-node-share-close-{os.getpid()}-{uuid.uuid4().hex}"
+    share = _node_share.NodeShare(name)
+    closer: threading.Thread | None = None
+    server: threading.Thread | None = None
+    try:
+        assert share.join(0.0) is None
+        share.publish([], {"fallback": True})
+        share.mark_ready()
+        server = share._served.thread
+        assert server is not None
+        original_join = server.join
+
+        def spy_join(timeout: float | None = None) -> None:
+            join_timeouts.append(timeout)
+            join_entered.set()
+            original_join(timeout=timeout)
+
+        monkeypatch.setattr(server, "join", spy_join)
+        closer = threading.Thread(target=share.close)
+        closer.start()
+        assert entered_exit.wait(timeout=bound)
+        assert join_entered.wait(timeout=bound)
+        assert join_timeouts == [_node_share._CLOSE_JOIN_TIMEOUT_S]
+        assert closer.is_alive()
+        assert server.is_alive()
+    finally:
+        allow_exit.set()
+        if closer is not None:
+            closer.join(timeout=bound)
+        share.close()
+    assert closer is not None and not closer.is_alive()
+    assert server is not None and not server.is_alive()
+
+
+@pytest.mark.cpu_only
+def test_node_share_publish_after_close_closes_fds() -> None:
+    name = f"trtllm-test-node-share-closed-{os.getpid()}-{uuid.uuid4().hex}"
+    share = _node_share.NodeShare(name)
+    assert share.join(0.0) is None
+    share.close()
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(read_fd, False)
+    try:
+        share.publish([write_fd], {"fallback": True})
+        try:
+            assert os.read(read_fd, 1) == b""
+        except BlockingIOError:
+            os.close(write_fd)
+            raise
+        assert share._served.thread is None
+    finally:
+        os.close(read_fd)
+
+
+@pytest.mark.cpu_only
 def test_replica_placement(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(module, "node_gpu_numa_nodes", lambda: [0, 0, 1, 1])
     home = module._shared_table_home_node
@@ -542,13 +616,6 @@ def test_engram_fabric(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         ),
     }
     with ExitStack() as cleanup:
-        existing = set(threading.enumerate())
-
-        @cleanup.callback
-        def join_servers() -> None:
-            for thread in set(threading.enumerate()) - existing:
-                if thread.name == "engram-node-share":
-                    thread.join(timeout=5)
 
         def table(
             role: str | None, rank: int = 0, directory: Path = tmp_path

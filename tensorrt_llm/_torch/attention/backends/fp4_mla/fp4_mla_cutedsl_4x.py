@@ -50,7 +50,6 @@ from tensorrt_llm._torch.attention.backends.fp4_mla.cutedsl_common import (
     _lookup_physical_page,
     _mapa_shared_cluster,
     _mask_invalid_score,
-    _mbarrier_arrive_release_cta_shared_cluster,
     _mma_block_scale_kind,
     _mma_scale_format,
     _mma_scale_vec_size_enum,
@@ -1366,9 +1365,11 @@ def _dealloc_tmem_cluster(
         prims.tcgen05_relinquish_alloc_permit(group=prims.CTAGroup.CTA_2)
         peer_cta_rank = cta_rank ^ 1
         peer_mbar = _mapa_shared_cluster(tmem_dealloc_mbar, peer_cta_rank)
-        _mbarrier_arrive_release_cta_shared_cluster(peer_mbar)
-        while not prims.mbarrier_try_wait_parity(tmem_dealloc_mbar, 0, time_limit=10000000):
-            pass
+        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
+        prims.fence_sync_restrict(prims.MemOrder.RELEASE)
+        prims.mbarrier_arrive(peer_mbar, scope=prims.MemScope.CLUSTER, relaxed=True)
+        _ds_wait_cluster(tmem_dealloc_mbar, ctm.Int32(0))
+        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
         prims.tcgen05_dealloc(
             acc_tmem_ptr,
             num_tmem_alloc_cols,
@@ -1549,14 +1550,13 @@ def _ur_relay_init(relay, bars, sPayloadBanks, rank: ctm.Int32):
 
 @cute.jit
 def _ur_arrive_remote(remote: ctm.Int32):
-    # ur_relief: _mbarrier_arrive_release_cta_shared_cluster on a relayed address: the
-    # same mbarrier.arrive.release.cta.shared::cluster.b64 _, [a], 1, with a the same
-    # zero-extended 64-bit address operand (cvt.u64.u32) as the base's inline PTX.
+    prims.fence_sync_restrict(prims.MemOrder.RELEASE)
+    # Zero-extend the relayed address for the cluster-scope release.
     cute_inline_ptx(
         "{\n"
         "\t.reg .b64 ur_addr;\n"
         "\tcvt.u64.u32 ur_addr, {$r0};\n"
-        "\tmbarrier.arrive.release.cta.shared::cluster.b64 _, [ur_addr], 1;\n"
+        "\tmbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [ur_addr], 1;\n"
         "\t}\n",
         read_only_args=[remote],
     )
@@ -1592,7 +1592,7 @@ def _vh2_issue(
     vbank = local_tile & ctm.Int32(DS_V_BANKS - 1)
     if local_tile >= ctm.Int32(DS_V_BANKS):
         # This bank's sole V/VSF reader is PV(local_tile - DS_V_BANKS): the previous phase of the bank's free barrier.
-        _ds_wait(
+        _ds_wait_cluster(
             bars.subview(ctm.Int32(DS_BAR_V_FREE) + vbank),
             ((local_tile // ctm.Int32(DS_V_BANKS)) & ctm.Int32(1)) ^ ctm.Int32(1),
         )
@@ -1662,22 +1662,41 @@ def _vh2_lookup4(
 
 
 @cute.jit
-def _ds_wait(mbar, phase: ctm.Int32):
+def _ds_wait_local(mbar, phase: ctm.Int32):
+    # Only Q/K loads (0, 13-14) and payload/prep signals (5, 9-10) have exclusively local producers.
+    # Peer arrivals and multicast completions require cluster scope.
     while not prims.mbarrier_try_wait_parity(mbar, phase, time_limit=10000000):
         pass
 
 
 @cute.jit
-def _ds_seen(mbar, phase: ctm.Int32):
-    # Non-blocking: has the phase with this parity completed?  Issued early so that its latency overlaps compute.
-    return cute.arch.mbarrier_test_wait(mbar.data_ptr(), phase)
+def _ds_spin_cluster(mbar, phase: ctm.Int32):
+    while not prims.mbarrier_try_wait_parity(
+        mbar,
+        phase,
+        time_limit=10000000,
+        scope=prims.MBarrierScope.CLUSTER,
+        order=prims.MemOrder.RELAXED,
+    ):
+        pass
 
 
 @cute.jit
-def _ds_wait_unless(seen, mbar, phase: ctm.Int32):
-    # Wait only when the earlier _ds_seen of the same phase had not found it complete.
-    if not seen:
-        _ds_wait(mbar, phase)
+def _ds_wait_cluster(mbar, phase: ctm.Int32):
+    _ds_spin_cluster(mbar, phase)
+    prims.fence_sync_restrict(prims.MemOrder.ACQUIRE)
+
+
+@cute.jit
+def _ds_seen(mbar, phase: ctm.Int32):
+    # Probe without suspending. The caller acquires both credits together before reuse.
+    return prims.mbarrier_wait_parity(
+        mbar,
+        phase,
+        prims.MBarrierWait.TEST,
+        scope=prims.MBarrierScope.CLUSTER,
+        order=prims.MemOrder.RELAXED,
+    )
 
 
 @cute.jit
@@ -1698,7 +1717,7 @@ def _ds_pair_sync(
         if prims.elect_sync():
             prims.mbarrier_arrive(mbar)
             _ur_arrive_remote(pair_remote)
-        _ds_wait(mbar, phase)
+        _ds_wait_cluster(mbar, phase)
     prims.barrier(barrier_id=0, number_of_threads=cta_threads)
 
 
@@ -1989,9 +2008,12 @@ def _ds_load_reg_score_half_and_release(
     # Match the old last-read ordering: all local score loads complete BEFORE
     # releasing S. No max/mask/exp/pack/P-source credit is on this side.
     cute.arch.fence_view_async_tmem_load()
+    prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
     if prims.elect_sync():
-        _mbarrier_arrive_release_cta_shared_cluster(
-            _mapa_shared_cluster(score_empty, cute.arch.block_idx_in_cluster() & ctm.Int32(2))
+        prims.mbarrier_arrive(
+            _mapa_shared_cluster(score_empty, cute.arch.block_idx_in_cluster() & ctm.Int32(2)),
+            scope=prims.MemScope.CLUSTER,
+            relaxed=True,
         )
     # All128 score values (plus8 STAT maxima on the non-tail path) must remain
     # register values after this notification. Actual SASS/spills must verify it.
@@ -2025,9 +2047,12 @@ def _ds_load_reg_tail_score_half_and_release(
     # Match the old last-read ordering: all local score loads complete BEFORE
     # releasing S. No max/mask/exp/pack/P-source credit is on this side.
     cute.arch.fence_view_async_tmem_load()
+    prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
     if prims.elect_sync():
-        _mbarrier_arrive_release_cta_shared_cluster(
-            _mapa_shared_cluster(score_empty, cute.arch.block_idx_in_cluster() & ctm.Int32(2))
+        prims.mbarrier_arrive(
+            _mapa_shared_cluster(score_empty, cute.arch.block_idx_in_cluster() & ctm.Int32(2)),
+            scope=prims.MemScope.CLUSTER,
+            relaxed=True,
         )
     # All128 score values (plus8 STAT maxima on the non-tail path) must remain
     # register values after this notification. Actual SASS/spills must verify it.
@@ -2053,7 +2078,7 @@ def _r93_replay_peer(
     bank = peer_index & ctm.Int32(1)
     phase = (peer_index // ctm.Int32(2)) & ctm.Int32(1)
     full = bars.subview(ctm.Int32(21) + bank)
-    _ds_wait(full, phase)
+    _ds_wait_cluster(full, phase)
     row = (warp & ctm.Int32(3)) * ctm.Int32(32) + lane
     blockmax = sBlockMax[bank * ctm.Int32(128) + row]
     # All eight reader warps finish their rows before the last credit can
@@ -2064,8 +2089,11 @@ def _r93_replay_peer(
             if prims.elect_sync():
                 prims.mbarrier_arrive_expect_tx(full, 512)
         if prims.elect_sync():
-            _mbarrier_arrive_release_cta_shared_cluster(
-                _mapa_shared_cluster(bars.subview(ctm.Int32(23) + bank), rank ^ ctm.Int32(2))
+            prims.fence_sync_restrict(prims.MemOrder.RELEASE)
+            prims.mbarrier_arrive(
+                _mapa_shared_cluster(bars.subview(ctm.Int32(23) + bank), rank ^ ctm.Int32(2)),
+                scope=prims.MemScope.CLUSTER,
+                relaxed=True,
             )
     newmax = cute.arch.fmax(running_max, blockmax)
     anchor, rebase, delta = _select_smem_p4_lazy_anchor_with_validity(
@@ -2099,7 +2127,7 @@ def _r93_prep_pv(
     _row = rowbase + lane  # kept from the x79 lineage; unused in the FULL-only variant
     oldscale = own_oldscale
     if cutlass.const_expr(not is_local):
-        _ds_wait(bars.subview(DS_BAR_META_LANDED), phase)
+        _ds_wait_cluster(bars.subview(DS_BAR_META_LANDED), phase)
         _fence_async_shared_cta()
         # The peer prep of a task's last tile runs only in the drain round of the pair whose last tile is a peer tile.
         # That pair's final wait (bars[11 + (last & 1)], the commit of PV(last)) is a parity wait, so it is exact only
@@ -2110,7 +2138,7 @@ def _r93_prep_pv(
         if local_tile + ctm.Int32(1) == chunk_tiles:
             if local_tile > ctm.Int32(0):
                 drain_prev = local_tile - ctm.Int32(1)
-                _ds_wait(
+                _ds_wait_cluster(
                     bars.subview(ctm.Int32(11) + (drain_prev & ctm.Int32(1))),
                     (drain_prev // ctm.Int32(2)) & ctm.Int32(1),
                 )
@@ -2128,7 +2156,7 @@ def _r93_prep_pv(
         if cute.arch.vote_any_sync(oldscale != ctm.Float32(1.0)):
             if local_tile > ctm.Int32(0):
                 previous = local_tile - ctm.Int32(1)
-                _ds_wait(
+                _ds_wait_cluster(
                     bars.subview(ctm.Int32(11) + (previous & ctm.Int32(1))),
                     (previous // ctm.Int32(2)) & ctm.Int32(1),
                 )
@@ -2316,7 +2344,7 @@ def _r93_issue_pv(
     # prep) is taken FIRST so that the ALU-driven prep-ready wait (bars[9+bank]) is the
     # last wait before the pair handshake; parity waits are non-consuming so the order
     # among a packet's waits is free.
-    _ds_wait(
+    _ds_wait_cluster(
         bars.subview(ctm.Int32(DS_BAR_V_LANDED) + vbank),
         (local_tile // ctm.Int32(DS_V_BANKS)) & ctm.Int32(1),
     )
@@ -2324,7 +2352,7 @@ def _r93_issue_pv(
         credit_remote = relay[UR_RELAY_P_CREDIT_BAR]
         # Note: this credit protects only P. The landed metadata bank has its
         # own credit (the issuer releases it by the commit behind its PSF copy, below).
-        _ds_wait(bars.subview(8), phase)
+        _ds_wait_cluster(bars.subview(8), phase)
         if prims.elect_sync():
             _ur_arrive_remote(credit_remote)
         # land_commit: re-arm the P landing barrier for the next peer tile here (both CTAs), the cp_dual_v3
@@ -2337,7 +2365,7 @@ def _r93_issue_pv(
         # cp_dual: the issuer's tcgen05.cp reads the landed [PSF|META] bank
         # (async-proxy bulk copy completing on bars[META_LANDED]). Same parity as the ALU
         # peer prep; parity waits are non-consuming, so a second waiter is legal.
-        _ds_wait(bars.subview(DS_BAR_META_LANDED), phase)
+        _ds_wait_cluster(bars.subview(DS_BAR_META_LANDED), phase)
         # cp_dual_v3: re-arm the landing barrier for the next peer tile here
         # (both CTAs). The producer's next copy waits for our bars[META_FREE] release,
         # which is issued below after the PSF copy, so the re-arm precedes it.
@@ -2350,13 +2378,13 @@ def _r93_issue_pv(
     # bars[9+bank]: every ALU warp arrives on bar5 (_ds_publish_reg_half_payload, after
     # its fence.proxy.async) BEFORE it arrives on bars[9+bank] in _r93_prep_pv(own), in
     # the same ALU round (same parity), and mbarrier arrive/wait are release/acquire.
-    _ds_wait(bars.subview(ctm.Int32(9) + bank), phase)
+    _ds_wait_local(bars.subview(ctm.Int32(9) + bank), phase)
     # V/VSF are async TMA writes. P's generic writers published before
     # prep-ready; peer P is a completed async copy. No issuer generic write.
     if prims.elect_sync():
         prims.mbarrier_arrive(bars.subview(1))
         _ur_arrive_remote(pair_remote)
-    _ds_wait(bars.subview(1), pair_phase)
+    _ds_wait_cluster(bars.subview(1), pair_phase)
     prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
     if (rank & ctm.Int32(1)) == ctm.Int32(0):
         # One selected thread submits the peer tile's PSF copy, both PV K terms, adjacent
@@ -2586,7 +2614,7 @@ def _r93_pack(
     if half == ctm.Int32(0):
         max_bank = own_index & ctm.Int32(1)
         if own_index >= ctm.Int32(2):
-            _ds_wait(
+            _ds_wait_cluster(
                 bars.subview(ctm.Int32(23) + max_bank),
                 ((own_index // ctm.Int32(2)) - ctm.Int32(1)) & ctm.Int32(1),
             )
@@ -2613,7 +2641,8 @@ def _r93_pack(
         )
     # earlycheck c: the two P-bank credits of the stores below, tested ahead of the PSF computation.
     credit_phase = (own_index - ctm.Int32(1)) & ctm.Int32(1)
-    pv_done_seen = _ds_seen(bars.subview(ctm.Int32(11) + (local_tile & ctm.Int32(1))), credit_phase)
+    pv_done = bars.subview(ctm.Int32(11) + (local_tile & ctm.Int32(1)))
+    pv_done_seen = _ds_seen(pv_done, credit_phase)
     source_done_seen = _ds_seen(source_done, credit_phase)
     newmax = cute.arch.fmax(running_max, blockmax)
     newanchor, rebase, delta = _select_smem_p4_lazy_anchor_with_validity(
@@ -2687,12 +2716,11 @@ def _r93_pack(
     # P and local TMEM PSF retain the original two-consumer PV/source credit.
     if own_index > ctm.Int32(0):
         # x9: PV(own tile own_index-1) done straight from its commit barrier; bar6 is the peer credit only.
-        _ds_wait_unless(
-            pv_done_seen,
-            bars.subview(ctm.Int32(11) + (local_tile & ctm.Int32(1))),
-            credit_phase,
-        )
-        _ds_wait_unless(source_done_seen, source_done, credit_phase)
+        if not pv_done_seen:
+            _ds_spin_cluster(pv_done, credit_phase)
+        if not source_done_seen:
+            _ds_spin_cluster(source_done, credit_phase)
+        prims.fence_sync_restrict(prims.MemOrder.ACQUIRE)
     swizzle = ctm.Swizzle.from_name("s128b")
     # Adjacent N16 groups occupy one contiguous aligned 16-byte segment
     # after the existing s128b swizzle. Preserve byte positions and publish
@@ -3107,7 +3135,7 @@ def ordered_v30_six_yield_kernel(
                 bars.subview(0),
                 rank,
             )
-        _ds_wait(bars.subview(0), ctm.Int32(0))
+        _ds_wait_local(bars.subview(0), ctm.Int32(0))
     # Epoch-start L2 warming while Q is in flight: the first V/VSF tiles and
     # this CTA's first owned K page otherwise pay full DRAM latency at loop
     # entry. Same descriptors/coordinates as the loaders; L2 only.
@@ -3341,11 +3369,17 @@ def ordered_v30_six_yield_kernel(
                 for stage in ctm.range_constexpr(3):
                     if own_index >= ctm.Int32(2):
                         if cutlass.const_expr(stage == 0):
-                            _ds_wait(bars.subview(ctm.Int32(27) + bank), phase ^ ctm.Int32(1))
+                            _ds_wait_cluster(
+                                bars.subview(ctm.Int32(27) + bank), phase ^ ctm.Int32(1)
+                            )
                         if cutlass.const_expr(stage == 1):
-                            _ds_wait(bars.subview(ctm.Int32(29) + bank), phase ^ ctm.Int32(1))
+                            _ds_wait_cluster(
+                                bars.subview(ctm.Int32(29) + bank), phase ^ ctm.Int32(1)
+                            )
                         if cutlass.const_expr(stage == 2):
-                            _ds_wait(bars.subview(ctm.Int32(15) + bank), phase ^ ctm.Int32(1))
+                            _ds_wait_cluster(
+                                bars.subview(ctm.Int32(15) + bank), phase ^ ctm.Int32(1)
+                            )
                         prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                         prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                     if prims.elect_sync():
@@ -3520,9 +3554,9 @@ def ordered_v30_six_yield_kernel(
                 # published on bar5; the peer's landing bank is free once its
                 # issuer's PSF copy of the previous generation completed (bars[META_FREE],
                 # commit-driven). Source alternates by own-index parity.
-                _ds_wait(bars.subview(5), own_index & ctm.Int32(1))
+                _ds_wait_local(bars.subview(5), own_index & ctm.Int32(1))
                 if own_index > ctm.Int32(0):
-                    _ds_wait(
+                    _ds_wait_cluster(
                         bars.subview(DS_BAR_META_FREE), (own_index - ctm.Int32(1)) & ctm.Int32(1)
                     )
                 _fence_async_shared_cta()
@@ -3540,8 +3574,8 @@ def ordered_v30_six_yield_kernel(
                 # sPayloadBanks[PB_LAND] and of &bars[8]), read before the waits.
                 p_dst = sUrRelay[UR_RELAY_P_DST]
                 p_bar = sUrRelay[UR_RELAY_P_BAR]
-                _ds_wait(bars.subview(5), own_index & ctm.Int32(1))
-                _ds_wait(bars.subview(7), own_index & ctm.Int32(1))
+                _ds_wait_local(bars.subview(5), own_index & ctm.Int32(1))
+                _ds_wait_cluster(bars.subview(7), own_index & ctm.Int32(1))
                 _fence_async_shared_cta()
                 if prims.elect_sync():
                     _ur_bulk_copy_to_peer(p_dst, sPayload, p_bar, DS_P_BYTES)
@@ -3550,13 +3584,12 @@ def ordered_v30_six_yield_kernel(
             for local_tile in cutlass.range(first_pv, last_pv, 1, unroll=1):
                 _r95_complete_pv(bars, local_tile, chunk_tiles, pair_id, rank, sUrRelay)
         if own_count > ctm.Int32(0):
-            _ds_wait(
-                bars.subview(ctm.Int32(11) + pair_id), (own_count - ctm.Int32(1)) & ctm.Int32(1)
-            )  # x9
-            _ds_wait(bars.subview(6), (own_count - ctm.Int32(1)) & ctm.Int32(1))
+            drain_phase = (own_count - ctm.Int32(1)) & ctm.Int32(1)
+            _ds_spin_cluster(bars.subview(ctm.Int32(11) + pair_id), drain_phase)
+            _ds_spin_cluster(bars.subview(6), drain_phase)
             # Drain the final landed-bank release (the peer issuer's commit behind its
             # PSF copy, cp_dual) before epoch invalidation.
-            _ds_wait(bars.subview(DS_BAR_META_FREE), (own_count - ctm.Int32(1)) & ctm.Int32(1))
+            _ds_wait_cluster(bars.subview(DS_BAR_META_FREE), drain_phase)
     if warp == ctm.Int32(8):
         pair_phase = ctm.Int32(1)
         for own_index in cutlass.range(0, rounds + ctm.Int32(1), 1, unroll=1):
@@ -3567,7 +3600,7 @@ def ordered_v30_six_yield_kernel(
                 # ur_relief: relayed mapa(&bars[1], rank ^ 1), read before the K
                 # wait; dead before the QK packet below.
                 pair_remote = sUrRelay[UR_RELAY_PAIR_BAR]
-                _ds_wait(
+                _ds_wait_local(
                     bars.subview(ctm.Int32(13) + bank), (own_index // ctm.Int32(2)) & ctm.Int32(1)
                 )
                 # K/KSF are complete TMA writes in the async proxy.
@@ -3575,12 +3608,13 @@ def ordered_v30_six_yield_kernel(
                 if prims.elect_sync():
                     prims.mbarrier_arrive(bars.subview(1))
                     _ur_arrive_remote(pair_remote)
-                _ds_wait(bars.subview(1), pair_phase)
+                _ds_wait_cluster(bars.subview(1), pair_phase)
                 pair_phase ^= ctm.Int32(1)
                 prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                 if pair_rank == ctm.Int32(0):
                     if own_index > ctm.Int32(0):
-                        _ds_wait(bars.subview(3), (own_index - ctm.Int32(1)) & ctm.Int32(1))
+                        _ds_wait_cluster(bars.subview(3), (own_index - ctm.Int32(1)) & ctm.Int32(1))
+                        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                     sK, sKSF = _ds_k2_views(sKBanks, sKSFBanks, bank)
                     # One selected thread owns the complete QK/SF/commit packet.
                     if prims.elect_sync():
@@ -3714,7 +3748,7 @@ def ordered_v30_six_yield_kernel(
                         sUrRelay,
                     )
         if pair_rank == ctm.Int32(0) and own_count > ctm.Int32(0):
-            _ds_wait(bars.subview(3), (own_count - ctm.Int32(1)) & ctm.Int32(1))
+            _ds_wait_cluster(bars.subview(3), (own_count - ctm.Int32(1)) & ctm.Int32(1))
     if warp < ctm.Int32(8):
         running_max = ctm.Float32(-ctm.Float32.inf)
         running_anchor = ctm.Float32(-ctm.Float32.inf)
@@ -3726,7 +3760,7 @@ def ordered_v30_six_yield_kernel(
             peer_oldscale = ctm.Float32(1.0)
             if own_local < chunk_tiles:
                 tile = begin_tile + own_local
-                _ds_wait(
+                _ds_wait_cluster(
                     bars.subview(ctm.Int32(15) + (own_index & ctm.Int32(1))),
                     (own_index // ctm.Int32(2)) & ctm.Int32(1),
                 )
@@ -3852,7 +3886,7 @@ def ordered_v30_six_yield_kernel(
                 )
         if chunk_tiles > ctm.Int32(0):
             last = chunk_tiles - ctm.Int32(1)
-            _ds_wait(
+            _ds_wait_cluster(
                 bars.subview(ctm.Int32(11) + (last & ctm.Int32(1))),
                 (last // ctm.Int32(2)) & ctm.Int32(1),
             )
@@ -3877,7 +3911,7 @@ def ordered_v30_six_yield_kernel(
                 rs_own.bitcast(ctm.Int32),
                 _mapa_shared_cluster(bars.subview(25), rank ^ ctm.Int32(2)),
             )
-        _ds_wait(bars.subview(25), ctm.Int32(0))
+        _ds_wait_cluster(bars.subview(25), ctm.Int32(0))
         denom = rs_own + sDenom[row]
         # Split mode exported the FP32 partial + row stats for EVERY used plan slot, including requests the plan kept
         # whole (count == 1, `direct`): their normalized output is written below and the reducer never reads their

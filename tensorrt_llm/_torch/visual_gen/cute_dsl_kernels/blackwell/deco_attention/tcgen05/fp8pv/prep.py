@@ -87,7 +87,14 @@ from ..prep.basis import (
 from ..prep.encode import encode_kernel, encode_threads, mxfp8_finalize_kernel
 from ..prep.qk_pass import QK_THREADS, X_STAGES, qk_kernel, qk_smooth_kernel
 from .softmax import MIN_SCORE_LOG2
-from .v_pass import V_BLOCK, V_CTAS_PER_SM, V_THREADS, v_encode_kernel, v_scan_kernel
+from .v_pass import (
+    V_BLOCK,
+    V_CTAS_PER_SM,
+    V_SCAN_CTAS_PER_SM,
+    V_THREADS,
+    v_encode_kernel,
+    v_scan_kernel,
+)
 
 
 def _gemm_view(t: cute.Tensor) -> cute.Tensor:
@@ -107,6 +114,7 @@ def _launch_chain(
     lens,
     records: Int64,
     k_mean: Int64,
+    k_center: Int64,
     rotation_t: Int64,
     hot: Hot,
     hot_args: tuple,
@@ -173,7 +181,7 @@ def _launch_chain(
         )
         eig_build = (eig_directions(rank), rows_mode, two_row_sets, separate, grams, head_groups)
         if qk_smoothing:
-            eigs = eig_smooth_kernel(*eig_args, records, k_mean, *eig_build)
+            eigs = eig_smooth_kernel(*eig_args, records, k_mean, k_center, *eig_build)
         else:
             eigs = eig_kernel(*eig_args, *eig_build)
         eigs.launch(
@@ -219,7 +227,7 @@ def _launch_chain(
     vs.launch(
         grid=(v_grid, 1, 1),
         block=(V_THREADS, 1, 1),
-        min_blocks_per_mp=V_CTAS_PER_SM,
+        min_blocks_per_mp=V_SCAN_CTAS_PER_SM,
         use_pdl=pdl and eig,
         stream=stream,
     )
@@ -329,6 +337,7 @@ def _make_host(config: tuple) -> Callable:
         lens,
         records: Int64,
         k_mean: Int64,
+        k_center: Int64,
         rotation_t: Int64,
         score_rows: Int64,
         stream: cuda.CUstream,
@@ -343,6 +352,7 @@ def _make_host(config: tuple) -> Callable:
             lens,
             records,
             k_mean,
+            k_center,
             rotation_t,
             Hot(hot_q_sum, hot_score, hot_perm, hot_moved, hot_pairs, hot_npairs, hot_cands, None),
             (score_rows, nscore, score_chunks, spans, span),
@@ -479,15 +489,15 @@ def run(
         if lens is None
         else (eig and compensated and rows_q.dim() == 2, eig and compensated and map_rows)
     )
-    # The V scan runs beside the eigensolver CTAs, V_CTAS_PER_SM per SM. A pass of at most V_SMALL_PASS_BYTES per
-    # free SM is launched on the SMs that the eigensolver launch leaves free (at least V_SMALL_PASS_MIN_SMS, at most
-    # the device's); a larger one on every SM.
+    # The V scan runs beside the eigensolver CTAs, with a grid of V_CTAS_PER_SM CTAs per SM. A pass of at most
+    # V_SMALL_PASS_BYTES per free SM is launched on the SMs that the eigensolver launch leaves free (at least
+    # V_SMALL_PASS_MIN_SMS, at most the device's); a larger one on every SM.
     eig_ctas = BH * (2 if separate else 1) if eig else 0
     free = min(nsm, max(nsm - eig_ctas, V_SMALL_PASS_MIN_SMS))
     v_sms = free if eig_ctas < nsm and B * SK * H * 16 * 40 <= V_SMALL_PASS_BYTES * free else nsm
     v_grid = min(V_CTAS_PER_SM * v_sms, B * ((SK + V_BLOCK - 1) // V_BLOCK))
-    # a V scan on SMs that also hold eigensolver CTAs takes its work from the counter of the call (v_pass.py)
-    v_counted = int(eig_ctas > 0 and v_sms + min(eig_ctas, nsm) > nsm)
+    # a V scan beside an eigensolver launch takes its work from the counter of the call (v_pass.py)
+    v_counted = int(eig_ctas > 0)
     qgrid = min(nsm, BH * (NB + NBK))
     egrid = min(ENCODE_CTAS_PER_SM * nsm, BH * max(NB, NBK))
     q_sfv = buffers["q_sfv"] if qk == "nvfp4" else gmax
@@ -503,8 +513,14 @@ def run(
         score_chunks, spans, span = hot_sizes(B, k.shape[2], SK, nsm)
     else:
         tensors += (gmax,) * 7
+    pitches = token_pitches(q, k, v)
+    # the V pass computes the row offsets in a block, up to (V_BLOCK - 1) * VP, in 32 bits (v_pass.py)
+    if (V_BLOCK - 1) * pitches[2] >= 2**31:
+        raise ValueError(
+            f"DeCo-Attention supports a V token pitch below {2**31 // (V_BLOCK - 1)} bytes"
+        )
     sizes = (
-        *token_pitches(q, k, v),
+        *pitches,
         v_grid,
         qgrid,
         egrid,
@@ -517,7 +533,8 @@ def run(
     )
     lens_addrs = 0 if lens is None else lens.map(torch.Tensor.data_ptr)
     records_addr = buffers["transform"].data_ptr() if qk_smoothing else 0
-    k_mean_addr = k_mean.data_ptr() if (qk_smoothing and k_mean is not None) else 0
+    k_mean_addr = k_mean.data_ptr() if qk_smoothing and k_mean is not None else 0
+    k_center_addr = buffers["k_mean"].data_ptr() if qk_smoothing else 0
     rot_t_addr = hadamard_t(dev).data_ptr() if qk_smoothing else 0
     pdl = pdl_enabled()
     config = (
@@ -540,6 +557,7 @@ def run(
         lens_addrs,
         records_addr,
         k_mean_addr,
+        k_center_addr,
         rot_t_addr,
     )
     values += (score_rows_addr,)

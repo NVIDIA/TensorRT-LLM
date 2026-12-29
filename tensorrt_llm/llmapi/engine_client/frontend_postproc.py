@@ -8,6 +8,7 @@ import asyncio
 from collections import deque
 from collections.abc import Callable, Mapping
 from copy import copy, deepcopy
+from dataclasses import replace
 from queue import Empty, SimpleQueue
 from threading import Event, Lock, Thread, current_thread
 from time import monotonic
@@ -17,11 +18,12 @@ from weakref import WeakKeyDictionary
 import zmq
 
 from ..._torch.pyexecutor.llm_request import release_undelivered_response
+from ...disaggregated_params import DisaggregatedParams
 from ...executor.utils import EngineDeadError, ErrorResponse, PostprocWorkerConfig, ResponseWrapper
 from ...executor.zmq_wire.codec import ZmqStepResponse
 from ...executor.zmq_wire.transport import StrictProtoWireError
 from ...logger import logger
-from ..utils import AsyncQueue
+from ..utils import AsyncQueue, put_queue_front
 from .postproc_worker import PostprocProcessor, PostprocWorker
 from .result import CompletionOutput, GenerationResult
 
@@ -256,6 +258,7 @@ class FrontendPostprocPool:
         self._closed = False
         self._finished: WeakKeyDictionary[GenerationResult, str] = WeakKeyDictionary()
         self._pending: dict[GenerationResult, Retire] = {}
+        self._pending_counts: dict[GenerationResult, int] = {}
         self._shards = [
             _Shard(
                 config,
@@ -270,9 +273,17 @@ class FrontendPostprocPool:
             shard.thread.start()
 
     @staticmethod
-    def _put_output(result: GenerationResult, output: Response | PostprocWorker.Output) -> None:
+    def _put_output(
+        result: GenerationResult,
+        output: Response | PostprocWorker.Output,
+        *,
+        front: bool = False,
+    ) -> None:
         try:
-            result.queue.put(output)
+            if front:
+                put_queue_front(result.queue, output, notify=True)
+            else:
+                result.queue.put(output)
         except AsyncQueue.EventLoopShutdownError:
             logger.debug(f"Event loop closed for postprocessed request {result.request_id}")
 
@@ -303,6 +314,7 @@ class FrontendPostprocPool:
         if result in self._finished:
             return None
         self._finished[result] = reason
+        self._pending_counts.pop(result, None)
         pending_retire = self._pending.pop(result, None)
         return pending_retire if pending_retire is not None else retire
 
@@ -310,11 +322,30 @@ class FrontendPostprocPool:
         with self._lock:
             return result in self._finished
 
+    def pending_count(self, result: GenerationResult) -> int:
+        """Return a lock-free snapshot of queued or in-flight responses for ``result``."""
+        return self._pending_counts.get(result, 0)
+
+    def buffered_count(
+        self,
+        result: GenerationResult,
+        queue_depth: Callable[[object], int],
+    ) -> int:
+        """Return exact buffered depth across ``result.queue`` and pending shard work.
+
+        ``_process`` publishes to ``result.queue`` and decrements ``_pending_counts``
+        under ``self._lock``, so reading both under the same lock yields an exact sum.
+        """
+        with self._lock:
+            return queue_depth(result.queue) + self._pending_counts.get(result, 0)
+
     def _publish_terminal(
         self,
         result: GenerationResult,
         output: object,
         retire: Retire,
+        *,
+        front: bool = False,
     ) -> None:
         published = getattr(result, "_postproc_terminal_published", None)
         if published is None:
@@ -325,7 +356,7 @@ class FrontendPostprocPool:
                 retire(result.request_id, result)
             finally:
                 if output is not None:
-                    self._put_output(result, output)
+                    self._put_output(result, output, front=front)
         finally:
             published.set()
 
@@ -375,6 +406,7 @@ class FrontendPostprocPool:
             if result in self._finished:
                 return False
             self._finished[result] = "rollback"
+            self._pending_counts.pop(result, None)
             was_pending = self._pending.pop(result, None) is not None
             if was_pending and not self._closed and not shard.dead:
                 shard.queue.put(_DiscardRecord(result.request_id))
@@ -429,6 +461,7 @@ class FrontendPostprocPool:
                     claimed_retire = self._claim_final_locked(result, retire, reason="shard_exit")
                 else:
                     self._pending[result] = retire
+                    self._pending_counts[result] = self._pending_counts.get(result, 0) + 1
                     shard.queue.put((response, result))
                     return
         if claimed_retire is not None:
@@ -448,8 +481,13 @@ class FrontendPostprocPool:
         retire: Retire,
         *,
         reason: str = "error",
+        front: bool = False,
     ) -> None:
-        """Deliver a terminal error even when this request's formatter is blocked."""
+        """Deliver a terminal error even when this request's formatter is blocked.
+
+        When ``front`` is True, enqueue ``error`` ahead of unread items in
+        ``result.queue`` so slow consumers see the abort without draining backlog.
+        """
         shard = self._shards[result.request_id % len(self._shards)]
         with self._lock:
             was_pending = result in self._pending
@@ -457,7 +495,7 @@ class FrontendPostprocPool:
             if claimed_retire is not None and was_pending and not self._closed and not shard.dead:
                 shard.queue.put(_DiscardRecord(result.request_id, reason))
         if claimed_retire is not None:
-            self._publish_terminal(result, error, claimed_retire)
+            self._publish_terminal(result, error, claimed_retire, front=front)
 
     def _process(self, shard: _Shard, response: Response, result: GenerationResult) -> None:
         processor = shard.processor
@@ -480,12 +518,20 @@ class FrontendPostprocPool:
                 output = response
                 final = True
             else:
+                params = result.disaggregated_params
+                if (
+                    result._multimodal_hashes is not None
+                    and getattr(response.result, "mm_embedding_handles", None) is not None
+                ):
+                    params = replace(
+                        params or DisaggregatedParams(), multimodal_hashes=result._multimodal_hashes
+                    )
                 output = processor.process(
                     PostprocWorker.Input(
                         rsp=response,
                         sampling_params=result.sampling_params,
                         postproc_params=result.postproc_params,
-                        disaggregated_params=result.disaggregated_params,
+                        disaggregated_params=params,
                         streaming=result._streaming,
                     ),
                     client_id,
@@ -550,6 +596,7 @@ class FrontendPostprocPool:
         if final:
             with self._lock:
                 retire = self._pending.pop(result, None)
+                self._pending_counts.pop(result, None)
                 if retire is not None:
                     self._finished[result] = "final"
                 else:
@@ -573,9 +620,17 @@ class FrontendPostprocPool:
                 output = output._replace(abort_sent=True)
             with self._lock:
                 retire = self._pending.get(result)
-                if retire is not None and output is not None:
-                    self._put_output(result, output)
-                elif retire is None:
+                if retire is not None:
+                    try:
+                        if output is not None:
+                            self._put_output(result, output)
+                    finally:
+                        remaining = self._pending_counts.get(result, 0) - 1
+                        if remaining <= 0:
+                            self._pending_counts.pop(result, None)
+                        else:
+                            self._pending_counts[result] = remaining
+                else:
                     end_reason = self._finished.get(result, "shutdown")
         if retire is None:
             _clear_completion_state(shard.completion_state, client_id)

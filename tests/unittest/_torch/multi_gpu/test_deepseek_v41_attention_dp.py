@@ -38,6 +38,7 @@ from tensorrt_llm._torch.models.modeling_deepseekv41 import (
 )
 from tensorrt_llm._torch.modules.engram import EngramConfig, EngramHashProvider, adp_exchange
 from tensorrt_llm._torch.modules.engram.functional import engram_gate
+from tensorrt_llm.executor.mpi_session import create_mpi_pool_executor
 from tensorrt_llm.mapping import Mapping
 
 cloudpickle.register_pickle_by_value(sys.modules[__name__])
@@ -398,7 +399,7 @@ def test_attention_dp_engram(world_size: int, num_heads: int, mxfp4: bool) -> No
         return
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"need {world_size} local GPUs or an external MPI launch")
-    with MPIPoolExecutor(max_workers=world_size) as executor:
+    with create_mpi_pool_executor(max_workers=world_size) as executor:
         assert all(
             executor.map(
                 _run_rank, [world_size] * world_size, [num_heads] * world_size, [mxfp4] * world_size
@@ -1684,7 +1685,7 @@ def test_ep2_engram_p2p_and_adp_v256() -> None:
         return
     if torch.cuda.device_count() < 2:
         pytest.skip("need 2 local GPUs or an external 2-rank MPI launch")
-    with MPIPoolExecutor(max_workers=2) as executor:
+    with create_mpi_pool_executor(max_workers=2) as executor:
         skip_reasons = [r for r in executor.map(_run_ep2_p2p_and_adp_v256_rank, range(2)) if r]
         if skip_reasons:
             pytest.skip(skip_reasons[0])

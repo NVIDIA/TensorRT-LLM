@@ -27,6 +27,8 @@ from tensorrt_llm._torch.attention.backends.interface import (
 )
 from tensorrt_llm.quantization.mode import QuantMode
 
+pytestmark = pytest.mark.cpu_only
+
 
 def test_triton_custom_mask_rejects_whole_request_probe() -> None:
     fmha = object.__new__(TritonCustomMaskFmha)

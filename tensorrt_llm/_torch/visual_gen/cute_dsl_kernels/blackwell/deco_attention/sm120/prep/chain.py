@@ -162,6 +162,7 @@ def make_host(
         done_p: Int64,
         tr_p: Int64,
         k_mean_p: Int64,
+        k_center_p: Int64,
         hot_p: Int64,
         score_rows_p: Int64,
         B: Int32,
@@ -260,6 +261,7 @@ def make_host(
             qk_smoothing=QK_SMOOTHING,
             tr_p=tr_p,
             k_mean_p=k_mean_p,
+            k_center_p=k_center_p,
             head_groups=HEAD_GROUPS,
             **({"vtiles": hot.vtiles} if cutlass.const_expr(late) else v_hot),
         ).launch(grid=(neig + nspare, 1, 1), block=(EIG_THREADS, 1, 1), stream=stream)
@@ -450,7 +452,8 @@ def run(
     if comp.basis is not None:
         neig, rows, ut = 0, (None, None), comp.basis
     tr_addr = buffers["transform"].data_ptr() if qk_smoothing else 0
-    km_addr = comp.k_mean.data_ptr() if (qk_smoothing and comp.k_mean is not None) else 0
+    km_addr = comp.k_mean.data_ptr() if qk_smoothing and comp.k_mean is not None else 0
+    kc_addr = buffers["k_mean"].data_ptr() if qk_smoothing else 0
     fn(
         q.data_ptr(),
         k.data_ptr(),
@@ -464,6 +467,7 @@ def run(
         *(buffers[n].data_ptr() if n else 0 for n in host_buffers),
         tr_addr,
         km_addr,
+        kc_addr,
         buffers["hot"].data_ptr() if hot else 0,
         score_rows_addr,
         B,
