@@ -314,12 +314,23 @@ def consumer_select_fused(rows: int, cand_in, topk: int) -> bool:
 
 
 def _reindex_select(
-    data, scale, weights, k_pages, native, ids, counts, positions, k, pdl_hoist: bool = False
+    data,
+    scale,
+    weights,
+    k_pages,
+    native,
+    ids,
+    counts,
+    positions,
+    k,
+    pdl_hoist: bool = False,
+    warp_counts: bool = False,
 ) -> Optional[torch.Tensor]:
     """The candidate logits and the mapped top-k of decode rows in one launch, one cluster per row (the engine's
     `reindex_select_`, the built-in Reindex consumers), the two launches' selection; None where it does not apply
     (shape, row count, the two-launch path not on its fused selection) or would compile under capture. `pdl_hoist`
-    as `reindex_select_`'s: its inputs are final before the launch's PDL predecessor releases it."""
+    as `reindex_select_`'s: its inputs are final before the launch's PDL predecessor releases it. `warp_counts`:
+    `reindex_select_`'s (the same picks)."""
     from tensorrt_llm._torch.attention.backends.sparse.csa2.reindex_select import (
         reindex_select_,
         reindex_select_applies,
@@ -351,6 +362,7 @@ def _reindex_select(
         positions,
         out,
         pdl_hoist=pdl_hoist,
+        warp_counts=warp_counts,
     )
     return out if ran else None
 
@@ -373,7 +385,8 @@ class Csa2ConsumeCandidates(OpWrapper):
     differently from the default).
     `pdl_hoist` (the caller's promise): `cand_in`, `blocks` and the index rows they select are final before the
     one-launch select's PDL predecessor releases it (the launch may gather them ahead of its dependency wait); ignored
-    by the reference.
+    by the reference. `warp_counts` (the caller's load-time choice): the SM103 one-launch select of six rows counts its
+    keys with warp votes (`reindex_select_`); the same picks, ignored by the reference.
     """
 
     ARCHS = frozenset({Arch.SM_103})
@@ -393,6 +406,20 @@ class Csa2ConsumeCandidates(OpWrapper):
                 hist=20000,
                 topk=512,
                 deterministic=True,
+            ),
+        ),
+        Cell(
+            why="tep8 SM103 LL decode: the deterministic six-row consumer counts its keys with warp votes",
+            spec=dict(
+                ratio=1,
+                nreq=1,
+                rows=6,
+                block=8,
+                blocks=2048,
+                hist=20000,
+                topk=512,
+                deterministic=True,
+                warp_counts=True,
             ),
         ),
         Cell(
@@ -424,6 +451,7 @@ class Csa2ConsumeCandidates(OpWrapper):
         decode: bool = False,
         deterministic: bool = False,
         pdl_hoist: bool = False,
+        warp_counts: bool = False,
     ) -> torch.Tensor:
         from tensorrt_llm.deep_gemm import (
             fp8_fp4_paged_sparse_mqa_logits,
@@ -454,7 +482,17 @@ class Csa2ConsumeCandidates(OpWrapper):
             # MV2-EXCEPTION(op): the fused `_reindex_select` (scoring and selection in one launch) is the main path;
             # the logits + top-k launches below run when it declines the shape.
             out = _reindex_select(
-                data, scale, weights, k_pages, native, ids, counts, positions, k_fused, pdl_hoist
+                data,
+                scale,
+                weights,
+                k_pages,
+                native,
+                ids,
+                counts,
+                positions,
+                k_fused,
+                pdl_hoist,
+                warp_counts,
             )
             if out is not None:
                 return out
@@ -533,6 +571,7 @@ class Csa2ConsumeCandidates(OpWrapper):
         decode: bool = False,
         deterministic: bool = False,
         pdl_hoist: bool = False,
+        warp_counts: bool = False,
     ) -> torch.Tensor:
         from .csa2_indexer_decode import dequantize_queries
 
@@ -571,6 +610,7 @@ class Csa2ConsumeCandidates(OpWrapper):
         decode: bool = False,
         deterministic: bool = False,
         pdl_hoist: bool = False,
+        warp_counts: bool = False,
     ) -> None:
         assert blocks is None or (blocks.dtype == torch.int32 and blocks.shape[0] == w.shape[0]), (
             "blocks is the int32 native block table of `csa2_indexer_descriptors`"

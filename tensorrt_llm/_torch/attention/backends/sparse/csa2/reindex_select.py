@@ -904,6 +904,7 @@ _APPLIES: dict = {}
 # rounds on each thread's contiguous register keys.
 _SM107_MAX_ROWS = 8
 _SM107_COMPILED: dict = {}
+_COUNTS_COMPILED: dict = {}
 _SM107_LOGGED: set = set()
 
 
@@ -988,7 +989,9 @@ def _sm107_kernel_class():
         return Uint32(res)
 
     class ReindexSelectSm107Kernel(SinglePassMultiCTARadixTopKClusterKernel):
-        def __init__(self, cluster: int, num_sms: int, hoist_pdl: bool = False):
+        def __init__(
+            self, cluster: int, num_sms: int, hoist_pdl: bool = False, *, warp_counts: bool = False
+        ):
             if cluster not in (8, 16):
                 raise ValueError("CSA2 reindex select fast: 8 or 16 CTAs per row")
             super().__init__(
@@ -1003,6 +1006,7 @@ def _sm107_kernel_class():
             if self.ctas_per_group != cluster:
                 raise ValueError(f"CSA2 reindex select fast: no {cluster}-CTA clusters")
             # hoist_pdl: a PDL launch that gathers the candidates before its dependency wait, then releases dependents.
+            self.warp_counts = warp_counts
             self.hoist_pdl = hoist_pdl
             self.num_threads = THREADS
             self.num_warps = THREADS // 32
@@ -1362,35 +1366,56 @@ def _sm107_kernel_class():
                             part = part + h0[bin_]
                         if bin_ < b1:
                             part = part + h1[bin_]
-                    for off in cutlass.range_constexpr(5):
-                        part = part + cute.arch.shuffle_sync_bfly(part, offset=1 << (4 - off))
+                    if cutlass.const_expr(self.warp_counts):
+                        part = cute.arch.warp_reduction_sum(part)
+                    else:
+                        for off in cutlass.range_constexpr(5):
+                            part = part + cute.arch.shuffle_sync_bfly(part, offset=1 << (4 - off))
                     if lane == 0:
                         cta_counts[warp] = part
                         cta_counts[cluster + warp] = h1[b1]
 
                 # ---- This thread's keys above the pivot and equal to it, warp-scanned in column order.
-                my_gt = Int32(0)
-                my_eq = Int32(0)
-                for j in cutlass.range_constexpr(elems_per_thr):
-                    col = tidx * elems_per_thr + j
-                    if col < actual:
-                        kv = k_reg[j]
-                        if kv < prefix:
-                            my_gt = my_gt + Int32(1)
-                        elif kv == prefix:
-                            my_eq = my_eq + Int32(1)
-                gt_incl = my_gt
-                eq_incl = my_eq
-                for step in cutlass.range_constexpr(5):
-                    ug = cute.arch.shuffle_sync_up(
-                        gt_incl, 1 << step, mask=0xFFFFFFFF, mask_and_clamp=0
-                    )
-                    ueq = cute.arch.shuffle_sync_up(
-                        eq_incl, 1 << step, mask=0xFFFFFFFF, mask_and_clamp=0
-                    )
-                    if lane >= (1 << step):
-                        gt_incl = gt_incl + ug
-                        eq_incl = eq_incl + ueq
+                if cutlass.const_expr(self.warp_counts):
+                    # Inclusive counts for all valid columns through this lane.
+                    mask = Uint32(0xFFFFFFFF) >> Uint32(31 - lane)
+                    my_gt = Int32(0)
+                    my_eq = Int32(0)
+                    gt_incl = Int32(0)
+                    eq_incl = Int32(0)
+                    for j in cutlass.range_constexpr(elems_per_thr):
+                        valid = tidx * elems_per_thr + j < actual
+                        gt = valid & (k_reg[j] < prefix)
+                        eq = valid & (k_reg[j] == prefix)
+                        my_gt = my_gt + Int32(gt)
+                        my_eq = my_eq + Int32(eq)
+                        gt_bits = Uint32(cute.arch.vote_ballot_sync(gt))
+                        eq_bits = Uint32(cute.arch.vote_ballot_sync(eq))
+                        gt_incl = gt_incl + Int32(cute.arch.popc(gt_bits & mask))
+                        eq_incl = eq_incl + Int32(cute.arch.popc(eq_bits & mask))
+                else:
+                    my_gt = Int32(0)
+                    my_eq = Int32(0)
+                    for j in cutlass.range_constexpr(elems_per_thr):
+                        col = tidx * elems_per_thr + j
+                        if col < actual:
+                            kv = k_reg[j]
+                            if kv < prefix:
+                                my_gt = my_gt + Int32(1)
+                            elif kv == prefix:
+                                my_eq = my_eq + Int32(1)
+                    gt_incl = my_gt
+                    eq_incl = my_eq
+                    for step in cutlass.range_constexpr(5):
+                        ug = cute.arch.shuffle_sync_up(
+                            gt_incl, 1 << step, mask=0xFFFFFFFF, mask_and_clamp=0
+                        )
+                        ueq = cute.arch.shuffle_sync_up(
+                            eq_incl, 1 << step, mask=0xFFFFFFFF, mask_and_clamp=0
+                        )
+                        if lane >= (1 << step):
+                            gt_incl = gt_incl + ug
+                            eq_incl = eq_incl + ueq
                 if lane == 31:
                     s_warp_sums[warp] = gt_incl
                     s_warp_eq[warp] = eq_incl
@@ -1399,42 +1424,61 @@ def _sm107_kernel_class():
                 cute.arch.barrier()  # cta_counts, the warp totals and the chunk's positions
 
                 # The CTAs before this one decide its admitted ties and its first output slot.
-                above = Int32(0)
-                ties = Int32(0)
-                if lane < cluster:
-                    above = cta_counts[lane]
-                    ties = cta_counts[cluster + lane]
-                ties_incl = ties
-                for step in cutlass.range_constexpr(self.cluster_steps):
-                    up = cute.arch.shuffle_sync_up(
-                        ties_incl, 1 << step, mask=0xFFFFFFFF, mask_and_clamp=0
-                    )
-                    if lane >= (1 << step):
-                        ties_incl = ties_incl + up
-                admit = remaining_k - (ties_incl - ties)
-                if admit > ties:
-                    admit = ties
-                if admit < 0:
-                    admit = Int32(0)
-                taken = above + admit
-                taken_incl = taken
-                for step in cutlass.range_constexpr(self.cluster_steps):
-                    up = cute.arch.shuffle_sync_up(
-                        taken_incl, 1 << step, mask=0xFFFFFFFF, mask_and_clamp=0
-                    )
-                    if lane >= (1 << step):
-                        taken_incl = taken_incl + up
-                need = cute.arch.shuffle_sync(admit, cta)
-                base = cute.arch.shuffle_sync(taken_incl - taken, cta)
-                total = cute.arch.shuffle_sync(taken_incl, cluster - 1)
+                if cutlass.const_expr(self.warp_counts):
+                    # Each field counts at most 16,384 keys. Neither sum can carry into its neighbor.
+                    earlier_blocks = Int32(0)
+                    if lane < cta:
+                        earlier_blocks = cta_counts[lane] + (cta_counts[cluster + lane] << 16)
+                    earlier_blocks = cute.arch.warp_reduction_sum(earlier_blocks)
+                    earlier_warps = Int32(0)
+                    if lane < warp:
+                        earlier_warps = s_warp_sums[lane] + (s_warp_eq[lane] << 16)
+                    earlier_warps = cute.arch.warp_reduction_sum(earlier_warps)
+                    ties_before = earlier_blocks >> 16
+                    need = cutlass.max(Int32(0), remaining_k - ties_before)
+                    need = cutlass.min(need, cta_counts[cluster + cta])
+                    base = (earlier_blocks & 65535) + cutlass.min(ties_before, remaining_k)
+                    # Only the final CTA uses the end of its output span for padding.
+                    total = base + cta_counts[cta] + need
+                    gt_before = gt_incl - my_gt + (earlier_warps & 65535)
+                    eq_before = eq_incl - my_eq + (earlier_warps >> 16)
+                else:
+                    above = Int32(0)
+                    ties = Int32(0)
+                    if lane < cluster:
+                        above = cta_counts[lane]
+                        ties = cta_counts[cluster + lane]
+                    ties_incl = ties
+                    for step in cutlass.range_constexpr(self.cluster_steps):
+                        up = cute.arch.shuffle_sync_up(
+                            ties_incl, 1 << step, mask=0xFFFFFFFF, mask_and_clamp=0
+                        )
+                        if lane >= (1 << step):
+                            ties_incl = ties_incl + up
+                    admit = remaining_k - (ties_incl - ties)
+                    if admit > ties:
+                        admit = ties
+                    if admit < 0:
+                        admit = Int32(0)
+                    taken = above + admit
+                    taken_incl = taken
+                    for step in cutlass.range_constexpr(self.cluster_steps):
+                        up = cute.arch.shuffle_sync_up(
+                            taken_incl, 1 << step, mask=0xFFFFFFFF, mask_and_clamp=0
+                        )
+                        if lane >= (1 << step):
+                            taken_incl = taken_incl + up
+                    need = cute.arch.shuffle_sync(admit, cta)
+                    base = cute.arch.shuffle_sync(taken_incl - taken, cta)
+                    total = cute.arch.shuffle_sync(taken_incl, cluster - 1)
 
-                # This thread's first slot: the keys above the pivot in lower columns, plus the admitted ties there.
-                gt_before = gt_incl - my_gt
-                eq_before = eq_incl - my_eq
-                for w in cutlass.range_constexpr(num_warps):
-                    if w < warp:
-                        gt_before = gt_before + s_warp_sums[w]
-                        eq_before = eq_before + s_warp_eq[w]
+                    # This thread's first slot: the keys above the pivot in lower columns, plus the admitted ties there.
+                    gt_before = gt_incl - my_gt
+                    eq_before = eq_incl - my_eq
+                    for w in cutlass.range_constexpr(num_warps):
+                        if w < warp:
+                            gt_before = gt_before + s_warp_sums[w]
+                            eq_before = eq_before + s_warp_eq[w]
                 eq_admitted_before = eq_before
                 if eq_admitted_before > need:
                     eq_admitted_before = need
@@ -1521,10 +1565,16 @@ def _sm107_kernel_class():
                 s_scalars[0] = Int32(0)
                 s_scalars[1] = remaining_k
             cute.arch.barrier()
-            before = Int32(0)
-            for w in cutlass.range_constexpr(self.num_warps):
-                if w < warp:
-                    before = before + warp_totals[w]
+            if cutlass.const_expr(self.warp_counts):
+                before = Int32(0)
+                if lane < warp:
+                    before = warp_totals[lane]
+                before = cute.arch.warp_reduction_sum(before)
+            else:
+                before = Int32(0)
+                for w in cutlass.range_constexpr(self.num_warps):
+                    if w < warp:
+                        before = before + warp_totals[w]
             inclusive = inclusive + before
             previous = inclusive - count
             if (tidx % 2) == 0:
@@ -1743,7 +1793,8 @@ def _sm107_kernel_class():
 
 
 def _sm107_reindex_select(
-    q, sf_q, weights, pages, table, row_requests, blocks, counts, positions, output, cluster, num_sms, hoist: bool
+    q, sf_q, weights, pages, table, row_requests, blocks, counts, positions, output, cluster, num_sms, hoist: bool,
+    warp_counts: bool = False,
 ) -> bool:  # fmt: skip
     """`reindex_select_` on ReindexSelectSm107Kernel (the checks of `reindex_select_` already ran; `counts` is flat)."""
     import cuda.bindings.driver as cuda
@@ -1779,6 +1830,28 @@ def _sm107_reindex_select(
         fn = _SM107_COMPILED[key] = cute.compile(
             _sm107_kernel_class()(cluster, num_sms, hoist_pdl=hoist), *args
         )
+    if (
+        warp_counts
+        and rows == 6
+        and cluster == 16
+        and num_sms == 152
+        and hoist
+        and torch.cuda.get_device_capability(q.device) == (10, 3)
+    ):
+        # Capture can use the warmed default if only the warp-count specialization is cold.
+        counts_fn = _COUNTS_COMPILED.get(key)
+        if counts_fn is None and not torch.cuda.is_current_stream_capturing():
+            counts_fn = _COUNTS_COMPILED[key] = cute.compile(
+                _sm107_kernel_class()(cluster, num_sms, hoist_pdl=True, warp_counts=True), *args
+            )
+        if counts_fn is not None:
+            fn = counts_fn
+            if torch.cuda.is_current_stream_capturing():
+                from tensorrt_llm.logger import logger
+
+                logger.info_once(
+                    "CSA2 captured six-row Reindex warp counts on SM103", key="sm103_reindex_counts"
+                )
     if (rows, cluster, hoist) not in _SM107_LOGGED:
         _SM107_LOGGED.add((rows, cluster, hoist))
         from tensorrt_llm.logger import logger
@@ -1878,13 +1951,17 @@ def reindex_select_(
     output: torch.Tensor,
     cluster: int | None = None,
     pdl_hoist: bool = False,
+    warp_counts: bool = False,
 ) -> bool:
     """Top-512 positions per row into ``output`` [R, 512] int32 from ``q`` [R, 32, 64] MXFP4 and
     index ``pages`` [P, 64, 1, 68]. Return False if there is no eligible cluster or if compilation
     would be required during capture.
 
     ``pdl_hoist`` (the caller's promise): every writer of ``blocks``, ``counts``, ``positions``, ``table``,
-    ``row_requests`` and their ``pages`` rows completed before this launch's PDL predecessor releases it."""
+    ``row_requests`` and their ``pages`` rows completed before this launch's PDL predecessor releases it.
+    ``warp_counts`` (the caller's load-time choice): on SM103, ``ReindexSelectSm107Kernel`` of six rows on 16-CTA
+    clusters with ``pdl_hoist`` counts the keys above and at the pivot with warp votes and reductions; the same
+    picks."""
     from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 
     from .decode_select import _max_cluster_size
@@ -1985,7 +2062,8 @@ def reindex_select_(
     if _sm107_applies(rows, cluster, num_sms, q.device):
         hoist = bool(pdl_hoist) and _ENABLE_PDL
         return _sm107_reindex_select(
-            q, sf_q, weights, pages, table, row_requests, blocks, counts, positions, output, cluster, num_sms, hoist
+            q, sf_q, weights, pages, table, row_requests, blocks, counts, positions, output, cluster, num_sms, hoist,
+            warp_counts,
         )  # fmt: skip
     key = (num_sms, cluster, q.device.index)
     gmem = cute.AddressSpace.gmem

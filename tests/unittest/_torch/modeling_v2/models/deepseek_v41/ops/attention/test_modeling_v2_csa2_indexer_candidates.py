@@ -13,6 +13,8 @@ import pytest
 import torch
 from _v41_util import DEV, IS_SM103, check_consumer_picks, request_index_pools
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
 __extra_import_path__ = ["../../../.."]
 from _precision import true_fp32_matmul  # noqa: E402
 from _validating import certifying  # noqa: E402,F401
@@ -103,8 +105,10 @@ def test_publish_certified_cells(cell, certifying):  # noqa: F811
     "cell", consume_candidates.CELLS, ids=[c.why[:44] for c in consume_candidates.CELLS]
 )
 def test_consume_certified_cells(cell, certifying):  # noqa: F811
-    certifying(consume_candidates)
     s = cell.spec
+    if s.get("warp_counts") and not get_env_enable_pdl():
+        pytest.skip("the warp-count select is a hoisted PDL launch")
+    certifying(consume_candidates)
     c = _setup(s)
     det = dict(deterministic=True) if s.get("deterministic") else {}
     cand = publish_candidates(
@@ -113,7 +117,10 @@ def test_consume_certified_cells(cell, certifying):  # noqa: F811
     q2 = _qdq(torch.randn_like(c["q"].float()).bfloat16())
     topk = s.get("topk", TOPK)
     args = (q2, c["w"], c["rid"], c["pool"], c["table"], s["ratio"], topk, cand, c["c_len"])
-    got = consume_candidates(*args, **det)
+    form = dict(warp_counts=True, pdl_hoist=True) if s.get("warp_counts") else {}
+    got = consume_candidates(*args, **det, **form)
+    if form:  # the warp-vote key counts: the plain hoisted select's picks
+        assert torch.equal(got, consume_candidates(*args, pdl_hoist=True, **det))
     if det:  # the TP replicas' build: the same picks on every call, in the one-launch and the two-launch form
         assert torch.equal(got, consume_candidates(*args, **det))
         two = consume_candidates(*args, fused=False, **det)

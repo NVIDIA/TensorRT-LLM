@@ -929,6 +929,7 @@ class _Attention(nn.Module):
                 # a consumer's one-launch select may gather its candidate rows before its PDL wait: they are final once
                 # this layer's store passed its own wait, which follows the source's index rows and publication
                 reindex_pdl_hoist=self.uses_cands,
+                reindex_warp_counts=self._sm103_single_request,
             )  # as the engine at decode: the multi-CTA block top-k of the candidates
             if side is not None:
                 if not consumer_select_fused(pos.shape[0], cands, self.index_topk):

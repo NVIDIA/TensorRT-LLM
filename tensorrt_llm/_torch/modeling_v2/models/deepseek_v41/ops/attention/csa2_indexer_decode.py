@@ -625,6 +625,8 @@ class Csa2IndexerTopkDecode(OpWrapper):
     A one-request decode batch with `desc` scores with the CSA2 full-logits kernel where the device has it (SM107);
     `full_logits_required` refuses a call that kernel does not take, `full_logits_evict_first` / `_holes` /
     `_early_loads` pick its load forms, and `reindex_pdl_hoist` promises the select's inputs are final at launch.
+    `reindex_warp_counts` (the caller's load-time choice): a consumer's SM103 one-launch select of six rows counts its
+    keys with warp votes (`consume_candidates`' `warp_counts`); the same picks.
 
     `deterministic` (identical attention replicas): the GVR engine's deterministic build and, where an exact radix
     kernel would select, `stable_topk_`, so two replicas holding the same scores pick the same keys.
@@ -754,6 +756,7 @@ class Csa2IndexerTopkDecode(OpWrapper):
         full_logits_evict_first: bool = False,
         full_logits_holes: Optional[torch.Tensor] = None,
         full_logits_early_loads: bool = False,
+        reindex_warp_counts: bool = False,
     ) -> tuple:
         from tensorrt_llm import deep_gemm  # noqa: F401  (availability)
 
@@ -789,7 +792,7 @@ class Csa2IndexerTopkDecode(OpWrapper):
             return consume_candidates(
                 q, w, rid, index_pool, table, ratio, topk, cand_in, clen_i32, blocks, cand_sched,
                 decode=not prefill_select, deterministic=deterministic,
-                pdl_hoist=reindex_pdl_hoist and not prefill_select,
+                pdl_hoist=reindex_pdl_hoist and not prefill_select, warp_counts=reindex_warp_counts,
             ), None  # fmt: skip
         rpr = (
             rows_per_request
@@ -1045,6 +1048,7 @@ class Csa2IndexerTopkDecode(OpWrapper):
         full_logits_evict_first: bool = False,
         full_logits_holes: Optional[torch.Tensor] = None,
         full_logits_early_loads: bool = False,
+        reindex_warp_counts: bool = False,
     ):
         """The dense per-request oracle `csa2_indexer_topk` (segments rebuilt from `rid` on the host).
 
@@ -1112,6 +1116,7 @@ class Csa2IndexerTopkDecode(OpWrapper):
         full_logits_evict_first: bool = False,
         full_logits_holes: Optional[torch.Tensor] = None,
         full_logits_early_loads: bool = False,
+        reindex_warp_counts: bool = False,
     ) -> None:
         _is_valid_queries(
             q, w, pos, rid, index_pool, table, ratio, topk, bf16_weights=cand_in is not None

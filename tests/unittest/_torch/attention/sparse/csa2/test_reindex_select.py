@@ -434,6 +434,42 @@ def test_sm103_reindex_select_and_mapped_radix_cl22_bitwise_exact(monkeypatch, r
             True,
         )
         assert torch.equal(unaligned_out, ref_out)
+        # Reuse the six-row fixture to check the SM103 warp counts and the cold capture fallback.
+        if (
+            rs._ENABLE_PDL
+            and torch.cuda.get_device_properties(q_arg.device).multi_processor_count == 152
+            and decode_select._max_cluster_size() >= 16
+        ):
+            with monkeypatch.context() as patch:
+                patch.setattr(rs, "_COUNTS_COMPILED", {})
+                output = torch.empty_like(ref_out)
+                inputs = list(fused_calls[0][:9])
+                inputs[2] = w_arg.clone()
+                inputs[7] = cnt_arg.clone()
+                assert orig_fused(*inputs, output, pdl_hoist=True)
+                default_key = (152, 16, q_arg.device.index, True)
+                default = rs._SM107_COMPILED[default_key]
+                for warmed in (False, True):
+                    if warmed:
+                        assert orig_fused(*inputs, output, pdl_hoist=True, warp_counts=True)
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph):
+                        assert orig_fused(*inputs, output, pdl_hoist=True, warp_counts=True)
+                    assert (default_key in rs._COUNTS_COMPILED) == warmed
+                    assert rs._SM107_COMPILED[default_key] is default
+                    output.fill_(-2)
+                    graph.replay()
+                    assert torch.equal(output, ref_out)
+
+                # All keys now tie. Short rows copy their positions and partial CTAs ignore padding.
+                inputs[2].zero_()
+                lengths = cnt_arg.new_tensor([0, 512, 513, 1025, 4097, 16383])
+                inputs[7].view(-1).copy_(torch.minimum(cnt_arg.view(-1), lengths))
+                output.fill_(-2)
+                graph.replay()
+                col = torch.arange(TOP_K, device=q_arg.device)
+                expected = torch.where(col < inputs[7].view(-1, 1), pos_arg[:, :TOP_K], -1)
+                assert torch.equal(output, expected)
     elif rows == 24:
         direct_out = torch.empty_like(ref_out)
         with pytest.raises(RuntimeError, match="table must be CUDA int32"):
