@@ -1309,13 +1309,24 @@ def worker_main(
                      "green")
 
         try:
-            worker = worker_cls(postproc_worker_config=postproc_worker_config,
-                                is_llm_executor=is_llm_executor,
-                                hf_model_dir=hf_model_dir,
-                                tokenizer=tokenizer,
-                                llm_args=llm_args,
-                                rpc_addr=rpc_addr,
-                                hmac_key=hmac_key)
+            from tensorrt_llm._startup import multicast_notifier
+
+            # Only the ordinary proxy understands the phase messages.
+            notify = (worker_init_status_queue.notify_with_retry
+                      if is_leader and supervised is None and getattr(
+                          llm_args, "moe_replica_size", 1) == 3 else None)
+            token = multicast_notifier.set(notify)
+            try:
+                worker = worker_cls(
+                    postproc_worker_config=postproc_worker_config,
+                    is_llm_executor=is_llm_executor,
+                    hf_model_dir=hf_model_dir,
+                    tokenizer=tokenizer,
+                    llm_args=llm_args,
+                    rpc_addr=rpc_addr,
+                    hmac_key=hmac_key)
+            finally:
+                multicast_notifier.reset(token)
         except Exception as e:
             # Classify here: the cause chain and traceback are lost once the
             # exception is pickled to the proxy.

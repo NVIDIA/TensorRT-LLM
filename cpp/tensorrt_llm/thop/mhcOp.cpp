@@ -625,6 +625,12 @@ void mhcMxfp8QuantizeV256Sm103Op(torch::Tensor x, torch::Tensor quantOut, torch:
         x.stride(0), usePdl, stream);
 }
 
+void rejectDkgFunctionalization(c10::OperatorHandle const&, torch::jit::Stack*)
+{
+    TORCH_CHECK(false,
+        "mhc_dkg_obar_sm103 does not support functionalization because cloning the workspace loses its multicast "
+        "mapping");
+}
 } // anonymous namespace
 
 TORCH_LIBRARY_FRAGMENT(trtllm, m)
@@ -714,6 +720,11 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
     m.def(
         "mhc_mxfp8_quantize_v256_sm103("
         "Tensor x, Tensor(a!) quant_out, Tensor(b!) scale_out, bool use_pdl=True) -> ()");
+}
+
+TORCH_LIBRARY_IMPL(trtllm, Functionalize, m)
+{
+    m.impl("mhc_dkg_obar_sm103", torch::CppFunction::makeFromBoxedFunction<&rejectDkgFunctionalization>());
 }
 
 TORCH_LIBRARY_IMPL(trtllm, CUDA, m)

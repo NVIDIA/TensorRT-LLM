@@ -4629,6 +4629,25 @@ def test_sm103_low_m_dense_exact(rows):
         assert raw[:, 1].isnan().all()
         assert (raw[:, 2:] == 1).all()
 
+    if rows == 2:
+        # The first three 640-column warp totals are 4s, -3s, 3s
+        # (s = 2^-127). The intermediate s must survive fast math.
+        w = torch.zeros_like(w13, dtype=torch.bfloat16)
+        w[:384, 0] = 2
+        w[384:, 0], w[384:, 640], w[384:, 1280] = 4, -3, 3
+        w13.copy_(w)
+        scales[:384].fill_(127)
+        scales[384:].zero_()
+        for replay in (False, True):
+            x.normal_(generator=gen)
+            x[:, ::640] = 1
+            if replay:
+                graph.replay()
+                hidden = output[1]
+            else:
+                hidden = run(True)[1]
+            assert (hidden.view(torch.int16) == 0x0161).all()
+
 
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),

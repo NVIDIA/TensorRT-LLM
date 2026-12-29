@@ -43,7 +43,7 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("availability", ["all", "none", "mixed", "error"])
+@pytest.mark.parametrize("availability", ["all", "none", "mixed", "error", "penalty", "rejection"])
 def test_replica_vocab_sampler_agreement(monkeypatch, availability):
     from tensorrt_llm._torch.distributed.communicator import Distributed
     from tensorrt_llm._torch.modules.embedding import LMHead
@@ -54,7 +54,11 @@ def test_replica_vocab_sampler_agreement(monkeypatch, availability):
     worker = DSv4DSparkWorker.__new__(DSv4DSparkWorker)
     worker.mapping = Mapping(world_size=24, tp_size=8, rank=19, moe_replica_size=3)
     worker._vocab_sharded_sampler = None
-    monkeypatch.setattr(worker, "_can_capture_fused_target_gumbel", lambda head: False)
+    worker.spec_config = SimpleNamespace(
+        enable_penalty=availability == "penalty", use_rejection_sampling=availability == "rejection"
+    )
+    capture = Mock(return_value=False)
+    monkeypatch.setattr(worker, "_can_capture_fused_target_gumbel", capture)
     head = Mock(
         spec=LMHead,
         mapping=worker.mapping,
@@ -73,6 +77,14 @@ def test_replica_vocab_sampler_agreement(monkeypatch, availability):
     dist = Mock()
     dist.allgather.side_effect = [[None] * 24, choices]
     monkeypatch.setattr(Distributed, "get", staticmethod(lambda mapping: dist))
+    if availability in ("penalty", "rejection"):
+        worker.prepare_vocab_sharded_sampling(head)
+        create.assert_not_called()
+        dist.allgather.assert_not_called()
+        capture.assert_called_once_with(head)
+        assert worker._vocab_sharded_sampler is None
+        assert not worker.samples_from_vocab_shards
+        return
     if availability == "error":
         create.side_effect = ValueError("allocation failed")
         dist.allgather.side_effect = lambda status: [None] * 19 + [status] + [None] * 4

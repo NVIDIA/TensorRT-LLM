@@ -102,6 +102,8 @@ l0_cpu:
   - unittest/_torch/compilation/test_phase_selective_forward.py
   - unittest/_torch/compilation/test_remove_copy_pass.py
   - unittest/_torch/distributed
+  - unittest/_torch/modules/test_low_m_gemm.py::test_shared_tile_round_trip_and_rejection
+  - unittest/_torch/modules/test_low_m_gemm.py::test_shared_tile_split_hf_buckets
   # -m cpu_only selects only the marked tests here; the directory's GPU tests stay on l0_b200.
   - unittest/_torch/kv_cache_compression
   # The qwen4_exp FP8 target's cpu_only tests; this stage runs -m cpu_only, so the directory's
@@ -257,6 +259,7 @@ l0_cpu:
   - unittest/grpc/openengine/test_reload_connection.py
   - unittest/grpc/smg/test_smg.py::test_streaming_deltas_preserve_sequences_logprobs_and_final_tokens
   - unittest/grpc/smg/test_smg.py::test_streaming_empty_token_history
+  - unittest/grpc/smg/test_smg.py::test_server_info_reports_launched_world
   - unittest/grpc/test_grpc_optional.py::test_protobuf_warning_in_fresh_process
   - unittest/grpc/test_grpc_optional.py::test_cpp_protobuf_does_not_warn
   - unittest/grpc/test_grpc_optional.py::test_protobuf_warning_skips_unavailable_api
@@ -425,6 +428,7 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep/test_modeling_v2_dep_megamoe_config.py
   - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__cep2/test_cp_plan.py
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/engram/engram_table/test_modeling_v2_engram_node_share.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_mxfp8_linear.py::test_ue8m0_reserved_scale
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe/test_modeling_v2_nvfp4_fc1_scale_fold.py
   - unittest/_torch/modeling_v2/models/deepseek_v41/vision/test_modeling_v2_image_model.py
   # Kimi K3.1 family: pytest_ignore_collect keeps only the files marked cpu_only (routing, config, the DFlash

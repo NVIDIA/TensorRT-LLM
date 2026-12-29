@@ -2416,10 +2416,10 @@ class DeepseekV4MoE(nn.Module):
             swiglu_limit=swiglu_limit,
             **shared_mlp_kwargs,
         )
-        if self.gate.replica_low_m:
+        if self._full_tp_shared_piece is not None:
+            # The full-TP decode weights pack tile multipliers as UE8M0 bytes.
             for linear in (self.shared_experts.gate_up_proj, self.shared_experts.down_proj):
-                # The V4.1 loader already rounded the shared tiles to UE8M0.
-                linear.preserve_ue8m0_tiles = True
+                linear.pack_shared_ue8m0_tiles = True
 
         self.allreduce = None
         if not self.use_dp and self.mapping.tp_size > 1:

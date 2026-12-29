@@ -400,8 +400,7 @@ class ReplicaLamportWorkspace:
     buffer_bytes = 8 * 6 * 5120 * 2
 
     def __init__(self, mapping):
-        import time
-
+        from tensorrt_llm._startup import notify_multicast
         from tensorrt_llm._utils import mpi_comm
         from tensorrt_llm.bindings.internal.runtime import McastGPUBuffer
 
@@ -411,6 +410,10 @@ class ReplicaLamportWorkspace:
 
         comm = mpi_comm()
         with replica_setup(mapping, "multicast admission"):
+            if mapping.rank == 0:
+                notify_multicast(True)
+            device_index = torch.cuda.current_device()
+            mpi_handle = comm.py2f()
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("Create the replica workspace before graph capture")
             if torch.cuda.get_device_capability() != (10, 3):
@@ -433,9 +436,9 @@ class ReplicaLamportWorkspace:
                 3 * self.buffer_bytes,
                 24,
                 mapping.rank,
-                torch.cuda.current_device(),
+                device_index,
                 True,
-                comm.py2f(),
+                mpi_handle,
             )
             shape = (3 * self.buffer_bytes // 4,)
             self.local = self.handle.get_uc_buffer(mapping.rank, shape, torch.float32, 0)
@@ -451,20 +454,27 @@ class ReplicaLamportWorkspace:
                 device=device,
             )
             torch.cuda.current_stream().synchronize()
-            register_component(ReplicaMulticastProvider, self.local, torch.cuda.current_device())
-        ready = comm.Ibarrier()
-        deadline = time.monotonic() + 60
-        while not ready.Test():
-            if time.monotonic() >= deadline:
-                raise TimeoutError("Replica multicast initialization timed out")
-            time.sleep(0.001)
+            register_component(ReplicaMulticastProvider, self.local, device_index)
+        # The status exchange above already establishes readiness. A worker
+        # barrier cannot time out a stalled stream. Direct MPI launches must
+        # supply a launcher timeout; workers never abort a shared session.
+        if mapping.rank == 0:
+            notify_multicast(False)
 
         self._mapping = mapping
         self._boundaries: dict[tuple, dict[bool, Callable]] = {}
 
     def boundary(self, *args, use_pdl: bool, early_clear: bool, **kwargs):
         """Warm both FC2 variants before any rank starts its device watchdog."""
-        key = (args, use_pdl, tuple(kwargs.items()))
+        # The FC2 allocation is padded locally. Its packed stride, top-k and
+        # scale dtype are invariant, but its capacity is not a session mode.
+        if kwargs.get("moe") is not None:
+            _, top_k, dtype = kwargs["moe"]
+            kwargs["moe"] = (2, top_k, dtype)
+        # Zero-length regions are no-ops, so local prefetch hints need no
+        # separate compilation or collective.
+        kwargs["l2_prefetch"] = True
+        key = (args, use_pdl, tuple(sorted(kwargs.items())))
         if key not in self._boundaries:
             from ...distributed.communicator import replica_setup
 
@@ -897,6 +907,13 @@ def _early_clear(x_partial, allreduce, use_pdl: bool, m: int) -> bool:
     return ok
 
 
+def _boundary_fc2_view(fc2: torch.Tensor, replica: int | None):
+    view = graph_safe_from_dlpack(fc2)
+    if replica is not None:
+        return view.mark_compact_shape_dynamic(mode=0, stride_order=(0, 1))
+    return view
+
+
 @functools.lru_cache(maxsize=None)
 def _compiled_allreduce_boundary(
     m: int,
@@ -974,7 +991,7 @@ def _compiled_allreduce_boundary(
         graph_safe_from_dlpack(torch.empty((m, hidden), dtype=torch.bfloat16, device=dev)),
         graph_safe_from_dlpack(table),
         cutlass.Int32(0),
-        graph_safe_from_dlpack(fc2),
+        _boundary_fc2_view(fc2, replica),
         graph_safe_from_dlpack(scales),
         graph_safe_from_dlpack(perm),
         graph_safe_from_dlpack(shared),
@@ -1120,7 +1137,7 @@ def mhc_allreduce_post_collapse_norm(
         graph_safe_from_dlpack(out),
         graph_safe_from_dlpack(table),
         cutlass.Int32(allreduce.rank),
-        graph_safe_from_dlpack(fc2),
+        _boundary_fc2_view(fc2, replica),
         graph_safe_from_dlpack(scales),
         graph_safe_from_dlpack(perm),
         graph_safe_from_dlpack(shared),

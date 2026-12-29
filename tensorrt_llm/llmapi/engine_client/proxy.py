@@ -2128,6 +2128,12 @@ class GenerationExecutorProxy(GenerationExecutor):
         """
         if self._owns_mpi_session:
             self.mpi_session.shutdown_abort(reason=reason)
+        else:
+            from tensorrt_llm._startup import startup_owner
+
+            owner = startup_owner.get()
+            if owner is not None and owner[0] is self.mpi_session:
+                owner[1](reason)
 
     def _fail_initialization(self,
                              error: BaseException,
@@ -2272,16 +2278,34 @@ class GenerationExecutorProxy(GenerationExecutor):
 
     def _wait_for_executor_workers_ready(self) -> tuple:
         """Wait for worker readiness while monitoring published processes."""
-        worker_processes_registered = False
+        from tensorrt_llm._startup import MULTICAST_STATUS
 
+        worker_processes_registered = False
+        deadline = None
         while True:
-            if self.worker_init_status_queue.poll(1):
+            wait = 1.0
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._fail_initialization(
+                        TimeoutError(
+                            "Replica multicast initialization timed out after 60 seconds"
+                        ))
+                wait = min(wait, remaining)
+            if self.worker_init_status_queue.poll(wait):
                 status = self.worker_init_status_queue.get()
                 # Send ACK to the worker
                 self.worker_init_status_queue.put("ACK")
                 logger.info("get signal from executor worker")
 
                 signal = status[0]
+                if signal == MULTICAST_STATUS:
+                    # A duplicate start must not extend a stalled operation.
+                    if not status[1]:
+                        deadline = None
+                    elif deadline is None:
+                        deadline = time.monotonic() + 60
+                    continue
                 if signal == self.WORKER_PROCESS_IDENTITIES_SIGNAL:
                     if len(status) != 3:
                         raise RuntimeError(

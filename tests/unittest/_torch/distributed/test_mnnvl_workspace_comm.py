@@ -409,9 +409,17 @@ def test_replica_boundary_warmup_order(monkeypatch):
     monkeypatch.setattr(mhc_lowm, "_compiled_allreduce_boundary", compile_kernel)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda device: events.append("sync"))
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    assert workspace.boundary(6, use_pdl=True, early_clear=False) is kernels[False]
+
+    def lookup(rows, hint, early=False):
+        return workspace.boundary(
+            6, use_pdl=True, early_clear=early, moe=(rows, 6, torch.float32), l2_prefetch=hint
+        )
+
+    assert lookup(43, False) is kernels[False]
+    # Only one TP8's allocation and hint changed. Its peers reuse the warm mode.
+    assert lookup(96, True) is kernels[False]
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    assert workspace.boundary(6, use_pdl=True, early_clear=True) is kernels[True]
+    assert lookup(128, False, True) is kernels[True]
     with pytest.raises(RuntimeError, match="eager warmup"):
         workspace.boundary(6, use_pdl=False, early_clear=False)
     assert events == [("compile", False), ("compile", True), "sync", "vote"]
@@ -654,3 +662,148 @@ def test_replica_v1_admission_and_refit(monkeypatch, case):
         else:
             layer._mhc_fused_allreduce.assert_called_once()
             convert.assert_called_once_with(linear.weight_scale, 5120, 1024, 32)
+
+
+@pytest.mark.cpu_only
+def test_replica_borrows_active_tp_without_replacing_ordinary_split(mpi_mode, monkeypatch):
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.distributed import communicator, ll_exchange
+    from tensorrt_llm._torch.distributed import mnnvl_memory as mm
+    from tensorrt_llm.mapping import Mapping
+
+    cls = mm.TpMnnvlMemory
+    ordinary = Mapping(world_size=24, tp_size=8, pp_size=3, rank=0)
+    mapping = Mapping(world_size=24, tp_size=8, rank=0, moe_replica_size=3)
+    parent = Mock()
+    monkeypatch.setattr(mm, "mpi_disabled", lambda: False)
+    monkeypatch.setattr(mm, "mpi_comm", lambda: parent)
+    monkeypatch.setattr(communicator, "mpi_comm", lambda: parent)
+    dist = communicator.MPIDist(mapping)
+    monkeypatch.setattr(dist, "_validate_world_size", lambda: None)
+    monkeypatch.setattr(communicator.Distributed, "get", staticmethod(lambda m: dist))
+    monkeypatch.setattr(cls, "comm", None)
+    monkeypatch.setattr(cls, "comm_signature", None)
+    original = cls.get_comm(ordinary)
+    borrowed = cls.get_comm(mapping)
+    cache = ll_exchange._exchange_cache(mapping, ll_exchange._EXCHANGES)
+    cache["declined"] = None
+    assert cls.get_comm(ordinary) is original
+    parent.Split.assert_called_once()
+    assert cls.get_comm(mapping) is borrowed
+    record = SimpleNamespace(
+        borrowed_tp=True, pending_comm=Mock(), state=mm._MnnvlAllocationState.RESTORING
+    )
+    monkeypatch.setattr(cls, "allocated_map", {1: record})
+    allocation = cls.__new__(cls)
+    allocation.ptr = 1
+    try:
+        allocation._checkpoint_restore_complete()
+    finally:
+        del allocation.ptr
+    assert cls.get_comm(ordinary) is original
+    parent.Split.assert_called_once()
+    parent = Mock()
+    assert "declined" not in ll_exchange._exchange_cache(mapping, ll_exchange._EXCHANGES)
+    assert cls.get_comm(mapping) is not borrowed
+    parent.Get_group.return_value.Incl.assert_called_once_with(tuple(mapping.tp_group))
+    parent.Split.assert_not_called()
+    assert isinstance(borrowed, Mock)
+    borrowed.Free.assert_not_called()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("stage", ["device", "granularity", "reserve", "peer_reserve"])
+def test_replica_fabric_reservation_failure(monkeypatch, stage):
+    from tensorrt_llm._torch.distributed import mnnvl_memory as mm
+
+    cls = mm.TpMnnvlMemory
+    mapping = Mock(moe_replica_size=3, rank=0)
+    comm = Mock()
+    comm.Get_rank.return_value = 0
+    comm.Get_size.return_value = 8
+    reports = []
+
+    def gather(value):
+        reports.append(value)
+        if len(reports) == 1:
+            return [value, *((r, None) for r in range(1, 8))]
+        if len(reports) == 2:
+            return [value] * 8
+        return [value, "OOM" if stage == "peer_reserve" else None] + [None] * 6
+
+    comm.allgather.side_effect = gather
+    monkeypatch.setattr(mm, "mpi_disabled", lambda: False)
+    monkeypatch.setattr(cls, "get_comm", lambda m: comm)
+    monkeypatch.setattr(mm.MnnvlMemory, "initialize", lambda: None)
+    monkeypatch.setattr(mm.MnnvlMemory, "dev_id", 0)
+    cuda = Mock()
+    monkeypatch.setattr(mm, "cuda", cuda)
+    monkeypatch.setattr(mm, "_check_cu_result", lambda x: x)
+    cuda.cuCtxGetDevice.return_value = 1 if stage == "device" else 0
+    cuda.cuMemAddressReserve.return_value = 8192
+    if stage == "reserve":
+        cuda.cuMemAddressReserve.side_effect = RuntimeError("OOM")
+    granularity = Mock(return_value=4096)
+    if stage == "granularity":
+        granularity.side_effect = RuntimeError("granularity")
+    monkeypatch.setattr(cls, "get_allocation_granularity", granularity)
+    for name in (
+        "current_start_address",
+        "current_rank_stride",
+        "current_mem_offset",
+        "current_address_comm_size",
+    ):
+        monkeypatch.setattr(cls, name, 0)
+    export = Mock()
+    monkeypatch.setattr(cls, "_create_and_map_handles", export)
+    with pytest.raises(RuntimeError, match="device check|reservation"):
+        cls.open_mnnvl_memory(mapping, 16)
+    export.assert_not_called()
+    assert cuda.cuMemAddressFree.call_count == int(stage == "peer_reserve")
+    assert cls.current_start_address == 0
+    assert len(reports) == (1 if stage == "device" else 3)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("ipc", [False, True])
+@pytest.mark.parametrize("stage", ["allocate", "local_sync", "peer_sync"])
+def test_replica_peer_failure_reaches_tp_before_session(monkeypatch, ipc, stage):
+    from unittest.mock import MagicMock
+
+    from tensorrt_llm import _ipc_utils
+    from tensorrt_llm._torch.distributed import mnnvl_memory as mm
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+    from tensorrt_llm._torch.distributed.peer_buffers import PeerBuffers, PeerTransport
+
+    mapping = Mock(moe_replica_size=3, tp_size=8, tp_rank=0, gpus_per_node=8)
+    comm = Mock()
+    monkeypatch.setattr(Distributed, "get", staticmethod(lambda m: comm))
+    runtime = Mock()
+    runtime.cudaMalloc.return_value = (0, 4096)
+    runtime.cudaIpcGetMemHandle.return_value = (0, 1)
+    runtime.cudaIpcOpenMemHandle.return_value = (0, 8192)
+    runtime.cudaMemset.return_value = (0,)
+    monkeypatch.setattr(_ipc_utils, "cudart", runtime)
+    monkeypatch.setattr(_ipc_utils, "_raise_if_error", lambda err: None)
+    monkeypatch.setattr(_ipc_utils, "_ipc_mem_handle_to_bytes", lambda h: b"h")
+    monkeypatch.setattr(_ipc_utils, "_ipc_mem_handle_from_bytes", lambda h: h)
+    factory = MagicMock()
+    factory.get_comm.return_value = comm
+    if stage == "allocate":
+        factory.side_effect = RuntimeError("allocation")
+    monkeypatch.setattr(_ipc_utils, "IpcMemory", factory)
+    monkeypatch.setattr(mm, "TpMnnvlMemory", factory)
+    sync = Mock(side_effect=RuntimeError("sync") if stage == "local_sync" else None)
+    monkeypatch.setattr(torch.cuda, "synchronize", sync)
+
+    def gather(status):
+        return [status] * 7 + ["sync" if stage == "peer_sync" and sync.called else status]
+
+    comm.tp_allgather.side_effect = comm.allgather.side_effect = gather
+    transport = PeerTransport.IPC if ipc else PeerTransport.MNNVL
+    with pytest.raises(RuntimeError, match="allocation|sync"):
+        PeerBuffers.create(mapping, 128, transport)
+    assert sync.call_count == int(stage != "allocate")
+    comm.barrier.assert_not_called()
+    comm.tp_barrier.assert_not_called()

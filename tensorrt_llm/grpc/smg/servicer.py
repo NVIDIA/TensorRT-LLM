@@ -296,6 +296,7 @@ class TrtllmServiceServicer(trtllm_service_pb2_grpc.TrtllmServiceServicer):
         # Try to get parallelism info from LLM args
         tp_size = 1
         pp_size = 1
+        cp_size = 1
         world_size = 1
 
         try:
@@ -307,7 +308,12 @@ class TrtllmServiceServicer(trtllm_service_pb2_grpc.TrtllmServiceServicer):
                 if hasattr(args, "pipeline_parallel_size") and args.pipeline_parallel_size:
                     pp_size = args.pipeline_parallel_size
                 parallel = getattr(args, "parallel_config", None)
-                world_size = parallel.world_size if parallel is not None else tp_size * pp_size
+                cp_size = getattr(args, "context_parallel_size", 1) or 1
+                if parallel is not None:
+                    cp_size = getattr(parallel, "cp_size", cp_size)
+                    world_size = parallel.world_size
+                else:
+                    world_size = tp_size * pp_size * cp_size
         except Exception as e:
             logger.debug(f"Could not get parallelism info: {e}")
 
@@ -316,7 +322,7 @@ class TrtllmServiceServicer(trtllm_service_pb2_grpc.TrtllmServiceServicer):
             backend="tensorrt-llm",
             tensor_parallel_size=tp_size,
             pipeline_parallel_size=pp_size,
-            context_parallel_size=1,  # Context parallelism is separate from TP/PP
+            context_parallel_size=cp_size,
             world_size=world_size,
         )
 

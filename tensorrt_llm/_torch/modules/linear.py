@@ -1693,6 +1693,50 @@ class FP8RowwiseLinearMethod(UnquantizedLinearMethod):
                                   shard_offset, shard_size)
 
 
+def _shared_tile_scale(module: Linear, scale: torch.Tensor) -> torch.Tensor:
+    if getattr(module, "pack_shared_ue8m0_tiles",
+               False) and scale.dtype == torch.uint8:
+        return scale.view(torch.float8_e8m0fnu).float()
+    return scale
+
+
+def _prepare_shared_tiles(weight: torch.Tensor, scale: torch.Tensor):
+    """Normalize completed K128 pairs before either shared-expert layout is published."""
+    if weight.is_meta:
+        return weight, scale
+    if scale.dtype != torch.float32:
+        raise ValueError("Expected FP32 shared expert tile multipliers")
+    # Decoding the exponent is exact, including byte zero. A rounded
+    # log2 would also accept FP32 neighbors of powers of two.
+    codes = ((scale.contiguous().view(torch.int32) >> 23) & 255).byte()
+    exact = codes.view(torch.float8_e8m0fnu).float() == scale
+    if not (torch.isfinite(scale) & (scale > 0)).all():
+        raise ValueError("Expected finite positive shared expert scales")
+    rows, cols = weight.shape
+    tr, tc = scale.shape
+    values = torch.nn.functional.pad(weight.float(),
+                                     (0, tc * 128 - cols, 0, tr * 128 - rows))
+    tiles = values.reshape(tr, 128, tc, 128)
+    peaks = tiles.abs().amax(dim=(1, 3)).double() * scale.double()
+    if not torch.isfinite(peaks.bfloat16()).all():
+        raise ValueError("Nonfinite shared expert tile")
+    if exact.all():
+        return weight, scale
+    # Compute the ratio in FP64 before multiplying: a finite FP32
+    # multiplier divided by a tiny target can otherwise overflow at zero.
+    target = torch.exp2(torch.ceil(torch.log2(peaks / 448.0))).clamp_min(
+        2.0**-127)
+    target = torch.where(exact, scale.double(),
+                         torch.where(peaks == 0, 1.0, target))
+    ratio = scale.double() / target
+    rounded = (tiles.double() * ratio[:, None, :, None]).float().to(
+        weight.dtype)
+    rounded_peak = rounded.float().abs().amax(dim=(1, 3)).double() * target
+    if not torch.isfinite(rounded_peak.bfloat16()).all():
+        raise ValueError("Nonfinite rounded shared expert tile")
+    return rounded.reshape_as(values)[:rows, :cols].contiguous(), target.float()
+
+
 class FP8BlockScalesLinearMethod(UnquantizedLinearMethod):
 
     # fp8_block_scaling_gemm does not support writing into an NCCL window buffer.
@@ -1945,7 +1989,8 @@ class FP8BlockScalesLinearMethod(UnquantizedLinearMethod):
                 full_weight_scale = full_weight_scale.squeeze(1).squeeze(-1)
 
             weight_scale = module.load_shard(full_weight_scale, scale_span=128)
-            copy_weight(module.weight_scale, weight_scale)
+            copy_weight(module.weight_scale,
+                        _shared_tile_scale(module, weight_scale))
         if "input_scale" in weights[0]:
             copy_weight(module.input_scale, weights[0]["input_scale"])
             module.inv_input_scale.data = 1.0 / module.input_scale
@@ -2027,8 +2072,9 @@ class FP8BlockScalesLinearMethod(UnquantizedLinearMethod):
         for shard_key, scale in zip(processed_mapping.keys(), scales):
             if scale is not None:
                 shard_offset, shard_size = processed_mapping[shard_key]
-                copy_weight_shard(module.weight_scale, scale, shard_offset,
-                                  shard_size)
+                copy_weight_shard(module.weight_scale,
+                                  _shared_tile_scale(module, scale),
+                                  shard_offset, shard_size)
 
     def transform_weights(self, module: Linear) -> None:
         super().transform_weights(module)
@@ -2058,14 +2104,11 @@ class FP8BlockScalesLinearMethod(UnquantizedLinearMethod):
         if not (use_deep_gemm_layout or use_indexer_q_cutedsl_layout
                 or round_to_ue8m0):
             return
-        if getattr(module, "preserve_ue8m0_tiles", False):
-            # Re-smoothing floors tiny blocks at 1e-4 and loses valid
-            # subnormal scales. The loader has already quantized these tiles.
-            weight, weight_scale = module.weight, module.weight_scale
-            exponents = weight_scale.float().log2()
-            if not ((exponents == exponents.round()) & (exponents >= -127)
-                    & (exponents <= 127)).all():
-                raise ValueError("Expected finite UE8M0 shared expert scales")
+        if getattr(module, "pack_shared_ue8m0_tiles", False):
+            # Weight and scale may arrive in different HF buckets. Wait
+            # until transform_weights sees both complete tensors.
+            weight, weight_scale = _prepare_shared_tiles(
+                module.weight, module.weight_scale)
         else:
             weight, weight_scale = resmooth_to_fp8_e8m0(module.weight,
                                                         module.weight_scale)

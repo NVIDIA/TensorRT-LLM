@@ -67,7 +67,9 @@ def _checkpoint(gen):
 
 def _stock(ck, w):
     """Stock's load of one projection: the 128x128 E4M3 weight and FP32 tile multipliers."""
-    q, s = _requantize_dense_stem(ck[PREFIX + f"{w}.weight"], ck[PREFIX + f"{w}.scale"])
+    q, s = _requantize_dense_stem(
+        ck[PREFIX + f"{w}.weight"], ck[PREFIX + f"{w}.scale"], byte_scales=True
+    )
     return q.to(DEV), s.to(DEV)
 
 
@@ -101,6 +103,27 @@ def experts():
         se.post_load()
         out.append(se)
     return ck, out
+
+
+@pytest.mark.parametrize("raw", [False, True])
+def test_byte_floor_before_split(raw):
+    ck = _checkpoint(torch.Generator(device=DEV).manual_seed(13))
+    for key, value in ck.items():
+        if key.endswith(".weight"):
+            value.copy_(torch.full_like(value, 2, dtype=torch.bfloat16))
+        else:
+            value.view(torch.uint8).zero_()
+            if raw:
+                ck[key] = value.view(torch.uint8)
+    # The split between rank 0 and rank 2 lies inside a 128-wide tile.
+    for rank, col in ((0, 287), (2, 0)):
+        se = modeling._SharedExpert(H, INTER, LIMIT, TP).to(DEV)
+        wts.load_shared_expert(se, ck, PREFIX, DEV, TP, rank)
+        assert se.w2[0, col].float().item() == 2
+        assert se.w2_s[0, col // 32].item() == 0
+        assert se.w13[col, 0].float().item() == 2
+        assert se.w13_s[col, 0].item() == 0
+        assert se.g2_s[0, 2].item() == 2.0**-127
 
 
 def test_bytes_match_stock(experts):

@@ -23,6 +23,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <cstdlib>
 
 TRTLLM_NAMESPACE_BEGIN
 
@@ -31,6 +32,14 @@ namespace kernels::mhc::sm103
 
 //! Returns true only when compiled with sm_103a kernels and executing on an SM103 GPU.
 bool isSupported();
+
+// MPI workers can be reused by engines with different launch settings. Match
+// the native SM103 default, but read the current environment for each launch.
+inline bool isPdlEnabled()
+{
+    auto const* value = std::getenv("TRTLLM_ENABLE_PDL");
+    return !(value && value[0] == '0' && value[1] == '\0');
+}
 
 //! Six-row TP8 projection and MNNVL mHC boundary. The TP workspace owns the three buffers.
 void launchDkgObarSm103(uint8_t const* latent, uint8_t const* weight, uint8_t const* scales, uint8_t const* residual,

@@ -176,13 +176,6 @@ def test_certified_cells(mpi_pool_executor, cell):
         assert r is True
 
 
-@pytest.mark.skipif(
-    MPI.COMM_WORLD.size != 24, reason="requires three TP8 groups on one NVLink domain"
-)
-def test_replica_boundary_graph():
-    _run_fabric(24)
-
-
 def _replica_boundary_graph():
     """Run under 24 MPI ranks. Compare all 39 inter-layer launches with the full-row TP8 kernel."""
     from tensorrt_llm._torch.modules.mhc.mhc_lowm import (
@@ -205,10 +198,12 @@ def _replica_boundary_graph():
     shard = MoeUnfinalized(full.shared[rows], full.fc2, full.scales[rows], full.perm[rows], replica)
     from tensorrt_llm._torch.modules.mhc.mhc_lowm import mhc_allreduce_post_collapse_norm
 
+    hints = (full.shared,)
+
     def quantized(partial):
         # V1 consumes MXFP8 at the next attention and prefetches O-B weights.
         return mhc_allreduce_post_collapse_norm(
-            partial, *args, regular, mxfp8=True, l2_prefetch=(full.shared,)
+            partial, *args, regular, mxfp8=True, l2_prefetch=hints
         )[2]
 
     def check_quantized(actual):
@@ -235,6 +230,17 @@ def _replica_boundary_graph():
     assert shard.replica_workspace is replica
     for actual, expected in zip(shard_ref, full_ref):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    # Warm the BF16 mode too. Change capacity and prefetch on just the
+    # middle replica, and make a selected expert read beyond the original end.
+    op(shard, *args, regular)
+    capacity = full.fc2.shape[0]
+    expanded = torch.cat((full.fc2, full.fc2[:1].clone()))
+    full.perm[2, 0] = capacity
+    full = MoeUnfinalized(full.shared, expanded, full.scales, full.perm)
+    if replica.replica == 1:
+        hints = ()
+    local_fc2 = expanded if replica.replica == 1 else expanded[:capacity]
+    shard = MoeUnfinalized(shard.shared, local_fc2, shard.scales, shard.perm, replica)
     peers.Free()
     tp.Free()
     expected = op(full, *args, regular)
@@ -249,7 +255,8 @@ def _replica_boundary_graph():
     for step in range(4):
         # Keep the captured views alive and change the payload on each replay.
         new, *_ = _operands(6, 51 + step, mapping.tp_rank, True)
-        full.fc2.copy_(new.fc2)
+        full.fc2[:capacity].copy_(new.fc2)
+        full.fc2[capacity].copy_(new.fc2[step])
         full.shared.copy_(new.shared)
         expected = op(full, *args, regular)
         graph.replay()
@@ -257,13 +264,6 @@ def _replica_boundary_graph():
         for actual in outputs:
             for x, y in zip(actual, expected):
                 assert torch.equal(x.view(torch.int16), y.view(torch.int16))
-
-
-@pytest.mark.skipif(
-    MPI.COMM_WORLD.size != 8, reason="requires two GB300 trays in one NVLink domain"
-)
-def test_dkg_obar_interleaved():
-    _run_fabric(8)
 
 
 def _check_pdl_edges(launch, count):
@@ -282,7 +282,7 @@ def _check_pdl_edges(launch, count):
     assert err == driver.CUresult.CUDA_SUCCESS
     targets = {int(node) for node in dst}
     programmatic = int(driver.CUgraphDependencyType.CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC)
-    # Both native launches use common::getEnvEnablePDL() in envUtils.cpp.
+    # These SM103 launches re-read the native PDL setting on every capture.
     # Only an exact "0" disables PDL there. Even "false" keeps the default on.
     pdl = os.environ.get("TRTLLM_ENABLE_PDL")
     for node, edge in zip(src, data, strict=True):
@@ -311,13 +311,27 @@ def _dkg_obar_interleaved():
 
     router_x = torch.empty((6, D), dtype=torch.bfloat16, device="cuda")
     router_w = torch.empty((384, D), dtype=torch.bfloat16, device="cuda")
-    _check_pdl_edges(lambda: torch.ops.trtllm.low_m_router_sm103(router_x, router_w), 1)
-    _check_pdl_edges(
-        lambda: hc_dkg_obar(
-            latent, weight, scales, res, post, comb, pre, norm, eps, global_scale, workspace
-        ),
-        2,
-    )
+    gate = torch.empty((768, D), dtype=torch.float8_e4m3fn, device="cuda")
+    gate_scales = torch.empty((768, D // 32), dtype=torch.uint8, device="cuda")
+    original = os.environ.get("TRTLLM_ENABLE_PDL")
+    try:
+        for setting in ("0", "1", "false"):
+            os.environ["TRTLLM_ENABLE_PDL"] = setting
+            _check_pdl_edges(
+                lambda: torch.ops.trtllm.low_m_gate_up_sm103(router_x, gate, gate_scales, 7.0), 1
+            )
+            _check_pdl_edges(lambda: torch.ops.trtllm.low_m_router_sm103(router_x, router_w), 1)
+            _check_pdl_edges(
+                lambda: hc_dkg_obar(
+                    latent, weight, scales, res, post, comb, pre, norm, eps, global_scale, workspace
+                ),
+                2,
+            )
+    finally:
+        if original is None:
+            os.environ.pop("TRTLLM_ENABLE_PDL", None)
+        else:
+            os.environ["TRTLLM_ENABLE_PDL"] = original
 
     # A contiguous offset view and a genuinely strided coefficient view.
     res = torch.cat((res.new_zeros(1), res.flatten()))[1:].view_as(res)

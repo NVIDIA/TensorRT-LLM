@@ -17,7 +17,6 @@
 
 #include "tensorrt_llm/common/assert.h"
 #include "tensorrt_llm/common/cudaUtils.h"
-#include "tensorrt_llm/common/envUtils.h"
 #include "tensorrt_llm/kernels/mhcKernels/sm103MhcKernels.h"
 
 TRTLLM_NAMESPACE_BEGIN
@@ -27,6 +26,15 @@ namespace kernels::mhc::sm103
 #if !defined(PLACEHOLDER_KERNELS)
 namespace
 {
+// Cancellation between warp totals can produce a subnormal intermediate.
+// Keep it until the BF16 cast even when compiling with --use_fast_math.
+__device__ __forceinline__ float addRn(float x, float y)
+{
+    float result;
+    asm("add.rn.f32 %0, %1, %2;" : "=f"(result) : "f"(x), "f"(y));
+    return result;
+}
+
 __device__ __forceinline__ void pdlWait()
 {
 #if __CUDA_ARCH__ >= 900
@@ -144,7 +152,7 @@ void launchPdl(KernelT kernel, int grid_x, int block_x, size_t smem_bytes, cudaS
 
     cudaLaunchAttribute attr{};
     attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
-    attr.val.programmaticStreamSerializationAllowed = tensorrt_llm::common::getEnvEnablePDL();
+    attr.val.programmaticStreamSerializationAllowed = isPdlEnabled();
     cfg.attrs = &attr;
     cfg.numAttrs = 1;
     cudaError_t err = cudaLaunchKernelEx(&cfg, kernel, args...);
@@ -300,10 +308,10 @@ __global__ __launch_bounds__(kWarps * 32, kMinBlocks) void gateUpKernel(int M, i
 #pragma unroll
         for (int w = 0; w < kWarps; ++w)
         {
-            g0 += s_red[(w * 8 + row) * 16 + col2];
-            g1 += s_red[(w * 8 + row) * 16 + col2 + 1];
-            u0 += s_red[(w * 8 + row) * 16 + 8 + col2];
-            u1 += s_red[(w * 8 + row) * 16 + 8 + col2 + 1];
+            g0 = addRn(g0, s_red[(w * 8 + row) * 16 + col2]);
+            g1 = addRn(g1, s_red[(w * 8 + row) * 16 + col2 + 1]);
+            u0 = addRn(u0, s_red[(w * 8 + row) * 16 + 8 + col2]);
+            u1 = addRn(u1, s_red[(w * 8 + row) * 16 + 8 + col2 + 1]);
         }
         *reinterpret_cast<uint32_t*>(C + int64_t(row) * half_n + out_col0 + col2)
             = swigluBf16x2Exact(f32x2ToBf16x2(g0, g1), f32x2ToBf16x2(u0, u1), limit_f32, limit_bf16x2);

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import enum
 import socket
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional, Sequence
 
@@ -86,6 +87,22 @@ class PeerTransport(enum.Enum):
 
     IPC = "ipc"
     MNNVL = "mnnvl"
+
+
+@contextmanager
+def _replica_peer_stage(mapping, gather, stage):
+    """Propagate CUDA errors within TP before the outer session agreement."""
+    if getattr(mapping, "moe_replica_size", 1) != 3:
+        yield
+        return
+    error = None
+    try:
+        yield
+    except Exception as exc:
+        error = exc
+    for rank, failure in enumerate(gather(None if error is None else repr(error))):
+        if failure is not None:
+            raise RuntimeError(f"{stage} failed on TP rank {rank}: {failure}") from error
 
 
 class PeerBuffers:
@@ -172,24 +189,32 @@ class PeerBuffers:
             return None
         dist = Distributed.get(mapping)
         # A holder only: when collected it frees peer_ptrs[tp_rank] and closes the other peer_ptrs.
-        ipc = IpcMemory(mapping, nbytes, False, label="TP peer buffers")
+        replica = getattr(mapping, "moe_replica_size", 1) == 3
         handle = None
+        ipc = None
+        size = (nbytes + (1 << 21) - 1) // (1 << 21) * (1 << 21)
         try:
+            ipc = IpcMemory(mapping, nbytes, False, label="TP peer buffers")
             # 2 MiB-aligned like IpcMemory: smaller allocations can share an IPC handle.
-            size = (nbytes + (1 << 21) - 1) // (1 << 21) * (1 << 21)
             error, ptr = cudart.cudaMalloc(size)
             _raise_if_error(error)
             ipc.adopt_local_buffer(ptr, size)
-            _raise_if_error(cudart.cudaMemset(ptr, 0, size)[0])
+            if not replica:
+                _raise_if_error(cudart.cudaMemset(ptr, 0, size)[0])
             error, local_handle = cudart.cudaIpcGetMemHandle(ptr)
             _raise_if_error(error)
             handle = _ipc_mem_handle_to_bytes(local_handle)
-        except RuntimeError as e:
+        except Exception as e:
+            if not replica and not isinstance(e, RuntimeError):
+                raise
             logger.warning(f"IPC peer buffers failed: {e}")
         # A rank whose allocation failed sends None in place of its handle: then no rank opens any.
         handles = dist.tp_allgather(handle)
         if None in handles:
+            if replica:
+                raise RuntimeError("IPC peer allocation failed on at least one TP rank")
             return None
+        assert ipc is not None
         ok = True
         try:
             for r, peer_handle in enumerate(handles):
@@ -200,15 +225,24 @@ class PeerBuffers:
                     )
                     _raise_if_error(error)
                     ipc.peer_ptrs[r] = ptr
-        except RuntimeError as e:
+        except Exception as e:
+            if not replica and not isinstance(e, RuntimeError):
+                raise
             logger.warning(f"IPC peer buffers failed: {e}")
             ok = False
         # Opening a peer handle can fail on one rank only: every rank falls back together.
         if not all(dist.tp_allgather(ok)):
+            if replica:
+                raise RuntimeError("IPC peer opening failed on at least one TP rank")
             return None
         # No rank writes before every rank's allocation is zeroed.
-        torch.cuda.synchronize()
-        dist.tp_barrier()
+        if replica:
+            with _replica_peer_stage(mapping, dist.tp_allgather, "IPC clear"):
+                _raise_if_error(cudart.cudaMemset(ipc.local_ptr, 0, size)[0])
+                torch.cuda.synchronize()
+        else:
+            torch.cuda.synchronize()
+            dist.tp_barrier()
         return cls(ipc.local_ptr, ipc.peer_ptrs, nbytes, PeerTransport.IPC, ipc)
 
     @classmethod
@@ -217,18 +251,25 @@ class PeerBuffers:
 
         # An mpi4py communicator or, without MPI, a ProcessGroupComm: only the calls both have.
         comm = TpMnnvlMemory.get_comm(mapping)
-        try:
-            mem = TpMnnvlMemory(mapping, nbytes)
-            mem.as_torch_strided_tensor(torch.uint8)[mapping.tp_rank].zero_()
-        except RuntimeError as e:
-            logger.warning(f"MNNVL peer buffers failed: {e}")
-            mem = None
-        # Importing or mapping a peer handle can fail on one rank only: every rank falls back together.
-        if not all(comm.allgather(mem is not None)):
-            return None
-        torch.cuda.synchronize()
-        # Every rank zeroed its buffer before any rank writes into it.
-        comm.barrier()
+        if getattr(mapping, "moe_replica_size", 1) == 3:
+            with _replica_peer_stage(mapping, comm.allgather, "MNNVL allocation"):
+                mem = TpMnnvlMemory(mapping, nbytes)
+            with _replica_peer_stage(mapping, comm.allgather, "MNNVL clear"):
+                mem.as_torch_strided_tensor(torch.uint8)[mapping.tp_rank].zero_()
+                torch.cuda.synchronize()
+        else:
+            try:
+                mem = TpMnnvlMemory(mapping, nbytes)
+                mem.as_torch_strided_tensor(torch.uint8)[mapping.tp_rank].zero_()
+            except RuntimeError as e:
+                logger.warning(f"MNNVL peer buffers failed: {e}")
+                mem = None
+            # Importing or mapping a peer handle can fail on one rank only: every rank falls back together.
+            if not all(comm.allgather(mem is not None)):
+                return None
+            torch.cuda.synchronize()
+            # Every rank zeroed its buffer before any rank writes into it.
+            comm.barrier()
         peers = [mem.ptr + r * mem.rank_stride for r in range(mapping.tp_size)]
         return cls(peers[mapping.tp_rank], peers, nbytes, PeerTransport.MNNVL, mem)
 

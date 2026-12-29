@@ -1446,3 +1446,55 @@ def test_ipc_queue_rejects_non_finite_or_negative_recv_timeout_before_socket_cre
     with pytest.raises(ValueError, match="recv_timeout"):
         IpcQueue(is_server=True, recv_timeout=bad_timeout)
     assert not ctx_called
+
+
+@pytest.mark.parametrize("owner", ["proxy", "llm", "shared"])
+@pytest.mark.parametrize("stalled", [(0,), (17,), tuple(range(24))])
+def test_multicast_timeout_before_exit_joins(monkeypatch, owner, stalled):
+    from tensorrt_llm._startup import MULTICAST_STATUS, startup_owner
+
+    proxy = _proxy_awaiting_worker_init(owner == "proxy", ready_status=(MULTICAST_STATUS, True))
+    # All 24 workers are live. Some or all have yet to return from CUDA,
+    # their peers are waiting at the final agreement. No worker reports death.
+    streams = [_Future() for _ in range(24)]
+    for rank, stream in enumerate(streams):
+        if rank not in stalled:
+            stream.set_result(None)
+    queue = proxy.worker_init_status_queue
+    queue.poll.side_effect = lambda wait: not queue.get.called or all(s.done() for s in streams)
+    proxy._detect_worker_death_during_init = lambda: None
+    proxy._handle_background_error = lambda: None
+    ticks = iter([0, 59, 60])
+    monkeypatch.setattr(proxy_module, "time", Mock(monotonic=lambda: next(ticks)))
+    events = []
+    session = proxy.mpi_session
+    session.shutdown_abort.side_effect = lambda reason: events.append("proxy")
+    session.release_exit_joins.side_effect = lambda: events.append("release")
+    token = startup_owner.set(
+        (session if owner == "llm" else object(), lambda reason: events.append("llm"))
+    )
+    try:
+        with pytest.raises(TimeoutError, match="multicast"):
+            proxy._wait_for_executor_workers_ready()
+    finally:
+        startup_owner.reset(token)
+    assert events == (["release"] if owner == "shared" else [owner, "release"])
+
+
+@pytest.mark.parametrize("success", [False, True])
+def test_multicast_status_preserves_worker_result(success):
+    from tensorrt_llm._startup import MULTICAST_STATUS, multicast_notifier, notify_multicast
+
+    messages = []
+    token = multicast_notifier.set(lambda msg: messages.append(msg) or True)
+    try:
+        notify_multicast(True)
+        if success:
+            notify_multicast(False)
+    finally:
+        multicast_notifier.reset(token)
+    assert messages[0] == (MULTICAST_STATUS, True)
+    proxy = _proxy_awaiting_worker_init(True, ready_status=messages[0])
+    result = (proxy.READY_SIGNAL, None) if success else (RuntimeError("local CUDA error"), "trace")
+    proxy.worker_init_status_queue.get.side_effect = [*messages, result]
+    assert proxy._wait_for_executor_workers_ready() == result

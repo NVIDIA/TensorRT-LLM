@@ -55,6 +55,73 @@ _skip_no_lowm_fp8 = pytest.mark.skipif(
 
 
 @pytest.mark.cpu_only
+def test_shared_tile_round_trip_and_rejection():
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.modules.linear import _prepare_shared_tiles, _shared_tile_scale
+
+    module = SimpleNamespace(pack_shared_ue8m0_tiles=True)
+    tiny = _shared_tile_scale(module, torch.tensor([[0]], dtype=torch.uint8))
+    assert tiny.item() == 2.0**-127
+    weight = torch.ones((128, 384)).to(torch.float8_e4m3fn)
+    scale = torch.tensor([[tiny.item(), 1.5, 2.0**-8]])
+    scale[0, 2] = torch.nextafter(scale[0, 2], torch.tensor(0.0))
+    new_w, new_s = _prepare_shared_tiles(weight, scale)
+    assert new_s[0, 0] == tiny.item()
+    assert new_w[0, 0].float() == 1
+    assert new_w[0, 128].float() * new_s[0, 1] == 1.5
+    assert new_w[0, 256].float() * new_s[0, 2] == 2.0**-8
+    assert _prepare_shared_tiles(new_w, new_s)[0] is new_w
+    huge = torch.full((1, 3), torch.finfo(torch.float32).max)
+    zeros = torch.zeros_like(weight)
+    assert not _prepare_shared_tiles(zeros, huge)[0].float().any()
+    with pytest.raises(ValueError, match="Nonfinite"):
+        _prepare_shared_tiles(weight, torch.full_like(scale, 3.99 * 2**126))
+    with pytest.raises(ValueError, match="positive"):
+        _prepare_shared_tiles(weight, scale.fill_(float("nan")))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("scale_first", [False, True])
+def test_shared_tile_split_hf_buckets(scale_first):
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.modules.linear import (
+        FP8BlockScalesLinearMethod,
+        _prepare_shared_tiles,
+        _set_weight_scale_block128,
+    )
+
+    module = SimpleNamespace(
+        bias=None,
+        has_weight_only_quant=False,
+        pack_shared_ue8m0_tiles=True,
+        weight=torch.empty((128, 128), dtype=torch.float8_e4m3fn),
+        weight_scale=torch.empty((1, 1)),
+        weight_scale_block128=torch.empty((1, 1)),
+        load_shard=lambda obj, key=None, **kw: obj.get(key) if key else obj,
+    )
+    method = FP8BlockScalesLinearMethod()
+    cached = module.weight_scale_block128
+    for scale, expected in (
+        (torch.tensor([[1.5]]), 1.5),
+        (torch.zeros((1, 1), dtype=torch.uint8), 2.0**-127),
+    ):
+        buckets = [
+            {"weight": torch.ones_like(module.weight, dtype=torch.float32).to(module.weight.dtype)},
+            {"weight_scale_inv": scale},
+        ]
+        if scale_first:
+            buckets.reverse()
+        for bucket in buckets:
+            method.load_weights_vanilla(module, [bucket], allow_partial_loading=True)
+        weight, normalized = _prepare_shared_tiles(module.weight, module.weight_scale)
+        _set_weight_scale_block128(module, normalized)
+        assert module.weight_scale_block128 is cached
+        assert weight[0, 0].float().item() * cached.item() == expected
+
+
+@pytest.mark.cpu_only
 def test_mxfp8_refit_preserves_captured_scales(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     linear = torch.nn.Linear(64, 8, bias=False)

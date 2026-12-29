@@ -17,7 +17,6 @@
 
 #include "tensorrt_llm/common/assert.h"
 #include "tensorrt_llm/common/cudaUtils.h"
-#include "tensorrt_llm/common/envUtils.h"
 #include "tensorrt_llm/kernels/mhcKernels/sm103MhcKernels.h"
 
 TRTLLM_NAMESPACE_BEGIN
@@ -855,7 +854,7 @@ void launchDkgObarSm103(uint8_t const* latent, uint8_t const* weight, uint8_t co
     // have no scheduling order, so polling CTAs could starve their own publishers.
     cudaLaunchAttribute attr{};
     attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
-    attr.val.programmaticStreamSerializationAllowed = tensorrt_llm::common::getEnvEnablePDL();
+    attr.val.programmaticStreamSerializationAllowed = isPdlEnabled();
     cudaLaunchConfig_t config{};
     config.gridDim = dim3(kObCtas);
     config.blockDim = dim3(kBlockThreads);

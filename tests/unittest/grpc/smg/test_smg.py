@@ -56,21 +56,25 @@ pytestmark = pytest.mark.threadleak(enabled=False)
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("world_size", [None, 8, 24])
-def test_server_info_reports_launched_world(world_size):
+@pytest.mark.parametrize(
+    "tp,cp,world,legacy",
+    [(1, 1, None, False), (8, 1, 8, False), (8, 1, 24, False), (2, 2, 4, False), (2, 2, 4, True)],
+)
+def test_server_info_reports_launched_world(tp, cp, world, legacy):
     args = None
-    if world_size is not None:
-        args = SimpleNamespace(
-            tensor_parallel_size=8,
-            pipeline_parallel_size=1,
-            parallel_config=SimpleNamespace(world_size=world_size),
-        )
+    if world is not None:
+        args = SimpleNamespace(tensor_parallel_size=tp, pipeline_parallel_size=1)
+        if legacy:
+            args.context_parallel_size = cp
+        else:
+            args.parallel_config = SimpleNamespace(world_size=world, cp_size=cp)
     manager = SimpleNamespace(llm=SimpleNamespace(args=args))
     servicer = TrtllmServiceServicer(manager)
     response = _run_async(servicer.GetServerInfo(pb2.GetServerInfoRequest(), _MockContext()))
-    assert response.world_size == (world_size or 1)
-    assert response.tensor_parallel_size == (8 if args else 1)
+    assert response.world_size == (world or 1)
+    assert response.tensor_parallel_size == tp
     assert response.pipeline_parallel_size == 1
+    assert response.context_parallel_size == cp
 
 
 @pytest.mark.cpu_only

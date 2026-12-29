@@ -957,11 +957,19 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             return
         from ..distributed.communicator import Distributed, replica_setup
 
+        replicated = getattr(lm_head.mapping, "moe_replica_size", 1) == 3
+        # These modes always consume gathered target logits. An optional
+        # peer allocation must not make their admission depend on TP locality.
+        if replicated and (
+            self.spec_config.enable_penalty or self.spec_config.use_rejection_sampling
+        ):
+            self._supports_fused_target_gumbel = self._can_capture_fused_target_gumbel(lm_head)
+            return
         with replica_setup(lm_head.mapping, "vocabulary sampler"):
             sampler = VocabShardedSampler.create(
                 lm_head.mapping, lm_head.out_features, lm_head.num_embeddings
             )
-        if getattr(lm_head.mapping, "moe_replica_size", 1) == 3:
+        if replicated:
             choices = Distributed.get(lm_head.mapping).allgather(sampler is not None)
             if any(choices) and not all(choices):
                 raise RuntimeError("Inconsistent DSpark sampler availability across replicas")

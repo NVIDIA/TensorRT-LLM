@@ -669,7 +669,24 @@ class BaseLLM:
             # Raw JSON preserves explicit keys; GenerationConfig fills defaults.
             self._generation_config_explicit_values: dict[str, Any] = {}
 
-            self._build_model()
+            if (self._owns_mpi_session and self.mpi_session is not None
+                    and getattr(self.args, "moe_replica_size", 1) == 3):
+                from tensorrt_llm._startup import startup_owner
+
+                # The proxy borrows our session. Abort before its error path
+                # releases the exit joins, and do not shut down twice.
+                def abort_startup(reason):
+                    session, self.mpi_session = self.mpi_session, None
+                    if session is not None:
+                        session.shutdown_abort(reason=reason)
+
+                token = startup_owner.set((self.mpi_session, abort_startup))
+                try:
+                    self._build_model()
+                finally:
+                    startup_owner.reset(token)
+            else:
+                self._build_model()
 
         except Exception:
             # _owns_mpi_session is assigned before this try block, so it is

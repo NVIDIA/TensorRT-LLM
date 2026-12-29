@@ -1004,6 +1004,8 @@ class MPIDist(Distributed):
         super().__init__(mapping)
         self._cp_comm = None
         self._tp_comm = None
+        self._replica_tp_session = None
+        self.replica_exchanges = {}
         self._pp_comm = None
         # Comm identity and active parent bind each cached membership to its
         # rank space; externally supplied/replaced comms are translated once.
@@ -1182,6 +1184,29 @@ class MPIDist(Distributed):
 
     @property
     def tp_comm(self):
+        if getattr(self.mapping, "moe_replica_size", 1) == 3:
+            # Distributed.get caches by topology across worker sessions. Bind
+            # even negative exchange decisions to the live MPI parent.
+            parent = mpi_comm()
+            members = tuple(self.mapping.tp_group)
+            session = self._replica_tp_session
+            if (session is None or session[0] is not parent
+                    or session[1] != members):
+                self._validate_world_size()
+                group = parent.Get_group()
+                try:
+                    subgroup = group.Incl(members)
+                    try:
+                        comm = parent.Create_group(subgroup)
+                    finally:
+                        subgroup.Free()
+                finally:
+                    group.Free()
+                self.replica_exchanges.clear()
+                self._replica_tp_session = (parent, members)
+                self._profile_groups["tp"] = (comm, parent, list(members))
+                self._tp_comm = comm
+            return self._tp_comm
         if self._tp_comm is None:
             self._validate_world_size()
             mapping = self.mapping
