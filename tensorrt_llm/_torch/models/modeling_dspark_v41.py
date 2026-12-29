@@ -36,18 +36,19 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.runtime.kv_cache_manager_v2 import ReusePolicy
 
 from ...models.modeling_utils import QuantConfig
-from ..configs.deepseek_v41 import DeepseekV41QuantRole
 from ..model_config import ModelConfig, MoESelection
 from ..modules.linear import Linear
 from ..modules.rms_norm import RMSNorm
 from ..moe.fused_moe.mega_moe.mega_moe_deepgemm import MegaMoEDeepGemm
 from ..moe.fused_moe.trtllm_gen.trtllm_w4a8_mxfp4_mxfp8 import TrtllmTrtllmGenW4a8Mxfp4Mxfp8Impl
 from ..utils import AuxStreamType
-from .modeling_deepseekv4 import DeepseekV4MoE
 from .modeling_deepseekv41 import (
     _MOE_CUTE_FC2_ROWS,
     DeepseekV41DecoderLayer,
     DeepseekV41WeightLoader,
+    _has_k32_dense_fp8,
+    _k32_shared_expert_quant_configs,
+    _keeps_stored_weights,
     _remap_deepseek_v41_checkpoint_keys,
     _v41_load_coverage,
     _v41_tensor_dtype,
@@ -114,7 +115,15 @@ _DRAFT_EXPERT_KEY = re.compile(r"^layers\.(\d+)\.ffn\.experts\.(\d+)\.(w[123])\.
 
 def _draft_experts_as_nvfp4(draft_moe_backend: str | None) -> bool:
     """Whether the draft's MXFP4 routed experts load as NVFP4 (an explicit MegaMoE draft)."""
-    return draft_moe_backend == "MEGAMOE_CUTEDSL"
+    if draft_moe_backend != "MEGAMOE_CUTEDSL":
+        return False
+    if _keeps_stored_weights():
+        raise ValueError(
+            "speculative_config.moe_backend MEGAMOE_CUTEDSL would re-encode the draft's MXFP4 "
+            "experts as NVFP4 at load; on SM103 pick a draft MoE backend that runs MXFP4 "
+            "(TRTLLM, MEGAMOE_DEEPGEMM)"
+        )
+    return True
 
 
 def _materialize(value) -> torch.Tensor:
@@ -419,37 +428,23 @@ class DSv41DSparkDraftModel(DSv4DSparkDraftModel):
         if text_config is not None:
             text_config.__dict__.pop("layer_descriptors", None)
         object.__setattr__(draft_config, "pretrained_config", config)
-        quant = model_config.quant_config
         native_k32 = (
             not self.context_kv_only
-            and quant is not None
-            and quant.quant_algo == QuantAlgo.FP8_BLOCK_SCALES
-            and get_sm_version() == 107
-            and config.quantization_layout[DeepseekV41QuantRole.DENSE].stored_block == (32, 32)
+            and (get_sm_version() == 107 or _keeps_stored_weights())
+            and _has_k32_dense_fp8(model_config)
         )
         if native_k32:
-            # Resolve exclusions and fused overrides before selecting the checkpoint layout.
-            per_layer = dict(model_config.quant_config_dict or {})
-            for layer in range(config.num_hidden_layers, config.num_hidden_layers + stage_count):
-                gate, down = DeepseekV4MoE._get_shared_expert_projection_quant_configs(
-                    model_config, layer
-                )
-                if gate != down or gate is None or gate.quant_algo != QuantAlgo.FP8_BLOCK_SCALES:
-                    raise ValueError(f"Layer {layer} needs FP8 shared projections for K32")
-                shared = gate.model_copy(update={"group_size": 32})
-                prefix = f"model.layers.{layer}.mlp.shared_experts"
-                for projection in ("gate_proj", "up_proj", "down_proj"):
-                    per_layer[f"{prefix}.{projection}"] = shared
-                fused = f"{prefix}.gate_up_proj"
-                if fused in per_layer:
-                    per_layer[fused] = shared
-            draft_config = draft_config.copy_with(quant_config_dict=per_layer)
+            layers = range(config.num_hidden_layers, config.num_hidden_layers + stage_count)
+            draft_config = draft_config.copy_with(
+                quant_config_dict=_k32_shared_expert_quant_configs(model_config, layers)
+            )
         super().__init__(
             draft_config,
             aux_stream_dict,
             stage_count,
             block_size,
             draft_moe_selection=draft_moe_selection,
+            mxfp8_head_copy=not _keeps_stored_weights(),
         )
         self._attn_params["q_b_norm_enabled"] = False
         self.native_k32 = native_k32

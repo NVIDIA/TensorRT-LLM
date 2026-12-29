@@ -36,8 +36,10 @@ from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
 from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.quantization.utils.fp8_block_scales import block_scale_values
 
+from ...models.modeling_utils import QuantConfig
 from ..attention.backends.sparse.csa2.ced import prepare_ced_global_kv
 from ..attention.backends.sparse.csa2.decoder_replay import (
     DecoderReplayPlan,
@@ -55,6 +57,7 @@ from ..attention.backends.sparse.csa2.params import CSA2Mode
 from ..autotuner import AutoTuner
 from ..configs.deepseek_v41 import (
     DeepseekV41QuantLayout,
+    DeepseekV41QuantRole,
     assert_weight_layout,
     bounded_replay_tokens,
     decoder_bounded_replay_enabled,
@@ -108,6 +111,7 @@ from .modeling_deepseekv4 import (
     DeepseekV4DecoderLayer,
     DeepseekV4ForCausalLM,
     DeepseekV4Model,
+    DeepseekV4MoE,
     DeepseekV4WeightLoader,
     _deepseek_v4_layer_compress_ratio,
     _deepseek_v4_pos_embd_params,
@@ -3629,6 +3633,43 @@ _V41_REQUANT_STEM_TAILS = (
     ".ffn.shared_experts.w3",
 )
 
+
+def _keeps_stored_weights() -> bool:
+    """Whether DeepSeek-V4.1 runs the checkpoint's stored weight values, with no copy re-encoded
+    at load (SM103)."""
+    return get_sm_version() == 103
+
+
+def _has_k32_dense_fp8(model_config: ModelConfig) -> bool:
+    """Whether the dense weights are FP8 with the 32x32 UE8M0 blocks that native K32 layers keep."""
+    quant = model_config.quant_config
+    if quant is None or quant.quant_algo != QuantAlgo.FP8_BLOCK_SCALES:
+        return False
+    layout = model_config.pretrained_config.quantization_layout[DeepseekV41QuantRole.DENSE]
+    return layout.stored_block == (32, 32)
+
+
+def _k32_shared_expert_quant_configs(
+    model_config: ModelConfig, layers: range
+) -> dict[str, QuantConfig]:
+    """``model_config``'s per-module quant configs with the shared experts of ``layers`` on the
+    checkpoint's 32x32 FP8 scales (native K32)."""
+    # Resolve exclusions and fused overrides before selecting the checkpoint layout.
+    per_layer = dict(model_config.quant_config_dict or {})
+    for layer in layers:
+        gate, down = DeepseekV4MoE._get_shared_expert_projection_quant_configs(model_config, layer)
+        if gate != down or gate is None or gate.quant_algo != QuantAlgo.FP8_BLOCK_SCALES:
+            raise ValueError(f"Layer {layer} needs FP8 shared projections for K32")
+        shared = gate.model_copy(update={"group_size": 32})
+        prefix = f"model.layers.{layer}.mlp.shared_experts"
+        for projection in ("gate_proj", "up_proj", "down_proj"):
+            per_layer[f"{prefix}.{projection}"] = shared
+        fused = f"{prefix}.gate_up_proj"
+        if fused in per_layer:
+            per_layer[fused] = shared
+    return per_layer
+
+
 _E4M3_MAX = 448.0
 # E4M3 subnormal error bound relative to a tile scaled to the format ceiling.
 _E4M3_SUBNORMAL_FLOOR_EXP = -9
@@ -4302,6 +4343,7 @@ class DeepseekV41WeightLoader(DeepseekV4WeightLoader):
             keep_mtp_layers=min(1, max(0, built - int(num_hidden_layers))),
             load_vision_bias=bool(getattr(text, "use_vision_bias", False)),
             quantization_config=getattr(text, "quantization_config", None),
+            native_k32=self.model.native_k32,
             context_only_split=(
                 self.model.model.decoder_replay_split
                 if getattr(self.model.model, "disagg_context_only", False)
@@ -4686,6 +4728,8 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
     weight_loader_cls = DeepseekV41WeightLoader
     # Not validated with prompt_embeds, with or without Engram.
     supports_prompt_embeds = False
+    # Whether wo_a and the shared experts keep the checkpoint's 32x32 FP8 scales (set at load).
+    native_k32 = False
     target_only_extra_attrs = (*DeepseekV4ForCausalLM.target_only_extra_attrs, MOE_DECODE_OPTIONS)
 
     @property
@@ -5001,7 +5045,16 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
                 "Context decoder skipping requires speculative decoding to be disabled"
             )
         _validate_candidate_prefilter(model_config)
+        # wo_a and the shared experts run on their stored 32x32 scales rather than a 128x128 copy.
+        native_k32 = _keeps_stored_weights() and _has_k32_dense_fp8(model_config)
+        if native_k32:
+            model_config = model_config.copy_with(
+                quant_config_dict=_k32_shared_expert_quant_configs(
+                    model_config, range(model_config.pretrained_config.num_hidden_layers)
+                )
+            )
         super().__init__(model_config)
+        self.native_k32 = native_k32
 
     def prepare_adp_inputs(
         self, attn_metadata, *, all_token_states_required: bool, requests=None

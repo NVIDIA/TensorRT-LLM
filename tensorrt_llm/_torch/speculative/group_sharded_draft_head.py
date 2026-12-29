@@ -12,8 +12,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""DSpark draft head split by vocabulary over the attention-DP group sharing the target head. The
-MXFP8 GEMM sums K in one pass and candidates reduce in ``torch.argmax`` order: replicated tokens."""
+"""DSpark draft head split by vocabulary over the attention-DP group sharing the target head (BF16,
+or an MXFP8 copy). Candidates reduce in ``torch.argmax`` order: replicated tokens."""
 
 from __future__ import annotations
 
@@ -314,12 +314,13 @@ class GroupShardedDraftHead:
         normalized: torch.Tensor,
         bonus: torch.Tensor,
         head_values: torch.Tensor,
-        head_scales: torch.Tensor,
+        head_scales: Optional[torch.Tensor],
         w1: torch.Tensor,
         w2: torch.Tensor,
     ) -> torch.Tensor:
         """This member's ``[B, K]`` draft tokens from BF16 ``normalized [B, K, hidden]`` and int64
-        ``bonus [B]``; the whole MXFP8 head and the Markov ``w1`` / ``w2`` are sliced here."""
+        ``bonus [B]``; the whole head (MXFP8 with ``head_scales``, else BF16) and the Markov
+        ``w1`` / ``w2`` are sliced here."""
         from ..attention.kernels.blackwell.dspark import tp_argmax
         from ..custom_ops.torch_custom_ops import mxfp8_gemm_autotuned
 
@@ -347,18 +348,22 @@ class GroupShardedDraftHead:
             COUNT_PAD=triton.next_power_of_2(self.max_rows),
         )
         _wait_kernel[(1,)](self.arrival, self.calls, NRANKS=g)
-        act, act_scale = torch.ops.trtllm.mxfp8_quantize(self.rows[: g * count], True)
         start, stop = self.start, self.stop
-        scale_columns = head_scales.numel() // triton.cdiv(self.vocab, _ROW_TILE) // _ROW_TILE
-        scale_stop = triton.cdiv(stop, _ROW_TILE) * _ROW_TILE
-        base = mxfp8_gemm_autotuned(
-            act,
-            act_scale,
-            head_values[start:stop],
-            head_scales[start * scale_columns : scale_stop * scale_columns],
-            torch.bfloat16,
-        ).view(g * rows, block, stop - start)
-        latent = torch.empty((g * rows, w1.shape[1]), dtype=torch.bfloat16, device=act.device)
+        if head_scales is None:
+            base = F.linear(self.rows[: g * count], head_values[start:stop])
+        else:
+            act, act_scale = torch.ops.trtllm.mxfp8_quantize(self.rows[: g * count], True)
+            scale_columns = head_scales.numel() // triton.cdiv(self.vocab, _ROW_TILE) // _ROW_TILE
+            scale_stop = triton.cdiv(stop, _ROW_TILE) * _ROW_TILE
+            base = mxfp8_gemm_autotuned(
+                act,
+                act_scale,
+                head_values[start:stop],
+                head_scales[start * scale_columns : scale_stop * scale_columns],
+                torch.bfloat16,
+            )
+        base = base.view(g * rows, block, stop - start)
+        latent = torch.empty((g * rows, w1.shape[1]), dtype=torch.bfloat16, device=base.device)
         tp_argmax.masked_embedding(self.bonus[: g * rows], w1, latent)
         w2 = w2[start:stop]
         sampled = []
@@ -380,7 +385,7 @@ class GroupShardedDraftHead:
                 PARTS=self.parts,
                 BLOCK=_CANDIDATE_COLUMNS,
             )
-            tokens = torch.empty((g * rows,), dtype=torch.int64, device=act.device)
+            tokens = torch.empty((g * rows,), dtype=torch.int64, device=base.device)
             # The bias GEMM consumed this step's latent before the next embedding overwrites it.
             _select_kernel[(g * rows,)](
                 self.peers,

@@ -1743,9 +1743,12 @@ def is_full_vocab_head(head: LMHead, markov: VanillaMarkov) -> bool:
 
 
 class CompactTPArgmax:
-    """Cache BF16 Markov projection weights without changing fallback parameters."""
+    """Cache BF16 Markov projection weights without changing fallback parameters.
 
-    def __init__(self) -> None:
+    ``mxfp8_head_copy=False`` reads the BF16 head as stored, with no MXFP8 copy."""
+
+    def __init__(self, mxfp8_head_copy: bool = True) -> None:
+        self._mxfp8_head_copy = mxfp8_head_copy
         self._warmed_shapes: set[tuple] = set()
         self._weight_key: tuple | None = None
         self._w1: torch.Tensor | None = None
@@ -1887,7 +1890,8 @@ class CompactTPArgmax:
         from ..custom_ops.torch_custom_ops import IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE
 
         if (
-            IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE
+            self._mxfp8_head_copy
+            and IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE
             and get_sm_version() in (100, 103)
             and head.weight.shape[1] % 32 == 0
             and head.bias is None
@@ -1999,8 +2003,11 @@ class CompactTPArgmax:
                     "Compact DSpark TP argmax requires eager warmup for each graph shape"
                 )
             self._prepare_weights(head, markov)
-            if group is not None and self._head_fp8 is not None:
-                _, values, scales = self._head_fp8
+            # Without the MXFP8 copy the group head reads the BF16 head as stored.
+            if group is not None and (self._head_fp8 is not None or not self._mxfp8_head_copy):
+                values, scales = (
+                    (head.weight, None) if self._head_fp8 is None else self._head_fp8[1:]
+                )
                 tokens = group.propose(
                     normalized, bonus_tokens.long().contiguous(), values, scales, self._w1, self._w2
                 )
@@ -2782,6 +2789,7 @@ class DSv4DSparkDraftModel(nn.Module):
         num_stages: Optional[int] = None,
         block_size: Optional[int] = None,
         draft_moe_selection: Optional[MoESelection] = None,
+        mxfp8_head_copy: bool = True,
     ):
         super().__init__()
         config = model_config.pretrained_config
@@ -2866,7 +2874,7 @@ class DSv4DSparkDraftModel(nn.Module):
         # Shared with target; wired by the spec wrapper after construction.
         self.embed_tokens: Optional[nn.Module] = None
         self.lm_head: Optional[nn.Module] = None
-        self._compact_tp_argmax = CompactTPArgmax()
+        self._compact_tp_argmax = CompactTPArgmax(mxfp8_head_copy=mxfp8_head_copy)
         # The attention-TP draft's own side streams for its mHC coefficients and its MoE's shared expert
         # (`_prepare_draft_streams`, at load); None: the streams the target layers share.
         self._draft_coeff_stream: Optional[torch.cuda.Stream] = None

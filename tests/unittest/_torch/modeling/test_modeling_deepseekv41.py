@@ -1665,7 +1665,9 @@ def test_release_census_closes_and_coverage_is_empty(
     # The layout check is the expensive audit; prove it actually ran, on more
     # pairs than the dense tail alone.
     assert census.checked_pairs > 40000, census.checked_pairs
-    assert census.requantized > 0 and census.forwarded >= 2 * census.requantized
+    # SM103 keeps wo_a and the shared experts as stored (native K32); other devices requantize.
+    assert (census.requantized == 0) == release_model.native_k32
+    assert census.forwarded >= 2 * census.requantized
 
     unexpected, unfed = v41._v41_load_coverage(release_model, loader._forwarded.all_keys)
     assert unexpected == [] and unfed == []

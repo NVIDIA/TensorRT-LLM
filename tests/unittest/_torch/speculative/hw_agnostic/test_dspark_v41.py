@@ -797,7 +797,14 @@ def test_v41_draft_uses_smaller_expert_bank_without_changing_target(monkeypatch)
     captured = {}
 
     def fake_init(
-        self, model_config, aux_stream_dict, num_stages, block_size, *, draft_moe_selection
+        self,
+        model_config,
+        aux_stream_dict,
+        num_stages,
+        block_size,
+        *,
+        draft_moe_selection,
+        mxfp8_head_copy,
     ):
         nn.Module.__init__(self)
         captured["config"] = model_config.pretrained_config
@@ -1122,7 +1129,14 @@ def test_v41_draft_csa2_layout_has_no_target_cache_sources(monkeypatch):
     captured = {}
 
     def fake_init(
-        self, model_config, aux_stream_dict, num_stages, block_size, *, draft_moe_selection
+        self,
+        model_config,
+        aux_stream_dict,
+        num_stages,
+        block_size,
+        *,
+        draft_moe_selection,
+        mxfp8_head_copy,
     ):
         nn.Module.__init__(self)
         captured["params"] = model_config.sparse_attention_config.to_sparse_params(
@@ -1188,7 +1202,14 @@ def test_v41_draft_real_config_keeps_outer_and_text_geometry_in_sync(
     captured = {}
 
     def fake_init(
-        self, model_config, aux_stream_dict, num_stages, block_size, *, draft_moe_selection
+        self,
+        model_config,
+        aux_stream_dict,
+        num_stages,
+        block_size,
+        *,
+        draft_moe_selection,
+        mxfp8_head_copy,
     ):
         nn.Module.__init__(self)
         captured["config"] = model_config.pretrained_config
@@ -1320,6 +1341,10 @@ def test_v41_sampled_batch_keeps_the_heads_greedy_proposals(monkeypatch, num_gen
 
 @pytest.mark.cpu_only
 def test_v41_explicit_draft_backend_preserves_nvfp4_conversion(monkeypatch):
+    from tensorrt_llm._torch.models import modeling_deepseekv41
+
+    # An SM100 host: SM103 refuses to re-encode the draft experts as NVFP4.
+    monkeypatch.setattr(modeling_deepseekv41, "get_sm_version", lambda: 100)
     monkeypatch.setattr(
         ModelConfig,
         "_get_safetensors_header_for_tensor",
