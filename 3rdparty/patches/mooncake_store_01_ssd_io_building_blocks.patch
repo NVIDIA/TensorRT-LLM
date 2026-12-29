@@ -1127,7 +1127,7 @@ index 818fcbcc..380d9cca 100644
              struct {
                  void *event;  // cudaEvent_t
 diff --git a/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp b/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp
-index 1804f9a4..33cc6b65 100644
+index 1804f9a4..9a0ea044 100644
 --- a/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp
 +++ b/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp
 @@ -28,6 +28,8 @@
@@ -1328,7 +1328,7 @@ index 1804f9a4..33cc6b65 100644
          slice->length = request.length;
          slice->opcode = request.opcode;
          slice->task = &task;
-@@ -1316,119 +1360,377 @@ int NvlinkTransport::unregisterLocalMemory(void *addr, bool update_metadata) {
+@@ -1316,119 +1360,385 @@ int NvlinkTransport::unregisterLocalMemory(void *addr, bool update_metadata) {
  #endif
  }
  
@@ -1759,26 +1759,33 @@ index 1804f9a4..33cc6b65 100644
 -                } else {
 -                    LOG(ERROR) << "Mismatched NVLink data transfer method";
 -                    return -1;
--                }
-+            int device_count;
-+            cudaGetDeviceCount(&device_count);
-+            CUmemAccessDesc accessDesc[device_count];
-+            for (int device_id = 0; device_id < device_count; ++device_id) {
-+                accessDesc[device_id].location.type =
-+                    CU_MEM_LOCATION_TYPE_DEVICE;
-+                accessDesc[device_id].location.id = device_id;
-+                accessDesc[device_id].flags =
-+                    CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
++            int device_count = 0;
++            if (cudaGetDeviceCount(&device_count) != cudaSuccess ||
++                device_count <= 0) {
++                LOG(ERROR) << "NvlinkTransport: cudaGetDeviceCount failed";
++                result = CUDA_ERROR_NO_DEVICE;
++            } else {
++                std::vector<CUmemAccessDesc> accessDesc(device_count);
++                for (int device_id = 0; device_id < device_count;
++                     ++device_id) {
++                    accessDesc[device_id].location.type =
++                        CU_MEM_LOCATION_TYPE_DEVICE;
++                    accessDesc[device_id].location.id = device_id;
++                    accessDesc[device_id].flags =
++                        CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
++                }
++                result = cuMemSetAccess((CUdeviceptr)shm_addr, entry.length,
++                                        accessDesc.data(), device_count);
++                if (result != CUDA_SUCCESS) {
++                    LOG(ERROR) << "NvlinkTransport: cuMemSetAccess failed: "
++                               << result;
+                 }
              }
 -            auto shm_addr =
 -                remap_entries_[std::make_pair(target_id, entry.addr)].shm_addr;
 -            dest_addr = dest_addr - entry.addr + ((uint64_t)shm_addr);
 -            return 0;
-+            result = cuMemSetAccess((CUdeviceptr)shm_addr, entry.length,
-+                                    accessDesc, device_count);
 +            if (result != CUDA_SUCCESS) {
-+                LOG(ERROR) << "NvlinkTransport: cuMemSetAccess failed: "
-+                           << result;
 +                cuMemUnmap((CUdeviceptr)shm_addr, entry.length);
 +                cuMemAddressFree((CUdeviceptr)shm_addr, entry.length);
 +                cuMemRelease(handle);
