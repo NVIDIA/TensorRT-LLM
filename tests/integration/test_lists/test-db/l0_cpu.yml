@@ -432,6 +432,10 @@ l0_cpu:
   - unittest/_torch/modules/test_low_m_gemm.py::test_shared_tile_split_hf_buckets
   - unittest/_torch/modules/test_low_m_gemm.py::test_mxfp8_refit_preserves_captured_scales
   - unittest/_torch/modules/test_low_m_gemm.py::test_shared_scale_boundaries
+  - unittest/_torch/modules/test_low_m_gemm.py::test_shared_inference_refit
+  - unittest/_torch/modules/test_low_m_gemm.py::test_shared_megamoe_floor
+  - unittest/_torch/modules/test_low_m_gemm.py::test_shared_tp_invalid_refit
+  - unittest/_torch/modules/test_low_m_gemm.py::test_shared_sm120_row_scales
   - unittest/_torch/modules/test_low_m_gemm.py::test_shared_dummy_scale_initialization
   - unittest/_torch/modules/test_low_m_gemm.py::test_shared_v2_checkpoint_scales
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_mxfp8_linear.py::test_ue8m0_reserved_scale

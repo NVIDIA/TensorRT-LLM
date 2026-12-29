@@ -3969,3 +3969,11 @@ __all__ = [
     "ue8m0_of_amax",
     "validate_nvfp4_out_tactic",
 ]
+
+Fp8BlockScaleLowMGemmKernel.kernel.set_name_prefix(
+    Fp8BlockScaleLowMGemmKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+Fp8BlockScaleMidMGemmKernel.kernel.set_name_prefix(
+    Fp8BlockScaleMidMGemmKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)

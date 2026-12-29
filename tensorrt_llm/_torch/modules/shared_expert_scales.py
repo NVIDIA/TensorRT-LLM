@@ -7,7 +7,7 @@ import torch
 
 def decode_scales(scale: torch.Tensor) -> torch.Tensor:
     """Raw UE8M0 byte zero is 2**-127. A numeric zero multiplier means a zero tile."""
-    if scale.dtype == torch.uint8:
+    if scale.dtype in (torch.uint8, torch.int8):
         scale = scale.view(torch.float8_e8m0fnu)
     values = scale.float()
     if not values.is_meta and not (torch.isfinite(values) & (values >= 0)).all():
@@ -38,7 +38,15 @@ def _round_tiles(tiles: torch.Tensor, scales: torch.Tensor, rows: int, cols: int
         peaks = rounded.float().abs().amax((1, 3)).double() * scales.double()
         if not torch.isfinite(peaks.bfloat16()).all():
             raise ValueError("Nonfinite rounded shared expert tile")
-    return rounded.reshape(scales.size(0) * 128, -1)[:rows, :cols].contiguous(), scales
+    return rounded.reshape(scales.size(0) * tiles.size(1), -1)[:rows, :cols].contiguous(), scales
+
+
+def requantize_shared_rows128(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply the same UE8M0 floor to the SM120 per-row layout."""
+    rows, cols = weight.shape
+    blocks = weight.float().reshape(rows, 1, cols // 128, 128)
+    scales = _tile_scale(blocks.abs().amax((1, 3)))
+    return _round_tiles(blocks / scales[:, None, :, None], scales, rows, cols)
 
 
 def _tiles(weight: torch.Tensor):

@@ -99,11 +99,9 @@ def load_shared_expert(se, weights: dict, prefix: str, device, tp: int, rank: in
         inter // shards,
     )  # stock's GatedMLP shard of this rank
     t0, ts = g0 // _REQUANT_TILE, gs // _REQUANT_TILE
-    for t in (se.w13, se.w2):
-        t.data.view(torch.uint8).zero_()
-    for t in (se.w13_s, se.w2_s):
-        t.data.fill_(127)
-    for half, w in enumerate(("w1", "w3", "w2")):
+    # Validate all projections on the host before changing either live layout.
+    prepared = {}
+    for w in ("w1", "w3", "w2"):
         t = weights[prefix + f"{w}.weight"].to(device)
         if t.dtype != torch.float8_e4m3fn:
             # MV2-EXCEPTION(routing): the shared expert's storage dtype is known only after the weights are read, so it
@@ -113,9 +111,19 @@ def load_shared_expert(se, weights: dict, prefix: str, device, tp: int, rank: in
                 "expert is E4M3 in the checkpoint)"
             )
         # as stock: dequantized on the GPU, requantized on the host (no load-time device temporaries left in the cache)
-        q, tiles = requantize_shared_block128(
+        expected = (se.w2.shape[0], inter) if w == "w2" else (inter, se.w13.shape[1])
+        if t.shape != expected:
+            raise ValueError(f"Expected {prefix}{w}.weight shape {expected}")
+        prepared[w] = requantize_shared_block128(
             dequant_shared_block32(t, weights[prefix + f"{w}.scale"].to(device)).cpu()
         )
+
+    for t in (se.w13, se.w2):
+        t.data.view(torch.uint8).zero_()
+    for t in (se.w13_s, se.w2_s):
+        t.data.fill_(127)
+    for half, w in enumerate(("w1", "w3", "w2")):
+        q, tiles = prepared[w]
         q, codes, tiles = (
             q.to(device),
             _tile_codes(tiles).to(device),

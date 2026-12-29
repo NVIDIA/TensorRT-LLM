@@ -972,3 +972,8 @@ class LowMFp8MmaGemmKernel:
                 gC[row, n] = value.to(gC.element_type)
             else:
                 gC2[row, n - self.split_n] = value.to(gC2.element_type)
+
+
+LowMFp8MmaGemmKernel.kernel.set_name_prefix(
+    LowMFp8MmaGemmKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)

@@ -1429,6 +1429,16 @@ def test_shared_v2_checkpoint_scales(code):
     assert (down == expected_code).all()
     before = [p.detach().clone() for p in shared.parameters()]
     weights["shared_experts.w1.scale"].fill_(126)
+    bad = dict(weights)
+    bad["shared_experts.w2.weight"] = weights["shared_experts.w2.weight"][:1]
+    bad["shared_experts.w2.scale"] = weights["shared_experts.w2.scale"][:1]
+    with pytest.raises(ValueError, match="shape"):
+        load_shared_expert_fp8(shared, bad, "", "cpu")
+    shared.sf2 = down[:0]
+    with pytest.raises(ValueError, match="layout"):
+        load_shared_expert_fp8(shared, weights, "", "cpu")
+    shared.sf2 = down
+    assert (gate == expected_code).all()
     weights["shared_experts.w2.weight"].view(torch.uint8).fill_(127)  # E4M3 NaN
     with pytest.raises(ValueError, match="Nonfinite"):
         load_shared_expert_fp8(shared, weights, "", "cpu")
@@ -1472,3 +1482,119 @@ def test_shared_r128c4_split_refit(monkeypatch, scale_first):
         assert torch.equal(module.weight_scale, torch.full_like(module.weight_scale, code))
         assert tiles.item() == 2.0 ** (code - 127)
         assert (module.weight.float() * tiles).sum(1)[0].item() == 2.0 ** (code - 119)
+
+
+@pytest.mark.cpu_only
+def test_shared_inference_refit():
+    from tensorrt_llm._torch.modules.linear import _set_weight_scale_block128
+    from tensorrt_llm._torch.modules.shared_expert_scales import prepare_shared_tiles
+
+    linear = torch.nn.Module()
+    weight = torch.ones(128, 128).to(torch.float8_e4m3fn)
+    with torch.inference_mode():
+        _, scale = prepare_shared_tiles(weight, torch.tensor([[1.5]]))
+        _set_weight_scale_block128(linear, scale)
+    assert scale.is_inference()
+    _set_weight_scale_block128(linear, torch.ones(1, 1))
+    assert linear.weight_scale_block128 is scale
+    assert scale.item() == 1
+
+
+def _shared_checkpoint(dim, inter):
+    ck = {}
+    for name in ("w1", "w3", "w2"):
+        n, k = (dim, inter) if name == "w2" else (inter, dim)
+        ck[name + ".weight"] = torch.full((n, k), 2.0).to(torch.float8_e4m3fn)
+        ck[name + ".scale"] = torch.zeros(n // 32, k // 32, dtype=torch.uint8)
+    return ck
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("target", ["default.attention_dp", "dep"])
+def test_shared_megamoe_floor(target):
+    from importlib import import_module
+    from types import SimpleNamespace
+
+    root = "tensorrt_llm._torch.modeling_v2.models.deepseek_v41"
+    loader = import_module(f"{root}.flash_nvfp4__sm_103__{target}.weights")
+    packed = []
+    moe = SimpleNamespace(cfg=SimpleNamespace(swiglu_limit=7.0), set_shared=packed.append)
+    ck = {"shared_experts." + k: v for k, v in _shared_checkpoint(512, 256).items()}
+    loader.load_megamoe_shared(moe, ck, "", "cpu")
+    for name in ("fc1", "fc2"):
+        assert (packed[0][name + "_weight"].float() == 2).all()
+        assert not packed[0][name + "_weight_sf"].any()
+    ck["shared_experts.w2.scale"].fill_(255)
+    with pytest.raises(ValueError, match="finite"):
+        loader.load_megamoe_shared(moe, ck, "", "cpu")
+    assert len(packed) == 1
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("target", ["default.attention_tp", "tep8_moe_tp4_ep2"])
+def test_shared_tp_invalid_refit(target):
+    from importlib import import_module
+
+    root = "tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__"
+    loader = import_module(root + target + ".weights")
+    model = import_module(root + target + (".core" if target.endswith("tp") else ".modeling"))
+    se = model._SharedExpert(512, 1024, 7.0, 8)
+    ck = _shared_checkpoint(512, 1024)
+    loader.load_shared_expert(se, ck, "", "cpu", 8, 0)
+    before = [p.detach().view(torch.uint8).clone() for p in se.parameters()]
+    ck["w1.scale"].fill_(127)
+    ck["w2.scale"].fill_(255)
+    with pytest.raises(ValueError, match="finite"):
+        loader.load_shared_expert(se, ck, "", "cpu", 8, 0)
+    for p, saved in zip(se.parameters(), before, strict=True):
+        assert torch.equal(p.view(torch.uint8), saved)
+
+
+@pytest.mark.cpu_only
+def test_shared_sm120_row_scales():
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2.moe_weights import (
+        load_shared_expert,
+    )
+
+    se = SimpleNamespace(
+        part=128,
+        part_p=128,
+        w13=torch.empty(256, 128, dtype=torch.float8_e4m3fn),
+        w13_s=torch.empty(256, 1),
+        w2=torch.empty(128, 128, dtype=torch.float8_e4m3fn),
+        w2_s=torch.empty(128, 1),
+    )
+    ck = _shared_checkpoint(128, 512)
+    ck["w1.scale"].fill_(127)
+    for dtype in (torch.uint8, torch.float8_e8m0fnu):
+        for name in ("w1", "w3", "w2"):
+            ck[name + ".scale"] = ck[name + ".scale"].view(dtype)
+        load_shared_expert(se, ck, "", "cpu", 4, 0)
+        assert (se.w13[:128].float() * se.w13_s[:128] == 2.0).all()
+        assert (se.w13[128:].float() * se.w13_s[128:] == 2.0**-126).all()
+        assert (se.w2.float() * se.w2_s == 2.0**-126).all()
+
+
+@_skip_no_cuda
+@torch.inference_mode()
+def test_sm103_fc2_scale_floor():
+    from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.decode_moe import sm103_lowm_moe_supported
+
+    if not sm103_lowm_moe_supported():
+        pytest.skip("requires an SM103 build and device")
+    # Width 640 has two K partitions. Their normal partial sums leave a subnormal difference.
+    x = torch.ones((2, 640), device="cuda", dtype=torch.bfloat16)
+    w = torch.zeros((5120, 640), device="cuda", dtype=torch.bfloat16)
+    w[:, 0], w[:, 320] = 4, -3
+    w = w.to(torch.float8_e4m3fn)
+    scales = torch.zeros((5120, 20), device="cuda", dtype=torch.uint8)
+    op = torch.ops.trtllm.sm103_fast_shared_fc2_ab
+    assert (op(x, w, scales, 40, True).view(torch.int16) == 0x0040).all()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = op(x, w, scales, 40, True)
+    x.neg_()
+    graph.replay()
+    assert (out.view(torch.int16) == -32704).all()

@@ -273,7 +273,8 @@ def _set_weight_scale_block128(module: Linear,
     if (current is not None and current.shape == weight_scale.shape
             and current.dtype == weight_scale.dtype
             and current.device == weight_scale.device):
-        current.copy_(weight_scale)
+        with torch.inference_mode():
+            current.copy_(weight_scale)
     else:
         module.register_buffer("weight_scale_block128",
                                weight_scale,

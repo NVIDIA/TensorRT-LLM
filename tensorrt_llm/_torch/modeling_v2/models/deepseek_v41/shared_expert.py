@@ -63,18 +63,23 @@ def load_shared_expert_fp8(shared: SharedExpertFp8, weights: dict, prefix: str, 
         )
         for w in ("w1", "w2", "w3")
     }
-    # Validate both projections before modifying the live weights.
+    for name, tensor in sh.items():
+        expected = shared.w2.shape if name == "w2" else shared.w2.T.shape
+        if tensor.shape != expected:
+            raise ValueError(f"Expected shared expert {name} shape {expected}")
     w13, s13 = requantize_block128(torch.cat([sh["w1"], sh["w3"]], 0))
     w2, s2 = requantize_block128(sh["w2"])
-    with torch.inference_mode():
-        shared.w13.copy_(w13)
-        shared.s13.copy_(s13)
-        shared.w2.copy_(w2)
-        shared.s2.copy_(s2)
-    # Refit refreshes any scales already referenced by a captured graph.
-    for cached, q, scale in (
-        (shared.sf13, shared.w13, shared.s13),
-        (shared.sf2, shared.w2, shared.s2),
-    ):
+    updates = [(shared.w13, w13), (shared.s13, s13), (shared.w2, w2), (shared.s2, s2)]
+    # Prepare packed scales before writing any weights. Graphs retain the original buffers.
+    for cached, q, scale in ((shared.sf13, w13, s13), (shared.sf2, w2, s2)):
         if cached is not None:
-            deep_gemm_weight_scale(scale, *q.shape, out=cached)
+            packed = deep_gemm_weight_scale(scale, *q.shape)
+            if cached.device != packed.device:
+                raise ValueError("Refit changed the shared expert scale device")
+            updates.append((cached, packed))
+    for dst, src in updates:
+        if dst.shape != src.shape or dst.dtype != src.dtype:
+            raise ValueError("Refit changed the shared expert layout")
+    with torch.inference_mode():
+        for dst, src in updates:
+            dst.copy_(src)
