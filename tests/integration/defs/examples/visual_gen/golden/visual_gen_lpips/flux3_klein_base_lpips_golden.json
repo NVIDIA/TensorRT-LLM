@@ -1,0 +1,20 @@
+{
+  "image": "flux3_klein_base_lpips_golden.png",
+  "model": "black-forest-labs/flux-3-image-klein-base",
+  "source": "diffusers Flux3 modular pipeline (reference implementation, not a TRT-LLM self-golden)",
+  "diffusers_version": "0.43.0",
+  "reference_pipeline_construction": "Flux3DistilledAutoBlocks (Klein) or Flux3AutoBlocks (Klein Base) with the prompt_upsampler block removed, so the prompt is encoded as given; transformer and text encoder in bfloat16 and the VAE in float32, as in the model card, loaded from the local checkpoint subfolders.",
+  "generator": "torch.Generator('cuda').manual_seed(42); the initial latents equal TRT-LLM's Flux3Pipeline._prepare_latents draw for seed 42 (torch.equal checked at creation).",
+  "prompt": "a tiny astronaut hatching from an egg on the moon",
+  "height": 256,
+  "width": 256,
+  "num_inference_steps": 4,
+  "seed": 42,
+  "torch_dtype": "bfloat16",
+  "vae_dtype": "float32",
+  "lpips_net": "alex",
+  "lpips_threshold": 0.05,
+  "guidance_scale": 3.5,
+  "measured_lpips_at_creation": 0.0025,
+  "sha256": "8b7f71f34e92420de2ceab3c5b7f1d9f65398d78a7d1f109fb6f50a65b008dc6"
+}

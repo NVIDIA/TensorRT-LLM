@@ -29,6 +29,7 @@ import torch
 
 from .interface import FmhaPhase
 from .phased import FmhaParams, PhasedFmha
+from .registry import fmha_lib
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs
@@ -36,6 +37,9 @@ if TYPE_CHECKING:
         TrtllmAttention,
         TrtllmAttentionMetadata,
     )
+
+    from ..sparse.minimax_m3.cache_manager import MiniMaxM3KVCacheManagerV2
+    from ..sparse.minimax_m3.msa_backend import MiniMaxM3MsaSparseAttention
 
 
 def run_msa_sparse_gqa(
@@ -120,7 +124,7 @@ def run_msa_sparse_gqa(
 
 
 def _aligned_nvfp4_dequant_scales(
-    attn: "TrtllmAttention", kv_scale_quant_orig: torch.Tensor, *, refresh: bool = False
+    attn: "MiniMaxM3MsaSparseAttention", kv_scale_quant_orig: torch.Tensor, *, refresh: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return stable, separately 16-byte-aligned K/V dequant scales.
 
@@ -330,10 +334,11 @@ def run_msa_prefill_gqa(
         return
     q_view = q.view(num_tokens, attn.num_heads, head_dim)
     out_view = output.view(num_tokens, attn.num_heads, head_dim)
-    k_paged, v_paged = msa_paged_kv(metadata.kv_cache_manager, attn.layer_idx)
+    manager: "MiniMaxM3KVCacheManagerV2" = metadata.kv_cache_manager
+    k_paged, v_paged = msa_paged_kv(manager, attn.layer_idx)
     sm_scale = (head_dim**-0.5) / float(attn.q_scaling)
 
-    if getattr(metadata.kv_cache_manager, "is_nvfp4_layer", lambda _: False)(attn.layer_idx):
+    if getattr(manager, "is_nvfp4_layer", lambda _: False)(attn.layer_idx):
         if kv_block_indexes is None or kv_scale_quant_orig is None:
             raise RuntimeError(
                 "NVFP4 sparse prefill requires selected blocks and dequantization scales"
@@ -345,7 +350,7 @@ def run_msa_prefill_gqa(
             q_view,
             k_paged,
             v_paged,
-            metadata.kv_cache_manager.get_block_scale_buffers(attn.layer_idx, "HND"),
+            manager.get_block_scale_buffers(attn.layer_idx, "HND"),
             kv_block_indexes,
             metadata,
             sm_scale=sm_scale,
@@ -391,6 +396,7 @@ def run_msa_prefill_gqa(
     )
 
 
+@fmha_lib("msa_prefill")
 class MsaPrefillFmha(PhasedFmha):
     """SM100 paged GQA FMHA powered by MSA's fmha_sm100 kernel.
 

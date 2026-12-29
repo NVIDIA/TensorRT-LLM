@@ -16,6 +16,7 @@ import asyncio
 import json
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -28,10 +29,12 @@ from tensorrt_llm.llmapi.llm import _TorchLLM
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.llmapi.llm_utils import CachedModelLoader, ModelLoader
 from tensorrt_llm.llmapi.mm_encoder import MultimodalEncoder
-from tensorrt_llm.llmapi.utils import AsyncQueue, _SyncQueue
+from tensorrt_llm.llmapi.utils import (AsyncQueue, _SyncQueue,
+                                       download_hf_model,
+                                       split_hf_repo_subfolder)
 
 # isort: off
-from .test_llm import llama_model_path
+from .model_paths import llama_model_path
 # isort: on
 
 
@@ -97,6 +100,48 @@ def test_attached_model_loader_resolves_hub_on_nonzero_device(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("model, expected", [
+    ("owner/repo", ("owner/repo", None)),
+    ("owner/repo/dspark", ("owner/repo", "dspark")),
+    ("owner/repo/a/b", ("owner/repo", "a/b")),
+    ("/abs/missing/dir", ("/abs/missing/dir", None)),
+    ("./rel/missing/dir", ("./rel/missing/dir", None)),
+    ("owner//repo", ("owner//repo", None)),
+    ("owner/repo/../other", ("owner/repo/../other", None)),
+    ("owner/repo/./dspark", ("owner/repo/./dspark", None)),
+])
+def test_split_hf_repo_subfolder(model, expected):
+    assert split_hf_repo_subfolder(model) == expected
+
+
+@pytest.mark.cpu_only
+def test_download_hf_model_fetches_only_the_subfolder(monkeypatch, tmp_path):
+    (tmp_path / "dspark").mkdir()
+    snapshot = MagicMock(return_value=str(tmp_path))
+    monkeypatch.setattr("tensorrt_llm.llmapi.utils.snapshot_download", snapshot)
+
+    assert download_hf_model("owner/repo/dspark",
+                             "pinned-revision") == tmp_path / "dspark"
+    assert snapshot.call_args.args == ("owner/repo", )
+    assert snapshot.call_args.kwargs["allow_patterns"] == ["dspark/*"]
+    assert snapshot.call_args.kwargs["revision"] == "pinned-revision"
+
+    with pytest.raises(FileNotFoundError, match="no subfolder 'missing'"):
+        download_hf_model("owner/repo/missing")
+
+
+@pytest.mark.cpu_only
+def test_download_hf_model_keeps_whole_repo_download(monkeypatch, tmp_path):
+    snapshot = MagicMock(return_value=str(tmp_path))
+    monkeypatch.setattr("tensorrt_llm.llmapi.utils.snapshot_download", snapshot)
+
+    assert download_hf_model("owner/repo") == tmp_path
+    assert snapshot.call_args.args == ("owner/repo", )
+    assert snapshot.call_args.kwargs["ignore_patterns"] == ["original/**/*"]
+    assert "allow_patterns" not in snapshot.call_args.kwargs
+
+
+@pytest.mark.cpu_only
 def test_torch_llm_build_passes_model_dir_to_executor(monkeypatch, tmp_path):
     llm = object.__new__(_TorchLLM)
     llm.args = TorchLlmArgs(model=str(tmp_path), gpus_per_node=1)
@@ -130,9 +175,11 @@ def test_torch_llm_build_passes_model_dir_to_executor(monkeypatch, tmp_path):
 
 @pytest.mark.cpu_only
 def test_multimodal_encoder_build_passes_model_dir_to_executor(
-        monkeypatch, tmp_path):
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     encoder = object.__new__(MultimodalEncoder)
-    encoder.args = TorchLlmArgs(model=str(tmp_path), gpus_per_node=1)
+    encoder.args = TorchLlmArgs(model=str(tmp_path),
+                                gpus_per_node=1,
+                                enable_tokenization_cache=True)
     encoder.mpi_session = None
     encoder._is_attached_frontend = False
     encoder._executor_cls = MagicMock()
@@ -140,13 +187,16 @@ def test_multimodal_encoder_build_passes_model_dir_to_executor(
     monkeypatch.setattr(CachedModelLoader, "__call__", lambda self: tmp_path)
     monkeypatch.setattr(MultimodalEncoder, "_try_load_tokenizer",
                         lambda self: None)
+    create_processor = MagicMock(return_value=SimpleNamespace(tokenizer=None))
     monkeypatch.setattr(mm_encoder_module, "create_input_processor",
-                        lambda *args, **kwargs: SimpleNamespace(tokenizer=None))
+                        create_processor)
     monkeypatch.setattr(mm_encoder_module, "external_mpi_comm_available",
                         lambda world_size: False)
 
     encoder._build_model()
 
+    assert create_processor.call_args.kwargs[
+        "enable_tokenization_cache"] is True
     create_call = encoder._executor_cls.create.call_args
     assert create_call.args == ()
     assert create_call.kwargs["hf_model_dir"] == tmp_path

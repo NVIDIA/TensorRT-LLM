@@ -21,7 +21,9 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -72,7 +74,7 @@ public:
     {
         if (lib_ != nullptr)
         {
-            CHECK_CUDA(cuLibraryUnload(lib_));
+            (void) cuLibraryUnload(lib_);
         }
     }
 
@@ -88,49 +90,174 @@ public:
         return std::filesystem::exists(std::filesystem::path(path) / kKernelName);
     }
 
+    static std::unique_ptr<Runtime> tryCreateFromCubinFile(std::string const& cachePath,
+        std::filesystem::path const& cubinFilePath, deep_gemm::GemmType gemm_type, std::string& errorDetail)
+    {
+        ScopedCudaLibrary libGuard;
+        CUkernel kernel = nullptr;
+        if (!tryLoadFromFile(cubinFilePath, libGuard, kernel, errorDetail))
+        {
+            return nullptr;
+        }
+        auto runtime = std::unique_ptr<Runtime>(new Runtime(cachePath, nullptr, kernel, gemm_type));
+        runtime->lib_ = libGuard.release();
+        return runtime;
+    }
+
     CUkernel getKernel()
     {
         // Load shared object if not already loaded
         if (kernel_ == nullptr)
         {
+            std::string errorDetail;
+            ScopedCudaLibrary libGuard;
+            CUkernel kernel = nullptr;
             if (cubin_.empty())
             {
-                std::filesystem::path cubinPath = std::filesystem::path(path_);
-                cubinPath /= kKernelName;
-                std::ifstream cubinFile(cubinPath.string(), std::ios::binary);
-                cubin_ = std::vector<char>(std::istreambuf_iterator<char>(cubinFile), {});
-            }
-
-            CHECK_CUDA(cuLibraryLoadData(&lib_, cubin_.data(), nullptr, nullptr, 0, nullptr, nullptr, 0));
-
-            unsigned int numKernels = 0;
-            CHECK_CUDA(cuLibraryGetKernelCount(&numKernels, lib_));
-
-            std::vector<CUkernel> kernels(numKernels);
-            CHECK_CUDA(cuLibraryEnumerateKernels(kernels.data(), numKernels, lib_));
-
-            for (auto kernel : kernels)
-            {
-                char const* kernelName;
-                CHECK_CUDA(cuKernelGetName(&kernelName, kernel));
-                std::string kernelNameStr(kernelName);
-                if (kernelNameStr.find("fp8_gemm_kernel") != std::string::npos)
+                std::filesystem::path const cubinPath = std::filesystem::path(path_) / kKernelName;
+                if (!tryLoadFromFile(cubinPath, libGuard, kernel, errorDetail))
                 {
-                    kernel_ = kernel;
-                    break;
+                    throw std::runtime_error(errorDetail);
                 }
             }
-
-            if (!kernel_)
+            else
             {
-                throw std::runtime_error("Failed to find fp8_gemm_kernel");
+                CUlibrary rawLib = nullptr;
+                CUresult const res
+                    = cuLibraryLoadData(&rawLib, cubin_.data(), nullptr, nullptr, 0, nullptr, nullptr, 0);
+                if (res != CUDA_SUCCESS)
+                {
+                    throw std::runtime_error(formatCudaError("cuLibraryLoadData", res));
+                }
+                libGuard.handle = rawLib;
+                if (!selectFp8GemmKernel(libGuard.handle, kernel, errorDetail))
+                {
+                    throw std::runtime_error(errorDetail);
+                }
             }
+            lib_ = libGuard.release();
+            kernel_ = kernel;
         }
 
         return kernel_;
     }
 
 private:
+    struct ScopedCudaLibrary
+    {
+        CUlibrary handle{nullptr};
+
+        ScopedCudaLibrary() = default;
+
+        explicit ScopedCudaLibrary(CUlibrary lib) noexcept
+            : handle(lib)
+        {
+        }
+
+        ScopedCudaLibrary(ScopedCudaLibrary const&) = delete;
+        ScopedCudaLibrary& operator=(ScopedCudaLibrary const&) = delete;
+
+        ~ScopedCudaLibrary()
+        {
+            if (handle != nullptr)
+            {
+                (void) cuLibraryUnload(handle);
+            }
+        }
+
+        CUlibrary release() noexcept
+        {
+            CUlibrary const released = handle;
+            handle = nullptr;
+            return released;
+        }
+    };
+
+    Runtime(std::string const& path, CUlibrary lib, CUkernel kernel, deep_gemm::GemmType gemm_type)
+        : path_(path)
+        , lib_(lib)
+        , kernel_(kernel)
+        , gemm_type_(gemm_type)
+    {
+    }
+
+    static std::string formatCudaError(char const* step, CUresult const res)
+    {
+        char const* errStr = nullptr;
+        if (cuGetErrorString(res, &errStr) != CUDA_SUCCESS || errStr == nullptr)
+        {
+            return std::string(step) + " failed (CUresult " + std::to_string(static_cast<int>(res)) + ")";
+        }
+        return std::string(step) + " failed: " + errStr;
+    }
+
+    static bool selectFp8GemmKernel(CUlibrary lib, CUkernel& outKernel, std::string& errorDetail)
+    {
+        outKernel = nullptr;
+        unsigned int numKernels = 0;
+        CUresult res = cuLibraryGetKernelCount(&numKernels, lib);
+        if (res != CUDA_SUCCESS)
+        {
+            errorDetail = formatCudaError("cuLibraryGetKernelCount", res);
+            return false;
+        }
+        if (numKernels == 0)
+        {
+            errorDetail = "no kernels found in cubin";
+            return false;
+        }
+
+        std::vector<CUkernel> kernels(numKernels);
+        res = cuLibraryEnumerateKernels(kernels.data(), numKernels, lib);
+        if (res != CUDA_SUCCESS)
+        {
+            errorDetail = formatCudaError("cuLibraryEnumerateKernels", res);
+            return false;
+        }
+
+        for (auto const kernel : kernels)
+        {
+            char const* kernelName = nullptr;
+            res = cuKernelGetName(&kernelName, kernel);
+            if (res != CUDA_SUCCESS)
+            {
+                errorDetail = formatCudaError("cuKernelGetName", res);
+                return false;
+            }
+            if (kernelName != nullptr && std::string_view(kernelName).find("fp8_gemm_kernel") != std::string_view::npos)
+            {
+                outKernel = kernel;
+                return true;
+            }
+        }
+
+        errorDetail = "Failed to find fp8_gemm_kernel";
+        return false;
+    }
+
+    static bool tryLoadFromFile(std::filesystem::path const& cubinFilePath, ScopedCudaLibrary& outLib,
+        CUkernel& outKernel, std::string& errorDetail)
+    {
+        outKernel = nullptr;
+        std::string const pathStr = cubinFilePath.string();
+        CUlibrary rawLib = nullptr;
+        CUresult const res = cuLibraryLoadFromFile(&rawLib, pathStr.c_str(), nullptr, nullptr, 0, nullptr, nullptr, 0);
+        if (res != CUDA_SUCCESS)
+        {
+            errorDetail = formatCudaError("cuLibraryLoadFromFile", res);
+            return false;
+        }
+        ScopedCudaLibrary libGuard{rawLib};
+        CUkernel kernel = nullptr;
+        if (!selectFp8GemmKernel(libGuard.handle, kernel, errorDetail))
+        {
+            return false;
+        }
+        outLib.handle = libGuard.release();
+        outKernel = kernel;
+        return true;
+    }
+
     std::string path_;
     std::vector<char> cubin_;
     CUlibrary lib_;

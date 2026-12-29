@@ -79,6 +79,10 @@ class TokenShardedAdapter:
 
     _token_sharded_tp: "TokenShardedTP"
 
+    if TYPE_CHECKING:
+        # The wrapped module supplies the next forward method in the MRO.
+        forward = nn.Module.forward
+
     @classmethod
     def prepare(cls, module: nn.Module, tp: "TokenShardedTP", name: str) -> None:
         """Check ``module`` and set it up for this adapter, before its class is swapped.

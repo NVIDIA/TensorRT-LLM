@@ -89,6 +89,7 @@ def test_sparse_index_preparation_merges_history_and_writes(
         torch.testing.assert_close(out[0].cpu(), expected[:, :4])
         torch.testing.assert_close(out[1].cpu(), expected[:, 4:])
     else:
+        assert isinstance(out, torch.Tensor)
         torch.testing.assert_close(out.cpu(), expected)
 
 
@@ -127,6 +128,7 @@ def test_sparse_index_preparation_replays_with_new_watermarks_and_padding():
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         out = deepseek_v4_local_to_global_indices(**kwargs)
+    assert isinstance(out, torch.Tensor)
     for row, history_tokens, length, destination, active_count, compressed in (
         (0, 7, 2, 7, 1, [71, 7, -1, -1]),
         (0, 8, 2, -1, 1, [71, 29, -1, -1]),
@@ -400,6 +402,7 @@ def test_local_to_global_invalid_page_mask_is_opt_in(
             if compress_ratio > 1
             else expected_swa
         )
+        assert isinstance(result, torch.Tensor)
         torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
 
 
@@ -425,5 +428,6 @@ def test_decode_padding_masks_both_pools_before_table_access() -> None:
         active_request_count=active,
     )
     indices = deepseek_v4_local_to_global_indices(**args)
+    assert isinstance(indices, torch.Tensor)
     torch.testing.assert_close(indices[0], _cuda([256, 257, 192, 193]))
     assert (indices[1:] == -1).all()

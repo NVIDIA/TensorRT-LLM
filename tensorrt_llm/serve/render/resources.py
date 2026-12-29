@@ -16,11 +16,11 @@
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from tensorrt_llm.logger import logger
+from tensorrt_llm.serve import envs
 from tensorrt_llm.serve.serving_extensions import ServingExtension, get_serving_extension
 
 from .fingerprint import compute_fingerprint
@@ -28,7 +28,7 @@ from .fingerprint import compute_fingerprint
 
 def harmony_enabled_for(model_type: Optional[str]) -> bool:
     """Whether prompts for ``model_type`` are rendered by the Harmony adapter."""
-    if os.getenv("DISABLE_HARMONY_ADAPTER", "0") == "1":
+    if envs.DISABLE_HARMONY_ADAPTER:
         return False
     return model_type == "gpt_oss"
 
@@ -202,9 +202,14 @@ class RenderResources:
         from tensorrt_llm.serve.chat_utils import load_chat_template, resolve_top_level_model_type
         from tensorrt_llm.tokenizer import load_custom_tokenizer
 
+        mistral_native = checkpoint_format in ("mistral", "mistral_large_3")
         tokenizer_path = tokenizer or model
         use_fast = tokenizer_mode != "slow"
-        if custom_tokenizer:
+        if mistral_native:
+            # The input processor loads the checkpoint's mistral-common tokenizer file, which
+            # may be a versioned SentencePiece model no Hugging Face loader reads.
+            loaded = None
+        elif custom_tokenizer:
             loaded = load_custom_tokenizer(
                 custom_tokenizer, tokenizer_path, trust_remote_code=trust_remote_code
             )
@@ -212,7 +217,7 @@ class RenderResources:
             loaded = ModelLoader.load_hf_tokenizer(
                 tokenizer_path, trust_remote_code=trust_remote_code, use_fast=use_fast
             )
-        if loaded is None:
+        if loaded is None and not mistral_native:
             raise ValueError(f"Could not load a tokenizer from {tokenizer_path!r}.")
 
         input_processor = create_input_processor(
@@ -226,7 +231,7 @@ class RenderResources:
         loaded = getattr(input_processor, "tokenizer", loaded)
 
         processor = None
-        if checkpoint_format not in ("mistral", "mistral_large_3"):
+        if not mistral_native:
             try:
                 processor = AutoProcessor.from_pretrained(
                     model, trust_remote_code=trust_remote_code

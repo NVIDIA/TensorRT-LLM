@@ -62,6 +62,7 @@ def _gpu_numa_node(device: int) -> int:
     Returns -1 when the platform reports no affinity.
     """
     props = torch.cuda.get_device_properties(device)
+    # pyrefly: ignore [missing-attribute]
     bdf = f"{props.pci_domain_id:04x}:{props.pci_bus_id:02x}:{props.pci_device_id:02x}.0"
     try:
         with open(f"/sys/bus/pci/devices/{bdf}/numa_node", encoding="ascii") as handle:

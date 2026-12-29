@@ -3,6 +3,8 @@
 """Fused strict acceptance and step-0 draft bookkeeping (``speculative/fused_accept.py``) must be bit-identical
 to the stock ops."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -25,13 +27,6 @@ def _worker(force: float):
     return w
 
 
-class _Meta:
-    is_all_greedy_sample = True
-    is_cuda_graph = False
-    is_ragged_verify = False
-    sharded_target_logits = False
-
-
 def _inputs(num_contexts, num_gens, k, match_len, seed):
     g = torch.Generator(device="cuda").manual_seed(seed)
     vocab = 1000
@@ -51,32 +46,49 @@ def _inputs(num_contexts, num_gens, k, match_len, seed):
     return logits, draft
 
 
-def _run(worker, logits, draft, num_contexts, batch_size, fused, monkeypatch):
-    from tensorrt_llm._torch.speculative import interface
-
-    # MAX_DRAFT_LEN 0 sends every batch down the stock (unfused) path.
-    monkeypatch.setattr(interface, "MAX_DRAFT_LEN", 31 if fused else 0)
-    acc, n = worker._sample_and_accept_draft_tokens_base(
-        logits, draft, num_contexts, batch_size, _Meta()
-    )
-    torch.cuda.synchronize()
-    return acc, n
-
-
 @pytest.mark.parametrize("force", [0.0, 3.0, 3.8, 9.0])
 @pytest.mark.parametrize("num_contexts,num_gens", [(0, 1), (2, 3), (0, 64), (3, 0)])
 def test_fused_accept_matches_unfused(force, num_contexts, num_gens, monkeypatch):
+    from tensorrt_llm._torch.speculative import interface
+
     k = 6
     batch = num_contexts + num_gens
-    ref_w, fused_w = _worker(force), _worker(force)
+    ref_w = _worker(force)
+    monkeypatch.setenv(interface.FORCE_NUM_ACCEPTED_TOKENS_ENV_VAR, str(force))
+    with torch.device("cuda"):
+        fused_w = _worker(force)
+    attn = SimpleNamespace(num_contexts=num_contexts, num_seqs=batch)
+    spec = interface.SpecMetadata(
+        max_num_requests=batch, max_draft_len=k, max_total_draft_tokens=k, runtime_draft_len=k
+    )
+    # The first two generation rows in the mixed batch match zero and one draft tokens.
+    mixed = num_contexts > 0 and num_gens > 0
+    masked = _worker(force) if mixed and force % 1 else None
+    matches = [0, 1, 0] if mixed else [0, 1, 3, k, k - 1, 2]
     for step in range(4):
-        logits, draft = _inputs(
-            num_contexts, max(num_gens, 1), k, [0, 1, 3, k, k - 1, 2], seed=step
-        )
-        draft = draft[:num_gens]
+        logits, draft = _inputs(num_contexts, max(num_gens, 1), k, matches, seed=step)
+        spec.draft_tokens = draft[:num_gens]
         logits = logits[: num_contexts + num_gens * (k + 1)]
-        acc_r, n_r = _run(ref_w, logits, draft, num_contexts, batch, False, monkeypatch)
-        acc_f, n_f = _run(fused_w, logits, draft, num_contexts, batch, True, monkeypatch)
+        # The unfused worker first runs without a mask so we can check the real row's draw.
+        monkeypatch.setattr(interface, "MAX_DRAFT_LEN", 0)
+        spec.real_draft_rows = None
+        acc_r, n_r = ref_w.sample_and_accept_draft_tokens(logits, attn, spec)
+        if mixed and step > 0:
+            spec.real_draft_rows = torch.tensor([False, False, True], device="cuda")
+            n_r[num_contexts] = 1
+            n_r[num_contexts + 1] = 2
+        if masked is not None:
+            _, counts = masked.sample_and_accept_draft_tokens(logits, attn, spec)
+            assert torch.equal(counts, n_r)
+        monkeypatch.setattr(interface, "MAX_DRAFT_LEN", k)
+        if mixed and step == 0 and force % 1:
+            # Warmup must preserve all natural counts and leave the next draw unchanged.
+            spec.is_cuda_graph = True
+            with torch.inference_mode():
+                _, warmup = fused_w.sample_and_accept_draft_tokens(logits, attn, spec)
+            assert warmup.tolist() == [1] * num_contexts + [1, 2, 1]
+            spec.is_cuda_graph = False
+        acc_f, n_f = fused_w.sample_and_accept_draft_tokens(logits, attn, spec)
         assert torch.equal(n_r, n_f), (step, n_r, n_f)
         # Context rows: only column 0 is defined.
         assert torch.equal(acc_r[:num_contexts, 0], acc_f[:num_contexts, 0])
@@ -87,7 +99,7 @@ def test_fused_accept_matches_unfused(force, num_contexts, num_gens, monkeypatch
 
 @pytest.mark.parametrize(
     "num_contexts,num_gens,k,rows",
-    [(3, 5, 6, 3), (2, 0, 7, 3), (0, 64, 8, 0), (1, 1, 1, 0)],
+    [(3, 5, 6, 3), (2, 0, 7, 3), (0, 64, 8, 0), (1, 1, 1, 0), (130, 2, 3, 0)],
 )
 def test_step0_epilogue_matches_stock(num_contexts, num_gens, k, rows):
     # rows = 0: 1-D position ids, else [rows, tokens] MRoPE positions.
@@ -169,3 +181,163 @@ def test_step0_epilogue_matches_stock(num_contexts, num_gens, k, rows):
     ref_last = acc_tok[torch.arange(b, device="cuda"), num_acc.long() - 1]
     assert torch.equal(tok[0], ref_last)
     assert torch.all(tok[1:] == -5)  # draft rows untouched (written by the heads)
+
+
+@pytest.mark.parametrize(
+    "num_contexts,all_rank_num_seqs,all_rank_num_gens,expected",
+    [
+        (0, None, None, True),  # TP attention: this rank's batch decides
+        (2, None, None, False),
+        (0, [4, 6], [4, 6], True),  # attention DP, generation-only on every rank
+        (0, [4, 6], [4, 5], False),  # another rank holds a context request
+        (1, [5, 6], [4, 6], False),
+        (0, [4, 6], None, False),
+    ],
+)
+def test_kept_rows_only_when_every_rank_is_generation_only(
+    num_contexts, all_rank_num_seqs, all_rank_num_gens, expected
+):
+    """Pass 0 takes kept rows only when no rank of its MoE collectives holds a context request."""
+    from tensorrt_llm._torch.speculative.kept_rows import generation_only_on_every_rank
+
+    assert (
+        generation_only_on_every_rank(num_contexts, all_rank_num_seqs, all_rank_num_gens)
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    "num_contexts,num_gens,k", [(3, 5, 6), (0, 64, 6), (0, 1, 6), (2, 0, 7), (0, 128, 8)]
+)
+def test_kept_rows_match_the_step0_gather(num_contexts, num_gens, k):
+    """The draft loop's pass-0 kept rows, known before the pass (speculative/kept_rows.py): the ids equal the stock
+    step-0 gather ids, the two-tensor gather equals index_select, and the step-0 epilogue on the compact rows
+    (``hidden_compact``) gives the stock ids, positions and metadata with those rows as its hidden rows."""
+    from tensorrt_llm._torch.speculative.fused_accept import step0_epilogue
+    from tensorrt_llm._torch.speculative.kept_rows import gather_rows2, kept_row_ids
+
+    g = torch.Generator(device="cuda").manual_seed(num_contexts * 100 + num_gens + k)
+    b, H = num_contexts + num_gens, 4096
+    ctx_lens = torch.randint(1, 300, (num_contexts,), generator=g, device="cuda", dtype=torch.int32)
+    seq_lens = torch.cat(
+        [ctx_lens, torch.full((num_gens,), k + 1, device="cuda", dtype=torch.int32)]
+    )
+    num_acc = torch.randint(1, k + 2, (b,), generator=g, device="cuda", dtype=torch.int32)
+    batch_indices = torch.arange(b + 4, device="cuda", dtype=torch.int32)
+    num_ctx_tokens = int(ctx_lens.sum())
+    n_tok = num_ctx_tokens + num_gens * (k + 1)
+    # Stock: eagle3._forward_linear_draft_loop, i == 0 without the epilogue.
+    last = torch.cumsum(seq_lens, dim=0, dtype=torch.long) - 1
+    gen = (batch_indices[:num_gens] * (k + 1)).long() + num_acc[num_contexts:] - 1 + num_ctx_tokens
+    ids_ref = torch.concat([last[:num_contexts], gen], dim=0)
+    ids = kept_row_ids(seq_lens, batch_indices, num_acc, num_contexts, num_gens, k, num_ctx_tokens)
+    torch.cuda.synchronize()
+    assert ids.dtype == torch.int64 and torch.equal(ids, ids_ref)
+
+    hidden = torch.randn((n_tok, H), generator=g, device="cuda").to(torch.bfloat16)
+    residual = torch.randn((n_tok, H), generator=g, device="cuda").to(torch.bfloat16)
+    kept_h, kept_r = gather_rows2(hidden, residual, ids)
+    assert torch.equal(kept_h, hidden[ids_ref]) and torch.equal(kept_r, residual[ids_ref])
+
+    pos = torch.randint(0, 200000, (n_tok,), generator=g, device="cuda", dtype=torch.int32)
+    kv = torch.randint(1000, 5000, (b + 3,), generator=g, device="cuda", dtype=torch.int32)
+    outs = []
+    for compact in (False, True):
+        seq_live, kv_live = torch.full((b + 3,), 7, device="cuda", dtype=torch.int32), kv.clone()
+        ep = step0_epilogue(
+            seq_lens.clone(),
+            num_acc,
+            kept_h if compact else hidden,
+            pos,
+            seq_live,
+            kv_live,
+            num_contexts,
+            b,
+            k,
+            num_ctx_tokens,
+            hidden_compact=compact,
+        )
+        torch.cuda.synchronize()
+        assert ep is not None
+        outs.append((ep, seq_live, kv_live))
+    (ref, seq_ref, kv_ref), (got, seq_got, kv_got) = outs
+    assert torch.equal(got.gather_ids, ref.gather_ids)
+    assert got.hidden.data_ptr() == kept_h.data_ptr() and torch.equal(got.hidden, ref.hidden)
+    for j in range(1, k):
+        assert torch.equal(got.positions(j), ref.positions(j)), j
+    assert torch.equal(seq_got, seq_ref) and torch.equal(kv_got, kv_ref)
+    # Compact rows must be one per request.
+    assert (
+        step0_epilogue(
+            seq_lens.clone(),
+            num_acc,
+            hidden,
+            pos,
+            torch.zeros_like(seq_live),
+            kv.clone(),
+            num_contexts,
+            b,
+            k,
+            num_ctx_tokens,
+            hidden_compact=True,
+        )
+        is None
+        or n_tok == b
+    )
+
+
+def test_accept_kernels_compile_once_across_batch_splits():
+    """One compiled accept / step-0 kernel per position layout serves every batch split."""
+
+    from tensorrt_llm._torch.speculative import fused_accept
+
+    kernels = (fused_accept._strict_accept_kernel, fused_accept._step0_epilogue_kernel)
+    if getattr(kernels[0], "device_caches", None) is None:
+        pytest.skip("this Triton has no JITFunction.device_caches")
+    device = torch.cuda.current_device()
+    k = 3
+
+    def i32(*shape):
+        return torch.zeros(shape, dtype=torch.int32, device="cuda")
+
+    def run(num_contexts, num_gens, mrope_rows=0):
+        b = num_contexts + num_gens
+        target = torch.randint(0, 4, (num_contexts + num_gens * (k + 1),), device="cuda")
+        draft = torch.randint(0, 4, (num_gens, k), dtype=torch.int32, device="cuda")
+        for force in (None, (k, k, 0.0, None, None, 1, 1, 1)):
+            fused_accept.fused_strict_accept(target, draft, num_contexts, b, force)
+        seq_lens = torch.tensor([5] * num_contexts + [k + 1] * num_gens, device="cuda").int()
+        n_tok = int(seq_lens.sum())
+        hidden = torch.zeros(n_tok, 256, dtype=torch.bfloat16, device="cuda")
+        epilogue = fused_accept.step0_epilogue(
+            seq_lens,
+            i32(b) + 1,
+            hidden,
+            i32(mrope_rows, n_tok) if mrope_rows else i32(n_tok),
+            i32(b),
+            i32(b),
+            num_contexts,
+            b,
+            k,
+            5 * num_contexts,
+        )
+        assert epilogue is not None
+
+    # 1-D positions and [3, tokens] MRoPE positions (R is a constexpr).
+    for mrope_rows in (0, 3):
+        run(3, 2, mrope_rows)
+    compiled = [len(kernel.device_caches[device][0]) for kernel in kernels]
+    for num_contexts, num_gens in [
+        (1, 0),
+        (16, 0),
+        (17, 0),
+        (0, 1),
+        (0, 16),
+        (0, 17),
+        (2, 5),
+        (1, 130),
+        (130, 1),
+    ]:
+        for mrope_rows in (0, 3):
+            run(num_contexts, num_gens, mrope_rows)
+    assert [len(kernel.device_caches[device][0]) for kernel in kernels] == compiled

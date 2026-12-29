@@ -142,7 +142,10 @@ def profile_allreduce(
         ).to(input.device)
         torch.nn.init.normal_(linear.weight, mean=0.0, std=0.02)
 
+    output = None
+
     def func(x, loop_num=inner_loop):
+        output = None
         for _ in range(loop_num):
             with discard_nccl_window_tensor_outputs((x, residual)):
                 if profile_gemm_allreduce:
@@ -401,7 +404,6 @@ _STRATEGY_MAP = {
     "AUTO": AllReduceStrategy.AUTO,
     "MNNVL": AllReduceStrategy.MNNVL,
 }
-_UB_STRATEGIES = {AllReduceStrategy.NCCL_SYMMETRIC, AllReduceStrategy.UB}
 _FUSION_MAP = {
     "NONE":
     AllReduceFusionOp.NONE,
@@ -452,6 +454,7 @@ def _profile_ub(mapping,
     ub_input = copy_to_userbuffers(input)
 
     def func(loop_num=inner_loop):
+        output = None
         for _ in range(loop_num):
             output = allreduce(ub_input, all_reduce_params=allreduce_params)
         return output
@@ -596,19 +599,24 @@ def allreduce_benchmark_all(
                 shape_list.append((total_elems // 4096, 4096))
             nbytes *= ratio
 
-    # init user-buffers
-    need_ub = bool(_UB_STRATEGIES & set(strategies))
-    if need_ub:
-        if ub.ub_supported():
-            max_elems = max(s[0] * s[1] for s in shape_list)
-            ub.initialize_userbuffers_manager(world_size, 1, 1, rank,
-                                              torch.cuda.device_count(),
-                                              max_elems * elem_size)
-        else:
+    # init user-buffers (only AllReduceStrategy.UB uses UserBuffers;
+    # NCCL_SYMMETRIC uses its own NCCL symmetric window allocator)
+    if AllReduceStrategy.UB in strategies:
+        ub_ready = False
+        if ub.ub_supported() and os.environ.get("UB_SKIPMC") is None:
+            if shape_list:
+                max_elems = max(s[0] * s[1] for s in shape_list)
+                max_bytes = max_elems * elem_size
+                ub.initialize_userbuffers_manager(world_size, 1, 1, rank,
+                                                  torch.cuda.device_count(),
+                                                  max_bytes)
+            ub_ready = ub.ub_mc_supported()
+        if not ub_ready:
             if rank == 0:
-                print("[WARN] ub not supported, skipping UB-based strategies.",
-                      flush=True)
-            strategies = [s for s in strategies if s not in _UB_STRATEGIES]
+                print(
+                    "[WARN] UserBuffers multicast not available, skipping UB strategy.",
+                    flush=True)
+            strategies = [s for s in strategies if s != AllReduceStrategy.UB]
             strategy_names = [s.name for s in strategies]
 
     # create AllReduce instances

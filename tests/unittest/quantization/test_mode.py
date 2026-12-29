@@ -178,6 +178,86 @@ class TestQuantMode(unittest.TestCase):
         # Expect failure if per token and per channel quantization, but weights and activations are not quantized.
         self.assertRaises(ValueError, lambda: QuantMode.from_description(False, False, True, True))
 
+    def test_compound_predicates(self):
+        # Reference IntFlag expressions matching the pre-bitmask definitions.
+        def ref_has_kv_cache_quant(m: QuantMode) -> bool:
+            return bool(
+                m & (QuantMode.INT8_KV_CACHE | QuantMode.FP8_KV_CACHE | QuantMode.NVFP4_KV_CACHE)
+            )
+
+        def ref_has_mxfp4(m: QuantMode) -> bool:
+            return bool(
+                m & (QuantMode.W4A8_MXFP4_FP8 | QuantMode.W4A8_MXFP4_MXFP8 | QuantMode.W4A16_MXFP4)
+            )
+
+        def ref_has_weight_quant(m: QuantMode) -> bool:
+            return bool(m & (QuantMode.INT4_WEIGHTS | QuantMode.INT8_WEIGHTS))
+
+        def ref_has_act_or_weight_quant(m: QuantMode) -> bool:
+            return bool(m & QuantMode.WEIGHTS_AND_ACTIVATIONS)
+
+        def ref_has_act_and_weight_quant(m: QuantMode) -> bool:
+            return (m & (QuantMode.INT8_WEIGHTS | QuantMode.ACTIVATIONS)) == (
+                QuantMode.INT8_WEIGHTS | QuantMode.ACTIVATIONS
+            )
+
+        def ref_has_any_quant(m: QuantMode, exclude_kv_cache: bool = False) -> bool:
+            non_kv = bool(
+                m
+                & (
+                    QuantMode.INT4_WEIGHTS
+                    | QuantMode.INT8_WEIGHTS
+                    | QuantMode.ACTIVATIONS
+                    | QuantMode.FP8_QDQ
+                    | QuantMode.FP8_ROWWISE
+                    | QuantMode.W4A8_QSERVE
+                    | QuantMode.FP8_1x128_128x128
+                    | QuantMode.NVFP4
+                    | QuantMode.W4A8_NVFP4_FP8
+                    | QuantMode.W4A8_MXFP4_FP8
+                    | QuantMode.W4A16_MXFP4
+                    | QuantMode.W4A8_MXFP4_MXFP8
+                    | QuantMode.MXFP8
+                    | QuantMode.NVFP4_PLUS
+                )
+            )
+            return non_kv if exclude_kv_cache else (non_kv or ref_has_kv_cache_quant(m))
+
+        atomic_flags = [
+            flag for flag in QuantMode if flag.value and (flag.value & (flag.value - 1)) == 0
+        ]
+        samples = [QuantMode(0), *atomic_flags]
+        for i, f1 in enumerate(atomic_flags):
+            for f2 in atomic_flags[i + 1 :]:
+                samples.append(f1 | f2)
+
+        for qm in samples:
+            self.assertEqual(qm.has_any_quant(), ref_has_any_quant(qm), repr(qm))
+            self.assertEqual(
+                qm.has_any_quant(exclude_kv_cache=True),
+                ref_has_any_quant(qm, exclude_kv_cache=True),
+                repr(qm),
+            )
+            self.assertEqual(qm.has_kv_cache_quant(), ref_has_kv_cache_quant(qm), repr(qm))
+            self.assertEqual(qm.has_mxfp4(), ref_has_mxfp4(qm), repr(qm))
+            self.assertEqual(qm.has_weight_quant(), ref_has_weight_quant(qm), repr(qm))
+            self.assertEqual(
+                qm.has_act_or_weight_quant(), ref_has_act_or_weight_quant(qm), repr(qm)
+            )
+            self.assertEqual(
+                qm.has_act_and_weight_quant(), ref_has_act_and_weight_quant(qm), repr(qm)
+            )
+            self.assertEqual(
+                qm._any(QuantMode.INT8_WEIGHTS | QuantMode.FP8_QDQ),
+                bool(qm & (QuantMode.INT8_WEIGHTS | QuantMode.FP8_QDQ)),
+                repr(qm),
+            )
+            self.assertEqual(
+                qm._all(QuantMode.INT8_WEIGHTS, QuantMode.WEIGHTS_AND_ACTIVATIONS),
+                (qm & QuantMode.WEIGHTS_AND_ACTIVATIONS) == QuantMode.INT8_WEIGHTS,
+                repr(qm),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

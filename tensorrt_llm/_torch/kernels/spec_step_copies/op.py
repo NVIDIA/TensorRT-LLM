@@ -20,8 +20,9 @@ inputs (one launch for the engine's four). Each kernel takes every size and addr
 compiled once per process, on the first launch, which must happen outside CUDA-graph capture. The kernels are called
 through TVM-FFI: a launch costs a few microseconds of host time.
 
-Callers use them only where ``is_supported()`` holds. A call whose arguments are outside what the kernel covers launches
-nothing and returns False; the caller then does that work itself.
+Callers use ``SlotScatter`` only where ``slot_scatter_supported()`` holds and ``StepInputGather`` only where
+``is_supported()`` holds. A call whose arguments are outside what the kernel covers launches nothing and returns False;
+the caller then does that work itself.
 """
 
 from __future__ import annotations
@@ -30,18 +31,27 @@ from typing import Any, ClassVar
 
 import torch
 
-from ...._utils import is_blackwell_datacenter
+from ...._utils import get_sm_version, is_blackwell_datacenter
 from ...cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 
 
 def is_supported() -> bool:
-    """Whether the kernels run on the current device: SM 10.0 / 10.3 (B200 / GB200 / B300 / GB300) with the
-    CuTe DSL installed.
+    """Whether the kernels run on the current device: SM 10.0 / 10.3 / 10.7 with the CuTe DSL
+    installed.
 
     The kernels are plain SIMT code (thread and block indices, global loads and stores), with nothing specific to an
     architecture; other architectures keep the torch path.
     """
-    return IS_CUTLASS_DSL_AVAILABLE and torch.cuda.is_available() and is_blackwell_datacenter()
+    return (
+        IS_CUTLASS_DSL_AVAILABLE
+        and torch.cuda.is_available()
+        and (is_blackwell_datacenter() or get_sm_version() == 107)
+    )
+
+
+def slot_scatter_supported() -> bool:
+    """Whether ``SlotScatter`` runs on the current device (same SM 10.0 / 10.3 / 10.7 gate)."""
+    return is_supported()
 
 
 def _is_i32(t: torch.Tensor) -> bool:

@@ -60,13 +60,6 @@ CANCELLED = "the job was cancelled through the spool"
 ACCURACY = 2
 #: Every other check: the feature units, the variants, the proofs, delivery.
 FEATURE = 1
-#: The tune campaign's measurements and candidates: background work, below every job of the
-#: onboarding (a worker's own jobs queue at 0). A negative class never ages (``scheduler``), so a
-#: campaign's job, however long it waits, never ranks ahead of the onboarding's or holds one back.
-PERF = -1
-#: A tuner's own jobs (its tests, micro-benches, A/Bs): below the campaign's measurements, which
-#: run one at a time and hold back every candidate behind the one being measured.
-TUNER = -2
 
 _local = threading.local()
 
@@ -87,7 +80,7 @@ def job_priority(priority: int) -> Iterator[None]:
 
 
 def current_job_priority() -> int:
-    """The class this thread's jobs queue at; the scheduler's 0 by default (never :data:`PERF`)."""
+    """The class this thread's jobs queue at; the scheduler's 0 by default (a worker's own jobs)."""
     priority = getattr(_local, "priority", None)
     return 0 if priority is None else int(priority)
 
@@ -103,6 +96,7 @@ class SpoolCommandExecutor(CommandExecutor):
         name_prefix: str = "gate",
         gpus: str = "all",
         nodes: int = 1,
+        lead: bool = False,
         priority: int = 0,
         tree: str | Path | None = None,
         pool: Sequence[str | Path] = (),
@@ -119,7 +113,9 @@ class SpoolCommandExecutor(CommandExecutor):
         if nodes < 1:
             raise ValueError("nodes must be positive")
         self.nodes = nodes
-        #: The class each job queues at (:data:`ACCURACY`, :data:`FEATURE`, :data:`PERF`).
+        #: The session's lead runs the job once (its worlds are steps across the nodes).
+        self.lead = lead and nodes > 1
+        #: The class each job queues at (:data:`ACCURACY`, :data:`FEATURE`, or 0).
         self.priority = priority
         #: The checkout a job runs against (its working directory and first ``PYTHONPATH``
         #: entry); the session refuses a result that imported the package from anywhere else.
@@ -160,7 +156,7 @@ class SpoolCommandExecutor(CommandExecutor):
         if len(self.pool) == 1:
             return self.root
         now = time.time() if now is None else now
-        live: list[tuple[int, Path]] = []
+        live: list[tuple[bool, int, Path]] = []
         ready: list[tuple[bool, int, Path]] = []
         for root in self.pool:
             if not self._alive(root, now):
@@ -169,8 +165,8 @@ class SpoolCommandExecutor(CommandExecutor):
             load = sum(1 for _ in paths.pending.glob("*.sh")) + sum(
                 1 for _ in paths.running.glob("*.sh")
             )
-            live.append((load, root))
             view = placement.assess(root, job, stale_s=WATCHER_STALE_S, now=now)
+            live.append((not view.can_take, load, root))
             if view.pickable:
                 # A job already waiting is seen at once; the watcher's free devices
                 # only on its next tick.
@@ -178,7 +174,7 @@ class SpoolCommandExecutor(CommandExecutor):
                 ready.append((not (view.starts_now and not waiting), load, root))
         if ready:
             return min(ready, key=lambda choice: choice[:2])[2]
-        return min(live, key=lambda choice: choice[0])[1] if live else self.root
+        return min(live, key=lambda choice: choice[:2])[2] if live else self.root
 
     def wait_for_session(self, timeout_s: float, *, poll_s: float | None = None) -> bool:
         """Wait at most ``timeout_s`` for a live watcher in the session pool."""
@@ -209,10 +205,11 @@ class SpoolCommandExecutor(CommandExecutor):
         header = {
             "gpus": self.gpus,
             "nodes": self.nodes if self.nodes > 1 else None,
+            "lead": 1 if self.lead else None,
             "wall": int(spec.timeout_s) if spec.timeout_s and spec.timeout_s > 0 else None,
             "owner": self.name_prefix,
             "token": token,
-            "tree": self.tree if self.tree and not spec.cwd else None,
+            "tree": self.tree,
             "priority": self.priority or None,
         }
         script = spoolctl.render_job(spec.rendered, header=header, cwd=spec.cwd, env=spec.env)
@@ -224,6 +221,9 @@ class SpoolCommandExecutor(CommandExecutor):
                 spoolctl.queue_job(
                     root, name, script, owner=self.name_prefix, require_watcher=False
                 )
+                if self.note is not None:
+                    # Named where it is queued: a caller that is lost leaves this job running.
+                    self.note(f"{name} queued on {root}")
         if age is not None and age > WATCHER_STALE_S:
             reason = (
                 f"the session watching {root} stopped heart-beating {age:.0f}s ago; "
@@ -285,6 +285,7 @@ def select_command_executor(
     tree: Path | str | None = None,
     gpus: str = "all",
     nodes: int = 1,
+    lead: bool = False,
     priority: int = 0,
     note: Callable[[str], None] | None = None,
 ) -> CommandExecutor:
@@ -294,7 +295,7 @@ def select_command_executor(
     ``PYTHONPATH`` entry, and ``gpus`` (a count, or ``all``) what each job asks for. The spools of
     every session whose role takes gate jobs (:data:`sessions.GATE_ROLES`) form a pool beside
     ``environment.spool``, and each command goes to the live one that would start it soonest.
-    A long wait on a job is said to ``note``.
+    A long wait on a job is said to ``note``. ``lead``: the session's lead runs the job.
     """
     if environment.kind == "session_spool" and environment.spool:
         pool = [session.spool for session in environment.sessions if session.role in GATE_ROLES]
@@ -304,6 +305,7 @@ def select_command_executor(
             tree=tree,
             gpus=gpus,
             nodes=nodes,
+            lead=lead,
             priority=priority,
             pool=pool,
             note=note,
@@ -340,10 +342,8 @@ __all__ = [
     "ACCURACY",
     "CANCELLED",
     "FEATURE",
-    "PERF",
     "SESSION_LOSS_REASONS",
     "SpoolCommandExecutor",
-    "TUNER",
     "current_job_priority",
     "job_priority",
     "select_command_executor",

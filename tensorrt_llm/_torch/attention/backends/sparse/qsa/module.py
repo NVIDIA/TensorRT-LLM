@@ -507,6 +507,10 @@ def select_qsa_paged_tokens(
 class QSASparseHooks(AttentionSparseHooks):
     """Keep the QSA side cache current and replace dense attention when useful."""
 
+    def initialize(self, attention: "Attention") -> None:
+        if getattr(attention, "_lora_enabled", False):
+            raise ValueError("QSA sparse attention does not support LoRA.")
+
     def forward(
         self,
         attention: "Attention",
@@ -621,22 +625,22 @@ class QSASparseHooks(AttentionSparseHooks):
         req_idx = attn_metadata.qsa_req_idx_per_token[:num_tokens]
         logical = attn_metadata.qsa_logical_positions[:num_tokens]
         tokens_per_block = attn_metadata.kv_cache_manager.tokens_per_block
-        # The direct row-wise kernel removes launch overhead for small decode
-        # batches. Larger batches and prefill chunks have enough work for
-        # PyTorch's vectorized store path.
+        # Mask invalid rows inside the store kernel to avoid synchronizing
+        # when compacting the valid rows in a prefill or mixed batch.
         fused_kv_store = (
-            attn_metadata.num_contexts == 0
-            and k.is_cuda
+            k.is_cuda
             and v.is_cuda
             and k_cache.is_cuda
             and v_cache.is_cuda
+            and k_cache.shape[0] > 0
+            and attn_metadata.qsa_block_table.numel() > 0
         )
         if fused_kv_store:
             from .kernels import triton_qsa_paged_kv_store
 
             logger.info_once(
-                "QSA fused decode paged K/V store Triton kernel is active",
-                key="qsa_fused_decode_paged_kv_store_active",
+                "QSA fused paged K/V store Triton kernel is active",
+                key="qsa_fused_paged_kv_store_active",
             )
             triton_qsa_paged_kv_store(
                 k=k,
@@ -675,6 +679,8 @@ class QSASparseHooks(AttentionSparseHooks):
                 is_decode=is_decode,
                 num_rows=num_tokens,
             )
+        prims_core = None
+        cu_seq_lens = None
         use_prims_ts = core_backend == "prims_ts"
         if use_prims_ts:
             from .prims_ts_core import prims_ts_sparse_gqa
@@ -683,7 +689,10 @@ class QSASparseHooks(AttentionSparseHooks):
                 "QSA PrimTS sparse core attention is active",
                 key="qsa_prims_ts_sparse_core_active",
             )
-            max_seq_len_kv = attn_metadata.qsa_block_table.shape[1] * tokens_per_block
+            prims_core = (
+                prims_ts_sparse_gqa,
+                attn_metadata.qsa_block_table.shape[1] * tokens_per_block,
+            )
 
         if is_decode:
             index_cache = attn_metadata.kv_cache_manager.get_index_k_buffer(attention.layer_idx)
@@ -721,18 +730,20 @@ class QSASparseHooks(AttentionSparseHooks):
             )
             fuse_output_gate = False
             if use_prims_ts:
+                num_seqs = attn_metadata.num_seqs
+                assert prims_core is not None
+                prims_ts_sparse_gqa, max_seq_len_kv = prims_core
                 output = prims_ts_sparse_gqa(
                     q,
                     k_cache,
                     v_cache,
-                    attn_metadata.qsa_block_table,
+                    attn_metadata.qsa_block_table[:num_seqs],
                     selected,
-                    req_idx,
-                    logical,
                     page_size=tokens_per_block,
                     max_seq_len_kv=max_seq_len_kv,
                     softmax_scale=softmax_scale,
                     is_decode=True,
+                    seq_lens=attn_metadata.kv_lens_cuda_runtime[:num_seqs],
                 )
             else:
                 if output_gate is not None:
@@ -773,8 +784,6 @@ class QSASparseHooks(AttentionSparseHooks):
         )
         chunk_size = _query_chunk_size(num_tokens, score_columns)
         if use_prims_ts:
-            from .prims_ts_core import slice_request_boundaries
-
             cu_seq_lens = list(
                 itertools.accumulate(attn_metadata.seq_lens[: attn_metadata.num_seqs].tolist())
             )
@@ -809,6 +818,10 @@ class QSASparseHooks(AttentionSparseHooks):
             # its own packed_slice of top_k_output and visible_blocks; a shared
             # scratch buffer inside select_qsa_paged_tokens would corrupt the
             # pending chunk.
+            from .prims_ts_core import slice_request_boundaries
+
+            assert prims_core is not None and cu_seq_lens is not None
+            prims_ts_sparse_gqa, max_seq_len_kv = prims_core
             selected_next = select(*bounds[0])
             for i, (start, end) in enumerate(bounds):
                 selected = selected_next

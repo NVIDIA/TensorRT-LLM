@@ -18,20 +18,33 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from ..files import read_json
-from . import SPOOLCTL_PATH
-from .scheduler import SpoolPaths
+from . import SPOOLCTL_PATH, steps
+from .scheduler import MPI_SETTING_PREFIXES, MPI_SETTINGS_KEPT, SpoolPaths
 from .server_runtime import MULTI_TASK_SLURM_VARS, rank_launch
 from .sessions import (
+    GATE_ROLES,
     MERGED_ENV_VARS,
     SessionSpec,
     describe_sessions,
     env_assignments,
+    prepend_to_inherited,
     sessions_from_task,
 )
 
 #: The wrapper that makes a pre-launched MPI world work: rank 0 runs the leader and the task,
 #: every other rank a worker.
 LLMAPI_LAUNCH = "trtllm-llmapi-launch"
+#: Run the rest of a step's words with ``TRITON_CACHE_DIR`` narrowed to the node the rank runs on.
+#: Ranks on several nodes compiling one Triton kernel into one directory on shared storage race
+#: (``OSError: [Errno 521]``) and kill the engine; on one node they share it safely.
+NODE_TRITON_CACHE = (
+    "bash -c "
+    + shlex.quote(
+        'export TRITON_CACHE_DIR="$TRITON_CACHE_DIR/${SLURMD_NODENAME:-$(hostname)}" '
+        '&& exec env "$@"'
+    )
+    + " node-cache"
+)
 
 #: Set at one rank (:attr:`RunEnvironment.launch_env`): the LLM API then runs its worker in its
 #: own process instead of spawning it over MPI.
@@ -47,19 +60,16 @@ SINGLE_PROCESS_WORKER_ENV = "TLLM_WORKER_USE_SINGLE_PROCESS"
 # declares): they bootstrap nothing, and a one-task process that starts `mpirun` itself (the
 # tree's disaggregated launcher does) needs them -- a container running as root, for one,
 # cannot start its workers without `OMPI_ALLOW_RUN_AS_ROOT`.
-MPI_SETTINGS_KEPT: tuple[str, ...] = (
-    "OMPI_ALLOW_RUN_AS_ROOT",
-    "OMPI_ALLOW_RUN_AS_ROOT_CONFIRM",
-)
-#: The prefixes of MPI variables a run's environment may declare and keep through the scrub.
-_DECLARED_MPI_PREFIXES: tuple[str, ...] = ("OMPI_MCA_", "PMIX_MCA_", "OMPI_ALLOW_")
 
 
 def single_task_scrub(keep: Sequence[str] = ()) -> str:
     """The shell loop that unsets the MPI bootstrap environment, but ``keep`` and the settings."""
     kept = ["SLURM_PROCID", "SLURM_LOCALID", *MPI_SETTINGS_KEPT, *sorted(set(keep))]
     tests = " && ".join(f'[ "$v" != {name} ]' for name in dict.fromkeys(kept))
-    return f'for v in ${{!PMI@}} ${{!PMIX@}} ${{!MPI@}} ${{!OMPI@}} ${{!SLURM@}}; do {tests} && unset "$v"; done'
+    return (
+        "for v in ${!PMI@} ${!PMIX@} ${!PRTE@} ${!MPI@} ${!OMPI@} ${!SLURM@}; "
+        f'do {tests} && unset "$v"; done'
+    )
 
 
 SINGLE_TASK_MPI_SCRUB = single_task_scrub()
@@ -88,8 +98,12 @@ class RunEnvironment:
     spool: str | None = None
     # Every declared session an agent may submit to.
     sessions: tuple[SessionSpec, ...] = ()
-    # ``perf.dev_spools``: the sessions the tuners submit to; no other prompt names them.
-    dev_spools: tuple[str, ...] = ()
+    # ``environment.gpus_per_node``; ``None`` when undeclared.
+    gpus_per_node: int | None = None
+    # The nodes one engine spans (:meth:`at_width`).
+    nodes: int = 1
+    # ``environment.step_args``.
+    step_args: tuple[str, ...] = ()
 
     @property
     def ntasks(self) -> int:
@@ -100,6 +114,11 @@ class RunEnvironment:
     def needs_llmapi_launch(self) -> bool:
         """Whether the payload must be wrapped in ``trtllm-llmapi-launch``."""
         return self.ntasks > 1
+
+    def at_width(self, world_size: int) -> "RunEnvironment":
+        """This environment for one engine of ``world_size`` ranks, on the nodes it needs."""
+        size = max(1, int(world_size))
+        return replace(self, world_size=size, nodes=nodes_for_width(size, self.gpus_per_node))
 
     @property
     def launch_env(self) -> dict[str, str]:
@@ -119,12 +138,20 @@ class RunEnvironment:
         parts: list[str] = []
         if self.devices:
             parts.append("CUDA_VISIBLE_DEVICES=" + ",".join(str(d) for d in self.devices))
-        parts.extend(env_assignments(self.launch_env))
-        return " ".join(parts)
+        return " ".join([*parts, *self._assignments()])
+
+    def _assignments(self) -> list[str]:
+        # The command and worker exports run after the watcher sets up its
+        # environment. Neither should put the common cache path back.
+        env = self.launch_env
+        if self.kind != "session_spool" or not env.get("TRITON_CACHE_DIR"):
+            return env_assignments(env)
+        root = shlex.quote(env.pop("TRITON_CACHE_DIR").rstrip("/"))
+        return [*env_assignments(env), f'TRITON_CACHE_DIR={root}/"${{HOSTNAME:-$(hostname)}}"']
 
     def _scrub_and_exec(self, argv: str) -> str:
         """``argv`` behind a scrub of the MPI environment, in this process."""
-        declared = [k for k in self.env if str(k).startswith(_DECLARED_MPI_PREFIXES)]
+        declared = [k for k in self.env if str(k).startswith(MPI_SETTING_PREFIXES)]
         return f"bash -c {shlex.quote(f'{single_task_scrub(declared)}; exec {argv}')}"
 
     def _mpirun_launch(self, argv: str) -> str:
@@ -143,12 +170,65 @@ class RunEnvironment:
             return f'PATH={shlex.quote(os.path.dirname(self.python))}:"$PATH" {launch}'
         return launch
 
+    def step(
+        self,
+        argv: str,
+        *,
+        ranks: int,
+        nodes: int = 1,
+        hosts: str = steps.FIRST_HOST,
+        devices: Sequence[int] = (),
+        env: Mapping[str, str] | None = None,
+    ) -> str:
+        """``argv`` as ``ranks`` tasks of one world on ``nodes`` of the job's hosts (``steps.py``)."""
+        declared = {**replace(self, world_size=ranks).launch_env, **(env or {})}
+        if not declared.get("TRITON_CACHE_DIR") and declared.get("TMPDIR"):
+            declared["TRITON_CACHE_DIR"] = os.path.join(declared["TMPDIR"], "triton-cache")
+        if declared.get("TRITON_CACHE_DIR"):
+            # One directory per node under the chosen cache root (NODE_TRITON_CACHE).
+            argv = f"{NODE_TRITON_CACHE} {argv}"
+        path = [os.path.dirname(self.python)] if os.path.isabs(self.python) else []
+        if declared.get("PATH"):
+            path.append(declared.pop("PATH"))
+        return steps.step_line(
+            self.step_args,
+            argv,
+            ranks=ranks,
+            nodes=nodes,
+            hosts=hosts,
+            assignments=env_assignments(declared),
+            devices=devices,
+            path=prepend_to_inherited("PATH", ":".join(path)) if path else "",
+        )
+
+    def world(
+        self,
+        argv: str,
+        *,
+        ranks: int,
+        devices: Sequence[int] = (),
+        env: Mapping[str, str] | None = None,
+        **_: Any,
+    ) -> str:
+        """:meth:`step` on one node: an engine's own launch; ``devices`` index ``$DEVICES``."""
+        if ranks == 1 and devices and os.path.isabs(self.python):
+            # `_mpirun_launch` does this above one rank.
+            argv = f'PATH={shlex.quote(os.path.dirname(self.python))}:"$PATH" {argv}'
+        own = replace(
+            self,
+            world_size=ranks,
+            nodes=1,
+            env={**self.env, **(env or {})},
+            devices=tuple(f"${{DEVICES[{device}]}}" for device in devices),
+        )
+        return own.command(argv, single_process=not devices)
+
     def command(self, argv: str | Sequence[str], *, single_process: bool = False) -> str:
         """Return the command line ``argv`` prefixed for this environment.
 
         ``single_process`` is for work that is **not** engine work, such as a probe that imports
         the build and exits: one process whatever the world size, no launcher, the MPI
-        environment scrubbed.
+        environment scrubbed. Across ``nodes`` it is a step (:meth:`step`).
         """
         if not isinstance(argv, str):
             argv = " ".join(shlex.quote(str(part)) for part in argv)
@@ -156,6 +236,16 @@ class RunEnvironment:
             # Re-asked at one task: the launcher follows from the task count, and shrinking only
             # the payload would still start one copy of the probe per rank.
             return replace(self, world_size=1).command(argv, single_process=True)
+        if self.nodes > 1 and single_process:
+            return self.step(argv, ranks=1)
+        if self.nodes > 1:
+            return self.step(
+                f"{LLMAPI_LAUNCH} {argv}",
+                ranks=self.ntasks,
+                nodes=self.nodes,
+                hosts=steps.ALL_HOSTS,
+                devices=range(self.gpus_per_node or 0),
+            )
         if self.needs_llmapi_launch:
             argv = self._mpirun_launch(argv)
         elif single_process:
@@ -197,7 +287,8 @@ class RunEnvironment:
     def _describe_spool(self) -> str:
         """The prompt block for a long-lived compute session watching a spool."""
         spool = self.spool or "<spool>"
-        exports = "\n".join(f"export {part}" for part in env_assignments(self.launch_env))
+        nodes = nodes_for_width(self.world_size, self.gpus_per_node)
+        exports = "\n".join(f"export {part}" for part in self._assignments())
         if not exports:
             exports = "# no extra environment"
         submit = f"python3 {SPOOLCTL_PATH} submit"
@@ -264,7 +355,13 @@ class RunEnvironment:
                 f"{self.ntasks} processes that each believe they are rank 0 of a world "
                 "of 1 and hang forever with no error.\n"
                 "\n"
-                if self.needs_llmapi_launch
+                if self.needs_llmapi_launch and nodes == 1
+                else ""
+            )
+            + (
+                f"An engine of {self.world_size} ranks spans {nodes} nodes here: only "
+                "`trtllm-modeling-v2 gate ...` starts it. Debug by hand at a width that fits one.\n\n"
+                if nodes > 1
                 else ""
             )
             + "**Do not construct a launcher command, do not probe for one, and do not call a "
@@ -299,6 +396,26 @@ def shares_allocation_with_spool(env: "RunEnvironment") -> str | None:
     )
 
 
+def gpus_per_node(data: Mapping[str, Any]) -> int | None:
+    """The largest per-node capacity among sessions that execute checks."""
+    env = data.get("environment") or {}
+    default = env.get("gpus_per_node")
+    sizes = [
+        session.get("gpus_per_node", default)
+        for session in env.get("sessions") or ()
+        if isinstance(session, Mapping) and session.get("role", "any") in GATE_ROLES
+    ] or [default]
+    sizes = [s for s in sizes if isinstance(s, int) and not isinstance(s, bool) and s > 0]
+    return max(sizes) if sizes else None
+
+
+def nodes_for_width(width: int | None, per_node: int | None) -> int:
+    """The nodes one engine of ``width`` ranks spans; one while it fits or either is unknown."""
+    if not width or not per_node or width <= per_node:
+        return 1
+    return -(-width // per_node)
+
+
 def scheduler_owns_devices(kind: str) -> bool:
     """Whether a scheduler, not this process, decides the devices and the host.
 
@@ -328,21 +445,8 @@ def resolve_environment(
         container_image=block.get("container_image"),
         spool=block.get("spool"),
         sessions=declared,
-        dev_spools=_dev_spools(task_data.get("perf")),
-    )
-
-
-def _dev_spools(perf: Any) -> tuple[str, ...]:
-    """``perf.dev_spools``, less any spool that also measures (``perf.spools``).
-
-    Only a declared list: the campaign's fallback to its measuring spools is not one, and a gate
-    beside a measurement would skew it.
-    """
-    if not isinstance(perf, Mapping):
-        return ()
-    measuring = {Path(str(s)) for s in perf.get("spools") or ()}
-    return tuple(
-        str(s) for s in perf.get("dev_spools") or () if s and Path(str(s)) not in measuring
+        gpus_per_node=gpus_per_node(task_data),
+        step_args=tuple(str(word) for word in block.get("step_args") or ()),
     )
 
 
@@ -358,20 +462,26 @@ RPC_SOCKET_BASENAME_LEN = 45
 MAX_TMPDIR_LEN = UNIX_SOCKET_PATH_MAX - RPC_SOCKET_BASENAME_LEN - len("/")
 
 
+#: The scratch variables a run that starts agents needs: ``TMPDIR`` and the agent CLI's own.
+AGENT_TMPDIRS: tuple[str, ...] = ("TMPDIR", "CLAUDE_CODE_TMPDIR")
+
+
 class EnvironmentError(ValueError):
     """A declared environment cannot safely run the workload."""
 
 
-def check_tmpdir(env: Mapping[str, str], *, require_set: bool = True) -> None:
-    """Assert ``TMPDIR`` and ``CLAUDE_CODE_TMPDIR`` are set, short, and not ``/tmp``.
+def check_tmpdir(
+    env: Mapping[str, str], *, require_set: bool = True, names: Sequence[str] = ("TMPDIR",)
+) -> None:
+    """Assert each of ``names`` (``TMPDIR``, or also ``CLAUDE_CODE_TMPDIR``) is set, short, not ``/tmp``.
 
     The length bound (:data:`MAX_TMPDIR_LEN`, a unix socket's path) applies to
-    ``TMPDIR`` alone: ``CLAUDE_CODE_TMPDIR`` binds no socket. ``env`` is the
-    environment **declared in task.yaml**; this check does *not* fall back to
-    the orchestrator's own ``os.environ``. ``require_set=False`` checks only
-    the variables that are set.
+    ``TMPDIR`` alone: ``CLAUDE_CODE_TMPDIR`` binds no socket. Only runs that start
+    agents need ``CLAUDE_CODE_TMPDIR``. ``env`` is the environment **declared in
+    task.yaml**; this check does *not* fall back to the orchestrator's own
+    ``os.environ``. ``require_set=False`` checks only the variables that are set.
     """
-    for name in ("TMPDIR", "CLAUDE_CODE_TMPDIR"):
+    for name in names:
         value = env.get(name)
         if not value:
             if not require_set:
@@ -400,6 +510,7 @@ def check_tmpdir(env: Mapping[str, str], *, require_set: bool = True) -> None:
 
 
 __all__ = [
+    "AGENT_TMPDIRS",
     "MAX_TMPDIR_LEN",
     "check_tmpdir",
     "EnvironmentError",
@@ -409,6 +520,8 @@ __all__ = [
     "MULTI_TASK_SLURM_VARS",
     "RunEnvironment",
     "MPI_SETTINGS_KEPT",
+    "gpus_per_node",
+    "nodes_for_width",
     "SINGLE_TASK_MPI_SCRUB",
     "single_task_scrub",
     "resolve_environment",

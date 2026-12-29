@@ -18,17 +18,26 @@ import os
 import weakref
 from abc import abstractmethod
 from enum import Enum
-from typing import Callable, Dict, Iterator, List, Optional, Tuple, Union, final
+from typing import (TYPE_CHECKING, Callable, Dict, Iterator, List, Optional,
+                    Tuple, Union, final)
 
 import torch
 from torch import nn
 
 from ...distributed.ops import reducescatter
+from ...pyexecutor.breakable_cuda_graph.context import \
+    is_parent_moe_graph_enabled
 from .activation import DEFAULT_MOE_ACTIVATION, MoEActivation
 from .impl_blocks import (MoEEplbWeightLayoutMixin, MoEExecutionContractMixin,
                           MoEWeightOwnerMixin)
 from .impl_contract import (MoEDeployment, MoEEligibility, MoEProblem,
                             MoERejectReason, MoERunContext)
+
+if TYPE_CHECKING:
+    from .adaptive_eplb.balancer import AdaptiveMoeLayerLoadBalancer
+    from .moe_load_balancer import SingleLayerMoeLoadBalancer
+    from .per_layer_dynamic_eplb.layer import \
+        PerLayerDynamicMoeLayerLoadBalancer
 
 # Route on the host (fused noaux_tc + post-topk pipeline) instead of inside
 # the trtllm-gen cubin. The in-cubin top-k tier for large expert counts
@@ -345,6 +354,7 @@ class MoE(MoEExecutionContractMixin, MoEWeightOwnerMixin,
         self.intermediate_size_per_partition = intermediate_size // self.tp_size
 
         self.all_reduce = None
+        self.dummy_all_reduce = None
         # Debug function for eliminating imbalance during performance analysis.
         self.enable_dummy_allreduce = os.environ.get(
             "TRTLLM_ENABLE_DUMMY_ALLREDUCE", "0") == "1"
@@ -353,11 +363,15 @@ class MoE(MoEExecutionContractMixin, MoEWeightOwnerMixin,
                 mapping=self.mapping,
                 strategy=model_config.allreduce_strategy,
                 dtype=self.dtype)
-        elif self.enable_dummy_allreduce:
+        if self.enable_dummy_allreduce:
+            # Always NCCL: the model's strategy (e.g. TWOSHOT at TP 2/4)
+            # rejects the 4-element dummy tensor.
             from tensorrt_llm.functional import AllReduceStrategy
-            self.all_reduce = AllReduce(mapping=self.mapping,
-                                        strategy=AllReduceStrategy.NCCL,
-                                        dtype=self.dtype)
+            self.dummy_all_reduce = AllReduce(mapping=self.mapping,
+                                              strategy=AllReduceStrategy.NCCL,
+                                              dtype=self.dtype)
+            if self.all_reduce is None:
+                self.all_reduce = self.dummy_all_reduce
 
         # Initialize load balancer related attributes
         if init_load_balancer:
@@ -380,6 +394,8 @@ class MoE(MoEExecutionContractMixin, MoEWeightOwnerMixin,
                 range(self.slot_start, self.slot_end))
             self.initial_global_assignments = list(range(self.num_experts))
             self.allreduce = None
+            self._warmup_placement = None
+            self._warmup_placement_index = None
 
         # The DWDP layout is not set here: ConfigurableMoE sizes a layer DWDP
         # manages once its backend exists (_decide_dwdp), and every other layer
@@ -529,6 +545,8 @@ class MoE(MoEExecutionContractMixin, MoEWeightOwnerMixin,
         self.layer_load_balancer = None
         self.repeat_idx = 0
         self.repeat_count = 1
+        self._warmup_placement = None
+        self._warmup_placement_index = None
 
         # Get global load balancer instance
         moe_load_balancer = get_moe_load_balancer()
@@ -618,6 +636,21 @@ class MoE(MoEExecutionContractMixin, MoEWeightOwnerMixin,
             self.layer_load_balancer.set_initial_weight_assignments(
                 self.initial_global_assignments)
 
+            warmup_placement = getattr(moe_load_balancer, "warmup_placement",
+                                       None)
+            if warmup_placement is not None:
+                self._warmup_placement = warmup_placement
+                self._warmup_placement_index = warmup_placement.register_layer(
+                    self,
+                    self.layer_load_balancer,
+                    self.num_experts,
+                    top_k,
+                    self.expert_size_per_partition,
+                    self.initial_global_assignments,
+                    row_space=model_config.moe_row_space,
+                    rows_per_request=model_config.moe_row_space_rows_per_request
+                )
+
             from tensorrt_llm.logger import logger
             logger.info(
                 f"MoE load balancer enabled. num_experts = {self.num_experts}, "
@@ -685,12 +718,14 @@ class MoE(MoEExecutionContractMixin, MoEWeightOwnerMixin,
     def _load_balancer_start_wait_gpu_stage(self, is_first_call: bool):
         """Start waiting for GPU stage in load balancer."""
         if self._using_dynamic_load_balancer() and is_first_call:
-            self.layer_load_balancer.start_wait_gpu_stage()
+            balancer: "SingleLayerMoeLoadBalancer" = self.layer_load_balancer
+            balancer.start_wait_gpu_stage()
 
     def _load_balancer_done_wait_gpu_stage(self, is_first_call: bool):
         """Mark GPU wait stage as done in load balancer."""
         if self._using_dynamic_load_balancer() and is_first_call:
-            self.layer_load_balancer.done_wait_gpu_stage()
+            balancer: "SingleLayerMoeLoadBalancer" = self.layer_load_balancer
+            balancer.done_wait_gpu_stage()
 
     def _load_balancer_update_statistic(self,
                                         token_selected_experts: torch.Tensor,
@@ -706,18 +741,31 @@ class MoE(MoEExecutionContractMixin, MoEWeightOwnerMixin,
             is_last_call: Whether this is the last call for the same weights
             ignore_allreduce: Whether to ignore allreduce, if True, only update local statistics, need call _load_balancer_get_local_statistic_tensor to get the local statistic tensor and then do external allgather and then call _load_balancer_update_statistic_with_gathered_statistic to update the global statistics. NVLINKTwoSided supports this.
         """
-        if self._using_dynamic_load_balancer():
+        if self._load_balancer_records_statistics():
+            balancer: "SingleLayerMoeLoadBalancer | AdaptiveMoeLayerLoadBalancer" = self.layer_load_balancer
             if ignore_allreduce:
-                self.layer_load_balancer.update_local_statistic(
-                    token_selected_experts,
-                    is_first_stage=is_first_call,
-                    is_last_stage=is_last_call)
+                balancer.update_local_statistic(token_selected_experts,
+                                                is_first_stage=is_first_call,
+                                                is_last_stage=is_last_call)
             else:
-                self.layer_load_balancer.update_statistic_with_local_ids(
+                balancer.update_statistic_with_local_ids(
                     token_selected_experts,
                     is_first_stage=is_first_call,
                     is_last_stage=is_last_call,
                     allreduce=self.allreduce)
+
+    def _load_balancer_wait_for_statistic_allreduce(self) -> None:
+        """Order the current stream after the statistic allreduce.
+
+        Issued right before a fused-communication MoE kernel launch: by the
+        backend's ``run_moe`` through ``MoERunContext.before_launch`` when it
+        declares ``takes_before_launch``, otherwise by the scheduler before
+        ``run_moe``. See
+        SingleLayerMoeLoadBalancer.wait_for_statistic_allreduce.
+        """
+        if self._using_dynamic_load_balancer():
+            balancer: "SingleLayerMoeLoadBalancer" = self.layer_load_balancer
+            balancer.wait_for_statistic_allreduce()
 
     @contextlib.contextmanager
     def load_balancer_overlap(self,
@@ -730,29 +778,81 @@ class MoE(MoEExecutionContractMixin, MoEWeightOwnerMixin,
         helper-weight copy. Only the first route call consumes it, and it is
         cleared on every exit; if no route call consumes it, the caller still
         owns that work. Every EP rank must install the same function.
+
+        The scope brackets the layer's complete routed call, so it is also
+        that layer's parent MoE graph scope while the breakable prefill
+        runner warms up or captures one.
         """
         if not callable(overlap_fn):
             raise TypeError("overlap_fn must be callable")
         self._load_balancer_overlap_fn = overlap_fn
         try:
-            yield
+            balancer = self.layer_load_balancer
+            if is_parent_moe_graph_enabled() and getattr(
+                    balancer, "produces_replica_plan", False):
+                planner: "PerLayerDynamicMoeLayerLoadBalancer" = balancer
+                with planner.use_parent_moe_graph():
+                    yield
+            else:
+                yield
         finally:
             self._load_balancer_overlap_fn = None
 
-    def _load_balancer_route(self, token_selected_experts: torch.Tensor,
-                             use_dp: bool) -> torch.Tensor:
-        """Route tokens and enqueue a per-layer dynamic replica plan when enabled."""
+    def _warmup_placement_route_counters(self, row_offset: Optional[int]):
+        """This layer's warmup placement counters for a routing launch that counts its own picks
+        (``row_offset``: the chunk's first row in the forward; None for rows already counted), or
+        None when the placement does not learn the layer."""
+        if self._warmup_placement_index is None or row_offset is None:
+            return None
+        return self._warmup_placement.route_counters(
+            self._warmup_placement_index, row_offset)
+
+    def _load_balancer_count_warmup(self, token_selected_experts: torch.Tensor,
+                                    router_logits: Optional[torch.Tensor],
+                                    row_offset: Optional[int]) -> None:
+        """Count this chunk's picks for the warmup placement in a separate launch (while it
+        learns; inside a captured graph the launch exits on the device flag once frozen)."""
+        if self._warmup_placement_index is None or row_offset is None:
+            return
+        counters = self._warmup_placement.counters(self._warmup_placement_index,
+                                                   row_offset)
+        if counters is None:
+            return
+        from .moe_warmup_placement import count_routing
+        count_routing(token_selected_experts, counters, router_logits)
+
+    def _load_balancer_route(self,
+                             token_selected_experts: torch.Tensor,
+                             use_dp: bool,
+                             token_final_scales: Optional[torch.Tensor] = None,
+                             quantize: Optional[tuple] = None) -> torch.Tensor:
+        """Route tokens and enqueue a per-layer dynamic replica plan when enabled.
+
+        ``token_final_scales`` lets a balancer that stages routes for the
+        backend write the gate weights beside the slots; a balancer that does
+        not take them is called without them. ``quantize`` (a backend's
+        ``(x, global_scale, x_fp4, x_sf)``) is quantized in the route's launch
+        by such a balancer.
+        """
         if not self.layer_load_balancer:
             return token_selected_experts
 
+        kwargs = {}
+        if token_final_scales is not None and self.layer_load_balancer.stages_routes:
+            kwargs["token_final_scales"] = token_final_scales
+        if quantize is not None:
+            kwargs["quantize"] = quantize
         overlap_fn = self._load_balancer_overlap_fn
-        if overlap_fn is None:
-            return self.layer_load_balancer.route(token_selected_experts,
-                                                  use_dp)
-        self._load_balancer_overlap_fn = None
-        return self.layer_load_balancer.route(token_selected_experts,
-                                              use_dp,
-                                              overlap_fn=overlap_fn)
+        if overlap_fn is not None:
+            self._load_balancer_overlap_fn = None
+            kwargs["overlap_fn"] = overlap_fn
+        return self.layer_load_balancer.route(token_selected_experts, use_dp,
+                                              **kwargs)
+
+    def _load_balancer_records_statistics(self) -> bool:
+        """Whether the layer's load balancer records the routed experts."""
+        return bool(self.layer_load_balancer
+                    and self.layer_load_balancer.records_statistics())
 
     def _load_balancer_uses_replica_plan(self) -> bool:
         """Whether routing is produced by the per-layer dynamic device planner."""
@@ -765,24 +865,28 @@ class MoE(MoEExecutionContractMixin, MoEWeightOwnerMixin,
         # chunk's replica plan here, after the chunk's MoE kernel.
         if self._load_balancer_uses_replica_plan() or (
                 self._using_dynamic_load_balancer() and is_last_call):
-            self.layer_load_balancer.start_set_cpu_stage()
+            balancer: "SingleLayerMoeLoadBalancer | PerLayerDynamicMoeLayerLoadBalancer" = self.layer_load_balancer
+            balancer.start_set_cpu_stage()
 
     def _load_balancer_done_set_cpu_stage(self, is_last_call: bool):
         """Mark CPU stage as done in load balancer."""
         if self._using_dynamic_load_balancer() and is_last_call:
-            self.layer_load_balancer.done_set_cpu_stage()
+            balancer: "SingleLayerMoeLoadBalancer" = self.layer_load_balancer
+            balancer.done_set_cpu_stage()
 
     def _load_balancer_get_local_statistic_tensor(self):
         """Get local statistic tensor from load balancer."""
         if self._using_dynamic_load_balancer():
-            return self.layer_load_balancer.get_local_statistic_tensor()
+            balancer: "SingleLayerMoeLoadBalancer" = self.layer_load_balancer
+            return balancer.get_local_statistic_tensor()
         return None
 
     def _load_balancer_update_statistic_with_gathered_statistic(
             self, gathered_statistic):
         """Update load balancer with gathered statistics."""
         if self._using_dynamic_load_balancer():
-            self.layer_load_balancer.update_statistic_with_gathered_statistic(
+            balancer: "SingleLayerMoeLoadBalancer" = self.layer_load_balancer
+            balancer.update_statistic_with_gathered_statistic(
                 gathered_statistic)
 
     def _register_layer(self, model_config: ModelConfig):
@@ -904,6 +1008,11 @@ class MoE(MoEExecutionContractMixin, MoEWeightOwnerMixin,
             raise NotImplementedError(
                 f"{type(self).__name__} does not support per-token routing auxiliary data"
             )
+        if not do_finalize and (is_torch_compiling()
+                                or torch.compiler.is_compiling()):
+            # The graph op hides input quantization and the runner from the tracer.
+            backend = getattr(self, "backend", self)
+            backend.validate_compiled_unfinalized_output()
         router_logits = self._maybe_get_perfect_router_logits(router_logits)
         if self.register_to_config and is_torch_compiling():
             # Routed-expert MoE LoRA is fused into torch.ops.trtllm.fused_moe
@@ -922,6 +1031,10 @@ class MoE(MoEExecutionContractMixin, MoEWeightOwnerMixin,
             if kwargs.get("prerouted") is not None:
                 raise NotImplementedError(
                     "the `trtllm::moe_custom_op` graph path cannot carry prerouted routing"
+                )
+            if kwargs.get("lamport_fc2_out") is not None:
+                raise NotImplementedError(
+                    "the `trtllm::moe_custom_op` graph path cannot carry a Lamport FC2 output"
                 )
             hidden_states = x.fp4_tensor if isinstance(
                 x, Fp4QuantizedTensor) else x
@@ -967,6 +1080,11 @@ class MoE(MoEExecutionContractMixin, MoEWeightOwnerMixin,
         """
         return False
 
+    @property
+    def has_comm_strategy(self) -> bool:
+        """ has_comm_strategy (bool): whether the layer holds a communication strategy """
+        return False
+
     def can_use_deep_ep_direct_metadata(
             self, supports_post_quant_dispatch: bool) -> bool:
         """Return whether this backend instance can consume DeepEP counts directly.
@@ -1001,12 +1119,12 @@ class MoE(MoEExecutionContractMixin, MoEWeightOwnerMixin,
         return outputs
 
     def dummy_allreduce(self):
-        assert self.enable_dummy_allreduce and self.all_reduce is not None, "Dummy allreduce is not enabled"
+        assert self.enable_dummy_allreduce and self.dummy_all_reduce is not None, "Dummy allreduce is not enabled"
         """
         Debug function for eliminating imbalance during performance analysis.
         Creates a small dummy tensor and performs allreduce to synchronize processes
         and eliminate timing imbalances for more accurate profiling measurements.
         """
         dummy_tensor = torch.zeros(4, dtype=torch.float32, device="cuda")
-        dummy_tensor = self.all_reduce(dummy_tensor)
+        dummy_tensor = self.dummy_all_reduce(dummy_tensor)
         return dummy_tensor

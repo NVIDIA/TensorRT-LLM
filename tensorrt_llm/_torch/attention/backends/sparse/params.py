@@ -35,6 +35,20 @@ def get_indexer_mqa_logits_elem_budget() -> int:
     )
 
 
+def csa2_indexer_logits_budget(model_config) -> int:
+    """Resolve the model's tile cap after process environment overrides."""
+    attrs = getattr(model_config, "extra_attrs", {})
+    key = "csa2_indexer_logits_budget"
+    if key not in attrs:
+        return attrs.setdefault(key, get_indexer_mqa_logits_elem_budget())
+    return attrs[key]
+
+
+def mqa_logits_tile_rows(columns: int, budget: int, row_alignment: int) -> int:
+    """Fit DeepGEMM's padded FP32 rows, allowing one query for a sub-row budget."""
+    return max(1, budget // max(1, columns) // row_alignment * row_alignment)
+
+
 def get_indexer_mqa_logits_workspace_bytes(
     max_num_tokens: Optional[int] = None, max_seq_len: Optional[int] = None
 ) -> int:
@@ -71,21 +85,27 @@ def use_self_sampling_gvr(
     compress_ratio: int,
     is_cute_dsl_available: bool,
     sm_version: int,
+    is_prefill: bool = False,
+    sm107_decode: bool = False,
 ) -> bool:
     """Return whether the two-level dispatch picks the self-sampling engine.
 
     Shared by the indexer (per-layer TopK construction) and the attention
     metadata (prior-state allocation and warmup) so both sides of the
-    dispatch agree.
+    dispatch agree. Callers default to the decode policy; prefill callers
+    opt in explicitly, and so do SM107 decode callers (``sm107_decode``).
     """
-    return (
+    supported = (
         enable_heuristic_topk
         and use_self_sampling_topk
         and is_cute_dsl_available
-        and sm_version in (100, 103)
+        and sm_version in (100, 103, 107)
         and index_topk in (512, 1024, 2048)
         and compress_ratio in (1, 4)
     )
+    # On SM107 the self-sampling decode is slower than the exact decode Top-K for DSA, so only
+    # prefill callers and decode callers that opt in get it there.
+    return supported and (is_prefill or sm_version != 107 or sm107_decode)
 
 
 class SparseParams:
@@ -166,6 +186,8 @@ class SparseRuntimeParams:
     sparse_attn_indices_block_size: int = 0
     sparse_attn_kv_lens: Optional[torch.Tensor] = cpp_field(dtype=torch.int32)
     aux_kv_cache_pool_ptr: Optional[int] = None
+    # Optional TRTLLM-Gen per-sequence KV split limit.
+    max_num_ctas_per_seq_kv: Optional[int] = None
 
     # SkipSoftmax prefill threshold; kernels divide it by context length.
     threshold_scale_factor_prefill: float = 0.0

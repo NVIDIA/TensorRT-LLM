@@ -54,12 +54,15 @@ struct alignas(kDIGEST_LEN) Digest : std::array<std::byte, kDIGEST_LEN>
     }
 };
 
-//! Multimodal item metadata carried by a digest token. UUID does not
-//! participate in equality or radix-tree hashing.
+//! Multimodal item metadata carried by a digest token. UUID and promptEmbed do
+//! not participate in equality or radix-tree hashing.
 struct MmItemContext
 {
     Digest digest;
     std::optional<std::string> uuid;
+    //! The digest keys a prompt-embedding row rather than a multimodal item, so
+    //! KV cache events treat it as text and emit no mm key for it.
+    bool promptEmbed = false;
 
     bool operator==(MmItemContext const& other) const noexcept
     {

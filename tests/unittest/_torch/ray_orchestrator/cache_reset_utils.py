@@ -3,6 +3,7 @@
 
 import time
 from contextlib import ExitStack
+from typing import TYPE_CHECKING
 
 import msgspec
 import pytest
@@ -17,8 +18,13 @@ from tensorrt_llm.llmapi.llm_args import KVEventsConfig
 from tensorrt_llm.llmapi.rlhf_utils import WorkerExtension
 from tensorrt_llm.scheduling_params import SchedulingParams
 
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+
 
 class ResetEventsWorkerExtension(WorkerExtension):
+    engine: "PyExecutor"
+
     @control_action_decorator
     def reset_for_subscription_probe(self):
         publisher = self.engine.kv_cache_manager.event_manager._publisher
@@ -119,6 +125,7 @@ def check_cache_reset_events_through_control_rpc(tmp_path, ranks=1):
             # to establish that every rank's live subscriber is receiving.
             ready = set()
             last_seen = [-1] * ranks
+            cursors = None
             deadline = time.monotonic() + 30
             while len(ready) < ranks and time.monotonic() < deadline:
                 refs = llm._collective_rpc("reset_for_subscription_probe", non_block=True)

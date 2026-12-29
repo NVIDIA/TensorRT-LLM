@@ -51,11 +51,10 @@ def generate_multimodal_dataset(multimodal_texts, multimodal_image_paths, output
 
 def get_list_of_delays(delay_dist, mean_time_bet_reqs, num_reqs, random_seed):
     if delay_dist == "constant":
-        delays = [mean_time_bet_reqs] * num_reqs
-    elif delay_dist == "exponential_dist":
-        delays = get_exponential_dist_delays(mean_time_bet_reqs, num_reqs, random_seed)
-
-    return delays
+        return [mean_time_bet_reqs] * num_reqs
+    if delay_dist == "exponential_dist":
+        return get_exponential_dist_delays(mean_time_bet_reqs, num_reqs, random_seed)
+    raise ValueError(f"Unsupported delay distribution: {delay_dist}")
 
 
 def get_exponential_dist_delays(mean_time_bet_reqs, num_reqs, random_seed):

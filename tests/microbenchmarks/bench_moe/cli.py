@@ -25,7 +25,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
-from tensorrt_llm._torch.moe.fused_moe.routing import DeepSeekV3MoeRoutingMethod
+from tensorrt_llm._torch.moe.fused_moe.routing import (
+    DeepSeekV3MoeRoutingMethod,
+    DeepSeekV4MoeRoutingMethod,
+    MiniMaxM3MoeRoutingMethod,
+)
 from tensorrt_llm.models.modeling_utils import QuantAlgo
 
 from .backend import MoeBackendType
@@ -67,13 +71,24 @@ class _BenchmarkContext:
 def _resolve_benchmark_context(args: argparse.Namespace) -> _BenchmarkContext:
     analysis = _parse_analysis(args.analysis)
     model = _resolve_model_from_args(args)
+    if (
+        model.routing_method == "MISTRAL_5_FLASH"
+        and args.routing_mode == "native"
+        and args.enable_perfect_router
+    ):
+        raise ValueError(
+            "Mistral 5 Flash does not support --enable_perfect_router with --routing_mode native."
+        )
     workloads = _resolve_workloads_from_args(args)
     base_config = _resolve_base_config_from_args(args)
     search = _resolve_search_from_args(args, base_config)
     act_dtype = torch.bfloat16 if args.dtype == "bfloat16" else torch.float16
-    routing_logits_dtype = (
-        torch.float32 if model.routing_method_cls is DeepSeekV3MoeRoutingMethod else act_dtype
+    fp32_routing = model.router_fp32 or model.routing_method_cls in (
+        DeepSeekV3MoeRoutingMethod,
+        DeepSeekV4MoeRoutingMethod,
+        MiniMaxM3MoeRoutingMethod,
     )
+    routing_logits_dtype = torch.float32 if fp32_routing else act_dtype
     return _BenchmarkContext(
         model=model,
         workloads=workloads,
@@ -252,8 +267,9 @@ def parse_args() -> argparse.Namespace:
         default="AUTO",
         choices=sorted(_ROUTING_METHODS) + ["AUTO"],
         help=(
-            "Routing method. Defaults to AUTO: built-in models use the spec "
-            "default; custom shapes must specify an explicit method."
+            "AUTO uses the built-in model's default routing method. "
+            "Custom shapes require an explicit routing method. "
+            "Use MISTRAL_5_FLASH only with --model mistral_5_flash."
         ),
     )
     model_group.add_argument(
@@ -510,7 +526,10 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help=(
             "Write an Excel workbook with all candidate rows, per-workload sheets, "
-            "best configs, and status summaries. Defaults to <output_file>.analysis.xlsx."
+            "best configs, and status summaries. Defaults to the --output_file path with "
+            "its final extension replaced by .analysis.xlsx (for example, report.json "
+            "becomes report.analysis.xlsx). Without --output_file, a workbook is written "
+            "only when this option is set."
         ),
     )
     output_group.add_argument(
@@ -555,6 +574,9 @@ def _resolve_model_from_args(args: argparse.Namespace) -> ModelSpec:
     base = BUILT_IN_MODELS.get(args.model) if args.model is not None else None
 
     routing = args.routing_method
+    if routing == "MISTRAL_5_FLASH" and args.model != "mistral_5_flash":
+        raise ValueError("MISTRAL_5_FLASH routing requires --model mistral_5_flash.")
+
     if base is None:
         # Custom shape requires explicit fields.
         missing = [

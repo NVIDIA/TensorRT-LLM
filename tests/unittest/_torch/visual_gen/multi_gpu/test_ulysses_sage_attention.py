@@ -37,7 +37,8 @@ import torch.nn.functional as F
 from tensorrt_llm._torch.visual_gen.attention.backends import UlyssesAttention
 from tensorrt_llm._torch.visual_gen.attention.backends.trtllm import TrtllmAttention
 from tensorrt_llm._torch.visual_gen.config import create_attention_metadata_state
-from tensorrt_llm.visual_gen.args import QuantAttentionConfig
+from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm.visual_gen.args import SageQuantAttentionConfig
 
 from ._worker_pool import run_distributed
 
@@ -49,6 +50,16 @@ def _cuda_cc():
     if torch.cuda.is_available():
         return torch.cuda.get_device_capability()
     return -1, -1
+
+
+def _skip_unsupported_int8(sage_attn_qk_int8: bool) -> None:
+    """Restrict INT8 SageAttention to the shipped SM100 cubins.
+
+    FP8 cases exercise kernels directly, independently of AttentionConfig's
+    public recipe allowlist, including the FP8 kernels shipped for SM107.
+    """
+    if sage_attn_qk_int8 and get_sm_version() != 100:
+        pytest.skip("INT8 SageAttention kernels are only available on SM100.")
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -94,11 +105,10 @@ def _logic_sage_ulysses_forward(rank, world_size, *, sage_attn_qk_int8: bool):
         layer_idx=0,
         num_heads=num_heads // world_size,
         head_dim=head_dim,
-        quant_attention_config=QuantAttentionConfig(
+        quant_attention_config=SageQuantAttentionConfig(
             qk_dtype="int8" if sage_attn_qk_int8 else "fp8",
             q_block_size=1,
             k_block_size=blk_k,
-            v_block_size=1,
         ),
         attention_metadata_state=ATTENTION_META_DICT.metadata,
     )
@@ -153,11 +163,10 @@ def _logic_sage_ulysses_vs_reference(
         layer_idx=0,
         num_heads=num_heads // world_size,
         head_dim=head_dim,
-        quant_attention_config=QuantAttentionConfig(
+        quant_attention_config=SageQuantAttentionConfig(
             qk_dtype="int8" if sage_attn_qk_int8 else "fp8",
             q_block_size=1,
             k_block_size=sage_attn_num_elts_per_blk_k,
-            v_block_size=1,
         ),
         attention_metadata_state=ATTENTION_META_DICT.metadata,
     )
@@ -203,8 +212,7 @@ class TestSageUlyssesAttention:
     @pytest.mark.parametrize("sage_attn_qk_int8", [True, False])
     def test_sage_ulysses_forward(self, sage_attn_qk_int8: bool):
         """Forward pass runs without error and produces finite output."""
-        if sage_attn_qk_int8 and _cuda_cc()[1] == 3:
-            pytest.skip("SM103 does not have Int8 Tensor Cores.")
+        _skip_unsupported_int8(sage_attn_qk_int8)
         run_test_in_distributed(
             world_size=2,
             test_fn=functools.partial(
@@ -224,8 +232,7 @@ class TestSageUlyssesAttention:
         self, sage_attn_qk_int8: bool, sage_attn_num_elts_per_blk_k: int
     ):
         """Ulysses+SageAttention output matches full-sequence SDPA within approximation tolerance."""
-        if sage_attn_qk_int8 and _cuda_cc()[1] == 3:
-            pytest.skip("SM103 does not have Int8 Tensor Cores.")
+        _skip_unsupported_int8(sage_attn_qk_int8)
         run_test_in_distributed(
             world_size=2,
             test_fn=functools.partial(

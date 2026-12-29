@@ -30,12 +30,9 @@ spec-dec types is `tensorrt_llm/commands/build.py` pulling
 which lives outside `_SPEC_SRC_PREFIXES` and therefore is never claimed
 by this rule. Such PRs naturally fall back to baseline.
 
-PerfSanity policy: `perfsanity_relevant` is dynamic — True only when a
-matched block lives in a `*_perf_sanity*` yaml (mirrors VisualGenRule).
-Spec-dec PRs whose entry matches don't land in any
-perf-sanity yaml will have `perfsanity_required=False` aggregated,
-letting Groovy Layer 2 drop the force-keep of `*-PerfSanity-*` stages.
-PRs whose entries do reach perf-sanity blocks keep those stages.
+PerfSanity matches resolve to concrete stages from the matched blocks.
+`perfsanity_relevant` records whether those blocks include a perf-sanity
+YAML and is used for diagnostics.
 """
 
 from __future__ import annotations
@@ -78,6 +75,7 @@ _SPEC_SRC_PREFIXES: tuple[str, ...] = (
 #   - "test_spec_decoding_metrics"   → serve metrics tests
 #   - "test_llmapi_speculative_decoding" → ~3 entries
 #   - "speculative_decoding_bls"     → triton BLS spec-dec test (1 entry)
+#   - "test_kimi_k3_specdec"         → Kimi K3 SA spec-dec parity tests
 #   - "test_mtp"            → method-name match: TestNemotronSuperV3 MTP +
 #                             KVCacheV2DSv3Lite MTP scheduler tests
 #                             (~5 entries)
@@ -97,6 +95,7 @@ _SPEC_ENTRY_PATTERNS: tuple[str, ...] = (
     "test_spec_decoding_metrics",
     "test_llmapi_speculative_decoding",
     "speculative_decoding_bls",
+    "test_kimi_k3_specdec",
     "test_mtp",
     "mtp_nextn",
     "_mtp",

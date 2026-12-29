@@ -40,13 +40,14 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import \
     KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm.bindings.executor import KvCacheTransferMode
-from tensorrt_llm.llmapi import RequestError
-from tensorrt_llm.llmapi.llm_args import (CacheTransceiverConfig,
+from tensorrt_llm.executor.mpi_session import split_mpi_env
+from tensorrt_llm.llmapi import ConversationParams, RequestError
+from tensorrt_llm.llmapi.llm_args import (AttentionDpConfig,
+                                          CacheTransceiverConfig,
                                           CapacitySchedulerPolicy,
                                           KvCacheConfig, KvCacheConnectorConfig,
                                           NGramDecodingConfig, SchedulerConfig)
 from tensorrt_llm.llmapi.llm_utils import KvCacheRetentionConfig
-from tensorrt_llm.llmapi.mpi_session import split_mpi_env
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX
 
 from ..conftest import get_sm_version, llm_models_root
@@ -178,6 +179,7 @@ def model_with_connector(use_kv_cache_manager_v2):
             # degrades into a second V1 run.
             kv_cache_config = merged_kwargs.get("kv_cache_config")
             if kv_cache_config is not None:
+                assert isinstance(kv_cache_config, KvCacheConfig)
                 kv_cache_config.use_kv_cache_manager_v2 = use_kv_cache_manager_v2
 
             model = LLM(*args, **merged_kwargs)
@@ -1497,9 +1499,8 @@ def test_connector_max_utilization_is_rejected_on_v1_only(
     keeps the delta and would measure it against pages that are gone.
 
     V2 accepting is the load-bearing half. `KVCacheV2Scheduler` runs
-    `MAX_UTILIZATION` whatever policy is configured, so a guard that still
-    refused here would reject the policy V2 actually uses while admitting the
-    one it discards.
+    `MAX_UTILIZATION` unless `GUARANTEED_NO_EVICT` is set explicitly, so a
+    guard that still refused here would reject the policy V2 runs by default.
     """
     model_fn, _, _ = model_with_connector
     llm_kwargs = dict(scheduler_config=SchedulerConfig(
@@ -3080,6 +3081,16 @@ def test_connector_adp_persistent_pool(
 
     A single request exercises an idle owner; four equal requests exercise
     balanced batches; unequal prompt lengths exercise uneven prefill work.
+    Without the overlap scheduler, the consumer enables work-aware routing and
+    puts its requests in one conversation. That run is an executor-level smoke
+    run: every workload completes, and both owners prefill. The default router
+    also places these workloads on both owners, so this test cannot observe
+    which router the consumer built. These unit tests pin that choice:
+    test_constructor_initializes_remote_tail_adp_before_starting_worker in
+    test_remote_tail_adp_phase.py,
+    test_work_aware_routing_follows_the_worker_through_the_manager,
+    test_prefix_sharing_is_read_from_the_worker and
+    test_example_worker_shares_prefixes_across_ranks.
     """
     monkeypatch.delenv("TLLM_WORKER_USE_SINGLE_PROCESS", raising=False)
     monkeypatch.setenv("TRTLLM_TEST_CONNECTOR_CACHE_FOLDER", str(tmp_path))
@@ -3109,18 +3120,47 @@ def test_connector_adp_persistent_pool(
         tmp_path.glob("*.pt")), "The first executor must publish cache blocks"
     consumer_records = tmp_path / "consumer-loads"
     monkeypatch.setenv("TRTLLM_TEST_CONNECTOR_RECORDS", str(consumer_records))
-    with LLM(**kwargs) as consumer:
+    # The example worker declares shares_prefixes_across_ranks, so this builds
+    # WorkAwareADPRouter; the overlap run keeps the default router.
+    work_aware = disable_overlap_scheduler
+    consumer_kwargs = dict(kwargs)
+    conversation = None
+    if work_aware:
+        consumer_kwargs.update(
+            attention_dp_config=AttentionDpConfig(
+                enable_work_aware_routing=True),
+            enable_iter_perf_stats=True,
+            # Keep every iteration rather than the most recent 1000.
+            iter_stats_max_iterations=-1)
+        conversation = ConversationParams(conversation_id="persistent-pool")
+    stats = []
+    with LLM(**consumer_kwargs) as consumer:
         for prompts, token_ids in zip(workloads, expected):
-            outputs = consumer.generate(prompts, params)
+            outputs = consumer.generate(prompts,
+                                        params,
+                                        conversation_params=conversation)
             # Different warm/cold ADP batches can change floating-point
             # reduction order. The recording worker checks restored KV bytes;
             # here verify that every request completes its generation.
             assert [len(output.outputs[0].token_ids) for output in outputs
                     ] == [len(tokens) for tokens in token_ids]
+        if work_aware:
+            stats = consumer.get_stats(timeout=30)
     for rank in (0, 1):
         assert _connector_event_count(consumer_records, rank, "v2_layout") == 1
         assert _connector_event_count(consumer_records, rank,
                                       "loaded_blocks") > 0
+    if work_aware:
+        assert stats, "The consumer returned no iteration statistics."
+        # Under attention DP rank 0 reports one row per owner, tagged with
+        # attentionDpRank and carrying that owner's batch counters.
+        for owner in (0, 1):
+            context_tokens = sum(
+                entry.get("inflightBatchingStats", {}).get("numCtxTokens", 0)
+                for entry in stats if entry.get("attentionDpRank", 0) == owner)
+            assert context_tokens > 0, (
+                f"Owner {owner} prefilled nothing: the consumer placed no "
+                "request on it.")
 
 
 @pytest.mark.threadleak(enabled=False)
@@ -3254,3 +3294,89 @@ def test_connector_adp_transfer_timeout(
     assert returncode != 0, output
     assert "Timed out waiting for an ADP KV connector transfer" in output, output
     assert "Process restart is required" in output, output
+
+
+@pytest.mark.threadleak(enabled=False)
+@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_connector_failed_load_recomputes_output(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    recording_connector: KvCacheConnectorConfig,
+    enforce_single_worker: None,
+    chunked: bool,
+    asynchronous: bool,
+) -> None:
+    """A poisoned prefix is recomputed, including across prefill chunks."""
+    _check_failed_load_output(monkeypatch, tmp_path, chunked, asynchronous, 1)
+
+
+@pytest.mark.threadleak(enabled=False)
+@pytest.mark.skip_less_device(2)
+@pytest.mark.parametrize("disable_overlap_scheduler", [False, True])
+def test_connector_adp_failed_async_load_recomputes_output(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    recording_connector: KvCacheConnectorConfig,
+    disable_overlap_scheduler: bool,
+) -> None:
+    """One ADP owner recovers while its peer continues normal generation."""
+    monkeypatch.delenv("TLLM_WORKER_USE_SINGLE_PROCESS", raising=False)
+    _check_failed_load_output(monkeypatch, tmp_path, True, True, 2,
+                              disable_overlap_scheduler)
+
+
+def _check_failed_load_output(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    chunked: bool,
+    asynchronous: bool,
+    world_size: int,
+    disable_overlap_scheduler: bool = True,
+) -> None:
+    connector = KvCacheConnectorConfig(
+        connector_module="connector_test_backend",
+        connector_scheduler_class="FailedLoadConnectorScheduler",
+        connector_worker_class="FailedLoadConnectorWorker",
+    )
+    kwargs = dict(
+        model=f"{llm_models_root()}/Qwen3/Qwen3-0.6B",
+        backend="pytorch",
+        tensor_parallel_size=world_size,
+        enable_attention_dp=world_size > 1,
+        kv_connector_config=connector,
+        max_batch_size=1,
+        max_seq_len=1024,
+        max_num_tokens=128 if chunked else 1024,
+        enable_chunked_prefill=chunked,
+        disable_overlap_scheduler=disable_overlap_scheduler,
+        cuda_graph_config=None,
+        kv_cache_config=KvCacheConfig(free_gpu_memory_fraction=0.1,
+                                      tokens_per_block=32,
+                                      use_kv_cache_manager_v2=True),
+    )
+    prompts = ["Explain how a computer stores information. " * 32] * world_size
+    params = SamplingParams(max_tokens=8, ignore_eos=True, temperature=0)
+    monkeypatch.setenv("TRTLLM_TEST_CONNECTOR_FAIL", "0")
+    with LLM(**kwargs) as baseline:
+        expected = [
+            out.outputs[0].token_ids
+            for out in baseline.generate(prompts, params)
+        ]
+    records = tmp_path / "failure-records"
+    monkeypatch.setenv("TRTLLM_TEST_CONNECTOR_RECORDS", str(records))
+    monkeypatch.setenv("TRTLLM_TEST_CONNECTOR_FAIL", "1")
+    monkeypatch.setenv("TRTLLM_TEST_CONNECTOR_ASYNC", str(int(asynchronous)))
+    with LLM(**kwargs) as recovering:
+        actual = [
+            out.outputs[0].token_ids
+            for out in recovering.generate(prompts, params)
+        ]
+    assert actual == expected
+    assert _connector_event_count(records, 0, "poisoned_load") == 1
+    assert _connector_event_count(records, 0, "declined_after_failure") == 1
+    assert _connector_event_count(records, 0, "dropped_saves") == 1
+    if asynchronous:
+        assert _connector_event_count(records, 0, "async_failed") == 1
+    if world_size > 1:
+        assert _connector_event_count(records, 1, "poisoned_load") == 0

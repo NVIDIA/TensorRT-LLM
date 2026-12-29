@@ -28,11 +28,11 @@ from tensorrt_llm._torch.attention.backends.interface import (
 )
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._utils import get_sm_version
-from tensorrt_llm.bindings import DataType
 from tensorrt_llm.logger import logger
 
 from .interface import FmhaPhase
 from .phased import FmhaParams, PhasedFmha
+from .registry import fmha_lib
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import (
@@ -183,6 +183,7 @@ def launch_mla_split_kv_plan(
     )
 
 
+@fmha_lib("cute_dsl_mla")
 class CuteDslMlaFmha(PhasedFmha):
     """Blackwell CuTe DSL FMHA library for decode-only MLA."""
 
@@ -197,15 +198,15 @@ class CuteDslMlaFmha(PhasedFmha):
         never need a host read: not on the first call and not under CUDA graph
         capture.
         """
-        softmax_scale = fwd.mla_bmm1_scale
-        output_scale = fwd.mla_bmm2_scale
+        softmax_scale = fwd.bmm1_scale
+        output_scale = fwd.bmm2_scale
         if softmax_scale is None or output_scale is None:
             raise RuntimeError(
-                "CuTe DSL FP8 MLA decode requires mla_bmm1_scale and mla_bmm2_scale device tensors."
+                "CuTe DSL FP8 MLA decode requires bmm1_scale and bmm2_scale device tensors."
             )
         for name, scale in (
-            ("mla_bmm1_scale", softmax_scale),
-            ("mla_bmm2_scale", output_scale),
+            ("bmm1_scale", softmax_scale),
+            ("bmm2_scale", output_scale),
         ):
             if scale.dtype != torch.float32 or scale.numel() < 1:
                 raise RuntimeError(f"{name} must contain at least one float32 value.")
@@ -269,18 +270,17 @@ class CuteDslMlaFmha(PhasedFmha):
 
     @staticmethod
     def _page_size_exclusive_to_cute_dsl(meta: "TrtllmAttentionMetadata") -> bool:
-        """Whether this layer's FP4 MLA 128-token KV pages are read by no other MLA generation library.
+        """Whether this layer's 128-token KV pages lack a later generation provider.
 
         Only ``FP4_MLA_TOKENS_PER_BLOCK`` can count as exclusive; every other
-        page size keeps the default routing. The fallback thop op has
-        TRTLLM-Gen MLA generation kernels for 32-token pages only. FlashInfer
-        TRTLLM-Gen reads 128-token pages only when the KV cache manager lists
-        them in ``trtllm_gen_extra_tokens_per_block``. PrimTS reads them on its
-        SMs from an FP8 or BF16 KV cache manager; it is opt-in, but it counts
-        whether or not it is enabled.
+        page size keeps the default routing. The trtllm_gen library ships
+        TRTLLM-Gen MLA generation cubins for 32-token pages only; the kernels it
+        generates with NVRTC for other page sizes count only where the KV cache
+        manager lists the page size in ``trtllm_gen_extra_tokens_per_block``.
+        Earlier providers have already declined the request when default
+        selection reaches this one.
         """
         from ..fp4_mla.config import FP4_MLA_TOKENS_PER_BLOCK
-        from .prims_ts import PrimsTSFmha
 
         tokens_per_block = meta.tokens_per_block
         if tokens_per_block != FP4_MLA_TOKENS_PER_BLOCK:
@@ -288,11 +288,7 @@ class CuteDslMlaFmha(PhasedFmha):
         kv_cache_manager = meta.kv_cache_manager
         if tokens_per_block in getattr(kv_cache_manager, "trtllm_gen_extra_tokens_per_block", ()):
             return False
-        return not (
-            get_sm_version() in PrimsTSFmha.SUPPORTED_MLA_SMS
-            and tokens_per_block in PrimsTSFmha.SUPPORTED_PAGE_SIZES
-            and getattr(kv_cache_manager, "dtype", None) in (DataType.FP8, DataType.BF16)
-        )
+        return True
 
     @staticmethod
     def _get_kernel_dtype(attn: "TrtllmAttention", q: torch.Tensor) -> Optional[torch.dtype]:
@@ -484,8 +480,8 @@ class CuteDslMlaFmha(PhasedFmha):
         seq_len_q = q.shape[0] // meta.num_generations
         batch_size = meta.num_generations
         helix_verify_group = seq_len_q > 1 and meta.helix_position_offsets is not None
-        # Under Helix the only other MLA generation library is the fallback
-        # thop op, since FlashInfer TRTLLM-Gen and PrimTS do not support Helix.
+        # After earlier providers decline Helix, the remaining alternative is
+        # the fallback thop op; FlashInfer TRTLLM-Gen does not support Helix.
         # Its TRTLLM-Gen generation pads 33 to 63 heads to a 64-row Q tile whose
         # kernels exist only precompiled, for 32-token pages.
         helix_decode_without_fallback_kernel = (
@@ -537,7 +533,7 @@ class CuteDslMlaFmha(PhasedFmha):
 
         from tensorrt_llm._torch.autotuner import AutoTuner
 
-        # No fallback library supports a multi-token Helix verify group.
+        # No later library supports a multi-token Helix verify group.
         # Keep its correctness admission separate from the measured-win table;
         # the metadata checks above and kernel can_implement below still apply.
         # Other single-token Helix shapes retain the performance gate unless

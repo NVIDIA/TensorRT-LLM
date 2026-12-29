@@ -9,19 +9,25 @@ import ipaddress
 import os
 import signal
 import socket
+import sys
 import tempfile
 import threading
 import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from pathlib import Path
 from typing import Any
 
 import click
 import grpc
+import torch
 import uvloop
 from grpc_health.v1 import health_pb2, health_pb2_grpc
 
 from tensorrt_llm import LLM as PyTorchLLM
+from tensorrt_llm import MultimodalEncoder
+from tensorrt_llm.commands.serve_cli._net import _listener_address_family
 from tensorrt_llm.grpc._protobuf import _warn_if_python_protobuf
 from tensorrt_llm.inputs.media_io import _close_aiohttp_session
 from tensorrt_llm.logger import logger
@@ -35,9 +41,14 @@ from tensorrt_llm.serve._frontend_processes import (
 from tensorrt_llm.serve._perf_metrics_config import resolve_perf_metrics_config
 
 from ._health import OpenEngineHealthServicer
-from .bindings import openengine_pb2_grpc
+from ._reload_connection import publish_reload_connection
+from .bindings import encoder_transfer_pb2_grpc, openengine_pb2_grpc
+from .capabilities import remote_engine_capabilities, resolve_kv_transfer_backend
 from .control import OpenEngineControlServicer
 from .coordinator import CoordinationError, Coordinator, FrontendClient
+from .encoder_nixl import NixlEncoderCache
+from .encoder_transfer import EncoderTransferServicer
+from .encoding import OpenEngineEncoderServicer
 from .kv_events import KvEventsUnavailableError, _format_host_port, events_config
 from .metrics import MetricsDirectory, OpenEngineMetrics
 from .servicer import OpenEngineInferenceServicer
@@ -78,19 +89,14 @@ def _is_loopback(host: str) -> bool:
 
 
 def _kv_transfer_backend(llm: Any) -> str:
-    """Name of the KV cache transfer backend, or "" when disaggregation is off.
+    """Name of the KV cache transfer backend, or ``""`` when disaggregation is off.
 
-    Presence is decided by the config object, not by `backend`: that field is
-    Optional and defaults to None, and leaving it unset is the documented way to
-    take the default transceiver. Keying on it would make a correctly configured
-    disagg worker advertise kv_connector.enabled=False, so a router doing
-    capability discovery would never send it a remote prefill.
+    For remote ``trtllm.engine.v1`` frontends, this reflects the live
+    ``Capabilities.disagg.transfer_backend`` when disaggregated phases are
+    advertised (and ``""`` for non-disagg remote engines). For local engines,
+    presence is decided by ``cache_transceiver_config``.
     """
-    cache_config = getattr(getattr(llm, "args", None), "cache_transceiver_config", None)
-    if cache_config is None:
-        return ""
-    backend = getattr(cache_config, "backend", None)
-    return str(backend) if backend else "DEFAULT"
+    return resolve_kv_transfer_backend(llm)
 
 
 class OpenEngineServer:
@@ -119,6 +125,12 @@ class OpenEngineServer:
         max_media_preparations: int | None = None,
         metrics: OpenEngineMetrics | None = None,
     ) -> None:
+        if remote_engine_capabilities(llm) is not None:
+            if events_config(llm) is not None:
+                raise ValueError(
+                    "Remote OpenEngine does not support "
+                    "kv_cache_config.kv_events_config.enable_kv_cache_events with publisher=zmq"
+                )
         if max_media_preparations is None:
             max_media_preparations = int(
                 os.getenv("TRTLLM_OPENENGINE_MEDIA_PREPARATION_LIMIT", "4")
@@ -161,8 +173,13 @@ class OpenEngineServer:
             max_media_preparations=max_media_preparations,
         )
         openengine_pb2_grpc.add_InferenceServicer_to_server(inference, self._server)
+        self._inference = inference
+        if inference.encoder_role == "encode":
+            openengine_pb2_grpc.add_EncoderServicer_to_server(
+                OpenEngineEncoderServicer(inference), self._server
+            )
         # Control shares the inference servicer's in-flight request table so
-        # Abort and GetLoad see the same requests Generate is serving.
+        # Abort and GetLoad see active Generate and Encode requests.
         self._control = OpenEngineControlServicer(
             llm,
             model,
@@ -172,6 +189,9 @@ class OpenEngineServer:
             instance_id=instance_id,
         )
         openengine_pb2_grpc.add_ControlServicer_to_server(self._control, self._server)
+        encoder_transfer_pb2_grpc.add_EncoderTransferServicer_to_server(
+            EncoderTransferServicer(inference), self._server
+        )
         bind_address = _format_bind_address(host, port)
         # Plaintext h2c with no authentication: any client that can reach this
         # port can run inference and call Control.Abort. It is meant to be
@@ -203,6 +223,17 @@ class OpenEngineServer:
                     "KV events are configured but the loaded engine has no streaming publisher; "
                     "set kv_cache_config.use_kv_cache_manager_v2: true and use a supported model"
                 )
+        if (
+            remote_engine_capabilities(self._llm) is not None
+            and self._control._load_reporting_enabled
+        ):
+            load_snapshot = await asyncio.to_thread(self._llm._executor.get_kv_cache_load)
+            if not load_snapshot:
+                logger.warning(
+                    "Remote engine returned an empty KV-cache load snapshot at startup; "
+                    "Control.GetLoad (and Control.GetServerInfo for DP-targeting engines) "
+                    "will answer UNAVAILABLE until the engine reports KV cache totals."
+                )
         if self._metrics is not None:
             await self._metrics.start()
         await self._server.start()
@@ -225,11 +256,7 @@ class OpenEngineServer:
                 except (RuntimeError, ValueError, OSError, CoordinationError) as error:
                     logger.warning(f"OpenEngine inference health check failed: {error}")
                     self._engine_healthy = False
-                executor = getattr(self._llm, "_executor", None)
-                if executor is not None and (
-                    getattr(executor, "_fatal_error", None) is not None
-                    or getattr(executor, "_engine_dead", False)
-                ):
+                if self._llm.engine_dead:
                     self._fatal_engine_failure = True
             if self._stopping:
                 return
@@ -264,6 +291,15 @@ class OpenEngineServer:
         self._engine_health_task = None
         return task.result()
 
+    def _needs_encoder_ipc_collection(self) -> bool:
+        cache = self._inference._encoder_cache
+        return (
+            self._inference.encoder_role == "consume"
+            and isinstance(cache, NixlEncoderCache)
+            and cache.device.type == "cuda"
+            and not cache.failed
+        )
+
     @staticmethod
     def _consume_engine_health_result(task: asyncio.Task[bool]) -> None:
         if not task.cancelled():
@@ -292,7 +328,10 @@ class OpenEngineServer:
             if self._health_task is not None:
                 self._health_task.cancel()
                 await asyncio.gather(self._health_task, return_exceptions=True)
-            await self._server.stop(grace=grace)
+            try:
+                await self._server.stop(grace=grace)
+            finally:
+                await self._inference.drain_encoder_cleanup()
         finally:
             try:
                 if self._metrics is not None:
@@ -352,6 +391,9 @@ def launch_server(
         metrics_host: HTTP bind address; defaults to the inference host.
         metrics_port: HTTP port when performance-metrics configuration enables Prometheus.
     """
+    # Never write into the caller's mapping; the nested serve() below edits
+    # this copy.
+    llm_args = dict(llm_args)
     _warn_if_python_protobuf()
 
     async def serve() -> None:
@@ -379,7 +421,7 @@ def launch_server(
         if mode.num_frontends > 1 and port == 0:
             raise click.UsageError("Multiple OpenEngine frontends require a fixed --port")
         if mode.is_launcher:
-            family = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0][0]
+            family = _listener_address_family("OpenEngine server", host, port, policy="first")
             try:
                 with socket.create_server((host, port), family=family):
                     pass
@@ -389,10 +431,12 @@ def launch_server(
         startup_cancelled = threading.Event()
         server = llm = coordinator = frontend = monitor = None
         directory = None
+        reload_connection = ExitStack()
         metrics_directory = metrics = None
         children = []
         failure = None
         serving = False
+        collect_encoder_ipc = False
         parent_pid = os.getppid()
 
         def fail(reason: str) -> None:
@@ -422,11 +466,7 @@ def launch_server(
             )
 
         def terminal_engine_failure() -> bool:
-            executor = getattr(llm, "_executor", None)
-            return executor is not None and (
-                getattr(executor, "_fatal_error", None) is not None
-                or getattr(executor, "_engine_dead", False)
-            )
+            return llm.engine_dead
 
         async def supervise() -> None:
             while not stop_event.is_set():
@@ -438,7 +478,7 @@ def launch_server(
                     return
                 if server is None:
                     engine_ready = await asyncio.wait_for(
-                        asyncio.to_thread(llm._check_health),
+                        asyncio.to_thread(llm.check_health),
                         timeout=_HEALTH_CHECK_TIMEOUT_SECONDS,
                     )
                     if server is None and not engine_ready:
@@ -477,7 +517,12 @@ def launch_server(
                 "host": host,
                 "port": port,
             }
-            llm = PyTorchLLM(**llm_args)
+            if llm_args.get("mm_encoder_only"):
+                if mode.num_frontends != 1:
+                    raise ValueError("OpenEngine encoder-only serving requires one frontend")
+                llm = MultimodalEncoder(**llm_args)
+            else:
+                llm = PyTorchLLM(**llm_args)
             if stop_event.is_set():
                 if failure is not None:
                     raise RuntimeError(failure)
@@ -552,6 +597,20 @@ def launch_server(
             )
             _disable_gc_if_requested()
             await server.start()
+            connection_dir = os.environ.get("TLLM_EXPERIMENTAL_OPENENGINE_RELOAD_CONNECTION_DIR")
+            if connection_dir and not mode.is_attached_frontend:
+                if (
+                    not host
+                    or not _is_loopback(host)
+                    or not os.environ.get("TLLM_FORWARD_HOT_RELOAD_ADAPTER")
+                ):
+                    raise ValueError(
+                        "OpenEngine reload connection requires loopback serving "
+                        "and an explicit hot-reload adapter"
+                    )
+                reload_connection.enter_context(
+                    publish_reload_connection(llm, Path(connection_dir))
+                )
             serving = True
             if any(child.poll() is not None for child in children):
                 raise RuntimeError("An OpenEngine frontend exited during startup")
@@ -575,6 +634,7 @@ def launch_server(
                 await asyncio.gather(monitor, return_exceptions=True)
             try:
                 if server is not None:
+                    collect_encoder_ipc = server._needs_encoder_ipc_collection()
                     await server.stop()
             finally:
                 try:
@@ -586,8 +646,29 @@ def launch_server(
                         await coordinator.close()
                 finally:
                     try:
-                        if llm is not None:
-                            await asyncio.to_thread(llm.shutdown)
+                        try:
+                            reload_connection.close()
+                        finally:
+                            if llm is not None:
+                                await asyncio.to_thread(llm.shutdown)
+                                if (
+                                    collect_encoder_ipc
+                                    and server._needs_encoder_ipc_collection()
+                                    and torch.cuda.is_initialized()
+                                ):
+                                    preserve_failure = (
+                                        failure is not None or sys.exc_info()[0] is not None
+                                    )
+                                    try:
+                                        await asyncio.to_thread(torch.cuda.ipc_collect)
+                                    except Exception as error:
+                                        if not preserve_failure:
+                                            raise
+                                        logger.error(f"Encoder CUDA IPC cleanup failed: {error}")
+                                    else:
+                                        logger.info(
+                                            "Encoder CUDA IPC collection completed after LLM shutdown"
+                                        )
                     finally:
                         if metrics is not None:
                             await metrics.wait_for_collection()

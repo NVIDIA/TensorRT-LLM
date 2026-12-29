@@ -24,7 +24,6 @@ Its own 4-rank launcher, as ``_m3_mc_allreduce_norm_op_matrix.py`` is; the colle
 import math
 import os
 import signal
-import socket
 import subprocess
 import sys
 import time
@@ -198,10 +197,10 @@ def _ulps_at(out: torch.Tensor, ref: torch.Tensor, scale: torch.Tensor) -> float
 def _target(ar: Any, x: torch.Tensor, residual: torch.Tensor, w: torch.Tensor):
     """The draft loop's boundary (``M3Eagle3Draft.ar_norm``): ``m3_allreduce`` plain, then the catalog's
     ``flashinfer_fused_add_rmsnorm``."""
-    from tensorrt_llm._torch._experimental.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm import (  # noqa: E501
+    from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm import (  # noqa: E501
         flashinfer_fused_add_rmsnorm,
     )
-    from tensorrt_llm._torch._experimental.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp4.ops.comm.m3_allreduce import (  # noqa: E501
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp4.ops.comm.m3_allreduce import (  # noqa: E501
         m3_allreduce,
     )
 
@@ -218,10 +217,10 @@ def _check_cells(mapping: Any) -> None:
     import sys as _sys
     from pathlib import Path as _Path
 
-    from tensorrt_llm._torch._experimental.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp4.ops.comm.m3_allreduce import (  # noqa: E501
+    from tensorrt_llm._torch.distributed import AllReduce, AllReduceFusionOp, AllReduceParams
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp4.ops.comm.m3_allreduce import (  # noqa: E501
         m3_allreduce,
     )
-    from tensorrt_llm._torch.distributed import AllReduce, AllReduceFusionOp, AllReduceParams
     from tensorrt_llm.functional import AllReduceStrategy
 
     _sys.path.insert(0, str(_Path(__file__).resolve().parents[4]))
@@ -385,15 +384,18 @@ def _spawn_ranks() -> None:
     assert world_size == 4, (
         f"CUDA_VISIBLE_DEVICES names {world_size} device(s); the matrix runs at 4"
     )
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    # The launcher hosts the rendezvous store, so the port stays bound until
+    # the ranks are reaped. TORCHELASTIC_USE_AGENT_STORE makes every rank,
+    # rank 0 included, join it as a client (the switch torchrun sets).
+    store = dist.TCPStore("127.0.0.1", 0, is_master=True, wait_for_workers=False)
+    port = store.port
     env = dict(
         os.environ,
         MASTER_ADDR="127.0.0.1",
         MASTER_PORT=str(port),
         WORLD_SIZE=str(world_size),
         TLLM_DISABLE_MPI="1",
+        TORCHELASTIC_USE_AGENT_STORE="True",
     )
     env = {k: v for k, v in env.items() if not k.startswith(("PMIX_", "PMI_", "OMPI_", "SLURM_"))}
     children = [

@@ -234,7 +234,7 @@ class TestLoraRequestConversion:
         request = create_lora_request_from_proto(lora_config)
 
         assert request is not None
-        assert request.task_id == 123
+        assert request.lora_int_id == 123
 
     def test_none_lora_config(self):
         """Test None LoRA config returns None."""
@@ -529,7 +529,7 @@ class TestComprehensiveSamplingParamsConversion:
 
         # Embedding bias converted to torch.Tensor
         assert params.embedding_bias is not None
-        assert len(params.embedding_bias) == 12
+        assert params.embedding_bias == embedding_bias
 
     def test_embedding_bias_must_match_vocab_size(self):
         """Embedding bias is rejected when it cannot match model vocabulary."""

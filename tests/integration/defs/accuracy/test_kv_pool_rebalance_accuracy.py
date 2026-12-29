@@ -28,6 +28,7 @@ import warnings
 import pytest
 
 from tensorrt_llm import LLM
+from tensorrt_llm.executor.base_worker import BaseWorker
 from tensorrt_llm.llmapi import KvCacheConfig, SamplingParams
 
 from ..conftest import llm_models_root, skip_pre_hopper
@@ -73,7 +74,9 @@ def _arm_mid_generation_rebalance(llm: LLM, *, skew: float = 2.0) -> list[dict[i
     """
     from tensorrt_llm.runtime.kv_cache_manager_v2 import _introspection
 
+    assert isinstance(llm._executor, BaseWorker)
     executor = llm._executor.engine
+    assert executor is not None
     executor._rebalance_check_interval = 1
     impl = executor.kv_cache_manager.impl
     maybe_rebalance = executor._maybe_rebalance_kv_pools
@@ -183,8 +186,7 @@ def _generate_tokens(*, model_path: str, disable_overlap: bool, enable_rebalance
         kv_cache_config=_vswa_kv_cache_config(enable_rebalance=enable_rebalance),
     ) as llm:
         impl = llm._executor.engine.kv_cache_manager.impl
-        if enable_rebalance:
-            rebalances = _arm_mid_generation_rebalance(llm)
+        rebalances = _arm_mid_generation_rebalance(llm) if enable_rebalance else []
         ratio_before = list(_introspection.current_gpu_ratio(impl))
         outputs = llm.generate(_PROMPTS, _SAMPLING)
         ratio_after = list(_introspection.current_gpu_ratio(impl))

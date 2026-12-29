@@ -27,8 +27,8 @@ from typing import List, Union
 
 import grpc
 
-from tensorrt_llm.executor.result import Logprob, TokenLogprobs
 from tensorrt_llm.inputs.media_io import _load_and_convert_image
+from tensorrt_llm.llmapi.engine_client.result import Logprob, TokenLogprobs
 from tensorrt_llm.logger import logger
 
 from .bindings import trtllm_service_pb2, trtllm_service_pb2_grpc
@@ -535,30 +535,3 @@ class TrtllmServiceServicer(trtllm_service_pb2_grpc.TrtllmServiceServicer):
             )
 
         return responses
-
-    def _error_response(
-        self,
-        request_id: str,
-        message: str,
-        error_type: str,
-        code: int,
-    ) -> trtllm_service_pb2.GenerateResponse:
-        """Build an error response.
-
-        Args:
-            request_id: The request ID
-            message: Error message
-            error_type: Error type string
-            code: Error code
-
-        Returns:
-            GenerateResponse with error field set
-        """
-        return trtllm_service_pb2.GenerateResponse(
-            request_id=request_id,
-            error=trtllm_service_pb2.GenerateError(
-                message=message,
-                type=error_type,
-                code=code,
-            ),
-        )

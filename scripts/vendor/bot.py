@@ -25,16 +25,20 @@ from pathlib import Path
 if __package__:
     from . import manage, metadata, promote
     from .diagnostics import Diagnostic, field
+    from .promote import _pages
 else:
     import manage
     import metadata
     import promote
     from diagnostics import Diagnostic, field
+    from promote import _pages
 
 _LOG = logging.getLogger("vendor-bot")
 _STATE_FILE = "state.sqlite"
 _STOP = threading.Event()
 _HEARTBEAT_SECONDS = 30
+_REVIEW_URL = "https://tensorrt-llm-review-bot.sc2-paas.nvidia.com/api/review"
+_REVIEW_TIMEOUT = 10
 _FEEDBACK_KEY = re.compile(r"<!-- vendor-bot-feedback:v1 ([0-9a-f]{64}) -->")
 _FEEDBACK_BASE = re.compile(r"<!-- vendor-bot-base:v1 ([^\s<>]+) -->")
 
@@ -58,9 +62,16 @@ def _now() -> str:
 def _summary(error: object) -> str:
     """Keep diagnostics single-line; exclude YAML excerpts and authentication secrets."""
     text = str(error).splitlines()[0] if str(error) else type(error).__name__
-    for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
-        if os.environ.get(name):
-            text = text.replace(os.environ[name], "[REDACTED]")
+    for name in (
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_ENTERPRISE_TOKEN",
+        "GITHUB_ENTERPRISE_TOKEN",
+        "INFERENCE_API_KEY",
+    ):
+        secret = os.environ.get(name, "").strip()
+        if secret:
+            text = text.replace(secret, "[REDACTED]")
     text = re.sub(r"https?://[^\s/]+@", "https://[REDACTED]@", text)
     text = re.sub(r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)", "[REDACTED]", text)
     text = re.sub(r"(?i)(authorization\s*[:=]\s*).+", r"\1[REDACTED]", text)
@@ -207,19 +218,6 @@ class Progress:
             thread.join()
 
 
-def _pages(gh: promote.GitHub, endpoint: str) -> Iterator[dict]:
-    separator = "&" if "?" in endpoint else "?"
-    page = 1
-    while True:
-        values = gh.api(f"{endpoint}{separator}per_page=100&page={page}")
-        if not isinstance(values, list):
-            raise ValueError(f"Expected a list from {endpoint}.")
-        yield from values
-        if len(values) < 100:
-            return
-        page += 1
-
-
 class Monitor:
     """One vendor/base-branch pair; run other pairs in separate workdirs."""
 
@@ -241,6 +239,7 @@ class Monitor:
         settings = {
             "consumer_repo": gh.consumer_repo,
             "vendor": gh.vendor_name,
+            "lock": gh.lock,
             "upstream_repo": gh.upstream_repo,
             "base_branch": gh.base_branch,
             "upstream_branch": gh.upstream_branch,
@@ -251,6 +250,9 @@ class Monitor:
             "repo": str(args.repo),
         }
         saved = store.get("settings")
+        if saved is not None:
+            # Saved settings without a lock refer to the repository lock.
+            saved = {"lock": promote._LOCK, **saved}
         migration_from = args.migrate_canonical_branch_from
         if saved is not None and saved != settings:
             changed = {
@@ -465,7 +467,7 @@ class Monitor:
                 cached = self.store.get(key, {})
                 if cached.get("head") != head:
                     relevant = any(
-                        item["filename"] == promote._LOCK
+                        item["filename"] == self.gh.lock
                         for item in _pages(self.gh, f"{self.prefix}/pulls/{number}/files")
                     )
                     cached = {"head": head, "relevant": relevant}
@@ -777,8 +779,12 @@ class Monitor:
 
     def _inputs(self, pr: dict) -> tuple[manage.Vendor, manage.Vendor] | None:
         for change in _pages(self.gh, f"{self.prefix}/pulls/{pr['number']}/files"):
-            if change["filename"] == promote._LOCK and change.get("status") in ("added", "removed"):
-                return None  # Creating/removing the entire lock is not a source update.
+            # Creating, moving, or removing the entire lock is not a source update.
+            if change.get("status") in ("added", "removed", "renamed") and self.gh.lock in (
+                change["filename"],
+                change.get("previous_filename"),
+            ):
+                return None
         if pr.get("merged"):
             revision = promote._sha(pr["merge_commit_sha"])
             commit = self.gh.get(f"{self.prefix}/commits/{revision}")
@@ -800,7 +806,7 @@ class Monitor:
         except (manage.VendorError, ValueError) as error:
             raise Diagnostic(
                 f"Invalid lock entry at `vendors.{name}`: {field(_summary(error))}.",
-                f"Correct that entry in `{promote._LOCK}` with `scripts/vendor/manage.py`, "
+                f"Correct that entry in `{self.gh.lock}` with `scripts/vendor/manage.py`, "
                 "regenerate the vendored snapshot if its source changed, and push the PR. "
                 "Editing the PR description will not fix a lock-file error.",
             ) from error
@@ -844,7 +850,7 @@ class Monitor:
                 raise Diagnostic(
                     f"Temporary source reference adds no new vendor commit: "
                     f"{field(reviewed.commit)} is already pinned on {field(self.gh.base_branch)}.",
-                    f"In `{promote._LOCK}` at `vendors.{name}`, restore `url` to "
+                    f"In `{self.gh.lock}` at `vendors.{name}`, restore `url` to "
                     f"{field(previous.url)} and `branch` to {field(previous.branch)}. "
                     "Change only these source-reference fields; keep the commit and other lock "
                     "fields, vendored files, and patch unchanged. No upstream-PR metadata or "
@@ -902,6 +908,54 @@ class Monitor:
             timeout=3600,
         )
 
+    def _request_agent_review(self, number: int) -> None:
+        """Make at most one advisory review request for a new promotion PR."""
+        # The review API accepts only PR numbers in NVIDIA/TensorRT-LLM.
+        key = os.environ.get("INFERENCE_API_KEY", "").strip()
+        if not key or self.gh.consumer_repo.lower() != "nvidia/tensorrt-llm":
+            return
+        if "\n" in key or "\r" in key:
+            _LOG.warning("PR #%d: review request skipped (invalid credential)", number)
+            return
+        # Disable curl configuration and pass the bearer header only through stdin.
+        try:
+            result = subprocess.run(
+                [
+                    "curl",
+                    "-q",
+                    "--silent",
+                    "--max-time",
+                    str(_REVIEW_TIMEOUT),
+                    "--output",
+                    os.devnull,
+                    "--write-out",
+                    "%{http_code}",
+                    "--header",
+                    "Content-Type: application/json",
+                    "--header",
+                    "@-",
+                    "--data",
+                    json.dumps({"prs": [number]}),
+                    _REVIEW_URL,
+                ],
+                input=f"Authorization: Bearer {key}\n",
+                env=manage._subprocess_environment(),
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=_REVIEW_TIMEOUT,
+            )
+        except (OSError, subprocess.TimeoutExpired, UnicodeError) as error:
+            _LOG.warning("PR #%d: review request failed (%s)", number, type(error).__name__)
+            return
+        if result.returncode:
+            _LOG.warning("PR #%d: review request failed (curl exit %d)", number, result.returncode)
+        elif re.fullmatch(r"2[0-9]{2}", result.stdout):
+            _LOG.info("PR #%d: requested agent review", number)
+        else:
+            status = result.stdout if re.fullmatch(r"[0-9]{3}", result.stdout) else "unknown"
+            _LOG.warning("PR #%d: review request failed (HTTP %s)", number, status)
+
     def _publish(self, arguments: argparse.Namespace, plan: promote.Promotion) -> None:
         number = plan.number
         if plan.completed_pr is not None:
@@ -913,13 +967,11 @@ class Monitor:
             return
         self.progress.operation("publishing_promotion", number)
         self._transition(number, "promoting", "create or resume verified lock-only promotion")
-        followup = promote._publish(arguments, self.gh, plan)
+        followup = promote._publish(arguments, self.gh, plan, on_created=self._request_agent_review)
         self.store.put(f"promotion:{number}", followup["number"])
         latest = self.gh.get(f"{self.prefix}/pulls/{followup['number']}")
         if latest.get("merged"):
-            promote._verify_remote_commit(
-                self.gh, plan, self.gh.consumer_repo, latest["merge_commit_sha"]
-            )
+            promote._verify_followup(self.gh, plan, latest)
             self.store.put(f"complete:{number}", latest["html_url"])
         self._transition(
             number, "completed" if latest.get("merged") else "promotion_pending", latest["html_url"]
@@ -976,7 +1028,10 @@ class Monitor:
             cache = self.args.workdir / "sources.git"
             if upstream_proof is None:
                 entry = metadata.parse(
-                    pr.get("body") or "", self.gh.vendor_name, self.gh.upstream_repo
+                    pr.get("body") or "",
+                    self.gh.vendor_name,
+                    self.gh.upstream_repo,
+                    lock=self.gh.lock,
                 )
                 # Until provenance is committed, decisions follow current remote
                 # inputs, not whichever upstream heads a previous process cached.
@@ -1022,6 +1077,24 @@ class Monitor:
             }
         self._publish(arguments, plan)
 
+    def _check_vendor_lock(self) -> None:
+        """Fail the poll unless the vendor is in the configured lock on the base branch."""
+        self.progress.operation("checking_vendor_lock")
+        revision = promote._main_sha(self.gh)
+        try:
+            vendors = promote._lock_vendors_at(self.gh, self.gh.consumer_repo, revision)
+        except Diagnostic as error:
+            raise RuntimeError(f"Base vendor lock is invalid: {error}") from error
+        if self.gh.vendor_name not in vendors:
+            raise ValueError(
+                f"Vendor {self.gh.vendor_name!r} is not in {self.gh.lock} on "
+                f"{self.gh.base_branch}. Check --vendor and --lock; a monitor started before "
+                "the vendor's lock entry merged recovers once it merges. If the vendor moved to "
+                "another lock, promotions pending from this lock can no longer complete: close "
+                "them and start a new workdir with --lock naming the new lock, or stop this "
+                "monitor if the vendor was removed."
+            )
+
     def poll(self) -> None:
         """Process candidates serially; preserve failures for safe later retries."""
         started = time.monotonic()
@@ -1033,6 +1106,7 @@ class Monitor:
         _LOG.info("Poll started")
         completed = False
         try:
+            self._check_vendor_lock()
             candidates = self._discover()
             self.progress.count("tracked", len(candidates))
             for number in candidates:
@@ -1093,6 +1167,7 @@ def _initialize_workdir(path: Path) -> None:
         raise ValueError("Workdir must be owned by the current user.")
     result = subprocess.run(
         ["git", "-C", str(path), "rev-parse", "--is-inside-work-tree"],
+        env=manage._subprocess_environment(),
         capture_output=True,
         text=True,
     )
@@ -1160,6 +1235,7 @@ def _serve(args: argparse.Namespace) -> None:
                         args.upstream_repo,
                         args.base_branch,
                         args.upstream_branch,
+                        lock=args.lock,
                     )
                     monitor = Monitor(args, gh, store, progress)
                     store.put("process", {"pid": os.getpid(), "publish": args.publish})
@@ -1274,6 +1350,7 @@ def _status(workdir: Path) -> dict:
             canonical_repo=state.get("settings", {}).get("canonical_repo"),
             canonical_branch=state.get("settings", {}).get("canonical_branch"),
             base_branch=state.get("settings", {}).get("base_branch"),
+            lock=state["settings"].get("lock", promote._LOCK) if "settings" in state else None,
             refresh_branches=refresh_branches,
             migration=state.get("migration"),
         )
@@ -1291,6 +1368,12 @@ def _parser() -> argparse.ArgumentParser:
     run = commands.add_parser("run", help="Monitor in foreground, or detach with --daemon.")
     run.add_argument("--workdir", type=Path, required=True)
     run.add_argument("--vendor", required=True)
+    run.add_argument(
+        "--lock",
+        default=promote._LOCK,
+        help="Vendor lock that defines --vendor, relative to the consumer repository root "
+        f"(default: {promote._LOCK}).",
+    )
     run.add_argument("--upstream-repo", required=True)
     run.add_argument("--canonical-repo", required=True)
     run.add_argument("--canonical-branch", required=True)
@@ -1378,6 +1461,7 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("--base-branch must be main or release/<name>.")
         if not manage._NAME_PATTERN.fullmatch(args.vendor):
             raise ValueError("Invalid vendor key.")
+        args.lock = manage._lock_location(args.lock, "--lock")
         for name in (args.consumer_repo, args.upstream_repo, args.canonical_repo, args.fork):
             promote._repo_name(f"https://github.com/{name}")
         for branch in (args.canonical_branch, args.base_branch, args.upstream_branch):

@@ -17,7 +17,7 @@ import os
 from pathlib import Path
 
 import pytest
-from defs.common import venv_check_call
+from defs.common import venv_check_call, venv_check_output
 from defs.conftest import llm_models_root, unittest_path
 
 
@@ -143,6 +143,10 @@ def test_llmapi_quickstart_atexit(llm_root, engine_dir, llm_venv):
         llm_root
     ) / "tests/integration/defs/examples/run_llm_quickstart_atexit.py"
     llm_venv.run_cmd([str(script_path)])
+    output = venv_check_output(llm_venv, [str(script_path), "--atexit"],
+                               timeout=600)
+    # Matches ATEXIT_SHUTDOWN_MARKER in run_llm_quickstart_atexit.py.
+    assert "ATEXIT_SHUTDOWN_VERIFIED" in output, output
 
 
 @pytest.mark.skip_less_device_memory(80000)
@@ -164,14 +168,10 @@ def test_llmapi_speculative_decoding_ngram(llm_root, engine_dir, llm_venv):
                         "llm_speculative_decoding.py", "NGRAM")
 
 
-@pytest.mark.skip(reason="https://nvbugs/5365825"
-                  )  # maybe unrelated, but this test will always timeout
 def test_llmapi_sampling(llm_root, engine_dir, llm_venv):
     _run_llmapi_example(llm_root, engine_dir, llm_venv, "llm_sampling.py")
 
 
-@pytest.mark.skip(reason="https://nvbugs/5365825"
-                  )  # maybe unrelated, but this test will always timeout
 def test_llmapi_runtime(llm_root, engine_dir, llm_venv):
     _run_llmapi_example(llm_root, engine_dir, llm_venv, "llm_runtime.py")
 

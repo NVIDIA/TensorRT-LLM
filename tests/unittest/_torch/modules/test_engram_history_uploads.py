@@ -43,6 +43,18 @@ def provider(monkeypatch):
     return EngramHashProvider(config)
 
 
+@pytest.mark.cpu_only
+def test_ring_padding_preserves_last_slot(provider):
+    ring = EngramHashProvider.for_model(
+        provider.config, attention_dp=True, max_num_tokens=4096, max_seq_len=16384
+    )
+    row = ring._reserve_history_rows([7], 16384, torch.device("cpu"))[0]
+    assert ring._history.shape[1] == 8192
+    ring._scatter_history(torch.tensor([row]), torch.tensor([8191]), torch.tensor([27]))
+    ring._scatter_history(torch.tensor([row]), torch.tensor([-1]), torch.tensor([13]))
+    assert ring._history[row, -1].item() == (8191 << 32) | 27
+
+
 def _reference_shifts(history, position):
     result, blocked = [], False
     for offset in range(4):

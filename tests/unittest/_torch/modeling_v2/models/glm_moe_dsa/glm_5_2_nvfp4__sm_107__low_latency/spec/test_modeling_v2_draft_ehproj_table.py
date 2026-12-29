@@ -11,10 +11,10 @@ import _draft_step_rank_job
 import pytest
 import torch
 
-from tensorrt_llm._torch._experimental.modeling_v2._native import NoTarget
+from tensorrt_llm._torch.modeling_v2._native import NoTarget
 
 try:
-    from tensorrt_llm._torch._experimental.modeling_v2.models.glm_moe_dsa.glm_5_2_nvfp4__sm_107__low_latency.ops.spec.draft_ehproj_table import (  # noqa: E501
+    from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_2_nvfp4__sm_107__low_latency.ops.spec.draft_ehproj_table import (  # noqa: E501
         glm_draft_ehproj_table as op,
     )
 except NoTarget as exc:
@@ -30,6 +30,7 @@ pytestmark = pytest.mark.skipif(
 # Each run spawns its own 4 rank processes over the visible devices: under xdist several workers would fight
 # for the same GPUs.
 @pytest.mark.no_xdist
+@pytest.mark.usefixtures("require_multicast")
 def test_draft_ehproj_table_op_matrix() -> None:
     assert op.CELLS, "the entry declares no cells"
     _draft_step_rank_job.run("draft_ehproj_table", expected_cells=len(op.CELLS))

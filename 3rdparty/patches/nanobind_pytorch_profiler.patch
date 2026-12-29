@@ -1,0 +1,143 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+diff --git a/include/nanobind/nb_class.h b/include/nanobind/nb_class.h
+--- a/include/nanobind/nb_class.h
++++ b/include/nanobind/nb_class.h
+@@ -651,12 +651,18 @@
+ 
+         if constexpr (!std::is_same_v<Getter, std::nullptr_t>)
+             get_p = cpp_function<T>((detail::forward_t<Getter>) getter,
++#if defined(NB_NAME_PROPERTY_ACCESSORS)
++                                    name(name_),
++#endif
+                                     is_method(), is_getter(),
+                                     rv_policy::reference_internal,
+                                     detail::filter_getter(extra)...);
+ 
+         if constexpr (!std::is_same_v<Setter, std::nullptr_t>)
+             set_p = cpp_function<T>((detail::forward_t<Setter>) setter,
++#if defined(NB_NAME_PROPERTY_ACCESSORS)
++                                    name(name_),
++#endif
+                                     is_method(), detail::filter_setter(extra)...);
+ 
+         detail::property_install(m_ptr, name_, get_p.ptr(), set_p.ptr());
+@@ -671,11 +677,17 @@
+ 
+         if constexpr (!std::is_same_v<Getter, std::nullptr_t>)
+             get_p = cpp_function((detail::forward_t<Getter>) getter, is_getter(),
++#if defined(NB_NAME_PROPERTY_ACCESSORS)
++                                 name(name_),
++#endif
+                                  rv_policy::reference,
+                                  detail::filter_getter(extra)...);
+ 
+         if constexpr (!std::is_same_v<Setter, std::nullptr_t>)
+             set_p = cpp_function((detail::forward_t<Setter>) setter,
++#if defined(NB_NAME_PROPERTY_ACCESSORS)
++                                 name(name_),
++#endif
+                                  detail::filter_setter(extra)...);
+ 
+         detail::property_install_static(m_ptr, name_, get_p.ptr(), set_p.ptr());
+@@ -815,12 +827,18 @@
+ 
+         if constexpr (!std::is_same_v<Getter, std::nullptr_t>)
+             get_p = cpp_function<T>((detail::forward_t<Getter>) getter,
++#if defined(NB_NAME_PROPERTY_ACCESSORS)
++                                    name(name_),
++#endif
+                                     is_method(), is_getter(),
+                                     rv_policy::reference_internal,
+                                     detail::filter_getter(extra)...);
+ 
+         if constexpr (!std::is_same_v<Setter, std::nullptr_t>)
+             set_p = cpp_function<T>((detail::forward_t<Setter>) setter,
++#if defined(NB_NAME_PROPERTY_ACCESSORS)
++                                    name(name_),
++#endif
+                                     is_method(), detail::filter_setter(extra)...);
+ 
+         detail::property_install(m_ptr, name_, get_p.ptr(), set_p.ptr());
+diff --git a/src/common.cpp b/src/common.cpp
+--- a/src/common.cpp
++++ b/src/common.cpp
+@@ -10,6 +10,9 @@
+ #include <nanobind/nanobind.h>
+ #include <complex>
+ #include "nb_internals.h"
++#if defined(NB_PROPERTY_OBSERVER_HEADER)
++#  include NB_PROPERTY_OBSERVER_HEADER
++#endif
+ 
+ NAMESPACE_BEGIN(NB_NAMESPACE)
+ NAMESPACE_BEGIN(detail)
+@@ -899,6 +902,11 @@
+         handle(Py_None), // deleter
+         doc
+     );
++#if defined(NB_PROPERTY_OBSERVER_HEADER)
++    // Notify only after installation. The callback is noexcept; all handles are borrowed.
++    error_scope preserve;
++    nanobind_property_observer::installed(scope, name, getter, setter);
++#endif
+ }
+ 
+ void property_install(PyObject *scope, const char *name, PyObject *getter,
+diff --git a/src/nb_func.cpp b/src/nb_func.cpp
+--- a/src/nb_func.cpp
++++ b/src/nb_func.cpp
+@@ -10,6 +10,11 @@
+ #include "nb_internals.h"
+ #include "buffer.h"
+ #include "nb_ft.h"
++#if defined(NB_CALL_OBSERVER_HEADER)
++#  include NB_CALL_OBSERVER_HEADER
++#else
++template <auto dispatch> static constexpr auto nb_observed_dispatch = dispatch;
++#endif
+ 
+ /// Maximum number of arguments supported by 'nb_vectorcall_simple'
+ #define NB_MAXARGS_SIMPLE 8
+@@ -343,14 +348,14 @@
+ 
+     PyObject* (*vectorcall)(PyObject *, PyObject * const*, size_t, PyObject *);
+     if (complex_call) {
+-        vectorcall = nb_func_vectorcall_complex;
++        vectorcall = nb_observed_dispatch<nb_func_vectorcall_complex>;
+     } else {
+         if (f->nargs == 0 && !prev_overloads)
+-            vectorcall = nb_func_vectorcall_simple_0;
++            vectorcall = nb_observed_dispatch<nb_func_vectorcall_simple_0>;
+         else if (f->nargs == 1 && !prev_overloads)
+-            vectorcall = nb_func_vectorcall_simple_1;
++            vectorcall = nb_observed_dispatch<nb_func_vectorcall_simple_1>;
+         else
+-            vectorcall = nb_func_vectorcall_simple;
++            vectorcall = nb_observed_dispatch<nb_func_vectorcall_simple>;
+     }
+     func->vectorcall = vectorcall;
+ 
+@@ -1362,6 +1367,9 @@
+         (f->flags & (uint32_t) func_flags::has_name)) {
+         PyObject *scope_name = PyObject_GetAttrString(f->scope, "__qualname__");
+         if (scope_name) {
++#if defined(NB_CALL_OBSERVER_HEADER)
++            object scope_name_owner = steal<object>(scope_name);
++#endif
+             return PyUnicode_FromFormat("%U.%s", scope_name, f->name);
+         } else {
+             PyErr_Clear();

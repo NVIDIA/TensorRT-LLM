@@ -1059,8 +1059,8 @@ def minimax_m3_sparse_attn_decode(
     nvfp4_args = (k_block_scale, v_block_scale, k_global_scale, v_global_scale)
     kv_nvfp4 = any(arg is not None for arg in nvfp4_args)
     scale_cols = head_dim // NVFP4_SF_VEC_SIZE
+    capability = torch.cuda.get_device_capability(q.device) if kv_nvfp4 else None
     if kv_nvfp4:
-        capability = torch.cuda.get_device_capability(q.device)
         if capability not in _SM100F_CAPABILITIES:
             raise NotImplementedError(
                 "MiniMax-M3 NVFP4 sparse decode requires SM100/SM103/SM107; "

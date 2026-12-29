@@ -32,17 +32,16 @@ from pathlib import Path
 
 import click
 
+from cbts.blocks import PACKAGE_SANITY_MARKER
+from cbts.coverage.selection.touch_db import stage_family
 from cbts.rules.base import format_reason
 
 logger = logging.getLogger("report_cbts_decision")
 
 
 _MULTI_GPU_RE = re.compile(r"\d+_GPUs")
-_STAGE_SHARD_SUFFIX_RE = re.compile(r"-\d+$")
 _ON_DEMAND_MARKER = "-OnDemand-"
 _POST_MERGE_MARKER = "Post-Merge"
-_PERF_SANITY_MARKER = "PerfSanity"
-_PACKAGE_SANITY_MARKER = "PackageSanityCheck"
 
 
 def _is_multi_gpu_stage(name: str) -> bool:
@@ -58,7 +57,7 @@ def _multi_gpu_scheduled(
 
 def _stage_group(name: str) -> str:
     """Strip the trailing pytest-split shard id from a stage name."""
-    return _STAGE_SHARD_SUFFIX_RE.sub("", name)
+    return stage_family(name)
 
 
 def _is_scheduled_stage(name: str, status: str, multi_gpu_scheduled: bool) -> bool:
@@ -99,10 +98,9 @@ def _case_counts(
     the same YAML entries once per shard would over-weight highly sharded
     platforms in both the numerator and denominator.
 
-    PerfSanity and PackageSanityCheck stages can be force-kept even when they
-    are not in affected_stages. Coverage selection can similarly request that
-    baseline multi-GPU stages be re-added; all such stages use their full
-    counts in the numerator.
+    PackageSanityCheck can be force-kept even when absent from affected_stages.
+    Coverage selection can also retain baseline multi-GPU stages. Both use
+    their full case counts in the numerator.
 
     Only meaningful when CBTS ran; returns (0, 0) otherwise or on any failure
     so the record still posts.
@@ -112,9 +110,11 @@ def _case_counts(
     multi_gpu_scheduled = status == "post_merge" or multi_gpu_scheduled
     try:
         root = Path(repo_root)
-        from cbts.blocks import YAMLIndex, block_matches_stage, parse_stages_from_groovy
+        from cbts.blocks import YAMLIndex, block_matches_stage, parse_stages
 
-        stages = parse_stages_from_groovy(root / "jenkins/L0_Test.groovy", include_post_merge=True)
+        stages = parse_stages(
+            root / "jenkins/scripts/test_stage_configs.json", include_post_merge=True
+        )
         index = YAMLIndex.load(root / "tests/integration/test_lists/test-db")
         by_stem: dict[str, list] = {}
         for b in index.blocks:
@@ -139,13 +139,7 @@ def _case_counts(
         force_kept_groups: set[str] = set()
         if decision.get("sanity_required", True):
             force_kept_groups.update(
-                group for group in scheduled_groups if _PACKAGE_SANITY_MARKER in group
-            )
-        if decision.get("perfsanity_required", True):
-            force_kept_groups.update(
-                group
-                for group in scheduled_groups
-                if _PERF_SANITY_MARKER in group and _POST_MERGE_MARKER not in group
+                group for group in scheduled_groups if PACKAGE_SANITY_MARKER in group
             )
         if decision.get("enable_multi_gpu", False) and multi_gpu_scheduled:
             force_kept_groups.update(
@@ -190,6 +184,7 @@ def build_document(
 ) -> dict:
     """Build the typed OpenSearch doc (field prefixes: s_=str, l_=int, d_=float, flat_=dict)."""
     scope = decision.get("scope")
+    dedup = decision.get("coverage_dedup") or {}
     multi_gpu_scheduled = _multi_gpu_scheduled(
         status, multi_gpu_required, multi_gpu_label_gate_open
     )
@@ -244,6 +239,8 @@ def build_document(
         # A coverage decision may be evaluated in shadow mode without changing
         # the stages or test DB used by this CI run.
         "b_cbts_applied": cbts_applied,
+        "b_gpu_dedup_applied": cbts_applied and bool(dedup.get("applied")),
+        "l_gpu_dedup_removed": int(dedup.get("removed_cases") or 0) if cbts_applied else 0,
         "b_coverage_pilot_eligible": coverage_pilot_eligible,
         "flat_detail": {
             "hit_stages": affected,

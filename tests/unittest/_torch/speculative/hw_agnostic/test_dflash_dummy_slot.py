@@ -63,6 +63,8 @@ def _prepare(worker, request_ids, num_generations):
         request_ids=request_ids,
         num_generations=num_generations,
         batch_indices_cuda=torch.zeros(8, dtype=torch.int, device="cuda"),
+        is_cuda_graph=False,
+        is_warmup=False,
         _dflash_worker=worker,
     )
     meta._batch_indices_buffer = DeviceCopyBuffer(meta.batch_indices_cuda)
@@ -108,6 +110,7 @@ def test_dummy_slot_reset_replays_in_a_cuda_graph():
 
 def test_prepare_resets_only_evicted_slots():
     worker = _worker([40, 300, 7, 0, 96])
+    worker._managed_cache_bindings = {rid: object() for rid in (11, 12, 13)}
     written = []
     write = worker._write_ctx_len
 
@@ -121,3 +124,4 @@ def test_prepare_resets_only_evicted_slots():
     assert written == [{}, {1: 0}]
     assert worker._ctx_len.tolist() == [40, 0, 7, 0, 96]
     assert 1 in worker._free_slots and 12 not in worker._req_to_slot
+    assert set(worker._managed_cache_bindings) == {11, 13}

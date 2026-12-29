@@ -82,6 +82,16 @@ class MapperKind(IntEnum):
 
 
 @dataclass(frozen=True)
+class DisaggDraftLayout:
+    """Physical layout of the drafter's independent, head-sharded KV buffers."""
+
+    layer_ids: frozenset[int]
+    num_kv_heads: int
+    window_size: int
+    pages_per_block: int
+
+
+@dataclass(frozen=True)
 class RoleLayout:
     """Resharding geometry a cache manager declares for one role.
 
@@ -116,6 +126,9 @@ class PhysicalPool:
     num_slots: int
     slot_stride_bytes: Optional[int] = None
     memory_type: Literal["VRAM", "DRAM"] = "VRAM"
+    # Byte ranges relative to base_address that are backed by memory; None when the whole
+    # extent is. A localized KV pool maps each locality domain's chunks at distinct offsets.
+    mapped_ranges: Optional[Tuple[Tuple[int, int], ...]] = None
 
     def __post_init__(self) -> None:
         if self.memory_type not in ("VRAM", "DRAM"):
@@ -126,13 +139,16 @@ class PhysicalPool:
             raise ValueError("slot_stride_bytes must be greater than or equal to slot_bytes")
 
     def to_dict(self) -> dict:
-        return {
+        result = {
             "base_address": int(self.base_address),
             "slot_bytes": int(self.slot_bytes),
             "num_slots": int(self.num_slots),
             "slot_stride_bytes": int(self.slot_stride_bytes),
             "memory_type": self.memory_type,
         }
+        if self.mapped_ranges is not None:
+            result["mapped_ranges"] = [list(bounds) for bounds in self.mapped_ranges]
+        return result
 
     @staticmethod
     def from_dict(data: dict) -> "PhysicalPool":
@@ -146,6 +162,11 @@ class PhysicalPool:
                 else None
             ),
             memory_type=data.get("memory_type", "VRAM"),
+            mapped_ranges=(
+                tuple((int(start), int(end)) for start, end in data["mapped_ranges"])
+                if data.get("mapped_ranges") is not None
+                else None
+            ),
         )
 
 
@@ -328,9 +349,20 @@ class AttentionLayerGroup(LayerGroup):
 
     kv_head_num_per_rank: int = 0
     sliding_window_size: Optional[int] = None
+    # A standalone draft head owns the whole retained window, including under CP.
+    cp_as_tp: bool = False
+    total_kv_head_num: Optional[int] = None
+    draft_window_size: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        if self.cp_as_tp:
+            if self.draft_window_size is None or self.draft_window_size <= 0:
+                raise ValueError("Standalone draft KV requires a positive history window")
+            if self.total_kv_head_num is None or self.total_kv_head_num <= 0:
+                raise ValueError("Standalone draft KV requires a positive global head count")
 
     def to_dict(self) -> dict:
-        return {
+        data = {
             "kind": int(self.kind),
             "pool_group_idx": int(self.pool_group_idx),
             "kv_head_num_per_rank": int(self.kv_head_num_per_rank),
@@ -338,6 +370,13 @@ class AttentionLayerGroup(LayerGroup):
             "local_layers": [ll.to_dict() for ll in self.local_layers],
             "pool_views": [pv.to_dict() for pv in self.pool_views],
         }
+        if self.cp_as_tp:
+            data.update(
+                cp_as_tp=True,
+                total_kv_head_num=self.total_kv_head_num,
+                draft_window_size=self.draft_window_size,
+            )
+        return data
 
     @classmethod
     def from_dict(cls, data: dict) -> "AttentionLayerGroup":
@@ -347,6 +386,9 @@ class AttentionLayerGroup(LayerGroup):
             pool_views=[PoolView.from_dict(pv) for pv in data.get("pool_views", [])],
             kv_head_num_per_rank=int(data["kv_head_num_per_rank"]),
             sliding_window_size=data.get("sliding_window_size"),
+            cp_as_tp=bool(data.get("cp_as_tp", False)),
+            total_kv_head_num=data.get("total_kv_head_num"),
+            draft_window_size=data.get("draft_window_size"),
         )
 
 

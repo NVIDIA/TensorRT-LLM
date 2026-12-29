@@ -98,13 +98,15 @@ class KvLoadTracker:
         self.idle_sampled = not active_requests
         sample = self.sample(capacity, force=force)
         if not attention_dp:
-            self.record_local(sample)
+            self.record_local(sample, running_requests=len(active_requests))
         return sample
 
-    def record_local(self, sample: RankKvLoad | dict) -> None:
-        if sample and self.rank_timestamps != ((sample["timestampUnixNanos"], 0),):
-            self.rank_timestamps = ((sample["timestampUnixNanos"], 0),)
-            self.snapshot = aggregate_load([sample])
+    def record_local(self, sample: RankKvLoad | dict, running_requests: int = 0) -> None:
+        if sample:
+            key = ((sample["timestampUnixNanos"], running_requests),)
+            if self.rank_timestamps != key:
+                self.rank_timestamps = key
+                self.snapshot = aggregate_load([{**sample, "runningRequests": running_requests}])
 
     def record_rank_states(self, states) -> None:
         """Publish a new ADP snapshot when blocks or active counts change."""

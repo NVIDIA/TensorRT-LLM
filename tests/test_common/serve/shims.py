@@ -96,20 +96,19 @@ def check_identity(rows: Sequence[ShimRow]) -> List[str]:
 
 _IMPORT_WARNING = re.compile(
     r"^(?P<module>[A-Za-z0-9_.]+) has moved to (?P<location>[A-Za-z0-9_.]+) "
-    r"and will be removed in (?P<release>\S+?)\.$"
+    r"and will be removed in (?P<release>.+?)\.$"
 )
 _READ_WARNING = re.compile(
     r"^(?P<module>[A-Za-z0-9_.]+)\.(?P<name>[A-Za-z0-9_]+) has moved to "
-    r"(?P<location>[A-Za-z0-9_.]+) and will be removed in (?P<release>\S+?)\.$"
+    r"(?P<location>[A-Za-z0-9_.]+) and will be removed in (?P<release>.+?)\.$"
 )
 
 
 def _matching_warnings(caught, prefix: str) -> List[str]:
     """Messages of the FutureWarnings that start with ``prefix``.
 
-    Filtering by message, as ``tests/unittest/_torch/peft/test_shim_peft.py``
-    does, also drops the warning of a parent shim package that a fresh import of
-    one of its submodules emits.
+    Filtering by message also drops the warning of a parent shim package that a
+    fresh import of one of its submodules emits.
     """
     return [
         str(record.message)

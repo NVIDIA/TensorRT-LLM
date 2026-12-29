@@ -91,7 +91,8 @@ class TestSpecRecomputeClaimLimit:
 class _V1Req:
     """The slice of LlmRequest that _maybe_rewind_reused_context touches."""
 
-    def __init__(self, prompt_len, prepopulated):
+    def __init__(self, prompt_len, prepopulated, context_only=False):
+        self.is_context_only_request = context_only
         self.prompt_len = prompt_len
         self.prepopulated_prompt_len = prepopulated
         self.context_current_position = prepopulated
@@ -133,6 +134,13 @@ class TestV1RewindReusedContext:
         # explicitly.
         assert req.context_current_position == 0
         assert req.context_chunk_size == 16
+
+    @pytest.mark.parametrize("tail", [4, -1])
+    def test_a_context_only_request_is_not_rewound(self, tail):
+        req = _V1Req(prompt_len=16, prepopulated=16, context_only=True)
+        _rewind([req], tail=tail)
+        assert req.setter_calls == []
+        assert req.context_chunk_size == 0
 
     def test_a_hit_already_leaving_the_tail_uncached_is_untouched(self):
         req = _V1Req(prompt_len=16, prepopulated=4)
@@ -197,6 +205,7 @@ class _ConnectorReq:
         self.py_request_id = 1
         self.prompt_len = prompt_len
         self.is_dummy = False
+        self.is_context_only_request = False
         self.is_first_context_chunk = True
         self.py_connector_allocation_reported = False
         self.py_connector_served_position = 0
@@ -216,10 +225,18 @@ class _ConnectorReq:
             self.context_current_position = value
 
 
-def _reserve(req, *, local_end, offered_end, tail, tokens_per_block=4):
+def _reserve(
+    req: _ConnectorReq,
+    *,
+    local_end: int,
+    offered_end: int,
+    tail: int,
+    tokens_per_block: int = 4,
+) -> Mock:
     connector = Mock()
     connector.should_add_sequence.return_value = True
     connector.reserve_prefix.return_value = SimpleNamespace(end=offered_end)
+    connector.get_prefix_reservation.return_value = None
     connector.trim_prefix_reservation.side_effect = lambda req, start, end: SimpleNamespace(end=end)
     mgr = Mock()
     mgr._connector_reservations_enabled.return_value = True
@@ -227,8 +244,13 @@ def _reserve(req, *, local_end, offered_end, tail, tokens_per_block=4):
     mgr.kv_connector_manager = connector
     mgr.kv_cache_map = {req.py_request_id: SimpleNamespace(num_committed_tokens=local_end)}
     mgr.tokens_per_block = tokens_per_block
+    mgr.reuse_match_backoff = 0
+    mgr._connector_safe_prefix_end = KVCacheManagerV2._connector_safe_prefix_end.__get__(mgr)
     mgr._spec_recompute_tail = tail
     mgr.is_draft = False
+    mgr.context_reuse_claim_limit.side_effect = (
+        lambda r: KVCacheManagerV2.context_reuse_claim_limit(mgr, r)
+    )
     KVCacheManagerV2._prepare_connector_prefix_reservation(mgr, req)
     return connector
 
@@ -273,3 +295,60 @@ class TestConnectorReservationRecomputeCap:
         connector = _reserve(req, local_end=8, offered_end=32, tail=0)
         connector.trim_prefix_reservation.assert_called_once_with(req, 8, 32)
         assert req.context_current_position == 32
+
+
+class TestPromptLogprobsReuseClaimLimit:
+    """Requests returning prompt logprobs must score every prompt token in a
+    forward pass, so their reuse claim is capped to 0 regardless of spec tail
+    or disaggregated context-only mode. Plain return_context_logits requests
+    without prompt_logprobs keep normal prefix reuse."""
+
+    def _mgr(self, *, tail=0, shared_draft_block_width=0, is_draft=False):
+        return SimpleNamespace(
+            _spec_recompute_tail=tail,
+            _shared_draft_block_width=shared_draft_block_width,
+            tokens_per_block=4,
+            is_draft=is_draft,
+        )
+
+    @pytest.mark.parametrize("prompt_logprobs", [0, 2, True, False])
+    @pytest.mark.parametrize("is_context_only", [False, True])
+    @pytest.mark.parametrize("is_draft", [False, True])
+    def test_prompt_logprobs_caps_claim_to_zero(self, prompt_logprobs, is_context_only, is_draft):
+        mgr = self._mgr(tail=0, is_draft=is_draft)
+        req = SimpleNamespace(
+            prompt_len=32,
+            is_dummy=False,
+            is_context_only_request=is_context_only,
+            py_return_context_logits=True,
+            py_prompt_logprobs=prompt_logprobs,
+        )
+        assert KVCacheManagerV2.context_reuse_claim_limit(mgr, req) == 0
+
+    def test_dummy_request_is_not_capped_for_prompt_logprobs(self):
+        mgr = self._mgr(tail=0)
+        req = SimpleNamespace(
+            prompt_len=32,
+            is_dummy=True,
+            is_context_only_request=False,
+            py_return_context_logits=True,
+            py_prompt_logprobs=0,
+        )
+        assert KVCacheManagerV2.context_reuse_claim_limit(mgr, req) is None
+
+    @pytest.mark.parametrize("return_context_logits", [False, True])
+    @pytest.mark.parametrize("prompt_logprobs", [None, -1])
+    def test_request_without_prompt_logprobs_keeps_reuse_and_spec_tail(
+        self, return_context_logits, prompt_logprobs
+    ):
+        mgr_no_tail = self._mgr(tail=0)
+        mgr_with_tail = self._mgr(tail=6)
+        req = SimpleNamespace(
+            prompt_len=13,
+            is_dummy=False,
+            is_context_only_request=False,
+            py_return_context_logits=return_context_logits,
+            py_prompt_logprobs=prompt_logprobs,
+        )
+        assert KVCacheManagerV2.context_reuse_claim_limit(mgr_no_tail, req) is None
+        assert KVCacheManagerV2.context_reuse_claim_limit(mgr_with_tail, req) == 4

@@ -6,6 +6,7 @@ import concurrent.futures
 import os
 import threading
 import time
+import traceback
 import uuid
 from datetime import datetime
 from typing import Any, AsyncIterator, Dict, Optional
@@ -15,8 +16,8 @@ import zmq
 from tensorrt_llm._utils import (customized_gc_thresholds, nvtx_mark_debug,
                                  nvtx_range_debug)
 
-from ...llmapi.utils import (AsyncQueue, _SyncQueue, enable_llmapi_debug,
-                             logger_debug)
+from ...llmapi.utils import (AsyncQueue, _SyncQueue, logger_debug,
+                             logger_debug_enabled)
 from ...logger import logger
 from ..ipc import ZeroMqQueue
 from .rpc_common import (RPCCancelled, RPCParams, RPCRequest, RPCResponse,
@@ -117,6 +118,7 @@ class RPCClient:
                                           socket_type=socket_type,
                                           name="rpc_client")
         self._pending_futures = {}
+        self._sending_tasks: set[asyncio.Task[Any]] = set()
         # map request_id to the queue for streaming responses
         self._streaming_queues: Dict[str, AsyncQueue] = {}
         self._streaming_queues_lock = threading.RLock(
@@ -176,7 +178,15 @@ class RPCClient:
         if self._loop and self._loop.is_running():
             try:
 
-                async def cancel_reader_task():
+                async def cancel_reader_task() -> None:
+                    with self._call_lock:
+                        sending = [
+                            task for task in self._sending_tasks
+                            if task.get_loop() is asyncio.get_running_loop()
+                        ]
+                    for task in sending:
+                        task.cancel()
+                    await asyncio.gather(*sending, return_exceptions=True)
                     pending = [
                         future for future, loop in tuple(
                             self._pending_futures.values())
@@ -242,7 +252,7 @@ class RPCClient:
             # put to the sync queue, as the current event loop is
             # different from the one in call_async or call_streaming
             assert isinstance(queue, AsyncQueue)
-            if enable_llmapi_debug() or logger.level == 'debug':
+            if logger_debug_enabled():
                 logger_debug(
                     f"[client] RPC Client putting response to AsyncQueue: status={response.stream_status}, request_id={response.request_id}"
                 )
@@ -274,24 +284,24 @@ class RPCClient:
                     except asyncio.InvalidStateError:
                         # Future was cancelled or completed between the check and set
                         # This is expected in high-load scenarios, just log and continue
-                        if enable_llmapi_debug() or logger.level == 'debug':
+                        if logger_debug_enabled():
                             logger_debug(
                                 f"[client] Future already done for request_id: {response.request_id}, skipping"
                             )
 
-                if enable_llmapi_debug() or logger.level == 'debug':
+                if logger_debug_enabled():
                     if response.error is None:
                         logger_debug(
                             f"[client] Setting result for request_id: {response.request_id}"
                         )
                     else:
                         logger_debug(
-                            f"[client] Setting exception for request_id: {response.request_id}, error: {response.error}"
+                            f"[client] Setting exception for request_id: {response.request_id}"
                         )
 
                 target_loop.call_soon_threadsafe(safe_set_result)
         else:
-            if enable_llmapi_debug() or logger.level == 'debug':
+            if logger_debug_enabled():
                 logger_debug(
                     f"[client] No future found for request_id: {response.request_id}"
                 )
@@ -371,9 +381,10 @@ class RPCClient:
                                           category="RPC"):
                         try:
                             response = await self._wait_for_response()
-                            logger_debug(
-                                f"[client] [{datetime.now().isoformat()}] Received response: {response}"
-                            )
+                            if logger_debug_enabled():
+                                logger_debug(
+                                    f"[client] [{datetime.now().isoformat()}] Received response: {response}"
+                                )
 
                             nvtx_mark_debug(
                                 f"RPC.response.{'streaming' if response.is_streaming else 'sync'}",
@@ -382,7 +393,7 @@ class RPCClient:
 
                             # Optimize: Check debug flag before expensive string operations
                             # This avoids holding GIL for f-string evaluation when debug is disabled
-                            if enable_llmapi_debug() or logger.level == 'debug':
+                            if logger_debug_enabled():
                                 logger_debug(
                                     f"[client] [{datetime.now().isoformat()}] RPC Client received response: request_id={response.request_id}, "
                                     f"is_streaming={response.is_streaming}, "
@@ -402,8 +413,8 @@ class RPCClient:
                             raise
                         except Exception as e:
                             # Log the error but continue reading unless it's a critical error
-                            logger.error(f"Error processing response: {e}",
-                                         exc_info=True)
+                            logger.error(f"Error processing response: {e}\n"
+                                         f"{traceback.format_exc()}")
 
                             # For critical errors, propagate and exit
                             if isinstance(e, (ConnectionError, zmq.ZMQError)):
@@ -461,7 +472,7 @@ class RPCClient:
         Returns:
             The result of the remote method call
         """
-        if enable_llmapi_debug() or logger.level == 'debug':
+        if logger_debug_enabled():
             logger_debug(
                 f"[client] [{datetime.now().isoformat()}] RPC client calling method: {method_name}"
             )
@@ -482,38 +493,55 @@ class RPCClient:
                              kwargs=kwargs,
                              need_response=need_response,
                              timeout=timeout)
-        await self._client_socket.put_async(request)
-        logger_debug(f"[client] RPC Client sent request: {request}")
-
+        loop = asyncio.get_running_loop()
+        task = asyncio.current_task()
+        assert task is not None
+        future = None
         with self._call_lock:
             if self._closed:
                 raise RPCCancelled("RPC client closed")
-            if not need_response:
-                return None
-            loop = asyncio.get_running_loop()
-            future = loop.create_future()
-            self._pending_futures[request_id] = (future, loop)
+            # Sending can yield to the response reader. Publish the receiver
+            # before the request can reach the server.
+            if need_response:
+                future = loop.create_future()
+                self._pending_futures[request_id] = (future, loop)
+            self._sending_tasks.add(task)
 
         try:
-            # If timeout, the remote call should return a timeout error timely,
-            # so we add 1 second to the timeout to ensure the client can get
-            # that result.
-            if timeout is None:
-                res = await future
-            else:
-                # Add 1 second to the timeout to ensure the client can get
-                res = await asyncio.wait_for(future, timeout)
-            return res
-        except RPCCancelled:
-            self._server_stopped = True
-            raise
-        except asyncio.TimeoutError:
-            raise RPCTimeout(
-                f"Request '{method_name}' timed out after {timeout}s")
-        except Exception as e:
-            raise e
+            try:
+                await self._client_socket.put_async(request)
+            except asyncio.CancelledError:
+                if self._closed:
+                    raise RPCCancelled("RPC client closed") from None
+                raise
+            finally:
+                with self._call_lock:
+                    self._sending_tasks.discard(task)
+            if logger_debug_enabled():
+                logger_debug(f"[client] RPC Client sent request: {request}")
+            with self._call_lock:
+                if self._closed:
+                    raise RPCCancelled("RPC client closed")
+            if not need_response:
+                return None
+            assert future is not None
+            try:
+                if timeout is None:
+                    return await future
+                return await asyncio.wait_for(future, timeout)
+            except RPCCancelled:
+                self._server_stopped = True
+                raise
+            except asyncio.TimeoutError:
+                raise RPCTimeout(
+                    f"Request '{method_name}' timed out after {timeout}s")
         finally:
             self._pending_futures.pop(request_id, None)
+            if future is not None:
+                future.cancel()
+                if not future.cancelled():
+                    # A remote error may arrive before a failed or cancelled send.
+                    future.exception()
 
     def _ensure_event_loop(self):
         """Create and start the background event loop.
@@ -540,7 +568,7 @@ class RPCClient:
 
     def _call_sync(self, method_name, *args, **kwargs):
         """Synchronous version of RPC call."""
-        if enable_llmapi_debug() or logger.level == 'debug':
+        if logger_debug_enabled():
             logger_debug(f"[client] RPC Client calling method: {method_name}")
         nvtx_mark_debug(f"RPC.sync.{method_name}",
                         color="green",
@@ -654,7 +682,7 @@ class RPCClient:
                     response = await asyncio.wait_for(queue.get(),
                                                       timeout=timeout)
 
-                if enable_llmapi_debug() or logger.level == 'debug':
+                if logger_debug_enabled():
                     logger_debug(
                         f"[client] [{datetime.now().isoformat()}] RPC Client _call_streaming received [{response.stream_status}] response",
                         color="green")
@@ -708,11 +736,11 @@ class RPCClient:
                         chunk_index=0,
                         stream_status='error',
                     ))
-            except Exception as e:
+            except Exception:
                 # Best-effort; log and continue
-                if enable_llmapi_debug() or logger.level == 'debug':
+                if logger_debug_enabled():
                     logger_debug(
-                        f"[client] [{datetime.now().isoformat()}] Failed to broadcast streaming error for {request_id}: {e}"
+                        f"[client] [{datetime.now().isoformat()}] Failed to broadcast streaming error for {request_id}"
                     )
 
     def get_server_attr(self, name: str):

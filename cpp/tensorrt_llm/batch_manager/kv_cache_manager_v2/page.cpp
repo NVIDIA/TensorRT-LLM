@@ -20,13 +20,22 @@
 #include "kv_cache_manager_v2/exceptions.h"
 #include "kv_cache_manager_v2/kvCache.h"        // for KvCache
 #include "kv_cache_manager_v2/storageManager.h" // for StorageManager
+#include "kv_cache_manager_v2/utils/prefetch.h"
 
 #include "tensorrt_llm/common/assert.h"
 
-#include <unordered_set>
-
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 {
+
+namespace detail
+{
+std::atomic<size_t> gLiveSlabBytes{0};
+} // namespace detail
+
+size_t liveSlabBytes() noexcept
+{
+    return detail::gLiveSlabBytes.load(std::memory_order_relaxed);
+}
 
 // ---------------------------------------------------------------------------
 // Page
@@ -56,6 +65,7 @@ Page::~Page()
                 "Page destroyed while still held or scheduled for eviction");
             if (hasValidSlot())
             {
+                manager->onPageDestroyed(*this);
                 Slot s;
                 s.setSlotId(slotId());
                 s.readyEvent = std::move(readyEvent);
@@ -63,6 +73,11 @@ Page::~Page()
                 manager->releaseSlot(lifeCycle, cacheLevel, std::move(s));
             }
         });
+}
+
+std::optional<LocalityDomainId> Page::localityDomainId() const
+{
+    return hasValidSlot() ? manager->localityDomainOf(cacheLevel, lifeCycle, slotId()) : std::nullopt;
 }
 
 PageStatus Page::status() const noexcept
@@ -75,7 +90,7 @@ PageStatus Page::status() const noexcept
     return PageStatus::LOCKED;
 }
 
-SharedPtr<PageHolder> Page::hold()
+SharedPtr<PageHolder> Page::hold(PageSlab* slab)
 {
     // Return existing holder if any.
     auto h = holder.lock();
@@ -83,7 +98,7 @@ SharedPtr<PageHolder> Page::hold()
         return h;
 
     auto self = sharedFromThis();
-    h = makeShared<PageHolder>(self);
+    h = slab ? slab->makeShared<PageHolder>(self) : makeShared<PageHolder>(self);
     holder = h;
 
     // If we were scheduled for eviction but are no longer evictable (just got held), remove.
@@ -127,9 +142,10 @@ FuncGuard<std::function<void()>> Page::borrowRetentionForCopy()
     return guard;
 }
 
-SharedPageLock Page::lock(KvCache& kvCache, BeamIndex beamIndex, BlockOrdinal ordinal, LifeCycleId lc, bool skipWait)
+SharedPageLock Page::lock(
+    KvCache& kvCache, BeamIndex beamIndex, BlockOrdinal ordinal, LifeCycleId lc, bool skipWait, PageSlab* slab)
 {
-    return hold()->lock(kvCache, beamIndex, ordinal, lc, skipWait);
+    return hold(slab)->lock(kvCache, beamIndex, ordinal, lc, skipWait, slab);
 }
 
 // ---------------------------------------------------------------------------
@@ -147,6 +163,12 @@ CommittedPage::CommittedPage(
 
 CommittedPage::~CommittedPage()
 {
+    // A committed host page leaving outside last-level eviction is handed off while its block link and slot still
+    // hold the data. Like every Block access here, it is skipped once KVCM2 is poisoned.
+    if (cacheLevel != kHotLevel && block != nullptr && hasValidSlot() && !hostDropHandled && manager->hostDropAsync())
+    {
+        KVCM2_POISON_ON_EXCEPT([this]() { manager->handOffDestroyedPage(*this); });
+    }
     if (block != nullptr)
     {
         // unlinkPage nulls storage[lc]->block (i.e. our member), so capture
@@ -222,7 +244,7 @@ UncommittedPage::~UncommittedPage()
 }
 
 SharedPtr<CommittedPage> UncommittedPage::convertToCommitted(
-    SharedPtr<Block> blk, CachedCudaEvent readyEv, int numTokensInBlock)
+    SharedPtr<Block> blk, CachedCudaEvent readyEv, int numTokensInBlock, Page const* retentionSource)
 {
     TLLM_CHECK_DEBUG(!scheduledForEviction());
     // Check before building: replacePage() below drops the superseded page, so a failure
@@ -245,7 +267,7 @@ SharedPtr<CommittedPage> UncommittedPage::convertToCommitted(
     }
     else
     {
-        committed->inheritRetention(*this);
+        committed->inheritRetention(retentionSource != nullptr ? *retentionSource : *this);
     }
     // Move slot id to the committed page; invalidate our slot.
     committed->setSlotId(slotId()); // asserts valid
@@ -308,13 +330,14 @@ PageHolder::~PageHolder()
 }
 
 SharedPageLock PageHolder::lock(
-    KvCache& kvCache, BeamIndex beamIndex, BlockOrdinal ordinal, LifeCycleId lc, bool skipWait)
+    KvCache& kvCache, BeamIndex beamIndex, BlockOrdinal ordinal, LifeCycleId lc, bool skipWait, PageSlab* slab)
 {
     // Create or reuse UniqPageLock.
     auto ul = uniqLock.lock();
     if (!ul)
     {
-        ul = makeShared<UniqPageLock>(sharedFromThis());
+        auto self = sharedFromThis();
+        ul = slab ? slab->makeShared<UniqPageLock>(std::move(self)) : makeShared<UniqPageLock>(std::move(self));
         uniqLock = ul;
     }
 
@@ -373,6 +396,13 @@ UniqPageLock::~UniqPageLock()
 
 void UniqPageLock::notifyFinish(CachedCudaEvent event)
 {
+    // A lone retired event orders nothing; overwriting it keeps a closing request's pages from
+    // growing their lists.
+    if (finishEvents.size() == 1 && finishEvents.front().isClosed())
+    {
+        finishEvents.front() = std::move(event);
+        return;
+    }
     finishEvents.push_back(std::move(event));
     // Avoid unbounded growth for system prompt pages shared by all requests.
     if (finishEvents.size() > 32)
@@ -440,17 +470,71 @@ SharedPtr<Page> const& SharedPageLock::page() const
     return mUniqLock->page();
 }
 
-SharedPtr<Page> SharedPageLock::unlock()
+SharedPtr<Page> SharedPageLock::unlock(bool keepPageIndex)
 {
     TLLM_CHECK_DEBUG(mUniqLock);
 
     // Record finish event from the KvCache stream.
     mUniqLock->notifyFinish(mUser.kvCache->finishEvent());
 
-    releasePageIndex();
+    if (!keepPageIndex)
+    {
+        releasePageIndex();
+    }
     auto p = page(); // copy shared_ptr before reset
     mUniqLock.reset();
     return p;
+}
+
+void SharedPageLock::prefetchForRelease(int stage) const noexcept
+{
+    UniqPageLock const* const ul = mUniqLock.get();
+    if (ul == nullptr)
+    {
+        return;
+    }
+    switch (stage)
+    {
+    case 0: prefetchObject(ul, sizeof(UniqPageLock)); return;
+    case 1:
+        prefetchObject(ul->holder.get());
+        if (isExternalStorage(ul->finishEvents))
+        {
+            prefetchObject(ul->finishEvents.data(), ul->finishEvents.size() * sizeof(CachedCudaEvent));
+        }
+        return;
+    case 2:
+        if (ul->holder)
+        {
+            prefetchObject(ul->holder->page.get(), sizeof(CommittedPage));
+        }
+        for (auto const& event : ul->finishEvents)
+        {
+            event.prefetch();
+        }
+        return;
+    case 3:
+        if (!ul->holder || !ul->holder->page)
+        {
+            return;
+        }
+        ul->holder->page->readyEvent.prefetch();
+        if (ul->holder->page->isCommitted())
+        {
+            prefetchObject(static_cast<CommittedPage const&>(*ul->holder->page).block);
+        }
+        return;
+    case 4:
+        if (ul->holder && ul->holder->page && ul->holder->page->isCommitted())
+        {
+            if (Block const* const block = static_cast<CommittedPage const&>(*ul->holder->page).block)
+            {
+                prefetchObject(block->storage.raw().data());
+            }
+        }
+        return;
+    default: return;
+    }
 }
 
 void SharedPageLock::acquirePageIndex()
@@ -504,16 +588,21 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
     // Every page is locked at the hot level, whatever its pool group is made of. A sparse
     // life cycle's hot pages are host memory, but that is a property of the allocation
     // rather than of the level, so locking does not see it.
-    std::unordered_set<Page*> seen;
+    uint64_t const visit = storeMgr->nextVisitStamp();
     std::vector<SharedPtr<Page>> pages;
     pages.reserve(targets.size());
     for (auto const& target : targets)
     {
         auto const& page = target.page;
-        if (page->status() == PageStatus::LOCKED && page->cacheLevel != kHotLevel)
+        if (page->cacheLevel != kHotLevel && page->status() == PageStatus::LOCKED)
+        {
             throw LogicError("Cannot migrate a page locked by another owner");
-        if (seen.insert(page.get()).second)
+        }
+        if (page->visitStamp != visit)
+        {
+            page->visitStamp = visit;
             pages.push_back(page);
+        }
     }
 
     // Protect every destination group while any group is allocating. On failure,
@@ -540,8 +629,9 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
         for (auto const& page : pages)
             if (page->cacheLevel != kHotLevel)
                 ++requirements[storeMgr->getPoolGroupIndex(kHotLevel, page->lifeCycle)];
-        storeMgr->prepareFreeSlots(kHotLevel, requirements, migrationRecorder, dropRecorder);
-        storeMgr->batchedMigrate(kHotLevel, pages, migrationRecorder);
+        storeMgr->prepareFreeSlots(
+            kHotLevel, requirements, migrationRecorder, dropRecorder, kvCache.localityDomainId());
+        storeMgr->batchedMigrate(kHotLevel, pages, migrationRecorder, kvCache.localityDomainId());
     }
 
     // Wait for all ready events on KvCache's stream (deduplicated).
