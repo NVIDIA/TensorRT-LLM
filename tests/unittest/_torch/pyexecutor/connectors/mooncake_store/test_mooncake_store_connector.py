@@ -3561,26 +3561,26 @@ def test_pages_refused_for_full_owner_staging_are_read_again(monkeypatch) -> Non
     together (-10, before any transfer): they are read again in smaller gets, the
     last page by page, and land as single-page reads would; a page still refused
     is a clean miss."""
-    monkeypatch.setattr(worker_module, "OWNER_STAGING_RETRY_DELAYS_S", (0.0, 0.0, 0.0))
-    owner = {**dict.fromkeys("abcd", "A"), **dict.fromkeys("ef", "B"), "x": "X"}
+    monkeypatch.setattr(worker_module, "OWNER_STAGING_RETRY_DELAYS_S", (0.0, 0.0))
+    owner = {**dict.fromkeys("abcd", "A"), **dict.fromkeys("ef", "B"), "x": "X", "y": "Y"}
     memory, calls = {}, []
 
-    def get(keys, addresses, sizes, *flags):  # an owner stages two pages, X none
+    def get(keys, addresses, sizes, *flags):  # an owner stages two pages, Y one, X none
         calls.append("".join(keys))
         assert flags == (True,)
         load = [owner[key] for key in keys]
-        fits = [o != "X" and load.count(o) <= 2 for o in load]
+        fits = [o != "X" and load.count(o) <= 2 and (o != "Y" or len(keys) == 1) for o in load]
         memory.update((a[0], f"kv-{k}") for k, a, ok in zip(keys, addresses, fits) if ok)
         return [16 if ok else -10 for ok in fits]
 
     worker = object.__new__(MooncakeStoreConnectorWorker)
     worker._store = SimpleNamespace(batch_get_into_multi_buffers=get)
     results, store_calls = worker._get_with_staging_retry(
-        (list("abcdefx"), [[i] for i in range(7)], [[16]] * 7, True)
+        (list("abcdefxy"), [[i] for i in range(8)], [[16]] * 8, True)
     )
-    assert results == [16] * 6 + [-10] and store_calls == len(calls)
-    assert memory == {i: f"kv-{key}" for i, key in enumerate("abcdef")}
-    assert calls == ["abcdefx", "abc", "dx", "ab", "cx", "x"]
+    assert results == [16] * 6 + [-10, 16] and store_calls == len(calls)
+    assert memory == {i: f"kv-{key}" for i, key in enumerate("abcdefxy") if key != "x"}
+    assert calls == ["abcdefxy", "abc", "dxy", "a", "b", "c", "x", "y"]
     assert worker_module._OWNER_STAGING_FULL in worker_module._QUIESCENT_GET_FAILURES
 
 
