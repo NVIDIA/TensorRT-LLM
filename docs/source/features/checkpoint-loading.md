@@ -415,11 +415,13 @@ options to speed up weight loading via efficient streaming from storage.
   each rank reads only the tensors that it loads.
 - `prefetch`: It reads the checkpoint files into the OS page cache, and then
   loads the weights as `native` does. The ranks of a node read different files
-  at the same time. It reads the files only when they fit in the available
-  host memory, minus some headroom, and `TLLM_OVERRIDE_LAYER_NUM` is not set.
-  Otherwise it loads the weights as `native` does. If a rank cannot read its
-  files, the load continues, and the model reads those files on demand. The
-  page cache of the read files stays until the model has copied the weights.
+  at the same time. Without MPI, as under Ray, each process reads all the
+  files. It reads the files only when they fit in the available host memory,
+  minus some headroom, and `TLLM_OVERRIDE_LAYER_NUM` is not set. The ranks of
+  a node must also find the same files. Otherwise it loads the weights as
+  `native` does. If a rank cannot read its files, the load continues, and the
+  model reads those files on demand. The page cache of the read files stays
+  until the model has copied the weights.
 - `read_ahead`: It divides the checkpoint files into pieces and
   reads each piece into the OS page cache while copying tensors to GPU at the
   same time. This assumes most tensors being copied are from the OS page cache.
@@ -454,6 +456,11 @@ options to speed up weight loading via efficient streaming from storage.
   node needs to GPU using NVIDIA DSX AI Factory
   [Model Streamer](https://github.com/dsx-ai-factory/model-streamer). See
   [Model Streamer](#model-streamer) for more details.
+
+GMS loads (`load_format='GMS'`) and MX checkpoints (`checkpoint_format='MX'`)
+use `native` for `auto`, `prefetch` and `read_ahead`. In these loads, some ranks
+do not read the checkpoint files, so they cannot join the collectives of
+`prefetch` and `read_ahead`.
 
 Apart from built-in HF checkpoint and built-in checkpoint loader, to enable
 `read_ahead`, the following must all be true:
@@ -615,8 +622,9 @@ The primary model's finalized policy is also published as
 This detached snapshot is captured after weight-session finalization, before a
 separate draft checkpoint can reuse the loader. It preserves activation even
 when a subsequent advisory read failure makes the effective policy native.
-HF-derived formats such as Mistral and MX also report observed `prefetch` or
+HF-derived formats such as Mistral also report observed `prefetch` or
 `native` disk loads; this does not enable rank-striped read-ahead for those formats.
+MX disk loads report `native`.
 GMS writers using the built-in HF disk path capture the observed policy after
 target materialization, before draft loading; GMS readers remain unknown.
 Unsupported, preloaded, or unobserved paths report an explicit unknown (`null`),

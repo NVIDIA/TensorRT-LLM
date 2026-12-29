@@ -33,10 +33,12 @@ import torch
 import yaml
 from pydantic import AliasChoices, BaseModel, ConfigDict
 from pydantic import Field as PydanticField
-from pydantic import (NonNegativeFloat, NonNegativeInt, PositiveInt,
-                      PrivateAttr, SerializerFunctionWrapHandler, StrictInt,
-                      TypeAdapter, ValidationInfo, field_validator,
+from pydantic import (GetJsonSchemaHandler, NonNegativeFloat, NonNegativeInt,
+                      PositiveInt, PrivateAttr, SerializerFunctionWrapHandler,
+                      StrictInt, TypeAdapter, ValidationInfo, field_validator,
                       model_serializer, model_validator)
+from pydantic.json_schema import JsonSchemaValue
+from pydantic_core import CoreSchema
 from strenum import StrEnum
 from transformers import PreTrainedTokenizerBase
 
@@ -9606,6 +9608,18 @@ class CheckpointIOPolicy(StrEnum):
         if value == "rank_striped_read_ahead":
             return cls.READ_AHEAD
         return None
+
+    @classmethod
+    def __get_pydantic_json_schema__(
+            cls, core_schema: CoreSchema,
+            handler: GetJsonSchemaHandler) -> JsonSchemaValue:
+        """List each value one time. Validation also accepts the other name."""
+        json_schema = handler.resolve_ref_schema(handler(core_schema))
+        values = [policy.value for policy in cls]
+        if handler.mode == "validation":
+            values.append("rank_striped_read_ahead")
+        json_schema["enum"] = values
+        return json_schema
 
 
 class LoadFormat(Enum):

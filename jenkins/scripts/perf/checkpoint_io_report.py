@@ -70,7 +70,9 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[3]
 # The last experiment version that has a `native` arm.
 DEFAULT_EXPERIMENT_VERSION = "checkpoint-io-v5-postmerge-50-auto-50-native"
-POSTMERGE_ASSIGNMENT = "postmerge_build_number"
+# Post-merge assignments: the build number selects the arm (v5), or every
+# startup keeps the default policy (v6).
+POSTMERGE_ASSIGNMENTS = frozenset({"postmerge_build_number", "postmerge_default"})
 RANK_STRIPED_ACTIVATED = "rank_striped_activated"
 NATIVE_CONTROL = "native_control"
 AUTO_FALLBACK = "auto_fallback"
@@ -156,8 +158,8 @@ class Observation:
 
     @property
     def post_merge(self) -> bool:
-        """Whether the build number assigned the arm (the experiment's controlled comparison)."""
-        return self.assignment_source == POSTMERGE_ASSIGNMENT
+        """Whether a post-merge pipeline assigned the policy of this startup."""
+        return self.assignment_source in POSTMERGE_ASSIGNMENTS
 
 
 @dataclass(frozen=True)
@@ -277,7 +279,7 @@ class LoadSplit:
 
 @dataclass(frozen=True)
 class FallbackSummary:
-    """The `auto` startups of one test case, GPU type and role that fell back to native."""
+    """The `auto` startups of one test case, GPU type and role that did not use read-ahead."""
 
     gpu_type: str
     test_case: str
@@ -700,7 +702,7 @@ def _reason_pattern(reason: str) -> str:
 
 
 def summarize_fallbacks(observations: Iterable[Observation]) -> list[FallbackSummary]:
-    """Summarize the `auto` startups that fell back to native, pre- and post-merge."""
+    """Summarize the `auto` startups that did not use read-ahead, pre- and post-merge."""
     groups: dict[tuple[str, str, str], list[Observation]] = defaultdict(list)
     for observation in observations:
         if observation.assigned_arm == "auto":
@@ -880,7 +882,8 @@ def render_report(
         f"- {len(rows)} primary startup rows"
         + (f" created {_iso(min(created))} to {_iso(max(created))} UTC" if created else "")
         + f"; {len({obs.startup_id for obs in post_merge})} post-merge startups from "
-        f"{len({(obs.pipeline, obs.root_build) for obs in post_merge})} root builds of the "
+        f"{len({(obs.pipeline, obs.root_build) for obs in post_merge if obs.root_build >= 0})} "
+        "root builds of the "
         + ", ".join(sorted({obs.pipeline for obs in post_merge}))
         + " pipelines.",
         "- Post-merge observations by classification: "
@@ -981,7 +984,7 @@ def render_report(
             for split in split_by_load(pairs, args.bootstrap, args.seed)
         ),
     )
-    lines += ["## `auto` fallbacks to NATIVE", ""]
+    lines += ["## `auto` startups without read-ahead", ""]
     lines += _table(
         (
             "GPU",

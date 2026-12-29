@@ -233,6 +233,21 @@ def test_rank_striped_checkpoint_io_accepts_best_effort_config(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("mode", "other_names"),
+    [("validation", ["rank_striped_read_ahead"]), ("serialization", [])],
+)
+def test_checkpoint_io_policy_json_schema_lists_each_value_once(
+        mode: str, other_names: list[str]) -> None:
+    # Only the validation schema accepts the other name of read_ahead.
+    schema = TypeAdapter(CheckpointIOPolicy).json_schema(mode=mode)
+    assert schema["enum"] == [
+        "auto", "native", "prefetch", "read_ahead", "model_streamer",
+        *other_names
+    ]
+
+
+@pytest.mark.cpu_only
 def test_MTPDecodingConfig_default_draft_len_is_not_user_set():
     config = MTPDecodingConfig()
 

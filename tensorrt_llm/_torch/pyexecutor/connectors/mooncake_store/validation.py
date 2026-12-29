@@ -216,7 +216,7 @@ def _node_available_memory(ranks_on_node: int) -> Optional[int]:
     The exchange is a collective, so no rank leaves it, and so none mounts its
     segment or pins staging, before every rank has read: a rank that read after
     a peer mounted would otherwise count that segment twice and refuse a
-    deployment its peers accept. `HfWeightLoader._get_local_available_host_memory`
+    deployment its peers accept. `HfWeightLoader._prefetch_checkpoint`
     agrees on its reading the same way. A rank that cannot read makes every rank
     skip the check, as one rank alone would.
 

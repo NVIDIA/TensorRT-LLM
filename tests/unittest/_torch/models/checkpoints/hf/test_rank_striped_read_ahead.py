@@ -478,11 +478,61 @@ def test_mapping_mismatch_coordinates_fallback_before_reader_setup(monkeypatch):
     assert status.selected == "native"
     assert status.effective == "native"
     assert "mapping.world_size" in status.fallback_reason
-    # The fallback load is preparation; without read-ahead there is nothing to finish.
+    # The fallback load is preparation. The exchange of the copy result finishes the session.
     assert status.preparation_seconds > 0
-    assert status.finalization_seconds == 0.0
+    assert status.finalization_seconds > 0
     reader_start.assert_not_called()
     warning.assert_called_once()
+
+
+@pytest.mark.parametrize("failing_rank", [0, 1])
+def test_read_ahead_fallback_exchanges_the_copy_result(
+    monkeypatch: pytest.MonkeyPatch, failing_rank: int
+) -> None:
+    # Without a session, a rank whose copy fails leaves the with-block alone.
+    # The ranks exchange the copy result, so the peer raises too and does not
+    # wait for it in the next collective of the load.
+    peer_messages = iter([None, "RuntimeError: peer copy failure" if failing_rank == 1 else None])
+    sent = []
+
+    class _Communicator:
+        @staticmethod
+        def Get_size():
+            return 2
+
+        @staticmethod
+        def allgather(value):
+            sent.append(value)
+            return [value, next(peer_messages)]
+
+    monkeypatch.setattr(weight_loader_module, "ENABLE_MULTI_DEVICE", True)
+    monkeypatch.setattr(weight_loader_module, "mpi_disabled", lambda: False)
+    monkeypatch.setattr(weight_loader_module, "mpi_comm", _Communicator)
+    loader = _rank_striped_loader()
+    weights = {"weight": object()}
+    monkeypatch.setattr(
+        loader, "_start_rank_striped_read_ahead", mock.Mock(return_value=(weights, None))
+    )
+
+    if failing_rank == 0:
+        expected = pytest.raises(RuntimeError, match="^rank-local copy failure$")
+    else:
+        expected = pytest.raises(
+            RuntimeError,
+            match="^Rank 1 failed during model materialization: RuntimeError: peer copy failure$",
+        )
+    with expected:
+        with loader.open_weight_session(
+            "/unused", mapping=Mapping(world_size=2, tp_size=2)
+        ) as loaded:
+            assert loaded is weights
+            if failing_rank == 0:
+                raise RuntimeError("rank-local copy failure")
+
+    # One exchange checks the mapping, and one exchanges the copy result.
+    copy_message = "RuntimeError: rank-local copy failure" if failing_rank == 0 else None
+    assert sent == [None, copy_message]
+    assert loader.last_checkpoint_io_status.finalization_seconds > 0
 
 
 def test_communicator_failure_does_not_fall_back_locally(monkeypatch):
@@ -542,12 +592,12 @@ def test_mpi_disabled_distributed_fallback_preserves_prefetch(
     reader_start.assert_not_called()
 
 
-def test_collective_prefetch_fallback_failure_escapes_without_cleanup(
+def test_collective_prefetch_fallback_failure_reaches_the_consensus(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     active_communicator = mock.Mock()
     active_communicator.Get_size.return_value = 2
-    active_communicator.allgather.side_effect = lambda value: [value, value]
+    active_communicator.allgather.side_effect = lambda value: [value, None]
     node_communicator = mock.Mock()
     node_communicator.Get_size.return_value = 2
 
@@ -557,7 +607,11 @@ def test_collective_prefetch_fallback_failure_escapes_without_cleanup(
     monkeypatch.setattr(loader, "_load_weights_native", native_load)
     monkeypatch.setattr(weight_loader_module, "close_node_communicator", close_node_communicator)
 
-    with pytest.raises(OSError, match="rank-local prefetch failure"):
+    with pytest.raises(
+        RuntimeError,
+        match="^Rank 0 failed during rank-striped fallback load: "
+        "OSError: rank-local prefetch failure$",
+    ):
         loader._fallback_from_read_ahead(
             "/unused",
             Mapping(world_size=2, tp_size=2),
@@ -571,11 +625,16 @@ def test_collective_prefetch_fallback_failure_escapes_without_cleanup(
     native_load.assert_called_once()
     assert native_load.call_args.kwargs["_local_communicator"] is node_communicator
     assert native_load.call_args.kwargs["_allow_prefetch"] is True
-    assert loader.last_checkpoint_io_status.selected == "prefetch"
-    # The only active consensus happens before the fallback load, while every
-    # rank is still known to be in the same fallback phase.
-    active_communicator.allgather.assert_called_once_with(None)
-    close_node_communicator.assert_not_called()
+    status = loader.last_checkpoint_io_status
+    assert (status.selected, status.effective) == ("prefetch", "none")
+    # The prefetch runs its node collectives on every rank, also after a local
+    # error. So the failure goes to the consensus after the node cleanup.
+    close_node_communicator.assert_called_once_with(node_communicator)
+    assert active_communicator.allgather.call_args_list == [
+        mock.call(None),
+        mock.call("OSError: rank-local prefetch failure"),
+        mock.call(None),
+    ]
 
 
 @pytest.mark.parametrize("requested_policy", ["auto", "read_ahead"])
@@ -1566,12 +1625,14 @@ def _run_real_mpi_scenarios(checkpoint_dir: str, bin_checkpoint_dir: str) -> dic
 
     # auto on NFS: prefetch only when each rank prefers it ("dissent": the last
     # rank is not on NFS), and a rank-local error in the prefetch must not stop
-    # the other rank in a collective of the prefetch. A rank-local error after
-    # the prefetch ("map_error") stops the load on every rank. The prefetch
-    # reads the files that the ranks agreed on, also when the listing of a rank
-    # changes after the agreement ("listing").
+    # the other rank in a collective of the prefetch ("size_error", "read_error",
+    # "thread_error"). A rank-local error before the prefetch ("config_error"),
+    # after it ("map_error") or in the copy ("body_error") stops the load on
+    # every rank. The prefetch reads the files that the ranks agreed on, also
+    # when the listing of a rank changes after the agreement ("listing").
     original_is_nfs_file = weight_loader.is_nfs_file
-    original_getsize = weight_loader.os.path.getsize
+    original_backing_file = weight_loader.HfWeightLoader.__dict__["_backing_file"]
+    original_model_type = weight_loader.HfWeightLoader.__dict__["_checkpoint_model_type"]
     original_prefetch_one_file = weight_loader.HfWeightLoader._prefetch_one_file
     original_map_files = weight_loader.HfWeightLoader._map_safetensors_files
     original_fallback = weight_loader.HfWeightLoader._fallback_from_read_ahead
@@ -1586,18 +1647,21 @@ def _run_real_mpi_scenarios(checkpoint_dir: str, bin_checkpoint_dir: str) -> dic
             "read_error",
             "map_error",
             "listing",
+            "config_error",
+            "thread_error",
+            "body_error",
         ):
             on_nfs = not (scenario == "dissent" and last_rank)
             weight_loader.is_nfs_file = lambda _path, on_nfs=on_nfs: on_nfs
             if scenario == "size_error" and last_rank:
                 failures = [OSError("rank-local stat failure")]
 
-                def fail_getsize(path, failures=failures):
+                def fail_stat(path, failures=failures):
                     if failures:
                         raise failures.pop()
-                    return original_getsize(path)
+                    return original_backing_file.__func__(path)
 
-                weight_loader.os.path.getsize = fail_getsize
+                weight_loader.HfWeightLoader._backing_file = staticmethod(fail_stat)
             if scenario == "read_error" and last_rank:
 
                 def fail_prefetch(_loader, _file_name, _report_progress=None):
@@ -1625,6 +1689,18 @@ def _run_real_mpi_scenarios(checkpoint_dir: str, bin_checkpoint_dir: str) -> dic
                         weight_loader.glob.glob = original_glob
 
                 weight_loader.HfWeightLoader._fallback_from_read_ahead = fallback_without_listing
+            if scenario == "config_error" and last_rank:
+
+                def fail_config(_checkpoint_dir):
+                    raise OSError("rank-local config failure")
+
+                weight_loader.HfWeightLoader._checkpoint_model_type = staticmethod(fail_config)
+            if scenario == "thread_error" and last_rank:
+
+                def fail_thread(_loader, _file_name, _report_progress=None):
+                    raise RuntimeError("rank-local thread failure")
+
+                weight_loader.HfWeightLoader._prefetch_one_file = fail_thread
             nfs_loader = HfWeightLoader(
                 checkpoint_io_policy="read_ahead", requested_checkpoint_io_policy="auto"
             )
@@ -1632,12 +1708,15 @@ def _run_real_mpi_scenarios(checkpoint_dir: str, bin_checkpoint_dir: str) -> dic
             try:
                 with nfs_loader.open_weight_session(checkpoint_dir, mapping=mapping) as nfs_weights:
                     nfs_sum = float(nfs_weights["model.norm.weight"].sum())
+                    if scenario == "body_error" and last_rank:
+                        raise RuntimeError("rank-local body failure")
             except RuntimeError as error:
-                if scenario != "map_error":
+                if scenario not in ("config_error", "map_error", "body_error"):
                     raise
                 nfs_error = str(error)
             finally:
-                weight_loader.os.path.getsize = original_getsize
+                weight_loader.HfWeightLoader._backing_file = original_backing_file
+                weight_loader.HfWeightLoader._checkpoint_model_type = original_model_type
                 weight_loader.HfWeightLoader._prefetch_one_file = original_prefetch_one_file
                 weight_loader.HfWeightLoader._map_safetensors_files = original_map_files
                 weight_loader.HfWeightLoader._fallback_from_read_ahead = original_fallback
@@ -1734,8 +1813,13 @@ def test_real_mpi_success_and_rank_local_failures(tmp_path, mpi_pool_executor):
     assert all(result["read_effective"] == "native" for result in results)
     assert all("rank-local read failure" in result["read_reason"] for result in results)
     assert all(result["read_sum"] == expected_sum for result in results)
-    assert all(result["header_effective"] == "prefetch" for result in results)
+    # The ranks selected different files, so no rank prefetches.
+    assert all(result["header_effective"] == "native" for result in results)
     assert all("rank-local header failure" in result["header_reason"] for result in results)
+    assert all(
+        "local ranks selected different checkpoint files" in result["header_reason"]
+        for result in results
+    )
     assert all(result["header_sum"] == expected_sum for result in results)
     assert {result["rank"]: result["header_read_both_files"] for result in results} == {
         0: False,
@@ -1744,7 +1828,11 @@ def test_real_mpi_success_and_rank_local_failures(tmp_path, mpi_pool_executor):
     nfs_reason = weight_loader_module._AUTO_NFS_PREFETCH_REASON
     for result in results:
         nfs = result["nfs"]
-        loaded = [outcome for scenario, outcome in nfs.items() if scenario != "map_error"]
+        loaded = [
+            outcome
+            for scenario, outcome in nfs.items()
+            if scenario not in ("config_error", "map_error", "body_error")
+        ]
         assert all(
             outcome["sum"] == expected_sum and outcome["error"] is None for outcome in loaded
         )
@@ -1762,6 +1850,20 @@ def test_real_mpi_success_and_rank_local_failures(tmp_path, mpi_pool_executor):
         )
         assert (nfs["map_error"]["effective"], nfs["map_error"]["sum"]) == ("none", None)
         assert nfs["map_error"]["error"] == map_error
+        # A rank-local error before the prefetch joins both of its collectives.
+        # Then the load stops on both ranks.
+        config_error = (
+            "Rank 0 failed during rank-striped fallback load: RuntimeError: Local rank 1 "
+            "failed to prepare the checkpoint prefetch: OSError: rank-local config failure"
+        )
+        assert (nfs["config_error"]["effective"], nfs["config_error"]["sum"]) == ("none", None)
+        assert nfs["config_error"]["error"] == config_error
+        # A rank-local error in the copy stops the load on both ranks. The
+        # failing rank keeps its own error.
+        body_error = "rank-local body failure"
+        if result["rank"] == 0:
+            body_error = f"Rank 1 failed during model materialization: RuntimeError: {body_error}"
+        assert (nfs["body_error"]["sum"], nfs["body_error"]["error"]) == (expected_sum, body_error)
         # A listing that changes after the agreement does not change the files.
         assert nfs["listing"] == nfs["prefetch"]
         # A rank-local error in a load of bin files stops the load on both ranks.
@@ -1775,11 +1877,9 @@ def test_real_mpi_success_and_rank_local_failures(tmp_path, mpi_pool_executor):
         )
         # A rank-local error stops only the prefetch, and both ranks report it.
         for scenario, error in (
-            (
-                "size_error",
-                "cannot read the size of the checkpoint files (rank-local stat failure)",
-            ),
-            ("read_error", "reading the checkpoint files failed (rank-local prefetch failure)"),
+            ("size_error", "cannot read the size of the checkpoint files (OSError)"),
+            ("read_error", "reading the checkpoint files failed (OSError)"),
+            ("thread_error", "reading the checkpoint files failed (RuntimeError)"),
         ):
             outcome = nfs[scenario]
             assert (outcome["selected"], outcome["effective"]) == ("prefetch", "native")

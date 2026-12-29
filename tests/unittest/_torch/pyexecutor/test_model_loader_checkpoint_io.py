@@ -195,8 +195,10 @@ def test_hf_subclass_disk_loads_report_final_policy(
     )
 
     native_load.assert_called_once()
-    # Only `native` reads nothing in advance; the other requests use `prefetch`.
-    selected = "native" if requested == "native" else "prefetch"
+    # MX peers can send the weights to some ranks, which then do not read the
+    # files. So MX always reads with native I/O. For mistral, only `native`
+    # reads nothing in advance; the other requests use `prefetch`.
+    selected = "native" if requested == "native" or checkpoint_format == "MX" else "prefetch"
     assert checkpoint_io_policy == {
         "requested": requested,
         "selected": selected,
@@ -204,8 +206,10 @@ def test_hf_subclass_disk_loads_report_final_policy(
         "effective": selected,
         "fallback_reason": fallback_reason,
     }
-    if requested in ("native", "prefetch"):
+    if requested == "native" or (requested == "prefetch" and checkpoint_format != "MX"):
         assert fallback_reason is None
+    elif checkpoint_format == "MX":
+        assert "checkpoint_format='MX' reads with native I/O" in fallback_reason
     else:
         assert "checkpoint_format='HF'" in fallback_reason
 
@@ -868,8 +872,11 @@ def test_stream_batches_share_one_session(monkeypatch: pytest.MonkeyPatch, use_m
 @pytest.mark.parametrize(
     ("kwargs", "reason"),
     [
-        # An enum format shows its plain value 'MX' in the reason, not the enum repr.
-        ({"checkpoint_format": CheckpointFormat.MX}, "checkpoint_format='HF' (received 'MX')"),
+        # An enum format shows its plain value in the reason, not the enum repr.
+        (
+            {"checkpoint_format": CheckpointFormat.MISTRAL},
+            "checkpoint_format='HF' (received 'mistral')",
+        ),
         ({"load_format": LoadFormat.DUMMY}, "load_format='auto' (received 'DUMMY')"),
         ({"partial_model_loading": True}, "partial model loading"),
     ],
@@ -956,7 +963,7 @@ def test_auto_selects_prefetch_for_incompatible_config_without_warning(
 
     loader = construct_checkpoint_loader(
         None,
-        "MX",
+        CheckpointFormat.MISTRAL,
         checkpoint_io_policy=CheckpointIOPolicy.AUTO,
     )
 

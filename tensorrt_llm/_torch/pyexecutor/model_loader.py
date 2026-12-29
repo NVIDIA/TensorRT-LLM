@@ -674,6 +674,39 @@ def _checkpoint_io_incompatibility_reason(
     return None
 
 
+def _disk_readers_differ_reason(
+    checkpoint_format: CheckpointFormat | str | None,
+    load_format: LoadFormat,
+) -> Optional[str]:
+    """Return why some ranks of a load can skip the checkpoint files, if any.
+
+    The ranks of a node run collectives in ``prefetch`` and ``read_ahead``. A
+    rank that does not read the checkpoint files does not join them.
+    """
+    if load_format == LoadFormat.GMS:
+        return ("load_format='GMS' reads with native I/O: "
+                "GMS readers do not read the checkpoint files")
+    if checkpoint_format == CheckpointFormat.MX:
+        return ("checkpoint_format='MX' reads with native I/O: "
+                "ranks that receive the weights from MX peers do not read "
+                "the checkpoint files")
+    return None
+
+
+def _log_checkpoint_io_fallback(requested_policy: CheckpointIOPolicy,
+                                selected_policy: CheckpointIOPolicy,
+                                reason: str) -> None:
+    """Log a policy that the load selected before it read the checkpoint."""
+    message = ("Checkpoint I/O policy resolved before loading: "
+               f"requested={requested_policy}, "
+               f"selected={selected_policy}, "
+               f"reason={reason}.")
+    if requested_policy == CheckpointIOPolicy.AUTO:
+        logger.info(message)
+    else:
+        logger.warning(message)
+
+
 def _resolve_checkpoint_io_policy(
     checkpoint_loader: Optional[BaseCheckpointLoader],
     checkpoint_format: CheckpointFormat | str | None,
@@ -688,8 +721,17 @@ def _resolve_checkpoint_io_policy(
           handle. Model Streamer has no fallback.
     """
 
-    if requested_policy in (CheckpointIOPolicy.NATIVE,
-                            CheckpointIOPolicy.PREFETCH):
+    if requested_policy == CheckpointIOPolicy.NATIVE:
+        return requested_policy, None
+
+    if requested_policy != CheckpointIOPolicy.MODEL_STREAMER:
+        reason = _disk_readers_differ_reason(checkpoint_format, load_format)
+        if reason is not None:
+            _log_checkpoint_io_fallback(requested_policy,
+                                        CheckpointIOPolicy.NATIVE, reason)
+            return CheckpointIOPolicy.NATIVE, reason
+
+    if requested_policy == CheckpointIOPolicy.PREFETCH:
         return requested_policy, None
 
     # requested_policy can be AUTO, READ_AHEAD or MODEL_STREAMER:
@@ -710,14 +752,8 @@ def _resolve_checkpoint_io_policy(
         return CheckpointIOPolicy.READ_AHEAD, None
 
     # Not compatible: fall back to the prefetch policy.
-    message = ("Checkpoint I/O policy resolved before loading: "
-               f"requested={requested_policy}, "
-               f"selected={CheckpointIOPolicy.PREFETCH}, "
-               f"reason={reason}.")
-    if requested_policy == CheckpointIOPolicy.READ_AHEAD:
-        logger.warning(message)
-    else:
-        logger.info(message)
+    _log_checkpoint_io_fallback(requested_policy, CheckpointIOPolicy.PREFETCH,
+                                reason)
     return CheckpointIOPolicy.PREFETCH, reason
 
 
