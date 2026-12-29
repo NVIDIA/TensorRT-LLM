@@ -14,7 +14,9 @@
 // projection tiles interleaved with the routed tasks. Both write BF16 rows to the caller's buffers through TMA; the
 // routed tasks, the combine and the routed output are unchanged. With kPairReturn the down projection instead stores
 // this rank's rows into its pair partials and the partner's rows into the partner's, before the readiness signal the
-// combine acquires.
+// combine acquires. The counted combine readiness (kCountReady) also runs at 32 ranks, and with more than 256 expert
+// slots (replica slots) the per-slot token counts in shared memory are 16-bit, added through a 32-bit atomic on their
+// word (add_count16).
 #pragma once
 
 #include <deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh>

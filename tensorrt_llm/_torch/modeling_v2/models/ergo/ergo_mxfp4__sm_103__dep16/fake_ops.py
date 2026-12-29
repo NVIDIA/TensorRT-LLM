@@ -13,7 +13,7 @@ from ..fake_ops import (
     routed_experts_with_pair_partials,
 )
 
-# MV2-EXCEPTION(modelcore): the worker runs only the paired kernel. The decode and shared-expert
+# MV2-EXCEPTION(kernel): the worker runs only the paired kernel. The decode and shared-expert
 # kernels stay as the bitwise references of the rank jobs in ops/moe/.
 torch.library.register_fake(f"{namespace_of(__name__)}::decode_expert_layout", expert_layout)
 torch.library.register_fake(f"{namespace_of(__name__)}::decode_experts", routed_experts)
