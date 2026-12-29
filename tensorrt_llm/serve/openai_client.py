@@ -80,7 +80,7 @@ from tensorrt_llm.serve.responses_utils import (
     UCompletionResponseOrGenerator,
     get_steady_clock_now_in_seconds,
 )
-from tensorrt_llm.serve.router import ReservationNotFoundError, Router
+from tensorrt_llm.serve.router import ReservationNotFoundError, Router, UnreservedGenerationServer
 
 # yapf: enable
 
@@ -684,22 +684,28 @@ class OpenAIHttpClient(OpenAIClient):
             pinned_dp = request.disaggregated_params
             if pinned_dp is not None:
                 req_id = pinned_dp.disagg_request_id
-        if self._closing:
-            pending_renew = self._pending_renewals.pop(req_id, None) if req_id is not None else None
-            try:
-                await self._stop_reservation_renewal(pending_renew)
-            finally:
-                await self._finish_request(request, success=False, req_id=req_id)
-            raise RuntimeError("OpenAIHttpClient is shutting down")
-        url_server = self._url_server(server, request)
-        url = f"{_server_base_url(url_server)}/{endpoint}"
-        # The routed server's shared port, used if the affinity port refuses.
-        fallback_url = f"{_server_base_url(server)}/{endpoint}" if url_server != server else None
-        # disaggregated_params is None when conditional_disagg bypasses ctx.
-        _dp = request.disaggregated_params
-        _ctx_rid = _dp.ctx_request_id if _dp is not None else None
-        logger.debug(f"Sending {self._role} request {_ctx_rid} to {url}")
-        self._metrics_collector.total_requests.inc()
+        reserved = not isinstance(server, UnreservedGenerationServer)
+        try:
+            if self._closing:
+                raise RuntimeError("OpenAIHttpClient is shutting down")
+            url_server = self._url_server(server, request)
+            url = f"{_server_base_url(url_server)}/{endpoint}"
+            # The routed server's shared port, used if the affinity port refuses.
+            fallback_url = (
+                f"{_server_base_url(server)}/{endpoint}" if url_server != server else None
+            )
+            # disaggregated_params is None when conditional_disagg bypasses ctx.
+            _dp = request.disaggregated_params
+            _ctx_rid = _dp.ctx_request_id if _dp is not None else None
+            logger.debug(f"Sending {self._role} request {_ctx_rid} to {url}")
+            self._metrics_collector.total_requests.inc()
+        except BaseException:
+            if reserved:
+                try:
+                    await self.stop_reservation_renewal(req_id)
+                finally:
+                    await self._finish_request(request, success=False, req_id=req_id)
+            raise
         if request.stream:
             resp_generator = self._stream_with_cleanup(
                 server,
@@ -716,7 +722,9 @@ class OpenAIHttpClient(OpenAIClient):
             return resp_generator
         success = False
         response = None
-        renew_task = self._pending_renewals.pop(req_id, None) if req_id is not None else None
+        renew_task = (
+            self._pending_renewals.pop(req_id, None) if reserved and req_id is not None else None
+        )
         try:
             async with aclosing(
                 self._post_with_retry(server, url, request, hooks, req_id, fallback_url)
@@ -741,7 +749,11 @@ class OpenAIHttpClient(OpenAIClient):
                 if not success:
                     self._metrics_collector.error_requests.inc()
                 await self._finish_request(
-                    request, success=success, req_id=req_id, turn_completed=turn_completed
+                    request,
+                    success=success,
+                    req_id=req_id,
+                    turn_completed=turn_completed,
+                    reserved=reserved,
                 )
 
     def _sizes_turns(self) -> bool:
@@ -899,10 +911,12 @@ class OpenAIHttpClient(OpenAIClient):
         keep = len(_SSE_DONE_TAIL) - 1
         # Only a router that sizes turns reads how the turn ended.
         turn_scan = _TurnEndScan() if self._sizes_turns() else None
+        reserved = not isinstance(server, UnreservedGenerationServer)
         try:
-            renew_task = self._take_or_start_reservation_renewal(
-                request, req_id, started_at=placement_started_at
-            )
+            if reserved:
+                renew_task = self._take_or_start_reservation_renewal(
+                    request, req_id, started_at=placement_started_at
+                )
             # Consumed by _send_request, before the caller sees this generator.
             yield None
             async with aclosing(
@@ -929,7 +943,11 @@ class OpenAIHttpClient(OpenAIClient):
                 if not success:
                     self._metrics_collector.error_requests.inc()
                 await self._finish_request(
-                    request, success=success, req_id=req_id, turn_completed=turn_completed
+                    request,
+                    success=success,
+                    req_id=req_id,
+                    turn_completed=turn_completed,
+                    reserved=reserved,
                 )
 
     async def _post_with_retry(
@@ -980,6 +998,7 @@ class OpenAIHttpClient(OpenAIClient):
         # attempt that reaches self._max_retries.
         _TRANSIENT_TCP_BUDGET = 0 if self._no_retry or is_remote_tail_handoff else 5
         loop_max = max(max_retries, _TRANSIENT_TCP_BUDGET) + 1
+        reserved = not isinstance(server, UnreservedGenerationServer)
         # A generation leg takes its prompt KV cache from the context server's
         # send session named by disagg_request_id.
         is_generation_leg = (
@@ -990,7 +1009,7 @@ class OpenAIHttpClient(OpenAIClient):
         affinity_refusals = 0
         for attempt in range(loop_max + (fallback_url is not None)):
             retry = attempt - affinity_refusals
-            if retry > 0:
+            if retry > 0 and reserved:
                 await self._router.renew_request(request, req_id=req_id)
             # A retried request gets a new disagg_request_id so it cannot collide
             # with the abandoned attempt on the worker. A generation leg keeps its
@@ -1181,7 +1200,8 @@ class OpenAIHttpClient(OpenAIClient):
                     f"{self._role} client error to {url}: {safe_error} - retry {retry} of {effective_max}",
                     safe_tb,
                 )
-                await self._router.renew_request(request, req_id=req_id)
+                if reserved:
+                    await self._router.renew_request(request, req_id=req_id)
                 await asyncio.sleep(self._retry_interval_sec)
                 self._metrics_collector.retry_requests.inc()
             except Exception as e:
@@ -1315,8 +1335,12 @@ class OpenAIHttpClient(OpenAIClient):
         success: bool = True,
         req_id: Optional[int] = None,
         turn_completed: Optional[bool] = None,
+        *,
+        reserved: bool = True,
     ) -> None:
         self._metrics_collector.completed_requests.inc()
+        if not reserved:
+            return
         # Only a router that sizes turns takes turn_completed.
         extra = {} if turn_completed is None else {"turn_completed": turn_completed}
         if req_id is None:

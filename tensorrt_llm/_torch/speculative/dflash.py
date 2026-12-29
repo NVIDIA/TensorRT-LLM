@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import os
 import weakref
 from collections import deque
@@ -30,6 +31,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
 from ..attention.backends import AttentionMetadata
+from ..attention.metadata.core import TrtllmCoreMetadata
 from ..modules.logits_processor import LogitsProcessor
 from ..pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from ..pyexecutor.llm_request import ATTENTION_DP_DUMMY_REQUEST_ID
@@ -92,7 +94,8 @@ def host_counted_block_width(attn_metadata) -> Optional[int]:
 _PAGED_ATTENTION_BACKENDS = ("TRTLLM", "FA4")
 
 if TYPE_CHECKING:
-    from ...llmapi.llm_args import DFlashDecodingConfig
+    from ...llmapi.llm_args import DecodingBaseConfig, DFlashDecodingConfig
+    from ..pyexecutor.resource_manager import KVCacheManager
 
 
 def dflash_context_dtype(draft_model: nn.Module) -> torch.dtype:
@@ -584,6 +587,23 @@ def dflash_position_ceiling(max_ctx: int, block_size: int, max_draft_len: int) -
     any config-derived reconstruction drifts from what ctx_len is clamped to.
     """
     return int(max_ctx) + max(int(block_size), int(max_draft_len) + 1)
+
+
+def check_draft_pool_reserve(
+    spec_config: "DecodingBaseConfig",
+    block_width: int,
+    draft_kv_cache_manager: KVCacheManagerV2,
+) -> None:
+    """Check that the unified cache fits all proposals, the bonus token and the next block."""
+    needed = spec_config.max_draft_len + 1 + block_width
+    available = getattr(draft_kv_cache_manager, "_generation_kv_capacity_headroom", None)
+    if available is None or available < needed:
+        raise RuntimeError(
+            f"DFlash: the draft KV cache manager {type(draft_kv_cache_manager).__name__} "
+            f"provides {available} positions of capacity headroom; "
+            f"the drafter's noise block needs {needed}. A shorter allocation writes the "
+            "block through block-table entries the manager never allocated."
+        )
 
 
 def dflash_allocated_ctx_limit(
@@ -1428,7 +1448,15 @@ class DFlashWorker(SpecWorkerBase):
                 f"scales it down linearly too."
             )
 
-    def _managed_ctx_pool(self, draft_kv_cache_manager, L, nkv, hd, dtype, kv_factor=2):
+    def _managed_ctx_pool(
+        self,
+        draft_kv_cache_manager: "KVCacheManager | KVCacheManagerV2 | None",
+        L: int,
+        nkv: int,
+        hd: int,
+        dtype: torch.dtype,
+        kv_factor: int = 2,
+    ) -> list[torch.Tensor] | None:
         """Per-layer views of the draft KV cache manager's pool, or None.
 
         The manager already funds a pool sized from the drafter's own config
@@ -1456,7 +1484,7 @@ class DFlashWorker(SpecWorkerBase):
         if len(layer_ids) != L:
             logger.warning(
                 f"DFlash: KV cache manager exposes {len(layer_ids)} draft layers "
-                f"but the drafter has {L}; using the private ctx arena."
+                f"but the drafter has {L}."
             )
             return None
         self._ctx_layer_ids = layer_ids
@@ -1468,12 +1496,9 @@ class DFlashWorker(SpecWorkerBase):
         expected = (kv_factor, nkv, base.size(-2), hd)
         for i, layer in enumerate(layers):
             if tuple(layer.shape[1:]) != expected or layer.dtype != dtype:
-                # Fall back rather than fail: the private arena is what every
-                # DFlash model shipped with, so an unrecognized pool costs the
-                # old memory footprint, not the run.
                 logger.warning(
                     f"DFlash: draft KV pool layer {i} is {tuple(layer.shape)} / {layer.dtype}, "
-                    f"not {('pages',) + expected} / {dtype}; using the private ctx arena."
+                    f"not {('pages',) + expected} / {dtype}."
                 )
                 return None
         logger.info(
@@ -1933,7 +1958,15 @@ class DFlashWorker(SpecWorkerBase):
             else:
                 # Nothing reserved: pages come from the manager's per-request
                 # block table one iteration at a time, so the footprint follows
-                # the sequences served rather than max_batch x max_seq_len.
+                # the sequences served rather than max_batch x max_seq_len. Each
+                # step's allocation must therefore cover the noise block too.
+                if self._ctx_unified_cache:
+                    check_draft_pool_reserve(
+                        self.spec_config, self._compute_block_size, draft_kv_cache_manager
+                    )
+                # Separate draft mirrors retain the upstream bounded-context path:
+                # their reserve need not include the complete next draft block.
+                # Shared target/draft caches must preserve the received prompt in full.
                 self._ctx_kv_buf = pool
                 self._ctx_kv_ptrs = torch.tensor(
                     [layer.data_ptr() for layer in pool], dtype=torch.int64, device="cuda"
@@ -3048,10 +3081,14 @@ class DFlashWorker(SpecWorkerBase):
             )
         )
 
-        self._prepare_attn_metadata_for_dflash(attn_metadata, spec_metadata)
-        self._prepare_kv_for_draft_forward(
-            attn_metadata, num_accepted_tokens, num_contexts, batch_size
-        )
+        # With metadata v2 the drafter reads positions and lengths from this
+        # worker's state and leaves the target metadata unchanged.
+        rewrites_attn_metadata = not isinstance(attn_metadata, TrtllmCoreMetadata)
+        if rewrites_attn_metadata:
+            self._prepare_attn_metadata_for_dflash(attn_metadata, spec_metadata)
+            self._prepare_kv_for_draft_forward(
+                attn_metadata, num_accepted_tokens, num_contexts, batch_size
+            )
 
         # Collapse mrope [3, 1, N] to 1D by taking the first (temporal) dimension.
         # The draft model uses standard 1D RoPE, so only scalar positions are needed.
@@ -3086,7 +3123,11 @@ class DFlashWorker(SpecWorkerBase):
         )
 
         if num_gens > 0:
-            with self.draft_kv_cache_context(attn_metadata, draft_kv_cache_manager):
+            with (
+                self.draft_kv_cache_context(attn_metadata, draft_kv_cache_manager)
+                if rewrites_attn_metadata
+                else contextlib.nullcontext()
+            ):
                 if hasattr(draft_model, "_dflash_cache_rows"):
                     # Lean glue: in bound mode the cache rows are the contiguous
                     # gen rows, so the block table is a slice.
@@ -3229,8 +3270,9 @@ class DFlashWorker(SpecWorkerBase):
         else:
             next_draft_tokens = gen_draft_tokens
 
-        self._restore_attn_metadata_from_spec_dec(attn_metadata)
-        self._apply_kv_rewind_after_draft(attn_metadata, spec_metadata)
+        if rewrites_attn_metadata:
+            self._restore_attn_metadata_from_spec_dec(attn_metadata)
+            self._apply_kv_rewind_after_draft(attn_metadata, spec_metadata)
 
         self._rollback_guided_decoder_after_verify(num_accepted_tokens)
 
@@ -3872,10 +3914,13 @@ class DFlashWorker(SpecWorkerBase):
 
             # Update seq_lens for gen requests to K+1 (the number of tokens
             # the target forward actually processed).
-            attn_metadata._seq_lens_cuda[num_contexts : num_contexts + num_gens] = (
-                total_tokens_per_req
-            )
-            attn_metadata._seq_lens[num_contexts : num_contexts + num_gens] = total_tokens_per_req
+            if not isinstance(attn_metadata, TrtllmCoreMetadata):
+                attn_metadata._seq_lens_cuda[num_contexts : num_contexts + num_gens] = (
+                    total_tokens_per_req
+                )
+                attn_metadata._seq_lens[num_contexts : num_contexts + num_gens] = (
+                    total_tokens_per_req
+                )
         else:
             noise_embedding = hidden_states.new_empty(0, 0, hidden_dim)
             query_positions = torch.empty(0, 0, dtype=torch.long, device="cuda")
@@ -3961,7 +4006,8 @@ class DFlashWorker(SpecWorkerBase):
             block_size,
             width,
         )
-        attn_metadata._seq_lens[num_contexts : num_contexts + num_gens] = width
+        if not isinstance(attn_metadata, TrtllmCoreMetadata):
+            attn_metadata._seq_lens[num_contexts : num_contexts + num_gens] = width
 
         noise_embedding = dflash_noise_block_embedding(
             draft_model.draft_model_full.model.embed_tokens,

@@ -29,40 +29,131 @@ from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.m
     ModelingV2BeamFullModelNvfp4Sm103Tp4 as Target,
 )
 from tensorrt_llm.bindings import DataType
+from tensorrt_llm.llmapi.llm_args import CheckpointIOPolicy
 
 pytestmark = pytest.mark.cpu_only
 
 
+def test_guided_decoder_installation() -> None:
+    from tensorrt_llm._torch.pyexecutor.guided_decoder import CapturableGuidedDecoder
+    from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+
+    decoder = Mock(spec=CapturableGuidedDecoder)
+    target = Target.__new__(Target)
+    torch.nn.Module.__init__(target)
+    target.spec_worker = None
+    assert target.set_guided_decoder(decoder) is False
+
+    worker = DFlashWorker.__new__(DFlashWorker)
+    torch.nn.Module.__init__(worker)
+    target.spec_worker = worker
+    assert target.set_guided_decoder(decoder) is True
+    assert worker.guided_decoder is decoder
+
+
+@pytest.mark.parametrize("max_num_tokens", [512, 8192])
+def test_grouped_expert_token_budget(monkeypatch, max_num_tokens):
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4 import modeling
+
+    component = Mock()
+    monkeypatch.setattr(modeling, "_checkpoint_config", lambda _: ("checkpoint", {}))
+    monkeypatch.setattr(modeling, "BeamFullModelNvfp4Sm103Tp4", component)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    Target(ModelConfig(max_num_tokens=max_num_tokens))
+    assert component.call_args.kwargs["max_tokens"] == max_num_tokens
+
+
+def test_draft_position_capacity():
+    from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.modeling import (
+        _draft_position_capacity,
+    )
+
+    spec = SimpleNamespace(
+        spec_dec_mode=SimpleNamespace(use_one_engine=lambda: True),
+        max_draft_len=7,
+        tokens_per_gen_step=8,
+    )
+    limit = 1 << 20
+    # Two overlapping steps add 14 rows, the KV manager adds six, then the
+    # last draft block can address another eight positions.
+    assert _draft_position_capacity(limit, limit, spec) == limit + 14 + 6 + 8
+    assert _draft_position_capacity(8192, limit, spec) == limit
+    with pytest.raises(ValueError, match="drafter supports"):
+        _draft_position_capacity(limit, limit - 1, spec)
+
+
 @pytest.mark.parametrize(
-    "ids,end_id,lora,valid",
+    "ids,end_id,lora,error",
     [
-        ([0, 9], None, None, True),
-        ([9], -1, None, True),
-        ([0], 9, None, True),
-        ([-1], None, None, False),
-        ([10], None, None, False),
-        ([0], -2, None, False),
-        ([0], 10, None, False),
-        ([0], None, 0, False),
+        ([0, 9], None, None, None),
+        ([9], -1, None, None),
+        ([0], 9, None, None),
+        ([-1], None, None, "Token ID out of range"),
+        ([10], None, None, "Token ID out of range"),
+        ([0], -2, None, "EndId"),
+        ([0], 10, None, "EndId"),
+        ([0], None, 0, "LoRA requests are not supported"),
     ],
 )
-def test_request_rejected_before_batch_execution(ids, end_id, lora, valid):
+def test_request_rejected_before_batch_execution(ids, end_id, lora, error):
     target = SimpleNamespace(model=SimpleNamespace(vocab_size=10))
     request = SimpleNamespace(
         py_end_id=end_id,
         lora_task_id=lora,
         check_token_id_range=lambda n: all(0 <= token < n for token in ids),
     )
-    if valid:
+    if error is None:
         Target.validate_request(target, request)
     else:
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=error):
             Target.validate_request(target, request)
 
 
-def test_default_weight_loader_is_refused_explicitly():
-    with pytest.raises(ValueError, match="BeamNvfp4CheckpointLoader"):
-        Target.load_weights(SimpleNamespace(), {})
+@pytest.mark.parametrize("with_draft", [False, True])
+def test_auto_load_populates_packed_target_once(with_draft, monkeypatch):
+    from tensorrt_llm._torch.pyexecutor.model_loader import (
+        construct_checkpoint_loader,
+        load_model_from_auto_load_format,
+    )
+
+    target = Target.__new__(Target)
+    target.load_checkpoint = Mock()
+    target.load_draft_weights = Mock()
+    loader = construct_checkpoint_loader(None, "HF")
+    spec = SimpleNamespace(needs_separate_draft_weights=True, speculative_model="draft")
+    tensors = {"draft.weight": torch.ones(1)}
+
+    def read_draft(path, **kwargs):
+        target.load_checkpoint.assert_called_once_with("checkpoint")
+        assert path == "draft"
+        return tensors
+
+    read = Mock(side_effect=read_draft)
+    monkeypatch.setattr(loader, "load_weights", read)
+    monkeypatch.setattr(loader, "get_initialized_draft_weight_mapper", Mock(return_value=None))
+    load_model_from_auto_load_format(
+        loader,
+        "checkpoint",
+        model_config=Mock(),
+        model=target,
+        mapping=Mock(),
+        llm_args=SimpleNamespace(checkpoint_io_policy=CheckpointIOPolicy.AUTO),
+        spec_config=spec if with_draft else None,
+        source_identity=None,
+        qualification=None,
+        metrics={},
+        startup_metadata={},
+    )
+    target.load_checkpoint.assert_called_once_with("checkpoint")
+    if with_draft:
+        read.assert_called_once()
+        target.load_draft_weights.assert_called_once_with(tensors)
+    else:
+        read.assert_not_called()
+        target.load_draft_weights.assert_not_called()
+    with pytest.raises(ValueError, match="load_checkpoint"):
+        target.load_weights({})
 
 
 @pytest.mark.parametrize("diagnostics", [False, True])
@@ -72,16 +163,24 @@ def test_checkpoint_digests_follow_diagnostic_mode(diagnostics, tmp_path) -> Non
     load = Mock(return_value=record)
     target = SimpleNamespace(
         checkpoint_dir=checkpoint,
+        model_config=SimpleNamespace(extra_attrs={}, mapping=None),
         model=SimpleNamespace(diagnostics=diagnostics, load=load),
+        draft_model=None,
+        load_record=None,
+        kv_cache_quant_algo=None,
     )
+    target._check_kv_cache_scales = Mock()
+    target._apply_kv_cache_scales = Target._apply_kv_cache_scales.__get__(target)
     assert Target.load_checkpoint(target, checkpoint) is record
     load.assert_called_once_with(checkpoint, record_digests=diagnostics)
+    assert target.load_record is record
 
 
 @pytest.mark.parametrize("length", [128, 512, 8192])
 @pytest.mark.parametrize("retention", ["sliding", "full", "normalized", "extended"])
 def test_cache_allows_estimator_and_short_sequence_geometry(length, retention):
     component = SimpleNamespace(
+        kv_cache_dtype=DataType.BF16,
         head_dim=128,
         local_kv_heads=2,
         window=512,
@@ -104,6 +203,7 @@ def test_cache_allows_estimator_and_short_sequence_geometry(length, retention):
 )
 def test_cache_rejects_incompatible_retention(length, layer, window):
     component = SimpleNamespace(
+        kv_cache_dtype=DataType.BF16,
         head_dim=128,
         local_kv_heads=2,
         window=512,
@@ -169,7 +269,7 @@ def test_quantization_file_precedes_inline_recipe(tmp_path):
 
 @pytest.mark.parametrize("scheme", ["FP8", "NVFP4", "unknown", {"type": "float", "num_bits": 8}])
 def test_flat_recipe_never_silently_disables_requested_kv_quantization(recipe_specs, scheme):
-    with pytest.raises(ValueError, match="BF16 KV cache"):
+    with pytest.raises(ValueError, match="kv_cache_scheme"):
         nvfp4_layout.check_recipe(
             dict(
                 quant_method="modelopt", quant_algo="NVFP4", group_size=16, kv_cache_scheme=scheme
@@ -451,12 +551,15 @@ def test_rank_local_exception_reaches_agreement(layout_loader, monkeypatch, stag
         reader.close = fail
     with pytest.raises(bf16.LoadError) as exc:
         load(component, str(path))
-    assert agreements == ([False] if stage == "catalog" else [True, False])
+    preflight = stage in ("catalog", "reader")
+    assert agreements == ([False] if preflight else [True, False])
     if stage == "ordering":
         assert isinstance(exc.value.__cause__, KeyError)
     else:
         assert exc.value.__cause__ is failure
-    if stage != "catalog":
+    if preflight:
+        assert component.usable and component.load_record == {"old": True}
+    else:
         assert not component.usable and component.load_record is None
     if stage in ("ordering", "read"):
         assert reader.closed
@@ -469,6 +572,12 @@ def test_successful_load_and_peer_failure(layout_loader):
     assert component.usable and record["tensors"] == 1
     assert reader.closed and torch.equal(component.tensor("weight"), torch.ones(2))
     agreements.clear()
+
+    reader.closed = False
+    component._agree = lambda ok: False
+    with pytest.raises(bf16.LoadError, match="rejected before loading"):
+        load(component, str(path))
+    assert reader.closed and component.usable and component.load_record is record
 
     def peer_fails_completion(ok):
         agreements.append(ok)

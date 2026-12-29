@@ -26,7 +26,7 @@ serve one ``SolParams``:
   implementation (https://github.com/NVlabs/Sana, branch ``sol-engine``, pinned
   in ``cute_dsl_kernels/blackwell/sol_attn/THIRD_PARTY_NOTICES.md``), which
   folds routing, sparse computation and correction into one online-softmax
-  pass. Only the sm100 kernels are carried; see
+  pass. The sm100 and sm120 kernels are carried; see
   ``cute_dsl_kernels/blackwell/sol_attn_backend.py`` for the shape and dtype
   guard around them.
 
@@ -75,10 +75,9 @@ except (ImportError, OSError) as e:
 def _cute_dense_available() -> bool:
     """Whether `cute_dsl_fmha_fwd` can run on the current device.
 
-    Checked once at construction. SOL and the dense CuTe DSL kernel now
-    cover the same set (sm_100a/sm_103a), so in practice this is always true
-    wherever SOL runs; the negative branch exists so an unsupported device
-    degrades to SDPA instead of raising.
+    Checked once at construction. The dense CuTe DSL kernel supports
+    sm_100a/sm_103a/sm_107a. On SM120, SOL uses its own sparse kernel and
+    dense steps degrade to SDPA.
     """
     try:
         from ...cute_dsl.fmha import _check_cute_runtime_available, _get_gpu_arch
@@ -91,7 +90,7 @@ def _cute_dense_available() -> bool:
 
 
 class SOLCuTeDSLAttention(AttentionBackend):
-    """Fused SOL sparse attention (CuTeDSL, sm100/sm103).
+    """Fused SOL sparse attention (CuTeDSL, sm100/sm103/sm120).
 
     Inputs the kernel cannot serve (shape, dtype, architecture) are delegated to
     dense attention up front by ``_run_sol_attn_bthd``; a kernel error is not
@@ -169,8 +168,8 @@ class SOLCuTeDSLAttention(AttentionBackend):
         if not self._cute_dense_ok:
             logger.warning_once(
                 "[sol-attn] the CuTe DSL FMHA kernel cannot serve this device; dense "
-                "steps will use torch SDPA. Numerics will differ from a `backend: "
-                "CUTEDSL` dense baseline.",
+                "steps will use torch SDPA. Compare against a `backend: VANILLA` "
+                "dense baseline on this device.",
                 key="sol_attn_dense_backend_unavailable",
             )
 
@@ -266,12 +265,11 @@ class SOLCuTeDSLAttention(AttentionBackend):
         costing those modules their configured backend.
         """
         # Cross-attention: K/V come from another sequence, and SOL's
-        # routing assumes one self-attending sequence. Unequal Q/K lengths are
-        # a heuristic for that, not a definition: a cross-attention call whose
-        # context happens to match the query length is not caught here. The
-        # `Attention` module knows the answer (`encoder_hidden_states`), but the
-        # backend `forward` kwargs carry no such flag yet; TRTLLM-16475 tracks
-        # threading an explicit signal through and retiring this check.
+        # routing assumes one self-attending sequence. The `Attention` module
+        # lists its cross-attention layers in this layer's `dense_layers`, so
+        # those never reach here; unequal Q/K lengths are the backstop for a
+        # backend built directly, without that module. TRTLLM-16475 tracks
+        # passing the attention kind per call instead.
         if k.shape[1] != q.shape[1]:
             return False
         # Masks: the sparse kernel is noncausal and takes no mask, so a masked

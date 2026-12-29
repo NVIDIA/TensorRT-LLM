@@ -43,6 +43,9 @@ from tensorrt_llm._torch.visual_gen.attention.backends.utils import create_atten
 from tensorrt_llm._torch.visual_gen.config import create_attention_metadata_state
 from tensorrt_llm._torch.visual_gen.cuda_graph_runner import resolved_extra_keys_scope
 from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell import sol_attn_backend
+from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.sol_attn import (
+    interface as sol_attn_interface,
+)
 from tensorrt_llm.visual_gen import SolAttentionConfig
 from tensorrt_llm.visual_gen.args import AttentionConfig
 
@@ -412,29 +415,57 @@ def test_trtllm_sol_mixed_proxy_routes_match_reference_under_cuda_graph(seq_len:
 
 
 # --------------------------------------------------------------------------- CuTeDSL kernel
-@_REQUIRES_SM100
-def test_cutedsl_sol_kernel_matches_dense_on_a_single_block() -> None:
-    """With ``tokens <= BLOCK`` there is exactly one KV block, so nothing can be routed
-    away whatever ``tau`` says and the kernel must reproduce dense attention.
+# Every architecture with a Sol-Attn CuTe kernel runs these and skips elsewhere.
+_REQUIRES_CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="SOL requires CUDA")
+
+
+def _skip_without_sol_kernel() -> None:
+    """Skip only where the kernel dispatch map has no kernel for this device.
+
+    Deliberately not ``sol_attn_supported``: if the wrapper wrongly rejected a
+    served architecture, skipping on it would hide that, while running on
+    reaches the tests' ``kernel_calls`` assertions and fails.
+    """
+
+    if tuple(torch.cuda.get_device_capability()) not in sol_attn_interface._CUTE_BACKENDS:
+        pytest.skip("no SOL CuTeDSL kernel for this device")
+
+
+@_REQUIRES_CUDA
+@pytest.mark.parametrize(
+    "tokens, call_kwargs",
+    [
+        pytest.param(_BLOCK, dict(tau=2.0, thresh_type="diag"), id="single_block"),
+        # Two full blocks and a one-token tail, all held exact by the sink range.
+        pytest.param(
+            2 * _BLOCK + 1,
+            dict(thresh_type="exact", sink_tokens=2 * _BLOCK + 1),
+            id="all_exact_partial_tail",
+        ),
+    ],
+)
+def test_cutedsl_sol_kernel_matches_dense_on_a_single_block(tokens, call_kwargs) -> None:
+    """When no block can be approximated the kernel must reproduce dense attention.
+
+    With ``tokens <= BLOCK`` there is exactly one KV block, so nothing can be
+    routed away whatever ``tau`` says. With a sink range covering every token,
+    every block is exact, which also covers a partial final tile.
 
     ``kernel_calls`` is asserted to have advanced: without that, a fallback to
     dense would make this pass by comparing dense against itself.
     """
 
-    if not sol_attn_backend.sol_attn_supported(
-        torch.empty(1, 8, 8, _HEAD_DIM, device="cuda", dtype=torch.bfloat16)
-    ):
-        pytest.skip("no SOL CuTeDSL kernel for this device")
+    _skip_without_sol_kernel()
 
     torch.manual_seed(0)
-    shape = (1, _BLOCK, 4, _HEAD_DIM)
+    shape = (1, tokens, 4, _HEAD_DIM)
     q, k, v = (torch.randn(shape, device="cuda", dtype=torch.bfloat16) for _ in range(3))
     reference = torch.nn.functional.scaled_dot_product_attention(
         q.transpose(1, 2).float(), k.transpose(1, 2).float(), v.transpose(1, 2).float()
     ).transpose(1, 2)
 
     before = sol_attn_backend._SOL_STATS["kernel_calls"]
-    out = sol_attn_backend._run_sol_attn_bthd(q, k, v, tau=2.0, thresh_type="diag", kv_splits=1)
+    out = sol_attn_backend._run_sol_attn_bthd(q, k, v, kv_splits=1, **call_kwargs)
     torch.cuda.synchronize()
     assert sol_attn_backend._SOL_STATS["kernel_calls"] == before + 1, (
         "the kernel did not run; this comparison would be dense against dense"
@@ -443,7 +474,154 @@ def test_cutedsl_sol_kernel_matches_dense_on_a_single_block() -> None:
     torch.testing.assert_close(out.float(), reference, rtol=2e-2, atol=2e-2)
 
 
-@_REQUIRES_SM100
+def _offset_view(t: torch.Tensor) -> torch.Tensor:
+    """``t``'s values in a contiguous view starting one element past an aligned base."""
+
+    base = torch.empty(t.numel() + 1, device=t.device, dtype=t.dtype)
+    view = base[1:].view(t.shape)
+    view.copy_(t)
+    assert view.is_contiguous() and view.data_ptr() % 16 != 0
+    return view
+
+
+def _singleton_stride_view(t: torch.Tensor) -> torch.Tensor:
+    """``t``'s values with a 2-byte stride on its size-1 batch dimension.
+
+    Contiguity ignores the stride of a size-1 dimension, so this is still
+    contiguous, but Triton's descriptors need every leading stride to be a
+    multiple of 16 bytes.
+    """
+
+    assert t.shape[0] == 1
+    view = t.clone().as_strided(t.shape, (1, *t.stride()[1:]))
+    assert view.is_contiguous() and view.stride(0) * view.element_size() % 16 != 0
+    return view
+
+
+@_REQUIRES_CUDA
+@pytest.mark.parametrize(
+    "make_view, view_inputs",
+    [
+        pytest.param(_offset_view, "qkv", id="offset_qkv"),
+        pytest.param(_offset_view, "k", id="offset_k"),
+        pytest.param(_singleton_stride_view, "k", id="singleton_stride_k"),
+    ],
+)
+def test_cutedsl_sol_kernel_accepts_misaligned_contiguous_views(make_view, view_inputs) -> None:
+    """Contiguous inputs the Triton descriptors would reject run like canonical copies.
+
+    ``base[1:]`` in BF16 is contiguous and passes every shape and dtype check,
+    but its base address is 2 bytes past a 16-byte boundary; a size-1 dimension
+    may carry any stride. The tensor descriptors built during preprocessing
+    reject both. The output must match the same values in canonical storage,
+    bit for bit.
+    """
+
+    _skip_without_sol_kernel()
+
+    torch.manual_seed(0)
+    shape = (1, 321, 2, _HEAD_DIM)  # partial final tile, approximated blocks
+    aligned = [torch.randn(shape, device="cuda", dtype=torch.bfloat16) for _ in range(3)]
+    inputs = [make_view(t) if name in view_inputs else t for name, t in zip("qkv", aligned)]
+
+    kwargs = dict(tau=2.0, thresh_type="diag", kv_splits=1)
+    expected = sol_attn_backend._run_sol_attn_bthd(*aligned, **kwargs)
+    before = sol_attn_backend._SOL_STATS["kernel_calls"]
+    out = sol_attn_backend._run_sol_attn_bthd(*inputs, **kwargs)
+    torch.cuda.synchronize()
+    assert sol_attn_backend._SOL_STATS["kernel_calls"] == before + 1, "kernel did not run"
+    assert torch.equal(out, expected)
+
+
+@_REQUIRES_CUDA
+def test_cutedsl_sol_kernel_replays_misaligned_inputs_under_cuda_graph() -> None:
+    """The realignment copy is captured, so replay reads the inputs' current values.
+
+    Captures with misaligned Q/K/V, writes new values into the same storage,
+    replays, and compares with an eager call on canonical copies of those values.
+    """
+
+    _skip_without_sol_kernel()
+
+    shape = (1, 321, 2, _HEAD_DIM)
+    q, k, v = (
+        _offset_view(torch.randn(shape, device="cuda", dtype=torch.bfloat16)) for _ in range(3)
+    )
+    kwargs = dict(tau=2.0, thresh_type="diag")
+    sol_attn = sol_attn_interface.sol_attn
+
+    # Compile, and warm up on a side stream as CUDA graph capture expects.
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        sol_attn(q, k, v, **kwargs)
+    torch.cuda.current_stream().wait_stream(side)
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = sol_attn(q, k, v, **kwargs)
+
+    for seed in (1, 2):
+        generator = torch.Generator(device="cuda").manual_seed(seed)
+        for t in (q, k, v):
+            t.copy_(torch.randn(shape, device="cuda", generator=generator))
+        graph.replay()
+        torch.cuda.synchronize()
+        expected = sol_attn(q.clone(), k.clone(), v.clone(), **kwargs)
+        assert torch.equal(out, expected), f"replay {seed} does not match an eager call"
+
+
+@_REQUIRES_CUDA
+def test_cutedsl_sol_kernel_sink_range_covers_a_partial_tail() -> None:
+    """A sink range that ends in a partial final tile keeps that tile exact.
+
+    Two full blocks and a two-token tail. Every query in block 0 points along
+    one direction ``u``; the tail's first key points along ``u`` and its second
+    against it, with values far apart, so exact attention leans on the first
+    tail token while the pooled tail averages the two away. ``tau`` is so high
+    that no block is kept exact by its score, so for block 0, two blocks away,
+    only the sink range keeps the tail exact. A one-token tail could not tell
+    the two apart, since one key's mean is the key itself.
+    """
+
+    _skip_without_sol_kernel()
+
+    torch.manual_seed(0)
+    tokens, heads = 2 * _BLOCK + 2, 2
+    shape = (1, tokens, heads, _HEAD_DIM)
+    q, k, v = (torch.randn(shape, device="cuda") for _ in range(3))
+    u = torch.randn(heads, _HEAD_DIM, device="cuda")
+    u = u / u.norm(dim=-1, keepdim=True) * _HEAD_DIM**0.5
+    q[0, :_BLOCK] = u
+    k[0, -2], k[0, -1] = 0.5 * u, -0.5 * u
+    v[0, -2], v[0, -1] = 4.0, -4.0
+    q, k, v = (t.bfloat16() for t in (q, k, v))
+    dense = _dense_reference(q, k, v).float()
+
+    kwargs = dict(tau=1.0e6, thresh_type="exact", kv_splits=1, sink_start=0)
+    covered = sol_attn_backend._run_sol_attn_bthd(q, k, v, sink_tokens=tokens, **kwargs)
+    torch.testing.assert_close(covered.float(), dense, rtol=2e-2, atol=2e-2)
+
+    # Control: the same call with the tail outside the sink range must differ,
+    # or the check above could not see a sink range that stops one tile short.
+    uncovered = sol_attn_backend._run_sol_attn_bthd(q, k, v, sink_tokens=2 * _BLOCK, **kwargs)
+    assert (uncovered.float() - dense).abs().max() > 0.5
+
+
+@_REQUIRES_CUDA
+@pytest.mark.parametrize("scale", [0.0, -0.1, float("nan"), float("inf")])
+def test_cutedsl_sol_kernel_rejects_a_scale_that_is_not_positive(scale) -> None:
+    """The online softmax is valid only for a finite positive scale; others must raise."""
+
+    _skip_without_sol_kernel()
+
+    q = torch.randn(1, _BLOCK, 2, _HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="scale must be finite and positive"):
+        sol_attn_interface.sol_attn(q, q, q, scale=scale)
+
+
+@_REQUIRES_CUDA
 def test_cutedsl_sol_kernel_matches_reference_with_approximated_blocks() -> None:
     """The kernel agrees with the fp32 reference where blocks are approximated.
 
@@ -457,10 +635,7 @@ def test_cutedsl_sol_kernel_matches_reference_with_approximated_blocks() -> None
     approximation can pass.
     """
 
-    if not sol_attn_backend.sol_attn_supported(
-        torch.empty(1, 8, 8, _HEAD_DIM, device="cuda", dtype=torch.bfloat16)
-    ):
-        pytest.skip("no SOL CuTeDSL kernel for this device")
+    _skip_without_sol_kernel()
 
     torch.manual_seed(0)
     shape = (1, 256, 2, _HEAD_DIM)  # 4 KV blocks

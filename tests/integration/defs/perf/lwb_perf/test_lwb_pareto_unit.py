@@ -148,9 +148,11 @@ def test_validate_pareto_payload_strict_workloads_and_probes() -> None:
         validate_pareto_payload(bad_bucket, MODEL_SPECS["dsv41"])
 
 
+@pytest.mark.parametrize("has_draft_cache", [False, True])
 @pytest.mark.cpu_only
 def test_allocate_workload_batch_cleanup_on_none_allocation(
     monkeypatch: pytest.MonkeyPatch,
+    has_draft_cache: bool,
 ) -> None:
     """Verify None returns from KV allocation preserve RuntimeError and free partial requests."""
     llm_req_mod = types.ModuleType("tensorrt_llm._torch.pyexecutor.llm_request")
@@ -209,9 +211,14 @@ def test_allocate_workload_batch_cleanup_on_none_allocation(
         def free_resources(self, req: object) -> None:
             self.freed.append(req)
 
-    model_engine = types.SimpleNamespace(
-        _runner=types.SimpleNamespace(_dummy_requests=_FakeFactory())
-    )
+    factory = _FakeFactory()
+    draft_kv = _FakeKvManager([]) if has_draft_cache else None
+    if has_draft_cache:
+        factory._config.spec_config = object()
+        speculative = types.ModuleType("tensorrt_llm._torch.speculative")
+        setattr(speculative, "get_draft_request_manager", lambda _cfg, _rm: draft_kv)
+        monkeypatch.setitem(sys.modules, speculative.__name__, speculative)
+    model_engine = types.SimpleNamespace(_runner=types.SimpleNamespace(_dummy_requests=factory))
     mixed_workload = {
         "id": "mix_test",
         "kind": "mixed",
@@ -249,6 +256,9 @@ def test_allocate_workload_batch_cleanup_on_none_allocation(
         ):
             pass
     assert kv_gen_fail.freed == [ctx_req]
+    assert all(call["draft_kv_cache_manager"] is draft_kv for call in kv_gen_fail.calls)
+    if draft_kv is not None:
+        assert draft_kv.freed == [ctx_req]
     assert all("materialize_history" not in call for call in kv_gen_fail.calls)
     assert MODEL_SPECS["dsv41"].default_kv_max_tokens >= 2_500_000
 

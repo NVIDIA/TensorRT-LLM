@@ -33,6 +33,7 @@ from .pareto_runner import (
 )
 
 RUNNER_SCRIPT = Path(__file__).resolve().parent / "pareto_runner.py"
+PARETO_SWEEP_TIMEOUT_S = 45 * 60
 
 PARETO_CASES = [
     pytest.param(
@@ -227,7 +228,7 @@ def test_lwb_pareto_sweep(
     env = os.environ.copy()
     env.setdefault("TRTLLM_SKIP_KV_CACHE_ESTIMATION", "1")
     env.setdefault("OMPI_MCA_coll_ucc_enable", "0")
-    proc = subprocess.run(cmd, env=env, check=False)
+    proc = subprocess.run(cmd, env=env, check=False, timeout=PARETO_SWEEP_TIMEOUT_S)
     assert proc.returncode == 0, f"pareto_runner failed with exit code {proc.returncode}"
     assert out_json.exists(), f"Expected Pareto JSON output at {out_json}"
 

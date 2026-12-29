@@ -762,9 +762,9 @@ def _allocate_workload_batch(
     config = factory._config
     draft_kv = None
     if config.spec_config is not None:
-        from tensorrt_llm._torch.speculative import get_draft_kv_cache_manager
+        from tensorrt_llm._torch.speculative import get_draft_request_manager
 
-        draft_kv = get_draft_kv_cache_manager(config.spec_config, resource_manager)
+        draft_kv = get_draft_request_manager(config.spec_config, resource_manager)
 
     kind = workload["kind"]
     ctx_specs: list[tuple[int, int, int]] = []  # (past_kv, chunk, total)
@@ -843,12 +843,15 @@ def _allocate_workload_batch(
         batch = factory.finish_cuda_graph_warmup_request(
             batch, resource_manager, total_bs, draft_len=0
         )
-        if batch is None:
-            raise RuntimeError(f"finish_cuda_graph_warmup_request failed for {workload['id']}")
     except BaseException:
         for req in (ctx_requests or []) + (gen_requests or []):
             kv_cache_manager.free_resources(req)
+            if draft_kv is not None:
+                draft_kv.free_resources(req)
         raise
+
+    if batch is None:
+        raise RuntimeError(f"finish_cuda_graph_warmup_request failed for {workload['id']}")
 
     with factory.release_batch_context(batch, resource_manager) as managed_batch:
         yield managed_batch

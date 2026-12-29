@@ -117,7 +117,10 @@ _CATALOG_PROVIDERS = {
     },
     "attention/trtllm_context_attention.py": {"tensorrt_llm.bindings.internal.thop.run_context"},
     "gemm/gate_up_swiglu_quack.py": {f"{_TORCH}.cute_dsl_utils.install_cutlass_dsl_compatibility"},
-    "attention/sol_attention.py": {f"{_VG_CUTE}.blackwell.sol_attn.sol_attn"},
+    "attention/sol_attention.py": {
+        f"{_VG_CUTE}.blackwell.sol_attn.sol_attn",
+        f"{_TORCH}.cute_dsl_utils.install_cutlass_dsl_compatibility",
+    },
     "attention/deco_attention.py": {
         f"{_VG_CUTE}.blackwell._deco_eligibility",
         f"{_VG_CUTE}.blackwell.deco_attention",

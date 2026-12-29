@@ -224,11 +224,19 @@ def test_a_registered_queue_gets_no_token_after_its_groups_error():
     wait_queue = _WaitQueue()
     channel.register([1], wait_queue)
     error = LlmResponse(request_id=1, error_msg="x", client_id=10, ends_sequence_group=True)
-    channel.publish([(1, error)])
-    channel.await_any(0, is_shutdown=lambda: False)
+    # A sibling can already have a routed token and never reach retirement.
+    token = LlmResponse(request_id=1, client_id=10)
+    late = channel.route([(2, token)])
+    assert late[0][2] is wait_queue
+    routed = channel.route([(1, error)])
+    assert 1 not in channel.result_wait_queues
 
-    channel.publish([(1, LlmResponse(request_id=1, client_id=10))])
+    channel.deliver(routed)
+    assert _await_single(channel, 1, timeout=0) == [error]
+    channel.deliver(late)
+    channel.publish([(2, token)])
 
+    assert _await_single(channel, 1, timeout=0) == []
     assert wait_queue.received == [(10, error)]
 
 
