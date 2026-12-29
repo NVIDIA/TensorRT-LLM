@@ -338,6 +338,18 @@ class QuadraticKvCostBudget:
     Limits chunk ``U`` at cached position ``C`` by
     ``U * (1 + (C + 0.5 * U) / kv_ref_tokens) <= max_effective_tokens``, while preserving a
     ``min_first_chunk_tokens`` forward-progress floor for the first context chunk in a pass.
+
+    Parameter calibration:
+
+    - ``kv_ref_tokens`` (``k1 / k2``): Fit prefill step time as
+      ``T(U, C) ~= k1 * U + k2 * U * (C + 0.5 * U)``. Set ``kv_ref_tokens`` to the average KV
+      length where quadratic attention time equals linear FFN, MoE, and projection time.
+    - ``max_effective_tokens``: Choose the prefix length ``C_clamp`` where chunks begin to shrink
+      below ``U_max = max_num_tokens``. Compute
+      ``max_effective_tokens = U_max * (1 + (C_clamp + 0.5 * U_max) / kv_ref_tokens)``.
+      Requests with ``C <= C_clamp`` stay unclamped at ``U_max``.
+    - ``min_first_chunk_tokens``: Set a multiple of ``chunk_unit_size`` (default 1024) so the
+      first context request always advances at large ``C``.
     """
 
     max_effective_tokens: float
