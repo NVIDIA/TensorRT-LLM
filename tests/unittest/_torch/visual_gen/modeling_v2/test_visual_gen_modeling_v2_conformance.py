@@ -39,6 +39,35 @@ _ALLOWED_PRIVATE_IMPORTS = frozenset(
         "tensorrt_llm._torch.modeling_v2.catalog._op",
     }
 )
+_OS_ENV_ATTRS = frozenset({"environ", "environb", "getenv", "getenvb", "putenv", "unsetenv"})
+_STANDARD_RUNTIME_ENV_VARS = frozenset(
+    {
+        "CUDA_VISIBLE_DEVICES",
+        "LOCAL_RANK",
+        "LOCAL_WORLD_SIZE",
+        "MASTER_ADDR",
+        "MASTER_PORT",
+        "RANK",
+        "WORLD_SIZE",
+    }
+)
+# Model-owner-approved operator and migration switches under visual_gen/modeling_v2/.
+_ALLOWED_ENV_VARS = frozenset(
+    {
+        # Catalog FA4: opt out of SM107 2-CTA forward ("1" disables).
+        "FA_DISABLE_2CTA",
+        # MiniMax-H3 FMHA registry: comma-separated FMHA library allowlist (default unset).
+        "TLLM_FMHA_LIBS",
+        # MiniMax-H3 router: force Modeling V2 or V1 during migration (default unset).
+        "TLLM_VISUALGEN_MODELING2_H3",
+        # MiniMax-H3 TRTLLM context attention: print skip-softmax stats ("1" enables).
+        "TRTLLM_PRINT_SKIP_SOFTMAX_STAT",
+        # MiniMax-H3 SOL attention: raise on ineligibility instead of dense fallback ("1" enables).
+        "TRTLLM_SOL_ATTN_STRICT",
+        # MiniMax-H3 router: opt into CuTe DSL FP8 per-tensor GEMM ("1" enables).
+        "USE_CUTE_DSL_FP8_PER_TENSOR_MM",
+    }
+)
 
 
 def _load_cbts_source_helper() -> ModuleType:
@@ -103,8 +132,10 @@ def _is_allowed_private_import(name: str) -> bool:
 
 def _reexported_target_symbols(
     family_dir: Path, family_pkg: str, targets: set[str]
-) -> dict[str, str]:
+) -> tuple[dict[str, str], set[str]]:
+    family_root = family_pkg.rstrip(".")
     reexports: dict[str, str] = {}
+    init_reexported_targets: set[str] = set()
     for filename, prefix in (
         ("__init__.py", family_pkg),
         ("pipeline_registry.py", f"{family_pkg}pipeline_registry."),
@@ -112,16 +143,63 @@ def _reexported_target_symbols(
         file_path = family_dir / filename
         if not file_path.is_file():
             continue
+        is_init = filename == "__init__.py"
         tree = ast.parse(file_path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module:
-                top = node.module.split(".")[0]
-                if top in targets:
+            if isinstance(node, ast.ImportFrom):
+                base = _SOURCE.resolve(node.module or "", node.level, family_root)
+                if base is None:
+                    continue
+                if base.startswith(family_pkg):
+                    top = base[len(family_pkg) :].split(".")[0]
+                    if top in targets:
+                        if is_init:
+                            init_reexported_targets.add(top)
+                        for alias in node.names:
+                            if alias.name != "*":
+                                bound = alias.asname or alias.name
+                                reexports[f"{prefix}{bound}"] = top
+                elif base == family_root:
                     for alias in node.names:
-                        if alias.name != "*":
+                        if alias.name in targets:
+                            if is_init:
+                                init_reexported_targets.add(alias.name)
                             bound = alias.asname or alias.name
-                            reexports[f"{prefix}{bound}"] = top
-    return reexports
+                            reexports[f"{prefix}{bound}"] = alias.name
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.startswith(family_pkg):
+                        top = alias.name[len(family_pkg) :].split(".")[0]
+                        if top in targets:
+                            if is_init:
+                                init_reexported_targets.add(top)
+                            if alias.asname:
+                                reexports[f"{prefix}{alias.asname}"] = top
+    return reexports, init_reexported_targets
+
+
+def _imports_family_package(path: Path, family_root: str, repo: Path = _REPO) -> bool:
+    pkg = _module_package(path, repo)
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    loaders = _SOURCE.import_loaders(tree)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            if any(alias.name == family_root for alias in node.names):
+                return True
+        elif isinstance(node, ast.ImportFrom):
+            base = _SOURCE.resolve(node.module or "", node.level, pkg)
+            if base is None:
+                continue
+            if base == family_root and any(alias.name == "*" for alias in node.names):
+                return True
+            if any(
+                f"{base}.{alias.name}" == family_root for alias in node.names if alias.name != "*"
+            ):
+                return True
+        elif isinstance(node, ast.Call):
+            if _SOURCE.dynamic_import(node, pkg, loaders) == family_root:
+                return True
+    return False
 
 
 def _find_cross_family_violations(repo: Path = _REPO) -> list[str]:
@@ -147,7 +225,10 @@ def _find_target_reach_violations(repo: Path = _REPO) -> list[str]:
         if not targets:
             continue
         family_pkg = f"{_MODELS_PACKAGE}.{family}."
-        reexports = _reexported_target_symbols(family_dir, family_pkg, targets)
+        family_root = family_pkg.rstrip(".")
+        reexports, init_reexported_targets = _reexported_target_symbols(
+            family_dir, family_pkg, targets
+        )
         for path in sorted(family_dir.rglob("*.py")):
             rel = path.relative_to(family_dir)
             if rel in (Path("pipeline_registry.py"), Path("__init__.py")):
@@ -165,6 +246,13 @@ def _find_target_reach_violations(repo: Path = _REPO) -> list[str]:
                     violations.append(
                         f"{where} imports {name} (re-exported from sibling target {owner_target})"
                     )
+            sibling_init_targets = init_reexported_targets & others
+            if sibling_init_targets and _imports_family_package(path, family_root, repo):
+                violations.append(
+                    f"{where} imports {family_root} "
+                    f"(family __init__.py re-exports sibling target(s): "
+                    f"{', '.join(sorted(sibling_init_targets))})"
+                )
     return violations
 
 
@@ -191,6 +279,177 @@ def _find_private_boundary_violations(repo: Path = _REPO) -> list[str]:
     return violations
 
 
+def _resolve_repo_module_path(repo: Path, module_name: str) -> Path | None:
+    parts = module_name.split(".")
+    py_path = repo.joinpath(*parts).with_suffix(".py")
+    if py_path.is_file():
+        return py_path
+    init_path = repo.joinpath(*parts, "__init__.py")
+    if init_path.is_file():
+        return init_path
+    return None
+
+
+def _module_string_constants(
+    path: Path,
+    repo: Path,
+    cache: dict[Path, dict[str, str]],
+    visiting: set[Path],
+) -> dict[str, str]:
+    resolved = path.resolve()
+    if resolved in cache:
+        return cache[resolved]
+    if resolved in visiting:
+        return {}
+    visiting.add(resolved)
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    consts: dict[str, str] = {}
+    pkg = _module_package(path, repo)
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        consts[target.id] = node.value.value
+        elif isinstance(node, ast.AnnAssign):
+            if (
+                isinstance(node.target, ast.Name)
+                and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str)
+            ):
+                consts[node.target.id] = node.value.value
+        elif isinstance(node, ast.ImportFrom):
+            mod_name = _SOURCE.resolve(node.module or "", node.level, pkg)
+            if not mod_name or not mod_name.startswith("tensorrt_llm."):
+                continue
+            src_path = _resolve_repo_module_path(repo, mod_name)
+            if src_path is None:
+                continue
+            imported_consts = _module_string_constants(src_path, repo, cache, visiting)
+            for alias in node.names:
+                if alias.name in imported_consts:
+                    consts[alias.asname or alias.name] = imported_consts[alias.name]
+    visiting.remove(resolved)
+    cache[resolved] = consts
+    return consts
+
+
+def _extract_env_read_key_expr(
+    ref: ast.AST,
+    canonical: str,
+    parents: dict[ast.AST, ast.AST],
+) -> tuple[bool, ast.AST | None]:
+    parent = parents.get(ref)
+    if canonical == "environ":
+        if isinstance(parent, ast.Subscript) and parent.value is ref:
+            if isinstance(parent.ctx, ast.Load):
+                return True, parent.slice
+            return False, None
+        if isinstance(parent, ast.Attribute) and parent.value is ref and parent.attr == "get":
+            call = parents.get(parent)
+            if isinstance(call, ast.Call) and call.func is parent:
+                if call.args:
+                    return True, call.args[0]
+                kw_expr = next((kw.value for kw in call.keywords if kw.arg == "key"), None)
+                return True, kw_expr
+            return False, None
+        if (
+            isinstance(parent, ast.Compare)
+            and len(parent.ops) == 1
+            and isinstance(parent.ops[0], (ast.In, ast.NotIn))
+            and parent.comparators[0] is ref
+        ):
+            return True, parent.left
+        return False, None
+    if canonical == "getenv":
+        if isinstance(parent, ast.Call) and parent.func is ref:
+            if call_args := parent.args:
+                return True, call_args[0]
+            kw_expr = next((kw.value for kw in parent.keywords if kw.arg == "key"), None)
+            return True, kw_expr
+        return False, None
+    return False, None
+
+
+def _find_env_var_violations(
+    repo: Path = _REPO,
+    allowed: frozenset[str] = _ALLOWED_ENV_VARS,
+    standard: frozenset[str] = _STANDARD_RUNTIME_ENV_VARS,
+) -> tuple[list[str], list[str]]:
+    v2_root = repo / _V2_REL
+    violations: list[str] = []
+    used_keys: set[str] = set()
+    const_cache: dict[Path, dict[str, str]] = {}
+
+    for path in sorted(v2_root.rglob("*.py")):
+        where = path.relative_to(repo)
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        os_aliases: set[str] = set()
+        direct_env_aliases: dict[str, str] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "os":
+                        os_aliases.add(alias.asname or "os")
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "os":
+                for alias in node.names:
+                    if alias.name == "*":
+                        violations.append(f"{where}:{node.lineno} uses 'from os import *'")
+                    elif alias.name in _OS_ENV_ATTRS:
+                        direct_env_aliases[alias.asname or alias.name] = alias.name
+        if not os_aliases and not direct_env_aliases:
+            continue
+
+        consts = _module_string_constants(path, repo, const_cache, set())
+        parents: dict[ast.AST, ast.AST] = {
+            child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)
+        }
+        refs: list[tuple[ast.AST, str, int]] = []
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id in os_aliases
+                and node.attr in _OS_ENV_ATTRS
+            ):
+                refs.append((node, node.attr, node.lineno))
+            elif (
+                isinstance(node, ast.Name)
+                and isinstance(node.ctx, ast.Load)
+                and node.id in direct_env_aliases
+            ):
+                refs.append((node, direct_env_aliases[node.id], node.lineno))
+
+        for ref, canonical, lineno in sorted(refs, key=lambda item: item[2]):
+            is_allowed_read, key_expr = _extract_env_read_key_expr(ref, canonical, parents)
+            if not is_allowed_read:
+                violations.append(
+                    f"{where}:{lineno} uses os.{canonical} outside an explicit static read "
+                    f"(remove temporary switches or register owner-approved reads in _ALLOWED_ENV_VARS)"
+                )
+                continue
+            key: str | None = None
+            if isinstance(key_expr, ast.Constant) and isinstance(key_expr.value, str):
+                key = key_expr.value
+            elif isinstance(key_expr, ast.Name) and key_expr.id in consts:
+                key = consts[key_expr.id]
+            if key is None:
+                violations.append(
+                    f"{where}:{lineno} reads a dynamic environment variable key "
+                    f"(remove temporary switches or use a static key in _ALLOWED_ENV_VARS)"
+                )
+                continue
+            used_keys.add(key)
+            if key not in standard and key not in allowed:
+                violations.append(
+                    f"{where}:{lineno} reads unallowlisted environment variable {key!r} "
+                    f"(remove temporary switches before merge or register owner-approved switches in _ALLOWED_ENV_VARS)"
+                )
+
+    stale_allowed = sorted(allowed - used_keys)
+    return violations, stale_allowed
+
+
 def test_families_do_not_reach_each_other() -> None:
     violations = _find_cross_family_violations()
     assert not violations, "\n".join(violations)
@@ -204,6 +463,14 @@ def test_only_routing_reaches_into_targets() -> None:
 def test_family_code_imports_only_public_catalog_and_runtime_names() -> None:
     violations = _find_private_boundary_violations()
     assert not violations, "\n".join(violations)
+
+
+def test_modeling_v2_env_vars_are_explicitly_allowlisted() -> None:
+    violations, stale_allowed = _find_env_var_violations()
+    assert not violations, "\n".join(violations)
+    assert not stale_allowed, "Remove unused entries from _ALLOWED_ENV_VARS: " + ", ".join(
+        stale_allowed
+    )
 
 
 def test_routed_targets_have_mirrored_unit_test_directories() -> None:
@@ -279,6 +546,12 @@ def _override_incompatibility(
     for idx, bp in enumerate(b_pos):
         if idx >= len(o_pos):
             if bp.kind is inspect.Parameter.POSITIONAL_ONLY and o_has_var_pos:
+                continue
+            if (
+                bp.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+                and o_has_var_pos
+                and o_has_var_kw
+            ):
                 continue
             return f"missing positional parameter {bp.name!r} at index {idx}"
         op = o_pos[idx]
@@ -454,13 +727,21 @@ def test_routed_targets_rejects_unresolved_router(tmp_path: Path, router_code: s
         _routed_targets_for_family(family_dir, repo=tmp_path)
 
 
-def test_reexported_sibling_target_and_private_runtime_imports_are_rejected(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "init_reexport",
+    [
+        "from .target_a.pipeline import PipelineA\n",
+        f"from {_MODELS_PACKAGE}.demo.target_a.pipeline import PipelineA\n",
+    ],
+)
+def test_reexported_sibling_target_and_private_runtime_imports_are_rejected(
+    tmp_path: Path, init_reexport: str
+) -> None:
     family_dir = tmp_path / _MODELS_REL / "demo"
     (family_dir / "target_a").mkdir(parents=True)
     (family_dir / "target_b").mkdir(parents=True)
-    (family_dir / "__init__.py").write_text(
-        "from .target_a.pipeline import PipelineA\n", encoding="utf-8"
-    )
+    (family_dir / "__init__.py").write_text(init_reexport, encoding="utf-8")
+    (family_dir / "packing.py").write_text("X = 1\n", encoding="utf-8")
     (family_dir / "pipeline_registry.py").write_text(
         "from .target_a.pipeline import PipelineA\n"
         "from .target_b.pipeline import PipelineB\n"
@@ -471,18 +752,74 @@ def test_reexported_sibling_target_and_private_runtime_imports_are_rejected(tmp_
         encoding="utf-8",
     )
     (family_dir / "target_a" / "pipeline.py").write_text(
-        "class PipelineA: pass\n", encoding="utf-8"
+        "from .. import packing\nclass PipelineA: pass\n", encoding="utf-8"
     )
     (family_dir / "target_b" / "pipeline.py").write_text(
         "from .. import PipelineA\n"
+        f"from {_MODELS_PACKAGE} import demo as family\n"
         "from tensorrt_llm._torch.visual_gen.pipeline import _PrivateHelper\n"
         "class PipelineB: pass\n",
         encoding="utf-8",
     )
     reach = _find_target_reach_violations(repo=tmp_path)
     assert any("PipelineA" in msg and "target_a" in msg for msg in reach), reach
+    assert any(f"imports {_MODELS_PACKAGE}.demo" in msg and "target_a" in msg for msg in reach), (
+        reach
+    )
+    assert not any("target_a/pipeline.py" in msg for msg in reach), reach
     priv = _find_private_boundary_violations(repo=tmp_path)
     assert any("_PrivateHelper" in msg for msg in priv), priv
+
+
+def test_env_var_allowlist_checks_static_imported_dynamic_and_stale_entries(
+    tmp_path: Path,
+) -> None:
+    v2_root = tmp_path / _V2_REL
+    (tmp_path / "tensorrt_llm/_torch").mkdir(parents=True)
+    (tmp_path / "tensorrt_llm/_torch/shared_consts.py").write_text(
+        'IMPORTED_ENV = "ALLOW_IMPORTED"\n', encoding="utf-8"
+    )
+    (v2_root / "catalog").mkdir(parents=True)
+    (v2_root / "models/demo").mkdir(parents=True)
+    (v2_root / "catalog/good.py").write_text(
+        "import os\n"
+        "from os import environ, getenv\n"
+        "from tensorrt_llm._torch.shared_consts import IMPORTED_ENV\n"
+        'LOCAL_ENV = "ALLOW_LOCAL"\n'
+        'A = os.environ.get(IMPORTED_ENV, "0")\n'
+        "B = environ[LOCAL_ENV]\n"
+        'C = "ALLOW_LOCAL" in os.environ\n'
+        'D = getenv("RANK", "0")\n',
+        encoding="utf-8",
+    )
+    violations, stale = _find_env_var_violations(
+        repo=tmp_path,
+        allowed=frozenset({"ALLOW_IMPORTED", "ALLOW_LOCAL", "STALE_KEY"}),
+    )
+    assert not violations, violations
+    assert stale == ["STALE_KEY"]
+
+    (v2_root / "models/demo/bad.py").write_text(
+        "import os as _os\n"
+        "from os import environ as _env\n"
+        "def f(key: str) -> None:\n"
+        '    _ = _os.getenv("UNLISTED_SWITCH")\n'
+        '    _ = "UNLISTED_IN" in _env\n'
+        "    _ = _os.environ.get(key)\n"
+        "    alias = _os.environ\n"
+        '    _os.environ.setdefault("ALLOW_LOCAL", "1")\n'
+        '    _env["ALLOW_LOCAL"] = "1"\n',
+        encoding="utf-8",
+    )
+    violations, _ = _find_env_var_violations(
+        repo=tmp_path,
+        allowed=frozenset({"ALLOW_IMPORTED", "ALLOW_LOCAL"}),
+    )
+    assert len(violations) == 6, violations
+    assert any("UNLISTED_SWITCH" in msg for msg in violations)
+    assert any("UNLISTED_IN" in msg for msg in violations)
+    assert any("dynamic environment variable key" in msg for msg in violations)
+    assert sum("outside an explicit static read" in msg for msg in violations) == 3
 
 
 def _sig(params_src: str) -> inspect.Signature:
@@ -503,12 +840,16 @@ def _sig(params_src: str) -> inspect.Signature:
         ("a, **kwargs", "a", True),
         ("", "required_extra", True),
         ("a, /, *, b", "b", True),
+        ("value", "*args, extra, **kwargs", True),
+        ("value", "*args, value, **kwargs", True),
         # Compatible cases
         ("a, b=1", "a, b=1, extra=2, *, kw=3, **kwargs", False),
         ("a", "a=None", False),
         ("a, /", "renamed, extra=1", False),
         ("*, value=1", "value=1", False),
         ("*args, **kwargs", "req, opt=1", False),
+        ("value", "*args, **kwargs", False),
+        ("a, b", "a, *args, **kwargs", False),
     ],
 )
 def test_override_incompatibility_cases(
