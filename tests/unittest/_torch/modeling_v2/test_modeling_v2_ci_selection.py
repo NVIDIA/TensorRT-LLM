@@ -298,8 +298,15 @@ def test_every_routed_target_has_accuracy_tests(repo: Path = _REPO):
     problems = []
     waived = set()
     registry = repo / _PY / "models/__init__.py"
-    registry_imports = _imports(registry, repo) if registry.is_file() else []
-    if not registry.is_file():
+    registry_imports = []
+    routing_imports = set()
+    if registry.is_file():
+        registry_imports = _imports(registry, repo)
+        for node in ast.parse(registry.read_text()).body:
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                names, _ = _source.imported_names(node, _MODELS_PACKAGE)
+                routing_imports.update(names)
+    else:
         problems.append(f"{registry.relative_to(repo)}: missing")
     for family_dir in _families(repo):
         routing = family_dir / "routing.py"
@@ -310,7 +317,7 @@ def test_every_routed_target_has_accuracy_tests(repo: Path = _REPO):
             if routing.exists() or imported:
                 problems.append(f"{where}: component-only exemption has routing or registration")
             continue
-        if not imported:
+        if f"{prefix}.routing" not in routing_imports:
             problems.append(
                 f"{registry.relative_to(repo)}: does not import {family_dir.name}'s routing module"
             )
@@ -675,7 +682,6 @@ def test_unregistered_routed_family_fails_ci_selection(tmp_path: Path):
     family_dir = models_root / "sample_family"
     target_dir = family_dir / "sample_target"
     target_dir.mkdir(parents=True)
-    (models_root / "__init__.py").write_text("", encoding="utf-8")
     (family_dir / "__init__.py").write_text("", encoding="utf-8")
     (target_dir / "modeling.py").write_text("class SampleModel:\n    pass\n", encoding="utf-8")
     (family_dir / "routing.py").write_text(
@@ -689,8 +695,16 @@ def test_unregistered_routed_family_fails_ci_selection(tmp_path: Path):
     acc_dir.mkdir(parents=True)
     (acc_dir / "test_accuracy.py").write_text("def test_ok():\n    pass\n", encoding="utf-8")
 
-    with pytest.raises(AssertionError, match="models/__init__.py"):
-        test_every_routed_target_has_accuracy_tests(tmp_path)
+    for statement in (
+        "",
+        "from . import sample_family",
+        "from .sample_family import csrc",
+        "if False:\n    from .sample_family import routing",
+        "def later():\n    from .sample_family import routing",
+    ):
+        (models_root / "__init__.py").write_text(statement, encoding="utf-8")
+        with pytest.raises(AssertionError, match="models/__init__.py"):
+            test_every_routed_target_has_accuracy_tests(tmp_path)
 
     (models_root / "__init__.py").write_text(
         "from .sample_family import routing as sample_family_routing\n", encoding="utf-8"

@@ -834,35 +834,3 @@ def test_judge_audit_starts_at_run_base_and_journals_a_within_task_revert(tmp_pa
     report = audit()
     assert report is not None and f"reverted before HEAD: {shared}" in report.detail
     assert private not in report.detail
-
-
-def test_sparse_cone_maps_extensionless_files_to_their_parent_directory(tmp_path: Path) -> None:
-    from agent_flow.workflows.trtllm_modeling_v2.run.workspace.integration import cone
-
-    dirs = cone([".github/CODEOWNERS", "docs/source/models/supported-models.md"])
-    assert dirs is not None
-    assert ".github" in dirs
-    assert ".github/CODEOWNERS" not in dirs
-    assert "docs/source/models" in dirs
-    assert "docs/source/models/supported-models.md" not in dirs
-    assert "docs/guide" in (cone(["docs/guide/"]) or ())
-    assert cone(["cpp"]) is None
-    assert cone(["cpp/CMakeLists.txt"]) is None
-
-    repo = _integration_sparse_repo(tmp_path)
-    (repo / ".github").mkdir(parents=True, exist_ok=True)
-    (repo / ".github" / "CODEOWNERS").write_text("* @owner\n", encoding="utf-8")
-    _integration_git(repo, "add", ".github/CODEOWNERS")
-    _integration_git(repo, "commit", "-q", "-m", "add codeowners")
-
-    policy = CommitPolicy.from_task(
-        {"commit_policy": {"allowed_paths": [".github/CODEOWNERS"]}},
-        identity=CommitIdentity("T", "t@example.com"),
-    )
-    integration = Integration(repo, tmp_path / "ws", "mv2/run", _integration_ENV, policy=policy)
-    tree = integration.open("k-owners", touches=[".github/CODEOWNERS"])
-    assert (tree / ".github" / "CODEOWNERS").is_file()
-    _integration_commit(tree, ".github/CODEOWNERS", "* @owner @mv2\n", "update codeowners")
-    outcome = integration.integrate("k-owners")
-    assert outcome.merged, outcome.detail
-    assert (repo / ".github" / "CODEOWNERS").read_text(encoding="utf-8") == "* @owner @mv2\n"

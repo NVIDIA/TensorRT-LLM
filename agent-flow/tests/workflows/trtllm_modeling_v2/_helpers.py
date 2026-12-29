@@ -153,9 +153,8 @@ def _build_repo(tmp_path: Path, *, modeling: str = _MODELING) -> Path:
     db = root / delivery.TEST_DB_DIR
     db.mkdir(parents=True)
     listed = generated.removeprefix("tests/integration/defs/")
-    unit_listed = catalog_paths.model_ops_tests_dir(TARGET_REL).removeprefix("tests/")
     (db / "l0_gb300.yml").write_text(
-        f"- condition: {{}}\n  tests:\n  - {listed}\n  - {unit_listed}\n",
+        f"- condition: {{}}\n  tests:\n  - {listed}\n",
         encoding="utf-8",
     )
     return root

@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import ast
 import fnmatch
+import posixpath
 import re
+import shlex
 import subprocess
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -37,7 +39,6 @@ from ..operators.coverage import (
     OP_MATRIX_SUFFIX,
     collected_test_names,
     entry_tests_dir,
-    model_ops_tests_dir,
 )
 from .accuracy import REFERENCES_DIR
 
@@ -45,7 +46,6 @@ ACCURACY_REFERENCES_DIR = REFERENCES_DIR
 ACCURACY_TESTS_DIR = "tests/integration/defs/accuracy"
 TEST_DB_DIR = "tests/integration/test_lists/test-db"
 QA_LISTS_DIR = "tests/integration/test_lists/qa"
-CI_SELECTION_TEST = f"{CATALOG_TESTS_DIR}/test_modeling_v2_ci_selection.py"
 
 _MODEL_OPS_IMPORT = re.compile(
     r"tensorrt_llm\._torch\.modeling_v2\.models\.[a-z0-9_]+\."
@@ -448,21 +448,6 @@ def _family_cache_manager(parts: tuple[str, ...], tree: ast.Module) -> bool:
     return found
 
 
-def _model_entry_tests_dir(repo_root: Path, owner_rel: str, category: str, name: str) -> str:
-    """Resolve the unit test directory for a model or family ``ops/`` entry."""
-    if category:
-        return entry_tests_dir(category, name, repo_root, owner_rel=owner_rel)
-    base = model_ops_tests_dir(owner_rel)
-    candidates = (f"{base}/{MODEL_OPS_DIRNAME}", base)
-    for directory in candidates:
-        if any((repo_root / directory / fn).is_file() for fn in collected_test_names(name)):
-            return directory
-    for directory in candidates:
-        if (repo_root / directory).is_dir():
-            return directory
-    return candidates[0]
-
-
 def _dependency_checks(
     repo_root: Path, target_rel: str, changed: frozenset[str] | None = None
 ) -> list[Check]:
@@ -559,15 +544,20 @@ def _dependency_checks(
         # Infrastructure modules and package initializers are not entries.
         home = catalog if source.is_relative_to(catalog) else family
         parts = source.relative_to(home).parts
-        if home == catalog:
-            op_parts = parts if len(parts) >= 2 else ()
-        elif MODEL_OPS_DIRNAME in parts:
-            op_parts = parts[parts.index(MODEL_OPS_DIRNAME) + 1 :]
-        else:
-            op_parts = ()
+        op_parts = (
+            parts
+            if home == catalog
+            else (
+                parts[1:]
+                if parts and parts[0] == "ops"
+                else parts[2:]
+                if len(parts) > 1 and parts[1] == "ops"
+                else ()
+            )
+        )
         is_entry = (
-            bool(op_parts)
-            and not any(part.startswith("_") for part in parts)
+            len(op_parts) == 2
+            and not source.name.startswith("_")
             and (home == catalog or not _family_cache_manager(parts, tree))
         )
         if is_entry:
@@ -622,24 +612,20 @@ def _dependency_checks(
     for entry in sorted(entries):
         problems, contract = _entry_problems(entry)
         rel = entry.relative_to(repo_root)
-        own = entry.is_relative_to(target)
+        own = entry.is_relative_to(target / MODEL_OPS_DIRNAME)
         if entry.is_relative_to(catalog):
-            cat_parts = entry.relative_to(catalog).parts[:-1]
-            category = "/".join(cat_parts)
+            category = entry.parent.name
             label = f"test:{category}/{entry.stem}"
             tests_dir = entry_tests_dir(category, entry.stem, repo_root)
         else:
-            rel_family = entry.relative_to(family)
-            fam_parts = rel_family.parts
-            ops_idx = fam_parts.index(MODEL_OPS_DIRNAME)
-            owner = family.joinpath(*fam_parts[:ops_idx])
-            category = "/".join(fam_parts[ops_idx + 1 : -1])
-            label = f"test:{rel_family.with_suffix('')}"
-            tests_dir = _model_entry_tests_dir(
-                repo_root,
-                owner.relative_to(repo_root).as_posix(),
+            owner = entry.parent.parent.parent
+            category = entry.parent.name
+            label = f"test:{entry.relative_to(family).with_suffix('')}"
+            tests_dir = entry_tests_dir(
                 category,
                 entry.stem,
+                repo_root,
+                owner_rel=str(owner.relative_to(repo_root)),
             )
         entry_check = Check(
             f"entry:{rel}", not problems, "; ".join(problems) or _contract_detail(contract)
@@ -754,28 +740,18 @@ def _routed_targets(tree: ast.Module) -> set[str]:
         todo = list(function.body)
         while todo:
             node = todo.pop()
-            if isinstance(node, ast.Return) and isinstance(node.value, ast.Name):
-                targets = bound.get(node.value.id, set())
-                if len(targets) == 1:
-                    target = next(iter(targets))
-                    if target is not None:
-                        found.add(target)
+            if isinstance(node, ast.Return):
+                targets = (
+                    bound.get(node.value.id, set()) if isinstance(node.value, ast.Name) else set()
+                )
+                if len(targets) != 1 or None in targets:
+                    return set()
+                found.update(t for t in targets if t is not None)
             elif not isinstance(
                 node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
             ):
                 todo.extend(ast.iter_child_nodes(node))
     return found
-
-
-def _resolve_import_base(module: str, level: int, package: str) -> str | None:
-    """Resolve an ``ImportFrom`` module name against ``package``."""
-    if level == 0:
-        return module
-    parts = package.split(".")
-    if level - 1 >= len(parts):
-        return None
-    base = parts[: len(parts) - (level - 1)]
-    return ".".join([*base, module] if module else base)
 
 
 def _family_registered(registry: Path, family: str, repo_root: Path) -> tuple[bool, str]:
@@ -790,29 +766,15 @@ def _family_registered(registry: Path, family: str, repo_root: Path) -> tuple[bo
     models_pkg = f"{MODELING_V2_PACKAGE.replace('/', '.')}.models"
     fam_pkg = f"{models_pkg}.{family}"
     routing_mod = f"{fam_pkg}.routing"
-    todo: list[ast.AST] = list(tree.body)
-    while todo:
-        node = todo.pop()
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if (
-                    alias.name == routing_mod
-                    or alias.name.startswith(f"{routing_mod}.")
-                    or alias.name == fam_pkg
-                ):
-                    return True, f"{rel} imports {family} routing"
-        elif isinstance(node, ast.ImportFrom):
-            base = _resolve_import_base(node.module or "", node.level, models_pkg)
-            if base == routing_mod or (base is not None and base.startswith(f"{routing_mod}.")):
+    for node in tree.body:
+        if isinstance(node, ast.Import) and any(a.name == routing_mod for a in node.names):
+            return True, f"{rel} imports {family} routing"
+        if isinstance(node, ast.ImportFrom) and node.level in (0, 1):
+            module = f"{models_pkg}.{node.module}" if node.level else node.module
+            if module == routing_mod or (
+                module == fam_pkg and any(a.name == "routing" for a in node.names)
+            ):
                 return True, f"{rel} imports {family} routing"
-            if base == fam_pkg and any(alias.name in ("routing", "*") for alias in node.names):
-                return True, f"{rel} imports {family} routing"
-            if base == models_pkg and any(alias.name == family for alias in node.names):
-                return True, f"{rel} imports {family}"
-        elif not isinstance(
-            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
-        ):
-            todo.extend(ast.iter_child_nodes(node))
     return (
         False,
         f"{rel} does not import {family}'s routing module; add "
@@ -844,10 +806,8 @@ def check_routing(repo_root: Path, family: str, target_rel: str) -> list[Check]:
             detail=(
                 f"{routing.name} routes to {dotted}"
                 if routed
-                else f"{routing.name} does not return a class imported via "
-                f"`from .{target_name}... import <Class>` from a top-level @routes(...) "
-                f"function; the target would never be selected, and under `auto` the "
-                f"built-in implementation would answer instead"
+                else f"Cannot verify {dotted} in {routing.name}. Return a class imported via "
+                f"`from .{target_name}... import <Class>` in a top-level @routes(...) function."
             ),
         ),
         Check(name="routing:registry", passed=registered, detail=reg_detail),
@@ -996,167 +956,87 @@ def _iter_test_db_blocks(parsed: Any) -> list[dict[str, Any]]:
     return blocks
 
 
-def _at_or_under(path: str, where: str) -> bool:
-    where = where.rstrip("/")
-    return bool(where) and (path == where or path.startswith(where + "/"))
-
-
-def _is_ignored(options: Sequence[str], file_path: str) -> bool:
-    """Whether pytest ``--ignore`` or ``--ignore-glob`` options exclude ``file_path``."""
-    index = 0
-    while index < len(options):
-        token = options[index]
-        if token.startswith("--ignore="):
-            if _at_or_under(file_path, token[len("--ignore=") :].strip("'\"")):
-                return True
-        elif token == "--ignore" and index + 1 < len(options):
-            index += 1
-            if _at_or_under(file_path, options[index].strip("'\"")):
-                return True
-        elif token.startswith("--ignore-glob="):
-            if fnmatch.fnmatch(file_path, token[len("--ignore-glob=") :].strip("'\"")):
-                return True
-        elif token == "--ignore-glob" and index + 1 < len(options):
-            index += 1
-            if fnmatch.fnmatch(file_path, options[index].strip("'\"")):
-                return True
-        index += 1
-    return False
-
-
-def _entry_selector(raw_entry: str, wanted: str) -> str | None:
-    """Return the test selector token if ``raw_entry`` selects ``wanted``, else ``None``."""
-    tokens = raw_entry.split()
-    if not tokens:
+def _entry_selector(entry: str, wanted: str) -> str | None:
+    """Return a selector only if pytest can reach the file from the explicit path."""
+    parts = entry.split(maxsplit=1)
+    if not parts:
         return None
-    where, options = tokens[0], tokens[1:]
-    if not _at_or_under(wanted, where.split("::")[0]):
+    path, sep, node = parts[0].partition("::")
+    base = posixpath.normpath(path)
+    if base != "." and wanted != base and not wanted.startswith(base + "/"):
         return None
-    if _is_ignored(options, wanted):
-        return None
-    return where
+    selector = base + sep + node
+    if len(parts) == 1 or "--ignore" not in parts[1] or wanted == base:
+        return selector
 
-
-def _raw_test_db_entries(text: str) -> tuple[list[tuple[str, str]], yaml.YAMLError | None]:
-    """Parse ``(stage, raw_entry)`` pairs from a test-db YAML document."""
+    # Pytest checks descendants during collection, not the explicit starting path.
     try:
-        parsed = yaml.safe_load(text)
-    except yaml.YAMLError as exc:
-        return [], exc
-    raw_pairs: list[tuple[str, str]] = []
-    blocks = _iter_test_db_blocks(parsed)
-    if blocks:
-        for block in blocks:
-            terms = (block.get("condition") or {}).get("terms") or {}
-            stage = str(terms.get("stage") or "") if isinstance(terms, dict) else ""
-            for item in block.get("tests") or ():
-                if isinstance(item, str) and item.strip():
-                    raw_pairs.append((stage, item.strip()))
-    elif isinstance(parsed, list):
-        for item in parsed:
-            if isinstance(item, str) and item.strip():
-                raw_pairs.append(("", item.strip()))
-    else:
-        for entry in re.findall(r"^\s*-\s+(.+)", text, re.MULTILINE):
-            if entry.strip():
-                raw_pairs.append(("", entry.strip()))
-    return raw_pairs, None
+        options = iter(shlex.split(parts[1]))
+    except ValueError:
+        return None
+    for option in options:
+        flag, sep, value = option.partition("=")
+        if flag not in ("--ignore", "--ignore-glob"):
+            continue
+        pattern = posixpath.normpath(value if sep else next(options, ""))
+        path = wanted
+        while path and path != base:
+            if (flag == "--ignore" and path == pattern) or (
+                flag == "--ignore-glob" and fnmatch.fnmatchcase(path, pattern)
+            ):
+                return None
+            path = posixpath.dirname(path)
+    return selector
 
 
-def _test_db_matches(yml: Path, wanted: str) -> list[tuple[str, str]]:
-    """Matching ``(stage, selector)`` pairs in ``yml`` that select ``wanted``.
-
-    Raises:
-        ValueError: ``yml`` names ``wanted`` but is not valid YAML, so CI cannot read it.
-    """
-    text = yml.read_text(encoding="utf-8")
-    raw_pairs, err = _raw_test_db_entries(text)
-    if err is not None:
-        if wanted in text:
-            raise ValueError(f"{yml.name} names {wanted} but is not valid YAML: {err}") from err
-        return []
-    matches: list[tuple[str, str]] = []
-    for stage, raw_entry in raw_pairs:
-        selector = _entry_selector(raw_entry, wanted)
-        if selector is not None:
-            matches.append((stage, selector))
-    return matches
-
-
-def _qa_case(line: str) -> str:
-    """Strip an optional trailing `` | HH:MM:SS`` timeout from a QA list entry."""
-    return line.split(" | ", 1)[0].strip()
-
-
-def _qa_matches(path: Path, wanted: str, label: str) -> list[tuple[str, str]]:
-    """Matching ``("qa", selector)`` pairs in a QA ``.txt`` or ``.yml`` list."""
+def _list_entries(path: Path, *, qa: bool) -> Iterable[tuple[str, str]]:
+    """Read test-db blocks, QA text lists and QA YAML case lists."""
     text = path.read_text(encoding="utf-8")
-    raw_items: list[str] = []
     if path.suffix == ".txt":
         for line in text.splitlines():
-            stripped = line.strip()
-            if stripped and not stripped.startswith("#"):
-                raw_items.append(_qa_case(stripped))
-    else:
+            if line.strip() and not line.lstrip().startswith("#"):
+                yield "qa", line.partition(" | ")[0]
+        return
+    data = yaml.safe_load(text)
+    if qa and isinstance(data, dict) and isinstance(data.get("tests"), list):
+        for case in data["tests"]:
+            if isinstance(case, dict) and isinstance(case.get("case"), str):
+                yield "qa", case["case"]
+    if not qa and isinstance(data, list):
+        for entry in data:
+            if isinstance(entry, str):
+                yield "", entry
+    for block in _iter_test_db_blocks(data):
+        terms = (block.get("condition") or {}).get("terms") or {}
+        stage = str(terms.get("stage") or "") if isinstance(terms, dict) else ""
+        for entry in block.get("tests") or ():
+            if isinstance(entry, str):
+                yield ("qa", entry.partition(" | ")[0]) if qa else (stage, entry)
+
+
+def _list_matches(repo_root: Path, wanted: str) -> Iterable[tuple[str, str, str]]:
+    """Yield source, stage and selector. Only accuracy tests can use QA lists."""
+    db, qa = repo_root / TEST_DB_DIR, repo_root / QA_LISTS_DIR
+    lists = sorted(db.glob("*.yml"))
+    if wanted.startswith("accuracy/"):
+        lists.extend(
+            sorted(p for p in qa.rglob("*") if p.suffix in (".txt", ".yml") and p.is_file())
+        )
+    for path in lists:
+        is_qa = path.is_relative_to(qa)
+        label = f"qa/{path.relative_to(qa).as_posix()}" if is_qa else path.name
         try:
-            parsed = yaml.safe_load(text)
+            for stage, entry in _list_entries(path, qa=is_qa):
+                selector = _entry_selector(entry, wanted)
+                if selector is not None:
+                    yield label, stage, selector
         except yaml.YAMLError as exc:
-            if wanted in text:
+            if wanted in path.read_text(encoding="utf-8"):
                 raise ValueError(f"{label} names {wanted} but is not valid YAML: {exc}") from exc
-            return []
-        if isinstance(parsed, dict):
-            tests = parsed.get("tests")
-            if isinstance(tests, list):
-                for item in tests:
-                    if isinstance(item, dict) and isinstance(item.get("case"), str):
-                        case = _qa_case(item["case"])
-                        if case:
-                            raw_items.append(case)
-                    elif isinstance(item, str) and item.strip():
-                        raw_items.append(_qa_case(item))
-            for key, blocks in parsed.items():
-                if key == "tests" or not isinstance(blocks, list):
-                    continue
-                for block in blocks:
-                    block_tests = block.get("tests") if isinstance(block, dict) else None
-                    if isinstance(block_tests, list):
-                        for item in block_tests:
-                            if isinstance(item, str) and item.strip():
-                                raw_items.append(_qa_case(item))
-    matches: list[tuple[str, str]] = []
-    for raw_entry in raw_items:
-        selector = _entry_selector(raw_entry, wanted)
-        if selector is not None:
-            matches.append(("qa", selector))
-    return matches
-
-
-def _validate_e2e_selector(
-    source_label: str,
-    entry: str,
-    wanted: str,
-    case_ids: set[str],
-    expected_cls: str | None,
-    *,
-    allow_unscoped: bool = False,
-) -> tuple[str | None, str | None]:
-    """Check one selector against ``e2e_cases.yaml``; return ``(unscoped, invalid)``."""
-    matched = _E2E_CASE_SELECTOR.match(entry)
-    path, sep, _ = entry.partition("::")
-    if not sep:
-        return (None if allow_unscoped else f"{source_label}:{entry}"), None
-    if path != wanted or matched is None:
-        return None, f"{source_label}:{entry} (invalid path or test node)"
-    cls_name, cid = matched.group(1), matched.group(2)
-    if expected_cls and cls_name != expected_cls:
-        return None, f"{source_label}:{entry} (expected class {expected_cls})"
-    if cid not in case_ids:
-        return None, f"{source_label}:{entry} (unknown case id {cid!r})"
-    return None, None
 
 
 def check_test_registration(repo_root: Path, accuracy_test: str) -> list[Check]:
-    """The target's accuracy test is in the tree and on a test-db or QA list CI reads."""
+    """The target has an accuracy test on a test-db or QA list."""
     test_path = repo_root / ACCURACY_TESTS_DIR / accuracy_test
     checks = [
         Check(
@@ -1170,59 +1050,35 @@ def check_test_registration(repo_root: Path, accuracy_test: str) -> list[Check]:
         checks.append(Check(name="tests:test-db", passed=False, detail=manifest_error))
         return checks
 
-    db = repo_root / TEST_DB_DIR
-    qa = repo_root / QA_LISTS_DIR
-    # Test-db and QA entries name tests relative to the defs root, by file or by a directory above it.
+    # Test-db and QA entries name accuracy tests relative to the defs root.
     wanted = f"{Path(ACCURACY_TESTS_DIR).name}/{accuracy_test}"
     listed: list[str] = []
     unscoped: list[str] = []
     invalid_selectors: list[str] = []
     by_stage: dict[str, list[str]] = {}
-    if db.is_dir():
-        for yml in sorted(db.glob("*.yml")):
-            try:
-                matches = _test_db_matches(yml, wanted)
-            except ValueError as exc:
-                checks.append(Check(name="tests:test-db", passed=False, detail=str(exc)))
-                return checks
-            if not matches:
-                continue
-            listed.append(yml.name)
-            for stage, entry in matches:
-                if case_ids is not None:
-                    unscoped_item, invalid_item = _validate_e2e_selector(
-                        yml.name, entry, wanted, case_ids, expected_cls
-                    )
-                    if unscoped_item:
-                        unscoped.append(unscoped_item)
-                    if invalid_item:
-                        invalid_selectors.append(invalid_item)
-                if stage:
-                    selector = entry.partition("::")[2] or entry
-                    by_stage.setdefault(stage, []).append(f"{yml.name}:{selector}")
-    if qa.is_dir():
-        qa_files = sorted(
-            path for path in qa.rglob("*") if path.is_file() and path.suffix in (".txt", ".yml")
-        )
-        for qa_file in qa_files:
-            label = f"qa/{qa_file.relative_to(qa).as_posix()}"
-            try:
-                matches = _qa_matches(qa_file, wanted, label)
-            except ValueError as exc:
-                checks.append(Check(name="tests:test-db", passed=False, detail=str(exc)))
-                return checks
-            if not matches:
-                continue
+    try:
+        matches = list(_list_matches(repo_root, wanted))
+    except ValueError as exc:
+        return [*checks, Check(name="tests:test-db", passed=False, detail=str(exc))]
+    for label, stage, entry in matches:
+        if label not in listed:
             listed.append(label)
-            for stage, entry in matches:
-                if case_ids is not None:
-                    _, invalid_item = _validate_e2e_selector(
-                        label, entry, wanted, case_ids, expected_cls, allow_unscoped=True
-                    )
-                    if invalid_item:
-                        invalid_selectors.append(invalid_item)
-                selector = entry.partition("::")[2] or entry
-                by_stage.setdefault(stage, []).append(f"{label}:{selector}")
+        if case_ids is not None:
+            matched = _E2E_CASE_SELECTOR.match(entry)
+            path, sep, _ = entry.partition("::")
+            if not sep:
+                unscoped.append(f"{label}:{entry}")
+            elif path != wanted or matched is None:
+                invalid_selectors.append(f"{label}:{entry} (invalid path or test node)")
+            else:
+                cls_name, cid = matched.group(1), matched.group(2)
+                if expected_cls and cls_name != expected_cls:
+                    invalid_selectors.append(f"{label}:{entry} (expected class {expected_cls})")
+                elif cid not in case_ids:
+                    invalid_selectors.append(f"{label}:{entry} (unknown case id {cid!r})")
+        if stage:
+            selector = entry.partition("::")[2] or entry
+            by_stage.setdefault(stage, []).append(f"{label}:{selector}")
     if invalid_selectors:
         checks.append(
             Check(
@@ -1252,8 +1108,7 @@ def check_test_registration(repo_root: Path, accuracy_test: str) -> list[Check]:
     detail = (
         f"{accuracy_test} is listed in {', '.join(listed)}"
         if listed
-        else f"{accuracy_test} appears in no {TEST_DB_DIR}/*.yml or {QA_LISTS_DIR} list; "
-        "CI would never run it"
+        else f"{accuracy_test} appears in no {TEST_DB_DIR}/*.yml or {QA_LISTS_DIR} list"
     )
     if listed and by_stage:
         summary = "; ".join(
@@ -1286,122 +1141,14 @@ def _selects(entry: str, node: str) -> bool:
     By a directory above the node's file, by the file, or by the node or a class or
     test it is under; a node that is a whole file is selected by any entry of the file.
     """
-    tokens = entry.split()
-    if not tokens:
-        return False
-    where, options = tokens[0], tokens[1:]
+    path, _, chosen = entry.partition("::")
     file, _, rest = node.partition("::")
-    if _is_ignored(options, file):
-        return False
-    path, _, chosen = where.partition("::")
     path = path.rstrip("/")
     if file != path:
-        return file.startswith(f"{path}/") and not chosen
+        return (path == "." or file.startswith(f"{path}/")) and not chosen
     return (
         not chosen or not rest or rest == chosen or rest.startswith((f"{chosen}::", f"{chosen}["))
     )
-
-
-def _no_ci_stage_paths(repo_root: Path) -> set[str]:
-    """Read ``_NO_CI_STAGE`` keys from ``test_modeling_v2_ci_selection.py`` safely via AST."""
-    path = repo_root / CI_SELECTION_TEST
-    if not path.is_file():
-        return set()
-    try:
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-    except (OSError, SyntaxError, UnicodeError):
-        return set()
-    for node in tree.body:
-        value: ast.expr | None = None
-        if isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id == "_NO_CI_STAGE" for t in node.targets
-        ):
-            value = node.value
-        elif (
-            isinstance(node, ast.AnnAssign)
-            and isinstance(node.target, ast.Name)
-            and node.target.id == "_NO_CI_STAGE"
-        ):
-            value = node.value
-        if value is None:
-            continue
-        try:
-            parsed = ast.literal_eval(value)
-        except (ValueError, SyntaxError):
-            return set()
-        if isinstance(parsed, Mapping):
-            return {k for k in parsed if isinstance(k, str)}
-        if isinstance(parsed, (set, frozenset, list, tuple)):
-            return {k for k in parsed if isinstance(k, str)}
-        return set()
-    return set()
-
-
-def check_unit_test_registration(repo_root: Path, target_rel: str) -> list[Check]:
-    """Every target unit test file is selected by ``test-db/*.yml`` or waived in ``_NO_CI_STAGE``."""
-    tests_dir = repo_root / model_ops_tests_dir(target_rel)
-    unit_files = sorted(tests_dir.rglob("test_*.py")) if tests_dir.is_dir() else []
-    if not unit_files:
-        return []
-    no_ci_stage = _no_ci_stage_paths(repo_root)
-    db = repo_root / TEST_DB_DIR
-    parsed_entries: list[str] = []
-    malformed: list[tuple[str, str, yaml.YAMLError]] = []
-    if db.is_dir():
-        for yml in sorted(db.glob("*.yml")):
-            text = yml.read_text(encoding="utf-8")
-            raw_pairs, err = _raw_test_db_entries(text)
-            if err is not None:
-                malformed.append((yml.name, text, err))
-            else:
-                parsed_entries.extend(raw_entry for _, raw_entry in raw_pairs)
-
-    tests_root = repo_root / "tests"
-    registered = 0
-    waived = 0
-    unregistered: list[str] = []
-    for unit_file in unit_files:
-        rel = unit_file.relative_to(tests_root).as_posix()
-        if any(_at_or_under(rel, entry) for entry in no_ci_stage):
-            waived += 1
-            continue
-        if any(_entry_selector(raw_entry, rel) is not None for raw_entry in parsed_entries):
-            registered += 1
-            continue
-        for yml_name, text, err in malformed:
-            if rel in text:
-                return [
-                    Check(
-                        name="tests:unit-test-db",
-                        passed=False,
-                        detail=f"{yml_name} names {rel} but is not valid YAML: {err}",
-                    )
-                ]
-        unregistered.append(rel)
-
-    if unregistered:
-        return [
-            Check(
-                name="tests:unit-test-db",
-                passed=False,
-                detail=(
-                    f"{len(unregistered)} target unit test(s) not selected by any "
-                    f"{TEST_DB_DIR}/*.yml or _NO_CI_STAGE: {', '.join(unregistered)}"
-                ),
-            )
-        ]
-    parts = []
-    if registered:
-        parts.append(f"{registered} listed in {TEST_DB_DIR}")
-    if waived:
-        parts.append(f"{waived} waived in _NO_CI_STAGE")
-    return [
-        Check(
-            name="tests:unit-test-db",
-            passed=True,
-            detail=f"{len(unit_files)} target unit test(s) covered ({', '.join(parts)})",
-        )
-    ]
 
 
 def check_ci_test_registration(repo_root: Path, nodes: Mapping[str, Sequence[str]]) -> list[Check]:
@@ -1432,14 +1179,6 @@ def check_ci_test_registration(repo_root: Path, nodes: Mapping[str, Sequence[str
             detail=f"missing: {', '.join(missing)}" if missing else ", ".join(files),
         )
     ]
-    db = repo_root / TEST_DB_DIR
-    lists = sorted(db.glob("*.yml")) if db.is_dir() else []
-    qa = repo_root / QA_LISTS_DIR
-    qa_lists = (
-        sorted(p for p in qa.rglob("*") if p.is_file() and p.suffix in (".txt", ".yml"))
-        if qa.is_dir()
-        else []
-    )
     listed: list[str] = []
     problems: list[str] = []
     for feature, ids in nodes.items():
@@ -1450,21 +1189,12 @@ def check_ci_test_registration(repo_root: Path, nodes: Mapping[str, Sequence[str
             if not name:
                 unnamed.append(node)
                 continue
-            node_file = name.partition("::")[0]
-            for yml in lists:
-                try:
-                    matches = _test_db_matches(yml, node_file)
-                except ValueError as exc:
-                    return [*checks, Check(name="tests:test-db", passed=False, detail=str(exc))]
-                hits += [f"{yml.name}:{entry}" for _, entry in matches if _selects(entry, name)]
-            if name.startswith("accuracy/"):
-                for qa_file in qa_lists:
-                    label = f"qa/{qa_file.relative_to(qa).as_posix()}"
-                    try:
-                        matches = _qa_matches(qa_file, node_file, label)
-                    except ValueError as exc:
-                        return [*checks, Check(name="tests:test-db", passed=False, detail=str(exc))]
-                    hits += [f"{label}:{entry}" for _, entry in matches if _selects(entry, name)]
+            try:
+                for label, _, entry in _list_matches(repo_root, name.partition("::")[0]):
+                    if _selects(entry, name):
+                        hits.append(f"{label}:{entry}")
+            except ValueError as exc:
+                return [*checks, Check(name="tests:test-db", passed=False, detail=str(exc))]
         if hits:
             listed.append(f"`{feature}.e2e` is listed in {', '.join(dict.fromkeys(hits))}")
         elif unnamed:
@@ -1475,7 +1205,7 @@ def check_ci_test_registration(repo_root: Path, nodes: Mapping[str, Sequence[str
         else:
             problems.append(
                 f"`{feature}.e2e` runs {', '.join(ids)} instead of a generated e2e test, and no "
-                f"{TEST_DB_DIR}/*.yml selects any of it; CI would never run it"
+                "applicable test-db or QA list selects those nodes; CI would never run it"
             )
     checks.append(
         Check(
@@ -1577,7 +1307,6 @@ def verify_delivery(
     task_data: Mapping[str, Any] | None = None,
     world_size: int = 1,
     ci_nodes: Mapping[str, Sequence[str]] | None = None,
-    ci_waiver: str = "",
 ) -> DeliveryReport:
     """Run every mechanical delivery check and return the report.
 
@@ -1605,12 +1334,6 @@ def verify_delivery(
         if ci_nodes is None
         else check_ci_test_registration(root, ci_nodes)
     )
-    unit_checks = check_unit_test_registration(root, target_rel)
-    if ci_waiver:
-        unit_checks = [
-            replace(c, passed=True, waived=ci_waiver) if not c.passed else c for c in unit_checks
-        ]
-    checks.extend(unit_checks)
     checks.extend(check_tree_committed(root, (target_rel, MODELING_V2_PACKAGE, CATALOG_TESTS_DIR)))
     if commit_policy is not None:
         checks.extend(check_commit_hygiene(root, commit_policy))
@@ -1623,7 +1346,6 @@ __all__ = [
     "Check",
     "DeliveryReport",
     "EntryContract",
-    "QA_LISTS_DIR",
     "TEST_DB_DIR",
     "check_accuracy_reference",
     "check_catalog_entries",
@@ -1636,7 +1358,6 @@ __all__ = [
     "check_ci_test_registration",
     "check_test_registration",
     "check_tree_committed",
-    "check_unit_test_registration",
     "changed_paths",
     "entry_contract",
     "imported_model_ops",

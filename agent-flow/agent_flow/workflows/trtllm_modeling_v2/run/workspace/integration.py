@@ -169,7 +169,7 @@ class Integration:
         nothing the integration head lacks starts again at that head
         (:meth:`_caught_up`), so a retry sees what other tasks landed since.
         """
-        tree, dirs = self.tree(task_id), cone(touches, full, repo=self.repo)
+        tree, dirs = self.tree(task_id), cone(touches, full)
         if _checked_out(tree):
             self._widen(tree, dirs)
             self._catch_up(task_id, tree)
@@ -434,13 +434,11 @@ def _under(path: str, root: str) -> bool:
     return path == root or path.startswith(root + "/")
 
 
-def _touched_dir(path: str, repo: Path | None = None) -> str:
+def _touched_dir(path: str) -> str:
     """The directory a ``touches`` entry needs on disk, repo-relative; "" for the top level.
 
-    A trailing ``/`` names a directory explicitly, and a glob names the
-    directory it starts in. Without a trailing ``/``, an existing directory in
-    ``repo`` stays that directory; otherwise a file (including an extensionless
-    path such as ``.github/CODEOWNERS``) needs the directory holding it. A path
+    A file (a last part with a suffix, as the graph reads ``touches``) needs
+    the directory holding it, and a glob the directory it starts in. A path
     that leaves the repository needs nothing.
     """
     path = path.strip()
@@ -450,28 +448,18 @@ def _touched_dir(path: str, repo: Path | None = None) -> str:
     clean = posixpath.normpath(path) if path.strip("/") else "."
     if clean == "." or clean.startswith(("/", "..")):
         return ""
-    if path.endswith("/"):
-        return clean
-    if repo is not None:
-        candidate = repo / clean
-        if candidate.is_dir():
-            return clean
-        if candidate.is_file():
-            return posixpath.dirname(clean)
-    if PurePosixPath(clean).suffix or "/" in clean:
-        return posixpath.dirname(clean)
+    if not path.endswith("/") and PurePosixPath(clean).suffix:
+        clean = posixpath.dirname(clean)
     return clean
 
 
-def cone(
-    touches: Iterable[str] = (), full: bool = False, *, repo: Path | None = None
-) -> tuple[str, ...] | None:
+def cone(touches: Iterable[str] = (), full: bool = False) -> tuple[str, ...] | None:
     """The directories a task's worktree checks out, or None for the whole tree.
 
     :data:`SPARSE_CONE` and the directories ``touches`` names. ``full``, or a
     touched path under :data:`FULL_TREE_ROOTS`, asks for the whole tree.
     """
-    dirs = {_touched_dir(path, repo=repo) for path in touches} - {""}
+    dirs = {_touched_dir(path) for path in touches} - {""}
     if full or any(d.split("/")[0] in FULL_TREE_ROOTS for d in dirs):
         return None
     dirs |= set(SPARSE_CONE)
