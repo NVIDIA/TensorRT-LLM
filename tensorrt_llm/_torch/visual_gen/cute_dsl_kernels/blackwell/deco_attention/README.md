@@ -138,9 +138,9 @@ attention(operands, out, rescale_threshold=2.0)
   tensor on the device of `q` at a 16-byte aligned address (as every allocation is). A pair `(rows_q, rows_k)`
   gives Gq and Gk rows of their own. Both tensors must be one-dimensional, or both must use the
   per-sample form `[B, m]` with `valid_seq_lens`. Their sample counts can differ. The default,
-  `sample_rows(seq_len, rank=rank)`, holds 1/256 of the tokens and
-  at least twice the channels of the larger term (never fewer than 64). `rate` and `min_rows` change both:
-  `sample_rows(seq_len, rank=rank, rate=1 / 64, min_rows=256)`; the draws of one length are nested, a smaller one
+  `sample_rows(seq_len, rank=rank)`, holds 1/64 of the tokens and
+  at least twice the channels of the larger term (never fewer than 1,024). `rate` and `min_rows` change both, as in
+  `sample_rows(seq_len, rank=rank, rate=1 / 128, min_rows=256)`. Draws of one length are nested, with a smaller one
   being the start of a larger one. With a boolean `tokens` mask of shape `[B, seq_len]`, each sample draws
   from its first `n` rows, where `n` is the number of true mask entries. Rows follow the unmasked permutation
   order and repeat as needed to fill the `[B, m]` output. An empty prefix gives row 0.
@@ -216,8 +216,9 @@ preparation rotates the 128 head channels of Q and K with a fixed sign-randomize
 basis rows the directions that hold most of the energy of Q and K, and appends r_q + r_k compensation channels: the
 rounding residual of one operand, projected on the directions of its term, against the projection of the other
 operand. The QK is then one block-scaled product over 192 or 256 channels in NVFP4 and over 128, 160 or 192 channels
-in MXFP8. Standalone `prepare` defaults to `qk_smoothing=False`; `run_attention` and VisualGen's
-`DeCoQuantAttentionConfig` always smooth Q and K. With `qk_smoothing=True`, preparation draws stratified valid rows on
+in MXFP8. Standalone `prepare` defaults to `qk_smoothing=False`, `run_attention` defaults to `qk_smoothing=True` (and
+still accepts `qk_smoothing=False`), and VisualGen's `DeCoQuantAttentionConfig` always smooths Q and K. With
+`qk_smoothing=True`, preparation draws stratified valid rows on
 chip (`QK_SMOOTHING_SAMPLE_ROWS` in `constants.py`) and moves the sampled K mean toward zero, at most to the sampled
 midrange (`0` when their signs differ). It then equalizes the per-channel token-normalized peaks of Q and K within the
 `QK_SMOOTHING_MAX_FACTOR` bound. A supplied K Gram whose uncentered trace is below `MIN_GRAM_TRACE` still counts as

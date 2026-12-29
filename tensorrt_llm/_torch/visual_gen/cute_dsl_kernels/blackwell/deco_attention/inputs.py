@@ -300,15 +300,17 @@ def check_perm(perm: torch.Tensor, batch: int, seq_len_kv: int, device: torch.de
         or perm.dim() != 2
         or perm.shape[1] != seq_len_kv
         or perm.shape[0] not in (1, batch)
+        or (perm.numel() > 0 and perm.data_ptr() % 16 != 0)
     ):
         got = (
-            f"shape={tuple(perm.shape)}, dtype={perm.dtype}, device={perm.device}"
+            f"shape={tuple(perm.shape)}, dtype={perm.dtype}, device={perm.device}, "
+            f"align={perm.data_ptr() % 16}"
             if torch.is_tensor(perm)
             else type(perm).__name__
         )
         raise ValueError(
-            f"perm must be a contiguous int32 tensor of shape {(1, seq_len_kv)} or "
-            f"{(batch, seq_len_kv)} on {device}; got {got}"
+            f"perm must be a 16-byte aligned contiguous int32 tensor of shape {(1, seq_len_kv)} "
+            f"or {(batch, seq_len_kv)} on {device}; got {got}"
         )
     return 0 if perm.shape[0] == 1 else seq_len_kv
 

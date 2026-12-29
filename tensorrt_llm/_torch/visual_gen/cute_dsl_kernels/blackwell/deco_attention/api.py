@@ -398,9 +398,10 @@ def prepare(
         key_tags: None, or a 1-D integer tensor [SK] on the input device tagging each key modality (0 visual,
             positive other modalities, negative padding). Mutually exclusive with perm. Preparation gathers K and V in
             ``inputs.key_order`` order without changing exact attention.
-        perm: None, or a contiguous int32 key permutation ``[1, SK]`` or ``[B, SK]`` on the input device (for example
-            from ``inputs.key_order``). Mutually exclusive with key_tags. When None, preparation derives ``perm`` via
-            ``inputs.key_order``.
+        perm: None, or a 16-byte aligned contiguous int32 key permutation ``[1, SK]`` or ``[B, SK]`` on the input
+            device (for example from ``inputs.key_order``). Mutually exclusive with key_tags. When valid_seq_lens or
+            valid_kv_lens is given, the first n entries of each row must be a permutation of the n valid keys 0..n-1
+            so padded keys stay past the valid prefix. When None, preparation derives ``perm`` via ``inputs.key_order``.
     """
     family, pv, qk = _family(pv, qk)
     if not isinstance(qk_smoothing, bool):

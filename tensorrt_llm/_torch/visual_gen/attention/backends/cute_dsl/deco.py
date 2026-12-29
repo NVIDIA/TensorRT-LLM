@@ -40,7 +40,7 @@ from typing import Any
 import torch
 
 from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell import _deco_eligibility
-from tensorrt_llm._torch.visual_gen.utils import kernel_tags
+from tensorrt_llm._torch.visual_gen.utils import Modality, kernel_tags, validate_kernel_tags
 from tensorrt_llm.logger import logger
 from tensorrt_llm.visual_gen.args import DeCoQuantAttentionConfig
 
@@ -188,12 +188,15 @@ class DeCoAttention(AttentionBackend):
         **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Return the output and, with with_lse, the LSE of forward_with_lse."""
-        token_tags, kv_token_tags = kernel_tags(
-            kwargs.get("token_tags"),
-            kwargs.get("kv_token_tags"),
+        raw_token_tags = kwargs.get("token_tags")
+        raw_kv_token_tags = kwargs.get("kv_token_tags")
+        # Validate tags eagerly (even when delegating), and defer scalar-to-tensor tag resolution
+        # to _launch (outside torch.compile) so modality_tags hits its cache.
+        validate_kernel_tags(
+            raw_token_tags,
+            raw_kv_token_tags,
             q.shape[1],
             k.shape[1],
-            q.device,
             cross_attention=self.is_cross_attention,
         )
         key_padding_mask = kwargs.get("key_padding_mask")
@@ -207,7 +210,9 @@ class DeCoAttention(AttentionBackend):
             attention_mask = kwargs.get("attention_mask", PredefinedAttentionMask.FULL)
             reason = self._fallback_reason(q, k, v, attention_mask, key_padding_mask)
             if reason is None:
-                return self._launch(q, k, v, key_padding_mask, token_tags, kv_token_tags, with_lse)
+                return self._launch(
+                    q, k, v, key_padding_mask, raw_token_tags, raw_kv_token_tags, with_lse
+                )
             if not self._noted_unquantized:
                 self._note_unquantized(reason)
         if q.is_cuda and not torch.compiler.is_compiling():
@@ -314,8 +319,8 @@ class DeCoAttention(AttentionBackend):
         k: torch.Tensor,
         v: torch.Tensor,
         key_padding_mask: torch.Tensor | None,
-        token_tags: torch.Tensor | None,
-        kv_token_tags: torch.Tensor | None,
+        token_tags: Modality | torch.Tensor | None,
+        kv_token_tags: Modality | torch.Tensor | None,
         with_lse: bool,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Prepare operands and launch attention outside the compiled caller; with with_lse, also return the LSE of
@@ -323,6 +328,14 @@ class DeCoAttention(AttentionBackend):
         kernels = deco_attention
         assert kernels is not None
         config = self.quant_attention_config
+        q_tags, k_tags = kernel_tags(
+            token_tags,
+            kv_token_tags,
+            q.shape[1],
+            k.shape[1],
+            q.device,
+            cross_attention=self.is_cross_attention,
+        )
         res = kernels.run_attention(
             q,
             k,
@@ -334,9 +347,9 @@ class DeCoAttention(AttentionBackend):
             q_sample_rate=config.q_sample_rate,
             k_sample_rate=config.k_sample_rate,
             key_padding_mask=key_padding_mask,
-            token_tags=token_tags,
-            kv_token_tags=kv_token_tags,
-            shared_sequence=self._shares_qk_sequence(q, k, kv_token_tags),
+            token_tags=q_tags,
+            kv_token_tags=k_tags,
+            shared_sequence=self._shares_qk_sequence(q, k, k_tags),
             with_lse=with_lse,
         )
         return res if with_lse else (res, None)

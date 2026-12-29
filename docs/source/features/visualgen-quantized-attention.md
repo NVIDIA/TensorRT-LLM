@@ -107,13 +107,13 @@ After a recipe meets the quality target, benchmark its end-to-end throughput wit
 | `q_channels` | int ≥ 0, multiple of 16, or `null` | `null` | Compensation channels for the Q-residual term (`null` selects the GPU/`qk_dtype` default; `0` drops the term). |
 | `k_channels` | int ≥ 0, multiple of 16, or `null` | `null` | Compensation channels for the K-residual term (`null` selects the GPU/`qk_dtype` default; `0` drops the term). |
 | `basis` | `"shared" \| "separate"` | `"shared"` | `shared`: one basis from the trace-normalized Q + K Gram sum; `separate`: the Q-residual basis from the K Gram matrix and the K-residual basis from the Q Gram matrix. |
-| `q_sample_rate` | float in `(0, 1]` | `1/64` | Fraction of the sequence length used for the Q Gram sample budget. |
-| `k_sample_rate` | float in `(0, 1]` | `1/64` | Fraction of the sequence length used for the K Gram sample budget. |
+| `q_sample_rate` | float in `(0, 1]` | `1/64` | Fraction of the sequence length used for the Q Gram sample budget (minimum 1,024 rows). |
+| `k_sample_rate` | float in `(0, 1]` | `1/64` | Fraction of the sequence length used for the K Gram sample budget (minimum 1,024 rows). |
 
 To migrate a configuration from an earlier release:
 
 - For VC-Attention, replace `vc_attention: true` with `algorithm: vc_attention` (`VCQuantAttentionConfig` in Python) and rename `vc_repair_budget` to `repair_budget`. Remove any explicit block-size fields because the algorithm fixes their values.
-- For DeCo-Attention, replace `deco_attention: true` with `algorithm: deco_attention` (`DeCoQuantAttentionConfig` in Python) and remove any explicit block-size fields.
+- For DeCo-Attention, replace `deco_attention: true` with `algorithm: deco_attention` (`DeCoQuantAttentionConfig` in Python) and remove any explicit block-size fields. Also delete `qk_smoothing` and `min_sample_rows` from v1.4.0rc7 or rc8 configs because Q/K smoothing is always enabled and the sample floor is fixed at 1,024 rows.
 - On `TRTLLM`, a recipe with nonzero `q_block_size` and `k_block_size` and neither legacy flag enabled uses SageAttention. Add `algorithm: sage_attention` (`SageQuantAttentionConfig` in Python) and keep the Q and K block sizes. Remove `v_block_size` because SageAttention always uses per-channel V scaling.
 - For other recipes, use the default recipe (`QuantAttentionConfig` in Python). For `CUTEDSL` MXFP8 and NVFP4 recipes, first replace `v_block_size: 1` with `v_scale_granularity: per_channel`. Then remove any remaining legacy block-size fields.
 
@@ -392,7 +392,7 @@ Config validation runs before model construction without querying the GPU, so wh
 
 - **Compensation channels and bases.** Each residual uses a multiple of 16 channels. Set either count to zero to drop that term. `basis: shared` (default) uses one eigendecomposition on the sum of the trace-normalized Q and K Gram matrices. `basis: separate` takes the Q-residual basis from the K Gram matrix and the K-residual basis from the Q Gram matrix, and two active terms take a second eigendecomposition.
 - **Q/K smoothing.** Each preparation CTA draws stratified valid-prefix rows on chip, independent of `token_tags`. It moves the sampled K mean toward zero, at most to the sampled midrange, and uses zero when their signs differ. It then equalizes the per-channel token-normalized peaks of Q and K. This also runs at `(0, 0)` uncompensated ranks with zero attention-kernel cost.
-- **Sampling.** `q_sample_rate` and `k_sample_rate` set the Gram sample budgets only. Each budget uses the configured fraction of the padded sequence length, bounded below by the kernel's minimum sample floor and above by the sequence length. Tagged sequences apply the budget to valid visual rows and include all valid non-visual rows. Padding is excluded from both groups.
+- **Sampling.** `q_sample_rate` and `k_sample_rate` set the Gram sample budgets only. Each budget uses the configured fraction of the padded sequence length, at least 1,024 rows and at most the sequence length. Tagged sequences apply the budget to valid visual rows and include all valid non-visual rows. Padding is excluded from both groups.
 
 **Configuration.**
 
@@ -426,7 +426,7 @@ Start with the minimal YAML above and check that the target layer runs DeCo. Sel
 |---|---|
 | Flexibly trade QK width vs fidelity | Tune `q_channels` and `k_channels` in multiples of 16 within the GPU/`qk_dtype` ceiling (NVFP4: up to 128 total on SM100/SM103/SM107 and 64 on SM120; MXFP8: up to 64 total on SM100/SM103/SM107). Even splits work well: for example, raise NVFP4 from `32/32` to `64/64` on SM100/SM103 for higher fidelity, lower NVFP4 from `64/64` to `32/32` on SM107 for lower latency, or switch to `qk_dtype: mxfp8` (`16/16`, `32/32`, or uncompensated `0/0`) when higher Q/K precision is needed. |
 | Handle asymmetric Q/K distributions (e.g., multimodal sequences) | Set `basis: separate` so each residual term projects onto the leading eigenvectors of the other operand's Gram matrix. When K spans a wider or more diverse distribution than Q, also raise `k_sample_rate` (or `q_sample_rate` symmetrically) for denser Gram estimation. |
-| Reduce preparation time | Lower `q_sample_rate` and `k_sample_rate` together on long sequences. For example, halving both rates from `1/64` to `0.0078125` (`1/128`) cuts each Gram budget from 2,048 to 1,024 at a padded length of 131,072, down to the kernel's minimum sample floor. |
+| Reduce preparation time | Lower `q_sample_rate` and `k_sample_rate` together on long sequences where the rate-derived budget exceeds the 1,024-row minimum. For example, halving both rates from `1/64` to `0.0078125` (`1/128`) cuts each Gram budget from 2,048 to 1,024 at a padded length of 131,072. |
 | Prioritize throughput on RTX Blackwell (SM120) | Try `v_dtype: nvfp4`. Compare outputs per second at your production batch size and LPIPS against the `v_dtype: fp8` default. |
 
 ## Layer and step exclusions

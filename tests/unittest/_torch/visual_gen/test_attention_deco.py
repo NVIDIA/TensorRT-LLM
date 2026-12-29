@@ -2257,14 +2257,16 @@ def test_deco_key_order_cache_validation_and_inference_mode(
             deco_attention.key_order(seq_len, cpu, valid_kv_lens=bad_lens)  # type: ignore[arg-type]
     assert check_perm(p0, 3, seq_len, cpu) == 0
     assert check_perm(p_hit1, 2, seq_len, cpu) == seq_len
+    misaligned_perm = torch.zeros(seq_len + 1, dtype=torch.int32)[1:].view(1, seq_len)
     for bad_perm in (
         p0[0],
         p0.long(),
         p_hit1.t(),
         torch.zeros((3, seq_len), dtype=torch.int32),
         torch.zeros((1, seq_len - 1), dtype=torch.int32),
+        misaligned_perm,
     ):
-        with pytest.raises(ValueError, match="perm must be a contiguous int32 tensor"):
+        with pytest.raises(ValueError, match="perm must be a 16-byte aligned contiguous int32"):
             check_perm(bad_perm, 2, seq_len, cpu)
 
     # run_attention derives perm via key_order and passes perm (not key_tags) to prepare
@@ -3852,6 +3854,7 @@ def test_deco_sm120_prep_cross_compile(
     require_deco_kernels, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Cross-compile SM120 NVFP4-PV and FP8-PV prep chains so non-SM120 CI catches trace errors."""
+    import cutlass
     import cutlass.cute as cute
     from cutlass import Int32
     from cutlass.cute.runtime import make_ptr
@@ -3873,6 +3876,8 @@ def test_deco_sm120_prep_cross_compile(
     )
 
     require_deco_kernels()
+    if deco_target.arch() != getattr(cutlass.Arch, "sm_100a", None):
+        pytest.skip("SM120 cross-compile check runs once on SM100 pre-merge CI.")
     monkeypatch.setattr(deco_target, "has_redux_f32", lambda: False)
     ptr = make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=4)
     for host in (nvfp4_host, fp8_host):
@@ -3895,3 +3900,62 @@ def test_deco_sm120_prep_cross_compile(
                 head_groups,
                 options="--gpu-arch sm_120a",
             )
+
+
+def test_deco_hoisted_tags_hit_order_caches_under_compile_and_capture(
+    require_deco_kernels, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hoisted modality_tags hit key_order and _ordered_rows caches across compiled blocks and
+    within a CUDA graph capture, including scalar-Modality + tensor kv_token_tags calls."""
+    device = require_deco_kernels("fp8")
+    seq_q, seq_k, text_len, heads, kv_heads = 2048, 2112, 64, 4, 2
+    q = torch.randn(1, seq_q, heads, HEAD_DIM, dtype=torch.bfloat16, device=device)
+    k = torch.randn(1, seq_k, kv_heads, HEAD_DIM, dtype=torch.bfloat16, device=device)
+    v = torch.randn(1, seq_k, kv_heads, HEAD_DIM, dtype=torch.bfloat16, device=device)
+
+    attn = DeCoAttention(
+        layer_idx=0,
+        num_heads=heads,
+        head_dim=HEAD_DIM,
+        num_kv_heads=kv_heads,
+        dtype=torch.bfloat16,
+        quant_attention_config=DeCoQuantAttentionConfig(),
+    )
+
+    # Warm eagerly outside compiled blocks, mirroring Cosmos3 / Qwen-Image / GLM-Image / FLUX.3.
+    kv_tags = modality_tags((Modality.TEXT, text_len), (Modality.VISUAL, seq_q), device=device)
+    attn(q, k, v, token_tags=Modality.VISUAL, kv_token_tags=kv_tags)
+
+    orig_argsort = torch.argsort
+    sorts = 0
+
+    def counting_argsort(*args, **kwargs):
+        nonlocal sorts
+        sorts += 1
+        return orig_argsort(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "argsort", counting_argsort)
+
+    # Under per-block torch.compile, hoisted tags and deferred kernel_tags hit both order caches.
+    compiled_block = torch.compile(
+        lambda xq, xk, xv, tags: attn(xq, xk, xv, token_tags=Modality.VISUAL, kv_token_tags=tags)
+    )
+    compiled_block(q, k, v, kv_tags)
+    compiled_block(q, k, v, kv_tags)
+    assert sorts == 0
+
+    # Under CUDA graph capture, modality_tags reuses the warmed tensor so multi-layer capture
+    # computes each order once instead of once per layer.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured_tags = [
+            modality_tags((Modality.TEXT, text_len), (Modality.VISUAL, seq_q), device=device)
+            for _ in range(3)
+        ]
+        for t in captured_tags:
+            attn(q, k, v, token_tags=Modality.VISUAL, kv_token_tags=t)
+    assert all(t is kv_tags for t in captured_tags)
+    # One sort for key_order(kv_tags), one for _ordered_rows(q_tags), one for _ordered_rows(kv_tags).
+    assert sorts == 3
+    graph.replay()
+    torch.cuda.synchronize(device)

@@ -342,7 +342,8 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
         status="prototype",
         description=(
             "Fraction of the full sequence length, including padding, used to set the Q Gram "
-            "sample budget. In tagged sequences the budget applies to visual rows."
+            "sample budget, with a fixed minimum of 1,024 rows. In tagged sequences the budget "
+            "applies to visual rows."
         ),
     )
     k_sample_rate: DeCoSampleRate = Field(
@@ -350,7 +351,8 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
         status="prototype",
         description=(
             "Fraction of the full sequence length, including padding, used to set the K Gram "
-            "sample budget. In tagged sequences the budget applies to visual rows."
+            "sample budget, with a fixed minimum of 1,024 rows. In tagged sequences the budget "
+            "applies to visual rows."
         ),
     )
 

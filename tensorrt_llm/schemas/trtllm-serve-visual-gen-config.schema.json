@@ -460,7 +460,7 @@
         },
         "k_sample_rate": {
           "default": 0.015625,
-          "description": "Fraction of the full sequence length, including padding, used to set the K Gram sample budget. In tagged sequences the budget applies to visual rows.",
+          "description": "Fraction of the full sequence length, including padding, used to set the K Gram sample budget, with a fixed minimum of 1,024 rows. In tagged sequences the budget applies to visual rows.",
           "exclusiveMinimum": 0.0,
           "maximum": 1.0,
           "status": "prototype",
@@ -485,7 +485,7 @@
         },
         "q_sample_rate": {
           "default": 0.015625,
-          "description": "Fraction of the full sequence length, including padding, used to set the Q Gram sample budget. In tagged sequences the budget applies to visual rows.",
+          "description": "Fraction of the full sequence length, including padding, used to set the Q Gram sample budget, with a fixed minimum of 1,024 rows. In tagged sequences the budget applies to visual rows.",
           "exclusiveMinimum": 0.0,
           "maximum": 1.0,
           "status": "prototype",

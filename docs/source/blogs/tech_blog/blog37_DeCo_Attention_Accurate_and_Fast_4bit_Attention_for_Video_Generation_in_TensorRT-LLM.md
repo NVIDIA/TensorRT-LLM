@@ -352,7 +352,7 @@ Both halves are also general. The compensation needs no training, calibration, o
 
 DeCo-Attention was added to VisualGen's `CUTEDSL` backend in [#22614](https://github.com/NVIDIA/TensorRT-LLM/pull/22614). It runs on existing Wan2.2, HunyuanVideo-1.5, and MiniMax-H3 checkpoints.
 
-To serve Wan2.2 with NVFP4 QK and FP8 PV, save this YAML as `config.yml`. The results in this post used an earlier recipe without Q/K smoothing, with 32 compensation channels per term on every GPU, and with 1/256 sampling (at least 64 rows). VisualGen now always applies Q/K smoothing, uses a shared basis, samples 1/64 of the sequence, and defaults to 64 channels per term (256-channel QK) on VR200. To match the post's compensation width and sample rate, set `q_channels` and `k_channels` to `32` and `q_sample_rate` and `k_sample_rate` to `0.00390625` (`1/256`).
+To serve Wan2.2 with NVFP4 QK and FP8 PV, save this YAML as `config.yml`. The results in this post used an earlier recipe without Q/K smoothing, with 32 compensation channels per term on every GPU, and with 1/256 sampling (at least 64 rows). VisualGen now always applies Q/K smoothing, uses a shared basis, samples 1/64 of the sequence with a fixed 1,024-row minimum, and defaults to 64 channels per term (256-channel QK) on VR200. The post's exact recipe can no longer be selected from the config, though setting `q_channels` and `k_channels` to `32` matches its compensation width.
 
 ```yaml
 attention_config:
