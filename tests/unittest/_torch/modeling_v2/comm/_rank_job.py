@@ -103,6 +103,7 @@ def spawn_pg(launcher: str, deadline_s: int, world_size: int | None = None) -> N
     )
     deadline = time.monotonic() + deadline_s
     workers = []
+    succeeded = False
     try:
         for rank in range(world_size):
             workers.append(
@@ -118,13 +119,15 @@ def spawn_pg(launcher: str, deadline_s: int, world_size: int | None = None) -> N
                 if code not in (0, None):
                     raise AssertionError(f"{world_size}-rank run failed: rank {rank} exited {code}")
             if None not in codes:
+                succeeded = True
                 return
             if time.monotonic() >= deadline:
                 raise AssertionError(f"{world_size}-rank run did not finish in {deadline_s}s")
             time.sleep(0.5)
     finally:
-        for worker in workers:
-            if worker.poll() is None:
+        if not succeeded:
+            # Children can hold the output pipes open after their group leader exits.
+            for worker in workers:
                 try:
                     os.killpg(worker.pid, signal.SIGKILL)
                 except ProcessLookupError:
