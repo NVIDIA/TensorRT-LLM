@@ -1,13 +1,24 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Compare the masked NVFP4 expert pipeline with independent per-expert projections."""
+"""Compare the masked NVFP4 expert pipeline with independent per-expert projections, and the
+row-bounded BF16 expert activation with its single expression."""
+
+from collections.abc import Callable
 
 import pytest
 import torch
+from torch.nn import functional as F
 
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.nvfp4_gemm import nvfp4_gemm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
-from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import archs
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import archs, moe
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.moe import (
+    _ACT_ROWS,
+    _weighted_clamped_relu2_,
+    clamped_relu2,
+    grouped_chunked_experts,
+    grouped_experts,
+)
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__default.ops import (
     grouped_quantized_experts,
 )
@@ -19,6 +30,24 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__def
     check_expert_bank_formats,
     projection_parts,
 )
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.gemm.grouped_mm_sm90 import (
+    grouped_mm_sm90,
+)
+
+_SM90_ONLY = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != archs.SM_90,
+    reason="only the SM90 targets bound the BF16 expert activation rows",
+)
+_MM_FNS = pytest.mark.parametrize(
+    "mm_fn", [F.grouped_mm, grouped_mm_sm90], ids=["grouped_mm", "grouped_mm_sm90"]
+)
+
+
+def _assert_bitwise(actual: torch.Tensor, expected: torch.Tensor) -> None:
+    """Assert the same shape, dtype and bits. Unlike torch.equal, -0.0 differs from +0.0."""
+    assert actual.shape == expected.shape and actual.dtype == expected.dtype
+    bits = {1: torch.int8, 2: torch.int16, 4: torch.int32, 8: torch.int64}[actual.element_size()]
+    assert torch.equal(actual.contiguous().view(bits), expected.contiguous().view(bits))
 
 
 @pytest.mark.cpu_only
@@ -321,3 +350,180 @@ def test_expert_graph_replay_matches_eager_after_routing_change():
     graph.replay()
     assert not torch.equal(original, expected)
     torch.testing.assert_close(captured, expected, rtol=0, atol=0)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("num_rows", [5, 8, 9, 21], ids=["fewer", "equal", "one_more", "remainder"])
+def test_row_blocked_activation_is_the_single_expression(num_rows: int) -> None:
+    block_rows, clamp = 8, 10.0
+    gen = torch.Generator().manual_seed(num_rows)
+    # Magnitudes up to several clamps also exercise the saturated tanh.
+    hidden = (torch.randn((num_rows, 64), generator=gen) * 16).bfloat16()
+    scale = torch.rand(num_rows, generator=gen)
+    # Each form weights the rows as the unbounded call of `_grouped_experts` or
+    # `grouped_chunked_experts` does.
+    for fused_scale, expected in (
+        (True, clamped_relu2(hidden, clamp, scale)),
+        (False, (clamped_relu2(hidden, clamp).float() * scale[:, None]).to(hidden.dtype)),
+    ):
+        assert not torch.equal(expected, hidden)
+        blocked = hidden.clone()
+
+        out = _weighted_clamped_relu2_(blocked, scale, clamp, block_rows, fused_scale=fused_scale)
+        assert out is blocked
+        _assert_bitwise(blocked, expected)
+
+
+def _grouped_mm_reference(a: torch.Tensor, b: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
+    """CPU stand-in for `F.grouped_mm(a, b, offs=offs)`; the unused suffix rows stay zero."""
+    out = a.new_zeros((a.shape[0], b.shape[2]))
+    start = 0
+    for group, end in enumerate(offs.tolist()):
+        out[start:end] = (a[start:end].float() @ b[group].float()).to(a.dtype)
+        start = end
+    return out
+
+
+def _local_bf16_experts(
+    tokens: int, seed: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Two distinct experts per token out of 4, all on EP rank 0: every slot is a live row."""
+    gen = torch.Generator().manual_seed(seed)
+    latent, inter, num_experts = 8, 16, 4
+    x = torch.randn((tokens, latent), generator=gen).bfloat16()
+    ids = torch.rand((tokens, num_experts), generator=gen).argsort(dim=1)[:, :2].int()
+    scores = torch.rand((tokens, 2), generator=gen)
+    # Magnitudes up to several clamps also exercise the saturated tanh.
+    up = (torch.randn((num_experts, inter, latent), generator=gen) * 4).bfloat16()
+    down = (torch.randn((num_experts, latent, inter), generator=gen) * 0.05).bfloat16()
+    return x, ids, scores, up, down
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "chunked", [False, True], ids=["grouped_experts", "grouped_chunked_experts"]
+)
+def test_activation_bound_splits_the_live_rows_bitwise(
+    monkeypatch: pytest.MonkeyPatch, chunked: bool
+) -> None:
+    # 8193 tokens x 2 local slots: 16386 live expert rows and a spare row. The live rows lie on
+    # both sides of the _ACT_ROWS boundary.
+    x, ids, scores, up, down = _local_bf16_experts(8193, seed=7)
+    rows = ids.numel() + 1
+    assert ids.numel() > _ACT_ROWS
+    activated: list[int] = []
+
+    def record(
+        h: torch.Tensor, clamp: float, row_scale: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        activated.append(h.shape[0])
+        return clamped_relu2(h, clamp, row_scale)
+
+    monkeypatch.setattr(moe, "clamped_relu2", record)
+
+    def run(**act_rows: int | None) -> torch.Tensor:
+        if chunked:
+            return grouped_chunked_experts(
+                x,
+                ids,
+                scores,
+                up.shape[0],
+                lambda start, end, active: up[start:end],
+                lambda start, end, active: down[start:end],
+                0,
+                10.0,
+                mm_fn=_grouped_mm_reference,
+                **act_rows,
+            )
+        return grouped_experts(
+            x, ids, scores, up, down, 0, 10.0, mm_fn=_grouped_mm_reference, **act_rows
+        )
+
+    unbounded = run(act_rows=None)
+    assert activated == [rows]
+    activated.clear()
+    # grouped_chunked_experts bounds by default. The SM90 decoder binds grouped_experts with
+    # act_rows=_ACT_ROWS.
+    bounded = run() if chunked else run(act_rows=_ACT_ROWS)
+    _assert_bitwise(bounded, unbounded)
+    # MV2-EXCEPTION(unit-test): act_rows bounds the activation temporaries; the rows of each
+    # activation call are that bound.
+    assert max(activated) <= _ACT_ROWS and sum(activated) == rows
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("act_rows", [0, -1])
+def test_activation_bound_must_be_a_positive_row_count(act_rows: int) -> None:
+    # A negative bound would skip the activation of every row and return a wrong result.
+    x, ids, scores, up, down = _local_bf16_experts(3, seed=1)
+    message = "act_rows must be None or a positive number of rows"
+    with pytest.raises(ValueError, match=message):
+        grouped_experts(x, ids, scores, up, down, 0, 10.0, act_rows=act_rows)
+    with pytest.raises(ValueError, match=message):
+        grouped_chunked_experts(
+            x, ids, scores, 4, lambda *_: up, lambda *_: down, 0, 10.0, act_rows=act_rows
+        )
+
+
+def _routed_bf16_experts(
+    tokens: int, seed: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Two distinct experts per token out of 8. EP rank 1 holds experts 4 to 7, so both local
+    and remote rows reach its grouped GEMMs."""
+    device = torch.device("cuda")
+    gen = torch.Generator(device=device).manual_seed(seed)
+    latent, inter, num_local, num_experts = 128, 256, 4, 8
+    x = torch.randn((tokens, latent), generator=gen, device=device).bfloat16()
+    ranks = torch.rand((tokens, num_experts), generator=gen, device=device)
+    ids = ranks.argsort(dim=1)[:, :2].int()
+    scores = torch.rand((tokens, 2), generator=gen, device=device)
+    up = (torch.randn((num_local, inter, latent), generator=gen, device=device) * 0.5).bfloat16()
+    down = (torch.randn((num_local, latent, inter), generator=gen, device=device) * 0.05).bfloat16()
+    local = ids // num_local == 1
+    assert bool(local.any()) and not bool(local.all())
+    return x, ids, scores, up, down
+
+
+@_SM90_ONLY
+@_MM_FNS
+def test_bounded_activation_rows_keep_grouped_experts_bitwise(
+    mm_fn: Callable[..., torch.Tensor],
+) -> None:
+    # 37 tokens x 2 slots + 1 spare row: 75 expert rows, nine blocks of 8 and a remainder of 3.
+    x, ids, scores, up, down = _routed_bf16_experts(37, seed=3)
+    args = (x, ids, scores, up, down, 1, 10.0)
+    expected = grouped_experts(*args, mm_fn=mm_fn)
+    assert bool(expected.abs().amax() > 0)
+
+    _assert_bitwise(grouped_experts(*args, mm_fn=mm_fn, act_rows=8), expected)
+
+
+@_SM90_ONLY
+@_MM_FNS
+def test_chunked_experts_bound_the_activation_rows_by_default(
+    mm_fn: Callable[..., torch.Tensor],
+) -> None:
+    # 8193 tokens x 2 slots + 1 spare row: 16387 expert rows, above _ACT_ROWS, so the default
+    # computes each chunk's activation in two blocks. Chunks of 3 experts split the 4 local ones.
+    x, ids, scores, up, down = _routed_bf16_experts(8193, seed=5)
+    assert 2 * x.shape[0] + 1 > _ACT_ROWS
+
+    def run(**act_rows: int | None) -> torch.Tensor:
+        return grouped_chunked_experts(
+            x,
+            ids,
+            scores,
+            up.shape[0],
+            lambda start, end, active: up[start:end],
+            lambda start, end, active: down[start:end],
+            1,
+            10.0,
+            chunk_size=3,
+            mm_fn=mm_fn,
+            **act_rows,
+        )
+
+    unbounded = run(act_rows=None)
+    assert bool(unbounded.abs().amax() > 0)
+    _assert_bitwise(run(), unbounded)
+    _assert_bitwise(run(act_rows=1000), unbounded)

@@ -734,6 +734,11 @@ def test_index_state_decode_plan_bounds_passes_and_derives_split_maps(
     class _KvMgr(SimpleNamespace):
         __hash__ = object.__hash__
 
+    def _stub_topk(logits, lengths, indices, row_starts=None):
+        del lengths, row_starts
+        top = logits.topk(8, dim=-1).indices.to(torch.int32)
+        indices[: logits.shape[0]].copy_(top)
+
     # Exercise unit-row fallback across bounded passes when w > score_rows.
     monkeypatch.setattr(shortcut_indexer, "_DECODE_SCORE_BYTES", 4 * 8 * 32)
     state = IndexState(
@@ -745,6 +750,7 @@ def test_index_state_decode_plan_bounds_passes_and_derives_split_maps(
         heads_per_kv=16,
         kv_heads=1,
         head_dim=128,
+        index_topk_op=_stub_topk,
     )
     kv_mgr = _KvMgr(mixed_precision_max_seq_len=32, nvfp4_index_key=False)
     md = SimpleNamespace(
@@ -790,13 +796,7 @@ def test_index_state_decode_plan_bounds_passes_and_derives_split_maps(
         for local_idx, rid in enumerate(row_ids.tolist()):
             logits[local_idx, rid % logits.shape[1]] = 100.0 + float(rid)
 
-    def _stub_topk(logits, lengths, indices, row_starts=None):
-        del lengths, row_starts
-        top = logits.topk(8, dim=-1).indices.to(torch.int32)
-        indices[: logits.shape[0]].copy_(top)
-
     monkeypatch.setattr(plan, "_score_pass", _stub_score_pass)
-    monkeypatch.setattr(shortcut_indexer, "_run_sorted_topk", _stub_topk)
     monkeypatch.setattr(shortcut_indexer, "_run_unsorted_topk", _stub_topk)
     index_q = torch.arange(34, dtype=torch.float32).view(34, 1, 1).expand(34, 1, 64).contiguous()
     selected_all = plan.select(0, index_q)
