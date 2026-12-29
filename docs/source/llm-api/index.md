@@ -296,14 +296,31 @@ and its directory only grows: nothing prunes it, and kernels whose generated nam
 per-process value add an entry on every launch. An entry is keyed on everything the compile
 reads: the traced kernel, the compile pipeline and options, the CuTe DSL build, the target
 architecture and the call's TVM-FFI signature, so a changed kernel or toolchain compiles anew.
-Entries run as compiled code, so only trusted users may write to the directory. A process
-killed while it writes an entry leaves a `.tmp.<pid>.<hex>` file, which the cache never reads
-and which can be deleted.
+Entries run as compiled code, so only trusted users may write to the directory.
 
-The directories are created by their respective consumers when needed.
-TensorRT-LLM does not add cache locking or cleanup, except for the per-worker
-and JIT-share isolation mechanisms described below. The configured values are
-forwarded to dynamically spawned MPI workers.
+Use a file system that supports `flock` across all processes that share `TRTLLM_CUTE_DSL_CACHE_DIR`.
+Each new lock file uses mode `0600` and sits beside its entry as `.<filename>.lock`.
+After five seconds of lock contention, the process uses a local result and skips that cache write.
+
+MLIR reads do not require a lock. After a miss, a process locks the entry and checks again before it compiles.
+If another account owns the lock file or the file system lacks `flock`, multiple processes can compile
+the same entry. Each process can still replace the single MLIR file atomically.
+
+One lock protects both files of each exported kernel (`.json` and `.o`).
+Without that lock, the process skips both loading and exporting the pair.
+When you copy a cache to read-only storage, include the hidden `.<name>.o.lock` files.
+You can also create empty, readable lock files before you mount the copy read-only.
+
+Use separate cache directories for versions that follow different locking rules.
+If you use `fork` without `exec`, start long-lived child processes before any thread uses the cache.
+Otherwise, an inherited descriptor can keep the lock until the child exits.
+Keep the lock files in place while processes use the cache.
+After all processes stop, you can delete abandoned `.tmp.<pid>.<hex>`, `*.part.o` and `*.part` files.
+
+`TRTLLM_CACHE_DIR` supplies paths for component caches.
+It does not enable this separate CuTe DSL cache or provide shared eviction.
+Each cache creates its directory when needed. TensorRT LLM forwards the configured values
+to dynamically spawned MPI workers.
 
 Set `TRTLLM_LOCAL_CACHE_DIR=<path>` before importing TensorRT-LLM to isolate
 `TRITON_CACHE_DIR` and `TORCHINDUCTOR_CACHE_DIR` per worker on node-local disk.

@@ -4747,6 +4747,7 @@ def native_process_group(rank: int, world: int = 16):
     group already exists with the same rank and size."""
     import torch.distributed as dist
 
+    from tensorrt_llm._torch.distributed.initialization import resolve_gloo_socket_ifname_address
     from tensorrt_llm._utils import mpi_comm
 
     if dist.is_initialized():
@@ -4767,7 +4768,9 @@ def native_process_group(rank: int, world: int = 16):
     rendezvous = None
     if rank == 0:
         try:
-            host = socket.gethostbyname(socket.gethostname())
+            host = resolve_gloo_socket_ifname_address() or socket.gethostbyname(
+                socket.gethostname()
+            )
             if host.startswith("127.") and world > 1:
                 raise ValueError("the NCCL rendezvous must be reachable from the other nodes")
             store = dist.TCPStore(

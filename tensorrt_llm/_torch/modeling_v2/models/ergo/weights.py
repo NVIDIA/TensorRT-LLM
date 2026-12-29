@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Weight table: Ergo / MXFP4 routed experts / sm_103 / default.
+"""Shared weight table for Ergo MXFP4 on SM103.
 
 One `W` per weight role, carrying its shape, checkpoint source, dtype and load-time transform,
 declared at this rank's share. Every share is computed once, in `dims`, from the engine's
@@ -8,18 +8,20 @@ declared at this rank's share. Every share is computed once, in `dims`, from the
 
 * **Attention heads** are split over the attention TP group. `wqkv` packs
   `[q heads; k heads; v heads]` along its rows: a rank holds its share of the 64 q heads and of
-  the 8 kv heads (16 and 2 at TP 4, 8 and 1 at TP 8), and the matching `wo` input columns. The q
-  and k norms are per head dimension (`[head_dim]`) and replicated.
+  the 8 kv heads (16 and 2 at TP 4, 8 and 1 at TP 8), and the matching `wo` input columns.
+  At TP 16 adjacent ranks hold four queries each and replicate the corresponding KV head.
+  The q and k norms are per head dimension (`[head_dim]`) and replicated.
 
-* **Routed experts** are split over the MoE EP group: a rank holds the contiguous id window
-  `[expert_offset, expert_offset + local_experts)` of `up_proj`, `down_proj`, their scales and
-  the per-expert output norm scales. Only that window is read from the checkpoint. An expert is
-  not split any further: its output is normalized on its own before the routes are summed.
+* **Routed experts** use EP. Each rank reads the expert IDs in
+  `[expert_offset, expert_offset + local_experts)` from the checkpoint.
+  Static replicas add a second window for the left neighbor's experts.
+  Each window includes the up and down projections, their scales and the expert output norm scales.
+  Each expert runs on one rank because its output needs normalization before the route sum.
 
-* **The shared expert and the leading dense feed-forward** are split over the attention TP
-  group along their intermediate dimension: a rank holds a contiguous `1 / attn_tp` of the
-  intermediate units, the matching rows of the up projection and input columns of the down
-  projection. The ranks' outputs are partial sums.
+* **Shared and dense projections** partition intermediate channels. The up projection
+  takes a rank's output rows and the down projection takes the corresponding input columns.
+  Attention TP uses the same rank layout for both. DEP16 generation may partition the shared
+  expert over a pair of ranks while retaining the full dense layer on each rank.
 
 * Everything else is replicated: the fp32 embedding, every norm and residual scale and the
   router. lm_head is the shell's, vocab-parallel under TP; `load` slices it to whatever the
@@ -29,14 +31,37 @@ Dtypes follow the checkpoint: fp32 for the embedding, norms, residual scales and
 bf16 for the GEMM weights (the router kernel among them), uint8 for the MXFP4 experts.
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Callable, cast
 
 import torch
 import torch.nn as nn
 
-from ..ops.moe.ergo_mxfp4_experts import kernel_scales, kernel_weights
+from .ops.moe.ergo_mxfp4_experts import kernel_scales, kernel_weights
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+    from typing import Protocol
+
+    from tensorrt_llm._torch.configs.ergo import ErgoConfig
+
+    from .core import ErgoDecoder, ErgoModel
+
+    _Transform = Callable[[torch.Tensor, ErgoDecoder], torch.Tensor]
+
+    class _Weight(Protocol):
+        """Both a lazy checkpoint handle and a materialized tensor support row slicing."""
+
+        def __getitem__(self, rows: slice, /) -> torch.Tensor: ...
+
+    class _Checkpoint(Protocol):
+        def __contains__(self, name: str, /) -> bool: ...
+        def __getitem__(self, name: str, /) -> _Weight: ...
+        def keys(self) -> Iterable[str]: ...
+
 
 #: Which layers carry a weight.
 ALL_LAYERS = "all"
@@ -57,12 +82,12 @@ class W:
     """
 
     name: str
-    shape: Callable[[Any], tuple[int, ...]]
+    shape: Callable[[SimpleNamespace], tuple[int, ...]]
     src: str
     dtype: torch.dtype | None = None
     layers: str | None = ALL_LAYERS
-    window: Callable[[Any], Any] | None = None
-    transform: Callable | None = None
+    window: Callable[[SimpleNamespace], slice | _ExpertWindows] | None = None
+    transform: _Transform | None = None
 
     def layer_indices(self, d: SimpleNamespace) -> list[int] | None:
         """The layers this weight exists on, or None if it is not per-layer."""
@@ -75,7 +100,7 @@ class W:
         return list(range(d.num_layers))
 
 
-def _qkv_rows(t: torch.Tensor, core) -> torch.Tensor:
+def _qkv_rows(t: torch.Tensor, core: ErgoDecoder) -> torch.Tensor:
     """`wqkv` `[(Hq + 2 Hkv) * hd, H]` -> this rank's `[q_local; k_local; v_local]` rows."""
     d = core.dims
     q_all, kv_all = d.heads_q_total * d.head_dim, d.heads_kv_total * d.head_dim
@@ -85,55 +110,65 @@ def _qkv_rows(t: torch.Tensor, core) -> torch.Tensor:
             f"{q_all} + 2 x {kv_all}"
         )
     q = t[d.attn_tp_rank * d.q_width : (d.attn_tp_rank + 1) * d.q_width]
-    k = t[q_all + d.attn_tp_rank * d.kv_width : q_all + (d.attn_tp_rank + 1) * d.kv_width]
-    v = t[
-        q_all + kv_all + d.attn_tp_rank * d.kv_width : q_all
-        + kv_all
-        + (d.attn_tp_rank + 1) * d.kv_width
-    ]
+    k0 = d.kv_head_offset * d.head_dim
+    k = t[q_all + k0 : q_all + k0 + d.kv_width]
+    v = t[q_all + kv_all + k0 : q_all + kv_all + k0 + d.kv_width]
     return torch.cat([q, k, v], dim=0).contiguous()
 
 
-def _o_cols(t: torch.Tensor, core) -> torch.Tensor:
+def _o_cols(t: torch.Tensor, core: ErgoDecoder) -> torch.Tensor:
     """`wo` `[H, Hq * hd]` -> this rank's input columns."""
     d = core.dims
     return t[:, d.attn_tp_rank * d.q_width : (d.attn_tp_rank + 1) * d.q_width].contiguous()
 
 
-def _transpose(t: torch.Tensor, core) -> torch.Tensor:
+def _transpose(t: torch.Tensor, core: ErgoDecoder) -> torch.Tensor:
     """`[in, out]` -> `[out, in]`, row-major."""
     return t.t().contiguous()
 
 
-def _dense_down_cols(t: torch.Tensor, core) -> torch.Tensor:
+def _dense_down_cols(t: torch.Tensor, core: ErgoDecoder) -> torch.Tensor:
     """`down` `[H, dense_inter]` -> this rank's input columns."""
     return t[:, _share(core.dims, core.dims.dense_local)].contiguous()
 
 
-def _shared_up_rows(t: torch.Tensor, core) -> torch.Tensor:
+def _shared_up_rows(t: torch.Tensor, core: ErgoDecoder) -> torch.Tensor:
     """`shared_up_proj` `[H, shared_inter]` (in, out) -> this rank's units, `[shared_local, H]`."""
-    return t[:, _share(core.dims, core.dims.shared_local)].t().contiguous()
+    return t[:, _shared_slice(core.dims)].t().contiguous()
 
 
-def _share(d, width: int) -> slice:
+def _shared_slice(d: SimpleNamespace) -> slice:
+    start = d.shared_rank * d.shared_local
+    return slice(start, start + d.shared_local)
+
+
+def _share(d: SimpleNamespace, width: int) -> slice:
     """This attention-TP rank's contiguous share of a dimension split into `width`-wide parts."""
     return slice(d.attn_tp_rank * width, (d.attn_tp_rank + 1) * width)
 
 
-def _kernel_weights(t: torch.Tensor, core) -> torch.Tensor:
+def _kernel_weights(t: torch.Tensor, core: ErgoDecoder) -> torch.Tensor:
     return kernel_weights(t)
 
 
-def _kernel_scales(t: torch.Tensor, core) -> torch.Tensor:
+def _kernel_scales(t: torch.Tensor, core: ErgoDecoder) -> torch.Tensor:
     return kernel_scales(t)
 
 
-def _expert_window(d) -> slice:
-    """This rank's expert window, along dim 0 of an expert stack."""
-    return slice(d.expert_offset, d.expert_offset + d.local_experts)
+@dataclass(frozen=True)
+class _ExpertWindows:
+    owner: slice
+    replica: slice
 
 
-class ErgoMxfp4DefaultWeights:
+def _expert_window(d: SimpleNamespace) -> slice | _ExpertWindows:
+    owner = slice(d.expert_offset, d.expert_offset + d.local_experts)
+    if d.replica_offset is None:
+        return owner
+    return _ExpertWindows(owner, slice(d.replica_offset, d.replica_offset + d.local_experts))
+
+
+class ErgoMxfp4Weights:
     """Ergo / MXFP4 routed experts / sm_103 / default.
 
     The table, and the passes over it: `dims` computes this rank's share, `declare` allocates
@@ -198,7 +233,7 @@ class ErgoMxfp4DefaultWeights:
         ),
         W(
             "fc1_w",
-            lambda d: (d.local_experts, d.inter, d.hidden // 2),
+            lambda d: (d.local_slots, d.inter, d.hidden // 2),
             "{p}.feed_forward.up_proj",
             U8,
             layers=MOE_LAYERS,
@@ -207,7 +242,7 @@ class ErgoMxfp4DefaultWeights:
         ),
         W(
             "fc1_s",
-            lambda d: (d.local_experts, d.inter, d.hidden // 32),
+            lambda d: (d.local_slots, d.inter, d.hidden // 32),
             "{p}.feed_forward.up_proj_scale",
             U8,
             layers=MOE_LAYERS,
@@ -216,7 +251,7 @@ class ErgoMxfp4DefaultWeights:
         ),
         W(
             "fc2_w",
-            lambda d: (d.local_experts, d.hidden, d.inter // 2),
+            lambda d: (d.local_slots, d.hidden, d.inter // 2),
             "{p}.feed_forward.down_proj",
             U8,
             layers=MOE_LAYERS,
@@ -225,7 +260,7 @@ class ErgoMxfp4DefaultWeights:
         ),
         W(
             "fc2_s",
-            lambda d: (d.local_experts, d.hidden, d.inter // 32),
+            lambda d: (d.local_slots, d.hidden, d.inter // 32),
             "{p}.feed_forward.down_proj_scale",
             U8,
             layers=MOE_LAYERS,
@@ -234,7 +269,7 @@ class ErgoMxfp4DefaultWeights:
         ),
         W(
             "expert_norm",
-            lambda d: (d.local_experts, d.hidden),
+            lambda d: (d.local_slots, d.hidden),
             "{p}.feed_forward.expert_output_norm.scale",
             FP32,
             layers=MOE_LAYERS,
@@ -255,7 +290,7 @@ class ErgoMxfp4DefaultWeights:
             lambda d: (d.hidden, d.shared_local),
             "{p}.feed_forward.shared_down_proj",
             layers=MOE_LAYERS,
-            window=lambda d: _share(d, d.shared_local),
+            window=_shared_slice,
             transform=_transpose,
         ),
         W(
@@ -267,36 +302,43 @@ class ErgoMxfp4DefaultWeights:
         ),
     )
 
-    def dims(self, core) -> SimpleNamespace:
+    def dims(self, core: ErgoDecoder, shared_group: list[int] | None = None) -> SimpleNamespace:
         """Every per-rank width, from the config and the engine's Mapping."""
-        cfg = core.model_config.pretrained_config
+        cfg = cast("ErgoConfig", core.model_config.pretrained_config)
         m = core.model_config.mapping
-        # Under attention DP a rank holds every head and whole projections.
+        # Under attention DP a rank holds all attention heads.
         attention_dp = bool(m.enable_attention_dp)
         attn_tp = 1 if attention_dp else m.tp_size
         assert cfg.num_attention_heads % attn_tp == 0, (
             f"num_attention_heads {cfg.num_attention_heads} does not split over attention TP "
             f"{attn_tp}"
         )
-        assert cfg.num_key_value_heads % attn_tp == 0, (
+        # Each pair of adjacent TP16 ranks reads one complete KV head.
+        replicate_kv = attn_tp == 16 and cfg.num_key_value_heads == 8
+        assert replicate_kv or cfg.num_key_value_heads % attn_tp == 0, (
             f"num_key_value_heads {cfg.num_key_value_heads} does not split over attention TP "
-            f"{attn_tp}; "
-            "replicating kv heads is not implemented"
+            f"{attn_tp}; replicating kv heads is not implemented for this layout"
         )
         assert cfg.num_experts % m.moe_ep_size == 0, (
             f"num_experts {cfg.num_experts} does not split over MoE EP {m.moe_ep_size}"
         )
-        assert cfg.shared_intermediate_size % attn_tp == 0, (
+        shared_tp = len(shared_group) if shared_group else attn_tp
+        assert cfg.shared_intermediate_size % shared_tp == 0, (
             f"shared_intermediate_size {cfg.shared_intermediate_size} does not split over "
-            f"attention TP {attn_tp}"
+            f"{shared_tp} shared expert ranks"
         )
         assert cfg.first_dense_intermediate_size % attn_tp == 0, (
             f"first_dense_intermediate_size {cfg.first_dense_intermediate_size} does not split "
             f"over attention TP {attn_tp}"
         )
         heads_q = cfg.num_attention_heads // attn_tp
-        heads_kv = cfg.num_key_value_heads // attn_tp
+        heads_kv = 1 if replicate_kv else cfg.num_key_value_heads // attn_tp
+        tp_rank = 0 if attention_dp else m.tp_rank
+        kv_head_offset = tp_rank // 2 if replicate_kv else tp_rank * heads_kv
+        if replicate_kv:
+            assert heads_q * 2 * cfg.num_key_value_heads == cfg.num_attention_heads
         local_experts = cfg.num_experts // m.moe_ep_size
+        replicated = getattr(core.model_config, "moe_load_balancer", None) is not None
         return SimpleNamespace(
             num_layers=cfg.num_hidden_layers,
             num_dense=cfg.num_dense_blocks,
@@ -305,7 +347,8 @@ class ErgoMxfp4DefaultWeights:
             heads_q_total=cfg.num_attention_heads,
             heads_kv_total=cfg.num_key_value_heads,
             attn_tp=attn_tp,
-            attn_tp_rank=0 if attention_dp else m.tp_rank,
+            attn_tp_rank=tp_rank,
+            kv_head_offset=kv_head_offset,
             heads_q=heads_q,
             heads_kv=heads_kv,
             q_width=heads_q * cfg.head_dim,
@@ -313,9 +356,14 @@ class ErgoMxfp4DefaultWeights:
             num_experts=cfg.num_experts,
             top_k=cfg.num_experts_per_tok,
             local_experts=local_experts,
+            local_slots=2 * local_experts if replicated else local_experts,
+            replica_offset=((m.moe_ep_rank - 1) % m.moe_ep_size) * local_experts
+            if replicated
+            else None,
             expert_offset=m.moe_ep_rank * local_experts,
             inter=cfg.moe_intermediate_size,
-            shared_local=cfg.shared_intermediate_size // attn_tp,
+            shared_local=cfg.shared_intermediate_size // shared_tp,
+            shared_rank=shared_group.index(m.rank) if shared_group else tp_rank,
             dense_local=cfg.first_dense_intermediate_size // attn_tp,
             vocab=cfg.vocab_size,
             dtype=core.model_config.torch_dtype,
@@ -347,7 +395,7 @@ class ErgoMxfp4DefaultWeights:
             return [(entry.name, None, "")]
         return [(f"l{i}_{entry.name}", i, f"layers.{i}") for i in layers]
 
-    def manifest(self, core) -> dict[str, tuple[str, W]]:
+    def manifest(self, core: ErgoDecoder) -> dict[str, tuple[str, W]]:
         """param key -> (checkpoint key, table entry)."""
         d = core.dims
         rows: dict[str, tuple[str, W]] = {}
@@ -356,7 +404,7 @@ class ErgoMxfp4DefaultWeights:
                 rows[key] = (entry.src.format(p=prefix), entry)
         return rows
 
-    def load(self, model, weights) -> None:
+    def load(self, model: ErgoModel, weights: _Checkpoint) -> None:
         """Fill every declared weight from the checkpoint, and lm_head.
 
         A windowed entry indexes the lazy checkpoint tensor before reading, so a rank reads only
@@ -368,7 +416,9 @@ class ErgoMxfp4DefaultWeights:
         manifest = self.manifest(core)
         consumed: set[str] = set()
 
-        def fill(param: nn.Parameter, ckpt_key: str, window, transform) -> None:
+        def fill(
+            param: torch.Tensor, ckpt_key: str, window: slice | None, transform: _Transform | None
+        ) -> None:
             if ckpt_key not in weights:
                 raise ValueError(f"checkpoint key missing: {ckpt_key}")
             dst = param.data
@@ -396,7 +446,13 @@ class ErgoMxfp4DefaultWeights:
         )
         for param_key, (ckpt_key, entry) in manifest.items():
             window = entry.window(d) if entry.window is not None else None
-            fill(core.w[param_key], ckpt_key, window, entry.transform)
+            dst = core.w[param_key]
+            if isinstance(window, _ExpertWindows):
+                # Pack each window directly into its final slots without a double-width staging copy.
+                fill(dst[: d.local_experts], ckpt_key, window.owner, entry.transform)
+                fill(dst[d.local_experts :], ckpt_key, window.replica, entry.transform)
+            else:
+                fill(dst, ckpt_key, window, entry.transform)
         # The transforms leave temporaries in the allocator's cache.
         torch.cuda.empty_cache()
 
@@ -417,7 +473,7 @@ class ErgoMxfp4DefaultWeights:
         # This rank's vocabulary rows; none for a rank whose shard starts past the vocabulary.
         end = max(min(start + rows, vocab), start)
 
-        def _lm_head_rows(t: torch.Tensor, core) -> torch.Tensor:
+        def _lm_head_rows(t: torch.Tensor, core: ErgoDecoder) -> torch.Tensor:
             # Only the rows past the vocabulary are padding: a checkpoint with fewer rows
             # than the vocabulary would leave a token a zero row.
             if t.shape[0] != end - start:
@@ -442,4 +498,4 @@ class ErgoMxfp4DefaultWeights:
             raise ValueError(f"unconsumed checkpoint keys: {sorted(leftover)[:8]}")
 
 
-MODEL_WEIGHTS = ErgoMxfp4DefaultWeights()
+MODEL_WEIGHTS = ErgoMxfp4Weights()

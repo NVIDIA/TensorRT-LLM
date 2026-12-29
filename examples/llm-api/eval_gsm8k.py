@@ -280,6 +280,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 concurrency = DEFAULT_CONCURRENCY
         with ExitStack() as handlers:
             for sig in (signal.SIGTERM, signal.SIGHUP):
+                # Preserve the hangup policy inherited from nohup.
+                if sig == signal.SIGHUP and signal.getsignal(sig) == signal.SIG_IGN:
+                    continue
                 previous = signal.signal(sig, _interrupt)
                 handlers.callback(signal.signal, sig, previous)
             summary = runner.run(
