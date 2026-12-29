@@ -706,11 +706,11 @@ class GenerationWorker(PagedModel):
         self.spec_worker.enable_batched_draft_inputs(self.draft_model)
         processor = None
         if self.model.comm is not None:
-            from .ops.spec.ergo_draft_decode_table import ergo_draft_decode_table
+            from .ops.spec.ergo_draft_decode_table import DraftDecodeTable
             from .speculative.ergo_draft_projections import prepare_draft_mlp
             from .speculative.ll_logits_ag import bind_attention_dp_logits
 
-            self.spec_worker.enable_decode_table(self.draft_model, ergo_draft_decode_table)
+            self.spec_worker.enable_decode_table(self.draft_model, DraftDecodeTable())
             self.spec_worker.block_mlp = prepare_draft_mlp(self.draft_model, mapping)
             processor = bind_attention_dp_logits(self)
             if processor is not None:
