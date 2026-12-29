@@ -593,6 +593,69 @@ class _PagedAttnEnv:
         op_overrides replaces named arguments of the op call itself, for cases
         that sweep an argument this helper does not otherwise expose.
         """
+        op_kwargs, output = self.op_call_kwargs(
+            qkv,
+            seq_lens,
+            num_contexts,
+            request_ids,
+            mask_type,
+            attention_sinks=attention_sinks,
+            seq_lens_override=seq_lens_override,
+            ctx_lens_override=ctx_lens_override,
+            max_seq_len_override=max_seq_len_override,
+            use_paged_context_fmha=use_paged_context_fmha,
+            predicted_tokens_per_seq=predicted_tokens_per_seq,
+            alias_pages=alias_pages,
+            op_overrides=op_overrides,
+        )
+        with validating(op):
+            op(**op_kwargs)
+        torch.cuda.synchronize()
+
+        # Record the K/V slices just appended to the cache, per request.
+        if record:
+            self.record_history(qkv, seq_lens, request_ids)
+        return output
+
+    def record_history(
+        self, qkv: torch.Tensor, seq_lens: List[int], request_ids: List[int]
+    ) -> None:
+        """Mirror the K/V rows of ``qkv`` (``seq_lens`` rows per request) as appended."""
+        q_w = self.num_heads * self.head_dim
+        kv_w = self.num_kv_heads * self.head_dim
+        start = 0
+        for rid, sl in zip(request_ids, seq_lens):
+            rows = qkv[start : start + sl]
+            self.k_history[rid].append(
+                rows[:, q_w : q_w + kv_w].view(sl, self.num_kv_heads, self.head_dim)
+            )
+            self.v_history[rid].append(
+                rows[:, q_w + kv_w :].view(sl, self.num_kv_heads, self.head_dim)
+            )
+            start += sl
+
+    def op_call_kwargs(
+        self,
+        qkv: torch.Tensor,
+        seq_lens: List[int],
+        num_contexts: int,
+        request_ids: List[int],
+        mask_type: int,
+        attention_sinks: Optional[torch.Tensor] = None,
+        seq_lens_override: Optional[List[int]] = None,
+        ctx_lens_override: Optional[List[int]] = None,
+        max_seq_len_override: Optional[int] = None,
+        use_paged_context_fmha: bool = False,
+        predicted_tokens_per_seq: int = 1,
+        alias_pages: bool = False,
+        op_overrides: Optional[Dict] = None,
+    ) -> Tuple[Dict, torch.Tensor]:
+        """``call_op``'s op arguments and output buffer, built without calling the op.
+
+        Allocates the requests' pages and fills their block-offset rows exactly as
+        ``call_op`` does. A captured call (``_CapturedBeamStep``) keeps these tensors and
+        refreshes their device contents in place between replays.
+        """
         ns = len(request_ids)
         kv_lens = []  # cached + new, per sequence
         ctx_lens = []  # prompt length, per sequence
@@ -713,25 +776,7 @@ class _PagedAttnEnv:
             num_ctx_tokens=num_ctx_tokens,
         )
         op_kwargs.update(op_overrides or {})
-        with validating(op):
-            op(**op_kwargs)
-        torch.cuda.synchronize()
-
-        # Record the K/V slices just appended to the cache, per request.
-        if record:
-            q_w = self.num_heads * self.head_dim
-            kv_w = self.num_kv_heads * self.head_dim
-            start = 0
-            for rid, sl in zip(request_ids, seq_lens):
-                rows = qkv[start : start + sl]
-                self.k_history[rid].append(
-                    rows[:, q_w : q_w + kv_w].view(sl, self.num_kv_heads, self.head_dim)
-                )
-                self.v_history[rid].append(
-                    rows[:, q_w + kv_w :].view(sl, self.num_kv_heads, self.head_dim)
-                )
-                start += sl
-        return output
+        return op_kwargs, output
 
     def reference(
         self,
@@ -8260,4 +8305,632 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
             op.is_valid(num_heads=cell.spec["num_heads"], num_kv_heads=cell.spec["num_kv_heads"])
         _fp8_mla_r1_generation_decode(
             cell.spec["num_heads"], cell.spec.get("predicted_tokens_per_seq", 1)
+        )
+
+
+# ---------------------------------------------------------------------------------------------
+# Beam TP4 speculative verification at the 512-token sliding window
+# ---------------------------------------------------------------------------------------------
+
+#: One TP4 rank of the Beam full model: 12 query / 2 KV heads of 128, 32-token pages.
+BEAM_HQ, BEAM_HKV, BEAM_D, BEAM_WINDOW, BEAM_P = 12, 2, 128, 512, 8
+
+
+def _beam_attention_module():
+    from tensorrt_llm._torch.modeling_v2.models.beam import _attention
+
+    return _attention
+
+
+def _beam_env(
+    window: Optional[int], kv_scale: Optional[float] = None, *, max_batch: int = 1
+) -> _PagedAttnEnv:
+    """The Beam rank geometry over a BF16 pool or, with ``kv_scale``, over an e4m3 pool
+    written with that scale."""
+    fp8 = {}
+    if kv_scale is not None:
+        fp8 = dict(
+            pool_dtype=torch.float8_e4m3fn,
+            quant_mode=QUANT_MODE_FP8_KV_CACHE,
+            kv_scaling_factor=kv_scale,
+        )
+    return _PagedAttnEnv(
+        num_heads=BEAM_HQ,
+        num_kv_heads=BEAM_HKV,
+        head_dim=BEAM_D,
+        tokens_per_block=32,
+        num_blocks=64,
+        max_batch=max_batch,
+        max_blocks_per_seq=24,
+        attention_window_size=window,
+        **fp8,
+    )
+
+
+def _beam_qkv(env: _PagedAttnEnv, start: int, rows: int) -> torch.Tensor:
+    """Keep early keys individually visible; cycle later one-hot values over the other lanes."""
+    half = BEAM_D // 2
+    lanes = [p if p < half else half + p % half for p in range(start, start + rows)]
+    return _std_onehot_qkv(env, rows, lanes, 0)
+
+
+def _assert_beam_row_weights(out, row: int, pos: int, window: int, label: str) -> None:
+    """With zero keys, each value lane receives its count of visible keys divided by their total."""
+    weights = out.view(-1, BEAM_HQ, BEAM_D)[row].float()
+    lo = max(0, pos - window + 1)
+    half = BEAM_D // 2
+    counts = [int(lo <= lane <= pos) for lane in range(half)]
+    for lane in range(half, BEAM_D):
+        # Later positions in this lane are lane, lane + half, lane + 2 * half, ...
+        last = len(range(lane, pos + 1, half))
+        before_window = len(range(lane, lo, half))
+        counts.append(last - before_window)
+    expected = weights.new_tensor(counts) / (pos - lo + 1)
+    torch.testing.assert_close(
+        weights,
+        expected.expand_as(weights),
+        rtol=SWA_WEIGHT_RTOL,
+        atol=0.0,
+        msg=lambda m: f"{label}: weight off\n{m}",
+    )
+
+
+def _beam_overrides(env: _PagedAttnEnv, rows: int):
+    """Use the Beam sublayer's quantization arguments for an FP8 pool."""
+    if env.kv_scale_quant_orig is None:
+        return None
+    constants = _beam_attention_module().call_constants(
+        rows, (env.kv_scale_orig_quant, env.kv_scale_quant_orig)
+    )
+    return {k: constants[k] for k in ("quant_mode", "kv_scale_orig_quant", "kv_scale_quant_orig")}
+
+
+def _beam_step(env: _PagedAttnEnv, rows: int):
+    """One generation step of ``rows`` rows (1: ordinary decode, 8: verification block)
+    appended after the request's cached history."""
+    start = env.cached_len(0)
+    return env.call_op(
+        _beam_qkv(env, start, rows),
+        [rows],
+        0,
+        [0],
+        MASK_CAUSAL,
+        ctx_lens_override=[env.prompt_lens[0]],
+        use_paged_context_fmha=True,
+        predicted_tokens_per_seq=rows,
+        op_overrides=_beam_overrides(env, rows),
+    )
+
+
+def _check_block(out: torch.Tensor, start: int, window: int, label: str) -> None:
+    """Every row of a block at positions start .. start + 7 reads out exactly its key set."""
+    for r in range(BEAM_P):
+        _assert_beam_row_weights(out, r, start + r, window, f"{label} row {r}")
+
+
+def _beam_prefill(env: _PagedAttnEnv, length: int, qkv: Optional[torch.Tensor] = None):
+    env.add_request(0, length)
+    return env.call_op(
+        _beam_qkv(env, 0, length) if qkv is None else qkv,
+        [length],
+        1,
+        [0],
+        MASK_CAUSAL,
+        ctx_lens_override=[length],
+        use_paged_context_fmha=True,
+        op_overrides=_beam_overrides(env, 1),
+    )
+
+
+def _rewind(env: _PagedAttnEnv, committed: int) -> None:
+    """Native rollback of the target cache: only ``committed`` positions stay history; the
+    rejected rows of the block are overwritten by the next block's append."""
+    k, v = torch.cat(env.k_history[0]), torch.cat(env.v_history[0])
+    env.k_history[0], env.v_history[0] = [k[:committed]], [v[:committed]]
+
+
+def _poison_positions(env: _PagedAttnEnv, rid: int, start: int, stop: int, code: int) -> None:
+    """Write ``code`` into every byte of request ``rid``'s slots at positions [start, stop)."""
+    raw = env.kv_cache.view(torch.uint8)
+    for pos in range(start, stop):
+        raw[env.pages[rid][pos // env.tokens_per_block], :, :, pos % env.tokens_per_block, :] = code
+
+
+def _rewind_and_poison_rejected(env: _PagedAttnEnv, committed: int) -> None:
+    """Make missed writes visible when the replacement rows have the same position-based K/V."""
+    end = env.cached_len(0)
+    _rewind(env, committed)
+    # Repeated 0xBF bytes give finite negative values in both BF16 and E4M3.
+    _poison_positions(env, 0, committed, end, code=0xBF)
+
+
+@pytest.mark.parametrize("kv_scale", [None, 2.0, 0.5], ids=["bf16", "s2", "s0.5"])
+@pytest.mark.parametrize("accepted", [2, 3, 4], ids=["commit511", "commit512", "commit513"])
+@pytest.mark.parametrize("window", [BEAM_WINDOW, None], ids=["sliding512", "full"])
+def test_beam_verify_block_straddles_the_window_and_rolls_back(window, accepted, kv_scale):
+    """A verification block at 508..515 over a 508-token history, ``accepted`` proposals
+    accepted (committed length 508 + 1 + accepted = 511/512/513), then the next block from the
+    committed length. On the sliding layer row r at position p keeps key p - 511 and drops key
+    p - 512 exactly; the full-attention companion keeps every key. After the rollback the pool
+    holds exactly the committed history and the new block, bitwise. Over a BF16 pool and over
+    an e4m3 pool with a non-unit scale ``kv_scale``, where the dequantized one-hot values are
+    exact and the pool holds exactly the e4m3 codes."""
+    torch.manual_seed(512 + accepted)
+    env = _beam_env(window, kv_scale)
+    effective = env.attention_window_size
+    _beam_prefill(env, 508)
+    _check_block(_beam_step(env, BEAM_P), 508, effective, "first block")
+    committed = 508 + 1 + accepted
+    _rewind_and_poison_rejected(env, committed)
+    _check_block(_beam_step(env, BEAM_P), committed, effective, f"after committing {committed}")
+    env.check_cache(0)
+
+
+# ---------------------------------------------------------------------------------------------
+# Beam TP4 over an FP8 KV pool: the call constants of the Beam attention sublayer
+# ---------------------------------------------------------------------------------------------
+
+
+def test_beam_call_constants_select_the_fp8_cache():
+    """BF16 keeps quant_mode 0 and no scales; FP8 sets FP8_KV_CACHE alone and passes the
+    layer's 1/s as kv_scale_orig_quant and s as kv_scale_quant_orig, unchanged."""
+    attention = _beam_attention_module()
+    bf16 = attention.call_constants(8)
+    assert (bf16["quant_mode"], bf16["kv_scale_orig_quant"], bf16["kv_scale_quant_orig"]) == (
+        0,
+        None,
+        None,
+    )
+    s = torch.full((1,), 2.0, dtype=torch.float32, device="cuda")
+    inv = 1.0 / s
+    fp8 = attention.call_constants(8, (inv, s))
+    assert fp8["quant_mode"] == QUANT_MODE_FP8_KV_CACHE == attention.QUANT_MODE_FP8_KV_CACHE
+    assert fp8["kv_scale_orig_quant"] is inv and fp8["kv_scale_quant_orig"] is s
+    assert fp8["predicted_tokens_per_seq"] == 8
+    assert {k: v for k, v in fp8.items() if k not in bf16 or bf16[k] is not v} == {
+        "quant_mode": QUANT_MODE_FP8_KV_CACHE,
+        "kv_scale_orig_quant": inv,
+        "kv_scale_quant_orig": s,
+    }
+
+
+@pytest.mark.parametrize("window", [BEAM_WINDOW, None], ids=["sliding512", "full"])
+def test_beam_fp8_cached_prefix_context_then_decode(window):
+    """A context chunk over a cached FP8 prefix reads the prefix from the pool (paged-context
+    FMHA), then ordinary P = 1 decode steps at 511, 512 and 513 read the FP8 history: every row
+    reads out exactly its key set."""
+    torch.manual_seed(301)
+    env = _beam_env(window, 2.0)
+    effective = env.attention_window_size
+    _beam_prefill(env, 300)
+    out = env.call_op(
+        _beam_qkv(env, 300, 211),
+        [211],
+        1,
+        [0],
+        MASK_CAUSAL,
+        ctx_lens_override=[211],
+        use_paged_context_fmha=True,
+        op_overrides=_beam_overrides(env, 1),
+    )
+    for row, pos in ((0, 300), (100, 400), (210, 510)):
+        _assert_beam_row_weights(out, row, pos, effective, f"prefix chunk row {row}")
+    for pos in (511, 512, 513):
+        _assert_beam_row_weights(_beam_step(env, 1), 0, pos, effective, f"decode {pos}")
+    env.check_cache(0)
+
+
+@pytest.mark.parametrize("kv_scale", [2.0, 0.5, 4.0], ids=["s2", "s0.5", "s4"])
+def test_beam_fp8_pool_bytes_match_the_scaled_codes(kv_scale):
+    """Random K/V (including values at and past the e4m3 range at the scale) appended through
+    context, a verification block and a decode step land in the pool as exactly
+    e4m3(x * (1/s)), saturated, at their positions."""
+    torch.manual_seed(int(kv_scale * 16))
+    env = _beam_env(BEAM_WINDOW, kv_scale)
+    q_w, kv_w = BEAM_HQ * BEAM_D, BEAM_HKV * BEAM_D
+    qkv = torch.randn(70, q_w + 2 * kv_w, dtype=torch.bfloat16, device="cuda") * 4
+    edge = torch.tensor([448.0, -448.0, 464.0, 500.0, -1000.0, 0.0], device="cuda")
+    qkv[:6, q_w : q_w + 6] = (edge * kv_scale).to(torch.bfloat16).view(6, 1)
+    _beam_prefill(env, 70, qkv)
+    _beam_step(env, BEAM_P)
+    _beam_step(env, 1)
+    got_k, got_v, _, _ = env.cache_pages_content(0)
+
+    def codes(x: torch.Tensor) -> torch.Tensor:
+        # The native contract at a power-of-two s: e4m3(x * (1/s)), saturated to +-448.
+        scaled = x.float() * (1.0 / kv_scale)
+        return scaled.clamp(-448.0, 448.0).to(torch.float8_e4m3fn).view(torch.uint8)
+
+    k_seq, v_seq = torch.cat(env.k_history[0]), torch.cat(env.v_history[0])
+    assert k_seq.shape[0] == 70 + BEAM_P + 1
+    assert torch.equal(got_k.view(torch.uint8), codes(k_seq)), "K codes differ"
+    assert torch.equal(got_v.view(torch.uint8), codes(v_seq)), "V codes differ"
+    assert int((got_k.view(torch.uint8)[:6, :, :6] & 0x7F == 0x7F).sum()) == 0, "NaN code stored"
+
+
+# ---------------------------------------------------------------------------------------------
+# Beam TP4 exact FP8 read-outs, eagerly and from CUDA-graph replays
+# ---------------------------------------------------------------------------------------------
+#
+# Over the e4m3 pool: (a) a softmax peaked on one key returns that key's stored V codes times s,
+# bit for bit; (b) the one-hot read-out gives exactly zero weight outside each row's integer key
+# set; (c) poisoned stale and foreign pages contribute nothing and only the request's own pages
+# change. The engine serves generation steps from CUDA graphs: each graph is captured once with
+# a dummy request of the cache's longest length and replayed for live requests after their
+# lengths, block offsets and rows are written into the graph's buffers. `_CapturedBeamStep`
+# follows that lifecycle, so a replayed read-out is the captured kernel reading live state.
+
+#: Q and the hot K are this value in every element: the hot logit is 128 * 36 / sqrt(128) ~ 407
+#: above every zero key's, whose softmax weight underflows to exactly 0 (6 / s is an e4m3 value
+#: at every scale below).
+BEAM_HOT = 6.0
+#: Power-of-two scales, at which codes times s are exact in BF16; 1.0 is the Beam target's.
+BEAM_F4_SCALES = [1.0, 2.0, 0.5]
+#: The e4m3 code of +448, the largest finite value: a poisoned page holds it everywhere.
+E4M3_POISON = 0x7E
+
+
+def _beam_graph_env(window: Optional[int], kv_scale: float) -> _PagedAttnEnv:
+    """``_beam_env`` over an e4m3 pool, with pages for a capture's scratch request and a
+    workspace allocated once: the op grows a too-small workspace in place, while a graph keeps
+    the address it captured."""
+    env = _PagedAttnEnv(
+        num_heads=BEAM_HQ,
+        num_kv_heads=BEAM_HKV,
+        head_dim=BEAM_D,
+        tokens_per_block=32,
+        num_blocks=128,
+        max_batch=1,
+        max_blocks_per_seq=24,
+        attention_window_size=window,
+        pool_dtype=torch.float8_e4m3fn,
+        quant_mode=QUANT_MODE_FP8_KV_CACHE,
+        kv_scaling_factor=kv_scale,
+    )
+    env.workspace = torch.empty(256 << 20, dtype=torch.int8, device="cuda")
+    return env
+
+
+class _CapturedBeamStep:
+    """One Beam generation call of ``rows`` rows, captured once and replayed per live request.
+
+    As the engine does, the op is warmed up eagerly and captured on a scratch request whose KV
+    length is the cache's ``max_seq_len``, with the host lengths that request states. A replay
+    then points batch row 0's block offsets at a live request, writes its KV and prompt lengths
+    into the graph's device length tensors and the step's packed Q/K/V into the graph's input,
+    replays and mirrors the appended K/V into the request's history. Host state is not re-read.
+    """
+
+    SCRATCH = 1000
+
+    def __init__(self, env: _PagedAttnEnv, rows: int) -> None:
+        self.env, self.rows = env, rows
+        if self.SCRATCH not in env.pages:
+            env.add_request(self.SCRATCH, env.max_seq_len - rows)
+        env._ensure_pages(self.SCRATCH, env.max_seq_len)
+        width = (env.num_heads + 2 * env.num_kv_heads) * env.head_dim
+        self.qkv = torch.zeros(rows, width, dtype=torch.bfloat16, device="cuda")
+        self.kwargs, self.out = env.op_call_kwargs(
+            self.qkv,
+            [rows],
+            0,
+            [self.SCRATCH],
+            MASK_CAUSAL,
+            seq_lens_override=[env.max_seq_len],
+            ctx_lens_override=[env.prompt_lens[self.SCRATCH]],
+            use_paged_context_fmha=True,
+            predicted_tokens_per_seq=rows,
+            op_overrides=_beam_overrides(env, rows),
+        )
+        self.graph: Optional[torch.cuda.CUDAGraph] = None
+        self.workspace_ptr = None
+
+    def warm_up(self) -> None:
+        """One eager call on the captured arguments (it appends zero rows to the scratch tail)."""
+        with validating(op):
+            op(**self.kwargs)
+        torch.cuda.synchronize()
+
+    def capture(self, stream: torch.cuda.Stream) -> None:
+        self.workspace_ptr = self.env.workspace.data_ptr()
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph, stream=stream, capture_error_mode="thread_local"):
+            op(**self.kwargs)
+        torch.cuda.synchronize()
+
+    def replay(self, rid: int, qkv: torch.Tensor) -> torch.Tensor:
+        """Serve request ``rid``'s next ``rows`` rows."""
+        env = self.env
+        assert self.graph is not None, "capture before replaying"
+        assert env.workspace.data_ptr() == self.workspace_ptr, "the workspace moved after capture"
+        total = env.cached_len(rid) + self.rows
+        assert total <= env.max_seq_len
+        env._ensure_pages(rid, total)
+        table = torch.tensor(env.pages[rid], dtype=torch.int32)
+        row = env.block_offsets[0, 0]
+        row[0, : table.numel()].copy_(2 * table)
+        row[1, : table.numel()].copy_(2 * table + 1)
+        self.kwargs["sequence_length"].fill_(total)
+        self.kwargs["context_lengths"].fill_(env.prompt_lens[rid])
+        self.qkv.copy_(qkv)
+        self.graph.replay()
+        torch.cuda.synchronize()
+        env.record_history(qkv.clone(), [self.rows], [rid])
+        return self.out.clone()
+
+
+def _capture_beam_steps(env: _PagedAttnEnv, rows_list) -> Dict[int, _CapturedBeamStep]:
+    """Warm up every step shape before capturing any (the workspace settles first)."""
+    steps = {rows: _CapturedBeamStep(env, rows) for rows in rows_list}
+    for step in steps.values():
+        step.warm_up()
+    stream = torch.cuda.Stream()
+    for step in steps.values():
+        step.capture(stream)
+    return steps
+
+
+@pytest.mark.parametrize("kv_scale", [0.5, 2.0])
+@pytest.mark.parametrize(
+    "paged,rows", [(False, 1), (True, 1), (True, BEAM_P)], ids=["unpaged", "paged", "verify"]
+)
+def test_beam_fp8_competing_keys_preserve_qk_scale(kv_scale, paged, rows):
+    """Expose the first key's softmax weight in prefill, decode and mixed verification."""
+    env = _beam_env(BEAM_WINDOW, kv_scale, max_batch=2)
+
+    def check(lengths, num_contexts, request_ids):
+        cached = [env.cached_len(rid) for rid in request_ids]
+        qkv = torch.zeros(
+            sum(lengths), BEAM_HQ + 2 * BEAM_HKV, BEAM_D, dtype=torch.bfloat16, device="cuda"
+        )
+        qkv[:, :BEAM_HQ, :12] = 1
+        if num_contexts:
+            # The fresh prompt's first key leads by 12 / sqrt(128). Only its value
+            # is nonzero, with opposite signs to distinguish the two requests.
+            qkv[0, BEAM_HQ : BEAM_HQ + BEAM_HKV, :12] = 1
+            qkv[0, BEAM_HQ + BEAM_HKV :] = 1 if request_ids[0] == 0 else -1
+        packed = qkv.flatten(1)
+        out = env.call_op(
+            packed,
+            lengths,
+            num_contexts,
+            request_ids,
+            MASK_CAUSAL,
+            use_paged_context_fmha=paged,
+            predicted_tokens_per_seq=rows,
+            op_overrides=_beam_overrides(env, rows),
+        )
+        # All K/V entries round-trip exactly at both scales.
+        _compare(out, env.reference(packed, lengths, request_ids, cached, MASK_CAUSAL))
+
+    env.add_request(0, 2)
+    check([2], 1, [0])
+    if rows == BEAM_P:
+        env.add_request(1, 2)
+        check([2, BEAM_P], 1, [1, 0])
+    else:
+        check([1], 0, [0])
+
+
+def _beam_peaked_qkv(env: _PagedAttnEnv, rows: int, hot=(), seed: int = 0) -> torch.Tensor:
+    """Packed rows of a peaked read-out: Q = 6.0, K = 6.0 on the rows in ``hot`` and 0 elsewhere,
+    V random of magnitude about s."""
+    q_w, kv_w = env.num_heads * env.head_dim, env.num_kv_heads * env.head_dim
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    qkv = torch.zeros(rows, q_w + 2 * kv_w, dtype=torch.bfloat16)
+    qkv[:, :q_w] = BEAM_HOT
+    for r in hot:
+        qkv[r, q_w : q_w + kv_w] = BEAM_HOT
+    scale = float(env.kv_scale_quant_orig[0])
+    qkv[:, q_w + kv_w :] = (torch.randn(rows, kv_w, generator=gen) * scale).to(torch.bfloat16)
+    return qkv.cuda()
+
+
+def _beam_hot_row(env: _PagedAttnEnv, qkv: torch.Tensor, row: int) -> torch.Tensor:
+    """The hot key's V row as a read-out returns it: the e4m3 codes the pool stores for it times
+    s, for each query head (head h reads KV head h // (Hq / Hkv)), in BF16."""
+    v = qkv[row, (env.num_heads + env.num_kv_heads) * env.head_dim :]
+    codes = env.expected_cache(v.view(1, env.num_kv_heads, env.head_dim))
+    value = (codes.float() * env.kv_scale_quant_orig)[0]
+    return value.repeat_interleave(env.num_heads // env.num_kv_heads, dim=0).to(torch.bfloat16)
+
+
+def _assert_peaked_rows(out: torch.Tensor, rows, expect: torch.Tensor, label: str) -> None:
+    got = out.view(-1, BEAM_HQ, BEAM_D)
+    for r in rows:
+        diff = (got[r].float() - expect.float()).abs().max().item()
+        assert torch.equal(got[r], expect), (
+            f"{label}: row {r} is not the hot V row (max |diff| {diff})"
+        )
+
+
+@pytest.mark.parametrize("execution", ["eager", "captured"])
+@pytest.mark.parametrize("kv_scale", BEAM_F4_SCALES, ids=["s1", "s2", "s0.5"])
+@pytest.mark.parametrize("window", [BEAM_WINDOW, None], ids=["sliding512", "full"])
+def test_beam_fp8_peaked_readout_is_the_hot_value_row(window, kv_scale, execution):
+    """With the softmax collapsed on one hot key, every row that sees it returns that key's stored
+    V codes times s, bit for bit: in a paged-context prefill, in a context chunk over the cached
+    prefix and in P = 1 decode and P = 8 verification steps, eager or replayed from CUDA graphs.
+    Two requests with different hot keys alternate through the same graphs, so each replay must
+    read its own request's pages."""
+    torch.manual_seed(int(kv_scale * 100) + (0 if window else 1))
+    env = _beam_graph_env(window, kv_scale)
+    expect = {}
+    for rid, hot in ((0, 10), (1, 25)):
+        env.add_request(rid, 48)
+        qkv = _beam_peaked_qkv(env, 48, hot=(hot,), seed=100 + rid)
+        out = env.call_op(
+            qkv,
+            [48],
+            1,
+            [rid],
+            MASK_CAUSAL,
+            ctx_lens_override=[48],
+            use_paged_context_fmha=True,
+            op_overrides=_beam_overrides(env, 1),
+        )
+        expect[rid] = _beam_hot_row(env, qkv, hot)
+        _assert_peaked_rows(out, range(hot, 48), expect[rid], f"request {rid} paged context")
+    chunk = env.call_op(
+        _beam_peaked_qkv(env, 40, seed=7),
+        [40],
+        1,
+        [0],
+        MASK_CAUSAL,
+        ctx_lens_override=[40],
+        use_paged_context_fmha=True,
+        op_overrides=_beam_overrides(env, 1),
+    )
+    _assert_peaked_rows(chunk, range(40), expect[0], "context chunk over the cached prefix")
+    if execution == "captured":
+        steps = _capture_beam_steps(env, (1, BEAM_P))
+
+        def step(rid, rows, seed):
+            return steps[rows].replay(rid, _beam_peaked_qkv(env, rows, seed=seed))
+
+    else:
+
+        def step(rid, rows, seed):
+            return env.call_op(
+                _beam_peaked_qkv(env, rows, seed=seed),
+                [rows],
+                0,
+                [rid],
+                MASK_CAUSAL,
+                ctx_lens_override=[env.prompt_lens[rid]],
+                use_paged_context_fmha=True,
+                predicted_tokens_per_seq=rows,
+                op_overrides=_beam_overrides(env, rows),
+            )
+
+    for i, (rid, rows) in enumerate(
+        ((0, 1), (1, 1), (0, BEAM_P), (1, BEAM_P), (0, 1), (1, BEAM_P))
+    ):
+        out = step(rid, rows, seed=200 + i)
+        _assert_peaked_rows(out, range(rows), expect[rid], f"{execution} request {rid} P = {rows}")
+    env.check_cache(0)
+    env.check_cache(1)
+
+
+@pytest.mark.parametrize("kv_scale", [2.0, 0.5], ids=["s2", "s0.5"])
+@pytest.mark.parametrize("accepted", [2, 3, 4], ids=["commit511", "commit512", "commit513"])
+@pytest.mark.parametrize("window", [BEAM_WINDOW, None], ids=["sliding512", "full"])
+def test_beam_captured_verify_block_straddles_the_window_and_rolls_back(window, accepted, kv_scale):
+    """``test_beam_verify_block_straddles_the_window_and_rolls_back`` over the e4m3 pool with both
+    verification blocks replayed from one captured P = 8 graph: the replay reads exactly each
+    row's key set at the 512 boundary, before and after the rollback to the committed length,
+    and the pool then holds exactly the committed history and the second block."""
+    torch.manual_seed(512 + accepted)
+    env = _beam_graph_env(window, kv_scale)
+    effective = env.attention_window_size
+    _beam_prefill(env, 508)
+    step = _capture_beam_steps(env, (BEAM_P,))[BEAM_P]
+    _check_block(
+        step.replay(0, _beam_qkv(env, 508, BEAM_P)), 508, effective, "first block replayed"
+    )
+    committed = 508 + 1 + accepted
+    _rewind_and_poison_rejected(env, committed)
+    out = step.replay(0, _beam_qkv(env, committed, BEAM_P))
+    _check_block(out, committed, effective, f"after committing {committed}, replayed")
+    env.check_cache(0)
+
+
+def _changed_slots(before: torch.Tensor, after: torch.Tensor) -> set:
+    """(page, slot) pairs whose bytes differ between two pool snapshots."""
+    differ = (before.view(torch.uint8) != after.view(torch.uint8)).any(dim=4).any(dim=2).any(dim=1)
+    return {(int(p), int(s)) for p, s in differ.nonzero().tolist()}
+
+
+def _slots_of(env: _PagedAttnEnv, rid: int, start: int, stop: int) -> set:
+    tpb = env.tokens_per_block
+    return {(env.pages[rid][pos // tpb], pos % tpb) for pos in range(start, stop)}
+
+
+@pytest.mark.parametrize("execution", ["eager", "captured"])
+@pytest.mark.parametrize("window", [BEAM_WINDOW, None], ids=["sliding512", "full"])
+def test_beam_fp8_stale_and_foreign_pages_contribute_nothing(window, execution):
+    """At s = 2, request 0 and a foreign request own interleaved pages of one e4m3 pool. In the
+    poisoned pool every foreign page, request 0's unwritten tail and the rejected rows of its
+    first verification block hold code 0x7E (448 x s, a key no softmax ignores); in the clean
+    pool the same bytes are zero. The same verification blocks, eager or replayed from one
+    captured graph, give bitwise equal read-outs over both pools, each row reading exactly its
+    key set. Pool snapshots around each block show that only request 0's slots at the block's
+    positions changed: no foreign, scratch or other slot was written."""
+    scale, committed = 2.0, 511
+    envs = {name: _beam_graph_env(window, scale) for name in ("clean", "poisoned")}
+    effective = envs["clean"].attention_window_size
+    tpb = envs["clean"].tokens_per_block
+    for env in envs.values():
+        env.add_request(0, 508)
+        env.add_request(1, 508)
+        for j in range(17):  # interleaved pages, positions 0..543 of each request
+            env._ensure_pages(0, (j + 1) * tpb)
+            env._ensure_pages(1, (j + 1) * tpb)
+    torch.manual_seed(5)
+    rows = {
+        "prefill": _beam_qkv(envs["clean"], 0, 508),
+        "first": _beam_qkv(envs["clean"], 508, BEAM_P),
+        "second": _beam_qkv(envs["clean"], committed, BEAM_P),
+    }
+    steps = {}
+    for name, env in envs.items():
+        env.call_op(
+            rows["prefill"],
+            [508],
+            1,
+            [0],
+            MASK_CAUSAL,
+            ctx_lens_override=[508],
+            use_paged_context_fmha=True,
+            op_overrides=_beam_overrides(env, 1),
+        )
+        code = E4M3_POISON if name == "poisoned" else 0
+        raw = env.kv_cache.view(torch.uint8)
+        for page in env.pages[1]:
+            raw[page] = code
+        _poison_positions(env, 0, 508, 17 * tpb, code)
+        if execution == "captured":
+            steps[name] = _capture_beam_steps(env, (BEAM_P,))[BEAM_P]
+
+    def block(name, qkv):
+        env = envs[name]
+        if execution == "captured":
+            return steps[name].replay(0, qkv)
+        return env.call_op(
+            qkv,
+            [BEAM_P],
+            0,
+            [0],
+            MASK_CAUSAL,
+            ctx_lens_override=[env.prompt_lens[0]],
+            use_paged_context_fmha=True,
+            predicted_tokens_per_seq=BEAM_P,
+            op_overrides=_beam_overrides(env, BEAM_P),
+        )
+
+    outs = {}
+    for stage, start in (("first", 508), ("second", committed)):
+        for name, env in envs.items():
+            if stage == "second":
+                _rewind(env, committed)
+                _poison_positions(
+                    env, 0, committed, 508 + BEAM_P, E4M3_POISON if name == "poisoned" else 0
+                )
+            before = env.kv_cache.clone()
+            outs[stage, name] = block(name, rows[stage])
+            changed = _changed_slots(before, env.kv_cache)
+            allowed = _slots_of(env, 0, start, start + BEAM_P)
+            assert changed <= allowed, (
+                f"{name} {stage}: slots outside the block changed: {sorted(changed - allowed)[:8]}"
+            )
+            _check_block(outs[stage, name], start, effective, f"{name} {stage} block")
+        assert torch.equal(outs[stage, "clean"], outs[stage, "poisoned"]), (
+            f"{stage}: a poisoned slot reached the read"
+        )
+    for name, env in envs.items():
+        env.check_cache(0)
+        raw = env.kv_cache.view(torch.uint8)
+        code = E4M3_POISON if name == "poisoned" else 0
+        assert all(bool((raw[page] == code).all()) for page in env.pages[1]), (
+            f"{name}: a foreign page changed"
         )

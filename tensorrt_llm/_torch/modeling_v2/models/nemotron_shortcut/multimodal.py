@@ -22,7 +22,7 @@ from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
 from tensorrt_llm.inputs.registry import register_input_processor
 
 from .input_processor import PLACEHOLDER_METADATA, ShortcutInputProcessor, load_vision_normalization
-from .vision import _PROJECTOR_PREFIX, _VISION_PREFIX, ShortcutVisionFrontend
+from .vision import _PROJECTOR_PREFIX, _VIDEO_PATCH_PREFIX, _VISION_PREFIX, ShortcutVisionFrontend
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.models.modeling_multimodal_mixin import PreparedLlmInputs
@@ -33,14 +33,29 @@ if TYPE_CHECKING:
 )
 class ShortcutMultimodalModel(MultimodalModelForCausalLM):
     supports_multimodal_breakable_cuda_graph = True
+    supports_mm_encoder_data_parallel = True
     mm_encoder_specs = {
         "vision": MultimodalEncoderSpec(
-            ShortcutVisionFrontend, (_VISION_PREFIX, _PROJECTOR_PREFIX), ("image", "video")
+            ShortcutVisionFrontend,
+            (_VISION_PREFIX, _PROJECTOR_PREFIX, _VIDEO_PATCH_PREFIX),
+            ("image", "video"),
         )
     }
 
     def __init__(self, model_config: ModelConfig) -> None:
         mm_config = model_config.multimodal_config
+        mapping = getattr(model_config, "mapping", None)
+        if (
+            not model_config.disable_mm_encoder
+            and mm_config is not None
+            and mm_config.encoder_data_parallel_size is not None
+            and mapping is not None
+            and mm_config.encoder_data_parallel_size != mapping.tp_size
+        ):
+            raise ValueError(
+                "ShortcutVisionFrontend is replicated and requires "
+                "encoder_data_parallel_size == tensor_parallel_size."
+            )
         cfg = model_config.pretrained_config
         checkpoint_dir = getattr(cfg, "_name_or_path", None)
         if isinstance(cfg, NemotronShortcutConfig):
@@ -54,7 +69,6 @@ class ShortcutMultimodalModel(MultimodalModelForCausalLM):
             if media is not None
             else None
         )
-        mapping = getattr(model_config, "mapping", None)
         is_first_pp = True if mapping is None else mapping.is_first_pp_rank()
         if media is not None:
             model_config.pretrained_config = PretrainedConfig(

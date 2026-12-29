@@ -145,20 +145,25 @@ def _decode_block_table_kernel(
     stride_table,
     counts_ptr,
     BLOCK: tl.constexpr,
+    PARALLEL: tl.constexpr,
 ):
     row = tl.program_id(0)
     offs = tl.arange(0, BLOCK)
     src_row = src_ptr + row.to(tl.int64) * stride_src_row
     table_row = table_ptr + row.to(tl.int64) * stride_table
     extent = tl.zeros([BLOCK], dtype=tl.int64)
-    for start in range(0, n_blocks, BLOCK):
+    chunk = tl.program_id(1)
+    for start in range(chunk * BLOCK, n_blocks, tl.num_programs(1) * BLOCK):
         cols = start + offs
         mask = cols < n_blocks
         encoded = tl.load(src_row + cols * stride_src_col, mask=mask, other=-1).to(tl.int64)
         encoded -= block_offset
-        extent = tl.maximum(extent, tl.where(encoded >= 0, cols.to(tl.int64) + 1, 0))
+        extent = tl.maximum(extent, tl.where(mask & (encoded >= 0), cols.to(tl.int64) + 1, 0))
         tl.store(table_row + cols, (tl.maximum(encoded, 0) // divisor).to(tl.int32), mask=mask)
-    tl.store(counts_ptr + row, tl.max(extent, axis=0))
+    if PARALLEL:
+        tl.atomic_max(counts_ptr + row, tl.max(extent, axis=0), sem="relaxed")
+    else:
+        tl.store(counts_ptr + row, tl.max(extent, axis=0))
 
 
 def decode_draft_block_table(
@@ -190,7 +195,14 @@ def decode_draft_block_table(
     assert table.shape[-1] == n_blocks and table.stride(-1) == 1
     if rows == 0:
         return
-    _decode_block_table_kernel[(rows,)](
+    if n_blocks == 0:
+        counts[:rows].zero_()
+        return
+    block = min(_BLOCK_TABLE_BLOCK, triton.next_power_of_2(n_blocks))
+    chunks = triton.cdiv(n_blocks, block) if counts.dtype == torch.int64 else 1
+    if chunks > 1:
+        counts[:rows].zero_()
+    _decode_block_table_kernel[(rows, chunks)](
         src,
         src.stride(0),
         src.stride(1),
@@ -200,7 +212,8 @@ def decode_draft_block_table(
         table,
         table.stride(0),
         counts,
-        BLOCK=min(_BLOCK_TABLE_BLOCK, triton.next_power_of_2(n_blocks)),
+        BLOCK=block,
+        PARALLEL=chunks > 1,
         num_warps=4,
     )
 

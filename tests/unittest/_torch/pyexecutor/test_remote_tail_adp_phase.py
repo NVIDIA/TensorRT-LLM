@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Host contracts for uniform conditional-disaggregation execution across ADP ranks."""
 
+from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, call
@@ -29,7 +30,13 @@ from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import (
     RankState,
     WorkAwareADPRouter,
 )
-from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import RemoteTailPhase, ScheduledRequests
+from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import (
+    MultimodalScheduler,
+    RemoteTailPhase,
+    RequestScheduler,
+    ScheduledRequests,
+)
+from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
 from tensorrt_llm.llmapi.llm_args import AttentionDpConfig
 
 pytestmark = pytest.mark.cpu_only
@@ -559,6 +566,19 @@ def test_constructor_initializes_remote_tail_adp_before_starting_worker(
     executor must hand that connector to the router factory, which then builds
     WorkAwareADPRouter.
     """
+    scheduler = make_scheduler(make_kv_cache_manager())
+    assert isinstance(scheduler, KVCacheV2Scheduler)
+    _start_adp_executor(monkeypatch, scheduler, has_transceiver, context_only, with_connector)
+
+
+def _start_adp_executor(
+    monkeypatch: pytest.MonkeyPatch,
+    scheduler: RequestScheduler,
+    has_transceiver: bool,
+    context_only: bool,
+    with_connector: bool = False,
+    transfer_probe: Callable[[LlmRequest], bool] | None = None,
+) -> PyExecutor:
     connector = (
         SimpleNamespace(shares_prefixes_across_ranks=True, capacity_only=False)
         if with_connector
@@ -606,12 +626,12 @@ def test_constructor_initializes_remote_tail_adp_before_starting_worker(
     resource_manager = SimpleNamespace(
         resource_managers={ResourceManagerType.KV_CACHE_MANAGER: manager}
     )
-    scheduler = make_scheduler(make_kv_cache_manager())
     transceiver = (
         SimpleNamespace(
             get_status_dump=Mock(),
             reads_unique_tokens=False,
             set_execution_stream=lambda stream: False,
+            has_inflight_transfer=transfer_probe,
         )
         if has_transceiver
         else None
@@ -649,7 +669,8 @@ def test_constructor_initializes_remote_tail_adp_before_starting_worker(
         is_spec_decode=False,
         enable_in_graph_sampling=False,
         enable_overlap_headroom=False,
-        mm_encoder_item_scheduling_enabled=False,
+        mm_encoder_item_scheduling_enabled=isinstance(scheduler, MultimodalScheduler),
+        mm_encoder_collective_required=False,
         spec_decode_fast_paths=False,
         uses_torch_compile=False,
         cuda_graph_config=None,
@@ -723,6 +744,48 @@ def test_constructor_initializes_remote_tail_adp_before_starting_worker(
         ["warmup", "reserve", "start_worker"] if should_enable else ["warmup", "start_worker"]
     )
     assert runner._get_or_create_padding_dummy.call_count == int(should_enable)
+    return executor
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["plain", "multimodal"])
+def test_context_only_preemption_protects_busy_requests(
+    monkeypatch: pytest.MonkeyPatch, wrapped: bool
+) -> None:
+    monkeypatch.setenv("TLLM_V2_CTX_ONLY_PREEMPTION", "1")
+    inner = make_scheduler(make_kv_cache_manager(), enable_recompute_pause=False)
+    assert isinstance(inner, KVCacheV2Scheduler) and inner._ctx_only_preempt
+    scheduler = inner
+    if wrapped:
+        scheduler = MultimodalScheduler(
+            inner,
+            max_batch_size=1,
+            max_num_tokens=4,
+            encoder_cache=Mock(),
+            get_item_cache_keys=Mock(),
+            bytes_per_encoder_embedding=4,
+            retain_cache_entries=False,
+        )
+    sending, held = [make_ctx_request(i, 100, is_first_context_chunk=False) for i in (1, 2)]
+    sending.is_context_only_request = held.is_context_only_request = True
+    inflight = {sending.py_request_id}
+    executor = _start_adp_executor(
+        monkeypatch,
+        scheduler,
+        has_transceiver=True,
+        context_only=True,
+        transfer_probe=lambda request: request.py_request_id in inflight,
+    )
+    batch = ScheduledRequests()
+    batch.append_context_request(held)
+    executor._report_unprocessed_context(executor_module.BatchState(batch, Mock()))
+    assert not inner._is_ctx_only_victim(sending)
+    assert not inner._is_ctx_only_victim(held)
+
+    executor._report_unprocessed_context(None)
+    assert inner._is_ctx_only_victim(held)
+    assert not inner._is_ctx_only_victim(sending)
+    inflight.clear()
+    assert inner._is_ctx_only_victim(sending)
 
 
 @pytest.mark.parametrize("draft_len", [0, 5])

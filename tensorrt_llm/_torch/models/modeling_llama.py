@@ -1381,9 +1381,6 @@ class Llama4InputProcessor(BaseMultimodalInputProcessor,
         if not text_prompt:
             raise ValueError("Text prompt is required but not provided")
 
-        if not isinstance(multimodal_embedding, dict):
-            raise ValueError("multimodal_embedding must be a dictionary")
-
         if 'image' not in multimodal_embedding:
             raise ValueError(
                 "Only image modality is supported for external multimodal embedding"
@@ -1415,6 +1412,10 @@ class Llama4InputProcessor(BaseMultimodalInputProcessor,
         # Validate embedding dimensions
         model_hidden_size = self.config.text_config.hidden_size
         for i, embedding in enumerate(mm_embeddings):
+            if embedding.dim() != 2:
+                raise ValueError(
+                    f"Multimodal embedding {i} must have shape [length, hidden_size], "
+                    f"got {tuple(embedding.shape)}")
             if embedding.shape[-1] != model_hidden_size:
                 raise ValueError(
                     f"Multimodal embedding {i} hidden size {embedding.shape[-1]} "
@@ -1530,6 +1531,15 @@ class Llama4InputProcessor(BaseMultimodalInputProcessor,
             multimodal_data["image"] = {
                 "pixel_values": processed["pixel_values"],
             }
+            # Each image ends with its end token, after all of its patch slots.
+            patches = (token_ids == self.image_token_index).cumsum(0)
+            slots = patches[token_ids == self.image_token_end_index]
+            if len(slots) == len(images):
+                multimodal_data[
+                    MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
+                        [("image", i) for i in range(len(images))],
+                        output_embedding_lengths=slots.diff(
+                            prepend=slots.new_zeros(1)).tolist())
             return token_ids.tolist(), {"multimodal_data": multimodal_data}
         else:
             return processed["input_ids"].squeeze().tolist(), {}
