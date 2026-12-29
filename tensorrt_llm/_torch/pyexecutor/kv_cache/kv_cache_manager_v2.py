@@ -294,6 +294,23 @@ def _max_admissible_sequences(
     )
 
 
+def _draft_uses_max_admissible_sequences(
+    mapping: Mapping,
+    *,
+    is_disagg: bool,
+    has_kv_connector: bool = False,
+) -> bool:
+    """Return whether a standalone draft pool can hold more than one batch of mirrors."""
+    return is_disagg or mapping.enable_attention_dp or mapping.has_pp() or has_kv_connector
+
+
+def _swa_draft_extra_slots(
+    max_batch_size: int, max_num_tokens: int | float, tokens_per_block: int
+) -> int:
+    """Return extra SWA draft slots for guard page and chunk straddling."""
+    return 1 + min(max_batch_size, math.ceil(max_num_tokens / tokens_per_block))
+
+
 def _compute_index_mapper_capacity(
     max_batch_size: int,
     mapping: Mapping,
@@ -1474,8 +1491,9 @@ def _estimate_swa_cache_size(
 # - draft_kv_reserve_guard (RuntimeHooks.draft_kv_reserve_guard): reserve the drafter's block width
 #   per generation step (see _get_generation_kv_capacity) and the guard page (page 0, see
 #   KVCacheManagerV2.__init__; TRTLLM_KV_GUARD_PAGE, when set, still wins).
-# - draft_pool_fixes (RuntimeHooks.draft_pool_fixes): _resize_draft_context, the committed-history
-#   hints and the ceil(heads / tp) cost. Off: a plain kv_cache.resize and the floor(heads / tp) cost.
+# - draft_pool_fixes (RuntimeHooks.draft_pool_fixes): proactive _resize_draft_context, committed-history
+#   hints, and ceil(heads / tp) cost. Off: plain kv_cache.resize with _resize_draft_context fallback
+#   and floor(heads / tp) cost.
 DRAFT_KV_OPT_IN_KWARGS = ("draft_kv_reserve_guard", "draft_pool_fixes")
 
 
@@ -1613,6 +1631,63 @@ def _get_single_swa_pool_slot_bytes(
     if window is None or window <= 0:
         return None
     return sum(layer_sizes) * int(tokens_per_block)
+
+
+def _get_swa_draft_layer_costs(
+    layer_sizes: Sequence[int],
+    attention_windows: Sequence[Optional[int]],
+    tokens_per_block: int,
+    *,
+    fixed_cost: int | float,
+    context_tokens: int | float,
+    resident_capacity: int,
+    generation_capacity_headroom: int,
+    layer_specs: Optional[Sequence[KVCacheLayerSpec]] = None,
+) -> List[tuple[int | float, Optional[int]]]:
+    """Build per-pool (fixed_bytes, slot_bytes) pairs for SWA draft quota rounding."""
+    if layer_specs is None:
+        bytes_per_slot = _get_single_swa_pool_slot_bytes(
+            layer_sizes, attention_windows, tokens_per_block
+        )
+        return [(fixed_cost, bytes_per_slot)]
+    # Explicit lifecycles can have different slot counts. Normalize
+    # each layer separately so pool rounding cannot hide a deficit.
+    costs: List[tuple[int | float, Optional[int]]] = []
+    for layer, layer_size, window in zip(layer_specs, layer_sizes, attention_windows):
+        if window is None or window <= 0:
+            continue
+        _, retained_bytes = _estimate_swa_cache_size(
+            [layer_size],
+            [window],
+            tokens_per_block,
+            context=False,
+            scratch=False,
+            generation_capacity_headroom=generation_capacity_headroom,
+            layer_specs=[layer],
+        )
+        costs.append(
+            (
+                layer_size * context_tokens + retained_bytes * resident_capacity,
+                layer_size * tokens_per_block,
+            )
+        )
+    return costs
+
+
+def _round_swa_draft_fixed_cost(
+    costs: Sequence[tuple[int | float, Optional[int]]],
+    *,
+    extra_slots: int,
+    max_util_for_resume: float,
+) -> int:
+    """Round SWA draft byte costs to whole slots at the resume watermark."""
+    resume_util = float(np.float32(max_util_for_resume))
+    return sum(
+        int(cost)
+        if slot_bytes is None
+        else math.ceil((math.ceil(cost / slot_bytes) + extra_slots) / resume_util) * slot_bytes
+        for cost, slot_bytes in costs
+    )
 
 
 def _resolve_v2_max_attention_window_vec(
@@ -3047,9 +3122,9 @@ class KVCacheManagerV2(BaseResourceManager):
     # the speculation layers and may therefore support the protocol when the
     # pool holding the model's own layers does not.
     _supports_draft_reuse_match_backoff = True
-    # Read by KvCacheCreator: a subclass whose target pool cannot pair with a
-    # separate one-model draft pool for joint prefix reuse (including at zero
-    # lookahead) sets this to False.
+    # A subclass sets this to False to keep its separate one-model draft pool
+    # unpaired at every lookahead. KvCacheCreator then turns off joint prefix
+    # reuse for it.
     _supports_joint_draft_kv_reuse = True
     # Set by a subclass whose target truncates reuse to a coarse grid, where the
     # draft's one-token backoff costs it a whole interval. Takes effect only
@@ -5428,12 +5503,95 @@ class KVCacheManagerV2(BaseResourceManager):
         """Optional per-layer keys separating otherwise identical scratch groups."""
         return None
 
+    def _uses_admissible_swa_draft_capacity(self) -> bool:
+        """Return whether this draft manager sizes SWA windows for admissible sequences."""
+        if not getattr(self, "is_draft", False):
+            return False
+        return _draft_uses_max_admissible_sequences(
+            self.mapping,
+            is_disagg=self.is_disagg,
+            has_kv_connector=self.kv_connector_manager is not None,
+        )
+
     def _get_generation_request_capacity(self) -> int:
         """Return the resident generation requests used for SWA sizing."""
+        if self._uses_admissible_swa_draft_capacity():
+            return _max_admissible_sequences(
+                self.max_batch_size,
+                self.mapping,
+                is_disagg=self.is_disagg,
+                disable_overlap_scheduler=self._disable_overlap_scheduler,
+                gen_preemption_headroom=self.gen_preemption_headroom,
+                prefetch_headroom=disagg_gen_prefetch_leases(
+                    is_disagg=self.is_disagg, mapping=self.mapping
+                ),
+            )
         return self.max_batch_size + self.gen_preemption_headroom
+
+    def _draft_swa_gpu_quota_for_max_tokens(
+        self, max_tokens: float, max_util_for_resume: float
+    ) -> Optional[int]:
+        """Compute slot-rounded GPU quota for a windowed draft manager, if applicable."""
+        if self._ledger_tokens_per_block != self.tokens_per_block:
+            blocks = ceil_div(int(max_tokens), self._ledger_tokens_per_block)
+            max_tokens = blocks * self.tokens_per_block
+        layer_sizes, attention_windows = self._get_runtime_cache_size_layer_components()
+        (
+            context_size_per_token,
+            generation_size_per_token,
+            generation_swa_size_per_request,
+        ) = _estimate_cache_size_components(
+            layer_sizes,
+            attention_windows,
+            self.tokens_per_block,
+            scratch=self.enable_swa_scratch_reuse,
+            generation_capacity_headroom=self._generation_kv_capacity_headroom,
+            layer_specs=self.layer_specs,
+            scratch_group_keys=self._get_runtime_cache_size_scratch_group_keys(),
+        )
+        resident_capacity = self._get_generation_request_capacity()
+        context_tokens = min(max_tokens, self.max_num_tokens)
+        fixed_cost = (
+            generation_swa_size_per_request * resident_capacity
+            + (context_size_per_token - generation_size_per_token) * context_tokens
+        )
+        if fixed_cost <= 0:
+            return None
+        costs = _get_swa_draft_layer_costs(
+            layer_sizes,
+            attention_windows,
+            self.tokens_per_block,
+            fixed_cost=fixed_cost,
+            context_tokens=context_tokens,
+            resident_capacity=resident_capacity,
+            generation_capacity_headroom=self._generation_kv_capacity_headroom,
+            layer_specs=self.layer_specs,
+        )
+        if not costs or any(slot_bytes is None for _, slot_bytes in costs):
+            return None
+        extra_slots = (
+            _swa_draft_extra_slots(self.max_batch_size, context_tokens, self.tokens_per_block)
+            if self._uses_admissible_swa_draft_capacity() and context_tokens > 0
+            else 0
+        )
+        fixed_quota = _round_swa_draft_fixed_cost(
+            costs, extra_slots=extra_slots, max_util_for_resume=max_util_for_resume
+        )
+        slope_quota = (
+            int(math.ceil((max_tokens * generation_size_per_token) / max_util_for_resume))
+            if generation_size_per_token > 0
+            else 0
+        )
+        return fixed_quota + slope_quota + self._fixed_region_quota()
 
     def _gpu_quota_for_max_tokens(self, max_tokens: float, max_util_for_resume: float) -> int:
         """GPU quota holding ``max_tokens`` at ``max_util_for_resume``, plus the fixed regions."""
+        if getattr(self, "is_draft", False):
+            draft_swa_quota = self._draft_swa_gpu_quota_for_max_tokens(
+                max_tokens, max_util_for_resume
+            )
+            if draft_swa_quota is not None:
+                return draft_swa_quota
         ratio_sized_quota = self._get_quota_from_max_tokens(max_tokens)
         return int(math.ceil(ratio_sized_quota / max_util_for_resume)) + self._fixed_region_quota()
 
@@ -11954,22 +12112,17 @@ class KVCacheManagerV2(BaseResourceManager):
                         # (DFlashWorker._ctx_store_start). Any other mirror
                         # first seen there keeps its history, i.e. pages from 0.
                         history = max(kv_cache.history_length, req.context_current_position)
-                # With RuntimeHooks.draft_pool_fixes the stale window pages are
-                # released before the chunk is allocated (see _resize_draft_context).
-                resized = (
-                    _resize_draft_context(kv_cache, capacity, history)
-                    if history is not None and self._draft_pool_fixes
-                    else kv_cache.resize(capacity, history)
-                )
-                if not resized and (
-                    self._draft_pool_fixes
-                    or not (
+                # Release stale window pages proactively under draft_pool_fixes, or
+                # fall back to _resize_draft_context if a combined resize fails.
+                if history is not None and self._draft_pool_fixes:
+                    resized = _resize_draft_context(kv_cache, capacity, history)
+                else:
+                    resized = kv_cache.resize(capacity, history) or (
                         history is not None
-                        and kv_cache.history_length < history <= kv_cache.capacity
-                        and kv_cache.resize(None, history)
-                        and kv_cache.resize(capacity, history)
+                        and kv_cache.history_length < history <= kv_cache.capacity < capacity
+                        and _resize_draft_context(kv_cache, capacity, history)
                     )
-                ):
+                if not resized:
                     raise self._mirror_resize_error(req, "context", capacity)
                 self._after_shrink(req.py_request_id, kv_cache)
 
@@ -14249,7 +14402,7 @@ class KVCacheManagerV2(BaseResourceManager):
         draft_kv_reserve_guard: bool = False,
         draft_pool_fixes: bool = False,
         is_disagg: bool = False,
-        disable_overlap_scheduler: bool = True,
+        disable_overlap_scheduler: bool = False,
         use_max_admissible_sequences: bool = False,
         **kwargs,
     ):
@@ -14324,74 +14477,46 @@ class KVCacheManagerV2(BaseResourceManager):
             swa_size_per_request * resident_capacity
             + (context_size_per_token - cache_size_per_token) * max_num_tokens
         )
-        bytes_per_slot = _get_single_swa_pool_slot_bytes(
-            layer_sizes, attention_windows, tokens_per_block
-        )
         if is_draft and fixed_cost > 0:
             extra_slots = 0
             if use_max_admissible_sequences:
-                if isinstance(mapping, Mapping):
-                    resident_capacity = _max_admissible_sequences(
-                        max_batch_size,
-                        mapping,
-                        is_disagg=is_disagg,
-                        disable_overlap_scheduler=disable_overlap_scheduler,
-                        gen_preemption_headroom=gen_preemption_headroom,
-                        prefetch_headroom=disagg_gen_prefetch_leases(
-                            is_disagg=is_disagg, mapping=mapping
-                        ),
-                    )
-                else:
-                    raw_pp_size = getattr(mapping, "pp_size", None)
-                    pp_size = raw_pp_size if isinstance(raw_pp_size, int) and raw_pp_size > 0 else 1
-                    needs_extra_slots = is_disagg or (
-                        not disable_overlap_scheduler and pp_size <= 1
-                    )
-                    resident_capacity = (
-                        max_batch_size * pp_size * (2 if needs_extra_slots else 1)
-                        + gen_preemption_headroom
-                    )
+                resident_capacity = _max_admissible_sequences(
+                    max_batch_size,
+                    mapping,
+                    is_disagg=is_disagg,
+                    disable_overlap_scheduler=disable_overlap_scheduler,
+                    gen_preemption_headroom=gen_preemption_headroom,
+                    prefetch_headroom=disagg_gen_prefetch_leases(
+                        is_disagg=is_disagg, mapping=mapping
+                    ),
+                )
                 fixed_cost = (
                     swa_size_per_request * resident_capacity
                     + (context_size_per_token - cache_size_per_token) * max_num_tokens
                 )
-                extra_slots = 1 + min(max_batch_size, math.ceil(max_num_tokens / tokens_per_block))
-            costs = [(fixed_cost, bytes_per_slot)]
-            if layer_specs is not None:
-                # Explicit lifecycles can have different slot counts. Normalize
-                # each layer separately so pool rounding cannot hide a deficit.
-                costs = []
-                for layer, layer_size, window in zip(layer_specs, layer_sizes, attention_windows):
-                    if window is None or window <= 0:
-                        continue
-                    _, retained_bytes = _estimate_swa_cache_size(
-                        [layer_size],
-                        [window],
-                        tokens_per_block,
-                        context=False,
-                        scratch=False,
-                        generation_capacity_headroom=generation_capacity_headroom,
-                        layer_specs=[layer],
-                    )
-                    costs.append(
-                        (
-                            layer_size * max_num_tokens + retained_bytes * resident_capacity,
-                            layer_size * tokens_per_block,
-                        )
-                    )
+                extra_slots = _swa_draft_extra_slots(
+                    max_batch_size, max_num_tokens, tokens_per_block
+                )
+            costs = _get_swa_draft_layer_costs(
+                layer_sizes,
+                attention_windows,
+                tokens_per_block,
+                fixed_cost=fixed_cost,
+                context_tokens=max_num_tokens,
+                resident_capacity=resident_capacity,
+                generation_capacity_headroom=generation_capacity_headroom,
+                layer_specs=layer_specs,
+            )
             # Without a config, all windows are full attention, so no SWA slot exists.
             assert kv_cache_config is not None
             # The affine intercept is the configured quota needed to preserve
             # the fixed usable capacity at V2's resume watermark. Keep the
             # allocator's page rounding inside the manager estimator rather
             # than extending the generic CacheCost model with pool geometry.
-            resume_util = float(np.float32(kv_cache_config.max_util_for_resume))
-            fixed_cost = sum(
-                cost
-                if slot_bytes is None
-                else math.ceil((math.ceil(cost / slot_bytes) + extra_slots) / resume_util)
-                * slot_bytes
-                for cost, slot_bytes in costs
+            fixed_cost = _round_swa_draft_fixed_cost(
+                costs,
+                extra_slots=extra_slots,
+                max_util_for_resume=kv_cache_config.max_util_for_resume,
             )
         return (
             cache_size_per_token,
@@ -14585,7 +14710,7 @@ class KVCacheManagerV2(BaseResourceManager):
         ``KvCacheCreator`` uses this to weight the target/draft budget split by
         per-request spend instead of per-token cost. The split reserves both
         managers' affine intercepts up front, and the intercept already pays
-        the SWA retention of ``max_batch_size`` requests, so the weight counts
+        the SWA retention of resident requests, so the weight counts
         only the per-request spend the remaining (slope) budget funds:
         full-sequence growth plus any retention window the intercept does not
         carry (e.g. windows derived from ``layer_types`` when the config has
@@ -14755,13 +14880,7 @@ class KVCacheManagerV2(BaseResourceManager):
             should_commit = is_all_reusable or is_branch_point or req.context_remaining_length == 0
 
             if should_advance_history:
-                target_history = req.context_current_position
-                if self.is_draft and not self._can_publish_block_reuse:
-                    clamped_history = min(target_history, kv_cache.capacity)
-                    if clamped_history > kv_cache.history_length:
-                        self._resize_context_history(req, kv_cache, clamped_history)
-                else:
-                    self._resize_context_history(req, kv_cache, target_history)
+                self._resize_context_history(req, kv_cache, req.context_current_position)
             if should_commit:
                 self.try_commit_blocks(req)
             if req.context_remaining_length == 0:

@@ -1874,6 +1874,16 @@ class KvCacheCreator:
             draft_kv_cache_manager_cls = self._validate_or_fallback_kv_cache_manager_v2(
                 draft_kv_cache_manager_cls, effective_draft_config,
                 draft_kv_cache_config)
+            from .kv_cache.kv_cache_manager_v2 import \
+                _draft_uses_max_admissible_sequences
+            use_admissible_draft = (
+                use_max_admissible_sequences
+                and _draft_uses_max_admissible_sequences(
+                    draft_mapping,
+                    is_disagg=getattr(self, "_is_disagg", False),
+                    has_kv_connector=(getattr(self, "_kv_connector_manager",
+                                              None) is not None),
+                ))
             if self._speculative_config.spec_dec_mode.is_external_drafter():
                 # External drafter: layers start from 0, normal PP distribution
                 if self._is_standalone_draft_pool():
@@ -1894,8 +1904,7 @@ class KvCacheCreator:
                         tokens_per_block=draft_tokens_per_block,
                         is_draft=True,
                         include_request_cost=include_request_cost,
-                        use_max_admissible_sequences=
-                        use_max_admissible_sequences,
+                        use_max_admissible_sequences=use_admissible_draft,
                     ))
             elif self._mapping.is_last_pp_rank():
                 # EAGLE3/MTP: draft layers only on last PP rank
@@ -1909,8 +1918,7 @@ class KvCacheCreator:
                         num_layers=self._get_num_draft_layers(),
                         is_draft=True,
                         include_request_cost=include_request_cost,
-                        use_max_admissible_sequences=
-                        use_max_admissible_sequences,
+                        use_max_admissible_sequences=use_admissible_draft,
                     ))
         return None
 
@@ -3934,10 +3942,10 @@ class KvCacheCreator:
         stores the drafter's K/V for that prefix privately. The target's
         per-token funding therefore does not bound the mirrors, and the pool is
         funded as a fixed cost for the mirrors that can be resident at once
-        (``_standalone_draft_pool_cost``). The opt-in matters because only with
-        it does a mirror release its stale window pages before a context chunk
-        is allocated (``_resize_draft_context``), which the windowed funding
-        relies on.
+        (``_standalone_draft_pool_cost``). With this opt-in, a mirror
+        proactively releases stale window pages before allocating each chunk
+        (``_resize_draft_context``). Other pools fall back to it only after a
+        resize failure.
         """
         spec_dec_mode = self._speculative_config.spec_dec_mode
         if not (spec_dec_mode.is_dflash() or spec_dec_mode.is_dspark()):
