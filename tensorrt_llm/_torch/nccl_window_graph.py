@@ -15,6 +15,7 @@ disabled, it falls back to an unregistered buffer to prevent unsafe reuse.
 """
 
 import contextlib
+import functools
 import operator
 import threading
 from typing import Any, Iterator
@@ -22,6 +23,29 @@ from typing import Any, Iterator
 import torch
 
 from .memory_buffer_utils import clear_memory_buffers_for_pool, defer_cyclic_gc, with_capture_pool
+from .modules.multi_stream_utils import private_stream
+
+
+def _route_memset_pass_to_private_stream() -> None:
+    """Side-capture the fills of torch's capture-end memset->kernel pass on a private stream: the pool stream the pass
+    takes can be the execution stream, where a failed side capture stays open and breaks the graph's instantiate."""
+    try:
+        from torch.cuda.graphs import _capture_fill_kernel
+    except ImportError:
+        return
+
+    @functools.wraps(_capture_fill_kernel)
+    def capture_fill_on_private_stream(
+        ptr: int, nbytes: int, value: int, stream: torch.cuda.Stream
+    ) -> tuple:
+        return _capture_fill_kernel(
+            ptr, nbytes, value, private_stream(stream.device.index, "memset_pass")
+        )
+
+    torch.cuda.graphs._capture_fill_kernel = capture_fill_on_private_stream
+
+
+_route_memset_pass_to_private_stream()
 
 _EAGER_OWNER = -1
 _OWNER_BASE = 1 << 62
