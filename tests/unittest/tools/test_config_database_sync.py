@@ -20,6 +20,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import yaml
@@ -261,6 +262,57 @@ class TestConfigDatabaseSync(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exactly one latency and throughput"):
             RecipeList.model_validate(duplicate_profile)
 
+    def test_beam_recipes_link_to_setup_instead_of_generating_commands(self) -> None:
+        curated = REPO_ROOT / "examples/configs/curated/lookup.yaml"
+        recipes = _module.CuratedRecipeList.from_yaml(curated)
+        beam = [entry for entry in recipes if entry.arch == "BeamForCausalLM"]
+        self.assertEqual(len(beam), 3)
+        guide = Path("docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md")
+        self.assertIn(guide.name, (REPO_ROOT / guide.with_name("index.rst")).read_text())
+        content = (REPO_ROOT / guide).read_text()
+        commands = {row.config_path for row in _module.build_curated_rows(curated)}
+        for entry in beam:
+            self.assertNotIn(entry.config_path, commands)
+            self.assertEqual(entry.recipe_page, guide.as_posix())
+            self.assertIn(f"](../../../{entry.config_path})", content)
+        # The installed database module and the checkout supplying the lookup can differ.
+        with tempfile.TemporaryDirectory() as tmp:
+            checkout = Path(tmp)
+            lookup = checkout / "examples/configs/curated/lookup.yaml"
+            lookup.parent.mkdir(parents=True)
+            data = [entry.model_dump() for entry in beam]
+            lookup.write_text(yaml.safe_dump(data))
+            # Installed callers can parse recipes without a checkout.
+            recipes_cls = _module.CuratedRecipeList
+            with patch.object(sys.modules[recipes_cls.__module__], "REPO_ROOT", checkout):
+                self.assertEqual(list(recipes_cls(data)), beam)
+                self.assertEqual(list(recipes_cls.from_yaml(lookup)), beam)
+
+            # The documentation generator checks both files in the lookup's checkout.
+            lookup.write_text(yaml.safe_dump(data[:1]))
+            files = [checkout / guide, checkout / beam[0].config_path]
+            for path in files:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+            self.assertEqual(_module.build_curated_rows(lookup), [])
+            for path in files:
+                path.unlink()
+                with self.assertRaises(ValueError) as raised:
+                    _module.build_curated_rows(lookup)
+                self.assertIn(
+                    f"Missing recipe file: {path.relative_to(checkout)}", str(raised.exception)
+                )
+                path.touch()
+
+        for key, value in (
+            ("recipe_page", "docs/source/../../outside.md"),
+            ("config_path", "/abs/example.yaml"),
+            ("recipe_page", "docs/source/../../README.md"),
+            ("config_path", str(REPO_ROOT / beam[0].config_path)),
+        ):
+            with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, "Invalid"):
+                _module.CuratedRecipeList.model_validate([{**beam[0].model_dump(), key: value}])
+
     def test_config_database_tests_sync(self):
         """Test that config database test files are synchronized with lookup.yaml.
 
@@ -315,6 +367,28 @@ class TestConfigDatabaseSync(unittest.TestCase):
                     f"{filename} is not synchronized with lookup.yaml. "
                     "Please run 'python scripts/generate_config_database_tests.py' from the repo root.",
                 )
+
+    def test_config_database_omits_inert_match_mode(self):
+        """Generated config database YAML structures must not emit the inert match_mode key."""
+
+        def _assert_no_match_mode_key(node, source):
+            if isinstance(node, dict):
+                self.assertNotIn("match_mode", node, f"Inert match_mode key in {source}")
+                for value in node.values():
+                    _assert_no_match_mode_key(value, source)
+            elif isinstance(node, list):
+                for item in node:
+                    _assert_no_match_mode_key(item, source)
+
+        test_list_data = yaml.safe_load(TEST_LIST_PATH.read_text(encoding="utf-8"))
+        _assert_no_match_mode_key(test_list_data, TEST_LIST_PATH)
+
+        config_paths = sorted(PERF_SANITY_DIR.glob("config_database_*.yaml"))
+        self.assertTrue(config_paths, f"No config_database_*.yaml found in {PERF_SANITY_DIR}")
+        for config_path in config_paths:
+            data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+            for server_cfg in data.get("server_configs", []):
+                self.assertNotIn("match_mode", server_cfg, f"Inert match_mode in {config_path}")
 
 
 if __name__ == "__main__":

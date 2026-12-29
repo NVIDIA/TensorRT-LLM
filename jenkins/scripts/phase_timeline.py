@@ -23,6 +23,7 @@ import logging
 import math
 import os
 import re
+import socket
 import sys
 import time
 from typing import Any
@@ -127,8 +128,8 @@ def _flat_meta(meta: Any) -> dict[str, Any]:
 def build_opensearch_docs(
     events: list[dict[str, Any]],
     *,
-    slurm_cluster: str,
-    slurm_job_id: str,
+    slurm_cluster: str = "",
+    slurm_job_id: str = "",
     login_node: str = "",
     job_name: str = "",
     build_id: str = "",
@@ -136,20 +137,29 @@ def build_opensearch_docs(
     stage_name: str = "",
     execution_mode: str = "",
     attempt_tag: str = "",
+    pod_name: str = "",
+    host_node_name: str = "",
 ) -> list[dict[str, Any]]:
     """Convert raw timeline JSONL events into flat NVDF OpenSearch documents."""
-    common = {
+    mode = str(execution_mode or "").strip().lower()
+    stage = str(stage_name or "").strip()
+    common: dict[str, Any] = {
         "l_count": 1,
-        "s_slurm_cluster": normalize_slurm_cluster(slurm_cluster, login_node),
-        "s_slurm_job_id": str(slurm_job_id or "").strip(),
-        "s_login_node": str(login_node or "").strip(),
+        "s_slurm_cluster": ""
+        if mode == "k8s"
+        else normalize_slurm_cluster(slurm_cluster, login_node),
+        "s_slurm_job_id": "" if mode == "k8s" else str(slurm_job_id or "").strip(),
+        "s_login_node": "" if mode == "k8s" else str(login_node or "").strip(),
         "s_job_name": str(job_name or "").strip(),
         "s_build_id": str(build_id or "").strip(),
         "s_build_url": str(build_url or "").strip(),
-        "s_stage_name": str(stage_name or "").strip(),
-        "s_execution_mode": str(execution_mode or "").strip(),
+        "s_stage_name": stage,
+        "s_execution_mode": mode,
         "s_attempt_tag": str(attempt_tag or "").strip(),
     }
+    if mode == "k8s":
+        common["s_pod_name"] = str(pod_name or "").strip()
+        common["s_host_node_name"] = str(host_node_name or "").strip()
 
     docs: list[dict[str, Any]] = []
     for ev in events:
@@ -223,8 +233,8 @@ def build_opensearch_docs(
 def upload_phase_timeline(
     timeline_path: str,
     *,
-    slurm_cluster: str,
-    slurm_job_id: str,
+    slurm_cluster: str = "",
+    slurm_job_id: str = "",
     login_node: str = "",
     job_name: str = "",
     build_id: str = "",
@@ -232,6 +242,8 @@ def upload_phase_timeline(
     stage_name: str = "",
     execution_mode: str = "",
     attempt_tag: str = "",
+    pod_name: str = "",
+    host_node_name: str = "",
     project: str = PHASE_TIMELINE_PROJECT_NAME,
     batch_size: int = DEFAULT_BATCH_SIZE,
     max_duration_sec: float = DEFAULT_MAX_UPLOAD_SECONDS,
@@ -253,6 +265,8 @@ def upload_phase_timeline(
             stage_name=stage_name,
             execution_mode=execution_mode,
             attempt_tag=attempt_tag,
+            pod_name=pod_name,
+            host_node_name=host_node_name,
         )
         if not docs:
             return 0
@@ -277,19 +291,39 @@ def upload_phase_timeline(
                 )
                 break
             uploaded += len(batch)
-        logger.info(
-            "[PhaseTimeline] Uploaded %d/%d docs (stage=%s cluster=%s job=%s project=%s)",
-            uploaded,
-            len(docs),
-            stage_name,
-            normalize_slurm_cluster(slurm_cluster, login_node),
-            slurm_job_id,
-            project,
-        )
+        mode = str(execution_mode or "").strip().lower()
+        if mode == "k8s":
+            logger.info(
+                "[PhaseTimeline] Uploaded %d/%d docs (stage=%s mode=k8s pod=%s host=%s project=%s)",
+                uploaded,
+                len(docs),
+                stage_name,
+                str(pod_name or "").strip(),
+                str(host_node_name or "").strip(),
+                project,
+            )
+        else:
+            logger.info(
+                "[PhaseTimeline] Uploaded %d/%d docs (stage=%s cluster=%s job=%s project=%s)",
+                uploaded,
+                len(docs),
+                stage_name,
+                normalize_slurm_cluster(slurm_cluster, login_node),
+                slurm_job_id,
+                project,
+            )
         return uploaded
     except Exception as exc:  # noqa: BLE001 - telemetry must never fail CI
         logger.warning("[PhaseTimeline] Upload skipped (non-fatal): %s", exc)
         return 0
+
+
+def _first_env(*names: str) -> str:
+    for name in names:
+        value = os.getenv(name, "").strip()
+        if value:
+            return value
+    return ""
 
 
 def _default_project() -> str:
@@ -317,6 +351,15 @@ def main(argv: list[str] | None = None) -> int:
     up.add_argument("--stage-name", default=os.getenv("PHASE_TIMELINE_STAGE_NAME", ""))
     up.add_argument("--execution-mode", default=os.getenv("PHASE_TIMELINE_EXECUTION_MODE", ""))
     up.add_argument("--attempt-tag", default=os.getenv("PHASE_TIMELINE_ATTEMPT_TAG", ""))
+    up.add_argument(
+        "--pod-name",
+        default=_first_env("PHASE_TIMELINE_POD_NAME", "NODE_NAME", "HOSTNAME")
+        or socket.gethostname(),
+    )
+    up.add_argument(
+        "--host-node-name",
+        default=_first_env("PHASE_TIMELINE_HOST_NODE_NAME", "HOST_NODE_NAME"),
+    )
     up.add_argument("--project", default=_default_project())
     up.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
     up.add_argument("--max-duration-sec", type=float, default=DEFAULT_MAX_UPLOAD_SECONDS)
@@ -336,6 +379,8 @@ def main(argv: list[str] | None = None) -> int:
             stage_name=args.stage_name,
             execution_mode=args.execution_mode,
             attempt_tag=args.attempt_tag,
+            pod_name=args.pod_name,
+            host_node_name=args.host_node_name,
             project=args.project,
             batch_size=args.batch_size,
             max_duration_sec=args.max_duration_sec,

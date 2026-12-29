@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 import json
 import os
 import time
@@ -6,6 +8,7 @@ from typing import Any, Dict, List, Optional, Tuple, Type
 
 from .controller import Controller, ParallelProcess
 from .execution_scope import current_scope
+from .result import ScaffoldingOutput
 from .task import (ChatTask, DropKVCacheTask, GenerationTask, MCPCallTask, Task,
                    TokenizeTask)
 from .trace_replay.execution_trace import ExecutionTrace, TraceEvent
@@ -67,6 +70,8 @@ def with_task_collection(name: str, task_collection_cls: Type[TaskCollection],
                             self.task_collection.on_parallel_start(num_branches)
                             yield obj
                             self.task_collection.on_parallel_end(num_branches)
+                        elif isinstance(obj, ScaffoldingOutput):
+                            yield obj
                         else:
                             self.task_collection.before_yield(obj)
                             yield obj
@@ -98,8 +103,7 @@ class GenerationTokenCounter(TaskCollection):
     def before_yield(self, tasks: List[Task]):
         self.pre_worker_token_sum = 0
         for task in tasks:
-            if isinstance(task, GenerationTask) or issubclass(
-                    type(task), GenerationTask):
+            if isinstance(task, GenerationTask):
                 if task.output_tokens:
                     self.pre_worker_token_sum += len(task.output_tokens)
 
@@ -107,8 +111,7 @@ class GenerationTokenCounter(TaskCollection):
         post_worker_token_sum = 0
         for task in tasks:
             # only support GenerationTask for now
-            if isinstance(task, GenerationTask) or issubclass(
-                    type(task), GenerationTask):
+            if isinstance(task, GenerationTask):
                 if task.output_tokens:
                     post_worker_token_sum += len(task.output_tokens)
         self.generation_token_count += post_worker_token_sum - self.pre_worker_token_sum

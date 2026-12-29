@@ -247,6 +247,14 @@ _COMPONENT_ONLY_FAMILIES: set[str] = set()
 # Routed targets waived from having accuracy tests, as ``<family>/<target>``, with why no accuracy
 # test can run them. An entry is invalid once its target gains accuracy tests or is no longer routed.
 _WAIVED_ACCURACY_TARGETS: dict[str, str] = {
+    "minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep4ctx": (
+        "the disaggregated context server of an attention-DP deployment on four GB300 GPUs with EP4 MegaMoE "
+        "experts and an NVFP4 index-K cache, which no CI stage or QA launcher starts"
+    ),
+    "kimi_k31/kimi_k31_pro_mxfp4__sm_103__helix8": (
+        "a disaggregated Helix CP8 generation server on eight GB300 GPUs behind a context server, "
+        "which no CI stage or QA launcher starts"
+    ),
     "kimi_k31/kimi_k31_pro_nvfp4__sm_107__helix8": (
         "a disaggregated Helix CP8 generation server behind a DEP16 context server (24 Rubin GPUs "
         "on six trays), which no CI stage or QA launcher can start"
@@ -274,7 +282,8 @@ _WAIVED_ACCURACY_TARGETS: dict[str, str] = {
     "kimi_k3_vl/kimi_k3_nvfp4__sm_107__helix16_moetp16ep1": (
         "a disaggregated Helix CP16 MoE TP16 generation server behind 12 DWDP context servers "
         "(28 Rubin GPUs on seven trays); no CI stage or QA functional launcher starts this "
-        "deployment (multi-node perf coverage runs via qa/llm_perf_multinode.yml)"
+        "deployment (multi-node perf and natural-acceptance GSM8K accuracy coverage run via "
+        "qa/perf/llm_perf_multinode.yml)"
     ),
 }
 
@@ -430,6 +439,21 @@ _NO_CI_STAGE = {
     ),
     "unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp8/ops/comm": (
         "2, 4 or 8 ranks on sm_107; CI has only the single-GPU GR100 stage (auto:gr100-x1)"
+    ),
+    "unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__dep/ops/comm": (
+        "4 or 8 ranks on sm_107 (MoE Lamport/alltoall/allgather collectives); CI has only the "
+        "single-GPU GR100 stage (auto:gr100-x1), waiting for auto:gr100-x4/x8"
+    ),
+    "unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__tp/ops/comm": (
+        "4, 8 or 16 ranks on sm_107 (symmetric logits gather); CI has only the single-GPU GR100 "
+        "stage (auto:gr100-x1), waiting for auto:gr100-x4/x8"
+    ),
+    (
+        "unittest/_torch/modeling_v2/models/mistral_large4/"
+        "mistral_large_4_nvfp4__sm_107__tp/ops/dsa/test_modeling_v2_hist_topk_op_matrix.py"
+    ): (
+        "4, 8 or 16 ranks on sm_107 (MNNVL histogram top-k); CI has only the single-GPU GR100 "
+        "stage (auto:gr100-x1), waiting for auto:gr100-x4/x8"
     ),
 }
 

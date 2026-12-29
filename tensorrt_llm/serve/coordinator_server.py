@@ -21,7 +21,8 @@ and answers the internal coordination API that the forked worker processes call:
       -> {"server": "host:port", "info": {...}, "req_id": <int|null>}
          ("server" is null, and nothing is reserved, when the router needs
          more routing input, e.g. info["routing_content_required"])
-    POST /finish   {"role", "req_id", "success"}  -> {}
+    POST /finish   {"role", "req_id", "success"[, "turn_completed"]}  -> {}
+                   (turn_completed only from a router that sizes turns)
                    {"role", "items": [[req_id, success], ...]}  -> {}
                    (at most COORDINATOR_FINISH_BATCH_MAX items, non-pooled roles only)
     POST /renew    {"role", "req_id"}  -> {}
@@ -39,7 +40,7 @@ the ZMQ ingest bind for centralized mode.
 import asyncio
 import socket
 from contextlib import asynccontextmanager
-from typing import Awaitable, Optional, TypeVar
+from typing import Any, Awaitable, Callable, Optional, TypeVar
 
 import msgpack
 import uvicorn
@@ -47,8 +48,9 @@ from fastapi import FastAPI, Request
 from fastapi.responses import Response
 
 from tensorrt_llm.logger import logger
-from tensorrt_llm.serve._telemetry import create_uvicorn_server
+from tensorrt_llm.serve._telemetry import create_uvicorn_server, serve_uvicorn
 from tensorrt_llm.serve.cluster_storage import HttpClusterStorageServer
+from tensorrt_llm.serve.coordinator_auth import CoordinatorAuthMiddleware
 from tensorrt_llm.serve.disagg_coordinator import DisaggCoordinatorService
 from tensorrt_llm.serve.output_length_predictor import MAX_TOKENS, RECORD_BATCH_MAX, is_token_count
 from tensorrt_llm.serve.router import ReservationNotFoundError
@@ -112,10 +114,23 @@ def _effective_uds_backlog() -> int:
         return COORDINATOR_UDS_BACKLOG
 
 
-class CoordinatorServer:
-    """Serve a :class:`DisaggCoordinatorService`'s coordination API over HTTP."""
+_UNSET: Any = object()
 
-    def __init__(self, coordinator: DisaggCoordinatorService) -> None:
+
+class CoordinatorServer:
+    """Serve a :class:`DisaggCoordinatorService`'s coordination API over HTTP.
+
+    Args:
+        coordinator: The coordinator service.
+        request_auth_key: The ``internal_request_auth_key`` of the coordinator and its
+            fleets. Defaults to ``coordinator.request_auth_key``; pass ``None`` explicitly
+            to disable request signing. When set, every listener answers only requests
+            signed with it (see ``coordinator_auth``).
+    """
+
+    def __init__(
+        self, coordinator: DisaggCoordinatorService, request_auth_key: Optional[str] = _UNSET
+    ) -> None:
         self._coordinator = coordinator
         # The uvicorn servers of the running __call__.
         self.servers: list[uvicorn.Server] = []
@@ -127,6 +142,15 @@ class CoordinatorServer:
             await self._coordinator.stop()
 
         self.app = FastAPI(lifespan=lifespan)
+        if request_auth_key is _UNSET:
+            candidate = getattr(coordinator, "request_auth_key", None)
+            effective_auth_key = candidate if isinstance(candidate, str) else None
+        else:
+            effective_auth_key = request_auth_key
+        if effective_auth_key is not None:
+            self.app.add_middleware(
+                CoordinatorAuthMiddleware, internal_request_auth_key=effective_auth_key
+            )
         self.app.add_api_route("/select", self.select, methods=["POST"])
         self.app.add_api_route("/finish", self.finish, methods=["POST"])
         self.app.add_api_route("/renew", self.renew, methods=["POST"])
@@ -257,7 +281,10 @@ class CoordinatorServer:
         success = body.get("success", True)
         if not isinstance(success, bool):
             return self._response({"error": "success must be a boolean"}, status_code=400)
-        await self._coordinator.finish(role, req_id, success)
+        turn_completed = body.get("turn_completed")
+        if turn_completed is not None and not isinstance(turn_completed, bool):
+            return self._response({"error": "turn_completed must be a boolean"}, status_code=400)
+        await self._coordinator.finish(role, req_id, success, turn_completed)
         return self._response({})
 
     @staticmethod
@@ -348,8 +375,17 @@ class CoordinatorServer:
             return self._response({"error": str(e)}, status_code=500)
         return self._response({})
 
-    async def cluster_info(self) -> Response:
-        return self._response(await self._coordinator.cluster_info())
+    async def _uds_app(self, scope: dict[str, Any], receive: Callable, send: Callable) -> None:
+        # Only the private listener sets this ASGI scope key. Both transports
+        # still pass through the same request authentication middleware.
+        scope["trtllm.coordinator_uds"] = True
+        await self.app(scope, receive, send)
+
+    async def cluster_info(self, raw_req: Request, local_generation: bool = False) -> Response:
+        info = await self._coordinator.cluster_info()
+        if not (local_generation and raw_req.scope.get("trtllm.coordinator_uds")):
+            info.pop("local_generation_owner_pid", None)
+        return self._response(info)
 
     async def health(self) -> Response:
         return Response(status_code=200 if await self._coordinator.is_ready() else 503)
@@ -400,7 +436,8 @@ class CoordinatorServer:
                 )
             try:
                 uds_cfg = uvicorn.Config(
-                    self.app,
+                    self._uds_app,
+                    interface="asgi3",  # Uvicorn can infer ASGI 2 for a bound method.
                     uds=uds,
                     lifespan="off",
                     backlog=COORDINATOR_UDS_BACKLOG,
@@ -434,7 +471,7 @@ class CoordinatorServer:
             # A listener without sockets (UDS) binds its own.
             await asyncio.gather(
                 *(
-                    server.serve() if socks is None else server.serve(sockets=socks)
+                    serve_uvicorn(server, socks, "Coordinator failed to start")
                     for server, socks in servers
                 )
             )
@@ -449,4 +486,5 @@ class CoordinatorServer:
 
 
 def serve_coordinator(host: str, port: int, coordinator: DisaggCoordinatorService) -> None:
-    asyncio.run(CoordinatorServer(coordinator)(host, port))
+    server = CoordinatorServer(coordinator, request_auth_key=coordinator.request_auth_key)
+    asyncio.run(server(host, port))

@@ -63,6 +63,7 @@ from tensorrt_llm._torch.models.modeling_multimodal_utils import (
     get_multimodal_embeddings,
 )
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
+from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
 from tensorrt_llm._torch.pyexecutor.sampler.ops.flashinfer import resolve_advanced_sampling_filters
 from tensorrt_llm._torch.pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
 from tensorrt_llm._torch.speculative import should_use_separate_draft_kv_cache
@@ -1580,11 +1581,11 @@ def _kda_snapshot_windows(y: torch.Tensor, conv_pool: torch.Tensor, snap: Any) -
 def _kda_commit_window(lc: Any, slots: torch.Tensor, conv: torch.Tensor) -> None:
     """Copy the live conv windows of ``slots`` into the view's replay caches, where it has them.
 
-    Read as the engine's KDA mixer reads it: only a ``KDAReplayLayerCache`` has
-    ``has_kda_replay_caches``. A disaggregated context server keeps no replay state; its
+    Read as the engine's KDA mixer reads it: only a ``KDAReplayLayerCache`` exposes
+    ``KDAVerifyMode.FUSED_REPLAY``. A disaggregated context server keeps no replay state; its
     generation server seeds the replay caches from the transferred conv state.
     """
-    if getattr(lc, "has_kda_replay_caches", False):
+    if lc.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY:
         lc.commit_conv_window(slots, conv)
 
 
@@ -3742,7 +3743,7 @@ class DFlashWorker(RubinDFlash2WorkerMixin, UnifiedDraftCacheWorkerMixin, _Engin
         if spec_metadata is not None and spec_metadata.is_cuda_graph and not capturing:
             return  # graph warmup: the engine forced nothing
         gen = out[num_contexts:]
-        forced = self._forced_rows(gen.shape[0])
+        forced = self._forced_rows(gen.shape[0], spec_metadata)
         if forced is None:
             self._forced[0].add_(gen.shape[0])
             self._forced[1].add_(gen.sum())

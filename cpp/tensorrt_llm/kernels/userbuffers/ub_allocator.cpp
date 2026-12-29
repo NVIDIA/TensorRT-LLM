@@ -30,17 +30,22 @@ void UserBufferAllocator::initialize(::tensorrt_llm::runtime::WorldConfig const&
 {
     if (!isInitialized())
     {
-        mUbComm = nullptr;
-        mWorldConfig = worldConfig;
-        create_communicator_grouped2(&mUbComm, worldConfig);
-        TLLM_CHECK(mUbComm != nullptr);
-        mIsInitialized = true;
+        std::lock_guard<std::mutex> lock(mInitMutex);
+        if (!mIsInitialized.load(std::memory_order_relaxed))
+        {
+            communicator* comm = nullptr;
+            mWorldConfig = worldConfig;
+            create_communicator_grouped2(&comm, worldConfig);
+            TLLM_CHECK(comm != nullptr);
+            mUbComm = comm;
+            mIsInitialized.store(true, std::memory_order_release);
+        }
     }
 }
 
 bool UserBufferAllocator::isInitialized()
 {
-    return mIsInitialized;
+    return mIsInitialized.load(std::memory_order_acquire);
 }
 
 UBBuffer UserBufferAllocator::registerUBBuffer(size_t bytes)

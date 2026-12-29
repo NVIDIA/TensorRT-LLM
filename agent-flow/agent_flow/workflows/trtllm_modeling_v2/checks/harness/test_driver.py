@@ -130,7 +130,8 @@ def env_digest(env: dict) -> str:
 def _git(repo: str, *args: str) -> str | None:
     try:
         done = subprocess.run(
-            ["git", "--no-optional-locks", "-C", repo, *args],
+            # checkStat=minimal: see infra/git.py; a rank in a container sees another owner.
+            ["git", "--no-optional-locks", "-c", "core.checkStat=minimal", "-C", repo, *args],
             capture_output=True,
             text=True,
             timeout=60,
@@ -282,6 +283,8 @@ def session(args: argparse.Namespace) -> int:
     here = os.path.dirname(os.path.abspath(__file__))
     sys.path[:] = [p for p in sys.path if os.path.abspath(p or ".") != here]
     sys.path.insert(0, repo)
+    existing_py = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p and p != repo]
+    os.environ["PYTHONPATH"] = os.pathsep.join([repo, *existing_py])
     os.chdir(repo)
     import pytest
 

@@ -346,17 +346,27 @@ class K31SituMLP(nn.Module):
             return None
         return k31_low_m_linear(x, weight, plan, True)
 
+    def low_m_down(self, x: torch.Tensor, *, reduce: bool = True) -> torch.Tensor:
+        """``down_proj`` on the low-M plan where it serves and no reduction runs, else ``down_proj``."""
+        down = self.down_proj
+        if not reduce or down.all_reduce is None:
+            out = self._planned(x, down.weight)
+            if out is not None:
+                return out
+        return down(x, reduce=reduce)
+
+    def low_m_gate_up_act(self, x: torch.Tensor) -> torch.Tensor:
+        """``activation(gate_up_proj(x))`` on the low-M plan where it serves, else ``gate_up_proj``."""
+        h1 = self._planned(x, self.gate_up_proj.weight)
+        if h1 is None:
+            h1 = self.gate_up_proj(x)
+        return self.activation(h1)
+
     def low_m_forward(self, x: torch.Tensor, *, reduce: bool = True) -> torch.Tensor:
-        """``forward`` with ``gate_up_proj`` on the low-M plan where it serves, and ``down_proj`` too where it does
-        not reduce (attention DP); with ``reduce`` False this rank's partial sum."""
+        """``forward`` with ``gate_up_proj`` and (when not reducing) ``down_proj`` on the low-M
+        plan where it serves; with ``reduce`` False this rank's partial sum."""
         h1 = self._planned(x, self.gate_up_proj.weight)
         if h1 is None:
             return self(x, reduce=reduce)
         h2 = self.activation(h1)
-        down = self.down_proj
-        if down.all_reduce is None:
-            # No reduction in the down projection (attention DP): a plain GEMM, planned where it serves.
-            out = self._planned(h2, down.weight)
-            if out is not None:
-                return out
-        return down(h2, reduce=reduce)
+        return self.low_m_down(h2, reduce=reduce)

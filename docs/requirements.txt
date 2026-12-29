@@ -1,4 +1,6 @@
-sphinx>=7.0
+# sphinx-click 6.2.0 omits generated CLI help with Sphinx 9.1.1.
+# Lift the cap after a sphinx-click release renders the CLI help with Sphinx 9.
+sphinx>=7.0,<9
 sphinx-argparse
 sphinx-click
 nvidia-sphinx-theme

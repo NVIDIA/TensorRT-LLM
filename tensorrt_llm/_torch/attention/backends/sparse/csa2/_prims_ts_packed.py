@@ -27,7 +27,6 @@ import torch
 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 
-from ...prims_ts._worktile_scope import with_scalar_work_tile_info
 from ...prims_ts.common.tensors import resolve_cuda_device as _resolve_cuda_device
 from ...prims_ts.common.workspace import WorkspaceSection as _WorkspaceSection
 from ...prims_ts.common.workspace import append_workspace_section as _append_workspace_section
@@ -1159,7 +1158,6 @@ def _packed_kernel(spec: _CompileSpec) -> tuple[Callable[[], object], tuple[str,
 
 
 @cache
-@with_scalar_work_tile_info
 def _compile_packed(spec: _CompileSpec) -> Callable[..., object]:
     """Build the packed kernel of ``spec``, or load it from the persistent cache."""
     compile_kernel, source_keys = _packed_kernel(spec)
@@ -1689,7 +1687,7 @@ class PackedSparseMLA:
         out: torch.Tensor | None,
         validate: bool = False,
         query_ready: torch.cuda.Event | None = None,
-        output_quant: tuple[torch.Tensor, ...] | None = None,
+        output_quant: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
         main_mapping: tuple | None = None,
     ) -> torch.Tensor:
         """Launch joint sparse attention without compilation or device allocation.
@@ -1809,7 +1807,7 @@ class PackedSparseMLA:
             self._own_query(state, q8).run(q, q8)
         query = q8.as_strided(kernel_shape, kernel_stride)
         quant_args = None
-        if quantized:
+        if output_quant is not None:
             if any(
                 not isinstance(tensor, torch.Tensor) or tensor.device != state.device
                 for tensor in output_quant

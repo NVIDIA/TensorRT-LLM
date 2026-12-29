@@ -10,7 +10,7 @@ from tensorrt_llm import SamplingParams
 from tensorrt_llm.llmapi import KvCacheConfig
 from tensorrt_llm.llmapi.llm_args import MoeConfig, MoeLoadBalancerConfig
 
-from ._engine import shortcut_text_engine
+from ._engine import layout_for_tp, shared_precision_params, shortcut_text_engine
 
 _PROMPTS = ("The capital of France is", "Continue this sequence: one, two, three,")
 
@@ -33,32 +33,33 @@ def _generate(llm, prompt):
 
 @pytest.fixture(scope="module")
 def baseline_tokens():
-    """Greedy tokens with the default placement, generated once per checkpoint."""
+    """Greedy tokens with the default placement, generated once per (checkpoint, tp)."""
     cache = {}
 
-    def tokens(checkpoint):
-        if checkpoint not in cache:
-            with _engine(checkpoint) as llm:
-                cache[checkpoint] = [_generate(llm, prompt) for prompt in _PROMPTS]
-        return cache[checkpoint]
+    def tokens(checkpoint, tp):
+        key = (checkpoint, tp)
+        if key not in cache:
+            with _engine(checkpoint, tp=tp) as llm:
+                cache[key] = [_generate(llm, prompt) for prompt in _PROMPTS]
+        return cache[key]
 
     return tokens
 
 
-@pytest.mark.skip_less_device(4)
 @pytest.mark.parametrize(
-    "checkpoint",
-    ["bf16", "mxfp8", "nvfp4"],
-    indirect=["checkpoint"],
-    ids=["bf16-static", "mxfp8-static", "nvfp4-static"],
+    "precision_tp",
+    shared_precision_params("bf16", "mxfp8", "nvfp4", suffix="-static"),
 )
-def test_expert_placement_preserves_generation(checkpoint, baseline_tokens):
+def test_expert_placement_preserves_generation(model_root, precision_tp, baseline_tokens):
+    precision, tp = precision_tp
+    checkpoint = model_root / precision
     if not checkpoint.is_dir():
         pytest.skip(f"Checkpoint unavailable: {checkpoint}")
     cfg = json.loads((checkpoint / "config.json").read_text())["text_config"]
     experts = cfg["n_routed_experts"]
-    # Reverse the rank ownership and give each rank a replicated slot.
-    placement = list(reversed(range(experts))) + [0, 1]
+    # Reverse the rank ownership and give each EP rank one replicated slot.
+    _, _, moe_ep = layout_for_tp(tp)
+    placement = list(reversed(range(experts))) + list(range(moe_ep))
     assignments = {
         i: placement for i, kind in enumerate(cfg["layer_types"]) if kind.startswith("shortcut_moe")
     }
@@ -67,8 +68,8 @@ def test_expert_placement_preserves_generation(checkpoint, baseline_tokens):
         initial_global_assignments=assignments,
         layer_updates_per_iter=0,
     )
-    expected = baseline_tokens(checkpoint)
+    expected = baseline_tokens(checkpoint, tp)
     assert all(expected)
-    with _engine(checkpoint, moe_config=MoeConfig(load_balancer=config)) as llm:
+    with _engine(checkpoint, tp=tp, moe_config=MoeConfig(load_balancer=config)) as llm:
         for prompt, tokens in zip(_PROMPTS, expected, strict=True):
             assert _generate(llm, prompt) == tokens

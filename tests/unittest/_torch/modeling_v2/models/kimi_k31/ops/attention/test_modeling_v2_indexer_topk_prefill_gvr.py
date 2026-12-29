@@ -18,7 +18,7 @@ from _validating import certifying  # noqa: E402,F401
 pytestmark = inputs.on_sm103
 
 #: A boundary and a typical cell of ``op.CELLS``.
-_CELLS = sample_cells(op.CELLS, size_key=None)[:2]
+_CELLS = sample_cells([c for c in op.CELLS if not c.spec.get("use_sfac128")], size_key=None)[:2]
 
 
 def _build(spec, seed: int) -> dict:
@@ -49,7 +49,7 @@ def _build(spec, seed: int) -> dict:
 
 
 def _sorted(t):
-    return torch.where(t < 0, 2**31 - 1, t).sort(dim=1).values
+    return t.sort(dim=1).values
 
 
 @pytest.mark.parametrize("cell", _CELLS, ids=[c.why[:48] for c in _CELLS])

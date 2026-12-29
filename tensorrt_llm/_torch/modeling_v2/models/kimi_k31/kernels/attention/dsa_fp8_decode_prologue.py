@@ -243,6 +243,121 @@ def _quant_row_ptx() -> str:
 _QUANT_ROW_PTX = _quant_row_ptx()
 
 
+def _norm_quant_row_ptx() -> str:
+    """PTX fusing FP32 LayerNorm (128-wide over 16 lanes) + BF16 round + UE8M0 FP8 quant."""
+    lines = [
+        ".reg .b32 r, e, m;",
+        ".reg .f32 f<8>, w<8>, b<8>, s, mean, v, inv_std, a, t, sc, inv;",
+        ".reg .b16 h<4>;",
+        ".reg .pred p;",
+    ]
+    for i in range(4):
+        lines += [
+            f"shl.b32 r, ${3 + i}, 16;",
+            f"mov.b32 f{2 * i}, r;",
+            f"and.b32 r, ${3 + i}, 0xFFFF0000;",
+            f"mov.b32 f{2 * i + 1}, r;",
+        ]
+    lines += [
+        "ld.global.v4.f32 {w0, w1, w2, w3}, [$7];",
+        "ld.global.v4.f32 {w4, w5, w6, w7}, [$7+16];",
+        "ld.global.v4.f32 {b0, b1, b2, b3}, [$8];",
+        "ld.global.v4.f32 {b4, b5, b6, b7}, [$8+16];",
+        "add.rn.f32 s, f0, f1;",
+        "add.rn.f32 t, f2, f3;",
+        "add.rn.f32 s, s, t;",
+        "add.rn.f32 t, f4, f5;",
+        "add.rn.f32 a, f6, f7;",
+        "add.rn.f32 t, t, a;",
+        "add.rn.f32 s, s, t;",
+    ]
+    for offset in (8, 4, 2, 1):
+        lines += [f"shfl.sync.bfly.b32 t, s, {offset}, 0x1f, 0xffffffff;", "add.rn.f32 s, s, t;"]
+    lines.append("mul.rn.f32 mean, s, 0f3C000000;")
+    for i in range(8):
+        lines.append(f"sub.rn.f32 f{i}, f{i}, mean;")
+    lines += [
+        "mul.rn.f32 v, f0, f0;",
+        "fma.rn.f32 v, f1, f1, v;",
+        "fma.rn.f32 v, f2, f2, v;",
+        "fma.rn.f32 v, f3, f3, v;",
+        "fma.rn.f32 v, f4, f4, v;",
+        "fma.rn.f32 v, f5, f5, v;",
+        "fma.rn.f32 v, f6, f6, v;",
+        "fma.rn.f32 v, f7, f7, v;",
+    ]
+    for offset in (8, 4, 2, 1):
+        lines += [f"shfl.sync.bfly.b32 t, v, {offset}, 0x1f, 0xffffffff;", "add.rn.f32 v, v, t;"]
+    lines += [
+        "mul.rn.f32 v, v, 0f3C000000;",
+        "add.rn.f32 v, v, $9;",
+        "sqrt.rn.f32 v, v;",
+        "rcp.rn.f32 inv_std, v;",
+    ]
+    for i in range(8):
+        lines += [
+            f"mul.rn.f32 t, f{i}, inv_std;",
+            f"fma.rn.f32 f{i}, t, w{i}, b{i};",
+        ]
+    # Round once to BF16 (matching standalone k_norm output) before UE8M0 FP8 quantization.
+    for j in range(4):
+        lines += [
+            f"cvt.rn.bf16x2.f32 r, f{2 * j + 1}, f{2 * j};",
+            "shl.b32 e, r, 16;",
+            f"mov.b32 f{2 * j}, e;",
+            "and.b32 e, r, 0xFFFF0000;",
+            f"mov.b32 f{2 * j + 1}, e;",
+        ]
+    lines.append("abs.f32 a, f0;")
+    for i in range(1, 8):
+        lines += [f"abs.f32 t, f{i};", "max.f32 a, a, t;"]
+    for offset in (8, 4, 2, 1):
+        lines += [f"shfl.sync.bfly.b32 t, a, {offset}, 0x1f, 0xffffffff;", "max.f32 a, a, t;"]
+    lines += [
+        f"max.f32 a, a, {_MIN_AMAX};",
+        f"mul.rn.f32 sc, a, {_INV_E4M3_MAX};",
+        "mov.b32 r, sc;",
+        "and.b32 e, r, 0x7F800000;",
+        "and.b32 m, r, 0x007FFFFF;",
+        "setp.ne.u32 p, m, 0;",
+        "@p add.u32 e, e, 0x00800000;",
+        "mov.b32 sc, e;",
+        "rcp.approx.ftz.f32 inv, sc;",
+    ]
+    for i in range(8):
+        lines.append(f"mul.rn.f32 f{i}, f{i}, inv;")
+    for j in range(4):
+        lines.append(f"cvt.rn.satfinite.e4m3x2.f32 h{j}, f{2 * j + 1}, f{2 * j};")
+    lines += ["mov.b32 $0, sc;", "mov.b32 $1, {h0, h1};", "mov.b32 $2, {h2, h3};"]
+    return "{\n" + "\n".join(lines) + "\n}"
+
+
+_NORM_QUANT_ROW_PTX = _norm_quant_row_ptx()
+
+
+@dsl_user_op
+def _norm_quant_row(words, norm_w_addr, norm_b_addr, norm_eps, *, loc=None, ip=None):
+    """Fused FP32 LayerNorm + BF16 round + UE8M0 E4M3 quantization of a 128-wide key row."""
+    res = _asm(
+        llvm.StructType.get_literal([T.f32(), T.i32(), T.i32()]),
+        [_iv(w, loc=loc, ip=ip) for w in words]
+        + [
+            _lv(norm_w_addr, loc=loc, ip=ip),
+            _lv(norm_b_addr, loc=loc, ip=ip),
+            _fv(norm_eps, loc=loc, ip=ip),
+        ],
+        _NORM_QUANT_ROW_PTX,
+        "=f,=r,=r,r,r,r,r,l,l,f",
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Float32(llvm.extractvalue(T.f32(), res, [0], loc=loc, ip=ip)),
+        Int32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+        Int32(llvm.extractvalue(T.i32(), res, [2], loc=loc, ip=ip)),
+    )
+
+
 @dsl_user_op
 def _quant_row(words, *, loc=None, ip=None):
     """``(scale, lo, hi)`` of the 8 bf16 values in ``words`` (four 32-bit words) of a row held by
@@ -288,6 +403,7 @@ class DsaFp8DecodePrologueKernel:
         rows_per_cta: int,
         cache_vec_bytes: int,
         latent_dims: tuple[int, int] | None = None,
+        fuse_key_norm: bool = False,
     ):
         if n_heads % rows_per_cta:
             raise ValueError(f"rows_per_cta={rows_per_cta} must divide n_heads={n_heads}")
@@ -301,6 +417,7 @@ class DsaFp8DecodePrologueKernel:
         self.threads = rows_per_cta * _LANES_PER_ROW
         self.cache_vec_bytes = cache_vec_bytes
         self.with_latent = latent_dims is not None
+        self.fuse_key_norm = fuse_key_norm
         # 16-byte chunks of a latent row and of its compressed_kv part.
         self.latent_chunks = 0 if latent_dims is None else (latent_dims[0] + latent_dims[1]) // 8
         self.ckv_chunks = 0 if latent_dims is None else latent_dims[0] // 8
@@ -328,6 +445,9 @@ class DsaFp8DecodePrologueKernel:
         k_pe: Int64,
         k_pe_row_stride: Int64,
         latent: Int64,
+        key_norm_w: Int64,
+        key_norm_b: Int64,
+        key_norm_eps: Float32,
         num_tokens: Int32,
         weight_scale: Float32,
         stream,
@@ -356,6 +476,9 @@ class DsaFp8DecodePrologueKernel:
             k_pe,
             k_pe_row_stride,
             latent,
+            key_norm_w,
+            key_norm_b,
+            key_norm_eps,
             num_tokens,
             weight_scale,
         ).launch(
@@ -388,6 +511,9 @@ class DsaFp8DecodePrologueKernel:
         k_pe: Int64,
         k_pe_row_stride: Int64,
         latent: Int64,
+        key_norm_w: Int64,
+        key_norm_b: Int64,
+        key_norm_eps: Float32,
         num_tokens: Int32,
         weight_scale: Float32,
     ):
@@ -415,7 +541,13 @@ class DsaFp8DecodePrologueKernel:
             words = _ld_v4_b32(k + t * k_row_stride * 2 + col_bytes)
             fp8_slot = _ld_relaxed_s64(slot_fp8 + t * 8)
             scale_slot = _ld_relaxed_s64(slot_scale + t * 8)
-            scale, lo, hi = _quant_row(words)
+            if cutlass.const_expr(self.fuse_key_norm):
+                nw_off = Int64(lane * 32)
+                scale, lo, hi = _norm_quant_row(
+                    words, key_norm_w + nw_off, key_norm_b + nw_off, key_norm_eps
+                )
+            else:
+                scale, lo, hi = _quant_row(words)
             if token < num_tokens:
                 _st_v2_b32(k_fp8 + t * HEAD_DIM + out_col, lo, hi)
                 if lane == 0:
@@ -479,8 +611,9 @@ def _compiled(
     rows_per_cta: int,
     cache_vec_bytes: int,
     latent_dims: tuple[int, int] | None,
+    fuse_key_norm: bool = False,
 ):
-    key = (n_heads, tokens_per_block, rows_per_cta, cache_vec_bytes, latent_dims)
+    key = (n_heads, tokens_per_block, rows_per_cta, cache_vec_bytes, latent_dims, fuse_key_norm)
     compiled = _COMPILED.get(key)
     if compiled is None:
         if torch.cuda.is_current_stream_capturing():
@@ -498,7 +631,8 @@ def _compiled(
             kernel,
             *([a] * 8),
             weights_fake,
-            *([a] * 11),
+            *([a] * 13),
+            Float32(1e-6),
             Int32(1),
             Float32(1.0),
             stream,
@@ -551,6 +685,9 @@ def dsa_fp8_decode_prologue_into(
     k_pe: torch.Tensor | None = None,
     latent_cache: torch.Tensor | None = None,
     rows_per_cta: int = 16,
+    key_norm_weight: torch.Tensor | None = None,
+    key_norm_bias: torch.Tensor | None = None,
+    key_norm_eps: float = 1e-6,
 ) -> None:
     """Launch the prologue on the current stream for the first ``num_tokens`` rows.
 
@@ -606,8 +743,28 @@ def dsa_fp8_decode_prologue_into(
         ckv_ptr, ckv_stride = compressed_kv.data_ptr(), compressed_kv.stride(0)
         pe_ptr, pe_stride = k_pe.data_ptr(), k_pe.stride(0)
         latent_ptr = latent_cache.data_ptr()
+    fuse_key_norm = key_norm_weight is not None
+    kn_w_ptr = kn_b_ptr = 0
+    if fuse_key_norm:
+        if (
+            key_norm_bias is None
+            or key_norm_weight.dtype != torch.float32
+            or key_norm_bias.dtype != torch.float32
+            or key_norm_weight.shape != (HEAD_DIM,)
+            or key_norm_bias.shape != (HEAD_DIM,)
+            or not (key_norm_weight.is_contiguous() and key_norm_bias.is_contiguous())
+            or key_norm_weight.data_ptr() % 16 != 0
+            or key_norm_bias.data_ptr() % 16 != 0
+        ):
+            raise ValueError(
+                "fused key LayerNorm requires contiguous 16B-aligned fp32 [128] weight and bias"
+            )
+        kn_w_ptr = key_norm_weight.data_ptr()
+        kn_b_ptr = key_norm_bias.data_ptr()
     cache_vec_bytes = 8 if k_cache.stride(0) % 8 == 0 and k_cache.data_ptr() % 8 == 0 else 4
-    compiled = _compiled(n_heads, k_cache.shape[1], rows_per_cta, cache_vec_bytes, latent_dims)
+    compiled = _compiled(
+        n_heads, k_cache.shape[1], rows_per_cta, cache_vec_bytes, latent_dims, fuse_key_norm
+    )
     compiled(
         q.data_ptr(),
         q.stride(0),
@@ -629,6 +786,9 @@ def dsa_fp8_decode_prologue_into(
         pe_ptr,
         pe_stride,
         latent_ptr,
+        kn_w_ptr,
+        kn_b_ptr,
+        float(key_norm_eps),
         num_tokens,
         weight_scale,
     )

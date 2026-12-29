@@ -73,6 +73,11 @@ CASES = [
         "OpenAIDisaggServer",
         "tensorrt_llm.serve.openai_disagg_server",
     ),
+    (
+        "tensorrt_llm.serve.openai_protocol",
+        "ChatCompletionRequest",
+        "tensorrt_llm.serve.openai_protocol.chat",
+    ),
 ]
 _IDS = [f"{pkg}.{name}" for pkg, name, _ in CASES]
 

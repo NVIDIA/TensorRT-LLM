@@ -17,7 +17,8 @@
 O_j times v_scale over the row sum of P (column 128 of O_j), as BF16 into a shared-memory staging tile that the store
 warp stores by TMA. Main launch (epilogue_tile): one O tile at a time. Split launch (epilogue_split): the units of
 the last partial wave are split along KV into pieces that run on different SMs, each with its own anchor, and the
-pieces of an O tile are merged through global memory.
+pieces of an O tile are merged through global memory. A launch with an LSE output also writes the log2 LSE of every
+query row (_store_lse).
 """
 
 import cutlass
@@ -26,9 +27,10 @@ import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass.cute.nvgpu import tcgen05
 from cutlass.cute.typing import Float32, Int32, Int64, Uint32
 
-from ...common.mem import gptr, load_vector, sptr, store_vector
+from ...common.mem import gptr, load_vector, row_addr, sptr, store_vector
 from ...common.state import State
-from ...constants import HEAD_DIM
+from ...constants import HEAD_DIM, LSE_LANDING_BIAS_LOG2
+from ..ptx import div_rn_normal, ld_global_nc_f32, opaque_i32
 from ..valid_len import valid_len
 from .sched import PART
 
@@ -36,15 +38,13 @@ from .sched import PART
 class EpilogueRole:
     """The epilogue warpgroup's methods of PingPongAttention (kernel.py), which holds the attributes they read."""
 
-    def _epi_copy(self, thr_mma, tOtO, dest_O):
-        """TMEM-load / SMEM-store partitions of one O tile for the epilogue warps, by name (a State)."""
+    def _epi_copy(self, thr_mma, tOtO):
+        """TMEM-load partitions of one O tile for the epilogue warps, by name (a State)."""
         cO = cute.make_identity_tensor((self.pv_mma_tiler[0], self.pv_mma_tiler[1]))
         chunk_cols = 32 * 8 // self.o_dtype.width
-        tOdO = thr_mma.partition_C(dest_O)
         tOcO = thr_mma.partition_C(cO)
         tOtO_i = cute.logical_divide(tOtO, cute.make_layout((128, chunk_cols)))
         tOcO_i = cute.logical_divide(tOcO, cute.make_layout((128, chunk_cols)))
-        tOdO_i = cute.logical_divide(tOdO, cute.make_layout((128, chunk_cols)))
         tidx, _, _ = cute.arch.thread_idx()
         thread_idx = tidx % (self.threads_per_wg)
         epi_subtile = (self.epi_tile[0], chunk_cols)
@@ -59,41 +59,70 @@ class EpilogueRole:
         tiled_tmem_load = tcgen05.make_tmem_copy(tmem_copy_atom, tOtO_i[(None, None), 0])
         thr_tmem_load = tiled_tmem_load.get_slice(thread_idx)
         tTMEM_LOADtO = thr_tmem_load.partition_S(tOtO_i[(None, None), None])
-        tTMEM_LOADdO = thr_tmem_load.partition_D(tOdO_i[(None, None), None])
         tTMEM_LOADoO = thr_tmem_load.partition_D(tOcO_i[(None, None), None])
-        smem_copy_atom = sm100_utils.get_smem_store_op(
-            self.o_layout, self.o_dtype, self.pv_acc_dtype, tiled_tmem_load
-        )
-        tiled_smem_store = cute.make_tiled_copy_D(smem_copy_atom, tiled_tmem_load)
         return State(
             tiled_tmem_load=tiled_tmem_load,
             tTMEM_LOADtO=tTMEM_LOADtO,
-            tTMEM_LOADdO=tTMEM_LOADdO,
             tTMEM_LOADoO=tTMEM_LOADoO,
-            tiled_smem_store=tiled_smem_store,
             thread_idx=thread_idx,
             n_chunks=self.cta_tiler[2] // chunk_cols,
         )
 
-    def _load_chunk(self, ep, i, staged=True):
-        """Return column chunk i of an O tile in registers, its staging chunk (staged) and its (row, column) views."""
+    def _load_chunk(self, ep, i):
+        """Return column chunk i of an O tile in registers and its (row, column) view."""
         src = ep.tTMEM_LOADtO[None, 0, 0, i]
-        dst = ep.tTMEM_LOADdO[None, 0, 0, i] if staged else None
         coords = ep.tTMEM_LOADoO[None, 0, 0, i]
         tTMrO = cute.make_rmem_tensor(coords.shape, self.pv_acc_dtype)
         cute.copy(ep.tiled_tmem_load, src, tTMrO)
-        return tTMrO, dst, coords
+        cute.arch.fence_view_async_tmem_load()
+        return tTMrO, coords
 
-    def _stage_chunk(self, ep, tTMrO, dst, stage, live_rows):
-        """Stage a chunk of O tile `stage` as BF16 in dst; with lengths, zeros in the rows from live_rows on."""
+    def _stage_row(self, dest_O, thread_idx):
+        """Return the shared address of this thread's row in the staging tile dest_O: BF16, 128 rows, 64-column atoms
+        with the 128-byte swizzle (16-byte chunk c of row r at chunk c ^ (r % 8))."""
+        return Int32(dest_O.iterator.toint()) + thread_idx * 128 + (thread_idx % 8) * 16
+
+    def _stage_addr(self, row_addr, col):
+        """Return the shared address of the 16 bytes from column col (a multiple of 8) of a row at row_addr."""
+        return (row_addr ^ (col // 8 % 8) * 16) + col // 64 * (self.epi_tile[0] * 128)
+
+    def _stage_chunk(self, ep, tTMrO, coords, row_addr, stage, live_rows):
+        """Stage a chunk of O tile `stage` as BF16 at row_addr (_stage_row); with lengths, zeros in the rows from
+        live_rows on."""
         if live_rows is not None:
             live = stage * 128 + ep.thread_idx < live_rows
             for j in range(cute.size(tTMrO)):
                 tTMrO[j] = cutlass.select_(live, tTMrO[j], Float32(0.0))
         tDMrO = cute.make_rmem_tensor(tTMrO.shape, self.o_dtype)
-        o_vec = tTMrO.load()
-        tDMrO.store(o_vec.to(self.o_dtype))
-        cute.copy(ep.tiled_smem_store, tDMrO, dst)
+        tDMrO.store(tTMrO.load().to(self.o_dtype))
+        words = cute.recast_tensor(tDMrO, Uint32)
+        # the row address, opaque to the compiler: it computes the addresses of this chunk here
+        row_addr = opaque_i32(row_addr)
+        for j in range(0, cute.size(tTMrO), 8):
+            _, col = coords[j]
+            # checked while tracing: a 16-byte store covers 8 consecutive columns from a multiple of 8
+            assert col % 8 == 0 and coords[j + 7][1] == col + 7
+            w = j // 2
+            store_vector(
+                sptr(Uint32, self._stage_addr(row_addr, col), 16),
+                (words[w], words[w + 1], words[w + 2], words[w + 3]),
+            )
+
+    def _stage_cols(self, ep, vals, col, row_addr, stage, live_rows):
+        """Stage the eight values vals of the columns from `col` (a multiple of 8) of O tile `stage` as BF16 at
+        row_addr (_stage_row); with lengths, zeros in the rows from live_rows on."""
+        if live_rows is not None:
+            live = stage * 128 + ep.thread_idx < live_rows
+            for j in range(8):
+                vals[j] = cutlass.select_(live, vals[j], Float32(0.0))
+        packed = cute.make_rmem_tensor((8,), self.o_dtype)
+        packed.store(vals.load().to(self.o_dtype))
+        words = cute.recast_tensor(packed, Uint32)
+        row_addr = opaque_i32(row_addr)
+        store_vector(
+            sptr(Uint32, self._stage_addr(row_addr, col), 16),
+            (words[0], words[1], words[2], words[3]),
+        )
 
     @cute.jit
     def epilogue_split(
@@ -101,10 +130,11 @@ class EpilogueRole:
         thr_mma,
         tensor_args,
         pipeline_args,
-        scale_output,
+        v_scale_addr,
         split_info,
         split_args,
-        score_scale,
+        score_scale_addr,
+        lse_args,
         live_rows=None,
     ):
         """Split launch epilogue for both O tiles of a KV piece: all publishes, then the merges.
@@ -122,10 +152,7 @@ class EpilogueRole:
         s0_epi_consumer, s1_epi_consumer, mma_epi_consumer, epi_store_producer = pipeline_args
         part, nparts, slot_base = split_info
         split_o_addr, split_ml_addr, split_count_addr, last_addr = split_args
-        eps = [
-            self._epi_copy(thr_mma, tOtO0, sO[None, None, 0]),
-            self._epi_copy(thr_mma, tOtO1, sO[None, None, 1]),
-        ]
+        eps = [self._epi_copy(thr_mma, tOtO0), self._epi_copy(thr_mma, tOtO1)]
         thread_idx = eps[0].thread_idx
         # final anchors of both tiles (published by the softmax warpgroups at the end of the piece)
         cute.arch.barrier(barrier_id=self.stats_bar_id, number_of_threads=self.stats_bar_threads)
@@ -141,18 +168,19 @@ class EpilogueRole:
         o0_handle = mma_epi_consumer.wait_and_advance()
         o1_handle = mma_epi_consumer.wait_and_advance()
         rms = [rm0, rm1]
-        rss = [self.load_row_sum(thr_mma, tOtO0), self.load_row_sum(thr_mma, tOtO1)]
         e0_handle = epi_store_producer.acquire_and_advance()
         e1_handle = epi_store_producer.acquire_and_advance()
         # publish phase; the counter of (unit, tile) is the word of the unit's first slot of that tile
         for stage in cutlass.range_constexpr(2):
             ep = eps[stage]
             slot = (slot_base + part) * 2 + stage
-            row_base = Int64(slot * 128 + thread_idx)
+            # from an opaque thread index, and the row sum read here: neither stays live across the other tile
+            row_base = Int64(slot * 128 + opaque_i32(thread_idx))
+            row_sum = self.load_row_sum(thr_mma, (tOtO0, tOtO1)[stage])
             cute.arch.store(gptr(Float32, split_ml_addr + row_base * 8), rms[stage])
-            cute.arch.store(gptr(Float32, split_ml_addr + row_base * 8 + 4), rss[stage])
+            cute.arch.store(gptr(Float32, split_ml_addr + row_base * 8 + 4), row_sum)
             for i in cutlass.range_constexpr(ep.n_chunks):
-                tTMrO, _, coords = self._load_chunk(ep, i, staged=False)
+                tTMrO, coords = self._load_chunk(ep, i)
                 for j in cutlass.range_constexpr(0, cute.size(tTMrO), 4):
                     _, col = coords[j]
                     # checked while tracing: the 16-byte store of four columns starts at a multiple of four
@@ -184,6 +212,7 @@ class EpilogueRole:
                     cute.arch.store(
                         gptr(Int32, split_count_addr + Int64(slot_base * 2 + stage) * 4), Int32(0)
                     )
+                score_scale = ld_global_nc_f32(score_scale_addr)
                 m_fin = rms[stage]
                 for j in cutlass.range(0, nparts, 1, unroll=1):
                     rb = Int64(((slot_base + j) * 2 + stage) * 128 + thread_idx)
@@ -197,48 +226,60 @@ class EpilogueRole:
                         gptr(Float32, split_ml_addr + rb * 8 + 4), Float32, cop="cg"
                     )
                     l_fin = l_fin + l_p * cute.math.exp2(score_scale * (m_p - m_fin), fastmath=True)
-                scale = scale_output / l_fin
+                scale = div_rn_normal(ld_global_nc_f32(v_scale_addr), l_fin)
+                # from an opaque thread index: the compiler computes the row address here and does not keep it live
+                # across work tiles
+                row_addr = self._stage_row(sO[None, None, stage], opaque_i32(thread_idx))
                 for i in cutlass.range_constexpr(ep.n_chunks):
-                    tTMrO, dst, coords = self._load_chunk(ep, i)
-                    for jj in cutlass.range_constexpr(cute.size(tTMrO)):
-                        tTMrO[jj] = Float32(0.0)
-                    # two pieces per iteration: both loads are issued before either is used; an odd last pair
-                    # re-reads its first piece with weight 0
-                    for j in cutlass.range(0, nparts, 2, unroll=1):
-                        has_b = j + 1 < nparts
-                        slot_a = (slot_base + j) * 2 + stage
-                        slot_b = cutlass.select_(has_b, slot_a + 2, slot_a)
-                        rb_a = Int64(slot_a * 128 + thread_idx)
-                        rb_b = Int64(slot_b * 128 + thread_idx)
-                        m_a = cute.arch.load(
-                            gptr(Float32, split_ml_addr + rb_a * 8), Float32, cop="cg"
-                        )
-                        m_b = cute.arch.load(
-                            gptr(Float32, split_ml_addr + rb_b * 8), Float32, cop="cg"
-                        )
-                        vals_a = []
-                        vals_b = []
-                        for jj in cutlass.range_constexpr(0, cute.size(tTMrO), 4):
-                            _, col = coords[jj]
-                            vals_a += load_vector(
-                                gptr(Float32, split_o_addr + (rb_a * 128 + col) * 4, 16),
-                                4,
-                                cop="cg",
+                    coords = ep.tTMEM_LOADoO[None, 0, 0, i]
+                    # eight columns at a time: their sum and the eight columns of two pieces are all it keeps live
+                    for c in cutlass.range_constexpr(0, cute.size(coords), 8):
+                        _, col = coords[c]
+                        # checked while tracing: eight consecutive columns from a multiple of 8
+                        assert col % 8 == 0 and coords[c + 7][1] == col + 7
+                        # the column offset, opaque to the compiler: it computes the addresses here and does not
+                        # keep them live across work tiles
+                        col_bytes = Int64(opaque_i32(Int32(col * 4)))
+                        acc = cute.make_rmem_tensor((8,), Float32)
+                        for jj in cutlass.range_constexpr(8):
+                            acc[jj] = Float32(0.0)
+                        # two pieces per iteration: both loads are issued before either is used; an odd last pair
+                        # re-reads its first piece with weight 0
+                        for j in cutlass.range(0, nparts, 2, unroll=1):
+                            has_b = j + 1 < nparts
+                            slot_a = (slot_base + j) * 2 + stage
+                            slot_b = cutlass.select_(has_b, slot_a + 2, slot_a)
+                            rb_a = Int64(slot_a * 128 + thread_idx)
+                            rb_b = Int64(slot_b * 128 + thread_idx)
+                            m_a = cute.arch.load(
+                                gptr(Float32, split_ml_addr + rb_a * 8), Float32, cop="cg"
                             )
-                            vals_b += load_vector(
-                                gptr(Float32, split_o_addr + (rb_b * 128 + col) * 4, 16),
-                                4,
-                                cop="cg",
+                            m_b = cute.arch.load(
+                                gptr(Float32, split_ml_addr + rb_b * 8), Float32, cop="cg"
                             )
-                        s_a = scale * cute.math.exp2(score_scale * (m_a - m_fin), fastmath=True)
-                        s_b = cutlass.select_(
-                            has_b,
-                            scale * cute.math.exp2(score_scale * (m_b - m_fin), fastmath=True),
-                            Float32(0.0),
-                        )
-                        for jj in cutlass.range_constexpr(cute.size(tTMrO)):
-                            tTMrO[jj] = tTMrO[jj] + s_a * vals_a[jj] + s_b * vals_b[jj]
-                    self._stage_chunk(ep, tTMrO, dst, stage, live_rows)
+                            addr_a = split_o_addr + rb_a * 512 + col_bytes
+                            addr_b = split_o_addr + rb_b * 512 + col_bytes
+                            vals_a = load_vector(gptr(Float32, addr_a, 16), 4, cop="cg")
+                            vals_a += load_vector(gptr(Float32, addr_a + 16, 16), 4, cop="cg")
+                            vals_b = load_vector(gptr(Float32, addr_b, 16), 4, cop="cg")
+                            vals_b += load_vector(gptr(Float32, addr_b + 16, 16), 4, cop="cg")
+                            s_a = scale * cute.math.exp2(score_scale * (m_a - m_fin), fastmath=True)
+                            s_b = cutlass.select_(
+                                has_b,
+                                scale * cute.math.exp2(score_scale * (m_b - m_fin), fastmath=True),
+                                Float32(0.0),
+                            )
+                            for jj in cutlass.range_constexpr(8):
+                                acc[jj] = acc[jj] + s_a * vals_a[jj] + s_b * vals_b[jj]
+                        self._stage_cols(ep, acc, col, row_addr, stage, live_rows)
+                if cutlass.const_expr(lse_args is not None):
+                    # after the staging, with the work tile again from the scheduler (lse_args: the state and the
+                    # scheduler): no LSE value stays live through the staging
+                    st, sched = lse_args
+                    tile_lse_args = self._lse_args(st, sched.get_current_work(), score_scale)
+                    self._store_lse(
+                        tile_lse_args, score_scale, stage, thread_idx, m_fin, l_fin, live_rows
+                    )
         cute.arch.fence_view_async_shared()
         o0_handle.release()
         o1_handle.release()
@@ -251,8 +292,9 @@ class EpilogueRole:
         return s0_epi_consumer, s1_epi_consumer, mma_epi_consumer, epi_store_producer
 
     @cute.jit
-    def load_row_sum(self, pv_thr_mma, tOtO):
-        """Row sum of P: column HEAD_DIM of O_j, where the softmax warpgroup left it at the end of the work tile."""
+    def load_row_sum(self, pv_thr_mma, tOtO, column=HEAD_DIM):
+        """Row sum of P: column HEAD_DIM of O_j, where the softmax warpgroup left it at the end of the work tile. With
+        column HEAD_DIM + 8, the final anchor of an LSE build."""
         cO = cute.make_identity_tensor((self.pv_mma_tiler[0], self.pv_mma_tiler[1]))
         tOcO = pv_thr_mma.partition_C(cO)
         atom = cute.make_copy_atom(
@@ -269,17 +311,27 @@ class EpilogueRole:
         thr = tiled.get_slice(tidx % self.threads_per_wg)
         tT, tC = thr.partition_S(tOtO_i), thr.partition_D(tOcO_i)
         tTMrS = cute.make_rmem_tensor(tC.shape, self.pv_acc_dtype)
-        cute.copy(tiled, cute.make_tensor(tT.iterator + HEAD_DIM, tT.layout), tTMrS)
+        cute.copy(tiled, cute.make_tensor(tT.iterator + column, tT.layout), tTMrS)
         return tTMrS[0]
 
     @cute.jit
     def epilogue_tile(
-        self, thr_mma, tensor_args, pipeline_args, scale_output, stage: int, live_rows=None
+        self,
+        thr_mma,
+        tensor_args,
+        pipeline_args,
+        v_scale_addr,
+        stage: int,
+        lse_args,
+        live_rows=None,
     ):
-        """Main launch epilogue of O tile `stage`: O times v_scale over the row sum, as BF16 into its staging tile."""
+        """Main launch epilogue of O tile `stage`: O times v_scale over the row sum, as BF16 into its staging tile.
+        With lse_args, also the LSE of its rows (_store_lse)."""
         tOtO, dest_O = tensor_args
         si_epi_consumer, mma_epi_consumer, epi_store_producer = pipeline_args
-        ep = self._epi_copy(thr_mma, tOtO, dest_O)
+        ep = self._epi_copy(thr_mma, tOtO)
+        # v_scale, read in each tile
+        scale_output = cute.arch.load(gptr(Float32, v_scale_addr), Float32)
 
         cute.arch.barrier(
             barrier_id=self.stats_bar_id + stage, number_of_threads=self.stats_bar_threads
@@ -290,14 +342,21 @@ class EpilogueRole:
         oi_handle = mma_epi_consumer.wait_and_advance()
         row_sum = self.load_row_sum(thr_mma, tOtO)
         oi_final_handle = epi_store_producer.acquire_and_advance()
-        scale = scale_output / row_sum
+        if cutlass.const_expr(lse_args is not None):
+            # from an opaque column offset: the compiler does not keep the address live across work tiles
+            row_max = self.load_row_sum(thr_mma, tOtO, opaque_i32(Int32(HEAD_DIM + 8)))
+            self._store_lse(
+                lse_args, lse_args[3], stage, ep.thread_idx, row_max, row_sum, live_rows
+            )
+        scale = div_rn_normal(scale_output, row_sum)
+        row_addr = self._stage_row(dest_O, ep.thread_idx)
         for i in cutlass.range_constexpr(ep.n_chunks):
-            tTMrO, dst, _ = self._load_chunk(ep, i)
+            tTMrO, coords = self._load_chunk(ep, i)
             for j in cutlass.range_constexpr(0, cute.size(tTMrO), 2):
                 tTMrO[j], tTMrO[j + 1] = cute.arch.mul_packed_f32x2(
                     (tTMrO[j], tTMrO[j + 1]), (scale, scale)
                 )
-            self._stage_chunk(ep, tTMrO, dst, stage, live_rows)
+            self._stage_chunk(ep, tTMrO, coords, row_addr, stage, live_rows)
         cute.arch.fence_view_async_shared()
         oi_handle.release()
         oi_final_handle.commit()
@@ -305,6 +364,30 @@ class EpilogueRole:
             barrier_id=self.epi_bar_id + stage, number_of_threads=self.epi_bar_threads
         )
         return si_epi_consumer, mma_epi_consumer, epi_store_producer
+
+    @cute.jit
+    def _store_lse(
+        self, lse_args, score_scale, stage: int, thread_idx, row_max, row_sum, live_rows
+    ):
+        """Store this thread's log2 LSE for O tile `stage` into FP32 [B, SQ, H].
+
+        lse_args holds the tile's first-row LSE address, rows below the padded query length, and
+        the row stride in elements. row_max is the raw-score anchor, and row_sum is the landed P
+        sum putting the anchor's weight on 2^p_prescale_log2. The log2 LSE is
+        score_scale * row_max + log2(row_sum) - p_prescale_log2 - LSE_LANDING_BIAS_LOG2. A query
+        row past live_rows, or a row without valid keys, gets -inf.
+        """
+        lse_row0, rows, heads = lse_args[:3]
+        tile_row = stage * self.pv_mma_tiler[0] + thread_idx
+        if tile_row < rows:
+            lse = score_scale * row_max + cute.math.log2(row_sum, fastmath=True)
+            lse = lse - Float32(self.p_prescale_log2 + LSE_LANDING_BIAS_LOG2)
+            empty = row_sum == Float32(0.0)
+            if cutlass.const_expr(live_rows is not None):
+                empty = empty | (tile_row >= live_rows)
+            lse = cutlass.select_(empty, -Float32.inf, lse)
+            dst = lse_row0 + Int64(tile_row) * Int64(heads) * 4
+            cute.arch.store(gptr(Float32, dst), Float32(lse))
 
     @cute.jit
     def store_warp(self, mO_qdl, tma_atom_o, sO, epi_store_consumer, sched_args, last_addr=None):
@@ -355,10 +438,12 @@ class EpilogueRole:
         cute.arch.cp_async_bulk_wait_group(0, read=False)
 
     @cute.jit
-    def zero_rows(self, tile_sched_params, lens_addr, o_addr, seqlen, tidx):
-        """The idle warp of a launch with valid prefix lengths: zeros in the O rows of the units that no role runs.
+    def zero_rows(self, tile_sched_params, lens, o_addr, lse_addr, seqlen_q, seqlen_k, tidx):
+        """The idle warp of a launch with valid prefix lengths: zeros in the O rows of the units that no role runs,
+        and -inf in their LSE when the launch has an LSE output at lse_addr.
 
-        * Those units have no query row below the length of their batch element (with CTA pairs: their pair has none).
+        * Those units have no valid query row in their batch element (with CTA pairs: their pair has none). lens: the
+          addresses of the lengths (constants.Lens); seqlen_q, seqlen_k: the padded lengths of q and k.
         * The warp walks the units of the CTA's share of the static schedule (in the split launch the work of the
           CTA, where the first piece of a unit stores its rows); each thread stores its share of the 16-byte chunks.
         """
@@ -371,20 +456,32 @@ class EpilogueRole:
         while work.is_valid_tile:
             m = work.tile_idx[0]
             h, b = work.tile_idx[2]
-            no_row = (m - m % group) * self.cta_tiler[0] >= valid_len(lens_addr, b, seqlen)
+            if cutlass.const_expr(lens.seq is not None):
+                no_row = (m - m % group) * self.cta_tiler[0] >= valid_len(lens.seq, b, seqlen_k)
+            else:
+                # a batch element without a valid key, or the units past its valid queries
+                no_row = valid_len(lens.kv, b, seqlen_k) == 0
+                if cutlass.const_expr(lens.q is not None):
+                    n_q = valid_len(lens.q, b, seqlen_q)
+                    no_row = no_row | ((m - m % group) * self.cta_tiler[0] >= n_q)
             if cutlass.const_expr(self.split):
                 no_row = no_row & (work.tile_idx[PART] == 0)
             if no_row:
                 row0 = m * self.cta_tiler[0]
-                rows = cutlass.min(Int32(self.cta_tiler[0]), seqlen - row0)
+                rows = cutlass.min(Int32(self.cta_tiler[0]), seqlen_q - row0)
                 row_bytes = Int64(heads) * Int64(2 * HEAD_DIM)
                 base = (
                     Int64(o_addr)
-                    + (Int64(b) * Int64(seqlen) + Int64(row0)) * row_bytes
+                    + (Int64(b) * Int64(seqlen_q) + Int64(row0)) * row_bytes
                     + Int64(h) * Int64(2 * HEAD_DIM)
                 )
                 for c in cutlass.range(lane, rows * 16, self.threads_per_warp, unroll=1):
                     dst = base + Int64(c >> 4) * row_bytes + Int64((c & 15) * 16)
                     store_vector(gptr(Int32, dst, 16), (z, z, z, z))
+                if cutlass.const_expr(self.lse):
+                    lse_row0 = row_addr(Int64(lse_addr), b, row0, h, seqlen_q, heads, 4)
+                    for r in cutlass.range(lane, rows, self.threads_per_warp, unroll=1):
+                        dst = lse_row0 + Int64(r) * Int64(heads) * Int64(4)
+                        cute.arch.store(gptr(Float32, dst), -Float32.inf)
             sched.advance_to_next_work()
             work = sched.get_current_work()

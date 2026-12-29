@@ -21,6 +21,7 @@ question into an assistant turn.
 """
 
 import asyncio
+from typing import Any
 
 import pytest
 import torch
@@ -32,11 +33,10 @@ from tensorrt_llm.serve.openai_protocol import ResponsesRequest, ResponsesRespon
 from tensorrt_llm.serve.responses_utils import (
     _create_input_messages,
     _get_chat_completion_function_tools,
-    _render_developer_as_system,
     _response_output_item_to_chat_completion_message,
     _tool_resolution,
+    chat_messages_from_responses_input,
 )
-from tensorrt_llm.tokenizer.deepseek_v4 import DeepseekV4Tokenizer
 
 # The CPU-* CI stages run pytest with -m 'cpu_only'. Without this marker every
 # test in the file is deselected, which pytest reports as exit code 5 and the
@@ -127,9 +127,7 @@ def test_function_call_output_keeps_call_id():
 
 def _messages(request_kwargs):
     request = ResponsesRequest(model="m", **request_kwargs)
-    import asyncio
-
-    return asyncio.run(_create_input_messages(request=request, prev_msgs=[]))
+    return chat_messages_from_responses_input(request, [])
 
 
 def test_string_input_becomes_a_user_message():
@@ -601,70 +599,6 @@ def test_calls_echoed_without_their_namespace_replay_under_the_offered_names():
 
 
 # ---------------------------------------------------------------------------
-# developer messages
-# ---------------------------------------------------------------------------
-
-
-class _TemplateTokenizer:
-    def __init__(self, template):
-        self.template = template
-
-    def get_chat_template(self, chat_template, tools=None):
-        return self.template
-
-
-_DEVELOPER_TURN = [{"role": "developer", "content": "brief"}, {"role": "user", "content": "q"}]
-
-
-def _template(body):
-    return _TemplateTokenizer("{% for m in messages %}" + body + "{% endfor %}")
-
-
-@pytest.mark.parametrize(
-    "tokenizer, role",
-    [
-        (_template("{% if m.role in ('system', 'user') %}{{ m.content }}{% endif %}"), "system"),
-        (
-            _template(
-                "{% if m.role in ('system', 'developer', 'user') %}{{ m.content }}{% endif %}"
-            ),
-            "developer",
-        ),
-        # Naming the role is not handling it.
-        (
-            _template(
-                "{% if m.role == 'developer' %}"
-                "{{ raise_exception('Unsupported role: developer') }}{% endif %}{{ m.content }}"
-            ),
-            "system",
-        ),
-        (
-            _TemplateTokenizer(
-                "{# developer messages are not supported #}{% for m in messages %}"
-                "{% if m.role != 'developer' %}{{ m.content }}{% endif %}{% endfor %}"
-            ),
-            "system",
-        ),
-        # A template that renders neither role tells nothing; the roles stay.
-        (_template("{{ m.content.missing.attribute }}"), "developer"),
-        (DeepseekV4Tokenizer.__new__(DeepseekV4Tokenizer), "developer"),
-    ],
-    ids=[
-        "no_developer_branch",
-        "developer_branch",
-        "rejects_developer",
-        "developer_only_in_a_comment",
-        "renders_neither",
-        "deepseek_v4",
-    ],
-)
-def test_developer_renders_as_system_only_where_the_template_lacks_it(tokenizer, role):
-    messages = _render_developer_as_system(_DEVELOPER_TURN, tokenizer, None, None)
-    assert [m["role"] for m in messages] == [role, "user"]
-    assert _DEVELOPER_TURN[0]["role"] == "developer"
-
-
-# ---------------------------------------------------------------------------
 # A multi-call assistant turn stays one assistant message, so the chat
 # template can bind each tool result to its call by id
 # ---------------------------------------------------------------------------
@@ -936,7 +870,9 @@ def _video_embeds_request(embedding: torch.Tensor) -> ResponsesRequest:
     return ResponsesRequest(model="m", input=[_user_item(describe, video, typed=False)])
 
 
-async def _responses_inputs(monkeypatch: pytest.MonkeyPatch, request: ResponsesRequest) -> dict:
+async def _responses_inputs(
+    monkeypatch: pytest.MonkeyPatch, request: ResponsesRequest, **kwargs: Any
+) -> dict:
     from types import SimpleNamespace
     from unittest.mock import Mock
 
@@ -957,6 +893,7 @@ async def _responses_inputs(monkeypatch: pytest.MonkeyPatch, request: ResponsesR
         tokenizer=Mock(),
         model_config=SimpleNamespace(model_type="qwen3_vl"),
         processor=None,
+        **kwargs,
     )
 
 
@@ -975,8 +912,11 @@ async def test_video_embeds_reach_the_model_inputs(monkeypatch):
 async def test_video_embeds_over_the_byte_limit_are_rejected(monkeypatch):
     import torch
 
-    from tensorrt_llm.serve.chat_utils import MM_EMBEDS_MAX_BYTES_ENV
+    from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 
-    monkeypatch.setenv(MM_EMBEDS_MAX_BYTES_ENV, "16")
     with pytest.raises(ValueError, match="exceed the"):
-        await _responses_inputs(monkeypatch, _video_embeds_request(torch.randn(4, 8)))
+        await _responses_inputs(
+            monkeypatch,
+            _video_embeds_request(torch.randn(4, 8)),
+            multimodal_server_config=MultimodalServerConfig(embeds_max_bytes=16),
+        )

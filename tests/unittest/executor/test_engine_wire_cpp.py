@@ -2429,7 +2429,6 @@ def test_step_fast_encode_serialized_result_extra_attrs_bail(native: ModuleType)
     import types
 
     from tensorrt_llm.executor.zmq_wire.codec import RawTensor, encode_step_responses_bytes
-    from tensorrt_llm.executor.zmq_wire.disagg_codec import DisaggNotSupportedError
 
     raw_res_bytes = _pack_cpp_result_bytes(
         output_token_ids=[[100]],
@@ -2545,13 +2544,61 @@ def test_step_fast_encode_serialized_result_extra_attrs_bail(native: ModuleType)
         )
         assert cpp_bytes == py_bytes
 
-    # Unsupported result handles and context_phase_params also bail cleanly from encode_step_fast.
-    unsupported_cases: list[tuple[int, dict[str, object]]] = [
+    # External tensor handle fields (valid, empty, and malformed) bail cleanly from
+    # encode_step_fast: valid/empty descriptors match Python bytes, malformed descriptors raise.
+    sample_nixl_handle = {
+        "transport": "nixl",
+        "dtype": "torch.float16",
+        "shape": [1, 2],
+        "strides": [2, 1],
+        "byte_size": 4,
+        "agent_name": "enc-0",
+        "endpoint": "tcp://127.0.0.1:9000",
+        "lease_id": "lease-1",
+        "xfer_descriptor": b"desc",
+    }
+    handle_encodable_cases: list[tuple[int, dict[str, object]]] = [
+        (806, {"mm_embedding_handles": []}),
+        (807, {"mm_embedding_handles": [sample_nixl_handle]}),
+        (808, {"mrope_position_ids_handle": sample_nixl_handle}),
+        (809, {"mrope_position_deltas_handle": sample_nixl_handle}),
+    ]
+    for idx, (cid, attrs) in enumerate(handle_encodable_cases):
+        assert (
+            native.encode_step_fast(
+                [_make_rsp(cid, **attrs)],
+                frame_seq=96 + idx,
+                iter_first=4,
+                iter_last=4,
+                emit_time_ns=777,
+                server_message=True,
+            )
+            is None
+        )
+        cpp_bytes = encode_step_responses_bytes(
+            [_make_rsp(cid, **attrs)],
+            frame_seq=96 + idx,
+            iter_first=4,
+            iter_last=4,
+            emit_time_ns=777,
+            backend="cpp",
+        )
+        py_bytes = encode_step_responses_bytes(
+            [_make_rsp(cid, **attrs)],
+            frame_seq=96 + idx,
+            iter_first=4,
+            iter_last=4,
+            emit_time_ns=777,
+            backend="python",
+        )
+        assert cpp_bytes == py_bytes
+
+    malformed_handle_cases: list[tuple[int, dict[str, object]]] = [
         (810, {"mm_embedding_handles": [{"handle": b"x"}]}),
         (811, {"mrope_position_ids_handle": {"handle": b"x"}}),
         (812, {"mrope_position_deltas_handle": {"handle": b"x"}}),
     ]
-    for idx, (cid, attrs) in enumerate(unsupported_cases):
+    for idx, (cid, attrs) in enumerate(malformed_handle_cases):
         assert (
             native.encode_step_fast(
                 [_make_rsp(cid, **attrs)],
@@ -2564,7 +2611,7 @@ def test_step_fast_encode_serialized_result_extra_attrs_bail(native: ModuleType)
             is None
         )
         for backend in ("cpp", "python"):
-            with pytest.raises(DisaggNotSupportedError):
+            with pytest.raises(TypeError, match="Unknown external tensor handle"):
                 encode_step_responses_bytes(
                     [_make_rsp(cid, **attrs)],
                     frame_seq=100 + idx,

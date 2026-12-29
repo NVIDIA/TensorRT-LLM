@@ -12,7 +12,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Single-node Ulysses exchange in which every rank stores its shards into its peers' memory.
+"""Ulysses exchange in which every rank stores its shards into its peers' memory.
+
+The ranks share one node, or span the nodes of one multi-node NVLink domain in which every rank
+can export and import fabric memory (see Lifecycle and allocation).
 
 Mechanism
 ---------
@@ -158,25 +161,28 @@ group it waits for a rank that does not arrive, for as long as the group's timeo
 Lifecycle and allocation
 ------------------------
 ``prepare`` is collective and reserves nothing: the ranks agree there whether the group can use
-the exchange (2, 4 or 8 ranks that are all ranks of the default group, on one node, SM100 on
-every rank, peer access, native peer atomics, symmetric memory; the symmetric-memory probe
-allocates one small block per rank and frees it again). The first exchange of a shape
-that does not fit reserves the pool collectively (every rank reaches it at the same call,
-because the shape is the same on every rank), with headroom so that a slightly longer prompt
-does not reallocate. So the pool grows at the first exchange of every sequence that is longer
-than all before it by more than that headroom. The driver allocates the block and cannot hand
-out the memory that PyTorch's allocator keeps cached: when the ranks agree that the driver
-refused, every rank frees its cached blocks and the group reserves once more. A reservation
-that fails raises on every rank at that call, before any store, and leaves the exchange
-unavailable on every rank: ``decline_reason`` then names the failure. ``release`` frees the
-buffers collectively and returns the exchange to the state before ``prepare``, which may be
-called again.
+the exchange (2, 4 or 8 ranks that are all ranks of the default group, SM100, SM103 or SM107
+on every rank, on one node with peer access and native peer atomics between its GPUs or on
+several nodes of one multi-node NVLink domain, symmetric memory; the symmetric-memory probe
+allocates one small block per rank and frees it again). A caller can reserve a cross-host
+pool for its packed row budget before the first exchange. Otherwise the first exchange
+reserves the pool collectively with headroom. Single-host pools can grow beyond that
+headroom. A cross-host pool keeps its initial reservation, and a call too large for it
+uses all-to-all without a fresh rendezvous. Every rank sees the same shape and pool capacity.
+
+The driver cannot allocate memory that PyTorch's allocator keeps cached. When the ranks agree
+that the driver refused, every rank frees its cached blocks and the group reserves once more.
+An agreed reservation failure raises on every rank before any store and leaves the exchange
+unavailable: ``decline_reason`` then names the failure. A rank-local rendezvous error may instead
+require a worker restart (see ``SymmMemPool``). ``release`` frees the buffers collectively and returns
+the exchange to the state before ``prepare``, which may be called again.
 
 CUDA graphs are not supported, and the exchange does not check for capture itself: the pool
 refuses to reserve under capture. Prepare an exchange only for a model that runs without CUDA
 graphs.
 """
 
+import ctypes
 import socket
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -184,8 +190,10 @@ from dataclasses import dataclass
 from itertools import count
 from weakref import WeakValueDictionary
 
+import pynvml
 import torch
 import torch.distributed as dist
+from cuda.bindings import driver as cu
 
 from tensorrt_llm.logger import logger
 
@@ -202,13 +210,18 @@ from ._ulysses_peer_write_kernels import (
 )
 from .ce_transport import _peer_atomics_error
 from .symm_mem_pool import (
+    DEFAULT_ALIGN,
     DEFAULT_TIMEOUT_MS,
     SymmMemAllocationError,
     SymmMemPool,
+    _symm_backend_reasons,
+    _symm_mem,
     probe_symmetric_memory,
 )
 
 __all__ = ["UlyssesPeerWrite"]
+
+_CROSS_HOST_POOL_CAPACITY = "the call exceeds the initial cross-host peer-write pool capacity"
 
 _QKV_CHANNEL = 0
 _OUTPUT_CHANNEL = 1
@@ -218,7 +231,98 @@ _CHANNELS = 2
 # one node with peer access. Widen a tuple together with a multi-GPU run of the exchange on
 # the new size or architecture; a caller with kernels of its own gates those itself.
 _SUPPORTED_SIZES = (2, 4, 8)
-_SUPPORTED_ARCHS = ((10, 0),)
+# SM107 (10, 7) has no multi-GPU CI stage: its coverage is manual until one exists.
+_SUPPORTED_ARCHS = ((10, 0), (10, 3), (10, 7))
+
+
+def _fabric_domain(device: torch.device, uuid: str) -> tuple[str, str]:
+    """This GPU's multi-node NVLink domain (fabric cluster UUID and clique) and, without one, why.
+
+    Ranks on different hosts map each other's memory through CUDA fabric handles, which needs
+    fabric-handle support and a completed fabric registration in one cluster on every GPU.
+    """
+    try:
+        (err,) = cu.cuInit(0)
+        if int(err) != 0:
+            return "", f"cuInit failed ({err})"
+        err, dev = cu.cuDeviceGet(device.index)
+        if int(err) != 0:
+            return "", f"cuDeviceGet failed ({err})"
+        err, supported = cu.cuDeviceGetAttribute(
+            cu.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, dev
+        )
+        if int(err) != 0 or not supported:
+            return "", "the GPU does not support CUDA fabric handles"
+        pynvml.nvmlInit()
+        try:
+            handle = pynvml.nvmlDeviceGetHandleByUUID(f"GPU-{uuid}".encode())
+            info = pynvml.c_nvmlGpuFabricInfo_v3_t()
+            pynvml.nvmlDeviceGetGpuFabricInfoV(handle, ctypes.byref(info))
+        finally:
+            pynvml.nvmlShutdown()
+        if info.state != pynvml.NVML_GPU_FABRIC_STATE_COMPLETED:
+            return "", f"the GPU's fabric registration is not complete (state {info.state})"
+        if info.status != pynvml.NVML_SUCCESS:
+            return "", f"the GPU's fabric registration failed (status {info.status})"
+        if not any(info.clusterUuid):
+            return "", "the GPU is in no fabric cluster"
+        reason = _fabric_export_reason(device)
+        if reason:
+            return "", reason
+        return f"{bytes(info.clusterUuid).hex()}/{info.cliqueId}", ""
+    except Exception as exc:  # noqa: BLE001 - includes pynvml.NVMLError; all ranks agree on it
+        return "", f"cannot query the GPU fabric: {type(exc).__name__}: {exc}"
+
+
+def _fabric_export_reason(device: torch.device) -> str:
+    """Why this process cannot export symmetric memory as a CUDA fabric handle; empty if it can.
+
+    A process without an IMEX channel gets POSIX file-descriptor memory from torch's allocator
+    even on a fabric-registered GPU, and its rendezvous passes those descriptors over host-local
+    sockets: across hosts it would block instead of failing. Allocates one small local block;
+    no rendezvous.
+    """
+    reasons = _symm_backend_reasons(device)
+    if reasons:
+        return reasons[0]
+    block = _symm_mem().empty(1, dtype=torch.uint8, device=device)
+    return _export_fabric_handle(block)[1]
+
+
+def _export_fabric_handle(block: torch.Tensor) -> tuple[bytes, str]:
+    """The CUDA fabric handle of ``block``'s allocation and, without one, why."""
+    err, handle = cu.cuMemRetainAllocationHandle(block.data_ptr())
+    if int(err) != 0:
+        return b"", f"cannot retain the symmetric-memory allocation ({err})"
+    try:
+        err, exported = cu.cuMemExportToShareableHandle(
+            handle, cu.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC, 0
+        )
+    finally:
+        (released,) = cu.cuMemRelease(handle)
+    if int(err) != 0:
+        return b"", (
+            f"symmetric memory cannot be exported as a CUDA fabric handle ({err}); "
+            "the process may lack an IMEX channel"
+        )
+    if int(released) != 0:
+        return b"", f"cannot release the retained symmetric-memory handle ({released})"
+    return bytes(getattr(exported, "data", exported)), ""
+
+
+def _fabric_import_error(handle: bytes) -> str:
+    """Why this process cannot import a peer's CUDA fabric ``handle``; empty if it can."""
+    err, imported = cu.cuMemImportFromShareableHandle(
+        bytearray(handle), cu.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
+    )
+    if int(err) != 0:
+        return f"cannot import the fabric handle ({err})"
+    (released,) = cu.cuMemRelease(imported)
+    if int(released) != 0:
+        return f"cannot release the imported fabric handle ({released})"
+    return ""
+
+
 # The slot is carved in quarters: three for Q, K and V, one for the output.
 _QUARTER_ALIGN = 256
 # Shapes whose views stay cached; a pipeline alternates between a few.
@@ -284,6 +388,8 @@ class UlyssesPeerWrite:
         self.rank = dist.get_rank(group)
         self.identifier = next(_exchange_ids)
         self.unavailable_reason: str | None = None
+        self.spans_hosts = False
+        """bool: Whether ``prepare`` found the ranks on more than one host; the same on every rank."""
         self.completed = 0
         """int: Exchanges (Q/K/V and output) this rank has finished."""
         self.pushed = 0
@@ -360,6 +466,36 @@ class UlyssesPeerWrite:
                 f"{self.size} ranks, barrier deadline {self.timeout_ms} ms."
             )
 
+    def reserve_cross_host(self, sequence_rows: int, heads: int, dim: int) -> None:
+        """Reserve a fixed cross-host pool for a packed sequence before the first exchange.
+
+        Every rank of the prepared group must call this together with the same geometry.
+        An agreed allocation failure disables this optional exchange on every rank.
+        """
+        if not self.available or not self.spans_hosts or self._quarter_elements():
+            return
+        rows = (sequence_rows + self.size - 1) // self.size
+        # Each slot has four aligned planes. Bound the total in BF16 words, including
+        # the same row headroom that _reserve will add.
+        plane_alignment = max(_QUARTER_ALIGN, self.size * DEFAULT_ALIGN // 4)
+        alignment_words = plane_alignment // BF16_BYTES
+        max_plane_words = ((2**31 - 1) // (4 * alignment_words)) * alignment_words
+        max_capacity_rows = max_plane_words // (heads * dim)
+        rows = min(rows, max_capacity_rows - 64, max_capacity_rows * 64 // 65)
+        if rows < 1:
+            self._pool = None
+            self.unavailable_reason = (
+                "the exchange exceeds the 32-bit offsets of the peer-write kernels"
+            )
+            return
+        try:
+            self._reserve(rows, heads, dim)
+        except RuntimeError as exc:
+            if not isinstance(exc.__cause__, SymmMemAllocationError):
+                raise
+            if self.rank == 0:
+                logger.warning("%s", exc)
+
     def host_decline_reason(self) -> str:
         """Why the group cannot run peer writes, from what a rank knows without a collective.
 
@@ -402,8 +538,7 @@ class UlyssesPeerWrite:
         for rank, member in enumerate(members):
             if member[3]:
                 return f"rank {rank}: {member[3]}"
-        if len({member[0] for member in members}) != 1:
-            return "ranks must be on one node"
+        self.spans_hosts = len({member[0] for member in members}) != 1
         archs = {member[2] for member in members}
         if len(archs) != 1 or not archs <= set(_SUPPORTED_ARCHS):
             names = ", ".join(f"SM{major * 10 + minor}" for major, minor in _SUPPORTED_ARCHS)
@@ -411,9 +546,28 @@ class UlyssesPeerWrite:
                 f"the exchange is validated on {names} only, the ranks have "
                 f"{sorted(archs, key=str)}"
             )
-        uuids = [member[1] for member in members]
-        # Peer stores and the barrier's peer atomics need direct access between all members.
-        error = self._local_peer_error(uuids)
+        if self.spans_hosts:
+            # Ranks on several hosts need one multi-node NVLink domain. The symmetric-memory
+            # probe below proves stores through the mapped peer memory and checks the signal pad's
+            # capacity; it does not exercise the barrier's signals across hosts. Every rank saw
+            # the same host names, so every rank enters this gather.
+            domains = [("", "")] * self.size
+            dist.all_gather_object(domains, _fabric_domain(self.device, uuid), group=self.group)
+            missing = [
+                f"rank {rank}: {why}" for rank, (domain, why) in enumerate(domains) if not domain
+            ]
+            if missing:
+                return "ranks span hosts without a multi-node NVLink fabric: " + "; ".join(missing)
+            if len({domain for domain, _ in domains}) != 1:
+                return "ranks span hosts in different multi-node NVLink domains"
+            reason = self._fabric_import_reason([member[0] for member in members])
+            if reason:
+                return reason
+        # Peer stores and the barrier's peer atomics need direct access between the members on
+        # this rank's host; on one host, that is every member.
+        error = self._local_peer_error(
+            [(rank, member[1]) for rank, member in enumerate(members) if member[0] == hostname]
+        )
         verdicts = [""] * self.size
         dist.all_gather_object(verdicts, error, group=self.group)
         failures = [f"rank {rank}: {why}" for rank, why in enumerate(verdicts) if why]
@@ -422,7 +576,45 @@ class UlyssesPeerWrite:
         ok, reason = probe_symmetric_memory(self.group, self.device, min_channels=_CHANNELS)
         return "" if ok else f"the symmetric-memory probe declined: {reason}"
 
-    def _local_peer_error(self, uuids: list[str]) -> str:
+    def _fabric_import_reason(self, hosts: list[str]) -> str:
+        """Why a rank cannot import the fabric handle of a rank on another host; same on every rank.
+
+        The rendezvous imports every peer's handle, and a rank whose import fails raises there
+        while its peers wait for the rendezvous timeout. So each rank exports one small local
+        block, the ranks gather the handles, each rank imports and releases the handle of every
+        rank on another host, and the ranks gather the verdicts. A block stays allocated until
+        that second gather, after every peer's import of it.
+        """
+        handle, error, block = b"", "", None
+        try:
+            block = _symm_mem().empty(1, dtype=torch.uint8, device=self.device)
+            handle, error = _export_fabric_handle(block)
+        except Exception as exc:  # noqa: BLE001 - includes CUDA errors; all ranks agree on it
+            error = f"cannot export a fabric handle: {type(exc).__name__}: {exc}"
+        handles = [b""] * self.size
+        dist.all_gather_object(handles, handle, group=self.group)
+        for rank, peer in enumerate(handles):
+            # A rank without a handle reports its own export error.
+            if error or not peer or hosts[rank] == hosts[self.rank]:
+                continue
+            try:
+                why = _fabric_import_error(peer)
+            except Exception as exc:  # noqa: BLE001 - includes CUDA errors; all ranks agree on it
+                why = f"{type(exc).__name__}: {exc}"
+            if why:
+                error = f"rank {rank}'s handle: {why}"
+        verdicts = [""] * self.size
+        dist.all_gather_object(verdicts, error, group=self.group)
+        del block
+        failures = [f"rank {rank}: {why}" for rank, why in enumerate(verdicts) if why]
+        if failures:
+            return "ranks span hosts but cannot map each other's fabric memory: " + "; ".join(
+                failures
+            )
+        return ""
+
+    def _local_peer_error(self, peers: list[tuple[int, str]]) -> str:
+        """Why this rank cannot store into and signal ``peers`` (rank, GPU UUID) on its host."""
         try:
             visible = {
                 str(torch.cuda.get_device_properties(i).uuid): i
@@ -431,7 +623,7 @@ class UlyssesPeerWrite:
             current = torch.cuda.current_device()
             if self.device.index != current:
                 return f"device {self.device} is not the current CUDA device (cuda:{current})"
-            for rank, uuid in enumerate(uuids):
+            for rank, uuid in peers:
                 index = visible.get(uuid)
                 if index is None:
                     return f"the GPU of rank {rank} is not visible to this rank"
@@ -439,7 +631,7 @@ class UlyssesPeerWrite:
                     return f"no peer access to the GPU of rank {rank}"
         except (RuntimeError, AttributeError, AssertionError) as exc:
             return f"cannot query peer access: {type(exc).__name__}: {exc}"
-        return _peer_atomics_error(uuids)
+        return _peer_atomics_error([uuid for _, uuid in peers], [rank for rank, _ in peers])
 
     # --- eligibility ------------------------------------------------------------------------
 
@@ -479,6 +671,10 @@ class UlyssesPeerWrite:
             return "the exchange exceeds the 32-bit offsets of the peer-write kernels"
         if torch.is_grad_enabled():
             return "autograd is enabled"
+        if self.spans_hosts:
+            capacity = self._quarter_elements()
+            if capacity and rows * heads * dim > capacity:
+                return _CROSS_HOST_POOL_CAPACITY
         return None
 
     def push_decline_reason(self, batch: int, rows: int, heads: int, dim: int) -> str | None:
@@ -1110,21 +1306,23 @@ class UlyssesPeerWrite:
         self._launches[key] = launch
 
     def _reserve(self, rows: int, heads: int, dim: int) -> None:
-        """Collectively grow the pool when one plane of this shape does not fit a quarter slot.
+        """Reserve the pool or grow a single-host pool to fit one plane in a quarter slot.
 
         Every rank holds the same pool state and sees the same shape, so every rank takes the
         same branch. Peer views dangle once the pool frees the old allocation: drop them first.
 
         Raises:
-            RuntimeError: When the pool cannot be reserved. The pool agrees on a failed
-                allocation before any rank raises and is then unreserved on every rank, so
-                every rank leaves the exchange here: it is unavailable until ``release`` and
-                ``prepare``.
+            RuntimeError: When a call cannot fit a reserved cross-host pool or reservation fails.
+                After an agreed allocation failure, the exchange stays unavailable until
+                ``release`` and ``prepare``. A rank-local rendezvous failure may need a worker restart.
         """
         pool = self._pool
         assert pool is not None
-        if rows * heads * dim <= self._quarter_elements():
+        capacity = self._quarter_elements()
+        if rows * heads * dim <= capacity:
             return
+        if self.spans_hosts and capacity:
+            raise RuntimeError(_CROSS_HOST_POOL_CAPACITY)
         self._drop_views()
         plane_nbytes = self._capacity_rows(rows) * heads * dim * BF16_BYTES
         quarter_nbytes = -(-plane_nbytes // _QUARTER_ALIGN) * _QUARTER_ALIGN
@@ -1136,10 +1334,15 @@ class UlyssesPeerWrite:
             self.unavailable_reason = (
                 "the receive buffers of the peer-write exchange could not be reserved"
             )
+            if isinstance(exc, SymmMemAllocationError):
+                recovery = (
+                    "All ranks agreed on the failure; later calls use the all-to-all exchange."
+                )
+            else:
+                recovery = "If ranks could not agree on the failure, restart the worker group."
             raise RuntimeError(
                 "Ulysses peer write could not reserve its symmetric receive buffers "
-                f"({4 * quarter_nbytes / 2**30:.2f} GiB per rank): {exc}. This attention call "
-                "fails on every rank; later calls of the group use the all-to-all exchange."
+                f"({4 * quarter_nbytes / 2**30:.2f} GiB per rank): {exc}. {recovery}"
             ) from exc
         self.reallocations += 1
         if rows * heads * dim > self._quarter_elements():
@@ -1362,6 +1565,7 @@ class UlyssesPeerWrite:
         self._stream = None
         self._prepared = False
         self.unavailable_reason = None
+        self.spans_hosts = False
         if self._pool is not None:
             self._pool.release()
             self._pool = None

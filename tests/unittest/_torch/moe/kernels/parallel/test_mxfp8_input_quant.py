@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Input quantization/reset equivalence and replay ordering for Rubin FC12."""
 
+import gc
+
 import pytest
 import torch
 
@@ -9,6 +11,7 @@ from tensorrt_llm._torch.cute_dsl_utils import (
     IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE,
     MXFP8_FUSED_FC12_RUBIN_SM_VERSIONS,
 )
+from tensorrt_llm._torch.nccl_window_graph import defer_capture_gc
 from tensorrt_llm._utils import get_sm_version
 
 
@@ -74,33 +77,39 @@ def test_fc12_quantize_reset(
     stream.wait_stream(torch.cuda.current_stream())
     args[-1] = cuda.CUstream(stream.cuda_stream)
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
-        compiled(*args, **quant_args)
-    for iteration in range(3):
-        if iteration == 1:
-            x.zero_()
-        elif iteration == 2:
-            x.fill_(-0.375)
-        q.view(torch.uint8).fill_(255)
-        sf.fill_(255)
-        ready.fill_(19)
-        fc1_counter.fill_(23)
-        fc2_counter.fill_(29)
-        output.fill_(7)
-        graph.replay()
-        torch.cuda.synchronize()
-        assert torch.count_nonzero(ready).item() == 0
-        assert fc1_counter.item() == fc2_counter.item() == 0
-        torch.testing.assert_close(output, torch.full_like(output, 0 if zero_output else 7))
-        if num_tokens:
-            # alignment=32 keeps the reference K unpadded for hidden sizes below 512.
-            expected, expected_sf = torch.ops.trtllm.mxfp8_quantize(x, False, alignment=32)
-            torch.testing.assert_close(
-                q.view(torch.uint8), expected.view(torch.uint8), atol=0, rtol=0
-            )
-            torch.testing.assert_close(
-                sf, expected_sf.view(torch.uint8).reshape_as(sf), atol=0, rtol=0
-            )
+    try:
+        with defer_capture_gc(), torch.cuda.graph(graph, stream=stream):
+            assert not gc.isenabled()
+            compiled(*args, **quant_args)
+        for iteration in range(3):
+            if iteration == 1:
+                x.zero_()
+            elif iteration == 2:
+                x.fill_(-0.375)
+            q.view(torch.uint8).fill_(255)
+            sf.fill_(255)
+            ready.fill_(19)
+            fc1_counter.fill_(23)
+            fc2_counter.fill_(29)
+            output.fill_(7)
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.count_nonzero(ready).item() == 0
+            assert fc1_counter.item() == fc2_counter.item() == 0
+            torch.testing.assert_close(output, torch.full_like(output, 0 if zero_output else 7))
+            if num_tokens:
+                # alignment=32 keeps the reference K unpadded for hidden sizes below 512.
+                expected, expected_sf = torch.ops.trtllm.mxfp8_quantize(x, False, alignment=32)
+                torch.testing.assert_close(
+                    q.view(torch.uint8), expected.view(torch.uint8), atol=0, rtol=0
+                )
+                torch.testing.assert_close(
+                    sf, expected_sf.view(torch.uint8).reshape_as(sf), atol=0, rtol=0
+                )
+    finally:
+        graph.reset()
+        del compiled
+        gc.collect()
 
 
 @pytest.mark.skipif(
@@ -141,17 +150,23 @@ def test_fc12_reset_only_replay(
     ]
     compiled = cute.compile(prepare_fc12_launch, *args, use_pdl=use_pdl, zero_output=zero_output)
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
-        compiled(*args)
-    for value in (3, 9, -5):
-        ready.fill_(value)
-        fc1_counter.fill_(value)
-        fc2_counter.fill_(value)
-        output.fill_(value)
-        graph.replay()
-        torch.cuda.synchronize()
-        assert torch.count_nonzero(ready).item() == 0
-        assert fc1_counter.item() == fc2_counter.item() == 0
-        torch.testing.assert_close(
-            output, torch.full_like(output, 0 if zero_output else value), atol=0, rtol=0
-        )
+    try:
+        with defer_capture_gc(), torch.cuda.graph(graph, stream=stream):
+            assert not gc.isenabled()
+            compiled(*args)
+        for value in (3, 9, -5):
+            ready.fill_(value)
+            fc1_counter.fill_(value)
+            fc2_counter.fill_(value)
+            output.fill_(value)
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.count_nonzero(ready).item() == 0
+            assert fc1_counter.item() == fc2_counter.item() == 0
+            torch.testing.assert_close(
+                output, torch.full_like(output, 0 if zero_output else value), atol=0, rtol=0
+            )
+    finally:
+        graph.reset()
+        del compiled
+        gc.collect()

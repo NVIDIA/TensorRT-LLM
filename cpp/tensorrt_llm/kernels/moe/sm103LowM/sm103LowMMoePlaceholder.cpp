@@ -53,6 +53,11 @@ void runFastSharedFc1(FastSharedFc1Params const&, cudaStream_t)
     TLLM_THROW("sm103_fast_shared_fc1_swiglu requires a build with SM103 support");
 }
 
+void runFastSharedFc2(FastSharedFc2Params const&, cudaStream_t)
+{
+    TLLM_THROW("sm103_fast_shared_fc2_ab requires a build with SM103 support");
+}
+
 } // namespace kernels::sm103LowMMoe
 
 TRTLLM_NAMESPACE_END

@@ -110,6 +110,7 @@ class MLP(nn.Module):
         lora_down_module_type: LoraModuleType = LoraModuleType.MLP_4H_TO_H,
         use_custom_cublas_mm: bool = False,
         nvfp4_gelu_fusion_requires_static_input: bool = False,
+        enable_gemm_allreduce_fusion: bool = True,
     ):
         super().__init__()
         self.layer_idx = layer_idx
@@ -167,6 +168,7 @@ class MLP(nn.Module):
             force_dynamic_quantization=config.force_dynamic_quantization,
             reduce_output=reduce_output,
             use_custom_cublas_mm=use_custom_cublas_mm,
+            enable_gemm_allreduce_fusion=enable_gemm_allreduce_fusion,
         )
 
         self._use_fused_relu2_quant = False

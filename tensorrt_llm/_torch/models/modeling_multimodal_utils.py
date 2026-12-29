@@ -33,9 +33,9 @@ from torchvision.transforms import Normalize, Resize, ToTensor
 from transformers.image_processing_backends import TorchvisionBackend
 
 from tensorrt_llm._torch.modules.embedding import Embedding
-from tensorrt_llm.inputs.multimodal import MultimodalParams
-from tensorrt_llm.inputs.multimodal_data import (MEDIA_MODALITIES,
-                                                 has_multimodal_input)
+from tensorrt_llm.inputs.multimodal import (MultimodalParams,
+                                            get_multimodal_item_metadata)
+from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
 from tensorrt_llm.logger import logger
 
 
@@ -217,8 +217,38 @@ def _is_mm_disagg() -> bool:
     return os.getenv(_MULTIMODAL_ENV_NAME, "0") == "1"
 
 
+# Encoder inputs in a modality's dict. A model's item record can declare others.
+_RAW_MEDIA_INPUT_KEYS = ("pixel_values", "pixel_values_videos",
+                         "patch_pixel_values", "audio_features",
+                         "input_audio_features", "input_features",
+                         "encoder_input_features", "waveforms")
+
+
+def raw_media_modalities(multimodal_data: Optional[dict]) -> List[str]:
+    """The modalities for which a request carries media for a local encoder.
+
+    Metadata sent with attached embeddings, such as grids or EVS ids, is not media.
+    """
+    multimodal_data = multimodal_data or {}
+    modalities = []
+    for modality in MEDIA_MODALITIES:
+        payload = multimodal_data.get(modality)
+        if not isinstance(payload, dict):
+            if payload is not None:
+                modalities.append(modality)
+            continue
+        metadata = get_multimodal_item_metadata(multimodal_data)
+        declared = metadata.input_partitions.get(modality,
+                                                 {}) if metadata else {}
+        if any(
+                payload.get(key) is not None
+                for key in (*_RAW_MEDIA_INPUT_KEYS, *declared)):
+            modalities.append(modality)
+    return modalities
+
+
 def has_raw_multimodal_payload(param: MultimodalParams) -> bool:
-    return has_multimodal_input(param.multimodal_data, MEDIA_MODALITIES)
+    return bool(raw_media_modalities(param.multimodal_data))
 
 
 # Processor *output* keys that transformers 5.x's
@@ -1329,6 +1359,7 @@ def multiscale_forward(model,
         s2_batched_forward(model, x, b) if split_forward else model(x)
         for x in input_multiscale
     ]
+    outs_prefix_multiscale = []
     if num_prefix_token > 0:
         outs_prefix_multiscale = [
             out[:, :num_prefix_token] for out in outs_multiscale

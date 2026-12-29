@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 
 import pytest
+import yaml
 
 from agent_flow.workflows.trtllm_modeling_v2.run import graph as g
 from agent_flow.workflows.trtllm_modeling_v2.run.records.state import (
@@ -65,6 +66,41 @@ def test_an_investigation_never_gates_a_check_and_a_check_never_gates_a_kernel()
         for e in g.validate(g.Graph(tasks=[probe, extra, gate, core, kernel]))
         if "informs" in e or "never waits" in e
     ]
+
+
+def test_strict_proposal_load_and_kernel_ref_validation_catch_schema_mistakes(tmp_path):
+    bad_yaml = tmp_path / "bad.yaml"
+    bad_yaml.write_text(
+        yaml.safe_dump({"tasks": [{"id": "c", "kind": "assemble", "goal": "g", "deps": ["k"]}]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="unknown key"):
+        g.Graph.load(bad_yaml, strict=True)
+
+    bad_ref = g.Task(id="k1", kind="kernel", goal="op", ref="core")
+    bad_short = g.Task(id="k2", kind="kernel", goal="op", ref="onboard:core")
+    good_row = g.Task(id="k3", kind="kernel", goal="op", ref="1")
+    good_shared = g.Task(id="k4", kind="kernel", goal="op", ref="onboard:gemm/draft_head@proj")
+    good_local = g.Task(id="k5", kind="kernel", goal="op", ref="verify:ops/moe/latent")
+    errs = g.validate(
+        g.Graph(tasks=[bad_ref, bad_short, good_row, good_shared, good_local]),
+    )
+    assert len(errs) == 2
+    assert any("'k1': kernel ref 'core'" in e for e in errs)
+    assert any("'k2': kernel ref 'onboard:core'" in e for e in errs)
+
+
+def test_revision_cannot_reassign_live_workers_or_bypass_file_ownership():
+    active = _t("live", kind="assemble", status="running", touches=["models/a.py"])
+    active.satisfies = ["core:boot@tp1"]
+    stale = _t("live", kind="assemble", touches=["models/b.py"], gpus=0)
+    stale.satisfies = ["core:e2e@tp1"]
+    other = _t("other", kind="feature", touches=["models/a.py"])
+    adopted, errors = g.apply_revision(_graph(active), _graph(stale, other), "replan")
+    assert not errors and not g.next_to_start(adopted, free_gpus=2)
+    assert adopted.by_id()["live"].satisfies == ["core:boot@tp1"]
+    other.touches = ["models/../elsewhere/file.py"]
+    assert g.validate(_graph(other), allowed_paths=["models/"])
 
 
 def test_round_trip_preserves_every_field_and_an_unknown_version_is_rejected(tmp_path):

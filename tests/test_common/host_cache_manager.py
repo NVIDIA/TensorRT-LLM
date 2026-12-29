@@ -22,7 +22,13 @@ from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.mapping import Mapping
 
 
-def make_host_cache_manager(*, max_batch_size: int = 1) -> KVCacheManagerV2:
+def make_host_cache_manager(
+    *,
+    max_batch_size: int = 1,
+    mapping: Mapping | None = None,
+    num_kv_heads: int | list[int | None] = 1,
+    cache_type: CacheType = CacheType.SELFKONLY,
+) -> KVCacheManagerV2:
     """Initialize the cache manager for tests without device or pinned host buffers."""
     native_cache = Mock(buffer_grouping=[], pool_group_descs=[])
     native_cache.get_layer_group_id.return_value = 0
@@ -41,13 +47,13 @@ def make_host_cache_manager(*, max_batch_size: int = 1) -> KVCacheManagerV2:
                 host_cache_size=0,
                 enable_block_reuse=False,
             ),
-            CacheType.SELFKONLY,
-            num_layers=1,
-            num_kv_heads=1,
+            cache_type,
+            num_layers=1 if isinstance(num_kv_heads, int) else len(num_kv_heads),
+            num_kv_heads=num_kv_heads,
             head_dim=128,
             tokens_per_block=32,
             max_seq_len=max_seq_len,
             max_batch_size=max_batch_size,
-            mapping=Mapping(),
+            mapping=mapping if mapping is not None else Mapping(),
             execution_stream=Mock(),
         )

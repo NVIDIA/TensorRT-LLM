@@ -43,6 +43,14 @@ def _dump_reads():
     """
     if not (_READS_DIR and _TREE):
         return
+    # The spool has a separate resolve hook. A local snapshot needs an actual import
+    # observation too: announcing its requested tree would hide wrong-checkout imports.
+    origin = getattr(sys.modules.get("tensorrt_llm"), "__file__", None)
+    if origin and not os.environ.get("MV2FLOW_RESOLVE_LOG"):
+        try:
+            print(f"[mv2flow-resolve] module=tensorrt_llm origin={origin}", file=sys.stderr)
+        except (OSError, ValueError):
+            pass
     root = os.path.realpath(_TREE) + os.sep
     found = set()
     for module in list(sys.modules.values()):

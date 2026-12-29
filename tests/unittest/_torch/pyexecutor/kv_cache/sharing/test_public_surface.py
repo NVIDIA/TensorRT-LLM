@@ -66,6 +66,7 @@ ROOT = Path(tensorrt_llm.__file__).resolve().parent
 TESTS_DIR = Path(__file__).resolve().parent
 # Manager and runtime members only the manager facade may touch.
 INTERNALS = {
+    "dkv",
     "impl",
     "init_config",
     "layer_grouping",

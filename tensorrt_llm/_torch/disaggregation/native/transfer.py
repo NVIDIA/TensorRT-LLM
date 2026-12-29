@@ -25,10 +25,22 @@ import threading
 import time
 import weakref
 from collections import OrderedDict, defaultdict
+from collections.abc import Generator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING, Callable, Dict, Iterable, Iterator, List, Optional, Set, Union
+from typing import (
+    TYPE_CHECKING,
+    Callable,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Optional,
+    Set,
+    Union,
+    cast,
+)
 
 import msgpack
 import numpy as np
@@ -76,12 +88,12 @@ from tensorrt_llm._torch.disaggregation.native.context_first_profile import (
     validate_context_first_peer,
 )
 from tensorrt_llm._torch.disaggregation.native.extent import Chunk
-from tensorrt_llm._torch.disaggregation.native.messenger import ZMQMessenger, decode_message
-from tensorrt_llm._torch.disaggregation.native.mixers.attention.peer import (
-    AttentionPolicy,
-    RingMapper,
+from tensorrt_llm._torch.disaggregation.native.messenger import (
+    ZMQMessenger,
+    decode_message,
+    receive_ready_replies,
 )
-from tensorrt_llm._torch.disaggregation.native.mixers.ssm.peer import MambaPolicy
+from tensorrt_llm._torch.disaggregation.native.mixers.attention.peer import RingMapper
 from tensorrt_llm._torch.disaggregation.native.ownership import (
     PhysicalOperationState as _PhysicalOperationState,  # noqa: F401 -- native diagnostic alias
 )
@@ -102,6 +114,7 @@ from tensorrt_llm._torch.disaggregation.resource.page import CacheKind
 from tensorrt_llm._torch.disaggregation.resource.utils import (
     get_physical_pool,
     get_unique_pool_memory_descs,
+    is_standalone_draft_group,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
@@ -113,6 +126,10 @@ from tensorrt_llm.sampling_params import MAX_TOP_LOGPROBS
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.disaggregation.base.agent import TransferStatus
+    from tensorrt_llm._torch.disaggregation.nixl._agent_cpp import (
+        BindingsNixlTransferAgent,
+        BindingsNixlTransferStatus,
+    )
 
 AttentionTypeCpp = tensorrt_llm.bindings.internal.batch_manager.AttentionType
 LlmRequestType = tensorrt_llm.bindings.internal.batch_manager.LlmRequestType
@@ -183,7 +200,7 @@ class OlderReleaseRequestError(ValueError):
 class _DestinationDrainUnproven(RuntimeError):
     """A failed bounce write may still have a remote scatter."""
 
-    def __init__(self, detail: Optional[str], status: TransferStatus) -> None:
+    def __init__(self, detail: Optional[str], status: BindingsNixlTransferStatus) -> None:
         super().__init__(detail)
         self.status = status
 
@@ -379,7 +396,7 @@ class _TransferGroupStatus:
 
 @dataclass
 class WriteMeta:
-    task: Union[SendTaskBase, "KVRecvTask"]
+    task: KVSendTask | AuxSendTask
     expected_transfers: int
     peer_name: str
     peer_rank: int
@@ -772,7 +789,7 @@ def _withdraw_kv_write_locked(session: Optional["TxSession"], task: "SendTaskBas
 
 
 def _retire_unreleased_statuses(
-    statuses: list[tuple[TransferStatus, "SendTaskBase", threading.Event]],
+    statuses: list[tuple[BindingsNixlTransferStatus, "SendTaskBase", threading.Event]],
 ) -> None:
     """Return the in-flight reservations of handles whose agent was shut down."""
     for _status, task, retired in statuses:
@@ -788,7 +805,7 @@ class _PendingSettlement:
     initial_report: Optional[list[bytes]]
     backend_done: bool = False
     report_error_logged: bool = False
-    bounce_status: Optional[TransferStatus] = None
+    bounce_status: Optional[BindingsNixlTransferStatus] = None
     session: Optional["TxSession"] = None
 
 
@@ -932,6 +949,8 @@ _SENDER_FABRIC_WORKER_DRAIN_S = 60.0
 
 
 class Sender(SenderBase):
+    _fence_unless_receiving: Callable[[Callable[[], None]], bool]
+
     # Time-to-live for orphaned RecvReqInfo entries (seconds).
     # In gen-first ADP broadcast, non-assigned DP ranks accumulate
     # RecvReqInfo that never gets consumed.  Entries older than this
@@ -1024,7 +1043,9 @@ class Sender(SenderBase):
             and not context_first_ownership
             and getattr(agent, "supports_handle_retirement", False) is True
         )
-        self._unreleased_statuses: list[tuple[TransferStatus, SendTaskBase, threading.Event]] = []
+        self._unreleased_statuses: list[
+            tuple[BindingsNixlTransferStatus, SendTaskBase, threading.Event]
+        ] = []
         self._ownership_poisoned: Optional[Exception] = None
         self._ownership_poison_lock = (
             threading.Lock() if retirement_watchdog is None else retirement_watchdog.lock
@@ -1851,7 +1872,9 @@ class Sender(SenderBase):
                         wait_s = 0.0
                         submit_started_at = time.monotonic()
                         try:
-                            status = self._agent.submit_transfer_requests(member)
+                            # Direct recovery runs only with the native agent, whose wait is interruptible.
+                            agent = cast("BindingsNixlTransferAgent", self._agent)
+                            status = agent.submit_transfer_requests(member)
                             if index == 0 and on_submitted is not None:
                                 with disagg_diagnostics.suppress_diagnostic_errors():
                                     on_submitted()
@@ -1924,11 +1947,12 @@ class Sender(SenderBase):
         """Retain native roots and report fatal expiry through the captured executor handler."""
         callback = self._recovery_fatal_callback
         assert callback is not None
+        agent = cast("BindingsNixlTransferAgent", self._agent)
         callback(
             QuiescenceFatalEvent(
                 request_id=request_id,
                 direction="send",
-                reason=f"NIXL agent {self._agent.name}, generation={generation}: recovery timed out",
+                reason=f"NIXL agent {agent.name}, generation={generation}: recovery timed out",
                 started_at=started_at,
                 deadline=started_at + self._retirement_timeout_s,
                 expired_at=time.monotonic(),
@@ -2031,9 +2055,10 @@ class Sender(SenderBase):
                         if (
                             member.op == TransferOp.WRITE
                             and getattr(self._agent, "bounce_enabled", False) is True
-                            and not status.wait_for_bounce_scatter_drain(0)
                         ):
-                            raise _DestinationDrainUnproven(detail, status)
+                            bounce_status = cast("BindingsNixlTransferStatus", status)
+                            if not bounce_status.wait_for_bounce_scatter_drain(0):
+                                raise _DestinationDrainUnproven(detail, bounce_status)
                         return False, detail
                 return True, None
             finally:
@@ -2047,7 +2072,7 @@ class Sender(SenderBase):
         def submit() -> TransferStatus | _TransferGroupStatus:
             if group_status is None:
                 return self._agent.submit_transfer_requests(request)
-            for member in request.requests:
+            for member in requests:
                 group_status.statuses.append(self._agent.submit_transfer_requests(member))
             group_status.submission_complete = True
             return group_status
@@ -2252,7 +2277,7 @@ class Sender(SenderBase):
         write_meta: WriteMeta,
         initial_report: Optional[list[bytes]],
         *,
-        bounce_status: Optional[TransferStatus] = None,
+        bounce_status: Optional[BindingsNixlTransferStatus] = None,
         session: Optional["TxSession"] = None,
     ) -> None:
         thread_idx = hash((write_meta.unique_rid, write_meta.peer_rank)) % self._num_threads
@@ -2322,9 +2347,9 @@ class Sender(SenderBase):
                 continue
             with meta.task.lock:
                 if meta.meta_type == WriteMetaType.AUX:
-                    meta.task._transfer_count += 1
+                    cast(AuxSendTask, meta.task)._transfer_count += 1
                 else:
-                    meta.task.transferred_count += 1
+                    cast(KVSendTask, meta.task).transferred_count += 1
             del pending_transfers[key]
 
     @staticmethod
@@ -2932,7 +2957,7 @@ class Sender(SenderBase):
         dst_frag_parts: dict[tuple[str, str], list[np.ndarray]] = defaultdict(list)
         # Instead of calling np.full() per region pair to build a size array and
         # then np.concatenate() all of them, we record (count, bytes_per_region)
-        # tuples and construct the final sizes array with a single np.repeat().
+        # tuples and expand them once per memory-type pair.
         # For 48k+ items this avoids many small allocations in the hot loop.
         size_specs: dict[tuple[str, str], list[tuple[int, int]]] = defaultdict(list)
         dst_device_id = peer_ri.device_id
@@ -2957,18 +2982,22 @@ class Sender(SenderBase):
             src_block_ids = src_block_ids_per_groups[self_lg]
             dst_block_ids = dst_block_ids_per_groups[peer_lg]
 
+            ring_blocks = None
             # Extract regions: STATE = per-layer ptrs, PAGED = per-block ptrs
             if lg_info.kind == CacheKind.STATE:
                 if src_block_ids.size == 0 or dst_block_ids.size == 0:
-                    continue
-                if not MambaPolicy.is_paired(self._registrar.self_rank_info, peer_ri):
                     continue
                 src_region = extractor.extract_slot(int(src_block_ids[0]), self_lg, self_pi)
                 dst_region = peer_extractor.extract_slot(int(dst_block_ids[0]), peer_lg, peer_pi)
             else:
                 src_block_ids = np.asarray(src_block_ids, dtype=np.int64)
                 dst_block_ids = np.asarray(dst_block_ids, dtype=np.int64)
-                helix_stride = peer_ri.cp_size > 1 and self_ri.cp_size == 1
+                # Head-sharded drafts keep every retained position of their local heads.
+                helix_stride = (
+                    peer_ri.cp_size > 1
+                    and self_ri.cp_size == 1
+                    and not is_standalone_draft_group(lg_info)
+                )
                 if helix_stride:
                     # Helix: the receiver owns global blocks [cp_rank::cp_size]
                     # (same protocol as partition_context_for_helix), so its
@@ -2991,10 +3020,14 @@ class Sender(SenderBase):
                     continue
                 src_region = extractor.extract(src_block_ids, self_lg, self_pi)
                 dst_region = peer_extractor.extract(dst_block_ids, peer_lg, peer_pi)
+                ring_blocks = (paired, helix_stride, tpb)
 
             # Map and collect fragments (same for all layer types)
             mapper = self._registrar.get_kv_map(peer_ri, (self_lg, self_pi), (peer_lg, peer_pi))
             if isinstance(mapper, RingMapper):
+                if ring_blocks is None:
+                    raise ValueError("Ring mapping requires a paged cache group")
+                paired, helix_stride, tpb = ring_blocks
                 # A ring holds positions, not a region: move the positions both
                 # rings retain at the end of this piece into each side's slots.
                 global_ordinals = (
@@ -3147,43 +3180,67 @@ class Sender(SenderBase):
         if first_error is not None:
             raise first_error
 
-    def _refuse_prompt_embeds_mismatch(
-        self, task: KVSendTask | AuxSendTask, info: RecvReqInfo
+    def _refuse_mismatched_publication(
+        self,
+        task: KVSendTask | AuxSendTask,
+        info: RecvReqInfo,
+        session: Optional["TxSession"] = None,
     ) -> bool:
-        """Refuse a publication to a generation_first sender whose prompt_embeds differ.
+        """Refuse a publication whose schedule style or prompt_embeds differ from the sender's.
 
-        The first refusal of a peer reports a terminal failure to it and fails
-        the session. Absent prompt_embeds on one side only is a mismatch, so a
-        context_first publication, which carries no digest, cannot take KV
-        derived from prompt_embeds.
+        The two phases of a request must share a schedule style, so the sender
+        refuses a publication of the other style. A context_first sender never
+        writes the auxiliary first token a generation_first receiver waits for.
+        A generation_first sender could write its first token into an auxiliary
+        slot that a context_first receiver has already freed. A
+        generation_first sender also refuses a peer whose prompt_embeds differ.
+        Absent prompt_embeds on one side only is a mismatch. The first refusal
+        of a peer reports a terminal failure to it and fails the session.
+
+        Args:
+            task: The task about to be written to ``info``.
+            info: The receiver's publication.
+            session: The task's session, which the caller passes when it may
+                already be retired; otherwise it is looked up.
 
         Returns:
             Whether ``info`` was refused, in which case nothing may be written to it.
         """
-        if task._params.schedule_style != DisaggScheduleStyle.GENERATION_FIRST:
+        sender_context_first = task._params.schedule_style != DisaggScheduleStyle.GENERATION_FIRST
+        if sender_context_first and info.context_first:
+            # A matching context_first pair has no digests to compare.
             return False
-        with self._sessions_lock:
-            session = self._get_session(task._unique_rid)
-        if not isinstance(session, TxSession) or (
-            info.prompt_embeds_digest == session._prompt_embeds_digest
-        ):
+        schedule_mismatch = sender_context_first != info.context_first
+        if session is None:
+            with self._sessions_lock:
+                session = self._get_session(task._unique_rid)
+        if not isinstance(session, TxSession):
+            return False
+        if not schedule_mismatch and info.prompt_embeds_digest == session._prompt_embeds_digest:
             return False
         include_aux: Optional[bool] = None
         with session.lock:
-            first = info.instance_rank not in session._prompt_embeds_refused_peer_ranks
+            first = info.instance_rank not in session._refused_peer_ranks
             if first:
-                session._prompt_embeds_refused_peer_ranks.add(info.instance_rank)
-                include_aux = session._claim_unwritten_peer_failure_locked(info)
+                session._refused_peer_ranks.add(info.instance_rank)
+                include_aux = session._claim_mismatched_aux_locked(
+                    info, session._claim_unwritten_peer_failure_locked(info)
+                )
         if not first:
             return True
-        if session._prompt_embeds_digest is None:
+        if schedule_mismatch and sender_context_first:
+            detail = "context_first context request, generation_first generation request"
+        elif schedule_mismatch:
+            detail = "generation_first context request, context_first generation request"
+        elif session._prompt_embeds_digest is None:
             detail = "only the generation request carries prompt_embeds"
         elif info.prompt_embeds_digest is None:
             detail = "only the context request carries prompt_embeds"
         else:
             detail = "the two requests carry different prompt_embeds"
         reason = (
-            f"prompt_embeds mismatch for disagg_request_id={session.disagg_request_id}: {detail} "
+            f"{'schedule_style' if schedule_mismatch else 'prompt_embeds'} mismatch for "
+            f"disagg_request_id={session.disagg_request_id}: {detail} "
             f"(generation peer {info.instance_name} rank {info.instance_rank})"
         )
         logger.error(reason)
@@ -3194,8 +3251,13 @@ class Sender(SenderBase):
         session.set_exception(reason)
         return True
 
-    def _dispatch_task_to_peer(self, task: KVSendTask | AuxSendTask, info: RecvReqInfo) -> None:
-        if self._refuse_prompt_embeds_mismatch(task, info):
+    def _dispatch_task_to_peer(
+        self,
+        task: KVSendTask | AuxSendTask,
+        info: RecvReqInfo,
+        session: Optional["TxSession"] = None,
+    ) -> None:
+        if self._refuse_mismatched_publication(task, info, session):
             return
         owned = False
         if self._owns_task(task):
@@ -3357,11 +3419,13 @@ class Sender(SenderBase):
     def _handle_cancel_session(self, message: list[bytes]):
         unique_rid = int(message[1])
         routed = len(message) == 4
+        route = None
         marker = None
         if routed:
             rank = int(message[3])
             peer = self._registrar.get_peer_rank_info(message[2].decode(), rank)
-            marker = _SessionQuiescence(unique_rid, rank, peer.self_endpoint)
+            route = _SessionQuiescence(unique_rid, rank, peer.self_endpoint)
+            marker = route
         unsubmitted = []
         expired_proof = None
         with self._sessions_lock:
@@ -3386,9 +3450,9 @@ class Sender(SenderBase):
             ):
                 with self._peer_requests_lock:
                     unsubmitted = list(self._peer_requests.get(unique_rid, {}).values())
-            if routed:
+            if route is not None:
                 expired_proof = getattr(self, "_expired_bounce_requests", {}).get(
-                    (unique_rid, rank)
+                    (unique_rid, route.peer_rank)
                 )
         try:
             if session is not None:
@@ -3408,11 +3472,11 @@ class Sender(SenderBase):
                 self._send_failed_result_to_receiver(
                     info, include_aux=info.aux_slot is not None and info.slice_id == 0
                 )
-        if expired_proof is not None:
+        if expired_proof is not None and route is not None:
             _, slice_id, token = expired_proof
             message = self._no_submission_msg(unique_rid, slice_id, token)
-            self._send_task_queues[hash((unique_rid, rank)) % self._num_threads].put(
-                (peer.self_endpoint, message)
+            self._send_task_queues[hash((unique_rid, route.peer_rank)) % self._num_threads].put(
+                (route.endpoint, message)
             )
 
     def _queue_session_quiescence(
@@ -3608,14 +3672,15 @@ class Sender(SenderBase):
                         include_aux = bool(settled)
                     elif terminal:
                         include_aux = bool(session._claim_unsubmitted_aux_failures_locked((info,)))
-            if tasks is None:
-                self._send_failed_result_to_receiver(info, include_aux=include_aux)
+            if tasks is None or terminal:
+                self._send_failed_result_to_receiver(
+                    info, include_aux=session._claim_mismatched_aux_locked(info, include_aux)
+                )
                 return
-            if terminal:
-                self._send_failed_result_to_receiver(info, include_aux=include_aux)
-                return
+        # The executor may retire the session before these dispatches, so the
+        # refusal uses the session captured with the tasks.
         for task in tasks:
-            self._dispatch_task_to_peer(task, info)
+            self._dispatch_task_to_peer(task, info, session)
 
     def _send_failed_result_to_receiver(
         self,
@@ -3934,6 +3999,8 @@ class TxSession(TxSessionBase):
     cancelled_by_peer: bool = False
     """Only meaningful once the session is CANCELLED."""
 
+    _failure_cancel_notified: bool
+
     _routed_cancelled: bool = False
 
     def __init__(
@@ -3954,7 +4021,7 @@ class TxSession(TxSessionBase):
         self._overall_timeout_s = overall_timeout_s
         # Compared with every generation_first REQUEST_DATA before any write to it.
         self._prompt_embeds_digest = prompt_embeds_digest
-        self._prompt_embeds_refused_peer_ranks: set[int] = set()
+        self._refused_peer_ranks: set[int] = set()
         # Packed first-token logprobs that every auxiliary SUCCESS carries.
         self._first_gen_log_probs: Optional[bytes] = None
         self._deadline_monotonic_s: Optional[float] = None
@@ -4246,6 +4313,22 @@ class TxSession(TxSessionBase):
     def _claim_unsubmitted_aux_failure(self, info: RecvReqInfo) -> bool:
         with self.lock:
             return bool(self._claim_unsubmitted_aux_failures_locked((info,)))
+
+    def _claim_mismatched_aux_locked(
+        self, info: RecvReqInfo, include_aux: Optional[bool]
+    ) -> Optional[bool]:
+        """Add the auxiliary failure a refused generation_first receiver of this sender waits for.
+
+        A context_first sender writes no auxiliary result, so its claims never
+        include one. The caller holds ``lock`` and passes the claim it made for
+        ``info``. The function keeps None, which means an in-flight write reports instead.
+
+        Returns:
+            Whether the failure report must carry an auxiliary failure.
+        """
+        if include_aux is False and not self._need_aux and not info.context_first:
+            return self._claim_aux_terminal_result_locked(info.instance_rank)
+        return include_aux
 
     def _claim_unwritten_peer_failure_locked(self, info: RecvReqInfo) -> Optional[bool]:
         """Claim the terminal failure report for a publication no write was dispatched to.
@@ -4822,6 +4905,77 @@ class KVRecvTask(_LogicalTask):
         )
 
 
+class RankInfoRegistration:
+    """One executor-owned registration shared by requests for the same CTX endpoint."""
+
+    def __init__(self, receiver: Receiver, endpoint: str):
+        self._receiver = receiver
+        self._endpoint = endpoint
+        self._steps = receiver._register_sender(
+            endpoint, time.monotonic() + receiver._rank_info_timeout_s, self
+        )
+        self._users = 0
+        self.blocking = False
+        self.collecting = False
+        self.error: str | None = None
+        self._outcome: RankInfo | Exception | None = None
+
+    @property
+    def detached(self) -> bool:
+        return self._users == 0
+
+    def acquire(self) -> None:
+        self._users += 1
+
+    def release(self) -> None:
+        """Discovery can be cancelled, but CTX may still apply a sent registration."""
+        self._users -= 1
+        if self.detached and not self.collecting:
+            self.close()
+
+    def close(self) -> None:
+        self._receiver._registrations.pop(self._endpoint, None)
+        self._steps.close()
+        self._outcome = None
+
+    def drain(self) -> None:
+        if self.detached and self.poll():
+            self.close()
+
+    def wait(self) -> RankInfo:
+        """Wait for success or a known failure, leaving late replies for the executor."""
+        self.blocking = True
+        try:
+            while not self.poll():
+                if self.error is not None:
+                    raise PeerRegistrationError(
+                        f"{self.error} Retry the request and see context worker logs."
+                    )
+            if isinstance(self._outcome, Exception):
+                raise self._outcome
+            assert self._outcome is not None
+            return self._outcome
+        finally:
+            self.blocking = False
+
+    def poll(self) -> bool:
+        """Only a finished registration can vote, even if another caller drove it to completion."""
+        if self._outcome is not None:
+            return True
+        try:
+            self.error = next(self._steps)
+        except StopIteration as done:
+            self.error = None
+            self._outcome = done.value
+            return True
+        except Exception as exc:
+            # Even a transport or decoding failure must reach the symmetric vote.
+            self.error = str(exc)
+            self._outcome = exc
+            return True
+        return False
+
+
 class Receiver(ReceiverBase):
     # Set once this rank's KV pool fabric export is attached to its RankInfo (or not wanted).
     _fabric_export_done = True
@@ -4845,6 +4999,7 @@ class Receiver(ReceiverBase):
         self._rank_info_timeout_s = rank_info_timeout_s
         self._dealers = {}
         self._sender_ep_instance_map = {}
+        self._registrations: dict[str, RankInfoRegistration] = {}
         # info_endpoint -> diagnostic message for peers that failed the
         # compatibility check. Requests targeting such a peer fail fast
         # without re-validating. Executor-thread-only access, no lock (same
@@ -4914,6 +5069,8 @@ class Receiver(ReceiverBase):
             ):
                 raise RuntimeError("Receiver refuses shutdown while transfer ownership is active")
             self._shutdown = True
+        for registration in list(self._registrations.values()):
+            registration.close()
         for dealer in self._dealers.values():
             try:
                 dealer.stop()
@@ -4950,7 +5107,7 @@ class Receiver(ReceiverBase):
         if getattr(self, "_ownership_poisoned", None) is None:
             self._ownership_poisoned = error
 
-    def setup_session(self, rx_session: RxSessionBase):
+    def setup_session(self, rx_session: RxSession):
         release_admission = None
         if getattr(rx_session, "_enforce_physical_ownership", False):
             release_admission = self._acquire_ownership_admission()
@@ -5052,13 +5209,13 @@ class Receiver(ReceiverBase):
             and params.schedule_style == DisaggScheduleStyle.CONTEXT_FIRST
         )
         try:
-            if protected_context_first:
-                info_endpoint = self._extract_info_endpoint(params)
+            info_endpoint = self._extract_info_endpoint(params) if protected_context_first else None
+            if info_endpoint is not None:
                 cached_error = self._context_first_incompatible_peers.get(info_endpoint)
                 if cached_error is not None:
                     raise PeerIncompatibleError(cached_error)
             peer_infos: RankInfo = self._get_sender_info(params)
-            if protected_context_first:
+            if info_endpoint is not None:
                 try:
                     validate_context_first_peer(self._registrar.self_rank_info, peer_infos)
                 except ValueError as error:
@@ -5099,6 +5256,7 @@ class Receiver(ReceiverBase):
         if sender_dp_rank is not None:
             # Normal path: ctx_dp_rank is known, send to overlapping ranks.
             peer_overlap = self._registrar.get_peer_overlap(peer_infos, sender_dp_rank)
+            task.expected_transfers = len(peer_overlap.ranks)
         else:
             # Gen-first with ADP: ctx_dp_rank unknown — broadcast REQUEST_DATA
             # to ALL ctx sender ranks so every DP group receives it.
@@ -5117,12 +5275,7 @@ class Receiver(ReceiverBase):
             )
             peer_overlap = type(dp0_overlap)(ranks=all_ranks)
 
-        # In gen-first ADP broadcast, peer_overlap contains the union of all DP
-        # groups, but expected_transfers should reflect per-DP-group count since
-        # only one DP group will actually process the context request.
-        if sender_dp_rank is not None:
-            task.expected_transfers = len(peer_overlap.ranks)
-        else:
+            # A single DP group serves the broadcast request.
             task.expected_transfers = len(dp0_overlap.ranks)
         session = self._get_session(task._unique_rid)
         if session is None:
@@ -5258,10 +5411,6 @@ class Receiver(ReceiverBase):
         sender = self._live_recovery_sender()
         return 0 if sender is None else sender._agent_generation
 
-    def _should_register_peer(self, params: DisaggregatedParams) -> bool:
-        endpoint = self._extract_info_endpoint(params)
-        return endpoint not in self._sender_ep_instance_map
-
     def _get_or_connect_dealer(self, endpoint: Optional[str]):
         if endpoint is None:
             raise ValueError("Receiver: peer endpoint is None; peer may not have registered yet")
@@ -5269,164 +5418,227 @@ class Receiver(ReceiverBase):
             self._dealers[endpoint] = ZMQMessenger(mode="DEALER", endpoint=endpoint)
         return self._dealers[endpoint]
 
-    def _get_sender_info(self, params: DisaggregatedParams) -> RankInfo:
-        info_endpoint = self._extract_info_endpoint(params)
+    def _cached_sender_info(self, info_endpoint: str) -> RankInfo | None:
         cached_rejection = self._incompatible_peers.get(info_endpoint)
         if cached_rejection is not None:
             recheck_at, message = cached_rejection
             if time.monotonic() < recheck_at:
                 raise PeerIncompatibleError(message)
-        if self._should_register_peer(params):
-            logger.info(f"Registering peer in first request to endpoint '{info_endpoint}'")
-            messenger = ZMQMessenger(mode="DEALER", endpoint=info_endpoint)
-            deadline = time.monotonic() + self._rank_info_timeout_s
-            try:
-                messenger.send([MessageType.REQUEST_INSTANCE_INFO])
-                message = messenger.receive(
-                    timeout_ms=max(0, int((deadline - time.monotonic()) * 1000))
+        return self._sender_ep_instance_map.get(info_endpoint)
+
+    def begin_rank_info(self, params: DisaggregatedParams) -> RankInfoRegistration | None:
+        """Join a cold handshake, or return immediately for an already registered peer."""
+        endpoint = self._extract_info_endpoint(params)
+        if self._cached_sender_info(endpoint) is not None:
+            return None
+        return self._acquire_registration(endpoint)
+
+    def _acquire_registration(self, endpoint: str) -> RankInfoRegistration:
+        registration = self._registrations.get(endpoint)
+        if registration is None:
+            registration = RankInfoRegistration(self, endpoint)
+            self._registrations[endpoint] = registration
+        registration.acquire()
+        return registration
+
+    def drain_rank_info_replies(self) -> None:
+        """Progress abandoned registrations on the executor thread, without admission votes."""
+        if self._registrations:
+            for registration in list(self._registrations.values()):
+                registration.drain()
+
+    def _get_sender_info(self, params: DisaggregatedParams) -> RankInfo:
+        endpoint = self._extract_info_endpoint(params)
+        if previous := self._registrations.get(endpoint):
+            previous.drain()
+        cached = self._cached_sender_info(endpoint)
+        if cached is not None:
+            return cached
+        registration = self._acquire_registration(endpoint)
+        try:
+            return registration.wait()
+        finally:
+            registration.release()
+
+    def _register_sender(
+        self, info_endpoint: str, deadline: float, attempt: RankInfoRegistration
+    ) -> Generator[str | None, None, RankInfo]:
+        """Yield the failure observed so far while awaiting I/O, or block for direct callers."""
+
+        def receive_info() -> Generator[None, None, list[bytes]]:
+            while True:
+                remaining = deadline - time.monotonic()
+                try:
+                    return messenger.receive(
+                        timeout_ms=max(0, int(remaining * 1000)) if attempt.blocking else 0
+                    )
+                except TimeoutError:
+                    if attempt.blocking or remaining <= 0:
+                        raise
+                yield
+
+        logger.info(f"Registering peer in first request to endpoint '{info_endpoint}'")
+        messenger = ZMQMessenger(mode="DEALER", endpoint=info_endpoint)
+        try:
+            messenger.send([MessageType.REQUEST_INSTANCE_INFO])
+            message = yield from receive_info()
+            if message == [MessageType.AUTHENTICATION_ERROR]:
+                raise RankInfoAuthenticationError(
+                    "RankInfo authentication challenge unavailable: server is busy; retry the request"
                 )
+            if self._rank_info_auth_key is None:
+                if message and message[0] == MessageType.AUTHENTICATION_CHALLENGE:
+                    raise RankInfoAuthenticationError(
+                        "Context peer requires RankInfo authentication: configure the same "
+                        "internal_request_auth_key on communicating peers"
+                    )
+                if len(message) != 1:
+                    raise RankInfoAuthenticationError("Invalid unauthenticated RankInfo response")
+            else:
+                if (
+                    len(message) != 2
+                    or message[0] != MessageType.AUTHENTICATION_CHALLENGE
+                    or len(message[1]) != _RANK_INFO_NONCE_BYTES
+                ):
+                    raise RankInfoAuthenticationError(
+                        "Invalid RankInfo authentication challenge: both peers must enable "
+                        "authentication with matching internal_request_auth_key values and "
+                        "use compatible versions"
+                    )
+                nonce = message[1]
+                messenger.send(
+                    [
+                        MessageType.REQUEST_INSTANCE_INFO,
+                        nonce,
+                        _rank_info_auth_tag(self._rank_info_auth_key, info_endpoint, nonce),
+                    ]
+                )
+                message = yield from receive_info()
                 if message == [MessageType.AUTHENTICATION_ERROR]:
                     raise RankInfoAuthenticationError(
-                        "RankInfo authentication challenge unavailable: server is busy; retry the request"
+                        "RankInfo authentication failed: challenge expired or proof rejected; "
+                        "retry the request and verify matching internal_request_auth_key values"
                     )
-                if self._rank_info_auth_key is None:
-                    if message and message[0] == MessageType.AUTHENTICATION_CHALLENGE:
-                        raise RankInfoAuthenticationError(
-                            "Context peer requires RankInfo authentication: configure the same "
-                            "internal_request_auth_key on communicating peers"
-                        )
-                    if len(message) != 1:
-                        raise RankInfoAuthenticationError(
-                            "Invalid unauthenticated RankInfo response"
-                        )
-                else:
-                    if (
-                        len(message) != 2
-                        or message[0] != MessageType.AUTHENTICATION_CHALLENGE
-                        or len(message[1]) != _RANK_INFO_NONCE_BYTES
-                    ):
-                        raise RankInfoAuthenticationError(
-                            "Invalid RankInfo authentication challenge: both peers must enable "
-                            "authentication with matching internal_request_auth_key values and "
-                            "use compatible versions"
-                        )
-                    nonce = message[1]
-                    messenger.send(
-                        [
-                            MessageType.REQUEST_INSTANCE_INFO,
-                            nonce,
-                            _rank_info_auth_tag(self._rank_info_auth_key, info_endpoint, nonce),
-                        ]
-                    )
-                    message = messenger.receive(
-                        timeout_ms=max(0, int((deadline - time.monotonic()) * 1000))
-                    )
-                    if message == [MessageType.AUTHENTICATION_ERROR]:
-                        raise RankInfoAuthenticationError(
-                            "RankInfo authentication failed: challenge expired or proof rejected; "
-                            "retry the request and verify matching internal_request_auth_key values"
-                        )
-            except TimeoutError as error:
-                raise RankInfoAuthenticationError(
-                    "RankInfo exchange timed out; retry the request and verify peer availability"
-                ) from error
-            finally:
-                messenger.stop()
+        except TimeoutError as error:
+            raise RankInfoAuthenticationError(
+                "RankInfo exchange timed out; retry the request and verify peer availability"
+            ) from error
+        finally:
+            messenger.stop()
 
-            # Peer compatibility gates: preflight CTX rank 0's RankInfo before
-            # opening dealers, then verify every CTX rank accepts
-            # REGISTER_RANK_INFO so an incompatible non-zero stage cannot slip
-            # into _sender_ep_instance_map.
-            def _record_incompatible(reason: object) -> PeerIncompatibleError:
-                msg = (
-                    f"context peer at '{info_endpoint}' is incompatible: {reason} "
-                    f"(rechecked on a request after {_PEER_INCOMPATIBILITY_RECHECK_S:g}s)"
+        # Peer compatibility gates: preflight CTX rank 0's RankInfo before
+        # opening dealers, then verify every CTX rank accepts
+        # REGISTER_RANK_INFO so an incompatible non-zero stage cannot slip
+        # into _sender_ep_instance_map.
+        def _record_incompatible(reason: object) -> PeerIncompatibleError:
+            msg = (
+                f"context peer at '{info_endpoint}' is incompatible: {reason} "
+                f"(rechecked on a request after {_PEER_INCOMPATIBILITY_RECHECK_S:g}s)"
+            )
+            recheck_at = time.monotonic() + _PEER_INCOMPATIBILITY_RECHECK_S
+            self._incompatible_peers[info_endpoint] = (recheck_at, msg)
+            return PeerIncompatibleError(msg)
+
+        try:
+            # from_bytes rejects a peer on another protocol version.
+            sender_info = RankInfo.from_bytes(message[0])
+            validate_protocol_version(sender_info)
+            self._registrar.validate_dkv_topology(sender_info)
+            self._registrar.validate_bounded_replay_compatible(sender_info)
+            self._registrar.validate_swa_scale_compatible(sender_info)
+            self._registrar.validate_cache_layout(sender_info)
+        except ValueError as e:
+            raise _record_incompatible(e) from e
+
+        self._ensure_fabric_export()
+        while True:
+            # Collect every old reply before resending on fresh connections, so CTX
+            # cannot apply an outstanding registration after its replacement.
+            with self._sessions_lock:
+                generation = self._local_agent_generation()
+                registration = self._registrar.self_rank_info.to_bytes()
+            pending_dealers: list[ZMQMessenger] = []
+            registration_error: str | None = None
+
+            def should_wait() -> bool:
+                return attempt.blocking and (
+                    registration_error is None or self._local_agent_generation() != generation
                 )
-                recheck_at = time.monotonic() + _PEER_INCOMPATIBILITY_RECHECK_S
-                self._incompatible_peers[info_endpoint] = (recheck_at, msg)
-                return PeerIncompatibleError(msg)
 
             try:
-                # from_bytes rejects a peer on another protocol version.
-                sender_info = RankInfo.from_bytes(message[0])
-                validate_protocol_version(sender_info)
-                self._registrar.validate_bounded_replay_compatible(sender_info)
-                self._registrar.validate_swa_scale_compatible(sender_info)
-                MambaPolicy.validate_peer_compatible(
-                    self._registrar.self_rank_info,
-                    sender_info,
-                    self._registrar.self_extractor.page_table,
-                    sender_info.page_table,
-                )
-                AttentionPolicy.validate_peer_compatible(
-                    self._registrar.self_extractor.page_table,
-                    sender_info.page_table,
-                )
-                self._registrar.validate_draft_layers_compatible(sender_info)
-                self._registrar.validate_view_head_geometry(sender_info)
-                # Replicated views, such as CSA2's SWA rows, which the head geometry check skips.
-                self._registrar.validate_replicated_region_sizes(sender_info)
-            except ValueError as e:
-                raise _record_incompatible(e) from e
-
-            self._ensure_fabric_export()
-            while True:
-                # Agent recovery replaces the local descriptor and clears this cache under
-                # _sessions_lock; a registration that raced it is sent again.
-                with self._sessions_lock:
-                    generation = self._local_agent_generation()
-                    registration = self._registrar.self_rank_info.to_bytes()
-                pending_dealers: list[tuple[str, ZMQMessenger]] = []
-                try:
-                    for endpoint in sender_info.sender_endpoints:
-                        dealer = ZMQMessenger(mode="DEALER", endpoint=endpoint)
-                        pending_dealers.append((endpoint, dealer))
-                        dealer.send([MessageType.REGISTER_RANK_INFO, registration])
-                    for endpoint, dealer in pending_dealers:
-                        try:
-                            reply = dealer.receive(
-                                timeout_ms=max(0, int((deadline - time.monotonic()) * 1000))
-                            )
-                        except TimeoutError as error:
-                            raise PeerRegistrationError(
-                                f"Peer registration timed out for sender endpoint '{endpoint}'; "
-                                "retry the request and verify peer availability"
-                            ) from error
-                        if reply == [MessageType.REGISTER_RANK_INFO_ACK]:
-                            continue
-                        if reply == [MessageType.REGISTER_RANK_INFO_ERROR]:
-                            raise _record_incompatible(
-                                f"sender rank at '{endpoint}' rejected registration; "
-                                "see context worker logs"
-                            )
-                        if reply == [MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR]:
-                            raise PeerRegistrationError(
-                                f"Peer registration failed transiently on sender endpoint '{endpoint}': "
-                                "retry the request and see context worker logs"
-                            )
-                        raise PeerRegistrationError(
-                            f"Unexpected REGISTER_RANK_INFO reply from sender endpoint '{endpoint}'"
+                for endpoint in sender_info.sender_endpoints:
+                    dealer = ZMQMessenger(mode="DEALER", endpoint=endpoint)
+                    pending_dealers.append(dealer)
+                    dealer.send([MessageType.REGISTER_RANK_INFO, registration])
+                attempt.collecting = True
+                for response in receive_ready_replies(
+                    pending_dealers, deadline=deadline, blocking=should_wait
+                ):
+                    if response is None:
+                        yield (
+                            registration_error
+                            if self._local_agent_generation() == generation
+                            else None
                         )
-                finally:
-                    # Handshake dealers are ephemeral: closing them on every exit
-                    # keeps the long-lived request/cancel dealers in self._dealers
-                    # untouched on agent-recovery re-registration and prevents any
-                    # late reply from a failed attempt from poisoning retries.
-                    for endpoint, dealer in pending_dealers:
-                        try:
-                            dealer.stop()
-                        except Exception as e:
-                            logger.warning(
-                                f"Failed to stop registration dealer for endpoint '{endpoint}': {e}"
+                        continue
+                    endpoint, reply = response
+                    if reply == [MessageType.REGISTER_RANK_INFO_ACK]:
+                        continue
+                    if reply == [MessageType.REGISTER_RANK_INFO_ERROR]:
+                        with self._sessions_lock:
+                            if self._local_agent_generation() != generation:
+                                continue
+                            raise _record_incompatible(
+                                f"sender rank at '{endpoint}' rejected registration. "
+                                "See context worker logs."
                             )
-                with self._sessions_lock:
-                    if self._local_agent_generation() == generation:
-                        self._incompatible_peers.pop(info_endpoint, None)
-                        self._sender_ep_instance_map[info_endpoint] = sender_info
-                        return sender_info
-
-        else:
-            return self._sender_ep_instance_map[info_endpoint]
+                    if registration_error is not None:
+                        continue
+                    if reply == [MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR]:
+                        registration_error = (
+                            f"Peer registration failed transiently on sender endpoint '{endpoint}'."
+                        )
+                    else:
+                        registration_error = (
+                            f"Unexpected REGISTER_RANK_INFO reply from sender endpoint "
+                            f"'{endpoint}'."
+                        )
+            except TimeoutError as error:
+                prefix = f"{registration_error} " if registration_error else ""
+                raise PeerRegistrationError(
+                    f"{prefix}Peer registration timed out. {error}. "
+                    "Retry the request and verify peer availability."
+                ) from error
+            finally:
+                attempt.collecting = False
+                # Handshake dealers are ephemeral: closing them on every exit
+                # keeps the long-lived request/cancel dealers in self._dealers
+                # untouched on agent-recovery re-registration and prevents any
+                # late reply from a failed attempt from poisoning retries.
+                for dealer in pending_dealers:
+                    try:
+                        dealer.stop()
+                    except Exception as e:
+                        logger.warning(
+                            f"Failed to stop registration dealer for endpoint "
+                            f"'{dealer.endpoint}': {e}"
+                        )
+            with self._sessions_lock:
+                if self._local_agent_generation() != generation:
+                    if attempt.detached:
+                        raise PeerRegistrationError("Registration superseded by agent recovery.")
+                    if time.monotonic() >= deadline:
+                        raise PeerRegistrationError(
+                            "Peer registration timed out during agent recovery. Retry the request."
+                        )
+                    continue
+                if registration_error is not None:
+                    raise PeerRegistrationError(
+                        f"{registration_error} Retry the request and see context worker logs."
+                    )
+                self._incompatible_peers.pop(info_endpoint, None)
+                self._sender_ep_instance_map[info_endpoint] = sender_info
+                return sender_info
 
     def send_cancel_to_senders(
         self, unique_rid: int, sender_endpoints: set[str], *, nonblocking: bool = False
@@ -5686,6 +5898,8 @@ class Receiver(ReceiverBase):
 class RxSession(RxSessionBase):
     cancelled_by_peer: bool = False
     """Only meaningful once the session is CANCELLED."""
+
+    _failure_cancel_notified: bool
 
     def __init__(
         self,
@@ -6535,7 +6749,7 @@ class RxSession(RxSessionBase):
                 sent = self._receiver.send_cancel_to_senders(
                     self.disagg_request_id, sender_endpoints
                 )
-            if self._enforce_physical_ownership and sent:
+            if sent:
                 self._cancelled_sender_endpoints.update(sent)
         finally:
             self._publication_lock.release()
@@ -7097,6 +7311,13 @@ class TransferWorker:
     def prepare_rank_info(self, request: LlmRequest) -> None:
         """Authenticate and cache the context peer without publishing receive buffers."""
         self._receiver._get_sender_info(request.py_disaggregated_params)
+
+    def begin_rank_info(self, request: LlmRequest) -> RankInfoRegistration | None:
+        """Acquire the registration to poll and release before receive publication."""
+        return self._receiver.begin_rank_info(request.py_disaggregated_params)
+
+    def drain_rank_info_replies(self) -> None:
+        self._receiver.drain_rank_info_replies()
 
     def fail_receive_retirement(self, request_id: int, reason: str) -> None:
         """Contain a retained receive that cannot enroll in physical ownership.

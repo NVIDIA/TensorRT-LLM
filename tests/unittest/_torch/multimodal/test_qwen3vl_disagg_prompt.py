@@ -311,7 +311,7 @@ def test_external_embeddings_reuse_common_item_metadata(model):
     processor._tokenizer.assert_called_once_with(image + " and " + image, return_tensors="pt")
     assert result == [11, *([_IMAGE_TOKEN_ID] * 4), 12, *([_IMAGE_TOKEN_ID] * 9), 13]
     assert params.get_item_layout() == ((("image", 0), ("image", 1)), (4, 9))
-    assert params.multimodal_data["multimodal_embedding"] == embeddings
+    torch.testing.assert_close(params.multimodal_data["multimodal_embedding"], embeddings)
     assert params.multimodal_data["mrope_config"] is mrope_config
     assert params.multimodal_input.multimodal_positions == [1, 6]
     assert params.multimodal_input.multimodal_lengths == [4, 9]
@@ -881,7 +881,10 @@ def test_encoder_decoder_rejection_releases_each_export_once(monkeypatch, source
     llm = object.__new__(BaseLLM)
     llm._encode_only = False
     llm.args = SimpleNamespace(
-        mm_encoder_only=False, return_perf_metrics=False, multimodal_config=None
+        mm_encoder_only=False,
+        disable_mm_encoder=False,
+        return_perf_metrics=False,
+        multimodal_config=None,
     )
     llm.input_processor = SimpleNamespace(requires_encoder_features=failure == "missing_features")
     llm._executor = Mock()
@@ -1000,7 +1003,10 @@ def test_batched_generate_isolates_scalar_disaggregated_params_and_rejects_share
     llm._encode_only = False
     llm.tokenizer = None
     llm.args = SimpleNamespace(
-        mm_encoder_only=False, return_perf_metrics=False, multimodal_config=None
+        mm_encoder_only=False,
+        disable_mm_encoder=False,
+        return_perf_metrics=False,
+        multimodal_config=None,
     )
     llm.input_processor = processor
     llm._is_encoder_decoder_model = Mock(return_value=False)
