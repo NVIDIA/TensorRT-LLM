@@ -1461,6 +1461,61 @@ def test_failed_process_group_vote_storage_still_reports_failure(monkeypatch):
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("outcome", ["no_memory", "refused", "transport", "rollback"])
+def test_tp2_allreduce_caches_only_agreed_fallback(monkeypatch, outcome):
+    from tensorrt_llm._torch.custom_ops import torch_custom_ops
+    from tensorrt_llm._torch.distributed import ll_exchange, ops
+    from tensorrt_llm._torch.distributed.tp2_allreduce import Tp2AllReduceNorm
+
+    mapping = Mapping(world_size=2, rank=0, tp_size=2)
+    attrs = dict(
+        allreduce_tp2_fused_norm=True, allreduce_hidden_size=4096, allreduce_max_num_tokens=2048
+    )
+    monkeypatch.setattr(ops, "get_model_extra_attrs", lambda: attrs)
+    monkeypatch.setattr(torch_custom_ops, "AllReduceRunner", SimpleNamespace())
+    monkeypatch.setattr(ops, "mpi_disabled", lambda: False)
+    monkeypatch.setattr(ops, "get_allreduce_workspace", lambda mapping: None)
+    monkeypatch.setattr(ops.AllReduce, "tp2_fused_norm_kernels", {})
+    monkeypatch.setattr(Tp2AllReduceNorm, "is_supported", Mock(return_value=True))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda dev: SimpleNamespace(multi_processor_count=1)
+    )
+
+    # The owner reports rank zero on a clean rollback after a local allocation failure.
+    error = MemoryError("control buffer")
+    monkeypatch.setattr(torch, "zeros", Mock(side_effect=error))
+    confirm = Mock(return_value=0)
+    buffers = SimpleNamespace(owner=SimpleNamespace(confirm=confirm))
+    create = Mock(return_value=None if outcome == "no_memory" else buffers)
+    monkeypatch.setattr(ll_exchange._PeerBuffers, "create", create)
+    expected = None
+    if outcome == "transport":
+        expected = mnnvl.MnnvlCollectiveError("exchange")
+        create.side_effect = expected
+    elif outcome == "rollback":
+        expected = mnnvl.MnnvlRollbackError("release")
+        confirm.side_effect = expected
+
+    def build():
+        return ops.AllReduce(mapping, ops.AllReduceStrategy.TWOSHOT, torch.bfloat16)
+
+    if expected is not None:
+        with pytest.raises(type(expected)) as exc:
+            build()
+        assert exc.value is expected
+        assert not ops.AllReduce.tp2_fused_norm_kernels
+    else:
+        assert build().tp2_allreduce is None
+        assert build().tp2_allreduce is None
+    create.assert_called_once()
+    if outcome in ("refused", "rollback"):
+        confirm.assert_called_once_with(error)
+    else:
+        confirm.assert_not_called()
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("rollback", [False, True])
 def test_tp_exchange_never_caches_a_failed_collective(monkeypatch, rollback):
     from tensorrt_llm import _utils
