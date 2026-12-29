@@ -85,7 +85,7 @@ def _core(log):
     core._pre_mix0 = None
     core.ll_gather, core.encoder_replay_enabled = None, True
     core._plans_stream = None
-    core._engram_launch = lambda engram, step, ids: {}
+    core._engram_launch = lambda engram, step, ids, ctx: {}
     core._engram_hash = lambda step, ids: None
     core._close = lambda st: ("closed", st)
     return core

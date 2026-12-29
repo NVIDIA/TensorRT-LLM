@@ -307,6 +307,8 @@ _ENGRAM_SECOND_AT = 4
 _WKV_WHOLE_LOWM_BYTES = 20 << 20  # 20 MiB
 # SM103 LL decode: loop index that issues the second Engram layer's projection, once the first layers are queued.
 _ENGRAM_STAGGER_AT = 3
+# SM103 LL decode: the layer whose indexer full-logits launch that projection forks after (the first index source).
+_ENGRAM_STAGGER_AFTER_LOGITS_OF = 2
 # The rows of an LL decode step: one request's token and its five drafts.
 _LL_ROWS = 6
 # The TP16 LL head's 16-rank gather: room for six rows of a half shard (8080 BF16 columns).
@@ -2341,7 +2343,7 @@ class ModelingV2Core(DecoderModel):
         embeds, image = kwargs.get("inputs_embeds"), kwargs.get("image_mask")
         x, pre_mix, prologue_done, entry = self._prologue(step, input_ids, embeds)
         engram = _EngramStep(None, {}, self.ll_gather)
-        projections = self._engram_launch(engram, step, input_ids)
+        projections = self._engram_launch(engram, step, input_ids, ctx)
         if engram.ids is None:  # the Engram layers look up in place: hashed here
             engram.ids = self._engram_hash(step, input_ids)
         if (
@@ -2565,7 +2567,9 @@ class ModelingV2Core(DecoderModel):
             input_ids, step.hash_positions, self.req_slot[step.tok_req].long(), self.hist
         )
 
-    def _engram_launch(self, engram: "_EngramStep", step: "_Step", input_ids: torch.Tensor) -> dict:
+    def _engram_launch(
+        self, engram: "_EngramStep", step: "_Step", input_ids: torch.Tensor, ctx: StepCtx
+    ) -> dict:
         """Decode sizes, as the engine's decode graph: the n-gram hash and both Engram layers' table lookups run now on
         the Engram stream (the engine hashes ahead of the graph; here the hash leaves the main stream's chain to the
         embedding); each projection (gather the head shards, project this rank's WKV columns) is issued ahead of its
@@ -2618,7 +2622,7 @@ class ModelingV2Core(DecoderModel):
             and n == self._engram_stagger_rows
             and _engram_side_gather_takes(engram.gather, n, looked)
         ):
-            return self._engram_staggered(engram, looked, stream)
+            return self._engram_staggered(engram, looked, stream, ctx)
 
         def project():
             # As the built-in sm_103 decode graph (`_precompute_engram_kv_pair`): one peer-memory gather of both
@@ -2688,10 +2692,21 @@ class ModelingV2Core(DecoderModel):
         return {_ENGRAM_PROJECT_AT: [project_first], _ENGRAM_SECOND_AT: [project_second]}
 
     @staticmethod
-    def _engram_staggered(engram: "_EngramStep", looked, stream) -> dict:
+    def _engram_staggered(engram: "_EngramStep", looked, stream, ctx: StepCtx) -> dict:
         """Both lookups gathered on the Engram stream, then each layer's whole WKV shard projected and gathered there:
-        the first before loop 0, the second at `_ENGRAM_STAGGER_AT`, behind the model stream's launches so far."""
+        the first before loop 0, the second at `_ENGRAM_STAGGER_AT`, forked right after layer
+        `_ENGRAM_STAGGER_AFTER_LOGITS_OF`'s indexer full-logits launch, else behind the model stream's launches
+        so far."""
         gather = engram.gather
+        logits_done, forked = torch.cuda.Event(), False
+
+        def after_logits() -> None:
+            nonlocal forked
+            logits_done.record()
+            forked = True
+
+        # The projection then overlaps that layer's top-k and sparse decode instead of its MoE boundary.
+        ctx.cache[("after_logits", _ENGRAM_STAGGER_AFTER_LOGITS_OF)] = after_logits
         # One stream keeps the group's gathers in one order on every rank.
         with torch.cuda.stream(stream):
             heads = engram_ll_allgather_pair(
@@ -2707,7 +2722,14 @@ class ModelingV2Core(DecoderModel):
         def publish(index: int) -> None:
             idx, e, _ = looked[index]
             cur = torch.cuda.current_stream()
-            if index:
+            if index and forked:
+                stream.wait_event(logits_done)
+                logger.info_once(
+                    "SM103 captured the second Engram projection after layer "
+                    f"{_ENGRAM_STAGGER_AFTER_LOGITS_OF}'s indexer full logits",
+                    key="v41_engram_after_logits",
+                )
+            elif index:
                 stream.wait_stream(cur)
             with torch.cuda.stream(stream):
                 kv = engram_ll_allgather(

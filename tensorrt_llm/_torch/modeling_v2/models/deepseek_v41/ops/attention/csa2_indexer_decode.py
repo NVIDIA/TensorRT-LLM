@@ -12,7 +12,7 @@ row-tiled form for context chunks.
 from __future__ import annotations
 
 import functools
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple
 
 import torch
 
@@ -636,7 +636,8 @@ class Csa2IndexerTopkDecode(OpWrapper):
     `reindex_warp_counts` (the caller's load-time choice): a consumer's SM103 one-launch select of six rows counts its
     keys with warp votes (`consume_candidates`' `warp_counts`); the same picks. `short_owner_scan` (the caller's
     load-time choice): the deterministic folded selection of those SM103 six rows (ratio 1 or 2) takes the shorter
-    owner scan of the self-sampling engine where it is compiled; the same picks.
+    owner scan of the self-sampling engine where it is compiled; the same picks. `after_logits` is called right after
+    the full-logits kernel's launch (the caller's fork point on this stream), not otherwise.
 
     `deterministic` (identical attention replicas): the GVR engine's deterministic build and, where an exact radix
     kernel would select, `stable_topk_`, so two replicas holding the same scores pick the same keys.
@@ -779,6 +780,7 @@ class Csa2IndexerTopkDecode(OpWrapper):
         full_logits_early_loads: bool = False,
         reindex_warp_counts: bool = False,
         short_owner_scan: bool = False,
+        after_logits: Optional[Callable[[], None]] = None,
     ) -> tuple:
         from tensorrt_llm import deep_gemm  # noqa: F401  (availability)
 
@@ -881,6 +883,8 @@ class Csa2IndexerTopkDecode(OpWrapper):
             )
             if logits is not None:
                 masked_blocks, mask_unmapped = None, False
+                if after_logits is not None:
+                    after_logits()
         if full_logits_required and logits is None:
             # the caller's store released this launch from its own dependency wait on, which is safe only in front of
             # the full-logits kernel (before its wait it reads only earlier grids' rows; it releases after its wait)
@@ -1089,6 +1093,7 @@ class Csa2IndexerTopkDecode(OpWrapper):
         full_logits_early_loads: bool = False,
         reindex_warp_counts: bool = False,
         short_owner_scan: bool = False,
+        after_logits: Optional[Callable[[], None]] = None,
     ):
         """The dense per-request oracle `csa2_indexer_topk` (segments rebuilt from `rid` on the host).
 
@@ -1158,6 +1163,7 @@ class Csa2IndexerTopkDecode(OpWrapper):
         full_logits_early_loads: bool = False,
         reindex_warp_counts: bool = False,
         short_owner_scan: bool = False,
+        after_logits: Optional[Callable[[], None]] = None,
     ) -> None:
         _is_valid_queries(
             q, w, pos, rid, index_pool, table, ratio, topk, bf16_weights=cand_in is not None

@@ -937,6 +937,7 @@ class _Attention(nn.Module):
                 masked_blocks=None if self.uses_cands else ctx.cache.get(("masked", o)),
                 deterministic=self.deterministic_select,
                 full_logits_required=full_logits_required,
+                after_logits=ctx.cache.pop(("after_logits", self.layer), None),
                 full_logits_early_loads=early_loads,
                 full_logits_evict_first=self.full_logits_evict_first,
                 full_logits_holes=(
