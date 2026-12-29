@@ -32,7 +32,12 @@ from tensorrt_llm._torch.disaggregation.native.auxiliary import (
     AuxBufferMeta,
     build_aux_transfer_layout,
 )
-from tensorrt_llm._torch.disaggregation.native.transfer import Sender, TransferWorker, WriteMeta
+from tensorrt_llm._torch.disaggregation.native.transfer import (
+    RecvReqInfo,
+    Sender,
+    TransferWorker,
+    WriteMeta,
+)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -72,11 +77,13 @@ def _build_aux_write_meta(
     registrar.get_aux_transfer_layout.return_value = None
     sender = SimpleNamespace(_registrar=registrar)
     task = SimpleNamespace(_perf_timer=None, _slot=src_slot, _unique_rid=7)
-    req_info = SimpleNamespace(
+    req_info = RecvReqInfo(
+        sender_req_id=7,
         instance_name="peer",
         instance_rank=1,
-        aux_slot=dst_slot,
+        block_ids_per_layer_groups=[],
         unique_rid=7,
+        aux_slot=dst_slot,
         kv_result_report_token=b"report-token-123",
     )
     return Sender._build_aux_write_meta(sender, task, req_info), registrar
