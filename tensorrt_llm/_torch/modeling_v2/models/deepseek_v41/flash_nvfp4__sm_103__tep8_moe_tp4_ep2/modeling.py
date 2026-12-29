@@ -305,6 +305,8 @@ _ENGRAM_STAGGER_AT = 3
 _LL_ROWS = 6
 _RING = ENGRAM_RING  # positions of history per slot (the family's ring)
 _MAX_REQS = 4096
+# `on_step` writes up to this many values (rows and look-back seeds) by fills on a one-request generation server
+_FILL_SEEDS = 4
 _UNIFORM_ROWS, _UNIFORM_MAX_L = (
     4096,
     16,
@@ -1743,6 +1745,9 @@ class ModelingV2Core(DecoderModel):
         self._recovery = None  # this step's Encoder recovery `(hist_end, floor)` per request (`csa2_encoder_recovery`)
         self._recovery_logged = False
         self._staging = {}  # pinned host staging of `on_step`'s uploads (`copy_host_to_device`)
+        # A one-request generation server's host copy of the Engram token map (`post_load`): `on_step` writes a joining
+        # request's row and look-back seeds by fills (`_fill_seeds`)
+        self._host_token_map: Optional[np.ndarray] = None
         self._fwd_stream: Optional[torch.cuda.Stream] = (
             None  # the stream the forward runs on (set by the first forward)
         )
@@ -1954,6 +1959,8 @@ class ModelingV2Core(DecoderModel):
             )
         )
         self.engram_hash = EngramHash(self.cfg, self.checkpoint_dir, torch.device("cuda"))
+        if self.sm103 and self.single_request_generation:
+            self._host_token_map = self.engram_hash.token_map.cpu().numpy()
         dev = torch.device("cuda")
         c = self.cfg
         rs = c.rope_scaling
@@ -2064,10 +2071,14 @@ class ModelingV2Core(DecoderModel):
                     seed_tok.append(int(toks[k]))
             slots.append(s)
         dev = self.hist.device
+        n, k = max(len(slots), self._prev_reqs), len(seed_slot)
+        if self._host_token_map is not None and n + k <= _FILL_SEEDS:
+            self._fill_seeds(n, slots, seed_slot, seed_pos, seed_tok)
+            self._prev_reqs = len(slots)
+            return
         # One upload through reused pinned staging (the engine's `copy_host_to_device`, as its engram history seeds and
         # rows are uploaded), not a fresh pinned tensor per copy: the rows' slots, then a churn step's seeds (flat ring
         # index, token id).
-        n, k = max(len(slots), self._prev_reqs), len(seed_slot)
         host = np.full(n + 2 * k, self.engram_slots.dummy, dtype=np.int64)
         host[: len(slots)] = slots
         if k:
@@ -2083,6 +2094,15 @@ class ModelingV2Core(DecoderModel):
                 0, buf[n : n + k], self.engram_hash.token_map[buf[n + k :]].to(self.hist.dtype)
             )
         self._prev_reqs = len(slots)
+
+    def _fill_seeds(self, n, slots, seed_slot, seed_pos, seed_tok) -> None:
+        """`on_step`'s writes of the rows' slots and the seeds' compressed ids (mapped on the host) as fills of single
+        entries, which take the values as kernel arguments."""
+        dummy = self.engram_slots.dummy
+        for row in range(n):
+            self.req_slot[row : row + 1].fill_(slots[row] if row < len(slots) else dummy)
+        for slot, pos, token in zip(seed_slot, seed_pos, seed_tok):
+            self.hist[slot, pos : pos + 1].fill_(int(self._host_token_map[token]))
 
     # ---- forward -------------------------------------------------------------------
     def _select_target(self, step: "_Step", attn_metadata) -> "PrefillTarget | DecodeTarget":

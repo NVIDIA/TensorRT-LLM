@@ -232,6 +232,7 @@ def test_on_step_seeds_the_look_back_before_the_replay_start(target):
         engram_slots=EngramHistorySlots(mod._RING, -7, mod._MAX_REQS, DEV),
         cfg=NS(engram_max_ngram_size=3), _prev_reqs=0, _prev_ids=None, _staging={},
         engram_hash=NS(token_map=torch.arange(vocab, device=DEV, dtype=torch.int64) * 3),
+        _host_token_map=None,
     )  # fmt: skip
     tokens = [(7 * i + 1) % vocab for i in range(64)]
     ranges = []
