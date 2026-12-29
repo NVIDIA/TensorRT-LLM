@@ -257,3 +257,32 @@ def test_release_waits_for_the_device_only_when_enabled_under_overlap_without_at
     monkeypatch.setattr(f"{cuda}.synchronize", synchronize)
     executor._wait_device_before_release(SimpleNamespace(is_dummy_request=False))
     assert synchronize.called is waits
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_release_waits_for_the_device_before_it_frees_the_request(monkeypatch, enabled):
+    executor = object.__new__(PyExecutor)
+    executor._fatal_error = None
+    executor._wait_device_on_release = enabled
+    executor.enable_attention_dp = False
+    executor.disable_overlap_scheduler = False
+    executor.kv_connector_manager = executor.model_engine = executor.draft_model_engine = None
+    executor._prefetched_request_ids = set()
+    executor._disagg_coordinator = Mock()
+    order = []
+    executor.sampler = Mock(release_request=lambda req: order.append("sampler"))
+    executor.resource_manager = Mock(free_resources=lambda req: order.append("resources"))
+    cuda = "tensorrt_llm._torch.pyexecutor.py_executor.torch.cuda"
+    monkeypatch.setattr(f"{cuda}.is_available", lambda: True)
+    monkeypatch.setattr(f"{cuda}.is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(f"{cuda}.synchronize", lambda: order.append("sync"))
+    request = SimpleNamespace(
+        py_request_resources_released=False,
+        request_id=1,
+        py_request_id=1,
+        is_dummy_request=False,
+        is_context_only_request=False,
+    )
+    executor._free_request_resources(request)
+    assert order == (["sync"] if enabled else []) + ["sampler", "resources"]
+    assert request.py_request_resources_released

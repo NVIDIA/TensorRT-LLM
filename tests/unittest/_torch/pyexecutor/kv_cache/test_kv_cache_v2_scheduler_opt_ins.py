@@ -122,6 +122,32 @@ def test_context_only_preemption_never_frees_pages_still_in_use(monkeypatch, pro
         mgr.preempt_request.assert_not_called()
 
 
+@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize("opted_in", [True, False])
+def test_a_failed_prepare_preempts_on_the_first_attempt(monkeypatch, opted_in, chunked):
+    """Without the retry gate, the failed prepare itself frees a started context-only victim and
+    ends the pass, for full and chunked context alike; not opted in, nothing is preempted."""
+    if opted_in:
+        _set_env(monkeypatch, TLLM_V2_CTX_ONLY_PREEMPTION=1)
+    mgr = make_kv_cache_manager(
+        prepare_context_fn=lambda req, reuse_limit=None: req.py_request_id != 0,
+        has_cache_tier_below_gpu=False,
+    )
+    extra = {"ctx_chunk_config": (None, 128)} if chunked else {}
+    sched = make_scheduler(mgr, max_num_tokens=1000, enable_recompute_pause=False, **extra)
+    requester = make_ctx_request(0, 100)
+    requester.is_context_only_request = True
+
+    reqs = [requester, _started(1, 128, context_only=True), make_ctx_request(2, 100)]
+    out = sched.schedule_request(reqs, set())
+
+    assert _victims(mgr) == ([1] if opted_in else [])
+    assert ids(out.recompute_paused_requests) == ([1] if opted_in else [])
+    # A preempting failure stops the pass, so request 2 does not take the freed pages; a chunked
+    # failure that does not preempt skips only the failed request.
+    assert sorted(ids(out.context_requests)) == ([1, 2] if chunked and not opted_in else [])
+
+
 @pytest.mark.parametrize(("opted_in", "held"), [(True, False), (False, False), (True, True)])
 def test_a_failed_prepare_preempts_on_a_context_worker(monkeypatch, opted_in, held):
     """A context-only first chunk whose prepare fails frees pages, or every slot can wait. The
