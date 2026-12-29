@@ -440,9 +440,7 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         if not state.load_async:
             return
 
-        # A request the chain cannot write back keeps its pool copies, as in
-        # the synchronous path.
-        transfers = RequestTransfers(request.request_id, keep_pool_copy=state.unmappable)
+        transfers = RequestTransfers(request.request_id)
         limit = min(
             len(state.chain.hashes),
             min((len(indices) for indices in block_ids_by_layer_group), default=0),

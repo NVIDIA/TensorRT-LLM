@@ -2404,7 +2404,10 @@ def _register_store_host_donor_late(py_executor: PyExecutor,
 
 
 def _share_egm_stop(donor: StoreHostDonor, dist: Distributed) -> None:
-    """Stop EGM lending on every rank of a node where any rank stopped it.
+    """Stop EGM lending on every rank of a node where an uncharged segment stopped a rank.
+
+    An uncharged segment stops lending only under an AUTO late size; with a
+    fixed one it is logged and lending goes on, and nothing is shared.
 
     Ranks on one node lend from one memory budget, so a segment the job
     cgroup missed on any of them makes the accounting of all of them unsafe.

@@ -914,12 +914,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self.wants_private_loop_stream = egm
         setup_error: Optional[BaseException] = None
         try:
-            if egm and egm_lending_stopped():
-                # The donor adopts nothing once lending stopped, so the node
-                # budget counts no segment for this rank.
-                store_bytes = 0
+            # The donor adopts nothing once lending stopped, so the node budget
+            # counts no segment for this rank; adoption below still runs, so
+            # the donor warns that the segment is not lent.
+            budget_bytes = 0 if egm and egm_lending_stopped() else store_bytes
             self._node_available_bytes = validate_node_budget(
-                dataclasses.replace(self._config, global_segment_size=store_bytes),
+                dataclasses.replace(self._config, global_segment_size=budget_bytes),
                 may_encode_pages=may_encode_pages,
                 chain_bytes_per_rank=self._chain_ring_bytes,
                 host_tier_bytes_per_rank=host_tier_bytes or 0,
@@ -1268,6 +1268,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 # Grouped puts name one group per key and build their config per call.
                 put_config=None if self._group_blocks else self._put_config,
             )
+            if self._group_blocks:
+                logger.warning(
+                    f"mooncake-store worker rank {self._rank}: host_tier_chain puts keep the "
+                    "store's defaults under group_blocks, so neither soft_pin_ttl_ms nor the "
+                    "eviction groups apply to the pages this server writes"
+                )
 
         logger.warning(
             f"mooncake-store worker rank {self._rank} registered layout: {addressing.describe()}"
@@ -2548,12 +2554,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     f"mooncake-store rank {self._rank} load thread {index} loaded "
                     f"{total_pages} pages for parked request {request_id}"
                 )
-                # Exclusive pool, as in `start_load_kv`: the pages are in GPU pages now. A failed load
-                # restarts its request, so only a complete one gives up its pool copies. Read once,
-                # since shutdown drops the chain before it stops this thread.
-                chain = self._chain
-                if chain is not None and chain.exclusive and not transfers.keep_pool_copy:
-                    chain.on_loaded(keys)
+                # An asynchronous load keeps its pool copies even under an
+                # exclusive pool: the parked request commits its pages only
+                # after its forward, and one cancelled before that leaves
+                # nothing in a tier to put them back.
         except Exception as exc:
             # The thread boundary: kept for the executor thread to raise.
             failed = True

@@ -139,8 +139,13 @@ def donate_segment(
     if manifest.protocol != "rdma":
         raise ValueError(
             f"mooncake-store: a donation needs an rdma pool, but {pool} uses "
-            f"{manifest.protocol!r}: a tcp segment is committed only when the pool "
-            "writes it, so the budget check cannot hold"
+            f"{manifest.protocol!r}: "
+            + (
+                "a standalone donor lends RDMA segments only"
+                if manifest.protocol == "nvlink"
+                else "a tcp segment is committed only when the pool writes it, so the "
+                "budget check cannot hold"
+            )
         )
     # A bare address declares nothing; another source for the same master can.
     for protocol, where in pool_declarations(
