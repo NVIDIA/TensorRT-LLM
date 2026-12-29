@@ -1,5 +1,5 @@
 diff --git a/mooncake-store/include/file_storage.h b/mooncake-store/include/file_storage.h
-index 6f5e3f71..044d3b7a 100644
+index 6eb7a1a7..cd4953c8 100644
 --- a/mooncake-store/include/file_storage.h
 +++ b/mooncake-store/include/file_storage.h
 @@ -1,6 +1,9 @@
@@ -12,12 +12,11 @@ index 6f5e3f71..044d3b7a 100644
  #include <optional>
  #include <unordered_set>
  #include "ssd_restore_cache.h"
-@@ -88,6 +91,12 @@ class FileStorage {
+@@ -88,6 +91,11 @@ class FileStorage {
          return pinned_restore_arena_allocator_ != nullptr;
      }
  
-+    // [PAR] The segment promotions at restore prefer (this client's DRAM
-+    // segment); set by RealClient after construction.
++    // [PAR] This client's DRAM segment, preferred by promotions at restore.
 +    void SetPromotionPreferredSegment(const std::string& segment) {
 +        par_preferred_segment_ = segment;
 +    }
@@ -25,24 +24,19 @@ index 6f5e3f71..044d3b7a 100644
      // Allocate request-scoped staging from the fixed-capacity accelerator-
      // pinned restore arena. The returned handle releases its sub-allocation
      // back to the arena; FileStorage retains ownership of the backing memory.
-@@ -336,6 +345,57 @@ class FileStorage {
+@@ -338,6 +346,50 @@ class FileStorage {
      std::atomic<bool> promotion_running_{false};
      std::thread promotion_thread_;
  
-+    // [PAR] Promote at restore. ReleaseBuffer (the reader's transfer from
-+    // this owner's staging is done) hands the just-served SSD pages to a
-+    // small worker that copies them, from the staging bytes it already
-+    // holds, into a DRAM replica, preferably on this client's own segment
-+    // (the master places it elsewhere when that segment has no room):
-+    // RegisterPrefetchTask + PromotionAllocStart + PromotionWrite +
-+    // NotifyPromotionSuccess. No second SSD read, no promotion mailbox, no
-+    // offload-path work. Bounded: a full queue or an item older than
-+    // par_max_age_ is dropped; a full staging drops the queue first.
-+    // Off by default: MOONCAKE_PROMOTE_AT_RESTORE=1 turns it on. A queued
-+    // page is promoted by key, so turn it on only for stores whose keys
-+    // always name the same bytes (content-addressed keys, as a KV cache
-+    // uses): a key removed and rewritten while its page waits here would
-+    // get the earlier bytes.
++    // [PAR] Promote at restore. ReleaseBuffer hands the just-served SSD
++    // pages to a small worker that copies them from the staging into a DRAM
++    // replica, preferably on this client's own segment (RegisterPrefetchTask
++    // + PromotionAllocStart + PromotionWrite + NotifyPromotionSuccess); no
++    // second SSD read. A full queue or an item older than par_max_age_ is
++    // dropped; a full staging drops the queue first. Off by default:
++    // MOONCAKE_PROMOTE_AT_RESTORE=1. Pages are promoted by key, so use it
++    // only with content-addressed keys (a KV cache): a key rewritten while
++    // its page waits would get the earlier bytes.
 +    struct ParItem {
 +        std::shared_ptr<AllocatedBatch> batch;  // keeps the staging bytes
 +        std::string storage_key;
@@ -51,16 +45,14 @@ index 6f5e3f71..044d3b7a 100644
 +        std::chrono::steady_clock::time_point t;
 +    };
 +    bool par_enabled_ = false;
-+    // Staging of promotion writes that failed while possibly still in
-+    // flight, with the failure time; held for the master's default
-+    // put-start release timeout, after which the master also reclaims the
-+    // destination (guarded by par_mu_).
++    // Staging of failed, possibly in-flight promotion writes and the failure
++    // time; held for the master's default put-start timeout (par_mu_).
 +    std::deque<std::pair<std::chrono::steady_clock::time_point,
 +                         std::shared_ptr<AllocatedBatch>>>
 +        par_unsettled_batches_;
 +    static constexpr size_t kParMaxUnsettledBatches = 16;
-+    // This client's DRAM segment, the segment promotions at restore prefer.
-+    std::string par_preferred_segment_;
++    size_t par_inflight_ = 0;  // running promotions (may become unsettled)
++    std::string par_preferred_segment_;  // see SetPromotionPreferredSegment
 +    size_t par_max_queue_ = 4096;
 +    int par_threads_n_ = 2;
 +    std::chrono::milliseconds par_max_age_{1000};
@@ -84,7 +76,7 @@ index 6f5e3f71..044d3b7a 100644
       * @brief Partition drained-but-unbucketed offload tasks into NACKs vs
       * carries (pure function; extracted for direct unit testing).
 diff --git a/mooncake-store/src/file_storage.cpp b/mooncake-store/src/file_storage.cpp
-index 07251749..64b058c5 100644
+index a050ba93..8366d426 100644
 --- a/mooncake-store/src/file_storage.cpp
 +++ b/mooncake-store/src/file_storage.cpp
 @@ -143,6 +143,24 @@ FileStorage::FileStorage(const FileStorageConfig& config,
@@ -112,7 +104,7 @@ index 07251749..64b058c5 100644
      LOG(INFO) << "[SsdEff] promotion "
                << (promotion_inline_ ? "inline in offload heartbeat"
                                      : "on its own thread "
-@@ -195,6 +213,20 @@ FileStorage::~FileStorage() {
+@@ -195,6 +213,19 @@ FileStorage::~FileStorage() {
      if (promotion_thread_.joinable()) {
          promotion_thread_.join();
      }
@@ -122,8 +114,7 @@ index 07251749..64b058c5 100644
 +        if (t.joinable()) t.join();
 +    }
 +    par_threads_.clear();
-+    // Staging of uncertain promotion writes is retained like that of
-+    // uncertain remote fetches (below).
++    // Staging of uncertain promotion writes is retained like remote fetches'.
 +    for (auto& entry : par_unsettled_batches_) {
 +        unsettled_remote_batches_.push_back(std::move(entry.second));
 +    }
@@ -133,7 +124,7 @@ index 07251749..64b058c5 100644
      if (restore_cache_) restore_cache_->Clear();
      client_buffer_gc_running_ = false;
      if (client_buffer_gc_thread_.joinable()) {
-@@ -375,6 +407,12 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
+@@ -374,6 +405,12 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
          promotion_thread_ =
              std::thread(&FileStorage::PromotionThreadFunc, this);
      }
@@ -146,7 +137,7 @@ index 07251749..64b058c5 100644
      client_buffer_gc_running_.store(true);
      client_buffer_gc_thread_ =
          std::thread(&FileStorage::ClientBufferGCThreadFunc, this);
-@@ -1390,6 +1428,70 @@ tl::expected<void, ErrorCode> FileStorage::PromoteOneKeyFromLocalDisk(
+@@ -1391,6 +1428,68 @@ tl::expected<void, ErrorCode> FileStorage::PromoteOneKeyFromLocalDisk(
      return {};
  }
  
@@ -193,10 +184,8 @@ index 07251749..64b058c5 100644
 +        par_fail_.fetch_add(1, std::memory_order_relaxed);
 +        if (write_err == ErrorCode::TRANSFER_FAIL ||
 +            write_err == ErrorCode::INTERNAL_ERROR) {
-+            // The write may still be in flight (a timed-out transfer is not
-+            // drained): leave the destination replica to the master's
-+            // reaper instead of releasing it for reuse now, and keep the
-+            // staging bytes out of use for as long (see ParWorker).
++            // Possibly still in flight: leave the destination to the
++            // master's reaper and hold the staging as long (see ParWorker).
 +            guard.Dismiss();
 +            std::lock_guard<std::mutex> lk(par_mu_);
 +            par_unsettled_batches_.emplace_back(
@@ -217,7 +206,7 @@ index 07251749..64b058c5 100644
  tl::expected<void, ErrorCode> FileStorage::PrefetchKeys(
      const std::vector<std::string>& keys, const std::vector<int64_t>& sizes,
      bool* dram_pressure, PrefetchKeyCallback on_key_done,
-@@ -2001,6 +2103,11 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
+@@ -2024,6 +2123,11 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
              restore_cache_->Clear();
              alloc_result = allocator.allocate(alloc_size);
          }
@@ -229,8 +218,8 @@ index 07251749..64b058c5 100644
          if (!alloc_result) {
              return tl::make_unexpected(ErrorCode::BUFFER_OVERFLOW);
          }
-@@ -2087,9 +2194,99 @@ bool FileStorage::ReleaseBuffer(uint64_t batch_id) {
-                                    held);
+@@ -2111,9 +2215,109 @@ bool FileStorage::ReleaseBuffer(uint64_t batch_id) {
+                                    held, batch->read_stamp);
          }
      }
 +    if (par_enabled_) {
@@ -244,8 +233,7 @@ index 07251749..64b058c5 100644
 +    const int64_t now_ns = now.time_since_epoch().count();
 +    {
 +        std::lock_guard<std::mutex> lk(par_mu_);
-+        // Staging held for uncertain writes is bounded: past the limit no
-+        // new page is promoted until held staging is released.
++        // Held staging is bounded: no new page past the limit.
 +        if (par_unsettled_batches_.size() >= kParMaxUnsettledBatches) {
 +            par_drop_staging_.fetch_add(batch->slices.size(),
 +                                        std::memory_order_relaxed);
@@ -279,6 +267,7 @@ index 07251749..64b058c5 100644
 +void FileStorage::ParWorker() {
 +    while (true) {
 +        ParItem item;
++        bool skip = false;
 +        {
 +            std::unique_lock<std::mutex> lk(par_mu_);
 +            par_cv_.wait_for(lk, std::chrono::milliseconds(200), [this] {
@@ -299,11 +288,21 @@ index 07251749..64b058c5 100644
 +            }
 +            item = std::move(par_q_.front());
 +            par_q_.pop_front();
++            // Every running promotion may become unsettled too.
++            skip = par_unsettled_batches_.size() + par_inflight_ >=
++                   kParMaxUnsettledBatches;
++            par_inflight_ += skip ? 0 : 1;
 +        }
-+        if (std::chrono::steady_clock::now() - item.t > par_max_age_) {
-+            par_drop_age_.fetch_add(1, std::memory_order_relaxed);
++        if (skip) {
++            par_drop_staging_.fetch_add(1, std::memory_order_relaxed);
 +        } else {
-+            ParPromoteOne(item);
++            if (std::chrono::steady_clock::now() - item.t > par_max_age_) {
++                par_drop_age_.fetch_add(1, std::memory_order_relaxed);
++            } else {
++                ParPromoteOne(item);
++            }
++            std::lock_guard<std::mutex> lk(par_mu_);
++            --par_inflight_;
 +        }
 +        item.batch.reset();
 +        ParMaybeLog(false);
@@ -330,7 +329,7 @@ index 07251749..64b058c5 100644
      LOG(INFO) << "ReRegisterOffloadedObjects: starting ScanMeta to re-register "
                << "offloaded objects with master";
 diff --git a/mooncake-store/src/real_client.cpp b/mooncake-store/src/real_client.cpp
-index 3b1c266c..2b64c29c 100644
+index 3dea1bed..5030d007 100644
 --- a/mooncake-store/src/real_client.cpp
 +++ b/mooncake-store/src/real_client.cpp
 @@ -1632,6 +1632,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(

@@ -1,8 +1,8 @@
 diff --git a/mooncake-store/include/file_storage.h b/mooncake-store/include/file_storage.h
-index 1a7628d3..2a7dc04a 100644
+index 3ba14a04..ca9feed8 100644
 --- a/mooncake-store/include/file_storage.h
 +++ b/mooncake-store/include/file_storage.h
-@@ -288,7 +288,8 @@ class FileStorage {
+@@ -290,7 +290,8 @@ class FileStorage {
  
      tl::expected<void, ErrorCode> BatchQuerySegmentSlices(
          const std::vector<std::string>& keys, const std::string& tenant_id,
@@ -13,7 +13,7 @@ index 1a7628d3..2a7dc04a 100644
      tl::expected<void, ErrorCode> RegisterLocalMemory();
  
 diff --git a/mooncake-store/include/local_ssd/manager.h b/mooncake-store/include/local_ssd/manager.h
-index df6a5576..0ffe7b85 100644
+index df6a5576..6838627c 100644
 --- a/mooncake-store/include/local_ssd/manager.h
 +++ b/mooncake-store/include/local_ssd/manager.h
 @@ -35,6 +35,9 @@ class LocalSsdTaskMailbox {
@@ -26,25 +26,23 @@ index df6a5576..0ffe7b85 100644
     private:
      mutable Mutex mutex_;
      bool enable_offloading_ GUARDED_BY(mutex_);
-@@ -107,6 +110,17 @@ class LocalSsdManager {
+@@ -107,6 +110,15 @@ class LocalSsdManager {
  
      void Clear();
  
-+    // [ColdTier] A cold client keeps its LOCAL_DISK segment as an overflow
-+    // tier: the offload of a page in its DRAM segment goes to a hot client
-+    // first (MasterService::PushOffloadingQueue).
++    // [ColdTier] A cold client's LOCAL_DISK segment is overflow only: its
++    // DRAM pages offload to a hot client first (PushOffloadingQueue).
 +    void SetCold(const UUID& client_id, bool cold);
 +    bool IsCold(const UUID& client_id) const;
-+    // A hot client that accepts offloads and is below max_ratio of its SSD
-+    // capacity, picked with probability proportional to its free bytes
-+    // (seed in [0, 2^64) selects the point), so hot owners fill at an equal
-+    // pace. nullopt when every hot client is full or refusing.
++    // A hot client that accepts offloads and is below max_ratio of its SSD,
++    // picked with probability proportional to its free bytes (seed selects
++    // the point); nullopt when every hot client is full or refusing.
 +    std::optional<UUID> PickHotTarget(uint64_t seed, double max_ratio) const;
 +
     private:
      struct ClientRecord {
          explicit ClientRecord(bool enable_offloading)
-@@ -118,6 +132,7 @@ class LocalSsdManager {
+@@ -118,6 +130,7 @@ class LocalSsdManager {
          mutable Mutex stats_mutex;
          int64_t total_capacity_bytes GUARDED_BY(stats_mutex){0};
          std::atomic<int64_t> used_bytes{0};
@@ -70,7 +68,7 @@ index 4fc7e6f5..c71a2557 100644
                             int64_t ssd_total_capacity_bytes)
          -> tl::expected<void, ErrorCode>;
 diff --git a/mooncake-store/src/file_storage.cpp b/mooncake-store/src/file_storage.cpp
-index fb154d14..7e2eeef2 100644
+index 7dbdc30a..de86d84b 100644
 --- a/mooncake-store/src/file_storage.cpp
 +++ b/mooncake-store/src/file_storage.cpp
 @@ -208,6 +208,36 @@ FileStorage::~FileStorage() {
@@ -120,7 +118,7 @@ index fb154d14..7e2eeef2 100644
          if (!cap_result) {
              LOG(WARNING) << "ReportSsdCapacity failed (old Master?): "
                           << cap_result.error();
-@@ -544,6 +575,9 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
+@@ -546,6 +577,9 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
      // left waiting on the TTL reaper.
      std::optional<ErrorCode> abort_error;
  
@@ -130,7 +128,7 @@ index fb154d14..7e2eeef2 100644
      for (const auto& keys : buckets_keys) {
          for (const auto& k : keys) all_bucket_keys.insert(k);
          std::unordered_map<std::string, std::vector<Slice>> batch_object;
-@@ -565,7 +599,7 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
+@@ -567,7 +601,7 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
              std::unordered_map<std::string, std::vector<Slice>>
                  user_batch_object;
              [[maybe_unused]] auto query_result = BatchQuerySegmentSlices(
@@ -139,7 +137,7 @@ index fb154d14..7e2eeef2 100644
              // BatchQuerySegmentSlices is now best-effort: it always returns
              // OK. Keys present in user_batch_object go to batch_object; the
              // rest are reported as failed.
-@@ -994,7 +1028,8 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
+@@ -1003,7 +1037,8 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
                      // re-reporting it here avoids the 0 B display.
                      if (config_.total_size_limit > 0) {
                          auto cap_result = client_->ReportSsdCapacity(
@@ -149,7 +147,7 @@ index fb154d14..7e2eeef2 100644
                          if (!cap_result) {
                              LOG(WARNING)
                                  << "ReportSsdCapacity failed during "
-@@ -1590,13 +1625,20 @@ tl::expected<void, ErrorCode> FileStorage::BatchLoad(
+@@ -1599,13 +1634,20 @@ tl::expected<void, ErrorCode> FileStorage::BatchLoad(
  
  tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
      const std::vector<std::string>& keys, const std::string& tenant_id,
@@ -171,7 +169,7 @@ index fb154d14..7e2eeef2 100644
              for (const auto& descriptor :
                   batched_query_results[i].value().replicas) {
                  if (client_->IsReplicaOnLocalMemory(descriptor)) {
-@@ -1608,10 +1650,73 @@ tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
+@@ -1617,10 +1659,73 @@ tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
                      slices.emplace_back(Slice{
                          slice_ptr, memory_descriptor.buffer_descriptor.size_});
                      batched_slices.insert({keys[i], std::move(slices)});

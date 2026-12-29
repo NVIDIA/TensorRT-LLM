@@ -42,7 +42,7 @@ index 71752f84..63792dd5 100644
      // Dummy Client manage related members
      void dummy_client_monitor_func();
 diff --git a/mooncake-store/src/real_client.cpp b/mooncake-store/src/real_client.cpp
-index 5335f298..3b1c266c 100644
+index 5335f298..3dea1bed 100644
 --- a/mooncake-store/src/real_client.cpp
 +++ b/mooncake-store/src/real_client.cpp
 @@ -66,6 +66,9 @@
@@ -73,7 +73,7 @@ index 5335f298..3b1c266c 100644
  size_t DivideRoundUp(size_t value, size_t divisor) {
      return value / divisor + (value % divisor != 0);
  }
-@@ -8536,6 +8550,124 @@ RealClient::batch_get_into_multi_buffers_internal(
+@@ -8536,6 +8550,121 @@ RealClient::batch_get_into_multi_buffers_internal(
          return results;
      }
  
@@ -148,12 +148,9 @@ index 5335f298..3b1c266c 100644
 +                }
 +            }
 +        };
-+    // [ParallelOwners] Walk this call's SSD owners in parallel (one thread per owner)
-+    // and overlap them with the memory BatchGet below, instead of memory
-+    // first and then one owner after another. Same keys, bytes, owners and
-+    // destinations; only the order of the transfers changes.
-+    // Off by default: a thread per owner pays only when owners are slow
-+    // enough to overlap. MOONCAKE_GET_PARALLEL_OWNERS=1 turns it on.
++    // [ParallelOwners] Read this call's SSD owners in parallel (a thread each),
++    // overlapped with the memory BatchGet below; only the transfer order
++    // changes. Off by default: MOONCAKE_GET_PARALLEL_OWNERS=1 turns it on.
 +    std::vector<std::future<void>> owner_tasks;
 +    const bool parallel_owners =
 +        !offload_objects.empty() &&
@@ -198,7 +195,7 @@ index 5335f298..3b1c266c 100644
      // ---- Memory/NOF replica: existing BatchGet path ----
      if (!valid_operations.empty()) {
          std::vector<std::string> batch_keys;
-@@ -8588,76 +8720,12 @@ RealClient::batch_get_into_multi_buffers_internal(
+@@ -8588,76 +8717,12 @@ RealClient::batch_get_into_multi_buffers_internal(
  
      // ---- LOCAL_DISK / file-backed replica read paths ----
      if (!valid_local_disk_ops.empty()) {
@@ -280,19 +277,16 @@ index 5335f298..3b1c266c 100644
                  }
              }
  
-@@ -9034,7 +9102,25 @@ std::vector<Replica::Descriptor> RealClient::get_replica_desc(
+@@ -9034,7 +9099,22 @@ std::vector<Replica::Descriptor> RealClient::get_replica_desc(
  
  std::map<std::string, std::vector<Replica::Descriptor>>
  RealClient::batch_get_replica_desc(const std::vector<std::string> &keys) {
 -    auto query_results = client_->BatchQuery(keys);
-+    // [StoreT] This is a metadata lookup (callers use it as a placement hint
-+    // and re-resolve in the get). The lease-granting BatchQuery counts it as a
-+    // real read at the master: one more get + cache hit per key and a
-+    // promotion-on-hit candidate, so hint + get reach an admission threshold
-+    // of 2 inside one load. The read-only admin query returns the same
-+    // replica list with no lease, no promotion and no metrics. Off by
-+    // default (it matters only with promotion-on-hit admission):
-+    // MOONCAKE_REPLICA_DESC_READONLY=1 turns it on.
++    // [StoreT] A metadata lookup (a placement hint). BatchQuery would count
++    // it as a read (get, cache hit, promotion candidate), so hint + get reach
++    // an admission threshold of 2 in one load; the read-only admin query
++    // returns the same replicas with no lease, promotion or metrics. Off by
++    // default: MOONCAKE_REPLICA_DESC_READONLY=1 turns it on.
 +    const char *read_only_env = std::getenv("MOONCAKE_REPLICA_DESC_READONLY");
 +    const bool read_only =
 +        read_only_env != nullptr && std::string(read_only_env) == "1";

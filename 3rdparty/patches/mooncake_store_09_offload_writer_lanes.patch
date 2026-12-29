@@ -106,23 +106,19 @@ index 305b4f30..335f893a 100644
      void SetSecondChanceForTest(bool on) { second_chance_ = on; }
      bool SecondChanceEnabled() const { return second_chance_; }
 diff --git a/mooncake-store/src/offset_parallel_write.h b/mooncake-store/src/offset_parallel_write.h
-index 40e424c7..3eeeffc8 100644
+index 43f5a0da..7745b83a 100644
 --- a/mooncake-store/src/offset_parallel_write.h
 +++ b/mooncake-store/src/offset_parallel_write.h
-@@ -41,6 +41,33 @@ inline bool offset_serial_offload_requested() {
+@@ -42,6 +42,29 @@ inline bool offset_serial_offload_requested() {
      return !(v && std::strcmp(v, "0") == 0);
  }
  
-+// write lanes per SSD owner while offloads are serial (the default;
-+// MOONCAKE_OFFSET_SERIAL_OFFLOAD unset or 1). The serial loop writes one record at a time
-+// (CRC inline, unaligned head -> bounce copy, queue depth 1), ~1.4 GB/s per
-+// owner. N lanes run the parallel path above with N threads (caller + N-1)
-+// instead of kOffsetWriters: same allocation/eviction/commit order, same
-+// bytes at the same offsets, keys reported only after their write returned.
-+// Unset or unparsable -> kOffloadWritersDefault, the serial loop; a
-+// deployment opts into lanes with MOONCAKE_OFFLOAD_WRITERS=N. With
-+// SERIAL_OFFLOAD=0 the backend keeps kOffsetWriters lanes as before (this
-+// knob is not read).
++// write lanes per SSD owner while offloads are serial (the default).
++// The serial loop writes one record at a time (~1.4 GB/s per owner); N lanes
++// run the parallel path above with N threads (caller + N-1): same order, same
++// bytes and offsets, keys reported only after their write returned. Unset or
++// unparsable -> the serial loop; MOONCAKE_OFFLOAD_WRITERS=N opts in. With
++// SERIAL_OFFLOAD=0 the backend keeps kOffsetWriters lanes (knob not read).
 +inline constexpr size_t kOffloadWritersDefault = 1;
 +inline constexpr size_t kOffloadWritersMax = 16;
 +
@@ -144,7 +140,7 @@ index 40e424c7..3eeeffc8 100644
  // runs jobs, so RunAll never waits on an idle pool.
  class OffsetWriterPool {
 diff --git a/mooncake-store/src/storage_backend.cpp b/mooncake-store/src/storage_backend.cpp
-index caf17573..cc5e4cbf 100644
+index d58d526a..7918b29b 100644
 --- a/mooncake-store/src/storage_backend.cpp
 +++ b/mooncake-store/src/storage_backend.cpp
 @@ -3672,9 +3672,17 @@ OffsetAllocatorStorageBackend::OffsetAllocatorStorageBackend(
@@ -235,7 +231,7 @@ index caf17573..cc5e4cbf 100644
          // Commit in submission order (same order as the serial path).
          for (auto& pw : pending) {
              if (!pw.ok) continue;  // allocation released with `pending`
-@@ -5457,6 +5486,10 @@ tl::expected<int64_t, ErrorCode> OffsetAllocatorStorageBackend::BatchOffload(
+@@ -5463,6 +5492,10 @@ tl::expected<int64_t, ErrorCode> OffsetAllocatorStorageBackend::BatchOffload(
              iovs.push_back({slice.ptr, slice.size});
          }
  

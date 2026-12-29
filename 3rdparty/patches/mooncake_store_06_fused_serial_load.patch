@@ -1,24 +1,23 @@
 diff --git a/mooncake-store/src/offset_parallel_load.h b/mooncake-store/src/offset_parallel_load.h
-index 2c0a0d18..e3f032d5 100644
+index 2c0a0d18..48728607 100644
 --- a/mooncake-store/src/offset_parallel_load.h
 +++ b/mooncake-store/src/offset_parallel_load.h
-@@ -33,6 +33,11 @@ inline bool offset_serial_batchload_requested() {
+@@ -33,6 +33,10 @@ inline bool offset_serial_batchload_requested() {
      return !(v && std::strcmp(v, "0") == 0);
  }
  
-+// [SsdFuse] serial BatchLoad (the default): per page ONE submission of
-+// two reads, the aligned record head (header + key) into a thread-local scratch
-+// and the value straight into the destination, instead of three reads one
-+// after another (header bounce, key bounce, value). Same bytes, same checks.
++// [SsdFuse] serial BatchLoad (the default): per page ONE submission of two
++// reads (aligned head into a thread-local scratch, value into the destination)
++// instead of three reads in turn. Same bytes, same checks.
 +
  inline bool offset_load_aligned(uint64_t v) {
      return v % kOffsetLoadAlignment == 0;
  }
 diff --git a/mooncake-store/src/storage_backend.cpp b/mooncake-store/src/storage_backend.cpp
-index 846181a5..caf17573 100644
+index 59b5efe9..d58d526a 100644
 --- a/mooncake-store/src/storage_backend.cpp
 +++ b/mooncake-store/src/storage_backend.cpp
-@@ -5783,8 +5783,86 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::BatchLoad(
+@@ -5789,8 +5789,86 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::BatchLoad(
          }
          return {};
      }
