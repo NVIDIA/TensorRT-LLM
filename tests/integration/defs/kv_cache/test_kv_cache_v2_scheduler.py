@@ -14,6 +14,7 @@
 # limitations under the License.
 """Test the V2 scheduler with prefix reuse, eviction, LoRA and speculative decoding."""
 
+import json
 from collections.abc import Callable
 
 import pytest
@@ -22,6 +23,7 @@ from tensorrt_llm import LLM
 from tensorrt_llm._torch.peft.lora.config import LoraConfig
 from tensorrt_llm.executor import request as executor_request
 from tensorrt_llm.executor.utils import RequestError
+from tensorrt_llm.executor.worker import GenerationExecutorWorker
 from tensorrt_llm.llmapi import (
     CudaGraphConfig,
     KvCacheConfig,
@@ -122,8 +124,8 @@ _MTP_CUDA_GRAPH_CONFIG = CudaGraphConfig(batch_sizes=[1, 2, 4, 8, 16])
 # host_cache_size=32MB → 32 host blocks. Total = 96+32 = 128 blocks.
 # max_batch_size=12  → high concurrency.
 #
-# Non-chunked tests use EVICTION_PROMPTS_SHORT (~256 tokens = 8 blocks each).
-# 12 concurrent × 8 blocks = 96 = GPU pool, so any gen growth → eviction.
+# Non-chunked prompts use 10 blocks each. Nine fit in the GPU pool.
+# Each request needs 12 blocks after 64 decode tokens, so some requests must yield.
 # Chunked tests use EVICTION_PROMPT (~1189 tokens) where chunking creates
 # natural concurrency pressure with incremental block allocation.
 # ---------------------------------------------------------------------------
@@ -131,6 +133,36 @@ _EVICT_MAX_SEQ_LEN = 2048
 _EVICT_MAX_TOKENS = 3072
 _EVICT_HOST_CACHE_SIZE = 32 * 1024 * 1024  # 32 MiB
 _EVICT_MAX_BATCH_SIZE = 12
+
+
+def _llama_recall_batch(count: int) -> tuple[list[str], list[list[int]]]:
+    """Put a distinct code in the first chunk and ask for it in the last chunk."""
+    # HF Llama-3.2-1B greedy decoding repeats each token pair in both BF16 and FP32.
+    codes = [
+        ("gold star", [6761, 6917]),
+        ("blue sea", [6437, 9581]),
+        ("purple flower", [25977, 23153]),
+        ("tall tree", [16615, 5021]),
+        ("happy day", [6380, 1938]),
+        ("black cat", [3776, 8415]),
+        ("brown dog", [14198, 5679]),
+        ("pink rose", [18718, 16392]),
+        ("green light", [6307, 3177]),
+        ("red car", [2579, 1841]),
+        ("dark forest", [6453, 13952]),
+        ("open door", [1825, 6134]),
+        ("fresh air", [7878, 3805]),
+        ("yellow sun", [14071, 7160]),
+        ("mountain lion", [16700, 40132]),
+        ("orange juice", [19087, 23661]),
+    ]
+    assert 0 < count <= len(codes)
+    prompts = []
+    expected = []
+    for phrase, pair in codes[:count]:
+        prompts.append(f"Code:{(' ' + phrase) * 50}\n{_LONG_BLOCK * 4}\nCode:")
+        expected.append(pair * 32)
+    return prompts, expected
 
 
 def _check_batch(
@@ -215,7 +247,8 @@ def _run_eviction_test(
     enable_block_reuse: bool = False,
     enable_chunked_prefill: bool = False,
     max_num_tokens: int = 2048,
-) -> None:
+    check_stats: Callable[[LLM], None] | None = None,
+) -> list[RequestOutput]:
     """Exercise eviction with a limited GPU cache and a host tier."""
     kv_extra = dict(
         max_tokens=_EVICT_MAX_TOKENS,
@@ -235,7 +268,28 @@ def _run_eviction_test(
 
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
-        _run_v2(model_path, prompts, sampling_params, kv_extra=kv_extra, **llm_kwargs)
+        return _run_v2(
+            model_path,
+            prompts,
+            sampling_params,
+            kv_extra=kv_extra,
+            enable_iter_perf_stats=check_stats is not None,
+            check=check_stats,
+            **llm_kwargs,
+        )
+
+
+def _check_eviction_stats(llm: LLM) -> None:
+    # The single-process worker keeps iteration records in its local buffer.
+    worker = llm._executor
+    assert isinstance(worker, GenerationExecutorWorker)
+    stats = [json.loads(worker._stats_serializer(row)) for row in worker.fetch_stats()]
+    assert stats, "The worker did not report iteration statistics"
+    assert any(s.get("iterSuspendedRequests", 0) > 0 for s in stats)
+    assert any(s.get("iterResumedRequests", 0) > 0 for s in stats)
+    windows = [window for s in stats for window in (s.get("kvCacheIterationStats") or {}).values()]
+    assert any(w["iterOffloadBlocks"] > 0 for w in windows)
+    assert any(w["iterOnboardBlocks"] > 0 for w in windows)
 
 
 # ===========================================================================
@@ -303,24 +357,36 @@ class TestKVCacheV2Llama:
     def test_chunked_prefill(self):
         self._run([LONG_PROMPT], max_tokens=64, enable_chunked_prefill=True, max_num_tokens=128)
 
-    def test_chunked_prefill_multi_request(self):
-        self._run(
-            MEDIUM_PROMPTS,
+    def test_chunked_prefill_multi_request(self) -> None:
+        # Keep the last chunk inside the common suffix so the model must recall the code.
+        max_num_tokens = 192
+        prompts, expected = _llama_recall_batch(5)
+        outputs = self._run(
+            prompts,
             max_tokens=64,
             kv_extra={"enable_block_reuse": False},
             enable_chunked_prefill=True,
-            max_num_tokens=256,
+            max_num_tokens=max_num_tokens,
         )
+        common_suffix = outputs[0].prompt_token_ids[-max_num_tokens:]
+        for output, tokens in zip(outputs, expected, strict=True):
+            assert len(output.prompt_token_ids) - output.cached_tokens > max_num_tokens
+            assert output.prompt_token_ids[-max_num_tokens:] == common_suffix
+            assert list(output.outputs[0].token_ids) == tokens
 
     @pytest.mark.parametrize("use_cuda_graph", [True, False], ids=["cuda_graph", "no_cuda_graph"])
-    def test_eviction(self, use_cuda_graph):
+    def test_eviction(self, use_cuda_graph: bool) -> None:
         sampling_params = SamplingParams(max_tokens=64, temperature=0.0)
         if use_cuda_graph:
-            _run_eviction_test(
+            prompts, expected = _llama_recall_batch(16)
+            outputs = _run_eviction_test(
                 self.MODEL_PATH,
-                EVICTION_PROMPTS_SHORT,
+                prompts,
                 sampling_params,
+                check_stats=_check_eviction_stats,
             )
+            for output, tokens in zip(outputs, expected, strict=True):
+                assert list(output.outputs[0].token_ids) == tokens
         else:
             with pytest.MonkeyPatch.context() as mp:
                 mp.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
@@ -458,6 +524,10 @@ class TestKVCacheV2LoRA:
 
     MODEL_PATH = f"{llm_models_root()}/llama-models/llama-7b-hf"
     LORA_DIR = f"{llm_models_root()}/llama-models/luotuo-lora-7b-0.1"
+    # The topic number keeps the long prefixes distinct across requests.
+    TOPIC_PROMPTS = [
+        f"Topic {i}: {_LONG_BLOCK * 2}\n{prompt}\n" for i, prompt in enumerate(MEDIUM_PROMPTS[:3])
+    ]
     LORA_CONFIG = LoraConfig(
         lora_dir=[LORA_DIR],
         max_lora_rank=8,
@@ -495,7 +565,7 @@ class TestKVCacheV2LoRA:
     def test_lora_multi_adapter_v2(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
         sampling_params = SamplingParams(max_tokens=32, temperature=0.0)
-        prompts = SHORT_PROMPTS[:2]
+        prompts = self.TOPIC_PROMPTS[:2]
         with self._llm() as llm:
             adapted = _generate_at_scheduler_boundary(
                 llm,
@@ -506,21 +576,26 @@ class TestKVCacheV2LoRA:
             base = _generate_at_scheduler_boundary(llm, prompts, sampling_params)
             adapted = _check_batch(adapted, expected_count=len(prompts))
             base = _check_batch(base, expected_count=len(prompts))
-            assert any(
+            assert all(
                 a.outputs[0].token_ids != b.outputs[0].token_ids
                 for a, b in zip(adapted, base, strict=True)
             )
 
     def test_lora_chunked_prefill(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
-        with self._llm(enable_chunked_prefill=True, max_num_tokens=128) as llm:
+        max_num_tokens = 128
+        with self._llm(enable_chunked_prefill=True, max_num_tokens=max_num_tokens) as llm:
             outputs = _generate_at_scheduler_boundary(
                 llm,
-                MEDIUM_PROMPTS[:3],
+                self.TOPIC_PROMPTS,
                 sampling_params=SamplingParams(max_tokens=32, temperature=0.0),
                 lora_request=executor_request.LoRARequest("lora-0", 0, self.LORA_DIR),
             )
-            _check_batch(outputs, expected_count=3)
+            outputs = _check_batch(outputs, expected_count=len(self.TOPIC_PROMPTS))
+            # Only the adapted model starts the next topic in HF PEFT greedy decoding.
+            for i, output in enumerate(outputs):
+                assert len(output.prompt_token_ids) - output.cached_tokens > max_num_tokens
+                assert output.outputs[0].text.startswith(f"Topic {i + 1}:")
 
 
 # ===========================================================================

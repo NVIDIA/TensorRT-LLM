@@ -639,8 +639,17 @@ def test_t5_v2_decode_beyond_encoder_length(
     monkeypatch.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
     model_path = _get_t5_model_path("t5-small")
     tokenizer = AutoTokenizer.from_pretrained(model_path)
+    # HF t5-small gives the same greedy tokens in BF16 and FP32 with EOS stopping disabled.
+    source_texts = [
+        "translate English to German: My name is Peter.",
+        "translate English to German: He is a student.",
+    ]
+    expected_tokens = [
+        [16232, 5570, 229, 2737, 5, 1, 1] + [10, 3, 2, 12852, 5, 1] * 4 + [10],
+        [848, 229, 6341, 5, 1, 1] + [26, 5, 1, 5, 1, 1] * 4 + [26, 5],
+    ]
     max_new_tokens = 32
-    assert max(len(tokenizer.encode(text)) for text in _MIXED_ENCODER_SOURCE_TEXTS) < max_new_tokens
+    assert max(len(tokenizer.encode(text)) for text in source_texts) < max_new_tokens
     sampling_params = SamplingParams(max_tokens=max_new_tokens, temperature=0.0, ignore_eos=True)
     with LLM(
         model_path,
@@ -665,18 +674,11 @@ def test_t5_v2_decode_beyond_encoder_length(
         scheduler_config=SchedulerConfig(use_python_scheduler=True),
     ) as llm:
         assert not llm._executor.engine.model_engine.attn_runtime_features.cache_reuse
-        rounds = []
         for _ in range(2):
-            responses = llm.generate(
-                _MIXED_ENCODER_SOURCE_TEXTS, sampling_params=sampling_params, use_tqdm=False
-            )
+            responses = llm.generate(source_texts, sampling_params=sampling_params, use_tqdm=False)
             tokens = [list(response.outputs[0].token_ids) for response in responses]
-            assert all(len(output) == max_new_tokens for output in tokens)
-            expected = _MIXED_ENCODER_OUTPUT_TOKEN_IDS_BY_MODEL_AND_BEAMS[("t5-small", 1)]
-            assert [output[:_MAX_NEW_TOKENS] for output in tokens] == [item[0] for item in expected]
-            rounds.append(tokens)
+            assert tokens == expected_tokens
         _assert_decoder_cuda_graphs_captured(llm)
-        assert rounds[0] == rounds[1]
 
 
 def _run_t5_pytorch_generate_encoder_decoder(
