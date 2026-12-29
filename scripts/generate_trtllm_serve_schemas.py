@@ -560,10 +560,83 @@ def _dynamic_eplb_prefill_schema(inline_dynamic: dict) -> dict:
     }
 
 
+def _add_sparse_offload_mtp_rules(schema: dict, *, disaggregated: bool) -> None:
+    """Check explicit MTP options against sparse offload, including inherited worker settings."""
+    # Linear MTP overwrites max_total_draft_tokens with the draft length. A supplied
+    # total alone cannot set the length. MTPDecodingConfig remaps the legacy key only
+    # when max_draft_len is absent, so an explicit null takes precedence.
+    length = {"type": "integer", "minimum": 1}
+    schema["$defs"]["SparseOffloadMtp"] = {
+        "if": _required_property("decoding_type", {"const": "MTP"}),
+        "then": {
+            "properties": {
+                "use_mtp_vanilla": {"const": False},
+                "use_dynamic_tree": {"const": False},
+                "draft_len_schedule": {"type": "null"},
+            },
+            "not": {
+                "allOf": [
+                    _is_set_to("acceptance_rate_window_size", {"type": "integer", "minimum": 1}),
+                    _is_set_to(
+                        "acceptance_rate_threshold", {"type": "number", "exclusiveMinimum": 0}
+                    ),
+                ]
+            },
+            "if": _is_set_to("max_total_draft_tokens", {"type": "integer"}),
+            "then": {
+                "anyOf": [
+                    _is_set_to("max_draft_len", length),
+                    {
+                        "not": {"required": ["max_draft_len"]},
+                        **_is_set_to("num_nextn_predict_layers", length),
+                    },
+                ],
+            },
+        },
+    }
+
+    def require_when(condition: dict, constraint: dict) -> None:
+        # extract_disagg_cfg inherits whole options from the root. A root setting applies
+        # to both workers. A local setting checks only that worker and the root.
+        targets = dict(constraint)
+        if disaggregated:
+            for role in ("context_servers", "generation_servers"):
+                worker = {"properties": constraint}
+                targets[role] = worker
+                schema["allOf"].append(
+                    {
+                        "if": _is_set_to(role, condition),
+                        "then": {"properties": {**constraint, role: worker}},
+                    }
+                )
+        schema["allOf"].append({"if": condition, "then": {"properties": targets}})
+
+    require_when(
+        _required_property(
+            "sparse_attention_config",
+            _required_property("enable_kv_cache_offload", {"const": True}),
+        ),
+        {"speculative_config": {"$ref": "#/$defs/SparseOffloadMtp"}},
+    )
+    # Explicitly disabling speculation selects single-query sizing. An omitted
+    # speculative_config can still be supplied by the parent or worker.
+    require_when(
+        _required_property("speculative_config", {"type": "null"}),
+        {
+            "sparse_attention_config": {
+                "properties": {
+                    "kv_cache_offload_config": {"properties": {"gpu_cache_factor": {"minimum": 1}}}
+                }
+            }
+        },
+    )
+
+
 def generate_serve_schema() -> dict:
     """Describe the YAML fragment merged with ordinary serving CLI arguments."""
     schema = _serve_schema()
     _cross_field_rules(schema["$defs"])
+    _add_sparse_offload_mtp_rules(schema, disaggregated=False)
     return schema
 
 
@@ -1029,6 +1102,7 @@ def generate_disagg_schema() -> dict:
         }
     )
     _cross_field_rules(schema["$defs"])
+    _add_sparse_offload_mtp_rules(schema, disaggregated=True)
     return schema
 
 
