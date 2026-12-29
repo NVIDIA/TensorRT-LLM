@@ -1,8 +1,8 @@
 diff --git a/mooncake-store/include/config/bucket_backend_config.h b/mooncake-store/include/config/bucket_backend_config.h
-index 1007d59b..fa58e592 100644
+index 1007d59b..13f77cfc 100644
 --- a/mooncake-store/include/config/bucket_backend_config.h
 +++ b/mooncake-store/include/config/bucket_backend_config.h
-@@ -71,4 +71,43 @@ struct BucketBackendConfig {
+@@ -71,4 +71,46 @@ struct BucketBackendConfig {
      static BucketBackendConfig FromEnvironment();
  };
  
@@ -11,8 +11,9 @@ index 1007d59b..fa58e592 100644
 +// policy, IsEnableOffloading() admits on the bucket cap alone and
 +// PrepareEviction() enforces only the bucket caps, so without this clamp every
 +// owner in a process/node inherits the full env cap regardless of its share.
-+// The physical cap keeps its configured overhang ratio over the logical cap;
-+// a disabled one (0) becomes the owner's bytes, so retained bucket files are
++// The physical cap keeps its configured overhang ratio over a logical cap
++// that shrinks (an explicit one is kept when the logical cap does not); a
++// disabled one (0) becomes the owner's bytes, so retained bucket files are
 +// bounded too. Returns true when either cap changed. No-op for owner <= 0 or
 +// policy NONE (NONE admits on FileStorageConfig::total_size_limit already).
 +inline bool ClampBucketCapsToOwner(BucketBackendConfig& config,
@@ -33,7 +34,9 @@ index 1007d59b..fa58e592 100644
 +        changed = true;
 +    } else {
 +        int64_t physical_cap = owner_bytes;
-+        if (logical > 0 && physical > logical) {
++        if (logical > 0 && logical <= owner_bytes) {
++            physical_cap = physical;
++        } else if (logical > 0 && physical > logical) {
 +            physical_cap = static_cast<int64_t>(
 +                static_cast<long double>(physical) * owner_bytes / logical);
 +        }
@@ -48,7 +51,7 @@ index 1007d59b..fa58e592 100644
  }  // namespace mooncake
 diff --git a/mooncake-store/include/offset_second_chance.h b/mooncake-store/include/offset_second_chance.h
 new file mode 100644
-index 00000000..9f89536f
+index 00000000..b76529b4
 --- /dev/null
 +++ b/mooncake-store/include/offset_second_chance.h
 @@ -0,0 +1,99 @@
@@ -153,10 +156,10 @@ index 00000000..9f89536f
 +}  // namespace mooncake::second_chance
 diff --git a/mooncake-store/include/ssd_restore_cache.h b/mooncake-store/include/ssd_restore_cache.h
 new file mode 100644
-index 00000000..05e1df41
+index 00000000..d04ac8bf
 --- /dev/null
 +++ b/mooncake-store/include/ssd_restore_cache.h
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,201 @@
 +#pragma once
 +
 +// Promote-on-restore cache for the SSD owner (FileStorage).
@@ -245,6 +248,12 @@ index 00000000..05e1df41
 +        std::lock_guard<std::mutex> lock(mu_);
 +        PruneExpiredLocked(now);
 +        auto it = index_.find(key);
++        // Insert reads its clock before the lock, so entries are not in time
++        // order and the prune can stop before an expired one: check this one.
++        if (it != index_.end() && now - it->second->inserted_at > ttl_) {
++            EraseLocked(key);
++            it = index_.end();
++        }
 +        if (it == index_.end()) {
 +            ++misses_;
 +            return std::nullopt;
@@ -535,7 +544,7 @@ index 00000000..2c0a0d18
 +}  // namespace mooncake::detail
 diff --git a/mooncake-store/src/offset_parallel_write.h b/mooncake-store/src/offset_parallel_write.h
 new file mode 100644
-index 00000000..43f5a0da
+index 00000000..386cd37b
 --- /dev/null
 +++ b/mooncake-store/src/offset_parallel_write.h
 @@ -0,0 +1,153 @@
@@ -935,10 +944,10 @@ index c351956b..f2297e9a 100644
                 offset_allocator_backend_config_test.cpp)
 diff --git a/mooncake-store/tests/ssd_io_building_blocks_test.cpp b/mooncake-store/tests/ssd_io_building_blocks_test.cpp
 new file mode 100644
-index 00000000..20f8a74f
+index 00000000..3a145d23
 --- /dev/null
 +++ b/mooncake-store/tests/ssd_io_building_blocks_test.cpp
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,83 @@
 +#include <gtest/gtest.h>
 +
 +#include <atomic>
@@ -951,6 +960,7 @@ index 00000000..20f8a74f
 +#include "../src/offset_parallel_write.h"
 +#include "../src/uring_read_priority.h"
 +#include "config/bucket_backend_config.h"
++#include "ssd_restore_cache.h"
 +
 +namespace mooncake {
 +namespace {
@@ -968,6 +978,11 @@ index 00000000..20f8a74f
 +    config.max_physical_bytes = 3000;
 +    EXPECT_TRUE(ClampBucketCapsToOwner(config, 1000));
 +    EXPECT_EQ(config.max_physical_bytes, 1500);
++    // A logical cap within the owner's bytes keeps an explicit physical cap.
++    config.max_total_size = int64_t{1} << 30;
++    config.max_physical_bytes = INT64_MAX;
++    EXPECT_FALSE(ClampBucketCapsToOwner(config, int64_t{2} << 30));
++    EXPECT_EQ(config.max_physical_bytes, INT64_MAX);
 +}
 +
 +TEST(SsdIoBuildingBlocks, WriterPoolSurvivesAFailedWorkerStart) {
@@ -1001,10 +1016,23 @@ index 00000000..20f8a74f
 +              size_t{64} << 20);
 +}
 +
++TEST(SsdIoBuildingBlocks, RestoreCacheTakeChecksTheEntrysOwnAge) {
++    using Clock = SsdRestoreCache<int>::Clock;
++    SsdRestoreCache<int> cache(1 << 20, std::chrono::seconds(10));
++    auto holder = std::make_shared<int>(0);
++    char bytes[8] = {};
++    const auto t0 = Clock::now();
++    // An older entry queued behind a newer one (clock read before the lock).
++    cache.Insert("new", holder, bytes, 4, 4, t0 + std::chrono::seconds(5));
++    cache.Insert("old", holder, bytes + 4, 4, 4, t0);
++    EXPECT_FALSE(cache.Take("old", t0 + std::chrono::seconds(11)).has_value());
++    EXPECT_TRUE(cache.Take("new", t0 + std::chrono::seconds(11)).has_value());
++}
++
 +}  // namespace
 +}  // namespace mooncake
 diff --git a/mooncake-transfer-engine/include/transport/nvlink_transport/nvlink_transport.h b/mooncake-transfer-engine/include/transport/nvlink_transport/nvlink_transport.h
-index 859734e2..7d94eef1 100644
+index 859734e2..0cb06f7a 100644
 --- a/mooncake-transfer-engine/include/transport/nvlink_transport/nvlink_transport.h
 +++ b/mooncake-transfer-engine/include/transport/nvlink_transport/nvlink_transport.h
 @@ -5,6 +5,7 @@
@@ -1108,7 +1136,7 @@ index 818fcbcc..380d9cca 100644
              struct {
                  void *event;  // cudaEvent_t
 diff --git a/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp b/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp
-index 1804f9a4..f22549a8 100644
+index 1804f9a4..33cc6b65 100644
 --- a/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp
 +++ b/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp
 @@ -28,6 +28,8 @@
@@ -1803,7 +1831,7 @@ index 2a3292e4..c47bc6a3 100644
      set_tests_properties(nvlink_host_numa_registration_test
                           PROPERTIES LABELS "nvlink_vmm_unit")
 diff --git a/mooncake-transfer-engine/tests/nvlink_transport_test.cpp b/mooncake-transfer-engine/tests/nvlink_transport_test.cpp
-index 8ff0c4e5..d5e09826 100644
+index 8ff0c4e5..9697d523 100644
 --- a/mooncake-transfer-engine/tests/nvlink_transport_test.cpp
 +++ b/mooncake-transfer-engine/tests/nvlink_transport_test.cpp
 @@ -8,6 +8,7 @@
