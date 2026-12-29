@@ -8,6 +8,7 @@ Ergo has no built-in fallback. A refusal states which requirements the deploymen
 
 from __future__ import annotations
 
+import json
 import os
 import platform
 from typing import TYPE_CHECKING, Tuple
@@ -112,6 +113,31 @@ def _shards_temperature_only_steps(args: TorchLlmArgs) -> bool:
         and (graphs.sampling_variants is None or "temperature_only" in graphs.sampling_variants)
         and args.guided_decoding_backend is None
         and args.watermark_config is None
+    )
+
+
+def _ergo_drafter_refusal(spec: DecodingBaseConfig) -> str | None:
+    """How the drafter checkpoint differs from the Ergo DSpark drafter, or None; also None while
+    its config.json is not local yet."""
+    from tensorrt_llm.llmapi.llm_args import (
+        is_dflash2_checkpoint,
+        translate_speculators_dspark_config,
+    )
+
+    path = os.path.join(str(spec.speculative_model), "config.json")
+    if not os.path.isfile(path):
+        return None
+    with open(path) as f:
+        draft = translate_speculators_dspark_config(json.load(f))
+    found = (draft.get("model_type"), draft.get("hidden_size"), draft.get("num_hidden_layers"))
+    dtype = draft.get("dtype", draft.get("torch_dtype"))
+    dflash2 = is_dflash2_checkpoint(draft.get("architectures"), draft.get("dflash_config") or {})
+    if found == ("qwen3", 8192, 5) and dtype in (None, "bfloat16") and not dflash2:
+        return None
+    return (
+        f"five BF16 Qwen3 layers of width 8192 without DFlash 2 features, got model_type "
+        f"{found[0]!r}, hidden_size {found[1]}, {found[2]} layers, dtype {dtype!r}, "
+        f"DFlash 2 {dflash2}"
     )
 
 
@@ -263,6 +289,11 @@ def _validate_paged_worker(
             "Paged Ergo requires a TP4 breakable context worker or a two-tray TP8 or "
             "four-tray TP16 generation worker"
         )
+    # The TP16 generation worker has no drafter path but the Ergo drafter's own operations.
+    if role == "generation" and layout == _TEP16:
+        drafter = _ergo_drafter_refusal(spec)
+        if drafter is not None:
+            raise NoTarget(f"Paged TP16 generation requires the Ergo DSpark drafter: {drafter}")
 
     # The loader resolves the model once for defaults before it sets the serving limits.
     if config.max_batch_size is not None:

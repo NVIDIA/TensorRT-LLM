@@ -207,6 +207,7 @@ class _SingleRequestDraft(ErgoModel):
             self.runtime_hooks = replace(
                 self.runtime_hooks, skip_verify_row_gather=True, limit_per_layer_block_offsets=True
             )
+            # Routing checks the drafter's config.json; only load sees the backend AUTO resolves to.
             if (
                 not self.spec_worker.enable_ergo_draft(self.draft_model)
                 and self._requires_ergo_draft
