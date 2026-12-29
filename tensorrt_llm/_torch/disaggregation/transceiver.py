@@ -2177,12 +2177,12 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             req.py_request_id
             for req in admitted
             if req.state == LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
-            and getattr(req, "py_kv_transfer_verified", False)
+            and req.py_kv_transfer_verified
         ]
         all_verified = list(self._gen_allgather(local_verified))
         verified = self._intersection(all_verified, len(all_verified))
         for req in admitted:
-            if getattr(req, "py_kv_transfer_verified", False) and req.py_request_id not in verified:
+            if req.py_kv_transfer_verified and req.py_request_id not in verified:
                 req.py_kv_transfer_verified = False
 
     def _open_peer_source(self, req: LlmRequest) -> PeerFetch:
