@@ -9,7 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
-from tensorrt_llm._torch.modules.shared_expert_scales import ue8m0_codes
+from tensorrt_llm._torch.modules.shared_expert_scales import ue8m0_codes, unpack_shared_scale_bytes
 from tensorrt_llm.math_utils import ceil_div, pad_up
 
 # The routed FC1 interleaves gate and up rows in groups of this many.
@@ -103,7 +103,7 @@ def _ue8m0_row_scales(scale: torch.Tensor, rows: int, cols: int) -> Optional[tor
         blocks = ceil_div(cols, _FP8_BLOCK)
         if scale.shape != (rows, ceil_div(blocks, 4)):
             return None
-        codes = scale.contiguous().view(torch.uint8)[:, :blocks]
+        codes = unpack_shared_scale_bytes(scale)[:, :blocks]
         return None if (codes == 255).any() else codes
     if scale.dtype != torch.float32 or scale.shape != (
         ceil_div(rows, _FP8_BLOCK),

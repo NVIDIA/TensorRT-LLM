@@ -113,6 +113,7 @@ l0_gb300:
   - unittest/_torch/modules/test_low_m_gemm.py::test_sm103_gate_up_exact
   - unittest/_torch/modules/test_low_m_gemm.py::test_sm103_fc2_scale_floor
   - unittest/_torch/modules/test_low_m_gemm.py::test_megamoe_shared_fc12_ue8m0_floor
+  - unittest/_torch/moe/kernels/serial/test_megamoe_combine_quant.py
   - unittest/_torch/modeling_v2/models/deepseek_v41/flash_mxfp4__sm_120__tp4_moe_tp2_ep2/test_modeling_v2_shared_scale.py::test_shared_decode_extreme_product
   - unittest/_torch/modules/test_low_m_gemm.py::test_shared_r128c4_split_refit
   - unittest/_torch/modules/test_low_m_gemm.py::test_shared_r128c4_full_reload

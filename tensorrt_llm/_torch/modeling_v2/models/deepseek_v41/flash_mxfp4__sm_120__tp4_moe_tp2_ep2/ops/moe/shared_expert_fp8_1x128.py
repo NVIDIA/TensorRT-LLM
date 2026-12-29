@@ -31,7 +31,9 @@ def packed_row_scales(scale: torch.Tensor) -> torch.Tensor:
 
 def row_scales(sf: torch.Tensor, k: int) -> torch.Tensor:
     """`packed_row_scales`' int32 operand -> the fp32 per-row scales `[N, k/128]` it holds. Plain torch."""
-    b = sf.contiguous().view(torch.uint8)
+    from tensorrt_llm._torch.modules.shared_expert_scales import unpack_shared_scale_bytes
+
+    b = unpack_shared_scale_bytes(sf)
     return torch.exp2(b[:, : k // K_BLOCK].float() - 127.0)
 
 

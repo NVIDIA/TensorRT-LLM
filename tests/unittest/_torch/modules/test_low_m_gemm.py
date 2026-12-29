@@ -1455,23 +1455,32 @@ def test_shared_v2_checkpoint_scales(code) -> None:
     expected_code = 120 if code == 0 else 0
     assert (gate == expected_code).all()
     assert (down == expected_code).all()
-    before = [p.detach().clone() for p in shared.parameters()]
+    live = [*shared.parameters(), gate, down]
+    before = [p.detach().clone() for p in live]
+
+    def assert_unchanged() -> None:
+        assert shared.sf13 is gate and shared.sf2 is down
+        for current, original, previous in zip(
+            [*shared.parameters(), gate, down], live, before, strict=True
+        ):
+            assert current is original
+            assert torch.equal(current.view(torch.uint8), previous.view(torch.uint8))
+
     weights["shared_experts.w1.scale"].fill_(126)
     bad = dict(weights)
     bad["shared_experts.w2.weight"] = weights["shared_experts.w2.weight"][:1]
     bad["shared_experts.w2.scale"] = weights["shared_experts.w2.scale"][:1]
     with pytest.raises(ValueError, match="shape"):
         load_shared_expert_fp8(shared, bad, "", "cpu")
-    shared.sf2 = down[:0]
-    with pytest.raises(ValueError, match="layout"):
-        load_shared_expert_fp8(shared, weights, "", "cpu")
-    shared.sf2 = down
-    assert (gate == expected_code).all()
+    assert_unchanged()
+    with patch.object(shared, "sf2", down[:0]):
+        with pytest.raises(ValueError, match="layout"):
+            load_shared_expert_fp8(shared, weights, "", "cpu")
+    assert_unchanged()
     weights["shared_experts.w2.weight"].view(torch.uint8).fill_(127)  # E4M3 NaN
     with pytest.raises(ValueError, match="Nonfinite"):
         load_shared_expert_fp8(shared, weights, "", "cpu")
-    for param, previous in zip(shared.parameters(), before):
-        assert torch.equal(param.view(torch.uint8), previous.view(torch.uint8))
+    assert_unchanged()
 
 
 @_skip_no_cuda
@@ -1674,12 +1683,11 @@ def test_megamoe_shared_fc12_ue8m0_floor() -> None:
 
         def projection(w, scale):
             if packed:
-                scale = (
-                    (scale.view(torch.int32) >> 23)
-                    .byte()
-                    .repeat_interleave(128, 0)
-                    .view(torch.int32)
+                from tensorrt_llm.quantization.utils.fp8_utils import (
+                    transform_sf_into_required_layout,
                 )
+
+                scale = transform_sf_into_required_layout(scale, *w.shape, recipe=(1, 128, 128))
             return SimpleNamespace(weight=w.to(torch.float8_e4m3fn), weight_scale=scale)
 
         shared = SimpleNamespace(
@@ -1758,8 +1766,33 @@ def test_shared_projection_refit(scale_first: bool) -> None:
     with pytest.raises(ValueError, match="first shared expert refit"):
         finish_shared_refit(mlp)
     assert not gu.weight.view(torch.uint8).any()
+    from tensorrt_llm._torch.models.modeling_deepseekv4 import DeepseekV4ForCausalLM
+    from tensorrt_llm._torch.models.modeling_deepseekv41 import DeepseekV41ForCausalLM
+
+    model = DeepseekV41ForCausalLM.__new__(DeepseekV41ForCausalLM)
+    torch.nn.Module.__init__(model)
+    model.model = mlp
     stage(1.5, 2.0, 4.0)
-    finish_shared_refit(mlp)
+    model._v41_partial_raw_staging = {"leftover": {}}
+    with patch.object(DeepseekV4ForCausalLM, "_clear_partial_staging") as clear:
+        with pytest.raises(ValueError, match="incomplete staged"):
+            model.post_load_weights()
+        clear.assert_called_once()
+    assert not gu.shared_expert_refit.pending and not down.shared_expert_refit.pending
+    assert not gu.weight.view(torch.uint8).any() and not down.weight.view(torch.uint8).any()
+
+    stage(1.5, 2.0, 4.0)
+
+    def check_parent_load() -> None:
+        # The parent snapshots full-TP weights here. Stop before unrelated layer setup.
+        assert gu.weight[0, 0].float() * cache[0, 0] == 1.5
+        assert gu.weight[128, 0].float() * cache[1, 0] == 2.0
+        assert down.weight[0, 0].float() * down.weight_scale[0, 0] == 4.0
+        raise StopIteration
+
+    with patch.object(DeepseekV4ForCausalLM, "post_load_weights", side_effect=check_parent_load):
+        with pytest.raises(StopIteration):
+            model.post_load_weights()
     before = gu.weight[128:].view(torch.uint8).clone()
     stage(3.0, None, None)
     finish_shared_refit(mlp)

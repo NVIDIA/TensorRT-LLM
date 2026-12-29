@@ -5,6 +5,15 @@
 import torch
 
 
+def unpack_shared_scale_bytes(words: torch.Tensor) -> torch.Tensor:
+    """View a DeepGEMM matrix of int32 words as four exponent bytes per word."""
+    # An MN-major [rows, 1] tensor can be contiguous with stride (1, rows).
+    # A dtype view still requires unit stride on the packed dimension.
+    if words.stride(-1) != 1:
+        words = words.clone(memory_format=torch.contiguous_format)
+    return words.view(torch.uint8)
+
+
 def ue8m0_codes(values: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Return exponent bytes and the exact representation mask for FP32 multipliers."""
     bits = values.contiguous().view(torch.int32)

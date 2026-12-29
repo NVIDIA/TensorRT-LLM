@@ -31,6 +31,11 @@ def _python_module(relative: str) -> ModuleType:
 @pytest.mark.cpu_only
 def test_loaded_pieces_decode_to_the_checkpoint_slices() -> None:
     """Overlapping K128 blocks share activation scales and contribute each down column once."""
+    reference = _python_module("ops/moe/shared_expert_fp8_1x128.py")
+    scales = torch.ones((512, 2))
+    scales[-1, 1] = 2.0**-127
+    assert torch.equal(reference.row_scales(reference.packed_row_scales(scales), 256), scales)
+
     load_shared_expert = _python_module("moe_weights.py").load_shared_expert
     hidden, inter, tp = 128, 2304, 4
     part, pp = inter // tp, 640
@@ -85,28 +90,36 @@ def test_shared_decode_extreme_product() -> None:
         w = torch.full((n, k), 384.0, device="cuda")
         w[:, 128:] = second
         w = w.to(E4M3)
-        kernels._gate_up_kernel[(4, 1)](
-            xq,
-            xs,
-            w,
-            sw,
-            out,
-            out,
-            out,
-            m,
-            k,
-            2,
-            n,
-            K=k,
-            TM=m,
-            BN=16,
-            SUB=2,
-            SPLIT=1,
-            NUM_STAGES=3,
-            num_warps=4,
-            launch_pdl=True,
-        )
-        assert (out.view(torch.int16) == bits).all()
+        for split in (1, 2):
+            partials = torch.empty((split, m, n), device="cuda", dtype=torch.float32)
+            counters = torch.zeros(4, device="cuda", dtype=torch.int32)
+            # With two splits the second partial is -1.5 * 2**-127. FTZ would
+            # drop it and lose the exact subnormal sum (BF16 bits 0x0030).
+            for _ in range(split):
+                out.fill_(float("nan"))
+                kernels._gate_up_kernel[(4, split)](
+                    xq,
+                    xs,
+                    w,
+                    sw,
+                    out,
+                    partials,
+                    counters,
+                    m,
+                    k,
+                    2,
+                    n,
+                    K=k,
+                    TM=m,
+                    BN=16,
+                    SUB=2 // split,
+                    SPLIT=split,
+                    NUM_STAGES=3,
+                    num_warps=4,
+                    launch_pdl=True,
+                )
+                assert (out.view(torch.int16) == bits).all()
+                assert not counters.any()
         out.fill_(float("nan"))
         kernels._down_kernel[(1,)](
             g,

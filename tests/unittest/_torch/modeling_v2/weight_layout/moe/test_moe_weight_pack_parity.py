@@ -1203,6 +1203,37 @@ def test_megamoe_cutedsl_empty_eplb_slot_scales_match_legacy() -> None:
 
 
 @pytest.mark.cpu_only
+def test_megamoe_shared_expert_single_word_deepgemm_scales() -> None:
+    from tensorrt_llm._torch.moe.fused_moe.mega_moe.shared_expert import build_shared_expert_weights
+    from tensorrt_llm.quantization.utils.fp8_utils import transform_sf_into_required_layout
+
+    hidden, inter = 512, 256
+    layout = build_megamoe_shared_expert_weight_layout(hidden, inter, scale_dtype=torch.int32)
+
+    def projection(rows: int, cols: int):
+        grid = torch.ones(rows // 128, cols // 128)
+        grid[-1, 0] = 2.0**-127
+        grid[0, -1] = 4.0
+        packed = transform_sf_into_required_layout(grid, rows, cols, (1, 128, 128))
+        assert packed.shape == (rows, 1) and packed.stride() == (1, rows)
+        return SimpleNamespace(weight=torch.zeros(rows, cols, dtype=_FP8), weight_scale=packed)
+
+    shared = SimpleNamespace(
+        gate_up_proj=projection(2 * inter, hidden),
+        down_proj=projection(hidden, inter),
+        activation=torch.nn.functional.silu,
+    )
+    result = build_shared_expert_weights(shared, hidden)
+    assert result is not None and layout.fc1_scale is not None and layout.fc2_scale is not None
+    _assert_bit_equal(
+        layout.fc1_scale.apply(shared.gate_up_proj.weight_scale), result["fc1_weight_sf"]
+    )
+    _assert_bit_equal(
+        layout.fc2_scale.apply(shared.down_proj.weight_scale), result["fc2_weight_sf"]
+    )
+
+
+@pytest.mark.cpu_only
 def test_megamoe_shared_expert_accepts_per_row_packed_deepgemm_scales() -> None:
     from tensorrt_llm._torch.moe.fused_moe.mega_moe.shared_expert import build_shared_expert_weights
 
