@@ -4502,7 +4502,7 @@ def test_real_mpi_pool_session_shutdown_interrupted_mid_claim_is_recovered(reuse
     assert normal_exec.shutdown_calls == [False]
 
 
-def test_drain_pool_shutdown_failure_enqueues_pending_reap_for_retry(reuse_cache, capsys):
+def test_drain_pool_shutdown_failure_enqueues_pending_reap_for_retry(reuse_cache, capfd):
     """A pool whose shutdown() raises inside drain() is retried via pending-reap escalation."""
 
     class _FlakyShutdownPool(_FakePool):
@@ -4521,7 +4521,7 @@ def test_drain_pool_shutdown_failure_enqueues_pending_reap_for_retry(reuse_cache
     s.shutdown()
 
     reuse_cache.drain()
-    out = capsys.readouterr().out
+    out = capfd.readouterr().out
     assert "drained 1 cached pool(s)" not in out
     assert "queued for pending reap" in out
     assert pool.shut
@@ -4543,7 +4543,7 @@ def test_drain_pool_shutdown_failure_enqueues_pending_reap_for_retry(reuse_cache
     s2.shutdown()
 
     reuse_cache.drain()
-    out2 = capsys.readouterr().out
+    out2 = capfd.readouterr().out
     assert "drained 1 cached pool(s)" not in out2
     assert pool2.calls == 2
     assert pool2.exit_joins_released
@@ -4599,62 +4599,88 @@ def test_retire_and_reaper_threads_set_thread_done_after_final_deferred_flush(
 
     monkeypatch.setattr(session_reuse, "_flush_deferred_on_thread_exit", _gated_flush)
 
-    primary_pool = _FakePool(2)
-    if mode == "retire":
-        primary_pool._reuse_worker_pids = ()
-        SessionReuseCache._start_retire(primary_pool, broken=False)
-    else:
-        primary_pool._reuse_worker_pids = ((12345, b"1"),)
-        monkeypatch.setattr(session_reuse, "_recorded_workers_exited", lambda *_a, **_k: True)
-        SessionReuseCache._reap_dead_workers(primary_pool)
+    primary_mp = pytest.MonkeyPatch()
+    caller: threading.Thread | None = None
+    try:
+        primary_pool = _FakePool(2)
+        if mode == "retire":
+            primary_pool._reuse_worker_pids = ()
+            SessionReuseCache._start_retire(primary_pool, broken=False)
+        else:
+            primary_pool._reuse_worker_pids = ((12345, b"1"),)
+            monkeypatch.setattr(session_reuse, "_recorded_workers_exited", lambda *_a, **_k: True)
+            SessionReuseCache._reap_dead_workers(primary_pool)
 
-    assert in_flush.wait(timeout=5.0)
-    assert len(primary_thread_holder) == 1
-    assert len(primary_done_holder) == 1
-    primary_thread = primary_thread_holder[0]
-    primary_done = primary_done_holder[0]
+        assert in_flush.wait(timeout=5.0)
+        assert len(primary_thread_holder) == 1
+        assert len(primary_done_holder) == 1
+        primary_thread = primary_thread_holder[0]
+        primary_done = primary_done_holder[0]
 
-    # Simulate an interrupted join() leaving is_alive() False while the thread is
-    # still inside its final deferred flush.
-    orig_done_wait = primary_done.wait
-    reap_waiting_on_done = threading.Event()
+        # Simulate an interrupted join() leaving is_alive() False while the thread is
+        # still inside its final deferred flush.
+        orig_done_wait = primary_done.wait
+        reap_waiting_on_done = threading.Event()
 
-    def _tracked_done_wait(timeout=None):
-        reap_waiting_on_done.set()
-        return orig_done_wait(timeout=timeout)
+        def _tracked_done_wait(timeout=None):
+            reap_waiting_on_done.set()
+            return orig_done_wait(timeout=timeout)
 
-    monkeypatch.setattr(primary_thread, "is_alive", lambda: False)
-    monkeypatch.setattr(primary_thread, "join", lambda timeout=None: None)
-    monkeypatch.setattr(primary_done, "wait", _tracked_done_wait)
+        primary_mp.setattr(primary_thread, "is_alive", lambda: False)
+        primary_mp.setattr(primary_thread, "join", lambda timeout=None: None)
+        primary_mp.setattr(primary_done, "wait", _tracked_done_wait)
 
-    reap_finished = threading.Event()
-    reap_errors: list[BaseException] = []
+        reap_finished = threading.Event()
+        reap_errors: list[BaseException] = []
 
-    def _caller_reap():
-        try:
-            session_reuse._reap_retires()
-        except BaseException as exc:
-            reap_errors.append(exc)
-        finally:
-            reap_finished.set()
+        def _caller_reap():
+            try:
+                session_reuse._reap_retires()
+            except BaseException as exc:
+                reap_errors.append(exc)
+            finally:
+                reap_finished.set()
 
-    caller = threading.Thread(target=_caller_reap, daemon=True)
-    caller.start()
+        caller = threading.Thread(target=_caller_reap, daemon=True)
+        caller.start()
 
-    assert reap_waiting_on_done.wait(timeout=5.0)
-    assert not reap_finished.is_set()
-    assert primary_thread in session_reuse._RETIRE_THREADS
+        assert reap_waiting_on_done.wait(timeout=5.0)
+        assert not reap_finished.is_set()
+        assert primary_thread in session_reuse._RETIRE_THREADS
 
-    release_flush.set()
-    assert second_started.wait(timeout=5.0)
-    assert not reap_finished.is_set()
+        release_flush.set()
+        assert second_started.wait(timeout=5.0)
+        assert not reap_finished.is_set()
 
-    second_release.set()
-    assert reap_finished.wait(timeout=5.0)
-    caller.join(timeout=5.0)
-    assert not reap_errors
-    assert done_before_flush == [False]
-    assert done_after_flush == [False]
-    assert primary_done.is_set()
-    assert second_pool.shut
-    assert not session_reuse._RETIRE_THREADS
+        second_release.set()
+        assert reap_finished.wait(timeout=5.0)
+        caller.join(timeout=5.0)
+        assert not reap_errors
+        assert done_before_flush == [False]
+        assert done_after_flush == [False]
+        assert primary_done.is_set()
+        assert second_pool.shut
+        assert not session_reuse._RETIRE_THREADS
+    finally:
+        release_flush.set()
+        second_release.set()
+        primary_mp.undo()
+
+        def _join_started(thread: threading.Thread) -> None:
+            if thread.ident is not None:
+                thread.join(timeout=5.0)
+
+        joined: set[threading.Thread] = set()
+        for t in list(primary_thread_holder):
+            _join_started(t)
+            joined.add(t)
+        if caller is not None:
+            _join_started(caller)
+        for _ in range(3):
+            with session_reuse._RETIRE_LOCK:
+                pending = [t for t in session_reuse._RETIRE_THREADS if t not in joined]
+            if not pending:
+                break
+            for t in pending:
+                _join_started(t)
+                joined.add(t)
