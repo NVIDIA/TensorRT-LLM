@@ -121,6 +121,40 @@ std::tuple<torch::Tensor, torch::Tensor> fused_sample_from_logits_with_probs(tor
     return {tokens, probs};
 }
 
+//! fused_sample_from_logits_with_probs writing row r in place to slot_probs[slot_ids[r / rows_per_request],
+//! r % rows_per_request]; the returned dense rows hold only the requests at skip_slot or outside the buffer.
+std::tuple<torch::Tensor, torch::Tensor> fused_sample_from_logits_into_slots(torch::Tensor const& logits,
+    torch::Tensor const& temperatures, torch::Tensor const& topKs, torch::Tensor const& topPs,
+    torch::Tensor const& minPs, std::optional<torch::Tensor> const& seed, std::optional<torch::Tensor> const& offset,
+    double greedyThreshold, torch::Tensor const& slotProbs, torch::Tensor const& slotIds, int64_t rowsPerRequest,
+    int64_t skipSlot)
+{
+    auto params = buildParams(logits, temperatures, topKs, topPs, minPs, seed, offset, greedyThreshold);
+    TORCH_CHECK(
+        rowsPerRequest > 0 && params.numRows % rowsPerRequest == 0, "rows_per_request must divide the logits rows");
+    TORCH_CHECK(slotProbs.is_cuda() && slotProbs.scalar_type() == torch::kFloat32 && slotProbs.dim() == 3
+            && slotProbs.stride(2) == 1,
+        "slot_probs must be float32 CUDA [slots, rows, vocab] rows");
+    TORCH_CHECK(
+        slotProbs.size(1) >= rowsPerRequest && slotProbs.size(2) >= params.vocabSize, "slot_probs rows are too small");
+    TORCH_CHECK(slotIds.is_cuda() && slotIds.is_contiguous() && slotIds.scalar_type() == torch::kInt64
+            && slotIds.dim() == 1 && slotIds.size(0) == params.numRows / rowsPerRequest,
+        "slot_ids must be a contiguous CUDA int64 vector, one per request");
+    auto tokens = torch::empty({logits.size(0)}, logits.options().dtype(torch::kInt32));
+    auto dense = torch::empty_like(logits, logits.options().dtype(torch::kFloat32));
+    params.outputTokens = tokens.data_ptr<int32_t>();
+    params.outputProbs = dense.data_ptr<float>();
+    params.outputProbsSlots = slotIds.const_data_ptr<int64_t>();
+    params.outputSlotProbs = slotProbs.data_ptr<float>();
+    params.slotStride = slotProbs.stride(0);
+    params.slotRowStride = slotProbs.stride(1);
+    params.slotRowsPerRequest = static_cast<int32_t>(rowsPerRequest);
+    params.numSlots = slotProbs.size(0);
+    params.skipSlot = skipSlot;
+    dispatchByDtype(logits, params);
+    return {tokens, dense};
+}
+
 torch::Tensor fused_compute_probs_from_logits(torch::Tensor const& logits, torch::Tensor const& temperatures,
     torch::Tensor const& topKs, torch::Tensor const& topPs, torch::Tensor const& minPs, double greedyThreshold)
 {
@@ -146,6 +180,10 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
     m.def(
         "fused_compute_probs_from_logits(Tensor logits, Tensor temperatures, Tensor top_ks, "
         "Tensor top_ps, Tensor min_ps, float greedy_threshold=0.0) -> Tensor");
+    m.def(
+        "fused_sample_from_logits_into_slots(Tensor logits, Tensor temperatures, Tensor top_ks, "
+        "Tensor top_ps, Tensor min_ps, Tensor? seed, Tensor? offset, float greedy_threshold, "
+        "Tensor(a!) slot_probs, Tensor slot_ids, int rows_per_request, int skip_slot) -> (Tensor, Tensor)");
 }
 
 TORCH_LIBRARY_IMPL(trtllm, CUDA, m)
@@ -153,4 +191,5 @@ TORCH_LIBRARY_IMPL(trtllm, CUDA, m)
     m.impl("fused_sample_from_logits", &torch_ext::fused_sample_from_logits);
     m.impl("fused_sample_from_logits_with_probs", &torch_ext::fused_sample_from_logits_with_probs);
     m.impl("fused_compute_probs_from_logits", &torch_ext::fused_compute_probs_from_logits);
+    m.impl("fused_sample_from_logits_into_slots", &torch_ext::fused_sample_from_logits_into_slots);
 }

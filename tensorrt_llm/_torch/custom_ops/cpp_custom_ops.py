@@ -1348,6 +1348,26 @@ def _register_fake():
             logits.new_empty(logits.shape, dtype=torch.float32),
         )
 
+    @torch.library.register_fake("trtllm::fused_sample_from_logits_into_slots")
+    def _(
+        logits: torch.Tensor,
+        temperatures: torch.Tensor,
+        top_ks: torch.Tensor,
+        top_ps: torch.Tensor,
+        min_ps: torch.Tensor,
+        seed: Optional[torch.Tensor],
+        offset: Optional[torch.Tensor],
+        greedy_threshold: float,
+        slot_probs: torch.Tensor,
+        slot_ids: torch.Tensor,
+        rows_per_request: int,
+        skip_slot: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        return (
+            logits.new_empty((logits.shape[0], ), dtype=torch.int32),
+            logits.new_empty(logits.shape, dtype=torch.float32),
+        )
+
     @torch.library.register_fake("trtllm::fused_compute_probs_from_logits")
     def _(
         logits: torch.Tensor,
@@ -1366,6 +1386,22 @@ def _register_fake():
         target_probs: torch.Tensor,
         seed: torch.Tensor,
         offset: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        batch_size, num_draft = draft_token_ids.shape
+        return (
+            draft_token_ids.new_empty((batch_size, num_draft + 1)),
+            draft_token_ids.new_empty((batch_size, )),
+        )
+
+    @torch.library.register_fake("trtllm::chain_speculative_sampling_slots")
+    def _(
+        slot_probs: torch.Tensor,
+        slot_ids: torch.Tensor,
+        draft_token_ids: torch.Tensor,
+        target_probs: torch.Tensor,
+        seed: torch.Tensor,
+        offset: torch.Tensor,
+        draft_prob_lens: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         batch_size, num_draft = draft_token_ids.shape
         return (

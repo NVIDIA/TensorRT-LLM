@@ -38,8 +38,17 @@ namespace kernels::speculative_decoding
 //! depend on its row or on the other requests.
 struct ChainSpeculativeSamplingParams
 {
-    //! [batchSize, numDraftTokens, vocabSize]
+    //! [batchSize, numDraftTokens, vocabSize], or with draftSlots the slot buffer they index.
     float const* draftProbs{nullptr};
+    //! Optional [batchSize]: request r reads its draft row i in place at draftProbs + draftSlots[r] * draftSlotStride
+    //! + i * draftRowStride; a slot outside [0, numSlots) reads zeros, as a gathered copy of it would hold.
+    int64_t const* draftSlots{nullptr};
+    int64_t draftSlotStride{0};
+    int64_t draftRowStride{0};
+    int64_t numSlots{0};
+    //! Optional [batchSize], read with draftSlots only: positions at or past draftProbLens[r]
+    //! propose a point mass at their draft token.
+    int32_t const* draftProbLens{nullptr};
     //! [batchSize, numDraftTokens]
     int32_t const* draftTokenIds{nullptr};
     //! [batchSize, numDraftTokens + 1, vocabSize]

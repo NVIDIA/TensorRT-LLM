@@ -27,6 +27,7 @@ constexpr TorchRegistration kRegistrations[]
 #endif
         {"trtllm::build_dynamic_tree_op", c10::DispatchKey::CUDA, true},
         {"trtllm::chain_speculative_sampling", c10::DispatchKey::CUDA, true},
+        {"trtllm::chain_speculative_sampling_slots", c10::DispatchKey::CUDA, true},
         {"trtllm::compressor_paged_kv_compress", c10::DispatchKey::CUDA, true},
         {"trtllm::compressor_postprocess_scatter", c10::DispatchKey::CUDA, true},
         {"trtllm::compressor_prefill_reduction", c10::DispatchKey::CUDA, true},
@@ -42,6 +43,7 @@ constexpr TorchRegistration kRegistrations[]
         {"trtllm::ep2_p2p_wait", c10::DispatchKey::CompositeExplicitAutograd, true},
         {"trtllm::fused_compute_probs_from_logits", c10::DispatchKey::CUDA, true},
         {"trtllm::fused_sample_from_logits", c10::DispatchKey::CUDA, true},
+        {"trtllm::fused_sample_from_logits_into_slots", c10::DispatchKey::CUDA, true},
         {"trtllm::fused_sample_from_logits_with_probs", c10::DispatchKey::CUDA, true},
         {"trtllm::globaltimer_stamp", c10::DispatchKey::CUDA, true},
         {"trtllm::low_m_router_sm103", c10::DispatchKey::CUDA, true},

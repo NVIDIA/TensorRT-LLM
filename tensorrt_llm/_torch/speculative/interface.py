@@ -75,8 +75,9 @@ from .fused_accept import (MAX_DRAFT_LEN, fused_strict_accept,
                            sample_and_strict_accept)
 from .greedy_argmax import greedy_argmax
 from .received_proposals import fixed_rows_onehot
-from .sampler_rows import (fill_padding_rows_, gather_slot_rows,
-                           scatter_slot_rows_)
+from .sampler_rows import (chain_sampling_from_slot_rows, copy_skipped_rows_,
+                           fill_padding_rows_, gather_slot_rows,
+                           sample_into_slot_rows, scatter_slot_rows_)
 from .spec_tail_kernels import strict_accept
 from .target_logprobs import publish_target_logprobs
 from .vocab_parallel import (VocabParallelHead, VocabShardedLogits,
@@ -3835,7 +3836,15 @@ class SpecWorkerBase(nn.Module, ABC):
                 # step indexed by py_seq_slot.
                 gen_slot_ids = spec_metadata.batch_slot_ids[
                     num_contexts:batch_size]
-                if (_CHAIN_SPEC_SLOT_OVERRIDE is not None
+                # The stock chain op reads the rows in place where no model op
+                # replaces it and they need no expansion or ragged padding. One
+                # request keeps its gathered rows for the single-request kernels.
+                stock_in_place = (_CHAIN_SPEC_OVERRIDE is None and num_gens > 1
+                                  and stored_vocab == logits.shape[-1]
+                                  and not spec_metadata.is_ragged_verify
+                                  and self._d2t is None
+                                  and spec_metadata.draft_probs.is_cuda)
+                if ((_CHAIN_SPEC_SLOT_OVERRIDE is not None or stock_in_place)
                         and not _watermark_active(spec_metadata)):
                     # Gathered only if the slot-indexed op cannot take them
                     # (the watermark's keyed recovery reads the gathered rows).
@@ -4563,8 +4572,11 @@ class SpecWorkerBase(nn.Module, ABC):
             slot_rows = None
             if draft_probs is None:
                 buf, slot_ids, slot_draft_len, slot_vocab = draft_probs_slot_rows
-                if (prob_lens is None and slot_vocab == vocab_size
-                        and not is_ragged and self._d2t is None
+                # The stock slot op fixes the positions past the proposal
+                # lengths itself; a model's slot op does not.
+                if ((prob_lens is None or _CHAIN_SPEC_SLOT_OVERRIDE is None)
+                        and slot_vocab == vocab_size and not is_ragged
+                        and self._d2t is None
                         and slot_draft_len == runtime_draft_len
                         and slot_ids.shape[0] == num_gens):
                     slot_rows = (buf, slot_ids)
@@ -4635,7 +4647,8 @@ class SpecWorkerBase(nn.Module, ABC):
                                         verify_lens=draft_lens)
 
             full_draft_tokens = draft_tokens.to(torch.int32).contiguous()
-            if prob_lens is not None and not draft_probs_fixed:
+            if (prob_lens is not None and not draft_probs_fixed
+                    and slot_rows is None):
                 # Received IDs and unwritten suffixes are fixed proposals. Select
                 # them after vocabulary expansion because a submitted target ID
                 # can be absent from the draft vocabulary. Keep reusable rows intact.
@@ -4652,7 +4665,26 @@ class SpecWorkerBase(nn.Module, ABC):
 
             use_block = spec_metadata.rejection_sample_method == "block"
             slot_out = None
-            if slot_rows is not None:
+            if slot_rows is not None and _CHAIN_SPEC_SLOT_OVERRIDE is None:
+                if not use_block:
+                    slot_out = chain_sampling_from_slot_rows(
+                        slot_rows[0], slot_rows[1], full_draft_tokens,
+                        target_probs, seed, offset, prob_lens)
+                if slot_out is None:
+                    # Block verification, or outside the slot op's contract:
+                    # the rows as gathered without it.
+                    full_draft_probs, fixed = self._gather_draft_prob_rows(
+                        spec_metadata, slot_rows[1], draft_tokens, vocab_size,
+                        vocab_size)
+                    if prob_lens is not None and not fixed:
+                        full_draft_probs = fixed_rows_onehot(
+                            full_draft_probs, full_draft_tokens, prob_lens)
+                else:
+                    logger.info_once(
+                        "Rejection sampling: chain verification reads the "
+                        "proposals in place from their slot rows",
+                        key="rejection_slot_rows_verify")
+            elif slot_rows is not None:
                 if not use_block:
                     slot_out = _CHAIN_SPEC_SLOT_OVERRIDE(
                         slot_rows[0], slot_rows[1], runtime_draft_len,
@@ -5053,6 +5085,40 @@ class SpecWorkerBase(nn.Module, ABC):
         if not scatter_slot_rows_(draft_probs, slot_ids, probs):
             draft_probs[slot_ids, :K, :vocab] = probs
 
+    def _sample_block_into_slots(self, spec_metadata: "SpecMetadata",
+                                 flat_logits: torch.Tensor, temps, top_ks,
+                                 top_ps, min_ps, seed, offset,
+                                 num_contexts: int, batch_size: int,
+                                 K: int) -> Optional[torch.Tensor]:
+        """The fused block sampler's tokens with its proposals written straight
+        into their slot rows, padding rows as the stock store leaves them; None
+        where the stock lines run."""
+        slot_ids = spec_metadata.batch_slot_ids
+        # A worker's own block store keeps precedence over the in-place writes.
+        if (type(self)._store_block_draft_probs
+                is not SpecWorkerBase._store_block_draft_probs
+                or spec_metadata.draft_probs is None or slot_ids is None
+                or not spec_metadata.advanced_sampling_mode.is_fused
+                or spec_metadata.dummy_slot_row <= 0):
+            return None
+        dummy = spec_metadata.dummy_slot_row
+        slot_ids = slot_ids[num_contexts:batch_size]
+        out = sample_into_slot_rows(flat_logits, temps, top_ks, top_ps, min_ps,
+                                    seed, offset, GREEDY_TEMPERATURE_THRESHOLD,
+                                    spec_metadata.draft_probs, slot_ids, K,
+                                    dummy)
+        if out is None:
+            return None
+        logger.info_once(
+            "Rejection sampling: the draft sampler writes its proposals in "
+            "place to their slot rows",
+            key="rejection_slot_rows_draft")
+        tokens, dense = out
+        dense = self._uniform_padding_probs(dense, spec_metadata, num_contexts,
+                                            batch_size, K)
+        copy_skipped_rows_(spec_metadata.draft_probs, slot_ids, dense, K, dummy)
+        return tokens
+
     def _block_sampling_params(self, spec_metadata: "SpecMetadata",
                                num_contexts: int, batch_size: int, K: int):
         """Per-row sampling parameters of a block sampler: each gen request's
@@ -5120,6 +5186,12 @@ class SpecWorkerBase(nn.Module, ABC):
         if getattr(spec_metadata, "use_rejection_sampling", False):
             flat_logits = self._zero_padding_rows(flat_logits, spec_metadata,
                                                   num_contexts, batch_size, K)
+            flat_tokens = self._sample_block_into_slots(
+                spec_metadata, flat_logits, temps, top_ks, top_ps, min_ps, seed,
+                offset, num_contexts, batch_size, K)
+            if flat_tokens is not None:
+                spec_metadata.draft_probs_last_dim = vocab
+                return flat_tokens.reshape(num_gens, K).type(torch.int32)
             flat_tokens, flat_probs = self._sample_from_logits_with_probs(
                 spec_metadata.advanced_sampling_mode,
                 flat_logits,

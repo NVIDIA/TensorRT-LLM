@@ -23,7 +23,14 @@ import torch
 import triton
 import triton.language as tl
 
-__all__ = ["fill_padding_rows_", "gather_slot_rows", "scatter_slot_rows_"]
+__all__ = [
+    "chain_sampling_from_slot_rows",
+    "copy_skipped_rows_",
+    "fill_padding_rows_",
+    "gather_slot_rows",
+    "sample_into_slot_rows",
+    "scatter_slot_rows_",
+]
 
 # 16 KiB of FP32 per program.
 _BLOCK = 4096
@@ -253,3 +260,170 @@ def gather_slot_rows(
         num_warps=8,
     )
     return out
+
+
+@triton.jit
+def _copy_skipped_rows_kernel(
+    dst, dst_s0, dst_s1, src, slots, skip, K: tl.constexpr, n_cols, BLOCK: tl.constexpr
+):
+    r = tl.program_id(0)
+    g = r // K
+    slot = tl.load(slots + g).to(tl.int64)
+    if slot == skip:
+        cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+        live = cols < n_cols
+        x = tl.load(src + r.to(tl.int64) * n_cols + cols, mask=live)
+        tl.store(dst + slot * dst_s0 + (r - g * K) * dst_s1 + cols, x, mask=live)
+
+
+def _slot_rows_ok(buf, slot_ids, requests: int, rows: int, vocab: int) -> bool:
+    """Whether ``buf[slot_ids[g], :rows, :vocab]`` are 16-byte aligned FP32 rows the native ops take in place."""
+    return (
+        isinstance(buf, torch.Tensor)
+        and buf.is_cuda
+        and buf.dim() == 3
+        and buf.dtype == torch.float32
+        and buf.stride(2) == 1
+        and buf.stride(1) % 4 == 0
+        and buf.stride(0) % 4 == 0
+        and buf.data_ptr() % 16 == 0
+        and 0 < rows <= buf.shape[1]
+        and 0 < vocab <= buf.shape[2]
+        and _slot_ids_ok(slot_ids, requests, buf.device)
+        and slot_ids.dtype == torch.int64
+    )
+
+
+def sample_into_slot_rows(
+    logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+    min_ps: torch.Tensor,
+    seed: Optional[torch.Tensor],
+    offset: Optional[torch.Tensor],
+    greedy_threshold: float,
+    slot_probs: torch.Tensor,
+    slot_ids: torch.Tensor,
+    rows_per_request: int,
+    skip_slot: int,
+) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+    """``fused_sample_from_logits_with_probs`` writing each request's rows into its slot row (``skip_slot`` rows
+    stay in the returned dense probs); the tokens and those probs, or None outside the contract."""
+    if not (
+        not torch.compiler.is_compiling()
+        and isinstance(logits, torch.Tensor)
+        and logits.is_cuda
+        and logits.dim() == 2
+        and logits.is_contiguous()
+        and logits.shape[1] % 4 == 0
+        and rows_per_request > 0
+        and logits.shape[0] > 0
+        and logits.shape[0] % rows_per_request == 0
+        and _slot_rows_ok(
+            slot_probs,
+            slot_ids,
+            logits.shape[0] // rows_per_request,
+            rows_per_request,
+            logits.shape[1],
+        )
+        and logits.device == slot_probs.device
+        and 0 <= skip_slot < slot_probs.shape[0]
+    ):
+        return None
+    return torch.ops.trtllm.fused_sample_from_logits_into_slots(
+        logits,
+        temperatures,
+        top_ks,
+        top_ps,
+        min_ps,
+        seed,
+        offset,
+        greedy_threshold,
+        slot_probs,
+        slot_ids,
+        rows_per_request,
+        skip_slot,
+    )
+
+
+def copy_skipped_rows_(
+    slot_probs: torch.Tensor,
+    slot_ids: torch.Tensor,
+    dense: torch.Tensor,
+    rows_per_request: int,
+    skip_slot: int,
+) -> None:
+    """``slot_probs[skip_slot, :rows_per_request] = dense`` rows of the requests ``sample_into_slot_rows`` skipped, as
+    the stock scatter writes them; the other rows are untouched."""
+    rows, vocab = dense.shape
+    _copy_skipped_rows_kernel[(rows, triton.cdiv(vocab, _BLOCK))](
+        slot_probs,
+        slot_probs.stride(0),
+        slot_probs.stride(1),
+        dense,
+        slot_ids,
+        skip_slot,
+        K=rows_per_request,
+        n_cols=vocab,
+        BLOCK=_BLOCK,
+        num_warps=8,
+    )
+
+
+def chain_sampling_from_slot_rows(
+    slot_probs: torch.Tensor,
+    slot_ids: torch.Tensor,
+    draft_tokens: torch.Tensor,
+    target_probs: torch.Tensor,
+    seed: torch.Tensor,
+    offset: torch.Tensor,
+    prob_lens: Optional[torch.Tensor],
+) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+    """``chain_speculative_sampling`` reading the proposals in place from their slot rows, positions at or past
+    ``prob_lens[g]`` as point masses at their draft tokens; None outside the contract."""
+    if not (
+        not torch.compiler.is_compiling()
+        and isinstance(draft_tokens, torch.Tensor)
+        and draft_tokens.is_cuda
+        and draft_tokens.dim() == 2
+        and draft_tokens.dtype == torch.int32
+        and draft_tokens.is_contiguous()
+        and draft_tokens.shape[0] > 0
+        and isinstance(target_probs, torch.Tensor)
+        and target_probs.is_cuda
+        and target_probs.dim() == 3
+        and target_probs.dtype == torch.float32
+        and target_probs.is_contiguous()
+        and target_probs.shape[:2] == (draft_tokens.shape[0], draft_tokens.shape[1] + 1)
+        and all(
+            isinstance(t, torch.Tensor)
+            and t.is_cuda
+            and t.dtype == torch.int64
+            and t.is_contiguous()
+            and t.numel() == draft_tokens.shape[0]
+            for t in (seed, offset)
+        )
+        and _slot_rows_ok(
+            slot_probs,
+            slot_ids,
+            draft_tokens.shape[0],
+            draft_tokens.shape[1],
+            target_probs.shape[2],
+        )
+        and draft_tokens.device == target_probs.device == slot_probs.device
+        and (
+            prob_lens is None
+            or (
+                prob_lens.dtype == torch.int32
+                and prob_lens.dim() == 1
+                and prob_lens.is_contiguous()
+                and prob_lens.numel() >= draft_tokens.shape[0]
+                and prob_lens.device == slot_probs.device
+            )
+        )
+    ):
+        return None
+    return torch.ops.trtllm.chain_speculative_sampling_slots(
+        slot_probs, slot_ids, draft_tokens, target_probs, seed, offset, prob_lens
+    )

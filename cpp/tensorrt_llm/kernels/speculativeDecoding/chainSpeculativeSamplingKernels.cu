@@ -87,12 +87,69 @@ __device__ __forceinline__ void loadProbs(float const* row, uint32_t base, uint3
     }
 }
 
+//! One draft position's distribution: the row at `probs`, or without one a point mass at
+//! `onehot` (all zeros for an `onehot` outside the vocabulary).
+struct DraftRow
+{
+    float const* probs;
+    int64_t onehot;
+
+    template <int32_t VEC_SIZE>
+    __device__ __forceinline__ void load(uint32_t base, uint32_t vocabSize, float (&out)[VEC_SIZE]) const
+    {
+        if (probs != nullptr)
+        {
+            loadProbs<VEC_SIZE>(probs, base, vocabSize, out);
+            return;
+        }
+#pragma unroll
+        for (int32_t j = 0; j < VEC_SIZE; ++j)
+        {
+            out[j] = base + j < vocabSize && static_cast<int64_t>(base + j) == onehot ? 1.0f : 0.0f;
+        }
+    }
+
+    __device__ __forceinline__ float at(int32_t token, uint32_t vocabSize) const
+    {
+        if (probs != nullptr)
+        {
+            return probs[token];
+        }
+        return token >= 0 && static_cast<uint32_t>(token) < vocabSize && token == onehot ? 1.0f : 0.0f;
+    }
+};
+
+//! Request `row`'s draft distribution at position `i`: its dense row, or with slots its slot row
+//! (zeros for a slot out of range) or, at or past its proposal length, a point mass at its token.
+template <bool SLOTS>
+__device__ __forceinline__ DraftRow draftRow(ChainSpeculativeSamplingParams const& params, int64_t row, int32_t i)
+{
+    int32_t const numDraft = params.numDraftTokens;
+    if constexpr (SLOTS)
+    {
+        if (params.draftProbLens != nullptr && i >= params.draftProbLens[row])
+        {
+            return {nullptr, params.draftTokenIds[row * numDraft + i]};
+        }
+        int64_t const slot = params.draftSlots[row];
+        if (slot < 0 || slot >= params.numSlots)
+        {
+            return {nullptr, -1};
+        }
+        return {params.draftProbs + slot * params.draftSlotStride + i * params.draftRowStride, -1};
+    }
+    else
+    {
+        return {params.draftProbs + (row * numDraft + i) * static_cast<uint32_t>(params.vocabSize), -1};
+    }
+}
+
 //! The distribution a request resamples from: max(0, target - draft) at the first rejected
-//! position, or the target itself when every draft token was accepted (draft == nullptr) or
-//! when the residual has no mass.
+//! position, or the target itself when every draft token was accepted or when the residual has
+//! no mass (targetOnly).
 template <int32_t VEC_SIZE>
-__device__ __forceinline__ void loadResidual(
-    float const* target, float const* draft, bool targetOnly, uint32_t base, uint32_t vocabSize, float (&out)[VEC_SIZE])
+__device__ __forceinline__ void loadResidual(float const* target, DraftRow const& draft, bool targetOnly, uint32_t base,
+    uint32_t vocabSize, float (&out)[VEC_SIZE])
 {
     loadProbs<VEC_SIZE>(target, base, vocabSize, out);
     if (targetOnly)
@@ -100,7 +157,7 @@ __device__ __forceinline__ void loadResidual(
         return;
     }
     float d[VEC_SIZE];
-    loadProbs<VEC_SIZE>(draft, base, vocabSize, d);
+    draft.load<VEC_SIZE>(base, vocabSize, d);
 #pragma unroll
     for (int32_t j = 0; j < VEC_SIZE; ++j)
     {
@@ -108,7 +165,7 @@ __device__ __forceinline__ void loadResidual(
     }
 }
 
-template <int32_t BLOCK_SIZE, int32_t VEC_SIZE>
+template <int32_t BLOCK_SIZE, int32_t VEC_SIZE, bool SLOTS>
 __global__ void __launch_bounds__(BLOCK_SIZE) chainSpeculativeSamplingKernel(ChainSpeculativeSamplingParams params)
 {
     using BlockReduce = cub::BlockReduce<float, BLOCK_SIZE>;
@@ -148,7 +205,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE) chainSpeculativeSamplingKernel(Cha
         {
             int32_t const token = params.draftTokenIds[row * numDraft + i];
             float const pTarget = params.targetProbs[(row * (numDraft + 1) + i) * vocabSize + token];
-            float const pDraft = params.draftProbs[(row * numDraft + i) * vocabSize + token];
+            float const pDraft = draftRow<SLOTS>(params, row, i).at(token, vocabSize);
             // curand_uniform can return exactly 1.0f, which would reject a
             // draft whose acceptance probability min(1, pTarget / pDraft) is 1.
             // Consume the draw either way so the stream does not shift.
@@ -172,7 +229,8 @@ __global__ void __launch_bounds__(BLOCK_SIZE) chainSpeculativeSamplingKernel(Cha
 
     int32_t const pos = sPos;
     float const* target = params.targetProbs + (row * (numDraft + 1) + pos) * vocabSize;
-    float const* draft = pos < numDraft ? params.draftProbs + (row * numDraft + pos) * vocabSize : nullptr;
+    bool const hasDraft = pos < numDraft;
+    DraftRow const draft = hasDraft ? draftRow<SLOTS>(params, row, pos) : DraftRow{nullptr, -1};
     uint32_t const tileSize = BLOCK_SIZE * VEC_SIZE;
 
     // x: target mass, y: residual mass.
@@ -182,9 +240,9 @@ __global__ void __launch_bounds__(BLOCK_SIZE) chainSpeculativeSamplingKernel(Cha
         float t[VEC_SIZE];
         loadProbs<VEC_SIZE>(target, base, vocabSize, t);
         float d[VEC_SIZE] = {};
-        if (draft != nullptr)
+        if (hasDraft)
         {
-            loadProbs<VEC_SIZE>(draft, base, vocabSize, d);
+            draft.load<VEC_SIZE>(base, vocabSize, d);
         }
 #pragma unroll
         for (int32_t j = 0; j < VEC_SIZE; ++j)
@@ -196,7 +254,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE) chainSpeculativeSamplingKernel(Cha
     float2 const blockSums = BlockReducePair(tempStorage.reducePair).Reduce(sums, Float2SumOp{});
     if (tid == 0)
     {
-        sTargetOnly = draft == nullptr || !(blockSums.y > 0.0f);
+        sTargetOnly = !hasDraft || !(blockSums.y > 0.0f);
         sTotal = sTargetOnly ? blockSums.x : blockSums.y;
     }
     __syncthreads();
@@ -337,6 +395,7 @@ __global__ void __launch_bounds__(kBlockSize, 1)
     int32_t const pos = *cluster.map_shared_rank(&sPos, 0);
     float const* target = params.targetProbs + pos * kClusterVocabSize;
     float const* draft = pos < kClusterDraftTokens ? params.draftProbs + pos * kClusterVocabSize : nullptr;
+    DraftRow const denseDraft{draft, -1};
 
     // The tile sums go to CTA 0. Each thread's values go to the CTA that owns its chain.
     float2* const rootTileSums = cluster.map_shared_rank(sTileSums, 0);
@@ -440,7 +499,7 @@ __global__ void __launch_bounds__(kBlockSize, 1)
         uint32_t const base = sTile * kClusterTileSize + tid * kClusterVecSize;
         float value[kClusterVecSize];
         float inclusive[kClusterVecSize];
-        loadResidual<kClusterVecSize>(target, draft, sTargetOnly, base, kClusterVocabSize, value);
+        loadResidual<kClusterVecSize>(target, denseDraft, sTargetOnly, base, kClusterVocabSize, value);
         BlockScan(tempStorage.scan).InclusiveSum(value, inclusive);
 #pragma unroll
         for (int32_t j = 0; j < kClusterVecSize; ++j)
@@ -464,7 +523,7 @@ __global__ void __launch_bounds__(kBlockSize, 1)
         {
             uint32_t const base = tile * kClusterTileSize + tid * kClusterVecSize;
             float value[kClusterVecSize];
-            loadResidual<kClusterVecSize>(target, draft, sTargetOnly, base, kClusterVocabSize, value);
+            loadResidual<kClusterVecSize>(target, denseDraft, sTargetOnly, base, kClusterVocabSize, value);
 #pragma unroll
             for (int32_t j = 0; j < kClusterVecSize; ++j)
             {
@@ -576,20 +635,34 @@ void invokeChainSpeculativeSampling(ChainSpeculativeSamplingParams const& params
     }
     dim3 const grid(params.batchSize);
     dim3 const block(kBlockSize);
+    bool const slots = params.draftSlots != nullptr;
     bool const vectorized = params.vocabSize % 4 == 0 && isAligned(params.targetProbs, sizeof(float4))
-        && isAligned(params.draftProbs, sizeof(float4));
-    if (vectorized && tryLaunchClusterKernel(params, stream))
+        && isAligned(params.draftProbs, sizeof(float4))
+        && (!slots || (params.draftSlotStride % 4 == 0 && params.draftRowStride % 4 == 0));
+    // The cluster kernel reads dense draft rows only.
+    if (vectorized && !slots && tryLaunchClusterKernel(params, stream))
     {
         sync_check_cuda_error(stream);
         return;
     }
     if (vectorized)
     {
-        chainSpeculativeSamplingKernel<kBlockSize, 4><<<grid, block, 0, stream>>>(params);
+        if (slots)
+        {
+            chainSpeculativeSamplingKernel<kBlockSize, 4, true><<<grid, block, 0, stream>>>(params);
+        }
+        else
+        {
+            chainSpeculativeSamplingKernel<kBlockSize, 4, false><<<grid, block, 0, stream>>>(params);
+        }
+    }
+    else if (slots)
+    {
+        chainSpeculativeSamplingKernel<kBlockSize, 1, true><<<grid, block, 0, stream>>>(params);
     }
     else
     {
-        chainSpeculativeSamplingKernel<kBlockSize, 1><<<grid, block, 0, stream>>>(params);
+        chainSpeculativeSamplingKernel<kBlockSize, 1, false><<<grid, block, 0, stream>>>(params);
     }
     sync_check_cuda_error(stream);
 }

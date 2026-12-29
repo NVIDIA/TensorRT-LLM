@@ -85,6 +85,15 @@ struct FusedSamplingParams
     //! distribution -- what the rejection path needs and what a sort-free sampler
     //! cannot hand back.
     float* outputProbs{nullptr};
+    //! Optional [numRows / slotRowsPerRequest] slots: row r writes its distribution (and scratch) in row
+    //! r % slotRowsPerRequest of its request's slot, not the dense row, unless the slot is skipSlot or out of range.
+    int64_t const* outputProbsSlots{nullptr};
+    float* outputSlotProbs{nullptr};
+    int64_t slotStride{0};
+    int64_t slotRowStride{0};
+    int32_t slotRowsPerRequest{1};
+    int64_t numSlots{0};
+    int64_t skipSlot{-1};
 
     int32_t numRows{0};
     int32_t vocabSize{0};

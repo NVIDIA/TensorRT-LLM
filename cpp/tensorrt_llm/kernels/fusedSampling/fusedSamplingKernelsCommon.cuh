@@ -772,6 +772,22 @@ __device__ void walkSupport(T const* rowLogits, int vocabSize, float tempInv, fl
     }
 }
 
+//! Where row `row` writes its distribution (and keeps its scratch): its slot row, or the dense row.
+__device__ __forceinline__ float* probsRow(FusedSamplingParams const& params, int row)
+{
+    if (params.outputProbsSlots != nullptr)
+    {
+        int const request = row / params.slotRowsPerRequest;
+        int64_t const slot = params.outputProbsSlots[request];
+        if (slot >= 0 && slot < params.numSlots && slot != params.skipSlot)
+        {
+            return params.outputSlotProbs + slot * params.slotStride
+                + static_cast<int64_t>(row - request * params.slotRowsPerRequest) * params.slotRowStride;
+        }
+    }
+    return params.outputProbs + static_cast<size_t>(row) * params.vocabSize;
+}
+
 //! A greedy row's outputs: the token is the argmax and the distribution its one-hot.
 template <bool NEED_TOKENS, bool NEED_PROBS>
 __device__ inline void writeGreedyRow(FusedSamplingParams const& params, int row, int argmax, float* rowProbs)
@@ -806,7 +822,7 @@ __device__ void fusedSamplingBody(FusedSamplingParams const& params, FusedSampli
     int const tid = threadIdx.x;
     int const vocabSize = params.vocabSize;
     T const* rowLogits = static_cast<T const*>(params.logits) + static_cast<size_t>(row) * vocabSize;
-    float* rowProbs = NEED_PROBS ? params.outputProbs + static_cast<size_t>(row) * vocabSize : nullptr;
+    float* rowProbs = NEED_PROBS ? probsRow(params, row) : nullptr;
 
     RowParams const rp = loadRowParams(params, row);
 

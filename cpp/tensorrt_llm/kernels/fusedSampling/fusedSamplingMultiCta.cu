@@ -82,7 +82,7 @@ __global__ void smallBatchSplitStatsKernel(FusedSamplingParams params)
     OnlineSoftmax const partial = BlockReduceOnline(temp).Reduce(local, OnlineSoftmaxOp());
     if (tid == 0)
     {
-        float* rowProbs = params.outputProbs + static_cast<size_t>(row) * vocabSize;
+        float* rowProbs = probsRow(params, row);
         reinterpret_cast<OnlineSoftmax*>(rowProbs)[split] = partial;
     }
 }
@@ -99,7 +99,7 @@ __global__ void smallBatchSplitOutputKernel(FusedSamplingParams params)
     RowParams const rp = loadRowParams(params, row);
 
     T const* rowLogits = static_cast<T const*>(params.logits) + static_cast<size_t>(row) * vocabSize;
-    float* rowProbs = params.outputProbs + static_cast<size_t>(row) * vocabSize;
+    float* rowProbs = probsRow(params, row);
     int const splitBegin = static_cast<int>(static_cast<long long>(vocabSize) * split / kSmallBatchSplits);
     int const splitEnd = static_cast<int>(static_cast<long long>(vocabSize) * (split + 1) / kSmallBatchSplits);
     __shared__ OnlineSoftmax sRowStats;
@@ -240,7 +240,7 @@ __global__ void smallBatchSplitFinalizeKernel(FusedSamplingParams params)
     int const vocabSize = params.vocabSize;
     RowParams const rp = loadRowParams(params, row);
     __shared__ FusedSamplingShared<kWideBlock> shared;
-    float* const rowProbs = params.outputProbs + static_cast<size_t>(row) * vocabSize;
+    float* const rowProbs = probsRow(params, row);
     if (rp.greedy)
     {
         // The row's scratch header holds the merged statistics: read the argmax before the one-hot
