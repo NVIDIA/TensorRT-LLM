@@ -54,7 +54,7 @@ from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager, ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
-from tensorrt_llm._torch.speculative.interface import INVALID_PROMPT_LOOKAHEAD_TOKEN
+from tensorrt_llm._torch.speculative.interface import INVALID_PROMPT_LOOKAHEAD_TOKEN, SpecWorkerBase
 from tensorrt_llm._torch.speculative.spec_sampler_base import SampleStateTensorsSpec
 from tensorrt_llm._torch.utils import (
     get_per_request_prefill_cuda_graph_flag,
@@ -151,6 +151,105 @@ def test_bulk_verifying_prefix_matches_per_request_packing(extend_as_context: bo
     assert host.lists.previous_batch_indices == [9, 4]
     assert host.lists.padding_gen_slots == [5]
     assert not host.lists.extend_requests[0].py_needs_onehot_draft_probs
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("mark_real_drafts", "draft_prob_lens"),
+    [
+        (True, [0]),
+        (True, []),
+        (False, []),
+    ],
+)
+def test_prepare_context_draft_publishes_and_consumes_once(
+    mark_real_drafts: bool, draft_prob_lens: list[int]
+) -> None:
+    class _StubWorker(SpecWorkerBase):
+        supports_context_draft = True
+
+        @property
+        def max_draft_len(self) -> int:
+            return 8
+
+        def _forward_impl(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("not called")
+
+    worker = object.__new__(_StubWorker)
+
+    preparer = object.__new__(DecoderInputPreparer)
+    preparer._config = SimpleNamespace(disable_overlap_scheduler=False)
+    preparer._context_draft = None
+    preparer._mark_real_drafts = mark_real_drafts
+    preparer._get_spec_worker = lambda: worker
+
+    req_id = 42
+    slot = 3
+    width = 8
+    metadata = SimpleNamespace(use_rejection_sampling=True, context_draft=None)
+
+    def make_host() -> HostInputs:
+        return HostInputs(
+            use_mrope=False,
+            mrope_dummy_seq_slot=0,
+            extra_inputs=_NO_EXTRA_INPUTS,
+            context_prompt_lookahead=None,
+        )
+
+    # Step 1: final context chunk publishes a ContextDraft.
+    ctx_host = make_host()
+    ctx_host.lists.request_ids.append(req_id)
+    ctx_req = SimpleNamespace(
+        is_dummy=False,
+        is_last_context_chunk=True,
+        py_seq_slot=slot,
+        py_request_id=req_id,
+    )
+    ctx_scheduled = SimpleNamespace(
+        num_context_requests=1,
+        context_requests=[ctx_req],
+        generation_requests=[],
+    )
+    preparer._prepare_context_draft(ctx_host, ctx_scheduled, metadata, width)
+    assert metadata.context_draft is not None
+    assert metadata.context_draft.request_id == req_id
+    assert metadata.context_draft.slot == slot
+
+    # Simulate the worker storing context KV and emitting a full block.
+    metadata.context_draft.stored = True
+    metadata.context_draft.width = width
+
+    # Step 2: first generation step on the same slot consumes the pending proposal.
+    gen_host = make_host()
+    gen_host.lists.request_ids.append(req_id)
+    gen_host.lists.previous_batch_indices.append(slot)
+    gen_host.lists.draft_prob_lens.extend(draft_prob_lens)
+    gen_host.lists.real_draft_rows.append(False)
+    gen_host.lists.padding_gen_slots.append(slot)
+    gen_req = SimpleNamespace(py_seq_slot=slot)
+    gen_scheduled = SimpleNamespace(
+        num_context_requests=0,
+        context_requests=[],
+        generation_requests=[gen_req],
+    )
+    preparer._prepare_context_draft(gen_host, gen_scheduled, metadata, width)
+    assert metadata.context_draft is None
+    assert gen_host.lists.real_draft_rows == [False]
+    if mark_real_drafts:
+        assert gen_host.lists.draft_prob_lens == ([width] if draft_prob_lens else [])
+        assert gen_host.lists.padding_gen_slots == [slot]
+    else:
+        assert gen_host.lists.padding_gen_slots == []
+
+    # Step 3: pending proposal is consumed once and does not apply again.
+    next_host = make_host()
+    next_host.lists.request_ids.append(req_id)
+    next_host.lists.previous_batch_indices.append(slot)
+    next_host.lists.draft_prob_lens.append(0)
+    next_host.lists.padding_gen_slots.append(slot)
+    preparer._prepare_context_draft(next_host, gen_scheduled, metadata, width)
+    assert next_host.lists.draft_prob_lens == [0]
+    assert next_host.lists.padding_gen_slots == [slot]
 
 
 def _input_preparer(**config_changes: Any) -> DecoderInputPreparer:
@@ -604,6 +703,88 @@ def test_zero_fill_row_spans_without_spans_is_noop() -> None:
     buffer = torch.arange(4, dtype=torch.int32)
     _zero_fill_row_spans(buffer, [])
     assert buffer.tolist() == [0, 1, 2, 3]
+
+
+@pytest.mark.cpu_only
+def test_spec_decode_zero_draft_without_previous_tensors_clears_stale_offsets() -> None:
+    """Retiring previous_batch clears next_draft_tokens_device while enable_spec_decode stays True.
+    When dynamic draft scheduling drops runtime_draft_len to 0, surviving generation rows move to
+    generation_requests (extend_requests empty) and must zero stale speculative offsets."""
+    config = decoder_config(spec_config=MTPDecodingConfig(num_nextn_predict_layers=2))
+    buffers = SimpleNamespace(
+        input_ids_cuda=torch.zeros(16, dtype=torch.int32),
+        draft_tokens_cuda=torch.zeros(16, dtype=torch.int32),
+        position_ids_cuda=torch.zeros(16, dtype=torch.int32),
+        gather_ids_cuda=torch.zeros(16, dtype=torch.int32),
+        previous_pos_id_offsets_cuda=torch.full((16,), 2, dtype=torch.int32),
+        previous_kv_lens_offsets_cuda=torch.full((8,), -1, dtype=torch.int32),
+    )
+    model = SimpleNamespace(
+        model_config=SimpleNamespace(pretrained_config=SimpleNamespace(rope_scaling=None)),
+        extra_attrs={},
+    )
+    preparer = input_preparer(config, model=model, buffers=buffers)
+
+    ctx_req = _create_request_with_tokens([5, 6, 7, 8], 2)
+    ctx_req.py_seq_slot = 1
+    gen_req = _create_request_with_tokens([1, 2, 3, 4], 1)
+    gen_req.move_to_next_context_chunk()
+    gen_req.add_new_token(11, 0)
+    gen_req.py_draft_tokens = []
+    gen_req.py_seq_slot = 0
+    gen_req.py_batch_idx = None
+
+    scheduled = ScheduledRequests()
+    scheduled.append_context_request(ctx_req)
+    scheduled.append_generation_request(gen_req)
+
+    host = HostInputs(
+        use_mrope=False,
+        mrope_dummy_seq_slot=0,
+        extra_inputs=_NO_EXTRA_INPUTS,
+        context_prompt_lookahead=None,
+    )
+    attn_metadata = SimpleNamespace(
+        kv_cache_manager=object(),
+        num_seqs=2,
+        num_contexts=1,
+        num_generations=1,
+        num_ctx_tokens=4,
+        num_chunked_ctx_requests=0,
+        kv_lens_cuda=torch.tensor([4, 5], dtype=torch.int32),
+        on_update_kv_lens=Mock(),
+    )
+
+    preparer._pack_context_requests(host, scheduled)
+    preparer._classify_generation_requests(
+        host, scheduled, frozenset(), next_draft_tokens_device=None, enable_spec_decode=True
+    )
+    preparer._pack_generation_requests(host, frozenset(), new_tokens_device=None)
+    preparer._copy_token_ids_to_device(
+        host,
+        scheduled,
+        new_tokens_device=None,
+        new_tokens_lens_device=None,
+        next_draft_tokens_device=None,
+        runtime_draft_len=0,
+        attn_metadata=attn_metadata,
+        enable_spec_decode=True,
+    )
+    preparer._copy_position_ids_to_device(host)
+
+    assert host.lists.extend_requests == []
+    assert host.lists.generation_requests == [gen_req]
+    inputs = {
+        "input_ids": buffers.input_ids_cuda[: host.total_num_tokens],
+        "position_ids": buffers.position_ids_cuda[: host.total_num_tokens].unsqueeze(0),
+        "attn_metadata": attn_metadata,
+    }
+    preparer.preprocess_inputs(inputs, enable_spec_decode=True, runtime_draft_len=0)
+
+    assert buffers.previous_pos_id_offsets_cuda[: host.total_num_tokens].tolist() == [0] * 5
+    assert buffers.previous_kv_lens_offsets_cuda[:2].tolist() == [0, 0]
+    assert inputs["position_ids"][0, 4].item() == 4
+    assert attn_metadata.kv_lens_cuda[1].item() == 5
 
 
 def test_recurrent_chunk_size_reaches_graph_metadata_on_attention_only_rank() -> None:
