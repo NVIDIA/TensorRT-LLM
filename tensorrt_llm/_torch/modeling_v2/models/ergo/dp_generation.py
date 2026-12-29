@@ -156,6 +156,11 @@ class GenerationDecodeTarget(StagedDecodeTarget):
         ):
             rows = range(QUERY_ROWS, batch * QUERY_ROWS + 1, QUERY_ROWS)
         core.comm = prepare_expert_exchange(core, plan is not None, rows[-1])
+        if core.comm is None and self.replica_plan is not None:
+            raise RuntimeError(
+                f"Ergo DEP{self.ranks} generation requires the NVLink one-sided expert exchange on "
+                "every rank: one NVLink domain, its sentinel kernel and the same settings everywhere"
+            )
         if core.comm is not None:
             self._verify_rows = rows
             # All ranks capture the same batches. Only eligible graphs need the extra workspace.
@@ -198,28 +203,32 @@ class GenerationDecodeTarget(StagedDecodeTarget):
         raise NotImplementedError
 
     def _prepare_decode_experts(self) -> DecodeExperts | None:
-        """The launch with replica slots where every rank can run it, else the plain launch.
-        Collective: every rank takes the same plan or none."""
+        """The launch with replica slots for a target that has them, else the plain launch.
+        Collective: every rank takes the same plan or none; a target with replica slots raises."""
         core = self.core
         mapping = core.model_config.mapping
         replica = self.replica_plan
-        if replica is not None and core.dims.decode_replicas == replica.replicas:
-            plan = replica.prepare(mapping, functools.partial(self._decode_expert_layout, replica))
-            if plan is not None:
-                if mapping.rank == 0:
-                    logger.info(
-                        f"Ergo DEP{self.ranks} decode experts: {replica.replicas} replica slot(s) per "
-                        "rank, which the online placement fills with copies of hot experts"
-                    )
-                return plan
-            if mapping.rank == 0:
-                logger.warning(
-                    f"Ergo DEP{self.ranks} decode experts: not every rank can run the launch with "
-                    "replica slots; all ranks keep the plain launch"
-                )
-        return self.expert_plan.prepare(
-            mapping, functools.partial(self._decode_expert_layout, self.expert_plan)
+        if replica is None:
+            return self.expert_plan.prepare(
+                mapping, functools.partial(self._decode_expert_layout, self.expert_plan)
+            )
+        plan = (
+            replica.prepare(mapping, functools.partial(self._decode_expert_layout, replica))
+            if core.dims.decode_replicas == replica.replicas
+            else None
         )
+        if plan is None:
+            raise RuntimeError(
+                f"Ergo DEP{self.ranks} decode experts: not every rank can run the launch with "
+                "replica slots, which needs the native CUDA allocator, the paired shared expert "
+                "and the replica weight layout on every rank"
+            )
+        if mapping.rank == 0:
+            logger.info(
+                f"Ergo DEP{self.ranks} decode experts: {replica.replicas} replica slot(s) per "
+                "rank, which the online placement fills with copies of hot experts"
+            )
+        return plan
 
     def _paired_launch(self, replicas: bool) -> tuple[Callable[[], list[int]], Callable] | None:
         """The layout probe and the launch of the paired expert kernel, with or without replica
@@ -517,8 +526,8 @@ class _GenerationAdmission:
                     "and enough space for a maximum-length request"
                 )
                 logger.warning_once(
-                    f"Ergo DEP16 is using prompt-only KV admission because {reason}.",
-                    key="ergo.dep16.prompt_only_admission",
+                    f"Ergo DEP{dist.tp_size} is using prompt-only KV admission because {reason}.",
+                    key="ergo.dp_generation.prompt_only_admission",
                 )
             return None
         return replace(local, capacity=min(row[0] for row in limits))
@@ -736,6 +745,13 @@ class GenerationWorker(PagedModel):
         # Replica slots run in the paired launch of captured batches, and the placement of the
         # overlap loop fills them. Every rank decides alike; the ranks vote on the launch later.
         replica = decode.replica_plan
+        if replica is not None and group is None:
+            raise RuntimeError(
+                f"Ergo DEP{decode.ranks} generation requires the paired shared expert on every rank: "
+                f"one MNNVL communicator of {decode.ranks} attention-DP ranks in one NVLink domain, "
+                "PDL, CUDA graphs, shared_intermediate_size 8192, no MoE load balancer and no "
+                "forced communication method, deterministic or fault-tolerance mode"
+            )
         replicas = (
             replica.replicas
             if replica is not None

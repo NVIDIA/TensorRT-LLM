@@ -9,6 +9,7 @@ Ergo has no built-in fallback. A refusal states which requirements the deploymen
 from __future__ import annotations
 
 import os
+import platform
 from typing import TYPE_CHECKING, Tuple
 
 import torch
@@ -112,6 +113,65 @@ def _shards_temperature_only_steps(args: TorchLlmArgs) -> bool:
         and args.guided_decoding_backend is None
         and args.watermark_config is None
     )
+
+
+def _dep32_unmet(config: ModelConfig, args: TorchLlmArgs) -> list[str]:
+    """What the DEP32 generation worker's paired expert launch with replica slots needs and this
+    deployment lacks: each would leave it on the standard expert exchange or the plain launch."""
+    cfg, moe = config.pretrained_config, args.moe_config
+    protocol = _worker_env(args, "TRTLLM_NVLINK_ONE_SIDED_A2A_SYNC_PROTOCOL")
+    widths = (
+        getattr(cfg, "shared_intermediate_size", None),
+        getattr(cfg, "moe_intermediate_size", None),
+    )
+    requirements = [
+        (
+            "programmatic dependent launch (TRTLLM_ENABLE_PDL unset or 1)",
+            _worker_env(args, "TRTLLM_ENABLE_PDL") in (None, "1"),
+        ),
+        ("MPI", not mpi_disabled()),
+        (
+            "the overlap scheduler, whose loop moves hot experts into the replica slots",
+            not args.disable_overlap_scheduler,
+        ),
+        ("decode CUDA graphs", args.cuda_graph_config is not None),
+        (
+            "no deterministic mode",
+            _worker_env(args, "FORCE_DETERMINISTIC") != "1"
+            and not torch.are_deterministic_algorithms_enabled(),
+        ),
+        ("TRTLLM_FORCE_COMM_METHOD unset", not _worker_env(args, "TRTLLM_FORCE_COMM_METHOD")),
+        ("no fault-tolerance mode", _worker_env(args, "TLLM_FAULT_TOLERANCE_MODE") != "1"),
+        (
+            "the sentinel protocol of the NVLink one-sided exchange "
+            "(TRTLLM_NVLINK_ONE_SIDED_A2A_SYNC_PROTOCOL unset, auto or sentinel)",
+            protocol is None or protocol.lower() in ("auto", "sentinel"),
+        ),
+        (
+            "TRTLLM_NVLINK_ONE_SIDED_A2A_WORKSPACE_MB unset",
+            not _worker_env(args, "TRTLLM_NVLINK_ONE_SIDED_A2A_WORKSPACE_MB"),
+        ),
+        (
+            "moe_config.tactic unset and use_low_precision_moe_combine off",
+            moe.tactic is None and not moe.use_low_precision_moe_combine,
+        ),
+        ("shared_intermediate_size 8192 and moe_intermediate_size 4096", widths == (8192, 4096)),
+        ("aarch64 hosts", platform.machine().lower() == "aarch64"),
+    ]
+    # The loader sets the captured batch sizes with the serving limits.
+    if config.max_batch_size is not None:
+        from .kernels.paged_verify_launch import QUERY_ROWS
+        from .ops.moe.context_experts import DecodeExperts
+
+        rows = DecodeExperts.verify_rows
+        requirements.append(
+            (
+                f"a decode CUDA graph of {rows[0] // QUERY_ROWS} to {rows[-1] // QUERY_ROWS} "
+                "requests per rank",
+                any(batch * QUERY_ROWS in rows for batch in config.cuda_graph_batch_sizes),
+            )
+        )
+    return [what for what, met in requirements if not met]
 
 
 def _validate_paged_worker(
@@ -226,6 +286,15 @@ def _validate_paged_worker(
     shared = "TRTLLM_DISAGG_SHARED_DRAFT_KV"
     if _worker_env(args, shared) not in ("1", "auto"):
         raise NoTarget(f"Paged Ergo requires {shared}=1 or auto")
+
+    # DEP32 has no slower expert path to fall back on.
+    if layout == _DEP32:
+        missed = _dep32_unmet(config, args)
+        if missed:
+            raise NoTarget(
+                "Paged DEP32 generation runs only its paired expert launch with replica slots, "
+                "which requires " + "; ".join(missed)
+            )
 
 
 def _speculation(spec_config: DecodingBaseConfig | None) -> Tuple[str, bool]:
