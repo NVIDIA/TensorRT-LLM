@@ -313,7 +313,7 @@ def test_owner_without_ssd_room_fails_startup_and_skips_a_late_lend(ssd_root, lo
 
 
 def test_measured_ssd_lend_across_sockets_pays_staging_per_segment(ssd_root, tmp_path):
-    # Socket 0 takes 10 GiB, the rest spills to socket 1: the second owner's own
+    # Socket 0 takes 10 GiB, the rest spills to socket 1: each owner's own
     # 4 GiB staging comes out of the plan, so the job grows by the plan only.
     node = Node(numa_free=10**15)
     driver = Driver(node, {0: 10 * GIB, 1: 10**15})
@@ -327,8 +327,14 @@ def test_measured_ssd_lend_across_sockets_pays_staging_per_segment(ssd_root, tmp
         probes=probes,
     )
     donor._egm_room = lambda numa, auto: driver.usable[0] if numa == 0 else 10**15
-    summary = donor._lend_egm_locked("late_auto0", 0, 20 * GIB, on_lent=lambda nbytes: None)
-    assert [seg["bytes"] for seg in summary["segments"]] == [10 * GIB, 6 * GIB]
+    # The measured entry point pays the first owner's staging too: 24 GiB decided.
+    try:
+        lent, segments = donor._auto_lend_locked(24 * GIB)
+    finally:
+        donor.close()  # releases its registry entry
+    owners = [seg["bytes"] for seg in segments if seg["bytes"]]
+    assert owners == [10 * GIB, 6 * GIB]
+    assert lent + 4 * GIB * len(owners) <= 24 * GIB
 
 
 def test_a_charged_ssd_staging_buffer_does_not_hide_an_uncharged_segment(ssd_root, logs):

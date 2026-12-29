@@ -14,7 +14,7 @@ index 576ef9da..0547743c 100644
              "  enable_client_http_server: Enable client HTTP endpoints "
              "(default false).\n"
 diff --git a/mooncake-store/include/client_service.h b/mooncake-store/include/client_service.h
-index 1de3d63c..d479d1d8 100644
+index 1de3d63c..76d9248d 100644
 --- a/mooncake-store/include/client_service.h
 +++ b/mooncake-store/include/client_service.h
 @@ -464,6 +464,11 @@ class Client {
@@ -123,7 +123,7 @@ index 934e35dc..3ba14a04 100644
       * @brief Partition drained-but-unbucketed offload tasks into NACKs vs
       * carries (pure function; extracted for direct unit testing).
 diff --git a/mooncake-store/include/master_client.h b/mooncake-store/include/master_client.h
-index 43cfddb7..abe25bd1 100644
+index 43cfddb7..0efa8501 100644
 --- a/mooncake-store/include/master_client.h
 +++ b/mooncake-store/include/master_client.h
 @@ -789,6 +789,11 @@ class MasterClient {
@@ -139,7 +139,7 @@ index 43cfddb7..abe25bd1 100644
     private:
      /**
 diff --git a/mooncake-store/include/master_service.h b/mooncake-store/include/master_service.h
-index aa53a161..4fc7e6f5 100644
+index aa53a161..a2bfecbd 100644
 --- a/mooncake-store/include/master_service.h
 +++ b/mooncake-store/include/master_service.h
 @@ -578,6 +578,17 @@ class MasterService {
@@ -176,7 +176,7 @@ index aa53a161..4fc7e6f5 100644
          const std::vector<std::string>& keys, const TenantId& tenant_id,
          bool grant_lease);
 diff --git a/mooncake-store/include/object_metadata.h b/mooncake-store/include/object_metadata.h
-index 7515cb08..d81d7d44 100644
+index 7515cb08..df1defe8 100644
 --- a/mooncake-store/include/object_metadata.h
 +++ b/mooncake-store/include/object_metadata.h
 @@ -32,6 +32,7 @@
@@ -253,7 +253,7 @@ index 268de752..156a0945 100644
  
      std::vector<Node> m_nodes;
 diff --git a/mooncake-store/include/rpc_service.h b/mooncake-store/include/rpc_service.h
-index 6abb3511..fda60928 100644
+index 6abb3511..a5b9a279 100644
 --- a/mooncake-store/include/rpc_service.h
 +++ b/mooncake-store/include/rpc_service.h
 @@ -429,6 +429,13 @@ class WrappedMasterService {
@@ -271,7 +271,7 @@ index 6abb3511..fda60928 100644
      KvEventPublisher::Stats GetKvEventStats() const;
  
 diff --git a/mooncake-store/include/ssd_restore_cache.h b/mooncake-store/include/ssd_restore_cache.h
-index 05e1df41..bf53dd0b 100644
+index d04ac8bf..ecede127 100644
 --- a/mooncake-store/include/ssd_restore_cache.h
 +++ b/mooncake-store/include/ssd_restore_cache.h
 @@ -25,6 +25,7 @@
@@ -303,7 +303,7 @@ index 05e1df41..bf53dd0b 100644
          EraseLocked(key);
          PruneExpiredLocked(now);
          const Holder* owner = holder.get();
-@@ -98,9 +101,18 @@ class SsdRestoreCache {
+@@ -104,9 +107,18 @@ class SsdRestoreCache {
          return e;
      }
  
@@ -323,7 +323,7 @@ index 05e1df41..bf53dd0b 100644
      }
  
      void Clear() {
-@@ -189,6 +201,12 @@ class SsdRestoreCache {
+@@ -195,6 +207,12 @@ class SsdRestoreCache {
      // Cached holders: entries still cached and the bytes each holds.
      std::unordered_map<const Holder*, std::pair<size_t, size_t>> holders_;
      size_t bytes_ = 0;
@@ -337,7 +337,7 @@ index 05e1df41..bf53dd0b 100644
  };
  
 diff --git a/mooncake-store/include/storage_backend.h b/mooncake-store/include/storage_backend.h
-index 3c3cd224..305b4f30 100644
+index 3c3cd224..2160ebf6 100644
 --- a/mooncake-store/include/storage_backend.h
 +++ b/mooncake-store/include/storage_backend.h
 @@ -24,6 +24,10 @@
@@ -529,7 +529,7 @@ index 3af1ab91..d2e895aa 100644
  
  tl::expected<EgmStorePoolConfig, ErrorCode> ParseEgmStorePoolConfig(
 diff --git a/mooncake-store/src/file_storage.cpp b/mooncake-store/src/file_storage.cpp
-index efb4ef0c..7dbdc30a 100644
+index efb4ef0c..e2179c21 100644
 --- a/mooncake-store/src/file_storage.cpp
 +++ b/mooncake-store/src/file_storage.cpp
 @@ -1,12 +1,16 @@
@@ -885,7 +885,7 @@ index efb4ef0c..7dbdc30a 100644
      if (client_ == nullptr) {
          return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
      }
-@@ -1199,25 +1359,213 @@ tl::expected<void, ErrorCode> FileStorage::ProcessPromotionTasks() {
+@@ -1199,25 +1359,231 @@ tl::expected<void, ErrorCode> FileStorage::ProcessPromotionTasks() {
                       << heartbeat_result.error();
          return tl::make_unexpected(heartbeat_result.error());
      }
@@ -917,14 +917,19 @@ index efb4ef0c..7dbdc30a 100644
 +    // notifies; success -> NotifyPromotionSuccess. Only the SSD reads are
 +    // batched (and skipped for promote-on-restore hits). Each chunk allocates
 +    // its DRAM replicas only when it starts, so no allocation waits behind
-+    // the SSD reads of earlier chunks and outlives the master's promotion
-+    // timeout.
++    // the SSD reads of earlier chunks. As in the per-key path, a replica is
++    // allocated before its source is read; one whose source is not ready
++    // within the put-start discard timeout (well inside the master's release
++    // timeout that reaps a staged replica) is not written: the guard
++    // releases it instead.
 +    struct Staged {
 +        const PromotionTaskItem* task;
 +        std::string storage_key;
 +        Replica::Descriptor descriptor;
 +        std::unique_ptr<PromotionStateGuard> guard;
++        std::chrono::steady_clock::time_point allocated;
 +    };
++    const auto max_wait = std::chrono::seconds(DEFAULT_PUT_START_DISCARD_TIMEOUT);
 +    size_t attempted = 0, pressure = 0, ok = 0;
 +    for (size_t begin = 0; begin < tasks.size();
 +         begin += kPromotionLoadChunk) {
@@ -936,6 +941,13 @@ index efb4ef0c..7dbdc30a 100644
 +            if (task.size <= 0) {
 +                LOG(WARNING) << "Promotion: skipping key=" << task.key
 +                             << " with non-positive size=" << task.size;
++                auto release =
++                    client_->NotifyPromotionFailure(task.key, task.tenant_id);
++                if (!release) {
++                    VLOG(1) << "Promotion: NotifyPromotionFailure failed for "
++                               "key="
++                            << task.key << ", error=" << release.error();
++                }
 +                continue;
 +            }
 +            ++attempted;
@@ -961,7 +973,8 @@ index efb4ef0c..7dbdc30a 100644
 +                &task, TenantId(task.tenant_id).MakeScopedKey(task.key),
 +                alloc_result.value().memory_descriptor,
 +                std::make_unique<PromotionStateGuard>(client_.get(), task.key,
-+                                                      task.tenant_id)});
++                                                      task.tenant_id),
++                std::chrono::steady_clock::now()});
 +        }
 +        if (staged.empty()) {
 +            continue;
@@ -979,6 +992,11 @@ index efb4ef0c..7dbdc30a 100644
 +            if (!src) {
 +                LOG(WARNING) << "Promotion: BatchLoad failed for key="
 +                             << st.task->key;
++                continue;  // guard notifies failure
++            }
++            if (std::chrono::steady_clock::now() - st.allocated > max_wait) {
++                LOG(WARNING) << "Promotion: source of key=" << st.task->key
++                             << " was ready too late for its replica";
 +                continue;  // guard notifies failure
 +            }
 +            std::vector<Slice> tx_slices{src->slice};
@@ -1043,7 +1061,7 @@ index efb4ef0c..7dbdc30a 100644
 +            }
 +        }
 +        miss.push_back(i);
-     }
++    }
 +    auto load_set = [&](const std::vector<size_t>& idx) -> bool {
 +        std::vector<std::string> keys;
 +        std::vector<int64_t> sz;
@@ -1072,7 +1090,7 @@ index efb4ef0c..7dbdc30a 100644
 +        // One bad key fails the whole batch read: retry per key so the
 +        // others still promote (old per-key behavior).
 +        for (size_t j : miss) load_set({j});
-+    }
+     }
 +    return out;
 +}
  
@@ -1109,7 +1127,7 @@ index efb4ef0c..7dbdc30a 100644
  }
  
  tl::expected<void, ErrorCode> FileStorage::BatchLoad(
-@@ -1284,9 +1632,10 @@ tl::expected<void, ErrorCode> FileStorage::RegisterLocalMemory() {
+@@ -1284,9 +1650,10 @@ tl::expected<void, ErrorCode> FileStorage::RegisterLocalMemory() {
      // every remote read of an offloaded object fails with "No rkey for MR
      // access" (the pool is only reachable through the address-range lookup,
      // and with remote_accessible=false the rkey array is left empty).
@@ -1122,7 +1140,7 @@ index efb4ef0c..7dbdc30a 100644
      if (!error_code) {
          LOG(ERROR) << "Failed to register local memory: " << error_code.error();
          return error_code;
-@@ -1347,6 +1696,12 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
+@@ -1347,6 +1714,12 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
              }
              alloc_result = allocator.allocate(alloc_size);
          }
@@ -1135,7 +1153,7 @@ index efb4ef0c..7dbdc30a 100644
          if (!alloc_result) {
              return tl::make_unexpected(ErrorCode::BUFFER_OVERFLOW);
          }
-@@ -1368,6 +1723,7 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
+@@ -1368,6 +1741,7 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
          result->lease_timeout = lease_timeout;
      }
      result->total_size = total_size;
@@ -1143,7 +1161,7 @@ index efb4ef0c..7dbdc30a 100644
      return result;
  }
  
-@@ -1405,17 +1761,35 @@ tl::expected<bool, ErrorCode> FileStorage::Exists(const std::string& key) {
+@@ -1405,17 +1779,35 @@ tl::expected<bool, ErrorCode> FileStorage::Exists(const std::string& key) {
  }
  
  bool FileStorage::ReleaseBuffer(uint64_t batch_id) {
@@ -1189,7 +1207,7 @@ index efb4ef0c..7dbdc30a 100644
  }
  
  tl::expected<void, ErrorCode> FileStorage::ReRegisterOffloadedObjects() {
-@@ -1452,6 +1826,9 @@ tl::expected<void, ErrorCode> FileStorage::ReRegisterOffloadedObjects() {
+@@ -1452,6 +1844,9 @@ tl::expected<void, ErrorCode> FileStorage::ReRegisterOffloadedObjects() {
                  for (auto& metadata : metadatas) {
                      metadata.transport_endpoint = local_rpc_addr_;
                  }
@@ -1235,7 +1253,7 @@ index d5f31d05..38e740f6 100644
 +
  }  // namespace mooncake
 diff --git a/mooncake-store/src/master_service.cpp b/mooncake-store/src/master_service.cpp
-index fdc34d8c..e3b5960e 100644
+index fdc34d8c..dede0d28 100644
 --- a/mooncake-store/src/master_service.cpp
 +++ b/mooncake-store/src/master_service.cpp
 @@ -2857,6 +2857,7 @@ bool MasterService::ReadExistence(const ObjectMetadata& metadata,
@@ -1511,7 +1529,7 @@ index a87ea646..b59f75d7 100644
          &WrappedMasterService::CreateCopyTask,
          &WrappedMasterService::CreateMoveTask, &WrappedMasterService::QueryTask,
 diff --git a/mooncake-store/src/storage_backend.cpp b/mooncake-store/src/storage_backend.cpp
-index 8234cc00..59b5efe9 100644
+index 8234cc00..fa69ed63 100644
 --- a/mooncake-store/src/storage_backend.cpp
 +++ b/mooncake-store/src/storage_backend.cpp
 @@ -1,5 +1,9 @@
@@ -2345,6 +2363,31 @@ index 8234cc00..59b5efe9 100644
              return std::make_shared<BucketStorageBackend>(
                  config, bucket_backend_config);
          }
+diff --git a/mooncake-store/tests/file_storage_promotion_test.cpp b/mooncake-store/tests/file_storage_promotion_test.cpp
+index 1ef5c530..77797364 100644
+--- a/mooncake-store/tests/file_storage_promotion_test.cpp
++++ b/mooncake-store/tests/file_storage_promotion_test.cpp
+@@ -5,6 +5,7 @@
+ #include <glog/logging.h>
+ #include <gtest/gtest.h>
+ 
++#include <algorithm>
+ #include <atomic>
+ #include <filesystem>
+ #include <set>
+@@ -264,6 +265,12 @@ TEST_F(FileStoragePromotionTest, NonPositiveSizeSkipped) {
+     // Only k_good should reach AllocStart.
+     EXPECT_EQ(fake->alloc_calls.load(), 1);
+     EXPECT_EQ(fake->last_alloc_key, "k_good");
++    // The next tick takes k_bad: skipped, but its master slot is released.
++    ASSERT_TRUE(CallProcessPromotionTasks().has_value());
++    EXPECT_EQ(fake->alloc_calls.load(), 1);
++    EXPECT_EQ(std::count(fake->notify_failure_keys.begin(),
++                         fake->notify_failure_keys.end(), "k_bad"),
++              1);
+ }
+ 
+ // PromotionAllocStart fails (e.g. master out of DRAM): skip key, no
 diff --git a/mooncake-store/tests/offset_allocator_test.cpp b/mooncake-store/tests/offset_allocator_test.cpp
 index 6bb6cabe..ea2d23c9 100644
 --- a/mooncake-store/tests/offset_allocator_test.cpp
@@ -2426,18 +2469,10 @@ index 6bb6cabe..ea2d23c9 100644
  // Forward declaration
  class AllocatorWrapper;
 diff --git a/mooncake-store/tests/ssd_io_building_blocks_test.cpp b/mooncake-store/tests/ssd_io_building_blocks_test.cpp
-index 20f8a74f..877eb8af 100644
+index 3a145d23..addf71cb 100644
 --- a/mooncake-store/tests/ssd_io_building_blocks_test.cpp
 +++ b/mooncake-store/tests/ssd_io_building_blocks_test.cpp
-@@ -10,6 +10,7 @@
- #include "../src/offset_parallel_write.h"
- #include "../src/uring_read_priority.h"
- #include "config/bucket_backend_config.h"
-+#include "ssd_restore_cache.h"
- 
- namespace mooncake {
- namespace {
-@@ -60,5 +61,19 @@ TEST(SsdIoBuildingBlocks, ReadPrioritySplitsALargeVectorWrite) {
+@@ -66,6 +66,20 @@ TEST(SsdIoBuildingBlocks, ReadPrioritySplitsALargeVectorWrite) {
                size_t{64} << 20);
  }
  
@@ -2455,8 +2490,21 @@ index 20f8a74f..877eb8af 100644
 +    EXPECT_TRUE(cache.Take("k").has_value());
 +}
 +
- }  // namespace
- }  // namespace mooncake
+ TEST(SsdIoBuildingBlocks, RestoreCacheTakeChecksTheEntrysOwnAge) {
+     using Clock = SsdRestoreCache<int>::Clock;
+     SsdRestoreCache<int> cache(1 << 20, std::chrono::seconds(10));
+@@ -73,8 +87,9 @@ TEST(SsdIoBuildingBlocks, RestoreCacheTakeChecksTheEntrysOwnAge) {
+     char bytes[8] = {};
+     const auto t0 = Clock::now();
+     // An older entry queued behind a newer one (clock read before the lock).
+-    cache.Insert("new", holder, bytes, 4, 4, t0 + std::chrono::seconds(5));
+-    cache.Insert("old", holder, bytes + 4, 4, 4, t0);
++    cache.Insert("new", holder, bytes, 4, 4, 0,
++                 t0 + std::chrono::seconds(5));
++    cache.Insert("old", holder, bytes + 4, 4, 4, 0, t0);
+     EXPECT_FALSE(cache.Take("old", t0 + std::chrono::seconds(11)).has_value());
+     EXPECT_TRUE(cache.Take("new", t0 + std::chrono::seconds(11)).has_value());
+ }
 diff --git a/mooncake-store/tests/storage_backend_test.cpp b/mooncake-store/tests/storage_backend_test.cpp
 index 177ce676..29582f00 100644
 --- a/mooncake-store/tests/storage_backend_test.cpp
