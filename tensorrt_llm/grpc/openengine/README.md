@@ -153,26 +153,39 @@ number of requests admitted before decoding (default: 4, per frontend process).
 Cancellation retains admission until outstanding worker threads finish. This
 does not bound encoded requests waiting for admission or engine KV-cache memory.
 
-For video, `Inference.Generate` accepts the TensorRT-LLM extension
+For aggregated requests, `Inference.Generate` accepts the TensorRT LLM extension
 `extra["media_io_kwargs"]`, for example `{"video": {"num_frames": 8}}`.
-Request sampling options override `--media_io_kwargs`, which overrides model preferences.
+Use the same modality objects in the server's `--media_io_kwargs`.
+
+- `video` accepts an integer `num_frames`, a finite number `fps`, a boolean
+  `extract_audio` and a positive integer `max_decoded_frame_bytes`. Only the
+  server can set the boolean `enable_fast_seek`. Request integers must have
+  an absolute value below 2^53 because the protocol stores them as doubles.
+- `image` and `audio` options have no effect without the corresponding media.
+  The image loader accepts only an empty object. The audio loader warns
+  about extra options and ignores them.
+- Each section must be an object. Do not set `format`, `device`,
+  `select_video_frames` or `decoded_memory_reserver` in any section.
+  OpenEngine returns `INVALID_ARGUMENT` for unknown modalities or invalid
+  request options, even on text-only requests.
+
+Request sampling options override server settings, which override model
+preferences. Setting only `fps` or `num_frames` on a request resets the other
+to its loader default. Valid video options have no effect without video.
 The request can lower the server's `max_decoded_frame_bytes` limit but cannot raise it.
+
 OpenEngine always supplies a memory budget. With a byte limit or a memory
 reserver, the loader rejects selections above 32,768 frames or the applicable
 buffer limit. Without either, the loader imposes no fixed index limit.
 It checks the uniform count before allocating indices. A model can select
 fewer frames than the request allows. The loader bounds that selection and
 checks the decoded dimensions again before allocating the frame buffer.
-Setting only `fps` or `num_frames` on a request resets the other to its loader
-default. Only the server can enable fast seek. OpenEngine returns
-`INVALID_ARGUMENT` for unsupported or malformed options. Valid video options
-have no effect on text-only or image-only requests.
 
-For disaggregated serving, prefill accepts request video overrides. Decode
-with `kv.session` rejects these overrides with `INVALID_ARGUMENT` only if the
-request contains video. Decode can reuse prepared inputs without loading video.
-For consistent sampling when decode must reload video, configure matching
-server defaults on both workers and omit request overrides.
+For disaggregated serving, configure the same server video options on both
+workers. Prefill (`context_only`) returns `UNIMPLEMENTED` if a request
+contains video and a nonempty `video` options object. Decode with
+`kv.session` ignores `extra["media_io_kwargs"]`. It reuses the prefill
+preparation when available or reloads the media with server defaults.
 
 Compatible token-ID processors reuse prompt-validation tokens. Other processors
 retain their text-prompt path. For Qwen vision models, context workers also attach
