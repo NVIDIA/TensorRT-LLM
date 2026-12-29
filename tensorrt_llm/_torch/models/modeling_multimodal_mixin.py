@@ -2325,9 +2325,8 @@ class MultimodalModelMixin:
                 from `LlmRequest.py_multimodal_data` alone -- the hashes live on the
                 request, not the params -- so it derives keys there and passes them in.
 
-        Returns `None` when the param is not keyable (missing item metadata, content
-        hashes or processor-kwargs hash, or a request-local embedding is already
-        attached); the caller should treat that as a full miss.
+        Returns `None` if the request already has an embedding or the lookup has
+        no item keys. Treat this as a full miss.
         """
         if param.multimodal_data.get("multimodal_embedding") is not None:
             logger.debug(

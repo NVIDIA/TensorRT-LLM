@@ -59,9 +59,13 @@ All published functionality in the Release Notes has been fully tested and verif
   `build_disagg_prefill_multimodal_inputs()`, which also accepts the keyword-only
   `mm_hashes` argument. Custom processors must migrate these hooks; processors
   defining the removed metadata hook now fail at wrapper creation.
-  Also removed: `MultimodalParams(mm_item_order=...)`, the
-  `multimodal_embedding_lengths` and `layout_metadata` keys in `multimodal_data`,
-  `registry.get_multimodal_encoder_item_metadata`, and `LlmRequest.py_mm_item_order`.
+  Also removed: `MultimodalParams(mm_item_order=...)`,
+  `create_input_processor_with_hash(encoder_cache_enabled=...)`, the
+  `multimodal_embedding_lengths`, `layout_metadata`, and `mm_processor_kwargs_hash`
+  keys in `multimodal_data`, `registry.get_multimodal_encoder_item_metadata`,
+  and `LlmRequest.py_mm_item_order`.
+  The wrapper's item digests now include the processor settings;
+  `multimodal_config.encoder_cache_max_bytes=0` turns off encoder output reuse.
   Read item order and output lengths through `MultimodalParams.item_metadata`.
   Grouped encoders must also include item metadata with exact output embedding lengths
   in `get_dummy_mm_data()` results used for startup profiling. See the
