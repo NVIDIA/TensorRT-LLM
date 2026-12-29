@@ -28,7 +28,7 @@ from tensorrt_llm._torch.modules.linear import (
 from tensorrt_llm._torch.modules.mhc.mhc_lowm import Csa2ObMhc, Csa2ObPartials
 from tensorrt_llm._torch.modules.multi_stream_utils import do_multi_stream
 from tensorrt_llm._torch.modules.rms_norm import RMSNorm
-from tensorrt_llm._torch.utils import MxFp8QuantizedTensor, is_torch_compiling
+from tensorrt_llm._torch.utils import MxFp8QuantizedTensor, is_torch_compiling, unswizzle_sf
 from tensorrt_llm._utils import get_sm_version, is_blackwell_datacenter, is_sm_100f
 from tensorrt_llm.functional import PositionEmbeddingType, RotaryScalingType
 from tensorrt_llm.logger import logger
@@ -450,8 +450,12 @@ class DeepseekV41Attention(nn.Module):
         self._o_a_fp8_block128 = False
         self.o_a_proj_dequant = None
         self.register_buffer("o_a_proj_scale", None)
-        # UE8M0 scales equal to power-of-two 128-block O-A scales, for MXFP8 GEMMs.
+        # O-A's UE8M0 scales per 1x32 for MXFP8 GEMMs: power-of-two 128-block scales repeated, or
+        # the stored 32-block scales themselves.
         self.register_buffer("_o_a_mxfp8_scale", None, persistent=False)
+        # The stored 32-block scales as linear [groups * rank, depth / 32] codes for the small-M
+        # GEMM, where the MXFP8 O-A paths take the stored weights (SM103).
+        self.register_buffer("_o_a_lowm_scale", None, persistent=False)
         self.register_buffer("_fp8_alpha", torch.ones(1, dtype=torch.float32), persistent=False)
         o_b_backends = splitk_backends
         if (
@@ -631,6 +635,23 @@ class DeepseekV41Attention(nn.Module):
             from .projection import mxfp8_weight_scale
 
             new_o_a_mxfp8 = mxfp8_weight_scale(self.o_a_proj_scale)
+        elif (
+            get_sm_version() == 103
+            and self.projection_quantization == "mxfp8"
+            and self.o_a_proj_scale is not None
+            and self.o_a_proj_scale.dtype == torch.uint8
+        ):
+            # SM103 runs the stored 32-block O-A on the MXFP8 O-A paths: its swizzled UE8M0 scales
+            # feed the grouped MXFP8 GEMM as they are, their linear codes the small-M GEMM.
+            groups, rank, depth = self.o_a_proj.shape
+            new_o_a_mxfp8 = self.o_a_proj_scale.reshape(groups, -1)
+            codes = torch.cat(
+                [unswizzle_sf(s, rank, depth, 32)[:rank, : depth // 32] for s in new_o_a_mxfp8]
+            )
+            if self._o_a_lowm_scale is not None and self._o_a_lowm_scale.shape == codes.shape:
+                self._o_a_lowm_scale.copy_(codes)
+            else:
+                self._o_a_lowm_scale = codes.contiguous()
         existing_o_a_mxfp8 = getattr(self, "_o_a_mxfp8_scale", None)
         if (
             existing_o_a_mxfp8 is not None
@@ -1278,7 +1299,7 @@ class DeepseekV41Attention(nn.Module):
             return False
         if not (
             self._small_m(rows)
-            and self._o_a_fp8_block128
+            and (self._o_a_fp8_block128 or self._o_a_lowm_scale is not None)
             and self.o_a_proj.dtype == torch.float8_e4m3fn
             and isinstance(linear.quant_method, MXFP8LinearMethod)
             and linear.quant_method.use_cutlass
@@ -1761,12 +1782,21 @@ class DeepseekV41Attention(nn.Module):
         rows = output.shape[0]
         positions = positions.reshape(-1)
         groups, rank, depth = self.o_a_proj.shape
+        block128 = (
+            self.o_a_proj_scale is not None
+            and self.o_a_proj_scale.dtype == torch.float32
+            and self.o_a_proj_scale.shape == (groups, rank // 128, depth // 128)
+        )
+        # The stored 32-block scales take the small-M GEMM only (no block-128 fallback).
+        row_codes = (
+            self._o_a_lowm_scale is not None
+            and output.dtype == torch.bfloat16
+            and self._lowm_o_a(rows)
+        )
         return (
             self._small_m(rows)
             and self.o_a_proj.dtype == torch.float8_e4m3fn
-            and self.o_a_proj_scale is not None
-            and self.o_a_proj_scale.dtype == torch.float32
-            and self.o_a_proj_scale.shape == (groups, rank // 128, depth // 128)
+            and (block128 or row_codes)
             and self.qk_nope_head_dim == 448
             and self.qk_rope_head_dim == 64
             and not self.inverse_rotary_emb.is_neox
@@ -1792,7 +1822,7 @@ class DeepseekV41Attention(nn.Module):
         return (
             is_blackwell_datacenter()
             and self.projection_quantization != "bf16"
-            and self._o_a_fp8_block128
+            and (self._o_a_fp8_block128 or self._o_a_lowm_scale is not None)
             and output.dtype == torch.bfloat16
             and self._small_m_o_a_fits(output, positions)
             and self._lowm_o_a(output.shape[0])
@@ -1840,7 +1870,9 @@ class DeepseekV41Attention(nn.Module):
             latent = fp8_grouped_lowm(
                 output.reshape(rows, -1).contiguous(),
                 self.o_a_proj.view(groups * rank, depth),
-                self.o_a_proj_scale.view(groups * rank // 128, depth // 128),
+                self.o_a_proj_scale.view(groups * rank // 128, depth // 128)
+                if self._o_a_fp8_block128
+                else self._o_a_lowm_scale,
                 rank,
                 inverse_rope=None
                 if rotated_back
@@ -2025,6 +2057,12 @@ class DeepseekV41Attention(nn.Module):
             raise RuntimeError("Load CSA2 native grouped projection scales before forward")
         if output.shape[0] == 0:
             return output.new_empty((0, self.o_b_proj.out_features))
+        if self._o_a_mxfp8_scale is not None and not inverse_rope_applied:
+            projected = self._project_output_small_m(output, positions, streamk_mhc=streamk_mhc)
+            if projected is None:
+                projected = self._project_output_mxfp8(output, positions, streamk_mhc=streamk_mhc)
+            if projected is not None:
+                return projected
         if not inverse_rope_applied:
             torch.ops.trtllm.mla_rope_inplace(
                 output,
@@ -2595,6 +2633,7 @@ class DeepseekV41Attention(nn.Module):
             and self.backend.sparse_params.use_packed_sparse_attention
             and not self.inverse_rotary_emb.is_neox
             and not self._o_a_fp8_block128
+            and self._o_a_mxfp8_scale is None
         )
         # A context-only batch run by the fused context kernel gets the grouped128 inverse-RoPE/FP8
         # projection input straight from that kernel (data, scale, positions, cos/sin).
@@ -2653,7 +2692,6 @@ class DeepseekV41Attention(nn.Module):
                         or (attn_metadata.num_ctx_tokens == 0 and positions.is_contiguous())
                     )
                     and self._compute.takes_mxfp8_output
-                    and self._o_a_fp8_block128
                     and not inverse_rope_applied
                     # Only plans whose schedule can store it get the buffers; the others write BF16.
                     and self._compute.writes_mxfp8_output(

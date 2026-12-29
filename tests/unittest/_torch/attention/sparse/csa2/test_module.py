@@ -1273,7 +1273,9 @@ def test_decode_graph_q_b_normalizes_without_indexer(monkeypatch, rows):
 def test_native_grouped_output_paths_and_replay(monkeypatch, block, path):
     torch.manual_seed(944)
     model, weights = _native_model(grouped_block=block)
-    assert (model._o_a_mxfp8_scale is not None) == (block == 128)
+    # SM103 runs the stored 32-block scales on the MXFP8 O-A paths as they are.
+    stored_mxfp8 = block == 32 and torch.cuda.get_device_capability() == (10, 3)
+    assert (model._o_a_mxfp8_scale is not None) == (block == 128 or stored_mxfp8)
     model._small_m_projection = path == "small_m"
     if path == "fp8_bmm":
         model._o_a_mxfp8_scale = None
@@ -1298,7 +1300,7 @@ def test_native_grouped_output_paths_and_replay(monkeypatch, block, path):
     positions = torch.tensor([1, 5, 11], dtype=torch.int32, device="cuda")
     for _ in range(3):
         model._project_output(values.clone(), positions)
-    if path in ("small_m", "mxfp8", "mxfp8_latent"):
+    if path in ("small_m", "mxfp8", "mxfp8_latent") or stored_mxfp8:
         assert "fused_inv_rope_fp8_quant_vllm_port" not in calls
         assert bmm_op not in calls
     elif block == 128:
@@ -1342,6 +1344,54 @@ def test_native_grouped_output_paths_and_replay(monkeypatch, block, path):
         reference = F.linear(latent, weights["wo_b.weight"].float() / 16)
         error = (captured.float() - reference).norm() / reference.norm().clamp_min(1e-6)
         assert error < 0.12
+
+
+@skip_pre_blackwell
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("path", ["mxfp8", "small_m"])
+@torch.inference_mode()
+def test_stored_block32_o_a_matches_dequantized_checkpoint(monkeypatch, path):
+    """O-A reads the stored E4M3 weights with their 32x32 UE8M0 scales: every 32-row band of the
+    latent matches the dequantized checkpoint, including one 2**-27 below the rest of its 128-row
+    tile, which a 128x128 requantization flushes to zero."""
+    from tensorrt_llm._torch.modules.linear import flashinfer_mxfp8_decode_graph_capture
+
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("SM103 runs the stored 32-block O-A on the MXFP8 paths")
+    torch.manual_seed(1017)
+    model, weights = _native_model(grouped_block=32)
+    codes = torch.randint(
+        118, 128, weights["wo_a.weight_scale_inv"].shape, dtype=torch.uint8, device="cuda"
+    )
+    codes[0] = 100
+    weights["wo_a.weight_scale_inv"] = codes
+    model.load_hf_weights(weights)
+    assert not model._o_a_fp8_block128 and model._o_a_mxfp8_scale is not None
+    # O-B takes the BF16 latent, which the identity hands back.
+    model.o_b_proj.reduce_output = True
+    monkeypatch.setattr(model, "_o_b", lambda latent: latent)
+    monkeypatch.setattr(model, "_lowm_projects", lambda linear, rows: False)
+    model._small_m_projection = path == "small_m"
+    rows = 6
+    values = torch.randn(rows, 8, 512, device="cuda", dtype=torch.bfloat16)
+    positions = torch.randint(0, 32, (rows,), dtype=torch.int32, device="cuda")
+    if path == "small_m":
+        with flashinfer_mxfp8_decode_graph_capture():
+            assert model._small_m_o_a_fits(values.flatten(1), positions)
+            latent = model._project_output(values.clone(), positions)
+    else:
+        latent = model._project_output(values.clone(), positions)
+    scale = torch.exp2(codes.float() - 127).repeat_interleave(32, 0).repeat_interleave(32, 1)
+    o_a = (weights["wo_a.weight"].float() * scale).reshape(2, 128, 2048)
+    rotated = _rotate(values, positions, model.rotary_emb.rotary_cos_sin, inverse=True)
+    expected = torch.einsum("qgd,grd->qgr", rotated.float().reshape(rows, 2, 2048), o_a)
+    latent = latent.float().reshape(rows, 2, 128)
+    # BF16 activations on the small-M kernel, MXFP8 activations on the grouped GEMM.
+    tolerance = 1e-2 if path == "small_m" else 6e-2
+    for band in range(8):
+        columns = slice(band % 4 * 32, band % 4 * 32 + 32)
+        got, want = latent[:, band // 4, columns], expected[:, band // 4, columns]
+        assert (got - want).norm() <= tolerance * want.norm(), band
 
 
 @pytest.mark.parametrize("offset", [-1, 7], ids=["below", "above"])
@@ -4520,6 +4570,9 @@ def test_sm103_context_native_mxfp8_projection(monkeypatch, fused_context_cache)
     monkeypatch.setattr(model, "_project_grouped_mxfp8", record)
     actual = _prefill_outputs([model], manager, requests, hidden)
     monkeypatch.setattr(gen_fmha, "sm103_engine_supported", lambda _: False)
+    # The reference takes the original GEMMs, not SM103's stored-weight O-A paths.
+    monkeypatch.setattr(model, "_o_a_mxfp8_scale", None)
+    monkeypatch.setattr(model, "_o_a_lowm_scale", None)
     expected = _prefill_outputs([model], manager, requests, hidden)
     assert calls == [True, False]
     # Centered FP32 softmax and the legacy BF16 path can round differently before quantization.
