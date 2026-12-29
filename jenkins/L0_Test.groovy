@@ -2157,7 +2157,8 @@ def getSharedCacheLaunch(pipeline, SlurmCluster cluster, String clusterName, Str
         return [
             root: "${cluster.scratchPath}/users/svc_tensorrt/ci_cache/kernel_cache/${parsed.version}",
             policy: parsed.policy,
-            postMerge: postMergeBuildNumber ==~ /[1-9][0-9]*/,
+            // A manually selected post-merge stage on a PR must stay read-only.
+            postMerge: !globalVars[GITHUB_PR_API_URL] && (postMergeBuildNumber ==~ /[1-9][0-9]*/),
             helper: pipeline.readFile(file: "${llmSrcLocal}/jenkins/scripts/slurm_cache_sbatch.sh"),
             adapter: pipeline.readFile(file: "${llmSrcLocal}/jenkins/scripts/shared_cache_adapter.py", encoding: "Base64"),
         ]

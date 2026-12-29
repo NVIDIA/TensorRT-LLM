@@ -28,6 +28,9 @@ cache_cleanup() {
 
 cache_prepare() {
     sharedCacheMounts=''
+    cacheLocal=''
+    cacheRoot=''
+    unset TRTLLM_CACHE_POLICY TRTLLM_CACHE_WRITEBACK
     local root=$1
     if ! timeout -k 2s 10s bash -c '
         dir=$1
@@ -49,7 +52,7 @@ cache_prepare() {
     fi
     cacheLocal=$localPath
     trap cache_cleanup EXIT
-    sharedCacheMounts+=",$cacheLocal:/tmp/trtllm_shared"
+    sharedCacheMounts+=",$cacheLocal:/tmp/trtllm_shared:rw"
     export TRTLLM_CACHE_WRITEBACK="${SLURM_JOB_ID}_${SLURM_RESTART_COUNT:-0}"
 }
 
@@ -63,14 +66,14 @@ cache_all_passed() {
 }
 
 cache_publish() {
-    [[ -n "${cacheLocal:-}" && "${DISABLE_SHARED_CACHE:-0}" != 1 ]] || return 0
+    [[ -n "${cacheLocal:-}" && -n "${TRTLLM_CACHE_WRITEBACK:-}" && "${DISABLE_SHARED_CACHE:-0}" != 1 ]] || return 0
     if ! cache_all_passed "$1"; then
         echo "[shared_cache] Skip writeback: missing or failed rank."
         return 0
     fi
-    # Use a fresh image and the adapter captured at submission. Never execute code from the test workspace.
-    cache_one_per_node --time=00:25:00 --container-image="$enrootImagePath" --no-container-mount-home --container-workdir=/tmp \
-        --container-mounts="$cacheLocal:/tmp/trtllm_shared:ro,$cacheRoot:/ci-cache/kernel_cache" \
+    # Start an unnamed container without the test workspace or its environment.
+    cache_one_per_node --time=00:25:00 --export=TRTLLM_CACHE_POLICY --container-image="$enrootImagePath" --no-container-mount-home --container-workdir=/tmp \
+        --container-mounts="$cacheLocal:/tmp/trtllm_shared:ro,$cacheRoot:/ci-cache/kernel_cache:rw" \
         python3 -I -c 'import base64,sys; exec(compile(base64.b64decode(sys.argv.pop()),"shared_cache_adapter.py","exec"))' store "$2" ||
         echo "[shared_cache] Writer failed. Keeping the test result."
 }

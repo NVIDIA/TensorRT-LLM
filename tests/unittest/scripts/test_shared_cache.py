@@ -96,12 +96,19 @@ source "$1/slurm_shared_cache.sh"
 jobWorkspace=$2
 SLURM_JOB_ID=123
 SLURM_JOB_NUM_NODES=2
-cacheLocal=/tmp/test
-cacheRoot=/store
 enrootImagePath=image
 srun() { echo "$*" >> "$jobWorkspace/calls"; }
-TRTLLM_CACHE_POLICY=test
-TRTLLM_CACHE_WRITEBACK=123_0
+cacheLocal=/tmp/stale
+TRTLLM_CACHE_WRITEBACK=stale
+cache_prepare "$jobWorkspace" test pre_merge
+test "$sharedCacheMounts" = ",$jobWorkspace:/ci-cache/kernel_cache:ro"
+test -z "${TRTLLM_CACHE_WRITEBACK:-}"
+cache_publish 2 code
+test ! -e "$jobWorkspace/calls"
+cache_prepare "$jobWorkspace" test post_merge
+trap - EXIT
+test "$sharedCacheMounts" = ",$jobWorkspace:/ci-cache/kernel_cache:ro,/tmp/trtllm-ci-123-0:/tmp/trtllm_shared:rw"
+rm "$jobWorkspace/calls"
 shared_cache_init
 SLURM_PROCID=0 shared_cache_finish 0
 cache_publish 2 code
@@ -115,7 +122,9 @@ TRTLLM_CACHE_WRITEBACK=123_1
 cache_publish 2 code
 test "$(wc -l < "$jobWorkspace/calls")" -eq 1
 grep -q -- '--ntasks-per-node=1' "$jobWorkspace/calls"
-grep -q -- '/tmp/test:/tmp/trtllm_shared:ro,/store:/ci-cache/kernel_cache' "$jobWorkspace/calls"
+grep -q -- '--export=TRTLLM_CACHE_POLICY ' "$jobWorkspace/calls"
+if grep -q -- '--container-name' "$jobWorkspace/calls"; then exit 1; fi
+grep -Fq -- "--container-mounts=$cacheLocal:/tmp/trtllm_shared:ro,$cacheRoot:/ci-cache/kernel_cache:rw " "$jobWorkspace/calls"
 """,
             "bash",
             str(SCRIPTS),
@@ -123,6 +132,14 @@ grep -q -- '/tmp/test:/tmp/trtllm_shared:ro,/store:/ci-cache/kernel_cache' "$job
         ],
         check=True,
     )
+
+
+def test_writer_rejects_writable_input(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(adapter, "LOCAL", tmp_path / "kernel_cache")
+    monkeypatch.setenv("TRTLLM_CACHE_POLICY", resolve()["policy"])
+    monkeypatch.setattr("sys.argv", ["adapter", "store"])
+    with pytest.raises(ValueError, match="read-only local inputs"):
+        adapter.main()
 
 
 def test_bundle_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

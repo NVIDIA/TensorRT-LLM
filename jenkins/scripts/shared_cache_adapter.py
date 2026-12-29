@@ -370,6 +370,9 @@ def main() -> None:
     app = request["app"]
     operation = args.operation
     start = time.time_ns() // 1000000
+    if operation == "store":
+        if not os.statvfs(LOCAL.parent).f_flag & os.ST_RDONLY or os.statvfs(ROOT).f_flag & os.ST_RDONLY:
+            raise ValueError("Expected read-only local inputs and a writable shared cache")
     module = runtime()
     if operation == "load":
         result = load(ROOT, LOCAL, app, module)
