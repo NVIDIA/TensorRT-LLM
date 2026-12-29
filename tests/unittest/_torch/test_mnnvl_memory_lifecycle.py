@@ -893,6 +893,7 @@ def comm_cache_cls():
         _CommCacheMemory.comm = None
         _CommCacheMemory.comm_signature = None
         _CommCacheMemory.allocated_map = {}
+        _CommCacheMemory._unreleased_reservations = []
         _CommCacheMemory.current_start_address = 0
         _CommCacheMemory.current_rank_stride = 0
         _CommCacheMemory.current_mem_offset = 0
@@ -1068,6 +1069,29 @@ def test_peer_buffers_agree_on_address_setup_before_handle_exchange(
     assert (cls.current_start_address, cls.current_rank_stride) == (1024, 256)
     assert (cls.current_mem_offset, cls.current_address_comm_size) == (240, 2)
     assert not cls.allocated_map
+    assert cls._unreleased_reservations == (
+        [(4096, 2 * cls.fabric_page_size)] if failure == "free" else []
+    )
+
+
+@pytest.mark.cpu_only
+def test_tp_exchange_never_caches_a_failed_collective(monkeypatch):
+    from tensorrt_llm import _utils
+    from tensorrt_llm._torch.distributed import ll_exchange
+
+    mapping = Mapping(world_size=2, rank=0, tp_size=2, gpus_per_node=1)
+    monkeypatch.setattr(_utils, "mpi_disabled", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(mnnvl.MnnvlMemory, "supports_mnnvl", lambda: True)
+    monkeypatch.setattr(
+        mnnvl, "TpMnnvlMemory", Mock(side_effect=mnnvl.MnnvlCollectiveError("export"))
+    )
+    monkeypatch.setattr(ll_exchange, "_GROUP_EXCHANGES", {})
+
+    with pytest.raises(mnnvl.MnnvlCollectiveError, match="export"):
+        ll_exchange.get_tp_group_exchange(mapping, 2, 4096, 1, 1)
+    assert not ll_exchange._GROUP_EXCHANGES
 
 
 def test_reserved_address_range_is_not_shared_across_communicator_sizes(

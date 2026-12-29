@@ -225,8 +225,12 @@ def _checkpoint_allgather(
         raise
 
 
-class MnnvlCollectiveError(RuntimeError):
-    """The communicator failed. Do not start another collective on it."""
+class MnnvlCollectiveError(Exception):
+    """The communicator failed. Do not start another collective on it.
+
+    Optional TP exchanges catch RuntimeError to cache an agreed allocation
+    refusal. A transport failure gives no such agreement and must escape.
+    """
 
 
 class MnnvlRollbackError(RuntimeError):
@@ -335,6 +339,7 @@ class MnnvlMemory:
         "comm_signature": None,
         "allocated_map": dict,  # callable for fresh dict.
         "address_refcnt": dict,  # callable for fresh dict.
+        "_unreleased_reservations": list,
         # Derived from get_allocation_prop(), whose handle type differs per class.
         "allocation_granularity": 0,
     }
@@ -348,6 +353,9 @@ class MnnvlMemory:
     comm_signature = None
     allocated_map = {}
     address_refcnt = {}
+    # Failed provisional frees are ambiguous. Keep the original (base, length)
+    # for diagnostics, separate from reusable windows and published mappings.
+    _unreleased_reservations: list[tuple[int, int]] = []
     allocation_granularity: int = 0
 
     def __init_subclass__(cls, **kwargs):
@@ -906,14 +914,15 @@ class MnnvlMemory:
                 if cls.address_refcnt.get(record.start_address) == 0:
                     cls.address_refcnt.pop(record.start_address)
             if reserved_new_address:
+                base, length = cls.current_start_address, comm_size * cls.current_rank_stride
                 try:
                     # A failed unmap pins even a newly reserved window.
-                    if cls.current_start_address not in cls.address_refcnt:
-                        device_ptr = cuda.CUdeviceptr(cls.current_start_address)
-                        _check_cu_result(
-                            cuda.cuMemAddressFree(device_ptr, comm_size * cls.current_rank_stride)
-                        )
-                except Exception as error:
+                    if base not in cls.address_refcnt:
+                        _check_cu_result(cuda.cuMemAddressFree(cuda.CUdeviceptr(base), length))
+                except BaseException as error:
+                    cls._unreleased_reservations.append((base, length))
+                    if not isinstance(error, Exception):
+                        raise
                     _rollback_failed(failure, error)
                 finally:
                     (
