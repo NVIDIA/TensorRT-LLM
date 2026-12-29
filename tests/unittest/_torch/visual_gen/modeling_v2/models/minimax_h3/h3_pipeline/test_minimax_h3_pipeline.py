@@ -2478,12 +2478,16 @@ def test_prepare_request_applies_exif_orientation_for_implicit_canvas(
     assert data_url_frame.getpixel((2, 37)) == (0, 0, 255)
     assert data_url_frame.getpixel((27, 37)) == (0, 0, 255)
 
-    # EXIF-oriented HTTP JPEG URL routed through load_image (only _safe_request_get mocked)
+    # Exercise real HTTP image decoding, including alpha compositing.
+    http_images = {
+        "https://example.com/rotated.jpg": exif_rotated_bytes,
+        "https://example.com/rotated.png": rgba_transparent_png_bytes,
+    }
+
     def _fake_safe_request_get(url: str, *, stream: bool = False, **kwargs: object) -> object:
-        assert url == "https://example.com/rotated.jpg"
         assert stream is True
         del kwargs
-        return SimpleNamespace(raw=BytesIO(exif_rotated_bytes))
+        return SimpleNamespace(raw=BytesIO(http_images[url]))
 
     monkeypatch.setattr(inputs_utils, "_safe_request_get", _fake_safe_request_get)
     http_exif_request = SimpleNamespace(
@@ -2516,6 +2520,30 @@ def test_prepare_request_applies_exif_orientation_for_implicit_canvas(
     )
     assert http_prepared[0].size == (portrait_canvas[1], portrait_canvas[0])
     _assert_top_right_red_only(http_prepared[0])
+
+    # The existing loader behavior is unchanged unless orientation is requested.
+    png_url = "https://example.com/rotated.png"
+    assert inputs_utils.load_image(png_url).size == (40, 30)
+    http_exif_request.params.image_reference[0].content = png_url
+    http_exif_request.params.height = None
+    http_exif_request.params.width = None
+    http_exif_request.prepared_inputs = {}
+    pipeline.prepare_request(http_exif_request)
+    http_png_frame = http_exif_request.prepared_inputs["keyframes"][0]
+    assert http_png_frame.size == (30, 40)
+    assert (http_exif_request.params.height, http_exif_request.params.width) == portrait_canvas
+    assert http_png_frame.tobytes() == data_url_frame.tobytes()
+    http_png_prepared = pipeline._prepare_keyframes(
+        http_exif_request.prepared_inputs["keyframes"],
+        http_exif_request.prepared_inputs["keyframe_anchors"],
+        http_exif_request.params.height,
+        http_exif_request.params.width,
+    )
+    assert http_png_prepared[0].size == (portrait_canvas[1], portrait_canvas[0])
+    expected_png = data_url_frame.resize(
+        (portrait_canvas[1], portrait_canvas[0]), Image.Resampling.LANCZOS
+    )
+    assert http_png_prepared[0].tobytes() == expected_png.tobytes()
 
 
 @pytest.mark.parametrize(

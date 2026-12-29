@@ -601,6 +601,8 @@ class H3PipelineBase(BasePipeline):
                             keyframes.append(
                                 convert_image_mode(ImageOps.exif_transpose(image), "RGB")
                             )
+                    elif parsed.scheme in ("http", "https"):
+                        keyframes.append(load_image(raw_uri, apply_exif_orientation=True))
                     else:
                         keyframes.append(
                             convert_image_mode(ImageOps.exif_transpose(load_image(raw_uri)), "RGB")
