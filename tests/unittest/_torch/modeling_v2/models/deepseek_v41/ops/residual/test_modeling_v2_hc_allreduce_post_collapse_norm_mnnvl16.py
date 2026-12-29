@@ -60,6 +60,23 @@ def _poison_unnamed(x: MoeUnfinalized) -> MoeUnfinalized:
     return MoeUnfinalized(shared=x.shared, fc2=fc2, scales=scales, perm=x.perm)
 
 
+def _recorded(module, name: str, calls: list):
+    """Patch `module.name` to append each call's bound arguments (by name) to `calls` and run it."""
+    import inspect
+    from unittest.mock import patch
+
+    fn = getattr(module, name)
+    signature = inspect.signature(fn)
+
+    def run(*a, **k):
+        bound = signature.bind(*a, **k)
+        bound.apply_defaults()
+        calls.append(bound.arguments)
+        return fn(*a, **k)
+
+    return patch.object(module, name, run)
+
+
 def _mnnvl16_rank_body(world, n, moe, tp=None, ob_k=0, six_rows=False):
     from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_post_collapse_norm import (  # noqa: E501
         hc_post_collapse_norm,
@@ -126,29 +143,50 @@ def _mnnvl16_rank_body(world, n, moe, tp=None, ob_k=0, six_rows=False):
     agree(fused(*args), ref(*args))
     if moe:
         agree(fused(_poison_unnamed(args[0]), *args[1:]), ref(*args))
-    # CUDA-graph replays on new data, each rank arriving late by its own (rank, step) delay
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        fused(*args)
-        library(y)
-    torch.cuda.current_stream().wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        out = fused(*args)
-        lib_out = library(y)
-    for step in range(16):
-        gx = torch.Generator(device="cuda").manual_seed(1000 * (step + 1) + rank % tp)
-        _refresh(args[0], moe, gx)
-        y.copy_(torch.randn(y.shape, generator=gx, device="cuda"))
-        torch.cuda.synchronize()
-        comm.Barrier()
-        torch.cuda._sleep(((rank * 7 + step * 5) % 16) * 4000)  # up to ~60 us of skew
-        graph.replay()
-        torch.cuda.synchronize()
-        agree(out, ref(*args))
-        lib_bitwise = library_ok(lib_out, _rank_order_sum(comm, y)) and lib_bitwise
-        assert _same_on_every_rank(comm, out)
+
+    def replays(x, steps):
+        """CUDA-graph replays of the boundary over `x` on new data, each rank arriving late by its own (rank, step)
+        delay; whether the library's sums were rank-order sums bit for bit."""
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            fused(x, *args[1:])
+            library(y)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = fused(x, *args[1:])
+            lib_out = library(y)
+        bitwise = True
+        for step in range(steps):
+            gx = torch.Generator(device="cuda").manual_seed(1000 * (step + 1) + rank % tp)
+            _refresh(x, moe, gx)
+            y.copy_(torch.randn(y.shape, generator=gx, device="cuda"))
+            torch.cuda.synchronize()
+            comm.Barrier()
+            torch.cuda._sleep(((rank * 7 + step * 5) % 16) * 4000)  # up to ~60 us of skew
+            graph.replay()
+            torch.cuda.synchronize()
+            agree(out, ref(*args))
+            bitwise = library_ok(lib_out, _rank_order_sum(comm, y)) and bitwise
+            assert _same_on_every_rank(comm, out)
+        return bitwise
+
+    lib_bitwise = replays(args[0], 16) and lib_bitwise
+    if six_rows and moe and mhc_lowm._ENABLE_PDL:
+        # The low-latency decode's form behind a captured CuTe FC2 (BF16 routing weights): the residual and routes
+        # load before the wait, the same bits
+        from tensorrt_llm._torch.kernels.blackwell.mhc import rsar
+        from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe
+
+        lamport.enable_sm103_six_rows(early_routes=True)
+        x = args[0]
+        x = MoeUnfinalized(shared=x.shared, fc2=x.fc2, scales=x.scales.bfloat16(), perm=x.perm)
+        launches = []
+        with patch.object(decode_moe, "precedes", lambda fc2: (True, "behind a CuTe FC2")):
+            with _recorded(rsar, "rsar_forward", launches):
+                lib_bitwise = replays(x, 8) and lib_bitwise
+        assert launches and all(a["early_routes"] for a in launches)
     if rank == 0:
         print(
             f"mnnvl16 n {n} moe {moe} ob_k {ob_k}: library MNNVL sum == rank-order sum bit for bit: "

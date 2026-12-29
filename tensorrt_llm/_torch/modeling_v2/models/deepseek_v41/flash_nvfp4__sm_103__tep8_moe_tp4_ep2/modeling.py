@@ -1776,12 +1776,13 @@ class ModelingV2Core(DecoderModel):
     def _configure_mhc_boundaries(self, lamport, attn_lamport) -> None:
         """At load, before any capture: an SM103 generation server whose decode graphs run six rows takes the six-row
         MoE-finalize (rsar) and deferred O-B (obar) boundary kernels on the fabric workspace of its TP8 group; in TP16,
-        the low-latency decode takes them on the 16 ranks of the experts and the 8 of each attention replica."""
+        the low-latency decode takes them on the 16 ranks of the experts and the 8 of each attention replica. The
+        low-latency decode's MoE boundary also loads its residual and routes before its wait behind a CuTe FC2."""
         if not (self.sm103 and self.generation_role and self.six_rows):
             return
         if lamport is attn_lamport:
             if lamport.mnnvl and lamport.nranks == 8:
-                lamport.enable_sm103_six_rows()
+                lamport.enable_sm103_six_rows(early_routes=self.ll_decode)
         elif (
             self.tp16_replicas
             and self.ll_decode
@@ -1789,7 +1790,7 @@ class ModelingV2Core(DecoderModel):
             and lamport.mnnvl
             and attn_lamport.mnnvl
         ):
-            lamport.enable_sm103_six_rows()
+            lamport.enable_sm103_six_rows(early_routes=True)
             attn_lamport.enable_sm103_six_rows()
 
     def serve_images(self) -> None:

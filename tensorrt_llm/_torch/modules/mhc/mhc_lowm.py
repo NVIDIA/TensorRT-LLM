@@ -483,9 +483,11 @@ class MnnvlLamportAllReduce:
     """
 
     mnnvl = True
-    # Whether the SM103 six-row boundary kernels (rsar, and obar on eight ranks) serve this group: set once at load by
+    # Whether the SM103 six-row boundary kernels (rsar, and obar on eight ranks) serve this group, and whether its rsar
+    # behind a captured CuTe FC2 loads the residual and routes before its wait: set once at load by
     # `enable_sm103_six_rows`
     sm103_six_rows = False
+    sm103_early_routes = False
 
     def __init__(self, mapping):
         self.mapping = mapping
@@ -498,9 +500,10 @@ class MnnvlLamportAllReduce:
         # The SM107 fused O-B boundary's own ring (``_obar_ring``), made now: collectively, before any capture.
         self.obar_ring = _obar_ring(mapping) if _obar_capable(self.nranks) else None
 
-    def enable_sm103_six_rows(self) -> None:
+    def enable_sm103_six_rows(self, early_routes: bool = False) -> None:
         """Let this SM103 group of 8 or 16 ranks take the six-row MoE-finalize boundary (rsar), and a group of 8 also
-        the deferred-O-B one (obar): compiled now on every rank, collectively, before any capture."""
+        the deferred-O-B one (obar): compiled now on every rank, collectively, before any capture. `early_routes` (with
+        PDL): also the rsar form behind a captured CuTe FC2 (`_rsar_boundary`)."""
         from ...distributed.ops import _mnnvl_workspace_all_succeeded
         from ...kernels.blackwell.mhc import rsar
 
@@ -508,15 +511,19 @@ class MnnvlLamportAllReduce:
             raise ValueError("the six-row boundaries need SM103 and 8 or 16 ranks")
         ring = _obar_ring(self.mapping) if self.nranks == 8 else None
         comm = ring["comm"] if ring is not None else self._workspace["comm"]
+        early_routes = early_routes and _ENABLE_PDL
         error = None
         try:
             for bf16 in (True, False):
                 rsar.prime(self.nranks, 6, bf16, _ENABLE_PDL)
+            if early_routes:
+                rsar.prime(self.nranks, 6, True, True, early_routes=True)
         except RuntimeError as exc:
             error = exc
         if not _mnnvl_workspace_all_succeeded(comm, error is None):
             raise RuntimeError("a rank failed to compile the six-row MoE boundary") from error
         self.obar_ring = ring
+        self.sm103_early_routes = early_routes
         self.sm103_six_rows = True
 
     def prepare(self, nbytes: int) -> torch.Tensor:
@@ -1041,13 +1048,25 @@ def _rsar_boundary(
     dev = (
         res_flat.device.index if res_flat.device.index is not None else torch.cuda.current_device()
     )
+    early_routes = (
+        allreduce.sm103_six_rows
+        and allreduce.sm103_early_routes
+        and scale_bf16
+        and use_pdl
+        and not fc2_lamport
+    )
+    if early_routes:
+        from ...moe.fused_moe.trtllm_gen import decode_moe
+
+        # A captured CuTe FC2 releases this launch after its own wait: the residual and routes are final.
+        early_routes, _ = decode_moe.precedes(fc2)
     if torch.cuda.is_current_stream_capturing() and not rsar.is_compiled(
-        dev, allreduce.nranks, topk, scale_bf16, use_pdl, fc2_lamport
+        dev, allreduce.nranks, topk, scale_bf16, use_pdl, fc2_lamport, early_routes
     ):
         return False
     rsar.rsar_forward(
         fc2, scales, perm, shared, res_flat, post, comb, pre, weight, res_out, out, table, float(norm_eps), m,
-        allreduce.rank, allreduce.nranks, topk, scale_bf16, use_pdl, fc2_lamport,
+        allreduce.rank, allreduce.nranks, topk, scale_bf16, use_pdl, fc2_lamport, early_routes,
     )  # fmt: skip
     if allreduce.sm103_six_rows and torch.cuda.is_current_stream_capturing():
         from tensorrt_llm.logger import logger
@@ -1056,6 +1075,11 @@ def _rsar_boundary(
             f"SM103 mHC captured the six-row TP{allreduce.nranks} MoE boundary with {scales.dtype} scales",
             key=f"sm103_tp{allreduce.nranks}_rsar",
         )
+        if early_routes:
+            logger.info_once(
+                f"SM103 mHC captured the six-row TP{allreduce.nranks} MoE boundary's route loads behind CuTe FC2",
+                key=f"sm103_tp{allreduce.nranks}_rsar_early_routes",
+            )
     return True
 
 

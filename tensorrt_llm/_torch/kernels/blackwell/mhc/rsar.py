@@ -4,7 +4,7 @@
 """SM107 5-CTA NVRTC MoE-finalize MNNVL one-shot Lamport all-reduce + mHC boundary of the TP16 decode; it
 reads earlier grids' outputs before its PDL wait, so its primary must release dependents only after its own wait.
 SM103 runs it on the six-row workspaces (``MnnvlLamportAllReduce.enable_sm103_six_rows``) and waits before it reads
-any input."""
+any input, except in its `early_routes` form behind a captured CuTe FC2, which releases it after its own wait."""
 
 from __future__ import annotations
 
@@ -497,7 +497,7 @@ void rsar_sm107_kernel(
     cluster_arrive_relaxed();
 
 //@sm103
-#if K_TOP_WAIT && __CUDA_ARCH__ == 1030
+#if K_TOP_WAIT && __CUDA_ARCH__ == 1030 && !EARLY_ROUTES
     // SM103: the FC2 forms in front of this launch do not promise that earlier grids completed; wait first.
     pdl_wait();
 #endif
@@ -507,7 +507,8 @@ void rsar_sm107_kernel(
     const int64_t tot16 = (int64_t)M * K_VECS;
     const int64_t idx16 = (int64_t)tok * K_VECS + vi;
 
-    // Loads of immutable norm weight and already-completed residual streams (L2::evict_first), pre-PDL on SM107.
+    // Loads of immutable norm weight and already-completed residual streams (L2::evict_first), pre-PDL on SM107
+    // and with EARLY_ROUTES.
 //@else
     const uint64_t own = (uint64_t)gTable[0];
     const uint64_t mcast = (uint64_t)gTable[1];
@@ -547,7 +548,7 @@ void rsar_sm107_kernel(
     const uint4 r3 = ldg_v4_l2(res_tok + 3LL * (K_HIDDEN * 2LL) + col_b, pol_first);
 
 //@sm103
-    // L2-coherent routing loads, pre-PDL on SM107 (identical to live C9 c9_early_route: Router completes before FC1->FC2).
+    // L2-coherent routing loads, pre-PDL on SM107 and with EARLY_ROUTES (the router completes before FC1 and FC2).
 //@else
     // Pre-PDL L2-coherent routing loads (identical to live C9 c9_early_route: Router completes before FC1->FC2).
 //@end
@@ -564,7 +565,7 @@ void rsar_sm107_kernel(
 #endif
 
 //@sm103
-#if K_TOP_WAIT && __CUDA_ARCH__ != 1030
+#if K_TOP_WAIT && (__CUDA_ARCH__ != 1030 || EARLY_ROUTES)
     pdl_wait();
 #endif
     asm volatile("" : "+l"(Fc2), "+l"(Scales), "+l"(Perm), "+l"(Shared), "+l"(Post), "+l"(Comb), "+l"(Pre) :: "memory");
@@ -922,17 +923,37 @@ _CACHE: Dict[tuple, Tuple[object, object]] = {}
 
 
 def _key(
-    dev_idx: int, nranks: int, topk: int, scale_bf16: bool, use_pdl: bool, fc2_lamport: bool
+    dev_idx: int,
+    nranks: int,
+    topk: int,
+    scale_bf16: bool,
+    use_pdl: bool,
+    fc2_lamport: bool,
+    early_routes: bool = False,
 ) -> tuple:
-    return int(dev_idx), int(nranks), int(topk), int(scale_bf16), int(use_pdl), int(fc2_lamport)
+    return (
+        int(dev_idx),
+        int(nranks),
+        int(topk),
+        int(scale_bf16),
+        int(use_pdl),
+        int(fc2_lamport),
+        int(early_routes),
+    )
 
 
 def _compile(
-    dev_idx: int, nranks: int, topk: int, scale_bf16: bool, use_pdl: bool, fc2_lamport: bool
+    dev_idx: int,
+    nranks: int,
+    topk: int,
+    scale_bf16: bool,
+    use_pdl: bool,
+    fc2_lamport: bool,
+    early_routes: bool = False,
 ):
     if fc2_lamport and not scale_bf16:
         raise ValueError("rsar: Lamport FC2 rows take BF16 routing weights")
-    key = _key(dev_idx, nranks, topk, scale_bf16, use_pdl, fc2_lamport)
+    key = _key(dev_idx, nranks, topk, scale_bf16, use_pdl, fc2_lamport, early_routes)
     hit = _CACHE.get(key)
     if hit is not None:
         return hit
@@ -968,6 +989,8 @@ def _compile(
             b"-DROUND_ROUTED=0",
             f"-DUSE_PDL={int(use_pdl)}".encode(),
         ]
+        if sm == 103:  # the SM103 lines' forms; SM107 compiles its options unchanged
+            opts.append(f"-DEARLY_ROUTES={int(early_routes)}".encode())
         if int(nranks) == 16:  # the batched pending-only poll of the 16 slices
             opts += [b"-DR16_PEND=1"]
         if fc2_lamport:
@@ -1008,17 +1031,25 @@ def is_compiled(
     scale_bf16: bool,
     use_pdl: bool,
     fc2_lamport: bool = False,
+    early_routes: bool = False,
 ) -> bool:
-    return _key(dev_idx, nranks, topk, scale_bf16, use_pdl, fc2_lamport) in _CACHE
+    return _key(dev_idx, nranks, topk, scale_bf16, use_pdl, fc2_lamport, early_routes) in _CACHE
 
 
 def prime(
-    nranks: int, topk: int, scale_bf16: bool, use_pdl: bool, fc2_lamport: bool = False
+    nranks: int,
+    topk: int,
+    scale_bf16: bool,
+    use_pdl: bool,
+    fc2_lamport: bool = False,
+    early_routes: bool = False,
 ) -> None:
     """Compile now (load time: a CUDA-graph capture cannot)."""
     if torch.cuda.is_current_stream_capturing():
         return
-    _compile(torch.cuda.current_device(), nranks, topk, scale_bf16, use_pdl, fc2_lamport)
+    _compile(
+        torch.cuda.current_device(), nranks, topk, scale_bf16, use_pdl, fc2_lamport, early_routes
+    )
 
 
 def rsar_forward(
@@ -1042,15 +1073,17 @@ def rsar_forward(
     scale_bf16: bool,
     use_pdl: bool,
     fc2_lamport: bool = False,
+    early_routes: bool = False,
 ) -> None:
     """One launch over `m` token rows (16-byte aligned; `table` is the ring's [local, multicast, flags]); `fc2_lamport`
-    polls and resets the Lamport FC2 rows and reads the shared row pre-wait, so fence the shared stream."""
+    polls and resets the Lamport FC2 rows and reads the shared row pre-wait, so fence the shared stream; `early_routes`:
+    on SM103, read the norm weight, residual and routes before the PDL wait (SM107 always does)."""
     from cuda.bindings import driver as cu
 
     dev_idx = (
         res_flat.device.index if res_flat.device.index is not None else torch.cuda.current_device()
     )
-    _, fn = _compile(dev_idx, nranks, topk, scale_bf16, use_pdl, fc2_lamport)
+    _, fn = _compile(dev_idx, nranks, topk, scale_bf16, use_pdl, fc2_lamport, early_routes)
     args = [
         ctypes.c_uint64(fc2.data_ptr()),
         ctypes.c_uint64(scales.data_ptr()),
