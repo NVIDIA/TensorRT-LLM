@@ -760,6 +760,7 @@ def test_synced_timeout_from_handle_responses_is_flushed_before_idle_fetch(
     transceiver._ctx_need_tp_sync = False
     transceiver._ctx_need_pp_sync = False
     executor._wait_for_model_engine_input_copy = Mock()
+    executor.max_beam_width = 1
     executor.enable_kv_cache_events = False
     executor.enable_early_first_token_response = False
     executor._packed_sync_enabled = False
