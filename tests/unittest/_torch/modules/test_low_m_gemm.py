@@ -1196,13 +1196,11 @@ def test_race_times_device_work_not_host_launch(pdl: str, monkeypatch) -> None:
 @pytest.mark.parametrize("width", [320, 384])
 @torch.inference_mode()
 def test_sm103_gate_up_exact(rows, width, monkeypatch):
-    """Compare gate-up to the existing kernel, including graph replay."""
-    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.shared_expert_lowm import (
-        sm103_gate_up_available,
-    )
+    """Compare SM103 gate-up and CuTe after refitting the captured UE8M0 scales."""
     from tensorrt_llm._torch.modules.low_m_gemm import mxfp8_lowm_linear
+    from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.decode_moe import sm103_lowm_moe_supported
 
-    if not sm103_gate_up_available(torch.device("cuda", torch.cuda.current_device())):
+    if not sm103_lowm_moe_supported():
         pytest.skip("requires an SM103 build and device")
     monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
 
@@ -1217,26 +1215,22 @@ def test_sm103_gate_up_exact(rows, width, monkeypatch):
         120, 128, (2 * width, 160), device="cuda", generator=gen, dtype=torch.uint8
     )
 
-    def run(native):
-        if native:
-            hidden = torch.ops.trtllm.low_m_gate_up_sm103(
-                x, w13, scales, 7.0000001 if rows == 2 else 7.0
-            )
-        else:
-            hidden = mxfp8_lowm_linear(
-                x, w13, scales, swiglu_out_limit=7.0, release_after_wait=True
-            )
-        return hidden
+    def run():
+        native = x.new_empty((rows, width))
+        torch.ops.trtllm.sm103_fast_shared_fc1_swiglu(x, w13.view(torch.uint8), scales, 7.0, native)
+        cute = mxfp8_lowm_linear(x, w13, scales, swiglu_out_limit=7.0, release_after_wait=True)
+        return native, cute
 
-    a, b = run(True), run(False)
+    a, b = run()
     assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        output = run(True)
+        output, other = run()
     for _ in range(3):
         x.normal_(generator=gen)
         graph.replay()
-        assert torch.equal(output.view(torch.uint8), run(False).view(torch.uint8))
+        assert torch.equal(output.view(torch.uint8), other.view(torch.uint8))
+        assert torch.equal(output, run()[1])
 
     # A 2^-127 scale on up must survive cancellation between K partitions.
     w = torch.zeros_like(w13, dtype=torch.bfloat16)
@@ -1248,10 +1242,7 @@ def test_sm103_gate_up_exact(rows, width, monkeypatch):
     x[:, ::640] = 1
     graph.replay()
     assert (output.view(torch.int16) == 0x0161).all()
-    assert torch.equal(output, run(False))
-    existing = torch.empty_like(output)
-    torch.ops.trtllm.sm103_fast_shared_fc1_swiglu(x, w13.view(torch.uint8), scales, 7.0, existing)
-    assert torch.equal(existing, output)
+    assert torch.equal(output, other)
 
 
 @pytest.mark.cpu_only

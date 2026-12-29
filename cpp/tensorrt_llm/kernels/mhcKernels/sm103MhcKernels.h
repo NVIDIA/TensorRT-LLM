@@ -40,9 +40,6 @@ void launchMhcCoefSm103(__nv_bfloat16 const* residual, float const* weight, floa
     float* preOut, float* postOut, float* combOut, int M, int hiddenSize, int sinkhornIters, float rmsEps, float hcEps,
     float sinkhornEps, float postMult, bool usePdl, bool releaseAfterWait, cudaStream_t stream);
 
-void launchGateUpSm103(__nv_bfloat16 const* x, uint8_t const* weight, uint8_t const* scales, __nv_bfloat16* out,
-    int rows, int width, float limit, cudaStream_t stream);
-
 enum class PostCollapseFoldMode : int32_t
 {
     kNone = 0,

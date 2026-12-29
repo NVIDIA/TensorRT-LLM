@@ -157,14 +157,3 @@ def test_sm103_fast_shared_fc2_ab_fake():
         assert out.dtype == hidden.dtype
         assert out.device == hidden.device
         assert out.is_contiguous()
-
-
-@pytest.mark.parametrize("rows, width", [(2, 320), (6, 384)])
-def test_sm103_low_m_gate_up_sm103_fake(rows, width):
-    with FakeTensorMode():
-        x = torch.empty((rows, 5120), dtype=torch.bfloat16, device="cuda:0")
-        gate_up = x.new_empty((2 * width, 5120), dtype=torch.float8_e4m3fn)
-        scales = x.new_empty((2 * width, 160), dtype=torch.uint8)
-        hidden = torch.ops.trtllm.low_m_gate_up_sm103(x, gate_up, scales, 7.0)
-        assert hidden.dtype == torch.bfloat16 and hidden.shape == (rows, width)
-        assert hidden.device == x.device and hidden.is_contiguous()

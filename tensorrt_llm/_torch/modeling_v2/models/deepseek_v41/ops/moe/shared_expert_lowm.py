@@ -8,42 +8,12 @@ ROWS`), eager and graph alike (it is not gated on the decode-graph flag as the a
 
 from __future__ import annotations
 
-import functools
-
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 -- registers torch.ops.trtllm.*
-from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 MAX_ROWS = 64  # stock's `_SHARED_EXPERT_FULL_TP_MAX_ROWS`
-
-
-@functools.lru_cache(maxsize=None)
-def sm103_gate_up_available(device: torch.device) -> bool:
-    """Check the device and the SM103 build target shared with mHC."""
-    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (10, 3):
-        return False
-    with torch.cuda.device(device):
-        return bool(torch.ops.trtllm.mhc_sm103_supported())
-
-
-def sm103_gate_up_supported(x: torch.Tensor, weight: torch.Tensor) -> bool:
-    """Validate gate-up inputs before selecting the vectorized kernel."""
-    return (
-        x.ndim == 2
-        and x.shape[0] in (2, 6)
-        and x.shape[1] == 5120
-        and x.dtype == torch.bfloat16
-        and x.device == weight.device
-        and x.is_contiguous()
-        and weight.is_contiguous()
-        and not torch.compiler.is_compiling()
-        and sm103_gate_up_available(x.device)
-        and get_env_enable_pdl()
-        and x.data_ptr() % 32 == 0
-        and weight.data_ptr() % 16 == 0
-    )
 
 
 def shared_expert_lowm_serves(x: torch.Tensor) -> bool:
@@ -100,19 +70,7 @@ class SharedExpertLowm(OpWrapper):
         if lim is not None and swiglu_out_supported(x.shape[0], x.shape[1], w13, lim):
             # as the built-in shared expert (#22359): gate | up stores the clamped SwiGLU itself and releases the
             # down GEMM right after its own dependency wait (two launches, the three launches' bits)
-            if (
-                w13.shape in ((640, 5120), (768, 5120))
-                and s13.shape == (w13.shape[0], 160)
-                and s13.dtype == torch.uint8
-                and s13.device == x.device
-                and s13.is_contiguous()
-                and sm103_gate_up_supported(x, w13)
-            ):
-                hidden = torch.ops.trtllm.low_m_gate_up_sm103(x, w13, s13, lim)
-            else:
-                hidden = mxfp8_lowm_linear(
-                    x, w13, s13, swiglu_out_limit=lim, release_after_wait=True
-                )
+            hidden = mxfp8_lowm_linear(x, w13, s13, swiglu_out_limit=lim, release_after_wait=True)
             return mxfp8_lowm_linear(hidden, w2, s2)
         gate_up = mxfp8_lowm_linear(x, w13, s13)
         return mxfp8_lowm_linear(swiglu(gate_up, swiglu_limit=lim), w2, s2)

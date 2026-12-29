@@ -350,11 +350,6 @@ def _register_fake():
               enable_pdl: bool = True) -> torch.Tensor:
             return hidden.new_empty((hidden.shape[0], w2.shape[0]))
 
-    @torch.library.register_fake("trtllm::low_m_gate_up_sm103")
-    def _(x: torch.Tensor, weight: torch.Tensor, scales: torch.Tensor,
-          limit: float) -> torch.Tensor:
-        return x.new_empty((x.shape[0], weight.shape[0] // 2))
-
     @torch.library.register_fake("trtllm::dsv3_router_gemm_op")
     def _(mat_a, mat_b, bias, out_dtype):
         shape = list(mat_a.shape)
