@@ -145,3 +145,5 @@ def test_attention_dp_routes_the_prefetch_requests_with_the_widened_cap():
     popped, placement = ex._pop_from_waiting_queue(queue, 2, all_rank_states=states)
     routed, expected = ex._route_adp_requests(states, popped, placement)
     assert sorted(len(items) for items in routed.values()) == [1, 1] and expected == 2
+    assert sorted(item.id for items in routed.values() for item in items) == [1, 2]
+    assert len(queue) == 0
