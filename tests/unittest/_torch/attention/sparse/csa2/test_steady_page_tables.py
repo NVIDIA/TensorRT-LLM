@@ -66,6 +66,11 @@ requires_sm103 = pytest.mark.skipif(
     or not sm103_support.is_sm103_device(torch.device("cuda", torch.cuda.current_device())),
     reason="CSA2 one-request generation page-table forms (SM103)",
 )
+# A decode copy plan as the TEP8 target declares one: the attention lengths merge, the CSA2 page site does not.
+_DECODE_COPY_PLAN = device_copy.CopyPlan(
+    merge={device_copy.CopySite.ATTN_KV_LENS, device_copy.CopySite.ATTN_PROMPT_LENS},
+    parallel_scatter=True,
+)
 
 
 def _manager(
@@ -326,16 +331,31 @@ class _Graph:
         return observed
 
 
+@contextmanager
+def _decode_prepare(copier):
+    """Prepare a graph step as the decode runner does under ``copier``: its pack lands before the replay."""
+    if copier is None:
+        yield
+        return
+    with device_copy.active(copier):
+        device_copy.begin()
+        yield
+        device_copy.flush()
+
+
 class _Executor:
     """One eager metadata and graph metadata per batch size, as an executor holds them."""
 
-    def __init__(self, manager, steady_entry=False, *, force_full_prepare=False, max_tokens=4096):
+    def __init__(
+        self, manager, steady_entry=False, *, force_full_prepare=False, max_tokens=4096, copier=None
+    ):
         self.manager = manager
         self.eager = _metadata(manager, max_tokens)
         self.graphs = {}
         self.steady_entry = steady_entry
         self.force_full_prepare = force_full_prepare
         self.previous = None
+        self.copier = copier
 
     def _prepare_step(self, metadata, batch, starts, repeated=False):
         if self.force_full_prepare:
@@ -360,7 +380,8 @@ class _Executor:
                 and self.previous[1] == ids
             )
             self.previous = (graph.metadata, ids)
-            self._prepare_step(graph.metadata, batch, starts, repeated)
+            with _decode_prepare(self.copier):
+                self._prepare_step(graph.metadata, batch, starts, repeated)
             return _batch_tables(self.manager), graph.run()
         self.previous = None
         self._prepare_step(self.eager, batch, starts)
@@ -1466,6 +1487,46 @@ def test_single_row_page_bounds() -> None:
         if request is not None:
             manager.free_resources(request)
         manager.shutdown()
+
+
+@requires_sm103
+@pytest.mark.parametrize("copy_plan", [False, True], ids=["no_plan", "copy_plan"])
+@torch.inference_mode()
+def test_single_row_conversion_replay(monkeypatch: pytest.MonkeyPatch, copy_plan: bool) -> None:
+    """Replay both pinned slots after growth and shrink, also under a decode copy plan. Check all captured readers
+    against a full conversion."""
+    # The conftest's copy checks turn the generation server's row replay off.
+    monkeypatch.setattr(device_copy, "CHECK_MODE", False)
+    manager = _manager(
+        False, True, False, draft_stages=1, max_batch_size=1, single_request_generation=True
+    )
+    request = None
+    try:
+        replay = manager._row_replay
+        assert replay is not None
+        manager.keep_growth_blocks()
+        request = _admit(manager, 1, 2 * BLOCK - 20)
+        kv = manager.kv_cache_map[1]
+        history = kv.history_length
+        starts = [history + DRAFT_LEN + 1]
+        device = torch.device("cuda", torch.cuda.current_device())
+        copier = device_copy.DeviceCopier(_DECODE_COPY_PLAN, device) if copy_plan else None
+        steady = _Executor(manager, steady_entry=True, copier=copier)
+        for step, extra in enumerate((12, 24, 12, 24, 12, 24, 12)):
+            assert kv.resize(history + extra, history_length=history)
+            tables, observed = steady.step([request], starts, True)
+            torch.cuda.current_stream().synchronize()
+        assert replay.replays >= 3
+        full = _Executor(manager, force_full_prepare=True)
+        with _always_convert(manager):
+            expected_tables, expected = full.step([request], starts, True)
+        assert torch.equal(tables[0], expected_tables[0])
+        _assert_identical(observed, expected, step)
+    finally:
+        if request is not None:
+            manager.free_resources(request)
+        manager.shutdown()
+    assert manager._row_replay is None
 
 
 @pytest.mark.cpu_only

@@ -574,7 +574,9 @@ unchanged page storage. The same switch disables these on both; the cache
 manager reads it when it creates the page tables. A disaggregated generation
 server whose steps hold one request (the model publishes
 `csa2_single_request_generation` in `ModelConfig.extra_attrs`) converts and
-copies its one live row over a scalar bound on SM103.
+copies its one live row over a scalar bound on SM103. With five-token DSpark
+drafts on a TP-only layout it also replays a changed row's conversion from
+pinned staging in a CUDA graph (`single_row_replay.py`).
 
 The Modeling V2 DeepSeek-V4.1 indexer keeps its existing scoring and selection.
 The built-in bucketed Top-K also checks the logits width during graph capture,

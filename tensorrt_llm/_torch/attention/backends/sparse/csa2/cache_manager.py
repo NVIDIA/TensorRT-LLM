@@ -185,6 +185,7 @@ if TYPE_CHECKING:
 
     from .....pyexecutor.llm_request import LlmRequest
     from ..dsa.throwaway_topk import ThrowawayPrefillTopK
+    from .single_row_replay import SingleRowReplay
 
 
 def _get_replay_capture_window(
@@ -372,6 +373,7 @@ class CSA2CacheManager(KVCacheManagerV2):
     _changed_uploader: HostUploader | None = None
     _single_request_generation = False
     _single_row_page_tables = False
+    _row_replay: SingleRowReplay | None = None
 
     # Page-table conversions since take_page_table_stats, and the full builds' host time (s).
     _num_page_table_reuses = 0
@@ -1565,7 +1567,13 @@ class CSA2CacheManager(KVCacheManagerV2):
                 self._changed_uploader = HostUploader()
         return self._changed_uploader.upload(site.key, host)
 
+    def _release_row_replay(self) -> None:
+        if self._row_replay is not None:
+            self._row_replay.close()
+            self._row_replay = None
+
     def shutdown(self) -> None:
+        self._release_row_replay()
         if self._changed_uploader is not None:
             self._changed_uploader.synchronize()
             self._changed_rows_read.synchronize()
@@ -1631,6 +1639,14 @@ class CSA2CacheManager(KVCacheManagerV2):
             # The output has one row. Its width already gives the exact conversion bound.
             # Keep a private snapshot because the allocator can reuse the host row after staging.
             row = int(self._batch_rows[0])
+            replay = self._row_replay
+            if replay is not None and replay.replay(
+                self, swa_out, host, row, width, written, stream
+            ):
+                self._changed_rows_read.record(stream)
+                if replay.replays == 1:
+                    logger.info("CSA2 replayed one changed page row on SM103")
+                return
             snapshot = host[: self._batch_page_pool_count, row : row + 1, 0, :width].copy()
             device_base = self._upload_changed_rows(torch.from_numpy(snapshot))
             dst_rows = row_columns = None
@@ -1650,6 +1666,8 @@ class CSA2CacheManager(KVCacheManagerV2):
             row_columns=row_columns,
         )
         self._changed_rows_read.record(stream)
+        if self._row_replay is not None and dst_rows is None and swa_out is not None:
+            self._row_replay.warmed = True
 
     def _convert_all_rows(self, count, width, bound, scratch, swa_out, written) -> None:
         """Convert every batch row over its ``bound`` columns from a device base-row snapshot."""
@@ -2116,6 +2134,7 @@ class CSA2CacheManager(KVCacheManagerV2):
         sliding block tables: local SWA layers first (``pp_layers`` order), then each KV
         owner's GLOBAL and compressor tables. Each params row is (pool, scale, layer
         offset, scratch pool, scratch pages per block)."""
+        self._release_row_replay()
         specs = [
             (layer, CSA2CacheRole.SWA) for layer in self.pp_layers if self.has_swa_cache(layer)
         ]
@@ -2177,6 +2196,21 @@ class CSA2CacheManager(KVCacheManagerV2):
             and self.max_beam_width == 1
             and not self.mapping.enable_attention_dp
         )
+        # A disaggregated TP-only server drafting five tokens also replays that row's conversion from pinned staging.
+        if (
+            self._single_row_page_tables
+            and self.is_disagg
+            and self.max_draft_len == 5
+            and self._draft_page_table_index is not None
+            and self.mapping.cp_size == self.mapping.pp_size == 1
+            and self.mapping.world_size == self.mapping.tp_size
+            and self._batch_page_pool_count * self.max_blocks_per_seq <= 262144
+            and not device_copy.CHECK_MODE
+            and prefer_pinned()
+        ):
+            from .single_row_replay import SingleRowReplay
+
+            self._row_replay = SingleRowReplay(_PageCopySite.CHANGED_ROWS)
         if self._single_row_page_tables:
             logger.info_once(
                 "CSA2 single-row page conversion enabled for batches without scratch",

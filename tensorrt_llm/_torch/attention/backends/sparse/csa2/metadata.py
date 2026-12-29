@@ -2434,6 +2434,25 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         if tracked is None:
             tracked = self._csa2_buffers[_BANK_TABLE_LIVE] = PageTableBounds()
         try:
+            if (
+                key == "page_table_refresh"
+                and max_rows == 1
+                and use_row_bounds
+                and descriptors is not None
+                and uploads is None
+                and writes is not None
+                and self.is_cuda_graph
+                and not self.num_contexts
+                and (replay := manager._row_replay) is not None
+                and replay.can_publish(manager)
+            ):
+                # The bank owns these targets. A full copy also clears stale columns after a shrink.
+                # Forget the old bounds so a subsequent fallback cannot reuse their write serials.
+                for target in targets:
+                    tracked.forget(target)
+                kernel.copy_tables_(self._device_descriptors(key, descriptors), 1, max_columns)
+                replay.after_publication(manager)
+                return
             if descriptors is None:
                 torch._foreach_copy_(targets, sources)
                 if uploads is not None:
