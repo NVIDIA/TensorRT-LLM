@@ -1,5 +1,5 @@
 diff --git a/mooncake-store/include/crc32c.h b/mooncake-store/include/crc32c.h
-index ca579d2e..91e86e7f 100644
+index ca579d2e..2fd1810b 100644
 --- a/mooncake-store/include/crc32c.h
 +++ b/mooncake-store/include/crc32c.h
 @@ -9,6 +9,22 @@
@@ -67,7 +67,7 @@ index ca579d2e..91e86e7f 100644
      __builtin_cpu_init();
      if (__builtin_cpu_supports("sse4.2")) return ExtendSse42;
 diff --git a/mooncake-store/include/storage_backend.h b/mooncake-store/include/storage_backend.h
-index 305b4f30..335f893a 100644
+index 2160ebf6..23ba522a 100644
 --- a/mooncake-store/include/storage_backend.h
 +++ b/mooncake-store/include/storage_backend.h
 @@ -1659,6 +1659,17 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
@@ -106,7 +106,7 @@ index 305b4f30..335f893a 100644
      void SetSecondChanceForTest(bool on) { second_chance_ = on; }
      bool SecondChanceEnabled() const { return second_chance_; }
 diff --git a/mooncake-store/src/offset_parallel_write.h b/mooncake-store/src/offset_parallel_write.h
-index 43f5a0da..7745b83a 100644
+index 386cd37b..3aee8475 100644
 --- a/mooncake-store/src/offset_parallel_write.h
 +++ b/mooncake-store/src/offset_parallel_write.h
 @@ -42,6 +42,29 @@ inline bool offset_serial_offload_requested() {
@@ -140,7 +140,7 @@ index 43f5a0da..7745b83a 100644
  // runs jobs, so RunAll never waits on an idle pool.
  class OffsetWriterPool {
 diff --git a/mooncake-store/src/storage_backend.cpp b/mooncake-store/src/storage_backend.cpp
-index d58d526a..7918b29b 100644
+index 70baf46c..c0459be5 100644
 --- a/mooncake-store/src/storage_backend.cpp
 +++ b/mooncake-store/src/storage_backend.cpp
 @@ -3672,9 +3672,17 @@ OffsetAllocatorStorageBackend::OffsetAllocatorStorageBackend(
@@ -242,3 +242,24 @@ index d58d526a..7918b29b 100644
          auto write_result =
              data_file->vector_write(iovs.data(), iovs.size(), offset);
          if (!write_result) {
+diff --git a/mooncake-store/tests/crc32c_test.cpp b/mooncake-store/tests/crc32c_test.cpp
+index 091fcb4d..421419b8 100644
+--- a/mooncake-store/tests/crc32c_test.cpp
++++ b/mooncake-store/tests/crc32c_test.cpp
+@@ -80,7 +80,15 @@ TEST(Crc32cTest, SelectsSse42ExactlyWhenTheCpuHasIt) {
+ #ifdef MOONCAKE_CRC32C_HAVE_SSE42
+     EXPECT_EQ(
+         crc32c_detail::SelectExtend(),
+-        has_sse42 ? crc32c_detail::ExtendSse42 : crc32c_detail::ExtendSoftware);
++        has_sse42 && !crc32c_detail::SoftwareCrcForced()
++            ? crc32c_detail::ExtendSse42
++            : crc32c_detail::ExtendSoftware);
++#elif defined(MOONCAKE_CRC32C_HAVE_ARM_CRC)
++    EXPECT_EQ(crc32c_detail::SelectExtend(),
++              crc32c_detail::CpuHasArmCrc() &&
++                      !crc32c_detail::SoftwareCrcForced()
++                  ? crc32c_detail::ExtendArmCrc
++                  : crc32c_detail::ExtendSoftware);
+ #else
+     EXPECT_EQ(crc32c_detail::SelectExtend(), crc32c_detail::ExtendSoftware);
+ #endif
