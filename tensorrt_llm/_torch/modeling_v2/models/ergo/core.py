@@ -1216,6 +1216,7 @@ class LayerTarget:
             if core.comm is not None
             else (None, None)
         )
+        # MV2-EXCEPTION(target): without the overlap loop, no executor event would move the experts
         if context_plan is not None and core._expert_placement is not None:
             # Every rank takes the native exchange at the same steps, so placements change together.
             core._expert_placement.step()
@@ -1637,7 +1638,6 @@ class LayerTarget:
             ids = ergo_balanced_slots(
                 ids, self._expert_rank, assignment, *self._replica_rows(layer), ready=ready
             )
-            ready = None
             expert, ones = L.slots, self._slot_ones
             offset, local = 0, d.local_slots
         elif (
@@ -1654,11 +1654,8 @@ class LayerTarget:
                 tile=8,
                 ready=ready,
             )
-            ready = None
             expert, plan, ones = L.slots, self._replica_plan, self._slot_ones
             offset, local = 0, d.local_slots
-        if ready is not None:
-            raise RuntimeError("A routing launch counted for a balancer that did not run")
         if expert is None:
             raise ValueError("A routed layer requires expert weights on every rank")
         if collective is not None:

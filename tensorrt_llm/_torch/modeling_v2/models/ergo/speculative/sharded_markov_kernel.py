@@ -59,8 +59,6 @@ ROW_PACKETS = 72
 # The draw spreads a row over a cluster of eight CTAs per rank: the noise is the costly part.
 DRAW_CTAS = 8
 DRAW_THREADS = 512
-DRAW_PCV = SHARD // DRAW_CTAS // 4
-DRAW_VPT = DRAW_PCV // DRAW_THREADS
 NEG_LN2 = -0.6931471805599453
 # The packets of one draw: four words per rank (noisy max, its index, plain max, its index).
 DRAW_PACKETS = 4
