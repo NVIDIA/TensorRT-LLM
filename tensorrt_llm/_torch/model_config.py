@@ -53,8 +53,9 @@ from tensorrt_llm.llmapi.llm_args import (CSA2SparseAttentionConfig,
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
-from tensorrt_llm.models.quant_config_utils import \
-    update_quant_config_from_compressed_tensors
+from tensorrt_llm.models.quant_config_utils import (
+    update_deepseek_fp8_quant_config,
+    update_quant_config_from_compressed_tensors)
 from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.quantization.modelopt_config import (
     canonicalize_quant_algo, is_foreign_hf_quant_config,
@@ -1375,12 +1376,56 @@ class ModelConfig(Generic[TConfig]):
                                                  architecture=architecture)
 
     @staticmethod
+    def _build_w4afp8_quant_config(
+            config: Any, quant_config: QuantConfig) -> Dict[str, QuantConfig]:
+        """Map SGLang W4AFP8 weights to the fused DeepSeek and GLM modules."""
+        if not config.architectures or config.architectures[0] not in (
+                "DeepseekV32ForCausalLM", "GlmMoeDsaForCausalLM"):
+            raise ModelLoadError(
+                "W4AFP8 requires a DeepSeek-V3.2 or GLM MoE DSA checkpoint.")
+
+        layers = {}
+        num_layers = config.num_hidden_layers + (getattr(
+            config, "num_nextn_predict_layers", None) or 0)
+        for i in range(num_layers):
+            prefix = f"model.layers.{i}"
+            fp8 = [
+                "self_attn.kv_a_proj_with_mqa", "self_attn.q_b_proj",
+                "self_attn.o_proj"
+            ]
+            if DeepSeekSparseAttentionConfig._is_full_indexer_layer(config, i):
+                fp8.append("self_attn.indexer.wq_b")
+
+            if (config.n_routed_experts is not None
+                    and i >= config.first_k_dense_replace
+                    and i % config.moe_layer_freq == 0):
+                # The MoE backend selects its loading mode before the normal exclusion pass.
+                experts = f"{prefix}.mlp.experts"
+                if quant_config.is_module_excluded_from_quantization(experts):
+                    layers[experts] = QuantConfig()
+                else:
+                    layers[experts] = QuantConfig(quant_algo=QuantAlgo.W4A8_AWQ,
+                                                  group_size=128)
+                if config.n_shared_experts:
+                    fp8.extend([
+                        "mlp.shared_experts.gate_up_proj",
+                        "mlp.shared_experts.down_proj"
+                    ])
+            else:
+                fp8.extend(["mlp.gate_up_proj", "mlp.down_proj"])
+            for name in fp8:
+                layers[f"{prefix}.{name}"] = QuantConfig(
+                    quant_algo=QuantAlgo.FP8_BLOCK_SCALES, group_size=128)
+        return layers
+
+    @staticmethod
     def _load_hf_quant_config(
         hf_quant_config: Dict[str, Any],
         moe_request: Optional["MoEImplRequest"],
         checkpoint_dir: Optional[str] = None,
         *,
-        architecture: str
+        architecture: str,
+        pretrained_config: Optional[transformers.PretrainedConfig] = None
     ) -> Tuple[QuantConfig, Optional[Dict[str, QuantConfig]]]:
         quant_config = QuantConfig()
         layer_quant_config = None
@@ -1402,26 +1447,15 @@ class ModelConfig(Generic[TConfig]):
         if hf_quant_config.get("quant_method") == "fp8" and (
                 hf_quant_config.get("weight_block_size")
                 or hf_quant_config.get("activation_scheme") == "static"):
-            quant_config.quant_algo = QuantAlgo.FP8_BLOCK_SCALES
-
-            block_size = hf_quant_config.get("weight_block_size", [128, 128])
-            assert tuple(block_size) == (
-                128, 128), "FP8_BLOCK_SCALES only supports block_size=(128,128)"
-            quant_config.group_size = block_size[0]
-
-            # Set default exclude_modules for FP8_BLOCK_SCALES
-            # kv_b_proj must always be excluded: FP8 128x128 block boundaries
-            # don't necessarily align with per-head dim boundaries (e.g. GLM-5
-            # has qk_nope_head_dim=192), so the scale tensor cannot be cleanly
-            # reshaped per-head. The dequant path handles this correctly.
-            default_exclude = ["*kv_b_proj*", "*k_b_proj*", "*eh_proj"]
-
-            # Merge HF config's modules_to_not_convert with default exclude_modules
-            if hf_exclude_modules is not None:
-                quant_config.exclude_modules = list(
-                    dict.fromkeys(hf_exclude_modules + default_exclude))
-            else:
-                quant_config.exclude_modules = default_exclude
+            update_deepseek_fp8_quant_config(quant_config, hf_quant_config)
+        elif hf_quant_config.get("quant_method") == "w4afp8":
+            update_deepseek_fp8_quant_config(quant_config, hf_quant_config)
+            if pretrained_config is None:
+                if checkpoint_dir is None:
+                    raise ModelLoadError("W4AFP8 requires the model config.")
+                pretrained_config = load_pretrained_config(checkpoint_dir)
+            layer_quant_config = ModelConfig._build_w4afp8_quant_config(
+                pretrained_config, quant_config)
         # MXFP4 checkpoints.
         elif hf_quant_config.get("quant_method") == "mxfp4":
             quant_config.quant_algo = ModelConfig._mxfp4_quant_algo_for(
@@ -2528,7 +2562,8 @@ class ModelConfig(Generic[TConfig]):
                     hf_quant_config,
                     parse_request,
                     checkpoint_dir,
-                    architecture=architecture)
+                    architecture=architecture,
+                    pretrained_config=pretrained_config)
                 if hf_quant_config.quant_algo is not None:
                     logger.info(
                         "Using quantization_config from config.json as global "
@@ -2565,7 +2600,8 @@ class ModelConfig(Generic[TConfig]):
                 hf_quant_config,
                 parse_request,
                 checkpoint_dir,
-                architecture=architecture)
+                architecture=architecture,
+                pretrained_config=pretrained_config)
         elif quant_config_file := cached_file(checkpoint_dir, 'dtypes.json'):
             quant_config, layer_quant_config = cls._load_quant_config_from_dtypes_json(
                 quant_config_file, parse_request)
