@@ -21,6 +21,7 @@ is unit-testable on CPU.
 """
 
 import asyncio
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Callable, List, Optional
 
@@ -43,6 +44,24 @@ class InputTooLongError(ValueError):
 class _QueuedRequest:
     token_ids: List[int]
     future: asyncio.Future
+
+
+class _RequestQueue(asyncio.Queue[_QueuedRequest]):
+    """Keep FIFO order and remove a cancelled input without scanning the queue."""
+
+    def _init(self, maxsize: int) -> None:
+        self._queue: OrderedDict[asyncio.Future, _QueuedRequest] = OrderedDict()
+
+    def _put(self, item: _QueuedRequest) -> None:
+        self._queue[item.future] = item
+
+    def _get(self) -> _QueuedRequest:
+        return self._queue.popitem(last=False)[1]
+
+    def discard(self, future: asyncio.Future) -> None:
+        # The worker may already hold this input. Producers never wait on put().
+        if self._queue.pop(future, None) is not None:
+            self.task_done()
 
 
 class EncodeBatcher:
@@ -82,7 +101,7 @@ class EncodeBatcher:
         self._max_input_len = min(
             (limit for limit in (max_seq_len, max_num_tokens) if limit is not None), default=None
         )
-        self._queue: "asyncio.Queue[_QueuedRequest]" = asyncio.Queue(maxsize=max_queue_size)
+        self._queue = _RequestQueue(maxsize=max_queue_size)
         self._worker: Optional[asyncio.Task] = None
 
     async def start(self) -> None:
@@ -126,7 +145,11 @@ class EncodeBatcher:
             self._queue.put_nowait(request)
         except asyncio.QueueFull:
             raise QueueFullError("Request queue is full; retry later.")
-        return await future
+        try:
+            return await future
+        except asyncio.CancelledError:
+            self._queue.discard(future)
+            raise
 
     async def submit_many(self, token_ids_list: List[List[int]]) -> List[Any]:
         """Enqueue a group of inputs (one request) and await their results in order.
@@ -135,8 +158,7 @@ class EncodeBatcher:
         have room for all of them before any is enqueued, so a request rejected
         with InputTooLongError (HTTP 400) or QueueFullError (HTTP 429) leaves
         nothing behind to encode. If one input fails, or the caller is
-        cancelled, the inputs still queued are cancelled and skipped by the
-        worker instead of being encoded for a request that already ended.
+        cancelled, remove the remaining queued inputs to free their slots.
         """
         for token_ids in token_ids_list:
             self.validate_input(token_ids)
@@ -154,10 +176,11 @@ class EncodeBatcher:
             self._queue.put_nowait(request)
         try:
             return await asyncio.gather(*(request.future for request in requests))
-        finally:
+        except (asyncio.CancelledError, Exception):
             for request in requests:
-                if not request.future.done():
-                    request.future.cancel()
+                request.future.cancel()
+                self._queue.discard(request.future)
+            raise
 
     async def _run(self) -> None:
         loop = asyncio.get_running_loop()
