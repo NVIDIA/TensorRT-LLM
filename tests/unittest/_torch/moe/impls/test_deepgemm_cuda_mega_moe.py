@@ -1,11 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import pickle
+import sys
 from contextlib import contextmanager
 from functools import partial
 from types import ModuleType
 from typing import Iterator
 
+import cloudpickle
 import pytest
 import torch
 import torch.distributed as dist
@@ -202,6 +205,9 @@ def _compare_outputs(dg: ModuleType, rank: int, world_size: int, *, ragged: bool
 @pytest.mark.threadleak(enabled=False)
 @pytest.mark.parametrize("mpi_pool_executor", [pytest.param(2, id="ep2")], indirect=True)
 def test_deepgemm_moe_dispatch_options(mpi_pool_executor: MPIPoolExecutor) -> None:
+    # Pickle this module by value because MPI workers cannot import the test file directly.
+    cloudpickle.register_pickle_by_value(sys.modules[__name__])
+    MPI.pickle.__init__(cloudpickle.dumps, cloudpickle.loads, pickle.HIGHEST_PROTOCOL)
     futures = [mpi_pool_executor.submit(_check_dispatch) for _ in range(2)]
     for future in futures:
         future.result()

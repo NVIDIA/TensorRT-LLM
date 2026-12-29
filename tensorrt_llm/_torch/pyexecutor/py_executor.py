@@ -121,6 +121,7 @@ from ..speculative.spec_sampler_base import SampleStateSpec, SpecSampler
 from ..speculative.speculation_gate import SpeculationGate
 from ..speculative.utils import (get_num_extra_kv_tokens, get_static_draft_len,
                                  update_draft_len)
+from . import llm_request
 from .adp_iter_stats import ADPIterStatsBuffer
 from .benchmark_request_stages import (BenchmarkRequestStage,
                                        parse_benchmark_request_stages)
@@ -200,7 +201,8 @@ from .scheduler import (MultimodalScheduler, RequestScheduler,
                         WaitingQueue, create_waiting_queue)
 from .scheduler.adp_prefill_sync import (AdpPrefillSyncController,
                                          install_adp_prefill_sync)
-from .scheduler.adp_router import (ADPRouter, RankIterStatsPayload, RankState,
+from .scheduler.adp_router import (ADPRouter, KVCacheAwareADPRouter,
+                                   RankIterStatsPayload, RankState,
                                    count_retiring_requests, is_retiring_request)
 from .scheduler.ctx_decoder_batch import (CtxDecoderBatcher,
                                           install_ctx_decoder_batch)
@@ -964,6 +966,20 @@ def _request_flag(request, name: str) -> bool:
     if callable(value):
         value = value()
     return bool(value)
+
+
+def _index_queued_context_request(targets: dict[str, set[int]],
+                                  item: RequestQueueItem) -> None:
+    """Add a queued CTX request to the token lookup for this queue pass.
+
+    Args:
+        targets: Executor IDs keyed by context cancellation token.
+        item: A previously queued or newly accepted request.
+    """
+    token = item.context_cancellation_token
+    if (token is not None and item.request is not None and
+            item.request.request_type == RequestType.REQUEST_TYPE_CONTEXT_ONLY):
+        targets.setdefault(token, set()).add(item.id)
 
 
 def _queued_mm_encoder_data(item: RequestQueueItem) -> Optional[dict]:
@@ -1866,6 +1882,17 @@ class PyExecutor:
         # The router publishes the uncached-prefill estimate only when the
         # scheduler's long-prefill demotion consumes it.
         router = self.adp_router
+        if (model_hooks.prefer_cached_prefix and self.enable_attention_dp
+                and self.dist.rank == 0
+                and not isinstance(router, KVCacheAwareADPRouter)
+                and not getattr(self.kv_cache_manager, "is_estimating_kv_cache",
+                                False)):
+            logger.warning_once(
+                f"{type(router).__name__} ignores prefer_cached_prefix. "
+                "Prefix priority requires KV block reuse and "
+                "attention_dp_config.enable_kv_cache_aware_routing. "
+                "Conversation affinity takes precedence.",
+                key="adp_router.prefer_cached_prefix")
         demote = bool(getattr(self.scheduler, "ctx_demote_uncached_tokens", 0))
         publish = getattr(router, "set_publish_uncached_estimate", None)
         if publish is not None:
@@ -2383,6 +2410,8 @@ class PyExecutor:
         """
         router_hooks = runtime_hooks_of(model_engine.model)
         router_hook_kwargs = {}
+        if router_hooks.prefer_cached_prefix:
+            router_hook_kwargs["prefer_cached_prefix"] = True
         if router_hooks.kv_balanced_admission_planner is not None:
             router_hook_kwargs[
                 "kv_balanced_admission_planner"] = router_hooks.kv_balanced_admission_planner
@@ -3856,6 +3885,36 @@ class PyExecutor:
         if (gate := self._r0_io_gate) is not None:
             gate.resume()
         self.executor_request_queue.enqueue_context_transfer_cancel(client_id)
+
+    def supports_logical_context_cancellation(
+            self, request: Optional[LlmRequest] = None) -> bool:
+        """Expose the executor's qualified independent CTX retirement capability.
+
+        Args:
+            request: Exact request to check, or None for the runtime capability.
+
+        Returns:
+            Whether the transfer coordinator owns cancellation independently of
+            response completion. Connector-backed requests remain unsupported.
+        """
+        return (self.kv_connector_manager is None
+                and self.disagg.supports_logical_context_cancellation(request)
+                is True)
+
+    def cancel_context_request(self, token: str) -> None:
+        """Queue intent for a worker-authenticated context request instance.
+
+        Successful enqueue is neither cancellation handling nor a
+        physical-retirement receipt.
+
+        Args:
+            token: Single-use identity validated by the admission owner.
+
+        Raises:
+            RuntimeError: The cancellation queue closed before enqueue.
+        """
+        if not self.executor_request_queue.enqueue_context_token_cancel(token):
+            raise RuntimeError("Context cancellation queue is closed")
 
     def _start_mpi_progress_thread(self) -> None:
         """Start a native thread that keeps this rank's MPI sends moving.
@@ -11657,6 +11716,9 @@ class PyExecutor:
 
         _validate_connector_admission(
             getattr(self, "kv_connector_manager", None), request)
+        if (getattr(request, "multimodal_hashes", None) is not None
+                and not request.is_generation_only_request):
+            llm_request._check_mm_identity(request, request.total_input_len_cp)
         # GUARANTEED_NO_EVICT rejects an impossible request on arrival through
         # `_validate_request_budget`; the manager checks it again at admission.
         if self._is_kv_manager_v2 and getattr(self.kv_cache_manager,
@@ -11960,12 +12022,15 @@ class PyExecutor:
             req.parent_request_id if req.is_child else req.py_request_id
             for req in itertools.chain(self.active_requests, retained))
         client_ids = {req.py_client_id for req in retained}
+        tokens = set(self._context_cancellation_targets(waiting_queue))
         if self.enable_attention_dp:
             # Every bridge rank enters this fixed drain-fetch slot, including
             # empty ranks. Rank zero need not own the request being cancelled.
-            participants = self.dist.tp_allgather((request_ids, client_ids))
-            request_ids = set().union(*(ids for ids, _ in participants))
-            client_ids = set().union(*(ids for _, ids in participants))
+            participants = self.dist.tp_allgather(
+                (request_ids, client_ids, tokens))
+            request_ids = set().union(*(ids for ids, _, _ in participants))
+            client_ids = set().union(*(ids for _, ids, _ in participants))
+            tokens = set().union(*(ids for _, _, ids in participants))
         if self.dist.rank != 0:
             return []
         self.request_accumulated.extend(
@@ -11974,9 +12039,12 @@ class PyExecutor:
         cancellations = []
         deferred = []
         for item in self.request_accumulated:
-            matches_existing = (item.id in request_ids
-                                if item.cancel_context_client_id is None else
-                                item.cancel_context_client_id in client_ids)
+            if item.cancel_context_token is not None:
+                matches_existing = item.cancel_context_token in tokens
+            elif item.cancel_context_client_id is not None:
+                matches_existing = item.cancel_context_client_id in client_ids
+            else:
+                matches_existing = item.id in request_ids
             if item.is_canceled_request and matches_existing:
                 cancellations.append(item)
             else:
@@ -13352,6 +13420,7 @@ class PyExecutor:
         pending_cancel_ids = set(pending_cancellations)
         cancellation_cutoffs = {}
         staged_request_ids = None
+        context_targets: dict[str, set[int]] | None = None
         for idx, req_item in enumerate(new_requests):
             if req_item.is_prefix_load_completion_request:
                 finished_prefix_load_ids.extend(
@@ -13362,7 +13431,16 @@ class PyExecutor:
                 mark_shutdown(self, getattr(self, "_response_channel", None))
                 break
             elif req_item.is_canceled_request:
-                if req_item.cancel_context_client_id is None:
+                token = req_item.cancel_context_token
+                if token is not None:
+                    if context_targets is None:
+                        context_targets = self._context_cancellation_targets(
+                            itertools.chain(self.waiting_queue,
+                                            accepted_new_requests))
+                    token_request_ids = sorted(context_targets.get(token, ()))
+                    pending_cancellations.extend(token_request_ids)
+                    pending_cancel_ids.update(token_request_ids)
+                elif req_item.cancel_context_client_id is None:
                     if req_item.cancel_admission_id is not None:
                         pending_cancellations.append(req_item.id)
                         pending_cancel_ids.add(req_item.id)
@@ -13424,6 +13502,9 @@ class PyExecutor:
                         pending_cancellations)
                     pending_cancel_ids.remove(req_item.id)
                 accepted_new_requests.append(req_item)
+                if context_targets is not None:
+                    # Later submissions only become visible to later cancels.
+                    _index_queued_context_request(context_targets, req_item)
 
         self.canceled_req_ids[:] = [
             request_id for index, request_id in enumerate(pending_cancellations)
@@ -13434,6 +13515,31 @@ class PyExecutor:
             self.kv_connector_manager.finish_prefix_loads(
                 finished_prefix_load_ids)
         return accepted_new_requests
+
+    def _context_cancellation_targets(
+            self,
+            queued_requests: Iterable[RequestQueueItem]) -> dict[str, set[int]]:
+        """Map context tokens to existing work on this side of a control barrier.
+
+        Args:
+            queued_requests: Unscheduled requests already visible to cancellation.
+
+        Returns:
+            Executor identities keyed by the exact context cancellation token.
+        """
+        targets: dict[str, set[int]] = {}
+        for item in queued_requests:
+            _index_queued_context_request(targets, item)
+        transfers = self.async_transfer_manager.requests_in_transfer().values()
+        for req in itertools.chain(self.active_requests, transfers):
+            token = getattr(req.py_disaggregated_params,
+                            "context_cancellation_token", None)
+            if token is not None and self.supports_logical_context_cancellation(
+                    req):
+                targets.setdefault(token,
+                                   set()).add(req.parent_request_id if req.
+                                              is_child else req.py_request_id)
+        return targets
 
     def _update_new_active_requests_queue_latency(
             self, new_requests: List[RequestQueueItem]):

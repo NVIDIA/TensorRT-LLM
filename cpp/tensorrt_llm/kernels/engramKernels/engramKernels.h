@@ -206,6 +206,7 @@ struct Ep2P2pExchangeParams
     int32_t pushCtas = kEp2MaxCtas;
     int32_t spinNs = 16;
     bool usePdl = true;
+    uint64_t timeoutNs = 0; //!< Per-wait timeout in nanoseconds. Zero selects the Engram default.
 };
 
 //! Whether the SM103 Engram & EP=2 P2P kernels were compiled for and can run on the current device.

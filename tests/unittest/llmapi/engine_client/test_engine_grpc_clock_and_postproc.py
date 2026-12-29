@@ -1075,6 +1075,7 @@ def test_grpc_proxy_postproc_pool_backpressure_and_front_of_queue_overflow() -> 
                 self.sampling_params = SamplingParams(max_tokens=4)
                 self.postproc_params = None
                 self.disaggregated_params = None
+                self._multimodal_hashes = None
                 self._streaming = True
                 self._generation_request = None
                 self._aborted = False
