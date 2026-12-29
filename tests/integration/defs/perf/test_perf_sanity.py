@@ -2775,15 +2775,14 @@ class ServerConfig:
             config_data["env_overrides"] = env_overrides
 
         # Handle speculative_model path conversion
-        if (
-            "speculative_config" in config_data
-            and "speculative_model" in config_data["speculative_config"]
-        ):
-            spec_model = config_data["speculative_config"]["speculative_model"]
+        speculative_config = config_data.get("speculative_config")
+        if isinstance(speculative_config, dict):
+            spec_model = speculative_config.get("speculative_model")
             if spec_model:
-                config_data["speculative_config"]["speculative_model"] = os.path.join(
-                    llm_models_root(), spec_model
-                )
+                config_data["speculative_config"] = {
+                    **speculative_config,
+                    "speculative_model": os.path.join(llm_models_root(), spec_model),
+                }
 
         # Resolve `moe_config.load_balancer` when it is a repo-relative path
         # string. The TRT-LLM engine accepts either a dict (inline) or a path
