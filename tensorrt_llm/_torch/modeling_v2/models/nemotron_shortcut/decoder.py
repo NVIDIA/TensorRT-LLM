@@ -990,6 +990,15 @@ class ShortcutDecoder(DecoderModel):
                 caps.append(int(val) * (1 + draft_len))
         return max(caps) if caps else None
 
+    def _overlaps_moe(self) -> bool:
+        """Return whether `_bind_cache_layout` creates the side stream of the MoE/mixer overlap.
+
+        `_bind_cache_layout` calls it once, for a CUDA decoder without FORCE_DETERMINISTIC=1. A
+        decoder class that returns False runs MoE on the main stream: the Targets and the MTP
+        draft layer then take their one-stream paths.
+        """
+        return True
+
     def _bind_cache_layout(self, md: Any) -> None:
         """Record attention KV offsets and allocate DEP/MNNVL/overlap workspaces once."""
         manager = md.kv_cache_manager
@@ -1044,7 +1053,12 @@ class ShortcutDecoder(DecoderModel):
                 _DEP_LMHEAD_MAX_ROWS if row_cap is None else min(_DEP_LMHEAD_MAX_ROWS, row_cap)
             )
             self._on_bind_cache_layout(dev, max_rows=head_rows)
-        if dev.type == "cuda" and not self.batch_invariant and self._moe_stream is None:
+        if (
+            dev.type == "cuda"
+            and not self.batch_invariant
+            and self._moe_stream is None
+            and self._overlaps_moe()
+        ):
             n_layers = self.num_layers
             self._moe_stream = torch.cuda.Stream(device=dev)
             self._fork_evs = [torch.cuda.Event() for _ in range(n_layers)]
@@ -1827,6 +1841,26 @@ class Sm90ShortcutDecoder(ShortcutDecoder):
         elif self.batch_invariant:
             views["expert_op"] = partial(views["expert_op"], batch_invariant=True)
         return views
+
+    def _overlaps_moe(self) -> bool:
+        # The SM90 MoE/mixer overlap has no validation with expert placement, pipeline parallelism
+        # or LoRA adapters. With any of them, MoE runs on the main stream, as under
+        # FORCE_DETERMINISTIC=1.
+        features = [
+            name
+            for name, used in (
+                ("expert placement (EPLB)", bool(self.expert_placements)),
+                (f"pipeline parallelism (pp_size={self.pp_size})", self.pp_size > 1),
+                ("LoRA adapters", bool(self.adapters)),
+            )
+            if used
+        ]
+        if features:
+            logger.info(
+                "Nemotron Shortcut dual-stream MoE/mixer overlap off on SM90: no validation with "
+                f"{', '.join(features)}; MoE runs on the main stream"
+            )
+        return not features
 
     def _read_streams(
         self, streams: torch.Tensor, factors: torch.Tensor, weight: torch.Tensor

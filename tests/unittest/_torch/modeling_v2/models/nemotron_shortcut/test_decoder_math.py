@@ -751,16 +751,19 @@ def test_read_streams_dispatch_hopper_vs_blackwell() -> None:
     for cls in hopper_decoders:
         assert issubclass(cls, Sm90ShortcutDecoder)
         assert cls._read_streams is Sm90ShortcutDecoder._read_streams
+        assert cls._overlaps_moe is Sm90ShortcutDecoder._overlaps_moe
         assert cls.bf16_triton_kv is True
         assert cls.nvfp4_kv_store is qsa_paged_kv_store_nvfp4_sm90
         assert cls.nvfp4_sparse_gqa is qsa_paged_sparse_gqa_nvfp4_sm90
     for cls in blackwell_decoders:
         assert not issubclass(cls, Sm90ShortcutDecoder)
         assert cls._read_streams is ShortcutDecoder._read_streams
+        assert cls._overlaps_moe is ShortcutDecoder._overlaps_moe
         assert cls.bf16_triton_kv is False
         assert cls.nvfp4_kv_store is qsa_paged_kv_store_nvfp4
         assert cls.nvfp4_sparse_gqa is qsa_paged_sparse_gqa_nvfp4
     assert Sm90ShortcutDecoder._read_streams is not ShortcutDecoder._read_streams
+    assert Sm90ShortcutDecoder._overlaps_moe is not ShortcutDecoder._overlaps_moe
 
     class _DummyManager:
         pass
@@ -2113,3 +2116,118 @@ def test_sm90_decoder_bounds_the_bf16_expert_activation(
         ids, weights = torch.zeros(2, 2, dtype=torch.int32), torch.ones(2, 2)
         views["expert_op"](x, ids, weights, views["experts_up"], views["experts_down"], 0, 16.0)
         assert runs == [(bound, gemm)], cls.__name__
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "deployment", ["default", "expert_placement", "pipeline_parallel", "lora_adapters"]
+)
+def test_sm90_decoder_keeps_moe_on_the_main_stream_with_placement_pp_or_lora(
+    monkeypatch: pytest.MonkeyPatch, deployment: str
+) -> None:
+    """With expert placement, pipeline parallelism or LoRA adapters, the SM90 decoder binds its
+    cache layout without the MoE side stream and logs the reason. Without them, it creates the
+    side stream. The family decoder of the SM10x targets creates it in each deployment."""
+    from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import decoder as dec_mod
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import expert_placement as ep_mod
+    from tensorrt_llm.llmapi.llm_args import LoraConfig, MoeLoadBalancerConfig
+    from tensorrt_llm.mapping import Mapping
+
+    monkeypatch.delenv("FORCE_DETERMINISTIC", raising=False)
+    monkeypatch.setattr(dec_mod, "allreduce_group_args", lambda m, strategy=0: {})
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda _: SimpleNamespace(multi_processor_count=1)
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    # Without the SM100/SM103 workspaces, the bind creates at most the overlap stream and events.
+    monkeypatch.setattr(dec_mod.archs, "is_sm100_or_sm103", lambda device=None: False)
+    # A static placement registers each MoE layer with the engine's balancer, which a unit test
+    # does not start. The stand-in layer keeps the slots that the decoder sizes its experts with.
+    monkeypatch.setattr(
+        ep_mod.EplbLayer,
+        "register",
+        staticmethod(
+            lambda slots, top_k, repeat_count=1, *, view=None, aux_stream=None: SimpleNamespace(
+                slots=slots, _order=None, online=False
+            )
+        ),
+    )
+    streams: list[torch.device] = []
+    infos: list[str] = []
+
+    def side_stream(device: torch.device) -> SimpleNamespace:
+        streams.append(device)
+        return SimpleNamespace()
+
+    monkeypatch.setattr(torch.cuda, "Stream", side_stream)
+    monkeypatch.setattr(torch.cuda, "Event", SimpleNamespace)
+    monkeypatch.setattr(
+        dec_mod.logger, "info", lambda *message: infos.append(" ".join(map(str, message)))
+    )
+
+    class OnCuda(torch.nn.Module):
+        """Stands in for the decoder weights during the bind: the first weight is on cuda:0."""
+
+        def values(self) -> Any:
+            return iter([SimpleNamespace(device=torch.device("cuda", 0))])
+
+    tp2 = Mapping(world_size=2, rank=0, tp_size=2, moe_tp_size=1, moe_ep_size=2)
+    options, feature = {
+        "default": ({"mapping": tp2}, None),
+        "expert_placement": (
+            {
+                "mapping": tp2,
+                "moe_load_balancer": MoeLoadBalancerConfig(num_slots=4, layer_updates_per_iter=0),
+            },
+            "expert placement",
+        ),
+        "pipeline_parallel": (
+            {"mapping": Mapping(world_size=2, rank=0, tp_size=1, pp_size=2)},
+            "pipeline parallelism",
+        ),
+        "lora_adapters": (
+            {"mapping": tp2, "lora_config": LoraConfig(lora_ckpt_source="hf")},
+            "LoRA adapters",
+        ),
+    }[deployment]
+    cfg = _text_config(
+        architectures=[NemotronShortcutTextConfig.causal_lm_architecture],
+        index_topk=None,
+        block_types=["shortcut_moe_attn", "shortcut_moe_gdp"],
+    )
+    mc = ModelConfig(pretrained_config=cfg, **options)
+    md = SimpleNamespace(
+        kv_cache_manager=SimpleNamespace(mamba_layer_cache=True, layer_offsets={0: 0}),
+        host_kv_cache_pool_mapping=torch.zeros((1, 2), dtype=torch.int32),
+    )
+    names = ("expert_placement", "pipeline_parallel", "lora_adapters")
+    for cls, overlaps in (
+        (dec_mod.ShortcutDecoder, True),
+        (dec_mod.Sm90ShortcutDecoder, feature is None),
+    ):
+        dec = cls(mc)
+        # The deployment turns on exactly the feature that it names.
+        used = [bool(dec.expert_placements), dec.pp_size > 1, bool(dec.adapters)]
+        assert used == [deployment == name for name in names], cls.__name__
+        streams.clear()
+        infos.clear()
+        with monkeypatch.context() as on_cuda:
+            on_cuda.setitem(dec._modules, "w", OnCuda())
+            dec._bind_cache_layout(md)
+        # MV2-EXCEPTION(unit-test): the side stream that the bind leaves out is the feature under
+        # test, so the test reads the stream and its events.
+        events = [dec._fork_evs, dec._join_evs, dec._ar1_evs, dec._ar2_evs]
+        active = [m for m in infos if "dual-stream MoE/mixer overlap active" in m]
+        off = [m for m in infos if "dual-stream MoE/mixer overlap off" in m]
+        if overlaps:
+            assert streams == [torch.device("cuda", 0)] and dec._moe_stream is not None
+            assert [len(e) for e in events] == [dec.num_layers] * 4, cls.__name__
+            assert len(active) == 1 and not off, infos
+        else:
+            # The Targets and the MTP draft layer then take their one-stream paths.
+            assert streams == [] and dec._moe_stream is None
+            assert events == [[], [], [], []]
+            assert len(off) == 1 and feature in off[0] and not active, infos
+        assert dec._cache_bound, cls.__name__
