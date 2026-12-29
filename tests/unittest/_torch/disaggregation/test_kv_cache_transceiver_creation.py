@@ -62,32 +62,77 @@ def test_python_runtime_rejects_non_nixl_backend_at_creation(backend: str) -> No
         transceiver_module.create_kv_cache_transceiver(Mock(), Mock(), Mock(), Mock(), config)
 
 
-@pytest.mark.parametrize("runtime,manager", [("PYTHON", KVCacheManagerV2), ("CPP", KVCacheManager)])
-def test_transceiver_rejects_ulysses_at_creation(runtime: str, manager: type) -> None:
-    """Neither transfer runtime can route KV heads across CP ranks."""
-    config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime=runtime)
-    mapping = Mapping(world_size=2, cp_size=2, cp_config={"cp_type": "ULYSSES"})
-    with pytest.raises(ValueError, match="only cp_size == 1 or helix CP"):
-        transceiver_module.create_kv_cache_transceiver(
-            mapping, Mock(), Mock(spec=manager), Mock(), config
-        )
-
-
-def test_transceiver_rejects_helix_local_tp_state_at_creation() -> None:
-    mapping = Mapping(
+def _local_tp_helix() -> Mapping:
+    return Mapping(
         world_size=8,
+        rank=6,
         tp_size=2,
         cp_size=4,
         cp_config={"cp_type": "HELIX"},
         enable_attention_dp=True,
         helix_adp_local_tp=True,
     )
+
+
+@pytest.mark.parametrize(
+    "mapping,reason",
+    [
+        (Mapping(world_size=2, cp_size=2, cp_config={"cp_type": "ULYSSES"}), "only cp_size == 1"),
+        (_local_tp_helix(), "helix_adp_local_tp=True"),
+    ],
+)
+def test_cpp_runtime_rejects_unsupported_cp_at_creation(mapping: Mapping, reason: str) -> None:
+    config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime="CPP")
+    with pytest.raises(ValueError, match=reason):
+        transceiver_module.create_kv_cache_transceiver(
+            mapping, Mock(), Mock(spec=KVCacheManager), Mock(), config
+        )
+
+
+def test_python_runtime_rejects_unsupported_cp_at_creation() -> None:
+    config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime="PYTHON")
+    mapping = Mapping(world_size=2, cp_size=2, cp_config={"cp_type": "RING"})
+    with pytest.raises(ValueError, match="only cp_size == 1, Helix or Ulysses CP"):
+        transceiver_module.create_kv_cache_transceiver(
+            mapping, Mock(), Mock(spec=KVCacheManagerV2), Mock(), config
+        )
+
+
+def test_python_runtime_requires_matching_helix_head_group() -> None:
     config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime="PYTHON")
     manager = Mock(spec=MambaHybridCacheManagerV2)
-    with pytest.raises(ValueError, match="helix_adp_local_tp=True"):
+    manager.get_disagg_head_tp = lambda: (4, 0)
+    with pytest.raises(ValueError, match="draft head group to match"):
         transceiver_module.create_kv_cache_transceiver(
-            mapping, Mock(), manager, Mock(), config, mamba_cache_manager=manager
+            _local_tp_helix(), Mock(), manager, Mock(), config, mamba_cache_manager=manager
         )
+
+
+@pytest.mark.parametrize(
+    "mapping",
+    [Mapping(world_size=2, cp_size=2, cp_config={"cp_type": "ULYSSES"}), _local_tp_helix()],
+)
+def test_python_runtime_accepts_supported_cp_at_creation(
+    mapping: Mapping, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime="PYTHON")
+    manager = Mock(
+        spec=MambaHybridCacheManagerV2,
+        max_batch_size=1,
+        pp_layers=[0],
+        get_disagg_head_tp=lambda: None,
+    )
+    dist = Mock(rank=mapping.rank)
+    dist.allgather.side_effect = lambda value: [value] * mapping.world_size
+    dist.pp_allgather.side_effect = lambda value: [value]
+    monkeypatch.setattr("torch.cuda.current_device", lambda: 0)
+    monkeypatch.setattr("tensorrt_llm._torch.disaggregation.transceiver.TransferWorker", Mock())
+
+    result = transceiver_module.create_kv_cache_transceiver(
+        mapping, dist, manager, Mock(), config, mamba_cache_manager=manager
+    )
+    assert isinstance(result, KvCacheTransceiverV2)
+    result.shutdown()
 
 
 @pytest.mark.parametrize(

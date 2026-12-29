@@ -30,6 +30,9 @@ class SeqSlotManager(BaseResourceManager):
                 llm_req.seq_slot = self.slot_manager.add_slot(
                     llm_req.request_id)
                 llm_req.py_seq_slot = llm_req.seq_slot
+                # A re-seated request may get its old index back after another
+                # request wrote that slot's M-RoPE delta, so re-seed it.
+                llm_req.py_mrope_delta_cache_slot = None
                 if llm_req.return_perf_metrics:
                     llm_req.set_first_scheduled_time()
 

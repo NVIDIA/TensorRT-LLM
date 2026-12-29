@@ -155,8 +155,8 @@ modes.
 
 * Occurrence penalties are supported: `repetition_penalty`, `presence_penalty` and
   `frequency_penalty` discourage (or encourage) the model from reusing tokens it has
-  already seen. All three rewrite the logits before temperature scaling, driven by the
-  occurrence history of the prompt plus everything generated so far. Writing `c` for the
+  already seen. All three rewrite the logits before temperature scaling. They are driven
+  by the occurrence history of the prompt plus everything generated so far. Writing `c` for the
   number of times a token has occurred in that history:
 
   * `repetition_penalty` (default `1.0`) rescales the logit of every token with `c > 0`:
@@ -185,25 +185,30 @@ modes.
   * With one-model speculative decoding the penalties must be enabled at deploy time
     with `enable_penalty: true` in the speculative decoding config, because they need
     an occurrence workspace that is allocated up front. While the flag is off, a
-    request that sets any of the three is rejected at admission rather than decoded
-    without them. Tree speculation (a dynamic tree), relaxed acceptance for thinking and
-    suffix automaton are not supported and such requests are rejected even when the flag is on. Only the
+    request that sets any of the three to a non-neutral value is rejected at admission
+    rather than decoded without them. Dynamic trees (except EAGLE 3 with `dynamic_tree_max_topK: 1`), relaxed
+    acceptance for thinking and standalone suffix automaton are not supported. Such requests are
+    rejected even when the flag is on. Only the
     target distribution is penalized; the draft model proposes from its unpenalized
     distribution, which leaves the sampled result unchanged but can lower the
     acceptance rate as the penalty grows.
 
-* An embedding bias (`embedding_bias`, or `logit_bias` of the OpenAI API) is added to the
-  logits before the penalties, and bad words (`bad`, `bad_token_ids`) are excluded from
-  sampling after them: a single-token bad word always, a longer one when the sequence
-  (prompt included) ends with all of its tokens but the last.
+* An embedding bias (`embedding_bias`, or `logit_bias` of `/v1/completions` and
+  `/v1/chat/completions`) is added to the logits before the penalties. Bad words (`bad`,
+  `bad_token_ids`) are excluded from sampling after them. A single-token bad word is always
+  excluded. A longer one is excluded when the sequence (prompt included) ends with all of
+  its tokens but the last. A request with a bias value
+  that is not finite in float32 (beyond about 3.4e38 in magnitude) is rejected at admission.
+  Over HTTP, each `logit_bias` value must also be within [-100, 100]. `/v1/responses` ignores
+  `logit_bias` and the occurrence penalties.
 
   * With one-model speculative decoding both must be enabled at deploy time with
     `enable_penalty: true` in the speculative decoding config, the flag that also enables
     the occurrence penalties; while it is off, a request that sets either is rejected at
     admission. A request may bias at most 1024 tokens and carry at most 256 bad words of
     at most 16 tokens each; a request beyond these limits is rejected at admission.
-    Tree speculation (a dynamic tree), relaxed acceptance for thinking and
-    SA are not supported, and such requests are rejected even when the flag is on. Both
+    Dynamic trees (except EAGLE 3 with `dynamic_tree_max_topK: 1`), relaxed acceptance for
+    thinking and standalone SA are not supported. Such requests are rejected even when the flag is on. Both
     exact-match verification and rejection sampling verify against the edited target
     distribution, so the sampled result is the one of non-speculative decoding. The
     draft model proposes from its unedited distribution, which can lower the acceptance

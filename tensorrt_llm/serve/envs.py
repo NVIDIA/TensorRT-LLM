@@ -55,6 +55,7 @@ if TYPE_CHECKING:
     # The type each ``envs.NAME`` read returns, one line per declared variable.
     # Deployment switches.
     TRTLLM_SERVER_DISABLE_GC: bool
+    TRTLLM_SERVER_KEEP_ALIVE_TIMEOUT: Optional[int]
     TRTLLM_DISAGG_SERVER_DISABLE_GC: bool
     TRTLLM_RESPONSES_API_DISABLE_STORE: bool
     TRTLLM_RUNTIME_CONTROL_API_KEY: Optional[str]
@@ -68,6 +69,7 @@ if TYPE_CHECKING:
     TRTLLM_DISAGG_COORDINATOR_RESERVATION_TIMEOUT: float
     TRTLLM_DISAGG_COORDINATOR_PORT: Optional[int]
     TRTLLM_DISAGG_COORDINATOR_UDS: bool
+    TRTLLM_DISAGG_LOCAL_GENERATION: bool
     TLLM_FRONTEND_READY_TIMEOUT: float
     TRTLLM_ANTHROPIC_BATCH_CONCURRENCY: Optional[str]
     TRTLLM_ANTHROPIC_BATCH_MAX_RETAINED: Optional[str]
@@ -113,6 +115,7 @@ if TYPE_CHECKING:
     TLLM_DISAGG_RUN_REMOTE_MPI_SESSION_CLIENT: Optional[str]
     TLLM_DISAGG_COLOCATED_INSTANCES: Optional[str]
     TLLM_EXECUTOR_ATTACH_INFO: bool
+    TLLM_REMOTE_FRONTEND_ATTACHED: bool
     TLLM_EXECUTOR_FRONTEND_ID: int
     TLLM_FRONTEND_READY_FD: Optional[str]
     TLLM_FRONTEND_AFFINITY_FD: Optional[str]
@@ -190,6 +193,16 @@ _DEPLOY: tuple[EnvVar, ...] = (
             "the server is up."
         ),
         also_read_by=("tensorrt_llm/grpc/openengine/server.py",),
+    ),
+    EnvVar(
+        "TRTLLM_SERVER_KEEP_ALIVE_TIMEOUT",
+        "deploy",
+        _optional_int("TRTLLM_SERVER_KEEP_ALIVE_TIMEOUT"),
+        default="unset (5 seconds)",
+        description=(
+            "Idle HTTP keep-alive timeout in seconds for OpenAI servers, including disaggregated "
+            "workers. Set a positive integer. The disaggregated frontend uses server_keep_alive_timeout."
+        ),
     ),
     EnvVar(
         "TRTLLM_DISAGG_SERVER_DISABLE_GC",
@@ -323,6 +336,16 @@ _DEPLOY: tuple[EnvVar, ...] = (
         description=(
             "Whether the co-located fleet reaches the coordinator over a Unix domain socket (1) "
             "or TCP (any other value)."
+        ),
+    ),
+    EnvVar(
+        "TRTLLM_DISAGG_LOCAL_GENERATION",
+        "deploy",
+        _flag("TRTLLM_DISAGG_LOCAL_GENERATION", "0"),
+        default="0",
+        description=(
+            "Allow context-first workers on the implicit Unix socket fleet to dispatch to "
+            "one static unweighted generation server without coordinator reservations."
         ),
     ),
     EnvVar(
@@ -766,6 +789,17 @@ _INTERNAL: tuple[EnvVar, ...] = (
         also_read_by=(
             "tensorrt_llm/llmapi/engine_client/executor.py",
             "tensorrt_llm/llmapi/llm.py",
+        ),
+    ),
+    EnvVar(
+        "TLLM_REMOTE_FRONTEND_ATTACHED",
+        "internal",
+        _flag("TLLM_REMOTE_FRONTEND_ATTACHED", "0"),
+        default="0",
+        description=(
+            "The multi-frontend launcher sets this to '1' for attached frontends under "
+            "TLLM_ENGINE_ENDPOINT. Child frontends then connect to the remote engine directly "
+            "without classic IPC attach info."
         ),
     ),
     EnvVar(

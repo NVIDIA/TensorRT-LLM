@@ -55,12 +55,14 @@ timeout variable, or that change an active process value (including enabling
 - `GetModelInfo` uses the engine's context window, logprob limits, cache salt
   support and supported OpenEngine guided modes. The remote engine compiles
   grammars. No local grammar backend is required.
-- Use one frontend and aggregated text or token requests. The engine client
-  rejects multimodal input even when the frontend loads a VLM processor.
-  Remote serving disables encoder handoff, LoRA, separate prefill and decode,
-  subagent affinity and routing load metrics.
-  Omit local KV connectors, cache transceivers and KV event publishing.
-  The frontend does not provision an engine KV cache pool.
+- The engine client rejects multimodal input even when the frontend loads a VLM
+  processor. Remote serving disables encoder handoff and LoRA. Separate prefill
+  and decode, subagent affinity (when the remote engine advertises both
+  `sched.subagent_affinity` and `sched.conversation_id`), routing load metrics
+  (`--openengine-enable-load-metrics`), and multiple frontends are supported
+  when backed by a remote engine advertising the corresponding capabilities.
+  Omit local KV connectors, cache transceivers and local ZMQ KV event
+  publishing. The frontend does not provision an engine KV cache pool.
 - The frontend skips local conversation-affinity routing. It forwards
   `extra["conversation_id"]` only when the engine advertises
   `sched.conversation_id`. A conversation ID alone does not guarantee rank
@@ -109,11 +111,15 @@ Set `failureThreshold * periodSeconds` to cover the longest expected model start
 
 OpenEngine gRPC does not yet expose sleep or weight updates. When those operations are added, they must publish `inference=NOT_SERVING` for their duration while keeping `liveness=SERVING`; the current executor health predicate alone does not detect those admission states. A sidecar that loses `Watch` or sees a new engine identity must validate health again.
 
-For encoder-only engines and models that do not accept token-ID input, including
-Whisper, the optional `Health(include_inference_probe=True)` check reports the
-inference probe as not applicable. It does not submit inference and does not
-establish inference liveness; the ordinary lifecycle and executor health checks
-still apply.
+For encoder-only engines, models that do not accept token-ID input (including
+Whisper), and remote disaggregated engines whose advertised phases exclude
+`PHASE_AGGREGATED` (including single-phase prefill/decode engines and engines
+advertising both `context_only` and `generation_only` without aggregated), the
+optional `Health(include_inference_probe=True)` check reports the inference
+probe as not applicable. It does not submit inference and does not establish
+inference liveness; the ordinary lifecycle and executor health checks still
+apply. For such remote disaggregated engines, run the remote engine's own
+`Control.Health(probe=true)` for a deep inference liveness check.
 
 `Control.Shutdown` currently returns `UNIMPLEMENTED`. Stop the serving process
 through its supervisor or with SIGTERM to run the normal engine shutdown path.
@@ -332,7 +338,7 @@ not protect this connection.
 
 ## Multiple frontend processes
 
-On Linux, the classic IPC PyTorch executor supports multiple OpenEngine frontend processes sharing one model instance:
+On Linux, the classic IPC PyTorch executor and external gRPC engines (`TLLM_ENGINE_ENDPOINT`) support multiple OpenEngine frontend processes sharing one model instance:
 
 ```bash
 trtllm-serve Qwen/Qwen3-0.6B \
@@ -342,7 +348,7 @@ trtllm-serve Qwen/Qwen3-0.6B \
 
 Every frontend binds the same fixed port with `SO_REUSEPORT`. The kernel distributes TCP connections, not individual RPCs within an HTTP/2 connection. Configure the client or router to open multiple independent connections; one multiplexed connection uses only one frontend, and connection distribution is not guaranteed to be even. Python `grpcio` channels with the same target and arguments share a connection; set the `grpc.use_local_subchannel_pool` channel argument to 1 on each channel to give them independent connections.
 
-The launcher owns the executor and a private local coordinator. Other frontends attach to that executor; model weights and GPU execution are shared. Token streams go directly through each frontend's executor result lane. The coordinator reserves request IDs across all frontends and routes control operations to the owning process. `Abort(request_id)` works from any connection, `Abort(all_requests)` targets a snapshot of active requests, and `GetLoad` reports the aggregate active reservation count, including pending submissions and health probes. All frontends advertise the same engine instance ID.
+On the classic IPC path, the launcher owns the executor and a private local coordinator, and other frontends attach to that executor; with `TLLM_ENGINE_ENDPOINT`, each frontend connects directly to the external gRPC engine while sharing the private local coordinator. In both modes, model weights and GPU execution are shared. Token streams go directly through each frontend's executor result lane. The coordinator reserves request IDs across all frontends and routes control operations to the owning process. `Abort(request_id)` works from any connection, `Abort(all_requests)` targets a snapshot of active requests, and `GetLoad` reports the aggregate active reservation count, including pending submissions and health probes. All frontends advertise the same engine instance ID.
 
 Readiness requires the whole frontend group. Failure of a frontend, coordinator connection, or engine stops the group; individual frontends are not automatically restarted. Shutdown stops admission and drains or cancels streams before releasing the engine. A signal received during synchronous model initialization is handled at the next initialization cleanup boundary.
 
@@ -354,7 +360,12 @@ Abort snapshots are sent in batches of at most 128 requests, with at most one ba
 
 Frontends send heartbeats once per second. A missing heartbeat for 10 seconds withdraws group readiness, stops admission, and shuts down the group; a late heartbeat cannot restore readiness. Coordinator RPCs must still complete within 5 seconds (except abort operations). The coordinator shares frontend 0's event loop, so a sufficiently long CPU stall there also stops the group. Provision CPU capacity for control traffic and synchronous input processing as well as token streaming.
 
-Multiple frontends require the default classic IPC executor and a nonzero port. SMG and AutoDeploy do not support this mode. Frontends share host CPU resources, so provision sufficient CPU and benchmark the intended model, router, and connection pool before choosing a frontend count. More processes do not necessarily increase throughput once GPU execution becomes the bottleneck.
+Multiple frontends require the classic IPC executor or an external gRPC engine
+(`TLLM_ENGINE_ENDPOINT`) and a nonzero port. SMG and AutoDeploy do not support
+this mode. Frontends share host CPU resources, so provision sufficient CPU and
+benchmark the intended model, router, and connection pool before choosing a
+frontend count. More processes do not necessarily increase throughput once GPU
+execution becomes the bottleneck.
 
 ## Schema and binding provenance
 
@@ -388,7 +399,7 @@ For token-only clients, send boolean `extra["detokenize"] = false`. Omitted deto
 
 Conversation-affinity placement requires `attention_dp_config.kv_cache_routing_conversation_affinity: true` when using attention DP; it is disabled by default. Per-conversation cache retention requires block reuse to be enabled and `kv_cache_config.block_reuse_config.policy: per_conversation` with KV cache manager v2; the default policy is `all_reusable`. Forwarding a conversation ID does not enable either setting. These extensions do not require KV-event discovery, publication, or routing-load snapshots.
 
-For disaggregated subagent context requests, configure `internal_request_auth_key` in the `trtllm-serve` config and use the same key in the Dynamo sidecar's `TRTLLM_SUBAGENT_AFFINITY_AUTH_KEY`. The sidecar sends the parent session as signed `x-trtllm-subagent-affinity-id` and `x-trtllm-subagent-affinity-auth` gRPC metadata. OpenEngine accepts the hint only on `context_only` requests with a stable child `extra["conversation_id"]` and conversation-aware attention DP; it passes the parent to the ADP router without changing the child conversation ID. `ServerInfo.extra.trtllm_supports_subagent_affinity` reports whether the receiving server is configured for this extension. Keep the gRPC listener behind a trusted gateway: the signature authenticates the sidecar-to-engine hop, while the gateway must authorize the parent-child relationship. OpenEngine rejects `openengine-routing-key` and unknown `openengine-*` metadata rather than silently ignoring routing requests.
+For disaggregated subagent context requests, configure `internal_request_auth_key` in the `trtllm-serve` config and use the same key in the Dynamo sidecar's `TRTLLM_SUBAGENT_AFFINITY_AUTH_KEY`. The sidecar sends the parent session as signed `x-trtllm-subagent-affinity-id` and `x-trtllm-subagent-affinity-auth` gRPC metadata. OpenEngine accepts the hint only on `context_only` requests with a stable child `extra["conversation_id"]` and either local conversation-aware attention DP or a remote engine advertising both `sched.subagent_affinity` and `sched.conversation_id`; it passes the parent to the ADP router (or remote engine) without changing the child conversation ID. `ServerInfo.extra.trtllm_supports_subagent_affinity` reports whether the receiving server is configured for this extension. Keep the gRPC listener behind a trusted gateway: the signature authenticates the sidecar-to-engine hop, while the gateway must authorize the parent-child relationship. OpenEngine rejects `openengine-routing-key` and unknown `openengine-*` metadata rather than silently ignoring routing requests.
 
 ## Image encoder handoff (experimental)
 

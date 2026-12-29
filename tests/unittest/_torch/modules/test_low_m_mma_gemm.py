@@ -305,14 +305,22 @@ def test_shared_expert_race_candidates_launch(inter, m=128):
         _assert_close(down(down_inputs, tactic=tactic), stock_out)
 
 
-@pytest.mark.parametrize("tp16,n,pad", [(False, 1, False), (True, 4, False), (False, 2, True)])
-def test_gdn_conv_epilogue_bitwise(tp16, n, pad):
+@pytest.mark.parametrize(
+    "tp16,n,pad,t,capacity",
+    [
+        (False, 1, False, 7, 7),
+        (True, 4, False, 7, 7),
+        (False, 2, True, 7, 7),
+        (True, 2, False, 3, 8),
+    ],
+)
+def test_gdn_conv_epilogue_bitwise(tp16: bool, n: int, pad: bool, t: int, capacity: int) -> None:
     """The conv epilogue equals the plain launch + Triton causal_conv1d_update bitwise (conv outputs, raw z / ba
     columns, windows, states). A padded request (slot -1) touches no window or state; a perturbed conv weight is
     detected."""
     from tensorrt_llm._torch.modules.mamba.causal_conv1d_triton import causal_conv1d_update
 
-    t, k = 7, 4096
+    k = 4096
     h, hv = (1, 4) if tp16 else (2, 8)  # per-rank key / value heads of Qwen3.5-397B
     cd = 2 * h * 128 + hv * 128
     proj = cd + hv * 128
@@ -343,7 +351,7 @@ def test_gdn_conv_epilogue_bitwise(tp16, n, pad):
     )
     raw, ba = L.low_m_mma_gemm(**kw)
     st_ref = state0.clone()
-    win_ref = torch.zeros(n, t, cd, 3, dtype=torch.bfloat16, device="cuda")
+    win_ref = torch.zeros(n, capacity, cd, 3, dtype=torch.bfloat16, device="cuda")
     ref = causal_conv1d_update(
         raw[:, :cd].reshape(n, t, cd).transpose(1, 2),
         st_ref,
@@ -360,7 +368,7 @@ def test_gdn_conv_epilogue_bitwise(tp16, n, pad):
     def epilogue(weight):
         st, win = state0.clone(), torch.zeros_like(win_ref)
         out, out_ba = L.low_m_mma_gemm(
-            **kw, conv=dict(weight=weight, state=st, slots=slots, windows=win, tokens=t)
+            **kw, conv=dict(weight=weight, state=st, slots=slots, windows=win[:, :t], tokens=t)
         )
         return out, out_ba, st, win
 

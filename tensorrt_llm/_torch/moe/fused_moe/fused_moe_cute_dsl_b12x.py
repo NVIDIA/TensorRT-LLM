@@ -229,6 +229,8 @@ class CuteDslB12xFusedMoEBase:
     ``issubclass`` against it matches both leaves.
     """
 
+    layer_idx: int | None
+
     #: ``None`` on this family class, which no layer runs on. Each leaf
     #: declares its own; one that did not would get this ``None`` rather than
     #: the identity of the CUTLASS parent it inherits.

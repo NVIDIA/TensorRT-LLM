@@ -53,6 +53,7 @@ from ...common.expmath import (
 )
 from ...common.mem import sptr, store_vector
 from ...constants import SUBNORMAL_ULPS
+from ..ptx import opaque_i32
 from ..tmem import ld_tmem_f32, st_tmem_f32
 
 # The score-scale floor of this family: log2 of the smallest multiplier of the raw scores the landing takes exactly,
@@ -480,10 +481,14 @@ class SoftmaxRole:
                 )
             _, mma_si_consumer, si_epi_producer, pi_mma_producer, o_phase = pipeline_args_
             # the open batch's block sums once the last PV completed, for the means MMA of the last batch, and the
-            # row sum of P into column 128 of O_j for the epilogue
+            # row sum of P into column 128 of O_j for the epilogue (with lse, the final anchor first, into column
+            # 136, where the PVs add zero)
             cute.arch.mbarrier_wait(o_done_ptr, o_phase ^ 1)
             tcgen05_fence(Tcgen05Fence.AFTER_THREAD_SYNC)
             row_max, row_sum = stats_args
+            if cutlass.const_expr(self.lse and not self.split):
+                # from an opaque address: the compiler does not keep it live across work tiles
+                st_tmem_f32(opaque_i32(vs_row[2]) + 8, [row_max])
             sums = self.vs_load(vs_row)
             self.vs_put(vs_row, sums)
             cute.arch.fence_view_async_shared()

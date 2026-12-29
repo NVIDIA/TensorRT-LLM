@@ -25,5 +25,6 @@ if not torch.cuda.is_available():
 # Each case spawns its own 4 rank processes over the visible devices; under xdist several
 # workers would fight for the same GPUs.
 @pytest.mark.no_xdist
+@pytest.mark.usefixtures("require_multicast")
 def test_hist_topk_op_matrix() -> None:
     _glm_rank_job.run("hist_topk")

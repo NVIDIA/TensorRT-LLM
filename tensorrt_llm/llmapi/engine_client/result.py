@@ -29,7 +29,8 @@ from ...executor.logprobs import (Logprob, LogProbsResult, SimpleTokenLogprobs,
                                   reduce_prompt_logprobs)
 from ...executor.utils import (EngineDeadError, ErrorResponse, ResponseWrapper,
                                _build_perf_metrics_dict, get_metrics_dict,
-                               has_event_loop, is_llm_response)
+                               has_event_loop, is_llm_response,
+                               is_wrapped_result)
 from ...logger import logger
 from ...metrics import MetricNames, RequestEventTiming
 from ...metrics.perf import (FINISH_REASON_LABEL, PerfMetricsCollector,
@@ -54,6 +55,7 @@ _REEXPORTS = (
 
 if TYPE_CHECKING:
     from ...executor.request import GenerationRequest, PostprocParams
+    from ...executor.utils import RawResponse
     from .executor import GenerationExecutor
     from .postproc_worker import PostprocWorker
 
@@ -243,6 +245,8 @@ def _apply_completion_delta(
 
 class GenerationResultBase:
     """This holds the core logic of the GenerationResult class."""
+
+    _multimodal_hashes: list[list[int]] | None = None
 
     def __init__(self,
                  id: int,
@@ -707,7 +711,7 @@ class GenerationResultBase:
                       color="red",
                       category="GenerationResultBase")
     def _handle_response(self,
-                         response: Union["PostprocWorker.Output", tllm.Response,
+                         response: Union["PostprocWorker.Output", "RawResponse",
                                          ResponseWrapper, ErrorResponse]):
         """Update outputs, completion state, and handoff metadata from a response.
 
@@ -765,14 +769,11 @@ class GenerationResultBase:
 
             if not isinstance(response.res, PostprocWorker.SequenceOutputs):
                 target_output.request_perf_metrics = response.request_perf_metrics
-            if not target_output.disaggregated_params:
-                disaggregated_params = response.disaggregated_params
-
-                # Generation only response has no disaggregated_params attached
-                if not disaggregated_params:
-                    disaggregated_params = self.disaggregated_params
-
-                target_output.disaggregated_params = disaggregated_params
+            returned_params = (response.disaggregated_params
+                               or target_output.disaggregated_params)
+            if returned_params is not None:
+                self._disaggregated_params = returned_params
+            target_output.disaggregated_params = self.disaggregated_params
 
             if response.metrics:
                 self.metrics_dict.update(response.metrics)
@@ -819,7 +820,7 @@ class GenerationResultBase:
                 return  # Never fall through to response.result
 
             response_result = response.result
-            if hasattr(response_result, "_result") and isinstance(
+            if is_wrapped_result(response_result) and isinstance(
                     response_result._result, bytes):
                 response_result.deserialize()
 
@@ -882,6 +883,16 @@ class GenerationResultBase:
                         "prompt_embeds", None)
                     or getattr(existing_disagg_params, "prompt_embeds", None),
                 )
+
+            if (mm_embedding_handles :=
+                    getattr(response_result, "mm_embedding_handles",
+                            None)) is not None:
+                params = self._disaggregated_params or DisaggregatedParams()
+                self._disaggregated_params = dataclasses.replace(
+                    params,
+                    multimodal_hashes=getattr(self, "_multimodal_hashes", None)
+                    or params.multimodal_hashes,
+                    multimodal_embedding_handles=mm_embedding_handles)
 
             finish_reasons = response_result.finish_reasons
             # output_token_ids = (beams, tokens). Read the attribute once: on
@@ -948,17 +959,6 @@ class GenerationResultBase:
                     response_result.context_logits) is not None:
                 self._context_logits = context_logits
 
-            if (mm_embedding_handles :=
-                    getattr(response_result, "mm_embedding_handles",
-                            None)) is not None:
-                if self._disaggregated_params is not None:
-                    self._disaggregated_params.multimodal_embedding_handles = mm_embedding_handles
-                    self._disaggregated_params.multimodal_hashes = self._multimodal_hashes
-                else:
-                    self._disaggregated_params = DisaggregatedParams(
-                        multimodal_embedding_handles=mm_embedding_handles,
-                        multimodal_hashes=self._multimodal_hashes)
-
             # Handle mrope handles for both:
             # 1. Regular mm_embedding case (disaggregated_params was just created/updated above)
             # 2. Prefill-only EPD requests (mm_embedding_handle is None because embeddings
@@ -968,7 +968,8 @@ class GenerationResultBase:
                 self._disaggregated_params.mrope_position_ids_handle = (
                     response_result.mrope_position_ids_handle)
                 self._disaggregated_params.mrope_position_deltas_handle = (
-                    response_result.mrope_position_deltas_handle)
+                    getattr(response_result, "mrope_position_deltas_handle",
+                            None))
 
             # Processing background errors here ASAF during generation.
             if self._background_error_handler and (
@@ -1265,7 +1266,10 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
             return
         self.abort()
 
-    def _handle_response(self, response: "GenerationExecutor.Response"):
+    def _handle_response(
+        self, response: Union["PostprocWorker.Output", "RawResponse",
+                              ResponseWrapper, ErrorResponse]
+    ) -> None:
         raw_response = (response._response if isinstance(
             response, ResponseWrapper) else response)
         try:
@@ -1488,6 +1492,8 @@ class GenerationResult(GenerationResultBase):
         executor (GenerationExecutor, optional): The executor that created this result. Defaults to None.
     """
 
+    _cached_prompt_logprobs: TokenLogprobs | SimpleTokenLogprobs | None
+
     def __init__(
         self,
         generation_request: "GenerationRequest",
@@ -1514,20 +1520,19 @@ class GenerationResult(GenerationResultBase):
             "GenerationExecutor"]] = weakref.ref(executor) if executor else None
         self._postproc_terminal_published: Optional[threading.Event] = None
 
-        mm_input = getattr(
-            getattr(generation_request, "multimodal_params", None),
-            "multimodal_input", None)
-        self._multimodal_hashes = getattr(mm_input, "multimodal_hashes", None)
-        mm_positions = getattr(mm_input, "multimodal_positions", None)
-        mm_lengths = getattr(mm_input, "multimodal_lengths", None)
-        if (self._disaggregated_params is not None
-                and self._disaggregated_params.request_type == "context_only"
-                and mm_positions is not None):
+        params = getattr(generation_request, "multimodal_params", None)
+        mm_input = getattr(params, "multimodal_input", None)
+        self._multimodal_hashes = [
+            list(digest) for digest in mm_input.multimodal_hashes
+        ] if mm_input else None
+        if (disaggregated_params is not None
+                and disaggregated_params.request_type == "context_only"
+                and mm_input is not None):
             # Seed before postprocessing workers receive the request metadata.
             self._disaggregated_params = dataclasses.replace(
-                self._disaggregated_params,
-                multimodal_positions=list(mm_positions),
-                multimodal_lengths=list(mm_lengths),
+                disaggregated_params,
+                multimodal_positions=list(mm_input.multimodal_positions),
+                multimodal_lengths=list(mm_input.multimodal_lengths),
             )
 
     @property

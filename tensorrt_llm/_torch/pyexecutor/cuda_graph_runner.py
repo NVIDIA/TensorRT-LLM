@@ -20,9 +20,12 @@ from tensorrt_llm.llmapi.llm_args import (BaseSparseAttentionConfig,
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
+from ..attention.backends.fmha.phased import bound_capture_by_max_seq_len
 from ..attention.backends.interface import GraphVariant
 from ..attention.backends.trtllm import TrtllmAttentionMetadata
+from ..attention.metadata.core import TrtllmCoreMetadata
 from ..distributed import Distributed
+from ..host_completion import host_completion_event
 from ..hostfunc import HOSTFUNC_USER_DATA_HANDLES, record_hostfunc_graph_replay
 from ..memory.monitor.claims import claim_attention_metadata, claim_buffer_pool
 from ..memory_buffer_utils import (Buffers, get_memory_buffers, release_guard,
@@ -35,7 +38,7 @@ from ..nccl_window_graph import (abandon_nccl_window_graph_owner,
 from ..nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
 from ..speculative.interface import SpecMetadata
 from ..speculative.spec_sampler_base import SampleStateTensorsSpec
-from ..speculative.utils import get_draft_kv_cache_manager
+from ..speculative.utils import get_draft_request_manager
 from ..utils import decode_stream_priority, make_weak_ref, piecewise_cuda_graph
 from . import device_copy, step_inputs
 from .device_copy import CopySite
@@ -97,11 +100,6 @@ def _padding_dummy_draft_token_capacity(
 # dummy generation request as a one-token context chunk to write its cross-KV
 # cache, so enc-dec dummies need one prompt token plus one generated token.
 ENC_DEC_CUDA_GRAPH_DUMMY_TOKEN_NUM = 2
-
-
-def get_mrope_dummy_seq_slot(max_num_tokens: int, pp_size: int) -> int:
-    """Cache slot index reserved for MRoPE dummy/no-delta requests."""
-    return max_num_tokens * pp_size
 
 
 @dataclass(frozen=True)
@@ -284,24 +282,49 @@ def _decoder_replay_workflow_metadata(
                                             "replay")
 
 
+def _draft_loop_advances_host_lens(
+        spec_config: Optional[DecodingBaseConfig]) -> bool:
+    """Whether the drafter of `spec_config` advances the host KV lengths in its draft loop."""
+    mode = getattr(spec_config, "spec_dec_mode", None)
+    return mode is not None and (mode.is_eagle3_one_model()
+                                 or mode.is_draft_target_one_model())
+
+
 def _save_spec_decode_capture_state(
-        attn_metadata: Any, enable_spec_decode: bool) -> Optional[torch.Tensor]:
+    attn_metadata: Any,
+    enable_spec_decode: bool,
+    save_host_lens: bool = False,
+) -> Optional[tuple[torch.Tensor, Optional[torch.Tensor]]]:
+    """The device KV lengths, and the host ones if `save_host_lens`, that a capture restores."""
     if not enable_spec_decode or not hasattr(attn_metadata, 'kv_lens_cuda'):
         return None
-    return attn_metadata.kv_lens_cuda[:attn_metadata.num_seqs].clone()
+    if isinstance(attn_metadata, TrtllmCoreMetadata):
+        # Every forward derives kv_lens_cuda from the staged lengths; nothing accumulates.
+        return None
+    runtime = getattr(attn_metadata, 'kv_lens_runtime', None)
+    if not save_host_lens or not isinstance(runtime, torch.Tensor):
+        runtime = None
+    return (attn_metadata.kv_lens_cuda[:attn_metadata.num_seqs].clone(),
+            runtime.clone() if runtime is not None else None)
 
 
 def _restore_spec_decode_capture_state(
-        attn_metadata: Any, saved_kv_lens_cuda: Optional[torch.Tensor]) -> None:
-    if saved_kv_lens_cuda is None:
+        attn_metadata: Any,
+        saved: Optional[tuple[torch.Tensor, Optional[torch.Tensor]]]) -> None:
+    if saved is None:
         return
+    saved_kv_lens_cuda, saved_kv_lens_runtime = saved
     # Speculative decoding updates kv_lens_cuda in-place during every forward.
     # CUDA graph warmup reuses one dummy request for multiple eager forwards, so
     # letting those updates accumulate would make later warmups/capture advertise
     # more KV tokens than the dummy request actually allocated. Restore the
     # single-step input state outside the graph after each forward instead.
+    # The draft loop also advances the host lengths (kv_lens_runtime), which
+    # bound the device lengths, so they are restored with them.
     batch_size = saved_kv_lens_cuda.shape[0]
     attn_metadata.kv_lens_cuda[:batch_size].copy_(saved_kv_lens_cuda)
+    if saved_kv_lens_runtime is not None:
+        attn_metadata.kv_lens_runtime.copy_(saved_kv_lens_runtime)
     attn_metadata.on_update_kv_lens()
 
 
@@ -342,6 +365,7 @@ class CUDAGraphRunnerConfig:
     max_cuda_graph_batch_size: int
     max_beam_width: int
     max_num_tokens: int
+    num_seq_slots: int = field(kw_only=True)
     spec_config: Optional[DecodingBaseConfig]
     use_mrope: bool
     original_max_total_draft_tokens: int
@@ -1235,7 +1259,7 @@ class CUDAGraphRunner:
                 for request in batch.generation_requests):
             # Some MRoPE paths have no per-request delta (for example,
             # Qwen3.5 configs normalized to text-only decoding). Requests that
-            # do carry a delta must first populate the model-side cache for their
+            # do carry a delta must first populate the engine cache for their
             # current seq slot before graph replay.
             return None, None, None
         # Propagate the execution-view identity through graph lookup. Existing
@@ -1446,8 +1470,10 @@ class CUDAGraphRunner:
             capture_inputs[
                 "encoder_hidden_states"] = static_encoder_hidden_states
         attn_metadata = capture_inputs["attn_metadata"]
-        saved_kv_lens_cuda = _save_spec_decode_capture_state(
-            attn_metadata, enable_spec_decode)
+        draft_loop = (enable_spec_decode
+                      and _draft_loop_advances_host_lens(self.spec_config))
+        saved_kv_lens = _save_spec_decode_capture_state(
+            attn_metadata, enable_spec_decode, save_host_lens=draft_loop)
 
         self.graph_metadata[key] = {
             "attn_metadata": attn_metadata,
@@ -1455,7 +1481,9 @@ class CUDAGraphRunner:
         }
 
         output = None
-        with with_multi_stream(True), piecewise_cuda_graph(False):
+        with with_multi_stream(True), piecewise_cuda_graph(False), (
+                bound_capture_by_max_seq_len()
+                if draft_loop else contextlib.nullcontext()):
             # We have to do a warmup run to initialize PyTorch's internal
             # states according to the docs:
             # https://pytorch.org/docs/stable/notes/cuda.html#cuda-graph-semantics
@@ -1468,8 +1496,7 @@ class CUDAGraphRunner:
                 result = forward_fn(capture_inputs)
                 if postprocess_fn is not None:
                     postprocess_fn(capture_inputs)
-                _restore_spec_decode_capture_state(attn_metadata,
-                                                   saved_kv_lens_cuda)
+                _restore_spec_decode_capture_state(attn_metadata, saved_kv_lens)
                 return result
 
             caller_stream = torch.cuda.current_stream()
@@ -1540,8 +1567,7 @@ class CUDAGraphRunner:
                     self._hostfunc_graph_keys.add(key)
                 if record_tensor_ptrs or _STRICT_BUFFER_CHECK:
                     self._record_graph_tensor_ptrs(key)
-                _restore_spec_decode_capture_state(attn_metadata,
-                                                   saved_kv_lens_cuda)
+                _restore_spec_decode_capture_state(attn_metadata, saved_kv_lens)
                 graph_output = make_weak_ref(output)
                 adopted_pool = graph.pool()
             except BaseException:
@@ -1707,11 +1733,9 @@ class CUDAGraphRunner:
                     "replay() got no mrope_delta_read_seq_slots for a "
                     "use_mrope graph; filling the static buffer with the "
                     "dummy seq slot instead of copying real values.")
-                mrope_dummy_seq_slot = get_mrope_dummy_seq_slot(
-                    self.config.max_num_tokens, self.config.mapping.pp_size)
                 self._fill_mrope_dummy_slots(
                     static_tensors['mrope_delta_read_seq_slots'], num_slots,
-                    mrope_dummy_seq_slot)
+                    self.config.num_seq_slots)
         else:
             expected_position_ids_shape = (1, seqlen)
             if tuple(position_ids.shape) != expected_position_ids_shape:
@@ -2147,7 +2171,7 @@ class CUDAGraphRunner:
                 cross_kv_cache_manager)
 
         # Get draft KV cache manager only for one-model speculative decoding.
-        draft_kv_cache_manager = get_draft_kv_cache_manager(
+        draft_kv_cache_manager = get_draft_request_manager(
             self.spec_config, resource_manager)
 
         max_draft_len = _padding_dummy_draft_token_capacity(
@@ -2221,7 +2245,7 @@ class CUDAGraphRunner:
         candidates = [
             resource_manager.get_resource_manager(
                 ResourceManagerType.KV_CACHE_MANAGER),
-            get_draft_kv_cache_manager(self.spec_config, resource_manager),
+            get_draft_request_manager(self.spec_config, resource_manager),
             resource_manager.get_resource_manager(
                 ResourceManagerType.SPEC_RESOURCE_MANAGER),
         ]
@@ -2495,6 +2519,10 @@ class CUDAGraphRunner:
             self.graphs[key].reset()
             del self.graphs[key]
             self.graph_outputs.pop(key, None)
+            metadata = self.graph_metadata.get(key)
+            if metadata is not None:
+                self._drop_retired_block_offset_copies({key: metadata})
+            metadata = None
             with release_guard():
                 self.graph_metadata.pop(key, None)
             self._step_input_prologue_keys.pop(key, None)
@@ -2506,11 +2534,14 @@ class CUDAGraphRunner:
     @staticmethod
     def _drop_retired_block_offset_copies(
             graph_metadata: Dict[Any, Dict[str, Any]]) -> None:
-        """Drop unchanged-copy entries pinning retired graph block-offset buffers."""
+        """Drop unchanged-copy entries pinning retired graph buffers."""
         for metadata in graph_metadata.values():
             attn_metadata = metadata.get("attn_metadata")
             if attn_metadata is None:
                 continue
+            forget_records = getattr(attn_metadata, "forget_copy_records", None)
+            if callable(forget_records):
+                forget_records()
             for manager_attr, offsets_attr in (
                 ("kv_cache_manager", "kv_cache_block_offsets"),
                 ("draft_kv_cache_manager", "draft_kv_cache_block_offsets"),
@@ -3089,7 +3120,8 @@ class EncoderCUDAGraphRunner:
                 for _ in range(self.FEATURE_MIRROR_SLOTS)
             ]
             self._feature_h2d_events = [
-                torch.cuda.Event() for _ in range(self.FEATURE_MIRROR_SLOTS)
+                host_completion_event("fence")
+                for _ in range(self.FEATURE_MIRROR_SLOTS)
             ]
             # Record once so the first use of each slot does not block.
             for event in self._feature_h2d_events:
@@ -4100,7 +4132,7 @@ class EncoderCUDAGraphRunner:
                 stored_meta["attn_metadata"]._seq_lens, non_blocking=True)
 
         self.graphs[key].replay()
-        self._staging_retirement_event = torch.cuda.Event()
+        self._staging_retirement_event = host_completion_event("result")
         self._staging_retirement_event.record(torch.cuda.current_stream())
 
         return self.graph_outputs[key]
@@ -4110,6 +4142,7 @@ class EncoderCUDAGraphRunner:
 
     def clear(self, *, release_nccl_window_owners: bool = True):
         graph_pool = self.memory_pool
+        CUDAGraphRunner._drop_retired_block_offset_copies(self.graph_metadata)
         for graph in self.graphs.values():
             graph.reset()
         self.graphs.clear()

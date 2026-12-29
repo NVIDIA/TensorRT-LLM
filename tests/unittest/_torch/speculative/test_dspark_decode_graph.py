@@ -447,6 +447,7 @@ def test_multistep_pending_request_stays_active_on_kv_pressure():
     request = SimpleNamespace(py_request_id=4, py_draft_tokens=[])
     scheduler = SimpleNamespace(
         _single_beam=True,
+        _failed_gen_was_active=True,
         _try_allocate_generation=Mock(return_value=False),
         _suspend_request=Mock(),
         kv_cache_manager=SimpleNamespace(flush_deferred_closes=lambda: False),

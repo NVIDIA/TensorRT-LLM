@@ -40,6 +40,7 @@ from ...cuda_graph_runner import in_cuda_graph_runner_scope
 from ...parallel.ulysses_ce_exchange import ulysses_ce_exchange
 from ...parallel.ulysses_head_plan import plan_head_groups, resolve_ulysses_head_plan
 from ...ulysses_ce_context import HeadChunkedUlysses, log_ulysses_ce_fallback
+from ...utils import Modality, modality_tags
 from .cudnn import CuDNNAttention
 from .cute_dsl import CuTeDSLAttention
 from .interface import AttentionBackend, AttentionTensorLayout
@@ -68,6 +69,47 @@ _SDPA_MIN_GROUP_HEADS = 4
 
 class _UlyssesCEContext(Protocol):
     def get_exchange(self, group: dist.ProcessGroup, plan: str) -> HeadChunkedUlysses: ...
+
+
+def _gather_token_tags(
+    tags: torch.Tensor, group: dist.ProcessGroup, group_size: int, device: torch.device
+) -> torch.Tensor:
+    """All-gather 1-D rank-local modality tags along ``group``."""
+    tags = tags.to(device=device, dtype=torch.int32)
+    if group_size == 1:
+        return tags
+    recv = tags.new_empty(group_size, tags.shape[0])
+    dist.all_gather_into_tensor(recv.view(-1), tags.contiguous().view(-1), group=group)
+    return recv.reshape(-1)
+
+
+def _replicated_kv_tags(
+    base_tags: object,
+    fallback_q_tags: object,
+    gen_k_len: int,
+    context_len: int,
+    valid_gen_len: int,
+    device: torch.device,
+) -> Modality | torch.Tensor | None:
+    """Return kv_token_tags for ``[replicated text | generated K/V[:valid_gen_len]]``."""
+    src = base_tags if base_tags is not None else fallback_q_tags
+    if src is None:
+        return None
+    if isinstance(src, Modality):
+        if src is Modality.NONE:
+            return src
+        if context_len == 0:
+            return src
+        if valid_gen_len == 0 or src is Modality.TEXT:
+            return Modality.TEXT
+        return modality_tags((Modality.TEXT, context_len), (src, valid_gen_len), device=device)
+    if isinstance(src, torch.Tensor) and src.ndim == 1 and src.shape[0] == gen_k_len:
+        gen_tags = src[:valid_gen_len].to(device=device, dtype=torch.int32)
+        if context_len == 0:
+            return gen_tags.contiguous()
+        ctx_tags = torch.full((context_len,), int(Modality.TEXT), dtype=torch.int32, device=device)
+        return torch.cat([ctx_tags, gen_tags], dim=0)
+    return base_tags
 
 
 def _pop_replicated_kv(kwargs):
@@ -212,6 +254,16 @@ def _run_attention_with_replicated_kv(
             ],
             dim=1,
         )
+        kv_tags = _replicated_kv_tags(
+            base_kwargs.get("kv_token_tags"),
+            base_kwargs.get("token_tags"),
+            k.shape[1],
+            context_len,
+            valid_generated_seq_len,
+            k.device,
+        )
+        if kv_tags is not None:
+            base_kwargs["kv_token_tags"] = kv_tags
         return _call(q, k_all, v_all, base_kwargs)
 
     outputs: list[torch.Tensor] = []
@@ -240,10 +292,23 @@ def _run_attention_with_replicated_kv(
         )
         call_kwargs = {
             key: value[batch_idx : batch_idx + 1]
-            if torch.is_tensor(value) and value.ndim > 0 and value.shape[0] == batch_size
+            if key not in ("token_tags", "kv_token_tags")
+            and torch.is_tensor(value)
+            and value.ndim > 0
+            and value.shape[0] == batch_size
             else value
             for key, value in base_kwargs.items()
         }
+        kv_tags = _replicated_kv_tags(
+            call_kwargs.get("kv_token_tags"),
+            call_kwargs.get("token_tags"),
+            k.shape[1],
+            context_len,
+            valid_generated_seq_len,
+            k.device,
+        )
+        if kv_tags is not None:
+            call_kwargs["kv_token_tags"] = kv_tags
         result = _call(
             q[batch_idx : batch_idx + 1],
             k_all,
@@ -298,6 +363,9 @@ def _compiled_attention_with_replicated_kv(
     Tensor kwargs are explicit operator inputs so functionalization sees them.
     """
     kwargs = dict(scalar_kwargs)
+    for tag_key in ("token_tags", "kv_token_tags"):
+        if isinstance(kwargs.get(tag_key), int):
+            kwargs[tag_key] = Modality(kwargs[tag_key])
     kwargs.update(zip(tensor_kwarg_names, tensor_kwarg_values))
     output = _run_attention_with_replicated_kv(
         _replicated_kv_backends[backend_id],
@@ -682,6 +750,12 @@ class UlyssesAttention(AttentionBackend):
                 exchange.unavailable_reason or "the CE exchange declined before communication"
             )
             return None
+        # Head-group backends (Vanilla, cuDNN, CuTe) ignore modality tags.
+        ce_kwargs = {
+            key: value
+            for key, value in kwargs.items()
+            if key not in ("token_tags", "kv_token_tags")
+        }
         output = ulysses_ce_exchange(
             transport,
             q,
@@ -690,7 +764,7 @@ class UlyssesAttention(AttentionBackend):
             groups,
             self.inner_backend.forward_head_group,
             heads_first=self.inner_backend.preferred_layout == AttentionTensorLayout.HND,
-            **kwargs,
+            **ce_kwargs,
         )
         exchange.finish(capturing=capturing)
         if not capturing:
@@ -736,6 +810,8 @@ class UlyssesAttention(AttentionBackend):
             "seq_len_kv",
             "attention_mask",
             "timestep",
+            "token_tags",
+            "kv_token_tags",
             *scales,
         )
         backend = self.inner_backend
@@ -941,6 +1017,7 @@ class UlyssesAttention(AttentionBackend):
                         "global_generated_seq_len must be within the generated K/V "
                         f"sequence, got {global_generated_seq_len} for length {k.shape[1]}."
                     )
+                gen_k_len = k.shape[1]
                 k = torch.cat(
                     [replicated_k, k[:, :global_generated_seq_len]],
                     dim=1,
@@ -949,13 +1026,25 @@ class UlyssesAttention(AttentionBackend):
                     [replicated_v, v[:, :global_generated_seq_len]],
                     dim=1,
                 )
+                kv_tags = _replicated_kv_tags(
+                    kwargs.get("kv_token_tags"),
+                    kwargs.get("token_tags"),
+                    gen_k_len,
+                    replicated_k.shape[1],
+                    global_generated_seq_len,
+                    k.device,
+                )
+                if kv_tags is not None:
+                    kwargs["kv_token_tags"] = kv_tags
                 kv_seq_len_full = k.shape[1]
             elif torch.compiler.is_compiling():
                 tensor_kwargs = {
                     key: value for key, value in kwargs.items() if torch.is_tensor(value)
                 }
                 scalar_kwargs = {
-                    key: value.value if isinstance(value, PredefinedAttentionMask) else value
+                    key: value.value
+                    if isinstance(value, (PredefinedAttentionMask, Modality))
+                    else value
                     for key, value in kwargs.items()
                     if not torch.is_tensor(value)
                 }
@@ -1357,6 +1446,7 @@ class Attention2DAttention(AttentionBackend):
         self.row_group_size = torch.distributed.get_world_size(group=row_process_group)
         self.col_group_size = torch.distributed.get_world_size(group=col_process_group)
         self._column_rank = torch.distributed.get_rank(group=row_process_group)
+        self._row_rank = torch.distributed.get_rank(group=col_process_group)
         # Always NHD: all-gather kernels operate on [B, S/P, H, D]. Any HND conversion
         # needed by the inner backend is handled internally in forward.
         self._preferred_layout = AttentionTensorLayout.NHD
@@ -1405,6 +1495,7 @@ class Attention2DAttention(AttentionBackend):
         Forward pass with Attention2D sequence parallelism.
 
         q: [B, S_q/P, H_q, D].  k/v: [B, S_kv/P, H_kv, D].
+        Supports FULL attention mask only; key_padding_mask is not supported.
         """
         B, shard_seq_q, H_q, D = q.shape
         _, shard_seq_kv, H_kv, D_kv = k.shape
@@ -1436,6 +1527,8 @@ class Attention2DAttention(AttentionBackend):
             raise ValueError(
                 f"Attention2DAttention only supports FULL attention mask, got {attention_mask}."
             )
+        if kwargs.get("key_padding_mask") is not None:
+            raise ValueError("Attention2DAttention does not support key_padding_mask.")
 
         if self.row_group_size > 1:
             # All-gather q within row_process_group using a single flat buffer.
@@ -1469,6 +1562,54 @@ class Attention2DAttention(AttentionBackend):
                 .reshape(B, self.col_group_size * shard_seq_kv, H_kv, D)
             )
 
+        raw_q_tags = kwargs.get("token_tags")
+        raw_kv_tags = kwargs.get("kv_token_tags")
+        mesh_size = self.row_group_size * self.col_group_size
+        q_tags = raw_q_tags
+        kv_tags = raw_kv_tags
+        if isinstance(raw_q_tags, torch.Tensor) and raw_q_tags.ndim == 1:
+            if raw_q_tags.shape[0] == shard_seq_q:
+                q_tags = _gather_token_tags(
+                    raw_q_tags, self.row_process_group, self.row_group_size, q.device
+                )
+                if (
+                    raw_kv_tags is None
+                    and shard_seq_q == shard_seq_kv
+                    and (self.row_group_size > 1 or self.col_group_size > 1)
+                ):
+                    kv_tags = _gather_token_tags(
+                        raw_q_tags, self.col_process_group, self.col_group_size, k.device
+                    )
+            elif raw_q_tags.shape[0] == mesh_size * shard_seq_q:
+                tags_2d = raw_q_tags.to(device=q.device, dtype=torch.int32).reshape(
+                    self.col_group_size, self.row_group_size, shard_seq_q
+                )
+                q_tags = tags_2d[self._row_rank].reshape(-1).contiguous()
+                if (
+                    raw_kv_tags is None
+                    and shard_seq_q == shard_seq_kv
+                    and (self.row_group_size > 1 or self.col_group_size > 1)
+                ):
+                    kv_tags = tags_2d[:, self._column_rank].reshape(-1).contiguous()
+        if isinstance(raw_kv_tags, torch.Tensor) and raw_kv_tags.ndim == 1:
+            if raw_kv_tags.shape[0] == shard_seq_kv:
+                kv_tags = _gather_token_tags(
+                    raw_kv_tags, self.col_process_group, self.col_group_size, k.device
+                )
+            elif raw_kv_tags.shape[0] == mesh_size * shard_seq_kv:
+                kv_tags = (
+                    raw_kv_tags.to(device=k.device, dtype=torch.int32)
+                    .reshape(self.col_group_size, self.row_group_size, shard_seq_kv)[
+                        :, self._column_rank
+                    ]
+                    .reshape(-1)
+                    .contiguous()
+                )
+        if q_tags is not raw_q_tags:
+            kwargs["token_tags"] = q_tags
+        if kv_tags is not raw_kv_tags:
+            kwargs["kv_token_tags"] = kv_tags
+
         seq_len = q.shape[1]
         if replicated_k is not None:
             # Each Attention2D column owns one disjoint text slice. The row
@@ -1489,6 +1630,7 @@ class Attention2DAttention(AttentionBackend):
                 )
 
             if replicated_k_lengths is None:
+                gen_k_len = k.shape[1]
                 k = torch.cat(
                     [
                         replicated_k[:, context_start:context_end],
@@ -1503,6 +1645,16 @@ class Attention2DAttention(AttentionBackend):
                     ],
                     dim=1,
                 )
+                rep_kv_tags = _replicated_kv_tags(
+                    kwargs.get("kv_token_tags"),
+                    kwargs.get("token_tags"),
+                    gen_k_len,
+                    context_end - context_start,
+                    valid_generated_seq_len,
+                    k.device,
+                )
+                if rep_kv_tags is not None:
+                    kwargs["kv_token_tags"] = rep_kv_tags
                 kv_seq_len = k.shape[1]
                 if self._inner_layout == AttentionTensorLayout.HND:
                     q = q.transpose(1, 2)
@@ -1659,6 +1811,7 @@ class RingAttention(AttentionBackend):
 
         # P2P ring topology cached at construction time (avoids per-step lookups).
         ring_rank = dist.get_rank(group=process_group)
+        self._ring_rank = ring_rank
         self._send_rank = dist.get_global_rank(process_group, (ring_rank + 1) % self.world_size)
         self._recv_rank = dist.get_global_rank(process_group, (ring_rank - 1) % self.world_size)
         self._send_first = ring_rank % 2 == 0
@@ -1730,8 +1883,35 @@ class RingAttention(AttentionBackend):
             raise NotImplementedError(
                 f"RingAttention only supports FULL attention mask, got {attention_mask}."
             )
+        # Remote rotating K/V shards cannot share a rank-local key_padding_mask.
+        if kwargs.get("key_padding_mask") is not None:
+            raise NotImplementedError("RingAttention does not support key_padding_mask.")
 
         inner_kw = {kk: vv for kk, vv in kwargs.items() if kk != "attention_mask"}
+
+        def _all_ring_tags(tags: object, shard_len: int) -> torch.Tensor | None:
+            if not (isinstance(tags, torch.Tensor) and tags.ndim == 1):
+                return None
+            if tags.shape[0] == shard_len:
+                return _gather_token_tags(tags, self.pg, self.world_size, q.device).view(
+                    self.world_size, shard_len
+                )
+            if tags.shape[0] == self.world_size * shard_len:
+                return (
+                    tags.to(device=q.device, dtype=torch.int32)
+                    .reshape(self.world_size, shard_len)
+                    .contiguous()
+                )
+            return None
+
+        raw_q_tags = inner_kw.get("token_tags")
+        raw_kv_tags = inner_kw.get("kv_token_tags")
+        all_q_tags = _all_ring_tags(raw_q_tags, q.shape[1])
+        all_kv_tags = (
+            _all_ring_tags(raw_kv_tags, k.shape[1]) if raw_kv_tags is not None else all_q_tags
+        )
+        if all_q_tags is not None:
+            inner_kw["token_tags"] = all_q_tags[self._ring_rank]
 
         self._ensure_buffers(q, k)
         kv_bufs = self._kv_bufs
@@ -1745,12 +1925,20 @@ class RingAttention(AttentionBackend):
             cur, nxt = step % 2, 1 - step % 2
             if step < self.world_size - 1:
                 self._ring_send_recv(kv_bufs[cur], kv_bufs[nxt])
+            step_kw = inner_kw
+            if all_kv_tags is not None:
+                src_rank = (self._ring_rank - step) % self.world_size
+                step_kw = dict(inner_kw)
+                if step == 0 and raw_kv_tags is None:
+                    step_kw.pop("kv_token_tags", None)
+                else:
+                    step_kw["kv_token_tags"] = all_kv_tags[src_rank]
             block_out, block_lse_bh = self.inner.forward_with_lse(
                 q=q,
                 k=kv_bufs[cur, 0],
                 v=kv_bufs[cur, 1],
                 attention_mask=PredefinedAttentionMask.FULL,
-                **inner_kw,
+                **step_kw,
             )
             output_dtype = block_out.dtype
             # Inner backend returns LSE as [B, H, S]; merge uses [B, S, H] with out [B, S, H, D].

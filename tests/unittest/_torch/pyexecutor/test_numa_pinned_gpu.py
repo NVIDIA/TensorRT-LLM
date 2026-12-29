@@ -3,6 +3,7 @@
 """Single-GPU placement and direct pointer checks on multi-node NUMA hosts."""
 
 import ctypes
+import errno
 import mmap
 import os
 import re
@@ -121,6 +122,35 @@ def test_small_vmm_buffer_with_remote_cpu(
         os.sched_setaffinity(0, original)
 
 
+def _assert_preferred_node(address: int, node: int) -> None:
+    mode = ctypes.c_int(-1)
+    mask = (ctypes.c_ulong * (max(1024, node + 1) // 64 + 1))()
+    get_mempolicy = ctypes.CDLL("libnuma.so.1", use_errno=True).get_mempolicy
+    get_mempolicy.argtypes = [
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_ulong),
+        ctypes.c_ulong,
+        ctypes.c_void_p,
+        ctypes.c_uint,
+    ]
+    get_mempolicy.restype = ctypes.c_long
+    rc = get_mempolicy(
+        ctypes.byref(mode),
+        mask,
+        ctypes.c_ulong(len(mask) * 64),
+        ctypes.c_void_p(address),
+        _MPOL_F_ADDR,
+    )
+    if rc:
+        error = ctypes.get_errno()
+        if error in (errno.EPERM, errno.EACCES, errno.ENOSYS, errno.EOPNOTSUPP):
+            # An unavailable policy query must not skip the kernel read.
+            return
+        pytest.fail(f"get_mempolicy(MPOL_F_ADDR) failed: [Errno {error}] {os.strerror(error)}")
+    assert mode.value == remote_donor._MPOL_PREFERRED
+    assert remote_donor._mask_node_set(mask, len(mask), 64) == {node}
+
+
 def test_registered_table_is_readable_by_block_offset_kernel(
     placement: tuple[int, int], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -134,6 +164,18 @@ def test_registered_table_is_readable_by_block_offset_kernel(
         result, supported = driver.cuDeviceGetAttribute(attr, ordinal)
         if result != driver.CUresult.CUDA_SUCCESS or not supported:
             pytest.skip("visible GPUs do not guarantee matching host and device addresses")
+
+    # CUDA can change the shared mapping's policy during registration. Check it at first touch.
+    populate = host_memory.populate
+    populated = False
+
+    def track_population(region: mmap.mmap, address: int, nbytes: int) -> None:
+        nonlocal populated
+        _assert_preferred_node(address, node)
+        populate(region, address, nbytes)
+        populated = True
+
+    monkeypatch.setattr(host_memory, "populate", track_population)
 
     # The PyTorch fallback can also return pinned memory. Keep only a weak reference to the owner.
     register = numa_pinned._registered_buffer
@@ -169,35 +211,8 @@ def test_registered_table_is_readable_by_block_offset_kernel(
         "The table does not use the registered mapping"
     )
     assert table.is_pinned() and not table.count_nonzero()
-    # Check the policy on the registered mapping after the temporary mapping closed.
-    # MPOL_PREFERRED allows individual pages to spill under memory pressure.
-    mode = ctypes.c_int(-1)
-    mask = (ctypes.c_ulong * (max(1024, node + 1) // 64 + 1))()
-    get_mempolicy = ctypes.CDLL("libnuma.so.1").get_mempolicy
-    get_mempolicy.argtypes = [
-        ctypes.POINTER(ctypes.c_int),
-        ctypes.POINTER(ctypes.c_ulong),
-        ctypes.c_ulong,
-        ctypes.c_void_p,
-        ctypes.c_uint,
-    ]
-    get_mempolicy.restype = ctypes.c_long
-    rc = get_mempolicy(
-        ctypes.byref(mode),
-        mask,
-        ctypes.c_ulong(len(mask) * 64),
-        ctypes.c_void_p(table.data_ptr()),
-        _MPOL_F_ADDR,
-    )
-    if rc:
-        pytest.skip("get_mempolicy(MPOL_F_ADDR) unavailable")
-    assert mode.value == remote_donor._MPOL_PREFERRED, (
-        f"Registered mapping on GPU {device} has policy {mode.value}, "
-        f"expected MPOL_PREFERRED for node {node}"
-    )
-    assert mask[node // 64] & (1 << (node % 64)), (
-        f"Registered mapping on GPU {device} does not prefer node {node}. Node mask: {list(mask)}"
-    )
+    assert populated, "The allocator did not populate the staging buffer"
+
     table[0, 16, 0, -1] = 42
     rows = torch.tensor([16], dtype=torch.int32, device="cuda")
     scales = torch.tensor([2], dtype=torch.int32, device="cuda")

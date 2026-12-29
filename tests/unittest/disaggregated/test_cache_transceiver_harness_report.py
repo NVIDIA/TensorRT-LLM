@@ -20,11 +20,18 @@ CPU-only — no GPU, MPI, or tensorrt_llm dependency.
 import csv
 import json
 import os
+import socket
+import subprocess
+import sys
+import types
+from pathlib import Path
+from typing import Any, Callable, Optional
 
 import pytest
 
 __extra_import_path__ = ["~/examples/disaggregated/slurm/cache_transceiver_test"]
 
+import report
 from report import (
     RID_COMBINATION_STRIDE,
     RID_REQLEN_STRIDE,
@@ -604,3 +611,465 @@ class TestAggregate:
 
         sweep = results["by_combination"][0]["sweeps"][0]
         assert sweep["selected_transport"] == ""
+
+
+# ---------------------------------------------------------------------------
+# resolve_ctx_addr & launch.slurm CTX_NODE routing
+# ---------------------------------------------------------------------------
+def _patch_ctx_addr_resolvers(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    get_local_ip_fn: Callable[[], str],
+    local_ipv4s: Optional[list[str]] = None,
+    net_if_addrs_fn: Optional[Callable[[], dict[str, list[Any]]]] = None,
+    verify_fn: Optional[Callable[[str], Optional[str]]] = None,
+    getaddrinfo_fn: Optional[Callable[..., list[Any]]] = None,
+) -> None:
+    """Stub psutil, TensorRT-LLM address helpers, and socket.getaddrinfo for resolve_ctx_addr."""
+    psutil_mod = types.ModuleType("psutil")
+    if net_if_addrs_fn is not None:
+        psutil_mod.net_if_addrs = net_if_addrs_fn
+    else:
+        addrs = [
+            types.SimpleNamespace(family=socket.AF_INET, address=addr)
+            for addr in (local_ipv4s or [])
+        ]
+        psutil_mod.net_if_addrs = lambda: {"eth0": addrs}
+    monkeypatch.setitem(sys.modules, "psutil", psutil_mod)
+    utils_mod = types.ModuleType("tensorrt_llm._torch.disaggregation.native.utils")
+    utils_mod.get_local_ip = get_local_ip_fn
+    init_mod = types.ModuleType("tensorrt_llm._torch.distributed.initialization")
+    if verify_fn is not None:
+        init_mod._resolve_verified_local_unicast_addr = verify_fn
+    monkeypatch.setitem(sys.modules, utils_mod.__name__, utils_mod)
+    monkeypatch.setitem(sys.modules, init_mod.__name__, init_mod)
+    if getaddrinfo_fn is None:
+
+        def _no_dns(*_args: object, **_kwargs: object) -> list[Any]:
+            raise OSError("stubbed getaddrinfo")
+
+        getaddrinfo_fn = _no_dns
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo_fn)
+
+
+class TestResolveCtxAddr:
+    def test_main_prints_verified_routable_ip_and_redirects_banners(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+    ) -> None:
+        def _noisy_local_ip() -> str:
+            print("[TensorRT-LLM] TensorRT LLM version: 1.4.0")
+            return "10.20.30.40"
+
+        _patch_ctx_addr_resolvers(
+            monkeypatch,
+            get_local_ip_fn=_noisy_local_ip,
+            local_ipv4s=["10.20.30.40"],
+            verify_fn=lambda ip: ip if ip == "10.20.30.40" else None,
+        )
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "report.py",
+                str(tmp_path / "config.json"),
+                "--resolve-ctx-addr",
+                "compute-node-stale",
+            ],
+        )
+        report.main()
+        captured = capfd.readouterr()
+        assert captured.out == "CTT_CTX_ADDR=10.20.30.40\n"
+        assert "[TensorRT-LLM] TensorRT LLM version: 1.4.0" in captured.err
+
+    def test_prefers_verified_local_ip_from_fallback_host(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_ctx_addr_resolvers(
+            monkeypatch,
+            get_local_ip_fn=lambda: pytest.fail(
+                "get_local_ip must not run when fallback_host resolves to a local IP"
+            ),
+            local_ipv4s=["127.0.1.1", "192.0.2.7", "198.51.100.7"],
+            verify_fn=lambda ip: ip if ip == "192.0.2.7" else None,
+            getaddrinfo_fn=lambda *_args, **_kwargs: [
+                (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.1.1", 0)),
+                (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("198.51.100.9", 0)),
+                (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.0.2.7", 0)),
+            ],
+        )
+        addr, candidates = report.resolve_ctx_addr_info("ctx-peer-nic")
+        assert addr == "192.0.2.7"
+        assert candidates == ["192.0.2.7", "198.51.100.7"]
+
+    def test_main_prints_verified_ip_on_rc7_module_surface(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+    ) -> None:
+        _patch_ctx_addr_resolvers(
+            monkeypatch,
+            get_local_ip_fn=lambda: pytest.fail(
+                "get_local_ip must not run when fallback_host resolves to a local IP"
+            ),
+            local_ipv4s=["192.0.2.7"],
+            verify_fn=None,
+            getaddrinfo_fn=lambda *_args, **_kwargs: [
+                (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("198.51.100.9", 0)),
+                (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.0.2.7", 0)),
+            ],
+        )
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "report.py",
+                str(tmp_path / "config.json"),
+                "--resolve-ctx-addr",
+                "ctx01",
+            ],
+        )
+        report.main()
+        assert capfd.readouterr().out == "CTT_CTX_ADDR=192.0.2.7\n"
+
+    @pytest.mark.parametrize(
+        ("ctx_dns_ip", "probe_ip", "gen_dns_ip", "expected_host", "expected_dial_ip"),
+        [
+            ("192.0.2.7", "192.0.2.7", "198.51.100.7", "192.0.2.7", "198.51.100.7"),
+            ("192.0.2.7", "192.0.2.7", "203.0.113.90", "192.0.2.7", "192.0.2.7"),
+            ("127.0.1.1", "192.0.2.7", "198.51.100.7", "192.0.2.7", "198.51.100.7"),
+            ("127.0.1.1", "198.51.100.7", "203.0.113.90", "198.51.100.7", "198.51.100.7"),
+            ("127.0.1.1", "127.0.0.1", "198.51.100.7", "192.0.2.7", "198.51.100.7"),
+            ("127.0.1.1", "127.0.0.1", "203.0.113.90", "192.0.2.7", "192.0.2.7"),
+        ],
+        ids=[
+            "ctx_mgmt_gen_fabric",
+            "ctx_mgmt_gen_stale",
+            "ctx_loopback_probe_mgmt_gen_fabric",
+            "ctx_loopback_probe_second_nic_gen_stale",
+            "ctx_loopback_probe_loopback_gen_fabric",
+            "ctx_loopback_probe_loopback_gen_stale",
+        ],
+    )
+    def test_multi_nic_dns_views_and_loopback_probe(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capfd: pytest.CaptureFixture[str],
+        ctx_dns_ip: str,
+        probe_ip: str,
+        gen_dns_ip: str,
+        expected_host: str,
+        expected_dial_ip: str,
+    ) -> None:
+        _patch_ctx_addr_resolvers(
+            monkeypatch,
+            get_local_ip_fn=lambda: probe_ip,
+            local_ipv4s=["192.0.2.7", "198.51.100.7"],
+            getaddrinfo_fn=lambda *_args, **_kwargs: [
+                (socket.AF_INET, socket.SOCK_STREAM, 0, "", (ctx_dns_ip, 0)),
+            ],
+        )
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["report.py", str(tmp_path / "config.json"), "--resolve-ctx-addr", "ctx01"],
+        )
+        report.main()
+        assert (
+            capfd.readouterr().out
+            == f"CTT_CTX_ADDR={expected_host}\nCTT_CTX_CANDIDATES=192.0.2.7,198.51.100.7\n"
+        )
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda *_args, **_kwargs: [
+                (socket.AF_INET, socket.SOCK_STREAM, 0, "", (gen_dns_ip, 0))
+            ],
+        )
+        assert (
+            report.select_ctx_addr(expected_host, "ctx01", ["192.0.2.7", "198.51.100.7"])
+            == expected_dial_ip
+        )
+
+    def test_falls_back_when_unverified(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _patch_ctx_addr_resolvers(
+            monkeypatch,
+            get_local_ip_fn=lambda: "203.0.113.77",
+            local_ipv4s=[],
+            verify_fn=lambda ip: None,
+            getaddrinfo_fn=lambda *_args, **_kwargs: [
+                (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("198.51.100.9", 0)),
+            ],
+        )
+        assert report.resolve_ctx_addr("compute-node-01") == "compute-node-01"
+
+    def test_preserves_explicit_ipv4_host(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _patch_ctx_addr_resolvers(
+            monkeypatch,
+            get_local_ip_fn=lambda: pytest.fail("discovery must not run for an IPv4 literal"),
+            net_if_addrs_fn=lambda: pytest.fail("interface scan must not run for an IPv4 literal"),
+            verify_fn=lambda ip: pytest.fail("verifier must not run for an IPv4 literal"),
+            getaddrinfo_fn=lambda *_args, **_kwargs: pytest.fail(
+                "getaddrinfo must not run for an IPv4 literal"
+            ),
+        )
+        assert report.resolve_ctx_addr("192.0.2.9") == "192.0.2.9"
+
+    def test_propagates_unexpected_resolver_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def _boom() -> str:
+            raise RuntimeError("boom")
+
+        _patch_ctx_addr_resolvers(
+            monkeypatch,
+            get_local_ip_fn=_boom,
+            local_ipv4s=["10.20.30.40"],
+            verify_fn=lambda ip: ip,
+        )
+        with pytest.raises(RuntimeError, match="boom"):
+            report.resolve_ctx_addr("compute-node-stale")
+
+
+class TestLaunchSlurmCtxAddr:
+    @staticmethod
+    def _run_launcher(
+        tmp_path: Path,
+        sample_cfg: dict[str, Any],
+        *,
+        fail_resolve: bool = False,
+        empty_resolve: bool = False,
+        ctx_candidates: Optional[str] = None,
+    ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, Any]], str]:
+        work_dir = tmp_path / "work"
+        work_dir.mkdir()
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        record_file = tmp_path / "srun_records.jsonl"
+
+        cfg = dict(sample_cfg)
+        cfg["environment"] = dict(sample_cfg["environment"], work_dir=str(work_dir))
+        cfg["ucx_env_sweep"] = sample_cfg["ucx_env_sweep"][:1]
+        cfg_path = tmp_path / "config.json"
+        cfg_path.write_text(json.dumps(cfg))
+
+        scontrol = bin_dir / "scontrol"
+        scontrol.write_text("#!/bin/bash\nprintf 'ctx-sched-node\\ngen-sched-node\\n'\n")
+        scontrol.chmod(0o755)
+
+        # Model Slurm 25.11.8 --export=ALL,K=V precedence: an already-exported
+        # variable in os.environ takes precedence over K=V in --export=ALL,...
+        srun = bin_dir / "srun"
+        srun.write_text(
+            f"""#!{sys.executable}
+import argparse, json, os, sys
+
+args = sys.argv[1:]
+nodelist, mpi, export_str, cmd = None, None, "", []
+i = 0
+while i < len(args):
+    a = args[i]
+    if a.startswith("--nodelist="):
+        nodelist = a.split("=", 1)[1]; i += 1
+    elif a == "--nodelist":
+        nodelist = args[i + 1]; i += 2
+    elif a.startswith("--mpi="):
+        mpi = a.split("=", 1)[1]; i += 1
+    elif a == "--mpi":
+        mpi = args[i + 1]; i += 2
+    elif a.startswith("--export="):
+        export_str = a.split("=", 1)[1]; i += 1
+    elif a == "--export":
+        export_str = args[i + 1]; i += 2
+    elif a.startswith("--") or a.startswith("-N"):
+        i += 1 if ("=" in a or a.startswith("-N")) else 2
+    else:
+        cmd = args[i:]; break
+
+parts = [p for p in export_str.split(",") if p]
+has_all = "ALL" in parts
+eff_env = os.environ.copy() if has_all else {{}}
+for item in parts:
+    if "=" in item:
+        k, v = item.split("=", 1)
+        if not (has_all and k in eff_env):
+            eff_env[k] = v
+
+if any(a == "--resolve-ctx-addr" or a.startswith("--resolve-ctx-addr=") for a in cmd):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--resolve-ctx-addr", required=True)
+    ap.add_argument("config")
+    parsed = ap.parse_args(cmd[2:])
+    with open({str(record_file)!r}, "a") as f:
+        f.write(json.dumps({{
+            "step": "resolve",
+            "nodelist": nodelist,
+            "mpi": mpi,
+            "config": parsed.config,
+            "fallback_host": parsed.resolve_ctx_addr,
+        }}) + "\\n")
+    label = "0: " if os.environ.get("SLURM_LABELIO") else ""
+    out_f = open(os.environ["SRUN_OUTPUT"], "w") if os.environ.get("SRUN_OUTPUT") else sys.stdout
+    err_f = open(os.environ["SRUN_ERROR"], "w") if os.environ.get("SRUN_ERROR") else sys.stderr
+    if {fail_resolve!r}:
+        print(f"{{label}}container startup diagnostic", file=out_f)
+        print("resolve stderr diagnostic", file=err_f)
+        sys.exit(1)
+    print(f"{{label}}== container entrypoint banner ==", file=out_f)
+    if not {empty_resolve!r}:
+        print(f"{{label}}CTT_CTX_ADDR={"192.0.2.7" if ctx_candidates else "10.20.30.40"}", file=out_f)
+        if {ctx_candidates!r}:
+            print(f"{{label}}CTT_CTX_CANDIDATES={ctx_candidates}", file=out_f)
+    sys.exit(0)
+
+if cmd and cmd[0] == "bash" and len(cmd) >= 3 and "--role" in cmd[2]:
+    role = "ctx" if "--role ctx" in cmd[2] else "gen"
+    with open({str(record_file)!r}, "a") as f:
+        f.write(json.dumps({{
+            "step": role,
+            "nodelist": nodelist,
+            "ctx_node": eff_env.get("CTX_NODE"),
+            "ctt_ctx_host": eff_env.get("CTT_CTX_HOST"),
+            "ctt_ctx_candidates": eff_env.get("CTT_CTX_CANDIDATES"),
+            "script": cmd[2],
+        }}) + "\\n")
+    sys.exit(0)
+
+sys.exit(0)
+"""
+        )
+        srun.chmod(0o755)
+
+        ctt_dir = os.path.dirname(os.path.abspath(report.__file__))
+        env = os.environ.copy()
+        env.update(
+            {
+                "PATH": f"{bin_dir}:{env.get('PATH', '')}",
+                "CTT_SCRIPT_DIR": ctt_dir,
+                "CTT_CONFIG": str(cfg_path),
+                "SLURM_JOB_ID": "9876",
+                "SLURM_JOB_NODELIST": "ctx-sched-node,gen-sched-node",
+                # Simulate a submitter shell that exported CTX_NODE and Slurm I/O vars.
+                "CTX_NODE": "stale-inherited-host",
+                "SLURM_LABELIO": "1",
+                "SRUN_OUTPUT": str(tmp_path / "redirected.out"),
+                "SRUN_ERROR": str(tmp_path / "redirected.err"),
+            }
+        )
+        res = subprocess.run(
+            ["bash", os.path.join(ctt_dir, "launch.slurm")],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        records = (
+            [json.loads(line) for line in record_file.read_text().splitlines() if line.strip()]
+            if record_file.exists()
+            else []
+        )
+        return res, records, str(cfg_path)
+
+    def test_routes_gen_to_resolved_ip_with_inherited_ctx_node(
+        self, tmp_path: Path, sample_cfg: dict[str, Any]
+    ) -> None:
+        res, records, cfg_path = self._run_launcher(tmp_path, sample_cfg)
+        assert res.returncode == 0, f"launch.slurm failed:\n{res.stdout}\n{res.stderr}"
+        by_step = {r["step"]: r for r in records}
+        assert by_step["resolve"]["nodelist"] == "ctx-sched-node"
+        assert by_step["resolve"]["mpi"] == "pmix"
+        assert by_step["resolve"]["config"] == cfg_path
+        assert by_step["resolve"]["fallback_host"] == "ctx-sched-node"
+        assert by_step["ctx"]["nodelist"] == "ctx-sched-node"
+        assert by_step["gen"]["nodelist"] == "gen-sched-node"
+        assert by_step["gen"]["ctx_node"] == "10.20.30.40"
+        assert "== container entrypoint banner ==" in res.stderr
+        assert list((tmp_path / "work" / "logs").glob("ctx_addr_*")) == []
+
+    @pytest.mark.parametrize(
+        ("gen_dns_ip", "expected_ctx_node"),
+        [
+            ("198.51.100.7", "198.51.100.7"),
+            ("203.0.113.90", "192.0.2.7"),
+        ],
+        ids=["gen_sees_peer_fabric", "gen_sees_stale_hosts"],
+    )
+    def test_multi_nic_exports_candidates_and_selects_at_gen_leader(
+        self,
+        tmp_path: Path,
+        sample_cfg: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+        gen_dns_ip: str,
+        expected_ctx_node: str,
+    ) -> None:
+        res, records, _ = self._run_launcher(
+            tmp_path,
+            sample_cfg,
+            ctx_candidates="192.0.2.7,198.51.100.7",
+        )
+        assert res.returncode == 0, f"launch.slurm failed:\n{res.stdout}\n{res.stderr}"
+        by_step = {r["step"]: r for r in records}
+        gen_step = by_step["gen"]
+        # Selection runs in the gen leader driver, not as a per-rank prelude command.
+        assert "python3 -c" not in gen_step["script"]
+        assert gen_step["ctx_node"] == "192.0.2.7"
+        assert gen_step["ctt_ctx_host"] == "ctx-sched-node"
+        assert gen_step["ctt_ctx_candidates"] == "192.0.2.7,198.51.100.7"
+
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda *_args, **_kwargs: [
+                (socket.AF_INET, socket.SOCK_STREAM, 0, "", (gen_dns_ip, 0))
+            ],
+        )
+        selected = report.select_ctx_addr(
+            gen_step["ctx_node"],
+            gen_step["ctt_ctx_host"],
+            [c for c in gen_step["ctt_ctx_candidates"].split(",") if c],
+        )
+        assert selected == expected_ctx_node
+
+        pytest.importorskip("zmq")
+        monkeypatch.syspath_prepend(os.path.dirname(os.path.abspath(__file__)))
+        from test_cache_transceiver_harness import _load_driver_subset
+
+        driver = _load_driver_subset(
+            "cache_transceiver_harness_gen_sock",
+            {"_open_gen_leader_sock"},
+            {"os": os, "select_ctx_addr": report.select_ctx_addr},
+        )
+        monkeypatch.setenv("CTT_CTX_HOST", gen_step["ctt_ctx_host"])
+        monkeypatch.setenv("CTT_CTX_CANDIDATES", gen_step["ctt_ctx_candidates"])
+        dialed: list[str] = []
+
+        class _RecSock:
+            def setsockopt(self, *args: object, **kwargs: object) -> None:
+                pass
+
+            def connect(self, endpoint: str) -> None:
+                dialed.append(endpoint)
+
+        fake_ctx = types.SimpleNamespace(socket=lambda kind: _RecSock())
+        driver._open_gen_leader_sock(fake_ctx, gen_step["ctx_node"], 18888, 5000)
+        assert dialed == [f"tcp://{expected_ctx_node}:18888"]
+
+    @pytest.mark.parametrize("mode", ["nonzero_exit", "empty_output"])
+    def test_fails_fast_when_ctx_addr_resolution_fails(
+        self, tmp_path: Path, sample_cfg: dict[str, Any], mode: str
+    ) -> None:
+        res, records, _ = self._run_launcher(
+            tmp_path,
+            sample_cfg,
+            fail_resolve=(mode == "nonzero_exit"),
+            empty_resolve=(mode == "empty_output"),
+        )
+        assert res.returncode == 1
+        expected_err = (
+            "ERROR: failed to resolve ctx address"
+            if mode == "nonzero_exit"
+            else "ERROR: resolved ctx address is empty"
+        )
+        assert expected_err in res.stderr
+        if mode == "nonzero_exit":
+            assert "container startup diagnostic" in res.stderr
+            assert "resolve stderr diagnostic" in res.stderr
+        else:
+            assert "== container entrypoint banner ==" in res.stderr
+        assert [r["step"] for r in records] == ["resolve"]

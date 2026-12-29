@@ -343,7 +343,7 @@ class KimiK3VisionModel(KimiK25VisionModel):
         # wo projects qkv -> hidden_dim, so q/k/v live in the qkv space.
         qkv_hidden_size = vision_cfg.get("qkv_hidden_size", hidden_dim)
         head_dim = qkv_hidden_size // num_heads
-        self.model_config.pretrained_config.head_dim = head_dim
+        setattr(self.model_config.pretrained_config, "head_dim", head_dim)
         self.model_config._frozen = True
 
         mlp_dim = vision_cfg.get("vt_intermediate_size", vision_cfg.get("intermediate_size", 4096))
@@ -436,6 +436,9 @@ class KimiK3InputProcessor(KimiK3TokenIdExpansionMixin, KimiK25InputProcessor):
     ``<|media_pad|>`` placeholders or tokenized ``<|kimi_image_placeholder|>``
     sequences via ``call_with_token_ids``.
     """
+
+    # Kimi K3 rejects a video, so the encoded size limit applies before it is read.
+    decodes_video_bytes = False
 
 
 # ---------------------------------------------------------------------------

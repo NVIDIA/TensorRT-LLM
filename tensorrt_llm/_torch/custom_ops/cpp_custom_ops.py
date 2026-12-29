@@ -493,7 +493,8 @@ def _register_fake():
           output: torch.Tensor,
           output_scale: Optional[torch.Tensor] = None,
           positions: Optional[torch.Tensor] = None,
-          rope_cos_sin: Optional[torch.Tensor] = None) -> None:
+          rope_cos_sin: Optional[torch.Tensor] = None,
+          full_swa_window: bool = False) -> None:
         # Writes ``output`` (and ``output_scale``) in place.
         return None
 
@@ -553,17 +554,35 @@ def _register_fake():
           heads: int,
           sleep_ns: int = 128,
           gathered: Optional[torch.Tensor] = None,
-          max_count: int = 0) -> None:
+          max_count: int = 0,
+          cuda_rlx: bool = False) -> None:
         return None
 
     @torch.library.register_fake("trtllm::engram_adp_owner_push")
-    def _(weight: torch.Tensor, scale: torch.Tensor, offsets: torch.Tensor,
-          counts: torch.Tensor, state: torch.Tensor, ticket: torch.Tensor,
-          peers: torch.Tensor, rows_byte_base: int, flags_byte_base: int,
-          max_count: int, num_rows: int, grid: int, rank: int, nranks: int,
-          layer: int, num_layers: int, capacity: int, heads: int,
-          local_heads: int, head_start: int, dim: int, rpt: int,
-          mxfp4: bool) -> None:
+    def _(weight: torch.Tensor,
+          scale: torch.Tensor,
+          offsets: torch.Tensor,
+          counts: torch.Tensor,
+          state: torch.Tensor,
+          ticket: torch.Tensor,
+          peers: torch.Tensor,
+          rows_byte_base: int,
+          flags_byte_base: int,
+          max_count: int,
+          num_rows: int,
+          grid: int,
+          rank: int,
+          nranks: int,
+          layer: int,
+          num_layers: int,
+          capacity: int,
+          heads: int,
+          local_heads: int,
+          head_start: int,
+          dim: int,
+          rpt: int,
+          mxfp4: bool,
+          cuda_rlx: bool = False) -> None:
         return None
 
     @torch.library.register_fake("trtllm::engram_adp_receive_wait")
@@ -575,7 +594,8 @@ def _register_fake():
           cols: int,
           rank: int,
           nranks: int,
-          sleep_ns: int = 64) -> torch.Tensor:
+          sleep_ns: int = 64,
+          cuda_rlx: bool = False) -> torch.Tensor:
         return state.new_empty((local_count, cols), dtype=torch.bfloat16)
 
     @torch.library.register_fake("trtllm::engram_fused_gate_collapse_norm")
@@ -594,7 +614,11 @@ def _register_fake():
           token_mask: Optional[torch.Tensor] = None,
           engram_eps: float = 1e-5,
           norm_eps: float = 1e-6,
-          valid_rows: int = -1) -> None:
+          valid_rows: int = -1,
+          packed: Optional[torch.Tensor] = None,
+          scales: Optional[torch.Tensor] = None,
+          experts: Optional[torch.Tensor] = None,
+          num_experts: int = 0) -> None:
         return None
 
     @torch.library.register_fake("trtllm::engram_gate_sm103")
@@ -642,7 +666,9 @@ def _register_fake():
           state: torch.Tensor,
           push_ctas: int = 128,
           spin_ns: int = 16,
-          use_pdl: bool = True) -> None:
+          use_pdl: bool = True,
+          timeout_ns: int = 0) -> None:
+        torch._check(timeout_ns >= 0)
         return None
 
     @torch.library.register_fake("trtllm::ep2_p2p_wait")

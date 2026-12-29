@@ -37,7 +37,6 @@
 #include "kv_cache_manager_v2/streamingEventSink.h"
 #include "kv_cache_manager_v2/utils/copyUtils.h"
 #include "kv_cache_manager_v2/utils/cudaContextScope.h"
-#include "kv_cache_manager_v2/utils/optionalGilRelease.h"
 #include "tensorrt_llm/common/envUtils.h"
 
 #include <algorithm>
@@ -537,6 +536,11 @@ static nb::bytes digestBytes(kv::Digest const& digest)
     return nb::bytes(reinterpret_cast<char const*>(digest.data()), digest.size());
 }
 
+static nb::object prefixKeyBytes(std::optional<kv::BlockKey> const& key)
+{
+    return key ? digestBytes(*key) : nb::none();
+}
+
 static kv::Digest castDigest(nb::handle value)
 {
     if (!nb::isinstance<nb::bytes>(value))
@@ -941,33 +945,8 @@ private:
 static_assert(std::is_move_constructible_v<BlockchainKeyIterator>,
     "BlockchainKeyIterator must be move-constructible (mGen captures mTokens.data())");
 
-namespace
-{
-//! Supplies kv_cache_manager_v2's GIL hooks. Py_IsInitialized() is safe without an interpreter, and
-//! PyGILState_Check() answers the question that matters: does *this* thread hold the GIL right now.
-void* releaseGilIfHeld() noexcept
-{
-    if (Py_IsInitialized() != 0 && PyGILState_Check() != 0)
-    {
-        return PyEval_SaveThread();
-    }
-    return nullptr;
-}
-
-void restoreGil(void* token) noexcept
-{
-    PyEval_RestoreThread(static_cast<PyThreadState*>(token));
-}
-
-// Static storage duration: the core holds this pointer for the lifetime of the process.
-constexpr kv::GilHooks kGilHooks{&releaseGilIfHeld, &restoreGil};
-} // namespace
-
 void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
 {
-    // Let the core release the GIL from destructors without depending on the Python C API.
-    kv::setGilHooks(&kGilHooks);
-
     // Export the C++ debug mode as an immutable Python bool snapshot.
     m.attr("NDEBUG") = nb::bool_(!kv::gDebug);
     m.attr("DEFAULT_COLD_TIER_OFFLOAD_MIN_PRIORITY")
@@ -2093,7 +2072,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 bool textOnly, bool enablePartialCommit, kv::PoolRebalanceConfig poolRebalance,
                 kv::Priority coldTierOffloadMinPriority, std::optional<size_t> hostSparsePoolQuota,
                 std::vector<kv::RegionConfig> regions, kv::HostMemBackingConfig hostMemBacking,
-                std::optional<kv::BatchDesc> coldTypicalStep, int reuseMatchAlignment)
+                std::optional<kv::BatchDesc> coldTypicalStep, int reuseMatchAlignment, bool batchHostRestores)
             {
                 new (cfg) kv::KVCacheManagerConfig();
                 cfg->tokensPerBlock = tokensPerBlock;
@@ -2110,6 +2089,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 cfg->enablePartialReuse = enablePartialReuse;
                 cfg->reuseMatchBackoff = reuseMatchBackoff;
                 cfg->reuseMatchAlignment = reuseMatchAlignment;
+                cfg->batchHostRestores = batchHostRestores;
                 cfg->typicalStep = std::move(typicalStep);
                 cfg->constraints = std::move(constraints);
                 cfg->initialPoolRatio = std::move(initialPoolRatio);
@@ -2139,7 +2119,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             nb::arg("host_sparse_pool_quota").none() = std::nullopt,
             nb::arg("regions") = std::vector<kv::RegionConfig>{},
             nb::arg("host_mem_backing") = kv::HostMemBackingConfig{},
-            nb::arg("cold_typical_step").none() = std::nullopt, nb::arg("reuse_match_alignment") = 1)
+            nb::arg("cold_typical_step").none() = std::nullopt, nb::arg("reuse_match_alignment") = 1,
+            nb::arg("_batch_host_restores") = false)
         .def_rw("tokens_per_block", &kv::KVCacheManagerConfig::tokensPerBlock)
         .def_rw("cache_tiers", &kv::KVCacheManagerConfig::cacheTiers)
         .def_rw("layers", &kv::KVCacheManagerConfig::layers)
@@ -2176,6 +2157,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def_rw("host_mem_backing", &kv::KVCacheManagerConfig::hostMemBacking)
         .def_rw("enable_stats", &kv::KVCacheManagerConfig::enableStats)
         .def_rw("text_only", &kv::KVCacheManagerConfig::textOnly)
+        .def_rw("_batch_host_restores", &kv::KVCacheManagerConfig::batchHostRestores)
         .def_rw("pool_rebalance", &kv::KVCacheManagerConfig::poolRebalance)
         .def_prop_ro("enable_swa_scratch_reuse", &kv::KVCacheManagerConfig::enableSwaScratchReuse)
         .def("validate", &kv::KVCacheManagerConfig::validate) DEF_COPY(kv::KVCacheManagerConfig);
@@ -2444,9 +2426,22 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                     nb::gil_scoped_release release;
                     key = self.committedPrefixKey(numTokens);
                 }
-                if (!key)
-                    return nb::none();
-                return nb::bytes(reinterpret_cast<char const*>(key->data()), key->size());
+                return prefixKeyBytes(key);
+            })
+        .def("_get_committed_prefix_keys",
+            [](kv::KvCache const& self, std::vector<int> const& tokenCounts)
+            {
+                std::vector<std::optional<kv::BlockKey>> keys;
+                {
+                    nb::gil_scoped_release release;
+                    keys = self.committedPrefixKeys(tokenCounts);
+                }
+                nb::list result;
+                for (auto const& key : keys)
+                {
+                    result.append(prefixKeyBytes(key));
+                }
+                return result;
             })
         .def_prop_ro("reuse_scope", &kv::KvCache::reuseScope)
         .def_prop_ro("locality_domain_id",

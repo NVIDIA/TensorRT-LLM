@@ -1,19 +1,23 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""CPU test for the ergo_mnnvl_sum entry: its reference and its guard.
+"""CPU checks for the Ergo collective references, guards and timeouts.
 
-Neither calls the op, so neither needs a GPU.
-
-The call itself is a collective over a TP group that spans GB300 trays, so its cells are
-certified by `_ergo_mnnvl_sum_op_matrix.py`, one srun task per rank over two trays.
+The rank jobs in this directory certify the CUDA collectives on GB300 trays.
 """
+
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog.comm.mnnvl_allreduce import workspace_bytes
-from tensorrt_llm._torch.modeling_v2.models.ergo.ops.comm.ergo_mnnvl_sum import (  # noqa: E402
-    ergo_mnnvl_sum as op,
+from tensorrt_llm._torch.modeling_v2.models.ergo.comm_timeout import CommTimeout
+from tensorrt_llm._torch.modeling_v2.models.ergo.ops.comm.ergo_collective_join import (
+    ergo_collective_join,
+)
+from tensorrt_llm._torch.modeling_v2.models.ergo.ops.comm.ergo_mnnvl_sum import ergo_mnnvl_sum as op
+from tensorrt_llm._torch.modeling_v2.models.ergo.ops.comm.ergo_reduce_scatter import (
+    ergo_reduce_scatter,
 )
 
 pytestmark = pytest.mark.cpu_only
@@ -50,6 +54,31 @@ def test_reference_is_the_fp32_sum_rounded_once(rows) -> None:
     assert not torch.equal(ref, stepwise)
 
 
+@pytest.mark.parametrize("cell", ergo_reduce_scatter.CELLS, ids=lambda c: c.why)
+def test_reduce_scatter_accumulates_bf16_parts_in_fp32(cell, monkeypatch):
+    world, rows = cell.spec["world"], cell.spec["rows"]
+    group = list(range(world, 2 * world))
+    counts = [rows] * world if rows else [0, 3, 1, 8, 2, 7, 6, 4]
+    sizes = None if rows else counts
+    x = torch.empty(sum(counts), 32, dtype=BF16)
+    # Rounding a running sum to BF16 would lose the unit term between opposite contributions.
+    parts = torch.ones(world, sum(counts), 32, dtype=BF16)
+    parts[0] = 512
+    parts[-1] = -512
+
+    def exchange(data, splits, peers, rank):
+        assert data is x and splits == counts and peers == group
+        return parts.narrow(1, sum(splits[:rank]), splits[rank]).contiguous()
+
+    monkeypatch.setattr(torch.ops.trtllm, "alltoallv_tokens", exchange, raising=False)
+    defer_sum = cell.spec.get("defer_sum", False)
+    for rank, block in enumerate(parts.split(counts, dim=1)):
+        ergo_reduce_scatter.is_valid(x, sizes, group, rank, defer_sum=defer_sum)
+        result = ergo_reduce_scatter(x, sizes, group, rank, defer_sum=defer_sum)
+        expected = ergo_reduce_scatter.reference(block.unbind(), defer_sum=defer_sum)
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
 def test_reference_leaves_its_inputs_untouched() -> None:
     parts = _parts(8, 3)
     before = [p.clone() for p in parts]
@@ -84,3 +113,33 @@ def test_guard_refuses_a_batched_input() -> None:
     comm_buffer, flags = _workspace(64)
     with pytest.raises(AssertionError, match="contiguous"):
         op.is_valid(torch.zeros(2, 32, HIDDEN, dtype=BF16), comm_buffer, flags, WORLD)
+
+
+def test_collective_join_reference() -> None:
+    # A BF16 partial sum would lose the middle term. Both normalizations use RMS = 2.
+    plan = SimpleNamespace(ranks=WORLD, eps=3.0)
+    parts = torch.zeros(WORLD, 1, HIDDEN, dtype=BF16)
+    parts[0].fill_(256)
+    parts[1].fill_(1)
+    parts[2].fill_(-256)
+    ones = torch.ones(HIDDEN)
+    h, x = ergo_collective_join.reference(
+        plan,
+        parts.unbind(),
+        -ones[None, :],
+        ones,
+        4 * ones,
+        ones,
+        3 * ones,
+    )
+    torch.testing.assert_close(h, ones[None, :], rtol=0, atol=0)
+    torch.testing.assert_close(x, torch.full((1, HIDDEN), 1.5, dtype=BF16), rtol=0, atol=0)
+
+
+def test_comm_timeouts() -> None:
+    for name, default in (("ErgoCollectiveResidual", 30), ("ErgoFilteredMarkov", 20)):
+        timeout = CommTimeout(name, default)
+        timeout.set_timeout_seconds(18)
+        assert timeout.timeout_ns == 18_000_000_000
+        timeout.set_timeout_seconds(None)
+        assert timeout.timeout_ns == default * 1_000_000_000
