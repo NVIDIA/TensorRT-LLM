@@ -32,7 +32,8 @@ namespace kernels::csa2SparseContext
 //! entries of indices[t], clamped to [1, maxKeys]; entries outside [0, bankRows) read row 0, which the bank keeps
 //! zero. Q and the bank are E4M3. Logits are (Q K^T) * bmm1Scale[0] and the output is softmax(logits) V * bmm2Scale[0]
 //! with the attention sink in the denominator; P is rounded to E4M3 (x448) for the PV product, as in the trtllm-gen
-//! FP8 context kernel. The output is BF16 [numTokens, 64, 512].
+//! FP8 context kernel. The output is BF16 [numTokens, 64, 512], or the o_a projection's E4M3 input made of it
+//! (OutputMode).
 //!
 //! Q may also be given in BF16 together with the staging quant scale: the kernel then quantizes it on load to exactly
 //! the bytes the context FP8 quantizer (quantizeCopyInputToFp8Kernel) writes, e4m3(rn_satfinite(float(q) * qScale)),
@@ -105,7 +106,10 @@ struct Csa2SparseContextParams
     float const* ropeCosSin{nullptr}; //!< FP32 [ropeCosSinRows, 64]: 32 cos then 32 sin per position, 16-B aligned.
     int64_t ropeCosSinRows{0};        //!< Number of rows in ropeCosSin; out-of-range positions clamp to row 0.
 
-    //! OutputMode::kMxfp8: grouped O-A input matching mxfp8_quantize for context and inverse_rope_mxfp8 for decode.
+    //! OutputMode::kMxfp8: grouped O-A input. SM103 engine context tiles match mxfp8_quantize; decode and the
+    //! SM100-family context kernel are bit-exact to projection.inverse_rope_mxfp8 of the BF16 output. Head h is head
+    //! h % 8 of group h / 8; the last 64 channels of a head are rotated back in GPT-J pairs at the token's position
+    //! (positions, ropeCosSin above) and rounded to BF16 before their 32-channel blocks are quantized.
     void* mxfp8Out{nullptr};   //!< E4M3 [8, numTokens, 4096], contiguous, 32-B aligned.
     void* mxfp8Scale{nullptr}; //!< UE8M0 [8 * pad128(numTokens) * 128], CUTLASS 128x4 swizzled, padding rows zeroed.
 };

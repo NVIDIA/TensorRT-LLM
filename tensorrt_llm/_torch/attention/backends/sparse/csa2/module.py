@@ -103,26 +103,30 @@ def _lowm_query_mma_options(weight: torch.Tensor, rows: int) -> tuple[bool, bool
     return None
 
 
-# Per (device, stream): the fused context kernel's O-A input buffers, grown to the largest forward.
-# Each layer's attention kernel writes them and its O-A reads them on that stream before the next
-# layer's kernel writes them again.
-_O_A_INPUT_WORKSPACES: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+# Per (device, stream, format): the fused context kernel's O-A input buffers, grown to the largest
+# forward. Each layer's attention kernel writes them and its O-A reads them on that stream before the
+# next layer's kernel writes them again.
+_O_A_INPUT_WORKSPACES: dict[tuple[int, int, bool], tuple[torch.Tensor, torch.Tensor]] = {}
 
 
 def _o_a_input_buffers(
-    device: torch.device, groups: int, rows: int, width: int
+    device: torch.device, groups: int, rows: int, width: int, mxfp8: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """E4M3 ``[groups, rows, width]`` and FP32 ``[groups, width / 128, pad4(rows)]`` O-A input
-    buffers; per call while the stream captures (the graph pool owns them)."""
+    """E4M3 ``[groups, rows, width]`` O-A input buffers with FP32 ``[groups, width / 128, pad4(rows)]``
+    scales, or with ``mxfp8`` swizzled UE8M0 ``[groups * pad128(rows) * width / 32]`` ones; per
+    call while the stream captures (the graph pool owns them)."""
     data_shape = (groups, rows, width)
-    scale_shape = (groups, width // 128, (rows + 3) // 4 * 4)
+    if mxfp8:
+        scale_shape, scale_dtype = (groups * pad_up(rows, 128) * width // 32,), torch.uint8
+    else:
+        scale_shape, scale_dtype = (groups, width // 128, (rows + 3) // 4 * 4), torch.float32
     if torch.cuda.is_current_stream_capturing():
         return (
             torch.empty(data_shape, dtype=torch.float8_e4m3fn, device=device),
-            torch.empty(scale_shape, dtype=torch.float32, device=device),
+            torch.empty(scale_shape, dtype=scale_dtype, device=device),
         )
-    data_size, scale_size = groups * rows * width, scale_shape[0] * scale_shape[1] * scale_shape[2]
-    key = (device.index, torch.cuda.current_stream(device).cuda_stream)
+    data_size, scale_size = groups * rows * width, torch.Size(scale_shape).numel()
+    key = (device.index, torch.cuda.current_stream(device).cuda_stream, mxfp8)
     data, scale = _O_A_INPUT_WORKSPACES.get(key, (None, None))
     if data is None or data.numel() < data_size or scale.numel() < scale_size:
         from tensorrt_llm._torch.memory_buffer_utils import release_guard
@@ -131,7 +135,7 @@ def _o_a_input_buffers(
             _O_A_INPUT_WORKSPACES.pop(key, None)
             del data, scale
         data = torch.empty(data_size, dtype=torch.float8_e4m3fn, device=device)
-        scale = torch.empty(scale_size, dtype=torch.float32, device=device)
+        scale = torch.empty(scale_size, dtype=scale_dtype, device=device)
         _O_A_INPUT_WORKSPACES[key] = (data, scale)
     return data[:data_size].view(data_shape), scale[:scale_size].view(scale_shape)
 
@@ -2707,10 +2711,34 @@ class DeepseekV41Attention(nn.Module):
                 positions.reshape(-1),
                 self.inverse_rotary_emb.rotary_cos_sin,
             )
+        elif (
+            native_context
+            # The stored 32-block O-A on the MXFP8 O-A paths (its small-M codes exist).
+            and self._o_a_lowm_scale is not None
+            and self.o_a_proj.shape[::2] == (8, 4096)
+            and (self.qk_nope_head_dim, self.qk_rope_head_dim) == (448, 64)
+            and not self.inverse_rotary_emb.is_neox
+            and positions.dtype in (torch.int32, torch.int64)
+            and not self._small_m_o_a_fits(q, positions)
+            # E4M3 tiles of at most 128 keys belong to the SM103 engine and the native branch above.
+            and not (
+                quant_q is not None
+                and isinstance(backend, CSA2TrtllmAttention)
+                and backend.fused_context_writes_mxfp8(True, self.n_local_groups, q.get_device())
+            )
+        ):
+            # The fused context kernel writes the grouped MXFP8 O-A input of the stored 32-block
+            # weights, which the BF16 output would otherwise take through inverse_rope_mxfp8.
+            groups, _, depth = self.o_a_proj.shape
+            output_mxfp8 = (
+                *_o_a_input_buffers(q.device, groups, q.shape[0], depth, mxfp8=True),
+                positions.reshape(-1).contiguous(),
+                self.inverse_rotary_emb.rotary_cos_sin,
+            )
         prefetch_ctas = (
             self._output_prefetch_ctas(q.shape[0])
             if output_mxfp8 is not None
-            and not native_mxfp8
+            and not native_context
             and not gen_fmha
             and self.backend.fused_decode
             and do_multi_stream()

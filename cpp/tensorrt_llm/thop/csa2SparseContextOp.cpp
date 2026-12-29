@@ -112,13 +112,15 @@ void checkMxfp8Output(
 //! FP8 CSA2 sparse context attention over the shared KV bank; see kernels/csa2SparseContext/csa2SparseContext.h.
 //! q is E4M3 [M, 64, 512], or BF16 [M, 64, 512] with q_scale (FP32 [1]) to quantize it with. Writes output
 //! (BF16 [M, 64, 512]) on the current stream; allocates nothing and needs no workspace. With output_scale, output is
-//! instead the o_a projection's input that fused_inv_rope_fp8_quant_vllm_port (GPT-J pairs) makes of the output,
-//! quantized from FP32: E4M3 [groups, M, heads_per_group * 512] and FP32 output_scale [groups, heads_per_group * 4,
-//! M rounded up to 4] (unit token stride, or unit block stride for token-major storage).
-//! With uint8 scales, SM103 writes eight MXFP8 groups of 32-channel blocks for E4M3 queries with at most 128 keys.
+//! instead the o_a projection's input made of the output, rotated back at positions (int32 or int64 [M]) with
+//! rope_cos_sin (FP32, 32 cos then 32 sin per position): with an FP32 output_scale, what
+//! fused_inv_rope_fp8_quant_vllm_port (GPT-J pairs) makes of it, quantized from FP32: E4M3 [groups, M,
+//! heads_per_group * 512] and output_scale [groups, heads_per_group * 4, M rounded up to 4] (unit token stride, or unit
+//! block stride for token-major storage); with a uint8 output_scale, eight MXFP8 groups E4M3 [8, M, 4096] and
+//! CUTLASS-swizzled UE8M0 output_scale [8 * (M rounded up to 128) * 128]: from the SM103 engine (E4M3 Q, at most 128
+//! keys) what mxfp8_quantize makes of the rotated BF16 output, otherwise what projection.inverse_rope_mxfp8 makes of
+//! the BF16 output.
 //! full_swa_window hints at one continuation with a full first window. The kernel verifies overlap before reuse.
-//! Both quantized outputs use inverse RoPE
-//! at positions (int32 or int64 [M]) with rope_cos_sin (FP32, 32 cos then 32 sin per position).
 void csa2SparseContext(at::Tensor const& bank, at::Tensor const& q, std::optional<at::Tensor> const& qScale,
     at::Tensor const& indices, at::Tensor const& lens, at::Tensor const& bmm1Scale, at::Tensor const& bmm2Scale,
     std::optional<at::Tensor> const& attnSinks, at::Tensor& output, std::optional<at::Tensor> const& outputScale,
@@ -134,7 +136,6 @@ void csa2SparseContext(at::Tensor const& bank, at::Tensor const& q, std::optiona
     {
         if (mxfp8Out)
         {
-            TORCH_CHECK(!qBf16, "csa2_sparse_context: MXFP8 output requires an E4M3 query");
             checkMxfp8Output(output, *outputScale, q.device(), q.size(0), "csa2_sparse_context");
         }
         else

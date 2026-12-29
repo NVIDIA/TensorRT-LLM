@@ -364,6 +364,50 @@ def test_csa2_sparse_context_four_slot_matches_three_slot(tokens, e4m3):
     assert torch.equal(scales4.view(torch.int32), scales3.view(torch.int32))
 
 
+@pytest.mark.parametrize("e4m3", [False, True], ids=["bf16_q_swa128", "e4m3_q"])
+@torch.inference_mode()
+def test_csa2_sparse_context_mxfp8_output_matches_inverse_rope_mxfp8(e4m3):
+    """The grouped MXFP8 o_a projection input written by the kernel is inverse_rope_mxfp8 of its BF16 output, bit for
+    bit: all-zero outputs, outputs far from unit scale, 128-key BF16-Q tiles and the zeroed scale rows past a token
+    count not divisible by 128 included. E4M3 tiles of at most 128 keys belong to the SM103 engine."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import inverse_rope_mxfp8
+
+    tokens = 2501
+    case = _case(tokens, 29 + e4m3)
+    if not e4m3:
+        case["idx"] = case["idx"][:, :WINDOW].contiguous()
+        case["lens"] = case["lens"].clamp_max(WINDOW)
+    case["idx"][:20] = 0
+    positions = torch.randint(
+        0, 4096, (tokens,), device="cuda", dtype=torch.int64 if e4m3 else torch.int32
+    )
+    angles = torch.rand(4096, 32, device="cuda") * 6.2832
+    cos_sin = torch.cat((angles.cos(), angles.sin()), 1)
+    q = _quantize(case["q"], case["q_scale"]) if e4m3 else case["q"]
+    for gain in (1.0, 2.0**-100, 2.0**60):
+        scaled = dict(case, bmm2=case["bmm2"] * gain)
+        data, scale = inverse_rope_mxfp8(_run(scaled, e4m3=e4m3).flatten(1), positions, cos_sin, 8)
+        fused_data = torch.full_like(data.view(torch.uint8), 0x7F).view(E4M3)
+        fused_scale = torch.full_like(scale, 0x55)
+        torch.ops.trtllm.csa2_sparse_context(
+            case["bank"],
+            q,
+            None if e4m3 else case["q_scale"],
+            case["idx"],
+            case["lens"],
+            case["bmm1"],
+            scaled["bmm2"],
+            case["sinks"],
+            fused_data,
+            fused_scale,
+            positions,
+            cos_sin,
+        )
+        _wait("MXFP8 output")
+        assert torch.equal(fused_data.view(torch.uint8), data.view(torch.uint8)), gain
+        assert torch.equal(fused_scale, scale), gain
+
+
 def _hang_case(name, tokens):
     """Inputs where no head's maximum changes for two blocks."""
     full = torch.full((tokens,), WIDTH, device="cuda", dtype=torch.int32)

@@ -31,8 +31,9 @@
 // Warp roles:
 //   warps 0-3            softmax, one thread per TMEM lane; between blocks the thread of lane t also rescales lane t
 //                        of O, which holds its head (t & 63)
-//   warps 4-7            epilogue (TMEM -> BF16 -> TMA store, or -> the o_a projection's E4M3 input with the inverse
-//                        RoPE applied, stored directly or, with four ring slots, through TMA stores)
+//   warps 4-7            epilogue (TMEM -> BF16 -> TMA store, or -> the o_a projection's block-128 or MXFP8 E4M3
+//                        input with the inverse RoPE applied, stored directly or, with four ring slots, through TMA
+//                        stores)
 //   warp 8               QK issue (Q copy into TMEM, S = Q K^T)
 //   warp 12              PV issue
 //   warps 9-11, 13-15    producers: KV blocks through one ring of kSlots (3, or 4 on SM107) slots, and Q through
@@ -51,6 +52,7 @@
 #pragma once
 
 #include "tensorrt_llm/common/config.h"
+#include "tensorrt_llm/kernels/csa2SparseContext/csa2SparseContext.h"
 
 #include <cstdint>
 #include <cuda.h>
@@ -709,6 +711,109 @@ __device__ __forceinline__ void storeFp8Block128(
     }
 }
 
+//! UE8M0 exponent of a 32-value block of maximum magnitude amax and its E4M3 factor 2^(127 - exponent) (0 for a zero
+//! block), as projection._mxfp8_blocks computes them.
+__device__ __forceinline__ uint32_t mxfp8Exponent(float amax, float& factor)
+{
+    uint32_t exponent;
+    if (amax <= 448.0F * 0x1p-127F)
+    {
+        exponent = 0U;
+    }
+    else if (amax <= 448.0F * 0x1p-126F)
+    {
+        // Avoid FTZ flushing amax / 448 in the (2^-127, 2^-126] subnormal band.
+        exponent = 1U;
+    }
+    else
+    {
+        float const scale = amax * (1.0F / 448.0F);
+        uint32_t const bits = __float_as_uint(scale);
+        exponent = min(((bits >> 23) & 255U) + ((bits & 0x7FFFFFU) != 0U ? 1U : 0U), 254U);
+    }
+    factor = (amax == 0.0F) ? 0.0F : __uint_as_float((254U - exponent) << 23);
+    return exponent;
+}
+
+//! Byte offset of scale word `word` (blocks 4 * word .. 4 * word + 3) of a row in the CUTLASS 128x4 layout.
+__device__ __forceinline__ int64_t mxfp8ScaleWordByteOffset(int group, int row, int word, int sfRows)
+{
+    return static_cast<int64_t>(group) * sfRows * 128 + static_cast<int64_t>(row / 128) * 16384
+        + static_cast<int64_t>(row & 31) * 16 + static_cast<int64_t>((row & 127) >> 5) * 4
+        + static_cast<int64_t>(word) * 512;
+}
+
+//! Writes O half kHalf of `head` (64 BF16 pairs in `v`, channels 256 * kHalf + 128 * oHalf onwards) as four MXFP8
+//! blocks of the grouped O-A input, exactly as inverse_rope_mxfp8 makes them of the BF16 output: the head's last 64
+//! channels are rotated back in GPT-J pairs with the token's cos/sin row (cosSin) and rounded to BF16 first.
+template <int kHalf>
+__device__ __forceinline__ void storeMxfp8Blocks(
+    KernelParams const& p, uint32_t const* v, int head, int oHalf, int token, float const* cosSin)
+{
+    constexpr int kHeadsPerGroup = kHeads / kMxfp8OutputGroups;
+    int const group = head / kHeadsPerGroup;
+    int const headInGroup = head - group * kHeadsPerGroup;
+    uint8_t* const dst = p.mxfp8Out + (static_cast<int64_t>(group) * p.numTokens + token) * (kHeadsPerGroup * kDim)
+        + headInGroup * kDim + 256 * kHalf + 128 * oHalf;
+    uint32_t exponents = 0U;
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+    {
+        uint32_t w[16];
+        if (kHalf == 1 && oHalf == 1 && j >= 2)
+        {
+#pragma unroll
+            for (int e = 0; e < 16; e += 4)
+            {
+                float4 const c4 = __ldg(reinterpret_cast<float4 const*>(cosSin + (j - 2) * 16 + e));
+                float4 const s4 = __ldg(reinterpret_cast<float4 const*>(cosSin + 32 + (j - 2) * 16 + e));
+                float const c[4] = {c4.x, c4.y, c4.z, c4.w};
+                float const s[4] = {s4.x, s4.y, s4.z, s4.w};
+#pragma unroll
+                for (int k = 0; k < 4; ++k)
+                {
+                    float2 const x = bf16PairToFloat2(v[16 * j + e + k]);
+                    float2 const r = inverseRopePair(x.x, x.y, c[k], s[k]);
+                    __nv_bfloat162 const b2 = __floats2bfloat162_rn(r.x, r.y);
+                    w[e + k] = *reinterpret_cast<uint32_t const*>(&b2);
+                }
+            }
+        }
+        else
+        {
+#pragma unroll
+            for (int e = 0; e < 16; ++e)
+            {
+                w[e] = v[16 * j + e];
+            }
+        }
+        // BF16 maxima are exact and, like the reference's maximum, skip NaN.
+        __nv_bfloat162 m = __floats2bfloat162_rn(0.F, 0.F);
+#pragma unroll
+        for (int e = 0; e < 16; ++e)
+        {
+            m = __hmax2(m, __habs2(*reinterpret_cast<__nv_bfloat162 const*>(w + e)));
+        }
+        float factor;
+        exponents |= mxfp8Exponent(fmaxf(__low2float(m), __high2float(m)), factor) << (8 * j);
+        float2 const factor2 = make_float2(factor, factor);
+        uint32_t q[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+        {
+            float2 const a = mulF32x2(bf16PairToFloat2(w[2 * i]), factor2);
+            float2 const b = mulF32x2(bf16PairToFloat2(w[2 * i + 1]), factor2);
+            q[i] = toE4m3x2(a.x, a.y) | (toE4m3x2(b.x, b.y) << 16);
+        }
+        asm volatile("st.global.v8.b32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};" ::"l"(dst + 32 * j), "r"(q[0]),
+                     "r"(q[1]), "r"(q[2]), "r"(q[3]), "r"(q[4]), "r"(q[5]), "r"(q[6]), "r"(q[7])
+                     : "memory");
+    }
+    *reinterpret_cast<uint32_t*>(
+        p.mxfp8Scale + mxfp8ScaleWordByteOffset(group, token, headInGroup * 4 + 2 * kHalf + oHalf, p.mxfp8ScaleRows))
+        = exponents;
+}
+
 //! The FP8 output scale of 128-channel block `scaleBlock` (headInGroup * 4 + block) of group `group` for `token`.
 __device__ __forceinline__ float& fp8ScaleAt(KernelParams const& p, int group, int scaleBlock, int token)
 {
@@ -726,6 +831,21 @@ __device__ __forceinline__ void zeroFp8ScalePadding(KernelParams const& p, int t
         int const row = p.numTokens + i / (kHeads * 4);
         int const block = i % (kHeads * 4);
         fp8ScaleAt(p, block / blocksPerGroup, block % blocksPerGroup, row) = 0.F;
+    }
+}
+
+//! Zeroes the scales of the padding rows numTokens .. mxfp8ScaleRows - 1, as inverse_rope_mxfp8 does, one row per CTA
+//! at a time; t in [0, 128).
+__device__ __forceinline__ void zeroMxfp8ScalePadding(KernelParams const& p, int t)
+{
+    for (int row = p.numTokens + static_cast<int>(blockIdx.x); row < p.mxfp8ScaleRows;
+         row += static_cast<int>(gridDim.x))
+    {
+        for (int i = t; i < kMxfp8OutputGroups * 32; i += 128)
+        {
+            *reinterpret_cast<uint32_t*>(p.mxfp8Scale + mxfp8ScaleWordByteOffset(i >> 5, row, i & 31, p.mxfp8ScaleRows))
+                = 0U;
+        }
     }
 }
 
@@ -791,10 +911,11 @@ __device__ __forceinline__ int blockCount(int keys)
 #endif // CSA2_SPARSE_CONTEXT_ARCH_SUPPORTED
 
 //! kBf16Q: Q is BF16 and quantized to E4M3 (x qScale) on load; otherwise Q is E4M3 already.
-//! kFp8Out: the epilogue writes the o_a projection's E4M3 input (storeFp8Output) instead of the BF16 output.
-//! kSlots: KV ring slots; 4 needs oversized shared memory and the SM107 descriptor format (FP8 output only, written
-//! through TMA stores so that the epilogue does not depend on the then 8 KB L1).
-template <bool kBf16Q, bool kFp8Out, int kSlots = 3>
+//! kOutputMode: kBf16 stores the BF16 output through TMA; the other modes write the o_a projection's E4M3 input
+//! (storeFp8Output, storeMxfp8Blocks) instead.
+//! kSlots: KV ring slots; 4 needs oversized shared memory and the SM107 descriptor format (block-128 FP8 output only,
+//! written through TMA stores so that the epilogue does not depend on the then 8 KB L1).
+template <bool kBf16Q, OutputMode kOutputMode, int kSlots = 3>
 __global__ void __launch_bounds__(detail::kNumThreads<kBf16Q, kSlots>, 1)
     csa2SparseContextKernel(__grid_constant__ CUtensorMap const tmapBank, __grid_constant__ CUtensorMap const tmapQ,
         __grid_constant__ CUtensorMap const tmapTile, __grid_constant__ CUtensorMap const tmapOut,
@@ -802,6 +923,7 @@ __global__ void __launch_bounds__(detail::kNumThreads<kBf16Q, kSlots>, 1)
 {
 #if defined(CSA2_SPARSE_CONTEXT_ARCH_SUPPORTED)
     using namespace detail;
+    constexpr bool kFp8Out = kOutputMode != OutputMode::kBf16;
     constexpr int kThreads = kNumThreads<kBf16Q, kSlots>;
     constexpr int kProducerWarps = kNumProducerWarps<kBf16Q, kSlots>;
     constexpr int kProducerThreads = kProducerWarps * 32;
@@ -817,7 +939,7 @@ __global__ void __launch_bounds__(detail::kNumThreads<kBf16Q, kSlots>, 1)
             && kIssueRegisters <= kLaunchRegisters,
         "setmaxnreg.inc only raises and setmaxnreg.dec only lowers the launch count");
     extern __shared__ __align__(1024) uint8_t smemRaw[];
-    static_assert(kSlots == 3 || (kSlots == 4 && kFp8Out));
+    static_assert(kSlots == 3 || (kSlots == 4 && kOutputMode == OutputMode::kFp8Block128));
     constexpr bool kWide = kSlots == 4;
     // BF16 Q is quantized in a 64 KB ring slot, so only E4M3 Q uses the 32 KB Q buffer.
     constexpr bool kQBuffer = kSlots == 4 && !kBf16Q;
@@ -1031,7 +1153,11 @@ __global__ void __launch_bounds__(detail::kNumThreads<kBf16Q, kSlots>, 1)
         int64_t position = 0;
         if constexpr (kFp8Out)
         {
-            if (blockIdx.x == 0)
+            if constexpr (kOutputMode == OutputMode::kMxfp8)
+            {
+                zeroMxfp8ScalePadding(p, t);
+            }
+            else if (blockIdx.x == 0)
             {
                 zeroFp8ScalePadding(p, t);
             }
@@ -1081,7 +1207,51 @@ __global__ void __launch_bounds__(detail::kNumThreads<kBf16Q, kSlots>, 1)
             float const m = sm.rowMaxFinal[item & 1][head];
             mbarArrive(&sm.statsEmpty[item & 1]);
             float const oScale = bmm2 / (l + kPScale * exp2Approx(sinkLog2 - m));
-            if constexpr (kFp8Out)
+            if constexpr (kOutputMode == OutputMode::kMxfp8)
+            {
+                if (oHalf == 1 && next < p.numTokens)
+                {
+                    position = ropePosition(p, next);
+                }
+                // O rounded to BF16 as the BF16 output stores it, then the MXFP8 blocks inverse_rope_mxfp8 makes of
+                // that output.
+#pragma unroll 1
+                for (int half = 0; half < 2; ++half)
+                {
+                    // PV commits each half separately: read the first half while the second is still in flight.
+                    if constexpr (kWaitPerHalf)
+                    {
+                        mbarWait(&sm.pvDone[gLast & 1][half], (gLast >> 1) & 1);
+                        tcFenceAfter();
+                    }
+                    float o[128];
+#pragma unroll
+                    for (int c = 0; c < 4; ++c)
+                    {
+                        tmemLoad32(oBase + 128 * half + 32 * c, o + 32 * c);
+                    }
+                    tmemLoadWait();
+                    tcFenceBefore();
+                    mbarArrive(&sm.oEmpty[half]);
+                    uint32_t packed[64];
+#pragma unroll
+                    for (int j = 0; j < 64; ++j)
+                    {
+                        float2 const x = mulF32x2(make_float2(o[2 * j], o[2 * j + 1]), make_float2(oScale, oScale));
+                        __nv_bfloat162 const b2 = __floats2bfloat162_rn(x.x, x.y);
+                        packed[j] = *reinterpret_cast<uint32_t const*>(&b2);
+                    }
+                    if (half == 0)
+                    {
+                        storeMxfp8Blocks<0>(p, packed, head, oHalf, token, cosSin);
+                    }
+                    else
+                    {
+                        storeMxfp8Blocks<1>(p, packed, head, oHalf, token, cosSin);
+                    }
+                }
+            }
+            else if constexpr (kFp8Out)
             {
                 if (oHalf == 1 && next < p.numTokens)
                 {

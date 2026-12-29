@@ -4408,8 +4408,10 @@ def _native_context_layers(
     weights: list[dict[str, torch.Tensor]] | None = None,
     sparse_options: dict[str, bool | str] | None = None,
     q_lora_rank: int = 128,
+    grouped_block: int = 128,
 ) -> tuple[list[DeepseekV41Attention], list[dict[str, torch.Tensor]]]:
-    """Native MXFP8 layers with 64 heads and grouped 128-block O-A, one per layout layer.
+    """Native MXFP8 layers with 64 heads and grouped O-A (``grouped_block`` scale blocks), one per
+    layout layer.
 
     Returns the layers and their checkpoint weights; ``weights`` loads given ones instead.
     ``sparse_options`` overrides CSA2 parameters, such as the compute backend.
@@ -4426,7 +4428,7 @@ def _native_context_layers(
             layer_idx=layer_idx,
             attention_heads=64,
             num_groups=8,
-            grouped_block=128,
+            grouped_block=grouped_block,
             kv_cache_dtype=kv_cache_dtype,
             max_positions=4096,
             hidden_size=256,
@@ -5189,6 +5191,46 @@ def test_context_output_projection_quantizes_o_b_input(monkeypatch, fused_contex
         model._fuse_o_a_mxfp8 = False
     separate = _prefill_outputs(layers, manager, requests, hidden)
     assert not calls
+    for actual, expected in zip(fused, separate, strict=True):
+        assert torch.isfinite(actual).all()
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@skip_no_fused_context
+@pytest.mark.parametrize("fused_context_cache", [2], indirect=True)
+@torch.inference_mode()
+def test_context_stored_block32_o_a_reads_kernel_mxfp8_input(monkeypatch, fused_context_cache):
+    """With the stored 32-block O-A weights, the fused context kernel writes the grouped MXFP8 O-A
+    input itself; the layer outputs equal those of its BF16 output through inverse_rope_mxfp8."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import gen_fmha, projection
+
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("SM103 runs the stored 32-block O-A on the MXFP8 paths")
+    manager, requests = fused_context_cache
+    torch.manual_seed(91)
+    layers, _ = _native_context_layers(manager.layout, grouped_block=32)
+    assert all(model._o_a_lowm_scale is not None for model in layers)
+    # The SM103 engine's sliding-window tiles take the native block-32 O-A in both runs.
+    engine = gen_fmha.sm103_engine_supported(torch.cuda.current_device())
+    quantized = [m for m in layers if not (engine and m.layer.mode == CSA2Mode.SWA)]
+    hidden = torch.randn(
+        sum(request.prompt_len for request in requests), 256, device="cuda", dtype=torch.bfloat16
+    )
+    calls = []
+    quantize = projection.inverse_rope_mxfp8
+
+    def spy(output, *args, **kwargs):
+        calls.append(output.shape[0])
+        return quantize(output, *args, **kwargs)
+
+    monkeypatch.setattr(projection, "inverse_rope_mxfp8", spy)
+    fused = _prefill_outputs(layers, manager, requests, hidden)
+    assert not calls
+    # Without the small-M codes the kernel writes BF16, which the grouped MXFP8 O-A quantizes.
+    for model in layers:
+        monkeypatch.setattr(model, "_o_a_lowm_scale", None)
+    separate = _prefill_outputs(layers, manager, requests, hidden)
+    assert calls == [hidden.shape[0]] * len(quantized)
     for actual, expected in zip(fused, separate, strict=True):
         assert torch.isfinite(actual).all()
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)

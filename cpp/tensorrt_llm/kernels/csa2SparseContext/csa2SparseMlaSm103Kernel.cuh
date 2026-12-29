@@ -283,35 +283,6 @@ __device__ __forceinline__ uint32_t float2ToBf16x2(float2 v)
     return *reinterpret_cast<uint32_t const*>(&b);
 }
 
-__device__ __forceinline__ uint32_t mxfp8Exponent(float amax, float& factor)
-{
-    uint32_t exponent;
-    if (amax <= 448.0F * 0x1p-127F)
-    {
-        exponent = 0U;
-    }
-    else if (amax <= 448.0F * 0x1p-126F)
-    {
-        // Avoid FTZ flushing amax / 448 in the (2^-127, 2^-126] subnormal band.
-        exponent = 1U;
-    }
-    else
-    {
-        float const scale = amax * (1.0F / 448.0F);
-        uint32_t const bits = __float_as_uint(scale);
-        exponent = min(((bits >> 23) & 255U) + ((bits & 0x7FFFFFU) != 0U ? 1U : 0U), 254U);
-    }
-    factor = (amax == 0.0F) ? 0.0F : __uint_as_float((254U - exponent) << 23);
-    return exponent;
-}
-
-__device__ __forceinline__ int64_t mxfp8ScaleWordByteOffset(int group, int row, int word, int sfRows)
-{
-    return static_cast<int64_t>(group) * sfRows * 128 + static_cast<int64_t>(row / 128) * 16384
-        + static_cast<int64_t>(row & 31) * 16 + static_cast<int64_t>((row & 127) >> 5) * 4
-        + static_cast<int64_t>(word) * 512;
-}
-
 template <OutputMode kOutputMode>
 __device__ __forceinline__ void zeroPaddingOnce(KernelParams const& p, int t)
 {
@@ -331,16 +302,7 @@ __device__ __forceinline__ void zeroPaddingOnce(KernelParams const& p, int t)
     }
     else if constexpr (kOutputMode == OutputMode::kMxfp8)
     {
-        for (int row = p.numTokens + static_cast<int>(blockIdx.x); row < p.mxfp8ScaleRows;
-             row += static_cast<int>(gridDim.x))
-        {
-            for (int i = t; i < kMxfp8OutputGroups * 32; i += 128)
-            {
-                *reinterpret_cast<uint32_t*>(
-                    p.mxfp8Scale + mxfp8ScaleWordByteOffset(i >> 5, row, i & 31, p.mxfp8ScaleRows))
-                    = 0U;
-            }
-        }
+        zeroMxfp8ScalePadding(p, t);
     }
 }
 

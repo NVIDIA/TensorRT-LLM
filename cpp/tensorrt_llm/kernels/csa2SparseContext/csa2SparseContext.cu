@@ -249,10 +249,10 @@ void ensureDynamicSmemAttribute(size_t smemBytes)
 // The kernel needs more than the default 48 KB of dynamic shared memory; the attributes are set once per CUDA context
 // generation of a device. The four-slot ring also needs the oversized shared memory mode, set through the driver API
 // (some CUDA runtimes reject the attribute); returns false when the device or driver refuses it.
-template <bool kBf16Q, bool kFp8Out, int kSlots>
+template <bool kBf16Q, OutputMode kOutputMode, int kSlots>
 bool ensureSharedMemoryAttribute()
 {
-    constexpr auto fn = &csa2SparseContextKernel<kBf16Q, kFp8Out, kSlots>;
+    constexpr auto fn = &csa2SparseContextKernel<kBf16Q, kOutputMode, kSlots>;
     if constexpr (kSlots == 3)
     {
         ensureDynamicSmemAttribute<fn>(detail::kSmemBytes<kSlots>);
@@ -463,25 +463,26 @@ void launchSm103(
     }
 }
 
-template <bool kBf16Q, bool kFp8Out, int kSlots>
+template <bool kBf16Q, OutputMode kOutputMode, int kSlots>
 void launchLegacySm100(Csa2SparseContextParams const& p, CUtensorMap const& tmapQ, cudaStream_t stream)
 {
     CUtensorMap const tmapBank = makeBankMap(p.bank, p.bankRows, 1);
     CUtensorMap const tmapTile = makeBankMap(p.bank, p.bankRows, detail::kBlockKeys);
-    // The three-slot FP8 output leaves through plain stores; its launches pass the bank map in the unused output slot.
+    // The three-slot FP8 outputs leave through plain stores; their launches pass the bank map in the unused output
+    // slot.
     CUtensorMap tmapOut = tmapBank;
     if constexpr (kSlots == 4)
     {
         tmapOut = makeFp8OutMap(p);
     }
-    else if constexpr (!kFp8Out)
+    else if constexpr (kOutputMode == OutputMode::kBf16)
     {
         tmapOut = makeTokenMap(p.out, p.numTokens, p.outTokenStride, p.outHeadStride, 2, 32, 32,
             CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_NONE);
     }
     KernelParams const kp = makeKernelParams(p);
     int const grid = std::min(p.numTokens, common::getMultiProcessorCount());
-    csa2SparseContextKernel<kBf16Q, kFp8Out, kSlots>
+    csa2SparseContextKernel<kBf16Q, kOutputMode, kSlots>
         <<<grid, detail::kNumThreads<kBf16Q, kSlots>, detail::kSmemBytes<kSlots>, stream>>>(
             tmapBank, tmapQ, tmapTile, tmapOut, kp);
     TLLM_CUDA_CHECK(cudaGetLastError());
@@ -493,27 +494,30 @@ void launchFp8Output(Csa2SparseContextParams const& p, CUtensorMap const& tmapQ,
     // Queries of several KV blocks wait on their row gathers; SM107's oversized shared memory holds a fourth ring slot
     // for them. Single-block (sliding-window only) launches keep three slots.
     if (p.maxKeys > detail::kBlockKeys && p.headsPerGroup == 8 && common::getSMVersion() == 107
-        && ensureSharedMemoryAttribute<kBf16Q, true, 4>())
+        && ensureSharedMemoryAttribute<kBf16Q, OutputMode::kFp8Block128, 4>())
     {
-        launchLegacySm100<kBf16Q, true, 4>(p, tmapQ, stream);
+        launchLegacySm100<kBf16Q, OutputMode::kFp8Block128, 4>(p, tmapQ, stream);
         return;
     }
-    ensureSharedMemoryAttribute<kBf16Q, true, 3>();
-    launchLegacySm100<kBf16Q, true, 3>(p, tmapQ, stream);
+    ensureSharedMemoryAttribute<kBf16Q, OutputMode::kFp8Block128, 3>();
+    launchLegacySm100<kBf16Q, OutputMode::kFp8Block128, 3>(p, tmapQ, stream);
 }
 
 template <bool kBf16Q>
 void launchLegacyOutput(
     Csa2SparseContextParams const& p, OutputMode mode, CUtensorMap const& tmapQ, cudaStream_t stream)
 {
-    if (mode == OutputMode::kFp8Block128)
+    switch (mode)
     {
-        launchFp8Output<kBf16Q>(p, tmapQ, stream);
-    }
-    else
-    {
-        ensureSharedMemoryAttribute<kBf16Q, false, 3>();
-        launchLegacySm100<kBf16Q, false, 3>(p, tmapQ, stream);
+    case OutputMode::kBf16:
+        ensureSharedMemoryAttribute<kBf16Q, OutputMode::kBf16, 3>();
+        launchLegacySm100<kBf16Q, OutputMode::kBf16, 3>(p, tmapQ, stream);
+        break;
+    case OutputMode::kFp8Block128: launchFp8Output<kBf16Q>(p, tmapQ, stream); break;
+    case OutputMode::kMxfp8:
+        ensureSharedMemoryAttribute<kBf16Q, OutputMode::kMxfp8, 3>();
+        launchLegacySm100<kBf16Q, OutputMode::kMxfp8, 3>(p, tmapQ, stream);
+        break;
     }
 }
 
@@ -544,7 +548,8 @@ bool isSupported()
     {
         // The family builds carry no image for some members; ask the runtime for one.
         cudaFuncAttributes attributes{};
-        cudaError_t const status = cudaFuncGetAttributes(&attributes, csa2SparseContextKernel<true, false, 3>);
+        cudaError_t const status
+            = cudaFuncGetAttributes(&attributes, csa2SparseContextKernel<true, OutputMode::kBf16, 3>);
         if (status == cudaSuccess)
         {
             supported = attributes.sharedSizeBytes + detail::kSmemBytes<3>
@@ -578,16 +583,18 @@ bool prepare()
     {
         return false;
     }
-    ensureSharedMemoryAttribute<true, false, 3>();
-    ensureSharedMemoryAttribute<false, false, 3>();
-    ensureSharedMemoryAttribute<true, true, 3>();
-    ensureSharedMemoryAttribute<false, true, 3>();
+    ensureSharedMemoryAttribute<true, OutputMode::kBf16, 3>();
+    ensureSharedMemoryAttribute<false, OutputMode::kBf16, 3>();
+    ensureSharedMemoryAttribute<true, OutputMode::kFp8Block128, 3>();
+    ensureSharedMemoryAttribute<false, OutputMode::kFp8Block128, 3>();
+    ensureSharedMemoryAttribute<true, OutputMode::kMxfp8, 3>();
+    ensureSharedMemoryAttribute<false, OutputMode::kMxfp8, 3>();
     if (common::getSMVersion() != 107)
     {
         return false;
     }
-    bool const bf16Q = ensureSharedMemoryAttribute<true, true, 4>();
-    bool const fp8Q = ensureSharedMemoryAttribute<false, true, 4>();
+    bool const bf16Q = ensureSharedMemoryAttribute<true, OutputMode::kFp8Block128, 4>();
+    bool const fp8Q = ensureSharedMemoryAttribute<false, OutputMode::kFp8Block128, 4>();
     return bf16Q && fp8Q;
 #endif
 }
@@ -611,8 +618,7 @@ void run(Csa2SparseContextParams const& params, cudaStream_t stream)
 
     // Preserve the projection format. Full grouped-FP8 and BF16 context keep the overlapped rescale kernel, and so do
     // grouped-FP8 scales stored token-major (the SM103 engine writes them with unit token stride).
-    TLLM_CHECK_WITH_INFO(params.zeroOnEmpty || mode != OutputMode::kMxfp8 || params.maxKeys <= detail::kBlockKeys,
-        "CSA2 sparse context MXFP8 output requires at most 128 keys");
+    // MXFP8 context tiles of more than 128 keys, with BF16 Q or without the engine take the SM100-family kernel.
     bool const useSm103Context = mode != OutputMode::kBf16 && params.maxKeys <= detail::kBlockKeys
         && (mode != OutputMode::kFp8Block128 || params.fp8ScaleTokenStride == 1);
     int device = 0;
@@ -643,8 +649,7 @@ void run(Csa2SparseContextParams const& params, cudaStream_t stream)
         return;
     }
 
-    TLLM_CHECK_WITH_INFO(mode != OutputMode::kMxfp8 && !params.zeroOnEmpty,
-        "CSA2 sparse MLA MXFP8 / decode zero-on-empty mode requires SM103 build and GPU");
+    TLLM_CHECK_WITH_INFO(!params.zeroOnEmpty, "CSA2 sparse MLA decode zero-on-empty mode requires SM103 build and GPU");
     if (params.qBf16)
     {
         // Q quantization reads 64 BF16 channels (128 B) per box; the converted E4M3 chunk replaces the first box.
