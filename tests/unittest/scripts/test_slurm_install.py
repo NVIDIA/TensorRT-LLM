@@ -637,13 +637,17 @@ def test_l0_reads_packaged_builds_through_fetch_helper() -> None:
     assert len(definitions) == 1
     body = _groovy_function_body(lines, "fetchBuildArtifact")
     assert "llmExecStepWithRetry" in body
-    assert "readHelperPath(pipeline)" in body
+    assert "withBuildArtifactReader(pipeline)" in body
+    assert "bash '${reader.helper}'" in body
+    reader = _groovy_function_body(lines, "withBuildArtifactReader")
+    assert "def helper = readHelperPath(pipeline, tmpDir)" in reader
+    assert "body([helper: helper, netrc: netrcPath," in reader
     helper_body = _groovy_function_body(lines, "readHelperPath")
     assert "fetch_build_artifact.sh" in helper_body
     assert "unstash(FETCH_BUILD_ARTIFACT_STASH)" in helper_body
 
 
-def _fetch_script(command: str, status_path: Path) -> str:
+def _fetch_script(command: str) -> str:
     r"""Build the script that fetchBuildArtifact runs around the read helper, from the Groovy source.
 
     The string is put together as Groovy does: its literals are joined, ``${name}`` takes the value
@@ -658,7 +662,6 @@ def _fetch_script(command: str, status_path: Path) -> str:
             break
     values = {
         "command": command,
-        "statusPath": str(status_path),
         **dict(
             re.findall(
                 r"^(FETCH_[A-Z_]+) = (\d+)$", L0_TEST.read_text(encoding="utf-8"), re.MULTILINE
@@ -666,13 +669,12 @@ def _fetch_script(command: str, status_path: Path) -> str:
         ),
     }
     script = re.sub(r"(?<!\\)\$\{(\w+)\}", lambda match: values[match[1]], "".join(literals))
-    return script.replace('\\"', '"').replace("\\$", "$")
+    return re.sub(r'\\(["$\\])', r"\1", script)
 
 
 @pytest.mark.parametrize("status", (0, 2, 3, 4, 64))
-def test_l0_fetch_repeats_only_a_failed_transfer(tmp_path: Path, status: int) -> None:
-    status_path = tmp_path / "fetch-status"
-    script = _fetch_script(f"sh -c 'exit {status}'", status_path)
+def test_l0_fetch_repeats_only_a_failed_transfer(status: int) -> None:
+    script = _fetch_script(f"sh -c 'echo result; exit {status}'")
 
     # Jenkins runs the script of an sh step with -xe.
     result = subprocess.run(["sh", "-xe", "-c", script], capture_output=True, text=True, timeout=60)
@@ -680,11 +682,11 @@ def test_l0_fetch_repeats_only_a_failed_transfer(tmp_path: Path, status: int) ->
     if status == 4:
         # The script fails, so llmExecStepWithRetry repeats the step.
         assert result.returncode == 4, result.stderr
-        assert not status_path.exists()
+        assert result.stdout == "result\n"
     else:
-        # The script succeeds, and fetchBuildArtifact fails the step on the recorded status.
+        # Only the last line is status. Do not lose the payload's own trailing newline.
         assert result.returncode == 0, result.stderr
-        assert status_path.read_text(encoding="utf-8").strip() == str(status)
+        assert result.stdout.rsplit("\n", 1) == ["result\n", str(status)]
 
 
 @pytest.mark.parametrize(
@@ -699,8 +701,15 @@ def test_l0_fetch_repeats_only_a_failed_transfer(tmp_path: Path, status: int) ->
 def test_l0_packaged_build_reader_downloads_through_fetch_helper(reader: str) -> None:
     body = _groovy_function_body(_l0_test_code_lines(), reader)
 
-    # A download whose destination names the packaged build; an --exists probe has none.
-    assert re.search(r"\bfetchBuildArtifact\(pipeline, [^,]+, [^,)]*tarName[^,)]*\)", body)
+    if reader in ("runLLMTestlistWithAgent", "runLLMTestlistWithSbatch"):
+        assert body.count("prepareDispatcher(") == 1
+        prepare = _groovy_function_body(_l0_test_code_lines(), "prepareDispatcher")
+        assert (
+            'fetchBuildArtifact(pipeline, llmTarArtifactPath, tarName, "download", reader)'
+            in prepare
+        )
+    else:
+        assert re.search(r"\bfetchBuildArtifact\(pipeline, [^,]+, [^,)]*tarName[^,)]*\)", body)
 
 
 def test_l0_has_no_direct_download_of_packaged_builds() -> None:
@@ -739,17 +748,19 @@ def test_fat_sqsh_builder_reads_the_package_through_fetch_helper() -> None:
         assert 'fatSqshPath="${FAT_SQSH_PATH}"' in script
         assert "sha256sum" not in script.split('fatSqshPath="${FAT_SQSH_PATH}"', 1)[1]
     l0_lines = _l0_test_code_lines()
-    compute = _groovy_function_body(l0_lines, "computeFatSqshPath")
+    compute = _groovy_function_body(l0_lines, "extractDispatcher")
     # Keyed by commit rather than by the per-pipeline artifact path, so pipelines that test the
     # same commit share one fat sqsh.
     assert "def commit = env.artifactCommit ?: env.gitlabCommit" in compute
     # Without a commit, the artifact path, unique per pipeline, keeps the name from being shared.
-    assert "def commitTag = commit ? commit.take(8) : shortHash(llmTarArtifactPath)" in compute
+    assert "escapeShellDoubleQuoted(llmTarArtifactPath)" in compute
+    assert "def commitTag = commit ? commit.take(8) : hashes[2].take(8)" in compute
     # Each flow names the fat sqsh once and hands that one path to every consumer.
-    l0_text = "\n".join(l0_lines)
-    for flow in ("runLLMTestlistWithAgent", "runLLMTestlistWithSbatch"):
-        assert _groovy_function_body(l0_lines, flow).count("computeFatSqshPath(") == 1
-    assert l0_text.count("fatSqshPath: fatSqshPath,") == 4
+    dispatcher = _groovy_function_body(l0_lines, "prepareDispatcher")
+    assert dispatcher.count("extractDispatcher(") == 1
+    assert "files += fatBuilderFiles(cluster, jobWorkspace, jobUID, result," in dispatcher
+    builder = _groovy_function_body(l0_lines, "fatBuilderFiles")
+    assert builder.count("fatSqshPath: dispatcher.path,") == 2
     assert (
         'def name = "fat-commit-${commitTag}-image-${imageTag}-${packageTag}-script-${scriptHash}"'
         in compute
@@ -760,30 +771,27 @@ def test_l0_slurm_job_gets_the_read_helper_and_its_netrc() -> None:
     lines = _l0_test_code_lines()
     body = _groovy_function_body(lines, "runLLMTestlistWithSbatch")
     body_lines = body.splitlines()
+    dispatcher = _groovy_function_body(lines, "prepareDispatcher")
 
     # The helper from the run's commit goes beside slurm_install.sh, which finds it by its own
     # file name.
     assert (
         'def scriptFetchHelperPathNode = "${jobWorkspace}/${jobUID}-fetch_build_artifact.sh"'
-        in body
+        in dispatcher
     )
-    assert "def scriptFetchHelperLocalPath = readHelperPath(pipeline)" in body
+    assert "withBuildArtifactReader(pipeline, sbatch?.tmpDir)" in dispatcher
     assert (
-        "def fetchHelperFile = [local: scriptFetchHelperLocalPath, remote: scriptFetchHelperPathNode,"
-        ' mode: "755"]' in body
+        'def files = [[local: reader.helper, remote: scriptFetchHelperPathNode, mode: "755"]]'
+        in dispatcher
     )
     # It goes up with the fat sqsh builder's files when the cluster has a builder, which reads
     # the package with it too, and with the job's files otherwise.
-    fat_builder_files = re.search(r"def fatBuilderFiles = \[\s*(\w+),", body)
-    assert fat_builder_files and fat_builder_files.group(1) == "fetchHelperFile"
-    other_uploads = [
-        index for index, line in enumerate(body_lines) if "jobFiles += [fetchHelperFile]" in line
-    ]
-    assert len(other_uploads) == 1
-    assert _enclosing_blocks(body_lines, other_uploads[0])[:2] == [
-        "} else {",
-        'stage("Initialize Test") {',
-    ]
+    builder, other = dispatcher.split("if (useFatBuilder) {", 1)[1].rsplit("} else {", 1)
+    assert "files += fatBuilderFiles(" in builder
+    assert "uploadToSlurmWorkspace(pipeline, remote, jobWorkspace, files," in builder
+    assert "result.pendingFiles = []" in builder
+    assert "result.pendingFiles = files" in other
+    assert "def jobFiles = dispatcher.pendingFiles + [" in body
 
     # Every job gets the helper's netrc, since the helper on the node reads the package from
     # artifactory.nvidia.com.
@@ -800,8 +808,8 @@ def test_l0_slurm_job_gets_the_read_helper_and_its_netrc() -> None:
         "if (!withholdNetrcOnFailover || shouldCopySanityNetrc(pipeline, remote, jobWorkspace)) {"
     ]
     assert (
-        'jobFiles += [[local: artifactoryNetrcPathLocal, remote: artifactoryNetrcPathNode, mode: "600"]]'
-        in body
+        "jobFiles += [[local: artifactoryNetrcPathLocal, remote: artifactoryNetrcPathNode,"
+        ' mode: "600", resendOnFailover: true]]' in body
     )
 
     # Before the netrc reaches the job workspace, the attempt's job is registered for the off-pod
@@ -839,10 +847,13 @@ def test_l0_slurm_job_gets_the_read_helper_and_its_netrc() -> None:
     assert "llmTarfileOnAws" not in body
 
     # A retry that reuses the job workspace keeps both files.
-    keep_list = re.search(r"def filesToKeepWhenRetry = \[(?P<items>[^\]]*)\]", body)
+    keep_list = re.search(r"def filesToKeepWhenRetry = dispatcher\.keep \+ \[([^\]]*)\]", body)
     assert keep_list
-    kept = {item.strip() for item in keep_list.group("items").split(",")}
-    assert {"scriptFetchHelperPathNode", "artifactoryNetrcPathNode"} <= kept
+    assert {"artifactoryNetrcPathNode", "jobEnvPathNode"} <= {
+        item.strip() for item in keep_list[1].split(",")
+    }
+    assert "result.keep = files.collect { it.remote }" in builder
+    assert "result.keep = [scriptFetchHelperPathNode]" in other
 
     # The shared library writes the netrc, with one entry that names its host; a "default" entry
     # would send the token to every host, including the CDN. The pipeline writes no netrc of its
@@ -867,7 +878,7 @@ def _sbatch_initialize_test_lines() -> list[str]:
 def _upload_entries(code: str) -> dict[str, list[str]]:
     """Return the uploadToSlurmWorkspace entries in ``code``, by the expression of their remote path."""
     entries: dict[str, list[str]] = {}
-    for entry in re.findall(r"\[local: [^\[\]]*\]", code):
+    for entry in re.findall(r"\[(?:local|text): [^\[\]]*\]", code):
         remote = re.search(r"remote: ([^,\]]+)", entry)
         assert remote, entry
         entries.setdefault(remote.group(1).strip(), []).append(entry)
@@ -875,22 +886,31 @@ def _upload_entries(code: str) -> dict[str, list[str]]:
 
 
 def test_l0_slurm_initialize_test_uploads_in_two_batches() -> None:
+    lines = _l0_test_code_lines()
+    body = _groovy_function_body(lines, "runLLMTestlistWithSbatch")
+    before_failover, replay = body.split("CloudManager.withSlurmFrontendFailover(", 1)
+    assert "def uploadedBatches = [fatBuilder: false, job: false]" in before_failover
+    assert "String testListPathLocal = null" in before_failover
+    assert "boolean hasCbtsTestList = false" in before_failover
     stage_lines = _sbatch_initialize_test_lines()
     stage = "\n".join(stage_lines)
+    dispatcher = _groovy_function_body(lines, "prepareDispatcher")
+    builder = _groovy_function_body(lines, "fatBuilderFiles")
+    upload = _groovy_function_body(lines, "uploadToSlurmWorkspace")
 
     # Every file reaches the frontend through one of two uploads, each a single ssh round trip.
-    assert "copyFileToRemoteHost(" not in stage
-    assert "sshUserCmd(" not in stage
-    uploads = [i for i, line in enumerate(stage_lines) if "uploadToSlurmWorkspace(" in line]
-    assert len(uploads) == 2
-    assert (
-        "uploadToSlurmWorkspace(pipeline, remote, jobWorkspace, fatBuilderFiles)"
-        in (stage_lines[uploads[0]])
-    )
-    assert (
-        "uploadToSlurmWorkspace(pipeline, remote, jobWorkspace, jobFiles)"
-        in (stage_lines[uploads[1]])
-    )
+    assert "copyFileToRemoteHost(" not in stage + dispatcher
+    assert "sshUserCmd(" not in stage + dispatcher
+    assert upload.count("sshUserCmd(") == 1
+    assert "batchUploaded ? filterFailoverUploadFiles(files) : files" in upload
+    assert "slurmUploadScripts(stageDir, workspace, entries)" in upload
+    # An interrupted upload must leave its own batch eligible for a full retry.
+    for code, flag in ((dispatcher, "fatBuilder"), (stage, "job")):
+        assert code.count("uploadToSlurmWorkspace(") == 1
+        call = code.index("uploadToSlurmWorkspace(")
+        assert f"uploadedBatches.{flag}" in code[call:].splitlines()[0].replace("?.", ".")
+        assert code.count(f"uploadedBatches.{flag} = true") == 1
+        assert call < code.index(f"uploadedBatches.{flag} = true")
 
     def first(text: str) -> int:
         return next(i for i, line in enumerate(stage_lines) if text in line)
@@ -900,32 +920,67 @@ def test_l0_slurm_initialize_test_uploads_in_two_batches() -> None:
     # them, so that it builds while the rest of the stage runs. Everything else goes up last.
     assert (
         first("registerSlurmResource(")
-        < first("computeFatSqshPath(")
-        < uploads[0]
-        < first("submitFatBuilderEarly(")
+        < first("prepareDispatcher(")
         < first("renderTestDB(")
-        < uploads[1]
+        < first("uploadToSlurmWorkspace(")
     )
-    assert not [line for line in stage_lines[uploads[1] :] if "jobFiles +=" in line]
-    assert _enclosing_blocks(stage_lines, uploads[0])[:2] == [
-        "try {",
-        "if (useFatBuilder) {",
-    ]
+    assert (
+        dispatcher.index("extractDispatcher(")
+        < dispatcher.index("fatBuilderFiles(")
+        < dispatcher.index("uploadToSlurmWorkspace(")
+        < dispatcher.index("submitFatBuilderEarly(")
+    )
+    assert "jobFiles +=" not in stage[stage.index("uploadToSlurmWorkspace(") :]
+    dispatch_lines = dispatcher.splitlines()
+    transfer = next(i for i, line in enumerate(dispatch_lines) if "uploadToSlurmWorkspace(" in line)
+    assert _enclosing_blocks(dispatch_lines, transfer)[:2] == ["try {", "if (useFatBuilder) {"]
 
-    entries = _upload_entries(stage)
-    # A test list that a still-active job may be reading is replaced by a rename.
+    # The upload can finish before sbatch runs. Recheck the BOLT pin even on replay.
+    assert "uploadedBatches: uploadedBatches," in before_failover
+    guard = "if (!sbatch?.uploadedBatches?.job) {"
+    assert dispatcher.index("boltedTarArtifactPath(") < dispatcher.index(guard)
+    for operation in ("fetchBuildArtifact(", "extractDispatcher("):
+        positions = [i for i, line in enumerate(dispatch_lines) if operation in line]
+        assert positions and all(guard in _enclosing_blocks(dispatch_lines, i) for i in positions)
+
+    # A failover must not change the local inputs to the launch script or the TOT waive check.
+    for operation in (
+        "renderTestDB(",
+        'fileExists("${testListPathLocal}.cbts")',
+        "mergeWaivesTxt(",
+        "reusePassedTestResults(",
+    ):
+        assert stage.count(operation) == 1
+        assert "if (!uploadedBatches.job) {" in _enclosing_blocks(stage_lines, first(operation))
+    assert "def expectedTestLists = [testListPathLocal]" in replay
+
+    entries = _upload_entries(stage + dispatcher + builder)
+    # Both batches can supply the builder's netrc. Check every occurrence, not just one.
+    resent = {
+        "artifactoryNetrcPathNode",
+        "result.fatNetrc",
+        "dispatcher.fatNetrc",
+        '"${mxEnrootConfigDirNode}/.credentials"',
+    }
+    assert resent <= entries.keys()
+    for remote, found in entries.items():
+        assert all(("resendOnFailover: true" in e) == (remote in resent) for e in found), remote
+
+    # Publish test lists only after the full batch has unpacked.
     atomic = {
         remote for remote, found in entries.items() if any("atomic: true" in e for e in found)
     }
     assert atomic == {
         "testListPathNode",
         '"${testListPathNode}.cbts"',
+        "jobEnvPathNode",
+        '"${enrootConfigDir}/.credentials"',
         '"${enrootConfigDirNode}/.credentials"',
     }
     # The main registry file has an early upload and a no-builder upload.
     assert all("atomic: true" in entry for remote in atomic for entry in entries[remote])
     # The final name becomes visible only after tar has unpacked the complete file.
-    helper = _groovy_function_body(_l0_test_code_lines(), "slurmUploadScripts")
+    helper = _groovy_function_body(lines, "slurmUploadScripts")
     assert 'String staged = file.atomic ? "${relative}.tmp" : relative' in helper
     assert (
         "renames << \"mv -f '${workspace}/${relative}.tmp' '${workspace}/${relative}'\"" in helper
@@ -945,22 +1000,26 @@ def test_l0_slurm_initialize_test_uploads_in_two_batches() -> None:
         "scriptFatBuildBodyPathNode",
         "scriptPrepareBodyPathNode",
         "scriptFatBuildSbatchPathNode",
-        "scriptPreparePathNode",
-        "scriptLaunchPathNode",
+        "dispatcher.preparePath",
         "scriptSubmitPathNode",
     ):
         assert entries[remote] and all('mode: "755"' in e for e in entries[remote]), remote
 
 
 def test_l0_slurm_secrets_reach_the_job_workspace_only_with_mode_600() -> None:
+    lines = _l0_test_code_lines()
+    dispatcher = _groovy_function_body(lines, "prepareDispatcher")
     stage_lines = _sbatch_initialize_test_lines()
     stage = "\n".join(stage_lines)
-    entries = _upload_entries(stage)
+    entries = _upload_entries(stage + dispatcher)
 
     secrets = {
         "artifactoryNetrcPathNode",
-        "fatArtifactoryNetrcPathNode",
-        "s3SecretKeyPathNode",
+        "result.fatNetrc",
+        "dispatcher.fatNetrc",
+        "jobEnvPathNode",
+        "scriptLaunchPathNode",
+        '"${enrootConfigDir}/.credentials"',
         '"${enrootConfigDirNode}/.credentials"',
         '"${mxEnrootConfigDirNode}/.credentials"',
     }
@@ -975,18 +1034,26 @@ def test_l0_slurm_secrets_reach_the_job_workspace_only_with_mode_600() -> None:
     # then deletes it. A rerun of the closure after a frontend failover sends no second copy to
     # that builder; the last upload sends one again only when Prepare Container may still have to
     # submit this stage's builder.
-    fat_netrc_writes = [
-        i
-        for i, line in enumerate(stage_lines)
-        if re.search(r"trtllm_utils\.writeArtifactoryNetrc\(fatNetrc\w*PathLocal\)", line)
-    ]
-    assert len(fat_netrc_writes) == 2
-    assert _enclosing_blocks(stage_lines, fat_netrc_writes[0])[0] == (
-        'if (!(fatEarlySubmit.result in ["submitted", "own"])) {'
-    )
-    assert _enclosing_blocks(stage_lines, fat_netrc_writes[1])[0] == (
-        'if (useFatBuilder && fatEarlySubmit.result in ["waiting", "failed"]) {'
-    )
+    for code, remote, guard in (
+        (dispatcher, "result.fatNetrc", 'if (!(sbatch?.earlySubmit in ["submitted", "own"])) {'),
+        (stage, "dispatcher.fatNetrc", 'if (sbatch.earlySubmit in ["waiting", "failed"]) {'),
+    ):
+        writes = [i for i, line in enumerate(code.splitlines()) if f"remote: {remote}," in line]
+        assert len(writes) == 1
+        assert _enclosing_blocks(code.splitlines(), writes[0])[0] == guard
+
+    # The launch script reads the private job environment instead of embedding its values.
+    credentials = _groovy_function_body(lines, "writeSlurmCredentials")
+    assert "umask 077" in credentials
+    assert 'done < "${jobEnvPathNode}"' in stage
+    for key in (
+        "HF_TOKEN",
+        "GITHUB_CLONE_TOKEN",
+        "S3_SECRET_KEY",
+        "OPEN_SEARCH_DB_CREDENTIALS_PSW",
+    ):
+        assert f'"{key}=${key}"' in credentials
+        assert f"export {key}=" not in stage
 
     # The local copies exist only for the upload.
     last_upload = max(i for i, line in enumerate(stage_lines) if "uploadToSlurmWorkspace(" in line)
@@ -996,20 +1063,14 @@ def test_l0_slurm_secrets_reach_the_job_workspace_only_with_mode_600() -> None:
     removal = "\n".join(stage_lines[cleanup : cleanup + 5])
     for local in (
         "artifactoryNetrcPathLocal",
-        "fatNetrcResendPathLocal",
-        "s3SecretKeyPathLocal",
+        "jobEnvPathLocal",
         "credsLocal",
     ):
         assert f"'${{{local}}}'" in removal, local
-    first_upload = min(i for i, line in enumerate(stage_lines) if "uploadToSlurmWorkspace(" in line)
-    cleanup = next(
-        i for i in range(first_upload, len(stage_lines)) if "} finally {" in stage_lines[i]
-    )
-    for local in ("fatNetrcPathLocal", "credsLocal"):
-        assert f"'${{{local}}}'" in stage_lines[cleanup + 1]
-    assert '"${enrootConfigDirNode}/.credentials"' in _upload_entries(
-        "\n".join(stage_lines[:first_upload])
-    )
+    assert "rm -f '${credsLocal}'" in dispatcher.split("} finally {")[1]
+    reader = _groovy_function_body(lines, "withBuildArtifactReader")
+    assert "rm -f '${netrcPath}'" in reader.split("} finally {")[1]
+    assert '"${enrootConfigDir}/.credentials"' in _upload_entries(dispatcher)
 
     # Files are staged under umask 077 with their final modes, and unpacked with those modes.
     helper = _groovy_function_body(_l0_test_code_lines(), "slurmUploadScripts")
@@ -1019,7 +1080,8 @@ def test_l0_slurm_secrets_reach_the_job_workspace_only_with_mode_600() -> None:
     install = helper.index("install -D -m ${mode}")
     assert "mkdir -p" in helper[private:install]
     assert "tar -xpmf - -C" in helper
-    assert 'if (mode == "600" || label.contains("\'")) {' in helper
+    assert 'if (mode != "755" ||' in helper
+    assert "cat '${local}'" not in helper
 
 
 def test_l0_early_fat_builder_submit_falls_back_to_prepare_container() -> None:
@@ -1032,7 +1094,17 @@ def test_l0_early_fat_builder_submit_falls_back_to_prepare_container() -> None:
     # The package's prepare_container.sh runs on the frontend. One that predates the submit-only
     # mode, as in an older package that a rerun reuses, would wait on the builder instead.
     assert 'SUBMIT_ONLY="${FAT_BUILD_SUBMIT_ONLY:-0}"' in prepare
-    assert 'pipeline.readFile(prepareBodyLocalPath).contains("FAT_BUILD_SUBMIT_ONLY")' in early
+    extract = _groovy_function_body(lines, "extractDispatcher")
+    assert (
+        "grep -q FAT_BUILD_SUBMIT_ONLY TensorRT-LLM/src/jenkins/scripts/prepare_container.sh"
+        in extract
+    )
+    assert 'canSubmitEarly: hashes.contains("submit-only")' in extract
+    dispatcher = _groovy_function_body(lines, "prepareDispatcher")
+    assert re.search(
+        r"if \(sbatch != null && result.canSubmitEarly\) \{\s*sbatch.earlySubmit = submitFatBuilderEarly\(",
+        dispatcher,
+    )
     assert "env FAT_BUILD_SUBMIT_ONLY=1 ${preparePathNode}" in early
     # A dead frontend reaches the failover; any other failure leaves the builder to Prepare
     # Container.
@@ -1047,7 +1119,7 @@ def test_l0_early_fat_builder_submit_falls_back_to_prepare_container() -> None:
     assert printed == {"skipped", "cached", "own", "waiting", "submitted", "failed"}
     sbatch = _groovy_function_body(lines, "runLLMTestlistWithSbatch")
     tested = set()
-    for group in re.findall(r"fatEarlySubmit\.result in \[([^\]]*)\]", sbatch):
+    for group in re.findall(r"sbatch\??\.earlySubmit in \[([^\]]*)\]", sbatch + dispatcher):
         tested |= set(re.findall(r'"(\w+)"', group))
     assert tested == {"submitted", "own", "waiting", "failed"}
     assert 'echo "FAT_EARLY_SUBMIT_RESULT=$1 cpu_builder_job_id=${2:-none}"' in prepare
@@ -1212,9 +1284,9 @@ def test_l0_reads_build_artifacts_and_pulls_images_with_separate_credential_sett
     assert _assignments(code, "LLM_ARTIFACTS_CREDENTIALS_ID") == [
         "LLM_ARTIFACTS_LOCATIONS.aws.credential"
     ]
-    fetch = _groovy_function_body(lines, "fetchBuildArtifact")
+    fetch = _groovy_function_body(lines, "withBuildArtifactReader")
     assert '"ARTIFACTORY_CREDENTIAL_ID=${LLM_ARTIFACTS_CREDENTIALS_ID}",' in fetch
-    # fetchBuildArtifact gives the helper the netrc that the library writes for the aws location,
+    # The reader gives the helper the netrc that the library writes for the aws location,
     # as the Slurm launcher does.
     assert "trtllm_utils.writeArtifactoryNetrc(netrcPath)" in fetch
     assert '"ARTIFACTORY_NETRC=${netrcPath}",' in fetch
@@ -1224,7 +1296,7 @@ def test_l0_reads_build_artifacts_and_pulls_images_with_separate_credential_sett
     logins = [
         index
         for index, line in enumerate(lines)
-        if "machine ${ARTIFACTORY_DOCKER_HOST} login" in line
+        if ("machine %s login %s password %s" in line and '"$ARTIFACTORY_DOCKER_HOST"' in line)
         or "docker login ${ARTIFACTORY_DOCKER_HOST}" in line
     ]
     assert logins

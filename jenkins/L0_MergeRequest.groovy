@@ -28,7 +28,6 @@ import org.jenkinsci.plugins.workflow.cps.CpsThread
 import org.jenkinsci.plugins.workflow.steps.FlowInterruptedException
 import org.jsoup.Jsoup
 import org.jenkinsci.plugins.pipeline.modeldefinition.Utils as jUtils
-import trtllm.FailureClassifier
 
 def gitlabParamsFromBot = [:]
 if (env.gitlabTriggerPhrase)
@@ -812,25 +811,6 @@ def getMaintenanceStageList(pipeline, globalVars, Map targetBranchInfo)
     echo "Effective maintenance entries: ${globalVars[MAINTENANCE_ENTRIES]}"
 }
 
-// All worker packages for this commit use the same scripts and test definitions.
-def uploadSlurmDispatcherArchive()
-{
-    def archive = "slurm-dispatcher.tar.gz"
-    try {
-        sh(label: "Archive Slurm dispatcher files", script: """
-            git -C '${LLM_ROOT}' archive --format=tar.gz --prefix=TensorRT-LLM/src/ "\$gitlabCommit" -- \\
-                jenkins/scripts jenkins/config jenkins/ci_versions.properties \\
-                tests/integration/test_lists tests/integration/defs/conftest.py \\
-                'tests/integration/defs/.test_durations*' tests/integration/defs/perf/_model_paths.py \\
-                tests/scripts/perf-sanity tests/test_common > '${archive}'
-        """)
-        trtllm_utils.uploadArtifacts(archive, trtllm_utils.llmArtifactsRepoPath("aws", "${UPLOAD_PATH}/"), "aws")
-    } catch (Exception e) {
-        if (FailureClassifier.hasInterruption(e)) throw e
-        echo "WARNING: Could not publish ${archive}. Dispatchers can use the full package. ${e.message}"
-    }
-}
-
 def preparation(pipeline, testFilter, globalVars)
 {
     def image = BUILDPACK_SCM_IMAGE
@@ -878,9 +858,6 @@ def preparation(pipeline, testFilter, globalVars)
                 throw e
             } catch (Exception e) {
                 pipeline.echo "Upload Build Info failed: ${e.toString()}"
-            }
-            if (runMode != "release_check") {
-                uploadSlurmDispatcherArchive()
             }
         }
         stage("Merge Test Waive List") {
@@ -2082,7 +2059,7 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "tests/unittest/_torch/moe/features/adaptive_eplb/test_adaptive_eplb_transport_peer.py",
         "tests/unittest/_torch/moe/features/test_megamoe_online_eplb.py",
         "tests/unittest/_torch/moe/impls/trtllm_cutedsl_mega_moe/test_multi_gpu.py",
-        "tests/unittest/_torch/moe/megamoe_live_rows_test_utils.py",
+        "tests/unittest/_torch/moe/impls/trtllm_cutedsl_mega_moe/test_megamoe_live_rows_helpers.py",
         "tests/unittest/kv_cache_manager_v2_tests/",
         "tests/unittest/_torch/multi_gpu_modeling/",
         "tests/unittest/_torch/visual_gen/conftest.py",

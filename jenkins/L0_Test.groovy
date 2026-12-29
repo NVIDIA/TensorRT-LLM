@@ -808,7 +808,7 @@ def isValidSlurmJobId(def slurmJobID) {
     return slurmJobID && slurmJobID.toString() ==~ /\d+/
 }
 
-// The cache key uses the worker package and its builder script, not the dispatcher archive.
+// Compute the fat image key in the same step that extracts the worker package.
 def extractDispatcher(String archive, String llmTarArtifactPath, String fatSqshDir) {
     def hashes = sh(label: "Extract dispatcher files", returnStdout: true, script: """
         tar -zxf '${archive}'
@@ -852,18 +852,28 @@ def prepareDispatcher(pipeline, remote, cluster, String config, String jobWorksp
                       String enrootConfigDir, Map sbatch = null) {
     return withBuildArtifactReader(pipeline, sbatch?.tmpDir) { reader ->
         def tarName = BUILD_CONFIGS[config][TARNAME]
+        // Recheck the BOLT pin on every frontend, even when the job is already staged.
         def llmTarArtifactPath = boltedTarArtifactPath(pipeline, config, tarName, reader)
-        def archive = "slurm-dispatcher.tar.gz"
-        def url = LocalTimeout.run(pipeline, 30, "package download") {
-            fetchBuildArtifact(pipeline, llmTarArtifactPath, archive, "dispatcher", reader)
-        }
         boolean allowFatSqsh = sbatch?.allowFatSqsh != false
         boolean useFatBuilder = allowFatSqsh && cluster.fatBuilderArgs != null
-        def needsSqsh = useFatBuilder || (allowFatSqsh && cluster.containerRuntime.toString() == "ENROOT")
-        def result = extractDispatcher(archive, llmTarArtifactPath,
-            needsSqsh ? "${cluster.scratchPath}/users/svc_tensorrt/fat_sqsh" : "")
+        // Do not unpack over rendered test lists and merged waives on failover.
+        def result = sbatch?.packageInfo ?: [:]
+        if (!sbatch?.uploadedBatches?.job) {
+            def url = null
+            LocalTimeout.run(pipeline, 30, "package download") {
+                if (sbatch != null) {
+                    // Older slurm_install.sh scripts download this URL.
+                    url = fetchBuildArtifact(pipeline, llmTarArtifactPath, null, "exists", reader)
+                }
+                fetchBuildArtifact(pipeline, llmTarArtifactPath, tarName, "download", reader)
+            }
+            def needsSqsh = useFatBuilder || (allowFatSqsh && cluster.containerRuntime.toString() == "ENROOT")
+            result = extractDispatcher(tarName, llmTarArtifactPath,
+                needsSqsh ? "${cluster.scratchPath}/users/svc_tensorrt/fat_sqsh" : "")
+            result.url = url
+            if (sbatch != null) sbatch.packageInfo = result
+        }
         result.artifactPath = llmTarArtifactPath
-        result.url = url  // Older slurm_install.sh scripts download this URL.
         result.container = sbatch?.container ?: slurmContainerImage(cluster)
         def scriptFetchHelperPathNode = "${jobWorkspace}/${jobUID}-fetch_build_artifact.sh"
         // Use the helper from this run even when the scripts come from a reused build.
@@ -875,7 +885,7 @@ def prepareDispatcher(pipeline, remote, cluster, String config, String jobWorksp
             result.keep = files.collect { it.remote } + [result.fatNetrc]
             // A builder submitted before frontend failover already has its own copy.
             if (!(sbatch?.earlySubmit in ["submitted", "own"])) {
-                files += [[local: reader.netrc, remote: result.fatNetrc, mode: "600"]]
+                files += [[local: reader.netrc, remote: result.fatNetrc, mode: "600", resendOnFailover: true]]
             }
             // The agent stages its registry entry on scratch. Sbatch sends it with the builder.
             def credsLocal = sbatch != null && !sbatch.enrootUploaded && enrootConfigDir ?
@@ -885,7 +895,8 @@ def prepareDispatcher(pipeline, remote, cluster, String config, String jobWorksp
                     writeSlurmCredentials(pipeline, credsLocal)
                     files += [[local: credsLocal, remote: "${enrootConfigDir}/.credentials", mode: "600", atomic: true]]
                 }
-                uploadToSlurmWorkspace(pipeline, remote, jobWorkspace, files, reader.tmpDir)
+                uploadToSlurmWorkspace(pipeline, remote, jobWorkspace, files, reader.tmpDir, sbatch?.uploadedBatches?.fatBuilder == true)
+                if (sbatch != null) sbatch.uploadedBatches.fatBuilder = true
                 if (credsLocal) sbatch.enrootUploaded = true
             } finally {
                 if (credsLocal) sh(label: "Remove Enroot credentials", script: "rm -f '${credsLocal}'")
@@ -986,10 +997,15 @@ bash "${args.prepareBodyPathNode}"
 }
 
 // Each entry has a remote path, a mode and a local path or generated script text.
-// Keep secrets in files, not in the step arguments. Retry the entire transfer in one step.
-def uploadToSlurmWorkspace(pipeline, def remote, String workspace, List files, String tmpDir) {
+// Keep secrets in files, not in the step arguments. After failover, only resend files
+// the job can delete. Replacing a live script on NFS can invalidate its file handle.
+def uploadToSlurmWorkspace(pipeline, def remote, String workspace, List files, String tmpDir, boolean batchUploaded = false) {
+    def entries = batchUploaded ? filterFailoverUploadFiles(files) : files
+    if (!entries) {
+        return
+    }
     def stageDir = "${tmpDir}/slurm-upload-${UUID.randomUUID().toString()}"
-    def scripts = slurmUploadScripts(stageDir, workspace, files)
+    def scripts = slurmUploadScripts(stageDir, workspace, entries)
     def transfer = Utils.sshUserCmd(remote, "\"${scripts.unpack}\"")
     LocalTimeout.convert("upload the SLURM workspace files") {
         Utils.exec(pipeline, label: "Upload Slurm workspace files", numRetries: 3,
@@ -1044,6 +1060,11 @@ def writeSlurmCredentials(pipeline, String enrootFile, String jobEnvFile = null)
             ''')
         }
     }
+}
+
+@NonCPS
+def filterFailoverUploadFiles(List files) {
+    return files.findAll { it.resendOnFailover }
 }
 
 // The local staging script and the remote unpack command of uploadToSlurmWorkspace.
@@ -2274,8 +2295,8 @@ def withBuildArtifactReader(pipeline, String tmpDir = null, Closure body) {
 // Reads one build artifact or test result. The helper checks each download against
 // the SHA-1 from Artifactory.
 //
-// "download" writes dest and returns null. "dispatcher" writes the dispatcher archive and
-// returns the full worker package URL. Both fail on a final failure of the helper,
+// "download" writes dest and returns null. "exists" returns the package URL without
+// downloading the file. Both fail on a final failure of the helper,
 // such as FETCH_ABSENT or a rejected credential, and on FETCH_TRANSFER_FAILED once the helper's
 // and llmExecStepWithRetry's retries are spent. "download-status" downloads like "download" but
 // returns the helper's final exit status instead of failing: 0 when dest is written, otherwise one
@@ -2287,7 +2308,7 @@ def withBuildArtifactReader(pipeline, String tmpDir = null, Closure body) {
 // "list" returns the files directly in artifactPath, one name per line.
 def fetchBuildArtifact(pipeline, String artifactPath, String dest, String mode = "download", Map reader = null)
 {
-    if (!(mode in ["download", "download-status", "dispatcher", "properties", "list"])) {
+    if (!(mode in ["download", "download-status", "exists", "properties", "list"])) {
         pipeline.error("fetchBuildArtifact: unknown mode '${mode}'")
     }
     if (reader == null) {
@@ -2295,8 +2316,8 @@ def fetchBuildArtifact(pipeline, String artifactPath, String dest, String mode =
             fetchBuildArtifact(pipeline, artifactPath, dest, mode, active)
         }
     }
-    def helperOption = mode in ["dispatcher", "properties", "list"] ? " --${mode}" : ""
-    def command = "bash '${reader.helper}'${helperOption} '${artifactPath}'" + (mode == "list" ? "" : " '${dest}'")
+    def helperOption = mode in ["exists", "properties", "list"] ? " --${mode}" : ""
+    def command = "bash '${reader.helper}'${helperOption} '${artifactPath}'" + (mode in ["exists", "list"] ? "" : " '${dest}'")
     if (mode == "properties") {
         return pipeline.sh(label: "Fetch properties of ${artifactPath}", script: command, returnStatus: true)
     }
@@ -2622,12 +2643,13 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
     // an intermediate attempt and passes on retry leaves the build UNSTABLE.
     def caughtStageError = null
     Throwable primaryError = null
-    // Rendered test list, kept only when the job runs it unsplit: the TOT waive
-    // refresh needs it to prove that every test ran.
-    String unsplitTestListLocal = null
     String llmSrcLocal = ""
-    // A frontend failover reruns the closure. Do not replace a live builder's credentials.
+    // Keep the original inputs and completed uploads across frontend failovers.
+    String testListPathLocal = null
+    boolean hasCbtsTestList = false
+    def uploadedBatches = [fatBuilder: false, job: false]
     def sbatch = [
+        uploadedBatches: uploadedBatches,
         earlySubmit: null, enrootUploaded: false, tmpDir: pipeline.pwd(tmp: true),
         allowFatSqsh: allowFatSqsh,
         container: cluster.containerRuntime.toString() == "ENROOT" ? toEnrootImageUri(targetDockerImage) : targetDockerImage,
@@ -2708,41 +2730,30 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     jobFiles += [[local: scriptMxServicesLocalPath, remote: scriptMxServicesPathNode, mode: "755"]]
                 }
 
-                // Generate Test List and Upload to Frontend Node
-                def makoArgs = getMakoArgsFromStageName(stageName, true)
-                if (sbatchOverrides?.makoOverrides) {
-                    makoArgs += sbatchOverrides.makoOverrides
-                }
-                // TODO: currently the options will only be processed if the first
-                // line is "Mako options:", maybe we can make it more generic, which
-                // if the line cannot be split by "=", just ignore that line.
-                def makoOptsJson = transformMakoArgsToJson(["Mako options:"] + makoArgs)
-                def testListPathLocal = renderTestDB(pipeline, testList, llmSrcLocal, stageName, makoOptsJson)
-                if (splits.toString() == "1") {
-                    unsplitTestListLocal = testListPathLocal
-                }
-                def cppTestTarArtifactPath = cppTestArtifactPath(config, stageName)
-                // Replace the test lists atomically. A retry that reuses a still-active job
-                // uploads them again while that job may be reading them via --test-list; an
-                // overwrite in place could let it see a partial list and silently run a subset.
-                // A rename in the same directory lets a reader see the whole old or new file.
-                jobFiles += [[local: testListPathLocal, remote: testListPathNode, mode: "644", atomic: true]]
-                if (fileExists("${testListPathLocal}.cbts")) {
-                    jobFiles += [[local: "${testListPathLocal}.cbts", remote: "${testListPathNode}.cbts", mode: "644", atomic: true]]
-                }
+                if (!uploadedBatches.job) {
+                    def makoArgs = getMakoArgsFromStageName(stageName, true)
+                    if (sbatchOverrides?.makoOverrides) {
+                        makoArgs += sbatchOverrides.makoOverrides
+                    }
+                    def makoOptsJson = transformMakoArgsToJson(["Mako options:"] + makoArgs)
+                    testListPathLocal = renderTestDB(pipeline, testList, llmSrcLocal, stageName, makoOptsJson)
+                    hasCbtsTestList = fileExists("${testListPathLocal}.cbts")
 
-                if (infraDryRun) {
-                    sh "mkdir -p ${llmPath} && : > ${waivesListPathLocal}"
-                } else {
-                    // Download and Merge waives.txt
-                    mergeWaivesTxt(pipeline, llmSrcLocal, stageName)
-
-                    // Add passed test list from previous pipeline run to the waives.txt
-                    if (testFilter[(REUSE_TEST)] != false) {
-                        reusePassedTestResults(pipeline, llmSrcLocal, stageName, waivesListPathLocal, postTag)
+                    if (infraDryRun) {
+                        sh "mkdir -p ${llmPath} && : > ${waivesListPathLocal}"
+                    } else {
+                        mergeWaivesTxt(pipeline, llmSrcLocal, stageName)
+                        if (testFilter[(REUSE_TEST)] != false) {
+                            reusePassedTestResults(pipeline, llmSrcLocal, stageName, waivesListPathLocal, postTag)
+                        }
                     }
                 }
-
+                def cppTestTarArtifactPath = cppTestArtifactPath(config, stageName)
+                // Publish each list by rename so an interrupted unpack cannot leave a partial list.
+                jobFiles += [[local: testListPathLocal, remote: testListPathNode, mode: "644", atomic: true]]
+                if (hasCbtsTestList) {
+                    jobFiles += [[local: "${testListPathLocal}.cbts", remote: "${testListPathNode}.cbts", mode: "644", atomic: true]]
+                }
                 jobFiles += [[local: waivesListPathLocal, remote: waivesListPathNode, mode: "644"]]
 
                 // Generate .coveragerc: CBTS stages render coveragerc.template; all other stages get an empty rcfile (no coverage).
@@ -2775,7 +2786,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                         "--splits $splits",
                         "--group $splitId",
                     ]
-                    if (fileExists("${testListPathLocal}.cbts")) {
+                    if (hasCbtsTestList) {
                         extraArgs += ["--cbts-test-list=${testListPathNode}.cbts"]
                     }
                 }
@@ -3119,7 +3130,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     waivesListPathNode,
                     coverageConfigFile
                 ]
-                if (fileExists("${testListPathLocal}.cbts")) {
+                if (hasCbtsTestList) {
                     filesToKeepWhenRetry += ["${testListPathNode}.cbts"]
                 }
                 if (cluster.containerRuntime.toString() == "ENROOT") {
@@ -3239,10 +3250,10 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     // no Slurm job is recorded yet, because scriptSubmit never resubmits in place.
                     if (!withholdNetrcOnFailover || shouldCopySanityNetrc(pipeline, remote, jobWorkspace)) {
                         trtllm_utils.writeArtifactoryNetrc(artifactoryNetrcPathLocal)
-                        jobFiles += [[local: artifactoryNetrcPathLocal, remote: artifactoryNetrcPathNode, mode: "600"]]
+                        jobFiles += [[local: artifactoryNetrcPathLocal, remote: artifactoryNetrcPathNode, mode: "600", resendOnFailover: true]]
                         // Prepare Container may need to submit the builder after early submit removed its netrc.
                         if (sbatch.earlySubmit in ["waiting", "failed"]) {
-                            jobFiles += [[local: artifactoryNetrcPathLocal, remote: dispatcher.fatNetrc, mode: "600"]]
+                            jobFiles += [[local: artifactoryNetrcPathLocal, remote: dispatcher.fatNetrc, mode: "600", resendOnFailover: true]]
                         }
                     }
                     def enroot = cluster.containerRuntime.toString() == "ENROOT"
@@ -3250,17 +3261,22 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     def mxImageHosts = [MODEL_EXPRESS_SERVER_IMAGE, MODEL_EXPRESS_REDIS_IMAGE].collect { it.toString().tokenize("/")[0] }
                     boolean mxNeedsCredentials = modelExpress && ARTIFACTORY_DOCKER_HOST in mxImageHosts
                     boolean writeRegistry = enroot && (!sbatch.enrootUploaded || mxNeedsCredentials)
-                    writeSlurmCredentials(pipeline, writeRegistry ? credsLocal : null, jobEnvPathLocal)
-                    jobFiles += [[local: jobEnvPathLocal, remote: jobEnvPathNode, mode: "600", atomic: true]]
+                    if (!uploadedBatches.job || writeRegistry) {
+                        writeSlurmCredentials(pipeline, writeRegistry ? credsLocal : null, uploadedBatches.job ? null : jobEnvPathLocal)
+                    }
+                    if (!uploadedBatches.job) {
+                        jobFiles += [[local: jobEnvPathLocal, remote: jobEnvPathNode, mode: "600", atomic: true]]
+                    }
                     if (enroot) {
                         if (!sbatch.enrootUploaded) {
                             jobFiles += [[local: credsLocal, remote: "${enrootConfigDirNode}/.credentials", mode: "600", atomic: true]]
                         }
                         if (mxNeedsCredentials) {
-                            jobFiles += [[local: credsLocal, remote: "${mxEnrootConfigDirNode}/.credentials", mode: "600"]]
+                            jobFiles += [[local: credsLocal, remote: "${mxEnrootConfigDirNode}/.credentials", mode: "600", resendOnFailover: true]]
                         }
                     }
-                    uploadToSlurmWorkspace(pipeline, remote, jobWorkspace, jobFiles, tmpDir)
+                    uploadToSlurmWorkspace(pipeline, remote, jobWorkspace, jobFiles, tmpDir, uploadedBatches.job)
+                    uploadedBatches.job = true
                     sbatch.enrootUploaded = enroot
                 } finally {
                     sh(
@@ -3677,12 +3693,12 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     // single-task/no-perf-failure evidence from slurm_run.sh.
                     // Direct pytest jobs use the unsplit rendered list.
                     def testFailureExits = useRunTests ? ["1", "4"] : ["1"]
-                    if (slurmState == "FAILED" && jobExit in testFailureExits && !infraDryRun && unsplitTestListLocal) {
+                    if (slurmState == "FAILED" && jobExit in testFailureExits && !infraDryRun && splits.toString() == "1") {
                         def eligiblePath = "${WORKSPACE}/${stageName}/tot_waive_eligible.txt"
                         int copied = Utils.exec(pipeline,
                             script: scpFromRemoteCmd(remote, "${jobWorkspace}/tot_waive_eligible.txt", eligiblePath),
                             returnStatus: true, retryOnFail: false)
-                        def expectedTestLists = [unsplitTestListLocal]
+                        def expectedTestLists = [testListPathLocal]
                         if (copied == 0 && useRunTests) {
                             expectedTestLists = ["regular", "isolate"].collect { kind ->
                                 def localList = "${WORKSPACE}/${stageName}/waive_${kind}.txt"
