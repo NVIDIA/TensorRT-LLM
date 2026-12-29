@@ -370,6 +370,8 @@ class CSA2CacheManager(KVCacheManagerV2):
 
     # Full layers on the model stream share one prewarmed workspace per cache.
     throwaway_topk: ThrowawayPrefillTopK | None = None
+    # The slower DEP2 rank may ship the tail of a fused prefill group to its peer (set by attach_fused_prefill).
+    indexer_peer_offload = False
     _changed_uploader: HostUploader | None = None
     _single_request_generation = False
     _single_row_page_tables = False
@@ -1220,6 +1222,22 @@ class CSA2CacheManager(KVCacheManagerV2):
         if rows % INDEX_PAGE_ROWS:
             raise ValueError("CSA2 GLOBAL pages must hold whole native index pages")
         return rows // INDEX_PAGE_ROWS
+
+    def attach_fused_prefill(
+        self, runner: ThrowawayPrefillTopK | None, context_server: bool
+    ) -> None:
+        """Attach the prewarmed fused prefill runner (None: packed Top-K). An SM103 two-rank attention-DP context
+        server also arms the prefill indexer peer offload with it."""
+        self.throwaway_topk = runner
+        self.indexer_peer_offload = (
+            runner is not None
+            and context_server
+            and self.mapping.enable_attention_dp
+            and self.mapping.tp_size == 2
+            and get_sm_version() == 103
+        )
+        if self.indexer_peer_offload:
+            logger.info("CSA2 DEP2 prefill indexer peer offload on")
 
     def write_swa(self, layer_idx, slots, values, transform=None) -> None:
         store_rows(self.get_swa_buffer(layer_idx), slots, values, self.swa_cache_format, transform)

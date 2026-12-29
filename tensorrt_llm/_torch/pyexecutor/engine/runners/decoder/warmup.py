@@ -2112,7 +2112,7 @@ class DecoderWarmup:
                         "A TP peer could not prepare CSA2 fused prefill. Using packed Top-K."
                     )
                 runner = None
-        kv_cache_manager.throwaway_topk = runner
+        kv_cache_manager.attach_fused_prefill(runner, context_server=self._config.context_server)
         if runner is not None:
             logger.info(f"CSA2 fused prefill Top-K ready for {runner.num_keys} compressed keys.")
         elif enabled and os.environ.get(THROWAWAY_TOPK_ENV) == "1":

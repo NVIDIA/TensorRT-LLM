@@ -654,6 +654,7 @@ class ModelEngine:
             guided_decoding_enabled=self.llm_args.guided_decoding_backend is not None,
             watermark_config=self.llm_args.watermark_config,
             is_disagg=is_disagg,
+            context_server=is_disagg and disagg_role(self.llm_args) == "context",
             steady_decode_prepare=runtime_hooks_of(self.model).steady_decode_prepare,
             autotune_full_generation_batch=(
                 is_disagg
