@@ -106,7 +106,8 @@ def _executor():
 
 
 @pytest.mark.parametrize(
-    "case", ["local", "no_attention_dp", "cp", "pp", "group", "child", "device", "unpinned"]
+    "case",
+    ["local", "no_attention_dp", "cp", "pp", "group", "child", "device", "fatal", "unpinned"],
 )
 def test_a_response_that_cannot_be_built_fails_only_its_request(monkeypatch, case):
     executor, enqueued = _executor()
@@ -119,7 +120,7 @@ def test_a_response_that_cannot_be_built_fails_only_its_request(monkeypatch, cas
 
     def create(req, cache, **_):
         if req is request:
-            raise RuntimeError("no result")
+            raise RuntimeError("no result" + (": illegal memory access" if case == "fatal" else ""))
         return Mock()
 
     monkeypatch.setattr(executor, "_create_request_response", create)
@@ -129,7 +130,7 @@ def test_a_response_that_cannot_be_built_fails_only_its_request(monkeypatch, cas
     monkeypatch.setattr(LlmRequest, "is_child", property(lambda req: case == "child"))
     if case == "device":
         monkeypatch.setattr(f"{PY_EXECUTOR}.torch.AcceleratorError", RuntimeError, raising=False)
-    if case in ("no_attention_dp", "cp", "pp", "group", "child", "device"):
+    if case in ("no_attention_dp", "cp", "pp", "group", "child", "device", "fatal"):
         # A request its peers share, one of a sequence group, or a device
         # error (which poisons every later step) cannot be retired by one rank.
         with pytest.raises(RuntimeError, match="no result"):
@@ -232,18 +233,20 @@ def test_cancel_mid_prefill_emits_a_cancelled_response_and_holds_the_pages():
 
 
 @pytest.mark.parametrize(
-    ("enabled", "attention_dp", "overlap", "waits"),
+    ("enabled", "attention_dp", "overlap", "fatal", "waits"),
     [
-        (True, False, True, True),
-        (True, True, True, False),
-        (True, False, False, False),
-        (False, False, True, False),
+        (True, False, True, False, True),
+        (True, True, True, False, False),
+        (True, False, False, False, False),
+        (False, False, True, False, False),
+        (True, False, True, True, False),  # a wedged device must not block the teardown
     ],
 )
 def test_release_waits_for_the_device_only_when_enabled_under_overlap_without_attention_dp(
-    monkeypatch, enabled, attention_dp, overlap, waits
+    monkeypatch, enabled, attention_dp, overlap, fatal, waits
 ):
     executor = object.__new__(PyExecutor)
+    executor._fatal_error = RuntimeError("fatal") if fatal else None
     executor._wait_device_on_release = enabled
     executor.enable_attention_dp = attention_dp
     executor.disable_overlap_scheduler = not overlap

@@ -140,7 +140,7 @@ from .dwdp import DwdpManager
 from .engine.model_setup import DYNAMO_RECOMPILE_LIMIT
 from .engine.multimodal import (_validate_multimodal_input,
                                 validate_mrope_positions)
-from .error_classification import ErrorBudget
+from .error_classification import ErrorBudget, classify_error
 from .executor_request_queue import (PREFIX_LOAD_COMPLETION_REQUEST_ID,
                                      ExecutorRequestQueue,
                                      RequestAdmissionState, RequestQueueItem)
@@ -16269,6 +16269,7 @@ class PyExecutor:
         ``wait_device_before_request_release`` is set.
         """
         if (not self._wait_device_on_release
+                or getattr(self, "_fatal_error", None) is not None
                 or getattr(self, "enable_attention_dp", False)
                 or getattr(self, "disable_overlap_scheduler", True)
                 or getattr(request, "is_dummy_request", False) is True
@@ -17262,8 +17263,9 @@ class PyExecutor:
         Only where each rank owns its requests alone (attention DP without
         context or pipeline parallelism): a rank sharing a request with peers
         cannot retire it alone without their batches diverging. A sequence
-        group (n > 1) keeps the group-aware error path, and a device error is
-        never absorbed, since it poisons every later step.
+        group (n > 1) keeps the group-aware error path, and a device error
+        (an AcceleratorError, or a message that classifies as fatal) is never
+        absorbed, since it poisons every later step.
         """
         accelerator_error = getattr(torch, "AcceleratorError", None)
         dist = getattr(self, "dist", None)
@@ -17272,7 +17274,8 @@ class PyExecutor:
                 and getattr(dist, "pp_size", 1) == 1 and not request.is_child
                 and not request.child_requests
                 and not (accelerator_error is not None
-                         and isinstance(error, accelerator_error)))
+                         and isinstance(error, accelerator_error))
+                and classify_error(str(error)) != "immediate_fatal")
 
     def _response_error(self, request: LlmRequest,
                         error: RuntimeError) -> Optional[LlmResponse]:

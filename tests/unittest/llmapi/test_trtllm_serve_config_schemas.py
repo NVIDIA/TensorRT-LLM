@@ -2113,6 +2113,8 @@ _GIB = 1 << 30
             {"waiting_queue_policy": "fcfs", "waiting_queue_max_wait_s": 60},
             False,
         ),
+        ("scheduler_config", {"context_srpt_max_wait_s": 30}, True),
+        ("scheduler_config", {"context_srpt_max_wait_s": 0}, False),
         ("scheduler_config", {"context_chunk_cap": None}, True),
         (
             "scheduler_config",
