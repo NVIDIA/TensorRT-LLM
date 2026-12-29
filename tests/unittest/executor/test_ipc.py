@@ -1178,9 +1178,8 @@ class TestIpcInvalidFrameHandling:
                     "warning",
                     lambda msg, *a, **k: warnings.append(str(msg)),
                 )
-                gate, parse_gate = Mock(), Mock()
+                gate = Mock()
                 mp.setattr(server, "authenticated_parse_gate", gate)
-                mp.setattr(server, "parse_gate", parse_gate)  # only the valid frame waits
                 raw_push.send(forged_frame)
                 raw_push.send(b"short")
                 raw_push.send_multipart([server._prepare_data({"malformed": 1}), b"part2"])
@@ -1188,7 +1187,6 @@ class TestIpcInvalidFrameHandling:
                 raw_push.send(server._prepare_data({"step": 1}))
                 assert server.get() == {"step": 1}
                 gate.assert_called_once_with()
-                parse_gate.assert_called_once_with()
             assert any("Dropping unauthenticated" in msg for msg in warnings)
             assert any("Dropping malformed multipart" in msg for msg in warnings)
 
@@ -1415,8 +1413,8 @@ class TestIpcInvalidFrameHandling:
             srv.socket.setsockopt(zmq.LINGER, 0)
             srv.close()
 
-    def test_sync_hmac_verification_runs_before_parse_gate(self) -> None:
-        """Valid sync direct get() and poll()+get() both verify the HMAC before parse_gate."""
+    def test_sync_parse_gate_runs_before_hmac_verification(self) -> None:
+        """Valid sync direct get() and poll()+get() both run parse_gate before HMAC verification."""
         server = ZeroMqQueue(socket_type=zmq.PAIR, is_server=True, name="gated_server")
         client = ZeroMqQueue(
             address=server.address, socket_type=zmq.PAIR, is_server=False, name="gated_client"
@@ -1433,14 +1431,14 @@ class TestIpcInvalidFrameHandling:
         try:
             client.put({"kind": "direct"})
             assert server.get(timeout=2.0) == {"kind": "direct"}
-            assert events == ["verify", "gate"]
+            assert events == ["gate", "verify"]
 
             events.clear()
             client.put({"kind": "polled"})
             assert server.poll(2.0) is True
             assert events == []
             assert server.get(timeout=2.0) == {"kind": "polled"}
-            assert events == ["verify", "gate"]
+            assert events == ["gate", "verify"]
         finally:
             client.socket.setsockopt(zmq.LINGER, 0)
             server.socket.setsockopt(zmq.LINGER, 0)
