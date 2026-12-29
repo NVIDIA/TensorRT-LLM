@@ -6,6 +6,7 @@ if(NOT BUILD_DEEP_GEMM OR WIN32)
   return()
 endif()
 
+set(kernels_built FALSE)
 foreach(layout dep8 dep16 dep32)
   add_modeling_v2_target(
     ergo ergo_mxfp4__sm_103__${layout}
@@ -21,12 +22,12 @@ foreach(layout dep8 dep16 dep32)
       ${kernels} BEFORE
       PRIVATE "${deepgemm_SOURCE_DIR}/deep_gemm/include"
               "${deepgemm_SOURCE_DIR}/third-party/cutlass/include")
+    set(kernels_built TRUE)
   endif()
 endforeach()
 
-# The DEP8 kernels instantiate contextMegaMoe.cuh, a modified copy of this
-# DeepGEMM kernel. A changed upstream header needs those changes again.
-if(TARGET th_modeling_v2_ergo_ergo_mxfp4_sm_103_dep8_kernels)
+# Each kernels target compiles both modified copies of this DeepGEMM kernel.
+if(kernels_built)
   set(upstream
       "${deepgemm_SOURCE_DIR}/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh"
   )
@@ -36,8 +37,9 @@ if(TARGET th_modeling_v2_ergo_ergo_mxfp4_sm_103_dep8_kernels)
     message(
       FATAL_ERROR
         "${upstream} has sha256 ${upstream_sha256}. "
-        "ergo/csrc/contextMegaMoe.cuh is a modified copy of its kernel: apply "
-        "the changes that the file lists to the new kernel, then update the "
-        "hash in both files.")
+        "ergo/csrc/contextMegaMoe.cuh (DEP8) and ergo/csrc/decodeMegaMoe.cuh "
+        "(DEP16, DEP32) are modified copies of its kernel: apply the changes "
+        "that each file lists to the new kernel, then update the hash in both "
+        "files and in ergo/csrc/CMakeLists.txt.")
   endif()
 endif()

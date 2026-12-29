@@ -4,8 +4,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 //
-// Generated from DeepGEMM's installed sm100_fp8_fp4_mega_moe.cuh (sha256 203549d3d152, the pinned DeepGEMM commit with
-// 3rdparty/patches applied); regenerate it when that header changes.
+// Modified copy of the kernel in DeepGEMM's deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh, at the commit that
+// 3rdparty/fetch_content.json pins and with the DeepGEMM patches of 3rdparty/patches applied (sha256
+// d6e0eefcaa8fc62c6917f5c681906bb83667f181c598143e28d019e30e36c2c7, which ergo/csrc/CMakeLists.txt checks).
+// When that header changes, apply the changes below to its new kernel again and update the hash in both files.
 // DEP16 and DEP32 decode variant of DeepGEMM's sm100_fp8_fp4_mega_moe_impl: with kNumSharedExperts == 1 the launch
 // also runs this rank's 4096-wide half of the paired BF16 shared expert over both ranks' gathered rows (2 x num_tokens)
 // as tasks of its scheduler: up projection tiles (BF16 rounding, then relu(x)^2 in FP32, rounded once) first, down
@@ -115,8 +117,8 @@ template <uint32_t kNumMaxTokensPerRank, uint32_t kHidden, uint32_t kIntermediat
     uint32_t kNumSFRingTokens, uint32_t kNumStages, uint32_t kNumBytesPerPull, uint32_t kNumDispatchThreads,
     uint32_t kNumNonEpilogueThreads, uint32_t kNumEpilogueThreads, uint32_t kNumSMs, uint32_t kNumRanks,
     float kActivationClamp, bool kFastMath, bool kUseSiTU, float kSiTUBeta, float kSiTULinearBeta,
-    typename weight_dtype_t, bool kRelu2 = false, bool kTrtllmWeights = false, bool kPairReturn = false,
-    bool kHasShared = (kNumSharedExperts > 0), uint32_t L1_SHAPE_N = kIntermediateHidden*(kRelu2 ? 1 : 2),
+    typename weight_dtype_t, bool kZeroSkip = false, bool kHasShared = (kNumSharedExperts > 0), bool kRelu2 = false,
+    bool kTrtllmWeights = false, bool kPairReturn = false, uint32_t L1_SHAPE_N = kIntermediateHidden*(kRelu2 ? 1 : 2),
     uint32_t L1_SHAPE_K = kHidden, uint32_t L2_SHAPE_N = kHidden, uint32_t L2_SHAPE_K = kIntermediateHidden,
     uint32_t SHARED_L2_SHAPE_K = L2_SHAPE_K* kNumSharedExperts, uint32_t kNumDispatchWarps = kNumDispatchThreads / 32,
     uint32_t kNumMMANonEpilogueWarps = kNumNonEpilogueThreads / 32,
@@ -485,41 +487,48 @@ CUTLASS_GLOBAL __launch_bounds__(kNumThreads, 1) void sm100_fp8_fp4_decode_mega_
             }
         };
 
-        // Count experts' tokens
-        read_topk_idx(
-            [&](uint32_t const& token_topk_idx, int const& expert_idx)
-            {
-                if constexpr (sizeof(count_t) == sizeof(uint32_t))
-                    atomicAdd_block(shared_storage.expert_token_count + expert_idx, 1);
-                else
-                    add_count16(shared_storage.expert_token_count, expert_idx);
-            });
-        ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+        if (not kZeroSkip or sm_idx * kNumDispatchWarps * kNumTokensPerWarp < num_tokens)
+        {
+            // Count experts' tokens
+            read_topk_idx(
+                [&](uint32_t const& token_topk_idx, int const& expert_idx)
+                {
+                    if constexpr (sizeof(count_t) == sizeof(uint32_t))
+                        atomicAdd_block(shared_storage.expert_token_count + expert_idx, 1);
+                    else
+                        add_count16(shared_storage.expert_token_count, expert_idx);
+                });
+            ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
 
 // Get SM offset (~6.5 us)
 #pragma unroll
-        for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads)
-        {
-            const uint64_t send_value = (1ull << 32) | static_cast<uint64_t>(shared_storage.expert_token_count[i]);
-            shared_storage.expert_token_count[i]
-                = static_cast<count_t>(ptx::atomic_add(workspace.get_expert_send_count_ptr(i), send_value));
-        }
-        ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
-
-        // Write source indices (~2 us with 512 tokens)
-        read_topk_idx(
-            [&](uint32_t const& token_topk_idx, int const& expert_idx)
+            for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads)
             {
-                const auto dst_rank_idx = expert_idx / kNumExpertsPerRank;
-                uint32_t dst_slot_idx;
-                if constexpr (sizeof(count_t) == sizeof(uint32_t))
-                    dst_slot_idx = atomicAdd_block(shared_storage.expert_token_count + expert_idx, 1);
-                else
-                    dst_slot_idx = add_count16(shared_storage.expert_token_count, expert_idx);
-                const auto dst_ptr = workspace.get_src_token_topk_idx_ptr(
-                    expert_idx % kNumExpertsPerRank, sym_buffer.rank_idx, dst_slot_idx);
-                *sym_buffer.map(dst_ptr, dst_rank_idx) = token_topk_idx;
-            });
+                const uint32_t count = shared_storage.expert_token_count[i];
+                if (not kZeroSkip or count != 0)
+                {
+                    const uint64_t send_value = (kZeroSkip ? 0ull : (1ull << 32)) | count;
+                    shared_storage.expert_token_count[i]
+                        = static_cast<count_t>(ptx::atomic_add(workspace.get_expert_send_count_ptr(i), send_value));
+                }
+            }
+            ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+
+            // Write source indices (~2 us with 512 tokens)
+            read_topk_idx(
+                [&](uint32_t const& token_topk_idx, int const& expert_idx)
+                {
+                    const auto dst_rank_idx = expert_idx / kNumExpertsPerRank;
+                    uint32_t dst_slot_idx;
+                    if constexpr (sizeof(count_t) == sizeof(uint32_t))
+                        dst_slot_idx = atomicAdd_block(shared_storage.expert_token_count + expert_idx, 1);
+                    else
+                        dst_slot_idx = add_count16(shared_storage.expert_token_count, expert_idx);
+                    const auto dst_ptr = workspace.get_src_token_topk_idx_ptr(
+                        expert_idx % kNumExpertsPerRank, sym_buffer.rank_idx, dst_slot_idx);
+                    *sym_buffer.map(dst_ptr, dst_rank_idx) = token_topk_idx;
+                });
+        }
 
         // Grid sync
         comm::grid_sync<kNumSMs, kDispatchGridSyncIndex>(workspace, sm_idx, thread_idx, barrier_timeout_seconds,
@@ -541,7 +550,9 @@ CUTLASS_GLOBAL __launch_bounds__(kNumThreads, 1) void sm100_fp8_fp4_decode_mega_
             {
                 auto const dst_rank_idx = i / kNumExpertsPerRank;
                 auto const dst_local_expert_idx = i % kNumExpertsPerRank;
-                auto const expert_status = *workspace.get_expert_send_count_ptr(i);
+                // The grid sync accounts for all CTAs, including those that skipped zero counts.
+                auto const sent = *workspace.get_expert_send_count_ptr(i);
+                auto const expert_status = kZeroSkip ? (static_cast<uint64_t>(kNumSMs) << 32) | sent : sent;
                 *sym_buffer.map(
                     workspace.get_expert_recv_count_ptr(sym_buffer.rank_idx, dst_local_expert_idx), dst_rank_idx)
                     = expert_status & 0xffffffff;

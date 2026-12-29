@@ -103,8 +103,8 @@ struct Launch
                 kSfRing, kStages, kHidden, /*kNumDispatchThreads=*/128, /*kNumNonEpilogueThreads=*/128,
                 /*kNumEpilogueThreads=*/256, kNumSms, kRanks,
                 /*kActivationClamp=*/1.F, /*kFastMath=*/true, /*kUseSiTU=*/false, /*kSiTUBeta=*/0.F,
-                /*kSiTULinearBeta=*/0.F, cutlass::detail::float_e2m1_unpacksmem_t, /*kRelu2=*/true,
-                /*kTrtllmWeights=*/true, kPairReturn>;
+                /*kSiTULinearBeta=*/0.F, cutlass::detail::float_e2m1_unpacksmem_t, /*kZeroSkip=*/false,
+                /*kHasShared=*/true, /*kRelu2=*/true, /*kTrtllmWeights=*/true, kPairReturn>;
         }
         else
         {
