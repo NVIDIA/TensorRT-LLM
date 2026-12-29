@@ -216,6 +216,7 @@ if TYPE_CHECKING:
     from ray.actor import ActorHandle
 
     from tensorrt_llm.bindings import MpiProgressThread
+    from tensorrt_llm.executor.base_worker import _SleepWakeupGuard
 
     from ..moe.fused_moe.communication.base import CheckpointableCommunication
     from ..moe.fused_moe.moe_load_balancer import BaseMoeLoadBalancer
@@ -10515,12 +10516,14 @@ class PyExecutor:
 
     @contextmanager
     def control_action(
-            self,
-            *,
-            drain: bool = True,
-            control_id: Optional[str] = None,
-            checkpoint_owner: Optional["NativeCheckpoint"] = None,
-            timeout: Optional[float] = None) -> Iterator["PyExecutor"]:
+        self,
+        *,
+        drain: bool = True,
+        control_id: Optional[str] = None,
+        checkpoint_owner: Optional["NativeCheckpoint"] = None,
+        timeout: Optional[float] = None,
+        sleep_wakeup_guard: Optional["_SleepWakeupGuard"] = None
+    ) -> Iterator["PyExecutor"]:
         """Run an action at a scheduler step boundary.
 
         drain=True  (default): block until ``active_requests`` and
@@ -10535,6 +10538,8 @@ class PyExecutor:
             control_id: Identity used to reject a late, cancelled sentinel.
             checkpoint_owner: Native checkpoint authority, if it owns the gate.
             timeout: Optional total budget for control ownership and scheduler drain.
+            sleep_wakeup_guard: Stop the worker group if a sleep/wakeup
+                sentinel could be queued without its owner signalling completion.
 
         Yields:
             The protected executor. The admission gate is not released on exit.
@@ -10562,6 +10567,7 @@ class PyExecutor:
             raise RuntimeError(
                 "Checkpoint owns the scheduler control boundary.")
         deadline = None if timeout is None else time.monotonic() + timeout
+        pending = None
         if not self._control_action_lock.acquire(
                 timeout=-1 if timeout is None else timeout):
             raise TimeoutError(
@@ -10572,6 +10578,11 @@ class PyExecutor:
                 raise RuntimeError(
                     "Checkpoint owns the scheduler control boundary.")
             if self.dist.rank == 0:
+                # Queue.put can publish before the caller observes its return.
+                # Even before PREPARE, a peer may already be parked.
+                pending = sleep_wakeup_guard
+                if pending is not None and control_id is not None:
+                    pending.can_abort = False
                 self.executor_request_queue.enqueue_control_request(
                     drain=drain,
                     control_id=control_id,
@@ -10596,8 +10607,13 @@ class PyExecutor:
             finally:
                 self.control_request_barrier.clear()
                 self.control_action_done.set()
+                pending = None
         finally:
-            self._control_action_lock.release()
+            try:
+                if pending is not None:
+                    pending.stop()
+            finally:
+                self._control_action_lock.release()
 
     def _synchronize_forward_hot_reload(self):
         """Wait for input copies and every device stream before graph/state changes."""

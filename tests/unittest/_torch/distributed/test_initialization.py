@@ -915,3 +915,18 @@ def test_cutedsl_preserves_legacy_exact_name_policy(
         assert tcp_store.call_args.args == (expected_host, 0, 2)
         assert comm.bcast.call_args.args[0][0] == expected_host
         init_pg.assert_called_once()
+
+
+def test_cutedsl_bootstrap_joins_world_when_logging_fails(monkeypatch):
+    """A local logging failure after store exchange must not strand the other ranks."""
+    _, tcp_store, init_pg, _ = _setup_rank0_mpi_bootstrap(
+        monkeypatch, hostname_ip="10.0.0.42", ifaces={b"eth0": "10.0.0.42"}
+    )
+    info = Mock(side_effect=MemoryError("logging"))
+    monkeypatch.setattr(initialization.logger, "info", info)
+
+    assert initialization.ensure_cutedsl_torch_distributed(2, allow_store_refusal=True) is None
+    tcp_store.assert_called_once()
+    info.assert_called_once()
+    init_pg.assert_called_once()
+    assert init_pg.call_args.kwargs["store"] is tcp_store.return_value

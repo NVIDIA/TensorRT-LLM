@@ -734,8 +734,9 @@ def test_peer_buffers_track_and_release_ipc_allocations(monkeypatch, failure):
         (True, "peer_sync"),
     ],
 )
+@pytest.mark.parametrize("rank", [0, 1])
 def test_peer_buffers_finish_zeroing_before_fallback(
-    monkeypatch: pytest.MonkeyPatch, mpi: bool, failure: str | None
+    monkeypatch: pytest.MonkeyPatch, mpi: bool, failure: str | None, rank: int
 ) -> None:
     from types import SimpleNamespace
 
@@ -745,8 +746,16 @@ def test_peer_buffers_finish_zeroing_before_fallback(
     retained = []
     monkeypatch.setattr(peer_buffers, "_retained_allocations", retained)
     owner = Mock(ptr=1024, rank_stride=8)
-    owner.as_torch_strided_tensor.return_value = torch.ones(1)
-    sync = Mock(side_effect=RuntimeError("sync") if failure == "sync" else None)
+    rows = torch.full((2, 8), 0xA5, dtype=torch.uint8)
+    owner.as_torch_strided_tensor.return_value = rows
+    snapshots = []
+
+    def synchronize():
+        snapshots.append(rows.tolist())
+        if failure == "sync":
+            raise RuntimeError("sync")
+
+    sync = Mock(side_effect=synchronize)
     monkeypatch.setattr(torch.cuda, "synchronize", sync)
     if failure == "close":
 
@@ -766,7 +775,7 @@ def test_peer_buffers_finish_zeroing_before_fallback(
         if owner.close.called:
             return
         if failure in ("peer", "close"):
-            flags[0] = 1
+            flags[0] = 1 - rank
         elif failure == "peer_sync":
             flags[0] = -1
 
@@ -777,10 +786,10 @@ def test_peer_buffers_finish_zeroing_before_fallback(
             assert send is MPI.IN_PLACE and op == MPI.MIN
             reduce_status(flags)
 
-        comm = SimpleNamespace(Get_rank=lambda: 0, Get_size=lambda: 2, Allreduce=reduce_flags)
+        comm = SimpleNamespace(Get_rank=lambda: rank, Get_size=lambda: 2, Allreduce=reduce_flags)
     else:
         comm = mnnvl_memory.ProcessGroupComm(Mock())
-        monkeypatch.setattr(comm, "Get_rank", lambda: 0)
+        monkeypatch.setattr(comm, "Get_rank", lambda: rank)
         monkeypatch.setattr(comm, "Get_size", lambda: 2)
         monkeypatch.setattr(
             torch.distributed, "all_reduce", lambda flags, **kw: reduce_status(flags)
@@ -788,15 +797,14 @@ def test_peer_buffers_finish_zeroing_before_fallback(
     allocator = Mock(return_value=owner)
     allocator.get_comm.return_value = comm
     monkeypatch.setattr(mnnvl_memory, "TpMnnvlMemory", allocator)
-    mapping = SimpleNamespace(tp_size=2, tp_rank=0)
+    mapping = SimpleNamespace(tp_size=2, tp_rank=rank)
     if failure is None:
         buffers = PeerBuffers.create(mapping, 8, PeerTransport.MNNVL)
         assert buffers is not None and buffers.peer_ptrs == [1024, 1032]
         sync.assert_called_once()
         owner.close.assert_not_called()
         assert not retained
-        return
-    if failure == "peer":
+    elif failure == "peer":
         assert PeerBuffers.create(mapping, 8, PeerTransport.MNNVL) is None
         owner.close.assert_called_once_with()
         assert not retained
@@ -806,6 +814,9 @@ def test_peer_buffers_finish_zeroing_before_fallback(
         ):
             PeerBuffers.create(mapping, 8, PeerTransport.MNNVL)
         assert retained == [owner]
+    assert len(snapshots) == 1
+    assert snapshots[0][rank] == [0] * 8
+    assert snapshots[0][1 - rank] == [0xA5] * 8
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")

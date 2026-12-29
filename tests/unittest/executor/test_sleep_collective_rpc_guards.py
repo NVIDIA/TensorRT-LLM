@@ -357,7 +357,7 @@ class TestBaseWorkerRetrySemantics:
         )
 
         @contextmanager
-        def _noop_control_action():
+        def _noop_control_action(*, sleep_wakeup_guard):
             yield None
 
         w.engine._sleep_wakeup_lock = threading.Lock()
@@ -634,6 +634,12 @@ class TestSleepWakeupCancellation:
     @pytest.mark.parametrize(
         ("method", "stage"),
         [
+            ("sleep", "entry"),
+            ("wakeup", "single_entry"),
+            ("sleep", "enqueue"),
+            ("sleep", "handoff"),
+            ("sleep", "normal"),
+            ("sleep", "rejected"),
             ("sleep", "released"),
             ("sleep", "exit"),
             ("wakeup", "ack"),
@@ -656,7 +662,9 @@ class TestSleepWakeupCancellation:
         from tensorrt_llm._torch.virtual_memory import MemoryReleaseAbortedError
 
         replies = [{"status": "ok"}, {"status": "error"}] if stage == "abort_rejected" else []
-        worker, received = _make_proto_worker(replies, world_size=2)
+        worker, received = _make_proto_worker(
+            replies, world_size=1 if stage == "single_entry" else 2
+        )
         comm = worker.engine._sleep_wakeup_comm
         engine = object.__new__(PyExecutor)
         worker.engine = engine
@@ -683,7 +691,33 @@ class TestSleepWakeupCancellation:
         interrupt = KeyboardInterrupt()
         cause = RuntimeError("interrupted operation")
         interrupt.__cause__ = cause
-        if stage == "ack":
+        if stage in ("entry", "single_entry"):
+            engine.control_request_barrier.wait = Mock(side_effect=interrupt)
+        elif stage == "enqueue":
+            enqueue = queue.enqueue_control_request
+
+            def enqueue_then_interrupt(**kwargs):
+                enqueue(**kwargs)
+                raise interrupt
+
+            queue.enqueue_control_request = enqueue_then_interrupt
+        elif stage == "handoff":
+            from contextlib import contextmanager
+
+            control_action = engine.control_action
+            fail = Mock(side_effect=MemoryError("before PREPARE"))
+
+            @contextmanager
+            def fail_before_prepare(**kwargs):
+                with control_action(**kwargs) as control:
+                    fail()
+                    yield control
+
+            engine.control_action = fail_before_prepare
+        elif stage == "rejected":
+            engine._forward_hot_reload = Mock()
+            engine._forward_hot_reload.status.return_value = {"state": "HELD"}
+        elif stage == "ack":
             comm.iprobe = Mock(side_effect=[True, interrupt])
         elif stage == "exit":
             engine.control_action_done.set = Mock(side_effect=interrupt)
@@ -710,11 +744,30 @@ class TestSleepWakeupCancellation:
                 sync.side_effect = [None, interrupt]
             elif stage == "rollback":
                 release.side_effect = MemoryReleaseAbortedError("recovered")
-            expected = RuntimeError if stage == "rollback" else KeyboardInterrupt
+            if stage == "normal":
+                worker.sleep(["kv_cache"])
+                assert queue.request_queue.get_nowait().is_control_request
+                assert engine.control_action_done.is_set()
+                assert queue.get_admission_state() is RequestAdmissionState.PARKED
+                assert comm.phase_by_source == {1: "commit"}
+                kill.assert_not_called()
+                return
+            if stage == "rejected":
+                with pytest.raises(RuntimeError, match="control action rejected"):
+                    worker.sleep(["kv_cache"])
+                assert queue.request_queue.empty() and queue.can_enqueue_request()
+                kill.assert_not_called()
+                return
+            expected = {"rollback": RuntimeError, "handoff": MemoryError}.get(
+                stage, KeyboardInterrupt
+            )
             with pytest.raises(expected) as caught:
                 getattr(worker, method)(["kv_cache"])
 
-        if stage != "rollback":
+        if stage == "handoff":
+            assert engine.control_action_done.is_set()
+            assert str(caught.value) == "before PREPARE"
+        elif stage != "rollback":
             assert caught.value is interrupt and interrupt.__cause__ is cause
         if stage in ("prepare", "rollback"):
             assert queue.can_enqueue_request()
@@ -731,6 +784,11 @@ class TestSleepWakeupCancellation:
         )
         assert states == [expected_state]
         assert queue.get_admission_state() is expected_state
+        if stage in ("entry", "single_entry", "enqueue", "handoff"):
+            assert queue.request_queue.get_nowait().is_control_request
+            assert not engine._control_action_lock.locked()
+            assert not received and not comm.phase_by_source
+            release.assert_not_called()
         if stage == "abort_rejected":
             assert comm.phase_by_source == {1: "abort"}
             assert received == [1, 1]
@@ -2296,7 +2354,7 @@ class TestSingleRankLockAcquired:
 
         worker = _make_worker()
         worker.engine._sleep_wakeup_lock = threading.Lock()
-        worker.engine.control_action = nullcontext
+        worker.engine.control_action = Mock(return_value=nullcontext())
         error_type = MemoryReleaseAbortedError if recovered else RuntimeError
         with (
             patch("torch.cuda.synchronize"),
@@ -2341,7 +2399,7 @@ class TestSingleRankLockAcquired:
                 return real_lock.__exit__(*args)
 
         @contextmanager
-        def _noop_control_action():
+        def _noop_control_action(*, sleep_wakeup_guard):
             yield None
 
         w.engine = SimpleNamespace(
@@ -2385,7 +2443,7 @@ class TestSingleRankLockAcquired:
         w = _make_worker()
 
         @contextmanager
-        def _noop_control_action():
+        def _noop_control_action(*, sleep_wakeup_guard):
             yield None
 
         w.engine._sleep_wakeup_lock = threading.Lock()

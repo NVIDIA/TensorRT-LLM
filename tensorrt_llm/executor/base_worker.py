@@ -1313,7 +1313,7 @@ class BaseWorker(GenerationExecutor):
         # control_action() separately owns the local scheduler boundary; a
         # checkpoint can retain that boundary across multiple RPC calls.
         with self.engine._sleep_wakeup_lock, self.engine.control_action(
-                control_id=op_id):
+                control_id=op_id, sleep_wakeup_guard=guard):
             prepared_ranks = []
             errors = []
             finish_protocol = False
@@ -1785,7 +1785,8 @@ class BaseWorker(GenerationExecutor):
             if distributed:
                 self._multi_rank_sleep_wakeup(action, tags, guard=guard)
             else:
-                with engine._sleep_wakeup_lock, engine.control_action():
+                with engine._sleep_wakeup_lock, engine.control_action(
+                        sleep_wakeup_guard=guard):
                     torch.cuda.synchronize()
                     if action == "sleep":
                         self._validate_sleep_config(tags)
@@ -1809,10 +1810,17 @@ class BaseWorker(GenerationExecutor):
             if guard.stopped:
                 raise
             if not guard.can_abort:
+                if distributed:
+                    # An error can escape before PREPARE or while reporting
+                    # another error. Peers may still be parked.
+                    guard.stop()
+                    raise
                 engine.fail_sleep_wakeup_transition()
             abort()
             raise
         except BaseException:
+            if guard.stopped:
+                raise
             if guard.can_abort:
                 abort()
             else:
