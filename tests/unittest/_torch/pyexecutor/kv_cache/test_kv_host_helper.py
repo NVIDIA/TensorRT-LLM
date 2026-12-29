@@ -630,7 +630,8 @@ def test_creating_the_cache_cancels_a_queued_prefetch() -> None:
     manager.enable_stats = True
     manager._set_page_index_bufs = Mock()
     manager._impl_create_args = lambda *args, **kwargs: ("scope", {})
-    manager.offer_context_prefetch([_context_request(5, num_tokens=16)])
+    req = _context_request(5, num_tokens=16)
+    assert manager.offer_context_prefetch([req]) == 1
 
     manager._create_kv_cache(5, None, list(range(16)))
 
@@ -639,6 +640,10 @@ def test_creating_the_cache_cancels_a_queued_prefetch() -> None:
     helper.begin_forward(may_capture=False)
     assert helper.run_one() is False
     manager.impl._prefetch_reuse_to_gpu.assert_not_called()
+    # Rolling back a failed first chunk does not grant another lookup.
+    manager._remove_kv_cache(5)
+    assert manager.offer_context_prefetch([req]) == 0
+    assert manager.offer_context_prefetch([_context_request(5)]) == 1
 
 
 @pytest.mark.parametrize("reason", ["miss", "full", "retired"])
@@ -923,9 +928,9 @@ def test_validate_and_release_memory_drain_deferred_closes_and_prefetches() -> N
         native.assert_called_once()
 
 
-@pytest.mark.parametrize("action", ["hot_reload", "drain", "retry", "cancel_then_retry"])
-def test_wait_for_running_prefetch_without_release_thread(action: str) -> None:
-    """A capacity retry waits only for the live read. Bulk operations drain all work."""
+@pytest.mark.parametrize("action", ["hot_reload", "drain", "cancel_then_retry"])
+def test_cancel_running_prefetch_without_release_thread(action: str) -> None:
+    """Cancellation stops publication. Bulk operations also wait for the live read."""
     manager, helper = _prefetch_manager(limit=8)
 
     started = threading.Event()
@@ -935,6 +940,7 @@ def test_wait_for_running_prefetch_without_release_thread(action: str) -> None:
     def slow_prefetch(_scope, _tokens, _domain, _is_cancelled):
         started.set()
         assert release.wait(timeout=5.0)
+        assert _is_cancelled()
         finished.set()
         return 4, False
 
@@ -958,28 +964,28 @@ def test_wait_for_running_prefetch_without_release_thread(action: str) -> None:
         if action == "cancel_then_retry":
             manager._end_prefetch(5)
             assert manager.hold_running_prefetch()
-        with _release_when_waiting(helper, release) as wait:
-            if action == "hot_reload":
-                manager.forward_hot_reload_keep_cache_support = lambda: None
-                manager.impl.get_life_cycle_pool_group_indices.return_value = [0]
-                manager.begin_forward_hot_reload_keep_cache()
-            elif action == "drain":
-                manager.drain_host_helper_work()
-            else:
-                manager.wait_for_running_prefetch()
-        wait.assert_called_once()
-        assert finished.is_set()
-        if action in ("retry", "cancel_then_retry"):
+            release.set()
+            worker.join(timeout=5.0)
+            assert finished.is_set()
             assert helper.num_pending(PREFETCH) == 1
             assert manager.has_context_prefetch(6)
-            if action == "cancel_then_retry":
-                helper._forward_ema = None
-                helper.begin_forward(may_capture=False)
-                assert not helper.run_one()
-                assert not manager.hold_running_prefetch()
-                assert helper.run_one()
-                helper.end_forward()
+            helper._forward_ema = None
+            helper.begin_forward(may_capture=False)
+            assert not helper.run_one()
+            assert not manager.hold_running_prefetch()
+            manager.impl._prefetch_reuse_to_gpu.side_effect = None
+            assert helper.run_one()
+            helper.end_forward()
         else:
+            with _release_when_waiting(helper, release) as wait:
+                if action == "hot_reload":
+                    manager.forward_hot_reload_keep_cache_support = lambda: None
+                    manager.impl.get_life_cycle_pool_group_indices.return_value = [0]
+                    manager.begin_forward_hot_reload_keep_cache()
+                else:
+                    manager.drain_host_helper_work()
+            wait.assert_called_once()
+            assert finished.is_set()
             assert manager._prefetches == {}
             assert manager._prefetch_blocks == 0
     finally:

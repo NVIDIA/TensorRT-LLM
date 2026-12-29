@@ -678,12 +678,21 @@ def test_nonforced_resume_protects_only_live_parallel_drafts() -> None:
     p.step(reqs, 100.02, 1, 2, None)
     assert not p.resumed_ids
     ex = executor_for_preemption(p, reqs, Mock())
-    v2 = SimpleNamespace(reserves_handoff_seat=False, max_num_requests=1)
+    v2 = SimpleNamespace(reserves_handoff_seat=False, max_num_requests=1, has_decode_turns=False)
     out = SchedulerOutput([], [], reqs[1:], [], [], 1)
     for mode in (SpeculativeDecodingMode.DFLASH, SpeculativeDecodingMode.DSPARK):
         ex.model_engine.spec_config = SimpleNamespace(spec_dec_mode=mode)
         PyExecutor._configure_decode_drafts(ex, v2)
         assert ex._retained_decode_ids(out, set()) == {1}
+        # A draft can also lose a turn when only the token budget binds.
+        v2.max_num_requests = 2
+        v2.has_decode_turns = True
+        PyExecutor._configure_decode_drafts(ex, v2)
+        assert ex._retained_decode_ids(out, set()) == {1}
+        v2.has_decode_turns = False
+        assert not ex._retained_decode_ids(out, set())
+        v2.max_num_requests = 1
+        PyExecutor._configure_decode_drafts(ex, v2)
         assert not p.paused_ids
         # A stale pause cannot stand in for the displaced resident.
         stale = request(3)

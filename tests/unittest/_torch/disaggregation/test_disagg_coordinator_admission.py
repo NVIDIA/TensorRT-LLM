@@ -22,6 +22,7 @@ from tensorrt_llm._torch.disaggregation.orchestration.admission import (
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import (
     transfer_window_bypass_eligible,
 )
+from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import ScheduledRequests
 from tensorrt_llm.bindings import LlmRequestState
 
 pytestmark = pytest.mark.cpu_only
@@ -413,6 +414,28 @@ def test_tp_admission_waits_for_every_non_adp_rank(tp_size: int, peer_admits: bo
         assert h.dist.calls == [("tp_allgather", [r.py_request_id for r in candidates[rank]])]
         dropped = [r for r in candidates[rank] if r.py_request_id not in expected]
         assert h.effects.reverted == ([dropped] if dropped else [])
+
+
+def test_mixed_csa2_peers_reject_different_forwards_before_receiving() -> None:
+    group = FakeDistGroup(world_size=2, tp_size=2)
+    ranks = [CoordinatorHarness(dist=group.rank(i), is_kv_manager_v2=True) for i in range(2)]
+    candidates = [[_candidate(1)] for _ in ranks]
+
+    def align(rank):
+        # Identical receive IDs and batch size, different context chunks.
+        batch = ScheduledRequests()
+        batch.context_requests_chunking.append(
+            TransferRequest(2, context_current_position=0, context_chunk_size=32 + rank * 32)
+        )
+        with pytest.raises(RuntimeError, match="CSA2"):
+            ranks[rank].coordinator.align_gen_admission_across_cp(
+                candidates[rank], forward_batch=batch
+            )
+
+    group.run(align)
+    for rank, h in enumerate(ranks):
+        assert len(h.dist.calls) == 1
+        assert h.effects.reverted == [candidates[rank]]
 
 
 def test_non_adp_admission_spans_both_tp_and_cp() -> None:

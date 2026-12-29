@@ -115,6 +115,12 @@ class BudgetTracker:
     # Immediate and deferred receives spend the same regular seats in a pass.
     regular_attempts: int | None = None
     prefetch_closed: bool = False
+    # Independent receivers can check local headroom. Lockstep workers
+    # use the same logical capacity before selecting the forward batch.
+    receiver_active: bool | None = None
+    local_prefills: RequestList | None = None
+    competing_prompts: RequestList | None = None
+    shared_send_tokens: int | None = 0
 
     def __init__(
         self,
@@ -936,6 +942,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                     "TLLM_DISAGG_GEN_PRIORITIZE_FIRST_TOKEN=1, which puts received requests first"
                 )
             else:
+                kv_cache_manager.validate_gen_handoff_seat()
                 self._gen_handoff_seat = True
                 self.max_num_requests -= 1
                 logger.info(
@@ -1174,6 +1181,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._gen_resumed_ids: frozenset[int] = frozenset()
         self._gen_preemption_enabled = False
         self._decode_turns: list[object] = []
+        self._remote_source_turn = False
+        self._shared_waiter: tuple[object, int] | None = None
+        self._mixed_waiters: set[object] | None = None
         self._hidden_decodes: frozenset[object] = frozenset()
         self.retry_paused_decode = False
 
@@ -1242,14 +1252,17 @@ class KVCacheV2Scheduler(RequestScheduler):
         share = remaining_budget // num_eligible_left // unit * unit
         return max(self._ctx_request_chunk_cap, share)
 
-    @staticmethod
     def _may_take_ctx_chunk(
-        req: LlmRequest, defer_remote_tail_context: bool, exclusive_remote_mode
+        self, req: LlmRequest, defer_remote_tail_context: bool, exclusive_remote_mode
     ) -> bool:
         """The pass-invariant phase 2 filters a request must clear to be offered a chunk."""
         remote_mode = getattr(req, "py_csa2_remote_tail_mode", None)
-        if defer_remote_tail_context and remote_mode is not None:
-            return False
+        if defer_remote_tail_context:
+            # Lockstep ranks only attempted the source. The received tail
+            # may already own the pages a blocked source needs.
+            return remote_mode is None or (
+                remote_mode == "destination" and not self.recover_lost_kv_per_rank
+            )
         return exclusive_remote_mode is None or remote_mode == exclusive_remote_mode
 
     @property
@@ -1768,9 +1781,45 @@ class KVCacheV2Scheduler(RequestScheduler):
     def set_transfer_held_requests(self, requests: RequestList) -> None:
         self._transfer_held_requests = requests
 
-    def set_hidden_decodes(self, lifetimes: frozenset[object]) -> None:
-        """Keep the turns of live decodes that LoRA cleanup excludes from the next pass."""
-        self._hidden_decodes = lifetimes
+    def filter_lora_cleanup(self, requests: RequestList, cancelled: set[int]) -> RequestList:
+        """Keep resident order across the first resume, even during adapter cleanup."""
+        visible = []
+        hidden = set()
+        contenders = []
+        sharing = self._gen_resumed_ids or self._decode_turns
+        for req in requests:
+            masked = req.lora_task_id is not None
+            if not masked:
+                visible.append(req)
+                if not sharing:
+                    continue
+            if (
+                not req.is_generation_in_progress_state
+                or req.is_generation_to_complete_state
+                or req.py_request_termination_requested
+                or (req.parent_request_id if req.is_child else req.py_request_id) in cancelled
+            ):
+                continue
+            if (
+                sharing
+                and req.state_value == self._generation_in_progress_state_value
+                and req.py_request_id not in self._gen_paused_ids
+            ):
+                contenders.append(req)
+            if masked:
+                key = getattr(req, "py_scheduler_lifetime", None)
+                if key is not None:
+                    hidden.add(key)
+        if len(contenders) > 1:
+            order = dict.fromkeys(self._decode_turns)
+            for req in contenders:
+                token = request_lifetime(req)
+                order[token] = None
+                if req.lora_task_id is not None:
+                    hidden.add(token)
+            self._decode_turns = list(order)
+        self._hidden_decodes = frozenset(hidden)
+        return visible
 
     def set_gen_paused_ids(
         self, request_ids: frozenset[int], resumed_ids: frozenset[int] = frozenset()
@@ -1838,6 +1887,10 @@ class KVCacheV2Scheduler(RequestScheduler):
             and not self._has_pending_connector_load(req)
         )
 
+    @property
+    def has_decode_turns(self) -> bool:
+        return bool(self._decode_turns)
+
     def note_decode_forward(self, requests: RequestList) -> None:
         """Advance a displaced decode's turn only on an actual dispatch."""
         self._lockstep_head = None
@@ -1865,7 +1918,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         if hidden and num_seats < 2:
             num_seats += sum(key in hidden for key in self._decode_turns)
         if num_seats < 2 or (
-            len(requests) == len(seats) <= self.max_num_requests
+            not hidden
+            and len(requests) == len(seats) <= self.max_num_requests
             and self._single_beam
             and self.peft_cache_manager is None
             and (
@@ -1917,12 +1971,118 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._lockstep_offset = (self._lockstep_offset + 1) % len(decodes)
         return decodes[self._lockstep_offset] if self._lockstep_offset else None
 
+    def _remote_chunk_holders(
+        self, requests: RequestList, source_pass: bool, budget: BudgetTracker, inflight: set[int]
+    ) -> tuple[bool, bool]:
+        """Protect the requests that competed with a mixed source, including after its send."""
+        has_receiver = resident = False
+        receiving_blocks = 0
+        block = self.kv_cache_manager.tokens_per_block
+        waiters = set() if source_pass else None
+        for req in requests:
+            state = req.state_value
+            if state == self._disagg_gen_init_state_value:
+                if waiters is not None:
+                    waiters.add(request_lifetime(req))
+                continue
+            if state == self._generation_in_progress_state_value:
+                resident = True
+            elif state not in (
+                self._context_init_state_value,
+                LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS.value,
+                LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE.value,
+            ):
+                continue
+            mode = req.py_csa2_remote_tail_mode
+            if mode == "destination":
+                has_receiver = True
+                if state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS.value:
+                    receiving_blocks += (req.prompt_len + block - 1) // block
+                else:
+                    resident = True
+            elif state == self._context_init_state_value:
+                if mode == "source":
+                    resident |= not req.is_first_context_chunk
+                    continue
+                if not source_pass and req.request_id in inflight:
+                    continue
+                if req.is_first_context_chunk:
+                    if waiters is not None:
+                        waiters.add(request_lifetime(req))
+                    continue
+                resident = True
+                if self.recover_lost_kv_per_rank:
+                    if budget.local_prefills is None:
+                        budget.local_prefills = []
+                    budget.local_prefills.append(req)
+        if source_pass:
+            self._mixed_waiters = waiters or None
+        if receiving_blocks and not resident and not self.recover_lost_kv_per_rank:
+            # The peer may need our send to finish its transfer. Allow a
+            # source only if its whole prefix fits alongside the receives.
+            capacity = self.kv_cache_manager.synced_gpu_blocks
+            budget.shared_send_tokens = (capacity - receiving_blocks) * block if capacity else None
+        return has_receiver, resident
+
+    def _receive_turn_before_source(
+        self, requests: RequestList, inflight: set[int]
+    ) -> LlmRequest | None:
+        """Give older receives a turn without interrupting a source mid-prefill."""
+        if self.recover_lost_kv_per_rank and self._stalled_schedules == 1:
+            # A received tail already owns its prompt. It may be the only
+            # runnable work when a source cannot allocate its next chunk.
+            for req in requests:
+                if (
+                    req.state_value == self._context_init_state_value
+                    and getattr(req, "py_csa2_remote_tail_mode", None) == "destination"
+                    and req.request_id not in inflight
+                ):
+                    cache = self.kv_cache_manager.kv_cache_map.get(req.py_request_id)
+                    if cache is not None and cache.capacity >= req.prompt_len:
+                        return req
+        if self.chunking_enabled and any(
+            req.state_value == self._context_init_state_value
+            and getattr(req, "py_csa2_remote_tail_mode", None) == "source"
+            and not req.is_first_context_chunk
+            and req.request_id not in inflight
+            for req in requests
+        ):
+            return None
+        waiting = None
+        for req in requests:
+            if req.request_id in inflight:
+                continue
+            if req.state_value == self._disagg_gen_init_state_value and waiting is None:
+                waiting = req
+            mode = getattr(req, "py_csa2_remote_tail_mode", None)
+            if req.state_value == self._context_init_state_value:
+                if mode == "source":
+                    break
+                if mode == "destination":
+                    waiting = req
+                    break
+            if (
+                mode == "destination"
+                and req.state_value == self._generation_in_progress_state_value
+            ):
+                return req
+        if waiting is not None:
+            # An active decoder can own the last page even with a full lower tier.
+            for req in requests:
+                if (
+                    req.state_value == self._generation_in_progress_state_value
+                    and req.request_id not in inflight
+                ):
+                    return req
+        return waiting
+
     def _schedule_loop(
         self,
         active_requests,
         inflight_request_ids,
         *,
         replay_refusals: RequestList | None = None,
+        attempted_init: LlmRequest | None = None,
         lockstep_retry: LlmRequest | None = None,
         transfer_held_requests=(),
         hidden_decodes: frozenset[object] = frozenset(),
@@ -1979,13 +2139,98 @@ class KVCacheV2Scheduler(RequestScheduler):
                 ),
                 None,
             )
-
-        retry_exclusive = exclusive_remote_mode is not None and self.remote_tail_phase is None
-        # Local INIT capacity can differ across peers. Decide whether to retry
-        # without the source before any INIT can claim pages or an adapter.
+        mixed_source = exclusive_remote_mode is not None and self.remote_tail_phase is None
+        retry_exclusive = mixed_source
+        if self._mixed_waiters and not mixed_source and not defer_remote_tail_context:
+            # A receive owns its prompt through transfer and replay. A quiet
+            # pass does not end that ownership, and new arrivals cannot extend it.
+            self._mixed_waiters.intersection_update(
+                request_lifetime(r)
+                for r in requests_list
+                if r.state_value != self._generation_in_progress_state_value
+            )
+        mixed_unreserved = (
+            (mixed_source or defer_remote_tail_context or bool(self._mixed_waiters))
+            and not self._guarantees_completion
+            and not self.kv_cache_manager._reserves_disagg_completion
+        )
+        if (
+            mixed_unreserved
+            and not self.recover_lost_kv_per_rank
+            and self._fits_shared_batch(requests_list)
+        ):
+            mixed_unreserved = False
+        # A source forward is exclusive. Choose any older receive before
+        # first-token and retry ordering can change the arrival order.
+        early_init = replay = None
+        competing_decode = False
+        shared_waiter = None
+        if mixed_source:
+            older = self._receive_turn_before_source(requests_list, inflight_request_ids)
+            if older is not None:
+                if not self.recover_lost_kv_per_rank:
+                    # Shared ranks alternate on common queue order alone.
+                    # Reserve a receive turn before any rank tries to allocate.
+                    key = (request_lifetime(older), older.state_value)
+                    if self._shared_waiter == key:
+                        self._shared_waiter = None
+                        exclusive_remote_mode = "destination"
+                        retry_exclusive = False
+                    else:
+                        shared_waiter = key
+                elif older.state_value == self._disagg_gen_init_state_value:
+                    early_init = older
+                elif older.state_value == self._context_init_state_value:
+                    if budget.can_fit_tokens(older.context_remaining_length):
+                        exclusive_remote_mode = "destination"
+                        replay = older
+                else:
+                    competing_decode = True
+        try_decode_first = competing_decode and not self._remote_source_turn
+        # On shared ranks choose the forward before spending any pages
+        # on receives. Independent workers can honor an earlier receive.
+        deferred_decodes: RequestList | None = (
+            []
+            if (exclusive_remote_mode == "source" and not try_decode_first) or replay is not None
+            else None
+        )
         deferred_inits: RequestList | None = None
-        if retry_exclusive:
+        has_receiver = resident = False
+        lockstep_drain = mixed_unreserved and not self.recover_lost_kv_per_rank
+        after_send = lockstep_drain and not mixed_source and not defer_remote_tail_context
+        if mixed_unreserved:
+            has_receiver, resident = self._remote_chunk_holders(
+                requests_list,
+                mixed_source or defer_remote_tail_context,
+                budget,
+                inflight_request_ids,
+            )
+            if self.recover_lost_kv_per_rank:
+                budget.receiver_active = has_receiver or resident
+        drain_residents = False
+        shared_init = None
+        if lockstep_drain:
+            # Pick the same request before any local allocation. Capping
+            # successful allocations instead can yield disjoint votes forever.
+            receivers = [
+                r
+                for r in requests_list
+                if r.state_value == self._disagg_gen_init_state_value
+                and r.request_id not in inflight_request_ids
+            ]
+            if receivers:
+                # One extra turn lets local prefills run even when none
+                # of the receives fits. An idle turn can still try the head.
+                turn = (self._sched_iter - 1) % (len(receivers) + 1)
+                shared_init = receivers[turn] if turn < len(receivers) else receivers[0]
+                drain_residents = after_send and (resident or has_receiver or turn < len(receivers))
+        if (
+            mixed_source
+            or lockstep_drain
+            or (defer_remote_tail_context and (not self.recover_lost_kv_per_rank or resident))
+        ):
             deferred_inits = []
+        if retry_exclusive:
             budget.kv_refusals = []
 
         # Victims follow arrival order. Eviction uses the scan cursor and its own order.
@@ -1998,7 +2243,6 @@ class KVCacheV2Scheduler(RequestScheduler):
             or rotate_decodes
             or self._decode_turns
             or self._gen_resumed_ids
-            or self._kv_retries
         ):
             requests_list = requests_list.copy()
 
@@ -2065,9 +2309,14 @@ class KVCacheV2Scheduler(RequestScheduler):
             for idx in range(len(requests_list) - 1, 0, -1):
                 if self._retry_blocked_decode(requests_list[idx], inflight_request_ids):
                     # Leave arrivals after the last live retry in place.
-                    requests_list[: idx + 1] = sorted(
-                        requests_list[: idx + 1], key=self._new_gen_init
-                    )
+                    for start in range(idx):
+                        if self._new_gen_init(requests_list[start]):
+                            if requests_list is stall_order:
+                                requests_list = requests_list.copy()
+                            requests_list[start : idx + 1] = sorted(
+                                requests_list[start : idx + 1], key=self._new_gen_init
+                            )
+                            break
                     break
 
         if self._gen_resumed_ids:
@@ -2196,12 +2445,18 @@ class KVCacheV2Scheduler(RequestScheduler):
             # Receives need KV and PEFT pages, but no forward slot or input tokens.
             if req_state_value == self._disagg_gen_init_state_value:
                 req_it += 1
-                if blocked and self._new_gen_init(req):
-                    continue
+                if blocked:
+                    if self._new_gen_init(req):
+                        continue
+                    if not self.recover_lost_kv_per_rank and deferred_inits is None:
+                        deferred_inits = []
                 if pause_gen_init:
                     gen_init_paused = True
-                elif deferred_inits is not None:
-                    deferred_inits.append(req)
+                elif req is attempted_init:
+                    continue
+                elif deferred_inits is not None and req is not early_init:
+                    if shared_init is None or req is shared_init:
+                        deferred_inits.append(req)
                 else:
                     action = self._admit_gen_init(
                         req, budget, disagg_candidates, disagg_gate, active_requests
@@ -2238,11 +2493,9 @@ class KVCacheV2Scheduler(RequestScheduler):
                 continue
 
             else:
-                if exclusive_remote_mode is not None:
-                    # Source-only batches harvest the preceding decode on CPU
-                    # without launching its next step. On resume, use the host
-                    # token count rather than the one-step-behind overlap path.
-                    self._clear_request_runtime_state(req)
+                if deferred_decodes is not None:
+                    # A fallback may still consume the previous GPU sample in this pass.
+                    deferred_decodes.append(req)
                     req_it += 1
                     continue
                 peft_pages = budget.peft_pages_needed(req)
@@ -2295,6 +2548,46 @@ class KVCacheV2Scheduler(RequestScheduler):
         # requests_list: phase 1 walks that list by index, pending_ctx is this
         # loop's own.
         all_pending_ctx = pending_ctx
+        # On fallback finish existing work before a received
+        # tail can turn into a decoder ahead of it. When a receive is
+        # waiting, at most one new prompt can claim the remaining pages.
+        drain_before_receive = (
+            defer_remote_tail_context and not self.kv_cache_manager.has_cache_tier_below_gpu
+        )
+        if drain_before_receive or (defer_remote_tail_context and lockstep_drain):
+            resident_ctx = [
+                req
+                for req in pending_ctx
+                if not req.is_first_context_chunk and req.py_csa2_remote_tail_mode is None
+            ]
+            if scheduled_gen or resident_ctx:
+                pending_ctx = resident_ctx
+                drain_before_receive = True
+            elif drain_before_receive and deferred_inits:
+                tails = [
+                    req for req in pending_ctx if req.py_csa2_remote_tail_mode == "destination"
+                ]
+                if tails and not self.recover_lost_kv_per_rank:
+                    pending_ctx = tails
+                else:
+                    budget.max_num_requests = 1
+        elif drain_residents:
+            pending_ctx = [
+                r
+                for r in pending_ctx
+                if not r.is_first_context_chunk or r.py_csa2_remote_tail_mode == "destination"
+            ]
+        if try_decode_first and scheduled_gen:
+            # Let the resident decoder release pages before a completed
+            # receive turns into another decoder ahead of it.
+            pending_ctx = []
+        if mixed_unreserved and (
+            has_receiver or disagg_candidates or (resident and not defer_remote_tail_context)
+        ):
+            budget.competing_prompts = scheduled_ctx
+        if replay is not None:
+            # The entire tail has to fit, even with context starvation shares enabled.
+            pending_ctx = [replay]
         if self._adp_prefill_hold:
             # Drop CONTEXT_INIT from Phase 2 while keeping ENCODER_INIT eligible.
             # Retain all_pending_ctx for deadlock recovery victim selection.
@@ -2338,6 +2631,8 @@ class KVCacheV2Scheduler(RequestScheduler):
             pending_ctx, demoted_ids, demotion = self._defer_long_context(pending_ctx)
             budget.demotion = demotion
 
+        source_reclaimed = False
+
         def preempt_for_pages(req: LlmRequest) -> bool:
             """Free pages for `req` by giving up one started request.
 
@@ -2351,9 +2646,17 @@ class KVCacheV2Scheduler(RequestScheduler):
             # Pages held by deferred closes (defer_context_only_release) come back first; `req`
             # retries next pass, as after a preemption. Releasing already-closed pages does not
             # evict any running request, so it still runs under GUARANTEED_NO_EVICT.
+            nonlocal source_reclaimed
             flush = getattr(self.kv_cache_manager, "flush_deferred_closes", None)
             if self._short_manager is self.kv_cache_manager and flush is not None and flush():
                 self._reclaimed_pages = True
+                # Preserve the source's retry without making a local close
+                # change the choice of forward on lockstep peers.
+                source_reclaimed = (
+                    retry_exclusive
+                    and self.recover_lost_kv_per_rank
+                    and exclusive_remote_mode == "source"
+                )
                 return True
             if self._guarantees_completion:
                 self._report_completion_shortfall(req, "its context chunk")
@@ -2628,9 +2931,11 @@ class KVCacheV2Scheduler(RequestScheduler):
                     uncount(req)
                     continue
                 remote_mode = getattr(req, "py_csa2_remote_tail_mode", None)
-                if defer_remote_tail_context and remote_mode is not None:
-                    continue
-                if exclusive_remote_mode is not None and remote_mode != exclusive_remote_mode:
+                if (
+                    defer_remote_tail_context or exclusive_remote_mode is not None
+                ) and not self._may_take_ctx_chunk(
+                    req, defer_remote_tail_context, exclusive_remote_mode
+                ):
                     continue
                 if eligible_left is not None:
                     self._ctx_chunk_cap_this_pass = self._ctx_chunk_cap_for_share(
@@ -2647,6 +2952,16 @@ class KVCacheV2Scheduler(RequestScheduler):
                     scheduled_ctx
                     and remote_mode != scheduled_remote_mode
                     and (remote_mode == "source" or scheduled_remote_mode == "source")
+                ):
+                    continue
+                # A new partial send can keep the receive waiting on every pass.
+                if (
+                    deferred_inits
+                    and scheduled_remote_mode == "source"
+                    and req.is_first_context_chunk
+                    and self._chunk_exceeds_limits(
+                        req, budget, token_cap, req.context_remaining_length
+                    )
                 ):
                     continue
                 # Probe context requests before peft_pages_needed and before
@@ -2781,7 +3096,9 @@ class KVCacheV2Scheduler(RequestScheduler):
             # A decoder-batching hold defers a request by one pass on purpose.
             or self._ctx_decoder_held
         )
-        if retry_exclusive and not phase_progress:
+        # A receive already owns its allocation and transfer budget. Keep
+        # that pass, and never charge a declined offer twice on fallback.
+        if retry_exclusive and not (phase_progress or disagg_candidates or source_reclaimed):
             # A non-ADP replay that cannot acquire KV must let decode release
             # pages. Retry admission without replay; keep its forward isolated.
             # Pass every active request so the retry keeps the PEFT claims of
@@ -2790,6 +3107,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 active_requests,
                 inflight_request_ids,
                 replay_refusals=budget.kv_refusals,
+                attempted_init=early_init,
                 lockstep_retry=lockstep_retry,
                 transfer_held_requests=transfer_held_requests,
                 hidden_decodes=hidden_decodes,
@@ -2797,10 +3115,44 @@ class KVCacheV2Scheduler(RequestScheduler):
                 pending_multistep_request_id=pending_multistep_request_id,
             )
 
+        # Only an actual forward with both sides in contention passes the turn.
+        if shared_waiter is not None and scheduled_remote_mode == "source":
+            self._shared_waiter = shared_waiter
+        if competing_decode and (scheduled_gen or scheduled_remote_mode == "source"):
+            self._remote_source_turn = bool(scheduled_gen)
+
+        # A committed source pass harvests these decodes on the host.
+        if deferred_decodes:
+            for req in deferred_decodes:
+                self._clear_request_runtime_state(req)
+
         # Only the selected pass can consume a release pause.
         self._gen_init_paused = gen_init_paused
-        if deferred_inits:
+        if deferred_inits and not source_reclaimed:
+            # After a failed grow, a lockstep holder must not spend a page
+            # before the peers select their forward. An idle pass still lets
+            # that holder finish the receive rather than time out behind the grow.
+            wait_for_idle = (
+                drain_before_receive
+                or competing_decode
+                or after_send
+                or has_receiver
+                or (
+                    scheduled_remote_mode == "source"
+                    and has_chunking
+                    and (mixed_unreserved or deferred_decodes)
+                )
+                or exclusive_remote_mode == "destination"
+                or (blocked and not self.recover_lost_kv_per_rank)
+            )
+            receiving = after_send and has_receiver and not resident
             for req in deferred_inits:
+                if wait_for_idle and (
+                    scheduled_gen or scheduled_ctx or scheduled_encoder or receiving
+                ):
+                    break
+                if blocked and self._new_gen_init(req):
+                    continue
                 action = self._admit_gen_init(
                     req, budget, disagg_candidates, disagg_gate, active_requests
                 )
@@ -2870,8 +3222,23 @@ class KVCacheV2Scheduler(RequestScheduler):
                     blocked.pop(req.py_request_id, None)
         if self.recover_lost_kv_per_rank and (blocked or self._kv_retries):
             retries = dict(blocked.values())
-            for key in hidden_decodes:
-                if key in self._kv_retries:
+            if self._kv_retries:
+                # Missing a turn does not settle a previous KV refusal.
+                settled = {
+                    req.py_request_id
+                    for group in (scheduled_gen, evicted, recompute_paused, self._failed_requests)
+                    for req in group
+                }
+                for req in requests_list:
+                    key = getattr(req, "py_scheduler_lifetime", None)
+                    if (
+                        key in self._kv_retries
+                        and req.py_request_id not in settled
+                        and req.is_generation_in_progress_state
+                        and not req.is_generation_to_complete_state
+                    ):
+                        retries.setdefault(key, self._kv_retries[key])
+                for key in self._kv_retries.keys() & hidden_decodes:
                     retries[key] = self._kv_retries[key]
             self._kv_retries = retries
         return (
@@ -3075,6 +3442,46 @@ class KVCacheV2Scheduler(RequestScheduler):
         growing = [*demotion.holders.values(), req]
         if not all(r.is_context_only_request for r in growing):
             return False
+        return self._context_prompts_fit(growing)
+
+    def _fits_shared_batch(self, requests: RequestList) -> bool:
+        """Estimate mixed pressure from common inputs, never rank-local free pages."""
+        block = self.kv_cache_manager.tokens_per_block
+        remaining = self.kv_cache_manager.synced_gpu_blocks
+        if remaining <= 0:
+            return False
+        for req in requests:
+            if req.py_csa2_remote_tail_mode == "source":
+                end = req.context_current_position + req.context_remaining_length
+            else:
+                end = req.prompt_len + req.max_new_tokens
+            remaining -= (end + block - 1) // block
+            if remaining < 0:
+                return False
+        return True
+
+    def _would_block_receiver(self, req: LlmRequest, budget: BudgetTracker) -> bool:
+        """Keep room for a receiver before opening a competing prefill."""
+        if not req.is_first_context_chunk:
+            return False
+        mode = req.py_csa2_remote_tail_mode
+        if mode == "destination" or (
+            mode == "source" and req.context_chunk_size >= req.context_remaining_length
+        ):
+            return False
+        assert budget.competing_prompts is not None
+        if not self.recover_lost_kv_per_rank:
+            if mode == "source" and not budget.competing_prompts:
+                limit = budget.shared_send_tokens
+                return limit is not None and req.context_remaining_length > limit
+            return True
+        if self._context_prompts_fit([*budget.competing_prompts, req]):
+            return False
+        if budget.kv_refusals is not None:
+            budget.kv_refusals.append(req)
+        return True
+
+    def _context_prompts_fit(self, growing: RequestList) -> bool:
         if not self.kv_cache_manager.can_fit_context_prompts(growing):
             return False
         draft = self.draft_kv_cache_manager
@@ -3708,7 +4115,16 @@ class KVCacheV2Scheduler(RequestScheduler):
         holders = {demotion.domain(r): r for r in reversed(demotion.holders.values())}
         seats = budget.max_num_requests - budget.num_requests
         start = 0
+        remaining = budget.remaining_tokens
         for pos, req in enumerate(pending):
+            if (
+                req.state_value == self._encoder_init_state_value
+                and remaining is not None
+                and not self._swa_scratch_reuse
+                and req.lora_task_id is None
+                and req.encoder_output_len <= remaining
+            ):
+                remaining -= req.encoder_output_len
             if req.state_value != self._context_init_state_value or not req.is_first_context_chunk:
                 continue
             since = req.py_ctx_sched_since_iter
@@ -3720,9 +4136,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 continue
             if self.kv_cache_manager.completion_admission_blocked(req):
                 continue
-            if pos < seats and demotion.can_finish(
-                req, budget.remaining_tokens, self._context_chunk_limit()
-            ):
+            if pos < seats and demotion.can_finish(req, remaining, self._context_chunk_limit()):
                 # Keep earlier finishers ahead of a borrowed turn. Later
                 # arrivals cannot consume the blocked waiter's whole budget.
                 start = pos + 1
@@ -3904,6 +4318,18 @@ class KVCacheV2Scheduler(RequestScheduler):
             # small to run a chunk.
             uncached = self._uncached_tokens(req, local_only=True)
             share = max(0, min(uncached, cap, left))
+            # A capped continuation may not reach its draft-bearing final chunk.
+            if (
+                self._ctx_req_chunk_cap_active
+                and not req.is_first_context_chunk
+                and self.chunking_policy != ContextChunkingPolicy.FORCE_CHUNK
+                and not isinstance(getattr(req, "py_multimodal_data", None), dict)
+                and self._ctx_chunk_cap_applies(req)
+                and self.kv_cache_manager.context_replay_tokens(req) is None
+            ):
+                limit = self._context_chunk_limit()
+                if limit is not None:
+                    share = min(share, limit)
             if share < uncached:
                 share = share // unit * unit
             if (
@@ -3947,7 +4373,20 @@ class KVCacheV2Scheduler(RequestScheduler):
                 # The final chunk also pays for the draft. Leave the budget
                 # available to the next waiter if this chunk cannot fit.
                 charge = share + get_draft_token_length(req)
-                share = charge if charge <= left else 0
+                if charge <= left:
+                    share = charge
+                elif (
+                    req.is_first_context_chunk
+                    and self._joint_draft_manager is not None
+                    and self._reuse_probes.get(req.py_request_id)
+                    and self.max_num_tokens is not None
+                    and charge <= self.max_num_tokens
+                ):
+                    # A shallower common match may leave a non-final chunk.
+                    # Admission still enforces the actual draft charge.
+                    share = share // unit * unit
+                else:
+                    share = 0
             shares.append(share)
             left -= share
         return shares
@@ -4153,6 +4592,13 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._num_gen_init_transfer_budget_holds += 1
             action = ScheduleAction.SKIP
         else:
+            if (
+                budget.receiver_active is not None
+                and (budget.receiver_active or candidates)
+                and self._new_gen_init(req)
+                and not self._context_prompts_fit([*(budget.local_prefills or ()), req])
+            ):
+                return ScheduleAction.SKIP
             if budget.regular_attempts == 0:
                 if budget.prefetch_closed:
                     return ScheduleAction.SKIP
@@ -4643,6 +5089,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         req.context_chunk_size = context_tokens
         if self._defer_for_completion_headroom(req):
             return ScheduleAction.SKIP, 0, False
+        if budget.competing_prompts is not None and self._would_block_receiver(req, budget):
+            return ScheduleAction.SKIP, 0, False
         if not self._try_allocate_context(req, context_tokens + draft_len):
             if budget.kv_refusals is not None:
                 budget.kv_refusals.append(req)
@@ -4666,6 +5114,25 @@ class KVCacheV2Scheduler(RequestScheduler):
         if not self._ctx_req_chunk_cap_active:
             return None
         return max(self._ctx_req_chunk_cap, self.chunk_unit_size)
+
+    def _chunk_exceeds_limits(
+        self,
+        req: LlmRequest,
+        budget: BudgetTracker,
+        token_cap: int | None,
+        chunk: int,
+        replay: int = 0,
+    ) -> bool:
+        """Replay consumes the batch budget, but only new tokens count toward chunk caps."""
+        if not budget.can_fit_tokens(chunk + replay) or (
+            token_cap is not None and token_cap < chunk + replay
+        ):
+            return True
+        limit = self._context_chunk_limit()
+        cap = self._ctx_chunk_cap_this_pass
+        return (
+            (limit is not None and limit < chunk) or (cap is not None and cap < chunk)
+        ) and self._ctx_chunk_cap_applies(req)
 
     def _cost_pass_for(
         self, req: Optional[LlmRequest], budget: BudgetTracker
@@ -5040,6 +5507,9 @@ class KVCacheV2Scheduler(RequestScheduler):
             # Last-chunk draft tokens must not consume a later reservation.
             return ScheduleAction.SKIP, 0, False
 
+        if budget.competing_prompts is not None and self._would_block_receiver(req, budget):
+            return ScheduleAction.SKIP, 0, False
+
         # V2 resizes KV cache directly in the scheduler, so include
         # draft tokens for last chunk.
         if not self._try_allocate_context(req, resize_tokens):
@@ -5051,11 +5521,11 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._oop_gate_fail_kind = "alloc"
             if self._oop_gate_track:
                 self._oop_gate_failed_cost = (cost_position, cost_cap) if cost_cap is not None else None
-                # A snapshot row lets a forced chunk include the prompt tail.
-                # Track its exact limits since the row can disappear next step.
+                # A forced cut depends on the next checkpoint and any
+                # available snapshot row, independently of the fair share.
                 self._oop_gate_failed_grow = (
                     (max(budget_chunk_size, fill_alloc_tokens), replay_tokens)
-                    if inforward_point is None
+                    if not force_chunk
                     else None
                 )
             return ScheduleAction.SKIP, 0, False
@@ -6745,20 +7215,6 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._inforward_snapshot_rows_left > 0,
         )
 
-    def _oop_gate_smaller_grow(
-        self, req: LlmRequest, budget: BudgetTracker, token_cap: int | None, grow: tuple[int, int]
-    ) -> bool:
-        chunk, replay = grow
-        if not budget.can_fit_tokens(chunk + replay) or (
-            token_cap is not None and token_cap < chunk + replay
-        ):
-            return True
-        limit = self._context_chunk_limit()
-        cap = self._ctx_chunk_cap_this_pass
-        return (
-            (limit is not None and limit < chunk) or (cap is not None and cap < chunk)
-        ) and self._ctx_chunk_cap_applies(req)
-
     def _oop_gate_check(
         self,
         req: LlmRequest,
@@ -6783,7 +7239,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             reason = "cap"
         elif limits is not None and self._oop_gate_limits(budget, token_cap) != limits:
             reason = "chunk"
-        elif grow is not None and self._oop_gate_smaller_grow(req, budget, token_cap, grow):
+        elif grow is not None and self._chunk_exceeds_limits(req, budget, token_cap, *grow):
             reason = "chunk"
         elif cost is not None and self._ctx_cost_chunk_cap(
             req, budget, token_cap, position=cost[0]

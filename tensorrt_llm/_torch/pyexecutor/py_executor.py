@@ -2057,6 +2057,16 @@ class PyExecutor:
                 and getattr(self.llm_args,
                             "enable_speculative_beam_history_d2h", False)):
             self._beam_relay_stream = torch.cuda.Stream()
+        # Mixed CSA2 peers can independently select a source replay or
+        # ordinary work. All ranks must use the same admission vote format,
+        # including a peer with an empty local batch.
+        backbone = getattr(self.model_engine.model, "model", None)
+        self._check_csa2_schedule = (
+            self._is_kv_manager_v2 and self.kv_cache_transceiver is not None
+            and not self.enable_attention_dp and self.dist.pp_size == 1
+            and self.dist.tp_size > 1
+            and getattr(backbone, "disagg_remote_tail_replay", False)
+            and not getattr(backbone, "disagg_context_only", False))
         # Debug: compare each aggregated helix CP rank's schedule every
         # iteration; see _check_helix_schedule_consistency.
         check_requested = os.environ.get("TLLM_HELIX_AGG_CHECK_SCHEDULE",
@@ -4115,6 +4125,7 @@ class PyExecutor:
         self.scheduler = None
         self._record_completed_prefills = None
         self._note_decode_forward = None
+        self._draft_owner = None
         self.kv_cache_manager = None
         self.draft_kv_cache_manager = None
         self.kv_cache_transceiver = None
@@ -8472,9 +8483,16 @@ class PyExecutor:
             # receive_gen_init enters the gen transfer status collective only
             # on ranks that admitted something. All CP peers, and TP peers
             # without attention DP, must start the same receives.
-            admitted_disagg_gen_init_requests = (
-                self.disagg.align_gen_admission_across_cp(
-                    admitted_disagg_gen_init_requests))
+            if getattr(self, "_check_csa2_schedule",
+                       False) and not self.disagg.skips_gen_sync:
+                admitted_disagg_gen_init_requests = (
+                    self.disagg.align_gen_admission_across_cp(
+                        admitted_disagg_gen_init_requests,
+                        forward_batch=scheduled_batch))
+            else:
+                admitted_disagg_gen_init_requests = (
+                    self.disagg.align_gen_admission_across_cp(
+                        admitted_disagg_gen_init_requests))
             # Prepare KV cache manager resources only for requests admitted
             # into the transfer window this iteration.
             if self._postlaunch_genprep and self._postlaunch_in_loop:
@@ -14361,14 +14379,13 @@ class PyExecutor:
 
     def _configure_decode_drafts(self,
                                  v2: Optional[KVCacheV2Scheduler]) -> None:
-        # A KV retry can displace a running decode whenever admission exceeds
-        # forward capacity. Only count the extra seats enabled on this worker.
+        # Slot-owning drafts must outlive both request and token budget turns.
         spec = self.model_engine.spec_config
-        self._draft_forward_capacity: int | None = None
+        self._draft_owner: Optional[KVCacheV2Scheduler] = None
         self._retain_displaced_drafts = False
         if (v2 is not None and spec is not None and
             (spec.spec_dec_mode.is_dflash() or spec.spec_dec_mode.is_dspark())):
-            self._draft_forward_capacity = v2.max_num_requests
+            self._draft_owner = v2
             self._retain_displaced_drafts = (
                 v2.reserves_handoff_seat
                 or self.disagg_gen_prefetch_requests > 0)
@@ -14386,10 +14403,11 @@ class PyExecutor:
         previous = self._kv_blocked_drafts
         # An early resume can exceed the forward limit even without a
         # transfer seat. A later transfer can displace that decode again.
-        capacity = self._draft_forward_capacity
+        owner = self._draft_owner
         track_missed = self._retain_displaced_drafts or (
-            policy is not None and capacity is not None
-            and len(self.active_requests) > capacity)
+            policy is not None and owner is not None and
+            (len(self.active_requests) > owner.max_num_requests
+             or owner.has_decode_turns))
         if not (output.kv_blocked_ids or previous or forced):
             if not track_missed:
                 return paused
@@ -14490,23 +14508,14 @@ class PyExecutor:
             # or until a queued terminal response is flushed. Keep LoRA admission
             # closed until normal cleanup; non-PEFT work can still progress.
             if self._is_kv_manager_v2:
-                cancel_ids = set(self.canceled_req_ids)
-                hidden = frozenset(
-                    request_lifetime(r) for r in scheduling_requests
-                    if r.lora_task_id is not None
-                    and r.is_generation_in_progress_state
-                    and not r.is_generation_to_complete_state
-                    and not r.py_request_termination_requested and (
-                        r.parent_request_id if r.is_child else r.py_request_id
-                    ) not in cancel_ids)
-                if hidden:
-                    scheduler = cast(KVCacheV2Scheduler,
-                                     get_llm_scheduler(self.scheduler))
-                    scheduler.set_hidden_decodes(hidden)
-            scheduling_requests = [
-                request for request in scheduling_requests
-                if request.lora_task_id is None
-            ]
+                scheduler = cast(KVCacheV2Scheduler,
+                                 get_llm_scheduler(self.scheduler))
+                scheduling_requests = scheduler.filter_lora_cleanup(
+                    scheduling_requests, set(self.canceled_req_ids))
+            else:
+                scheduling_requests = [
+                    r for r in scheduling_requests if r.lora_task_id is None
+                ]
         batcher = self.ctx_decoder_batcher
         prefill_sync = self.adp_prefill_sync
         adp_cadence_active = False

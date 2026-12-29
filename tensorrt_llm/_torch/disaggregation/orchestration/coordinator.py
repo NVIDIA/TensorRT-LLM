@@ -652,7 +652,9 @@ class DisaggTransferCoordinator:
                     for request in deferred_requests:
                         disagg_diagnostics.emit_kv_rollback(request, dist=self._dist, reason=reason)
 
-    def _align_gen_requests(self, requests: List[LlmRequest]) -> List[LlmRequest]:
+    def _align_gen_requests(
+        self, requests: List[LlmRequest], forward_batch: Optional["ScheduledRequests"]
+    ) -> List[LlmRequest]:
         """Intersect request IDs over the ranks sharing a generation batch."""
         if not self._enable_attention_dp and self._dist.tp_size > 1:
             gather = (
@@ -663,8 +665,29 @@ class DisaggTransferCoordinator:
         else:
             return requests
         local_ids = [request.py_request_id for request in requests]
+        if forward_batch is None:
+            admissions = gather(local_ids, small_payload=True)
+        else:
+            # Reuse the receive vote. A source replay may fit on just one
+            # peer even when all peers agree on the receive IDs.
+            signature = (
+                tuple(
+                    (r.py_request_id, r.context_current_position, r.context_chunk_size)
+                    for r in forward_batch.context_requests
+                ),
+                tuple(r.py_request_id for r in forward_batch.generation_requests),
+                tuple(r.py_request_id for r in forward_batch.encoder_requests),
+            )
+            votes = gather((local_ids, signature), small_payload=True)
+            if any(peer != signature for _, peer in votes):
+                self.revert_deferred_gen_init(requests, [], reason="tp_reconciliation")
+                raise RuntimeError(
+                    "CSA2 peers disagree on the forward batch before KV handoff "
+                    f"(context, generation, encoder by rank): {[sig for _, sig in votes]}"
+                )
+            admissions = (ids for ids, _ in votes)
         common_ids = set(local_ids)
-        for peer_ids in gather(local_ids, small_payload=True):
+        for peer_ids in admissions:
             common_ids.intersection_update(peer_ids)
         return [request for request in requests if request.py_request_id in common_ids]
 
@@ -681,7 +704,9 @@ class DisaggTransferCoordinator:
             )
 
     @nvtx_range("align_gen_admission_across_cp")
-    def align_gen_admission_across_cp(self, admitted: List[LlmRequest]) -> List[LlmRequest]:
+    def align_gen_admission_across_cp(
+        self, admitted: List[LlmRequest], *, forward_batch: Optional["ScheduledRequests"] = None
+    ) -> List[LlmRequest]:
         """Align GEN admission over CP and, without attention DP, TP as well.
 
         Every scheduling rank must enter, including ranks admitting nothing:
@@ -692,7 +717,7 @@ class DisaggTransferCoordinator:
         if self._skip_gen_sync:
             self._check_gen_admission(admitted)
             return admitted
-        aligned = self._align_gen_requests(admitted)
+        aligned = self._align_gen_requests(admitted, forward_batch)
         reason = (
             "tp_reconciliation"
             if not self._enable_attention_dp and self._dist.tp_size > 1
@@ -2171,7 +2196,9 @@ class NoopDisaggCoordinator(DisaggTransferCoordinator):
     ) -> None:
         return None
 
-    def align_gen_admission_across_cp(self, admitted: List[LlmRequest]) -> List[LlmRequest]:
+    def align_gen_admission_across_cp(
+        self, admitted: List[LlmRequest], *, forward_batch: Optional["ScheduledRequests"] = None
+    ) -> List[LlmRequest]:
         return admitted
 
     @property

@@ -580,6 +580,7 @@ def make_kv_cache_manager(
     mgr.num_free_gpu_blocks.return_value = 1024
     mgr._kv_alloc_extra_tokens = 0
     mgr._reserves_disagg_completion = False
+    mgr.synced_gpu_blocks = 0
     # Real scalars, not auto-created Mocks: tests bind the real
     # prepare_context/_prepare_connector_prefix_reservation onto this mock,
     # and both feed _spec_recompute_tail/is_draft into the reuse-claim cap.
@@ -1549,6 +1550,61 @@ class TestInflightPrefixWait:
                 assert not sched.schedule_request([owner, waiter], {0}).context_requests
             assert sched.schedule_request([owner, waiter], {0}).context_requests == [waiter]
 
+    @pytest.mark.parametrize("work", ["decode", "continuation", "prefill"])
+    def test_source_fallback_agrees_on_forward_before_aligning_receives(self, work):
+        def schedule(free_pages):
+            def claim(pages):
+                nonlocal free_pages
+                if pages > free_pages:
+                    return False
+                free_pages -= pages
+                return True
+
+            mgr = make_kv_cache_manager(
+                tokens_per_block=32,
+                has_cache_tier_below_gpu=False,
+                resize_context_fn=lambda req, n: claim(n // 32),
+                prepare_disagg_gen_init_fn=lambda req: claim(2),
+                try_allocate_generation_fn=lambda req: claim(1),
+            )
+            mgr.has_remote_cache_level = False
+            sched = make_scheduler(
+                mgr, recover_lost_kv_per_rank=False, enable_recompute_pause=False
+            )
+            source = make_ctx_request(1, 128)
+            source.py_csa2_remote_tail_mode = "source"
+            init = make_disagg_request(3, context_remaining_length=64, prompt_len=64)
+            ordinary = make_gen_request(2) if work == "decode" else make_ctx_request(2, 32)
+            ordinary.py_batch_idx = 7
+            other = make_ctx_request(4, 32)
+            pending = [source, init, ordinary, other]
+            if work == "continuation":
+                ordinary.is_first_context_chunk = False
+                ordinary.context_current_position = 32
+                ordinary.prompt_len = 64
+                pending = [source, init, other, ordinary]
+            out = sched.schedule_request(pending, set())
+            # Neither rank starts a receive beside a forward in the GPU-only
+            # fallback. Both can receive once that forward releases its page.
+            assert not out.fitting_disagg_gen_init_requests
+            free_pages += 1
+            resumed = sched.schedule_request([source, init], set())
+            assert resumed.fitting_disagg_gen_init_requests == [init]
+            return out
+
+        # Both peers refuse the four-page source.
+        peers = [schedule(n) for n in (2, 3)]
+        for out in peers:
+            if work == "decode":
+                # The previous sample is still on the device in this iteration.
+                assert [(r.request_id, r.py_batch_idx) for r in out.generation_requests] == [(2, 7)]
+                assert not out.context_requests
+            else:
+                assert [(r.request_id, r.context_chunk_size) for r in out.context_requests] == [
+                    (2, 32)
+                ]
+                assert not out.generation_requests
+
     def test_source_refusal_replans_only_ordinary_prefix_waiters(self):
         mgr = self.make_manager(resize_context_fn=lambda req, n: req.py_request_id != 0)
         sched = make_scheduler(
@@ -1628,6 +1684,30 @@ class TestInflightPrefixWait:
             128,
         ]
 
+    def test_forced_chunk_retry_uses_hard_limits(self):
+        mgr = make_kv_cache_manager(tokens_per_block=32, resize_context_fn=lambda req, n: n <= 256)
+        mgr.impl.cache_tier_list = [0]
+        mgr.impl.get_storage_statistics.return_value = [Mock(available=0, evictable=0)]
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=1024,
+            ctx_chunk_config=(ContextChunkingPolicy.FORCE_CHUNK, 256),
+            ctx_oop_retry_gate=True,
+            enable_recompute_pause=False,
+        )
+        sched._ctx_request_chunk_cap = 512
+        first, second = make_ctx_request(0, 1024), make_ctx_request(1, 512)
+        first.expect_snapshot_points = [768]
+        for _ in range(2):
+            assert not sched.schedule_request([first, second], set()).context_requests
+        first.expect_snapshot_points = [256, 768]
+        sched.max_num_tokens -= 1
+        assert sched.schedule_request([first, second], set()).context_requests == [first]
+        assert [c.args[1] for c in mgr.resize_context.call_args_list if c.args[0] is first] == [
+            768,
+            256,
+        ]
+
     def test_full_pool_retries_a_shorter_chunk_when_decode_takes_the_snapshot_row(self):
         mgr = make_kv_cache_manager(tokens_per_block=32, resize_context_fn=lambda req, n: n <= 512)
         mgr.impl.cache_tier_list = [0]
@@ -1650,6 +1730,247 @@ class TestInflightPrefixWait:
         batch = sched.schedule_request([req, make_gen_request(1)], set())
         assert batch.context_requests == [req]
         assert [c.args[1] for c in mgr.resize_context.call_args_list] == [528, 512]
+
+    def test_older_receive_can_finish_under_continuous_source_load(self):
+        def claim(req):
+            nonlocal available
+            if not available:
+                return False
+            available = False
+            return True
+
+        mgr = make_kv_cache_manager(
+            tokens_per_block=128,
+            has_cache_tier_below_gpu=False,
+            prepare_disagg_gen_init_fn=claim,
+            resize_context_fn=lambda req, n: n <= 140 or claim(req),
+        )
+        sched = make_scheduler(
+            mgr, max_num_tokens=256, ctx_chunk_config=(None, 128), enable_recompute_pause=False
+        )
+        init = make_disagg_request(1, context_remaining_length=192, prompt_len=192)
+        init.py_csa2_remote_tail_mode = "destination"
+        source = make_ctx_request(2, 192, prompt_len=332)
+        source.py_csa2_remote_tail_mode = "source"
+        available = True
+        out = sched.schedule_request([init, source], set())
+        assert out.fitting_disagg_gen_init_requests == [init]
+        assert not out.context_requests
+        mgr.prepare_disagg_gen_init.assert_called_once_with(init)
+        # A smaller source fits alongside the received pages, but its
+        # forward is exclusive. The complete destination tail needs a turn.
+        small = make_ctx_request(3, 128, prompt_len=268)
+        small.py_csa2_remote_tail_mode = "source"
+        replay = make_ctx_request(1, 140, prompt_len=192)
+        replay.py_csa2_remote_tail_mode = "destination"
+        replay.context_current_position = 52
+        out = sched.schedule_request([replay, small], set())
+        assert out.context_requests == [replay]
+        assert replay.context_chunk_size == 140
+        assert sched.schedule_request([small], set()).context_requests == [small]
+
+        # An uncontested poll must not consume the other side's turn.
+        decode = make_gen_request(1)
+        decode.py_csa2_remote_tail_mode = "destination"
+        both = [decode, small]
+        assert sched.schedule_request(both, set()).generation_requests == [decode]
+        assert sched.schedule_request(both, {1}).context_requests == [small]
+        assert sched.schedule_request(both, set()).context_requests == [small]
+        assert sched.schedule_request(both, set()).generation_requests == [decode]
+
+        # The next source needs two chunks. Even on its turn it must
+        # not pin the last pages that the receiver needs to finish.
+        large = make_ctx_request(4, 384, prompt_len=524, is_last_context_chunk=False)
+        large.py_csa2_remote_tail_mode = "source"
+        available = True
+        mgr.can_fit_context_prompts.return_value = False
+        assert sched.schedule_request([decode, large], set()).generation_requests == [decode]
+        mgr.can_fit_context_prompts.assert_called_once_with([large])
+        # The same worker must be able to send while waiting for its own receive.
+        init.state_value = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS.value
+        mgr.can_fit_context_prompts.return_value = True
+        assert sched.schedule_request([init, large], set()).context_requests == [large]
+        assert large.context_chunk_size == 256
+
+        # An older INIT can now fit, but must not displace the last chunk.
+        init = make_disagg_request(5, context_remaining_length=192, prompt_len=192)
+        large.is_first_context_chunk = False
+        large.is_last_context_chunk = True
+        large.context_current_position = 256
+        large.context_remaining_length = 128
+        mgr.resize_context.side_effect = lambda req, n: claim(req)
+        available = True
+        assert sched.schedule_request([init, large], set()).context_requests == [large]
+        available = True
+        assert sched.schedule_request([init], set()).fitting_disagg_gen_init_requests == [init]
+
+    @pytest.mark.parametrize("cap", [128, 256])
+    def test_pending_receive_prevents_another_partial_send(self, cap):
+        mgr = make_kv_cache_manager(tokens_per_block=128)
+        mgr.has_remote_cache_level = False
+        mgr.synced_gpu_blocks = 200
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=384,
+            ctx_chunk_config=(None, 128),
+            context_chunk_cap=ContextChunkCapConfig(
+                max_tokens_per_request=cap, min_waiting_requests=0
+            ),
+            recover_lost_kv_per_rank=False,
+            enable_recompute_pause=False,
+        )
+        decode = make_gen_request(1)
+        decode.prompt_len, decode.max_new_tokens = 100, 4
+        finishing = make_ctx_request(2, 128, prompt_len=396, is_first_context_chunk=False)
+        finishing.context_current_position = 128
+        init = make_disagg_request(3, 192)
+        init.max_new_tokens = 4
+        incoming = make_ctx_request(4, 256, prompt_len=396, is_last_context_chunk=cap == 256)
+        decode.py_csa2_remote_tail_mode = init.py_csa2_remote_tail_mode = "destination"
+        finishing.py_csa2_remote_tail_mode = incoming.py_csa2_remote_tail_mode = "source"
+
+        # The batch has 256 tokens left, but a capped send would keep the receiver waiting.
+        out = sched.schedule_request([decode, finishing, init, incoming], set())
+        assert out.fitting_disagg_gen_init_requests == [init]
+        assert out.context_requests == ([finishing] if cap == 128 else [finishing, incoming])
+
+    def test_mixed_receive_keeps_room_for_the_resident_decode(self):
+        mgr = make_kv_cache_manager(tokens_per_block=128, has_cache_tier_below_gpu=True)
+        sched = make_scheduler(
+            mgr, max_num_tokens=256, ctx_chunk_config=(None, 128), enable_recompute_pause=False
+        )
+        tail = make_ctx_request(1, 140, prompt_len=384)
+        tail.py_csa2_remote_tail_mode = "destination"
+        tail.context_current_position = 244
+        decode = make_gen_request(2)
+        decode.py_csa2_remote_tail_mode = "destination"
+        source = make_ctx_request(3, 128, prompt_len=268)
+        source.py_csa2_remote_tail_mode = "source"
+        later = make_disagg_request(4, context_remaining_length=512, prompt_len=512)
+        later.py_csa2_remote_tail_mode = "destination"
+        # Replaying the tail first would put its growth ahead of the
+        # resident decoder, which can finish without another page.
+        out = sched.schedule_request([tail, decode, source, later], set())
+        assert out.generation_requests == [decode]
+        assert not out.context_requests and not out.fitting_disagg_gen_init_requests
+        mgr.can_fit_context_prompts.return_value = False
+        assert sched.schedule_request([tail, source, later], set()).context_requests == [tail]
+        decode = make_gen_request(1)
+        decode.py_csa2_remote_tail_mode = "destination"
+        assert sched.schedule_request([decode, source, later], set()).context_requests == [source]
+        # After the send, additional receives must still leave decode room.
+        local = make_ctx_request(5, 128)
+        out = sched.schedule_request([decode, later, local], set())
+        assert out.generation_requests == [decode]
+        assert not out.context_requests and not out.fitting_disagg_gen_init_requests
+        mgr.can_fit_context_prompts.return_value = True
+        out = sched.schedule_request([decode, later, local], set())
+        assert out.fitting_disagg_gen_init_requests == [later]
+        assert out.context_requests == [local]
+
+    @pytest.mark.parametrize("lockstep", [True, False])
+    def test_mixed_source_leaves_room_for_resident_work(self, lockstep):
+        mgr = make_kv_cache_manager(tokens_per_block=128, has_cache_tier_below_gpu=False)
+        mgr.has_remote_cache_level = False
+        mgr.synced_gpu_blocks = 7
+        mgr.can_fit_context_prompts.return_value = False
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=256,
+            ctx_chunk_config=(None, 128),
+            enable_recompute_pause=False,
+            recover_lost_kv_per_rank=not lockstep,
+        )
+        source = make_ctx_request(1, 640, prompt_len=780, is_last_context_chunk=False)
+        source.py_csa2_remote_tail_mode = "source"
+        decode = make_gen_request(2)
+        decode.py_csa2_remote_tail_mode = "destination"
+        decode.prompt_len, decode.max_new_tokens = 384, 2
+        init = make_disagg_request(3, 112)
+        init.max_new_tokens = 2
+        # The send would strand a decoder that needs one more page.
+        out = sched.schedule_request([decode, source, init], set())
+        assert out.generation_requests == [decode]
+        assert not out.context_requests and not out.fitting_disagg_gen_init_requests
+        # A local prefill already owns its prefix before it becomes a decoder.
+        local = make_ctx_request(4, 128, prompt_len=512, is_first_context_chunk=False)
+        local.context_current_position, local.max_new_tokens = 384, 2
+        out = sched.schedule_request([source, local, init], set())
+        assert out.context_requests == [local]
+        if lockstep:
+            mgr.can_fit_context_prompts.assert_not_called()
+            # Three incoming pages leave too little room for the five-page
+            # source. At exact fit the peer can depend on our send.
+            transfer = make_disagg_request(6, 384)
+            transfer.py_csa2_remote_tail_mode = "destination"
+            transfer.state_value = DISAGG_GEN_TRANS_IN_PROGRESS
+            transfer.max_new_tokens = 2
+            assert not sched.schedule_request([transfer, source], set()).context_requests
+            mgr.synced_gpu_blocks = 8
+            assert sched.schedule_request([transfer, source], set()).context_requests == [source]
+
+            mgr.synced_gpu_blocks = 200
+            later = make_ctx_request(5, 128)
+            later.max_new_tokens = 2
+            assert sched.schedule_request([source, decode, later], set()).context_requests == [
+                source
+            ]
+            # Once the send completes, a receiver with ample headroom
+            # must not stall the rest of the batch until its last token.
+            out = sched.schedule_request([decode, later], set())
+            assert out.context_requests == [later] and out.generation_requests == [decode]
+        else:
+            mgr.can_fit_context_prompts.assert_called_with([source])
+            # A later receive must account for the unfinished local prefix.
+            mgr.can_fit_context_prompts.side_effect = lambda growing: growing == [init]
+            out = sched.schedule_request([local, init], set())
+            assert out.context_requests == [local] and not out.fitting_disagg_gen_init_requests
+            mgr.can_fit_context_prompts.assert_called_with([local, init])
+
+    def test_lockstep_replays_received_tail_when_source_cannot_grow(self):
+        mgr = make_kv_cache_manager(
+            tokens_per_block=128,
+            has_cache_tier_below_gpu=False,
+            resize_context_fn=lambda req, n: req.py_request_id == 2,
+        )
+        mgr.has_remote_cache_level = False
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=256,
+            ctx_chunk_config=(None, 128),
+            enable_recompute_pause=False,
+            recover_lost_kv_per_rank=False,
+        )
+        source = make_ctx_request(1, 256, prompt_len=396)
+        source.py_csa2_remote_tail_mode = "source"
+        tail = make_ctx_request(2, 140, prompt_len=192)
+        tail.py_csa2_remote_tail_mode = "destination"
+        tail.context_current_position = 52
+        assert sched.schedule_request([source, tail], set()).context_requests == [tail]
+
+        # A stream of younger source forwards must leave the older
+        # receiver a turn even when every source fits.
+        init = make_disagg_request(3, context_remaining_length=192, prompt_len=192)
+        init.py_csa2_remote_tail_mode = "destination"
+        mgr.resize_context.side_effect = lambda req, n: True
+        mgr.prepare_disagg_gen_init.side_effect = [False, True]
+        sends = [make_ctx_request(i, 128, prompt_len=268) for i in (4, 5)]
+        for req in sends:
+            req.py_csa2_remote_tail_mode = "source"
+        assert sched.schedule_request([init, sends[0]], set()).context_requests == sends[:1]
+        out = sched.schedule_request([init, sends[1]], set())
+        assert not out.context_requests and out.fitting_disagg_gen_init_requests == [init]
+
+        # If another rank declines the first receive, the same two
+        # requests return after rollback. Both ranks must try the second.
+        smaller = make_disagg_request(6, 128)
+        mgr.prepare_disagg_gen_init.side_effect = lambda req: True
+        sched.schedule_request([sends[1], init, smaller], set())
+        assert any(
+            smaller
+            in sched.schedule_request([init, smaller], set()).fitting_disagg_gen_init_requests
+            for _ in range(3)
+        )
 
     def test_fallback_keeps_source_refusal_only_for_the_same_request(self):
         mgr = make_kv_cache_manager(prepare_context_fn=lambda req: req.py_request_id != 0)
@@ -4088,7 +4409,6 @@ class TestDeadlockDetection:
         assert sched._stalled_schedules == 2
         available = releases_pages
         out = sched.schedule_request(reqs, set())
-        mgr.wait_for_running_prefetch.assert_not_called()
         assert ids(out.context_requests) == ([0] if releases_pages else [])
         assert ids(out.failed_requests) == ([] if releases_pages else [0])
 
@@ -4103,7 +4423,6 @@ class TestDeadlockDetection:
         req = make_ctx_request(1, 64)
         assert sched.schedule_request([req], set()).context_requests == [req]
         assert sched._stalled_schedules == 0
-        mgr.wait_for_running_prefetch.assert_not_called()
 
     def test_fails_requests_after_repeated_stalls_with_generation_candidates(self):
         mgr = make_kv_cache_manager(try_allocate_generation_fn=lambda req: False, can_evict=True)
@@ -4433,28 +4752,39 @@ class TestPEFT:
         engine._cancelled_disagg_model_request_ids = lambda: set()
         assert not engine._schedule()[0].generation_requests
 
+        # A successful forced resume fills the only seat without testing the retry.
+        plain = make_gen_request(4)
+        sched.max_num_requests = 1
+        sched.set_gen_paused_ids(frozenset(), frozenset({4}))
+        pages.append(1)
+        assert sched.schedule_request([plain, received], set()).generation_requests == [plain]
+        sched.set_gen_paused_ids(frozenset())
         # The received request still owns the next retry ahead of a new transfer.
         pages.append(1)
         out = sched.schedule_request([make_disagg_request(1), received], set())
         assert out.generation_requests == [received]
 
-    def test_cleanup_preserves_the_hidden_decode_turn(self):
+    @pytest.mark.parametrize("first_resume", [False, True])
+    def test_cleanup_preserves_the_hidden_decode_turn(self, first_resume):
         engine = self._executor(max_batch_size=1)
         sched = engine.scheduler
         plain, waiting = make_gen_request(1), make_gen_request(2, lora_task_id=7)
+        plain.py_request_termination_requested = False
         waiting.py_request_termination_requested = False
         engine.active_requests = [plain, waiting]
         engine._pending_response_terminations = []
         engine._cancelled_disagg_model_request_ids = lambda: set()
         sched.set_gen_paused_ids(frozenset(), frozenset({1}))
-        first = engine._schedule()[0].generation_requests
-        assert first == [plain]
-        sched.note_decode_forward(first)
-        sched.set_gen_paused_ids(frozenset())
+        if not first_resume:
+            first = engine._schedule()[0].generation_requests
+            assert first == [plain]
+            sched.note_decode_forward(first)
+            sched.set_gen_paused_ids(frozenset())
         engine._pending_response_terminations = [make_gen_request(3, lora_task_id=7)]
         during = engine._schedule()[0].generation_requests
         assert during == [plain]
         sched.note_decode_forward(during)
+        sched.set_gen_paused_ids(frozenset())
         engine._pending_response_terminations.clear()
         assert engine._schedule()[0].generation_requests == [waiting]
 
@@ -5326,6 +5656,34 @@ class TestGenHandoffSeat:
         out = scheduler.schedule_request([make_gen_request(i) for i in range(5)], set())
         assert ids(out.generation_requests) == list(range(limit))
 
+    def test_gpu_only_handoff_checks_the_final_generation_reservation(self):
+        mgr = make_kv_cache_manager(has_cache_tier_below_gpu=False)
+        mgr.validate_gen_handoff_seat.side_effect = (
+            lambda: KVCacheManagerV2.validate_gen_handoff_seat(mgr)
+        )
+        mgr._has_durable_tier_below_gpu = False
+        mgr._reserves_completion = mgr._reserves_disagg_completion = False
+
+        def create():
+            return make_scheduler(mgr, gen_handoff_seat=True, max_batch_size=3)
+
+        # The sizing pool does not yet have the serving pool's completion ledger.
+        mgr.is_estimating_kv_cache = True
+        assert create().max_num_requests == 2
+        mgr.is_estimating_kv_cache = False
+        with pytest.raises(ValueError, match="enable_disagg_completion_reservation"):
+            create()
+        assert make_scheduler(mgr, max_batch_size=3).max_num_requests == 3
+
+        mgr._reserves_disagg_completion = True
+        assert create().max_num_requests == 2
+        mgr._reserves_disagg_completion = False
+        mgr._reserves_completion = True
+        assert create().max_num_requests == 2
+        mgr._reserves_completion = False
+        mgr._has_durable_tier_below_gpu = True
+        assert create().max_num_requests == 2
+
     def test_last_seat_takes_only_the_handoff(self):
         sched = make_scheduler(make_kv_cache_manager(), max_batch_size=3, gen_handoff_seat=True)
         out = sched.schedule_request([make_gen_request(i) for i in range(3)], set())
@@ -5867,6 +6225,41 @@ class TestGenHandoffSeat:
         # decode still cannot grow, but the holder can finish its allocation.
         pages.append(1)
         assert sched.schedule_request(requests, set()).fitting_disagg_gen_init_requests == [holder]
+
+    def test_blocked_beam_does_not_split_lockstep_prefills(self):
+        def schedule(free):
+            def claim(*_):
+                nonlocal free
+                if not free:
+                    return False
+                free -= 1
+                return True
+
+            mgr = make_kv_cache_manager(
+                tokens_per_block=32,
+                has_cache_tier_below_gpu=False,
+                try_allocate_generation_fn=lambda req: False,
+                prepare_disagg_gen_init_fn=claim,
+                resize_context_fn=claim,
+            )
+            mgr.has_remote_cache_level = False
+            mgr.max_beam_width = 4
+            sched = make_scheduler(
+                mgr, recover_lost_kv_per_rank=False, enable_recompute_pause=False
+            )
+            beam, holder = make_gen_request(1, beam_width=4), make_disagg_request(2)
+            holder.context_current_position = mgr.kv_cache_map[2].capacity = 32
+            ordinary = make_ctx_request(3, 32)
+            out = sched.schedule_request([beam, holder, ordinary], set())
+            assert out.context_requests == [ordinary]
+            assert not out.fitting_disagg_gen_init_requests
+            # With no forward left, the holder can use the returned page.
+            free += 1
+            idle = sched.schedule_request([beam, holder], set())
+            assert idle.fitting_disagg_gen_init_requests == [holder]
+
+        for free in (1, 2):
+            schedule(free)
 
     def test_stall_victim_follows_arrival_order(self):
         mgr = make_kv_cache_manager(
@@ -9144,6 +9537,7 @@ class TestLongContextDemotionExact:
         holder = self._req(0, 256, 256)
         candidate = self._req(1, 256, 256, prompt_len=4352)
         holder.is_dummy_request = candidate.is_dummy_request = False
+        holder.is_context_only_request = candidate.is_context_only_request = True
         candidate.context_current_position = 4096
         cache = mgr.kv_cache_map[1]
         cache.capacity = 4096
@@ -9157,6 +9551,27 @@ class TestLongContextDemotionExact:
 
         with patch.object(_introspection, "compute_slots_for_batch", side_effect=slots):
             assert fits()
+            # The remote replay window does not consume source pages.
+            holder.py_csa2_remote_tail_mode = "source"
+            holder.prompt_len += 140
+            assert fits()
+            # An already active sender can fill the pool. The watermark
+            # still applies if either cache needs to resume.
+            candidate.py_csa2_remote_tail_mode = "source"
+            mgr.kv_cache_manager_py_config.max_util_for_resume = 0.95
+            assert fits()
+            cache.is_active = False
+            assert not fits()
+            cache.is_active = True
+            mgr.kv_cache_manager_py_config.max_util_for_resume = 1.0
+            candidate.py_csa2_remote_tail_mode = None
+            holder.prompt_len -= 140
+            holder.py_csa2_remote_tail_mode = None
+            # A local prefill must leave a growth page for the receiver.
+            holder.is_context_only_request = False
+            mgr._generation_required_end.return_value = holder.prompt_len
+            assert not fits()
+            holder.is_context_only_request = True
             cache.capacity -= 1
             assert not fits()
             cache.capacity += 1

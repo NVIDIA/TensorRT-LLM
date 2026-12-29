@@ -798,8 +798,19 @@ It needs V2, block reuse, overlap and eager context forwards. A prefix whose
 whole charge exceeds the remaining budget is skipped. Each waiting request
 gets at most one speculative lookup before admission. If the GPU tier is
 full and no pages move, the budget returns to other requests. The original
-request can still restore its prefix on demand. Check how many restored
-blocks are used before increasing the budget.
+request can still restore its prefix on demand. Prefetch uses free GPU slots
+only. A warm pool can have many evictable prefixes and no free slots. A local
+migration that cannot fit the batch skips it. When physical pages do not map
+one-to-one to logical blocks, a partial restore retains the full reservation
+until the request claims the cache or leaves the queue. Check how many
+restored blocks are used before increasing the budget.
+
+Published GPU pages remain evictable. A staged remote read temporarily pins
+its source slots and can delay reclamation. Each offer stages at most one
+slice from one pool group. Demand can read the same pages before publication,
+in which case the speculative batch may be discarded. An in-flight prefetch
+can also delay queued releases on the shared worker. Under pressure the
+executor drains releases inline and may retry allocation on the next pass.
 
 For remote tiers that need host staging, background GPU prefetch reads only
 from a final tier with `keep_copy_after_restore` disabled. Intermediate pages
@@ -858,6 +869,13 @@ Generation servers support these prototype options.
   Otherwise a fifth request can run outside the captured range.
   The option requires `max_batch_size >= 2`, no pipeline parallelism, no attention DP
   and `TLLM_DISAGG_GEN_PRIORITIZE_FIRST_TOKEN` unset or set to `0`.
+  Without a host or disk KV tier, every generation worker must reserve enough
+  GPU KV capacity for admitted requests to finish. A remote tier alone can
+  disappear if its donor fails. On supported GPU-only configurations, set
+  `kv_cache_config.enable_disagg_completion_reservation: true` or explicitly
+  select `GUARANTEED_NO_EVICT`. The worker checks the active reservation
+  after cache sizing and rejects the handoff seat if neither policy applies.
+  Reserving capacity can reduce concurrency.
 * With `scheduler_config.gen_init_pause_after_release: true`, V2 skips new generation admissions for one pass after terminal cleanup detaches a primary KV cache.
   Ranks must schedule independently. Pipeline parallelism, context parallelism and tensor parallelism without attention DP disable this option.
   Consecutive releases skip at most one admission pass in a row. The admission limit does not cap releases.

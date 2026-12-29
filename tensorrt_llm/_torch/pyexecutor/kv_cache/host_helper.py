@@ -18,8 +18,8 @@ The executor thread opens two kinds of windows in which the helper may start an 
 
 * ``forward``: the executor is inside the forward call of a batch that captures no CUDA graph
   (a context-only batch outside warmup). Releases start at any time in it; prefetches start
-  only during the first ``forward_start_fraction`` of the forward's running average length, so
-  they do not contend with the scheduling pass that follows for the manager's lock.
+  only during the first ``forward_start_fraction`` of the forward's running average length, to
+  reduce contention with the scheduling pass that follows for the manager's lock.
 * ``wait``: the executor waits for the previous step's sampler event. Releases only.
 
 An item that started in a window may outlive it. :meth:`begin_forward` of a batch that may capture
@@ -161,14 +161,6 @@ class KvHostHelper:
             self._raise_pending_error_locked()
             self._hold_prefetch = self._running == PREFETCH
             return self._hold_prefetch
-
-    def wait_for_running(self, kind: int) -> None:
-        """Wait for the current item only. Keep queued work for the next window."""
-        with self._cond:
-            if self._running == kind:
-                completed = self.num_run[kind]
-                self._cond.wait_for(lambda: self.num_run[kind] != completed)
-        self.raise_pending_error()
 
     def drain(self, kind: int, run_inline: Callable[[], None]) -> None:
         """Finish work of one kind. Only the executor can enqueue more work."""

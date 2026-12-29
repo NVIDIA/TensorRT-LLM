@@ -3068,6 +3068,8 @@ class _ContextPreflightSpec:
 
 
 class KVCacheManagerV2(BaseResourceManager):
+    # Logical capacity agreed at sizing time. Local pool layouts can still differ.
+    synced_gpu_blocks: int = 0
     gen_preemption_headroom: int = 0
     # kv_cache_config.enable_kv_pool_rebalance; on the class for instances built without __init__.
     enable_kv_pool_rebalance: bool = False
@@ -6573,6 +6575,12 @@ class KVCacheManagerV2(BaseResourceManager):
             dist = Distributed.get(self.mapping)
             max_tokens = self._max_tokens_for_gpu_quota(quota, max_util_for_resume)
             max_tokens = dist.allreduce(max_tokens, op=ReduceOp.MIN)
+            # Active prefixes can grow past the resume watermark.
+            self.synced_gpu_blocks = (
+                math.ceil(max_tokens / max_util_for_resume) // self.tokens_per_block
+                if math.isfinite(max_tokens)
+                else 0
+            )
             # inf max_tokens means all layers are SWA and every rank quota can
             # fit all SWA fixed cache.
             if not math.isinf(max_tokens):
@@ -11287,10 +11295,24 @@ class KVCacheManagerV2(BaseResourceManager):
         lookahead = self._context_window_lookahead if ordinary and not dense else None
         descs = []
         for req in requests:
+            # A remote-tail source only computes the local prefix. The
+            # receiving worker owns the replay window.
+            prompt_len = req.prompt_len
+            mode = getattr(req, "py_csa2_remote_tail_mode", None)
+            if mode == "source":
+                prompt_len = req.context_current_position + req.context_remaining_length
             end = max(
-                self._context_only_completion_end(req, req.prompt_len),
-                req.prompt_len + get_draft_token_length(req) + self._kv_alloc_extra_tokens,
+                self._context_only_completion_end(req, prompt_len),
+                prompt_len + get_draft_token_length(req) + self._kv_alloc_extra_tokens,
             )
+            if not req.is_context_only_request and (
+                mode is None or req.is_disagg_generation_init_state
+            ):
+                # A competing local prefill or second receive must leave
+                # room for the first receiver to cross a page boundary.
+                end = (
+                    max(end, self._generation_required_end(req, prompt_len)) + self.tokens_per_block
+                )
             if (
                 dense
                 and (not self.is_draft or not req.is_first_context_chunk)
@@ -11300,9 +11322,9 @@ class KVCacheManagerV2(BaseResourceManager):
                 if cache is not None and cache.is_active:
                     # Count only whole blocks already locked by this manager.
                     # A target prefix hit does not prove a draft starter owns history.
-                    resident = min(req.context_current_position, cache.capacity, req.prompt_len)
+                    resident = min(req.context_current_position, cache.capacity, prompt_len)
                     end -= resident // self.tokens_per_block * self.tokens_per_block
-            history = max(0, req.prompt_len - lookahead) if lookahead is not None else 0
+            history = max(0, prompt_len - lookahead) if lookahead is not None else 0
             descs.append(KVCacheDesc(capacity=end, history_length=history))
         required = _introspection.compute_slots_for_batch(
             self.impl, BatchDesc(kv_caches=descs), self.tokens_per_block
@@ -11329,7 +11351,17 @@ class KVCacheManagerV2(BaseResourceManager):
                     self.impl.get_ssm_block_base_indices(active, group, slots)
                     required[pool] -= int(np.count_nonzero(slots >= 0))
         stats = self._get_storage_statistics(GPU_LEVEL)
-        resume_util = float(np.float32(self.kv_cache_manager_py_config.max_util_for_resume))
+        # The sender already crossed the resume watermark in prepare_context.
+        # Its active prefix can use the remaining slots for subsequent chunks.
+        resume_util = (
+            1.0
+            if all(
+                getattr(r, "py_csa2_remote_tail_mode", None) == "source"
+                and self.is_request_active(r.py_request_id)
+                for r in requests
+            )
+            else float(np.float32(self.kv_cache_manager_py_config.max_util_for_resume))
+        )
         return (
             bool(required)
             and len(required) == len(stats)
@@ -11498,6 +11530,26 @@ class KVCacheManagerV2(BaseResourceManager):
     def reserves_completion(self) -> bool:
         """Whether this manager admits under GUARANTEED_NO_EVICT."""
         return self._reserves_completion
+
+    def validate_gen_handoff_seat(self) -> None:
+        """Check whether a running decode can safely take priority over a receive."""
+        # Sizing uses a temporary pool. Only the serving pool has the final
+        # reservation policy. A remote-only tier can retire with its donor.
+        if (
+            self.is_estimating_kv_cache
+            or self._reserves_completion
+            or self._reserves_disagg_completion
+            or self._has_durable_tier_below_gpu
+        ):
+            return
+        raise ValueError(
+            "scheduler_config.gen_handoff_seat requires a host or disk KV tier "
+            "or an active generation completion reservation. Otherwise decodes "
+            "and receives can block each other waiting for KV pages. Disable "
+            "gen_handoff_seat or, on supported GPU-only configurations, set "
+            "kv_cache_config.enable_disagg_completion_reservation=true or "
+            "explicitly select GUARANTEED_NO_EVICT."
+        )
 
     def _completion_reservation_blocker(self) -> str | None:
         """Why this layout cannot reserve completion capacity, or None when it can."""
@@ -14722,6 +14774,12 @@ class KVCacheManagerV2(BaseResourceManager):
         logger.info(f"KV cache host helper: releases={releases}, prefetch_blocks={prefetch_blocks}")
         return self._host_helper
 
+    def _cancel_prefetches(self) -> None:
+        # The read checks cancellation before publication. Keep every charge
+        # and source lease until the worker has stopped using it.
+        for prefetch in self._prefetches.values():
+            prefetch.cancelled = True
+
     def stop_host_helper(self) -> None:
         """Run the deferred closes and stop the helper thread.
 
@@ -14730,6 +14788,7 @@ class KVCacheManagerV2(BaseResourceManager):
         helper = self._host_helper
         if helper is None and not self._deferred_closes and not self._prefetches:
             return
+        self._cancel_prefetches()
         errors: list[BaseException] = []
         if helper is not None:
             try:
@@ -14753,7 +14812,6 @@ class KVCacheManagerV2(BaseResourceManager):
             except Exception as error:  # noqa: BLE001
                 errors.append(error)
         for prefetch in self._prefetches.values():
-            prefetch.cancelled = True
             prefetch.item = None
         self._prefetches = {}
         self._prefetch_refunds = deque()
@@ -14804,11 +14862,6 @@ class KVCacheManagerV2(BaseResourceManager):
             return False
         return self._host_helper.hold_running_prefetch()
 
-    def wait_for_running_prefetch(self) -> None:
-        """A cancelled prefetch may still pin its matched prefix until the read retires."""
-        if self._host_helper is not None and self._prefetch_block_limit:
-            self._host_helper.wait_for_running(PREFETCH)
-
     def has_context_prefetch(self, request_id: int) -> bool:
         """Whether this request should be skipped when choosing prefetch candidates."""
         # Even a lookup that moved no pages can change eviction order. A
@@ -14829,6 +14882,10 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def _context_prefetch_plan(self, req: LlmRequest) -> tuple[int | None, int, int | None]:
         """Plan the claim limit, block charge and locality without building token keys."""
+        # A failed first chunk can drop its cache and return to the queue.
+        # Its speculative lookup still belongs to the same request.
+        if getattr(req, "py_kv_prefetch_offered", False) is True:
+            return None, 0, None
         eligible, locality_domain_id = self._context_prefetch_locality_domain(req)
         if not eligible:
             return None, 0, None
@@ -14926,6 +14983,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 self._refund_prefetch(prefetch)
                 prefetch.item = None
                 raise
+            req.py_kv_prefetch_offered = True
             queued += 1
             if self._prefetch_blocks >= self._prefetch_block_limit:
                 break
@@ -14954,6 +15012,7 @@ class KVCacheManagerV2(BaseResourceManager):
         moved = 0
         try:
             if not prefetch.cancelled:
+                # A slot miss and a prefix miss both finish this one-shot offer.
                 moved, _ = self.impl._prefetch_reuse_to_gpu(
                     scope, tokens, locality_domain_id, lambda: prefetch.cancelled
                 )
@@ -17065,6 +17124,7 @@ class KVCacheManagerV2(BaseResourceManager):
         """Settle both queues. Only an error with no outstanding close may be deferred."""
         helper = self._host_helper
         if helper is not None:
+            self._cancel_prefetches()
             helper.quiesce()
             self._late_helper_closes_reported = self._num_late_helper_closes
             while self._prefetch_refunds:
