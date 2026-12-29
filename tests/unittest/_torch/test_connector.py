@@ -323,13 +323,14 @@ def test_a_call_out_of_step_with_the_leader_fails_at_once(
 
 @pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
 @pytest.mark.parametrize("diverge", [
-    None, "allocation", "committed", "new_block_ids", "new_tokens", "order",
-    "batch_order", "empty_batch"
+    None, "allocation", "committed", "tokens", "new_block_ids", "new_tokens",
+    "order", "batch_order", "empty_batch"
 ])
 def test_metadata_is_bound_only_onto_the_leader_s_page_slots(
         mpi_pool_executor, diverge):
     """Every rank binds the leader's metadata: a follower whose slots, committed
-    tokens, new pages, order or batch differ fails before it binds."""
+    tokens, served tokens, new pages, order or batch differ fails before it
+    binds."""
 
     def test():
         from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import \
@@ -345,6 +346,9 @@ def test_metadata_is_bound_only_onto_the_leader_s_page_slots(
         req = _order_test_request(1)
         req.py_num_connector_matched_tokens = (
             128 if follower and diverge == "committed" else 64)
+        # The served prefix's tokens: equal on both ranks unless "tokens".
+        req.get_tokens.return_value = ([1, 2, 9] if follower
+                                       and diverge == "tokens" else [1, 2, 3])
         if follower and diverge == "empty_batch":
             # Nothing scheduled here while the leader binds a batch: the
             # follower still enters the broadcast and fails.
