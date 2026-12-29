@@ -46,6 +46,10 @@ fi
 # Authenticate the github.com fetches below; no-op when no token is available.
 source "$(dirname "${BASH_SOURCE[0]}")/github_auth.sh"
 
+# Absolute paths: the build changes into the source tree before using them.
+PATCH_DIR=$(realpath "${PATCH_DIR}")
+OUT=$(realpath -m "${OUT}")
+
 shopt -s nullglob
 PATCHES=("${PATCH_DIR}"/mooncake_"${COMPONENT}"_*.patch)
 shopt -u nullglob
