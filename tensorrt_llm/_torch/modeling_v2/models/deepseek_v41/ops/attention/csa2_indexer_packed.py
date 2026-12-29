@@ -108,6 +108,30 @@ def _selector(k: int, width: int, heuristic: bool):
     return _SELECTORS[k, impl]
 
 
+def load_gvr_v2_prefill(device: torch.device) -> bool:
+    """Load the optional CuTe DSL kernel during model setup on SM103."""
+    from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+
+    if not IS_CUTLASS_DSL_AVAILABLE or device.type != "cuda":
+        return False
+    from tensorrt_llm._torch.attention.kernels.blackwell.gvr_v2_fused import prefill
+
+    return prefill.supports_device(device)
+
+
+def gvr_v2_group_supported(group: tuple) -> bool:
+    """Check the staged prefix limits and the cost of materializing dense logits."""
+    first, last, width, keys, p0, p1 = group
+    rows = last - first
+    return (
+        p1 - p0 == 1
+        and keys == width
+        and 1 <= rows <= 65536
+        and _SELF_SAMPLING_MIN_COLUMNS <= width <= 524288
+        and (width > 47616 or rows * (-(-width // 8) * 8) > 1 << 29)
+    )
+
+
 def _run_group(
     group,
     desc,
@@ -126,6 +150,7 @@ def _run_group(
     want_cand,
     heuristic,
     scheds,
+    fused_prefix: bool = False,
 ) -> int:
     """One packed group (stock's `_run_packed_group`): its picks into `out` (and candidates into `cands`) rows. A
     function of its own, as stock's, so a group's gathered keys and logits are freed before the next group allocates
@@ -151,6 +176,33 @@ def _run_group(
         pages, table, vis, desc[p0:p1], 128 // ratio, max_positions, kdata, kscale, valid, bounds
     )
     row_starts, row_ends, row_lengths, row_widths, zeros = bounds.unbind(0)
+    if (
+        fused_prefix
+        and exact_heads
+        and heuristic
+        and cands is None
+        and want_cand is None
+        and ratio == 2
+        and topk == 512
+        and data.shape[1:] == (32, 64)
+        and gvr_v2_group_supported(group)
+    ):
+        from tensorrt_llm._torch.attention.kernels.blackwell.gvr_v2_fused import prefill_topk
+
+        picks = out[first:last]
+        ids = prefill_topk(
+            data[first:last].contiguous().view(torch.int8),
+            scale[first:last].contiguous().view(torch.int32).reshape(rows, 32),
+            ww[first:last].contiguous(),
+            kdata,
+            kscale,
+            row_ends,
+        )
+        picks.copy_(ids)
+        finalize_selection_(
+            picks, width, valid=valid, row_starts=row_starts, row_lengths=row_lengths
+        )
+        return -(-width // 8) * 8
     sched = None
     if (
         p1 - p0 > 1 and exact_heads
@@ -220,7 +272,8 @@ class Csa2IndexerTopkPacked(OpWrapper):
     footer pages), `table` the owner's GLOBAL page table, `plan` the step's `csa2_indexer_plan`, `max_positions` the
     pool's position bound. `want_cand=(block, blocks)` (the candidate source) also returns `(positions [n, cw],
     block_ids [n, cw // 8], counts [n, 1])` int32 as `csa2_publish_candidates`. `scheds` (optional dict) keeps the
-    multi-request groups' DeepGEMM schedules for the step's other layers over the same plan and `visible`. Returns
+    multi-request groups' DeepGEMM schedules for the step's other layers over the same plan and `visible`.
+    Set `fused_prefix` only for an eligible CEP2 request whose entire visible prefix is mapped. Returns
     `(picks [n, min(topk, columns)], candidates or None)`, `columns` the widest group's logits width; eager only.
     """
 
@@ -246,6 +299,10 @@ class Csa2IndexerTopkPacked(OpWrapper):
             why="ratio 1, 9000+ visible keys: the self-sampling GVR selector",
             spec=dict(ratio=1, reqs=[(9500, 200)]),
         ),
+        Cell(
+            why="ratio 2: fused Top-512 with a partial final query tile",
+            spec=dict(ratio=2, reqs=[(98304, 17)], fused_prefix=True),
+        ),
     )
     note = """
     Picks agree with the dense reference up to ties at the k-th score (the test gates the share of agreeing picks),
@@ -266,6 +323,7 @@ class Csa2IndexerTopkPacked(OpWrapper):
         want_cand: Optional[Tuple[int, int]] = None,
         heuristic: bool = True,
         scheds: Optional[dict] = None,
+        fused_prefix: bool = False,
     ) -> tuple:
         groups, desc = plan
         data, scale = pack_queries(q)
@@ -314,6 +372,7 @@ class Csa2IndexerTopkPacked(OpWrapper):
                         want_cand,
                         heuristic,
                         scheds,
+                        fused_prefix,
                     ),
                 )
         k = min(topk, max(cols_out, 8))
@@ -333,6 +392,7 @@ class Csa2IndexerTopkPacked(OpWrapper):
         want_cand=None,
         heuristic=True,
         scheds=None,
+        fused_prefix: bool = False,
     ) -> torch.Tensor:
         """Dense fp32 scores of every row over its request's visible positions (unmapped pages -inf), the best
         `topk` ascending, -1 padded to the op's width. The plan's descriptors give each row's request."""
@@ -387,6 +447,7 @@ class Csa2IndexerTopkPacked(OpWrapper):
         want_cand=None,
         heuristic=True,
         scheds=None,
+        fused_prefix: bool = False,
     ) -> None:
         _is_valid_queries(q, w, visible, visible, index_pool, table, ratio, topk)
         groups, desc = plan
@@ -399,6 +460,9 @@ class Csa2IndexerTopkPacked(OpWrapper):
         assert all(g[1] <= w.shape[0] and g[5] <= desc.shape[0] for g in groups), (
             "the plan covers this step's rows"
         )
+        if fused_prefix:
+            assert ratio == 2 and topk == 512 and heuristic and want_cand is None
+            assert w.shape[1] == 32 and all(g[5] - g[4] == 1 for g in groups)
         assert visible.dtype in (torch.int32, torch.int64) and max_positions > 0
         assert index_pool.data_ptr() % 16 == 0, "the prefix gather reads 16-byte aligned pages"
 

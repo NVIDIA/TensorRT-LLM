@@ -72,9 +72,14 @@ def test_certified_cells(cell, certifying):  # noqa: F811
     plan = csa2_indexer_plan(segs, ratio, mp, s.get("budget", BUDGET), DEV)
     want = (8, 50) if s.get("cand") else None
     args = (q, w, vis, pool, table, ratio, TOPK, plan, mp, want)
+    fused = s.get("fused_prefix", False)
     with validating(csa2_indexer_topk_packed):
-        got, cand = csa2_indexer_topk_packed(*args)
-    ref = csa2_indexer_topk_packed.reference(*args)
+        got, cand = csa2_indexer_topk_packed(*args, fused_prefix=fused)
+    ref = csa2_indexer_topk_packed.reference(*args, fused_prefix=fused)
+    if fused:
+        assert cand is None
+        assert (got >= 0).all() and (got < vis[:, None]).all()
+        assert (got[:, 1:] > got[:, :-1]).all()
     assert got.shape == ref.shape
     assert torch.equal(got < 0, ref < 0)
     assert overlap(got, ref) > 0.97

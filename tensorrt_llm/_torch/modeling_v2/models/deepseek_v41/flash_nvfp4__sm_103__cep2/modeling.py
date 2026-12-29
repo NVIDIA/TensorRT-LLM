@@ -720,6 +720,7 @@ class ModelingV2Core(DecoderModel):
         )
         # this step's SWA page tables: the engine's (`engine_swa_tables`), bound by every forward
         self._swa_tables: Optional[torch.Tensor] = None
+        self._cp_prompt_len = 0
         self._prefill = PrefillTarget()
         self._decode = DecodeTarget()
 
@@ -836,6 +837,12 @@ class ModelingV2Core(DecoderModel):
         """
         reqs = list(scheduled_requests.context_requests) + list(
             scheduled_requests.generation_requests
+        )
+        # Context chunks on each rank expose only a prefix. Read the original length once on the host.
+        self._cp_prompt_len = (
+            int(getattr(reqs[0], "orig_prompt_len", 0) or 0)
+            if len(reqs) == 1 and scheduled_requests.context_requests
+            else 0
         )
         # every request the rank can hold has a row (stock's history never drops an active request's tokens)
         self.engram_slots.reserve(int(getattr(kvm, "max_batch_size", 0) or 0))
@@ -1301,6 +1308,7 @@ class ModelingV2Core(DecoderModel):
             pos=step.positions, rid=step.tok_req, cs=step.cs, ce=step.ce, segs=segs,
             kvm=KvPools(attn_metadata.kv_cache_manager, self._swa_tables), rope=self.rope,
             nreq=step.nreq, paged=paged,
+            cp_prompt_len=self._cp_prompt_len if step.cp_rows is not None else 0,
             cp_mapping=self.mapping if step.cp_rows is not None else None, cp_counts=step.cp_ctx_counts,
             cp_state_rows=step.cp_state_rows, cp_state_counts=step.cp_state_counts,
         )  # fmt: skip

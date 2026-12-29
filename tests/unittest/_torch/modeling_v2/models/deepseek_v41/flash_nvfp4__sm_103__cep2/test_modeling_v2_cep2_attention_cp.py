@@ -16,6 +16,7 @@ Asserts both ranks hold bit-identical SWA, GLOBAL, INDEX and ratio-2 compressor-
 every layer, and that their outputs match a single-rank unsplit run of the same layers.
 """
 
+import dataclasses
 import importlib
 import pickle
 import sys
@@ -26,6 +27,7 @@ import cloudpickle
 import numpy as np
 import pytest
 import torch
+from _v41_util import request_index_pools
 from mpi4py import MPI
 
 import tensorrt_llm
@@ -114,9 +116,9 @@ class _Kvm:
         )
 
 
-def _build_layer(att, layer_idx: int, mapping, device: torch.device):
+def _build_layer(att, layer_idx: int, mapping, device: torch.device, cfg=_CFG):
     torch.manual_seed(100 + layer_idx)
-    m = att._Attention(_CFG, layer_idx, mapping).to(device)
+    m = att._Attention(cfg, layer_idx, mapping).to(device)
     for p in m.parameters():
         if p.dtype == torch.float8_e4m3fn:
             p.data.copy_(torch.randn(p.shape, device=device).to(p.dtype))
@@ -280,6 +282,59 @@ def _assert_close(got: torch.Tensor, ref: torch.Tensor, label: str, max_rel: flo
     assert float(rel) < max_rel, f"{label}: relative L2 error {float(rel):.4f} >= {max_rel}"
 
 
+def _check_fused_prefix(att, mod, cp_plan, mapping, device: torch.device) -> None:
+    """Check the last 1024 rows of a split 256K request against the ordinary packed selector."""
+    span, chunk = 262144, 1024
+    cfg = NS(**{**vars(_CFG), "index_topk": 512})
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("TLLM_CSA2_PREFILL_TOPK", "GVR_V2_Fused")
+        layer = _build_layer(att, 2, mapping, device, cfg)
+    plan = cp_plan.build_attention_cp_plan(
+        [span - chunk],
+        [chunk],
+        [10],
+        [],
+        [],
+        [],
+        cp_size=2,
+        cp_rank=mapping.tp_rank,
+        min_split_tokens=1024,
+        alignment=128,
+    )
+    pool, table = request_index_pools(2, [span], seed=13)
+    # Both ranks have the same complete prefix. Each sees a different causal limit.
+    kvm = NS(
+        kvm=NS(
+            max_seq_len=span,
+            batch_intervals_mapped=lambda specs, begin, counts, width, rows: (
+                int(begin[0]) == int(rows[0]) == 0 and 0 < int(counts[0]) <= width
+            ),
+        ),
+        pool=lambda layer, role: pool,
+        step_table=lambda layer, role, nreq: table,
+    )
+    ctx, rows = _cp_ctx(att, mod, plan, mapping, kvm, {}, device)
+    assert len(rows) == chunk // 2
+    plan, _ = layer._prefill_index_plan(ctx)
+    # Keep the same eligible local group. The global request length controls admission on both ranks.
+    for length in (0, 131072, 196608, span - 1, span, span + 1):
+        ctx.cp_prompt_len = length
+        assert layer._use_gvr_v2(ctx, plan[0]) == (length >= span)
+    ctx.cp_prompt_len = span
+    x = torch.randn(chunk, cfg.hidden_size, device=device, dtype=torch.bfloat16)[rows]
+    q = torch.randn(chunk, 32, 128, device=device, dtype=torch.bfloat16)[rows]
+    layer._index_topk(ctx, x, q, ctx.pos)
+    ref = dataclasses.replace(ctx, cp_mapping=None, cache={}, topk=None)
+    layer._index_topk(ref, x, q, ref.pos)
+    picks = ctx.topk
+    assert picks.shape == (len(rows), 512)
+    assert (picks >= 0).all() and (picks < ((ctx.pos + 1) // 2)[:, None]).all()
+    assert (picks[:, 1:] > picks[:, :-1]).all()
+    # The two exact selectors can break ties at the cutoff differently.
+    columns = torch.searchsorted(ref.topk, picks).clamp_max(511)
+    assert (ref.topk.gather(1, columns) == picks).float().mean() > 0.999
+
+
 def _rank_body(case: str) -> bool:
     rank = tensorrt_llm.mpi_rank()
     torch.cuda.set_device(rank)
@@ -291,6 +346,9 @@ def _rank_body(case: str) -> bool:
         rope_mod = importlib.import_module(_ROPE_MOD)
 
         mapping = Mapping(world_size=2, tp_size=2, moe_ep_size=2, rank=rank)
+        if case == "fused_csa2_prefix":
+            _check_fused_prefix(att, mod, cp_plan, mapping, device)
+            return True
         rope = _rope(rope_mod, device)
 
         if case == "split_and_unpaired_state":
@@ -523,6 +581,7 @@ def _rank_body(case: str) -> bool:
 @pytest.mark.parametrize(
     "case",
     [
+        "fused_csa2_prefix",
         "split_and_unpaired_state",
         "chained_layers_and_decode_followup",
     ],

@@ -14,12 +14,15 @@ device tables (rewritten before each replay).
 """
 
 import dataclasses
+import os
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
+import numpy as np
 import torch
 from torch import nn
 
+from tensorrt_llm._torch.attention.backends.sparse.csa2.cache_manager import CSA2CacheRole
 from tensorrt_llm._torch.attention.backends.sparse.params import get_indexer_mqa_logits_elem_budget
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_chunk_window import (
@@ -38,6 +41,8 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_inde
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_indexer_packed import (
     csa2_indexer_plan,
     csa2_indexer_topk_packed,
+    gvr_v2_group_supported,
+    load_gvr_v2_prefill,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_mxfp8_linear import (
     csa2_mxfp8_linear,
@@ -84,6 +89,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.comm.engine_comm im
     engine_allgather,
 )
 
+from ..common import KvPools
 from ..swa_tables import swa_table_static
 
 # `(role names)` of the manager's pools this module reads; spelled as in `CSA2CacheRole`.
@@ -105,6 +111,7 @@ _SWA_ONLY = object()  # the staging-group key of the layers without compressed a
 # Context steps of at least this many rows project the query as stock's fused query path does (`csa2_query_gemm_rope`:
 # stock's `fused_query` from 1024 rows); smaller ones keep `csa2_mxfp8_linear` with a separate RoPE.
 _QUERY_ROPE_GEMM_MIN_ROWS = 1024
+_GVR_V2_MIN_PROMPT_TOKENS = 256 * 1024
 _LOGGED = set()  # attention paths already reported (once per process, never on the hot path beyond one set lookup)
 
 
@@ -168,7 +175,7 @@ class StepCtx:
     cs: torch.Tensor  # [n] first position of the token's request in this step
     ce: torch.Tensor  # [n] one past its last position
     segs: List[Tuple[int, int, int, int]]  # (t0, t1, row, span) per request
-    kvm: object  # the CSA2CacheManager
+    kvm: KvPools
     rope: Dict[int, torch.Tensor]  # 0: base-theta table, 1: compressed-KV (YaRN) table
     nreq: int  # table rows (requests in the batch, padding included)
     topk: Optional[torch.Tensor] = None  # latest index source's picks
@@ -199,6 +206,7 @@ class StepCtx:
     )
     cp_state_counts: Optional[List[int]] = None  # every rank's number of those rows
     swa_read_floor: int = 0  # Host read floor for single-request SWA scheduling.
+    cp_prompt_len: int = 0  # Original prompt length for a single CP request, zero if unknown.
 
 
 def _publish_mask(ctx) -> Optional[torch.Tensor]:
@@ -515,6 +523,7 @@ class _Attention(nn.Module):
         )
         # Fixed at load so per-step code does not re-read TLLM_INDEXER_MQA_LOGITS_ELEM_BUDGET.
         self.indexer_mqa_budget = get_indexer_mqa_logits_elem_budget()
+        self._gvr_v2 = False
         # attention context parallelism (routing's cep2 layout): the block is replicated on both ranks, every rank runs
         # all the heads (64: `cep2_refused` declines another count)
         self.tp, self.tp_rank = 1, 0
@@ -577,6 +586,15 @@ class _Attention(nn.Module):
     def prep_projections(self, dev):
         """At load (the core's `post_load`, after the weights are read): the fused q_a | kv weight, the swizzled scales
         the quantized GEMM reads and the ratio-2 compressor's bf16 value | gate weight."""
+        self._gvr_v2 = (
+            self.is_index_source
+            and self.prefill_self_sampling
+            and not self.is_cand_source
+            and not self.uses_cands
+            and (self.ratio, self.index_heads, self.index_hd, self.index_topk) == (2, 32, 128, 512)
+            and os.getenv("TLLM_CSA2_PREFILL_TOPK") == "GVR_V2_Fused"
+            and load_gvr_v2_prefill(self.wq_a.device)
+        )
         self.w_qkv = torch.cat([self.wq_a, self.wkv], 0)
         self.w_qkv_s = torch.cat([self.wq_a_s, self.wkv_s], 0)
         self.wq_a.data, self.wkv.data = self.w_qkv[: self.q_rank], self.w_qkv[self.q_rank :]
@@ -655,6 +673,43 @@ class _Attention(nn.Module):
             ),
         )
 
+    def _use_gvr_v2(self, ctx: StepCtx, groups: list[tuple]) -> bool:
+        """Require one local slice and a fully mapped prefix before unmasked scoring."""
+        if (
+            not self._gvr_v2
+            or ctx.cp_mapping is None
+            or ctx.nreq != 1
+            or ctx.cp_prompt_len < _GVR_V2_MIN_PROMPT_TOKENS
+            or len(ctx.segs) != 1
+            or ctx.segs[0][2] != 0
+            or ctx.paged
+            or ctx.published
+            or ctx.publish is not None
+            or ctx.floor is not None
+            or self.owner is None
+            or not any(gvr_v2_group_supported(group) for group in groups)
+            or torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing()
+            or torch.are_deterministic_algorithms_enabled()
+        ):
+            return False
+        width = ctx.segs[0][3] // self.ratio
+        columns = _table(ctx, self.owner, GLOBAL).shape[1]
+        per_page = _STATE_PAGE_ROWS // self.ratio
+        pages = (width + per_page - 1) // per_page
+        if not 0 < pages <= columns:
+            return False
+        start = np.zeros(1, dtype=np.int64)
+        return bool(
+            ctx.kvm.kvm.batch_intervals_mapped(
+                [(self.owner, CSA2CacheRole.GLOBAL)],
+                start,
+                np.asarray([pages], dtype=np.int64),
+                columns,
+                rows=start,
+            )
+        )
+
     def _index_topk(self, ctx, x, qr, pos):
         o = self.owner
         q = qr  # (data, scales): the fused store quantized the index queries
@@ -701,6 +756,7 @@ class _Attention(nn.Module):
                 (self.cand_block, self.cand_topk) if self.is_cand_source else None,
                 self.prefill_self_sampling,
                 scheds,
+                fused_prefix=self._use_gvr_v2(ctx, plan[0]),
             )
         else:
             span = -(-max(s[3] for s in ctx.segs) // self.ratio)
