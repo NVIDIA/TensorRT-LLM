@@ -454,3 +454,33 @@ class Csa2OProjectionFp8In(OpWrapper):
 
 csa2_o_projection = Csa2OProjection()
 csa2_o_projection_fp8_in = Csa2OProjectionFp8In()
+
+
+def csa2_o_a_latent(att, pos, cos_sin, wo_a, wo_a_scale):
+    """Inverse RoPE and O-A, with the same BF16 intermediate for either O-B consumer."""
+    from tensorrt_llm._torch.modules.low_m_gemm import fp8_grouped_lowm
+
+    g, r, d = wo_a.shape
+    return fp8_grouped_lowm(
+        att.contiguous(),
+        wo_a.view(g * r, d),
+        wo_a_scale.view(g * r // _BLOCK, d // _BLOCK),
+        r,
+        inverse_rope=(pos, cos_sin.view(-1, 2, 32), _HEAD_DIM),
+    )
+
+
+def can_fuse_o_b(lamport, n, wo_a, wo_b):
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.sm103_support import sm103_ob_supported
+
+    return (
+        n == 6
+        and lamport is not None
+        and lamport.mnnvl
+        and lamport.nranks == 8
+        and wo_a.shape == (1, 1024, 4096)
+        and wo_b.shape == (5120, 1024)
+        and _lowm_fits(n, 1024, 4096, wo_a)
+        and _lowm_fits(n, 5120, 1024, wo_b)
+        and sm103_ob_supported(wo_b.device)
+    )

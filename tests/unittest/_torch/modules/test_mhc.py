@@ -4513,6 +4513,88 @@ def test_sm103_mhc_coef_v2(monkeypatch: pytest.MonkeyPatch) -> None:
         assert not module._tc_counters.any()
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+    reason="requires SM103",
+)
+@pytest.mark.parametrize("replica,quant", [(None, None), (None, "nvfp4"), (0, None)])
+def test_sm103_mhc_replica_watchdog_ptx(tmp_path, monkeypatch, replica, quant):
+    """Single-group GEN warmup can have rank skew after the barrier. Only replicas time out."""
+    import cutlass.cute as cute
+
+    from tensorrt_llm._torch.modules.mhc import mhc_lowm
+
+    compile_kernel = cute.compile
+
+    def compile_with_ptx(*args, **kwargs):
+        opts = kwargs.get("options", "")
+        kwargs["options"] = f"{opts} --keep-ptx --dump-dir {tmp_path}".strip()
+        return compile_kernel(*args, **kwargs)
+
+    monkeypatch.setattr(cute, "compile", compile_with_ptx)
+    # Bypass the warmup cache without changing it. Compile both TEP8 FFN output modes
+    # and the row exchange as a positive control, without launching a stalled collective.
+    exchange = replica is not None
+    mhc_lowm._compiled_allreduce_boundary.__wrapped__(
+        6,
+        5120,
+        1e-6,
+        8,
+        use_pdl=True,
+        moe=(55, 8, torch.float32) if exchange else None,
+        ctas_per_token=4,
+        mnnvl=True,
+        quant=quant,
+        mbar_exchange=True,
+        early_moe_rows=True,
+        early_clear=exchange,
+        own_slot=True,
+        handover_warp=True,
+        replica=replica,
+    )
+    (ptx_file,) = tmp_path.glob("*.ptx")
+    ptx = ptx_file.read_text()
+    assert ("%globaltimer" in ptx) == exchange
+    assert ("@late trap;" in ptx) == exchange
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+    reason="requires SM103",
+)
+def test_sm103_dkg_obar_rejects_invalid_workspace():
+    """Reject undersized buffers before a multicast store can be issued."""
+
+    from tensorrt_llm._torch.modules.mhc.mhc_lowm import ReplicaLamportWorkspace, hc_dkg_obar
+
+    _require_sm103_mhc()
+
+    workspace = ReplicaLamportWorkspace.__new__(ReplicaLamportWorkspace)
+    with pytest.raises(ValueError, match="TP8 MNNVL"):
+        hc_dkg_obar(None, None, None, None, None, None, None, None, 1e-6, None, workspace)
+
+    def tensor(*shape, dtype=torch.bfloat16):
+        return torch.empty(shape, dtype=dtype, device="cuda")
+
+    with pytest.raises(RuntimeError, match="mhc_dkg_obar_sm103 expected"):
+        torch.ops.trtllm.mhc_dkg_obar_sm103(
+            tensor(6, 1024),
+            tensor(5120, 1024, dtype=torch.float8_e4m3fn),
+            tensor(5120, 32, dtype=torch.uint8),
+            tensor(6, 4, 5120),
+            tensor(6, 4, dtype=torch.float32),
+            tensor(6, 4, 4, dtype=torch.float32),
+            tensor(6, 4, dtype=torch.float32),
+            tensor(5120),
+            tensor(1, dtype=torch.float32),
+            tensor(16, dtype=torch.float32),
+            tensor(16, dtype=torch.float32),
+            tensor(9, dtype=torch.uint32),
+            1e-6,
+            0,
+        )
+
+
 @requires_cuda
 @pytest.mark.parametrize("num_tokens", [6, 12, 24, 48, 96, 128])
 def test_sm103_mhc_coef_exact_and_cuda_graph(num_tokens: int):

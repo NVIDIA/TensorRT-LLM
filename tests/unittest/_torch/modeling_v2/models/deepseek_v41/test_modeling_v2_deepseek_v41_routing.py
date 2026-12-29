@@ -18,6 +18,7 @@ import ast
 import importlib
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -41,6 +42,8 @@ pytestmark = pytest.mark.cpu_only
 
 _DUMMY_MODEL = "/tmp/dummy_model"
 _DSPARK = DSparkDecodingConfig(max_draft_len=5)
+_EMBEDDED_DSPARK = DSparkDecodingConfig(max_draft_len=5)
+_EMBEDDED_DSPARK.__dict__["draft_is_embedded_in_target"] = True
 _DEP2_TARGET = (
     "models.deepseek_v41.flash_nvfp4__sm_103__dep2.modeling."
     "ModelingV2DeepseekV41FlashNvfp4Sm103Dep2"
@@ -262,6 +265,15 @@ CASES = [
     _case("cep2", "cep2"),
     _case("tep8-dspark", "tep8", modes=("unset", "auto", "require")),
     _case("tep8", "tep8", spec=None),
+    _case("tp8-three-replicas", "tep8", target=_DEFAULT_TARGET, modes=("require",),
+          args=dict(tensor_parallel_size=8, moe_expert_parallel_size=1, moe_replica_size=3),
+          fields=dict(speculative_config=_EMBEDDED_DSPARK), spec=_EMBEDDED_DSPARK,
+          mapping=dict(world_size=24, moe_replica_size=3, moe_ep_size=1, moe_tp_size=8, gpus_per_node=4)),
+    _case("replicas-without-dspark", "tep8", "MoE replicas require DSpark", spec=None,
+          mapping=dict(world_size=24, moe_replica_size=3, moe_ep_size=1, moe_tp_size=8, gpus_per_node=4)),
+    _case("replicas-with-three-drafts", "tep8", "MoE replicas require DSpark",
+          spec=DSparkDecodingConfig(max_draft_len=3),
+          mapping=dict(world_size=24, moe_replica_size=3, moe_ep_size=1, moe_tp_size=8, gpus_per_node=4)),
     _case("dep8-dspark", "dep8", modes=("unset", "auto", "require")),
     _case("dep8", "dep8", spec=None),
     _case("dep8-lm-head-tp", "dep8", mapping=dict(enable_lm_head_tp_in_adp=True)),
@@ -509,6 +521,59 @@ def _model_config(case) -> ModelConfig:
     return ModelConfig(**fields)
 
 
+def test_replica_layer_passes_partial_to_next_boundary(monkeypatch):
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__default.attention_tp import (
+        core,
+    )
+
+    hidden = torch.arange(12).view(6, 2)
+    residual = torch.zeros(6, 4, 2)
+    workspace = SimpleNamespace(rows=slice(2, 4))
+    partial = SimpleNamespace(replica_workspace=None)
+    packed = torch.arange(24).view(6, 4)
+    scales = torch.arange(12)
+
+    def ffn(rows, counts, unfinalized, xq):
+        assert unfinalized and torch.equal(rows, hidden[2:4])
+        assert torch.equal(xq[0], packed[2:4]) and torch.equal(xq[1], scales[4:8])
+        return partial
+
+    class Attention:
+        o_a_w = wo_b = wo_b_s = None
+
+        def __call__(self, *args, defer_ob):
+            assert defer_ob
+
+    layer = SimpleNamespace(
+        attn=Attention(),
+        mapping=SimpleNamespace(moe_replica_size=3),
+        engram=None,
+        lamport=object(),
+        _split=lambda n: True,
+        _split_boundary=lambda *args: (residual, hidden),
+        _coefficients=lambda *args, **kwargs: (None, None, None, None),
+        moe=SimpleNamespace(boundary_quantizes=lambda n: True, g1=1),
+        _ffn=ffn,
+        _reduce_unfinalized=object(),
+        ffn_norm=None,
+        norm_eps=1e-6,
+    )
+    monkeypatch.setattr(core, "can_fuse_o_b", lambda *args: True)
+    monkeypatch.setattr(core, "hc_dkg_obar", lambda *args: (residual, hidden, (packed, scales)))
+    stream = SimpleNamespace(wait_event=lambda event: None)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
+    result = core._Layer.forward(
+        layer,
+        core._HcState(residual, torch.ones(6, 4)),
+        None,
+        SimpleNamespace(all_rank_num_tokens=None),
+        None,
+        replica_workspace=workspace,
+    )
+    assert result.x_prev is partial and partial.replica_workspace is workspace
+    assert result.residual.shape[0] == 6
+
+
 @pytest.mark.parametrize("case", CASES)
 def test_routing(case, monkeypatch):
     # route as if this were the case's GPU (a GB300 unless the case says otherwise), wherever the test actually runs
@@ -538,6 +603,46 @@ def test_routing(case, monkeypatch):
             assert got is None
         else:
             assert got is not None and _qualified(got) == want, mode
+
+
+@pytest.mark.parametrize("mode", ["off", "require"])
+@pytest.mark.parametrize(
+    "draft, error",
+    [("example/replica-draft", "resolved local DSpark"), ("local", "embedded DSpark")],
+)
+def test_worker_rejects_unverified_replica_draft(mode, draft, error, tmp_path):
+    # Direct workers can bypass the LLM constructor and its Hub download.
+    args = TorchLlmArgs(
+        model=_DUMMY_MODEL,
+        modeling_v2=mode,
+        moe_replica_size=3,
+        tensor_parallel_size=8,
+        moe_expert_parallel_size=1,
+        disable_mm_encoder=True,
+        gpus_per_node=4,
+        speculative_config=DSparkDecodingConfig(
+            max_draft_len=5, speculative_model=str(tmp_path) if draft == "local" else draft
+        ),
+    )
+    config = ModelConfig(pretrained_config=_config(), mapping=args.parallel_config.to_mapping())
+    with pytest.raises(ValueError, match=error):
+        modeling_v2_resolve(config, args)
+
+
+@pytest.mark.parametrize("mode", ["off", "auto", "require"])
+def test_unsupported_replica_count_cannot_fall_back(mode):
+    args = TorchLlmArgs(
+        model=_DUMMY_MODEL,
+        modeling_v2=mode,
+        moe_replica_size=2,
+        tensor_parallel_size=8,
+        moe_expert_parallel_size=1,
+        disable_mm_encoder=True,
+        gpus_per_node=4,
+    )
+    config = ModelConfig(pretrained_config=_config(), mapping=args.parallel_config.to_mapping())
+    with pytest.raises(ValueError, match="moe_replica_size=2 is unsupported"):
+        modeling_v2_resolve(config, args)
 
 
 def test_cep2_is_opt_in(monkeypatch):
@@ -728,3 +833,44 @@ def test_perf_sanity_recipes_declare_compatible_kv_cache_dtypes(monkeypatch):
         assert len(set(swa_formats.values())) == 1, (path.name, swa_formats)
 
     assert checked >= 3, f"Expected at least 3 DeepSeek-V4.1 Modeling V2 perf recipes in {perf_dir}"
+
+
+@pytest.mark.parametrize(
+    "n,contexts,requests,replay,eligible",
+    [
+        (6, 0, 1, False, True),
+        (5, 0, 1, False, False),
+        (6, 1, 1, False, False),
+        (6, 0, 2, False, False),
+        (6, 0, 1, True, False),
+    ],
+)
+def test_replica_interlayer_workspace(monkeypatch, n, contexts, requests, replay, eligible):
+    from unittest.mock import Mock
+
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__default.attention_tp import (
+        core,
+    )
+
+    plan = object() if replay else None
+    monkeypatch.setattr(core, "csa2_step_replay_plan", lambda *args: plan)
+    workspace = object()
+    seen = []
+
+    def layer(state, ctx, metadata, engram, spec, rows, replica_workspace=None):
+        seen.append(replica_workspace)
+        return state
+
+    model = Mock(
+        layers=[layer] * 3,
+        replica_workspace=workspace,
+        encoder_replay_enabled=True,
+        decoder_replay_split=1,
+    )
+    model._prologue.return_value = (torch.empty(n, 4, 1), torch.empty(n, 4), None)
+    model._engram_launch.return_value = {}
+    model._enter_decoder.side_effect = lambda layer, state, ctx, *args: (state, ctx, None)
+    core.ModelingV2Core._run_layers(
+        model, Mock(n=n, nreq=requests), Mock(), Mock(num_contexts=contexts), torch.zeros(n)
+    )
+    assert seen == ([workspace, workspace, None] if eligible else [None] * 3)

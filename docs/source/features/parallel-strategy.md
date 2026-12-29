@@ -199,6 +199,57 @@ Then set `--config parallel_config.yaml` in `trtllm-serve` or `trtllm-bench`.
 The product of `moe_tensor_parallel_size` and `moe_expert_parallel_size` must equal `tensor_parallel_size`.
 ```
 
+#### MoE replicas for DeepSeek-V4.1 Flash
+
+The SM103 NVFP4 text target can use three MPI groups of eight GPUs in one NVLink domain.
+All groups process the same requests. Each group stores a full set of expert shards.
+Set `moe_replica_size` to a positive integer. The default of 1 keeps one group.
+The PyTorch backend rejects replica counts other than 1 and 3 before starting workers.
+Three groups require an embedded DSpark draft with five draft tokens and confidence scheduling disabled.
+Use one MoE cluster. Disaggregated serving supports only one group.
+Keep the cache transceiver backend disabled for three groups.
+For a Hub draft, the loader checks the embedded weights after download.
+The built-in V1 model requires multiple nodes for the MNNVL workspace.
+Launch 24 ranks and add these settings to your DSpark configuration.
+
+```yaml
+modeling_v2: require
+tensor_parallel_size: 8
+moe_expert_parallel_size: 1
+moe_replica_size: 3
+enable_attention_dp: false
+disable_mm_encoder: true
+```
+
+For the built-in V1 text model, set `modeling_v2: "off"` instead.
+Select the model explicitly. Automatic fallback is disabled for three replicas.
+
+Use one pipeline stage and one context-parallel rank. In a six-row decode step for a single request,
+each group computes two FFN rows and shares them with all three groups before the next layer.
+The last FFN and steps with other row counts use full rows. For DSpark, corresponding TP ranks
+share the first replica's accepted tokens, lengths and draft tokens before advancing to the next step.
+Warm up before graph capture. The three groups use per-hop TP gathers for Markov sampling.
+An attached frontend can run without MPI. The engine workers still require MPI and validate their
+actual topology. The frontend's GPU count does not describe the engine's placement.
+
+Use the same MPI parent and the same ordered workers throughout the session.
+Start 24 fresh processes if worker placement changes.
+Use a prelaunched MPI session or let the engine own the worker pool.
+For supervised startup, set a finite `startup_timeout_s`.
+The V1 path uses NCCL for Engram and keeps WKV replicated.
+
+Treat all 24 workers as one failure domain. The five-second device check covers a missing
+row publication. It cannot interrupt a blocked MPI setup call or a DSpark NCCL decision gather.
+Set a progress deadline in the serving supervisor based on the longest expected prefill and
+decode steps. Monitor progress while requests are active, and monitor worker exits independently.
+On a timeout or worker failure, stop routing new requests, fail outstanding requests and terminate
+the entire engine. Relaunch all groups together and wait for warmup and readiness before routing
+traffic again. An interrupted request does not resume automatically.
+
+Before deployment, stall a worker between row exchange and the acceptance or draft gather in
+a staging environment. Verify that the supervisor removes the engine from service within the
+configured deadline, restarts all ranks and completes a fresh request after recovery.
+
 ## Wide Expert Parallelism (Wide-EP)
 
 Wide Expert Parallelism (Wide-EP) is TensorRT LLM's advanced solution for large-scale MoE model inference. It addresses the challenges of traditional expert parallelism through intelligent load balancing and expert replication strategies.

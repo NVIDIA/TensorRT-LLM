@@ -5,6 +5,7 @@ all-reduce (and, for the MoE, the top-k combine) done inside the same launch."""
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Optional
 
 import torch
@@ -48,7 +49,8 @@ class HcAllreducePostCollapseNorm(OpWrapper):
     A collective: every rank of the group must call it in the same order, and it shares the engine's one-shot
     workspace with `AllReduce`, so calls interleave only with that. Verified by the multi-rank test (needs
     `world` GPUs). `reference` needs a way to sum over the group: the test attaches `reference_sum` to the
-    workspace object.
+    workspace object. For replica partials, the test also supplies `reference_gather` to concatenate
+    the updated rows from the replicas in group order.
     """
 
     def __call__(
@@ -90,9 +92,16 @@ class HcAllreducePostCollapseNorm(OpWrapper):
         nvfp4_scale: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The group's sum (`allreduce.reference_sum`, finalizing a `MoeUnfinalized` first), then the split boundary."""
+        workspace = getattr(x_partial, "replica_workspace", None)
+        if workspace is not None:
+            x_partial = replace(x_partial, replica_workspace=None)
         part = x_partial.finalize() if hasattr(x_partial, "finalize") else x_partial
+        summed = allreduce.reference_sum(part)
+        if workspace is not None:
+            # Exchange contributions. Each receiver applies its own full boundary state.
+            summed = allreduce.reference_gather(summed)
         out = hc_post_collapse_norm.reference(
-            allreduce.reference_sum(part),
+            summed,
             residual,
             post_prev,
             comb_prev,
@@ -118,6 +127,15 @@ class HcAllreducePostCollapseNorm(OpWrapper):
         nvfp4_scale: Optional[torch.Tensor] = None,
     ) -> None:
         part = x_partial.shared if hasattr(x_partial, "finalize") else x_partial
+        workspace = getattr(x_partial, "replica_workspace", None)
+        if workspace is not None:
+            assert residual.shape == (6, 4, 5120) and part.shape == (2, 5120)
+            assert nvfp4_scale is None and allreduce.nranks == 8
+            assert x_partial.perm.shape[0] == 2
+            rows = workspace.rows
+            residual, post_prev, comb_prev, pre_mix = (
+                t[rows] for t in (residual, post_prev, comb_prev, pre_mix)
+            )
         hc_post_collapse_norm.is_valid(
             part, residual, post_prev, comb_prev, pre_mix, norm_weight, norm_eps
         )

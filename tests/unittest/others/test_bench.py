@@ -1003,6 +1003,49 @@ def test_report_reads_config_json_in_the_hugging_face_format(tmp_path):
     assert engine["quantization"] is None
 
 
+@pytest.mark.parametrize("replicas", [1, 3])
+def test_report_uses_launched_ranks(monkeypatch, replicas, tmp_path):
+    cfg = _benchmark_runtime_config("pytorch")
+    options = tmp_path / "runtime.yaml"
+    options.write_text(
+        f"tensor_parallel_size: 8\nmoe_expert_parallel_size: 1\nmoe_replica_size: {replicas}\n"
+    )
+    cfg.extra_llm_api_options = str(options)
+    cfg.explicit_cli_keys = set()
+    ranks = 8 * replicas
+
+    def launch(**kwargs):
+        tp = kwargs["tensor_parallel_size"]
+        pp = kwargs["pipeline_parallel_size"]
+        parallel = SimpleNamespace(
+            tp_size=tp,
+            pp_size=pp,
+            moe_ep_size=kwargs["moe_expert_parallel_size"],
+            world_size=tp * pp * kwargs["moe_replica_size"],
+        )
+        return SimpleNamespace(args=SimpleNamespace(parallel_config=parallel))
+
+    monkeypatch.setattr(benchmark_module, "PyTorchLLM", launch)
+    monkeypatch.setattr(ReportUtility, "_query_gpu_info", lambda self: None)
+    benchmark_module.get_llm(cfg, cfg.get_llm_args())
+    keeper = StatsKeeper()
+    keeper.register_request_perf_item(_perf_item(0, num_out=4, decoding_iteration=3))
+    keeper.set_energy(1.0)
+    lengths = PercentileStats.from_iterable([8])
+    metadata = DatasetMetadata(
+        isl_stats=lengths, osl_stats=lengths, seq_len_stats=lengths, num_requests=1
+    )
+    report = ReportUtility(keeper, metadata, cfg, mock.MagicMock(), {})
+    result = report.get_statistics_dict()
+    assert result["world_info"]["world_size"] == ranks
+    assert result["world_info"]["tp_size"] == 8
+    assert result["world_info"]["pp_size"] == result["world_info"]["ep_size"] == 1
+    assert result["performance"]["output_throughput_per_gpu_tok_s"] == (
+        report.output_throughput_tok_s / ranks
+    )
+    assert result["energy"]["average_gpu_power"] == report.statistics.total_gpu_power / ranks
+
+
 _RELEASE_ENV = "TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE"
 
 
@@ -1010,11 +1053,16 @@ _RELEASE_ENV = "TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE"
 def llm_kwargs(monkeypatch: pytest.MonkeyPatch) -> Callable[..., dict]:
     """``get_llm``, returning the LLM's keyword arguments instead of an LLM."""
     monkeypatch.delenv(_RELEASE_ENV, raising=False)
-    monkeypatch.setattr(benchmark_module, "PyTorchLLM", lambda **kwargs: kwargs)
-    runtime_config = SimpleNamespace(iteration_log=None, backend="pytorch")
+    args = SimpleNamespace(
+        parallel_config=SimpleNamespace(world_size=1, tp_size=1, pp_size=1, moe_ep_size=-1)
+    )
+    monkeypatch.setattr(
+        benchmark_module, "PyTorchLLM", lambda **kwargs: SimpleNamespace(args=args, kwargs=kwargs)
+    )
+    runtime_config = _benchmark_runtime_config("pytorch")
 
     def get_llm_kwargs(**kwargs: object) -> dict:
-        return benchmark_module.get_llm(runtime_config, {"model": "org/model", **kwargs})
+        return benchmark_module.get_llm(runtime_config, {"model": "org/model", **kwargs}).kwargs
 
     return get_llm_kwargs
 

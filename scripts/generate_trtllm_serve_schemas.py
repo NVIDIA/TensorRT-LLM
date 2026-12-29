@@ -957,6 +957,7 @@ def generate_disagg_schema() -> dict:
         config = _schema_for(TorchLlmArgs.model_fields[config_name].annotation, schema)
         for name, field in aliases.items():
             properties[name] = copy.deepcopy(config["properties"][field])
+    properties["moe_replica_size"]["const"] = 1
     worker = _schema_for(extract_ctx_gen_cfgs, schema)
     # Only type is required and supplied internally; revisit if worker inputs gain required fields.
     worker["properties"].pop("type")

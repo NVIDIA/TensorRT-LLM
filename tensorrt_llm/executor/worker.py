@@ -1246,6 +1246,16 @@ def worker_main(
         # killed worker may not complete its MPI future. Registering the workers at
         # this point lets the proxy observe such a death while it is still waiting
         # for the READY signal.
+        replica_startup = supervised is None and getattr(
+            llm_args, "moe_replica_size", 1) == 3
+
+        def notify_proxy(status):
+            if not replica_startup:
+                return worker_init_status_queue.notify_with_retry(status)
+            from tensorrt_llm._startup import notify_replica_proxy
+
+            return notify_replica_proxy(worker_init_status_queue, status)
+
         if is_leader and worker_process_identities_signal is not None:
             identities_msg = (worker_process_identities_signal, None,
                               worker_process_identities)
@@ -1299,7 +1309,7 @@ def worker_main(
                         for i, addr in enumerate(multi_frontend_addrs)
                     ]
                     resources.pop_all()
-            elif not worker_init_status_queue.notify_with_retry(identities_msg):
+            elif not notify_proxy(identities_msg):
                 # The failed status queue cannot report its own failure. Let this
                 # escape through the MPI future so the proxy can observe it.
                 raise RuntimeError(
@@ -1309,13 +1319,22 @@ def worker_main(
                      "green")
 
         try:
-            worker = worker_cls(postproc_worker_config=postproc_worker_config,
-                                is_llm_executor=is_llm_executor,
-                                hf_model_dir=hf_model_dir,
-                                tokenizer=tokenizer,
-                                llm_args=llm_args,
-                                rpc_addr=rpc_addr,
-                                hmac_key=hmac_key)
+            from tensorrt_llm._startup import multicast_notifier
+
+            # Only the ordinary proxy understands the phase messages.
+            notify = notify_proxy if is_leader and replica_startup else None
+            token = multicast_notifier.set(notify)
+            try:
+                worker = worker_cls(
+                    postproc_worker_config=postproc_worker_config,
+                    is_llm_executor=is_llm_executor,
+                    hf_model_dir=hf_model_dir,
+                    tokenizer=tokenizer,
+                    llm_args=llm_args,
+                    rpc_addr=rpc_addr,
+                    hmac_key=hmac_key)
+            finally:
+                multicast_notifier.reset(token)
         except Exception as e:
             # Classify here: the cause chain and traceback are lost once the
             # exception is pickled to the proxy.
@@ -1334,8 +1353,7 @@ def worker_main(
                     delivered, _ = worker_init_status_queue.notify_with_retry_reply(
                         error_msg, match=lambda ack: ack == "ERROR_ACK")
                 else:
-                    delivered = worker_init_status_queue.notify_with_retry(
-                        error_msg)
+                    delivered = notify_proxy(error_msg)
                 if not delivered:
                     logger.error("Failed to deliver error message to proxy")
             finally:
@@ -1443,8 +1461,7 @@ def worker_main(
                         if not delivered:
                             raise RuntimeError(
                                 "Controller did not acknowledge READY")
-                    elif not worker_init_status_queue.notify_with_retry(
-                            ready_msg):
+                    elif not notify_proxy(ready_msg):
                         logger.warning(
                             "Failed to deliver ready signal to proxy, continuing anyway"
                         )

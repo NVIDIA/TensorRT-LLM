@@ -25,7 +25,7 @@ from tensorrt_llm._torch.modules.linear import (
     mxfp8_quantize_activation,
     uses_cute_dsl_mxfp8_quantization,
 )
-from tensorrt_llm._torch.modules.mhc.mhc_lowm import Csa2ObMhc, Csa2ObPartials
+from tensorrt_llm._torch.modules.mhc.mhc_lowm import Csa2ObLatent, Csa2ObMhc, Csa2ObPartials
 from tensorrt_llm._torch.modules.multi_stream_utils import do_multi_stream
 from tensorrt_llm._torch.modules.rms_norm import RMSNorm
 from tensorrt_llm._torch.utils import MxFp8QuantizedTensor, is_torch_compiling
@@ -56,7 +56,7 @@ from .params import (
     RowTransform,
     q_fp8_scale_exponent,
 )
-from .sm103_support import is_sm103_device, sm103_aux_supported
+from .sm103_support import is_sm103_device, sm103_aux_supported, sm103_ob_supported
 
 if TYPE_CHECKING:
     from .backend import CSA2TrtllmAttention
@@ -1728,7 +1728,7 @@ class DeepseekV41Attention(nn.Module):
         out: torch.Tensor | None = None,
         cute_min_rows: int | None = None,
         allowed_backends: tuple[str, ...] | None = None,
-    ) -> torch.Tensor | Csa2ObPartials:
+    ) -> torch.Tensor | Csa2ObLatent | Csa2ObPartials:
         from .projection import mxfp8_linear_quantized
 
         linear = self.o_b_proj
@@ -1806,7 +1806,7 @@ class DeepseekV41Attention(nn.Module):
         rotated_back: bool = False,
         *,
         streamk_mhc: Csa2ObMhc | None = None,
-    ) -> torch.Tensor | Csa2ObPartials | None:
+    ) -> torch.Tensor | Csa2ObLatent | Csa2ObPartials | None:
         """O-A with inverse RoPE fused (unless the output is ``rotated_back`` already), then O-B,
         for a small step; None when not applicable."""
         rows = output.shape[0]
@@ -1836,7 +1836,21 @@ class DeepseekV41Attention(nn.Module):
                 mxfp8_lowm_linear,
             )
 
-            # Both kernels load their weights before the PDL wait: O-B's stream in under O-A.
+            scales = None
+            if (
+                streamk_mhc is not None
+                and streamk_mhc.defer_lowm
+                and quantize
+                and not linear.reduce_output
+                and self._lowm_projects(linear, rows)
+                and (rows, groups, rank, depth) == (6, 1, 1024, 4096)
+                and linear.weight.shape == (5120, 1024)
+                and linear.weight.is_contiguous()
+            ):
+                from tensorrt_llm._torch.modules.low_m_gemm import mxfp8_linear_scale
+
+                if sm103_ob_supported(output.device):
+                    scales = mxfp8_linear_scale(linear)
             latent = fp8_grouped_lowm(
                 output.reshape(rows, -1).contiguous(),
                 self.o_a_proj.view(groups * rank, depth),
@@ -1851,6 +1865,8 @@ class DeepseekV41Attention(nn.Module):
                 ),
                 n_tiles=lowm_tiles(groups * rank, rows, rank),
             )
+            if scales is not None:
+                return Csa2ObLatent(latent, linear.weight, scales.view(torch.uint8))
             if not (quantize and self._lowm_projects(linear, rows)):
                 return self._o_b(latent)
             projected = mxfp8_lowm_linear(
@@ -1998,7 +2014,9 @@ class DeepseekV41Attention(nn.Module):
                 self, [output.flatten(1)], positions, prequantized=prequantized, o_b=self._o_b
             )
         if rotated_back:
-            return self._project_output_small_m(output, positions, rotated_back=True)
+            return self._project_output_small_m(
+                output, positions, rotated_back=True, streamk_mhc=streamk_mhc
+            )
         if self._o_a_fp8_block128 and inverse_rope_applied:
             raise ValueError("Grouped 128-block FP8 owns its fused inverse-RoPE/quantization")
         if self.projection_quantization == "bf16":
@@ -2248,7 +2266,7 @@ class DeepseekV41Attention(nn.Module):
         hidden_states_mxfp8: MxFp8QuantizedTensor | MhcPrefillInput | None = None,
         out: torch.Tensor | None = None,
         streamk_mhc: Csa2ObMhc | None = None,
-    ) -> torch.Tensor | Csa2ObPartials:
+    ) -> torch.Tensor | Csa2ObLatent | Csa2ObPartials:
         """Return [tokens, hidden_size] (or requested Stream-K FP32 partials for mHC).
 
         ``positions`` and ``compressed_positions`` are contiguous CUDA int32

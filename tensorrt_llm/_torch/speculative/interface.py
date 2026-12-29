@@ -2462,7 +2462,13 @@ def _flag_nonfinite_rows(rows: torch.Tensor,
     from ..distributed.ops import allgather
     gathered = allgather(flags, mapping, dim=0)
     assert isinstance(gathered, torch.Tensor)
-    return gathered.view(mapping.tp_size, -1).any(dim=0)
+    flags = gathered.view(mapping.tp_size, -1).any(dim=0)
+    if getattr(mapping, "moe_replica_size", 1) > 1:
+        # Every TP group now has one vote. Share failures before any sampler removes a request.
+        votes = torch.ops.trtllm.allgather(flags.view(-1, 1), None,
+                                           mapping.moe_replica_group)
+        flags = votes.view(mapping.moe_replica_size, -1).any(dim=0)
+    return flags
 
 
 def _publish_nonfinite_request_flags(
@@ -3208,8 +3214,9 @@ class SpecWorkerBase(nn.Module, ABC):
                                          dtype=torch.int,
                                          device=logits.device)
         if edits_logits:
-            self._commit_accepted_tokens((accepted_tokens, num_accepted_tokens),
-                                         batch_size, spec_metadata)
+            accepted_tokens, num_accepted_tokens = self._commit_accepted_tokens(
+                (accepted_tokens, num_accepted_tokens), batch_size,
+                spec_metadata)
         if watermark_plans is not None:
             self._commit_watermark(spec_metadata,
                                    watermark_plans,
@@ -3235,7 +3242,7 @@ class SpecWorkerBase(nn.Module, ABC):
         next_new_tokens = torch.empty((batch_size, 1),
                                       dtype=torch.int,
                                       device=logits.device)
-        next_new_tokens[:, 0] = target_tokens
+        next_new_tokens[:, 0] = accepted_tokens[:, 0]
 
         return {
             'logits': logits,

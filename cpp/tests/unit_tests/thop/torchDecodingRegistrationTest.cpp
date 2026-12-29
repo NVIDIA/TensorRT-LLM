@@ -46,6 +46,7 @@ constexpr TorchRegistration kRegistrations[]
         {"trtllm::globaltimer_stamp", c10::DispatchKey::CUDA, true},
         {"trtllm::low_m_router_sm103", c10::DispatchKey::CUDA, true},
         {"trtllm::mhc_coef_sm103", c10::DispatchKey::CUDA, true},
+        {"trtllm::mhc_dkg_obar_sm103", c10::DispatchKey::CUDA, true},
         {"trtllm::mhc_post_collapse_norm_sm103", c10::DispatchKey::CUDA, true},
         {"trtllm::mhc_rms_norm_mxfp8_1280_sm103", c10::DispatchKey::CUDA, true},
         {"trtllm::mhc_fused_qnorm_mxfp8_swa_scatter_sm103", c10::DispatchKey::CUDA, true},

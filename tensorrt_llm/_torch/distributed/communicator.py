@@ -220,6 +220,29 @@ class _ObjectSendHandle(Protocol):
         ...
 
 
+@contextmanager
+def replica_setup(mapping: Mapping, stage: str) -> Generator[None, None, None]:
+    """Converge local or TP-local setup failures before the next session collective.
+
+    All live workers must enter in the same order. This cannot recover a failed
+    process or an error inside a collective that has not returned on every rank.
+    """
+    if getattr(mapping, "moe_replica_size", 1) != 3:
+        yield
+        return
+    error = None
+    try:
+        yield
+    except Exception as exc:  # noqa: BLE001 -- propagate only after the vote
+        error = exc
+    status = None if error is None else f"{type(error).__name__}: {error}"
+    outcomes = Distributed.get(mapping).allgather(status)
+    for rank, failure in enumerate(outcomes):
+        if failure is not None:
+            raise RuntimeError(
+                f"Replica {stage} failed on rank {rank}: {failure}") from error
+
+
 class Distributed(ABC):
 
     if TYPE_CHECKING:
@@ -282,6 +305,10 @@ class Distributed(ABC):
     @property
     def world_size(self):
         return self.mapping.world_size
+
+    @property
+    def moe_replica_size(self):
+        return self.mapping.moe_replica_size
 
     @property
     def has_tp(self):
@@ -993,6 +1020,8 @@ class MPIDist(Distributed):
         super().__init__(mapping)
         self._cp_comm = None
         self._tp_comm = None
+        self._replica_tp_session = None
+        self.replica_exchanges = {}
         self._pp_comm = None
         # Comm identity and active parent bind each cached membership to its
         # rank space; externally supplied/replaced comms are translated once.
@@ -1171,6 +1200,29 @@ class MPIDist(Distributed):
 
     @property
     def tp_comm(self):
+        if getattr(self.mapping, "moe_replica_size", 1) == 3:
+            # Distributed.get caches by topology across worker sessions. Bind
+            # even negative exchange decisions to the live MPI parent.
+            parent = mpi_comm()
+            members = tuple(self.mapping.tp_group)
+            session = self._replica_tp_session
+            if (session is None or session[0] is not parent
+                    or session[1] != members):
+                self._validate_world_size()
+                group = parent.Get_group()
+                try:
+                    subgroup = group.Incl(members)
+                    try:
+                        comm = parent.Create_group(subgroup)
+                    finally:
+                        subgroup.Free()
+                finally:
+                    group.Free()
+                self.replica_exchanges.clear()
+                self._replica_tp_session = (parent, members)
+                self._profile_groups["tp"] = (comm, parent, list(members))
+                self._tp_comm = comm
+            return self._tp_comm
         if self._tp_comm is None:
             self._validate_world_size()
             mapping = self.mapping

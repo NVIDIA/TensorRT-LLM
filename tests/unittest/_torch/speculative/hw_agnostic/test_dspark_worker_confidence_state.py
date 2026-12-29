@@ -31,6 +31,7 @@ pytestmark = pytest.mark.cpu_only
 
 def _worker(num_rows=2):
     worker = DSv4DSparkWorker.__new__(DSv4DSparkWorker)
+    worker.mapping = SimpleNamespace(moe_replica_size=1)
     worker.spec_config = SimpleNamespace(max_draft_len=3)
     worker.return_confidence = True
     worker._scratch_slot = num_rows

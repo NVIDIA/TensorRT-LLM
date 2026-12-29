@@ -1446,3 +1446,147 @@ def test_ipc_queue_rejects_non_finite_or_negative_recv_timeout_before_socket_cre
     with pytest.raises(ValueError, match="recv_timeout"):
         IpcQueue(is_server=True, recv_timeout=bad_timeout)
     assert not ctx_called
+
+
+@pytest.mark.parametrize("owner", ["proxy", "llm", "shared"])
+@pytest.mark.parametrize("stalled", [(0,), (17,), tuple(range(24))])
+def test_multicast_timeout_before_exit_joins(monkeypatch, owner, stalled):
+    from tensorrt_llm._startup import MULTICAST_STATUS, startup_owner
+
+    proxy = _proxy_awaiting_worker_init(owner == "proxy", ready_status=(MULTICAST_STATUS, True))
+    proxy._replica_startup = True
+    # All 24 workers are live. Some or all have yet to return from CUDA,
+    # their peers are waiting at the final agreement. No worker reports death.
+    streams = [_Future() for _ in range(24)]
+    for rank, stream in enumerate(streams):
+        if rank not in stalled:
+            stream.set_result(None)
+    queue = proxy.worker_init_status_queue
+    queue.poll.side_effect = lambda wait: not queue.get.called or all(s.done() for s in streams)
+    proxy._detect_worker_death_during_init = lambda: None
+    proxy._handle_background_error = lambda: None
+    ticks = iter([0, 59, 60])
+    monkeypatch.setattr(proxy_module, "time", Mock(monotonic=lambda: next(ticks)))
+    events = []
+    session = proxy.mpi_session
+    session.shutdown_abort.side_effect = lambda reason: events.append("proxy")
+    session.release_exit_joins.side_effect = lambda: events.append("release")
+    token = startup_owner.set(
+        (session if owner == "llm" else object(), lambda reason: events.append("llm"))
+    )
+    try:
+        with pytest.raises(TimeoutError, match="multicast"):
+            proxy._wait_for_executor_workers_ready()
+    finally:
+        startup_owner.reset(token)
+    assert events == (["release"] if owner == "shared" else [owner, "release"])
+
+
+@pytest.mark.parametrize("success", [False, True])
+def test_multicast_status_preserves_worker_result(success):
+    from tensorrt_llm._startup import MULTICAST_STATUS, multicast_notifier, notify_multicast
+
+    messages = []
+    token = multicast_notifier.set(lambda msg: messages.append(msg) or True)
+    try:
+        notify_multicast(True)
+        if success:
+            notify_multicast(False)
+    finally:
+        multicast_notifier.reset(token)
+    assert messages[0] == (MULTICAST_STATUS, True)
+    proxy = _proxy_awaiting_worker_init(True, ready_status=messages[0])
+    proxy._replica_startup = True
+    result = (proxy.READY_SIGNAL, None) if success else (RuntimeError("local CUDA error"), "trace")
+    proxy.worker_init_status_queue.get.side_effect = [*messages, result]
+    assert proxy._wait_for_executor_workers_ready() == result
+
+
+@pytest.mark.parametrize("outcome", ["ready", "error", "end", "dead", "timeout"])
+def test_multicast_deadline_drains_queued_results(monkeypatch, outcome):
+    from tensorrt_llm._startup import MULTICAST_STATUS, replica_ack
+
+    start = (MULTICAST_STATUS, True)
+    proxy = _proxy_awaiting_worker_init(True, ready_status=start)
+    proxy._replica_startup = True
+    proxy._handle_background_error = Mock()
+    status = (
+        (RuntimeError("CUDA fault"), "trace") if outcome == "error" else (proxy.READY_SIGNAL, None)
+    )
+    messages = [start, start]
+    if outcome == "end":
+        messages.append((MULTICAST_STATUS, False))
+    if outcome not in ("dead", "timeout"):
+        messages.append(status)
+    queue = _FakeWorkerInitStatusQueue(messages)
+    proxy.worker_init_status_queue = queue
+    proxy._detect_worker_death_during_init = Mock(
+        return_value=RuntimeError("rank died") if outcome == "dead" else None
+    )
+    # Time advances immediately after the first ACK, before the worker can send READY.
+    monkeypatch.setattr(proxy_module, "time", Mock(monotonic=lambda: 61 if queue.acks else 0))
+    waits = []
+    poll = queue.poll
+    queue.poll = lambda t: waits.append(t) or poll(t)
+    if outcome == "dead":
+        with pytest.raises(RuntimeError, match="rank died"):
+            proxy._wait_for_executor_workers_ready()
+    elif outcome == "timeout":
+        with pytest.raises(TimeoutError, match="multicast"):
+            proxy._wait_for_executor_workers_ready()
+    else:
+        assert proxy._wait_for_executor_workers_ready() == status
+        assert queue.acks == [replica_ack(start)] * 2 + [replica_ack(status)]
+    assert waits[:3] == [1, 0, 0]
+    if outcome == "end":
+        assert waits[-1] == 1
+
+
+def test_replica_startup_matches_phase_and_does_not_wait_for_end():
+    from tensorrt_llm._startup import MULTICAST_STATUS, notify_replica_proxy, replica_ack
+
+    queue = Mock()
+    queue.notify_with_retry_reply.return_value = (True, None)
+    messages = [
+        (b"WORKER_PROCESS_IDENTITIES",),
+        (MULTICAST_STATUS, True),
+        (b"READY",),
+        (RuntimeError(),),
+    ]
+    for msg in messages:
+        assert notify_replica_proxy(queue, msg)
+        matches = queue.notify_with_retry_reply.call_args.kwargs["match"]
+        assert not matches("ACK")
+        assert [matches(replica_ack(other)) for other in messages] == [
+            other is msg for other in messages
+        ]
+    queue.put_nowait.side_effect = RuntimeError("queue closed")
+    assert notify_replica_proxy(queue, (MULTICAST_STATUS, False))
+    queue.put_nowait.assert_called_once_with((MULTICAST_STATUS, False))
+    assert queue.notify_with_retry_reply.call_count == len(messages)
+
+
+@pytest.mark.parametrize("owner", ["absent", "other", "matching"])
+def test_replica_pool_requires_matching_owner(monkeypatch, owner):
+    from types import SimpleNamespace
+
+    from tensorrt_llm._startup import startup_owner
+
+    pool = Mock(n_workers=24)
+    abort = Mock()
+    callback = (pool if owner == "matching" else object(), abort)
+    # Stop before creating the IPC queues.
+    monkeypatch.setattr(proxy_module, "print_colored", Mock(side_effect=RuntimeError("bound pool")))
+    token = startup_owner.set(None if owner == "absent" else callback)
+    try:
+        accepted = owner == "matching"
+        error = RuntimeError if accepted else ValueError
+        with pytest.raises(error, match="bound pool" if accepted else "startup owner"):
+            GenerationExecutorProxy(
+                {"llm_args": SimpleNamespace(moe_replica_size=3)}, 24, mpi_session=pool
+            )
+    finally:
+        startup_owner.reset(token)
+    pool.submit.assert_not_called()
+    pool.release_exit_joins.assert_not_called()
+    abort.assert_not_called()

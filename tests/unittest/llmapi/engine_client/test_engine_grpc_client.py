@@ -1894,6 +1894,7 @@ def test_grpc_proxy_edge_cases_and_contracts(
     monkeypatch.setattr("tensorrt_llm.llmapi.llm_utils.download_hf_partial", _fake_partial)
     monkeypatch.setattr("tensorrt_llm.llmapi.llm_utils.download_hf_model", _fake_full)
     fake_llm_args = SimpleNamespace(
+        moe_replica_size=1,
         model="org/remote-model",
         speculative_model="org/draft-model",
         backend="pytorch",

@@ -1057,6 +1057,7 @@ class GenerationExecutorProxy(GenerationExecutor):
         postproc_worker_config, worker_postproc_config = _serve_engine_postproc_config(
             postproc_worker_config, self._serve_engine_wire_mode)
         _llm_args = worker_kwargs.get("llm_args", None)
+        self._replica_startup = getattr(_llm_args, "moe_replica_size", 1) == 3
         _env_overrides = getattr(_llm_args, "env_overrides", None)
         if (os.environ.get("TRTLLM_SHM_POSTPROC_RELAY", "").strip()
                 or (isinstance(_env_overrides, dict)
@@ -1121,6 +1122,15 @@ class GenerationExecutorProxy(GenerationExecutor):
                 # external session must match the model's world size exactly;
                 # fail loudly instead of starting the wrong number of executors.
                 validate_session_world_size(mpi_session, model_world_size)
+                if self._replica_startup and not isinstance(
+                        mpi_session,
+                    (MpiCommSession, RemoteMpiCommSessionClient)):
+                    from tensorrt_llm._startup import startup_owner
+
+                    owner = startup_owner.get()
+                    if owner is None or owner[0] is not mpi_session:
+                        raise ValueError(
+                            "A replica worker pool needs its startup owner")
                 logger_debug('using external mpi session ...\n', "yellow")
                 self.mpi_session = mpi_session
 
@@ -3344,6 +3354,12 @@ class GenerationExecutorProxy(GenerationExecutor):
         """
         if self._owns_mpi_session:
             self.mpi_session.shutdown_abort(reason=reason)
+        else:
+            from tensorrt_llm._startup import startup_owner
+
+            owner = startup_owner.get()
+            if owner is not None and owner[0] is self.mpi_session:
+                owner[1](reason)
 
     def _fail_initialization(self,
                              error: BaseException,
@@ -3488,16 +3504,35 @@ class GenerationExecutorProxy(GenerationExecutor):
 
     def _wait_for_executor_workers_ready(self) -> tuple:
         """Wait for worker readiness while monitoring published processes."""
+        from tensorrt_llm._startup import MULTICAST_STATUS, replica_ack
+
         worker_processes_registered = False
-
+        replica = getattr(self, "_replica_startup", False)
+        deadline = None
+        # Identity and START each retry at most five times. Bound the drain
+        # even when a faulty worker sends duplicates after the deadline.
+        drain = 12
         while True:
-            if self.worker_init_status_queue.poll(1):
+            wait = 1.0
+            if deadline is not None:
+                wait = max(0.0, min(wait, deadline - time.monotonic()))
+            if drain and self.worker_init_status_queue.poll(wait):
+                if wait == 0:
+                    drain -= 1
                 status = self.worker_init_status_queue.get()
-                # Send ACK to the worker
-                self.worker_init_status_queue.put("ACK")
-                logger.info("get signal from executor worker")
-
                 signal = status[0]
+                if replica and signal == MULTICAST_STATUS:
+                    if not status[1]:
+                        deadline = None
+                        drain = 12
+                        continue
+                    if deadline is None:
+                        deadline = time.monotonic() + 60
+                self.worker_init_status_queue.put(
+                    replica_ack(status) if replica else "ACK")
+                logger.info("get signal from executor worker")
+                if replica and signal == MULTICAST_STATUS:
+                    continue
                 if signal == self.WORKER_PROCESS_IDENTITIES_SIGNAL:
                     if len(status) != 3:
                         raise RuntimeError(
@@ -3529,6 +3564,11 @@ class GenerationExecutorProxy(GenerationExecutor):
                 logger.error(message)
                 self._fail_initialization(RuntimeError(message), death)
             self._handle_background_error()
+            if wait == 0:
+                self._fail_initialization(
+                    TimeoutError(
+                        "Replica multicast initialization timed out after 60 seconds"
+                    ))
 
     def _register_worker_processes(self, status: tuple) -> None:
         """Register identities returned by locally spawned MPI workers.
