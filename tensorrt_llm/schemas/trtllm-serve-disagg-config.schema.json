@@ -2405,20 +2405,33 @@
       "type": "object"
     },
     "DisaggEncoderOptions": {
-      "properties": {
-        "cuda_graph_config": {
-          "if": {
-            "required": [
-              "multi_item_seq_lens"
-            ],
-            "type": "object"
-          },
-          "then": {
-            "$ref": "#/$defs/EncodeCudaGraphConfig"
+      "if": {
+        "properties": {
+          "num_instances": {
+            "not": {
+              "const": 0
+            }
           }
-        },
+        }
+      },
+      "properties": {
         "encode_only": {
           "const": true
+        }
+      },
+      "then": {
+        "properties": {
+          "cuda_graph_config": {
+            "if": {
+              "required": [
+                "multi_item_seq_lens"
+              ],
+              "type": "object"
+            },
+            "then": {
+              "$ref": "#/$defs/EncodeCudaGraphConfig"
+            }
+          }
         }
       }
     },
@@ -2990,19 +3003,7 @@
             ]
           },
           "then": {
-            "properties": {
-              "cuda_graph_config": {
-                "if": {
-                  "required": [
-                    "multi_item_seq_lens"
-                  ],
-                  "type": "object"
-                },
-                "then": {
-                  "$ref": "#/$defs/EncodeCudaGraphConfig"
-                }
-              }
-            }
+            "$ref": "#/$defs/DisaggEncoderOptions"
           }
         },
         {
@@ -13619,6 +13620,36 @@
     },
     {
       "if": {
+        "properties": {
+          "encode_only": {
+            "const": false
+          }
+        },
+        "required": [
+          "encode_only"
+        ]
+      },
+      "then": {
+        "properties": {
+          "context_servers": {
+            "properties": {
+              "encode_only": {
+                "const": false
+              }
+            }
+          },
+          "generation_servers": {
+            "properties": {
+              "encode_only": {
+                "const": false
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
         "anyOf": [
           {
             "properties": {
@@ -13626,6 +13657,11 @@
                 "properties": {
                   "encode_only": {
                     "const": true
+                  },
+                  "num_instances": {
+                    "not": {
+                      "const": 0
+                    }
                   }
                 },
                 "required": [
@@ -13644,6 +13680,11 @@
                 "properties": {
                   "encode_only": {
                     "const": true
+                  },
+                  "num_instances": {
+                    "not": {
+                      "const": 0
+                    }
                   }
                 },
                 "required": [
@@ -13659,7 +13700,19 @@
         ]
       },
       "then": {
-        "$ref": "#/$defs/DisaggEncoderOptions"
+        "properties": {
+          "cuda_graph_config": {
+            "if": {
+              "required": [
+                "multi_item_seq_lens"
+              ],
+              "type": "object"
+            },
+            "then": {
+              "$ref": "#/$defs/EncodeCudaGraphConfig"
+            }
+          }
+        }
       }
     },
     {

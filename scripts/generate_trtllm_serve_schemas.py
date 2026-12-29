@@ -286,15 +286,16 @@ def _encoder_parallel_launch_rules() -> list[dict]:
     ]
 
 
-def _multi_item_encoder_graph() -> dict:
+def _encoder_graph_options() -> dict:
     """With encode_only, even a null layout selects the encoder graph validator."""
-    return {
+    graph = {
         "if": {"type": "object", "required": ["multi_item_seq_lens"]},
         "then": {"$ref": "#/$defs/EncodeCudaGraphConfig"},
     }
+    return {"properties": {"cuda_graph_config": graph}}
 
 
-def _launch_rules() -> list[dict]:
+def _launch_rules(*, encoder_options: dict | None = None) -> list[dict]:
     """Top-level rules for DWDP, encoder parallelism, graph mode and deferred release.
 
     ``_dwdp_launch_rules()``, ``_encoder_parallel_launch_rules()``, plus
@@ -383,7 +384,7 @@ def _launch_rules() -> list[dict]:
         },
         {
             "if": _is_set_to("encode_only", {"const": True}),
-            "then": {"properties": {"cuda_graph_config": _multi_item_encoder_graph()}},
+            "then": encoder_options or _encoder_graph_options(),
         },
         {
             "if": _is_set_to("kv_cache_config", defer),
@@ -1097,7 +1098,11 @@ def generate_disagg_schema() -> dict:
         _schema_for(RouterConfig, schema)["properties"]["type"]
     )
     worker["additionalProperties"] = False
-    worker["allOf"] = [*_launch_rules(), {"$ref": f"#/$defs/{_DYNAMIC_EPLB_PREFILL_SCHEMA}"}]
+    encoder_options = {"$ref": "#/$defs/DisaggEncoderOptions"}
+    worker["allOf"] = [
+        *_launch_rules(encoder_options=encoder_options),
+        {"$ref": f"#/$defs/{_DYNAMIC_EPLB_PREFILL_SCHEMA}"},
+    ]
     schema["$defs"]["DisaggServerBlock"] = worker
 
     orchestrator = _schema_for(extract_disagg_cfg, schema)["properties"]
@@ -1129,26 +1134,29 @@ def generate_disagg_schema() -> dict:
         "maximum": (1 << DISAGG_NODE_ID_BITS) - 1,
     }
     properties.update(orchestrator)
-    # extract_disagg_cfg inherits top-level options and rejects conflicting duplicates.
+    # extract_disagg_cfg checks duplicate flags before extract_ctx_gen_cfgs omits disabled roles.
+    # Only a role that creates workers can select the graph mode. The default is one instance.
+    active_instances = {"not": {"const": 0}}
     schema["$defs"]["DisaggEncoderOptions"] = {
-        "properties": {
-            "encode_only": {"const": True},
-            "cuda_graph_config": _multi_item_encoder_graph(),
-        }
+        "properties": {"encode_only": {"const": True}},
+        "if": {"properties": {"num_instances": active_instances}},
+        "then": _encoder_graph_options(),
     }
-    encoder_options = {"$ref": "#/$defs/DisaggEncoderOptions"}
-    schema["allOf"].append(
-        {
-            "if": _is_set_to("encode_only", {"const": True}),
-            "then": {"properties": {role: encoder_options for role in roles}},
-        }
-    )
+    for flag in (True, False):
+        options = encoder_options if flag else {"properties": {"encode_only": {"const": False}}}
+        schema["allOf"].append(
+            {
+                "if": _is_set_to("encode_only", {"const": flag}),
+                "then": {"properties": {role: options for role in roles}},
+            }
+        )
     # A role can also inherit the graph. Its flag must not affect its sibling's local graph.
     role_encoder = _required_property("encode_only", {"const": True})
+    role_encoder["properties"]["num_instances"] = active_instances
     schema["allOf"].append(
         {
             "if": {"anyOf": [_is_set_to(role, role_encoder) for role in roles]},
-            "then": encoder_options,
+            "then": _encoder_graph_options(),
         }
     )
     # Mirror extract_disagg_cfg(): output-length prediction needs the context-first schedule.
