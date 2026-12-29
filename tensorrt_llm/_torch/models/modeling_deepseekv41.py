@@ -95,7 +95,7 @@ from ..modules.multi_stream_utils import do_multi_stream
 from ..moe.fused_moe.impl_contract import MOE_DECODE_OPTIONS, MoEDecodeOptions
 from ..moe.fused_moe.moe_scheduler import routes_padding_nowhere
 from ..pyexecutor.breakable_cuda_graph import eager_on_graph, is_in_breakable_cuda_graph
-from ..pyexecutor.runtime_hooks import RuntimeHooks
+from ..pyexecutor.runtime_hooks import CtxDecoderHoldPolicy, RuntimeHooks
 from ..speculative import SpecMetadata
 from ..speculative.dspark import DSparkSpecMetadata
 from ..utils import AuxStreamType, MxFp8QuantizedTensor, decode_stream_priority
@@ -4706,6 +4706,10 @@ class _ContextOnlyLogitsProcessor(nn.Module):
         return hidden_states.new_zeros((batch_size, self.vocab_size), dtype=torch.float32)
 
 
+# SM103 context passes hold up to 4K final-window rows, each request up to 3 passes: fewer decoder passes.
+_SM103_CTX_DECODER_HOLD = CtxDecoderHoldPolicy(max_rows=4096, max_times=3)
+
+
 @register_auto_model("DeepseekV41ForCausalLM")
 class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
     """DeepSeek-V4.1.
@@ -4743,6 +4747,7 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
             decode_batch_at_graph_cap=True,
             autotune_full_generation_batch=True,
             ctx_pass_pairing=True,
+            ctx_decoder_hold=_SM103_CTX_DECODER_HOLD if get_sm_version() == 103 else None,
         )
 
     def __pp_init__(self) -> None:
