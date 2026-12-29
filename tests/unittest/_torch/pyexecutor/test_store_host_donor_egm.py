@@ -1069,12 +1069,16 @@ def test_an_error_after_a_measured_segment_registers_publishes_the_stop_with_it(
     assert unit["lent"] == 8 * GIB and unit["egm_uncharged"] is True
 
 
-@pytest.mark.parametrize(("failed_writes", "auto"), [(0, False), (1, False), (0, True)])
+@pytest.mark.parametrize(
+    ("failed_writes", "auto", "early"),
+    [(0, False, False), (1, False, False), (0, True, False), (1, False, True), (1, True, True)],
+)
 def test_a_fixed_donors_uncharged_segment_stops_a_measured_donor_of_the_job(
-    logs, tmp_path, monkeypatch, failed_writes, auto
+    logs, tmp_path, monkeypatch, failed_writes, auto, early
 ):
     monkeypatch.delenv("SLURM_JOB_ID", raising=False)
-    # A publication the registry refuses is retried until it lands.
+    # A publication the registry refuses is retried until it lands; ``early``:
+    # the peer passes after writes recover, before the retry.
     monkeypatch.setattr(shd, "FIXED_PUBLISH_RETRY_S", 0.01)
     write, fails = shd.NodeRegistry._write, [failed_writes]
 
@@ -1094,19 +1098,26 @@ def test_a_fixed_donors_uncharged_segment_stops_a_measured_donor_of_the_job(
         node_lock=str(tmp_path / "node.lock"),
         **({"late_auto": _late_auto()} if auto else {}),
     )
+    if early:
+        owner._retry_fixed_uncharged = lambda: None  # the test runs the retry below
     owner.start_startup()
     owner.wait_startup()
     # A fixed donor lends on; an AUTO one stops and publishes alike.
     assert owner._egm_stop == ("egm_uncharged" if auto else None)
     path = str(tmp_path / shd.REGISTRY_NAME.format(uid=os.getuid()))
-    for _ in range(500):
+    for _ in range(0 if early else 500):
         if owner._fixed_unpublished is None:
             break
         time.sleep(0.01)
-    (unit,) = shd.NodeRegistry(path, "nojob").units().values()
-    assert unit["egm_uncharged"] is True and unit["weight"] == unit["lent"] == 0
+    if not early:
+        (unit,) = shd.NodeRegistry(path, "nojob").units().values()
+        assert unit["egm_uncharged"] is True and unit["weight"] == unit["lent"] == 0
     driver = Driver(node, {0: 10**15, 1: 10**15})
     probes = shd.MeasuredProbes(registry_path=path, environ={})
     observer = make_donor([], node, driver, measured=shd.MeasuredAuto(), probes=probes)
     assert observer._auto_lend_egm_locked(0, 8 * GIB, []) == 0 and driver.calls == []
     assert observer.egm_stop == "egm_uncharged"
+    if early:  # the stop lands; an AUTO donor's own stop keeps the pending file too
+        owner._publish_fixed_uncharged(*owner._fixed_unpublished)
+        pending = shd._pending_stop_path(shd.NodeRegistry(path, "nojob"))
+        assert os.path.exists(pending) is auto
