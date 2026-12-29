@@ -909,6 +909,45 @@ def test_tokenizer_packs_single_prompt() -> None:
     )
 
 
+def test_tokenize_ids_preserves_only_plain_integer_lists_in_range() -> None:
+    from unittest.mock import Mock, call
+
+    from transformers import BatchEncoding
+
+    from tensorrt_llm.inputs import tokenization
+
+    with patch.object(tokenization, "_can_defer_tokenization", return_value=True):
+        for int32, limit in ((True, 2**31), (False, 2**63)):
+            for ids in ([], [-limit, 0, limit - 1]):
+                tokenizer = Mock(return_value=BatchEncoding({"input_ids": ids}))
+                assert tokenization._tokenize_ids(tokenizer, "a", int32=int32) is ids
+                tokenizer.assert_called_once_with("a", return_tensors=None)
+
+            for value in (-limit - 1, limit, True, 1.5, np.int64(1), None, [1]):
+                encoded = BatchEncoding({"input_ids": [0, value, 2]})
+                tokenizer = Mock(side_effect=[encoded, ValueError("fallback")])
+                with pytest.raises(ValueError, match="fallback"):
+                    tokenization._tokenize_ids(tokenizer, "a", int32=int32)
+                assert tokenizer.call_args_list == [
+                    call("a", return_tensors=None),
+                    call("a", return_tensors="pt"),
+                ]
+
+
+@pytest.mark.parametrize("value", [True, 1.5])
+def test_tokenize_ids_casts_mixed_lists(value: bool | float) -> None:
+    from transformers import ByT5Tokenizer
+
+    from tensorrt_llm.inputs.tokenization import _tokenize_ids
+
+    tokenizer = ByT5Tokenizer()
+    with patch.object(tokenizer, "build_inputs_with_special_tokens", return_value=[3, value, 4]):
+        expected = tokenizer("abc", return_tensors="pt").input_ids[0].to(torch.int32).tolist()
+        actual = _tokenize_ids(tokenizer, "abc", int32=True)
+    assert actual == expected
+    assert all(type(i) is int for i in actual)
+
+
 def test_custom_call_keeps_tensor_options() -> None:
     from unittest.mock import Mock
 

@@ -22,6 +22,8 @@ a prompt tokenizes to the same ids no matter which of them produced it.
 from __future__ import annotations
 
 import copy
+import itertools
+import operator
 import re
 import threading
 import weakref
@@ -339,7 +341,12 @@ def _tokenize_ids(
     ):
         ids = tokenizer(text, return_tensors=None).input_ids
         limit = 2**31 if int32 else 2**63
-        if type(ids) is list and all(type(i) is int and -limit <= i < limit for i in ids):
+        # NumPy can infer int64 for mixed lists that contain bool or NumPy scalars.
+        if (
+            type(ids) is list
+            and all(map(operator.is_, map(type, ids), itertools.repeat(int)))
+            and (not ids or (-limit <= min(ids) and max(ids) < limit))
+        ):
             return ids
     encoded = tokenizer(text, return_tensors="pt")
     row = (encoded["input_ids"] if isinstance(encoded, Mapping) else encoded.input_ids)[0]
