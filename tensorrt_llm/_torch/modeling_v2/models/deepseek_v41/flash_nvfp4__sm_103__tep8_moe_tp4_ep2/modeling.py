@@ -298,6 +298,10 @@ _ENGRAM_PROJECT_AT = 0
 _ENGRAM_SECOND_AT = 4
 # TP16 on SM107: low-M weight boundary that takes a rank's whole Engram WKV shard in one launch.
 _WKV_WHOLE_LOWM_BYTES = 20 << 20  # 20 MiB
+# SM103 LL decode: loop index that issues the second Engram layer's projection, once the first layers are queued.
+_ENGRAM_STAGGER_AT = 3
+# The rows of an LL decode step: one request's token and its five drafts.
+_LL_ROWS = 6
 _RING = ENGRAM_RING  # positions of history per slot (the family's ring)
 _MAX_REQS = 4096
 _UNIFORM_ROWS, _UNIFORM_MAX_L = (
@@ -408,6 +412,7 @@ class _Engram(nn.Module):
         self.table = None
         self.wkv = None
         self.wkv_q = self.wkv_cols = self.alpha = self.gate_w = None  # see `load`
+        self.wkv_whole = None  # this rank's WKV shard as one operand (`prepare_whole`), or None
         self.q_weight = nn.Parameter(torch.ones(self.hc, self.dim), requires_grad=False)
         self.k_weight = nn.Parameter(torch.ones(self.hc, self.dim), requires_grad=False)
         self.allreduce = engine_allreduce_create(mapping)
@@ -552,6 +557,22 @@ class _Engram(nn.Module):
             done.record()
         kv.record_stream(cur)
         return kv
+
+    def whole_fits(self) -> bool:
+        """Whether one low-M launch takes this rank's whole WKV shard (`_WKV_WHOLE_LOWM_BYTES`). Shapes only."""
+        return self.wkv_q is not None and self.wkv_cols * self.wkv.shape[1] <= _WKV_WHOLE_LOWM_BYTES
+
+    def prepare_whole(self) -> None:
+        """At load: this rank's WKV shard as one operand for `project_whole` (views of `wkv` and `wkv_s`)."""
+        r0 = self.mapping.tp_rank * self.wkv_cols
+        w, ws = self.wkv[r0 : r0 + self.wkv_cols], self.wkv_s[r0 : r0 + self.wkv_cols]
+        self.wkv_whole = (w, ws, mxfp8_swizzled_scales(ws))
+
+    def project_whole(self, emb: torch.Tensor) -> torch.Tensor:
+        """This rank's WKV columns `[n, out / tp]` of the gathered lookup `emb` in one launch, on the current stream."""
+        return csa2_mxfp8_linear(
+            emb, *self.wkv_whole, self.alpha, lowm_max_weight_bytes=_WKV_WHOLE_LOWM_BYTES
+        )
 
     def forward_precomputed(
         self, x: torch.Tensor, kv: tuple, gather, projected: torch.cuda.Event
@@ -763,16 +784,28 @@ class _Moe(nn.Module):
             else t.narrow(0, self.offset - self.held_offset, self.local)
         )
 
-    def _run_on_tables(self, chunk: torch.Tensor, finalize: bool, xq=None, lamport: bool = False):
+    def _run_on_tables(
+        self,
+        chunk: torch.Tensor,
+        finalize: bool,
+        xq=None,
+        lamport: bool = False,
+        router_logits: Optional[torch.Tensor] = None,
+    ):
         """Decode sizes: the routing launch also writes the runner's routing tables for this rank's expert window;
-        unfinalized calls of `LOWM_MIN_ROWS`..`lowm_rows` rows run the CuTe pair (`lamport`: Lamport FC2 rows)."""
+        unfinalized calls of `LOWM_MIN_ROWS`..`lowm_rows` rows run the CuTe pair (`lamport`: Lamport FC2 rows).
+        `router_logits`: `chunk`'s router projection, already launched."""
         n = chunk.shape[0]
         if not finalize and xq is not None and LOWM_MIN_ROWS <= n <= self.fold_rows:
             return self._run_folded(chunk, xq, self.fold_flag, lamport)
         lowm = not finalize and LOWM_MIN_ROWS <= n <= self.lowm_rows
         tile = self._table_tile.get(n)
         tiles = [LOWM_TILE] if lowm else (list(ROUTING_TABLE_TILES) if tile is None else [tile])
-        logits = dsv4_router_logits(chunk, self.gate_weight)
+        logits = (
+            router_logits
+            if router_logits is not None
+            else dsv4_router_logits(chunk, self.gate_weight)
+        )
         if (
             xq is not None
         ):  # the FFN boundary wrote the NVFP4 rows (`self.g1`): the launch only routes
@@ -843,13 +876,18 @@ class _Moe(nn.Module):
         xq=None,
         image: Optional[torch.Tensor] = None,
         lamport: bool = False,
+        router_logits: Optional[torch.Tensor] = None,
     ):
         if image is None and routing_tables_fit(
             chunk.shape[0], self.local, self.cfg.n_routed_experts
         ):
-            return self._run_on_tables(chunk, finalize, xq, lamport)
+            return self._run_on_tables(chunk, finalize, xq, lamport, router_logits)
         # Routing and the NVFP4 quantization of the rows in one launch (row-major scales, as the runner reads them).
-        logits = dsv4_router_logits(chunk, self.gate_weight)
+        logits = (
+            router_logits
+            if router_logits is not None
+            else dsv4_router_logits(chunk, self.gate_weight)
+        )
         if image is not None:
             assert self.gate_bias_vl is not None, "an image step needs the vision routing bias"
             topk_ids, topk_w, xq, xsf = dsv4_route_nvfp4_quant_image(
@@ -885,11 +923,18 @@ class _Moe(nn.Module):
         parts = [self._run(chunk, True, image=im)[0][0] for chunk, im in zip(chunks, imgs)]
         return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
 
-    def experts_unfinalized(self, x: torch.Tensor, xq=None, lamport: bool = False):
+    def experts_unfinalized(
+        self,
+        x: torch.Tensor,
+        xq=None,
+        lamport: bool = False,
+        router_logits: Optional[torch.Tensor] = None,
+    ):
         """-> (expert rows `[P, h]`, routing weights `[n, topk]`, row per (token, slot) or -1), routed and uncombined
-        for the next boundary's all-reduce to finalize; one chunk only. `lamport`: Lamport FC2 rows."""
+        for the next boundary's all-reduce to finalize; one chunk only. `lamport`: Lamport FC2 rows;
+        `router_logits`: `x`'s router projection, already launched."""
         assert x.shape[0] <= _MOE_MAX_T
-        out, topk_w = self._run(x, False, xq, lamport=lamport)
+        out, topk_w = self._run(x, False, xq, lamport=lamport, router_logits=router_logits)
         return out[0], topk_w, out[2]
 
     def forward(
@@ -1034,6 +1079,8 @@ class _Layer(nn.Module):
         self._shared_stream = (aux_stream_dict or {}).get(AuxStreamType.MoeShared)
         # Fill target that ends the shared side stream where its last GEMM cannot release at exit (set at load)
         self._se_fence: Optional[torch.Tensor] = None
+        # Captured steps of these rows launch the router projection ahead of the shared expert (set at load); 0: none
+        self._router_first_rows = 0
         self.allreduce = engine_allreduce_create(
             self.mapping, model_config.allreduce_strategy, torch.bfloat16
         )
@@ -1055,11 +1102,16 @@ class _Layer(nn.Module):
         sm103: bool = False,
         tp16_ll_decode: bool = False,
         sm103_decode: bool = False,
+        ll_decode: bool = False,
     ) -> None:
         """`lamport_fc2`: the model's Lamport FC2 buffer (`lowm_lamport_buffer`), or None. `sm103`: the GPU is SM103
         (`ModelingV2Core.sm103`). `tp16_ll_decode`: the low-latency decode of the TP16 layout on SM103
         (`ModelingV2Core.tp16_replicas` and `ll_decode`). `sm103_decode`: an SM103 generation server whose decode graphs
-        run six rows (`ModelingV2Core.sm103`, `generation_role` and `six_rows`)."""
+        run six rows (`ModelingV2Core.sm103`, `generation_role` and `six_rows`). `ll_decode`: the low-latency decode
+        (`ModelingV2Core.ll_decode`)."""
+        self._router_first_rows = (
+            _LL_ROWS if ll_decode and self.count_shared and self._shared_stream is not None else 0
+        )
         if not self.count_shared and self.shared.piece is not None:
             self._zero_shared = torch.zeros(
                 SHARED_LOWM_MAX_ROWS,
@@ -1200,17 +1252,39 @@ class _Layer(nn.Module):
         lamport = (
             unfinalized and self.moe.lamport_step(n) and (self.count_shared or skip_shared or split)
         )
+        router_logits = None
+        # MV2-EXCEPTION(target): graph-captured vs eager is this step's input: a captured step of the low-latency rows
+        # launches the same router projection earlier, ahead of the shared expert's fork.
+        if (
+            n == self._router_first_rows
+            and unfinalized
+            and xq is not None
+            and image is None
+            and not skip_shared
+            and shared_expert_lowm_serves(x)
+            and do_multi_stream()
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            # The shared expert waits for the router through its fork; the router waits for the FFN-entry boundary.
+            router_logits = dsv4_router_logits(x, self.moe.gate_weight)
+            x.record_stream(self._shared_stream)
+            logger.info_once(
+                "SM103 captured the six-row router projection before the shared expert",
+                key="v41_tep8_router_first",
+            )
         if skip_shared:  # read only by the consumers below (the combine and the boundary kernels)
             shared, done = self._zero_shared[:n], None
         else:
             shared, done = self._shared_overlapped(x, fence=lamport, split=split)
         if unfinalized:
-            fc2, scales, perm = self.moe.experts_unfinalized(x, xq, lamport)
+            fc2, scales, perm = self.moe.experts_unfinalized(x, xq, lamport, router_logits)
             routed = None
         else:
             routed = self.moe(x, all_rank_num_tokens, image)
         if done is not None:
             torch.cuda.current_stream().wait_event(done)
+            if router_logits is not None:
+                shared.record_stream(torch.cuda.current_stream())
         # Both replicas run the same tuning collectives. The MoE group sums one shared contribution.
         if not self.count_shared and not skip_shared and not split:
             shared.zero_()
@@ -1668,6 +1742,8 @@ class ModelingV2Core(DecoderModel):
         self._engram_defer = get_sm_version() == 107 and self.attn_mapping is not self.mapping
         self._engram_second = torch.cuda.Event()
         self.ll_gather = None  # see `post_load`
+        # Multi-stream steps of these rows stagger the Engram projections (`_engram_staggered`, set at load); 0: none
+        self._engram_stagger_rows = 0
         # A captured decode step's mark (`mark_prologue_start`, as the built-in DeepseekV41Model): the n-gram hash with
         # the Engram lookups, and the embedding with the stacked residual on `_prologue_stream`, wait only for it --
         # beside the engine's remaining input corrections. The model stream joins the prologue stream before layer 0:
@@ -1737,6 +1813,24 @@ class ModelingV2Core(DecoderModel):
             lamport.enable_sm103_six_rows(early_routes=True)
             attn_lamport.enable_sm103_six_rows(ob_early_reads=True)
 
+    def _configure_engram_stagger(self) -> int:
+        """At load: the LL decode's steps project each Engram layer's whole WKV shard on the Engram stream, the second
+        at `_ENGRAM_STAGGER_AT` (`_engram_staggered`) -> their rows, else 0."""
+        layers = [layer for layer in self.layers if layer.engram is not None]
+        if not (
+            self.ll_decode
+            and len(layers) == 2
+            and layers[1].layer_idx > _ENGRAM_STAGGER_AT
+            and all(
+                layer.engram.precomputes(_LL_ROWS, self.ll_gather) and layer.engram.whole_fits()
+                for layer in layers
+            )
+        ):
+            return 0
+        for layer in layers:
+            layer.engram.prepare_whole()
+        return _LL_ROWS
+
     def serve_images(self) -> None:
         """Called by the image model (`DeepseekV41ImageModel`) before the weights load: allocate `gate_bias_vl`."""
         self.serves_images = True
@@ -1799,9 +1893,11 @@ class ModelingV2Core(DecoderModel):
                 self.sm103,
                 self.tp16_replicas and self.ll_decode,
                 self.sm103 and self.generation_role and self.six_rows,
+                self.ll_decode,
             )
             if layer.engram is not None:
                 layer.engram.table.post_load_weights()  # an importer of a node-shared table waits for its owner
+        self._engram_stagger_rows = self._configure_engram_stagger()
         logger.info(
             f"modeling_v2 deepseek_v41 tep8 decode experts: rank {self.mapping.rank}, "
             + (
@@ -2434,7 +2530,8 @@ class ModelingV2Core(DecoderModel):
         embedding); each projection (gather the head shards, project this rank's WKV columns) is issued ahead of its
         layer (`_ENGRAM_PROJECT_AT`: both layers' at once, as the built-in sm_103 schedule) and fills `engram.kv`
         (layer -> `(tensor, gathered)`). -> {loop index: [issue the projections]}; empty where a
-        step is too wide for the peer-memory gathers (the Engram layers then look up and project in place)."""
+        step is too wide for the peer-memory gathers (the Engram layers then look up and project in place). Multi-stream
+        steps of `_engram_stagger_rows` rows take `_engram_staggered` instead."""
         layers = [layer for layer in self.layers if layer.engram is not None]
         if not layers or not all(
             layer.engram.precomputes(step.n, engram.gather) for layer in layers
@@ -2475,6 +2572,12 @@ class ModelingV2Core(DecoderModel):
                 (layer.layer_idx, e, e.lookup_async(layer_ids, stream, e.events[0], ordered=True))
             )
         n = step.n
+        if (
+            multi
+            and n == self._engram_stagger_rows
+            and _engram_side_gather_takes(engram.gather, n, looked)
+        ):
+            return self._engram_staggered(engram, looked, stream)
 
         def project():
             # As the built-in sm_103 decode graph (`_precompute_engram_kv_pair`): one peer-memory gather of both
@@ -2542,6 +2645,38 @@ class ModelingV2Core(DecoderModel):
             self._engram_side_project(engram, second, looked, stream)
 
         return {_ENGRAM_PROJECT_AT: [project_first], _ENGRAM_SECOND_AT: [project_second]}
+
+    @staticmethod
+    def _engram_staggered(engram: "_EngramStep", looked, stream) -> dict:
+        """Both lookups gathered on the Engram stream, then each layer's whole WKV shard projected and gathered there:
+        the first before loop 0, the second at `_ENGRAM_STAGGER_AT`, behind the model stream's launches so far."""
+        gather = engram.gather
+        # One stream keeps the group's gathers in one order on every rank.
+        with torch.cuda.stream(stream):
+            heads = engram_ll_allgather_pair(
+                gather, looked[0][2], looked[1][2], max_programs=ENGRAM_SIDE_MAX_PROGRAMS
+            )
+        if torch.cuda.is_current_stream_capturing():
+            logger.info_once(
+                "SM103 captured six-row Engram projections at layers "
+                f"{_ENGRAM_PROJECT_AT} and {_ENGRAM_STAGGER_AT}",
+                key="v41_engram_stagger",
+            )
+
+        def publish(index: int) -> None:
+            idx, e, _ = looked[index]
+            cur = torch.cuda.current_stream()
+            if index:
+                stream.wait_stream(cur)
+            with torch.cuda.stream(stream):
+                kv = engram_ll_allgather(
+                    gather, e.project_whole(heads[index]), ENGRAM_SIDE_MAX_PROGRAMS
+                )
+                e.events[1].record()
+            kv.record_stream(cur)
+            engram.kv[idx] = (kv, True)
+
+        return {_ENGRAM_PROJECT_AT: [lambda: publish(0)], _ENGRAM_STAGGER_AT: [lambda: publish(1)]}
 
     @staticmethod
     def _engram_side_project(engram: "_EngramStep", layer, emb: torch.Tensor, stream) -> None:
