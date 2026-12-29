@@ -599,6 +599,30 @@ def _run_linear_fallbacks(rank: int, world_size: int) -> None:
                 linear._refresh_fused_gemm_allreduce()
                 assert linear.use_fused_gemm_allreduce == (tp_size == 8)
 
+    # Check the measured FP8 shape exceptions without a large GPU allocation.
+    linear = Linear(
+        128 * world_size,
+        3072,
+        bias=False,
+        dtype=torch.bfloat16,
+        mapping=mapping,
+        tensor_parallel_mode=TensorParallelMode.ROW,
+        quant_config=QuantConfig(quant_algo=QuantAlgo.FP8_BLOCK_SCALES),
+        allreduce_strategy=AllReduceStrategy.NCCL,
+    )
+    for tp_size, global_k, fuse_at_4096 in (
+        (2, 3072, False),
+        (4, 3072, True),
+        (2, 12288, False),
+        (4, 12288, False),
+    ):
+        with (
+            patch.object(linear, "tp_size", tp_size),
+            patch.object(linear, "_gemm_allreduce_global_in_features", global_k),
+        ):
+            assert linear._fused_gemm_allreduce_applies(4096) is fuse_at_4096
+            assert linear._fused_gemm_allreduce_applies(4095)
+
     # Model an OSS_CUTLASS_ALLREDUCE_GEMM=OFF installation at class lookup.
 
     with patch.object(
