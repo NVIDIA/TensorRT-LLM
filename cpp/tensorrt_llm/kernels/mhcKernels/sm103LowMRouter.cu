@@ -137,7 +137,11 @@ __global__ __launch_bounds__(kWarps * 32, kMinBlocks) void routerKernel(
         float sum = 0.f;
 #pragma unroll
         for (int w = 0; w < kWarps; ++w)
-            sum += s_red[(w * 8 + row) * 8 + col];
+        {
+            // Keep subnormal partial sums when normal warp totals cancel under fast math.
+            float const partial = s_red[(w * 8 + row) * 8 + col];
+            asm("add.rn.f32 %0, %0, %1;" : "+f"(sum) : "f"(partial));
+        }
         C[int64_t(row) * N + n0 + col] = sum;
     }
 }

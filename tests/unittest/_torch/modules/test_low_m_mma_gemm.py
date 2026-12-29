@@ -512,6 +512,18 @@ def test_sm103_router_oa_exact(rows, monkeypatch):
         for a, b in zip(output, run(False)):
             assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
 
+    # The first two warp totals cancel to a subnormal before the third restores a normal sum.
+    scale = 2.0**-127
+    x.fill_(1)
+    router.zero_()
+    router[:, 0] = 4 * scale
+    router[:, 320] = -3 * scale
+    router[:, 640] = 3 * scale
+    graph.replay()
+    expected = torch.full_like(output[0], 4 * scale)
+    assert torch.equal(output[0], expected)
+    assert torch.equal(bf16_lowm_linear(x, router), expected)
+
 
 def test_sm103_low_m_dispatch(monkeypatch):
     from tensorrt_llm._torch.autotuner import OptimizationProfile
