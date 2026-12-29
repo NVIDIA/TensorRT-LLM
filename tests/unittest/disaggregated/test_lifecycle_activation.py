@@ -52,7 +52,7 @@ def activation(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     qualify = Mock(return_value=communicator)
     warning = Mock()
     monkeypatch.setattr(transceiver, "_retirement_executor_comm", qualify)
-    monkeypatch.setattr(transceiver.logger, "warning", warning)
+    monkeypatch.setattr(transceiver, "logger", Mock(wraps=transceiver.logger, warning=warning))
     return SimpleNamespace(
         mapping=mapping,
         manager=manager,

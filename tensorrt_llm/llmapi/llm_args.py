@@ -8612,10 +8612,16 @@ class CacheTransceiverConfig(StrictBaseModel, PybindMirror):
 
     @model_validator(mode='after')
     def validate_kv_sleep_transport(self) -> 'CacheTransceiverConfig':
-        if self.enable_kv_sleep and (self.transceiver_runtime == "CPP"
-                                     or self.backend
-                                     not in (None, "DEFAULT", "NIXL")):
+        if not self.enable_kv_sleep:
+            return self
+        if (self.transceiver_runtime == "CPP"
+                or (self.transceiver_runtime is None
+                    and not self.enable_pipelined_transfer)
+                or self.backend not in (None, "DEFAULT", "NIXL")):
             raise ValueError("enable_kv_sleep requires Python NIXL")
+        if self.kv_transfer_timeout_ms is None:
+            raise ValueError(
+                "enable_kv_sleep requires a finite kv_transfer_timeout_ms")
         return self
 
     @model_validator(mode='after')

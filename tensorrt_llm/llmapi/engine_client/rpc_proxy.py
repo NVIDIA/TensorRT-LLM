@@ -106,7 +106,8 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
         def control_error(method: str) -> Optional[Exception]:
             nonlocal error
             # A surviving rank zero must still receive shutdown.
-            if method not in ("setup_engine", "sleep", "wakeup"):
+            if method not in ("setup_engine", "sleep", "wakeup",
+                              "get_memory_status"):
                 return None
             with lock:
                 if error is None and check_remote is not None:

@@ -344,9 +344,10 @@ Ordinary registration uses the two-frame v6 handshake. A decode worker with
 `kv_transfer_timeout_ms` above 120,000 includes its timeout in rank registration.
 Upgrade context workers first because older builds reject this additional field.
 Each context worker retains unclaimed publications for at least 120 seconds
-and at least the longest local or registered transfer timeout. It retains
-cancellation evidence for at least 600 seconds and twice that timeout so a
-decode worker can request a replay after its receive deadline.
+and at least the local transfer timeout. A longer decode timeout extends only
+that request's lifetime. Cancellation evidence is retained for at least 600
+seconds and twice the local timeout, and through twice the decode timeout
+from publication, so the receiver can request a replay after its deadline.
 
 After a remap, decode
 rediscovers the context endpoints and verifies each writer's instance and rank

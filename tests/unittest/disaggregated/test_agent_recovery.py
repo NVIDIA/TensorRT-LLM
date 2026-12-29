@@ -381,8 +381,9 @@ def test_wake_registration_survives_lost_ack_and_reordered_delivery(worker, monk
         receiver._get_sender_info(params)
     assert loaded == {"decode11": b"initial"} and not receiver._sender_ep_instance_map
     assert len(frames[0]) == 2
-    assert sender._publication_ttl_s == (900.0 if late else 120.0)
-    assert sender._retirement_ttl_s == (1800.0 if late else 600.0)
+    assert sender._publication_ttl_s == 120.0
+    assert sender._retirement_ttl_s == 600.0
+    assert sender._peer_timeouts == ({"decode11": 900.0} if late else {})
     sender._sleep_fenced = True
     assert deliver(frames[0]) == [transfer.MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR]
     sender._sleep_fenced = False
@@ -1469,6 +1470,38 @@ def test_rebuild_replay_clears_peer_load_failures(worker, task, monkeypatch):
     sender._recover_agent.assert_not_called()
 
 
+def test_receive_budget_is_scoped_to_the_publication(monkeypatch: pytest.MonkeyPatch) -> None:
+    _, sender, _ = _make_sleep_worker(dp_size=2, peer_requests={})
+    now = 0.0
+    monkeypatch.setattr(transfer, "time", SimpleNamespace(monotonic=lambda: now))
+    sender._peer_timeouts["gen0"] = 900.0
+    sender._registrar.get_peer_overlap = lambda *_: SimpleNamespace(ranks=[0])
+    sender._registrar.get_peer_rank_info = lambda *_: SimpleNamespace(
+        dp_rank=0, self_endpoint="gen"
+    )
+    for rid, rank in [(901, 0), (902, 1)]:
+        info = _make_recv_req_info(
+            rid, bytes(16), instance_rank=rank, wants_no_submission_result=True
+        )
+        sender._respond_with_kv(b"peer", [b"REQUEST_DATA", info.to_bytes(), bytes(16)])
+    sender._peer_timeouts.clear()
+    now = 121.0
+    sender.sweep_stale_req_infos()
+    assert set(sender._peer_requests) == {901}
+    now = 901.0
+    sender.sweep_stale_req_infos()
+    assert not sender._peer_requests
+    now = 1502.0
+    sender.sweep_stale_req_infos()
+    assert set(sender._expired_publication_fences) == {901}
+    assert {key[0] for key in sender._expired_bounce_requests} == {901}
+    now = 1801.0
+    sender.sweep_stale_req_infos()
+    assert not sender._expired_bounce_requests
+    assert not sender._expired_publication_fences
+    assert not sender._extended_deadlines
+
+
 def test_prepare_sleep_retires_unused_adp_peer_publications_and_sweeps_without_sessions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1533,6 +1566,7 @@ def test_prepare_sleep_retires_unused_adp_peer_publications_and_sweeps_without_s
     )
 
     tw.prepare_sleep()
+    tw.stop_for_sleep()
 
     assert sender._sleep_fenced is True
     assert sender._peer_requests == {}
@@ -2313,6 +2347,7 @@ def test_prepare_sleep_single_dp_gen_first_fails_kv_and_aux_unblocks_rx_session(
     )
 
     tw0.prepare_sleep()
+    tw0.stop_for_sleep()
 
     assert sender0._sleep_fenced is True
     assert sender0._peer_requests == {}
@@ -2325,7 +2360,7 @@ def test_prepare_sleep_single_dp_gen_first_fails_kv_and_aux_unblocks_rx_session(
         0, rid, transfer.AgentResult.FAILED, kv_result_report_token=token0
     )
     assert len(queue0.items) == 3
-    first, second, barrier = queue0.items
+    barrier, first, second = queue0.items
     assert first == ("gen-ep", expected_rank0_kv)
     assert second == ("gen-ep", expected_rank0_aux)
     assert isinstance(barrier, threading.Event) and barrier.is_set()
@@ -2528,7 +2563,13 @@ def test_prepare_sleep_unclaimed_peer_publication_notifications(
     tw, sender, task_queue = _make_sleep_worker(dp_size=dp_size, peer_requests={rid: {0: info}})
 
     tw.prepare_sleep()
+    tw.resume_transfers()
+    assert sender._peer_requests == {rid: {0: info}}
+    assert not sender._pre_cancelled_rids
+    assert len(task_queue.items) == 1 and task_queue.items.pop().is_set()
 
+    tw.prepare_sleep()
+    tw.stop_for_sleep()
     assert sender._sleep_fenced is True
     assert sender._peer_requests == {}
     assert rid in sender._pre_cancelled_rids
@@ -2542,8 +2583,8 @@ def test_prepare_sleep_unclaimed_peer_publication_notifications(
             0, rid, slice_id, expected_terminal, expected_status, kv_result_report_token=token
         )
         assert len(task_queue.items) == 2
-        assert task_queue.items[0] == ("gen-ep", expected_msg)
-        assert isinstance(task_queue.items[1], threading.Event) and task_queue.items[1].is_set()
+        assert isinstance(task_queue.items[0], threading.Event) and task_queue.items[0].is_set()
+        assert task_queue.items[1] == ("gen-ep", expected_msg)
 
 
 @pytest.mark.parametrize("rollback", [False, True], ids=["while_sleeping", "after_rollback"])
@@ -2570,25 +2611,26 @@ def test_prepare_sleep_multi_rank_gen_first_post_fence_fails_kv_and_aux(rollback
     )
 
     tw0.prepare_sleep()
+    tw0.stop_for_sleep()
 
     assert sender0._sleep_fenced is True
     assert rid in sender0._expired_publication_fences
     assert rid in sender0._routed_cancels
     assert rid in sender0._pre_cancelled_rids
     assert len(queue0.items) == 3
-    assert queue0.items[0] == (
+    assert queue0.items[1] == (
         "gen-ep-0",
         transfer._make_kv_result_msg(
             0, rid, 0, True, transfer.AgentResult.FAILED, kv_result_report_token=token_r0_c0
         ),
     )
-    assert queue0.items[1] == (
+    assert queue0.items[2] == (
         "gen-ep-0",
         transfer._make_aux_result_msg(
             0, rid, transfer.AgentResult.FAILED, kv_result_report_token=token_r0_c0
         ),
     )
-    assert isinstance(queue0.items[2], threading.Event) and queue0.items[2].is_set()
+    assert isinstance(queue0.items[0], threading.Event) and queue0.items[0].is_set()
     queue0.items.clear()
 
     if rollback:
@@ -2734,6 +2776,7 @@ def test_prepare_sleep_multi_rank_ctx_first_post_fence_fails_kv_only(rollback: b
     )
 
     tw0.prepare_sleep()
+    tw0.stop_for_sleep()
     assert rid in sender0._expired_publication_fences
     queue0.items.clear()
     if rollback:
@@ -2795,6 +2838,7 @@ def test_prepare_sleep_adp_gen_first_post_rollback_multi_rank(
     )
 
     tw.prepare_sleep()
+    tw.stop_for_sleep()
     assert rid in sender._expired_publication_fences
     task_queue.items.clear()
     tw.resume_transfers()
@@ -2858,6 +2902,7 @@ def test_prepare_sleep_explicit_routed_cancel_restores_session_quiesced(rollback
     )
 
     tw.prepare_sleep()
+    tw.stop_for_sleep()
     assert rid in sender._expired_publication_fences
     task_queue.items.clear()
     if rollback:
@@ -2980,6 +3025,7 @@ def test_clear_session_atomic_retirement_and_prepare_sleep_skips_retired_rids() 
     )
 
     tw.prepare_sleep()
+    tw.stop_for_sleep()
 
     assert sender_sleep._sleep_fenced is True
     assert sender_sleep._peer_requests == {}

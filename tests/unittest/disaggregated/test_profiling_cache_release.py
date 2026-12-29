@@ -437,6 +437,9 @@ def test_sleep_preserves_nixl_progress(
 
 def test_registration_finishes_before_waiter_resumes(monkeypatch: pytest.MonkeyPatch) -> None:
     from tensorrt_llm._torch.disaggregation.native import registration
+    from tensorrt_llm._torch.pyexecutor import py_executor as protocol
+    from tensorrt_llm._torch.pyexecutor.kv_cache import memory_lifecycle
+    from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType
 
     clock = [1.0]
     wait = registration.wait
@@ -455,7 +458,24 @@ def test_registration_finishes_before_waiter_resumes(monkeypatch: pytest.MonkeyP
         "tensorrt_llm._torch.pyexecutor.hang_detector.propagate_hard_kill",
         Mock(side_effect=AssertionError("completed registration must not kill the group")),
     )
-    registration.register_with_deadline(lambda: None, 0, deadline=4.0)
+    monkeypatch.setattr(protocol, "time", registration.time)
+    monkeypatch.setattr(memory_lifecycle, "time", registration.time)
+    transport = Mock(rebuild_timeout_s=3.0)
+    transport.rebuild_after_kv_map.side_effect = lambda *, deadline: (
+        registration.register_with_deadline(lambda: None, 0, deadline=deadline)
+    )
+    executor = object.__new__(protocol.PyExecutor)
+    executor.dist = SimpleNamespace(world_size=1)
+    executor._sleeping_memory_tags = {ExecutorMemoryType.KV_CACHE}
+    executor._sleep_guard_managers = []
+    executor._sleep_padding_dummies = []
+    executor._kv_memory_resources = lambda: []
+    executor.kv_region = MemoryRegionLifecycle()
+    executor.kv_region.register("transfer", transport)
+    executor.kv_region.parked = True
+    executor.materialize_memory((ExecutorMemoryType.KV_CACHE,))
+    transport.rebuild_after_kv_map.assert_called_once_with(deadline=4.0)
+    assert not executor.kv_region.parked
 
 
 @pytest.mark.parametrize("budget,expires", [(0.15, True), (120.0, False)])

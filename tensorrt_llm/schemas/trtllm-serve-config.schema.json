@@ -738,6 +738,16 @@
             ]
           },
           "then": {
+            "if": {
+              "properties": {
+                "transceiver_runtime": {
+                  "type": "null"
+                }
+              },
+              "required": [
+                "transceiver_runtime"
+              ]
+            },
             "properties": {
               "backend": {
                 "enum": [
@@ -746,11 +756,24 @@
                   "NIXL"
                 ]
               },
+              "kv_transfer_timeout_ms": {
+                "type": "integer"
+              },
               "transceiver_runtime": {
                 "not": {
                   "const": "CPP"
                 }
               }
+            },
+            "then": {
+              "properties": {
+                "enable_pipelined_transfer": {
+                  "const": true
+                }
+              },
+              "required": [
+                "enable_pipelined_transfer"
+              ]
             }
           }
         }

@@ -192,6 +192,7 @@ def test_worker_death_fails_pending_and_new_control_calls(
         stale_loop = asyncio.new_event_loop()
         client._pending_futures["stale"] = (stale_loop.create_future(), stale_loop)
         stale_loop.close()
+        status = client.get_memory_status().remote_future()
         pending = client.wakeup().remote_future()
         assert sent.wait(2)
         if orchestrator in ("remote_rpc", "broken_pool"):
@@ -203,6 +204,8 @@ def test_worker_death_fails_pending_and_new_control_calls(
         del client._pending_futures["stale"]
         with pytest.raises(EngineDeadError, match="worker died"):
             pending.result(timeout=2)
+        with pytest.raises(EngineDeadError, match="worker died"):
+            status.result(timeout=2)
         if orchestrator in ("remote_rpc", "broken_pool"):
             rpc.mpi_session.check_worker_error.return_value = None
         with pytest.raises(EngineDeadError, match="worker died"):

@@ -336,7 +336,12 @@ def _cross_field_rules(definitions: dict) -> None:
                 "properties": {
                     "transceiver_runtime": {"not": {"const": "CPP"}},
                     "backend": {"enum": [None, "DEFAULT", "NIXL"]},
-                }
+                    "kv_transfer_timeout_ms": {"type": "integer"},
+                },
+                **when(
+                    _is_set_to("transceiver_runtime", {"type": "null"}),
+                    _is_set_to("enable_pipelined_transfer", {"const": True}),
+                ),
             },
         )
     )

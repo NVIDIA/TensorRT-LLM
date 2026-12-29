@@ -935,6 +935,29 @@ def test_config_validation(
 
 
 @pytest.mark.parametrize(
+    ("options", "valid"),
+    [
+        ({"kv_transfer_timeout_ms": None}, False),
+        ({"transceiver_runtime": None}, False),
+        ({"transceiver_runtime": None, "enable_pipelined_transfer": True}, True),
+    ],
+)
+def test_kv_sleep_transport_matches_runtime(
+    schemas: dict[str, dict], options: dict, valid: bool
+) -> None:
+    from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
+
+    transport = {"enable_kv_sleep": True, **options}
+    config = {"sleep_config": {}, "cache_transceiver_config": transport}
+    assert Draft202012Validator(schemas[generator.SERVE_SCHEMA]).is_valid(config) is valid
+    if valid:
+        CacheTransceiverConfig.model_validate(transport)
+    else:
+        with pytest.raises(ValueError, match="enable_kv_sleep"):
+            CacheTransceiverConfig.model_validate(transport)
+
+
+@pytest.mark.parametrize(
     ("parallel_config", "valid"),
     [
         ({}, True),

@@ -4709,9 +4709,12 @@ class PyExecutor:
             self._restore_sleep_internal_caches()
         if (not remaining_tags and self.kv_region is not None
                 and self.kv_region.parked and self.dist.world_size == 1):
-            if deadline is None:
-                deadline = time.monotonic() + self.kv_region.rebuild_timeout_s
-            self.kv_region.publish([self.kv_region.rebuild(deadline)], deadline)
+            rebuild_deadline = deadline
+            if rebuild_deadline is None:
+                budget = self.kv_region.rebuild_timeout_s
+                rebuild_deadline = time.monotonic() + budget
+            records = self.kv_region.rebuild(rebuild_deadline)
+            self.kv_region.publish([records], deadline)
         self._sleeping_memory_tags.difference_update(tags)
 
     def complete_sleep_transition(self) -> None:

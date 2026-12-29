@@ -511,13 +511,18 @@ def test_tp2_nixl_kv_sleep(monkeypatch: pytest.MonkeyPatch, bounce_mb: int,
 
         expected = handoff(1 << 40)
 
-        def cached_prefix() -> int:
-            result = llm.generate(list(range(65)),
-                                  SamplingParams(max_tokens=1, temperature=0.0))
-            return result.cached_tokens
+        def cached_prefix() -> tuple[int, list[int]]:
+            result = llm.generate_async(
+                list(range(65)),
+                SamplingParams(max_tokens=1,
+                               temperature=0.0)).result(timeout=30)
+            return result.cached_tokens, list(result.outputs[0].token_ids)
 
+        expected_prefix = None
         if preserve:
-            assert cached_prefix() == 0
+            hits, expected_prefix = cached_prefix()
+            assert hits == 0
+            assert len(expected_prefix) == 1
         old_endpoint = llm._executor.get_disaggregated_params(
         )["ctx_info_endpoint"]
         assert old_endpoint
@@ -552,7 +557,9 @@ def test_tp2_nixl_kv_sleep(monkeypatch: pytest.MonkeyPatch, bounce_mb: int,
             assert llm._executor.get_disaggregated_params(
             )["ctx_info_endpoint"] == old_endpoint
             if preserve:
-                assert cached_prefix() >= 64
+                hits, tokens = cached_prefix()
+                assert hits >= 64
+                assert tokens == expected_prefix
             assert handoff((1 << 40) + 1 + cycle) == expected
             if preserve:
                 if cycle == 0:
